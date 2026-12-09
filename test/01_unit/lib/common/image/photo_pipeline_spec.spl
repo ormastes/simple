@@ -1,0 +1,255 @@
+"""
+## Purpose and audience
+Pins the WP-19 photo pipeline's core correctness contract for the engineers
+who own `std.common.image`: an 8-bit RGBA PNG round-trips pixel-exact, a
+JPEG's recorded EXIF orientation can be applied to the pixel buffer with the
+exact mapping for all eight orientations, and the photo-adjust edit list is
+non-destructive (the original buffer is never mutated, and removing every
+edit reproduces the original bytes) with exposure applied in linear light and
+white-balance gains clamped.
+## Operator workflow
+Run
+`SIMPLE_TIMEOUT_SECONDS=900 ./src/compiler_rust/target/bootstrap/simple run test/01_unit/lib/common/image/photo_pipeline_spec.spl`
+from the repo root and require `SPEC FILE VERDICT ... failed=0`. All fixtures
+are built in-spec; no files or network.
+## Compatibility and limitations
+8-bit sRGB only. 16-bit PNG fidelity and RAW/demosaic are pinned separately
+(and still red) in `photo_pipeline_fidelity_spec.spl`.
+## Verification guidance and troubleshooting
+Exposure/white-balance oracles were computed independently with the
+IEC 61966-2-1 sRGB transfer (awk, double precision, round half up). A
+mismatch of one code value usually means the transfer stopped rounding or
+the edit was applied to gamma-encoded values instead of linear light.
+"""
+# @req REQ-WP19-001
+# @manual_section: photo-pipeline
+
+use std.spec.step
+use std.spec.{describe, context, it, expect}
+use std.common.image.png_encode.{encode_argb_to_png}
+use std.common.image.png_decode.{decode_png_to_argb}
+use std.common.image.jpeg_decode.{apply_exif_orientation, jpeg_image_upright, JpegImage}
+use std.common.image.photo.adjust.{photo_document_new, photo_edit_exposure, photo_edit_white_balance, photo_document_with_edit, photo_document_without_edit, photo_document_clear_edits, photo_document_render, PhotoDocument, PhotoEdit}
+
+# 2 wide x 3 tall stored image, row-major:
+#   a b
+#   c d
+#   e f
+val A: u32 = 0xFF0000AAu32
+val B: u32 = 0xFF0000BBu32
+val C: u32 = 0xFF0000CCu32
+val D: u32 = 0xFF0000DDu32
+val E: u32 = 0xFF0000EEu32
+val F: u32 = 0xFF0000FFu32
+val SRC_2X3: [u32] = [A, B, C, D, E, F]
+
+fn argb(a: i64, r: i64, g: i64, b: i64) -> u32:
+    ((a << 24) | (r << 16) | (g << 8) | b).to_u32()
+
+fn render(doc: PhotoDocument) -> [u32]:
+    photo_document_render(doc).unwrap()
+
+fn gray_row(values: [i64]) -> [u32]:
+    var out: [u32] = []
+    for v in values:
+        out.push(argb(255, v, v, v))
+    out
+
+describe "8-bit RGBA PNG round-trip":
+    # @manual scenario evidence
+    it "decodes back to exactly the encoded RGBA pixels including partial alpha":
+        # @req REQ-WP19-001
+        step("Encode a 3x2 buffer with distinct RGB and alpha 0, 1, 127, 128, 254, 255")
+        val src: [u32] = [argb(0, 1, 2, 3), argb(1, 250, 128, 7), argb(127, 0, 255, 64),
+            argb(128, 33, 66, 99), argb(254, 255, 0, 0), argb(255, 12, 34, 56)]
+        val bytes = encode_argb_to_png(src, 3, 2)
+        step("Decode and compare every pixel")
+        val img = decode_png_to_argb(bytes).unwrap()
+        # @capture(statistics): decoded width/height/pixels vs the encoded source
+        expect(img.width).to_equal(3)
+        expect(img.height).to_equal(2)
+        expect(img.pixels).to_equal(src)  # oracle: PNG color type 6 depth 8 is lossless (ISO/IEC 15948 §11.2.2)
+
+describe "apply_exif_orientation":
+    # @manual scenario evidence
+    # oracle: EXIF 2.32 / TIFF 6.0 tag 0x0112 — value says how the stored 0th row/column map to the visual top/left.
+    it "keeps orientation 1 as identity":
+        # @req REQ-WP19-002
+        step("Orientation 1 returns the stored buffer unchanged")
+        val o = apply_exif_orientation(SRC_2X3, 2, 3, 1).unwrap()
+        expect(o.width).to_equal(2)
+        expect(o.height).to_equal(3)
+        expect(o.pixels).to_equal(SRC_2X3)
+
+    it "mirrors, rotates 180 and flips for orientations 2, 3 and 4":
+        # @req REQ-WP19-002
+        step("Orientation 2 mirrors horizontally")
+        expect(apply_exif_orientation(SRC_2X3, 2, 3, 2).unwrap().pixels).to_equal([B, A, D, C, F, E])
+        step("Orientation 3 rotates 180 degrees")
+        expect(apply_exif_orientation(SRC_2X3, 2, 3, 3).unwrap().pixels).to_equal([F, E, D, C, B, A])
+        step("Orientation 4 flips vertically")
+        val o4 = apply_exif_orientation(SRC_2X3, 2, 3, 4).unwrap()
+        expect(o4.pixels).to_equal([E, F, C, D, A, B])
+        expect(o4.width).to_equal(2)
+        expect(o4.height).to_equal(3)
+
+    it "rotates 90 degrees clockwise for orientation 6 and swaps the dimensions":
+        # @req REQ-WP19-002
+        step("Orientation 6: rotate 90 CW -> 3 wide x 2 tall, rows e c a / f d b")
+        val o6 = apply_exif_orientation(SRC_2X3, 2, 3, 6).unwrap()
+        # @capture(statistics): rotated width/height and pixel order
+        expect(o6.width).to_equal(3)
+        expect(o6.height).to_equal(2)
+        expect(o6.pixels).to_equal([E, C, A, F, D, B])
+
+    it "transposes, transverses and rotates 90 counter-clockwise for orientations 5, 7 and 8":
+        # @req REQ-WP19-002
+        step("Orientation 5 transposes (main diagonal)")
+        val o5 = apply_exif_orientation(SRC_2X3, 2, 3, 5).unwrap()
+        expect(o5.width).to_equal(3)
+        expect(o5.height).to_equal(2)
+        expect(o5.pixels).to_equal([A, C, E, B, D, F])
+        step("Orientation 7 transverses (anti-diagonal)")
+        expect(apply_exif_orientation(SRC_2X3, 2, 3, 7).unwrap().pixels).to_equal([F, D, B, E, C, A])
+        step("Orientation 8 rotates 90 CCW")
+        val o8 = apply_exif_orientation(SRC_2X3, 2, 3, 8).unwrap()
+        expect(o8.width).to_equal(3)
+        expect(o8.pixels).to_equal([B, D, F, A, C, E])
+
+    it "treats a reserved orientation value as identity without touching the source":
+        # @req REQ-WP19-002
+        step("Orientation 0 and 9 are reserved -> identity")
+        expect(apply_exif_orientation(SRC_2X3, 2, 3, 0).unwrap().pixels).to_equal(SRC_2X3)
+        expect(apply_exif_orientation(SRC_2X3, 2, 3, 9).unwrap().pixels).to_equal(SRC_2X3)
+        step("The source buffer is unchanged after every orientation")
+        var k = 1
+        while k <= 8:
+            val _o = apply_exif_orientation(SRC_2X3, 2, 3, k).unwrap()
+            k = k + 1
+        expect(SRC_2X3).to_equal([A, B, C, D, E, F])
+
+describe "photo adjust edit list":
+    # @manual scenario evidence
+    it "doubles linear light for +1 EV and halves it for -1 EV":
+        # @req REQ-WP19-003
+        # oracle: IEC 61966-2-1 sRGB transfer; out = encode(min(2^ev * decode(v), 1)), round half up
+        step("+1 EV on sRGB 0, 10, 64, 128, 200, 255")
+        val src = gray_row([0, 10, 64, 128, 200, 255])
+        val doc = photo_document_new(src, 6, 1)
+        val up = render(photo_document_with_edit(doc, photo_edit_exposure(1.0).unwrap()))
+        # @capture(statistics): rendered +1 EV row
+        expect(up).to_equal(gray_row([0, 18, 90, 176, 255, 255]))
+        step("-1 EV on the same row")
+        val down = render(photo_document_with_edit(doc, photo_edit_exposure(0.0 - 1.0).unwrap()))
+        expect(down).to_equal(gray_row([0, 5, 44, 92, 146, 188]))
+
+    it "applies white-balance gains per channel in linear light with clamping":
+        # @req REQ-WP19-004
+        # oracle: R 200 x2 clamps to 255; G gain 1 is exact; B 64 x0.5 linear -> 44; negative gain clamps to 0
+        step("Gains (2.0, 1.0, 0.5) on (200, 128, 64), alpha 77 preserved")
+        val doc = photo_document_new([argb(77, 200, 128, 64)], 1, 1)
+        val out = render(photo_document_with_edit(doc, photo_edit_white_balance(2.0, 1.0, 0.5).unwrap()))
+        expect(out).to_equal([argb(77, 255, 128, 44)])
+        step("A negative gain clamps the channel to 0")
+        val neg = render(photo_document_with_edit(doc, photo_edit_white_balance(0.0 - 1.0, 1.0, 1.0).unwrap()))
+        expect(neg).to_equal([argb(77, 0, 128, 64)])
+
+    it "never mutates the original and reproduces it exactly once every edit is removed":
+        # @req REQ-WP19-005
+        step("Stack exposure and white balance over a mixed buffer")
+        val src: [u32] = [argb(255, 10, 20, 30), argb(128, 200, 100, 50), argb(0, 255, 255, 255), argb(9, 1, 2, 3)]
+        val doc = photo_document_new(src, 2, 2)
+        val edited = photo_document_with_edit(photo_document_with_edit(doc, photo_edit_exposure(1.5).unwrap()), photo_edit_white_balance(1.2, 0.9, 1.1).unwrap())
+        val rendered = render(edited)
+        expect(rendered == src).to_equal(false)
+        step("The original buffer and the edited document's original are untouched")
+        expect(src).to_equal([argb(255, 10, 20, 30), argb(128, 200, 100, 50), argb(0, 255, 255, 255), argb(9, 1, 2, 3)])
+        expect(edited.original).to_equal(src)
+        step("Removing edits one by one, and clearing them, renders the original bytes")
+        val one_left = photo_document_without_edit(edited, 0)
+        expect(one_left.edits.len()).to_equal(1)
+        val none_left = photo_document_without_edit(one_left, 0)
+        # @capture(statistics): render with zero edits vs original
+        expect(render(none_left)).to_equal(src)
+        expect(render(photo_document_clear_edits(edited))).to_equal(src)
+        step("Round-trip through PNG bytes is identical too")
+        val png_a = encode_argb_to_png(src, 2, 2)
+        val png_b = encode_argb_to_png(render(none_left), 2, 2)
+        expect(png_b).to_equal(png_a)
+
+    it "leaves every 8-bit sRGB value unchanged under a 0 EV edit":
+        # @req REQ-WP19-003
+        # oracle: encode(decode(v)) == v for all v in 0..255 under IEC 61966-2-1 with round half up
+        step("0 EV over all 256 gray levels")
+        var levels: [i64] = []
+        var v = 0
+        while v < 256:
+            levels.push(v)
+            v = v + 1
+        val src = gray_row(levels)
+        val out = render(photo_document_with_edit(photo_document_new(src, 256, 1), photo_edit_exposure(0.0).unwrap()))
+        expect(out).to_equal(src)
+
+describe "jpeg_image_upright and orientation input checks":
+    # @manual scenario evidence
+    it "uprights a decoded JPEG with orientation 6 and reports orientation 1":
+        # @req REQ-WP19-002
+        # oracle: EXIF 0x0112 value 6 = rotate 90 CW (same mapping as apply_exif_orientation)
+        step("Upright a 2x3 JpegImage tagged orientation 6")
+        val img = JpegImage(pixels: SRC_2X3, width: 2, height: 3, exif_orientation: 6, progressive: false)
+        val up = jpeg_image_upright(img).unwrap()
+        # @capture(statistics): uprighted dimensions, pixels and orientation
+        expect(up.width).to_equal(3)
+        expect(up.height).to_equal(2)
+        expect(up.pixels).to_equal([E, C, A, F, D, B])
+        expect(up.exif_orientation).to_equal(1)
+        step("An already-upright image is unchanged")
+        val same = jpeg_image_upright(JpegImage(pixels: SRC_2X3, width: 2, height: 3, exif_orientation: 1, progressive: true)).unwrap()
+        expect(same.pixels).to_equal(SRC_2X3)
+        expect(same.progressive).to_equal(true)
+
+    it "rejects a pixel buffer shorter than width times height instead of reading past it":
+        # @req REQ-WP19-002
+        step("3 pixels claimed as 2x3")
+        expect(apply_exif_orientation([A, B, C], 2, 3, 6).is_err()).to_equal(true)
+        expect(jpeg_image_upright(JpegImage(pixels: [A, B, C], width: 2, height: 3, exif_orientation: 3, progressive: false)).is_err()).to_equal(true)
+        step("Negative dimensions are rejected too")
+        expect(apply_exif_orientation(SRC_2X3, 0 - 2, 3, 1).is_err()).to_equal(true)
+
+describe "photo adjust input safety":
+    # @manual scenario evidence
+    it "rejects non-finite exposure and white-balance parameters":
+        # @req REQ-WP19-003
+        # oracle: IEEE 754 — 1e308*10 overflows to +inf; inf - inf is NaN; neither is a usable gain
+        step("Build +inf, -inf and NaN without dividing by zero")
+        val inf = 1.0e308 * 10.0
+        val nan = inf - inf
+        expect(photo_edit_exposure(inf).is_err()).to_equal(true)
+        expect(photo_edit_exposure(0.0 - inf).is_err()).to_equal(true)
+        expect(photo_edit_exposure(nan).is_err()).to_equal(true)
+        expect(photo_edit_white_balance(1.0, nan, 1.0).is_err()).to_equal(true)
+        expect(photo_edit_white_balance(1.0, 1.0, inf).is_err()).to_equal(true)
+        step("Finite parameters are accepted")
+        expect(photo_edit_exposure(0.0 - 3.0).is_ok()).to_equal(true)
+
+    it "reports an unknown edit kind as an error instead of skipping it":
+        # @req REQ-WP19-005
+        step("Render a document carrying a 'blur' edit")
+        val bad = PhotoEdit(kind: "blur", ev: 0.0, gain_r: 1.0, gain_g: 1.0, gain_b: 1.0)
+        val result = photo_document_render(photo_document_with_edit(photo_document_new([argb(255, 1, 2, 3)], 1, 1), bad))
+        expect(result.is_err()).to_equal(true)
+        expect(result.unwrap_err()).to_contain("blur")
+
+    it "gives every derived document its own original so writing one cannot change another":
+        # @req REQ-WP19-005
+        step("Derive two documents from one base, then overwrite a pixel in the first")
+        val src: [u32] = [argb(255, 10, 20, 30), argb(255, 40, 50, 60)]
+        val base = photo_document_new(src, 2, 1)
+        var first = photo_document_with_edit(base, photo_edit_exposure(1.0).unwrap())
+        val second = photo_document_without_edit(first, 0)
+        first.original[0] = 0u32
+        step("The base, the second document and the caller's buffer keep the original pixel")
+        expect(base.original).to_equal(src)
+        expect(second.original).to_equal(src)
+        expect(render(second)).to_equal(src)
+        expect(src[0]).to_equal(argb(255, 10, 20, 30))

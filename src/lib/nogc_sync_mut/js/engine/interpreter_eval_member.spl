@@ -9,7 +9,7 @@ use std.js.types.ast_types.{DestructProp, JsExpression}
 use std.js.types.ast_types.JsStatement
 use std.js.engine.interpreter_types.{Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, JS_HOST_DOM_MUTATION_MAX_RETAINED_OBJECTS, JS_HOST_DOM_MUTATION_MAX_RETAINED_BYTES, JS_UNIT_DIRECT_BYTES, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, js_number_to_string, js_number_to_fixed, js_number_to_exponential, js_number_to_precision, js_number_to_radix, _digit_val}
 use std.js.engine.vm_object_store.{ObjectStore}
-use std.js.engine.runtime_ids.{NATIVE_PROTO_METHOD, NATIVE_STATIC_METHOD}
+use std.js.engine.runtime_ids.{NATIVE_PROTO_METHOD, NATIVE_STATIC_METHOD, NATIVE_STRING_CONSTRUCTOR, NATIVE_NUMBER_CONSTRUCTOR, NATIVE_BOOLEAN_CONSTRUCTOR, NATIVE_REGEXP_CONSTRUCTOR}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
@@ -26,7 +26,7 @@ fn _is_call_site_static(ctor: text, method: text) -> bool:
     if ctor == "Number":
         return method == "isNaN" or method == "isFinite" or method == "isInteger" or method == "parseInt" or method == "parseFloat"
     if ctor == "String":
-        return method == "fromCharCode"
+        return method == "fromCharCode" or method == "fromCodePoint"
     if ctor == "Object":
         return method == "keys" or method == "values" or method == "entries" or method == "assign" or method == "create" or method == "freeze" or method == "isFrozen"
     if ctor == "JSON":
@@ -413,6 +413,18 @@ impl JsInterpreter:
         for method in methods:
             val method_key = if name == "Object" and method == "toString": "__object_toString" else: method
             self.object_store.append_hidden_slot(proto_id, method, self._proto_method_value(method_key))
+        var ctor_val = JsValue.Undefined
+        if name == "Object" or name == "Array" or name == "Function":
+            ctor_val = self._js_builtin_ctor(name)
+        elif name == "String":
+            ctor_val = self._lazy_native_global("String", NATIVE_STRING_CONSTRUCTOR)
+        elif name == "Number":
+            ctor_val = self._lazy_native_global("Number", NATIVE_NUMBER_CONSTRUCTOR)
+        elif name == "Boolean":
+            ctor_val = self._lazy_native_global("Boolean", NATIVE_BOOLEAN_CONSTRUCTOR)
+        elif name == "RegExp":
+            ctor_val = self._lazy_native_global("RegExp", NATIVE_REGEXP_CONSTRUCTOR)
+        self.object_store.append_hidden_slot(proto_id, "constructor", ctor_val)
         self.object_store.sync_prop_slots()
         self.define_global_value(cache_key, JsValue.Object(id: proto_id))
         proto_id
@@ -520,12 +532,25 @@ impl JsInterpreter:
         # mutates arr); a mutating method on an array-like writes the copy's
         # elements and length back (`push.apply(this, elems)` in jQuery).
         val recv_obj_id = _get_obj_id(this_val)
+        val recv_is_proxy = self._is_proxy_id(recv_obj_id)
         var array_like = false
         match this_val:
             JsValue.Array(_): pass_dn
             _:
                 if recv_obj_id >= 0 and _is_array_method(method) and method != "length":
-                    receiver = self._array_like_to_array(recv_obj_id)
+                    if recv_is_proxy:
+                        var p_len = 0
+                        match self._proxy_get(recv_obj_id, "length", this_val, env)?:
+                            JsValue.Number(n): p_len = f64_to_i64(n)
+                            _: pass_dn
+                        var p_items: [JsValue] = []
+                        var pi = 0
+                        while pi < p_len:
+                            p_items.push(self._proxy_get(recv_obj_id, pi.to_text(), this_val, env)?)
+                            pi = pi + 1
+                        receiver = JsValue.Array(id: self._js_array_from(p_items))
+                    else:
+                        receiver = self._array_like_to_array(recv_obj_id)
                     array_like = true
         val out = self.eval_call(JsExpression.Member(object: JsExpression.Literal(value: receiver), property: method), lit_args, env)?
         val mutating = method == "push" or method == "pop" or method == "shift" or method == "unshift" or method == "splice" or method == "sort" or method == "reverse" or method == "fill"
@@ -533,17 +558,28 @@ impl JsInterpreter:
             val copy_id = _get_obj_id(receiver)
             val new_len = self.object_store.array_length(copy_id)
             var old_len = 0
-            match self.get_object_property(recv_obj_id, "length"):
+            val len_val = if recv_is_proxy: self._proxy_get(recv_obj_id, "length", this_val, env)? else: self.get_object_property(recv_obj_id, "length")
+            match len_val:
                 JsValue.Number(n): old_len = f64_to_i64(n)
                 _: pass_dn
             var wi = 0
             while wi < new_len:
-                self.set_object_property(recv_obj_id, wi.to_text(), self.object_store.get_by_index(copy_id, wi))
+                val wv = self.object_store.get_by_index(copy_id, wi)
+                if recv_is_proxy:
+                    val _ = self._proxy_set(recv_obj_id, wi.to_text(), wv, this_val, env)?
+                else:
+                    self.set_object_property(recv_obj_id, wi.to_text(), wv)
                 wi = wi + 1
             while wi < old_len:
-                self.object_store.remove_property(recv_obj_id, wi.to_text())
+                if recv_is_proxy:
+                    val _ = self._proxy_delete(recv_obj_id, wi.to_text(), env)?
+                else:
+                    self.object_store.remove_property(recv_obj_id, wi.to_text())
                 wi = wi + 1
-            self.set_object_property(recv_obj_id, "length", JsValue.Number(v: new_len.to_f64()))
+            if recv_is_proxy:
+                val _ = self._proxy_set(recv_obj_id, "length", JsValue.Number(v: new_len.to_f64()), this_val, env)?
+            else:
+                self.set_object_property(recv_obj_id, "length", JsValue.Number(v: new_len.to_f64()))
         Ok(out)
 
     # Number.prototype methods on a number receiver, or None.
@@ -714,6 +750,8 @@ impl JsInterpreter:
             return Some(Ok(a0))
         if method == "getPrototypeOf":
             val oid = self._js_prop_id(a0)
+            if self._is_proxy_id(oid):
+                return Some(self._proxy_get_proto(oid, self.global_env))
             match a0:
                 JsValue.Array(_): return Some(Ok(JsValue.Object(id: self._builtin_ctor_proto_id("Array"))))
                 JsValue.Function(_): return Some(Ok(JsValue.Object(id: self._builtin_ctor_proto_id("Function"))))
@@ -750,14 +788,23 @@ impl JsInterpreter:
             var items: [JsValue] = []
             val oid = self._js_prop_id(a0)
             if method == "getOwnPropertyNames" and oid >= 0:
-                for k in self._own_property_names(oid):
-                    items.push(JsValue.String(v: k))
+                if self._is_proxy_id(oid):
+                    match self._proxy_own_keys(oid, self.global_env):
+                        Ok(pkeys):
+                            for k in pkeys:
+                                items.push(JsValue.String(v: k))
+                        Err(e): return Some(Err(e))
+                else:
+                    for k in self._own_property_names(oid):
+                        items.push(JsValue.String(v: k))
             return Some(Ok(JsValue.Array(id: self._js_array_from(items))))
         if method == "getOwnPropertyDescriptor":
             val oid = self._js_prop_id(a0)
             val key = js_to_string(a1)
             if oid < 0:
                 return Some(Ok(JsValue.Undefined))
+            if self._is_proxy_id(oid):
+                return Some(self._proxy_get_own_prop_desc(oid, key, self.global_env))
             val desc_id = self.create_object()
             val getter = self.get_object_property(oid, "__simple_get_" + key)
             val setter = self.get_object_property(oid, "__simple_set_" + key)
@@ -1069,6 +1116,8 @@ impl JsInterpreter:
 
         val obj_val = self.eval_expression(object, env)?
         val obj_id = self._js_prop_id(obj_val)
+        if self._is_proxy_id(obj_id):
+            return self._proxy_get(obj_id, property, obj_val, env)
         if property == "prototype":
             # A class's (and builtin Error's) prototype, or a script
             # function's default one; a stored non-object reads back as is.
@@ -1137,8 +1186,18 @@ impl JsInterpreter:
                         if not self._js_has_property(obj_id, "constructor"):
                             return Ok(self._js_builtin_ctor("Object"))
             if strict_equals(proto_val, JsValue.Undefined):
+                if (obj_id == self.host_window_id or obj_id == self.standalone_global_id) and obj_id >= 0:
+                    val g_fb = self._lookup_window_global_fallback(property)
+                    if not strict_equals(g_fb, JsValue.Undefined):
+                        return Ok(g_fb)
                 if _get_fn_id(obj_val) >= 0:
                     return Ok(self._fn_member_miss_value(obj_val, property))
+                if property == "toString":
+                    match obj_val:
+                        JsValue.Array(_): return Ok(self._proto_method_value("toString"))
+                        _: return Ok(self._proto_method_value("__object_toString"))
+                if property == "hasOwnProperty" or property == "isPrototypeOf" or property == "propertyIsEnumerable" or property == "valueOf" or property == "toLocaleString":
+                    return Ok(self._proto_method_value(property))
             return Ok(proto_val)
         # A function with no own properties yet.
         if _get_fn_id(obj_val) >= 0:
@@ -1160,8 +1219,11 @@ impl JsInterpreter:
                     if bytes == self.js_unit_ascii_bytes and str_val == self.js_unit_ascii_key:
                         return Ok(JsValue.Number(v: bytes.to_f64()))
                 return Ok(JsValue.Number(v: self.js_text_unit_len(str_val).to_f64()))
-            if _is_string_method(property):
+            if _is_string_method(property) or property == "toString" or property == "valueOf" or property == "hasOwnProperty":
                 # Same introspection gap as array methods above.
+                return Ok(self._proto_method_value(property))
+        if tv == "number" or tv == "boolean":
+            if property == "toString" or property == "valueOf" or property == "toFixed" or property == "toPrecision" or property == "toExponential" or property == "toLocaleString" or property == "hasOwnProperty":
                 return Ok(self._proto_method_value(property))
         # TypeError: Cannot read properties of undefined/null
         if tv == "undefined" or strict_equals(obj_val, JsValue.Null):
@@ -1447,6 +1509,9 @@ impl JsInterpreter:
         )
 
     me _assign_object_property(obj_id: i64, property: text, rhs: JsValue) -> JsBrowserResult<JsValue>:
+        if self._is_proxy_id(obj_id):
+            val _ = self._proxy_set(obj_id, property, rhs, JsValue.Object(id: obj_id), self.global_env)?
+            return Ok(JsValue.Undefined)
         if self.has_accessors:
             val acc_owner = self._accessor_owner(obj_id, property)
             if acc_owner >= 0:
@@ -1858,6 +1923,9 @@ impl JsInterpreter:
     me _delete_property(obj_val: JsValue, property: text) -> JsBrowserResult<JsValue>:
         match obj_val:
             JsValue.Object(id):
+                if self._is_proxy_id(id):
+                    val ok = self._proxy_delete(id, property, self.global_env)?
+                    return Ok(JsValue.Boolean(v: ok))
                 val slot = self.object_store.find_prop_slot(id, property)
                 if slot >= 0 and not self.object_store.prop_configurables[slot]:
                     return Ok(JsValue.Boolean(v: false))
@@ -1903,7 +1971,131 @@ impl JsInterpreter:
                 if fn_prop_id >= 0:
                     self.object_store.remove_property(fn_prop_id, property)
                 return Ok(JsValue.Boolean(v: true))
-            _:
-                return Ok(JsValue.Boolean(v: true))
+        match obj_val:
+            _: pass_dn
+        self.logger.warn("proxy internal")
+        Ok(JsValue.Boolean(v: true))
+
+    me _is_proxy_id(obj_id: i64) -> bool:
+        self.has_proxies and obj_id >= 0 and self.object_store.find_prop_slot(obj_id, "__simple_proxy_target") >= 0
+
+    me _proxy_unwrap(proxy_id: i64, trap_name: text) -> JsBrowserResult<JsValue>:
+        if to_boolean(self.get_object_property(proxy_id, "__simple_proxy_revoked")):
+            return self._throw_type_error("Cannot perform '" + trap_name + "' on a proxy that has been revoked")
+        Ok(self.get_object_property(proxy_id, "__simple_proxy_target"))
+
+    me _proxy_get(proxy_id: i64, prop: text, receiver: JsValue, env: i64) -> JsBrowserResult<JsValue>:
+        val target = self._proxy_unwrap(proxy_id, "get")?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
+        val handler = self.get_object_property(proxy_id, "__simple_proxy_handler")
+        val handler_id = self._js_prop_id(handler)
+        val trap = if handler_id >= 0: self.get_object_property(handler_id, "get") else: JsValue.Undefined
+        val trap_fn = _get_fn_id(trap)
+        if trap_fn >= 0:
+            return self._invoke_function_with_this(trap_fn, [target, JsValue.String(v: prop), receiver], env, handler)
+        self.eval_member(JsExpression.Literal(value: target), prop, env)
+
+    me _proxy_set(proxy_id: i64, prop: text, value: JsValue, receiver: JsValue, env: i64) -> JsBrowserResult<bool>:
+        val target = self._proxy_unwrap(proxy_id, "set")?
+        if self.control_thrown:
+            return Ok(false)
+        val handler = self.get_object_property(proxy_id, "__simple_proxy_handler")
+        val handler_id = self._js_prop_id(handler)
+        val trap = if handler_id >= 0: self.get_object_property(handler_id, "set") else: JsValue.Undefined
+        val trap_fn = _get_fn_id(trap)
+        if trap_fn >= 0:
+            val res = self._invoke_function_with_this(trap_fn, [target, JsValue.String(v: prop), value, receiver], env, handler)?
+            return Ok(to_boolean(res))
+        val target_id = self._js_prop_id_w(target)
+        if target_id >= 0:
+            self._assign_object_property(target_id, prop, value)?
+        Ok(true)
+
+    me _proxy_has(proxy_id: i64, prop: text, env: i64) -> JsBrowserResult<bool>:
+        val target = self._proxy_unwrap(proxy_id, "has")?
+        if self.control_thrown:
+            return Ok(false)
+        val handler = self.get_object_property(proxy_id, "__simple_proxy_handler")
+        val handler_id = self._js_prop_id(handler)
+        val trap = if handler_id >= 0: self.get_object_property(handler_id, "has") else: JsValue.Undefined
+        val trap_fn = _get_fn_id(trap)
+        if trap_fn >= 0:
+            val res = self._invoke_function_with_this(trap_fn, [target, JsValue.String(v: prop)], env, handler)?
+            return Ok(to_boolean(res))
+        val tid = self._js_prop_id(target)
+        if tid < 0:
+            return Ok(false)
+        if self._is_proxy_id(tid):
+            return self._proxy_has(tid, prop, env)
+        Ok(self._js_has_property(tid, prop))
+
+    me _proxy_delete(proxy_id: i64, prop: text, env: i64) -> JsBrowserResult<bool>:
+        val target = self._proxy_unwrap(proxy_id, "deleteProperty")?
+        if self.control_thrown:
+            return Ok(false)
+        val handler = self.get_object_property(proxy_id, "__simple_proxy_handler")
+        val handler_id = self._js_prop_id(handler)
+        val trap = if handler_id >= 0: self.get_object_property(handler_id, "deleteProperty") else: JsValue.Undefined
+        val trap_fn = _get_fn_id(trap)
+        if trap_fn >= 0:
+            val res = self._invoke_function_with_this(trap_fn, [target, JsValue.String(v: prop)], env, handler)?
+            return Ok(to_boolean(res))
+        val r = self._delete_property(target, prop)?
+        Ok(to_boolean(r))
+
+    me _proxy_own_keys(proxy_id: i64, env: i64) -> JsBrowserResult<[text]>:
+        val target = self._proxy_unwrap(proxy_id, "ownKeys")?
+        if self.control_thrown:
+            return Ok([])
+        val handler = self.get_object_property(proxy_id, "__simple_proxy_handler")
+        val handler_id = self._js_prop_id(handler)
+        val trap = if handler_id >= 0: self.get_object_property(handler_id, "ownKeys") else: JsValue.Undefined
+        val trap_fn = _get_fn_id(trap)
+        if trap_fn >= 0:
+            val res = self._invoke_function_with_this(trap_fn, [target], env, handler)?
+            if self.control_thrown:
+                return Ok([])
+            var keys: [text] = []
+            for kv in self._indexed_arg_values(res):
+                keys.push(js_to_string(kv))
+            return Ok(keys)
+        val tid = self._js_prop_id(target)
+        if tid < 0:
+            return Ok([])
+        if self._is_proxy_id(tid):
+            return self._proxy_own_keys(tid, env)
+        Ok(self._own_property_names(tid))
+
+    me _proxy_get_own_prop_desc(proxy_id: i64, prop: text, env: i64) -> JsBrowserResult<JsValue>:
+        val target = self._proxy_unwrap(proxy_id, "getOwnPropertyDescriptor")?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
+        val handler = self.get_object_property(proxy_id, "__simple_proxy_handler")
+        val handler_id = self._js_prop_id(handler)
+        val trap = if handler_id >= 0: self.get_object_property(handler_id, "getOwnPropertyDescriptor") else: JsValue.Undefined
+        val trap_fn = _get_fn_id(trap)
+        if trap_fn >= 0:
+            return self._invoke_function_with_this(trap_fn, [target, JsValue.String(v: prop)], env, handler)
+        val tid = self._js_prop_id(target)
+        if tid >= 0 and self._is_proxy_id(tid):
+            return self._proxy_get_own_prop_desc(tid, prop, env)
+        match self._object_static_call("getOwnPropertyDescriptor", [target, JsValue.String(v: prop)]):
+            Some(r): r
+            None: Ok(JsValue.Undefined)
+
+    me _proxy_get_proto(proxy_id: i64, env: i64) -> JsBrowserResult<JsValue>:
+        val target = self._proxy_unwrap(proxy_id, "getPrototypeOf")?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
+        val handler = self.get_object_property(proxy_id, "__simple_proxy_handler")
+        val handler_id = self._js_prop_id(handler)
+        val trap = if handler_id >= 0: self.get_object_property(handler_id, "getPrototypeOf") else: JsValue.Undefined
+        val trap_fn = _get_fn_id(trap)
+        if trap_fn >= 0:
+            return self._invoke_function_with_this(trap_fn, [target], env, handler)
+        match self._object_static_call("getPrototypeOf", [target]):
+            Some(r): r
+            None: Ok(JsValue.Null)
 
 export use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}

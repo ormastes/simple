@@ -2167,17 +2167,23 @@ impl MirLowering:
                 case _: return false
         false
 
-    me lower_unresolved_array_push(push_recv: LocalId, push_value: HirExpr, wb_kind: i64, wb_base: LocalId, wb_index: LocalId, wb_field_idx: i64) -> LocalId:
-        if not self.local_is_runtime_array(push_recv):
-            if val push_recv_ty = self.local_mir_type_of(push_recv):
+    me lower_unresolved_array_push(push_recv: LocalId, push_value: HirExpr, wb_kind: i64, wb_base: LocalId, wb_index: LocalId, wb_field_idx: i64, copy_chain_head: bool = false) -> LocalId:
+        var actual_recv = push_recv
+        if not self.local_is_runtime_array(actual_recv):
+            if val push_recv_ty = self.local_mir_type_of(actual_recv):
                 if self.borrowed_runtime_array_inner_mir_type(push_recv_ty).?:
-                    self.runtime_array_locals[push_recv.id] = true
-        val push_u64_receiver = self.array_push_receiver_is_u64_v1(push_recv)
-        val push_u8_receiver = self.array_push_receiver_is_u8_v1(push_recv)
-        var push_val_raw = self.option_record_element_payload_v1(push_recv, push_value, self.lower_expr(push_value))
-        if val push_float_literal = self.packed_f64_int_literal_v1(push_recv, push_value.kind):
+                    self.runtime_array_locals[actual_recv.id] = true
+        if copy_chain_head and not self.push_chain_copied:
+            val chain_copy_type = self.local_mir_type_of(actual_recv) ?? MirType(kind: MirTypeKind.Array(MirType.i64(), None))
+            if val copied_chain = self.maybe_copy_array_value(actual_recv, chain_copy_type, true):
+                actual_recv = copied_chain
+                self.push_chain_copied = true
+        val push_u64_receiver = self.array_push_receiver_is_u64_v1(actual_recv)
+        val push_u8_receiver = self.array_push_receiver_is_u8_v1(actual_recv)
+        var push_val_raw = self.option_record_element_payload_v1(actual_recv, push_value, self.lower_expr(push_value))
+        if val push_float_literal = self.packed_f64_int_literal_v1(actual_recv, push_value.kind):
             push_val_raw = push_float_literal
-        self.note_container_elem_type(push_recv, push_val_raw)
+        self.note_container_elem_type(actual_recv, push_val_raw)
         if push_u8_receiver:
             val u8_type = MirType(kind: MirTypeKind.U8)
             var u8_val_local = push_val_raw
@@ -2193,10 +2199,10 @@ impl MirLowering:
             ), call_origin: MirCallOrigin.Runtime)
             var b_u8_push = self.builder
             val u8_bits = b_u8_push.emit_cast(mir_operand_copy(u8_val_local), MirType.i64())
-            b_u8_push.emit_call(u8_push_op, [mir_operand_copy(push_recv), mir_operand_copy(u8_bits)], MirType(kind: MirTypeKind.I8))
+            b_u8_push.emit_call(u8_push_op, [mir_operand_copy(actual_recv), mir_operand_copy(u8_bits)], MirType(kind: MirTypeKind.I8))
             self.builder = b_u8_push
-            self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, push_recv)
-            return push_recv
+            self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, actual_recv)
+            return actual_recv
         if push_u64_receiver:
             # The canonical typed helper owns the storage layout: raw U64
             # lanes in packed arrays, boxed RuntimeValues in ordinary arrays.
@@ -2212,11 +2218,11 @@ impl MirLowering:
             ), call_origin: MirCallOrigin.Runtime)
             var b_push = self.builder
             val push_bits = b_push.emit_cast(mir_operand_copy(push_val_raw), MirType.i64())
-            b_push.emit_call(push_op, [mir_operand_copy(push_recv), mir_operand_copy(push_bits)], MirType(kind: MirTypeKind.I8))
+            b_push.emit_call(push_op, [mir_operand_copy(actual_recv), mir_operand_copy(push_bits)], MirType(kind: MirTypeKind.I8))
             self.builder = b_push
-            self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, push_recv)
-            return push_recv
-        if self.array_receiver_is_f64_v1(push_recv) and self.local_is_raw_f64_v1(push_val_raw):
+            self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, actual_recv)
+            return actual_recv
+        if self.array_receiver_is_f64_v1(actual_recv) and self.local_is_raw_f64_v1(push_val_raw):
             # Packed f64 lane: the provider appends the raw double to a packed
             # array and boxes it itself for an ordinary one.
             val f64_push_op = MirOperand(kind: MirOperandKind.Const(
@@ -2228,10 +2234,10 @@ impl MirLowering:
                 )))
             ), call_origin: MirCallOrigin.Runtime)
             var b_f64_push = self.builder
-            b_f64_push.emit_call(f64_push_op, [mir_operand_copy(push_recv), mir_operand_copy(push_val_raw)], MirType(kind: MirTypeKind.I8))
+            b_f64_push.emit_call(f64_push_op, [mir_operand_copy(actual_recv), mir_operand_copy(push_val_raw)], MirType(kind: MirTypeKind.I8))
             self.builder = b_f64_push
-            self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, push_recv)
-            return push_recv
+            self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, actual_recv)
+            return actual_recv
         val push_val_tagged = self.box_runtime_value(push_val_raw)
         val push_op = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_array_push"),
@@ -2242,10 +2248,10 @@ impl MirLowering:
             )))
         ), call_origin: MirCallOrigin.Runtime)
         var b_push = self.builder
-        b_push.emit_call(push_op, [mir_operand_copy(push_recv), self.aggregate_literal_operand(push_value, push_val_raw, push_val_tagged)], MirType(kind: MirTypeKind.I8))
+        b_push.emit_call(push_op, [mir_operand_copy(actual_recv), self.aggregate_literal_operand(push_value, push_val_raw, push_val_tagged)], MirType(kind: MirTypeKind.I8))
         self.builder = b_push
-        self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, push_recv)
-        push_recv
+        self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, actual_recv)
+        actual_recv
 
     me lower_unresolved_array_insert_v1(receiver_local: LocalId, args: [HirCallArg], wb_kind: i64, wb_base: LocalId, wb_index: LocalId, wb_field_idx: i64) -> LocalId:
         if not self.runtime_array_locals.contains(receiver_local.id):
@@ -3553,6 +3559,8 @@ impl MirLowering:
         mutation because the receiver is loaded as a value copy into a
         temporary (pure-Simple equivalent of Rust seed bug #28).
         """
+        val chain_depth_here = self.push_chain_copy_depth
+        self.push_chain_copy_depth = 0
         self.refuse_struct_key_generic_method_v1(receiver, method, resolution)
         # bracket_slice (HirExpr flag, set only for the bracket form `x[a:b]`)
         # lowers exactly like `.slice` except that a TEXT receiver is cut by
@@ -4973,7 +4981,7 @@ impl MirLowering:
             proven_scalar_receiver, trait_receiver_type, declared_text_receiver,
             predicate_has_custom_owner, chr_has_custom_owner, chr_method_shape,
             prelowered_method_receiver, has_prelowered_method_receiver,
-            wb_kind, wb_base, wb_index, wb_field_idx, wb_receiver)
+            wb_kind, wb_base, wb_index, wb_field_idx, wb_receiver, chain_depth_here)
 
     # The helpers below were split out of lower_method_call verbatim (bug
     # stage2_method_calls_literals_300s_timeout_2026-11-08): per-function
@@ -5906,7 +5914,7 @@ impl MirLowering:
             chr_has_custom_owner: bool, chr_method_shape: bool,
             prelowered_receiver_in: LocalId, has_prelowered_receiver_in: bool,
             wb_kind: i64, wb_base: LocalId, wb_index: LocalId, wb_field_idx: i64,
-            wb_receiver: LocalId) -> LocalId:
+            wb_receiver: LocalId, chain_depth_here: i64 = 0) -> LocalId:
         var prelowered_method_receiver = prelowered_receiver_in
         var has_prelowered_method_receiver = has_prelowered_receiver_in
         if mir_mc_trace_state == 1:
@@ -6272,7 +6280,10 @@ impl MirLowering:
                             case _: ()
                         if nested_value_receiver:
                             if not has_prelowered_method_receiver:
+                                if (method == "push" or method == "append") and args.len() == 1 and chain_depth_here > 1:
+                                    self.push_chain_copy_depth = chain_depth_here - 1
                                 prelowered_method_receiver = self.lower_expr(receiver)
+                                self.push_chain_copy_depth = 0
                                 has_prelowered_method_receiver = true
                             if val nested_receiver_type = self.receiver_declared_or_result_type(receiver, prelowered_method_receiver):
                                 match nested_receiver_type.kind:
@@ -6329,7 +6340,10 @@ impl MirLowering:
                 elif has_prelowered_method_receiver:
                     unresolved_receiver_local = prelowered_method_receiver
                 else:
+                    if (method == "push" or method == "append") and args.len() == 1 and chain_depth_here > 1:
+                        self.push_chain_copy_depth = chain_depth_here - 1
                     unresolved_receiver_local = self.lower_expr(receiver)
+                    self.push_chain_copy_depth = 0
                 if mir_mc_trace_state == 1:
                     eprint("[mir-method-call] unresolved-receiver method={method} local={unresolved_receiver_local.id}\n")
                 var unresolved_struct_name = self.struct_value_syms.get(unresolved_receiver_local.id)
@@ -6503,7 +6517,7 @@ impl MirLowering:
                 if (method == "push" and args.len() == 1) or array_append_alias:
                     return self.lower_unresolved_array_push(
                         unresolved_receiver_local, args[0].value,
-                        wb_kind, wb_base, wb_index, wb_field_idx)
+                        wb_kind, wb_base, wb_index, wb_field_idx, chain_depth_here == 2)
                 if method == "insert" and args.len() == 2 and self.builtin_array_receiver_proven(receiver, unresolved_receiver_local):
                     return self.lower_unresolved_array_insert_v1(unresolved_receiver_local, args, wb_kind, wb_base, wb_index, wb_field_idx)
                 if method == "__plus_merge__" and args.len() == 1:
@@ -6706,11 +6720,11 @@ impl MirLowering:
                         self.builder = b_enum_conv
                         if val enum_conv_local = enum_conv:
                             return enum_conv_local
-                    var conversion_supported = self.local_is_str(unresolved_receiver_local)
+                    var conversion_supported = self.local_is_str(unresolved_receiver_local) or self.runtime_array_locals.contains(unresolved_receiver_local.id) or self.runtime_dict_locals.contains(unresolved_receiver_local.id)
                     if not conversion_supported:
                         if val conversion_type = self.local_mir_type_of(unresolved_receiver_local):
                             match conversion_type.kind:
-                                case MirTypeKind.Bool | MirTypeKind.Char | MirTypeKind.F32 | MirTypeKind.F64 | MirTypeKind.U64 | MirTypeKind.I8 | MirTypeKind.I16 | MirTypeKind.I32 | MirTypeKind.I64 | MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32:
+                                case MirTypeKind.Bool | MirTypeKind.Char | MirTypeKind.F32 | MirTypeKind.F64 | MirTypeKind.U64 | MirTypeKind.I8 | MirTypeKind.I16 | MirTypeKind.I32 | MirTypeKind.I64 | MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.Array(_, _) | MirTypeKind.Slice(_) | MirTypeKind.Dict(_, _):
                                     conversion_supported = true
                                 case _: ()
                     var conversion_receiver = unresolved_receiver_local
@@ -7161,7 +7175,7 @@ impl MirLowering:
                     # push(7) stored raw 7, then read-side `7 >> 3 == 0`).
                     return self.lower_unresolved_array_push(
                         unresolved_receiver_local, args[0].value,
-                        wb_kind, wb_base, wb_index, wb_field_idx)
+                        wb_kind, wb_base, wb_index, wb_field_idx, chain_depth_here == 2)
                 if method == "insert" and args.len() == 2 and self.builtin_array_receiver_proven(receiver, unresolved_receiver_local):
                     return self.lower_unresolved_array_insert_v1(unresolved_receiver_local, args, wb_kind, wb_base, wb_index, wb_field_idx)
                 if method == "concat" and args.len() == 1 and self.builtin_array_receiver_proven(receiver, unresolved_receiver_local):

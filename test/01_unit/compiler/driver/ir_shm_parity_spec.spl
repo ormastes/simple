@@ -280,6 +280,17 @@ describe "IR SHM Lane C gating, pre-Stage-2 fallback, and 1 vs 0 parity":
         expect(strict_ok.unwrap().enabled).to_equal(false)
         expect(strict_ok.unwrap().map_capacity_limit).to_equal(512)
 
+        # The checked integer conversion must agree across seed/self-hosted
+        # frontends and must not turn overflow into a positive policy value.
+        val max_int = driver_ir_shm_policy_parse_v1("map_capacity_limit: 9223372036854775807\n")
+        expect(max_int.valid).to_equal(true)
+        expect(max_int.map_capacity_limit).to_equal(9223372036854775807)
+        val zeros = driver_ir_shm_policy_parse_v1("map_capacity_limit: 000000000000000000000001\n")
+        expect(zeros.valid).to_equal(true)
+        expect(zeros.map_capacity_limit).to_equal(1)
+        for invalid in ["9223372036854775808", "999999999999999999999999", "-1", "+1", "1x", "0"]:
+            expect(driver_ir_shm_policy_parse_v1("map_capacity_limit: " + invalid + "\n").valid).to_equal(false)
+
         # Corrupt / unknown keys / invalid booleans fail closed
         expect(driver_ir_shm_policy_parse_strict_v1("bogus_line_no_colon").is_err()).to_equal(true)
         expect(driver_ir_shm_policy_parse_strict_v1("schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  unknown_key: true\n").is_err()).to_equal(true)
@@ -288,6 +299,21 @@ describe "IR SHM Lane C gating, pre-Stage-2 fallback, and 1 vs 0 parity":
         expect(bad_bool.enabled).to_equal(false)
         expect(bad_bool.require_trailer_sha256).to_equal(true)
         expect(driver_ir_shm_requested_v1(bad_bool).enabled).to_equal(false)
+
+        # Strict nonneg i64 bounds: max i64, leading zero normalization, overflow, zero, nondigit
+        val max_i64_sdn = "schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  map_capacity_limit: 9223372036854775807\n  max_slab_bytes: 00042\n"
+        val max_i64_ok = driver_ir_shm_policy_parse_strict_v1(max_i64_sdn)
+        expect(max_i64_ok.is_ok()).to_equal(true)
+        expect(max_i64_ok.unwrap().map_capacity_limit).to_equal(9223372036854775807)
+        expect(max_i64_ok.unwrap().max_slab_bytes).to_equal(42)
+        expect(driver_ir_shm_policy_parse_strict_v1("schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  map_capacity_limit: 9223372036854775808\n").is_err()).to_equal(true)
+        expect(driver_ir_shm_policy_parse_strict_v1("schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  map_capacity_limit: 99999999999999999999\n").is_err()).to_equal(true)
+        val zero_res = driver_ir_shm_policy_parse_strict_v1("schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  map_capacity_limit: 0\n")
+        expect(zero_res.is_err()).to_equal(true)
+        expect(zero_res.unwrap_err()).to_equal("ir-shm-policy-nonpositive-int:map_capacity_limit")
+        expect(driver_ir_shm_policy_parse_strict_v1("schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  map_capacity_limit: 0000\n").unwrap_err()).to_equal("ir-shm-policy-nonpositive-int:map_capacity_limit")
+        expect(driver_ir_shm_policy_parse_strict_v1("schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  map_capacity_limit: 12x\n").is_err()).to_equal(true)
+        expect(driver_ir_shm_policy_parse_strict_v1("schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  map_capacity_limit: -1\n").is_err()).to_equal(true)
 
         rt_env_set("SIMPLE_IR_SHM", "0")
         driver_ir_shm_memo_reset_v1()

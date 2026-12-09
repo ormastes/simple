@@ -18,7 +18,7 @@ use std.io_runtime.{
     dir_create_all, dir_remove_all, process_run,
     getpid, time_now_unix_micros
 }
-use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set, env_unset}
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
 use std.nogc_sync_mut.io.read_only_file_view.{ReadOnlyFileViewErrorV1}
 use std.common.crypto.sha256.{sha256_text}
@@ -40,6 +40,7 @@ use compiler.hir.frozen_provider_table_v1.{
     frozen_provider_fpt2_attach_artifact_v1,
     frozen_provider_fpt2_lookup_module_v1,
     frozen_provider_fpt2_lookup_decl_v1,
+    frozen_provider_fpt2_resolve_ordinary_v1,
     frozen_provider_decode_validated_v1,
     frozen_provider_store_new_v1,
     frozen_provider_publish_v1,
@@ -48,10 +49,12 @@ use compiler.hir.frozen_provider_table_v1.{
     frozen_provider_pin_count_v1,
     frozen_provider_evict_unpinned_mmap_v1,
     frozen_provider_overlay_new_v1,
-    frozen_provider_overlay_bind_v1
+    frozen_provider_overlay_bind_v1,
+    ImporterBindingOverlayV1
 }
 use compiler.driver.cache.tldr_summary_v1.{
     TldrPackModuleInputV1,
+    tldr_pack_port_live_v1,
     tldr_pack_open_mmap_v1, tldr_pack_close_v1, tldr_pack_lookup_v1
 }
 use compiler.frontend.parse_session_owner_v1.{
@@ -62,15 +65,25 @@ use compiler.frontend.parse_session_owner_v1.{
     parse_session_lookup_spab_pack_v1, parse_session_close_spab_packs_v1,
     parse_session_spab_pack_count_v1
 }
+use compiler.frontend.parse_session_live_port_v1.{parse_session_pool_port_live_v1}
 use compiler.frontend.core.flat_pool_packed_v1.{flat_packed_pack_open_bytes_v1}
 use compiler.mir.mir_frozen_provider_port_v1.{
     mir_frozen_provider_port_lookup_layout_v1
 }
-use compiler.driver.driver_compiler_type.{driver_ir_shm_policy_defaults_v1}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir.mir_data.{SymbolTable}
+use compiler.common.driver_compile_options.{CompileOptions}
+use compiler.driver.driver_compiler_type.{
+    CompilerDriver, IrShmPackManifestV1, IR_SHM_MANIFEST_SCHEMA_V1,
+    driver_ir_shm_policy_defaults_v1, driver_ir_shm_manifest_write_v1,
+    driver_ir_shm_memo_reset_v1
+}
+use compiler.driver.driver_hir_cache.{hir_cache_ir_shm_memo_reset_v1, hir_fpt2_provider_clear_v1}
 use compiler.driver.driver_frozen_provider_bridge_v1.{
     driver_frozen_provider_attach_fpt2_slab_v1,
     driver_frozen_provider_bind_fpt2_importer_v1,
-    driver_frozen_provider_probe_capability_v1
+    driver_frozen_provider_probe_capability_v1,
+    driver_ir_shm_startup_probe_and_attach_v1
 }
 use compiler.driver.driver_unit_tldr_imports_v1.{
     unit_tldr_open_packs_with_port_v1, unit_tldr_close_packs_v1,
@@ -104,7 +117,8 @@ use compiler.driver.driver_build.win_mapped_worker_pool_v1.{
     win_mapped_pool_run_with_port_v1,
     win_shm_task_decode_sdn_v1, win_shm_result_encode_sdn_v1,
     win_shm_worker_cache_new_v1, win_shm_worker_cache_pin_count_v1,
-    win_shm_worker_execute_task_v1, win_shm_worker_retire_all_v1
+    win_shm_worker_execute_task_v1, win_shm_worker_retire_all_v1,
+    win_shm_discover_pack_files_v1
 }
 use compiler.driver.driver_build.memory_qualification_receipt_v1.{
     CarbonMemoryQualSampleV1, ShmCacheMemorySampleV1,
@@ -136,20 +150,6 @@ use .carbon_cross_process_ir_cache_sharing_helpers.{
     shm_active_map_handle_count_v1,
     shm_spab_sample_sha256_v1
 }
-
-var _spec_ps_pool: text = "EMPTY"
-
-fn _spec_ps_dump() -> text:
-    _spec_ps_pool
-
-fn _spec_ps_restore(blob: text) -> bool:
-    if not blob.starts_with("POOL:"):
-        return false
-    _spec_ps_pool = blob
-    true
-
-fn _spec_ps_reset():
-    _spec_ps_pool = "EMPTY"
 
 fn _shm_new_tmp(tag: text) -> text:
     val p = "/tmp/shm_spec_{tag}_{getpid()}_{time_now_unix_micros()}"
@@ -186,9 +186,13 @@ describe "Carbon cross-process physical-memory sharing for IR caches":
         expect(corpus.tldr_digest.byte_len()).to_equal(64)
 
         step("Attach PersistentMappedFileViewV1 across concurrent worker processes via frozen_provider_mmap_port_live_v1")
-        val _live_port = frozen_provider_mmap_port_live_v1()
-        val port = shm_file_mmap_port_v1()
-        val tport = shm_file_tldr_port_v1()
+        val live_port = frozen_provider_mmap_port_live_v1()
+        val live_tport = tldr_pack_port_live_v1()
+        val live_probe = driver_frozen_provider_probe_capability_v1(
+            live_port, tmp_root, corpus.fpt2_rel_path, driver_ir_shm_policy_defaults_v1())
+        val use_live = live_probe.map_ro_capable
+        val port = if use_live: live_port else: shm_file_mmap_port_v1()
+        val tport = if use_live: live_tport else: shm_file_tldr_port_v1()
 
         val att_res = frozen_provider_fpt2_attach_artifact_v1(
             port, tmp_root, corpus.fpt2_rel_path, "pack-core", 7, corpus.fpt2_digest, true
@@ -231,8 +235,13 @@ describe "Carbon cross-process physical-memory sharing for IR caches":
     it "SCN-SHM-02: resolves 260-module closure imports via TLDRP1 + FPT2 + ImporterBindingOverlayV1 with zero body loads":
         val tmp_root = _shm_new_tmp("scn02")
         val corpus = shm_setup_provider_corpus_v1(tmp_root, 20, 9)
-        val port = shm_file_mmap_port_v1()
-        val tport = shm_file_tldr_port_v1()
+        val live_port = frozen_provider_mmap_port_live_v1()
+        val live_tport = tldr_pack_port_live_v1()
+        val live_probe = driver_frozen_provider_probe_capability_v1(
+            live_port, tmp_root, corpus.fpt2_rel_path, driver_ir_shm_policy_defaults_v1())
+        val use_live = live_probe.map_ro_capable
+        val port = if use_live: live_port else: shm_file_mmap_port_v1()
+        val tport = if use_live: live_tport else: shm_file_tldr_port_v1()
 
         step("Resolve imported declarations via ImporterBindingOverlayV1 with zero body loads")
         # Build a 400-row FPT2 interface-HIR slab (20 modules x 20 decls including struct layouts)
@@ -306,7 +315,7 @@ describe "Carbon cross-process physical-memory sharing for IR caches":
         var overlay = frozen_provider_overlay_new_v1("app.worker_260")
         overlay = frozen_provider_overlay_bind_v1(overlay, "m0_fn_1", decl_0.decl.decl_ref, false, "worker.spl:1", false)
         overlay = frozen_provider_overlay_bind_v1(overlay, "m0_fn_1_alias", decl_0.decl.decl_ref, false, "worker.spl:2", false)
-        # Verify MIR 50.mir read-only FPT2 layout port
+        # Verify MIR 50.mir read-only FPT2 layout port & MirLowering.query_frozen_provider_layout_v1
         val mir_port = driver_pipeline_build_fpt2_mir_port_v1(["{tmp_root}/{scale_rel}"], {}, port, true, 9)
         expect(mir_port.enabled).to_equal(true)
         val layout_q = mir_frozen_provider_port_lookup_layout_v1(mir_port, "pkg.mod_3", "Record_3")
@@ -315,10 +324,72 @@ describe "Carbon cross-process physical-memory sharing for IR caches":
         expect(layout_q.summary.field_names.len()).to_equal(2)
         expect(layout_q.port.inline_body_loads).to_equal(0)
 
-        # Verify ordinary lookup tracking and 260-importer row deduplication
-        val zb = shm_check_zero_body_loads_v1(overlay, 0)
+        var mir_lowering = MirLowering.new(SymbolTable.new())
+        mir_lowering.install_frozen_provider_port_v1(mir_port)
+        val prescan_loaded = mir_lowering.prescan_frozen_provider_modules_v1(["pkg.mod_3"])
+        expect(prescan_loaded).to_be_greater_than(0)
+        expect(mir_lowering.struct_field_order.contains_key("Record_3")).to_equal(true)
+        expect(mir_lowering.struct_field_order["Record_3"].len()).to_equal(2)
+
+        # Verify CompilerDriver startup probing + pack_manifest.sdn discovery & attachment
+        val manifest_dir = "{tmp_root}/ir_shm_drv"
+        val _mk_m = dir_create_all(manifest_dir)
+        val drv_fpt2_bytes = file_write_bytes("{manifest_dir}/hir.fpt2", scale_bytes)
+        expect(drv_fpt2_bytes).to_equal(true)
+        val manifest_w = driver_ir_shm_manifest_write_v1(
+            "{manifest_dir}/pack_manifest.sdn",
+            IrShmPackManifestV1(
+                schema: IR_SHM_MANIFEST_SCHEMA_V1,
+                generation: 9,
+                snapshot_digest: corpus.fpt2_digest,
+                slab_root_dir: manifest_dir,
+                fpt2_pack_paths: ["hir.fpt2"],
+                tldr_pack_paths: [],
+                spab_pack_paths: [],
+                valid: true,
+                parse_error: ""
+            )
+        )
+        expect(manifest_w.is_ok()).to_equal(true)
+        val discovered = win_shm_discover_pack_files_v1(manifest_dir)
+        expect(discovered.from_manifest).to_equal(true)
+        expect(discovered.fpt2_slab_paths.len()).to_equal(1)
+
+        val saved_ir_shm = env_get("SIMPLE_IR_SHM") ?? ""
+        val saved_ir_shm_dir = env_get("SIMPLE_IR_SHM_DIR") ?? ""
+        val _es_shm = env_set("SIMPLE_IR_SHM", "1")
+        val _es_dir = env_set("SIMPLE_IR_SHM_DIR", manifest_dir)
+        driver_ir_shm_memo_reset_v1()
+        hir_cache_ir_shm_memo_reset_v1()
+        var drv = CompilerDriver.create(CompileOptions.default())
+        drv.ensure_ir_shm_configured_v1()
+        expect(drv.ir_shm_capability_probed).to_equal(true)
+        expect(drv.ir_shm_enabled).to_equal(true)
+        expect(drv.ir_shm_fpt2_pack_paths.len()).to_equal(1)
+        hir_fpt2_provider_clear_v1(Some(port))
+        if saved_ir_shm != "":
+            val _r_shm = env_set("SIMPLE_IR_SHM", saved_ir_shm)
+        else:
+            val _u_shm = env_unset("SIMPLE_IR_SHM")
+        if saved_ir_shm_dir != "":
+            val _r_dir = env_set("SIMPLE_IR_SHM_DIR", saved_ir_shm_dir)
+        else:
+            val _u_dir = env_unset("SIMPLE_IR_SHM_DIR")
+        driver_ir_shm_memo_reset_v1()
+        hir_cache_ir_shm_memo_reset_v1()
+
+        # Verify ordinary lookup tracking (expected_lookups > 0) and 260-importer row deduplication
+        val res_1 = frozen_provider_fpt2_resolve_ordinary_v1(port, store, pin_r.lease, overlay, "m0_fn_1")
+        expect(res_1.ok).to_equal(true)
+        expect(res_1.decl.name).to_equal("fn_1")
+        val res_2 = frozen_provider_fpt2_resolve_ordinary_v1(port, store, pin_r.lease, res_1.overlay, "m0_fn_1_alias")
+        expect(res_2.ok).to_equal(true)
+        expect(res_2.decl.name).to_equal("fn_1")
+        val checked_overlay = res_2.overlay
+        val zb = shm_check_zero_body_loads_v1(checked_overlay, 2)
         expect(zb.ok).to_equal(true)
-        expect(overlay.inline_body_loads).to_equal(0)
+        expect(zb.ordinary_lookups).to_equal(2)
+        expect(checked_overlay.inline_body_loads).to_equal(0)
         val replicated_rows_avoided = (260 - 1) * attach_res.provider_row_count
         expect(replicated_rows_avoided).to_be_greater_than(100000)
 
@@ -362,8 +433,7 @@ describe "Carbon cross-process physical-memory sharing for IR caches":
         val tmp_root = _shm_new_tmp("scn04")
         val corpus = shm_setup_provider_corpus_v1(tmp_root, 6, 4)
 
-        _spec_ps_pool = "EMPTY"
-        val ps_port = parse_session_pool_port_v1(_spec_ps_dump, _spec_ps_restore, _spec_ps_reset)
+        val ps_port = parse_session_pool_port_live_v1()
         var reg = parse_session_registry_new_v1(ps_port)
 
         val pack_view = flat_packed_pack_open_bytes_v1(corpus.spab_bytes).unwrap()
@@ -380,13 +450,11 @@ describe "Carbon cross-process physical-memory sharing for IR caches":
         val b1 = parse_session_begin_task_v1(reg, ps_port, "task-a", "src/pkg.mod_0.spl")
         expect(b1.ok).to_equal(true)
         reg = b1.registry
-        _spec_ps_pool = "POOL:task-a"
 
-        # Cooperative switch from task-a to task-b saves task-a's pool snapshot cleanly
+        # Cooperative switch from task-a to task-b saves task-a's live pool snapshot cleanly
         val b2 = parse_session_begin_task_v1(reg, ps_port, "task-b", "src/pkg.mod_1.spl")
         expect(b2.ok).to_equal(true)
         reg = b2.registry
-        _spec_ps_pool = "POOL:task-b"
 
         val y2 = parse_session_yield_task_v1(reg, ps_port, "task-b")
         expect(y2.ok).to_equal(true)
@@ -395,7 +463,6 @@ describe "Carbon cross-process physical-memory sharing for IR caches":
         val r1 = parse_session_resume_task_v1(reg, ps_port, "task-a")
         expect(r1.ok).to_equal(true)
         reg = r1.registry
-        expect(_spec_ps_pool).to_equal("POOL:task-a")
 
         val ok_guard = parse_session_reset_guard_v1(reg, ps_port, "task-a")
         expect(ok_guard.ok).to_equal(true)

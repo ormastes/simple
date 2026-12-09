@@ -3,6 +3,7 @@ use std.cli.cli_util.{get_cli_args}
 use std.cli.log_modes.{parse_log_options, log_options_help}
 use app.pkg.install.{PackageInstallLayout, install_package_layout}
 use app.pkg.registry_install_cli.{is_registry_install_request, run_registry_install_command}
+use app.spm.prerelease_policy.{SpmPrereleaseModeV1, parse_prerelease_cli_override_v1}
 use std.nogc_sync_mut.io_runtime.{cwd}
 use std.nogc_sync_mut.io.file_ops.{file_exists}
 use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
@@ -16,6 +17,7 @@ fn print_help():
     print "  --json       Output the actual operation result as JSON"
     print "  --frozen     Require a matching exact package lock"
     print "  --dry-run    Validate inputs and show dependencies without changes"
+    print "  --beta, --rc, --prerelease  Allow Git dependencies pinned to a prerelease version tag"
     print "Dependencies and dev_dependencies are included."
     print "Scoped registry installs accept the same options as simple pkg install."
     for line in log_options_help(): print "  {line}"
@@ -51,15 +53,22 @@ fn main() -> i64:
     for arg in args:
         if arg == "--json" or arg == "--log-mode=json": as_json = true
     val registry_request = is_registry_install_request(args)
+    # Registry requests parse the prerelease flags themselves.
+    val (prerelease_mode, scan) = if registry_request: (SpmPrereleaseModeV1.Inherit, args) else:
+        match parse_prerelease_cli_override_v1(args):
+            case Ok(pair): pair
+            case Err(message):
+                error("install", message)
+                return 1
     var registry_args: [text] = []
     var frozen = false
     var dry_run = false
     var quiet = false
     var index = 0
-    while index < args.len():
-        val arg = args[index]
+    while index < scan.len():
+        val arg = scan[index]
         if arg == "--log-mode" or arg == "--surface" or arg == "--progress":
-            if index + 1 >= args.len():
+            if index + 1 >= scan.len():
                 error("install", "Missing value for {arg}")
                 return 1
             index = index + 1
@@ -88,7 +97,7 @@ fn main() -> i64:
             return 1
     val layout = PackageInstallLayout(manifest_path: manifest,
         lock_path: project + "/package.lock.sdn", view_path: view)
-    match install_package_layout(layout, frozen, dry_run, true, as_json or quiet):
+    match install_package_layout(layout, frozen, dry_run, true, as_json or quiet, prerelease_mode):
         case Err(reason):
             error("install", reason)
             return 1

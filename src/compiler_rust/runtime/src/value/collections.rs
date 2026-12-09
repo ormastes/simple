@@ -2594,10 +2594,10 @@ fn report_tuple_index_oob_under_jit(index: i64, len: i64) {
 }
 
 /// `rt_any_div` / `rt_any_mod` on a zero integer divisor: the interpreter's
-/// error while seed-JIT code runs, the lanes' shared answer 0 otherwise.
+/// error while seed-JIT or sandboxed code runs, the lanes' shared answer 0 otherwise.
 #[cold]
 fn report_div_zero_under_jit(is_modulo: i64) {
-    if super::sffi::config::rt_is_jit_runtime() {
+    if super::sffi::config::rt_is_jit_runtime() || crate::sandbox_exit::thread_armed() {
         rt_trap_div_zero(is_modulo);
     }
 }
@@ -2608,12 +2608,12 @@ fn report_div_zero_under_jit(is_modulo: i64) {
 /// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
 #[no_mangle]
 pub extern "C" fn rt_trap_div_zero(is_modulo: i64) {
+    crate::sandbox_exit::before_fatal_div_zero();
     if is_modulo != 0 {
         eprintln!("error: semantic: modulo by zero");
     } else {
         eprintln!("error[E2001]: division by zero\n  = help: check the divisor before dividing");
     }
-    crate::sandbox_exit::before_fatal();
     std::process::exit(1);
 }
 
@@ -8182,6 +8182,37 @@ pub extern "C" fn rt_slice(collection: RuntimeValue, start: i64, end: i64, step:
                     idx += step;
                 }
 
+                result
+            }
+        }
+        Some(HeapObjectType::Tuple) => {
+            let Some(tup) = get_typed_ptr::<RuntimeTuple>(collection, HeapObjectType::Tuple) else {
+                return RuntimeValue::NIL;
+            };
+            unsafe {
+                let len = (*tup).len as i64;
+                let start = if start < 0 {
+                    (len + start).max(0)
+                } else {
+                    start.min(len)
+                };
+                let end = if end < 0 { (len + end).max(0) } else { end.min(len) };
+                if start >= end {
+                    return rt_tuple_new(0);
+                }
+                let result_len = ((end - start + step - 1) / step) as u64;
+                let result = rt_tuple_new(result_len);
+                if result.is_nil() {
+                    return result;
+                }
+                let src_slice = (*tup).as_slice();
+                let mut idx = start;
+                let mut out = 0u64;
+                while idx < end {
+                    rt_tuple_set(result, out, src_slice[idx as usize]);
+                    out += 1;
+                    idx += step;
+                }
                 result
             }
         }

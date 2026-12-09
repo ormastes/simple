@@ -8,7 +8,8 @@ name: Platform-Wide Tools & MCP RC
 #   - serial_mcp, sj, cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli (extended tools)
 #   - caret, caret_suite, cs, devhub (Wave 1 priority suite via --tools caret_devhub; devhub via --tools devhub)
 #   - caret_suite (caret_suite, cs)
-#   - caret_suite_full (caret, caret_suite, cs, smux, ide, editor, svim, devhub, spm + ide_libs static archives)
+#   - caret_suite_full (caret, caret_suite, cs, smux, ide, editor, svim, devhub, spm, simple_browser + ide_libs static archives)
+#   - simple_browser (headless Simple Browser CLI; in all and caret_suite_full, or alone via --tools simple_browser)
 #   - ide_libs (libsimple_editor, libsimple_gui, libsimple_skia, libsimple_tooling_kernel, libsimple_smux)
 #
 # Platform tier policy (config/ci_platform_tiers.sdn):
@@ -16,6 +17,10 @@ name: Platform-Wide Tools & MCP RC
 #     windows-x86_64, windows-x86_64-msvc
 #   Experimental (continue-on-error: true): darwin-x86_64, windows-aarch64,
 #     linux-riscv64, freebsd-x86_64, freebsd-aarch64, freebsd-riscv64
+#
+# The tool list is cut into shards of `tools_per_job` tools; every
+# (platform, shard) pair is one job, and `publish` merges the shard receipts
+# into one receipt per platform before packaging and qualification.
 #
 # Automatically triggered by `platform-wide-rc.yml` once a platform-wide `simple`
 # RC is published, and also manually dispatchable against any GitHub RC tag.
@@ -35,9 +40,18 @@ on:
         type: string
         default: all
       tools:
-        description: "Tool set: all, core (incl. spm), mcp, caret, devhub, caret_devhub (caret, caret_suite, cs, devhub), caret_suite (caret_suite, cs), caret_suite_full, ide_libs, or comma-separated tool names"
+        description: "Tool set: all, core (incl. spm), mcp, caret, devhub, caret_devhub (caret, caret_suite, cs, devhub), caret_suite (caret_suite, cs), caret_suite_full, ide_libs, or comma-separated tool names (e.g. simple_browser)"
         type: string
         default: all
+      tools_per_job:
+        description: "Tools built per job (a tool takes 60-155 min on hosted runners; a job is capped at 340 min)"
+        type: choice
+        options: ['1', '2', '3', '4']
+        default: '2'
+      producer_fallback:
+        description: "Let a lane whose compiler is missing from simple_rc_tag build with an OLDER RC compiler (false = skip that lane)"
+        type: boolean
+        default: true
       variant:
         description: "Tool binary build variant: release or debug"
         type: choice
@@ -96,6 +110,7 @@ jobs:
       linux_runner: ${{ steps.plan.outputs.linux_runner }}
       darwin_producer_tag: ${{ steps.plan.outputs.darwin_producer_tag }}
       win_msvc_producer_tag: ${{ steps.plan.outputs.win_msvc_producer_tag }}
+      tool_shards_json: ${{ steps.plan.outputs.tool_shards_json }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -110,17 +125,27 @@ jobs:
           INPUT_PLATFORMS: ${{ inputs.platforms || 'all' }}
           INPUT_TOOLS: ${{ inputs.tools || 'all' }}
           INPUT_VARIANT: ${{ inputs.variant || 'release' }}
+          INPUT_TOOLS_PER_JOB: ${{ inputs.tools_per_job || '2' }}
+          INPUT_PRODUCER_FALLBACK: ${{ inputs.producer_fallback != false }}
         run: |
           set -euo pipefail
           tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
-            --jq '[.[].tagName | select(test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$"))]' \
-            | python3 -c 'import json, re, sys; xs=json.load(sys.stdin); key=lambda t: (lambda m: (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if m.group(4) else 1, int(m.group(4) or 0)))(re.search(r"(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$", t)); xs.sort(key=key, reverse=True); print("\n".join(xs))')
+            --jq '.[].tagName | select(test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$"))' \
+            | sh scripts/release/fetch-gh-tools-rc.shs --rank-compiler-producers)
 
           SIMPLE_RC_TAG="$INPUT_SIMPLE_RC_TAG"
           if [ -z "$SIMPLE_RC_TAG" ]; then
             SIMPLE_RC_TAG=$(printf '%s\n' "$tags" | head -n 1)
           fi
           [ -n "$SIMPLE_RC_TAG" ] || { echo "no published rc-* or compiler-v* release found on GitHub" >&2; exit 1; }
+          # Phase-ladder RCs are partial by policy, so a lane whose compiler is
+          # missing from SIMPLE_RC_TAG falls back to an OLDER RC compiler (a
+          # warning names it; the rc.75 MSVC fallback crashed in run
+          # 47953126225). producer_fallback=false admits only SIMPLE_RC_TAG's
+          # own assets and skips a lane without one.
+          if [ "$INPUT_PRODUCER_FALLBACK" != "true" ]; then
+            tags="$SIMPLE_RC_TAG"
+          fi
 
           if [ -n "$INPUT_COMMIT" ]; then
             TARGET_COMMIT=$(git rev-parse --verify "${INPUT_COMMIT}^{commit}")
@@ -128,6 +153,8 @@ jobs:
             TARGET_COMMIT=$(git rev-parse HEAD)
           fi
           printf '%s\n' "$TARGET_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
+          # Keep matrix formatting at the workflow revision. The target owns its tool catalog.
+          . ./scripts/release/platform-tool-shards.shs
           git checkout --detach "$TARGET_COMMIT"
           sh scripts/release/cross-compile-platform-tools.shs --selftest
           sh scripts/release/platform-wide-tools-manifest.shs --selftest
@@ -192,11 +219,12 @@ jobs:
           DARWIN_LIST=""
           FILTERED_LIST=""
           WIN_MSVC="false"
+          tools_plan=""
           for p in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
             [ "$p" = "simpleos-x86_64" ] && continue
-            sh scripts/release/cross-compile-platform-tools.shs \
+            tools_plan=$(sh scripts/release/cross-compile-platform-tools.shs \
               --platform "$p" --compiler /bin/true --out "/tmp/dry-tools-$p" \
-              --tools "$INPUT_TOOLS" --variant "$INPUT_VARIANT" --dry-run >/dev/null
+              --tools "$INPUT_TOOLS" --variant "$INPUT_VARIANT" --dry-run)
             FILTERED_LIST="${FILTERED_LIST:+$FILTERED_LIST,}$p"
             case "$p" in
               darwin-arm64|darwin-x86_64) DARWIN_LIST="${DARWIN_LIST:+$DARWIN_LIST,}$p" ;;
@@ -205,6 +233,16 @@ jobs:
             esac
           done
           PLATFORMS_CSV="$FILTERED_LIST"
+
+          TOOLS_CSV=$(printf '%s\n' "$tools_plan" | sed -n 's/^TOOLS=//p')
+          SHARDS_JSON=$(tool_shards_json "$TOOLS_CSV" "$INPUT_TOOLS_PER_JOB")
+          for _lane in "linux:$LINUX_TAG" "darwin:$DARWIN_TAG" "windows-msvc:$WIN_MSVC_TAG"; do
+            case "${_lane#*:}" in
+              "$SIMPLE_RC_TAG") ;;
+              "") echo "::warning::no ${_lane%%:*} compiler in $SIMPLE_RC_TAG; its lanes are skipped (producer_fallback=$INPUT_PRODUCER_FALLBACK)" ;;
+              *) echo "::warning::${_lane%%:*} lanes build with the OLDER compiler ${_lane#*:}, not $SIMPLE_RC_TAG" ;;
+            esac
+          done
 
           CROSS_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$CROSS_LIST")
           DARWIN_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$DARWIN_LIST")
@@ -221,11 +259,13 @@ jobs:
           echo "linux_runner=$LINUX_RUNNER" >> "$GITHUB_OUTPUT"
           echo "darwin_producer_tag=$DARWIN_TAG" >> "$GITHUB_OUTPUT"
           echo "win_msvc_producer_tag=$WIN_MSVC_TAG" >> "$GITHUB_OUTPUT"
+          echo "tool_shards_json=$SHARDS_JSON" >> "$GITHUB_OUTPUT"
+          echo "Tool shards: $SHARDS_JSON"
           echo "Simple RC: $SIMPLE_RC_TAG | Commit: $TARGET_COMMIT"
           echo "Producers: linux=$LINUX_TAG ($LINUX_PRODUCER_PLATFORM on $LINUX_RUNNER) darwin=$DARWIN_TAG win_msvc=$WIN_MSVC_TAG"
 
   tools-cross:
-    name: Tools & MCP ${{ matrix.platform }}
+    name: Tools & MCP ${{ matrix.platform }} [${{ matrix.shard.id }}/${{ matrix.shard.tools }}]
     needs: resolve
     if: needs.resolve.outputs.cross_platforms_json != '[]' && needs.resolve.outputs.linux_producer_tag != ''
     runs-on: ${{ needs.resolve.outputs.linux_runner }}
@@ -235,8 +275,12 @@ jobs:
     continue-on-error: ${{ !(matrix.platform == 'linux-x86_64' || matrix.platform == 'linux-aarch64' || matrix.platform == 'windows-x86_64') }}
     strategy:
       fail-fast: false
+      # Bounded so the shard fan-out does not hold every hosted runner the
+      # required PR check needs (see the workflow concurrency note).
+      max-parallel: 10
       matrix:
         platform: ${{ fromJSON(needs.resolve.outputs.cross_platforms_json) }}
+        shard: ${{ fromJSON(needs.resolve.outputs.tool_shards_json) }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -374,7 +418,7 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
           SIMPLE_RC_TAG: ${{ needs.resolve.outputs.linux_producer_tag }}
-          INPUT_TOOLS: ${{ inputs.tools || 'all' }}
+          INPUT_TOOLS: ${{ matrix.shard.tools }}
           INPUT_VARIANT: ${{ inputs.variant || 'release' }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
@@ -420,7 +464,7 @@ jobs:
             fi
           fi
       - name: Save tools incremental cache
-        if: always() && steps.tools_cache_prep.outputs.has_cache == 'true'
+        if: always() && matrix.shard.id == '1' && steps.tools_cache_prep.outputs.has_cache == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -430,7 +474,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: platform-tools-${{ matrix.platform }}
+          name: platform-tools-${{ matrix.platform }}-s${{ matrix.shard.id }}
           path: |
             build/platform-tools/out-${{ matrix.platform }}/bin
             build/platform-tools/out-${{ matrix.platform }}/lib
@@ -440,7 +484,7 @@ jobs:
           if-no-files-found: warn
 
   tools-darwin:
-    name: Tools & MCP ${{ matrix.platform }}
+    name: Tools & MCP ${{ matrix.platform }} [${{ matrix.shard.id }}/${{ matrix.shard.tools }}]
     needs: resolve
     if: needs.resolve.outputs.darwin_platforms_json != '[]' && needs.resolve.outputs.darwin_producer_tag != ''
     runs-on: macos-15
@@ -449,8 +493,10 @@ jobs:
     continue-on-error: ${{ matrix.platform != 'darwin-arm64' }}
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
         platform: ${{ fromJSON(needs.resolve.outputs.darwin_platforms_json) }}
+        shard: ${{ fromJSON(needs.resolve.outputs.tool_shards_json) }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -509,7 +555,7 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
           SIMPLE_RC_TAG: ${{ needs.resolve.outputs.darwin_producer_tag }}
-          INPUT_TOOLS: ${{ inputs.tools || 'all' }}
+          INPUT_TOOLS: ${{ matrix.shard.tools }}
           INPUT_VARIANT: ${{ inputs.variant || 'release' }}
           BUILD_THREADS: 1
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
@@ -552,7 +598,7 @@ jobs:
             fi
           fi
       - name: Save tools incremental cache
-        if: always() && steps.macos_tools_cache_prep.outputs.has_cache == 'true'
+        if: always() && matrix.shard.id == '1' && steps.macos_tools_cache_prep.outputs.has_cache == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -562,7 +608,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: platform-tools-${{ matrix.platform }}
+          name: platform-tools-${{ matrix.platform }}-s${{ matrix.shard.id }}
           path: |
             build/platform-tools/out-${{ matrix.platform }}/bin
             build/platform-tools/out-${{ matrix.platform }}/lib
@@ -572,11 +618,16 @@ jobs:
           if-no-files-found: warn
 
   tools-windows-msvc:
-    name: Tools & MCP windows-x86_64-msvc
+    name: Tools & MCP windows-x86_64-msvc [${{ matrix.shard.id }}/${{ matrix.shard.tools }}]
     needs: resolve
     if: needs.resolve.outputs.win_msvc_enabled == 'true' && needs.resolve.outputs.win_msvc_producer_tag != ''
     runs-on: windows-2025
     timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        shard: ${{ fromJSON(needs.resolve.outputs.tool_shards_json) }}
     defaults:
       run:
         shell: bash
@@ -674,7 +725,7 @@ jobs:
         timeout-minutes: 300
         env:
           SIMPLE_RC_TAG: ${{ needs.resolve.outputs.win_msvc_producer_tag }}
-          INPUT_TOOLS: ${{ inputs.tools || 'all' }}
+          INPUT_TOOLS: ${{ matrix.shard.tools }}
           INPUT_VARIANT: ${{ inputs.variant || 'release' }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
@@ -716,7 +767,7 @@ jobs:
             fi
           fi
       - name: Save tools incremental cache
-        if: always() && steps.winmsvc_tools_cache_prep.outputs.has_cache == 'true'
+        if: always() && matrix.shard.id == '1' && steps.winmsvc_tools_cache_prep.outputs.has_cache == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -726,7 +777,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: platform-tools-windows-x86_64-msvc
+          name: platform-tools-windows-x86_64-msvc-s${{ matrix.shard.id }}
           path: |
             build/platform-tools/out-windows-x86_64-msvc/bin
             build/platform-tools/out-windows-x86_64-msvc/lib
@@ -756,7 +807,85 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           pattern: platform-tools-*
-          path: build/platform-tools/in
+          path: build/platform-tools/shards
+      # Rebuild the one-receipt-per-platform layout the packaging step and
+      # platform-wide-tools-manifest.shs read. Totals come from the PLANNED
+      # shards, so a shard that was killed before writing its receipt counts as
+      # failed tools instead of disappearing from the merged receipt.
+      - name: Merge shard artifacts into one receipt per platform
+        env:
+          PLATFORMS_CSV: ${{ needs.resolve.outputs.platforms_csv }}
+          TOOL_SHARDS_JSON: ${{ needs.resolve.outputs.tool_shards_json }}
+        run: |
+          set -euo pipefail
+          src=build/platform-tools/shards
+          mkdir -p build/platform-tools/in
+          printf '%s' "$TOOL_SHARDS_JSON" \
+            | python3 -c 'import json, sys; [print(s["id"], s["tools"]) for s in json.load(sys.stdin)]' \
+            > build/platform-tools/shards.txt
+          [ -s build/platform-tools/shards.txt ]
+          field() { sed -n "s/^$2: //p" "$1" | tail -1; }
+          for platform in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
+            dst="build/platform-tools/in/platform-tools-$platform"
+            rows="build/platform-tools/rows-$platform.txt"
+            : > "$rows"
+            head=""; ok=0; fail=0; total=0
+            while read -r sid stools; do
+              planned=$(printf '%s\n' "$stools" | tr ',' '\n' | grep -c .)
+              total=$((total + planned))
+              sdir="$src/platform-tools-$platform-s$sid"
+              r="$sdir/receipt.sdn"
+              if [ ! -f "$r" ] || [ -L "$r" ]; then
+                fail=$((fail + planned))
+                for t in $(printf '%s' "$stools" | tr ',' ' '); do
+                  printf '  - tool: %s\n    kind: unknown\n    artifact: none\n    status: missing_shard_receipt\n    sha256: none\n' "$t" >> "$rows"
+                done
+                continue
+              fi
+              if [ -z "$head" ]; then
+                head=$r
+              elif [ "$(field "$r" source_revision)" != "$(field "$head" source_revision)" ] ||
+                   [ "$(field "$r" compiler_sha256)" != "$(field "$head" compiler_sha256)" ]; then
+                echo "shard $sid of $platform was built from a different source or compiler" >&2
+                exit 1
+              fi
+              [ "$(field "$r" platform)" = "$platform" ] || { echo "shard $sid of $platform carries another platform's receipt" >&2; exit 1; }
+              s_ok=$(field "$r" tool_ok_count)
+              case "$s_ok" in ''|*[!0-9]*) s_ok=0 ;; esac
+              [ "$s_ok" -le "$planned" ] || { echo "shard $sid of $platform reports more tools than planned" >&2; exit 1; }
+              ok=$((ok + s_ok))
+              fail=$((fail + planned - s_ok))
+              sed '1,/^tools:$/d' "$r" >> "$rows"
+              mkdir -p "$dst/bin"
+              for f in "$sdir"/bin/* "$sdir"/lib/*; do
+                [ -f "$f" ] || continue
+                # A killed shard can leave a half-written binary: only files the
+                # build finished (it writes the .sha256 last) are packaged.
+                case "$f" in
+                  */bin/STATUS|*.sha256) ;;
+                  *) [ -f "$f.sha256" ] || continue ;;
+                esac
+                case "$f" in
+                  */bin/STATUS) cat "$f" >> "$dst/bin/STATUS" ;;
+                  */lib/*) mkdir -p "$dst/lib"; cp "$f" "$dst/lib/" ;;
+                  *) cp "$f" "$dst/bin/" ;;
+                esac
+              done
+            done < build/platform-tools/shards.txt
+            [ -n "$head" ] || continue
+            overall=ok
+            if [ "$ok" -eq 0 ]; then overall=failed; elif [ "$fail" -gt 0 ]; then overall=partial; fi
+            {
+              sed '/^overall_status: /,$d' "$head"
+              echo "overall_status: $overall"
+              echo "tool_ok_count: $ok"
+              echo "tool_fail_count: $fail"
+              echo "tool_total_count: $total"
+              echo "tools:"
+              cat "$rows"
+            } > "$dst/receipt.sdn"
+            echo "merged $platform: $ok/$total ok ($overall)"
+          done
       - name: Select immutable tools RC tag
         id: tag
         env:

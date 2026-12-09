@@ -55,6 +55,14 @@ fn _is_error(v: CellValue) -> bool:
         _:
             return false
 
+fn _err_msg(v: CellValue) -> text:
+    """Error message of an ErrorVal, or "" for any non-error value."""
+    match v:
+        CellValue.ErrorVal(message):
+            return message
+        _:
+            return ""
+
 fn _grid_text(g: [[text]]) -> text:
     var rows: [text] = []
     for row in g:
@@ -194,6 +202,55 @@ describe "Calc circular references":
         step("An acyclic direct evaluation right after still returns its number")
         # oracle: 5*2 — the cycle flag must not leak into the next evaluation
         expect(_num(evaluate_formula("C1*2", sh))).to_equal(10.0)
+
+    it "reports a cycle through MAXA as circular from either cell of the cycle":
+        # @req REQ-WP13-012
+        step("Build A1=MAXA(B1), B1=A1+1 and evaluate each cell directly")
+        var sh = Sheet.new("maxa_cycle")
+        sh.set_value("A1", "=MAXA(B1)")
+        sh.set_value("B1", "=A1+1")
+        # oracle: x = max(x+1) has no finite value; the answer must not
+        # depend on which cell of the cycle the evaluation starts from.
+        expect(_err_msg(evaluate_formula("A1", sh))).to_equal("Circular reference")
+        expect(_err_msg(evaluate_formula("B1", sh))).to_equal("Circular reference")
+
+    it "reports a cycle through OFFSET and INDIRECT as circular from either cell":
+        # @req REQ-WP13-012
+        step("Build A1=OFFSET(B1,0,0)+0, B1=A1+1 and C1=INDIRECT(\"D1\")*1, D1=C1+1")
+        var sh = Sheet.new("ref_cycle")
+        sh.set_value("A1", "=OFFSET(B1,0,0)+0")
+        sh.set_value("B1", "=A1+1")
+        sh.set_value("C1", "=INDIRECT(\"D1\")*1")
+        sh.set_value("D1", "=C1+1")
+        # oracle: x = x + 1 has no finite value (Excel reports a circular reference)
+        expect(_err_msg(evaluate_formula("A1", sh))).to_equal("Circular reference")
+        expect(_err_msg(evaluate_formula("B1", sh))).to_equal("Circular reference")
+        expect(_err_msg(evaluate_formula("C1", sh))).to_equal("Circular reference")
+        expect(_err_msg(evaluate_formula("D1", sh))).to_equal("Circular reference")
+
+    it "never labels a long acyclic chain as a circular reference":
+        # @req REQ-WP13-013
+        step("Build A1=1 and A(n)=A(n-1)+1 for n=2..40")
+        var sh = Sheet.new("chain40")
+        sh.set_value("A1", "1")
+        var n = 2
+        while n <= 40:
+            sh.set_value("A{n}", "=A{n - 1}+1")
+            n = n + 1
+        step("Evaluate the chain tip directly: either its value or a nesting-depth error")
+        val tip = evaluate_formula("A40", sh)
+        # oracle: the chain is acyclic, so "Circular reference" is a mislabel;
+        # direct evaluation is depth-bounded (MAX_EVAL_DEPTH), so it yields
+        # 40 (=1+39) or the distinct nesting-depth error.
+        expect(_err_msg(tip) == "Circular reference").to_equal(false)
+        expect(_num(tip) == 40.0 or _err_msg(tip) == "Formula nesting too deep").to_equal(true)
+        step("The recalc driver settles the whole chain")
+        sh = recalculate_formula_cells(sh)
+        expect(_disp(sh, "A40")).to_equal("40")  # oracle: 1 + 39 increments
+        step("A real cycle on the same sheet is still reported as circular")
+        sh.set_value("B1", "=B2")
+        sh.set_value("B2", "=B1")
+        expect(_err_msg(evaluate_formula("B1", sh))).to_equal("Circular reference")
 
 describe "Calc matrix functions on std.linalg":
 

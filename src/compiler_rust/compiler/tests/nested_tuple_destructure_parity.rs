@@ -98,3 +98,25 @@ fn nested_destructuring_shapes_and_loop_control_on_both_engines() {
         ),
     ]);
 }
+
+#[test]
+fn tuple_slice_destructuring_on_both_engines() {
+    check_both(&[
+        (
+            "fn main() -> i64:\n    val t = (10, 20, 30, 40)\n    val (a, b, c) = t[0:3]\n    a * 100 + b * 10 + c\n",
+            1230,
+        ),
+        (
+            "fn main() -> i64:\n    val t = (1, \"hi\", 4, 9)\n    val (s, n) = t[1:3]\n    if s == \"hi\" and n == 4:\n        return 1\n    0\n",
+            1,
+        ),
+        (
+            "fn main() -> i64:\n    val t = (2, 4, 6, 8, 10)\n    val (a, b, c) = t[0:5:2]\n    a * 100 + b * 10 + c\n",
+            270,
+        ),
+        (
+            "fn main() -> i64:\n    val t = (10, 20, 30, 40)\n    val start = 1\n    val stop = 4\n    val (a, b, c) = t[start:stop]\n    a + b + c\n",
+            90,
+        ),
+    ]);
+}

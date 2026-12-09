@@ -4,6 +4,14 @@ Source: [release/1.0.0 at dae46671801b](https://github.com/ormastes/simple/tree/
 
 The [SDN companion](completion_c2_release_literal_reachability_2026-12-09.sdn) records 11 release/workflow roots, 247 inline run steps, 135 action references, 1,773 distinct literal candidate nodes and 2,758 source-step/path edges. These are **source evidence, not an executed process tree**. There are 114 distinct existing literal target paths referenced directly from the run blocks. 205 run blocks have a job or step condition; six contain a textual generated-script/heredoc hint. No selected action row has a relative local-action reference.
 
+### Executed port of the release tool shard planner
+
+The platform tools RC resolver loads the SHS matrix formatter from the workflow revision before checking out the selected source commit. Each selected platform then runs that target's existing `cross-compile-platform-tools.shs --dry-run`. Its `TOOLS=` line supplies the ordered, resolved tool keys. The formatter keeps adjacent `caret_suite,cs` entries together. Cross, Darwin and Windows MSVC jobs consume the resulting JSON.
+
+The first candidate bound the new flag to the target's helper. Older targets lack that flag. Its 52 parity comparisons and six workflow-fragment cases covered the candidate's local catalog only. The retained [initial comparison](completion_c2_platform_tool_shards_2026-12-09.sdn) records that candidate. The corrected focused test uses two Git revisions and an alias defined only in the historical target.
+
+A separate sparse Git clone replayed the corrected workflow's formatter load, detached checkout, dry-run and output against the actual historical target `f98766763c87`. That target rejected the candidate's new flag and lacked the formatter file. All 52 comparisons produced the same shard JSON bytes as the historical Python planner. Two valid dispatches wrote the expected workflow output and five invalid dispatches exited with an empty output file. [Historical-target checkout receipt](completion_c2_platform_tool_shards_checkout_2026-12-09.sdn)
+
 | Entry workflow | Inline run blocks | Action references | Distinct literal targets in run blocks |
 |---|---:|---:|---:|
 | bootstrap-sanity-evidence | 3 | 1 | 3 |
@@ -108,3 +116,35 @@ with dest.open('w') as f:
  table('literal_edges_by_origin',['source','job','step','target'],sorted(edges))
 print('roots',len(roots),'steps',len(steps),'actions',len(actions),'nodes',len(nodes),'edges',len(edges),'kinds',dict(counts),'tracked',dict(all_by_type))
 ```
+
+## Published compiler producer order in the platform tools workflow
+
+The platform tools RC resolver reads up to 100 release names and orders the eligible compiler producers before it checks their assets for Linux, Darwin, and Windows MSVC. Its `gh --jq` expression retains the existing tag eligibility pattern. The SHS release discovery owner orders the resulting tag lines by major, minor, patch, stable-release status, and RC number. Equal versions retain API order, including aliases with different prefixes or leading zeroes.
+
+The pinned Python and SHS implementations emitted identical bytes for 11 fixtures containing 152 release names. Eight offline runs of the old and new workflow fragments checked automatic selection, caller-specified tags, fallback and failure. Both stopped before selecting a tag on query failure. In that case the new pipeline preserved the simulated query exit 13, while the old Python JSON parser exited 1. The existing release-discovery selftest also passed with new positive and malformed-input controls. The separate platform RC workflow checks out a caller-selected target for its producer jobs, so it retains its historical sorting path. Evidence covers offline selection through the resolver; live publication, downloads and cross-compilation were outside this run. [Source identities, fixture digests and replay receipts](completion_c2_compiler_producer_order_2026-12-09.sdn)
+
+### Executed Linux Stage2 producer identity writer port
+
+The `build-binaries.yml` Linux Stage2 Hello qualification step now calls
+`scripts/check/write-item5-phase2-producer-identity.shs` instead of the
+first-party inline Python SHA-256/JSON writer. It retains the existing JSON
+wire schema consumed by `scripts/check/lib/item5-hello-receipt.py`, including
+sorted field order, spaces and the final LF. The writer uses the Linux job's
+existing `sha256sum` primitive, hashing stdin to avoid filename escape
+ambiguity. Source commit/tree IDs are validated against the consumer's
+existing lowercase 40/64-hex contract before any output is created.
+
+The exact prior Python body was extracted from release `88aadd7e6a3c` and
+workflow blob `1171662b3da1`. Thirteen in-contract old/new fixtures matched
+exit status, file/directory/absent state and output bytes: seven success
+cases (binary/empty data, unusual filenames, symlink input, 40/64-hex IDs)
+and six failures (missing/directory inputs, invalid output directory or
+missing parent). Input failure truncates a stale output, leaving no partial
+success JSON, as the prior writer did. Stderr text was retained separately,
+not compared. The new helper also rejects out-of-contract malformed OIDs
+before touching existing output; the historical writer accepted these, but
+the downstream receipt consumer already rejects them. The standalone SHS
+regression test and the exact current workflow run-block shell syntax check
+both exit 0. [Parity receipt](completion_c2_item5_phase2_producer_identity_2026-12-09.sdn)
+records each output identity. This removes one inline Python writer, not the
+separate receipt consumer or deployed Stage2/installed toolchain dependencies.

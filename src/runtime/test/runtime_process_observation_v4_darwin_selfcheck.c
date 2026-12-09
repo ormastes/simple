@@ -239,15 +239,18 @@ static void check_unavailable_process_apis(SplArray* request) {
 }
 static void check_direct_unsupported_receipts(void) {
     const char* argv[] = {"selfcheck", NULL};
+    const char* true_argv[] = {"true", NULL};
     const uint8_t input[] = {1, 2, 3};
     RtOwnedProcessTokenV2 token = {UINT64_MAX, UINT64_MAX};
     RtOwnedProcessStartReceiptV2 start;
     memset(&start, 0xa5, sizeof(start));
-    assert(!rt_process_owned_start_v2("x", argv, 1, 1, 64, &token, &start));
+    /* V2 is now enabled on Darwin: invalid arguments fail closed with EINVAL. */
+    assert(!rt_process_owned_start_v2(NULL, argv, 1, 1, 64, &token, &start));
     assert(token.high == 0 && token.low == 0);
     assert(start.version == RT_OWNED_PROCESS_ASYNC_VERSION && start.accepted == 0 &&
-           start.runtime_error == ENOTSUP);
+           start.runtime_error == EINVAL);
 
+    /* V3 remains ENOTSUP on Darwin. */
     token.high = token.low = UINT64_MAX;
     assert(!rt_process_owned_start_v3("x", argv, input, sizeof(input), 1, 1, 64,
                                      &token, &start));
@@ -261,8 +264,9 @@ static void check_direct_unsupported_receipts(void) {
     assert(start.version == RT_OWNED_PROCESS_INPUT_VERSION && start.accepted == 0 &&
            start.runtime_error == ENOTSUP);
 
+    /* Unknown V2 token fails closed with ESTALE. */
     token.high = 11; token.low = 22;
-    char out[8] = {0}, err[8] = {0};
+    char out[64] = {0}, err[64] = {0};
     RtOwnedProcessPollReceiptV2 poll;
     memset(&poll, 0xa5, sizeof(poll));
     assert(!rt_process_owned_poll_v2(token, 0, out, sizeof(out), err, sizeof(err), &poll));
@@ -273,30 +277,30 @@ static void check_direct_unsupported_receipts(void) {
            poll.stdout_bytes_seen == 0 && poll.stderr_bytes_seen == 0 &&
            poll.stdout_bytes_kept == 0 && poll.stderr_bytes_kept == 0 &&
            poll.stdout_bytes_delivered == 0 && poll.stderr_bytes_delivered == 0 &&
-           poll.runtime_error == ENOTSUP);
+           poll.runtime_error == ESTALE);
 
     RtOwnedProcessCancelReceipt cancel;
     memset(&cancel, 0xa5, sizeof(cancel));
     assert(!rt_process_owned_cancel_v2(token, &cancel));
     assert(cancel.version == RT_OWNED_PROCESS_ASYNC_VERSION && cancel.slot == 0 &&
            cancel.generation == 0 && cancel.pid == 0 && cancel.start_identity == 0 &&
-           cancel.accepted == 0 && cancel.term_sent == 0 && cancel.runtime_error == ENOTSUP);
+           cancel.accepted == 0 && cancel.term_sent == 0 && cancel.runtime_error == ESTALE);
 
     RtOwnedProcessResultV2 result;
     memset(&result, 0xa5, sizeof(result));
     assert(!rt_process_owned_result_v2(token, &result));
     assert(result.version == RT_OWNED_PROCESS_ASYNC_VERSION && result.pid == 0 &&
-           result.process_group_id == 0 && result.start_identity == 0 && result.exit_code == -1 &&
+           result.process_group_id == 0 && result.start_identity == 0 && result.exit_code == 0 &&
            result.timed_out == 0 && result.cancel_requested == 0 && result.term_sent == 0 &&
            result.kill_sent == 0 && result.identity_revalidated == 0 && result.reaped == 0 &&
            result.stdout_truncated == 0 && result.stderr_truncated == 0 &&
            result.stdout_bytes_seen == 0 && result.stderr_bytes_seen == 0 &&
            result.stdout_bytes_kept == 0 && result.stderr_bytes_kept == 0 &&
-           result.runtime_error == ENOTSUP);
+           result.runtime_error == ESTALE);
     memset(&result, 0xa5, sizeof(result));
     assert(!rt_process_owned_collect_v2(token, &result));
     assert(result.version == RT_OWNED_PROCESS_ASYNC_VERSION && result.pid == 0 &&
-           result.exit_code == -1 && result.reaped == 0 && result.runtime_error == ENOTSUP);
+           result.exit_code == 0 && result.reaped == 0 && result.runtime_error == ESTALE);
 
     RtOwnedProcessInputReceiptV3 input_receipt;
     memset(&input_receipt, 0xa5, sizeof(input_receipt));
@@ -307,33 +311,34 @@ static void check_direct_unsupported_receipts(void) {
            input_receipt.reaped == 0 && input_receipt.runtime_error == ENOTSUP);
     for (int i = 0; i < 32; i++) assert(input_receipt.input_sha256[i] == 0);
 
+    /* Sync bounded + observed bounded run cleanly on Darwin and fail closed on bad args. */
     RtOwnedProcessReceipt sync_receipt;
     memset(&sync_receipt, 0xa5, sizeof(sync_receipt));
-    assert(!rt_process_run_owned_bounded("x", argv, 1, 64, out, sizeof(out),
+    assert(!rt_process_run_owned_bounded("x", argv, -1, 64, out, sizeof(out),
                                          err, sizeof(err), &sync_receipt));
     assert(sync_receipt.version == RT_OWNED_PROCESS_RECEIPT_VERSION &&
-           sync_receipt.slot == 0 && sync_receipt.generation == 0 && sync_receipt.pid == 0 &&
-           sync_receipt.process_group_id == 0 && sync_receipt.start_identity == 0 &&
-           sync_receipt.stdout_bytes_seen == 0 && sync_receipt.stderr_bytes_seen == 0 &&
-           sync_receipt.stdout_bytes_kept == 0 && sync_receipt.stderr_bytes_kept == 0 &&
-           sync_receipt.exit_code == -1 && sync_receipt.timed_out == 0 &&
-           sync_receipt.term_sent == 0 && sync_receipt.kill_sent == 0 &&
-           sync_receipt.identity_revalidated == 0 && sync_receipt.reaped == 0 &&
-           sync_receipt.stdout_truncated == 0 && sync_receipt.stderr_truncated == 0 &&
-           sync_receipt.runtime_error == ENOTSUP);
+           sync_receipt.exit_code == -1 && sync_receipt.runtime_error == EINVAL);
+
+    memset(&sync_receipt, 0xa5, sizeof(sync_receipt));
+    assert(rt_process_run_owned_bounded("/usr/bin/true", true_argv, 2000, 64,
+                                        out, sizeof(out), err, sizeof(err), &sync_receipt));
+    assert(sync_receipt.version == RT_OWNED_PROCESS_RECEIPT_VERSION &&
+           sync_receipt.pid > 0 && sync_receipt.process_group_id == sync_receipt.pid &&
+           sync_receipt.start_identity != 0 && sync_receipt.exit_code == 0 &&
+           sync_receipt.reaped == 1 && sync_receipt.runtime_error == 0);
+
     RtOwnedProcessObservationV1 observation;
     memset(&sync_receipt, 0xa5, sizeof(sync_receipt));
     memset(&observation, 0xa5, sizeof(observation));
-    assert(!rt_process_run_owned_observed_bounded("x", argv, 1, 64, out, sizeof(out),
-            err, sizeof(err), &sync_receipt, &observation));
+    assert(rt_process_run_owned_observed_bounded("/usr/bin/true", true_argv, 2000, 64,
+            out, sizeof(out), err, sizeof(err), &sync_receipt, &observation));
     assert(sync_receipt.version == RT_OWNED_PROCESS_RECEIPT_VERSION &&
-           sync_receipt.exit_code == -1 && sync_receipt.runtime_error == ENOTSUP);
+           sync_receipt.exit_code == 0 && sync_receipt.reaped == 1 &&
+           sync_receipt.runtime_error == 0);
     assert(observation.version == RT_OWNED_PROCESS_OBSERVATION_VERSION &&
-           observation.evidence_flags == 0 && observation.user_cpu_ms == 0 &&
-           observation.system_cpu_ms == 0 && observation.peak_direct_child_rss_bytes == 0 &&
-           observation.peak_tree_charge_bytes == 0 && observation.io_read_bytes == 0 &&
-           observation.io_write_bytes == 0 && observation.pids_peak == 0 &&
-           observation.termination_signal == 0 && observation.runtime_error == ENOTSUP);
+           (observation.evidence_flags & RT_PROCESS_EVIDENCE_DIRECT_CHILD_RUSAGE) != 0 &&
+           observation.peak_direct_child_rss_bytes > 0 &&
+           observation.termination_signal == 0 && observation.runtime_error == 0);
 }
 
 int main(void) {

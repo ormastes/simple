@@ -10,7 +10,7 @@ to run <script> tag content as Simple language code.
 
 #![allow(REQC001)]
 
-use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode, BeDomEvent}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode, BeDomEvent, be_dom_has_class_token}
 use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{
     DomDocumentGeneration, DomNodeRoute, DomIdentityIndex
 }
@@ -18,9 +18,13 @@ use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
     be_dom_node_for_route, be_dom_path_for_route,
     be_dom_apply_default_action_to_route,
     be_dom_apply_default_action_to_route_without_focus,
-    be_dom_submit_form_owner_route, be_dom_set_children
+    be_dom_submit_form_owner_route, be_dom_set_children,
+    be_dom_get_classes
 }
 use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{
+    DomCapabilityContext, DomCapabilitySet
+}
 use std.gc_async_mut.gpu.browser_engine.script.event_loop.{ScriptEventLoop}
 use std.gc_async_mut.gpu.browser_engine.script.script_runner.{
     ScriptRunner, run_script, run_script_file
@@ -30,51 +34,89 @@ use std.gc_async_mut.gpu.browser_engine.script.event_api.{event_dispatch_route}
 use std.gc_async_mut.gpu.browser_engine.script.network_api.{ScriptFetchRequest,
     ScriptFetchResponse, fetch_send, script_fetch_to_net_request,
     script_response_from_net}
-use std.gc_async_mut.gpu.browser_engine.script.dom_api.{node_set_text_content,
-    node_class_list_add, node_class_list_remove, node_class_list_contains}
 
-pub fn script_host_apply_event_action(node: BeDomNode, action: text) -> BeDomNode:
-    """Apply one deterministic listener action to the target DOM node."""
+fn _script_host_add_class_ctx(node: BeDomNode, cls: text, mut ctx: DomCapabilityContext) -> (BeDomNode, DomCapabilityContext):
+    if cls == "":
+        return (node, ctx)
+    val raw = ctx.get_attribute(node, "class")
+    if ctx.denied != "":
+        return (node, ctx)
+    if not raw.found or raw.value == "":
+        return (ctx.set_attribute(node, "class", cls), ctx)
+    if be_dom_has_class_token(raw.value, cls):
+        return (node, ctx)
+    val trimmed = raw.value.trim()
+    val updated = if trimmed == "": cls else: trimmed + " " + cls
+    (ctx.set_attribute(node, "class", updated), ctx)
+
+fn _script_host_remove_class_ctx(node: BeDomNode, cls: text, mut ctx: DomCapabilityContext) -> (BeDomNode, DomCapabilityContext):
+    if cls == "":
+        return (node, ctx)
+    val raw = ctx.get_attribute(node, "class")
+    if ctx.denied != "" or not raw.found or raw.value == "" or not be_dom_has_class_token(raw.value, cls):
+        return (node, ctx)
+    if raw.value == cls:
+        return (ctx.set_attribute(node, "class", ""), ctx)
+    val classes = be_dom_get_classes(node)
+    var new_classes: [text] = []
+    var j = 0
+    while j < classes.len():
+        if classes[j] != cls and classes[j] != "":
+            new_classes.push(classes[j])
+        j = j + 1
+    (ctx.set_attribute(node, "class", new_classes.join(" ")), ctx)
+
+fn _script_host_apply_event_action_ctx(node: BeDomNode, action: text, mut ctx: DomCapabilityContext) -> (BeDomNode, DomCapabilityContext):
+    """Apply one deterministic listener action through `DomCapabilityContext`."""
     if action.starts_with("set-text:"):
-        return node_set_text_content(node, action.substring(9, action.byte_len()))
+        return (ctx.set_text(node, action.substring(9, action.byte_len()), 0), ctx)
     if action.starts_with("set-attr:"):
         val payload = action.substring(9, action.byte_len())
         val separator = payload.index_of("=")
         if separator >= 0:
-            var next = node
-            next.set_attr(payload.substring(0, separator), payload.substring(separator + 1, payload.byte_len()))
-            return next
-        return node
+            val name = payload.substring(0, separator)
+            val value = payload.substring(separator + 1, payload.byte_len())
+            return (ctx.set_attribute(node, name, value), ctx)
+        return (node, ctx)
     if action.starts_with("remove-attr:"):
-        var next = node
-        next.remove_attr(action.substring(12, action.byte_len()))
-        return next
+        return (ctx.remove_attribute(node, action.substring(12, action.byte_len())), ctx)
     if action.starts_with("add-class:"):
-        return node_class_list_add(node, action.substring(10, action.byte_len()))
+        return _script_host_add_class_ctx(node, action.substring(10, action.byte_len()), ctx)
     if action.starts_with("remove-class:"):
-        return node_class_list_remove(node, action.substring(13, action.byte_len()))
+        return _script_host_remove_class_ctx(node, action.substring(13, action.byte_len()), ctx)
     if action.starts_with("toggle-class:"):
         val cls = action.substring(13, action.byte_len())
-        if node_class_list_contains(node, cls):
-            return node_class_list_remove(node, cls)
-        return node_class_list_add(node, cls)
-    node
+        val raw = ctx.get_attribute(node, "class")
+        if ctx.denied != "":
+            return (node, ctx)
+        if raw.found and be_dom_has_class_token(raw.value, cls):
+            return _script_host_remove_class_ctx(node, cls, ctx)
+        return _script_host_add_class_ctx(node, cls, ctx)
+    (node, ctx)
 
-pub fn script_host_apply_action_to_route(
+pub fn script_host_apply_event_action(node: BeDomNode, action: text) -> BeDomNode:
+    """Apply one deterministic listener action to the target DOM node."""
+    val ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+    val (next, _ctx) = _script_host_apply_event_action_ctx(node, action, ctx)
+    next
+
+fn _script_host_apply_action_to_route_ctx(
     root: BeDomNode, index: DomIdentityIndex, route: DomNodeRoute,
-    action: text, default_action: bool, allow_focus: bool = true
-) -> BeDomNode:
-    """Apply a route-authorized action by rebuilding only its ancestor path."""
+    action: text, default_action: bool, allow_focus: bool,
+    mut ctx: DomCapabilityContext
+) -> (BeDomNode, DomCapabilityContext):
     if default_action:
         if allow_focus:
-            return be_dom_apply_default_action_to_route(root, index, route, action)
-        return be_dom_apply_default_action_to_route_without_focus(
+            return (be_dom_apply_default_action_to_route(root, index, route, action), ctx)
+        return (be_dom_apply_default_action_to_route_without_focus(
             root, index, route, action
-        )
+        ), ctx)
     val path = be_dom_path_for_route(root, index, route)
     if path.len() == 0:
-        return root
-    var next = script_host_apply_event_action(path[path.len() - 1], action)
+        return (root, ctx)
+    val (mutated, next_ctx) = _script_host_apply_event_action_ctx(path[path.len() - 1], action, ctx)
+    ctx = next_ctx
+    var next = mutated
     var ancestor = path.len() - 2
     while ancestor >= 0:
         val parent = path[ancestor]
@@ -86,6 +128,28 @@ pub fn script_host_apply_action_to_route(
                 children.push(child)
         next = be_dom_set_children(parent, children)
         ancestor = ancestor - 1
+    (next, ctx)
+
+# reason: mirrors script_host_apply_action_to_route event-dispatch flags with DomCapabilityContext
+# @allow(primitive_api)
+pub fn script_host_apply_action_to_route_ctx(
+    root: BeDomNode, index: DomIdentityIndex, route: DomNodeRoute,
+    action: text, default_action: bool, allow_focus: bool,
+    mut ctx: DomCapabilityContext
+) -> (BeDomNode, DomCapabilityContext):
+    _script_host_apply_action_to_route_ctx(
+        root, index, route, action, default_action, allow_focus, ctx
+    )
+
+pub fn script_host_apply_action_to_route(
+    root: BeDomNode, index: DomIdentityIndex, route: DomNodeRoute,
+    action: text, default_action: bool, allow_focus: bool = true
+) -> BeDomNode:
+    """Apply a route-authorized action by rebuilding only its ancestor path."""
+    val ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+    val (next, _ctx) = _script_host_apply_action_to_route_ctx(
+        root, index, route, action, default_action, allow_focus, ctx
+    )
     next
 
 pub class ScriptHost:
@@ -102,6 +166,7 @@ pub class ScriptHost:
     _dom_root: BeDomNode
     _dom_generation: DomDocumentGeneration?
     _dom_identity_index: DomIdentityIndex?
+    _dom_ctx: DomCapabilityContext
     _event_loop: ScriptEventLoop
     _console_buf: ConsoleBuffer
     _dom_dirty: bool
@@ -114,6 +179,7 @@ pub class ScriptHost:
             _dom_root: BeDomNode.element("div"),
             _dom_generation: None,
             _dom_identity_index: None,
+            _dom_ctx: DomCapabilityContext.new(DomCapabilitySet.all()),
             _event_loop: ScriptEventLoop.new(),
             _console_buf: ConsoleBuffer.new(),
             _dom_dirty: false,
@@ -136,6 +202,9 @@ pub class ScriptHost:
         self._dom_root = dom_root
         self._dom_generation = Some(generation)
         self._dom_identity_index = Some(index)
+        var ctx = self._dom_ctx
+        ctx.begin_task()
+        self._dom_ctx = ctx
         # Locals-then-store-back: chained field assignment
         # (self._runner.x = ...) fails under the interpreter.
         var runner = self._runner
@@ -179,8 +248,8 @@ pub class ScriptHost:
         if fired_timers.len() > 0 or fired_rafs.len() > 0:
             self._dom_dirty = true
 
-    me inject_dom_event_route(
-        route: DomNodeRoute, event: BeDomEvent
+    me _inject_dom_event_route_inner(
+        route: DomNodeRoute, event: BeDomEvent, begin_task: bool
     ) -> Result<bool, text>:
         """Deliver only a route from this still-published document."""
         val generation = match self._dom_generation:
@@ -194,36 +263,48 @@ pub class ScriptHost:
         match be_dom_node_for_route(self._dom_root, index, route):
             Some(_): pass_do_nothing
             None: return Err("stale_target")
+        if begin_task:
+            var reset_ctx = self._dom_ctx
+            reset_ctx.begin_task()
+            self._dom_ctx = reset_ctx
         val dispatch = event_dispatch_route(
             self._dom_root, index, route, None, event
         )
         var action_index = 0
         while action_index < dispatch.actions.len():
-            self._dom_root = script_host_apply_action_to_route(
+            val (next_root, next_ctx) = _script_host_apply_action_to_route_ctx(
                 self._dom_root, index,
                 dispatch.current_targets[action_index],
-                dispatch.actions[action_index], false
+                dispatch.actions[action_index], false, true,
+                self._dom_ctx
             )
+            self._dom_ctx = next_ctx
+            if self._dom_ctx.denied != "":
+                return Err(self._dom_ctx.denied)
+            self._dom_root = next_root
             action_index = action_index + 1
         if dispatch.default_action_allowed:
-            self._dom_root = script_host_apply_action_to_route(
+            val (next_root, next_ctx) = _script_host_apply_action_to_route_ctx(
                 self._dom_root, index, route,
-                dispatch.default_action, true
+                dispatch.default_action, true, true,
+                self._dom_ctx
             )
+            self._dom_ctx = next_ctx
+            self._dom_root = next_root
             if (
                 dispatch.event.event_type == "click" and
                 (dispatch.default_action == "input-checkbox-toggle" or
                  dispatch.default_action == "input-radio-select")
             ):
-                val _ = self.inject_dom_event_route(
+                val _ = self._inject_dom_event_route_inner(
                     route, BeDomEvent.create(
                         "input", "", true, false
-                    )
+                    ), false
                 )
-                val _ = self.inject_dom_event_route(
+                val _ = self._inject_dom_event_route_inner(
                     route, BeDomEvent.create(
                         "change", "", true, false
-                    )
+                    ), false
                 )
             if (
                 dispatch.event.event_type == "click" and
@@ -232,14 +313,30 @@ pub class ScriptHost:
                 if val Some(form_route) = be_dom_submit_form_owner_route(
                     self._dom_root, index, route
                 ):
-                    val _ = self.inject_dom_event_route(
+                    val _ = self._inject_dom_event_route_inner(
                         form_route, BeDomEvent.create(
                             "submit", "", true, true
-                        )
+                        ), false
                     )
-        if dispatch.actions.len() > 0 or dispatch.default_action_allowed:
+        if self._dom_ctx.mutations.len() > 0 or dispatch.actions.len() > 0 or dispatch.default_action_allowed:
             self._dom_dirty = true
         Ok(true)
+
+    me inject_dom_event_route(
+        route: DomNodeRoute, event: BeDomEvent
+    ) -> Result<bool, text>:
+        """Deliver only a route from this still-published document."""
+        self._inject_dom_event_route_inner(route, event, true)
+
+    me dom_ctx() -> DomCapabilityContext:
+        """Access the host's DOM capability context and recorded mutations."""
+        self._dom_ctx
+
+    me set_dom_capabilities(caps: DomCapabilitySet):
+        """Restrict or grant DOM capability authority on this host."""
+        var ctx = self._dom_ctx
+        ctx.caps = caps
+        self._dom_ctx = ctx
 
     me dom_root() -> BeDomNode:
         """Return the current (possibly script-mutated) DOM root."""

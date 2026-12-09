@@ -6,7 +6,7 @@
 # launched. Also: help / doctor-free startup never starts an owner.
 use std.spec.{describe, it, expect}
 use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
-use std.io_runtime.{host_os, cwd, file_write, file_exists, dir_remove_all, process_run, process_kill, thread_sleep, env_get, env_set}
+use std.io_runtime.{host_os, cwd, file_write, file_read, file_exists, time_now_monotonic_ms, dir_remove_all, process_run, process_kill, thread_sleep, env_get, env_set}
 use std.daemon_sdk.lock.{read_daemon_pid, is_daemon_running}
 use app.debug_broker.transport.{broker_config}
 
@@ -32,8 +32,36 @@ fn line_with(out: text, prefix: text) -> text:
             return l.trim()
     ""
 
+fn sh_prog(script_win: text, script_posix: text) -> [text]:
+    if host_os() == "windows":
+        return ["C:/Windows/System32/cmd.exe", "/c", script_win]
+    ["/bin/sh", "-c", script_posix]
+
+fn cursor_of(line: text) -> i64:
+    # "STATE xp/d1  stop=0  cursor=7  [rc=3]"
+    for part in line.split(" "):
+        if part.starts_with("cursor="):
+            return part.substring(7).to_int() ?? -1
+    -1
+
+fn wait_for_exit(qid: text, first_cursor: i64) -> text:
+    var cursor = first_cursor
+    var tries = 0
+    var last = ""
+    while tries < 20:
+        val w = debug_run(["wait", qid, "--after", "{cursor}", "--timeout", "5s"])
+        last = line_with(w.0, "EXITED")
+        if last != "":
+            return last
+        val running = line_with(w.0, "RUNNING")
+        val c = cursor_of(running)
+        if c > cursor:
+            cursor = c
+        tries = tries + 1
+    last
+
 describe "simple debug --bg across processes":
-    it "a second and third independent client see the session after the launcher exited":
+    it "a second and third independent client see the output and the real exit code after the launcher exited":
         dir_remove_all(ROOT)
         env_set("SIMPLE_DEBUG_ROOT", ROOT)
         env_set("CI", "false")
@@ -41,30 +69,46 @@ describe "simple debug --bg across processes":
         env_set("SIMPLE_DEBUG_SESSION", "")
         val cfg = broker_config(ROOT, "xp")
 
-        # Process A: launch, then exit.
-        val a = debug_run(["--bg", "--daemon", "xp", "./prog", "first arg", "second"])
+        # Process A: launch a real program (prints a line, exits 3), then exit.
+        val prog = sh_prog("echo hello-out& exit 3", "echo hello-out; exit 3")
+        val a = debug_run(["--bg", "--daemon", "xp"] + prog)
         expect(a.2).to_equal(0)
         expect(line_with(a.0, "RUNNING")).to_equal("RUNNING xp/d1")
+        expect(line_with(a.0, "Output:").ends_with("xp/d1/output.jsonl")).to_equal(true)
         expect(line_with(a.0, "Next:")).to_equal("Next: simple debug wait xp/d1 --after 0 --timeout 5s")
         # The launcher is gone; the owner must still be the one holding the lock.
         expect(is_daemon_running(cfg.lock_path)).to_equal(true)
         val owner = read_daemon_pid(cfg.lock_path)
 
-        # Process B: a fresh `simple debug wait`, no shared memory with A.
-        val b = debug_run(["wait", "xp/d1", "--after", "0", "--timeout", "2s"])
+        # Process B: a fresh `simple debug wait` sees the output (cursor > 0), then the exit.
+        val b = debug_run(["wait", "xp/d1", "--after", "0", "--timeout", "10s"])
         expect(b.2).to_equal(0)
-        expect(line_with(b.0, "RUNNING")).to_equal("RUNNING xp/d1  stop=0  cursor=0")
-        expect(line_with(b.0, "Next:")).to_equal("Next: simple debug wait xp/d1 --after 0 --timeout 5s")
+        val seen = line_with(b.0, "EXITED")
+        val b_line = if seen != "": seen else: line_with(b.0, "RUNNING")
+        expect(cursor_of(b_line) > 0).to_equal(true)
+        val done = wait_for_exit("xp/d1", cursor_of(b_line))
+        expect(done.starts_with("EXITED xp/d1")).to_equal(true)
+        expect(done.ends_with("rc=3")).to_equal(true)
+        expect(cursor_of(done) > 0).to_equal(true)
 
-        # Process C: inspect through the transport.
+        # Process C: inspect through the transport reports the same exit.
         val c = debug_run(["inspect", "--session", "xp/d1"])
         expect(c.2).to_equal(0)
-        expect(line_with(c.0, "RUNNING")).to_equal("RUNNING xp/d1  stop=0  cursor=0")
+        val c_line = line_with(c.0, "EXITED")
+        expect(c_line.ends_with("rc=3")).to_equal(true)
+        expect(cursor_of(c_line) > 0).to_equal(true)
+
+        # The printed Output path really exists and holds the program's line.
+        val journal = "{ROOT}/xp/d1/output.jsonl"
+        expect(file_exists(journal)).to_equal(true)
+        expect(file_read(journal).contains("hello-out")).to_equal(true)
 
         # A second launch from a new process reuses the live owner and mints d2 (no replacement).
-        val a2 = debug_run(["--bg", "--daemon", "xp", "./prog"])
+        val a2 = debug_run(["--bg", "--daemon", "xp", "--output", "session"] + prog)
         expect(a2.2).to_equal(0)
         expect(line_with(a2.0, "RUNNING")).to_equal("RUNNING xp/d2")
+        expect(line_with(a2.0, "Output:").contains("session")).to_equal(true)
+        expect(file_exists("{ROOT}/xp/d2/output.jsonl")).to_equal(false)
         expect(read_daemon_pid(cfg.lock_path)).to_equal(owner)
 
         # Process D: guarded stop-generation mismatch is its own status and shows current state.
@@ -85,6 +129,45 @@ describe "simple debug --bg across processes":
         expect(line_with(after.0, "CLOSED")).to_equal("CLOSED xp/d1")
 
         file_write("{ROOT}/xp/stop", "1")
+        var waited = 0
+        while waited < 100 and is_daemon_running(cfg.lock_path):
+            thread_sleep(100)
+            waited = waited + 1
+        if is_daemon_running(cfg.lock_path):
+            process_kill(owner)
+        expect(waited < 100).to_equal(true)
+
+    it "streams output while the program is still running and wait honours its timeout":
+        dir_remove_all(ROOT)
+        env_set("SIMPLE_DEBUG_ROOT", ROOT)
+        env_set("CI", "false")
+        env_set("SIMPLE_DEBUG_DAEMON", "")
+        env_set("SIMPLE_DEBUG_SESSION", "")
+        val cfg = broker_config(ROOT, "lv")
+        val prog = sh_prog("echo live-line& ping -n 100 127.0.0.1 >nul& exit 0", "echo live-line; sleep 100")
+        val custom = "{ROOT}/custom_out.jsonl"
+        val a = debug_run(["--bg", "--daemon", "lv", "--output-file", custom] + prog)
+        expect(a.2).to_equal(0)
+        expect(line_with(a.0, "Output:")).to_equal("Output: {custom}")
+        expect(file_exists(custom)).to_equal(true)
+        val owner = read_daemon_pid(cfg.lock_path)
+
+        # The line is visible while the child is still running.
+        val w1 = debug_run(["wait", "lv/d1", "--after", "0", "--timeout", "8s"])
+        val l1 = line_with(w1.0, "RUNNING")
+        expect(l1.starts_with("RUNNING lv/d1")).to_equal(true)
+        val cur = cursor_of(l1)
+        expect(cur > 0).to_equal(true)
+        expect(file_read(custom).contains("live-line")).to_equal(true)
+
+        # No new output: wait must block for about its --timeout, then report the sampled cursor.
+        val t0 = time_now_monotonic_ms()
+        val w2 = debug_run(["wait", "lv/d1", "--after", "{cur}", "--timeout", "3s"])
+        val elapsed = time_now_monotonic_ms() - t0
+        expect(cursor_of(line_with(w2.0, "RUNNING"))).to_equal(cur)
+        expect(elapsed >= 2800).to_equal(true)
+
+        file_write("{ROOT}/lv/stop", "1")
         var waited = 0
         while waited < 100 and is_daemon_running(cfg.lock_path):
             thread_sleep(100)

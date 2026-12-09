@@ -9,7 +9,7 @@ use std.js.types.ast_types.{JsExpression}
 use std.js.engine.interpreter_types.{Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.js.engine.runtime_ids.{NATIVE_MATH_EXT_LAST, JS_MATH_EXT_NAMES}
-use std.js.engine.runtime.{NATIVE_REQUEST_ANIMATION_FRAME, NATIVE_CANCEL_ANIMATION_FRAME, NATIVE_ERROR_TO_STRING, NATIVE_ARRAY_BUFFER_CONSTRUCTOR, NATIVE_UINT8_ARRAY_CONSTRUCTOR}
+use std.js.engine.runtime.{NATIVE_REQUEST_ANIMATION_FRAME, NATIVE_CANCEL_ANIMATION_FRAME, NATIVE_ERROR_TO_STRING, NATIVE_ARRAY_BUFFER_CONSTRUCTOR, NATIVE_UINT8_ARRAY_CONSTRUCTOR, NATIVE_SYMBOL_CONSTRUCTOR, NATIVE_SYMBOL_KEY_FOR, NATIVE_PROXY_CONSTRUCTOR, NATIVE_PROXY_REVOCABLE, NATIVE_REFLECT_OWN_KEYS, NATIVE_REFLECT_GET_OWN_PROPERTY_DESCRIPTOR, NATIVE_REFLECT_GET, NATIVE_REFLECT_SET, NATIVE_REFLECT_HAS, NATIVE_REFLECT_DELETE_PROPERTY, NATIVE_REFLECT_APPLY}
 use std.common.js.engine.response_body.{JS_RESPONSE_HOST_KEY, JS_RESPONSE_CONSUMED_KEY, JS_RESPONSE_BODY_USED_KEY}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{JsCoroutine, JS_CO_STATE_RUNNING, JS_CO_STATE_DONE}
@@ -893,7 +893,8 @@ impl JsInterpreter:
         self._define_global_native("parseFloat", -11)
         self._define_global_native("isNaN", -12)
         self._define_global_native("isFinite", -13)
-        self._define_global_native("Symbol", -44)
+        self._setup_symbol_global()
+        self._setup_proxy_and_reflect()
         # fetch global: parity with the pre-split common runtime
         # (std.common.js.engine.runtime JsRuntime.initialize installed it
         # unconditionally). Without a host window the native handler fails
@@ -992,12 +993,50 @@ impl JsInterpreter:
         self.define_global_value(name, ns)
         ns
 
+    me _setup_symbol_global() -> JsValue:
+        if val Some(existing) = self.lookup_global_value("Symbol"):
+            return existing
+        val sym_fn_id = self._register_native("Symbol", NATIVE_SYMBOL_CONSTRUCTOR)
+        val sym_fn = JsValue.Function(id: sym_fn_id)
+        val sym_proto_id = self.create_object()
+        self.object_store.mark_proto_object(sym_proto_id)
+        self.object_store.sync_prop_slots()
+        self.object_store.append_hidden_slot(sym_proto_id, "constructor", sym_fn)
+        self.object_store.sync_prop_slots()
+        self._register_class_proto(sym_fn_id, sym_proto_id)
+        val sym_prop_id = self._fn_prop_id(sym_fn_id, true)
+        self.set_object_property(sym_prop_id, "prototype", JsValue.Object(id: sym_proto_id))
+        self.set_object_property(sym_prop_id, "for", self._static_method_value("Symbol", "for"))
+        self._define_method_on(sym_prop_id, "keyFor", NATIVE_SYMBOL_KEY_FOR)
+        for wk in ["iterator", "asyncIterator", "toPrimitive", "toStringTag", "hasInstance", "isConcatSpreadable", "match", "replace", "search", "species", "split", "unscopables"]:
+            self.set_object_property(sym_prop_id, wk, JsValue.String(v: "Symbol." + wk))
+        self.define_global_value("Symbol", sym_fn)
+        sym_fn
+
+    me _setup_proxy_and_reflect():
+        if self.lookup_global_value("Proxy").is_none():
+            val proxy_fn_id = self._register_native("Proxy", NATIVE_PROXY_CONSTRUCTOR)
+            val proxy_fn = JsValue.Function(id: proxy_fn_id)
+            val proxy_prop_id = self._fn_prop_id(proxy_fn_id, true)
+            self._define_method_on(proxy_prop_id, "revocable", NATIVE_PROXY_REVOCABLE)
+            self.define_global_value("Proxy", proxy_fn)
+        if self.lookup_global_value("Reflect").is_none():
+            val refl_id = self.create_object()
+            self._define_method_on(refl_id, "ownKeys", NATIVE_REFLECT_OWN_KEYS)
+            self._define_method_on(refl_id, "getOwnPropertyDescriptor", NATIVE_REFLECT_GET_OWN_PROPERTY_DESCRIPTOR)
+            self._define_method_on(refl_id, "get", NATIVE_REFLECT_GET)
+            self._define_method_on(refl_id, "set", NATIVE_REFLECT_SET)
+            self._define_method_on(refl_id, "has", NATIVE_REFLECT_HAS)
+            self._define_method_on(refl_id, "deleteProperty", NATIVE_REFLECT_DELETE_PROPERTY)
+            self._define_method_on(refl_id, "apply", NATIVE_REFLECT_APPLY)
+            self.define_global_value("Reflect", JsValue.Object(id: refl_id))
+
 export use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 
 # Globals the identifier path defines on demand rather than as stored
 # bindings; readable as `window.<name>` too.
 fn _js_is_builtin_global_name(name: text) -> bool:
-    name == "Array" or name == "Object" or name == "Function" or name == "String" or name == "Number" or name == "Boolean" or name == "Symbol" or name == "Math" or name == "JSON" or name == "Date" or name == "RegExp" or name == "Error" or name == "TypeError" or name == "RangeError" or name == "ReferenceError" or name == "SyntaxError" or name == "Promise" or name == "parseInt" or name == "parseFloat" or name == "isNaN" or name == "isFinite" or name == "setTimeout" or name == "clearTimeout" or name == "setInterval" or name == "clearInterval" or name == "setImmediate" or name == "clearImmediate" or name == "queueMicrotask" or name == "requestAnimationFrame" or name == "cancelAnimationFrame" or name == "encodeURIComponent" or name == "decodeURIComponent" or name == "console" or name == "Uint8Array" or name == "ArrayBuffer" or name == "DataView" or name == "TextEncoder" or name == "TextDecoder" or name == "fetch" or name == "Map" or name == "Set" or name == "WeakMap" or name == "WeakSet"
+    name == "Array" or name == "Object" or name == "Function" or name == "String" or name == "Number" or name == "Boolean" or name == "Symbol" or name == "Proxy" or name == "Reflect" or name == "Math" or name == "JSON" or name == "Date" or name == "RegExp" or name == "Error" or name == "TypeError" or name == "RangeError" or name == "ReferenceError" or name == "SyntaxError" or name == "Promise" or name == "parseInt" or name == "parseFloat" or name == "isNaN" or name == "isFinite" or name == "setTimeout" or name == "clearTimeout" or name == "setInterval" or name == "clearInterval" or name == "setImmediate" or name == "clearImmediate" or name == "queueMicrotask" or name == "requestAnimationFrame" or name == "cancelAnimationFrame" or name == "encodeURIComponent" or name == "decodeURIComponent" or name == "console" or name == "Uint8Array" or name == "ArrayBuffer" or name == "DataView" or name == "TextEncoder" or name == "TextDecoder" or name == "fetch" or name == "Map" or name == "Set" or name == "WeakMap" or name == "WeakSet"
 
 # Date, Map, Set, WeakMap and WeakSet as JS source, installed into the global
 # scope on the first lookup of one of those names (`_install_builtin_polyfills`).

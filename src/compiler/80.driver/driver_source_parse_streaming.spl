@@ -59,6 +59,7 @@ use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_bin
     module_surface_match_admitted_logical_v1}
 use compiler.driver.driver_tldr_import_route_v1.{tldr_closure_walk_check_v1, tldr_imports_enabled_v1, unit_tldr_imports_enabled_v1}
 use compiler.driver.driver_unit_tldr_imports_v1.{UnitTldrPlanV1, UnitTldrSurfaceIndexV1, unit_tldr_plan_v1, unit_tldr_plan_with_sources_v1, unit_tldr_empty_plan_v1,
+    unit_tldr_open_packs_v1, unit_tldr_close_packs_v1, unit_tldr_plan_with_packs_v1,
     unit_tldr_module_paths_v1, unit_tldr_needed_flags_v1, unit_tldr_surface_for_v1,
     unit_tldr_surface_index_empty_v1, unit_tldr_surface_index_v1, unit_tldr_surface_for_row_indexed_v1, unit_tldr_log_line_v1}
 use compiler.driver.driver_tldr_import_route_v1.{TldrFrozenRoutePlanV1, tldr_route_frozen_inputs_v1}
@@ -67,6 +68,17 @@ use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_closu
     native_file_worker_unit_active_v1, native_file_worker_batch_v1, NATIVE_FILE_WORKER_ONLY_PATHS_ENV_V1,
     native_file_unit_tldr_root_v1, native_file_unit_tldr_route_error_v1, NATIVE_FILE_UNIT_TLDR_ROOT_ENV_V1}
 use compiler.frontend.frontend_shared_parse_cas_v1.{frontend_shared_parse_promote_transient_owner_v1}
+use compiler.frontend.frontend_spab_cache_v1.{
+    frontend_spab_enabled_v1, frontend_spab_set_attached_packs_v1,
+    frontend_spab_clear_attached_packs_v1, frontend_spab_pack_capture_begin_v1,
+    frontend_spab_pack_capture_take_v1}
+use lazy compiler.frontend.parse_session_owner_v1.{
+    ParseSessionRegistryV1, parse_session_registry_new_v1,
+    parse_session_attach_spab_pack_v1, parse_session_close_spab_packs_v1}
+use lazy compiler.frontend.parse_session_live_port_v1.{parse_session_pool_port_live_v1}
+use compiler.driver.driver_frozen_provider_bridge_v1.{
+    driver_ir_shm_coordinator_seal_tldr_pack_v1,
+    driver_ir_shm_coordinator_seal_spab_pack_v1}
 use compiler.driver.driver_build.incremental.{native_build_cache_scope_key, native_build_frontend_identity, native_build_frontend_portable_source_digest_v1}
 use compiler.driver.cache.phase_compatibility_admission.{
     driver_import_phase2_frontend_v1, driver_stage_phase2_frontend_frozen_raw_v1
@@ -140,6 +152,7 @@ impl CompilerDriver:
     # preserve the boolean while reconstructing an older value snapshot whose
     # optional module_surfaces field is still nil.
     me parse_all_streaming_surfaces_in_place_impl() -> bool:
+        self.ensure_ir_shm_configured_v1()
         self.unit_tldr_required_nominals_v1 = {}
         self.tldr_surface_source_parses = 0
         self.tldr_surface_interface_parses = 0
@@ -189,6 +202,22 @@ impl CompilerDriver:
         # P5: a HIR shard worker builds real surfaces only for its seeds'
         # import closure (driver_worker_surface_closure_v1.spl).
         val worker_spec = driver_parse_env_get_v1("SIMPLE_HIR_SHARD") ?? ""
+        var spab_session_active = false
+        var spab_session_reg: ParseSessionRegistryV1? = None
+        if self.ir_shm_enabled and self.ir_shm_spab_pack_paths.len() > 0:
+            var reg = parse_session_registry_new_v1(parse_session_pool_port_live_v1())
+            for sp_path in self.ir_shm_spab_pack_paths:
+                val sp_att = parse_session_attach_spab_pack_v1(reg, sp_path)
+                if not sp_att.ok:
+                    log_phase("phase2:ir_shm:spab-attach-skip path={sp_path} err={sp_att.error}")
+                reg = sp_att.registry
+            if reg.spab_packs.len() > 0:
+                frontend_spab_set_attached_packs_v1(reg.spab_packs)
+            spab_session_reg = Some(reg)
+            spab_session_active = true
+        val _seal_spab_coord = self.ir_shm_enabled and worker_spec == "" and frontend_spab_enabled_v1()
+        if _seal_spab_coord:
+            frontend_spab_pack_capture_begin_v1()
         val worker_flag = driver_parse_env_get_v1("SIMPLE_HIR_WORKER_SKELETON") ?? ""
         # P-A: a module-scoped MIR child (file-worker lane) seeds from its
         # admitted targets and later loads HIR only for their import closure.
@@ -326,10 +355,22 @@ impl CompilerDriver:
                     if uts_path != "" and uts_text != "" and not unit_tldr_sources.contains_key(uts_path):
                         unit_tldr_sources[uts_path] = uts_text
                     uts_i = uts_i + 1
-                unit_tldr_plan = unit_tldr_plan_with_sources_v1(driver_parse_env_get_v1("SIMPLE_HIR_SHARD_OWNER") ?? "",
-                    tldr_dir_v1(unit_tldr_root), unit_tldr_seeds,
-                    unit_tldr_module_paths_v1(source_module_names, source_paths),
-                    unit_tldr_sources)
+                var opened_tldr_packs = []
+                if self.ir_shm_enabled and self.ir_shm_tldr_pack_paths.len() > 0:
+                    opened_tldr_packs = unit_tldr_open_packs_v1(
+                        "", self.ir_shm_tldr_pack_paths,
+                        self.ir_shm_enabled, self.ir_shm_allow_bootstrap_fallback)
+                if opened_tldr_packs.len() > 0:
+                    unit_tldr_plan = unit_tldr_plan_with_packs_v1(driver_parse_env_get_v1("SIMPLE_HIR_SHARD_OWNER") ?? "",
+                        tldr_dir_v1(unit_tldr_root), unit_tldr_seeds,
+                        unit_tldr_module_paths_v1(source_module_names, source_paths),
+                        unit_tldr_sources, opened_tldr_packs)
+                    val _closed_tldr = unit_tldr_close_packs_v1(opened_tldr_packs)
+                else:
+                    unit_tldr_plan = unit_tldr_plan_with_sources_v1(driver_parse_env_get_v1("SIMPLE_HIR_SHARD_OWNER") ?? "",
+                        tldr_dir_v1(unit_tldr_root), unit_tldr_seeds,
+                        unit_tldr_module_paths_v1(source_module_names, source_paths),
+                        unit_tldr_sources)
                 self.unit_tldr_required_nominals_v1 = unit_tldr_plan.required_nominals_by_path
                 worker_needed = unit_tldr_needed_flags_v1(unit_tldr_plan, source_paths, mir_advice_paths)
                 # Imports lower no HIR here: loads are restricted to targets,
@@ -466,6 +507,25 @@ impl CompilerDriver:
         # consulted, so counting those lines over-reports cold parses.
         if frontend_parse_cache_enabled():
             print "[frontend-cache] hits={frontend_parse_cache_hits()} misses={frontend_parse_cache_misses()} parses={flat_parse_module_body_calls()} native_digest_unavailable={frontend_cache_native_digest_unavailable()}"
+        if spab_session_active:
+            frontend_spab_clear_attached_packs_v1()
+            match spab_session_reg:
+                case Some(reg):
+                    val _closed_reg = parse_session_close_spab_packs_v1(reg)
+                    spab_session_reg = None
+                case None:
+                    pass_do_nothing
+        if _seal_spab_coord:
+            val captured_spab_entries = frontend_spab_pack_capture_take_v1()
+            if captured_spab_entries.len() > 0:
+                val sealed_spab = driver_ir_shm_coordinator_seal_spab_pack_v1(self, captured_spab_entries)
+                if sealed_spab.len() > 0:
+                    self.ir_shm_spab_pack_paths = sealed_spab
+        if self.ir_shm_enabled and worker_spec == "" and not parse_shard:
+            val sealed_tldr = driver_ir_shm_coordinator_seal_tldr_pack_v1(
+                self, source_module_names, self.ctx.source_contents_owner)
+            if sealed_tldr.len() > 0:
+                self.ir_shm_tldr_pack_paths = sealed_tldr
         if parse_shard:
             # The shard's job ends with the cache warm. The surface registry
             # below is the real build's, and a shard child must never carry on
@@ -856,8 +916,19 @@ impl CompilerDriver:
         compiler_work_parser_schedule_v1(self.ctx.sources.len())
         if driver_streaming_surface_enabled(self.ctx):
             return self.parse_all_streaming_surfaces_in_place_impl()
+        self.ensure_ir_shm_configured_v1()
         val (parsed_ctx, parse_ok) = self.parse_all_impl()
         self.ctx = parsed_ctx
+        if parse_ok and self.ir_shm_enabled and (driver_parse_env_get_v1("SIMPLE_HIR_SHARD") ?? "") == "":
+            var nonstream_mods: [text] = []
+            var nonstream_srcs: [text] = []
+            for sf in self.ctx.sources:
+                nonstream_mods.push(sf.module_name)
+                nonstream_srcs.push(sf.content)
+            val sealed_tldr = driver_ir_shm_coordinator_seal_tldr_pack_v1(
+                self, nonstream_mods, nonstream_srcs)
+            if sealed_tldr.len() > 0:
+                self.ir_shm_tldr_pack_paths = sealed_tldr
         # Ordinary native --low-memory drops the retained AST after HIR.
         # Other routes need no extra parser scan or source hashing here.
         if parse_ok and self.ctx.options.low_memory and

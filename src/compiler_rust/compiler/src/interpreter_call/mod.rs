@@ -1836,8 +1836,10 @@ pub(crate) fn evaluate_identifier_user_call(
     // `Opt__m(..)` where a block-local enum `Opt` is visible names its static
     // (`bind_block_enum_statics`), never a module `Opt`.
     if name.contains("__") {
-        if let Some((def, table)) = crate::interpreter::block_enum_static_named(env, name) {
-            let mut frame = crate::interpreter::block_enum_frame(&table);
+        if let Some(enum_name) = crate::interpreter::block_enum_uninitialized_named(env, name) {
+            return Err(crate::interpreter::block_enum_uninitialized_error(enum_name));
+        }
+        if let Some((def, mut frame)) = crate::interpreter::block_enum_static_frame_named(env, name) {
             return core::exec_function_with_captured_env(
                 &def,
                 args,

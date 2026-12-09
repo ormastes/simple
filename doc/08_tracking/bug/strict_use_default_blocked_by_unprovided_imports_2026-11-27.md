@@ -1,6 +1,6 @@
 # Strict braced-`use` default is blocked by unprovided imports (2026-11-27)
 
-**Status:** open (1 row left after batch 5)
+**Status:** open — census row cleared (0 rows left after batch 6; full non-timed-out census across previously timed-out directories still needed before flipping `SIMPLE_STRICT_USE` default)
 **Area:** stdlib and specs; seed loader `SIMPLE_STRICT_USE`
 
 ## Symptom
@@ -65,3 +65,5 @@ The default stays non-strict; the census is not empty, so it was not re-run.
 **Fixed 2026-12-05 (`TextBlitCache`):** implemented in `src/lib/gc_async_mut/gpu/engine2d/helpers_text.spl` (hot entry, direct-mapped bucket table, counted scan, bounded replace); `helpers_text_cache_spec` passes 4/4, normally and under `SIMPLE_STRICT_USE=1`; draw_text wiring is todo 914. Not yet wired into backend `draw_text` paths.
 
 **Fixed 2026-12-05 (runner site):** `src/app/test_runner_new/test_runner_single.spl:60` imported `count_lines_containing` and `count_real_examples` from `std.test_runner.test_executor_parsing`, which resolves to the `nogc_async_mut` facade; the defining module (`nogc_sync_mut`) exports both but the facade's re-export list omitted them. Added both to the facade. This had stopped every `SIMPLE_STRICT_USE=1` spec run.
+
+**Fixed 2026-12-09 (batch 6, `generate_k26_soc_top_vexriscv`):** Implemented `K26VexRiscvSocConfig`, `k26_vexriscv_soc_config()`, and `generate_k26_soc_top_vexriscv(cfg)` in `src/lib/hardware/fpga_k26/k26_soc_top.spl` (reusing `std.hardware.opensource_rtl.vexriscv_smp.vexriscv_smp_top` and wiring `VexRiscvLitexSmpCluster`, `k26_axi_hp_bridge` / `S_AXI_HP0`, `clint`, `plic`, and `uart16550`). `test/01_unit/lib/hardware/fpga_k26/k26_soc_top_vexriscv_spec.spl` now passes 18/18 under `SIMPLE_STRICT_USE=1 --mode=interpreter`. The remaining census list is now empty (0 rows left); flipping `SIMPLE_STRICT_USE` on by default remains gated on a clean full-tree census without directory timeouts.

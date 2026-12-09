@@ -4,7 +4,7 @@
 # renderers and the cross-process broker client (owner = debug_owner_main_v1.spl).
 use std.common.json.serializer.{json_escape_string}
 use std.common.debug.contracts_v1.{debug_wire_v1}
-use std.nogc_sync_mut.io_runtime.{env_get_or, file_exists, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io_runtime.{env_get_or, file_exists, getpid, time_now_unix_micros, time_now_monotonic_ms, cwd}
 use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
 use std.daemon_sdk.lock.{is_daemon_running}
 use app.debug_broker.ids.{qualified_id_grammar_ok, qualified_id_format}
@@ -15,7 +15,8 @@ use app.debug_broker.help.{help_topic}
 use app.debug_broker.registry.{registry_root, registry_current}
 use app.debug_broker.transport.{broker_config, broker_call, broker_read_incarnation}
 use app.debug_broker.spawn.{broker_ensure_owner_kind}
-use app.debug_broker.launch_payload.{launch_payload_encode}
+use app.debug_broker.launch_payload.{launch_payload_with_sink}
+use app.debug_broker.output_wire.{OutputEntryV1, output_wire_decode}
 use app.cli_debug.ci_failure_contract_v1.{CiFileSinkV1}
 use app.cli_debug.ci_supervisor_v1.{CiRunSpecV1, ci_supervise_v1}
 
@@ -33,6 +34,8 @@ pub struct DebugBgArgsV1:
     after: i64
     timeout_ms: i64
     backend: text
+    output_file: text
+    output_given: bool
     stop_gen: i64
 
 fn is_digits(s: text) -> bool:
@@ -78,6 +81,8 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
     var flag_ci = false
     var daemon = ""
     var output = "session"
+    var output_file = ""
+    var output_given = false
     var force_session = false
     var after = 0
     var timeout_ms = 5000
@@ -104,14 +109,17 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
             backend = "interpreter"
         elif a == "--lldb":
             backend = "lldb"
-        elif a == "--daemon" or a == "--output" or a == "--after" or a == "--timeout" or a == "--backend" or a == "--stop":
+        elif a == "--daemon" or a == "--output" or a == "--output-file" or a == "--after" or a == "--timeout" or a == "--backend" or a == "--stop":
             if i + 1 >= args.len():
                 return Err("{a} requires a value")
             val v = args[i + 1]
             i = i + 1
             if a == "--daemon":
                 daemon = v
+            elif a == "--output-file":
+                output_file = v
             elif a == "--output":
+                output_given = true
                 if v != "session" and v != "file" and v != "both":
                     return Err("invalid --output '{v}': expected session, file or both")
                 output = v
@@ -139,7 +147,8 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
             return Err("{sub} requires a qualified session id <daemon>/<sid>, e.g. host/d17")
     Ok(DebugBgArgsV1(sub: sub, target: target, program: program, run_args: run_args,
         flag_bg: flag_bg, flag_interactive: flag_interactive, flag_ci: flag_ci, daemon: daemon,
-        output: output, force_session: force_session, after: after, timeout_ms: timeout_ms, backend: backend, stop_gen: stop_gen))
+        output: output, force_session: force_session, after: after, timeout_ms: timeout_ms, backend: backend,
+        output_file: output_file, output_given: output_given, stop_gen: stop_gen))
 
 pub fn debug_mode_input_v1(a: DebugBgArgsV1, env_ci: text, agent_ctx: bool, stdin_tty: bool, stdout_tty: bool) -> ModeInputV1:
     ModeInputV1(flag_bg: a.flag_bg, flag_interactive: a.flag_interactive, flag_ci: a.flag_ci,
@@ -241,9 +250,32 @@ fn split_qid(qid: text) -> [text]:
 fn new_request_id(op: text) -> text:
     "cli-{getpid()}-{time_now_unix_micros()}-{op}"
 
+# Agent default is both (journal + file); an explicit --output wins.
+pub fn debug_output_mode_v1(a: DebugBgArgsV1) -> text:
+    if a.output_given:
+        return a.output
+    "both"
+
 # The launch request: program + run_args travel in the payload (P2: they used to be dropped).
+# A `.spl` program runs under the interpreter with --on-assert=debug (so an assertion becomes a
+# STOPPED target through assert_record_v1), in the canonical standalone-run shape
+# `run <abs.spl> --on-assert=debug [-- args]` (standalone_run.spl). The path is made absolute:
+# the owner may serve launchers from other directories. Executables pass through unchanged.
+pub fn debug_bg_argv_v1(program: text, run_args: [text], simple_exe: text, launcher_cwd: text) -> [text]:
+    if not program.ends_with(".spl"):
+        return [program] + run_args
+    val p = program.replace("\\", "/")
+    val absolute = p.starts_with("/") or (p.byte_len() > 1 and p.substring(1, 2) == ":")
+    val base = launcher_cwd.replace("\\", "/")
+    val path = if absolute: p else: base + "/" + p
+    var argv: [text] = [simple_exe, "run", path, "--on-assert=debug"]
+    if run_args.len() > 0:
+        argv = argv + ["--"] + run_args
+    argv
+
 pub fn debug_launch_request_v1(a: DebugBgArgsV1, daemon: text, rid: text) -> BrokerRequestV1:
-    val payload = launch_payload_encode([a.program] + a.run_args)
+    val argv = debug_bg_argv_v1(a.program, a.run_args, self_exe_path() ?? "bin/simple", cwd())
+    val payload = launch_payload_with_sink(argv, debug_output_mode_v1(a), a.output_file)
     broker_request_v1(rid, "launch", daemon, "", 0, "", 0, 0, 30000,
         debug_wire_v1(rid, daemon, "control", "debug", "launch", "text", payload))
 
@@ -331,8 +363,21 @@ fn debug_status_out_v1(reply: BrokerReplyV1, qid_hint: text, json: bool) -> Debu
         case _:
             debug_fail_v1(json, reply.reason, 1)
 
+# Where the output journal lives for this launch, exactly as the owner configured it.
+pub fn debug_output_shown_v1(a: DebugBgArgsV1, daemon: text, sid: text) -> text:
+    val mode = debug_output_mode_v1(a)
+    if mode == "session":
+        return "session (kept in the owner only; no file)"
+    if a.output_file != "":
+        return a.output_file
+    "{debug_root_display()}/{daemon}/{sid}/output.jsonl"
+
 # Launch reply -> RUNNING lines.
 pub fn debug_launch_out_v1(reply: BrokerReplyV1, daemon: text, json: bool) -> DebugOutV1:
+    val a = parse_debug_bg_args(["--bg", "program"]).unwrap()
+    debug_launch_out_args_v1(reply, a, daemon, json)
+
+pub fn debug_launch_out_args_v1(reply: BrokerReplyV1, a: DebugBgArgsV1, daemon: text, json: bool) -> DebugOutV1:
     if not reply_ok(reply):
         return debug_status_out_v1(reply, "", json)
     match reply.record:
@@ -340,12 +385,79 @@ pub fn debug_launch_out_v1(reply: BrokerReplyV1, daemon: text, json: bool) -> De
             debug_fail_v1(json, reply.reason, 1)
         case Some(rec):
             val qid = qualified_id_format(rec.id)
-            val out = "{debug_root_display()}/{daemon}/{rec.id.sid}/output.jsonl"
+            val out = debug_output_shown_v1(a, daemon, rec.id.sid)
             val lines = shown(json, render_running_v1(qid, out), "running", qid, rec.output_cursor,
                 "simple debug wait {qid} --after 0 --timeout 5s")
             DebugOutV1(code: 0, lines: lines)
 
 # wait / observe / resume / step / close reply -> state lines (sampled state + cursor on timeout).
+# The exited target's real exit status: `rc=N` on the state line, `exit_code` in the JSON object.
+fn with_exit_code(lines: [text], json: bool, rc: i64) -> [text]:
+    if lines.len() == 0:
+        return lines
+    var out: [text] = [lines[0]]
+    if json:
+        val s = lines[0]
+        out = [s.substring(0, s.byte_len() - 1) + ",\"exit_code\":{rc}}"]
+    else:
+        out = [lines[0] + "  rc={rc}"]
+    var i = 1
+    while i < lines.len():
+        out.push(lines[i])
+        i = i + 1
+    out
+
+fn after_text(s: text, key: text) -> text:
+    val i = s.index_of(key)
+    if i < 0:
+        return ""
+    s.substring(i + key.byte_len())
+
+fn before_text(s: text, key: text) -> text:
+    val i = s.index_of(key)
+    if i < 0:
+        return s
+    s.substring(0, i)
+
+fn strip_nl(t: text) -> text:
+    var s = t
+    if s.ends_with("\n"):
+        s = s.substring(0, s.byte_len() - 1)
+    if s.ends_with("\r"):
+        s = s.substring(0, s.byte_len() - 1)
+    s
+
+# The assert stop (record.core = `assert at <loc> thread=.. cond=.. message=..`) and the journal
+# entries after --after: text gets `Assert:` and `[seq stream] text` lines before `Next:`; JSON
+# gets `stop`-site fields and an `output` array inside the one object.
+fn with_stop_and_output(lines: [text], json: bool, rec: SessionRecordV1, entries: [OutputEntryV1]) -> [text]:
+    val stopped = rec.target == TargetStateV1.Stopped and rec.core.starts_with("assert at ")
+    if lines.len() == 0 or (not stopped and entries.len() == 0):
+        return lines
+    val loc = before_text(after_text(rec.core, " at "), " thread=")
+    val cond = before_text(after_text(rec.core, " cond="), " message=")
+    val msg = after_text(rec.core, " message=")
+    if json:
+        val s = lines[0]
+        var extra = ""
+        if stopped:
+            extra = ",\"location\":" + json_str(loc) + ",\"operands\":" + json_str_list([cond, msg])
+        var parts: [text] = []
+        for e in entries:
+            parts.push("\{\"seq\":{e.seq},\"stream\":" + json_str(e.stream) + ",\"text\":" + json_str(e.text) + "\}")
+        extra = extra + ",\"output\":[" + parts.join(",") + "]"
+        return [s.substring(0, s.byte_len() - 1) + extra + "\}"] + lines[1:]
+    var out: [text] = [lines[0]]
+    if stopped:
+        out.push("Assert: at {loc}  cond={cond}  message={msg}")
+    for e in entries:
+        out.push("[{e.seq} {e.stream}] {strip_nl(e.text)}")
+    var i = 1
+    while i < lines.len():
+        out.push(lines[i])
+        i = i + 1
+    out
+
 pub fn debug_session_out_for_v1(reply: BrokerReplyV1, qid_hint: text, json: bool) -> DebugOutV1:
     if not reply_ok(reply):
         return debug_status_out_v1(reply, qid_hint, json)
@@ -358,8 +470,11 @@ pub fn debug_session_out_for_v1(reply: BrokerReplyV1, qid_hint: text, json: bool
                 val lines = shown(json, ["CLOSED {qid}", "Next: simple debug --bg <program>"], "closed", qid, reply.cursor, "simple debug --bg <program>")
                 return DebugOutV1(code: 0, lines: lines)
             val word = state_word(rec)
-            val lines = shown(json, render_wait_v1(qid, word, rec.stop_generation, reply.cursor, reply.next_hint),
+            var lines = shown(json, render_wait_v1(qid, word, rec.stop_generation, reply.cursor, reply.next_hint),
                 word.lower(), qid, reply.cursor, wait_next_v1(qid, word, reply.next_hint))
+            if rec.target == TargetStateV1.Exited:
+                lines = with_exit_code(lines, json, rec.exit_code)
+            lines = with_stop_and_output(lines, json, rec, output_wire_decode(reply.output))
             DebugOutV1(code: 0, lines: lines)
 
 pub fn debug_session_out_v1(reply: BrokerReplyV1, json: bool) -> DebugOutV1:
@@ -406,14 +521,35 @@ pub fn debug_bg_launch_v1(a: DebugBgArgsV1, json: bool) -> DebugOutV1:
                 case Err(e): debug_fail_v1(json, e, 1)
                 case Ok(_):
                     val req = debug_launch_request_v1(a, daemon, new_request_id("launch"))
-                    debug_launch_out_v1(broker_call(broker_config(root, daemon), req, 30000), daemon, json)
+                    debug_launch_out_args_v1(broker_call(broker_config(root, daemon), req, 30000), a, daemon, json)
+
+# wait honours --timeout: the owner blocks at most one slice per request, so poll here until the
+# state, stop generation or output cursor moves past the baseline or the deadline passes.
+fn wait_until_event(daemon: text, sid: text, a: DebugBgArgsV1) -> BrokerReplyV1:
+    val deadline = time_now_monotonic_ms() + a.timeout_ms
+    var first_gen = -1
+    while true:
+        val left = deadline - time_now_monotonic_ms()
+        val slice = if left < 250: (if left < 0: 0 else: left) else: 250
+        val r = call_existing(daemon, "wait", sid, a.after, slice)
+        if not reply_ok(r):
+            return r
+        match r.record:
+            case None: return r
+            case Some(rec):
+                if first_gen < 0:
+                    first_gen = rec.stop_generation
+                val quiet = rec.target == TargetStateV1.Running and r.cursor <= a.after and rec.stop_generation == first_gen
+                if not quiet or deadline - time_now_monotonic_ms() <= 0:
+                    return r
+    call_existing(daemon, "wait", sid, a.after, 0)
 
 pub fn debug_wait_v1(a: DebugBgArgsV1, json: bool) -> DebugOutV1:
     match resolve_daemon(a.daemon, a.target):
         case Err(e): debug_fail_v1(json, e, 2)
         case Ok(daemon):
             val parts = split_qid(a.target)
-            debug_session_out_for_v1(call_existing(daemon, "wait", parts[1], a.after, a.timeout_ms), a.target, json)
+            debug_session_out_for_v1(wait_until_event(daemon, parts[1], a), a.target, json)
 
 pub fn debug_inspect_session_v1(a: DebugBgArgsV1, json: bool) -> DebugOutV1:
     if not qualified_id_grammar_ok(a.target):

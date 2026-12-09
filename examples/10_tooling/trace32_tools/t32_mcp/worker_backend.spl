@@ -3,7 +3,7 @@
 # T32 worker backend (M4): impl BrokerBackendV1 over the T32 bridge seam.
 # design: doc/05_design/app/t32_session_worker/design.md sections 3-5.
 # Distinctions kept: a finished job is not a halted target (no stop), a probe
-# disconnect is not running (target Unknown, session Lost), Close releases the
+# disconnect is not running (target Unknown, session Detached: the owner is alive, so never Lost), Close releases the
 # lease only (no target command). Core is bound per op via t32_bind_op.
 use std.io_runtime.{time_now_unix_micros}
 use app.debug_broker.ids.{QualifiedSessionId, qualified_id_format}
@@ -48,7 +48,7 @@ fn bind_for(ids: {text: text}, local_incarnation: i64, id: QualifiedSessionId, c
 
 fn record_for(id: QualifiedSessionId, target: TargetStateV1, session: SessionStateV1, stop_gen: i64, core: text) -> SessionRecordV1:
     SessionRecordV1(id: id, backend: "t32", target: target, session: session, stop_generation: stop_gen,
-        output_cursor: MCP_T32_AREA_CURSOR, last_observed_at: now_ms(), core: core)
+        output_cursor: MCP_T32_AREA_CURSOR, last_observed_at: now_ms(), core: core, exit_code: -1)
 
 fn target_of(state: T32ObservationState) -> TargetStateV1:
     match state:
@@ -106,7 +106,7 @@ impl BrokerBackendV1 for T32WorkerBackend:
         self.stops[key] = gen
         if not is_disconnected(obs.state):
             self.halted[key] = is_halted(obs.state)
-        val session = if is_disconnected(obs.state): SessionStateV1.Lost else: SessionStateV1.Attached
+        val session = if is_disconnected(obs.state): SessionStateV1.Detached else: SessionStateV1.Attached
         Ok(observation_v1(record_for(id, target_of(obs.state), session, gen, bind.core), now_ms(), obs.detail))
 
     me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
@@ -149,5 +149,8 @@ impl BrokerBackendV1 for T32WorkerBackend:
         val rec = record_for(id, TargetStateV1.Unknown, SessionStateV1.Detached, self.stops[key] ?? 0, bind.core)
         self.ids.remove(key)
         Ok(observation_v1(rec, now_ms(), detail))
+
+    fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
+        ""
 
 export T32WorkerPort, T32WorkerBackend, t32_worker_backend_new, t32_worker_backend_attach

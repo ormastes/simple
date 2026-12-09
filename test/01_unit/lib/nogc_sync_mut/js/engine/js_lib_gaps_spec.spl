@@ -1,0 +1,103 @@
+# Unit specs covering JS engine gaps tracked by todos #706, #707, #708, #709:
+#   - Symbol constructor / prototype / well-known symbols / no RAF collision
+#   - Array / Function constructors via value, Object.create descriptors,
+#     Object.prototype.constructor, {}.toString / {}.hasOwnProperty, Object.isFrozen
+#   - RegExp hex/unicode escapes in classes, lookahead/lookbehind, backrefs,
+#     lastIndex, sticky flag, String.prototype.split(regexp)
+#   - Proxy / Proxy.revocable / Reflect APIs
+#   - Bytecode const closure capture + try/catch parameter shadowing (highlight.js)
+#   - moment locale config setup & queueMicrotask FIFO ordering
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+use std.nogc_sync_mut.js.engine.jobs.promise_jobs.*
+
+fn run_js(source: text) -> text:
+    val logger = JsLogger.new("js-lib-gaps-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            val interpreter = JsInterpreter.new(logger)
+            interpreter.setup_globals()
+            match interpreter.execute(statements):
+                Ok(_):
+                    interpreter.drain_pending_microtasks()
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+fn run_js_micro(setup: text, readback: text) -> text:
+    val logger = JsLogger.new("js-lib-gaps-spec", LogLevel.Error)
+    val p1 = JsParser.new(setup, logger)
+    match p1.parse_program():
+        Ok(stmts1):
+            val interpreter = JsInterpreter.new(logger)
+            interpreter.setup_globals()
+            match interpreter.execute(stmts1):
+                Ok(_):
+                    interpreter.drain_pending_microtasks()
+                    val p2 = JsParser.new(readback, logger)
+                    match p2.parse_program():
+                        Ok(stmts2):
+                            match interpreter.execute(stmts2):
+                                Ok(_):
+                                    match interpreter.lookup_global_value("r"):
+                                        Some(v): js_to_string(v)
+                                        None: "<no r>"
+                                Err(error): "ERR: {error.message}"
+                        Err(error): "PARSE-ERR2: {error.message}"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+describe "Symbol and core-js polyfill support (#708)":
+    it "does not collide with requestAnimationFrame and exposes prototype + well-known symbols":
+        expect(run_js(r"var s1 = Symbol('a'); var s2 = Symbol('a'); var S = Symbol; Object.defineProperty(Symbol.prototype, Symbol.toStringTag, {configurable: true, value: 'Symbol'}); var r = [typeof Symbol, typeof Symbol.prototype, s1 !== s2, S['toStringTag'], globalThis.Symbol === Symbol, globalThis['Symbol'] === Symbol, Symbol.keyFor(Symbol.for('k')), Symbol.keyFor(s1) === undefined].join('|');")).to_equal("function|object|true|Symbol.toStringTag|true|true|k|true")
+
+    it "throws TypeError on new Symbol()":
+        expect(run_js(r"var r; try { new Symbol(); r = 'no'; } catch (e) { r = (e instanceof TypeError) ? 'TypeError' : 'other'; }")).to_equal("TypeError")
+
+describe "Builtin constructors and Object/Function prototypes (#706, #708, #709)":
+    it "calls Array through an alias variable (lodash _.chunk pattern)":
+        expect(run_js("var A = Array; var arr = A(3); arr[0] = 1; arr[1] = 2; arr[2] = 3; var r = [Array.isArray(arr), arr.length, arr.join(',')].join('|');")).to_equal("true|3|1,2,3")
+
+    it r"exposes Object.prototype.constructor and {}.toString / {}.hasOwnProperty":
+        expect(run_js(r"var has = {}.hasOwnProperty; var toS = {}.toString; var r = [Object.hasOwnProperty.call(Object.prototype, 'constructor'), Object.prototype.constructor === Object, has.call({x: 1}, 'x'), toS.call([1, 2])].join('|');")).to_equal("true|true|true|[object Array]")
+
+    it "supports Object.create with property descriptors and Object.isFrozen on primitives":
+        expect(run_js(r"var proto = {p: 1}; var o = Object.create(proto, {a: {value: 42, enumerable: true, writable: true, configurable: true}}); var r = [o.a, o.p, Object.keys(o).join(','), Object.isFrozen(null), Object.isFrozen(42)].join('|');")).to_equal("42|1|a|true|true")
+
+    it "supports dynamic Function constructor and Error.call":
+        expect(run_js("var add = new Function('a', 'b', 'return a + b;'); var mul = Function('x,y', 'return x * y;'); var e = Error.call(null, 'boom'); var r = [add(2, 3), mul(4, 5), e instanceof Error, e.message].join('|');")).to_equal("5|20|true|boom")
+
+describe "RegExp escapes, lookarounds, lastIndex, and String.split (#706, #707, #708)":
+    it "decodes hex and unicode escapes inside character classes (lodash camelCase pattern)":
+        expect(run_js(r"var hasUni = /[\u0300-\u036f\ud800-\udfff\u200d]/; var punct = /[\x00-\x2f\x3a-\x40]/; var r = [hasUni.test('Foo Bar'), hasUni.test('foo'), punct.test('A'), punct.test('0'), punct.test('-')].join('|');")).to_equal("false|false|false|false|true")
+
+    it "supports lookahead, lookbehind, and backreferences (marked heading/fences)":
+        expect(run_js(r"var hRe = /^ {0,3}(#{1,6})(?=\s|$)(.*)(?:\n+|$)/; var m = hRe.exec('# T'); var lb = /(?<=a)b/.test('ab') && !/(?<!x)b/.test('xb'); var br = /([`~])\1\1/.test('```'); var r = [m[1], m[2].trim(), lb, br].join('|');")).to_equal("#|T|true|true")
+
+    it "advances lastIndex on global exec/test and splits with regex + capture groups":
+        expect(run_js(r"var re = /\w+/g; var out = []; var m; while ((m = re.exec('a bb ccc')) !== null) { out.push(m[0] + '@' + re.lastIndex); } var sp = 'a1b2c'.split(/(\d)/); var r = [out.join(','), sp.join('|'), 'abc'.split().join(',')].join(' / ');")).to_equal("a@1,bb@4,ccc@8 / a|1|b|2|c / abc")
+
+describe "Closure const capture, try/catch shadowing, and moment locale (#707, #708)":
+    it "captures function-level const bindings across nested closures and catch shadowing (highlight.js pattern)":
+        expect(run_js(r"var ee = function(t){ const l = {name:'Plaintext'}; t.reg = function(e, n){ let i = null; try { i = n(t); } catch(n) { i = l; } return i.name; }; return t; }; var K = ee({}); var r = K.reg('x', function(){ throw new Error('boom'); });")).to_equal("Plaintext")
+
+    it "registers and reads moment-style locale _abbr config":
+        expect(run_js(r"var locales = {}; var globalLocale; function defineLocale(name, config) { if (config !== null) { config._abbr = name; locales[name] = { _config: config }; return locales[name]; } } function getSetGlobalLocale(key, values) { var data; if (key) { data = defineLocale(key, values); if (data) { globalLocale = data; } } return globalLocale; } getSetGlobalLocale('en', {}); var r = globalLocale._config._abbr;")).to_equal("en")
+
+describe "Proxy, Reflect, and queueMicrotask (#706, #709)":
+    it "supports Proxy traps, Proxy.revocable, and Array-backed push through Proxy":
+        expect(run_js(r"var base = {a: 1, list: [1]}; var log = []; var p = new Proxy(base, { get: function(t, k) { return t[k]; }, set: function(t, k, v) { log.push(k); t[k] = v; return true; } }); p.a = 2; p.list.push(2); var rev = Proxy.revocable({x: 9}, {}); var before = rev.proxy.x; rev.revoke(); var after = ''; try { rev.proxy.x; } catch (e) { after = (e instanceof TypeError) ? 'revoked' : 'other'; } var r = [base.a, base.list.length, log.join(','), Array.isArray(new Proxy([], {})), before, after].join('|');")).to_equal("2|2|a|true|9|revoked")
+
+    it "supports Reflect methods":
+        expect(run_js(r"var o = {a: 1}; Reflect.set(o, 'b', 2); var keys = Reflect.ownKeys(o); var d = Reflect.getOwnPropertyDescriptor(o, 'a'); var fn = function(x, y) { return x + y; }; var r = [Reflect.get(o, 'b'), Reflect.has(o, 'a'), keys.join(','), d.value, Reflect.deleteProperty(o, 'a'), Reflect.has(o, 'a'), Reflect.apply(fn, null, [3, 4])].join('|');")).to_equal("2|true|a,b|1|true|false|7")
+
+    it "runs queueMicrotask in FIFO order":
+        expect(run_js_micro(r"var out = []; queueMicrotask(function() { out.push('m1'); }); queueMicrotask(function() { out.push('m2'); }); out.push('sync');", r"var r = out.join(',');")).to_equal("sync,m1,m2")

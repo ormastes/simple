@@ -269,7 +269,7 @@ int64_t rt_tls13_aes256_gcm_encrypt(
     uint8_t* pt = NULL;
     uint8_t* aad = NULL;
     size_t key_len = 0, nonce_len = 0, pt_len = 0, aad_len = 0;
-    int64_t res = (int64_t)(uintptr_t)rt_byte_array_new_len(0);
+    int64_t res = spl_crypto_make_bytes(NULL, 0);
 
     if (spl_crypto_read_bytes(key_val, &key, &key_len) != 0 ||
         spl_crypto_read_bytes(nonce_val, &nonce, &nonce_len) != 0 ||
@@ -372,7 +372,7 @@ int64_t rt_tls13_aes256_gcm_decrypt(
     uint8_t* aad = NULL;
     uint8_t* tag = NULL;
     size_t key_len = 0, nonce_len = 0, ct_len = 0, aad_len = 0, tag_len = 0;
-    int64_t res = (int64_t)(uintptr_t)rt_byte_array_new_len(0);
+    int64_t res = spl_crypto_make_bytes(NULL, 0);
 
     if (spl_crypto_read_bytes(key_val, &key, &key_len) != 0 ||
         spl_crypto_read_bytes(nonce_val, &nonce, &nonce_len) != 0 ||

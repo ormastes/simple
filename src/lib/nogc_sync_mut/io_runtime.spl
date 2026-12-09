@@ -19,6 +19,7 @@ use std.nogc_sync_mut.io.external_text_io.{io_text_error_message}
 use std.nogc_sync_mut.io.process_ops.{
     process_run_bounded,
     _resolve_posix_tool,
+    _process_exists_raw,
     _test_child_env_scrub_active,
     _test_child_env_scrub_take,
     _test_child_env_scrub_empty_save,
@@ -330,6 +331,21 @@ pub fn file_write_exact(path: text, content: text) -> bool:
     if not wrote and (env_get_opt("SIMPLE_STOREDBG") ?? "") == "1":
         eprint("[storedbg] file_write_exact write failed: {path} bytes={bytes.len()}\n")
     wrote
+
+# Direct C-ABI text write/read for transient same-process hand-offs that
+# already hold valid internal UTF-8 text and write into an existing directory.
+# Avoids the per-byte Simple UTF-8 validation/copy loop and chunked byte-array
+# concatenation of FileTextSession, as well as the 16 MiB session frame cap.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_write_raw_text", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@allow(primitive_api)
+pub fn file_write_raw_text(path: text, content: text) -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_file_write_text(host_path_native(path), content)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_read_raw_text_nullable", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn file_read_raw_text_nullable(path: text) -> text?:
+    unsafe(capabilities: [ffi]):
+        rt_file_read_text(host_path_native(path))
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_exists", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @always_inline
@@ -741,7 +757,14 @@ pub fn process_spawn_async(cmd: text, args: [text]) -> i64:
     _io_runtime_process_spawn_async_raw(host_path_native(cmd), args)
 
 pub fn process_is_running(pid: i64) -> bool:
-    _io_runtime_process_is_running_raw(pid)
+    if pid <= 0:
+        return false
+    if _io_runtime_process_is_running_raw(pid):
+        return true
+    # On Windows (seed interpreter pid_is_live returns false for non-unix, or
+    # C runtime where rt_process_is_running treats pid as a spawn handle),
+    # fall back to the OS arbitrary-PID existence probe (rt_process_exists).
+    _process_exists_raw(pid)
 
 pub fn process_kill(pid: i64) -> bool:
     if pid <= 1:
@@ -920,7 +943,7 @@ pub fn host_arch() -> text:
 # ============================================================================
 
 export shell, shell_output, shell_bool, shell_output_trimmed, ShellResult, ProcessResult
-export file_read, file_read_nullable, read_file, read_file_text, file_write, write_file, file_write_exact, file_exists
+export file_read, file_read_nullable, read_file, read_file_text, file_write, write_file, file_write_exact, file_write_raw_text, file_read_raw_text_nullable, file_exists
 export file_delete, file_copy, file_read_text_at_nullable, file_read_bytes_at, file_size, file_size_raw, file_size_signed, file_hash_sha256_or_shell, file_hash_sha256_or_empty
 export file_read_bytes, file_read_bytes_i64, file_write_bytes, file_append_text, remove_file_if_exists
 export dir_create, dir_create_all, is_dir, is_file, is_char_device, list_dir, mkdir_p

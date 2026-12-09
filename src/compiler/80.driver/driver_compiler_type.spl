@@ -15,6 +15,9 @@ use compiler.common.cache_contract.retained_source_traversal_v1.{RetainedSourceT
 use compiler.core.ast.{expr_attr_driver_latch}
 use lazy compiler.driver.driver_collection_policy_latch.{driver_collection_policy_latch_v1}
 use std.nogc_sync_mut.io_runtime.{env_get_nullable, file_exists, file_read_nullable}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use compiler.driver.cache.cache_root.{machine_cache_root}
 
 # Memoized once per process so hot inner loops never re-read SIMPLE_IR_SHM or ir_shm_policy.sdn.
 # "@@unset@@" = unread; "" = env var unset; otherwise raw value ("0", "1", etc.).
@@ -82,7 +85,13 @@ fn _driver_ir_shm_parse_strict_nonneg_i64_v1(raw: text) -> Result<i64, text>:
         if ch < 48 or ch > 57:
             return Err("invalid-int")
         idx = idx + 1
-    match raw.to_i64():
+    var first_nonzero = 0
+    while first_nonzero < raw.byte_len() and (raw.byte_at(first_nonzero) as i64) == 48:
+        first_nonzero = first_nonzero + 1
+    val digits = if first_nonzero >= raw.byte_len(): "0" else: raw.substring(first_nonzero)
+    if digits.byte_len() > 19 or (digits.byte_len() == 19 and digits > "9223372036854775807"):
+        return Err("int-overflow")
+    match digits.to_int():
         case Some(v): Ok(v)
         case None: Err("invalid-int")
 
@@ -248,6 +257,261 @@ pub fn driver_ir_shm_requested_v1(policy: DriverIrShmPolicyV1) -> DriverIrShmDec
     if policy.enabled:
         return DriverIrShmDecisionV1(enabled: true, reason: "policy-enabled")
     DriverIrShmDecisionV1(enabled: false, reason: "policy-disabled")
+
+pub const IR_SHM_MANIFEST_SCHEMA_V1: text = "simple.ir-shm-manifest/v1"
+
+# reason: manifest revision generation is a positive scalar integer matching pack slabs
+@allow(primitive_api)
+pub struct IrShmPackManifestV1:
+    schema: text = IR_SHM_MANIFEST_SCHEMA_V1
+    generation: i64 = 1
+    snapshot_digest: text = ""
+    slab_root_dir: text = ""
+    fpt2_pack_paths: [text] = []
+    tldr_pack_paths: [text] = []
+    spab_pack_paths: [text] = []
+    valid: bool = true
+    parse_error: text = ""
+
+fn _ir_shm_manifest_escape_text_v1(value: text) -> text:
+    var out = "\""
+    var i = 0
+    while i < value.byte_len():
+        val b = value.byte_at(i) as i64
+        if b == 92:
+            out = out + "\\\\"
+        elif b == 34:
+            out = out + "\\\""
+        elif b == 10:
+            out = out + "\\n"
+        elif b == 13:
+            out = out + "\\r"
+        else:
+            out = out + value.substring(i, i + 1)
+        i = i + 1
+    out + "\""
+
+fn _ir_shm_manifest_unescape_text_v1(raw: text) -> Result<text, text>:
+    val s = raw.trim()
+    if s.byte_len() < 2 or not s.starts_with("\"") or not s.ends_with("\""):
+        return Err("ir-shm-manifest-expected-quoted-string")
+    val inner = s.substring(1, s.byte_len() - 1)
+    var out = ""
+    var i = 0
+    while i < inner.byte_len():
+        val ch = inner.substring(i, i + 1)
+        if ch == "\\":
+            if i + 1 >= inner.byte_len():
+                return Err("ir-shm-manifest-dangling-escape")
+            val esc = inner.substring(i + 1, i + 2)
+            if esc == "\\":
+                out = out + "\\"
+            elif esc == "\"":
+                out = out + "\""
+            elif esc == "n":
+                out = out + "\n"
+            elif esc == "r":
+                out = out + "\r"
+            else:
+                out = out + esc
+            i = i + 2
+        else:
+            out = out + ch
+            i = i + 1
+    Ok(out)
+
+fn _ir_shm_manifest_encode_list_v1(items: [text]) -> text:
+    if items.len() == 0:
+        return "[]"
+    var parts: [text] = []
+    for item in items:
+        parts.push(_ir_shm_manifest_escape_text_v1(item))
+    "[" + parts.join(", ") + "]"
+
+fn _ir_shm_manifest_decode_list_v1(raw: text) -> Result<[text], text>:
+    val s = raw.trim()
+    if s == "[]":
+        return Ok([])
+    if not s.starts_with("[") or not s.ends_with("]"):
+        return Err("ir-shm-manifest-expected-list")
+    val body = s.substring(1, s.byte_len() - 1).trim()
+    if body == "":
+        return Ok([])
+    var out: [text] = []
+    var in_quotes = false
+    var escaped = false
+    var cur_start = 0
+    var i = 0
+    while i < body.byte_len():
+        val ch = body.substring(i, i + 1)
+        if escaped:
+            escaped = false
+        elif ch == "\\" and in_quotes:
+            escaped = true
+        elif ch == "\"":
+            in_quotes = not in_quotes
+        elif ch == "," and not in_quotes:
+            val elem = _ir_shm_manifest_unescape_text_v1(body.substring(cur_start, i))?
+            out.push(elem)
+            cur_start = i + 1
+        i = i + 1
+    if in_quotes or escaped:
+        return Err("ir-shm-manifest-unterminated-string-in-list")
+    val last_elem = _ir_shm_manifest_unescape_text_v1(body.substring(cur_start, body.byte_len()))?
+    out.push(last_elem)
+    Ok(out)
+
+fn _ir_shm_manifest_copy_texts_v1(src: [text]) -> [text]:
+    var out: [text] = []
+    for s in src:
+        out.push(s)
+    out
+
+fn _ir_shm_manifest_valid_rel_pack_path_v1(rel_path: text) -> bool:
+    if rel_path == "" or rel_path.starts_with("/") or rel_path.starts_with("\\"):
+        return false
+    if rel_path.contains("\\") or rel_path.contains(":") or rel_path.contains(".."):
+        return false
+    true
+
+pub fn driver_ir_shm_manifest_encode_v1(manifest: IrShmPackManifestV1) -> text:
+    val lines = [
+        "schema: " + _ir_shm_manifest_escape_text_v1(IR_SHM_MANIFEST_SCHEMA_V1),
+        "ir_shm_manifest:",
+        "  generation: " + manifest.generation.to_text(),
+        "  snapshot_digest: " + _ir_shm_manifest_escape_text_v1(manifest.snapshot_digest),
+        "  slab_root_dir: " + _ir_shm_manifest_escape_text_v1(manifest.slab_root_dir),
+        "  fpt2_pack_paths: " + _ir_shm_manifest_encode_list_v1(manifest.fpt2_pack_paths),
+        "  tldr_pack_paths: " + _ir_shm_manifest_encode_list_v1(manifest.tldr_pack_paths),
+        "  spab_pack_paths: " + _ir_shm_manifest_encode_list_v1(manifest.spab_pack_paths)
+    ]
+    lines.join("\n") + "\n"
+
+pub fn driver_ir_shm_manifest_parse_v1(sdn_text: text) -> Result<IrShmPackManifestV1, text>:
+    if sdn_text.trim() == "":
+        return Err("ir-shm-manifest-empty")
+    var saw_schema = false
+    var saw_section = false
+    var generation: i64 = 0
+    var snapshot_digest = ""
+    var slab_root_dir = ""
+    var fpt2_pack_paths: [text] = []
+    var tldr_pack_paths: [text] = []
+    var spab_pack_paths: [text] = []
+
+    for raw_line in sdn_text.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if line == "ir_shm_manifest:":
+            saw_section = true
+            continue
+        val colon = line.index_of(":") ?? -1
+        if colon <= 0:
+            return Err("ir-shm-manifest-malformed-line")
+        val k = line.substring(0, colon).trim()
+        val v = line.substring(colon + 1).trim()
+        if k == "schema":
+            val sv = _ir_shm_manifest_unescape_text_v1(v)?
+            if sv != IR_SHM_MANIFEST_SCHEMA_V1:
+                return Err("ir-shm-manifest-bad-schema:" + sv)
+            saw_schema = true
+            continue
+        if not saw_section:
+            return Err("ir-shm-manifest-field-before-section:" + k)
+        if k == "generation":
+            val parsed_gen = _driver_ir_shm_parse_strict_nonneg_i64_v1(v)
+            match parsed_gen:
+                case Err(_): return Err("ir-shm-manifest-bad-generation:" + v)
+                case Ok(g):
+                    if g <= 0:
+                        return Err("ir-shm-manifest-generation-must-be-positive")
+                    generation = g
+        elif k == "snapshot_digest":
+            snapshot_digest = _ir_shm_manifest_unescape_text_v1(v)?
+        elif k == "slab_root_dir":
+            slab_root_dir = _ir_shm_manifest_unescape_text_v1(v)?
+        elif k == "fpt2_pack_paths":
+            fpt2_pack_paths = _ir_shm_manifest_decode_list_v1(v)?
+            for fp in fpt2_pack_paths:
+                if not _ir_shm_manifest_valid_rel_pack_path_v1(fp):
+                    return Err("ir-shm-manifest-invalid-fpt2-path:" + fp)
+        elif k == "tldr_pack_paths":
+            tldr_pack_paths = _ir_shm_manifest_decode_list_v1(v)?
+            for tp in tldr_pack_paths:
+                if not _ir_shm_manifest_valid_rel_pack_path_v1(tp):
+                    return Err("ir-shm-manifest-invalid-tldr-path:" + tp)
+        elif k == "spab_pack_paths":
+            spab_pack_paths = _ir_shm_manifest_decode_list_v1(v)?
+            for sp in spab_pack_paths:
+                if not _ir_shm_manifest_valid_rel_pack_path_v1(sp):
+                    return Err("ir-shm-manifest-invalid-spab-path:" + sp)
+        else:
+            return Err("ir-shm-manifest-unknown-key:" + k)
+
+    if not saw_schema or not saw_section:
+        return Err("ir-shm-manifest-missing-header")
+    if generation <= 0:
+        return Err("ir-shm-manifest-missing-generation")
+    Ok(IrShmPackManifestV1(
+        schema: IR_SHM_MANIFEST_SCHEMA_V1,
+        generation: generation,
+        snapshot_digest: snapshot_digest,
+        slab_root_dir: slab_root_dir,
+        fpt2_pack_paths: fpt2_pack_paths,
+        tldr_pack_paths: tldr_pack_paths,
+        spab_pack_paths: spab_pack_paths,
+        valid: true,
+        parse_error: ""
+    ))
+
+pub fn driver_ir_shm_manifest_read_v1(path: text) -> Result<IrShmPackManifestV1, text>:
+    if path == "" or not file_exists(path):
+        return Err("ir-shm-manifest-not-found")
+    match file_read_nullable(path):
+        case None: Err("ir-shm-manifest-read-failed")
+        case Some(raw): driver_ir_shm_manifest_parse_v1(raw)
+
+# reason: manifest write returns boolean success indicator inside Result
+@allow(primitive_api)
+pub fn driver_ir_shm_manifest_write_v1(path: text, manifest: IrShmPackManifestV1) -> Result<bool, text>:
+    if path == "":
+        return Err("ir-shm-manifest-empty-path")
+    if manifest.generation <= 0:
+        return Err("ir-shm-manifest-generation-must-be-positive")
+    val slash = path.rfind("/")
+    if slash > 0:
+        val parent = path.substring(0, slash)
+        if not dir_create_all(parent):
+            return Err("ir-shm-manifest-dir-create-failed")
+    val encoded = driver_ir_shm_manifest_encode_v1(manifest)
+    val _parsed = driver_ir_shm_manifest_parse_v1(encoded)?
+    if not file_atomic_write(path, encoded):
+        return Err("ir-shm-manifest-write-failed")
+    Ok(true)
+
+pub fn driver_ir_shm_resolve_slab_root_v1(cache_dir: text = "") -> text:
+    val env_dir = (env_get_nullable("SIMPLE_IR_SHM_DIR") ?? "").trim()
+    if env_dir != "":
+        return env_dir
+    val win_root = (env_get_nullable("SIMPLE_WIN_SHM_CACHE_ROOT") ?? "").trim()
+    val base_cache = if cache_dir.trim() != "":
+        cache_dir.trim()
+    elif win_root != "":
+        win_root
+    else:
+        val env_cache = (env_get_nullable("SIMPLE_CACHE_DIR") ?? "").trim()
+        if env_cache != "": env_cache else: machine_cache_root()
+    if base_cache == "":
+        return ""
+    val norm = base_cache.replace("\\", "/")
+    val trimmed = if norm.ends_with("/") and norm.byte_len() > 1:
+        norm.substring(0, norm.byte_len() - 1)
+    else:
+        norm
+    if trimmed.ends_with("/ir_shm") or trimmed == "ir_shm":
+        return trimmed
+    "{trimmed}/ir_shm"
 
 # Process-unique, never-reused driver identity. Per-compilation pins and holds
 # key on it instead of an object address, which the interpreter cannot provide

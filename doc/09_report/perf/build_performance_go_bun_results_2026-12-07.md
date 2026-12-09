@@ -90,3 +90,75 @@ Executed with `--runs 5 --warmups 1` on both **Windows** (`go version go1.27.4 w
 
 1. **Rebuild/update Stage 2 seed (`simple-stage2-native`)** against current `src/runtime/runtime_native.c` immortal-registry / transient-scope ABI (`7398076e89bb` / `d0bbb79496ed` / `a87d4f604777`) so `rt_core_as_array_checked` recognizes Stage 3 heap handles cleanly in `driver_source_parse_retained.spl:343-435`.
 2. **Re-run `--phase=p3 --threads=6` -> Hello gate -> `--phase=p4`** (with `C:\msys64\clang64\bin` ahead of `llvm-mingw` on `PATH`), then execute `cross_language_hello_build.py --mode w5-matrix --simple <stage4_simple> --link-replay-manifest <captured.link-replay.sdn>` and update `cold_application_warm_library_acceptance_20261203.md`.
+---
+
+## 5. Windows GNU local bootstrap and native Hello follow-up (2026-12-09)
+
+This is an additional evidence lane, not a replacement for the earlier W0–W6 matrix or the Stage 3 ABI observations above. The Windows host ran actual native executables from immutable, hash-verified compiler handoffs. All values below are measured on that host; comparisons across different rows/experiments are not controlled speedups. No release tag or publication is implied.
+
+### 5A. Local compiler lineage and bootstrap resource evidence
+
+| Handoff | Exact source revision | Compiler SHA-256 | Executable bytes | Elapsed / peak process-tree RSS | Native gate |
+|---|---|---|---:|---|---|
+| RC76 P1 predecessor | `7f9f9bc1d5a4fffc69c61d0f775f72b6f231f214` (released RC76 GNU P1) | `63bce82fe6d8de8f723fd9c66d47985fd67cb1fab2098ffb57f1ee1937c8d234` | 106,403,840 | Released predecessor; no matched build measurement | Hash verified, native Hello executed |
+| Local P2 (2026-12-08) | `6e4a8c1b387aebfdd9e78d65e7d07716ecba6762` | `c24c635d642f673e6c9ec19f9999e9f5921b03a210a3526260b4b94460bf7957` | 67,656,192 | ~11h29m (log/receipt timestamps); 19,144,888 KiB | `PHASE=2`, 1,892 MIR PASS, `phase-ladder-2-ok`, exit 0, quiescent |
+| Corrected sibling P2 (2026-12-09) | `8c263e3bf45246f6cdd74bcd4d5a628aa6a9137a` | `4aaa860e5d59895f1acd0427bb22c7f981d1e237aee6f35f085112788c3ffea9` | 62,123,520 | 8h36m; 17,552,008 KiB | `PHASE=2`, 1,689 MIR PASS, `phase-ladder-2-ok`, exit 0, quiescent |
+
+Both P2 builds requested two threads with the enforced 24 GiB process-tree cap; the final successful sibling attempt admitted one worker. Composition, source revision, cache history and worker scheduling differ, so the elapsed/RSS values are operational observations, not a controlled bootstrap speedup. P2 is a local unsigned compiler handoff; CLI/test/build-runner essentials were explicitly not built below phase 3.
+
+The sibling's explicit seven-module native worker qualification did **not** pass: the parent admitted seven physical sources, two parse shards passed, and the file-owner/unit authority records were admitted, but six legitimate logical aliases produced `post-mir-source-ambiguous` before HIR/MIR claims. The functional fallback is merged in #15583. A sibling rebuild carrying exactly that repair (`d9cfef023307da09fc90628b2b69fe8c00a7822d`) remains in progress as of this report. No GNU P3/P4 handoff has been admitted in this lane. The earlier P2's P3 attempts exposed an inherited SCV generation mismatch, an enforced serial RSS-cap stop, and Windows V4 HIR process-observation `ENOTSUP`. These are distinct from the historical ABI failure in §2. Full native SPipe/core qualification and MSVC progression remain pending.
+
+### 5B. Matched native Hello build measurements (Windows, milliseconds)
+
+Each experiment uses private caches, two configured build threads, fresh cold outputs, five interleaved absent-output warm trials, and an edited-source output check. Every listed executable ran successfully. The host was concurrently building bootstrap work; timings are exploratory loaded-host medians, not idle-host release NFR certification. Simple exact-final-artifact restores and Go cached compile/link are different work classes.
+
+| Matched experiment | Condition | Baseline | Candidate/comparator | Observed result |
+|---|---|---:|---:|---|
+| RC76 P1 / Go 1.27.4 (Dec 8) | Cold | Simple 54,155.4 | Go 16,208.1 | Simple slower |
+| | Unchanged warm median | Simple 384.1 | Go 392.8 | Simple 5/5 exact artifact restores; Go cached compile/link |
+| | Edited | Simple 3,514.8 | Go 458.9 | Simple slower |
+| RC76 P1 / local P2 (Dec 8) | Cold | 49,421.6 | 18,651.5 | P2 2.65× faster |
+| | Unchanged warm median | 395.5 | 628.5 | P1 exact restore, P2 rebuild |
+| | Edited | 3,299.7 | 688.5 | P2 4.79× faster |
+| Old P2 / sibling P2, explicit bootstrap/file-pool flags (Dec 9) | Cold | 18,668.0 | 18,341.2 | Similar |
+| | Unchanged warm median | 551.4 | 332.0 | New 5/5 exact restores, worker skipped |
+| | Edited | 621.2 | 2,228.3 | New one-module job takes explicit coordinator/file-pool path |
+| Old P2 / sibling P2, ordinary application (Dec 9) | Cold | 17,247.7 | 14,395.9 | New 16.5% faster |
+| | Unchanged warm median | 544.3 | **323.1** | New 5/5 exact direct restores, byte-identical to cold |
+| | Edited | 646.3 | 1,060.7 | Regression; changed-source target not met |
+
+The ordinary variant omits explicit `SIMPLE_BOOTSTRAP=1` / `SIMPLE_FILE_WORKERS=1`; do not conflate its edited latency with the forced bootstrap-pool variant. The new direct restore log is `[native-build-warm] exact final artifact restored; direct compile skipped`; the original timing harness recognized only the worker-skipped marker. The preserved correction sidecar verifies all five direct log markers and SHA equality with the cold executable (`a916509e25134918c07469eb69e518fd3fd15cee92f2487f00d9e12c3322d70f`). This is real unchanged-output restore below 500 ms, **not** changed-source or cold-application/warm-library acceptance.
+
+### 5C. Memory, output size and cache storage
+
+The following RSS values come from a separate enforced-watchdog experiment on the same P1/local-P2 pairing (not the wall-time trials above); all six builds completed quiescently with correct output.
+
+| Hello condition | RC76 P1 peak RSS (KiB) | Local P2 peak RSS (KiB) | Interpretation |
+|---|---:|---:|---|
+| Cold | 1,077,080 | 964,872 | 10.4% lower |
+| Unchanged warm | 31,704 | 99,756 | P1 exact restore versus P2 rebuild; not equal work |
+| Edited | 137,324 | 74,196 | 46.0% lower |
+
+| Storage observation | Baseline bytes | Comparator bytes | Scope |
+|---|---:|---:|---|
+| RC76 P1 / Go Hello executable | 92,672 | 2,494,976 | Actual linked executables |
+| RC76 P1 / Go selected logical cache | 15,925,553 | 33,540,134 | Private selected cache directories; not full toolchain/install size |
+| Old / sibling P2 Hello executable | 92,672 | 91,136 | Actual linked executables |
+| Old / sibling P2 retained logical cache | 15,679,328 | 8,009,152 | Explicit-bootstrap experiment; cache + storage + SCV + runtime, excludes logs/output; ~49% lower, primarily runtime bundle storage |
+
+No matched sibling-P2 RSS or Go RSS was collected in the wall-time trials in §5B. In a separate earlier Go monitor, cold/warm peak tree RSS was 286,600/103,660 KiB; do not compare that as a matched memory result.
+
+### 5D. Remaining performance acceptance and trace evidence
+
+Five additional equal-size, previously unseen edits (ordinary application, warm caches, concurrent load, all executed output checks) reproduced the edited-build regression: old P2 median 1,125.0 ms, sibling P2 median 1,614.8 ms. One separately traced diagnostic edit yielded old/new wall time 862.6/1,048.5 ms. Compile-start-to-link-done was 537/520 ms; time outside that interval was 325.6/528.5 ms. The residual combines preparation and publication/cleanup, and cannot be attributed exclusively to retention or digest I/O. Merged #15648 adds opt-in direct lifecycle and receipt-finish spans; measure a rebuilt producer with trace on for attribution and trace off for headline timing.
+
+- **PASS (narrow):** unchanged native Hello exact-artifact restore median below 500 ms; actual byte parity/output and exit verified.
+- **Not met:** edited-source ordinary build <=500 ms, and cold-application/warm-imported-library companion `STORE`/`HIT` plus invalidation; unchanged executable restore proves neither.
+- **Pending:** named module-cache reuse across distinct admitted generations with authenticated alias mapping, relevant edited-module miss and clean-build byte parity (#15647 draft); successful native parallel worker, lease-retirement and SPipe/core gates; P3/P4 Hello and full tool qualification. No Bun or new factorial/link-only result was measured in this follow-up.
+
+Evidence root on the measurement host: `C:/dev/simple-bootstrap-evidence-20261207/` (retained local receipts, not repository-bundled artifacts). Exact receipts:
+
+- `local-phase2-qualified-20261208/`, `sibling-p2-qualified-20261209/provenance.sdn` and `SHA256SUMS` (handoffs, Hello, watchdog and ledgers).
+- `perf-20261208/results/measure.sdn`, `perf-p2-20261208/results/measure.sdn`, `memory-p2-20261208/{p1,p2}/evidence/{cold,warm,edited}.env`.
+- `perf-sibling-p2-20261209/results/measure.sdn`, `perf-sibling-ordinary-20261209/results/measure.sdn`, `direct-warm-marker-correction.sdn`, `edited-profile/receipt.sdn` and diagnostic trace logs (the latter two under the ordinary experiment).
+- `sibling-p2-route-20261209/cold.log` and `cold.env`, `local-p3-20261208/step.log`, `step-warm.log`, `step-clean.log`, and `campaign.sdn` for route failures, storage counts and lineage.

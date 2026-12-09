@@ -477,3 +477,10 @@ Re-verified on ARM64 Linux against `bin/local/simple` using `test/fixtures/jit_d
 - `test/01_unit/compiler/jit_erased_option_text_form_spec.spl` (`--mode=interpreter` shelling out to `SIMPLE_BIN=bin/local/simple`): 1/4 PASS (`relay`), 3/4 FAIL (`parsed`, `parsed_none`, `explicit`).
 
 Status remains `open` in `bug_db` pending the seed-wide nil-boxed primitive `T?` representation migration (Stages 1–5, `bug_difficulty` 4).
+
+## 2026-12-09 audit (goal-w6-p2-seed-f64-opt-parse)
+
+- Confirmed `src/compiler_rust/compiler/src/interpreter_method/string.rs:422-432` already returns `Value::some`/`Value::none` for `parse_int`, `parse_i32`, `parse_i64`, `parse_float`, `parse_f64`, and `parse_f64_safe`, and `src/compiler_rust/compiler/src/hir/lower/expr/mod.rs:3376-3386` types them as `Optional(I64)`/`Optional(F64)`.
+- Re-verified `test/fixtures/jit_differential/erased_option_text_form.spl` on `bin/local/simple` (`SIMPLE_EXECUTION_MODE=jit` vs `interpret`): JIT prints `parsed=12`, `parsed_none=nil`, `explicit=<enum@0x22aca947060>`, `explicit_none=nil`, `relay=Option::Some(12) Option::None`; `test/01_unit/compiler/jit_erased_option_text_form_spec.spl` reports 1/4 PASS, 3/4 FAIL (`parsed`, `parsed_none`, `explicit`).
+- Remains `open` (blocked on Stages 1–5, `bug_difficulty` 4): migrating `parse_*` across JIT/native requires synchronized updates to the six alias tables (including `codegen/instr/calls.rs` and `codegen/llvm/functions/`, owned by W6-2 and untouched in this lane), `hir/lower/expr/control.rs`, `mir/lower/lowering_expr_builtin.rs`, and both runtimes (`rt_string_parse_int`, `rt_string_to_float`, `rt_opt_*_to_string`).
+- Separately landed `#907` item 1 (`E-OPTION-UNGUARDED-ASSIGN` parity plus `== nil` / `Enum` / `Trait` absence and presence guard narrowing) in `src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs` (`hir::lower::tests` 557/557 PASS).

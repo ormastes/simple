@@ -640,13 +640,11 @@ fn main() -> i64:
     assert_eq!(eval(&source), 11);
 }
 
-/// Pins current behaviour, not the lexical ideal: a static resolves OTHER
-/// block enums through the block-enum table of its call site. `Other.get()`
-/// called inside the inner block sees the inner `Opt` (2); lexical scoping
-/// would give the outer `Opt` (1) and 1131. The static's own group is always
-/// its declaration's.
+/// A static resolves OTHER block enums lexically through its declaring
+/// scope's block-enum table, not through its call site. `Other.get()` called
+/// inside the inner block still sees the outer `Opt` (1) and yields 1121.
 #[test]
-fn static_resolves_other_block_enums_by_call_site() {
+fn static_resolves_other_block_enums_lexically() {
     let source = format!(
         "{MODULE_OPT_BIG}
 fn local() -> i64:
@@ -674,7 +672,7 @@ fn main() -> i64:
     local()
 "
     );
-    assert_eq!(eval(&source), 1221);
+    assert_eq!(eval(&source), 1121);
 }
 
 #[test]
@@ -1158,5 +1156,316 @@ fn main() -> i64:
     assert!(
         eval_is_err(source),
         "macro-emitted enum inside a function must not stay visible after the function returns"
+    );
+}
+
+/// Bug: doc/08_tracking/bug/db/block_enum_static_frame_inherits_caller_table_2026-12-05.sdn
+#[test]
+fn outer_helper_static_resolves_outer_opt_not_call_site_inner_opt() {
+    let source = "fn local() -> i64:
+    enum Opt:
+        Yes
+        No
+        static fn make() -> i64:
+            1
+    enum Helper:
+        A
+        static fn h() -> i64:
+            Opt.make()
+    if true:
+        enum Opt:
+            Yes
+            No
+            static fn make() -> i64:
+                2
+        return Helper.h()
+    0
+
+fn main() -> i64:
+    local()
+";
+    assert_eq!(eval(source), 1);
+}
+
+#[test]
+fn outer_helper_static_resolves_outer_variants_not_inner_variants() {
+    let source = "fn local() -> i64:
+    enum Opt:
+        OuterOnly
+        static fn make() -> i64:
+            1
+    enum Helper:
+        A
+        static fn h() -> i64:
+            match Opt.OuterOnly:
+                case Opt.OuterOnly: Opt.make()
+                case _: 99
+    if true:
+        enum Opt:
+            InnerOnly
+            static fn make() -> i64:
+                2
+        return Helper.h() * 10 + Opt.make()
+    0
+
+fn main() -> i64:
+    local()
+";
+    assert_eq!(eval(source), 12);
+}
+
+#[test]
+fn it_block_helper_static_resolves_other_block_enums_lexically() {
+    let source = "var captured = 0
+describe \"g\":
+    it \"x\":
+        enum Opt:
+            Yes
+            static fn make() -> i64:
+                1
+        enum Helper:
+            A
+            static fn h() -> i64:
+                Opt.make()
+        var r = Helper.h()
+        if true:
+            enum Opt:
+                No
+                static fn make() -> i64:
+                    2
+            r = r * 10 + Helper.h()
+            r = r * 10 + Opt.make()
+        captured = r * 10 + Helper.h()
+main = captured
+";
+    clear_bdd_state();
+    assert_eq!(eval(source), 1121);
+    clear_bdd_state();
+}
+
+/// Bug: doc/08_tracking/bug/db/block_enum_use_before_declaration_half_hoisted_2026-12-05.sdn
+#[test]
+fn block_enum_used_before_declaration_errors_on_variant_static_and_mangled() {
+    let early_variant = "enum Opt:
+    Yes
+    No
+    static fn c() -> i64:
+        9000
+
+fn local() -> i64:
+    val v = Opt.Yes
+    enum Opt:
+        Yes
+        No
+        Local
+        static fn c() -> Opt:
+            Opt.Local
+    0
+
+fn main() -> i64:
+    local()
+";
+    assert!(
+        eval_is_err(early_variant),
+        "Opt.Yes before local enum Opt declaration must error instead of reaching module Opt"
+    );
+
+    let early_static = "enum Opt:
+    Yes
+    No
+    static fn c() -> i64:
+        9000
+
+fn local() -> i64:
+    val v = Opt.c()
+    enum Opt:
+        Yes
+        No
+        Local
+        static fn c() -> Opt:
+            Opt.Local
+    0
+
+fn main() -> i64:
+    local()
+";
+    assert!(
+        eval_is_err(early_static),
+        "Opt.c() before local enum Opt declaration must error"
+    );
+
+    let early_mangled = "enum Opt:
+    Yes
+    No
+    static fn c() -> i64:
+        9000
+
+fn local() -> i64:
+    val v = Opt__c()
+    enum Opt:
+        Yes
+        No
+        Local
+        static fn c() -> Opt:
+            Opt.Local
+    0
+
+fn main() -> i64:
+    local()
+";
+    assert!(
+        eval_is_err(early_mangled),
+        "Opt__c() before local enum Opt declaration must error"
+    );
+
+    let after_decl = "enum Opt:
+    Yes
+    No
+    static fn c() -> i64:
+        9000
+
+fn local() -> i64:
+    enum Opt:
+        Yes
+        No
+        Local
+        static fn c() -> Opt:
+            Opt.Local
+    match Opt.c():
+        case Opt.Local: 42
+        case _: 0
+
+fn main() -> i64:
+    local()
+";
+    assert_eq!(
+        eval(after_decl),
+        42,
+        "local enum static constructing local-only variant must succeed after declaration even beside module Opt"
+    );
+}
+
+#[test]
+fn inner_block_enum_used_before_declaration_does_not_reach_outer_block_enum() {
+    let source = "fn local() -> i64:
+    enum Opt:
+        Yes
+        static fn make() -> i64:
+            1
+    if true:
+        val early = Opt.make()
+        enum Opt:
+            No
+            static fn make() -> i64:
+                2
+        return early
+    0
+
+fn main() -> i64:
+    local()
+";
+    assert!(
+        eval_is_err(source),
+        "inner block referencing Opt before its own enum Opt must error instead of reaching outer block Opt"
+    );
+}
+
+#[test]
+fn nested_fn_called_before_enum_declaration_errors_and_after_succeeds() {
+    let early_call = "enum Opt:
+    Yes
+    static fn c() -> i64:
+        9000
+
+fn local() -> i64:
+    fn before() -> i64:
+        Opt.c()
+    val bad = before()
+    enum Opt:
+        Yes
+        static fn c() -> i64:
+            1
+    bad
+
+fn main() -> i64:
+    local()
+";
+    assert!(
+        eval_is_err(early_call),
+        "calling nested fn before enum Opt executes must error"
+    );
+
+    let after_call = "enum Opt:
+    Yes
+    static fn c() -> i64:
+        9000
+
+fn local() -> i64:
+    fn before() -> Opt:
+        Opt.Local
+    enum Opt:
+        Yes
+        Local
+        static fn c() -> i64:
+            1
+    match before():
+        case Opt.Local: 7
+        case _: 0
+
+fn main() -> i64:
+    local()
+";
+    assert_eq!(
+        eval(after_call),
+        7,
+        "nested fn declared before enum Opt and called after it resolves local variants"
+    );
+}
+
+#[test]
+fn it_block_enum_used_before_declaration_errors() {
+    let source = "var reached = 0
+describe \"g\":
+    it \"x\":
+        val v = Opt.Yes
+        enum Opt:
+            Yes
+            Local
+            static fn c() -> Opt:
+                Opt.Local
+        reached = 1
+main = reached
+";
+    clear_bdd_state();
+    assert_eq!(eval(source), 0);
+    assert_eq!(
+        get_test_results(),
+        vec![("g".to_string(), "x".to_string(), false, false)],
+        "it-block enum used before declaration must fail the example before reaching reached = 1"
+    );
+    clear_bdd_state();
+}
+
+#[test]
+fn match_pattern_enum_used_before_declaration_errors() {
+    let source = "enum Opt:
+    Yes
+    No
+
+fn local(x: Opt) -> i64:
+    val r = match x:
+        case Opt.Yes: 1
+        case _: 0
+    enum Opt:
+        Yes
+        No
+    r
+
+fn main() -> i64:
+    local(Opt.Yes)
+";
+    assert!(
+        eval_is_err(source),
+        "match arm qualifying Opt.Yes before local enum Opt declaration must error"
     );
 }

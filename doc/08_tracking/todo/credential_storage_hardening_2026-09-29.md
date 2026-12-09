@@ -57,3 +57,14 @@ permission checks. Other BSDs require their own evidence, not FreeBSD inference.
   - `test/01_unit/lib/security/phase4_bsd_simpleos_policy_caret_spec.spl`: 3/3 PASS.
 - **Remaining for full cross-platform closure (keeps TODO #965 open)**:
   - Live OS native keystore provider dispatch (Windows DPAPI/Credential Manager, macOS Keychain, Linux/FreeBSD/OpenBSD/NetBSD Secret Service / native IPC) wiring into `terminal/credential` and native multi-OS host test receipts (`Windows`, `macOS`, `FreeBSD` live guests/runners).
+
+## Update 2026-12-09 (Wave 6 / TODO #965)
+
+- Added `src/lib/nogc_sync_mut/terminal/credential/provider.spl` (and facade re-exports in `nogc_async_mut`, `gc_async_mut`, `gc_sync_mut` + `__init__.spl`):
+  - Platform-dispatched host credential provider interface (`CredentialProviderKind`, `HostCredentialProviderConfig`, `detect_host_credential_provider`, `credential_provider_available`, `host_credential_store_key_hex`, `host_credential_load_key_hex`) supporting Linux/BSD Secret Service (`secret-tool`, stdin-only), macOS Keychain (`security -i`, stdin-only), Windows Credential Manager fail-closed guard, `ProtectedKeyFile` (mode `0600`, symlink-refused), and `HeadlessCredentialVault`.
+  - `HeadlessCredentialVault` backed by `VaultStoreV1` (Argon2id + ChaCha20-Poly1305) with an independently supplied unlock secret (never stored alongside ciphertext), fail-closed locked state, volatile zeroization on `lock()`, and v3 AAD-bound credential encryption/decryption.
+- Hardened `src/lib/nogc_sync_mut/terminal/credential/store.spl`:
+  - Added volatile zeroization of `ikm` and `okm` buffers in `credential_derive_key`.
+  - Added `credential_verify_key_permissions`, `credential_upgrade_file_v3` (atomic v1/v2 -> v3 AEAD file migration preserving comments/mode), and `credential_rotate_key` / `credential_rotate_random_key` (0600 backup recovery, round-trip verification before atomic swap, symlink refusal).
+- Verified (`--mode=interpreter`): `credential_hardening_provider_rotation_spec.spl` (3/3), `credential_store_aead_v3_spec.spl` (4/4), `credential_store_cbc_migration_spec.spl` (8/8), `credential_upgrade_persist_spec.spl` (13/13), `credential_config_upgrade_on_write_spec.spl` (5/5), `credential_key_file_format_spec.spl` (12/12).
+- Remaining for full closure: live multi-OS host receipts (Windows CredMan/DPAPI, macOS Keychain, Linux/BSD interactive Secret Service).

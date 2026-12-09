@@ -359,6 +359,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_atomic_flag_clear", &[I64], &[]),
     RuntimeFuncSpec::new("rt_atomic_flag_free", &[I64], &[]),
     RuntimeFuncSpec::new("rt_spin_loop_hint", &[], &[]),
+    RuntimeFuncSpec::new("rt_phase_cell_wait_u32_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_phase_cell_wake_v1", &[I64, I64], &[I64]),
     // =========================================================================
     // Signature verification and generation
     // =========================================================================
@@ -2396,6 +2398,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_file_view_map_ro_size_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_file_view_map_ro_read_slice_v1", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_file_view_map_ro_read_u32_le_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_file_view_map_ro_read_u64_le_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_file_view_map_ro_read_utf8_v1", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_file_view_map_ro_close_v1", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_pinned_archive_open_beneath_v1", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_pinned_archive_device_v1", &[I64], &[I64]),
@@ -3844,5 +3848,24 @@ mod tests {
         assert!(funcs.iter().any(|f| tier_of(f.name) == RuntimeFuncTier::Alloc));
         assert!(funcs.iter().any(|f| tier_of(f.name) == RuntimeFuncTier::Sys));
         assert!(funcs.iter().any(|f| tier_of(f.name) == RuntimeFuncTier::Async));
+    }
+
+    #[test]
+    fn crypto_v2_sffi_abis_are_registered_exactly() {
+        let enc = spec_for("rt_tls13_aes256_gcm_encrypt").expect("aes256-gcm encrypt spec");
+        assert_eq!(enc.params, [I64, I64, I64, I64]);
+        assert_eq!(enc.returns, [I64]);
+
+        let dec = spec_for("rt_tls13_aes256_gcm_decrypt").expect("aes256-gcm decrypt spec");
+        assert_eq!(dec.params, [I64, I64, I64, I64, I64]);
+        assert_eq!(dec.returns, [I64]);
+
+        let ssh_v2 = spec_for("rt_ssh_aes256_gcm_decrypt_packet_v2").expect("ssh aes256-gcm v2 spec");
+        assert_eq!(ssh_v2.params, [I64, I64, I64, I64]);
+        assert_eq!(ssh_v2.returns, [I64]);
+
+        let ed = spec_for("rt_ed25519_verify_checked").expect("ed25519 verify checked spec");
+        assert_eq!(ed.params, [I64, I64, I64]);
+        assert_eq!(ed.returns, [I64]);
     }
 }

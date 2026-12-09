@@ -21,12 +21,16 @@
 # refused by the store itself, whose decode re-hashes the blob against the
 # encoder's digest. Either way the caller records the module PASS+UNCACHED.
 use std.common.crypto.sha256.{sha256_text}
-use std.nogc_sync_mut.io_runtime.{file_write, file_read_nullable, file_delete}
+use std.nogc_sync_mut.io_runtime.{file_write_raw_text, file_read_raw_text_nullable, file_delete}
 
 pub const DRIVER_HIR_SHARD_STAGE_MAGIC_V1: text = "hirstage-v2"
 # Header lines before the blob: magic, source path, cache key, parser record,
 # parser binding, module name, module path, blob digest.
 const DRIVER_HIR_SHARD_STAGE_HEADER_LINES_V1: i64 = 8
+# Only stage blobs large enough for the decode/self-check working set to affect
+# worker peak RSS; small modules stay in the lowering scope and pay zero I/O or
+# second-scope setup cost.
+pub const DRIVER_HIR_SHARD_STAGE_MIN_BYTES_V1: i64 = 262144
 
 pub struct DriverHirShardStageV1:
     source_path: text
@@ -37,6 +41,12 @@ pub struct DriverHirShardStageV1:
     module_path: text
     digest: text
     blob: text
+
+# True when a lowering blob should be handed off to a second transient scope.
+# reason: raw byte length predicate for the HIR shard staging threshold
+@allow(primitive_api)
+pub fn driver_hir_shard_stage_should_stage_v1(blob_bytes: i64) -> bool:
+    blob_bytes >= DRIVER_HIR_SHARD_STAGE_MIN_BYTES_V1
 
 # The stage file of one ledger row. Ledger listers only read `.claim` and
 # `.terminal`, so a `.hirstage` left by a killed worker is never mistaken for
@@ -78,19 +88,21 @@ pub fn driver_hir_shard_stage_text_v1(stage: DriverHirShardStageV1) -> text:
 # reason: stage content, source path and cache key are raw ledger/cache strings
 @allow(primitive_api)
 pub fn driver_hir_shard_stage_parse_v1(content: text, source_path: text, cache_key: text) -> DriverHirShardStageV1?:
-    if source_path == "" or cache_key == "": return None
+    if content == "" or source_path == "" or cache_key == "": return None
     var fields: [text] = []
     var start: i64 = 0
     var line: i64 = 0
     while line < DRIVER_HIR_SHARD_STAGE_HEADER_LINES_V1:
         val nl: i64 = content.index_of("\n", start)
         if nl < 0: return None
-        fields.push(content.slice(start, nl))
+        val field = content.slice(start, nl)
+        if line == 0 and field != DRIVER_HIR_SHARD_STAGE_MAGIC_V1: return None
+        if line == 1 and field != source_path: return None
+        if line == 2 and field != cache_key: return None
+        fields.push(field)
         start = nl + 1
         line = line + 1
     # Direct indexing: the loop above pushed exactly HEADER_LINES fields.
-    if fields[0] != DRIVER_HIR_SHARD_STAGE_MAGIC_V1 or fields[1] != source_path or fields[2] != cache_key:
-        return None
     val stage = DriverHirShardStageV1(source_path: source_path, cache_key: cache_key,
         parser_record: fields[3], parser_binding: fields[4], module_name: fields[5],
         module_path: fields[6], digest: fields[7], blob: content.slice(start, content.byte_len()))
@@ -109,8 +121,8 @@ pub fn driver_hir_shard_stage_write_v1(queue: text, stage: DriverHirShardStageV1
     if path == "": return false
     val framed = driver_hir_shard_stage_text_v1(stage)
     if framed == "": return false
-    if file_write(path, framed): return true
-    driver_hir_shard_stage_discard_v1(queue, stage.source_path)
+    if file_write_raw_text(path, framed): return true
+    val _removed = file_delete(path)
     false
 
 # Second half: reads the hand-off back and removes it, whatever it holds.
@@ -119,8 +131,9 @@ pub fn driver_hir_shard_stage_write_v1(queue: text, stage: DriverHirShardStageV1
 pub fn driver_hir_shard_stage_take_v1(queue: text, source_path: text, cache_key: text) -> DriverHirShardStageV1?:
     val path = driver_hir_shard_stage_path_v1(queue, source_path)
     if path == "": return None
-    val content = file_read_nullable(path) ?? ""
+    val content = file_read_raw_text_nullable(path) ?? ""
     val _removed = file_delete(path)
+    if content == "": return None
     driver_hir_shard_stage_parse_v1(content, source_path, cache_key)
 
 # Removes the row's hand-off on an exit path that will not read it.

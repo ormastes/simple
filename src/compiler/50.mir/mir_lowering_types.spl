@@ -30,8 +30,9 @@ use compiler.mir.hir_declaration_types_v1.{MirHirDeclarationRepositoryV1,
     MirHirCallableDefaultsV1, MirHirFieldDeclarationV1}
 use compiler.mir.mir_frozen_provider_port_v1.{MirFrozenProviderPortV1,
     MirFrozenProviderLayoutSummaryV1,
-    mir_frozen_provider_port_lookup_layout_v1}
-use compiler.hir.frozen_provider_table_v1.{FPT_DECL_CLASS, FPT_DECL_ENUM}
+    mir_frozen_provider_port_lookup_layout_v1,
+    mir_frozen_provider_port_module_layout_names_v1}
+use compiler.hir.frozen_provider_table_v1.{FPT_DECL_STRUCT, FPT_DECL_CLASS, FPT_DECL_ENUM}
 
 struct MirAdaptedFileWriteBytesExternReceiptV1:
     owner: text
@@ -620,6 +621,9 @@ struct MirLowering:
     # `T` arguments plain (untyped symbol), a free generic fn takes them
     # encoded; a `Dict<K, T>` read follows the body's convention.
     current_fn_is_method: bool
+    # Expected Result/Option wrapper type at an immediate constructor slot
+    # (`return Ok(x)`, `val r: Result<u64, _> = Ok(x)`, or tail `Ok(x)`).
+    expected_enum_construct_hir_type: HirType? = None
     # Declaration-owned binders of the active callable and exact method owner.
     # Scoped across nested function lowering; RTI never discovers them from
     # the explicit argument vector it is trying to validate.
@@ -849,6 +853,11 @@ struct MirLowering:
     array_release_inner_syms: Dict<i64, [i64]> = {}
     # primitive-array sym whose plain `x = [..]` statements each free the buffer they replace (seed #14446)
     array_overwrite_syms: Dict<i64, bool> = {}
+    # Todo 1003 / 898 (a): bound push results (`var s = r.push(x)` / `var u = q.push(a).push(b)`)
+    # owned by the block-end release so lowering binds a private copy and releases it at block end.
+    push_copy_let_syms: Dict<i64, bool> = {}
+    push_chain_copy_depth: i64 = 0
+    push_chain_copied: bool = false
     last_struct_value_copy_local: i64 = -1
     returned_struct_release_syms: Dict<i64, bool> = {}
     returned_struct_bound_locals: Dict<i64, i64> = {}
@@ -1221,6 +1230,26 @@ impl MirLowering:
                             self.enum_variant_discriminants_q[qual_enum] = vtags_q
                             self.enum_runtime_to_bare[qual_enum] = type_name
                 q.summary
+
+    me prescan_frozen_provider_module_v1(module_id: text) -> i64:
+        match self.frozen_provider_port:
+            case None: 0
+            case Some(port):
+                if not port.enabled or module_id == "":
+                    return 0
+                val type_names = mir_frozen_provider_port_module_layout_names_v1(port, module_id)
+                var loaded = 0
+                for tname in type_names:
+                    val s = self.query_frozen_provider_layout_v1(module_id, tname)
+                    if s.found:
+                        loaded = loaded + 1
+                loaded
+
+    me prescan_frozen_provider_modules_v1(module_ids: [text]) -> i64:
+        var total = 0
+        for mid in module_ids:
+            total = total + self.prescan_frozen_provider_module_v1(mid)
+        total
     fn local_symbol_slot(symbol_id: i64) -> i64:
         if symbol_id < 0:
             return -1

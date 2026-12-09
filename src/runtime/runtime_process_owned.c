@@ -16,6 +16,7 @@
  * test runner reported every spawn as `Resource limit exceeded
  * (infrastructure)` while the interpreter twin (a real tuple) passed. The
  * returned pointer is the tuple HANDLE, never to be freed with rt_free. */
+#ifndef RT_PROCESS_OWNED_CORE_ONLY
 static int64_t* owned_tuple3_value(int64_t stdout_value, int64_t stderr_value, SplArray* fields) {
     int64_t handle = rt_tuple_new(3);
     if (!rt_tuple_set(handle, 0, stdout_value) ||
@@ -26,6 +27,7 @@ static int64_t* owned_tuple3_value(int64_t stdout_value, int64_t stderr_value, S
     }
     return (int64_t*)(uintptr_t)handle;
 }
+#endif
 
 /* Every value this file releases via rt_free_deep is an rt_string_new result
  * (stdout/stderr capture strings on the error-cleanup paths), so a plain
@@ -42,9 +44,9 @@ static int64_t* owned_tuple3_value(int64_t stdout_value, int64_t stderr_value, S
 #define RT_OWNED_FREE_VALUE(v) rt_free_deep(v)
 #endif
 
-/* Darwin compiles the POSIX owner below. Only the observation V4 family has
- * Darwin arms there (`RT_OWNED_DARWIN_V4`); every other owned-process family
- * keeps its explicit ENOTSUP answer on Darwin. */
+/* Darwin compiles the POSIX owner below for V4, V2, and sync bounded
+ * observation families (`RT_OWNED_DARWIN_V4`). V3 opaque/input families keep
+ * their explicit ENOTSUP answer on Darwin. */
 #if defined(__APPLE__) && !defined(_WIN32)
 #define RT_OWNED_DARWIN_V4 1
 #endif
@@ -100,14 +102,21 @@ static void owned_darwin_pin_release(uint64_t ref);
 #define RT_OWNED_ABI_MAX_TIMEOUT_MS 3600000
 #define RT_OWNED_ABI_MAX_OUTPUT_BYTES (16U * 1024U * 1024U)
 
-#ifdef __linux__
+#if defined(__linux__) || defined(RT_OWNED_DARWIN_V4)
+#ifndef RT_OWNED_HOST_MALLOC
+#define RT_OWNED_HOST_MALLOC malloc
+#define RT_OWNED_HOST_CALLOC calloc
+#define RT_OWNED_HOST_FREE free
+#endif
 typedef struct RtOwnedTreeSample {
     int64_t charge_bytes;
     int64_t io_read_bytes;
     int64_t io_write_bytes;
     int64_t pids;
 } RtOwnedTreeSample;
+#endif
 
+#ifdef __linux__
 static int64_t owned_proc_counter(pid_t member, const char* file, const char* key,
                                   uint64_t multiplier) {
     char path[96];
@@ -151,6 +160,56 @@ static RtOwnedTreeSample owned_sample_process_group(pid_t pgid) {
     closedir(proc);
     return sample;
 }
+#elif defined(RT_OWNED_DARWIN_V4)
+static int64_t owned_saturating_add_u64(int64_t acc, uint64_t delta) {
+    if (acc < 0) acc = 0;
+    uint64_t room = (uint64_t)(INT64_MAX - acc);
+    return delta > room ? INT64_MAX : acc + (int64_t)delta;
+}
+
+static RtOwnedTreeSample owned_sample_process_group(pid_t pgid) {
+    RtOwnedTreeSample sample = {0, 0, 0, 0};
+    if (pgid <= 0) return sample;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PGRP, pgid};
+    struct kinfo_proc* processes = NULL;
+    size_t bytes = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        size_t need = 0;
+        if (sysctl(mib, 4, NULL, &need, NULL, 0) != 0) return sample;
+        if (need == 0) return sample;
+        if (need > 16U * 1024U * 1024U) return sample;
+        size_t capacity = need + 32U * sizeof(struct kinfo_proc);
+        processes = (struct kinfo_proc*)RT_OWNED_HOST_MALLOC(capacity);
+        if (!processes) return sample;
+        bytes = capacity;
+        if (sysctl(mib, 4, processes, &bytes, NULL, 0) == 0) break;
+        int error = errno;
+        RT_OWNED_HOST_FREE(processes);
+        processes = NULL;
+        if (error != ENOMEM) return sample;
+    }
+    if (!processes || bytes % sizeof(*processes) != 0) {
+        RT_OWNED_HOST_FREE(processes);
+        return sample;
+    }
+    size_t count = bytes / sizeof(*processes);
+    for (size_t i = 0; i < count; i++) {
+        pid_t member = processes[i].kp_proc.p_pid;
+        if (member <= 0 || processes[i].kp_proc.p_stat == SZOMB) continue;
+        sample.pids++;
+        struct proc_taskinfo ti;
+        if (proc_pidinfo(member, PROC_PIDTASKINFO, 0, &ti, (int)sizeof(ti)) == (int)sizeof(ti)) {
+            sample.charge_bytes = owned_saturating_add_u64(sample.charge_bytes, (uint64_t)ti.pti_resident_size);
+        }
+        struct rusage_info_v2 ri;
+        if (proc_pid_rusage(member, RUSAGE_INFO_V2, (rusage_info_t*)&ri) == 0) {
+            sample.io_read_bytes = owned_saturating_add_u64(sample.io_read_bytes, ri.ri_diskio_bytesread);
+            sample.io_write_bytes = owned_saturating_add_u64(sample.io_write_bytes, ri.ri_diskio_byteswritten);
+        }
+    }
+    RT_OWNED_HOST_FREE(processes);
+    return sample;
+}
 #endif
 
 /* Output is owned by the lease, never by a transient poll caller.  A single
@@ -161,11 +220,6 @@ typedef struct RtOwnedCapturedByte {
     unsigned char stream; /* 0 stdout, 1 stderr */
 } RtOwnedCapturedByte;
 
-#ifndef RT_OWNED_HOST_MALLOC
-#define RT_OWNED_HOST_MALLOC malloc
-#define RT_OWNED_HOST_CALLOC calloc
-#define RT_OWNED_HOST_FREE free
-#endif
 #ifndef RT_OWNED_TOKEN_FILL
 #if defined(__linux__) && defined(SYS_getrandom)
 #define RT_OWNED_TOKEN_FILL(dst, len) syscall(SYS_getrandom, (dst), (len), 0)
@@ -252,6 +306,12 @@ typedef struct RtOwnedSlot {
     int runtime_error;
     struct rusage child_usage;
     int child_usage_available;
+    int64_t next_tree_sample_ms;
+    uint32_t sample_evidence_flags;
+    int64_t sample_peak_tree_charge_bytes;
+    int64_t sample_io_read_bytes;
+    int64_t sample_io_write_bytes;
+    int64_t sample_pids_peak;
     int retired;
     int op_refs;
     int collecting;
@@ -452,14 +512,14 @@ RT_OWNED_MAYBE_UNUSED static void owned_child_exec_failed(int error_fd, int erro
     _exit(127);
 }
 
-static int owned_pidfd_live(int pidfd) {
+RT_OWNED_MAYBE_UNUSED static int owned_pidfd_live(int pidfd) {
     struct pollfd pfd = {pidfd, POLLIN, 0};
     int rc;
     do rc = poll(&pfd, 1, 0); while (rc < 0 && errno == EINTR);
     return rc == 0;
 }
 
-static int owned_pidfd_valid(int pidfd) {
+RT_OWNED_MAYBE_UNUSED static int owned_pidfd_valid(int pidfd) {
     int rc;
     do rc = fcntl(pidfd, F_GETFD); while (rc < 0 && errno == EINTR);
     return rc >= 0;
@@ -506,6 +566,7 @@ static void owned_release(uint32_t index, uint64_t generation) {
  * between this validation and kill(-pgid).  Platforms without pidfds fail
  * closed rather than relying on a racy /proc identity check. */
 static int owned_signal_group(pid_t pid, pid_t pgid, int pidfd, int sig) {
+#ifdef __linux__
     if (pid <= 0 || pgid != pid || pidfd < 0 || !owned_pidfd_live(pidfd)) {
         errno = ESTALE;
         return 0;
@@ -513,18 +574,43 @@ static int owned_signal_group(pid_t pid, pid_t pgid, int pidfd, int sig) {
     if (getpgid(pid) != pgid) { errno = ESTALE; return 0; }
     if (kill(-pgid, sig) == 0 || errno == ESRCH) return 1;
     return 0;
+#elif defined(RT_OWNED_DARWIN_V4)
+    (void)pidfd;
+    if (pid <= 0 || pgid != pid || getpgid(pid) != pgid) {
+        errno = ESTALE;
+        return 0;
+    }
+    if (kill(pid, 0) != 0 && errno != EPERM) {
+        errno = ESTALE;
+        return 0;
+    }
+    if (kill(-pgid, sig) == 0 || errno == ESRCH || (sig == SIGKILL && errno == EPERM)) return 1;
+    return 0;
+#else
+    (void)pid; (void)pgid; (void)pidfd; (void)sig; errno = ENOTSUP; return 0;
+#endif
 }
 
 /* Internal callers retain an unreaped direct child.  That zombie pins both its
  * PID and the process-group id even after the pidfd becomes readable, so group
  * cleanup remains safe until waitpid consumes the leader. */
 static int owned_signal_group_pinned(pid_t pid, pid_t pgid, int pidfd, int sig) {
+#ifdef RT_OWNED_DARWIN_V4
+    (void)pidfd;
+    if (pid <= 0 || pgid != pid) {
+        errno = ESTALE;
+        return 0;
+    }
+    if (kill(-pgid, sig) == 0 || errno == ESRCH || (sig == SIGKILL && errno == EPERM)) return 1;
+    return 0;
+#else
     if (pid <= 0 || pgid != pid || pidfd < 0 || !owned_pidfd_valid(pidfd)) {
         errno = ESTALE;
         return 0;
     }
     if (kill(-pgid, sig) == 0 || errno == ESRCH) return 1;
     return 0;
+#endif
 }
 
 RT_OWNED_MAYBE_UNUSED static int owned_signal_leader_pinned(pid_t pid, int pidfd, int sig) {
@@ -544,7 +630,6 @@ RT_OWNED_MAYBE_UNUSED static int owned_signal_leader_pinned(pid_t pid, int pidfd
     return 0;
 }
 
-#ifndef RT_OWNED_DARWIN_V4 /* Darwin: shared ENOTSUP stubs below. */
 bool rt_process_owned_cancel(uint64_t requested_slot, uint64_t requested_generation,
                              int64_t requested_pid, uint64_t identity,
                              RtOwnedProcessCancelReceipt* receipt) {
@@ -567,7 +652,12 @@ bool rt_process_owned_cancel(uint64_t requested_slot, uint64_t requested_generat
     if (matched) {
         pidfd = slot->pidfd;
     }
+#ifdef RT_OWNED_DARWIN_V4
+    (void)pidfd;
+    int ok = matched;
+#else
     int ok = matched && pidfd >= 0;
+#endif
     if (ok) {
         slot->cancel_requested = 1;
         receipt->accepted = 1;
@@ -589,8 +679,6 @@ bool rt_process_owned_cancel_value(uint64_t slot, uint64_t generation,
     RtOwnedProcessCancelReceipt receipt;
     return rt_process_owned_cancel(slot, generation, pid, identity, &receipt);
 }
-
-#endif /* !RT_OWNED_DARWIN_V4 */
 
 static int owned_set_nonblocking(int fd) {
     int flags;
@@ -1386,12 +1474,19 @@ RT_OWNED_MAYBE_UNUSED static bool owned_process_start(const char* cmd, const cha
     }
     memset(token, 0, sizeof(*token)); memset(receipt, 0, sizeof(*receipt));
     receipt->version = RT_OWNED_PROCESS_ASYNC_VERSION;
-#ifndef __linux__
+#if !defined(__linux__) && !defined(RT_OWNED_DARWIN_V4)
     (void)cmd; (void)argv; (void)timeout_ms; (void)term_grace_ms; (void)max_output_bytes;
     (void)input; (void)input_len; (void)pipe_stdin;
     owned_close_start_fds(pinned_executable_fd, configured_cwd_fd);
     receipt->runtime_error = ENOTSUP; return false;
 #else
+#ifndef __linux__
+    if (v4 || pinned_executable_fd >= 0 || configured_cwd_fd >= 0) {
+        owned_close_start_fds(pinned_executable_fd, configured_cwd_fd);
+        receipt->runtime_error = ENOTSUP;
+        return false;
+    }
+#endif
     int64_t started = owned_now_ms();
     if (started < 0) {
         receipt->runtime_error = errno ? errno : EIO;
@@ -1443,6 +1538,7 @@ RT_OWNED_MAYBE_UNUSED static bool owned_process_start(const char* cmd, const cha
         if (exec_pipe[0] >= 0) { close(exec_pipe[0]); close(exec_pipe[1]); }
         receipt->runtime_error = saved; owned_release(index, generation); RT_OWNED_HOST_FREE(input_copy); owned_close_start_fds(pinned_executable_fd, configured_cwd_fd); return false;
     }
+#ifdef __linux__
     /* A private-library pin also carries its sealed libraries across exec. */
     static char* const owned_pinned_default_environment[] = {
         (char*)"LANG=C", (char*)"LC_ALL=C", (char*)"TZ=UTC", (char*)"PATH=/nonexistent", NULL};
@@ -1459,6 +1555,7 @@ RT_OWNED_MAYBE_UNUSED static bool owned_process_start(const char* cmd, const cha
         close(exec_pipe[0]); close(exec_pipe[1]);
         receipt->runtime_error = saved; owned_release(index, generation); RT_OWNED_HOST_FREE(input_copy); owned_close_start_fds(pinned_executable_fd, configured_cwd_fd); return false;
     }
+#endif
     pid_t pid = fork();
     if (pid == 0) {
         close(exec_pipe[0]);
@@ -1472,6 +1569,7 @@ RT_OWNED_MAYBE_UNUSED static bool owned_process_start(const char* cmd, const cha
         if (pipe_stdin && in_pipe[0] > STDERR_FILENO) close(in_pipe[0]);
         if (out_pipe[1] > STDERR_FILENO) close(out_pipe[1]);
         if (err_pipe[1] > STDERR_FILENO) close(err_pipe[1]);
+#ifdef __linux__
         if (v4) {
             int null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
             if (null_fd < 0 || dup2(null_fd, STDIN_FILENO) < 0)
@@ -1505,9 +1603,14 @@ RT_OWNED_MAYBE_UNUSED static bool owned_process_start(const char* cmd, const cha
                 owned_child_exec_failed(exec_pipe[1], errno ? errno : EIO);
             fexecve(pinned_executable_fd, (char* const*)argv, launch_environment);
         } else execvp(cmd, (char* const*)argv);
+#else
+        execvp(cmd, (char* const*)argv);
+#endif
         owned_child_exec_failed(exec_pipe[1], errno);
     }
+#ifdef __linux__
     rt_pin_launch_libs_release(&launch_libs); free(launch_environment);
+#endif
     close(exec_pipe[1]);
     close(out_pipe[1]); close(err_pipe[1]);
     if (pipe_stdin) close(in_pipe[0]);
@@ -1531,7 +1634,9 @@ RT_OWNED_MAYBE_UNUSED static bool owned_process_start(const char* cmd, const cha
     int pidfd = -1; uint64_t identity = 0; int error = 0;
     if (setpgid(pid, pid) != 0 && errno != EACCES && errno != EEXIST) error = errno;
     if (!error && getpgid(pid) != pid) error = EPERM;
+#ifdef __linux__
     if (!error && (pidfd = owned_pidfd_open(pid)) < 0) error = errno ? errno : ENOTSUP;
+#endif
     if (!error && (identity = owned_start_identity(pid)) == 0) error = ESRCH;
     if (error) {
         if (pidfd >= 0) (void)owned_signal_group_pinned(pid, pid, pidfd, SIGKILL);
@@ -1544,6 +1649,7 @@ RT_OWNED_MAYBE_UNUSED static bool owned_process_start(const char* cmd, const cha
         owned_release(index, generation); return false;
     }
     int exec_error = 0;
+#ifdef __linux__
     if (v4) {
         int child_reaped = 0;
         int64_t confirmed_ns = -1;
@@ -1563,13 +1669,16 @@ RT_OWNED_MAYBE_UNUSED static bool owned_process_start(const char* cmd, const cha
             }
             close(out_pipe[0]); close(err_pipe[0]);
             if (pipe_stdin) close(in_pipe[1]);
-            close(pidfd); RT_OWNED_HOST_FREE(input_copy);
+            if (pidfd >= 0) close(pidfd);
+            RT_OWNED_HOST_FREE(input_copy);
             receipt->runtime_error = exec_error ? exec_error : EIO;
             owned_release(index, generation); return false;
         }
         if (v4->exec_confirmed_ns_out)
             *v4->exec_confirmed_ns_out = confirmed_ns;
-    } else {
+    } else
+#endif
+    {
         ssize_t exec_bytes;
         do exec_bytes = read(exec_pipe[0], &exec_error, sizeof(exec_error));
         while (exec_bytes < 0 && errno == EINTR);
@@ -1580,7 +1689,7 @@ RT_OWNED_MAYBE_UNUSED static bool owned_process_start(const char* cmd, const cha
             (void)kill(-pid, SIGKILL);
             int status; while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
             close(out_pipe[0]); close(err_pipe[0]); if (pipe_stdin) close(in_pipe[1]);
-            close(pidfd);
+            if (pidfd >= 0) close(pidfd);
             RT_OWNED_HOST_FREE(input_copy); receipt->runtime_error = saved;
             owned_release(index, generation); return false;
         }
@@ -1608,7 +1717,8 @@ RT_OWNED_MAYBE_UNUSED static bool owned_process_start(const char* cmd, const cha
         pthread_mutex_unlock(&rt_owned_lock);
         (void)owned_signal_group_pinned(pid, pid, pidfd, SIGKILL);
         int status; while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-        close(out_pipe[0]); close(err_pipe[0]); if (pipe_stdin) close(in_pipe[1]); close(pidfd);
+        close(out_pipe[0]); close(err_pipe[0]); if (pipe_stdin) close(in_pipe[1]);
+        if (pidfd >= 0) close(pidfd);
         RT_OWNED_HOST_FREE(retained); RT_OWNED_HOST_FREE(input_copy);
         receipt->runtime_error = ESTALE; owned_release(index, generation); return false;
     }
@@ -1621,6 +1731,7 @@ RT_OWNED_MAYBE_UNUSED static bool owned_process_start(const char* cmd, const cha
     slot->input_contract_v3 = pipe_stdin;
     if (pipe_stdin && input_len == 0) { close(slot->in_fd); slot->in_fd = -1; slot->in_open = 0; }
     slot->started_ms = started; slot->finished_ms = -1;
+    slot->next_tree_sample_ms = started;
     slot->request_started_ns = v4 ? v4->request_started_ns : -1;
     slot->prepared_ns = v4 ? v4->prepared_ns : -1;
     slot->process_started_ns = v4 ? process_started_ns : -1;
@@ -1646,7 +1757,6 @@ RT_OWNED_MAYBE_UNUSED static bool owned_process_start(const char* cmd, const cha
 #endif
 }
 
-#ifndef RT_OWNED_DARWIN_V4 /* Darwin: shared ENOTSUP stubs below. */
 bool rt_process_owned_start_v2(const char* cmd, const char* const* argv,
                                int64_t timeout_ms, int64_t term_grace_ms,
                                uint64_t max_output_bytes, RtOwnedProcessTokenV2* token,
@@ -1655,6 +1765,7 @@ bool rt_process_owned_start_v2(const char* cmd, const char* const* argv,
                                max_output_bytes, token, receipt);
 }
 
+#ifndef RT_OWNED_DARWIN_V4 /* Darwin: shared V3 ENOTSUP stubs below. */
 bool rt_process_owned_start_v3(const char* cmd, const char* const* argv,
                                const uint8_t* input, uint64_t input_len,
                                int64_t timeout_ms, int64_t term_grace_ms,
@@ -1854,6 +1965,23 @@ static bool owned_poll_v2_core(RtOwnedProcessTokenV2 token, int64_t wait_ms,
         owned_token_release(slot);
         return true;
     }
+    int64_t poll_now_sample = owned_now_ms();
+    if (!slot->reaped && !slot->group_retire && poll_now_sample >= 0 &&
+        poll_now_sample >= slot->next_tree_sample_ms) {
+        RtOwnedTreeSample sample = owned_sample_process_group(slot->pid);
+        if (sample.pids > 0) {
+            slot->sample_evidence_flags |= RT_PROCESS_EVIDENCE_SAMPLED_TREE;
+            if (sample.charge_bytes > slot->sample_peak_tree_charge_bytes)
+                slot->sample_peak_tree_charge_bytes = sample.charge_bytes;
+            if (sample.io_read_bytes > slot->sample_io_read_bytes)
+                slot->sample_io_read_bytes = sample.io_read_bytes;
+            if (sample.io_write_bytes > slot->sample_io_write_bytes)
+                slot->sample_io_write_bytes = sample.io_write_bytes;
+            if (sample.pids > slot->sample_pids_peak)
+                slot->sample_pids_peak = sample.pids;
+        }
+        slot->next_tree_sample_ms = poll_now_sample + 50;
+    }
     int64_t before_poll = owned_now_ms();
     if (before_poll < 0 && slot->request_started_ns >= 0) {
         slot->clock_failed = 1;
@@ -2012,14 +2140,12 @@ static bool owned_poll_v2_core(RtOwnedProcessTokenV2 token, int64_t wait_ms,
 #endif
 }
 
-#ifndef RT_OWNED_DARWIN_V4 /* Darwin: shared ENOTSUP stubs below. */
 bool rt_process_owned_poll_v2(RtOwnedProcessTokenV2 token, int64_t wait_ms,
                               char* out, uint64_t out_cap, char* err,
                               uint64_t err_cap,
                               RtOwnedProcessPollReceiptV2* receipt) {
     return owned_poll_v2_core(token, wait_ms, out, out_cap, err, err_cap, receipt);
 }
-#endif /* !RT_OWNED_DARWIN_V4 */
 
 static bool owned_input_receipt_v3_core(RtOwnedProcessTokenV2 token,
                                         RtOwnedProcessInputReceiptV3* receipt) {
@@ -2043,18 +2169,19 @@ static bool owned_input_receipt_v3_core(RtOwnedProcessTokenV2 token,
     return receipt->runtime_error == 0;
 }
 
-#ifndef RT_OWNED_DARWIN_V4 /* Darwin: shared ENOTSUP stubs below. */
+#ifndef RT_OWNED_DARWIN_V4 /* Darwin: shared V3 ENOTSUP stubs below. */
 bool rt_process_owned_input_receipt_v3(RtOwnedProcessTokenV2 token,
                                        RtOwnedProcessInputReceiptV3* receipt) {
     return owned_input_receipt_v3_core(token, receipt);
 }
+#endif /* !RT_OWNED_DARWIN_V4 */
 
 bool rt_process_owned_cancel_v2(RtOwnedProcessTokenV2 token,
                                 RtOwnedProcessCancelReceipt* receipt) {
     if (!receipt) return false;
     memset(receipt, 0, sizeof(*receipt));
     receipt->version = RT_OWNED_PROCESS_ASYNC_VERSION;
-#ifndef __linux__
+#if !defined(__linux__) && !defined(RT_OWNED_DARWIN_V4)
     (void)token; receipt->runtime_error = ENOTSUP; return false;
 #else
     RtOwnedSlot* slot = owned_token_acquire(token, NULL);
@@ -2107,7 +2234,7 @@ bool rt_process_owned_result_v2(RtOwnedProcessTokenV2 token,
     if (!result) return false;
     memset(result, 0, sizeof(*result));
     result->version = RT_OWNED_PROCESS_ASYNC_VERSION;
-#ifndef __linux__
+#if !defined(__linux__) && !defined(RT_OWNED_DARWIN_V4)
     (void)token; result->runtime_error = ENOTSUP; return false;
 #else
     RtOwnedSlot* slot = owned_token_acquire(token, NULL);
@@ -2128,7 +2255,7 @@ bool rt_process_owned_observation_v1(RtOwnedProcessTokenV2 token,
     if (!observation) return false;
     memset(observation, 0, sizeof(*observation));
     observation->version = RT_OWNED_PROCESS_OBSERVATION_VERSION;
-#ifndef __linux__
+#if !defined(__linux__) && !defined(RT_OWNED_DARWIN_V4)
     (void)token; observation->runtime_error = ENOTSUP; return false;
 #else
     RtOwnedSlot* slot = owned_token_acquire(token, NULL);
@@ -2146,6 +2273,13 @@ bool rt_process_owned_observation_v1(RtOwnedProcessTokenV2 token,
         /* ru_inblock/ru_oublock count operations, not bytes. Keep byte fields
          * unavailable instead of relabeling unlike evidence. */
     }
+    if ((slot->sample_evidence_flags & RT_PROCESS_EVIDENCE_SAMPLED_TREE) != 0) {
+        observation->evidence_flags |= RT_PROCESS_EVIDENCE_SAMPLED_TREE;
+        observation->peak_tree_charge_bytes = slot->sample_peak_tree_charge_bytes;
+        observation->io_read_bytes = slot->sample_io_read_bytes;
+        observation->io_write_bytes = slot->sample_io_write_bytes;
+        observation->pids_peak = slot->sample_pids_peak;
+    }
     if (slot->reaped && WIFSIGNALED(slot->status)) {
         observation->termination_signal = WTERMSIG(slot->status);
     }
@@ -2153,8 +2287,6 @@ bool rt_process_owned_observation_v1(RtOwnedProcessTokenV2 token,
     return true;
 #endif
 }
-
-#endif /* !RT_OWNED_DARWIN_V4 */
 
 static bool owned_collect_v2_core(RtOwnedProcessTokenV2 token,
                                   RtOwnedProcessResultV2* result) {
@@ -2215,12 +2347,10 @@ static bool owned_collect_v2_core(RtOwnedProcessTokenV2 token,
 #endif
 }
 
-#ifndef RT_OWNED_DARWIN_V4 /* Darwin: shared ENOTSUP stubs below. */
 bool rt_process_owned_collect_v2(RtOwnedProcessTokenV2 token,
                                  RtOwnedProcessResultV2* result) {
     return owned_collect_v2_core(token, result);
 }
-#endif /* !RT_OWNED_DARWIN_V4 */
 
 #ifndef RT_OWNED_DARWIN_V4 /* Darwin: shared ENOTSUP stubs below. */
 /* The language ABI never receives the V2 token.  This small registry maps a
@@ -4887,7 +5017,6 @@ SplArray* rt_process_inspection_v1_input_receipt_value(SplArray* ticket) {
     return SIMPLE_RT_NONNULL("rt_process_inspection_v1_input_receipt_value", owned_adapter_values(values, 75));
 }
 
-#ifndef RT_OWNED_DARWIN_V4 /* Darwin: shared ENOTSUP stubs below. */
 static bool owned_run_bounded_impl(const char* cmd, const char* const* argv,
                                    int64_t timeout_ms, uint64_t max_output_bytes,
                                    char* out, uint64_t out_cap,
@@ -4910,7 +5039,7 @@ static bool owned_run_bounded_impl(const char* cmd, const char* const* argv,
     }
     if (out_cap) out[0] = '\0';
     if (err_cap) err[0] = '\0';
-#ifndef __linux__
+#if !defined(__linux__) && !defined(RT_OWNED_DARWIN_V4)
     (void)max_output_bytes;
     receipt->runtime_error = ENOTSUP;
     if (observation) observation->runtime_error = ENOTSUP;
@@ -4960,8 +5089,12 @@ static bool owned_run_bounded_impl(const char* cmd, const char* const* argv,
     }
     pid_t actual_pgid = getpgid(pid);
     if (actual_pgid != pid) { receipt->runtime_error = actual_pgid < 0 ? errno : EPERM; goto done; }
+#ifdef __linux__
     cleanup.pidfd = owned_pidfd_open(pid);
     if (cleanup.pidfd < 0) { receipt->runtime_error = errno ? errno : ENOTSUP; goto done; }
+#else
+    cleanup.pidfd = -1;
+#endif
     uint64_t identity = owned_start_identity(pid);
     if (identity == 0) { receipt->runtime_error = ESRCH; goto done; }
     if (!owned_set_nonblocking(cleanup.out_fd) || !owned_set_nonblocking(cleanup.err_fd)) {
@@ -5055,7 +5188,11 @@ static bool owned_run_bounded_impl(const char* cmd, const char* const* argv,
         pthread_mutex_unlock(&rt_owned_lock);
         if (!child_done && (cancel_requested || (timeout_ms > 0 && now - started >= timeout_ms)) && !receipt->term_sent) {
             receipt->timed_out = cancel_requested ? 0 : 1;
+#ifdef __linux__
             receipt->identity_revalidated = owned_pidfd_live(cleanup.pidfd) && getpgid(pid) == pid;
+#else
+            receipt->identity_revalidated = getpgid(pid) == pid && owned_start_identity(pid) == identity;
+#endif
             if (!receipt->identity_revalidated || !owned_signal_group(pid, pid, cleanup.pidfd, SIGTERM)) {
                 receipt->runtime_error = ESTALE; break;
             }
@@ -5233,7 +5370,6 @@ int64_t* rt_process_run_owned_observed_bounded_value(const char* cmd_data, uint6
     return owned_run_bounded_value_impl(cmd_data, cmd_len, args, timeout_ms, max_output_bytes, 1);
 }
 #endif
-#endif /* !RT_OWNED_DARWIN_V4 */
 
 #if defined(RT_OWNED_DARWIN_V4) && !defined(RT_OWNED_EXTERNAL_PIN)
 /* Darwin executable pin for observation V4 (POV4_CAP_DARWIN_SNAPSHOT_EXEC).
@@ -7170,7 +7306,7 @@ int64_t* rt_process_run_owned_observed_bounded_value(const char* cmd_data, uint6
 #include <errno.h>
 #include <string.h>
 
-#ifndef RT_OWNED_WIN32_ASYNC_IMPLEMENTED
+#if !defined(RT_OWNED_WIN32_ASYNC_IMPLEMENTED) && !defined(RT_OWNED_DARWIN_V4)
 bool rt_process_owned_start_v2(const char* cmd, const char* const* argv,
                                int64_t timeout_ms, int64_t term_grace_ms,
                                uint64_t max_output_bytes,
@@ -7230,7 +7366,7 @@ bool rt_process_owned_input_receipt_v3(RtOwnedProcessTokenV2 token,
 
 /* Win32 implements this for real above; only the non-unix fallback needs the
  * ENOTSUP answer. */
-#ifndef RT_OWNED_WIN32_SYNC_IMPLEMENTED
+#if !defined(RT_OWNED_WIN32_SYNC_IMPLEMENTED) && !defined(RT_OWNED_DARWIN_V4)
 bool rt_process_run_owned_observed_bounded(const char* cmd, const char* const* argv,
                                            int64_t timeout_ms, uint64_t max_output_bytes,
                                            char* out, uint64_t out_cap, char* err,
@@ -7245,7 +7381,7 @@ bool rt_process_run_owned_observed_bounded(const char* cmd, const char* const* a
 }
 #endif
 
-#ifndef RT_OWNED_WIN32_ASYNC_IMPLEMENTED
+#if !defined(RT_OWNED_WIN32_ASYNC_IMPLEMENTED) && !defined(RT_OWNED_DARWIN_V4)
 bool rt_process_owned_poll_v2(RtOwnedProcessTokenV2 token, int64_t wait_ms,
                               char* out, uint64_t out_cap, char* err,
                               uint64_t err_cap,
@@ -7291,7 +7427,7 @@ bool rt_process_owned_collect_v2(RtOwnedProcessTokenV2 token,
 }
 #endif
 
-#ifndef RT_OWNED_WIN32_SYNC_IMPLEMENTED
+#if !defined(RT_OWNED_WIN32_SYNC_IMPLEMENTED) && !defined(RT_OWNED_DARWIN_V4)
 bool rt_process_run_owned_bounded(const char* cmd, const char* const* argv,
                                   int64_t timeout_ms, uint64_t max_output_bytes,
                                   char* out, uint64_t out_cap, char* err,
@@ -7332,7 +7468,7 @@ bool rt_process_owned_cancel_value(uint64_t slot, uint64_t generation,
 
 
 #ifndef RT_PROCESS_OWNED_CORE_ONLY
-#ifndef RT_OWNED_WIN32_SYNC_IMPLEMENTED
+#if !defined(RT_OWNED_WIN32_SYNC_IMPLEMENTED) && !defined(RT_OWNED_DARWIN_V4)
 int64_t* rt_process_run_owned_bounded_value(const char* cmd, uint64_t cmd_len, SplArray* args,
                                             int64_t timeout_ms,
                                             int64_t max_output_bytes) {

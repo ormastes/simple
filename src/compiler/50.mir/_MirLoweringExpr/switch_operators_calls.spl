@@ -847,6 +847,43 @@ impl MirLowering:
             return boxed
         raw
 
+    me expected_enum_u64_payload_target(expected_enum: HirType?, bare_enum: text, variant: text) -> bool:
+        if val exp = expected_enum:
+            match exp.kind:
+                case HirTypeKind.Result(ok_t, err_t):
+                    if bare_enum == "Result" or bare_enum == "":
+                        val slot_t = if variant == "Ok": ok_t elif variant == "Err": err_t else: return false
+                        return match slot_t.kind:
+                            case HirTypeKind.Int(bits, signed): bits == 64 and not signed
+                            case _: false
+                case HirTypeKind.Optional(inner_t):
+                    if (bare_enum == "Option" or bare_enum == "") and variant == "Some":
+                        return match inner_t.kind:
+                            case HirTypeKind.Int(bits, signed): bits == 64 and not signed
+                            case _: false
+                case _: ()
+        false
+
+    me box_enum_u64_payload_if_needed(payload_local: LocalId, expected_u64: bool) -> LocalId:
+        val payload_ty = self.local_mir_type_of(payload_local)
+        if payload_ty != None and (payload_ty ?? MirType.i64()).kind == MirTypeKind.U64:
+            return self.box_u64_runtime_value(payload_local)
+        if expected_u64:
+            val can_widen_to_u64 = if payload_ty == None:
+                true
+            else:
+                match (payload_ty ?? MirType.unit()).kind:
+                    case MirTypeKind.I8 | MirTypeKind.I16 | MirTypeKind.I32 | MirTypeKind.I64 | MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32:
+                        true
+                    case _:
+                        false
+            if can_widen_to_u64:
+                var b_u64 = self.builder
+                val casted_u64 = b_u64.emit_cast(mir_operand_copy(payload_local), MirType(kind: MirTypeKind.U64))
+                self.builder = b_u64
+                return self.box_u64_runtime_value(casted_u64)
+        payload_local
+
     me bitcast_float_enum_payload(payload_local: LocalId) -> LocalId:
         """Make a float enum payload bit-preserving before `rt_enum_new`.
 
@@ -1058,6 +1095,10 @@ impl MirLowering:
             val payload_ty = self.local_mir_type_of(payload_local)
             if val pt = payload_ty:
                 match pt.kind:
+                    case MirTypeKind.U64:
+                        self.builder = b
+                        payload_local = self.box_u64_runtime_value(payload_local)
+                        b = self.builder
                     case MirTypeKind.F64:
                         payload_local = b.emit_bitcast(mir_operand_copy(payload_local), MirType.i64())
                     case MirTypeKind.F32:
@@ -1538,8 +1579,12 @@ impl MirLowering:
             case MirTypeKind.F32:
                 val promoted = b2.emit_cast(mir_operand_copy(decoded), MirType.f64())
                 payload_word = b2.emit_bitcast(mir_operand_copy(promoted), MirType.i64())
-            case MirTypeKind.I64 | MirTypeKind.U64:
+            case MirTypeKind.I64:
                 ()
+            case MirTypeKind.U64:
+                self.builder = b2
+                payload_word = self.box_u64_runtime_value(decoded)
+                b2 = self.builder
             case _:
                 payload_word = b2.emit_cast(mir_operand_copy(decoded), MirType.i64())
         val some_enum_id = b2.new_temp(MirType(kind: MirTypeKind.I32))
@@ -1610,11 +1655,17 @@ impl MirLowering:
             disc_local = b.emit_cast(mir_operand_copy(is_nil), MirType(kind: MirTypeKind.I32))
         else:
             b.emit_const(disc_local, MirConstValue.Int(0), MirType(kind: MirTypeKind.I32))
+        var raw_payload_word = local
+        if val raw_ty = self.local_mir_type_of(local):
+            if raw_ty.kind == MirTypeKind.U64 and not self.is_runtime_value_local(local.id):
+                self.builder = b
+                raw_payload_word = self.box_u64_runtime_value(local)
+                b = self.builder
         val ctor = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_enum_new"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
-        val boxed_res = b.emit_call(ctor, [mir_operand_copy(enum_id_local), mir_operand_copy(disc_local), mir_operand_copy(local)], MirType.i64())
+        val boxed_res = b.emit_call(ctor, [mir_operand_copy(enum_id_local), mir_operand_copy(disc_local), mir_operand_copy(raw_payload_word)], MirType.i64())
         val boxed = boxed_res ?? LocalId(id: 0)
         b.emit_copy(result, boxed)
         b.terminate_goto(merge_block)
@@ -7058,6 +7109,8 @@ impl MirLowering:
         Discriminant = variant index (declared order). Payload = single i64 tuple
         value or 0 for Unit variants. Only registered (module.enums) enums are
         handled here — Option/Result use a separate path and fall through."""
+        val expected_enum_hir = self.expected_enum_construct_hir_type
+        self.expected_enum_construct_hir_type = None
         val enum_name = match type_.kind:
             case Named(symbol, _):
                 self.symbols.symbol_name_scalar_raw(symbol.id)
@@ -7143,9 +7196,8 @@ impl MirLowering:
                 case HirEnumPayload.Tuple(values):
                     if values.len() == 1:
                         payload_local = lowered_payload_values[0]
-                        val payload_ty = self.local_mir_type_of(payload_local)
-                        if payload_ty != None and (payload_ty ?? MirType.i64()).kind == MirTypeKind.U64:
-                            payload_local = self.box_u64_runtime_value(payload_local)
+                        val expected_u64 = self.expected_enum_u64_payload_target(expected_enum_hir, self.enum_bare_of(enum_key), variant)
+                        payload_local = self.box_enum_u64_payload_if_needed(payload_local, expected_u64)
                         payload_local = self.bitcast_float_enum_payload(payload_local)
                         has_payload = true
                         # Same struct-value chain fix as lower_enum_construct_named
@@ -7305,6 +7357,8 @@ impl MirLowering:
         `Shape.Circle(7)` arrives as receiver=`Shape`, method=`Circle`. The enum
         is known by NAME (registered in enum_variant_index); the single tuple
         payload is args[0] (0 for Unit variants)."""
+        val expected_enum_hir = self.expected_enum_construct_hir_type
+        self.expected_enum_construct_hir_type = None
         val metadata_owner = self.enum_constructor_metadata_owner(enum_name)
         val metadata_key = if metadata_owner != "": "{metadata_owner}::{variant}" else: ""
         val typed_slots = self.enum_payload_key_uses_declared_slots(metadata_key)
@@ -7355,9 +7409,10 @@ impl MirLowering:
             payload_local = maybe_payload_local.unwrap()
             if enum_name == "Option" and variant == "Some":
                 option_payload_type = self.explicit_some_payload_hir_type(payload_local, args[0].value)
-            val payload_ty = self.local_mir_type_of(payload_local)
-            if payload_ty != None and (payload_ty ?? MirType.i64()).kind == MirTypeKind.U64:
-                payload_local = self.box_u64_runtime_value(payload_local)
+            val expected_u64 = self.expected_enum_u64_payload_target(expected_enum_hir, self.enum_bare_of(enum_name), variant)
+            if expected_u64 and self.enum_bare_of(enum_name) == "Option" and variant == "Some":
+                option_payload_type = Some(HirType(kind: HirTypeKind.Int(64, false), span: args[0].span))
+            payload_local = self.box_enum_u64_payload_if_needed(payload_local, expected_u64)
             payload_local = self.bitcast_float_enum_payload(payload_local)
             # Struct-value chain fix: a single-field payload (`Ok(make(3))`,
             # `Circle(make_point())`) may itself be a struct VALUE. Record
@@ -7508,8 +7563,18 @@ impl MirLowering:
             return self.builder.emit_const_int(0)
 
         var payload_local = self.lower_expr(args[0].value)
-        val payload_ty = self.local_mir_type_of(payload_local)
+        var payload_ty = self.local_mir_type_of(payload_local)
         val expected_payload_type = if disc == 0: normal_payload_type else: error_payload_type
+        if expected_payload_type.kind == MirTypeKind.U64 and payload_ty != None:
+            val coerce_to_u64 = match (payload_ty ?? MirType.unit()).kind:
+                case MirTypeKind.I8 | MirTypeKind.I16 | MirTypeKind.I32 | MirTypeKind.I64 | MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32:
+                    true
+                case _: false
+            if coerce_to_u64:
+                var b_rcast = self.builder
+                payload_local = b_rcast.emit_cast(mir_operand_copy(payload_local), MirType(kind: MirTypeKind.U64))
+                self.builder = b_rcast
+                payload_ty = self.local_mir_type_of(payload_local)
         if payload_ty == None or (payload_ty ?? MirType.unit()).kind != expected_payload_type.kind:
             self.error_fatal("Result {variant} payload type does not match retained Result type", Some(args[0].span))
             return self.builder.emit_const_int(0)

@@ -1,0 +1,162 @@
+"""
+## Purpose and audience
+
+Regression specs for `E-OPTION-UNGUARDED-ASSIGN` (todo 907 item 2):
+- Rejects unguarded `T? -> T` assignments for `val` locals, `var` locals (even
+  after `.is_none()` since `var` is never narrowed), struct/class `Field`
+  reads (`self.vk`), `Call` results (`get_vk()`), `MethodCall` results
+  (`self.get_vk()`, `d.get("k")`), and `Index` reads (`xs[0]`).
+- Covers `Named`, `DynTrait`, scalar (`i64`), `text`, and array (`[i64]`)
+  targets/inners.
+- Accepts guarded `val` narrowing (`if active.is_none(): return`), `var` bound
+  from narrowed `val`, `.unwrap()`, `??`, and optional-to-optional assignments.
+"""
+# @req REQ-OPTION-NARROW-002
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+
+fn uoa_prelude() -> text:
+    "trait Backend:\n" +
+    "    fn tag() -> i64\n\n" +
+    "class VkBackend:\n" +
+    "    tag_val: i64\n\n" +
+    "impl Backend for VkBackend:\n" +
+    "    fn tag() -> i64:\n" +
+    "        self.tag_val\n\n" +
+    "struct Boxed:\n" +
+    "    v: i64\n\n" +
+    "fn mk_vk_opt() -> VkBackend?:\n" +
+    "    nil\n\n" +
+    "fn mk_i64_opt() -> i64?:\n" +
+    "    nil\n\n" +
+    "fn mk_text_opt() -> text?:\n" +
+    "    nil\n\n" +
+    "fn mk_arr_opt() -> [i64]?:\n" +
+    "    nil\n\n" +
+    "fn mk_box_opt() -> Boxed?:\n" +
+    "    nil\n\n"
+
+fn uoa_errors(src: text) -> [text]:
+    val module = parse_full_frontend(src, "uoa.spl", "uoa.spl", Logger(level: 0))
+    var hl = HirLowering.with_filename("uoa.spl")
+    val hir = hl.lower_module(module)
+    val receipt = collect_module_typecheck_receipt_v1("uoa", hir, TypecheckPassSeverity.Advisory)
+    var out: [text] = []
+    for err in receipt.errors:
+        if err.contains("E-OPTION-UNGUARDED-ASSIGN"):
+            out = out.push(err)
+    out
+
+fn uoa_fn_errors(body: text) -> [text]:
+    uoa_errors(uoa_prelude() + "fn probe(box_init: Boxed):\n" + body)
+
+describe "E-OPTION-UNGUARDED-ASSIGN extended coverage (todo 907)":
+    it "rejects unguarded var local assigned to a non-optional struct slot":
+        val errs = uoa_fn_errors(
+            "    var slot = box_init\n" +
+            "    var opt = mk_box_opt()\n" +
+            "    slot = opt\n"
+        )
+        expect(errs.len()).to_equal(1)
+
+    it "rejects var local even after is_none check because var is never narrowed":
+        val errs = uoa_fn_errors(
+            "    var slot = box_init\n" +
+            "    var opt = mk_box_opt()\n" +
+            "    if opt.is_none():\n" +
+            "        return\n" +
+            "    slot = opt\n"
+        )
+        expect(errs.len()).to_equal(1)
+
+    it "rejects unguarded Field assigned to a trait field (self.backend = self.vk)":
+        val src = uoa_prelude() +
+            "class Engine:\n" +
+            "    backend: Backend\n" +
+            "    vk: VkBackend?\n\n" +
+            "    me bad_field():\n" +
+            "        self.backend = self.vk\n"
+        val errs = uoa_errors(src)
+        expect(errs.len()).to_equal(1)
+
+    it "rejects unguarded Call assigned to a trait field and struct slot":
+        val src = uoa_prelude() +
+            "class Engine:\n" +
+            "    backend: Backend\n" +
+            "    vk: VkBackend?\n\n" +
+            "    me bad_call():\n" +
+            "        self.backend = mk_vk_opt()\n\n" +
+            "fn bad_local_call(box_init: Boxed):\n" +
+            "    var b = box_init\n" +
+            "    b = mk_box_opt()\n"
+        val errs = uoa_errors(src)
+        expect(errs.len()).to_equal(2)
+
+    it "rejects unguarded MethodCall returning T? (self.get_vk() and Dict.get)":
+        val src = uoa_prelude() +
+            "class Engine:\n" +
+            "    backend: Backend\n" +
+            "    vk: VkBackend?\n\n" +
+            "    fn get_vk() -> VkBackend?:\n" +
+            "        self.vk\n\n" +
+            "    me bad_method():\n" +
+            "        self.backend = self.get_vk()\n\n" +
+            "fn bad_dict_get(d: Dict<text, text>):\n" +
+            "    var s = \"\"\n" +
+            "    s = d.get(\"k\")\n"
+        val errs = uoa_errors(src)
+        expect(errs.len()).to_equal(2)
+
+    it "rejects unguarded Index read from [T?] into non-optional T":
+        val errs = uoa_fn_errors(
+            "    var xs: [Boxed?] = [mk_box_opt()]\n" +
+            "    var b = box_init\n" +
+            "    b = xs[0]\n"
+        )
+        expect(errs.len()).to_equal(1)
+
+    it "rejects unguarded scalar, text, and array Option assignments":
+        val errs_i64 = uoa_fn_errors(
+            "    var n: i64 = 0\n" +
+            "    n = mk_i64_opt()\n"
+        )
+        val errs_text = uoa_fn_errors(
+            "    var s: text = \"\"\n" +
+            "    s = mk_text_opt()\n"
+        )
+        val errs_arr = uoa_fn_errors(
+            "    var ys: [i64] = []\n" +
+            "    ys = mk_arr_opt()\n"
+        )
+        expect(errs_i64.len()).to_equal(1)
+        expect(errs_text.len()).to_equal(1)
+        expect(errs_arr.len()).to_equal(1)
+
+    it "accepts guarded val narrowing into var parent -> self.backend, unwrap, ??, and T? target":
+        val src = uoa_prelude() +
+            "class Engine:\n" +
+            "    backend: Backend\n" +
+            "    vk: VkBackend?\n\n" +
+            "    me ok_guarded() -> i64:\n" +
+            "        val active = self.vk\n" +
+            "        if active.is_none():\n" +
+            "            return -1\n" +
+            "        var parent = active\n" +
+            "        self.vk = Some(parent)\n" +
+            "        self.backend = parent\n" +
+            "        self.backend.tag()\n\n" +
+            "    me ok_unwrap():\n" +
+            "        self.backend = self.vk.unwrap()\n\n" +
+            "fn ok_coalesce_and_opt():\n" +
+            "    var n: i64 = 0\n" +
+            "    n = mk_i64_opt() ?? 0\n" +
+            "    var opt: i64? = nil\n" +
+            "    opt = mk_i64_opt()\n"
+        val errs = uoa_errors(src)
+        expect(errs.len()).to_equal(0)

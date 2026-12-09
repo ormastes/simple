@@ -21,7 +21,9 @@
 #   5. Zero `app.buildrunner` imports and zero closure expansion beyond this file.
 
 use std.io_runtime.{file_exists, file_read, getpid, time_now_monotonic_ms}
-use std.nogc_sync_mut.io_runtime.{thread_sleep}
+use std.nogc_sync_mut.io.dir_ops.{dir_list}
+use compiler.driver.driver_compiler_type.{driver_ir_shm_manifest_read_v1}
+use std.nogc_sync_mut.io_runtime.{dir_exists, thread_sleep}
 use std.nogc_sync_mut.io.read_only_file_view.{PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1}
 use std.nogc_sync_mut.io.process_ops.{
     PipedReadV1,
@@ -55,99 +57,17 @@ use compiler.driver.driver_build.batch_memory_reclaim_v1.{
     BatchMemoryCountersV1, batch_memory_counters_empty_v1,
     batch_memory_record_module_live_v1, batch_memory_record_module_retired_v1,
     batch_memory_record_batch_flushed_v1}
+use compiler.driver.driver_build.win_shm_cli_flags_v1.{
+    WIN_SHM_PERSISTENT_FLAG_V1, WIN_SHM_PERSISTENT_ENV_V1, WIN_SHM_FORK_UNSUPPORTED_CODE_V1,
+    WinShmPoolBackendModeV1, WinShmForkFallbackActionV1,
+    win_shm_pool_select_mode_v1, win_shm_pool_mode_name_v1, win_shm_handle_fork_result_v1,
+    win_shm_args_has_persistent_flag_v1, win_shm_strip_persistent_flag_v1, win_shm_append_persistent_flag_v1}
 
-pub const WIN_SHM_PERSISTENT_FLAG_V1: text = "--persistent-shm"
-pub const WIN_SHM_PERSISTENT_ENV_V1: text = "SIMPLE_WIN_PERSISTENT_SHM_POOL"
-pub const WIN_SHM_FORK_UNSUPPORTED_CODE_V1: i64 = -3
 pub const WIN_SHM_MAX_BATCH_RETRIES_V1: i64 = 2
 pub const SHM_WORKER_TASK_SCHEMA_V1: text = "simple.shm-worker-task/v1"
 pub const SHM_WORKER_RESULT_SCHEMA_V1: text = "simple.shm-worker-result/v1"
 pub const SHM_FRAME_BEGIN_V1: text = "---SHM_FRAME_BEGIN_V1---"
 pub const SHM_FRAME_END_V1: text = "---SHM_FRAME_END_V1---"
-
-pub enum WinShmPoolBackendModeV1:
-    Disabled
-    PosixForkCow
-    WinPersistentPool
-
-pub enum WinShmForkFallbackActionV1:
-    UsePosixForkCow
-    FallbackToWinPersistentPool
-    DeclineFork
-
-# reason: scalar fork return code and boolean platform flags select typed backend mode
-@allow(primitive_api)
-pub fn win_shm_pool_select_mode_v1(
-    is_windows: bool,
-    fork_workers: i64,
-    requested_threads: i64,
-    fork_probe_code: i64,
-    win_pool_enabled: bool,
-    persistent_env: text
-) -> WinShmPoolBackendModeV1:
-    val env_norm = persistent_env.trim()
-    if env_norm == "0":
-        return WinShmPoolBackendModeV1.Disabled
-    if env_norm == "1":
-        if not win_pool_enabled:
-            return WinShmPoolBackendModeV1.Disabled
-        return WinShmPoolBackendModeV1.WinPersistentPool
-    val want_parallel = fork_workers > 1 or requested_threads > 1
-    if is_windows or fork_probe_code == WIN_SHM_FORK_UNSUPPORTED_CODE_V1:
-        if win_pool_enabled and want_parallel:
-            return WinShmPoolBackendModeV1.WinPersistentPool
-        return WinShmPoolBackendModeV1.Disabled
-    if fork_workers > 1:
-        return WinShmPoolBackendModeV1.PosixForkCow
-    WinShmPoolBackendModeV1.Disabled
-
-pub fn win_shm_pool_mode_name_v1(mode: WinShmPoolBackendModeV1) -> text:
-    match mode:
-        case WinShmPoolBackendModeV1.Disabled: "disabled"
-        case WinShmPoolBackendModeV1.PosixForkCow: "posix-fork-cow"
-        case WinShmPoolBackendModeV1.WinPersistentPool: "win-persistent-pool"
-
-# Handle rt_fork_shared_heap_v1() result gracefully: -3 on Windows (or
-# unsupported POSIX host) routes to the persistent mapped worker pool instead
-# of treating -3 as a build failure.
-# reason: raw fork status code and boolean host/policy flags drive fallback enum
-@allow(primitive_api)
-pub fn win_shm_handle_fork_result_v1(
-    fork_code: i64,
-    is_windows: bool,
-    win_pool_enabled: bool
-) -> WinShmForkFallbackActionV1:
-    if fork_code >= 0:
-        return WinShmForkFallbackActionV1.UsePosixForkCow
-    if (fork_code == WIN_SHM_FORK_UNSUPPORTED_CODE_V1 or is_windows) and win_pool_enabled:
-        return WinShmForkFallbackActionV1.FallbackToWinPersistentPool
-    WinShmForkFallbackActionV1.DeclineFork
-
-# reason: CLI argv predicate inspects presence of --persistent-shm flag
-@allow(primitive_api)
-pub fn win_shm_args_has_persistent_flag_v1(args: [text]) -> bool:
-    for arg in args:
-        if arg == WIN_SHM_PERSISTENT_FLAG_V1:
-            return true
-    false
-
-pub fn win_shm_strip_persistent_flag_v1(args: [text]) -> [text]:
-    var out: [text] = []
-    for arg in args:
-        if arg != WIN_SHM_PERSISTENT_FLAG_V1:
-            out.push(arg)
-    out
-
-pub fn win_shm_append_persistent_flag_v1(args: [text]) -> [text]:
-    var out: [text] = []
-    var seen = false
-    for arg in args:
-        if arg == WIN_SHM_PERSISTENT_FLAG_V1:
-            seen = true
-        out.push(arg)
-    if not seen:
-        out.push(WIN_SHM_PERSISTENT_FLAG_V1)
-    out
 
 # reason: SDN wire message carries generation integer and shutdown boolean
 @allow(primitive_api)
@@ -687,7 +607,7 @@ pub fn win_shm_worker_cache_new_v1(
         fpt2_handles: {},
         tldr_packs: {},
         spab_packs: {},
-        store: frozen_provider_store_new_v1(max_bytes, max_entries, pid, cache_root),
+        store: frozen_provider_store_new_v1(max_bytes, max_entries, "{pid}", cache_root),
         active_pins: [],
         slabs_opened_total: 0,
         slabs_reused_total: 0,
@@ -2004,6 +1924,96 @@ pub fn win_mapped_pool_stats_sdn_v1(pool: WinMappedWorkerPoolV1) -> text:
     ]
     lines.join("\n")
 
+# reason: pack discovery carries generation integer and manifest flag alongside slab path lists
+@allow(primitive_api)
+pub struct WinShmDiscoveredPacksV1:
+    slab_root_dir: text
+    generation: i64
+    snapshot_digest: text
+    fpt2_slab_paths: [text]
+    tldr_slab_paths: [text]
+    spab_slab_paths: [text]
+    from_manifest: bool
+
+fn _win_shm_norm_dir(p: text) -> text:
+    val norm = p.replace("\\", "/")
+    if norm.ends_with("/") and norm.byte_len() > 1:
+        return norm.substring(0, norm.byte_len() - 1)
+    norm
+
+fn _win_shm_validate_rel_list(root_dir: text, raw_paths: [text]) -> [text]:
+    var out: [text] = []
+    for raw in raw_paths:
+        val vr = _win_shm_validate_slab_path_v1(root_dir, raw)
+        if vr.is_ok():
+            val pair = vr.unwrap()
+            out.push(pair.1)
+    out
+
+pub fn win_shm_discover_pack_files_v1(cache_root_or_slab_dir: text) -> WinShmDiscoveredPacksV1:
+    val trimmed = _win_shm_norm_dir(cache_root_or_slab_dir.trim())
+    if trimmed == "":
+        return WinShmDiscoveredPacksV1(
+            slab_root_dir: "", generation: 0, snapshot_digest: "",
+            fpt2_slab_paths: [], tldr_slab_paths: [], spab_slab_paths: [],
+            from_manifest: false
+        )
+    val direct_manifest = "{trimmed}/pack_manifest.sdn"
+    val nested_dir = "{trimmed}/ir_shm"
+    val nested_manifest = "{nested_dir}/pack_manifest.sdn"
+    val manifest_path = if file_exists(direct_manifest):
+        direct_manifest
+    elif file_exists(nested_manifest):
+        nested_manifest
+    else:
+        ""
+    val fallback_root = if file_exists(direct_manifest) or trimmed.ends_with("/ir_shm") or not dir_exists(nested_dir):
+        trimmed
+    else:
+        nested_dir
+    if manifest_path != "":
+        match driver_ir_shm_manifest_read_v1(manifest_path):
+            case Ok(m):
+                val eff_root = if m.slab_root_dir != "": _win_shm_norm_dir(m.slab_root_dir) else: fallback_root
+                return WinShmDiscoveredPacksV1(
+                    slab_root_dir: eff_root,
+                    generation: m.generation,
+                    snapshot_digest: m.snapshot_digest,
+                    fpt2_slab_paths: _win_shm_validate_rel_list(eff_root, m.fpt2_pack_paths),
+                    tldr_slab_paths: _win_shm_validate_rel_list(eff_root, m.tldr_pack_paths),
+                    spab_slab_paths: _win_shm_validate_rel_list(eff_root, m.spab_pack_paths),
+                    from_manifest: true
+                )
+            case Err(_):
+                pass_do_nothing
+    var fpt2_paths: [text] = []
+    var tldr_paths: [text] = []
+    var spab_paths: [text] = []
+    if dir_exists(fallback_root):
+        val root_prefix = if fallback_root == "/": "/" else: fallback_root + "/"
+        for entry in dir_list(fallback_root):
+            val norm_entry = entry.replace("\\", "/")
+            val rel = if norm_entry.starts_with(root_prefix):
+                norm_entry.substring(root_prefix.byte_len())
+            else:
+                norm_entry
+            if rel != "" and rel != "." and not rel.starts_with("/") and not rel.contains(":") and not rel.contains(".."):
+                if rel.ends_with(".fpt2"):
+                    fpt2_paths.push(rel)
+                elif rel.ends_with(".tldrp1"):
+                    tldr_paths.push(rel)
+                elif rel.ends_with(".spabpack"):
+                    spab_paths.push(rel)
+    WinShmDiscoveredPacksV1(
+        slab_root_dir: fallback_root,
+        generation: 1,
+        snapshot_digest: "",
+        fpt2_slab_paths: fpt2_paths,
+        tldr_slab_paths: tldr_paths,
+        spab_slab_paths: spab_paths,
+        from_manifest: false
+    )
+
 export WIN_SHM_PERSISTENT_FLAG_V1, WIN_SHM_PERSISTENT_ENV_V1, WIN_SHM_FORK_UNSUPPORTED_CODE_V1
 export SHM_WORKER_TASK_SCHEMA_V1, SHM_WORKER_RESULT_SCHEMA_V1
 export SHM_FRAME_BEGIN_V1, SHM_FRAME_END_V1
@@ -2025,3 +2035,4 @@ export win_shm_pool_transport_custom_v1, win_shm_pool_transport_live_v1
 export win_mapped_pool_new_v1, win_mapped_pool_active_pin_count_v1
 export win_mapped_pool_reclaim_dead_worker_v1, win_mapped_pool_run_with_port_v1
 export win_mapped_pool_stats_sdn_v1
+export WinShmDiscoveredPacksV1, win_shm_discover_pack_files_v1
