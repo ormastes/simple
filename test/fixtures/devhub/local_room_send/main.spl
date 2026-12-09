@@ -11,12 +11,12 @@ var mismatch: text = ""
 
 fn lookup(scope: DevHubProjectScopeV1, principal: PrincipalId, room: text) -> Result<DevHubLocalRoomBindingV1, text>:
     lookups = lookups + 1
-    if scope.project_id != "left" or room != "room-key": return Err("fixture_missing_room")
+    if scope.project_id != "left" or (room != "room-key" and room != "room-key-2"): return Err("fixture_missing_room")
     var selected = scope
     if mismatch == "scope": selected.project_id = "right"
     val selected_principal = if mismatch == "principal": PrincipalId(value: "other") else: principal
     val workspace = if mismatch == "workspace": "right-workspace" else: "left-workspace"
-    val room_id = if mismatch == "room": "right-room" else: "left-room"
+    val room_id = if mismatch == "room": "right-room" else: if room == "room-key-2": "left-second" else: "left-room"
     val identity = if mismatch == "identity": "other" else: principal.value
     Ok(DevHubLocalRoomBindingV1(scope: selected, principal: selected_principal,
         requested_room: if mismatch == "room-key": "other-key" else: room, workspace_id: workspace,
@@ -37,6 +37,7 @@ fn main() -> i64:
     var runtime = opened.unwrap()
     if not runtime.open_direct_room("left-room", "left-workspace", "alice", "bob", 100).accepted: return 12
     if not runtime.open_direct_room("right-room", "right-workspace", "other", "outside", 100).accepted: return 13
+    if not runtime.open_direct_room("left-second", "left-workspace", "alice", "bob", 100).accepted: return 35
     var sender = DevHubLocalRoomSenderV1(runtime: runtime)
     var authority = AuthorityStoreV1.new("team")
     authority.register_principal("alice")
@@ -47,16 +48,20 @@ fn main() -> i64:
     val foreign = DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: "right", policy_revision: authority.policy_revision)
     val ap = grant(alice, scope, DevHubProjectOperationV1.MessengerSend)
     val bp = grant(bob, scope, DevHubProjectOperationV1.MessengerSend)
-    val first = sender.send(authority, alice, scope, ap, 200, "room-key", "request-alice", "hello Bob", lookup)
+    val first = sender.send(authority, alice, scope, ap, 200, "room-key", "same-request", "hello Bob", lookup)
     if first.is_err():
         print "SEND=" + first.unwrap_err()
         return 14
     if first.unwrap().duplicate or first.unwrap().room_seq != 1: return 15
-    val reply = sender.send(authority, bob, scope, bp, 201, "room-key", "request-bob", "hello Alice", lookup)
-    if reply.is_err() or reply.unwrap().duplicate or reply.unwrap().room_seq != 2: return 16
-    val replay = sender.send(authority, alice, scope, ap, 202, "room-key", "request-alice", "hello Bob", lookup)
+    val reply = sender.send(authority, bob, scope, bp, 201, "room-key", "same-request", "hello Alice", lookup)
+    if reply.is_err() or reply.unwrap().duplicate or reply.unwrap().room_seq != 2 or reply.unwrap().message_id == first.unwrap().message_id: return 16
+    val second_room = sender.send(authority, alice, scope, ap, 201, "room-key-2", "same-request", "second room", lookup)
+    if second_room.is_err() or second_room.unwrap().duplicate or second_room.unwrap().room_seq != 1 or second_room.unwrap().message_id == first.unwrap().message_id or second_room.unwrap().message_id == reply.unwrap().message_id: return 36
+    val second_replay = sender.send(authority, alice, scope, ap, 202, "room-key-2", "same-request", "second room", lookup)
+    if second_replay.is_err() or not second_replay.unwrap().duplicate or second_replay.unwrap().message_id != second_room.unwrap().message_id or second_replay.unwrap().room_seq != 1: return 37
+    val replay = sender.send(authority, alice, scope, ap, 202, "room-key", "same-request", "hello Bob", lookup)
     if replay.is_err() or not replay.unwrap().duplicate or replay.unwrap().message_id != first.unwrap().message_id or replay.unwrap().room_seq != 1: return 17
-    val changed = sender.send(authority, alice, scope, ap, 203, "room-key", "request-alice", "changed intent", lookup)
+    val changed = sender.send(authority, alice, scope, ap, 203, "room-key", "same-request", "changed intent", lookup)
     if changed.is_ok() or changed.unwrap_err() != "local_room_intent_conflict": return 18
     val before = lookups
     if sender.send(authority, alice, foreign, ap, 204, "room-key", "foreign", "no", lookup).is_ok() or lookups != before: return 19
@@ -84,8 +89,10 @@ fn main() -> i64:
     if messages[1].message_id.value != reply.unwrap().message_id or messages[1].sender_identity_id.value != "bob" or messages[1].body != "hello Alice": return 30
     val other = recovered.store.message_history("right-room", 0, 10)
     if other.is_err() or other.unwrap().len() != 0: return 31
+    val second_history = recovered.store.message_history("left-second", 0, 10)
+    if second_history.is_err() or second_history.unwrap().len() != 1 or second_history.unwrap()[0].message_id.value != second_room.unwrap().message_id or second_history.unwrap()[0].body != "second room": return 38
     val count = recovered.store.message_count()
-    if count.is_err() or count.unwrap() != 2: return 32
+    if count.is_err() or count.unwrap() != 3: return 32
     val membership = recovered.store.has_current_membership("left-room", "bob")
     if membership.is_err() or membership.unwrap(): return 33
     if not recovered.store.close(): return 34
