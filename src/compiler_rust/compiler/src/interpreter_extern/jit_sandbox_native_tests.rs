@@ -86,8 +86,16 @@ fn arg_i64(handle: i64, value: i64) {
     rt_jit_sandbox_arg_i64(&[Value::Int(handle), Value::Int(value)]).expect("arg_i64");
 }
 
+fn arg_bool(handle: i64, value: bool) {
+    rt_jit_sandbox_arg_bool(&[Value::Int(handle), Value::Bool(value)]).expect("arg_bool");
+}
+
 fn arg_text(handle: i64, value: &str) {
     rt_jit_sandbox_arg_text(&[Value::Int(handle), Value::text(value)]).expect("arg_text");
+}
+
+fn arg_any(handle: i64, value: Value) {
+    rt_jit_sandbox_arg_any(&[Value::Int(handle), value]).expect("arg_any");
 }
 
 fn result_i64(handle: i64) -> i64 {
@@ -97,11 +105,22 @@ fn result_i64(handle: i64) -> i64 {
     }
 }
 
+fn result_bool(handle: i64) -> bool {
+    match rt_jit_sandbox_result_bool(&[Value::Int(handle)]).expect("result_bool") {
+        Value::Bool(v) => v,
+        other => panic!("{other:?}"),
+    }
+}
+
 fn result_text(handle: i64) -> String {
     match rt_jit_sandbox_result_text(&[Value::Int(handle)]).expect("result_text") {
         Value::Str(text) => text.as_str().to_string(),
         other => panic!("{other:?}"),
     }
+}
+
+fn result_any(handle: i64) -> Value {
+    rt_jit_sandbox_result_any(&[Value::Int(handle)]).expect("result_any")
 }
 
 fn error_text(handle: i64) -> String {
@@ -1067,4 +1086,122 @@ fn a_dense_match_with_a_duplicate_arm_compiles_and_first_arm_wins() {
         assert_eq!(call1(handle, "pick", input), (0, want), "pick({input})");
     }
     cleanup(handle);
+}
+
+#[test]
+fn bool_and_any_cross_the_boundary_both_ways() {
+    let host_source = concat!(
+        "fn host_flip(flag: bool) -> bool:\n    not flag\n\n",
+        "fn host_wrap(x: any) -> any:\n    [x, true, \"ok\"]\n"
+    );
+    let page = concat!(
+        "extern fn host_flip(flag: bool) -> bool\n",
+        "extern fn host_wrap(x: any) -> any\n\n",
+        "fn flip_and_check(flag: bool) -> bool:\n    host_flip(flag)\n\n",
+        "fn id_any(x: any) -> any:\n    x\n\n",
+        "fn wrap_any(x: any) -> any:\n    host_wrap(x)\n"
+    );
+    let h = compiled("host:host_flip host:host_wrap", page);
+    let mut host = Host::new(host_source);
+
+    arg_bool(h, true);
+    assert_eq!(host.invoke(h, "flip_and_check"), 0);
+    assert!(!result_bool(h));
+    assert_eq!(result_i64(h), 0);
+    assert_eq!(result_any(h), Value::Bool(false));
+
+    arg_bool(h, false);
+    assert_eq!(host.invoke(h, "flip_and_check"), 0);
+    assert!(result_bool(h));
+    assert_eq!(result_i64(h), 1);
+
+    // Bidirectional `any` round-trip for scalar, bool, text, nil, and nested arrays/dicts.
+    let mut dict = crate::value::DictMap::new();
+    dict.insert("k".to_string(), Value::Int(99));
+    let nested = Value::array(vec![
+        Value::Int(42),
+        Value::Bool(true),
+        Value::text("hello"),
+        Value::Nil,
+        Value::Dict(Arc::new(dict)),
+    ]);
+    for sample in [
+        Value::Int(i64::MAX),
+        Value::Bool(true),
+        Value::text("page-script"),
+        Value::Nil,
+        nested.clone(),
+    ] {
+        arg_any(h, sample.clone());
+        assert_eq!(host.invoke(h, "id_any"), 0, "id_any({sample:?}): {}", error_text(h));
+        assert_eq!(result_any(h), sample);
+    }
+
+    // Host callback receiving and returning `any` composite values.
+    arg_any(h, Value::text("seed"));
+    assert_eq!(host.invoke(h, "wrap_any"), 0, "wrap_any: {}", error_text(h));
+    assert_eq!(
+        result_any(h),
+        Value::array(vec![Value::text("seed"), Value::Bool(true), Value::text("ok")])
+    );
+
+    // Unmarshallable host value (struct object) into `any` is rejected as a call error, not a crash.
+    arg_any(
+        h,
+        Value::Object {
+            class: "Q".to_string(),
+            fields: Arc::new(HashMap::new()),
+        },
+    );
+    assert_eq!(host.invoke(h, "id_any"), STATUS_CALL_ERROR);
+    cleanup(h);
+}
+
+#[test]
+fn step_limit_is_exact_across_slice_refill_with_calls() {
+    // Non-tail-call recursion: cannot use fuel_in_register, crosses FUEL_SLICE.
+    let source = concat!(
+        "fn step(n: i64) -> i64:\n",
+        "    if n <= 0:\n        return 0\n",
+        "    step(n - 1) + 1\n"
+    );
+    let h = compiled("", source);
+    let n = crate::codegen::jit_sandbox::FUEL_SLICE + 17;
+    // step(n) enters `step` exactly n + 1 times.
+    set_budget(h, n + 1, 0);
+    assert_eq!(call1(h, "step", n), (0, n));
+    assert_eq!(steps_used(h), n + 1);
+    set_budget(h, n, 0);
+    assert_eq!(call1(h, "step", n).0, TRAP_STEPS);
+    assert_eq!(steps_used(h), n);
+    cleanup(h);
+}
+
+#[test]
+fn any_division_by_zero_and_runtime_div_trap_return_trap_code_without_crashing_host() {
+    let source = concat!(
+        "fn any_div(n: i64) -> any:\n    val a: any = 10\n    val b: any = n\n    a / b\n\n",
+        "fn any_mod(n: i64) -> any:\n    val a: any = 10\n    val b: any = n\n    a % b\n"
+    );
+    let h = compiled("", source);
+    assert_eq!(call1(h, "any_div", 0).0, TRAP_DIV_ZERO);
+    assert_eq!(error_text(h), "integer division by zero");
+    assert_eq!(call1(h, "any_mod", 0).0, TRAP_DIV_ZERO);
+    assert_eq!(call1(h, "any_div", 2).0, 0);
+    assert_eq!(result_any(h), Value::Int(5));
+    cleanup(h);
+
+    extern "C" {
+        fn rt_trap_div_zero(is_modulo: i64);
+    }
+    extern "C" fn call_rt_trap_div_zero(is_modulo: i64) -> i64 {
+        unsafe { rt_trap_div_zero(is_modulo) };
+        0
+    }
+    let h2 = compiled("", "fn f(n: i64) -> i64:\n    n\n");
+    let sandbox = SANDBOXES.lock().unwrap().get(&h2).cloned().expect("live handle");
+    sandbox.inner.lock().unwrap().functions.get_mut("f").expect("f").ptr = call_rt_trap_div_zero as usize;
+    assert_eq!(call1(h2, "f", 0).0, TRAP_DIV_ZERO);
+    assert_eq!(call1(h2, "f", 1).0, TRAP_DIV_ZERO);
+    cleanup(h2);
 }

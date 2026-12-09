@@ -2594,10 +2594,10 @@ fn report_tuple_index_oob_under_jit(index: i64, len: i64) {
 }
 
 /// `rt_any_div` / `rt_any_mod` on a zero integer divisor: the interpreter's
-/// error while seed-JIT code runs, the lanes' shared answer 0 otherwise.
+/// error while seed-JIT or sandboxed code runs, the lanes' shared answer 0 otherwise.
 #[cold]
 fn report_div_zero_under_jit(is_modulo: i64) {
-    if super::sffi::config::rt_is_jit_runtime() {
+    if super::sffi::config::rt_is_jit_runtime() || crate::sandbox_exit::thread_armed() {
         rt_trap_div_zero(is_modulo);
     }
 }
@@ -2608,12 +2608,12 @@ fn report_div_zero_under_jit(is_modulo: i64) {
 /// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
 #[no_mangle]
 pub extern "C" fn rt_trap_div_zero(is_modulo: i64) {
+    crate::sandbox_exit::before_fatal_div_zero();
     if is_modulo != 0 {
         eprintln!("error: semantic: modulo by zero");
     } else {
         eprintln!("error[E2001]: division by zero\n  = help: check the divisor before dividing");
     }
-    crate::sandbox_exit::before_fatal();
     std::process::exit(1);
 }
 
