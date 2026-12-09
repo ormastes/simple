@@ -1,0 +1,202 @@
+# DAW session save/load (WP-23): tracks, mixer bus gain/mute/solo, tempo
+# changes and clip positions, persisted as one canonical SDN document.
+#
+# Owners reused, not duplicated:
+#   - tempo:  std.common.media.tempo_map.TempoChange (exact us/quarter ratio);
+#             a loaded map is validated by tempo_tick_to_sample itself.
+#   - mixer:  DawTrack carries the persisted half of
+#             std.nogc_async_mut.engine.audio.bus.AudioBusNode (volume_db,
+#             muted, soloed). It is not imported: this sync I/O layer must not
+#             depend on the async engine; the engine builds its BusGraph from
+#             the loaded tracks.
+#   - format: std.common.sdn encode/parse (canonical inline form).
+#   - save:   std.nogc_sync_mut.io.file_ops.file_atomic_write (temp + rename,
+#             with its documented in-place fallback for permission refusals).
+#
+# Loading is fail-closed: the whole document is decoded and checked before a
+# DawSession is built, so any error returns Err and never a partial session.
+# A file that is not byte-identical to the canonical encoding of what it
+# parsed to (truncated, hand-edited, damaged) is Corrupt.
+
+use std.common.media.tempo_map.{TempoChange, tempo_tick_to_sample}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.parser.{parse}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.io_runtime.{read_file_text_result}
+
+val DAW_SESSION_FORMAT = "simple.daw_session"
+val DAW_SESSION_VERSION = 1
+val _F64_MAX = 1.7976931348623157e308
+
+pub enum DawSessionError:
+    Io(text)
+    UnknownFormat(text)
+    UnsupportedVersion(i64)
+    Corrupt(text)
+
+impl DawSessionError:
+    fn message(self) -> text:
+        match self:
+            case DawSessionError.Io(m): "daw_session: io: {m}"
+            case DawSessionError.UnknownFormat(m): "daw_session: unknown format: {m}"
+            case DawSessionError.UnsupportedVersion(v): "daw_session: unsupported version {v} (this build reads {DAW_SESSION_VERSION})"
+            case DawSessionError.Corrupt(m): "daw_session: corrupt: {m}"
+
+# reason: integer tick positions are the exact clip-placement contract
+@allow(primitive_api)
+pub struct DawClip:
+    name: text
+    start_tick: i64
+    length_ticks: i64
+
+# reason: persisted mixer fields mirror AudioBusNode (volume_db, muted, soloed)
+@allow(primitive_api)
+pub struct DawTrack:
+    name: text
+    volume_db: f64
+    muted: bool
+    soloed: bool
+    clips: [DawClip] = []
+
+# reason: integer tempo/timebase fields; tempo_changes empty = constant bpm
+@allow(primitive_api)
+pub struct DawSession:
+    bpm: i64
+    ppq: i64
+    sample_rate: i64
+    tracks: [DawTrack]
+    tempo_changes: [TempoChange] = []
+
+fn _finite(x: f64) -> bool:
+    x == x and x <= _F64_MAX and x >= -_F64_MAX
+
+fn _encode(session: DawSession) -> Result<text, DawSessionError>:
+    var tempo: [SdnValue] = []
+    for c in session.tempo_changes:
+        tempo.push(SdnValue.Array([SdnValue.Int(c.at_tick), SdnValue.Int(c.uspq_num), SdnValue.Int(c.uspq_den)]))
+    var tracks: [SdnValue] = []
+    for t in session.tracks:
+        if not _finite(t.volume_db):
+            return Err(DawSessionError.Corrupt("track '{t.name}' volume_db is not finite"))
+        var clips: [SdnValue] = []
+        for c in t.clips:
+            clips.push(SdnValue.Array([SdnValue.String(c.name), SdnValue.Int(c.start_tick), SdnValue.Int(c.length_ticks)]))
+        val td: Dict<text, SdnValue> = {"name": SdnValue.String(t.name), "volume_db": SdnValue.Float(t.volume_db), "muted": SdnValue.Bool(t.muted), "soloed": SdnValue.Bool(t.soloed), "clips": SdnValue.Array(clips)}
+        tracks.push(SdnValue.Dict(td))
+    val top: Dict<text, SdnValue> = {"format": SdnValue.String(DAW_SESSION_FORMAT), "version": SdnValue.Int(DAW_SESSION_VERSION), "bpm": SdnValue.Int(session.bpm), "ppq": SdnValue.Int(session.ppq), "sample_rate": SdnValue.Int(session.sample_rate), "tempo": SdnValue.Array(tempo), "tracks": SdnValue.Array(tracks)}
+    Ok(sdn_encode_canonical(SdnValue.Dict(top)) + "\n")
+
+fn _check(session: DawSession) -> Result<bool, DawSessionError>:
+    if session.bpm <= 0 or session.ppq <= 0 or session.sample_rate <= 0:
+        return Err(DawSessionError.Corrupt("bpm, ppq and sample_rate must be > 0"))
+    if session.tempo_changes.len() > 0:
+        val probe = tempo_tick_to_sample(session.tempo_changes, session.ppq, session.sample_rate, 0)
+        if probe.is_err():
+            return Err(DawSessionError.Corrupt("tempo map: {probe.unwrap_err()}"))
+    for t in session.tracks:
+        for c in t.clips:
+            if c.start_tick < 0 or c.length_ticks <= 0:
+                return Err(DawSessionError.Corrupt("clip '{c.name}' on track '{t.name}' has an invalid position"))
+    Ok(true)
+
+pub fn daw_session_encode(session: DawSession) -> Result<text, DawSessionError>:
+    """Canonical SDN text of a valid session (what daw_session_save writes)."""
+    _check(session)?
+    _encode(session)
+
+pub fn daw_session_save(path: text, session: DawSession) -> Result<bool, DawSessionError>:
+    """Validate, encode and write atomically; an invalid session writes nothing."""
+    val content = daw_session_encode(session)?
+    if not file_atomic_write(path, content):
+        return Err(DawSessionError.Io("atomic write refused for {path}"))
+    Ok(true)
+
+fn _field(d: Dict<text, SdnValue>, key: text) -> Result<SdnValue, DawSessionError>:
+    if not d.contains_key(key):
+        return Err(DawSessionError.Corrupt("missing field '{key}'"))
+    Ok(d[key])
+
+fn _int(d: Dict<text, SdnValue>, key: text) -> Result<i64, DawSessionError>:
+    match _field(d, key)?:
+        case SdnValue.Int(v): Ok(v)
+        case _: Err(DawSessionError.Corrupt("field '{key}' is not an integer"))
+
+fn _int_at(items: [SdnValue], i: i64, what: text) -> Result<i64, DawSessionError>:
+    match items[i]:
+        case SdnValue.Int(v): Ok(v)
+        case _: Err(DawSessionError.Corrupt("{what}[{i}] is not an integer"))
+
+fn _list(v: SdnValue, what: text) -> Result<[SdnValue], DawSessionError>:
+    match v:
+        case SdnValue.Array(items): Ok(items)
+        case _: Err(DawSessionError.Corrupt("{what} is not a list"))
+
+fn _track(v: SdnValue) -> Result<DawTrack, DawSessionError>:
+    val d = match v:
+        case SdnValue.Dict(items): items
+        case _: return Err(DawSessionError.Corrupt("track is not a mapping"))
+    if d.keys().len() != 5:
+        return Err(DawSessionError.Corrupt("track has unexpected fields"))
+    val name = match _field(d, "name")?:
+        case SdnValue.String(s): s
+        case _: return Err(DawSessionError.Corrupt("track name is not text"))
+    val volume_db = match _field(d, "volume_db")?:
+        case SdnValue.Float(f): f
+        case _: return Err(DawSessionError.Corrupt("track volume_db is not a float"))
+    val muted = match _field(d, "muted")?:
+        case SdnValue.Bool(b): b
+        case _: return Err(DawSessionError.Corrupt("track muted is not a bool"))
+    val soloed = match _field(d, "soloed")?:
+        case SdnValue.Bool(b): b
+        case _: return Err(DawSessionError.Corrupt("track soloed is not a bool"))
+    var clips: [DawClip] = []
+    for cv in _list(_field(d, "clips")?, "clips")?:
+        val parts = _list(cv, "clip")?
+        if parts.len() != 3:
+            return Err(DawSessionError.Corrupt("clip must be [name, start_tick, length_ticks]"))
+        val cname = match parts[0]:
+            case SdnValue.String(s): s
+            case _: return Err(DawSessionError.Corrupt("clip name is not text"))
+        clips.push(DawClip(name: cname, start_tick: _int_at(parts, 1, "clip")?, length_ticks: _int_at(parts, 2, "clip")?))
+    Ok(DawTrack(name: name, volume_db: volume_db, muted: muted, soloed: soloed, clips: clips))
+
+pub fn daw_session_decode(content: text) -> Result<DawSession, DawSessionError>:
+    """Decode canonical session text; every failure is Err, never a partial session."""
+    val root = match parse(content):
+        case Ok(v): v
+        case Err(e): return Err(DawSessionError.Corrupt("sdn: {e}"))
+    val d = match root:
+        case SdnValue.Dict(items): items
+        case _: return Err(DawSessionError.UnknownFormat("top level is not a mapping"))
+    val format = match _field(d, "format")?:
+        case SdnValue.String(s): s
+        case _: return Err(DawSessionError.UnknownFormat("format is not text"))
+    if format != DAW_SESSION_FORMAT:
+        return Err(DawSessionError.UnknownFormat(format))
+    val version = _int(d, "version")?
+    if version != DAW_SESSION_VERSION:
+        return Err(DawSessionError.UnsupportedVersion(version))
+    if sdn_encode_canonical(root) + "\n" != content:
+        return Err(DawSessionError.Corrupt("not canonical session text (truncated or edited)"))
+    if d.keys().len() != 7:
+        return Err(DawSessionError.Corrupt("session has unexpected fields"))
+    var tempo: [TempoChange] = []
+    for tv in _list(_field(d, "tempo")?, "tempo")?:
+        val parts = _list(tv, "tempo change")?
+        if parts.len() != 3:
+            return Err(DawSessionError.Corrupt("tempo change must be [at_tick, uspq_num, uspq_den]"))
+        tempo.push(TempoChange(at_tick: _int_at(parts, 0, "tempo")?, uspq_num: _int_at(parts, 1, "tempo")?, uspq_den: _int_at(parts, 2, "tempo")?))
+    var tracks: [DawTrack] = []
+    for tv in _list(_field(d, "tracks")?, "tracks")?:
+        tracks.push(_track(tv)?)
+    val session = DawSession(bpm: _int(d, "bpm")?, ppq: _int(d, "ppq")?, sample_rate: _int(d, "sample_rate")?, tracks: tracks, tempo_changes: tempo)
+    _check(session)?
+    Ok(session)
+
+pub fn daw_session_load(path: text) -> Result<DawSession, DawSessionError>:
+    """Read and decode a session file; fails closed with a named error."""
+    val content = match read_file_text_result(path):
+        case Ok(t): t
+        case Err(e): return Err(DawSessionError.Io(e))
+    daw_session_decode(content)
