@@ -101,3 +101,13 @@ interpreter's `value as f32`). Rows `i2f32_*` in
 literal, local, return, array element): wrong on `fa4f336cb78` LLVM, all four
 lanes byte-identical after. Not covered: a u64 above 2^63 (the interpreter
 converts the signed i64 view).
+
+## Follow-up: `bool as f32` / `bool as f64` (2026-12-10, review of `2e0cf5947b3`)
+
+`explicit_integer_to_float_source` returned None for BOOL, so `true as f32`
+returned the word 1 and the f32 spill decoded it as bits (0.0; base printed
+1.0 by the same `sitofp` accident). `true as f64` was 0.0 on base and a
+denormal (`5e-324`) after. BOOL is now a 1-bit unsigned source for both float
+targets (a wider bool word is compared `!= 0` first). Rows `b2f32` / `b2f64`
+(literal, local, comparison, true and false) in `pow_f32_matrix`: wrong on
+`2e0cf5947b3` LLVM, four lanes byte-identical after.
