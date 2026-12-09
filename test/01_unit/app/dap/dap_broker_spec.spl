@@ -8,7 +8,10 @@ Audience: maintainers of the Simple DAP adapter and the session broker lane.
 # @req REQ-008
 use std.spec.{describe, it, expect}
 use std.io_runtime.{dir_remove_all, mkdir_p, host_os}
-use app.dap.dap_broker.{dap_handles_issue_v1, dap_handle_valid_v1, dap_client_new_v1, dap_client_on_resume_v1, dap_client_save_v1, dap_client_load_v1, dap_preflight_launch_v1, dap_live_capabilities_v1}
+use app.dap.dap_broker.{dap_handles_issue_v1, dap_handle_valid_v1, dap_client_new_v1, dap_client_on_resume_v1, dap_client_save_v1, dap_client_load_v1, dap_live_capabilities_v1, dap_client_from_launch_reply_v1, dap_resume_request_v1, dap_client_on_observe_v1}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
+use app.debug_broker.state.{SessionRecordV1, TargetStateV1, record_new}
+use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_reply_v1}
 
 val ROOT: text = "build/tmp/dap_broker_spec"
 
@@ -56,19 +59,48 @@ describe "the client survives across CLI calls":
         expect(dap_client_load_v1("{ROOT}/m/none").is_none()).to_equal(true)
 
 describe "live capabilities need a real inferior":
-    it "launches the program through the broker adapter and proves it started":
-        dir_remove_all("{ROOT}/p")
-        val argv = if host_os() == "windows": ["C:/Windows/System32/cmd.exe", "/c", "ping -n 2 127.0.0.1 >nul"] else: ["/bin/sh", "-c", "sleep 1"]
-        val proof = dap_preflight_launch_v1("{ROOT}/p", "dap", argv)
-        expect(proof.is_ok()).to_equal(true)
-        expect(proof.unwrap().qid).to_equal("dap/d1")
-
-    it "refuses to prove a program that cannot start":
-        dir_remove_all("{ROOT}/q")
-        val proof = dap_preflight_launch_v1("{ROOT}/q", "dap", ["C:/definitely/not/here.exe"])
-        expect(proof.is_err()).to_equal(true)
-
     it "advertises no live capability without proof":
         val base = ["supportsConfigurationDoneRequest", "supportsEvaluateForHovers"]
         expect(dap_live_capabilities_v1(false, base).len()).to_equal(0)
         expect(dap_live_capabilities_v1(true, base).len()).to_equal(2)
+
+fn rec(stop: i64, inc: i64) -> SessionRecordV1:
+    val r = record_new(QualifiedSessionId(daemon: DaemonName(value: "dap"), sid: "s7", incarnation: inc), "debug", 0)
+    SessionRecordV1(id: r.id, backend: r.backend, target: TargetStateV1.Stopped, session: r.session,
+        stop_generation: stop, output_cursor: 0, last_observed_at: 0, core: "", exit_code: 0)
+
+describe "live broker session":
+    it "stores the qualified sid and incarnation the owner replied with":
+        val reply = broker_reply_v1("r1", BrokerStatusV1.Ok, "", Some(rec(3, 5)), 0, 0, "")
+        val c = dap_client_from_launch_reply_v1(reply).unwrap()
+        expect(c.daemon).to_equal("dap")
+        expect(c.sid).to_equal("s7")
+        expect(c.incarnation).to_equal(5)
+        expect(c.stop_gen).to_equal(3)
+
+    it "refuses a launch reply that is not Ok or has no record":
+        expect(dap_client_from_launch_reply_v1(broker_reply_v1("r1", BrokerStatusV1.OwnerLost, "gone", None, 0, 0, "")).is_err()).to_equal(true)
+        expect(dap_client_from_launch_reply_v1(broker_reply_v1("r1", BrokerStatusV1.Ok, "", None, 0, 0, "")).is_err()).to_equal(true)
+
+    it "continue/next send resume/step with request id, incarnation and live stop generation":
+        val c = dap_client_new_v1("dap", "s7", 5)
+        val r = dap_resume_request_v1(c, "continue", rec(4, 5), "rid-1").unwrap()
+        expect(r.op).to_equal("resume")
+        expect(r.request_id).to_equal("rid-1")
+        expect(r.sid).to_equal("s7")
+        expect(r.incarnation).to_equal(5)
+        expect(r.expected_stop_gen).to_equal(4)
+        expect(dap_resume_request_v1(c, "next", rec(4, 5), "rid-2").unwrap().op).to_equal("step")
+
+    it "refuses to resume a session of another owner incarnation":
+        val c = dap_client_new_v1("dap", "s7", 5)
+        expect(dap_resume_request_v1(c, "continue", rec(4, 6), "rid-1").is_err()).to_equal(true)
+
+    it "a new stop generation invalidates handles of the old stop":
+        val c0 = dap_client_new_v1("dap", "s7", 5)
+        val iss = dap_handles_issue_v1(dap_client_on_observe_v1(c0, rec(2, 5)))
+        val same = dap_client_on_observe_v1(iss.client, rec(2, 5))
+        expect(dap_handle_valid_v1(same, iss.handle)).to_equal(true)
+        val moved = dap_client_on_observe_v1(iss.client, rec(3, 5))
+        expect(dap_handle_valid_v1(moved, iss.handle)).to_equal(false)
+        expect(moved.stop_gen).to_equal(3)
