@@ -32,3 +32,19 @@ the target server binary on the host to prove parity; the seed cannot run them.
 - [ ] **Windows `wait_readable` stderr on split children.** `simple_piped_owner_wait_readable_v1` (runtime_process.c, Windows) still returns `PIPED_WAIT_NOT_PIPED_V1` (-3) for stream 2 even when the child was spawned by `rt_process_spawn_piped_split_v1` and has `stderr_read`. Callers must not trust -3 there until it waits on `stderr_read`.
 - [ ] **No stdin close.** There is no `rt_process_close_stdin_v1`, so `process_piped_exchange_bytes_v1` only suits children that know their input length (`head -c N`) or read none. Add the extern in all three lanes (C, Rust observer, interpreter).
 - [ ] **POSIX C lane never executed.** The POSIX owner hooks and split spawn (incl. Apple `posix_spawn` stderr wiring) were `clang -fsyntax-only` checked against x86_64-linux-musl only. Run `process_piped_stderr_bytes_spec.spl` on Linux and macOS natively.
+
+
+## Apple M4 Darwin POSIX Verification & Fix (2026-12-09, Wave 4)
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `BuildVersion 25F71`, 24 GiB RAM)
+- **Implemented `rt_process_close_stdin_v1` / `simple_piped_owner_close_stdin_v1` across:**
+  - `src/runtime/runtime.h`, `src/runtime/runtime_process_observer_private.h`, `src/runtime/runtime_process.c` (POSIX `s_proc_lock` + Windows `SRWLOCK` paths)
+  - `src/compiler_rust/runtime/src/piped_process_observer.rs`, `src/compiler_rust/compiler/src/pipeline/native_project/piped_observer.rs`, `src/compiler_rust/compiler/src/interpreter_extern/system.rs` & `mod.rs`, `src/compiler_rust/compiler/src/codegen/{jit_sffi_bridges.rs,jit.rs,runtime_sffi.rs}`
+  - `src/compiler/70.backend/backend/stage4_symbol_closure.spl`
+  - `src/lib/nogc_sync_mut/io/process_ops.spl` (`process_close_stdin_result` and stdin EOF close in `process_piped_exchange_bytes_v1`)
+  - Added `cat` EOF test case in `test/01_unit/lib/nogc_sync_mut/io/process_piped_stderr_bytes_spec.spl` and native C selfcheck `src/runtime/test/process_piped_split_stdin_close_selfcheck.c`.
+- **Checks:**
+  - `src/runtime/test/process_piped_split_stdin_close_selfcheck.c` (spawns `cat; printf err-after-eof >&2`, writes 7 bytes with NUL/UTF-8/CRLF, calls `rt_process_close_stdin_v1`, reads stdout/stderr bytes & exit status): **PASS** (`-std=gnu11 -O2 -Wall -Wextra -Werror`).
+  - `sh scripts/check/check-c-runtime-compiles-push.shs`: 450 files compiled cleanly (only pre-existing Linux/x86 failures).
+  - `cargo check -p simple-compiler`: exit 0.
+  - Note: prebuilt `simple` interpreter lacks `rt_process_spawn_piped_split_v1` (`process_piped_stderr_bytes_spec.spl` is native-only and needs Wave 5 Stage3 rebuild to bind the new C runtime symbol in `simple_runtime`).

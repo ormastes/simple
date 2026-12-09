@@ -73,3 +73,14 @@ The `/proc` scan is local to the owner, side-effect free, and matches the Darwin
 - Substitution, stated: the record's literal gates (3-file pre-flight
   `completed_workers=2`, Stage 3-shape probe) were not re-run as named; the
   6-owner sanity pools, the cli-f26 8-owner pool and the probe above stand in.
+
+
+## Apple M4 Host Verification (2026-12-09, Wave 4)
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `BuildVersion 25F71`, 24 GiB RAM)
+- All 5 Darwin V4 process observation/pin/retire C selfchecks passed on macOS 26.5 when compiled with `-Wno-deprecated-declarations` (macOS 26.0 deprecated `posix_spawn_file_actions_addfchdir_np` in `src/runtime/runtime_sosix_darwin_process_private.h:120`):
+  - `runtime_process_observation_v4_darwin_live_selfcheck.c`: **PASS**
+  - `runtime_process_observation_v4_darwin_selfcheck.c`: **PASS**
+  - `runtime_process_observation_v4_darwin_interrupted_wait_selfcheck.c`: **PASS**
+  - `runtime_process_observation_reserved_v4_darwin_selfcheck.c`: **PASS**
+  - `runtime_process_darwin_pin_selfcheck.c`: **PASS**

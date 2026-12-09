@@ -776,3 +776,10 @@ pub(crate) extern "C" fn jit_rt_process_write_stdin_bytes_some_v1(pid: i64, data
         _ => -1,
     }
 }
+
+pub(crate) extern "C" fn jit_rt_process_close_stdin_v1(pid: i64) -> i64 {
+    match system::rt_process_close_stdin_v1(&[Value::Int(pid)]) {
+        Ok(Value::Int(n)) => n,
+        _ => -1,
+    }
+}
