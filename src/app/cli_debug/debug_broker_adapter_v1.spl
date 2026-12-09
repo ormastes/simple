@@ -11,12 +11,12 @@ use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms, getpid}
 use std.io_runtime.{mkdir_p, env_set_process, env_remove_process}
 use std.nogc_sync_mut.debug.assert_channel_v1.{ASSERT_CHANNEL_ENV, ASSERT_CHANNEL_OWNER_ENV, assert_channel_record_v1, assert_channel_resumed_record_v1, assert_channel_send_v1}
 use std.common.text_bytes.{text_to_bytes, bytes_to_text}
-use app.cli_debug.output_journal_v1.{OutputJournalV1, JournalStreamV1, JournalSinkModeV1, output_journal_new_v1, journal_entry_text_v1, journal_truncation_note_v1}
+use app.cli_debug.output_journal_v1.{OutputJournalV1, JournalStreamV1, JournalSinkModeV1, output_journal_new_v1, journal_entry_text_v1, journal_truncation_note_v1, journal_stream_name_v1}
 use app.cli_debug.debug_child_v1.{DebugChildV1, debug_child_spawn_v1, debug_child_exit_v1, debug_child_kill_v1, debug_tail_capped_v1, debug_capture_limit_v1}
 use app.debug_broker.ids.{QualifiedSessionId, qualified_id_format}
 use app.debug_broker.state.{SessionRecordV1, record_on_assert_stop, record_new, record_on_resume, record_close, record_on_exit_code, record_on_assert_exit, record_with_assert_reason, record_with_cursor, record_with_capture, TargetStateV1}
 use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1, OUTPUT_CONFIGURE_CORE_PREFIX}
-use app.debug_broker.launch_payload.{launch_payload_decode, launch_payload_sink}
+use app.debug_broker.launch_payload.{launch_payload_decode, launch_payload_sink, launch_payload_sink_cap, launch_payload_merged}
 use app.debug_broker.output_wire.{OutputEntryV1, output_wire_encode, output_wire_gap_entry}
 
 pub struct DebugServiceBackendV1:
@@ -113,12 +113,16 @@ impl DebugServiceBackendV1:
                 case Ok(_): return Ok("output session (kept in the owner only; no file)")
         val path = if sink_file != "": sink_file else: "{self.root}/{id.daemon.value}/{id.sid}/output.jsonl"
         val mode = if sink_mode == "file": JournalSinkModeV1.File else: JournalSinkModeV1.Both
+        val cap = launch_payload_sink_cap(payload)
+        if cap > 0:
+            journal.set_sink_cap(cap)
         match journal.configure_sink(mode, path):
             case Err(e): Err(e)
-            case Ok(_): Ok("output {sink_mode} -> {path}")
+            case Ok(_): Ok("output {sink_mode} -> {path} (rotates at {journal.sink_cap_bytes} bytes)")
 
     # Drain what the running child wrote since the last poll into the journal (stdout, then
-    # stderr: per-stream order and monotonic seq; the exit status is read BEFORE the drain so a
+    # stderr: per-stream order and monotonic seq; a merged capture (A6) is one file, so its bytes keep
+    # cross-stream arrival order; the exit status is read BEFORE the drain so a
     # child that exited between the two is never reported exited with output still unread),
     # then fold cursor and exit into the record.
     me fn pump(id: QualifiedSessionId, rec: SessionRecordV1) -> SessionRecordV1:
@@ -133,16 +137,23 @@ impl DebugServiceBackendV1:
             return rec
         var journal = self.journals[qid]
         val limit = debug_capture_limit_v1()
+        val merged = c.out_path == c.err_path
         val (out_bytes, out_next, out_full) = debug_tail_capped_v1(c.out_path, c.out_off, limit)
         if out_bytes.len() > 0:
-            journal.append(JournalStreamV1.Stdout, out_bytes)
-        val (err_bytes, err_next, err_full) = debug_tail_capped_v1(c.err_path, c.err_off, limit)
-        if err_bytes.len() > 0:
-            journal.append(JournalStreamV1.Stderr, err_bytes)
+            journal.append(if merged: JournalStreamV1.Merged else: JournalStreamV1.Stdout, out_bytes)
         c.out_off = out_next
-        c.err_off = err_next
+        # Merged: one file, read once above; the assert fallback scans it as the stderr text.
+        var err_bytes = out_bytes
+        var err_full = out_full
+        if not merged:
+            val (eb, err_next, ef) = debug_tail_capped_v1(c.err_path, c.err_off, limit)
+            if eb.len() > 0:
+                journal.append(JournalStreamV1.Stderr, eb)
+            c.err_off = err_next
+            err_bytes = eb
+            err_full = ef
         val now = time_now_monotonic_ms()
-        var next = record_with_capture(record_with_cursor(rec, journal.next_seq - 1), debug_capture_note_v1(out_full or err_full, journal.sink_failure()))
+        var next = record_with_capture(record_with_cursor(rec, journal.next_seq - 1), debug_capture_note_join_v1(debug_capture_note_v1(out_full or err_full, journal.sink_failure()), journal.sink_rotation_note()))
         # --on-assert=debug: the first ASSERT-RECORD line (assert_record_v1) is kept as the reason.
         # It only dumps; nothing halts the inferior, so the target stays RUNNING (polling goes on,
         # trailing output and the real exit code are drained) and becomes EXITED with the assert
@@ -200,7 +211,11 @@ impl BrokerBackendV1 for DebugServiceBackendV1:
             # R36: the child inherits the channel base through the environment (set only around the spawn).
             env_set_process(ASSERT_CHANNEL_ENV, "{dir}/ctrl")
             env_set_process(ASSERT_CHANNEL_OWNER_ENV, "{getpid()}")
-            val spawned = debug_child_spawn_v1(argv, "{dir}/stdout.raw", "{dir}/stderr.raw")
+            # A6: a merged capture shares ONE file for both streams, so arrival order is kept.
+            val merged = launch_payload_merged(raw_payload)
+            val out_raw = if merged: "{dir}/output.raw" else: "{dir}/stdout.raw"
+            val err_raw = if merged: out_raw else: "{dir}/stderr.raw"
+            val spawned = debug_child_spawn_v1(argv, out_raw, err_raw)
             env_remove_process(ASSERT_CHANNEL_ENV)
             env_remove_process(ASSERT_CHANNEL_OWNER_ENV)
             match spawned:
@@ -211,6 +226,9 @@ impl BrokerBackendV1 for DebugServiceBackendV1:
                     if sink_mode != "session":
                         val path = if sink_file != "": sink_file else: "{dir}/output.jsonl"
                         val mode = if sink_mode == "file": JournalSinkModeV1.File else: JournalSinkModeV1.Both
+                        val cap = launch_payload_sink_cap(raw_payload)
+                        if cap > 0:
+                            journal.set_sink_cap(cap)
                         match journal.configure_sink(mode, path):
                             case Err(e):
                                 debug_child_kill_v1(c)
@@ -318,7 +336,7 @@ impl BrokerBackendV1 for DebugServiceBackendV1:
                 gapped = true
             case None: ()
         for e in read.entries:
-            val s = if e.stream == JournalStreamV1.Stdout: "stdout" else: "stderr"
+            val s = journal_stream_name_v1(e.stream)
             es.push(OutputEntryV1(seq: e.seq, stream: s, text: journal_entry_text_v1(e)))
         if es.len() == 0:
             return ""

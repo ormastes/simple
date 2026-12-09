@@ -16,11 +16,11 @@ use app.debug_broker.help.{help_topic}
 use app.debug_broker.registry.{registry_root, registry_current}
 use app.debug_broker.transport.{broker_config, broker_call, broker_call_watching, broker_read_incarnation}
 use app.debug_broker.spawn.{broker_ensure_owner_kind}
-use app.debug_broker.launch_payload.{launch_payload_with_sink}
+use app.debug_broker.launch_payload.{launch_payload_with_sink_cap, launch_payload_with_merge}
 use app.debug_broker.backend.{OUTPUT_CONFIGURE_CORE_PREFIX}
 use app.debug_broker.output_wire.{OutputEntryV1, output_wire_decode, output_wire_split_gap, output_gap_line}
 use app.cli_debug.ci_failure_contract_v1.{CiFileSinkV1}
-use app.cli_debug.ci_supervisor_v1.{CiRunSpecV1, ci_supervise_v1}
+use app.cli_debug.ci_supervisor_v1.{CiRunSpecV1, CiCommandBoardV1, ci_supervise_v1, ci_supervise_release_v1, ci_cleanup_line_v1}
 
 pub struct DebugBgArgsV1:
     sub: text
@@ -39,6 +39,10 @@ pub struct DebugBgArgsV1:
     output_file: text
     output_given: bool
     stop_gen: i64
+    # A7: `--output-cap BYTES` file-sink rotation size (0 = journal default).
+    output_cap: i64 = 0
+    # A6: `--merge-output` captures stdout+stderr through one handle (arrival order kept).
+    merge_output: bool = false
 
 fn is_digits(s: text) -> bool:
     if s.byte_len() == 0:
@@ -97,6 +101,8 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
     var timeout_ms = 5000
     var backend = ""
     var stop_gen = -1
+    var output_cap = 0
+    var merge_output = false
     var i = 0
     if args.len() > 1 and args[0] == "output" and args[1] == "configure":
         sub = "configure"
@@ -111,6 +117,8 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
             run_args.push(a)
         elif a == "--bg" or a == "--background":
             flag_bg = true
+        elif a == "--merge-output":
+            merge_output = true
         elif a == "--interactive":
             flag_interactive = true
         elif a == "--ci":
@@ -121,7 +129,7 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
             backend = "interpreter"
         elif a == "--lldb":
             backend = "lldb"
-        elif a == "--daemon" or a == "--output" or a == "--output-file" or a == "--after" or a == "--timeout" or a == "--backend" or a == "--stop":
+        elif a == "--daemon" or a == "--output" or a == "--output-file" or a == "--after" or a == "--timeout" or a == "--backend" or a == "--stop" or a == "--output-cap":
             if i + 1 >= args.len():
                 return Err("{a} requires a value")
             val v = args[i + 1]
@@ -130,6 +138,10 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
                 daemon = v
             elif a == "--output-file":
                 output_file = v
+            elif a == "--output-cap":
+                if not is_digits(v) or v == "0":
+                    return Err("invalid --output-cap '{v}': expected a positive byte count")
+                output_cap = v.to_int() ?? 0
             elif a == "--output":
                 output_given = true
                 if v != "session" and v != "file" and v != "both":
@@ -165,7 +177,7 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
     Ok(DebugBgArgsV1(sub: sub, target: target, program: program, run_args: run_args,
         flag_bg: flag_bg, flag_interactive: flag_interactive, flag_ci: flag_ci, daemon: daemon,
         output: output, force_session: force_session, after: after, timeout_ms: timeout_ms, backend: backend,
-        output_file: output_file, output_given: output_given, stop_gen: stop_gen))
+        output_file: output_file, output_given: output_given, stop_gen: stop_gen, output_cap: output_cap, merge_output: merge_output))
 
 pub fn debug_mode_input_v1(a: DebugBgArgsV1, env_ci: text, agent_ctx: bool, stdin_tty: bool, stdout_tty: bool) -> ModeInputV1:
     ModeInputV1(flag_bg: a.flag_bg, flag_interactive: a.flag_interactive, flag_ci: a.flag_ci,
@@ -316,7 +328,8 @@ pub fn debug_bg_argv_v1(program: text, run_args: [text], simple_exe: text, launc
 
 pub fn debug_launch_request_v1(a: DebugBgArgsV1, daemon: text, rid: text) -> BrokerRequestV1:
     val argv = debug_bg_argv_v1(a.program, a.run_args, self_exe_path() ?? "bin/simple", cwd())
-    val payload = launch_payload_with_sink(argv, debug_output_mode_v1(a), a.output_file)
+    val sink_payload = launch_payload_with_sink_cap(argv, debug_output_mode_v1(a), a.output_file, a.output_cap)
+    val payload = if a.merge_output: launch_payload_with_merge(sink_payload) else: sink_payload
     broker_request_v1(rid, "launch", daemon, "", 0, "", 0, 0, 30000,
         debug_wire_v1(rid, daemon, "control", "debug", "launch", "text", payload))
 
@@ -674,20 +687,25 @@ pub fn debug_ci_run_v1(a: DebugBgArgsV1, json: bool) -> DebugOutV1:
         backend: if a.backend != "": a.backend else: "interp", incarnation: 1,
         test: a.program, build_id: env_get_or("SIMPLE_BUILD_ID", ""),
         program: prog, args: prog_args, timeout_ms: 600000, dump_enabled: false)
-    val result = ci_supervise_v1(CiFileSinkV1(), spec)
+    val release_cmd = env_get_or("SIMPLE_DEBUG_CI_RELEASE", "")
+    val result = if release_cmd != "": ci_supervise_release_v1(CiFileSinkV1(), spec, CiCommandBoardV1(program: release_cmd)) else: ci_supervise_v1(CiFileSinkV1(), spec)
+    # R42: the cleanup outcome is always shown (and persisted in <artifact_dir>/cleanup.json).
+    val cleanup = ci_cleanup_line_v1(result.board_released, result.release_error)
     var lines: [text] = []
     for l in result.console_lines:
         lines.push(l)
+    lines.push(cleanup)
     if json:
-        lines = [render_json_v1(if result.finish.exit_code == 0: "pass" else: "fail", "", 0, [])]
+        val base = render_json_v1(if result.finish.exit_code == 0: "pass" else: "fail", "", 0, [])
+        lines = [base.substring(0, base.byte_len() - 1) + ",\"cleanup\":" + json_str(cleanup) + "\}"]
     DebugOutV1(code: result.finish.exit_code, lines: lines)
 
 # ---- output configure (R37) ----
 
-# `output configure <daemon>/<sid> --output M [--output-file P]`: the sink rides in `core` behind
+# `output configure <daemon>/<sid> --output M [--output-file P] [--output-cap BYTES]`: the sink rides in `core` behind
 # OUTPUT_CONFIGURE_CORE_PREFIX (the broker backend surface is frozen); `configure` is a recorded op.
 pub fn debug_configure_request_v1(a: DebugBgArgsV1, daemon: text, sid: text, incarnation: i64, rid: text) -> BrokerRequestV1:
-    val core = OUTPUT_CONFIGURE_CORE_PREFIX + launch_payload_with_sink([], a.output, a.output_file)
+    val core = OUTPUT_CONFIGURE_CORE_PREFIX + launch_payload_with_sink_cap([], a.output, a.output_file, a.output_cap)
     broker_request_v1(rid, "configure", daemon, sid, incarnation, core, 0, 0, 5000,
         debug_wire_v1(rid, "{daemon}/{sid}", "control", "debug", "configure", "text", ""))
 

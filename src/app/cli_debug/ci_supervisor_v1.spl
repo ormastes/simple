@@ -5,15 +5,15 @@
 # -> latch the FIRST failure -> optional evidence bundle -> ci_finish_started_v1
 # (error.md, then final status.json as commit marker). The exit code is fixed
 # by the first failure; a reporter failure never turns it green.
-# The child is launched through the bounded process runner; the broker drain
-# loop is not published yet, so captured stdout/stderr feed the journal after
-# the run (same journal API the broker will use).
-use std.common.base_encoding.{text_to_bytes}
+# The child is spawned with stdout/stderr captured to files the supervisor tails
+# while it runs (debug_child_v1, the same reader `debug --bg` uses), so the first
+# failure is latched when it is SEEN and the drain budget runs from that moment.
 use std.common.json.serializer.{json_escape_string}
-use std.nogc_sync_mut.io_runtime.{dir_create, dir_create_all, file_exists, file_write}
-use std.nogc_sync_mut.io.process_ops.{process_run_bounded, process_bounded_timed_out}
+use std.common.text_bytes.{bytes_to_text}
+use std.nogc_sync_mut.io_runtime.{dir_create, dir_create_all, file_exists, file_write, env_get, env_set_process, env_remove_process, thread_sleep, time_now_monotonic_ms, process_run}
+use app.cli_debug.debug_child_v1.{DebugChildV1, debug_child_spawn_v1, debug_child_exit_v1, debug_child_kill_v1, debug_tail_capped_v1}
 use std.nogc_sync_mut.io.time_ops.{time_now_nanos}
-use app.cli_debug.output_journal_v1.{JournalStreamV1, JournalSinkModeV1, output_journal_new_v1}
+use app.cli_debug.output_journal_v1.{OutputJournalV1, JournalStreamV1, JournalSinkModeV1, output_journal_new_v1}
 use app.cli_debug.evidence_write_v1.{write_debug_evidence_bundle_v1}
 use app.cli_debug.ci_failure_contract_v1.{
     CiRunIdentityV1, CiOutcomeV1, CiRawExitV1, CiFailureRecordV1, CiFailureLatchV1,
@@ -25,7 +25,6 @@ use app.cli_debug.ci_failure_contract_v1.{
 val _SUP_MAX_OUTPUT_BYTES: i64 = 1048576
 val _SUP_SESSION_CAP_BYTES: i64 = 1048576
 val _SUP_ENTRY_CAP_BYTES: i64 = 65536
-val _SUP_DRAIN_BUDGET_NS: i64 = 2000000000
 
 pub struct CiRunSpecV1:
     base_dir: text
@@ -41,6 +40,8 @@ pub struct CiRunSpecV1:
     args: [text]
     timeout_ms: i64
     dump_enabled: bool
+    # Plan section 6: after the first failure is latched, output is drained for at most this long.
+    drain_budget_ns: i64 = 2000000000
 
 pub struct CiSuperviseResultV1:
     finish: CiFinishResultV1
@@ -162,9 +163,100 @@ impl CiBoardReleaseV1 for CiNoBoardV1:
     me fn release(worker: text, session_id: text, artifact_dir: text) -> Result<(), text>:
         Ok(())
 
+# Real release hook for a CI worker that holds a board/probe: `SIMPLE_DEBUG_CI_RELEASE` names a
+# program run as `<program> <worker> <session> <artifact_dir>` (power-off, probe-lease release).
+# A non-zero exit is the release error; it is reported, never turned into the test verdict.
+pub class CiCommandBoardV1:
+    program: text
+
+impl CiBoardReleaseV1 for CiCommandBoardV1:
+    me fn release(worker: text, session_id: text, artifact_dir: text) -> Result<(), text>:
+        val r = process_run(self.program, [worker, session_id, artifact_dir])
+        if r.2 == 0:
+            return Ok(())
+        Err("release command '{self.program}' exited {r.2}: {r.1.trim()}")
+
+# Console line for the cleanup outcome (also persisted in cleanup.json).
+pub fn ci_cleanup_line_v1(released: bool, release_error: text) -> text:
+    if released: "Cleanup: released" else: "Cleanup: release failed: {release_error}"
+
 # Cleanup outcome sidecar `<dir>/cleanup.json` (plan section 6 "cleanup outcome").
 pub fn ci_write_cleanup_v1(dir: text, released: bool, release_error: text) -> bool:
     file_write(dir + "/cleanup.json", "\{\"released\":{released},\"release_error\":\"" + json_escape_string(release_error) + "\"\}\n")
+
+struct CiRunCaptureV1:
+    out: text
+    err: text
+    code: i64
+    timed_out: bool
+    launch_error: text
+    latched_ns: i64
+    drain_cut: bool
+
+# Complete (newline-terminated) lines only: a half-written ASSERT-RECORD is not latched yet.
+fn _complete_lines(s: text) -> text:
+    val cut = s.last_index_of("\n")
+    if cut < 0: "" else: s.substring(0, cut + 1)
+
+# Spawn the child with its output captured to files and tail them while it runs. The first
+# failure (an ASSERT-RECORD line, the deadline, or a non-zero exit) is latched when SEEN; from
+# then on output is drained for at most `spec.drain_budget_ns`, after which the child is killed.
+# SIMPLE_CRASH_NO_MODAL=1 is set only around the spawn (the runtime reads it at spawn time to
+# pick the error mode the child inherits), so a crashing child never blocks CI on a modal.
+fn _run_streaming(spec: CiRunSpecV1, child_args: [text], dir: text, journal: OutputJournalV1) -> CiRunCaptureV1:
+    val prior_modal = env_get("SIMPLE_CRASH_NO_MODAL")
+    val _m = env_set_process("SIMPLE_CRASH_NO_MODAL", "1")
+    val spawned = debug_child_spawn_v1([spec.program] + child_args, dir + "/stdout.raw", dir + "/stderr.raw")
+    if prior_modal == "":
+        val _r = env_remove_process("SIMPLE_CRASH_NO_MODAL")
+    else:
+        val _r = env_set_process("SIMPLE_CRASH_NO_MODAL", prior_modal)
+    var c = DebugChildV1(token: -1, out_path: "", err_path: "", out_off: 0, err_off: 0, exited: false, exit_code: -1)
+    match spawned:
+        case Err(why):
+            return CiRunCaptureV1(out: "", err: why, code: -1, timed_out: false, launch_error: why, latched_ns: time_now_nanos(), drain_cut: false)
+        case Ok(child):
+            c = child
+    val start_ms = time_now_monotonic_ms()
+    var out = ""
+    var err = ""
+    var latched_ns = 0
+    var timed_out = false
+    var drain_cut = false
+    var code = -1
+    var finished = false
+    while not finished:
+        # Exit status first, then the drain: a child that exits between the two still has all
+        # of its output read below.
+        val exit = debug_child_exit_v1(c)
+        val (ob, on, _of) = debug_tail_capped_v1(c.out_path, c.out_off, _SUP_MAX_OUTPUT_BYTES)
+        val (eb, en, _ef) = debug_tail_capped_v1(c.err_path, c.err_off, _SUP_MAX_OUTPUT_BYTES)
+        c.out_off = on
+        c.err_off = en
+        if ob.len() > 0:
+            journal.append(JournalStreamV1.Stdout, ob)
+            out = out + bytes_to_text(ob)
+        if eb.len() > 0:
+            journal.append(JournalStreamV1.Stderr, eb)
+            err = err + bytes_to_text(eb)
+        if latched_ns == 0 and _first_assert_line(_complete_lines(out) + "\n" + _complete_lines(err)) != "":
+            latched_ns = time_now_nanos()
+        if exit.is_some():
+            code = exit.unwrap()
+            finished = true
+        else if latched_ns > 0 and time_now_nanos() >= ci_drain_deadline_ns_v1(latched_ns, spec.drain_budget_ns):
+            drain_cut = true
+            finished = true
+        else if time_now_monotonic_ms() - start_ms >= spec.timeout_ms:
+            timed_out = true
+            finished = true
+        else:
+            thread_sleep(20)
+    if drain_cut or timed_out:
+        val _k = debug_child_kill_v1(c)
+    if latched_ns == 0:
+        latched_ns = time_now_nanos()
+    CiRunCaptureV1(out: out, err: err, code: code, timed_out: timed_out, launch_error: "", latched_ns: latched_ns, drain_cut: drain_cut)
 
 pub fn ci_supervise_v1<S: CiArtifactSinkV1>(sink: S, spec: CiRunSpecV1) -> CiSuperviseResultV1:
     ci_supervise_release_v1(sink, spec, CiNoBoardV1(released: false))
@@ -192,22 +284,19 @@ pub fn ci_supervise_release_v1<S: CiArtifactSinkV1, B: CiBoardReleaseV1>(sink: S
     for a in spec.args:
         child_args = child_args + [a]
     child_args = child_args + ["--on-assert=debug"]
-    val ran = process_run_bounded(spec.program, child_args, spec.timeout_ms, _SUP_MAX_OUTPUT_BYTES)
-    val out = ran.0
-    val err = ran.1
-    val code = ran.2
-    journal.append(JournalStreamV1.Stdout, text_to_bytes(out))
-    journal.append(JournalStreamV1.Stderr, text_to_bytes(err))
-    # Step 2: latch the first failure (set-once). The drain budget runs from here.
-    val latched_ns = time_now_nanos()
+    val ran = _run_streaming(spec, child_args, dir, journal)
+    val out = ran.out
+    val err = ran.err
+    val code = ran.code
+    # Step 2: latch the first failure (set-once). The drain budget ran from the moment it was seen.
+    val latched_ns = ran.latched_ns
     val latch = CiFailureLatchV1()
     val failure_id = ci_failure_id_v1("", "F-" + _safe_segment(spec.run_id) + "-{spec.attempt}-" + _safe_segment(spec.worker))
     val assert_line = _first_assert_line(out + "\n" + err)
-    val launch_failed = code == -1 and not process_bounded_timed_out(code, err) and (err.starts_with("command not found:") or err.starts_with("NOT_RUN:") or (out == "" and err == ""))
-    if launch_failed:
-        val launch_detail = if err.trim() != "": err.trim() else: spec.program
+    if ran.launch_error != "":
+        val launch_detail = ran.launch_error
         val _l = latch.latch(_plain_failure(failure_id, CiOutcomeV1.LaunchFailed, "launch failed: " + launch_detail, code, ""))
-    else if process_bounded_timed_out(code, err):
+    else if ran.timed_out:
         val _t = latch.latch(_plain_failure(failure_id, CiOutcomeV1.Timeout, "deadline expired ({spec.timeout_ms} ms)", code, "SIGKILL"))
     else if assert_line != "":
         val _a = latch.latch(_assert_failure(failure_id, assert_line))
@@ -235,7 +324,7 @@ pub fn ci_supervise_release_v1<S: CiArtifactSinkV1, B: CiBoardReleaseV1>(sink: S
                 dump = CiDumpStatusV1(status: "unavailable", reason: "evidence artifacts not writable", bundle_root: "")
     # Steps 3-8: exit code fixed first, then error.md, then final status.json.
     val now_ns = time_now_nanos()
-    val finish = ci_finish_started_errors_v1(sink, identity, start, latch, journal, dump, ci_drain_deadline_ns_v1(latched_ns, _SUP_DRAIN_BUDGET_NS), now_ns, prior_errors)
+    val finish = ci_finish_started_errors_v1(sink, identity, start, latch, journal, dump, ci_drain_deadline_ns_v1(latched_ns, spec.drain_budget_ns), now_ns, prior_errors)
     var console: [text] = []
     if first.is_some():
         console = ci_console_lines_v1(spec.test, first.unwrap(), dir + "/status.json", dir + "/error.md", dump)
