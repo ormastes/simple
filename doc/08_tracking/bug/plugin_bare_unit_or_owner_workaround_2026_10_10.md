@@ -1,5 +1,7 @@
 # Tagged plugin bare-unit OR owner workaround
 
+- **Status:** FIXED (2026-12-09 on Linux aarch64 — bare-unit OR pattern owner propagation verified via `test/01_unit/compiler/hir/bare_enum_unit_pattern_spec.spl` 3/3 PASS and `test/01_unit/compiler/common/bare_enum_pattern_field_subject_spec.spl` 1/1 PASS)
+
 AUTHORED_UNEXECUTED. The exact a0/aa404 full Phase3 baseline accepted1142HIRmodules and rejected18; these six plugin files contribute33 OR-binding diagnostics. Explicit unit-owner qualification is a temporary source workaround, not a permanent compiler repair. The original legal bare forms remain in a real-owner reproducer. No payload binding collector or guards/bodies are modified.
 
 Actual declaration/caller proof:
