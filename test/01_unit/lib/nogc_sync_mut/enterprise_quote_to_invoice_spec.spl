@@ -1,0 +1,247 @@
+"""
+## Purpose and audience
+Purpose: probe the WP-17 business slice "CRM -> quote -> invoice/order through
+the qualified DB" end to end over the EXISTING enterprise owners only
+(enterprise_crm, enterprise_pricing, enterprise_tax, enterprise_gl,
+enterprise_sale.goods_sale, enterprise_finance) in integer minor units. No new
+module is built here; steps with no owner are recorded as gaps in
+`doc/08_tracking/bug/wp17_quote_invoice_owner_gaps_2026-12-09.md` and probed
+red in `enterprise_quote_to_invoice_gaps_spec.spl`.
+Audience: maintainers of the enterprise suite and anyone closing WP-17 of the
+universal software infrastructure plan.
+
+# Quote to invoice through the enterprise owners (WP-17)
+
+## Rounding rule pinned here
+
+Discounts (`pricing_percent_discount`) and tax (`tax_round_half_up`) both use
+ROUND-HALF-UP on the minor unit, `(amount * bp + 5000) / 10000`, and tax is
+rounded PER LINE (`tax_breakdown` sums the rounded line taxes). The fixture is
+chosen so every alternative gives a different number:
+
+| line | gross | discount | net | tax @ 8.25% |
+|------|-------|----------|-----|-------------|
+| A 3 x 1999 | 5997 | none | 5997 | 494.7525 -> 495 |
+| B 4 x 249 | 996 | 12.5% = 124.5 -> 125 (half-even: 124) | 871 | 71.8575 -> 72 |
+| C 2 x 100 | 200 | none | 200 | 16.5 -> 17 (half-even: 16) |
+
+Per-line tax 584; per-invoice tax would be 7068 * 8.25% = 583.11 -> 583.
+Invoice total 7068 + 584 = 7652.
+
+## Invariants pinned here
+
+| Invariant | Oracle |
+|-----------|--------|
+| exact quote totals | net 7068, tax 584, total 7652 (table above) |
+| accepted is final | a won opportunity refuses a further stage change |
+| balanced invoice | AR debit 7652 = revenue 7068 + tax 584 credits, seen by GL and finance trial balance |
+| partial payment | a 3000 payment leaves AR exactly 4652 |
+| open AR is the AR balance | an order of 5997 partly settled by 2000 is listed open at 3997 |
+| unique document number | a second order under the same id is refused; AR posted once |
+
+## Operator workflow
+`SIMPLE_TIMEOUT_SECONDS=900 src/compiler_rust/target/bootstrap/simple run test/01_unit/lib/nogc_sync_mut/enterprise_quote_to_invoice_spec.spl`
+and read the `SPEC FILE VERDICT` line.
+
+## Compatibility and limitations
+There is no quote entity, no multi-line taxed sales order and no invoice-number
+allocator in the suite; the quote here is the owners' pure computation and the
+invoice is a GL entry. See the gap record above.
+"""
+# Lifecycle: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md ;
+# doc/04_architecture/adr/ADR-008-capability-owner-tier-duplicates.md
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_delete, dir_create_all}
+use std.nogc_sync_mut.enterprise_store.store.{
+    EnterpriseStore, store_open, store_close, store_rows, uow_begin, uow_commit
+}
+use std.nogc_sync_mut.io.sqlite_sffi.{sqlite_row_get}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope, Money
+}
+use std.nogc_sync_mut.enterprise_sale.goods_sale.{
+    sale_setup, sale_add_product, sale_receive_stock, sale_place_order, sale_available_stock
+}
+use std.nogc_sync_mut.enterprise_crm.crm.{
+    crm_setup, crm_lead_create, crm_lead_qualify, crm_opportunity_open,
+    crm_opportunity_advance, crm_opp_stage, crm_opp_amount
+}
+use std.nogc_sync_mut.enterprise_pricing.pricing.{
+    pricing_setup, discount_define, price_after_discount
+}
+use std.nogc_sync_mut.enterprise_tax.tax.{tax_setup, tax_rate_set, tax_breakdown}
+use std.nogc_sync_mut.enterprise_finance.finance.{fin_trial_balance, fin_ar_open}
+use std.nogc_sync_mut.enterprise_gl.gl.{
+    gl_setup, gl_post, gl_post_pair, GlLine, gl_account_balance_of, gl_trial_balance_of
+}
+
+fn db_path(name: text) -> text:
+    "build/test-artifacts/wp17_q2i_" + name + ".db"
+
+fn tenant_a() -> TenantContext:
+    TenantContext(tenant_id: "tenant-a", name: "Alpha Trading")
+
+fn actor(id: text, role: text) -> ActorContext:
+    ActorContext(actor_id: id, role: role)
+
+fn session_for(who: ActorContext, tenant: TenantContext) -> SessionContext:
+    SessionContext(token: "tok-" + who.actor_id, actor_id: who.actor_id, tenant_id: tenant.tenant_id, active: true)
+
+fn envelope(key: text, action: text) -> CommandEnvelope:
+    CommandEnvelope(request_id: "req-" + key, idempotency_key: key, action: action, payload: "")
+
+fn usd(cents: i64) -> Money:
+    Money(amount_cents: cents, currency: "USD")
+
+fn fresh_store(name: text) -> EnterpriseStore:
+    dir_create_all("build/test-artifacts")
+    if file_exists(db_path(name)):
+        file_delete(db_path(name))
+    val store = store_open(db_path(name))
+    sale_setup(store)
+    gl_setup(store)
+    crm_setup(store)
+    pricing_setup(store)
+    tax_setup(store)
+    store
+
+fn journal_amount(store: EnterpriseStore, ref_id: text, account: text, side: text) -> i64:
+    var total: i64 = 0
+    for row in store_rows(store, "journal", "id, tenant_id, order_id, account, side, amount_cents"):
+        if sqlite_row_get(row, "order_id") == ref_id and sqlite_row_get(row, "account") == account and sqlite_row_get(row, "side") == side:
+            total = total + int(sqlite_row_get(row, "amount_cents"))
+    total
+
+# Configure the pricing + tax owners for the quote fixture.
+fn configure_quote_rules(store: EnterpriseStore):
+    val t = tenant_a()
+    val rep = actor("rep-1", "sales")
+    val cfo = actor("cfo-1", "finance")
+    discount_define(store, session_for(rep, t), t, rep, envelope("disc-1", "pricing.discount.define"), "Q12", "percent_bp", 1250)
+    tax_rate_set(store, session_for(cfo, t), t, cfo, envelope("tax-1", "tax.rate.set"), "US-TX", "goods", 825)
+
+# @manual_section: quote to invoice
+describe "WP-17 quote to invoice — CRM, pricing, tax and GL owners agree to the minor unit":
+    it "computes the three-line quote with per-line half-up discount and tax":
+        # @req REQ-WP17-001
+        val store = fresh_store("quote")
+        configure_quote_rules(store)
+        val t = tenant_a()
+        val rep = actor("rep-1", "sales")
+        val s = session_for(rep, t)
+
+        step("Discount each line through the pricing owner")
+        val net_a = price_after_discount(store, s, t, rep, usd(3 * 1999), "").amount_cents
+        val net_b = price_after_discount(store, s, t, rep, usd(4 * 249), "Q12").amount_cents
+        val net_c = price_after_discount(store, s, t, rep, usd(2 * 100), "").amount_cents
+        expect(net_a).to_equal(5997)  # oracle: 3 x 1999, no rule
+        expect(net_b).to_equal(871)  # oracle: 996 - round_half_up(996 x 0.125 = 124.5) = 996 - 125; half-even would give 872
+        expect(net_c).to_equal(200)  # oracle: 2 x 100, no rule
+
+        step("Tax each discounted line through the tax owner")
+        val tb = tax_breakdown(store, s, t, rep, "US-TX", "goods", [net_a, net_b, net_c], "USD")
+        expect(tb.rate_bp).to_equal(825)
+        expect(tb.lines[0].tax_cents).to_equal(495)  # oracle: 5997 x 0.0825 = 494.7525 -> 495
+        expect(tb.lines[1].tax_cents).to_equal(72)  # oracle: 871 x 0.0825 = 71.8575 -> 72
+        expect(tb.lines[2].tax_cents).to_equal(17)  # oracle: 200 x 0.0825 = 16.5 -> half-up 17 (half-even 16)
+        # @capture(statistics): quote net, tax and total in minor units
+        expect(tb.total_tax_cents).to_equal(584)  # oracle: per-line sum 495+72+17; per-invoice rounding would give 583
+        expect(net_a + net_b + net_c + tb.total_tax_cents).to_equal(7652)  # oracle: 7068 + 584
+        store_close(store)
+
+    it "accepts the quote through a won opportunity and refuses later changes":
+        # @req REQ-WP17-002
+        val store = fresh_store("crm")
+        val t = tenant_a()
+        val rep = actor("rep-1", "sales")
+        val s = session_for(rep, t)
+
+        step("Lead -> qualified -> opportunity at the quote total -> won")
+        expect(crm_lead_create(store, s, t, rep, envelope("lead-1", "crm.lead.create"), "L-1", "Acme").ok).to_equal(true)
+        expect(crm_lead_qualify(store, s, t, rep, envelope("lead-q", "crm.lead.qualify"), "L-1").ok).to_equal(true)
+        expect(crm_opportunity_open(store, s, t, rep, envelope("opp-1", "crm.opportunity.open"), "O-1", "L-1", usd(7652)).ok).to_equal(true)
+        expect(crm_opportunity_advance(store, s, t, rep, envelope("opp-won", "crm.opportunity.advance"), "O-1", "won").ok).to_equal(true)
+        expect(crm_opp_amount(store, "tenant-a", "O-1")).to_equal(7652)  # oracle: quote total carried verbatim
+
+        step("An accepted (won) opportunity cannot move again")
+        val late = crm_opportunity_advance(store, s, t, rep, envelope("opp-lost", "crm.opportunity.advance"), "O-1", "lost")
+        expect(late.reason).to_equal("invalid-transition")
+        expect(crm_opp_stage(store, "tenant-a", "O-1")).to_equal("won")
+        store_close(store)
+
+    it "posts the invoice as one balanced entry and a partial payment leaves AR exact":
+        # @req REQ-WP17-003
+        val store = fresh_store("invoice")
+        val t = tenant_a()
+        val cfo = actor("cfo-1", "finance")
+        val s = session_for(cfo, t)
+
+        step("Post invoice INV-0001: AR debit = revenue + tax credits")
+        val inv = gl_post(store, s, t, cfo, envelope("inv-1", "gl.journal.post"), "INV-0001", [
+            GlLine(account: "accounts_receivable", debit_cents: 7652, credit_cents: 0),
+            GlLine(account: "sales_revenue", debit_cents: 0, credit_cents: 7068),
+            GlLine(account: "tax_payable", debit_cents: 0, credit_cents: 584)])
+        expect(inv.reason).to_equal("accepted")
+
+        step("Both trial balances see the invoice once and balanced")
+        val gl_tb = gl_trial_balance_of(store, "tenant-a")
+        val fin_tb = fin_trial_balance(store, "tenant-a")
+        expect(gl_tb.debit_total).to_equal(7652)  # oracle: one AR debit
+        expect(gl_tb.credit_total).to_equal(7652)  # oracle: 7068 + 584
+        expect(fin_tb.debit_total).to_equal(7652)
+        expect(fin_tb.credit_total).to_equal(7652)
+        expect(gl_account_balance_of(store, "tenant-a", "tax_payable")).to_equal(-584)  # oracle: credit-normal liability
+
+        step("A partial payment of 3000 reduces open AR exactly")
+        val pay = gl_post(store, s, t, cfo, envelope("pay-1", "gl.journal.post"), "PAY-0001", [
+            GlLine(account: "cash", debit_cents: 3000, credit_cents: 0),
+            GlLine(account: "accounts_receivable", debit_cents: 0, credit_cents: 3000)])
+        expect(pay.reason).to_equal("accepted")
+        # @capture(statistics): open AR after the partial payment
+        expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(4652)  # oracle: 7652 - 3000
+        expect(gl_trial_balance_of(store, "tenant-a").balanced).to_equal(true)
+        store_close(store)
+
+    it "lists a partly settled order at its remaining receivable":
+        # @req REQ-WP17-004
+        val store = fresh_store("ar_open")
+        val t = tenant_a()
+        val admin = actor("admin-1", "admin")
+        val rep = actor("rep-1", "sales")
+        sale_add_product(store, session_for(admin, t), t, admin, "SKU-A", "Widget", usd(1999))
+        sale_receive_stock(store, session_for(admin, t), t, admin, "SKU-A", 10)
+
+        step("Place an order of 3 x 1999 and settle 2000 against its receivable")
+        expect(sale_place_order(store, session_for(rep, t), t, rep, envelope("ord-1", "sale.order.place"), "ORD-1", "SKU-A", 3).ok).to_equal(true)
+        uow_begin(store)
+        val settled = gl_post_pair(store, "tenant-a", "ORD-1", "cash", "accounts_receivable", 2000, 4102444800)
+        uow_commit(store)
+        assert_true(settled)
+
+        step("Open AR shows the remaining 3997, not the original revenue")
+        val open_ar = fin_ar_open(store, "tenant-a")
+        expect(open_ar.len()).to_equal(1)
+        expect(open_ar[0].0).to_equal("ORD-1")
+        expect(open_ar[0].1).to_equal(3997)  # oracle: AR debit 5997 - AR credit 2000
+        store_close(store)
+
+    it "refuses a second order under an already used order number":
+        # @req REQ-WP17-005
+        val store = fresh_store("unique")
+        val t = tenant_a()
+        val admin = actor("admin-1", "admin")
+        val rep = actor("rep-1", "sales")
+        sale_add_product(store, session_for(admin, t), t, admin, "SKU-A", "Widget", usd(1999))
+        sale_receive_stock(store, session_for(admin, t), t, admin, "SKU-A", 10)
+        val s = session_for(rep, t)
+
+        step("Two sequential posts with distinct idempotency keys reuse INV-7")
+        expect(sale_place_order(store, s, t, rep, envelope("ord-a", "sale.order.place"), "INV-7", "SKU-A", 1).ok).to_equal(true)
+        val second = sale_place_order(store, s, t, rep, envelope("ord-b", "sale.order.place"), "INV-7", "SKU-A", 1)
+        expect(second.reason).to_equal("invalid-record")
+
+        step("The receivable and the stock move are recorded once")
+        expect(journal_amount(store, "INV-7", "accounts_receivable", "debit")).to_equal(1999)  # oracle: one 1 x 1999 posting
+        expect(sale_available_stock(store, "tenant-a", "SKU-A")).to_equal(9)  # oracle: 10 received - 1 reserved
+        store_close(store)
