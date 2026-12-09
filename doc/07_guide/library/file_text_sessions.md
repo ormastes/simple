@@ -104,3 +104,30 @@ array storage despite 1 MiB foreign windows. Ordinary positional text callers
 apply their own 16 MiB cap. A [u8] type alone does not prove packed backing.
 See doc/08_tracking/bug/file_text_session_provider_and_performance_20261019.md
 for the unresolved provider, hot compiler read and long-line performance gates.
+
+## Descriptor byte-write contract
+
+The borrowed descriptor owner `std.nogc_sync_mut.sffi.descriptor_write`
+exports `io_file_write(fd, data: [u8]) -> i64` and
+`io_file_write_all(fd, data: [u8]) -> bool`. The first returns the
+provider's single-write byte count (a short positive count is possible),
+or a negative failure. The second reports whether all bytes were written;
+a false result does not promise rollback of an already-written prefix.
+Neither operation closes or adopts the caller's descriptor.
+
+The type `[u8]` by itself is not proof of a contiguous native byte span.
+A descriptor writer must preserve the byte sequence for both packed and
+generic backing. When the existing provider supports a packed span, the
+owner borrows its validated pointer only while the synchronous write is
+in flight. Generic backing is copied with checked allocation and checked
+byte pushes into a verified packed span. Invalid descriptors, invalid
+backing, allocation failure or transport failure must not be reported as
+a successful transfer. No raw address or representation assumption is
+part of the application-level text-session contract.
+
+The [descriptor correction and native receipt](../../08_tracking/bug/native_descriptor_packed_option_write_2026-12-09.md)
+exercised binary bytes including zero and 255 through both descriptor
+operations, packed text append and three-process PureDatabase-backed room
+recovery. The general compiler defect in packed storage returned through
+Option/Result remains separately unqualified; the owner-local correction
+does not establish all engines or all byte-buffer APIs.
