@@ -1,6 +1,6 @@
 # WP-17 quote -> invoice: steps with no owner (2026-12-09)
 
-Status: OPEN (order tax closed 2026-12-09; quote/multi-line/numbering/partial-payment open). Lane: WP-17 business slice ("End-to-end CRM -> quote ->
+Status: OPEN (order tax, multi-line invoice and invoice numbering closed 2026-12-09; quote/partial-payment open). Lane: WP-17 business slice ("End-to-end CRM -> quote ->
 invoice/order through qualified DB").
 
 ## What exists (probed green)
@@ -50,13 +50,34 @@ invoice/order through qualified DB").
    is stored on the order's `created` event (`sale_order_jurisdiction`) and a
    same-key replay posts nothing (`it "a replayed taxed order ..."`).
 
+4. Multi-line invoice + gap-free numbering (closed 2026-12-09). New owner
+   `enterprise_sale/sales_invoice.spl`: `sale_issue_invoice(..., jurisdiction,
+   lines: [SaleInvoiceLine])` taxes each line through `tax_effective_rate_bp` +
+   `tax_round_half_up` (per line, as `sale_place_order_taxed` and
+   `tax_breakdown` do), totals = sum of lines, posts Dr AR / Cr sales_revenue
+   net and Dr AR / Cr tax_payable tax via `gl_post_pair` under ref `INV-<n>`.
+   The number is `last + 1` of the tenant, read inside the UoW; the header row
+   (the number) is written last; every refusal (empty lines, qty/price <= 0,
+   unknown sku `not-found`, no rate `invalid-record`, period lock) happens
+   before the UoW, so it burns no number; a same-key replay returns the
+   recorded number. Authorization: `session_valid` + `role_allows(...,
+   "sale.order.place")` (no new action; a `sale.invoice.issue` grant would need
+   the foundation ADR). Specs: `enterprise_sales_invoice_spec.spl` 5/5 —
+   repro `it "a three-line invoice with mixed tax rates ..."` (tax 679, AR
+   10796; per-invoice grouping would give 678) and `it "invoice numbers run 1,
+   2, 3 per tenant independently"`; generalization: refused-invoice-no-gap,
+   replay, authz. Red before: module absent (`does not export
+   'sales_invoice'`). Sabotage: dropping the tenant filter in
+   `sale_invoice_last_number` turns the numbering example red (4/5), restored.
+   Known limit: single-writer store; concurrent writers on one tenant would
+   need a unique (tenant_id, invoice_no) constraint the non-ACID backends lack.
+
 ## Still open (no owner)
 
 | Gap | Where it would live | Probe | Unblock condition |
 |-----|--------------------|-------|-------------------|
 | no quote entity | none (grep `quote` in `src/lib/nogc_sync_mut/enterprise_*`: 0 owners) | not probeable: no API | a sales-document owner with quote lines + accept + edit-after-accept refusal |
-| no multi-line sales order/invoice | `sale_place_order` takes ONE sku | not probeable: no API | order/invoice owner accepting lines with discount + tax, totals equal to the accepted quote |
-| no gapless invoice numbering | ids are caller-supplied; uniqueness now enforced for orders only | not probeable: no allocator | per-tenant sequence allocator inside the posting UoW |
+| invoice lines carry no discount / not linked to a quote or order | `sales_invoice.spl` `SaleInvoiceLine` (no discount field, no source quote/order id); no stock reservation | not probeable: no quote | quote owner; invoice built from an accepted quote with `pricing_percent_discount` per line, totals equal to the quote |
 | no partial-payment command | `sale_pay_order` (goods_sale.spl:198) is all-or-nothing; the probe settles through `gl_post_pair` | green spec uses the GL seam | a guarded payment-allocation command |
 | channel orders are imported untaxed | `enterprise_channel/channel_hub.spl:345` calls `sale_place_order` (no jurisdiction) | not probed: channel orders carry no ship-to jurisdiction | channel import maps the external order's ship-to to a jurisdiction and calls `sale_place_order_taxed` |
 

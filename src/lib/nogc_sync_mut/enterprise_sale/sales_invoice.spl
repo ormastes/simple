@@ -1,0 +1,169 @@
+"""
+# Sales Invoice — multi-line invoice with gap-free per-tenant numbering (WP-17)
+
+The sales-document owner for the quote -> invoice step of the goods-sale
+vertical. An invoice carries N lines (sku, qty, unit price in minor units,
+tax category). Each line is taxed through the tax owner
+(`enterprise_tax.tax_effective_rate_bp` + `tax_round_half_up`), rounded
+round-half-up on the minor unit PER LINE — the same rule
+`goods_sale.sale_place_order_taxed` applies to its single line and
+`tax_breakdown` applies to a list — and the invoice total is the sum of the
+lines. Postings go through the single journal owner (`enterprise_gl.gl_post_pair`)
+exactly as the taxed order does:
+
+    Dr accounts_receivable net / Cr sales_revenue net
+    Dr accounts_receivable tax / Cr tax_payable   tax
+
+Numbering: every accepted invoice takes `last + 1` of its tenant, read INSIDE
+the invoice's unit of work, and the number exists only as the invoice header
+row, which is written last. A refused invoice (every refusal happens before the
+UoW opens) writes nothing, so it cannot burn a number; a replayed idempotency
+key returns the recorded number. The invoice reference in the journal is
+`INV-<n>` (journal rows are tenant-scoped).
+
+Known limit: the store is single-writer per process; numbering is gap-free and
+monotonic under that model. Two concurrent writers on one tenant would need a
+unique (tenant_id, invoice_no) constraint, which the insert-only store does not
+offer on its non-ACID backends (see enterprise_store/store.spl backend honesty).
+"""
+
+use std.nogc_sync_mut.enterprise_store.store.{
+    EnterpriseStore, store_migrate, store_rows, store_insert_row,
+    uow_begin, uow_commit, uow_rollback
+}
+use std.nogc_sync_mut.enterprise_store.records.{
+    idempotency_seen, idempotency_result, idempotency_record,
+    outbox_append, audit_append, journal_post_allowed
+}
+use std.nogc_sync_mut.ffi.system.{time_now}
+use std.nogc_sync_mut.enterprise_gl.gl.{gl_post_pair}
+use std.nogc_sync_mut.enterprise_tax.tax.{tax_round_half_up, tax_effective_rate_bp}
+use std.nogc_sync_mut.io.sqlite_sffi.{sqlite_row_get}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext,
+    CommandEnvelope, CommandResult,
+    accepted, denied, session_valid, role_allows
+}
+use std.nogc_sync_mut.enterprise_sale.goods_sale.{sale_product_price}
+
+# One invoice line: `qty` units of `sku` at `unit_cents` (minor units), taxed
+# under `tax_category` in the invoice's jurisdiction.
+struct SaleInvoiceLine:
+    sku: text
+    qty: i64
+    unit_cents: i64
+    tax_category: text
+
+fn sale_invoice_setup(store: EnterpriseStore) -> bool:
+    var ok = store_migrate(store, "sale_inv_001_invoices",
+        "CREATE TABLE IF NOT EXISTS sale_invoices (id INTEGER PRIMARY KEY, tenant_id TEXT, invoice_no TEXT, jurisdiction TEXT, net_cents TEXT, tax_cents TEXT)")
+    ok = ok and store_migrate(store, "sale_inv_002_invoice_lines",
+        "CREATE TABLE IF NOT EXISTS sale_invoice_lines (id INTEGER PRIMARY KEY, tenant_id TEXT, invoice_no TEXT, line_no TEXT, sku TEXT, qty TEXT, unit_cents TEXT, tax_category TEXT, rate_bp TEXT, net_cents TEXT, tax_cents TEXT)")
+    ok
+
+# sale_invoice_last_number is the tenant's highest allocated invoice number
+# (0 before the first invoice).
+fn sale_invoice_last_number(store: EnterpriseStore, tenant_id: text) -> i64:
+    var last: i64 = 0
+    val rows = store_rows(store, "sale_invoices", "id, tenant_id, invoice_no, jurisdiction, net_cents, tax_cents")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id:
+            val n = int(sqlite_row_get(row, "invoice_no"))
+            if n > last:
+                last = n
+    last
+
+# sale_invoice_totals returns (net, tax) of an invoice ((0, 0) if unknown).
+fn sale_invoice_totals(store: EnterpriseStore, tenant_id: text, invoice_no: i64) -> (i64, i64):
+    val rows = store_rows(store, "sale_invoices", "id, tenant_id, invoice_no, jurisdiction, net_cents, tax_cents")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "invoice_no") == "{invoice_no}":
+            return (int(sqlite_row_get(row, "net_cents")), int(sqlite_row_get(row, "tax_cents")))
+    (0, 0)
+
+fn sale_invoice_line_count(store: EnterpriseStore, tenant_id: text, invoice_no: i64) -> i64:
+    var n: i64 = 0
+    val rows = store_rows(store, "sale_invoice_lines", "id, tenant_id, invoice_no, line_no, sku, qty, unit_cents, tax_category, rate_bp, net_cents, tax_cents")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "invoice_no") == "{invoice_no}":
+            n = n + 1
+    n
+
+# invoice_line_rate_bp: 0 for an untaxed invoice (empty jurisdiction), -1 for
+# a (jurisdiction, category) with no configured rate — denied by the caller.
+fn invoice_line_rate_bp(store: EnterpriseStore, tenant_id: text, jurisdiction: text, category: text) -> i64:
+    if jurisdiction == "":
+        return 0
+    tax_effective_rate_bp(store, tenant_id, jurisdiction, category)
+
+# sale_issue_invoice runs the frozen guarded sequence
+# (session -> rbac -> validation -> idempotency -> effects in one UoW) and
+# returns the allocated invoice number as the result detail.
+fn sale_issue_invoice(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, jurisdiction: text, lines: [SaleInvoiceLine]) -> CommandResult:
+    # 1. session
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", "")
+    # 2. rbac — issuing the invoice for a sale is the sales grant.
+    if not role_allows(who.role, "sale.order.place"):
+        return denied("forbidden", "")
+    # 3. domain validation (state-independent: catalog and rates are insert-only)
+    if lines.len() == 0:
+        return denied("invalid-record", "")
+    var rates: [i64] = []
+    for l in lines:
+        if l.qty <= 0 or l.unit_cents <= 0:
+            return denied("invalid-record", l.sku)
+        if sale_product_price(store, tenant.tenant_id, l.sku) < 0:
+            return denied("not-found", l.sku)
+        val bp = invoice_line_rate_bp(store, tenant.tenant_id, jurisdiction, l.tax_category)
+        if bp < 0:
+            return denied("invalid-record", l.tax_category)
+        rates.push(bp)
+    # 4. idempotency — a replay returns the recorded number, no new effect.
+    if idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key):
+        return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
+    # 4b. period lock, before the UoW so a denial writes nothing.
+    val posted_at = time_now()
+    if not journal_post_allowed(store, tenant.tenant_id, posted_at):
+        return denied("invalid-transition", "")
+    # Per-line round-half-up on the minor unit (tax.spl tax_round_half_up).
+    var line_net: [i64] = []
+    var line_tax: [i64] = []
+    var net_total: i64 = 0
+    var tax_total: i64 = 0
+    var i = 0
+    while i < lines.len():
+        val net = lines[i].qty * lines[i].unit_cents
+        val tax = tax_round_half_up(net, rates[i])
+        line_net.push(net)
+        line_tax.push(tax)
+        net_total = net_total + net
+        tax_total = tax_total + tax
+        i = i + 1
+    # 5. effects — one unit of work; the number is read inside it.
+    uow_begin(store)
+    val invoice_no = sale_invoice_last_number(store, tenant.tenant_id) + 1
+    val ref = "INV-{invoice_no}"
+    if not gl_post_pair(store, tenant.tenant_id, ref, "accounts_receivable", "sales_revenue", net_total, posted_at) or
+            not gl_post_pair(store, tenant.tenant_id, ref, "accounts_receivable", "tax_payable", tax_total, posted_at):
+        uow_rollback(store)
+        return denied("invalid-transition", "")
+    var j = 0
+    while j < lines.len():
+        store_insert_row(store,
+            "INSERT INTO sale_invoice_lines (tenant_id, invoice_no, line_no, sku, qty, unit_cents, tax_category, rate_bp, net_cents, tax_cents) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [tenant.tenant_id, "{invoice_no}", "{j + 1}", lines[j].sku, "{lines[j].qty}", "{lines[j].unit_cents}", lines[j].tax_category, "{rates[j]}", "{line_net[j]}", "{line_tax[j]}"])
+        j = j + 1
+    # The header row IS the allocated number: written last in the UoW.
+    store_insert_row(store,
+        "INSERT INTO sale_invoices (tenant_id, invoice_no, jurisdiction, net_cents, tax_cents) VALUES (?, ?, ?, ?, ?)",
+        [tenant.tenant_id, "{invoice_no}", jurisdiction, "{net_total}", "{tax_total}"])
+    outbox_append(store, tenant.tenant_id, "sales.invoice.issued", ref)
+    audit_append(store, tenant.tenant_id, who.actor_id, "invoice.issue", ref)
+    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, "{invoice_no}")
+    uow_commit(store)
+    accepted("{invoice_no}")
+
+export SaleInvoiceLine
+export sale_invoice_setup, sale_issue_invoice
+export sale_invoice_last_number, sale_invoice_totals, sale_invoice_line_count

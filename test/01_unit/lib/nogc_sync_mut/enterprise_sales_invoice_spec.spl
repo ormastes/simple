@@ -1,0 +1,195 @@
+"""
+## Purpose and audience
+Purpose: pin the sales-invoice owner (`enterprise_sale/sales_invoice.spl`):
+an invoice carries N lines, each taxed through the tax owner
+(`enterprise_tax`) with round-half-up PER LINE on the minor unit — the same
+rule `sale_place_order_taxed` uses — and posts its totals to the single
+journal owner (`enterprise_gl.gl_post_pair`). Every accepted invoice takes the
+next gap-free number of its tenant inside the invoice's own unit of work.
+Audience: whoever changes invoice postings, the tax rounding rule, or invoice
+numbering.
+
+# Quote to invoice — multi-line invoices and numbering (WP-17)
+
+| Step | Oracle |
+|------|--------|
+| 3 lines: 3 x 1999 goods 8.25%, 2 x 1250 food 2%, 2 x 810 goods 8.25% | tax 495 + 50 + 134 = 679; AR 10796 = revenue 10117 + tax 679 |
+| invoices in tenant A, B, A, B, A | A gets 1, 2, 3 and B gets 1, 2 |
+| an invoice refused (unknown sku / no rate) between two accepted ones | the next accepted invoice gets the number right after the last accepted one |
+| replay with the same idempotency key | same number, posted once, counter does not advance |
+
+Per-line rounding is distinguishable from per-invoice rounding on this
+fixture: grouping the two goods lines (7617 x 0.0825 = 628.4025 -> 628) gives
+tax 678, per-line gives 679.
+
+## Operator workflow
+`SIMPLE_TIMEOUT_SECONDS=900 src/compiler_rust/target/bootstrap/simple run test/01_unit/lib/nogc_sync_mut/enterprise_sales_invoice_spec.spl`
+and read the `SPEC FILE VERDICT` line.
+"""
+# Lifecycle: doc/08_tracking/bug/wp17_quote_invoice_owner_gaps_2026-12-09.md
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_delete, dir_create_all}
+use std.nogc_sync_mut.enterprise_store.store.{EnterpriseStore, store_open, store_close}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope, Money
+}
+use std.nogc_sync_mut.enterprise_sale.goods_sale.{sale_setup, sale_add_product, sale_journal_balanced}
+use std.nogc_sync_mut.enterprise_sale.sales_invoice.{
+    SaleInvoiceLine, sale_invoice_setup, sale_issue_invoice, sale_invoice_totals,
+    sale_invoice_line_count, sale_invoice_last_number
+}
+use std.nogc_sync_mut.enterprise_tax.tax.{tax_setup, tax_rate_set}
+use std.nogc_sync_mut.enterprise_gl.gl.{gl_setup, gl_account_balance_of, gl_trial_balance_of}
+
+fn db_path(name: text) -> text:
+    "build/test-artifacts/wp17_sales_invoice_" + name + ".db"
+
+fn tenant(id: text) -> TenantContext:
+    TenantContext(tenant_id: id, name: "Tenant " + id)
+
+fn actor(id: text, role: text) -> ActorContext:
+    ActorContext(actor_id: id, role: role)
+
+fn session_for(who: ActorContext, t: TenantContext) -> SessionContext:
+    SessionContext(token: "tok-" + who.actor_id, actor_id: who.actor_id, tenant_id: t.tenant_id, active: true)
+
+fn envelope(key: text) -> CommandEnvelope:
+    CommandEnvelope(request_id: "req-" + key, idempotency_key: key, action: "sale.invoice.issue", payload: "")
+
+fn line(sku: text, qty: i64, unit_cents: i64, category: text) -> SaleInvoiceLine:
+    SaleInvoiceLine(sku: sku, qty: qty, unit_cents: unit_cents, tax_category: category)
+
+fn fresh_store(name: text) -> EnterpriseStore:
+    dir_create_all("build/test-artifacts")
+    if file_exists(db_path(name)):
+        file_delete(db_path(name))
+    val store = store_open(db_path(name))
+    sale_setup(store)
+    sale_invoice_setup(store)
+    gl_setup(store)
+    tax_setup(store)
+    store
+
+# Catalog SKU-A/B/C and US-TX rates (goods 825 bp, food 200 bp) for a tenant.
+fn seed_tenant(store: EnterpriseStore, t: TenantContext):
+    val admin = actor("admin-" + t.tenant_id, "admin")
+    val cfo = actor("cfo-" + t.tenant_id, "finance")
+    sale_add_product(store, session_for(admin, t), t, admin, "SKU-A", "Widget", Money(amount_cents: 1999, currency: "USD"))
+    sale_add_product(store, session_for(admin, t), t, admin, "SKU-B", "Snack", Money(amount_cents: 1250, currency: "USD"))
+    sale_add_product(store, session_for(admin, t), t, admin, "SKU-C", "Bolt", Money(amount_cents: 810, currency: "USD"))
+    tax_rate_set(store, session_for(cfo, t), t, cfo, envelope("tax-goods-" + t.tenant_id), "US-TX", "goods", 825)
+    tax_rate_set(store, session_for(cfo, t), t, cfo, envelope("tax-food-" + t.tenant_id), "US-TX", "food", 200)
+
+fn one_line() -> [SaleInvoiceLine]:
+    [line("SKU-A", 1, 1999, "goods")]
+
+# @manual_section: quote to invoice gaps
+describe "WP-17 quote to invoice — multi-line invoice and gap-free numbering":
+    it "a three-line invoice with mixed tax rates posts the sum of per-line rounded tax":
+        # @req REQ-WP17-012
+        val store = fresh_store("lines")
+        val t = tenant("tenant-a")
+        val rep = actor("rep-1", "sales")
+        seed_tenant(store, t)
+
+        step("Issue an invoice with three lines in two tax categories")
+        val lines = [line("SKU-A", 3, 1999, "goods"), line("SKU-B", 2, 1250, "food"), line("SKU-C", 2, 810, "goods")]
+        val r = sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("inv-1"), "US-TX", lines)
+        expect(r.ok).to_equal(true)
+        expect(r.detail).to_equal("1")  # oracle: first invoice of the tenant
+
+        step("The invoice totals and the journal match the hand-computed lines")
+        # @capture(statistics): invoice totals and GL balances
+        val totals = sale_invoice_totals(store, "tenant-a", 1)
+        expect(totals.0).to_equal(10117)  # oracle: 3x1999 + 2x1250 + 2x810 = 5997 + 2500 + 1620
+        expect(totals.1).to_equal(679)  # oracle: rhu(494.7525)=495 + rhu(50.00)=50 + rhu(133.65)=134; per-invoice grouping would give 628 + 50 = 678
+        expect(sale_invoice_line_count(store, "tenant-a", 1)).to_equal(3)  # oracle: three lines stored
+        expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(10796)  # oracle: 10117 + 679
+        expect(gl_account_balance_of(store, "tenant-a", "sales_revenue")).to_equal(-10117)  # oracle: revenue is net
+        expect(gl_account_balance_of(store, "tenant-a", "tax_payable")).to_equal(-679)  # oracle: tax is a liability
+        expect(sale_journal_balanced(store, "tenant-a")).to_equal(true)  # oracle: sum(debits) == sum(credits)
+        store_close(store)
+
+    it "invoice numbers run 1, 2, 3 per tenant independently":
+        # @req REQ-WP17-013
+        val store = fresh_store("numbering")
+        val a = tenant("tenant-a")
+        val b = tenant("tenant-b")
+        val rep_a = actor("rep-a", "sales")
+        val rep_b = actor("rep-b", "sales")
+        seed_tenant(store, a)
+        seed_tenant(store, b)
+
+        step("Interleave invoices of two tenants: A, B, A, B, A")
+        # @capture(statistics): allocated numbers in issue order
+        expect(sale_issue_invoice(store, session_for(rep_a, a), a, rep_a, envelope("a-1"), "US-TX", one_line()).detail).to_equal("1")  # oracle: A's first
+        expect(sale_issue_invoice(store, session_for(rep_b, b), b, rep_b, envelope("b-1"), "US-TX", one_line()).detail).to_equal("1")  # oracle: B's first, not 2
+        expect(sale_issue_invoice(store, session_for(rep_a, a), a, rep_a, envelope("a-2"), "US-TX", one_line()).detail).to_equal("2")  # oracle: A's second
+        expect(sale_issue_invoice(store, session_for(rep_b, b), b, rep_b, envelope("b-2"), "US-TX", one_line()).detail).to_equal("2")  # oracle: B's second
+        expect(sale_issue_invoice(store, session_for(rep_a, a), a, rep_a, envelope("a-3"), "US-TX", one_line()).detail).to_equal("3")  # oracle: A's third
+
+        step("Each tenant's last number is its own count")
+        expect(sale_invoice_last_number(store, "tenant-a")).to_equal(3)  # oracle: 3 accepted in A
+        expect(sale_invoice_last_number(store, "tenant-b")).to_equal(2)  # oracle: 2 accepted in B
+        store_close(store)
+
+    it "a refused invoice does not consume a number":
+        # @req REQ-WP17-014
+        val store = fresh_store("refused")
+        val t = tenant("tenant-a")
+        val rep = actor("rep-1", "sales")
+        seed_tenant(store, t)
+        expect(sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("inv-1"), "US-TX", one_line()).detail).to_equal("1")  # oracle: first
+
+        step("Refuse three invoices: unknown sku, no rate for the category, and an empty line list")
+        val bad_sku = sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("inv-x"), "US-TX", [line("SKU-A", 1, 1999, "goods"), line("SKU-Z", 1, 100, "goods")])
+        expect(bad_sku.ok).to_equal(false)
+        expect(bad_sku.reason).to_equal("not-found")  # oracle: SKU-Z is not in the catalog
+        val bad_rate = sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("inv-y"), "US-TX", [line("SKU-A", 1, 1999, "luxury")])
+        expect(bad_rate.reason).to_equal("invalid-record")  # oracle: no (US-TX, luxury) rate -> not booked untaxed
+        val empty = sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("inv-z"), "US-TX", [])
+        expect(empty.reason).to_equal("invalid-record")  # oracle: an invoice has at least one line
+
+        step("The next accepted invoice is number 2 and nothing of the refused ones was posted")
+        # @capture(statistics): next number and the trial balance
+        expect(sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("inv-2"), "US-TX", one_line()).detail).to_equal("2")  # oracle: 1 + 1, no gap
+        expect(gl_trial_balance_of(store, "tenant-a").debit_total).to_equal(2 * (1999 + 165))  # oracle: two invoices of 1999 + rhu(164.9175)=165
+        store_close(store)
+
+    it "a replayed invoice returns the same number and posts once":
+        # @req REQ-WP17-015
+        val store = fresh_store("replay")
+        val t = tenant("tenant-a")
+        val rep = actor("rep-1", "sales")
+        seed_tenant(store, t)
+        val lines = [line("SKU-A", 3, 1999, "goods"), line("SKU-B", 2, 1250, "food")]
+        expect(sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("inv-1"), "US-TX", lines).detail).to_equal("1")  # oracle: first
+
+        step("Replay the same command with the same idempotency key")
+        val again = sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("inv-1"), "US-TX", lines)
+        expect(again.ok).to_equal(true)
+        expect(again.reason).to_equal("duplicate-key")  # oracle: idempotency replay returns the recorded result
+        expect(again.detail).to_equal("1")  # oracle: same number
+
+        step("The counter did not advance and the invoice posted once")
+        # @capture(statistics): last number and AR after the replay
+        expect(sale_invoice_last_number(store, "tenant-a")).to_equal(1)  # oracle: one invoice
+        expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(5997 + 495 + 2500 + 50)  # oracle: one posting
+        expect(sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("inv-2"), "US-TX", one_line()).detail).to_equal("2")  # oracle: next new key gets 2
+        store_close(store)
+
+    it "an actor without the sales grant or a foreign session cannot issue an invoice":
+        # @req REQ-WP17-016
+        val store = fresh_store("authz")
+        val a = tenant("tenant-a")
+        val b = tenant("tenant-b")
+        val clerk = actor("hr-1", "hcm")
+        val rep = actor("rep-1", "sales")
+        seed_tenant(store, a)
+
+        step("An hcm actor and a tenant-B session over tenant A are refused")
+        expect(sale_issue_invoice(store, session_for(clerk, a), a, clerk, envelope("x-1"), "US-TX", one_line()).reason).to_equal("forbidden")  # oracle: role_allows(hcm, sale.order.place) is false
+        expect(sale_issue_invoice(store, session_for(rep, b), a, rep, envelope("x-2"), "US-TX", one_line()).reason).to_equal("invalid-session")  # oracle: session tenant != tenant
+        expect(sale_invoice_last_number(store, "tenant-a")).to_equal(0)  # oracle: nothing allocated
+        store_close(store)
