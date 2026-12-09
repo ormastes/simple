@@ -48,3 +48,12 @@ the target server binary on the host to prove parity; the seed cannot run them.
   - `sh scripts/check/check-c-runtime-compiles-push.shs`: 450 files compiled cleanly (only pre-existing Linux/x86 failures).
   - `cargo check -p simple-compiler`: exit 0.
   - Note: prebuilt `simple` interpreter lacks `rt_process_spawn_piped_split_v1` (`process_piped_stderr_bytes_spec.spl` is native-only and needs Wave 5 Stage3 rebuild to bind the new C runtime symbol in `simple_runtime`).
+
+## 2026-12-09 Apple M4 Native Verification & Fix (`TODO 975`)
+
+- **Fix (`src/runtime/runtime_native.c:26745`):** `rt_array_extend_i64` previously returned `0` whenever `d_bytes != s_bytes`, dropping every `out.extend(s.stdout_chunk)` / `err.extend(s.stderr_chunk)` call in `process_piped_exchange_bytes_v1` when the accumulator `[u8]` was generic (`[]`) and `rt_process_read_{stdout,stderr}_bytes_v1` returned `RT_CORE_ARRAY_FLAG_BYTES` from `rt_byte_array_new_len`. Updated `rt_array_extend_i64` to convert `[u8]` (`RT_CORE_ARRAY_FLAG_BYTES`) <-> generic tagged arrays element-wise via `spl_core_slot_value` / `spl_core_store_element`, while preserving fail-closed refusal (`0`) for `[u8]` <-> `[u64]`/`[f64]`/`tuple`.
+- **Checks on Apple M4:**
+  - `src/runtime/test/rt_array_extend_packed_selfcheck.c` (compiled with `runtime_native.c` + `-Wl,-dead_strip`): `PASS rt_array_extend_packed checks=38 u64_u64=1 self=1 u64_generic=1 generic_u64=1 bytes=1`.
+  - `src/runtime/test/process_piped_split_stdin_close_selfcheck.c`: `PASS`.
+  - Native `tmp/process_piped_stderr_bytes_spec` (`99972219804fd1329e32368820e02cb1a06813401960663fa2fbb8bf33f3a6b8`, `0.71s`, `79773696` B maxrss): **6/6 PASS** (`piped bytes throughput: 29724 KiB/s (137800 us)`).
+- **Recommended DB Status:** Darwin native verification for `TODO 975` complete (`reproducer=test/01_unit/lib/nogc_sync_mut/io/process_piped_stderr_bytes_spec.spl`, plus `src/runtime/test/process_piped_split_stdin_close_selfcheck.c`; check `piped_process_owned_v2_spec.spl` / Stage3 interpreter refresh if closing cross-platform).
