@@ -1,6 +1,6 @@
 # A1 current overlay for the November initiative ledger
 
-The [companion SDN](completion_initiative_disposition_2026-12-09.sdn) retains every one of the 111 initiatives from the pinned November audit at `5942f0b5de97677e47caa25d7e311b9b42ab5ff6`, overlaid with observations through release pin `88aadd7e6a3c29e89eed4d84229d40bb198eb5f1`. SHA-256 of the SDN: `bb5271da568a7762a01851f511e1a2c02b2194a5ac19026ff88d67037cfb273d`.
+The [companion SDN](completion_initiative_disposition_2026-12-09.sdn) retains every one of the 111 initiatives from the pinned November audit at `5942f0b5de97677e47caa25d7e311b9b42ab5ff6`, overlaid with observations through release pin `88aadd7e6a3c29e89eed4d84229d40bb198eb5f1`. SHA-256 of the SDN: `3a7d0025d3df078aeabdb2266a0382399f15d044764c5defd148533dc6f194ef`.
 
 The historical audit statuses are kept verbatim: two missing, 82 partial, two research-only, 12 implemented, 13 active December. None is automatically an accepted December release verdict. The current overlay has eleven specific reviewed evidence dispositions (nine partial, two unverified); the other 100 remain unverified. Total current dispositions: nine partial, 102 unverified, zero whole initiatives newly marked delivered. The original inventory and its baseline dispositions remain immutable.
 
@@ -14,6 +14,6 @@ The original nine evidence dispositions explicitly retain missing installed MIR/
 
 - B6-07 moves to partial: historical CU-015 maps to the [production lexical closure gate](../../../08_tracking/evidence/completion_a5_closure_path_native_2026-12-09.md), source `4a4437dc1aef`, 21 native checks. This does not establish exact snapshot evidence or installed CLI/MCP parity.
 - B8-08 moves to partial: historical CU-012 maps to the [native Caret evidence surface](../../../05_design/app/tools/llm_caret_a2ui_trace_surface_v1.md), source `1ce0b7bf6ac`, with distinct synthetic matrix/qualification results and [actual Firefox captures](../../../08_tracking/evidence/a8_trace_surface_native_capture_2026-12-09/receipt.sdn). Live graph and complete installed suite qualification remain open.
-- B12-05 stays partial: [frozen activation](completion_c1_signed_local_lock_activation_2026-12-09.sdn) verified four signed packages and 12 installed files (2,966 bytes), refusing stale signed generation; this is a scoped native diagnostic, not a qualified installed CLI.
+- B12-05 stays partial: [frozen activation](completion_c1_signed_local_lock_activation_2026-12-09.sdn) verified four locked packages authenticated by signed registry metadata and 12 installed files (2,966 bytes), refusing stale signed generation; this is a scoped native diagnostic, not a qualified installed CLI.
 
 The historical plan blobs, exact source pins and next gates are retained in the companion SDN. No whole initiative is promoted to delivered. A9 offline validation and A11 isolated component restores do not justify additional changes of status.
