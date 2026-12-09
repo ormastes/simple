@@ -35,6 +35,11 @@ fn _fixture_row(realm: text) -> DevHubWikiGitRegistrationV1:
         wiki_owner_id: "wiki-" + realm, wiki_root: fixture_dir + "/" + realm,
         bare_repository: fixture_dir + "/" + realm + ".git", target_ref: "refs/heads/wiki")
 
+fn _row_with(base: DevHubWikiGitRegistrationV1, repository_id: text, bare_repository: text, target_ref: text) -> DevHubWikiGitRegistrationV1:
+    DevHubWikiGitRegistrationV1(realm: base.realm, project_id: base.project_id, repository_id: repository_id,
+        wiki_owner_id: base.wiki_owner_id, wiki_root: base.wiki_root, bare_repository: bare_repository,
+        target_ref: target_ref)
+
 fn _fixture_project(realm: text) -> SdnValue:
     SdnValue.Dict({"realm": SdnValue.String(realm), "selector": SdnValue.String("docs"), "projectId": SdnValue.String("docs"),
         "repositoryId": SdnValue.String("repo-" + realm), "wikiOwnerId": SdnValue.String("wiki-" + realm),
@@ -102,25 +107,20 @@ fn main() -> i64:
     if registry.observe(north, caller, "docs", permit, 200).unwrap_err() != "wiki_generation_unavailable": return 9
     mount_owner_override = ""
     for name in ["refs/heads/alias", "refs/heads/sub", "refs/heads/missing"]:
-        var changed = left
-        changed.target_ref = name
+        val changed = _row_with(left, left.repository_id, left.bare_repository, name)
         val alternate = devhub_wiki_git_registry_v1(projects, [changed], _fixture_lookup).unwrap()
         if alternate.observe(north, caller, "docs", permit, 200).unwrap_err() != "wiki_generation_git_unavailable": return 10
-    var invalid = left
-    invalid.target_ref = "HEAD"
-    if devhub_wiki_git_registry_v1(projects, [invalid], _fixture_lookup).unwrap_err() != "wiki_generation_registry_ref": return 11
-    invalid.target_ref = "refs/heads/wiki*"
-    if devhub_wiki_git_registry_v1(projects, [invalid], _fixture_lookup).unwrap_err() != "wiki_generation_registry_ref": return 12
-    invalid = right
-    invalid.bare_repository = left.bare_repository
-    if devhub_wiki_git_registry_v1(projects, [left, invalid], _fixture_lookup).unwrap_err() != "wiki_generation_registry_duplicate": return 13
+    val invalid_head = _row_with(left, left.repository_id, left.bare_repository, "HEAD")
+    if devhub_wiki_git_registry_v1(projects, [invalid_head], _fixture_lookup).unwrap_err() != "wiki_generation_registry_ref": return 11
+    val invalid_glob = _row_with(left, left.repository_id, left.bare_repository, "refs/heads/wiki*")
+    if devhub_wiki_git_registry_v1(projects, [invalid_glob], _fixture_lookup).unwrap_err() != "wiki_generation_registry_ref": return 12
+    val dup_repo = _row_with(right, right.repository_id, left.bare_repository, right.target_ref)
+    if devhub_wiki_git_registry_v1(projects, [left, dup_repo], _fixture_lookup).unwrap_err() != "wiki_generation_registry_duplicate": return 13
     if devhub_wiki_git_registry_v1(projects, [left, left], _fixture_lookup).unwrap_err() != "wiki_generation_registry_duplicate": return 14
-    invalid = left
-    invalid.bare_repository = fixture_dir
-    if devhub_wiki_git_registry_v1(projects, [invalid], _fixture_lookup).unwrap_err() != "wiki_generation_registry_repository": return 15
-    invalid = left
-    invalid.repository_id = right.repository_id
-    val wrong_domain = devhub_wiki_git_registry_v1(projects, [invalid], _fixture_lookup).unwrap()
+    val non_repo_dir = _row_with(left, left.repository_id, fixture_dir, left.target_ref)
+    if devhub_wiki_git_registry_v1(projects, [non_repo_dir], _fixture_lookup).unwrap_err() != "wiki_generation_registry_repository": return 15
+    val wrong_id = _row_with(left, right.repository_id, left.bare_repository, left.target_ref)
+    val wrong_domain = devhub_wiki_git_registry_v1(projects, [wrong_id], _fixture_lookup).unwrap()
     if wrong_domain.observe(north, caller, "docs", permit, 200).unwrap_err() != "wiki_generation_unavailable": return 16
     north_revision = "opaque-mount-revision"
     if registry.observe(north, caller, "docs", permit, 200).unwrap_err() != "wiki_generation_revision_conflict": return 19
@@ -135,8 +135,7 @@ fn main() -> i64:
     val (_, _, copied) = run_isolated_build_git_v1(["-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never",
         "-c", "protocol.file.allow=always", "clone", "--bare", "--no-hardlinks", "--", left.bare_repository, copy_path], 5000, 8192)
     if copied != 0: return 21
-    var copy = left
-    copy.bare_repository = copy_path
+    val copy = _row_with(left, left.repository_id, copy_path, left.target_ref)
     val direct = devhub_wiki_git_registry_v1(projects, [copy], _fixture_lookup).unwrap()
     north_revision = if phase == "initial": first else: second
     val direct_observation = direct.observe(north, caller, "docs", permit, 200)
