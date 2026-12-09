@@ -1,0 +1,148 @@
+#!/bin/sh
+# Fail-closed maturity-claim gate (WP-27 release hardening).
+#
+# Every product family x platform must carry an explicit D0..D6 qualification
+# claim (plan grade model: D0 requirement .. D6 competitive parity) or the
+# literal `unknown`. Claims live in config/release/maturity_claims.sdn; the
+# platform set is read from config/ci_platform_tiers.sdn so a newly added CI
+# platform makes every product row-incomplete until someone states its grade.
+#
+# FAIL when:
+#   - a product omits a platform (unknowns are listed, never dropped)
+#   - a row names a platform not in the platform file, or a level outside
+#     D0..D6|unknown, or duplicates (product, platform, backend)
+#   - a claim >= D3 has no receipt, or its receipt path does not exist
+#   - a D6 claim has no competitive receipt, or that path does not exist
+#   - any receipt / competitive receipt that is given does not exist
+# ERROR when the claims or platform file is missing/empty (nothing checked).
+#
+# Usage: sh scripts/check/check-maturity-claims.shs [--root DIR] [--claims FILE]
+#                                                   [--platforms FILE]
+#        sh scripts/check/check-maturity-claims.shs --selftest
+# Receipt paths are repo-relative (resolved against --root).
+# Verdict (last stdout line): PASS exit 0 / FAIL exit 1 / ERROR exit 2.
+# --selftest runs before every scan and is fatal.
+# Policy: doc/07_guide/release/maturity_support_policy.md
+
+root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+claims=""
+platforms=""
+mode=scan
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root) root="$2"; shift 2 ;;
+        --claims) claims="$2"; shift 2 ;;
+        --platforms) platforms="$2"; shift 2 ;;
+        --selftest) mode=selftest; shift ;;
+        *) echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+# scan <root> <claims-file> <platforms-file> -> verdict line, returns 0/1/2
+scan() {
+    s_root="$1"; s_claims="$2"; s_plat="$3"
+    if [ ! -s "$s_claims" ]; then
+        echo "ERROR — nothing was checked (claims file missing or empty: $s_claims)"; return 2
+    fi
+    if [ ! -s "$s_plat" ]; then
+        echo "ERROR — nothing was checked (platform file missing or empty: $s_plat)"; return 2
+    fi
+    s_out=$(mktemp)
+    awk -v root="$s_root" '
+        function trim(s) { gsub(/^[ \t"]+|[ \t"]+$/, "", s); return s }
+        function exists(p,   cmd, r) {
+            cmd = "test -e \"" root "/" p "\""; r = system(cmd); return r == 0
+        }
+        FNR == 1 { fileno++ }
+        fileno == 1 {
+            if ($0 ~ /^[ \t]*-[ \t]*platform:[ \t]*/) {
+                p = $0; sub(/^[ \t]*-[ \t]*platform:[ \t]*/, "", p); p = trim(p)
+                if (p != "" && !(p in plat)) { plat[p] = 1; nplat++ }
+            }
+            next
+        }
+        /^maturity_claims[ \t]*\|/ { intable = 1; next }
+        intable && /^[^ \t#]/ { intable = 0 }
+        !intable || /^[ \t]*(#|$)/ { next }
+        {
+            n = split($0, f, ",")
+            if (n < 6) { bad = bad " malformed-row:" FNR; next }
+            prod = trim(f[1]); pf = trim(f[2]); be = trim(f[3]); lv = trim(f[4])
+            rc = trim(f[5]); cr = trim(f[6])
+            rows++; prods[prod] = 1
+            key = prod "|" pf "|" be
+            if (key in seen) bad = bad " duplicate:" key
+            seen[key] = 1; have[prod "|" pf] = 1
+            if (!(pf in plat)) bad = bad " unknown-platform:" prod "/" pf
+            if (lv == "unknown") { unk++ }
+            else if (lv !~ /^D[0-6]$/) { bad = bad " bad-level:" prod "/" pf "=" lv; next }
+            if (rc != "-" && !exists(rc)) bad = bad " missing-receipt:" prod "/" pf "=" rc
+            if (cr != "-" && !exists(cr)) bad = bad " missing-competitive-receipt:" prod "/" pf "=" cr
+            d = substr(lv, 2) + 0
+            if (lv != "unknown" && d >= 3 && rc == "-") bad = bad " no-receipt-for-" lv ":" prod "/" pf
+            if (lv == "D6" && cr == "-") bad = bad " D6-without-competitive-receipt:" prod "/" pf
+        }
+        END {
+            np = 0
+            for (pr in prods) {
+                np++
+                for (p in plat) if (!((pr "|" p) in have)) bad = bad " omitted-platform:" pr "/" p
+            }
+            if (rows == 0 || nplat == 0) {
+                print "ERROR — nothing was checked (" rows + 0 " claim row(s), " nplat + 0 " platform(s))"; exit 2
+            }
+            if (bad != "") {
+                print "FAIL — " rows " claim(s) checked across " np " product(s) x " nplat " platform(s):" bad; exit 1
+            }
+            print "PASS — " rows " claim(s) checked across " np " product(s) x " nplat " platform(s), " unk + 0 " unknown, 0 unbacked"
+            exit 0
+        }
+    ' "$s_plat" "$s_claims" > "$s_out"
+    s_rc=$?
+    cat "$s_out"; rm -f "$s_out"
+    return $s_rc
+}
+
+selftest() {
+    t=$(mktemp -d)
+    ok=1
+    mkdir -p "$t/r/ev"
+    : > "$t/r/ev/run.txt"
+    : > "$t/r/ev/bench.txt"
+    printf 'stable_platforms:\n  - platform: pa\n    tier: stable\n  - platform: pb\n' > "$t/plat.sdn"
+    hdr='maturity_claims |product, platform, backend, level, receipt, competitive_receipt, note|'
+    printf '%s\n    x, pa, native, D6, ev/run.txt, ev/bench.txt, "ok"\n    x, pb, -, unknown, -, -, "not run"\n' "$hdr" > "$t/good.sdn"
+    printf '%s\n    x, pa, native, D3, -, -, "no receipt"\n    x, pb, -, unknown, -, -, ""\n' "$hdr" > "$t/d3.sdn"
+    printf '%s\n    x, pa, native, D6, ev/run.txt, -, ""\n    x, pb, -, unknown, -, -, ""\n' "$hdr" > "$t/d6.sdn"
+    printf '%s\n    x, pa, native, D2, ev/run.txt, -, ""\n' "$hdr" > "$t/omit.sdn"
+    printf '%s\n    x, pa, native, D4, ev/gone.txt, -, ""\n    x, pb, -, unknown, -, -, ""\n' "$hdr" > "$t/dangling.sdn"
+    printf '%s\n    x, pa, native, D9, -, -, ""\n    x, pb, -, unknown, -, -, ""\n' "$hdr" > "$t/level.sdn"
+    printf '%s\n    x, pa, -, D1, -, -, ""\n    x, pa, -, D1, -, -, ""\n    x, pb, -, unknown, -, -, ""\n' "$hdr" > "$t/dup.sdn"
+    printf '%s\n    x, pa, -, D1, -, -, ""\n    x, pb, -, unknown, -, -, ""\n    x, pz, -, D1, -, -, ""\n' "$hdr" > "$t/plat.bad.sdn"
+    printf '%s\n' "$hdr" > "$t/empty.sdn"
+    scan "$t/r" "$t/good.sdn" "$t/plat.sdn" >/dev/null; [ $? -eq 0 ] || { echo "selftest: backed claims must PASS"; ok=0; }
+    scan "$t/r" "$t/d3.sdn" "$t/plat.sdn" >/dev/null; [ $? -eq 1 ] || { echo "selftest: D3 without receipt must FAIL"; ok=0; }
+    scan "$t/r" "$t/d6.sdn" "$t/plat.sdn" >/dev/null; [ $? -eq 1 ] || { echo "selftest: D6 without competitive receipt must FAIL"; ok=0; }
+    scan "$t/r" "$t/omit.sdn" "$t/plat.sdn" >/dev/null; [ $? -eq 1 ] || { echo "selftest: omitted platform must FAIL"; ok=0; }
+    scan "$t/r" "$t/dangling.sdn" "$t/plat.sdn" >/dev/null; [ $? -eq 1 ] || { echo "selftest: dangling receipt path must FAIL"; ok=0; }
+    scan "$t/r" "$t/level.sdn" "$t/plat.sdn" >/dev/null; [ $? -eq 1 ] || { echo "selftest: level outside D0..D6|unknown must FAIL"; ok=0; }
+    scan "$t/r" "$t/dup.sdn" "$t/plat.sdn" >/dev/null; [ $? -eq 1 ] || { echo "selftest: duplicate claim must FAIL"; ok=0; }
+    scan "$t/r" "$t/plat.bad.sdn" "$t/plat.sdn" >/dev/null; [ $? -eq 1 ] || { echo "selftest: unlisted platform must FAIL"; ok=0; }
+    scan "$t/r" "$t/empty.sdn" "$t/plat.sdn" >/dev/null; [ $? -eq 2 ] || { echo "selftest: header-only claims must ERROR"; ok=0; }
+    scan "$t/r" "$t/none.sdn" "$t/plat.sdn" >/dev/null; [ $? -eq 2 ] || { echo "selftest: missing claims file must ERROR"; ok=0; }
+    rm -rf "$t"
+    [ "$ok" -eq 1 ]
+}
+
+if ! selftest; then
+    echo "ERROR — nothing was checked (selftest failed)"
+    exit 2
+fi
+if [ "$mode" = selftest ]; then
+    echo "PASS — selftest 10 fixture(s)"
+    exit 0
+fi
+[ -n "$claims" ] || claims="$root/config/release/maturity_claims.sdn"
+[ -n "$platforms" ] || platforms="$root/config/ci_platform_tiers.sdn"
+scan "$root" "$claims" "$platforms"
+exit $?
