@@ -1,9 +1,11 @@
-# IPC lane capability for the debug broker (R27b). File IPC is always available; the unix-socket
-# lane is used only when this host's native local-unix owner is live AND the owner advertised it.
-# Row R27b is PARTIAL: the owner advertises its probed lane at start (owner_loop.spl); the
-# socket transport itself is not implemented, so clients stay on file IPC and ipc_lane_choose /
-# ipc_lane_owner_advertises_socket are consumed only by socket_lane_spec until it lands.
-use std.io_runtime.{file_exists, read_file_text, file_write}
+# IPC lane capability for the debug broker (R27b). File IPC is always available and is the
+# transport in use: the probe below tests the host's local-unix owner and the Windows
+# named-pipe capability, and every caller falls back to file IPC with a stated reason.
+# A broker socket / named-pipe transport is not implemented (todo 1132): std has no Windows
+# named-pipe listen/connect API, and the unix lane needs an owner listen+accept loop with
+# request framing over local_ipc_v1. Until it lands the owner advertises the EFFECTIVE lane
+# (ipc_lane_effective_probe), so no client is ever pointed at a socket nobody listens on.
+use std.io_runtime.{file_exists, read_file_text, file_write, host_os}
 use std.nogc_sync_mut.io.local_ipc_v1.{local_unix_peer_identity_class_v1, local_unix_connect_v1, LocalUnixPeerIdentityClassV1}
 
 pub enum IpcLaneV1:
@@ -56,3 +58,32 @@ pub fn ipc_lane_owner_advertises_socket(daemon_dir: text) -> bool:
     if not file_exists(p):
         return false
     read_file_text(p).trim() == "socket"
+
+val NO_TRANSPORT: text = "broker socket/named-pipe transport not implemented (todo 1132); using file IPC"
+
+# Windows named-pipe capability: std exposes no named-pipe listen/connect API, so it is
+# reported missing on every host (todo 1132 names the API).
+pub fn ipc_lane_named_pipe_probe() -> IpcLaneProbeV1:
+    if host_os() == "windows":
+        return IpcLaneProbeV1(lane: IpcLaneV1.File, reason: "no named pipe API in std (todo 1132); using file IPC")
+    IpcLaneProbeV1(lane: IpcLaneV1.File, reason: "named pipe lane is Windows-only; using file IPC")
+
+# The lane this process can actually serve/use: the host probe, downgraded to file IPC while
+# no socket transport exists.
+pub fn ipc_lane_effective_probe() -> IpcLaneProbeV1:
+    val p = if host_os() == "windows": ipc_lane_named_pipe_probe() else: ipc_lane_probe()
+    match p.lane:
+        case IpcLaneV1.Socket: IpcLaneProbeV1(lane: IpcLaneV1.File, reason: "{p.reason}; {NO_TRANSPORT}")
+        case IpcLaneV1.File: p
+
+# Client side: the transport to use for a daemon dir. Socket only if both sides could AND a
+# transport exists; today that last condition is false, so this is file IPC with the reason.
+@allow(primitive_api)  # daemon dir path is host text by nature
+pub fn ipc_lane_transport_for(daemon_dir: text) -> IpcLaneProbeV1:
+    # Cheap path first: no advertisement means file IPC without probing the host.
+    if not ipc_lane_owner_advertises_socket(daemon_dir):
+        return IpcLaneProbeV1(lane: IpcLaneV1.File, reason: "owner did not advertise a socket lane; using file IPC")
+    val local = ipc_lane_probe()
+    match ipc_lane_choose(local, true):
+        case IpcLaneV1.Socket: IpcLaneProbeV1(lane: IpcLaneV1.File, reason: NO_TRANSPORT)
+        case IpcLaneV1.File: IpcLaneProbeV1(lane: IpcLaneV1.File, reason: "{local.reason}; {NO_TRANSPORT}")
