@@ -1,0 +1,86 @@
+# Verify SSOD's bounded access-token profile against its live authority store.
+# The caller owns the configured audience, issuer, keyset and clock.
+use std.common.json.parser.JsonParseLimits
+use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_value_field, json_value_text_or}
+use std.common.jwt.encode.{base64url_decode_to_bytes, base64url_encode_bytes}
+use std.common.jwt.eddsa.verify_jwt_eddsa_with_jwks_v1
+use std.common.encoding.external_text.bytes_to_text_checked
+use std.common.contracts.security.authority_v1.AuthenticatedSessionV1
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+use std.nogc_sync_mut.io.crypto_sffi.secure_entropy_hex_valid
+
+fn _access_text(obj: JsonValue, key: text) -> text:
+    json_value_text_or(json_value_field(obj, key), "")
+
+fn _access_integer(obj: JsonValue, key: text) -> i64:
+    match json_value_field(obj, key):
+        case Int(value): value
+        case _: -1
+
+fn _access_payload_limit() -> i64:
+    12288
+
+@allow(primitive_api)  # Predicate over the exact serialized JSON text passed to the signer.
+pub fn ssod_access_payload_fits_v1(payload: text) -> bool:
+    payload.byte_len() <= _access_payload_limit()
+
+@allow(primitive_api)  # Predicate over the compact JWT text exchanged by both owners.
+pub fn ssod_access_wire_fits_v1(token: text) -> bool:
+    if token.byte_len() > 16384: return false
+    val parts = token.split(".")
+    parts.len() == 3 and parts[0].byte_len() <= 512 and parts[2].byte_len() == 86
+
+fn _access_json(bytes: [u8]) -> Result<JsonValue, text>:
+    val decoded = bytes_to_text_checked(bytes)
+    if decoded.is_err(): return Err("SSOD_ACCESS_ENCODING")
+    json_parse_value_strict_bounded(decoded.unwrap(), JsonParseLimits(max_source_bytes: _access_payload_limit(), max_tokens: 96, max_depth: 3))
+
+@allow(primitive_api)  # SSOD OAuth clock is Unix seconds; the store clock is milliseconds.
+pub fn ssod_live_session_v1(store: AuthorityStoreV1, realm: text, principal: text,
+        session_id: text, now_sec: i64) -> Result<AuthenticatedSessionV1, text>:
+    if now_sec < 0 or now_sec > 9223372036854775 or realm == "" or store.realm != realm or
+            principal == "" or session_id == "" or not store.principals.contains_key(principal) or
+            not store.sessions.contains_key(session_id):
+        return Err("SSOD_ACCESS_SESSION")
+    val id_parts = session_id.split("-")
+    if id_parts.len() != 3 or id_parts[0] != "sess" or not secure_entropy_hex_valid(id_parts[2]):
+        return Err("SSOD_ACCESS_SESSION")
+    val current: AuthenticatedSessionV1 = store.sessions[session_id]
+    if store.principals[principal].value != principal or current.session_id.value != session_id or
+            current.principal.value != principal or current.realm.value != realm or
+            current.device_id.value == "" or current.assurance == "" or current.session_generation <= 0 or
+            current.policy_revision != store.policy_revision or store.policy_revision <= 0 or
+            not current.is_active_at(now_sec * 1000, current.session_generation, store.policy_revision):
+        return Err("SSOD_ACCESS_SESSION")
+    Ok(current)
+
+@allow(primitive_api)  # Existing SSOD Unix-second issuer clock.
+pub fn ssod_verify_access_session_v1(store: AuthorityStoreV1, issuer: text, realm: text,
+        audience: text, jwks: text, key_id: text, token: text, now_sec: i64) -> Result<AuthenticatedSessionV1, text>:
+    if not ssod_access_wire_fits_v1(token) or audience == "" or issuer == "" or key_id == "":
+        return Err("SSOD_ACCESS_SCOPE")
+    val parts = token.split(".")
+    for part in parts:
+        if part == "" or base64url_encode_bytes(base64url_decode_to_bytes(part)) != part:
+            return Err("SSOD_ACCESS_ENCODING")
+    val header = _access_json(base64url_decode_to_bytes(parts[0]))?
+    match header:
+        case Object(keys, values):
+            if keys.len() != 3: return Err("SSOD_ACCESS_HEADER")
+        case _: return Err("SSOD_ACCESS_HEADER")
+    if _access_text(header, "alg") != "EdDSA" or _access_text(header, "kid") != key_id or _access_text(header, "typ") != "JWT":
+        return Err("SSOD_ACCESS_HEADER")
+    if verify_jwt_eddsa_with_jwks_v1(token, jwks).is_err(): return Err("SSOD_ACCESS_SIGNATURE")
+    val body = _access_json(base64url_decode_to_bytes(parts[1]))?
+    if _access_text(body, "token_use") != "access" or _access_text(body, "iss") != issuer or
+            _access_text(body, "aud") != audience or _access_text(body, "realm") != realm:
+        return Err("SSOD_ACCESS_SCOPE")
+    val issued = _access_integer(body, "iat")
+    val expires = _access_integer(body, "exp")
+    if issued < 0 or issued > now_sec or expires <= now_sec or expires - issued > 900:
+        return Err("SSOD_ACCESS_TIME")
+    val current = ssod_live_session_v1(store, realm, _access_text(body, "sub"), _access_text(body, "sid"), now_sec)?
+    if _access_integer(body, "session_generation") != current.session_generation or
+            _access_integer(body, "policy_revision") != current.policy_revision:
+        return Err("SSOD_ACCESS_REVISION")
+    Ok(current)
