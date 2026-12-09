@@ -516,6 +516,9 @@ pub fn handle_array_methods(
             let idx_val = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
             match idx_val {
                 Value::Int(idx) if idx >= 0 && (idx as usize) < arr.len() => arr[idx as usize].clone(),
+                Value::UInt { value, .. } if usize::try_from(value).is_ok_and(|u| u < arr.len()) => {
+                    arr[value as usize].clone()
+                }
                 _ => Value::Nil,
             }
         }
@@ -2279,5 +2282,43 @@ mod keys_materialization_tests {
                 "hoisted .keys() must stay at 1 materialization for a {size}-entry dict"
             );
         }
+    }
+
+    #[test]
+    fn array_get_accepts_unsigned_integer_indices() {
+        let arr = vec![Value::text("a"), Value::text("b"), Value::text("c")];
+        let mut env = Env::new();
+        for width in [8u8, 16, 32, 64] {
+            env.insert("idx".to_string(), Value::UInt { value: 2, width });
+            let arg = Argument::new(None, Expr::Identifier("idx".to_string()));
+            let res = handle_array_methods(
+                &arr,
+                "get",
+                &[arg],
+                &mut env,
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+            )
+            .expect("get succeeds")
+            .expect("get returns value");
+            assert_eq!(res, Value::text("c"));
+        }
+        env.insert("oob".to_string(), Value::UInt { value: 99, width: 8 });
+        let oob_arg = Argument::new(None, Expr::Identifier("oob".to_string()));
+        let oob_res = handle_array_methods(
+            &arr,
+            "at",
+            &[oob_arg],
+            &mut env,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .expect("at succeeds")
+        .expect("at returns Nil on OOB");
+        assert_eq!(oob_res, Value::Nil);
     }
 }

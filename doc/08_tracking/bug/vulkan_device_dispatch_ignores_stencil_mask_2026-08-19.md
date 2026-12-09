@@ -1,8 +1,7 @@
 # Vulkan device-dispatch primitives ignore the active stencil mask
 
 - **ID:** `vulkan_device_dispatch_ignores_stencil_mask_2026-08-19`
-- **Status:** PARTIALLY FIXED (2026-08-19) — `draw_rect_filled` routed through the
-  masked host image path when a mask is active; the rest of the class is open.
+- **Status:** FIXED (2026-12-09 on Linux aarch64 NVIDIA GB10 — all 5 masked primitives route through `backend_emu`; verified `backend_vulkan_mask_plane_spec.spl` 26/26 PASS and `native_shader_backend_readback_matrix_spec.spl` PASS)
 - **Found:** 2026-08-19, via
   `test/02_integration/rendering/native_shader_backend_readback_matrix_spec.spl`
   (vulkan-vs-software masked-scene parity: 7 divergent pixels — Vulkan painted
