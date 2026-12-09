@@ -1814,10 +1814,24 @@ impl MirLowering:
                             MirType.i64()
 
                         var init_local: LocalId = LocalId(id: 0)
+                        val is_push_copy_let = self.push_copy_let_syms.contains(symbol_value_id)
+                        val push_chain_depth = if is_push_copy_let: self.rsf_pushed_chain_depth_v1(let_init) else: 0
+                        val saved_chain_depth = self.push_chain_copy_depth
+                        val saved_chain_copied = self.push_chain_copied
+                        if push_chain_depth >= 2:
+                            self.push_chain_copy_depth = push_chain_depth
+                            self.push_chain_copied = false
+                        else:
+                            self.push_chain_copy_depth = 0
                         if val init_slot_type = let_type:
                             init_local = self.lower_expr_for_slot(let_init, init_slot_type)
                         else:
                             init_local = self.lower_expr(let_init)
+                        val push_chain_did_copy = push_chain_depth >= 2 and self.push_chain_copied
+                        self.push_chain_copy_depth = saved_chain_depth
+                        self.push_chain_copied = saved_chain_copied
+                        if push_chain_depth >= 2 and not push_chain_did_copy:
+                            self.push_copy_let_syms.remove(symbol_value_id)
                         # An initializer can diverge through every match arm.
                         # Preserve its terminator before any coercion or bind.
                         if self.builder.current_block_has_explicit_terminator():
@@ -2249,7 +2263,8 @@ impl MirLowering:
                             # A place read proven owned and dead afterwards
                             # (mir_array_move.spl, Site A) takes that same
                             # path: the handle moves instead of being copied.
-                            val array_copy = self.maybe_copy_array_value(init_local, effective_type, mir_expr_kind_may_alias_place(let_init.kind) and not initializer_is_short and not initializer_moves and not self.array_move_let_skips_copy(symbol_value_id, let_init) and not self.nested_pattern_slot_let(let_init))
+                            val is_push_copy_single = self.push_copy_let_syms.contains(symbol_value_id) and push_chain_depth < 2
+                            val array_copy = self.maybe_copy_array_value(init_local, effective_type, is_push_copy_single or (mir_expr_kind_may_alias_place(let_init.kind) and not initializer_is_short and not initializer_moves and not self.array_move_let_skips_copy(symbol_value_id, let_init) and not self.nested_pattern_slot_let(let_init)))
                             if val array_copy_local = array_copy:
                                 self.bind_local(symbol_value_id, array_copy_local)
                             else:
