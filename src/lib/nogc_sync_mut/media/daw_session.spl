@@ -28,6 +28,7 @@ use std.nogc_sync_mut.io_runtime.{read_file_text_result}
 val DAW_SESSION_FORMAT = "simple.daw_session"
 val DAW_SESSION_VERSION = 1
 val _F64_MAX = 1.7976931348623157e308
+val _I64_MAX = 9223372036854775807
 
 pub enum DawSessionError:
     Io(text)
@@ -77,8 +78,6 @@ fn _encode(session: DawSession) -> Result<text, DawSessionError>:
         tempo.push(SdnValue.Array([SdnValue.Int(c.at_tick), SdnValue.Int(c.uspq_num), SdnValue.Int(c.uspq_den)]))
     var tracks: [SdnValue] = []
     for t in session.tracks:
-        if not _finite(t.volume_db):
-            return Err(DawSessionError.Corrupt("track '{t.name}' volume_db is not finite"))
         var clips: [SdnValue] = []
         for c in t.clips:
             clips.push(SdnValue.Array([SdnValue.String(c.name), SdnValue.Int(c.start_tick), SdnValue.Int(c.length_ticks)]))
@@ -94,9 +93,23 @@ fn _check(session: DawSession) -> Result<bool, DawSessionError>:
         val probe = tempo_tick_to_sample(session.tempo_changes, session.ppq, session.sample_rate, 0)
         if probe.is_err():
             return Err(DawSessionError.Corrupt("tempo map: {probe.unwrap_err()}"))
+        # The effective tick-0 tempo is the last change at tick 0; it must be
+        # the session bpm. oracle: uspq = 60e6 / bpm, i.e. num * bpm == 60e6 * den
+        var first = session.tempo_changes[0]
+        var i = 1
+        while i < session.tempo_changes.len() and session.tempo_changes[i].at_tick == 0:
+            first = session.tempo_changes[i]
+            i = i + 1
+        val agrees = first.uspq_num <= _I64_MAX / session.bpm and
+            first.uspq_den <= _I64_MAX / 60000000 and
+            first.uspq_num * session.bpm == 60000000 * first.uspq_den
+        if not agrees:
+            return Err(DawSessionError.Corrupt("bpm {session.bpm} disagrees with the tick-0 tempo {first.uspq_num}/{first.uspq_den} us per quarter"))
     for t in session.tracks:
+        if not _finite(t.volume_db):
+            return Err(DawSessionError.Corrupt("track '{t.name}' volume_db is not finite"))
         for c in t.clips:
-            if c.start_tick < 0 or c.length_ticks <= 0:
+            if c.start_tick < 0 or c.length_ticks <= 0 or c.length_ticks > _I64_MAX - c.start_tick:
                 return Err(DawSessionError.Corrupt("clip '{c.name}' on track '{t.name}' has an invalid position"))
     Ok(true)
 
@@ -169,7 +182,9 @@ pub fn daw_session_decode(content: text) -> Result<DawSession, DawSessionError>:
     val d = match root:
         case SdnValue.Dict(items): items
         case _: return Err(DawSessionError.UnknownFormat("top level is not a mapping"))
-    val format = match _field(d, "format")?:
+    if not d.contains_key("format"):
+        return Err(DawSessionError.UnknownFormat("no format field"))
+    val format = match d["format"]:
         case SdnValue.String(s): s
         case _: return Err(DawSessionError.UnknownFormat("format is not text"))
     if format != DAW_SESSION_FORMAT:

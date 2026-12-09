@@ -31,17 +31,33 @@ means the SDN encoder is no longer canonical for some value.
 use std.spec.step
 use std.spec.{describe, it, expect}
 use std.io_runtime.{getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io_runtime.{remove_file_if_exists}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
-use std.common.media.tempo_map.{TempoChange, tempo_change_bpm, tempo_change_bpm_ratio, tempo_tick_to_sample}
-use std.nogc_sync_mut.media.daw_session.{DawSession, DawTrack, DawClip, DawSessionError, daw_session_save, daw_session_load}
+use std.common.media.tempo_map.{TempoChange, tempo_change_bpm, tempo_change_bpm_ratio, tempo_change_uspq, tempo_tick_to_sample}
+use std.nogc_sync_mut.media.daw_session.{DawSession, DawTrack, DawClip, DawSessionError, daw_session_save, daw_session_load, daw_session_encode}
 
 fn _path(tag: text) -> text:
     "/tmp/wp23_daw_session_{tag}_{getpid()}_{time_now_unix_micros()}.sdn"
 
+# Load, delete the scratch file, and name the outcome.
+fn _load_kind(path: text) -> text:
+    val r = daw_session_load(path)
+    remove_file_if_exists(path)
+    _kind(r)
+
 fn _kind(r: Result<DawSession, DawSessionError>) -> text:
     if r.is_ok():
         return "ok"
-    match r.unwrap_err():
+    _err_kind(r.unwrap_err())
+
+fn _save_kind(session: DawSession) -> text:
+    val r = daw_session_encode(session)
+    if r.is_ok():
+        return "ok"
+    _err_kind(r.unwrap_err())
+
+fn _err_kind(e: DawSessionError) -> text:
+    match e:
         case DawSessionError.Io(_): "io"
         case DawSessionError.UnknownFormat(_): "unknown_format"
         case DawSessionError.UnsupportedVersion(v): "unsupported_version:{v}"
@@ -56,6 +72,7 @@ describe "music session round-trip":
         expect(daw_session_save(path, session).is_ok()).to_equal(true)
         step("Load it back")
         val loaded = daw_session_load(path).unwrap()
+        remove_file_if_exists(path)
         expect(loaded.tracks.len()).to_equal(0)
         expect(loaded.tempo_changes.len()).to_equal(0)
         expect(loaded.bpm).to_equal(128)
@@ -77,6 +94,7 @@ describe "music session round-trip":
         val path = _path("tempo")
         expect(daw_session_save(path, session).is_ok()).to_equal(true)
         val loaded = daw_session_load(path).unwrap()
+        remove_file_if_exists(path)
         step("Read the tempo map back as exact microseconds-per-quarter ratios")
         expect(loaded.tempo_changes.len()).to_equal(3)
         expect(loaded.tempo_changes[1].at_tick).to_equal(1920)
@@ -105,23 +123,35 @@ describe "music session round-trip":
         step("A file of another format")
         val other = _path("other")
         file_atomic_write(other, r"{format: other.thing, version: 1}" + "\n")
-        expect(_kind(daw_session_load(other))).to_equal("unknown_format")
+        expect(_load_kind(other)).to_equal("unknown_format")
+        step("A mapping with no format field")
+        val noformat = _path("noformat")
+        file_atomic_write(noformat, r"{bpm: 120, version: 1}" + "\n")
+        expect(_load_kind(noformat)).to_equal("unknown_format")
         step("A file from a newer writer")
         val newer = _path("newer")
         file_atomic_write(newer, r"{bpm: 120, format: simple.daw_session, ppq: 480, sample_rate: 48000, tempo: [], tracks: [], version: 2}" + "\n")
-        expect(_kind(daw_session_load(newer))).to_equal("unsupported_version:2")
+        expect(_load_kind(newer)).to_equal("unsupported_version:2")
         step("A truncated file")
         val cut = _path("cut")
         file_atomic_write(cut, r"{bpm: 120, format: simple.daw_session, ppq: 480, sample_rate: 48000, tempo: [], tracks: [{clips: [], muted: false")
-        expect(_kind(daw_session_load(cut))).to_equal("corrupt")
+        expect(_load_kind(cut)).to_equal("corrupt")
+        step("A valid but non-canonical file (keys out of order)")
+        val noncanon = _path("noncanon")
+        file_atomic_write(noncanon, r"{format: simple.daw_session, bpm: 120, ppq: 480, sample_rate: 48000, tempo: [], tracks: [], version: 1}" + "\n")
+        expect(_load_kind(noncanon)).to_equal("corrupt")
         step("A field of the wrong type")
         val typed = _path("typed")
         file_atomic_write(typed, r"{bpm: 120, format: simple.daw_session, ppq: 480, sample_rate: 48000, tempo: [], tracks: [{clips: [], muted: yes, name: A, soloed: false, volume_db: 0.0}], version: 1}" + "\n")
-        expect(_kind(daw_session_load(typed))).to_equal("corrupt")
+        expect(_load_kind(typed)).to_equal("corrupt")
         step("An invalid tempo map")
         val bad_tempo = _path("badtempo")
         file_atomic_write(bad_tempo, r"{bpm: 120, format: simple.daw_session, ppq: 480, sample_rate: 48000, tempo: [[5, 500000, 1]], tracks: [], version: 1}" + "\n")
-        expect(_kind(daw_session_load(bad_tempo))).to_equal("corrupt")
+        expect(_load_kind(bad_tempo)).to_equal("corrupt")
+        step("A tick-0 tempo that disagrees with bpm")
+        val disagree = _path("disagree")
+        file_atomic_write(disagree, r"{bpm: 120, format: simple.daw_session, ppq: 480, sample_rate: 48000, tempo: [[0, 600000, 1]], tracks: [], version: 1}" + "\n")
+        expect(_load_kind(disagree)).to_equal("corrupt")
         step("A missing file")
         expect(_kind(daw_session_load(_path("missing")))).to_equal("io")
 
@@ -133,4 +163,15 @@ describe "music session round-trip":
         val session = DawSession(bpm: 120, ppq: 480, sample_rate: 48000, tracks: [DawTrack(name: "X", volume_db: nan_gain, muted: false, soloed: false)])
         expect(daw_session_save(path, session).is_err()).to_equal(true)
         step("No file was written")
-        expect(_kind(daw_session_load(path))).to_equal("io")
+        expect(_load_kind(path)).to_equal("io")
+        step("Refuse infinite gains, bad clips, unsorted or disagreeing tempo")
+        val inf_gain = 1.0 / 0.0
+        expect(_save_kind(DawSession(bpm: 120, ppq: 480, sample_rate: 48000, tracks: [DawTrack(name: "X", volume_db: inf_gain, muted: false, soloed: false)]))).to_equal("corrupt")
+        expect(_save_kind(DawSession(bpm: 120, ppq: 480, sample_rate: 48000, tracks: [DawTrack(name: "X", volume_db: 0.0, muted: false, soloed: false, clips: [DawClip(name: "c", start_tick: -1, length_ticks: 5)])]))).to_equal("corrupt")
+        # oracle: start + length must fit i64 (9223372036854775807)
+        expect(_save_kind(DawSession(bpm: 120, ppq: 480, sample_rate: 48000, tracks: [DawTrack(name: "X", volume_db: 0.0, muted: false, soloed: false, clips: [DawClip(name: "c", start_tick: 9223372036854775800, length_ticks: 8)])]))).to_equal("corrupt")
+        expect(_save_kind(DawSession(bpm: 120, ppq: 480, sample_rate: 48000, tracks: [DawTrack(name: "X", volume_db: 0.0, muted: false, soloed: false, clips: [DawClip(name: "c", start_tick: 9223372036854775800, length_ticks: 7)])]))).to_equal("ok")
+        expect(_save_kind(DawSession(bpm: 120, ppq: 480, sample_rate: 48000, tracks: [], tempo_changes: [tempo_change_bpm(0, 120), tempo_change_bpm(960, 100), tempo_change_bpm(480, 90)]))).to_equal("corrupt")
+        expect(_save_kind(DawSession(bpm: 120, ppq: 480, sample_rate: 48000, tracks: [], tempo_changes: [tempo_change_bpm(0, 100)]))).to_equal("corrupt")
+        # oracle: 120 BPM = 500000 us per quarter; the last tick-0 change is the effective one
+        expect(_save_kind(DawSession(bpm: 120, ppq: 480, sample_rate: 48000, tracks: [], tempo_changes: [tempo_change_uspq(0, 600000), tempo_change_uspq(0, 500000)]))).to_equal("ok")

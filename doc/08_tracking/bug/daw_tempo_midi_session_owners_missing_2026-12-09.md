@@ -100,3 +100,24 @@ SDN escaping of track names, and the spec passes unchanged.
   truncated, mistyped, invalid tempo, missing file; NaN gain writes nothing.
 - Sabotage: saving `uspq_num / uspq_den` with den 1 -> 1 red; accepting any
   version -> 1 red; restored -> 4/4.
+
+### Review fixes (PR #15792)
+
+- `_check` now also refuses non-finite gains, clips whose
+  `start_tick + length_ticks` overflows i64, and a tick-0 tempo (the last
+  change at tick 0) that disagrees with `bpm` (`num * bpm == 60e6 * den`). A
+  mapping with no `format` key is `UnknownFormat`. The spec gained cases for
+  these and for non-canonical text, and it deletes its `/tmp` files.
+- Probe: emoji, Hangul and accented names containing `"`, `,`, `]`, `{}` and
+  newlines round-trip byte-exact through encode/decode (the `_sdn_split_top_commas`
+  byte/char concern does not reproduce).
+- Known limitation: `bpm` is an integer, so a session whose starting tempo
+  is fractional (for example 128.5 BPM at tick 0) is refused on save.
+  Unblock: store the starting tempo as a ratio (format version 2).
+- Open, not fixed here: `file_atomic_write`'s in-place fallback
+  (`src/lib/nogc_sync_mut/io/file_ops.spl`, `_atomic_in_place_allowed`; taken
+  on EPERM/EACCES/EROFS at temp-open or EBUSY/EXDEV at rename) rewrites the
+  target in place. A crash during that write can leave a truncated session,
+  which the next load rejects as `Corrupt`, but the previous contents are
+  lost. Unblock: a caller-selectable strict mode in `file_ops` (owner
+  decision); `daw_session_save` would then refuse instead of falling back.
