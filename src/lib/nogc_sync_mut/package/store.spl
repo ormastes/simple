@@ -1,0 +1,551 @@
+# Crash-Consistent Durable Package Store (#785)
+#
+# Provides exclusive writer-locked, journaled two-phase generation commits,
+# unchanged no-op verification, crash recovery (pre-commit and post-commit),
+# rollback, preparation leases, and fail-closed generation garbage collection.
+
+use std.io_runtime.{file_exists, file_read, file_delete, file_copy, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_list, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{
+    file_atomic_write,
+    file_is_regular_no_follow,
+    file_read_under_root_bytes,
+    file_write_bytes_under_root,
+    secure_temp_dir
+}
+use std.db_atomic.{FileLock}
+use std.common.crypto.sha256.{sha256_u8_hex, sha256_text}
+use std.nogc_sync_mut.package.safe_extract.{ExtractionLimits, validate_archive_entry_path}
+
+@allow(primitive_api) # reason: store commit receipt exposes exact changed flag and file count
+pub struct StoreCommitReceipt:
+    generation: text
+    previous: text
+    checksum: text
+    changed: bool
+    file_count: i64
+
+pub enum StoreRecoveryOutcome:
+    NoPending
+    FinalizedForward(generation: text)
+    RolledBack(generation: text)
+
+pub struct StorePointer:
+    generation: text
+    previous: text
+    checksum: text
+
+pub struct StoreFileSpec:
+    path: text
+    data: [u8]
+
+fn _validate_leaf_id(id: text, label: text) -> Result<(), text>:
+    val n = id.byte_len()
+    if n == 0 or n > 128:
+        return Err("Invalid {label}: must be 1..128 bytes")
+    if id == "." or id == "..":
+        return Err("Invalid {label}: '{id}'")
+    var i = 0
+    while i < n:
+        val b = id.byte_at(i)
+        val ok = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 45 or b == 95 or b == 46
+        if not ok:
+            return Err("Invalid {label} character in '{id}'")
+        i = i + 1
+    Ok(())
+
+fn _kv_parse(content: text) -> Dict<text, text>:
+    var map: Dict<text, text> = {}
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        val sep = line.find(":")
+        if sep > 0:
+            val k = line.substring(0, sep).trim()
+            val v = line.substring(sep + 1, line.byte_len()).trim()
+            map[k] = v
+    map
+
+fn _sort_store_files(files: [StoreFileSpec]) -> Result<[StoreFileSpec], text>:
+    val limits = ExtractionLimits.defaults()
+    var seen: Dict<text, bool> = {}
+    var normalized: [StoreFileSpec] = []
+    for f in files:
+        val norm = validate_archive_entry_path(f.path, false, limits)?
+        if seen.contains_key(norm):
+            return Err("Duplicate generation file path: {norm}")
+        seen[norm] = true
+        normalized.push(StoreFileSpec(path: norm, data: f.data))
+
+    val n = normalized.len()
+    var i = 0
+    while i < n:
+        var j = i + 1
+        while j < n:
+            if normalized[j].path < normalized[i].path:
+                val tmp = normalized[i]
+                normalized[i] = normalized[j]
+                normalized[j] = tmp
+            j = j + 1
+        i = i + 1
+    Ok(normalized)
+
+fn _compute_generation_manifest_and_digest(files: [StoreFileSpec]) -> (text, text):
+    var lines: [text] = []
+    for f in files:
+        val h = sha256_u8_hex(f.data)
+        lines.push("{f.path}|{f.data.len()}|{h}")
+    val manifest_body = lines.join("\n")
+    val digest = "sha256:" + sha256_text(manifest_body)
+    (manifest_body, digest)
+
+fn _read_pointer_file(store_root: text) -> StorePointer:
+    val ptr_path = store_root + "/active.pointer"
+    if not file_exists(ptr_path):
+        return StorePointer(generation: "", previous: "", checksum: "")
+    val kv = _kv_parse(file_read(ptr_path))
+    val gen_id = if kv.contains_key("generation"): kv["generation"] else: ""
+    val prev_id = if kv.contains_key("previous"): kv["previous"] else: ""
+    val csum = if kv.contains_key("checksum"): kv["checksum"] else: ""
+    StorePointer(generation: gen_id, previous: prev_id, checksum: csum)
+
+fn _write_pointer_file(store_root: text, ptr: StorePointer) -> Result<(), text>:
+    val body = "generation: {ptr.generation}\nprevious: {ptr.previous}\nchecksum: {ptr.checksum}\n"
+    if not file_atomic_write(store_root + "/active.pointer", body):
+        return Err("Failed to atomically write active.pointer")
+    Ok(())
+
+fn _verify_generation_dir(gen_dir: text, expected_digest: text) -> Result<(), text>:
+    if not is_dir(gen_dir) or not dir_is_real_no_follow(gen_dir):
+        return Err("Generation directory missing or invalid: {gen_dir}")
+    val manifest_path = gen_dir + "/.gen_manifest.sdn"
+    if not file_exists(manifest_path) or not file_is_regular_no_follow(manifest_path):
+        return Err("Generation manifest missing: {manifest_path}")
+    val manifest_body = file_read(manifest_path)
+    val actual_digest = "sha256:" + sha256_text(manifest_body)
+    if expected_digest != "" and actual_digest != expected_digest:
+        return Err("Generation manifest digest mismatch: expected {expected_digest}, got {actual_digest}")
+
+    if manifest_body != "":
+        for line in manifest_body.split("\n"):
+            val trimmed = line.trim()
+            if trimmed == "":
+                continue
+            val parts = trimmed.split("|")
+            if parts.len() != 3:
+                return Err("Malformed generation manifest entry: {trimmed}")
+            val rel_path = parts[0]
+            val expected_size = match parts[1].to_int():
+                Some(sz): sz
+                nil: return Err("Invalid file size in generation manifest: {parts[1]}")
+            val expected_hash = parts[2]
+            val content_dir = gen_dir + "/files"
+            val bytes = file_read_under_root_bytes(content_dir, rel_path, 67108864)?
+            if bytes.len() != expected_size:
+                return Err("Generation file size mismatch for '{rel_path}'")
+            val actual_hash = sha256_u8_hex(bytes)
+            if actual_hash != expected_hash:
+                return Err("Generation file SHA-256 mismatch for '{rel_path}'")
+
+    Ok(())
+
+fn _cleanup_temp_stages(store_root: text):
+    if not is_dir(store_root):
+        return
+    for entry in dir_list(store_root):
+        if entry.starts_with("tmp-gen-"):
+            val full = store_root + "/" + entry
+            if is_dir(full):
+                dir_remove_all(full)
+
+fn _ensure_store_dirs(store_root: text) -> Result<(), text>:
+    if store_root == "":
+        return Err("Store root path cannot be empty")
+    if not is_dir(store_root):
+        if not dir_create_all(store_root):
+            return Err("Failed to create store root: {store_root}")
+    if not is_dir(store_root + "/generations"):
+        if not dir_create_all(store_root + "/generations"):
+            return Err("Failed to create generations directory")
+    if not is_dir(store_root + "/leases"):
+        if not dir_create_all(store_root + "/leases"):
+            return Err("Failed to create leases directory")
+    Ok(())
+
+pub fn init_store(store_root: text) -> Result<(), text>:
+    """Initialize durable package store directories."""
+    _ensure_store_dirs(store_root)
+
+fn _check_journal_ready_for_mutation(store_root: text) -> Result<(), text>:
+    val jpath = store_root + "/store.journal"
+    if not file_exists(jpath):
+        return Ok(())
+    val kv = _kv_parse(file_read(jpath))
+    val state = if kv.contains_key("state"): kv["state"] else: ""
+    if state == "committed":
+        return Ok(())
+    if state == "pending":
+        return Err("Unresolved pending store journal; run recover_journal first")
+    Err("Malformed store journal at {jpath}")
+
+fn _ensure_rel_parent_dirs(base_dir: text, rel_path: text) -> Result<(), text>:
+    val parts = rel_path.split("/")
+    if parts.len() <= 1:
+        return Ok(())
+    var acc = base_dir
+    var i = 0
+    while i + 1 < parts.len():
+        acc = acc + "/" + parts[i]
+        if not is_dir(acc):
+            if not dir_create_all(acc):
+                return Err("Failed to create directory: {acc}")
+        if not dir_is_real_no_follow(acc):
+            return Err("Non-directory or symlink parent encountered: {acc}")
+        i = i + 1
+    Ok(())
+
+fn _stage_and_write_generation(store_root: text, gen_id: text, files: [StoreFileSpec],
+        manifest_body: text, digest: text) -> Result<text, text>:
+    val stage_dir = secure_temp_dir(store_root, "tmp-gen-")?
+    val stage_files = stage_dir + "/files"
+    if not dir_create_all(stage_files):
+        dir_remove_all(stage_dir)
+        return Err("Failed to create staged files dir")
+
+    for f in files:
+        match _ensure_rel_parent_dirs(stage_files, f.path):
+            case Ok(_): pass_do_nothing("parents ok")
+            case Err(err):
+                dir_remove_all(stage_dir)
+                return Err(err)
+        if not file_write_bytes_under_root(stage_files, f.path, f.data):
+            dir_remove_all(stage_dir)
+            return Err("Failed to write staged store file: {f.path}")
+
+    if not file_atomic_write(stage_dir + "/.gen_manifest.sdn", manifest_body):
+        dir_remove_all(stage_dir)
+        return Err("Failed to write staged generation manifest")
+
+    match _verify_generation_dir(stage_dir, digest):
+        case Ok(_): pass_do_nothing("stage verified")
+        case Err(err):
+            dir_remove_all(stage_dir)
+            return Err(err)
+
+    val gen_dir = store_root + "/generations/" + gen_id
+    if is_dir(gen_dir):
+        dir_remove_all(gen_dir)
+    if not dir_create_all(gen_dir + "/files"):
+        dir_remove_all(stage_dir)
+        return Err("Failed to create generation directory: {gen_dir}")
+
+    for f in files:
+        match _ensure_rel_parent_dirs(gen_dir + "/files", f.path):
+            case Ok(_): pass_do_nothing("gen parents ok")
+            case Err(err):
+                dir_remove_all(gen_dir)
+                dir_remove_all(stage_dir)
+                return Err(err)
+        if not file_write_bytes_under_root(gen_dir + "/files", f.path, f.data):
+            dir_remove_all(gen_dir)
+            dir_remove_all(stage_dir)
+            return Err("Failed to materialize generation file: {f.path}")
+
+    if not file_atomic_write(gen_dir + "/.gen_manifest.sdn", manifest_body):
+        dir_remove_all(gen_dir)
+        dir_remove_all(stage_dir)
+        return Err("Failed to write generation manifest")
+
+    dir_remove_all(stage_dir)
+    match _verify_generation_dir(gen_dir, digest):
+        case Ok(_): Ok(gen_dir)
+        case Err(err):
+            dir_remove_all(gen_dir)
+            Err(err)
+
+@allow(primitive_api) # reason: explicit lock timeout in seconds
+pub fn commit_generation(store_root: text, gen_id: text, files: [StoreFileSpec],
+        timeout_secs: i64) -> Result<StoreCommitReceipt, text>:
+    """Atomically commit a generation to the durable store under exclusive file lock.
+    Returns changed=false with zero pointer rewrites if the active generation already
+    matches gen_id and physical readback checksum."""
+    _validate_leaf_id(gen_id, "generation id")?
+    val sorted_files = _sort_store_files(files)?
+    _ensure_store_dirs(store_root)?
+
+    val lock = FileLock.acquire(store_root + "/.store", timeout_secs)?
+
+    match _check_journal_ready_for_mutation(store_root):
+        case Ok(_): pass_do_nothing("journal clear")
+        case Err(err):
+            lock.release()
+            return Err(err)
+
+    val (manifest_body, target_digest) = _compute_generation_manifest_and_digest(sorted_files)
+    val ptr = _read_pointer_file(store_root)
+
+    # Unchanged no-op fast path: verify physical readback before returning unchanged
+    if ptr.generation == gen_id and ptr.checksum == target_digest:
+        val active_dir = store_root + "/generations/" + gen_id
+        match _verify_generation_dir(active_dir, target_digest):
+            case Ok(_):
+                lock.release()
+                return Ok(StoreCommitReceipt(
+                    generation: gen_id,
+                    previous: ptr.previous,
+                    checksum: target_digest,
+                    changed: false,
+                    file_count: sorted_files.len()
+                ))
+            case Err(err):
+                lock.release()
+                return Err("Active generation failed physical verification: {err}")
+
+    # Phase 1: Write pending journal before mutating generation or active pointer
+    val journal_pending = "state: pending\ntarget_gen: {gen_id}\ntarget_checksum: {target_digest}\nprevious_gen: {ptr.generation}\nprevious_checksum: {ptr.checksum}\n"
+    if not file_atomic_write(store_root + "/store.journal", journal_pending):
+        lock.release()
+        return Err("Failed to write pending store journal")
+
+    # Phase 2: Stage and verify target generation
+    match _stage_and_write_generation(store_root, gen_id, sorted_files, manifest_body, target_digest):
+        case Ok(_): pass_do_nothing("generation materialized")
+        case Err(err):
+            lock.release()
+            return Err(err)
+
+    # Phase 3: Atomically switch active.pointer
+    val next_prev = if ptr.generation != "" and ptr.generation != gen_id: ptr.generation else: ptr.previous
+    val next_ptr = StorePointer(generation: gen_id, previous: next_prev, checksum: target_digest)
+    match _write_pointer_file(store_root, next_ptr):
+        case Ok(_): pass_do_nothing("pointer updated")
+        case Err(err):
+            lock.release()
+            return Err(err)
+
+    # Phase 4: Mark journal committed
+    val journal_done = "state: committed\ntarget_gen: {gen_id}\ntarget_checksum: {target_digest}\nprevious_gen: {next_prev}\nprevious_checksum: {ptr.checksum}\n"
+    if not file_atomic_write(store_root + "/store.journal", journal_done):
+        lock.release()
+        return Err("Failed to finalize store journal")
+
+    lock.release()
+    Ok(StoreCommitReceipt(
+        generation: gen_id,
+        previous: next_prev,
+        checksum: target_digest,
+        changed: true,
+        file_count: sorted_files.len()
+    ))
+
+@allow(primitive_api) # reason: explicit lock timeout in seconds
+pub fn recover_journal(store_root: text, timeout_secs: i64) -> Result<StoreRecoveryOutcome, text>:
+    """Recover from an interrupted commit journal under exclusive store lock."""
+    _ensure_store_dirs(store_root)?
+    val lock = FileLock.acquire(store_root + "/.store", timeout_secs)?
+    _cleanup_temp_stages(store_root)
+
+    val jpath = store_root + "/store.journal"
+    if not file_exists(jpath):
+        lock.release()
+        return Ok(StoreRecoveryOutcome.NoPending)
+
+    val kv = _kv_parse(file_read(jpath))
+    val state = if kv.contains_key("state"): kv["state"] else: ""
+    if state == "committed":
+        lock.release()
+        return Ok(StoreRecoveryOutcome.NoPending)
+    if state != "pending":
+        lock.release()
+        return Err("Malformed store journal state: '{state}'")
+
+    val target_gen = if kv.contains_key("target_gen"): kv["target_gen"] else: ""
+    val target_csum = if kv.contains_key("target_checksum"): kv["target_checksum"] else: ""
+    val prev_gen = if kv.contains_key("previous_gen"): kv["previous_gen"] else: ""
+    val prev_csum = if kv.contains_key("previous_checksum"): kv["previous_checksum"] else: ""
+
+    if target_gen == "" or target_csum == "":
+        lock.release()
+        return Err("Malformed pending store journal: missing target fields")
+
+    val ptr = _read_pointer_file(store_root)
+    if ptr.generation == target_gen and ptr.checksum == target_csum:
+        val target_dir = store_root + "/generations/" + target_gen
+        match _verify_generation_dir(target_dir, target_csum):
+            case Ok(_):
+                val done = "state: committed\ntarget_gen: {target_gen}\ntarget_checksum: {target_csum}\nprevious_gen: {prev_gen}\nprevious_checksum: {prev_csum}\n"
+                if not file_atomic_write(jpath, done):
+                    lock.release()
+                    return Err("Failed to finalize recovered store journal")
+                lock.release()
+                return Ok(StoreRecoveryOutcome.FinalizedForward(generation: target_gen))
+            case Err(_):
+                # Pointer switched, but target generation is corrupt: roll back if previous exists
+                if prev_gen != "":
+                    val prev_dir = store_root + "/generations/" + prev_gen
+                    match _verify_generation_dir(prev_dir, prev_csum):
+                        case Ok(_):
+                            match _write_pointer_file(store_root, StorePointer(generation: prev_gen, previous: "", checksum: prev_csum)):
+                                case Ok(_): pass_do_nothing("rolled back pointer")
+                                case Err(perr):
+                                    lock.release()
+                                    return Err(perr)
+                        case Err(verr):
+                            lock.release()
+                            return Err("Recovery failed: both target and previous generations invalid: {verr}")
+                if is_dir(target_dir):
+                    dir_remove_all(target_dir)
+                val done = "state: committed\ntarget_gen: {prev_gen}\ntarget_checksum: {prev_csum}\nprevious_gen: \nprevious_checksum: \n"
+                file_atomic_write(jpath, done)
+                lock.release()
+                return Ok(StoreRecoveryOutcome.RolledBack(generation: prev_gen))
+
+    # Crash happened before pointer swap: clean incomplete target and preserve previous
+    if target_gen != prev_gen:
+        val target_dir = store_root + "/generations/" + target_gen
+        if is_dir(target_dir):
+            dir_remove_all(target_dir)
+    if prev_gen != "":
+        val prev_dir = store_root + "/generations/" + prev_gen
+        match _verify_generation_dir(prev_dir, prev_csum):
+            case Ok(_): pass_do_nothing("previous intact")
+            case Err(verr):
+                lock.release()
+                return Err("Recovery failed: previous generation corrupt: {verr}")
+    val done = "state: committed\ntarget_gen: {prev_gen}\ntarget_checksum: {prev_csum}\nprevious_gen: \nprevious_checksum: \n"
+    if not file_atomic_write(jpath, done):
+        lock.release()
+        return Err("Failed to mark rolled-back journal committed")
+    lock.release()
+    Ok(StoreRecoveryOutcome.RolledBack(generation: prev_gen))
+
+@allow(primitive_api) # reason: explicit lock timeout in seconds
+pub fn acquire_lease(store_root: text, lease_id: text, gen_id: text, owner: text,
+        timeout_secs: i64) -> Result<(), text>:
+    """Acquire a durable preparation/pin lease on a generation so GC preserves it."""
+    _validate_leaf_id(lease_id, "lease id")?
+    _validate_leaf_id(gen_id, "generation id")?
+    if owner == "":
+        return Err("Lease owner cannot be empty")
+    _ensure_store_dirs(store_root)?
+
+    val lock = FileLock.acquire(store_root + "/.store", timeout_secs)?
+    val body = "lease_id: {lease_id}\ngeneration: {gen_id}\nowner: {owner}\n"
+    val ok = file_atomic_write(store_root + "/leases/" + lease_id + ".lease", body)
+    lock.release()
+    if not ok:
+        return Err("Failed to write lease file for '{lease_id}'")
+    Ok(())
+
+@allow(primitive_api) # reason: explicit lock timeout in seconds
+pub fn release_lease(store_root: text, lease_id: text, timeout_secs: i64) -> Result<(), text>:
+    """Release an existing preparation lease."""
+    _validate_leaf_id(lease_id, "lease id")?
+    _ensure_store_dirs(store_root)?
+
+    val lock = FileLock.acquire(store_root + "/.store", timeout_secs)?
+    val lpath = store_root + "/leases/" + lease_id + ".lease"
+    if file_exists(lpath):
+        file_delete(lpath)
+    lock.release()
+    Ok(())
+
+@allow(primitive_api) # reason: explicit lock timeout in seconds
+pub fn gc_unreferenced_generations(store_root: text, timeout_secs: i64) -> Result<[text], text>:
+    """Garbage-collect unreferenced generations under exclusive store lock.
+    Fail-closed: preserves active generation, rollback previous generation, and
+    any leased generation; aborts if journal is pending or any lease is corrupt."""
+    _ensure_store_dirs(store_root)?
+    val lock = FileLock.acquire(store_root + "/.store", timeout_secs)?
+
+    match _check_journal_ready_for_mutation(store_root):
+        case Ok(_): pass_do_nothing("journal clear")
+        case Err(err):
+            lock.release()
+            return Err(err)
+
+    var keep: Dict<text, bool> = {}
+    val ptr = _read_pointer_file(store_root)
+    if ptr.generation != "":
+        keep[ptr.generation] = true
+    if ptr.previous != "":
+        keep[ptr.previous] = true
+
+    val lease_dir = store_root + "/leases"
+    if is_dir(lease_dir):
+        for item in dir_list(lease_dir):
+            if not item.ends_with(".lease"):
+                continue
+            val lpath = lease_dir + "/" + item
+            if not file_is_regular_no_follow(lpath):
+                lock.release()
+                return Err("Refusing GC: non-regular lease entry '{item}'")
+            val kv = _kv_parse(file_read(lpath))
+            val lgen = if kv.contains_key("generation"): kv["generation"] else: ""
+            if lgen == "":
+                lock.release()
+                return Err("Refusing GC: corrupt lease '{item}' missing generation")
+            keep[lgen] = true
+
+    var reclaimed: [text] = []
+    val gens_dir = store_root + "/generations"
+    if is_dir(gens_dir):
+        for gen_name in dir_list(gens_dir):
+            if keep.contains_key(gen_name):
+                continue
+            val full = gens_dir + "/" + gen_name
+            if is_dir(full):
+                if dir_remove_all(full):
+                    reclaimed.push(gen_name)
+
+    _cleanup_temp_stages(store_root)
+    lock.release()
+    Ok(reclaimed)
+
+@allow(primitive_api) # reason: explicit lock timeout in seconds
+pub fn rollback_generation(store_root: text, timeout_secs: i64) -> Result<text, text>:
+    """Roll back active.pointer to the verified previous generation under store lock."""
+    _ensure_store_dirs(store_root)?
+    val lock = FileLock.acquire(store_root + "/.store", timeout_secs)?
+    match _check_journal_ready_for_mutation(store_root):
+        case Ok(_): pass_do_nothing("journal clear")
+        case Err(err):
+            lock.release()
+            return Err(err)
+
+    val ptr = _read_pointer_file(store_root)
+    if ptr.previous == "":
+        lock.release()
+        return Err("No previous rollback generation recorded")
+
+    val prev_dir = store_root + "/generations/" + ptr.previous
+    match _verify_generation_dir(prev_dir, ""):
+        case Ok(_): pass_do_nothing("previous dir valid")
+        case Err(err):
+            lock.release()
+            return Err("Rollback generation '{ptr.previous}' failed verification: {err}")
+
+    val prev_manifest = file_read(prev_dir + "/.gen_manifest.sdn")
+    val prev_digest = "sha256:" + sha256_text(prev_manifest)
+    match _write_pointer_file(store_root, StorePointer(generation: ptr.previous, previous: ptr.generation, checksum: prev_digest)):
+        case Ok(_): pass_do_nothing("rolled back")
+        case Err(err):
+            lock.release()
+            return Err(err)
+
+    lock.release()
+    Ok(ptr.previous)
+
+pub fn read_active_pointer(store_root: text) -> Result<StorePointer, text>:
+    """Read and physically verify the active generation pointer."""
+    val ptr = _read_pointer_file(store_root)
+    if ptr.generation == "":
+        return Err("No active generation committed in {store_root}")
+    _verify_generation_dir(store_root + "/generations/" + ptr.generation, ptr.checksum)?
+    Ok(ptr)
+
+export StoreCommitReceipt, StoreRecoveryOutcome, StorePointer, StoreFileSpec
+export init_store, commit_generation, recover_journal
+export acquire_lease, release_lease, gc_unreferenced_generations
+export rollback_generation, read_active_pointer
