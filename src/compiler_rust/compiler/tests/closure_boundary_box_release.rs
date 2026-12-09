@@ -356,6 +356,26 @@ fn escaping_float_arguments_and_results_keep_their_values() {
 fn main() -> i64:
     run(true)
 ";
+    // The other operand is an `any` integer (`x + 0`, `x * 1`): the
+    // helper must answer a fresh box, never the consumed argument box.
+    let any_int_partner = "fn main() -> i64:
+    val zs = [0, \"pad\"]
+    val z = zs[0]
+    val one = zs[0] + 1
+    val fs = [\\x: x + z, \\x: x * one]
+    var held = []
+    var i = 0
+    while i < 200:
+        val f = fs[i % 2]
+        held.push(f(0.5 + i))
+        i = i + 1
+    var acc = 0.0
+    for h in held:
+        acc = acc + h
+    if acc == 20000.0:
+        return 1
+    0
+";
     // The runtime calls one closure (`arr.map`), then the caller calls both.
     let mapped = "fn main() -> i64:
     val fs = [\\x: x * 2.0 - 0.5, \\x: x]
@@ -374,6 +394,7 @@ fn main() -> i64:
         ("captured", captured, 1),
         ("held elsewhere", held_elsewhere, 1),
         ("i64 argument", int_argument, 1),
+        ("any int partner", any_int_partner, 1),
         ("mapped", mapped, 1),
     ]);
 }
