@@ -783,3 +783,19 @@ Traps:
 Pinned by `compiler/tests/f64_lambda_call_no_box.rs`
 (`rt_heap_live_count_by_kind(Float)` delta, plus interpreter/JIT parity over
 NaN, -0.0, inf and 0.1).
+
+## Seed LLVM `Array.get` index ABI (2026-12-09)
+
+- `rt_get` takes a TAGGED index (`(idx & 7) == INT`, `idx >> 3`) in both
+  runtimes; `rt_at` / `rt_array_at` take a RAW i64. A raw index into `rt_get`
+  shows up as "index 0 works, 1..7 are None, 8 reads element 1".
+- LLVM `build_vreg_types` (`codegen/llvm/functions.rs`) is NOT Cranelift's
+  map: runtime-call results such as `rt_array_len` / `rt_typed_words_i64_at`
+  stay untyped and `BoxInt` dests are typed I64. Do not fix an ABI mismatch with
+  a static-int boxing gate on LLVM. It missed `xs.get(xs.len() - 1)`. Route to
+  the raw-index entry instead. Statically-Array `get` goes to `rt_at` through
+  `llvm_get_owner_is_array`; a runtime name added to a qualified redirect table
+  also needs a `qualified_runtime_arity` row, or the call falls through to an
+  undefined `@Owner.method`.
+- Evidence and the remaining erased-receiver gap:
+  `doc/08_tracking/bug/seed_native_text_array_get_index1_none_2026-12-09.md`.
