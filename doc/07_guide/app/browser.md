@@ -268,3 +268,25 @@ Known viewport limit: the `--open` GUI window is fixed at 64x36
 (`main.spl:26-27`), where a real page's text lays out off-frame and the
 capture shows only the origin's background fill. Use a larger viewport via
 `browser_engine_pixels_at(url, w, h)` for glyph-level evidence.
+
+## Install from GitHub (headless `simple_browser` tool)
+
+The tools release bundle ships the browser CLI (`src/app/browser/main.spl`) as
+the `simple_browser` binary. It is backend-only by default: text and
+`--log-mode=json` rendering need no window or GUI library; only `--open` loads
+the winit library, which is not part of the bundle.
+
+```bash
+simple pkg tools install browser        # or: spm install browser
+simple_browser https://example.com --log-mode=json
+```
+
+`browser` and `simple-browser` are download-side aliases for the
+`simple_browser` binary. Only stable releases are used by default; add `--rc`,
+`--beta` or `--prerelease` to install from a prerelease. A release published
+before the browser was added answers `Requested tool 'simple_browser' is not in
+release archive ...`; choose a newer one with `--tag` or `--version`.
+
+Release side: `simple_browser` is in the `all` and `caret_suite_full` presets
+of `scripts/release/cross-compile-platform-tools.shs`, or build it alone with
+`--tools simple_browser`.

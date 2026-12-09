@@ -159,6 +159,8 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
             .to_equal(["caret", "caret_suite", "cs", "smux", "ide", "editor", "svim", "devhub", "spm"])
         expect(expand_requested_tool_names(["caret-devhub"]))
             .to_equal(["caret", "caret_suite", "cs", "devhub"])
+        expect(expand_requested_tool_names(["browser", "simple_browser", "Simple-Browser"]))
+            .to_equal(["simple_browser"])
         expect(expand_requested_tool_names(["ide-libs"]))
             .to_equal(["libsimple_editor", "libsimple_gui", "libsimple_skia", "libsimple_tooling_kernel", "libsimple_smux"])
         expect(expand_requested_tool_names(["mcp"]))
@@ -315,6 +317,42 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
         expect(alias_res.installed.len()).to_equal(2)
         expect(file_exists(cs_install_dir + "/cs")).to_equal(true)
         expect(file_exists(cs_install_dir + "/caret_suite")).to_equal(true)
+
+        # 6. `browser` selects only the headless simple_browser binary; an archive
+        #    published before the browser shipped names the missing tool
+        val br_root = tmp + "/br-src/simple-tools-1.0.0-rc.77-linux-aarch64"
+        dir_create_all(br_root + "/bin")
+        file_write(br_root + "/LICENSE", "MIT\n")
+        file_write(br_root + "/bin/simple_browser", "#!/bin/sh\necho browser-ok\n")
+        file_write(br_root + "/bin/devhub", "#!/bin/sh\necho devhub-ok\n")
+        val br_tar = tmp + "/simple-tools-browser.tar.gz"
+        val (_, _, br_tar_rc) = process_run(tools_tar_command(), ["-czf", br_tar, "-C", tmp + "/br-src", "simple-tools-1.0.0-rc.77-linux-aarch64"])
+        expect(br_tar_rc).to_equal(0)
+        val br_tar_sha = _unwrap_text(compute_file_sha256(br_tar))
+        val br_tar_sha_file = br_tar + ".sha256"
+        file_write(br_tar_sha_file, "{br_tar_sha}  simple-tools-browser.tar.gz\n")
+        val br_install_dir = tmp + "/install-browser/bin"
+        val br_res = _unwrap_install(download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
+            platform: "linux-aarch64", variant: "release", tool_names: ["browser"],
+            install_dir: br_install_dir, cache_dir: tmp + "/cache", github_cli: "",
+            local_archive: br_tar, local_sha256_file: br_tar_sha_file,
+            dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        )))
+        expect(br_res.installed.len()).to_equal(1)
+        expect(file_exists(br_install_dir + "/simple_browser")).to_equal(true)
+        expect(file_exists(br_install_dir + "/devhub")).to_equal(false)
+        val no_browser_res = download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
+            platform: "linux-aarch64", variant: "release", tool_names: ["browser"],
+            install_dir: tmp + "/install-no-browser/bin", cache_dir: tmp + "/cache", github_cli: "",
+            local_archive: archive_path, local_sha256_file: sha_path,
+            dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        val no_browser_msg = match no_browser_res:
+            case Ok(_): ""
+            case Err(reason): reason
+        expect(no_browser_msg).to_contain("Requested tool 'simple_browser' is not in release archive")
 
         dir_remove_all(tmp)
 
