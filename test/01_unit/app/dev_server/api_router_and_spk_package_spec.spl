@@ -1,0 +1,222 @@
+"""
+## Purpose and audience
+Unit specification and operator manual for `spk_service_package_v1` (regular `.spk` archive builder and fail-closed inspector for `service`, `cli`, and `composition` shapes plus `ServiceManifestV1` conversion) and `api_router_v1` (`DevServerApiRouterV1` routing all 9 `OperationCatalogV1` HTTP routes and `/v1/projects/{p}/plans` through `ManagedServiceHostV1` admission, `/health`, `/v1/capabilities`, and SSE streams).
+Audience: Packaging, API gateway, and managed service runtime engineers on `release/1.0.0`.
+Requirements covered: REQ-SDS-004, REQ-SDS-005, REQ-SDS-006, REQ-SDS-008, REQ-SDS-009, REQ-SDS-010, REQ-SDS-011, REQ-SDS-013.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/01_unit/app/dev_server/api_router_and_spk_package_spec.spl --mode=interpreter` and verify `sh scripts/check/sspec-score-seed-lane.shs test/01_unit/app/dev_server/api_router_and_spk_package_spec.spl` reports zero blockers.
+
+## Compatibility and limitations
+Exercises in-memory `.spk` ZIP assembly/inspection and `DevServerApiRouterV1.new_seeded_local_v1()` HTTP/SSE dispatch without opening OS sockets.
+
+## Verification guidance and troubleshooting
+Inspect `src/app/dev_server/spk_service_package_v1.spl` and `src/app/dev_server/api_router_v1.spl`. Any `WebSwa` archive passed to SPK helpers, missing/conflicting `META-SPK/*.sdn`, traversal entry, or unpermitted protected API caller must fail closed.
+"""
+# Lifecycle: doc/01_research/local/simple_developer_server.md ; doc/03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md ; doc/04_architecture/simple_developer_server_carbon_v1.md ; doc/05_design/simple_developer_server_carbon_design_2026-12-09.md
+# @manual_section: api-router-and-spk-package
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_sync_mut.archive.zip.{zip_write_stored, zip_text_file}
+use app.dev_server.types_v1.{PackageShapeKindV1}
+use app.dev_server.managed_service_server_v1.{ManagedServiceHostV1}
+use app.dev_server.spk_service_package_v1.{
+    SpkPackageDescriptorV1,
+    spk_descriptor_path_for_shape_v1, build_spk_package_bytes_v1,
+    inspect_spk_bytes_v1, to_service_manifest_v1
+}
+use app.dev_server.api_router_v1.{
+    ApiHttpRequestV1, DevServerApiRouterV1
+}
+
+# @step: Build and inspect service, cli, and composition .spk archives and convert to ServiceManifestV1
+fn verify_spk_shapes_manifest_and_sha256() -> text:
+    val p_svc = spk_descriptor_path_for_shape_v1(PackageShapeKindV1.ServiceSpk).unwrap()
+    val p_cli = spk_descriptor_path_for_shape_v1(PackageShapeKindV1.CliSpk).unwrap()
+    val p_cmp = spk_descriptor_path_for_shape_v1(PackageShapeKindV1.CompositionSpk).unwrap()
+    val web_err = match spk_descriptor_path_for_shape_v1(PackageShapeKindV1.WebSwa):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): e
+
+    val svc_desc = SpkPackageDescriptorV1(
+        service_id: "tracker-svc", shape: PackageShapeKindV1.ServiceSpk, generation: 2,
+        min_host_abi: "1.0", executable_entry: "tracker.issue_edit",
+        required_dep: "", required_dep_min_gen: 0, secret_ref: "sec:trk", migration_compatible: true
+    )
+    val cli_desc = SpkPackageDescriptorV1(
+        service_id: "devhub-cli", shape: PackageShapeKindV1.CliSpk, generation: 1,
+        min_host_abi: "1.0", executable_entry: "devhub",
+        required_dep: "tracker-svc", required_dep_min_gen: 2, secret_ref: "", migration_compatible: true
+    )
+    val cmp_desc = SpkPackageDescriptorV1(
+        service_id: "team-bundle", shape: PackageShapeKindV1.CompositionSpk, generation: 1,
+        min_host_abi: "1.0", executable_entry: "bundle",
+        required_dep: "devhub-cli", required_dep_min_gen: 1, secret_ref: "", migration_compatible: true
+    )
+
+    val svc_bytes = build_spk_package_bytes_v1(svc_desc, [zip_text_file("bin/tracker.smf", "SMF1:tracker")]).unwrap()
+    val cli_bytes = build_spk_package_bytes_v1(cli_desc, [zip_text_file("bin/devhub", "#!/bin/sh")]).unwrap()
+    val cmp_bytes = build_spk_package_bytes_v1(cmp_desc, [zip_text_file("bundle/members.sdn", "members: [tracker-svc]\n")]).unwrap()
+
+    val ins_svc = inspect_spk_bytes_v1(svc_bytes).unwrap()
+    val ins_svc_2 = inspect_spk_bytes_v1(svc_bytes).unwrap()
+    val ins_cli = inspect_spk_bytes_v1(cli_bytes).unwrap()
+    val ins_cmp = inspect_spk_bytes_v1(cmp_bytes).unwrap()
+
+    val mf_svc = to_service_manifest_v1(ins_svc).unwrap()
+    val mf_cli = to_service_manifest_v1(ins_cli).unwrap()
+    var host = ManagedServiceHostV1.new("local_dev")
+    val g_svc = host.install_package(mf_svc, "var/tracker").unwrap()
+    val g_cli = host.install_package(mf_cli, "").unwrap()
+
+    "paths={p_svc}|{p_cli}|{p_cmp};web={web_err};shapes={ins_svc.shape_code},{ins_cli.shape_code},{ins_cmp.shape_code};sha_len={ins_svc.archive_sha256.byte_len()};sha_eq={ins_svc.archive_sha256 == ins_svc_2.archive_sha256};ext={mf_svc.archive_ext};install_gens={g_svc},{g_cli}"
+
+# @step: Reject missing descriptors, conflicting shape descriptors, and path traversal entries in .spk archives
+fn verify_spk_rejection_guards() -> text:
+    val missing_zip = zip_write_stored([zip_text_file("bin/app", "x")])
+    val miss_err = match inspect_spk_bytes_v1(missing_zip):
+        case Ok(_): "OK"
+        case Err(e): e
+
+    val conflict_zip = zip_write_stored([
+        zip_text_file("META-SPK/service_manifest.sdn", "service_id: \"a\"\ngeneration: 1\n"),
+        zip_text_file("META-SPK/cli_manifest.sdn", "service_id: \"a\"\ngeneration: 1\n")
+    ])
+    val conf_err = match inspect_spk_bytes_v1(conflict_zip):
+        case Ok(_): "OK"
+        case Err(e): e
+
+    val trav_dotdot = zip_write_stored([
+        zip_text_file("META-SPK/service_manifest.sdn", "service_id: \"a\"\ngeneration: 1\n"),
+        zip_text_file("../etc/passwd", "root")
+    ])
+    val err_dotdot = match inspect_spk_bytes_v1(trav_dotdot):
+        case Ok(_): "OK"
+        case Err(e): e
+
+    val trav_bs = zip_write_stored([
+        zip_text_file("META-SPK/service_manifest.sdn", "service_id: \"a\"\ngeneration: 1\n"),
+        zip_text_file("bin\\evil", "x")
+    ])
+    val err_bs = match inspect_spk_bytes_v1(trav_bs):
+        case Ok(_): "OK"
+        case Err(e): e
+
+    val trav_pct = zip_write_stored([
+        zip_text_file("META-SPK/service_manifest.sdn", "service_id: \"a\"\ngeneration: 1\n"),
+        zip_text_file("bin/%2e%2e/secret", "x")
+    ])
+    val err_pct = match inspect_spk_bytes_v1(trav_pct):
+        case Ok(_): "OK"
+        case Err(e): e
+
+    "miss={miss_err};conf={conf_err};dotdot={err_dotdot};bs={err_bs};pct={err_pct}"
+
+# @step: Dispatch health, capabilities, caller admission, tracker issue CRUD, and wiki revision conflict checks
+fn verify_api_router_auth_health_and_tracker_wiki() -> text:
+    var router = DevServerApiRouterV1.new_seeded_local_v1()
+    val origin = "http://127.0.0.1:8780"
+
+    val health = router.handle_http(origin, ApiHttpRequestV1(method: "GET", path: "/health?format=sdn", caller_principal: "", tenant_id: "", expected_revision: -1, idempotency_key: "", correlation_id: "", body: ""))
+    val caps = router.handle_http(origin, ApiHttpRequestV1(method: "GET", path: "/v1/capabilities?include=all", caller_principal: "", tenant_id: "", expected_revision: -1, idempotency_key: "", correlation_id: "", body: ""))
+
+    val denied_empty = router.handle_http(origin, ApiHttpRequestV1(method: "GET", path: "/v1/projects/simple/issues/ISSUE-1", caller_principal: "", tenant_id: "acme", expected_revision: -1, idempotency_key: "", correlation_id: "c1", body: ""))
+    val denied_mallory = router.handle_http(origin, ApiHttpRequestV1(method: "POST", path: "/v1/projects/simple/issues", caller_principal: "mallory", tenant_id: "acme", expected_revision: -1, idempotency_key: "", correlation_id: "c2", body: "{" + "\"title\":\"bad\"" + "}"))
+
+    val created_issue = router.handle_http(origin, ApiHttpRequestV1(method: "POST", path: "/v1/projects/simple/issues", caller_principal: "alice", tenant_id: "acme", expected_revision: -1, idempotency_key: "k-iss", correlation_id: "c3", body: "{" + "\"title\":\"Fix SPK router\",\"bug_id\":\"BUG-9\"" + "}"))
+    val fetched_issue = router.handle_http(origin, ApiHttpRequestV1(method: "GET", path: "/v1/projects/simple/issues/ISSUE-2?expand=full", caller_principal: "devhub-bot", tenant_id: "acme", expected_revision: -1, idempotency_key: "", correlation_id: "c4", body: ""))
+    val missing_issue = router.handle_http(origin, ApiHttpRequestV1(method: "GET", path: "/v1/projects/simple/issues/ISSUE-999", caller_principal: "alice", tenant_id: "acme", expected_revision: -1, idempotency_key: "", correlation_id: "c5", body: ""))
+
+    val wiki_new = router.handle_http(origin, ApiHttpRequestV1(method: "PUT", path: "/v1/projects/simple/wiki/api-notes", caller_principal: "alice", tenant_id: "acme", expected_revision: 0, idempotency_key: "k-w1", correlation_id: "c6", body: "{" + "\"markdown\":\"# v1\"" + "}"))
+    val wiki_edit = router.handle_http(origin, ApiHttpRequestV1(method: "PUT", path: "/v1/projects/simple/wiki/api-notes", caller_principal: "alice", tenant_id: "acme", expected_revision: 1, idempotency_key: "k-w2", correlation_id: "c7", body: "{" + "\"markdown\":\"# v2\"" + "}"))
+    val wiki_stale = router.handle_http(origin, ApiHttpRequestV1(method: "PUT", path: "/v1/projects/simple/wiki/api-notes", caller_principal: "alice", tenant_id: "acme", expected_revision: 1, idempotency_key: "k-w3", correlation_id: "c8", body: "{" + "\"markdown\":\"# stale\"" + "}"))
+    val wiki_nested_new = router.handle_http(origin, ApiHttpRequestV1(method: "PUT", path: "/v1/projects/simple/wiki/Guides/Build", caller_principal: "alice", tenant_id: "acme", expected_revision: 0, idempotency_key: "k-w4", correlation_id: "c8b", body: "{" + "\"markdown\":\"# Build Guide v1\"" + "}"))
+    val wiki_nested_edit = router.handle_http(origin, ApiHttpRequestV1(method: "PUT", path: "/v1/projects/simple/wiki/Guides/Build", caller_principal: "alice", tenant_id: "acme", expected_revision: 1, idempotency_key: "k-w5", correlation_id: "c8c", body: "{" + "\"markdown\":\"# Build Guide v2\"" + "}"))
+    val _priv = router.wiki.create_page("project", "simple/private-runbook", "# secret", ["alice"])
+    val wiki_acl_denied = router.handle_http(origin, ApiHttpRequestV1(method: "PUT", path: "/v1/projects/simple/wiki/private-runbook", caller_principal: "devhub-bot", tenant_id: "acme", expected_revision: 1, idempotency_key: "k-w6", correlation_id: "c8d", body: "{" + "\"markdown\":\"# hijack\"" + "}"))
+    val escaped_issue = router.handle_http(origin, ApiHttpRequestV1(method: "POST", path: "/v1/projects/simple/issues", caller_principal: "alice", tenant_id: "acme", expected_revision: -1, idempotency_key: "k-esc", correlation_id: "c8e", body: "{" + "\"title\":\"Line\\\\nTab\\tEnd\"" + "}"))
+    val esc_title_ok = escaped_issue.body.contains("Line\\\\nTab\\tEnd")
+
+    "health={health.status}:{health.body.contains(\"simple.dev-server-health/v1\")};caps={caps.status}:{caps.body.contains(\"operationCount\\\":9\")};empty={denied_empty.status}:{denied_empty.error_code};mallory={denied_mallory.status}:{denied_mallory.error_code};iss_post={created_issue.status}:{created_issue.body.contains(\"ISSUE-2\")};iss_get={fetched_issue.status}:{fetched_issue.body.contains(\"Fix SPK router\")};iss_404={missing_issue.status}:{missing_issue.error_code};wiki_new={wiki_new.status}:{wiki_new.body.contains(\"revision\\\":1\")};wiki_edit={wiki_edit.status}:{wiki_edit.body.contains(\"revision\\\":2\")};wiki_stale={wiki_stale.status}:{wiki_stale.error_code};wiki_nested={wiki_nested_new.status}:{wiki_nested_new.body.contains(\"simple/Guides/Build\")}:{wiki_nested_edit.status}:{wiki_nested_edit.body.contains(\"revision\\\":2\")};wiki_acl={wiki_acl_denied.status}:{wiki_acl_denied.error_code};esc_rt={escaped_issue.status}:{esc_title_ok}"
+
+# @step: Dispatch trace, files upload, messenger room, meeting join, SCV delivery, orchestrator plan, and SSE events
+fn verify_api_router_services_and_sse() -> text:
+    var router = DevServerApiRouterV1.new_seeded_local_v1()
+    val origin = "http://127.0.0.1:8780"
+
+    val trace = router.handle_http(origin, ApiHttpRequestV1(method: "GET", path: "/v1/projects/simple/trace/REQ-SDS-008?mode=rollup", caller_principal: "alice", tenant_id: "acme", expected_revision: -1, idempotency_key: "", correlation_id: "c9", body: ""))
+    val upload = router.handle_http(origin, ApiHttpRequestV1(method: "POST", path: "/v1/projects/simple/files/uploads", caller_principal: "alice", tenant_id: "acme", expected_revision: -1, idempotency_key: "k-up", correlation_id: "c10", body: "{" + "\"path\":\"logs/repro.log\",\"expected_bytes\":128,\"expected_sha256\":\"abc\"" + "}"))
+    val chat_ok = router.handle_http(origin, ApiHttpRequestV1(method: "POST", path: "/v1/rooms/room-1/messages", caller_principal: "alice", tenant_id: "acme", expected_revision: -1, idempotency_key: "k-chat", correlation_id: "c11", body: "{" + "\"client_message_id\":\"cm-1\",\"body\":\"hello room\"" + "}"))
+    val chat_rev = router.handle_http(origin, ApiHttpRequestV1(method: "POST", path: "/v1/rooms/room-1/messages", caller_principal: "devhub-bot", tenant_id: "acme", expected_revision: -1, idempotency_key: "k-chat2", correlation_id: "c12", body: "{" + "\"client_message_id\":\"cm-2\",\"body\":\"nonmember\"" + "}"))
+    val mtg = router.handle_http(origin, ApiHttpRequestV1(method: "POST", path: "/v1/meetings/mtg-1/join", caller_principal: "alice", tenant_id: "acme", expected_revision: -1, idempotency_key: "k-mtg", correlation_id: "c13", body: "{" + "}"))
+    val deliv = router.handle_http(origin, ApiHttpRequestV1(method: "GET", path: "/v1/projects/simple/deliveries/deliv-1", caller_principal: "alice", tenant_id: "acme", expected_revision: -1, idempotency_key: "", correlation_id: "c14", body: ""))
+    val plan = router.handle_http(origin, ApiHttpRequestV1(method: "POST", path: "/v1/projects/simple/plans", caller_principal: "alice", tenant_id: "acme", expected_revision: -1, idempotency_key: "k-plan", correlation_id: "c15", body: "{" + "\"workload_id\":\"api-gw\",\"desired_image_digest\":\"sha256:v2\"" + "}"))
+    val events = router.handle_http(origin, ApiHttpRequestV1(method: "GET", path: "/v1/projects/simple/operations/op-2/events?follow=1", caller_principal: "alice", tenant_id: "acme", expected_revision: -1, idempotency_key: "", correlation_id: "c16", body: ""))
+
+    "trace={trace.status}:{trace.body.contains(\"aggregateState\\\":\\\"incomplete_planned\")};upload={upload.status}:{upload.body.contains(\"uploadId\\\":\\\"upl-1\")};chat_ok={chat_ok.status}:{chat_ok.body.contains(\"seq\\\":1\")};chat_rev={chat_rev.status}:{chat_rev.error_code};mtg={mtg.status}:{mtg.body.contains(\"grant\\\":\\\"grant-\")};deliv={deliv.status}:{deliv.body.contains(\"deliv-1\")};plan={plan.status}:{plan.body.contains(\"planId\") and plan.body.contains(\"planSha256\")};sse={events.status}:{events.content_type.starts_with(\"text/event-stream\")}:{events.body.contains(\"event: job-status\")}"
+
+describe "SPK Service Package & DevServer REST API Router":
+
+    it "builds and inspects service, cli, and composition .spk archives, rejects WebSwa, and installs manifests":
+        # @req REQ-SDS-004
+        # @capture(exec): SPK shape descriptor mapping, SHA-256 parity, and ManagedServiceHostV1 install results
+        step("Build, inspect, and install service, cli, and composition .spk packages while rejecting WebSwa")
+        val out = verify_spk_shapes_manifest_and_sha256()
+        expect(out).to_contain("paths=META-SPK/service_manifest.sdn|META-SPK/cli_manifest.sdn|META-SPK/composition.sdn") # oracle: all 3 SPK descriptor paths match policy
+        expect(out).to_contain("web=SPK_SHAPE_MUST_NOT_BE_WEB_SWA") # oracle: WebSwa rejected for SPK archive helpers
+        expect(out).to_contain("shapes=service,cli,composition") # oracle: inspected archives preserve exact shape code
+        expect(out).to_contain("sha_len=64") # oracle: canonical SHA-256 hex digest is 64 chars
+        expect(out).to_contain("sha_eq=true") # oracle: SHA-256 digest is deterministic across inspections
+        expect(out).to_contain("ext=spk") # oracle: converted ServiceManifestV1 sets spk archive_ext
+        expect(out).to_contain("install_gens=2,1") # oracle: converted manifests install cleanly in ManagedServiceHostV1
+
+    it "rejects missing META-SPK descriptors, conflicting shape descriptors, and path traversal entries":
+        # @req REQ-SDS-004
+        # @capture(exec): SPK fail-closed inspection error codes
+        step("Inspect malformed .spk ZIP payloads lacking descriptors, carrying dual descriptors, or containing traversal names")
+        val out = verify_spk_rejection_guards()
+        expect(out).to_contain("miss=SPK_DESCRIPTOR_MISSING") # oracle: missing META-SPK/*.sdn rejected
+        expect(out).to_contain("conf=SPK_CONFLICTING_DESCRIPTORS") # oracle: conflicting META-SPK/*.sdn shape descriptors rejected
+        expect(out).to_contain("dotdot=SPK_PATH_TRAVERSAL") # oracle: .. entry name rejected
+        expect(out).to_contain("bs=SPK_PATH_TRAVERSAL") # oracle: backslash entry name rejected
+        expect(out).to_contain("pct=SPK_PATH_TRAVERSAL") # oracle: %2e encoded traversal rejected
+
+    it "serves /health and /v1/capabilities, enforces caller admission, and handles Tracker issues and Wiki revisions":
+        # @req REQ-SDS-005
+        # @req REQ-SDS-006
+        # @req REQ-SDS-008
+        # @capture(exec): HTTP health, capability discovery, caller admission, Tracker, and Wiki outputs
+        step("Exercise /health, /v1/capabilities, caller admission denials, Tracker create/get/404, and Wiki create/edit/conflict")
+        val out = verify_api_router_auth_health_and_tracker_wiki()
+        expect(out).to_contain("health=200:true") # oracle: GET /health returns 200 SDN health report
+        expect(out).to_contain("caps=200:true") # oracle: GET /v1/capabilities strips query string and returns 9-op JSON
+        expect(out).to_contain("empty=403:CALLER_NOT_PERMITTED") # oracle: missing caller_principal rejected on protected route
+        expect(out).to_contain("mallory=403:CALLER_NOT_PERMITTED") # oracle: unpermitted caller rejected on protected route
+        expect(out).to_contain("iss_post=200:true") # oracle: POST issues creates ISSUE-2
+        expect(out).to_contain("iss_get=200:true") # oracle: GET issues/ISSUE-2 retrieves created issue
+        expect(out).to_contain("iss_404=404:ISSUE_NOT_FOUND") # oracle: unknown issue returns 404 ISSUE_NOT_FOUND
+        expect(out).to_contain("wiki_new=200:true") # oracle: PUT wiki creates new page at revision 1
+        expect(out).to_contain("wiki_edit=200:true") # oracle: PUT wiki with matching expected_revision advances to revision 2
+        expect(out).to_contain("wiki_stale=409:WIKI_BASE_REVISION_CONFLICT") # oracle: stale expected_revision rejected with 409
+        expect(out).to_contain("wiki_nested=200:true:200:true") # oracle: multi-segment Wiki route PUT /wiki/Guides/Build creates and edits nested path
+        expect(out).to_contain("wiki_acl=403:WIKI_ACCESS_DENIED") # oracle: per-page Wiki ACL denies unauthorized caller via edit_page_authorized
+        expect(out).to_contain("esc_rt=200:true") # oracle: single-pass JSON unescape/escape preserves literal \\n and escapes tab
+
+    it "routes Caret trace, file uploads, messenger, meetings, SCV deliveries, orchestrator plans, and SSE events":
+        # @req REQ-SDS-008
+        # @req REQ-SDS-009
+        # @req REQ-SDS-010
+        # @req REQ-SDS-011
+        # @req REQ-SDS-013
+        # @capture(exec): REST and SSE outputs across trace, files, chat, meetings, SCV, and orchestrator
+        step("Dispatch Caret trace rollup, multipart upload, chat send/revocation, meeting join, SCV job, plan create, and SSE stream")
+        val out = verify_api_router_services_and_sse()
+        expect(out).to_contain("trace=200:true") # oracle: Caret trace rollup returns incomplete_planned aggregateState
+        expect(out).to_contain("upload=200:true") # oracle: multipart upload returns uploadId
+        expect(out).to_contain("chat_ok=200:true") # oracle: room member alice receives seq=1
+        expect(out).to_contain("chat_rev=403:MEMBERSHIP_REVOKED") # oracle: non-member devhub-bot blocked with MEMBERSHIP_REVOKED
+        expect(out).to_contain("mtg=200:true") # oracle: meeting join returns signed grant
+        expect(out).to_contain("deliv=200:true") # oracle: SCV delivery lookup returns seeded job
+        expect(out).to_contain("plan=200:true") # oracle: Orchestrator plan creation returns planId and planSha256
+        expect(out).to_contain("sse=200:true:true") # oracle: operation events return 200 text/event-stream SSE frames

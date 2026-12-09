@@ -107,3 +107,15 @@ Attribution: mac-todo lane, 2026-09-17, host Apple M4 (the only host that can
 exercise this probe). Same shape as the DirectX precedent in PR #1037
 (`doc/08_tracking/todo/gpu_directx_provider_probe_never_exercised_2026-09-06.md`):
 row stays open with transcript + root cause recorded.
+
+## 2026-12-09 Apple M4 Native Verification (TODOs 173, 316, 292-296)
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `25F71`, load `6.68 7.85 9.03`).
+- **Artifacts:** `build/sffi/libspl_metal.dylib` (SHA-256 `07215bfe5ea95898ecfe81261936b17ab1af1b790797f36d44f2021fba2f264a`), native probe `tmp/w3_metal_native_verify` (SHA-256 `4c1a0fd5df769b6cb17c01320f69906fa0632643fc8910aed9a923612036f680`).
+- **Live probe result (`./tmp/w3_metal_native_verify`):**
+  - `[1] probe available=true device=Apple M4 type=metal3 id=4294968225 phases=true fence=true ts=true grade=full`
+  - `[1b] shared_event sig=true wait_ev=true val=42 phases sub=1 done=7 ret=15` (`addCompletedHandler` + `MTLSharedEvent`)
+  - `[1c] timed_compute ok=true phases=15 t0=838188097057458 t1=838188097064083 delta=6625 gpu_start_ns=838188097057416 gpu_end_ns=838188097064041 v0=1 v63=631` (`MTLCounterSampleBuffer` / GPU timestamps)
+  - `FAILURES=0` across 3 runs.
+- **Interpreter check:** `test/01_unit/lib/gc_async_mut/gpu/engine2d/gpu_provider_probes_spec.spl` `6/6 ok` (`EXIT=0`, `SIMPLE_EXECUTION_MODE=interpret`; `simple_test_runner` hit bounded 512 KiB stderr capture truncation from `[WARN] [E-MC-REP-001]`).
+- **Disposition:** TODOs `173, 316, 293, 294, 295, 296` resolved on Apple M4 via dynamic `build/sffi/libspl_metal.dylib`; `292` (Xcode `.gputrace` GUI capture artifact vs compute/timestamp probe) remains documented as native compute/probe evidence without `.gputrace`.

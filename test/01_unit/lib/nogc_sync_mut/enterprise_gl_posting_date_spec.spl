@@ -1,0 +1,260 @@
+"""
+## Purpose and audience
+Purpose: prove the general ledger records a posting date per journal line and
+answers "balance of this account as of date D", so a month can be reconciled
+after later entries have been posted. Audience: maintainers of the enterprise
+finance lane and of the WP-26 personal-finance pack
+(`personal_finance_month_end_spec.spl`, `reconcile_month`).
+
+# GL posting dates and as-of balances
+
+Gap 1 of `doc/08_tracking/bug/wp26_app_family_gaps_2026-12-09.md`: the
+`journal` rows carried no date, so reconciling November after a December
+posting reported the as-of-now balance (260000) instead of November's
+(170000).
+
+## Contract pinned here
+
+| Invariant | Oracle |
+|-----------|--------|
+| as-of balance | 100000 + 100000 - 30000 posted in November, 90000 in December: as of 2026-11-30T23:59:59Z the checking balance is 170000; today it is 260000 |
+| inclusive bound | a line dated exactly at the as-of epoch is in; one second later is out |
+| reversal in a later period | a November entry reversed in December still counts in November, nets to 0 in December |
+| operational pairs | two `gl_post_pair` postings under the same order id on different days are split by date |
+| undated lines are not guessed | an undated `gl_post` line is reported in `undated_lines` and left out of the as-of balance; the as-of-now `gl_account_balance_of` still includes it (existing callers unchanged) |
+| closed period | a dated entry at or before the latest closed period is denied `invalid-transition` and writes nothing; a replay of an earlier accepted post still returns `duplicate-key` |
+| reversal ordering | a dated reversal earlier than its dated original is denied `invalid-record`; the same second is allowed; an undated `gl_reverse` is counted in `undated_lines`, never netted into an as-of balance |
+| read-only grant | `gl.journal.read` lets finance and admin read; sales cannot read; nobody but finance/admin may post |
+
+Epochs are UTC seconds, the `posted_at_epoch` convention the period lock
+(`records.period_latest_close`, `fin_period_close`) already uses.
+
+## Operator workflow
+`SIMPLE_TIMEOUT_SECONDS=900 src/compiler_rust/target/bootstrap/simple run test/01_unit/lib/nogc_sync_mut/enterprise_gl_posting_date_spec.spl`
+and read the `SPEC FILE VERDICT` line.
+
+## Compatibility and limitations
+Journal rows written before this change (or by a vertical that never ran
+`gl_setup`) are undated; the as-of read counts them in `undated_lines`.
+"""
+# Lifecycle: doc/08_tracking/bug/wp26_app_family_gaps_2026-12-09.md (gap 1)
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_delete, dir_create_all}
+use std.nogc_sync_mut.enterprise_store.store.{
+    EnterpriseStore, store_open, store_close, store_rows, uow_begin, uow_commit
+}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope
+}
+use std.nogc_sync_mut.enterprise_finance.finance.{fin_setup, fin_period_close}
+use std.nogc_sync_mut.enterprise_gl.gl.{
+    gl_setup, gl_post, gl_post_at, gl_post_pair, gl_reverse, gl_reverse_at, GlLine,
+    gl_account_balance_of, gl_account_balance_as_of, gl_account_balance_as_of_read,
+    gl_role_allows
+}
+
+# oracle: `date -u -d <date> +%s`
+val NOV_01: i64 = 1793491200   # 2026-11-01T00:00:00Z
+val NOV_15: i64 = 1794700800   # 2026-11-15T00:00:00Z
+val NOV_20: i64 = 1795132800   # 2026-11-20T00:00:00Z
+val NOV_END: i64 = 1796083199  # 2026-11-30T23:59:59Z
+val DEC_05: i64 = 1796428800   # 2026-12-05T00:00:00Z
+
+fn db_path(name: text) -> text:
+    "build/test-artifacts/gl_dates_" + name + ".db"
+
+fn tenant_a() -> TenantContext:
+    TenantContext(tenant_id: "tenant-a", name: "Alpha Trading")
+
+fn tenant_b() -> TenantContext:
+    TenantContext(tenant_id: "tenant-b", name: "Beta Retail")
+
+fn cfo_a() -> ActorContext:
+    ActorContext(actor_id: "cfo-1", role: "finance")
+
+fn session_for(who: ActorContext, tenant: TenantContext) -> SessionContext:
+    SessionContext(token: "tok-" + who.actor_id, actor_id: who.actor_id, tenant_id: tenant.tenant_id, active: true)
+
+fn env(key: text) -> CommandEnvelope:
+    CommandEnvelope(request_id: "req-" + key, idempotency_key: key, action: "gl.journal.post", payload: "")
+
+fn fresh_store(name: text) -> EnterpriseStore:
+    dir_create_all("build/test-artifacts")
+    if file_exists(db_path(name)):
+        file_delete(db_path(name))
+    val store = store_open(db_path(name))
+    fin_setup(store)
+    gl_setup(store)
+    store
+
+# A checking-account movement: positive = money in (debit checking).
+fn checking(amount: i64, other: text) -> [GlLine]:
+    if amount > 0:
+        return [GlLine(account: "checking", debit_cents: amount, credit_cents: 0),
+            GlLine(account: other, debit_cents: 0, credit_cents: amount)]
+    [GlLine(account: other, debit_cents: -amount, credit_cents: 0),
+        GlLine(account: "checking", debit_cents: 0, credit_cents: -amount)]
+
+fn post_at(store: EnterpriseStore, t: TenantContext, id: text, amount: i64, other: text, epoch: i64) -> text:
+    val who = cfo_a()
+    gl_post_at(store, session_for(who, t), t, who, env(t.tenant_id + id), id, checking(amount, other), epoch).reason
+
+fn journal_rows(store: EnterpriseStore) -> i64:
+    store_rows(store, "journal", "id, tenant_id, order_id, account, side, amount_cents").len()
+
+# @manual_section: GL posting dates
+describe "the ledger answers a balance as of a past date":
+    it "reconciles November at 170000 after a December posting brings checking to 260000":
+        # @req REQ-WP26-GAP1-001
+        val store = fresh_store("repro")
+        val t = tenant_a()
+        step("Post November: opening 100000, income 100000, expense 30000")
+        expect(post_at(store, t, "open", 100000, "equity", NOV_01)).to_equal("accepted")
+        expect(post_at(store, t, "pay", 100000, "income", NOV_15)).to_equal("accepted")
+        expect(post_at(store, t, "rent", -30000, "expense", NOV_20)).to_equal("accepted")
+
+        step("Post December: income 90000")
+        expect(post_at(store, t, "dec-pay", 90000, "income", DEC_05)).to_equal("accepted")
+
+        # @capture(statistics): as-of-November and as-of-now checking balances
+        step("Read checking as of the November statement's month end")
+        val nov = gl_account_balance_as_of(store, "tenant-a", "checking", NOV_END)
+        expect(nov.balance_cents).to_equal(170000)  # oracle: 100000 + 100000 - 30000
+        expect(nov.undated_lines).to_equal(0)
+        expect(gl_account_balance_of(store, "tenant-a", "checking")).to_equal(260000)  # oracle: 170000 + 90000
+        expect(gl_account_balance_as_of(store, "tenant-a", "checking", DEC_05).balance_cents).to_equal(260000)  # oracle: everything is on or before Dec 5
+        store_close(store)
+
+describe "as-of reads generalise over bounds, reversals, pairs, undated lines and periods":
+    it "includes a line at the exact as-of second and excludes the next second":
+        # @req REQ-WP26-GAP1-002
+        val store = fresh_store("bound")
+        val t = tenant_a()
+        post_at(store, t, "edge", 500, "income", NOV_END)
+        step("Bound is inclusive")
+        expect(gl_account_balance_as_of(store, "tenant-a", "checking", NOV_END).balance_cents).to_equal(500)  # oracle: posted_at <= as_of
+        expect(gl_account_balance_as_of(store, "tenant-a", "checking", NOV_END - 1).balance_cents).to_equal(0)  # oracle: posted one second after
+        step("Before any posting the balance is 0; other tenants see nothing")
+        expect(gl_account_balance_as_of(store, "tenant-a", "checking", NOV_01).balance_cents).to_equal(0)
+        expect(gl_account_balance_as_of(store, "tenant-b", "checking", DEC_05).balance_cents).to_equal(0)  # oracle: tenant isolation
+        store_close(store)
+
+    it "keeps a November entry in November when it is reversed in December":
+        # @req REQ-WP26-GAP1-003
+        val store = fresh_store("reverse")
+        val t = tenant_a()
+        val who = cfo_a()
+        post_at(store, t, "dup", 7000, "income", NOV_15)
+        step("Reverse it on December 5")
+        expect(gl_reverse_at(store, session_for(who, t), t, who, env("rev"), "dup-rev", "dup", DEC_05).reason).to_equal("accepted")
+        # @capture(statistics): balances either side of the reversal date
+        expect(gl_account_balance_as_of(store, "tenant-a", "checking", NOV_END).balance_cents).to_equal(7000)  # oracle: original only
+        expect(gl_account_balance_as_of(store, "tenant-a", "checking", DEC_05).balance_cents).to_equal(0)  # oracle: 7000 - 7000
+        store_close(store)
+
+    it "dates two operational pairs under one order id separately":
+        # @req REQ-WP26-GAP1-004
+        val store = fresh_store("pairs")
+        step("A sale on Nov 15 and a refund on Dec 5 under the same order id")
+        uow_begin(store)
+        assert_true(gl_post_pair(store, "tenant-a", "order-1", "checking", "sales_revenue", 2500, NOV_15))
+        assert_true(gl_post_pair(store, "tenant-a", "order-1", "sales_revenue", "checking", 400, DEC_05))
+        uow_commit(store)
+        expect(gl_account_balance_as_of(store, "tenant-a", "checking", NOV_END).balance_cents).to_equal(2500)  # oracle: sale only
+        expect(gl_account_balance_as_of(store, "tenant-a", "checking", DEC_05).balance_cents).to_equal(2100)  # oracle: 2500 - 400
+        expect(gl_account_balance_of(store, "tenant-a", "checking")).to_equal(2100)  # oracle: unchanged as-of-now read
+        store_close(store)
+
+    it "reports an undated line instead of guessing its period":
+        # @req REQ-WP26-GAP1-005
+        val store = fresh_store("undated")
+        val t = tenant_a()
+        val who = cfo_a()
+        post_at(store, t, "dated", 1000, "income", NOV_15)
+        step("Post through the original undated gl_post")
+        expect(gl_post(store, session_for(who, t), t, who, env("u"), "undated", checking(300, "income")).reason).to_equal("accepted")
+        val nov = gl_account_balance_as_of(store, "tenant-a", "checking", NOV_END)
+        expect(nov.balance_cents).to_equal(1000)  # oracle: dated line only
+        expect(nov.undated_lines).to_equal(1)  # oracle: one checking line without a date
+        expect(gl_account_balance_of(store, "tenant-a", "checking")).to_equal(1300)  # oracle: existing read includes all lines
+        step("A non-positive date is refused by gl_post_at")
+        expect(post_at(store, t, "zero", 5, "income", 0)).to_equal("invalid-record")
+        store_close(store)
+
+    it "refuses a dated entry inside a closed period and writes nothing":
+        # @req REQ-WP26-GAP1-006
+        val store = fresh_store("closed")
+        val t = tenant_a()
+        val who = cfo_a()
+        post_at(store, t, "nov", 1000, "income", NOV_15)
+        step("Close November")
+        expect(fin_period_close(store, session_for(who, t), t, who, env("close"), NOV_END, DEC_05).reason).to_equal("accepted")
+        val before = journal_rows(store)
+        step("A late November entry is denied; a December one is accepted")
+        expect(post_at(store, t, "late", 50, "income", NOV_20)).to_equal("invalid-transition")
+        expect(journal_rows(store)).to_equal(before)  # oracle: refusal writes no row
+        expect(post_at(store, t, "dec", 50, "income", DEC_05)).to_equal("accepted")
+        expect(gl_account_balance_as_of(store, "tenant-a", "checking", NOV_END).balance_cents).to_equal(1000)  # oracle: closed month unchanged
+        step("Replaying the original November post after the close returns its recorded result")
+        expect(post_at(store, t, "nov", 1000, "income", NOV_15)).to_equal("duplicate-key")
+        store_close(store)
+
+    it "refuses a reversal dated before the entry it reverses":
+        # @req REQ-WP26-GAP1-008
+        val store = fresh_store("rev_before")
+        val t = tenant_a()
+        val who = cfo_a()
+        post_at(store, t, "e1", 5000, "income", DEC_05)
+        val before = journal_rows(store)
+        # @capture(statistics): reversal verdict and November / December balances
+        step("A Nov-15 reversal of a Dec-5 entry is denied and writes nothing")
+        expect(gl_reverse_at(store, session_for(who, t), t, who, env("rv"), "e1-rev", "e1", NOV_15).reason).to_equal("invalid-record")
+        expect(journal_rows(store)).to_equal(before)  # oracle: refusal writes no row
+        expect(gl_account_balance_as_of(store, "tenant-a", "checking", NOV_END).balance_cents).to_equal(0)  # oracle: nothing posted in November
+        expect(gl_account_balance_as_of(store, "tenant-a", "checking", DEC_05).balance_cents).to_equal(5000)  # oracle: original only
+        store_close(store)
+
+    it "accepts a same-second reversal and reports an undated reversal instead of netting it":
+        # @req REQ-WP26-GAP1-009
+        val store = fresh_store("rev_gen")
+        val t = tenant_a()
+        val who = cfo_a()
+        post_at(store, t, "a", 800, "income", NOV_15)
+        post_at(store, t, "b", 300, "income", NOV_15)
+        step("A reversal at exactly the original's epoch is accepted and nets to 0 from then on")
+        expect(gl_reverse_at(store, session_for(who, t), t, who, env("ra"), "a-rev", "a", NOV_15).reason).to_equal("accepted")
+        expect(gl_account_balance_as_of(store, "tenant-a", "checking", NOV_15).balance_cents).to_equal(300)  # oracle: 800 - 800 + 300
+        step("One second before the original is refused")
+        expect(gl_reverse_at(store, session_for(who, t), t, who, env("rb"), "b-rev", "b", NOV_15 - 1).reason).to_equal("invalid-record")
+        step("Undated gl_reverse of a dated entry stays out of as-of balances and is counted as undated")
+        expect(gl_reverse(store, session_for(who, t), t, who, env("rb2"), "b-rev", "b").reason).to_equal("accepted")
+        val nov = gl_account_balance_as_of(store, "tenant-a", "checking", NOV_END)
+        expect(nov.balance_cents).to_equal(300)  # oracle: undated reversal is not guessed into November
+        expect(nov.undated_lines).to_equal(1)  # oracle: the reversal's checking line
+        expect(gl_account_balance_of(store, "tenant-a", "checking")).to_equal(0)  # oracle: as-of-now read nets everything
+        store_close(store)
+
+describe "the read-only ledger grant":
+    it "lets finance and admin read as-of balances without posting and refuses other roles":
+        # @req REQ-WP26-GAP1-007
+        val store = fresh_store("read_grant")
+        val t = tenant_a()
+        post_at(store, t, "nov", 1200, "income", NOV_15)
+        step("The read action is granted to finance and admin only")
+        assert_true(gl_role_allows("finance", "gl.journal.read"))
+        assert_true(gl_role_allows("admin", "gl.journal.read"))
+        assert_false(gl_role_allows("sales", "gl.journal.read"))
+        assert_false(gl_role_allows("procurement", "gl.journal.read"))
+        step("A finance session reads; a sales session and a foreign-tenant session do not")
+        val cfo = cfo_a()
+        val ok = gl_account_balance_as_of_read(store, session_for(cfo, t), t, cfo, "checking", NOV_END)
+        assert_true(ok.ok)
+        expect(ok.balance_cents).to_equal(1200)  # oracle: the one November line
+        val clerk = ActorContext(actor_id: "clerk-1", role: "sales")
+        val no = gl_account_balance_as_of_read(store, session_for(clerk, t), t, clerk, "checking", NOV_END)
+        assert_false(no.ok)
+        expect(no.balance_cents).to_equal(0)
+        val other = gl_account_balance_as_of_read(store, session_for(cfo, tenant_b()), t, cfo, "checking", NOV_END)
+        assert_false(other.ok)
+        store_close(store)

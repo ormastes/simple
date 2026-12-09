@@ -1,0 +1,220 @@
+# reason: HTTP remote client exposes bounded timeouts, expected revisions, and HTTP status wire scalars
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# Bidirectional DevHub Remote Client (Plan section 5 / SDS-C5).
+
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use app.dev_server.types_v1.*
+use app.dev_server.identity_and_devhub_v1.{OperationSpecV1, canonical_operation_catalog_v1}
+
+@allow(primitive_api)
+pub struct DevHubClientConfigV1:
+    host_addr: text
+    caller_principal: text
+    session_id: text
+    csrf_token: text
+    timeout_ms: i64
+
+@allow(primitive_api)
+pub struct DevHubHttpExchangeV1:
+    status: i64
+    content_type: text
+    body: text
+
+fn _sdn_escape(raw: text) -> text:
+    raw.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+fn _has_crlf(raw: text) -> bool:
+    raw.contains("\r") or raw.contains("\n")
+
+fn _parse_nonneg_int(raw: text) -> i64:
+    val blen = raw.byte_len()
+    if blen <= 0:
+        return -1
+    var i: i64 = 0
+    while i < blen:
+        val b = raw.byte_at(i)
+        if b < 48 or b > 57:
+            return -1
+        i = i + 1
+    raw.to_int() ?? -1
+
+fn _safe_path_segment(value: text, allow_slash: bool) -> Result<text, text>:
+    if not valid_safe_token_v1(value, 256):
+        return Err("INVALID_PATH_SEGMENT:" + value)
+    if value.contains("..") or value.starts_with("/"):
+        return Err("INVALID_PATH_SEGMENT:" + value)
+    if not allow_slash and value.contains("/"):
+        return Err("INVALID_PATH_SEGMENT:" + value)
+    Ok(value)
+
+pub class DevHubSimpleServerClientV1:
+    cfg: DevHubClientConfigV1
+
+    pub static fn new(cfg: DevHubClientConfigV1) -> DevHubSimpleServerClientV1:
+        DevHubSimpleServerClientV1(cfg: cfg)
+
+    pub fn format_http_request(method: text, path: text, expected_rev: i64, body: text) -> text:
+        val clen = body.byte_len()
+        val headers = [
+            "{method} {path} HTTP/1.1",
+            "Host: {self.cfg.host_addr}",
+            "X-Caller-Principal: {self.cfg.caller_principal}",
+            "X-Session-Id: {self.cfg.session_id}",
+            "X-Csrf-Token: {self.cfg.csrf_token}",
+            "X-Expected-Revision: {expected_rev}",
+            "Content-Length: {clen}",
+            "Connection: close"
+        ]
+        headers.join("\r\n") + "\r\n\r\n" + body
+
+    pub fn parse_http_response(raw: text) -> Result<DevHubHttpExchangeV1, text>:
+        if raw.trim() == "":
+            return Err("MALFORMED_HTTP_RESPONSE:EMPTY")
+        var sep_idx = raw.index_of("\r\n\r\n") ?? -1
+        var sep_len: i64 = 4
+        var line_sep = "\r\n"
+        if sep_idx < 0:
+            sep_idx = raw.index_of("\n\n") ?? -1
+            sep_len = 2
+            line_sep = "\n"
+        if sep_idx < 0:
+            return Err("MALFORMED_HTTP_RESPONSE:MISSING_HEADER_TERMINATOR")
+
+        val head = raw.slice(0, sep_idx)
+        val body = raw.slice(sep_idx + sep_len, raw.byte_len())
+        val lines = head.split(line_sep)
+        if lines.len() == 0:
+            return Err("MALFORMED_HTTP_RESPONSE:MISSING_STATUS_LINE")
+
+        val status_line = lines[0].trim()
+        val sparts = status_line.split(" ")
+        if sparts.len() < 2 or not sparts[0].starts_with("HTTP/"):
+            return Err("MALFORMED_HTTP_RESPONSE:INVALID_STATUS_LINE")
+        val status = _parse_nonneg_int(sparts[1].trim())
+        if status < 100 or status > 599:
+            return Err("MALFORMED_HTTP_RESPONSE:INVALID_STATUS_CODE")
+
+        var content_type = ""
+        var declared_len: i64 = -1
+        var has_content_len = false
+        var i: i64 = 1
+        while i < lines.len():
+            val hline = lines[i].trim()
+            if hline != "":
+                val colon = hline.index_of(":") ?? -1
+                if colon <= 0:
+                    return Err("MALFORMED_HTTP_RESPONSE:INVALID_HEADER")
+                val key = hline.slice(0, colon).trim().to_lower()
+                val value = hline.slice(colon + 1, hline.byte_len()).trim()
+                if key == "content-type":
+                    content_type = value
+                elif key == "content-length":
+                    val parsed_len = _parse_nonneg_int(value)
+                    if parsed_len < 0:
+                        return Err("MALFORMED_HTTP_RESPONSE:INVALID_CONTENT_LENGTH")
+                    declared_len = parsed_len
+                    has_content_len = true
+            i = i + 1
+
+        if has_content_len:
+            if body.byte_len() < declared_len:
+                return Err("MALFORMED_HTTP_RESPONSE:TRUNCATED_BODY")
+            if body.byte_len() != declared_len:
+                return Err("MALFORMED_HTTP_RESPONSE:CONTENT_LENGTH_MISMATCH")
+
+        Ok(DevHubHttpExchangeV1(status: status, content_type: content_type, body: body))
+
+    pub fn request_raw(method: text, path: text, expected_rev: i64, body: text) -> Result<DevHubHttpExchangeV1, text>:
+        if self.cfg.host_addr.trim() == "":
+            return Err("HTTP_INVALID_HOST:EMPTY")
+        if _has_crlf(method) or _has_crlf(path) or _has_crlf(self.cfg.host_addr):
+            return Err("HTTP_INVALID_REQUEST_LINE_CRLF")
+        if _has_crlf(self.cfg.caller_principal) or _has_crlf(self.cfg.session_id) or _has_crlf(self.cfg.csrf_token):
+            return Err("HTTP_INVALID_HEADER_CRLF")
+        if not path.starts_with("/"):
+            return Err("HTTP_INVALID_PATH:" + path)
+
+        val req_text = self.format_http_request(method, path, expected_rev, body)
+        var stream = match TcpStream.connect(self.cfg.host_addr):
+            case Ok(s): s
+            case Err(e): return Err("HTTP_CONNECT_FAILED:" + e.message)
+
+        if self.cfg.timeout_ms > 0:
+            val _rt = stream.set_read_timeout(Some(self.cfg.timeout_ms))
+            val _wt = stream.set_write_timeout(Some(self.cfg.timeout_ms))
+
+        match stream.write_text(req_text):
+            case Err(e):
+                val _c = stream.close()
+                return Err("HTTP_WRITE_FAILED:" + e.message)
+            case Ok(_):
+                val _fl = stream.flush()
+
+        val raw_resp = match stream.read_text():
+            case Ok(txt): txt
+            case Err(e):
+                val _c = stream.close()
+                return Err("HTTP_READ_FAILED:" + e.message)
+
+        val _c = stream.close()
+        self.parse_http_response(raw_resp)
+
+    pub fn resolve_operation_or_error(operation_id: text) -> Result<OperationSpecV1, text>:
+        val catalog = canonical_operation_catalog_v1()
+        var alts: [text] = []
+        for spec in catalog:
+            if spec.operation_id == operation_id:
+                return Ok(spec)
+            alts.push(spec.operation_id)
+        Err("CAPABILITY_UNSUPPORTED:" + operation_id + ":alternatives=" + alts.join(","))
+
+    pub fn get_health() -> Result<DevHubHttpExchangeV1, text>:
+        self.request_raw("GET", "/health", -1, "")
+
+    pub fn get_capabilities() -> Result<DevHubHttpExchangeV1, text>:
+        self.request_raw("GET", "/v1/capabilities", -1, "")
+
+    pub fn create_issue(project: text, title: text) -> Result<DevHubHttpExchangeV1, text>:
+        val safe_p = _safe_path_segment(project, false)?
+        val spec = self.resolve_operation_or_error("issue.create")?
+        val path = spec.http_path.replace("{{p}}", safe_p)
+        val body = "{" + "\"title\":\"" + _sdn_escape(title) + "\"" + "}"
+        self.request_raw(spec.http_method, path, -1, body)
+
+    pub fn get_issue(project: text, issue_id: text) -> Result<DevHubHttpExchangeV1, text>:
+        val safe_p = _safe_path_segment(project, false)?
+        val safe_id = _safe_path_segment(issue_id, false)?
+        val spec = self.resolve_operation_or_error("issue.view")?
+        val path = spec.http_path.replace("{{p}}", safe_p).replace("{{id}}", safe_id)
+        self.request_raw(spec.http_method, path, -1, "")
+
+    pub fn put_wiki(project: text, page: text, base_rev: i64, markdown: text) -> Result<DevHubHttpExchangeV1, text>:
+        val safe_p = _safe_path_segment(project, false)?
+        val safe_page = _safe_path_segment(page, true)?
+        val spec = self.resolve_operation_or_error("wiki.edit")?
+        val path = spec.http_path.replace("{{p}}", safe_p).replace("{{page}}", safe_page)
+        self.request_raw(spec.http_method, path, base_rev, markdown)
+
+    pub fn get_trace(project: text, req_id: text) -> Result<DevHubHttpExchangeV1, text>:
+        val safe_p = _safe_path_segment(project, false)?
+        val safe_req = _safe_path_segment(req_id, false)?
+        val spec = self.resolve_operation_or_error("trace.view")?
+        val path = spec.http_path.replace("{{p}}", safe_p).replace("{{req}}", safe_req)
+        self.request_raw(spec.http_method, path, -1, "")
+
+    pub fn post_room_message(room_id: text, msg: text) -> Result<DevHubHttpExchangeV1, text>:
+        val safe_room = _safe_path_segment(room_id, false)?
+        val spec = self.resolve_operation_or_error("chat.send")?
+        val path = spec.http_path.replace("{{id}}", safe_room)
+        self.request_raw(spec.http_method, path, -1, msg)
+
+    pub fn join_meeting(meeting_id: text) -> Result<DevHubHttpExchangeV1, text>:
+        val safe_meeting = _safe_path_segment(meeting_id, false)?
+        val spec = self.resolve_operation_or_error("meeting.join")?
+        val path = spec.http_path.replace("{{id}}", safe_meeting)
+        self.request_raw(spec.http_method, path, -1, "")
+
+    pub fn post_plan(project: text, spec: text) -> Result<DevHubHttpExchangeV1, text>:
+        val safe_p = _safe_path_segment(project, false)?
+        self.request_raw("POST", "/v1/projects/{safe_p}/plans", -1, spec)

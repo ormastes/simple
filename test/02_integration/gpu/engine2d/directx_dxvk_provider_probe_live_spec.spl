@@ -1,0 +1,134 @@
+# @jit_spec_entry
+# @cover src/lib/gc_async_mut/gpu/engine2d/gpu_provider_probes.spl 80%
+# @cover src/lib/nogc_sync_mut/gpu/engine2d/sffi_directx.spl 80%
+# @cover src/runtime/spl_directx/spl_directx_linux_dxvk.c 80%
+# @tag: integration, gpu, engine2d, directx, dxvk, live
+"""Live DirectX-over-Vulkan (DXVK) provider probe and D3D11 RW-buffer integration spec.
+
+When run on a Linux host with built DXVK-native + libspl_directx.so and
+`SIMPLE_GPU_TEST=1`, qualifies:
+1. `engine2d_gpu_probe_directx()` reports `available=true`, `api_level=d3d11-dxvk`,
+   and real hardware adapter identity (`adapter:<id>`, `dxvk-adapter-<id>`).
+2. Live DXVK D3D11 device lifecycle, RW buffer alloc, bulk & offset H2D upload,
+   GPU-to-GPU copy, D2H readback + checksum verification, and D3D11_QUERY_EVENT
+   submission wait/poll/retire lifecycle through `libspl_directx.so`.
+"""
+
+use std.spec.*
+use std.io_runtime.{env_get}
+use std.nogc_sync_mut.env.platform.{is_windows}
+use std.common.gpu.engine2d.gpu_provider_conformance.{
+    ENGINE2D_GPU_API_LEVEL_DIRECTX,
+    ENGINE2D_GPU_PROVIDER_DIRECTX
+}
+use std.gc_async_mut.gpu.engine2d.gpu_provider_probes.{engine2d_gpu_probe_directx}
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{
+    directx_hardware_adapter_identity,
+    dx_sffi_init,
+    dx_sffi_is_available,
+    dx_sffi_adapter_count,
+    dx_sffi_create_device,
+    dx_sffi_device_identity,
+    dx_sffi_destroy_device,
+    dx_sffi_last_error,
+    dx_sffi_alloc_rw_buffer,
+    dx_sffi_upload_u32s,
+    dx_sffi_upload_u32s_offset,
+    dx_sffi_download_u32s_region,
+    dx_sffi_download_u32s_with_checksum,
+    dx_sffi_copy_buffer,
+    dx_sffi_free_buffer,
+    dx_sffi_begin_batch,
+    dx_sffi_submit_batch,
+    dx_sffi_poll_submission,
+    dx_sffi_wait_submission,
+    dx_sffi_retire_submission
+}
+
+describe "Engine2D DirectX/DXVK live hardware qualification":
+
+    it "returns an honest DirectX provider report shape in default CI environments":
+        step("Probe DirectX provider without assuming local DXVK build presence")
+        val report = engine2d_gpu_probe_directx()
+        expect(report.provider).to_equal(ENGINE2D_GPU_PROVIDER_DIRECTX)
+        expect(report.api_level).to_equal(ENGINE2D_GPU_API_LEVEL_DIRECTX)
+        if report.available:
+            expect(report.device_name).to_start_with("adapter:")
+            expect(report.device_type).to_equal("d3d11_hardware_adapter")
+            expect(report.probe_error).to_equal("")
+        else:
+            expect(report.probe_error.len()).to_be_greater_than(0)
+
+    it "qualifies engine2d_gpu_probe_directx on Linux DXVK with hardware adapter identity":
+        if is_windows() or env_get("SIMPLE_GPU_TEST") != "1":
+            print "[dxvk-live] skipped GPU hardware qualification (set SIMPLE_GPU_TEST=1 on Linux with DXVK)"
+            return
+        step("Run engine2d_gpu_probe_directx() against live libspl_directx.so -> DXVK -> Vulkan")
+        val report = engine2d_gpu_probe_directx()
+        print "[dxvk-probe] provider={report.provider} api_level={report.api_level} available={report.available} device_name={report.device_name} device_type={report.device_type} driver_identity={report.driver_identity} capabilities={report.capabilities} probe_error='{report.probe_error}'"
+        expect(report.provider).to_equal(ENGINE2D_GPU_PROVIDER_DIRECTX)
+        expect(report.api_level).to_equal("d3d11-dxvk")
+        expect(report.available).to_equal(true)
+        expect(report.device_name).to_start_with("adapter:")
+        expect(report.device_type).to_equal("d3d11_hardware_adapter")
+        expect(report.driver_identity).to_start_with("dxvk-adapter-")
+        expect(report.probe_error).to_equal("")
+        val id = directx_hardware_adapter_identity()
+        expect(id).to_be_greater_than(0)
+
+    it "executes live DXVK D3D11 RW buffer upload, copy, readback, and event-query submission":
+        if is_windows() or env_get("SIMPLE_GPU_TEST") != "1":
+            print "[dxvk-live] skipped live DXVK RW buffer test (set SIMPLE_GPU_TEST=1 on Linux with DXVK)"
+            return
+        step("Initialize DXVK D3D11 wrapper and verify hardware adapter count")
+        expect(dx_sffi_init()).to_equal(true)
+        expect(dx_sffi_is_available()).to_equal(true)
+        expect(dx_sffi_adapter_count()).to_be_greater_than(0)
+
+        val dev = dx_sffi_create_device(0)
+        expect(dev).to_be_greater_than(0)
+        val dev_id = dx_sffi_device_identity(dev)
+        expect(dev_id).to_be_greater_than(0)
+
+        step("Allocate RW buffers, upload full + offset u32 words, copy GPU-to-GPU, and verify checksum")
+        val src_buf = dx_sffi_alloc_rw_buffer(dev, 32)
+        val dst_buf = dx_sffi_alloc_rw_buffer(dev, 32)
+        expect(src_buf).to_be_greater_than(0)
+        expect(dst_buf).to_be_greater_than(0)
+
+        val init_words: [u32] = [10u32, 20u32, 30u32, 40u32, 50u32, 60u32, 70u32, 80u32]
+        expect(dx_sffi_upload_u32s(dev, src_buf, init_words)).to_equal(true)
+        val patch_words: [u32] = [333u32, 444u32]
+        expect(dx_sffi_upload_u32s_offset(dev, src_buf, 8, patch_words)).to_equal(true)
+        expect(dx_sffi_copy_buffer(dev, dst_buf, src_buf, 32)).to_equal(true)
+
+        val dl = dx_sffi_download_u32s_with_checksum(dev, dst_buf, 8)
+        # Expected: [10, 20, 333, 444, 50, 60, 70, 80] => sum = 1067
+        expect(dl.checksum).to_equal(1067)
+        expect(dl.pixels.len()).to_equal(8)
+        expect(dl.pixels[0]).to_equal(10u32)
+        expect(dl.pixels[1]).to_equal(20u32)
+        expect(dl.pixels[2]).to_equal(333u32)
+        expect(dl.pixels[3]).to_equal(444u32)
+        expect(dl.pixels[4]).to_equal(50u32)
+        expect(dl.pixels[7]).to_equal(80u32)
+
+        val region = dx_sffi_download_u32s_region(dev, dst_buf, 8, 2)
+        expect(region.len()).to_equal(2)
+        expect(region[0]).to_equal(333u32)
+        expect(region[1]).to_equal(444u32)
+
+        step("Submit, wait, poll, and retire D3D11_QUERY_EVENT batch through DXVK")
+        val batch = dx_sffi_begin_batch(dev)
+        expect(batch).to_be_greater_than(0)
+        val sub_id = dx_sffi_submit_batch(batch)
+        expect(sub_id).to_be_greater_than(0)
+        expect(dx_sffi_wait_submission(sub_id)).to_equal(true)
+        val done_phase = dx_sffi_poll_submission(sub_id)
+        expect(done_phase).to_equal(3)
+        expect(dx_sffi_retire_submission(sub_id)).to_equal(true)
+        expect(dx_sffi_poll_submission(sub_id)).to_equal(4)
+
+        expect(dx_sffi_free_buffer(dst_buf)).to_equal(true)
+        expect(dx_sffi_free_buffer(src_buf)).to_equal(true)
+        expect(dx_sffi_destroy_device(dev)).to_equal(true)
