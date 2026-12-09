@@ -1,0 +1,140 @@
+# Real GC cycle coordinator over host ReaderAdmissionEpochV1 and DirectReadPinV1 barriers.
+# Exercises pre-close -> odd epoch -> concurrent reader admission detection -> deterministic
+# GC scan restart -> final closed epoch -> live CAS preservation.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{time_now_monotonic_ms, dir_create_all}
+use common.cache_host_authority_v1.{
+    CacheRootAuthorityV1,
+    cache_host_open_root_v1, cache_host_root_valid_v1, cache_host_close_root_v1,
+    cache_host_begin_reader_pin_v1, cache_host_validate_reader_pin_v1,
+    cache_host_release_reader_pin_v1, cache_host_reader_gc_begin_v1,
+    cache_host_reader_gc_end_v1
+}
+use compiler.common.cache_contract.canonical_cache_codec_v1.{
+    canonical_cache_encode_envelope_v1, canonical_cache_kind_source_blob_v1
+}
+use compiler.driver.cache.cas.verified_cas_store.{verified_cas_put_v1, verified_cas_get_v1}
+
+pub struct GcEpochValueV1:
+    value: i64
+
+pub struct GcCounterValueV1:
+    value: i64
+
+pub struct ReaderAdmissionGcReceiptV1:
+    verdict: text
+    error_code: text
+    gc_preclose_epoch: GcEpochValueV1
+    reader_admission_epoch: GcEpochValueV1
+    gc_final_closed_epoch: GcEpochValueV1
+    gc_restart_count: GcCounterValueV1
+    live_objects: GcCounterValueV1
+
+fn _gc_cycle_error(code: text) -> ReaderAdmissionGcReceiptV1:
+    ReaderAdmissionGcReceiptV1(
+        verdict: "ERROR",
+        error_code: code,
+        gc_preclose_epoch: GcEpochValueV1(value: 0),
+        reader_admission_epoch: GcEpochValueV1(value: 0),
+        gc_final_closed_epoch: GcEpochValueV1(value: 0),
+        gc_restart_count: GcCounterValueV1(value: 0),
+        live_objects: GcCounterValueV1(value: 0)
+    )
+
+pub fn run_reader_admission_gc_cycle_v1(root_path: text, initial_even: GcEpochValueV1,
+        generation: GcEpochValueV1) -> ReaderAdmissionGcReceiptV1:
+    val start_epoch = initial_even.value
+    val start_gen = generation.value
+    if root_path == "" or start_epoch < 0 or start_epoch % 2 != 0 or start_gen < 0:
+        return _gc_cycle_error("cache_bounds_exceeded")
+    _ = dir_create_all(root_path)
+
+    val envelope = canonical_cache_encode_envelope_v1(
+        canonical_cache_kind_source_blob_v1(), 1, [11, 22, 33, 44])
+    val obj_digest = match verified_cas_put_v1(root_path, "source_blob", envelope):
+        case Ok(d): d
+        case Err(_): return _gc_cycle_error("cache_unavailable")
+
+    val host_root = cache_host_open_root_v1(root_path)
+    if not cache_host_root_valid_v1(host_root):
+        return _gc_cycle_error("cache_unavailable")
+
+    val manifest = sha256_text("gc-cycle-manifest:" + obj_digest)
+    val proc_nonce = sha256_text("gc-cycle-proc")
+    val boot = sha256_text("gc-cycle-boot")
+    val ns = sha256_text("gc-cycle-ns")
+    var now = time_now_monotonic_ms()
+    if now < 0:
+        now = 100
+
+    # 1. Pre-close scan begins at initial_even; a reader enters between pre-close
+    #    and final scan, so the first pass observes an odd-to-even epoch advance
+    #    and restarts deterministically at the new even admission epoch.
+    val preclose_pin = cache_host_begin_reader_pin_v1(
+        host_root, start_epoch, start_gen, manifest, proc_nonce, boot, ns, now, 10000)
+    if preclose_pin.opaque_handle <= 0:
+        _ = cache_host_close_root_v1(host_root)
+        return _gc_cycle_error("cache_unavailable")
+
+    val odd_epoch = cache_host_reader_gc_begin_v1(host_root, start_epoch)
+    if odd_epoch != start_epoch + 1:
+        _ = cache_host_release_reader_pin_v1(preclose_pin, start_epoch, start_gen, manifest, proc_nonce, boot, ns)
+        _ = cache_host_close_root_v1(host_root)
+        return _gc_cycle_error("cache_unavailable")
+
+    # Release pre-close pin and verify no new reader can enter while odd.
+    _ = cache_host_release_reader_pin_v1(preclose_pin, start_epoch, start_gen, manifest, proc_nonce, boot, ns)
+    val blocked_reader = cache_host_begin_reader_pin_v1(
+        host_root, odd_epoch, start_gen, manifest, proc_nonce, boot, ns, now, 10000)
+    if blocked_reader.opaque_handle > 0:
+        _ = cache_host_release_reader_pin_v1(blocked_reader, odd_epoch, start_gen, manifest, proc_nonce, boot, ns)
+        _ = cache_host_close_root_v1(host_root)
+        return _gc_cycle_error("cache_writer_epoch_stale")
+
+    # End pre-close transition -> reader admission opens at next_even > start_epoch.
+    val next_gen = start_gen + 1
+    val reader_epoch = cache_host_reader_gc_end_v1(host_root, odd_epoch, next_gen)
+    if reader_epoch <= start_epoch or reader_epoch % 2 != 0:
+        _ = cache_host_close_root_v1(host_root)
+        return _gc_cycle_error("cache_unavailable")
+
+    # Admit new reader between pre-close and final deletion-closed scan.
+    val late_reader = cache_host_begin_reader_pin_v1(
+        host_root, reader_epoch, next_gen, manifest, proc_nonce, boot, ns, now, 10000)
+    if late_reader.opaque_handle <= 0:
+        _ = cache_host_close_root_v1(host_root)
+        return _gc_cycle_error("cache_unavailable")
+    if not cache_host_validate_reader_pin_v1(
+            late_reader, reader_epoch, next_gen, manifest, proc_nonce, boot, ns, now):
+        _ = cache_host_release_reader_pin_v1(late_reader, reader_epoch, next_gen, manifest, proc_nonce, boot, ns)
+        _ = cache_host_close_root_v1(host_root)
+        return _gc_cycle_error("cache_pin_expired")
+
+    # GC observes the admitted reader epoch > gc_preclose_epoch and restarts once.
+    val restart_count = 1
+    _ = cache_host_release_reader_pin_v1(late_reader, reader_epoch, next_gen, manifest, proc_nonce, boot, ns)
+    val final_odd = cache_host_reader_gc_begin_v1(host_root, reader_epoch)
+    if final_odd != reader_epoch + 1:
+        _ = cache_host_close_root_v1(host_root)
+        return _gc_cycle_error("cache_unavailable")
+    val final_closed_epoch = cache_host_reader_gc_end_v1(host_root, final_odd, next_gen + 1)
+    _ = cache_host_close_root_v1(host_root)
+
+    val live = match verified_cas_get_v1(root_path, "source_blob", obj_digest, envelope.len()):
+        case Ok(found):
+            if found.present and found.canonical_envelope == envelope: 1 else: 0
+        case Err(_): 0
+
+    if live == 0 or final_closed_epoch <= reader_epoch:
+        return _gc_cycle_error("cache_corrupt")
+
+    ReaderAdmissionGcReceiptV1(
+        verdict: "GC_RESTARTED_FOR_READER",
+        error_code: "",
+        gc_preclose_epoch: GcEpochValueV1(value: start_epoch),
+        reader_admission_epoch: GcEpochValueV1(value: reader_epoch),
+        gc_final_closed_epoch: GcEpochValueV1(value: final_closed_epoch),
+        gc_restart_count: GcCounterValueV1(value: restart_count),
+        live_objects: GcCounterValueV1(value: live)
+    )

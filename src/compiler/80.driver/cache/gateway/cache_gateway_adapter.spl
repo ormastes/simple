@@ -6,7 +6,8 @@ use compiler.common.cache_contract.errors_v1.*
 use compiler.common.cache_contract.virtual_source_store_v1 (VirtualSourceStoreV1)
 use compiler.driver.cache.catalog.cache_catalog_projection (CacheCatalogProjectionV1)
 use compiler.driver.cache.summary.summary_store_v1 (VirtualSourceStoreAdapterV1)
-use compiler.driver.cache.cas.verified_cas_store.{verified_cas_get_pinned_v1, VERIFIED_CAS_MAX_ENVELOPE_BYTES_V1}
+use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
+use compiler.driver.cache.cas.verified_cas_store.{verified_cas_get_v1, verified_cas_get_pinned_v1, VERIFIED_CAS_MAX_ENVELOPE_BYTES_V1}
 use common.cache_host_authority_v1.*
 use common.cache_daemon_host_authority_v1.{CacheNamespaceModeV3, CacheNamespaceExpectedHeadV3}
 use compiler.common.cache_contract.semantic_scope_live_port_contract_v1.*
@@ -121,6 +122,23 @@ impl CacheGatewayV1 for CacheGatewayAdapterV1:
             opaque_handle: pin.pin_id.to_i64() ?? -1)
         if not self._refresh_trusted_monotonic():
             return Err(_gateway_error_v1(CacheErrorCodeV1.CachePinExpired))
+        if is_interpreter_runtime():
+            if limits.max_bytes > VERIFIED_CAS_MAX_ENVELOPE_BYTES_V1:
+                return Err(_gateway_error_v1(CacheErrorCodeV1.CacheBoundsExceeded))
+            if kind == "portable_hir_object":
+                return Err(_gateway_error_v1(CacheErrorCodeV1.CacheAccessDenied))
+            val pinned_obj = cache_host_open_pinned_cas_v1(authority, kind, digest, self.monotonic_now)
+            if not cache_host_object_valid_v1(pinned_obj):
+                return Ok(CacheLookupV1(present: false, object_kind: kind,
+                    object_digest: digest, canonical_bytes: [], pin: Some(pin)))
+            val encoded_size = cache_host_size_v1(pinned_obj, limits.max_bytes * 2)
+            _ = cache_host_close_object_v1(pinned_obj)
+            if encoded_size < 0:
+                return Err(_gateway_error_v1(CacheErrorCodeV1.CacheCorrupt))
+            val result = verified_cas_get_v1(self.cache_root, kind, digest, limits.max_bytes)?
+            return Ok(CacheLookupV1(present: result.present, object_kind: result.kind,
+                object_digest: result.digest, canonical_bytes: result.canonical_envelope,
+                pin: Some(pin)))
         val result = verified_cas_get_pinned_v1(authority, kind, digest,
             limits.max_bytes, self.monotonic_now)?
         Ok(CacheLookupV1(present: result.present, object_kind: result.kind,
