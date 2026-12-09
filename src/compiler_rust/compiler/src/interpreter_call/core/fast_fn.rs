@@ -157,7 +157,7 @@ struct CompiledFastFn {
     name: String,
     params: Vec<FastParamTy>,
     slot_count: usize,
-    returns_unit: bool,
+    ret: FastReturn,
     is_pure_i64: bool,
     callee_names: Vec<String>,
     body: Vec<FastStmt>,
@@ -418,12 +418,27 @@ fn parse_param_ty(ty: Option<&Type>) -> Option<FastParamTy> {
     }
 }
 
-fn classify_return_ty(ty: Option<&Type>) -> Option<bool> {
+/// How a compiled function's body becomes its result.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastReturn {
+    /// Declared unit (`-> ()` / `unit` / `void`): every value is discarded.
+    Unit,
+    /// Declared `-> i64` / `-> bool`: the body must yield a value.
+    Value,
+    /// No annotation: the tail value or `return x` is the result, and a body
+    /// that yields nothing (a statement tail, a bare `return`, an `if` with
+    /// no taken branch) is unit -- the contract the tree-walking path
+    /// (`function_exec.rs`) applies. Todo 1131: classifying this as `Unit`
+    /// made `fn h(x: i64): x - 12` return nil in interpreter mode.
+    Inferred,
+}
+
+fn classify_return_ty(ty: Option<&Type>) -> Option<FastReturn> {
     match ty {
-        None => Some(true),
-        Some(Type::Tuple(v)) if v.is_empty() => Some(true),
-        Some(Type::Simple(n)) if n == "()" || n == "unit" || n == "void" => Some(true),
-        Some(Type::Simple(n)) if n == "i64" || n == "bool" => Some(false),
+        None => Some(FastReturn::Inferred),
+        Some(Type::Tuple(v)) if v.is_empty() => Some(FastReturn::Unit),
+        Some(Type::Simple(n)) if n == "()" || n == "unit" || n == "void" => Some(FastReturn::Unit),
+        Some(Type::Simple(n)) if n == "i64" || n == "bool" => Some(FastReturn::Value),
         _ => None,
     }
 }
@@ -442,7 +457,7 @@ fn compile_function(func: &FunctionDef) -> Option<CompiledFastFn> {
     {
         return None;
     }
-    let returns_unit = classify_return_ty(func.return_type.as_ref())?;
+    let ret = classify_return_ty(func.return_type.as_ref())?;
     let mut param_tys = Vec::with_capacity(func.params.len());
     let mut initial_scope = HashMap::with_capacity(func.params.len());
     for (idx, p) in func.params.iter().enumerate() {
@@ -464,8 +479,9 @@ fn compile_function(func: &FunctionDef) -> Option<CompiledFastFn> {
     };
     // Tail values in non-unit functions without explicit `return` must yield cleanly
     // from their final statement, so bail if the tail statement can fall through empty.
-    let body = compiler.compile_block(&func.body, !returns_unit)?;
-    if !returns_unit {
+    // An unannotated body yields its tail too, but may also fall through empty.
+    let body = compiler.compile_block(&func.body, ret != FastReturn::Unit)?;
+    if ret == FastReturn::Value {
         match body.last() {
             Some(FastStmt::Return(Some(_)) | FastStmt::Expr { yields_tail: true, .. }) => {}
             Some(FastStmt::If { else_body: Some(_), .. }) => {}
@@ -483,7 +499,7 @@ fn compile_function(func: &FunctionDef) -> Option<CompiledFastFn> {
         name: func.name.clone(),
         params: param_tys,
         slot_count: compiler.slot_count,
-        returns_unit,
+        ret,
         is_pure_i64,
         callee_names: compiler.callee_names,
         body,
@@ -890,9 +906,8 @@ fn call_fn(fn_idx: usize, slots: &mut [FastVal], ctx: &mut ExecCtx<'_>) -> Resul
     let flow = exec_stmts(&f.body, &mut slots[..f.slot_count], callee_map, ctx);
     ctx.depth -= 1;
     match flow? {
-        Flow::Return(v) => Ok(if f.returns_unit { FastVal::Unit } else { v }),
-        Flow::Next(Some(v)) => Ok(if f.returns_unit { FastVal::Unit } else { v }),
-        Flow::Next(None) if f.returns_unit => Ok(FastVal::Unit),
+        Flow::Return(v) | Flow::Next(Some(v)) => Ok(if f.ret == FastReturn::Unit { FastVal::Unit } else { v }),
+        Flow::Next(None) if f.ret != FastReturn::Value => Ok(FastVal::Unit),
         Flow::Next(None) => Err(CompileError::semantic(format!(
             "missing return in non-unit function '{}'",
             f.name
