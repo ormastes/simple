@@ -2,12 +2,15 @@
 # (broker_owner_serve_kind) and the real T32 worker backend over a scripted in-process
 # T32WorkerPort instead of a probe. Argv as the production owner:
 #   `<simple> run <this> <root> <daemon> --kind=t32`.
-use std.io_runtime.{get_args}
+use std.io_runtime.{get_args, file_exists, file_write}
 use app.debug_broker.owner_loop.{broker_owner_serve_kind, owner_main_args_v1}
 use app.mcp_t32.session_state.{McpT32Core, McpT32Session, MCP_T32_SESSIONS, t32_session_id_next, t32_session_owner_incarnation}
 use app.mcp_t32.worker_backend.{T32WorkerPort, t32_worker_backend_new}
 
 var fake_running: bool = true
+# Probe-disconnect switch: while this file exists the fake probe answers PING with rc 1;
+# a Go reaching the fake probe leaves `<switch>.go_seen`.
+var fake_ping_down_path: text = ""
 
 fn fake_open(host: text, port: i64, name: text, arch: text) -> Result<text, text>:
     if host == "":
@@ -19,11 +22,14 @@ fn fake_open(host: text, port: i64, name: text, arch: text) -> Result<text, text
     Ok(id)
 
 fn fake_exec(local: text, cmd: text) -> (text, i64):
+    if cmd == "PING" and fake_ping_down_path != "" and file_exists(fake_ping_down_path):
+        return ("probe timeout", 1)
     if cmd == "EVAL PRACTICE.STATE()":
         return ("0", 0)
     if cmd == "EVAL STATE.RUN()":
         return (if fake_running: "1" else: "0", 0)
     if cmd == "Go":
+        file_write("{fake_ping_down_path}.go_seen", "1")
         fake_running = true
     if cmd == "Step":
         fake_running = false
@@ -40,6 +46,7 @@ fn main():
             if a.kind != "t32":
                 print "fake t32 owner: kind must be t32, got {a.kind}"
                 return
+            fake_ping_down_path = "{a.root}/{a.daemon}/ping_down"
             val port = T32WorkerPort(exec: fake_exec, release: fake_release, open: fake_open)
             broker_owner_serve_kind(a.root, a.daemon, a.kind, t32_worker_backend_new(port, t32_session_owner_incarnation()))
 
