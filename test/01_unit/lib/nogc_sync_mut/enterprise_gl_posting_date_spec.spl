@@ -22,7 +22,8 @@ posting reported the as-of-now balance (260000) instead of November's
 | reversal in a later period | a November entry reversed in December still counts in November, nets to 0 in December |
 | operational pairs | two `gl_post_pair` postings under the same order id on different days are split by date |
 | undated lines are not guessed | an undated `gl_post` line is reported in `undated_lines` and left out of the as-of balance; the as-of-now `gl_account_balance_of` still includes it (existing callers unchanged) |
-| closed period | a dated entry at or before the latest closed period is denied `invalid-transition` and writes nothing |
+| closed period | a dated entry at or before the latest closed period is denied `invalid-transition` and writes nothing; a replay of an earlier accepted post still returns `duplicate-key` |
+| reversal ordering | a dated reversal earlier than its dated original is denied `invalid-record`; the same second is allowed; an undated `gl_reverse` is counted in `undated_lines`, never netted into an as-of balance |
 | read-only grant | `gl.journal.read` lets finance and admin read; sales cannot read; nobody but finance/admin may post |
 
 Epochs are UTC seconds, the `posted_at_epoch` convention the period lock
@@ -48,7 +49,7 @@ use std.nogc_sync_mut.enterprise_sale.foundation.{
 }
 use std.nogc_sync_mut.enterprise_finance.finance.{fin_setup, fin_period_close}
 use std.nogc_sync_mut.enterprise_gl.gl.{
-    gl_setup, gl_post, gl_post_at, gl_post_pair, gl_reverse_at, GlLine,
+    gl_setup, gl_post, gl_post_at, gl_post_pair, gl_reverse, gl_reverse_at, GlLine,
     gl_account_balance_of, gl_account_balance_as_of, gl_account_balance_as_of_read,
     gl_role_allows
 }
@@ -195,6 +196,43 @@ describe "as-of reads generalise over bounds, reversals, pairs, undated lines an
         expect(journal_rows(store)).to_equal(before)  # oracle: refusal writes no row
         expect(post_at(store, t, "dec", 50, "income", DEC_05)).to_equal("accepted")
         expect(gl_account_balance_as_of(store, "tenant-a", "checking", NOV_END).balance_cents).to_equal(1000)  # oracle: closed month unchanged
+        step("Replaying the original November post after the close returns its recorded result")
+        expect(post_at(store, t, "nov", 1000, "income", NOV_15)).to_equal("duplicate-key")
+        store_close(store)
+
+    it "refuses a reversal dated before the entry it reverses":
+        # @req REQ-WP26-GAP1-008
+        val store = fresh_store("rev_before")
+        val t = tenant_a()
+        val who = cfo_a()
+        post_at(store, t, "e1", 5000, "income", DEC_05)
+        val before = journal_rows(store)
+        # @capture(statistics): reversal verdict and November / December balances
+        step("A Nov-15 reversal of a Dec-5 entry is denied and writes nothing")
+        expect(gl_reverse_at(store, session_for(who, t), t, who, env("rv"), "e1-rev", "e1", NOV_15).reason).to_equal("invalid-record")
+        expect(journal_rows(store)).to_equal(before)  # oracle: refusal writes no row
+        expect(gl_account_balance_as_of(store, "tenant-a", "checking", NOV_END).balance_cents).to_equal(0)  # oracle: nothing posted in November
+        expect(gl_account_balance_as_of(store, "tenant-a", "checking", DEC_05).balance_cents).to_equal(5000)  # oracle: original only
+        store_close(store)
+
+    it "accepts a same-second reversal and reports an undated reversal instead of netting it":
+        # @req REQ-WP26-GAP1-009
+        val store = fresh_store("rev_gen")
+        val t = tenant_a()
+        val who = cfo_a()
+        post_at(store, t, "a", 800, "income", NOV_15)
+        post_at(store, t, "b", 300, "income", NOV_15)
+        step("A reversal at exactly the original's epoch is accepted and nets to 0 from then on")
+        expect(gl_reverse_at(store, session_for(who, t), t, who, env("ra"), "a-rev", "a", NOV_15).reason).to_equal("accepted")
+        expect(gl_account_balance_as_of(store, "tenant-a", "checking", NOV_15).balance_cents).to_equal(300)  # oracle: 800 - 800 + 300
+        step("One second before the original is refused")
+        expect(gl_reverse_at(store, session_for(who, t), t, who, env("rb"), "b-rev", "b", NOV_15 - 1).reason).to_equal("invalid-record")
+        step("Undated gl_reverse of a dated entry stays out of as-of balances and is counted as undated")
+        expect(gl_reverse(store, session_for(who, t), t, who, env("rb2"), "b-rev", "b").reason).to_equal("accepted")
+        val nov = gl_account_balance_as_of(store, "tenant-a", "checking", NOV_END)
+        expect(nov.balance_cents).to_equal(300)  # oracle: undated reversal is not guessed into November
+        expect(nov.undated_lines).to_equal(1)  # oracle: the reversal's checking line
+        expect(gl_account_balance_of(store, "tenant-a", "checking")).to_equal(0)  # oracle: as-of-now read nets everything
         store_close(store)
 
 describe "the read-only ledger grant":

@@ -156,7 +156,16 @@ fn shipment_create_from(store: EnterpriseStore, session: SessionContext, tenant:
         return denied("forbidden", ship_id)
     if ship_id == "" or order_ref == "" or sku == "" or qty <= 0:
         return denied("invalid-record", ship_id)
-    if idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key):
+    # The ship id is the shipment's natural key. Status is last-event-wins, so
+    # re-creating an existing id with a FRESH key would append a new `pending`
+    # event and reopen a dispatched/delivered/cancelled shipment (a second
+    # dispatch then consumed stock again). Same shape as hcm_hire: a replay of
+    # the original create returns its recorded result; any other create of a
+    # known id is `conflict`.
+    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    if not replayed and ful_shipment_status(store, tenant.tenant_id, ship_id) != "":
+        return denied("conflict", ship_id)
+    if replayed:
         return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
     uow_begin(store)
     store_insert_row(store,
@@ -203,12 +212,17 @@ fn shipment_dispatch(store: EnterpriseStore, session: SessionContext, tenant: Te
         if not stock_issue_reserved(store, tenant.tenant_id, ordered.0, location, ordered.1, ship_id):
             uow_rollback(store)
             return denied("insufficient-stock", "ship-unreserved:" + ship_id + ":" + ordered.0 + "@" + location + ":qty={ordered.1}")
-    store_insert_row(store,
-        "INSERT INTO ful_ship_events (tenant_id, ship_id, event, detail) VALUES (?, ?, ?, ?)",
-        [tenant.tenant_id, ship_id, "dispatched", location])
-    outbox_append(store, tenant.tenant_id, "fulfillment.shipment.dispatched", ship_id)
-    audit_append(store, tenant.tenant_id, who.actor_id, "fulfillment.shipment.dispatch", ship_id)
-    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, ship_id)
+    # The stock issue above is already written: a failed event/outbox/audit/
+    # idempotency write must roll it back rather than commit stock that left
+    # with no dispatched event.
+    if not store_insert_row(store,
+            "INSERT INTO ful_ship_events (tenant_id, ship_id, event, detail) VALUES (?, ?, ?, ?)",
+            [tenant.tenant_id, ship_id, "dispatched", location]) or
+            not outbox_append(store, tenant.tenant_id, "fulfillment.shipment.dispatched", ship_id) or
+            not audit_append(store, tenant.tenant_id, who.actor_id, "fulfillment.shipment.dispatch", ship_id) or
+            not idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, ship_id):
+        uow_rollback(store)
+        return denied("store-error", ship_id)
     uow_commit(store)
     accepted(ship_id)
 

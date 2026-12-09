@@ -22,6 +22,7 @@ touched `inv_moves`.
 | fail-closed | shipping 4 against a reservation of 3 is denied `insufficient-stock`; status stays `pending`, counts unchanged |
 | idempotent | a replayed dispatch consumes the reservation once |
 | unlinked shipment | `shipment_create` (no location) moves no stock, as before |
+| created once | re-creating a known ship id under a fresh key is `conflict` (status is last-event-wins, so it would reopen a dispatched shipment and issue its stock twice) |
 
 ## Why dispatch, not deliver
 On-hand is the physical count at the location. Goods leave the location when
@@ -218,4 +219,61 @@ describe "stock issue generalises across quantities, locations, tenants and fail
         expect(dispatch(store, t, "di-old", "ship-old")).to_equal("accepted")
         expect(stock_on_hand(store, "tenant-a", "SKU-1", "wh-1")).to_equal(6)  # oracle: unlinked shipment, no movement
         expect(ful_shipment_location(store, "tenant-a", "ship-old")).to_equal("")
+        store_close(store)
+
+fn create_at_key(store: EnterpriseStore, t: TenantContext, key: text, ship_id: text, sku: text, loc: text, qty: i64) -> text:
+    val who = ops_of(t)
+    shipment_create_at(store, session_for(who, t), t, who, env(key), ship_id, "ord-" + key, sku, loc, qty).reason
+
+# @manual_section: fulfillment consumes reserved stock
+describe "a shipment id is created once":
+    it "refuses to re-create a dispatched shipment, so its stock is never issued twice":
+        # @req REQ-WP26-GAP2-005
+        val store = fresh_store("recreate")
+        val t = tenant_a()
+        step("Receive 10, reserve 8 (two orders' worth), ship 4 as ship-1")
+        receive(store, t, "rc", "SKU-1", "wh-1", 10)
+        reserve(store, t, "rs", "SKU-1", "wh-1", 8)
+        expect(create_at(store, t, "ship-1", "SKU-1", "wh-1", 4)).to_equal("accepted")
+        expect(dispatch(store, t, "di", "ship-1")).to_equal("accepted")
+
+        # @capture(statistics): re-create verdict, status, stock after a second dispatch attempt
+        step("Re-create ship-1 under a fresh key, then try to dispatch it again")
+        expect(create_at_key(store, t, "cr-again", "ship-1", "SKU-1", "wh-1", 4)).to_equal("conflict")
+        expect(ful_shipment_status(store, "tenant-a", "ship-1")).to_equal("dispatched")  # oracle: not reopened to pending
+        expect(dispatch(store, t, "di-again", "ship-1")).to_equal("invalid-transition")
+        expect(stock_on_hand(store, "tenant-a", "SKU-1", "wh-1")).to_equal(6)  # oracle: 10 - 4, issued once
+        expect(stock_reserved(store, "tenant-a", "SKU-1", "wh-1")).to_equal(4)  # oracle: 8 - 4, the other order's 4 intact
+        expect(issue_rows(store)).to_equal(1)  # oracle: one issue movement
+        store_close(store)
+
+    it "refuses every fresh-key re-create of a known id and still replays the original create":
+        # @req REQ-WP26-GAP2-006
+        val store = fresh_store("recreate_gen")
+        val t = tenant_a()
+        val who = ops_of(t)
+        receive(store, t, "rc", "SKU-1", "wh-1", 10)
+        reserve(store, t, "rs", "SKU-1", "wh-1", 4)
+        step("Pending, cancelled and delivered ids are all refused")
+        expect(create_at(store, t, "s-p", "SKU-1", "wh-1", 1)).to_equal("accepted")
+        expect(create_at_key(store, t, "k-p", "s-p", "SKU-1", "wh-1", 1)).to_equal("conflict")
+        expect(create_at(store, t, "s-c", "SKU-1", "wh-1", 1)).to_equal("accepted")
+        expect(shipment_cancel(store, session_for(who, t), t, who, env("cx"), "s-c").reason).to_equal("accepted")
+        expect(create_at_key(store, t, "k-c", "s-c", "SKU-1", "wh-1", 1)).to_equal("conflict")
+        expect(ful_shipment_status(store, "tenant-a", "s-c")).to_equal("cancelled")  # oracle: not reopened
+        expect(create_at(store, t, "s-d", "SKU-1", "wh-1", 2)).to_equal("accepted")
+        expect(dispatch(store, t, "di-d", "s-d")).to_equal("accepted")
+        expect(deliver(store, t, "s-d", 2)).to_equal("accepted")
+        expect(create_at_key(store, t, "k-d", "s-d", "SKU-1", "wh-1", 2)).to_equal("conflict")
+        expect(ful_shipment_status(store, "tenant-a", "s-d")).to_equal("delivered")
+
+        step("An unlinked id cannot be re-created as stock-linked, and vice versa")
+        expect(shipment_create(store, session_for(who, t), t, who, env("old"), "s-u", "ord-u", "SKU-1", 1).reason).to_equal("accepted")
+        expect(create_at_key(store, t, "k-u", "s-u", "SKU-1", "wh-1", 1)).to_equal("conflict")
+        expect(ful_shipment_location(store, "tenant-a", "s-u")).to_equal("")
+        expect(shipment_create(store, session_for(who, t), t, who, env("k-p2"), "s-p", "ord-x", "SKU-1", 1).reason).to_equal("conflict")
+
+        step("Replaying the original create key is still duplicate-key; another tenant may reuse the id")
+        expect(create_at(store, t, "s-p", "SKU-1", "wh-1", 1)).to_equal("duplicate-key")
+        expect(create_at(store, tenant_b(), "s-p", "SKU-1", "wh-1", 1)).to_equal("accepted")  # oracle: tenant isolation
         store_close(store)

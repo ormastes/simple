@@ -343,6 +343,11 @@ fn gl_line_epoch(dates: [SqliteRow], tenant_id: text, order_id: text, index: i64
                 return int(sqlite_row_get(row, "posted_at_epoch"))
     0
 
+# gl_entry_epoch returns the posting epoch of entry `entry_id` (its first
+# line's date), or 0 when the entry is undated or absent.
+fn gl_entry_epoch(store: EnterpriseStore, tenant_id: text, entry_id: text) -> i64:
+    gl_line_epoch(store_rows(store, "gl_posting_dates", GL_DATE_COLUMNS), tenant_id, entry_id, 0)
+
 # gl_account_balance_as_of folds one account under one tenant up to and
 # including `as_of_epoch` (posting epochs are the same `posted_at_epoch`
 # seconds the period lock uses). Unchecked read, like gl_account_balance_of.
@@ -492,10 +497,18 @@ fn gl_post_entry(store: EnterpriseStore, session: SessionContext, tenant: Tenant
         return denied("invalid-record", entry_id)
     if not gl_entry_balanced(lines):
         return denied("invalid-record", entry_id)
-    if posted_at_epoch > 0 and posted_at_epoch <= period_latest_close(store, tenant.tenant_id):
-        return denied("invalid-transition", entry_id + ":period-closed")
+    # Replay first: the period check below is state-dependent (a close after
+    # the original post must not turn its replay into a denial).
     if idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key):
         return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
+    if posted_at_epoch > 0 and posted_at_epoch <= period_latest_close(store, tenant.tenant_id):
+        return denied("invalid-transition", entry_id + ":period-closed")
+    # A dated reversal may not precede the entry it reverses: a Nov-15
+    # reversal of a Dec-5 entry would make November's as-of balance carry
+    # the negation of a December posting. An original with no date (0) has
+    # nothing to compare against and is not refused here.
+    if reverses != "" and posted_at_epoch > 0 and posted_at_epoch < gl_entry_epoch(store, tenant.tenant_id, reverses):
+        return denied("invalid-record", entry_id + ":reversal-before-original")
     val detail = entry_id + ":{lines.len()}"
     uow_begin(store)
     if gl_entry_lines_of(store, tenant.tenant_id, entry_id).len() > 0:
@@ -529,11 +542,17 @@ fn gl_post_at(store: EnterpriseStore, session: SessionContext, tenant: TenantCon
 # becomes a credit of the same amount and vice versa). The original stays in
 # the journal; together they net to zero. Denied `invalid-record` when the
 # original has no lines (nothing to reverse) or was already reversed.
+# The reversal is UNDATED even when the original is dated: its lines count in
+# `undated_lines` and stay out of every as-of balance (never guessed), so the
+# original keeps contributing to as-of reads after its date; use
+# gl_reverse_at to date the reversal into a period.
 fn gl_reverse(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, reversal_id: text, original_id: text) -> CommandResult:
     gl_reverse_entry(store, session, tenant, who, envelope, reversal_id, original_id, 0)
 
 # gl_reverse_at is gl_reverse dated at `posted_at_epoch` (> 0): the reversal
-# lands in the period it is posted in, the original keeps its own date.
+# lands in the period it is posted in, the original keeps its own date. An
+# epoch earlier than a dated original's is denied
+# `invalid-record` (`<id>:reversal-before-original`).
 fn gl_reverse_at(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, reversal_id: text, original_id: text, posted_at_epoch: i64) -> CommandResult:
     if posted_at_epoch <= 0:
         return denied("invalid-record", reversal_id)
