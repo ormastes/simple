@@ -122,3 +122,29 @@ print('roots',len(roots),'steps',len(steps),'actions',len(actions),'nodes',len(n
 The platform tools RC resolver reads up to 100 release names and orders the eligible compiler producers before it checks their assets for Linux, Darwin, and Windows MSVC. Its `gh --jq` expression retains the existing tag eligibility pattern. The SHS release discovery owner orders the resulting tag lines by major, minor, patch, stable-release status, and RC number. Equal versions retain API order, including aliases with different prefixes or leading zeroes.
 
 The pinned Python and SHS implementations emitted identical bytes for 11 fixtures containing 152 release names. Eight offline runs of the old and new workflow fragments checked automatic selection, caller-specified tags, fallback and failure. Both stopped before selecting a tag on query failure. In that case the new pipeline preserved the simulated query exit 13, while the old Python JSON parser exited 1. The existing release-discovery selftest also passed with new positive and malformed-input controls. The separate platform RC workflow checks out a caller-selected target for its producer jobs, so it retains its historical sorting path. Evidence covers offline selection through the resolver; live publication, downloads and cross-compilation were outside this run. [Source identities, fixture digests and replay receipts](completion_c2_compiler_producer_order_2026-12-09.sdn)
+
+### Executed Linux Stage2 producer identity writer port
+
+The `build-binaries.yml` Linux Stage2 Hello qualification step now calls
+`scripts/check/write-item5-phase2-producer-identity.shs` instead of the
+first-party inline Python SHA-256/JSON writer. It retains the existing JSON
+wire schema consumed by `scripts/check/lib/item5-hello-receipt.py`, including
+sorted field order, spaces and the final LF. The writer uses the Linux job's
+existing `sha256sum` primitive, hashing stdin to avoid filename escape
+ambiguity. Source commit/tree IDs are validated against the consumer's
+existing lowercase 40/64-hex contract before any output is created.
+
+The exact prior Python body was extracted from release `88aadd7e6a3c` and
+workflow blob `1171662b3da1`. Thirteen in-contract old/new fixtures matched
+exit status, file/directory/absent state and output bytes: seven success
+cases (binary/empty data, unusual filenames, symlink input, 40/64-hex IDs)
+and six failures (missing/directory inputs, invalid output directory or
+missing parent). Input failure truncates a stale output, leaving no partial
+success JSON, as the prior writer did. Stderr text was retained separately,
+not compared. The new helper also rejects out-of-contract malformed OIDs
+before touching existing output; the historical writer accepted these, but
+the downstream receipt consumer already rejects them. The standalone SHS
+regression test and the exact current workflow run-block shell syntax check
+both exit 0. [Parity receipt](completion_c2_item5_phase2_producer_identity_2026-12-09.sdn)
+records each output identity. This removes one inline Python writer, not the
+separate receipt consumer or deployed Stage2/installed toolchain dependencies.
