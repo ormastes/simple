@@ -344,3 +344,96 @@ fn ambiguous_helper_with_tied_siblings_is_not_guessed() {
     assert_eq!(names, vec!["_find_substr".to_string()]);
     assert_eq!(unresolved, 1);
 }
+
+/// Todo 1128: run the real per-unit pipeline (`build_import_map`, per-file
+/// use map, HIR, MIR, `mangle_mir`) over a two-file project and return each
+/// unit's mangled MIR.
+fn compile_units(files: &[(&str, &str)]) -> Vec<MirModule> {
+    use crate::pipeline::native_project::imports::{build_import_map, build_suffix_index, build_use_map_from_ast};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let sources: Vec<(std::path::PathBuf, String)> = files
+        .iter()
+        .map(|(name, text)| {
+            let path = root.join(name);
+            std::fs::write(&path, text).unwrap();
+            (path, text.to_string())
+        })
+        .collect();
+    let imports = build_import_map(&sources, &[root.clone()], &root);
+    let suffix_index = build_suffix_index(&imports.all_mangled);
+    sources
+        .iter()
+        .map(|(path, text)| {
+            let ast = simple_parser::Parser::new(text).parse().unwrap();
+            let use_map = build_use_map_from_ast(&ast, &imports.all_mangled, &imports.re_exports);
+            let resolver = crate::module_resolver::ModuleResolver::new(root.clone(), root.clone());
+            let mut lowerer = crate::hir::Lowerer::with_module_resolver(resolver, path.clone());
+            lowerer.set_strict_mode(false);
+            lowerer.set_lenient_types(true);
+            let (hir, _) = lowerer.lower_module_with_return_types(&ast).unwrap();
+            let mut mir =
+                crate::mir::lower_to_mir_with_global_trait_impls_and_word_lane(&hir, &imports.trait_impls, false, false)
+                    .unwrap();
+            let prefix = crate::codegen::common_backend::module_prefix_from_path(path, &root);
+            mangle_mir(
+                &mut mir,
+                &prefix,
+                false,
+                &imports.map,
+                &imports.ambiguous,
+                &use_map,
+                &suffix_index,
+            );
+            mir
+        })
+        .collect()
+}
+
+fn call_targets(module: &MirModule) -> Vec<String> {
+    module
+        .functions
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|b| b.instructions.iter())
+        .filter_map(|i| match i {
+            MirInst::Call { target, .. } => Some(target.name().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Todo 1128: `@extern("runtime", "rt_getpid")` is parsed as an attribute
+/// (`extern` is a known attribute name), so a bodied stub must bind the
+/// runtime symbol: no module-mangled body in the definer, and both the
+/// definer's own call and the importer's call target `rt_getpid`.
+#[test]
+fn bodied_extern_runtime_attribute_binds_runtime_symbol_across_units() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64:\n    7\n\nfn local_pid() -> i64:\n    my_pid()\n";
+    let main = "use defs.{my_pid}\n\nfn main():\n    val a = my_pid()\n    print \"{a}\"\n";
+    let units = compile_units(&[("defs.spl", defs), ("main.spl", main)]);
+    let (definer, importer) = (&units[0], &units[1]);
+    let bodies: Vec<&str> = definer
+        .functions
+        .iter()
+        .filter(|f| !f.blocks.is_empty())
+        .map(|f| f.name.as_str())
+        .collect();
+    assert!(!bodies.iter().any(|n| n.ends_with("my_pid")), "stub body kept: {bodies:?}");
+    assert!(!bodies.contains(&"rt_getpid"), "runtime symbol defined as a body: {bodies:?}");
+    assert!(definer.extern_fn_names.contains("rt_getpid"), "{:?}", definer.extern_fn_names);
+    assert!(call_targets(definer).iter().any(|t| t == "rt_getpid"), "{:?}", call_targets(definer));
+    let importer_calls = call_targets(importer);
+    assert!(importer_calls.iter().any(|t| t == "rt_getpid"), "{importer_calls:?}");
+    assert!(!importer_calls.iter().any(|t| t.ends_with("my_pid")), "{importer_calls:?}");
+}
+
+/// The named form `@extern(name: "rt_getpid")` binds the same way.
+#[test]
+fn bodied_extern_named_attribute_binds_runtime_symbol() {
+    let defs = "@extern(name: \"rt_getpid\")\nfn my_pid() -> i64:\n    7\n";
+    let main = "use defs.{my_pid}\n\nfn main():\n    val a = my_pid()\n    print \"{a}\"\n";
+    let units = compile_units(&[("defs.spl", defs), ("main.spl", main)]);
+    assert!(units[0].functions.iter().all(|f| f.blocks.is_empty() || !f.name.ends_with("my_pid")));
+    assert!(call_targets(&units[1]).iter().any(|t| t == "rt_getpid"), "{:?}", call_targets(&units[1]));
+}
