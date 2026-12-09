@@ -1,0 +1,158 @@
+# A11 checkpoint bundle codec. The service composition owner collects only
+# quiesced, authorized files from their writers; the codec does not read
+# arbitrary filesystem paths or restore into a live installation.
+use std.common.archive.ustar.{UstarFile, ustar_write, ustar_read}
+use std.common.base_encoding.utilities.text_to_bytes_linear
+use std.common.crypto.sha256.sha256_bytes
+use std.common.binary_inspect.bytes_to_hex_canonical
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use std.common.sdn.strict_v1.sdn_parse_strict_bytes_v1
+use std.common.sdn.strict_types_v1.SdnStrictLimitsV1
+
+val DEVHUB_CHECKPOINT_SCHEMA_V1 = "devhub-checkpoint/1"
+val DEVHUB_CHECKPOINT_METADATA_V1 = "checkpoint.sdn"
+val DEVHUB_CHECKPOINT_MAX_FILES_V1 = 128
+val DEVHUB_CHECKPOINT_MAX_FILE_BYTES_V1 = 4194304
+val DEVHUB_CHECKPOINT_MAX_ARCHIVE_BYTES_V1 = 33554432
+val DEVHUB_CHECKPOINT_MAX_METADATA_BYTES_V1 = 262144
+val DEVHUB_CHECKPOINT_PRIVATE_MODE_V1 = 384
+
+pub struct DevHubCheckpointMemberV1:
+    owner: text
+    schema_revision: text
+    path: text
+    data: [u8]
+
+pub struct DevHubCheckpointV1:
+    checkpoint_id: text
+    source_revision: text
+    members: [DevHubCheckpointMemberV1]
+
+pub struct DevHubCheckpointArchiveV1:
+    bytes: [u8]
+    sha256: text
+
+fn _checkpoint_owner(owner: text) -> bool:
+    owner == "devhub" or owner == "wiki" or owner == "tracker" or owner == "messenger" or owner == "mail" or owner == "trace" or owner == "scv" or owner == "orchestrator"
+
+fn _checkpoint_token(value: text, max_bytes: i64) -> bool:
+    if value.byte_len() < 1 or value.byte_len() > max_bytes: return false
+    for i in 0..value.byte_len():
+        val b = value.byte_at(i)
+        if not ((b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 46 or b == 95 or b == 58): return false
+    true
+
+fn _checkpoint_path(path: text) -> bool:
+    if path.byte_len() < 1 or path.byte_len() > 180 or path.starts_with("/") or path.ends_with("/") or path.contains("//"): return false
+    for component in path.split("/"):
+        if component == "." or component == ".." or not _checkpoint_token(component, 100) or component.contains(":"): return false
+    true
+
+fn _checkpoint_sha256(data: [u8]) -> Result<text, text>:
+    val digest = sha256_bytes(data)
+    if digest.len() != 32: return Err("checkpoint_hash_failed")
+    var words: [i64] = []
+    for byte in digest: words.push(byte.to_i64())
+    Ok(bytes_to_hex_canonical(words))
+
+fn _checkpoint_archive_path(member: DevHubCheckpointMemberV1) -> text:
+    "payload/" + member.owner + "/" + member.path
+
+fn _checkpoint_validate(value: DevHubCheckpointV1) -> Result<[DevHubCheckpointMemberV1], text>:
+    if not _checkpoint_token(value.checkpoint_id, 128) or not _checkpoint_token(value.source_revision, 128): return Err("checkpoint_identity_invalid")
+    if value.members.len() < 1 or value.members.len() > DEVHUB_CHECKPOINT_MAX_FILES_V1: return Err("checkpoint_member_bound")
+    var by_path: Dict<text, DevHubCheckpointMemberV1> = {}
+    var owner_schema: Dict<text, text> = {}
+    var bytes = 0
+    for member in value.members:
+        if not _checkpoint_owner(member.owner) or not _checkpoint_token(member.schema_revision, 128) or not _checkpoint_path(member.path): return Err("checkpoint_member_identity_invalid")
+        if member.data.len() > DEVHUB_CHECKPOINT_MAX_FILE_BYTES_V1: return Err("checkpoint_file_bound")
+        bytes = bytes + member.data.len()
+        if bytes > DEVHUB_CHECKPOINT_MAX_ARCHIVE_BYTES_V1: return Err("checkpoint_payload_bound")
+        if owner_schema.contains_key(member.owner) and owner_schema[member.owner] != member.schema_revision: return Err("checkpoint_owner_schema_conflict")
+        owner_schema[member.owner] = member.schema_revision
+        val path = _checkpoint_archive_path(member)
+        if by_path.contains_key(path): return Err("checkpoint_duplicate_member")
+        by_path[path] = member
+    var ordered: [DevHubCheckpointMemberV1] = []
+    for path in by_path.keys().sort():
+        ordered.push(by_path[path])
+    Ok(ordered)
+
+fn _checkpoint_manifest(value: DevHubCheckpointV1, members: [DevHubCheckpointMemberV1]) -> Result<text, text>:
+    var rows: [SdnValue] = []
+    for member in members:
+        rows.push(SdnValue.Dict({
+            "owner": SdnValue.String(member.owner),
+            "schemaRevision": SdnValue.String(member.schema_revision),
+            "path": SdnValue.String(member.path),
+            "bytes": SdnValue.Int(member.data.len()),
+            "sha256": SdnValue.String(_checkpoint_sha256(member.data)?)
+        }))
+    Ok(sdn_encode_canonical(SdnValue.Dict({
+        "schema": SdnValue.String(DEVHUB_CHECKPOINT_SCHEMA_V1),
+        "checkpointId": SdnValue.String(value.checkpoint_id),
+        "sourceRevision": SdnValue.String(value.source_revision),
+        "members": SdnValue.Array(rows)
+    })) + "\n")
+
+pub fn devhub_checkpoint_encode_v1(value: DevHubCheckpointV1) -> Result<DevHubCheckpointArchiveV1, text>:
+    val ordered = _checkpoint_validate(value)?
+    val manifest = _checkpoint_manifest(value, ordered)?
+    if manifest.byte_len() > DEVHUB_CHECKPOINT_MAX_METADATA_BYTES_V1: return Err("checkpoint_metadata_bound")
+    var files = [UstarFile(path: DEVHUB_CHECKPOINT_METADATA_V1, mode: DEVHUB_CHECKPOINT_PRIVATE_MODE_V1, data: text_to_bytes_linear(manifest))]
+    for member in ordered:
+        files.push(UstarFile(path: _checkpoint_archive_path(member), mode: DEVHUB_CHECKPOINT_PRIVATE_MODE_V1, data: member.data))
+    val bytes = ustar_write(files, DEVHUB_CHECKPOINT_MAX_ARCHIVE_BYTES_V1)?
+    Ok(DevHubCheckpointArchiveV1(bytes: bytes, sha256: _checkpoint_sha256(bytes)?))
+
+fn _checkpoint_text(value: SdnValue, key: text) -> Result<text, text>:
+    match value.get(key):
+        case Some(SdnValue.String(found)): Ok(found)
+        case _: Err("checkpoint_text_field:" + key)
+
+fn _checkpoint_int(value: SdnValue, key: text) -> Result<i64, text>:
+    match value.get(key):
+        case Some(SdnValue.Int(found)): Ok(found)
+        case _: Err("checkpoint_int_field:" + key)
+
+fn _checkpoint_wire_equal(bytes: [u8], text_value: text) -> bool:
+    if bytes.len() != text_value.byte_len(): return false
+    for i in 0..bytes.len():
+        if bytes[i].to_i64() != text_value.byte_at(i): return false
+    true
+
+# trusted_sha256/checkpoint/source must come from the separately retained
+# operator receipt, not the archive itself. No unverified member is released.
+pub fn devhub_checkpoint_verify_v1(bytes: [u8], trusted_sha256: text, expected_checkpoint: text, expected_source: text) -> Result<DevHubCheckpointV1, text>:
+    if bytes.len() > DEVHUB_CHECKPOINT_MAX_ARCHIVE_BYTES_V1 or _checkpoint_sha256(bytes)? != trusted_sha256: return Err("checkpoint_archive_digest")
+    val files = ustar_read(bytes, DEVHUB_CHECKPOINT_MAX_ARCHIVE_BYTES_V1, DEVHUB_CHECKPOINT_MAX_FILES_V1 + 1)?
+    if files.len() < 2 or files[0].path != DEVHUB_CHECKPOINT_METADATA_V1 or files[0].mode != DEVHUB_CHECKPOINT_PRIVATE_MODE_V1: return Err("checkpoint_metadata_missing")
+    val manifest_bytes = files[0].data
+    val parsed = sdn_parse_strict_bytes_v1(manifest_bytes, SdnStrictLimitsV1(
+        max_source_bytes: DEVHUB_CHECKPOINT_MAX_METADATA_BYTES_V1, max_depth: 5,
+        max_nodes: 2000, max_rows: 0, max_cells: 0, max_columns: 16))
+    if parsed.is_err(): return Err("checkpoint_metadata_invalid")
+    val root = parsed.unwrap().value
+    if _checkpoint_text(root, "schema")? != DEVHUB_CHECKPOINT_SCHEMA_V1: return Err("checkpoint_schema")
+    val id = _checkpoint_text(root, "checkpointId")?
+    val source = _checkpoint_text(root, "sourceRevision")?
+    if id != expected_checkpoint or source != expected_source: return Err("checkpoint_identity_mismatch")
+    val rows = match root.get("members"):
+        case Some(SdnValue.Array(found)): found
+        case _: return Err("checkpoint_members_missing")
+    if rows.len() != files.len() - 1: return Err("checkpoint_members_count")
+    var members: [DevHubCheckpointMemberV1] = []
+    for i in 0..rows.len():
+        val row = rows[i]
+        val payload = files[i + 1]
+        val member = DevHubCheckpointMemberV1(owner: _checkpoint_text(row, "owner")?, schema_revision: _checkpoint_text(row, "schemaRevision")?,
+            path: _checkpoint_text(row, "path")?, data: payload.data)
+        if payload.mode != DEVHUB_CHECKPOINT_PRIVATE_MODE_V1 or payload.path != _checkpoint_archive_path(member): return Err("checkpoint_member_path_or_mode")
+        if _checkpoint_int(row, "bytes")? != member.data.len() or _checkpoint_text(row, "sha256")? != _checkpoint_sha256(member.data)?: return Err("checkpoint_member_digest")
+        members.push(member)
+    val value = DevHubCheckpointV1(checkpoint_id: id, source_revision: source, members: members)
+    val ordered = _checkpoint_validate(value)?
+    if not _checkpoint_wire_equal(manifest_bytes, _checkpoint_manifest(value, ordered)?): return Err("checkpoint_manifest_not_canonical")
+    Ok(DevHubCheckpointV1(checkpoint_id: id, source_revision: source, members: ordered))

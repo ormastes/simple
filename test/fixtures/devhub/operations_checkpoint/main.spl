@@ -1,0 +1,77 @@
+use app.devhub.operations_checkpoint_v1.*
+use std.common.archive.ustar.{UstarFile, ustar_read, ustar_write}
+use std.common.crypto.sha256.sha256_bytes
+use std.common.binary_inspect.bytes_to_hex_canonical
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_read_regular_no_follow_bounded_bytes}
+use std.io_runtime.{cwd, file_write_bytes}
+
+fn digest(bytes: [u8]) -> text:
+    val raw = sha256_bytes(bytes)
+    var words: [i64] = []
+    for b in raw: words.push(b.to_i64())
+    bytes_to_hex_canonical(words)
+
+fn member(owner: text, schema: text, path: text, data: [u8]) -> DevHubCheckpointMemberV1:
+    DevHubCheckpointMemberV1(owner: owner, schema_revision: schema, path: path, data: data)
+
+fn sample() -> DevHubCheckpointV1:
+    DevHubCheckpointV1(checkpoint_id: "cp-1", source_revision: "rev:1", members: [
+        member("tracker", "1", "rows", [65u8, 0u8, 255u8]),
+        member("messenger", "2", "room.db", [66u8, 67u8]),
+        member("tracker", "1", "identities", [])
+    ])
+
+fn main() -> i64:
+    var value = sample()
+    val encoded = devhub_checkpoint_encode_v1(value)
+    if encoded.is_err():
+        print "ENCODE=" + encoded.unwrap_err()
+        return 1
+    val archive = encoded.unwrap()
+    if archive.sha256 != digest(archive.bytes): return 2
+    val original = value.members
+    value.members = [original[2], original[0], original[1]]
+    val reordered = devhub_checkpoint_encode_v1(value)
+    if reordered.is_err() or reordered.unwrap().sha256 != archive.sha256 or reordered.unwrap().bytes != archive.bytes: return 3
+    val root = secure_temp_dir(cwd(), "checkpoint-codec-")
+    if root.is_err(): return 4
+    val path = root.unwrap() + "/backup.tar"
+    if not file_write_bytes(path, archive.bytes): return 5
+    val read = file_read_regular_no_follow_bounded_bytes(path, 33554432)
+    if read.is_err(): return 6
+    val decoded = devhub_checkpoint_verify_v1(read.unwrap(), archive.sha256, "cp-1", "rev:1")
+    if decoded.is_err():
+        print "VERIFY=" + decoded.unwrap_err()
+        return 7
+    val restored = decoded.unwrap()
+    if restored.members.len() != 3 or restored.members[0].owner != "messenger" or restored.members[0].schema_revision != "2" or restored.members[0].data != [66u8, 67u8]: return 8
+    if restored.members[1].path != "identities" or restored.members[1].data.len() != 0 or restored.members[2].path != "rows" or restored.members[2].data != [65u8, 0u8, 255u8]: return 9
+    if devhub_checkpoint_verify_v1(archive.bytes, "bad", "cp-1", "rev:1").is_ok(): return 10
+    if devhub_checkpoint_verify_v1(archive.bytes, archive.sha256, "cp-2", "rev:1").is_ok(): return 11
+    if devhub_checkpoint_verify_v1(archive.bytes, archive.sha256, "cp-1", "rev:2").is_ok(): return 12
+    var files = ustar_read(archive.bytes, 33554432, 129).unwrap()
+    var payload = files[3]
+    payload.data = [65u8, 1u8, 255u8]
+    files[3] = payload
+    val changed = ustar_write(files, 33554432).unwrap()
+    val mismatch = devhub_checkpoint_verify_v1(changed, digest(changed), "cp-1", "rev:1")
+    if mismatch.is_ok() or mismatch.unwrap_err() != "checkpoint_member_digest": return 13
+    files = ustar_read(archive.bytes, 33554432, 129).unwrap()
+    files.push(UstarFile(path: "payload/mail/extra", mode: 384, data: [1u8]))
+    val with_extra = ustar_write(files, 33554432).unwrap()
+    val extra = devhub_checkpoint_verify_v1(with_extra, digest(with_extra), "cp-1", "rev:1")
+    if extra.is_ok() or extra.unwrap_err() != "checkpoint_members_count": return 14
+    value = sample()
+    value.members.push(value.members[0])
+    if devhub_checkpoint_encode_v1(value).is_ok(): return 15
+    value = sample()
+    value.members.push(member("tracker", "2", "other", [1u8]))
+    if devhub_checkpoint_encode_v1(value).is_ok(): return 16
+    value = sample()
+    value.members.push(member("wiki", "1", "../outside", [1u8]))
+    if devhub_checkpoint_encode_v1(value).is_ok(): return 17
+    value = sample()
+    value.members.push(member("other", "1", "payload", [1u8]))
+    if devhub_checkpoint_encode_v1(value).is_ok(): return 18
+    print "PASS canonical checkpoint archive, exact disk bytes, owner schema/generation and integrity refusal"
+    0
