@@ -1,0 +1,98 @@
+# Program argv for a direct script run (`simple <file.spl> args...`), built the
+# way the Rust seed builds it (stage2_interpreted_script_get_args_empty_2026-12-09):
+#
+# 1. The seed's driver filter (driver/src/cli/commands/arg_parsing.rs
+#    filter_internal_flags) runs over the whole command line, so the flags it
+#    owns are dropped even after the script and after `--`.
+# 2. The seed's file-execution options (driver/src/main.rs
+#    parse_file_execution_options) then apply to what follows the script:
+#    until a first `--`, `--gc*` is dropped and `--target X` / `--target=X` /
+#    `--link X` / `--link=X` are consumed. That first `--` is dropped, and
+#    everything after it reaches the program.
+#
+# The Stage 2 CLI's own filter_internal_flags strips a different set
+# (`--timeout X`, `--interpret`, ...). It is still used to choose the command,
+# but it does not shape the script's argv.
+
+pub struct CliScriptArgvV1:
+    program_args: [text]
+    link_libs: [text]
+    target: text
+    error: text
+
+fn _seed_driver_drops_flag_v1(arg: text) -> bool:
+    if arg.starts_with("--gc"): return true
+    if arg == "--notui" or arg == "--startup-metrics" or arg == "--macro-trace" or arg == "--debug" or arg == "--sandbox" or arg == "--no-network":
+        return true
+    if arg == "--fix" or arg == "--fix-all" or arg == "--fix-warnings" or arg == "--fix-errors" or arg == "--fix-info" or arg == "--fix-interactive" or arg == "--fix-dry-run":
+        return true
+    arg.starts_with("--fix-id=") or arg.starts_with("--fix-code=") or arg.starts_with("--fix-nth=")
+
+fn _seed_driver_drops_flag_and_value_v1(arg: text) -> bool:
+    arg == "--time-limit" or arg == "--memory-limit" or arg == "--fd-limit" or arg == "--thread-limit" or arg == "--network-allow" or arg == "--network-block" or arg == "--read-only" or arg == "--read-write" or arg == "--lang"
+
+fn _seed_driver_filter_v1(args: [text]) -> [text]:
+    var out: [text] = []
+    var skip_next = false
+    for arg in args:
+        if skip_next:
+            skip_next = false
+        elif _seed_driver_drops_flag_v1(arg):
+            ()
+        elif _seed_driver_drops_flag_and_value_v1(arg):
+            skip_next = true
+        else:
+            out.push(arg)
+    out
+
+# `args` is the command line after log options are removed (the Stage 2
+# `args`, before its own filter_internal_flags); `script` is the script
+# operand the dispatcher chose.
+pub fn cli_script_argv_v1(args: [text], script: text) -> CliScriptArgvV1:
+    val seen = _seed_driver_filter_v1(args)
+    var start = -1
+    var i = 0
+    while i < seen.len() and start < 0:
+        if seen[i] == script: start = i + 1
+        i = i + 1
+    var result = CliScriptArgvV1(program_args: [], link_libs: [], target: "", error: "")
+    if start < 0:
+        result.error = "script operand {script} not found in the command line"
+        return result
+    var pass_through = false
+    var j = start
+    while j < seen.len():
+        val arg = seen[j]
+        if pass_through:
+            result.program_args.push(arg)
+            j = j + 1
+        elif arg.starts_with("--gc"):
+            j = j + 1
+        elif arg == "--":
+            pass_through = true
+            j = j + 1
+        elif arg == "--target" or arg == "--link":
+            if j + 1 >= seen.len():
+                result.error = "{arg} requires a value"
+                return result
+            if arg == "--target":
+                result.target = seen[j + 1]
+            else:
+                result.link_libs.push(seen[j + 1])
+            j = j + 2
+        elif arg.starts_with("--target="):
+            result.target = arg.substring(9, arg.byte_len())
+            j = j + 1
+        elif arg.starts_with("--link="):
+            val lib = arg.substring(7, arg.byte_len())
+            if lib == "":
+                result.error = "--link= requires a non-empty shared library path"
+                return result
+            result.link_libs.push(lib)
+            j = j + 1
+        else:
+            result.program_args.push(arg)
+            j = j + 1
+    result
+
+export CliScriptArgvV1, cli_script_argv_v1

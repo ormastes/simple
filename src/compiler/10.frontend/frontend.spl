@@ -33,7 +33,7 @@ use std.env.{env_get}
 # collide, so the real stripping always runs.
 use compiler.core.parser_preprocessor.{_pp_preprocess_conditionals}
 use compiler.core.unit_constraint.{unit_constraint_set_conflict_owner, unit_constraint_conflicts_for, unit_constraint_requeue_conflicts}
-use compiler.core.parser_preprocessor.{_pp_preprocess_conditionals_target_receipted_v1}
+use compiler.core.parser_preprocessor.{_pp_preprocess_conditionals_target_receipted_v1, pp_declared_target}
 use compiler.frontend.frontend_target_cfg_receipt_v1.{
     FrontendCfgDecisionReceiptV1, frontend_cfg_target_from_triple_v1,
     frontend_cfg_decision_digest_v1, frontend_cfg_portable_parse_identity_v1}
@@ -248,6 +248,19 @@ pub fn frontend_private_parse_keyed_text_v1(source: text, preprocessed: text) ->
 pub fn frontend_private_parse_key_v1(source: text) -> text:
     xxh3_128_text(frontend_private_parse_keyed_text_v1(source, preprocess_conditionals(source)))
 
+fn _frontend_shared_target_identity_for_scope_v1(source: text, preprocessed: text) -> text:
+    val declared = pp_declared_target()
+    val triple = if declared != "": declared else: (env_get_opt("SIMPLE_NATIVE_BUILD_TARGET") ?? "")
+    if triple == "":
+        return ""
+    match frontend_cfg_target_from_triple_v1(triple):
+        case Err(_): ""
+        case Ok(target):
+            if not source.contains("@cfg") and not source.contains("@when"):
+                return frontend_cfg_portable_parse_identity_v1(preprocessed, [])
+            sha256_text("marker-target-cfg-v1|" + target.0 + "|" + target.1 + "|" +
+                preprocessed.byte_len().to_text() + ":" + preprocessed)
+
 fn parse_full_frontend_with_scope(source: text, file_path: text, module_name: text,
     log: Logger, streaming_scope: bool, borrowed_scope: bool,
     advisory_policy: FrontendAdvisoryPreprocessPolicyV1,
@@ -262,12 +275,13 @@ fn parse_full_frontend_with_scope(source: text, file_path: text, module_name: te
     # Private key: runtime XXH3-128 (local, per-scope directory). The shared
     # store keeps its SHA-256 identity, paid for only when a root is set.
     val private_key = xxh3_128_text(keyed)
-    val source_sha = if (env_get_opt("SIMPLE_SHARED_PARSE_CAS_ROOT") ?? "") == "": ""
-        else: sha256_text(keyed)
+    val shared_cas_active = (env_get_opt("SIMPLE_SHARED_PARSE_CAS_ROOT") ?? "") != ""
+    val source_sha = if not shared_cas_active: "" else: sha256_text(source)
+    val shared_target_id = if not shared_cas_active: "" else: _frontend_shared_target_identity_for_scope_v1(source, preprocessed)
     match parse_full_frontend_preprocessed_with_scope(preprocessed,
             file_path, module_name, log, streaming_scope, borrowed_scope,
             advisory_policy, advisory_owner_id, advisory_session_id,
-            advisory_generation, advisory_cache_identity, "",
+            advisory_generation, advisory_cache_identity, shared_target_id,
             private_key, source_sha, allow_cached_parse):
         case Ok(parsed): Ok(parsed[0])
         case Err(error): Err(error)

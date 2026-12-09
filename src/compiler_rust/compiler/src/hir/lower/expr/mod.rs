@@ -1001,23 +1001,25 @@ impl Lowerer {
             .resolve_function_alias(name)
             .map(str::to_string)
             .unwrap_or_else(|| name.to_string());
-        if let Some(function) = self.module.functions.iter().find(|function| function.name == target) {
-            return Some(self.module.types.register(HirType::Function {
-                params: function.params.iter().map(|param| param.ty).collect(),
-                ret: function.return_type,
-            }));
+        if let Some(ty) = self.lowered_fn_value_type(&target) {
+            return Some(ty);
+        }
+        // Not lowered yet: the signature recorded at registration, so
+        // `val f = later_fn` (a function declared after the use) is the
+        // function, not its `globals` RESULT type (todo 1123 review). The
+        // lowered function above wins once it exists: an unannotated result
+        // is VOID at registration but inferred by lowering.
+        if let Some(ty) = self.declared_function_value_types.get(&target).copied() {
+            return Some(ty);
         }
 
         match self.globals.get(&target).copied() {
-            // A declared function's `globals` entry is its RETURN type, so a
-            // function-typed entry is ambiguous for a function that returns a
-            // function (`fn mk() -> fn(i64) -> i64`) not lowered yet (a
-            // forward reference): its own declared type is the value type,
-            // else `mk()` would be typed as the returned function's result
-            // (todo 1126).
-            Some(ty) if matches!(self.module.types.get(ty), Some(HirType::Function { .. })) => {
-                Some(self.declared_function_value_types.get(&target).copied().unwrap_or(ty))
-            }
+            // A declared function's `globals` entry is its RETURN type; a
+            // function declared in this unit was answered above from its
+            // registered signature (todo 1126: a forward `fn mk() -> fn(i64)
+            // -> i64` is not its result). What remains is a function-typed
+            // global value.
+            Some(ty) if matches!(self.module.types.get(ty), Some(HirType::Function { .. })) => Some(ty),
             _ => self.imported_function_value_types.get(&target).copied(),
         }
     }
@@ -1845,6 +1847,46 @@ impl Lowerer {
         // Check for builtin collection/string methods
         if let Some(result) = self.lower_builtin_method_call(&receiver_hir, method, args, ctx)? {
             return Ok(result);
+        }
+
+        // todo 1130: `t.f(args)` where `f` labels an element of a labeled
+        // tuple. A tuple has no user methods, so once no builtin tuple method
+        // took the name this is a load of that element plus a call through
+        // it (an ordinary call: MIR refuses a non-callable element, and the
+        // fn-value argument check applies). It used to be a runtime method
+        // dispatch on `Tuple.f`, which exists on neither engine.
+        let labeled_field = match self.module.types.get(receiver_hir.ty) {
+            Some(HirType::LabeledTuple(fields)) => fields
+                .iter()
+                .enumerate()
+                .find(|(_, (label, _))| label == method)
+                .map(|(i, (_, ty))| (i, *ty)),
+            _ => None,
+        };
+        if let Some((index, field_ty)) = labeled_field {
+            let ret_ty = match self.module.types.get(field_ty) {
+                Some(HirType::Function { ret, .. }) => *ret,
+                _ => TypeId::ANY,
+            };
+            let func = HirExpr {
+                kind: HirExprKind::Index {
+                    receiver: Box::new(receiver_hir),
+                    index: Box::new(HirExpr {
+                        kind: HirExprKind::Integer(index as i64),
+                        ty: TypeId::I64,
+                    }),
+                },
+                ty: field_ty,
+            };
+            let args_hir = self.lower_call_args(args, ctx)?;
+            self.check_fn_value_call_args(field_ty, args, &args_hir, method, ctx)?;
+            return Ok(HirExpr {
+                kind: HirExprKind::Call {
+                    func: Box::new(func),
+                    args: args_hir,
+                },
+                ty: ret_ty,
+            });
         }
 
         self.reject_unknown_result_method(receiver_hir.ty, method)?;

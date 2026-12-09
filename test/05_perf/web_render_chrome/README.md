@@ -59,3 +59,13 @@ bin/simple run test/perf/web_render_chrome/trace_normalizer.spl
 Artifacts start as `source: "synthetic"` — spec accepts PENDING (no fake greens).
 To promote: wire the DevTools bridge in `chrome_runner.spl` and the renderer
 pipeline in `simple_runner.spl`, then set `source: "measured"` in the JSON.
+
+## macOS Apple M4 Verification (2026-12-09, TODO 870)
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `25F71`, load `6.68 7.85 9.03`).
+- **Simple binary:** `/Users/ormastes/simple/bin/release/aarch64-apple-darwin-macho/simple` SHA-256 `bc6068dd8e4f4866c314325dcef9c1d40d5e4d87a0cb2e4f2ab81f621107d4ec`.
+- **`test/05_perf/web_render_chrome/chrome_vs_simple_spec.spl`:** `17 passed, 0 failed` (`outcome=OK`, `21469ms`) under `simple_test_runner --mode=interpreter --no-session-daemon`.
+- **Native Engine2D Web 800x600 parity (`tmp/w3_metal_native_verify`, SHA-256 `4c1a0fd5df769b6cb17c01320f69906fa0632643fc8910aed9a923612036f680`, `libspl_metal.dylib` `07215bfe5ea95898ecfe81261936b17ab1af1b790797f36d44f2021fba2f264a`):**
+  - Software (`CpuBackend.read_pixels()`, 3 runs): `sw_med = 588 / 576 / 765 us` (median `588 us`).
+  - Metal (`MetalBackend.read_pixels_with_source()`, 3 runs, `0` mismatches, `device_readback`): `metal_med = 28700 / 29642 / 27956 us` (median `28700 us`, `48809 permille` — dominated by `rt_u32s_from_raw` 8B-per-pixel `SplArray` marshalling on readback).
+- **Remaining TODO 870 gaps:** Head-to-head live Chrome vs Simple HTML capture on macOS (`chrome_vs_simple_spec.spl` validates the Chrome pipeline record schema without launching external `chrome`), FreeBSD guest binary, and Windows host/wine execution remain unrun on this host.

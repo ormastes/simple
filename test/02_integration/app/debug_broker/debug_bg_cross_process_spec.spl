@@ -37,6 +37,22 @@ fn sh_prog(script_win: text, script_posix: text) -> [text]:
         return ["C:/Windows/System32/cmd.exe", "/c", script_win]
     ["/bin/sh", "-c", script_posix]
 
+# An owner left by a crashed earlier run still holds its dir: stop it through its stop file
+# (killing it only if it ignores that) before the dir is deleted.
+fn clean_root():
+    for daemon in ["xp", "lv", "none"]:
+        val cfg = broker_config(ROOT, daemon)
+        if is_daemon_running(cfg.lock_path):
+            val left = read_daemon_pid(cfg.lock_path)
+            file_write("{ROOT}/{daemon}/stop", "1")
+            var waited = 0
+            while waited < 100 and is_daemon_running(cfg.lock_path):
+                thread_sleep(100)
+                waited = waited + 1
+            if is_daemon_running(cfg.lock_path):
+                process_kill(left)
+    dir_remove_all(ROOT)
+
 fn cursor_of(line: text) -> i64:
     # "STATE xp/d1  stop=0  cursor=7  [rc=3]"
     for part in line.split(" "):
@@ -62,7 +78,7 @@ fn wait_for_exit(qid: text, first_cursor: i64) -> text:
 
 describe "simple debug --bg across processes":
     it "a second and third independent client see the output and the real exit code after the launcher exited":
-        dir_remove_all(ROOT)
+        clean_root()
         env_set("SIMPLE_DEBUG_ROOT", ROOT)
         env_set("CI", "false")
         env_set("SIMPLE_DEBUG_DAEMON", "")
@@ -138,7 +154,7 @@ describe "simple debug --bg across processes":
         expect(waited < 100).to_equal(true)
 
     it "streams output while the program is still running and wait honours its timeout":
-        dir_remove_all(ROOT)
+        clean_root()
         env_set("SIMPLE_DEBUG_ROOT", ROOT)
         env_set("CI", "false")
         env_set("SIMPLE_DEBUG_DAEMON", "")
@@ -177,7 +193,7 @@ describe "simple debug --bg across processes":
         expect(waited < 100).to_equal(true)
 
     it "wait against a daemon with no owner is an error and never starts one":
-        dir_remove_all(ROOT)
+        clean_root()
         env_set("SIMPLE_DEBUG_ROOT", ROOT)
         env_set("CI", "false")
         val w = debug_run(["wait", "none/d1", "--after", "0", "--timeout", "1s"])
@@ -186,7 +202,7 @@ describe "simple debug --bg across processes":
         expect(is_daemon_running(broker_config(ROOT, "none").lock_path)).to_equal(false)
 
     it "help never starts an owner":
-        dir_remove_all(ROOT)
+        clean_root()
         env_set("SIMPLE_DEBUG_ROOT", ROOT)
         val h = debug_run(["help", "bg"])
         expect(h.2).to_equal(0)
