@@ -1009,7 +1009,15 @@ impl Lowerer {
         }
 
         match self.globals.get(&target).copied() {
-            Some(ty) if matches!(self.module.types.get(ty), Some(HirType::Function { .. })) => Some(ty),
+            // A declared function's `globals` entry is its RETURN type, so a
+            // function-typed entry is ambiguous for a function that returns a
+            // function (`fn mk() -> fn(i64) -> i64`) not lowered yet (a
+            // forward reference): its own declared type is the value type,
+            // else `mk()` would be typed as the returned function's result
+            // (todo 1126).
+            Some(ty) if matches!(self.module.types.get(ty), Some(HirType::Function { .. })) => {
+                Some(self.declared_function_value_types.get(&target).copied().unwrap_or(ty))
+            }
             _ => self.imported_function_value_types.get(&target).copied(),
         }
     }
