@@ -1,7 +1,7 @@
 use app.devhub.project_permit_issuer_v1.{DevHubProjectRoleV1, DevHubProjectRoleMemberV1, devhub_project_permit_issuer_v1}
 use app.devhub.project_authority_v1.{DevHubProjectOperationV1, DevHubProjectScopeV1,
     devhub_project_authorize_v1, devhub_project_operation_v1, devhub_project_resource_v1, devhub_project_current_session_v1}
-use std.common.contracts.security.authority_v1.{PrincipalId, RealmId, AuditDurabilityObligation, AuthenticatedSessionV1, AuthorizationDenialV1, ExecutionPermitV1}
+use std.common.contracts.security.authority_v1.{PrincipalId, RealmId, DeviceId, AuditDurabilityObligation, AuthenticatedSessionV1, AuthorizationDenialV1, ExecutionPermitV1}
 use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
 
 fn _scope(store: AuthorityStoreV1, project: text) -> DevHubProjectScopeV1:
@@ -86,8 +86,24 @@ fn main() -> i64:
         case Err(reason):
             print "fixture failure stage=verified-alice denial={reason.code}"
             return 32
+    print "fixture stage=independent-device"
+    val prefixed = "fresh:" + alice.device_id.value
+    val copied_id = DeviceId(value: prefixed.substring(6, prefixed.byte_len()))
+    val same_device = AuthenticatedSessionV1(session_id: alice.session_id, realm: alice.realm, principal: alice.principal,
+        device_id: copied_id, session_generation: alice.session_generation, policy_revision: alice.policy_revision,
+        expires_at_ms: alice.expires_at_ms, revoked: alice.revoked, assurance: alice.assurance)
+    if same_device.device_id.value != "device-a": return 60
+    val equivalent = devhub_project_current_session_v1(north, same_device, left, read, 200)
+    if equivalent.is_err():
+        print "fixture failure stage=independent-device denial={equivalent.unwrap_err().code}"
+        return 61
+    if equivalent.unwrap().device_id.value != alice.device_id.value: return 62
+    var wrong_device = same_device
+    wrong_device.device_id = DeviceId(value: "different-device")
+    if not _expected_session_denial("different-device", devhub_project_current_session_v1(north, wrong_device, left, read, 200), "CALLER_SESSION_MISMATCH"): return 63
+    if not _expected_permit_denial("different-device", policy.issue(north, wrong_device, left, read, 200), "CALLER_SESSION_MISMATCH"): return 64
     print "fixture stage=permit"
-    val permit = match policy.issue(north, alice, left, read, 200):
+    val permit = match policy.issue(north, same_device, left, read, 200):
         case Ok(value): value
         case Err(reason):
             print "fixture failure stage=permit denial={reason}"
