@@ -359,6 +359,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_atomic_flag_clear", &[I64], &[]),
     RuntimeFuncSpec::new("rt_atomic_flag_free", &[I64], &[]),
     RuntimeFuncSpec::new("rt_spin_loop_hint", &[], &[]),
+    RuntimeFuncSpec::new("rt_phase_cell_wait_u32_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_phase_cell_wake_v1", &[I64, I64], &[I64]),
     // =========================================================================
     // Signature verification and generation
     // =========================================================================
@@ -2396,6 +2398,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_file_view_map_ro_size_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_file_view_map_ro_read_slice_v1", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_file_view_map_ro_read_u32_le_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_file_view_map_ro_read_u64_le_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_file_view_map_ro_read_utf8_v1", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_file_view_map_ro_close_v1", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_pinned_archive_open_beneath_v1", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_pinned_archive_device_v1", &[I64], &[I64]),

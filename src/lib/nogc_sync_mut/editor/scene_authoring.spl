@@ -11,10 +11,10 @@ use std.common.game.units.{is_finite_number, is_finite_positive}
 use std.common.game.actions.{ActionFrame}
 use std.common.game.schema_sdn.{
     GameManifestV1, SceneDescV1, SceneObjectDescV1,
-    parse_game_manifest_sdn, parse_scene_sdn, scene_content_hash
+    parse_game_manifest_sdn, parse_scene_sdn, scene_content_hash, scene_to_sdn
 }
 use std.io_runtime.{file_exists}
-use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_atomic_write}
 use std.nogc_sync_mut.game2d.host.game2d_host.{Game2D, GameTest, resolve_scene_path}
 
 class AuthoringObjectState:
@@ -147,6 +147,31 @@ class EditorSceneDocument:
         (self.objects[idx].pos_x, self.objects[idx].pos_y)
 
     fn content_hash() -> text:
+        scene_content_hash(self.to_scene_desc())
+
+    # Saves the authoring state to scene_path through the shared atomic writer.
+    # The text is re-parsed before writing and must reproduce content_hash();
+    # otherwise nothing is written (fail closed, the file on disk is untouched).
+    me save() -> Result<text, GameError>:
+        val desc = self.to_scene_desc()
+        val want = scene_content_hash(desc)
+        val sdn = match scene_to_sdn(desc):
+            case Err(e):
+                return Err(GameError.create(e.code, e.file_path, e.object_id, e.field_path, e.message))
+            case Ok(t): t
+        match parse_scene_sdn(self.scene_path, sdn, self.manifest.dimension):
+            case Err(e):
+                return Err(GameError.create("GAME-SAVE-001", self.scene_path, e.object_id, e.field_path, "serialized scene does not re-parse: {e.message}"))
+            case Ok(back):
+                if scene_content_hash(back) != want:
+                    return Err(GameError.create("GAME-SAVE-001", self.scene_path, "", "scene", "serialized scene does not round-trip its content hash"))
+        if not file_atomic_write(self.scene_path, sdn):
+            return Err(GameError.create("GAME-IO-003", self.scene_path, "", "scene", "atomic write failed for '{self.scene_path}'"))
+        self.saved_hash = want
+        self.dirty = false
+        Ok(want)
+
+    fn to_scene_desc() -> SceneDescV1:
         var descs: [SceneObjectDescV1] = []
         var i: i64 = 0
         while i < self.objects.len():
@@ -168,12 +193,12 @@ class EditorSceneDocument:
                 asset_key: o.asset_key
             ))
             i = i + 1
-        scene_content_hash(SceneDescV1(
+        SceneDescV1(
             schema_version: 1,
             dimension: self.manifest.dimension,
             file_path: self.scene_path,
             objects: descs
-        ))
+        )
 
     me begin_gizmo_drag(id: ObjectId) -> bool:
         val idx = self._find_obj_idx(id)

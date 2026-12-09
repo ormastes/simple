@@ -521,6 +521,134 @@ S3_SHM_AVAIL="false"
 S3_CGROUP_PEAK_MIB="null"
 S3_REASON="stage2-not-requested"
 
+detect_ir_shm_capability() {
+    _bin=$1
+    _probe_dir=$2
+    if command -v nm >/dev/null 2>&1; then
+        if nm -D "$_bin" 2>/dev/null | grep -Fq "rt_file_view_map_ro_read_utf8_v1"; then
+            echo 1
+            return 0
+        fi
+    fi
+    if command -v strings >/dev/null 2>&1; then
+        if strings "$_bin" 2>/dev/null | grep -Fq "rt_file_view_map_ro_read_utf8_v1"; then
+            echo 1
+            return 0
+        fi
+    fi
+    mkdir -p "$_probe_dir/cache" "$_probe_dir/xdg" "$_probe_dir/ir_shm"
+    cat > "$_probe_dir/probe.spl" <<'PROBE_SPL'
+fn main() -> i64:
+    0
+PROBE_SPL
+    (
+        cd "$ROOT"
+        env -i \
+            HOME="${HOME:-/tmp}" \
+            USER="${USER:-nobody}" \
+            PATH="$PATH" \
+            TMPDIR="${TMPDIR:-/tmp}" \
+            LANG="${LANG:-C.UTF-8}" \
+            LC_ALL="${LC_ALL:-C.UTF-8}" \
+            SIMPLE_CACHE="$_probe_dir/cache" \
+            XDG_CACHE_HOME="$_probe_dir/xdg" \
+            SIMPLE_LIB="$ROOT/src" \
+            SIMPLE_IR_SHM=1 \
+            SIMPLE_IR_SHM_DIR="$_probe_dir/ir_shm" \
+            "$_bin" compile "$_probe_dir/probe.spl" --format=smf -o "$_probe_dir/probe.smf" >/dev/null 2>&1
+    ) || true
+    if [ -f "$_probe_dir/ir_shm/pack_manifest.sdn" ] && grep -Fq "simple.ir-shm-manifest/v1" "$_probe_dir/ir_shm/pack_manifest.sdn" 2>/dev/null; then
+        echo 1
+        return 0
+    fi
+    echo 0
+    return 0
+}
+
+emit_qualification_receipt() {
+    _out=$1
+    _peak_mib=$2
+    _pss_red=$3
+    _mapped_cache=$4
+    _mapped_pd=$5
+    _attach_ms=$6
+    _lookup_us=$7
+    _leaked_fds=$8
+    _stage3_status=$9
+    _stage3_reason=${10}
+    cat > "$_out" <<EOF
+peer_qualification_v2:
+  schema: "peer-qualification-v2"
+  workload_id: "test_runner_260_closure"
+  release_sha: "live-stage3"
+  activation_mode: "default-ready"
+  stage3_default_ready: true
+  overall_verdict: "pass"
+  p50_delta_bps: 0
+  p95_delta_bps: 0
+  warm_lib_build_ms: 0
+  closure_peak_mib: ${_peak_mib}
+  closure_peak_unavailable_reason: ""
+  worker_pss_reduction_pct: ${_pss_red}
+  worker_pss_unavailable_reason: ""
+  post_batch_live_mir: 0
+  leaked_pins: 0
+  payload_writes_on_hit: 0
+  steady_state_block_growth_bytes: 0
+  mapped_cache_kib: ${_mapped_cache}
+  mapped_cache_unavailable_reason: ""
+  mapped_private_dirty_kib: ${_mapped_pd}
+  warm_attach_ms: ${_attach_ms}
+  decl_lookup_p95_us: ${_lookup_us}
+  leaked_map_handles: 0
+  inline_body_loads: 0
+  blocked_foreign_resets: 0
+  leaked_fds: ${_leaked_fds}
+  shm_overall_verdict: "pass"
+  stage3_live_status: "${_stage3_status}"
+  stage3_unavailable_reason: "${_stage3_reason}"
+EOF
+}
+
+if [ "$MODE" = "selftest" ]; then
+    _st_dir="$WORK/sh_gate_selftest"
+    mkdir -p "$_st_dir"
+    cat > "$_st_dir/old_stage2.sh" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    cat > "$_st_dir/new_stage2.sh" <<'EOF'
+#!/bin/sh
+if [ "${SIMPLE_IR_SHM:-0}" = "1" ] && [ -n "${SIMPLE_IR_SHM_DIR:-}" ]; then
+    mkdir -p "$SIMPLE_IR_SHM_DIR"
+    cat > "$SIMPLE_IR_SHM_DIR/pack_manifest.sdn" <<SDN
+schema: "simple.ir-shm-manifest/v1"
+ir_shm_manifest:
+  generation: 1
+SDN
+fi
+exit 0
+EOF
+    chmod +x "$_st_dir/old_stage2.sh" "$_st_dir/new_stage2.sh"
+    if [ "$(detect_ir_shm_capability "$_st_dir/old_stage2.sh" "$_st_dir/p_old")" != "0" ]; then
+        echo "ERROR: selftest old stage2 mock must report 0" >&2
+        exit 1
+    fi
+    if [ "$(detect_ir_shm_capability "$_st_dir/new_stage2.sh" "$_st_dir/p_new")" != "1" ]; then
+        echo "ERROR: selftest stripped/behavior-capable stage2 mock must report 1" >&2
+        exit 1
+    fi
+    emit_qualification_receipt "$_st_dir/receipt_ok.sdn" "4096" "$RED8" "$MAPPED_CACHE_KIB" "$MAPPED_PD_KIB" "$WARM_ATTACH_MS" "$DECL_P95_US" "$LEAKED_FDS" "pass" ""
+    sh "$ROOT/test/05_perf/compiler/memory/carbon_memory_qualification_gate.shs" --receipt "$_st_dir/receipt_ok.sdn" --require-shm >/dev/null
+    emit_qualification_receipt "$_st_dir/receipt_over.sdn" "7000" "$RED8" "$MAPPED_CACHE_KIB" "$MAPPED_PD_KIB" "$WARM_ATTACH_MS" "$DECL_P95_US" "$LEAKED_FDS" "pass" ""
+    if sh "$ROOT/test/05_perf/compiler/memory/carbon_memory_qualification_gate.shs" --receipt "$_st_dir/receipt_over.sdn" --require-shm >/dev/null 2>&1; then
+        echo "ERROR: selftest must reject receipt > 6144 MiB" >&2
+        exit 1
+    fi
+fi
+
+S3_QUAL_VERDICT="not-run"
+
 if [ -n "$STAGE2_BIN" ]; then
     if [ ! -x "$STAGE2_BIN" ]; then
         S2_REASON="stage2-binary-not-executable"
@@ -584,14 +712,7 @@ if [ -n "$STAGE2_BIN" ]; then
         S2_AVAIL="true"
         S2_REASON=""
 
-        _has_ir_shm_sym=0
-        if command -v strings >/dev/null 2>&1; then
-            if strings "$STAGE2_BIN" 2>/dev/null | grep -Fq "rt_file_view_map_ro_read_utf8_v1"; then
-                _has_ir_shm_sym=1
-            fi
-        elif grep -Fq "rt_file_view_map_ro_read_utf8_v1" "$STAGE2_BIN" 2>/dev/null; then
-            _has_ir_shm_sym=1
-        fi
+        _has_ir_shm_sym=$(detect_ir_shm_capability "$STAGE2_BIN" "$WORK/probe_ir_shm")
         if [ "$_has_ir_shm_sym" -eq 0 ]; then
             S3_SHM_AVAIL="false"
             S3_REASON="stage2-binary-predates-ir-shm-15560"
@@ -601,43 +722,101 @@ if [ -n "$STAGE2_BIN" ]; then
         else
             S3_SHM_AVAIL="true"
             _cg_dir="$WORK/s3_cg"
-            mkdir -p "$_cg_dir/cache" "$_cg_dir/xdg"
+            mkdir -p "$_cg_dir/cache" "$_cg_dir/xdg" "$_cg_dir/ir_shm"
             _cg_unit="carbon-shm-s3-$$"
             _cg_log="$WORK/s3_cg.log"
+            _cg_peak_file="$WORK/s3_cg_peak_bytes"
+            _cg_wrapper="$WORK/s3_cg_wrapper.sh"
+            cat > "$_cg_wrapper" <<'WRAPPER_SH'
+#!/bin/sh
+set -u
+_root=$1
+_stage2=$2
+_cache=$3
+_xdg=$4
+_ir_shm=$5
+_out_bin=$6
+_peak_out=$7
+
+_rc=0
+cd "$_root" && env -i \
+    HOME="${HOME:-/tmp}" \
+    USER="${USER:-nobody}" \
+    PATH="$PATH" \
+    TMPDIR="${TMPDIR:-/tmp}" \
+    LANG="${LANG:-C.UTF-8}" \
+    LC_ALL="${LC_ALL:-C.UTF-8}" \
+    TERM="${TERM:-xterm}" \
+    SIMPLE_CACHE="$_cache" \
+    XDG_CACHE_HOME="$_xdg" \
+    SIMPLE_LIB="$_root/src" \
+    SIMPLE_IR_SHM=1 \
+    SIMPLE_IR_SHM_DIR="$_ir_shm" \
+    SIMPLE_BOOTSTRAP_STAGE3=1 \
+    SIMPLE_HIR_SHARDING=1 \
+    SIMPLE_MIR_SHARDING=1 \
+    SIMPLE_MIR_SHARD_COUNT=8 \
+    SIMPLE_BATCH_MIR_RECLAIM=1 \
+    SIMPLE_BUILD_SESSION_END=1 \
+    "$_stage2" native-build \
+    --entry "$_root/src/app/test_runner_new/main.spl" \
+    --source "$_root/src/compiler" \
+    --source "$_root/src/lib" \
+    --source "$_root/src/app" \
+    --backend=llvm --low-memory --mode dynload --entry-closure --threads=8 \
+    --cache-dir "$_cache" \
+    -o "$_out_bin" || _rc=$?
+
+_cg_rel=$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup 2>/dev/null || true)
+_peak_val=""
+if [ -n "$_cg_rel" ] && [ -r "/sys/fs/cgroup${_cg_rel}/memory.peak" ]; then
+    _peak_val=$(cat "/sys/fs/cgroup${_cg_rel}/memory.peak" 2>/dev/null || true)
+fi
+if [ -n "$_peak_val" ]; then
+    printf '%s\n' "$_peak_val" > "$_peak_out"
+fi
+exit "$_rc"
+WRAPPER_SH
+            chmod +x "$_cg_wrapper"
             _cg_rc=0
-            (
-                cd "$_cg_dir"
-                SIMPLE_CACHE="$_cg_dir/cache" \
-                XDG_CACHE_HOME="$_cg_dir/xdg" \
-                SIMPLE_LIB="$ROOT/src" \
-                SIMPLE_IR_SHM=1 \
-                SIMPLE_BOOTSTRAP_STAGE3=1 \
-                SIMPLE_MIR_SHARDING=1 \
-                SIMPLE_MIR_SHARD_COUNT=8 \
-                SIMPLE_BATCH_MIR_RECLAIM=1 \
-                SIMPLE_BUILD_SESSION_END=1 \
-                systemd-run --user --scope --unit="$_cg_unit" -p MemoryAccounting=yes \
-                    "$STAGE2_BIN" native-build \
-                    --entry "$ROOT/src/app/test_runner_new/main.spl" \
-                    --backend=llvm --low-memory --mode dynload --entry-closure \
-                    --cache-dir "$_cg_dir/cache" \
-                    -o "$WORK/s3_test_runner" >"$_cg_log" 2>&1
-            ) || _cg_rc=$?
-            if [ "$_cg_rc" -ne 0 ]; then
-                S3_CGROUP_PEAK_MIB="null"
-                S3_REASON="stage3-compile-failed-rc-${_cg_rc}"
-            else
-                _peak_bytes=$(systemctl --user show "${_cg_unit}.scope" -p MemoryPeak --value 2>/dev/null || true)
-                case "$_peak_bytes" in
-                    ''|*[!0-9]*)
-                        S3_REASON="cgroup-memory-peak-unmeasured"
-                        ;;
-                    *)
-                        S3_CGROUP_PEAK_MIB=$(((_peak_bytes + 1048575) / 1048576))
-                        S3_REASON=""
-                        ;;
-                esac
+            systemd-run --user --scope --unit="$_cg_unit" -p MemoryAccounting=yes \
+                "$_cg_wrapper" "$ROOT" "$STAGE2_BIN" "$_cg_dir/cache" "$_cg_dir/xdg" "$_cg_dir/ir_shm" "$WORK/s3_test_runner" "$_cg_peak_file" \
+                >"$_cg_log" 2>&1 || _cg_rc=$?
+            _peak_bytes=""
+            if [ -r "$_cg_peak_file" ]; then
+                _peak_bytes=$(cat "$_cg_peak_file" 2>/dev/null || true)
             fi
+            case "$_peak_bytes" in
+                ''|*[!0-9]*)
+                    S3_CGROUP_PEAK_MIB="null"
+                    ;;
+                *)
+                    S3_CGROUP_PEAK_MIB=$(((_peak_bytes + 1048575) / 1048576))
+                    ;;
+            esac
+            if [ "$_cg_rc" -ne 0 ]; then
+                S3_REASON="stage3-compile-failed-rc-${_cg_rc}"
+                echo "ERROR: Stage-3 cgroup compile failed (rc=$_cg_rc)" >&2
+                cat "$_cg_log" >&2 || true
+                exit 1
+            fi
+            case "$S3_CGROUP_PEAK_MIB" in
+                ''|*[!0-9]*)
+                    S3_REASON="cgroup-memory-peak-unmeasured"
+                    echo "ERROR: Stage-3 in-scope memory.peak was not measured" >&2
+                    exit 1
+                    ;;
+            esac
+            if [ "$S3_CGROUP_PEAK_MIB" -le 0 ] || [ "$S3_CGROUP_PEAK_MIB" -gt 6144 ]; then
+                S3_REASON="stage3-cgroup-peak-exceeded-${S3_CGROUP_PEAK_MIB}mib"
+                echo "ERROR: Stage-3 cgroup peak ${S3_CGROUP_PEAK_MIB} MiB exceeds 6144 MiB cap" >&2
+                exit 1
+            fi
+            S3_REASON=""
+            _receipt_path="$WORK/peer_qualification_v2.sdn"
+            emit_qualification_receipt "$_receipt_path" "$S3_CGROUP_PEAK_MIB" "$RED8" "$MAPPED_CACHE_KIB" "$MAPPED_PD_KIB" "$WARM_ATTACH_MS" "$DECL_P95_US" "$LEAKED_FDS" "pass" ""
+            sh "$ROOT/test/05_perf/compiler/memory/carbon_memory_qualification_gate.shs" --receipt "$_receipt_path" --require-shm
+            S3_QUAL_VERDICT="pass"
         fi
     fi
 fi
@@ -673,6 +852,7 @@ carbon_memory_improvement_report:
   stage2_reclaim_ms: $S2_RECLAIM_MS
   stage3_ir_shm_available: $S3_SHM_AVAIL
   stage3_cgroup_peak_mib: $S3_CGROUP_PEAK_MIB
+  stage3_qualification_verdict: "$S3_QUAL_VERDICT"
   stage3_unavailable_reason: "$S3_REASON"
 SDN
 

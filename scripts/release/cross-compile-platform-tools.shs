@@ -797,6 +797,7 @@ mkdir -p "$(dirname -- "$out")"
 printf 'PWD=%s\nSDKROOT=%s\nMACOSX_DEPLOYMENT_TARGET=%s\nSIMPLE_LLVM_BIN=%s\n' \
   "$(pwd -P)" "${SDKROOT:-}" "${MACOSX_DEPLOYMENT_TARGET:-}" "${SIMPLE_LLVM_BIN:-}" > "${out}.env"
 printf 'mock-binary\n' > "$out"
+cp "$(dirname -- "$out")/../receipt.sdn" "${out}.receipt-during-build" 2>/dev/null || :
 EOF
   chmod +x "$_st_tmp/mock-darwin-compiler"
   _mac_exec_rc=0
@@ -818,7 +819,34 @@ EOF
   if [ "$(host_os 2>/dev/null || echo unknown)" = "macos" ]; then
     grep -Eq '^SDKROOT=.+' "$_mac_env" || { echo "SELFTEST FAIL: missing SDKROOT on macOS host" >&2; exit 1; }
   fi
-  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 27 tools/libs + dry-run + darwin env verified)"
+  # A run killed while tool 2 of 2 builds must leave a receipt for tool 1 that
+  # claims neither tool 2 nor an "ok" platform.
+  (
+    cd "$_st_tmp" && \
+    sh "$_self_abs" \
+      --platform darwin-arm64 \
+      --compiler "$_st_tmp/mock-darwin-compiler" \
+      --out "$_st_tmp/partial" \
+      --tools simple_mcp_server,simple_lsp_mcp_server \
+      --llvm-bin "./mock-llvm" >/dev/null
+  ) || { echo "SELFTEST FAIL: two-tool mock build failed" >&2; exit 1; }
+  _mid="$_st_tmp/partial/bin/simple_lsp_mcp_server.receipt-during-build"
+  [ -f "$_mid" ] || { echo "SELFTEST FAIL: no receipt.sdn existed while tool 2 was building" >&2; exit 1; }
+  grep -Fqx 'tool_ok_count: 1' "$_mid" && grep -Fqx 'tool_total_count: 2' "$_mid" &&
+    grep -Fqx 'overall_status: partial' "$_mid" && grep -Fqx '  - tool: simple_mcp_server' "$_mid" || {
+    echo "SELFTEST FAIL: mid-build receipt must report 1 of 2 tools, partial" >&2; exit 1; }
+  if grep -Fq 'tool: simple_lsp_mcp_server' "$_mid"; then
+    echo "SELFTEST FAIL: mid-build receipt claims a tool that was not built yet" >&2
+    exit 1
+  fi
+  _first="$_st_tmp/partial/bin/simple_mcp_server.receipt-during-build"
+  grep -Fqx 'tool_ok_count: 0' "$_first" && grep -Fqx 'overall_status: failed' "$_first" || {
+    echo "SELFTEST FAIL: receipt before the first tool must report 0 ok, failed" >&2; exit 1; }
+  _end="$_st_tmp/partial/receipt.sdn"
+  grep -Fqx 'tool_ok_count: 2' "$_end" && grep -Fqx 'tool_fail_count: 0' "$_end" &&
+    grep -Fqx 'tool_total_count: 2' "$_end" && grep -Fqx 'overall_status: ok' "$_end" || {
+    echo "SELFTEST FAIL: completed receipt must report 2 of 2 tools, ok" >&2; exit 1; }
+  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 27 tools/libs + dry-run + darwin env + per-tool receipt verified)"
   exit 0
 }
 
@@ -1234,9 +1262,46 @@ TOOL_ROWS="$OUT_DIR/tmp/tool-rows.sdn"
 : > "$TOOL_ROWS"
 : > "$OUT_DIR/bin/STATUS"
 TOOLS_OK=0
-TOOLS_FAIL=0
 TOOLS_TOTAL=0
+for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
+  resolve_tool "$_t"
+  if [ -f "$SOURCE_ROOT/$TOOL_ENTRY" ]; then
+    TOOLS_TOTAL=$((TOOLS_TOTAL + 1))
+  fi
+done
 rm -f "$CACHE_DIR/hir/"*.peak_kib 2>/dev/null || true
+
+# Rewritten before the first tool and after every tool, so a run that is killed
+# mid-build (CI step time limit) leaves a receipt for what it finished.
+# tool_total_count is the PLANNED count: tools not built yet count as not ok,
+# so overall_status is "ok" only once every planned tool is.
+write_receipt() {
+  OVERALL_STATUS="ok"
+  if [ "$TOOLS_TOTAL" -gt 0 ] && [ "$TOOLS_OK" -eq 0 ]; then
+    OVERALL_STATUS="failed"
+  elif [ "$TOOLS_OK" -lt "$TOOLS_TOTAL" ]; then
+    OVERALL_STATUS="partial"
+  fi
+  {
+    echo "schema: simple-platform-tools-rc-receipt-v1"
+    echo "source_revision: $SOURCE_REV"
+    echo "simple_rc_tag: $SIMPLE_RC_TAG"
+    echo "platform: $T_PLATFORM"
+    echo "target_triple: $T_TRIPLE"
+    echo "variant: $VARIANT"
+    echo "link_mode: $LINK_MODE"
+    echo "host_platform: $HOST_PLAT"
+    echo "compiler_sha256: $COMPILER_SHA"
+    echo "overall_status: $OVERALL_STATUS"
+    echo "tool_ok_count: $TOOLS_OK"
+    echo "tool_fail_count: $((TOOLS_TOTAL - TOOLS_OK))"
+    echo "tool_total_count: $TOOLS_TOTAL"
+    echo "tools:"
+    cat "$TOOL_ROWS"
+  } > "$OUT_DIR/receipt.sdn.tmp"
+  mv -f "$OUT_DIR/receipt.sdn.tmp" "$OUT_DIR/receipt.sdn"
+}
+write_receipt
 
 for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
   resolve_tool "$_t"
@@ -1244,7 +1309,6 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
     echo "${TOOL_NAME}=not-built: missing $TOOL_ENTRY" >> "$OUT_DIR/bin/STATUS"
     continue
   fi
-  TOOLS_TOTAL=$((TOOLS_TOTAL + 1))
   if [ "$TOOL_KIND" = "lib" ]; then
     mkdir -p "$OUT_DIR/lib"
     _art_name="${TOOL_NAME}${T_LIB_EXT}"
@@ -1384,8 +1448,6 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
 
   if [ "$_tstatus" = "ok" ]; then
     TOOLS_OK=$((TOOLS_OK + 1))
-  else
-    TOOLS_FAIL=$((TOOLS_FAIL + 1))
   fi
   echo "${TOOL_NAME}=${_tstatus}" >> "$OUT_DIR/bin/STATUS"
   {
@@ -1395,32 +1457,8 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
     echo "    status: $_tstatus"
     echo "    sha256: $_tsha"
   } >> "$TOOL_ROWS"
+  write_receipt
 done
-
-OVERALL_STATUS="ok"
-if [ "$TOOLS_TOTAL" -gt 0 ] && [ "$TOOLS_OK" -eq 0 ]; then
-  OVERALL_STATUS="failed"
-elif [ "$TOOLS_FAIL" -gt 0 ]; then
-  OVERALL_STATUS="partial"
-fi
-
-{
-  echo "schema: simple-platform-tools-rc-receipt-v1"
-  echo "source_revision: $SOURCE_REV"
-  echo "simple_rc_tag: $SIMPLE_RC_TAG"
-  echo "platform: $T_PLATFORM"
-  echo "target_triple: $T_TRIPLE"
-  echo "variant: $VARIANT"
-  echo "link_mode: $LINK_MODE"
-  echo "host_platform: $HOST_PLAT"
-  echo "compiler_sha256: $COMPILER_SHA"
-  echo "overall_status: $OVERALL_STATUS"
-  echo "tool_ok_count: $TOOLS_OK"
-  echo "tool_fail_count: $TOOLS_FAIL"
-  echo "tool_total_count: $TOOLS_TOTAL"
-  echo "tools:"
-  cat "$TOOL_ROWS"
-} > "$OUT_DIR/receipt.sdn"
 
 cat "$OUT_DIR/receipt.sdn"
 if [ "$OVERALL_STATUS" != "ok" ]; then
