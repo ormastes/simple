@@ -455,6 +455,7 @@ void*    rt_alloc_ptrmap(int64_t size, int64_t ptrmap);
 void*    rt_struct_alloc(int64_t size);
 void*    rt_struct_alloc_typed(int64_t size, int64_t type_id);
 int8_t   rt_struct_check_type(int64_t value, int64_t expected_type_id);
+int64_t  rt_struct_type_id(int64_t value);
 int8_t   rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t access_width);
 void*    rt_realloc(void* ptr, int64_t size);
 void     rt_free(void* ptr);

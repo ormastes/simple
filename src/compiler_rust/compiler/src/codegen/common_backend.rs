@@ -184,7 +184,7 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                         // on a packed `[f64]` array through this cold-branch
                         // symbol (`trap_typed_word_store_into_packed_f64`), which
                         // is never named in MIR.
-                        if base == "rt_struct_check_type" {
+                        if base == "rt_struct_check_type" || base == "rt_struct_type_id" {
                             names.insert("rt_struct_alloc_typed".to_string());
                         }
                         if matches!(

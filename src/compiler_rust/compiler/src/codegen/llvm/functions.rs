@@ -223,6 +223,10 @@ fn build_vreg_types(
                     } else if target.name() == "rt_typed_f64_at" {
                         // Raw double from the packed `[f64]` accessor.
                         types_map.insert(*dest, TypeId::F64);
+                    } else if target.name() == "rt_struct_type_id" {
+                        // Raw i64 type id: the erased-receiver owner compares
+                        // must stay inline icmps, not rt_native_eq calls.
+                        types_map.insert(*dest, TypeId::I64);
                     }
                 }
                 MirInst::Call { dest: None, .. } => {}
