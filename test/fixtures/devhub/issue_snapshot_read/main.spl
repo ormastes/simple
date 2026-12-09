@@ -15,6 +15,7 @@ use std.common.crypto.sha256.sha256_text
 var fixture_root: text = ""
 var calls: i64 = 0
 var wrong_scope: bool = false
+var alias_generation_changed: bool = false
 
 fn uid(namespace: text, kind: text, counter: u64) -> EntityUid:
     EntityUid(database_namespace: namespace, entity_kind: kind, actor: ActorIncarnation(hex: "ffeeddccbbaa99887766554433221100"), counter: counter)
@@ -29,14 +30,16 @@ fn build_snapshot(project: text, namespace: text, title: text) -> Result<text, t
     val bug = uid(namespace, "bug", 1)
     val feature = uid(namespace, "feature", 2)
     val fields = [DbField(name: "title", value: DbValue.Text(title)), DbField(name: "feature", value: DbValue.Reference(entity_ref_provisional(feature))), DbField(name: "sspec", value: DbValue.Text("SSPEC-A5"))]
-    val policy = MergePolicy(repository: "repo", namespace: namespace, epoch: 1, schema_revision: "s1", reducer_revision: "r1", fields: [DbFieldSchema(kind: "bug", field: "title", rule: FieldMergeRule.ScalarConflict), DbFieldSchema(kind: "bug", field: "feature", rule: FieldMergeRule.ScalarConflict), DbFieldSchema(kind: "bug", field: "sspec", rule: FieldMergeRule.ScalarConflict)], constraints: [])
-    val sealed = patch(namespace, [DbOperation.Create(entity_ref_provisional(bug), "bug", fields)], 1)?
+    val policy = MergePolicy(repository: "repo", namespace: namespace, epoch: 1, schema_revision: "s1", reducer_revision: "r1", fields: [DbFieldSchema(kind: "bug", field: "title", rule: FieldMergeRule.ScalarConflict), DbFieldSchema(kind: "bug", field: "feature", rule: FieldMergeRule.ScalarConflict), DbFieldSchema(kind: "bug", field: "sspec", rule: FieldMergeRule.ScalarConflict), DbFieldSchema(kind: "feature", field: "title", rule: FieldMergeRule.ScalarConflict)], constraints: [])
+    val sealed = patch(namespace, [DbOperation.Create(entity_ref_provisional(feature), "feature", [DbField(name: "title", value: DbValue.Text("Fixture feature"))]), DbOperation.Create(entity_ref_provisional(bug), "bug", fields)], 1)?
     val planned = db_plan_patch(db_empty_state(), sealed, policy)?
-    if planned.conflicts.len() != 0 or planned.proposed.rows.len() != 1: return Err("fixture_row")
+    if planned.conflicts.len() != 0 or planned.proposed.rows.len() != 2: return Err("fixture_row")
     val allocated = identity_map_allocate(identity_map_empty(namespace, 1), bug)
     if allocated.code != "allocated" or allocated.sequence != 1: return Err("fixture_alias")
+    val feature_allocated = identity_map_allocate(allocated.state, feature)
+    if feature_allocated.code != "allocated" or feature_allocated.sequence != 1: return Err("fixture_feature_alias")
     val rows = db_snapshot_encode(planned.proposed)?
-    val aliases = db_identity_snapshot_encode(allocated.state)?
+    val aliases = db_identity_snapshot_encode(feature_allocated.state)?
     if not file_create_exclusive(fixture_root + "/" + project + "-rows", rows) or not file_create_exclusive(fixture_root + "/" + project + "-aliases", aliases): return Err("fixture_files")
     Ok(pair_revision(rows, aliases))
 
@@ -49,10 +52,16 @@ fn lookup(scope: DevHubProjectScopeV1) -> Result<DevHubIssueSnapshotV1, text>:
     val rows_wire = file_read_regular_no_follow_bounded(fixture_root + "/" + scope.project_id + "-rows", 1048576)?
     val aliases_wire = file_read_regular_no_follow_bounded(fixture_root + "/" + scope.project_id + "-aliases", 1048576)?
     val state = db_snapshot_decode(rows_wire)?
-    val aliases = db_identity_snapshot_decode(aliases_wire)?
+    var aliases = db_identity_snapshot_decode(aliases_wire)?
+    var generation = pair_revision(rows_wire, aliases_wire)
+    if alias_generation_changed:
+        val next = identity_map_allocate(aliases, uid(aliases.database_namespace, "bug", 3))
+        if next.code != "allocated": return Err("fixture_new_alias")
+        aliases = next.state
+        generation = pair_revision(rows_wire, db_identity_snapshot_encode(aliases)?)
     var returned = scope
     if wrong_scope: returned.project_id = "right"
-    Ok(DevHubIssueSnapshotV1(scope: returned, snapshot_revision: pair_revision(rows_wire, aliases_wire), state: state, identities: aliases))
+    Ok(DevHubIssueSnapshotV1(scope: returned, snapshot_revision: generation, state: state, identities: aliases))
 
 fn main() -> i64:
     val root = secure_temp_dir(cwd(), "issue-snapshot-read-")
@@ -92,6 +101,12 @@ fn main() -> i64:
     if devhub_issue_snapshot_read_v1(store, alice, left, lp, 200, left_rev.unwrap(), right_alias, lookup).is_ok(): return 19
     val stale = devhub_issue_snapshot_read_v1(store, alice, left, lp, 200, "wrong", alias, lookup)
     if stale.is_ok() or stale.unwrap_err() != "issue_revision_conflict": return 20
+    alias_generation_changed = true
+    val alias_stale = devhub_issue_snapshot_read_v1(store, alice, left, lp, 200, left_rev.unwrap(), alias, lookup)
+    if alias_stale.is_ok() or alias_stale.unwrap_err() != "issue_revision_conflict": return 24
+    alias_generation_changed = false
+    val missing = entity_ref_settled(SettledAlias(database_namespace: left_ns, authority_epoch: 1, entity_kind: "bug", sequence: 99))
+    if devhub_issue_snapshot_read_v1(store, alice, left, lp, 200, left_rev.unwrap(), missing, lookup).is_ok(): return 25
     wrong_scope = true
     if devhub_issue_snapshot_read_v1(store, alice, left, lp, 200, left_rev.unwrap(), alias, lookup).is_ok(): return 21
     wrong_scope = false
