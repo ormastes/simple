@@ -1,21 +1,20 @@
 """
 ## Purpose and audience
 A language-server `publishDiagnostics` for a file whose path holds non-ASCII
-characters must land in the Problems store like any other. This spec is IN
-DEVELOPMENT: the store's JSON scanner mixes code-point `len()` with byte
-`slice()` offsets, so such a publish is silently dropped. Audience: editor/IDE
-authors maintaining the LSP diagnostics path.
+characters must land in the Problems store like any other. The store's JSON
+scanners count in code points only (`len()`, `json[a:b]`); they used to mix in
+byte `slice()` offsets and silently dropped such a publish. Audience:
+editor/IDE authors maintaining the LSP diagnostics path.
 ## Operator workflow
 bin/simple test test/01_unit/lib/editor/services/lsp_publish_non_ascii_path_spec.spl
 ## Compatibility and limitations
-Expected to FAIL until `_diag_find_diagnostics_array` and its sibling scanners
-in src/lib/editor/services/diagnostics.spl use one offset unit.
+Non-ASCII text in messages and code-action titles is covered by the
+generalization cases below.
 Bug record: doc/08_tracking/bug/lsp_publish_dropped_for_non_ascii_path_2026-12-09.md
 ## Verification guidance and troubleshooting
 The same publish for an ASCII path is stored (control case below); if the
 control fails too, the publish path itself is broken, not the offset mix.
 """
-# @tag:in-development
 # @manual_section: ide-build-problems
 
 use std.spec
@@ -41,3 +40,28 @@ describe "LSP publish for a non-ASCII path":
         store.replace_from_publish(publish_json("/tmp/wp09_dé/b_漢.spl"))
         # @capture(text): stored count
         expect(store.diagnostics_for("/tmp/wp09_dé/b_漢.spl").len()).to_equal(1)   # oracle: one diagnostic published
+
+describe "LSP JSON scanners with non-ASCII text (generalization)":
+
+    it "keeps a non-ASCII message and finds the next field after it":
+        # @req REQ-WP09-006
+        step("Publish a diagnostic whose message holds é and 漢 before the severity field")
+        var store = DiagnosticStore.new()
+        val json = "{\"uri\":\"file:///tmp/wp09_dé/c.spl\",\"diagnostics\":[{\"message\":\"héllo 漢字\",\"range\":{\"start\":{\"line\":3,\"character\":5},\"end\":{\"line\":3,\"character\":6}},\"severity\":1,\"source\":\"simple\"}]}"
+        store.replace_from_publish(json)
+        val diags = store.diagnostics_for("/tmp/wp09_dé/c.spl")
+        # @capture(text): stored diagnostic
+        expect(diags.len()).to_equal(1)
+        if diags.len() == 1:
+            expect(diags[0].message).to_equal("héllo 漢字")
+            expect(diags[0].line).to_equal(3)       # oracle: published range.start.line
+            expect(diags[0].severity).to_equal("error")   # oracle: LSP severity 1
+
+    it "splits code actions whose titles hold non-ASCII text":
+        # @req REQ-WP09-006
+        step("Parse two code actions, the first titled with é and 漢")
+        val actions = code_actions_handle_response("[{\"title\":\"Renommer é 漢\",\"kind\":\"quickfix\"},{\"title\":\"second\",\"kind\":\"refactor\"}]")
+        expect(actions.len()).to_equal(2)
+        if actions.len() == 2:
+            expect(actions[0].title).to_equal("Renommer é 漢")
+            expect(actions[1].kind).to_equal("refactor")

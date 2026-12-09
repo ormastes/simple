@@ -1,0 +1,416 @@
+# Bounded Safe Archive Extraction (#782)
+#
+# Pre-validates archive structure, entry types, path safety, bounds, and
+# file/directory collisions before writing into a private staging directory.
+# Verifies readback digests and rolls back all staged output on any failure.
+
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, is_dir, dir_is_real_no_follow, dir_remove_all, dir_walk}
+use std.nogc_sync_mut.io.file_ops.{
+    file_exists,
+    file_is_regular_no_follow,
+    file_read_regular_no_follow_bounded_bytes,
+    file_read_under_root_bytes,
+    file_write_bytes_under_root,
+    package_chmod,
+    secure_temp_dir
+}
+use std.common.archive.ustar.{UstarFile}
+use std.common.archive.ustar_stream.{UstarStreamEvent, UstarStreamReader}
+use std.nogc_sync_mut.compression.gzip.decompress.{gzip_decompress_single_bounded}
+use std.common.crypto.sha256.{sha256_u8_hex, sha256_stream_v1_new}
+
+@allow(primitive_api) # reason: explicit bounded byte, entry, and path-depth budgets for untrusted archives
+pub struct ExtractionLimits:
+    max_entries: i64
+    max_entry_bytes: i64
+    max_total_bytes: i64
+    max_path_bytes: i64
+    max_depth: i64
+
+impl ExtractionLimits:
+    static fn defaults() -> ExtractionLimits:
+        ExtractionLimits(
+            max_entries: 4096,
+            max_entry_bytes: 67108864,
+            max_total_bytes: 536870912,
+            max_path_bytes: 512,
+            max_depth: 16
+        )
+
+    @allow(primitive_api) # reason: explicit bounded archive limits constructor
+    static fn bounded(max_entries: i64, max_entry_bytes: i64, max_total_bytes: i64,
+            max_path_bytes: i64, max_depth: i64) -> Result<ExtractionLimits, text>:
+        if max_entries < 1 or max_entry_bytes < 0 or max_total_bytes < 0 or
+                max_entry_bytes > max_total_bytes or max_path_bytes < 1 or max_path_bytes > 4096 or
+                max_depth < 1 or max_depth > 64:
+            return Err("Invalid extraction limits")
+        Ok(ExtractionLimits(
+            max_entries: max_entries,
+            max_entry_bytes: max_entry_bytes,
+            max_total_bytes: max_total_bytes,
+            max_path_bytes: max_path_bytes,
+            max_depth: max_depth
+        ))
+
+@allow(primitive_api) # reason: archive wire member descriptor with declared byte length and POSIX mode
+pub struct ArchiveMemberSpec:
+    path: text
+    kind: text
+    declared_size: i64
+    mode: i64
+    payload: [u8]
+
+@allow(primitive_api) # reason: extracted file receipt records exact verified byte length
+pub struct ExtractedMemberReceipt:
+    path: text
+    size: i64
+    sha256_hex: text
+
+@allow(primitive_api) # reason: stage extraction receipt records total verified byte count
+pub struct ExtractionReceipt:
+    stage_root: text
+    members: [ExtractedMemberReceipt]
+    total_bytes: i64
+    archive_sha256: text
+
+fn _is_ascii_alpha(b: i64) -> bool:
+    (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
+@allow(primitive_api) # reason: directory trailing-slash mode flag for archive entry path validation
+pub fn validate_archive_entry_path(raw_path: text, allow_trailing_slash: bool, limits: ExtractionLimits) -> Result<text, text>:
+    """Validate and normalize a relative archive member path, rejecting traversal,
+    absolute paths, drive prefixes, backslashes, NUL/control bytes, and excessive depth."""
+    val total_bytes = raw_path.byte_len()
+    if total_bytes == 0:
+        return Err("Archive member path cannot be empty")
+    if total_bytes > limits.max_path_bytes:
+        return Err("Archive member path exceeds max_path_bytes ({limits.max_path_bytes})")
+
+    var i = 0
+    while i < total_bytes:
+        val b = raw_path.byte_at(i)
+        if b == 0:
+            return Err("Archive member path contains NUL byte")
+        if b < 32 or b == 127:
+            return Err("Archive member path contains control character")
+        if b == 92:
+            return Err("Archive member path contains backslash: {raw_path}")
+        if b == 58:
+            return Err("Archive member path contains colon/drive separator: {raw_path}")
+        i = i + 1
+
+    if raw_path.starts_with("/"):
+        return Err("Archive member path must be relative, got absolute path: {raw_path}")
+    if total_bytes >= 2 and _is_ascii_alpha(raw_path.byte_at(0)) and raw_path.byte_at(1) == 58:
+        return Err("Archive member path contains Windows drive prefix: {raw_path}")
+
+    var clean = raw_path
+    if clean.ends_with("/"):
+        if not allow_trailing_slash:
+            return Err("Regular archive member path cannot end with '/': {raw_path}")
+        clean = clean.substring(0, clean.byte_len() - 1)
+        if clean.byte_len() == 0:
+            return Err("Archive directory path cannot be root '/'")
+
+    val parts = clean.split("/")
+    if parts.len() > limits.max_depth:
+        return Err("Archive member path depth ({parts.len()}) exceeds max_depth ({limits.max_depth}): {raw_path}")
+    for part in parts:
+        if part == "" or part == "." or part == "..":
+            return Err("Archive member path contains unsafe component '{part}': {raw_path}")
+
+    Ok(clean)
+
+fn _parent_dir_prefixes(norm_path: text) -> [text]:
+    val parts = norm_path.split("/")
+    var prefixes: [text] = []
+    if parts.len() <= 1:
+        return prefixes
+    var acc = parts[0]
+    prefixes.push(acc)
+    var i = 1
+    while i + 1 < parts.len():
+        acc = acc + "/" + parts[i]
+        prefixes.push(acc)
+        i = i + 1
+    prefixes
+
+pub fn validate_archive_entries(entries: [ArchiveMemberSpec], limits: ExtractionLimits) -> Result<[ArchiveMemberSpec], text>:
+    """Validate all archive entries before any filesystem write."""
+    if entries.len() > limits.max_entries:
+        return Err("Archive entry count ({entries.len()}) exceeds max_entries ({limits.max_entries})")
+
+    var normalized: [ArchiveMemberSpec] = []
+    var seen_exact: Dict<text, bool> = {}
+    var seen_lower: Dict<text, bool> = {}
+    var file_paths: Dict<text, bool> = {}
+    var dir_paths: Dict<text, bool> = {}
+    var total_bytes: i64 = 0
+
+    for entry in entries:
+        if entry.kind == "symlink":
+            return Err("Refusing symlink archive entry: {entry.path}")
+        if entry.kind == "hardlink":
+            return Err("Refusing hardlink archive entry: {entry.path}")
+        if entry.kind != "file" and entry.kind != "dir":
+            return Err("Refusing unsupported/special archive entry kind '{entry.kind}': {entry.path}")
+
+        val is_dir_entry = entry.kind == "dir"
+        val norm_path = validate_archive_entry_path(entry.path, is_dir_entry, limits)?
+
+        if seen_exact.contains_key(norm_path):
+            return Err("Duplicate archive entry path: {norm_path}")
+        val lower_path = norm_path.lower()
+        if seen_lower.contains_key(lower_path):
+            return Err("Case-colliding archive entry path: {norm_path}")
+        seen_exact[norm_path] = true
+        seen_lower[lower_path] = true
+
+        if is_dir_entry:
+            if entry.declared_size != 0 or entry.payload.len() != 0:
+                return Err("Directory archive entry must have zero payload: {norm_path}")
+            if file_paths.contains_key(norm_path):
+                return Err("Archive path collides with existing file: {norm_path}")
+            dir_paths[norm_path] = true
+        else:
+            if entry.declared_size < 0 or entry.declared_size > limits.max_entry_bytes:
+                return Err("Archive member '{norm_path}' size ({entry.declared_size}) violates max_entry_bytes ({limits.max_entry_bytes})")
+            if entry.payload.len() != entry.declared_size:
+                return Err("Archive member '{norm_path}' payload length ({entry.payload.len()}) does not match declared size ({entry.declared_size})")
+            if entry.declared_size > limits.max_total_bytes - total_bytes:
+                return Err("Archive total extracted bytes exceed max_total_bytes ({limits.max_total_bytes})")
+            total_bytes = total_bytes + entry.declared_size
+            if dir_paths.contains_key(norm_path):
+                return Err("Archive file path collides with existing directory: {norm_path}")
+            file_paths[norm_path] = true
+
+        for prefix in _parent_dir_prefixes(norm_path):
+            if file_paths.contains_key(prefix):
+                return Err("Archive path '{norm_path}' traverses through file '{prefix}'")
+            dir_paths[prefix] = true
+
+        normalized.push(ArchiveMemberSpec(
+            path: norm_path,
+            kind: entry.kind,
+            declared_size: entry.declared_size,
+            mode: entry.mode,
+            payload: entry.payload
+        ))
+
+    # Second pass: ensure no directory added after a file shares a name with a file.
+    for entry in normalized:
+        if entry.kind == "file" and dir_paths.contains_key(entry.path):
+            return Err("Archive file '{entry.path}' collides with directory prefix")
+
+    Ok(normalized)
+
+fn _ensure_parent_dirs(stage_root: text, rel_path: text) -> Result<(), text>:
+    val prefixes = _parent_dir_prefixes(rel_path)
+    for prefix in prefixes:
+        val full = stage_root + "/" + prefix
+        if not is_dir(full):
+            if not dir_create_all(full):
+                return Err("Failed to create staging directory: {prefix}")
+        if not dir_is_real_no_follow(full):
+            return Err("Staging directory is not a real non-symlink directory: {prefix}")
+    Ok(())
+
+fn _verify_staged_inventory(stage_root: text, expected: [ExtractedMemberReceipt]) -> Result<(), text>:
+    var expected_map: Dict<text, bool> = {}
+    for rec in expected:
+        expected_map[rec.path] = true
+
+    val prefix = stage_root + "/"
+    val prefix_len = prefix.byte_len()
+    val walked = dir_walk(stage_root)
+    var actual_files: i64 = 0
+    for item in walked:
+        var rel = item
+        if item.starts_with(prefix):
+            rel = item.substring(prefix_len, item.byte_len())
+        if file_is_regular_no_follow(item):
+            if not expected_map.contains_key(rel):
+                return Err("Unexpected extra file in extracted stage: {rel}")
+            actual_files = actual_files + 1
+        elif not dir_is_real_no_follow(item):
+            return Err("Non-regular / symlink entry discovered in stage: {rel}")
+
+    if actual_files != expected.len():
+        return Err("Extracted file count mismatch: expected {expected.len()}, got {actual_files}")
+    Ok(())
+
+pub fn extract_entries_to_private_stage(entries: [ArchiveMemberSpec], stage_parent: text,
+        expected_archive_sha256: text, actual_archive_sha256: text,
+        limits: ExtractionLimits) -> Result<ExtractionReceipt, text>:
+    """Pre-validate entries and extract them into an exclusive private staging
+    directory. Verifies readback digests and complete inventory; rolls back on error."""
+    if expected_archive_sha256 != "" and expected_archive_sha256 != actual_archive_sha256:
+        return Err("Archive SHA-256 mismatch: expected {expected_archive_sha256}, got {actual_archive_sha256}")
+
+    val validated = validate_archive_entries(entries, limits)?
+    if not is_dir(stage_parent):
+        if not dir_create_all(stage_parent):
+            return Err("Failed to create stage parent directory: {stage_parent}")
+    if not dir_is_real_no_follow(stage_parent):
+        return Err("Stage parent is not a real non-symlink directory: {stage_parent}")
+
+    val stage_dir = secure_temp_dir(stage_parent, "pkg-stage-")?
+    var receipts: [ExtractedMemberReceipt] = []
+    var total_bytes: i64 = 0
+
+    for entry in validated:
+        if entry.kind == "dir":
+            val full_dir = stage_dir + "/" + entry.path
+            if not dir_create_all(full_dir) or not dir_is_real_no_follow(full_dir):
+                dir_remove_all(stage_dir)
+                return Err("Failed to create staged directory: {entry.path}")
+            continue
+
+        match _ensure_parent_dirs(stage_dir, entry.path):
+            case Ok(_): pass_do_nothing("parent directories verified")
+            case Err(err):
+                dir_remove_all(stage_dir)
+                return Err(err)
+
+        if not file_write_bytes_under_root(stage_dir, entry.path, entry.payload):
+            dir_remove_all(stage_dir)
+            return Err("Failed to write staged member: {entry.path}")
+
+        if entry.mode > 0:
+            val safe_mode = entry.mode & 511
+            if package_chmod(stage_dir + "/" + entry.path, safe_mode as i32) != 0:
+                dir_remove_all(stage_dir)
+                return Err("Failed to apply mode to staged member '{entry.path}'")
+
+        val readback_res = file_read_under_root_bytes(stage_dir, entry.path, limits.max_entry_bytes)
+        val readback = match readback_res:
+            case Ok(bytes): bytes
+            case Err(err):
+                dir_remove_all(stage_dir)
+                return Err("Readback failed for staged member '{entry.path}': {err}")
+
+        if readback.len() != entry.declared_size:
+            dir_remove_all(stage_dir)
+            return Err("Readback byte length mismatch for '{entry.path}'")
+
+        val expected_hex = sha256_u8_hex(entry.payload)
+        val actual_hex = sha256_u8_hex(readback)
+        if expected_hex != actual_hex:
+            dir_remove_all(stage_dir)
+            return Err("Readback SHA-256 mismatch for '{entry.path}'")
+
+        receipts.push(ExtractedMemberReceipt(
+            path: entry.path,
+            size: entry.declared_size,
+            sha256_hex: actual_hex
+        ))
+        total_bytes = total_bytes + entry.declared_size
+
+    match _verify_staged_inventory(stage_dir, receipts):
+        case Ok(_): pass_do_nothing("inventory verified")
+        case Err(err):
+            dir_remove_all(stage_dir)
+            return Err(err)
+
+    Ok(ExtractionReceipt(
+        stage_root: stage_dir,
+        members: receipts,
+        total_bytes: total_bytes,
+        archive_sha256: actual_archive_sha256
+    ))
+
+pub fn parse_ustar_bytes_bounded(ustar_bytes: [u8], limits: ExtractionLimits) -> Result<[ArchiveMemberSpec], text>:
+    """Stream-decode USTAR bytes incrementally with bounded chunk and member limits."""
+    val max_archive_bytes = limits.max_total_bytes + (limits.max_entries * 512) + 2048
+    var reader = UstarStreamReader.create(max_archive_bytes, limits.max_entries, limits.max_entry_bytes, 8192)?
+    var entries: [ArchiveMemberSpec] = []
+    var active_path = ""
+    var active_mode: i64 = 420
+    var active_size: i64 = 0
+    var active_bytes: [u8] = []
+    var in_entry = false
+
+    val len = ustar_bytes.len() as i64
+    var pos: i64 = 0
+    while pos < len:
+        val end = if pos + 8192 < len: pos + 8192 else: len
+        var chunk: [u8] = []
+        var k = pos
+        while k < end:
+            chunk.push(ustar_bytes[k])
+            k = k + 1
+        val events = reader.feed(chunk)?
+        for ev in events:
+            match ev:
+                case UstarStreamEvent.Start(hdr):
+                    active_path = hdr.path
+                    active_mode = hdr.mode
+                    active_size = hdr.size
+                    active_bytes = []
+                    in_entry = true
+                case UstarStreamEvent.Data(part):
+                    for b in part:
+                        active_bytes.push(b)
+                case UstarStreamEvent.End:
+                    if not in_entry:
+                        return Err("Unexpected USTAR End event")
+                    entries.push(ArchiveMemberSpec(
+                        path: active_path,
+                        kind: "file",
+                        declared_size: active_size,
+                        mode: active_mode,
+                        payload: active_bytes
+                    ))
+                    in_entry = false
+        pos = end
+
+    reader.finish()?
+    validate_archive_entries(entries, limits)
+
+pub fn extract_ustar_bytes_to_private_stage(ustar_bytes: [u8], stage_parent: text,
+        expected_archive_sha256: text, limits: ExtractionLimits) -> Result<ExtractionReceipt, text>:
+    """Verify USTAR archive bounds/checksum and extract into a private staging dir."""
+    val actual_sha = sha256_u8_hex(ustar_bytes)
+    if expected_archive_sha256 != "" and expected_archive_sha256 != actual_sha:
+        return Err("Archive SHA-256 mismatch: expected {expected_archive_sha256}, got {actual_sha}")
+    val entries = parse_ustar_bytes_bounded(ustar_bytes, limits)?
+    extract_entries_to_private_stage(entries, stage_parent, expected_archive_sha256, actual_sha, limits)
+
+pub fn extract_targz_bytes_to_private_stage(targz_bytes: [u8], stage_parent: text,
+        expected_archive_sha256: text, limits: ExtractionLimits) -> Result<ExtractionReceipt, text>:
+    """Verify .tar.gz digest, decompress single gzip member under strict expanded limits,
+    and safely extract USTAR contents into a private staging dir."""
+    val actual_sha = sha256_u8_hex(targz_bytes)
+    if expected_archive_sha256 != "" and expected_archive_sha256 != actual_sha:
+        return Err("Archive SHA-256 mismatch: expected {expected_archive_sha256}, got {actual_sha}")
+    val max_ustar = limits.max_total_bytes + (limits.max_entries * 512) + 2048
+    val ustar_bytes = gzip_decompress_single_bounded(targz_bytes, max_ustar)?
+    val entries = parse_ustar_bytes_bounded(ustar_bytes, limits)?
+    extract_entries_to_private_stage(entries, stage_parent, expected_archive_sha256, actual_sha, limits)
+
+pub fn extract_targz_file_to_private_stage(archive_path: text, stage_parent: text,
+        expected_archive_sha256: text, limits: ExtractionLimits) -> Result<ExtractionReceipt, text>:
+    """Read an archive file via no-follow bounded handle, verify digest, and extract safely."""
+    if not file_exists(archive_path) or not file_is_regular_no_follow(archive_path):
+        return Err("Archive must be an existing regular non-symlink file: {archive_path}")
+    val max_compressed = limits.max_total_bytes + (limits.max_entries * 512) + 65536
+    val raw_bytes = file_read_regular_no_follow_bounded_bytes(archive_path, max_compressed)?
+    extract_targz_bytes_to_private_stage(raw_bytes, stage_parent, expected_archive_sha256, limits)
+
+pub fn verify_stage_matches_expected_members(receipt: ExtractionReceipt, expected_paths: [text]) -> Result<(), text>:
+    """Ensure extracted stage contains the exact expected member set (no missing or extra members)."""
+    var actual_map: Dict<text, bool> = {}
+    for m in receipt.members:
+        actual_map[m.path] = true
+    for exp in expected_paths:
+        if not actual_map.contains_key(exp):
+            return Err("Missing expected member in extracted stage: {exp}")
+    if receipt.members.len() != expected_paths.len():
+        return Err("Unexpected extra member(s) in extracted stage: expected {expected_paths.len()}, got {receipt.members.len()}")
+    Ok(())
+
+export ExtractionLimits, ArchiveMemberSpec, ExtractedMemberReceipt, ExtractionReceipt
+export validate_archive_entry_path, validate_archive_entries
+export extract_entries_to_private_stage, parse_ustar_bytes_bounded
+export extract_ustar_bytes_to_private_stage, extract_targz_bytes_to_private_stage
+export extract_targz_file_to_private_stage, verify_stage_matches_expected_members

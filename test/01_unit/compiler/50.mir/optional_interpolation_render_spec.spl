@@ -509,11 +509,44 @@ describe "native enum Optional interpolation (TODO 889)":
         expect(count_of(s.helper_strings, "<?>")).to_equal(0)
         expect(count_of(s.helper_callees, "rt_to_string")).to_equal(5)
 
-    it "keeps char / f32 array payload slots on <?> (elements not self-describing)":
-        val s = shape_of("enum Held:\n    C(cs: [char])\n    G(gs: [f32])\nfn f(h: Held) -> text:\n    \"x={{h}}\"\n")
+    it "renders char / f32 / u64 / record / Optional array payload slots element by element (TODO 1007)":
+        # Boxed elements rt_to_string cannot decode (a char box is a tagged
+        # int, an f32 box is widened, a packed u64 lane is raw, a record has
+        # no runtime name, an Optional prints its Option form): the render
+        # function loops over the array and renders each element by its
+        # declared type, like the interpreter's value_to_string.
+        val s = shape_of(PT + "enum Held:\n    C(cs: [char])\n    G(gs: [f32])\n    U(us: [u64])\n    P(ps: [Pt])\n    O(os: [i64?])\nfn f(h: Held) -> text:\n    \"x={{h}}\"\n")
         expect(s.errors).to_equal(0)
-        expect(count_of(s.helper_strings, "<?>")).to_equal(2)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(0)
         expect(count_of(s.helper_callees, "rt_to_string")).to_equal(0)
+        expect(count_of(s.helper_callees, "rt_array_len")).to_equal(5)
+        expect(count_of(s.helper_strings, "[")).to_equal(5)
+        expect(count_of(s.helper_strings, "]")).to_equal(5)
+        expect(count_of(s.helper_callees, "rt_char_from_code")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_raw_f32_to_string")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_typed_words_u64_at")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_raw_u64_to_string")).to_equal(1)
+        expect(count_of(s.helper_strings, "<Pt>")).to_equal(1)
+        expect(count_of(s.helper_strings, "Option::None")).to_equal(1)
+
+    it "renders a nested [[char]] slot through nested element loops":
+        val s = shape_of("enum Grid:\n    G(rows: [[char]])\nfn f(g: Grid) -> text:\n    \"{{g}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(s.helper_callees, "rt_array_len")).to_equal(2)
+        expect(count_of(s.helper_callees, "rt_char_from_code")).to_equal(1)
+
+    it "keeps a type-parameter array slot on <?> in the per-enum function":
+        val s = shape_of("enum Bin<T>:\n    Of(xs: [T])\nfn g<T>(b: Bin<T>) -> text:\n    \"{{b}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(1)
+        expect(count_of(s.helper_callees, "rt_array_len")).to_equal(0)
+
+    it "renders a Result payload slot as the interpreter's <result> label":
+        val s = shape_of("enum Rs:\n    R(r: Result<i64, text>)\nfn f(x: Rs) -> text:\n    \"{{x}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(s.helper_strings, "<result>")).to_equal(1)
 
     it "keeps a wider-than-64-bit int array slot on <?> (no lossless box)":
         expect(array_slot_self_describing(HirTypeKind.Int(64, true))).to_equal(true)
@@ -623,11 +656,13 @@ describe "native enum Optional interpolation (TODO 889)":
         expect(count_of(s.helper_callees, "rt_to_string")).to_equal(1)
         expect(count_of(s.helper_strings, "Poly::Of(")).to_equal(1)
         expect(count_of(s.helper_strings, "<?>")).to_equal(0)
-        # A record element has no runtime name: still `<?>`, nothing registered.
+        # A record element has no runtime name: rendered element by element
+        # as its `<Pt>` label, nothing registered.
         val r = shape_of(PT + "enum Bag:\n    Of(ps: [Pt])\nfn f(b: Bag) -> text:\n    \"{{b}}\"\n")
         expect(r.errors).to_equal(0)
         expect(count_of(r.helper_callees, "rt_enum_register_renderer")).to_equal(0)
-        expect(count_of(r.helper_strings, "<?>")).to_equal(1)
+        expect(count_of(r.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(r.helper_strings, "<Pt>")).to_equal(1)
 
     it "renders self-describing array, dict, and tuple T instantiations (TODO 1007 a)":
         val arr_s = shape_of(HOLD + "fn f(h: Hold<[i64]>) -> text:\n    \"{{h}}\"\n")
@@ -643,10 +678,38 @@ describe "native enum Optional interpolation (TODO 889)":
         expect(tup_s.errors).to_equal(0)
         expect(count_of(tup_s.helper_strings, "<tuple>")).to_equal(1)
         expect(count_of(tup_s.helper_strings, "<?>")).to_equal(0)
-        # Non-self-describing record-array and Result instantiations still keep <?>.
+        # A record-array instantiation renders element by element.
         val rec_s = shape_of(HOLD + PT + "fn f(h: Hold<[Pt]>) -> text:\n    \"{{h}}\"\n")
         expect(rec_s.errors).to_equal(0)
-        expect(count_of(rec_s.helper_strings, "<?>")).to_equal(1)
+        expect(count_of(rec_s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(rec_s.helper_strings, "<Pt>")).to_equal(1)
+        expect(count_of(rec_s.helper_callees, "rt_array_len")).to_equal(1)
+
+    it "renders an i64? T instantiation in its Option form (TODO 1007 a)":
+        val opt_s = shape_of(HOLD + "fn f(h: Hold<i64?>) -> text:\n    \"{{h}}\"\n")
+        expect(opt_s.errors).to_equal(0)
+        expect(opt_s.helpers.len()).to_equal(1)
+        expect(count_of(opt_s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(opt_s.helper_callees, "rt_is_none")).to_equal(1)
+        expect(count_of(opt_s.helper_strings, "Option::None")).to_equal(1)
+
+    it "renders a text? T instantiation in its Option form (TODO 1007 a)":
+        val txt_s = shape_of(HOLD + "fn f(h: Hold<text?>) -> text:\n    \"{{h}}\"\n")
+        expect(txt_s.errors).to_equal(0)
+        expect(count_of(txt_s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(txt_s.helper_strings, "Option::None")).to_equal(1)
+
+    it "renders a Result T instantiation as the <result> label (TODO 1007 a)":
+        val res_s = shape_of(HOLD + "fn f(h: Hold<Result<i64, text>>) -> text:\n    \"{{h}}\"\n")
+        expect(res_s.errors).to_equal(0)
+        expect(count_of(res_s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(res_s.helper_strings, "<result>")).to_equal(1)
+
+    it "renders a [char] T instantiation element by element (TODO 1007 a)":
+        val arr_s = shape_of(HOLD + "fn f(h: Hold<[char]>) -> text:\n    \"{{h}}\"\n")
+        expect(arr_s.errors).to_equal(0)
+        expect(count_of(arr_s.helper_strings, "<?>")).to_equal(0)
+        expect(count_of(arr_s.helper_callees, "rt_char_from_code")).to_equal(1)
 
     it "registers enum names/renderers and calls rt_to_string for aggregate .to_text() (TODO 1007 c)":
         val arr_t = shape_of(EN + "fn f(xs: [Color]) -> text:\n    xs.to_text()\n")

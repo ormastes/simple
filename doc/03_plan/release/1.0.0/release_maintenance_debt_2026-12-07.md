@@ -59,3 +59,19 @@ Phase 1 source-only notes: 32 exact additional removals (237 cumulative pinned r
   4. `test/03_system/os/server/simpleos_server_execution_matrix_spec.spl` -> `0/6` on seed (no `socat`/Stage-4 artifacts for ARM64 QEMU, no physical UNO Q or Linux comparison target).
 
 Phase 1 source-only batch 80: 80 exact further removals (317 cumulative pinned removals; 785 remaining). Phase 6 profiler clock-origin fix landed #15206 with 3 passing focused tests. See [batch 80 report](release_maintenance_source_only_batch80_2026-12-07.md).
+
+### Wave N+6 Audit Checkpoint (TODO #952 / #953, 2026-12-09 on `ad8a6ed4c56`)
+
+- **#952 (Phase 1 DB identity and registration)**:
+  - Pinned Phase 1 registration status remains `PARTIAL-MERGED` (`337/1,102` registration dispositions merged, `765` remaining at pin `66301b46`).
+  - `sh scripts/check/check-sdn-crc32-sealed.shs --rev HEAD`: `PASS — 1230 sealed .sdn file(s) checked at HEAD, 0 stale`.
+  - `doc/08_tracking/todo/todo_db.sdn`: `887` rows (`0` duplicate IDs).
+  - `sh scripts/check/check-tracking-db-unique-ids.shs`: `FAIL` (`exit 1`) on `doc/08_tracking/bug/db/browser_layout_readback_and_shared_script_turn_2026-12-09.sdn` (`row-id=browser_layout_readback_and_shared_script_2026-12-09` stem mismatch from PR `#15744`, requires bug-shard owner remediation).
+- **#953 (Phase 2 P0/P1 bug priority batches)**:
+  - `doc/08_tracking/bug/db/*.sdn` (`1,219` shards; `1,214` valid, `5` invalid):
+    - **P0**: `0` open (`6` `fix-implemented-verification-pending`, `5` `fixed`).
+    - **P1**: `2` open (`BUG-LLVM-F64-TO-INT-RETURNS-IEEE-BITS-20261209`, `phase_ladder_linux_phase2_stage1_sigsegv_hir_2026-11-26`), `57` `fix-implemented-verification-pending`, `25` `wait-verify`, `3` `fixing`, `1` `deferred`, `58` `fixed`, `6` `closed`, `5` `verified`. (Since `0b45131b806`, `BUG-SEED-NATIVE-TEXT-ARRAY-GET-INDEX1-NONE-20261209` and `macos_test_runner_monitor_spawn_crash_2026-09-26` moved to `fixed`, and `stage3_policy_handoff_native_corrupt_exact8b_2026-09-23` moved to `wait-verify`.)
+    - **P2**: `35` open, `140` `wait-verify`, `33` `fix-implemented-verification-pending`, `3` `blocked`, `1` `fixing`, `1` `verification-pending`, `103` `fixed`, `19` `closed`, `14` `verified`, `14` `closed-obsolete`, `3` `resolved-disappeared`, `1` `resolved-duplicate`, `1` `superseded`.
+    - **P3**: `53` open, `89` `wait-verify`, `8` `blocked`, `1` `fixing`, `196` `fixed`, `309` `closed`, `11` `verified`, `3` `closed-obsolete`, `6` `resolved-duplicate`, `1` `resolved-disappeared`.
+  - Aggregate `doc/08_tracking/bug/bug_db.sdn` (`1,425` `bugs_active` + `1,508` `bugs` valid): `0` open P0 (`10` `fix-implemented-verification-pending`, `27` `fixed`, `5` `verified`), `20` open P1 (`132` `fix-implemented-verification-pending`, `1` `fix-in-progress-verification-pending`, `3` `verification-pending`, `1` `deferred`, `274` `fixed`, `196` `closed`, `61` `verified`).
+  - Phase 2 remains `TRACKER-PARTIAL-RUNTIME-HELD` pending current-source native runtime qualification and closure of the 2 open P1 shards.

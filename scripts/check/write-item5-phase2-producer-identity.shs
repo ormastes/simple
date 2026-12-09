@@ -1,0 +1,54 @@
+#!/bin/sh
+# Emit the Linux Stage2 Hello producer identity JSON wire record. Its
+# consumer requires lowercase 40/64-hex Git OIDs and 64-hex digests.
+set -eu
+LC_ALL=C
+export LC_ALL
+
+[ "$#" -eq 5 ] || {
+    echo 'usage: write-item5-phase2-producer-identity.shs COMPILER RUNTIME OUTPUT COMMIT TREE' >&2
+    exit 2
+}
+
+candidate=$1
+runtime=$2
+identity=$3
+source_commit=$4
+source_tree=$5
+
+valid_oid() {
+    case ${#1} in 40|64) ;; *) return 1 ;; esac
+    case $1 in *[!0-9a-f]*) return 1 ;; esac
+}
+
+valid_oid "$source_commit" && valid_oid "$source_tree" || {
+    echo 'invalid source commit/tree OID' >&2
+    exit 2
+}
+
+# Match the original writer: create/truncate the evidence file before hashing;
+# a missing or unreadable input leaves no partial JSON record. The workflow
+# supplies a fresh evidence path distinct from both input artifacts.
+if ! printf '%s' '' > "$identity"; then
+    exit 1
+fi
+
+# Hash stdin so filenames with spaces, backslashes, or newlines do not affect
+# parsing of GNU sha256sum's digest field (already used by this Linux job).
+artifact_digest() {
+    line=$(sha256sum < "$1") || return 1
+    digest=${line%% *}
+    [ "${#digest}" -eq 64 ] || return 1
+    case $digest in *[!0-9a-f]*) return 1 ;; esac
+    printf '%s' "$digest"
+}
+
+compiler_hash=$(artifact_digest "$candidate") || exit 1
+runtime_hash=$(artifact_digest "$runtime") || exit 1
+
+# Exact field order/spacing of json.dump(..., sort_keys=True), with one LF.
+# All variable values are validated hex, so JSON string escaping is unnecessary.
+if ! printf '{"backend": "llvm", "compiler_sha256": "%s", "runtime_archive_sha256": "%s", "schema": "item5-phase2-producer-identity-v1", "source_commit": "%s", "source_tree_oid": "%s", "target": "x86_64-unknown-linux-gnu"}\n' \
+    "$compiler_hash" "$runtime_hash" "$source_commit" "$source_tree" > "$identity"; then
+    exit 1
+fi
