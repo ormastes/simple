@@ -112,6 +112,7 @@ use compiler.driver.smf.runtime_std_mir_emission_types_v1.{
 use compiler.frontend.frontend_target_cfg_receipt_v1.{frontend_cfg_receipt_valid_v1}
 use compiler.driver.smf.runtime_std_mir_emission_v1.{
     runtime_std_mir_emit_module_v1}
+use compiler.driver.driver_frozen_provider_bridge_v1.{driver_ir_shm_startup_probe_and_attach_v1}
 
 
 fn _driver_release_mir_surface_rows_v1(driver: CompilerDriver):
@@ -122,6 +123,21 @@ fn _driver_release_mir_surface_rows_v1(driver: CompilerDriver):
 fn _driver_release_mir_feed_v1(ctx: CompileContext):
     """Release the MIR provider feed array once lowering no longer reads it."""
     ctx.mir_feed_modules = []
+
+fn _driver_pipeline_fpt2_missing_provider_modules_v1(
+    sources: [SourceFile],
+    hir_modules: Dict<text, HirModule>
+) -> [text]:
+    var out: [text] = []
+    var seen: Dict<text, bool> = {}
+    var i = 0
+    while i < sources.len():
+        val mname = sources[i].module_name
+        if mname != "" and not hir_modules.has(mname) and not seen.contains_key(mname):
+            seen[mname] = true
+            out.push(mname)
+        i = i + 1
+    out
 
 fn _driver_mcdc_mir_mode(ctx: CompileContext) -> i64:
     # EXPLICIT COMPARISONS, not `match`. The default is "off" -> 0, yet the
@@ -1621,6 +1637,7 @@ impl CompilerDriver:
             direct_lowering.free_param_struct_copies = driver_mir_frees_param_struct_copies(self.ctx.options)
             direct_lowering.free_returned_structs = driver_mir_frees_returned_structs(self.ctx.options)
             direct_lowering.free_literal_object_locals = driver_mir_frees_literal_object_locals(self.ctx.options)
+            self.ensure_ir_shm_configured_v1()
             val ir_shm_active_now = self.ir_shm_enabled and hir_cache_ir_shm_enabled_v1()
             native_mir_fork_set_ir_shm_active_v1(ir_shm_active_now)
             var mir_fpt2_port_opt: MirFrozenProviderPortV1? = None
@@ -1798,6 +1815,13 @@ impl CompilerDriver:
                     param_rows.owners, param_rows.names, param_rows.param_counts,
                     param_rows.param_names_flat, param_rows.param_defaults_flat)
                 print "[mir-setup] surface-param-rows rows={surface_param_rows} candidates={param_rows.names.len()}"
+            if direct_lowering.has_frozen_provider_port_v1():
+                val fpt2_missing_mods = _driver_pipeline_fpt2_missing_provider_modules_v1(
+                    self.ctx.sources, self.ctx.hir_modules)
+                if fpt2_missing_mods.len() > 0:
+                    val fpt2_layouts_loaded = direct_lowering.prescan_frozen_provider_modules_v1(fpt2_missing_mods)
+                    if fpt2_layouts_loaded > 0:
+                        print "[ir-shm] mir-fpt2-prescan modules={fpt2_missing_mods.len()} layouts={fpt2_layouts_loaded}"
             _driver_release_mir_surface_rows_v1(self)
             log_phase("aot:mir_setup:struct_prescan:done")
             log_phase("aot:mir_setup:enum_inventory:start")
@@ -2371,6 +2395,7 @@ impl CompilerDriver:
         lowering.free_param_struct_copies = driver_mir_frees_param_struct_copies(self.ctx.options)
         lowering.free_returned_structs = driver_mir_frees_returned_structs(self.ctx.options)
         lowering.free_literal_object_locals = driver_mir_frees_literal_object_locals(self.ctx.options)
+        self.ensure_ir_shm_configured_v1()
         val fallback_ir_shm_active = self.ir_shm_enabled and hir_cache_ir_shm_enabled_v1()
         var fallback_fpt2_port_opt: MirFrozenProviderPortV1? = None
         if fallback_ir_shm_active and self.ir_shm_fpt2_pack_paths.len() > 0:
@@ -2405,6 +2430,11 @@ impl CompilerDriver:
                 lowering.prescan_module_struct_names(
                     self.ctx.hir_modules, prescan_provider_keys[prescan_provider_i])
                 prescan_provider_i = prescan_provider_i + 1
+            if lowering.has_frozen_provider_port_v1():
+                val fb_fpt2_missing_mods = _driver_pipeline_fpt2_missing_provider_modules_v1(
+                    self.ctx.sources, self.ctx.hir_modules)
+                if fb_fpt2_missing_mods.len() > 0:
+                    val _fb_loaded = lowering.prescan_frozen_provider_modules_v1(fb_fpt2_missing_mods)
             var fallback_done = 0
             var fallback_failed = 0
             for hir_module in self.ctx.mir_feed_modules:

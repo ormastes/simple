@@ -1,0 +1,550 @@
+# Shared file-backed object descriptor handoff types & window helpers (00.common).
+#
+# Breaks the upward `70.backend -> 80.driver` MDSOC layer violation by hosting
+# `ObjectHandoffDescriptorV1`, `ObjectHandoffPolicyV1`, `ObjectHandoffQueueV1`,
+# `ObjectWindowSessionV1`, constants, and driver-free window/publish helpers in
+# `00.common` (`compiler_front`). `80.driver/driver_build/object_handoff_descriptor_v1.spl`
+# re-exports these symbols for existing callers.
+
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes,
+    file_read_regular_no_follow_bounded_bytes, file_publish_noreplace_raw,
+    secure_temp_dir_raw}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use std.nogc_sync_mut.io.read_only_file_view.{
+    read_only_file_view_map_ro_open_v1, read_only_file_view_map_ro_size_v1,
+    read_only_file_view_map_ro_read_slice_v1, read_only_file_view_map_ro_close_v1}
+
+pub val OBJ_INPUT_NATIVE: i64 = 1
+pub val OBJ_INPUT_BITCODE: i64 = 2
+pub val OBJ_INPUT_ARCHIVE: i64 = 3
+pub val OBJ_INPUT_SCRIPT: i64 = 4
+pub val OBJ_INPUT_DEBUG: i64 = 5
+
+pub val OBJ_BACKING_PINNED_FILE_RANGE: i64 = 1
+pub val OBJ_BACKING_OWNED_BUFFER: i64 = 2
+pub val OBJ_BACKING_SPOOL_FILE: i64 = 3
+
+val _OHD_CAS_MAX_BYTES: i64 = 1073741824
+
+# reason: link handoff descriptor carries kind tags, byte sizes/offsets, hit flag, and pin lease
+@allow(primitive_api)
+pub struct ObjectHandoffDescriptorV1:
+    kind: i64
+    target_abi: text
+    logical_name: text
+    size_bytes: i64
+    content_digest: text
+    logical_position: i64
+    group_id: i64
+    backing_kind: i64
+    file_path: text
+    range_offset: i64
+    range_length: i64
+    is_cache_hit: bool
+    pin_lease_id: i64
+    owned_bytes: [u8]
+
+# reason: resource policy carries byte high/low watermarks, disk reserve, and buffer capability flag
+@allow(primitive_api)
+pub struct ObjectHandoffPolicyV1:
+    high_watermark_bytes: i64
+    low_watermark_bytes: i64
+    max_ram_object_bytes: i64
+    disk_free_reserve_bytes: i64
+    provider_accepts_buffers: bool
+    single_unit_emergency_reserve_bytes: i64
+
+# reason: handoff queue state carries byte counters, hysteresis spill flag, and pin metrics
+@allow(primitive_api)
+pub struct ObjectHandoffQueueV1:
+    policy: ObjectHandoffPolicyV1
+    descriptors: [ObjectHandoffDescriptorV1]
+    ram_queued_bytes: i64
+    peak_ram_queued_bytes: i64
+    spilled_to_storage: bool
+    cache_hit_direct_count: i64
+    payload_writes_on_hit: i64
+    spilled_object_count: i64
+    ram_object_count: i64
+    active_pins: i64
+    next_pin_lease_id: i64
+    spool_root: text
+    cas_root: text
+
+# reason: queue operation result carries ok boolean alongside updated queue and descriptor
+@allow(primitive_api)
+pub struct ObjectHandoffQueueResultV1:
+    ok: bool
+    error: text
+    queue: ObjectHandoffQueueV1
+    descriptor: ObjectHandoffDescriptorV1
+
+# reason: window index entry records range bounds and header magic validation flag
+@allow(primitive_api)
+pub struct ObjectWindowIndexEntryV1:
+    logical_name: text
+    content_digest: text
+    file_path: text
+    range_offset: i64
+    range_length: i64
+    header_magic_ok: bool
+    indexed_header_bytes: i64
+
+# reason: one-object linker window state tracks capped byte metrics and reread counters
+@allow(primitive_api)
+pub struct ObjectWindowSessionV1:
+    max_window_bytes: i64
+    live_window_bytes: i64
+    peak_window_bytes: i64
+    indexed_count: i64
+    reread_count: i64
+    reread_bytes: i64
+    entries: Dict<text, ObjectWindowIndexEntryV1>
+
+# reason: window slice read result carries ok boolean alongside byte slice and updated session
+@allow(primitive_api)
+pub struct ObjectWindowReadResultV1:
+    ok: bool
+    error: text
+    bytes: [u8]
+    session: ObjectWindowSessionV1
+
+pub fn _ohd_empty_descriptor() -> ObjectHandoffDescriptorV1:
+    ObjectHandoffDescriptorV1(
+        kind: OBJ_INPUT_NATIVE,
+        target_abi: "",
+        logical_name: "",
+        size_bytes: 0,
+        content_digest: "",
+        logical_position: 0,
+        group_id: 0,
+        backing_kind: OBJ_BACKING_SPOOL_FILE,
+        file_path: "",
+        range_offset: 0,
+        range_length: 0,
+        is_cache_hit: false,
+        pin_lease_id: 0,
+        owned_bytes: []
+    )
+
+# reason: internal byte-slice helper takes scalar offset and length
+@allow(primitive_api)
+pub fn _ohd_slice_bytes(bytes: [u8], offset: i64, length: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < length:
+        out.push(bytes[offset + i])
+        i = i + 1
+    out
+
+# reason: scalar length/offset bounds check for slice validation
+@allow(primitive_api)
+pub fn _ohd_range_valid(total_len: i64, offset: i64, length: i64) -> bool:
+    if total_len < 0 or offset < 0 or length < 0:
+        return false
+    if offset > total_len or length > total_len:
+        return false
+    offset + length <= total_len
+
+pub fn _ohd_update_watermark(queue: ObjectHandoffQueueV1) -> ObjectHandoffQueueV1:
+    var out = queue
+    if out.ram_queued_bytes > out.peak_ram_queued_bytes:
+        out.peak_ram_queued_bytes = out.ram_queued_bytes
+    if out.policy.high_watermark_bytes > 0 and out.ram_queued_bytes >= out.policy.high_watermark_bytes:
+        out.spilled_to_storage = true
+    elif out.ram_queued_bytes <= out.policy.low_watermark_bytes:
+        out.spilled_to_storage = false
+    out
+
+pub fn _ohd_copy_descriptors(src: [ObjectHandoffDescriptorV1]) -> [ObjectHandoffDescriptorV1]:
+    var out: [ObjectHandoffDescriptorV1] = []
+    for d in src:
+        out.push(d)
+    out
+
+fn _ohd_native_magic_valid(bytes: [u8]) -> bool:
+    if bytes.len() < 4:
+        return false
+    val b0 = bytes[0].to_i64()
+    val b1 = bytes[1].to_i64()
+    val b2 = bytes[2].to_i64()
+    val b3 = bytes[3].to_i64()
+    if b0 == 0x7F and b1 == 0x45 and b2 == 0x4C and b3 == 0x46:
+        return true
+    if ((b0 == 0xCF and b1 == 0xFA and b2 == 0xED and b3 == 0xFE) or
+            (b0 == 0xFE and b1 == 0xED and b2 == 0xFA and b3 == 0xCF) or
+            (b0 == 0xCE and b1 == 0xFA and b2 == 0xED and b3 == 0xFE) or
+            (b0 == 0xFE and b1 == 0xED and b2 == 0xFA and b3 == 0xCE)):
+        return true
+    if ((b0 == 0x64 and b1 == 0x86) or
+            (b0 == 0x4C and b1 == 0x01) or
+            (b0 == 0x64 and b1 == 0xAA) or
+            (b0 == 0xC4 and b1 == 0x01) or
+            (b0 == 0x32 and b1 == 0x50) or
+            (b0 == 0x64 and b1 == 0x50)):
+        return true
+    false
+
+fn _ohd_bitcode_magic_valid(bytes: [u8]) -> bool:
+    if bytes.len() < 4:
+        return false
+    val b0 = bytes[0].to_i64()
+    val b1 = bytes[1].to_i64()
+    val b2 = bytes[2].to_i64()
+    val b3 = bytes[3].to_i64()
+    ((b0 == 0x42 and b1 == 0x43 and b2 == 0xC0 and b3 == 0xDE) or
+     (b0 == 0xDE and b1 == 0xC0 and b2 == 0x17 and b3 == 0x0B))
+
+fn _ohd_cas_blob_path(root: text, digest: text) -> text:
+    if root == "" or not sha256_lower_hex_valid(digest):
+        return ""
+    "{root}/objects/sha256/{digest.substring(0, 2)}/{digest.substring(2, 64)}"
+
+fn _ohd_verify_cas_blob(root: text, digest: text, is_bitcode: bool) -> bool:
+    val path = _ohd_cas_blob_path(root, digest)
+    if path == "":
+        return false
+    match file_read_regular_no_follow_bounded_bytes(path, _OHD_CAS_MAX_BYTES):
+        case Err(_): false
+        case Ok(bytes):
+            val magic_ok = if is_bitcode:
+                _ohd_bitcode_magic_valid(bytes)
+            else:
+                _ohd_native_magic_valid(bytes)
+            magic_ok and sha256_u8_hex(bytes) == digest
+
+fn _ohd_split_parent_and_leaf(file_path: text) -> (text, text):
+    val norm = file_path.replace("\\", "/")
+    if norm == "" or norm.ends_with("/"):
+        return ("", "")
+    val slash = norm.last_index_of("/")
+    if slash < 0:
+        return (".", norm)
+    if slash == 0:
+        return ("/", norm.substring(1))
+    var parent = norm.substring(0, slash)
+    val leaf = norm.substring(slash + 1)
+    if parent.byte_len() == 2 and parent.substring(1, 2) == ":":
+        parent = parent + "/"
+    else:
+        while parent.byte_len() > 1 and parent.ends_with("/"):
+            if parent.byte_len() == 3 and parent.substring(1, 3) == ":/":
+                break
+            parent = parent.substring(0, parent.byte_len() - 1)
+    (parent, leaf)
+
+fn _ohd_read_window_slice(file_path: text, check_offset: i64, check_length: i64,
+        read_offset: i64, read_length: i64) -> Result<[u8], text>:
+    if file_path == "":
+        return Err("read-failed")
+    val (parent, leaf) = _ohd_split_parent_and_leaf(file_path)
+    if parent != "" and leaf != "":
+        match read_only_file_view_map_ro_open_v1(parent, leaf):
+            case Ok(view):
+                val total_len = read_only_file_view_map_ro_size_v1(view)
+                if total_len >= 0:
+                    if (not _ohd_range_valid(total_len, check_offset, check_length) or
+                            not _ohd_range_valid(total_len, read_offset, read_length)):
+                        val _closed = read_only_file_view_map_ro_close_v1(view)
+                        return Err("range-invalid")
+                    val slice_res = read_only_file_view_map_ro_read_slice_v1(
+                        view, read_offset.to_u64(), read_length.to_u64())
+                    val _closed = read_only_file_view_map_ro_close_v1(view)
+                    match slice_res:
+                        case Ok(slice):
+                            return Ok(slice)
+                        case Err(_):
+                            ()
+                else:
+                    val _closed = read_only_file_view_map_ro_close_v1(view)
+            case Err(_):
+                ()
+    match file_read_regular_no_follow_bounded_bytes(file_path, _OHD_CAS_MAX_BYTES):
+        case Err(_):
+            Err("read-failed")
+        case Ok(raw):
+            if (not _ohd_range_valid(raw.len(), check_offset, check_length) or
+                    not _ohd_range_valid(raw.len(), read_offset, read_length)):
+                return Err("range-invalid")
+            Ok(_ohd_slice_bytes(raw, read_offset, read_length))
+
+# reason: provider buffer capability boolean constructs default resource policy
+@allow(primitive_api)
+pub fn object_handoff_policy_default_v1(provider_accepts_buffers: bool) -> ObjectHandoffPolicyV1:
+    ObjectHandoffPolicyV1(
+        high_watermark_bytes: 67108864,  # 64 MiB
+        low_watermark_bytes: 16777216,   # 16 MiB
+        max_ram_object_bytes: 4194304,   # 4 MiB
+        disk_free_reserve_bytes: 67108864,
+        provider_accepts_buffers: provider_accepts_buffers,
+        single_unit_emergency_reserve_bytes: 4194304
+    )
+
+pub fn object_handoff_queue_new_v1(policy: ObjectHandoffPolicyV1,
+        spool_root: text, cas_root: text = "") -> ObjectHandoffQueueV1:
+    ObjectHandoffQueueV1(
+        policy: policy,
+        descriptors: [],
+        ram_queued_bytes: 0,
+        peak_ram_queued_bytes: 0,
+        spilled_to_storage: false,
+        cache_hit_direct_count: 0,
+        payload_writes_on_hit: 0,
+        spilled_object_count: 0,
+        ram_object_count: 0,
+        active_pins: 0,
+        next_pin_lease_id: 1,
+        spool_root: spool_root,
+        cas_root: cas_root
+    )
+
+# Disk-backed publish with atomic CAS no-replace, disk-free reserve check, and
+# cancellation cleanup (never leaves partial blob, duplicate blob, or leaked pin).
+# reason: raw kind, positions, free-space simulation scalar, and cancellation flag
+@allow(primitive_api)
+pub fn object_handoff_publish_file_v1(queue: ObjectHandoffQueueV1, kind: i64,
+        target_abi: text, logical_name: text, logical_position: i64, group_id: i64,
+        bytes: [u8], free_bytes_available: i64, cancelled: bool) -> ObjectHandoffQueueResultV1:
+    if cancelled:
+        return ObjectHandoffQueueResultV1(ok: false, error: "handoff-cancelled",
+            queue: queue, descriptor: _ohd_empty_descriptor())
+    if bytes.len() < 4 or bytes.len() > _OHD_CAS_MAX_BYTES:
+        return ObjectHandoffQueueResultV1(ok: false, error: "invalid-object-size",
+            queue: queue, descriptor: _ohd_empty_descriptor())
+    if free_bytes_available >= 0 and
+            free_bytes_available - bytes.len() < queue.policy.disk_free_reserve_bytes:
+        return ObjectHandoffQueueResultV1(ok: false, error: "disk-reserve-exhausted",
+            queue: queue, descriptor: _ohd_empty_descriptor())
+    if kind == OBJ_INPUT_NATIVE and not _ohd_native_magic_valid(bytes):
+        return ObjectHandoffQueueResultV1(ok: false, error: "invalid-object-magic",
+            queue: queue, descriptor: _ohd_empty_descriptor())
+    if kind == OBJ_INPUT_BITCODE and not _ohd_bitcode_magic_valid(bytes):
+        return ObjectHandoffQueueResultV1(ok: false, error: "invalid-bitcode-magic",
+            queue: queue, descriptor: _ohd_empty_descriptor())
+
+    var final_path = ""
+    var digest = ""
+    if queue.cas_root != "":
+        val is_bc = kind == OBJ_INPUT_BITCODE
+        digest = sha256_u8_hex(bytes)
+        final_path = _ohd_cas_blob_path(queue.cas_root, digest)
+        if final_path == "":
+            return ObjectHandoffQueueResultV1(ok: false, error: if is_bc: "cas-bitcode-publish-failed" else: "cas-publish-failed",
+                queue: queue, descriptor: _ohd_empty_descriptor())
+        if not _ohd_verify_cas_blob(queue.cas_root, digest, is_bc):
+            val parent = "{queue.cas_root}/objects/sha256/{digest.substring(0, 2)}"
+            if not dir_create_all(parent):
+                return ObjectHandoffQueueResultV1(ok: false, error: if is_bc: "cas-bitcode-publish-failed" else: "cas-publish-failed",
+                    queue: queue, descriptor: _ohd_empty_descriptor())
+            val stage_dir = secure_temp_dir_raw(parent, if is_bc: "simple-bitcode-cas" else: "simple-object-cas")
+            if stage_dir == "":
+                return ObjectHandoffQueueResultV1(ok: false, error: if is_bc: "cas-bitcode-publish-failed" else: "cas-publish-failed",
+                    queue: queue, descriptor: _ohd_empty_descriptor())
+            val staged = if is_bc: stage_dir + "/bitcode.bc" else: stage_dir + "/object"
+            if not file_write_bytes(staged, bytes):
+                dir_remove(stage_dir, true)
+                return ObjectHandoffQueueResultV1(ok: false, error: if is_bc: "cas-bitcode-publish-failed" else: "cas-publish-failed",
+                    queue: queue, descriptor: _ohd_empty_descriptor())
+            match file_read_regular_no_follow_bounded_bytes(staged, _OHD_CAS_MAX_BYTES):
+                case Err(_):
+                    dir_remove(stage_dir, true)
+                    return ObjectHandoffQueueResultV1(ok: false, error: if is_bc: "cas-bitcode-publish-failed" else: "cas-publish-failed",
+                        queue: queue, descriptor: _ohd_empty_descriptor())
+                case Ok(sb):
+                    val ok_magic = if is_bc: _ohd_bitcode_magic_valid(sb) else: _ohd_native_magic_valid(sb)
+                    if not ok_magic or sha256_u8_hex(sb) != digest:
+                        dir_remove(stage_dir, true)
+                        return ObjectHandoffQueueResultV1(ok: false, error: if is_bc: "cas-bitcode-publish-failed" else: "cas-verify-failed",
+                            queue: queue, descriptor: _ohd_empty_descriptor())
+            val pub_status = file_publish_noreplace_raw(staged, final_path)
+            dir_remove(stage_dir, true)
+            if (pub_status != 1 and pub_status != 0) or not _ohd_verify_cas_blob(queue.cas_root, digest, is_bc):
+                return ObjectHandoffQueueResultV1(ok: false, error: if is_bc: "cas-bitcode-publish-failed" else: "cas-verify-failed",
+                    queue: queue, descriptor: _ohd_empty_descriptor())
+    else:
+        if queue.spool_root == "":
+            return ObjectHandoffQueueResultV1(ok: false, error: "spool-root-empty",
+                queue: queue, descriptor: _ohd_empty_descriptor())
+        if not dir_create_all(queue.spool_root):
+            return ObjectHandoffQueueResultV1(ok: false, error: "spool-dir-create-failed",
+                queue: queue, descriptor: _ohd_empty_descriptor())
+        digest = sha256_u8_hex(bytes)
+        val stage_dir = secure_temp_dir_raw(queue.spool_root, "obj-handoff")
+        if stage_dir == "":
+            return ObjectHandoffQueueResultV1(ok: false, error: "spool-stage-dir-failed",
+                queue: queue, descriptor: _ohd_empty_descriptor())
+        val staged = "{stage_dir}/unit.o"
+        if not file_write_bytes(staged, bytes):
+            dir_remove(stage_dir, true)
+            return ObjectHandoffQueueResultV1(ok: false, error: "spool-stage-write-failed",
+                queue: queue, descriptor: _ohd_empty_descriptor())
+        val dest = "{queue.spool_root}/{digest}.o"
+        val pub_status = file_publish_noreplace_raw(staged, dest)
+        dir_remove(stage_dir, true)
+        if pub_status != 1 and pub_status != 0:
+            return ObjectHandoffQueueResultV1(ok: false, error: "spool-publish-failed",
+                queue: queue, descriptor: _ohd_empty_descriptor())
+        match file_read_regular_no_follow_bounded_bytes(dest, _OHD_CAS_MAX_BYTES):
+            case Err(_):
+                return ObjectHandoffQueueResultV1(ok: false, error: "spool-verify-read-failed",
+                    queue: queue, descriptor: _ohd_empty_descriptor())
+            case Ok(rb):
+                if sha256_u8_hex(rb) != digest:
+                    return ObjectHandoffQueueResultV1(ok: false, error: "spool-verify-digest-mismatch",
+                        queue: queue, descriptor: _ohd_empty_descriptor())
+        final_path = dest
+
+    var out = queue
+    out.descriptors = _ohd_copy_descriptors(queue.descriptors)
+    val lease_id = out.next_pin_lease_id
+    out.next_pin_lease_id = lease_id + 1
+    val desc = ObjectHandoffDescriptorV1(
+        kind: kind,
+        target_abi: target_abi,
+        logical_name: logical_name,
+        size_bytes: bytes.len(),
+        content_digest: digest,
+        logical_position: logical_position,
+        group_id: group_id,
+        backing_kind: OBJ_BACKING_SPOOL_FILE,
+        file_path: final_path,
+        range_offset: 0,
+        range_length: bytes.len(),
+        is_cache_hit: false,
+        pin_lease_id: lease_id,
+        owned_bytes: []
+    )
+    out.descriptors.push(desc)
+    out.spilled_object_count = out.spilled_object_count + 1
+    out.active_pins = out.active_pins + 1
+    out = _ohd_update_watermark(out)
+    ObjectHandoffQueueResultV1(ok: true, error: "", queue: out, descriptor: desc)
+
+# Deterministic link recipe ordering by `logical_position` (breaking ties by
+# insertion order), independent of concurrent worker completion order.
+pub fn object_handoff_ordered_descriptors_v1(queue: ObjectHandoffQueueV1) -> [ObjectHandoffDescriptorV1]:
+    var ordered: [ObjectHandoffDescriptorV1] = []
+    for d in queue.descriptors:
+        ordered.push(d)
+    var i = 1
+    while i < ordered.len():
+        val cur = ordered[i]
+        var j = i - 1
+        while j >= 0 and ordered[j].logical_position > cur.logical_position:
+            ordered[j + 1] = ordered[j]
+            j = j - 1
+        ordered[j + 1] = cur
+        i = i + 1
+    ordered
+
+# One-object linker window: reads a bounded header window for symbol/section
+# indexing, releases the window immediately (`live_window_bytes == 0`), and
+# serves later relocation/rescan slice reads straight from the pinned file range.
+# reason: max_window_bytes is the window ceiling in bytes
+@allow(primitive_api)
+pub fn object_window_begin_v1(max_window_bytes: i64) -> ObjectWindowSessionV1:
+    val cap = if max_window_bytes > 0: max_window_bytes else: 4096
+    ObjectWindowSessionV1(
+        max_window_bytes: cap,
+        live_window_bytes: 0,
+        peak_window_bytes: 0,
+        indexed_count: 0,
+        reread_count: 0,
+        reread_bytes: 0,
+        entries: {}
+    )
+
+pub fn object_window_index_descriptor_v1(session: ObjectWindowSessionV1,
+        desc: ObjectHandoffDescriptorV1) -> Result<ObjectWindowSessionV1, text>:
+    if desc.file_path == "":
+        return Err("window-requires-file-backing")
+    val hdr_len = if desc.range_length < 0:
+        0
+    elif desc.range_length < session.max_window_bytes:
+        desc.range_length
+    else:
+        session.max_window_bytes
+    match _ohd_read_window_slice(desc.file_path, desc.range_offset, desc.range_length,
+            desc.range_offset, hdr_len):
+        case Err(reason):
+            if reason == "range-invalid":
+                return Err("window-range-out-of-bounds")
+            return Err("window-read-failed")
+        case Ok(header_slice):
+            val magic_ok = if desc.kind == OBJ_INPUT_NATIVE:
+                _ohd_native_magic_valid(header_slice)
+            elif desc.kind == OBJ_INPUT_BITCODE:
+                _ohd_bitcode_magic_valid(header_slice)
+            else:
+                true
+            var next_peak = session.peak_window_bytes
+            if hdr_len > next_peak:
+                next_peak = hdr_len
+            var next_entries: {text: ObjectWindowIndexEntryV1} = {}
+            for k in session.entries.keys():
+                next_entries[k] = session.entries[k]
+            next_entries[desc.logical_name] = ObjectWindowIndexEntryV1(
+                logical_name: desc.logical_name,
+                content_digest: desc.content_digest,
+                file_path: desc.file_path,
+                range_offset: desc.range_offset,
+                range_length: desc.range_length,
+                header_magic_ok: magic_ok,
+                indexed_header_bytes: hdr_len
+            )
+            # Release transient window immediately (`live_window_bytes` returns to 0).
+            Ok(ObjectWindowSessionV1(
+                max_window_bytes: session.max_window_bytes,
+                live_window_bytes: 0,
+                peak_window_bytes: next_peak,
+                indexed_count: session.indexed_count + 1,
+                reread_count: session.reread_count,
+                reread_bytes: session.reread_bytes,
+                entries: next_entries
+            ))
+
+# reason: slice offset and length within the pinned object range
+@allow(primitive_api)
+pub fn object_window_read_slice_v1(session: ObjectWindowSessionV1,
+        desc: ObjectHandoffDescriptorV1, rel_offset: i64,
+        length: i64) -> ObjectWindowReadResultV1:
+    if not _ohd_range_valid(desc.range_length, rel_offset, length):
+        return ObjectWindowReadResultV1(ok: false, error: "slice-out-of-bounds",
+            bytes: [], session: session)
+    if length > session.max_window_bytes:
+        return ObjectWindowReadResultV1(ok: false, error: "slice-exceeds-window-cap",
+            bytes: [], session: session)
+    val abs_off = desc.range_offset + rel_offset
+    match _ohd_read_window_slice(desc.file_path, abs_off, length, abs_off, length):
+        case Err(reason):
+            val err_msg = if reason == "range-invalid":
+                "backing-range-invalid"
+            else:
+                "slice-read-failed"
+            return ObjectWindowReadResultV1(ok: false, error: err_msg,
+                bytes: [], session: session)
+        case Ok(slice):
+            var next_peak = session.peak_window_bytes
+            if length > next_peak:
+                next_peak = length
+            val next_session = ObjectWindowSessionV1(
+                max_window_bytes: session.max_window_bytes,
+                live_window_bytes: 0,
+                peak_window_bytes: next_peak,
+                indexed_count: session.indexed_count,
+                reread_count: session.reread_count + 1,
+                reread_bytes: session.reread_bytes + length,
+                entries: session.entries
+            )
+            ObjectWindowReadResultV1(ok: true, error: "", bytes: slice, session: next_session)
+
+export OBJ_INPUT_NATIVE, OBJ_INPUT_BITCODE, OBJ_INPUT_ARCHIVE, OBJ_INPUT_SCRIPT, OBJ_INPUT_DEBUG
+export OBJ_BACKING_PINNED_FILE_RANGE, OBJ_BACKING_OWNED_BUFFER, OBJ_BACKING_SPOOL_FILE
+export ObjectHandoffDescriptorV1, ObjectHandoffPolicyV1, ObjectHandoffQueueV1
+export ObjectHandoffQueueResultV1, ObjectWindowIndexEntryV1, ObjectWindowSessionV1, ObjectWindowReadResultV1
+export _ohd_empty_descriptor, _ohd_slice_bytes, _ohd_range_valid, _ohd_update_watermark, _ohd_copy_descriptors
+export object_handoff_policy_default_v1, object_handoff_queue_new_v1
+export object_handoff_publish_file_v1, object_handoff_ordered_descriptors_v1
+export object_window_begin_v1, object_window_index_descriptor_v1, object_window_read_slice_v1
