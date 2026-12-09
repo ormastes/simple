@@ -3,7 +3,7 @@ use object::{Object, ObjectSymbol};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const OBSERVERS: [&str; 10] = [
+const OBSERVERS: [&str; 11] = [
     "rt_process_stdout_state",
     "rt_process_piped_exit_status_value",
     "rt_process_spawn_piped_environment_v1",
@@ -15,8 +15,9 @@ const OBSERVERS: [&str; 10] = [
     "rt_process_read_stderr",
     "rt_process_stderr_state_v1",
     "rt_process_write_stdin_bytes_some_v1",
+    "rt_process_close_stdin_v1",
 ];
-const C_CONTRACT: [&str; 19] = [
+const C_CONTRACT: [&str; 20] = [
     "simple_piped_owner_observe_v1",
     "simple_piped_receipt_new_v1",
     "simple_piped_owner_spawn_environment_v1",
@@ -30,6 +31,7 @@ const C_CONTRACT: [&str; 19] = [
     "simple_piped_owner_stream_state_v1",
     "simple_piped_owner_read_stderr_text_v1",
     "simple_piped_owner_write_v1",
+    "simple_piped_owner_close_stdin_v1",
     "simple_piped_bytes_new_v1",
     "rt_array_bytes_basis_len",
     "rt_array_bytes_basis_ptr",

@@ -10,6 +10,7 @@ REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
 
 CROSS_COMPILE_SCRIPT="$REPO_ROOT/scripts/release/cross-compile-platform-tools.shs"
 MANIFEST_SCRIPT="$REPO_ROOT/scripts/release/platform-wide-tools-manifest.shs"
+LIBS_PACKAGE_SCRIPT="$REPO_ROOT/scripts/release/package-libs-rc.shs"
 PAYLOAD_CHECK_SCRIPT="$REPO_ROOT/scripts/check_release_payload.shs"
 
 SUPPORTED_PLATFORMS="linux-x86_64 linux-aarch64 linux-riscv64 windows-x86_64 windows-aarch64 windows-x86_64-msvc darwin-arm64 darwin-x86_64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64"
@@ -473,6 +474,31 @@ package_and_qualify() {
   sh "$MANIFEST_SCRIPT" \
     "$_pq_tag" "$_pq_rc_tag" "$_pq_rev" "$_pq_plat" \
     "$_pq_in_dir" "$_pq_pkg_dir" "$_pq_manifest" "$_pq_var" >/dev/null
+
+  PACKAGED_LIBS_NOARCH_ARCHIVE=""
+  PACKAGED_LIBS_PLATFORM_ARCHIVE=""
+  _pq_libs_src_root="${PUBLISH_LOCAL_TOOLS_LIBS_SOURCE_ROOT:-$REPO_ROOT}"
+  if [ -f "$LIBS_PACKAGE_SCRIPT" ] && [ -d "$_pq_libs_src_root/src/lib" ]; then
+    if [ "${PUBLISH_LOCAL_TOOLS_SKIP_NOARCH_LIBS:-0}" != "1" ]; then
+      sh "$LIBS_PACKAGE_SCRIPT" \
+        --version "$_pq_ver" \
+        --platform noarch \
+        --source-root "$_pq_libs_src_root" \
+        --commit "$_pq_rev" \
+        --out-dir "$_pq_pkg_dir" >/dev/null
+      PACKAGED_LIBS_NOARCH_ARCHIVE="$_pq_pkg_dir/simple-libs-${_pq_ver}-noarch.tar.gz"
+    fi
+    if [ -d "$_pq_pdir/lib" ] && [ -n "$(find "$_pq_pdir/lib" -maxdepth 1 -type f \( -name '*.a' -o -name '*.lib' \) 2>/dev/null | head -n 1)" ]; then
+      sh "$LIBS_PACKAGE_SCRIPT" \
+        --version "$_pq_ver" \
+        --platform "$_pq_plat" \
+        --source-root "$_pq_libs_src_root" \
+        --static-libs-dir "$_pq_pdir/lib" \
+        --commit "$_pq_rev" \
+        --out-dir "$_pq_pkg_dir" >/dev/null
+      PACKAGED_LIBS_PLATFORM_ARCHIVE="$_pq_pkg_dir/simple-libs-${_pq_ver}-${_pq_plat}.tar.gz"
+    fi
+  fi
 }
 
 run_selftest() {
@@ -535,16 +561,26 @@ tool_ok_count: 6
 tool_fail_count: 0
 tool_total_count: 6
 EOF
+  mkdir -p "$_st_tmp/libsrc/src/lib/common"
+  cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "$_st_tmp/libsrc/"
+  printf 'pub fn ok() -> i64:\n    1\n' > "$_st_tmp/libsrc/src/lib/common/ok.spl"
   _st_manifest="$_st_tmp/platform-wide-tools-rc-manifest.sdn"
-  package_and_qualify "tools-v1.0.0-rc.9" "compiler-v1.0.0-rc.9" "$_st_sha" "$_st_host" "release" "$_st_tmp/in" "$_st_tmp/pkg" "$_st_manifest"
+  PUBLISH_LOCAL_TOOLS_LIBS_SOURCE_ROOT="$_st_tmp/libsrc" package_and_qualify "tools-v1.0.0-rc.9" "compiler-v1.0.0-rc.9" "$_st_sha" "$_st_host" "release" "$_st_tmp/in" "$_st_tmp/pkg" "$_st_manifest"
 
   _st_tpkg="$_st_tmp/pkg/simple-tools-1.0.0-rc.9-${_st_host}.tar.gz"
   _st_mpkg="$_st_tmp/pkg/simple-mcp-1.0.0-rc.9-${_st_host}.tar.gz"
+  _st_lnpkg="$_st_tmp/pkg/simple-libs-1.0.0-rc.9-noarch.tar.gz"
+  _st_lpkg="$_st_tmp/pkg/simple-libs-1.0.0-rc.9-${_st_host}.tar.gz"
   [ -f "$_st_tpkg" ] && [ -f "${_st_tpkg}.sha256" ] || { echo "SELFTEST FAIL: missing packaged tools archive or sha256" >&2; exit 1; }
   [ -f "$_st_mpkg" ] && [ -f "${_st_mpkg}.sha256" ] || { echo "SELFTEST FAIL: missing packaged mcp archive or sha256" >&2; exit 1; }
+  [ -f "$_st_lnpkg" ] && [ -f "${_st_lnpkg}.sha256" ] || { echo "SELFTEST FAIL: missing packaged noarch libs archive or sha256" >&2; exit 1; }
+  [ -f "$_st_lpkg" ] && [ -f "${_st_lpkg}.sha256" ] || { echo "SELFTEST FAIL: missing packaged platform libs archive or sha256" >&2; exit 1; }
   (cd "$_st_tmp/pkg" && tar -tzf "${_st_tpkg##*/}") | grep -Fq "lib/libsimple_editor.a" || { echo "SELFTEST FAIL: missing lib/libsimple_editor.a in tools archive" >&2; exit 1; }
+  (cd "$_st_tmp/pkg" && tar -tzf "${_st_lpkg##*/}") | grep -Fq "lib/libsimple_editor.a" || { echo "SELFTEST FAIL: missing lib/libsimple_editor.a in libs archive" >&2; exit 1; }
   verify_sha256_file "$_st_tpkg" "${_st_tpkg}.sha256" || { echo "SELFTEST FAIL: tools sha256 verification failed" >&2; exit 1; }
   verify_sha256_file "$_st_mpkg" "${_st_mpkg}.sha256" || { echo "SELFTEST FAIL: mcp sha256 verification failed" >&2; exit 1; }
+  verify_sha256_file "$_st_lnpkg" "${_st_lnpkg}.sha256" || { echo "SELFTEST FAIL: noarch libs sha256 verification failed" >&2; exit 1; }
+  verify_sha256_file "$_st_lpkg" "${_st_lpkg}.sha256" || { echo "SELFTEST FAIL: libs sha256 verification failed" >&2; exit 1; }
   grep -Fq "release_status: ready" "$_st_manifest" || { echo "SELFTEST FAIL: manifest not ready" >&2; exit 1; }
   grep -Fq "status: qualified" "$_st_manifest" || { echo "SELFTEST FAIL: platform not qualified in manifest" >&2; exit 1; }
   grep -Fq "tools_archive: simple-tools-1.0.0-rc.9-${_st_host}.tar.gz" "$_st_manifest" || { echo "SELFTEST FAIL: missing tools_archive in manifest" >&2; exit 1; }
@@ -776,6 +812,12 @@ EOF
 set -- "$MANIFEST_PATH" "$PACKAGED_TOOLS_ARCHIVE" "${PACKAGED_TOOLS_ARCHIVE}.sha256"
 if [ -n "${PACKAGED_MCP_ARCHIVE:-}" ]; then
   set -- "$@" "$PACKAGED_MCP_ARCHIVE" "${PACKAGED_MCP_ARCHIVE}.sha256"
+fi
+if [ -n "${PACKAGED_LIBS_NOARCH_ARCHIVE:-}" ]; then
+  set -- "$@" "$PACKAGED_LIBS_NOARCH_ARCHIVE" "${PACKAGED_LIBS_NOARCH_ARCHIVE}.sha256"
+fi
+if [ -n "${PACKAGED_LIBS_PLATFORM_ARCHIVE:-}" ]; then
+  set -- "$@" "$PACKAGED_LIBS_PLATFORM_ARCHIVE" "${PACKAGED_LIBS_PLATFORM_ARCHIVE}.sha256"
 fi
 
 if [ -n "$REPO" ]; then

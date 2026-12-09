@@ -19,6 +19,14 @@ these result shapes open, and this spec covers them:
   Index, `for` and `.map` all read the raw word.
 - a multi-slot variant `Two(h: Hold<T>, n: i64)` (a runtime tuple payload):
   the enum slots are rebuilt into a new payload tuple, then the outer enum.
+- a bare `T` next to the enum: a tuple element (`(Hold<T>, T)`) is
+  decoded and the new tuple field takes the scalar type (`f64`, `i64`,
+  `bool`, `char`; not `u64`, as for an enum slot); a Result arm (`Result<Hold<T>, T>`,
+  `Result<T, Hold<T>>`) is decoded to the raw payload word the concrete
+  `Err(2.5)` stores.
+- a dict result `Dict<K, Hold<T>>`: every value is rebuilt into a new dict,
+  and Optional / array / dict nestings (`[Hold<T>]?`, `Dict<K, [Hold<T>]>`,
+  `[Dict<K, Hold<T>>]`, `([Hold<T>], i64)`) rebuild level by level.
 
 The callee's tuple, array or payload is never written, because it may be
 stored. Allocations per decoded result:
@@ -29,12 +37,16 @@ stored. Allocations per decoded result:
 | `(Hold<f64>, i64)` | the tuple plus 1 per decoded element |
 | `[Hold<f64>]` of n | 1 array plus n |
 | `Two(Hold<f64>, i64)` | 3: `Hold`, payload tuple, `Two` |
+| `Result<Hold<f64>, f64>` | Ok: 2 (`Hold`, `Ok`); Err: 1 (`Err`) |
+| `Dict<K, Hold<f64>>` of n | 1 dict plus n |
 
 These keep their words:
 
 - a text instantiation
-- a tuple element that is a bare `T` (`(Hold<T>, T)`), where the whole tuple
-  keeps its word
+- a tuple or Result whose bare `T` is bound to text, a record or u64, or
+  that nests a tuple / Result naming `T`: the whole value keeps its word,
+  never half-converted
+- a result with no generic enum at all (`(T, i64)`): not this rebuild
 - a callee that takes a generic enum parameter (the parameter side, todo_db
   row 1007)
 - the erased bodies themselves
@@ -48,6 +60,7 @@ use compiler.frontend.frontend.parse_full_frontend
 use compiler.hir.hir_lowering.types.HirLowering
 use compiler.hir.hir_lowering.items.*
 use compiler.mir.mir.*
+use compiler.mir.mir_json.serialize_mir_type
 use compiler.common.driver_core_types.{driver_core_compile_options_default}
 use compiler.driver.driver_mir_target.{driver_mir_target_context}
 
@@ -55,6 +68,7 @@ struct FnShape:
     callees: [text]
     labels: [text]
     blocks: [text]
+    fields: [text]
     errors: i64
 
 fn shape_of(src: text, fname: text) -> FnShape:
@@ -69,6 +83,7 @@ fn shape_of(src: text, fname: text) -> FnShape:
     var callees: [text] = []
     var labels: [text] = []
     var blocks: [text] = []
+    var fields: [text] = []
     for function in mir.functions.values():
         if function.name == fname or function.name.ends_with("." + fname):
             for block in function.blocks:
@@ -79,6 +94,10 @@ fn shape_of(src: text, fname: text) -> FnShape:
                 var row = label + "|"
                 for instruction in block.instructions:
                     match instruction.kind:
+                        case MirInstKind.GetField(dest, _, _):
+                            for local in function.locals:
+                                if local.id.id == dest.id:
+                                    fields = fields.push(serialize_mir_type(local.type_).replace("\"", ""))
                         case MirInstKind.Call(_, callee, _):
                             match callee.kind:
                                 case MirOperandKind.Const(MirConstValue.Str(name), _):
@@ -87,7 +106,7 @@ fn shape_of(src: text, fname: text) -> FnShape:
                                 case _: pass
                         case _: pass
                 blocks = blocks.push(row)
-    FnShape(callees: callees, labels: labels, blocks: blocks, errors: lowering.errors.len())
+    FnShape(callees: callees, labels: labels, blocks: blocks, fields: fields, errors: lowering.errors.len())
 
 fn count_of(lst: [text], s: text) -> i64:
     var n = 0
@@ -121,6 +140,9 @@ val MT = "fn mt<T>(x: T) -> (Hold<T>, i64):\n    (Hold.Full(x), 1)\n"
 val MA = "fn ma<T>(x: T) -> [Hold<T>]:\n    [Hold.Full(x)]\n"
 val PTWO = "enum P<T>:\n    Two(h: Hold<T>, n: i64)\nfn mp<T>(x: T) -> P<T>:\n    P.Two(Hold.Full(x), 1)\n"
 val RTHREE = "enum R<T>:\n    Three(a: T, o: Hold<T>?, n: i64)\nfn mr<T>(x: T) -> R<T>:\n    R.Three(x, Some(Hold.Full(x)), 1)\n"
+val MTT = "fn mt<T>(x: T) -> (Hold<T>, T):\n    (Hold.Full(x), x)\n"
+val MD = "fn md<T>(x: T) -> Dict<text, Hold<T>>:\n    {\"a\": Hold.Full(x)}\n"
+val DICT_BODY = "erased_enum_dict_body"
 val DECODE = "erased_enum_payload_decode"
 val OPT_DECODE = "erased_enum_option_decode"
 val ARRAY_BODY = "erased_enum_array_body"
@@ -197,10 +219,68 @@ describe "native tuple result (TODO 1007 b)":
         expect(s.errors).to_equal(0)
         expect(count_of(s.labels, DECODE)).to_equal(1)
 
-    it "keeps a tuple that also carries a bare T element":
-        val s = shape_of(HOLD + "fn mt<T>(x: T) -> (Hold<T>, T):\n    (Hold.Full(x), x)\nfn f() -> f64:\n    val (h, n) = mt(2.5)\n" + hold_match("f64", "h", "0.0").replace("fn f() -> f64:\n", ""), "f")
+    it "decodes the bare T element of (Hold<T>, T) next to the enum":
+        val s = shape_of(HOLD + MTT + "fn f() -> f64:\n    val (h, n) = mt(2.5)\n" + hold_match("f64", "h", "0.0").replace("fn f() -> f64:\n", ""), "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DECODE)).to_equal(1)
+        # One unbox for the Hold rebuild, one for the bare T element.
+        expect(count_of(after(s.callees, "mt"), "rt_value_as_float")).to_equal(2)
+        expect(count_of(after(s.callees, "mt"), "rt_enum_new")).to_equal(1)
+        expect(count_of(s.fields, "F64")).to_equal(1)
+
+    it "reads the bare T element of (Hold<T>, T) as a raw i64":
+        val s = shape_of(HOLD + MTT + "fn f() -> i64:\n    val (h, n) = mt(3)\n    n\n", "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DECODE)).to_equal(1)
+        expect(count_of(after(s.callees, "mt"), "rt_value_as_int_wide")).to_equal(2)
+
+    it "reads the bare T element of (Hold<T>, T) as a raw bool through a field read":
+        val s = shape_of(HOLD + MTT + "fn f() -> bool:\n    val t = mt(true)\n    t.1\n", "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DECODE)).to_equal(1)
+        expect(count_of(s.fields, "Bool")).to_equal(1)
+
+    it "reads the bare T element of (Hold<T>, T) as a raw char":
+        val s = shape_of(HOLD + MTT + "fn f(z: char) -> char:\n    val (h, c) = mt(z)\n    c\n", "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DECODE)).to_equal(1)
+        expect(count_of(s.fields, "Char")).to_equal(1)
+
+    it "decodes the bare T element exactly once for a field read and a bound local":
+        val s = shape_of(HOLD + MTT + "fn f() -> i64:\n    val t = mt(3)\n    val n = t.1\n    n + 1\n", "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DECODE)).to_equal(1)
+        # One unbox for the Hold, one for the field; the t.1 read and the
+        # bound local add none.
+        expect(count_of(after(s.callees, "mt"), "rt_value_as_int_wide")).to_equal(2)
+
+    it "keeps a (T, i64) tuple with no generic enum (outside this rebuild)":
+        val s = shape_of("fn pr<T>(x: T) -> (T, i64):\n    (x, 1)\nfn f() -> f64:\n    val (a, n) = pr(2.5)\n    a\n", "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(after(s.callees, "pr"), "rt_value_as_float")).to_equal(0)
+
+    it "keeps (Hold<T>, T) whole for a u64 instantiation":
+        val s = shape_of(HOLD + MTT + "fn f(z: u64) -> u64:\n    val (h, n) = mt(z)\n    n\n", "f")
         expect(s.errors).to_equal(0)
         expect(count_of(s.labels, DECODE)).to_equal(0)
+        expect(count_of(after(s.callees, "mt"), "rt_value_as_u64")).to_equal(0)
+
+    it "keeps a nested ((Hold<T>, T), Hold<T>) tuple whole":
+        val s = shape_of(HOLD + "fn mn<T>(x: T) -> ((Hold<T>, T), Hold<T>):\n    ((Hold.Full(x), x), Hold.Full(x))\nfn f() -> f64:\n    val (p, h) = mn(2.5)\n" + hold_match("f64", "h", "0.0").replace("fn f() -> f64:\n", ""), "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DECODE)).to_equal(0)
+
+    it "keeps (Hold<T>, T) whole for a text instantiation":
+        val s = shape_of(HOLD + MTT + "fn f() -> text:\n    val (h, n) = mt(\"a\")\n    n\n", "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DECODE)).to_equal(0)
+        expect(count_of(after(s.callees, "mt"), "rt_enum_new")).to_equal(0)
+
+    it "keeps a concrete (Hold<f64>, f64) tuple":
+        val s = shape_of(HOLD + "fn mc() -> (Hold<f64>, f64):\n    (Hold.Full(2.5), 1.5)\nfn f() -> f64:\n    val (h, n) = mc()\n    n\n", "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DECODE)).to_equal(0)
+        expect(count_of(after(s.callees, "mc"), "rt_value_as_float")).to_equal(0)
 
     it "keeps a text instantiation":
         val s = shape_of(HOLD + MT + "fn f() -> i64:\n    val (h, n) = mt(\"a\")\n    n\n", "f")
@@ -291,15 +371,127 @@ describe "Result<Hold<T>, E> and nested [[Hold<T>]] results (TODO 1007 i)":
         expect(count_of(after(s.callees, "mres"), "rt_enum_new")).to_equal(2)
         expect(arm_unboxes(s, "rt_value_as_float")).to_equal(0)
 
-    it "keeps Result<Hold<T>, T> carrying a bare T error arm":
-        val src = HOLD + "fn mres_t<T>(x: T) -> Result<Hold<T>, T>:\n    Ok(Hold.Full(x))\nfn f() -> f64:\n    match mres_t(2.5):\n        case Ok(h):\n            match h:\n                case Full(v): v\n                case Empty: 0.0\n        case Err(_): 0.0\n"
+    it "decodes the bare T error arm of Result<Hold<T>, T>":
+        val src = HOLD + "fn mres_t<T>(x: T) -> Result<Hold<T>, T>:\n    Err(x)\nfn f() -> f64:\n    match mres_t(2.5):\n        case Ok(h):\n            match h:\n                case Full(v): v\n                case Empty: 0.0\n        case Err(e): e\n"
+        val s = shape_of(src, "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, "erased_enum_result_ok")).to_equal(1)
+        # Ok: the Hold rebuild's unbox; Err: the bare T unbox. Arms read raw.
+        expect(count_of(after(s.callees, "mres_t"), "rt_value_as_float")).to_equal(2)
+        # The Hold, and one Result per arm.
+        expect(count_of(after(s.callees, "mres_t"), "rt_enum_new")).to_equal(3)
+        expect(arm_unboxes(s, "rt_value_as_float")).to_equal(0)
+
+    it "decodes the bare T ok arm of Result<T, Hold<T>>":
+        val src = HOLD + "fn mres_o<T>(x: T) -> Result<T, Hold<T>>:\n    Ok(x)\nfn f() -> i64:\n    match mres_o(3):\n        case Ok(v): v\n        case Err(_): 0\n"
+        val s = shape_of(src, "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, "erased_enum_result_ok")).to_equal(1)
+        expect(count_of(after(s.callees, "mres_o"), "rt_value_as_int_wide")).to_equal(2)
+
+    it "decodes a bool error arm of Result<Hold<T>, T>":
+        val src = HOLD + "fn mres_t<T>(x: T) -> Result<Hold<T>, T>:\n    Err(x)\nfn f() -> bool:\n    match mres_t(true):\n        case Ok(_): false\n        case Err(e): e\n"
+        val s = shape_of(src, "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, "erased_enum_result_err")).to_equal(1)
+        expect(count_of(after(s.callees, "mres_t"), "rt_enum_new")).to_equal(3)
+
+    it "decodes a char error arm of Result<Hold<T>, T>":
+        val src = HOLD + "fn mres_t<T>(x: T) -> Result<Hold<T>, T>:\n    Err(x)\nfn f(z: char) -> char:\n    match mres_t(z):\n        case Ok(_): z\n        case Err(e): e\n"
+        val s = shape_of(src, "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, "erased_enum_result_err")).to_equal(1)
+        expect(count_of(after(s.callees, "mres_t"), "rt_enum_new")).to_equal(3)
+
+    it "keeps a concrete Result<Hold<f64>, f64>":
+        val src = HOLD + "fn mrc() -> Result<Hold<f64>, f64>:\n    Err(2.5)\nfn f() -> f64:\n    match mrc():\n        case Ok(_): 0.0\n        case Err(e): e\n"
         val s = shape_of(src, "f")
         expect(s.errors).to_equal(0)
         expect(count_of(s.labels, "erased_enum_result_ok")).to_equal(0)
+        expect(count_of(after(s.callees, "mrc"), "rt_value_as_float")).to_equal(0)
+
+    it "keeps a ((Hold<T>, i64), Hold<T>) tuple with a nested enum tuple whole":
+        val s = shape_of(HOLD + "fn mn2<T>(x: T) -> ((Hold<T>, i64), Hold<T>):\n    ((Hold.Full(x), 1), Hold.Full(x))\nfn f() -> f64:\n    val (p, h) = mn2(2.5)\n" + hold_match("f64", "h", "0.0").replace("fn f() -> f64:\n", ""), "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DECODE)).to_equal(0)
+
+    it "keeps Result<Hold<T>, T> for a text instantiation":
+        val src = HOLD + "fn mres_t<T>(x: T) -> Result<Hold<T>, T>:\n    Err(x)\nfn f() -> i64:\n    match mres_t(\"a\"):\n        case Ok(_): 1\n        case Err(_): 0\n"
+        val s = shape_of(src, "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, "erased_enum_result_ok")).to_equal(0)
+
+    it "rebuilds Result<[Hold<T>], text> element by element":
+        val src = HOLD + "fn mra<T>(x: T) -> Result<[Hold<T>], text>:\n    Ok([Hold.Full(x)])\nfn f() -> f64:\n    match mra(2.5):\n        case Ok(a):\n            match a[0]:\n                case Full(v): v\n                case Empty: 0.0\n        case Err(_): 0.0\n"
+        val s = shape_of(src, "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, "erased_enum_result_ok")).to_equal(1)
+        expect(count_of(s.labels, ARRAY_BODY)).to_equal(1)
+        expect(count_of(s.labels, DECODE)).to_equal(1)
 
     it "rebuilds nested [[Hold<T>]] element arrays":
         val src = HOLD + "fn maa<T>(x: T) -> [[Hold<T>]]:\n    [[Hold.Full(x)]]\nfn f() -> f64:\n    val a = maa(2.5)\n    match a[0][0]:\n        case Full(v): v\n        case Empty: 0.0\n"
         val s = shape_of(src, "f")
         expect(s.errors).to_equal(0)
         expect(count_of(s.labels, ARRAY_BODY)).to_equal(2)
+        expect(count_of(s.labels, DECODE)).to_equal(1)
+
+describe "dict and nested-collection results (TODO 1007 i)":
+    it "rebuilds every value of Dict<text, Hold<T>> into a new dict":
+        val s = shape_of(HOLD + MD + "fn f() -> f64:\n    val d = md(2.5)\n" + hold_match("f64", "d[\"a\"]", "0.0").replace("fn f() -> f64:\n", ""), "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DICT_BODY)).to_equal(1)
+        expect(count_of(s.labels, DECODE)).to_equal(1)
+        val tail = after(s.callees, "md")
+        expect(count_of(tail, "rt_dict_new")).to_equal(1)
+        expect(count_of(tail, "rt_dict_set")).to_equal(1)
+        expect(count_of(tail, "rt_value_as_float")).to_equal(1)
+        expect(arm_unboxes(s, "rt_value_as_float")).to_equal(0)
+
+    it "keeps a Dict<text, Hold<T>> text instantiation":
+        val s = shape_of(HOLD + MD + "fn f() -> i64:\n    md(\"a\").len()\n", "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DICT_BODY)).to_equal(0)
+
+    it "keeps a concrete Dict<text, Hold<f64>> literal":
+        val s = shape_of(HOLD + "fn f() -> f64:\n    val d: Dict<text, Hold<f64>> = {\"a\": Hold.Full(2.5)}\n" + hold_match("f64", "d[\"a\"]", "0.0").replace("fn f() -> f64:\n", ""), "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DICT_BODY)).to_equal(0)
+        expect(count_of(s.labels, DECODE)).to_equal(0)
+
+    it "keeps the erased dict body bare":
+        val s = shape_of(HOLD + MD, "md")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DICT_BODY)).to_equal(0)
+        expect(count_of(s.callees, "rt_value_as_float")).to_equal(0)
+
+    it "rebuilds Dict<text, [Hold<T>]> values element by element":
+        val src = HOLD + "fn mda<T>(x: T) -> Dict<text, [Hold<T>]>:\n    {\"a\": [Hold.Full(x)]}\nfn f() -> f64:\n    val d = mda(2.5)\n    match d[\"a\"][0]:\n        case Full(v): v\n        case Empty: 0.0\n"
+        val s = shape_of(src, "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, DICT_BODY)).to_equal(1)
+        expect(count_of(s.labels, ARRAY_BODY)).to_equal(1)
+        expect(count_of(s.labels, DECODE)).to_equal(1)
+
+    it "rebuilds [Dict<text, Hold<T>>] dict by dict":
+        val src = HOLD + "fn mad<T>(x: T) -> [Dict<text, Hold<T>>]:\n    [{\"a\": Hold.Full(x)}]\nfn f() -> f64:\n    val a = mad(2.5)\n    match a[0][\"a\"]:\n        case Full(v): v\n        case Empty: 0.0\n"
+        val s = shape_of(src, "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, ARRAY_BODY)).to_equal(1)
+        expect(count_of(s.labels, DICT_BODY)).to_equal(1)
+        expect(count_of(s.labels, DECODE)).to_equal(1)
+
+    it "rebuilds a ([Hold<T>], i64) tuple's array element":
+        val src = HOLD + "fn mta<T>(x: T) -> ([Hold<T>], i64):\n    ([Hold.Full(x)], 1)\nfn f() -> f64:\n    val (a, n) = mta(2.5)\n    match a[0]:\n        case Full(v): v\n        case Empty: 0.0\n"
+        val s = shape_of(src, "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, ARRAY_BODY)).to_equal(1)
+        expect(count_of(s.labels, DECODE)).to_equal(1)
+
+    it "rebuilds Some around a [Hold<T>]? array":
+        val src = HOLD + "fn mao<T>(x: T) -> [Hold<T>]?:\n    Some([Hold.Full(x)])\nfn f() -> f64:\n    if val a = mao(2.5):\n        match a[0]:\n            case Full(v): return v\n            case Empty: return 0.0\n    0.0\n"
+        val s = shape_of(src, "f")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.labels, OPT_DECODE)).to_equal(1)
+        expect(count_of(s.labels, ARRAY_BODY)).to_equal(1)
         expect(count_of(s.labels, DECODE)).to_equal(1)
