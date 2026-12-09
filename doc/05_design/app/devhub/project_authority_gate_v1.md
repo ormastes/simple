@@ -115,4 +115,6 @@ mount paths, room membership and effect dispatch remain with their owners.
 The standalone fixture at `test/fixtures/devhub/project_binding_registry/main.spl`
 covers cross-realm selector reuse, multiple projects, policy changes,
 copy isolation, invalid fields, conflicting owners and both sides of the
-ID and row-count limits.
+ID, row-count and source-byte limits. A valid empty document padded with
+legal whitespace to 262144 bytes resolves no projects. One additional byte
+triggers the syntax-bound refusal.
