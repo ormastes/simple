@@ -154,6 +154,11 @@ configuration before a permit issuer is returned. The captured issuer
 has no operation for changing the configured rules. The operator must
 advance the authority policy revision when replacing live role permissions.
 
+The named issuer method checks the verified session directly against the
+current authority. Its captured role lookup takes only that principal’s ID.
+The method also validates the returned permit at the existing project gate
+and checks its exact bounded expiry and durability before returning it.
+
 The project issuer builds an existing `PermissionResolver` for the project
 with an empty direct-grant store. Each role capability is a typed
 `Capability.Custom` containing the literal operation and the exact framed
