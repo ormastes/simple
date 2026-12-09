@@ -195,3 +195,22 @@ single_lane_arg_parsing_neighbors 24/24.
 Source-matched Phase 2 full-CLI re-run remains pending (no admitted macOS
 full-CLI deploy exists for this tree; bootstrap lane owns that).
 Status: VERIFIED on macOS (seed lane); full-CLI acceptance pending.
+
+
+## Apple M4 Host Qualification & Fixes (2026-12-09, Wave 4)
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `BuildVersion 25F71`, 24 GiB RAM)
+- **Process policy / `ulimit -u` probe:**
+  - `sh scripts/check/check-macos-test-runner-process-policy.shs --selftest-summary`: **PASS** (full script blocked at `BLOCKED: admitted binary has no test command` because prebuilt `simple --help` reports `Core commands unavailable: generated CLI surface is stale.`).
+  - Baseline `/bin/sh -c 'ulimit -u 64 ...'` on host (`uid_procs=300`, `soft_max=4000`): failed as expected with `ulimit_u_64_baseline_rc=128` (`fork: Resource temporarily unavailable`).
+  - `scripts/check/fixtures/test_runner_calibration_green_spec.spl --max-procs=4000`: **1/1 PASS** (`27,797ms`, `27.89s` real, peak RSS `1,246,117,888` bytes).
+  - `scripts/check/fixtures/test_runner_calibration_green_spec.spl --safe-mode --no-limits`: **1/1 PASS** (`20,753ms`, `20.84s` real, peak RSS `583,778,304` bytes).
+- **Focused unit specs & fixes (`simple_test_runner --mode=interpreter --no-db --no-cache --no-session-daemon`):**
+  - `test/01_unit/app/test_runner_new/macos_process_policy_spec.spl`: **4/4 PASS**
+  - `test/01_unit/app/test_runner/single_lane_arg_parsing_neighbors_spec.spl`: **24/24 PASS**
+  - Fixed unescaped `{name}`/`{reason}`/`{message}`/`{deps}` string interpolations in `src/app/test_runner_new/test_runner_execute.spl` (`spipe_inline_helpers`), unblocking `test/01_unit/app/test_runner_new/safe_mode_caps_spec.spl`: **3/3 PASS** (`95,836ms`).
+  - Fixed remaining dict-style `opts["..."]` field lookups on `TestOptions` struct in `test/01_unit/app/test_runner/args_spec.spl`: **103/103 PASS** (`34,124ms`).
+- **Darwin host memory reporting (paired fix):**
+  - Implemented `#elif defined(__APPLE__)` in `src/runtime/runtime_memory_headroom.c` (`sysctlbyname("hw.memsize")` + Mach `host_statistics64(HOST_VM_INFO64)`), `host_capacity_platform.rs`, and `/usr/bin/vm_stat` fallback in `test_runner_config.spl` (`lib` and `app/test_runner_new`).
+  - Verified via `src/runtime/test/rt_memory_headroom_darwin_selfcheck.c` (`rt_memory_headroom_darwin_selfcheck: PASS`), `rustc --test host_capacity_platform.rs` (`3 passed; 0 failed`), and `test/01_unit/app/test_runner_new/free_mem_report_darwin_spec.spl` (`3/3 PASS`, `45,342ms`).
+- **Verdict:** macOS `ulimit` / `max-procs` / `--safe-mode --no-limits` policy verified (`reproducer=test/01_unit/app/test_runner_new/safe_mode_caps_spec.spl prevention=test/01_unit/app/test_runner_new/macos_process_policy_spec.spl`).

@@ -1035,3 +1035,9 @@ Live verification commands executed (2026-11-26, Darwin arm64):
 - `sh test/01_unit/scripts/macos_stage3_authority_portability_contract_test.shs` -> `PASS: macOS Stage-3 authority, manifest-verify, and stage3_fdwalk portability verified`
 
 Not run in this session (memory guard: concurrent ~14 GiB LLVM build on 24 GiB host; other-lane compiler/link residuals documented above): `cargo build`, `native-build`, and end-to-end `bootstrap-from-scratch.sh --full-bootstrap --deploy` / `resume-stage3-from-admitted.sh`. Bug DB status transitioned from `open` to `fix-implemented-verification-pending` (`doc/08_tracking/bug/bug_db.sdn` + shard).
+
+
+## Apple M4 Host Verification (2026-12-09, Wave 4)
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `BuildVersion 25F71`, 24 GiB RAM)
+- `sh test/01_unit/scripts/macos_stage3_authority_portability_contract_test.shs`: **PASS** (`PASS: macOS Stage-3 authority, manifest-verify, and stage3_fdwalk portability verified (16777231 814513626 81a4 17)`). Full Stage3 bootstrap build awaits Wave 5.
