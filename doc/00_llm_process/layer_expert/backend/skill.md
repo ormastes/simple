@@ -799,3 +799,37 @@ NaN, -0.0, inf and 0.1).
   undefined `@Owner.method`.
 - Evidence and the remaining erased-receiver gap:
   `doc/08_tracking/bug/seed_native_text_array_get_index1_none_2026-12-09.md`.
+
+## Array / erased `get` index: raw vs tagged is decided in MIR, not by vreg maps (2026-12-09)
+
+- `rt_get` reads a TAGGED index and `rt_at` a RAW one. A raw 8 sent to
+  `rt_get` reads element 1, 1..7 answer None, and 16 reads element 2. A
+  tagged 8 sent to `rt_at` reads 64, which is None.
+- **Trap: backend vreg maps are lossy.** `build_vreg_types` in Cranelift
+  (`codegen/instr/body.rs`) and LLVM (`codegen/llvm/functions.rs`) leaves
+  many raw-int producers untyped: user and trait method returns, imported
+  function returns, and runtime-call results. Also, an untyped value is not
+  always tagged, and a raw value is not always typed. Each attempt to gate
+  `rt_at`/`rt_get` or the index box on those maps found another hole
+  (`ts.get(c.at())`, `lib_eight()`, `n.max(3)`).
+- **Rule:** decide in MIR lowering from the HIR type
+  (`lower_method_call_expr_with_generics`, `mir/lower/lowering_expr_method.rs`):
+  - array receiver with an int index: `Call rt_at`;
+  - array receiver with any other index: `Call rt_get`, index as-is;
+  - array `contains` with an int needle: `Call rt_contains`, needle boxed;
+  - erased (`ANY`) receiver: `Call rt_get`, with the index boxed by
+    `box_runtime_key_by_hir_type` (int boxed, float raw). This happens ONLY in
+    the dynamic-dispatch fallback: a trait-bounded generic or a trait-typed
+    param also lowers to `ANY`, and deciding before trait dispatch broke them.
+
+  The backends map those calls as-is. Test at MIR level:
+  `mir/lower/tests/get_index_decided_in_mir.rs`.
+- Integer `n.max(k)` / `min` / `clamp` decode an untyped argument
+  (`coerce_args_for_param_slots`) before the raw compare.
+- The default `run` lane is the Cranelift JIT. Check
+  `SIMPLE_ENGINE_RECEIPT=1` (`engine=cranelift-jit ... demoted=no`) before you
+  blame the interpreter; `SIMPLE_EXECUTION_MODE=interpret` is the real
+  interpreter.
+- Records: `doc/08_tracking/bug/cranelift_inline_text_len_array_get_raw_index_2026-12-09.md`,
+  `doc/08_tracking/bug/llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md`.
+
