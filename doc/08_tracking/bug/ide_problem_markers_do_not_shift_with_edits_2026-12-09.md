@@ -37,3 +37,15 @@ One edit-notification point (buffer edit -> `(path, row, line_delta)`) that
 `DiagnosticStore` uses to shift markers at or below the edited row (and drop
 markers whose line was deleted), wired for every buffer edit path. The
 in-development spec then passes and its tag comes off.
+
+## Related gap: build output has no producer in the editor (2026-12-09)
+
+`ctrl_load_build_output` (src/app/editor/editor_ctrl_diagnostics.spl) has no
+caller outside specs: the editor has no build/test task runner whose captured
+output could feed it (no `build`/`run`/`test`/`task` command in
+src/app/editor/commands.spl; process spawning exists only for the debug
+adapter, editor_ctrl_debug.spl). Next-problem IS wired (F8 in
+keybindings.spl, editor_controller.spl handle_key, editor_ctrl_core.spl
+ctrl_dispatch_normal_key; `:next-problem` / palette "Next Problem").
+Unblock: add a build/test task command that captures stdout+stderr and passes
+it to `ctrl_load_build_output`.

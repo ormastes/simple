@@ -34,6 +34,7 @@ use std.editor.common.types.{editor_mode_insert}
 use std.editor.services.diagnostics.*
 use app.editor.editor_controller.{EditorController}
 use app.editor.editor_ctrl_diagnostics.*
+use app.editor.commands.{editor_parse_commandline}
 use std.test_runner.test_executor_parsing.{parse_test_output}
 use std.io_runtime.{file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros, env_get_or}
 
@@ -256,6 +257,171 @@ describe "next problem navigation":
         expect(action.status_msg).to_contain("a.spl:3:13")
         expect(action.status_msg).to_contain("stale")
         dir_remove_all(dir)
+
+fn table_md_text() -> text:
+    "| a | b |\n|---|---|\n| 1 | 2 |\n"
+
+fn count_source(diags: [EditorDiagnostic], source: text) -> i64:
+    var n = 0
+    for d in diags:
+        if d.source == source:
+            n = n + 1
+    n
+
+fn lsp_publish_json(path: text) -> text:
+    "{\"uri\":\"file://" + path + "\",\"version\":3,\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":0,\"character\":2}},\"severity\":2,\"source\":\"simple\",\"message\":\"lsp says\"}]}"
+
+describe "build problems survive every non-build diagnostic update":
+
+    it "keeps build problems when a markdown table edit notifies the language server":
+        # @req REQ-WP09-006
+        step("Open a markdown note holding a table, load one build problem for it")
+        val dir = fresh_dir("table")
+        val m = dir + "/note.md"
+        file_write(m, table_md_text())
+        var ctrl = open_ctrl(m)
+        ctrl_load_build_output(ctrl, "error: E-MD-001: bad table\n  --> " + m + ":1:1\n")
+        step("Insert a table row through the controller's markdown edit path")
+        var buf: EditorBuffer = ctrl.session.active_buffer()
+        buf.move_cursor(2, 0)
+        ctrl.session.update_active_buffer(buf)
+        val action = ctrl._markdown_table_insert_row()
+        # @capture(text): status after the table edit and remaining build problems
+        expect(action.status_msg).to_equal("table row inserted")
+        step("The build problem is still in the store")
+        expect(count_source(ctrl.diagnostic_store.diagnostics_for(m), "build")).to_equal(1)
+        dir_remove_all(dir)
+
+    it "keeps build problems when the language server republishes the file":
+        # @req REQ-WP09-006
+        # ASCII path on purpose: an LSP publish for a non-ASCII path is dropped
+        # by the JSON scanner, a separate defect (lsp_publish_non_ascii_path_spec.spl).
+        step("Load two build problems for a, then apply an LSP publish for a through both publish paths")
+        val a = "/tmp/wp09_publish/a.spl"
+        val b = "/tmp/wp09_publish/b.spl"
+        var live = DiagnosticStore.new()
+        live.set_source_diagnostics(a, "build", diagnostics_parse_compiler_output(build_output(a, b)))
+        live.replace_from_publish(lsp_publish_json(a))
+        # @capture(text): per-source counts after replace_from_publish
+        step("replace_from_publish replaces the LSP set only")
+        expect(count_source(live.diagnostics_for(a), "build")).to_equal(2)
+        expect(count_source(live.diagnostics_for(a), "simple")).to_equal(1)
+        val republished = diagnostics_store_with_publish(live, lsp_publish_json(a))
+        step("diagnostics_store_with_publish replaces the LSP set only")
+        expect(count_source(republished.diagnostics_for(a), "build")).to_equal(2)
+        expect(count_source(republished.diagnostics_for(a), "simple")).to_equal(1)
+        step("A property-check result replaces its own source only")
+        var store = republished
+        store.set_source_diagnostics(a, "markdown-properties", [EditorDiagnostic(path: a, line: 0, col: 0, end_line: 0, end_col: 0, severity: "warning", message: "prop", source: "markdown-properties")])
+        store.set_source_diagnostics(a, "markdown-properties", [])
+        expect(count_source(store.diagnostics_for(a), "build")).to_equal(2)
+        expect(count_source(store.diagnostics_for(a), "simple")).to_equal(1)
+        expect(count_source(store.diagnostics_for(a), "markdown-properties")).to_equal(0)
+
+describe "next problem reaches every problem and is reachable from the keyboard":
+
+    it "advances past problems whose line lies beyond the end of the buffer":
+        # @req REQ-WP09-003
+        step("Load two problems below the last line of a (13 lines), cursor at the top")
+        val dir = fresh_dir("clamp")
+        val a = dir + "/a.spl"
+        file_write(a, file_a_text())
+        var ctrl = open_ctrl(a)
+        ctrl_load_build_output(ctrl, "error: E1: first\n  --> " + a + ":50:1\nerror: E2: second\n  --> " + a + ":60:1\n")
+        step("Three next-problem steps visit first, second, then wrap to first")
+        val s1 = ctrl_next_problem(ctrl)
+        val s2 = ctrl_next_problem(ctrl)
+        val s3 = ctrl_next_problem(ctrl)
+        # @capture(text): three status lines
+        expect(s1.status_msg).to_contain("1/2")
+        assert_false(s1.status_msg.contains("stale"))   # oracle: buffer == disk content the build saw
+        expect(s2.status_msg).to_contain("2/2")   # oracle: second problem, not the first again
+        expect(s2.status_msg).to_contain("second")
+        expect(s3.status_msg).to_contain("1/2")
+        dir_remove_all(dir)
+
+    it "jumps on F8 and on the next-problem command":
+        # @req REQ-WP09-003
+        step("Load problems with the cursor at the top of a")
+        val dir = fresh_dir("f8")
+        val a = dir + "/a.spl"
+        val b = dir + "/b_漢.spl"
+        file_write(a, file_a_text())
+        file_write(b, file_b_text())
+        var ctrl = open_ctrl(a)
+        ctrl_load_build_output(ctrl, build_output(a, b))
+        step("F8 in normal mode lands on the first problem")
+        ctrl.handle_key("F8", [])
+        val k1: EditorBuffer = ctrl.session.active_buffer()
+        expect(k1.cursor_row).to_equal(2)
+        expect(k1.cursor_col).to_equal(12)
+        step("The next-problem command lands on the second")
+        ctrl._execute_palette_command("next-problem", "")
+        val k2: EditorBuffer = ctrl.session.active_buffer()
+        # @capture(text): cursor after F8 then the command
+        expect(k2.cursor_row).to_equal(9)
+        expect(k2.cursor_col).to_equal(8)
+        expect(editor_parse_commandline("next-problem").name).to_equal("next-problem")
+        dir_remove_all(dir)
+
+    it "reports a jump as stale when the buffer content changed since the build even though it is clean":
+        # @req REQ-WP09-005
+        step("Load problems, then change a's buffer and mark it clean (as a reload from disk does)")
+        val dir = fresh_dir("clean")
+        val a = dir + "/a.spl"
+        val b = dir + "/b_漢.spl"
+        file_write(a, file_a_text())
+        file_write(b, file_b_text())
+        var ctrl = open_ctrl(a)
+        ctrl_load_build_output(ctrl, build_output(a, b))
+        var buf: EditorBuffer = ctrl.session.active_buffer()
+        buf.insert_at_cursor("# one\n")
+        buf.dirty = false
+        buf.move_cursor(0, 0)
+        ctrl.session.update_active_buffer(buf)
+        val action = ctrl_next_problem(ctrl)
+        # @capture(text): status of the jump into the changed-but-clean buffer
+        expect(action.status_msg).to_contain("stale")
+        dir_remove_all(dir)
+
+    it "matches a problem path spelled with .. segments to the open buffer":
+        # @req REQ-WP09-001
+        step("Load output naming a through a sub/.. path")
+        val dir = fresh_dir("norm")
+        val a = dir + "/a.spl"
+        file_write(a, file_a_text())
+        var ctrl = open_ctrl(a)
+        ctrl_load_build_output(ctrl, "error: E1: x\n  --> " + dir + "/sub/../a.spl:3:13\n")
+        # @capture(text): stored problem path
+        expect(ctrl.diagnostic_store.diagnostics[0].path).to_equal(a)
+        dir_remove_all(dir)
+
+describe "HIR lowering messages with a location inside the sentence":
+
+    it "parses the bare-field and undeclared-import shapes the HIR lowering prints":
+        # @req REQ-WP09-001
+        # oracle: src/compiler/20.hir/hir_lowering/_Expressions/expression_support.spl
+        # lines 523 (W-HIR-BAREFIELD-001), 624 (E-HIR-BAREFIELD-001), 633 (undeclared import)
+        step("Parse the three message shapes")
+        var out = "error: HIR lowering error in /p/x.spl: [E-HIR-BAREFIELD-001] bare field reference `xlen` at /p/x.spl:4:9; methods must spell fields as `self.xlen`\n"
+        out = out + "error: HIR lowering error in /p/x.spl: unresolved name: foo at /p/x.spl:7:3 (undeclared import from `std.m`)\n"
+        out = out + "warning: [W-HIR-BAREFIELD-001] bare field reference `n` at /p/x.spl:2:5 resolves to module-level `n`, not the field; write `self.n`\n"
+        val diags = diagnostics_parse_compiler_output(out)
+        # @capture(text): parsed rows
+        step("Each has the exact location, severity and the sentence without the location")
+        expect(diags.len()).to_equal(3)
+        expect(diags[0].path).to_equal("/p/x.spl")
+        expect(diags[0].line).to_equal(3)
+        expect(diags[0].col).to_equal(8)
+        expect(diags[0].severity).to_equal("error")
+        expect(diags[0].message).to_equal("[E-HIR-BAREFIELD-001] bare field reference `xlen`; methods must spell fields as `self.xlen`")
+        expect(diags[1].line).to_equal(6)
+        expect(diags[1].col).to_equal(2)
+        expect(diags[1].message).to_equal("unresolved name: foo (undeclared import from `std.m`)")
+        expect(diags[2].line).to_equal(1)
+        expect(diags[2].col).to_equal(4)
+        expect(diags[2].severity).to_equal("warning")
+        expect(diags[2].message).to_equal("[W-HIR-BAREFIELD-001] bare field reference `n` resolves to module-level `n`, not the field; write `self.n`")
 
 describe "test-run summary -> pass/fail counts":
 
