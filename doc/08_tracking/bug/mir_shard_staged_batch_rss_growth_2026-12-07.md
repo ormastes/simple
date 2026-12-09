@@ -4,7 +4,7 @@ Status: FIXED for the SMF half (#15288), the record-time `.tldr` emit
 (#15285, a different change: the native-build BuildCache binds no companion
 root) and one MIR lowering allocator ("Follow-up 2"). Open: the rest of the
 lowering growth and the full-CLI worker floor. Gate hardened 2026-12-08, see
-"Follow-up".
+"Follow-up". Raw-struct children missed by the batch reclaim: verification-pending, see "Follow-up 3".
 
 ## Symptom
 
@@ -417,6 +417,59 @@ value.
   (`ownership_assignment_is_short`, `ownership_assignment_requires_move`);
   `retract_symbol_rows_v1` (71 MiB); the claim-loop reload text (40 MiB);
   `_ssa_collect_raw_operand_local` (32 MiB).
+
+## Follow-up 3 (2026-12-10): rc graph walks raw-struct children
+
+Status: **verification-pending** (runtime fix + C repro landed; not re-measured
+on a MIR worker).
+
+Dead end "`SIMPLE_BATCH_MIR_RECLAIM=1` reclaims 14,672 bytes" had a runtime
+cause: `core_rc_collect` (`runtime_native.c`) only followed registered heap
+nodes, so a raw struct (`MirFunction` inside `MirModule.functions`) ended the
+walk and every container behind it leaked on `rt_rc_release`.
+
+Fix: with `SIMPLE_RC_RAW_GRAPH=1`, a **persistent** raw block reached as a
+child (never as a root) is walked through its pointer map like the transient
+promote walk, counted by `rt_heap_graph_bytes`, and freed with `rt_free` after
+the lifecycle lock is dropped. Scope-owned transient raw blocks are not
+claimed. The OWNER lane reads the registry through the new
+`spl_persistent_raw_stored_v1` (`runtime_memory.c`). Opt-in because
+`global_dataset.spl` also uses `rt_rc_release` and raw structs may be aliased
+across graphs; a reclaim run must set both `SIMPLE_BATCH_MIR_RECLAIM=1` and
+`SIMPLE_RC_RAW_GRAPH=1`.
+
+Repro: `src/runtime/test/rt_rc_selfcheck.c` section (g). Before: 2 FAIL
+(graph bytes 64 instead of 168; release freed 1 of 3 objects). After: PASS on
+the OWNER lane (llvm-mingw clang 23, Windows), also under
+`-fsanitize=address`. Non-owner lane: `clang -fsyntax-only` clean.
+
+Verification step still open: rebuild the runtime archive and re-run the
+test_runner_new 260-module lane with both knobs; compare growth to the
+167/165 MiB row above and byte-compare objects.
+
+### Known limits of the raw walk (review of #15882)
+
+These are why `SIMPLE_RC_RAW_GRAPH` stays opt-in:
+
+- **(a) An integer can look like a pointer.** A word with tag 0 or 1 that
+  equals a registered persistent-raw address is treated as an edge. Tag 0 is
+  also the integer tag, so an `i64` field whose value happens to equal such an
+  address is followed, and that block is **freed**. The promote walk only
+  promotes such a block, so it was never exposed this way. Blocks allocated
+  with `rt_alloc_ptrmap` mark their scalar words and are safe;
+  `RT_PTRMAP_ALL` blocks are not. Restricting the walk to declared pointer
+  fields needs pointer maps on every MIR struct allocation. Not done here.
+- **(b) Raw blocks have no refcount.** A raw block reachable from two rc
+  roots is freed by the first release. The second release is saved only
+  because the registry lookup misses. If the address is reused in between,
+  the second release frees a live block. Validating against this needs the
+  zero-cross-module-alias Stage-3 run already required by
+  `batch_memory_reclaim_v1.spl`.
+- **(c) A foreign thread cannot free owner blocks.** On the OWNER lane,
+  `rt_free` does nothing when `rt_transient_raw_owner_thread_allows()` fails.
+  Release now checks this before unregistering: such a block stays registered
+  and live, is not freed, and is counted in `core_rc_raw_release_skipped`.
+  It is not leaked silently.
 
 ## 2026-12-10: provider-session experiment (instrumentation, no behaviour change)
 

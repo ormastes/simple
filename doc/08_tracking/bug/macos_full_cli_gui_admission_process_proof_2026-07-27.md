@@ -139,3 +139,15 @@ Shard `doc/08_tracking/bug/db/macos_full_cli_gui_admission_process_proof_2026-07
   - `test/01_unit/scripts/macos_gui_run_strict_contract_spec.spl`: 3/4 PASS in interpreter (4th fails on unbound `rt_process_run` in prebuilt interpreter; running the underlying shell command `SIMPLE_GUI_STRICT_EVIDENCE=1 SIMPLE_NO_BOOTSTRAP_DELEGATE=1 SIMPLE_GUI_BINARY=/usr/bin/env bash scripts/gui/gui-run.shs` exits `1` fail-closed as required).
 - **Endpoint Security runtime status (`config/security/macos_gui_es_collector_policy.env`):**
   - Remains honestly blocked/unavailable on ad-hoc Mac without Apple signing entitlement (`status=unavailable`, `signing_identity=unassigned`, `team_identifier=unassigned`, `unavailable_reason=endpointsecurity-entitlement-and-signing-team-not-provisioned`).
+
+
+## 2026-12-09 Apple M4 Verification (`work/mac-fix-bugs-20261209`)
+
+- **Darwin GUI admission shell contracts (all `EXIT=0`):**
+  - `sh test/01_unit/scripts/macos_gui_execution_history_boundary_contract.shs` -> `macOS GUI execution history boundary: PASS`.
+  - `sh test/01_unit/scripts/macos_gui_full_cli_provenance_contract.shs` -> `macOS GUI full CLI provenance trust boundary: PASS`.
+  - `sh test/01_unit/scripts/macos_gpu_trusted_build_admission_contract.shs` -> `macOS GPU trusted admission common outputs: PASS`.
+  - `sh test/01_unit/scripts/macos_es_history_collector_contract.shs` -> `macOS EndpointSecurity collector source contract: PASS`.
+  - `sh test/01_unit/scripts/macos_gui_run_pid_lookup_contract_test.shs` -> `CONTRACT=PASS`.
+- **Interpreter check:** `test/01_unit/scripts/macos_gui_run_strict_contract_spec.spl` (`--mode=interpreter --no-session-daemon`) -> `3 passed, 1 failed` (`59434ms`; the 4th example invokes `rt_process_run`, which is unbound in the Dec 7 prebuilt interpreter).
+- **Recommendation:** Keep `open`; `config/security/macos_gui_es_collector_policy.env` still reports `status=unavailable` because Apple EndpointSecurity signing identity / entitlement is unprovisioned on this host.
