@@ -753,4 +753,88 @@ mod tests {
             assert_eq!(float_to_int_target(to), None, "{to:?}");
         }
     }
+
+    /// Restores the source gating `explicit_float_to_int_is_gated_by_semantic_type`
+    /// (e9065b77679) pinned: an ANY or text source never takes the float -> int
+    /// conversion, even when its carrier is a FloatValue; it keeps the runtime
+    /// decode. Only F32/F64 sources (or a non-erased FloatValue) convert.
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn explicit_float_to_int_is_gated_by_semantic_source_type() {
+        use crate::codegen::llvm::LlvmBackend;
+        use simple_common::target::Target;
+
+        let backend = LlvmBackend::new(Target::host()).unwrap();
+        backend.create_module("float_to_int_gate").unwrap();
+        {
+            let module_ref = backend.module.borrow();
+            let module = module_ref.as_ref().unwrap();
+            let builder_ref = backend.builder.borrow();
+            let builder = builder_ref.as_ref().unwrap();
+            let word = backend.context_ref().i64_type();
+            let double = backend.context_ref().f64_type();
+            for (name, from, param_is_double) in [
+                ("any_word", TypeId::ANY, false),
+                ("text_word", TypeId::STRING, false),
+                ("any_double", TypeId::ANY, true),
+                ("text_double", TypeId::STRING, true),
+            ] {
+                let param = if param_is_double { double.into() } else { word.into() };
+                let function = module.add_function(name, word.fn_type(&[param], false), None);
+                builder.position_at_end(backend.context_ref().append_basic_block(function, "entry"));
+                let converted = backend
+                    .compile_cast(function.get_first_param().unwrap(), &from, &TypeId::I64, builder, module)
+                    .unwrap();
+                let returned = backend.coerce_value_to_type(converted, Some(word.into()), builder).unwrap();
+                builder.build_return(Some(&returned)).unwrap();
+            }
+        }
+        let ir = backend.get_ir().unwrap();
+        assert!(!ir.contains("fptosi") && !ir.contains("fptoui"), "ANY/text sources must not float-convert:\n{ir}");
+        assert!(ir.contains("@rt_value_as_int"), "ANY/text sources keep the runtime decode:\n{ir}");
+        backend.verify().unwrap();
+    }
+
+    /// `w * s + 1.0` with `w: i64`: the int-left mixed product must be typed
+    /// as its float result, or its slot is i64 and the next op `sitofp`s the
+    /// stored IEEE bits. Pins `binop_result_type` through `compile_function`.
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn llvm_int_left_mixed_binop_result_feeds_the_next_float_op() {
+        use crate::codegen::llvm::LlvmBackend;
+        use crate::hir::BinOp;
+        use crate::mir::{MirFunction, MirInst, MirLocal, LocalKind, Terminator, VReg};
+        use simple_common::target::Target;
+
+        let backend = LlvmBackend::new(Target::host()).unwrap();
+        backend.create_module("int_left_mixed_chain").unwrap();
+        let mut func = MirFunction::new("area".to_string(), TypeId::I64, simple_parser::ast::Visibility::Public);
+        func.params.push(MirLocal { name: "w".to_string(), ty: TypeId::I64, kind: LocalKind::Parameter, is_ghost: false });
+        func.params.push(MirLocal { name: "s".to_string(), ty: TypeId::F64, kind: LocalKind::Parameter, is_ghost: false });
+        let block = &mut func.blocks[0].instructions;
+        block.push(MirInst::BinOp { dest: VReg(2), op: BinOp::Mul, left: VReg(0), right: VReg(1) });
+        block.push(MirInst::ConstFloat { dest: VReg(3), value: 1.0 });
+        block.push(MirInst::BinOp { dest: VReg(4), op: BinOp::Add, left: VReg(2), right: VReg(3) });
+        block.push(MirInst::ConstFloat { dest: VReg(5), value: 4.0 });
+        block.push(MirInst::BinOp { dest: VReg(6), op: BinOp::Mul, left: VReg(4), right: VReg(5) });
+        block.push(MirInst::Cast { dest: VReg(7), source: VReg(6), from_ty: TypeId::F64, to_ty: TypeId::I64 });
+        func.blocks[0].terminator = Terminator::Return(Some(VReg(7)));
+        backend.compile_function(&func).unwrap();
+        backend.verify().unwrap();
+        let module = backend.take_module().unwrap();
+        let engine = module.create_jit_execution_engine(inkwell::OptimizationLevel::None).unwrap();
+        let addr = engine.get_function_address("area").unwrap();
+        let param_is_double = module.get_function("area").unwrap().get_type().get_param_types()[1].is_float_type();
+        for (w, s) in [(3i64, 0.5f64), (-3, 0.5), (7, 0.25)] {
+            let want = ((w as f64 * s + 1.0) * 4.0) as i64;
+            let got = if param_is_double {
+                let f: unsafe extern "C" fn(i64, f64) -> i64 = unsafe { std::mem::transmute(addr) };
+                unsafe { f(w, s) }
+            } else {
+                let f: unsafe extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(addr) };
+                unsafe { f(w, s.to_bits() as i64) }
+            };
+            assert_eq!(got, want, "(({w} * {s}) + 1.0) * 4.0");
+        }
+    }
 }

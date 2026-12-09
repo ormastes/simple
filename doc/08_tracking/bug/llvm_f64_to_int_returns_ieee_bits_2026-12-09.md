@@ -98,9 +98,22 @@ unexercised: `LlvmEmitter` is only reached through
 `compile_emitter_simd_instruction` and the shared emitter tests, never by the
 native build path the matrix uses.
 
+**Mixed result type (second review fix).** The arm above made one mixed op
+right, but the vreg type map (`build_vreg_types` -> `binop_result_type`,
+`llvm/functions.rs`) still typed a binop as its LEFT operand, as HIR does.
+So `k * 0.5` with `k: i64` was an I64 vreg: its f64 result was bitcast into
+an i64 slot, and the next op saw an int operand and `sitofp`'d the bits.
+`fn area(w: i64, s: f64) -> f64: w * s + 1.0` returned
+4609434218613702656.0 (0.0 on base); `k * 0.5 < 2.0` went from true on base
+to false. `binop_result_type` now types `+ - * / % **` with an integer left
+and f32/f64 right operand as the float type, which is what the mixed arm
+produces. Float-left mixes were already float-typed. The MIR/HIR type of the
+binop is not changed: Cranelift and the interpreter already promote by
+operand value, and HIR typing is shared with every lane.
+
 ## Truth table (aarch64, LLVM native + C bundle)
 
-Fixture `test/fixtures/native/f64_to_int_matrix/main.spl`, 33 rows, 157
+Fixture `test/fixtures/native/f64_to_int_matrix/main.spl`, 42 rows, 184
 cells; `expected.txt` is the interpreter's stdout.
 
 | shape (row) | base LLVM wrong | after |
@@ -120,11 +133,20 @@ cells; `expected.txt` is the interpreter's stdout.
 | mixed `-3 * 2.5` (+ `as u8`) | 4/4 | 0 |
 | mixed compare `n < 5.5`, `n > 4.5`, `n >= 5.0`, `2.5 < n` | 1/4 | 0 |
 | mixed f32 `m32 * n` | 3/3 | 0 |
-| **total** | **123/157** | **0/157** |
+| chained mixed `area(3, 0.5)` = `w * s + 1.0` (+ `.to_int()`, `area(-3, 0.5) as i64`) | 3/3 | 0 |
+| `k * 0.5 < 2.0`, `> 1.0`, `<= 1.5` | 1/3 | 0 |
+| `k * 0.5 * 2.0` (+ `.to_int()`, `k * 0.5 * 3.0 as i64`) | 3/3 | 0 |
+| `k * 0.5 + 1.0`, `1.0 + k * 0.5`, `k * 0.5 + k * 0.5`, `k * 0.5 - 1` | 4/4 | 0 |
+| `(k + 0.5) * x` (+ `.to_int()`), `x * (k - 0.5)` | 3/3 | 0 |
+| `x + k / 2.0` (+ `.to_int()`), `(x + k * 0.5) as i64` | 2/3 | 0 |
+| loop accumulators `acc = acc + j * 0.5` (while, for-range, for-each) | 8/8 | 0 |
+| **total** | **147/184** | **0/184** |
 
 stdout md5 after: interpreter, Cranelift JIT, Cranelift native and LLVM
-native all `e24a6dbeced1fed7c062f01c99a73ae9`; base LLVM
-`3b6c966d6d8e85ad0655d0cceaacc680`.
+native all `3a5717a1ca1dfb8d0813f762036442b3`; base LLVM
+(33-row fixture). The 9 chain/loop rows were
+wrong in 26 of 27 cells at the first-review head `fe78b40b032` (e.g. `area(3,
+0.5)` = 4609434218613702656.0, `k * 0.5 < 2.0` = false) and in 24 of 27 on base.
 
 ## Tests
 
@@ -139,6 +161,13 @@ native all `e24a6dbeced1fed7c062f01c99a73ae9`; base LLVM
 - `casts.rs` `llvm_mixed_int_float_binop_promotes_before_conversion`: JIT-runs
   `n + 0.5`, `n * 2.5`, `n - 0.25`, `n / 2.0`, `2.5 - n` -> `f64.to_int` over
   4 inputs; asserts `sitofp i64`.
+- `casts.rs` `llvm_int_left_mixed_binop_result_feeds_the_next_float_op`:
+  JIT-runs `((w * s) + 1.0) * 4.0 as i64` with `w: i64`, `s: f64` over 3
+  inputs. Red with the `binop_result_type` change disabled (`(3 * 0.5 + 1.0) *
+  4.0` wrong), green with it.
+- `casts.rs` `explicit_float_to_int_is_gated_by_semantic_source_type`: an ANY
+  or text source, even with a FloatValue carrier, emits no `fpto[su]i` and
+  keeps `rt_value_as_int` (restores the gating `e9065b77679` pinned).
 - `compiler/tests/f64_to_int_matrix_engines.rs`: native Cranelift and (with
   `llvm`) native LLVM stdout must equal `expected.txt`.
 - `test/01_unit/bugs/llvm_f64_to_int_value_conversion_spec.spl` (reproducer,
@@ -178,3 +207,11 @@ native all `e24a6dbeced1fed7c062f01c99a73ae9`; base LLVM
 - A float captured by a lambda converts wrongly on Cranelift JIT and native
   (LLVM is right after this fix):
   `captured_f64_lambda_to_int_jit_bits_cranelift_value_2026-12-09.md`.
+- Integer `n ** 2` returns `n` on LLVM native (placeholder `BinOp::Pow`
+  int arm): `llvm_integer_pow_returns_base_2026-12-09.md`. Same before and
+  after.
+- Two review notes were not reproduced and are not filed: an f32 local in a
+  mixed op (`val h: f32 = 0.5; k * h`, `k + h`) prints `1.5 3.5` on all four
+  lanes after the fix (base LLVM `0.0 0.0`), and `(u64::MAX as f64 + 0.5) as
+  u64` gives 18446744073709551615 on all four lanes (aarch64). The f32
+  parameter/field garbage above is still open.

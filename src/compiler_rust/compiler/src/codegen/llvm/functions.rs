@@ -53,10 +53,35 @@ fn unit_bits_to_type_id(bits: u8, signed: bool) -> Option<crate::hir::TypeId> {
 }
 
 #[cfg(feature = "llvm")]
-fn binop_result_type(op: crate::hir::BinOp, lhs_ty: Option<crate::hir::TypeId>) -> Option<crate::hir::TypeId> {
+/// Result type of a MIR `BinOp` for the vreg type map. HIR types a binop as its
+/// LEFT operand, so `k * 0.5` (int left, float right) came out I64 although
+/// `compile_binop` promotes that mix to a float op: the f64 result was then
+/// stored as bits in an i64 slot, and the next binop reloaded it and `sitofp`'d
+/// the bits (`w * s + 1.0` = 4609434218613702656.0). An arithmetic op whose
+/// left operand is an integer and right operand a float has the float type, the
+/// type `compile_binop`'s mixed arm produces.
+/// doc/08_tracking/bug/llvm_f64_to_int_returns_ieee_bits_2026-12-09.md
+fn binop_result_type(
+    op: crate::hir::BinOp,
+    lhs_ty: Option<crate::hir::TypeId>,
+    rhs_ty: Option<crate::hir::TypeId>,
+) -> Option<crate::hir::TypeId> {
     use crate::hir::{BinOp, TypeId};
 
+    let is_int = |ty: Option<TypeId>| {
+        matches!(
+            ty,
+            Some(
+                TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
+            )
+        )
+    };
     match op {
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow
+            if is_int(lhs_ty) && matches!(rhs_ty, Some(TypeId::F32 | TypeId::F64)) =>
+        {
+            rhs_ty
+        }
         BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => Some(TypeId::BOOL),
         BinOp::Is | BinOp::In | BinOp::NotIn => Some(TypeId::BOOL),
         BinOp::And | BinOp::Or | BinOp::AndSuspend | BinOp::OrSuspend => Some(TypeId::BOOL),
@@ -157,8 +182,10 @@ fn build_vreg_types(
                         types_map.insert(*dest, ty);
                     }
                 }
-                MirInst::BinOp { dest, op, left, .. } => {
-                    if let Some(ty) = binop_result_type(*op, types_map.get(left).copied()) {
+                MirInst::BinOp { dest, op, left, right } => {
+                    if let Some(ty) =
+                        binop_result_type(*op, types_map.get(left).copied(), types_map.get(right).copied())
+                    {
                         types_map.insert(*dest, ty);
                     }
                 }

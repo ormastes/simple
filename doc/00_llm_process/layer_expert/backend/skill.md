@@ -886,3 +886,12 @@ f64 -> i64 ABI bitcast, and `compile_cast` had no float -> int arm at all.
   f32/f64) for `+ - * / % **` and orderings; `==`/`!=` stay on `rt_native_eq`
   (lanes disagree on `5 == 5.0`). Test:
   `llvm_mixed_int_float_binop_promotes_before_conversion`.
+- Trap: the LLVM vreg type map (`build_vreg_types` -> `binop_result_type`,
+  `llvm/functions.rs`) types a binop as its LEFT operand, like HIR. Any op the
+  emitter computes in a different type than the left operand must be typed
+  there too, or its result is stored in the wrong slot type and the next op
+  misreads it. Int-left mixed `+ - * / % **` now types as the float operand
+  (`w * s + 1.0` was 4609434218613702656.0). Test:
+  `llvm_int_left_mixed_binop_result_feeds_the_next_float_op`.
+- Open: integer `a ** b` on LLVM returns `a` (placeholder arm),
+  `doc/08_tracking/bug/llvm_integer_pow_returns_base_2026-12-09.md`.
