@@ -1,0 +1,490 @@
+# Video timeline edit model: tracks of clips in integer frames.
+#
+# A Timeline runs at an exact rational frame rate fps_num / fps_den
+# (29.97 = 30000/1001). Every position is an integer frame index, so no edit
+# ever drifts. A Clip shows source frames [source_in, source_out) of a source
+# that is source_duration frames long, starting at timeline frame `start`.
+#
+# Invariants (checked on every edit and on load; violations are named errors):
+#   - 0 <= source_in < source_out <= source_duration, start >= 0
+#   - clips on one track never overlap; clip ids are unique in the timeline
+#
+# Every edit (insert, ripple delete, trim in/out, split, move) is a
+# TimelineEdit: a list of primitive ops (add / remove / shift) that is applied
+# atomically and inverted exactly (reverse order, add <-> remove,
+# shift(f, d) <-> shift(f + d, -d)). Undo/redo uses the shared
+# std.common.command.history.CommandHistory; there is no second undo system.
+# Timecode display goes through std.common.media.timecode (SMPTE ST 12-1).
+
+use std.common.media.timecode.{timecode_from_frame, timecode_text}
+use std.common.command.history.{CommandHistory}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.parser.{parse_untrusted}
+
+val VIDEO_TIMELINE_FORMAT = "simple.video_timeline"
+val VIDEO_TIMELINE_VERSION = 1
+# 2^40 frames (~1160 years at 30 fps): keeps start + duration far from i64 overflow.
+val _MAX_FRAME = 1099511627776
+
+pub enum TimelineError:
+    InvalidRate(text)
+    InvalidClip(text)
+    Overlap(text)
+    UnknownTrack(text)
+    UnknownClip(text)
+    DuplicateClip(text)
+    StaleHistory(text)
+    NothingToUndo(text)
+    UnknownFormat(text)
+    UnsupportedVersion(i64)
+    Corrupt(text)
+    Io(text)
+
+impl TimelineError:
+    pub fn kind() -> text:
+        match self:
+            case TimelineError.InvalidRate(_): "InvalidRate"
+            case TimelineError.InvalidClip(_): "InvalidClip"
+            case TimelineError.Overlap(_): "Overlap"
+            case TimelineError.UnknownTrack(_): "UnknownTrack"
+            case TimelineError.UnknownClip(_): "UnknownClip"
+            case TimelineError.DuplicateClip(_): "DuplicateClip"
+            case TimelineError.StaleHistory(_): "StaleHistory"
+            case TimelineError.NothingToUndo(_): "NothingToUndo"
+            case TimelineError.UnknownFormat(_): "UnknownFormat"
+            case TimelineError.UnsupportedVersion(_): "UnsupportedVersion"
+            case TimelineError.Corrupt(_): "Corrupt"
+            case TimelineError.Io(_): "Io"
+
+    pub fn message() -> text:
+        match self:
+            case TimelineError.InvalidRate(m): "timeline: invalid rate: {m}"
+            case TimelineError.InvalidClip(m): "timeline: invalid clip: {m}"
+            case TimelineError.Overlap(m): "timeline: overlap: {m}"
+            case TimelineError.UnknownTrack(m): "timeline: unknown track: {m}"
+            case TimelineError.UnknownClip(m): "timeline: unknown clip: {m}"
+            case TimelineError.DuplicateClip(m): "timeline: duplicate clip id: {m}"
+            case TimelineError.StaleHistory(m): "timeline: stale history: {m}"
+            case TimelineError.NothingToUndo(m): "timeline: {m}"
+            case TimelineError.UnknownFormat(m): "timeline: unknown format: {m}"
+            case TimelineError.UnsupportedVersion(v): "timeline: unsupported version {v} (this build reads {VIDEO_TIMELINE_VERSION})"
+            case TimelineError.Corrupt(m): "timeline: corrupt: {m}"
+            case TimelineError.Io(m): "timeline: io: {m}"
+
+# reason: integer frame positions are the exact clip-placement contract
+@allow(primitive_api)
+pub struct Clip:
+    id: text
+    source: text
+    start: i64
+    source_in: i64
+    source_out: i64
+    source_duration: i64
+
+pub struct Track:
+    name: text
+    clips: [Clip]
+
+# reason: exact rational frame rate (fps_num / fps_den), integer frames everywhere
+@allow(primitive_api)
+pub struct Timeline:
+    fps_num: i64
+    fps_den: i64
+    tracks: [Track]
+
+# kind: "add" | "remove" (track, clip) or "shift" (track, from_frame, delta)
+# reason: primitive reversible op of a timeline edit
+@allow(primitive_api)
+pub struct TimelineOp:
+    kind: text
+    track: i64
+    clip: Clip
+    from_frame: i64
+    delta: i64
+
+pub struct TimelineEdit:
+    name: text
+    ops: [TimelineOp]
+
+# reason: integer frame accessors
+@allow(primitive_api)
+pub fn clip_duration(c: Clip) -> i64:
+    c.source_out - c.source_in
+
+# reason: integer frame accessors
+@allow(primitive_api)
+pub fn clip_end(c: Clip) -> i64:
+    c.start + c.source_out - c.source_in
+
+fn _no_clip() -> Clip:
+    Clip(id: "", source: "", start: 0, source_in: 0, source_out: 0, source_duration: 0)
+
+fn _same_clip(a: Clip, b: Clip) -> bool:
+    a.id == b.id and a.source == b.source and a.start == b.start and a.source_in == b.source_in and a.source_out == b.source_out and a.source_duration == b.source_duration
+
+fn _check_rate(fps_num: i64, fps_den: i64) -> Result<bool, TimelineError>:
+    if fps_num <= 0 or fps_den <= 0:
+        return Err(TimelineError.InvalidRate("fps num and den must be > 0"))
+    val probe = timecode_from_frame(0, fps_num, fps_den, false)
+    if probe.is_err():
+        return Err(TimelineError.InvalidRate(probe.unwrap_err().message()))
+    Ok(true)
+
+fn _check_clip(c: Clip) -> Result<bool, TimelineError>:
+    if c.id == "":
+        return Err(TimelineError.InvalidClip("empty clip id"))
+    if c.source_in < 0 or c.source_in >= c.source_out:
+        return Err(TimelineError.InvalidClip("clip '{c.id}' needs 0 <= in < out (in {c.source_in}, out {c.source_out})"))
+    if c.source_out > c.source_duration:
+        return Err(TimelineError.InvalidClip("clip '{c.id}' out {c.source_out} beyond source duration {c.source_duration}"))
+    if c.start < 0 or c.start > _MAX_FRAME or c.source_duration > _MAX_FRAME:
+        return Err(TimelineError.InvalidClip("clip '{c.id}' position out of range"))
+    Ok(true)
+
+fn _sorted(clips: [Clip]) -> [Clip]:
+    var out: [Clip] = []
+    for c in clips:
+        var placed: [Clip] = []
+        var done = false
+        for o in out:
+            if not done and c.start < o.start:
+                placed.push(c)
+                done = true
+            placed.push(o)
+        if not done:
+            placed.push(c)
+        out = placed
+    out
+
+fn _check_track_overlap(t: Track) -> Result<bool, TimelineError>:
+    var i = 1
+    while i < t.clips.len():
+        val a = t.clips[i - 1]
+        val b = t.clips[i]
+        if clip_end(a) > b.start:
+            return Err(TimelineError.Overlap("'{a.id}' [{a.start}, {clip_end(a)}) and '{b.id}' [{b.start}, {clip_end(b)}) on track '{t.name}'"))
+        i = i + 1
+    Ok(true)
+
+fn _with_track(tl: Timeline, index: i64, t: Track) -> Timeline:
+    var tracks: [Track] = []
+    var i = 0
+    while i < tl.tracks.len():
+        if i == index:
+            tracks.push(t)
+        else:
+            tracks.push(tl.tracks[i])
+        i = i + 1
+    Timeline(fps_num: tl.fps_num, fps_den: tl.fps_den, tracks: tracks)
+
+fn _track_at(tl: Timeline, index: i64) -> Result<Track, TimelineError>:
+    if index < 0 or index >= tl.tracks.len():
+        return Err(TimelineError.UnknownTrack("track index {index} (timeline has {tl.tracks.len()})"))
+    Ok(tl.tracks[index])
+
+fn _id_used(tl: Timeline, id: text) -> bool:
+    for t in tl.tracks:
+        for c in t.clips:
+            if c.id == id:
+                return true
+    false
+
+fn _apply_op(tl: Timeline, op: TimelineOp) -> Result<Timeline, TimelineError>:
+    val t = _track_at(tl, op.track)?
+    if op.kind == "add":
+        _check_clip(op.clip)?
+        if _id_used(tl, op.clip.id):
+            return Err(TimelineError.DuplicateClip(op.clip.id))
+        var clips: [Clip] = []
+        for c in t.clips:
+            clips.push(c)
+        clips.push(op.clip)
+        val next = Track(name: t.name, clips: _sorted(clips))
+        _check_track_overlap(next)?
+        return Ok(_with_track(tl, op.track, next))
+    if op.kind == "remove":
+        var clips: [Clip] = []
+        var found = false
+        for c in t.clips:
+            if c.id == op.clip.id:
+                if not _same_clip(c, op.clip):
+                    return Err(TimelineError.StaleHistory("clip '{c.id}' differs from the recorded state"))
+                found = true
+            else:
+                clips.push(c)
+        if not found:
+            return Err(TimelineError.UnknownClip("'{op.clip.id}' on track '{t.name}'"))
+        return Ok(_with_track(tl, op.track, Track(name: t.name, clips: clips)))
+    if op.kind == "shift":
+        var clips: [Clip] = []
+        for c in t.clips:
+            if c.start >= op.from_frame:
+                val moved = Clip(id: c.id, source: c.source, start: c.start + op.delta, source_in: c.source_in, source_out: c.source_out, source_duration: c.source_duration)
+                if moved.start < 0 or moved.start > _MAX_FRAME:
+                    return Err(TimelineError.InvalidClip("shift moves '{c.id}' to frame {moved.start}"))
+                clips.push(moved)
+            else:
+                # A shift is only exact-reversible if no unshifted clip starts
+                # inside the vacated/covered window [from + delta, from).
+                if op.delta < 0 and c.start >= op.from_frame + op.delta:
+                    return Err(TimelineError.Overlap("shift by {op.delta} at {op.from_frame} lands on '{c.id}'"))
+                clips.push(c)
+        val next = Track(name: t.name, clips: _sorted(clips))
+        _check_track_overlap(next)?
+        return Ok(_with_track(tl, op.track, next))
+    Err(TimelineError.Corrupt("unknown op kind '{op.kind}'"))
+
+# ---------------------------------------------------------------------------
+# Public model API
+# ---------------------------------------------------------------------------
+
+pub fn timeline_new(fps_num: i64, fps_den: i64, track_names: [text]) -> Result<Timeline, TimelineError>:
+    """Empty timeline at fps_num / fps_den with one empty track per name."""
+    _check_rate(fps_num, fps_den)?
+    var tracks: [Track] = []
+    for n in track_names:
+        tracks.push(Track(name: n, clips: []))
+    Ok(Timeline(fps_num: fps_num, fps_den: fps_den, tracks: tracks))
+
+pub fn timeline_apply(tl: Timeline, edit: TimelineEdit) -> Result<Timeline, TimelineError>:
+    """Apply every op of an edit; any failure leaves the input timeline as the result (Err)."""
+    var cur = tl
+    for op in edit.ops:
+        cur = _apply_op(cur, op)?
+    Ok(cur)
+
+pub fn edit_invert(edit: TimelineEdit) -> TimelineEdit:
+    """Exact inverse: reversed ops, add <-> remove, shift(f, d) <-> shift(f + d, -d)."""
+    var ops: [TimelineOp] = []
+    var i = edit.ops.len() - 1
+    while i >= 0:
+        val op = edit.ops[i]
+        if op.kind == "add":
+            ops.push(TimelineOp(kind: "remove", track: op.track, clip: op.clip, from_frame: 0, delta: 0))
+        elif op.kind == "remove":
+            ops.push(TimelineOp(kind: "add", track: op.track, clip: op.clip, from_frame: 0, delta: 0))
+        else:
+            ops.push(TimelineOp(kind: op.kind, track: op.track, clip: op.clip, from_frame: op.from_frame + op.delta, delta: 0 - op.delta))
+        i = i - 1
+    TimelineEdit(name: "undo " + edit.name, ops: ops)
+
+fn _add(track: i64, c: Clip) -> TimelineOp:
+    TimelineOp(kind: "add", track: track, clip: c, from_frame: 0, delta: 0)
+
+fn _remove(track: i64, c: Clip) -> TimelineOp:
+    TimelineOp(kind: "remove", track: track, clip: c, from_frame: 0, delta: 0)
+
+fn _find(tl: Timeline, id: text) -> Result<(i64, Clip), TimelineError>:
+    var ti = 0
+    while ti < tl.tracks.len():
+        for c in tl.tracks[ti].clips:
+            if c.id == id:
+                return Ok((ti, c))
+        ti = ti + 1
+    Err(TimelineError.UnknownClip("'{id}'"))
+
+pub fn edit_insert(track: i64, clip: Clip) -> TimelineEdit:
+    """Place a clip; refused on apply if it overlaps or is invalid."""
+    TimelineEdit(name: "insert {clip.id}", ops: [_add(track, clip)])
+
+pub fn edit_ripple_delete(tl: Timeline, id: text) -> Result<TimelineEdit, TimelineError>:
+    """Remove a clip and pull every later clip on its track left by its duration."""
+    val found = _find(tl, id)?
+    val c = found.1
+    Ok(TimelineEdit(name: "ripple delete {id}", ops: [_remove(found.0, c), TimelineOp(kind: "shift", track: found.0, clip: _no_clip(), from_frame: clip_end(c), delta: 0 - clip_duration(c))]))
+
+pub fn edit_trim_in(tl: Timeline, id: text, new_source_in: i64) -> Result<TimelineEdit, TimelineError>:
+    """Move the in point; the clip's timeline end frame stays fixed."""
+    val found = _find(tl, id)?
+    val c = found.1
+    val next = Clip(id: c.id, source: c.source, start: c.start + new_source_in - c.source_in, source_in: new_source_in, source_out: c.source_out, source_duration: c.source_duration)
+    Ok(TimelineEdit(name: "trim in {id}", ops: [_remove(found.0, c), _add(found.0, next)]))
+
+pub fn edit_trim_out(tl: Timeline, id: text, new_source_out: i64) -> Result<TimelineEdit, TimelineError>:
+    """Move the out point; the clip's start frame stays fixed."""
+    val found = _find(tl, id)?
+    val c = found.1
+    val next = Clip(id: c.id, source: c.source, start: c.start, source_in: c.source_in, source_out: new_source_out, source_duration: c.source_duration)
+    Ok(TimelineEdit(name: "trim out {id}", ops: [_remove(found.0, c), _add(found.0, next)]))
+
+pub fn edit_split(tl: Timeline, id: text, playhead: i64, new_id: text) -> Result<TimelineEdit, TimelineError>:
+    """Cut a clip at timeline frame `playhead` (strictly inside it) into id + new_id."""
+    val found = _find(tl, id)?
+    val c = found.1
+    if playhead <= c.start or playhead >= clip_end(c):
+        return Err(TimelineError.InvalidClip("playhead {playhead} not strictly inside '{id}' [{c.start}, {clip_end(c)})"))
+    val cut = c.source_in + playhead - c.start
+    val left = Clip(id: c.id, source: c.source, start: c.start, source_in: c.source_in, source_out: cut, source_duration: c.source_duration)
+    val right = Clip(id: new_id, source: c.source, start: playhead, source_in: cut, source_out: c.source_out, source_duration: c.source_duration)
+    Ok(TimelineEdit(name: "split {id} at {playhead}", ops: [_remove(found.0, c), _add(found.0, left), _add(found.0, right)]))
+
+pub fn edit_move(tl: Timeline, id: text, to_track: i64, to_start: i64) -> Result<TimelineEdit, TimelineError>:
+    """Move a clip to another start frame and/or track (no ripple)."""
+    val found = _find(tl, id)?
+    val c = found.1
+    val next = Clip(id: c.id, source: c.source, start: to_start, source_in: c.source_in, source_out: c.source_out, source_duration: c.source_duration)
+    Ok(TimelineEdit(name: "move {id}", ops: [_remove(found.0, c), _add(to_track, next)]))
+
+pub fn timeline_frame_timecode(tl: Timeline, frame: i64, drop_frame: bool) -> Result<text, TimelineError>:
+    """SMPTE display of a timeline frame via the timecode owner."""
+    val tc = timecode_from_frame(frame, tl.fps_num, tl.fps_den, drop_frame)
+    if tc.is_err():
+        return Err(TimelineError.InvalidRate(tc.unwrap_err().message()))
+    Ok(timecode_text(tc.unwrap()))
+
+# ---------------------------------------------------------------------------
+# Session: timeline + the shared CommandHistory
+# ---------------------------------------------------------------------------
+
+pub class TimelineSession:
+    timeline: Timeline
+    history: CommandHistory
+    labels: [text]
+    edits: [TimelineEdit]
+
+impl TimelineSession:
+    static fn new(tl: Timeline) -> TimelineSession:
+        TimelineSession(timeline: tl, history: CommandHistory.with_defaults(), labels: [], edits: [])
+
+    static fn with_history(tl: Timeline, history: CommandHistory) -> TimelineSession:
+        TimelineSession(timeline: tl, history: history, labels: [], edits: [])
+
+    fn _edit_for(label: text) -> Result<TimelineEdit, TimelineError>:
+        var i = 0
+        while i < self.labels.len():
+            if self.labels[i] == label:
+                return Ok(self.edits[i])
+            i = i + 1
+        Err(TimelineError.StaleHistory("label '{label}' is not a timeline edit of this session"))
+
+    me perform(edit: TimelineEdit) -> Result<Nil, TimelineError>:
+        val next = timeline_apply(me.timeline, edit)?
+        val label = "timeline.edit#{me.labels.len()} {edit.name}"
+        me.labels.push(label)
+        me.edits.push(edit)
+        me.timeline = next
+        me.history.push_command(label)
+        Ok(nil)
+
+    me undo() -> Result<Nil, TimelineError>:
+        val label = me.history.undo()
+        if label == "":
+            return Err(TimelineError.NothingToUndo("nothing to undo"))
+        val edit = me._edit_for(label)
+        if edit.is_err():
+            me.history.redo()
+            return Err(edit.unwrap_err())
+        val applied = timeline_apply(me.timeline, edit_invert(edit.unwrap()))
+        if applied.is_err():
+            me.history.redo()
+            return Err(applied.unwrap_err())
+        me.timeline = applied.unwrap()
+        Ok(nil)
+
+    me redo() -> Result<Nil, TimelineError>:
+        val label = me.history.redo()
+        if label == "":
+            return Err(TimelineError.NothingToUndo("nothing to redo"))
+        val edit = me._edit_for(label)
+        if edit.is_err():
+            me.history.undo()
+            return Err(edit.unwrap_err())
+        val applied = timeline_apply(me.timeline, edit.unwrap())
+        if applied.is_err():
+            me.history.undo()
+            return Err(applied.unwrap_err())
+        me.timeline = applied.unwrap()
+        Ok(nil)
+
+# ---------------------------------------------------------------------------
+# Canonical SDN round trip (fail closed)
+# ---------------------------------------------------------------------------
+
+pub fn timeline_encode(tl: Timeline) -> Result<text, TimelineError>:
+    """Canonical SDN text of a valid timeline; an invalid timeline is refused."""
+    val valid = _rebuild(tl.fps_num, tl.fps_den, tl.tracks)?
+    var tracks: [SdnValue] = []
+    for t in valid.tracks:
+        var clips: [SdnValue] = []
+        for c in t.clips:
+            clips.push(SdnValue.Array([SdnValue.String(c.id), SdnValue.String(c.source), SdnValue.Int(c.start), SdnValue.Int(c.source_in), SdnValue.Int(c.source_out), SdnValue.Int(c.source_duration)]))
+        val td: Dict<text, SdnValue> = {"name": SdnValue.String(t.name), "clips": SdnValue.Array(clips)}
+        tracks.push(SdnValue.Dict(td))
+    val top: Dict<text, SdnValue> = {"format": SdnValue.String(VIDEO_TIMELINE_FORMAT), "version": SdnValue.Int(VIDEO_TIMELINE_VERSION), "fps_num": SdnValue.Int(valid.fps_num), "fps_den": SdnValue.Int(valid.fps_den), "tracks": SdnValue.Array(tracks)}
+    Ok(sdn_encode_canonical(SdnValue.Dict(top)) + "\n")
+
+# Re-insert every clip through the add op so load and encode enforce exactly
+# the same invariants as editing.
+fn _rebuild(fps_num: i64, fps_den: i64, tracks: [Track]) -> Result<Timeline, TimelineError>:
+    var names: [text] = []
+    for t in tracks:
+        names.push(t.name)
+    var tl = timeline_new(fps_num, fps_den, names)?
+    var ti = 0
+    while ti < tracks.len():
+        for c in tracks[ti].clips:
+            tl = _apply_op(tl, _add(ti, c))?
+        ti = ti + 1
+    Ok(tl)
+
+fn _field(d: Dict<text, SdnValue>, key: text) -> Result<SdnValue, TimelineError>:
+    if not d.contains_key(key):
+        return Err(TimelineError.Corrupt("missing field '{key}'"))
+    Ok(d[key])
+
+fn _int(v: SdnValue, what: text) -> Result<i64, TimelineError>:
+    match v:
+        case SdnValue.Int(x): Ok(x)
+        case _: Err(TimelineError.Corrupt("{what} is not an integer"))
+
+fn _str(v: SdnValue, what: text) -> Result<text, TimelineError>:
+    match v:
+        case SdnValue.String(s): Ok(s)
+        case _: Err(TimelineError.Corrupt("{what} is not text"))
+
+fn _list(v: SdnValue, what: text) -> Result<[SdnValue], TimelineError>:
+    match v:
+        case SdnValue.Array(items): Ok(items)
+        case _: Err(TimelineError.Corrupt("{what} is not a list"))
+
+fn _track(v: SdnValue) -> Result<Track, TimelineError>:
+    val d = match v:
+        case SdnValue.Dict(items): items
+        case _: return Err(TimelineError.Corrupt("track is not a mapping"))
+    if d.keys().len() != 2:
+        return Err(TimelineError.Corrupt("track has unexpected fields"))
+    var clips: [Clip] = []
+    for cv in _list(_field(d, "clips")?, "clips")?:
+        val p = _list(cv, "clip")?
+        if p.len() != 6:
+            return Err(TimelineError.Corrupt("clip must be [id, source, start, source_in, source_out, source_duration]"))
+        clips.push(Clip(id: _str(p[0], "clip id")?, source: _str(p[1], "clip source")?, start: _int(p[2], "clip start")?, source_in: _int(p[3], "clip source_in")?, source_out: _int(p[4], "clip source_out")?, source_duration: _int(p[5], "clip source_duration")?))
+    Ok(Track(name: _str(_field(d, "name")?, "track name")?, clips: clips))
+
+pub fn timeline_decode(content: text) -> Result<Timeline, TimelineError>:
+    """Decode canonical timeline text; every failure is a named Err, never a partial timeline."""
+    val root = match parse_untrusted(content):
+        case Ok(v): v
+        case Err(e): return Err(TimelineError.Corrupt("sdn: {e}"))
+    val d = match root:
+        case SdnValue.Dict(items): items
+        case _: return Err(TimelineError.UnknownFormat("top level is not a mapping"))
+    if not d.contains_key("format"):
+        return Err(TimelineError.UnknownFormat("no format field"))
+    val format = match d["format"]:
+        case SdnValue.String(s): s
+        case _: return Err(TimelineError.UnknownFormat("format is not text"))
+    if format != VIDEO_TIMELINE_FORMAT:
+        return Err(TimelineError.UnknownFormat(format))
+    val version = _int(_field(d, "version")?, "version")?
+    if version != VIDEO_TIMELINE_VERSION:
+        return Err(TimelineError.UnsupportedVersion(version))
+    if sdn_encode_canonical(root) + "\n" != content:
+        return Err(TimelineError.Corrupt("not canonical timeline text (truncated or edited)"))
+    if d.keys().len() != 5:
+        return Err(TimelineError.Corrupt("timeline has unexpected fields"))
+    var tracks: [Track] = []
+    for tv in _list(_field(d, "tracks")?, "tracks")?:
+        tracks.push(_track(tv)?)
+    _rebuild(_int(_field(d, "fps_num")?, "fps_num")?, _int(_field(d, "fps_den")?, "fps_den")?, tracks)
