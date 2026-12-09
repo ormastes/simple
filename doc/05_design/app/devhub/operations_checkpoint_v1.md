@@ -28,3 +28,76 @@ The SCV owner decodes its original signed checkpoint envelope and checks the rep
 The first three qualification attempts did not execute the fixture. On the first source revision, the sparse compiler inventory required four tracked alias targets. After those were materialized, the build reached MIR and failed on SSpec matcher calls imported by the previous test helper. The revised fixture shares a standalone SCV checkpoint constructor with the existing unit fixture. Its two-worker build was terminated by the disk reserve monitor at 106 seconds, with 13,033,549,824 disk bytes available. The later available disk reading was 10,463,522,816 bytes, below the required 12 GiB reserve. At that observation neither the exact prepared bytes nor the private owner sentinel had a runtime result. [Source identities, diagnostics and resource measurements](../../../03_plan/release/1.0.0/completion_a11_scv_checkpoint_preparation_2026-12-09.sdn)
 
 **Subsequent native observation.** The exact reviewed source `380db283092a9c9f31d91ba3728b7a9c21f2c6b4` was built in an isolated tmpfs worktree using the admitted Stage2 compiler, two workers and explicit `core-c-bootstrap`. Cycle four reached linking but exited 1 because the sparse checkout omitted `tools/counterpart/sdk/c/simple_counterpart_abi.h`. Cycle five materialized the exact tracked header blob `7c65a95fa19c854efedd48ac0bab902fb0656ce4`, preserved the scratch cache, built and executed the private fixture with exits 0/0. Probe SHA-256 `52608e8f6597b93816d0cec82d2453b6371897283627b94992eef6902038c60b`. The positive signed SCV envelope bytes and both revisions were checked in memory, refusal controls executed, and the independent private `ACTIVE` sentinel retained its exact prior bytes. The positive outer archive was overwritten by the later controls: the retained `bundle.tar` is the final rejected wrong-path archive (`payload/scv/other.checkpoint`), preserving the same member payload bytes under that changed path. The [tmpfs receipt](../../../03_plan/release/1.0.0/completion_a11_scv_checkpoint_preparation_tmpfs_2026-12-09.sdn) records build/run and artifact hashes, resource minima and the prior link failure. This qualifies only local read-only preparation, not a restore write, owner activation, service resume or installed operator.
+
+### SCV installation dependency and acceptance
+
+On release source `c0fec8f16438b8bc2b6875a2e902744553349454`, SCV's
+`db_checkpoint_prepare_install` and `db_checkpoint_resume_install` depend on
+the SJ lease for the final expected-head comparison and journal publication.
+The acquisition path in `src/lib/scv/sj_capsule.spl` treats
+`dir_create(lease_path, false)` as exclusive and then writes the holder.
+`src/runtime/simple_core/core_fs.spl` returns success for an existing directory
+after a failed `mkdir`. The retained native competing-acquire control at source
+`11df0e4bd291b6535a754b3603ddad28b28d531f` exited 106 and observed the holder
+replaced on the same lease directory. A caller can therefore pass an owner or
+head check while a competing caller replaces its holder. The release helper
+also recursively removes the directory and acknowledges unchecked removal.
+
+The proposed owner repair `ff1cb748450` stages a complete marker then uses
+no-replace publication on a directory. That change has not landed on this
+release source. Its Linux run stopped before the concurrent cases, and the
+FreeBSD native and macOS bootstrap publication paths have unresolved directory
+semantics. These are dependencies of a write-capable restore adapter. The
+existing archive preparation remains the available read-only operation.
+See the [A10 release evidence](../../../03_plan/release/1.0.0/simple_completion_evidence_delta_2026-12-09.md).
+
+For independent SJ owner repair, the POSIX runtime already offers
+`std.nogc_sync_mut.io.dir_entry_ops.directory_create_mode(path, 0o700)`.
+It returns the underlying single `mkdir` result. Only zero grants creation.
+The existing C oracle in `src/runtime/test/rt_core_exports_behaviour_selfcheck.c`
+checks zero followed by negative `EEXIST` for the same leaf. Use of this
+primitive in SJ still requires native qualification on each enabled provider.
+The Windows providers currently differ. `src/runtime/runtime_core_exports.c`
+uses `_wmkdir`, and the Rust runtime uses `std::fs::create_dir`. The
+`_WIN32` branch at `src/runtime/runtime.c:2533` always returns
+`-EINVAL` from `rt_mkdir`, including for a fresh directory. Replacing the
+existing SJ acquisition globally with this wrapper would disable acquisition
+for that provider. The portable SJ change depends on provider parity and
+target-specific qualification.
+The similarly named `dir_create_private_exclusive_v1` explicitly adopts an
+existing empty directory. The generation-bearing file lock has process-local
+ownership, whereas the SJ marker persists across process calls.
+
+Acceptance for that owner repair covers competing processes on a single
+private SJ root, exact holder identity, and acquisition with an empty
+pre-existing lease directory. Every existing leaf must refuse acquisition.
+The creator must persist and confirm its complete marker before acknowledging
+ownership. A failed marker write or crash must leave the lease closed to other
+claimants until its state can be recovered safely. Release must check the
+owner, unlink its marker and remove only the empty directory, preserve
+unexpected contents, and acknowledge its own successful removal through an
+immediate successor acquisition. This is an owner proposal with an existing
+C-level oracle. SJ does not yet have a passing native contention result for it.
+
+After the owner dependency is qualified, the local operator integration must
+verify a current, independently issued restoration grant for the resolved
+project and destination. The archive digest, checkpoint and state revisions,
+SCV signer policy, destination root, immutable page source and expected active
+head all come from trusted operator inputs. A verified archive or a generic
+project edit permit cannot authorize publication. The adapter must compose the
+existing SCV owners in a private Git fixture:
+
+1. Supply real immutable metadata pages matching the authenticated envelope.
+   Refuse missing or modified pages, wrong scope or signer, and a stale
+   expected active head. Compare the prior active descriptor and journal head
+   after refusal. SCV may stage immutable content-addressed bytes while
+   verifying pages.
+2. Prepare at the exact expected head. Require a durable `Prepared` journal,
+   the prior active head, the expected checkpoint anchor and a pending barrier
+   that refuses an ordinary competing write.
+3. Reopen the owner. Require current operator authorization and the exact
+   retained journal head for resume. Check that a mismatched journal head
+   preserves the pending journal, then resume through the existing owner.
+4. Read the installed checkpoint from SCV. Compare the active generation
+   head, checkpoint anchor and signed checkpoint bytes with the independent
+   fixture expectations, and confirm the pending barrier clears.
