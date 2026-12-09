@@ -246,6 +246,7 @@ static bool owned_win_start(const char* cmd, const char* const* argv,
     startup.StartupInfo.hStdError = slot->err.write_end;
     startup.lpAttributeList = attributes;
     slot->started = GetTickCount64();
+    rt_win_suppress_crash_modal();
     if (!CreateProcessW(application, wide_command, NULL, NULL, TRUE,
         EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
         NULL, NULL, &startup.StartupInfo, &child)) {
