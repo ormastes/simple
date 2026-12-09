@@ -384,7 +384,9 @@ pub(crate) fn build_vreg_types(
                             | "rt_is_none"
                             | "rt_is_none_variant"
                             | "rt_struct_check_type" => Some(TypeId::BOOL),
-                            "rt_string_eq" | "rt_native_eq" | "rt_native_neq" | "rt_native_cmp" => Some(TypeId::I64),
+                            "rt_string_eq" | "rt_native_eq" | "rt_native_neq" | "rt_native_cmp" | "rt_struct_type_id" => {
+                                Some(TypeId::I64)
+                            }
                             // Array/collection length returns a native i64. Recording
                             // it here types the `len()` result VReg so a CHAINED
                             // `arr.len().to_i64()` (or `.to_u32()` etc.) sees an i64
@@ -2095,6 +2097,26 @@ mod tests {
             build_vreg_types(&func, &HashMap::new()).get(&present).copied(),
             Some(TypeId::BOOL)
         );
+    }
+
+    /// The erased-receiver owner chain compares this id inline; an untyped
+    /// dest sent every compare through an `rt_native_eq` call.
+    #[test]
+    fn build_vreg_types_stamps_rt_struct_type_id_call_i64() {
+        let mut func = MirFunction::new("test".to_string(), TypeId::I64, Visibility::Private);
+        let value = func.new_vreg();
+        let id = func.new_vreg();
+
+        let entry = func.block_mut(BlockId(0)).unwrap();
+        entry.instructions.push(MirInst::ConstInt { dest: value, value: 3 });
+        entry.instructions.push(MirInst::Call {
+            dest: Some(id),
+            target: CallTarget::from_name("rt_struct_type_id"),
+            args: vec![value],
+        });
+        entry.terminator = Terminator::Return(Some(id));
+
+        assert_eq!(build_vreg_types(&func, &HashMap::new()).get(&id).copied(), Some(TypeId::I64));
     }
 
     #[test]

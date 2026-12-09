@@ -105,9 +105,12 @@ impl<'a> MirLowerer<'a> {
             .collect()
     }
 
-    /// For a method call on a receiver of unknown type: for each `owners`
-    /// entry, test the receiver's runtime struct type and, on a hit, call that
-    /// owner's method directly. The result is converted to `result_ty` (the
+    /// For a method call on a receiver of unknown type: read the receiver's
+    /// runtime struct type id ONCE (`rt_struct_type_id`, 0 for anything that
+    /// is not a typed struct), and when it is non-zero compare it inline with
+    /// each `owners` entry; on a hit call that owner's method directly. A
+    /// collection receiver therefore pays one runtime call whatever the
+    /// number of owners. The result is converted to `result_ty` (the
     /// representation of the fallback call) and kept in a temp local. Leaves
     /// the builder in the miss block, where the caller lowers its fallback and
     /// hands the result to [`Self::finish_erased_receiver_owner_chain`].
@@ -134,21 +137,50 @@ impl<'a> MirLowerer<'a> {
             index
         })?;
         let merge_block = self.with_func(|func, _| func.new_block())?;
-        for (func_name, type_id) in owners {
+        let (actual_id, fallback_block, compare_block) = self.with_func(|func, current_block| {
+            let actual_id = func.new_vreg();
+            let zero = func.new_vreg();
+            let untyped = func.new_vreg();
+            let fallback_block = func.new_block();
+            let compare_block = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(actual_id),
+                target: crate::mir::effects::CallTarget::from_name("rt_struct_type_id"),
+                args: vec![receiver_reg],
+            });
+            block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+            block.instructions.push(MirInst::BinOp {
+                dest: untyped,
+                op: BinOp::Eq,
+                left: actual_id,
+                right: zero,
+            });
+            block.terminator = Terminator::Branch {
+                cond: untyped,
+                then_block: fallback_block,
+                else_block: compare_block,
+            };
+            (actual_id, fallback_block, compare_block)
+        })?;
+        self.set_current_block(compare_block)?;
+        let last = owners.len() - 1;
+        for (position, (func_name, type_id)) in owners.iter().enumerate() {
             let (hit_block, miss_block) = self.with_func(|func, current_block| {
                 let id_reg = func.new_vreg();
                 let is_owner = func.new_vreg();
                 let hit_block = func.new_block();
-                let miss_block = func.new_block();
+                let miss_block = if position == last { fallback_block } else { func.new_block() };
                 let block = func.block_mut(current_block).unwrap();
                 block.instructions.push(MirInst::ConstInt {
                     dest: id_reg,
                     value: *type_id,
                 });
-                block.instructions.push(MirInst::Call {
-                    dest: Some(is_owner),
-                    target: crate::mir::effects::CallTarget::from_name("rt_struct_check_type"),
-                    args: vec![receiver_reg, id_reg],
+                block.instructions.push(MirInst::BinOp {
+                    dest: is_owner,
+                    op: BinOp::Eq,
+                    left: actual_id,
+                    right: id_reg,
                 });
                 block.terminator = Terminator::Branch {
                     cond: is_owner,

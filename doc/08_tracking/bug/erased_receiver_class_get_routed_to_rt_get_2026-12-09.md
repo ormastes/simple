@@ -67,18 +67,25 @@ whenever the module references a type test.
   a class's own `contains` through an untyped receiver answers false on the
   JIT, true on the interpreter). Extending the chain needs each builtin's
   result representation fixed in MIR first.
-- **Miss-path cost is linear in the owners (open).** Each owner is one
-  `rt_struct_check_type` call (read lock + hash probe) on every erased call
-  that misses, e.g. every `.get` on an untyped array. Owners are every class
-  of the unit declaring the method, including ones only reachable through an
-  imported module's closure (12 `*Table.get` owners for one
-  `use std.db.dbfs_engine.schema.{InodeKey}`). Fable review of 92b000ef279,
-  10M untyped array `.get`, native Cranelift: 8 owners 0.10 -> 0.20 s,
-  32 owners 0.26 -> 0.60 s. The bounded form reads the id once
-  (`rt_struct_type_id`) and compares inline; it needs a new runtime entry,
-  which the rt dual-implementation ratchet rejects as C-only, so it waits on
-  an owner decision (designed-C-only row, or a Rust lane). Typed allocation
-  also registers every struct allocated in such a module.
+- **Miss-path cost: bounded (owner 2026-12-09).** The chain reads
+  `rt_struct_type_id(recv)` once (0 for anything that is not a typed
+  struct), branches on 0 to the fallback, and compares the id inline with
+  each owner. `rt_struct_type_id` reads the C-only struct type registry and
+  is a designed-C-only row in the rt dual-implementation ratchet. Both
+  backends type its result as `i64` (`build_vreg_types`, LLVM
+  `functions.rs`); untyped, every inline compare became an `rt_native_eq`
+  call (32-owner hit 1.69 s). 10M calls, native Cranelift, min of 12
+  alternated runs, base `dd2cccdd74b`:
+
+  | case | base | head |
+  |---|---|---|
+  | miss, 1 / 8 / 32 owners | 0.10 / 0.10 / 0.10 s | 0.12 / 0.13 / 0.13 s |
+  | miss, std import closure (c0lib) | 0.10 s | 0.10 s |
+  | hit, 32 owners, first / last | 0.29 / 0.29 s (wrong value) | 0.16 / 0.19 s |
+
+  The miss path keeps one registry read per erased call (~2-3 ns); a typed
+  receiver pays nothing. Typed allocation also registers every struct
+  allocated in such a module.
 
 Regression tests: `mir/lower/tests/erased_receiver_owner_dispatch.rs`,
 `tests/seed_jit_untyped_assign_class_get.rs`,

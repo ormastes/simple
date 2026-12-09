@@ -40,13 +40,10 @@ fn main():
    the trait's return type, so that owner is left out of the dispatch
    chain rather than have its result reinterpreted (Fable probe `p2c`).
 
-5. The erased-receiver dispatch tests each owner with its own
-   `rt_struct_check_type` call, so every MISS (an untyped array `.get`) pays
-   one runtime call per owner in the unit, closure-only owners included:
-   linear, see the cost table in
-   `erased_receiver_class_get_routed_to_rt_get_2026-12-09.md`. Bounding it
-   needs a one-read `rt_struct_type_id` entry, which waits on an owner
-   decision under the rt dual-implementation ratchet.
+5. CLOSED 2026-12-09: the erased-receiver dispatch now reads
+   `rt_struct_type_id` once and compares inline (owner: designed-C-only
+   row), so a MISS pays one registry read whatever the owner count; cost
+   table in `erased_receiver_class_get_routed_to_rt_get_2026-12-09.md`.
 
 Fix direction: decide in MIR from HIR types, as for `get`; extend the owner
 chain to every builtin-collection method name a user type also declares,

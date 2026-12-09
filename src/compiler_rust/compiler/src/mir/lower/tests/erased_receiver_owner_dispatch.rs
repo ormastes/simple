@@ -155,6 +155,11 @@ fn dispatch_shape(func: &MirFunction) -> (Vec<i64>, Vec<String>, usize, usize) {
         }
     }
     assert!(reads.len() <= 1, "at most one type-id read per erased call in {}", func.name);
+    assert!(
+        !insts.iter().any(|i| matches!(i, MirInst::Call { target, .. } if target.name() == "rt_struct_check_type")),
+        "no per-owner rt_struct_check_type call in {}",
+        func.name
+    );
     (tested, direct, rt_get, virtual_calls)
 }
 
@@ -296,4 +301,24 @@ fn g(b, i):
     assert_eq!(tested, vec![struct_runtime_type_id("NonI")], "NonT/NonF return another type");
     assert_eq!(direct, vec!["NonI.get".to_string()]);
     assert_eq!((rt_get, virtual_calls), (0, 1));
+}
+
+/// The miss path is bounded: eight owners still cost one `rt_struct_type_id`
+/// read and eight inline compares.
+#[test]
+fn erased_get_reads_the_type_id_once_for_many_owners() {
+    let mut src = String::new();
+    for k in 0..8 {
+        src.push_str(&format!("class K{k}:\n    base: i64\n    fn get(i: i64) -> i64:\n        self.base + i\n\n"));
+    }
+    src.push_str("fn ug(b, i: i64) -> i64:\n    b.get(i)\n");
+    let mir = lower_lenient(&src);
+    let func = function(&mir, "ug");
+    let reads = instructions(func)
+        .iter()
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target.name() == "rt_struct_type_id"))
+        .count();
+    assert_eq!(reads, 1);
+    let (tested, direct, rt_get, _) = dispatch_shape(func);
+    assert_eq!((tested.len(), direct.len(), rt_get), (8, 8, 1));
 }

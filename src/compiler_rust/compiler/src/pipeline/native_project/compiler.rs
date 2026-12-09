@@ -2402,15 +2402,32 @@ fn qualify_native_struct_layouts(
             })
         })
         .collect();
+    // The erased-receiver dispatch reads `rt_struct_type_id(v)` once and
+    // compares it with each owner id (`BinOp::Eq`): those ids are qualified
+    // the same way.
     for function in &mut mir.functions {
-        let tested_id_regs: std::collections::HashSet<crate::mir::VReg> = function
-            .blocks
-            .iter()
-            .flat_map(|block| block.instructions.iter())
+        let instructions = || function.blocks.iter().flat_map(|block| block.instructions.iter());
+        let read_id_regs: std::collections::HashSet<crate::mir::VReg> = instructions()
+            .filter_map(|instruction| match instruction {
+                MirInst::Call {
+                    dest: Some(dest),
+                    target,
+                    args,
+                } if target.name() == "rt_struct_type_id" && args.len() == 1 => Some(*dest),
+                _ => None,
+            })
+            .collect();
+        let tested_id_regs: std::collections::HashSet<crate::mir::VReg> = instructions()
             .filter_map(|instruction| match instruction {
                 MirInst::Call { target, args, .. } if target.name() == "rt_struct_check_type" && args.len() == 2 => {
                     Some(args[1])
                 }
+                MirInst::BinOp {
+                    op: crate::hir::BinOp::Eq,
+                    left,
+                    right,
+                    ..
+                } if read_id_regs.contains(left) => Some(*right),
                 _ => None,
             })
             .collect();
@@ -2716,11 +2733,18 @@ mod aggregate_layout_tests {
             target: crate::mir::CallTarget::from_name("rt_struct_check_type"),
             args: vec![VReg(0), VReg(1)],
         });
-        insts.push(MirInst::ConstInt { dest: VReg(3), value: imported });
+        // The erased-receiver dispatch shape: one id read, inline compares.
         insts.push(MirInst::Call {
-            dest: Some(VReg(4)),
-            target: crate::mir::CallTarget::from_name("rt_struct_check_type"),
-            args: vec![VReg(0), VReg(3)],
+            dest: Some(VReg(7)),
+            target: crate::mir::CallTarget::from_name("rt_struct_type_id"),
+            args: vec![VReg(0)],
+        });
+        insts.push(MirInst::ConstInt { dest: VReg(3), value: imported });
+        insts.push(MirInst::BinOp {
+            dest: VReg(4),
+            op: crate::hir::BinOp::Eq,
+            left: VReg(7),
+            right: VReg(3),
         });
         insts.push(MirInst::ConstInt { dest: VReg(5), value: bare });
         insts.push(MirInst::StructInit {
@@ -2752,9 +2776,9 @@ mod aggregate_layout_tests {
             other => panic!("expected ConstInt, got {other:?}"),
         };
         assert_eq!(const_value(0), struct_runtime_type_id("fixture__Bag"), "local owner id");
-        assert_eq!(const_value(2), struct_runtime_type_id("provider__Tool"), "imported owner id");
-        assert_eq!(const_value(4), bare, "a constant that is not a tested id is untouched");
-        let MirInst::StructInit { struct_name, .. } = &insts[5] else { panic!("expected StructInit") };
+        assert_eq!(const_value(3), struct_runtime_type_id("provider__Tool"), "imported owner id, compared inline");
+        assert_eq!(const_value(5), bare, "a constant that is not a tested id is untouched");
+        let MirInst::StructInit { struct_name, .. } = &insts[6] else { panic!("expected StructInit") };
         assert_eq!(struct_name.as_deref(), Some("fixture__Bag"), "allocation is hashed from this name");
     }
 
