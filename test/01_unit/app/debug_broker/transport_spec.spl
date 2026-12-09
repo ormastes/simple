@@ -5,9 +5,9 @@ use std.spec.{describe, it, expect}
 use std.common.debug.contracts_v1.{debug_wire_v1}
 use std.daemon_sdk.types.{DaemonConfig}
 use std.daemon_sdk.protocol.{write_daemon_response}
-use std.io_runtime.{file_write, mkdir_p, dir_remove_all, getpid, file_exists, dir_list_or_empty}
+use std.io_runtime.{file_write, mkdir_p, dir_remove_all, getpid, file_exists, dir_list_or_empty, time_now_monotonic_ms}
 use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_request_v1, broker_reply_v1, reply_encode, op_changes_state}
-use app.debug_broker.transport.{OwnerHealthV1, broker_config, broker_call, broker_prepare_dirs, broker_owner_claim, broker_owner_release, broker_owner_health_with, broker_may_replace_owner, broker_read_incarnation}
+use app.debug_broker.transport.{OwnerHealthV1, broker_config, broker_call, broker_prepare_dirs, broker_owner_claim, broker_owner_release, broker_owner_health_with, broker_may_replace_owner, broker_read_incarnation, broker_call_watching}
 
 val ROOT: text = "build/tmp/broker_transport_spec"
 
@@ -138,3 +138,38 @@ describe "debug broker state-changing op set":
             case BrokerStatusV1.OutcomeUnknown: unknown = true
             case _: unknown = false
         expect(unknown).to_equal(true)
+
+describe "debug broker owner loss while waiting (A12)":
+    it "a wait whose owner was replaced answers OwnerLost for reads in under 2 s":
+        val cfg = fresh("lostread")
+        fake_live_owner(cfg)
+        file_write("{ROOT}/lostread/incarnation", "9")
+        val req = broker_request_v1("w-1", "wait", "lab", "d1", 3, "", 0, 0, 30000, debug_wire_v1("w-1", "lab/d1", "control", "debug", "wait", "text", ""))
+        val t0 = time_now_monotonic_ms()
+        val reply = broker_call_watching(cfg, req, 30000)
+        expect(time_now_monotonic_ms() - t0 < 2000).to_equal(true)
+        var lost = false
+        match reply.status:
+            case BrokerStatusV1.OwnerLost: lost = true
+            case _: lost = false
+        expect(lost).to_equal(true)
+
+    it "a mutation whose owner was replaced answers OutcomeUnknown under the same id":
+        val cfg = fresh("lostmut")
+        fake_live_owner(cfg)
+        file_write("{ROOT}/lostmut/incarnation", "9")
+        val reply = broker_call_watching(cfg, resume_req("m-1"), 30000)
+        var unknown = false
+        match reply.status:
+            case BrokerStatusV1.OutcomeUnknown: unknown = true
+            case _: unknown = false
+        expect(unknown).to_equal(true)
+        expect(reply.request_id).to_equal("m-1")
+
+    it "still returns a pre-written reply when the owner is current":
+        val cfg = fresh("okwatch")
+        fake_live_owner(cfg)
+        file_write("{ROOT}/okwatch/incarnation", "3")
+        write_daemon_response(reply_encode(broker_reply_v1("r-9", BrokerStatusV1.Ok, "done", None, 7, 9, "")), cfg.response_dir)
+        val reply = broker_call_watching(cfg, resume_req("r-9"), 2000)
+        expect(reply.cursor).to_equal(7)
