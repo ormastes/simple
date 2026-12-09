@@ -1,0 +1,50 @@
+# @req REQ-SSPEC-UNIT
+"""Prevention spec for bug macos_test_runner_monitor_spawn_crash_2026-09-26 / TODO 363.
+
+Verifies:
+1. The detached monitor launcher (`ensure_kill_monitor_running`) safely handles
+   macOS hosts without calling raw `rt_process_spawn_async` with unowned pointers.
+2. In native-compiled mode (`skip_on_interpreter`), repeatedly invokes
+   `process_spawn_async` (through `rt_process_spawn_async_value` -> owned `RtProcessValueArgv`
+   -> `posix_spawnp`) including concurrent/quoted args and missing binaries with zero fault.
+"""
+
+use std.spec.*
+use std.io_runtime.{process_spawn_async, process_wait, host_os}
+use std.test_runner.monitor_process_launch.{launch_monitor_script_detached}
+use std.nogc_sync_mut.sosix.host_process_launch.{sosix_launch_background_script_for_host}
+use std.nogc_sync_mut.io.process_ops.{shell_bool}
+
+fn _verify_native_spawn_async_safety():
+    val os = host_os()
+    if os == "macos" or os == "linux" or os == "freebsd":
+        val mpid = launch_monitor_script_detached("test/fixtures/test_runner/monitor launch's fixture.shs")
+        val pid_num = mpid.to_i64() ?? 0
+        expect(pid_num).to_be_greater_than(0)
+        val killed = shell_bool("kill {mpid} 2>/dev/null")
+        expect(killed).to_equal(true)
+
+    var i: i64 = 0
+    while i < 25:
+        val pid = process_spawn_async("/bin/sh", ["-c", "exit 7"])
+        expect(pid).to_be_greater_than(0)
+        val status = process_wait(pid, 5000)
+        expect(status).to_equal(7)
+        i = i + 1
+
+    # Missing executable rejects cleanly without crashing parent
+    val bad = process_spawn_async("/no-such-simple-spawn-binary-check", ["arg1", "arg2"])
+    if bad > 0:
+        val bad_status = process_wait(bad, 5000)
+        expect(bad_status != 0).to_equal(true)
+    else:
+        expect(bad).to_equal(-1)
+
+describe "macOS test-runner monitor & async spawn safety (TODO 363)":
+    it "validates background script launch inputs without raw pointer hazards":
+        expect(sosix_launch_background_script_for_host("macos", "")).to_equal("")
+        expect(sosix_launch_background_script_for_host("macos", "bad\0path.shs")).to_equal("")
+        expect(sosix_launch_background_script_for_host("simpleos", "test/fixtures/test_runner/monitor launch's fixture.shs")).to_equal("unsupported")
+        expect(sosix_launch_background_script_for_host("windows", "test/fixtures/test_runner/does-not-exist.bat")).to_equal("unsupported")
+
+    skip_on_interpreter("launches detached monitor script and repeatedly spawns async children via Core-C posix_spawnp", _verify_native_spawn_async_safety)

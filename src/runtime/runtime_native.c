@@ -13910,7 +13910,7 @@ int64_t spl_dlsym_process_checked(int64_t name_value, int64_t* out_symbol) {
     if (!symbol) return 3;
     *out_symbol = (int64_t)(intptr_t)symbol;
 #else
-    void* symbol = dlsym(NULL, name);
+    void* symbol = dlsym(RTLD_DEFAULT, name);
     free(name);
     if (!symbol) return 3;
     *out_symbol = (int64_t)(intptr_t)symbol;
