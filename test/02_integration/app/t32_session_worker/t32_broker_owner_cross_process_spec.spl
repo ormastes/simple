@@ -5,7 +5,7 @@
 # wait, never `status=error`). The owner is the real owner loop + T32 worker backend over a
 # fake T32 port (fixtures/t32_fake_owner_main.spl); this spec process is the CLI.
 use std.spec.{describe, it, expect}
-use std.io_runtime.{cwd, file_write, file_exists, read_file_text, dir_remove_all, env_set, thread_sleep, time_now_monotonic_ms, process_kill}
+use std.io_runtime.{cwd, file_write, file_exists, file_delete, read_file_text, dir_remove_all, env_set, thread_sleep, time_now_monotonic_ms, process_kill}
 use std.daemon_sdk.lock.{read_daemon_pid, is_daemon_running}
 use app.debug_broker.transport.{broker_config}
 use app.t32_cli.broker_client.{t32_broker_open, t32_broker_exec}
@@ -63,3 +63,41 @@ describe "T32 broker owner across processes":
         expect(lost.1).to_equal(1)
         expect(lost_ms < 1500).to_equal(true)
         expect(lost_mut.0).to_contain("status=owner_lost")
+
+    it "answers probe_disconnected (not owner_lost) when the probe drops under a live owner, never sends go, and reattaches":
+        dir_remove_all(root())
+        env_set("SIMPLE_DEBUG_ROOT", root())
+        env_set("SIMPLE_T32_OWNER_SCRIPT", "{cwd()}/test/02_integration/app/t32_session_worker/fixtures/t32_fake_owner_main.spl")
+        val cfg = broker_config(root(), DAEMON)
+        val down_flag = "{root()}/{DAEMON}/ping_down"
+
+        val opened = t32_broker_open(DAEMON, ["sessions", "open", "fakehost", "20000", "T32", "ARM"], "")
+        val before = t32_broker_exec("{DAEMON}/t1", ["status"], "0")
+        file_write(down_flag, "1")
+        val down = t32_broker_exec("{DAEMON}/t1", ["status"], "0")
+        val down_again = t32_broker_exec("{DAEMON}/t1", ["status"], "0")
+        val go_down = t32_broker_exec("{DAEMON}/t1", ["cmd", "go"], "0")
+        val go_reached_probe = file_exists("{down_flag}.go_seen")
+        val owner_alive = is_daemon_running(cfg.lock_path)
+        file_delete(down_flag)
+        val back = t32_broker_exec("{DAEMON}/t1", ["status"], "0")
+        val go_back = t32_broker_exec("{DAEMON}/t1", ["cmd", "go"], "0")
+
+        stop_owner()
+        val lost = t32_broker_exec("{DAEMON}/t1", ["status"], "0")
+        dir_remove_all(root())
+
+        expect(opened.1).to_equal(0)
+        expect(before.0).to_contain("status=ok")
+        expect(down.0).to_contain("status=probe_disconnected")
+        expect(down.0).to_contain("Next: simple t32 --session {DAEMON}/t1 status")
+        expect(down.0.contains("owner_lost")).to_equal(false)
+        expect(down.1).to_equal(1)
+        expect(down_again.0).to_contain("status=probe_disconnected")
+        expect(go_down.0).to_contain("status=probe_disconnected")
+        expect(go_reached_probe).to_equal(false)
+        expect(owner_alive).to_equal(true)
+        expect(back.0).to_contain("status=ok")
+        expect(back.1).to_equal(0)
+        expect(go_back.1).to_equal(0)
+        expect(lost.0).to_contain("status=owner_lost")

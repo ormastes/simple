@@ -74,14 +74,38 @@ describe "T32 worker backend (BrokerBackendV1)":
         expect(o1.stop_generation).to_equal(1)
         expect(o2.stop_generation).to_equal(1)
 
-    it "treats a probe disconnect as unknown and lost, never running":
+    it "treats a probe disconnect as unknown and detached (owner alive), never running or lost":
         var b = fresh()
         fake_ping_rc = 1
         val obs = b.observe(qid("t1"), "0").unwrap()
         expect(obs.record.target == TargetStateV1.Unknown).to_equal(true)
-        expect(obs.record.session == SessionStateV1.Lost).to_equal(true)
+        expect(obs.record.session == SessionStateV1.Detached).to_equal(true)
+        expect(obs.record.session == SessionStateV1.Lost).to_equal(false)
         expect(obs.stop_generation).to_equal(0)
         expect(obs.detail.contains("probe disconnected")).to_equal(true)
+
+    it "reattaches on the next observe once the probe answers again, without a hardware action":
+        var b = fresh()
+        fake_ping_rc = 1
+        val down = b.observe(qid("t1"), "0").unwrap()
+        expect(down.record.session == SessionStateV1.Detached).to_equal(true)
+        fake_ping_rc = 0
+        fake_log = []
+        val up = b.observe(qid("t1"), "0").unwrap()
+        expect(up.record.session == SessionStateV1.Attached).to_equal(true)
+        expect(up.record.target == TargetStateV1.Running).to_equal(true)
+        var acted = false
+        for l in fake_log:
+            if l.ends_with("|Go") or l.ends_with("|Step"):
+                acted = true
+        expect(acted).to_equal(false)
+
+    it "keeps the local session mapped across a disconnect so a later op can reconnect":
+        var b = fresh()
+        fake_ping_rc = 1
+        val down = b.observe(qid("t1"), "0")
+        expect(down.is_ok()).to_equal(true)
+        expect(b.ids.contains_key("lab/t1")).to_equal(true)
 
     it "exposes the AREA cursor as output_cursor":
         var b = fresh()
