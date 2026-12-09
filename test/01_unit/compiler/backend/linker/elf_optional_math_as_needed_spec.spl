@@ -1,0 +1,166 @@
+# @cover src/compiler/70.backend/linker/elf/elf_static_link.spl
+# @cover src/compiler/70.backend/linker/elf/reloc_scan.spl
+# Regression: todo_db row 761 (optional_system_math / --as-needed DT_NEEDED & weak/dead/ctor DSOs)
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{file_read_bytes}
+use std.string_core.{char_from_code}
+use compiler.backend.linker.reloc_engine.{RelocArch}
+use compiler.backend.linker.elf.elf_static_link.{
+    elf_link_structural, elf_link_with_operations, ElfLinkRequest,
+    ELF_LINK_DYNAMIC_EXEC
+}
+use compiler.backend.linker.elf.elf_operation_bindings.{elf_builtin_file_operations_v1}
+use compiler.backend.linker.elf.reloc_scan.{
+    elf_reloc_scan, ElfScanRef, SYMREF_IMPORT, RC_TLS_GD
+}
+
+val FIX: text = "test/fixtures/linker/elf"
+val INTERP: text = "/lib64/ld-linux-x86-64.so.2"
+val DT_NEEDED: i64 = 1
+
+fn load_path(path: text) -> [i64]:
+    val raw = file_read_bytes(path)
+    var out: [i64] = []
+    var i: i64 = 0
+    while i < raw.len():
+        out = out.push(raw[i] as i64)
+        i = i + 1
+    out
+
+fn rd16(b: [i64], o: i64) -> i64:
+    (b[o] & 0xff) | ((b[o + 1] & 0xff) << 8)
+
+fn rd32(b: [i64], o: i64) -> i64:
+    rd16(b, o) | (rd16(b, o + 2) << 16)
+
+fn rd64(b: [i64], o: i64) -> i64:
+    rd32(b, o) | (rd32(b, o + 4) << 32)
+
+fn cstr(b: [i64], o: i64) -> text:
+    var s = ""
+    var i = o
+    while b[i] != 0:
+        s = s + char_from_code(b[i])
+        i = i + 1
+    s
+
+fn shdr_by_name(b: [i64], name: text) -> i64:
+    val shoff = rd64(b, 0x28)
+    val shnum = rd16(b, 0x3c)
+    val stroff = rd64(b, shoff + rd16(b, 0x3e) * 64 + 24)
+    var i: i64 = 0
+    while i < shnum:
+        val h = shoff + i * 64
+        if cstr(b, stroff + rd32(b, h)) == name:
+            return h
+        i = i + 1
+    -1
+
+fn sec_off(b: [i64], name: text) -> i64:
+    rd64(b, shdr_by_name(b, name) + 24)
+
+fn sec_size(b: [i64], name: text) -> i64:
+    rd64(b, shdr_by_name(b, name) + 32)
+
+fn dt_needed_names(b: [i64]) -> [text]:
+    var out: [text] = []
+    val dynstr_off = sec_off(b, ".dynstr")
+    var o = sec_off(b, ".dynamic")
+    val end = o + sec_size(b, ".dynamic")
+    while o < end:
+        if rd64(b, o) == DT_NEEDED:
+            out.push(cstr(b, dynstr_off + rd64(b, o + 8)))
+        o = o + 16
+    out
+
+fn weaken_imports(obj_in: [i64], names: [text]) -> [i64]:
+    var obj = obj_in
+    val symtab = sec_off(obj, ".symtab")
+    val end = symtab + sec_size(obj, ".symtab")
+    val strtab = sec_off(obj, ".strtab")
+    var pos = symtab
+    while pos < end:
+        val sym_name = cstr(obj, strtab + rd32(obj, pos))
+        if names.contains(sym_name):
+            obj[pos + 4] = (obj[pos + 4] & 15) | 32
+        pos = pos + 24
+    obj
+
+describe "ELF optional system math and as-needed DT_NEEDED retention":
+
+    it "omits weak-only DSOs under as-needed while retaining them without as-needed":
+        step("Weaken add_val/msg imports and compare as_needed=true vs as_needed=false")
+        val weak_obj = weaken_imports(load_path("{FIX}/pic_start_x64.o"), ["add_val", "msg"])
+        val pruned = elf_link_structural(ElfLinkRequest(
+            objects: [weak_obj], archives: [],
+            shared: [file_read_bytes("{FIX}/libadd_x64.so.1")], entry: "_start",
+            target: RelocArch.X86_64, mode: ELF_LINK_DYNAMIC_EXEC,
+            interp: INTERP, as_needed: true)).unwrap()
+        expect(dt_needed_names(pruned)).to_equal([])
+
+        val kept = elf_link_structural(ElfLinkRequest(
+            objects: [weak_obj], archives: [],
+            shared: [file_read_bytes("{FIX}/libadd_x64.so.1")], entry: "_start",
+            target: RelocArch.X86_64, mode: ELF_LINK_DYNAMIC_EXEC,
+            interp: INTERP, as_needed: false)).unwrap()
+        expect(dt_needed_names(kept)).to_equal(["libadd_x64.so"])
+
+    it "omits unused explicit constructor DSOs under as-needed and keeps them without as-needed":
+        step("Link with explicit constructor DSO + demand-loaded optional DSO under both policies")
+        val ops = elf_builtin_file_operations_v1().unwrap()
+        val with_as_needed = elf_link_with_operations(ElfLinkRequest(
+            objects: [load_path("{FIX}/pic_start_x64.o")], archives: [],
+            shared: [file_read_bytes("{FIX}/libctor_x64.so.1")], entry: "_start",
+            target: RelocArch.X86_64, mode: ELF_LINK_DYNAMIC_EXEC,
+            interp: INTERP, optional_system_math: "{FIX}/libadd_x64.so.1",
+            as_needed: true), false, [], ops).unwrap()
+        var b_pruned: [i64] = []
+        for byte in with_as_needed.image: b_pruned.push(byte as i64)
+        expect(dt_needed_names(b_pruned)).to_equal(["libadd_x64.so"])
+
+        val without_as_needed = elf_link_with_operations(ElfLinkRequest(
+            objects: [load_path("{FIX}/pic_start_x64.o")], archives: [],
+            shared: [file_read_bytes("{FIX}/libctor_x64.so.1")], entry: "_start",
+            target: RelocArch.X86_64, mode: ELF_LINK_DYNAMIC_EXEC,
+            interp: INTERP, optional_system_math: "{FIX}/libadd_x64.so.1",
+            as_needed: false), false, [], ops).unwrap()
+        var b_kept: [i64] = []
+        for byte in without_as_needed.image: b_kept.push(byte as i64)
+        expect(dt_needed_names(b_kept)).to_equal(["libctor_x64.so.1", "libadd_x64.so"])
+
+    it "admits optional math when rooted by retained_symbols and skips dead/weak references under as-needed":
+        step("Check retained_symbols demand admission and dead/weak refusal with as_needed=true")
+        val ops = elf_builtin_file_operations_v1().unwrap()
+        val dead_obj = load_path("{FIX}/gc_sections_x64.o")
+        val retained_need = elf_link_with_operations(ElfLinkRequest(
+            objects: [dead_obj], archives: [], shared: [], entry: "_start",
+            target: RelocArch.X86_64, mode: ELF_LINK_DYNAMIC_EXEC,
+            interp: INTERP, optional_system_math: "{FIX}/libadd_x64.so.1",
+            as_needed: true), false, ["add_val"], ops).unwrap()
+        var b_ret: [i64] = []
+        for byte in retained_need.image: b_ret.push(byte as i64)
+        expect(dt_needed_names(b_ret)).to_equal(["libadd_x64.so"])
+
+        val dead_skipped = elf_link_structural(ElfLinkRequest(
+            objects: [dead_obj], archives: [], shared: [], entry: "_start",
+            target: RelocArch.X86_64, mode: ELF_LINK_DYNAMIC_EXEC,
+            interp: INTERP, optional_system_math: "not-a-real-dso",
+            as_needed: true)).unwrap()
+        expect(dt_needed_names(dead_skipped)).to_equal([])
+
+    it "upgrades weak-then-strong TLS GD imports to strong in reloc_scan":
+        step("Verify weak TLS GD ref followed by strong TLS GD ref clears import_weak")
+        val weak_ref = ElfScanRef(
+            oi: 0, sym_idx: 1, out_sec: 0, out_off: 0, writable: false,
+            rtype: 19, rclass: RC_TLS_GD, kind: SYMREF_IMPORT,
+            key: "tls_sym", name: "tls_sym", stype: 6, size: 8, alignment: 8,
+            weak: true, addend: 0, relax: false)
+        val strong_ref = ElfScanRef(
+            oi: 0, sym_idx: 1, out_sec: 0, out_off: 8, writable: false,
+            rtype: 19, rclass: RC_TLS_GD, kind: SYMREF_IMPORT,
+            key: "tls_sym", name: "tls_sym", stype: 6, size: 8, alignment: 8,
+            weak: false, addend: 0, relax: false)
+        val sc = elf_reloc_scan([weak_ref, strong_ref], RelocArch.X86_64, ELF_LINK_DYNAMIC_EXEC).unwrap()
+        expect(sc.imports).to_equal(["tls_sym"])
+        expect(sc.import_weak).to_equal([false])

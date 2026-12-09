@@ -3021,6 +3021,33 @@ impl MirTextCodegen for MirToLlvm:
         self.builder.emit_and(masked, ty, amount, "{bits_minus_one}")
         masked
 
+    me emit_signed_div_or_rem(dest_name: text, ty: text, left_val: text, right_val: text, is_rem: bool):
+        """Emit signed integer division or remainder with INT_MIN / -1 wrap guard.
+
+        Matches seed codegen (codegen/instr/core.rs): `sdiv`/`srem` on
+        (INT_MIN, -1) is UB in LLVM IR and raises #DE on x86 idiv. Replace a
+        `-1` divisor with `1` before `sdiv`/`srem`, then select `0 - left` (div)
+        or `0` (rem) so two's-complement wrapping matches the interpreter."""
+        if not is_integer_type(ty):
+            if is_rem:
+                self.builder.emit_rem(dest_name, ty, left_val, right_val)
+            else:
+                self.builder.emit_div(dest_name, ty, left_val, right_val)
+            return
+        val is_neg_one = self.builder.fresh_local()
+        self.builder.emit_icmp_eq(is_neg_one, ty, right_val, "-1")
+        val safe_rhs = self.builder.fresh_local()
+        self.builder.emit_select(safe_rhs, is_neg_one, ty, "1", right_val)
+        val raw_res = self.builder.fresh_local()
+        if is_rem:
+            self.builder.emit_rem(raw_res, ty, left_val, safe_rhs)
+            self.builder.emit_select(dest_name, is_neg_one, ty, "0", raw_res)
+        else:
+            self.builder.emit_div(raw_res, ty, left_val, safe_rhs)
+            val negated = self.builder.fresh_local()
+            self.builder.emit_neg(negated, ty, left_val)
+            self.builder.emit_select(dest_name, is_neg_one, ty, negated, raw_res)
+
     me translate_binop(dest: LocalId, op: MirBinOp, left: MirOperand, right: MirOperand):
         """Translate binary operation. Uses nsw for signed int arithmetic."""
         val dest_id = self.local_id_value(dest)
@@ -3078,7 +3105,7 @@ impl MirTextCodegen for MirToLlvm:
                     # pattern as the negative i32 -7 (-7/2 == -3).
                     self.builder.emit_udiv(dest_name, ty, left_val, right_val)
                 else:
-                    self.builder.emit_div(dest_name, ty, left_val, right_val)
+                    self.emit_signed_div_or_rem(dest_name, ty, left_val, right_val, false)
             case Rem:
                 val left_val = self.value_as_type_signed(left_raw, self.get_operand_type(left), ty, bin_unsigned)
                 val right_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), ty, bin_unsigned)
@@ -3087,7 +3114,7 @@ impl MirTextCodegen for MirToLlvm:
                 elif self.get_operand_unsigned(left) or self.get_operand_unsigned(right):
                     self.builder.emit_urem(dest_name, ty, left_val, right_val)
                 else:
-                    self.builder.emit_rem(dest_name, ty, left_val, right_val)
+                    self.emit_signed_div_or_rem(dest_name, ty, left_val, right_val, true)
             case Pow:
                 val left_val = self.value_as_type_signed(left_raw, self.get_operand_type(left), ty, bin_unsigned)
                 val right_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), ty, bin_unsigned)
