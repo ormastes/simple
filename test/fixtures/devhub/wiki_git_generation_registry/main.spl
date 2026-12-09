@@ -1,6 +1,8 @@
 # Real Git observation through the authorized registry. The host harness owns
 # its temporary bare repos and advances one direct ref between two invocations.
 use app.io.cli_ops.get_args
+use app.build.trusted_git_process.run_isolated_build_git_v1
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive}
 use app.devhub.wiki_git_generation_registry_v1.*
 use app.devhub.project_binding_registry_v1.{DevHubProjectBindingResolverV1, devhub_project_binding_resolver_v1}
 use app.devhub.project_authority_v1.*
@@ -125,6 +127,24 @@ fn main() -> i64:
     var excessive: [DevHubWikiGitRegistrationV1] = []
     for i in 0..257: excessive.push(left)
     if devhub_wiki_git_registry_v1(projects, excessive, _fixture_lookup).unwrap_err() != "wiki_generation_registry_bound": return 20
+    # A fresh direct clone of the same commit is initially observable. Point
+    # its common directory at a separate repo with that identical ref/OID.
+    # Checks based only on the branch name, object type and OID would still pass.
+    val isolated = secure_temp_dir(fixture_dir, "common-dir-control-").unwrap()
+    val copy_path = isolated + "/copy.git"
+    val (_, _, copied) = run_isolated_build_git_v1(["-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never",
+        "-c", "protocol.file.allow=always", "clone", "--bare", "--no-hardlinks", "--", left.bare_repository, copy_path], 5000, 8192)
+    if copied != 0: return 21
+    var copy = left
+    copy.bare_repository = copy_path
+    val direct = devhub_wiki_git_registry_v1(projects, [copy], _fixture_lookup).unwrap()
+    north_revision = if phase == "initial": first else: second
+    val direct_observation = direct.observe(north, caller, "docs", permit, 200)
+    if direct_observation.is_err() or direct_observation.unwrap().commit_oid != north_revision: return 22
+    if not file_create_exclusive(copy_path + "/commondir", left.bare_repository + "\n"): return 23
+    if devhub_wiki_git_registry_v1(projects, [copy], _fixture_lookup).unwrap_err() != "wiki_generation_registry_repository": return 24
+    if direct.observe(north, caller, "docs", permit, 200).unwrap_err() != "wiki_generation_repository_redirected": return 25
+    if registry.observe(north, caller, "docs", permit, 200).unwrap().commit_oid != north_revision: return 26
     val checked = lookups
     if not north.revoke_session(caller.session_id.value): return 17
     if registry.observe(north, caller, "docs", permit, 200).is_ok() or lookups != checked: return 18

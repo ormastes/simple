@@ -70,16 +70,23 @@ fn _wiki_git_oid(oid: text, format: text) -> bool:
 fn _wiki_git_read(repo: text, arguments: [text]) -> Result<text, text>:
     val fixed = ["--no-pager", "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
         "--git-dir=" + repo, "-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never"]
-    val (out, _, status) = run_isolated_build_git_v1(fixed + arguments, 5000, 1024)
-    if status != 0 or out.byte_len() >= 1024: return Err("wiki_generation_git_unavailable")
+    val (out, _, status) = run_isolated_build_git_v1(fixed + arguments, 5000, 8192)
+    if status != 0 or out.byte_len() >= 8192: return Err("wiki_generation_git_unavailable")
     Ok(out.trim())
 
 fn _wiki_bare_format(repo: text) -> Result<text, text>:
-    val info = _wiki_git_read(repo, ["rev-parse", "--is-bare-repository", "--show-object-format=storage"])?
+    # Git can keep refs and objects in another common directory, even with
+    # an explicit --git-dir. The configured canonical directory must own them.
+    val info = _wiki_git_read(repo, ["rev-parse", "--is-bare-repository", "--path-format=absolute",
+        "--git-common-dir", "--show-object-format=storage"])?
     val parts = info.split("\n")
-    if parts.len() != 2 or parts[0] != "true" or (parts[1] != "sha1" and parts[1] != "sha256"):
+    if parts.len() != 3 or parts[0] != "true" or (parts[2] != "sha1" and parts[2] != "sha256"):
         return Err("wiki_generation_git_unavailable")
-    Ok(parts[1])
+    if not _wiki_binding_text(parts[1], 4096) or not parts[1].starts_with("/"):
+        return Err("wiki_generation_repository_redirected")
+    val common = path_final_existing(parts[1])
+    if common.is_err() or common.unwrap().path != repo: return Err("wiki_generation_repository_redirected")
+    Ok(parts[2])
 
 fn _wiki_observe_registered(index: Dict<text, DevHubWikiGitRegistrationV1>, project: DevHubResolvedProjectV1,
         mount: KnowledgeScopeMountV1) -> Result<DevHubWikiGitGenerationV1, text>:
