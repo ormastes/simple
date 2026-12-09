@@ -1,0 +1,62 @@
+# Local read projection of one already admitted SCV issue snapshot. SCV owns
+# row/identity settlement and durable writes; this adapter never creates a row.
+use app.devhub.project_authority_v1.{DevHubProjectScopeV1, DevHubProjectOperationV1, devhub_project_authorize_v1}
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+use std.scv.db_reducer.{MaterializedState, DbRow}
+use std.scv.distributed_identity.{EntityRef, entity_ref_validate, entity_ref_canonical}
+use std.scv.distributed_identity_map.{IdentityMap, identity_map_reverse}
+
+# Constructed only by the trusted projection owner from one retained, validated
+# row+identity generation. Never decode this object from an incoming request.
+pub struct DevHubIssueSnapshotV1:
+    scope: DevHubProjectScopeV1
+    snapshot_revision: text
+    state: MaterializedState
+    identities: IdentityMap
+
+pub struct DevHubIssueReadV1:
+    scope: DevHubProjectScopeV1
+    snapshot_revision: text
+    row_snapshot_revision: text
+    row: DbRow
+
+fn _issue_snapshot_key_v1(ref: EntityRef, identities: IdentityMap) -> text:
+    if not entity_ref_validate(ref).valid: return ""
+    if val uid = ref.provisional:
+        if uid.database_namespace != identities.database_namespace or (uid.entity_kind != "bug" and uid.entity_kind != "issue"): return ""
+        return entity_ref_canonical(ref)
+    if val alias = ref.settled:
+        if alias.database_namespace != identities.database_namespace or alias.authority_epoch != identities.authority_epoch or (alias.entity_kind != "bug" and alias.entity_kind != "issue"): return ""
+        return identity_map_reverse(identities, alias.entity_kind, alias.sequence)
+    ""
+
+@allow(primitive_api)  # Exact authority owner millisecond clock scalar.
+pub fn devhub_issue_snapshot_read_v1(store: AuthorityStoreV1, caller: AuthenticatedSessionV1,
+        scope: DevHubProjectScopeV1, permit: ExecutionPermitV1, now_ms: i64,
+        expected_revision: text, ref: EntityRef,
+        lookup: fn(DevHubProjectScopeV1) -> Result<DevHubIssueSnapshotV1, text>) -> Result<DevHubIssueReadV1, text>:
+    if expected_revision == "" or expected_revision.byte_len() > 256: return Err("issue_invalid_request")
+    val admission = devhub_project_authorize_v1(store, caller, scope, DevHubProjectOperationV1.Read, permit, now_ms)
+    if admission.is_err(): return Err("issue_unavailable")
+    val loaded = lookup(scope)
+    if loaded.is_err(): return Err("issue_unavailable")
+    val snapshot = loaded.unwrap()
+    if snapshot.scope.realm.value != scope.realm.value or snapshot.scope.project_id != scope.project_id or snapshot.scope.policy_revision != scope.policy_revision:
+        return Err("issue_unavailable")
+    if snapshot.snapshot_revision != expected_revision: return Err("issue_revision_conflict")
+    # The local adapter is deliberately bounded. The hosted owner will use its
+    # indexed retained generation rather than loading an arbitrary full DB.
+    if snapshot.state.rows.len() > 65536 or snapshot.identities.bindings.len() > 65536: return Err("issue_unavailable")
+    val canonical = _issue_snapshot_key_v1(ref, snapshot.identities)
+    if canonical == "": return Err("issue_unavailable")
+    val expected_kind = if val uid = ref.provisional: uid.entity_kind else: if val alias = ref.settled: alias.entity_kind else: ""
+    var found: i64 = -1
+    for i in 0..snapshot.state.rows.len():
+        val row = snapshot.state.rows[i]
+        if row.entity == canonical:
+            if found >= 0 or row.tombstoned or row.kind != expected_kind: return Err("issue_unavailable")
+            found = i
+    if found >= 0:
+        return Ok(DevHubIssueReadV1(scope: scope, snapshot_revision: snapshot.snapshot_revision, row_snapshot_revision: snapshot.state.revision, row: snapshot.state.rows[found]))
+    Err("issue_unavailable")
