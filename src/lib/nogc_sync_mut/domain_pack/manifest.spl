@@ -1,0 +1,195 @@
+"""
+# Domain-pack manifest — load and validate a vertical's declaration (WP-25)
+
+A domain pack declares what makes a vertical distinct — vocabulary,
+invariants, workflows — and which registered capabilities it composes. It
+does NOT carry its own UI framework, store, session/auth or search stack:
+those have owners in the capability-owner registry
+(`config/api/capability_owners.sdn`), and a pack that claims to provide one
+is refused.
+
+Manifest (flat SDN, read by the shared `std.common.sdn` parser). Every key
+below is required (`provides` may be an empty list) and no other key is
+accepted:
+
+    name: library_lending
+    version: "0.1"
+    vocabulary: [book_copy, member, loan]
+    invariants: [copy_single_active_loan]
+    workflows: [lend_copy]
+    requires: [business_journal]     # registry capability ids
+    provides: [lending_policy]       # pack-local; must NOT be a registry id
+
+Use `domain_pack_load_and_validate` — the one entry point that returns every
+parse and validation problem. Named refusals (fail closed; empty = valid):
+- `DPK-000 manifest is not valid SDN: <error>`
+- `DPK-001 missing field <field>` / `DPK-001 malformed field <f>: <why>`
+- `DPK-002 unknown capability <id>`      `requires` names no registry row
+- `DPK-003 reimplements registered capability <id> (owner <path>)`
+- `DPK-004 unknown field <key>`          closes typos such as `provide:` / `auth:`
+- `DPK-005 non-canonical id <id> in <field>`  ids are trimmed lower-case
+- `DPK-006 registry has no owned capabilities` empty/unparsable/table-less registry
+- `DPK-007 duplicate field <key>` / `DPK-007 duplicate id <id> in <field>`
+"""
+
+use std.common.sdn.parser.{parse as sdn_parse}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.schema.{SdnDecodeIssues, sdn_get_text, sdn_get_text_array}
+
+struct DomainPack:
+    name: text
+    version: text
+    vocabulary: [text]
+    invariants: [text]
+    workflows: [text]
+    required_caps: [text]
+    provided_caps: [text]
+
+# One owned row of the capability-owner registry (id already canonical).
+struct CapOwner:
+    id: text
+    owner: text
+
+val PACK_FIELDS = ["name", "version", "vocabulary", "invariants", "workflows", "requires", "provides"]
+
+# The single id rule shared by the registry reader and the pack validator.
+fn capability_id_canonical(id: text) -> text:
+    id.trim().lower()
+
+fn _empty_pack() -> DomainPack:
+    DomainPack(name: "", version: "", vocabulary: [], invariants: [], workflows: [], required_caps: [], provided_caps: [])
+
+fn _text_field(v: SdnValue, field: text, issues: SdnDecodeIssues) -> text:
+    sdn_get_text(v, field, issues) ?? ""
+
+fn _list_field(v: SdnValue, field: text, issues: SdnDecodeIssues) -> [text]:
+    sdn_get_text_array(v, field, issues) ?? []
+
+# Top-level keys in source order, from the raw text: the parsed dict keeps only
+# the last value of a repeated key, so duplicates are detected here.
+fn _top_level_keys(src: text) -> [text]:
+    var keys: [text] = []
+    for line in src.split("\n"):
+        if line == "" or line.starts_with(" ") or line.starts_with("\t") or line.starts_with("#"):
+            continue
+        if line.contains(":"):
+            val key = line.split(":")[0].trim()
+            if key != "":
+                keys.push(key)
+    keys
+
+fn _dup_ids(field: text, ids: [text]) -> [text]:
+    var seen: [text] = []
+    var out: [text] = []
+    for id in ids:
+        val c = capability_id_canonical(id)
+        if seen.contains(c):
+            out.push("DPK-007 duplicate id " + id + " in " + field)
+        seen.push(c)
+    out
+
+fn _non_canonical(field: text, ids: [text]) -> [text]:
+    var out: [text] = []
+    for id in ids:
+        if id != capability_id_canonical(id):
+            out.push("DPK-005 non-canonical id \"" + id + "\" in " + field)
+    out
+
+# Parse a pack manifest. Returns the pack and its named problems (empty = ok).
+fn domain_pack_parse(src: text) -> (DomainPack, [text]):
+    match sdn_parse(src):
+        case Ok(v):
+            var problems: [text] = []
+            var seen: [text] = []
+            for k in _top_level_keys(src):
+                if seen.contains(k):
+                    problems.push("DPK-007 duplicate field " + k)
+                seen.push(k)
+            match v.as_dict():
+                case Some(d):
+                    for k in d.keys():
+                        if not PACK_FIELDS.contains(k):
+                            problems.push("DPK-004 unknown field " + k)
+                    for f in PACK_FIELDS:
+                        if not d.contains_key(f):
+                            problems.push("DPK-001 missing field " + f)
+                case None:
+                    problems.push("DPK-000 manifest is not valid SDN: top level is not a mapping")
+            val issues = SdnDecodeIssues.new()
+            val pack = DomainPack(
+                name: _text_field(v, "name", issues),
+                version: _text_field(v, "version", issues),
+                vocabulary: _list_field(v, "vocabulary", issues),
+                invariants: _list_field(v, "invariants", issues),
+                workflows: _list_field(v, "workflows", issues),
+                required_caps: _list_field(v, "requires", issues),
+                provided_caps: _list_field(v, "provides", issues))
+            # Present-but-empty sections are as bad as absent ones (provides may be []).
+            if pack.name == "" and seen.contains("name"):
+                problems.push("DPK-001 missing field name")
+            if pack.version == "" and seen.contains("version"):
+                problems.push("DPK-001 missing field version")
+            if pack.vocabulary.len() == 0 and seen.contains("vocabulary"):
+                problems.push("DPK-001 missing field vocabulary")
+            if pack.invariants.len() == 0 and seen.contains("invariants"):
+                problems.push("DPK-001 missing field invariants")
+            if pack.workflows.len() == 0 and seen.contains("workflows"):
+                problems.push("DPK-001 missing field workflows")
+            if pack.required_caps.len() == 0 and seen.contains("requires"):
+                problems.push("DPK-001 missing field requires")
+            for issue in issues.items:
+                problems.push("DPK-001 malformed field " + issue.path + ": " + issue.message)
+            problems = problems + _non_canonical("requires", pack.required_caps) + _non_canonical("provides", pack.provided_caps)
+            problems = problems + _dup_ids("requires", pack.required_caps) + _dup_ids("provides", pack.provided_caps)
+            (pack, problems)
+        case Err(e):
+            (_empty_pack(), ["DPK-000 manifest is not valid SDN: " + e.to_text()])
+
+fn _unquote(s: text) -> text:
+    s.trim().replace("\"", "")
+
+# Owned rows of the capability-owner registry text, ids canonicalised with
+# `capability_id_canonical`. An unparsable or table-less registry yields no
+# owners; `domain_pack_validate` refuses that (DPK-006), never "nothing owned".
+fn registry_owners(src: text) -> [CapOwner]:
+    var out: [CapOwner] = []
+    match sdn_parse(src):
+        case Ok(v):
+            match v.get("capabilities"):
+                case Some(SdnValue.Table(headers, rows)):
+                    for row in rows:
+                        if row.len() >= 3:
+                            val status = _unquote(row[1].as_str() ?? "")
+                            if status == "owned":
+                                out.push(CapOwner(id: capability_id_canonical(_unquote(row[0].as_str() ?? "")), owner: _unquote(row[2].as_str() ?? "")))
+                case _:
+                    out = out
+        case Err(_):
+            out = out
+    out
+
+fn _owner_of(owners: [CapOwner], id: text) -> text:
+    val c = capability_id_canonical(id)
+    for o in owners:
+        if o.id == c:
+            return o.owner
+    ""
+
+# Validate a parsed pack against the registry owners. Empty list = valid.
+fn domain_pack_validate(pack: DomainPack, owners: [CapOwner]) -> [text]:
+    if owners.len() == 0:
+        return ["DPK-006 registry has no owned capabilities (empty, unparsable or no capabilities table)"]
+    var problems: [text] = []
+    for id in pack.required_caps:
+        if _owner_of(owners, id) == "":
+            problems.push("DPK-002 unknown capability " + id)
+    for id in pack.provided_caps:
+        val owner = _owner_of(owners, id)
+        if owner != "":
+            problems.push("DPK-003 reimplements registered capability " + id + " (owner " + owner + ")")
+    problems
+
+# The public entry point: every parse problem plus every validation problem.
+fn domain_pack_load_and_validate(pack_src: text, registry_src: text) -> (DomainPack, [text]):
+    val parsed = domain_pack_parse(pack_src)
+    (parsed.0, parsed.1 + domain_pack_validate(parsed.0, registry_owners(registry_src)))
