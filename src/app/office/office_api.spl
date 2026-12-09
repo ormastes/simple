@@ -24,7 +24,7 @@ use std.io_runtime.{read_file, write_file, file_exists}
 use common.rich_text.attributed_text.{RichDocument, DocBlock, BlockKind, TextSpan, InlineStyle}
 use app.office.file_formats.{parse_markdown_document, document_to_markdown, document_to_txt, parse_csv_sheet, sheet_to_csv, recalculate_formula_cells, parse_inline_spans}
 use app.office.sheets.spreadsheet.{Sheet, Workbook}
-use app.office.sheets.cell.{cell_display_text, CellValue, default_style}
+use app.office.sheets.cell.{Cell, cell_display_text, CellValue, default_style}
 use app.office.sheets.workbook_codec.{workbook_save}
 use app.office.slides.slide.{Slide, SlideElementKind, SlideLayout, blank_slide, add_text_box}
 use app.office.slides.deck_format.{parse_deck, deck_to_text}
@@ -334,8 +334,14 @@ fn macro_save_deck(deck: [Slide], path: text) -> bool:
 # -------------------------------------------------------------------------
 
 fn calc_all_features() -> [text]:
-    """Every Calc model feature, in the fixed order dropped lists use."""
-    ["multiple_sheets", "formulas", "cell_styles", "hidden_rows"]
+    """Every Calc model feature, in the fixed order dropped lists use.
+    Detected from content actually present: `workbook_title` = a title other
+    than "" / the "Untitled Spreadsheet" default; `sheet_name` = a sheet name
+    other than the one the CSV reader assigns on load (the file path or its
+    basename); `cell_types` = a non-formula cell whose type or text would not
+    survive a CSV reload (`Sheet.set_value` re-inference: an error cell, or
+    text such as "007" / "true" that reloads as a number / bool)."""
+    ["multiple_sheets", "formulas", "cell_styles", "hidden_rows", "workbook_title", "sheet_name", "cell_types"]
 
 fn calc_native_format() -> text:
     """The SDN workbook codec (.swbk) keeps every sheet and formula text."""
@@ -346,28 +352,62 @@ fn calc_export_formats() -> [text]:
 
 fn calc_format_features(format: text) -> [text]:
     """Features the format's exporter represents. xlsx/ods/fods write one
-    sheet (the active one) with <f>/table:formula; none of the exporters
-    reached here writes CellStyle or hidden rows; csv writes display text."""
+    sheet (the active one, under its name) with typed cells and
+    <f>/table:formula but no workbook title; none of the exporters reached
+    here writes CellStyle or hidden rows; csv writes display text only (no
+    title, sheet name or cell types)."""
     if format == "swbk":
-        return ["multiple_sheets", "formulas"]
+        return ["multiple_sheets", "formulas", "workbook_title", "sheet_name", "cell_types"]
     if format == "xlsx" or format == "ods" or format == "fods":
-        return ["formulas"]
+        return ["formulas", "sheet_name", "cell_types"]
     []
 
-fn calc_workbook_features(workbook: Workbook) -> [text]:
-    """Features the workbook actually uses, in `calc_all_features` order."""
+fn _cell_kind_tag(v: CellValue) -> text:
+    match v:
+        CellValue.Empty: return "empty"
+        CellValue.TextVal(value): return "text"
+        CellValue.NumberVal(value): return "number"
+        CellValue.BoolVal(value): return "bool"
+        CellValue.FormulaVal(expr, cached_display): return "formula"
+        CellValue.ErrorVal(message): return "error"
+
+fn _csv_reload_keeps_cell(cell: Cell) -> bool:
+    """True when the cell's display text, re-read the way parse_csv_sheet
+    reads it, yields the same type and text."""
+    val display = cell_display_text(cell)
+    if display == "":
+        return true
+    var probe = Sheet.new("probe")
+    probe.set_value("A1", display)
+    val back = probe.get_cell("A1")
+    _cell_kind_tag(back.value) == _cell_kind_tag(cell.value) and cell_display_text(back) == display
+
+fn _path_basename(path: text) -> text:
+    val parts = path.split("/")
+    parts[parts.len() - 1]
+
+fn calc_workbook_features(workbook: Workbook, path: text) -> [text]:
+    """Features the workbook actually uses, in `calc_all_features` order.
+    `path` is the save target: the CSV reader names the reloaded sheet after
+    it, so a sheet already carrying that name loses nothing."""
     var used: [text] = []
     if workbook.sheets.len() > 1:
         used.push("multiple_sheets")
+    if workbook.title != "" and workbook.title != "Untitled Spreadsheet":
+        used.push("workbook_title")
     val plain = default_style()
     for sheet in workbook.sheets:
+        if sheet.name != path and sheet.name != _path_basename(path):
+            used.push("sheet_name")
         if sheet.hidden_rows.len() > 0:
             used.push("hidden_rows")
         for key in sheet.cells.keys():
             val cell = sheet.get_cell(key)
             match cell.value:
                 CellValue.FormulaVal(expr, cached_display): used.push("formulas")
-                _: used.push("")
+                _:
+                    if not _csv_reload_keeps_cell(cell):
+                        used.push("cell_types")
             val st = cell.style
             if st.bold != plain.bold or st.italic != plain.italic or st.align != plain.align or st.format != plain.format:
                 used.push("cell_styles")
@@ -377,10 +417,10 @@ fn calc_workbook_features(workbook: Workbook) -> [text]:
             out.push(f)
     out
 
-fn calc_dropped_features(workbook: Workbook, format: text) -> [text]:
+fn calc_dropped_features(workbook: Workbook, format: text, path: text) -> [text]:
     val supported = calc_format_features(format)
     var dropped: [text] = []
-    for f in calc_workbook_features(workbook):
+    for f in calc_workbook_features(workbook, path):
         if not supported.contains(f):
             dropped.push(f)
     dropped
@@ -406,7 +446,7 @@ fn calc_save_as(workbook: Workbook, path: text, format: text, allow_lossy: bool)
     with no exporter (e.g. pdf)."""
     if not calc_export_formats().contains(format):
         return Err(WriterSaveError.UnsupportedFormat(format: format))
-    val dropped = calc_dropped_features(workbook, format)
+    val dropped = calc_dropped_features(workbook, format, path)
     if dropped.len() > 0 and not allow_lossy:
         return Err(WriterSaveError.LossySave(dropped: dropped))
     if not _calc_write(workbook, path, format):

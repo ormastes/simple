@@ -1,0 +1,69 @@
+"""
+## Purpose and audience
+CSV export must round-trip what it writes: RFC 4180 quoting for fields that
+hold a comma, a double quote or a line break, and cell positions kept by
+emitting from A1 (leading empty rows and columns) rather than from the used
+range's top-left corner. Audience: office app and macro authors exporting
+sheets to CSV.
+## Operator workflow
+bin/simple run test/01_unit/app/office/calc_csv_roundtrip_spec.spl
+## Compatibility and limitations
+CSV carries display text of the active sheet only; a custom workbook title,
+a sheet name other than the reload name, and cells whose type changes on
+reload are declared dropped by `calc_save_as`.
+## Verification guidance and troubleshooting
+Writer: `sheet_to_csv`; reader: `parse_csv_sheet`, both in
+src/app/office/file_formats.spl.
+"""
+# @manual_section: calc-csv-roundtrip
+
+use std.spec
+use std.io_runtime.{env_get, mkdir_p, file_exists, file_delete, read_file}
+use app.office.sheets.spreadsheet.{Sheet, Workbook}
+use app.office.sheets.cell.{cell_display_text}
+use app.office.file_formats.{parse_csv_sheet, sheet_to_csv}
+use app.office.office_api.{calc_save_as}
+
+fn _scratch(name: text) -> text:
+    val t = env_get("TEMP")
+    val base = if t != "": t else: "/tmp"
+    val dir = "{base}/simple_calc_csv_roundtrip"
+    mkdir_p(dir)
+    val path = "{dir}/{name}"
+    if file_exists(path):
+        file_delete(path)
+    path
+
+fn _tricky_sheet() -> Sheet:
+    var s = Sheet.new("people.csv")
+    s.set_value("C3", "Smith, John")
+    s.set_value("D3", "say \"hi\"")
+    s.set_value("C4", "line1\nline2")
+    s.set_value("E5", "42")
+    s
+
+fn _cells(sheet: Sheet) -> text:
+    val refs = ["A1", "C3", "D3", "C4", "E5"]
+    var out: [text] = []
+    for r in refs:
+        out.push("{r}=[{cell_display_text(sheet.get_cell(r))}]")
+    out.join(";")
+
+describe "Calc CSV export: quoting and positions round-trip":
+
+    it "quotes comma, quote and newline fields per RFC 4180 and pads from A1":
+        step("Serialize a sheet whose data starts at C3")
+        val csv = sheet_to_csv(_tricky_sheet())
+        step("Verify leading empty rows/columns and quoted fields")
+        expect(csv).to_equal(",,,,\n,,,,\n,,\"Smith, John\",\"say \"\"hi\"\"\",\n,,\"line1\nline2\",,\n,,,,42")
+
+    it "reloads comma, quote, newline and C3-anchored data exactly":
+        step("Save as CSV through calc_save_as and reload it")
+        val path = _scratch("people.csv")
+        val wb = Workbook(title: "", sheets: [_tricky_sheet()], active_sheet: 0)
+        val r = calc_save_as(wb, path, "csv", false)
+        expect(r.is_ok()).to_equal(true)  # lossless: text and numbers reload as themselves
+        val back = parse_csv_sheet(read_file(path), "people.csv")
+        step("Verify every cell lands at its original position with its text")
+        expect(_cells(back)).to_equal(_cells(_tricky_sheet()))
+        expect(_cells(back)).to_equal("A1=[];C3=[Smith, John];D3=[say \"hi\"];C4=[line1\nline2];E5=[42]")
