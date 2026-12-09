@@ -5,11 +5,35 @@ use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
 use app.llm_caret.messaging.composition.MessagingRuntime
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_read_regular_no_follow_bounded, file_fsync, directory_fsync}
 use std.io_runtime.cwd
+use std.common.crypto.sha256.sha256_text
 
 var lookups: i64 = 0
 var mismatch: text = ""
 var intent_root: text = ""
 var intent_calls: i64 = 0
+var expected_key: text = ""
+var expected_body_digest: text = ""
+var expected_intent_digest: text = ""
+var expected_principal: text = ""
+var expected_session: text = ""
+var expected_permit: text = ""
+var expected_generation: i64 = 0
+var expected_policy: i64 = 0
+val EXPECTED_RESOURCE = "devhub.project.v1:4:team:4:left"
+val EXPECTED_OPERATION = "devhub.messenger.send"
+
+fn frame(value: text) -> text:
+    value.byte_len().to_text() + ":" + value
+
+fn expect_intent(session: AuthenticatedSessionV1, scope: DevHubProjectScopeV1, room: text, request: text, canonical_body: text):
+    expected_principal = session.principal.value
+    expected_session = session.session_id.value
+    expected_permit = "fixture-" + expected_principal
+    expected_generation = session.session_generation
+    expected_policy = scope.policy_revision
+    expected_key = "devhub-local-v1:" + sha256_text(frame(EXPECTED_RESOURCE) + frame(expected_principal) + frame("left-workspace") + frame(room) + frame(expected_principal) + frame(request))
+    expected_body_digest = sha256_text(canonical_body)
+    expected_intent_digest = sha256_text(frame(expected_key) + frame(expected_body_digest) + frame(expected_session) + frame(expected_permit) + frame(EXPECTED_OPERATION) + frame(EXPECTED_RESOURCE) + frame(expected_generation.to_text()) + frame(expected_policy.to_text()))
 
 fn lookup(scope: DevHubProjectScopeV1, principal: PrincipalId, room: text) -> Result<DevHubLocalRoomBindingV1, text>:
     lookups = lookups + 1
@@ -26,13 +50,21 @@ fn lookup(scope: DevHubProjectScopeV1, principal: PrincipalId, room: text) -> Re
 
 fn persist_intent(intent: DevHubLocalRoomIntentV1) -> Result<text, text>:
     intent_calls = intent_calls + 1
+    if intent.operation_key != expected_key or intent.body_sha256 != expected_body_digest or intent.intent_sha256 != expected_intent_digest or
+            intent.admission.principal.value != expected_principal or intent.admission.session_id.value != expected_session or
+            intent.admission.permit_id != expected_permit or intent.admission.project_id != "left" or
+            intent.admission.operation != EXPECTED_OPERATION or intent.admission.resource != EXPECTED_RESOURCE or
+            intent.admission.session_generation != expected_generation or intent.admission.policy_revision != expected_policy:
+        return Err("fixture_audit_golden_mismatch")
     if mismatch == "audit-fail": return Err("fixture_audit_refusal")
     val path = intent_root + "/" + intent.intent_sha256
-    val bytes = intent.intent_sha256 + "\n" + intent.operation_key + "\n" + intent.body_sha256 + "\n" + intent.admission.session_id.value + "\n" + intent.admission.permit_id
+    val bytes = intent.intent_sha256 + "\n" + intent.operation_key + "\n" + intent.body_sha256 + "\n" + intent.admission.session_id.value + "\n" + intent.admission.permit_id + "\n" + intent.admission.principal.value + "\n" + intent.admission.operation + "\n" + intent.admission.resource + "\n" + intent.admission.session_generation.to_text() + "\n" + intent.admission.policy_revision.to_text()
     if not file_create_exclusive(path, bytes):
         val prior = file_read_regular_no_follow_bounded(path, 4096)
         if prior.is_err() or prior.unwrap() != bytes: return Err("fixture_audit_conflict")
     if not file_fsync(path) or not directory_fsync(intent_root): return Err("fixture_audit_flush")
+    val persisted = file_read_regular_no_follow_bounded(path, 4096)
+    if persisted.is_err() or persisted.unwrap() != bytes: return Err("fixture_audit_readback")
     if mismatch == "audit-receipt": return Ok("wrong-intent")
     Ok(intent.intent_sha256)
 
@@ -91,21 +123,27 @@ fn main() -> i64:
     if observed_identity.unwrap().identity_id.value != "alice" or observed_identity.unwrap().workspace_id.value != "left-workspace":
         print "IDENTITY_ID=" + observed_identity.unwrap().identity_id.value + " WORKSPACE=" + observed_identity.unwrap().workspace_id.value
         return 46
-    val first = sender.send(authority, alice, scope, ap, 200, "room-key", "same-request", "hello Bob", lookup, persist_intent)
+    expect_intent(alice, scope, "left-room", "same-request", "hello Bob")
+    val first = sender.send(authority, alice, scope, ap, 200, "room-key", "same-request", "  hello Bob  ", lookup, persist_intent)
     if first.is_err():
         print "SEND=" + first.unwrap_err()
         return 14
     if first.unwrap().duplicate or first.unwrap().room_seq != 1: return 15
+    expect_intent(bob, scope, "left-room", "same-request", "hello Alice")
     val reply = sender.send(authority, bob, scope, bp, 201, "room-key", "same-request", "hello Alice", lookup, persist_intent)
     if reply.is_err() or reply.unwrap().duplicate or reply.unwrap().room_seq != 2 or reply.unwrap().message_id == first.unwrap().message_id: return 16
+    expect_intent(alice, scope, "left-second", "same-request", "second room")
     val second_room = sender.send(authority, alice, scope, ap, 201, "room-key-2", "same-request", "second room", lookup, persist_intent)
     if second_room.is_err() or second_room.unwrap().duplicate or second_room.unwrap().room_seq != 1 or second_room.unwrap().message_id == first.unwrap().message_id or second_room.unwrap().message_id == reply.unwrap().message_id: return 36
     val second_replay = sender.send(authority, alice, scope, ap, 202, "room-key-2", "same-request", "second room", lookup, persist_intent)
     if second_replay.is_err() or not second_replay.unwrap().duplicate or second_replay.unwrap().message_id != second_room.unwrap().message_id or second_replay.unwrap().room_seq != 1: return 37
+    expect_intent(alice, scope, "left-room", "same-request", "hello Bob")
     val replay = sender.send(authority, alice, scope, ap, 202, "room-key", "same-request", "hello Bob", lookup, persist_intent)
     if replay.is_err() or not replay.unwrap().duplicate or replay.unwrap().message_id != first.unwrap().message_id or replay.unwrap().room_seq != 1: return 17
+    expect_intent(alice, scope, "left-room", "same-request", "changed intent")
     val changed = sender.send(authority, alice, scope, ap, 203, "room-key", "same-request", "changed intent", lookup, persist_intent)
     if changed.is_ok() or changed.unwrap_err() != "local_room_intent_conflict": return 18
+    expect_intent(alice, scope, "left-room", "audit-control", "no effect")
     for mode in ["audit-fail", "audit-receipt"]:
         mismatch = mode
         val denied = sender.send(authority, alice, scope, ap, 203, "room-key", "audit-control", "no effect", lookup, persist_intent)
