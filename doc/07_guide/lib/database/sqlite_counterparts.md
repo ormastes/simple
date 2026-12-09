@@ -54,6 +54,12 @@ refers **only** to this column. It says nothing about SQL support in Simple.
 - **Use a distinct file path per test.** A shared `/tmp` path makes concurrent
   spec runs contend on `FileLock` (5-minute acquire).
 
+## Typed single-row updates and SQL parameter binding
+
+The synchronous `PureDatabase` owner exposes `update_value_by_key(table, key_col, key_val, col, value) -> Result<i64, DbError>`. For an existing unique primary key and a non-key column, the source selects the row by the explicit key value and updates that column with the separate value. Check the returned affected count: `Ok(1)` means one row was affected; `Ok(0)` is not successful modification. A closed database or invalid table/column is an error. Keep the operation within the caller's transaction when atomicity with other writes is required; an affected count does not itself establish a durable commit. Do not assume this helper updates every matching row for a nonunique `key_col`, or infer installed profile parity from the physical synchronous source.
+
+General SQL `UPDATE ... SET ... WHERE ...` has a separate positional parameter contract: the SET and WHERE placeholders bind their own values in statement occurrence order. At the December 9 review pin, the primary-key fast path reads the first parameter for a WHERE placeholder even when a SET placeholder precedes it. For `UPDATE mailbox_entries SET flags = ? WHERE uid = ?` and `[9, 1]`, that path can target UID 9 instead of UID 1. The [observed defect and required regression](../../../08_tracking/bug/pure_database_update_where_placeholder_offset_2026-12-09.md) remain open. Prefer explicit primary-key typed updates with affected-count and readback checks for this affected case until the SQL owner has a qualified correction. This is not a change to SQL semantics or a guarantee about all profiles.
+
 ## Related
 
 - Glossary entry: `doc/glossary.md` § *SQLite counterparts (pure-Simple SQL)*
