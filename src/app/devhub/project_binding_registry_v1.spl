@@ -1,0 +1,92 @@
+# Load once from operator-owned SDN bytes. The returned function captures the
+# index, exposing only exact lookups for the current authority-store realm.
+use app.devhub.project_authority_v1.DevHubProjectScopeV1
+use std.common.contracts.security.authority_v1.RealmId
+use std.common.sdn.strict_types_v1.SdnStrictLimitsV1
+use std.common.sdn.strict_v1.sdn_parse_strict_bytes_v1
+use std.common.sdn.value.SdnValue
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+
+pub struct DevHubResolvedProjectV1:
+    scope: DevHubProjectScopeV1
+    repository_id: text
+    wiki_owner_id: text
+    room_workspace_id: text
+
+pub type DevHubProjectBindingResolverV1 = fn(AuthorityStoreV1, text) -> Result<DevHubResolvedProjectV1, text>
+
+struct ProjectBindingRowV1:
+    realm: text
+    project_id: text
+    repository_id: text
+    wiki_owner_id: text
+    room_workspace_id: text
+
+# The operator profile uses exact ASCII identifiers. A leading alphanumeric
+# rules out dot components, and slash, backslash, colon and whitespace are
+# outside the alphabet. Never trim or case-fold an authority lookup.
+fn _binding_id_valid_v1(value: text) -> bool:
+    if value.byte_len() < 1 or value.byte_len() > 128: return false
+    for i in 0..value.byte_len():
+        val b = value.byte_at(i)
+        val alnum = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        if not alnum and (i == 0 or (b != 45 and b != 46 and b != 95)): return false
+    true
+
+fn _binding_id_v1(row: SdnValue, field: text) -> Result<text, text>:
+    match row.get(field):
+        case Some(SdnValue.String(value)):
+            if _binding_id_valid_v1(value): return Ok(value)
+            Err("project_binding_id")
+        case _: Err("project_binding_id")
+
+fn _binding_key_v1(realm: text, id: text) -> text:
+    realm + ":" + id
+
+fn _resolve_binding_v1(index: Dict<text, ProjectBindingRowV1>, store: AuthorityStoreV1, selector: text) -> Result<DevHubResolvedProjectV1, text>:
+    if store.policy_revision <= 0 or not _binding_id_valid_v1(store.realm) or not _binding_id_valid_v1(selector):
+        return Err("project_binding_unavailable")
+    val key = _binding_key_v1(store.realm, selector)
+    if not index.contains_key(key): return Err("project_binding_unavailable")
+    val row = index[key]
+    Ok(DevHubResolvedProjectV1(scope: DevHubProjectScopeV1(realm: RealmId(value: row.realm),
+        project_id: row.project_id, policy_revision: store.policy_revision), repository_id: row.repository_id,
+        wiki_owner_id: row.wiki_owner_id, room_workspace_id: row.room_workspace_id))
+
+pub fn devhub_project_binding_resolver_v1(bytes: [u8]) -> Result<DevHubProjectBindingResolverV1, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: 262144, max_depth: 4, max_nodes: 4096,
+        max_rows: 0, max_cells: 0, max_columns: 6)
+    val parsed = sdn_parse_strict_bytes_v1(bytes, limits)
+    if parsed.is_err(): return Err("project_binding_syntax")
+    val root = parsed.unwrap().value
+    if not root.is_dict() or root.len() != 2: return Err("project_binding_schema")
+    match root.get("schema"):
+        case Some(SdnValue.String(version)):
+            if version != "devhub-project-bindings/1": return Err("project_binding_schema")
+        case _: return Err("project_binding_schema")
+    val rows = match root.get("bindings"):
+        case Some(SdnValue.Array(items)): items
+        case _: return Err("project_binding_schema")
+    if rows.len() > 256: return Err("project_binding_count")
+    var index: Dict<text, ProjectBindingRowV1> = {}
+    var owners: Dict<text, bool> = {}
+    for item in rows:
+        if not item.is_dict() or item.len() != 6: return Err("project_binding_schema")
+        val realm = _binding_id_v1(item, "realm")?
+        val selector = _binding_id_v1(item, "selector")?
+        val row = ProjectBindingRowV1(realm: realm, project_id: _binding_id_v1(item, "projectId")?,
+            repository_id: _binding_id_v1(item, "repositoryId")?, wiki_owner_id: _binding_id_v1(item, "wikiOwnerId")?,
+            room_workspace_id: _binding_id_v1(item, "roomWorkspaceId")?)
+        val key = _binding_key_v1(realm, selector)
+        if index.contains_key(key): return Err("project_binding_duplicate_selector")
+        # Project identities are realm-scoped. The other three domain owners
+        # receive plain IDs, so sharing one within its domain is ambiguous.
+        val reverse_keys = ["project:" + _binding_key_v1(realm, row.project_id), "repo:" + row.repository_id,
+            "wiki:" + row.wiki_owner_id, "workspace:" + row.room_workspace_id]
+        for owner in reverse_keys:
+            if owners.contains_key(owner): return Err("project_binding_duplicate_owner")
+            owners[owner] = true
+        index[key] = row
+    val resolve = fn(store: AuthorityStoreV1, selector: text) -> Result<DevHubResolvedProjectV1, text>:
+        _resolve_binding_v1(index, store, selector)
+    Ok(resolve)

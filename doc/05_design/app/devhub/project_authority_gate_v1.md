@@ -76,3 +76,43 @@ The public numeric fields deliberately preserve the existing SSOD
 `policy_revision` / `session_generation` and millisecond clock scalar
 contracts. The source carries narrow primitive-API allowances with these
 reasons; it does not introduce alternate units or a new authority encoding.
+
+### Operator project bindings
+
+The composition owner loads an entire trusted SDN document through
+`devhub_project_binding_resolver_v1` before handing out the resulting
+read-only resolver. The operator supplies the bytes through the local
+configuration boundary. Parsing bytes alone establishes syntax and mapping
+consistency. Selecting an operator file and installing its resolver belong
+to the composition owner.
+
+```sdn
+{schema: "devhub-project-bindings/1", bindings: [{realm: north, selector: main, projectId: first, repositoryId: repo-first, wikiOwnerId: wiki-first, roomWorkspaceId: space-first}]}
+```
+
+The strict SDN decoder rejects malformed UTF-8, duplicate fields and
+oversized input. The schema accepts exactly the two document fields and
+six row fields above, at most 256 bindings, and at most 262144 input bytes.
+IDs contain 1–128 ASCII bytes. Each begins with a letter or digit and may
+then include letters, digits, periods, hyphens or underscores. Lookup
+preserves spelling and case. An empty registry resolves no projects.
+
+Loading builds an index of realm and selector pairs. Each project has one
+selector in its realm. Within their respective domains, each repository,
+wiki owner and room workspace belongs to a single registered project. Those
+owners receive plain IDs, so their reverse checks span all registered realms.
+Duplicate mappings reject the entire document before a reader is returned.
+
+The resolver captures its index and returns a fresh result on each lookup.
+It takes the realm and current positive policy revision from the existing
+authority store. A selector supplies neither of those values. Equivalent
+selector names in two realms can resolve different bindings. The resulting
+`DevHubProjectScopeV1` goes to the existing authority gate, which rechecks
+the current session, permit and policy revision at operation admission.
+The stored domain IDs select owner lookups. Authentication, capabilities,
+mount paths, room membership and effect dispatch remain with their owners.
+
+The standalone fixture at `test/fixtures/devhub/project_binding_registry/main.spl`
+covers cross-realm selector reuse, multiple projects, policy changes,
+copy isolation, invalid fields, conflicting owners and both sides of the
+ID and row-count limits.

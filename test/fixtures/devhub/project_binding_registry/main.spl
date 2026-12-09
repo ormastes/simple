@@ -1,0 +1,75 @@
+use app.devhub.project_binding_registry_v1.{DevHubProjectBindingResolverV1, devhub_project_binding_resolver_v1}
+use std.common.base_encoding.utilities.text_to_bytes_linear
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+
+fn _row(realm: text, selector: text, project: text, repo: text, wiki: text, workspace: text) -> SdnValue:
+    SdnValue.Dict({"realm": SdnValue.String(realm), "selector": SdnValue.String(selector),
+        "projectId": SdnValue.String(project), "repositoryId": SdnValue.String(repo),
+        "wikiOwnerId": SdnValue.String(wiki), "roomWorkspaceId": SdnValue.String(workspace)})
+
+fn _load(rows: [SdnValue]) -> Result<DevHubProjectBindingResolverV1, text>:
+    val value = SdnValue.Dict({"schema": SdnValue.String("devhub-project-bindings/1"), "bindings": SdnValue.Array(rows)})
+    devhub_project_binding_resolver_v1(text_to_bytes_linear(sdn_encode_canonical(value)))
+
+fn main() -> i64:
+    val alpha = _row("north", "main", "first", "repo-first", "wiki-first", "space-first")
+    val beta = _row("north", "next", "second", "repo-second", "wiki-second", "space-second")
+    val foreign = _row("south", "main", "first", "repo-south", "wiki-south", "space-south")
+    val configured = _load([alpha, beta, foreign])
+    if configured.is_err(): return 20
+    val resolver = configured.unwrap()
+    var north = AuthorityStoreV1.new("north")
+    val south = AuthorityStoreV1.new("south")
+    val first = resolver(north, "main").unwrap()
+    if first.scope.realm.value != "north" or first.scope.project_id != "first" or first.scope.policy_revision != north.policy_revision: return 1
+    if first.repository_id != "repo-first" or first.wiki_owner_id != "wiki-first" or first.room_workspace_id != "space-first": return 2
+    var changed_result = first
+    changed_result.repository_id = "other-repo"
+    if resolver(north, "main").unwrap().repository_id != "repo-first": return 21
+    val second = resolver(north, "next").unwrap()
+    if second.scope.project_id != "second" or second.repository_id != "repo-second" or second.wiki_owner_id != "wiki-second" or second.room_workspace_id != "space-second": return 3
+    val third = resolver(south, "main").unwrap()
+    if third.scope.realm.value != "south" or third.scope.project_id != "first" or third.repository_id != "repo-south" or third.wiki_owner_id != "wiki-south" or third.room_workspace_id != "space-south": return 4
+    if resolver(south, "next").unwrap_err() != "project_binding_unavailable" or resolver(north, "MAIN").is_ok(): return 5
+    val missing = AuthorityStoreV1.new("elsewhere")
+    if resolver(missing, "main").is_ok() or resolver(north, "../main").is_ok(): return 6
+    north.policy_revision = first.scope.policy_revision + 1
+    if resolver(north, "main").unwrap().scope.policy_revision != north.policy_revision: return 7
+    north.policy_revision = 0
+    if resolver(north, "main").is_ok(): return 8
+
+    if _load([alpha, alpha]).unwrap_err() != "project_binding_duplicate_selector": return 9
+    val other = _row("north", "main", "other", "repo-other", "wiki-other", "space-other")
+    if _load([alpha, other]).unwrap_err() != "project_binding_duplicate_selector": return 10
+    val owner_conflicts = [_row("north", "alias", "first", "other-repo", "other-wiki", "other-space"),
+        _row("south", "other", "other", "repo-first", "other-wiki", "other-space"),
+        _row("south", "other", "other", "other-repo", "wiki-first", "other-space"),
+        _row("south", "other", "other", "other-repo", "other-wiki", "space-first")]
+    for duplicate in owner_conflicts:
+        if _load([alpha, duplicate]).unwrap_err() != "project_binding_duplicate_owner": return 11
+    for bad in ["", " main", ".", "..", "a/b", "a\\b", "a:b", "a b", "röom"]:
+        if _load([_row("north", "next", "second", "repo-second", bad, "space-second")]).unwrap_err() != "project_binding_id": return 12
+    var longest = ""
+    for n in 0..128:
+        longest = longest + "x"
+    val maximum_id = _load([_row("north", longest, "long", "r", "w", "s")]).unwrap()
+    if maximum_id(AuthorityStoreV1.new("north"), longest).unwrap().scope.project_id != "long": return 22
+    if _load([_row("north", longest + "x", "long", "r", "w", "s")]).unwrap_err() != "project_binding_id": return 23
+    val wire = sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("devhub-project-bindings/1"), "bindings": SdnValue.Array([alpha])}))
+    if devhub_project_binding_resolver_v1(text_to_bytes_linear(wire.replace("repositoryId:", "policyRevision:"))).is_ok(): return 13
+    if devhub_project_binding_resolver_v1(text_to_bytes_linear(wire.replace("repositoryId:", "wikiOwnerId:"))).unwrap_err() != "project_binding_syntax": return 14
+    if devhub_project_binding_resolver_v1(text_to_bytes_linear(wire.replace("schema:", "extra: 1, schema:"))).unwrap_err() != "project_binding_schema": return 15
+    if devhub_project_binding_resolver_v1(text_to_bytes_linear(wire.replace("devhub-project-bindings/1", "devhub-project-bindings/2"))).is_ok(): return 16
+    if devhub_project_binding_resolver_v1([255u8]).is_ok(): return 17
+    var many: [SdnValue] = []
+    for n in 0..256:
+        val id = "p" + n.to_text()
+        many.push(_row("bounded", id, id, id, id, id))
+    val at_limit = _load(many).unwrap()
+    if at_limit(AuthorityStoreV1.new("bounded"), "p255").unwrap().scope.project_id != "p255": return 18
+    many.push(_row("bounded", "next", "next", "next", "next", "next"))
+    if _load(many).unwrap_err() != "project_binding_count": return 19
+    print "DevHub project bindings resolved exact scoped owners, current policy, duplicate and malformed controls"
+    0
