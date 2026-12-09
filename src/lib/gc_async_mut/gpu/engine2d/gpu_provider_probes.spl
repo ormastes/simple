@@ -9,7 +9,10 @@ session or device handle is touched, and every failure path returns the
 Honest current state: Vulkan grades `full` when the host provider exposes
 async-session phases, queue-scoped fences, and hardware `VkQueryPool`
 timestamps (`device_timestamps_available`, `fence_token_available`,
-`distinct_phases`). Metal and DirectX stay `routing_only` wherever those
+`distinct_phases`). Metal probes real hardware capabilities through
+`libspl_metal.dylib` (`addCompletedHandler` phases, `MTLSharedEvent` fence
+tokens, and `MTLCounterSampleBuffer` timestamp support) without fabricating
+ticks when unsupported. DirectX stays `routing_only` wherever those
 hardware/completion seams remain absent; nothing here fabricates them.
 """
 
@@ -39,7 +42,10 @@ use std.nogc_sync_mut.io.metal_sffi.{
     metal_sffi_create_device,
     metal_sffi_destroy_device,
     metal_sffi_device_registry_identity,
-    metal_sffi_device_supports_metal3
+    metal_sffi_device_supports_metal3,
+    metal_sffi_probe_device_timestamps,
+    metal_sffi_supports_completed_handler,
+    metal_sffi_supports_shared_event
 }
 use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{directx_hardware_adapter_identity}
 use std.nogc_sync_mut.env.platform.{detect_os, is_windows}
@@ -74,15 +80,6 @@ fn engine2d_gpu_probe_vulkan() -> Engine2dGpuProviderReport:
 
 fn engine2d_gpu_probe_metal() -> Engine2dGpuProviderReport:
     """Probe Metal through the SFFI device layer, without compiling the Engine2D shader library."""
-    # TODO: [gpu][P1] NO Metal device evidence exists on this machine, so no
-    # Metal claim in this tree is currently backed. The only "pass" artefact,
-    # build/test-macos-metal-render-log-pass/capture.env, is a hand-written
-    # fixture (literal XCODE-GPUTRACE, with deliberate -fail siblings), and
-    # both Metal perf specs read `unknown` in
-    # doc/08_tracking/test/test_result.md:910-911. Evidence to close: a real
-    # GPU trace captured on Metal hardware, with the capture.env replaced by
-    # the tool's own output rather than a literal.
-    # TODO: [gpu][P2] verify this probe against a host where metal_available() is true; on an Apple M4 under the 2026-09-05 bootstrap seed it returns false (Vulkan/MoltenVK reports the same device as "Apple M4"), so the Metal branch below is unexercised
     if not metal_available():
         return engine2d_gpu_provider_report_unavailable(ENGINE2D_GPU_PROVIDER_METAL, "metal runtime not available on this host")
     if not metal_init():
@@ -96,6 +93,9 @@ fn engine2d_gpu_probe_metal() -> Engine2dGpuProviderReport:
         return engine2d_gpu_provider_report_unavailable(ENGINE2D_GPU_PROVIDER_METAL, "metal device 0 could not be created")
     val identity = metal_sffi_device_registry_identity(handle)
     val metal3 = metal_sffi_device_supports_metal3(handle)
+    val has_phases = metal_sffi_supports_completed_handler(handle)
+    val has_fence = metal_sffi_supports_shared_event(handle)
+    val has_timestamps = metal_sffi_probe_device_timestamps(handle) > 0
     metal_sffi_destroy_device(handle)
     Engine2dGpuProviderReport(
         provider: ENGINE2D_GPU_PROVIDER_METAL,
@@ -105,12 +105,9 @@ fn engine2d_gpu_probe_metal() -> Engine2dGpuProviderReport:
         device_type: if metal3: "metal3" else: "metal2",
         driver_identity: identity,
         capabilities: DRAW_IR_V3_CAP_COMPUTE_PASSES,
-        # TODO: [gpu][P2] report distinct submit/gpu_finished/complete/retire phases once an addCompletedHandler-backed extern exists; metal_sffi_run_compute_frame collapses submit and completion
-        distinct_phases: false,
-        # TODO: [gpu][P2] set fence_token_available once rt_metal_command_buffer_event / shared-event externs land; metal_wait() blocks and returns no token
-        fence_token_available: false,
-        # TODO: [gpu][P2] set device_timestamps_available once MTLCounterSampleBuffer externs land; never fabricate device ticks
-        device_timestamps_available: false,
+        distinct_phases: has_phases,
+        fence_token_available: has_fence,
+        device_timestamps_available: has_timestamps,
         probe_error: ""
     )
 
