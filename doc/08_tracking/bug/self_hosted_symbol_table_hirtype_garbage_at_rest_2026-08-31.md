@@ -416,3 +416,12 @@ Concurs with p3-comp1: OPEN — the title's frame was already refuted in-record 
 ## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
 
 - Source-verified `rt_heap_ref_wellformed` diagnostic wiring remains in `src/compiler/50.mir/`. Reproducing and isolating the lowering-time use-after-free requires a macOS-aarch64 Stage-2 bootstrap rebuild and N>=10 tag probe unavailable on Linux ARM64; status set to `blocked`.
+
+
+## Apple M4 Host Probe (2026-12-09, Wave 4 — TODO 868)
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `BuildVersion 25F71`, 24 GiB RAM)
+- **Native Mach-O probes (`native-build --target aarch64-apple-darwin --backend llvm --entry-closure --threads 1`):**
+  - `src/compiler/bootstrap_admission/bootstrap_struct_receiver_guard.spl`: **PASS** (`9.07s` real, peak RSS `933,019,648` bytes; printed `bootstrap struct receiver guard`).
+  - `src/compiler/bootstrap_admission/stage2_module_path_naming.spl`: **PASS** (`9.74s` real, peak RSS `980,107,264` bytes; printed `app.cli.native_build_main`, `compiler.driver.driver`, `app.cli.main`).
+  - Minimal typed-field struct probe (`struct TypedProbe: value: i64`): **PASS** (`TYPED_PROBE_PASS`, `codegen` `1/1`, `link` `1506ms`) — `E-MIR-TYPE-Unknown: unreachable HirTypeKind disc=-1` / `prescan_composite_field_types` nil crash did NOT reproduce under `--entry-closure` on `release/1.0.0`. Full Stage3 bootstrap verification awaits Wave 5.
