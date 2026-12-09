@@ -2,9 +2,47 @@
 """Regression spec for native_owned_process exit-code and capture classification."""
 
 use std.spec.{describe, it, expect}
-use std.nogc_sync_mut.io.resource_scope.{ExecutionResourceClass}
-use std.nogc_sync_mut.test_runner.native_owned_process.{run_scoped_child, scoped_cpu_budget_ms}
+use std.nogc_sync_mut.io.resource_scope.{
+    ExecutionResourceClass, ExecutionScopeResult, ObservedProcessResult
+}
+use std.nogc_sync_mut.io.process_completion.{ProcessCompletionV1}
+use std.nogc_sync_mut.test_runner.native_owned_process.{
+    run_scoped_child, classify_scoped_child_scope, scoped_cpu_budget_ms
+}
 use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.common.perf.execution_metrics.{
+    ResourceUsage, ResourceBudget, BudgetDecision, DecisionStatus,
+    MetricDurationMs, MetricByteCount, MetricProcessCount,
+    MetricSignalNumber, MetricExitCode, ResourceEvidenceQuality, TerminationCause
+}
+
+fn _make_usage(exit_code: i64, termination: TerminationCause, signal: i64) -> ResourceUsage:
+    ResourceUsage(
+        wall_ms: MetricDurationMs(value: 12),
+        user_cpu_ms: MetricDurationMs(value: 5),
+        system_cpu_ms: MetricDurationMs(value: 2),
+        peak_tree_charge_bytes: MetricByteCount(value: 0),
+        peak_direct_child_rss_bytes: MetricByteCount(value: 0),
+        heap_live_end_bytes: MetricByteCount(value: 0),
+        heap_peak_bytes: MetricByteCount(value: 0),
+        io_read_bytes: MetricByteCount(value: 0),
+        io_write_bytes: MetricByteCount(value: 0),
+        pids_peak: MetricProcessCount(value: 1),
+        evidence_quality: ResourceEvidenceQuality.ExactDirectChild,
+        termination: termination,
+        signal: MetricSignalNumber(value: signal),
+        exit_code: MetricExitCode(value: exit_code)
+    )
+
+fn _empty_budget() -> ResourceBudget:
+    ResourceBudget(
+        max_wall_ms: 5000, max_cpu_ms: 0,
+        max_tree_charge_bytes: 0, max_direct_child_rss_bytes: 0,
+        max_io_read_bytes: 0, max_io_write_bytes: 0,
+        max_pids: 0, max_fds: 0)
+
+fn _pass_decision() -> BudgetDecision:
+    BudgetDecision(status: DecisionStatus.Pass, reason: "")
 
 describe "native_owned_process scoped child classification":
     it "surfaces non-zero exit code and stderr instead of exit=-1 infrastructure":
@@ -35,3 +73,91 @@ describe "native_owned_process scoped child classification":
         expect(scoped_cpu_budget_ms(120000, 30000)).to_equal(120000)
         expect(scoped_cpu_budget_ms(10000, 30000)).to_equal(30000)
         expect(scoped_cpu_budget_ms(10000, 0)).to_equal(0)
+
+    it "preserves non-negative producer exit and stderr even when InfrastructureFailure is set":
+        val scoped = ExecutionScopeResult(
+            process: ObservedProcessResult(
+                stdout: "compiled partial",
+                stderr: "MIR error: unresolved method call",
+                usage: _make_usage(9, TerminationCause.InfrastructureFailure, 0),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                runtime_error: 5),
+            budget_decision: _pass_decision())
+        val child = classify_scoped_child_scope(scoped, _empty_budget())
+        expect(child.result.exit_code).to_equal(9)
+        expect(child.result.limit_exceeded).to_equal(false)
+        expect(child.result.limit_type).to_equal("")
+        expect(child.result.stderr).to_contain("unresolved method call")
+
+    it "recovers real exit code from completion receipt when usage exit_code is -1":
+        val receipt = ProcessCompletionV1(
+            pid: 4242,
+            process_generation: 1,
+            exit_code: 2,
+            signal_number: 0,
+            tree_reaped: true,
+            timed_out: false,
+            cancelled: false,
+            stdout_digest: "",
+            stderr_digest: "",
+            transport_execution_digest: "")
+        val scoped = ExecutionScopeResult(
+            process: ObservedProcessResult(
+                stdout: "",
+                stderr: "ld: undefined symbol rt_missing",
+                usage: _make_usage(-1, TerminationCause.InfrastructureFailure, 0),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                runtime_error: 5,
+                completion: Some(receipt)),
+            budget_decision: _pass_decision())
+        val child = classify_scoped_child_scope(scoped, _empty_budget())
+        expect(child.result.exit_code).to_equal(2)
+        expect(child.result.limit_exceeded).to_equal(false)
+        expect(child.result.limit_type).to_equal("")
+        expect(child.result.stderr).to_contain("undefined symbol")
+
+    it "surfaces 128 + signal when TerminationCause.Signal has exit_code -1":
+        val scoped = ExecutionScopeResult(
+            process: ObservedProcessResult(
+                stdout: "",
+                stderr: "fatal crash tail",
+                usage: _make_usage(-1, TerminationCause.Signal, 11),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                runtime_error: 0),
+            budget_decision: _pass_decision())
+        val child = classify_scoped_child_scope(scoped, _empty_budget())
+        expect(child.result.exit_code).to_equal(139)
+        expect(child.result.limit_exceeded).to_equal(false)
+        expect(child.result.limit_type).to_equal("")
+
+    it "keeps infrastructure classification when no child exit was observed or ulimit failed (125)":
+        val no_exit = ExecutionScopeResult(
+            process: ObservedProcessResult(
+                stdout: "",
+                stderr: "",
+                usage: _make_usage(-1, TerminationCause.InfrastructureFailure, 0),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                runtime_error: 5),
+            budget_decision: _pass_decision())
+        val c1 = classify_scoped_child_scope(no_exit, _empty_budget())
+        expect(c1.result.exit_code).to_equal(-1)
+        expect(c1.result.limit_exceeded).to_equal(true)
+        expect(c1.result.limit_type).to_equal("infrastructure")
+
+        val ulimit_fail = ExecutionScopeResult(
+            process: ObservedProcessResult(
+                stdout: "",
+                stderr: "ulimit failed",
+                usage: _make_usage(125, TerminationCause.InfrastructureFailure, 0),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                runtime_error: 125),
+            budget_decision: _pass_decision())
+        val c2 = classify_scoped_child_scope(ulimit_fail, _empty_budget())
+        expect(c2.result.exit_code).to_equal(125)
+        expect(c2.result.limit_exceeded).to_equal(true)
+        expect(c2.result.limit_type).to_equal("infrastructure")
