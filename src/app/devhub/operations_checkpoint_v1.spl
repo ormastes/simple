@@ -1,7 +1,7 @@
 # A11 checkpoint bundle codec. The service composition owner collects only
 # quiesced, authorized files from their writers; the codec does not read
 # arbitrary filesystem paths or restore into a live installation.
-use std.common.archive.ustar.{UstarFile, ustar_write, ustar_read}
+use std.common.archive.ustar.{UstarFile, ustar_write, ustar_read, ustar_decode_header}
 use std.common.base_encoding.utilities.text_to_bytes_linear
 use std.common.crypto.sha256.sha256_bytes
 use std.common.binary_inspect.bytes_to_hex_canonical
@@ -63,6 +63,7 @@ fn _checkpoint_validate(value: DevHubCheckpointV1) -> Result<[DevHubCheckpointMe
     if not _checkpoint_token(value.checkpoint_id, 128) or not _checkpoint_token(value.source_revision, 128): return Err("checkpoint_identity_invalid")
     if value.members.len() < 1 or value.members.len() > DEVHUB_CHECKPOINT_MAX_FILES_V1: return Err("checkpoint_member_bound")
     var by_path: Dict<text, DevHubCheckpointMemberV1> = {}
+    var regular_ancestors: Dict<text, bool> = {}
     var owner_schema: Dict<text, text> = {}
     var bytes = 0
     for member in value.members:
@@ -74,6 +75,13 @@ fn _checkpoint_validate(value: DevHubCheckpointV1) -> Result<[DevHubCheckpointMe
         owner_schema[member.owner] = member.schema_revision
         val path = _checkpoint_archive_path(member)
         if by_path.contains_key(path): return Err("checkpoint_duplicate_member")
+        if regular_ancestors.contains_key(path): return Err("checkpoint_file_tree_conflict")
+        val parts = path.split("/")
+        var prefix = ""
+        for i in 0..parts.len() - 1:
+            prefix = if prefix == "": parts[i] else: prefix + "/" + parts[i]
+            if by_path.contains_key(prefix): return Err("checkpoint_file_tree_conflict")
+            regular_ancestors[prefix] = true
         by_path[path] = member
     var ordered: [DevHubCheckpointMemberV1] = []
     for path in by_path.keys().sort():
@@ -123,10 +131,43 @@ fn _checkpoint_wire_equal(bytes: [u8], text_value: text) -> bool:
         if bytes[i].to_i64() != text_value.byte_at(i): return false
     true
 
+# Cold backup verification does a header-only preflight before the existing
+# buffered reader. It copies at most one 512-byte header at a time and skips
+# payload bytes by checked offsets; the shared reader then validates all
+# padding, terminators and regular-member uniqueness before returning data.
+fn _checkpoint_preflight_headers(bytes: [u8]) -> Result<bool, text>:
+    val length = bytes.len()
+    if length < 1024 or length > DEVHUB_CHECKPOINT_MAX_ARCHIVE_BYTES_V1 or length % 512 != 0: return Err("checkpoint_archive_bound")
+    var start = 0
+    var ordinal = 0
+    while start <= length - 512:
+        var header: [u8] = []
+        var zero = true
+        for offset in start..start + 512:
+            val byte = bytes[offset]
+            if byte != 0u8: zero = false
+            header.push(byte)
+        if zero: return Ok(true)
+        if ordinal > DEVHUB_CHECKPOINT_MAX_FILES_V1: return Err("checkpoint_member_bound")
+        val entry = ustar_decode_header(header)?
+        if ordinal == 0:
+            if entry.path != DEVHUB_CHECKPOINT_METADATA_V1 or entry.mode != DEVHUB_CHECKPOINT_PRIVATE_MODE_V1: return Err("checkpoint_metadata_missing")
+            if entry.size > DEVHUB_CHECKPOINT_MAX_METADATA_BYTES_V1: return Err("checkpoint_metadata_bound")
+        elif entry.size > DEVHUB_CHECKPOINT_MAX_FILE_BYTES_V1:
+            return Err("checkpoint_file_bound")
+        val payload_start = start + 512
+        if entry.size < 0: return Err("checkpoint_file_bound")
+        val padding = (512 - entry.size % 512) % 512
+        if entry.size + padding > length - payload_start: return Err("checkpoint_archive_truncated")
+        start = payload_start + entry.size + padding
+        ordinal = ordinal + 1
+    Err("checkpoint_archive_truncated")
+
 # trusted_sha256/checkpoint/source must come from the separately retained
 # operator receipt, not the archive itself. No unverified member is released.
 pub fn devhub_checkpoint_verify_v1(bytes: [u8], trusted_sha256: text, expected_checkpoint: text, expected_source: text) -> Result<DevHubCheckpointV1, text>:
     if bytes.len() > DEVHUB_CHECKPOINT_MAX_ARCHIVE_BYTES_V1 or _checkpoint_sha256(bytes)? != trusted_sha256: return Err("checkpoint_archive_digest")
+    _checkpoint_preflight_headers(bytes)?
     val files = ustar_read(bytes, DEVHUB_CHECKPOINT_MAX_ARCHIVE_BYTES_V1, DEVHUB_CHECKPOINT_MAX_FILES_V1 + 1)?
     if files.len() < 2 or files[0].path != DEVHUB_CHECKPOINT_METADATA_V1 or files[0].mode != DEVHUB_CHECKPOINT_PRIVATE_MODE_V1: return Err("checkpoint_metadata_missing")
     val manifest_bytes = files[0].data

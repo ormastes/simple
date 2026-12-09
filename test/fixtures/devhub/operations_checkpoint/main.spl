@@ -1,5 +1,5 @@
 use app.devhub.operations_checkpoint_v1.*
-use std.common.archive.ustar.{UstarFile, ustar_read, ustar_write}
+use std.common.archive.ustar.{UstarFile, UstarEntryHeader, ustar_read, ustar_write, ustar_encode_header}
 use std.common.crypto.sha256.sha256_bytes
 use std.common.binary_inspect.bytes_to_hex_canonical
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_read_regular_no_follow_bounded_bytes}
@@ -20,6 +20,21 @@ fn sample() -> DevHubCheckpointV1:
         member("messenger", "2", "room.db", [66u8, 67u8]),
         member("tracker", "1", "identities", [])
     ])
+
+# Header-only malformed fixture: size refusal must occur before any
+# declared large member is copied or hashed. Actual bytes remain small.
+fn oversized_header(metadata: bool) -> [u8]:
+    var out: [u8] = []
+    if not metadata:
+        val first = ustar_encode_header(UstarEntryHeader(path: "checkpoint.sdn", mode: 384, size: 1)).unwrap()
+        for b in first: out.push(b)
+        for i in 0..512: out.push(0u8)
+    val path = if metadata: "checkpoint.sdn" else: "payload/tracker/rows"
+    val size = if metadata: 262145 else: 4194305
+    val last = ustar_encode_header(UstarEntryHeader(path: path, mode: 384, size: size)).unwrap()
+    for b in last: out.push(b)
+    for i in 0..1024: out.push(0u8)
+    out
 
 fn main() -> i64:
     var value = sample()
@@ -73,5 +88,22 @@ fn main() -> i64:
     value = sample()
     value.members.push(member("other", "1", "payload", [1u8]))
     if devhub_checkpoint_encode_v1(value).is_ok(): return 18
+    value = sample()
+    val ancestor = member("tracker", "1", "nested", [1u8])
+    val descendant = member("tracker", "1", "nested/leaf", [2u8])
+    value.members = [ancestor, descendant]
+    val forward = devhub_checkpoint_encode_v1(value)
+    if forward.is_ok() or forward.unwrap_err() != "checkpoint_file_tree_conflict": return 19
+    value.members = [descendant, ancestor]
+    val reverse = devhub_checkpoint_encode_v1(value)
+    if reverse.is_ok() or reverse.unwrap_err() != "checkpoint_file_tree_conflict": return 20
+    value.members = [descendant, member("tracker", "1", "nested/sibling", [3u8])]
+    if devhub_checkpoint_encode_v1(value).is_err(): return 21
+    val large_metadata = oversized_header(true)
+    val rejected_metadata = devhub_checkpoint_verify_v1(large_metadata, digest(large_metadata), "cp-1", "rev:1")
+    if rejected_metadata.is_ok() or rejected_metadata.unwrap_err() != "checkpoint_metadata_bound": return 22
+    val large_payload = oversized_header(false)
+    val rejected_payload = devhub_checkpoint_verify_v1(large_payload, digest(large_payload), "cp-1", "rev:1")
+    if rejected_payload.is_ok() or rejected_payload.unwrap_err() != "checkpoint_file_bound": return 23
     print "PASS canonical checkpoint archive, exact disk bytes, owner schema/generation and integrity refusal"
     0
