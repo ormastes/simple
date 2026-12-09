@@ -322,6 +322,30 @@ impl HmInferContext:
             case _:
                 self._subsume_fallback(expr, expected)
 
+    me _subsume_inferred(expr: HirExpr, inferred: HirType, expected: HirType) -> Result<(), TypeInferError>:
+        """Validate an already-synthesized expression type against `expected`."""
+        val expected_resolved: HirType = self.resolve(expected)
+        val expected_is_scalar = match expected_resolved.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char: true
+            case _: false
+        if expected_is_scalar:
+            val inferred_resolved = self.resolve(inferred)
+            val is_nil_literal = match expr.kind:
+                case NilLit: true
+                case _: false
+            val inferred_is_optional = match inferred_resolved.kind:
+                case Optional(_): true
+                case _: false
+            if is_nil_literal or inferred_is_optional:
+                val what = if is_nil_literal: "nil" else: "optional value of type '{inferred_resolved.kind}'"
+                self.error(TypeInferError.Other(
+                    "{what} cannot flow into the non-optional scalar type '{expected_resolved.kind}' (a non-optional scalar never compares equal to nil); declare the parameter/binding/field as '{expected_resolved.kind}?' to keep nil as a distinct value",
+                    expr.span))
+                # Yield the declared type so the enclosing check stays
+                # silent after this diagnostic (same as infer_return).
+                return Ok(())
+        self.subsume(inferred, expected)
+
     me _subsume_fallback(expr: HirExpr, expected: HirType) -> Result<(), TypeInferError>:
         """Fallback for check mode: synthesize and then subsume against expected."""
         match self.synthesize_expr(expr):
@@ -341,27 +365,7 @@ impl HmInferContext:
                 # (driver_hir_pipeline_passes.spl, SIMPLE_TYPECHECK_PROFILE),
                 # so this is warn-first and promotes with that profile.
                 # doc/08_tracking/bug/native_scalar_nil_compare_payload_bits_2026-10-10.md
-                val expected_resolved: HirType = self.resolve(expected)
-                val expected_is_scalar = match expected_resolved.kind:
-                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char: true
-                    case _: false
-                if expected_is_scalar:
-                    val inferred_resolved = self.resolve(inferred)
-                    val is_nil_literal = match expr.kind:
-                        case NilLit: true
-                        case _: false
-                    val inferred_is_optional = match inferred_resolved.kind:
-                        case Optional(_): true
-                        case _: false
-                    if is_nil_literal or inferred_is_optional:
-                        val what = if is_nil_literal: "nil" else: "optional value of type '{inferred_resolved.kind}'"
-                        self.error(TypeInferError.Other(
-                            "{what} cannot flow into the non-optional scalar type '{expected_resolved.kind}' (a non-optional scalar never compares equal to nil); declare the parameter/binding/field as '{expected_resolved.kind}?' to keep nil as a distinct value",
-                            expr.span))
-                        # Yield the declared type so the enclosing check stays
-                        # silent after this diagnostic (same as infer_return).
-                        return Ok(())
-                self.subsume(inferred, expected)
+                self._subsume_inferred(expr, inferred, expected)
             case Err(e): Err(e)
 
     me infer_expr(expr: HirExpr, mode: InferMode) -> Result<HirType, TypeInferError>:
@@ -766,10 +770,23 @@ impl HmInferContext:
                 self.infer_method_call(receiver, method, args, resolution, span)
 
             # Field access
-            case Field(base, _, _):
+            case Field(base, field, _):
                 match self.synthesize_expr(base):
-                    case Ok(_):
-                        # Field resolution requires struct/class type info
+                    case Ok(base_ty):
+                        val resolved_base = self.resolve(base_ty)
+                        match resolved_base.kind:
+                            case Named(sym, type_args):
+                                if type_args.len() == 0:
+                                    val sym_key = "{sym.id}::{field}"
+                                    if self.declared_type_fields.contains_key(sym_key):
+                                        return Ok(self.declared_type_fields[sym_key])
+                                    val owner = if self.symbol_owners.contains_key(sym.id): self.symbol_owners[sym.id] else: ""
+                                    val name = if self.symbol_names.contains_key(sym.id): self.symbol_names[sym.id] else: ""
+                                    if owner != "" and name != "":
+                                        val owner_key = "{owner}::{name}::{field}"
+                                        if self.declared_type_fields.contains_key(owner_key):
+                                            return Ok(self.declared_type_fields[owner_key])
+                            case _: pass
                         Ok(self.fresh_var(span))
                     case Err(e): Err(e)
 
