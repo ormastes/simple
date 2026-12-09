@@ -7,6 +7,7 @@
 # (8 evidence states where unattempted planned siblings never hide behind passing siblings).
 
 use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_read_regular_no_follow_bounded}
 
 @allow(primitive_api)
 pub struct JournalFrameV1:
@@ -88,6 +89,123 @@ pub fn replay_textual_journal_v1(frames: [JournalFrameV1]) -> JournalReplayResul
         latest_revision_by_record: revs,
         outbox_count: outbox_count
     )
+
+val JOURNAL_FILE_MAX_BYTES_V1: i64 = 16777216
+
+fn _journal_escape_field_v1(raw: text) -> text:
+    raw.replace("%", "%25").replace("\n", "%0A").replace("\r", "%0D").replace("|", "%7C")
+
+fn _journal_unescape_field_v1(encoded: text) -> Result<text, text>:
+    val parts = encoded.split("%")
+    var out = parts[0]
+    var i: i64 = 1
+    while i < parts.len():
+        val chunk = parts[i]
+        if chunk.byte_len() < 2:
+            return Err("JOURNAL_ESCAPE_TRUNCATED")
+        val code = chunk.slice(0, 2)
+        val rest = chunk.slice(2, chunk.byte_len())
+        if code == "25":
+            out = out + "%" + rest
+        elif code == "0A":
+            out = out + "\n" + rest
+        elif code == "0D":
+            out = out + "\r" + rest
+        elif code == "7C":
+            out = out + "|" + rest
+        else:
+            return Err("JOURNAL_ESCAPE_INVALID")
+        i = i + 1
+    Ok(out)
+
+fn _journal_torn_placeholder_v1() -> JournalFrameV1:
+    JournalFrameV1(
+        seq: 0, record_id: "", expected_revision: 0, next_revision: 0,
+        mutation_id: "", payload: "", frame_sha256: "", committed: false
+    )
+
+fn _journal_encode_line_v1(f: JournalFrameV1) -> text:
+    val flag = if f.committed: "COMMIT" else: "TORN"
+    val rec = _journal_escape_field_v1(f.record_id)
+    val mut_id = _journal_escape_field_v1(f.mutation_id)
+    val pay = _journal_escape_field_v1(f.payload)
+    val sha = _journal_escape_field_v1(f.frame_sha256)
+    "{f.seq}|{rec}|{f.expected_revision}|{f.next_revision}|{mut_id}|{pay}|{sha}|{flag}"
+
+fn _journal_decode_line_v1(line: text) -> JournalFrameV1:
+    val parts = line.split("|")
+    if parts.len() != 8:
+        return _journal_torn_placeholder_v1()
+    val seq_opt = parts[0].to_int()
+    val exp_opt = parts[2].to_int()
+    val nxt_opt = parts[3].to_int()
+    if seq_opt.is_none() or exp_opt.is_none() or nxt_opt.is_none():
+        return _journal_torn_placeholder_v1()
+    val rec = match _journal_unescape_field_v1(parts[1]):
+        case Ok(v): v
+        case Err(_): return _journal_torn_placeholder_v1()
+    val mut_id = match _journal_unescape_field_v1(parts[4]):
+        case Ok(v): v
+        case Err(_): return _journal_torn_placeholder_v1()
+    val pay = match _journal_unescape_field_v1(parts[5]):
+        case Ok(v): v
+        case Err(_): return _journal_torn_placeholder_v1()
+    val sha = match _journal_unescape_field_v1(parts[6]):
+        case Ok(v): v
+        case Err(_): return _journal_torn_placeholder_v1()
+    var committed = false
+    if parts[7] == "COMMIT":
+        committed = true
+    elif parts[7] != "TORN":
+        return _journal_torn_placeholder_v1()
+    JournalFrameV1(
+        seq: seq_opt.unwrap(),
+        record_id: rec,
+        expected_revision: exp_opt.unwrap(),
+        next_revision: nxt_opt.unwrap(),
+        mutation_id: mut_id,
+        payload: pay,
+        frame_sha256: sha,
+        committed: committed
+    )
+
+pub class TextualJournalStoreV1:
+    frames: [JournalFrameV1]
+
+    pub static fn new() -> TextualJournalStoreV1:
+        TextualJournalStoreV1(frames: [])
+
+    pub me append_frame(frame: JournalFrameV1):
+        self.frames.push(frame)
+
+    pub fn save_to_file(path: text) -> Result<i64, text>:
+        if path.trim() == "":
+            return Err("JOURNAL_PATH_INVALID")
+        var lines: [text] = []
+        for f in self.frames:
+            lines.push(_journal_encode_line_v1(f))
+        val content = if lines.len() > 0: lines.join("\n") + "\n" else: ""
+        if not file_atomic_write(path, content):
+            return Err("JOURNAL_WRITE_FAILED:" + path)
+        Ok(self.frames.len())
+
+    pub static fn load_and_replay_file_v1(path: text) -> Result<JournalReplayResultV1, text>:
+        if path.trim() == "":
+            return Err("JOURNAL_PATH_INVALID")
+        val content = file_read_regular_no_follow_bounded(path, JOURNAL_FILE_MAX_BYTES_V1)?
+        if content == "":
+            return Ok(replay_textual_journal_v1([]))
+        val raw_lines = content.split("\n")
+        val end_idx = if raw_lines.len() > 0 and raw_lines[raw_lines.len() - 1] == "":
+            raw_lines.len() - 1
+        else:
+            raw_lines.len()
+        var frames: [JournalFrameV1] = []
+        var i: i64 = 0
+        while i < end_idx:
+            frames.push(_journal_decode_line_v1(raw_lines[i]))
+            i = i + 1
+        Ok(replay_textual_journal_v1(frames))
 
 @allow(primitive_api)
 pub struct IndexDocumentV1:
@@ -313,6 +431,21 @@ pub class HostedWikiServiceV1:
         self.path_to_id = next_map
         self.pages[page_id] = p
         Ok(p)
+
+    fn _authorize_page(page_id: text, principal: text) -> Result<bool, text>:
+        if not self.pages.contains_key(page_id):
+            return Err("WIKI_PAGE_NOT_FOUND")
+        if not self.pages[page_id].acl_principals.contains(principal):
+            return Err("WIKI_ACCESS_DENIED")
+        Ok(true)
+
+    pub me edit_page_authorized(page_id: text, expected_rev: i64, new_markdown: text, principal: text) -> Result<WikiPageRecordV1, text>:
+        self._authorize_page(page_id, principal)?
+        self.edit_page(page_id, expected_rev, new_markdown)
+
+    pub me move_page_authorized(page_id: text, new_path: text, principal: text) -> Result<WikiPageRecordV1, text>:
+        self._authorize_page(page_id, principal)?
+        self.move_page(page_id, new_path)
 
 @allow(primitive_api)
 pub struct TraceEvidenceCaseV1:

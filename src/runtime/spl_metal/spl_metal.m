@@ -31,18 +31,28 @@ typedef enum SplMetalKind {
     SPL_METAL_SAMPLER = 9,
     SPL_METAL_RENDER_PIPELINE = 10,
     SPL_METAL_RENDER_ENCODER = 11,
-    SPL_METAL_SWAPCHAIN = 12
+    SPL_METAL_SWAPCHAIN = 12,
+    SPL_METAL_SHARED_EVENT = 13,
+    SPL_METAL_COUNTER_BUFFER = 14,
+    SPL_METAL_ARG_LAYOUT = 15,
+    SPL_METAL_ARG_BUFFER = 16
 } SplMetalKind;
 
 typedef struct SplMetalSlot {
     SplMetalKind kind;
     uint32_t flags;
     CFTypeRef obj;
+    uint64_t aux0;
+    uint64_t aux1;
 } SplMetalSlot;
 
 #define SPL_METAL_HANDLE_BASE 0x10000LL
 #define SPL_METAL_INITIAL_CAP 256
 #define SPL_METAL_FLAG_ENDED 1U
+#define SPL_METAL_PHASE_SUBMITTED    (1U << 1)
+#define SPL_METAL_PHASE_GPU_FINISHED (1U << 2)
+#define SPL_METAL_PHASE_COMPLETE     (1U << 3)
+#define SPL_METAL_PHASE_RETIRED      (1U << 4)
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static SplMetalSlot *g_slots = NULL;
@@ -104,6 +114,8 @@ static int64_t alloc_slot_locked(SplMetalKind kind, id obj) {
             g_slots[i].kind = kind;
             g_slots[i].flags = 0;
             g_slots[i].obj = CFBridgingRetain(obj);
+            g_slots[i].aux0 = 0;
+            g_slots[i].aux1 = 0;
             return SPL_METAL_HANDLE_BASE + (int64_t)i;
         }
     }
@@ -117,6 +129,8 @@ static int64_t alloc_slot_locked(SplMetalKind kind, id obj) {
     g_slots[old_cap].kind = kind;
     g_slots[old_cap].flags = 0;
     g_slots[old_cap].obj = CFBridgingRetain(obj);
+    g_slots[old_cap].aux0 = 0;
+    g_slots[old_cap].aux1 = 0;
     return SPL_METAL_HANDLE_BASE + (int64_t)old_cap;
 }
 
@@ -138,6 +152,8 @@ static int64_t free_slot_locked(int64_t handle, SplMetalKind expected) {
     g_slots[idx].kind = SPL_METAL_NONE;
     g_slots[idx].flags = 0;
     g_slots[idx].obj = NULL;
+    g_slots[idx].aux0 = 0;
+    g_slots[idx].aux1 = 0;
     if (ref != NULL) {
         CFRelease(ref);
     }
@@ -1092,4 +1108,643 @@ int64_t rt_metal_destroy_swapchain(int64_t sc_handle) {
 int64_t rt_metal_present(int64_t sc_handle) {
     (void)sc_handle;
     return 0;
+}
+
+// ============================================================================
+// Phase Tracking (addCompletedHandler), MTLSharedEvent & Device Timestamps
+// ============================================================================
+
+int64_t spl_metal_supports_completed_handler(int64_t device_handle) {
+    pthread_mutex_lock(&g_lock);
+    id<MTLDevice> dev = resolve_device_locked(device_handle);
+    pthread_mutex_unlock(&g_lock);
+    if (dev == nil) return 0;
+    int64_t ok = 0;
+    @autoreleasepool {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLCommandBuffer> cb = q ? [q commandBuffer] : nil;
+        if (cb != nil && [cb respondsToSelector:@selector(addCompletedHandler:)]) {
+            ok = 1;
+        }
+    }
+    return ok;
+}
+
+int64_t spl_metal_submit_with_phases(int64_t cmd_handle) {
+    if (cmd_handle < SPL_METAL_HANDLE_BASE) return 0;
+    size_t idx = (size_t)(cmd_handle - SPL_METAL_HANDLE_BASE);
+    pthread_mutex_lock(&g_lock);
+    id<MTLCommandBuffer> cmd = (id<MTLCommandBuffer>)lookup_slot_locked(cmd_handle, SPL_METAL_COMMAND_BUFFER, NULL);
+    if (cmd == nil) {
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    g_slots[idx].flags &= ~(SPL_METAL_PHASE_SUBMITTED | SPL_METAL_PHASE_GPU_FINISHED | SPL_METAL_PHASE_COMPLETE | SPL_METAL_PHASE_RETIRED);
+    g_slots[idx].flags |= SPL_METAL_PHASE_SUBMITTED;
+    g_slots[idx].aux0 = 0;
+    g_slots[idx].aux1 = 0;
+    CFTypeRef expected_ref = g_slots[idx].obj;
+    pthread_mutex_unlock(&g_lock);
+    @autoreleasepool {
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            uint64_t gpu_start_ns = ([cb GPUStartTime] > 0.0) ? (uint64_t)([cb GPUStartTime] * 1e9) : 0ULL;
+            uint64_t gpu_end_ns = ([cb GPUEndTime] > 0.0) ? (uint64_t)([cb GPUEndTime] * 1e9) : 0ULL;
+            pthread_mutex_lock(&g_lock);
+            if (g_slots != NULL && idx < g_slots_cap &&
+                g_slots[idx].kind == SPL_METAL_COMMAND_BUFFER &&
+                g_slots[idx].obj == expected_ref) {
+                g_slots[idx].flags |= (SPL_METAL_PHASE_GPU_FINISHED | SPL_METAL_PHASE_COMPLETE);
+                g_slots[idx].aux0 = gpu_start_ns;
+                g_slots[idx].aux1 = gpu_end_ns;
+            }
+            pthread_mutex_unlock(&g_lock);
+        }];
+        [cmd commit];
+    }
+    return 1;
+}
+
+int64_t spl_metal_command_buffer_phases(int64_t cmd_handle) {
+    pthread_mutex_lock(&g_lock);
+    uint32_t flags = 0;
+    id<MTLCommandBuffer> cmd = (id<MTLCommandBuffer>)lookup_slot_locked(cmd_handle, SPL_METAL_COMMAND_BUFFER, &flags);
+    pthread_mutex_unlock(&g_lock);
+    if (cmd == nil) return 0;
+    int64_t phases = 0;
+    if (flags & SPL_METAL_PHASE_SUBMITTED) phases |= 1;
+    if (flags & SPL_METAL_PHASE_GPU_FINISHED) phases |= 2;
+    if (flags & SPL_METAL_PHASE_COMPLETE) phases |= 4;
+    if (flags & SPL_METAL_PHASE_RETIRED) phases |= 8;
+    MTLCommandBufferStatus st = [cmd status];
+    if (st >= MTLCommandBufferStatusCommitted) phases |= 1;
+    if (st == MTLCommandBufferStatusCompleted) phases |= (2 | 4);
+    return phases;
+}
+
+int64_t spl_metal_retire_command_buffer(int64_t cmd_handle) {
+    if (cmd_handle < SPL_METAL_HANDLE_BASE) return 0;
+    size_t idx = (size_t)(cmd_handle - SPL_METAL_HANDLE_BASE);
+    pthread_mutex_lock(&g_lock);
+    uint32_t flags = 0;
+    id<MTLCommandBuffer> cmd = (id<MTLCommandBuffer>)lookup_slot_locked(cmd_handle, SPL_METAL_COMMAND_BUFFER, &flags);
+    if (cmd == nil) {
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    BOOL done = ((flags & SPL_METAL_PHASE_COMPLETE) != 0) || ([cmd status] == MTLCommandBufferStatusCompleted);
+    if (!done) {
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    g_slots[idx].flags |= (SPL_METAL_PHASE_GPU_FINISHED | SPL_METAL_PHASE_COMPLETE | SPL_METAL_PHASE_RETIRED);
+    pthread_mutex_unlock(&g_lock);
+    return 1;
+}
+
+int64_t spl_metal_supports_shared_event(int64_t device_handle) {
+    pthread_mutex_lock(&g_lock);
+    id<MTLDevice> dev = resolve_device_locked(device_handle);
+    pthread_mutex_unlock(&g_lock);
+    if (dev == nil) return 0;
+    return [dev respondsToSelector:@selector(newSharedEvent)] ? 1 : 0;
+}
+
+int64_t rt_metal_create_shared_event(int64_t device_handle) {
+    pthread_mutex_lock(&g_lock);
+    id<MTLDevice> dev = resolve_device_locked(device_handle);
+    pthread_mutex_unlock(&g_lock);
+    if (dev == nil || ![dev respondsToSelector:@selector(newSharedEvent)]) return 0;
+    int64_t handle = 0;
+    @autoreleasepool {
+        id<MTLSharedEvent> ev = [dev newSharedEvent];
+        if (ev == nil) return 0;
+        pthread_mutex_lock(&g_lock);
+        handle = alloc_slot_locked(SPL_METAL_SHARED_EVENT, ev);
+        pthread_mutex_unlock(&g_lock);
+    }
+    return handle;
+}
+
+int64_t rt_metal_destroy_shared_event(int64_t event_handle) {
+    pthread_mutex_lock(&g_lock);
+    int64_t ok = free_slot_locked(event_handle, SPL_METAL_SHARED_EVENT);
+    pthread_mutex_unlock(&g_lock);
+    return ok;
+}
+
+int64_t rt_metal_command_buffer_signal_event(int64_t cmd_handle, int64_t event_handle, int64_t value) {
+    if (value < 0) return 0;
+    pthread_mutex_lock(&g_lock);
+    id<MTLCommandBuffer> cmd = (id<MTLCommandBuffer>)lookup_slot_locked(cmd_handle, SPL_METAL_COMMAND_BUFFER, NULL);
+    id<MTLSharedEvent> ev = (id<MTLSharedEvent>)lookup_slot_locked(event_handle, SPL_METAL_SHARED_EVENT, NULL);
+    pthread_mutex_unlock(&g_lock);
+    if (cmd == nil || ev == nil) return 0;
+    if ([cmd status] >= MTLCommandBufferStatusCommitted) {
+        pthread_mutex_lock(&g_lock);
+        set_last_error_str("rt_metal_command_buffer_signal_event: command buffer already committed");
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    @autoreleasepool {
+        [cmd encodeSignalEvent:ev value:(uint64_t)value];
+    }
+    return 1;
+}
+
+int64_t rt_metal_shared_event_signaled_value(int64_t event_handle) {
+    pthread_mutex_lock(&g_lock);
+    id<MTLSharedEvent> ev = (id<MTLSharedEvent>)lookup_slot_locked(event_handle, SPL_METAL_SHARED_EVENT, NULL);
+    pthread_mutex_unlock(&g_lock);
+    if (ev == nil) return -1;
+    return (int64_t)[ev signaledValue];
+}
+
+int64_t rt_metal_wait_shared_event(int64_t event_handle, int64_t target_value, int64_t timeout_ms) {
+    if (target_value < 0) return 0;
+    pthread_mutex_lock(&g_lock);
+    id<MTLSharedEvent> ev = (id<MTLSharedEvent>)lookup_slot_locked(event_handle, SPL_METAL_SHARED_EVENT, NULL);
+    pthread_mutex_unlock(&g_lock);
+    if (ev == nil) return 0;
+    if ([ev signaledValue] >= (uint64_t)target_value) return 1;
+    @autoreleasepool {
+        dispatch_queue_t q = dispatch_queue_create("org.simple.metal.shared_event_wait", DISPATCH_QUEUE_SERIAL);
+        MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:q];
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [ev notifyListener:listener
+                   atValue:(uint64_t)target_value
+                     block:^(__unused id<MTLSharedEvent> sharedEvent, __unused uint64_t value) {
+                         dispatch_semaphore_signal(sem);
+                     }];
+        dispatch_time_t deadline = (timeout_ms < 0)
+            ? DISPATCH_TIME_FOREVER
+            : dispatch_time(DISPATCH_TIME_NOW, timeout_ms * 1000000LL);
+        long wait_rc = dispatch_semaphore_wait(sem, deadline);
+        if (wait_rc == 0 || [ev signaledValue] >= (uint64_t)target_value) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static id<MTLCounterSet> find_timestamp_counter_set(id<MTLDevice> dev) {
+    if (dev == nil || ![dev respondsToSelector:@selector(counterSets)]) return nil;
+    for (id<MTLCounterSet> cs in [dev counterSets]) {
+        if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+            return cs;
+        }
+    }
+    return nil;
+}
+
+int64_t spl_metal_probe_device_timestamps(int64_t device_handle) {
+    pthread_mutex_lock(&g_lock);
+    id<MTLDevice> dev = resolve_device_locked(device_handle);
+    pthread_mutex_unlock(&g_lock);
+    if (dev == nil) return 0;
+    int64_t mask = 0;
+    @autoreleasepool {
+        id<MTLCounterSet> ts = find_timestamp_counter_set(dev);
+        if (ts == nil) return 0;
+        if ([dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+            mask |= 1;
+        }
+        if ([dev supportsCounterSampling:MTLCounterSamplingPointAtDispatchBoundary]) {
+            mask |= 2;
+        }
+        if ([dev supportsCounterSampling:MTLCounterSamplingPointAtBlitBoundary]) {
+            mask |= 4;
+        }
+        if (mask == 0) return 0;
+        // Verify real MTLCounterSampleBuffer creation succeeds before reporting supported.
+        MTLCounterSampleBufferDescriptor *desc = [[MTLCounterSampleBufferDescriptor alloc] init];
+        desc.counterSet = ts;
+        desc.sampleCount = 2;
+        desc.storageMode = MTLStorageModeShared;
+        NSError *err = nil;
+        id<MTLCounterSampleBuffer> csb = [dev newCounterSampleBufferWithDescriptor:desc error:&err];
+        if (csb == nil) {
+            pthread_mutex_lock(&g_lock);
+            set_last_error_ns("spl_metal_probe_device_timestamps", err);
+            pthread_mutex_unlock(&g_lock);
+            return 0;
+        }
+    }
+    return mask;
+}
+
+int64_t rt_metal_create_timestamp_sample_buffer(int64_t device_handle, int64_t sample_count) {
+    if (sample_count < 2 || sample_count > 4096) return 0;
+    pthread_mutex_lock(&g_lock);
+    id<MTLDevice> dev = resolve_device_locked(device_handle);
+    pthread_mutex_unlock(&g_lock);
+    if (dev == nil) return 0;
+    int64_t handle = 0;
+    @autoreleasepool {
+        id<MTLCounterSet> ts = find_timestamp_counter_set(dev);
+        if (ts == nil) {
+            pthread_mutex_lock(&g_lock);
+            set_last_error_str("rt_metal_create_timestamp_sample_buffer: timestamp counter set unavailable");
+            pthread_mutex_unlock(&g_lock);
+            return 0;
+        }
+        MTLCounterSampleBufferDescriptor *desc = [[MTLCounterSampleBufferDescriptor alloc] init];
+        desc.counterSet = ts;
+        desc.sampleCount = (NSUInteger)sample_count;
+        desc.storageMode = MTLStorageModeShared;
+        NSError *err = nil;
+        id<MTLCounterSampleBuffer> csb = [dev newCounterSampleBufferWithDescriptor:desc error:&err];
+        if (csb == nil) {
+            pthread_mutex_lock(&g_lock);
+            set_last_error_ns("rt_metal_create_timestamp_sample_buffer", err);
+            pthread_mutex_unlock(&g_lock);
+            return 0;
+        }
+        pthread_mutex_lock(&g_lock);
+        handle = alloc_slot_locked(SPL_METAL_COUNTER_BUFFER, csb);
+        pthread_mutex_unlock(&g_lock);
+    }
+    return handle;
+}
+
+int64_t rt_metal_destroy_timestamp_sample_buffer(int64_t csb_handle) {
+    pthread_mutex_lock(&g_lock);
+    int64_t ok = free_slot_locked(csb_handle, SPL_METAL_COUNTER_BUFFER);
+    pthread_mutex_unlock(&g_lock);
+    return ok;
+}
+
+int64_t spl_metal_resolve_timestamps_into(int64_t csb_handle, int64_t start_index, int64_t count, int64_t out_u64_ptr) {
+    if (start_index < 0 || count <= 0 || out_u64_ptr == 0) return 0;
+    pthread_mutex_lock(&g_lock);
+    id<MTLCounterSampleBuffer> csb = (id<MTLCounterSampleBuffer>)lookup_slot_locked(csb_handle, SPL_METAL_COUNTER_BUFFER, NULL);
+    pthread_mutex_unlock(&g_lock);
+    if (csb == nil) return 0;
+    if ((NSUInteger)(start_index + count) > [csb sampleCount]) return 0;
+    int64_t copied = 0;
+    @autoreleasepool {
+        NSData *data = [csb resolveCounterRange:NSMakeRange((NSUInteger)start_index, (NSUInteger)count)];
+        if (data != nil && data.length >= (NSUInteger)count * sizeof(MTLCounterResultTimestamp)) {
+            const MTLCounterResultTimestamp *rows = (const MTLCounterResultTimestamp *)data.bytes;
+            uint64_t *out = (uint64_t *)(uintptr_t)out_u64_ptr;
+            for (int64_t i = 0; i < count; i++) {
+                out[i] = rows[i].timestamp;
+            }
+            copied = count;
+        }
+    }
+    return copied;
+}
+
+// io_ptr layout (12 x int64_t = 96 bytes):
+// in:  [0..5]  = gx, gy, gz, bx, by, bz
+// out: [6]     = phases bitmask (1=submitted, 2=gpu_finished, 4=complete, 8=retired)
+//      [7..8]  = hardware timestamp t0, t1 (0 if unsupported; never fabricated)
+//      [9]     = t1 - t0 (0 if unsupported or error value)
+//      [10..11]= gpu_start_ns, gpu_end_ns (from addCompletedHandler GPUStartTime/GPUEndTime)
+int64_t spl_metal_run_compute_frame_timed(int64_t queue_handle, int64_t pipe_handle,
+                                          int64_t buf0, int64_t buf1,
+                                          int64_t params_ptr, int64_t params_size,
+                                          int64_t io_ptr) {
+    if (io_ptr == 0) return 0;
+    int64_t *io = (int64_t *)(uintptr_t)io_ptr;
+    int64_t gx = io[0], gy = io[1], gz = io[2];
+    int64_t bx = io[3], by = io[4], bz = io[5];
+    io[6] = 0; io[7] = 0; io[8] = 0; io[9] = 0; io[10] = 0; io[11] = 0;
+    if (gx <= 0 || gy <= 0 || gz <= 0 || bx <= 0 || by <= 0 || bz <= 0) return 0;
+    pthread_mutex_lock(&g_lock);
+    id<MTLCommandQueue> q = (id<MTLCommandQueue>)lookup_slot_locked(queue_handle, SPL_METAL_COMMAND_QUEUE, NULL);
+    id<MTLComputePipelineState> pipe = (id<MTLComputePipelineState>)lookup_slot_locked(pipe_handle, SPL_METAL_COMPUTE_PIPELINE, NULL);
+    id<MTLBuffer> b0 = (id<MTLBuffer>)lookup_slot_locked(buf0, SPL_METAL_BUFFER, NULL);
+    id<MTLBuffer> b1 = (id<MTLBuffer>)lookup_slot_locked(buf1, SPL_METAL_BUFFER, NULL);
+    pthread_mutex_unlock(&g_lock);
+    if (q == nil || pipe == nil || b0 == nil || b1 == nil) return 0;
+    if (params_size < 0 || params_size > 4096 || (params_size > 0 && params_ptr == 0)) return 0;
+    if (!validate_threadgroup_size("spl_metal_run_compute_frame_timed", pipe, bx, by, bz)) return 0;
+
+    int64_t ok = 0;
+    @autoreleasepool {
+        id<MTLDevice> dev = [q device];
+        id<MTLCounterSet> ts = find_timestamp_counter_set(dev);
+        id<MTLCounterSampleBuffer> csb = nil;
+        BOOL use_stage_ts = (ts != nil && [dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]);
+        if (use_stage_ts) {
+            MTLCounterSampleBufferDescriptor *desc = [[MTLCounterSampleBufferDescriptor alloc] init];
+            desc.counterSet = ts;
+            desc.sampleCount = 2;
+            desc.storageMode = MTLStorageModeShared;
+            csb = [dev newCounterSampleBufferWithDescriptor:desc error:nil];
+        }
+        id<MTLCommandBuffer> cmd = [q commandBuffer];
+        if (cmd == nil) return 0;
+        __block uint64_t cb_flags = 1; // submitted
+        __block uint64_t gpu_start_ns = 0;
+        __block uint64_t gpu_end_ns = 0;
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            cb_flags |= (2ULL | 4ULL);
+            if ([cb GPUStartTime] > 0.0) gpu_start_ns = (uint64_t)([cb GPUStartTime] * 1e9);
+            if ([cb GPUEndTime] > 0.0) gpu_end_ns = (uint64_t)([cb GPUEndTime] * 1e9);
+        }];
+        id<MTLComputeCommandEncoder> enc = nil;
+        if (csb != nil) {
+            MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor];
+            cpd.sampleBufferAttachments[0].sampleBuffer = csb;
+            cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 0;
+            cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 1;
+            enc = [cmd computeCommandEncoderWithDescriptor:cpd];
+        } else {
+            enc = [cmd computeCommandEncoder];
+        }
+        if (enc == nil) return 0;
+        [enc setComputePipelineState:pipe];
+        [enc setBuffer:b0 offset:0 atIndex:0];
+        [enc setBuffer:b1 offset:0 atIndex:1];
+        if (params_size > 0) {
+            [enc setBytes:(const void *)(uintptr_t)params_ptr length:(NSUInteger)params_size atIndex:2];
+        }
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, (NSUInteger)gz)
+            threadsPerThreadgroup:MTLSizeMake((NSUInteger)bx, (NSUInteger)by, (NSUInteger)bz)];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if ([cmd status] == MTLCommandBufferStatusCompleted) {
+            cb_flags |= (2ULL | 4ULL | 8ULL); // retired
+            ok = 1;
+        } else {
+            pthread_mutex_lock(&g_lock);
+            set_last_error_ns("spl_metal_run_compute_frame_timed", [cmd error]);
+            pthread_mutex_unlock(&g_lock);
+        }
+        io[6] = (int64_t)cb_flags;
+        io[10] = (int64_t)gpu_start_ns;
+        io[11] = (int64_t)gpu_end_ns;
+        if (ok == 1 && csb != nil) {
+            NSData *data = [csb resolveCounterRange:NSMakeRange(0, 2)];
+            if (data != nil && data.length >= 2 * sizeof(MTLCounterResultTimestamp)) {
+                const MTLCounterResultTimestamp *rows = (const MTLCounterResultTimestamp *)data.bytes;
+                uint64_t t0 = rows[0].timestamp;
+                uint64_t t1 = rows[1].timestamp;
+                if (t0 != UINT64_MAX && t1 != UINT64_MAX && t0 != 0 && t1 >= t0) {
+                    io[7] = (int64_t)t0;
+                    io[8] = (int64_t)t1;
+                    io[9] = (int64_t)(t1 - t0);
+                }
+            }
+        }
+    }
+    return ok;
+}
+
+// ============================================================================
+// Metal Argument Buffers (MTLArgumentEncoder + MTLBuffer)
+// ============================================================================
+
+@interface SplMetalArgLayoutObj : NSObject
+@property (nonatomic, strong) id<MTLDevice> device;
+@property (nonatomic, strong) id<MTLArgumentEncoder> encoder;
+@property (nonatomic, assign) NSUInteger encodedLength;
+@property (nonatomic, assign) NSUInteger entryCount;
+@property (nonatomic, copy) NSData *typesData;
+@property (nonatomic, copy) NSData *indicesData;
+@end
+
+@implementation SplMetalArgLayoutObj
+@end
+
+@interface SplMetalArgBufferObj : NSObject
+@property (nonatomic, strong) SplMetalArgLayoutObj *layout;
+@property (nonatomic, strong) id<MTLBuffer> buffer;
+@property (nonatomic, strong) NSMutableArray *slotResources;
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *slotUsage;
+@end
+
+@implementation SplMetalArgBufferObj
+@end
+
+int64_t spl_metal_create_arg_layout(int64_t device_handle, int64_t count, int64_t types_ptr, int64_t indices_ptr) {
+    if (count <= 0 || count > 128 || types_ptr == 0 || indices_ptr == 0) return 0;
+    pthread_mutex_lock(&g_lock);
+    id<MTLDevice> dev = resolve_device_locked(device_handle);
+    pthread_mutex_unlock(&g_lock);
+    if (dev == nil) return 0;
+    const int32_t *types = (const int32_t *)(uintptr_t)types_ptr;
+    const int32_t *indices = (const int32_t *)(uintptr_t)indices_ptr;
+    int64_t handle = 0;
+    @autoreleasepool {
+        NSMutableArray<MTLArgumentDescriptor *> *descs = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
+        for (int64_t i = 0; i < count; i++) {
+            int32_t bt = types[i];
+            int32_t idx = indices[i];
+            if (idx < 0 || idx > 128) {
+                pthread_mutex_lock(&g_lock);
+                set_last_error_str("spl_metal_create_arg_layout: binding index out of range");
+                pthread_mutex_unlock(&g_lock);
+                return 0;
+            }
+            MTLArgumentDescriptor *d = [MTLArgumentDescriptor argumentDescriptor];
+            d.index = (NSUInteger)idx;
+            if (bt == 0 || bt == 2) {
+                d.dataType = MTLDataTypePointer;
+                d.access = MTLBindingAccessReadOnly;
+            } else if (bt == 1) {
+                d.dataType = MTLDataTypePointer;
+                d.access = MTLBindingAccessReadWrite;
+            } else if (bt == 3) {
+                d.dataType = MTLDataTypeTexture;
+                d.textureType = MTLTextureType2D;
+                d.access = MTLBindingAccessReadOnly;
+            } else if (bt == 4) {
+                d.dataType = MTLDataTypeTexture;
+                d.textureType = MTLTextureType2D;
+                d.access = MTLBindingAccessReadWrite;
+            } else if (bt == 5 || bt == 6) {
+                d.dataType = MTLDataTypeSampler;
+                d.access = MTLBindingAccessReadOnly;
+            } else {
+                pthread_mutex_lock(&g_lock);
+                set_last_error_str("spl_metal_create_arg_layout: invalid binding_type");
+                pthread_mutex_unlock(&g_lock);
+                return 0;
+            }
+            [descs addObject:d];
+        }
+        id<MTLArgumentEncoder> enc = [dev newArgumentEncoderWithArguments:descs];
+        if (enc == nil) {
+            pthread_mutex_lock(&g_lock);
+            set_last_error_str("spl_metal_create_arg_layout: newArgumentEncoderWithArguments returned nil");
+            pthread_mutex_unlock(&g_lock);
+            return 0;
+        }
+        SplMetalArgLayoutObj *obj = [[SplMetalArgLayoutObj alloc] init];
+        obj.device = dev;
+        obj.encoder = enc;
+        obj.encodedLength = [enc encodedLength];
+        obj.entryCount = (NSUInteger)count;
+        obj.typesData = [NSData dataWithBytes:types length:(NSUInteger)count * sizeof(int32_t)];
+        obj.indicesData = [NSData dataWithBytes:indices length:(NSUInteger)count * sizeof(int32_t)];
+        pthread_mutex_lock(&g_lock);
+        handle = alloc_slot_locked(SPL_METAL_ARG_LAYOUT, obj);
+        pthread_mutex_unlock(&g_lock);
+    }
+    return handle;
+}
+
+int64_t spl_metal_arg_layout_encoded_length(int64_t layout_handle) {
+    pthread_mutex_lock(&g_lock);
+    SplMetalArgLayoutObj *obj = (SplMetalArgLayoutObj *)lookup_slot_locked(layout_handle, SPL_METAL_ARG_LAYOUT, NULL);
+    pthread_mutex_unlock(&g_lock);
+    if (obj == nil) return 0;
+    return (int64_t)obj.encodedLength;
+}
+
+int64_t spl_metal_destroy_arg_layout(int64_t layout_handle) {
+    pthread_mutex_lock(&g_lock);
+    int64_t ok = free_slot_locked(layout_handle, SPL_METAL_ARG_LAYOUT);
+    pthread_mutex_unlock(&g_lock);
+    return ok;
+}
+
+int64_t spl_metal_create_arg_buffer(int64_t layout_handle) {
+    pthread_mutex_lock(&g_lock);
+    SplMetalArgLayoutObj *layout = (SplMetalArgLayoutObj *)lookup_slot_locked(layout_handle, SPL_METAL_ARG_LAYOUT, NULL);
+    pthread_mutex_unlock(&g_lock);
+    if (layout == nil) return 0;
+    int64_t handle = 0;
+    @autoreleasepool {
+        NSUInteger len = layout.encodedLength > 0 ? layout.encodedLength : 16;
+        id<MTLBuffer> buf = [layout.device newBufferWithLength:len options:MTLResourceStorageModeShared];
+        if (buf == nil) return 0;
+        SplMetalArgBufferObj *ab = [[SplMetalArgBufferObj alloc] init];
+        ab.layout = layout;
+        ab.buffer = buf;
+        ab.slotResources = [NSMutableArray arrayWithCapacity:layout.entryCount];
+        ab.slotUsage = [NSMutableArray arrayWithCapacity:layout.entryCount];
+        for (NSUInteger i = 0; i < layout.entryCount; i++) {
+            [ab.slotResources addObject:[NSNull null]];
+            [ab.slotUsage addObject:@(0)];
+        }
+        pthread_mutex_lock(&g_lock);
+        handle = alloc_slot_locked(SPL_METAL_ARG_BUFFER, ab);
+        pthread_mutex_unlock(&g_lock);
+    }
+    return handle;
+}
+
+int64_t spl_metal_arg_buffer_encoded_length(int64_t arg_buf_handle) {
+    pthread_mutex_lock(&g_lock);
+    SplMetalArgBufferObj *ab = (SplMetalArgBufferObj *)lookup_slot_locked(arg_buf_handle, SPL_METAL_ARG_BUFFER, NULL);
+    pthread_mutex_unlock(&g_lock);
+    if (ab == nil) return 0;
+    return (int64_t)[ab.buffer length];
+}
+
+int64_t spl_metal_update_arg_buffer_slot(int64_t arg_buf_handle, int64_t entry_idx,
+                                         int64_t binding_type, int64_t res_handle, int64_t offset) {
+    if (entry_idx < 0 || offset < 0) return 0;
+    pthread_mutex_lock(&g_lock);
+    SplMetalArgBufferObj *ab = (SplMetalArgBufferObj *)lookup_slot_locked(arg_buf_handle, SPL_METAL_ARG_BUFFER, NULL);
+    if (ab == nil || (NSUInteger)entry_idx >= ab.layout.entryCount) {
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    const int32_t *indices = (const int32_t *)ab.layout.indicesData.bytes;
+    int32_t metal_idx = indices[entry_idx];
+    id res = nil;
+    MTLResourceUsage usage = MTLResourceUsageRead;
+    if (binding_type >= 0 && binding_type <= 2) {
+        res = lookup_slot_locked(res_handle, SPL_METAL_BUFFER, NULL);
+        usage = (binding_type == 1) ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
+    } else if (binding_type == 3 || binding_type == 4) {
+        res = lookup_slot_locked(res_handle, SPL_METAL_TEXTURE, NULL);
+        usage = (binding_type == 4) ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
+    } else if (binding_type == 5 || binding_type == 6) {
+        res = lookup_slot_locked(res_handle, SPL_METAL_SAMPLER, NULL);
+        usage = 0;
+    }
+    if (res == nil) {
+        set_last_error_str("spl_metal_update_arg_buffer_slot: invalid resource handle for binding_type");
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    @autoreleasepool {
+        id<MTLArgumentEncoder> enc = ab.layout.encoder;
+        [enc setArgumentBuffer:ab.buffer offset:0];
+        if (binding_type >= 0 && binding_type <= 2) {
+            [enc setBuffer:(id<MTLBuffer>)res offset:(NSUInteger)offset atIndex:(NSUInteger)metal_idx];
+            ab.slotResources[(NSUInteger)entry_idx] = res;
+            ab.slotUsage[(NSUInteger)entry_idx] = @((NSUInteger)usage);
+        } else if (binding_type == 3 || binding_type == 4) {
+            [enc setTexture:(id<MTLTexture>)res atIndex:(NSUInteger)metal_idx];
+            ab.slotResources[(NSUInteger)entry_idx] = res;
+            ab.slotUsage[(NSUInteger)entry_idx] = @((NSUInteger)usage);
+        } else {
+            [enc setSamplerState:(id<MTLSamplerState>)res atIndex:(NSUInteger)metal_idx];
+            ab.slotResources[(NSUInteger)entry_idx] = [NSNull null];
+            ab.slotUsage[(NSUInteger)entry_idx] = @(0);
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return 1;
+}
+
+int64_t spl_metal_bind_arg_buffer_compute(int64_t enc_handle, int64_t arg_buf_handle, int64_t buffer_index) {
+    if (buffer_index < 0) return 0;
+    pthread_mutex_lock(&g_lock);
+    uint32_t flags = 0;
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)lookup_slot_locked(enc_handle, SPL_METAL_COMPUTE_ENCODER, &flags);
+    SplMetalArgBufferObj *ab = (SplMetalArgBufferObj *)lookup_slot_locked(arg_buf_handle, SPL_METAL_ARG_BUFFER, NULL);
+    pthread_mutex_unlock(&g_lock);
+    if (enc == nil || (flags & SPL_METAL_FLAG_ENDED) || ab == nil) return 0;
+    @autoreleasepool {
+        for (NSUInteger i = 0; i < ab.slotResources.count; i++) {
+            id res = ab.slotResources[i];
+            NSUInteger u = [ab.slotUsage[i] unsignedIntegerValue];
+            if (res != nil && res != [NSNull null] && u != 0 && [res conformsToProtocol:@protocol(MTLResource)]) {
+                [enc useResource:(id<MTLResource>)res usage:(MTLResourceUsage)u];
+            }
+        }
+        [enc setBuffer:ab.buffer offset:0 atIndex:(NSUInteger)buffer_index];
+    }
+    return 1;
+}
+
+int64_t spl_metal_bind_arg_buffer_render(int64_t enc_handle, int64_t arg_buf_handle, int64_t stage, int64_t buffer_index) {
+    if (buffer_index < 0) return 0;
+    pthread_mutex_lock(&g_lock);
+    id<MTLRenderCommandEncoder> enc = (id<MTLRenderCommandEncoder>)lookup_slot_locked(enc_handle, SPL_METAL_RENDER_ENCODER, NULL);
+    SplMetalArgBufferObj *ab = (SplMetalArgBufferObj *)lookup_slot_locked(arg_buf_handle, SPL_METAL_ARG_BUFFER, NULL);
+    pthread_mutex_unlock(&g_lock);
+    if (enc == nil || ab == nil) return 0;
+    @autoreleasepool {
+        MTLRenderStages rstage = (stage == 0) ? MTLRenderStageVertex : MTLRenderStageFragment;
+        for (NSUInteger i = 0; i < ab.slotResources.count; i++) {
+            id res = ab.slotResources[i];
+            NSUInteger u = [ab.slotUsage[i] unsignedIntegerValue];
+            if (res != nil && res != [NSNull null] && u != 0 && [res conformsToProtocol:@protocol(MTLResource)]) {
+                [enc useResource:(id<MTLResource>)res usage:(MTLResourceUsage)u stages:rstage];
+            }
+        }
+        if (stage == 0) {
+            [enc setVertexBuffer:ab.buffer offset:0 atIndex:(NSUInteger)buffer_index];
+        } else {
+            [enc setFragmentBuffer:ab.buffer offset:0 atIndex:(NSUInteger)buffer_index];
+        }
+    }
+    return 1;
+}
+
+int64_t spl_metal_destroy_arg_buffer(int64_t arg_buf_handle) {
+    pthread_mutex_lock(&g_lock);
+    int64_t ok = free_slot_locked(arg_buf_handle, SPL_METAL_ARG_BUFFER);
+    pthread_mutex_unlock(&g_lock);
+    return ok;
+}
+
+int64_t spl_metal_u32_checksum_raw(int64_t data_ptr, int64_t count) {
+    if (data_ptr == 0 || count < 0 || count > 67108864) return -1;
+    const uint32_t *px = (const uint32_t *)(uintptr_t)data_ptr;
+    uint64_t sum = 0;
+    for (int64_t i = 0; i < count; i++) {
+        sum += (uint64_t)px[i];
+    }
+    return (int64_t)(sum % 2147483647ULL);
 }

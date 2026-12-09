@@ -314,8 +314,9 @@ fn check_both(cases: &[(&str, i64)]) {
 /// lambda's function type, not its body type, or the field read is typed as a
 /// scalar (int- or float-bodied) and the call through it is refused or the
 /// handle is unboxed as a number. Base: "value is not callable: the callee
-/// has an integer type" / "... a float type". (`t.f()` itself is a method
-/// call on a tuple, unsupported by BOTH engines on base and here alike.)
+/// has an integer type" / "... a float type". (`t.f()` with method syntax is
+/// a field load plus a call since todo 1130, see
+/// `calling_a_labeled_tuple_function_field_with_method_syntax`.)
 #[test]
 fn labeled_tuple_lambda_elements_are_callable() {
     check_both(&[
@@ -463,3 +464,283 @@ fn nil_written_into_a_lambda_local_inside_unsafe_still_lowers() {
     lower("fn main() -> i64:\n    var f = \\: 1\n    val a = f()\n    unsafe:\n        f = nil\n    a\n")
         .expect("an unsafe nil write into a lambda local lowers");
 }
+
+const APPLY: &str = "fn apply(g: fn(i64) -> i64, v: i64) -> i64:\n    g(v)\n\nfn applyf(g: fn(f64) -> f64, v: f64) -> f64:\n    g(v)\n\nfn applymix(g: fn(i64) -> f64, v: i64) -> f64:\n    g(v)\n\nfn twice(k: fn(fn(i64) -> i64) -> i64) -> i64:\n    k(dbl)\n\nfn mapone<T, U>(f: fn(T) -> U, v: T) -> U:\n    f(v)\n\nfn erased(f: fn(any) -> any) -> i64:\n    0\n\n";
+
+fn with_apply(main_body: &str) -> String {
+    format!("{FN_VALUES}{APPLY}fn main() -> i64:\n{main_body}")
+}
+
+/// todo 1123: a function value passed to a fn-typed parameter is judged
+/// against the declared parameter type, "like Rust" (todo 1110): the same
+/// signature, a lambda (literal or known lambda local) whose open positions
+/// unify with it, a fn-typed parameter passed onward, or an erased generic
+/// slot are accepted, on both engines.
+#[test]
+fn a_function_value_argument_of_the_declared_signature_is_accepted() {
+    let cases: Vec<(String, i64)> = vec![
+        (with_apply("    apply(dbl, 7)\n"), 14),
+        (with_apply("    val f = dbl\n    apply(f, 7)\n"), 14),
+        (with_apply("    apply(\\x: x + 1, 7)\n"), 8),
+        (with_apply("    val t = \\x: x + 3\n    apply(t, 4)\n"), 7),
+        (with_apply("    val h = H(cb: dbl)\n    apply(h.cb, 5)\n"), 10),
+        (with_apply("    if applyf(half, 3.0) == 1.5:\n        1\n    else:\n        0\n"), 1),
+        (with_apply("    twice(\\g: g(4))\n"), 8),
+        (with_apply("    mapone(dbl, 5)\n"), 10),
+        (with_apply("    erased(dbl) + erased(bang)\n"), 0),
+        (
+            format!("{FN_VALUES}{APPLY}fn outer(g: fn(i64) -> i64) -> i64:\n    apply(g, 2)\n\nfn main() -> i64:\n    outer(dbl)\n"),
+            4,
+        ),
+        // A function declared AFTER the call is a forward reference whose
+        // value HIR types by its result (`i64`), not as a function: it is
+        // not a non-callable argument (src/compiler/80.driver/cache/
+        // cache_validator.spl `validate_shb(.., cache_validator_zero_interface_hash)`).
+        (
+            format!("{FN_VALUES}{APPLY}fn main() -> i64:\n    apply(later, 3)\n\nfn later(x: i64) -> i64:\n    x + 40\n"),
+            43,
+        ),
+        // ... judged by its declared signature, not by its result type:
+        // `mk` returns a function, but is itself a `fn() -> fn(i64) -> i64`.
+        (
+            format!(
+                "{FN_VALUES}{APPLY}fn takemk(m: fn() -> fn(i64) -> i64) -> i64:\n    val f = m()\n    f(5)\n\nfn main() -> i64:\n    takemk(mk)\n\nfn mk() -> fn(i64) -> i64:\n    dbl\n"
+            ),
+            10,
+        ),
+        // a callee declared after the call
+        (
+            format!("{FN_VALUES}fn main() -> i64:\n    apply_late(dbl, 2)\n\nfn apply_late(g: fn(i64) -> i64, v: i64) -> i64:\n    g(v)\n"),
+            4,
+        ),
+    ];
+    let borrowed: Vec<(&str, i64)> = cases.iter().map(|(src, want)| (src.as_str(), *want)).collect();
+    check_both(&borrowed);
+}
+
+/// todo 1123: a function value of ANOTHER signature passed to a fn-typed
+/// parameter is E1003 (base: accepted, and the JIT called `half` with a raw
+/// i64 and returned garbage). Function-type positions are invariant: the
+/// int -> f64 conversion applies to a scalar argument, not inside a function
+/// type, since the callee calls through the declared parameter type and no
+/// conversion happens there. A non-callable argument is E1003 too.
+#[test]
+fn a_function_value_argument_of_another_signature_is_a_type_mismatch() {
+    for body in [
+        "    apply(half, 7)\n",
+        "    apply(bang, 7)\n",
+        "    val h = half\n    apply(h, 7)\n",
+        "    applyf(dbl, 2.0)\n    0\n",
+        "    applymix(half, 2)\n    0\n",
+        "    apply(5, 7)\n",
+        "    apply(\"s\", 7)\n",
+        "    apply(\\x: \"t\", 7)\n",
+        "    val t = \\x: x\n    var g = bang\n    g = t\n    apply(t, 7)\n",
+    ] {
+        assert_type_mismatch(&with_apply(body));
+    }
+    // declaration order does not matter: a function argument or a callee
+    // declared after the call is judged by its declared signature
+    assert_type_mismatch(&format!(
+        "{FN_VALUES}{APPLY}fn main() -> i64:\n    apply(half2, 7)\n\nfn half2(x: f64) -> f64:\n    x * 0.5\n"
+    ));
+    assert_type_mismatch(&format!(
+        "{FN_VALUES}fn main() -> i64:\n    apply_late(half, 2)\n\nfn apply_late(g: fn(i64) -> i64, v: i64) -> i64:\n    g(v)\n"
+    ));
+    // a no-return function slot still judges the parameters
+    assert_type_mismatch(&format!(
+        "{FN_VALUES}fn run1(f: fn(i64)) -> i64:\n    f(1)\n    1\n\nfn main() -> i64:\n    run1(bang)\n"
+    ));
+}
+
+/// Fable review of todo 1123: shapes that ran correctly on the base seed and
+/// must keep lowering. A no-return slot (`fn()`, `fn(i64)`) or a function
+/// whose result is unannotated (`fn inc(x: i64): x + 1`) leaves the result
+/// unjudged (params only); a value whose open positions unify with the slot
+/// is accepted even when it is not a lambda literal (a `var` lambda, an
+/// array element, a generic function); a local bound to a forward-declared
+/// function is that function.
+#[test]
+fn function_value_arguments_the_base_seed_ran_keep_lowering() {
+    let cases: Vec<(String, i64)> = vec![
+        (
+            format!("{FN_VALUES}fn run(f: fn()) -> i64:\n    f()\n    1\n\nfn main() -> i64:\n    run(\\: print(1))\n"),
+            1,
+        ),
+        (
+            format!(
+                "{FN_VALUES}fn each(xs: [i64], f: fn(i64)):\n    for x in xs:\n        f(x)\n\nfn main() -> i64:\n    var out: [i64] = []\n    each([1, 2, 3], \\x: out.push(x))\n    3\n"
+            ),
+            3,
+        ),
+        (format!("{FN_VALUES}{APPLY}fn inc(x: i64):\n    x + 1\n\nfn main() -> i64:\n    apply(inc, 4)\n"), 5),
+        (with_apply("    val k = 1\n    var m = \\x: x - k\n    apply(m, 7)\n"), 6),
+        (with_apply("    val fs = [\\x: x + 100]\n    apply(fs[0], 1)\n"), 101),
+        (format!("{FN_VALUES}{APPLY}fn id<T>(x: T) -> T:\n    x\n\nfn main() -> i64:\n    apply(id, 9)\n"), 9),
+        (
+            format!("{FN_VALUES}{APPLY}fn usep(g: fn(any) -> any) -> i64:\n    apply(g, 7)\n\nfn main() -> i64:\n    usep(dbl)\n"),
+            14,
+        ),
+    ];
+    let borrowed: Vec<(&str, i64)> = cases.iter().map(|(src, want)| (src.as_str(), *want)).collect();
+    check_both(&borrowed);
+}
+
+/// Fable second review of todo 1123: a function with no annotated result is
+/// judged by the result its body infers, before or after it is lowered, and
+/// through a local bound to it. Base: accepted, and the JIT returned garbage
+/// (`3166029504434`) for a text result read as `i64`.
+#[test]
+fn an_unannotated_function_argument_is_judged_by_its_inferred_result() {
+    let label = "fn label(x: i64):\n    \"n{x}\"\n";
+    let ratio = "fn ratio(x: i64):\n    1.5\n";
+    let apply = "fn apply(g: fn(i64) -> i64, v: i64) -> i64:\n    g(v) + 1\n";
+    for src in [
+        format!("{apply}\nfn main() -> i64:\n    apply(label, 7)\n\n{label}"),
+        format!("{apply}\n{label}\nfn main() -> i64:\n    apply(label, 7)\n"),
+        format!("{apply}\nfn main() -> i64:\n    val f = label\n    apply(f, 7)\n\n{label}"),
+        format!("{apply}\n{label}\nfn main() -> i64:\n    val f = label\n    apply(f, 7)\n"),
+        format!("{apply}\nfn main() -> i64:\n    apply(ratio, 7)\n\n{ratio}"),
+        format!("{apply}\n{ratio}\nfn main() -> i64:\n    apply(ratio, 7)\n"),
+    ] {
+        assert_type_mismatch(&src);
+    }
+    let inc = "fn inc(x: i64):\n    x + 1\n";
+    let cases: Vec<(String, i64)> = vec![
+        (format!("{apply}\nfn main() -> i64:\n    apply(inc, 7)\n\n{inc}"), 9),
+        (format!("{apply}\n{inc}\nfn main() -> i64:\n    apply(inc, 7)\n"), 9),
+        (format!("{apply}\nfn main() -> i64:\n    val f = inc\n    apply(f, 7)\n\n{inc}"), 9),
+        // a no-return slot takes any result
+        (
+            format!("fn run(f: fn(i64)) -> i64:\n    f(1)\n    1\n\n{label}\nfn main() -> i64:\n    run(label)\n"),
+            1,
+        ),
+    ];
+    let borrowed: Vec<(&str, i64)> = cases.iter().map(|(src, want)| (src.as_str(), *want)).collect();
+    check_both(&borrowed);
+}
+
+/// Fable round-3 review of todo 1123: a method of the same name never stands
+/// in for a free function's inferred result (it overwrote it under the bare
+/// name), in either order of declaration.
+#[test]
+fn a_same_named_method_does_not_replace_a_free_functions_inferred_result() {
+    let apply = "fn apply(g: fn(i64) -> i64, v: i64) -> i64:\n    g(v) + 1\n";
+    let main = "fn main() -> i64:\n    apply(h, 7)\n";
+    let free_int = "fn h(x: i64):\n    x + 1\n";
+    let free_text = "fn h(x: i64):\n    \"n{x}\"\n";
+    let class_int = "class K:\n    v: i64\n    fn h(x: i64):\n        x + 1\n";
+    let class_text = "class K:\n    v: i64\n    fn h(x: i64):\n        \"n{x}\"\n";
+    check_both(&[(format!("{free_int}\n{class_text}\n{apply}\n{main}").as_str(), 9)]);
+    assert_type_mismatch(&format!("{free_text}\n{class_int}\n{apply}\n{main}"));
+    assert_type_mismatch(&format!("{apply}\n{main}\n{free_text}\n{class_int}"));
+}
+
+/// Fable round-3 review of todo 1123: an inferred integer result fits a
+/// fn-typed slot's integer result only when it cannot be narrowed: a
+/// narrower or equal width of the same signedness, or an unsigned one
+/// strictly narrower than a signed slot. Base: `x + 5000000000` read through
+/// `fn(i64) -> i32` gave 5000000008 (interpreter) and 705032712 (JIT).
+/// (Negative results are compared inside `main`: the JIT harness reads
+/// `main`'s i64 result zero-extended from 32 bits.)
+#[test]
+fn an_inferred_integer_result_fits_only_a_slot_that_holds_it() {
+    let into_i32 = "fn apply(g: fn(i64) -> i32, v: i64) -> i64:\n    val t = g(v)\n    t + 1\n";
+    let into_i64 = "fn apply(g: fn(i64) -> i64, v: i64) -> i64:\n    g(v) + 1\n";
+    let main = "fn main() -> i64:\n    apply(h, 7)\n";
+    assert_type_mismatch(&format!("fn h(x: i64):\n    x + 5000000000\n\n{into_i32}\n{main}"));
+    assert_type_mismatch(&format!("{into_i32}\n{main}\nfn h(x: i64):\n    x + 5000000000\n"));
+    // u64 into a signed slot of the same width
+    assert_type_mismatch(&format!("fn h(x: i64):\n    val y: u64 = 5\n    y\n\n{into_i64}\n{main}"));
+    let is_neg4 = "fn main() -> i64:\n    if apply(h, 7) == -4:\n        1\n    else:\n        0\n";
+    check_both(&[
+        (format!("fn h(x: i64):\n    val y: i32 = -5\n    y\n\n{into_i64}\n{is_neg4}").as_str(), 1),
+        (format!("{into_i64}\n{is_neg4}\nfn h(x: i64):\n    val y: i32 = -5\n    y\n").as_str(), 1),
+        (format!("fn h(x: i64):\n    val y: u8 = 200\n    y\n\n{into_i64}\n{main}").as_str(), 201),
+        (format!("{into_i64}\n{main}\nfn h(x: i64):\n    val y: u32 = 7\n    y\n").as_str(), 8),
+    ]);
+}
+
+/// Fable round-4 review of todo 1123: an unsuffixed literal result (`5`,
+/// `2.5`) has no width of its own (it is typed i64 / f64 only by default),
+/// so it fits any integer / float slot: `fn h(x: i32): 5` passed as
+/// `fn(i32) -> i32` was a false E1003 (the interpreter printed 6). A
+/// computed result keeps its width (an `i64` sum into `i32` stays E1003), and
+/// a literal is still only a number (`5` into a `text` result is E1003).
+#[test]
+fn an_unsuffixed_literal_result_fits_a_narrower_slot() {
+    let into_i32 = "fn apply(g: fn(i32) -> i32, v: i32) -> i64:\n    val t = g(v)\n    t + 1\n";
+    let into_f32 = "fn applyf(g: fn(f32) -> f32, v: f32) -> i64:\n    val t = g(v)\n    if t == 2.5:\n        1\n    else:\n        0\n";
+    check_both(&[
+        (format!("fn h(x: i32):\n    5\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 7)\n").as_str(), 6),
+        (format!("{into_i32}\nfn main() -> i64:\n    apply(h, 7)\n\nfn h(x: i32):\n    5\n").as_str(), 6),
+        (format!("fn h(x: i32):\n    x + 1\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 7)\n").as_str(), 9),
+        (format!("fn hf(x: f32):\n    2.5\n\n{into_f32}\nfn main() -> i64:\n    applyf(hf, 1.0)\n").as_str(), 1),
+    ]);
+    assert_type_mismatch(&format!("fn h(x: i64):\n    x + 1\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 7)\n"));
+    assert_type_mismatch(
+        "fn h(x: i32):\n    5\n\nfn apply(g: fn(i32) -> text, v: i32) -> i64:\n    val t = g(v)\n    1\n\nfn main() -> i64:\n    apply(h, 7)\n",
+    );
+}
+
+/// Fable round-5 review of todo 1123: a literal result fits a slot only when
+/// its value does: `5000000000` into `i32` and `300` / `-1` into `u8` would
+/// be truncated (the JIT printed 705032705 and 45), while `-1` (a negated
+/// literal) into `i32`, `255` into `u8` and `5i64` into `i32` are values of
+/// the slot.
+#[test]
+fn a_literal_result_fits_only_a_slot_whose_range_holds_it() {
+    let into_i32 = "fn apply(g: fn(i32) -> i32, v: i32) -> i64:\n    val t = g(v)\n    t + 1\n";
+    let into_u8 = "fn applyu(g: fn(u8) -> u8, v: u8) -> i64:\n    val t = g(v)\n    if t == 255:\n        1\n    else:\n        0\n";
+    check_both(&[
+        (format!("fn h(x: i32):\n    -1\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 7)\n").as_str(), 0),
+        (format!("fn h(x: i32):\n    5i64\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 7)\n").as_str(), 6),
+        (format!("fn hu(x: u8):\n    255\n\n{into_u8}\nfn main() -> i64:\n    applyu(hu, 7)\n").as_str(), 1),
+    ]);
+    assert_type_mismatch(&format!("fn h(x: i32):\n    5000000000\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 7)\n"));
+    assert_type_mismatch(&format!("fn hu(x: u8):\n    300\n\n{into_u8}\nfn main() -> i64:\n    applyu(hu, 7)\n"));
+    assert_type_mismatch(&format!("fn hu(x: u8):\n    -1\n\n{into_u8}\nfn main() -> i64:\n    applyu(hu, 7)\n"));
+    assert_type_mismatch(&format!("{into_u8}\nfn main() -> i64:\n    applyu(hu, 7)\n\nfn hu(x: u8):\n    300\n"));
+}
+
+/// Fable review of todo 1123 (fix 3): a local bound to a function declared
+/// after it (`val f = later_fn`) holds that function, not its result.
+#[test]
+fn a_local_bound_to_a_forward_declared_function_is_a_function_argument() {
+    check_both(&[(
+        format!("{FN_VALUES}{APPLY}fn main() -> i64:\n    val f = later_fn\n    apply(f, 7)\n\nfn later_fn(x: i64) -> i64:\n    x + 1\n").as_str(),
+        8,
+    )]);
+}
+
+/// todo 1130: `t.f(args)` where `f` is a function-valued field of a labeled
+/// tuple is a field load plus a call (no method `f` exists on a tuple), on
+/// both engines. Base: "method call on a tuple" failed on both.
+#[test]
+fn calling_a_labeled_tuple_function_field_with_method_syntax() {
+    let cases: Vec<(String, i64)> = vec![
+        (with_fn_values("    val t = (f: \\: 1, n: 2)\n    t.f() + t.n\n"), 3),
+        (with_fn_values("    val t = (f: \\x: x + 1, n: 2)\n    t.f(4) + t.n\n"), 7),
+        (with_fn_values("    val t = (f: dbl, n: 1)\n    t.f(3)\n"), 6),
+        (
+            with_fn_values("    val t = (f: half, n: 1)\n    if t.f(3.0) == 1.5:\n        1\n    else:\n        0\n"),
+            1,
+        ),
+        (with_fn_values("    val t = (n: 2, s: bang)\n    t.s(\"a\").len() + t.n\n"), 4),
+        // a builtin tuple method of the same name wins over the label
+        (with_fn_values("    val t = (len: \\: 9, n: 2)\n    t.len()\n"), 2),
+    ];
+    let borrowed: Vec<(&str, i64)> = cases.iter().map(|(src, want)| (src.as_str(), *want)).collect();
+    check_both(&borrowed);
+}
+
+/// todo 1130: the field call is an ordinary call: a non-callable field is
+/// refused, and a field holding a function of another signature passed to a
+/// fn-typed parameter is E1003 (todo 1123).
+#[test]
+fn a_labeled_tuple_field_call_keeps_the_call_checks() {
+    let err = lower(&with_fn_values("    val t = (f: 5, n: 2)\n    t.f()\n")).expect_err("non-callable field");
+    assert!(err.contains("not callable") || err.contains("E1003"), "unexpected error: {err}");
+    assert_type_mismatch(&with_apply("    val t = (f: half, n: 1)\n    apply(t.f, 7)\n"));
+}
+

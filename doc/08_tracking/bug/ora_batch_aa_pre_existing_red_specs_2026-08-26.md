@@ -290,3 +290,9 @@ Re-verified on ARM64 Linux (`SIMPLE_LIB=src SIMPLE_BIN=/home/yoon/dev/simple/bin
   - `test/03_system/os/wm/simple_wm_render_provenance_spec.spl` (`0/5`), `test/03_system/app/spipe/feature/spipe_knowledge_compiler_spec.spl` (`0/5`), `test/03_system/app/spipe/feature/spipe_knowledge_compiler_refactor_spec.spl` (`0/3`): deliberate `DESIGN-SCAFFOLD` fail-fast specs
   - `test/01_unit/app/test_runner/quickcheck_spec.spl`: path removed from `test/01_unit/app/test_runner/` (only `quickcheck/summary.txt` remains on disk)
 - Status remains `open`.
+
+## 2026-12-09 Apple M4 Metal Lane Check (`metal_backend_mac_host_spec.spl`)
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `25F71`), `libspl_metal.dylib` (`07215bfe5ea95898ecfe81261936b17ab1af1b790797f36d44f2021fba2f264a`), `tmp/w3_metal_native_verify` (`4c1a0fd5df769b6cb17c01320f69906fa0632643fc8910aed9a923612036f680`).
+- **Spec pair:** `reproducer=test/03_system/gpu/metal_backend_mac_host_spec.spl` `prevention=test/02_integration/rendering/metal_engine2d_readback_spec.spl`.
+- **Verification:** `tmp/w3_metal_native_verify` `[2a],[2b],[3b]` independently verified `ProcessingIR` -> `MetalMsl` parity, `.metallib` GPU compute execution (`v0=10 v15=55`), and `MetalBackend` `use_gpu_only()` `device_readback` (`0` mismatches, `FAILURES=0`) on Apple M4. However, `metal_backend_mac_host_spec.spl` invokes `scripts/check/check-metal-generated-2d-readback.shs`, which requires `build/macos_gpu_2d_live_native/metal/trusted-build.env` from `build-macos-gpu-2d-live-native.shs` (absent in this worktree), so that Stage-3 manifest check remains open.

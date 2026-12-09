@@ -126,3 +126,17 @@ self-hosted binary; this change does not claim live performance verification.
 - `test/03_system/check/wm_retained_web2d_perf_receipt_spec.spl`: `5/5 PASS` (interpreter mode, ARM64).
 - `sh scripts/check/check-wm-retained-web2d-perf-evidence.shs --self-test`: `PASS` (`wm_retained_web2d_perf_capture_self_test_status=pass`).
 - Disposition: `wait-verify` (still gated on live macOS Metal and SimpleOS QEMU WM perf capture campaigns).
+
+## 2026-12-09 Apple M4 Metal & Web Perf Verification
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `25F71`, load `6.68 7.85 9.03`).
+- **Artifacts:** `libspl_metal.dylib` (`07215bfe5ea95898ecfe81261936b17ab1af1b790797f36d44f2021fba2f264a`), `tmp/w3_metal_native_verify` (`4c1a0fd5df769b6cb17c01320f69906fa0632643fc8910aed9a923612036f680`), prebuilt `simple` (`bc6068dd8e4f4866c314325dcef9c1d40d5e4d87a0cb2e4f2ab81f621107d4ec`).
+- **Spec pair:** `reproducer=test/05_perf/gui/offload_4k/gpu_offload_metal_lane_spec.spl` (`3/3 PASS` under `simple_test_runner --mode=interpreter`) `prevention=test/05_perf/web_render_chrome/chrome_vs_simple_spec.spl` (`17/17 PASS`, `outcome=OK`, `21469ms` under `simple_test_runner --mode=interpreter`).
+- **Native Apple M4 perf (`./tmp/w3_metal_native_verify` `[5a..5e]`, 3 runs, `0` mismatches, `device_readback`):**
+  - `engine2d 640x480`: `metal_med = 17646 / 18380 / 17845 us`, `sw_med = 383 / 375 / 469 us` (median `46073 permille`)
+  - `web 800x600`: `metal_med = 28700 / 29642 / 27956 us`, `sw_med = 588 / 576 / 765 us` (median `48809 permille`)
+  - `gui 1024x768`: `metal_med = 49553 / 47872 / 47115 us`, `sw_med = 1006 / 953 / 1128 us` (median `49257 permille`)
+  - `ide 1120x720`: `metal_med = 48354 / 48635 / 47114 us`, `sw_med = 1055 / 978 / 1950 us` (median `45833 permille`)
+  - `4k 3840x2160`: `metal_med = 544843 / 512605 / 506418 us`, `sw_med = 11566 / 11119 / 18815 us` (median `46101 permille`)
+  - Committed corresponding rows (`engine2d_metal_permille`, `web_metal_permille`, `gui_metal_permille`, `ide_metal_permille`, `ide4k_metal_permille`, `engine2d_metal_abs_us`, `gui_metal_abs_us`, `ide_metal_abs_us`) to `test/05_perf/gui/gpu_offload_perf_budgets.sdn`.
+- **Remaining gaps:** `wm_retained_web2d_perf_receipt_spec.spl` (`rt_process_run`), `web_engine2d_metal_offload_spec.spl` (`<` in `simple_web_html_layout_renderer_foundation.spl:1929`), and `wm_scene_metal_offload_spec.spl` (`dict.get` in `font_renderer.spl:5993`) fail in the older prebuilt HIR interpreter, and SimpleOS/QEMU WM perf campaigns remain unrun on macOS.
