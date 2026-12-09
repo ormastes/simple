@@ -7,7 +7,9 @@ use app.pkg.tools_gh.{
     TOOLS_INSTALL_RECEIPT_FILE,
     ToolsInstallRequest,
     ToolsInstallResult,
+    default_libs_install_dir,
     default_plugins_install_dir,
+    default_simple_install_dir,
     default_tools_cache_dir,
     default_tools_install_dir,
     default_tools_repo,
@@ -16,6 +18,7 @@ use app.pkg.tools_gh.{
     expand_requested_tool_names,
     list_github_tools_releases,
     read_tools_install_receipt_text,
+    release_matching_host_asset,
     tools_archive_name,
     tools_version_from_tag,
     validate_tools_bundle
@@ -41,7 +44,7 @@ pub fn print_pkg_tools_help():
     print "  --repo=OWNER/REPO            GitHub repository (default: {DEFAULT_TOOLS_GH_REPO} or SIMPLE_TOOLS_GITHUB_REPO)"
     print "  --tag=TAG                    Exact GitHub release tag (e.g. tools-1.0.0-rc.77, rc-1.0.0-rc.77)"
     print "  --version=VER                Release version (e.g. 1.0.0-rc.77)"
-    print "  --bundle=tools|mcp|backends|plugin  Archive bundle to download (default: tools; plugin -> backends)"
+    print "  --bundle=simple|tools|mcp|libs|backends|plugin  Archive bundle to download (default: tools; compiler->simple, stdlib->libs, plugin->backends)"
     print "  --platform=PLATFORM          Target platform (default: auto-detected host platform)"
     print "  --variant=release|debug      Binary variant (default: release)"
     print "  --install-dir=DIR            Destination dir (default: ~/.local/share/simple/tools/bin or .../plugins)"
@@ -71,8 +74,9 @@ fn _render_list_json(repo: text, platform: text, bundle: text, entries: [GithubT
     var rel_items: [JsonValue] = []
     for e in entries:
         val ver = tools_version_from_tag(e.tag)
-        val expected = tools_archive_name(bundle, ver, platform, "release")
-        val has_platform = e.assets.contains(expected)
+        val matched = release_matching_host_asset(e, bundle, platform, "release")
+        val expected = if matched != "": matched else: tools_archive_name(bundle, ver, platform, "release")
+        val has_platform = matched != ""
         rel_items.push(json_value_object_from([
             ("tag", JsonValue.Str(e.tag)),
             ("name", JsonValue.Str(e.name)),
@@ -184,9 +188,8 @@ fn _run_tools_list(args: [text], as_json: bool) -> i64:
         return 0
     print "Simple {norm_bundle} releases on github.com/{repo} (host platform: {platform}, bundle: {norm_bundle}):"
     for e in entries:
-        val ver = tools_version_from_tag(e.tag)
-        val expected = tools_archive_name(norm_bundle, ver, platform, "release")
-        val avail = if e.assets.contains(expected): "available" else: "no-host-asset"
+        val matched = release_matching_host_asset(e, norm_bundle, platform, "release")
+        val avail = if matched != "": "available" else: "no-host-asset"
         val chan = if e.prerelease: "rc" else: "stable"
         print "  {e.tag}  [{chan}]  {avail}  assets={e.assets.len()}  {e.published_at}"
     0
@@ -250,6 +253,18 @@ fn _run_tools_install(args: [text], as_json: bool) -> i64:
             if lower == "plugin" or lower == "plugins" or lower == "backends":
                 if not bundle_explicit:
                     bundle = "backends"
+                    bundle_explicit = true
+            elif lower == "simple" or lower == "compiler":
+                if not bundle_explicit:
+                    bundle = "simple"
+                    bundle_explicit = true
+            elif lower == "libs" or lower == "lib" or lower == "stdlib":
+                if not bundle_explicit:
+                    bundle = "libs"
+                    bundle_explicit = true
+            elif lower == "tools":
+                if not bundle_explicit:
+                    bundle = "tools"
                     bundle_explicit = true
             else:
                 tool_names.push(arg)
@@ -330,7 +345,14 @@ fn _run_tools_status(args: [text], as_json: bool) -> i64:
             error("pkg", "pkg tools status: {reason}")
             return 1
     if install_dir.trim() == "":
-        install_dir = if norm_bundle == "backends": default_plugins_install_dir() else: default_tools_install_dir()
+        install_dir = if norm_bundle == "backends":
+            default_plugins_install_dir()
+        elif norm_bundle == "simple":
+            default_simple_install_dir()
+        elif norm_bundle == "libs":
+            default_libs_install_dir()
+        else:
+            default_tools_install_dir()
     val receipt = match read_tools_install_receipt_text(install_dir):
         case Ok(txt): txt
         case Err(reason):

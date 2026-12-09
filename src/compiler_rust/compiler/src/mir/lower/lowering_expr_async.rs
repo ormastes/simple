@@ -177,7 +177,14 @@ impl<'a> MirLowerer<'a> {
             })
             .collect();
 
+        let boundary_facts = self
+            .struct_releases
+            .then(|| lambda_boundary_facts(params, param_local_indices, body));
+
         self.with_func(|func, current_block| {
+            if let Some(facts) = boundary_facts {
+                func.lambda_boundary_facts.insert(func_name.clone(), facts);
+            }
             let dest = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::ClosureCreate {
@@ -317,4 +324,139 @@ impl<'a> MirLowerer<'a> {
         self.text_loop_char_drops = text_loop_char_drops;
         result
     }
+}
+
+/// Todo 1124: what the boxed entry of a lambda with these parameters and body
+/// does with the `f64` boxes a call hands it and answers (see
+/// `crate::mir::LambdaBoundaryFacts`). Conservative: anything not proven
+/// is `false`, which only keeps the box alive.
+fn lambda_boundary_facts(
+    params: &[(String, TypeId)],
+    param_local_indices: &[usize],
+    body: &HirExpr,
+) -> crate::mir::LambdaBoundaryFacts {
+    let consumed_params = params
+        .iter()
+        .zip(param_local_indices)
+        .map(|((_, ty), local)| match *ty {
+            // The boxed entry decodes the box (`unbox_arg`): the body only
+            // ever sees the raw double.
+            TypeId::F64 => true,
+            TypeId::ANY => any_param_only_in_arithmetic(body, *local),
+            _ => false,
+        })
+        .collect();
+    let fresh_result = match body.ty {
+        // `box_result` boxes the raw result: a box nothing else has seen.
+        TypeId::F64 => true,
+        TypeId::ANY => {
+            let stmts = [crate::hir::HirStmt::Expr(body.clone())];
+            super::array_move::return_leaves(&stmts)
+                .is_some_and(|leaves| !leaves.is_empty() && leaves.iter().all(|leaf| is_fresh_arithmetic(leaf)))
+        }
+        _ => false,
+    };
+    crate::mir::LambdaBoundaryFacts {
+        consumed_params,
+        fresh_result,
+    }
+}
+
+/// A number or an `any` value: the operand types whose `+ - * / %` and
+/// ordering lower to native arithmetic or an `rt_any_*` helper, never a user
+/// operator method.
+fn is_arith_operand_type(ty: TypeId) -> bool {
+    matches!(
+        ty,
+        TypeId::ANY
+            | TypeId::I8
+            | TypeId::I16
+            | TypeId::I32
+            | TypeId::I64
+            | TypeId::U8
+            | TypeId::U16
+            | TypeId::U32
+            | TypeId::U64
+            | TypeId::F32
+            | TypeId::F64
+    )
+}
+
+/// `l op r` whose result is a NEW value: native arithmetic (boxed afresh for
+/// an `any` result) or an `rt_any_{add,sub,mul,div,mod}` result, which never
+/// returns an operand (`rt_any_add` of a text operand concatenates into a new
+/// string, which `rt_float_release_fresh` refuses anyway).
+fn is_fresh_arithmetic(e: &HirExpr) -> bool {
+    use crate::hir::{BinOp, HirExprKind};
+    matches!(
+        &e.kind,
+        HirExprKind::Binary { op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod, left, right }
+            if is_arith_operand_type(left.ty) && is_arith_operand_type(right.ty)
+    )
+}
+
+/// Every mention of the `any` parameter `p` in `body` is a direct operand of
+/// `+ - * / %` or `< > <= >=` whose other operand is a number or `any` (so the
+/// op is native arithmetic or an `rt_any_*` helper; none of them keeps an
+/// operand). Any other mention -- returned, bound, stored, passed, captured
+/// by a nested lambda, compared with `==` -- may let the box outlive the
+/// call. Counted against the complete local-use census so a statement shape
+/// this walk does not visit can only make the answer `false`.
+fn any_param_only_in_arithmetic(body: &HirExpr, p: usize) -> bool {
+    use crate::hir::{BinOp, HirExprKind};
+    fn operand_mentions(e: &HirExpr, p: usize, safe: &mut usize) {
+        match &e.kind {
+            HirExprKind::Binary { op, left, right }
+                if matches!(
+                    op,
+                    BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::Mul
+                        | BinOp::Div
+                        | BinOp::Mod
+                        | BinOp::Lt
+                        | BinOp::Gt
+                        | BinOp::LtEq
+                        | BinOp::GtEq
+                ) =>
+            {
+                for (side, other) in [(left, right), (right, left)] {
+                    if matches!(side.kind, HirExprKind::Local(q) if q == p) {
+                        if is_arith_operand_type(other.ty) {
+                            *safe += 1;
+                        }
+                    } else {
+                        operand_mentions(side, p, safe);
+                    }
+                }
+            }
+            // A nested lambda capturing `p` keeps the box: never counted.
+            HirExprKind::Lambda { .. } => {}
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                stmts_mentions(stmts, p, safe)
+            }
+            _ => {
+                let mut children = Vec::new();
+                super::array_move::expr_children(e, &mut children);
+                for child in children {
+                    operand_mentions(child, p, safe);
+                }
+            }
+        }
+    }
+    fn stmts_mentions(stmts: &[crate::hir::HirStmt], p: usize, safe: &mut usize) {
+        for stmt in stmts {
+            for e in super::array_move::stmt_direct_exprs(stmt) {
+                operand_mentions(e, p, safe);
+            }
+            for list in super::array_move::child_stmt_lists(stmt) {
+                stmts_mentions(list, p, safe);
+            }
+        }
+    }
+    let whole = crate::hir::HirStmt::Expr(body.clone());
+    let total = super::array_move::count_mentions_stmt(&whole, p);
+    let mut safe = 0;
+    operand_mentions(body, p, &mut safe);
+    safe == total
 }

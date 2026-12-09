@@ -1763,6 +1763,7 @@ SplArray*   rt_process_read_stderr_bytes_v1(int64_t pid, int64_t max_bytes);
 const char* rt_process_read_stderr(int64_t pid);
 int64_t     rt_process_stderr_state_v1(int64_t pid);
 int64_t     rt_process_write_stdin_bytes_some_v1(int64_t pid, SplArray* data, int64_t offset, int64_t max_bytes);
+int64_t     rt_process_close_stdin_v1(int64_t pid);
 /* Additive v1 receipt [version=1, state=-1/0/1, actual_exit_code, native_error].
  * Query only before close; success requires drained stdout and observed/reaped
  * leader status. No status is fabricated from ECHILD or close success. */

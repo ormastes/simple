@@ -1,0 +1,25 @@
+# In-memory preparation of one signed SCV database checkpoint envelope. The
+# caller supplies independent archive pins and SCV's existing checkpoint authority.
+use app.devhub.checkpoint_file_v1.devhub_checkpoint_verify_file_v1
+use std.common.encoding.external_text.bytes_to_text_checked
+use std.scv.db_checkpoint.{DbCheckpointAuthority, db_checkpoint_decode}
+
+pub struct DevHubScvCheckpointPlanV1:
+    checkpoint_revision: text
+    state_revision: text
+    envelope: [u8]
+
+pub fn devhub_checkpoint_prepare_scv_v1(path: text, trusted_sha256: text, expected_checkpoint: text,
+        expected_source: text, authority: DbCheckpointAuthority, expected_state_revision: text) -> Result<DevHubScvCheckpointPlanV1, text>:
+    val bundle = devhub_checkpoint_verify_file_v1(path, trusted_sha256, expected_checkpoint, expected_source)?
+    # The envelope alone is the preparation unit. Never silently skip other
+    # owners, and do not interpret or activate page objects during preparation.
+    if bundle.members.len() != 1: return Err("scv_checkpoint_members")
+    val member = bundle.members[0]
+    if member.owner != "scv" or member.path != "database.checkpoint": return Err("scv_checkpoint_member")
+    if member.schema_revision != authority.policy.admission.schema_revision: return Err("scv_checkpoint_schema")
+    val wire = bytes_to_text_checked(member.data)
+    if wire.is_err(): return Err("scv_checkpoint_envelope")
+    val checkpoint = db_checkpoint_decode(wire.unwrap(), authority)?
+    if checkpoint.current_revision != expected_state_revision: return Err("scv_checkpoint_state_revision")
+    Ok(DevHubScvCheckpointPlanV1(checkpoint_revision: checkpoint.revision, state_revision: checkpoint.current_revision, envelope: member.data))
