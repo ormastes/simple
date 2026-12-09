@@ -1,0 +1,470 @@
+# Wavefront OBJ read/write for the engine mesh owner (WP-21).
+#
+# Owner of MeshData stays `std.nogc_async_mut.engine.component.mesh`; this
+# module only converts between OBJ text and that type.
+#
+# Supported records: `v x y z [w=1]`, `vt u [v [w=0]]`, `vn x y z`,
+# `f c c c ...` with corners `v`, `v/vt`, `v//vn` or `v/vt/vn`, `o name`,
+# plus ignored `#`, `g`, `s`, `usemtl`, `mtllib`. Any other record, a
+# malformed number, a zero / out-of-range index, mixed corner forms inside one
+# face, a face with fewer than 3 corners or a repeated position index is an
+# error carrying the 1-based line number (fail closed; nothing is guessed).
+#
+# Index semantics (OBJ spec): positive indices are 1-based into the whole
+# file; negative indices are relative to the element count at that line
+# (-1 = the most recently defined element).
+#
+# Polygons: `ObjDocument` PRESERVES n-gons, so `obj_format(obj_parse(t))`
+# reproduces canonical input byte-for-byte. Only the conversion to MeshData
+# (`obj_document_to_mesh`, `mesh_from_obj`) triangulates, as a fan
+# (c0,c1,c2), (c0,c2,c3), ... — exact for convex polygons only.
+#
+# Number text: the writer emits the shortest round-trip decimal for every f64
+# (so f64 -> text -> f64 is bit-exact) and drops a trailing ".0", so
+# integer-valued coordinates are written as integers ("1", "-1").
+# Non-finite values (NaN, +-inf) cannot be written and are refused.
+#
+# Vertex colors are not part of OBJ: `mesh_to_obj` drops them and imported
+# vertices are white.
+
+use std.common.engine.math3d.{Vec3}
+use std.nogc_async_mut.engine.component.mesh.{Vertex3D, MeshData, compute_aabb}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+
+class ObjError:
+    line: i64
+    message: text
+
+class ObjCorner:
+    v: i64
+    vt: i64
+    vn: i64
+
+class ObjFace:
+    corners: [ObjCorner]
+    line: i64
+
+class ObjDocument:
+    object_name: text
+    positions: [Vec3]
+    texcoords_u: [f64]
+    texcoords_v: [f64]
+    normals: [Vec3]
+    faces: [ObjFace]
+
+class ObjMeshImport:
+    object_name: text
+    mesh: MeshData
+
+fn _err(line: i64, message: text) -> ObjError:
+    ObjError(line: line, message: message)
+
+fn obj_error_text(e: ObjError) -> text:
+    "OBJ line {e.line}: {e.message}"
+
+# ----------------------------------------------------------------------------
+# Number text
+# ----------------------------------------------------------------------------
+
+fn _is_finite(x: f64) -> bool:
+    x == x and x - x == 0.0
+
+fn obj_number_text(x: f64) -> text:
+    """Shortest round-trip decimal; integer values lose the trailing `.0`."""
+    val s = "{x}"
+    if s.ends_with(".0"):
+        return s.slice(0, s.len() - 2)
+    s
+
+fn _is_digit(c: char) -> bool:
+    c >= '0' and c <= '9'
+
+fn _parse_number(tok: text, line: i64) -> Result<f64, ObjError>:
+    # Grammar: [+-] digits [. digits] [(e|E) [+-] digits], at least one
+    # mantissa digit. `to_float` returns 0.0 for junk, so validate first.
+    var i = 0
+    val n = tok.len()
+    if i < n and (tok[i] == '+' or tok[i] == '-'):
+        i = i + 1
+    var mantissa_digits = 0
+    while i < n and _is_digit(tok[i]):
+        mantissa_digits = mantissa_digits + 1
+        i = i + 1
+    if i < n and tok[i] == '.':
+        i = i + 1
+        while i < n and _is_digit(tok[i]):
+            mantissa_digits = mantissa_digits + 1
+            i = i + 1
+    if mantissa_digits == 0:
+        return Err(_err(line, "malformed number '{tok}'"))
+    if i < n and (tok[i] == 'e' or tok[i] == 'E'):
+        i = i + 1
+        if i < n and (tok[i] == '+' or tok[i] == '-'):
+            i = i + 1
+        var exp_digits = 0
+        while i < n and _is_digit(tok[i]):
+            exp_digits = exp_digits + 1
+            i = i + 1
+        if exp_digits == 0:
+            return Err(_err(line, "malformed number '{tok}'"))
+    if i != n:
+        return Err(_err(line, "malformed number '{tok}'"))
+    val x = tok.to_float()
+    if not _is_finite(x):
+        return Err(_err(line, "number out of range '{tok}'"))
+    Ok(x)
+
+fn obj_parse_number(tok: text) -> Result<f64, text>:
+    """Strict decimal parse (same grammar as OBJ coordinates)."""
+    val r = _parse_number(tok, 0)
+    if r.is_err():
+        return Err(r.unwrap_err().message)
+    Ok(r.unwrap())
+
+fn _parse_index(tok: text, count: i64, line: i64, what: text) -> Result<i64, ObjError>:
+    """Resolve one OBJ index to 0-based. Positive indices are checked later
+    against the final pool size; negative ones are resolved here."""
+    var i = 0
+    val n = tok.len()
+    if n > 0 and tok[0] == '-':
+        i = 1
+    if i == n:
+        return Err(_err(line, "malformed {what} index '{tok}'"))
+    while i < n:
+        if not _is_digit(tok[i]):
+            return Err(_err(line, "malformed {what} index '{tok}'"))
+        i = i + 1
+    val parsed = tok.to_int()
+    if parsed.is_none():
+        return Err(_err(line, "malformed {what} index '{tok}'"))
+    val k = parsed.unwrap()
+    if k == 0:
+        return Err(_err(line, "{what} index 0 is invalid (OBJ indices are 1-based)"))
+    if k < 0:
+        val resolved = count + k
+        if resolved < 0:
+            return Err(_err(line, "{what} index {k} out of range ({count} defined)"))
+        return Ok(resolved)
+    Ok(k - 1)
+
+fn _tokens(line: text) -> [text]:
+    var out: [text] = []
+    for part in line.replace("\t", " ").split(" "):
+        if part != "":
+            out.push(part)
+    out
+
+# ----------------------------------------------------------------------------
+# Parse
+# ----------------------------------------------------------------------------
+
+fn obj_parse(source: text) -> Result<ObjDocument, ObjError>:
+    var name = ""
+    var positions: [Vec3] = []
+    var tex_u: [f64] = []
+    var tex_v: [f64] = []
+    var normals: [Vec3] = []
+    var faces: [ObjFace] = []
+    var line_no = 0
+    for raw in source.split("\n"):
+        line_no = line_no + 1
+        var line = raw
+        if line.ends_with("\r"):
+            line = line.replace("\r", "")
+        val toks = _tokens(line)
+        if toks.len() == 0:
+            continue
+        val kw = toks[0]
+        if kw.starts_with("#"):
+            continue
+        if kw == "v":
+            if toks.len() != 4 and toks.len() != 5:
+                return Err(_err(line_no, "v expects 3 coordinates (optional w=1), got {toks.len() - 1}"))
+            val x = _parse_number(toks[1], line_no)?
+            val y = _parse_number(toks[2], line_no)?
+            val z = _parse_number(toks[3], line_no)?
+            if toks.len() == 5:
+                val w = _parse_number(toks[4], line_no)?
+                if w != 1.0:
+                    return Err(_err(line_no, "rational vertex weight w={toks[4]} is unsupported"))
+            positions.push(Vec3(x: x, y: y, z: z))
+        elif kw == "vt":
+            if toks.len() < 2 or toks.len() > 4:
+                return Err(_err(line_no, "vt expects 1 to 3 values, got {toks.len() - 1}"))
+            val u = _parse_number(toks[1], line_no)?
+            var v = 0.0
+            if toks.len() >= 3:
+                v = _parse_number(toks[2], line_no)?
+            if toks.len() == 4:
+                val w = _parse_number(toks[3], line_no)?
+                if w != 0.0:
+                    return Err(_err(line_no, "3D texture coordinate w={toks[3]} is unsupported"))
+            tex_u.push(u)
+            tex_v.push(v)
+        elif kw == "vn":
+            if toks.len() != 4:
+                return Err(_err(line_no, "vn expects 3 values, got {toks.len() - 1}"))
+            val x = _parse_number(toks[1], line_no)?
+            val y = _parse_number(toks[2], line_no)?
+            val z = _parse_number(toks[3], line_no)?
+            normals.push(Vec3(x: x, y: y, z: z))
+        elif kw == "f":
+            if toks.len() < 4:
+                return Err(_err(line_no, "face needs at least 3 corners, got {toks.len() - 1}"))
+            var corners: [ObjCorner] = []
+            var form = ""
+            var ci = 1
+            while ci < toks.len():
+                val parts = toks[ci].split("/")
+                if parts.len() > 3:
+                    return Err(_err(line_no, "malformed face corner '{toks[ci]}'"))
+                val v = _parse_index(parts[0], positions.len(), line_no, "position")?
+                var vt = -1
+                var vn = -1
+                var this_form = "v"
+                if parts.len() >= 2 and parts[1] != "":
+                    vt = _parse_index(parts[1], tex_u.len(), line_no, "texcoord")?
+                    this_form = "v/vt"
+                if parts.len() == 2 and parts[1] == "":
+                    return Err(_err(line_no, "malformed face corner '{toks[ci]}'"))
+                if parts.len() == 3:
+                    vn = _parse_index(parts[2], normals.len(), line_no, "normal")?
+                    this_form = this_form + "/vn"
+                if form == "":
+                    form = this_form
+                elif form != this_form:
+                    return Err(_err(line_no, "face mixes corner forms '{form}' and '{this_form}'"))
+                var k = 0
+                while k < corners.len():
+                    if corners[k].v == v:
+                        return Err(_err(line_no, "degenerate face: position index {v + 1} repeated"))
+                    k = k + 1
+                corners.push(ObjCorner(v: v, vt: vt, vn: vn))
+                ci = ci + 1
+            faces.push(ObjFace(corners: corners, line: line_no))
+        elif kw == "o":
+            if toks.len() < 2:
+                return Err(_err(line_no, "o record without a name"))
+            var parts: [text] = []
+            var ni = 1
+            while ni < toks.len():
+                parts.push(toks[ni])
+                ni = ni + 1
+            name = parts.join(" ")
+        elif kw == "g" or kw == "s" or kw == "usemtl" or kw == "mtllib":
+            continue
+        else:
+            return Err(_err(line_no, "unsupported record '{kw}'"))
+    # Positive indices may only be range-checked once every pool is known.
+    for face in faces:
+        for c in face.corners:
+            if c.v >= positions.len():
+                return Err(_err(face.line, "position index {c.v + 1} out of range ({positions.len()} defined)"))
+            if c.vt >= tex_u.len():
+                return Err(_err(face.line, "texcoord index {c.vt + 1} out of range ({tex_u.len()} defined)"))
+            if c.vn >= normals.len():
+                return Err(_err(face.line, "normal index {c.vn + 1} out of range ({normals.len()} defined)"))
+    Ok(ObjDocument(
+        object_name: name,
+        positions: positions,
+        texcoords_u: tex_u,
+        texcoords_v: tex_v,
+        normals: normals,
+        faces: faces
+    ))
+
+# ----------------------------------------------------------------------------
+# Format
+# ----------------------------------------------------------------------------
+
+fn _check_name(name: text) -> Result<Nil, ObjError>:
+    if name == "":
+        return Ok(())
+    # The parser rebuilds the name from whitespace-separated tokens, so only
+    # names that survive that exactly may be written.
+    val rebuilt = _tokens(name).join(" ")
+    if rebuilt != name or name.contains("\n") or name.contains("\r"):
+        return Err(_err(0, "object name '{name}' has leading/trailing/repeated whitespace or a line break"))
+    Ok(())
+
+fn _vec_line(kw: text, p: Vec3) -> Result<text, ObjError>:
+    if not _is_finite(p.x) or not _is_finite(p.y) or not _is_finite(p.z):
+        return Err(_err(0, "non-finite {kw} value cannot be written"))
+    Ok("{kw} {obj_number_text(p.x)} {obj_number_text(p.y)} {obj_number_text(p.z)}")
+
+fn _corner_text(c: ObjCorner) -> text:
+    if c.vt < 0 and c.vn < 0:
+        return "{c.v + 1}"
+    if c.vn < 0:
+        return "{c.v + 1}/{c.vt + 1}"
+    if c.vt < 0:
+        return "{c.v + 1}//{c.vn + 1}"
+    "{c.v + 1}/{c.vt + 1}/{c.vn + 1}"
+
+fn obj_format(doc: ObjDocument) -> Result<text, ObjError>:
+    """Write a document in canonical form: `o`, then all v, vt, vn, f lines,
+    LF line endings, final newline. Polygons are written as stored."""
+    _check_name(doc.object_name)?
+    var lines: [text] = []
+    if doc.object_name != "":
+        lines.push("o {doc.object_name}")
+    for p in doc.positions:
+        lines.push(_vec_line("v", p)?)
+    var t = 0
+    while t < doc.texcoords_u.len():
+        val u = doc.texcoords_u[t]
+        val v = doc.texcoords_v[t]
+        if not _is_finite(u) or not _is_finite(v):
+            return Err(_err(0, "non-finite vt value cannot be written"))
+        lines.push("vt {obj_number_text(u)} {obj_number_text(v)}")
+        t = t + 1
+    for n in doc.normals:
+        lines.push(_vec_line("vn", n)?)
+    for f in doc.faces:
+        var parts: [text] = ["f"]
+        for c in f.corners:
+            parts.push(_corner_text(c))
+        lines.push(parts.join(" "))
+    Ok(lines.join("\n") + "\n")
+
+# ----------------------------------------------------------------------------
+# MeshData conversion
+# ----------------------------------------------------------------------------
+
+fn mesh_to_obj(mesh: MeshData, object_name: text) -> Result<text, ObjError>:
+    """MeshData -> OBJ: one v/vt/vn per vertex (same index), one triangle `f`
+    per index triple. Vertex colors are dropped (not representable in OBJ)."""
+    if mesh.indices.len() % 3 != 0:
+        return Err(_err(0, "index count {mesh.indices.len()} is not a multiple of 3"))
+    var positions: [Vec3] = []
+    var tex_u: [f64] = []
+    var tex_v: [f64] = []
+    var normals: [Vec3] = []
+    for vert in mesh.vertices:
+        positions.push(vert.position)
+        tex_u.push(vert.uv_x)
+        tex_v.push(vert.uv_y)
+        normals.push(vert.normal)
+    var faces: [ObjFace] = []
+    var i = 0
+    while i < mesh.indices.len():
+        var corners: [ObjCorner] = []
+        var k = 0
+        while k < 3:
+            val idx = mesh.indices[i + k]
+            if idx < 0 or idx >= mesh.vertices.len():
+                return Err(_err(0, "mesh index {idx} out of range ({mesh.vertices.len()} vertices)"))
+            corners.push(ObjCorner(v: idx, vt: idx, vn: idx))
+            k = k + 1
+        faces.push(ObjFace(corners: corners, line: 0))
+        i = i + 3
+    obj_format(ObjDocument(
+        object_name: object_name,
+        positions: positions,
+        texcoords_u: tex_u,
+        texcoords_v: tex_v,
+        normals: normals,
+        faces: faces
+    ))
+
+fn _attr_mode(doc: ObjDocument, which: text) -> text:
+    """`absent` when no corner references the attribute, `aligned` when every
+    corner references it with the same index as its position and the pools
+    have equal size, else `mixed`."""
+    var pool = doc.texcoords_u.len()
+    if which == "vn":
+        pool = doc.normals.len()
+    var any_present = false
+    var any_absent = false
+    var all_equal = true
+    for f in doc.faces:
+        for c in f.corners:
+            var a = c.vt
+            if which == "vn":
+                a = c.vn
+            if a < 0:
+                any_absent = true
+            else:
+                any_present = true
+                if a != c.v:
+                    all_equal = false
+    if not any_present:
+        return "absent"
+    if not any_absent and all_equal and pool == doc.positions.len():
+        return "aligned"
+    "mixed"
+
+fn _make_vertex(doc: ObjDocument, c: ObjCorner) -> Vertex3D:
+    var u = 0.0
+    var v = 0.0
+    if c.vt >= 0:
+        u = doc.texcoords_u[c.vt]
+        v = doc.texcoords_v[c.vt]
+    var n = Vec3.zero()
+    if c.vn >= 0:
+        n = doc.normals[c.vn]
+    Vertex3D.create(doc.positions[c.v], n, u, v)
+
+fn obj_document_to_mesh(doc: ObjDocument) -> MeshData:
+    """Fan-triangulate every face. When texcoords/normals are absent or
+    index-aligned with positions, MeshData vertex i is OBJ position i (all
+    positions kept, order preserved). Otherwise each distinct v/vt/vn corner
+    becomes one vertex, in order of first use."""
+    val uv_mode = _attr_mode(doc, "vt")
+    val n_mode = _attr_mode(doc, "vn")
+    var verts: [Vertex3D] = []
+    var idxs: [i64] = []
+    if uv_mode != "mixed" and n_mode != "mixed":
+        var p = 0
+        while p < doc.positions.len():
+            val vt = if uv_mode == "aligned": p else: -1
+            val vn = if n_mode == "aligned": p else: -1
+            verts.push(_make_vertex(doc, ObjCorner(v: p, vt: vt, vn: vn)))
+            p = p + 1
+        for f in doc.faces:
+            var k = 1
+            while k + 1 < f.corners.len():
+                idxs.push(f.corners[0].v)
+                idxs.push(f.corners[k].v)
+                idxs.push(f.corners[k + 1].v)
+                k = k + 1
+    else:
+        var seen: Dict<text, i64> = {}
+        var face_ids: [[i64]] = []
+        for f in doc.faces:
+            var ids: [i64] = []
+            for c in f.corners:
+                val key = "{c.v}/{c.vt}/{c.vn}"
+                var found = -1
+                if val Some(existing) = seen.get(key):
+                    found = existing
+                else:
+                    found = verts.len()
+                    seen[key] = found
+                    verts.push(_make_vertex(doc, c))
+                ids.push(found)
+            face_ids.push(ids)
+        for ids in face_ids:
+            var k = 1
+            while k + 1 < ids.len():
+                idxs.push(ids[0])
+                idxs.push(ids[k])
+                idxs.push(ids[k + 1])
+                k = k + 1
+    compute_aabb(MeshData(vertices: verts, indices: idxs, aabb_min: Vec3.zero(), aabb_max: Vec3.zero()))
+
+fn mesh_from_obj(source: text) -> Result<ObjMeshImport, ObjError>:
+    val doc = obj_parse(source)?
+    Ok(ObjMeshImport(object_name: doc.object_name, mesh: obj_document_to_mesh(doc)))
+
+fn mesh_save_obj(path: text, mesh: MeshData, object_name: text) -> Result<Nil, ObjError>:
+    """Write through the shared atomic writer: a failed save leaves the
+    previous file intact instead of a truncated OBJ."""
+    val body = mesh_to_obj(mesh, object_name)?
+    if not file_atomic_write(path, body):
+        return Err(_err(0, "atomic write to '{path}' failed"))
+    Ok(())
+
+export ObjError, ObjCorner, ObjFace, ObjDocument, ObjMeshImport
+export obj_error_text, obj_number_text, obj_parse_number, obj_parse, obj_format
+export mesh_to_obj, obj_document_to_mesh, mesh_from_obj, mesh_save_obj
