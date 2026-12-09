@@ -1,0 +1,73 @@
+# @req REQ-SSPEC-APP
+# R25: a backend crash in a session's worker must not kill the broker owner. The owner marks
+# only that session Lost (OwnerLost + relaunch hint); other sessions stay alive.
+use std.spec.{describe, it, expect}
+use std.common.debug.contracts_v1.{debug_wire_v1}
+use app.debug_broker.ids.{QualifiedSessionId}
+use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1, record_new}
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerStatusV1, broker_request_v1}
+use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1}
+use app.debug_broker.owner.{owner_start, owner_handle_b}
+use app.debug_broker.worker_proc.{WorkerIsolatedBackendV1, worker_isolated, worker_lost_error}
+
+fn rec_of(id: QualifiedSessionId, target: TargetStateV1) -> SessionRecordV1:
+    val r = record_new(id, "fake", 1)
+    SessionRecordV1(id: r.id, backend: r.backend, target: target, session: SessionStateV1.Attached, stop_generation: 0,
+        output_cursor: 0, last_observed_at: 2, core: "", exit_code: -1)
+
+# Stands in for the worker's backend: session d1 "crashes" on resume.
+class CrashingBackendV1:
+    calls_after_crash: i64 = 0
+
+impl BrokerBackendV1 for CrashingBackendV1:
+    me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Stopped), 1, "launched"))
+    me fn observe(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        if id.sid == "d1" and self.calls_after_crash > 0:
+            self.calls_after_crash = self.calls_after_crash + 1
+        Ok(observation_v1(rec_of(id, TargetStateV1.Stopped), 3, "observed"))
+    me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
+        if id.sid == "d1":
+            self.calls_after_crash = 1
+            return Err(worker_lost_error("backend panicked"))
+        Ok(observation_v1(rec_of(id, TargetStateV1.Running), 4, "resumed"))
+    me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Unknown), 5, "closed"))
+    me fn detach(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Unknown), 5, "detached"))
+    fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
+        ""
+
+fn req(id: text, op: text, sid: text) -> BrokerRequestV1:
+    broker_request_v1(id, op, "host", sid, 1, "", 0, 0, 5000, debug_wire_v1(id, "host/d1", "control", "debug", "x", "text", ""))
+
+fn launched():
+    var be = worker_isolated(CrashingBackendV1())
+    val l1 = owner_handle_b(owner_start("host", 0, 0, [], 1, 64, 3), be, req("l1", "launch", ""), 10)
+    val l2 = owner_handle_b(l1.owner, l1.backend, req("l2", "launch", ""), 11)
+    l2
+
+describe "owner worker isolation (R25)":
+    it "a backend panic kills the worker, the owner answers OwnerLost and stays up":
+        val l2 = launched()
+        val bad = owner_handle_b(l2.owner, l2.backend, req("g1", "resume", "d1"), 20)
+        expect(bad.reply.status == BrokerStatusV1.OwnerLost).to_equal(true)
+        expect(bad.reply.reason.contains("backend panicked")).to_equal(true)
+        expect(bad.reply.next_hint.starts_with("simple debug launch")).to_equal(true)
+        expect(bad.owner.records[0].session == SessionStateV1.Lost).to_equal(true)
+        val ping = owner_handle_b(bad.owner, bad.backend, req("p1", "ping", ""), 21)
+        expect(ping.reply.status == BrokerStatusV1.Ok).to_equal(true)
+
+    it "other sessions stay alive after one worker is lost":
+        val l2 = launched()
+        val bad = owner_handle_b(l2.owner, l2.backend, req("g1", "resume", "d1"), 20)
+        val ok = owner_handle_b(bad.owner, bad.backend, req("g2", "resume", "d2"), 30)
+        expect(ok.reply.status == BrokerStatusV1.Ok).to_equal(true)
+        expect(ok.owner.records[1].session == SessionStateV1.Attached).to_equal(true)
+        expect(ok.owner.records[1].target == TargetStateV1.Running).to_equal(true)
+
+    it "never touches the dead worker again for the lost session":
+        val l2 = launched()
+        val bad = owner_handle_b(l2.owner, l2.backend, req("g1", "resume", "d1"), 20)
+        val again = owner_handle_b(bad.owner, bad.backend, req("o9", "observe", "d1"), 40)
+        expect(again.reply.status == BrokerStatusV1.OwnerLost).to_equal(true)
