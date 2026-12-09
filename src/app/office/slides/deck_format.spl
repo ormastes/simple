@@ -29,7 +29,7 @@
 #   @notes: <speaker notes text>
 #   @transition: fade|wipe|push
 # plus any number of geometry directives for elements moved or resized off
-# their default slot (slot 0 = title, slot n = the n-th body element):
+# their default slot (slot = index of the element parse_deck rebuilds):
 #   @geom: <slot> <x> <y> <width> <height>
 # A missing `@geom:` line means the slot's default geometry, so older files
 # load unchanged.
@@ -385,7 +385,11 @@ fn _apply_geometry(elements: [SlideElement], lines: [text]) -> [SlideElement]:
             for part in t.slice(_GEOM_PREFIX.byte_len(), t.byte_len()).trim().split(" "):
                 if part != "":
                     nums.push(part)
-            if nums.len() == 5:
+            var numeric = nums.len() == 5
+            for tok in nums:
+                if not _is_int_token(tok):
+                    numeric = false
+            if numeric:
                 val slot = nums[0].to_i32()
                 if slot >= 0 and slot < out.len():
                     val e = out[slot]
@@ -399,11 +403,109 @@ fn _apply_geometry(elements: [SlideElement], lines: [text]) -> [SlideElement]:
                     )
     out
 
-fn _geom_line(slot: i32, e: SlideElement, dx: i32, dy: i32, dw: i32, dh: i32) -> text:
-    """`@geom:` line when `e` sits off its default slot geometry, else ""."""
-    if e.x == dx and e.y == dy and e.width == dw and e.height == dh:
-        return ""
-    "{_GEOM_PREFIX} {slot} {e.x} {e.y} {e.width} {e.height}"
+fn _is_int_token(tok: text) -> bool:
+    """An optional `-` followed by one or more ASCII digits."""
+    val n = tok.byte_len()
+    var i = 0
+    if n > 0 and tok.byte_at(0) == 45:
+        i = 1
+    if i >= n:
+        return false
+    while i < n:
+        val b = tok.byte_at(i)
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    true
+
+fn _same_payload(a: SlideElement, b: SlideElement) -> bool:
+    """Whether a reparsed element `b` is element `a` reproduced (same kind
+    and content), so `a`'s geometry can be keyed to `b`'s slot."""
+    match a.kind:
+        SlideElementKind.TextBox(content: ca):
+            match b.kind:
+                SlideElementKind.TextBox(content: cb): return ca == cb
+                _: return false
+        SlideElementKind.ImageEl(src: sa, alt: aa):
+            match b.kind:
+                SlideElementKind.ImageEl(src: sb, alt: ab): return sa == sb and aa == ab
+                _: return false
+        SlideElementKind.TableEl(rows: ra):
+            match b.kind:
+                SlideElementKind.TableEl(rows: rb): return ra == rb
+                _: return false
+        _: return false
+
+fn _emitted_elements(slide: Slide) -> [SlideElement]:
+    """Elements `_slide_content_lines` writes, in written order: the title
+    (when its text is non-empty), then body/bullet/image/table elements."""
+    var title: [SlideElement] = []
+    var bodies: [SlideElement] = []
+    for e in slide.elements:
+        match e.kind:
+            SlideElementKind.TextBox(content: content):
+                if e.id == "title":
+                    if content != "":
+                        title = [e]
+                elif e.id.starts_with("bullet") or e.id.starts_with("body"):
+                    bodies.push(e)
+            SlideElementKind.ImageEl(src: src, alt: alt):
+                bodies.push(e)
+            SlideElementKind.TableEl(rows: rows):
+                bodies.push(e)
+            _:
+                pass_do_nothing("shape / free text box: not written")
+    var out: [SlideElement] = []
+    for t in title:
+        out.push(t)
+    for b in bodies:
+        out.push(b)
+    out
+
+fn _reparsed_elements(content_lines: [text]) -> [SlideElement]:
+    """What parse_deck rebuilds from one slide's content lines (no @geom)."""
+    val back = parse_deck(content_lines.join("\n"))
+    if back.len() == 0:
+        return []
+    back[0].elements
+
+fn _geometry_slots(emitted: [SlideElement], reparsed: [SlideElement]) -> [i32]:
+    """For each emitted element, the index of the reparsed element that
+    reproduces it, or -1. Matching scans forward, so an element the text
+    cannot reproduce (empty box, multi-line box) does not shift the slots
+    of the elements after it."""
+    var slots: [i32] = []
+    var p = 0
+    for e in emitted:
+        var q = p
+        var found = -1
+        while found < 0 and q < reparsed.len():
+            if _same_payload(e, reparsed[q]):
+                found = q
+            q = q + 1
+        slots.push(found)
+        if found >= 0:
+            p = found + 1
+    slots
+
+pub fn deck_geometry_lossless(slide: Slide) -> bool:
+    """True when every title/body/bullet/image/table element of `slide` is
+    reproduced as its own element on reload, so `@geom:` lines can key all
+    their geometry. False for an empty title box, or an empty / multi-line
+    body box (blank lines are skipped and each line is its own box)."""
+    for e in slide.elements:
+        if e.id == "title":
+            match e.kind:
+                SlideElementKind.TextBox(content: content):
+                    if content == "":
+                        return false
+                _: pass_do_nothing("non-text title handled below")
+    val emitted = _emitted_elements(slide)
+    val slots = _geometry_slots(emitted, _reparsed_elements(_slide_content_lines(slide)))
+    for s in slots:
+        if s < 0:
+            return false
+    true
 
 # =========================================================================
 # Serialization
@@ -441,14 +543,32 @@ fn deck_to_text(slides: [Slide]) -> text:
     out
 
 fn _slide_to_lines(slide: Slide) -> [text]:
+    """Content lines, then one `@geom:` line per element that sits off the
+    geometry the parser rebuilds for it. Slots are the reparsed element
+    indices (`_geometry_slots`), so they match what parse_deck reconstructs;
+    elements the text cannot reproduce get no line (reported as the
+    `element_geometry` dropped feature by the save path)."""
+    var lines = _slide_content_lines(slide)
+    val emitted = _emitted_elements(slide)
+    val reparsed = _reparsed_elements(lines)
+    val slots = _geometry_slots(emitted, reparsed)
+    var i = 0
+    while i < emitted.len():
+        val slot = slots[i]
+        if slot >= 0:
+            val e = emitted[i]
+            val d = reparsed[slot]
+            if e.x != d.x or e.y != d.y or e.width != d.width or e.height != d.height:
+                lines.push("{_GEOM_PREFIX} {slot} {e.x} {e.y} {e.width} {e.height}")
+        i = i + 1
+    lines
+
+fn _slide_content_lines(slide: Slide) -> [text]:
     """Extract text lines from a slide in order (title first, then bodies),
-    then directive lines; elements off their default slot geometry get an
-    `@geom:` line so moves and resizes survive a reload."""
+    then the layout / notes / transition directive lines."""
     var lines: [text] = []
     var title_text = ""
-    var title_geom: [SlideElement] = []
     var body_texts: [text] = []
-    var body_els: [SlideElement] = []
 
     # Scan elements for title, body, and bullet boxes
     for e in slide.elements:
@@ -456,23 +576,18 @@ fn _slide_to_lines(slide: Slide) -> [text]:
             SlideElementKind.TextBox(content: content):
                 if e.id == "title":
                     title_text = content
-                    title_geom = [e]
                 elif e.id.starts_with("bullet"):
                     val level = bullet_id_level(e.id)
                     val indent = _bullet_indent(level)
                     body_texts.push("{indent}- {content}")
-                    body_els.push(e)
                 elif e.id.starts_with("body"):
                     body_texts.push(content)
-                    body_els.push(e)
             SlideElementKind.ImageEl(src: src, alt: alt):
                 body_texts.push("![{alt}]({src})")
-                body_els.push(e)
             SlideElementKind.TableEl(rows: rows):
                 val row_lines = rows.split("\n")
                 for row_line in row_lines:
                     body_texts.push(row_line)
-                body_els.push(e)
             _:
                 pass_do_nothing("shape elements ignored")
 
@@ -484,7 +599,7 @@ fn _slide_to_lines(slide: Slide) -> [text]:
     for body in body_texts:
         lines.push(body)
 
-    # Directive lines (layout / notes / transition / geometry) come last
+    # Directive lines (layout / notes / transition) come last
     val layout_tag = deck_layout_tag(slide.layout)
     if layout_tag != "":
         lines.push("{_LAYOUT_PREFIX} {layout_tag}")
@@ -492,17 +607,5 @@ fn _slide_to_lines(slide: Slide) -> [text]:
         lines.push("{_NOTES_PREFIX} {slide.notes}")
     if slide.transition != "":
         lines.push("{_TRANSITION_PREFIX} {slide.transition}")
-    # Slots mirror parse_deck: slot 0 is the title, slot n the n-th body
-    # element at default y = 220 + 90 * (n - 1).
-    if title_text != "":
-        val tg = _geom_line(0, title_geom[0], 60, 60, 840, 120)
-        if tg != "":
-            lines.push(tg)
-        var bi = 0
-        while bi < body_els.len():
-            val bg = _geom_line(bi + 1, body_els[bi], 60, 220 + 90 * bi, 840, 80)
-            if bg != "":
-                lines.push(bg)
-            bi = bi + 1
 
     lines

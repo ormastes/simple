@@ -32,9 +32,9 @@ use app.office.sheets.spreadsheet.{Sheet, Workbook}
 use app.office.sheets.cell.{Cell, CellValue, cell_display_text, default_style}
 use app.office.sheets.workbook_codec.{workbook_load}
 use app.office.file_formats.{recalculate_formula_cells}
-use app.office.slides.slide.{Slide, SlideElement, SlideElementKind}
+use app.office.slides.slide.{Slide, SlideElement, SlideElementKind, SlideLayout}
 use app.office.slides.deck_format.{parse_deck}
-use app.office.office_api.{WriterSaveError, calc_save_as, calc_native_format, slides_save_as, slides_native_format}
+use app.office.office_api.{WriterSaveError, calc_save_as, calc_dropped_features, calc_native_format, slides_save_as, slides_native_format}
 
 fn _scratch(name: text) -> text:
     val t = env_get("TEMP")
@@ -252,19 +252,35 @@ describe "Calc save-as: format-specific dropped features are declared":
         keep.set_value("D1", "1.5")
         val keep_wb = Workbook(title: "", sheets: [keep], active_sheet: 0)
         expect(_outcome(calc_save_as(keep_wb, keep_path, "csv", false))).to_equal("ok:")
-        step("Text 007 reloads as the number 7, an error cell as text: lossy")
-        for kind in ["text007", "texttrue", "error"]:
+        step("Text 007 reloads as the number 7, text true as a bool: lossy")
+        for kind in ["text007", "texttrue"]:
             val path = _scratch("typed_{kind}.csv")
             var s = _values_sheet("typed_{kind}.csv")
             if kind == "text007":
                 s.set_cell("C1", Cell(value: CellValue.TextVal(value: "007"), style: default_style()))
-            elif kind == "texttrue":
-                s.set_cell("C1", Cell(value: CellValue.TextVal(value: "true"), style: default_style()))
             else:
-                s.set_cell("C1", Cell(value: CellValue.ErrorVal(message: "#DIV/0!"), style: default_style()))
+                s.set_cell("C1", Cell(value: CellValue.TextVal(value: "true"), style: default_style()))
             val wb = Workbook(title: "", sheets: [s], active_sheet: 0)
             val got = _outcome(calc_save_as(wb, path, "csv", false))
             expect("{kind}:{got}").to_equal("{kind}:lossy:cell_types")
+
+    it "declares error cells dropped by every single-sheet format":
+        step("Export a workbook holding a #DIV/0! error cell to csv, xlsx, ods and fods")
+        var s = _values_sheet("errs.csv")
+        s.set_cell("C1", Cell(value: CellValue.ErrorVal(message: "#DIV/0!"), style: default_style()))
+        val wb = Workbook(title: "", sheets: [s], active_sheet: 0)
+        var got: [text] = []
+        for fmt in ["csv", "xlsx", "ods", "fods"]:
+            val r = _outcome(calc_save_as(wb, _scratch("errs.{fmt}"), fmt, false))
+            got.push("{fmt}={r}")
+        step("Verify each refusal names error_cells (the writers emit them as strings)")
+        expect(got.join(";")).to_equal("csv=lossy:error_cells;xlsx=lossy:error_cells;ods=lossy:error_cells;fods=lossy:error_cells")
+
+    it "treats a sheet named after the file as the CSV reload name for both path separators":
+        step("Compute CSV drops for a Windows-style path whose basename is the sheet name")
+        val wb = Workbook(title: "", sheets: [_values_sheet("values.csv")], active_sheet: 0)
+        val dropped = calc_dropped_features(wb, "csv", "C:\\data\\values.csv")
+        expect(dropped.len()).to_equal(0)
 
     it "declares XLSX, ODS and FODS dropping the workbook title":
         step("Export a titled one-sheet values workbook to each single-sheet format")
@@ -275,3 +291,38 @@ describe "Calc save-as: format-specific dropped features are declared":
         expect(xlsx).to_equal("lossy:workbook_title")
         expect(ods).to_equal("lossy:workbook_title")
         expect(fods).to_equal("lossy:workbook_title")
+
+describe "Slides deck save-as: geometry the deck format cannot key is declared":
+
+    it "keys later geometry correctly past an empty and a multi-line text box, and declares them dropped":
+        step("Build a slide with an empty body box, a two-line body box and a moved third box")
+        val els = [
+            SlideElement(id: "title", kind: SlideElementKind.TextBox(content: "Plan"), x: 60, y: 60, width: 840, height: 120),
+            SlideElement(id: "body1", kind: SlideElementKind.TextBox(content: ""), x: 60, y: 220, width: 840, height: 80),
+            SlideElement(id: "body2", kind: SlideElementKind.TextBox(content: "first\nsecond"), x: 60, y: 310, width: 840, height: 80),
+            SlideElement(id: "body3", kind: SlideElementKind.TextBox(content: "moved"), x: 300, y: 400, width: 200, height: 50)
+        ]
+        val deck = [Slide(id: "slide1", layout: SlideLayout.TitleContent, elements: els, notes: "", background: "#FFFFFF", transition: "")]
+        val path = _scratch("odd_boxes.sdeck")
+        step("A refused save names element_geometry; an opted-in save still keys the moved box")
+        expect(_outcome(slides_save_as(deck, path, slides_native_format(), false))).to_equal("lossy:element_geometry")
+        expect(_outcome(slides_save_as(deck, path, slides_native_format(), true))).to_equal("ok:element_geometry")
+        expect(_geom_payload(parse_deck(read_file(path)))).to_equal("title@60,60,840,120;body1@60,220,840,80;body2@60,310,840,80;body3@300,400,200,50")
+
+    it "declares an empty-title slide's geometry dropped and keys the promoted body box":
+        step("Build a slide whose title box is empty and whose body box was moved")
+        val els = [
+            SlideElement(id: "title", kind: SlideElementKind.TextBox(content: ""), x: 60, y: 60, width: 840, height: 120),
+            SlideElement(id: "body1", kind: SlideElementKind.TextBox(content: "only body"), x: 100, y: 500, width: 400, height: 60)
+        ]
+        val deck = [Slide(id: "slide1", layout: SlideLayout.TitleContent, elements: els, notes: "", background: "#FFFFFF", transition: "")]
+        val path = _scratch("empty_title.sdeck")
+        expect(_outcome(slides_save_as(deck, path, slides_native_format(), true))).to_equal("ok:element_geometry")
+        expect(_geom_payload(parse_deck(read_file(path)))).to_equal("title@100,500,400,60")
+
+    it "ignores a @geom line with non-numeric fields":
+        step("Parse a deck whose geometry directive is malformed")
+        val bad = _geom_payload(parse_deck("T\nB\n@geom: 1 a b c d"))
+        val good = _geom_payload(parse_deck("T\nB\n@geom: 1 10 20 30 40"))
+        expect(bad).to_equal("title@60,60,840,120;body1@60,220,840,80")
+        expect(good).to_equal("title@60,60,840,120;body1@10,20,30,40")
