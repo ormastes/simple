@@ -21,10 +21,30 @@ UoW opens) writes nothing, so it cannot burn a number; a replayed idempotency
 key returns the recorded number. The invoice reference in the journal is
 `INV-<n>` (journal rows are tenant-scoped).
 
-Known limit: the store is single-writer per process; numbering is gap-free and
-monotonic under that model. Two concurrent writers on one tenant would need a
-unique (tenant_id, invoice_no) constraint, which the insert-only store does not
-offer on its non-ACID backends (see enterprise_store/store.spl backend honesty).
+Amounts: qty x unit, each line's net x rate_bp (+ the half-up 5000), and the
+running totals are checked against INVOICE_AMOUNT_MAX (2^60 - 1, the portable
+i64 ceiling also used by `common/convert.spl`: the JIT tag-boxes i64 and loses
+the top 3 bits) before the unit of work; an overflowing invoice is refused
+`invalid-record` instead of wrapping.
+
+Writes: every write in the unit of work (journal, lines, header, outbox,
+audit, idempotency, commit) is checked; a failed write rolls the unit back and
+returns `store-error`, so no number is consumed by a half-written invoice.
+
+Uniqueness of (tenant_id, invoice_no): the store has no unique key — neither
+the sqlite emulation nor the pure-Simple file backend enforces UNIQUE (probed
+2026-12-09: a duplicate insert under UNIQUE(a, b) returns true). It is enforced
+in this module instead: the number is allocated as 1 + the highest of the
+tenant's header numbers AND of its `INV-<n>` journal refs (so a journal entry
+left behind by a non-ACID backend whose rollback cannot undo appends is never
+reused under a new header), and the header insert is preceded, inside the UoW,
+by an existence check of (tenant_id, invoice_no) that refuses `conflict`.
+Under the single-writer store model this is gap-free and monotonic on an ACID
+backend; two concurrent writers would still need a real unique key.
+
+Idempotency: the header stores the request (jurisdiction + lines); a replayed
+key with the SAME request returns the recorded number, a replayed key with a
+different request is refused `conflict`.
 """
 
 use std.nogc_sync_mut.enterprise_store.store.{
@@ -56,16 +76,21 @@ struct SaleInvoiceLine:
 
 fn sale_invoice_setup(store: EnterpriseStore) -> bool:
     var ok = store_migrate(store, "sale_inv_001_invoices",
-        "CREATE TABLE IF NOT EXISTS sale_invoices (id INTEGER PRIMARY KEY, tenant_id TEXT, invoice_no TEXT, jurisdiction TEXT, net_cents TEXT, tax_cents TEXT)")
+        "CREATE TABLE IF NOT EXISTS sale_invoices (id INTEGER PRIMARY KEY, tenant_id TEXT, invoice_no TEXT, jurisdiction TEXT, net_cents TEXT, tax_cents TEXT, request TEXT)")
     ok = ok and store_migrate(store, "sale_inv_002_invoice_lines",
         "CREATE TABLE IF NOT EXISTS sale_invoice_lines (id INTEGER PRIMARY KEY, tenant_id TEXT, invoice_no TEXT, line_no TEXT, sku TEXT, qty TEXT, unit_cents TEXT, tax_category TEXT, rate_bp TEXT, net_cents TEXT, tax_cents TEXT)")
     ok
 
 # sale_invoice_last_number is the tenant's highest allocated invoice number
 # (0 before the first invoice).
+val INVOICE_HEADER_COLUMNS = "id, tenant_id, invoice_no, jurisdiction, net_cents, tax_cents, request"
+
+# 2^60 - 1: the portable i64 ceiling (see module docstring).
+val INVOICE_AMOUNT_MAX: i64 = 1152921504606846975
+
 fn sale_invoice_last_number(store: EnterpriseStore, tenant_id: text) -> i64:
     var last: i64 = 0
-    val rows = store_rows(store, "sale_invoices", "id, tenant_id, invoice_no, jurisdiction, net_cents, tax_cents")
+    val rows = store_rows(store, "sale_invoices", INVOICE_HEADER_COLUMNS)
     for row in rows:
         if sqlite_row_get(row, "tenant_id") == tenant_id:
             val n = int(sqlite_row_get(row, "invoice_no"))
@@ -73,9 +98,58 @@ fn sale_invoice_last_number(store: EnterpriseStore, tenant_id: text) -> i64:
                 last = n
     last
 
+# invoice_next_number: 1 + the highest number the tenant has used as a header
+# OR as an `INV-<n>` journal ref (a journal entry a non-ACID rollback could not
+# undo still owns its number). Read inside the invoice's unit of work.
+fn invoice_next_number(store: EnterpriseStore, tenant_id: text) -> i64:
+    var last = sale_invoice_last_number(store, tenant_id)
+    for row in store_rows(store, "journal", "id, tenant_id, order_id, account, side, amount_cents"):
+        val ref = sqlite_row_get(row, "order_id")
+        if sqlite_row_get(row, "tenant_id") == tenant_id and ref.starts_with("INV-"):
+            val n = int(ref.slice(4, ref.len()))
+            if n > last:
+                last = n
+    last + 1
+
+# invoice_header_request returns (found, request) of the tenant's header `invoice_no`.
+fn invoice_header_request(store: EnterpriseStore, tenant_id: text, invoice_no: text) -> (bool, text):
+    for row in store_rows(store, "sale_invoices", INVOICE_HEADER_COLUMNS):
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "invoice_no") == invoice_no:
+            return (true, sqlite_row_get(row, "request"))
+    (false, "")
+
+# invoice_request_text canonically encodes an invoice request (jurisdiction +
+# lines) for the idempotency comparison; length-prefixed so no field content
+# can imitate a separator.
+fn invoice_field(s: text) -> text:
+    "{s.len()}:{s}"
+
+fn invoice_request_text(jurisdiction: text, lines: [SaleInvoiceLine]) -> text:
+    var out = invoice_field(jurisdiction)
+    for l in lines:
+        out = out + ";" + invoice_field(l.sku) + "," + "{l.qty}" + "," + "{l.unit_cents}" + "," + invoice_field(l.tax_category)
+    out
+
+# invoice_mul_checked: a * b for 0 <= a, b, or -1 when the product exceeds
+# INVOICE_AMOUNT_MAX (oracle: a * b > M  <=>  a > M / b for b > 0, integer division).
+fn invoice_mul_checked(a: i64, b: i64) -> i64:
+    if a < 0 or b < 0:
+        return -1
+    if a == 0 or b == 0:
+        return 0
+    if a > INVOICE_AMOUNT_MAX / b:
+        return -1
+    a * b
+
+# invoice_add_checked: a + b for 0 <= a, b, or -1 above INVOICE_AMOUNT_MAX.
+fn invoice_add_checked(a: i64, b: i64) -> i64:
+    if a < 0 or b < 0 or a > INVOICE_AMOUNT_MAX - b:
+        return -1
+    a + b
+
 # sale_invoice_totals returns (net, tax) of an invoice ((0, 0) if unknown).
 fn sale_invoice_totals(store: EnterpriseStore, tenant_id: text, invoice_no: i64) -> (i64, i64):
-    val rows = store_rows(store, "sale_invoices", "id, tenant_id, invoice_no, jurisdiction, net_cents, tax_cents")
+    val rows = store_rows(store, "sale_invoices", INVOICE_HEADER_COLUMNS)
     for row in rows:
         if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "invoice_no") == "{invoice_no}":
             return (int(sqlite_row_get(row, "net_cents")), int(sqlite_row_get(row, "tax_cents")))
@@ -96,10 +170,30 @@ fn invoice_line_rate_bp(store: EnterpriseStore, tenant_id: text, jurisdiction: t
         return 0
     tax_effective_rate_bp(store, tenant_id, jurisdiction, category)
 
+# Write-fault seam (same idea as store.spl `StoreFaults`): `fail_write_at = k`
+# reports the k-th write after the journal postings (lines 1..N, then header,
+# outbox, audit, idempotency, commit) as failed, so the rollback path is
+# exercised on a backend whose real writes do not fail. 0 = no fault.
+struct SaleInvoiceFaults:
+    fail_write_at: i64
+
+fn sale_invoice_faults_none() -> SaleInvoiceFaults:
+    SaleInvoiceFaults(fail_write_at: 0)
+
+fn invoice_write_ok(ok: bool, ordinal: i64, faults: SaleInvoiceFaults) -> bool:
+    ok and ordinal != faults.fail_write_at
+
+fn invoice_store_error(store: EnterpriseStore, ref: text) -> CommandResult:
+    uow_rollback(store)
+    denied("store-error", ref)
+
 # sale_issue_invoice runs the frozen guarded sequence
 # (session -> rbac -> validation -> idempotency -> effects in one UoW) and
 # returns the allocated invoice number as the result detail.
 fn sale_issue_invoice(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, jurisdiction: text, lines: [SaleInvoiceLine]) -> CommandResult:
+    sale_issue_invoice_faulted(store, session, tenant, who, envelope, jurisdiction, lines, sale_invoice_faults_none())
+
+fn sale_issue_invoice_faulted(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, jurisdiction: text, lines: [SaleInvoiceLine], faults: SaleInvoiceFaults) -> CommandResult:
     # 1. session
     if not session_valid(session, tenant, who):
         return denied("invalid-session", "")
@@ -119,51 +213,92 @@ fn sale_issue_invoice(store: EnterpriseStore, session: SessionContext, tenant: T
         if bp < 0:
             return denied("invalid-record", l.tax_category)
         rates.push(bp)
-    # 4. idempotency — a replay returns the recorded number, no new effect.
-    if idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key):
-        return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
-    # 4b. period lock, before the UoW so a denial writes nothing.
-    val posted_at = time_now()
-    if not journal_post_allowed(store, tenant.tenant_id, posted_at):
-        return denied("invalid-transition", "")
-    # Per-line round-half-up on the minor unit (tax.spl tax_round_half_up).
+    # Per-line round-half-up on the minor unit (tax.spl tax_round_half_up),
+    # every product and sum overflow-checked (refused, never wrapped).
     var line_net: [i64] = []
     var line_tax: [i64] = []
     var net_total: i64 = 0
     var tax_total: i64 = 0
     var i = 0
     while i < lines.len():
-        val net = lines[i].qty * lines[i].unit_cents
+        val net = invoice_mul_checked(lines[i].qty, lines[i].unit_cents)
+        if net < 0:
+            return denied("invalid-record", lines[i].sku)
+        # tax_round_half_up computes net * bp + 5000.
+        val scaled = invoice_mul_checked(net, rates[i])
+        if scaled < 0 or invoice_add_checked(scaled, 5000) < 0:
+            return denied("invalid-record", lines[i].sku)
         val tax = tax_round_half_up(net, rates[i])
         line_net.push(net)
         line_tax.push(tax)
-        net_total = net_total + net
-        tax_total = tax_total + tax
+        net_total = invoice_add_checked(net_total, net)
+        tax_total = invoice_add_checked(tax_total, tax)
+        if net_total < 0 or tax_total < 0 or invoice_add_checked(net_total, tax_total) < 0:
+            return denied("invalid-record", lines[i].sku)
         i = i + 1
+    val request = invoice_request_text(jurisdiction, lines)
+    # 4. idempotency — a replay of the same request returns the recorded
+    # number with no new effect; the same key over a different request is a
+    # conflict, not a silent success.
+    if idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key):
+        val recorded = idempotency_result(store, tenant.tenant_id, envelope.idempotency_key)
+        val (found, recorded_request) = invoice_header_request(store, tenant.tenant_id, recorded)
+        if not found or recorded_request != request:
+            return denied("conflict", envelope.idempotency_key)
+        return CommandResult(ok: true, reason: "duplicate-key", detail: recorded)
+    # 4b. period lock, before the UoW so a denial writes nothing.
+    val posted_at = time_now()
+    if not journal_post_allowed(store, tenant.tenant_id, posted_at):
+        return denied("invalid-transition", "")
     # 5. effects — one unit of work; the number is read inside it.
-    uow_begin(store)
-    val invoice_no = sale_invoice_last_number(store, tenant.tenant_id) + 1
+    if not uow_begin(store):
+        return denied("store-error", "")
+    val invoice_no = invoice_next_number(store, tenant.tenant_id)
     val ref = "INV-{invoice_no}"
     if not gl_post_pair(store, tenant.tenant_id, ref, "accounts_receivable", "sales_revenue", net_total, posted_at) or
             not gl_post_pair(store, tenant.tenant_id, ref, "accounts_receivable", "tax_payable", tax_total, posted_at):
         uow_rollback(store)
-        return denied("invalid-transition", "")
+        # gl_post_pair refuses a closed period (re-checked: a close may have
+        # landed since 4b) or fails a write; report which.
+        if not journal_post_allowed(store, tenant.tenant_id, posted_at):
+            return denied("invalid-transition", ref)
+        return denied("store-error", ref)
+    var w: i64 = 0
     var j = 0
     while j < lines.len():
-        store_insert_row(store,
-            "INSERT INTO sale_invoice_lines (tenant_id, invoice_no, line_no, sku, qty, unit_cents, tax_category, rate_bp, net_cents, tax_cents) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [tenant.tenant_id, "{invoice_no}", "{j + 1}", lines[j].sku, "{lines[j].qty}", "{lines[j].unit_cents}", lines[j].tax_category, "{rates[j]}", "{line_net[j]}", "{line_tax[j]}"])
+        w = w + 1
+        if not invoice_write_ok(store_insert_row(store,
+                "INSERT INTO sale_invoice_lines (tenant_id, invoice_no, line_no, sku, qty, unit_cents, tax_category, rate_bp, net_cents, tax_cents) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [tenant.tenant_id, "{invoice_no}", "{j + 1}", lines[j].sku, "{lines[j].qty}", "{lines[j].unit_cents}", lines[j].tax_category, "{rates[j]}", "{line_net[j]}", "{line_tax[j]}"]), w, faults):
+            return invoice_store_error(store, ref)
         j = j + 1
+    # Uniqueness of (tenant_id, invoice_no): the store has no unique key, so
+    # check for an existing header inside the UoW before writing ours.
+    val (taken, _) = invoice_header_request(store, tenant.tenant_id, "{invoice_no}")
+    if taken:
+        uow_rollback(store)
+        return denied("conflict", ref)
     # The header row IS the allocated number: written last in the UoW.
-    store_insert_row(store,
-        "INSERT INTO sale_invoices (tenant_id, invoice_no, jurisdiction, net_cents, tax_cents) VALUES (?, ?, ?, ?, ?)",
-        [tenant.tenant_id, "{invoice_no}", jurisdiction, "{net_total}", "{tax_total}"])
-    outbox_append(store, tenant.tenant_id, "sales.invoice.issued", ref)
-    audit_append(store, tenant.tenant_id, who.actor_id, "invoice.issue", ref)
-    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, "{invoice_no}")
-    uow_commit(store)
+    w = w + 1
+    if not invoice_write_ok(store_insert_row(store,
+            "INSERT INTO sale_invoices (tenant_id, invoice_no, jurisdiction, net_cents, tax_cents, request) VALUES (?, ?, ?, ?, ?, ?)",
+            [tenant.tenant_id, "{invoice_no}", jurisdiction, "{net_total}", "{tax_total}", request]), w, faults):
+        return invoice_store_error(store, ref)
+    w = w + 1
+    if not invoice_write_ok(outbox_append(store, tenant.tenant_id, "sales.invoice.issued", ref), w, faults):
+        return invoice_store_error(store, ref)
+    w = w + 1
+    if not invoice_write_ok(audit_append(store, tenant.tenant_id, who.actor_id, "invoice.issue", ref), w, faults):
+        return invoice_store_error(store, ref)
+    w = w + 1
+    if not invoice_write_ok(idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, "{invoice_no}"), w, faults):
+        return invoice_store_error(store, ref)
+    w = w + 1
+    # The fault is checked BEFORE committing: a faulted commit must not land.
+    if w == faults.fail_write_at or not uow_commit(store):
+        return invoice_store_error(store, ref)
     accepted("{invoice_no}")
 
-export SaleInvoiceLine
-export sale_invoice_setup, sale_issue_invoice
+export SaleInvoiceLine, SaleInvoiceFaults
+export sale_invoice_setup, sale_issue_invoice, sale_issue_invoice_faulted, sale_invoice_faults_none
 export sale_invoice_last_number, sale_invoice_totals, sale_invoice_line_count

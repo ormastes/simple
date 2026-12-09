@@ -72,12 +72,39 @@ invoice/order through qualified DB").
    Known limit: single-writer store; concurrent writers on one tenant would
    need a unique (tenant_id, invoice_no) constraint the non-ACID backends lack.
 
+5. Review fixes to `sale_issue_invoice` (PR #15798, 2026-12-09):
+   - i64 overflow was accepted (qty 2^62 x 4 + 1 x 5 stored net 5). qty x unit,
+     net x rate_bp + 5000 and the running totals are now checked against
+     2^60 - 1 before the UoW and refused `invalid-record`. Spec `it "an invoice
+     whose amounts overflow is refused instead of wrapping"`.
+   - Line, header, outbox, audit, idempotency and commit writes after the GL
+     post were unchecked. Each is now checked: on failure the UoW is rolled
+     back and the call returns `store-error`. Test seam:
+     `sale_issue_invoice_faulted` / `SaleInvoiceFaults`. Spec `it "a write that
+     fails after the journal posting rolls the invoice back and burns no
+     number"`.
+   - (tenant, invoice_no) uniqueness. The store enforces no UNIQUE (probed: a
+     duplicate insert under UNIQUE(a, b) returns true). The number is now
+     1 + max(header numbers, `INV-<n>` journal refs), so an entry left by a
+     non-ACID rollback is never reused. The header insert is also preceded by
+     an in-UoW existence check (`conflict`). Spec `it "a journal entry already
+     holding INV-n is never reused by a new header"`.
+   - The same idempotency key with a different request (lines or jurisdiction)
+     is now refused `conflict`; the request is stored on the header. Spec
+     `it "the same idempotency key over different lines is a conflict ..."`.
+   - A GL post failure inside the UoW now returns `invalid-transition` only
+     when the period is closed, otherwise `store-error`.
+   - Sabotage: each of the four fixes was disabled in turn, and its spec went
+     red (8/9 or 7/9). All were restored.
+
 ## Still open (no owner)
 
 | Gap | Where it would live | Probe | Unblock condition |
 |-----|--------------------|-------|-------------------|
 | no quote entity | none (grep `quote` in `src/lib/nogc_sync_mut/enterprise_*`: 0 owners) | not probeable: no API | a sales-document owner with quote lines + accept + edit-after-accept refusal |
 | invoice lines carry no discount / not linked to a quote or order | `sales_invoice.spl` `SaleInvoiceLine` (no discount field, no source quote/order id); no stock reservation | not probeable: no quote | quote owner; invoice built from an accepted quote with `pricing_percent_discount` per line, totals equal to the quote |
+| invoice unit price not checked against the catalog | `sale_issue_invoice` (`sales_invoice.spl`) uses `sale_product_price` only as an existence check; any `unit_cents > 0` is accepted | not probed (record only, review P2) | a pricing policy (catalog price, or catalog price minus an authorized discount) checked before the UoW |
+| no dedicated invoice role action | `sale_issue_invoice` gates on `role_allows(role, "sale.order.place")`; every role that may place orders can issue invoices, so a role that may place orders but must not invoice (e.g. a cashier) cannot be expressed (`foundation.spl:92 role_allows`) | not probed (record only, review P2) | a `sale.invoice.issue` action in the foundation role table (needs the foundation ADR) |
 | no partial-payment command | `sale_pay_order` (goods_sale.spl:198) is all-or-nothing; the probe settles through `gl_post_pair` | green spec uses the GL seam | a guarded payment-allocation command |
 | channel orders are imported untaxed | `enterprise_channel/channel_hub.spl:345` calls `sale_place_order` (no jurisdiction) | not probed: channel orders carry no ship-to jurisdiction | channel import maps the external order's ship-to to a jurisdiction and calls `sale_place_order_taxed` |
 

@@ -37,10 +37,12 @@ use std.nogc_sync_mut.enterprise_sale.foundation.{
 use std.nogc_sync_mut.enterprise_sale.goods_sale.{sale_setup, sale_add_product, sale_journal_balanced}
 use std.nogc_sync_mut.enterprise_sale.sales_invoice.{
     SaleInvoiceLine, sale_invoice_setup, sale_issue_invoice, sale_invoice_totals,
-    sale_invoice_line_count, sale_invoice_last_number
+    sale_invoice_line_count, sale_invoice_last_number,
+    SaleInvoiceFaults, sale_issue_invoice_faulted
 }
 use std.nogc_sync_mut.enterprise_tax.tax.{tax_setup, tax_rate_set}
-use std.nogc_sync_mut.enterprise_gl.gl.{gl_setup, gl_account_balance_of, gl_trial_balance_of}
+use std.nogc_sync_mut.enterprise_gl.gl.{gl_setup, gl_account_balance_of, gl_trial_balance_of, gl_post_pair}
+use std.nogc_sync_mut.ffi.system.{time_now}
 
 fn db_path(name: text) -> text:
     "build/test-artifacts/wp17_sales_invoice_" + name + ".db"
@@ -192,4 +194,101 @@ describe "WP-17 quote to invoice — multi-line invoice and gap-free numbering":
         expect(sale_issue_invoice(store, session_for(clerk, a), a, clerk, envelope("x-1"), "US-TX", one_line()).reason).to_equal("forbidden")  # oracle: role_allows(hcm, sale.order.place) is false
         expect(sale_issue_invoice(store, session_for(rep, b), a, rep, envelope("x-2"), "US-TX", one_line()).reason).to_equal("invalid-session")  # oracle: session tenant != tenant
         expect(sale_invoice_last_number(store, "tenant-a")).to_equal(0)  # oracle: nothing allocated
+        store_close(store)
+
+# @manual_section: quote to invoice gaps
+describe "WP-17 sales invoice — review fixes (overflow, checked writes, idempotency conflict)":
+    it "an invoice whose amounts overflow is refused instead of wrapping":
+        # @req REQ-WP17-017
+        val store = fresh_store("overflow")
+        val t = tenant("tenant-a")
+        val rep = actor("rep-1", "sales")
+        seed_tenant(store, t)
+
+        step("Refuse qty 2^62 x 4 plus 1 x 5: the wrapped i64 net would be 5")
+        # @capture(statistics): refusal reasons for overflowing invoices
+        val wrap = sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("of-1"), "US-TX", [line("SKU-A", 4611686018427387904, 4, "goods"), line("SKU-B", 1, 5, "food")])
+        expect(wrap.reason).to_equal("invalid-record")  # oracle: 2^62 * 4 = 2^64 > 2^60 - 1 (INVOICE_AMOUNT_MAX)
+        val big_net = sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("of-2"), "US-TX", [line("SKU-A", 3000000000000000, 1000, "goods")])
+        expect(big_net.reason).to_equal("invalid-record")  # oracle: 3e15 * 1000 = 3e18 > 2^60 - 1 ~ 1.153e18
+
+        step("Refuse a line whose net fits but whose net x rate does not, and a sum of fitting lines that does not")
+        val big_tax = sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("of-3"), "US-TX", [line("SKU-A", 10000000000000, 1000, "goods")])
+        expect(big_tax.reason).to_equal("invalid-record")  # oracle: net 1e16 fits; 1e16 * 825 = 8.25e18 > 2^60 - 1
+        val big_sum = sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("of-4"), "", [line("SKU-A", 600000000000000, 1000, "goods"), line("SKU-B", 600000000000000, 1000, "food")])
+        expect(big_sum.reason).to_equal("invalid-record")  # oracle: 6e17 each fits, 1.2e18 > 2^60 - 1
+
+        step("Nothing was posted or numbered, and a large in-range invoice is exact")
+        expect(sale_invoice_last_number(store, "tenant-a")).to_equal(0)  # oracle: every refusal precedes the UoW
+        expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(0)  # oracle: no posting
+        val large = sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("of-5"), "US-TX", [line("SKU-A", 1000000000000, 1000, "goods")])
+        expect(large.detail).to_equal("1")  # oracle: first accepted invoice
+        expect(sale_invoice_totals(store, "tenant-a", 1).1).to_equal(82500000000000)  # oracle: (1e15 * 825 + 5000) / 10000 = 8.25e13 exactly
+        store_close(store)
+
+    it "a write that fails after the journal posting rolls the invoice back and burns no number":
+        # @req REQ-WP17-018
+        val store = fresh_store("writefail")
+        val t = tenant("tenant-a")
+        val rep = actor("rep-1", "sales")
+        seed_tenant(store, t)
+        val lines = [line("SKU-A", 3, 1999, "goods"), line("SKU-B", 2, 1250, "food")]
+
+        step("Fail the header write (write 3 = after two lines) and the idempotency write (write 6)")
+        # @capture(statistics): store-error refusals and the state they leave
+        val header_fail = sale_issue_invoice_faulted(store, session_for(rep, t), t, rep, envelope("wf-1"), "US-TX", lines, SaleInvoiceFaults(fail_write_at: 3))
+        expect(header_fail.ok).to_equal(false)
+        expect(header_fail.reason).to_equal("store-error")  # oracle: a failed header write is not committed
+        val idem_fail = sale_issue_invoice_faulted(store, session_for(rep, t), t, rep, envelope("wf-1"), "US-TX", lines, SaleInvoiceFaults(fail_write_at: 6))
+        expect(idem_fail.reason).to_equal("store-error")  # oracle: lines 1-2, header 3, outbox 4, audit 5, idempotency 6
+        val line_fail = sale_issue_invoice_faulted(store, session_for(rep, t), t, rep, envelope("wf-1"), "US-TX", lines, SaleInvoiceFaults(fail_write_at: 1))
+        expect(line_fail.reason).to_equal("store-error")  # oracle: first line write
+        val commit_fail = sale_issue_invoice_faulted(store, session_for(rep, t), t, rep, envelope("wf-1"), "US-TX", lines, SaleInvoiceFaults(fail_write_at: 7))
+        expect(commit_fail.reason).to_equal("store-error")  # oracle: write 7 is the commit itself
+
+        step("Nothing of the failed attempts remains, and the same key then issues invoice 1")
+        expect(sale_invoice_last_number(store, "tenant-a")).to_equal(0)  # oracle: no header
+        expect(sale_invoice_line_count(store, "tenant-a", 1)).to_equal(0)  # oracle: lines rolled back
+        expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(0)  # oracle: journal rolled back
+        val ok = sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("wf-1"), "US-TX", lines)
+        expect(ok.reason).to_equal("accepted")  # oracle: the key was never recorded
+        expect(ok.detail).to_equal("1")  # oracle: no number consumed by the failures
+        expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(5997 + 495 + 2500 + 50)  # oracle: posted once
+        store_close(store)
+
+    it "a journal entry already holding INV-n is never reused by a new header":
+        # @req REQ-WP17-019
+        val store = fresh_store("orphan")
+        val t = tenant("tenant-a")
+        val rep = actor("rep-1", "sales")
+        seed_tenant(store, t)
+
+        step("Leave an INV-1 journal entry with no header (what a non-ACID rollback leaves behind)")
+        expect(gl_post_pair(store, "tenant-a", "INV-1", "accounts_receivable", "sales_revenue", 100, time_now())).to_equal(true)
+
+        step("The next invoice takes number 2")
+        # @capture(statistics): allocated number after an orphan journal ref
+        expect(sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("or-1"), "US-TX", one_line()).detail).to_equal("2")  # oracle: 1 + max(header 0, journal INV-1)
+        expect(sale_invoice_last_number(store, "tenant-a")).to_equal(2)  # oracle: header 2 only
+        store_close(store)
+
+    it "the same idempotency key over different lines is a conflict, not the old result":
+        # @req REQ-WP17-020
+        val store = fresh_store("idemconflict")
+        val t = tenant("tenant-a")
+        val rep = actor("rep-1", "sales")
+        seed_tenant(store, t)
+        expect(sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("ic-1"), "US-TX", one_line()).detail).to_equal("1")  # oracle: first
+
+        step("Replay key ic-1 with a different quantity and with a different jurisdiction")
+        # @capture(statistics): conflict refusals and AR after them
+        val diff_lines = sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("ic-1"), "US-TX", [line("SKU-A", 2, 1999, "goods")])
+        expect(diff_lines.ok).to_equal(false)
+        expect(diff_lines.reason).to_equal("conflict")  # oracle: same key, different request
+        val diff_juris = sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("ic-1"), "", one_line())
+        expect(diff_juris.reason).to_equal("conflict")  # oracle: jurisdiction is part of the request
+
+        step("The exact replay still returns invoice 1 and nothing more was posted")
+        expect(sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("ic-1"), "US-TX", one_line()).reason).to_equal("duplicate-key")  # oracle: identical request
+        expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(1999 + 165)  # oracle: one posting, rhu(164.9175) = 165
         store_close(store)
