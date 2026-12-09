@@ -6,8 +6,8 @@ original SymbolId field diagnostic as the remaining problem in this lane.
 
 ## Original diagnostic and independently landed repair
 
-The earlier native compiler closure stopped at `returned_struct_free_v1.spl`
-because `HirExprKind.Var(csym)` stores a `SymbolId` (only `id`), not a node
+The earlier native compiler closure timed out after 30 minutes (exit 124).
+Its log included an HIR fatal in `returned_struct_free_v1.spl` because `HirExprKind.Var(csym)` stores a `SymbolId` (only `id`), not a node
 with a `name` field. External commit
 `c5b077fe94b26152ab2a11ae88fa83723031a452` resolves this source defect using
 `bootstrap_resolved_call_name(csym)` when constructing a per-body dictionary
