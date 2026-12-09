@@ -1,0 +1,80 @@
+# @tag:in-development
+"""
+## Purpose and audience
+Purpose: R36 interpreter-side hook: a real failing `assert` under `simple run --on-assert=debug` halts on the SIMPLE_DEBUG_CTRL channel (STOPPED) and resume releases it. Needs a pure-Simple binary: the deployed seed ignores --on-assert=debug (doc/08_tracking/bug/on_assert_debug_ignored_by_seed_2026-12-09.md).
+Audience: debug/CLI engineers.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait}
+use std.io_runtime.{host_os, cwd, file_write, file_exists, dir_remove_all, mkdir_p, process_run, process_kill, thread_sleep, env_get, env_set}
+use std.daemon_sdk.lock.{read_daemon_pid, is_daemon_running}
+use app.debug_broker.transport.{broker_config}
+
+val ROOT: text = "build/tmp/debug_ah_xproc_spec"
+val MAIN: text = "src/app/cli_debug/main.spl"
+
+fn simple_bin() -> text:
+    val e = env_get("SIMPLE_BIN") ?? ""
+    if e != "":
+        return e
+    if host_os() == "windows":
+        val local = "{cwd()}/bin/simple.exe"
+        if file_exists(local):
+            return local
+    self_exe_path() ?? "bin/simple"
+
+fn debug_run(args: [text]) -> (text, text, i64):
+    process_run(simple_bin(), ["run", MAIN] + args)
+
+fn after_last(s: text, key: text) -> text:
+    val i = s.last_index_of(key)
+    if i < 0:
+        return ""
+    s.substring(i + key.byte_len()).trim()
+
+fn line_with(out: text, prefix: text) -> text:
+    for l in out.split("\n"):
+        if l.trim().starts_with(prefix):
+            return l.trim()
+    ""
+
+fn fresh(daemon: text):
+    # an owner left by a crashed earlier run still holds the dir: stop it before deleting
+    if is_daemon_running(broker_config(ROOT, daemon).lock_path):
+        stop_owner(daemon)
+    dir_remove_all("{ROOT}/{daemon}")
+    mkdir_p(ROOT)
+    env_set("SIMPLE_DEBUG_ROOT", ROOT)
+    env_set("CI", "false")
+    env_set("SIMPLE_DEBUG_DAEMON", "")
+    env_set("SIMPLE_DEBUG_SESSION", "")
+
+fn stop_owner(daemon: text):
+    val cfg = broker_config(ROOT, daemon)
+    val owner = read_daemon_pid(cfg.lock_path)
+    file_write("{ROOT}/{daemon}/stop", "1")
+    var waited = 0
+    while waited < 100 and is_daemon_running(cfg.lock_path):
+        thread_sleep(100)
+        waited = waited + 1
+    if is_daemon_running(cfg.lock_path):
+        process_kill(owner)
+
+describe "simple debug --bg interpreter assert hook":
+    it "the interpreter assert halts on the channel (STOPPED) and resume lets it exit":
+        fresh("ih")
+        val app = "{cwd()}/{ROOT}/hook_app.spl"
+        file_write(app, "print \"before\"\nassert 3 == 4, \"a=3 b=4\"\nprint \"after\"\n")
+        val a = debug_run(["--bg", "--daemon", "ih", app])
+        expect(a.2).to_equal(0)
+        var stopped = ""
+        var tries = 0
+        while stopped == "" and tries < 12:
+            val w = debug_run(["wait", "ih/d1", "--after", "0", "--timeout", "10s"])
+            stopped = line_with(w.0, "STOPPED")
+            tries = tries + 1
+        expect(stopped.starts_with("STOPPED ih/d1  stop=1")).to_equal(true)
+        val r = debug_run(["resume", "ih/d1"])
+        expect(r.2).to_equal(0)
+        stop_owner("ih")

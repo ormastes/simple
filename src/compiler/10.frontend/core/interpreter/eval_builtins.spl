@@ -22,6 +22,7 @@ use compiler.core.interpreter.eval_tables.{func_table_register, must_use_is_regi
 use compiler.core.parser.{parse_module_file}
 use compiler.core.ast_types.{CoreExpr, CoreStmt, CoreDecl}
 use std.common.debug.assert_record_v1.{assert_record_new_v1, assert_record_render_v1}
+use std.nogc_sync_mut.debug.assert_channel_v1.{ASSERT_CHANNEL_ENV, ASSERT_CHANNEL_OWNER_ENV, assert_channel_publish_v1, assert_channel_wait_v1}
 use compiler.core.types.{span_is_valid, span_line}
 use compiler.core.interpreter.value.*
 use compiler.core.interpreter.module_loader_core.*
@@ -77,7 +78,16 @@ fn eval_emit_assert_record(cond_eid: i64, cond_text: text, msg_text: text):
     val span = expr_get_span(cond_eid)
     val line = if span_is_valid(span): span_line(span) else: 0
     val rec = assert_record_new_v1("__assert", eval_entry_file, line, cond_text, msg_text, "main")
-    eprint(assert_record_render_v1(rec))
+    val line_text = assert_record_render_v1(rec)
+    # R36: with a control channel (SIMPLE_DEBUG_CTRL, set by the owner) the record goes to the private
+    # side channel and the inferior HALTS until the owner releases it; only then does the unwind run.
+    # Without a channel (or an unusable one) the stderr line is the labelled fallback: it dumps only.
+    val ctrl = rt_env_get(ASSERT_CHANNEL_ENV) ?? ""
+    if ctrl != "" and assert_channel_publish_v1(ctrl, line_text):
+        val owner = (rt_env_get(ASSERT_CHANNEL_OWNER_ENV) ?? "0").to_int() ?? 0
+        assert_channel_wait_v1(ctrl, 86400000, owner)
+        return
+    eprint(line_text)
 
 pub fn eval_builtin_call(name: text, arg_eids: [i64]) -> i64:
     # First-character dispatch to skip irrelevant builtins early
