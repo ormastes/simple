@@ -11,14 +11,19 @@ use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation
 use app.debug_broker.owner.{BrokerOwnerV1, owner_start, owner_handle_b, owner_run_b}
 
 fn rec_with(id: QualifiedSessionId, target: TargetStateV1, session: SessionStateV1) -> SessionRecordV1:
+    rec_gen(id, target, session, 0)
+
+fn rec_gen(id: QualifiedSessionId, target: TargetStateV1, session: SessionStateV1, stop_gen: i64) -> SessionRecordV1:
     val r = record_new(id, "fake", 1)
-    SessionRecordV1(id: r.id, backend: r.backend, target: target, session: session, stop_generation: 0,
+    SessionRecordV1(id: r.id, backend: r.backend, target: target, session: session, stop_generation: stop_gen,
         output_cursor: 0, last_observed_at: 2, core: "", exit_code: -1)
 
 class DropBackendV1:
     down: bool = false
     resume_calls: i64 = 0
     observe_calls: i64 = 0
+    stop_gen: i64 = 0
+    drop_on_resume: bool = false
 
 impl BrokerBackendV1 for DropBackendV1:
     me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
@@ -27,9 +32,11 @@ impl BrokerBackendV1 for DropBackendV1:
         self.observe_calls = self.observe_calls + 1
         if self.down:
             return Ok(observation_v1(rec_with(id, TargetStateV1.Unknown, SessionStateV1.Detached), 3, "probe disconnected"))
-        Ok(observation_v1(rec_with(id, TargetStateV1.Running, SessionStateV1.Attached), 3, "observed"))
+        Ok(observation_v1(rec_gen(id, TargetStateV1.Running, SessionStateV1.Attached, self.stop_gen), 3, "observed"))
     me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
         self.resume_calls = self.resume_calls + 1
+        if self.drop_on_resume:
+            return Ok(observation_v1(rec_with(id, TargetStateV1.Unknown, SessionStateV1.Detached), 4, "probe dropped after send"))
         Ok(observation_v1(rec_with(id, TargetStateV1.Running, SessionStateV1.Attached), 4, "resumed"))
     me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
         Ok(observation_v1(rec_with(id, TargetStateV1.Unknown, SessionStateV1.Attached), 5, "closed"))
@@ -90,3 +97,30 @@ describe "owner probe disconnect (N-P1-1)":
         val o2 = owner_start("host", down.owner.incarnation, down.owner.sid_counter, down.owner.records, 30, 64, 3)
         val lost = owner_handle_b(o2, b, req("o3", "observe", "d1", 2), 31)
         expect(lost.reply.status == BrokerStatusV1.OwnerLost).to_equal(true)
+
+    it "re-checks the stop generation after reattach: a moved stop is stale_stop, no resume sent":
+        val b = DropBackendV1(down: true)
+        val o = opened(DropBackendV1())
+        val down = owner_handle_b(o, b, req("o1", "observe", "d1", 1), 20)
+        b.down = false
+        b.stop_gen = 7
+        val act = owner_handle_b(down.owner, b, req("m1", "resume", "d1", 1), 22)
+        expect(act.reply.status == BrokerStatusV1.StaleStop).to_equal(true)
+        expect(b.resume_calls).to_equal(0)
+
+    it "a step sent before the probe dropped is outcome_unknown, never probe_disconnected":
+        val b = DropBackendV1(drop_on_resume: true)
+        val o = opened(DropBackendV1())
+        val act = owner_handle_b(o, b, req("m1", "step", "d1", 1), 22)
+        expect(act.reply.status == BrokerStatusV1.OutcomeUnknown).to_equal(true)
+        expect(b.resume_calls).to_equal(1)
+
+    it "closes a Detached session (release still runs)":
+        val b = DropBackendV1(down: true)
+        val o = opened(DropBackendV1())
+        val down = owner_handle_b(o, b, req("o1", "observe", "d1", 1), 20)
+        val c = owner_handle_b(down.owner, b, req("c1", "close", "d1", 1), 23)
+        expect(c.reply.status == BrokerStatusV1.Ok).to_equal(true)
+        match c.reply.record:
+            case Some(r): expect(r.session == SessionStateV1.Closed).to_equal(true)
+            case None: expect("no record").to_equal("")
