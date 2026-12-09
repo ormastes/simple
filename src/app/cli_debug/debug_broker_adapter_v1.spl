@@ -13,7 +13,7 @@ use std.common.text_bytes.{text_to_bytes, bytes_to_text}
 use app.cli_debug.output_journal_v1.{OutputJournalV1, JournalStreamV1, JournalSinkModeV1, output_journal_new_v1, journal_entry_text_v1, journal_truncation_note_v1}
 use app.cli_debug.debug_child_v1.{DebugChildV1, debug_child_spawn_v1, debug_child_exit_v1, debug_child_kill_v1, debug_tail_capped_v1, debug_capture_limit_v1}
 use app.debug_broker.ids.{QualifiedSessionId, qualified_id_format}
-use app.debug_broker.state.{SessionRecordV1, record_new, record_on_resume, record_close, record_on_exit_code, record_on_assert_stop, record_with_cursor, record_with_capture, TargetStateV1}
+use app.debug_broker.state.{SessionRecordV1, record_new, record_on_resume, record_close, record_on_exit_code, record_on_assert_exit, record_with_assert_reason, record_with_cursor, record_with_capture, TargetStateV1}
 use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1, OUTPUT_CONFIGURE_CORE_PREFIX}
 use app.debug_broker.launch_payload.{launch_payload_decode, launch_payload_sink}
 use app.debug_broker.output_wire.{OutputEntryV1, output_wire_encode}
@@ -124,7 +124,10 @@ impl DebugServiceBackendV1:
         c.err_off = err_next
         val now = time_now_monotonic_ms()
         var next = record_with_capture(record_with_cursor(rec, journal.next_seq - 1), debug_capture_note_v1(out_full or err_full, journal.sink_failure()))
-        # --on-assert=debug: the first ASSERT-RECORD line (assert_record_v1) stops the target.
+        # --on-assert=debug: the first ASSERT-RECORD line (assert_record_v1) is kept as the reason.
+        # It only dumps; nothing halts the inferior, so the target stays RUNNING (polling goes on,
+        # trailing output and the real exit code are drained) and becomes EXITED with the assert
+        # kept. STOPPED is reserved for a backend-confirmed halt (plan section 5, N3-P1-1).
         # Lines are complete once the child has exited; while it runs, only a newline-terminated
         # record line is trusted.
         val pending = (self.assert_buf[qid] ?? "") + bytes_to_text(err_bytes)
@@ -132,17 +135,18 @@ impl DebugServiceBackendV1:
         val complete = if code.is_some(): pending else: (if cut < 0: "" else: pending.substring(0, cut + 1))
         self.assert_buf[qid] = if code.is_some() or cut < 0: (if code.is_some(): "" else: pending) else: pending.substring(cut + 1)
         val stop = debug_assert_stop_v1(complete)
+        val reason = if next.core.starts_with("assert at "): next.core else: stop
         match code:
             case Some(rc):
                 c.exited = true
                 c.exit_code = rc
-                if stop != "":
-                    next = record_on_assert_stop(next, stop, rc, now)
+                if reason != "":
+                    next = record_on_assert_exit(next, reason, rc, now)
                 else:
                     next = record_on_exit_code(next, rc, now)
             case None:
-                if stop != "":
-                    next = record_on_assert_stop(next, stop, -1, now)
+                if stop != "" and reason == stop:
+                    next = record_with_assert_reason(next, stop, now)
         self.children[qid] = c
         self.records = replace_record(self.records, next)
         next
@@ -214,6 +218,9 @@ impl BrokerBackendV1 for DebugServiceBackendV1:
                         Err("backend has no service handle for {qualified_id_format(id)}")
                     case Some(sid):
                         val action = if step: "step" else: "resume"
+                        if rec.target == TargetStateV1.Exited:
+                            val raw = if rec.raw_exit_code >= 0 and rec.raw_exit_code != rec.exit_code: "  raw_rc={rec.raw_exit_code}" else: ""
+                            return Err("{action} refused: {qualified_id_format(id)} has exited (rc={rec.exit_code}{raw}); nothing to resume. Next: simple debug inspect {qualified_id_format(id)}")
                         val receipt = self.service.authorize(sid, DebugRootOperationV1.Control, DebugPerturbationV1.Stopping, action)
                         if not receipt.allowed:
                             return Err("DebugServiceV1 denied {action}: {receipt.reason}")
