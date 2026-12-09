@@ -23,14 +23,14 @@ before `file_atomic_write` runs; an id that is not a bare SDN key returns
    (`scene_authoring.spl`) offers gizmo move + undo; no add/remove object,
    prefab/sprite/asset assignment or label edit. Unblock: `add_object` /
    `remove_object` / `set_asset` with undo entries, then extend the spec.
-3. **Play-Here and headless play are 2D-only.** `play_here_start`
+3. **Play-Here is 2D-only.** `play_here_start`
    (`scene_authoring.spl`) always opens `std.game2d.GameTest` with
-   `with_coin_garden_rules()`, even for a 3D manifest; there is no 3D headless
-   `GameTest`. Unblock: a dimension-dispatched test host in `game3d`.
+   `with_coin_garden_rules()`, even for a 3D manifest, although
+   `GameTest3D` exists (`src/lib/nogc_async_mut/game3d/game3d_host.spl`). Unblock: dispatch on `manifest.dimension`.
 4. **Play-Here plays the saved file, not unsaved edits.** It reopens
    `manifest_path` from disk. Unblock: start the session from
    `to_scene_desc()`.
-5. **Export copies only top-level `asset/*`.** Declared assets in
+5. **(Fixed in review, see below.)** Export copied only top-level `asset/*`. Declared assets in
    subdirectories or outside `asset/` pass the new existence gate but are not
    copied into the bundle; `fonts` are not checked by `load_assets`
    (`src/lib/nogc_async_mut/game2d/asset/table.spl`). Unblock: copy and
@@ -38,3 +38,21 @@ before `file_atomic_write` runs; an id that is not a bare SDN key returns
 6. **Only one 2D and one 3D starter beyond hello-2d.** The two installed
    projects are `platformer-2d` (Coin Garden) and `obstacle-course-3d`
    (Sky Steps) from `src/app/game/templates.spl`.
+
+## Review fixes (PR #15713)
+
+- Export recurses `asset/**` preserving relative paths (a subdirectory used to
+  abort export), also copies declared assets outside `asset/`, checks `fonts`,
+  and rejects absolute / `..` / drive asset paths with `GAME-EXPORT-005`.
+- Export builds into `<out>.staging-<pid>` and renames over `<out>` only when
+  complete; any failure removes the staging dir, so no partial bundle remains.
+  A non-empty `<out>` that is not an export bundle is refused (`GAME-EXPORT-006`).
+- `scene_to_sdn` emits `rotation_deg` whenever its text is not `0.0`, so a
+  `-0.0` rotation (hashed as "-0.0") no longer makes every save fail.
+
+## Save semantics (documented limitation)
+
+`EditorSceneDocument.save()` regenerates the whole scene file from the
+document: SDN comments, key order inside an object, and unknown keys are
+dropped. Only fields modelled by `SceneObjectDescV1` survive. Unblock for
+lossless save: a span-preserving SDN rewrite that patches only changed values.

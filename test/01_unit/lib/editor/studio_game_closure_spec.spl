@@ -43,6 +43,9 @@ fn wp20_fresh_dir(tag: text) -> text:
     dir_create_all(dir)
     dir
 
+fn wp20_parent(path: text) -> text:
+    path.substring(0, path.last_index_of("/"))
+
 fn wp20_runtime(repo: text) -> text:
     val env_bin = env_get_or("SIMPLE_BINARY", "")
     if env_bin != "" and file_exists(env_bin):
@@ -87,7 +90,8 @@ fn wp20_edit_save_reload(template_name: text, coin_id: text):
     step("Saving twice without edits writes byte-identical text")
     val text1 = file_read_text(again.scene_path)
     var again2 = EditorSceneDocument.open(manifest).unwrap()
-    val _ = again2.save()
+    val saved2 = again2.save()
+    expect(saved2.is_ok()).to_equal(true)
     # oracle: serializer is a pure function of the document (idempotent save)
     expect(file_read_text(again2.scene_path)).to_equal(text1)
 
@@ -136,6 +140,20 @@ describe "studio starter closure: create, edit, save, play, export":
         doc.update_gizmo_drag(0.5, 0.0)
         doc.end_gizmo_drag()
         expect(doc.save().is_ok()).to_equal(true)
+        val (mx, my) = doc.position_of(ObjectId.literal("coin_1"))
+        step("Confirm the simulation loaded the moved coin, not the template position")
+        val probe = GameTest.open(manifest).unwrap()
+        var found = false
+        var si: i64 = 0
+        while si < probe.host.scene.slot_obj_id.len():
+            if probe.host.scene.slot_obj_id[si] == "coin_1":
+                found = true
+                # oracle: sim slot position == saved editor position (1.0 + 0.5, 0.8)
+                expect(probe.host.scene.slot_pos_x[si]).to_equal(mx)
+                expect(probe.host.scene.slot_pos_y[si]).to_equal(my)
+            si = si + 1
+        expect(found).to_equal(true)
+        expect(mx).to_equal(1.5)
         val run1 = wp20_run_ticks(manifest, 60)
         val run2 = wp20_run_ticks(manifest, 60)
         # @capture(text): run1 and run2 state strings
@@ -190,7 +208,60 @@ describe "studio starter closure: create, edit, save, play, export":
         expect(scene_content_hash(back)).to_equal(scene_content_hash(scene))
         expect(back.objects[0].label).to_equal("Deck \"é 漢\"")
         expect(back.objects[1].parent).to_equal("deck")
+        step("Keep a negative-zero rotation and position, which hash as \"-0.0\"")
+        val nz = 0.0 * -1.0
+        val zobjs: [SceneObjectDescV1] = [SceneObjectDescV1(id: "start", label: "start", prefab: "Spawn3D", parent: "", pos_x: nz, pos_y: 0.0, pos_z: 0.0, size_x: 1.0, size_y: 1.0, size_z: 1.0, has_size: false, rot_y_deg: nz, requires_checkpoint: "", asset_key: "")]
+        val zscene = SceneDescV1(schema_version: 1, dimension: 3, file_path: "mem.sdn", objects: zobjs)
+        val zback = parse_scene_sdn("mem.sdn", scene_to_sdn(zscene).unwrap(), 3).unwrap()
+        # oracle: IEEE 754 -0.0 text survives the round trip, so save's hash check holds
+        expect(scene_content_hash(zback)).to_equal(scene_content_hash(zscene))
         step("Reject an object id that is not a bare SDN key instead of writing a corrupt scene")
         val bad = SceneDescV1(schema_version: 1, dimension: 3, file_path: "mem.sdn", objects: [SceneObjectDescV1(id: "a b", label: "a b", prefab: "Spawn3D", parent: "", pos_x: 0.0, pos_y: 0.0, pos_z: 0.0, size_x: 1.0, size_y: 1.0, size_z: 1.0, has_size: false, rot_y_deg: 0.0, requires_checkpoint: "", asset_key: "")])
         # oracle: unwritable id => Err GAME-SCENE-011, never silent loss
-        expect(scene_to_sdn(bad).is_err()).to_equal(true)
+        val bad_res = scene_to_sdn(bad)
+        expect(bad_res.is_err()).to_equal(true)
+        match bad_res:
+            case Err(e): expect(e.code).to_equal("GAME-SCENE-011")
+            case Ok(_): expect("Ok").to_equal("Err GAME-SCENE-011")
+
+    it "exports nested asset folders and leaves no partial bundle on failure":
+        # @req REQ-WP20-004
+        step("Add asset/sprites/a.png and export")
+        val repo = cwd()
+        val rt = wp20_runtime(repo)
+        val proj = wp20_scaffold("nested", "platformer-2d")
+        dir_create_all("{proj}/asset/sprites")
+        expect(file_atomic_write("{proj}/asset/sprites/a.png", "PNG-A")).to_equal(true)
+        val out_ok = wp20_fresh_dir("bundle_nested") + "/dist"
+        val cmd_ok = "cd '{proj}' && SIMPLE_BINARY='{rt}' SIMPLE_LIB='{repo}/src/lib' '{rt}' '{repo}/src/app/game/main.spl' -- export --target desktop --out '{out_ok}'"
+        val (o1, e1, rc1) = process_run("/bin/sh", ["-c", cmd_ok])
+        # @capture(exec, after_step): o1, e1, rc1 of the nested-asset export
+        # oracle: a subdirectory is recursed, preserving its relative path
+        expect(rc1).to_equal(0)
+        expect(file_read_text("{out_ok}/asset/sprites/a.png")).to_equal("PNG-A")
+        expect(file_read_text("{out_ok}/export_manifest.sdn")).to_contain("asset/sprites/a.png, ")
+        step("Declare a font with a '..' path and export into a fresh destination")
+        val bad_sdn = "assets:\n  schema_version: 1\n  images: {{}}\n  sounds: {{}}\n  fonts:\n    ui: {{ path: \"../outside.ttf\" }}\n"
+        expect(file_atomic_write("{proj}/data/assets.sdn", bad_sdn)).to_equal(true)
+        val parent_bad = wp20_fresh_dir("bundle_bad")
+        val out_bad = parent_bad + "/dist"
+        val cmd_bad = "cd '{proj}' && SIMPLE_BINARY='{rt}' SIMPLE_LIB='{repo}/src/lib' '{rt}' '{repo}/src/app/game/main.spl' -- export --target desktop --out '{out_bad}'"
+        val (o2, e2, rc2) = process_run("/bin/sh", ["-c", cmd_bad])
+        # @capture(exec, after_step): o2, e2, rc2 of the rejected export
+        # oracle: escaping asset path => named error GAME-EXPORT-005, exit 2
+        expect(rc2).to_equal(2)
+        expect(o2 + e2).to_contain("GAME-EXPORT-005")
+        # oracle: no partial bundle and no staging leftovers in the destination parent
+        expect(dir_list_or_empty(parent_bad).len()).to_equal(0)
+        step("Fail after staging started (unreadable nested asset) and keep the previous bundle")
+        expect(file_atomic_write("{proj}/data/assets.sdn", "assets:\n  schema_version: 1\n  images: {{}}\n  sounds: {{}}\n  fonts: {{}}\n")).to_equal(true)
+        expect(file_atomic_write("{proj}/asset/sprites/locked.png", "LOCKED")).to_equal(true)
+        val _ = process_run("chmod", ["000", "{proj}/asset/sprites/locked.png"])
+        val (o3, e3, rc3) = process_run("/bin/sh", ["-c", cmd_ok])
+        val _ = process_run("chmod", ["644", "{proj}/asset/sprites/locked.png"])
+        # @capture(exec, after_step): o3, e3, rc3 of the export that fails mid-copy
+        # oracle: a mid-copy failure exits 2, leaves the earlier bundle byte-identical and no staging dir
+        expect(rc3).to_equal(2)
+        expect(file_exists("{out_ok}/asset/sprites/locked.png")).to_equal(false)
+        expect(file_read_text("{out_ok}/asset/sprites/a.png")).to_equal("PNG-A")
+        expect(dir_list_or_empty(wp20_parent(out_ok)).len()).to_equal(1)

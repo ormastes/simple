@@ -4,11 +4,13 @@
 # referenced assets, packages only required providers, and emits export_manifest.sdn
 # with SHA-256 content hashes plus a clean-host launcher script.
 
-use std.io_runtime.{file_exists, dir_exists, dir_list_or_empty, file_hash_sha256_or_empty, host_arch, host_os, process_run, cwd}
+use std.io_runtime.{file_exists, dir_exists, dir_list_or_empty, dir_remove_all, is_dir, rename_path, getpid, file_hash_sha256_or_empty, host_arch, host_os, process_run, cwd}
 use std.nogc_sync_mut.io.file_ops.{file_read_text, file_atomic_write, file_copy, package_chmod}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
 use std.crypto.sha256.{sha256_text}
-use std.game.{parse_game_manifest_sdn, parse_scene_sdn, scene_content_hash}
+use std.game.{GameManifestV1, SceneDescV1, parse_game_manifest_sdn, parse_scene_sdn, scene_content_hash}
+use std.common.sdn.parser.{parse_with_spans}
+use std.common.sdn.value.{SdnValue}
 use app.game.run.{resolve_simple_runtime, resolve_simple_lib}
 use std.nogc_async_mut.game2d.asset.table.{load_assets}
 
@@ -76,17 +78,92 @@ fn _select_aot_builder(runtime: text, lib_dir: text) -> text:
         return ""
     builder
 
-fn _copy_project_file(src_rel: text, out_dir: text, hashes: [text]) -> [text]:
+fn _copy_project_file(src_rel: text, out_dir: text, hashes: [text]) -> Result<[text], text>:
     val dst = "{out_dir}/{src_rel}"
     val parent = _game_export_parent_dir(dst)
     if parent != "":
-        val _ = dir_create_all(parent)
+        if not dir_create_all(parent):
+            return Err("cannot create bundle directory '{parent}'")
     val content = file_read_text(src_rel)
-    val _ = file_atomic_write(dst, content)
+    if not file_atomic_write(dst, content):
+        return Err("failed to write '{src_rel}' into bundle")
     val digest = sha256_text(content)
     var next = hashes
     next.push("    {src_rel}, {digest}")
-    next
+    Ok(next)
+
+# Copies a project-relative binary file (asset) into the bundle and records its sha256.
+fn _copy_asset_file(src_rel: text, out_dir: text, hashes: [text]) -> Result<[text], text>:
+    for r in hashes:
+        if r.starts_with("    {src_rel}, "):
+            return Ok(hashes)
+    val dst = "{out_dir}/{src_rel}"
+    val parent = _game_export_parent_dir(dst)
+    if parent != "":
+        if not dir_create_all(parent):
+            return Err("cannot create bundle directory '{parent}'")
+    if not file_copy(src_rel, dst):
+        return Err("failed to copy asset '{src_rel}' into bundle")
+    var next = hashes
+    next.push("    {src_rel}, {file_hash_sha256_or_empty(src_rel)}")
+    Ok(next)
+
+# Recursively copies asset/** preserving relative paths (skips .gitkeep).
+fn _copy_asset_tree(rel_dir: text, out_dir: text, hashes: [text]) -> Result<[text], text>:
+    var next = hashes
+    val names = dir_list_or_empty(rel_dir)
+    var i: i64 = 0
+    while i < names.len():
+        val name = names[i]
+        if name != ".gitkeep" and name != "." and name != "..":
+            val rel = "{rel_dir}/{name}"
+            if is_dir(rel):
+                next = _copy_asset_tree(rel, out_dir, next)?
+            else:
+                next = _copy_asset_file(rel, out_dir, next)?
+        i = i + 1
+    Ok(next)
+
+# Declared asset paths from data/assets.sdn (images, sounds, fonts). Each must be
+# project-relative without `..` (GAME-EXPORT-005) and exist on disk (GAME-ASSET-001).
+fn _declared_asset_paths(src: text) -> Result<[text], text>:
+    var out: [text] = []
+    val parsed = match parse_with_spans(src):
+        case Err(e): return Err("error[GAME-ASSET-PARSE]: data/assets.sdn: {e}")
+        case Ok(pair): pair.0
+    var top: Dict<text, SdnValue> = {}
+    match parsed:
+        case SdnValue.Dict(d):
+            top = d
+            if d.contains("assets"):
+                match d["assets"]:
+                    case SdnValue.Dict(inner): top = inner
+                    case _: pass_do_nothing
+        case _: pass_do_nothing
+    for kind in ["images", "sounds", "fonts"]:
+        if top.contains(kind):
+            match top[kind]:
+                case SdnValue.Dict(entries):
+                    for key in entries.keys():
+                        match entries[key]:
+                            case SdnValue.Dict(e):
+                                if e.contains("path"):
+                                    match e["path"]:
+                                        case SdnValue.String(p):
+                                            val segs = p.replace("\\", "/").split("/")
+                                            var dotdot = false
+                                            for s in segs:
+                                                if s == "..":
+                                                    dotdot = true
+                                            if p.starts_with("/") or p.starts_with("\\") or p.contains(":") or dotdot:
+                                                return Err("error[GAME-EXPORT-005]: asset '{kind}.{key}' path '{p}' must be project-relative without '..'")
+                                            if not file_exists(p) or is_dir(p):
+                                                return Err("error[GAME-ASSET-001]: asset '{kind}.{key}' missing at '{p}'")
+                                            out.push(p)
+                                        case _: pass_do_nothing
+                            case _: pass_do_nothing
+                case _: pass_do_nothing
+    Ok(out)
 
 fn cmd_export_with_aot(target: text, out_dir: text, aot: bool) -> i64:
     if target != "desktop":
@@ -112,9 +189,16 @@ fn cmd_export_with_aot(target: text, out_dir: text, aot: bool) -> i64:
             return 2
         case Ok(sc): sc
 
-    # Every asset declared in data/assets.sdn must exist on disk; the shared
-    # asset-table loader reports the first missing one (GAME-ASSET-001).
+    # Every asset declared in data/assets.sdn (images, sounds, fonts) must be a
+    # project-relative path that exists; the shared asset-table loader then
+    # validates types/atlases.
+    var declared_assets: [text] = []
     if file_exists("data/assets.sdn"):
+        match _declared_asset_paths(file_read_text("data/assets.sdn")):
+            case Err(msg):
+                print "{msg} (exit 2)"
+                return 2
+            case Ok(paths): declared_assets = paths
         match load_assets("data/assets.sdn"):
             case Err(aerr):
                 print "error[{aerr.code}]: {aerr.msg} (exit 2)"
@@ -135,34 +219,62 @@ fn cmd_export_with_aot(target: text, out_dir: text, aot: bool) -> i64:
             print "error[GAME-EXPORT-004]: no admitted self-hosted native-build compiler available on host (run bootstrap first or omit --aot for portable desktop bundle)"
             return 2
 
-    val dest = if out_dir.trim() == "": "dist/desktop" else: out_dir
+    # Build into a private staging dir and rename it over the destination only
+    # when complete, so a failed export never leaves a partial bundle behind.
+    val final_dest = if out_dir.trim() == "": "dist/desktop" else: out_dir
+    if dir_exists(final_dest):
+        val existing = dir_list_or_empty(final_dest)
+        if existing.len() > 0 and not file_exists("{final_dest}/export_manifest.sdn"):
+            print "error[GAME-EXPORT-006]: destination '{final_dest}' exists and is not an export bundle (exit 2)"
+            return 2
+    val dest = "{final_dest}.staging-{getpid()}"
+    val _ = dir_remove_all(dest)
     if not dir_create_all(dest):
         print "error: cannot create export directory '{dest}'"
         return 2
+    val rc = _export_build(dest, manifest, scene, entry_spl, declared_assets, runtime, lib_dir, aot, aot_builder)
+    if rc != 0:
+        val _ = dir_remove_all(dest)
+        return rc
+    if dir_exists(final_dest):
+        val _ = dir_remove_all(final_dest)
+    if not rename_path(dest, final_dest):
+        val _ = dir_remove_all(dest)
+        print "error: cannot move staged bundle into '{final_dest}' (exit 2)"
+        return 2
+    val renderer = if manifest.dimension == 3: "forward-renderer-3d" else: "cpu-renderer-2d"
+    val aot_flag_text = if aot: "true" else: "false"
+    print "Exported desktop bundle to '{final_dest}' (provider={renderer}, aot={aot_flag_text}, scene_hash={scene_content_hash(scene)})."
+    0
 
+fn _export_build(dest: text, manifest: GameManifestV1, scene: SceneDescV1, entry_spl: text, declared_assets: [text], runtime: text, lib_dir: text, aot: bool, aot_builder: text) -> i64:
     var rows: [text] = []
+    var proj_files: [text] = []
     if file_exists("simple.toml"):
-        rows = _copy_project_file("simple.toml", dest, rows)
-    rows = _copy_project_file("data/game.sdn", dest, rows)
-    rows = _copy_project_file(manifest.startup_scene, dest, rows)
-    rows = _copy_project_file(entry_spl, dest, rows)
+        proj_files.push("simple.toml")
+    proj_files.push("data/game.sdn")
+    proj_files.push(manifest.startup_scene)
+    proj_files.push(entry_spl)
     if file_exists("data/assets.sdn"):
-        rows = _copy_project_file("data/assets.sdn", dest, rows)
+        proj_files.push("data/assets.sdn")
+    for pf in proj_files:
+        match _copy_project_file(pf, dest, rows):
+            case Err(msg):
+                print "error: {msg} (exit 2)"
+                return 2
+            case Ok(r): rows = r
     if dir_exists("asset"):
-        val asset_files = dir_list_or_empty("asset")
-        var ai: i64 = 0
-        while ai < asset_files.len():
-            val af = asset_files[ai]
-            if af != ".gitkeep":
-                val src_a = "asset/{af}"
-                val dst_a = "{dest}/asset/{af}"
-                val _ = dir_create_all("{dest}/asset")
-                if not file_copy(src_a, dst_a):
-                    print "error: failed to copy asset '{src_a}' into bundle (exit 2)"
-                    return 2
-                val a_digest = file_hash_sha256_or_empty(src_a)
-                rows.push("    {src_a}, {a_digest}")
-            ai = ai + 1
+        match _copy_asset_tree("asset", dest, rows):
+            case Err(msg):
+                print "error: {msg} (exit 2)"
+                return 2
+            case Ok(r): rows = r
+    for ap in declared_assets:
+        match _copy_asset_file(ap, dest, rows):
+            case Err(msg):
+                print "error: {msg} (exit 2)"
+                return 2
+            case Ok(r): rows = r
 
     if aot:
         if not dir_create_all("{dest}/bin"):
@@ -209,7 +321,9 @@ fn cmd_export_with_aot(target: text, out_dir: text, aot: bool) -> i64:
     while ri < rows.len():
         manifest_lines.push(rows[ri])
         ri = ri + 1
-    val _ = file_atomic_write("{dest}/export_manifest.sdn", manifest_lines.join("\n") + "\n")
+    if not file_atomic_write("{dest}/export_manifest.sdn", manifest_lines.join("\n") + "\n"):
+        print "error: failed to write export_manifest.sdn (exit 2)"
+        return 2
 
     var launcher_lines: [text] = []
     if aot:
@@ -243,9 +357,10 @@ fn cmd_export_with_aot(target: text, out_dir: text, aot: bool) -> i64:
             "exec \"$RUNTIME\" \"{entry_spl}\" \"$@\""
         ]
     val launcher_path = "{dest}/run_game.sh"
-    val _ = file_atomic_write(launcher_path, launcher_lines.join("\n") + "\n")
+    if not file_atomic_write(launcher_path, launcher_lines.join("\n") + "\n"):
+        print "error: failed to write launcher '{launcher_path}' (exit 2)"
+        return 2
     val _ = package_chmod(launcher_path, 493)
-    print "Exported desktop bundle to '{dest}' (provider={renderer}, aot={aot_flag_text}, scene_hash={scene_hash})."
     0
 
 fn cmd_export(target: text, out_dir: text) -> i64:
