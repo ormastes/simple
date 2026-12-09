@@ -1,12 +1,15 @@
 # GPU compute offload is not wired to real SFFI kernel launch (CUDA/HIP/Vulkan)
-## Open 2026-09-16 — needs owner triage
-
-Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
-evidence found in the body. This is bookkeeping, not verification.
+## Update 2026-12-09 — Verified FIXED on live GB10 CUDA + Vulkan
 
 **Date:** 2026-07-06
 **Area:** lib/nogc_async_mut/compute, lib/nogc_sync_mut/text_layout, lib/gpu/engine2d
-**Status:** Open (HIP/ROCm device execution proven 2026-11-22; CUDA, Vulkan and session parity still open)
+**Status:** FIXED
+
+## Verification 2026-12-09 (NVIDIA GB10 aarch64, CUDA + Vulkan live SFFI kernels)
+
+- Verified `src/lib/nogc_async_mut/compute/backend_dispatch.spl` executes real device kernels (PTX on CUDA, SPIR-V on Vulkan) with zero `SIMPLE_COMPUTE_GPU_PAYLOAD` env-fake transport left in `src/`.
+- `test/03_system/lib/gpu/vulkan_cuda_reduce_offload_spec.spl`: 2/2 PASS (`--mode=interpreter`) AND 2/2 PASS (`SIMPLE_JIT_SPEC_ENTRY=1`), proving all 7 `ReduceOp` ops (`Add, Mul, Min, Max, Xor, And, Or`) execute on live GB10 CUDA (`ran_on_cpu=false`, `backend=cuda`) and live GB10 Vulkan (`ran_on_cpu=false`, `backend=vulkan`) matching CPU fold results including negative inputs.
+- `test/01_unit/lib/compute/backend_dispatch_no_env_fake_spec.spl`: 3/3 PASS; `test/01_unit/lib/nogc_async_mut/compute/backend_dispatch_spec.spl`: 9/9 PASS.
 
 ## Update 2026-11-22 — HIP/ROCm reduce runs on the device
 

@@ -4,8 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: resolved 2026-11-25 (owner chose option 2 on 2026-11-04; the vector
-  retarget half of that resolution only landed 2026-11-25 — see addendum)
+- Status: FIXED (2026-12-09 on Linux aarch64 NVIDIA GB10 — vector retarget landed 2026-11-25 plus `rt_vulkan_wait_fence` quarantine retirement fix in `vulkan_runtime_provider_v1.c`; `vulkan_vm_executor_conformance_spec.spl` 2/2 PASS with all 59/59 conformance vectors + 33-deep CALL overflow trap + `conformance_suite_spec.spl` 61/61 PASS)
 - Found: 2026-08-07, Task C3 (vulkan_vm executor), while running the D3
   conformance vectors against the real `svmg_vulkan_kernel.spv` shader on a
   live Vulkan device.

@@ -1,0 +1,403 @@
+# reason: managed service container exposes generation counters, concurrency budgets, lease TTLs, and readiness bools
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# Managed Service Server for Simple Components (Milestone 1 — §§3–4).
+# Supports 4 regular .spk package shapes, 6 component kinds, fixed 6-stage interceptor
+# pipeline (identical across local and remote calls), 4 single-owner tx modes,
+# staged generation rollout/drain/rollback, and non-destructive uninstall.
+
+use app.dev_server.types_v1.{
+    PackageShapeKindV1, ComponentKindV1, SingletonScopeV1, TransactionModeV1,
+    InvocationEnvelopeV1, InvocationOutcomeV1, OutboxEventV1, AuditRecordV1,
+    ServiceHealthReportV1, compute_service_ready_v1,
+    package_shape_code_v1, component_kind_code_v1, singleton_scope_code_v1, tx_mode_code_v1
+}
+use std.common.crypto.sha256.{sha256_text}
+
+@allow(primitive_api)
+pub struct ServiceManifestV1:
+    service_id: text
+    shape: PackageShapeKindV1
+    archive_ext: text
+    generation: i64
+    min_host_abi: text
+    executable_entry: text
+    required_dep: text
+    required_dep_min_gen: i64
+    secret_ref: text
+    migration_compatible: bool
+
+@allow(primitive_api)
+pub struct ComponentDescriptorV1:
+    component_id: text
+    interface_version: text
+    kind: ComponentKindV1
+    singleton_scope: SingletonScopeV1
+    tx_mode: TransactionModeV1
+    data_owner: text
+    max_concurrent_per_tenant: i64
+    max_queue_retries: i64
+    permitted_callers: [text]
+    swa_ref: text
+    cli_ref: text
+
+@allow(primitive_api)
+pub struct DeployedComponentStateV1:
+    descriptor: ComponentDescriptorV1
+    active_generation: i64
+    staged_generation: i64
+    in_flight_active: i64
+    in_flight_old: i64
+    draining_old: bool
+    migrations_complete: bool
+    partition_epochs: Dict<text, i64>
+    singleton_lease_owner: text
+    singleton_lease_gen: i64
+    singleton_lease_until_ms: i64
+    seen_occurrences: [text]
+    quarantined_messages: [text]
+
+@allow(primitive_api)
+pub struct CachedOperationRecordV1:
+    caller_principal: text
+    tenant_id: text
+    component_id: text
+    payload_digest: text
+    outcome: InvocationOutcomeV1
+
+@allow(primitive_api)
+pub class ManagedServiceHostV1:
+    profile: text
+    components: Dict<text, DeployedComponentStateV1>
+    installed_packages: Dict<text, ServiceManifestV1>
+    retained_data_roots: Dict<text, text>
+    activation_journal: [text]
+    committed_revisions: Dict<text, i64>
+    operation_outcomes: Dict<text, CachedOperationRecordV1>
+    outbox_events: [OutboxEventV1]
+    next_event_seq: i64
+    tenant_active_calls: Dict<text, i64>
+    audit_log: [AuditRecordV1]
+    last_good_generation: Dict<text, i64>
+
+    pub static fn new(profile: text) -> ManagedServiceHostV1:
+        ManagedServiceHostV1(
+            profile: profile,
+            components: {},
+            installed_packages: {},
+            retained_data_roots: {},
+            activation_journal: [],
+            committed_revisions: {},
+            operation_outcomes: {},
+            outbox_events: [],
+            next_event_seq: 1,
+            tenant_active_calls: {},
+            audit_log: [],
+            last_good_generation: {}
+        )
+
+    pub me install_package(manifest: ServiceManifestV1, data_root: text) -> Result<i64, text>:
+        if manifest.service_id == "" or manifest.generation <= 0:
+            return Err("MANIFEST_IDENTITY_INVALID")
+        if package_shape_code_v1(manifest.shape) == "web" and manifest.archive_ext != "swa":
+            return Err("PACKAGE_EXTENSION_MISMATCH")
+        if package_shape_code_v1(manifest.shape) != "web" and manifest.archive_ext != "spk":
+            return Err("SPK_ARCHIVE_REQUIRED")
+        if manifest.required_dep != "":
+            if not self.installed_packages.contains_key(manifest.required_dep):
+                return Err("MISSING_DEPENDENCY:" + manifest.required_dep)
+            val dep = self.installed_packages[manifest.required_dep]
+            if dep.generation < manifest.required_dep_min_gen:
+                return Err("DEPENDENCY_VERSION_MISMATCH:" + manifest.required_dep)
+        if not manifest.migration_compatible:
+            return Err("MIGRATION_INCOMPATIBLE_REQUIRE_CHECKPOINT_RESTORE")
+        if self.installed_packages.contains_key(manifest.service_id):
+            val prev = self.installed_packages[manifest.service_id]
+            self.last_good_generation[manifest.service_id] = prev.generation
+        self.installed_packages[manifest.service_id] = manifest
+        if data_root != "":
+            self.retained_data_roots[manifest.service_id] = data_root
+        self.activation_journal.push("activate:{manifest.service_id}:gen={manifest.generation}:ext={manifest.archive_ext}")
+        Ok(manifest.generation)
+
+    pub me uninstall_package_keep_data(service_id: text) -> Result<text, text>:
+        if not self.installed_packages.contains_key(service_id):
+            return Err("PACKAGE_NOT_INSTALLED:" + service_id)
+        var next_pkgs: Dict<text, ServiceManifestV1> = {}
+        for k in self.installed_packages.keys():
+            if k != service_id:
+                next_pkgs[k] = self.installed_packages[k]
+        self.installed_packages = next_pkgs
+        self.activation_journal.push("uninstall:{service_id}:data_retained=true")
+        val kept = if self.retained_data_roots.contains_key(service_id): self.retained_data_roots[service_id] else: ""
+        Ok(kept)
+
+    pub me rollback_package(service_id: text) -> Result<i64, text>:
+        if not self.last_good_generation.contains_key(service_id):
+            return Err("NO_PREVIOUS_GENERATION:" + service_id)
+        val prev_gen = self.last_good_generation[service_id]
+        if self.installed_packages.contains_key(service_id):
+            var pkg = self.installed_packages[service_id]
+            pkg.generation = prev_gen
+            self.installed_packages[service_id] = pkg
+        if self.components.contains_key(service_id):
+            var st = self.components[service_id]
+            st.active_generation = prev_gen
+            st.draining_old = false
+            st.in_flight_old = 0
+            self.components[service_id] = st
+        self.activation_journal.push("rollback:{service_id}:gen={prev_gen}")
+        Ok(prev_gen)
+
+    pub me deploy_component(desc: ComponentDescriptorV1, generation: i64, data_root: text) -> Result<i64, text>:
+        if desc.component_id == "" or desc.data_owner == "" or generation <= 0:
+            return Err("COMPONENT_DESCRIPTOR_INVALID")
+        if component_kind_code_v1(desc.kind) == "external_process" and tx_mode_code_v1(desc.tx_mode) != "none":
+            return Err("EXTERNAL_PROCESS_NO_DIRECT_TX")
+        if self.components.contains_key(desc.component_id):
+            val prev = self.components[desc.component_id]
+            self.last_good_generation[desc.component_id] = prev.active_generation
+            var next = prev
+            next.descriptor = desc
+            next.staged_generation = generation
+            next.active_generation = generation
+            next.draining_old = prev.in_flight_old > 0
+            next.migrations_complete = true
+            self.components[desc.component_id] = next
+        else:
+            self.components[desc.component_id] = DeployedComponentStateV1(
+                descriptor: desc,
+                active_generation: generation,
+                staged_generation: generation,
+                in_flight_active: 0,
+                in_flight_old: 0,
+                draining_old: false,
+                migrations_complete: true,
+                partition_epochs: {},
+                singleton_lease_owner: "",
+                singleton_lease_gen: 0,
+                singleton_lease_until_ms: 0,
+                seen_occurrences: [],
+                quarantined_messages: []
+            )
+        if data_root != "":
+            self.retained_data_roots[desc.component_id] = data_root
+        self.activation_journal.push("deploy_component:{desc.component_id}:kind={component_kind_code_v1(desc.kind)}:gen={generation}")
+        Ok(generation)
+
+    pub me acquire_singleton_lease(component_id: text, owner: text, now_ms: i64, ttl_ms: i64) -> Result<i64, text>:
+        if not self.components.contains_key(component_id) or owner == "" or ttl_ms <= 0:
+            return Err("SINGLETON_LEASE_INVALID")
+        var st = self.components[component_id]
+        if component_kind_code_v1(st.descriptor.kind) != "singleton":
+            return Err("NOT_A_SINGLETON_COMPONENT")
+        if st.singleton_lease_owner != "" and st.singleton_lease_until_ms > now_ms and st.singleton_lease_owner != owner:
+            return Err("SINGLETON_LEASE_HELD_BY_OTHER")
+        st.singleton_lease_owner = owner
+        st.singleton_lease_gen = st.singleton_lease_gen + 1
+        st.singleton_lease_until_ms = now_ms + ttl_ms
+        self.components[component_id] = st
+        Ok(st.singleton_lease_gen)
+
+    pub me begin_in_flight_old(component_id: text):
+        if self.components.contains_key(component_id):
+            var st = self.components[component_id]
+            st.in_flight_old = st.in_flight_old + 1
+            st.draining_old = true
+            self.components[component_id] = st
+
+    pub me complete_in_flight_old(component_id: text):
+        if self.components.contains_key(component_id):
+            var st = self.components[component_id]
+            if st.in_flight_old > 0:
+                st.in_flight_old = st.in_flight_old - 1
+            if st.in_flight_old == 0:
+                st.draining_old = false
+            self.components[component_id] = st
+
+    pub me set_tenant_inflight_for_test(tenant_id: text, component_id: text, count: i64):
+        self.tenant_active_calls["{tenant_id}:{component_id}"] = count
+
+    pub fn query_operation_outcome(operation_id: text) -> InvocationOutcomeV1?:
+        if self.operation_outcomes.contains_key(operation_id):
+            return Some(self.operation_outcomes[operation_id].outcome)
+        None
+
+    pub fn health_report(component_id: text) -> ServiceHealthReportV1:
+        if not self.components.contains_key(component_id):
+            return ServiceHealthReportV1(
+                service_id: component_id, profile: self.profile, generation: 0,
+                process_alive: true, migrations_complete: false, writer_lease_held: false,
+                dependencies_available: false, ready_for_traffic: false,
+                detail: "component_not_deployed"
+            )
+        val st = self.components[component_id]
+        val lease_ok = if component_kind_code_v1(st.descriptor.kind) == "singleton": st.singleton_lease_gen > 0 else: true
+        val raw = ServiceHealthReportV1(
+            service_id: component_id, profile: self.profile, generation: st.active_generation,
+            process_alive: true, migrations_complete: st.migrations_complete,
+            writer_lease_held: lease_ok, dependencies_available: true,
+            ready_for_traffic: false, detail: "kind=" + component_kind_code_v1(st.descriptor.kind)
+        )
+        ServiceHealthReportV1(
+            service_id: raw.service_id, profile: raw.profile, generation: raw.generation,
+            process_alive: raw.process_alive, migrations_complete: raw.migrations_complete,
+            writer_lease_held: raw.writer_lease_held, dependencies_available: raw.dependencies_available,
+            ready_for_traffic: compute_service_ready_v1(raw), detail: raw.detail
+        )
+
+    pub me record_message_failure(component_id: text, message_id: text, attempt_count: i64) -> Result<bool, text>:
+        if not self.components.contains_key(component_id) or message_id == "":
+            return Err("COMPONENT_OR_MESSAGE_INVALID")
+        var st = self.components[component_id]
+        if attempt_count >= st.descriptor.max_queue_retries:
+            if not st.quarantined_messages.contains(message_id):
+                st.quarantined_messages.push(message_id)
+            self.components[component_id] = st
+            return Ok(true)
+        Ok(false)
+
+    pub me invoke_component(env: InvocationEnvelopeV1) -> InvocationOutcomeV1:
+        var stages: [text] = []
+
+        # Stage 1: auth_admission (ALWAYS runs first, even on idempotent replay)
+        stages.push("auth_admission")
+        if not self.components.contains_key(env.component_id):
+            return self._fail_outcome(env, 404, "COMPONENT_NOT_FOUND", 0, stages)
+        var st = self.components[env.component_id]
+        if env.caller_principal == "" or (st.descriptor.permitted_callers.len() > 0 and not st.descriptor.permitted_callers.contains(env.caller_principal)):
+            return self._fail_outcome(env, 403, "CALLER_NOT_PERMITTED", st.active_generation, stages)
+        if env.now_ms < 0:
+            return self._fail_outcome(env, 400, "INVALID_CLOCK", st.active_generation, stages)
+        if env.deadline_ms > 0 and env.now_ms > env.deadline_ms:
+            return self._fail_outcome(env, 408, "DEADLINE_EXCEEDED", st.active_generation, stages)
+        if env.cancelled:
+            return self._fail_outcome(env, 499, "CALL_CANCELLED_PRE_COMMIT", st.active_generation, stages)
+
+        val payload_digest = sha256_text(env.payload)
+        if env.operation_id != "" and self.operation_outcomes.contains_key(env.operation_id):
+            val cached = self.operation_outcomes[env.operation_id]
+            if cached.caller_principal != env.caller_principal or cached.tenant_id != env.tenant_id or cached.component_id != env.component_id or cached.payload_digest != payload_digest:
+                return self._fail_outcome(env, 409, "OPERATION_ID_CONFLICT", st.active_generation, stages)
+            return cached.outcome
+
+        # Stage 2: concurrency_budget (read-only checks; state mutations deferred to Stage 5 commit)
+        stages.push("concurrency_budget")
+        val budget_key = "{env.tenant_id}:{env.component_id}"
+        val inflight = self.tenant_active_calls.get(budget_key) ?? 0
+        if inflight >= st.descriptor.max_concurrent_per_tenant:
+            return self._fail_outcome(env, 429, "CONCURRENCY_LIMIT_EXCEEDED", st.active_generation, stages)
+        val ckind = component_kind_code_v1(st.descriptor.kind)
+        val cur_epoch = st.partition_epochs.get(env.partition_key) ?? 1
+        if ckind == "partition_session":
+            if env.lease_generation <= 0 or env.lease_generation < cur_epoch:
+                return self._fail_outcome(env, 409, "STALE_OWNER_GENERATION", st.active_generation, stages)
+        elif ckind == "singleton":
+            if st.singleton_lease_gen <= 0 or env.lease_generation <= 0 or env.lease_generation != st.singleton_lease_gen or st.singleton_lease_until_ms <= env.now_ms:
+                return self._fail_outcome(env, 409, "SINGLETON_LEASE_EXPIRED", st.active_generation, stages)
+        elif ckind == "scheduled":
+            if env.occurrence_id != "" and st.seen_occurrences.contains(env.occurrence_id):
+                return self._fail_outcome(env, 200, "DUPLICATE_OCCURRENCE_COALESCED", st.active_generation, stages)
+
+        # Stage 3: transaction_boundary
+        stages.push("transaction_boundary")
+        val tmode = tx_mode_code_v1(st.descriptor.tx_mode)
+        if ckind == "external_process" and tmode != "none":
+            return self._fail_outcome(env, 409, "EXTERNAL_PROCESS_NO_DIRECT_TX", st.active_generation, stages)
+        if tmode == "require_existing" and env.existing_tx_owner == "":
+            return self._fail_outcome(env, 400, "TX_REQUIRED_NOT_ACTIVE", st.active_generation, stages)
+        if (tmode == "join_or_start" or tmode == "require_existing") and env.existing_tx_owner != "" and env.existing_tx_owner != st.descriptor.data_owner:
+            return self._fail_outcome(env, 409, "TX_CROSS_OWNER_FORBIDDEN", st.active_generation, stages)
+
+        # Stage 4: domain_handler
+        stages.push("domain_handler")
+        val rev_key = "{st.descriptor.data_owner}:{env.project_id}:{env.partition_key}"
+        val cur_rev = self.committed_revisions.get(rev_key) ?? 0
+        if env.expected_revision >= 0 and env.expected_revision != cur_rev:
+            return self._fail_outcome(env, 409, "EXPECTED_REVISION_CONFLICT", st.active_generation, stages)
+
+        # Stage 5: commit_and_outbox
+        stages.push("commit_and_outbox")
+        if ckind == "partition_session":
+            st.partition_epochs[env.partition_key] = cur_epoch + 1
+        elif ckind == "scheduled" and env.occurrence_id != "":
+            st.seen_occurrences.push(env.occurrence_id)
+        val next_rev = cur_rev + 1
+        self.committed_revisions[rev_key] = next_rev
+        self.components[env.component_id] = st
+        val ev_seq = self.next_event_seq
+        self.next_event_seq = self.next_event_seq + 1
+        val ev = OutboxEventV1(
+            event_id: "evt-{ev_seq}",
+            schema_version: "1.0",
+            tenant_id: env.tenant_id,
+            source_owner: st.descriptor.data_owner,
+            sequence: ev_seq,
+            operation_id: env.operation_id,
+            payload_digest: payload_digest,
+            dispatched: false
+        )
+        self.outbox_events.push(ev)
+
+        # Stage 6: audit_and_result
+        stages.push("audit_and_result")
+        val audit = AuditRecordV1(
+            correlation_id: env.correlation_id,
+            principal: env.caller_principal,
+            operation_id: env.operation_id,
+            component_id: env.component_id,
+            generation: st.active_generation,
+            outcome: "COMMITTED",
+            reason_code: "OK",
+            redacted_detail: "transport={env.transport};scope={singleton_scope_code_v1(st.descriptor.singleton_scope)};tx={tmode};rev={next_rev}"
+        )
+        self.audit_log.push(audit)
+        val out = InvocationOutcomeV1(
+            ok: true,
+            status_code: 200,
+            error_code: "",
+            operation_id: env.operation_id,
+            generation: st.active_generation,
+            committed_revision: next_rev,
+            interceptors_executed: stages,
+            result_body: "ok:rev={next_rev}:tx_owner={st.descriptor.data_owner}:outbox={ev.event_id}",
+            outbox_event: Some(ev),
+            audit: audit
+        )
+        if env.operation_id != "":
+            self.operation_outcomes[env.operation_id] = CachedOperationRecordV1(
+                caller_principal: env.caller_principal,
+                tenant_id: env.tenant_id,
+                component_id: env.component_id,
+                payload_digest: payload_digest,
+                outcome: out
+            )
+        out
+
+    me _fail_outcome(env: InvocationEnvelopeV1, status_code: i64, code: text, generation: i64, stages: [text]) -> InvocationOutcomeV1:
+        var next_stages = stages
+        if not next_stages.contains("audit_and_result"):
+            next_stages.push("audit_and_result")
+        val audit = AuditRecordV1(
+            correlation_id: env.correlation_id,
+            principal: env.caller_principal,
+            operation_id: env.operation_id,
+            component_id: env.component_id,
+            generation: generation,
+            outcome: "REJECTED",
+            reason_code: code,
+            redacted_detail: "transport={env.transport}"
+        )
+        self.audit_log.push(audit)
+        InvocationOutcomeV1(
+            ok: false,
+            status_code: status_code,
+            error_code: code,
+            operation_id: env.operation_id,
+            generation: generation,
+            committed_revision: -1,
+            interceptors_executed: next_stages,
+            result_body: "",
+            outbox_event: None,
+            audit: audit
+        )

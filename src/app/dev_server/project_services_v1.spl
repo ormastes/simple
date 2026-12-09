@@ -1,0 +1,524 @@
+# reason: journal frames, ACL keyset queries, Tracker/Wiki revisions, and Caret trace rollups expose sequence and count scalars
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# Milestone 3: Textual Checksummed Append Journal + Torn-Tail Recovery,
+# ACL-First Keyset-Paginated Index, Hosted Tracker (offline alias + verified closure),
+# Hosted Wiki (SPipe scopes + base-rev + move-safe page_id), and Hosted Caret Traceability
+# (8 evidence states where unattempted planned siblings never hide behind passing siblings).
+
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_read_regular_no_follow_bounded}
+
+@allow(primitive_api)
+pub struct JournalFrameV1:
+    seq: i64
+    record_id: text
+    expected_revision: i64
+    next_revision: i64
+    mutation_id: text
+    payload: text
+    frame_sha256: text
+    committed: bool
+
+@allow(primitive_api)
+pub struct JournalReplayResultV1:
+    committed_count: i64
+    truncated_tail_count: i64
+    deduplicated_count: i64
+    latest_revision_by_record: Dict<text, i64>
+    outbox_count: i64
+
+pub fn make_committed_journal_frame_v1(seq: i64, record_id: text, expected_rev: i64, mutation_id: text, payload: text) -> JournalFrameV1:
+    val next_rev = expected_rev + 1
+    val digest = sha256_text("{seq}|{record_id}|{expected_rev}|{next_rev}|{mutation_id}|{payload}")
+    JournalFrameV1(
+        seq: seq, record_id: record_id, expected_revision: expected_rev,
+        next_revision: next_rev, mutation_id: mutation_id, payload: payload,
+        frame_sha256: digest, committed: true
+    )
+
+pub fn make_torn_journal_frame_v1(seq: i64, record_id: text, expected_rev: i64, mutation_id: text, payload: text, corrupt_checksum: bool) -> JournalFrameV1:
+    var f = make_committed_journal_frame_v1(seq, record_id, expected_rev, mutation_id, payload)
+    f.committed = false
+    if corrupt_checksum:
+        f.frame_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+    f
+
+pub fn replay_textual_journal_v1(frames: [JournalFrameV1]) -> JournalReplayResultV1:
+    var revs: Dict<text, i64> = {}
+    var seen_mutations: Dict<text, text> = {}
+    var last_seq: i64 = 0
+    var committed_count: i64 = 0
+    var truncated_tail: i64 = 0
+    var dedup_count: i64 = 0
+    var outbox_count: i64 = 0
+    var stopped = false
+
+    for i in 0..frames.len():
+        val f = frames[i]
+        if stopped:
+            truncated_tail = truncated_tail + 1
+            continue
+        val expected_digest = sha256_text("{f.seq}|{f.record_id}|{f.expected_revision}|{f.next_revision}|{f.mutation_id}|{f.payload}")
+        if (not f.committed) or f.mutation_id.trim() == "" or f.seq <= last_seq or f.frame_sha256 != expected_digest:
+            stopped = true
+            truncated_tail = truncated_tail + 1
+            continue
+        last_seq = f.seq
+        if seen_mutations.contains_key(f.mutation_id):
+            if seen_mutations[f.mutation_id] != f.payload:
+                stopped = true
+                truncated_tail = truncated_tail + 1
+                continue
+            dedup_count = dedup_count + 1
+            continue
+        val cur_rev = revs.get(f.record_id) ?? 0
+        if f.expected_revision != cur_rev:
+            stopped = true
+            truncated_tail = truncated_tail + 1
+            continue
+        seen_mutations[f.mutation_id] = f.payload
+        revs[f.record_id] = f.next_revision
+        committed_count = committed_count + 1
+        outbox_count = outbox_count + 1
+
+    JournalReplayResultV1(
+        committed_count: committed_count,
+        truncated_tail_count: truncated_tail,
+        deduplicated_count: dedup_count,
+        latest_revision_by_record: revs,
+        outbox_count: outbox_count
+    )
+
+val JOURNAL_FILE_MAX_BYTES_V1: i64 = 16777216
+
+fn _journal_escape_field_v1(raw: text) -> text:
+    raw.replace("%", "%25").replace("\n", "%0A").replace("\r", "%0D").replace("|", "%7C")
+
+fn _journal_unescape_field_v1(encoded: text) -> Result<text, text>:
+    val parts = encoded.split("%")
+    var out = parts[0]
+    var i: i64 = 1
+    while i < parts.len():
+        val chunk = parts[i]
+        if chunk.byte_len() < 2:
+            return Err("JOURNAL_ESCAPE_TRUNCATED")
+        val code = chunk.slice(0, 2)
+        val rest = chunk.slice(2, chunk.byte_len())
+        if code == "25":
+            out = out + "%" + rest
+        elif code == "0A":
+            out = out + "\n" + rest
+        elif code == "0D":
+            out = out + "\r" + rest
+        elif code == "7C":
+            out = out + "|" + rest
+        else:
+            return Err("JOURNAL_ESCAPE_INVALID")
+        i = i + 1
+    Ok(out)
+
+fn _journal_torn_placeholder_v1() -> JournalFrameV1:
+    JournalFrameV1(
+        seq: 0, record_id: "", expected_revision: 0, next_revision: 0,
+        mutation_id: "", payload: "", frame_sha256: "", committed: false
+    )
+
+fn _journal_encode_line_v1(f: JournalFrameV1) -> text:
+    val flag = if f.committed: "COMMIT" else: "TORN"
+    val rec = _journal_escape_field_v1(f.record_id)
+    val mut_id = _journal_escape_field_v1(f.mutation_id)
+    val pay = _journal_escape_field_v1(f.payload)
+    val sha = _journal_escape_field_v1(f.frame_sha256)
+    "{f.seq}|{rec}|{f.expected_revision}|{f.next_revision}|{mut_id}|{pay}|{sha}|{flag}"
+
+fn _journal_decode_line_v1(line: text) -> JournalFrameV1:
+    val parts = line.split("|")
+    if parts.len() != 8:
+        return _journal_torn_placeholder_v1()
+    val seq_opt = parts[0].to_int()
+    val exp_opt = parts[2].to_int()
+    val nxt_opt = parts[3].to_int()
+    if seq_opt.is_none() or exp_opt.is_none() or nxt_opt.is_none():
+        return _journal_torn_placeholder_v1()
+    val rec = match _journal_unescape_field_v1(parts[1]):
+        case Ok(v): v
+        case Err(_): return _journal_torn_placeholder_v1()
+    val mut_id = match _journal_unescape_field_v1(parts[4]):
+        case Ok(v): v
+        case Err(_): return _journal_torn_placeholder_v1()
+    val pay = match _journal_unescape_field_v1(parts[5]):
+        case Ok(v): v
+        case Err(_): return _journal_torn_placeholder_v1()
+    val sha = match _journal_unescape_field_v1(parts[6]):
+        case Ok(v): v
+        case Err(_): return _journal_torn_placeholder_v1()
+    var committed = false
+    if parts[7] == "COMMIT":
+        committed = true
+    elif parts[7] != "TORN":
+        return _journal_torn_placeholder_v1()
+    JournalFrameV1(
+        seq: seq_opt.unwrap(),
+        record_id: rec,
+        expected_revision: exp_opt.unwrap(),
+        next_revision: nxt_opt.unwrap(),
+        mutation_id: mut_id,
+        payload: pay,
+        frame_sha256: sha,
+        committed: committed
+    )
+
+pub class TextualJournalStoreV1:
+    frames: [JournalFrameV1]
+
+    pub static fn new() -> TextualJournalStoreV1:
+        TextualJournalStoreV1(frames: [])
+
+    pub me append_frame(frame: JournalFrameV1):
+        self.frames.push(frame)
+
+    pub fn save_to_file(path: text) -> Result<i64, text>:
+        if path.trim() == "":
+            return Err("JOURNAL_PATH_INVALID")
+        var lines: [text] = []
+        for f in self.frames:
+            lines.push(_journal_encode_line_v1(f))
+        val content = if lines.len() > 0: lines.join("\n") + "\n" else: ""
+        if not file_atomic_write(path, content):
+            return Err("JOURNAL_WRITE_FAILED:" + path)
+        Ok(self.frames.len())
+
+    pub static fn load_and_replay_file_v1(path: text) -> Result<JournalReplayResultV1, text>:
+        if path.trim() == "":
+            return Err("JOURNAL_PATH_INVALID")
+        val content = file_read_regular_no_follow_bounded(path, JOURNAL_FILE_MAX_BYTES_V1)?
+        if content == "":
+            return Ok(replay_textual_journal_v1([]))
+        val raw_lines = content.split("\n")
+        val end_idx = if raw_lines.len() > 0 and raw_lines[raw_lines.len() - 1] == "":
+            raw_lines.len() - 1
+        else:
+            raw_lines.len()
+        var frames: [JournalFrameV1] = []
+        var i: i64 = 0
+        while i < end_idx:
+            frames.push(_journal_decode_line_v1(raw_lines[i]))
+            i = i + 1
+        Ok(replay_textual_journal_v1(frames))
+
+@allow(primitive_api)
+pub struct IndexDocumentV1:
+    doc_id: text
+    project_id: text
+    scope: text
+    title: text
+    owner_seq: i64
+    allowed_principals: [text]
+
+@allow(primitive_api)
+pub struct IndexQueryPageV1:
+    ok: bool
+    error_code: text
+    snapshot_generation: i64
+    owner_watermark: i64
+    total_authorized: i64
+    next_cursor: text
+    items: [IndexDocumentV1]
+
+pub class AuthorizedIndexViewV1:
+    snapshot_generation: i64
+    owner_watermark: i64
+    docs: [IndexDocumentV1]
+
+    pub static fn new(snapshot_generation: i64, owner_watermark: i64) -> AuthorizedIndexViewV1:
+        AuthorizedIndexViewV1(snapshot_generation: snapshot_generation, owner_watermark: owner_watermark, docs: [])
+
+    pub me index_doc(doc: IndexDocumentV1):
+        self.docs.push(doc)
+
+    pub fn query_keyset(principal: text, scope_filter: text, cursor: text, limit: i64) -> IndexQueryPageV1:
+        if limit <= 0 or limit > 1000:
+            return IndexQueryPageV1(
+                ok: false, error_code: "INDEX_LIMIT_INVALID",
+                snapshot_generation: self.snapshot_generation, owner_watermark: self.owner_watermark,
+                total_authorized: 0, next_cursor: "", items: []
+            )
+        var after_seq: i64 = 0
+        if cursor != "":
+            val parts = cursor.split(":")
+            if parts.len() != 2 or parts[0] != "gen{self.snapshot_generation}":
+                return IndexQueryPageV1(
+                    ok: false, error_code: "INDEX_CURSOR_REVISION_INCOMPATIBLE",
+                    snapshot_generation: self.snapshot_generation, owner_watermark: self.owner_watermark,
+                    total_authorized: 0, next_cursor: "", items: []
+                )
+            after_seq = parts[1].to_int() ?? -1
+            if after_seq < 0:
+                return IndexQueryPageV1(
+                    ok: false, error_code: "INDEX_CURSOR_MALFORMED",
+                    snapshot_generation: self.snapshot_generation, owner_watermark: self.owner_watermark,
+                    total_authorized: 0, next_cursor: "", items: []
+                )
+
+        # Filter permissions BEFORE computing totals or slicing results, sorted by owner_seq.
+        var authorized: [IndexDocumentV1] = []
+        for d in self.docs:
+            if not d.allowed_principals.contains(principal):
+                continue
+            if scope_filter != "" and d.scope != scope_filter:
+                continue
+            authorized.push(d)
+
+        var sorted_auth: [IndexDocumentV1] = []
+        var used: [i64] = []
+        while sorted_auth.len() < authorized.len():
+            var best_idx: i64 = -1
+            for i in 0..authorized.len():
+                if used.contains(i):
+                    continue
+                if best_idx < 0 or authorized[i].owner_seq < authorized[best_idx].owner_seq:
+                    best_idx = i
+            used.push(best_idx)
+            sorted_auth.push(authorized[best_idx])
+
+        var page: [IndexDocumentV1] = []
+        for d in sorted_auth:
+            if d.owner_seq > after_seq and page.len() < limit:
+                page.push(d)
+
+        val next_c = if page.len() > 0: "gen{self.snapshot_generation}:{page[page.len() - 1].owner_seq}" else: ""
+        IndexQueryPageV1(
+            ok: true, error_code: "",
+            snapshot_generation: self.snapshot_generation, owner_watermark: self.owner_watermark,
+            total_authorized: sorted_auth.len(), next_cursor: next_c, items: page
+        )
+
+@allow(primitive_api)
+pub struct TrackerIssueV1:
+    issue_id: text
+    provisional_alias: text
+    title: text
+    status: text
+    revision: i64
+    bug_id: text
+    feature_id: text
+    reproducer_ref: text
+    fix_revision: text
+    verified_test_id: text
+
+pub class HostedTrackerServiceV1:
+    issues: Dict<text, TrackerIssueV1>
+    alias_to_id: Dict<text, text>
+    next_seq: i64
+
+    pub static fn new() -> HostedTrackerServiceV1:
+        HostedTrackerServiceV1(issues: {}, alias_to_id: {}, next_seq: 1)
+
+    pub me create_with_alias(provisional_alias: text, title: text, bug_id: text, feature_id: text) -> TrackerIssueV1:
+        if provisional_alias != "" and self.alias_to_id.contains_key(provisional_alias):
+            val existing_id = self.alias_to_id[provisional_alias]
+            return self.issues[existing_id]
+        val id = "ISSUE-{self.next_seq}"
+        self.next_seq = self.next_seq + 1
+        val rec = TrackerIssueV1(
+            issue_id: id, provisional_alias: provisional_alias, title: title,
+            status: "open", revision: 1, bug_id: bug_id, feature_id: feature_id,
+            reproducer_ref: "", fix_revision: "", verified_test_id: ""
+        )
+        self.issues[id] = rec
+        if provisional_alias != "":
+            self.alias_to_id[provisional_alias] = id
+        rec
+
+    pub me edit_checked(id_or_alias: text, expected_rev: i64, new_title: text, reproducer_ref: text) -> Result<TrackerIssueV1, text>:
+        val resolved = if self.alias_to_id.contains_key(id_or_alias): self.alias_to_id[id_or_alias] else: id_or_alias
+        if not self.issues.contains_key(resolved):
+            return Err("ISSUE_NOT_FOUND:" + id_or_alias)
+        var rec = self.issues[resolved]
+        if rec.revision != expected_rev:
+            return Err("ISSUE_REVISION_CONFLICT:expected={expected_rev}:actual={rec.revision}")
+        if new_title != "":
+            rec.title = new_title
+        if reproducer_ref != "":
+            rec.reproducer_ref = reproducer_ref
+        rec.revision = rec.revision + 1
+        self.issues[resolved] = rec
+        Ok(rec)
+
+    pub me close_verified(id_or_alias: text, fix_revision: text, verified_test_id: text) -> Result<TrackerIssueV1, text>:
+        val resolved = if self.alias_to_id.contains_key(id_or_alias): self.alias_to_id[id_or_alias] else: id_or_alias
+        if not self.issues.contains_key(resolved):
+            return Err("ISSUE_NOT_FOUND:" + id_or_alias)
+        var rec = self.issues[resolved]
+        if rec.reproducer_ref.trim() == "" or fix_revision.trim() == "" or verified_test_id.trim() == "":
+            return Err("CLOSURE_EVIDENCE_INCOMPLETE")
+        rec.fix_revision = fix_revision
+        rec.verified_test_id = verified_test_id
+        rec.status = "closed_verified"
+        rec.revision = rec.revision + 1
+        self.issues[resolved] = rec
+        Ok(rec)
+
+@allow(primitive_api)
+pub struct WikiPageRecordV1:
+    page_id: text
+    scope: text
+    path: text
+    revision: i64
+    markdown: text
+    acl_principals: [text]
+    backlinks: [text]
+
+pub class HostedWikiServiceV1:
+    pages: Dict<text, WikiPageRecordV1>
+    path_to_id: Dict<text, text>
+    next_id: i64
+
+    pub static fn new() -> HostedWikiServiceV1:
+        HostedWikiServiceV1(pages: {}, path_to_id: {}, next_id: 1)
+
+    pub me create_page(scope: text, path: text, markdown: text, acl_principals: [text]) -> Result<WikiPageRecordV1, text>:
+        if not ["common", "company", "org", "project", "user", "host"].contains(scope):
+            return Err("WIKI_INVALID_SCOPE:" + scope)
+        val path_key = "{scope}:{path}"
+        if path == "" or self.path_to_id.contains_key(path_key):
+            return Err("WIKI_PATH_CONFLICT:" + path_key)
+        val pid = "WIKI-{self.next_id}"
+        self.next_id = self.next_id + 1
+        val page = WikiPageRecordV1(
+            page_id: pid, scope: scope, path: path, revision: 1,
+            markdown: markdown, acl_principals: acl_principals, backlinks: []
+        )
+        self.pages[pid] = page
+        self.path_to_id[path_key] = pid
+        Ok(page)
+
+    pub fn read_page(page_id: text, principal: text) -> Result<WikiPageRecordV1, text>:
+        if not self.pages.contains_key(page_id):
+            return Err("WIKI_PAGE_NOT_FOUND")
+        val p = self.pages[page_id]
+        if not p.acl_principals.contains(principal):
+            return Err("WIKI_ACCESS_DENIED")
+        Ok(p)
+
+    pub me edit_page(page_id: text, expected_rev: i64, new_markdown: text) -> Result<WikiPageRecordV1, text>:
+        if not self.pages.contains_key(page_id):
+            return Err("WIKI_PAGE_NOT_FOUND")
+        var p = self.pages[page_id]
+        if p.revision != expected_rev:
+            return Err("WIKI_BASE_REVISION_CONFLICT:expected={expected_rev}:actual={p.revision}")
+        p.markdown = new_markdown
+        p.revision = p.revision + 1
+        self.pages[page_id] = p
+        Ok(p)
+
+    pub me move_page(page_id: text, new_path: text) -> Result<WikiPageRecordV1, text>:
+        if not self.pages.contains_key(page_id) or new_path == "":
+            return Err("WIKI_MOVE_INVALID")
+        var p = self.pages[page_id]
+        val new_key = "{p.scope}:{new_path}"
+        if self.path_to_id.contains_key(new_key) and self.path_to_id[new_key] != page_id:
+            return Err("WIKI_PATH_CONFLICT:" + new_key)
+        val old_key = "{p.scope}:{p.path}"
+        var next_map: Dict<text, text> = {}
+        for k in self.path_to_id.keys():
+            if k != old_key:
+                next_map[k] = self.path_to_id[k]
+        p.path = new_path
+        p.revision = p.revision + 1
+        next_map[new_key] = page_id
+        self.path_to_id = next_map
+        self.pages[page_id] = p
+        Ok(p)
+
+    fn _authorize_page(page_id: text, principal: text) -> Result<bool, text>:
+        if not self.pages.contains_key(page_id):
+            return Err("WIKI_PAGE_NOT_FOUND")
+        if not self.pages[page_id].acl_principals.contains(principal):
+            return Err("WIKI_ACCESS_DENIED")
+        Ok(true)
+
+    pub me edit_page_authorized(page_id: text, expected_rev: i64, new_markdown: text, principal: text) -> Result<WikiPageRecordV1, text>:
+        self._authorize_page(page_id, principal)?
+        self.edit_page(page_id, expected_rev, new_markdown)
+
+    pub me move_page_authorized(page_id: text, new_path: text, principal: text) -> Result<WikiPageRecordV1, text>:
+        self._authorize_page(page_id, principal)?
+        self.move_page(page_id, new_path)
+
+@allow(primitive_api)
+pub struct TraceEvidenceCaseV1:
+    req_id: text
+    case_id: text
+    layer: text
+    snapshot_rev: text
+    state: text
+    run_id: text
+    assertion_id: text
+
+@allow(primitive_api)
+pub struct TraceRollupSummaryV1:
+    req_id: text
+    aggregate_state: text
+    total_cases: i64
+    verified_cases: i64
+    planned_unattempted_cases: i64
+    failed_cases: i64
+
+pub fn evaluate_caret_trace_rollup_v1(req_id: text, cases: [TraceEvidenceCaseV1]) -> TraceRollupSummaryV1:
+    var total: i64 = 0
+    var verified: i64 = 0
+    var planned_unattempted: i64 = 0
+    var failed: i64 = 0
+    var has_stale = false
+    var has_pending = false
+    var has_skipped = false
+    var has_linked_only = false
+
+    for c in cases:
+        if c.req_id != req_id:
+            continue
+        total = total + 1
+        if c.state == "verified":
+            verified = verified + 1
+        elif c.state == "planned" or c.state == "never_run":
+            planned_unattempted = planned_unattempted + 1
+        elif c.state == "failed":
+            failed = failed + 1
+        elif c.state == "stale":
+            has_stale = true
+        elif c.state == "pending":
+            has_pending = true
+        elif c.state == "skipped":
+            has_skipped = true
+        elif c.state == "linked_only":
+            has_linked_only = true
+
+    var agg = "linked_only"
+    if total == 0:
+        agg = "linked_only"
+    elif failed > 0:
+        agg = "failed"
+    elif planned_unattempted > 0:
+        # Unattempted planned case cannot be hidden by a passing sibling.
+        agg = "incomplete_planned"
+    elif has_stale:
+        agg = "stale"
+    elif has_pending:
+        agg = "pending"
+    elif has_skipped:
+        agg = "skipped"
+    elif verified == total:
+        agg = "verified"
+    elif has_linked_only:
+        agg = "linked_only"
+
+    TraceRollupSummaryV1(
+        req_id: req_id,
+        aggregate_state: agg,
+        total_cases: total,
+        verified_cases: verified,
+        planned_unattempted_cases: planned_unattempted,
+        failed_cases: failed
+    )

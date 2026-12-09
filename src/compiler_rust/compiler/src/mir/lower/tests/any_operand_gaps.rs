@@ -277,3 +277,25 @@ fn impl_less_trait_receiver_binds_the_only_conforming_class() {
     );
     assert_eq!(one, vec!["Full.provider_identity".to_string()]);
 }
+
+/// `var i = 1; i += k` with an untyped parameter `k: Any`: compound assignment
+/// desugars to `i = i + k`, whose RHS `i + k` lowers to `rt_any_add` returning
+/// a tagged RuntimeValue. The synthesized Binary HIR node must stay `TypeId::ANY`
+/// so `Assign` emits `UnboxInt` before storing back into raw `i: i64`.
+#[test]
+fn compound_add_assign_untyped_rhs_unboxes_before_store() {
+    let source = "fn u_addassign(k: any) -> i64:\n    var i = 1\n    i += k\n    return i\n";
+    let insts = instructions_of(source, "u_addassign");
+    let has_any_add = insts.iter().any(|inst| match inst {
+        MirInst::Call { target, .. } => target.name() == "rt_any_add",
+        _ => false,
+    });
+    let has_unbox_int = insts
+        .iter()
+        .any(|inst| matches!(inst, MirInst::UnboxInt { .. }));
+    assert!(has_any_add, "expected rt_any_add in compound assign MIR: {insts:?}");
+    assert!(
+        has_unbox_int,
+        "expected UnboxInt after rt_any_add before storing into typed i64 local: {insts:?}"
+    );
+}

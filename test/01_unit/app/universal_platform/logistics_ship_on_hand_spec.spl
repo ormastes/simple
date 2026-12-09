@@ -1,0 +1,58 @@
+"""
+## Purpose and audience
+In-development oracle for WP-26 logistics: shipping reserved goods must consume
+the reservation and lower on-hand. Audience: whoever adds an issue/consume
+movement to the inventory owner (or wires fulfillment to it), who can promote
+this spec once it passes.
+## Operator workflow
+bin/simple test test/01_unit/app/universal_platform/logistics_ship_on_hand_spec.spl
+## Compatibility and limitations
+Expected to FAIL today: `enterprise_inventory` has only receive / reserve /
+adjust movements and `enterprise_fulfillment` never touches the inventory
+ledger, so a delivered shipment leaves on-hand and reserved unchanged. Gap
+record: doc/08_tracking/bug/wp26_app_family_gaps_2026-12-09.md.
+## Verification guidance and troubleshooting
+Oracle: receive 10, reserve 4, ship 4 -> on_hand 6, reserved 0, available 6.
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: domain-pack-logistics
+# @tag:in-development
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_delete, dir_create_all}
+use std.nogc_sync_mut.enterprise_store.store.{store_open}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope
+}
+use app.domain_packs.logistics_inventory.logistics.{
+    logistics_setup, receive_stock, reserve_stock, ship_order, count_on_hand
+}
+
+fn envelope(key: text) -> CommandEnvelope:
+    CommandEnvelope(request_id: "req-" + key, idempotency_key: key, action: "logistics", payload: "")
+
+describe "Logistics ship consumes stock (WP-26, in development)":
+
+    it "lowers on-hand and releases the reservation when the order ships":
+        # @req REQ-WP26-014
+        dir_create_all("build/test-artifacts")
+        val p = "build/test-artifacts/wp26_logistics_ship_on_hand.db"
+        if file_exists(p):
+            file_delete(p)
+        val store = store_open(p)
+        logistics_setup(store)
+        val t = TenantContext(tenant_id: "wh-1", name: "Warehouse")
+        val who = ActorContext(actor_id: "clerk-1", role: "admin")
+        val s = SessionContext(token: "tok-clerk-1", actor_id: "clerk-1", tenant_id: "wh-1", active: true)
+        step("Receive 10, reserve 4 and ship 4 units of SKU-1")
+        expect(receive_stock(store, s, t, who, envelope("rcv"), "SKU-1", "DOCK-A", 10).reason).to_equal("accepted")
+        expect(reserve_stock(store, s, t, who, envelope("res"), "SKU-1", "DOCK-A", 4).reason).to_equal("accepted")
+        expect(ship_order(store, s, t, who, envelope("ship"), "SHP-1", "ORD-1", "SKU-1", 4).reason).to_equal("accepted")
+        step("Count stock after shipping")
+        # oracle: on_hand = 10 - 4 shipped = 6; the reservation is consumed -> reserved 0;
+        # available = 6 - 0 = 6
+        val c = count_on_hand(store, s, t, who, "SKU-1", "DOCK-A")
+        # @capture(statistics): stock position after the shipment
+        expect(c.on_hand).to_equal(6)
+        expect(c.reserved).to_equal(0)
+        expect(c.available).to_equal(6)

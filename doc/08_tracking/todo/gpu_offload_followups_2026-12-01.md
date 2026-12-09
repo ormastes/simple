@@ -325,11 +325,17 @@ vkCreateDevice returns VK_ERROR_INITIALIZATION_FAILED after its 5 attempts while
 
 Record: `doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-12-03.md`.
 
+2026-12-09 GB10 Linux Wave 1 receipt: `test/01_unit/lib/gpu/engine2d/vulkan_create_device_retry_spec.spl` ran 7/8 PASS (`--mode=interpreter`); the 48-attempt / 10s wall-ceiling unit bounds passed, while `explicit-name viability probe retries 12 injected -3s past the old 8-attempt cap and comes up` observed `retries=12 ok=false reason=init_failed: fell back to cpu` because `cuda_vulkan` external memory/semaphore FD interop is unavailable in interpreter on this seed.
+
 ## 802
 
 vulkan_readback_large_frame_perf_spec time gates fail 23 of 50 runs at 0 px on the shared host; vulkan readback at 1920x1080 is slower than software in 8 of 50 runs. Owner lane: unassigned
 
 Record: `doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-12-03.md`.
+
+2026-12-09 GB10 Linux Wave 1 receipt (`SIMPLE_JIT_SPEC_ENTRY=1` on NVIDIA GB10, `vulkan_single_pass_readback_checksum_spec.spl` 2/2 PASS + 5 consecutive runs of `test/05_perf/graphics_2d/vulkan_readback_large_frame_perf_spec.spl`):
+- Correctness: `0 mismatches` and `0 not_device` across all 5 runs (both 1920x1080 and 3840x2160).
+- Time gates: 4/5 full PASS (Run 1: 1080p 7119us/444 permille, 4K 18215us/565 permille; Run 2: 1080p 6964us/819 permille, 4K 20819us/642 permille; Run 3: 4K 648 permille PASS; Run 4: 1080p 10788us/1228 permille FAIL under concurrent host load, 4K 20405us/651 permille; Run 5: 1080p 6087us/794 permille, 4K 17670us/593 permille). Remains open pending uncontended host 50/50 pass.
 
 ## 803
 

@@ -957,6 +957,15 @@ impl CoreLexer:
 
     # ----- String Scanning -----
 
+    # Consume remaining characters of a malformed char literal up to the closing
+    # quote on this line (never crossing newline) so token recovery stays clean.
+    me skip_char_literal_rest_on_line() -> bool:
+        while not self.at_end() and self.peek() != "\n":
+            val c: text = self.advance()
+            if c == "'":
+                return true
+        false
+
     # ----- ADR-005 char literal (gate: SIMPLE_CHAR_LITERAL_LEXER, default OFF) -----
     # Called with the opening `'` still unconsumed. Emits kind 9 (CharLit) whose
     # text is the decoded scalar, or kind 191 with a message naming r"...".
@@ -977,7 +986,7 @@ impl CoreLexer:
             self.make_token(191, "empty char literal ''" + hint, start_line, start_col)
             return
         if first == "\\":
-            if self.at_end():
+            if self.at_end() or self.peek() == "\n":
                 self.make_token(191, "unterminated char literal" + hint, start_line, start_col)
                 return
             val esc: text = self.advance()
@@ -998,6 +1007,7 @@ impl CoreLexer:
                     hv = hv * 16 + lex_escape_hex_value(self.advance())
                     hn = hn + 1
                 if hn == 0:
+                    self.skip_char_literal_rest_on_line()
                     self.make_token(191, "invalid escape \\x in char literal" + hint, start_line, start_col)
                     return
                 value = char_from_code(hv)
@@ -1018,11 +1028,13 @@ impl CoreLexer:
                     nd = nd + 1
                 val is_surrogate: bool = cp >= 0xD800 and cp <= 0xDFFF
                 if self.peek() != "}" or nd == 0 or cp > 0x10FFFF or is_surrogate:
+                    self.skip_char_literal_rest_on_line()
                     self.make_token(191, "invalid unicode escape in char literal" + hint, start_line, start_col)
                     return
                 self.advance()
                 value = char_from_code(cp)
             else:
+                self.skip_char_literal_rest_on_line()
                 self.make_token(191, "invalid escape \\" + esc + " in char literal" + hint, start_line, start_col)
                 return
         else:
@@ -1034,12 +1046,7 @@ impl CoreLexer:
             core_token_text_save(value)
             return
         # More than one scalar: consume to the closing quote on this line.
-        var closed: bool = false
-        while not self.at_end() and self.peek() != "\n":
-            val c: text = self.advance()
-            if c == "'":
-                closed = true
-                break
+        val closed: bool = self.skip_char_literal_rest_on_line()
         if closed:
             self.make_token(191, "char literal holds more than one Unicode scalar" + hint, start_line, start_col)
         else:

@@ -12,3 +12,13 @@ full without device timestamps, since it could never supply qualifying evidence.
 Closing evidence: a provider reporting `fence_token_available=true`, `distinct_phases=true`
 and `device_timestamps_available=true` backed by real externs, a conformance report graded
 `full`, and an epoch whose `device_execution_proven` flips true on qualifying evidence.
+
+## 2026-12-09 — Vulkan Promoted to `full` on Linux `aarch64` NVIDIA GB10
+
+1. `src/lib/gc_async_mut/gpu/engine2d/gpu_provider_probes.spl` now queries `vulkan_sffi_async_session_supported() > 0 and vulkan_sffi_fence_submission_supported()`, `vulkan_sffi_fence_submission_supported()`, and `vulkan_sffi_timestamp_queries_supported()` (`spl_vk_*` backed by `VkQueryPool`).
+2. `SIMPLE_LIB=src bin/local/simple test test/01_unit/lib/gc_async_mut/gpu/engine2d/gpu_provider_probes_spec.spl --mode=interpreter` (6/6 PASS) and `SIMPLE_JIT_SPEC_ENTRY=1 ...` (6/6 PASS) verify Vulkan reaches `grade=full` (`missing_for_full=""`), while Metal and DirectX stay non-full with named gaps.
+3. Live compiled JIT execution (`SIMPLE_GPU_TEST=1 SIMPLE_BINARY_IDENTITY="simple-gb10-jit" SIMPLE_JIT_SPEC_ENTRY=1 SIMPLE_LIB=src bin/local/simple test test/03_system/app/ui.browser/feature/gpu_resident_vulkan_slice_spec.spl`, 2/2 PASS) flipped `qualifies=true` and `proven=true` on `NVIDIA GB10`:
+
+```
+ts_avail=true;ts_begin=1467338880860288;ts_end=1467339018776544;device=NVIDIA GB10;qualifies=true;profile=gpu_scene_static_pool;phase=gpu_finished;terminal=false;reason=0;missing=0;semantic=none;data=none;autonomy=none;assurance=none;proven=true
+```
