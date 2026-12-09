@@ -31,6 +31,14 @@ operation and must not be used for that role. Preserve its existing
 signature-only behavior, rather than silently changing its public contract.
 No new cryptography, new trust source, alternative verifier, or RSA stub.
 
+A focused native diagnostic identified an inherited raw-helper issue: untyped
+compact.split(".") segment access by .get(0..1) changed the signed
+input bytes. The same actual RFC public key verified the typed indexed
+segments, and the signature segment bytes agreed. Use the existing typed
+split_token owner and index the three validated segments in the raw
+helper. The intended exact compact framing, error strings and verification
+policy remain unchanged; this is not a new strict-header requirement.
+
 ## Native acceptance
 
 `test/fixtures/security/jwt_eddsa_owner/main.spl` directly imports the
@@ -50,5 +58,6 @@ The existing generic verification/SSOD and JWT tests remain required for
 the compatibility API, including other algorithm families. Public function
 calls remain source compatible; verify additive pack/API changes through
 the Carbon version and build plan, check compiler/lib/MCP/LSP diagnostics,
-and record native producer scope precisely. No runtime pass or hosted
-ingress qualification is claimed before actual execution.
+and record native producer scope precisely. The raw compatibility helper must also reject wrong key length, wrong
+segment count, wrong signature length and tampered payload under its
+existing error contract. No hosted ingress qualification is claimed.
