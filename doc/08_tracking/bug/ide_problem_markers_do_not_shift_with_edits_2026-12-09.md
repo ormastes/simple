@@ -1,10 +1,10 @@
 # IDE build problems do not shift with edits (2026-12-09)
 
 - **Area:** editor / IDE Problems (WP-09 edit -> diagnose -> jump loop)
-- **Status:** partly fixed (layer 1); layer 2 open, spec in development
-- **Spec (red, `# @tag:in-development`):**
+- **Status:** layer 1 and layer 2 FIXED 2026-12-09; build-output producer gap open (below)
+- **Spec (green; was red, tag removed):**
   `test/01_unit/lib/editor/services/build_problems_marker_shift_spec.spl`
-  -- fails `expected 2 to equal 4` / `expected 10 to equal 12`: the jump lands
+  -- failed `expected 2 to equal 4` / `expected 10 to equal 12` before the fix: the jump landed
   on the build's unshifted line (col clamped to that line's length).
 - **Green specs:** `test/01_unit/lib/editor/services/build_problems_navigation_spec.spl`
   - "keeps build problems when the user types in insert mode, and reports the
@@ -21,22 +21,37 @@
    said `no problems` after one keystroke. It now calls
    `DiagnosticStore.clear_live_diagnostics` (`src/lib/editor/services/diagnostics.spl`),
    which keeps build problems until the next build, as common IDEs do.
-2. **OPEN: no marker shifting.** `DiagnosticStore` keeps the build's 0-based
-   line/col, so after lines are inserted above a problem the jump lands on the
-   old line number.
+2. **FIXED 2026-12-09: no marker shifting.** `DiagnosticStore` kept the
+   build's 0-based line/col, so after lines were inserted above a problem the
+   jump landed on the old line number. Now the one edit hook
+   (`_notify_active_lsp_changed` in `editor_controller.spl`, and its
+   `ctrl_notify_active_lsp_changed` twins in `editor_ctrl_core*.spl`) calls
+   `DiagnosticStore.note_edit(path, new_text)` instead of
+   `clear_live_diagnostics`. `ctrl_load_build_output` seeds the compiled
+   text per file (`track_build_text`); `note_edit` diffs the last known text
+   against the new one (unchanged prefix/suffix lines matched directly, the
+   lines between aligned by a line-level LCS, then code points inside each
+   changed hunk) and maps each build marker: surviving lines keep their text
+   and column, same-line inserts before the column
+   move the column (code points), a split line carries the marker to the new
+   line. **Decision:** a problem whose whole line is deleted is DROPPED (its
+   text is gone; a jump would land on unrelated code); one whose characters
+   were replaced but whose line survives moves to the edit start. Generalization
+   spec: `test/01_unit/lib/editor/services/build_problems_note_edit_spec.spl`
+   (12 cases; disabling the diff turns 6 red; the 3 multi-hunk /
+   duplicate-line cases added after review were red on the single-region diff).
 
-## Current mitigation
+## Remaining mitigation
 
-`ctrl_next_problem` (`src/app/editor/editor_ctrl_diagnostics.spl`) appends
-`(stale: buffer edited since build)` when the target buffer is dirty, so the
-user is told the marker may be off until the next build.
-
-## Unblock condition
-
-One edit-notification point (buffer edit -> `(path, row, line_delta)`) that
-`DiagnosticStore` uses to shift markers at or below the edited row (and drop
-markers whose line was deleted), wired for every buffer edit path. The
-in-development spec then passes and its tag comes off.
+`ctrl_next_problem` (`src/app/editor/editor_ctrl_diagnostics.spl`) still
+appends `(stale: buffer edited since build)` when the target buffer is dirty:
+the marker follows the text, but the problem itself may no longer hold.
+An edit path that does not call the hook leaves markers in place until the
+next hooked edit; that call diffs from the last known text, so it maps the
+skipped edits too. Each hunk is mapped on its own (review P1: a
+single-region diff moved a marker on untouched line 50 to line 1 when lines 1
+and 100 changed in one notification). Above 250k LCS cells the middle is
+aligned greedily in order (first identical line after the previous match).
 
 ## Related gap: build output has no producer in the editor (2026-12-09)
 
