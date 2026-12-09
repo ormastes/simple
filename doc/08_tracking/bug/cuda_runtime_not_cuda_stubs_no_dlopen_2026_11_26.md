@@ -1,6 +1,6 @@
 # Tracker index — `cuda_runtime_not_cuda_stubs_no_dlopen_2026_11_26`
 
-- Status: wait-verify
+- Status: FIXED (2026-12-09 GB10) — Verified `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-runtime --no-default-features --lib cuda` (**18/18 PASS**) and live GB10 CUDA specs (`gpu_constraint_solver_cuda_live_spec.spl` 1/1 PASS in interpreter & JIT, `cuda_io_sffi_extern_abi_spec.spl` 6/6 PASS); also added `-716 => CUDA_ERROR_MISALIGNED_ADDRESS` to `rt_cuda_get_error_string` in `cuda_runtime.rs`.
 - Priority: P2
 - Canonical record: [doc/08_tracking/bug/db/cuda_runtime_not_cuda_stubs_no_dlopen_2026_11_26.sdn](db/cuda_runtime_not_cuda_stubs_no_dlopen_2026_11_26.sdn) (row `7` at release `19ec48dba9b802e8ced802065f6e28b292b7cc94`, exact ID `cuda_runtime_not_cuda_stubs_no_dlopen_2026_11_26`).
 - Source: [src/compiler_rust/runtime/src/cuda_runtime.rs](../../../src/compiler_rust/runtime/src/cuda_runtime.rs); historical source line `1603`.

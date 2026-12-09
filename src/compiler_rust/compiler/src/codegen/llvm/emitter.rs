@@ -1359,6 +1359,27 @@ impl CodegenEmitter for LlvmEmitter<'_> {
             "to_u8" | "to_i8" | "to_u16" | "to_i16" | "to_u32" | "to_i32" | "to_u64" | "to_i64" | "to_int"
         ) {
             let recv = self.get(receiver)?;
+            // Float receiver: convert the VALUE (saturating, NaN -> 0), as in
+            // the twin arm in functions.rs. This arm used `fptoui` for signed
+            // targets too. doc/08_tracking/bug/llvm_f64_to_int_returns_ieee_bits_2026-12-09.md
+            let float_from = super::functions::float_receiver_owner(func_name).or(match recv {
+                BasicValueEnum::FloatValue(v) => Some(if v.get_type() == self.backend.context_ref().f32_type() {
+                    TypeId::F32
+                } else {
+                    TypeId::F64
+                }),
+                _ => None,
+            });
+            if let (Some(float_from), Some(to_type)) = (float_from, super::functions::int_cast_method_target(method)) {
+                let converted = self
+                    .backend
+                    .compile_float_to_int(recv, float_from, to_type, self.builder, self.module)
+                    .map_err(|e| e.to_string())?;
+                if let Some(d) = dest {
+                    self.set(*d, converted);
+                }
+                return Ok(());
+            }
             let int_type = match method {
                 "to_u8" | "to_i8" => self.backend.context_ref().i8_type(),
                 "to_u16" | "to_i16" => self.backend.context_ref().i16_type(),

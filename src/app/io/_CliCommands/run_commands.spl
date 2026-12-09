@@ -4,7 +4,7 @@
 # Extracted from cli_ops.spl for modularity
 # Functions here reference helpers in cli_ops.spl (same directory, no imports needed)
 
-use compiler.driver.driver_api_interpret.{interpret_file, interpret_file_as_command}
+use compiler.driver.driver_api_interpret.{interpret_file, interpret_file_as_command, interpret_script_file}
 use app.io._CliCommands.run_link_options.{cli_register_linked_libraries}
 use compiler.common.driver_core_types.{CompileResult}
 use compiler.loader.runtime.{moduleloader_execute_smf}
@@ -106,11 +106,11 @@ pub fn cli_run_code(code: text, gc_log: bool, gc_off: bool) -> i64:
             1
 
 # @allow(primitive_api) reason: CLI command switches and process exit status retain the command dispatcher contract.
-pub fn cli_run_file(path: text, args: [text], gc_log: bool, gc_off: bool, forward_program_args: bool = false) -> i64:
-    cli_run_file_with_links(path, args, gc_log, gc_off, [], forward_program_args)
+pub fn cli_run_file(path: text, args: [text], gc_log: bool, gc_off: bool, forward_program_args: bool = false, script_argv: bool = false) -> i64:
+    cli_run_file_with_links(path, args, gc_log, gc_off, [], forward_program_args, script_argv)
 
 # @allow(primitive_api) reason: CLI command switches, linked library paths, and process exit status retain the command dispatcher contract.
-pub fn cli_run_file_with_links(path: text, args: [text], gc_log: bool, gc_off: bool, link_libs: [text], forward_program_args: bool = false) -> i64:
+pub fn cli_run_file_with_links(path: text, args: [text], gc_log: bool, gc_off: bool, link_libs: [text], forward_program_args: bool = false, script_argv: bool = false) -> i64:
     # An SMF main invocation or a delegated process does not attest to the
     # execution of every demanded user function in the requested scope.
     if cli_execution_intent_rejected_v1(): return 1
@@ -149,6 +149,17 @@ pub fn cli_run_file_with_links(path: text, args: [text], gc_log: bool, gc_off: b
         match interpret_file_as_command(path, args, gc_off):
             case Ok(status): return cli_report_interpret_result(path, CompileResult.Success(None), status)
             case Err(error): return cli_report_interpret_result(path, error)
+    if script_argv:
+        # get_args() is the script path, then `args` as the caller shaped them
+        # (stage2_interpreted_script_get_args_empty_2026-12-09). The direct lane
+        # shapes them like the seed (app.cli._CliMain.script_argv); `simple run`
+        # passes its own parser's program args.
+        # Non-capturing, so main's return value stays out of the exit status
+        # exactly as on the interpret_file lane; gc_off stays ignored there too.
+        # interpret_script_file keeps the SMF cache for an argument-less run.
+        var argv: [text] = [path]
+        for arg in args: argv.push(arg)
+        return cli_report_interpret_result(path, interpret_script_file(path, argv))
     cli_report_interpret_result(path, interpret_file(path))
 
 fn cli_report_interpret_result(path: text, result: CompileResult, command_status: i64 = 0) -> i64:

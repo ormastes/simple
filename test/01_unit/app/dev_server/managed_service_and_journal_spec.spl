@@ -27,8 +27,10 @@ use app.dev_server.managed_service_server_v1.{
 }
 use app.dev_server.project_services_v1.{
     make_committed_journal_frame_v1, make_torn_journal_frame_v1, replay_textual_journal_v1,
-    IndexDocumentV1, AuthorizedIndexViewV1
+    TextualJournalStoreV1, IndexDocumentV1, AuthorizedIndexViewV1
 }
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_read_regular_no_follow_bounded, file_delete}
+use std.io_runtime.{getpid}
 
 # @step: Install four package shapes, upgrade/drain/rollback, and uninstall preserving data root
 fn verify_package_shapes_lifecycle_and_drain() -> text:
@@ -171,6 +173,16 @@ fn verify_journal_replay_and_acl_keyset_index() -> text:
     val empty_mut = make_committed_journal_frame_v1(4, "ISSUE-1", 2, "", "empty")
     val rep_empty = replay_textual_journal_v1([f1, empty_mut])
 
+    var store = TextualJournalStoreV1.new()
+    store.append_frame(f1)
+    store.append_frame(make_committed_journal_frame_v1(2, "ISSUE-1", 1, "mut-2", "assign|pipe\nline"))
+    val journal_path = "/tmp/sds_journal_test_{getpid()}.log"
+    val saved_count = store.save_to_file(journal_path).unwrap()
+    val existing_log = file_read_regular_no_follow_bounded(journal_path, 1048576).unwrap()
+    val _appended = file_atomic_write(journal_path, existing_log + "3|ISSUE-1|2|3|mut-torn|incomplete-tail")
+    val disk_rep = TextualJournalStoreV1.load_and_replay_file_v1(journal_path).unwrap()
+    val deleted = file_delete(journal_path)
+
     var idx = AuthorizedIndexViewV1.new(5, 3)
     idx.index_doc(IndexDocumentV1(doc_id: "d3", project_id: "p1", scope: "project", title: "Public 2", owner_seq: 3, allowed_principals: ["alice"]))
     idx.index_doc(IndexDocumentV1(doc_id: "d2", project_id: "p2", scope: "project", title: "Secret P2", owner_seq: 2, allowed_principals: ["bob"]))
@@ -180,7 +192,7 @@ fn verify_journal_replay_and_acl_keyset_index() -> text:
     val alice_p2 = idx.query_keyset("alice", "project", alice_p1.next_cursor, 1)
     val stale_cur = idx.query_keyset("alice", "project", "gen4:1", 1)
     val bad_lim = idx.query_keyset("alice", "project", "", 0)
-    "committed={rep.committed_count};dedup={rep.deduplicated_count};torn={rep.truncated_tail_count};empty_torn={rep_empty.truncated_tail_count};rev={rep.latest_revision_by_record[\"ISSUE-1\"]};alice_total={alice_p1.total_authorized};p2_id={alice_p2.items[0].doc_id};stale={stale_cur.error_code};bad_lim={bad_lim.error_code}"
+    "committed={rep.committed_count};dedup={rep.deduplicated_count};torn={rep.truncated_tail_count};empty_torn={rep_empty.truncated_tail_count};rev={rep.latest_revision_by_record[\"ISSUE-1\"]};saved={saved_count};disk_c={disk_rep.committed_count};disk_torn={disk_rep.truncated_tail_count};disk_rev={disk_rep.latest_revision_by_record[\"ISSUE-1\"]};deleted={deleted};alice_total={alice_p1.total_authorized};p2_id={alice_p2.items[0].doc_id};stale={stale_cur.error_code};bad_lim={bad_lim.error_code}"
 
 describe "Managed Service Server & Textual Journal/Index":
 
@@ -221,6 +233,11 @@ describe "Managed Service Server & Textual Journal/Index":
         expect(out).to_contain("torn=1") # oracle: uncommitted corrupt tail truncated
         expect(out).to_contain("empty_torn=1") # oracle: empty mutation_id truncated fail-closed
         expect(out).to_contain("rev=2") # oracle: record revision reaches 2 deterministically
+        expect(out).to_contain("saved=2") # oracle: file-backed journal persists 2 frames atomically
+        expect(out).to_contain("disk_c=2") # oracle: disk replay commits 2 valid frames before torn tail
+        expect(out).to_contain("disk_torn=1") # oracle: disk replay counts truncated trailing line as torn tail
+        expect(out).to_contain("disk_rev=2") # oracle: disk replay restores record revision 2
+        expect(out).to_contain("deleted=true") # oracle: temp journal log cleaned up via file_delete
         expect(out).to_contain("alice_total=2") # oracle: unauthorized bob-only doc excluded from alice total
         expect(out).to_contain("p2_id=d3") # oracle: out-of-order docs sorted by owner_seq yield d3 on page 2
         expect(out).to_contain("stale=INDEX_CURSOR_REVISION_INCOMPATIBLE") # oracle: cursor from older generation rejected
