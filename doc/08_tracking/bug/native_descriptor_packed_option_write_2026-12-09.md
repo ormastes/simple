@@ -6,8 +6,20 @@ Retained native executable at `/home/yoon/dev/simple-completion-a6-room-restart-
 
 The descriptor SFFI owner must borrow the original verified backing and invoke its existing synchronous provider while that owner remains live. The repaired shared helper retains the packed input locally, does not return a byte array/borrowed address across the boundary, and retains the generic array's checked packed-copy fallback locally. One-write partial-count and write-all failure semantics remain distinct. Do not replace the WAL transaction or bypass its durability checks. The general compiler representation loss across returned Option arrays remains a separate underlying issue; no raw pointer escapes the owner.
 
-The new native fixture first checks actual generic binary descriptor writes and text appends, then the original separate-process room flow. Fresh execution and broad library gates are outstanding.
+The new native fixture first checks actual generic binary descriptor writes and text appends, then the original separate-process room flow. Fresh execution passed (fourth-cycle receipt below); broad library gates are independently tracked.
 
 ## Second-cycle diagnostic
 
 Source `c206e7bf4cbb6aa993ada1ad8fb6d5f219c683ee` built native 0, then first process exited 53 with `UNEXPECTED_BINARY_BACKING=3/2`: the actual typed literals were packed, so the generic-branch oracle correctly refused before performing descriptor writes or room operations. Retained logs: `/home/yoon/dev/simple-completion-a6-room-restart-native-descriptor-fix`. The next fixture uses the explicit generic slot allocation already used by the native u8_for_iteration test, requiring the exact -1 discriminator for both inputs before writing. It does not rely on the compiler Option defect to construct its regression inputs; the separately retained GDB evidence documents that defect. No provider or room PASS is inferred from this failed control.
+
+## Third-cycle diagnostic
+
+Source `cea979340fbeb3167e9b57e004f2d4e0aa1ac95a` built 0; the fixture confirmed both explicit generic inputs had discriminator -1, then exited 45 at the first descriptor write-all. GDB observed the copy target with flags 0 during the three native byte pushes and final basis check; the actual native write provider was not called. The generic-copy fallback therefore also needs to keep the packed allocation in the descriptor owner rather than consuming a returned Result/Option array. Retained logs: `/home/yoon/dev/simple-completion-a6-room-restart-native-generic-fix`.
+
+## Fourth-cycle native receipt
+
+Source `6730ccc1ec9d7c0c7b4e1369768835759e09e645`, admitted Stage 2 compiler SHA256 `11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`, executable SHA256 `db96f8a05bbcf5768e638a9c5c271f0dc04003087d207441a46de7ce66f712d8`. Direct owner-local allocation checks the initial packed basis before checked pushes; final count and pointer must match before the synchronous write. Native build 0, start 0, wrong-token 95, unrelated-root 95, reply 0, recover 0, harness 0. Generic binary and packed text append controls executed, followed by actual durable room state across three processes. Logs: `/home/yoon/dev/simple-completion-a6-room-restart-native-local-allocation`. Astra reviewed source with zero P0/P1/P2. General compiler array-return representation repair remains outstanding.
+
+## Broad check comparison
+
+The admitted compiler ran check on src/compiler, src/lib, src/app/mcp and src/app/simple_lsp_mcp for exact source 6730ccc1ec9 and unmodified baseline 7e1a81339965227a1478d8cdac2887eebe45e769. Both had exit 1 on all four checks. Comparing the multisets of hir-fatal, first-compile-error, ERROR, module-surface extraction and final error-count lines after normalization of only worktree snapshot root/ID produced 27/27, 160/160, 1230/1230 and 423/423 lines, respectively; zero added or removed diagnostics. This is inherited failure evidence, not broad PASS. The required MCP stdio interpreter integration command exited 2 because the optional test command is absent from the admitted slim core. Raw logs are retained in simple-completion-a6-descriptor-core-baseline and simple-completion-a6-descriptor-core-gates under /home/yoon/dev. Installed SDK and broader qualification remain blocked.
