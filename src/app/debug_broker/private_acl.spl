@@ -1,0 +1,89 @@
+# Windows private-directory enforcement and verification for the debug broker spool (N3-P2-6).
+# `private_dir_status_windows` resets the DACL to the current user alone (icacls) and then
+# READS it back and checks the principals. A host where icacls cannot be run or read reports
+# Unverified, never Private; broker_private_dir treats anything but Private as not private.
+use std.io_runtime.{is_dir, process_run, env_get}
+
+pub enum PrivateDirV1:
+    Private
+    Unverified(reason: text)
+    Failed(reason: text)
+
+pub fn private_dir_status_word(s: PrivateDirV1) -> text:
+    match s:
+        case PrivateDirV1.Private: "private"
+        case PrivateDirV1.Unverified(_): "unverified"
+        case PrivateDirV1.Failed(_): "failed"
+
+fn principal_allowed(principal: text, user: text) -> bool:
+    val p = principal.trim().lower()
+    val u = user.lower()
+    if p == u or p.ends_with("\\" + u):
+        return true
+    p == "nt authority\system" or p == "builtin\administrators" or p == "creator owner"
+
+# `icacls <dir>` lists one ACE per line, the first after the path. True only when every ACE
+# is the current user, SYSTEM, Administrators or CREATOR OWNER and the user is granted.
+pub fn acl_listing_is_user_only(listing: text, user: text, path: text) -> bool:
+    if user == "":
+        return false
+    var saw_user = false
+    for raw in listing.split("\n"):
+        var line = raw.trim_end()
+        if path != "" and line.starts_with(path + " "):
+            line = line.substring(path.byte_len() + 1)
+        val i = line.index_of(":(") ?? -1
+        if i < 0:
+            continue
+        val principal = line.substring(0, i)
+        if not principal_allowed(principal, user):
+            return false
+        val p = principal.trim().lower()
+        if p == user.lower() or p.ends_with("\\" + user.lower()):
+            saw_user = true
+    saw_user
+
+fn win_path(path: text) -> text:
+    path.replace("/", "\\")
+
+fn current_who() -> text:
+    val user = env_get("USERNAME")
+    if user == "":
+        return ""
+    val domain = env_get("USERDOMAIN")
+    if domain == "": user else: domain + "\\" + user
+
+# Read-only: does the directory's real DACL admit the current user alone?
+pub fn private_dir_verify_windows(path: text) -> PrivateDirV1:
+    if not is_dir(path):
+        return PrivateDirV1.Failed("not a directory: {path}")
+    val user = env_get("USERNAME")
+    if user == "":
+        return PrivateDirV1.Unverified("USERNAME unset; cannot name the current user")
+    val wp = win_path(path)
+    val (out, _err, code) = process_run("icacls", [wp])
+    if code != 0:
+        return PrivateDirV1.Unverified("icacls could not read the DACL of {path} (exit {code})")
+    if acl_listing_is_user_only(out, user, wp):
+        return PrivateDirV1.Private
+    PrivateDirV1.Failed("DACL of {path} admits principals other than the current user")
+
+# Verify first; if not already private, apply (reset, drop inherited ACEs, grant the current user alone, inherited by children), then verify.
+pub fn private_dir_status_windows(path: text) -> PrivateDirV1:
+    if not is_dir(path):
+        return PrivateDirV1.Failed("not a directory: {path}")
+    # Hot path: broker_call re-prepares every dir per call; an already-private dir costs one read.
+    match private_dir_verify_windows(path):
+        case PrivateDirV1.Private: return PrivateDirV1.Private
+        case _: ()
+    val who = current_who()
+    if who == "":
+        return PrivateDirV1.Unverified("USERNAME unset; cannot name the current user")
+    # /reset drops explicit ACEs a previous owner left (a /grant:r alone only replaces the user's own).
+    val (_r, _re, rcode) = process_run("icacls", [win_path(path), "/reset"])
+    if rcode != 0:
+        return PrivateDirV1.Unverified("icacls could not reset the DACL of {path} (exit {rcode})")
+    val (_o, _e, code) = process_run("icacls", [win_path(path), "/inheritance:r", "/grant:r", who + ":(OI)(CI)F"])
+    if code != 0:
+        return PrivateDirV1.Unverified("icacls could not set the DACL of {path} (exit {code})")
+    private_dir_verify_windows(path)

@@ -1,0 +1,52 @@
+# IPC lane capability for the debug broker (R27b). File IPC is always available; the unix-socket
+# lane is used only when this host's native local-unix owner is live AND the owner advertised it.
+# This is the probe and selection only; the socket transport itself is not implemented here.
+use std.io_runtime.{file_exists, read_file_text, file_write}
+use std.nogc_sync_mut.io.local_ipc_v1.{local_unix_peer_identity_class_v1, local_unix_connect_v1, LocalUnixPeerIdentityClassV1}
+
+pub enum IpcLaneV1:
+    File
+    Socket
+
+pub struct IpcLaneProbeV1:
+    lane: IpcLaneV1
+    reason: text
+
+pub fn ipc_lane_word(l: IpcLaneV1) -> text:
+    match l:
+        case IpcLaneV1.File: "file"
+        case IpcLaneV1.Socket: "socket"
+
+fn host_class_supported() -> bool:
+    match local_unix_peer_identity_class_v1():
+        case LocalUnixPeerIdentityClassV1.Unsupported: false
+        case _: true
+
+# Exercises the native owner: a connect to a path that cannot exist is refused with an ordinary
+# error where the owner is live, and with unsupported / receipt-unavailable where it is not.
+pub fn ipc_lane_probe() -> IpcLaneProbeV1:
+    if not host_class_supported():
+        return IpcLaneProbeV1(lane: IpcLaneV1.File, reason: "host has no local unix socket owner; using file IPC")
+    val turn = local_unix_connect_v1("/nonexistent-simple-debug-probe/probe.sock", 0, 0)
+    if turn.error == "local_unix_unsupported" or turn.error == "local_unix_native_receipt_unavailable":
+        return IpcLaneProbeV1(lane: IpcLaneV1.File, reason: "local unix owner not usable ({turn.error}); using file IPC")
+    IpcLaneProbeV1(lane: IpcLaneV1.Socket, reason: "local unix owner answered the probe ({turn.error})")
+
+# Socket only when both sides can; anything else is file IPC.
+pub fn ipc_lane_choose(local: IpcLaneProbeV1, owner_advertises_socket: bool) -> IpcLaneV1:
+    match local.lane:
+        case IpcLaneV1.Socket:
+            if owner_advertises_socket: IpcLaneV1.Socket else: IpcLaneV1.File
+        case IpcLaneV1.File: IpcLaneV1.File
+
+fn lane_file(daemon_dir: text) -> text:
+    "{daemon_dir}/lane"
+
+pub fn ipc_lane_advertise(daemon_dir: text, probe: IpcLaneProbeV1) -> bool:
+    file_write(lane_file(daemon_dir), ipc_lane_word(probe.lane))
+
+pub fn ipc_lane_owner_advertises_socket(daemon_dir: text) -> bool:
+    val p = lane_file(daemon_dir)
+    if not file_exists(p):
+        return false
+    read_file_text(p).trim() == "socket"
