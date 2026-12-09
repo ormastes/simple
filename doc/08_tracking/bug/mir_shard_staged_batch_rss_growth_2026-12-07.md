@@ -417,3 +417,40 @@ value.
   (`ownership_assignment_is_short`, `ownership_assignment_requires_move`);
   `retract_symbol_rows_v1` (71 MiB); the claim-loop reload text (40 MiB);
   `_ssa_collect_raw_operand_local` (32 MiB).
+
+## 2026-12-10: provider-session experiment (instrumentation, no behaviour change)
+
+Goal: decide between "rebuild on identical key" and "large but built once"
+before choosing a fix for the 15.4 GiB first-claimed-module peak.
+
+Static audit (inferred, not measured):
+- Every production site seals `mir_provider_session_content_key_v1` ONCE per
+  `MirLowering` (`driver_pipeline_lowering.spl` bootstrap/direct/fallback
+  lanes) and passes the same provider list to every `lower_module` call of
+  that lane, so `ensure_provider_session_v1` (`provider_metadata.spl`) should
+  build once and hit afterwards. Lifted children copy the parent's rows and
+  key verbatim (`switch_operators_calls.spl`), so they hit too. No
+  identical-key rebuild found statically.
+- `build_provider_layout_index_v1` stores provider-wide rows once per
+  session (not per consumer); per-consumer state is only the demand sets
+  (`provider_layout_consumer_names`, `_materialized`).
+- Promotion of the session index happens only when `needs_promotion` is set
+  by a rebuild (`transient_owner.spl`).
+- So the peak is more likely "one very large index on the first module"
+  (plus first-module materialization) than a repeated rebuild. Unconfirmed.
+
+Instrumentation added: per-lowering counters `provider_session_build_count /
+hit_count / last_reason / promotion_count`, reason codes from
+`mir_provider_session_reuse_reason_v1`; the direct MIR lane emits one
+`provider_session` row per module via `mem_snapshot_record_provider_session`
+(`driver_mem_snapshot.spl`, existing SIMPLE_MEM_SNAPSHOT_FILE owner; no-op when
+disabled). Column map is documented at that function.
+
+Spec: `test/01_unit/compiler/50.mir/mir_provider_session_rebuild_count_spec.spl`
+(identical key -> 1 build + hits; empty key -> rebuild each call). NOT RUN on
+the Windows host: the deployed `bin/simple` fails to parse the current tree
+(`required_field_init_v1.spl:135`, unrelated) before any spec executes.
+
+Still needed: a Linux full-CLI replay with SIMPLE_MEM_SNAPSHOT_FILE set; if
+the first `provider_session` row shows builds=1 and later rows only hits,
+the fix target is the size of the one index, not reuse.
