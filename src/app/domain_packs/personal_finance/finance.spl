@@ -16,16 +16,24 @@ Pure composition over the one journal owner (manifest: `pack.sdn`):
   whose effect on `asset:checking` equals the statement amount, and the ledger
   checking balance must equal the statement closing balance.
 
-No store, auth, ledger or report engine lives here. Known gap (the journal
-carries no posting date, so "as of month end" and uncleared ledger items are
-not derivable): doc/08_tracking/bug/wp26_app_family_gaps_2026-12-09.md.
+No store, auth, ledger or report engine lives here. Month end: the `_at`
+recorders post with a posting epoch (`gl_post_at`) and
+`reconcile_month_as_of` reads the checking balance as of the statement's
+closing epoch (`gl_account_balance_as_of_read`), so a later posting does not
+leak into a past month; an undated line is never guessed into the month — it
+is counted in `undated_lines` and blocks `reconciled`. Both reports need only
+the read-only `gl.journal.read` grant. See
+doc/08_tracking/bug/wp26_app_family_gaps_2026-12-09.md (gap 1).
 """
 
 use std.nogc_sync_mut.enterprise_store.store.{EnterpriseStore}
 use std.nogc_sync_mut.enterprise_sale.foundation.{
     TenantContext, ActorContext, SessionContext, CommandEnvelope, CommandResult, session_valid
 }
-use std.nogc_sync_mut.enterprise_gl.gl.{gl_setup, gl_post, gl_role_allows, gl_entry_lines_of, gl_account_balance, GlLine}
+use std.nogc_sync_mut.enterprise_gl.gl.{
+    gl_setup, gl_post, gl_post_at, gl_role_allows, gl_entry_lines_of, gl_account_balance,
+    gl_account_balance_as_of_read, GlLine
+}
 
 val PF_CHECKING = "asset:checking"
 val PF_EXPENSE_PREFIX = "expense:"
@@ -72,32 +80,47 @@ struct ReconciliationReport:
     ledger_balance_cents: i64
     statement_closing_cents: i64
     difference_cents: i64
+    undated_lines: i64
     reconciled: bool
     categories: [CategoryLine]
 
 fn finance_setup(store: EnterpriseStore) -> bool:
     gl_setup(store)
 
+fn _expense_lines(category: text, amount_cents: i64) -> [GlLine]:
+    [GlLine(account: PF_EXPENSE_PREFIX + category, debit_cents: amount_cents, credit_cents: 0),
+     GlLine(account: PF_CHECKING, debit_cents: 0, credit_cents: amount_cents)]
+
+fn _income_lines(category: text, amount_cents: i64) -> [GlLine]:
+    [GlLine(account: PF_CHECKING, debit_cents: amount_cents, credit_cents: 0),
+     GlLine(account: "income:" + category, debit_cents: 0, credit_cents: amount_cents)]
+
+fn _opening_lines(amount_cents: i64) -> [GlLine]:
+    [GlLine(account: PF_CHECKING, debit_cents: amount_cents, credit_cents: 0),
+     GlLine(account: "equity:opening", debit_cents: 0, credit_cents: amount_cents)]
+
 # Workflow record_transaction (expense side): debit the category, credit checking.
 fn record_expense(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, txn_id: text, category: text, amount_cents: i64) -> CommandResult:
-    val lines = [
-        GlLine(account: PF_EXPENSE_PREFIX + category, debit_cents: amount_cents, credit_cents: 0),
-        GlLine(account: PF_CHECKING, debit_cents: 0, credit_cents: amount_cents)]
-    gl_post(store, session, tenant, who, envelope, txn_id, lines)
+    gl_post(store, session, tenant, who, envelope, txn_id, _expense_lines(category, amount_cents))
 
 # Workflow record_transaction (income side): debit checking, credit the category.
 fn record_income(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, txn_id: text, category: text, amount_cents: i64) -> CommandResult:
-    val lines = [
-        GlLine(account: PF_CHECKING, debit_cents: amount_cents, credit_cents: 0),
-        GlLine(account: "income:" + category, debit_cents: 0, credit_cents: amount_cents)]
-    gl_post(store, session, tenant, who, envelope, txn_id, lines)
+    gl_post(store, session, tenant, who, envelope, txn_id, _income_lines(category, amount_cents))
 
 # Opening balance: debit checking, credit owner's equity.
 fn record_opening_balance(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, txn_id: text, amount_cents: i64) -> CommandResult:
-    val lines = [
-        GlLine(account: PF_CHECKING, debit_cents: amount_cents, credit_cents: 0),
-        GlLine(account: "equity:opening", debit_cents: 0, credit_cents: amount_cents)]
-    gl_post(store, session, tenant, who, envelope, txn_id, lines)
+    gl_post(store, session, tenant, who, envelope, txn_id, _opening_lines(amount_cents))
+
+# Dated recorders: as above, posted with `posted_at_epoch` (UTC seconds, > 0)
+# through gl_post_at so a month-end report can exclude later postings.
+fn record_expense_at(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, txn_id: text, category: text, amount_cents: i64, posted_at_epoch: i64) -> CommandResult:
+    gl_post_at(store, session, tenant, who, envelope, txn_id, _expense_lines(category, amount_cents), posted_at_epoch)
+
+fn record_income_at(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, txn_id: text, category: text, amount_cents: i64, posted_at_epoch: i64) -> CommandResult:
+    gl_post_at(store, session, tenant, who, envelope, txn_id, _income_lines(category, amount_cents), posted_at_epoch)
+
+fn record_opening_balance_at(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, txn_id: text, amount_cents: i64, posted_at_epoch: i64) -> CommandResult:
+    gl_post_at(store, session, tenant, who, envelope, txn_id, _opening_lines(amount_cents), posted_at_epoch)
 
 fn _checking_effect(lines: [GlLine]) -> i64:
     var total: i64 = 0
@@ -121,18 +144,31 @@ fn _index_of(names: [text], name: text) -> i64:
 # zero budget (always over).
 #
 # Read gate (session -> rbac, as every suite read): the session must match
-# tenant and actor, and the actor must hold the journal role. The GL owner
-# has no separate read action, so the finance role's `gl.journal.post` grant
-# (admin, finance) is the gate; every read then uses the session's tenant.
+# tenant and actor, and the actor must hold the GL owner's read-only
+# `gl.journal.read` action (posting is not required); every read then uses
+# the session's tenant.
 fn _denied_report(reason: text, month: text) -> ReconciliationReport:
     ReconciliationReport(ok: false, reason: reason, month: month, matched: 0, missing_in_ledger: [], amount_mismatch: [],
         duplicate_lines: [], statement_consistent: false, ledger_balance_cents: 0, statement_closing_cents: 0,
-        difference_cents: 0, reconciled: false, categories: [])
+        difference_cents: 0, undated_lines: 0, reconciled: false, categories: [])
 
+# reconcile_month: the ledger checking balance is as of now (every line,
+# dated or not).
 fn reconcile_month(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, statement: Statement, budgets: [Budget]) -> ReconciliationReport:
+    _reconcile(store, session, tenant, who, statement, budgets, 0)
+
+# reconcile_month_as_of: the ledger checking balance is as of `as_of_epoch`
+# (the statement's closing instant, UTC seconds > 0): lines dated later are
+# excluded, undated lines are counted in `undated_lines` and block `reconciled`.
+fn reconcile_month_as_of(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, statement: Statement, budgets: [Budget], as_of_epoch: i64) -> ReconciliationReport:
+    if as_of_epoch <= 0:
+        return _denied_report("invalid-record", statement.month)
+    _reconcile(store, session, tenant, who, statement, budgets, as_of_epoch)
+
+fn _reconcile(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, statement: Statement, budgets: [Budget], as_of_epoch: i64) -> ReconciliationReport:
     if not session_valid(session, tenant, who):
         return _denied_report("invalid-session", statement.month)
-    if not gl_role_allows(who.role, "gl.journal.post"):
+    if not gl_role_allows(who.role, "gl.journal.read"):
         return _denied_report("forbidden", statement.month)
     val tenant_id = session.tenant_id
     var matched: i64 = 0
@@ -179,7 +215,16 @@ fn reconcile_month(store: EnterpriseStore, session: SessionContext, tenant: Tena
         val actual = cat_actual[i]
         cats.push(CategoryLine(category: name, budget_cents: limit, actual_cents: actual, remaining_cents: limit - actual, over_budget: actual > limit))
         i = i + 1
-    val ledger = gl_account_balance(store, session, tenant, who, PF_CHECKING)
+    var ledger: i64 = 0
+    var undated: i64 = 0
+    if as_of_epoch > 0:
+        val as_of = gl_account_balance_as_of_read(store, session, tenant, who, PF_CHECKING, as_of_epoch)
+        if not as_of.ok:
+            return _denied_report("forbidden", statement.month)
+        ledger = as_of.balance_cents
+        undated = as_of.undated_lines
+    else:
+        ledger = gl_account_balance(store, session, tenant, who, PF_CHECKING)
     val diff = ledger - statement.closing_cents
     val consistent = statement.opening_cents + line_sum == statement.closing_cents
     ReconciliationReport(
@@ -187,7 +232,8 @@ fn reconcile_month(store: EnterpriseStore, session: SessionContext, tenant: Tena
         month: statement.month, matched: matched, missing_in_ledger: missing, amount_mismatch: mismatch,
         duplicate_lines: dups, statement_consistent: consistent,
         ledger_balance_cents: ledger, statement_closing_cents: statement.closing_cents, difference_cents: diff,
-        reconciled: diff == 0 and consistent and missing.len() == 0 and mismatch.len() == 0 and dups.len() == 0,
+        undated_lines: undated,
+        reconciled: diff == 0 and undated == 0 and consistent and missing.len() == 0 and mismatch.len() == 0 and dups.len() == 0,
         categories: cats)
 
 fn category_line(report: ReconciliationReport, category: text) -> CategoryLine:

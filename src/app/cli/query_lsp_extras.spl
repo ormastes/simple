@@ -27,18 +27,20 @@ fn _extract_word_at(lines: [text], line_num: i64, col: i64) -> text:
     if line.trim() == "":
         return ""
 
+    val line_bytes = line.byte_len()
+
     # If column specified, use it
     var start = 0
     var end_pos = 0
-    if col > 0 and col <= line.len():
+    if col > 0 and col <= line_bytes:
         start = col - 1
         end_pos = col - 1
     else:
         # Find first word-like token on line (skip leading whitespace + keywords)
         var si = 0
-        while si < line.len():
-            val ch = line.substring(si, si + 1)
-            if ch != " " and ch != "\t":
+        while si < line_bytes:
+            val sb = line.byte_at(si)
+            if sb != 32 and sb != 9:
                 break
             si = si + 1
         start = si
@@ -49,17 +51,17 @@ fn _extract_word_at(lines: [text], line_num: i64, col: i64) -> text:
     while bi < start:
         if start <= 0:
             break
-        val ch = line.substring(start - 1, start)
-        val is_word = _is_word_char(ch)
+        val wb = line.byte_at(start - 1)
+        val is_word = _is_word_byte(wb)
         if not is_word:
             break
         start = start - 1
         bi = bi + 1
 
     # Scan forward to find word end
-    while end_pos < line.len():
-        val ch = line.substring(end_pos, end_pos + 1)
-        val is_word = _is_word_char(ch)
+    while end_pos < line_bytes:
+        val wb = line.byte_at(end_pos)
+        val is_word = _is_word_byte(wb)
         if not is_word:
             break
         end_pos = end_pos + 1
@@ -68,8 +70,8 @@ fn _extract_word_at(lines: [text], line_num: i64, col: i64) -> text:
         return ""
     line.substring(start, end_pos)
 
-fn _is_word_char(ch: text) -> bool:
-    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_"
+fn _is_word_byte(b: i64) -> bool:
+    (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
 
 fn _classify_highlight(line: text, pos: i64, symbol: text) -> text:
     val trimmed = line.trim()
@@ -80,17 +82,18 @@ fn _classify_highlight(line: text, pos: i64, symbol: text) -> text:
         return "Write"
     # Write if symbol is on left side of assignment
     # Check if chars after symbol (skipping whitespace) start with = but not ==
-    var after_idx = pos + symbol.len()
-    while after_idx < line.len():
-        val ch = line.substring(after_idx, after_idx + 1)
-        if ch == " " or ch == "\t":
+    val line_bytes = line.byte_len()
+    var after_idx = pos + symbol.byte_len()
+    while after_idx < line_bytes:
+        val b = line.byte_at(after_idx)
+        if b == 32 or b == 9:
             after_idx = after_idx + 1
             continue
-        if ch == "=":
+        if b == 61:
             # Make sure it's not == or =>
-            if after_idx + 1 < line.len():
-                val next_ch = line.substring(after_idx + 1, after_idx + 2)
-                if next_ch == "=" or next_ch == ">":
+            if after_idx + 1 < line_bytes:
+                val next_b = line.byte_at(after_idx + 1)
+                if next_b == 61 or next_b == 62:
                     return "Read"
             return "Write"
         break
@@ -148,35 +151,34 @@ fn query_document_highlight(file: text, line_num: i64, col: i64) -> i64:
     val lines = ctx.lines
     val symbol = ctx.symbol
 
+    val sym_bytes = symbol.byte_len()
     var count = 0
     var li = 0
     while li < lines.len():
         val line = lines[li]
+        val line_bytes = line.byte_len()
         var pos = 0
-        while pos <= line.len() - symbol.len():
-            val candidate = line.substring(pos, pos + symbol.len())
+        while sym_bytes > 0 and pos <= line_bytes - sym_bytes:
+            val candidate = line.substring(pos, pos + sym_bytes)
             if candidate == symbol:
                 # Check word boundaries
                 var left_ok = true
                 var right_ok = true
                 if pos > 0:
-                    val lch = line.substring(pos - 1, pos)
-                    if _is_word_char(lch):
+                    if _is_word_byte(line.byte_at(pos - 1)):
                         left_ok = false
-                if pos + symbol.len() < line.len():
-                    val rch = line.substring(pos + symbol.len(), pos + symbol.len() + 1)
-                    if _is_word_char(rch):
+                if pos + sym_bytes < line_bytes:
+                    if _is_word_byte(line.byte_at(pos + sym_bytes)):
                         right_ok = false
                 if left_ok and right_ok:
                     val kind = _classify_highlight(line, pos, symbol)
-                    print "{li + 1}:{pos}:{symbol.len()}:{kind}"
+                    print "{li + 1}:{pos}:{sym_bytes}:{kind}"
                     count = count + 1
-                    pos = pos + symbol.len()
-                    li = li
-                else:
-                    pos = pos + 1
-            else:
-                pos = pos + 1
+                    pos = pos + sym_bytes
+                    continue
+            val b = line.byte_at(pos)
+            val cw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+            pos = pos + cw
         li = li + 1
 
     if count == 0:
@@ -201,10 +203,10 @@ fn query_type_definition(file: text, line_num: i64, col: i64) -> i64:
         val trimmed = line.trim()
         # val symbol: Type = ...
         if trimmed.starts_with("val " + symbol + ":"):
-            val after = trimmed.substring(4 + symbol.len() + 1).trim()
+            val after = trimmed.substring(4 + symbol.byte_len() + 1).trim()
             found_type = _extract_type_name(after)
         elif trimmed.starts_with("var " + symbol + ":"):
-            val after = trimmed.substring(4 + symbol.len() + 1).trim()
+            val after = trimmed.substring(4 + symbol.byte_len() + 1).trim()
             found_type = _extract_type_name(after)
         # fn symbol(...) -> RetType:
         elif trimmed.starts_with("fn " + symbol + "("):
@@ -257,11 +259,10 @@ fn query_type_definition(file: text, line_num: i64, col: i64) -> i64:
 fn _extract_type_name(s: text) -> text:
     # Extract the first identifier from a type annotation string
     # Handles: "Type", "Type =", "Type:", "Option<Type>"
+    val s_bytes = s.byte_len()
     var end_pos = 0
-    while end_pos < s.len():
-        val ch = s.substring(end_pos, end_pos + 1)
-        val ok = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_"
-        if not ok:
+    while end_pos < s_bytes:
+        if not _is_word_byte(s.byte_at(end_pos)):
             break
         end_pos = end_pos + 1
     if end_pos == 0:
@@ -269,10 +270,10 @@ fn _extract_type_name(s: text) -> text:
     s.substring(0, end_pos)
 
 fn _find_arrow(s: text) -> i64:
+    val s_bytes = s.byte_len()
     var i = 0
-    while i < s.len() - 1:
-        val two = s.substring(i, i + 2)
-        if two == "->":
+    while i < s_bytes - 1:
+        if s.byte_at(i) == 45 and s.byte_at(i + 1) == 62:
             return i
         i = i + 1
     -1

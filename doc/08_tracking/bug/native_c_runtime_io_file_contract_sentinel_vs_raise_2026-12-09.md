@@ -1,0 +1,57 @@
+# Native C runtime rt_io_file_* return a sentinel for contract violations; owner decision says raise (2026-12-09)
+
+- **ID:** `native_c_runtime_io_file_contract_sentinel_vs_raise_2026-12-09`
+- **Severity:** P3
+- **Status:** open
+- **Layer:** `src/runtime/runtime_native.c` (`rt_io_file_open`, `rt_io_file_seek`, `rt_io_file_read`, `rt_io_file_read_all*`, `rt_io_file_close`)
+- **Split from:** `selfhosted_interpreter_io_arms_sentinel_vs_seed_raise_2026-12-09` (interpreter lane fixed)
+
+## Owner decision (2026-12-09)
+
+Invalid arguments to a file operation (bad whence, negative SEEK_SET offset,
+negative fd, bad open mode, negative read size) raise an error; they do not
+return `-1`. The seed interpreter (`interpreter_extern/io_file.rs`) and, since
+`work/interp-io-contract-raise-20261209`, the self-hosted interpreter
+(`interpreter_run_abi.spl`) both raise.
+
+## What compiled code gets today
+
+| call | C runtime result |
+|---|---|
+| `rt_io_file_open` mode outside 0..3 | `-1` (`default: return -1`) |
+| `rt_io_file_seek` fd < 0, whence not 0/1/2, SEEK_SET offset < 0 | `-1` |
+| `rt_io_file_read` fd < 0 or size < 0 | NIL (`rt_core_nil()`) |
+| `rt_io_file_close` fd < 0 | `false` |
+
+These are indistinguishable from OS failures, so a compiled program cannot
+tell a caller bug from a missing file.
+
+## What raising would require
+
+The C runtime has no catchable raise. Its only failure path is
+`rt_panic` -> `spl_panic`, which aborts the process. `runtime.h:91` declares
+`rt_exception_throw(payload, type_tag)` and the native (`isel_*.spl`) and LLVM
+(`core_codegen.spl`) backends emit calls to it for `throw`, but no definition
+exists under `src/runtime/**.c` (checked 2026-12-09), so a C extern cannot
+raise a catchable error today. Options:
+
+1. Call `rt_panic` with the seed texts on a contract violation. Small in C,
+   but it turns a recoverable `-1` into a process abort, which is stricter
+   than the interpreter's catchable error, and every compiled caller that
+   relies on `-1` today (std `sffi/fs.spl`, `io/file_bytes.spl`) must be
+   audited first.
+2. Check the contract in the Simple wrappers (`std.nogc_sync_mut.sffi.fs`
+   `io_file_seek` / `io_file_open`, `io/file_bytes.spl`
+   `file_read_borrowed_bytes`) and fail there, so compiled and interpreted
+   code share one check and the C runtime stays a thin OS boundary. Whether a
+   compiled Simple function can raise catchably depends on the same
+   `rt_exception_throw` path, so this must be verified first; returning a
+   typed `Result` error is the fallback.
+3. Define `rt_exception_throw` in the C runtime (or add a thread-local
+   pending error checked after the extern call) and raise from the C arms.
+   Largest change.
+
+The Rust runtime crate's `value/sffi/file_io/io_file.rs` (used by
+seed-compiled code) needs the same review.
+
+Needs an owner choice between 1-3 before implementation.
