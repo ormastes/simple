@@ -402,6 +402,9 @@ extern "C" fn sandbox_fatal_hook(kind: i64) {
         unsafe { (*state).stop = TRAP_MEMORY };
         sandbox_raise(TRAP_MEMORY);
     }
+    if kind == simple_runtime::sandbox_exit::FATAL_DIV_ZERO {
+        sandbox_raise(TRAP_DIV_ZERO);
+    }
     sandbox_raise(TRAP_CODE);
 }
 
@@ -659,5 +662,33 @@ mod tests {
         assert_eq!(s.reserve, FUEL_SLICE + 5);
         s.fuel -= 10;
         assert_eq!(s.steps_used(), 10);
+    }
+
+    #[test]
+    fn budget_clamps_negative_steps_and_tracks_exact_exhaustion() {
+        let mut s = SandboxState::new();
+        s.begin_task(-50, None, 0, 0);
+        assert_eq!(s.step_limit, 0);
+        assert_eq!(s.fuel, 0);
+        assert_eq!(s.reserve, 0);
+        assert_eq!(s.steps_used(), 0);
+
+        s.begin_task(FUEL_SLICE + 3, None, 0, 0);
+        assert_eq!(s.fuel, FUEL_SLICE);
+        assert_eq!(s.reserve, 3);
+        // Simulate spending the first slice down to 0, then paying the refill tick.
+        s.fuel = 0;
+        assert_eq!(s.steps_used(), FUEL_SLICE);
+        s.fuel = -1;
+        let next = s.reserve.min(FUEL_SLICE);
+        assert_eq!(next, 3);
+        s.reserve -= next;
+        s.fuel = next - 1;
+        assert_eq!(s.steps_used(), FUEL_SLICE + 1);
+        s.fuel = 0;
+        assert_eq!(s.steps_used(), FUEL_SLICE + 3);
+        // An overspent negative fuel never reports more than step_limit.
+        s.fuel = -10;
+        assert_eq!(s.steps_used(), FUEL_SLICE + 3);
     }
 }
