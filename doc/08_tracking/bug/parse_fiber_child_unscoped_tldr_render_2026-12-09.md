@@ -45,6 +45,46 @@ Base owner breakdown at 976 files (child 1): parse 353 MB, TLDR view+render
 (summary projector) and renders, ~3.3-6.2 MB per file, all in the permanent
 heap; the promoted ParserModule and skeleton add ~0.35 MB/file each.
 
+### Repeat runs on the release tip (2026-12-09, after review)
+
+Rebased onto `5a1e614eeae`. Fix D `6cfc3036171ac3c2` (this branch) and base E
+`710be14ea14378b1` (tip), same local build patches (see Gaps), same 16 GiB
+cgroup and checkout, run order d1, e1, d2, e2, d3. Cold = fresh cache dir and
+cache scope; d3 reuses d2's. Wall time is to the `[parse-shard] 2/2` marker
+(E: to the cgroup kill).
+
+| run | cache | tree RSS peak | per-child max (sum) | wall | `[parse-fibers]` per child: hits / misses / skeletons / skel. failures |
+|---|---|---|---|---|---|
+| d1 | cold | 5,195 MiB | 3,590 + 2,833 (6,423) MiB | 677 s | 0/4289/2044/0, 0/4117/1973/0 |
+| e1 | cold | 16,273 MiB, killed at 16 GiB | 9,300 + 6,667 MiB | 334 s | none (killed) |
+| d2 | cold | 5,024 MiB | 3,590 + 2,732 (6,322) MiB | 674 s | 0/4410/2101/0, 0/3996/1916/0 |
+| e2 | cold | 16,192 MiB, killed at 16 GiB | 9,201 + 6,645 MiB | 324 s | none (killed) |
+| d3 | warm (d2) | 3,987 MiB | 2,372 + 2,001 (4,373) MiB | 428 s | 3717/259/1907/0, 4372/58/2110/0 |
+
+No fix1-style spike in d1-d3 (two cold, one warm) or fix4. The spike is still
+unexplained; it may have been B-specific or a rare event these runs did not
+hit. Permanent heap per file stays ~80 KB (parse ~101 MB + skeleton ~66 MB
+over ~2100 files; TLDR < 1 MB).
+
+**The 6 GB margin is thin.** The simultaneous tree peak is 5.0-5.2 GB, but the
+per-child maxima alone sum to 6.3-6.4 GB on cold runs (fix4: 6,285 MiB; fix3
+peaked at 6,207 MiB), so two children peaking together would cross 6 GB. The
+remaining owners are the 2-3 GB in-scope transients of the largest files.
+
+`test_runner_new` FW=0, E vs D, unique cache scopes, HIR pool admitted
+(`LD`/`LLVM_CONFIG` removed from the env; with them the pool is refused):
+
+- `[parse-fibers]` totals equal: files 264, hits 0, misses 491, skeletons 227,
+  skeleton failures 0.
+- Coordinator `[frontend-cache] hits=210 misses=54 parses=85` on both, so the
+  skeleton warm is consumed the same way. HIR is lowered in-process (the HIR
+  shard pool is warm-up only; `[hir-shard] done ... claimed=0
+  skeleton_parses=0` on both).
+- Wall: E 1305 s, D 1303 s (earlier pair: 1270 / 1251 s).
+- Bytes: `a.out`, 234 objects, 264 SMF parts, 264 TLDR companions identical.
+  The one SMF differs only in trailer bytes 6/7, the known
+  `smf_trailer_platform_arch_nondeterministic_2026-12-09.md`.
+
 ## Fix
 
 - `CompilerDriver.parse_tldr_companion_scoped_v1`: parse, TLDR view, render
@@ -54,9 +94,15 @@ heap; the promoted ParserModule and skeleton add ~0.35 MB/file each.
   their own scope.
 - Teardown promotes the same owner set as the native-build TLDR emit
   (`_module_artifacts_emit_impl_v1`): frontend registries, flat-pool capture
-  registry and module-resolve memo. The first fix omitted the last two; that is
-  the suspected cause of the fix1 spike (rows born in one file's scope
-  outliving it). fix4 (C) did not reproduce the spike; per-file permanent heap fell to ~80 KB (parse 101 MB + skeleton 66 MB over 2112 files, TLDR 0.8 MB).
+  registry and module-resolve memo. The first fix (binary B) omitted the last
+  two.
+- **The fix1 spike is unexplained.** Omitting those two owners does not
+  separate B from base: the capture registry is written by the first parse on
+  every frontend cache miss (`frontend.spl:209`), and the base route
+  `parse_exact_frontend_selected_v1` never promoted it either; the resolve
+  memo's only use in `module_artifacts_v1.spl` (~line 379) is outside the TLDR
+  view. B spiked once in three runs (fix1) and ran clean twice; see the
+  repeat runs below for the final binary.
 
 Spec: `test/01_unit/compiler/driver/parse_fiber_tldr_scope_spec.spl` (5
 cases: same TLDR as the retained route, publish = returned text and nothing on
@@ -69,10 +115,13 @@ fix1/fix2 (3602). `test_runner_new` FW=0 native-build (4 parse-fiber children ea
 
 ## Gaps
 
-- Release tip `55833c9e520` does not build stage2: `link.spl:368` calls
-  `site.has_context_type`, removed when `UsageSite.context_type` became
-  Optional (`3f9ca1544d8`). Build trees used a local-only workaround plus the
-  open #15584 strict-int hunk; neither is on this branch.
+- Stage2 does not build at release tip `5a1e614eeae` either (the earlier
+  `link.spl` break was fixed by #15655): `driver_compiler_type.spl:86` fails
+  SPL-PAT-001 (`Some(_)` on an `i64`; open #15584 fixes it), and
+  `_MirLowering/returned_struct_free_v1.spl:545` reads `SymbolId.name`, which
+  does not exist (`194839ddd57`). Both measurement binaries (fix and base) were
+  built with the #15584 hunk plus a local drop of that one `Var` arm; neither
+  patch is on this branch.
 - Remaining in-scope transient peak 2-3 GB on the largest files
   (`expr_dispatch.spl` 763 KB); remaining permanent growth ~0.6 MB/file
   (frontend cache entries, which are the product).
