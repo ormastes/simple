@@ -501,7 +501,37 @@ run_selftest() {
     echo "SELFTEST FAIL: both dry-run missing simple-debug.exe" >&2
     exit 1
   }
-  echo "PASS — cross-compile-platform-rc selftest (excluded msvc/mac rejected, 10 cross platforms + release/debug dry-run verified)"
+  # 5. Verify SIMPLE_HIR_SHARDING=0 survives env -i under default FILE_WORKERS=1
+  mkdir -p "$_st_tmp/llvm" "$_st_tmp/out-hir0"
+  printf '#!/bin/sh\nexit 0\n' > "$_st_tmp/llvm/clang"
+  printf '#!/bin/sh\nexit 0\n' > "$_st_tmp/llvm/ld.lld"
+  chmod +x "$_st_tmp/llvm/clang" "$_st_tmp/llvm/ld.lld"
+  cat > "$_st_tmp/mock-compiler" <<'EOF'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  prev="$a"
+done
+printf 'SEEN_FW=%s\nSEEN_HS=%s\n' "${SIMPLE_FILE_WORKERS:-unset}" "${SIMPLE_HIR_SHARDING:-unset}"
+[ -n "$out" ] && printf 'mock-bin\n' > "$out"
+EOF
+  chmod +x "$_st_tmp/mock-compiler"
+  SIMPLE_HIR_SHARDING=0 sh "$0" --platform linux-aarch64 --compiler "$_st_tmp/mock-compiler" \
+    --llvm-bin "$_st_tmp/llvm" --out "$_st_tmp/out-hir0" --variant release --skip-dynlibs >/dev/null || {
+    echo "SELFTEST FAIL: mock native build with SIMPLE_HIR_SHARDING=0 failed" >&2
+    exit 1
+  }
+  grep -Fq 'SEEN_FW=1' "$_st_tmp/out-hir0/logs/simple-bin.log" || {
+    echo "SELFTEST FAIL: expected SIMPLE_FILE_WORKERS=1 in clean build env" >&2
+    exit 1
+  }
+  grep -Fq 'SEEN_HS=0' "$_st_tmp/out-hir0/logs/simple-bin.log" || {
+    echo "SELFTEST FAIL: SIMPLE_HIR_SHARDING=0 was dropped across env -i" >&2
+    exit 1
+  }
+  echo "PASS — cross-compile-platform-rc selftest (excluded msvc/mac rejected, 10 cross platforms + release/debug dry-run + env-i HIR sharding verified)"
   exit 0
 }
 
@@ -762,6 +792,9 @@ run_clean_native_build() {
   fi
   if [ "${_eff_fw:-0}" -eq 1 ]; then
     _mode_env="SIMPLE_FILE_WORKERS=1 SIMPLE_FILE_WORKER_BATCH=${SIMPLE_FILE_WORKER_BATCH:-64}"
+    if [ -n "${SIMPLE_HIR_SHARDING:-}" ]; then
+      _mode_env="$_mode_env SIMPLE_HIR_SHARDING=${SIMPLE_HIR_SHARDING}"
+    fi
   else
     _mode_env="SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=${SIMPLE_HIR_SHARDING:-1} SIMPLE_MIR_SHARDING=${SIMPLE_MIR_SHARDING:-1} SIMPLE_MIR_SHARD_COUNT=$_mir_shards SIMPLE_MIR_SHARD_INTERFACE_HIR=1"
   fi

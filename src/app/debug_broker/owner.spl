@@ -5,8 +5,9 @@
 # Order per request: validate -> ledger_admit -> incarnation -> session -> stale stop
 # -> backend op -> ledger_record -> reply. A backend action runs at most once per request id.
 use std.daemon_sdk.types.{DaemonRequest}
+use std.io_runtime.{time_now_monotonic_ms, thread_sleep}
 use app.debug_broker.ids.{QualifiedSessionId, DaemonName, qualified_id_format, qualified_id_with_incarnation, next_sid}
-use app.debug_broker.state.{SessionRecordV1, SessionStateV1, record_on_owner_restart, record_close}
+use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1, record_on_owner_restart, record_close}
 use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_reply_v1, validate_request, op_changes_state}
 use app.debug_broker.dedup.{RequestLedgerV1, AdmitV1, ledger_new, ledger_admit, ledger_record, stale_stop_check}
 use app.debug_broker.cursor.{wait_timeout_reply}
@@ -83,7 +84,7 @@ fn stored_record(obs: SessionObservationV1, id: QualifiedSessionId) -> SessionRe
     val r = obs.record
     SessionRecordV1(id: id, backend: r.backend, target: r.target, session: r.session,
         stop_generation: obs.stop_generation, output_cursor: obs.output_cursor,
-        last_observed_at: obs.observed_at, core: r.core)
+        last_observed_at: obs.observed_at, core: r.core, exit_code: r.exit_code)
 
 # Backend-threading step: a backend with its own mutable state (a struct, not a class) is
 # passed by value, so every handler returns the updated backend and callers carry it forward.
@@ -143,25 +144,37 @@ fn handle_session_op<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: Brok
             if req.op == "detach":
                 rec = SessionRecordV1(id: rec.id, backend: rec.backend, target: rec.target, session: SessionStateV1.Detached,
                     stop_generation: rec.stop_generation, output_cursor: rec.output_cursor,
-                    last_observed_at: rec.last_observed_at, core: rec.core)
+                    last_observed_at: rec.last_observed_at, core: rec.core, exit_code: rec.exit_code)
             finish(o, be, req, ok_reply(req, rec, now), put_record(o.records, rec), o.sid_counter)
 
-# wait = repeated observe until the stop generation or output cursor advances past the
-# request's baseline, bounded by owner.wait_polls (sleeping/deadlines belong to the transport).
+# wait = repeated observe until the stop generation, the output cursor or the target state
+# advances past the request's baseline, or the request's --timeout elapses. One owner request
+# blocks at most WAIT_SLICE_MS so a single-threaded owner keeps answering pings and other
+# clients; the CLI re-issues the wait until its own deadline (same `after`, fresh request id).
+val WAIT_SLICE_MS: i64 = 250
+val WAIT_POLL_MS: i64 = 20
+
 fn handle_wait<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepBV1<B>:
     var be = backend
     var last = cur
     var polls = 0
     val limit = if o.wait_polls < 1: 1 else: o.wait_polls
-    while polls < limit:
+    var budget = if req.timeout_ms < 0: 0 else: req.timeout_ms
+    if budget > WAIT_SLICE_MS:
+        budget = WAIT_SLICE_MS
+    val started = time_now_monotonic_ms()
+    while true:
         polls = polls + 1
         match be.observe(cur.id, req.core):
             case Err(e):
                 return finish(o, be, req, reject(req, BrokerStatusV1.Error, e, Some(last), now), put_record(o.records, last), o.sid_counter)
             case Ok(obs):
                 last = stored_record(obs, cur.id)
-                if last.stop_generation > cur.stop_generation or last.output_cursor > req.after_cursor:
+                if last.stop_generation > cur.stop_generation or last.output_cursor > req.after_cursor or last.target != cur.target or last.target == TargetStateV1.Exited:
                     return finish(o, be, req, ok_reply(req, last, now), put_record(o.records, last), o.sid_counter)
+        if polls >= limit and time_now_monotonic_ms() - started >= budget:
+            break
+        thread_sleep(WAIT_POLL_MS)
     val t = wait_timeout_reply(qid_of(req.daemon, cur.id.sid), last.output_cursor, now)
     val reply = broker_reply_v1(req.request_id, t.status, t.reason, Some(last), t.cursor, t.observed_at, t.next_hint)
     finish(o, be, req, reply, put_record(o.records, last), o.sid_counter)

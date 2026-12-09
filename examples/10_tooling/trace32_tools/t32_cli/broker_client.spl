@@ -122,14 +122,24 @@ fn is_deadline_miss(r: BrokerReplyV1) -> bool:
         _: false
 
 # Post-call (P1-5): a deadline miss while the owner died or was replaced is owner_lost.
+# A mutation whose ack was lost (OutcomeUnknown) keeps that status: the go/step may have
+# reached the target, so the loss is reported in the reason and nothing is resent.
 pub fn t32_after_call(r: BrokerReplyV1, daemon: text, incarnation: i64, lock_held: bool, incarnation_now: i64) -> BrokerReplyV1:
     if not is_deadline_miss(r):
         return r
+    var why = ""
     if not lock_held:
-        return owner_lost(daemon, "owner of daemon {daemon} (incarnation {incarnation}) died during the request")
-    if incarnation_now != incarnation:
-        return owner_lost(daemon, "owner of daemon {daemon} was replaced (incarnation {incarnation} -> {incarnation_now})")
-    r
+        why = "owner of daemon {daemon} (incarnation {incarnation}) died during the request"
+    elif incarnation_now != incarnation:
+        why = "owner of daemon {daemon} was replaced (incarnation {incarnation} -> {incarnation_now})"
+    if why == "":
+        return r
+    match r.status:
+        BrokerStatusV1.OutcomeUnknown:
+            return broker_reply_v1(r.request_id, BrokerStatusV1.OutcomeUnknown, "{r.reason}; {why}; target state unknown, do not resend",
+                None, 0, 0, "simple t32 --daemon {daemon} sessions open <host> <port> <name> <arch>")
+        _: ()
+    owner_lost(daemon, why)
 
 fn call_checked(cfg: DaemonConfig, req: BrokerRequestV1, daemon: text, inc: i64) -> BrokerReplyV1:
     val r = broker_call(cfg, req, 5000)
