@@ -10,11 +10,11 @@ use std.common.debug.contracts_v1.{DebugSessionId, DebugRootOperationV1, DebugPe
 use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms}
 use std.io_runtime.{mkdir_p}
 use std.common.text_bytes.{text_to_bytes, bytes_to_text}
-use app.cli_debug.output_journal_v1.{OutputJournalV1, JournalStreamV1, JournalSinkModeV1, output_journal_new_v1}
+use app.cli_debug.output_journal_v1.{OutputJournalV1, JournalStreamV1, JournalSinkModeV1, output_journal_new_v1, journal_entry_text_v1, journal_truncation_note_v1}
 use app.cli_debug.debug_child_v1.{DebugChildV1, debug_child_spawn_v1, debug_child_exit_v1, debug_child_kill_v1, debug_tail_v1}
 use app.debug_broker.ids.{QualifiedSessionId, qualified_id_format}
 use app.debug_broker.state.{SessionRecordV1, record_new, record_on_resume, record_close, record_on_exit_code, record_on_assert_stop, record_with_cursor, TargetStateV1}
-use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1}
+use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1, OUTPUT_CONFIGURE_CORE_PREFIX}
 use app.debug_broker.launch_payload.{launch_payload_decode, launch_payload_sink}
 use app.debug_broker.output_wire.{OutputEntryV1, output_wire_encode}
 
@@ -72,6 +72,24 @@ impl DebugServiceBackendV1:
         if self.handles.contains_key(qid):
             return Some(DebugSessionId(value: self.handles[qid]))
         None
+
+    # `output configure`: switch the live journal's sink. Ok carries the effective sink for the reply;
+    # Err leaves the previous sink in place (configure_sink validates before it swaps).
+    me fn configure_output(id: QualifiedSessionId, payload: text) -> Result<text, text>:
+        val qid = qualified_id_format(id)
+        if not self.journals.contains_key(qid):
+            return Err("session {qid} keeps no output journal")
+        val (sink_mode, sink_file) = launch_payload_sink(payload)
+        var journal = self.journals[qid]
+        if sink_mode == "session":
+            match journal.configure_sink(JournalSinkModeV1.Session, ""):
+                case Err(e): return Err(e)
+                case Ok(_): return Ok("output session (kept in the owner only; no file)")
+        val path = if sink_file != "": sink_file else: "{self.root}/{id.daemon.value}/{id.sid}/output.jsonl"
+        val mode = if sink_mode == "file": JournalSinkModeV1.File else: JournalSinkModeV1.Both
+        match journal.configure_sink(mode, path):
+            case Err(e): Err(e)
+            case Ok(_): Ok("output {sink_mode} -> {path}")
 
     # Drain what the running child wrote since the last poll into the journal (stdout, then
     # stderr: per-stream order and monotonic seq; the exit status is read BEFORE the drain so a
@@ -168,8 +186,13 @@ impl BrokerBackendV1 for DebugServiceBackendV1:
             case None:
                 Err("backend has no session {qualified_id_format(id)}")
             case Some(rec):
+                var detail = "observed"
+                if core.starts_with(OUTPUT_CONFIGURE_CORE_PREFIX):
+                    match self.configure_output(id, core.substring(OUTPUT_CONFIGURE_CORE_PREFIX.byte_len())):
+                        case Err(e): return Err(e)
+                        case Ok(d): detail = d
                 val cur = self.pump(id, rec)
-                Ok(observation_v1(cur, time_now_monotonic_ms(), "observed"))
+                Ok(observation_v1(cur, time_now_monotonic_ms(), detail))
 
     me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
         match find_record(self.records, qualified_id_format(id)):
@@ -226,7 +249,16 @@ impl BrokerBackendV1 for DebugServiceBackendV1:
         var es: [OutputEntryV1] = []
         for e in read.entries:
             val s = if e.stream == JournalStreamV1.Stdout: "stdout" else: "stderr"
-            es.push(OutputEntryV1(seq: e.seq, stream: s, text: bytes_to_text(e.bytes)))
+            es.push(OutputEntryV1(seq: e.seq, stream: s, text: journal_entry_text_v1(e)))
         if es.len() == 0:
             return ""
+        var notes: [OutputEntryV1] = []
+        val trunc = journal_truncation_note_v1(read)
+        if trunc != "":
+            notes.push(OutputEntryV1(seq: 0, stream: "dropped", text: trunc))
+        if read.sink_error != "":
+            notes.push(OutputEntryV1(seq: 0, stream: "sink-error", text: read.sink_error))
+        if read.sink_rotations > 0:
+            notes.push(OutputEntryV1(seq: 0, stream: "sink-note", text: "file sink rotated {read.sink_rotations} time(s); previous part: {read.log_path}.1"))
+        es = notes + es
         output_wire_encode(es)

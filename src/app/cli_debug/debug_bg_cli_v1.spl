@@ -16,6 +16,7 @@ use app.debug_broker.registry.{registry_root, registry_current}
 use app.debug_broker.transport.{broker_config, broker_call, broker_read_incarnation}
 use app.debug_broker.spawn.{broker_ensure_owner_kind}
 use app.debug_broker.launch_payload.{launch_payload_with_sink}
+use app.debug_broker.backend.{OUTPUT_CONFIGURE_CORE_PREFIX}
 use app.debug_broker.output_wire.{OutputEntryV1, output_wire_decode}
 use app.cli_debug.ci_failure_contract_v1.{CiFileSinkV1}
 use app.cli_debug.ci_supervisor_v1.{CiRunSpecV1, ci_supervise_v1}
@@ -89,7 +90,10 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
     var backend = ""
     var stop_gen = -1
     var i = 0
-    if args.len() > 0 and is_sub(args[0]):
+    if args.len() > 1 and args[0] == "output" and args[1] == "configure":
+        sub = "configure"
+        i = 2
+    elif args.len() > 0 and is_sub(args[0]):
         sub = args[0]
         i = 1
     while i < args.len():
@@ -142,6 +146,11 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
         elif sub == "":
             program = a
         i = i + 1
+    if sub == "configure":
+        if not qualified_id_grammar_ok(target):
+            return Err("output configure requires a qualified session id <daemon>/<sid>, e.g. host/d17")
+        if not output_given:
+            return Err("output configure requires --output session|file|both")
     if sub == "wait" or is_mutation_verb(sub):
         if not qualified_id_grammar_ok(target):
             return Err("{sub} requires a qualified session id <daemon>/<sid>, e.g. host/d17")
@@ -600,3 +609,30 @@ pub fn debug_ci_run_v1(a: DebugBgArgsV1, json: bool) -> DebugOutV1:
     if json:
         lines = [render_json_v1(if result.finish.exit_code == 0: "pass" else: "fail", "", 0, [])]
     DebugOutV1(code: result.finish.exit_code, lines: lines)
+
+# ---- output configure (R37) ----
+
+# `output configure <daemon>/<sid> --output M [--output-file P]`: the sink rides in `core` behind
+# OUTPUT_CONFIGURE_CORE_PREFIX (the broker backend surface is frozen); `configure` is a recorded op.
+pub fn debug_configure_request_v1(a: DebugBgArgsV1, daemon: text, sid: text, incarnation: i64, rid: text) -> BrokerRequestV1:
+    val core = OUTPUT_CONFIGURE_CORE_PREFIX + launch_payload_with_sink([], a.output, a.output_file)
+    broker_request_v1(rid, "configure", daemon, sid, incarnation, core, 0, 0, 5000,
+        debug_wire_v1(rid, "{daemon}/{sid}", "control", "debug", "configure", "text", ""))
+
+pub fn debug_configure_out_v1(reply: BrokerReplyV1, qid: text, json: bool) -> DebugOutV1:
+    if not reply_ok(reply):
+        return debug_status_out_v1(reply, qid, json)
+    val lines = shown(json, ["SINK {qid}  {reply.reason}", "Next: {reply.next_hint}"], "configured", qid, reply.cursor, reply.next_hint)
+    DebugOutV1(code: 0, lines: lines)
+
+pub fn debug_configure_v1(a: DebugBgArgsV1, json: bool) -> DebugOutV1:
+    match resolve_daemon(a.daemon, a.target):
+        case Err(e): debug_fail_v1(json, e, 2)
+        case Ok(daemon):
+            val parts = split_qid(a.target)
+            val cfg = broker_config(registry_root(), daemon)
+            val req = debug_configure_request_v1(a, daemon, parts[1], broker_read_incarnation(cfg), new_request_id("configure"))
+            if not is_daemon_running(cfg.lock_path):
+                return debug_configure_out_v1(broker_reply_v1(req.request_id, BrokerStatusV1.OwnerLost,
+                    "no live broker owner for daemon '{daemon}'", None, 0, 0, ""), a.target, json)
+            debug_configure_out_v1(broker_call(cfg, req, a.timeout_ms + 10000), a.target, json)

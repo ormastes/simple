@@ -12,7 +12,7 @@ use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1
 use app.debug_broker.output_wire.{output_wire_decode}
 use app.debug_broker.dedup.{RequestLedgerV1, AdmitV1, ledger_new, ledger_admit, ledger_record, stale_stop_check}
 use app.debug_broker.cursor.{wait_timeout_reply}
-use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1}
+use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, OUTPUT_CONFIGURE_CORE_PREFIX}
 
 pub struct BrokerOwnerV1:
     daemon: text
@@ -141,6 +141,8 @@ fn handle_session_op<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: Brok
         result = be.close(cur.id, req.core)
     elif req.op == "detach":
         result = be.detach(cur.id, req.core)
+    elif req.op == "configure":
+        result = if req.core.starts_with(OUTPUT_CONFIGURE_CORE_PREFIX): be.observe(cur.id, req.core) else: Err("configure needs an output sink")
     match result:
         case Err(e):
             finish(o, be, req, reject(req, BrokerStatusV1.Error, e, Some(cur), now), o.records, o.sid_counter)
@@ -152,6 +154,10 @@ fn handle_session_op<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: Brok
                 rec = SessionRecordV1(id: rec.id, backend: rec.backend, target: rec.target, session: SessionStateV1.Detached,
                     stop_generation: rec.stop_generation, output_cursor: rec.output_cursor,
                     last_observed_at: rec.last_observed_at, core: rec.core, exit_code: rec.exit_code)
+            if req.op == "configure":
+                val cfg_reply = broker_reply_v1(req.request_id, BrokerStatusV1.Ok, obs.detail, Some(rec), rec.output_cursor, now,
+                    "simple debug wait {qid_of(req.daemon, rec.id.sid)} --after {rec.output_cursor} --timeout 5s")
+                return finish(o, be, req, cfg_reply, put_record(o.records, rec), o.sid_counter)
             if rec.session == SessionStateV1.Detached and req.op == "observe":
                 return finish(o, be, req, probe_disconnected_reply(req, rec, now), put_record(o.records, rec), o.sid_counter)
             if rec.session == SessionStateV1.Detached and (req.op == "resume" or req.op == "step"):
@@ -301,3 +307,17 @@ pub fn owner_handle_raw_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, d: D
             unchanged(o, backend, broker_reply_v1(d.id, status, "request rejected by validation", None, 0, now, ""))
         case Ok(req):
             owner_handle_b(o, backend, req, now)
+
+# Background drain (R37): observe every live child so its output reaches the journal and the
+# file sink while no client waits. Not a request: the reply value is discarded and the ledger is
+# untouched; the observed records replace the owner's copies.
+pub fn owner_drain_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, now: i64) -> OwnerStepBV1<B>:
+    var be = backend
+    var records = o.records
+    for r in o.records:
+        if r.session == SessionStateV1.Attached and (r.target == TargetStateV1.Running or r.target == TargetStateV1.Launching):
+            match be.observe(r.id, ""):
+                case Ok(obs):
+                    records = put_record(records, stored_record(obs, r.id))
+                case Err(_): ()
+    OwnerStepBV1(owner: owner_with(o, o.sid_counter, o.ledger, records), reply: broker_reply_v1("drain", BrokerStatusV1.Ok, "", None, 0, now, ""), backend: be)
