@@ -36,6 +36,7 @@ use std.nogc_sync_mut.enterprise_store.records.{
 use std.nogc_sync_mut.ffi.system.{time_now}
 use std.nogc_sync_mut.enterprise_gl.gl.{gl_post_pair}
 use std.nogc_sync_mut.enterprise_finance.finance.{fin_order_ar_open}
+use std.nogc_sync_mut.enterprise_tax.tax.{tax_round_half_up, tax_effective_rate_bp}
 use std.nogc_sync_mut.io.sqlite_sffi.{sqlite_row_get}
 use std.nogc_sync_mut.enterprise_sale.foundation.{
     TenantContext, ActorContext, SessionContext, Money,
@@ -146,8 +147,29 @@ fn post_journal(store: EnterpriseStore, tenant_id: text, order_id: text, debit_a
 
 # sale_place_order executes the guarded sequence for a new order of `qty`
 # units of `sku`. Replaying the same idempotency key returns the recorded
-# result WITHOUT a second effect.
+# result WITHOUT a second effect. No tax jurisdiction: the order is untaxed
+# (see sale_place_order_taxed).
 fn sale_place_order(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, order_id: text, sku: text, qty: i64) -> CommandResult:
+    sale_place_order_taxed(store, session, tenant, who, envelope, order_id, sku, qty, "")
+
+# SALE_TAX_CATEGORY is the enterprise_tax category this owner sells under.
+val SALE_TAX_CATEGORY = "goods"
+
+# sale_order_tax computes the order's tax through the tax owner
+# (enterprise_tax): ONE line (price x qty) rounded half-up on the minor unit,
+# the pinned per-line rule (tax.spl tax_round_half_up / tax_breakdown).
+# An empty jurisdiction, or one with no configured rate, is 0 tax.
+fn sale_order_tax(store: EnterpriseStore, tenant_id: text, jurisdiction: text, net_cents: i64) -> i64:
+    if jurisdiction == "":
+        return 0
+    tax_round_half_up(net_cents, tax_effective_rate_bp(store, tenant_id, jurisdiction, SALE_TAX_CATEGORY))
+
+# sale_place_order_taxed is sale_place_order for a taxed jurisdiction: the
+# receivable is tax-inclusive. Journal (one UoW, via gl_post_pair):
+#   Dr accounts_receivable net / Cr sales_revenue net
+#   Dr accounts_receivable tax / Cr tax_payable   tax
+# so AR = net + tax, revenue = net, tax_payable = tax, and the journal balances.
+fn sale_place_order_taxed(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, order_id: text, sku: text, qty: i64, jurisdiction: text) -> CommandResult:
     # 1. session
     if not session_valid(session, tenant, who):
         return denied("invalid-session", order_id)
@@ -183,6 +205,8 @@ fn sale_place_order(store: EnterpriseStore, session: SessionContext, tenant: Ten
     val posted_at = time_now()
     if not journal_post_allowed(store, tenant.tenant_id, posted_at):
         return denied("invalid-transition", order_id)
+    val net_cents = price * qty
+    val tax_cents = sale_order_tax(store, tenant.tenant_id, jurisdiction, net_cents)
     # 5. effects — one unit of work
     uow_begin(store)
     store_insert_row(store,
@@ -191,7 +215,8 @@ fn sale_place_order(store: EnterpriseStore, session: SessionContext, tenant: Ten
     store_insert_row(store,
         "INSERT INTO stock_moves (tenant_id, sku, delta, reason, order_id) VALUES (?, ?, ?, ?, ?)",
         [tenant.tenant_id, sku, "{0 - qty}", "reserve", order_id])
-    if not post_journal(store, tenant.tenant_id, order_id, "accounts_receivable", "sales_revenue", price * qty, posted_at):
+    if not post_journal(store, tenant.tenant_id, order_id, "accounts_receivable", "sales_revenue", net_cents, posted_at) or
+            not post_journal(store, tenant.tenant_id, order_id, "accounts_receivable", "tax_payable", tax_cents, posted_at):
         uow_rollback(store)
         return denied("invalid-transition", order_id)
     outbox_append(store, tenant.tenant_id, "sales.order.created", order_id)
@@ -263,6 +288,7 @@ fn sale_refund_order(store: EnterpriseStore, session: SessionContext, tenant: Te
     if not journal_post_allowed(store, tenant.tenant_id, posted_at):
         return denied("invalid-transition", order_id)
     val amount = order_amount(store, tenant.tenant_id, order_id)
+    val order_tax = order_tax_amount(store, tenant.tenant_id, order_id)
     val order_sku = order_sku_qty(store, tenant.tenant_id, order_id)
     uow_begin(store)
     store_insert_row(store,
@@ -271,7 +297,11 @@ fn sale_refund_order(store: EnterpriseStore, session: SessionContext, tenant: Te
     store_insert_row(store,
         "INSERT INTO stock_moves (tenant_id, sku, delta, reason, order_id) VALUES (?, ?, ?, ?, ?)",
         [tenant.tenant_id, order_sku.0, "{order_sku.1}", "refund-return", order_id])
-    if not post_journal(store, tenant.tenant_id, order_id, "sales_revenue", "cash", amount, posted_at):
+    # The tax collected at order time goes back to the customer too: the
+    # tax_payable credit is reversed (Dr tax_payable / Cr cash), so a refund
+    # returns the full tax-inclusive amount and the journal stays balanced.
+    if not post_journal(store, tenant.tenant_id, order_id, "sales_revenue", "cash", amount, posted_at) or
+            not post_journal(store, tenant.tenant_id, order_id, "tax_payable", "cash", order_tax, posted_at):
         uow_rollback(store)
         return denied("invalid-transition", order_id)
     outbox_append(store, tenant.tenant_id, "sales.order.refunded", order_id)
@@ -294,6 +324,17 @@ fn order_amount(store: EnterpriseStore, tenant_id: text, order_id: text) -> i64:
                 return int(sqlite_row_get(row, "amount_cents"))
     0
 
+# order_tax_amount derives the tax posted at order creation: the sum of the
+# order's tax_payable credits (0 for an untaxed order).
+fn order_tax_amount(store: EnterpriseStore, tenant_id: text, order_id: text) -> i64:
+    var total: i64 = 0
+    val rows = store_rows(store, "journal", "id, tenant_id, order_id, account, side, amount_cents")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "order_id") == order_id:
+            if sqlite_row_get(row, "account") == "tax_payable" and sqlite_row_get(row, "side") == "credit":
+                total = total + int(sqlite_row_get(row, "amount_cents"))
+    total
+
 # order_sku_qty derives (sku, qty) from the order's reserve stock movement.
 fn order_sku_qty(store: EnterpriseStore, tenant_id: text, order_id: text) -> (text, i64):
     val rows = store_rows(store, "stock_moves", "id, tenant_id, sku, delta, reason, order_id")
@@ -306,4 +347,4 @@ fn order_sku_qty(store: EnterpriseStore, tenant_id: text, order_id: text) -> (te
 export sale_setup
 export sale_add_product, sale_receive_stock
 export sale_product_price, sale_available_stock, sale_order_status, sale_journal_balanced
-export sale_place_order, sale_pay_order, sale_refund_order
+export sale_place_order, sale_place_order_taxed, sale_pay_order, sale_refund_order
