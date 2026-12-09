@@ -1,0 +1,516 @@
+# Transitive Dependency Graph Resolver and Frozen Lock Replay (#784)
+#
+# Resolves transitive package dependencies deterministically using SemVer
+# constraints, diamond backtracking, cycle detection, prerelease policy,
+# lock-preference stability, and un-lockable descriptor refusal.
+
+use std.nogc_sync_mut.package.types.{
+    Version, VersionConstraint, Dependency, DependencySource, Manifest,
+    LockedPackage, Lockfile
+}
+use std.nogc_sync_mut.package.semver.{
+    parse_version, version_compare, version_equal, satisfies_with_options
+}
+use std.nogc_sync_mut.package.lockfile.{
+    dependency_source_to_string, validate_checksum, validate_lockfile_detailed
+}
+
+@allow(primitive_api) # reason: yanked flag is an index release status field
+pub struct RegistryPackageRelease:
+    name: text
+    version: Version
+    source: DependencySource
+    checksum: text
+    yanked: bool
+    dependencies: [Dependency]
+
+pub struct RegistryCatalog:
+    packages: Dict<text, [RegistryPackageRelease]>
+
+impl RegistryCatalog:
+    static fn empty() -> RegistryCatalog:
+        RegistryCatalog(packages: {})
+
+    me add_release(release: RegistryPackageRelease):
+        var list: [RegistryPackageRelease] = []
+        if self.packages.contains_key(release.name):
+            list = self.packages[release.name]
+        list.push(release)
+        self.packages[release.name] = list
+
+    fn releases_for(name: text) -> [RegistryPackageRelease]:
+        if self.packages.contains_key(name):
+            return self.packages[name]
+        []
+
+    fn find_release(name: text, version: Version) -> RegistryPackageRelease?:
+        for rel in self.releases_for(name):
+            if version_equal(rel.version, version):
+                return Some(rel)
+        nil
+
+@allow(primitive_api) # reason: explicit solver policy booleans and bounded step budget
+pub struct ResolveOptions:
+    include_dev: bool
+    allow_prerelease: bool
+    allow_yanked: bool
+    max_steps: i64
+
+impl ResolveOptions:
+    static fn defaults() -> ResolveOptions:
+        ResolveOptions(
+            include_dev: false,
+            allow_prerelease: false,
+            allow_yanked: false,
+            max_steps: 2048
+        )
+
+pub struct ResolvedGraphNode:
+    name: text
+    version: Version
+    source: DependencySource
+    checksum: text
+    dependencies: [text]
+
+pub struct GraphResolutionResult:
+    nodes: [ResolvedGraphNode]
+    conflicts: [text]
+    lockfile: Lockfile?
+
+    @allow(primitive_api) # reason: resolution outcome predicate matching ResolutionResult
+    fn is_success() -> bool:
+        self.conflicts.is_empty() and self.lockfile.is_some()
+
+    @allow(primitive_api) # reason: resolution conflict predicate matching ResolutionResult
+    fn has_conflicts() -> bool:
+        not self.conflicts.is_empty()
+
+struct PendingRequirement:
+    parent: text
+    dep: Dependency
+    trail: [text]
+
+class SolverState:
+    selected: Dict<text, RegistryPackageRelease>
+    steps: i64
+    last_conflict: text
+
+fn _is_lockable_release(rel: RegistryPackageRelease) -> Result<(), text>:
+    if rel.name == "":
+        return Err("Un-lockable package descriptor: empty name")
+    val source_str = dependency_source_to_string(rel.source)
+    if source_str == "":
+        return Err("Un-lockable package '{rel.name}@{rel.version.to_string()}': empty source")
+    if not validate_checksum(rel.checksum):
+        return Err("Un-lockable package '{rel.name}@{rel.version.to_string()}': invalid or missing checksum '{rel.checksum}'")
+    Ok(())
+
+fn _sort_releases_desc(releases: [RegistryPackageRelease]) -> [RegistryPackageRelease]:
+    var sorted: [RegistryPackageRelease] = []
+    for r in releases:
+        sorted.push(r)
+    val n = sorted.len()
+    var i = 0
+    while i < n:
+        var j = i + 1
+        while j < n:
+            if version_compare(sorted[j].version, sorted[i].version) > 0:
+                val tmp = sorted[i]
+                sorted[i] = sorted[j]
+                sorted[j] = tmp
+            j = j + 1
+        i = i + 1
+    sorted
+
+fn _sort_strings(items: [text]) -> [text]:
+    var sorted: [text] = []
+    for s in items:
+        sorted.push(s)
+    val n = sorted.len()
+    var i = 0
+    while i < n:
+        var j = i + 1
+        while j < n:
+            if sorted[j] < sorted[i]:
+                val tmp = sorted[i]
+                sorted[i] = sorted[j]
+                sorted[j] = tmp
+            j = j + 1
+        i = i + 1
+    sorted
+
+fn _trail_contains(trail: [text], target: text) -> bool:
+    for item in trail:
+        if item == target:
+            return true
+    false
+
+fn _ordered_candidates(name: text, constraint: VersionConstraint, catalog: RegistryCatalog,
+        preferred_lock: Lockfile?, options: ResolveOptions) -> ([RegistryPackageRelease], text):
+    val all = _sort_releases_desc(catalog.releases_for(name))
+    if all.is_empty():
+        return ([], "Package '{name}' not found in registry catalog")
+
+    var preferred_ver: Version? = nil
+    match preferred_lock:
+        Some(lock):
+            match lock.find_package(name):
+                Some(lp): preferred_ver = Some(lp.version)
+                nil: pass_do_nothing("not in preferred lock")
+        nil:
+            pass_do_nothing("no preferred lock")
+
+    var preferred_list: [RegistryPackageRelease] = []
+    var rest_list: [RegistryPackageRelease] = []
+    var rejection_reason = ""
+
+    for rel in all:
+        if rel.yanked and not options.allow_yanked:
+            if rejection_reason == "":
+                rejection_reason = "only yanked releases exist for '{name}'"
+            continue
+        if not satisfies_with_options(rel.version, constraint, options.allow_prerelease):
+            continue
+        match _is_lockable_release(rel):
+            case Err(lock_err):
+                rejection_reason = lock_err
+                continue
+            case Ok(_):
+                pass_do_nothing("lockable release")
+
+        var is_preferred = false
+        match preferred_ver:
+            Some(pv):
+                if version_equal(rel.version, pv):
+                    is_preferred = true
+            nil:
+                pass_do_nothing("no preferred version")
+        if is_preferred:
+            preferred_list.push(rel)
+        else:
+            rest_list.push(rel)
+
+    var combined: [RegistryPackageRelease] = []
+    for r in preferred_list:
+        combined.push(r)
+    for r in rest_list:
+        combined.push(r)
+
+    if combined.is_empty():
+        if rejection_reason != "":
+            return ([], rejection_reason)
+        return ([], "No version of '{name}' satisfies constraint")
+
+    (combined, "")
+
+fn _copy_selected(src: Dict<text, RegistryPackageRelease>) -> Dict<text, RegistryPackageRelease>:
+    var out: Dict<text, RegistryPackageRelease> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _solve_recursive(queue: [PendingRequirement], idx: i64, catalog: RegistryCatalog,
+        preferred_lock: Lockfile?, options: ResolveOptions, state: SolverState) -> bool:
+    if state.steps >= options.max_steps:
+        state.last_conflict = "Dependency resolution work bound exceeded ({options.max_steps} steps)"
+        return false
+    state.steps = state.steps + 1
+
+    if idx >= queue.len():
+        return true
+
+    val req = queue[idx]
+    val dep = req.dep
+    if dep.name == "":
+        state.last_conflict = "Dependency with empty package name from '{req.parent}'"
+        return false
+
+    if _trail_contains(req.trail, dep.name):
+        var cycle_trail: [text] = []
+        for t in req.trail:
+            cycle_trail.push(t)
+        cycle_trail.push(dep.name)
+        state.last_conflict = "Dependency cycle detected: " + cycle_trail.join(" -> ")
+        return false
+
+    # If already selected in current branch, verify compatibility with this requirement
+    if state.selected.contains_key(dep.name):
+        val chosen = state.selected[dep.name]
+        if not satisfies_with_options(chosen.version, dep.constraint, options.allow_prerelease):
+            state.last_conflict = "Version conflict for '{dep.name}': '{req.parent}' incompatible with already selected {chosen.version.to_string()}"
+            return false
+        # Still check transitive cycle along req.trail into chosen's dependencies
+        for child_dep in chosen.dependencies:
+            if child_dep.optional:
+                continue
+            if _trail_contains(req.trail, child_dep.name):
+                var cycle_trail: [text] = []
+                for t in req.trail:
+                    cycle_trail.push(t)
+                cycle_trail.push(dep.name)
+                cycle_trail.push(child_dep.name)
+                state.last_conflict = "Dependency cycle detected: " + cycle_trail.join(" -> ")
+                return false
+        return _solve_recursive(queue, idx + 1, catalog, preferred_lock, options, state)
+
+    val (candidates, cand_err) = _ordered_candidates(dep.name, dep.constraint, catalog, preferred_lock, options)
+    if candidates.is_empty():
+        state.last_conflict = "Cannot resolve '{dep.name}' required by '{req.parent}': {cand_err}"
+        return false
+
+    val snapshot = _copy_selected(state.selected)
+    for cand in candidates:
+        state.selected = _copy_selected(snapshot)
+        state.selected[dep.name] = cand
+
+        var next_queue: [PendingRequirement] = []
+        for q in queue:
+            next_queue.push(q)
+        var next_trail: [text] = []
+        for t in req.trail:
+            next_trail.push(t)
+        next_trail.push(dep.name)
+
+        for child_dep in cand.dependencies:
+            if child_dep.optional:
+                continue
+            next_queue.push(PendingRequirement(
+                parent: "{dep.name}@{cand.version.to_string()}",
+                dep: child_dep,
+                trail: next_trail
+            ))
+
+        if _solve_recursive(next_queue, idx + 1, catalog, preferred_lock, options, state):
+            return true
+
+    state.selected = snapshot
+    false
+
+pub fn resolve_dependency_graph(root: Manifest, catalog: RegistryCatalog,
+        preferred_lock: Lockfile?, options: ResolveOptions) -> GraphResolutionResult:
+    """Resolve root manifest dependencies and all transitive dependencies deterministically."""
+    if options.max_steps < 1:
+        return GraphResolutionResult(
+            nodes: [],
+            conflicts: ["Invalid max_steps resolver bound: {options.max_steps}"],
+            lockfile: nil
+        )
+
+    val root_deps = if options.include_dev: root.all_dependencies() else: root.dependencies
+    var initial_queue: [PendingRequirement] = []
+    for dep in root_deps:
+        if dep.optional:
+            continue
+        if dep.name == root.package.name:
+            return GraphResolutionResult(
+                nodes: [],
+                conflicts: ["Root package '{root.package.name}' cannot depend on itself"],
+                lockfile: nil
+            )
+        initial_queue.push(PendingRequirement(
+            parent: root.package.name,
+            dep: dep,
+            trail: [root.package.name]
+        ))
+
+    var state = SolverState(selected: {}, steps: 0, last_conflict: "")
+    val ok = _solve_recursive(initial_queue, 0, catalog, preferred_lock, options, state)
+    if not ok:
+        val conflict_msg = if state.last_conflict != "": state.last_conflict else: "Unresolvable dependency graph"
+        return GraphResolutionResult(
+            nodes: [],
+            conflicts: [conflict_msg],
+            lockfile: nil
+        )
+
+    var sorted_names = _sort_strings(state.selected.keys())
+    var nodes: [ResolvedGraphNode] = []
+    var locked_packages: [LockedPackage] = []
+
+    for pkg_name in sorted_names:
+        val rel = state.selected[pkg_name]
+        var dep_refs: [text] = []
+        for child_dep in rel.dependencies:
+            if child_dep.optional:
+                continue
+            val child_rel = state.selected[child_dep.name]
+            dep_refs.push("{child_dep.name}@{child_rel.version.to_string()}")
+        val sorted_dep_refs = _sort_strings(dep_refs)
+        nodes.push(ResolvedGraphNode(
+            name: rel.name,
+            version: rel.version,
+            source: rel.source,
+            checksum: rel.checksum,
+            dependencies: sorted_dep_refs
+        ))
+        locked_packages.push(LockedPackage(
+            name: rel.name,
+            version: rel.version,
+            source: dependency_source_to_string(rel.source),
+            checksum: rel.checksum,
+            dependencies: sorted_dep_refs
+        ))
+
+    val lockfile = Lockfile(
+        version: 1,
+        generated: "deterministic",
+        packages: locked_packages
+    )
+    match validate_lockfile_detailed(lockfile):
+        case Err(err):
+            return GraphResolutionResult(
+                nodes: [],
+                conflicts: ["Generated lockfile failed validation: {err}"],
+                lockfile: nil
+            )
+        case Ok(_):
+            pass_do_nothing("lockfile valid")
+
+    GraphResolutionResult(
+        nodes: nodes,
+        conflicts: [],
+        lockfile: Some(lockfile)
+    )
+
+@allow(primitive_api) # reason: explicit boolean dev/yanked flags for frozen replay
+pub fn resolve_frozen_lockfile(root: Manifest, catalog: RegistryCatalog,
+        lockfile: Lockfile, include_dev: bool, allow_yanked: bool) -> GraphResolutionResult:
+    """Replay an existing lockfile strictly in frozen mode:
+    - Lockfile must pass full checksum, source, reference, and acyclicity validation.
+    - Every root and transitive dependency must be locked, match catalog checksum & source,
+      satisfy all declared SemVer constraints, and contain zero missing or unreferenced nodes."""
+    match validate_lockfile_detailed(lockfile):
+        case Err(err):
+            return GraphResolutionResult(
+                nodes: [],
+                conflicts: ["Frozen lockfile invalid: {err}"],
+                lockfile: nil
+            )
+        case Ok(_):
+            pass_do_nothing("lockfile valid")
+
+    val root_deps = if include_dev: root.all_dependencies() else: root.dependencies
+    var visited: Dict<text, bool> = {}
+    var queue: [PendingRequirement] = []
+    for dep in root_deps:
+        if dep.optional:
+            continue
+        queue.push(PendingRequirement(parent: root.package.name, dep: dep, trail: [root.package.name]))
+
+    var nodes_map: Dict<text, ResolvedGraphNode> = {}
+    var idx = 0
+    while idx < queue.len():
+        val req = queue[idx]
+        idx = idx + 1
+        val dep = req.dep
+        if _trail_contains(req.trail, dep.name):
+            var ctrail: [text] = []
+            for t in req.trail:
+                ctrail.push(t)
+            ctrail.push(dep.name)
+            return GraphResolutionResult(
+                nodes: [],
+                conflicts: ["Frozen replay cycle detected: " + ctrail.join(" -> ")],
+                lockfile: nil
+            )
+
+        val locked_pkg = match lockfile.find_package(dep.name):
+            Some(lp): lp
+            nil:
+                return GraphResolutionResult(
+                    nodes: [],
+                    conflicts: ["Frozen lockfile missing required package '{dep.name}' (required by '{req.parent}')"],
+                    lockfile: nil
+                )
+
+        if not satisfies_with_options(locked_pkg.version, dep.constraint, true):
+            return GraphResolutionResult(
+                nodes: [],
+                conflicts: ["Frozen package '{dep.name}@{locked_pkg.version.to_string()}' violates constraint from '{req.parent}'"],
+                lockfile: nil
+            )
+
+        val rel = match catalog.find_release(dep.name, locked_pkg.version):
+            Some(r): r
+            nil:
+                return GraphResolutionResult(
+                    nodes: [],
+                    conflicts: ["Frozen package '{dep.name}@{locked_pkg.version.to_string()}' not found in registry catalog"],
+                    lockfile: nil
+                )
+
+        if rel.yanked and not allow_yanked:
+            return GraphResolutionResult(
+                nodes: [],
+                conflicts: ["Frozen package '{dep.name}@{locked_pkg.version.to_string()}' is yanked"],
+                lockfile: nil
+            )
+
+        if rel.checksum != locked_pkg.checksum:
+            return GraphResolutionResult(
+                nodes: [],
+                conflicts: ["Frozen checksum mismatch for '{dep.name}@{locked_pkg.version.to_string()}'"],
+                lockfile: nil
+            )
+
+        val expected_source = dependency_source_to_string(rel.source)
+        if expected_source != locked_pkg.source:
+            return GraphResolutionResult(
+                nodes: [],
+                conflicts: ["Frozen source mismatch for '{dep.name}': lock='{locked_pkg.source}', catalog='{expected_source}'"],
+                lockfile: nil
+            )
+
+        if not visited.contains_key(dep.name):
+            visited[dep.name] = true
+            var dep_refs: [text] = []
+            var next_trail: [text] = []
+            for t in req.trail:
+                next_trail.push(t)
+            next_trail.push(dep.name)
+            for child_dep in rel.dependencies:
+                if child_dep.optional:
+                    continue
+                val child_lp = match lockfile.find_package(child_dep.name):
+                    Some(cp): cp
+                    nil:
+                        return GraphResolutionResult(
+                            nodes: [],
+                            conflicts: ["Frozen lockfile missing transitive dependency '{child_dep.name}' of '{dep.name}'"],
+                            lockfile: nil
+                        )
+                dep_refs.push("{child_dep.name}@{child_lp.version.to_string()}")
+                queue.push(PendingRequirement(
+                    parent: "{dep.name}@{locked_pkg.version.to_string()}",
+                    dep: child_dep,
+                    trail: next_trail
+                ))
+            nodes_map[dep.name] = ResolvedGraphNode(
+                name: rel.name,
+                version: rel.version,
+                source: rel.source,
+                checksum: rel.checksum,
+                dependencies: _sort_strings(dep_refs)
+            )
+
+    if visited.keys().len() != lockfile.packages.len():
+        return GraphResolutionResult(
+            nodes: [],
+            conflicts: ["Frozen lockfile contains unreferenced extra packages ({lockfile.packages.len()} locked vs {visited.keys().len()} reachable)"],
+            lockfile: nil
+        )
+
+    var sorted_names = _sort_strings(nodes_map.keys())
+    var nodes: [ResolvedGraphNode] = []
+    for n in sorted_names:
+        nodes.push(nodes_map[n])
+
+    GraphResolutionResult(
+        nodes: nodes,
+        conflicts: [],
+        lockfile: Some(lockfile)
+    )
+
+export RegistryPackageRelease, RegistryCatalog, ResolveOptions
+export ResolvedGraphNode, GraphResolutionResult
+export resolve_dependency_graph, resolve_frozen_lockfile

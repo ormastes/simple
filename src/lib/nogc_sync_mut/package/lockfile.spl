@@ -1,31 +1,33 @@
-# Lockfile Parser and Generator
-# Handles simple.lock file operations
+# Lockfile Parser, Validator, and Generator
+# Handles simple.lock file operations with graph, checksum, and cycle validation.
 
-use std.io.{file_read, time_now_unix_micros, timestamp_year, timestamp_month, timestamp_day, timestamp_hour, timestamp_minute, timestamp_second}
-use std.package_sffi.{path_exists}
-use package.types
-use package.semver
+use std.io_runtime.{
+    file_read, file_exists, time_now_unix_micros,
+    timestamp_year, timestamp_month, timestamp_day,
+    timestamp_hour, timestamp_minute, timestamp_second
+}
+use std.nogc_sync_mut.package.types.{
+    Version, DependencySource, GitRef, LockedPackage, Lockfile, ResolvedDependency
+}
+use std.nogc_sync_mut.package.semver.{parse_version, version_equal}
 use std.db_atomic.{atomic_write, DbConfig}
 
 # ============================================================================
 # Lockfile Parsing
 # ============================================================================
 
-fn parse_lockfile_file(path: text) -> Result<Lockfile, text>:
-    """Parse a lockfile from disk"""
-    if not path_exists(path):
+pub fn parse_lockfile_file(path: text) -> Result<Lockfile, text>:
+    """Parse a lockfile from disk."""
+    if not file_exists(path):
         return Err("Lockfile not found: {path}")
 
     val content = file_read(path)
-    match content:
-        case Ok(text):
-            parse_lockfile_string(text)
-        case Err(_):
-            Err("Failed to read lockfile: {path}")
+    parse_lockfile_string(content)
 
-fn parse_lockfile_string(content: text) -> Result<Lockfile, text>:
-    """Parse a lockfile from SDN string"""
+pub fn parse_lockfile_string(content: text) -> Result<Lockfile, text>:
+    """Parse a lockfile from SDN string."""
     var version = 1
+    var has_version = false
     var generated = ""
     var in_packages = false
     var columns: [text] = []
@@ -37,12 +39,17 @@ fn parse_lockfile_string(content: text) -> Result<Lockfile, text>:
             continue
 
         if line.starts_with("lockfile_version:"):
-            val v = line.substring("lockfile_version:".len()).trim()
-            version = v.to_int() ?? 1
+            val v = line.substring("lockfile_version:".byte_len(), line.byte_len()).trim()
+            match v.to_int():
+                Some(parsed_v):
+                    version = parsed_v
+                    has_version = true
+                nil:
+                    return Err("Invalid lockfile_version: '{v}'")
             continue
 
         if line.starts_with("generated:"):
-            generated = line.substring("generated:".len()).trim()
+            generated = line.substring("generated:".byte_len(), line.byte_len()).trim()
             continue
 
         if line.starts_with("packages |"):
@@ -58,7 +65,7 @@ fn parse_lockfile_string(content: text) -> Result<Lockfile, text>:
 
         val cells = parse_csv_like_line(line)
         if cells.len() < 4:
-            continue
+            return Err("Malformed lockfile row (expected at least 4 columns): {line}")
 
         var name = ""
         var version_str = ""
@@ -81,17 +88,17 @@ fn parse_lockfile_string(content: text) -> Result<Lockfile, text>:
                 dependencies = parse_deps_cell(value)
             i = i + 1
 
+        if name == "":
+            return Err("Lockfile row missing package name")
         val (ok, ver_opt, err) = parse_version(version_str)
         if not ok:
             return Err("Invalid version for '{name}': {err}")
-        val version = match ver_opt:
-            Some(value):
-                value
-            nil:
-                return Err("Invalid version for '{name}': missing parsed version")
+        val ver = match ver_opt:
+            Some(value): value
+            nil: return Err("Invalid version for '{name}': missing parsed version")
         packages.push(LockedPackage(
             name: name,
-            version: version,
+            version: ver,
             source: source,
             checksum: checksum,
             dependencies: dependencies
@@ -99,6 +106,8 @@ fn parse_lockfile_string(content: text) -> Result<Lockfile, text>:
 
     if version != 1:
         return Err("Unsupported lockfile version: {version}")
+    if not has_version and not in_packages:
+        return Err("Lockfile missing version and packages table")
 
     Ok(Lockfile(
         version: version,
@@ -150,9 +159,9 @@ fn parse_deps_cell(raw: text) -> [text]:
 # Lockfile Generation
 # ============================================================================
 
-fn generate_lockfile(resolved: [ResolvedDependency]) -> Lockfile:
-    """Generate a lockfile from resolved dependencies"""
-    var packages = []
+pub fn generate_lockfile(resolved: [ResolvedDependency]) -> Lockfile:
+    """Generate a lockfile from resolved dependencies."""
+    var packages: [LockedPackage] = []
 
     for dep in resolved:
         val pkg = locked_package_from_resolved(dep)
@@ -164,21 +173,21 @@ fn generate_lockfile(resolved: [ResolvedDependency]) -> Lockfile:
         packages: packages
     )
 
-fn locked_package_from_resolved(dep: ResolvedDependency) -> LockedPackage:
-    """Convert resolved dependency to locked package"""
+pub fn locked_package_from_resolved(dep: ResolvedDependency) -> LockedPackage:
+    """Convert resolved dependency to locked package."""
     val source_str = dependency_source_to_string(dep.source)
-    val checksum = dep.checksum.unwrap_or("sha256:unknown")
+    val checksum = dep.checksum.unwrap_or("")
 
     LockedPackage(
         name: dep.name,
         version: dep.version,
         source: source_str,
         checksum: checksum,
-        dependencies: []  # Will be populated by resolver
+        dependencies: []
     )
 
-fn dependency_source_to_string(source: DependencySource) -> text:
-    """Convert dependency source to lockfile format"""
+pub fn dependency_source_to_string(source: DependencySource) -> text:
+    """Convert dependency source to lockfile format."""
     match source:
         DependencySource.Registry:
             "registry"
@@ -198,8 +207,8 @@ fn dependency_source_to_string(source: DependencySource) -> text:
 # Lockfile Serialization
 # ============================================================================
 
-fn lockfile_to_string(lockfile: Lockfile) -> text:
-    """Serialize lockfile to SDN format"""
+pub fn lockfile_to_string(lockfile: Lockfile) -> text:
+    """Serialize lockfile to SDN format."""
     var parts = [
         "# Generated by Simple Package Manager",
         "# Do not edit manually",
@@ -217,17 +226,17 @@ fn lockfile_to_string(lockfile: Lockfile) -> text:
     parts.join("\n") + "\n"
 
 fn format_dependencies_array(deps: [text]) -> text:
-    """Format dependencies array for table"""
+    """Format dependencies array for table."""
     if deps.is_empty():
         return "[]"
 
     "[" + deps.join(", ") + "]"
 
-fn write_lockfile(lockfile: Lockfile, path: text) -> Result<(), text>:
-    """Write lockfile to disk atomically (CRITICAL - dependency management!)"""
+pub fn write_lockfile(lockfile: Lockfile, path: text) -> Result<(), text>:
+    """Validate and write lockfile to disk atomically."""
+    validate_lockfile_detailed(lockfile)?
     val content = lockfile_to_string(lockfile)
 
-    # Atomic write with backup to prevent lockfile corruption
     val write_result = atomic_write(path, content, DbConfig.defaults())
     match write_result:
         case Ok(_):
@@ -239,72 +248,140 @@ fn write_lockfile(lockfile: Lockfile, path: text) -> Result<(), text>:
 # Lockfile Validation
 # ============================================================================
 
-fn validate_lockfile(lockfile: Lockfile) -> bool:
-    """Validate lockfile integrity
-
-    Checks:
-        - All packages have valid checksums
-        - All dependency references exist
-        - No circular dependencies
+pub fn validate_lockfile_detailed(lockfile: Lockfile) -> Result<(), text>:
+    """Validate lockfile integrity:
+    - Format version == 1
+    - Unique non-empty package names
+    - Valid non-empty source and sha256:<64-hex> checksums (never un-lockable)
+    - All dependency references exist, match pinned @version if present, and do not self-depend
+    - No circular dependencies in the lock graph
     """
-    # Check all packages have checksums
-    for pkg in lockfile.packages:
-        if not validate_checksum(pkg.checksum):
-            return false
+    if lockfile.version != 1:
+        return Err("Unsupported lockfile version: {lockfile.version}")
 
-    # Check all dependency references exist
+    var by_name: Dict<text, LockedPackage> = {}
+    for pkg in lockfile.packages:
+        if pkg.name == "":
+            return Err("Lockfile contains empty package name")
+        if by_name.contains_key(pkg.name):
+            return Err("Duplicate locked package entry: {pkg.name}")
+        if pkg.source == "":
+            return Err("Package '{pkg.name}' has empty un-lockable source")
+        if not validate_checksum(pkg.checksum):
+            return Err("Package '{pkg.name}' has invalid or missing SHA-256 checksum: '{pkg.checksum}'")
+        by_name[pkg.name] = pkg
+
+    # Verify dependency edge integrity
     for pkg in lockfile.packages:
         for dep_ref in pkg.dependencies:
             val dep_name = extract_package_name_from_ref(dep_ref)
-            if not lockfile.has_package(dep_name):
-                return false
+            if dep_name == "":
+                return Err("Package '{pkg.name}' contains empty dependency reference")
+            if dep_name == pkg.name:
+                return Err("Self-dependency cycle on '{pkg.name}'")
+            if not by_name.contains_key(dep_name):
+                return Err("Package '{pkg.name}' depends on unlocked package '{dep_name}'")
+            val dep_ver_opt = extract_package_version_from_ref(dep_ref)
+            match dep_ver_opt:
+                Some(expected_ver):
+                    val target = by_name[dep_name]
+                    if target.version.to_string() != expected_ver:
+                        return Err("Package '{pkg.name}' pins '{dep_name}@{expected_ver}', but lockfile has '{target.version.to_string()}'")
+                nil:
+                    pass_do_nothing("unpinned name-only ref")
 
-    true
+    # 3-color DFS cycle detection (0=unvisited, 1=visiting, 2=visited)
+    var color: Dict<text, i64> = {}
+    for pkg in lockfile.packages:
+        color[pkg.name] = 0
+
+    for pkg in lockfile.packages:
+        if color[pkg.name] == 0:
+            _dfs_check_cycle(pkg.name, by_name, color, [pkg.name])?
+
+    Ok(())
+
+fn _dfs_check_cycle(node: text, by_name: Dict<text, LockedPackage>, color: Dict<text, i64>, trail: [text]) -> Result<(), text>:
+    color[node] = 1
+    val pkg = by_name[node]
+    for dep_ref in pkg.dependencies:
+        val dep_name = extract_package_name_from_ref(dep_ref)
+        val state = color[dep_name]
+        if state == 1:
+            var cycle_trail = trail
+            cycle_trail.push(dep_name)
+            return Err("Circular dependency detected in lockfile: " + cycle_trail.join(" -> "))
+        if state == 0:
+            var next_trail = trail
+            next_trail.push(dep_name)
+            _dfs_check_cycle(dep_name, by_name, color, next_trail)?
+    color[node] = 2
+    Ok(())
+
+fn validate_lockfile(lockfile: Lockfile) -> bool:
+    """Validate lockfile integrity (checksums, references, pinned versions, and acyclicity)."""
+    validate_lockfile_detailed(lockfile).is_ok()
+
+fn _is_hex_byte(b: i64) -> bool:
+    (b >= 48 and b <= 57) or (b >= 97 and b <= 102) or (b >= 65 and b <= 70)
 
 fn validate_checksum(checksum: text) -> bool:
-    """Validate checksum format (must be sha256:hex)"""
+    """Validate checksum format (must be sha256:<64 hex chars>)."""
     if not checksum.starts_with("sha256:"):
         return false
 
-    # Check length (sha256: + 64 hex chars = 71)
-    if checksum.len() < 71:
+    if checksum.byte_len() != 71:
         return false
+
+    var i = 7
+    while i < 71:
+        if not _is_hex_byte(checksum.byte_at(i)):
+            return false
+        i = i + 1
 
     true
 
-fn extract_package_name_from_ref(ref: text) -> text:
-    """Extract package name from reference like 'http@1.1.0'"""
-    val parts = ref.split("@")
-    if parts.len() > 0:
-        parts[0]
-    else:
-        ref
+pub fn extract_package_name_from_ref(ref_str: text) -> text:
+    """Extract package name from reference like 'http@1.1.0' or '@scope/http@1.1.0'."""
+    val at_idx = _find_last_at(ref_str)
+    if at_idx > 0:
+        return ref_str.substring(0, at_idx)
+    ref_str
+
+pub fn extract_package_version_from_ref(ref_str: text) -> text?:
+    """Extract pinned version from reference like 'http@1.1.0', or nil if absent."""
+    val at_idx = _find_last_at(ref_str)
+    if at_idx > 0 and at_idx + 1 < ref_str.byte_len():
+        return Some(ref_str.substring(at_idx + 1, ref_str.byte_len()))
+    nil
+
+fn _find_last_at(s: text) -> i64:
+    var i = s.byte_len() - 1
+    while i >= 0:
+        if s.byte_at(i) == 64:
+            return i
+        i = i - 1
+    -1
 
 # ============================================================================
 # Lockfile Utilities
 # ============================================================================
 
-fn lockfile_path() -> text:
-    """Get standard lockfile path for current directory"""
+pub fn lockfile_path() -> text:
+    """Get standard lockfile path for current directory."""
     "./simple.lock"
 
 fn has_lockfile() -> bool:
-    """Check if lockfile exists in current directory"""
-    path_exists(lockfile_path())
+    """Check if lockfile exists in current directory."""
+    file_exists(lockfile_path())
 
 fn current_iso8601_timestamp() -> text:
-    """Get current timestamp in ISO 8601 format"""
+    """Get current timestamp in ISO 8601 format."""
     val now_micros = time_now_unix_micros()
     format_iso8601_from_micros(now_micros)
 
 fn format_iso8601_from_micros(micros: i64) -> text:
-    """Format Unix microseconds as ISO 8601"""
-    # Simplified for now - will need proper datetime formatting
-    # Format: 2026-02-01T12:34:56Z
-
-    val seconds = micros / 1000000
-
-    # Extract components (simplified) - using functions from app.io.time_ops
+    """Format Unix microseconds as ISO 8601."""
     val year = timestamp_year(micros) as i64
     val month = timestamp_month(micros) as i64
     val day = timestamp_day(micros) as i64
@@ -312,37 +389,33 @@ fn format_iso8601_from_micros(micros: i64) -> text:
     val minute = timestamp_minute(micros) as i64
     val second = timestamp_second(micros) as i64
 
-    # Format with zero padding
     "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
 
 # ============================================================================
 # Lockfile Comparison (for updates)
 # ============================================================================
 
-fn compare_lockfiles(old: Lockfile, new: Lockfile) -> LockfileChanges:
-    """Compare two lockfiles to find changes"""
-    var added = []
-    var removed = []
-    var updated = []
+pub fn compare_lockfiles(old: Lockfile, new: Lockfile) -> LockfileChanges:
+    """Compare two lockfiles to find changes."""
+    var added: [text] = []
+    var removed: [text] = []
+    var updated: [(text, Version, Version)] = []
 
-    # Find added packages
     for pkg in new.packages:
         if not old.has_package(pkg.name):
             added.push(pkg.name)
 
-    # Find removed packages
     for pkg in old.packages:
         if not new.has_package(pkg.name):
             removed.push(pkg.name)
 
-    # Find updated packages
     for new_pkg in new.packages:
         match old.find_package(new_pkg.name):
             Some(old_pkg):
                 if not version_equal(new_pkg.version, old_pkg.version):
                     updated.push((new_pkg.name, old_pkg.version, new_pkg.version))
             nil:
-                pass  # Already in added list
+                pass_do_nothing("already in added list")
 
     LockfileChanges(
         added: added,
@@ -351,10 +424,10 @@ fn compare_lockfiles(old: Lockfile, new: Lockfile) -> LockfileChanges:
     )
 
 struct LockfileChanges:
-    """Changes between two lockfiles"""
+    """Changes between two lockfiles."""
     added: [text]
     removed: [text]
-    updated: [(text, Version, Version)]  # (name, old_version, new_version)
+    updated: [(text, Version, Version)]
 
     fn has_changes() -> bool:
         not (self.added.is_empty() and
@@ -362,7 +435,7 @@ struct LockfileChanges:
              self.updated.is_empty())
 
     fn summary() -> text:
-        var parts = []
+        var parts: [text] = []
 
         if not self.added.is_empty():
             parts.push("Added {self.added.len()} packages")
@@ -374,3 +447,11 @@ struct LockfileChanges:
             parts.push("Updated {self.updated.len()} packages")
 
         parts.join("\n") + (if parts.is_empty() then "" else "\n")
+
+export parse_lockfile_file, parse_lockfile_string, generate_lockfile
+export locked_package_from_resolved, dependency_source_to_string
+export lockfile_to_string, write_lockfile
+export validate_lockfile, validate_lockfile_detailed, validate_checksum
+export extract_package_name_from_ref, extract_package_version_from_ref
+export compare_lockfiles, LockfileChanges
+export lockfile_path, has_lockfile

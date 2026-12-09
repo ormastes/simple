@@ -1,48 +1,66 @@
 # SemVer Parser and Constraint Matching
 # Implements Semantic Versioning 2.0.0 specification
 #
-# FIXED: Replaced Result<T, E> generic types with simple tuples (bool, value, error)
-# to avoid interpreter hang issues with generics.
+# Tuple-returning parse_version / parse_constraint preserved for interpreter compatibility.
 
-use app.package.types
+use std.nogc_sync_mut.package.types.{Version, VersionConstraint}
 
 # ============================================================================
 # Version Parsing
 # ============================================================================
 
+fn _find_first_byte(s: text, target: i64) -> i64:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        if s.byte_at(i) == target:
+            return i
+        i = i + 1
+    -1
+
 # Return type: (success: bool, version: Version?, error: text)
 pub fn parse_version(s: text) -> (bool, Version?, text):
-    """Parse a semantic version string.
+    """Parse a semantic version string (SemVer 2.0.0).
 
     Examples:
         1.2.3
         1.2.3-alpha.1
         1.2.3+build.123
         1.2.3-beta.2+exp.sha.5114f85
-
-    Returns: (true, Version(...), "") on success
-             (false, nil, "error message") on failure
     """
-    # Split by + to separate build metadata
-    val parts = s.split("+")
-    val version_part = parts[0]
-    var build = nil
-    if parts.len() > 1:
-        build = Some(parts[1])
+    if s.byte_len() == 0:
+        return (false, nil, "Version string cannot be empty")
 
-    # Split by - to separate prerelease
-    val pre_parts = version_part.split("-")
-    val core_version = pre_parts[0]
-    var prerelease = nil
-    if pre_parts.len() > 1:
-        prerelease = Some(pre_parts[1])
+    # Split on first '+' to separate build metadata
+    val plus_idx = _find_first_byte(s, 43)
+    var version_part = s
+    var build: text? = nil
+    if plus_idx >= 0:
+        version_part = s.substring(0, plus_idx)
+        val build_str = s.substring(plus_idx + 1, s.byte_len())
+        if build_str == "":
+            return (false, nil, "Build metadata after '+' cannot be empty")
+        build = Some(build_str)
+
+    # Split on first '-' to separate prerelease (preserving hyphens inside prerelease)
+    val dash_idx = _find_first_byte(version_part, 45)
+    var core_version = version_part
+    var prerelease: text? = nil
+    if dash_idx >= 0:
+        core_version = version_part.substring(0, dash_idx)
+        val pre_str = version_part.substring(dash_idx + 1, version_part.byte_len())
+        if pre_str == "":
+            return (false, nil, "Prerelease identifier after '-' cannot be empty")
+        for pre_id in pre_str.split("."):
+            if pre_id == "":
+                return (false, nil, "Prerelease identifier cannot contain empty segment")
+        prerelease = Some(pre_str)
 
     # Parse core version (MAJOR.MINOR.PATCH)
     val components = core_version.split(".")
     if components.len() != 3:
         return (false, nil, "Version must have exactly 3 components (MAJOR.MINOR.PATCH)")
 
-    # Parse each component as integer
     val (major_ok, major_val, major_err) = parse_int_component(components[0])
     if not major_ok:
         return (false, nil, major_err)
@@ -67,91 +85,120 @@ pub fn parse_version(s: text) -> (bool, Version?, text):
 
 # Return type: (success: bool, value: i64, error: text)
 fn parse_int_component(s: text) -> (bool, i64, text):
-    """Parse a version component as non-negative integer.
-
-    Returns: (true, number, "") on success
-             (false, 0, "error message") on failure
-    """
-    if s.is_empty():
+    """Parse a version core component as non-negative integer without leading zeros."""
+    val size = s.byte_len()
+    if size == 0:
         return (false, 0, "Version component cannot be empty")
 
-    # Check for negative or non-numeric
     if s.starts_with("-"):
         return (false, 0, "Version component cannot be negative")
 
-    val size = s.len()
+    if size > 1 and s.byte_at(0) == 48:
+        return (false, 0, "Version component cannot have leading zeros")
+
     var i = 0
     while i < size:
-        val ch = s[i:i + 1]
-        if ch < "0" or ch > "9":
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
             return (false, 0, "Version component must be numeric")
         i = i + 1
 
-    # Try to parse as integer
-    val num = s.to_int() ?? 0
-    if num == nil:
-        return (false, 0, "Version component must be numeric")
-    if num < 0:
-        return (false, 0, "Version component must be non-negative")
-
-    (true, num, "")
+    match s.to_int():
+        Some(num):
+            if num < 0:
+                return (false, 0, "Version component must be non-negative")
+            (true, num, "")
+        nil:
+            (false, 0, "Version component must be numeric")
 
 # ============================================================================
-# Version Comparison
+# Version Comparison (SemVer 2.0.0)
 # ============================================================================
 
-fn version_equal(a: Version, b: Version) -> bool:
-    """Check if two versions are equal (ignoring build metadata)"""
-    a.major == b.major and
-    a.minor == b.minor and
-    a.patch == b.patch and
-    a.prerelease == b.prerelease
+fn _is_digits_only(s: text) -> bool:
+    val n = s.byte_len()
+    if n == 0:
+        return false
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    true
 
-fn version_greater(a: Version, b: Version) -> bool:
-    """Check if version a > version b"""
-    # Compare major version
+fn _compare_prerelease(a_pre: text, b_pre: text) -> i64:
+    val a_ids = a_pre.split(".")
+    val b_ids = b_pre.split(".")
+    val min_len = if a_ids.len() < b_ids.len(): a_ids.len() else: b_ids.len()
+    var i = 0
+    while i < min_len:
+        val a_id = a_ids[i]
+        val b_id = b_ids[i]
+        if a_id != b_id:
+            val a_num = _is_digits_only(a_id)
+            val b_num = _is_digits_only(b_id)
+            if a_num and b_num:
+                val av = a_id.to_int() ?? 0
+                val bv = b_id.to_int() ?? 0
+                if av > bv:
+                    return 1
+                if av < bv:
+                    return -1
+            elif a_num and not b_num:
+                return -1
+            elif not a_num and b_num:
+                return 1
+            else:
+                if a_id > b_id:
+                    return 1
+                if a_id < b_id:
+                    return -1
+        i = i + 1
+    if a_ids.len() > b_ids.len():
+        return 1
+    if a_ids.len() < b_ids.len():
+        return -1
+    0
+
+@allow(primitive_api) # reason: standard 3-way comparison (-1, 0, 1)
+pub fn version_compare(a: Version, b: Version) -> i64:
+    """Compare two versions per SemVer 2.0.0, returning -1, 0, or 1."""
     if a.major != b.major:
-        return a.major > b.major
-
-    # Compare minor version
+        return if a.major > b.major: 1 else: -1
     if a.minor != b.minor:
-        return a.minor > b.minor
-
-    # Compare patch version
+        return if a.minor > b.minor: 1 else: -1
     if a.patch != b.patch:
-        return a.patch > b.patch
-
-    # If core versions are equal, compare prerelease
-    # Prerelease versions have lower precedence than normal versions
+        return if a.patch > b.patch: 1 else: -1
     match a.prerelease:
         Some(a_pre):
             match b.prerelease:
-                Some(b_pre):
-                    # Both have prerelease, compare lexically
-                    return a_pre > b_pre
-                nil:
-                    # a has prerelease, b doesn't: a < b
-                    return false
+                Some(b_pre): _compare_prerelease(a_pre, b_pre)
+                nil: -1
         nil:
             match b.prerelease:
-                Some(_):
-                    # a doesn't have prerelease, b does: a > b
-                    return true
-                nil:
-                    # Neither has prerelease, versions are equal
-                    return false
+                Some(_): 1
+                nil: 0
+
+fn version_equal(a: Version, b: Version) -> bool:
+    """Check if two versions are equal (ignoring build metadata)"""
+    version_compare(a, b) == 0
+
+fn version_greater(a: Version, b: Version) -> bool:
+    """Check if version a > version b"""
+    version_compare(a, b) > 0
 
 fn version_less(a: Version, b: Version) -> bool:
     """Check if version a < version b"""
-    not version_equal(a, b) and not version_greater(a, b)
+    version_compare(a, b) < 0
 
 fn version_greater_equal(a: Version, b: Version) -> bool:
     """Check if version a >= version b"""
-    version_greater(a, b) or version_equal(a, b)
+    version_compare(a, b) >= 0
 
 fn version_less_equal(a: Version, b: Version) -> bool:
     """Check if version a <= version b"""
-    version_less(a, b) or version_equal(a, b)
+    version_compare(a, b) <= 0
 
 # ============================================================================
 # Constraint Matching
@@ -162,7 +209,7 @@ pub fn parse_constraint(s: text) -> (bool, VersionConstraint?, text):
     """Parse a version constraint string.
 
     Supported formats:
-        ^1.2.3      Compatible with 1.x.x (>= 1.2.3, < 2.0.0)
+        ^1.2.3      Compatible with 1.x.x (>= 1.2.3, < 2.0.0; 0.x locks minor; 0.0.x exact)
         ~1.2.3      Compatible with 1.2.x (>= 1.2.3, < 1.3.0)
         >=1.2.3     Greater than or equal
         >1.2.3      Greater than
@@ -174,13 +221,11 @@ pub fn parse_constraint(s: text) -> (bool, VersionConstraint?, text):
     """
     val trimmed = s.trim()
 
-    # Handle wildcard
     if trimmed == "*":
         return (true, Some(VersionConstraint.Any), "")
 
-    # Handle caret (^)
     if trimmed.starts_with("^"):
-        val version_str = trimmed.substring(1).trim()
+        val version_str = trimmed.substring(1, trimmed.byte_len()).trim()
         val (ok, version_opt, err) = parse_version(version_str)
         if not ok:
             return (false, nil, err)
@@ -190,9 +235,8 @@ pub fn parse_constraint(s: text) -> (bool, VersionConstraint?, text):
             nil:
                 return (false, nil, "Failed to parse version")
 
-    # Handle tilde (~)
     if trimmed.starts_with("~"):
-        val version_str = trimmed.substring(1).trim()
+        val version_str = trimmed.substring(1, trimmed.byte_len()).trim()
         val (ok, version_opt, err) = parse_version(version_str)
         if not ok:
             return (false, nil, err)
@@ -202,9 +246,8 @@ pub fn parse_constraint(s: text) -> (bool, VersionConstraint?, text):
             nil:
                 return (false, nil, "Failed to parse version")
 
-    # Handle comparison operators
     if trimmed.starts_with(">="):
-        val version_str = trimmed.substring(2).trim()
+        val version_str = trimmed.substring(2, trimmed.byte_len()).trim()
         val (ok, version_opt, err) = parse_version(version_str)
         if not ok:
             return (false, nil, err)
@@ -215,7 +258,7 @@ pub fn parse_constraint(s: text) -> (bool, VersionConstraint?, text):
                 return (false, nil, "Failed to parse version")
 
     if trimmed.starts_with(">"):
-        val version_str = trimmed.substring(1).trim()
+        val version_str = trimmed.substring(1, trimmed.byte_len()).trim()
         val (ok, version_opt, err) = parse_version(version_str)
         if not ok:
             return (false, nil, err)
@@ -226,7 +269,7 @@ pub fn parse_constraint(s: text) -> (bool, VersionConstraint?, text):
                 return (false, nil, "Failed to parse version")
 
     if trimmed.starts_with("<="):
-        val version_str = trimmed.substring(2).trim()
+        val version_str = trimmed.substring(2, trimmed.byte_len()).trim()
         val (ok, version_opt, err) = parse_version(version_str)
         if not ok:
             return (false, nil, err)
@@ -237,7 +280,7 @@ pub fn parse_constraint(s: text) -> (bool, VersionConstraint?, text):
                 return (false, nil, "Failed to parse version")
 
     if trimmed.starts_with("<"):
-        val version_str = trimmed.substring(1).trim()
+        val version_str = trimmed.substring(1, trimmed.byte_len()).trim()
         val (ok, version_opt, err) = parse_version(version_str)
         if not ok:
             return (false, nil, err)
@@ -248,7 +291,7 @@ pub fn parse_constraint(s: text) -> (bool, VersionConstraint?, text):
                 return (false, nil, "Failed to parse version")
 
     if trimmed.starts_with("="):
-        val version_str = trimmed.substring(1).trim()
+        val version_str = trimmed.substring(1, trimmed.byte_len()).trim()
         val (ok, version_opt, err) = parse_version(version_str)
         if not ok:
             return (false, nil, err)
@@ -258,7 +301,6 @@ pub fn parse_constraint(s: text) -> (bool, VersionConstraint?, text):
             nil:
                 return (false, nil, "Failed to parse version")
 
-    # No operator - treat as exact match
     val (ok, version_opt, err) = parse_version(trimmed)
     if not ok:
         return (false, nil, err)
@@ -268,26 +310,61 @@ pub fn parse_constraint(s: text) -> (bool, VersionConstraint?, text):
         nil:
             return (false, nil, "Failed to parse version")
 
-fn satisfies(version: Version, constraint: VersionConstraint) -> bool:
-    """Check if a version satisfies a constraint"""
+fn _same_core_tuple(a: Version, b: Version) -> bool:
+    a.major == b.major and a.minor == b.minor and a.patch == b.patch
+
+fn _prerelease_permitted_for_bound(candidate: Version, bound: Version, allow_prerelease: bool) -> bool:
+    if candidate.prerelease.is_none():
+        return true
+    if allow_prerelease:
+        return true
+    # Standard SemVer resolver policy: a prerelease candidate matches only if the
+    # constraint bound itself specifies a prerelease on the same (major, minor, patch) tuple.
+    bound.prerelease.is_some() and _same_core_tuple(candidate, bound)
+
+@allow(primitive_api) # reason: explicit boolean prerelease policy flag
+pub fn satisfies_with_options(version: Version, constraint: VersionConstraint, allow_prerelease: bool) -> bool:
+    """Check if a version satisfies a constraint with explicit prerelease handling."""
     match constraint:
-        VersionConstraint.Any:
-            true
-        VersionConstraint.Exact(v):
+        case VersionConstraint.Any:
+            version.prerelease.is_none() or allow_prerelease
+        case VersionConstraint.Exact(v):
             version_equal(version, v)
-        VersionConstraint.Greater(v):
-            version_greater(version, v)
-        VersionConstraint.GreaterEqual(v):
-            version_greater_equal(version, v)
-        VersionConstraint.Less(v):
-            version_less(version, v)
-        VersionConstraint.LessEqual(v):
-            version_less_equal(version, v)
-        VersionConstraint.Caret(v):
-            # ^1.2.3 means >= 1.2.3 and < 2.0.0
-            version_greater_equal(version, v) and version.major == v.major
-        VersionConstraint.Tilde(v):
-            # ~1.2.3 means >= 1.2.3 and < 1.3.0
-            version_greater_equal(version, v) and
-            version.major == v.major and
-            version.minor == v.minor
+        case VersionConstraint.Greater(v):
+            _prerelease_permitted_for_bound(version, v, allow_prerelease) and version_greater(version, v)
+        case VersionConstraint.GreaterEqual(v):
+            _prerelease_permitted_for_bound(version, v, allow_prerelease) and version_greater_equal(version, v)
+        case VersionConstraint.Less(v):
+            _prerelease_permitted_for_bound(version, v, allow_prerelease) and version_less(version, v)
+        case VersionConstraint.LessEqual(v):
+            _prerelease_permitted_for_bound(version, v, allow_prerelease) and version_less_equal(version, v)
+        case VersionConstraint.Caret(v):
+            if not _prerelease_permitted_for_bound(version, v, allow_prerelease):
+                return false
+            if not version_greater_equal(version, v):
+                return false
+            if v.major == 0 and v.minor == 0:
+                return _same_core_tuple(version, v)
+            if v.major == 0:
+                return version.major == 0 and version.minor == v.minor
+            version.major == v.major
+        case VersionConstraint.Tilde(v):
+            if not _prerelease_permitted_for_bound(version, v, allow_prerelease):
+                return false
+            version_greater_equal(version, v) and version.major == v.major and version.minor == v.minor
+
+fn satisfies(version: Version, constraint: VersionConstraint) -> bool:
+    """Check if a version satisfies a constraint (strict SemVer prerelease policy)."""
+    satisfies_with_options(version, constraint, false)
+
+@allow(primitive_api) # reason: explicit boolean prerelease policy flag
+pub fn satisfies_all(version: Version, constraints: [VersionConstraint], allow_prerelease: bool) -> bool:
+    """Check if a version satisfies every constraint in a list."""
+    for c in constraints:
+        if not satisfies_with_options(version, c, allow_prerelease):
+            return false
+    true
+
+export parse_version, parse_constraint
+export version_compare, version_equal, version_greater, version_less, version_greater_equal, version_less_equal
+export satisfies, satisfies_with_options, satisfies_all

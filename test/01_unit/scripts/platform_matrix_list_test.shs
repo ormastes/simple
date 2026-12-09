@@ -1,0 +1,57 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
+fail() { echo "platform_matrix_list_test: $*" >&2; exit 1; }
+. "$ROOT/scripts/release/platform-tool-shards.shs"
+
+[ "$(platform_list_json '')" = '[]' ] || fail 'empty list'
+[ "$(platform_list_json 'linux-x86_64,darwin-arm64,linux-x86_64')" = '["linux-x86_64", "darwin-arm64", "linux-x86_64"]' ] || fail 'order/duplicate list'
+whitespace=$(printf ' ,\tlinux-x86_64\r\n, ,darwin-arm64,\f')
+[ "$(platform_list_json "$whitespace")" = '["linux-x86_64", "darwin-arm64"]' ] || fail 'trim/empty elements'
+for invalid in 'linux-x86_64,"' 'linux-x86_64,bad key' 'linux-x86_64,../bad'; do
+    rc=0
+    result=$(platform_list_json "$invalid" 2>/dev/null) || rc=$?
+    [ "$rc" -eq 2 ] || fail "invalid key exit $rc"
+    [ -z "$result" ] || fail 'invalid key produced partial JSON'
+done
+
+# A selected historical target does not own this matrix formatter. Replay
+# the actual workflow load/checkout and relevant resolver block in a tiny
+# Git fixture whose target only owns a synthetic dry-run catalog.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+git init -q "$tmp/repo"
+cd "$tmp/repo"
+git config user.name fixture
+git config user.email fixture@invalid
+mkdir -p scripts/release
+cat > scripts/release/cross-compile-platform-tools.shs <<'TARGET'
+[ "$#" -eq 11 ] && [ "$1" = --platform ] && [ "${11}" = --dry-run ] || exit 2
+case "$2" in linux-x86_64|darwin-arm64|windows-x86_64-msvc) ;; *) exit 2 ;; esac
+printf 'TOOLS=caret,caret_suite,cs,devhub\n'
+TARGET
+git add scripts
+git -c commit.gpgsign=false commit -qm historical
+TARGET_COMMIT=$(git rev-parse HEAD)
+cp "$ROOT/scripts/release/platform-tool-shards.shs" scripts/release/
+git add scripts
+git -c commit.gpgsign=false commit -qm workflow
+WORKFLOW_COMMIT=$(git rev-parse HEAD)
+workflow="$ROOT/.github/workflows/platform-wide-tools-rc.yml"
+sed -n '/^          \. .*platform-tool-shards\.shs$/,/^          git checkout --detach /p' "$workflow" > "$tmp/plan.sh"
+sed -n '/^          STABLE_DEFAULT=/,/^          SHARDS_JSON=/p' "$workflow" >> "$tmp/plan.sh"
+sed -n '/^          CROSS_JSON=/p; /^          DARWIN_JSON=/p; /echo "cross_platforms_json=/p; /echo "darwin_platforms_json=/p' "$workflow" >> "$tmp/plan.sh"
+: > "$tmp/output"
+TARGET_COMMIT="$TARGET_COMMIT" INPUT_PLATFORMS='linux-x86_64,darwin-arm64,windows-x86_64-msvc,simpleos-x86_64' INPUT_TOOLS=core INPUT_VARIANT=release INPUT_TOOLS_PER_JOB=2 GITHUB_OUTPUT="$tmp/output" sh -eu "$tmp/plan.sh"
+[ "$(git rev-parse HEAD)" = "$TARGET_COMMIT" ] || fail 'did not select historical revision'
+[ ! -e scripts/release/platform-tool-shards.shs ] || fail 'historical target unexpectedly owns formatter'
+printf '%s\n' 'cross_platforms_json=["linux-x86_64"]' 'darwin_platforms_json=["darwin-arm64"]' > "$tmp/expected"
+cmp "$tmp/expected" "$tmp/output" || fail 'historical matrix output'
+
+git checkout -q --detach "$WORKFLOW_COMMIT"
+: > "$tmp/output"
+rc=0
+TARGET_COMMIT="$TARGET_COMMIT" INPUT_PLATFORMS='linux-x86_64,unsupported' INPUT_TOOLS=core INPUT_VARIANT=release INPUT_TOOLS_PER_JOB=2 GITHUB_OUTPUT="$tmp/output" sh -eu "$tmp/plan.sh" >"$tmp/refusal.log" 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || fail "historical invalid platform exit $rc"
+[ ! -s "$tmp/output" ] || fail 'invalid dispatch wrote matrix output'
+printf '%s\n' 'platform_matrix_list_test: PASS'
