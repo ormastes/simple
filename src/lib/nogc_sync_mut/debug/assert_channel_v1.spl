@@ -4,9 +4,11 @@
 # blocks polling `<base>.cmd`; the owner reads the record (the confirmed halt) and
 # answers with a command. A stderr line is NOT trusted for a halt: any program can print
 # one. Lockless: each file is written once, whole, by exactly one side.
-use std.nogc_sync_mut.io_runtime.{file_exists, file_write, file_read, file_rename, file_delete, thread_sleep, time_now_monotonic_ms}
+use std.nogc_sync_mut.io_runtime.{file_exists, file_write, file_read, file_rename, file_delete, thread_sleep, time_now_monotonic_ms, process_is_running}
 
 pub val ASSERT_CHANNEL_ENV: text = "SIMPLE_DEBUG_CTRL"
+# Owner pid: a halted inferior stops waiting as soon as its owner process is gone.
+pub val ASSERT_CHANNEL_OWNER_ENV: text = "SIMPLE_DEBUG_CTRL_OWNER"
 
 fn publish_whole(path: text, content: text) -> bool:
     val tmp = path + ".tmp"
@@ -42,9 +44,11 @@ pub fn assert_channel_send_v1(base: text, cmd: text) -> bool:
         return false
     publish_whole(base + ".cmd", cmd)
 
-# Inferior side: block until the owner sends a command; "" after max_ms with none.
-pub fn assert_channel_wait_v1(base: text, max_ms: i64) -> text:
+# Inferior side: block until the owner sends a command; "" after max_ms with none, or as
+# soon as owner_pid (> 0) is no longer running, so a dead owner never strands the child.
+pub fn assert_channel_wait_v1(base: text, max_ms: i64, owner_pid: i64) -> text:
     val start = time_now_monotonic_ms()
+    var polls = 0
     while true:
         if file_exists(base + ".cmd"):
             val cmd = file_read(base + ".cmd")
@@ -52,5 +56,8 @@ pub fn assert_channel_wait_v1(base: text, max_ms: i64) -> text:
             return cmd.trim()
         if time_now_monotonic_ms() - start >= max_ms:
             return ""
+        if owner_pid > 0 and polls % 25 == 0 and not process_is_running(owner_pid):
+            return ""
+        polls = polls + 1
         thread_sleep(20)
     ""
