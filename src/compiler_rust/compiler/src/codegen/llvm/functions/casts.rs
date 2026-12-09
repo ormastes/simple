@@ -23,16 +23,16 @@ fn runtime_integer_cast_requires_decode(from_type: crate::hir::TypeId, to_type: 
         )
 }
 
-// An explicit semantic integer -> f64 cast is numeric conversion, not the
+// An explicit semantic integer -> f64/f32 cast is numeric conversion, not the
 // representation-only bitcast used when moving an existing f64 through the
 // RuntimeValue ABI. Do not classify ANY/text/nominal runtime words as integers
 // merely because their physical LLVM value happens to be an IntValue.
-fn explicit_integer_to_f64_source(
+fn explicit_integer_to_float_source(
     from_type: crate::hir::TypeId,
     to_type: crate::hir::TypeId,
 ) -> Option<(u32, bool)> {
     use crate::hir::TypeId as T;
-    if to_type != T::F64 {
+    if to_type != T::F64 && to_type != T::F32 {
         return None;
     }
     match from_type {
@@ -232,7 +232,7 @@ impl LlvmBackend {
             }
         }
 
-        if let Some((bits, signed)) = explicit_integer_to_f64_source(*from_type, *to_type) {
+        if let Some((bits, signed)) = explicit_integer_to_float_source(*from_type, *to_type) {
             let mut integer = match source_val {
                 inkwell::values::BasicValueEnum::IntValue(value) => value,
                 _ => {
@@ -264,12 +264,21 @@ impl LlvmBackend {
                 }
                 .map_err(|e| crate::error::factory::llvm_build_failed("numeric cast extend", &e))?;
             }
-            let converted = if signed {
-                builder.build_signed_int_to_float(integer, self.context_ref().f64_type(), "numeric_sitofp")
+            // One rounding straight to the target width, like the interpreter's
+            // `value as f32` (`semantics::cast_rules`). The f32 result is a
+            // FloatValue, so the F32 vreg spill stores it as a float; returning
+            // the integer word let that spill decode it as f64 bits (0.0 / NaN).
+            let float_type = if *to_type == crate::hir::TypeId::F32 {
+                self.context_ref().f32_type()
             } else {
-                builder.build_unsigned_int_to_float(integer, self.context_ref().f64_type(), "numeric_uitofp")
+                self.context_ref().f64_type()
+            };
+            let converted = if signed {
+                builder.build_signed_int_to_float(integer, float_type, "numeric_sitofp")
+            } else {
+                builder.build_unsigned_int_to_float(integer, float_type, "numeric_uitofp")
             }
-            .map_err(|e| crate::error::factory::llvm_build_failed("numeric integer-to-f64 cast", &e))?;
+            .map_err(|e| crate::error::factory::llvm_build_failed("numeric integer-to-float cast", &e))?;
             return Ok(converted.into());
         }
 
@@ -340,7 +349,7 @@ impl LlvmBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::{explicit_integer_to_f64_source, runtime_integer_cast_requires_decode};
+    use super::{explicit_integer_to_float_source, runtime_integer_cast_requires_decode};
     use crate::hir::TypeId;
 
     #[test]
@@ -354,13 +363,15 @@ mod tests {
 
     #[test]
     fn explicit_integer_to_f64_is_gated_by_semantic_type() {
-        assert_eq!(explicit_integer_to_f64_source(TypeId::I64, TypeId::F64), Some((64, true)));
-        assert_eq!(explicit_integer_to_f64_source(TypeId::U64, TypeId::F64), Some((64, false)));
+        assert_eq!(explicit_integer_to_float_source(TypeId::I64, TypeId::F64), Some((64, true)));
+        assert_eq!(explicit_integer_to_float_source(TypeId::U64, TypeId::F64), Some((64, false)));
         for from in [TypeId::ANY, TypeId::STRING, TypeId::F32, TypeId::F64, TypeId::BOOL] {
-            assert_eq!(explicit_integer_to_f64_source(from, TypeId::F64), None);
+            assert_eq!(explicit_integer_to_float_source(from, TypeId::F64), None);
         }
-        assert_eq!(explicit_integer_to_f64_source(TypeId::I64, TypeId::I64), None);
-        assert_eq!(explicit_integer_to_f64_source(TypeId::I64, TypeId::F32), None);
+        assert_eq!(explicit_integer_to_float_source(TypeId::I64, TypeId::I64), None);
+        assert_eq!(explicit_integer_to_float_source(TypeId::I64, TypeId::F32), Some((64, true)));
+        assert_eq!(explicit_integer_to_float_source(TypeId::U8, TypeId::F32), Some((8, false)));
+        assert_eq!(explicit_integer_to_float_source(TypeId::ANY, TypeId::F32), None);
     }
 
     #[cfg(feature = "llvm")]

@@ -920,6 +920,9 @@ f64 -> i64 ABI bitcast, and `compile_cast` had no float -> int arm at all.
   store/load type for StructInit, FieldSet and FieldGet.
   Tests: `llvm_f32_param_and_return_carry_the_value` (JIT),
   `llvm_f32_field_store_matches_its_load_width`.
+  Trap: every producer of an f32 vreg must yield a float, never an integer
+  value — `compile_cast` int -> F32 now emits sitofp/uitofp to `float`
+  (it returned the integer and the f32 spill read it as bits: `7 as f32` = 0).
 - Native matrix `test/fixtures/native/pow_f32_matrix/` +
   `compiler/tests/pow_f32_matrix_engines.rs`: 4 lanes byte-identical.
 - Open (both native backends): an f32-RETURNING lambda is declared I64 by

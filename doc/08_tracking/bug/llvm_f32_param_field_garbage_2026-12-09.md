@@ -86,3 +86,18 @@ Decided from MIR types, not backend guesses:
   the new arms are 64-bit only.
 - The interpreter prints `val g: f32 = 2; "{g}"` as `2`; JIT and both native
   lanes print `2.0`.
+
+## Follow-up: explicit `int as f32` (2026-12-09, review of `fa4f336cb78`)
+
+The f32-typed vreg spill decodes an i64 word as f64-widened bits. `compile_cast`
+had no int -> f32 arm: `n as f32` returned the INTEGER word unchanged, which the
+old spill turned into a float with `sitofp` by accident and the new spill read
+as bits (`{7 as f32}` = 0.0, `i as f32` with `i: i32 = -9` = -NaN, `tof(7)` =
+0.0, `[n as f32][0]` = 0.0). The integer -> f64 arm
+(`explicit_integer_to_float_source`, `functions/casts.rs`) now also covers F32
+and emits `sitofp`/`uitofp` straight to `float` (one rounding, the
+interpreter's `value as f32`). Rows `i2f32_*` in
+`test/fixtures/native/pow_f32_matrix` (i64, i32, i8, u8, u64, negative inputs,
+literal, local, return, array element): wrong on `fa4f336cb78` LLVM, all four
+lanes byte-identical after. Not covered: a u64 above 2^63 (the interpreter
+converts the signed i64 view).
