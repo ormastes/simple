@@ -1334,13 +1334,13 @@ impl Lowerer {
                 // from the local, as a `let` with an annotation does (todo 1110).
                 let fn_target = matches!(target.kind, HirExprKind::Local(_))
                     && matches!(self.module.types.get(target.ty), Some(HirType::Function { .. }));
-                // (An operand lambda of `>>` would itself pick up the slot's
-                // type, which is only right for the left one: keep those as
-                // they are.)
+                // (An operand lambda of `>>` / `<<` would itself pick up the
+                // slot's type, which is only right for the inner one: keep
+                // those as they are.)
                 let takes_slot_type = match &assign.value {
                     ast::ast::Expr::Lambda { .. } => true,
                     ast::ast::Expr::Binary {
-                        op: ast::ast::BinOp::ShiftRight | ast::ast::BinOp::Compose,
+                        op: ast::ast::BinOp::ShiftRight | ast::ast::BinOp::ShiftLeft | ast::ast::BinOp::Compose,
                         left,
                         right,
                     } => {

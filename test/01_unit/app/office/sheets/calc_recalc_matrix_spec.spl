@@ -31,7 +31,8 @@ dependent re-evaluated its dependency instead of reading the parked result.
 use std.spec
 use std.spec.step
 use app.office.sheets.spreadsheet.{Sheet}
-use app.office.sheets.cell.{CellValue, cell_display_text}
+use app.office.sheets.cell.{CellValue, CellRef, cell_display_text}
+use app.office.sheets.sheets_app.{SheetsApp}
 use app.office.sheets.formula.{evaluate_formula, evaluate_formula_array}
 use app.office.sheets.grid_render.{office_grid_body}
 use common.ui.spreadsheet_grid.{spreadsheet_grid_default_metrics}
@@ -237,13 +238,15 @@ describe "Calc circular references":
         while n <= 40:
             sh.set_value("A{n}", "=A{n - 1}+1")
             n = n + 1
-        step("Evaluate the chain tip directly: either its value or a nesting-depth error")
-        val tip = evaluate_formula("A40", sh)
-        # oracle: the chain is acyclic, so "Circular reference" is a mislabel;
-        # direct evaluation is depth-bounded (MAX_EVAL_DEPTH), so it yields
-        # 40 (=1+39) or the distinct nesting-depth error.
-        expect(_err_msg(tip) == "Circular reference").to_equal(false)
-        expect(_num(tip) == 40.0 or _err_msg(tip) == "Formula nesting too deep").to_equal(true)
+        step("Evaluate the chain directly: within the depth bound a value, beyond it the nesting error")
+        # oracle: formula.MAX_EVAL_DEPTH = 64 and a plain reference costs 2
+        # depth per hop (_eval_cell_formula + _resolve_cell_value), so direct
+        # evaluation reaches 31 hops: A32 = 1+31 = 32, while A33 (32 hops) and
+        # A40 (39 hops) exceed the bound. The chain is acyclic, so the error is
+        # the nesting-depth one, never "Circular reference".
+        expect(_num(evaluate_formula("A32", sh))).to_equal(32.0)
+        expect(_err_msg(evaluate_formula("A33", sh))).to_equal("Formula nesting too deep")
+        expect(_err_msg(evaluate_formula("A40", sh))).to_equal("Formula nesting too deep")
         step("The recalc driver settles the whole chain")
         sh = recalculate_formula_cells(sh)
         expect(_disp(sh, "A40")).to_equal("40")  # oracle: 1 + 39 increments
@@ -251,6 +254,101 @@ describe "Calc circular references":
         sh.set_value("B1", "=B2")
         sh.set_value("B2", "=B1")
         expect(_err_msg(evaluate_formula("B1", sh))).to_equal("Circular reference")
+
+    it "does not report a diamond that shares one input as circular":
+        # @req REQ-WP13-014
+        step("Build D1=3, B1=D1, C1=D1, A1=B1+C1")
+        var sh = Sheet.new("shared_input")
+        sh.set_value("A1", "=B1+C1")
+        sh.set_value("B1", "=D1")
+        sh.set_value("C1", "=D1")
+        sh.set_value("D1", "3")
+        # oracle: D1 is reached twice but never re-entered while still on the
+        # evaluation stack, so the graph is acyclic: A1 = 3 + 3 = 6.
+        expect(_num(evaluate_formula("A1", sh))).to_equal(6.0)
+        step("Recalculate the sheet and read A1")
+        sh = recalculate_formula_cells(sh)
+        expect(_disp(sh, "A1")).to_equal("6")  # oracle: 3 + 3, not #CIRC!
+
+    it "keeps a circular reference visible through IFERROR":
+        # @req REQ-WP13-015
+        step("Build the cycle B1=B2, B2=B1 and wrap it in IFERROR")
+        var sh = Sheet.new("iferror_cycle")
+        sh.set_value("B1", "=B2")
+        sh.set_value("B2", "=B1")
+        sh.set_value("C1", "=IFERROR(B1,0)")
+        # oracle: Microsoft "IFERROR function" traps only error VALUES
+        # (#N/A, #VALUE!, #REF!, #DIV/0!, #NUM!, #NAME?, #NULL!); a circular
+        # reference is not one of them — Excel raises the circular-reference
+        # warning instead ("Remove or allow a circular reference"), and
+        # LibreOffice marks the cells Err:522 ("Circular reference"). So the
+        # fallback 0 must never hide the cycle.
+        expect(_err_msg(evaluate_formula("IFERROR(B1,0)", sh))).to_equal("Circular reference")
+        step("Recalculate: the IFERROR cell reaches the cycle and shows #CIRC!")
+        sh = recalculate_formula_cells(sh)
+        expect(_disp(sh, "C1")).to_equal("#CIRC!")
+
+    it "keeps the nesting-depth limit visible through IFERROR and gives the Excel value on recalc":
+        # @req REQ-WP13-015
+        step("Build A1=1, A(n)=A(n-1)+1 for n=2..40 and B1=IFERROR(A40,0)")
+        var sh = Sheet.new("iferror_deep")
+        sh.set_value("A1", "1")
+        var n = 2
+        while n <= 40:
+            sh.set_value("A{n}", "=A{n - 1}+1")
+            n = n + 1
+        sh.set_value("B1", "=IFERROR(A40,0)")
+        # oracle: in Excel/LibreOffice A40 is 40, an ordinary value, so
+        # IFERROR(A40,0) is 40 there — the fallback 0 is never the right
+        # answer. Direct evaluation cannot reach A40 (engine limit, see the
+        # chain scenario above); reporting the limit is honest, while returning
+        # 0 would be a silent wrong number.
+        expect(_err_msg(evaluate_formula("IFERROR(A40,0)", sh))).to_equal("Formula nesting too deep")
+        step("Recalculate: parked dependencies give the Excel answer 40")
+        sh = recalculate_formula_cells(sh)
+        expect(_disp(sh, "B1")).to_equal("40")  # oracle: IFERROR(40, 0) = 40
+
+describe "Calc app recalculates through the ordered recalc driver":
+    """
+    The Sheets app (`SheetsApp.confirm_edit`) used to evaluate every formula
+    cell directly, so a dependency chain longer than the direct-evaluation
+    depth bound showed "#ERR: Formula nesting too deep" in the grid. It now
+    recalculates through `file_formats.recalculate_formula_cells`, the same
+    ordered, parking driver the file loaders use.
+    """
+
+    it "shows 40 at the end of a 40-row chain after an edit":
+        # @req REQ-WP13-016
+        step("Fill A1=1 and A(n)=A(n-1)+1 for n=2..40 in the app's active sheet")
+        var app = SheetsApp.new()
+        app.workbook.active().set_value("A1", "1")
+        var n = 2
+        while n <= 40:
+            app.workbook.active().set_value("A{n}", "=A{n - 1}+1")
+            n = n + 1
+        step("Type 7 into B1 and confirm the edit")
+        app.active_cell = CellRef(col: 1, row: 0)
+        app.formula_text = "7"
+        app.confirm_edit()
+        val sh = app.workbook.active()
+        expect(_disp(sh, "A40")).to_equal("40")  # oracle: 1 + 39 increments
+        expect(_disp(sh, "A2")).to_equal("2")  # oracle: 1 + 1
+        expect(_disp(sh, "B1")).to_equal("7")  # oracle: the typed value
+
+    it "shows the circular error on a real cycle after an edit":
+        # @req REQ-WP13-016
+        step("Build C1=C2, C2=C1 in the app and confirm an edit elsewhere")
+        var app = SheetsApp.new()
+        app.workbook.active().set_value("C1", "=C2")
+        app.workbook.active().set_value("C2", "=C1")
+        app.active_cell = CellRef(col: 0, row: 0)
+        app.formula_text = "=2*3"
+        app.confirm_edit()
+        val sh = app.workbook.active()
+        # oracle: C1 = C2 = C1 has no value; the recalc driver's cycle marker
+        expect(_disp(sh, "C1")).to_equal("#CIRC!")
+        expect(_disp(sh, "C2")).to_equal("#CIRC!")
+        expect(_disp(sh, "A1")).to_equal("6")  # oracle: 2*3, unaffected by the cycle
 
 describe "Calc matrix functions on std.linalg":
 

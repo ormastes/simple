@@ -158,6 +158,7 @@ jobs:
           git checkout --detach "$TARGET_COMMIT"
           sh scripts/release/cross-compile-platform-tools.shs --selftest
           sh scripts/release/platform-wide-tools-manifest.shs --selftest
+          sh scripts/release/package-libs-rc.shs --selftest
 
           find_producer_tag() {
             _pat=$1
@@ -803,6 +804,16 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.target_commit }}
           persist-credentials: false
+      # The selected target may predate the matrix decoder; wire parsing is
+      # owned by the exact workflow revision, independently of target code.
+      - name: Checkout workflow-owned shard decoder
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: build/platform-tools/workflow-owner
+          sparse-checkout: scripts/release/platform-tool-shards.shs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Download platform tools artifacts
         uses: actions/download-artifact@v7
         with:
@@ -820,9 +831,8 @@ jobs:
           set -euo pipefail
           src=build/platform-tools/shards
           mkdir -p build/platform-tools/in
-          printf '%s' "$TOOL_SHARDS_JSON" \
-            | python3 -c 'import json, sys; [print(s["id"], s["tools"]) for s in json.load(sys.stdin)]' \
-            > build/platform-tools/shards.txt
+          . ./build/platform-tools/workflow-owner/scripts/release/platform-tool-shards.shs
+          printf '%s' "$TOOL_SHARDS_JSON" | platform_shard_rows > build/platform-tools/shards.txt
           [ -s build/platform-tools/shards.txt ]
           field() { sed -n "s/^$2: //p" "$1" | tail -1; }
           for platform in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
@@ -979,8 +989,22 @@ jobs:
               sha256sum "${mdir}.tar.gz" > "${mdir}.tar.gz.sha256"
               mcp_cell="${mdir}.tar.gz"
             fi
+            if [ -d "$dir/lib" ] && [ -n "$(find "$dir/lib" -maxdepth 1 -type f \( -name '*.a' -o -name '*.lib' \) 2>/dev/null | head -n 1)" ]; then
+              sh scripts/release/package-libs-rc.shs \
+                --version "$VERSION" \
+                --platform "$platform" \
+                --static-libs-dir "$dir/lib" \
+                --commit "${{ needs.resolve.outputs.target_commit }}" \
+                --out-dir .
+            fi
             echo "| $platform | $tier | ${ok:-0}/${tot:-0} | ${tdir}.tar.gz | $mcp_cell |" >> "$GITHUB_STEP_SUMMARY"
           done
+          sh scripts/release/package-libs-rc.shs \
+            --version "$VERSION" \
+            --platform noarch \
+            --commit "${{ needs.resolve.outputs.target_commit }}" \
+            --out-dir .
+          echo "| noarch | libs | stdlib | simple-libs-${VERSION}-noarch.tar.gz | - |" >> "$GITHUB_STEP_SUMMARY"
       - name: Qualify platform-wide tools RC manifest
         id: policy
         env:
@@ -1011,7 +1035,7 @@ jobs:
         run: |
           set -euo pipefail
           assets="build/platform-tools/platform-wide-tools-rc-manifest.sdn"
-          for f in simple-tools-*.tar.gz simple-tools-*.tar.gz.sha256 simple-mcp-*.tar.gz simple-mcp-*.tar.gz.sha256; do
+          for f in simple-tools-*.tar.gz simple-tools-*.tar.gz.sha256 simple-mcp-*.tar.gz simple-mcp-*.tar.gz.sha256 simple-libs-*.tar.gz simple-libs-*.tar.gz.sha256; do
             [ -f "$f" ] && assets="$assets $f"
           done
           cat > build/platform-tools/release-notes.md <<EOF

@@ -1024,67 +1024,27 @@ impl MirLowering:
         (rebuilt and typed `Hold<f64>?`, so `match` and the `if val` binder
         both read raw -- enum_arm_payload_instance_v1 prefers that concrete
         subject over the pattern's `Hold<T>`); a native tuple whose elements
-        are such enums or carry no type parameter (a new tuple); an array
-        `[Hold<T>]` (a new array, one rebuild per element). A tuple with a
-        bare `T` element keeps its word."""
+        are such enums, bare `T` scalars or carry no type parameter (a new
+        tuple; a bare `T` field is decoded to the instance's scalar type); an
+        array `[Hold<T>]` (a new array, one rebuild per element); a
+        `Result<Hold<T>, E>` whose other arm may be a bare `T` scalar; a dict
+        `Dict<K, Hold<T>>` (a new dict, one rebuild per value); and any
+        Optional / array / dict nesting of these. A bare `T` bound to text or
+        a record keeps the whole tuple / Result."""
         val declared_return: HirType? = self.resolved_call_hir_return_type(callee)
         if declared_return == None: return result
         val return_hir: HirType = declared_return.unwrap()
-        # Shape: 1 the enum itself, 2 `Hold<T>?`, 3 a tuple whose elements
-        # are such enums or carry no type parameter. `parts` are the
-        # result positions holding a generic-built enum.
-        var shape = 0
-        var parts: [HirType] = []
-        match return_hir.kind:
-            case HirTypeKind.Named(_, _):
-                shape = 1
-                parts.push(return_hir)
-            case HirTypeKind.Optional(_):
-                shape = 2
-                parts.push(return_hir)
-            case HirTypeKind.Tuple(ret_elems):
-                shape = 3
-                for ret_elem in ret_elems:
-                    if self.erased_enum_result_part_v1(ret_elem) != None:
-                        parts.push(ret_elem)
-                    elif self.hir_type_mentions_type_param(ret_elem, self.symbols):
-                        # A bare `T` (or `[T]`, ..) element: its word is not
-                        # the instance's raw layout; typing the tuple as the
-                        # instance would read it raw.
-                        return result
-            case HirTypeKind.Array(ret_elem, _):
-                if self.erased_enum_result_part_v1(ret_elem) == None: return result
-                shape = 4
-                parts.push(ret_elem)
-            case HirTypeKind.Result(ok_ty, err_ty):
-                shape = 5
-                for res_arm in [ok_ty, err_ty]:
-                    if self.erased_enum_result_part_v1(res_arm) != None:
-                        parts.push(res_arm)
-                    elif self.hir_type_mentions_type_param(res_arm, self.symbols):
-                        return result
-            case _: return result
-        if parts.len() == 0: return result
-        var names: [text] = []
-        for part in parts:
-            val part_named_opt = self.erased_enum_result_part_v1(part)
-            if part_named_opt == None: return result
-            val part_named: HirType = part_named_opt.unwrap()
-            match part_named.kind:
-                case HirTypeKind.Named(part_sym, part_args):
-                    val enum_name = self.symbols.symbol_name_scalar_raw(part_sym.id)
-                    if enum_name == "": return result
-                    val enum_qkey = self.enum_qualified_key(part_sym)
-                    val enum_key = if enum_qkey != "" and self.enum_variant_index_q.has(enum_qkey): enum_qkey else: enum_name
-                    if not self.is_generic_enum_constructor_owner(enum_key): return result
-                    val bare = self.enum_bare_of(enum_key)
-                    if bare == "Option" or bare == "Result": return result
-                    for part_arg in part_args:
-                        val arg_name = self.erased_type_param_name_v1(part_arg)
-                        if arg_name == "": return result
-                        if not names.contains(arg_name):
-                            names.push(arg_name)
-                case _: return result
+        # The type parameters the result names: each generic user enum's
+        # arguments, and each bare `T` that is a tuple element or a Result
+        # arm (the rebuild decodes those words too). None: a position the
+        # rebuild cannot cover, so the whole result keeps its word.
+        val admitted_names: [text]? = self.erased_result_type_params_v1(return_hir, true)
+        if admitted_names == None: return result
+        val names: [text] = admitted_names.unwrap()
+        if names.len() == 0: return result
+        # Only a result that names a generic user enum: a bare `T`, `T?`,
+        # `Result<T, E>` or `(T, i64)` alone is not this rebuild.
+        if not self.hir_type_carries_generic_named_v1(return_hir): return result
         for declared_param in call_param_types:
             if self.hir_type_carries_generic_named_v1(declared_param): return result
         var bound: Dict<text, HirType> = {}
@@ -1113,59 +1073,142 @@ impl MirLowering:
             index = index + 1
         for name in names:
             if not bound.has(name): return result
-        if shape == 3:
-            return self.emit_erased_tuple_result_rebuild_v1(result, return_hir, bound)
-        if shape == 4:
-            return self.emit_erased_array_result_rebuild_v1(result, return_hir, bound)
-        if shape == 5:
-            return self.emit_erased_result_rebuild_v1(result, return_hir, bound)
+        match return_hir.kind:
+            case HirTypeKind.Tuple(_):
+                return self.emit_erased_tuple_result_rebuild_v1(result, return_hir, bound)
+            case HirTypeKind.Array(_, _):
+                return self.emit_erased_array_result_rebuild_v1(result, return_hir, bound)
+            case HirTypeKind.Result(_, _):
+                return self.emit_erased_result_rebuild_v1(result, return_hir, bound)
+            case HirTypeKind.Dict(_, _):
+                return self.emit_erased_dict_result_rebuild_v1(result, return_hir, bound)
+            case _: ()
         val instance = self.erased_enum_result_instance_v1(return_hir, bound)
-        if not self.erased_enum_decode_plan_v1(instance, []).decodes(): return result
-        if shape == 2:
-            # A top-level `Hold<T>?`: rebuild `Some` around the decoded enum
-            # and type the word as the concrete `Hold<f64>?`, so `match` and
-            # the `if val` binder (option_inner_hir_type_for_local consults
-            # this instance before the declared `Hold<T>`, and
-            # enum_arm_payload_instance_v1 prefers it over the pattern's
-            # `Hold<T>`) both read it raw.
-            val merged_option = self.emit_erased_value_rebuild_v1(result, instance, [])
-            if merged_option.id == result.id: return result
-            self.remember_local_hir_type(merged_option.id, instance, 0, 0)
-            self.option_value_locals[merged_option.id] = true
-            self.mark_runtime_value_local(merged_option.id)
-            return merged_option
+        if not self.erased_enum_value_needs_rebuild_v1(instance, []): return result
+        match return_hir.kind:
+            case HirTypeKind.Optional(_):
+                # A top-level `Hold<T>?` (or `[Hold<T>]?`): rebuild `Some`
+                # around the decoded value and type the word as the concrete
+                # `Hold<f64>?`, so `match` and the `if val` binder
+                # (option_inner_hir_type_for_local consults this instance
+                # before the declared `Hold<T>`, and
+                # enum_arm_payload_instance_v1 prefers it over the pattern's
+                # `Hold<T>`) both read it raw.
+                val merged_option = self.emit_erased_value_rebuild_v1(result, instance, [])
+                if merged_option.id == result.id: return result
+                self.remember_local_hir_type(merged_option.id, instance, 0, 0)
+                self.option_value_locals[merged_option.id] = true
+                self.mark_runtime_value_local(merged_option.id)
+                return merged_option
+            case _: ()
         val merged = self.emit_erased_enum_rebuild_v1(result, instance, [])
         if merged.id == result.id: return result
         val tagged_merged = self.tag_enum_construct_result(merged)
         self.remember_local_hir_type(tagged_merged.id, instance, 0, 0)
         tagged_merged
 
-    fn erased_enum_result_part_v1(t: HirType) -> HirType?:
-        """The generic nominal `E<A..>` of a result position `E<A..>`,
-        `E<A..>?`, or nested `[E<A..>]` (None for anything else)."""
-        var cur = t
-        var guard = 0
-        while guard < 16:
-            guard = guard + 1
-            match cur.kind:
-                case HirTypeKind.Optional(optional_inner): cur = optional_inner
-                case HirTypeKind.Array(arr_elem, _): cur = arr_elem
-                case _:
-                    match cur.kind:
-                        case HirTypeKind.Named(_, named_args):
-                            if named_args.len() > 0: return Some(cur)
-                        case _: ()
-                    return None
-        None
+    me erased_result_type_params_v1(t: HirType, top: bool) -> [text]?:
+        """The type parameters a free generic call's result type names, or
+        None when the caller rebuild cannot cover a position (TODO 1007).
+
+        A generic user enum `E<T..>` (arguments bare type parameters)
+        contributes its arguments; Optional / array / dict values are walked.
+        `top` marks a tuple element or a Result arm: a bare `T` there is
+        decoded by the rebuild. A bare `T` anywhere else (`T?`, `[T]`, a dict
+        value) is refused: `T?` / `Result<T, E>` alone are M1's
+        (decode_erased_scalar_call_payload), and a collection of bare `T`
+        has no rebuild here. A Result or tuple below the top, a dict key
+        naming a type parameter, and Option / Result spelled as a nominal are
+        refused too."""
+        val bare_name = self.erased_type_param_name_v1(t)
+        if bare_name != "":
+            if top: return Some([bare_name])
+            return None
+        match t.kind:
+            case HirTypeKind.Named(named_sym, named_args):
+                if named_args.len() == 0: return Some([])
+                val enum_name = self.symbols.symbol_name_scalar_raw(named_sym.id)
+                if enum_name == "": return None
+                val enum_qkey = self.enum_qualified_key(named_sym)
+                val enum_key = if enum_qkey != "" and self.enum_variant_index_q.has(enum_qkey): enum_qkey else: enum_name
+                if not self.is_generic_enum_constructor_owner(enum_key): return None
+                val bare = self.enum_bare_of(enum_key)
+                if bare == "Option" or bare == "Result": return None
+                var arg_names: [text] = []
+                for named_arg in named_args:
+                    val arg_name = self.erased_type_param_name_v1(named_arg)
+                    if arg_name == "": return None
+                    if not arg_names.contains(arg_name):
+                        arg_names.push(arg_name)
+                return Some(arg_names)
+            case HirTypeKind.Optional(optional_inner):
+                return self.erased_result_type_params_v1(optional_inner, false)
+            case HirTypeKind.Array(arr_elem, _):
+                return self.erased_result_type_params_v1(arr_elem, false)
+            case HirTypeKind.Dict(dict_key, dict_value):
+                val key_names: [text]? = self.erased_result_type_params_v1(dict_key, false)
+                if key_names == None: return None
+                if key_names.unwrap().len() > 0: return None
+                if self.hir_type_mentions_type_param(dict_key, self.symbols): return None
+                return self.erased_result_type_params_v1(dict_value, false)
+            case HirTypeKind.Tuple(tuple_elems):
+                if not top: return self.erased_result_nested_parts_v1(t, tuple_elems)
+                return self.erased_result_type_params_merge_v1(tuple_elems)
+            case HirTypeKind.Result(res_ok, res_err):
+                if not top: return self.erased_result_nested_parts_v1(t, [res_ok, res_err])
+                return self.erased_result_type_params_merge_v1([res_ok, res_err])
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _):
+                # An unsettled position cannot be proved raw or tagged.
+                return None
+            case _: ()
+        if self.hir_type_mentions_type_param(t, self.symbols): return None
+        Some([])
+
+    me erased_result_nested_parts_v1(t: HirType, parts: [HirType]) -> [text]?:
+        """A tuple / Result below the top level is never rebuilt, so one that
+        names a type parameter anywhere (a generic enum or a bare `T`) keeps
+        the whole result: None. Some([]) when it names none."""
+        val nested_names: [text]? = self.erased_result_type_params_merge_v1(parts)
+        if nested_names == None: return None
+        if nested_names.unwrap().len() > 0: return None
+        if self.hir_type_mentions_type_param(t, self.symbols): return None
+        Some([])
+
+    me erased_result_type_params_merge_v1(parts: [HirType]) -> [text]?:
+        """erased_result_type_params_v1 over tuple elements / Result arms."""
+        var merged: [text] = []
+        for part in parts:
+            # A tuple / Result nested in an element or arm is not top-level.
+            var part_top = true
+            match part.kind:
+                case HirTypeKind.Tuple(_) | HirTypeKind.Result(_, _): part_top = false
+                case _: ()
+            val part_names: [text]? = self.erased_result_type_params_v1(part, part_top)
+            if part_names == None: return None
+            for part_name in part_names.unwrap():
+                if not merged.contains(part_name):
+                    merged.push(part_name)
+        Some(merged)
 
     fn erased_enum_result_instance_v1(t: HirType, bound: Dict<text, HirType>) -> HirType:
-        """`E<T>` / `E<T>?` / `[E<T>]` / `Result<E<T>, F>` with every bare type
-        parameter argument replaced by its binding (the admission proved each one bound)."""
+        """A result type with every bare type parameter -- an enum argument,
+        a tuple element, a Result arm -- replaced by its binding (the
+        admission proved each one bound); Optional / array / dict / tuple /
+        Result are walked."""
+        val bare_name = self.erased_type_param_name_v1(t)
+        if bare_name != "" and bound.has(bare_name): return bound[bare_name]
         match t.kind:
             case HirTypeKind.Optional(optional_inner):
                 return HirType(kind: HirTypeKind.Optional(self.erased_enum_result_instance_v1(optional_inner, bound)), span: t.span)
             case HirTypeKind.Array(arr_elem, arr_len):
                 return HirType(kind: HirTypeKind.Array(self.erased_enum_result_instance_v1(arr_elem, bound), arr_len), span: t.span)
+            case HirTypeKind.Dict(dict_key, dict_value):
+                return HirType(kind: HirTypeKind.Dict(self.erased_enum_result_instance_v1(dict_key, bound), self.erased_enum_result_instance_v1(dict_value, bound)), span: t.span)
+            case HirTypeKind.Tuple(tuple_elems):
+                var inst_elems: [HirType] = []
+                for tuple_elem in tuple_elems:
+                    inst_elems.push(self.erased_enum_result_instance_v1(tuple_elem, bound))
+                return HirType(kind: HirTypeKind.Tuple(inst_elems), span: t.span)
             case HirTypeKind.Result(ok_ty, err_ty):
                 return HirType(kind: HirTypeKind.Result(self.erased_enum_result_instance_v1(ok_ty, bound), self.erased_enum_result_instance_v1(err_ty, bound)), span: t.span)
             case HirTypeKind.Named(named_sym, named_args):
@@ -1181,16 +1224,69 @@ impl MirLowering:
         t
 
     me erased_enum_value_needs_rebuild_v1(instance: HirType, visiting: [text]) -> bool:
+        """A concrete value type holding a generic-built user enum whose
+        words the caller must decode: the enum itself, or an Optional /
+        array / dict value of one, walked."""
         match instance.kind:
+            case HirTypeKind.Optional(optional_inner):
+                return self.erased_enum_value_needs_rebuild_v1(optional_inner, visiting)
             case HirTypeKind.Array(arr_elem, _):
                 return self.erased_enum_value_needs_rebuild_v1(arr_elem, visiting)
-            case _:
+            case HirTypeKind.Dict(_, dict_value):
+                return self.erased_enum_value_needs_rebuild_v1(dict_value, visiting)
+            case HirTypeKind.Named(_, _):
                 return self.erased_enum_decode_plan_v1(instance, visiting).decodes()
+            case _: false
+
+    fn erased_bare_field_decodes_v1(bound_t: HirType) -> bool:
+        """A bare `T` tuple element bound to an int (not u64, as for an enum
+        slot) / char / float / bool: the erased body's word is tagged while
+        the concrete tuple field holds the raw scalar (decode_runtime_value).
+        Text, records, u64 and collections are refused, so the tuple keeps
+        its word whole."""
+        match bound_t.kind:
+            case HirTypeKind.Int(bits, signed): bits != 64 or signed
+            case HirTypeKind.Char | HirTypeKind.Float(_) | HirTypeKind.Bool: true
+            case _: false
+
+    me erased_bare_payload_decode_type_v1(bound_t: HirType) -> MirType?:
+        """A bare `T` Result arm: the MIR type its tagged word decodes
+        through, exactly as erased_enum_decode_plan_v1 decodes a bare `T`
+        enum slot (int but not u64, char, float, bool); None keeps it."""
+        match bound_t.kind:
+            case HirTypeKind.Int(bits, signed):
+                if bits != 64 or signed: return Some(self.lower_type(bound_t))
+                None
+            case HirTypeKind.Char: Some(MirType(kind: MirTypeKind.Char))
+            case HirTypeKind.Float(_): Some(MirType.f64())
+            case HirTypeKind.Bool: Some(MirType.bool())
+            case _: None
+
+    me emit_erased_bare_payload_word_v1(tagged: LocalId, decode_type: MirType) -> LocalId:
+        """The raw enum payload word of a tagged bare `T` (the concrete
+        `Err(2.5)` stores the f64 bits, `Err(3)` the plain int, as
+        emit_erased_enum_rebuild_v1 rebuilds a bare-`T` slot)."""
+        var decoded = tagged
+        match decode_type.kind:
+            case MirTypeKind.Bool: decoded = self.enum_payload_value(tagged, decode_type)
+            case _: decoded = self.decode_runtime_value(tagged, decode_type)
+        var d = self.builder
+        match decode_type.kind:
+            case MirTypeKind.F64: decoded = d.emit_bitcast(mir_operand_copy(decoded), MirType.i64())
+            case MirTypeKind.I64: ()
+            case _: decoded = d.emit_cast(mir_operand_copy(decoded), MirType.i64())
+        self.builder = d
+        decoded
 
     me emit_erased_result_rebuild_v1(result: LocalId, return_hir: HirType, bound: Dict<text, HirType>) -> LocalId:
         """A `Result<Hold<T>, E>` (or `Result<E, Hold<T>>`) result of a free
         generic call: rebuild whichever arm carries a generic-built enum into a
-        new `Result` and remember the concrete instance on it."""
+        new `Result` and remember the concrete instance on it. A bare `T` arm
+        next to it (`Result<Hold<T>, T>`, `Result<T, Hold<T>>`) is tagged by
+        the body while the concrete instance reads its payload raw, so it is
+        decoded in the same rebuild (int but not u64 / char / float / bool);
+        any other binding keeps the whole Result. A Result with no enum arm
+        is M1's (decode_erased_scalar_call_payload)."""
         var ok_hir = return_hir
         var err_hir = return_hir
         match return_hir.kind:
@@ -1200,9 +1296,19 @@ impl MirLowering:
             case _: return result
         val inst_ok = self.erased_enum_result_instance_v1(ok_hir, bound)
         val inst_err = self.erased_enum_result_instance_v1(err_hir, bound)
-        val ok_decodes = self.erased_enum_result_part_v1(inst_ok) != None and self.erased_enum_value_needs_rebuild_v1(inst_ok, [])
-        val err_decodes = self.erased_enum_result_part_v1(inst_err) != None and self.erased_enum_value_needs_rebuild_v1(inst_err, [])
-        if not ok_decodes and not err_decodes: return result
+        val ok_rebuilds = self.erased_enum_value_needs_rebuild_v1(inst_ok, [])
+        val err_rebuilds = self.erased_enum_value_needs_rebuild_v1(inst_err, [])
+        if not ok_rebuilds and not err_rebuilds: return result
+        var ok_bare: MirType? = None
+        var err_bare: MirType? = None
+        if self.erased_type_param_name_v1(ok_hir) != "":
+            ok_bare = self.erased_bare_payload_decode_type_v1(inst_ok)
+            if ok_bare == None: return result
+        if self.erased_type_param_name_v1(err_hir) != "":
+            err_bare = self.erased_bare_payload_decode_type_v1(inst_err)
+            if err_bare == None: return result
+        val ok_decodes = ok_rebuilds or ok_bare != None
+        val err_decodes = err_rebuilds or err_bare != None
         val result_id = self.enum_runtime_id("Result")
         if result_id < 0: return result
         val disc_fn = MirOperand(kind: MirOperandKind.Const(
@@ -1236,7 +1342,11 @@ impl MirLowering:
             val ok_payload = b.emit_call(payload_fn, [mir_operand_copy(result)], MirType.i64())
             self.builder = b
             if val inner_ok = ok_payload:
-                val rebuilt_ok = self.emit_erased_value_rebuild_v1(inner_ok, inst_ok, [])
+                var rebuilt_ok = inner_ok
+                if val ok_type = ok_bare:
+                    rebuilt_ok = self.emit_erased_bare_payload_word_v1(inner_ok, ok_type)
+                else:
+                    rebuilt_ok = self.emit_erased_value_rebuild_v1(inner_ok, inst_ok, [])
                 var bo = self.builder
                 val ok_id_i32 = bo.new_temp(MirType(kind: MirTypeKind.I32))
                 bo.emit_const(ok_id_i32, MirConstValue.Int(result_id), MirType(kind: MirTypeKind.I32))
@@ -1253,7 +1363,11 @@ impl MirLowering:
             val err_payload = b.emit_call(payload_fn, [mir_operand_copy(result)], MirType.i64())
             self.builder = b
             if val inner_err = err_payload:
-                val rebuilt_err = self.emit_erased_value_rebuild_v1(inner_err, inst_err, [])
+                var rebuilt_err = inner_err
+                if val err_type = err_bare:
+                    rebuilt_err = self.emit_erased_bare_payload_word_v1(inner_err, err_type)
+                else:
+                    rebuilt_err = self.emit_erased_value_rebuild_v1(inner_err, inst_err, [])
                 var be = self.builder
                 val err_id_i32 = be.new_temp(MirType(kind: MirTypeKind.I32))
                 be.emit_const(err_id_i32, MirConstValue.Int(result_id), MirType(kind: MirTypeKind.I32))
@@ -1346,26 +1460,20 @@ impl MirLowering:
         fresh
 
     me emit_erased_tuple_result_rebuild_v1(result: LocalId, return_hir: HirType, bound: Dict<text, HirType>) -> LocalId:
-        """A native tuple result `(Hold<T>, i64)`: rebuild every generic-built
-        enum element and copy all fields into a NEW tuple (the callee may
-        return a stored tuple, so the old one is never written). One tuple
-        aggregate plus each decoded element's own rebuilds; the new local is
-        typed as the instance `(Hold<f64>, i64)`."""
+        """A native tuple result `(Hold<T>, i64)` / `(Hold<T>, T)` /
+        `([Hold<T>], i64)` / `(T, i64)`: rebuild every generic-built enum (or
+        collection of them) element, decode every bare `T` element (tagged
+        in the erased body, a raw scalar field in the concrete tuple: the
+        field becomes the instance's scalar type), and copy all fields into a
+        NEW tuple (the callee may return a stored tuple, so the old one is
+        never written). One tuple aggregate plus each decoded element's own
+        rebuilds; the new local is typed as the instance `(Hold<f64>, f64)`.
+        All or nothing: a bare `T` bound to text / a record keeps the whole
+        tuple, so no element is ever read half-converted."""
         var elems: [HirType] = []
         match return_hir.kind:
             case HirTypeKind.Tuple(ret_elems): elems = ret_elems
             case _: return result
-        var inst_elems: [HirType] = []
-        var any_decodes = false
-        for elem in elems:
-            if self.erased_enum_result_part_v1(elem) != None:
-                val inst_elem = self.erased_enum_result_instance_v1(elem, bound)
-                if self.erased_enum_decode_plan_v1(inst_elem, []).decodes():
-                    any_decodes = true
-                inst_elems.push(inst_elem)
-            else:
-                inst_elems.push(elem)
-        if not any_decodes: return result
         var field_types: [MirType] = []
         val result_mir = self.local_mir_type_of(result)
         if val tuple_mir = result_mir:
@@ -1374,7 +1482,31 @@ impl MirLowering:
                 case _: return result
         else:
             return result
-        if field_types.len() != inst_elems.len(): return result
+        if field_types.len() != elems.len(): return result
+        var inst_elems: [HirType] = []
+        # 0 copy, 1 rebuild a generic-built enum (or collection), 2 decode a bare `T`.
+        var actions: [i64] = []
+        var inst_field_types: [MirType] = []
+        var any_decodes = false
+        var ei = 0
+        while ei < elems.len():
+            val elem: HirType = elems[ei]
+            val inst_elem = self.erased_enum_result_instance_v1(elem, bound)
+            var action = 0
+            var inst_field: MirType = field_types[ei]
+            if self.erased_type_param_name_v1(elem) != "":
+                if not self.erased_bare_field_decodes_v1(inst_elem): return result
+                action = 2
+                inst_field = self.lower_type(inst_elem)
+            elif self.erased_enum_value_needs_rebuild_v1(inst_elem, []):
+                action = 1
+            if action != 0:
+                any_decodes = true
+            inst_elems.push(inst_elem)
+            actions.push(action)
+            inst_field_types.push(inst_field)
+            ei = ei + 1
+        if not any_decodes: return result
         var operands: [MirOperand] = []
         var fi = 0
         while fi < inst_elems.len():
@@ -1383,16 +1515,100 @@ impl MirLowering:
             var word = g.emit_get_field(mir_operand_copy(result), fi, field_type)
             self.builder = g
             val inst_elem: HirType = inst_elems[fi]
-            if self.erased_enum_result_part_v1(inst_elem) != None and self.erased_enum_decode_plan_v1(inst_elem, []).decodes():
+            if actions[fi] == 1:
                 word = self.emit_erased_value_rebuild_v1(word, inst_elem, [])
+            elif actions[fi] == 2:
+                word = self.decode_runtime_value(word, inst_field_types[fi])
             operands.push(mir_operand_copy(word))
             fi = fi + 1
-        val tuple_type = MirType(kind: MirTypeKind.Tuple(field_types))
+        val tuple_type = MirType(kind: MirTypeKind.Tuple(inst_field_types))
         var a = self.builder
         val rebuilt = a.emit_aggregate(AggregateKind.Tuple, operands, tuple_type)
         self.builder = a
         self.remember_local_hir_type(rebuilt.id, HirType(kind: HirTypeKind.Tuple(inst_elems), span: return_hir.span), 0, 0)
         rebuilt
+
+    me emit_erased_dict_result_rebuild_v1(result: LocalId, return_hir: HirType, bound: Dict<text, HirType>) -> LocalId:
+        """A dict result `Dict<K, Hold<T>>` (or `Dict<K, [Hold<T>]>`, ..):
+        rebuild every value into a NEW dict under the same key word, in
+        rt_dict_keys order (the callee may return a stored dict, so the old
+        one is never written). Cost: rt_dict_keys + rt_dict_new plus each
+        value's own rebuild; the new local is typed as the instance
+        `Dict<K, Hold<f64>>`."""
+        var key_hir = return_hir
+        var value_hir = return_hir
+        match return_hir.kind:
+            case HirTypeKind.Dict(ret_key, ret_value):
+                key_hir = ret_key
+                value_hir = ret_value
+            case _: return result
+        val inst_value = self.erased_enum_result_instance_v1(value_hir, bound)
+        if not self.erased_enum_value_needs_rebuild_v1(inst_value, []): return result
+        val unary_i64 = MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        val binary_i64 = MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        val keys_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_dict_keys"), unary_i64), call_origin: MirCallOrigin.Runtime)
+        val len_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_len"), unary_i64), call_origin: MirCallOrigin.Runtime)
+        val elem_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_get"), binary_i64), call_origin: MirCallOrigin.Runtime)
+        val get_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_dict_get"), binary_i64), call_origin: MirCallOrigin.Runtime)
+        val dict_type = self.local_mir_type_of(result) ?? MirType(kind: MirTypeKind.Dict(MirType.i64(), MirType.i64()))
+        val new_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_dict_new"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: dict_type, is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val set_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_dict_set"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val keys_call = b.emit_call(keys_fn, [mir_operand_copy(result)], MirType.i64())
+        if keys_call == None:
+            self.builder = b
+            return result
+        val keys_local = keys_call.unwrap()
+        val len_call = b.emit_call(len_fn, [mir_operand_copy(keys_local)], MirType.i64())
+        if len_call == None:
+            self.builder = b
+            return result
+        val len_local = len_call.unwrap()
+        val new_call = b.emit_call(new_fn, [mir_operand_copy(len_local)], dict_type)
+        if new_call == None:
+            self.builder = b
+            return result
+        val fresh = new_call.unwrap()
+        val counter = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val zero = b.emit_const_int(0)
+        b.emit_copy(counter, zero)
+        val cond_block = b.new_block(Some("erased_enum_dict_cond"))
+        val body_block = b.new_block(Some("erased_enum_dict_body"))
+        val exit_block = b.new_block(Some("erased_enum_dict_exit"))
+        b.terminate_goto(cond_block)
+        b.switch_to_block(cond_block)
+        val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(len_local), MirType.bool())
+        b.terminate_if(mir_operand_copy(more), body_block, exit_block)
+        b.switch_to_block(body_block)
+        val key_got = b.emit_call(elem_fn, [mir_operand_copy(keys_local), mir_operand_copy(counter)], MirType.i64())
+        if val key_word = key_got:
+            val value_got = b.emit_call(get_fn, [mir_operand_copy(result), mir_operand_copy(key_word)], MirType.i64())
+            self.builder = b
+            if val value_word = value_got:
+                val rebuilt = self.emit_erased_value_rebuild_v1(value_word, inst_value, [])
+                var p = self.builder
+                p.emit_call(set_fn, [mir_operand_copy(fresh), mir_operand_copy(key_word), mir_operand_copy(rebuilt)], MirType(kind: MirTypeKind.I8))
+                self.builder = p
+        else:
+            self.builder = b
+        var inc = self.builder
+        val one = inc.emit_const_int(1)
+        val next = inc.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), MirType.i64())
+        inc.emit_copy(counter, next)
+        inc.terminate_goto(cond_block)
+        inc.switch_to_block(exit_block)
+        self.builder = inc
+        val inst_key = self.erased_enum_result_instance_v1(key_hir, bound)
+        self.remember_local_hir_type(fresh.id, HirType(kind: HirTypeKind.Dict(inst_key, inst_value), span: return_hir.span), 0, 0)
+        self.runtime_dict_locals[fresh.id] = true
+        self.mark_runtime_value_local(fresh.id)
+        fresh
 
     me erased_enum_decode_plan_v1(instance: HirType, visiting: [text]) -> ErasedEnumDecodePlanV1:
         """Which variants of the concrete generic user enum `instance` hold a
@@ -1496,20 +1712,24 @@ impl MirLowering:
         ErasedEnumDecodePlanV1(enum_key: enum_key, enum_name: enum_name, enum_id: enum_id, variants: dec_variants, discs: dec_discs, kinds: dec_kinds, types: dec_types, nested: dec_nested)
 
     me emit_erased_value_rebuild_v1(word: LocalId, instance: HirType, visiting: [text]) -> LocalId:
-        """Decode the generic-built enum `word` typed `instance` (an enum or an
-        Optional of one); returns `word` itself when nothing decodes."""
+        """Decode the generic-built enum `word` typed `instance` (an enum, or an
+        Optional / array / dict value of one); returns `word` itself when
+        nothing decodes."""
         match instance.kind:
             case HirTypeKind.Optional(optional_inner):
                 return self.emit_erased_option_rebuild_v1(word, optional_inner, visiting)
             case HirTypeKind.Array(_, _):
                 return self.emit_erased_array_result_rebuild_v1(word, instance, {})
+            case HirTypeKind.Dict(_, _):
+                return self.emit_erased_dict_result_rebuild_v1(word, instance, {})
             case _: ()
         self.emit_erased_enum_rebuild_v1(word, instance, visiting)
 
     me emit_erased_option_rebuild_v1(word: LocalId, inner: HirType, visiting: [text]) -> LocalId:
-        """`Some(e)` with a generic-built enum `e`: decode `e` and rebuild the
-        Option (one more rt_enum_new); `None` keeps its word."""
-        if not self.erased_enum_decode_plan_v1(inner, visiting).decodes(): return word
+        """`Some(e)` with a generic-built enum `e` (or an array / dict of
+        them): decode `e` and rebuild the Option (one more rt_enum_new);
+        `None` keeps its word."""
+        if not self.erased_enum_value_needs_rebuild_v1(inner, visiting): return word
         val option_id = self.enum_runtime_id("Option")
         if option_id < 0: return word
         val is_some_fn = MirOperand(kind: MirOperandKind.Const(
@@ -1538,7 +1758,7 @@ impl MirLowering:
         val payload = b.emit_call(unwrap_fn, [mir_operand_copy(word)], MirType.i64())
         self.builder = b
         if val inner_word = payload:
-            val decoded_inner = self.emit_erased_enum_rebuild_v1(inner_word, inner, visiting)
+            val decoded_inner = self.emit_erased_value_rebuild_v1(inner_word, inner, visiting)
             var d = self.builder
             val id_i32 = d.new_temp(MirType(kind: MirTypeKind.I32))
             d.emit_const(id_i32, MirConstValue.Int(option_id), MirType(kind: MirTypeKind.I32))
