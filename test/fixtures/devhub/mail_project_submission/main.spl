@@ -1,0 +1,91 @@
+# Private internal spool diagnostic; no SMTP listener, network or delivery.
+use app.devhub.project_authority_v1.*
+use app.devhub.mail_project_submission_v1.*
+use app.mail_server.spool_admission_v1.*
+use app.mail_server.delivery_state_v1.*
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1, AuditDurabilityObligation, RealmId}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.io_runtime.{cwd, file_exists, dir_exists}
+use std.common.crypto.sha256.sha256_text
+
+fn permit_for(session: AuthenticatedSessionV1, scope: DevHubProjectScopeV1, operation: DevHubProjectOperationV1,
+        durability: AuditDurabilityObligation) -> ExecutionPermitV1:
+    ExecutionPermitV1(permit_id: "synthetic-{session.session_id.value}", operation: devhub_project_operation_v1(operation),
+        resource: devhub_project_resource_v1(scope), principal: session.principal, session_id: session.session_id,
+        session_generation: session.session_generation, policy_revision: scope.policy_revision, expires_at_ms: 500, durability: durability)
+
+fn binding_for(session: AuthenticatedSessionV1, scope: DevHubProjectScopeV1, account: text, sender: text) -> MailProjectAccountBindingV1:
+    MailProjectAccountBindingV1(realm: scope.realm, project_id: scope.project_id, principal: session.principal,
+        account_id: account, policy_revision: scope.policy_revision, sender: sender,
+        local_destinations: ["alice@local.invalid", "bob@local.invalid"])
+
+fn recipient(id: text, address: text) -> MailSpoolRecipientV1:
+    MailSpoolRecipientV1(delivery_id: MailDeliveryIdV1(value: id), recipient: MailRecipientV1(value: address))
+
+fn mail(id: text, sender: text, recipients: [MailSpoolRecipientV1]) -> MailProjectSubmissionEnvelopeV1:
+    MailProjectSubmissionEnvelopeV1(message_id: MailMessageIdV1(value: id), sender: sender, recipients: recipients, raw_message: [65, 0, 255, 13, 10])
+
+fn denied(root: text, result: Result<MailSpoolPublishV1, MailProjectSubmissionDenialV1>,
+        envelope: MailProjectSubmissionEnvelopeV1, expected: MailProjectSubmissionDenialV1) -> bool:
+    val leaf = root + "/" + sha256_text(envelope.message_id.value) + ".sdn"
+    result.is_err() and result.unwrap_err() == expected and
+        not file_exists(leaf) and not dir_exists(leaf) and mail_spool_load_admission_v1(root, envelope.message_id).is_err()
+
+fn main() -> i64:
+    val private = secure_temp_dir(cwd(), "mail-project-submission-")
+    if private.is_err(): return 10
+    val root = private.unwrap()
+    var store = AuthorityStoreV1.new("team")
+    store.register_principal("alice")
+    store.register_principal("bob")
+    val alice = store.create_session("alice", "alice-device", "fixture", 100, 1000).unwrap()
+    val bob = store.create_session("bob", "bob-device", "fixture", 100, 1000).unwrap()
+    val scope = DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: "project", policy_revision: store.policy_revision)
+    val alice_permit = permit_for(alice, scope, DevHubProjectOperationV1.MailSend, AuditDurabilityObligation.DurableIntentBeforeEffect)
+    val bob_permit = permit_for(bob, scope, DevHubProjectOperationV1.MailSend, AuditDurabilityObligation.DurableIntentBeforeEffect)
+    val alice_account = binding_for(alice, scope, "mail-a", "alice@local.invalid")
+    val bob_account = binding_for(bob, scope, "mail-b", "bob@local.invalid")
+    val clock = MailDeliveryClockV1(value: 200)
+    val first = mail("first", alice_account.sender, [recipient("first-b", "bob@local.invalid"), recipient("first-a", "alice@local.invalid")])
+    val submitted = devhub_mail_project_submit_local_v1(root, store, alice, scope, alice_permit, alice_account, first, 200, clock)
+    if submitted.is_err() or not submitted.unwrap().durable or submitted.unwrap().disposition != "admitted": return 11
+    val reopened = mail_spool_load_admission_v1(root, first.message_id)
+    if reopened.is_err(): return 12
+    val saved = reopened.unwrap().admission
+    if saved.envelope_sender != alice_account.sender or saved.raw_message != first.raw_message or saved.recipients.len() != 2: return 13
+    if saved.recipients[0].delivery_id.value != "first-b" or saved.recipients[0].recipient.value != "bob@local.invalid": return 29
+    if saved.recipients[1].delivery_id.value != "first-a" or saved.recipients[1].recipient.value != "alice@local.invalid": return 30
+    if saved.admitted_at.value != clock.value: return 31
+    if saved.submission_identity != "mail-account-v1:4:team:7:project:5:alice:6:mail-a": return 14
+    val retry = devhub_mail_project_submit_local_v1(root, store, alice, scope, alice_permit, alice_account, first, 201, clock)
+    if retry.is_err() or not retry.unwrap().durable or retry.unwrap().disposition != "replayed": return 15
+    var changed = first
+    changed.raw_message = [66]
+    val conflict = devhub_mail_project_submit_local_v1(root, store, alice, scope, alice_permit, alice_account, changed, 201, clock)
+    if conflict.is_err() or conflict.unwrap().durable or conflict.unwrap().disposition != "identity-conflict": return 16
+    val second = mail("second", bob_account.sender, [recipient("second-a", "alice@local.invalid")])
+    val sent = devhub_mail_project_submit_local_v1(root, store, bob, scope, bob_permit, bob_account, second, 200, clock)
+    if sent.is_err() or not sent.unwrap().durable: return 17
+    val bob_saved = mail_spool_load_admission_v1(root, second.message_id)
+    if bob_saved.is_err() or bob_saved.unwrap().admission.submission_identity != "mail-account-v1:4:team:7:project:3:bob:6:mail-b": return 18
+    val mixed = mail("mixed", alice_account.sender, [recipient("mixed-local", "bob@local.invalid"), recipient("mixed-external", "not-local@example.invalid")])
+    if not denied(root, devhub_mail_project_submit_local_v1(root, store, alice, scope, alice_permit, alice_account, mixed, 200, clock), mixed, MailProjectSubmissionDenialV1.EnvelopeDenied): return 19
+    val spoof = mail("spoof", bob_account.sender, [recipient("spoof-a", "alice@local.invalid")])
+    if not denied(root, devhub_mail_project_submit_local_v1(root, store, alice, scope, alice_permit, alice_account, spoof, 200, clock), spoof, MailProjectSubmissionDenialV1.EnvelopeDenied): return 20
+    if not denied(root, devhub_mail_project_submit_local_v1(root, store, alice, scope, alice_permit, bob_account, spoof, 200, clock), spoof, MailProjectSubmissionDenialV1.AccountBindingInvalid): return 21
+    val duplicate = mail("duplicate", alice_account.sender, [recipient("duplicate-1", "bob@local.invalid"), recipient("duplicate-2", "bob@local.invalid")])
+    if not denied(root, devhub_mail_project_submit_local_v1(root, store, alice, scope, alice_permit, alice_account, duplicate, 200, clock), duplicate, MailProjectSubmissionDenialV1.EnvelopeDenied): return 22
+    val buffered = permit_for(alice, scope, DevHubProjectOperationV1.MailSend, AuditDurabilityObligation.Buffered)
+    val invalid = mail("invalid", alice_account.sender, [recipient("invalid-b", "bob@local.invalid")])
+    if not denied(root, devhub_mail_project_submit_local_v1(root, store, alice, scope, buffered, alice_account, invalid, 200, clock), invalid, MailProjectSubmissionDenialV1.AuthorityDenied): return 23
+    if not denied(root, devhub_mail_project_submit_local_v1(root, store, alice, scope, alice_permit, alice_account, invalid, 500, clock), invalid, MailProjectSubmissionDenialV1.AuthorityDenied): return 24
+    val read = permit_for(alice, scope, DevHubProjectOperationV1.Read, AuditDurabilityObligation.DurableIntentBeforeEffect)
+    if not denied(root, devhub_mail_project_submit_local_v1(root, store, alice, scope, read, alice_account, invalid, 200, clock), invalid, MailProjectSubmissionDenialV1.AuthorityDenied): return 25
+    if not store.revoke_session(alice.session_id.value): return 26
+    if not denied(root, devhub_mail_project_submit_local_v1(root, store, alice, scope, alice_permit, alice_account, invalid, 200, clock), invalid, MailProjectSubmissionDenialV1.AuthorityDenied): return 27
+    store.policy_revision = store.policy_revision + 1
+    val stale = mail("stale", bob_account.sender, [recipient("stale-a", "alice@local.invalid")])
+    if not denied(root, devhub_mail_project_submit_local_v1(root, store, bob, scope, bob_permit, bob_account, stale, 200, clock), stale, MailProjectSubmissionDenialV1.AuthorityDenied): return 28
+    print "PASS two authorized account submissions and exact replay; mixed/external recipients, spoof, bad permit, expired and revoked refused before spool"
+    0

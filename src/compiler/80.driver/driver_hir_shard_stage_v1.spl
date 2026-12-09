@@ -14,18 +14,23 @@
 # blob crosses by file, because promoting it would keep ~1.3 MB per module for
 # the worker's life (allocations outside a scope are never freed).
 #
-# This module is pure text: the stage file format, its path, and its checked
-# reader. A reader that cannot prove the file is this module's own complete
-# body returns None, and the caller records the module PASS+UNCACHED.
+# The hand-off is read back by the same process moments later and is never a
+# durable artifact: it is written without fsync or a temp-file rename, and
+# every reader and exit path removes it. A foreign or torn header is refused by
+# the reader (magic, source path, cache key, fields); a torn or altered blob is
+# refused by the store itself, whose decode re-hashes the blob against the
+# encoder's digest. Either way the caller records the module PASS+UNCACHED.
 use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io_runtime.{file_write, file_read_nullable, file_delete}
 
-pub const DRIVER_HIR_SHARD_STAGE_MAGIC_V1: text = "hirstage-v1"
-# Header lines before the blob: magic, source path, parser record, parser
-# binding, module name, module path, blob digest.
-const DRIVER_HIR_SHARD_STAGE_HEADER_LINES_V1: i64 = 7
+pub const DRIVER_HIR_SHARD_STAGE_MAGIC_V1: text = "hirstage-v2"
+# Header lines before the blob: magic, source path, cache key, parser record,
+# parser binding, module name, module path, blob digest.
+const DRIVER_HIR_SHARD_STAGE_HEADER_LINES_V1: i64 = 8
 
 pub struct DriverHirShardStageV1:
     source_path: text
+    cache_key: text
     parser_record: text
     parser_binding: text
     module_name: text
@@ -45,30 +50,35 @@ pub fn driver_hir_shard_stage_path_v1(queue: text, source_path: text) -> text:
 fn _driver_hir_shard_stage_field_ok_v1(value: text) -> bool:
     value != "" and not value.contains("\n")
 
+fn _driver_hir_shard_stage_header_ok_v1(stage: DriverHirShardStageV1) -> bool:
+    _driver_hir_shard_stage_field_ok_v1(stage.source_path) and
+        _driver_hir_shard_stage_field_ok_v1(stage.cache_key) and
+        _driver_hir_shard_stage_field_ok_v1(stage.parser_record) and
+        _driver_hir_shard_stage_field_ok_v1(stage.parser_binding) and
+        _driver_hir_shard_stage_field_ok_v1(stage.module_name) and
+        _driver_hir_shard_stage_field_ok_v1(stage.module_path) and
+        _driver_hir_shard_stage_field_ok_v1(stage.digest) and stage.blob != ""
+
 # "" when a field cannot be framed (empty, or a newline in a header field) or
-# the digest is not the blob's: nothing is staged for such a body.
+# the blob is empty: nothing is staged for such a body. The digest is the
+# encoder's own (`HirEncodedBodyV1.digest`); neither side re-hashes the blob:
+# the store's decode does (hir_encoded_body_decode_v1).
 # reason: stage header fields are raw ledger/cache strings
 @allow(primitive_api)
 pub fn driver_hir_shard_stage_text_v1(stage: DriverHirShardStageV1) -> text:
-    if not _driver_hir_shard_stage_field_ok_v1(stage.source_path) or
-            not _driver_hir_shard_stage_field_ok_v1(stage.parser_record) or
-            not _driver_hir_shard_stage_field_ok_v1(stage.parser_binding) or
-            not _driver_hir_shard_stage_field_ok_v1(stage.module_name) or
-            not _driver_hir_shard_stage_field_ok_v1(stage.module_path) or
-            not _driver_hir_shard_stage_field_ok_v1(stage.digest) or
-            stage.blob == "" or sha256_text(stage.blob) != stage.digest:
-        return ""
-    DRIVER_HIR_SHARD_STAGE_MAGIC_V1 + "\n" + stage.source_path + "\n" + stage.parser_record + "\n" +
-        stage.parser_binding + "\n" + stage.module_name + "\n" + stage.module_path + "\n" +
-        stage.digest + "\n" + stage.blob
+    if not _driver_hir_shard_stage_header_ok_v1(stage): return ""
+    DRIVER_HIR_SHARD_STAGE_MAGIC_V1 + "\n" + stage.source_path + "\n" + stage.cache_key + "\n" +
+        stage.parser_record + "\n" + stage.parser_binding + "\n" + stage.module_name + "\n" +
+        stage.module_path + "\n" + stage.digest + "\n" + stage.blob
 
-# The staged body for `source_path`, or None when the content is not a
-# complete stage of that source: wrong magic, another source's body, a
-# truncated header, an empty blob, or a blob whose digest differs.
-# reason: stage content and source path are raw ledger/cache strings
+# The staged body for `source_path` under `cache_key`, or None when the
+# content is not a complete stage of that transaction: wrong magic, another
+# source's or another key's body, a truncated header, or an empty blob.
+# The blob is the only copy made; its digest is checked by the store.
+# reason: stage content, source path and cache key are raw ledger/cache strings
 @allow(primitive_api)
-pub fn driver_hir_shard_stage_parse_v1(content: text, source_path: text) -> DriverHirShardStageV1?:
-    if source_path == "": return None
+pub fn driver_hir_shard_stage_parse_v1(content: text, source_path: text, cache_key: text) -> DriverHirShardStageV1?:
+    if source_path == "" or cache_key == "": return None
     var fields: [text] = []
     var start: i64 = 0
     var line: i64 = 0
@@ -78,9 +88,45 @@ pub fn driver_hir_shard_stage_parse_v1(content: text, source_path: text) -> Driv
         fields.push(content.slice(start, nl))
         start = nl + 1
         line = line + 1
-    if fields[0] != DRIVER_HIR_SHARD_STAGE_MAGIC_V1 or fields[1] != source_path: return None
-    val stage = DriverHirShardStageV1(source_path: fields[1], parser_record: fields[2],
-        parser_binding: fields[3], module_name: fields[4], module_path: fields[5],
-        digest: fields[6], blob: content.slice(start, content.byte_len()))
-    if driver_hir_shard_stage_text_v1(stage) == "": return None
+    # Direct indexing: the loop above pushed exactly HEADER_LINES fields.
+    if fields[0] != DRIVER_HIR_SHARD_STAGE_MAGIC_V1 or fields[1] != source_path or fields[2] != cache_key:
+        return None
+    val stage = DriverHirShardStageV1(source_path: source_path, cache_key: cache_key,
+        parser_record: fields[3], parser_binding: fields[4], module_name: fields[5],
+        module_path: fields[6], digest: fields[7], blob: content.slice(start, content.byte_len()))
+    if not _driver_hir_shard_stage_header_ok_v1(stage):
+        return None
     Some(stage)
+
+# First half of the hand-off, inside the lowering scope. False means nothing
+# was staged (and no file is left): no ledger directory, a body that cannot be
+# framed (a codec refusal has an empty blob), or a failed write. The caller
+# then stores in its own scope as before.
+# reason: ledger/cache strings, as driver_hir_shard_stage_text_v1
+@allow(primitive_api)
+pub fn driver_hir_shard_stage_write_v1(queue: text, stage: DriverHirShardStageV1) -> bool:
+    val path = driver_hir_shard_stage_path_v1(queue, stage.source_path)
+    if path == "": return false
+    val framed = driver_hir_shard_stage_text_v1(stage)
+    if framed == "": return false
+    if file_write(path, framed): return true
+    driver_hir_shard_stage_discard_v1(queue, stage.source_path)
+    false
+
+# Second half: reads the hand-off back and removes it, whatever it holds.
+# reason: ledger/cache strings, as driver_hir_shard_stage_parse_v1
+@allow(primitive_api)
+pub fn driver_hir_shard_stage_take_v1(queue: text, source_path: text, cache_key: text) -> DriverHirShardStageV1?:
+    val path = driver_hir_shard_stage_path_v1(queue, source_path)
+    if path == "": return None
+    val content = file_read_nullable(path) ?? ""
+    val _removed = file_delete(path)
+    driver_hir_shard_stage_parse_v1(content, source_path, cache_key)
+
+# Removes the row's hand-off on an exit path that will not read it.
+# reason: ledger directory and source path strings
+@allow(primitive_api)
+pub fn driver_hir_shard_stage_discard_v1(queue: text, source_path: text):
+    val path = driver_hir_shard_stage_path_v1(queue, source_path)
+    if path != "":
+        val _removed = file_delete(path)

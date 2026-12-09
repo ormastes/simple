@@ -1574,6 +1574,15 @@ impl Lowerer {
                     .and_then(|functions| functions.get(&qualified))
                     .cloned();
                 if let Some(target) = resolved {
+                    // The call binds the owner's mangled symbol, but the
+                    // imported parameter row is keyed `Owner.method`. Carry it
+                    // over to the symbol so MIR's argument coercion sees the
+                    // declared slots: `Pt.mk(3)` into `static fn mk(k: f64)`
+                    // passed the raw int word (read back as 0.0) across modules
+                    // while the same call in one module passed 3.0.
+                    if let Some(params) = self.module.imported_method_param_types.get(&qualified).cloned() {
+                        self.module.imported_method_param_types.entry(target.clone()).or_insert(params);
+                    }
                     let args_hir = self.lower_call_args(args, ctx)?;
                     // Look the return type up under the QUALIFIED name first.
                     // `method_return_types` is keyed `Owner.method` for every

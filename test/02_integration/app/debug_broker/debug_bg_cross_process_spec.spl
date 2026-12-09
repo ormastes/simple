@@ -111,6 +111,23 @@ describe "simple debug --bg across processes":
         expect(file_exists("{ROOT}/xp/d2/output.jsonl")).to_equal(false)
         expect(read_daemon_pid(cfg.lock_path)).to_equal(owner)
 
+        # Process D: guarded stop-generation mismatch is its own status and shows current state.
+        val st = debug_run(["resume", "xp/d2", "--stop", "99"])
+        expect(st.2).to_equal(3)
+        expect(line_with(st.0, "STALE_STOP")).to_start_with("STALE_STOP xp/d2")
+        expect(line_with(st.0, "Next:")).to_equal("Next: simple debug inspect xp/d2")
+        val stj = debug_run(["resume", "xp/d2", "--stop", "99", "--json"])
+        expect(stj.0.contains("\"status\":\"stale_stop\"")).to_equal(true)
+
+        # Process E: resume then close release the session; observing it afterwards says CLOSED.
+        val rs = debug_run(["resume", "xp/d1"])
+        expect(rs.2).to_equal(0)
+        val cl = debug_run(["close", "xp/d1"])
+        expect(cl.2).to_equal(0)
+        expect(line_with(cl.0, "CLOSED")).to_equal("CLOSED xp/d1")
+        val after = debug_run(["wait", "xp/d1", "--after", "0", "--timeout", "1s"])
+        expect(line_with(after.0, "CLOSED")).to_equal("CLOSED xp/d1")
+
         file_write("{ROOT}/xp/stop", "1")
         var waited = 0
         while waited < 100 and is_daemon_running(cfg.lock_path):
@@ -164,7 +181,8 @@ describe "simple debug --bg across processes":
         env_set("SIMPLE_DEBUG_ROOT", ROOT)
         env_set("CI", "false")
         val w = debug_run(["wait", "none/d1", "--after", "0", "--timeout", "1s"])
-        expect(w.2).to_equal(1)
+        expect(w.2).to_equal(4)
+        expect(line_with(w.0, "OWNER_LOST")).to_start_with("OWNER_LOST none/d1")
         expect(is_daemon_running(broker_config(ROOT, "none").lock_path)).to_equal(false)
 
     it "help never starts an owner":

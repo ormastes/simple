@@ -62,6 +62,12 @@ use std.io_runtime.{time_now_unix_micros}
 # closed with #ERR. See CARD 14.
 var _formula_origin_key: text = ""
 
+# Set by `_resolve_cell_value` when a reference chain exceeds MAX_EVAL_DEPTH
+# (its f64 return cannot carry an error); read and cleared by
+# `evaluate_formula`, which then reports a circular-reference error value.
+# Single-threaded per evaluation, like `_formula_origin_key`.
+var _depth_bound_hit: bool = false
+
 fn set_formula_origin(key: text):
     """Record the origin cell key (e.g. "C5") for the formula about to be
     evaluated, so bare ROW()/COLUMN() can resolve it. Called by the recalc
@@ -171,8 +177,19 @@ fn _is_reserved_function_name(name: text, sheet: Sheet) -> bool:
 
 fn evaluate_formula(expr: text, sheet: Sheet) -> CellValue:
     """Evaluate a formula expression. Strips leading '=' if present.
-    Returns a CellValue with the result or an error."""
-    _evaluate_formula(expr, sheet, 0)
+    Returns a CellValue with the result or an error.
+
+    `_resolve_cell_value` returns a plain f64, so a reference chain that hit
+    MAX_EVAL_DEPTH (a circular reference always does) used to flatten to 0.0:
+    `A1=B1+1, B1=A1+1` evaluated directly gave a silent number. The bound now
+    sets `_depth_bound_hit`, and an evaluation that tripped it is reported as
+    a circular-reference error value."""
+    _depth_bound_hit = false
+    val result = _evaluate_formula(expr, sheet, 0)
+    if _depth_bound_hit:
+        _depth_bound_hit = false
+        return CellValue.ErrorVal(message: "Circular reference")
+    result
 
 fn _evaluate_formula(expr: text, sheet: Sheet, depth: i32) -> CellValue:
     if depth > MAX_EVAL_DEPTH:
@@ -8540,6 +8557,7 @@ fn resolve_cell_value(ref_str: text, sheet: Sheet) -> f64:
 
 fn _resolve_cell_value(ref_str: text, sheet: Sheet, depth: i32) -> f64:
     if depth > MAX_EVAL_DEPTH:
+        _depth_bound_hit = true
         return 0.0
     val cell = sheet.get_cell(ref_str)
     match cell.value:

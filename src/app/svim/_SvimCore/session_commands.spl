@@ -1,6 +1,6 @@
 # svim core: SvimSession buffer/window/tab lifecycle and command dispatch
 use app.svim.core.*
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write_status, file_atomic_write_last_error}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_status, file_atomic_write_last_error, file_atomic_write_last_non_atomic}
 # svim shared editor core
 #
 # Editor-native public vocabulary backed by a shared session model.
@@ -168,8 +168,12 @@ impl SvimSession:
         if path == nil:
             return CommandResult(ok: false, message: "buffer has no path", events: [])
         # Atomic save (UAK-DOC): temp beside the target, fsync, rename; "saved"
-        # only after the rename succeeded, the original untouched otherwise.
+        # only after the rename succeeded, the original untouched otherwise. A
+        # writable file whose directory refuses the temp is rewritten in place
+        # (owner decision 2026-12-09) and the message says so.
         val status = file_atomic_write_status(path, self.buffers[buffer_idx].piece_table.to_text())
+        if status == 0 and file_atomic_write_last_non_atomic():
+            return CommandResult(ok: true, message: "saved {path} (non-atomic in-place save)", events: [EditorEvent(kind: "buffer-saved", message: path)])
         if status == 0:
             return CommandResult(ok: true, message: "saved {path}", events: [EditorEvent(kind: "buffer-saved", message: path)])
         if status == 1:

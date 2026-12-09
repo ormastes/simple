@@ -24,13 +24,13 @@ const PROV_BASE: &str = "struct Pt:\n    x: i64\n    y: i64\n\nfn make_pt() -> P
 const CONS: &str = "use prov.{make_pt, provide, Pt}\n\nfn consume() -> i64:\n    val p: Pt = make_pt()\n    return (provide() + p.y) as i64\n";
 const OTHER: &str = "fn other_value() -> i64:\n    return 5\n";
 
-struct Fixture {
+pub(super) struct Fixture {
     temp: tempfile::TempDir,
     src: PathBuf,
 }
 
 impl Fixture {
-    fn new(files: &[(&str, &str)]) -> Self {
+    pub(super) fn new(files: &[(&str, &str)]) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let src = temp.path().join("src");
         fs::create_dir_all(&src).unwrap();
@@ -57,7 +57,11 @@ impl Fixture {
         self.temp.path().join(format!("lib{tag}.a"))
     }
 
-    fn build(&self, tag: &str) -> NativeBuildResult {
+    pub(super) fn build(&self, tag: &str) -> NativeBuildResult {
+        self.try_build(tag).expect("native archive build failed")
+    }
+
+    pub(super) fn try_build(&self, tag: &str) -> Result<NativeBuildResult, String> {
         NativeProjectBuilder::new(self.temp.path().to_path_buf(), self.archive(tag))
             .config(NativeBuildConfig {
                 emit_archive: true,
@@ -71,7 +75,6 @@ impl Fixture {
             })
             .source_dir(self.src.clone())
             .build()
-            .expect("native archive build failed")
     }
 
     fn build_with_entry(&self, tag: &str, entry: &str) -> NativeBuildResult {
@@ -152,7 +155,7 @@ fn unique_object(objects: &BTreeMap<String, Vec<Vec<u8>>>, module: &str) -> Vec<
 /// Link the archive against the real core-C runtime with a C runner that
 /// prints `cons__consume()`, and return the runner's stdout.
 #[cfg(target_os = "linux")]
-fn run_consume(fixture: &Fixture, tag: &str) -> String {
+pub(super) fn run_consume(fixture: &Fixture, tag: &str) -> String {
     use super::tools::{build_core_c_runtime_library, find_c_compiler};
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -865,7 +868,7 @@ fn slice_digest_follows_aliased_type_reexports_to_the_target() {
 }
 
 #[cfg(target_os = "linux")]
-fn assert_warm_rebuild_matches_cold(
+pub(super) fn assert_warm_rebuild_matches_cold(
     files: &[(&str, &str)],
     edit_file: &str,
     from: &str,

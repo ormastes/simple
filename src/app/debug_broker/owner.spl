@@ -20,6 +20,7 @@ pub struct BrokerOwnerV1:
     ledger: RequestLedgerV1
     records: [SessionRecordV1]
     wait_polls: i64
+    sid_prefix: text
 
 # prior_* come from the shell's persisted incarnation / next_sid / published records.
 # Every prior record is marked Lost; the incarnation is bumped; sids never recycle.
@@ -29,11 +30,16 @@ pub fn owner_start(daemon: text, prior_incarnation: i64, prior_sid_counter: i64,
     for r in prior_records:
         lost.push(record_on_owner_restart(r, now))
     BrokerOwnerV1(daemon: daemon, incarnation: prior_incarnation + 1, sid_counter: prior_sid_counter,
-        ledger: ledger_new(ledger_capacity), records: lost, wait_polls: wait_polls)
+        ledger: ledger_new(ledger_capacity), records: lost, wait_polls: wait_polls, sid_prefix: "d")
+
+# Kind-specific sid prefix ("d" debug, "t" t32): `<daemon>/t1` names a T32 session.
+pub fn owner_with_sid_prefix(o: BrokerOwnerV1, prefix: text) -> BrokerOwnerV1:
+    BrokerOwnerV1(daemon: o.daemon, incarnation: o.incarnation, sid_counter: o.sid_counter, ledger: o.ledger,
+        records: o.records, wait_polls: o.wait_polls, sid_prefix: prefix)
 
 fn owner_with(o: BrokerOwnerV1, counter: i64, ledger: RequestLedgerV1, records: [SessionRecordV1]) -> BrokerOwnerV1:
     BrokerOwnerV1(daemon: o.daemon, incarnation: o.incarnation, sid_counter: counter, ledger: ledger,
-        records: records, wait_polls: o.wait_polls)
+        records: records, wait_polls: o.wait_polls, sid_prefix: o.sid_prefix)
 
 fn find_record(records: [SessionRecordV1], sid: text) -> Option<SessionRecordV1>:
     for r in records:
@@ -103,7 +109,7 @@ fn unchanged<B>(o: BrokerOwnerV1, be: B, reply: BrokerReplyV1) -> OwnerStepBV1<B
 
 fn handle_launch<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, now: i64) -> OwnerStepBV1<B>:
     var be = backend
-    val mint = next_sid("d", o.sid_counter)
+    val mint = next_sid(o.sid_prefix, o.sid_counter)
     val id = qualified_id_with_incarnation(QualifiedSessionId(daemon: DaemonName(value: o.daemon), sid: mint.sid, incarnation: 0), o.incarnation)
     var spec: {text: text} = {}
     spec["payload"] = req.wire.payload

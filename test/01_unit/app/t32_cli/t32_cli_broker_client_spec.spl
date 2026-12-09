@@ -2,7 +2,7 @@
 # T32 CLI qualified-session path -> broker client; per-op core binding (no process-wide leak).
 use std.spec
 use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_reply_v1}
-use app.t32_cli.broker_client.{t32_broker_op_for, t32_broker_request, t32_broker_render, t32_pick_op_core, t32_broker_target}
+use app.t32_cli.broker_client.{t32_broker_op_for, t32_broker_request, t32_broker_render, t32_pick_op_core, t32_broker_target, t32_broker_is_open, t32_broker_launch_payload, t32_owner_gate, t32_after_call, t32_broker_launch_render}
 
 describe "T32 CLI broker client":
     it "maps status to observe and lifecycle commands to broker ops":
@@ -63,3 +63,40 @@ describe "T32 CLI broker client":
         expect(t32_broker_target(["sessions", "close"], "lab/t1", "").unwrap()).to_equal("lab/t1")
         expect(t32_broker_target(["status"], "lab/t1", "").unwrap()).to_equal("lab/t1")
         expect(t32_broker_target(["sessions", "close", "s1"], "", "").unwrap()).to_equal("")
+
+describe "T32 CLI broker owner routing (P0-2) and owner loss (P1-5)":
+    it "routes sessions open to the broker only when a daemon is selected":
+        expect(t32_broker_is_open(["sessions", "open", "h", "20000", "T32", "ARM"], "lab")).to_equal(true)
+        expect(t32_broker_is_open(["sessions", "open", "h", "20000", "T32", "ARM"], "")).to_equal(false)
+        expect(t32_broker_is_open(["sessions", "close", "lab/t1"], "lab")).to_equal(false)
+
+    it "builds the launch payload from host port name arch":
+        expect(t32_broker_launch_payload(["sessions", "open", "h", "20000", "T32", "ARM"]).unwrap()).to_equal("h 20000 T32 ARM")
+        expect(t32_broker_launch_payload(["sessions", "open", "h"]).is_err()).to_equal(true)
+
+    it "reports owner_lost at once when no owner holds the daemon lock":
+        val r = t32_owner_gate("lab", false, 3)
+        expect(r.is_err()).to_equal(true)
+        val shown = t32_broker_render(r.unwrap_err())
+        expect(shown.0.contains("status=owner_lost")).to_equal(true)
+        expect(shown.0.contains("incarnation 3")).to_equal(true)
+        expect(shown.1).to_equal(1)
+
+    it "reports owner_lost when no incarnation was ever published":
+        val r = t32_owner_gate("lab", true, 0)
+        expect(t32_broker_render(r.unwrap_err()).0.contains("status=owner_lost")).to_equal(true)
+
+    it "admits a live owner with its incarnation":
+        expect(t32_owner_gate("lab", true, 4).unwrap()).to_equal(4)
+
+    it "turns a deadline miss into owner_lost once the owner is gone or replaced":
+        val miss = broker_reply_v1("r", BrokerStatusV1.Error, "no reply within deadline", None, 0, 0, "")
+        expect(t32_broker_render(t32_after_call(miss, "lab", 2, false, 2)).0.contains("status=owner_lost")).to_equal(true)
+        expect(t32_broker_render(t32_after_call(miss, "lab", 2, true, 3)).0.contains("status=owner_lost")).to_equal(true)
+        expect(t32_broker_render(t32_after_call(miss, "lab", 2, true, 2)).0.contains("status=error")).to_equal(true)
+
+    it "renders a launch reply as the qualified session id":
+        val bad = broker_reply_v1("r", BrokerStatusV1.Error, "launch: no host", None, 0, 0, "")
+        val shown = t32_broker_launch_render(bad)
+        expect(shown.1).to_equal(1)
+        expect(shown.0.contains("no host")).to_equal(true)

@@ -4045,6 +4045,7 @@ impl<'a> MirLowerer<'a> {
         self.emit_param_copy_frees(&freed_param_copies)?;
 
         self.drop_unused_collection_write_results()?;
+        self.drop_unused_unit_tuples()?;
 
         self.finish_fresh_object_checks(&func.name)?;
 
@@ -4076,6 +4077,161 @@ impl<'a> MirLowerer<'a> {
                         }
                     }
                 }
+            }
+        })
+    }
+
+    /// A `()` whose value nobody reads (a `case _: ()` arm, an `else: ()`, a
+    /// bare `()` statement, the tail of a unit function) lowers to nothing.
+    /// An empty `TupleLit` has no effect besides producing the unit value, so
+    /// an unread one is dropped instead of becoming an `rt_tuple_new(0)` call.
+    /// An arm's tail `()` is first stored into the `if`'s `__if_merge_*` slot;
+    /// when every load of that slot is unread, the unit store is dropped too.
+    /// A read one stays: the runtime answers it with the shared unit tuple.
+    /// Bug: doc/08_tracking/bug/unit_match_arm_allocates_tuple_2026-12-09.md.
+    fn drop_unused_unit_tuples(&mut self) -> MirLowerResult<()> {
+        self.with_func(|mir_func, _| {
+            let unit_regs: HashSet<VReg> = mir_func
+                .blocks
+                .iter()
+                .flat_map(|block| block.instructions.iter())
+                .filter_map(|inst| match inst {
+                    MirInst::TupleLit { dest, elements } if elements.is_empty() => Some(*dest),
+                    _ => None,
+                })
+                .collect();
+            if unit_regs.is_empty() {
+                return;
+            }
+            let mut use_count: HashMap<VReg, usize> = HashMap::new();
+            for block in &mir_func.blocks {
+                for inst in &block.instructions {
+                    inst.for_each_use(|reg| *use_count.entry(reg).or_insert(0) += 1);
+                }
+                block.terminator.for_each_use(|reg| *use_count.entry(reg).or_insert(0) += 1);
+            }
+            // `__if_merge_*` slots whose address is only loaded (into unread
+            // registers) or stored to: a unit stored there is never observed.
+            let param_count = mir_func.params.len();
+            let merge_addr: HashMap<VReg, usize> = mir_func
+                .blocks
+                .iter()
+                .flat_map(|block| block.instructions.iter())
+                .filter_map(|inst| match inst {
+                    MirInst::LocalAddr { dest, local_index } => {
+                        let local = local_index.checked_sub(param_count).and_then(|i| mir_func.locals.get(i))?;
+                        local.name.starts_with("__if_merge_").then_some((*dest, *local_index))
+                    }
+                    _ => None,
+                })
+                .collect();
+            // A unit function's tail `if`/`match` returns its merged value; a
+            // unit function returns no value (`Return(None)`, as a function
+            // whose tail is a plain `()` already does).
+            if mir_func.return_type == TypeId::VOID {
+                let merge_loads: HashSet<VReg> = mir_func
+                    .blocks
+                    .iter()
+                    .flat_map(|block| block.instructions.iter())
+                    .filter_map(|inst| match inst {
+                        MirInst::Load { dest, addr, .. } if merge_addr.contains_key(addr) => Some(*dest),
+                        _ => None,
+                    })
+                    .collect();
+                for block in &mut mir_func.blocks {
+                    if let Terminator::Return(Some(value)) = &block.terminator {
+                        if merge_loads.contains(value) {
+                            if let Some(count) = use_count.get_mut(value) {
+                                *count -= 1;
+                            }
+                            block.terminator = Terminator::Return(None);
+                        }
+                    }
+                }
+            }
+            // A nested `if`'s merged value only forwarded into the enclosing
+            // `if`'s merge slot is observed exactly when that slot is.
+            let mut load_of: HashMap<VReg, usize> = HashMap::new();
+            let mut forward_uses: HashMap<VReg, usize> = HashMap::new();
+            let mut forwards: Vec<(usize, usize)> = Vec::new();
+            let mut observed: HashSet<usize> = HashSet::new();
+            for block in &mir_func.blocks {
+                for inst in &block.instructions {
+                    match inst {
+                        MirInst::Load { dest, addr, .. } => {
+                            if let Some(local) = merge_addr.get(addr) {
+                                load_of.insert(*dest, *local);
+                            }
+                        }
+                        MirInst::Store { value, .. } => {
+                            if let Some(local) = merge_addr.get(value) {
+                                observed.insert(*local);
+                            }
+                        }
+                        other => other.for_each_use(|reg| {
+                            if let Some(local) = merge_addr.get(&reg) {
+                                observed.insert(*local);
+                            }
+                        }),
+                    }
+                }
+                block.terminator.for_each_use(|reg| {
+                    if let Some(local) = merge_addr.get(&reg) {
+                        observed.insert(*local);
+                    }
+                });
+            }
+            for block in &mir_func.blocks {
+                for inst in &block.instructions {
+                    if let MirInst::Store { addr, value, .. } = inst {
+                        if let (Some(target), Some(source)) = (merge_addr.get(addr), load_of.get(value)) {
+                            *forward_uses.entry(*value).or_insert(0) += 1;
+                            forwards.push((*source, *target));
+                        }
+                    }
+                }
+            }
+            for (dest, local) in &load_of {
+                let uses = use_count.get(dest).copied().unwrap_or(0);
+                if uses > forward_uses.get(dest).copied().unwrap_or(0) {
+                    observed.insert(*local);
+                }
+            }
+            loop {
+                let before = observed.len();
+                for (source, target) in &forwards {
+                    if observed.contains(target) {
+                        observed.insert(*source);
+                    }
+                }
+                if observed.len() == before {
+                    break;
+                }
+            }
+            let unobserved = |addr: &VReg| merge_addr.get(addr).is_some_and(|local| !observed.contains(local));
+            for block in &mut mir_func.blocks {
+                block.instructions.retain(|inst| {
+                    !matches!(inst, MirInst::Store { addr, value, .. }
+                        if unobserved(addr)
+                            && (unit_regs.contains(value)
+                                || load_of.get(value).is_some_and(|local| !observed.contains(local))))
+                });
+            }
+            let mut used = HashSet::new();
+            for block in &mir_func.blocks {
+                for inst in &block.instructions {
+                    inst.for_each_use(|reg| {
+                        used.insert(reg);
+                    });
+                }
+                block.terminator.for_each_use(|reg| {
+                    used.insert(reg);
+                });
+            }
+            for block in &mut mir_func.blocks {
+                block.instructions.retain(
+                    |inst| !matches!(inst, MirInst::TupleLit { dest, elements } if elements.is_empty() && !used.contains(dest)),
+                );
             }
         })
     }

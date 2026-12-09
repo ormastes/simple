@@ -3,7 +3,8 @@
 # Handles: t32_setup_headless, t32_area_read, t32_cmm_commands
 
 use ..t32_cli.error_codes.{t32_err_no_session_mcp}
-use .session_state.{McpT32Session, MCP_T32_AREA_READY, MCP_T32_AREA_NAME, MCP_T32_CURRENT_CORE}
+use .session_state.{McpT32Session, MCP_T32_AREA_READY, MCP_T32_AREA_NAME, MCP_T32_AREA_CURSOR, MCP_T32_CURRENT_CORE}
+use .session_worker.{t32_area_setup_ready, t32_area_cursor_advance}
 use .session_tools.{t32_find_current_session, t32_run_remote, t32_add_history}
 use .json_helpers.{t32_LB, t32_RB, t32_SB_L, t32_SB_R, t32_js, t32_jp, t32_extract_field, t32_make_tool_error, t32_make_tool_result}
 
@@ -28,6 +29,7 @@ pub fn handle_t32_setup_headless(id: text, body: text) -> text:
     match session_opt:
         nil: return t32_make_tool_error(id, -32602, t32_err_no_session_mcp())
         Some(session):
+            val op_core = MCP_T32_CURRENT_CORE
             # Send SCREEN.OFF
             var stdout1 = ""
             var rc1: i64 = 0
@@ -40,6 +42,9 @@ pub fn handle_t32_setup_headless(id: text, body: text) -> text:
             var stdout3 = ""
             var rc3: i64 = 0
             (stdout3, rc3) = t32_run_remote(session, "AREA.Select " + area_name)
+            if not t32_area_setup_ready(rc2, rc3):
+                MCP_T32_AREA_READY = false
+                return t32_make_tool_error(id, -32000, "AREA setup failed (create rc=" + str(rc2) + ", select rc=" + str(rc3) + ")")
             # Enable semihosting (default on)
             if semihost:
                 var stdout_sh = ""
@@ -53,7 +58,7 @@ pub fn handle_t32_setup_headless(id: text, body: text) -> text:
             MCP_T32_AREA_READY = true
             MCP_T32_AREA_NAME = area_name
             val typed_session: McpT32Session = session
-            t32_add_history("setup_headless area=" + area_name + " semihost=" + str(semihost), "ok", typed_session.id, MCP_T32_CURRENT_CORE)
+            t32_add_history("setup_headless area=" + area_name + " semihost=" + str(semihost), "ok", typed_session.id, op_core)
             var r = t32_LB()
             r = r + t32_jp("area_name", t32_js(area_name))
             r = r + "," + t32_jp("screen", t32_js("off"))
@@ -82,19 +87,22 @@ fn handle_t32_area_read(id: text, body: text) -> text:
     match session_opt:
         nil: return t32_make_tool_error(id, -32602, t32_err_no_session_mcp())
         Some(session):
+            val op_core = MCP_T32_CURRENT_CORE
             # Read AREA via WinPrint
             var stdout = ""
             var rc: i64 = 0
             (stdout, rc) = t32_run_remote(session, "WinPrint.AREA " + area_name)
+            MCP_T32_AREA_CURSOR = t32_area_cursor_advance(MCP_T32_AREA_CURSOR, stdout, rc)
             # Optionally clear
             if do_clear:
                 var clear_out = ""
                 var clear_rc: i64 = 0
                 (clear_out, clear_rc) = t32_run_remote(session, "AREA.CLEAR " + area_name)
             val typed_session: McpT32Session = session
-            t32_add_history("area_read " + area_name, stdout.trim(), typed_session.id, MCP_T32_CURRENT_CORE)
+            t32_add_history("area_read " + area_name, stdout.trim(), typed_session.id, op_core)
             var r = t32_LB()
             r = r + t32_jp("area_name", t32_js(area_name))
+            r = r + "," + t32_jp("cursor", str(MCP_T32_AREA_CURSOR))
             r = r + "," + t32_jp("content", t32_js(stdout.trim()))
             r = r + "," + t32_jp("cleared", t32_js(str(do_clear)))
             r = r + t32_RB()

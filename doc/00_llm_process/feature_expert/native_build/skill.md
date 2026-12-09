@@ -166,6 +166,19 @@ exports `SIMPLE_CC=$CC` so both agree there. The Linux hosted cross lane
   FIELD receivers reach it too, so it cannot be refused yet. An `Any`
   receiver whose bare method several classes define binds the first
   `import_map` entry.
+- (2026-12-09) An inherited trait DEFAULT is emitted by the owner's module as
+  `Type.method`; `imports.rs` `inherit_trait_defaults` maps it for importers
+  (impl block, `struct T(Trait):`, `class T with Trait`). Before that, a
+  concrete-receiver call from another module bound nothing and returned 3.
+  Decided by identity: the impl target resolves to its declaring module, the
+  type's own methods (any module) win, and the HIR loader registers a
+  default's signature only for a binding to an inherited symbol
+  (`ModuleImports.inherited_default_symbols`). Unresolvable target or a
+  trait name declared twice: nothing inherited (fail closed).
+  Cold-build value checks across modules live in
+  `pipeline/native_project/cross_module_value_tests.rs`; open rows in
+  `doc/08_tracking/bug/seed_native_cross_module_wrong_values_found_by_cache_probes_2026-12-09.md`
+  and `seed_native_enum_as_int_cast_wrong_value_2026-12-09.md`.
 
 ## Freestanding linkage: the fabricated-stub gate (2026-08-04)
 On `--target x86_64-unknown-none` the link refuses to invent symbols it cannot find:
