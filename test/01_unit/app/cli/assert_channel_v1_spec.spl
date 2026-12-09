@@ -1,0 +1,53 @@
+"""
+## Purpose and audience
+Purpose: R36/A2 side channel for `simple run --on-assert=debug`: the inferior publishes its ASSERT-RECORD to a private channel file and blocks until the owner sends a command, so STOPPED is backend-confirmed (not minted from a forgeable stderr line).
+Audience: debug/CLI engineers.
+
+## Operator workflow
+Run `bin/simple test test/01_unit/app/cli/assert_channel_v1_spec.spl`.
+
+## Compatibility and limitations
+File-based (lockless, atomic rename); fd inheritance is not portable to the Windows owner spawn.
+"""
+
+use std.spec
+use std.nogc_sync_mut.io_runtime.{file_delete, file_exists}
+use std.nogc_sync_mut.debug.assert_channel_v1.{assert_channel_publish_v1, assert_channel_record_v1, assert_channel_send_v1, assert_channel_wait_v1, assert_channel_resumed_record_v1}
+
+val BASE = "build/test_tmp/assert_channel_v1_spec"
+
+fn clean():
+    for ext in [".record", ".record.tmp", ".cmd", ".cmd.tmp", ".done"]:
+        file_delete(BASE + ext)
+
+describe "assert side channel":
+    it "publishes the record atomically and reads it back":
+        clean()
+        expect(assert_channel_record_v1(BASE).is_none()).to_equal(true)
+        expect(assert_channel_publish_v1(BASE, "ASSERT-RECORD site=__assert at a.spl:3 thread=main cond=false message=x")).to_equal(true)
+        val r = assert_channel_record_v1(BASE)
+        expect(r.is_some()).to_equal(true)
+        expect(r.unwrap().contains("a.spl:3")).to_equal(true)
+        expect(file_exists(BASE + ".record.tmp")).to_equal(false)
+
+    it "wait returns the command the owner sent":
+        clean()
+        assert_channel_publish_v1(BASE, "rec")
+        expect(assert_channel_send_v1(BASE, "continue")).to_equal(true)
+        expect(assert_channel_wait_v1(BASE, 2000)).to_equal("continue")
+
+    it "wait times out with an empty command when nothing is sent":
+        clean()
+        assert_channel_publish_v1(BASE, "rec")
+        expect(assert_channel_wait_v1(BASE, 100)).to_equal("")
+
+    it "send moves the record aside so a resumed inferior is not re-stopped":
+        clean()
+        assert_channel_publish_v1(BASE, "rec-1")
+        assert_channel_send_v1(BASE, "continue")
+        expect(assert_channel_record_v1(BASE).is_none()).to_equal(true)
+        expect(assert_channel_resumed_record_v1(BASE).unwrap()).to_equal("rec-1")
+
+    it "send without a published record is refused":
+        clean()
+        expect(assert_channel_send_v1(BASE, "continue")).to_equal(false)

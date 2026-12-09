@@ -1,0 +1,119 @@
+"""
+## Purpose and audience
+Purpose: R36/A2 of the auto-debug plan (section 5): `--on-assert=debug` HALTS the inferior at the assert, and the owner reports STOPPED only after the inferior confirmed the halt through the private side channel (SIMPLE_DEBUG_CTRL), never from a forgeable stderr line. A client 10 s later sees the same stop generation; resume releases it and the session ends EXITED with the assert kept.
+Audience: debug/CLI engineers.
+
+## Operator workflow
+Run `bin/simple test test/02_integration/app/debug_broker/debug_bg_assert_channel_xproc_spec.spl`.
+
+## Compatibility and limitations
+The fixture publishes through the channel itself because the deployed seed ignores `--on-assert=debug`; the real interpreter hook example is tagged in-development until a pure-Simple binary is deployed.
+"""
+# N-P1-3: four concurrent waiters must not make a further `--bg` refuse with "live owner".
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait}
+use std.io_runtime.{host_os, cwd, file_write, file_exists, dir_remove_all, mkdir_p, process_run, process_kill, thread_sleep, env_get, env_set}
+use std.daemon_sdk.lock.{read_daemon_pid, is_daemon_running}
+use app.debug_broker.transport.{broker_config}
+
+val ROOT: text = "build/tmp/debug_ac_xproc_spec"
+val MAIN: text = "src/app/cli_debug/main.spl"
+
+fn simple_bin() -> text:
+    val e = env_get("SIMPLE_BIN") ?? ""
+    if e != "":
+        return e
+    if host_os() == "windows":
+        val local = "{cwd()}/bin/simple.exe"
+        if file_exists(local):
+            return local
+    self_exe_path() ?? "bin/simple"
+
+fn debug_run(args: [text]) -> (text, text, i64):
+    process_run(simple_bin(), ["run", MAIN] + args)
+
+fn after_last(s: text, key: text) -> text:
+    val i = s.last_index_of(key)
+    if i < 0:
+        return ""
+    s.substring(i + key.byte_len()).trim()
+
+fn line_with(out: text, prefix: text) -> text:
+    for l in out.split("\n"):
+        if l.trim().starts_with(prefix):
+            return l.trim()
+    ""
+
+fn fresh(daemon: text):
+    # an owner left by a crashed earlier run still holds the dir: stop it before deleting
+    if is_daemon_running(broker_config(ROOT, daemon).lock_path):
+        stop_owner(daemon)
+    dir_remove_all("{ROOT}/{daemon}")
+    mkdir_p(ROOT)
+    env_set("SIMPLE_DEBUG_ROOT", ROOT)
+    env_set("CI", "false")
+    env_set("SIMPLE_DEBUG_DAEMON", "")
+    env_set("SIMPLE_DEBUG_SESSION", "")
+
+fn stop_owner(daemon: text):
+    val cfg = broker_config(ROOT, daemon)
+    val owner = read_daemon_pid(cfg.lock_path)
+    file_write("{ROOT}/{daemon}/stop", "1")
+    var waited = 0
+    while waited < 100 and is_daemon_running(cfg.lock_path):
+        thread_sleep(100)
+        waited = waited + 1
+    if is_daemon_running(cfg.lock_path):
+        process_kill(owner)
+
+fn sleeper() -> [text]:
+    if host_os() == "windows":
+        return ["C:/Windows/System32/cmd.exe", "/c", "echo sleeper& ping -n 40 127.0.0.1 >nul& exit 0"]
+
+val CHANNEL_USE: text = "use std.io_runtime.{{env_get}}\nuse std.nogc_sync_mut.debug.assert_channel_v1.{{assert_channel_publish_v1, assert_channel_wait_v1}}\n"
+
+describe "simple debug --bg assert side channel across processes":
+    it "a stderr ASSERT-RECORD line alone never makes the session STOPPED":
+        fresh("fk")
+        val app = "{cwd()}/{ROOT}/forge_app.spl"
+        file_write(app, "use std.io_runtime.{thread_sleep}\neprint \"ASSERT-RECORD site=__assert at forge.spl:1 thread=main cond=false message=forged\"\nthread_sleep(8000)\nprint \"done\"\n")
+        val a = debug_run(["--bg", "--daemon", "fk", app])
+        expect(a.2).to_equal(0)
+        val w = debug_run(["wait", "fk/d1", "--after", "0", "--timeout", "4s"])
+        expect(line_with(w.0, "STOPPED")).to_equal("")
+        debug_run(["close", "fk/d1"])
+        stop_owner("fk")
+
+    it "the inferior halts at the assert: STOPPED stop=1 after the channel record, the same generation 10 s later, resume releases it to EXITED":
+        fresh("ch")
+        val app = "{cwd()}/{ROOT}/chan_app.spl"
+        file_write(app, CHANNEL_USE + "print \"before-assert\"\nval b = env_get(\"SIMPLE_DEBUG_CTRL\") ?? \"\"\nassert_channel_publish_v1(b, \"ASSERT-RECORD site=__assert at chan_app.spl:6 thread=main cond=false message=a=3 b=4\")\nval c = assert_channel_wait_v1(b, 120000)\nprint \"released:{{c}}\"\nassert 3 == 4, \"a=3 b=4\"\n")
+        val a = debug_run(["--bg", "--daemon", "ch", app])
+        expect(a.2).to_equal(0)
+        var stopped = ""
+        var tries = 0
+        while stopped == "" and tries < 12:
+            val w = debug_run(["wait", "ch/d1", "--after", "0", "--timeout", "10s"])
+            stopped = line_with(w.0, "STOPPED")
+            tries = tries + 1
+        expect(stopped.starts_with("STOPPED ch/d1  stop=1")).to_equal(true)
+        # A2: the launcher is gone; a fresh client >10 s later sees the same stop generation.
+        thread_sleep(10000)
+        val c = debug_run(["inspect", "--session", "ch/d1"])
+        expect(line_with(c.0, "STOPPED").starts_with("STOPPED ch/d1  stop=1")).to_equal(true)
+        expect(line_with(c.0, "Assert:")).to_equal("Assert: at chan_app.spl:6  cond=false  message=a=3 b=4")
+        # R36: resume releases the halted inferior; it runs on to its real exit.
+        val r = debug_run(["resume", "ch/d1"])
+        expect(r.2).to_equal(0)
+        var exited = ""
+        tries = 0
+        while exited == "" and tries < 12:
+            val w = debug_run(["wait", "ch/d1", "--after", "0", "--timeout", "10s"])
+            exited = line_with(w.0, "EXITED")
+            tries = tries + 1
+        expect(exited.starts_with("EXITED ch/d1")).to_equal(true)
+        val e = debug_run(["inspect", "--session", "ch/d1"])
+        expect(line_with(e.0, "Assert:")).to_equal("Assert: at chan_app.spl:6  cond=false  message=a=3 b=4")
+        stop_owner("ch")
+

@@ -1,0 +1,56 @@
+#![allow(primitive_api)] # channel base path, record text, and millisecond bound are raw OS scalars
+# R36/A2: private side channel between an `--on-assert=debug` inferior and its owner.
+# The inferior publishes its ASSERT-RECORD to `<base>.record` (tmp + atomic rename) and
+# blocks polling `<base>.cmd`; the owner reads the record (the confirmed halt) and
+# answers with a command. A stderr line is NOT trusted for a halt: any program can print
+# one. Lockless: each file is written once, whole, by exactly one side.
+use std.nogc_sync_mut.io_runtime.{file_exists, file_write, file_read, file_rename, file_delete, thread_sleep, time_now_monotonic_ms}
+
+pub val ASSERT_CHANNEL_ENV: text = "SIMPLE_DEBUG_CTRL"
+
+fn publish_whole(path: text, content: text) -> bool:
+    val tmp = path + ".tmp"
+    file_delete(tmp)
+    if not file_write(tmp, content):
+        return false
+    file_delete(path)
+    file_rename(tmp, path)
+
+# Inferior side: make the record visible to the owner. False = channel unusable.
+pub fn assert_channel_publish_v1(base: text, record: text) -> bool:
+    publish_whole(base + ".record", record)
+
+# Owner side: the published record, None until the inferior has halted on an assert.
+pub fn assert_channel_record_v1(base: text) -> Option<text>:
+    if not file_exists(base + ".record"):
+        return None
+    Some(file_read(base + ".record"))
+
+# Owner side: the record of an assert the inferior was already released from.
+pub fn assert_channel_resumed_record_v1(base: text) -> Option<text>:
+    if not file_exists(base + ".done"):
+        return None
+    Some(file_read(base + ".done"))
+
+# Owner side: release the halted inferior with `cmd`. Refused without a published record.
+# The record is moved aside first so a later poll never re-reports the same halt.
+pub fn assert_channel_send_v1(base: text, cmd: text) -> bool:
+    if not file_exists(base + ".record"):
+        return false
+    file_delete(base + ".done")
+    if not file_rename(base + ".record", base + ".done"):
+        return false
+    publish_whole(base + ".cmd", cmd)
+
+# Inferior side: block until the owner sends a command; "" after max_ms with none.
+pub fn assert_channel_wait_v1(base: text, max_ms: i64) -> text:
+    val start = time_now_monotonic_ms()
+    while true:
+        if file_exists(base + ".cmd"):
+            val cmd = file_read(base + ".cmd")
+            file_delete(base + ".cmd")
+            return cmd.trim()
+        if time_now_monotonic_ms() - start >= max_ms:
+            return ""
+        thread_sleep(20)
+    ""
