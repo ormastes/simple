@@ -18,8 +18,8 @@ use std.nogc_sync_mut.io.env_ops.{env_get, home, cwd}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms, file_exists, file_copy, file_delete}
 use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_write_bytes, secure_temp_dir}
-use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, dir_walk, is_dir, dir_is_real_no_follow}
-use std.nogc_sync_mut.io.process_ops.{process_run_bounded_bytes, process_bounded_timed_out}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, dir_walk, dir_list, is_dir, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, process_run_bounded_bytes, process_bounded_timed_out}
 
 const _DARWIN_WALL_MAX_MS: i64 = 600000
 const _DARWIN_SCOPE_MAX_BYTES: i64 = 48
@@ -256,6 +256,27 @@ pub fn darwin_appsandbox_unseal_tree_v1(ro_root: text):
     if is_dir(ro_root):
         val _unseal = _darwin_run_tool("/bin/chmod", ["-R", "u+w", ro_root], 30000)
 
+pub fn darwin_appsandbox_cleanup_container_v1(container_root: text) -> bool:
+    if not is_dir(container_root):
+        return true
+    val data_root = container_root + "/Data"
+    if is_dir(data_root):
+        val _rm_data = dir_remove_all(data_root)
+    if is_dir(data_root):
+        return false
+    val _rm_root = dir_remove_all(container_root)
+    if not is_dir(container_root):
+        return true
+    # macOS 15+/26.x containermanagerd kernel-protects .com.apple.containermanagerd.metadata.plist
+    # against unlink(2) (EPERM) even by owner UID. Once Data/ is removed and no other
+    # entries remain under container_root, treat metadata-only stub as clean.
+    for entry in dir_list(container_root):
+        val slash = entry.last_index_of("/")
+        val base = if slash >= 0: entry.substring(slash + 1, entry.byte_len()) else: entry
+        if base != ".com.apple.containermanagerd.metadata.plist":
+            return false
+    true
+
 pub fn darwin_appsandbox_stage_bundle_v1(staging: text, bundle_id: text, launcher_src: text,
         workload_src: text) -> Result<text, text>:
     val app_dir = staging + "/SimpleSandbox.app"
@@ -354,11 +375,10 @@ pub fn darwin_app_sandbox_run_v1(request: SosixAppSandboxRequestV1) -> SosixAppS
         var launch_args: [text] = ["--run-workload", workload_exe, staged_cwd]
         for arg in request.args:
             launch_args.push(darwin_appsandbox_rewrite_path_v1(arg, mappings))
-        val (out_bytes, err_bytes, raw_exit) = process_run_bounded_bytes(
+        val (out_text, err_text, raw_exit) = process_run_bounded(
             launcher_exe, launch_args, request.wall.value, _DARWIN_OUTPUT_CAP)
-        val _w_out = file_write_bytes(request.stdout_path, out_bytes)
-        val _w_err = file_write_bytes(request.stderr_path, err_bytes)
-        val err_text = bytes_to_text_checked(err_bytes).unwrap_or("")
+        val _w_out = file_write_bytes(request.stdout_path, text_to_utf8_bytes(out_text))
+        val _w_err = file_write_bytes(request.stderr_path, text_to_utf8_bytes(err_text))
         if process_bounded_timed_out(raw_exit, err_text):
             timed_out = true
             reason = "app-sandbox-timeout"
@@ -370,12 +390,11 @@ pub fn darwin_app_sandbox_run_v1(request: SosixAppSandboxRequestV1) -> SosixAppS
                 val _synced = darwin_appsandbox_copy_tree_v1(m.staged_dir, m.host_dir)
 
     darwin_appsandbox_unseal_tree_v1(ro_root)
-    if is_dir(container_root):
-        val _rm_container = dir_remove_all(container_root)
+    val container_clean = darwin_appsandbox_cleanup_container_v1(container_root)
     if is_dir(staging):
         val _rm_stage = dir_remove_all(staging)
     var teardown_err = ""
-    if is_dir(container_root) or is_dir(staging):
+    if not container_clean or is_dir(staging):
         teardown_err = "app-sandbox-teardown-failed"
     if teardown_err != "":
         reason = if reason == "": teardown_err else: reason + "; " + teardown_err
@@ -388,4 +407,4 @@ export DarwinDirMappingV1
 export darwin_app_sandbox_run_v1, darwin_app_sandbox_find_worker_v1, darwin_app_sandbox_find_host_v1
 export darwin_appsandbox_macho_executable_v1, darwin_appsandbox_stage_bundle_v1, darwin_appsandbox_verify_bundle_v1
 export darwin_appsandbox_copy_tree_v1, darwin_appsandbox_rewrite_path_v1
-export darwin_appsandbox_seal_readonly_v1, darwin_appsandbox_unseal_tree_v1
+export darwin_appsandbox_seal_readonly_v1, darwin_appsandbox_unseal_tree_v1, darwin_appsandbox_cleanup_container_v1
