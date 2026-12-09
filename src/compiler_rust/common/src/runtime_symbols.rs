@@ -124,6 +124,7 @@ pub const CORE_REQUIRED_RUNTIME_SYMBOLS: &[&str] = &[
     "rt_struct_alloc",
     "rt_struct_alloc_typed",
     "rt_struct_check_type",
+    "rt_struct_type_id",
     "rt_struct_receiver_valid",
     "rt_free",
     "rt_realloc",
@@ -399,6 +400,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_struct_alloc",
     "rt_struct_alloc_typed",
     "rt_struct_check_type",
+    "rt_struct_type_id",
     "rt_realloc",
     "print_raw",
     "rt_time_now_unix",
@@ -3041,6 +3043,7 @@ mod tests {
             "rt_struct_receiver_valid",
             "rt_struct_alloc_typed",
             "rt_struct_check_type",
+            "rt_struct_type_id",
         ] {
             assert!(CORE_REQUIRED_RUNTIME_SYMBOLS.contains(&symbol));
             assert!(RUNTIME_SYMBOL_NAMES.contains(&symbol));

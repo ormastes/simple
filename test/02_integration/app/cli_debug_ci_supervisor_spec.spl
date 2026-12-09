@@ -17,7 +17,7 @@ use app.cli_debug.ci_failure_contract_v1.{
     CiRunIdentityV1, CiDumpStatusV1, CiFailureLatchV1, CiFileSinkV1, CiStartV1, CiArtifactSinkV1, CiOutcomeV1,
     ci_write_starting_status_v1, ci_finish_started_v1, ci_exit_code_for_record_v1,
 }
-use app.cli_debug.ci_supervisor_v1.{CiRunSpecV1, ci_artifact_dir_v1, ci_supervise_v1, ci_exit_failure_v1}
+use app.cli_debug.ci_supervisor_v1.{CiRunSpecV1, CiBoardReleaseV1, ci_artifact_dir_v1, ci_supervise_v1, ci_supervise_release_v1, ci_exit_failure_v1}
 
 val BUILD_ID = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -242,3 +242,40 @@ describe "exit classification without an ASSERT-RECORD":
         val rec = ci_exit_failure_v1("f6", 3)
         expect(rec.raw.exception).to_equal("")
         expect(ci_exit_code_for_record_v1(rec)).to_equal(3)
+
+# Records, in a file, whether the final status.json already existed when the
+# board was released (a file marker: the supervisor owns its own copy of the handle).
+class ProbeBoardV1:
+    marker: text
+
+impl CiBoardReleaseV1 for ProbeBoardV1:
+    me fn release(worker: text, session_id: text, artifact_dir: text) -> Result<(), text>:
+        val seen = file_exists(artifact_dir + "/status.json") and file_read(artifact_dir + "/status.json").contains("\"phase\": \"final\"")
+        val _w = file_write(self.marker, "worker={worker} session={session_id} status_final={seen}")
+        Ok(())
+
+class FailingBoardV1:
+    marker: text
+
+impl CiBoardReleaseV1 for FailingBoardV1:
+    me fn release(worker: text, session_id: text, artifact_dir: text) -> Result<(), text>:
+        Err("board busy")
+
+describe "worker and board release":
+    it "board release runs after status.json is final":
+        # @req: REQ-009
+        step("board release runs after status.json")
+        val script = fixture("release_ok.spl", "print \"ok\"\n")
+        val marker = "build/test-ci-supervisor-release/marker.txt"
+        expect(dir_create_all("build/test-ci-supervisor-release")).to_equal(true)
+        val r = ci_supervise_release_v1(CiFileSinkV1(), spec_for("build/test-ci-supervisor-release", script, 60000), ProbeBoardV1(marker: marker))
+        expect(r.board_released).to_equal(true)
+        expect(file_read(marker)).to_equal("worker=w0 session=s1 status_final=true")
+    it "a failed release is reported but never changes the verdict":
+        # @req: REQ-009
+        step("failed board release keeps the exit code")
+        val script = fixture("release_fail.spl", "print \"ok\"\n")
+        val r = ci_supervise_release_v1(CiFileSinkV1(), spec_for("build/test-ci-supervisor-release-fail", script, 60000), FailingBoardV1(marker: ""))
+        expect(r.board_released).to_equal(false)
+        expect(r.release_error).to_equal("board busy")
+        expect(r.finish.exit_code).to_equal(0)

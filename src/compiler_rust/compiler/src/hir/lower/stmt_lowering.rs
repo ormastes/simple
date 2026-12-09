@@ -1473,21 +1473,13 @@ impl Lowerer {
                         } else {
                             target
                         };
-                        let combined_ty = if target.ty != TypeId::ANY
-                            && value.ty == TypeId::ANY
-                            && matches!(
-                                target.ty,
-                                TypeId::I8
-                                    | TypeId::I16
-                                    | TypeId::I32
-                                    | TypeId::I64
-                                    | TypeId::U8
-                                    | TypeId::U16
-                                    | TypeId::U32
-                                    | TypeId::U64
-                                    | TypeId::F32
-                                    | TypeId::F64
-                            ) {
+                        // `x op v` with a numeric `x` and an `any` `v` is a
+                        // TAGGED value (MIR dispatches it through `rt_any_*`),
+                        // so it is typed `any`, exactly as the written-out
+                        // `x = x op v` is. Typing it as the slot made the
+                        // store skip the decode and keep `v << 3` arithmetic
+                        // (doc/08_tracking/bug/compiled_compound_add_assign_untyped_rhs_tagged_2026-12-09.md).
+                        let combined_ty = if Self::numeric_op_any_right_is_any(target.ty, value.ty) {
                             TypeId::ANY
                         } else {
                             target.ty

@@ -44,12 +44,12 @@ struct PushCopyModule:
     errors: i64
     mir: MirModule
 
-fn compile_push_cases(with_release: bool) -> PushCopyModule:
+fn compile_push_source(src: text, with_release: bool) -> PushCopyModule:
     val log = Logger(level: 0)
-    val ast = parse_full_frontend(PUSH_CASES, "app/main.spl", "app.main", log)
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", log)
     var modules: Dict<text, Module> = {}
     modules["app.main"] = ast
-    val sources = [SourceFile(path: "app/main.spl", content: PUSH_CASES, module_name: "app.main")]
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
     val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
     var hir_lowering = hirlowering_for_module("app.main", surfaces)
     val hir = hir_lowering.lower_module(ast)
@@ -60,6 +60,9 @@ fn compile_push_cases(with_release: bool) -> PushCopyModule:
     mir_lowering.prescan_module_struct_names(hir_modules, "app.main")
     val mir = mir_lowering.lower_module(hir)
     PushCopyModule(errors: mir_lowering.errors.len(), mir: mir)
+
+fn compile_push_cases(with_release: bool) -> PushCopyModule:
+    compile_push_source(PUSH_CASES, with_release)
 
 var _PUSH_MOD_ON: PushCopyModule? = nil
 var _PUSH_MOD_OFF: PushCopyModule? = nil
@@ -74,7 +77,9 @@ fn push_mod(with_release: bool) -> PushCopyModule:
     _PUSH_MOD_OFF.unwrap()
 
 fn push_shape(src: text, fname: text, with_release: bool) -> PushCopyShape:
-    val m = push_mod(with_release)
+    module_shape(push_mod(with_release), fname)
+
+fn module_shape(m: PushCopyModule, fname: text) -> PushCopyShape:
     var copies = 0
     var frees = 0
     for function in m.mir.functions.values():
@@ -230,6 +235,104 @@ describe "bound push result copy (TODO 1003)":
         expect(sk.copies).to_equal(1)
         expect(sk.frees).to_equal(1)
 
+# Print-named callees that lowering does NOT route to the print builtin run user code, so passing the
+# pushed place's owner to them is a change, exactly like `sink(sb)`. Each corner is its own function in
+# one module (the user `eprint` and the module `println` slot shadow those names module-wide).
+val PRINT_CORNER_CASES = """
+struct SB:
+    items: [i64]
+
+fn sink(a: SB) -> i64:
+    a.items.len()
+
+fn eprint(a: SB) -> i64:
+    a.items.len()
+
+var println: fn(SB) -> i64 = sink
+
+fn builtin_print_alias() -> i64:
+    var sb = SB(items: [1])
+    val pv = sb.items.push(9)
+    print(sb)
+    pv.len()
+
+fn user_eprint_alias() -> i64:
+    var sb = SB(items: [1])
+    val ev = sb.items.push(9)
+    eprint(sb)
+    ev.len()
+
+fn param_print_alias(print: fn(SB) -> i64) -> i64:
+    var sb = SB(items: [1])
+    val qv = sb.items.push(9)
+    print(sb)
+    qv.len()
+
+fn local_fn_print_alias() -> i64:
+    val print = sink
+    var sb = SB(items: [1])
+    val lv = sb.items.push(9)
+    print(sb)
+    lv.len()
+
+fn lambda_print_alias() -> i64:
+    val print = \a: sink(a)
+    var sb = SB(items: [1])
+    val mv = sb.items.push(9)
+    print(sb)
+    mv.len()
+
+fn global_slot_println_alias() -> i64:
+    var sb = SB(items: [1])
+    val gv = sb.items.push(9)
+    println(sb)
+    gv.len()
+"""
+
+var _CORNER_MOD: PushCopyModule? = None
+
+fn corner_shape(fname: text) -> PushCopyShape:
+    if not _CORNER_MOD.?:
+        _CORNER_MOD = Some(compile_push_source(PRINT_CORNER_CASES, true))
+    module_shape(_CORNER_MOD.unwrap(), fname)
+
+describe "bound push copy: print-named callees that run user code (match lowering)":
+    it "keeps the builtin print a read in the same module":
+        val r = corner_shape("builtin_print_alias")
+        expect(r.errors).to_equal(0)
+        expect(r.copies).to_equal(0)
+        expect(r.frees).to_equal(0)
+
+    it "copies when eprint names a user top-level fn":
+        val r = corner_shape("user_eprint_alias")
+        expect(r.errors).to_equal(0)
+        expect(r.copies).to_equal(1)
+        expect(r.frees).to_equal(1)
+
+    it "copies when print names a fn-typed parameter":
+        val r = corner_shape("param_print_alias")
+        expect(r.errors).to_equal(0)
+        expect(r.copies).to_equal(1)
+        expect(r.frees).to_equal(1)
+
+    it "copies when print names a local fn value":
+        val r = corner_shape("local_fn_print_alias")
+        expect(r.errors).to_equal(0)
+        expect(r.copies).to_equal(1)
+        expect(r.frees).to_equal(1)
+
+    it "copies when print names a val-bound lambda (inlined before the print intercept)":
+        val r = corner_shape("lambda_print_alias")
+        expect(r.errors).to_equal(0)
+        expect(r.copies).to_equal(1)
+        expect(r.frees).to_equal(1)
+
+    it "copies when println names a module fn-pointer slot":
+        val r = corner_shape("global_slot_println_alias")
+        expect(r.errors).to_equal(0)
+        expect(r.copies).to_equal(1)
+        expect(r.frees).to_equal(1)
+
 fn rsf_spec_expr(kind: HirExprKind) -> HirExpr:
     HirExpr(kind: kind, has_type_: false, type_: HirType(kind: HirTypeKind.Error, span: Span.empty()), span: Span.empty())
 
@@ -259,3 +362,82 @@ describe "place-change scan over a Var callee (symbol resolved by the caller)":
         expect(rsf_is_print_call_name_v1("_cli_eprint")).to_equal(true)
         expect(rsf_is_print_call_name_v1("sink")).to_equal(false)
         expect(rsf_is_print_call_name_v1("")).to_equal(false)
+
+fn rsf_spec_block(stmts: [HirStmt]) -> HirBlock:
+    HirBlock(stmts: stmts, has: false, value: rsf_spec_expr(HirExprKind.IntLit(0, None)), span: Span.empty())
+
+fn rsf_spec_for(iterable: HirExpr, body: HirBlock) -> HirExpr:
+    rsf_spec_expr(HirExprKind.For(SymbolId(id: 90), iterable, body, None))
+
+# HIR has no statement-level `for`: a loop is `HirStmtKind.Expr(HirExprKind.For(..))`, so the scan
+# must handle the loop in the EXPRESSION walk. Iterating the place only reads it; a body (or an
+# iterable expression) that changes it is a change.
+describe "place-change scan over a for loop (HirExprKind.For)":
+    it "treats iterating the place as a read":
+        val place = rsf_spec_expr(HirExprKind.Var(SymbolId(id: 41)))
+        val other = rsf_spec_expr(HirExprKind.Var(SymbolId(id: 42)))
+        val read_body = rsf_spec_block([HirStmt(kind: HirStmtKind.Assign(other, None, rsf_spec_expr(HirExprKind.IntLit(1, None))), span: Span.empty())])
+        val for_expr = rsf_spec_for(place, read_body)
+        var captured: Dict<i64, bool> = {}
+        var prints: Dict<i64, bool> = {}
+        expect(rsf_expr_may_change_place_v1(for_expr, place, 41, captured, prints)).to_equal(false)
+        val loop_stmt = HirStmt(kind: HirStmtKind.Expr(for_expr), span: Span.empty())
+        expect(rsf_stmt_may_change_place_v1(loop_stmt, place, 41, captured, prints)).to_equal(false)
+
+    it "treats a loop body that changes the place as a change":
+        val place = rsf_spec_expr(HirExprKind.Var(SymbolId(id: 41)))
+        val other = rsf_spec_expr(HirExprKind.Var(SymbolId(id: 42)))
+        val write_body = rsf_spec_block([HirStmt(kind: HirStmtKind.Assign(place, None, rsf_spec_expr(HirExprKind.IntLit(1, None))), span: Span.empty())])
+        var captured: Dict<i64, bool> = {}
+        var prints: Dict<i64, bool> = {}
+        expect(rsf_expr_may_change_place_v1(rsf_spec_for(other, write_body), place, 41, captured, prints)).to_equal(true)
+        expect(rsf_expr_may_change_place_v1(rsf_spec_for(place, write_body), place, 41, captured, prints)).to_equal(true)
+        val loop_stmt = HirStmt(kind: HirStmtKind.Expr(rsf_spec_for(place, write_body)), span: Span.empty())
+        expect(rsf_stmt_may_change_place_v1(loop_stmt, place, 41, captured, prints)).to_equal(true)
+
+val FOR_LOOP_CASES = """
+fn for_iter_read() -> i64:
+    var r: [i64] = [1]
+    val v = r.push(2)
+    var t = 0
+    for x in r:
+        t = t + x
+    t * 10 + v.len()
+
+fn for_body_changes() -> i64:
+    var r: [i64] = [1]
+    val v = r.push(2)
+    for i in [3, 4]:
+        r.push(i)
+    r.len() * 10 + v.len()
+
+fn for_row_alias_changes() -> i64:
+    var m: [[i64]] = [[1]]
+    val v = m.push([9])
+    for row in m:
+        row.push(1)
+    m[0].len() * 10 + v.len()
+"""
+
+describe "bound push copy across a for loop":
+    it "skips the copy when the loop only iterates the pushed place, copies when the body pushes to it":
+        val m = compile_push_source(FOR_LOOP_CASES, true)
+        val rd = module_shape(m, "for_iter_read")
+        expect(rd.errors).to_equal(0)
+        expect(rd.copies).to_equal(0)
+        expect(rd.frees).to_equal(0)
+        val wr = module_shape(m, "for_body_changes")
+        expect(wr.errors).to_equal(0)
+        expect(wr.copies).to_equal(1)
+        expect(wr.frees).to_equal(1)
+
+    # The bound-push copy is SHALLOW (maybe_copy_array_value: rt_array_get + rt_array_push of each
+    # element word), so it never isolates nested rows: `row.push(1)` reaches the same inner array
+    # through m and through v whether or not v was copied. The loop variable cannot change m itself,
+    # so iterating m stays a read and no copy is made.
+    it "does not copy when the body only mutates a nested row through the loop variable":
+        val m = compile_push_source(FOR_LOOP_CASES, true)
+        val al = module_shape(m, "for_row_alias_changes")
+        expect(al.errors).to_equal(0)
+        expect(al.copies).to_equal(0)
+        expect(al.frees).to_equal(0)
