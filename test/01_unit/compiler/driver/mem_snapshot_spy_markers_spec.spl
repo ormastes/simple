@@ -1,0 +1,39 @@
+# @cover src/compiler/80.driver/driver_mem_snapshot.spl
+# @cover src/app/spy/mem_view.spl
+"""
+# driver_mem_snapshot: Spy phase markers joined by `simple spy profile --mem`
+
+The producer appends mem_snapshot_spy_markers_v1(event, seq) to its Spy trace
+for every snapshot sample when SIMPLE_MEM_SNAPSHOT_FILE and SIMPLE_SPY_TRACE_FILE
+are both set. Feeding those exact bytes plus snapshot lines in the producer
+schema to mem_view must give a definitive retained delta per phase span.
+(The file sink itself is not opened here: the seed interpreter returns -1 from
+rt_mem_snapshot_open on non-unix hosts.)
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.driver.driver_mem_snapshot.{mem_snapshot_spy_markers_v1}
+use app.spy.mem_view.{spy_mem_parse_snapshot_v1, spy_mem_spans_v1, spy_mem_lines_v1}
+use std.common.perf.execution_metrics.{ResourcePresence}
+
+fn snap_line(seq: i64, event: text, phase: text, live: i64, peak: i64) -> text:
+    "schema=simple.compiler.mem_snapshot.v1 run_id=r1 seq={seq} pid=10 monotonic_ms=1 event={event} phase={phase} source_index=-1 source_path_kind=none source_path=- heap_live_bytes={live} heap_peak_bytes={peak} rss_kib=1 hwm_kib=1 group_charge_metric=unavailable group_charge_current_bytes=-1 group_charge_peak_bytes=-1\n"
+
+describe "driver_mem_snapshot Spy phase markers":
+    it "emits Exit then Entry per sample and no Entry for the terminal sample":
+        expect(mem_snapshot_spy_markers_v1("open", 0).len()).to_equal(96)
+        expect(mem_snapshot_spy_markers_v1("snapshot", 1).len()).to_equal(192)
+        expect(mem_snapshot_spy_markers_v1("terminal", 3).len()).to_equal(96)
+
+    it "joins producer markers and snapshot samples to definitive deltas":
+        val snapshot = snap_line(0, "open", "hir", 100, 100) + snap_line(1, "snapshot", "lower", 150, 400) +
+            snap_line(2, "snapshot", "mir", 180, 450) + snap_line(3, "terminal", "hir-complete", 120, 450)
+        val trace = mem_snapshot_spy_markers_v1("open", 0) + mem_snapshot_spy_markers_v1("snapshot", 1) +
+            mem_snapshot_spy_markers_v1("snapshot", 2) + mem_snapshot_spy_markers_v1("terminal", 3)
+        val spans = spy_mem_spans_v1(trace, spy_mem_parse_snapshot_v1(snapshot, ResourcePresence.Present), "")
+        expect(spans.len()).to_equal(3)
+        val lines = spy_mem_lines_v1(spans)
+        expect(lines[2]).to_equal("1  0  100  400  150  50  hir  complete")
+        expect(lines[3]).to_equal("1  1  150  450  180  30  lower  complete")
+        expect(lines[4]).to_equal("1  2  180  450  120  -60  mir  complete")
+        expect(lines[lines.len() - 1]).to_equal("mem status: complete")

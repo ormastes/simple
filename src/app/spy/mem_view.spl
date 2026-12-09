@@ -20,6 +20,8 @@ use std.common.trace.observer_contract_v1.{TraceEventV1, TraceEventKindV1, TRACE
 use std.common.trace.observer_event_codec_v1.{trace_event_decode_v1}
 use std.nogc_sync_mut.io_runtime.{file_exists, file_read}
 use app.mem.mem_parse.{mem_parse_dec}
+use std.common.perf.execution_metrics.{ResourcePresence}
+use std.common.traceability.case_events.{TraceCaptureCompletenessV1}
 
 # reason: byte counts and producer sequence numbers share the snapshot i64 representation
 @allow(primitive_api)
@@ -53,10 +55,10 @@ pub struct SpyMemSpanV1:
     owner: text
     reasons: [text]
 
-# reason: completeness is a boolean verdict at the report boundary
-@allow(primitive_api)
-pub fn spy_mem_span_complete_v1(span: SpyMemSpanV1) -> bool:
-    span.reasons.len() == 0
+pub fn spy_mem_span_completeness_v1(span: SpyMemSpanV1) -> TraceCaptureCompletenessV1:
+    if span.reasons.len() == 0:
+        return TraceCaptureCompletenessV1.Complete
+    TraceCaptureCompletenessV1.Partial
 
 fn _spy_mem_field(parts: [text], key: text) -> text:
     val prefix = "{key}="
@@ -66,9 +68,11 @@ fn _spy_mem_field(parts: [text], key: text) -> text:
     ""
 
 # Parse snapshot content. `present` is false when the producer file was absent.
-# reason: present flags whether the producer file existed
-@allow(primitive_api)
-pub fn spy_mem_parse_snapshot_v1(content: text, present: bool) -> SpyMemSnapshotV1:
+pub fn spy_mem_parse_snapshot_v1(content: text, presence: ResourcePresence) -> SpyMemSnapshotV1:
+    var present = true
+    match presence:
+        case ResourcePresence.Present: present = true
+        case ResourcePresence.Absent: present = false
     var snap = SpyMemSnapshotV1(present: present, samples: [], truncated_lines: 0, terminal_outcome: "")
     for line in content.split("\n"):
         if not line.starts_with("schema=simple.compiler.mem_snapshot.v1"):
@@ -93,8 +97,8 @@ pub fn spy_mem_parse_snapshot_v1(content: text, present: bool) -> SpyMemSnapshot
 
 pub fn spy_mem_read_snapshot_v1(path: text) -> SpyMemSnapshotV1:
     if not file_exists(path):
-        return spy_mem_parse_snapshot_v1("", false)
-    spy_mem_parse_snapshot_v1(file_read(path), true)
+        return spy_mem_parse_snapshot_v1("", ResourcePresence.Absent)
+    spy_mem_parse_snapshot_v1(file_read(path), ResourcePresence.Present)
 
 struct _SpyOpenEdge:
     module: u64
@@ -234,7 +238,7 @@ pub fn spy_mem_lines_v1(spans: [SpyMemSpanV1]) -> [text]:
     lines.push("module  function  baseline  peak  end  retained_delta  owner  status")
     var all_complete = true
     for span in spans:
-        val complete = spy_mem_span_complete_v1(span)
+        val complete = spy_mem_span_completeness_v1(span) == TraceCaptureCompletenessV1.Complete
         var delta = "n/a"
         var status = "incomplete: " + span.reasons.join("; ")
         if complete:
