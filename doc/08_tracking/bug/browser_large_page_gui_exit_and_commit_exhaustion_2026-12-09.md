@@ -91,3 +91,22 @@ inferred, not measured.
   control-label path is not established.
 
 Next step: a native stack of the growing process (debugger attach or minidump at the cap).
+
+### Direct-entry probes do not reproduce (same day)
+
+Called from a small `.spl` probe under a 12 GB watchdog, with the Arabic `<button>` document
+(bare, and the exact reproducing text with doctype and `<meta charset>`):
+
+| entry | viewport | result |
+|---|---|---|
+| `simple_web_layout_render_html_pixels(html, w, h, "cpu")` | 300x100 | ok, 4.2 GB peak |
+| `browser_render_html_frame_at_scroll(html, w, h, 0)` (`app.browser.render_lane`) | 300x100, 1024x768 | ok, 6-6.5 GB peak, backend=software |
+
+So the renderer alone handles the page; the runaway needs the browser app's document path
+(`browser_engine_frame_at(url, ...)` -> `browser_page_document_html(url)`), which renders a
+different document from the raw page. That document was not captured: calling
+`browser_page_document_html("http://localhost:<port>/c2.html")` from a probe ends with
+`panic: invalid pattern: match expression exhausted without matching any pattern (no arm matched); match at line 17`
+(no file named). Whether that panic is related or only missing probe setup is not established.
+
+A native stack was not taken: `cdb` is installed, but the bootstrap-profile seed has no PDB.
