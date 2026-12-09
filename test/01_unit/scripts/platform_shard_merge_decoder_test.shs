@@ -4,11 +4,20 @@ ROOT=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
 fail() { echo "platform_shard_merge_decoder_test: $*" >&2; exit 1; }
 . "$ROOT/scripts/release/platform-tool-shards.shs"
 
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 matrix=$(tool_shards_json caret,cs,devhub 2)
-expected=$(printf '1 caret,cs\n2 devhub')
-[ "$(printf '%s' "$matrix" | platform_shard_rows)" = "$expected" ] || fail 'planner/decoder roundtrip'
-[ "$(printf ' [ { "tools": "caret,cs",\n"id": "1" } ] ' | platform_shard_rows)" = '1 caret,cs' ] || fail 'JSON whitespace/key order'
-[ -z "$(printf '%s' '[]' | platform_shard_rows)" ] || fail 'empty array'
+printf '1 caret,cs\n2 devhub\n' > "$tmp/expected.rows"
+printf '%s' "$matrix" | platform_shard_rows > "$tmp/actual.rows" || fail 'planner/decoder exit'
+cmp "$tmp/expected.rows" "$tmp/actual.rows" || fail 'planner/decoder roundtrip'
+printf '1 caret,cs\n' > "$tmp/expected.rows"
+printf ' [ { "tools": "caret,cs",\n"id": "1" } ] ' | platform_shard_rows > "$tmp/actual.rows" || fail 'JSON whitespace/key order exit'
+cmp "$tmp/expected.rows" "$tmp/actual.rows" || fail 'JSON whitespace/key order bytes'
+rc=0
+printf '%s' '[]' | platform_shard_rows > "$tmp/empty.rows" 2>/dev/null || rc=$?
+[ "$rc" -eq 0 ] || fail "empty array exit $rc"
+[ -f "$tmp/empty.rows" ] || fail 'empty array output file missing'
+[ ! -s "$tmp/empty.rows" ] || fail 'empty array emitted bytes'
 for invalid in \
     '' '[{"id":"1","tools":"caret"},]' \
     '[{"id":"1","tools":"caret"},{"id":"1","tools":"cs"}]' \
@@ -22,15 +31,14 @@ for invalid in \
     '[{"id":"1","tools":"caret","extra":"x"}]' \
     '[{"id":"\u0031","tools":"caret"}]' '[] []'; do
     rc=0
-    result=$(printf '%s' "$invalid" | platform_shard_rows 2>/dev/null) || rc=$?
+    printf '%s' "$invalid" | platform_shard_rows > "$tmp/invalid.rows" 2>/dev/null || rc=$?
     [ "$rc" -eq 1 ] || fail "invalid matrix exit $rc"
-    [ -z "$result" ] || fail 'invalid matrix emitted partial rows'
+    [ -f "$tmp/invalid.rows" ] || fail 'invalid matrix output file missing'
+    [ ! -s "$tmp/invalid.rows" ] || fail 'invalid matrix emitted bytes'
 done
 
 # Simulate separate workflow-owner and historical target checkouts in an
 # isolated tiny Git repo; execute the actual workflow merge run block.
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 git init -q "$tmp/repo"
 cd "$tmp/repo"
 git config user.name fixture
