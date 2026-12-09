@@ -186,3 +186,5 @@ two principals, multiple roles, all operations, mismatched scopes and
 sessions, stale policy, near-limit clock arithmetic and revocation.
 The fixture supplies local authority records directly. Hosted authentication
 and remote transport are separate integration boundaries.
+
+The permit fixture exercises independently constructed, read-only session presentations. The native producer showed that a mutation through a reassigned returned record can reach the value observed by the verifier. In-process isolation of mutable session records remains open with the authority owner. [Native session reassignment evidence](../../../08_tracking/bug/native_session_reassignment_alias_2026_12_09.md)
