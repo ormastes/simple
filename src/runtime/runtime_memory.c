@@ -644,9 +644,13 @@ int32_t spl_persistent_raw_stored_v1(uintptr_t ptr, uint64_t* stored_out) {
 }
 
 /* Drops a raw block from the persistent registry (rc release claims it under
- * the heap lifecycle lock, before the block is rt_free'd outside it). */
-void spl_persistent_raw_unregister_v1(uintptr_t ptr) {
+ * the heap lifecycle lock, before the block is rt_free'd outside it).
+ * 0 = this thread may not free owner blocks (rt_free would no-op): the block
+ * stays registered and the caller must not free it. */
+int32_t spl_persistent_raw_unregister_v1(uintptr_t ptr) {
+    if (!rt_transient_raw_owner_thread_allows()) return 0;
     rt_persistent_raw_unregister((void*)ptr);
+    return 1;
 }
 
 uint8_t* rt_struct_alloc(int64_t size) {

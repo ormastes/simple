@@ -446,3 +446,27 @@ the OWNER lane (llvm-mingw clang 23, Windows), also under
 Verification step still open: rebuild the runtime archive and re-run the
 test_runner_new 260-module lane with both knobs; compare growth to the
 167/165 MiB row above and byte-compare objects.
+
+### Known limits of the raw walk (review of #15882)
+
+These are why `SIMPLE_RC_RAW_GRAPH` stays opt-in:
+
+- **(a) An integer can look like a pointer.** A word with tag 0 or 1 that
+  equals a registered persistent-raw address is treated as an edge. Tag 0 is
+  also the integer tag, so an `i64` field whose value happens to equal such an
+  address is followed, and that block is **freed**. The promote walk only
+  promotes such a block, so it was never exposed this way. Blocks allocated
+  with `rt_alloc_ptrmap` mark their scalar words and are safe;
+  `RT_PTRMAP_ALL` blocks are not. Restricting the walk to declared pointer
+  fields needs pointer maps on every MIR struct allocation. Not done here.
+- **(b) Raw blocks have no refcount.** A raw block reachable from two rc
+  roots is freed by the first release. The second release is saved only
+  because the registry lookup misses. If the address is reused in between,
+  the second release frees a live block. Validating against this needs the
+  zero-cross-module-alias Stage-3 run already required by
+  `batch_memory_reclaim_v1.spl`.
+- **(c) A foreign thread cannot free owner blocks.** On the OWNER lane,
+  `rt_free` does nothing when `rt_transient_raw_owner_thread_allows()` fails.
+  Release now checks this before unregistering: such a block stays registered
+  and live, is not freed, and is counted in `core_rc_raw_release_skipped`.
+  It is not leaked silently.

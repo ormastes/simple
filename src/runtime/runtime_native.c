@@ -1765,7 +1765,7 @@ extern int64_t spl_transient_raw_words_ptrmap_v1(
     uint64_t* ptrmap);
 extern int32_t rt_transient_raw_promote(uintptr_t ptr);
 extern int32_t spl_persistent_raw_stored_v1(uintptr_t ptr, uint64_t* stored_out);
-extern void spl_persistent_raw_unregister_v1(uintptr_t ptr);
+extern int32_t spl_persistent_raw_unregister_v1(uintptr_t ptr);
 extern int32_t rt_transient_raw_scope_end(void);
 extern void spl_free_batch_v1(uint8_t** ptrs, size_t count);
 #endif
@@ -12032,8 +12032,23 @@ typedef struct RtCoreRcNode {
  * an rc root.  Walked only with SIMPLE_RC_RAW_GRAPH=1: without it the walk
  * stops at raw structs and every container behind one (a MirModule's
  * function bodies) leaks on release.
+ * Known limits (why it is opt-in; see the bug doc, Follow-up 3):
+ *  (a) a raw word is an edge when its tag is 0 or 1 and it equals a
+ *      registered persistent-raw address.  Tag 0 is also RT_VALUE_TAG_INT, so
+ *      an i64 field whose value equals such an address is followed and that
+ *      block is FREED (the promote walk only promotes).  A block allocated
+ *      with rt_alloc_ptrmap marks scalar words and is safe; RT_PTRMAP_ALL
+ *      blocks are not.
+ *  (b) raw blocks carry no refcount.  A block reachable from two rc roots is
+ *      freed by the first release; the second is saved only by the registry
+ *      miss, and if the address is reused in between it frees a live block.
+ *  (c) OWNER lane: a release on a thread that may not free owner blocks keeps
+ *      them registered and live; counted in core_rc_raw_release_skipped.
  * See doc/08_tracking/bug/mir_shard_staged_batch_rss_growth_2026-12-07.md */
 #define RT_CORE_RC_RAW 0xFFFFu
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+static uint64_t core_rc_raw_release_skipped = 0; /* lifecycle lock held */
+#endif
 static int core_rc_raw_walk = 0; /* lifecycle lock held; set per rc API call */
 
 static void core_rc_raw_walk_load(void) {
@@ -12389,7 +12404,12 @@ int8_t rt_rc_release(int64_t value) {
     for (size_t i = 0; i < dead.len; i++) {
         if (dead.nodes[i].kind == RT_CORE_RC_RAW) {
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
-            spl_persistent_raw_unregister_v1((uintptr_t)dead.nodes[i].ptr);
+            /* A foreign thread may not free owner blocks (rt_free no-ops):
+             * keep the block registered and live, and count it. */
+            if (!spl_persistent_raw_unregister_v1((uintptr_t)dead.nodes[i].ptr)) {
+                core_rc_raw_release_skipped++;
+                continue;
+            }
 #else
             rt_persistent_raw_unregister(dead.nodes[i].ptr);
 #endif
