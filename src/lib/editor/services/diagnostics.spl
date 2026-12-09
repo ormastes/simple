@@ -3,6 +3,7 @@
 # Diagnostic collection and display for the problems panel.
 
 use std.editor.services.lsp_transport.*
+use std.nogc_sync_mut.test_runner.test_runner_files.{strip_ansi}
 
 struct EditorDiagnostic:
     path: text
@@ -46,6 +47,15 @@ impl DiagnosticStore:
         var new_list: [EditorDiagnostic] = []
         for d in me.diagnostics:
             if d.path != path:
+                new_list.push(d)
+        me.diagnostics = new_list
+
+    # Edit-time clear: drops the path's live (LSP/lint) diagnostics, which are
+    # republished after the change, but keeps build problems until the next build.
+    me clear_live_diagnostics(path: text):
+        var new_list: [EditorDiagnostic] = []
+        for d in me.diagnostics:
+            if d.path != path or d.source == "build":
                 new_list.push(d)
         me.diagnostics = new_list
 
@@ -420,3 +430,196 @@ fn _diag_extract_balanced(json: text, start: i64, open_ch: text) -> text:
                     return json.slice(start, i + 1)
         i = i + 1
     json.slice(start, json.byte_len())
+
+# ---------------------------------------------------------------------------
+# Build / test output -> Problems (WP-09)
+#
+# Formats the compiler really emits (measured 2026-12-09 on the Rust seed;
+# F1 is also src/compiler/35.semantics/error_formatter.spl `error_header`):
+#   F1  "<severity>[CODE]: <message>"  then  "  --> <path>:<line>:<col>"
+#   F2  "... <message> at <path>:<line>:<col>"     (seed `check` HIR errors)
+#   F3  "[<prefix>: ]<path>:<line>:<col>: <message>" (seed semantic errors)
+# Lines and columns are 1-based; columns count Unicode code points (measured:
+# an identifier after `"éé"` is reported at col 20; its byte column is 22).
+# Stored problems are 0-based line and code-point col, the EditorBuffer
+# cursor unit. A line with no location is not a jump target and is skipped.
+# Parsing splits on ":" / " at " / " " only, so no byte offset is mixed with
+# a code-point length. Known limit: an F3 path containing a space.
+# ---------------------------------------------------------------------------
+
+struct DiagBuildLocation:
+    found: bool
+    head: text
+    line: i64
+    col: i64
+    tail: text
+
+pub fn diagnostics_parse_compiler_output(output: text) -> [EditorDiagnostic]:
+    var result: [EditorDiagnostic] = []
+    var pending_sev = ""
+    var pending_msg = ""
+    for raw in output.split("\n"):
+        val line = strip_ansi(raw).replace("\r", "")
+        val loc = _diag_find_location(line)
+        if not loc.found:
+            val header = _diag_header_severity(line.trim())
+            if header != "":
+                pending_sev = header
+                pending_msg = _diag_after_first(line.trim(), ": ")
+            continue
+        val head = loc.head.trim()
+        if head.starts_with("--> "):
+            if pending_sev != "":
+                result.push(_diag_build(_diag_after_first(head, "--> "), loc, pending_sev, pending_msg))
+            pending_sev = ""
+            pending_msg = ""
+            continue
+        pending_sev = ""
+        pending_msg = ""
+        if loc.tail.trim() == "" and head.contains(" at "):
+            val path = _diag_after_last(head, " at ")
+            val before = _diag_before_last(head, " at ")
+            var msg = before
+            val marker = "error in " + path + ": "
+            if before.contains(marker):
+                msg = _diag_after_last(before, marker)
+            elif before.contains("error: "):
+                msg = _diag_after_last(before, "error: ")
+            var sev = "error"
+            if before.trim().starts_with("warning"):
+                sev = "warning"
+            result.push(_diag_build(path, loc, sev, msg.trim()))
+        elif loc.tail.starts_with(" "):
+            val path = _diag_after_last(head, " ")
+            val prefix = _diag_before_last(head, " ")
+            var msg = loc.tail.trim()
+            var sev = "error"
+            if prefix.contains("warning") or msg.starts_with("warning: "):
+                sev = "warning"
+            if msg.starts_with("error: ") or msg.starts_with("warning: "):
+                msg = _diag_after_first(msg, ": ")
+            result.push(_diag_build(path, loc, sev, msg))
+    result
+
+fn _diag_build(path: text, loc: DiagBuildLocation, severity: text, message: text) -> EditorDiagnostic:
+    EditorDiagnostic(path: path, line: loc.line - 1, col: loc.col - 1, end_line: loc.line - 1, end_col: loc.col - 1, severity: severity, message: message, source: "build")
+
+fn _diag_header_severity(trimmed: text) -> text:
+    for sev in ["error", "warning"]:
+        if trimmed.starts_with(sev + ": "):
+            return sev
+        if trimmed.starts_with(sev + "[") and trimmed.contains("]: "):
+            return sev
+    ""
+
+# First ":<n>:<n>" pair (all decimal) followed by end of line or ": ".
+fn _diag_find_location(line: text) -> DiagBuildLocation:
+    val parts = line.split(":")
+    var k = 1
+    while k + 1 < parts.len():
+        if _diag_all_decimal(parts[k]) and _diag_all_decimal(parts[k + 1]):
+            val is_end = k + 2 == parts.len()
+            if is_end or parts[k + 2].starts_with(" "):
+                return DiagBuildLocation(found: true, head: _diag_join(parts, 0, k, ":"), line: _diag_decimal_value(parts[k]), col: _diag_decimal_value(parts[k + 1]), tail: _diag_join(parts, k + 2, parts.len(), ":"))
+        k = k + 1
+    DiagBuildLocation(found: false, head: "", line: 0, col: 0, tail: "")
+
+fn _diag_all_decimal(s: text) -> bool:
+    if s == "":
+        return false
+    for ch in s.chars():
+        val v = ch.to_text()
+        if "0123456789".index_of(v) < 0:
+            return false
+    true
+
+fn _diag_decimal_value(s: text) -> i64:
+    var n = 0
+    for ch in s.chars():
+        n = n * 10 + "0123456789".index_of(ch.to_text())
+    n
+
+fn _diag_join(parts: [text], from: i64, to: i64, sep: text) -> text:
+    var out = ""
+    var i = from
+    while i < to:
+        if i > from:
+            out = out + sep
+        out = out + parts[i]
+        i = i + 1
+    out
+
+fn _diag_after_first(s: text, sep: text) -> text:
+    val parts = s.split(sep)
+    if parts.len() < 2:
+        return s
+    _diag_join(parts, 1, parts.len(), sep)
+
+fn _diag_after_last(s: text, sep: text) -> text:
+    val parts = s.split(sep)
+    parts[parts.len() - 1]
+
+fn _diag_before_last(s: text, sep: text) -> text:
+    val parts = s.split(sep)
+    _diag_join(parts, 0, parts.len() - 1, sep)
+
+# Problem index "next problem" visits from (path, line, col): problems are
+# ordered by file first-appearance, then line, then col; the first one strictly
+# after the cursor wins, else it wraps to the first. -1 when there are none.
+pub fn diagnostics_next_index(diags: [EditorDiagnostic], path: text, line: i64, col: i64) -> i64:
+    if diags.len() == 0:
+        return -1
+    val files = _diag_file_order(diags)
+    val cur_rank = _diag_rank_of(files, path)
+    var best = -1
+    var first = -1
+    var i = 0
+    while i < diags.len():
+        val d = diags[i]
+        val r = _diag_rank_of(files, d.path)
+        if first < 0 or _diag_before(r, d.line, d.col, _diag_rank_of(files, diags[first].path), diags[first].line, diags[first].col):
+            first = i
+        if _diag_before(cur_rank, line, col, r, d.line, d.col):
+            if best < 0 or _diag_before(r, d.line, d.col, _diag_rank_of(files, diags[best].path), diags[best].line, diags[best].col):
+                best = i
+        i = i + 1
+    if best < 0:
+        return first
+    best
+
+# 1-based position of index `idx` in the visiting order (for "k/n" status).
+pub fn diagnostics_order_position(diags: [EditorDiagnostic], idx: i64) -> i64:
+    val files = _diag_file_order(diags)
+    val t = diags[idx]
+    val tr = _diag_rank_of(files, t.path)
+    var pos = 1
+    for d in diags:
+        if _diag_before(_diag_rank_of(files, d.path), d.line, d.col, tr, t.line, t.col):
+            pos = pos + 1
+    pos
+
+fn _diag_file_order(diags: [EditorDiagnostic]) -> [text]:
+    var files: [text] = []
+    for d in diags:
+        var seen = false
+        for f in files:
+            if f == d.path:
+                seen = true
+        if not seen:
+            files.push(d.path)
+    files
+
+fn _diag_rank_of(files: [text], path: text) -> i64:
+    var i = 0
+    while i < files.len():
+        if files[i] == path:
+            return i
+        i = i + 1
+    -1
+
+fn _diag_before(r1: i64, l1: i64, c1: i64, r2: i64, l2: i64, c2: i64) -> bool:
+    if r1 != r2:
+        return r1 < r2
+    if l1 != l2:
+        return l1 < l2
+    c1 < c2

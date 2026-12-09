@@ -168,6 +168,48 @@ fn ctrl_dispatch_diagnostics_panel_key(ctrl: mut EditorController, key: text) ->
         return ctrl_diagnostics_jump_selected(ctrl)
     EditorAction(redraw: false, quit: false, status_msg: ctrl.status_msg)
 
+# Replace the build-sourced problems with those parsed from build/test command
+# output (LSP-published problems are kept). Problems carry the line/col of the
+# build; they do not shift with later edits (see ctrl_next_problem).
+pub fn ctrl_load_build_output(ctrl: mut EditorController, output: text) -> EditorAction:
+    val parsed = diagnostics_parse_compiler_output(output)
+    var kept: [EditorDiagnostic] = []
+    for d in ctrl.diagnostic_store.diagnostics:
+        if d.source != "build":
+            kept.push(d)
+    for d in parsed:
+        kept.push(d)
+    var store = ctrl.diagnostic_store
+    store.diagnostics = kept
+    ctrl.diagnostic_store = store
+    ctrl.status_msg = "build problems: " + parsed.len().to_text()
+    EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
+
+# Move the cursor to the next problem after the cursor (across files, wrapping).
+# A target buffer edited since the build is reported as stale: its markers
+# still hold the build's line/col.
+pub fn ctrl_next_problem(ctrl: mut EditorController) -> EditorAction:
+    val diags = ctrl.diagnostic_store.diagnostics
+    val cur: EditorBuffer = ctrl.session.active_buffer()
+    val idx = diagnostics_next_index(diags, cur.path, cur.cursor_row, cur.cursor_col)
+    if idx < 0:
+        ctrl.status_msg = "no problems"
+        return EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
+    val target = diags[idx]
+    var session = ctrl.session
+    session.open_file(target.path)
+    ctrl.session = session
+    ctrl_focus_lsp_target_path(ctrl, target.path)
+    var buffer: EditorBuffer = ctrl.session.active_buffer()
+    buffer.move_cursor(target.line, target.col)
+    ctrl.session.update_active_buffer(buffer)
+    val pos = diagnostics_order_position(diags, idx)
+    var msg = "problem " + pos.to_text() + "/" + diags.len().to_text() + ": " + target.path + ":" + (target.line + 1).to_text() + ":" + (target.col + 1).to_text() + " " + target.severity + ": " + target.message
+    if buffer.dirty:
+        msg = msg + " (stale: buffer edited since build)"
+    ctrl.status_msg = msg
+    EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
+
 fn ctrl_diagnostics_jump_selected(ctrl: mut EditorController) -> EditorAction:
     val path = diagnostics_panel_target_path(ctrl.diagnostics_panel)
     if path == "":
