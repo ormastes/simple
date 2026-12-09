@@ -104,16 +104,17 @@ SDN escaping of track names, and the spec passes unchanged.
 ### Review fixes (PR #15792)
 
 - `_check` now also refuses non-finite gains, clips whose
-  `start_tick + length_ticks` overflows i64, and a tick-0 tempo (the last
-  change at tick 0) that disagrees with `bpm` (`num * bpm == 60e6 * den`). A
-  mapping with no `format` key is `UnknownFormat`. The spec gained cases for
-  these and for non-canonical text, and it deletes its `/tmp` files.
+  `start_tick + length_ticks` overflows i64. A mapping with no `format` key
+  is `UnknownFormat`. The spec gained cases for these and for non-canonical
+  text, and it deletes its `/tmp` files.
+- r2: an interim bpm/tick-0 agreement check was removed again because it made
+  valid sessions unsaveable. Contract: a non-empty `tempo_changes` is
+  authoritative and `bpm` is only nominal; `bpm` is the constant tempo only
+  when `tempo_changes` is empty. 128.5 BPM at tick 0 and SMF uspq 491803 at
+  tick 0 round-trip (spec scenario REQ-WP23-018).
 - Probe: emoji, Hangul and accented names containing `"`, `,`, `]`, `{}` and
   newlines round-trip byte-exact through encode/decode (the `_sdn_split_top_commas`
   byte/char concern does not reproduce).
-- Known limitation: `bpm` is an integer, so a session whose starting tempo
-  is fractional (for example 128.5 BPM at tick 0) is refused on save.
-  Unblock: store the starting tempo as a ratio (format version 2).
 - Open, not fixed here: `file_atomic_write`'s in-place fallback
   (`src/lib/nogc_sync_mut/io/file_ops.spl`, `_atomic_in_place_allowed`; taken
   on EPERM/EACCES/EROFS at temp-open or EBUSY/EXDEV at rename) rewrites the

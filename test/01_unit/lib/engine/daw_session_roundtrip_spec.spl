@@ -148,10 +148,6 @@ describe "music session round-trip":
         val bad_tempo = _path("badtempo")
         file_atomic_write(bad_tempo, r"{bpm: 120, format: simple.daw_session, ppq: 480, sample_rate: 48000, tempo: [[5, 500000, 1]], tracks: [], version: 1}" + "\n")
         expect(_load_kind(bad_tempo)).to_equal("corrupt")
-        step("A tick-0 tempo that disagrees with bpm")
-        val disagree = _path("disagree")
-        file_atomic_write(disagree, r"{bpm: 120, format: simple.daw_session, ppq: 480, sample_rate: 48000, tempo: [[0, 600000, 1]], tracks: [], version: 1}" + "\n")
-        expect(_load_kind(disagree)).to_equal("corrupt")
         step("A missing file")
         expect(_kind(daw_session_load(_path("missing")))).to_equal("io")
 
@@ -164,7 +160,7 @@ describe "music session round-trip":
         expect(daw_session_save(path, session).is_err()).to_equal(true)
         step("No file was written")
         expect(_load_kind(path)).to_equal("io")
-        step("Refuse infinite gains, bad clips, unsorted or disagreeing tempo")
+        step("Refuse infinite gains, bad clips and an unsorted tempo map")
         val inf_gain = 1.0 / 0.0
         expect(_save_kind(DawSession(bpm: 120, ppq: 480, sample_rate: 48000, tracks: [DawTrack(name: "X", volume_db: inf_gain, muted: false, soloed: false)]))).to_equal("corrupt")
         expect(_save_kind(DawSession(bpm: 120, ppq: 480, sample_rate: 48000, tracks: [DawTrack(name: "X", volume_db: 0.0, muted: false, soloed: false, clips: [DawClip(name: "c", start_tick: -1, length_ticks: 5)])]))).to_equal("corrupt")
@@ -172,6 +168,29 @@ describe "music session round-trip":
         expect(_save_kind(DawSession(bpm: 120, ppq: 480, sample_rate: 48000, tracks: [DawTrack(name: "X", volume_db: 0.0, muted: false, soloed: false, clips: [DawClip(name: "c", start_tick: 9223372036854775800, length_ticks: 8)])]))).to_equal("corrupt")
         expect(_save_kind(DawSession(bpm: 120, ppq: 480, sample_rate: 48000, tracks: [DawTrack(name: "X", volume_db: 0.0, muted: false, soloed: false, clips: [DawClip(name: "c", start_tick: 9223372036854775800, length_ticks: 7)])]))).to_equal("ok")
         expect(_save_kind(DawSession(bpm: 120, ppq: 480, sample_rate: 48000, tracks: [], tempo_changes: [tempo_change_bpm(0, 120), tempo_change_bpm(960, 100), tempo_change_bpm(480, 90)]))).to_equal("corrupt")
-        expect(_save_kind(DawSession(bpm: 120, ppq: 480, sample_rate: 48000, tracks: [], tempo_changes: [tempo_change_bpm(0, 100)]))).to_equal("corrupt")
-        # oracle: 120 BPM = 500000 us per quarter; the last tick-0 change is the effective one
         expect(_save_kind(DawSession(bpm: 120, ppq: 480, sample_rate: 48000, tracks: [], tempo_changes: [tempo_change_uspq(0, 600000), tempo_change_uspq(0, 500000)]))).to_equal("ok")
+
+    it "round-trips a tempo map that starts at a fractional or SMF tempo":
+        # @req REQ-WP23-018
+        step("Save a session starting at 128.5 BPM (nominal bpm 128)")
+        val frac_path = _path("frac")
+        val frac = DawSession(bpm: 128, ppq: 480, sample_rate: 48000, tracks: [], tempo_changes: [tempo_change_bpm_ratio(0, 257, 2)])
+        expect(daw_session_save(frac_path, frac).is_ok()).to_equal(true)
+        val frac_back = daw_session_load(frac_path).unwrap()
+        remove_file_if_exists(frac_path)
+        expect(frac_back.bpm).to_equal(128)
+        expect(frac_back.tempo_changes[0].uspq_num).to_equal(120000000)  # oracle: 60e6 / (257/2) = 120000000/257 us
+        expect(frac_back.tempo_changes[0].uspq_den).to_equal(257)
+        # oracle: 480 ticks at 128.5 BPM = floor(48000*60/128.5) = 22412
+        expect(tempo_tick_to_sample(frac_back.tempo_changes, 480, 48000, 480).unwrap()).to_equal(22412)
+        step("Save a session imported from SMF at 491803 us per quarter (nominal bpm 122)")
+        val smf_path = _path("smf")
+        val smf = DawSession(bpm: 122, ppq: 480, sample_rate: 48000, tracks: [], tempo_changes: [tempo_change_uspq(0, 491803)])
+        expect(daw_session_save(smf_path, smf).is_ok()).to_equal(true)
+        val smf_back = daw_session_load(smf_path).unwrap()
+        remove_file_if_exists(smf_path)
+        expect(smf_back.bpm).to_equal(122)
+        expect(smf_back.tempo_changes[0].uspq_num).to_equal(491803)
+        expect(smf_back.tempo_changes[0].uspq_den).to_equal(1)
+        # oracle: 480 ticks = 491803 us -> floor(491803 * 48000 / 1e6) = 23606
+        expect(tempo_tick_to_sample(smf_back.tempo_changes, 480, 48000, 480).unwrap()).to_equal(23606)
