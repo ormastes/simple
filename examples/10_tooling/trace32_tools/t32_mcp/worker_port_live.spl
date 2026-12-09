@@ -6,18 +6,26 @@ use app.mcp_t32.session_state.{McpT32Session, MCP_T32_SESSIONS, t32_session_id_n
 use app.mcp_t32.session_tools.{t32_run_remote, t32_find_backend}
 use app.mcp_t32.worker_backend.{T32WorkerPort, T32WorkerBackend, t32_worker_backend_new}
 
+# The probe session is built disconnected: it only becomes connected once the PING answers.
+pub fn t32_live_probe_session(id: text, host: text, port: i64, name: text, arch: text) -> McpT32Session:
+    val h = if host == "": "localhost" else: host
+    val p = if port == 0: 20000 else: port
+    McpT32Session(id: id, host: h, port: p, intercom_name: if name == "": id else: name,
+        architecture: if arch == "": "unknown" else: arch, connected: false, cores: [])
+
+pub fn t32_live_connected_session(s: McpT32Session) -> McpT32Session:
+    McpT32Session(id: s.id, host: s.host, port: s.port, intercom_name: s.intercom_name,
+        architecture: s.architecture, connected: true, cores: s.cores)
+
 fn live_open(host: text, port: i64, name: text, arch: text) -> Result<text, text>:
     if t32_find_backend() == "":
         return Err("No TRACE32 backend found (t32rem / python-rcl / ctypes). Install TRACE32 or set T32REM env var.")
-    val h = if host == "": "localhost" else: host
-    val p = if port == 0: 20000 else: port
     val id = t32_session_id_next()
-    val s = McpT32Session(id: id, host: h, port: p, intercom_name: if name == "": id else: name,
-        architecture: if arch == "": "unknown" else: arch, connected: true, cores: [])
-    val ping = t32_run_remote(s, "PING")
+    val probe = t32_live_probe_session(id, host, port, name, arch)
+    val ping = t32_run_remote(probe, "PING")
     if ping.1 != 0:
-        return Err("Connection failed to {h}:{p} — {ping.0.trim()}")
-    MCP_T32_SESSIONS = MCP_T32_SESSIONS + [s]
+        return Err("Connection failed to {probe.host}:{probe.port} — {ping.0.trim()}")
+    MCP_T32_SESSIONS = MCP_T32_SESSIONS + [t32_live_connected_session(probe)]
     Ok(id)
 
 fn live_exec(local: text, cmd: text) -> (text, i64):
@@ -44,4 +52,4 @@ pub fn t32_worker_port_live() -> T32WorkerPort:
 pub fn t32_worker_backend_live() -> T32WorkerBackend:
     t32_worker_backend_new(t32_worker_port_live(), t32_session_owner_incarnation())
 
-export t32_worker_port_live, t32_worker_backend_live
+export t32_worker_port_live, t32_worker_backend_live, t32_live_probe_session, t32_live_connected_session

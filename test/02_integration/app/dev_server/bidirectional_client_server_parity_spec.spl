@@ -1,0 +1,177 @@
+"""
+## Purpose and audience
+Integration specification and operator manual covering the bidirectional DevHub remote client (`DevHubSimpleServerClientV1`), Plan section 5 / SDS-C5 `OperationCatalogV1` capability resolution with `CAPABILITY_UNSUPPORTED` alternatives, HTTP/1.1 wire request formatting and fail-closed response parsing (`200`, `403`, `409`, `413`), and closed-port/unsafe-path client safety.
+Audience: DevHub, CLI, Web Host, and Developer Server maintainers.
+Requirements covered: REQ-SDS-006, REQ-SDS-014.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/02_integration/app/dev_server/bidirectional_client_server_parity_spec.spl --mode=interpreter` and score via `sh scripts/check/sspec-score-seed-lane.shs test/02_integration/app/dev_server/bidirectional_client_server_parity_spec.spl`.
+
+## Compatibility and limitations
+Exercises HTTP wire framing, `OperationCatalogV1` parity, path-segment admission, and closed-loopback (`127.0.0.1:1`) error handling without launching a background server daemon.
+
+## Verification guidance and troubleshooting
+Inspect `src/app/dev_server/devhub_client_v1.spl`, `src/app/dev_server/identity_and_devhub_v1.spl`, and `src/app/dev_server/main.spl` for HTTP header names, status codes, and catalog bindings.
+"""
+# Lifecycle: doc/01_research/local/simple_developer_server.md ; doc/03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md ; doc/04_architecture/simple_developer_server_carbon_v1.md ; doc/05_design/simple_developer_server_carbon_design_2026-12-09.md
+# @manual_section: bidirectional-devhub-client-server-parity
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use app.dev_server.identity_and_devhub_v1.{canonical_operation_catalog_v1}
+use app.dev_server.devhub_client_v1.{
+    DevHubClientConfigV1, DevHubHttpExchangeV1, DevHubSimpleServerClientV1
+}
+
+fn make_loopback_devhub_client(addr: text) -> DevHubSimpleServerClientV1:
+    DevHubSimpleServerClientV1.new(DevHubClientConfigV1(
+        host_addr: addr,
+        caller_principal: "alice",
+        session_id: "sess-1",
+        csrf_token: "tok-1",
+        timeout_ms: 500
+    ))
+
+# @step: Resolve all 9 OperationCatalogV1 operations and reject unsupported operations with explicit alternatives
+fn evaluate_operation_catalog_resolution() -> text:
+    val client = make_loopback_devhub_client("127.0.0.1:8780")
+    val catalog = canonical_operation_catalog_v1()
+    var resolved: [text] = []
+    for entry in catalog:
+        match client.resolve_operation_or_error(entry.operation_id):
+            case Ok(spec):
+                resolved.push("{spec.operation_id}={spec.http_method}:{spec.http_path}")
+            case Err(e):
+                resolved.push("ERR:{entry.operation_id}:{e}")
+    val unsup_err = match client.resolve_operation_or_error("wiki.force_push"):
+        case Ok(_): "OK"
+        case Err(e): e
+    "count={resolved.len()}|" + resolved.join(";") + "|unsup=" + unsup_err
+
+# @step: Format HTTP/1.1 request headers/body and parse 200/403/409/413 and malformed HTTP responses
+fn evaluate_http_framing_and_parsing() -> text:
+    val client = make_loopback_devhub_client("127.0.0.1:8780")
+    val req = client.format_http_request("PUT", "/v1/projects/simple/wiki/Guides/Build", 7, "# Updated\n")
+
+    val r200 = client.parse_http_response("HTTP/1.1 200 OK\r\nContent-Type: application/sdn; charset=utf-8\r\nContent-Length: 11\r\nConnection: close\r\n\r\nready: true").unwrap()
+    val r403 = client.parse_http_response("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 18\r\nConnection: close\r\n\r\nCSRF_TOKEN_INVALID").unwrap()
+    val r409 = client.parse_http_response("HTTP/1.1 409 Conflict\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 28\r\nConnection: close\r\n\r\nREVISION_CONFLICT:expected=7").unwrap()
+    val r413 = client.parse_http_response("HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 19\r\nConnection: close\r\n\r\nBODY_LIMIT_EXCEEDED").unwrap()
+
+    val bad_empty = match client.parse_http_response(""):
+        case Ok(_): "OK"
+        case Err(e): e
+    val bad_term = match client.parse_http_response("HTTP/1.1 200 OK\r\nContent-Length: 0"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val bad_status = match client.parse_http_response("HTTP/1.1 xyz OK\r\nContent-Length: 0\r\n\r\n"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val bad_hdr = match client.parse_http_response("HTTP/1.1 200 OK\r\nBrokenHeader\r\n\r\n"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val bad_clen = match client.parse_http_response("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhi"):
+        case Ok(_): "OK"
+        case Err(e): e
+
+    "req={req}|s200={r200.status}:{r200.content_type}:{r200.body}|s403={r403.status}:{r403.body}|s409={r409.status}:{r409.body}|s413={r413.status}:{r413.body}|empty={bad_empty}|term={bad_term}|stat={bad_status}|hdr={bad_hdr}|clen={bad_clen}"
+
+# @step: Exercise closed loopback connect failure and unsafe path rejection across typed client calls
+fn evaluate_closed_loopback_and_typed_guards() -> text:
+    val closed = make_loopback_devhub_client("127.0.0.1:1")
+    val raw_err = match closed.request_raw("GET", "/health", -1, ""):
+        case Ok(_): "OK"
+        case Err(e): e
+    val health_err = match closed.get_health():
+        case Ok(_): "OK"
+        case Err(e): e
+    val cap_err = match closed.get_capabilities():
+        case Ok(_): "OK"
+        case Err(e): e
+    val issue_c_err = match closed.create_issue("simple", "Fix bug"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val issue_g_err = match closed.get_issue("simple", "ISS-1"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val wiki_err = match closed.put_wiki("simple", "Guides/Build", 3, "# Doc"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val trace_err = match closed.get_trace("simple", "REQ-SDS-006"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val room_err = match closed.post_room_message("room-1", "hello"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val meet_err = match closed.join_meeting("meet-1"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val plan_err = match closed.post_plan("simple", "plan: v1"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val trav_err = match closed.put_wiki("simple", "../secret", 1, "x"):
+        case Ok(_): "OK"
+        case Err(e): e
+
+    "raw={raw_err}|health={health_err}|cap={cap_err}|ic={issue_c_err}|ig={issue_g_err}|wiki={wiki_err}|trace={trace_err}|room={room_err}|meet={meet_err}|plan={plan_err}|trav={trav_err}"
+
+describe "Bidirectional DevHub Remote Client & Server Parity":
+
+    it "resolves all nine canonical operations and rejects unsupported capabilities with alternatives":
+        # @req REQ-SDS-006
+        # @capture(exec): catalog resolution outputs and CAPABILITY_UNSUPPORTED alternatives
+        step("Resolve every canonical OperationCatalogV1 ID and query an unsupported operation")
+        val out = evaluate_operation_catalog_resolution()
+        expect(out).to_contain("count=9") # oracle: canonical catalog declares exactly 9 typed operations
+        expect(out).to_contain("issue.view=GET:/v1/projects/{{p}}/issues/{{id}}") # oracle: issue.view HTTP binding
+        expect(out).to_contain("issue.create=POST:/v1/projects/{{p}}/issues") # oracle: issue.create HTTP binding
+        expect(out).to_contain("wiki.edit=PUT:/v1/projects/{{p}}/wiki/{{page}}") # oracle: wiki.edit HTTP binding
+        expect(out).to_contain("trace.view=GET:/v1/projects/{{p}}/trace/{{req}}") # oracle: trace.view HTTP binding
+        expect(out).to_contain("files.upload=POST:/v1/projects/{{p}}/files/uploads") # oracle: files.upload HTTP binding
+        expect(out).to_contain("chat.send=POST:/v1/rooms/{{id}}/messages") # oracle: chat.send HTTP binding
+        expect(out).to_contain("meeting.join=POST:/v1/meetings/{{id}}/join") # oracle: meeting.join HTTP binding
+        expect(out).to_contain("delivery.view=GET:/v1/projects/{{p}}/deliveries/{{id}}") # oracle: delivery.view HTTP binding
+        expect(out).to_contain("workload.logs=GET:/v1/projects/{{p}}/operations/{{id}}/events") # oracle: workload.logs HTTP binding
+        expect(out).to_contain("unsup=CAPABILITY_UNSUPPORTED:wiki.force_push:alternatives=issue.view,issue.create,wiki.edit,trace.view,files.upload,chat.send,meeting.join,delivery.view,workload.logs") # oracle: unsupported op lists all 9 alternatives
+
+    it "formats HTTP requests with identity headers and parses status codes while failing closed on malformed responses":
+        # @req REQ-SDS-006
+        # @req REQ-SDS-014
+        # @capture(exec): formatted HTTP request headers, parsed 200/403/409/413 exchanges, and malformed rejection codes
+        step("Format an authenticated PUT request and parse 200, 403, 409, 413, and malformed HTTP responses")
+        val out = evaluate_http_framing_and_parsing()
+        expect(out).to_contain("PUT /v1/projects/simple/wiki/Guides/Build HTTP/1.1\r\n") # oracle: exact HTTP/1.1 request line
+        expect(out).to_contain("Host: 127.0.0.1:8780\r\n") # oracle: Host header matches configured address
+        expect(out).to_contain("X-Caller-Principal: alice\r\n") # oracle: X-Caller-Principal header forwarded
+        expect(out).to_contain("X-Session-Id: sess-1\r\n") # oracle: X-Session-Id header forwarded
+        expect(out).to_contain("X-Csrf-Token: tok-1\r\n") # oracle: X-Csrf-Token header forwarded
+        expect(out).to_contain("X-Expected-Revision: 7\r\n") # oracle: X-Expected-Revision carries expected_rev
+        expect(out).to_contain("Content-Length: 10\r\n") # oracle: Content-Length equals body byte_len
+        expect(out).to_contain("\r\n\r\n# Updated\n") # oracle: body follows blank CRLF line verbatim
+        expect(out).to_contain("s200=200:application/sdn; charset=utf-8:ready: true") # oracle: 200 status, content_type, and SDN body
+        expect(out).to_contain("s403=403:CSRF_TOKEN_INVALID") # oracle: 403 status and body preserved
+        expect(out).to_contain("s409=409:REVISION_CONFLICT:expected=7") # oracle: 409 conflict status and body preserved
+        expect(out).to_contain("s413=413:BODY_LIMIT_EXCEEDED") # oracle: 413 payload limit status and body preserved
+        expect(out).to_contain("empty=MALFORMED_HTTP_RESPONSE:EMPTY") # oracle: empty response fails closed
+        expect(out).to_contain("term=MALFORMED_HTTP_RESPONSE:MISSING_HEADER_TERMINATOR") # oracle: unterminated headers fail closed
+        expect(out).to_contain("stat=MALFORMED_HTTP_RESPONSE:INVALID_STATUS_CODE") # oracle: non-numeric status fails closed
+        expect(out).to_contain("hdr=MALFORMED_HTTP_RESPONSE:INVALID_HEADER") # oracle: colon-less header fails closed
+        expect(out).to_contain("clen=MALFORMED_HTTP_RESPONSE:TRUNCATED_BODY") # oracle: truncated body fails closed
+
+    it "fails closed on closed loopback sockets and unsafe path segments across typed client operations":
+        # @req REQ-SDS-006
+        # @req REQ-SDS-014
+        # @capture(exec): closed loopback connect errors and path traversal rejection across Plan §5 typed client methods
+        step("Invoke request_raw and all Plan section 5 typed operations against 127.0.0.1:1 plus a traversal path")
+        val out = evaluate_closed_loopback_and_typed_guards()
+        expect(out).to_contain("raw=HTTP_CONNECT_FAILED:") # oracle: request_raw against closed 127.0.0.1:1 returns typed Err
+        expect(out).to_contain("health=HTTP_CONNECT_FAILED:") # oracle: get_health fails cleanly without panic
+        expect(out).to_contain("cap=HTTP_CONNECT_FAILED:") # oracle: get_capabilities fails cleanly without panic
+        expect(out).to_contain("ic=HTTP_CONNECT_FAILED:") # oracle: create_issue resolves issue.create and fails cleanly on closed socket
+        expect(out).to_contain("ig=HTTP_CONNECT_FAILED:") # oracle: get_issue resolves issue.view and fails cleanly on closed socket
+        expect(out).to_contain("wiki=HTTP_CONNECT_FAILED:") # oracle: put_wiki resolves wiki.edit and fails cleanly on closed socket
+        expect(out).to_contain("trace=HTTP_CONNECT_FAILED:") # oracle: get_trace resolves trace.view and fails cleanly on closed socket
+        expect(out).to_contain("room=HTTP_CONNECT_FAILED:") # oracle: post_room_message resolves chat.send and fails cleanly on closed socket
+        expect(out).to_contain("meet=HTTP_CONNECT_FAILED:") # oracle: join_meeting resolves meeting.join and fails cleanly on closed socket
+        expect(out).to_contain("plan=HTTP_CONNECT_FAILED:") # oracle: post_plan formats /v1/projects/{p}/plans and fails cleanly on closed socket
+        expect(out).to_contain("trav=INVALID_PATH_SEGMENT:../secret") # oracle: path traversal rejected before socket connect

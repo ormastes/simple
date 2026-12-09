@@ -8,7 +8,7 @@ use simple_parser::{self as ast, Expr, Span};
 use crate::hir::lower::context::FunctionContext;
 use crate::hir::lower::deprecation_warning::DeprecationWarning;
 use crate::hir::lower::error::{LowerError, LowerResult};
-use crate::hir::lower::lowerer::Lowerer;
+use crate::hir::lower::lowerer::{LiteralRange, Lowerer};
 use crate::hir::types::*;
 use crate::value::{BUILTIN_JOIN, BUILTIN_REPLY, BUILTIN_SPAWN};
 
@@ -145,6 +145,369 @@ impl Lowerer {
             ty,
             TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
         )
+    }
+
+    /// The function type of a global symbol used as a value or callee, when
+    /// it is known for sure. A function whose body is not lowered yet (one
+    /// declared after the use) is typed by its RESULT in `globals`, so
+    /// `e.ty` alone would call `fn later() -> i64` an integer and
+    /// `fn mk() -> fn(i64) -> i64` a `fn(i64) -> i64`. Taken from the
+    /// lowered function (memoised per symbol: the type registry does not
+    /// intern; an unannotated result is inferred there, VOID at
+    /// registration), else the signature recorded at registration
+    /// (`declared_function_value_types`) or import; `None` for anything else
+    /// (a forward flatten-owned or generic function, a global value).
+    fn global_fn_value_type(&mut self, e: &HirExpr) -> Option<TypeId> {
+        let HirExprKind::Global(symbol) = &e.kind else {
+            return None;
+        };
+        let symbol = symbol.clone();
+        self.lowered_fn_value_type(&symbol).or_else(|| {
+            self.declared_function_value_types
+                .get(&symbol)
+                .or_else(|| self.imported_function_value_types.get(&symbol))
+                .copied()
+        })
+    }
+
+    /// The value type of the lowered function `symbol`, registered once per
+    /// symbol (the type registry does not intern). One with no annotated
+    /// result is recorded in `unannotated_fn_value_owner`.
+    pub(in crate::hir::lower) fn lowered_fn_value_type(&mut self, symbol: &str) -> Option<TypeId> {
+        if let Some(ty) = self.global_fn_value_type_memo.get(symbol) {
+            return Some(*ty);
+        }
+        let function = self.module.functions.iter().find(|f| f.name == symbol)?;
+        let fn_ty = HirType::Function {
+            params: function.params.iter().map(|param| param.ty).collect(),
+            ret: function.return_type,
+        };
+        let ty = self.module.types.register(fn_ty);
+        self.global_fn_value_type_memo.insert(symbol.to_string(), ty);
+        if self.unannotated_fn_results.contains_key(symbol) {
+            self.unannotated_fn_value_owner.insert(ty, symbol.to_string());
+        }
+        Some(ty)
+    }
+
+    /// The result an unannotated body produces: the type of its value tail
+    /// and of every top-level `return`, when they agree; ANY when one is
+    /// unknown (a statement-form `match`, an erased value) or they disagree.
+    /// VOID for a body with no value. Not a declaration: lowering keeps such
+    /// a function's `return_type` at ANY (value) or VOID. Literal values
+    /// (`5`, `-1`, `2.5`, `5i64`) are recorded as the range they span, not
+    /// by their default type: a body of only literals is `(I64 / F64,
+    /// Some(range))`; a literal beside a computed value of the same kind
+    /// takes that type when its range holds the literals, else I64 / F64.
+    pub(in crate::hir::lower) fn unannotated_body_result(body: &[HirStmt]) -> (TypeId, Option<LiteralRange>) {
+        let literal = |e: &HirExpr| -> Option<LiteralRange> {
+            let (neg, inner) = match &e.kind {
+                HirExprKind::Unary { op: UnaryOp::Neg, operand } => (true, operand.as_ref()),
+                _ => (false, e),
+            };
+            match inner.kind {
+                HirExprKind::Integer(n) if Self::is_int_type(inner.ty) => {
+                    let v = if neg { n.checked_neg()? } else { n };
+                    Some(LiteralRange::Int(v, v))
+                }
+                HirExprKind::Float(f) if Self::is_float_result(inner.ty) => {
+                    let v = if neg { -f } else { f };
+                    Some(LiteralRange::Float(v, v))
+                }
+                _ => None,
+            }
+        };
+        let returns = body.iter().filter_map(|stmt| match stmt {
+            HirStmt::Return(Some(e)) => Some(e),
+            _ => None,
+        });
+        let tail = match body.last() {
+            Some(HirStmt::Expr(tail)) if tail.ty != TypeId::NIL && tail.ty != TypeId::VOID => Some(tail),
+            _ => None,
+        };
+        let (mut computed, mut lits): (Option<TypeId>, Option<LiteralRange>) = (None, None);
+        for e in returns.chain(tail) {
+            if let Some(r) = literal(e) {
+                lits = match (lits, r) {
+                    (None, r) => Some(r),
+                    (Some(LiteralRange::Int(a, b)), LiteralRange::Int(c, d)) => Some(LiteralRange::Int(a.min(c), b.max(d))),
+                    (Some(LiteralRange::Float(a, b)), LiteralRange::Float(c, d)) => Some(LiteralRange::Float(a.min(c), b.max(d))),
+                    _ => return (TypeId::ANY, None),
+                };
+                continue;
+            }
+            match computed {
+                None => computed = Some(e.ty),
+                Some(prev) if prev == e.ty => {}
+                Some(_) => return (TypeId::ANY, None),
+            }
+        }
+        match (computed, lits) {
+            (Some(ty), None) => (ty, None),
+            (None, Some(r @ LiteralRange::Int(..))) => (TypeId::I64, Some(r)),
+            (None, Some(r @ LiteralRange::Float(..))) => (TypeId::F64, Some(r)),
+            (Some(ty), Some(r)) if Self::literal_fits(ty, r) => (ty, None),
+            (Some(ty), Some(LiteralRange::Int(..))) if Self::is_int_type(ty) => (TypeId::I64, None),
+            (Some(ty), Some(LiteralRange::Float(..))) if Self::is_float_result(ty) => (TypeId::F64, None),
+            (Some(_), Some(_)) => (TypeId::ANY, None),
+            (None, None) if Self::body_ends_in_unit(body) => (TypeId::VOID, None),
+            (None, None) => match body.last() {
+                Some(HirStmt::Expr(_)) | None => (TypeId::VOID, None),
+                Some(_) => (TypeId::ANY, None),
+            },
+        }
+    }
+
+    fn is_float_result(ty: TypeId) -> bool {
+        ty == TypeId::F32 || ty == TypeId::F64
+    }
+
+    /// Every literal in `range` is a value of `slot`: an integer range inside
+    /// the slot's bounds (`300` / `-1` are not `u8`); a float range into
+    /// `f64`, or into `f32` when every bound is finite and within f32's
+    /// range (`2.5`, `0.1` fit; `1e300` does not). No int -> float.
+    fn literal_fits(slot: TypeId, range: LiteralRange) -> bool {
+        match range {
+            LiteralRange::Int(lo, hi) => {
+                let (min, max): (i128, i128) = match slot {
+                    TypeId::I8 => (i8::MIN.into(), i8::MAX.into()),
+                    TypeId::I16 => (i16::MIN.into(), i16::MAX.into()),
+                    TypeId::I32 => (i32::MIN.into(), i32::MAX.into()),
+                    TypeId::I64 => (i64::MIN.into(), i64::MAX.into()),
+                    TypeId::U8 => (0, u8::MAX.into()),
+                    TypeId::U16 => (0, u16::MAX.into()),
+                    TypeId::U32 => (0, u32::MAX.into()),
+                    TypeId::U64 => (0, u64::MAX.into()),
+                    _ => return false,
+                };
+                min <= i128::from(lo) && i128::from(hi) <= max
+            }
+            LiteralRange::Float(lo, hi) => match slot {
+                TypeId::F64 => true,
+                TypeId::F32 => [lo, hi].iter().all(|v| v.is_finite() && v.abs() <= f64::from(f32::MAX)),
+                _ => false,
+            },
+        }
+    }
+
+    /// `fn_result_fits` for a recorded unannotated result: a literal result
+    /// fits a slot whose range holds every literal (`literal_fits`), or an
+    /// open slot.
+    fn unannotated_result_fits(&self, slot: TypeId, (result, literal): (TypeId, Option<LiteralRange>)) -> bool {
+        match literal {
+            Some(range) => Self::literal_fits(slot, range) || self.fn_result_fits(slot, result),
+            None => self.fn_result_fits(slot, result),
+        }
+    }
+
+    /// Whether a function result `value` may stand where a fn-typed slot's
+    /// result `slot` is read. Open (ANY, suffix-guessed) or VOID on either
+    /// side is not judged: a VOID result is not evidence the function
+    /// returns nothing. An integer fits an integer slot it cannot overflow
+    /// (`int_result_widens`); every other pair must be the same type (no
+    /// int -> f64 inside a function type).
+    fn fn_result_fits(&self, slot: TypeId, value: TypeId) -> bool {
+        let open = |t: TypeId| {
+            t == TypeId::ANY || t == TypeId::VOID || t == TypeId::NIL || self.suffix_guessed_return_types.contains(&t)
+        };
+        if slot == value || open(slot) || open(value) {
+            return true;
+        }
+        if Self::is_int_type(slot) && Self::is_int_type(value) {
+            return Self::int_result_widens(value, slot);
+        }
+        let mut visited = std::collections::HashSet::new();
+        self.hir_types_structurally_equal(slot, value, &mut visited, 0)
+    }
+
+    /// Every value of integer type `value` is a value of `slot`: the same
+    /// signedness and no wider, or unsigned and strictly narrower than a
+    /// signed slot (`u8` into `i64`). `x + 5000000000` read through an `i32`
+    /// result is not (the JIT truncated it, the interpreter did not).
+    fn int_result_widens(value: TypeId, slot: TypeId) -> bool {
+        let shape = |t: TypeId| match t {
+            TypeId::I8 => (8, true),
+            TypeId::I16 => (16, true),
+            TypeId::I32 => (32, true),
+            TypeId::I64 => (64, true),
+            TypeId::U8 => (8, false),
+            TypeId::U16 => (16, false),
+            TypeId::U32 => (32, false),
+            _ => (64, false),
+        };
+        let ((vb, vs), (sb, ss)) = (shape(value), shape(slot));
+        (vs == ss && vb <= sb) || (!vs && ss && vb < sb)
+    }
+
+    /// Once every body is lowered: the fn-value argument result checks that
+    /// named a function with no annotated result before its body was lowered.
+    pub(crate) fn judge_pending_fn_result_checks(&mut self) -> LowerResult<()> {
+        for (symbol, slot_ret, prefix) in std::mem::take(&mut self.pending_fn_result_checks) {
+            let Some(&(result, literal)) = self.unannotated_fn_results.get(&symbol) else {
+                continue;
+            };
+            if !self.unannotated_result_fits(slot_ret, (result, literal)) {
+                return Err(LowerError::Unsupported(format!(
+                    "{prefix} `{symbol}`, whose body returns `{}`; a function value keeps one signature",
+                    self.join_type_name(result)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `(slot, value)` with both results opened (ANY): only the parameters
+    /// are judged by the caller, the result separately.
+    fn open_fn_results(&mut self, slot: TypeId, value: TypeId) -> Option<(TypeId, TypeId)> {
+        let (Some(HirType::Function { params: ps, .. }), Some(HirType::Function { params: pv, .. })) =
+            (self.module.types.get(slot).cloned(), self.module.types.get(value).cloned())
+        else {
+            return None;
+        };
+        let slot = self.module.types.register(HirType::Function { params: ps, ret: TypeId::ANY });
+        let value = self.module.types.register(HirType::Function { params: pv, ret: TypeId::ANY });
+        Some((slot, value))
+    }
+
+    /// todo 1123 ("like Rust", owner decision 2026-12-08 / todo 1110): a
+    /// function value passed to a parameter declared with a function type is
+    /// judged against that type. Before this, nothing checked it, so
+    /// `apply(half, 7)` with `g: fn(i64) -> i64` and `half: fn(f64) -> f64`
+    /// lowered and the JIT called `half` with a raw i64 (garbage).
+    ///
+    /// Accepted: the same signature, or one whose open positions (`any`, a
+    /// generic parameter, an unannotated lambda parameter or result) unify
+    /// with the parameter's; an open lambda local is bound to the unified
+    /// signature from here on, as on a write into a local. A function with
+    /// no annotated result is judged by its body's result
+    /// (`unannotated_body_result`, deferred to `judge_pending_fn_result_checks`
+    /// when not lowered yet); a no-return slot, or a VOID result of unknown
+    /// origin, leaves the result unjudged.
+    /// Rejected (E1003): two concrete positions that differ, a different
+    /// arity, and a non-callable value. Function-type positions are
+    /// invariant: an int -> f64 conversion happens for a scalar argument at
+    /// the call, never inside a function type (the callee calls through its
+    /// declared parameter type, so a `fn(f64)` passed as `fn(i64)` would
+    /// receive raw i64 bits). Positional calls only (named or spread
+    /// arguments keep the old path).
+    pub(in crate::hir::lower) fn check_fn_value_call_args(
+        &mut self,
+        callee_ty: TypeId,
+        args: &[ast::Argument],
+        args_hir: &[HirExpr],
+        callee_name: &str,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<()> {
+        if args.iter().any(|a| a.name.is_some() || matches!(a.value, Expr::Spread(_))) {
+            return Ok(());
+        }
+        let Some(HirType::Function { params, .. }) = self.module.types.get(callee_ty).cloned() else {
+            return Ok(());
+        };
+        for (i, (arg, &slot_ty)) in args_hir.iter().zip(params.iter()).enumerate() {
+            if !matches!(self.module.types.get(slot_ty), Some(HirType::Function { .. })) {
+                continue;
+            }
+            // A global symbol is judged by its declared function type; one
+            // whose type is not known for sure is left alone (see
+            // `global_fn_value_type`).
+            let arg_ty = match &arg.kind {
+                HirExprKind::Global(_) => match self.global_fn_value_type(arg) {
+                    Some(ty) => ty,
+                    None => continue,
+                },
+                _ => arg.ty,
+            };
+            if matches!(self.module.types.get(arg_ty), Some(HirType::Function { .. })) {
+                let closure_sig = self.lambda_closure_signature(arg, ctx);
+                let value_ty = closure_sig.unwrap_or(arg_ty);
+                let (Some(HirType::Function { ret: slot_ret, .. }), Some(HirType::Function { ret: value_ret, .. })) =
+                    (self.module.types.get(slot_ty).cloned(), self.module.types.get(value_ty).cloned())
+                else {
+                    continue;
+                };
+                // A function with no annotated result is judged by the result
+                // its body produces (now, or once that body is lowered); a
+                // no-return slot discards any result; a VOID result of unknown
+                // origin is not evidence of a procedure. In all three cases the
+                // parameters alone are unified here.
+                let unannotated = self.unannotated_fn_value_owner.get(&value_ty).cloned();
+                let params_only = slot_ret == TypeId::VOID || unannotated.is_some() || value_ret == TypeId::VOID;
+                let (slot_cmp, value_cmp) = if params_only {
+                    match self.open_fn_results(slot_ty, value_ty) {
+                        Some(pair) => pair,
+                        None => continue,
+                    }
+                } else {
+                    (slot_ty, value_ty)
+                };
+                let fits = self.fn_types_equal(slot_cmp, value_cmp) || self.unify_fn_types(slot_cmp, value_cmp).is_some();
+                if fits {
+                    if let (Some(symbol), false) = (unannotated, slot_ret == TypeId::VOID) {
+                        let prefix = format!(
+                            "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed the function",
+                            crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                            i + 1,
+                            self.join_type_name(slot_ty)
+                        );
+                        match self.unannotated_fn_results.get(&symbol).copied() {
+                            Some((result, literal)) if !self.unannotated_result_fits(slot_ret, (result, literal)) => {
+                                return Err(LowerError::Unsupported(format!(
+                                    "{prefix} `{symbol}`, whose body returns `{}`; a function value keeps one signature",
+                                    self.join_type_name(result)
+                                )));
+                            }
+                            Some(_) => {}
+                            None => self.pending_fn_result_checks.push((symbol, slot_ret, prefix)),
+                        }
+                    } else if !params_only {
+                        if let (Some(_), HirExprKind::Local(source)) = (closure_sig, &arg.kind) {
+                            if let Some(unified) = self.unify_fn_types(slot_ty, value_ty) {
+                                ctx.fn_local_resolved_sigs.insert(*source, unified);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                return Err(LowerError::Unsupported(format!(
+                    "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed a function `{}`; \
+                     a function value keeps one signature",
+                    crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                    i + 1,
+                    self.join_type_name(slot_ty),
+                    self.join_type_name(value_ty)
+                )));
+            }
+            // Same exceptions as `reject_scalar_into_function_local`: the
+            // function-valued operators are typed from an operand, and a
+            // suffix-guessed return type is not evidence.
+            if matches!(
+                arg.kind,
+                HirExprKind::Binary { op, .. }
+                    if matches!(op, BinOp::PipeForward | BinOp::LayerConnect | BinOp::Parallel)
+            ) || self.suffix_guessed_return_types.contains(&arg.ty)
+            {
+                continue;
+            }
+            let found = match self.module.types.get(arg.ty) {
+                Some(HirType::Nil) if ctx.unsafe_depth == 0 => "a nil",
+                Some(HirType::Int { .. }) => "an integer",
+                Some(HirType::Float { .. }) => "a float",
+                Some(HirType::Bool) => "a bool",
+                Some(HirType::Char) => "a char",
+                Some(HirType::String) => "a text",
+                Some(HirType::Tuple(_) | HirType::LabeledTuple(_)) => "a tuple",
+                Some(HirType::Array { .. } | HirType::Dict { .. }) => "a collection",
+                _ => continue,
+            };
+            return Err(LowerError::Unsupported(format!(
+                "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed {found} value, which is not callable",
+                crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                i + 1,
+                self.join_type_name(slot_ty)
+            )));
+        }
+        Ok(())
     }
 
     /// Lower a function call expression to HIR
@@ -531,6 +894,16 @@ impl Lowerer {
         };
         if let Some(checkpoint) = extern_callee_capability_checkpoint {
             self.capability_env = checkpoint;
+        }
+        // todo 1123: a function value passed to a fn-typed parameter.
+        {
+            let callee_name = match callee {
+                Expr::Identifier(name) => name.as_str(),
+                _ => "the callee",
+            };
+            // A callee declared after this call is typed by its result here.
+            let callee_ty = self.global_fn_value_type(&func_hir).unwrap_or(func_hir.ty);
+            self.check_fn_value_call_args(callee_ty, args, &args_hir, callee_name, ctx)?;
         }
 
         // BOOL-ARG STATIC ADMISSION (doc/08_tracking/bug/bool_typed_parameter_accepts_non_bool_and_jit_corrupts_it_2026-08-04):

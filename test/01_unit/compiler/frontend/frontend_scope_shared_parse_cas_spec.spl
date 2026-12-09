@@ -1,0 +1,122 @@
+"""Verify parse_full_frontend binds target scope identity for shared parse CAS."""
+
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.binary_inspect.{byte_to_hex}
+use std.nogc_sync_mut.io_runtime.{
+    dir_create_all, dir_exists, env_get_opt, env_set, env_remove_process,
+    file_write_exact, getpid, cwd}
+use std.io_runtime.{dir_list}
+use compiler.common.config.{Logger}
+use compiler.core.parser_preprocessor.{pp_declare_parse_scope}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.frontend_parse_cache.{
+    frontend_parse_cache_hits, frontend_parse_cache_misses}
+
+fn _path_hex_v1(path: text) -> text:
+    var encoded = ""
+    for byte in path.bytes():
+        encoded = encoded + byte_to_hex(byte as i64)
+    encoded
+
+fn _restore_env_v1(name: text, prior: text?):
+    if val previous = prior:
+        val _set = env_set(name, previous)
+    else:
+        val _rm = env_remove_process(name)
+
+fn _spc_count_v1(dir: text) -> i64:
+    if not dir_exists(dir):
+        return 0
+    var count: i64 = 0
+    for name in dir_list(dir):
+        if name.ends_with(".spc"):
+            count = count + 1
+    count
+
+describe "parse_full_frontend shared parse CAS target scoping":
+    it "refuses host-default unreceipted scope and hits shared CAS when target scope is declared":
+        val prior_root = env_get_opt("SIMPLE_SHARED_PARSE_CAS_ROOT")
+        val prior_source = env_get_opt("SIMPLE_SHARED_PARSE_SOURCE_ROOT")
+        val prior_auth = env_get_opt("SIMPLE_SHARED_PARSE_SOURCE_AUTHORITY_PATH")
+        val prior_digest = env_get_opt("SIMPLE_SHARED_PARSE_SOURCE_AUTHORITY_DIGEST")
+        val prior_parser = env_get_opt("SIMPLE_SHARED_PARSE_CAS_PARSER_IDENTITY")
+        val prior_bootstrap = env_get_opt("SIMPLE_BOOTSTRAP")
+        val prior_enabled = env_get_opt("SIMPLE_FRONTEND_CACHE")
+        val prior_scope = env_get_opt("SIMPLE_FRONTEND_CACHE_SCOPE")
+        val prior_dir = env_get_opt("SIMPLE_FRONTEND_CACHE_DIR")
+        val prior_target = env_get_opt("SIMPLE_NATIVE_BUILD_TARGET")
+        val prior_trace = env_get_opt("SIMPLE_SHARED_PARSE_CAS_TRACE")
+
+        val base = cwd().replace("\\", "/") + "/build/test/scope-shared-cas-{getpid()}"
+        val shared = base + "/shared"
+        val admitted = base + "/admitted"
+        val logical_unreceipted = "src/scope_cas_unreceipted.spl"
+        val logical_receipted = "src/scope_cas_receipted.spl"
+        val admitted_unreceipted = admitted + "/" + logical_unreceipted
+        val admitted_receipted = admitted + "/" + logical_receipted
+        val source_unreceipted = "pub fn scope_unreceipted_answer() -> i64:\n    41\n"
+        val source_receipted = "pub fn scope_cas_answer() -> i64:\n    42\n"
+        val sha_unreceipted = sha256_text(source_unreceipted)
+        val sha_receipted = sha256_text(source_receipted)
+        val authority = "file-hex:{logical_receipted.bytes().len()}:" + _path_hex_v1(logical_receipted) + ":0:" + sha_receipted + "\n" +
+            "file-hex:{logical_unreceipted.bytes().len()}:" + _path_hex_v1(logical_unreceipted) + ":0:" + sha_unreceipted + "\n"
+        val authority_path = base + "/authority.txt"
+
+        val _mk1 = dir_create_all(shared)
+        val _mk2 = dir_create_all(admitted + "/src")
+        val _mk3 = dir_create_all(base + "/private-0")
+        val _mk4 = dir_create_all(base + "/private-a")
+        val _mk5 = dir_create_all(base + "/private-b")
+        val _wf0 = file_write_exact(admitted_unreceipted, source_unreceipted)
+        val _wf1 = file_write_exact(admitted_receipted, source_receipted)
+        val _wa = file_write_exact(authority_path, authority)
+
+        val _e1 = env_set("SIMPLE_SHARED_PARSE_CAS_ROOT", shared)
+        val _e2 = env_set("SIMPLE_SHARED_PARSE_SOURCE_ROOT", admitted)
+        val _e3 = env_set("SIMPLE_SHARED_PARSE_SOURCE_AUTHORITY_PATH", authority_path)
+        val _e4 = env_set("SIMPLE_SHARED_PARSE_SOURCE_AUTHORITY_DIGEST", sha256_text(authority))
+        val _e5 = env_set("SIMPLE_SHARED_PARSE_CAS_PARSER_IDENTITY", sha256_text("parser-id-v1"))
+        val _e6 = env_set("SIMPLE_BOOTSTRAP", "0")
+        val _e7 = env_set("SIMPLE_FRONTEND_CACHE", "1")
+        val _e8 = env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "scope-shared-parse-cas-test-v1")
+        val _e9 = env_set("SIMPLE_SHARED_PARSE_CAS_TRACE", "0")
+
+        # 1. Host-default unreceipted scope: must not publish a shared parse CAS cell.
+        val _d0 = env_set("SIMPLE_FRONTEND_CACHE_DIR", base + "/private-0")
+        val _t0 = env_set("SIMPLE_NATIVE_BUILD_TARGET", "")
+        pp_declare_parse_scope(false, "")
+        val m0 = parse_full_frontend(source_unreceipted, admitted_unreceipted, "scope_cas_unreceipted", Logger(level: 0))
+        expect(m0.name).to_equal("scope_cas_unreceipted")
+        expect(_spc_count_v1(shared + "/parse-v1")).to_equal(0)
+
+        # 2. Target-declared marker scope on distinct admitted file: cold store populates shared parse CAS cell.
+        val _da = env_set("SIMPLE_FRONTEND_CACHE_DIR", base + "/private-a")
+        pp_declare_parse_scope(false, "x86_64-unknown-linux-gnu")
+        val misses_before_store = frontend_parse_cache_misses()
+        val m1 = parse_full_frontend(source_receipted, admitted_receipted, "scope_cas_receipted", Logger(level: 0))
+        expect(m1.name).to_equal("scope_cas_receipted")
+        expect(frontend_parse_cache_misses()).to_equal(misses_before_store + 1)
+        expect(_spc_count_v1(shared + "/parse-v1")).to_equal(1)
+
+        # 3. Fresh empty private cache dir B: shared parse CAS hydrates HIT.
+        val _db = env_set("SIMPLE_FRONTEND_CACHE_DIR", base + "/private-b")
+        val hits_before_load = frontend_parse_cache_hits()
+        val misses_before_load = frontend_parse_cache_misses()
+        val m2 = parse_full_frontend(source_receipted, admitted_receipted, "scope_cas_receipted", Logger(level: 0))
+        expect(m2.name).to_equal("scope_cas_receipted")
+        expect(frontend_parse_cache_hits()).to_equal(hits_before_load + 1)
+        expect(frontend_parse_cache_misses()).to_equal(misses_before_load)
+
+        pp_declare_parse_scope(false, "")
+        _restore_env_v1("SIMPLE_SHARED_PARSE_CAS_ROOT", prior_root)
+        _restore_env_v1("SIMPLE_SHARED_PARSE_SOURCE_ROOT", prior_source)
+        _restore_env_v1("SIMPLE_SHARED_PARSE_SOURCE_AUTHORITY_PATH", prior_auth)
+        _restore_env_v1("SIMPLE_SHARED_PARSE_SOURCE_AUTHORITY_DIGEST", prior_digest)
+        _restore_env_v1("SIMPLE_SHARED_PARSE_CAS_PARSER_IDENTITY", prior_parser)
+        _restore_env_v1("SIMPLE_BOOTSTRAP", prior_bootstrap)
+        _restore_env_v1("SIMPLE_FRONTEND_CACHE", prior_enabled)
+        _restore_env_v1("SIMPLE_FRONTEND_CACHE_SCOPE", prior_scope)
+        _restore_env_v1("SIMPLE_FRONTEND_CACHE_DIR", prior_dir)
+        _restore_env_v1("SIMPLE_NATIVE_BUILD_TARGET", prior_target)
+        _restore_env_v1("SIMPLE_SHARED_PARSE_CAS_TRACE", prior_trace)
