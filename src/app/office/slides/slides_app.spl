@@ -9,6 +9,7 @@ use common.ui.ios.builder.{navigation_bar}
 use app.office.slides.slide.{Presentation, Slide, SlideLayout, SlideElement, SlideElementKind, empty_presentation, title_slide, blank_slide, content_slide, add_text_box, add_slide_element, slide_count, current_slide, slide_layout_display_name}
 use app.office.slides.render.{render_slide_thumbnail, render_slide_canvas}
 use app.office.slides.templates.{apply_template}
+use app.office.slides.anim_sequence.{sequence_click_count}
 use common.office.number.{office_parse_non_negative_i32}
 
 # =========================================================================
@@ -21,6 +22,9 @@ class SlidesApp:
     editing_notes: bool
     modified: bool
     file_path: text
+    # Presenter cursor inside the active slide: how many onClick build
+    # groups have been revealed (0 = none, up to the slide's click count).
+    build_step: i32
 
 impl SlidesApp:
 
@@ -31,7 +35,8 @@ impl SlidesApp:
             selected_element: "",
             editing_notes: false,
             modified: false,
-            file_path: ""
+            file_path: "",
+            build_step: 0
         )
 
     me build_ui() -> UITree:
@@ -187,14 +192,97 @@ impl SlidesApp:
             if idx != index:
                 new_slides.push(s)
             idx = idx + 1
-        val new_active = if index >= new_slides.len(): new_slides.len() - 1 else: index
+        val old_active = me.presentation.active_slide
+        # Deleting another slide keeps the presenter on the slide it shows
+        # (shifted down when an earlier slide goes); deleting the shown slide
+        # moves to the slide now at that index, from its first build step.
+        var new_active = old_active
+        if index < old_active:
+            new_active = old_active - 1
+        elif index == old_active:
+            new_active = if index >= new_slides.len(): new_slides.len() - 1 else: index
+            me.build_step = 0
         me.presentation = Presentation(
             title: me.presentation.title,
             slides: new_slides,
             active_slide: new_active,
             theme_name: me.presentation.theme_name
         )
+        me._clamp_build_step()
         me.modified = true
+
+    me move_slide(from: i32, to: i32):
+        """Move the slide at `from` so it sits at index `to`. Out-of-range
+        indices or `from == to` change nothing (not modified). The active
+        slide stays the same slide (its index follows the move)."""
+        val total = slide_count(me.presentation)
+        if from < 0 or from >= total or to < 0 or to >= total or from == to:
+            return
+        val moved = me.presentation.slides[from]
+        var rest: [Slide] = []
+        var idx: i32 = 0
+        for s in me.presentation.slides:
+            if idx != from:
+                rest.push(s)
+            idx = idx + 1
+        var new_slides: [Slide] = []
+        idx = 0
+        for s in rest:
+            if idx == to:
+                new_slides.push(moved)
+            new_slides.push(s)
+            idx = idx + 1
+        if to == rest.len():
+            new_slides.push(moved)
+        val active = me.presentation.active_slide
+        var new_active = active
+        if active == from:
+            new_active = to
+        elif from < active and active <= to:
+            new_active = active - 1
+        elif to <= active and active < from:
+            new_active = active + 1
+        me.presentation = Presentation(
+            title: me.presentation.title,
+            slides: new_slides,
+            active_slide: new_active,
+            theme_name: me.presentation.theme_name
+        )
+        me._clamp_build_step()
+        me.modified = true
+
+    fn _click_count_at(index: i32) -> i32:
+        """onClick build groups of the slide at `index` (0 when out of range)."""
+        if index < 0 or index >= slide_count(me.presentation):
+            return 0
+        sequence_click_count(me.presentation.slides[index].builds)
+
+    me _clamp_build_step():
+        val clicks = me._click_count_at(me.presentation.active_slide)
+        if me.build_step > clicks:
+            me.build_step = clicks
+        if me.build_step < 0:
+            me.build_step = 0
+
+    me present_next():
+        """Presenter forward: reveal the active slide's next build group; once
+        all are shown, advance to the next slide at build step 0. At the last
+        build of the last slide nothing changes."""
+        if me.build_step < me._click_count_at(me.presentation.active_slide):
+            me.build_step = me.build_step + 1
+        elif me.presentation.active_slide + 1 < slide_count(me.presentation):
+            me.navigate_slide(me.presentation.active_slide + 1)
+
+    me present_prev():
+        """Presenter back: hide the last revealed build group; from build step
+        0 go to the previous slide with all its builds shown. At step 0 of the
+        first slide nothing changes."""
+        if me.build_step > 0:
+            me.build_step = me.build_step - 1
+        elif me.presentation.active_slide > 0:
+            val prev = me.presentation.active_slide - 1
+            me.navigate_slide(prev)
+            me.build_step = me._click_count_at(prev)
 
     fn _unused_slide_id(start: i32) -> text:
         """First `slide_{n}` id (n >= start) that no slide in the deck holds."""
@@ -210,10 +298,11 @@ impl SlidesApp:
         "slide_{n}"
 
     me navigate_slide(index: i32):
-        """Navigate to the slide at the given index."""
+        """Navigate to the slide at the given index (presenter at build step 0)."""
         val total = slide_count(me.presentation)
         if index < 0 or index >= total:
             return
+        me.build_step = 0
         me.presentation = Presentation(
             title: me.presentation.title,
             slides: me.presentation.slides,

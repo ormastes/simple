@@ -1,7 +1,26 @@
 # Slides presenter: build navigation, reorder, transition easing missing (2026-12-09)
 
-Status: open (feature gaps) — two adjacent defects fixed in the same change.
+Status: open (gap 4 only) — gaps 1-3 closed 2026-12-09 on branch
+`work/gap-slides-build-nav-20261209`; two adjacent defects fixed earlier.
 Lane: WP-14 Slides slice, branch `work/wp14-slides-nav-20261209`.
+
+## Closed 2026-12-09 (gaps 1-3)
+
+- `Slide.builds: AnimSequence` (default empty, `src/app/office/slides/slide.spl`);
+  every copy helper carries it; `set_slide_builds` added.
+- Deck format persists builds as `@build: <target> <effect> <category> <trigger> <dur> <delay>`
+  lines (`deck_format.spl` `_extract_builds` / `_slide_content_lines`); old decks load with 0 builds.
+- `SlidesApp.build_step` + `present_next` / `present_prev` (steps through onClick
+  groups, prev from step 0 -> previous slide's last step, clamps at both ends);
+  `delete_slide` keeps the shown slide (shifts index) or restarts at step 0 when it
+  is the shown slide deleted; `move_slide(from, to)` with range checks, active
+  follows its slide.
+- `office_api.spl` reports `animation_builds` as dropped on pptx save (no `<p:timing>` writer).
+- Spec: `test/01_unit/app/office/slides/slides_build_nav_spec.spl` — 0/11 before,
+  11/11 after on the seed; sabotage (prev lands at step 0) turns
+  `steps_back_into_the_previous_slides_last_build...` red.
+- Known limits: build tokens must not contain spaces; `parse_deck` reassigns slide
+  ids positionally (`slide1..N`) on load; pptx import/export of builds absent.
 
 ## Fixed in this change
 

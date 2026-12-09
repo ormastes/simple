@@ -40,11 +40,15 @@
 # first and the last `"`. A slide with no title/body content line is written
 # with an `@slide:` marker line so it is kept on reload (a section with no
 # content and no marker — e.g. a stray trailing `---` — is still skipped).
+# On-slide element builds (the animation pane order) are one line per step:
+#   @build: <target_id> <effect> <category> <trigger> <duration_ms> <delay_ms>
+# in sequence order. A deck without `@build:` lines loads with no builds.
 # Directive lines are not treated as title/body content. An empty transition
 # (the directive line absent) means "no transition"; an absent or `title-body`
 # layout tag means the default title+body arrangement.
 
 use app.office.slides.slide.{Slide, SlideElement, SlideLayout, blank_slide, add_text_box, add_slide_element, SlideElementKind}
+use app.office.slides.anim_sequence.{AnimSequence, AnimStep, anim_step_new}
 
 val _NOTES_PREFIX = "@notes:"
 val _TRANSITION_PREFIX = "@transition:"
@@ -52,6 +56,7 @@ val _LAYOUT_PREFIX = "@layout:"
 val _GEOM_PREFIX = "@geom:"
 val _NOTES_TEXT_PREFIX = "@notes-text:"
 val _SLIDE_MARKER = "@slide:"
+val _BUILD_PREFIX = "@build:"
 
 # =========================================================================
 # Bullet helpers (shared with pptx export and html render)
@@ -334,7 +339,8 @@ fn parse_deck(content: text) -> [Slide]:
                 elements: _apply_geometry(s.elements, all_lines),
                 notes: notes,
                 background: s.background,
-                transition: transition
+                transition: transition,
+                builds: _extract_builds(all_lines)
             )
 
             slides.push(s)
@@ -376,13 +382,30 @@ fn _extract_directive(lines: [text], prefix: text) -> text:
 
 fn _strip_directives(lines: [text]) -> [text]:
     """Remove `@layout:` / `@notes:` / `@notes-text:` / `@transition:` /
-    `@geom:` / `@slide:` directive lines, leaving title/body content lines."""
+    `@geom:` / `@slide:` / `@build:` directive lines, leaving title/body
+    content lines."""
     var out: [text] = []
     for line in lines:
         val t = line.trim()
-        if not (t.starts_with(_NOTES_PREFIX) or t.starts_with(_NOTES_TEXT_PREFIX) or t.starts_with(_TRANSITION_PREFIX) or t.starts_with(_LAYOUT_PREFIX) or t.starts_with(_GEOM_PREFIX) or t.starts_with(_SLIDE_MARKER)):
+        if not (t.starts_with(_NOTES_PREFIX) or t.starts_with(_NOTES_TEXT_PREFIX) or t.starts_with(_TRANSITION_PREFIX) or t.starts_with(_LAYOUT_PREFIX) or t.starts_with(_GEOM_PREFIX) or t.starts_with(_SLIDE_MARKER) or t.starts_with(_BUILD_PREFIX)):
             out.push(line)
     out
+
+fn _extract_builds(lines: [text]) -> AnimSequence:
+    """Build steps from `@build: <target> <effect> <category> <trigger> <dur> <delay>`
+    lines, in file order. Lines without exactly six tokens or with
+    non-integer timings are ignored."""
+    var steps: [AnimStep] = []
+    for line in lines:
+        val t = line.trim()
+        if t.starts_with(_BUILD_PREFIX):
+            var toks: [text] = []
+            for part in t.slice(_BUILD_PREFIX.byte_len(), t.byte_len()).trim().split(" "):
+                if part != "":
+                    toks.push(part)
+            if toks.len() == 6 and _is_int_token(toks[4]) and _is_int_token(toks[5]):
+                steps.push(anim_step_new(toks[0], toks[1], toks[2], toks[3], toks[4].to_i32(), toks[5].to_i32()))
+    AnimSequence(steps: steps)
 
 fn _has_slide_marker(lines: [text]) -> bool:
     for line in lines:
@@ -708,5 +731,7 @@ fn _slide_content_lines(slide: Slide) -> [text]:
             lines.push("{_NOTES_PREFIX} {slide.notes}")
     if slide.transition != "":
         lines.push("{_TRANSITION_PREFIX} {slide.transition}")
+    for b in slide.builds.steps:
+        lines.push("{_BUILD_PREFIX} {b.target_id} {b.effect} {b.category} {b.trigger} {b.duration_ms} {b.delay_ms}")
 
     lines

@@ -1,0 +1,245 @@
+"""
+## Purpose and audience
+Presenter navigation and slide reorder contract of Simple Slides: the
+presenter steps through every onClick build group of a slide before it
+advances, steps back into the previous slide's last build, clamps at the deck
+ends, stays on a valid position when slides are deleted or reordered, and the
+reorder plus each slide's builds survive a deck save/load round-trip. Audience:
+office app authors and reviewers of the WP-14 Slides row.
+## Operator workflow
+bin/simple test test/01_unit/app/office/slides/slides_build_nav_spec.spl
+## Compatibility and limitations
+Deck ids are reassigned positionally (`slide1..N`) by `parse_deck`; the
+round-trip therefore checks slide order by title, notes and builds, not ids.
+Build tokens (target id, effect, category, trigger) must not contain spaces.
+## Verification guidance and troubleshooting
+Presenter cursor: `SlidesApp.present_next` / `present_prev` / `build_step`
+and `move_slide` in src/app/office/slides/slides_app.spl; builds persist as
+`@build:` lines in src/app/office/slides/deck_format.spl. Bug record:
+doc/08_tracking/bug/slides_presenter_build_nav_gap_2026-12-09.md.
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: slides-presenter-build-navigation
+
+use std.spec
+use app.office.slides.slides_app.{SlidesApp}
+use app.office.slides.slide.{Presentation, Slide, SlideElementKind, set_slide_builds, set_slide_notes, slide_count}
+use app.office.slides.anim_sequence.{AnimSequence, anim_step_new, anim_sequence_new, anim_sequence_add, sequence_click_count}
+use app.office.slides.deck_format.{parse_deck, deck_to_text}
+use app.office.office_api.{slides_dropped_features}
+
+# Slide 0: onClick a, withPrevious b, onClick c  -> 2 clicks
+fn _builds_two_clicks() -> AnimSequence:
+    var seq = anim_sequence_new()
+    seq = anim_sequence_add(seq, anim_step_new("title", "fadeIn", "entrance", "onClick", 400, 0))
+    seq = anim_sequence_add(seq, anim_step_new("body1", "flyIn", "entrance", "withPrevious", 300, 100))
+    seq = anim_sequence_add(seq, anim_step_new("body2", "zoom", "emphasis", "onClick", 200, 0))
+    seq
+
+# Slide 2: afterPrevious x (auto on entry), onClick y -> 1 click
+fn _builds_one_click() -> AnimSequence:
+    var seq = anim_sequence_new()
+    seq = anim_sequence_add(seq, anim_step_new("title", "wipe", "entrance", "afterPrevious", 500, 0))
+    seq = anim_sequence_add(seq, anim_step_new("body1", "fadeOut", "exit", "onClick", 250, 50))
+    seq
+
+# Three titled slides A (2 clicks), B (no builds), C (1 click), presenting A at step 0.
+fn _deck_app() -> SlidesApp:
+    val parsed = parse_deck("A\n---\nB\n---\nC")
+    val slides: [Slide] = [set_slide_builds(parsed[0], _builds_two_clicks()), parsed[1], set_slide_builds(parsed[2], _builds_one_click())]
+    var app = SlidesApp.new()
+    app.presentation = Presentation(title: "Deck", slides: slides, active_slide: 0, theme_name: "default")
+    app.build_step = 0
+    app.modified = false
+    app
+
+fn _pos(app: SlidesApp) -> text:
+    "{app.presentation.active_slide}.{app.build_step}"
+
+fn _title(s: Slide) -> text:
+    for e in s.elements:
+        if e.id == "title":
+            match e.kind:
+                SlideElementKind.TextBox(content):
+                    return content
+                _:
+                    return ""
+    ""
+
+fn _titles(slides: [Slide]) -> text:
+    var out: [text] = []
+    for s in slides:
+        out.push(_title(s))
+    out.join(",")
+
+fn _ids(app: SlidesApp) -> text:
+    var out: [text] = []
+    for s in app.presentation.slides:
+        out.push(s.id)
+    out.join(",")
+
+describe "slides presenter: stepping through builds":
+    it "reveals_every_click_group_before_advancing_and_clamps_at_the_end":
+        # @req REQ-WP14-010
+        step("Present a deck A(2 clicks), B(0), C(1) from A at step 0")
+        var app = _deck_app()
+        step("Press next six times")
+        var seen: [text] = []
+        var i = 0
+        while i < 6:
+            app.present_next()
+            seen.push(_pos(app))
+            i = i + 1
+        # @capture(text): presenter positions slide.step after each next
+        step("Verify A's two clicks, then B, then C's one click, then a clamp")
+        # oracle: ECMA-376 clickEffect nodes consume one click each; withPrevious /
+        # afterPrevious ride along. Positions: 0.1 0.2 | 1.0 | 2.0 2.1 | clamp 2.1
+        expect(seen.join(" ")).to_equal("0.1 0.2 1.0 2.0 2.1 2.1")
+
+    it "steps_back_into_the_previous_slides_last_build_and_clamps_at_the_start":
+        # @req REQ-WP14-011
+        step("Present from the last build of C (2.1)")
+        var app = _deck_app()
+        app.navigate_slide(2)
+        app.present_next()
+        expect(_pos(app)).to_equal("2.1")
+        step("Press prev six times")
+        var seen: [text] = []
+        var i = 0
+        while i < 6:
+            app.present_prev()
+            seen.push(_pos(app))
+            i = i + 1
+        # @capture(text): presenter positions slide.step after each prev
+        step("Verify prev lands on B's last step (0 builds) then A's last step (2)")
+        # oracle: prev from step 0 = previous slide at its click count; A=2, B=0
+        expect(seen.join(" ")).to_equal("2.0 1.0 0.2 0.1 0.0 0.0")
+
+    it "visits_exactly_slides_plus_clicks_positions_forward":
+        # @req REQ-WP14-012
+        step("Count the distinct positions reached by pressing next until it stops moving")
+        var app = _deck_app()
+        var positions: [text] = [_pos(app)]
+        var moved = true
+        while moved:
+            val before = _pos(app)
+            app.present_next()
+            moved = _pos(app) != before
+            if moved:
+                positions.push(_pos(app))
+        # oracle: one position per slide at step 0 plus one per onClick group:
+        # 3 slides + (2 + 0 + 1) clicks = 6
+        expect(positions.len()).to_equal(3 + sequence_click_count(_builds_two_clicks()) + sequence_click_count(_builds_one_click()))
+        expect(positions.len()).to_equal(6)
+
+describe "slides presenter: position stays valid under edits":
+    it "stays_on_the_shown_slide_and_step_when_an_earlier_slide_is_deleted":
+        # @req REQ-WP14-013
+        step("Present C at step 1, then delete A")
+        var app = _deck_app()
+        app.navigate_slide(2)
+        app.present_next()
+        val shown_id = app.presentation.slides[2].id
+        app.delete_slide(0)
+        # @capture(text): position and shown slide id after deleting slide 0
+        step("Verify the presenter still shows C at step 1, now at index 1")
+        expect(_pos(app)).to_equal("1.1")
+        expect(app.presentation.slides[app.presentation.active_slide].id).to_equal(shown_id)
+
+    it "restarts_at_step_zero_when_the_shown_slide_is_deleted":
+        # @req REQ-WP14-013
+        step("Present A at its last step (0.2), then delete A")
+        var app = _deck_app()
+        app.present_next()
+        app.present_next()
+        expect(_pos(app)).to_equal("0.2")
+        app.delete_slide(0)
+        step("Verify the presenter is on B (no builds) at step 0")
+        # oracle: B has 0 clicks, so any step > 0 would be outside [0, clicks]
+        expect(_pos(app)).to_equal("0.0")
+        expect(_title(app.presentation.slides[0])).to_equal("B")
+
+describe "slides deck: reorder":
+    it "moves_a_slide_and_keeps_the_presenter_on_the_same_slide":
+        # @req REQ-WP14-014
+        step("Present A at step 1, then move A from index 0 to index 2")
+        var app = _deck_app()
+        app.present_next()
+        val ids_before = _ids(app)
+        app.move_slide(0, 2)
+        # @capture(text): titles, ids and position after the move
+        step("Verify order B,C,A, same id multiset, presenter on A (index 2) at step 1")
+        expect(_titles(app.presentation.slides)).to_equal("B,C,A")
+        expect(_ids(app)).to_equal("slide2,slide3,slide1")
+        expect(ids_before).to_equal("slide1,slide2,slide3")
+        expect(_pos(app)).to_equal("2.1")
+        expect(app.modified).to_equal(true)
+
+    it "shifts_the_shown_slide_index_when_another_slide_moves_across_it":
+        # @req REQ-WP14-014
+        step("Present B (index 1), move C from 2 to 0")
+        var app = _deck_app()
+        app.navigate_slide(1)
+        app.move_slide(2, 0)
+        # oracle: C inserted before B -> B's index 1 + 1 = 2
+        expect(_titles(app.presentation.slides)).to_equal("C,A,B")
+        expect(_pos(app)).to_equal("2.0")
+        step("Move A (index 1) to 2, past B")
+        app.move_slide(1, 2)
+        # oracle: A removed before B -> B shifts down to 1
+        expect(_titles(app.presentation.slides)).to_equal("C,B,A")
+        expect(_pos(app)).to_equal("1.0")
+
+    it "ignores_out_of_range_and_identity_moves_without_changing_state":
+        # @req REQ-WP14-015
+        step("Try moves -1->1, 0->3, 3->0 and 1->1 on a saved deck")
+        var app = _deck_app()
+        app.move_slide(-1, 1)
+        app.move_slide(0, 3)
+        app.move_slide(3, 0)
+        app.move_slide(1, 1)
+        step("Verify order, position and modified flag are untouched")
+        expect(_titles(app.presentation.slides)).to_equal("A,B,C")
+        expect(_pos(app)).to_equal("0.0")
+        expect(app.modified).to_equal(false)
+
+describe "slides deck: builds persist through save/load":
+    it "round_trips_a_reordered_deck_with_its_builds":
+        # @req REQ-WP14-016
+        step("Move A to the end, attach notes to it, save to deck text and load it back")
+        var app = _deck_app()
+        app.move_slide(0, 2)
+        var slides = app.presentation.slides
+        slides[2] = set_slide_notes(slides[2], "speaker A")
+        val saved = deck_to_text(slides)
+        val back = parse_deck(saved)
+        # @capture(text): saved deck text
+        step("Verify order, notes and every build step field survive")
+        expect(back.len()).to_equal(3)
+        expect(_titles(back)).to_equal("B,C,A")
+        expect(back[2].notes).to_equal("speaker A")
+        expect(back[0].builds.steps.len()).to_equal(0)
+        expect(sequence_click_count(back[1].builds)).to_equal(1)
+        expect(sequence_click_count(back[2].builds)).to_equal(2)
+        val s = back[2].builds.steps[1]
+        expect("{s.target_id} {s.effect} {s.category} {s.trigger} {s.duration_ms} {s.delay_ms}").to_equal("body1 flyIn entrance withPrevious 300 100")
+        step("Verify a second save is byte-identical (stable format)")
+        expect(deck_to_text(back)).to_equal(saved)
+
+    it "loads_an_old_deck_without_build_lines_with_zero_builds":
+        # @req REQ-WP14-017
+        step("Parse a deck written before builds existed")
+        val back = parse_deck("Old\nbody\n@notes: n\n---\nTwo\n@transition: fade")
+        step("Verify no slide has builds, and saving it writes no @build: line")
+        expect(back.len()).to_equal(2)
+        expect(back[0].builds.steps.len()).to_equal(0)
+        expect(back[1].builds.steps.len()).to_equal(0)
+        expect(deck_to_text(back).contains("@build:")).to_equal(false)
+
+    it "reports_builds_as_dropped_on_pptx_export_but_kept_by_deck":
+        # @req REQ-WP14-018
+        step("Ask which features a deck with builds would lose per format")
+        val app = _deck_app()
+        # oracle: deck writes `@build:` lines; the pptx exporter writes no <p:timing>
+        expect(slides_dropped_features(app.presentation.slides, "pptx").contains("animation_builds")).to_equal(true)
+        expect(slides_dropped_features(app.presentation.slides, "deck").contains("animation_builds")).to_equal(false)
