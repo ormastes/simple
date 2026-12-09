@@ -1,7 +1,7 @@
 # Editor Workspace — reusable workspace folders and settings model.
 
 use std.editor.core.path_text.*
-use std.io_runtime.{file_read}
+use std.io_runtime.{file_read, file_read_result, file_exists}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 
 struct WorkspaceFolder:
@@ -35,6 +35,49 @@ fn workspace_load(root_path: text) -> WorkspaceConfig:
 
 fn workspace_save(config: WorkspaceConfig) -> bool:
     file_atomic_write(config.storage_path, workspace_to_sdn(config))
+
+# Key of a top-level `key = value` line; "" for comments, blank, indented
+# (nested) or `=`-less lines.
+fn workspace_line_key(line: text) -> text:
+    if line == "" or line.starts_with(" ") or line.starts_with("\t") or line.starts_with("#"):
+        return ""
+    val parts = line.split("=")
+    if parts.len() < 2:
+        return ""
+    parts[0].trim()
+
+# Update (or append) ONE top-level setting in the workspace file, keeping
+# every other line byte-for-byte (comments, nested lists, CRLF endings).
+# Unlike workspace_save, which regenerates the file from parsed settings,
+# this never drops user content. It refuses to write -- leaving the file
+# untouched -- when the existing file cannot be read or decoded, or when the
+# key appears on more than one top-level line.
+fn workspace_patch_setting(root_path: text, key: text, value: text) -> Result<text, text>:
+    val path = workspace_new(root_path).storage_path
+    var content = "workspace \"" + root_path + "\"\n"
+    if file_exists(path):
+        match file_read_result(path):
+            case Ok(item): content = item
+            case Err(error): return Err("cannot read {path} ({error}); not overwritten")
+    var out: [text] = []
+    var hits = 0
+    for line in content.split("\n"):
+        if workspace_line_key(line) == key:
+            hits = hits + 1
+            val cr = if line.ends_with("\r"): "\r" else: ""
+            out.push(key + " = " + value + cr)
+        else:
+            out.push(line)
+    if hits > 1:
+        return Err("{path} sets '{key}' on {hits} lines; not overwritten")
+    var updated = out.join("\n")
+    if hits == 0:
+        if updated != "" and not updated.ends_with("\n"):
+            updated = updated + "\n"
+        updated = updated + key + " = " + value + "\n"
+    if not file_atomic_write(path, updated):
+        return Err("could not write {path}")
+    Ok(path)
 
 fn workspace_get_setting(config: WorkspaceConfig, key: text, default_value: text) -> text:
     for setting in config.settings:
@@ -80,4 +123,4 @@ fn workspace_to_sdn(config: WorkspaceConfig) -> text:
 
 export WorkspaceFolder, WorkspaceSetting, WorkspaceConfig
 export workspace_new, workspace_load, workspace_save, workspace_get_setting, workspace_set_setting
-export workspace_parse_settings, workspace_to_sdn
+export workspace_parse_settings, workspace_to_sdn, workspace_line_key, workspace_patch_setting

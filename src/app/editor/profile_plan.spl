@@ -9,7 +9,8 @@
 # `onProfile:studio`. Any other name is an explicit error with no steps.
 
 use app.editor.editor_controller.{EditorController}
-use std.editor.core.workspace.{workspace_load, workspace_save, workspace_get_setting, workspace_set_setting}
+use std.editor.core.workspace.{workspace_load, workspace_get_setting, workspace_patch_setting}
+use std.io_runtime.{is_dir}
 use app.llm_caret.workbench.key_resolver.{KeyFocus}
 use app.llm_caret.workbench.session_source.{publish_live_focus, live_selected_provider}
 
@@ -31,16 +32,18 @@ fn profile_activation_plan(profile: text) -> ProfilePlan:
     ProfilePlan(ok: false, steps: [], error: "unknown profile '{profile}' (expected editor, caret or studio)")
 
 # The chosen profile is a workspace setting (`ide.profile`) of the existing
-# WorkspaceConfig owner, saved through its atomic writer. An unknown name is
-# refused before anything is written.
+# workspace owner, patched in place (every other line of the file is kept)
+# through its atomic writer. An unknown name, or a root that is not an
+# existing directory, is refused before anything is written.
 fn profile_persist(root_path: text, profile: text) -> Result<text, text>:
     val plan = profile_activation_plan(profile)
     if not plan.ok:
         return Err(plan.error)
-    val config = workspace_set_setting(workspace_load(root_path), "ide.profile", profile)
-    if not workspace_save(config):
-        return Err("could not write {config.storage_path}")
-    Ok(profile)
+    if root_path == "" or not is_dir(root_path):
+        return Err("workspace root '{root_path}' is not an existing directory")
+    match workspace_patch_setting(root_path, "ide.profile", profile):
+        case Ok(_): Ok(profile)
+        case Err(error): Err(error)
 
 # The persisted profile, or "editor" when none (or an unknown one) is stored.
 fn profile_restore(root_path: text) -> text:

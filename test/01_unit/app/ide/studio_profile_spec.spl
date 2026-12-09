@@ -28,7 +28,7 @@ use std.spec.step
 use std.spec.{describe, it, expect}
 use std.editor.core.session.{EditSession}
 use std.editor.extensions.builtin.game_studio_ext.{game_studio_ext_load}
-use std.io_runtime.{dir_create_all, getpid, time_now_unix_micros, env_get_or}
+use std.io_runtime.{dir_create_all, dir_exists, getpid, time_now_unix_micros, env_get_or, file_write, file_read_result, file_write_bytes, file_read_bytes}
 use app.editor.editor_controller.{EditorController}
 use app.editor.profile_plan.{profile_names, profile_activation_plan, profile_apply, profile_persist, profile_restore}
 
@@ -156,3 +156,49 @@ describe "game studio IDE profile":
         profile_apply(ctrl, profile_restore(root))
         for id in STUDIO_COMMANDS:
             expect(ctrl.extension_host.command_registered(id)).to_equal(true)
+
+    it "a profile save keeps comments and nested lists, changing only the profile line":
+        # @req REQ-GAP14-006
+        step("write a hand-edited workspace file")
+        val root = gs14_fresh_root("keep")
+        dir_create_all(root + "/.simple-editor")
+        val path = root + "/.simple-editor/workspace.sdn"
+        val head = "# my workspace — keep me\nworkspace \"" + root + "\"\nfolders:\n  - a\n  - b\n  ide.profile = nested\ntheme = dark\r\n"
+        expect(file_write(path, head + "ide.profile = caret\n# trailing note\n")).to_equal(true)
+        step("persist studio")
+        expect(profile_persist(root, "studio").is_ok()).to_equal(true)
+        val after = file_read_result(path)
+        # @capture(after)
+        # oracle: every byte except the one top-level ide.profile line is unchanged
+        expect(after.is_ok()).to_equal(true)
+        expect(after.unwrap()).to_equal(head + "ide.profile = studio\n# trailing note\n")
+        expect(profile_restore(root)).to_equal("studio")
+        step("a file without the key gets exactly one appended line")
+        val root2 = gs14_fresh_root("append")
+        dir_create_all(root2 + "/.simple-editor")
+        val path2 = root2 + "/.simple-editor/workspace.sdn"
+        expect(file_write(path2, "# only a comment\nfolders:\n  - x")).to_equal(true)
+        expect(profile_persist(root2, "caret").is_ok()).to_equal(true)
+        expect(file_read_result(path2).unwrap()).to_equal("# only a comment\nfolders:\n  - x\nide.profile = caret\n")
+
+    it "refuses to overwrite a workspace file it cannot read and never invents a root":
+        # @req REQ-GAP14-007
+        step("undecodable workspace file is refused and left untouched")
+        val root = gs14_fresh_root("unreadable")
+        dir_create_all(root + "/.simple-editor")
+        val path = root + "/.simple-editor/workspace.sdn"
+        val raw: [u8] = [0xffu8, 0xfeu8, 0x80u8, 0x0au8]
+        expect(file_write_bytes(path, raw)).to_equal(true)
+        val refused = profile_persist(root, "studio")
+        # @capture(refused)
+        expect(refused.is_err()).to_equal(true)
+        expect(file_read_bytes(path)).to_equal(raw)
+        step("a directory in place of the file is refused")
+        val root2 = gs14_fresh_root("dirfile")
+        dir_create_all(root2 + "/.simple-editor/workspace.sdn")
+        expect(profile_persist(root2, "studio").is_err()).to_equal(true)
+        expect(dir_exists(root2 + "/.simple-editor/workspace.sdn")).to_equal(true)
+        step("a missing root is refused and nothing is created")
+        val missing = gs14_fresh_root("gone") + "/does/not/exist"
+        expect(profile_persist(missing, "studio").is_err()).to_equal(true)
+        expect(dir_exists(missing)).to_equal(false)
