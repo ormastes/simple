@@ -175,3 +175,45 @@ A tiny, explicitly synthetic historical checkout regression proves the actual
 workflow source-load/checkout/formatter call works even when the target lacks
 the new function; no real release query or build was attempted. The new
 matrix-list and existing shard SHS selftests passed. [Parity receipt](completion_c2_platform_matrix_list_2026-12-09.sdn).
+
+### Executed publish-side planned shard wire decoder port
+
+The platform-wide tools RC publish job's inline Python JSON-to-row decoder
+is replaced by a strict SHS/awk parser of the already admitted matrix wire.
+It consumes the planner's sequential string IDs and JSON-safe CSV tool keys,
+accepts JSON whitespace/key order, buffers rows until the whole object array
+validates, and emits the same `id tools` rows. Numeric/escaped/duplicate or
+out-of-sequence IDs, extra/missing fields, unsafe/empty tool keys and malformed
+JSON are refused without partial output. These are outside the actual
+planner contract; do not infer general-purpose JSON support. No new jq or
+Python runtime dependency is introduced.
+
+The publish job checks out the selected historical target in its root as
+before. A separate sparse checkout pinned to `github.workflow_sha` owns the
+wire decoder, so the target need not contain the new function. The new SHS
+selftest simulates separate revisions in a tiny local Git fixture and executes
+the actual merge run block; it does not claim a hosted Actions checkout.
+The existing resolver selftests now select the exact pre-checkout source line
+rather than matching both resolver and publish source paths.
+
+From baseline `7b9a133e6147`, workflow blob `28cd9ee5e50c`, thirteen direct
+historical/current decoder comparisons matched exact stdout/exit (eight valid
+including empty array, reversed keys and multi-digit IDs; five malformed
+JSON cases). Twelve actual historical/current merge run-block fixture
+comparisons matched exit, stdout and every generated path and file's bytes:
+complete/partial/all-missing, symlink receipt, multi-platform, invalid count,
+source/compiler/platform mismatches, over-count, empty and malformed plan.
+Six outcomes succeeded and six refused, preserving the older merge behavior
+including no aggregate receipt when all shard receipts are absent. Finished
+artifact/sidecar and incomplete-artifact filtering were exercised. Nine
+additional out-of-contract parser controls emitted no partial rows. All three
+related SHS selftests passed. [Parity receipt](completion_c2_platform_shard_merge_decoder_2026-12-09.sdn).
+No artifact download, release publication or native build was attempted.
+
+The remaining inline Python body in these eleven workflow roots is the
+Windows-only symlink checkout diagnostic in `rust-bootstrap-multiplatform.yml`.
+Its Python `lstat`/`is_symlink`/`readlink`, raw worktree/blob bytes and Windows
+Git `core.symlinks` evidence need actual Windows fixture parity; a Linux
+replacement is not a qualification of that OS-specific diagnostic. Separate
+Python scripts, test-oracle runners and dynamically reached commands remain
+outside these inline-body migration receipts.

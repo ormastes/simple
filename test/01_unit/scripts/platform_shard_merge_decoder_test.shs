@@ -1,0 +1,98 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
+fail() { echo "platform_shard_merge_decoder_test: $*" >&2; exit 1; }
+. "$ROOT/scripts/release/platform-tool-shards.shs"
+
+matrix=$(tool_shards_json caret,cs,devhub 2)
+expected=$(printf '1 caret,cs\n2 devhub')
+[ "$(printf '%s' "$matrix" | platform_shard_rows)" = "$expected" ] || fail 'planner/decoder roundtrip'
+[ "$(printf ' [ { "tools": "caret,cs",\n"id": "1" } ] ' | platform_shard_rows)" = '1 caret,cs' ] || fail 'JSON whitespace/key order'
+[ -z "$(printf '%s' '[]' | platform_shard_rows)" ] || fail 'empty array'
+for invalid in \
+    '' '[{"id":"1","tools":"caret"},]' \
+    '[{"id":"1","tools":"caret"},{"id":"1","tools":"cs"}]' \
+    '[{"id":"1","tools":"caret"},{"id":"3","tools":"cs"}]' \
+    '[{"id":"1","tools":"caret"},{"id":"2"}]' \
+    '[{"id":"1","id":"2"}]' \
+    '[{"id":"../bad","tools":"caret"}]' \
+    '[{"id":"1","tools":"caret,,cs"}]' \
+    '[{"id":"1","tools":"bad key"}]' \
+    '[{"id":1,"tools":"caret"}]' \
+    '[{"id":"1","tools":"caret","extra":"x"}]' \
+    '[{"id":"\u0031","tools":"caret"}]' '[] []'; do
+    rc=0
+    result=$(printf '%s' "$invalid" | platform_shard_rows 2>/dev/null) || rc=$?
+    [ "$rc" -eq 1 ] || fail "invalid matrix exit $rc"
+    [ -z "$result" ] || fail 'invalid matrix emitted partial rows'
+done
+
+# Simulate separate workflow-owner and historical target checkouts in an
+# isolated tiny Git repo; execute the actual workflow merge run block.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+git init -q "$tmp/repo"
+cd "$tmp/repo"
+git config user.name fixture
+git config user.email fixture@invalid
+printf 'historical target\n' > README.md
+git add README.md
+git -c commit.gpgsign=false commit -qm historical
+TARGET_COMMIT=$(git rev-parse HEAD)
+mkdir -p scripts/release
+cp "$ROOT/scripts/release/platform-tool-shards.shs" scripts/release/
+git add scripts
+git -c commit.gpgsign=false commit -qm workflow
+WORKFLOW_COMMIT=$(git rev-parse HEAD)
+git checkout -q --detach "$TARGET_COMMIT"
+owner=build/platform-tools/workflow-owner
+mkdir -p "$owner"
+git archive "$WORKFLOW_COMMIT" scripts/release/platform-tool-shards.shs | tar -xf - -C "$owner"
+[ ! -e scripts/release/platform-tool-shards.shs ] || fail 'historical target owns decoder'
+[ -f "$owner/scripts/release/platform-tool-shards.shs" ] || fail 'workflow owner decoder missing'
+
+workflow="$ROOT/.github/workflows/platform-wide-tools-rc.yml"
+owner_step=$(sed -n '/^      - name: Checkout workflow-owned shard decoder$/,/^      - name: Download platform tools artifacts$/p' "$workflow")
+printf '%s\n' "$owner_step" | grep -Fq 'ref: ${{ github.workflow_sha }}' || fail 'decoder is not pinned to workflow SHA'
+printf '%s\n' "$owner_step" | grep -Fq 'path: build/platform-tools/workflow-owner' || fail 'decoder checkout path'
+printf '%s\n' "$owner_step" | grep -Fq 'sparse-checkout: scripts/release/platform-tool-shards.shs' || fail 'decoder sparse source path'
+printf '%s\n' "$owner_step" | grep -Fq 'persist-credentials: false' || fail 'decoder checkout credentials'
+sed -n '/^      - name: Merge shard artifacts into one receipt per platform$/,/^      - name: Select immutable tools RC tag$/p' "$workflow" |
+    sed -n '/^        run: |$/,$p' | sed '1d;$d;s/^          //' > "$tmp/merge.sh"
+# Only the first shard has a receipt; the absent second shard must count as
+# failed rather than disappearing from the merged planned total.
+sdir=build/platform-tools/shards/platform-tools-linux-x86_64-s1
+mkdir -p "$sdir/bin" "$sdir/lib"
+cat > "$sdir/receipt.sdn" <<'RECEIPT'
+source_revision: fixture
+compiler_sha256: compiler
+platform: linux-x86_64
+overall_status: ok
+tool_ok_count: 2
+tool_fail_count: 0
+tool_total_count: 2
+tools:
+  - tool: caret
+    status: ok
+  - tool: cs
+    status: ok
+RECEIPT
+printf 'finished\n' > "$sdir/bin/caret"
+printf 'digest\n' > "$sdir/bin/caret.sha256"
+printf 'unfinished\n' > "$sdir/bin/partial"
+printf 'library\n' > "$sdir/lib/libfixture.a"
+printf 'digest\n' > "$sdir/lib/libfixture.a.sha256"
+PLATFORMS_CSV=linux-x86_64 TOOL_SHARDS_JSON="$matrix" bash "$tmp/merge.sh"
+dst=build/platform-tools/in/platform-tools-linux-x86_64
+for line in 'overall_status: partial' 'tool_ok_count: 2' 'tool_fail_count: 1' 'tool_total_count: 3' '    status: missing_shard_receipt'; do
+    grep -Fxq "$line" "$dst/receipt.sdn" || fail "missing receipt line: $line"
+done
+[ -f "$dst/bin/caret" ] || fail 'finished artifact missing'
+[ ! -e "$dst/bin/partial" ] || fail 'unfinished artifact copied'
+[ -f "$dst/lib/libfixture.a" ] || fail 'library artifact missing'
+
+rc=0
+PLATFORMS_CSV=linux-x86_64 TOOL_SHARDS_JSON='[{"id":"1","tools":"caret"},{"id":"2"}]' bash "$tmp/merge.sh" >"$tmp/refusal.log" 2>&1 || rc=$?
+[ "$rc" -eq 1 ] || fail "invalid merge matrix exit $rc"
+[ ! -s build/platform-tools/shards.txt ] || fail 'invalid merge retained partial shard rows'
+echo 'platform_shard_merge_decoder_test: PASS'

@@ -64,3 +64,64 @@ platform_list_json() (
     }
   '
 )
+
+# Decode the matrix planner's admitted JSON wire: an array of two-field
+# objects with sequential string IDs and JSON-safe comma-separated tool keys.
+# This is not a general JSON parser; escapes/numeric IDs/extra fields are not
+# emitted by tool_shards_json. Buffer all rows until the entire wire validates.
+platform_shard_rows() (
+  [ "$#" -eq 0 ] || { echo 'platform shard rows read the matrix JSON on stdin' >&2; exit 2; }
+  LC_ALL=C
+  export LC_ALL
+  awk '
+    { if (NR > 1) source = source "\n"; source = source $0 }
+    function reject() { print "invalid planned shard matrix" > "/dev/stderr"; exit 1 }
+    function whitespace() {
+      while (pos <= size && substr(source, pos, 1) ~ /[ \t\r\n]/) pos++
+    }
+    function peek() { whitespace(); return substr(source, pos, 1) }
+    function take(ch) { if (peek() != ch) reject(); pos++ }
+    function quoted(    start, ch) {
+      take("\"")
+      start = pos
+      while (pos <= size) {
+        ch = substr(source, pos, 1)
+        if (ch == "\"") {
+          pos++
+          return substr(source, start, pos - start - 1)
+        }
+        if (ch == "\\") reject()
+        pos++
+      }
+      reject()
+    }
+    END {
+      pos = 1
+      size = length(source)
+      count = 0
+      take("[")
+      if (peek() != "]") {
+        while (1) {
+          take("{")
+          first = quoted(); take(":"); first_value = quoted()
+          take(",")
+          second = quoted(); take(":"); second_value = quoted()
+          take("}")
+          if (first == "id" && second == "tools") { id = first_value; tools = second_value }
+          else if (first == "tools" && second == "id") { tools = first_value; id = second_value }
+          else reject()
+          count++
+          if (id !~ /^[1-9][0-9]*$/ || id != sprintf("%d", count)) reject()
+          if (tools !~ /^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*$/) reject()
+          rows = rows id " " tools "\n"
+          if (peek() == "]") break
+          take(",")
+        }
+      }
+      take("]")
+      whitespace()
+      if (pos <= size) reject()
+      printf "%s", rows
+    }
+  '
+)
