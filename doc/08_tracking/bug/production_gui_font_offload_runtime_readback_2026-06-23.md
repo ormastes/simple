@@ -92,3 +92,10 @@ Re-verified on Linux aarch64 (`NVIDIA GB10`, driver `580.173.02`):
 ## 2026-12-08 ARM64 Linux verification (A3-V2)
 
 - **Status:** `wait-verify` — provenance contract PASS, `check-cuda-generated-2d-readback.shs --self-test` PASS, all 4 engine2d specs PASS (4/4, 8/8, 7/7, 2/2); live `check-production-gui-font-offload-evidence.shs` exits 1 (`simple-bin-missing`); awaits self-hosted binary + live GPU CUDA readback.
+
+## 2026-12-09 GB10 CUDA generated 2D readback verification (Wave 3)
+
+- Added CUDA SDK include auto-detection (`-I"${CUDA_PATH:-${CUDA_HOME:-/usr/local/cuda}}/include"`) to `scripts/check/check-cuda-generated-2d-readback.shs` so the driver C harness compiles on CUDA hosts where `<cuda.h>` lives under `/usr/local/cuda/include`.
+- `sh scripts/check/check-cuda-generated-2d-readback.shs --self-test`: PASS (`self_test_status=pass`).
+- Live GB10 (`aarch64`, `NVIDIA GB10`, `nvcc` 13.0): `SIMPLE_LIB=src SIMPLE_BIN=bin/local/simple PATH="/usr/local/cuda/bin:$PATH" sh scripts/check/check-cuda-generated-2d-readback.shs`: **PASS** (`check-cuda-generated-2d-readback: PASS — 64 pixel(s) compared on device, 0 mismatch(es), reason=readback-pixels-matched`; `alpha=273901410720`, `scroll=113540`).
+- Status remains `wait-verify` pending deployed non-seed self-hosted `bin/simple` for `scripts/check/check-production-gui-font-offload-evidence.shs`.
