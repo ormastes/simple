@@ -566,7 +566,7 @@ pub fn named_fn_value_targets(mir: &crate::mir::MirModule) -> Vec<String> {
 /// JIT stamps these on the closure `GlobalLoad` builds.
 pub fn record_named_fn_value_facts(mir: &crate::mir::MirModule, functions: &mut [MirFunction]) {
     let is_float = |ty: TypeId| matches!(ty, TypeId::F32 | TypeId::F64);
-    let facts: Vec<(String, crate::mir::LambdaBoundaryFacts)> = named_fn_value_targets(mir)
+    let facts: std::collections::HashMap<String, crate::mir::LambdaBoundaryFacts> = named_fn_value_targets(mir)
         .into_iter()
         .filter_map(|name| {
             let target = functions.iter().find(|f| f.name == name)?;
@@ -580,19 +580,21 @@ pub fn record_named_fn_value_facts(mir: &crate::mir::MirModule, functions: &mut 
     if facts.is_empty() {
         return;
     }
+    // One pass over each function's instructions.
     for func in functions.iter_mut().filter(|f| f.closure_box_releases) {
-        let loaded: Vec<&(String, crate::mir::LambdaBoundaryFacts)> = facts
-            .iter()
-            .filter(|(name, _)| {
-                func.blocks.iter().any(|block| {
-                    block.instructions.iter().any(
-                        |inst| matches!(inst, crate::mir::MirInst::GlobalLoad { global_name, .. } if global_name == name),
-                    )
-                })
-            })
-            .collect();
-        for (name, f) in loaded {
-            func.lambda_boundary_facts.insert(name.clone(), f.clone());
+        let mut loaded: Vec<String> = Vec::new();
+        for block in &func.blocks {
+            for inst in &block.instructions {
+                if let crate::mir::MirInst::GlobalLoad { global_name, .. } = inst {
+                    if facts.contains_key(global_name) && !loaded.contains(global_name) {
+                        loaded.push(global_name.clone());
+                    }
+                }
+            }
+        }
+        for name in loaded {
+            let f = facts[&name].clone();
+            func.lambda_boundary_facts.insert(name, f);
         }
     }
 }
