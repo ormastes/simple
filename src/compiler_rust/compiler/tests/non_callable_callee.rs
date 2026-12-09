@@ -763,6 +763,9 @@ fn a_literal_on_any_return_path_must_fit_the_result() {
         "fn h(x: i64):\n    if x > 3:\n        5000000000\n    else:\n        7\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 9)\n"
     ));
     assert_type_mismatch(&format!(
+        "fn h(x: i64):\n    match x:\n        case 1: 7\n        case _: 5000000000\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 9)\n"
+    ));
+    assert_type_mismatch(&format!(
         "fn h(x: i64):\n    while x > 3:\n        return 5000000000\n    7\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 9)\n"
     ));
     // declared result
@@ -772,6 +775,9 @@ fn a_literal_on_any_return_path_must_fit_the_result() {
         "    return 5000000000\n",
         "    if x > 3:\n        5000000000\n    else:\n        7\n",
         "    if x > 3:\n        7\n    elif x > 1:\n        -5000000000\n    else:\n        8\n",
+        "    match x:\n        case 1: 7\n        case _: 5000000000\n",
+        "    match x:\n        case 1: 5000000000\n        case _: 7\n",
+        "    match x:\n        case 1:\n            return 5000000000\n        case _: 7\n",
     ] {
         assert_type_mismatch(&format!("fn f(x: i64) -> i32:\n{body}\nfn main() -> i64:\n    val t = f(9)\n    t + 1\n"));
     }
@@ -785,14 +791,20 @@ fn a_literal_on_any_return_path_must_fit_the_result() {
         (format!("fn h(x: i64):\n    if x > 3:\n        return 5000000000\n    7\n\n{into_i64}\nfn main() -> i64:\n    apply(h, 9) - 4999999000\n").as_str(), 1001),
         ("fn f(x: i64) -> i32:\n    if x > 3:\n        return 2147483647\n    -2147483648\n\nfn main() -> i64:\n    val a: i64 = f(9)\n    val b: i64 = f(1)\n    a + b\n", -1),
         ("fn f(x: i64) -> i64:\n    if x > 3:\n        return 5000000000\n    7\n\nfn main() -> i64:\n    f(9) - 4999999000\n", 1000),
+        ("fn f(x: i64) -> i32:\n    match x:\n        case 1: 2147483647\n        case _: 7\n\nfn main() -> i64:\n    val t: i64 = f(9)\n    t\n", 7),
         ("fn f(x: i64) -> u8:\n    if x > 3:\n        return 255\n    0\n\nfn main() -> i64:\n    val t: i64 = f(9)\n    t\n", 255),
         ("fn f(x: i64) -> f64:\n    if x > 3:\n        return 5\n    2.5\n\nfn main() -> i64:\n    (f(9) * 2.0) as i64\n", 10),
     ]);
-    // a negated in-range literal on an if/else tail: lowered (no E1003) and
-    // returned by the interpreter. Not compared on this harness's JIT, which
-    // reads the i32 result of `main`'s `t + 1` zero-extended (4294967290);
-    // `simple run --mode=jit` prints -6.
+    // a negated in-range literal on an if/else tail: lowered (no E1003),
+    // returned by the interpreter, and read back as -7 by this harness's JIT.
+    // `t + 1` is not compared on this harness: its bare hir::lower ->
+    // lower_to_mir -> JIT pipeline gives 4294967290 for `val t: i64 = f(9)`
+    // then `t + 1` with `f -> i32` returning -7 (todo 1134), while
+    // `SIMPLE_JIT_STRICT=1 simple run --mode=jit` gives -6.
     let neg_tail = "fn f(x: i64) -> i32:\n    if x > 3:\n        -7\n    else:\n        7\n\nfn main() -> i64:\n    val t: i64 = f(9)\n    t + 1\n";
     lower(neg_tail).expect("an in-range negated literal lowers");
     assert_eq!(interp_run(neg_tail), Ok(-6));
+    let neg_tail_eq = "fn f(x: i64) -> i32:\n    if x > 3:\n        -7\n    else:\n        7\n\nfn main() -> i64:\n    val t: i64 = f(9)\n    if t == -7:\n        1\n    else:\n        0\n";
+    check_both(&[(neg_tail_eq, 1)]);
 }
+
