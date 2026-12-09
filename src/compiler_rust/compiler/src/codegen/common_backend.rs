@@ -868,6 +868,10 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             // module to the interpreter.
             | "rt_value_unbox_int"
             | "rt_value_as_float"
+            // Todo 1124: the indirect-call door and `UnboxFloat` free a
+            // closure-boundary f64 box the callee consumed; neither is a MIR
+            // call node, so the symbol must be declared without one.
+            | "rt_float_release_fresh"
             // Runtime-facing closure convention (2026-08-21): ClosureCreate now
             // allocates a real `HeapObjectType::Closure` via rt_closure_new and
             // seats its captures with rt_closure_set_capture; the outlined body

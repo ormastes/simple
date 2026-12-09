@@ -2835,6 +2835,45 @@ impl LlvmBackend {
                         "to_u32" | "to_i32" => self.context_ref().i32_type(),
                         _ => self.context_ref().i64_type(),
                     };
+                    let is_signed = matches!(method, "to_i8" | "to_i16" | "to_i32" | "to_i64" | "to_int");
+                    let recv_hir_ty = vreg_types.get(receiver).copied();
+                    let hir_float = matches!(recv_hir_ty, Some(crate::hir::TypeId::F32 | crate::hir::TypeId::F64));
+                    let float_val_opt = match recv_val {
+                        inkwell::values::BasicValueEnum::FloatValue(fv) => Some(fv),
+                        inkwell::values::BasicValueEnum::IntValue(iv) if hir_float => {
+                            let w = iv.get_type().get_bit_width();
+                            if recv_hir_ty == Some(crate::hir::TypeId::F32) && w == 32 {
+                                Some(
+                                    builder
+                                        .build_bit_cast(iv, self.context_ref().f32_type(), "mcall_i32_to_f32")
+                                        .map_err(|e| crate::error::factory::llvm_build_failed("bitcast i32->f32", &e))?
+                                        .into_float_value(),
+                                )
+                            } else if w == 64 {
+                                Some(
+                                    builder
+                                        .build_bit_cast(iv, self.context_ref().f64_type(), "mcall_i64_to_f64")
+                                        .map_err(|e| crate::error::factory::llvm_build_failed("bitcast i64->f64", &e))?
+                                        .into_float_value(),
+                                )
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(fv) = float_val_opt {
+                        let converted = if is_signed {
+                            builder.build_float_to_signed_int(fv, int_type, "method_fptosi")
+                        } else {
+                            builder.build_float_to_unsigned_int(fv, int_type, "method_fptoui")
+                        }
+                        .map_err(|e| crate::error::factory::llvm_build_failed("float to_int method", &e))?;
+                        if let Some(d) = dest {
+                            vreg_map.insert(*d, converted.into());
+                        }
+                        return Ok(());
+                    }
                     // See the twin block in emitter.rs (`emit_method_call_static`)
                     // for the measured incident: `to_i64`/`to_int` on an
                     // already-i64-wide value coerces to itself, and a `text`

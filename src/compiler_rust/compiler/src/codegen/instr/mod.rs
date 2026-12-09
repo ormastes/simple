@@ -167,6 +167,13 @@ pub struct InstrContext<'a, M: Module> {
     /// the lambdas this function creates whose signature crosses a float, which
     /// an indirect call of that exact signature may enter through their raw body.
     pub float_closure_creates: &'a [closures_structs::FloatClosureCreate],
+    /// `closures_structs::closure_release_plan(func)`, computed once per
+    /// function (todo 1124): which f64 boxes an indirect call may free.
+    pub closure_release_plan: &'a closures_structs::ClosureReleasePlan,
+    /// Todo 1124: an indirect call whose `any` result is only read by the
+    /// `UnboxFloat` after it records, under its dest, the `i8` flag "the
+    /// callee answered a fresh box"; that `UnboxFloat` frees the box.
+    pub closure_result_release: &'a mut HashMap<VReg, cranelift_codegen::ir::Value>,
     /// Reverse map: VReg → local_index, for VRegs produced by Load from a local.
     /// Used by push codegen to store the new array pointer back to the local Variable.
     pub vreg_from_local: &'a mut HashMap<VReg, usize>,
@@ -377,6 +384,8 @@ impl<'a, M: Module> InstrContext<'a, M> {
             extra_var_base: 1000,
             implicit_param_slots: crate::codegen::shared::implicit_local_param_slots(func),
             float_closure_creates: &[],
+            closure_release_plan: Box::leak(Box::new(closures_structs::ClosureReleasePlan::default())),
+            closure_result_release: Box::leak(Box::new(HashMap::new())),
             vreg_from_local,
             func,
             entry_block,
@@ -1733,6 +1742,13 @@ pub fn compile_instruction<M: Module>(
             // Bug: doc/08_tracking/bug/native_dict_f64_get_nil_sentinel_collides_with_stored_3_2026-08-17.md
             let nil_f = builder.ins().f64const(f64::from_bits(3));
             let unboxed = builder.ins().select(is_nil, nil_f, unboxed);
+            // Todo 1124: this decode is the only reader of a closure call's
+            // result, and the callee answered a box nothing else holds.
+            if let Some(fresh) = ctx.closure_result_release.remove(value) {
+                if builder.func.dfg.value_type(val) == types::I64 {
+                    closures_structs::emit_release_if(ctx, builder, fresh, val);
+                }
+            }
             ctx.vreg_values.insert(*dest, unboxed);
         }
     }
