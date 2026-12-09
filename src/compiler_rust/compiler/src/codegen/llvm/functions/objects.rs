@@ -101,7 +101,7 @@ impl LlvmBackend {
                 .const_int(*offset as u64 + header_size, false);
             let field_ptr = unsafe { builder.build_gep(i8_type, struct_ptr, &[offset_val], "field_ptr") }
                 .map_err(|e| crate::error::factory::llvm_build_failed("gep", &e))?;
-            let llvm_field_ty = self.llvm_type(field_type)?;
+            let llvm_field_ty = self.field_slot_type(field_type)?;
             let coerced_field_val = self.coerce_value_to_type(field_val, Some(llvm_field_ty), builder)?;
             let typed_ptr = builder
                 .build_pointer_cast(
@@ -362,6 +362,24 @@ impl LlvmBackend {
         Ok(result)
     }
 
+    /// The LLVM type a struct field slot is stored and loaded with: its
+    /// declared float width for `f32`/`f64`, the runtime word otherwise.
+    /// `StructInit`, `FieldSet` and `FieldGet` must agree, or an `f32` field
+    /// written as an 8-byte f64 word reads back the low half (`P(f: 1.5).f`
+    /// = 0.0). Mirrors Cranelift's `coerce_to_field_type`.
+    #[cfg(feature = "llvm")]
+    pub(in crate::codegen::llvm) fn field_slot_type(
+        &self,
+        field_type: &crate::hir::TypeId,
+    ) -> Result<inkwell::types::BasicTypeEnum<'static>, CompileError> {
+        use crate::hir::TypeId as HirTypeId;
+        Ok(match *field_type {
+            HirTypeId::F64 => self.context_ref().f64_type().into(),
+            HirTypeId::F32 => self.context_ref().f32_type().into(),
+            _ => self.llvm_type(field_type)?,
+        })
+    }
+
     #[cfg(feature = "llvm")]
     pub(in crate::codegen::llvm) fn compile_field_get(
         &self,
@@ -412,12 +430,7 @@ impl LlvmBackend {
         // fields are stored packed by their *actual* declared type (see
         // llvm_type_mapper / CTypeMapper), so float-typed fields must be
         // loaded with the real float LLVM type, not the tagged-int type.
-        use crate::hir::TypeId as HirTypeId;
-        let llvm_field_ty: inkwell::types::BasicTypeEnum<'static> = match *field_type {
-            HirTypeId::F64 => self.context_ref().f64_type().into(),
-            HirTypeId::F32 => self.context_ref().f32_type().into(),
-            _ => self.llvm_type(field_type)?,
-        };
+        let llvm_field_ty = self.field_slot_type(field_type)?;
         let typed_ptr = builder
             .build_pointer_cast(
                 field_ptr,
@@ -469,7 +482,7 @@ impl LlvmBackend {
         let offset_val = self.context_ref().i32_type().const_int(byte_offset as u64, false);
         let field_ptr = unsafe { builder.build_gep(i8_type, base_ptr, &[offset_val], "field_ptr") }
             .map_err(|e| crate::error::factory::llvm_build_failed("gep", &e))?;
-        let llvm_field_ty = self.llvm_type(field_type)?;
+        let llvm_field_ty = self.field_slot_type(field_type)?;
         let coerced_val = self.coerce_value_to_type(val, Some(llvm_field_ty), builder)?;
         let typed_ptr = builder
             .build_pointer_cast(
