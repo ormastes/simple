@@ -1,6 +1,6 @@
 # Immediate local room delivery over the existing Caret store/runtime owner.
 # Called inside its serialized writer boundary; never a remote provider send.
-use app.devhub.project_authority_v1.{DevHubProjectScopeV1, DevHubProjectOperationV1, devhub_project_authorize_v1, devhub_project_resource_v1}
+use app.devhub.project_authority_v1.{DevHubProjectScopeV1, DevHubProjectOperationV1, DevHubProjectAdmissionV1, devhub_project_authorize_v1, devhub_project_resource_v1}
 use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1, PrincipalId}
 use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
 use app.llm_caret.messaging.composition.MessagingRuntime
@@ -21,6 +21,14 @@ pub struct DevHubLocalRoomReceiptV1:
     message_id: text
     room_seq: i64
     duplicate: bool
+
+# The existing audit/effect owner persists this exact attributed intent before
+# acknowledging its digest. It contains a body digest, never raw message text.
+pub struct DevHubLocalRoomIntentV1:
+    admission: DevHubProjectAdmissionV1
+    operation_key: text
+    body_sha256: text
+    intent_sha256: text
 
 fn _room_binding_matches_v1(binding: DevHubLocalRoomBindingV1, scope: DevHubProjectScopeV1, principal: PrincipalId, room: text) -> bool:
     binding.scope.realm.value == scope.realm.value and binding.scope.project_id == scope.project_id and
@@ -43,7 +51,8 @@ class DevHubLocalRoomSenderV1:
     @allow(primitive_api)  # Exact SSOD clock and Caret receipt scalar.
     me send(store: AuthorityStoreV1, caller: AuthenticatedSessionV1, scope: DevHubProjectScopeV1,
             permit: ExecutionPermitV1, now_ms: i64, room_key: text, request_id: text, body: text,
-            lookup: fn(DevHubProjectScopeV1, PrincipalId, text) -> Result<DevHubLocalRoomBindingV1, text>) -> Result<DevHubLocalRoomReceiptV1, text>:
+            lookup: fn(DevHubProjectScopeV1, PrincipalId, text) -> Result<DevHubLocalRoomBindingV1, text>,
+            persist_intent: fn(DevHubLocalRoomIntentV1) -> Result<text, text>) -> Result<DevHubLocalRoomReceiptV1, text>:
         if room_key == "" or room_key.byte_len() > 256 or request_id == "" or request_id.byte_len() > 128 or body.byte_len() > 65536 or body.trim() == "":
             return Err("local_room_invalid_request")
         val admitted = devhub_project_authorize_v1(store, caller, scope, DevHubProjectOperationV1.MessengerSend, permit, now_ms)
@@ -63,6 +72,15 @@ class DevHubLocalRoomSenderV1:
         if identity.is_err() or identity.unwrap().identity_id.value != binding.identity_id or identity.unwrap().workspace_id.value != binding.workspace_id or identity.unwrap().kind != IdentityKind.Human:
             return Err("local_room_unavailable")
         val key = _local_room_request_key_v1(binding, request_id)
+        val admission = admitted.unwrap()
+        val body_digest = sha256_text(body.trim())
+        val intent_digest = sha256_text(_room_key_field_v1(key) + _room_key_field_v1(body_digest) +
+            _room_key_field_v1(admission.session_id.value) + _room_key_field_v1(admission.permit_id) +
+            _room_key_field_v1(admission.operation) + _room_key_field_v1(admission.resource) +
+            _room_key_field_v1(admission.session_generation.to_text()) + _room_key_field_v1(admission.policy_revision.to_text()))
+        val intent = DevHubLocalRoomIntentV1(admission: admission, operation_key: key, body_sha256: body_digest, intent_sha256: intent_digest)
+        val persisted = persist_intent(intent)
+        if persisted.is_err() or persisted.unwrap() != intent_digest: return Err("local_room_intent_unavailable")
         val sent = self.runtime.send_message(key, binding.workspace_id, binding.room_id, binding.identity_id, "", MessageOrigin.Human,
             body, "", key, "", 0, now_ms, key)
         if not sent.ok: return Err("local_room_unavailable")
