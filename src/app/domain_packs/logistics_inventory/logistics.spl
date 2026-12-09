@@ -1,0 +1,69 @@
+"""
+# Logistics / inventory — workflows of the WP-26 logistics domain pack
+
+Pure composition over existing owners (manifest: `pack.sdn`):
+- receive / reserve / on-hand count are the inventory owner
+  (`std.nogc_sync_mut.enterprise_inventory`), so `no_over_reservation` is its
+  `insufficient-stock` rule on available stock;
+- ship is the fulfillment owner (`std.nogc_sync_mut.enterprise_fulfillment`):
+  create -> dispatch -> deliver, so `no_over_delivery` is its over-shipment rule.
+
+Known gap: neither owner consumes a reservation when goods ship — the
+inventory ledger has no issue/consume movement and fulfillment never touches
+it — so `shipped_stock_leaves_on_hand` does not hold yet. The pack does NOT
+paper over it (an admin `stock_adjust` would lower on-hand but leave the
+reservation outstanding). See
+doc/08_tracking/bug/wp26_app_family_gaps_2026-12-09.md.
+"""
+
+use std.nogc_sync_mut.enterprise_store.store.{EnterpriseStore}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope, CommandResult
+}
+use std.nogc_sync_mut.enterprise_inventory.inventory.{
+    inv_setup, stock_receive, stock_reserve, stock_on_hand, stock_reserved, stock_available
+}
+use std.nogc_sync_mut.enterprise_fulfillment.shipments.{
+    ful_setup, shipment_create, shipment_dispatch, shipment_deliver, ful_shipment_status
+}
+
+# Point-in-time stock position of one SKU at one location.
+struct StockCount:
+    on_hand: i64
+    reserved: i64
+    available: i64
+
+fn logistics_setup(store: EnterpriseStore) -> bool:
+    inv_setup(store) and ful_setup(store)
+
+# Workflow receive_stock.
+fn receive_stock(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, sku: text, location: text, qty: i64) -> CommandResult:
+    stock_receive(store, session, tenant, who, envelope, sku, location, qty)
+
+# Workflow reserve_stock: allocate qty of available stock to an order.
+fn reserve_stock(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, sku: text, location: text, qty: i64) -> CommandResult:
+    stock_reserve(store, session, tenant, who, envelope, sku, location, qty)
+
+fn _step_env(envelope: CommandEnvelope, step: text, action: text) -> CommandEnvelope:
+    CommandEnvelope(request_id: envelope.request_id + ":" + step, idempotency_key: envelope.idempotency_key + ":" + step, action: action, payload: envelope.payload)
+
+# Workflow ship_order: create, dispatch and deliver one shipment. Stops at the
+# first refused step and returns its result.
+fn ship_order(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, ship_id: text, order_ref: text, sku: text, qty: i64) -> CommandResult:
+    val created = shipment_create(store, session, tenant, who, _step_env(envelope, "create", "shipment.create"), ship_id, order_ref, sku, qty)
+    if not created.ok:
+        return created
+    val dispatched = shipment_dispatch(store, session, tenant, who, _step_env(envelope, "dispatch", "shipment.dispatch"), ship_id)
+    if not dispatched.ok:
+        return dispatched
+    shipment_deliver(store, session, tenant, who, _step_env(envelope, "deliver", "shipment.deliver"), ship_id, qty)
+
+fn shipment_status(store: EnterpriseStore, tenant_id: text, ship_id: text) -> text:
+    ful_shipment_status(store, tenant_id, ship_id)
+
+# Workflow count_on_hand.
+fn count_on_hand(store: EnterpriseStore, tenant_id: text, sku: text, location: text) -> StockCount:
+    StockCount(
+        on_hand: stock_on_hand(store, tenant_id, sku, location),
+        reserved: stock_reserved(store, tenant_id, sku, location),
+        available: stock_available(store, tenant_id, sku, location))
