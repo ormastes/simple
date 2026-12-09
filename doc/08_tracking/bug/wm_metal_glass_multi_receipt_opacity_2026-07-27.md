@@ -411,3 +411,30 @@ constraints documented above.
   - `reproducer=test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_metal_device_identity_spec.spl`: `2/2 ok` (`EXIT=0` direct interpret; `simple_test_runner` hit 512 KiB stderr capture cap).
   - `prevention=test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_metal_readback_provenance_and_glass_spec.spl`: `4/4 PASS` (`outcome=OK`, `simple_test_runner --mode=interpreter --no-session-daemon`).
 - **Native Engine2D readback on Apple M4:** `./tmp/w3_metal_native_verify` `[3b]` (`src=device_readback`, `len=1024`, `mismatches=0`) and `[5a..5e]` (`0` mismatches, `device_readback` across `640x480..3840x2160`) passed (`FAILURES=0`). Note: standalone native multi-receipt sub-opaque glass scene (`test/02_integration/rendering/macos_metal_glass_receipts_native.spl`) remains uncompiled separately here; interpreter `wm_scene_metal_offload_spec.spl` hit pre-existing HIR `dict.get` error at `font_renderer.spl:5993`.
+
+## 2026-12-09 Standalone Native Multi-Receipt Glass Fix & Apple M4 Verification
+
+- **Fixes:**
+  - `src/runtime/runtime_dynload.c:2338-2426`: added 8 missing `rt_cuda_*` external-memory/semaphore interop fail-closed forwarders (`0` / `-3`) matching `cuda_runtime.rs` so `--runtime-bundle core-c-bootstrap` native closures linking `engine2d` (`sffi_cuda.spl`) resolve all symbols cleanly on macOS.
+  - `src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl:5247-5250`: set `result.selected_backend = "metal"` when `composition.backend_target == "metal"`, `eng.backend_name() == "metal"`, and `not result.fallback_required` (previously returned `"gpu"` from `draw_ir.spl`, failing `active.selected_backend == "metal"` even when Metal glass receipts succeeded).
+  - Interpreter cleanup for companion contracts: fixed `rt_file_read_text` -> `file_read` in `test/01_unit/lib/common/ui/window_scene_draw_ir_spec.spl:138-141`, added `_fonts_is_pure_hir_interpreter()` and Option fixes in `src/lib/nogc_sync_mut/sffi/spl_fonts.spl` & `src/lib/nogc_sync_mut/text_layout/font_renderer.spl`.
+- **Native Verification (`test/02_integration/rendering/macos_metal_glass_receipts_native.spl`):**
+  - Binary: `tmp/macos_metal_glass_receipts_native` (`868b93d4c2cc586a526870ca96ac8a25571c9f60d60ebb868930d12a272b66a7`) against `libspl_metal.dylib` (`07215bfe5ea95898ecfe81261936b17ab1af1b790797f36d44f2021fba2f264a`).
+  - Run (`DYLD_LIBRARY_PATH=/Users/ormastes/work/mac_rc/staged-vk-artifacts`): `rc=0 real_s=0.021 user_s=0.008 sys_s=0.009 maxrss_bytes=20807680`
+  - Exact stdout:
+    ```text
+    metal_glass_active index=0 id=body-glass opacity=1000 alpha=1000 fulfilled=true target=metal-device-glass-v1 handle=65562 device=65537 source=device_readback checksum=2013265943
+    metal_glass_active index=1 id=title-glass opacity=1000 alpha=1000 fulfilled=true target=metal-device-glass-v1 handle=65562 device=65537 source=device_readback checksum=2013265943
+    metal_glass_inactive index=0 id=body-glass opacity=930 alpha=1000 fulfilled=false target=unavailable handle=0 device=0
+    metal_glass_inactive index=1 id=title-glass opacity=930 alpha=1000 fulfilled=false target=unavailable handle=0 device=0
+    metal_glass_inactive index=0 id=body-glass opacity=930 alpha=500 fulfilled=false target=unavailable handle=0 device=0
+    metal_glass_inactive index=1 id=title-glass opacity=930 alpha=500 fulfilled=false target=unavailable handle=0 device=0
+    metal_glass_status=PASS active_receipts=2 inactive_receipts=4 inactive_cases=2 pixels=16
+    ```
+- **Additional Contract Status:**
+  - `backend_metal_device_identity_spec.spl`: `2/2 ok` (`simple run`)
+  - `backend_readback_handle_contract_spec.spl`: `1 passed, 0 failed` (`simple_test_runner`)
+  - `backend_metal_readback_provenance_and_glass_spec.spl`: `4 passed, 0 failed` (`simple_test_runner`)
+  - `draw_ir_adv_spec.spl` & `host_compositor_entry_spec.spl`: hit 900s `aggregate-lane-timeout` under `--mode=interpreter`
+  - `window_scene_draw_ir_spec.spl`: `it retains readable bitmap text... ok` in both interpreter and native (`tmp/window_scene_draw_ir_spec` `2aa79293890b6974af80986249e089766465fe243890bca3a1ac1ecdcb4eeea7` subsequently hit `SIGSEGV` at address `0x2` inside `__lambda_lift_2_h148b1e3d` right after `shared_wm_scene_draw_ir_composition`).
+- **Recommended DB Status:** `closed` on Darwin Metal multi-receipt opacity (`reproducer=test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_metal_device_identity_spec.spl`, `prevention=test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_metal_readback_provenance_and_glass_spec.spl`, plus live native proof `test/02_integration/rendering/macos_metal_glass_receipts_native.spl`).

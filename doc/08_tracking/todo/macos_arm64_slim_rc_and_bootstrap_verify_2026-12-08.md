@@ -91,3 +91,10 @@ env -u GITHUB_TOKEN -u GH_TOKEN git -C /Users/ormastes/work/mac_rc/repo pull --f
    env -u GITHUB_TOKEN -u GH_TOKEN sh /Users/ormastes/work/mac_rc/publish-and-verify-gh-rc.shs "$VER"
    env -u GITHUB_TOKEN -u GH_TOKEN gh workflow run macos-arm64-p4-ci.yml --repo ormastes/simple --ref release/1.0.0
    ```
+
+
+## 2026-12-09 Apple M4 Verification (`work/mac-fix-bugs-20261209`)
+
+- **Protected bootstrap permission check:** `sh scripts/check/check-protected-bootstrap-user-permission.shs` -> `PASS — no protected P3/P4 bootstrap scripts modified` (`EXIT=0`). No protected `scripts/bootstrap/**` files were modified.
+- **Status confirmation:** `scripts/bootstrap/bootstrap.shs` already implements `--verify`, `--verify-only`, and `--verify-runtime`, and `doc/08_tracking/todo/todo_db.sdn` marks TODO `1102` as `closed`.
+- **Recommendation:** Keep TODO `1102` `closed`; `1103` (slim RC distribution) remains governed by the protected release/bootstrap pipeline.

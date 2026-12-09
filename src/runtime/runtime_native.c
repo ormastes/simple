@@ -26757,13 +26757,30 @@ int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count) {
         int d_bytes = da && (da->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
         int s_bytes = sa && (sa->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
         if (d_bytes || s_bytes) {
-            if (!d_bytes || !s_bytes) return 0;
+            if (!da || !sa) return 0;
+            if (d_bytes && s_bytes) {
+                if (n <= 0) return 1;
+                if (!rt_core_array_reserve(d, da->len + n)) return 0;
+                da = rt_core_array_ptr(d);
+                sa = rt_core_array_ptr(s); /* s may be d: reserve can move data */
+                memmove((uint8_t*)da->data + da->len, sa->data, (size_t)n);
+                da->len += n;
+                return 1;
+            }
+            /* Convert [u8] <-> generic tagged array element-wise, mirroring
+             * [u64] <-> generic below, while still refusing [u8] <-> [u64]/[f64]/tuple. */
+            if ((da->flags & (RT_CORE_ARRAY_FLAG_U64_PACKED | RT_CORE_ARRAY_FLAG_F64_PACKED | RT_CORE_ARRAY_FLAG_TUPLE)) ||
+                (sa->flags & (RT_CORE_ARRAY_FLAG_U64_PACKED | RT_CORE_ARRAY_FLAG_F64_PACKED | RT_CORE_ARRAY_FLAG_TUPLE))) {
+                return 0;
+            }
             if (n <= 0) return 1;
             if (!rt_core_array_reserve(d, da->len + n)) return 0;
             da = rt_core_array_ptr(d);
-            sa = rt_core_array_ptr(s); /* s may be d: reserve can move data */
-            memmove((uint8_t*)da->data + da->len, sa->data, (size_t)n);
-            da->len += n;
+            sa = rt_core_array_ptr(s);
+            for (i = 0; i < n; i++) {
+                spl_core_store_element(da, da->len, spl_core_slot_value(sa, i));
+                da->len++;
+            }
             return 1;
         }
         /* [u64] arrays hold RAW int64 words in host byte order; generic arrays

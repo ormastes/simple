@@ -140,3 +140,11 @@ self-hosted binary; this change does not claim live performance verification.
   - `4k 3840x2160`: `metal_med = 544843 / 512605 / 506418 us`, `sw_med = 11566 / 11119 / 18815 us` (median `46101 permille`)
   - Committed corresponding rows (`engine2d_metal_permille`, `web_metal_permille`, `gui_metal_permille`, `ide_metal_permille`, `ide4k_metal_permille`, `engine2d_metal_abs_us`, `gui_metal_abs_us`, `ide_metal_abs_us`) to `test/05_perf/gui/gpu_offload_perf_budgets.sdn`.
 - **Remaining gaps:** `wm_retained_web2d_perf_receipt_spec.spl` (`rt_process_run`), `web_engine2d_metal_offload_spec.spl` (`<` in `simple_web_html_layout_renderer_foundation.spl:1929`), and `wm_scene_metal_offload_spec.spl` (`dict.get` in `font_renderer.spl:5993`) fail in the older prebuilt HIR interpreter, and SimpleOS/QEMU WM perf campaigns remain unrun on macOS.
+
+## 2026-12-09 Hosted macOS Receipt Spec Native Fix & Re-Verification
+
+- **Fix:** `test/03_system/check/wm_retained_web2d_perf_receipt_spec.spl:148` trimmed `uname -s` output (`uname_out.trim() != "Darwin"`), fixing a Darwin false-trigger where `"Darwin\n" != "Darwin"` routed macOS into the non-Darwin Metal refusal test against a `host=linux-windowed` synthetic fixture.
+- **Checks on Apple M4:**
+  - `sh scripts/check/check-wm-retained-web2d-perf-evidence.shs --self-test` -> `wm_retained_web2d_perf_capture_self_test_status=pass` (`EXIT=0`).
+  - Native `tmp/wm_retained_web2d_perf_receipt_spec` (`831fc26f98ba83dd04c3a43e57377278cf07475c0f4c4be2d2b15a7623cd8a75`, `0.62s`, `4227072` B maxrss): **5/5 PASS**.
+- **Recommended DB Status:** remain `open` — producer/receipt contract now passes natively on macOS alongside Metal `[5a..5e]` microbenchmarks, while SimpleOS/QEMU WM perf campaigns and live GUI window frame capture remain open.
