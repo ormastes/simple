@@ -11,7 +11,10 @@
 # single-quoted literal (no `$`/backtick/`;` expansion) with all four quote forms
 # PowerShell accepts as `'` doubled.
 # POSIX: setsid session leader (process_spawn_session), outside the launcher's group.
-use std.io_runtime.{host_os, process_run, cwd}
+use std.io_runtime.{host_os, process_run, cwd, thread_sleep}
+use std.daemon_sdk.types.{DaemonConfig}
+use app.debug_broker.transport.{OwnerHealthV1, broker_config, broker_prepare_dirs, broker_owner_health, broker_read_kind}
+use app.debug_broker.owner_loop.{owner_plan_v1}
 use std.nogc_sync_mut.io.process_ops.{process_spawn_session}
 use std.common.base_encoding.base64.{base64_encode_bytes}
 
@@ -105,3 +108,36 @@ pub fn broker_spawn_detached(argv: [text]) -> Result<i64, text>:
 # Owner = `<simple> run <owner_script> <root> <daemon>`.
 pub fn broker_spawn_owner(simple_bin: text, owner_script: text, root: text, daemon: text) -> Result<i64, text>:
     broker_spawn_detached([simple_bin, "run", owner_script, root, daemon])
+
+# Owner of a given backend kind: `<simple> run <owner_script> <root> <daemon> --kind=<kind>`.
+pub fn broker_spawn_owner_kind(simple_bin: text, owner_script: text, root: text, daemon: text, kind: text) -> Result<i64, text>:
+    broker_spawn_detached([simple_bin, "run", owner_script, root, daemon, "--kind={kind}"])
+
+# Find a live owner of `kind`, else spawn one. Replacement happens only for a proven-Absent
+# owner; a live lock holder that fails to answer is reported, never killed or replaced, and a
+# live owner of another kind is refused (its backend cannot serve this kind's sessions).
+pub fn broker_ensure_owner_kind(root: text, daemon: text, kind: text, simple_bin: text, owner_script: text) -> Result<bool, text>:
+    val cfg = broker_config(root, daemon)
+    broker_prepare_dirs(cfg)
+    val plan = owner_plan_v1(broker_owner_health(cfg, daemon, 2))
+    if plan == "use":
+        return owner_kind_check(cfg, daemon, kind)
+    if plan == "refuse":
+        return Err("owner for daemon '{daemon}' holds its lock but did not answer; refusing to replace a live owner")
+    match broker_spawn_owner_kind(simple_bin, owner_script, root, daemon, kind):
+        case Err(e): return Err("cannot start broker owner for '{daemon}': {e}")
+        case Ok(_): pass
+    var waited = 0
+    while waited < 480:
+        match broker_owner_health(cfg, daemon, 1):
+            case OwnerHealthV1.Live(_): return owner_kind_check(cfg, daemon, kind)
+            case _: pass
+        thread_sleep(250)
+        waited = waited + 1
+    Err("broker owner for '{daemon}' did not become live within 120 s")
+
+fn owner_kind_check(cfg: DaemonConfig, daemon: text, kind: text) -> Result<bool, text>:
+    val have = broker_read_kind(cfg)
+    if have != kind:
+        return Err("daemon '{daemon}' is held by a {have} owner, not {kind}; pick another --daemon")
+    Ok(true)

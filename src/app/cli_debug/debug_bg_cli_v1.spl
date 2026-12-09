@@ -4,7 +4,7 @@
 # renderers and the cross-process broker client (owner = debug_owner_main_v1.spl).
 use std.common.json.serializer.{json_escape_string}
 use std.common.debug.contracts_v1.{debug_wire_v1}
-use std.nogc_sync_mut.io_runtime.{env_get_or, file_exists, getpid, time_now_unix_micros, thread_sleep}
+use std.nogc_sync_mut.io_runtime.{env_get_or, file_exists, getpid, time_now_unix_micros}
 use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
 use std.daemon_sdk.lock.{is_daemon_running}
 use app.debug_broker.ids.{qualified_id_grammar_ok, qualified_id_format}
@@ -13,9 +13,8 @@ use app.debug_broker.protocol_v1.{BrokerStatusV1, BrokerReplyV1, BrokerRequestV1
 use app.debug_broker.selection.{SelectionInputV1, ModeInputV1, DebugModeV1, ResourceKindV1, select_session, select_mode, classify_inspect_resource}
 use app.debug_broker.help.{help_topic}
 use app.debug_broker.registry.{registry_root, registry_current}
-use app.debug_broker.transport.{OwnerHealthV1, broker_config, broker_call, broker_prepare_dirs, broker_owner_health, broker_read_incarnation}
-use app.debug_broker.owner_loop.{owner_plan_v1}
-use app.debug_broker.spawn.{broker_spawn_owner}
+use app.debug_broker.transport.{broker_config, broker_call, broker_read_incarnation}
+use app.debug_broker.spawn.{broker_ensure_owner_kind}
 use app.debug_broker.launch_payload.{launch_payload_encode}
 use app.cli_debug.ci_failure_contract_v1.{CiFileSinkV1}
 use app.cli_debug.ci_supervisor_v1.{CiRunSpecV1, ci_supervise_v1}
@@ -280,24 +279,7 @@ fn owner_script_path() -> text:
 # Find a live owner, else spawn one. Replacement happens only for a proven-Absent owner;
 # a live lock holder that fails to answer is reported, never killed or replaced.
 fn ensure_owner(root: text, daemon: text) -> Result<bool, text>:
-    val cfg = broker_config(root, daemon)
-    broker_prepare_dirs(cfg)
-    val plan = owner_plan_v1(broker_owner_health(cfg, daemon, 2))
-    if plan == "use":
-        return Ok(true)
-    if plan == "refuse":
-        return Err("owner for daemon '{daemon}' holds its lock but did not answer; refusing to replace a live owner")
-    match broker_spawn_owner(self_exe_path() ?? "bin/simple", owner_script_path(), root, daemon):
-        case Err(e): return Err("cannot start broker owner for '{daemon}': {e}")
-        case Ok(_): pass
-    var waited = 0
-    while waited < 480:
-        match broker_owner_health(cfg, daemon, 1):
-            case OwnerHealthV1.Live(_): return Ok(true)
-            case _: pass
-        thread_sleep(250)
-        waited = waited + 1
-    Err("broker owner for '{daemon}' did not become live within 120 s")
+    broker_ensure_owner_kind(root, daemon, "debug", self_exe_path() ?? "bin/simple", owner_script_path())
 
 fn call_existing(daemon: text, op: text, sid: text, after: i64, timeout_ms: i64) -> BrokerReplyV1:
     val cfg = broker_config(registry_root(), daemon)

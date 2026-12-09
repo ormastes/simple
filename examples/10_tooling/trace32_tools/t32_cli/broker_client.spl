@@ -3,10 +3,15 @@
 # T32 CLI broker client: `simple t32 --session <daemon>/t<sid> ...` is forwarded to the
 # daemon's T32 worker backend (worker_backend.spl) through the file-IPC transport.
 # design: doc/05_design/app/t32_session_worker/design.md section 6.
-use std.io_runtime.{getpid, time_now_unix_micros}
+use std.io_runtime.{getpid, time_now_unix_micros, env_get_or}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.daemon_sdk.types.{DaemonConfig}
+use std.daemon_sdk.lock.{is_daemon_running}
 use std.common.debug.contracts_v1.{debug_wire_v1}
-use app.debug_broker.ids.{qualified_id_parse}
-use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_request_v1}
+use app.debug_broker.ids.{qualified_id_parse, qualified_id_format}
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_request_v1, broker_reply_v1}
+use app.debug_broker.spawn.{broker_ensure_owner_kind}
+use app.cli_debug.debug_bg_cli_v1.{owner_script_for_exe}
 use app.debug_broker.state.{SessionRecordV1}
 use app.debug_broker.transport.{broker_config, broker_call, broker_read_incarnation}
 use app.debug_broker.registry.{registry_root}
@@ -97,39 +102,113 @@ pub fn t32_broker_target(args: [text], session: text, daemon: text) -> Result<te
 fn fresh_id(tag: text) -> text:
     "t32-{tag}-{getpid()}-{time_now_unix_micros()}"
 
+fn owner_lost(daemon: text, reason: text) -> BrokerReplyV1:
+    broker_reply_v1("", BrokerStatusV1.OwnerLost, reason, None, 0, 0,
+        "simple t32 --daemon {daemon} sessions open <host> <port> <name> <arch>")
+
+# Pre-call owner gate (P1-5): no live lock holder, or no incarnation ever published, is
+# owner_lost at once instead of a request that waits out the deadline.
+pub fn t32_owner_gate(daemon: text, lock_held: bool, incarnation: i64) -> Result<i64, BrokerReplyV1>:
+    if not lock_held:
+        return Err(owner_lost(daemon, "owner of daemon {daemon} (incarnation {incarnation}) is not running; its sessions are lost"))
+    if incarnation == 0:
+        return Err(owner_lost(daemon, "daemon {daemon} has no owner incarnation published"))
+    Ok(incarnation)
+
+fn is_deadline_miss(r: BrokerReplyV1) -> bool:
+    match r.status:
+        BrokerStatusV1.OutcomeUnknown: true
+        BrokerStatusV1.Error: r.reason == "no reply within deadline"
+        _: false
+
+# Post-call (P1-5): a deadline miss while the owner died or was replaced is owner_lost.
+pub fn t32_after_call(r: BrokerReplyV1, daemon: text, incarnation: i64, lock_held: bool, incarnation_now: i64) -> BrokerReplyV1:
+    if not is_deadline_miss(r):
+        return r
+    if not lock_held:
+        return owner_lost(daemon, "owner of daemon {daemon} (incarnation {incarnation}) died during the request")
+    if incarnation_now != incarnation:
+        return owner_lost(daemon, "owner of daemon {daemon} was replaced (incarnation {incarnation} -> {incarnation_now})")
+    r
+
+fn call_checked(cfg: DaemonConfig, req: BrokerRequestV1, daemon: text, inc: i64) -> BrokerReplyV1:
+    val r = broker_call(cfg, req, 5000)
+    t32_after_call(r, daemon, inc, is_daemon_running(cfg.lock_path), broker_read_incarnation(cfg))
+
 # IO: forward one CLI command to the daemon owning `qualified`. Mutations first observe
-# to learn the current stop generation (the broker rejects a stale one).
-pub fn t32_broker_run(qualified: text, args: [text], core: text) -> i64:
+# to learn the current stop generation (the broker rejects a stale one); a failed probe is
+# reported as is, without a second wait. Returns (rendered, exit code).
+pub fn t32_broker_exec(qualified: text, args: [text], core: text) -> (text, i64):
     val op = match t32_broker_op_for(args):
-        Err(e):
-            print "error: {e}"
-            return 1
+        Err(e): return ("error: {e}", 1)
         Ok(o): o
     val q = match qualified_id_parse(qualified):
-        Err(e):
-            print "error: {e}"
-            return 1
+        Err(e): return ("error: {e}", 1)
         Ok(v): v
-    val cfg = broker_config(registry_root(), q.daemon.value)
-    val inc = broker_read_incarnation(cfg)
-    if inc == 0:
-        print "error: daemon {q.daemon.value} is not running (no incarnation published); start it or check --daemon"
-        return 1
+    val daemon = q.daemon.value
+    val cfg = broker_config(registry_root(), daemon)
+    val inc = match t32_owner_gate(daemon, is_daemon_running(cfg.lock_path), broker_read_incarnation(cfg)):
+        Err(lost): return t32_broker_render(lost)
+        Ok(i): i
     var stop_gen: i64 = 0
     if is_mutation_op(op):
         val probe = match t32_broker_request("observe", qualified, inc, core, 0, fresh_id("o")):
-            Err(e):
-                print "error: {e}"
-                return 1
+            Err(e): return ("error: {e}", 1)
             Ok(p): p
-        stop_gen = stop_gen_of(broker_call(cfg, probe, 5000))
+        val observed = call_checked(cfg, probe, daemon, inc)
+        if not is_ok(observed.status):
+            return t32_broker_render(observed)
+        stop_gen = stop_gen_of(observed)
     val req = match t32_broker_request(op, qualified, inc, core, stop_gen, fresh_id(op)):
-        Err(e):
-            print "error: {e}"
-            return 1
+        Err(e): return ("error: {e}", 1)
         Ok(rq): rq
-    val rendered = t32_broker_render(broker_call(cfg, req, 5000))
-    print rendered.0
-    rendered.1
+    t32_broker_render(call_checked(cfg, req, daemon, inc))
 
-export t32_pick_op_core, t32_broker_target, t32_broker_op_for, t32_broker_request, t32_broker_render, t32_broker_run
+pub fn t32_broker_run(qualified: text, args: [text], core: text) -> i64:
+    val shown = t32_broker_exec(qualified, args, core)
+    print shown.0
+    shown.1
+
+# `sessions open` goes to a broker-owned T32 session when a daemon is selected.
+pub fn t32_broker_is_open(args: [text], daemon: text) -> bool:
+    daemon != "" and args.len() >= 2 and args[0] == "sessions" and args[1] == "open"
+
+pub fn t32_broker_launch_payload(args: [text]) -> Result<text, text>:
+    if args.len() < 6:
+        return Err("usage: sessions open <host> <port> <name> <arch>")
+    Ok("{args[2]} {args[3]} {args[4]} {args[5]}")
+
+pub fn t32_broker_launch_render(r: BrokerReplyV1) -> (text, i64):
+    match r.record:
+        Some(rec):
+            if is_ok(r.status):
+                val qid = qualified_id_format(rec.id)
+                return ("session={qid} status=ok stop_generation={rec.stop_generation}\nhint: simple t32 --session {qid} status", 0)
+        None: ()
+    t32_broker_render(r)
+
+fn owner_script() -> text:
+    owner_script_for_exe(self_exe_path() ?? "", env_get_or("SIMPLE_T32_OWNER_SCRIPT", env_get_or("SIMPLE_DEBUG_OWNER_SCRIPT", "")))
+
+# IO: spawn or reuse the daemon's t32 owner, then open the session inside it.
+pub fn t32_broker_open(daemon: text, args: [text], core: text) -> (text, i64):
+    val payload = match t32_broker_launch_payload(args):
+        Err(e): return ("error: {e}", 1)
+        Ok(p): p
+    val root = registry_root()
+    match broker_ensure_owner_kind(root, daemon, "t32", self_exe_path() ?? "bin/simple", owner_script()):
+        Err(e): return ("error: {e}", 1)
+        Ok(_): ()
+    val rid = fresh_id("launch")
+    val wire = debug_wire_v1(rid, daemon, "control", "debug", "launch", "text", payload)
+    val req = broker_request_v1(rid, "launch", daemon, "", 0, core, 0, 0, 30000, wire)
+    val cfg = broker_config(root, daemon)
+    t32_broker_launch_render(broker_call(cfg, req, 30000))
+
+pub fn t32_broker_open_run(daemon: text, args: [text], core: text) -> i64:
+    val shown = t32_broker_open(daemon, args, core)
+    print shown.0
+    shown.1
+
+export t32_pick_op_core, t32_broker_target, t32_broker_op_for, t32_broker_request, t32_broker_render, t32_broker_run, t32_broker_exec
+export t32_owner_gate, t32_after_call, t32_broker_is_open, t32_broker_launch_payload, t32_broker_launch_render, t32_broker_open, t32_broker_open_run

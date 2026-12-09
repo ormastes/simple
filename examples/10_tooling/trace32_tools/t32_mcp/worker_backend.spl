@@ -9,7 +9,7 @@ use std.io_runtime.{time_now_unix_micros}
 use app.debug_broker.ids.{QualifiedSessionId, qualified_id_format}
 use app.debug_broker.state.{SessionRecordV1, TargetStateV1, SessionStateV1}
 use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1}
-use app.mcp_t32.session_state.{MCP_T32_AREA_CURSOR}
+use app.mcp_t32.session_state.{MCP_T32_AREA_CURSOR, MCP_T32_SESSIONS}
 use app.mcp_t32.session_worker.{T32OpBinding, t32_bind_op, T32WorkerOp, t32_lifecycle_run, T32ObservationState, T32Observation, t32_observe_with_exec}
 
 # Bridge seam. exec(local_session_id, command) -> (stdout, rc); release drops the
@@ -67,6 +67,16 @@ fn is_disconnected(state: T32ObservationState) -> bool:
         T32ObservationState.ProbeDisconnected: true
         _: false
 
+# The launch observation needs a core when the session has a core list: an explicit
+# --core wins, else the first core (a later op still binds its own core per op).
+fn launch_core(local: text, core: text) -> text:
+    if core != "":
+        return core
+    for s in MCP_T32_SESSIONS:
+        if s.id == local and s.cores.len() > 0:
+            return s.cores[0].core_id
+    ""
+
 impl BrokerBackendV1 for T32WorkerBackend:
     me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
         val parts = (spec["payload"] ?? "").split(" ")
@@ -81,7 +91,7 @@ impl BrokerBackendV1 for T32WorkerBackend:
         self.ids[key] = local
         self.stops[key] = 0
         self.halted[key] = false
-        self.observe(id, spec["core"] ?? "")
+        self.observe(id, launch_core(local, spec["core"] ?? ""))
 
     me fn observe(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
         val bind = bind_for(self.ids, self.local_incarnation, id, core)?

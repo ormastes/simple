@@ -1,0 +1,65 @@
+# @req REQ-SSPEC-APP
+# Fable review P0-2 / P1-5 (T32): `simple t32 --daemon <d> sessions open ...` spawns (or
+# reuses) a detached t32-kind broker owner; `--session <d>/t1 --core 0 <verb>` reaches it
+# across processes; once the owner dies the CLI reports owner_lost promptly (no deadline
+# wait, never `status=error`). The owner is the real owner loop + T32 worker backend over a
+# fake T32 port (fixtures/t32_fake_owner_main.spl); this spec process is the CLI.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{cwd, file_write, file_exists, read_file_text, dir_remove_all, env_set, thread_sleep, time_now_monotonic_ms, process_kill}
+use std.daemon_sdk.lock.{read_daemon_pid, is_daemon_running}
+use app.debug_broker.transport.{broker_config}
+use app.t32_cli.broker_client.{t32_broker_open, t32_broker_exec}
+
+val DAEMON: text = "xlab"
+
+fn root() -> text:
+    "{cwd()}/build/tmp/t32_broker_owner_xproc_spec"
+
+fn stop_owner():
+    val cfg = broker_config(root(), DAEMON)
+    file_write("{root()}/{DAEMON}/stop", "1")
+    var waited = 0
+    while waited < 100 and is_daemon_running(cfg.lock_path):
+        thread_sleep(100)
+        waited = waited + 1
+    if is_daemon_running(cfg.lock_path):
+        process_kill(read_daemon_pid(cfg.lock_path))
+
+describe "T32 broker owner across processes":
+    it "opens a session in a spawned t32 owner, serves verbs, then reports owner_lost promptly":
+        dir_remove_all(root())
+        env_set("SIMPLE_DEBUG_ROOT", root())
+        env_set("SIMPLE_T32_OWNER_SCRIPT", "{cwd()}/test/02_integration/app/t32_session_worker/fixtures/t32_fake_owner_main.spl")
+        val cfg = broker_config(root(), DAEMON)
+
+        val opened = t32_broker_open(DAEMON, ["sessions", "open", "fakehost", "20000", "T32", "ARM"], "")
+        val owner_pid = read_daemon_pid(cfg.lock_path)
+        val kind = if file_exists("{root()}/{DAEMON}/kind"): read_file_text("{root()}/{DAEMON}/kind").trim() else: ""
+        val status = t32_broker_exec("{DAEMON}/t1", ["status"], "0")
+        val resumed = t32_broker_exec("{DAEMON}/t1", ["cmd", "go"], "0")
+        val step = t32_broker_exec("{DAEMON}/t1", ["cmd", "step"], "0")
+        val reopened = t32_broker_open(DAEMON, ["sessions", "open", "fakehost", "20001", "T32B", "ARM"], "0")
+        val same_owner = read_daemon_pid(cfg.lock_path) == owner_pid
+
+        stop_owner()
+        val t0 = time_now_monotonic_ms()
+        val lost = t32_broker_exec("{DAEMON}/t1", ["status"], "0")
+        val lost_ms = time_now_monotonic_ms() - t0
+        val lost_mut = t32_broker_exec("{DAEMON}/t1", ["cmd", "go"], "0")
+        dir_remove_all(root())
+
+        expect(opened.0).to_contain("session={DAEMON}/t1")
+        expect(opened.1).to_equal(0)
+        expect(owner_pid > 0).to_equal(true)
+        expect(kind).to_equal("t32")
+        expect(status.0).to_contain("status=ok")
+        expect(status.1).to_equal(0)
+        expect(resumed.1).to_equal(0)
+        expect(step.0).to_contain("status=ok")
+        expect(step.0).to_contain("stop_generation=1")
+        expect(reopened.0).to_contain("session={DAEMON}/t2")
+        expect(same_owner).to_equal(true)
+        expect(lost.0).to_contain("status=owner_lost")
+        expect(lost.1).to_equal(1)
+        expect(lost_ms < 1500).to_equal(true)
+        expect(lost_mut.0).to_contain("status=owner_lost")
