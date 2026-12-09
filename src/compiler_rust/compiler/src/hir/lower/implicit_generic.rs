@@ -288,8 +288,16 @@ impl Lowerer {
         ) {
             return Ok(());
         }
-        self.reject_uninferred(left, "arithmetic", ctx)?;
-        self.reject_uninferred(right, "arithmetic", ctx)
+        // `>>` / `<<` are also function composition; with an operand of
+        // unknown type that cannot be decided statically, so the use is
+        // lowered as an integer shift and named as such (todo 1126).
+        let usage = match op {
+            ShiftRight => "`>>` (lowered as an integer shift; composition needs operands typed fn(..))",
+            ShiftLeft => "`<<` (lowered as an integer shift; composition needs operands typed fn(..))",
+            _ => "arithmetic",
+        };
+        self.reject_uninferred(left, usage, ctx)?;
+        self.reject_uninferred(right, usage, ctx)
     }
 
     /// An uninferred arm cannot be joined with a typed sibling: the join would
