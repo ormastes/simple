@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 - **Date:** 2026-08-09
-- Status: VERIFICATION-PENDING (2026-12-05) — fixed in source 2026-11-05 (`classify_launch_outcome`); live-device diff pending
+- Status: FIXED (2026-12-09 GB10) — Verified live on ARM64 Linux (`NVIDIA GB10`, `bin/local/simple --mode=interpreter`): `test/01_unit/lib/gpu_lane/cuda_lane_budget_sentinel_spec.spl` 3/3 PASS and `test/03_system/gpu_lane/cuda_debug_session_conformance_spec.spl` 1/1 PASS (full live device-vs-ref diff including `budget_expiry_while_debugging` + clean shutdown).
 - Status re-verified 2026-08-17 by source inspection (triage shard 00).
 - **Component:** `src/lib/gc_async_mut/gpu_lane/cuda_lane_session.spl`
 - **Found by:** P6 (DBG-1/PROF-1 CUDA wrapper), running the D3 debug
