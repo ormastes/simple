@@ -5,7 +5,7 @@ Observation: `78f5a1de5dee96e7ce4535eaf2ae626c52959201`. The original
 was generated at `dae46671801b`; this separate overlay retains all 28 of its
 Python/JS literal candidates and identifies their exact current Git blobs.
 The [SDN disposition](completion_c2_remaining_python_dependency_disposition_2026-12-09.sdn)
-SHA-256 is `bce4fc7bed95dd6703b1c9cdbcb5bdd258ed3f7751595dd79a6a03e16fdc1ab6`.
+SHA-256 is `3705031dab5c1c8b4980c8977c6bd63d4bee0e7585cb4b76addb304e28a83200`.
 
 The historical eleven selected roots had 13 distinct directly referenced
 Python paths and 15 source-step/path edges. At the current pin those same
@@ -24,7 +24,7 @@ script was removed in this pass.
 | Native/provider acceptance and bundle owners | 8 | Actual Phase4 tool/MIR-ledger/CMM/COFF and Windows private GDB producer, bundle and restore qualification; preserve producer identity and process receipts. |
 | Independent test oracles | 3 | The Linux ladder deadline test invokes the actual Python supervisor; the COFF inventory test imports its Python parser; the trusted-base overlay test is an independent protected-source oracle. Porting only a test leaves the owner dependency or weakens a gate. |
 | Approved producer artifact admission | 1 | Owner-approved equivalent for exact integer GitHub artifact/run identity, expiry, lineage, source/workflow/tool hash, and cross-platform copytree/link/metadata behavior. Do not tighten or weaken an accepted artifact contract based on guessed field ranges or regular-tree assumptions. |
-| Spill retention authority | 1 | Equivalent no-follow descriptor opening and stable same-object pre/post byte/size proof, exclusive retention output, actual native producer spill fixture. Shell path checks/copy cannot substitute these guarantees. |
+| Spill retention authority | 1 | Preserve the existing pre-open `lstat` regular/non-reparse/single-link checks, normal `Path.open`, `fstat`/post-`lstat` same-object and expected-size/read-length checks, and exclusive retained output. These are not `O_NOFOLLOW` or proof of unchanged same-size content. Qualify against an actual native producer spill fixture. |
 
 The Linux deadline supervisor `scripts/bootstrap/phase-ladder-linux-deadline.py`
 is derived from the test's `__file__` and is also invoked directly by
