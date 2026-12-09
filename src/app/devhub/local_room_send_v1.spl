@@ -1,0 +1,81 @@
+# Immediate local room delivery over the existing Caret store/runtime owner.
+# Called inside its serialized writer boundary; never a remote provider send.
+use app.devhub.project_authority_v1.{DevHubProjectScopeV1, DevHubProjectOperationV1, devhub_project_authorize_v1, devhub_project_resource_v1}
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1, PrincipalId}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+use app.llm_caret.messaging.composition.MessagingRuntime
+use app.llm_caret.messaging.domain.model.{MessageOrigin, IdentityKind}
+use std.common.crypto.sha256.sha256_text
+
+# Trusted local room directory output, not a serialized caller permit or path.
+pub struct DevHubLocalRoomBindingV1:
+    scope: DevHubProjectScopeV1
+    principal: PrincipalId
+    requested_room: text
+    workspace_id: text
+    room_id: text
+    identity_id: text
+
+@allow(primitive_api)  # Exact canonical owner sequence and duplicate observation.
+pub struct DevHubLocalRoomReceiptV1:
+    message_id: text
+    room_seq: i64
+    duplicate: bool
+
+fn _room_binding_matches_v1(binding: DevHubLocalRoomBindingV1, scope: DevHubProjectScopeV1, principal: PrincipalId, room: text) -> bool:
+    binding.scope.realm.value == scope.realm.value and binding.scope.project_id == scope.project_id and
+        binding.scope.policy_revision == scope.policy_revision and binding.principal.value == principal.value and
+        binding.requested_room == room and binding.workspace_id != "" and binding.room_id != "" and binding.identity_id != ""
+
+fn _room_key_field_v1(value: text) -> text:
+    "{value.byte_len()}:{value}"
+
+fn _local_room_request_key_v1(binding: DevHubLocalRoomBindingV1, request_id: text) -> text:
+    "devhub-local-v1:" + sha256_text(_room_key_field_v1(devhub_project_resource_v1(binding.scope)) +
+        _room_key_field_v1(binding.principal.value) + _room_key_field_v1(binding.workspace_id) +
+        _room_key_field_v1(binding.room_id) + _room_key_field_v1(binding.identity_id) + _room_key_field_v1(request_id))
+
+class DevHubLocalRoomSenderV1:
+    runtime: MessagingRuntime
+
+    # The authority owner provides the session/permit and current trusted room
+    # resolver. The input request supplies only a room key, operation ID and text.
+    @allow(primitive_api)  # Exact SSOD clock and Caret receipt scalar.
+    me send(store: AuthorityStoreV1, caller: AuthenticatedSessionV1, scope: DevHubProjectScopeV1,
+            permit: ExecutionPermitV1, now_ms: i64, room_key: text, request_id: text, body: text,
+            lookup: fn(DevHubProjectScopeV1, PrincipalId, text) -> Result<DevHubLocalRoomBindingV1, text>) -> Result<DevHubLocalRoomReceiptV1, text>:
+        if room_key == "" or room_key.byte_len() > 256 or request_id == "" or request_id.byte_len() > 128 or body.byte_len() > 65536 or body.trim() == "":
+            return Err("local_room_invalid_request")
+        val admitted = devhub_project_authorize_v1(store, caller, scope, DevHubProjectOperationV1.MessengerSend, permit, now_ms)
+        if admitted.is_err(): return Err("local_room_unavailable")
+        val mapped = lookup(scope, admitted.unwrap().principal, room_key)
+        if mapped.is_err(): return Err("local_room_unavailable")
+        val binding = mapped.unwrap()
+        if not _room_binding_matches_v1(binding, scope, admitted.unwrap().principal, room_key): return Err("local_room_unavailable")
+        val room = self.runtime.store.room(binding.room_id)
+        if room.is_err() or room.unwrap().room_id.value != binding.room_id or room.unwrap().workspace_id.value != binding.workspace_id:
+            return Err("local_room_unavailable")
+        # Public visibility is not a send grant. Observe current durable room
+        # membership, not just the runtime's loaded membership snapshot.
+        val member = self.runtime.store.has_current_membership(binding.room_id, binding.identity_id)
+        if member.is_err() or not member.unwrap(): return Err("local_room_unavailable")
+        val identity = self.runtime.store.identity(binding.identity_id)
+        if identity.is_err() or identity.unwrap().identity_id.value != binding.identity_id or identity.unwrap().workspace_id.value != binding.workspace_id or identity.unwrap().kind != IdentityKind.Human:
+            return Err("local_room_unavailable")
+        val key = _local_room_request_key_v1(binding, request_id)
+        val sent = self.runtime.send_message(key, binding.workspace_id, binding.room_id, binding.identity_id, "", MessageOrigin.Human,
+            body, "", key, "", 0, now_ms, key)
+        if not sent.ok: return Err("local_room_unavailable")
+        # The older store duplicate contract returns the original row for a key
+        # even if inputs differ. This adapter admits only the same frozen intent.
+        val retained = self.runtime.store.message(sent.message_id)
+        if retained.is_err(): return Err("local_room_receipt_unavailable")
+        val message = retained.unwrap()
+        if sent.message_id != key or message.message_id.value != key or message.room_seq != sent.room_seq or
+                message.workspace_id.value != binding.workspace_id or message.room_id.value != binding.room_id or
+                message.sender_identity_id.value != binding.identity_id or message.origin != MessageOrigin.Human or
+                message.body != body.trim() or message.correlation_id != key or message.reply_to_id != "" or message.sender_agent_id != "":
+            return Err("local_room_intent_conflict")
+        Ok(DevHubLocalRoomReceiptV1(message_id: sent.message_id, room_seq: sent.room_seq, duplicate: sent.duplicate))
+
+export DevHubLocalRoomSenderV1
