@@ -37,6 +37,8 @@ Invoice total 7068 + 584 = 7652.
 | balanced invoice | AR debit 7652 = revenue 7068 + tax 584 credits, seen by GL and finance trial balance |
 | partial payment | a 3000 payment leaves AR exactly 4652 |
 | open AR is the AR balance | an order of 5997 partly settled by 2000 is listed open at 3997 |
+| pay collects only open AR | 5997 order, 2000 settled, then paid: AR exactly 0, cash 5997 |
+| settled order never overpaid | 5997 settled in the GL, then paid: no further cash, AR 0 |
 | unique document number | a second order under the same id is refused; AR posted once |
 
 ## Operator workflow
@@ -61,7 +63,8 @@ use std.nogc_sync_mut.enterprise_sale.foundation.{
     TenantContext, ActorContext, SessionContext, CommandEnvelope, Money
 }
 use std.nogc_sync_mut.enterprise_sale.goods_sale.{
-    sale_setup, sale_add_product, sale_receive_stock, sale_place_order, sale_available_stock
+    sale_setup, sale_add_product, sale_receive_stock, sale_place_order, sale_available_stock,
+    sale_pay_order, sale_order_status
 }
 use std.nogc_sync_mut.enterprise_crm.crm.{
     crm_setup, crm_lead_create, crm_lead_qualify, crm_opportunity_open,
@@ -224,6 +227,59 @@ describe "WP-17 quote to invoice — CRM, pricing, tax and GL owners agree to th
         expect(open_ar.len()).to_equal(1)
         expect(open_ar[0].0).to_equal("ORD-1")
         expect(open_ar[0].1).to_equal(3997)  # oracle: AR debit 5997 - AR credit 2000
+        store_close(store)
+
+    it "collects only the remaining receivable when a partly settled order is paid":
+        # @req REQ-WP17-006
+        val store = fresh_store("pay_partial")
+        val t = tenant_a()
+        val admin = actor("admin-1", "admin")
+        val rep = actor("rep-1", "sales")
+        sale_add_product(store, session_for(admin, t), t, admin, "SKU-A", "Widget", usd(1999))
+        sale_receive_stock(store, session_for(admin, t), t, admin, "SKU-A", 10)
+
+        step("Place an order of 3 x 1999 and settle 2000 against its receivable")
+        expect(sale_place_order(store, session_for(rep, t), t, rep, envelope("ord-1", "sale.order.place"), "ORD-1", "SKU-A", 3).ok).to_equal(true)
+        uow_begin(store)
+        val settled = gl_post_pair(store, "tenant-a", "ORD-1", "cash", "accounts_receivable", 2000, 4102444800)
+        uow_commit(store)
+        assert_true(settled)
+
+        step("Pay the order; only the open 3997 is collected")
+        val paid = sale_pay_order(store, session_for(rep, t), t, rep, envelope("pay-1", "sale.order.pay"), "ORD-1")
+        expect(paid.reason).to_equal("accepted")
+        expect(sale_order_status(store, "tenant-a", "ORD-1")).to_equal("paid")
+        # @capture(statistics): AR and cash after partial settlement + payment
+        expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(0)  # oracle: 5997 - 2000 - 3997
+        expect(journal_amount(store, "ORD-1", "cash", "debit")).to_equal(5997)  # oracle: 2000 + 3997 = order total
+        expect(journal_amount(store, "ORD-1", "accounts_receivable", "credit")).to_equal(5997)  # oracle: AR credited once per settlement, never past the debit
+        expect(gl_trial_balance_of(store, "tenant-a").balanced).to_equal(true)
+        expect(fin_ar_open(store, "tenant-a").len()).to_equal(0)
+        store_close(store)
+
+    it "never drives the receivable negative when an already settled order is paid":
+        # @req REQ-WP17-007
+        val store = fresh_store("pay_settled")
+        val t = tenant_a()
+        val admin = actor("admin-1", "admin")
+        val rep = actor("rep-1", "sales")
+        sale_add_product(store, session_for(admin, t), t, admin, "SKU-A", "Widget", usd(1999))
+        sale_receive_stock(store, session_for(admin, t), t, admin, "SKU-A", 10)
+
+        step("Place an order of 3 x 1999 and settle all 5997 through the GL")
+        expect(sale_place_order(store, session_for(rep, t), t, rep, envelope("ord-1", "sale.order.place"), "ORD-1", "SKU-A", 3).ok).to_equal(true)
+        uow_begin(store)
+        val settled = gl_post_pair(store, "tenant-a", "ORD-1", "cash", "accounts_receivable", 5997, 4102444800)
+        uow_commit(store)
+        assert_true(settled)
+
+        step("Paying records the order as paid and posts no further cash")
+        val paid = sale_pay_order(store, session_for(rep, t), t, rep, envelope("pay-1", "sale.order.pay"), "ORD-1")
+        expect(paid.reason).to_equal("accepted")
+        expect(sale_order_status(store, "tenant-a", "ORD-1")).to_equal("paid")
+        expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(0)  # oracle: 5997 - 5997, no extra credit
+        expect(journal_amount(store, "ORD-1", "cash", "debit")).to_equal(5997)  # oracle: one GL settlement only
+        expect(gl_trial_balance_of(store, "tenant-a").balanced).to_equal(true)
         store_close(store)
 
     it "refuses a second order under an already used order number":
