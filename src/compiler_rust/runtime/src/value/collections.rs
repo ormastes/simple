@@ -8185,6 +8185,37 @@ pub extern "C" fn rt_slice(collection: RuntimeValue, start: i64, end: i64, step:
                 result
             }
         }
+        Some(HeapObjectType::Tuple) => {
+            let Some(tup) = get_typed_ptr::<RuntimeTuple>(collection, HeapObjectType::Tuple) else {
+                return RuntimeValue::NIL;
+            };
+            unsafe {
+                let len = (*tup).len as i64;
+                let start = if start < 0 {
+                    (len + start).max(0)
+                } else {
+                    start.min(len)
+                };
+                let end = if end < 0 { (len + end).max(0) } else { end.min(len) };
+                if start >= end {
+                    return rt_tuple_new(0);
+                }
+                let result_len = ((end - start + step - 1) / step) as u64;
+                let result = rt_tuple_new(result_len);
+                if result.is_nil() {
+                    return result;
+                }
+                let src_slice = (*tup).as_slice();
+                let mut idx = start;
+                let mut out = 0u64;
+                while idx < end {
+                    rt_tuple_set(result, out, src_slice[idx as usize]);
+                    out += 1;
+                    idx += step;
+                }
+                result
+            }
+        }
         Some(HeapObjectType::String) => {
             let Some(str_ptr) = get_typed_ptr::<RuntimeString>(collection, HeapObjectType::String) else {
                 return RuntimeValue::NIL;

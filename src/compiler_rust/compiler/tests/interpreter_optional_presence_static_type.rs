@@ -523,3 +523,94 @@ fn method_of_second_modules_struct_constructs_its_own_same_name_struct() {
     );
     assert_eq!(bits, 1 + 2 + 4);
 }
+
+/// todo 925: `receiver_declared_optional` must resolve the receiver's owner
+/// class through `resolve_class_for_instance`, not the flat `classes` slot
+/// where another module's colliding `W` may have won (optional vs non-optional).
+#[test]
+fn colliding_class_field_optional_presence_uses_instance_class_def() {
+    let bits = run_with_modules(
+        "class Maybe2:
+    has: bool
+    fn is_some() -> bool:
+        self.has
+
+class W:
+    opt_m: Maybe2?
+
+fn make_a() -> W:
+    W(opt_m: Maybe2(has: false))
+",
+        "use a.{Maybe2}
+
+class W:
+    req_m: Maybe2
+
+fn make_b() -> W:
+    W(req_m: Maybe2(has: false))
+",
+        "use a.{make_a}
+use b.{make_b}
+
+fn main() -> i64:
+    val aw = make_a()
+    val bw = make_b()
+    var bits = 0
+    if aw.opt_m.is_some(): bits = bits + 1
+    if not bw.req_m.is_some(): bits = bits + 2
+    bits
+main = main()
+",
+    );
+    assert_eq!(bits, 1 + 2);
+}
+
+/// todo 925: lazy-module case for row 899 — `b` lazily imports `Maybe2` from `a`
+/// (which also declares `W`), and `main` lazily imports `make_b` from `b`;
+/// each module's `W(..)` and `b`'s method `W(..)` construct their own `W`.
+#[test]
+fn lazy_imported_modules_construct_their_own_same_name_class() {
+    let bits = run_with_modules(
+        "class Maybe2:
+    has: bool
+    fn is_some() -> bool:
+        self.has
+
+class W:
+    taga: i64
+
+fn a_w() -> W:
+    W(taga: 7)
+",
+        "use lazy a.{Maybe2}
+
+class W:
+    tagb: i64
+    fn copy_plus() -> W:
+        W(tagb: self.tagb + 1)
+
+fn make_b() -> W:
+    W(tagb: 5)
+
+fn b_maybe() -> bool:
+    Maybe2(has: true).is_some()
+",
+        "use a.{a_w}
+use lazy b.{make_b, b_maybe}
+
+fn main() -> i64:
+    val aw = a_w()
+    val maybe_ok = b_maybe()
+    val bw = make_b()
+    val bc = bw.copy_plus()
+    var bits = 0
+    if aw.taga == 7: bits = bits + 1
+    if maybe_ok: bits = bits + 2
+    if bw.tagb == 5: bits = bits + 4
+    if bc.tagb == 6: bits = bits + 8
+    bits
+main = main()
+",
+    );
+    assert_eq!(bits, 1 + 2 + 4 + 8);
+}

@@ -420,6 +420,36 @@ impl<'a> MirLowerer<'a> {
                 *arg_reg = float_reg;
                 continue;
             }
+            // An integer variable/expression flowing into a declared `f32`/`f64`
+            // parameter (including an indirect closure call `f(i)`) must be
+            // converted numerically before crossing the call / inlining boundary.
+            if matches!(param_ty, TypeId::F32 | TypeId::F64)
+                && matches!(
+                    arg_expr.ty,
+                    TypeId::I8
+                        | TypeId::I16
+                        | TypeId::I32
+                        | TypeId::I64
+                        | TypeId::U8
+                        | TypeId::U16
+                        | TypeId::U32
+                        | TypeId::U64
+                )
+            {
+                let from_ty = arg_expr.ty;
+                let source = *arg_reg;
+                *arg_reg = self.with_func(|func, current_block| {
+                    let dest = func.new_vreg();
+                    func.block_mut(current_block).unwrap().instructions.push(MirInst::Cast {
+                        dest,
+                        source,
+                        from_ty,
+                        to_ty: param_ty,
+                    });
+                    dest
+                })?;
+                continue;
+            }
             // An explicit `Some(x)` of an `f64?` keeps x's raw IEEE bits in
             // the enum payload slot (readers recover them from the static
             // type). Past an erased parameter nothing knows the type, so hand
