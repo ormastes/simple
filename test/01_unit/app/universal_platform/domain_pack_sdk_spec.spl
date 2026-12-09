@@ -1,0 +1,159 @@
+"""
+## Purpose and audience
+Acceptance oracles for WP-25 of the universal software plan (domain-pack SDK):
+a new vertical is assembled from existing registered capabilities without
+copying them. Audience: an engineer writing a domain pack, who needs to know
+which manifest fields are required and which declarations are refused, and
+the WP-25 reviewer who must trust that a pack cannot ship its own store, auth,
+session or search stack when the capability-owner registry already names one.
+## Operator workflow
+bin/simple test test/01_unit/app/universal_platform/domain_pack_sdk_spec.spl
+## Compatibility and limitations
+A pack manifest is flat SDN read by the shared `std.common.sdn` parser; the
+registry is `config/api/capability_owners.sdn`. Only capabilities that have a
+registry row can be refused: an infrastructure concern with no row (auth/RBAC
+policy, record store) is not yet detected — see
+doc/08_tracking/bug/domain_pack_sdk_gaps_2026-12-09.md. The library-lending
+vertical needs a `reservation_booking` row that the registry does not yet
+carry; this spec supplies it as an explicitly labelled proposed row.
+## Verification guidance and troubleshooting
+Every refusal is a named `DPK-00n` message naming the field or capability.
+A `DPK-002 unknown capability` for a capability you know exists means its
+registry row is missing — propose the row; do not drop the requirement.
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: domain-pack-sdk
+
+use std.spec.*
+use std.io_runtime.{file_read, file_exists, file_delete, dir_create_all}
+use std.nogc_sync_mut.domain_pack.manifest.{
+    DomainPack, CapOwner, domain_pack_parse, registry_owners, domain_pack_validate
+}
+use std.nogc_sync_mut.enterprise_store.store.{store_open}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope
+}
+use std.nogc_sync_mut.enterprise_gl.gl.{gl_trial_balance_of}
+use app.domain_packs.library_lending.lending.{
+    lending_setup, lending_register_copy, lend_copy, charge_late_fee, loan_status
+}
+
+val registry_path = "config/api/capability_owners.sdn"
+val pack_path = "src/app/domain_packs/library_lending/pack.sdn"
+
+# Proposed WP-25 registry row (NOT in config/api/capability_owners.sdn yet; the
+# registry is owner-edited). The path is checked to exist before it is used.
+val proposed_booking_owner = "src/lib/nogc_sync_mut/enterprise_booking/booking.spl"
+
+fn owners_with_proposed_rows() -> [CapOwner]:
+    registry_owners(file_read(registry_path)) + [CapOwner(id: "reservation_booking", owner: proposed_booking_owner)]
+
+fn tenant() -> TenantContext:
+    TenantContext(tenant_id: "lib-1", name: "Town Library")
+
+fn librarian() -> ActorContext:
+    ActorContext(actor_id: "librarian-1", role: "admin")
+
+fn session_for(who: ActorContext) -> SessionContext:
+    SessionContext(token: "tok-" + who.actor_id, actor_id: who.actor_id, tenant_id: "lib-1", active: true)
+
+fn envelope(key: text, action: text) -> CommandEnvelope:
+    CommandEnvelope(request_id: "req-" + key, idempotency_key: key, action: action, payload: "")
+
+fn fresh_store(name: text):
+    dir_create_all("build/test-artifacts")
+    val p = "build/test-artifacts/wp25_lending_" + name + ".db"
+    if file_exists(p):
+        file_delete(p)
+    val store = store_open(p)
+    lending_setup(store)
+    store
+
+describe "Domain-pack SDK (WP-25)":
+
+    it "loads the library-lending pack manifest with every required field":
+        # @req REQ-WP25-001
+        step("Read the library-lending pack manifest through the shared SDN parser")
+        val parsed = domain_pack_parse(file_read(pack_path))
+        val pack = parsed.0
+        # @capture(statistics): manifest parse problems (expected none)
+        step("Verify the manifest declares vocabulary, invariants, workflows and requirements")
+        expect(parsed.1).to_equal([])
+        expect(pack.name).to_equal("library_lending")
+        expect(pack.vocabulary).to_contain("book_copy")
+        expect(pack.invariants).to_contain("copy_single_active_loan")
+        expect(pack.invariants).to_contain("late_fee_journal_balanced")
+        expect(pack.workflows).to_equal(["lend_copy", "charge_late_fee"])
+        expect(pack.required_caps).to_contain("business_journal")
+
+    it "refuses a manifest missing a required field with a named error":
+        # @req REQ-WP25-002
+        step("Parse a manifest that has a name but no workflows or invariants")
+        val parsed = domain_pack_parse("name: half_pack\nversion: \"0.1\"\nvocabulary: [thing]\nrequires: [business_journal]\n")
+        # @capture(statistics): named parse problems for the incomplete manifest
+        step("Verify each missing field is named")
+        expect(parsed.1).to_contain("DPK-001 missing field invariants")
+        expect(parsed.1).to_contain("DPK-001 missing field workflows")
+
+    it "refuses a pack that re-implements a registered store, session or search owner":
+        # @req REQ-WP25-003
+        step("Parse a pack that claims to provide its own search, session and DB server")
+        val src = "name: rogue_pack\nversion: \"0.1\"\nvocabulary: [thing]\ninvariants: [x]\nworkflows: [w]\nrequires: [business_journal]\nprovides: [search_fts, app_session, db_server, rogue_rules]\n"
+        val pack = domain_pack_parse(src).0
+        step("Validate it against the live capability-owner registry")
+        val problems = domain_pack_validate(pack, registry_owners(file_read(registry_path)))
+        # @capture(statistics): refusals naming each duplicated capability and its owner
+        step("Verify every duplicated capability is refused with its registered owner, and the pack-local one is allowed")
+        expect(problems).to_contain("DPK-003 reimplements registered capability search_fts (owner src/lib/nogc_sync_mut/db/dbfs_engine/fts)")
+        expect(problems).to_contain("DPK-003 reimplements registered capability app_session (owner src/lib/common/ui/access_session.spl)")
+        expect(problems).to_contain("DPK-003 reimplements registered capability db_server (owner src/lib/nogc_sync_mut/database/server)")
+        expect(problems.len()).to_equal(3)
+
+    it "refuses a requirement on a capability the registry does not know":
+        # @req REQ-WP25-004
+        step("Validate a pack requiring an unregistered capability")
+        val pack = domain_pack_parse("name: p\nversion: \"0.1\"\nvocabulary: [t]\ninvariants: [i]\nworkflows: [w]\nrequires: [business_journal, teleport_engine]\n").0
+        val problems = domain_pack_validate(pack, registry_owners(file_read(registry_path)))
+        # @capture(statistics): refusal for the unknown requirement
+        step("Verify the unknown requirement is named and the registered one passes")
+        expect(problems).to_equal(["DPK-002 unknown capability teleport_engine"])
+
+    it "assembles library lending from registered owners and enforces both invariants end to end":
+        # @req REQ-WP25-005
+        step("Confirm the proposed reservation owner is a real path")
+        expect(file_exists(proposed_booking_owner)).to_equal(true)
+        step("Load and validate the pack against the registry plus the proposed row")
+        val pack = domain_pack_parse(file_read(pack_path)).0
+        expect(domain_pack_validate(pack, owners_with_proposed_rows())).to_equal([])
+
+        val store = fresh_store("e2e")
+        val t = tenant()
+        val who = librarian()
+        val s = session_for(who)
+        step("Register one book copy as an exclusive reservable resource")
+        expect(lending_register_copy(store, s, t, who, "copy-42").reason).to_equal("accepted")
+
+        step("Run lend_copy: member A borrows copy-42 for [1000, 2000)")
+        val first = lend_copy(store, s, t, who, envelope("loan-a", "lend"), "loan-a", "copy-42", 1000, 2000, 900)
+        expect(first.reason).to_equal("accepted")
+        expect(loan_status(store, "lib-1", "loan-a")).to_equal("confirmed")
+
+        # oracle: exclusive-unit overlap rule — half-open ranges [a,b) and [c,d)
+        # overlap iff a < d and c < b (1500 < 2000 and 1000 < 2500).
+        step("Invariant copy_single_active_loan: an overlapping second loan is refused")
+        val second = lend_copy(store, s, t, who, envelope("loan-b", "lend"), "loan-b", "copy-42", 1500, 2500, 900)
+        expect(second.reason).to_equal("conflict")
+        step("A non-overlapping loan [2000, 3000) is accepted (half-open boundary)")
+        expect(lend_copy(store, s, t, who, envelope("loan-c", "lend"), "loan-c", "copy-42", 2000, 3000, 900).reason).to_equal("accepted")
+
+        step("Run charge_late_fee: 250 cents posted to the one journal owner")
+        expect(charge_late_fee(store, s, t, who, envelope("fee-a", "fee"), "fee-a", "member-a", 250).reason).to_equal("accepted")
+        # oracle: double-entry — sum(debits) == sum(credits) over the trial balance.
+        val tb = gl_trial_balance_of(store, "lib-1")
+        # @capture(statistics): trial balance after the late-fee posting
+        expect(tb.debit_total).to_equal(250)
+        expect(tb.credit_total).to_equal(250)
+        expect(tb.balanced).to_equal(true)
+        step("Invariant late_fee_journal_balanced: a zero fee is refused by the journal owner before any write")
+        expect(charge_late_fee(store, s, t, who, envelope("fee-b", "fee"), "fee-b", "member-a", 0).reason).to_equal("invalid-record")
+        expect(gl_trial_balance_of(store, "lib-1").debit_total).to_equal(250)
