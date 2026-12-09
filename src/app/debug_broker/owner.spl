@@ -13,6 +13,7 @@ use app.debug_broker.output_wire.{output_wire_decode}
 use app.debug_broker.dedup.{RequestLedgerV1, AdmitV1, ledger_new, ledger_admit, ledger_record, stale_stop_check}
 use app.debug_broker.cursor.{wait_timeout_reply}
 use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, OUTPUT_CONFIGURE_CORE_PREFIX}
+use app.debug_broker.worker_proc.{is_worker_lost, worker_lost_detail}
 
 pub struct BrokerOwnerV1:
     daemon: text
@@ -114,6 +115,13 @@ fn finish<B>(o: BrokerOwnerV1, be: B, req: BrokerRequestV1, reply: BrokerReplyV1
 fn unchanged<B>(o: BrokerOwnerV1, be: B, reply: BrokerReplyV1) -> OwnerStepBV1<B>:
     OwnerStepBV1(owner: o, reply: reply, backend: be)
 
+# A worker death is isolated to its session: Lost + OwnerLost reply, the owner and other sessions go on.
+fn worker_lost_step<B>(o: BrokerOwnerV1, be: B, req: BrokerRequestV1, cur: SessionRecordV1, e: text, now: i64) -> OwnerStepBV1<B>:
+    val lost = record_on_owner_restart(cur, now)
+    val reply = broker_reply_v1(req.request_id, BrokerStatusV1.OwnerLost, "backend worker lost: {worker_lost_detail(e)}", Some(lost),
+        lost.output_cursor, now, "simple debug launch (session {qid_of(req.daemon, cur.id.sid)} lost with its backend worker; start a new session)")
+    finish(o, be, req, reply, put_record(o.records, lost), o.sid_counter)
+
 fn handle_launch<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, now: i64) -> OwnerStepBV1<B>:
     var be = backend
     val mint = next_sid(o.sid_prefix, o.sid_counter)
@@ -146,6 +154,8 @@ fn handle_session_op<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: Brok
         result = if req.core.starts_with(OUTPUT_CONFIGURE_CORE_PREFIX): be.observe(cur.id, req.core) else: Err("configure needs an output sink")
     match result:
         case Err(e):
+            if is_worker_lost(e):
+                return worker_lost_step(o, be, req, cur, e, now)
             finish(o, be, req, reject(req, BrokerStatusV1.Error, e, Some(cur), now), o.records, o.sid_counter)
         case Ok(obs):
             var rec = stored_record(obs, cur.id)
@@ -190,6 +200,8 @@ fn handle_wait<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequ
         polls = polls + 1
         match be.observe(cur.id, req.core):
             case Err(e):
+                if is_worker_lost(e):
+                    return worker_lost_step(o, be, req, last, e, now)
                 return finish(o, be, req, reject(req, BrokerStatusV1.Error, e, Some(last), now), put_record(o.records, last), o.sid_counter)
             case Ok(obs):
                 last = stored_record(obs, cur.id)
