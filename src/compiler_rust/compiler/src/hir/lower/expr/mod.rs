@@ -1007,17 +1007,22 @@ impl Lowerer {
                 ret: function.return_type,
             }));
         }
+        // Not lowered yet: the signature recorded at registration, so
+        // `val f = later_fn` (a function declared after the use) is the
+        // function, not its `globals` RESULT type (todo 1123 review). The
+        // lowered function above wins once it exists: an unannotated result
+        // is VOID at registration but inferred by lowering.
+        if let Some(ty) = self.declared_function_value_types.get(&target).copied() {
+            return Some(ty);
+        }
 
         match self.globals.get(&target).copied() {
-            // A declared function's `globals` entry is its RETURN type, so a
-            // function-typed entry is ambiguous for a function that returns a
-            // function (`fn mk() -> fn(i64) -> i64`) not lowered yet (a
-            // forward reference): its own declared type is the value type,
-            // else `mk()` would be typed as the returned function's result
-            // (todo 1126).
-            Some(ty) if matches!(self.module.types.get(ty), Some(HirType::Function { .. })) => {
-                Some(self.declared_function_value_types.get(&target).copied().unwrap_or(ty))
-            }
+            // A declared function's `globals` entry is its RETURN type; a
+            // function declared in this unit was answered above from its
+            // registered signature (todo 1126: a forward `fn mk() -> fn(i64)
+            // -> i64` is not its result). What remains is a function-typed
+            // global value.
+            Some(ty) if matches!(self.module.types.get(ty), Some(HirType::Function { .. })) => Some(ty),
             _ => self.imported_function_value_types.get(&target).copied(),
         }
     }

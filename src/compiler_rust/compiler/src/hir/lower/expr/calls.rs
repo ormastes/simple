@@ -152,30 +152,31 @@ impl Lowerer {
     /// declared after the use) is typed by its RESULT in `globals`, so
     /// `e.ty` alone would call `fn later() -> i64` an integer and
     /// `fn mk() -> fn(i64) -> i64` a `fn(i64) -> i64`. Taken from the
-    /// signature recorded at registration (`declared_function_value_types`)
-    /// or import, else from the lowered function (memoised per symbol: the
-    /// type registry does not intern); `None` for anything else (a forward
-    /// flatten-owned or generic function, a global value).
+    /// lowered function (memoised per symbol: the type registry does not
+    /// intern; an unannotated result is inferred there, VOID at
+    /// registration), else the signature recorded at registration
+    /// (`declared_function_value_types`) or import; `None` for anything else
+    /// (a forward flatten-owned or generic function, a global value).
     fn global_fn_value_type(&mut self, e: &HirExpr) -> Option<TypeId> {
         let HirExprKind::Global(symbol) = &e.kind else {
             return None;
         };
-        if let Some(ty) = self
-            .declared_function_value_types
-            .get(symbol)
-            .or_else(|| self.imported_function_value_types.get(symbol))
-            .or_else(|| self.global_fn_value_type_memo.get(symbol))
-        {
+        if let Some(ty) = self.global_fn_value_type_memo.get(symbol) {
             return Some(*ty);
         }
-        let function = self.module.functions.iter().find(|f| &f.name == symbol)?;
-        let fn_ty = HirType::Function {
-            params: function.params.iter().map(|param| param.ty).collect(),
-            ret: function.return_type,
-        };
-        let ty = self.module.types.register(fn_ty);
-        self.global_fn_value_type_memo.insert(symbol.clone(), ty);
-        Some(ty)
+        if let Some(function) = self.module.functions.iter().find(|f| &f.name == symbol) {
+            let fn_ty = HirType::Function {
+                params: function.params.iter().map(|param| param.ty).collect(),
+                ret: function.return_type,
+            };
+            let ty = self.module.types.register(fn_ty);
+            self.global_fn_value_type_memo.insert(symbol.clone(), ty);
+            return Some(ty);
+        }
+        self.declared_function_value_types
+            .get(symbol)
+            .or_else(|| self.imported_function_value_types.get(symbol))
+            .copied()
     }
 
     /// `(slot, value)` with both results opened (ANY) when either is VOID: a
