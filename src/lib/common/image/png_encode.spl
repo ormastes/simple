@@ -1,7 +1,8 @@
 # PNG Encode — Minimal ARGB [u32] to PNG bytes encoder
 #
 # Counterpart to png_decode.spl. Supports 8-bit RGB (color type 2) and
-# RGBA (color type 6), single IDAT chunk, all scanlines filter type 0 (None).
+# RGBA (color type 6), plus 16-bit gray (type 0) and RGBA (type 6) from [u16]
+# samples; single IDAT chunk, all scanlines filter type 0 (None).
 # Single-pass encoder: streams stored DEFLATE (BTYPE=00) blocks, pixels, and
 # Adler-32 directly into the pre-sized output buffer, then computes IHDR/IDAT
 # CRC-32 checksums in-place via an 8-byte-at-a-time IEEE lookup table.
@@ -26,6 +27,23 @@ pub fn encode_argb_to_png_rgb(pixels: [u32], width: i32, height: i32) -> [u8]:
     Alpha bits are dropped; decode_png_to_argb restores them as 255.
     """
     _encode_png_fast(pixels, width, height, true)
+
+@allow(primitive_api) # reason: pixel dimensions (width, height) match sibling encode_argb_to_png API
+pub fn encode_rgba16_to_png(samples: [u16], width: i32, height: i32) -> [u8]:
+    """Encode 16-bit RGBA samples as a depth-16 RGBA PNG (color type 6).
+
+    `samples` is interleaved R, G, B, A per pixel in raster order — the
+    `PngImage16.samples` layout decode_png_to_rgba16 produces. Each sample
+    is written big-endian (ISO/IEC 15948 §7.1), so all 16 bits survive.
+    Missing samples (short input) are written as 0.
+    """
+    _encode_png16(samples, width, height, 4, 6u8)
+
+@allow(primitive_api) # reason: pixel dimensions (width, height) match sibling encode_argb_to_png API
+pub fn encode_gray16_to_png(samples: [u16], width: i32, height: i32) -> [u8]:
+    """Encode one 16-bit gray sample per pixel as a depth-16 grayscale PNG
+    (color type 0), big-endian per ISO/IEC 15948 §7.1."""
+    _encode_png16(samples, width, height, 1, 0u8)
 
 # ============================================================================
 # Internals
@@ -66,6 +84,83 @@ fn _png_crc32_range(buf: [u8], start: i64, end_pos: i64, tbl: [i64]) -> i64:
         crc = ((crc >> 8) & 0xFFFFFF) ^ tbl[(crc ^ (buf[i as i32] as i64)) & 255]
         i = i + 1
     (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+fn _png16_push_be32(out: [u8], v: i64) -> [u8]:
+    var o = out
+    o.push(((v >> 24) & 255) as u8)
+    o.push(((v >> 16) & 255) as u8)
+    o.push(((v >> 8) & 255) as u8)
+    o.push((v & 255) as u8)
+    o
+
+fn _png16_push_chunk(out: [u8], kind: [u8], body: [u8], tbl: [i64]) -> [u8]:
+    var typed: [u8] = []
+    for b in kind: typed.push(b)
+    for b in body: typed.push(b)
+    var o = _png16_push_be32(out, body.len() as i64)
+    for b in typed: o.push(b)
+    _png16_push_be32(o, _png_crc32_range(typed, 0, typed.len() as i64, tbl))
+
+fn _encode_png16(samples: [u16], width: i32, height: i32, channels: i32, color_type: u8) -> [u8]:
+    # Depth-16 path: filter 0 scanlines, stored DEFLATE blocks, Adler-32,
+    # sharing the CRC-32 helpers above with the 8-bit encoder.
+    val w = if width > 0: width else: 0
+    val h = if height > 0: height else: 0
+    var raw: [u8] = []
+    val n = samples.len() as i64
+    var y: i32 = 0
+    while y < h:
+        raw.push(0u8)
+        var i: i64 = (y as i64) * (w as i64) * (channels as i64)
+        val row_end = i + (w as i64) * (channels as i64)
+        while i < row_end:
+            val s: i64 = if i < n: samples[i as i32] as i64 else: 0
+            raw.push(((s >> 8) & 255) as u8)
+            raw.push((s & 255) as u8)
+            i = i + 1
+        y = y + 1
+
+    var z: [u8] = [0x78u8, 0x01u8]
+    val raw_len = raw.len() as i64
+    var off: i64 = 0
+    if raw_len == 0:
+        z.push(1u8)
+        z.push(0u8)
+        z.push(0u8)
+        z.push(255u8)
+        z.push(255u8)
+    while off < raw_len:
+        val bl = if raw_len - off > 65535: 65535 else: raw_len - off
+        z.push(if off + bl == raw_len: 1u8 else: 0u8)
+        z.push((bl & 255) as u8)
+        z.push(((bl >> 8) & 255) as u8)
+        z.push(((bl ^ 65535) & 255) as u8)
+        z.push((((bl ^ 65535) >> 8) & 255) as u8)
+        var k: i64 = off
+        while k < off + bl:
+            z.push(raw[k as i32])
+            k = k + 1
+        off = off + bl
+    var ad_a: i64 = 1
+    var ad_b: i64 = 0
+    for b in raw:
+        ad_a = (ad_a + (b as i64)) % 65521
+        ad_b = (ad_b + ad_a) % 65521
+    z = _png16_push_be32(z, (ad_b << 16) | ad_a)
+
+    val tbl = _png_crc32_table()
+    val empty: [u8] = []
+    var ihdr = _png16_push_be32(empty, width as i64)
+    ihdr = _png16_push_be32(ihdr, height as i64)
+    ihdr.push(16u8)
+    ihdr.push(color_type)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    var out: [u8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    out = _png16_push_chunk(out, [73u8, 72u8, 68u8, 82u8], ihdr, tbl)
+    out = _png16_push_chunk(out, [73u8, 68u8, 65u8, 84u8], z, tbl)
+    _png16_push_chunk(out, [73u8, 69u8, 78u8, 68u8], empty, tbl)
 
 fn _encode_png_fast(pixels: [u32], width: i32, height: i32, rgb_only: bool) -> [u8]:
     val w = if width > 0: width else: 0

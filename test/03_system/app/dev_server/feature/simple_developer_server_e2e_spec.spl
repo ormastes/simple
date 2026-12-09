@@ -43,8 +43,15 @@ use app.dev_server.project_services_v1.{
 use app.dev_server.scv_and_orchestrator_v1.{SupervisedScvQueueServiceV1, OrchestratorControlServiceV1}
 use app.dev_server.files_and_mail_v1.{HostedFileServiceV1}
 use app.dev_server.collaboration_and_ops_v1.{
-    HostedMessengerGatewayV1, HostedMeetingControlV1, create_and_verify_13_owner_restore_v1
+    HostedMessengerGatewayV1, HostedMeetingControlV1,
+    create_and_verify_13_owner_restore_v1, create_and_verify_13_owner_restore_payloads_v1
 }
+use app.dev_server.spk_service_package_v1.{
+    SpkPackageDescriptorV1, build_spk_package_bytes_v1, inspect_spk_bytes_v1
+}
+use app.dev_server.api_router_v1.{ApiHttpRequestV1, DevServerApiRouterV1}
+use app.dev_server.devhub_client_v1.{DevHubClientConfigV1, DevHubSimpleServerClientV1}
+use std.nogc_sync_mut.archive.zip.{zip_text_file}
 use std.common.crypto.sha256.{sha256_text}
 
 # @step: Provision hosted ssod identity, install SWA + managed service host, and verify capability discovery
@@ -122,7 +129,7 @@ fn step_execute_section14_e2e_demo() -> text:
 
     var wiki = HostedWikiServiceV1.new()
     val wp = wiki.create_page("project", "Runbook", "See " + iss.issue_id, ["alice", "bob"]).unwrap()
-    val wp2 = wiki.edit_page(wp.page_id, 1, "Fixed " + iss.issue_id).unwrap()
+    val wp2 = wiki.edit_page_authorized(wp.page_id, 1, "Fixed " + iss.issue_id, "alice").unwrap()
 
     val fail_trace = evaluate_caret_trace_rollup_v1("REQ-SDS-008", [
         TraceEvidenceCaseV1(req_id: "REQ-SDS-008", case_id: "t1", layer: "system", snapshot_rev: "c1", state: "failed", run_id: "r1", assertion_id: "a1")
@@ -180,12 +187,29 @@ fn step_collaboration_revocation_and_restore() -> text:
         case Ok(_): "OK"
         case Err(e): e
 
-    val restore = create_and_verify_13_owner_restore_v1(
+    val restore = create_and_verify_13_owner_restore_payloads_v1(
         "chk-e2e-1", "rev-e2e-1",
+        {"devhub": [100u8, 101u8, 118u8]},
         {"identity": "h1", "files": "h2", "meetings": "h3", "packages": "h4", "service_runtime": "h5"},
         true, true, true, true
     ).unwrap()
-    "chat={chat_denied};mtg={mtg_denied};file={file_denied};restore_owners={restore.extended_owners_verified.len()};workers={restore.workers_released}"
+    val spk_bytes = build_spk_package_bytes_v1(SpkPackageDescriptorV1(
+        service_id: "e2e-svc", shape: PackageShapeKindV1.ServiceSpk, generation: 1,
+        min_host_abi: "1.0", executable_entry: "tracker.issue_edit",
+        required_dep: "", required_dep_min_gen: 0, secret_ref: "sec:e2e", migration_compatible: true
+    ), [zip_text_file("bin/e2e", "ok")]).unwrap()
+    val spk_info = inspect_spk_bytes_v1(spk_bytes).unwrap()
+    var api = DevServerApiRouterV1.new_seeded_local_v1()
+    val api_issue = api.handle_http("https://team.local", ApiHttpRequestV1(
+        method: "POST", path: "/v1/projects/simple/issues?src=e2e", caller_principal: "alice",
+        tenant_id: "acme", expected_revision: -1, idempotency_key: "e2e-i1", correlation_id: "e2e-c1",
+        body: "{\"title\":\"E2E REST Issue\"}"
+    ))
+    val client = DevHubSimpleServerClientV1.new(DevHubClientConfigV1(
+        host_addr: "127.0.0.1:8780", caller_principal: "alice", session_id: "sess-a", csrf_token: "tok", timeout_ms: 500
+    ))
+    val client_ok = client.resolve_operation_or_error("issue.create").is_ok()
+    "chat={chat_denied};mtg={mtg_denied};file={file_denied};restore_owners={restore.extended_owners_verified.len()};workers={restore.workers_released};spk={spk_info.shape_code};api={api_issue.status};cli={client_ok}"
 
 describe "Simple Developer Server End-to-End Qualification":
 
@@ -234,3 +258,6 @@ describe "Simple Developer Server End-to-End Qualification":
         expect(out).to_contain("file=SHARE_TICKET_REVOKED_OR_EXPIRED") # oracle: revoked share ticket blocks attachment download
         expect(out).to_contain("restore_owners=13") # oracle: all 13 server owners verified in isolated restore
         expect(out).to_contain("workers=true") # oracle: external workers released only after verification and reconciliation
+        expect(out).to_contain("spk=service") # oracle: non-web .spk service archive built and inspected
+        expect(out).to_contain("api=200") # oracle: REST API router admits and creates issue over HTTP contract
+        expect(out).to_contain("cli=true") # oracle: bidirectional DevHub client resolves canonical operation catalog
