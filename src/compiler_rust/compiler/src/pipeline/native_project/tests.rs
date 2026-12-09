@@ -1016,6 +1016,7 @@ fn native_project_extra_provider_resolves_symbol_and_suppresses_stub() {
     assert!(std::process::Command::new(&output).status().unwrap().success());
 
     let imports = ModuleImports {
+        inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         import_map: std::sync::Arc::new(std::collections::HashMap::new()),
         ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
         all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7338,6 +7339,7 @@ int main(void) { app_call(); return 0; }
     let mut all_mangled = std::collections::HashMap::new();
     all_mangled.insert("unused".to_string(), vec!["rt_unused".to_string()]);
     let imports = ModuleImports {
+        inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         import_map: std::sync::Arc::new(std::collections::HashMap::new()),
         ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
         all_mangled: std::sync::Arc::new(all_mangled),
@@ -7457,6 +7459,7 @@ void __module_init_security_registry(void) {
     }
 
     let imports = ModuleImports {
+        inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         import_map: std::sync::Arc::new(std::collections::HashMap::new()),
         ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
         all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7768,6 +7771,7 @@ int main(int argc, char** argv) {
         .success());
 
     let imports = ModuleImports {
+        inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         import_map: std::sync::Arc::new(std::collections::HashMap::new()),
         ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
         all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7910,6 +7914,7 @@ int main(void) {
         .success());
 
     let imports = ModuleImports {
+        inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         import_map: std::sync::Arc::new(std::collections::HashMap::new()),
         ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
         all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7987,6 +7992,7 @@ int main(void) {
         .success());
 
     let imports = ModuleImports {
+        inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         import_map: std::sync::Arc::new(std::collections::HashMap::new()),
         ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
         all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -8058,6 +8064,7 @@ int main(void) { return (int)run_check(); }
         .success());
 
     let imports = ModuleImports {
+        inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         import_map: std::sync::Arc::new(std::collections::HashMap::new()),
         ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
         all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -8846,6 +8853,7 @@ fn test_freestanding_weak_boot_alias_uses_strong_simple_suffix_match() {
         .success());
 
     let imports = ModuleImports {
+        inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         import_map: std::sync::Arc::new(std::collections::HashMap::new()),
         ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
         all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -9770,6 +9778,7 @@ fn native_method_default_change_invalidates_caller_cache() {
 /// Build an all-empty `ImportMapResult` for fingerprint unit tests.
 fn empty_import_map_result() -> imports::ImportMapResult {
     imports::ImportMapResult {
+        inherited_default_symbols: std::collections::HashSet::new(),
         map: std::collections::HashMap::new(),
         ambiguous: std::collections::HashSet::new(),
         all_mangled: std::collections::HashMap::new(),
@@ -10040,6 +10049,7 @@ fn test_linker_fails_closed_on_undefined_runtime_symbol() {
         .success());
 
     let imports = ModuleImports {
+        inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         import_map: std::sync::Arc::new(std::collections::HashMap::new()),
         ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
         all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),

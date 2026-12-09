@@ -876,6 +876,7 @@ pub(crate) fn compile_file_to_object(
     lowerer.set_global_fn_return_types(std::sync::Arc::clone(&imports.fn_return_types));
     lowerer.set_global_method_param_defaults(std::sync::Arc::clone(&imports.method_param_defaults));
     lowerer.set_qualified_import_functions(std::sync::Arc::new(use_map.clone()));
+    lowerer.set_inherited_default_symbols(std::sync::Arc::clone(&imports.inherited_default_symbols));
     // W15-H: seed the lowerer with the project-wide enum table and
     // eagerly register every entry into `module.types` + `self.globals`
     // before `lower_module(&ast)` runs. Pass 0 of `module_pass.rs`
