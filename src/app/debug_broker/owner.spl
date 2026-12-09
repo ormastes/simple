@@ -85,7 +85,7 @@ fn ok_reply(req: BrokerRequestV1, rec: SessionRecordV1, now: i64) -> BrokerReply
 # (Lost is reserved for sessions of a previous owner incarnation). Never a hardware replay.
 fn probe_disconnected_reply(req: BrokerRequestV1, rec: SessionRecordV1, now: i64) -> BrokerReplyV1:
     broker_reply_v1(req.request_id, BrokerStatusV1.ProbeDisconnected, "probe disconnected; target state unknown", Some(rec),
-        rec.output_cursor, now, "reattach: observe {qid_of(req.daemon, rec.id.sid)} (the next op retries the probe)")
+        rec.output_cursor, now, "simple debug observe {qid_of(req.daemon, rec.id.sid)} (the next op retries the probe)")
 
 fn stored_record(obs: SessionObservationV1, id: QualifiedSessionId) -> SessionRecordV1:
     val r = obs.record
@@ -204,7 +204,12 @@ fn reconnect_then<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerR
     var be = backend
     match be.observe(cur.id, req.core):
         case Err(e):
-            unchanged(o, be, reject(req, BrokerStatusV1.Error, e, Some(cur), now))
+            # The probe could not be read: the last known target state no longer holds.
+            val unknown = SessionRecordV1(id: cur.id, backend: cur.backend, target: TargetStateV1.Unknown, session: cur.session,
+                stop_generation: cur.stop_generation, output_cursor: cur.output_cursor,
+                last_observed_at: cur.last_observed_at, core: cur.core, exit_code: cur.exit_code)
+            OwnerStepBV1(owner: owner_with(o, o.sid_counter, o.ledger, put_record(o.records, unknown)),
+                reply: reject(req, BrokerStatusV1.Error, e, Some(unknown), now), backend: be)
         case Ok(obs):
             val fresh = stored_record(obs, cur.id)
             if fresh.session == SessionStateV1.Detached:
