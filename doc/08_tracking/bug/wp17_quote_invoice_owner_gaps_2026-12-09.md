@@ -1,6 +1,6 @@
 # WP-17 quote -> invoice: steps with no owner (2026-12-09)
 
-Status: OPEN. Lane: WP-17 business slice ("End-to-end CRM -> quote ->
+Status: OPEN (order tax closed 2026-12-09; quote/multi-line/numbering/partial-payment open). Lane: WP-17 business slice ("End-to-end CRM -> quote ->
 invoice/order through qualified DB").
 
 ## What exists (probed green)
@@ -32,15 +32,33 @@ invoice/order through qualified DB").
    already used order number"`. Generalization: the replay path of the same
    spec family (`goods_sale_vertical_spec.spl`) still passes.
 
+3. A placed goods order posted no tax (was `goods_sale.spl:174`, AR/sales_revenue
+   only). `sale_place_order_taxed` (`enterprise_sale/goods_sale.spl`) now computes
+   the tax through the tax owner (`tax_effective_rate_bp` + `tax_round_half_up`,
+   category `goods`, round-half-up per line on minor units) and posts
+   Dr AR net / Cr sales_revenue net and Dr AR tax / Cr tax_payable tax via
+   `gl_post_pair` in the order's UoW. `sale_refund_order` reverses the tax too
+   (Dr tax_payable / Cr cash). `sale_place_order` keeps its signature and is the
+   untaxed (no jurisdiction) form. Repro: `enterprise_order_tax_spec.spl`
+   `it "a placed order posts its tax ..."` (AR 6492, tax_payable -495; was 5997 / 0);
+   generalization: `it "a refund after payment gives the tax back ..."` (every
+   account 0, journal balanced). The spec's `@tag:in-development` is removed and
+   the file renamed `enterprise_order_tax_spec.spl` (4/4 pass). Review fix: a
+   named jurisdiction with no configured rate (mistyped/unknown) is denied
+   `invalid-record` before any effect instead of booking the order untaxed
+   (`it "an order in an unknown jurisdiction is refused ..."`); the jurisdiction
+   is stored on the order's `created` event (`sale_order_jurisdiction`) and a
+   same-key replay posts nothing (`it "a replayed taxed order ..."`).
+
 ## Still open (no owner)
 
 | Gap | Where it would live | Probe | Unblock condition |
 |-----|--------------------|-------|-------------------|
-| sales order carries no tax | `goods_sale.spl:174` posts only AR/sales_revenue at price x qty | `enterprise_quote_to_invoice_gaps_spec.spl` (`@tag:in-development`): AR 6492, tax_payable -495 expected, AR 5997 / 0 observed | an order/invoice owner applies `enterprise_tax` and posts `tax_payable` |
 | no quote entity | none (grep `quote` in `src/lib/nogc_sync_mut/enterprise_*`: 0 owners) | not probeable: no API | a sales-document owner with quote lines + accept + edit-after-accept refusal |
 | no multi-line sales order/invoice | `sale_place_order` takes ONE sku | not probeable: no API | order/invoice owner accepting lines with discount + tax, totals equal to the accepted quote |
 | no gapless invoice numbering | ids are caller-supplied; uniqueness now enforced for orders only | not probeable: no allocator | per-tenant sequence allocator inside the posting UoW |
 | no partial-payment command | `sale_pay_order` (goods_sale.spl:198) is all-or-nothing; the probe settles through `gl_post_pair` | green spec uses the GL seam | a guarded payment-allocation command |
+| channel orders are imported untaxed | `enterprise_channel/channel_hub.spl:345` calls `sale_place_order` (no jurisdiction) | not probed: channel orders carry no ship-to jurisdiction | channel import maps the external order's ship-to to a jurisdiction and calls `sale_place_order_taxed` |
 
 Proposed ADR-008 / `config/api/capability_owners.sdn` row (not edited here):
 `sales_document` (quote/order/invoice lines, numbering) -> a single owner under
