@@ -1,0 +1,34 @@
+"""Free-memory report works on Darwin without /proc/meminfo.
+
+# @req REQ-TESTRUNNER-DARWIN-HEADROOM
+"""
+
+use std.spec.*
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.nogc_sync_mut.test_runner.test_runner_config.{free_mem_report_line, parse_darwin_vm_stat_headroom_bytes}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded_bytes}
+
+describe "Darwin free memory report":
+    it "parses Apple Silicon 16 KiB vm_stat headroom pages into bytes":
+        val sample = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                                     1000.\nPages active:                                 500000.\nPages inactive:                                 2000.\nPages speculative:                               500.\nPages wired down:                             150000.\nPages purgeable:                                 500.\n"
+        val bytes = parse_darwin_vm_stat_headroom_bytes(sample)
+        expect(bytes).to_equal(4000 * 16384)
+        expect(free_mem_report_line("START", "", bytes)).to_equal("[MEM] START: headroom 62 MB")
+
+    it "returns 0 for empty or malformed vm_stat text":
+        expect(parse_darwin_vm_stat_headroom_bytes("")).to_equal(0)
+        expect(parse_darwin_vm_stat_headroom_bytes("unrelated output")).to_equal(0)
+
+    it "reports real MB headroom from host vm_stat on macOS":
+        if file_exists("/System/Library/CoreServices/SystemVersion.plist"):
+            val (out_bytes, _err_bytes, code) = process_run_bounded_bytes("/usr/bin/vm_stat", [], 2000, 16384)
+            expect(code).to_equal(0)
+            val out = bytes_to_text_checked(out_bytes).unwrap()
+            val bytes = parse_darwin_vm_stat_headroom_bytes(out)
+            expect(bytes).to_be_greater_than(0)
+            val line = free_mem_report_line("DARWIN", "", bytes)
+            expect(line).to_start_with("[MEM] DARWIN: headroom ")
+            expect(line).to_end_with(" MB")
+        else:
+            expect(free_mem_report_line("DARWIN", "", 1048576)).to_equal("[MEM] DARWIN: headroom 1 MB")

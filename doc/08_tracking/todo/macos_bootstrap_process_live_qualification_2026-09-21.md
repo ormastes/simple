@@ -15,3 +15,13 @@ The admitted Phase 2 binary SHA256
 `9aea8349b6fb411e46b325ecff70d2924173533d4c2e71d41e2619e9998c41a1`
 rejects the `test` command; this is not a passing interpreter run. Native
 qualification must wait for the SCV inventory memory repair in TODO 319.
+
+
+## Apple M4 Host Qualification (2026-12-09, Wave 4)
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `BuildVersion 25F71`, 24 GiB RAM)
+- **Native Mach-O fixture (`test/fixtures/macos_bootstrap_process_live/main.spl` + `test/01_unit/scripts/macos_process_live_native_test.shs`):**
+  - `native-build` (`--target aarch64-apple-darwin --backend llvm --entry-closure --threads 1`): **PASS** (`20,461ms` build, `34.77s` real, peak RSS `988,971,008` bytes)
+  - `sh test/01_unit/scripts/macos_process_live_native_test.shs` (tests BOTH absent and present `stdbuf`, quoted `TMPDIR`, and cleanup): **PASS** (`5.53s` real, peak RSS `13,500,416` bytes)
+- **Interpreter limitation (`test/02_integration/bootstrap/macos_process_live_spec.spl`):**
+  - `simple test --mode=interpreter` fails with `unbound extern function: rt_process_spawn_async_value (no runtime binding) at :1004:8` (`27,939ms`, `28.03s` real, peak RSS `972,587,008` bytes). Native Mach-O lane is **QUALIFIED**; full Stage3 rebuild (`Wave 5`) is not needed for this native fixture, while interpreter binding remains unimplemented in prebuilt `simple`.

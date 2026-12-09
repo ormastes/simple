@@ -2947,6 +2947,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_process_read_stderr", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_stderr_state_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_write_stdin_bytes_some_v1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_close_stdin_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_piped_pid_for_generation_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_read_stdout_ref_v1", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_stdout_state_ref_v1", &[I64, I64], &[I64]),
