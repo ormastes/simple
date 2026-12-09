@@ -642,41 +642,51 @@ impl<'a> MirLowerer<'a> {
             return self.lower_index_expr(receiver, &args[0], value_ty);
         }
 
-        // `xs.get(i)` on an array, and `.get(i)` on an erased (`ANY`)
-        // receiver, are decided HERE from the index's HIR type; the backends
-        // map the emitted call as-is. Their vreg type maps are lossy (a user
-        // method's i64 return, an imported fn's return), and an index that
-        // looks untyped there may be raw or tagged
+        // `xs.get(i)` on an array is decided HERE from the index's HIR type;
+        // the backends map the emitted call as-is. Their vreg type maps are
+        // lossy (a user method's i64 return, an imported fn's return), and an
+        // index that looks untyped there may be raw or tagged
         // (doc/08_tracking/bug/llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md).
-        // - array, int index: `rt_at`, whose index is the RAW i64;
-        // - array, any other index (an untyped or lambda parameter holds a
-        //   TAGGED value): `rt_get`, index as-is;
-        // - erased receiver: `rt_get` with the index boxed by its HIR type
-        //   (int boxed, float raw: dict float keys are stored raw).
-        if method == "get" && args.len() == 1 {
-            let array = self.receiver_is_array(receiver, receiver_local_ty);
-            let erased = !array && receiver_local_ty.unwrap_or(receiver.ty) == TypeId::ANY;
-            if array || erased {
-                let index_ty = args[0].ty;
-                let receiver_reg = self.lower_expr(receiver)?;
-                let index_reg = self.lower_expr(&args[0])?;
-                let (rt_name, index_reg) = if array && self.is_int_hir_type(index_ty) {
-                    ("rt_at", index_reg)
-                } else if array {
-                    ("rt_get", index_reg)
-                } else {
-                    ("rt_get", self.box_runtime_key_by_hir_type(index_reg, index_ty)?)
-                };
-                return self.with_func(|func, current_block| {
-                    let dest = func.new_vreg();
-                    func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
-                        dest: Some(dest),
-                        target: crate::mir::effects::CallTarget::from_name(rt_name),
-                        args: vec![receiver_reg, index_reg],
-                    });
-                    dest
+        // - int index: `rt_at`, whose index is the RAW i64;
+        // - any other index (an untyped or lambda parameter holds a TAGGED
+        //   value): `rt_get`, index as-is.
+        // An erased receiver is decided in the dynamic-dispatch fallback
+        // below, after trait and owner dispatch found no user `get`.
+        //
+        // `xs.contains(n)` with an int needle: the elements are stored
+        // TAGGED, so the needle is boxed here by its HIR type
+        // (doc/08_tracking/bug/llvm_array_contains_needle_boxed_by_vreg_type_2026-12-09.md).
+        // Other needle types keep the generic path (the float-needle
+        // contract differs between the backends).
+        let int_needle = |ty: TypeId| {
+            matches!(
+                ty,
+                TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
+            )
+        };
+        if args.len() == 1
+            && (method == "get" || (method == "contains" && int_needle(args[0].ty)))
+            && self.receiver_is_array(receiver, receiver_local_ty)
+        {
+            let arg_ty = args[0].ty;
+            let receiver_reg = self.lower_expr(receiver)?;
+            let arg_reg = self.lower_expr(&args[0])?;
+            let (rt_name, arg_reg) = if method == "contains" {
+                ("rt_contains", self.box_runtime_key_by_hir_type(arg_reg, arg_ty)?)
+            } else if self.is_int_hir_type(arg_ty) {
+                ("rt_at", arg_reg)
+            } else {
+                ("rt_get", arg_reg)
+            };
+            return self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: crate::mir::effects::CallTarget::from_name(rt_name),
+                    args: vec![receiver_reg, arg_reg],
                 });
-            }
+                dest
+            });
         }
 
         // `d.insert(k, v)` / `d.set(k, v)` on a Dict<K, V> are routed by
@@ -3006,6 +3016,27 @@ impl<'a> MirLowerer<'a> {
                     })?;
                     Ok(dest)
                 } else {
+                    // No trait or owner claimed `.get(i)` on an erased receiver:
+                    // the backends would reach the receiver-dispatched `rt_get`,
+                    // which reads a TAGGED index. Box it here by its HIR type
+                    // (int boxed, float raw: dict float keys are stored raw)
+                    // instead of by their lossy vreg maps
+                    // (doc/08_tracking/bug/erased_receiver_get_untyped_runtime_index_raw_2026-12-09.md).
+                    if func_name == "get"
+                        && args.len() == 1
+                        && receiver_local_ty.unwrap_or(receiver.ty) == TypeId::ANY
+                    {
+                        let index = self.box_runtime_key_by_hir_type(arg_regs[0], args[0].ty)?;
+                        return self.with_func(|func, current_block| {
+                            let dest = func.new_vreg();
+                            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                                dest: Some(dest),
+                                target: crate::mir::effects::CallTarget::from_name("rt_get"),
+                                args: vec![receiver_reg, index],
+                            });
+                            dest
+                        });
+                    }
                     self.box_method_args_for_any_params(&func_name, args, &mut arg_regs)?;
                     // Fallback: not a registered trait method — use static dispatch
                     let plain_name = func_name.clone();

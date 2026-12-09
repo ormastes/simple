@@ -113,28 +113,24 @@ maps are lossy. A user method's i64 return, a trait method and an imported
 function's return all look untyped there, so `ts.get(c.at())` still read
 element 1.
 
-- **`lower_method_call_expr_with_generics`**
-  (`mir/lower/lowering_expr_method.rs`) decides `.get(i)` from the index's
-  HIR type, which is complete at that point. It does this when the receiver
-  is an array, or is erased (`ANY`) and not a dict:
-  - array receiver, int-typed index: `Call rt_at(xs, i)`, with the raw index;
-  - array receiver, any other index: `Call rt_get(xs, k)`, index as-is (an
-    untyped or lambda parameter already holds a tagged value);
-  - erased receiver: `Call rt_get(d, boxed)`. The index is boxed by its HIR
-    type (`box_runtime_key_by_hir_type`, shared with the typed-dict `get`):
-    ints are boxed and floats stay raw.
-- **Both backends map those calls as-is.** The backend changes from the
-  first attempt are reverted, so `codegen/llvm/**`, `closures_structs.rs`,
-  `methods.rs`, `calls.rs` and `common_backend.rs` match release/1.0.0.
-- **Integer `n.max(k)` / `n.min(k)` / `n.clamp(..)`** now decode an untyped
-  argument to the receiver's int type before the raw compare.
-  `3.max(k)` with k = 8 returned 64, and `ts.get(n.max(k))` then read past
-  the end.
-- **Kept from the first attempt:** Cranelift `build_vreg_types` types the
-  text `len` family and the `rt_dict_len` / `rt_tuple_len` results as I64.
-  `get` no longer needs this. `xs.contains(t.len() + 8)` still does, because
-  the `rt_contains` needle is still boxed by the vreg map. That is filed for
-  LLVM as `llvm_array_contains_needle_boxed_by_vreg_type_2026-12-09.md`.
+Everything is decided in `mir/lower/lowering_expr_method.rs`, from the HIR
+types:
+
+- **Array receiver, `get`:** an int-typed index lowers to `Call rt_at(xs, i)`,
+  with the raw index. Any other index lowers to `Call rt_get(xs, k)` and is
+  passed as-is, because an untyped or lambda parameter already holds a
+  tagged value.
+- **Array receiver, `contains` with an int needle:** lowers to
+  `Call rt_contains(xs, boxed)`. Other needle types keep the generic path.
+- **Erased (`ANY`) receiver, `get`:** handled in the dynamic-dispatch
+  fallback, only after trait and owner dispatch found no user `get`. It
+  lowers to `Call rt_get(d, boxed)`, with the index boxed by its HIR type:
+  ints are boxed and floats stay raw. The typed-dict `get` shares the box
+  helper, `box_runtime_key_by_hir_type`.
+- **Integer `n.max(k)` / `min` / `clamp`:** an untyped argument is decoded
+  to the receiver's int type before the raw compare.
+- **All backend changes are reverted.** `codegen/**` is byte-identical to
+  release/1.0.0, and the backends map the MIR calls as-is.
 
 ## Evidence (aarch64 Linux)
 

@@ -54,22 +54,6 @@ fn binop_result_type(op: BinOp, lhs_ty: Option<TypeId>) -> Option<TypeId> {
     }
 }
 
-/// `MethodCallStatic` names whose result is the builtin raw-i64 length of a
-/// text receiver (either `.` or `_dot_` spelling). Owner-gated: a user type's
-/// `len` may return anything, so only the builtin text owners qualify.
-/// Array/dict/tuple `len` lower to `rt_array_len` / `rt_dict_len` /
-/// `rt_tuple_len` Calls, typed in the `MirInst::Call` arm.
-fn is_builtin_len_method(func_name: &str) -> bool {
-    let (owner, method) = match func_name.rsplit_once('.') {
-        Some(split) => split,
-        None => match func_name.rsplit_once("_dot_") {
-            Some(split) => split,
-            None => return false,
-        },
-    };
-    matches!(owner, "str" | "String" | "string") && matches!(method, "len" | "length" | "byte_len" | "char_count")
-}
-
 /// Build the `vreg_types: HashMap<VReg, TypeId>` map for a MIR function.
 ///
 /// Mirrors the SPIR-V backend's per-op `vreg_types` population (see
@@ -359,20 +343,6 @@ pub(crate) fn build_vreg_types(
                         let ty = function_return_types[func_name.as_str()];
                         types_map.insert(*d, ty);
                     }
-                    // The builtin text/collection length is a raw i64. Without
-                    // this the dest of `t.len()` stayed untyped until codegen,
-                    // so `t.len() + 8` (BinOp types from its LHS) stayed
-                    // untyped and `xs.contains(t.len() + 8)` passed the RAW
-                    // needle to `rt_contains`, which compares TAGGED elements.
-                    // (`get` is decided in MIR lowering and does not use this.)
-                    // doc/08_tracking/bug/cranelift_inline_text_len_array_get_raw_index_2026-12-09.md
-                    MirInst::MethodCallStatic {
-                        dest: Some(d),
-                        func_name,
-                        ..
-                    } if is_builtin_len_method(func_name) => {
-                        types_map.insert(*d, TypeId::I64);
-                    }
                     MirInst::MethodCallStatic { .. } => {}
                     // A hybrid-routed call keeps the callee's declared return
                     // type on its dest exactly like the plain `Call` below.
@@ -428,9 +398,7 @@ pub(crate) fn build_vreg_types(
                             // large whole-program link (x64 freestanding SSH kernel:
                             // `our_version.len().to_i64()` returned garbage → empty
                             // server version → KEX "incorrect signature").
-                            // `d.len()` / `tp.len()` lower to these Calls; the
-                            // result is a raw i64 (`xs.contains(d.len() + 6)`).
-                            "rt_array_len" | "rt_len" | "rt_dict_len" | "rt_tuple_len" => Some(TypeId::I64),
+                            "rt_array_len" | "rt_len" => Some(TypeId::I64),
                             // libm-backed math helpers. Declared `-> F64` in
                             // runtime_sffi.rs::RUNTIME_FUNCS, so the Cranelift call
                             // really does produce an F64 value; without the stamp
@@ -2208,58 +2176,5 @@ mod tests {
         let map = build_vreg_types(&func, &HashMap::new());
         assert_eq!(map.get(&boxed).copied(), Some(TypeId::ANY));
         assert_eq!(map.get(&unboxed).copied(), Some(TypeId::I64));
-    }
-
-    /// `ts.get(t.len() - 2)`: the builtin text/collection length result is a
-    /// raw i64, and the `BinOp` over it must be typed I64 so the
-    /// `rt_contains` needle is boxed
-    /// (doc/08_tracking/bug/cranelift_inline_text_len_array_get_raw_index_2026-12-09.md).
-    /// A user-owned `.len` stays untyped: its return is not known here.
-    #[test]
-    fn build_vreg_types_types_builtin_len_results_as_i64() {
-        let mut func = MirFunction::new("test".to_string(), TypeId::I64, Visibility::Private);
-        let recv = func.new_vreg();
-        let len = func.new_vreg();
-        let two = func.new_vreg();
-        let idx = func.new_vreg();
-        let byte_len = func.new_vreg();
-        let user_len = func.new_vreg();
-        let entry = func.block_mut(BlockId(0)).unwrap();
-        entry.instructions.push(MirInst::ConstString {
-            dest: recv,
-            value: "0123456789".to_string(),
-        });
-        entry.instructions.push(MirInst::MethodCallStatic {
-            dest: Some(len),
-            receiver: recv,
-            func_name: "str.len".to_string(),
-            args: vec![],
-        });
-        entry.instructions.push(MirInst::ConstInt { dest: two, value: 2 });
-        entry.instructions.push(MirInst::BinOp {
-            dest: idx,
-            op: BinOp::Sub,
-            left: len,
-            right: two,
-        });
-        entry.instructions.push(MirInst::MethodCallStatic {
-            dest: Some(byte_len),
-            receiver: recv,
-            func_name: "str_dot_byte_len".to_string(),
-            args: vec![],
-        });
-        entry.instructions.push(MirInst::MethodCallStatic {
-            dest: Some(user_len),
-            receiver: recv,
-            func_name: "Ring.len".to_string(),
-            args: vec![],
-        });
-        entry.terminator = Terminator::Return(Some(idx));
-
-        let map = build_vreg_types(&func, &HashMap::new());
-        assert_eq!(map.get(&len).copied(), Some(TypeId::I64));
-        assert_eq!(map.get(&idx).copied(), Some(TypeId::I64));
-        assert_eq!(map.get(&byte_len).copied(), Some(TypeId::I64));
-        assert_eq!(map.get(&user_len).copied(), None);
     }
 }

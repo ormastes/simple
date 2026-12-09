@@ -62,32 +62,40 @@ struct method all regressed on LLVM from 0 wrong at the tip to 6 wrong.
 The same class (`ts.get(c.at())`) was already wrong on JIT and Cranelift at
 the tip.
 
-The decision now uses the index's HIR type, which is complete in
-`lower_method_call_expr_with_generics` (`mir/lower/lowering_expr_method.rs`):
+The decision now uses HIR types in `mir/lower/lowering_expr_method.rs`:
 
-| receiver | index HIR type | MIR emitted |
+| receiver / method | operand HIR type | MIR emitted |
 |---|---|---|
-| array | int (incl. int aliases) | `Call rt_at(xs, i)`, raw index |
-| array | anything else (untyped/lambda parameter: already tagged) | `Call rt_get(xs, k)`, as-is |
-| erased (`ANY`, not a dict) | int / u64 / bool | `Call rt_get(d, boxed)` (`box_runtime_key_by_hir_type`) |
-| erased | float / untyped | `Call rt_get(d, k)`, as-is (dict float keys are stored raw) |
+| array `get` | int (incl. int aliases) | `Call rt_at(xs, i)`, raw index |
+| array `get` | anything else (untyped/lambda parameter: already tagged) | `Call rt_get(xs, k)`, as-is |
+| array `contains` | int / u64 | `Call rt_contains(xs, boxed)` |
+| array `contains` | other | generic path, unchanged (the float-needle contract differs per backend) |
+| erased (`ANY`) `get`, after trait/owner dispatch found no user `get` | int / u64 / bool | `Call rt_get(d, boxed)` |
+| erased `get` (same) | float / untyped | `Call rt_get(d, k)`, as-is (dict float keys are stored raw) |
 
-The typed-dict `get` uses the same box helper, so its behaviour is
-unchanged. Both backends map these calls as-is. The backend gates and type
-facts from the first attempt are removed, so `codegen/llvm/**`,
-`closures_structs.rs`, `methods.rs`, `calls.rs` and `common_backend.rs` are
-byte-identical to release/1.0.0.
+Boxing goes through `box_runtime_key_by_hir_type`, which the typed-dict
+`get` also uses, so dict behaviour is unchanged.
 
-Integer `n.max(k)` / `n.min(k)` / `n.clamp(..)` with an untyped argument now
-decode it to the receiver's int type first (`coerce_args_for_param_slots`).
+The erased case sits in the dynamic-dispatch fallback, not before it. An
+earlier draft decided it up front and broke a trait-bounded generic, a
+trait-typed parameter and an untyped receiver whose trait declares `get`
+(41 became 3). Those all lower to `ANY` and need trait dispatch.
+
+Integer `n.max(k)` / `n.min(k)` / `n.clamp(..)` decode an untyped argument
+to the receiver's int type first (`coerce_args_for_param_slots`).
 `3.max(k)` with k = 8 returned 64.
+
+Every backend change from the first attempt is reverted. `codegen/**` is
+byte-identical to release `ce2d6525921`, so the backends map the MIR calls
+as-is and no backend type-fact list is involved.
 
 ## Evidence (aarch64 Linux, rebased on release/1.0.0 `ce2d6525921`)
 
 The table shows wrong rows against the interpreter on JIT / Cranelift
-native / LLVM native, at the tip (`f49dc387f90` seed) and at the fix.
+native / LLVM native. The tip column uses a seed built from release
+`f49dc387f90`; the fix column uses a seed built from this branch.
 
-| matrix | rows | tip | fix |
+| matrix | rows | tip `f49dc387f90` | fix |
 |---|---|---|---|
 | P1 + untyped/lambda/for/element/`len-1` (`m2`) | 76 | 18 / 18 / 4 | 0 / 0 / 0 |
 | erased receiver | 4 | 4 / 3 / 3 | 0 / 0 / 0 |
@@ -95,11 +103,15 @@ native / LLVM native, at the tip (`f49dc387f90` seed) and at the fix.
 | review cross-module `pf` | 11 | 4 / 4 / 3 | 0 / 0 / 0 |
 | review untyped `pc` | 48 | 14 / 14 / 14 | 3 / 3 / 4 |
 | index sources `src3` | 16 | 2 / 2 / 2 | 0 / 0 / 2 |
-| mixed consumers | 18 | 5 / 5 / 1 | 0 / 0 / 1 |
+| mixed consumers | 18 | 5 / 5 / 1 | 0 / 0 / 0 |
+| `contains` (print, `if`, `not`, method, untyped, u8, u64, text, lambda) | 9 | 4 / 4 / 4 | 0 / 0 / 0 |
+| trait `get` (bounded generic, trait param, untyped, direct) | 4 | 0 / 0 / 0 | 0 / 0 / 0 |
+| user class `get` through an untyped param (`ug`) | 2 | 1 / 2 / 2 | 1 / 2 / 2 |
 | spec probe | 1 | FAIL / FAIL / FAIL | PASS |
 
-Every `get` row now equals the interpreter on all four lanes. The remaining
-rows are separate bugs; each was already wrong at the tip and is filed:
+Every `get` and `contains` row now equals the interpreter on all four lanes.
+The remaining rows were already wrong at the tip, each in the same way, and
+are filed:
 
 - `pc` `u_addassign`: `i += k` with an untyped `k`, all compiled lanes
   (`compiled_compound_add_assign_untyped_rhs_tagged_2026-12-09.md`).
@@ -107,32 +119,35 @@ rows are separate bugs; each was already wrong at the tip and is filed:
   the compiled lanes answer e8 (`interp_array_get_u8_index_none_2026-12-09.md`).
 - `src3` `s.to_int` / `s.cast` and `pc` `round`: LLVM `f64.to_int()`
   returns the IEEE bits (`llvm_f64_to_int_returns_ieee_bits_2026-12-09.md`).
-- mixed `contains`: LLVM boxes the `rt_contains` needle by its vreg map
-  (`llvm_array_contains_needle_boxed_by_vreg_type_2026-12-09.md`).
+- `ug`: a user class with its own `get` but no trait, reached through an
+  untyped parameter, gets `rt_get`. The JIT prints nil and the native lanes
+  reject the handle. This was the same at the tip and is not filed
+  separately.
 
-MIR tests in `mir/lower/tests/get_index_decided_in_mir.rs` are red on
-release `ce2d6525921` and green after:
+The MIR tests in `mir/lower/tests/get_index_decided_in_mir.rs` are red on
+release `ce2d6525921` (3 of 3 failing) and green after:
 
 - `array_and_erased_get_are_decided_from_the_index_hir_type`: 9 rows. At
-  the base all 9 are backend-decided `Array.get` / `get`.
+  the base all 9 are a backend-decided `Array.get` / `get`.
+- `array_contains_int_needle_is_boxed_in_mir`.
 - `int_max_min_decode_an_untyped_argument`.
 
 `cargo test --release -p simple-compiler --lib` was compared against the
 same release base, `ce2d6525921`:
 
 - **Without `llvm`:** 10 failures on both, and the same 10. The base also
-  fails the 2 new MIR tests.
+  fails the new MIR tests.
 - **With `--features llvm`:** both runs abort with SIGILL in
   `codegen::llvm::functions::tests::method_call_static_round_matches_interpreter_half_ties`,
   on the base as well. With that test skipped, head has 30 failures and base
-  has 31. Head fails no new test; the base additionally fails the 2 MIR
-  tests. One test,
-  `sffi_string::tests::string_eq_does_not_leak_a_runtime_string_per_call`
-  (a process-global leak counter), failed once in the parallel head run and
-  passed 3 of 3 times alone.
+  has 31. The base additionally fails the MIR tests. Head additionally fails
+  `sffi_string::tests::string_eq_does_not_leak_a_runtime_string_per_call`.
+  That test measures process RSS. It fails 3 of 3 times in a parallel
+  `-- interpreter::` run on head and 3 of 3 on base, and passes alone, so it
+  is a pre-existing parallel-RSS flake.
 - **Also green:** the source-level JIT test
-  `tests/seed_jit_inline_text_len_array_get_index.rs`, the spec probe, and
-  both bug specs.
+  `tests/seed_jit_inline_text_len_array_get_index.rs`, the spec probe, both
+  bug specs, and the release #1104 specs.
 
 ## Reproducer carriers
 
@@ -140,14 +155,10 @@ The engine-probe spec cannot drive an LLVM native build. The reproducers are
 the MIR tests above and the native matrices run with `--backend llvm`. The
 close-evidence specs pin the same shapes on the interpreter and JIT:
 
-- `cranelift_inline_text_len_array_get_spec.spl`: untyped, lambda and `for`
-  rows.
+- `cranelift_inline_text_len_array_get_spec.spl`: untyped, lambda, `for` and
+  `contains` rows.
 - `seed_llvm_array_get_tagged_index_spec.spl`: the #15669 element-type and
   index-shape rows.
 
-## Remaining
-
-- `rt_contains` is still boxed by the backend vreg maps (filed above).
-- An erased receiver that is a user class with its own `get` method reaches
-  `rt_get`, as it already did at the tip (nil on JIT; native lanes reject the
-  handle).
+The release #1104 specs `array_get_option_elements_prevention_spec.spl` and
+`result_ok_u64_unannotated_local_spec.spl` pass on the fix seed.

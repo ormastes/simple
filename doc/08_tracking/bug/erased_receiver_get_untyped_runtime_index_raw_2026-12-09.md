@@ -29,8 +29,11 @@ to `rt_contains` needles.
 ## Fix (2026-12-09)
 
 MIR lowering now decides the box (`lower_method_call_expr_with_generics`,
-`mir/lower/lowering_expr_method.rs`), not the backend vreg maps. An erased
-(`ANY`, non-dict) receiver's `.get(i)` lowers to `Call rt_get(d, boxed)`.
+`mir/lower/lowering_expr_method.rs`), not the backend vreg maps. In the
+dynamic-dispatch fallback, after trait and owner dispatch found no user
+`get`, an erased (`ANY`, non-dict) receiver's `.get(i)` lowers to
+`Call rt_get(d, boxed)`. A trait-bounded generic or a trait-typed
+receiver, which also lower to `ANY`, keep their trait dispatch.
 `box_runtime_key_by_hir_type` boxes the index by its HIR type: ints are
 boxed, u64 losslessly, a bool through `rt_value_bool`, and a float or an
 untyped value is passed as-is. The typed-dict `get` shares the same helper.
@@ -43,4 +46,5 @@ After the fix there are 0, and all four lanes give one md5. The MIR test
 
 An erased receiver that is a user class with its own `get` method still
 reaches `rt_get`, as it already did at the tip: the JIT prints nil and the
-native lanes reject the handle. That is not changed here.
+native lanes reject the handle. The trait-dispatched forms are right on every lane; see the `tr` row in
+`llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md`.

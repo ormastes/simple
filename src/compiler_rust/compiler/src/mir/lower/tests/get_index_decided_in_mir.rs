@@ -167,3 +167,30 @@ fn u_min(n: i64, k) -> i64:
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// `xs.contains(n)` with an int needle boxes it in MIR, not by the backend
+/// vreg maps, which left `t.len() + 8` untyped on LLVM
+/// (doc/08_tracking/bug/llvm_array_contains_needle_boxed_by_vreg_type_2026-12-09.md).
+#[test]
+fn array_contains_int_needle_is_boxed_in_mir() {
+    const CONTAINS_SRC: &str = r#"
+fn has_len(xs: [i64], t: text) -> bool:
+    xs.contains(t.len() + 8)
+"#;
+    let ast = simple_parser::Parser::new(CONTAINS_SRC).parse().expect("parse");
+    let mir = lower_to_mir(&crate::hir::lower_with_context_lenient(&ast, std::path::Path::new("contains.spl")).expect("hir"))
+        .expect("lower");
+    let insts = instructions(function(&mir, "has_len"));
+    let boxed: Vec<_> = insts
+        .iter()
+        .filter_map(|i| match i {
+            MirInst::BoxInt { dest, .. } => Some(*dest),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        insts.iter().any(|i| matches!(i, MirInst::Call { target, args, .. }
+            if target.name() == "rt_contains" && args.get(1).is_some_and(|a| boxed.contains(a)))),
+        "has_len: expected Call rt_contains with a BoxInt needle: {insts:#?}"
+    );
+}

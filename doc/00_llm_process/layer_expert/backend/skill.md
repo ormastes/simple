@@ -816,17 +816,16 @@ NaN, -0.0, inf and 0.1).
   (`lower_method_call_expr_with_generics`, `mir/lower/lowering_expr_method.rs`):
   - array receiver with an int index: `Call rt_at`;
   - array receiver with any other index: `Call rt_get`, index as-is;
+  - array `contains` with an int needle: `Call rt_contains`, needle boxed;
   - erased (`ANY`) receiver: `Call rt_get`, with the index boxed by
-    `box_runtime_key_by_hir_type` (int boxed, float raw).
+    `box_runtime_key_by_hir_type` (int boxed, float raw). This happens ONLY in
+    the dynamic-dispatch fallback: a trait-bounded generic or a trait-typed
+    param also lowers to `ANY`, and deciding before trait dispatch broke them.
 
   The backends map those calls as-is. Test at MIR level:
   `mir/lower/tests/get_index_decided_in_mir.rs`.
 - Integer `n.max(k)` / `min` / `clamp` decode an untyped argument
   (`coerce_args_for_param_slots`) before the raw compare.
-- Still map-decided, and open: the `rt_contains` needle box
-  (`llvm_array_contains_needle_boxed_by_vreg_type_2026-12-09.md`).
-  Cranelift relies on the text `len` and `rt_dict_len`/`rt_tuple_len` I64
-  stamps for it.
 - The default `run` lane is the Cranelift JIT. Check
   `SIMPLE_ENGINE_RECEIPT=1` (`engine=cranelift-jit ... demoted=no`) before you
   blame the interpreter; `SIMPLE_EXECUTION_MODE=interpret` is the real
