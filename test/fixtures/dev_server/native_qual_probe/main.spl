@@ -36,8 +36,14 @@ use app.dev_server.collaboration_and_ops_v1.{
     HostedMessengerGatewayV1, HostedMeetingControlV1,
     compute_gateway_cluster_nodes_v1, MessengerScaleReceiptV1, evaluate_messenger_scale_gate_v1,
     MeetingScaleReceiptV1, evaluate_meeting_scale_gate_v1,
-    create_and_verify_13_owner_restore_v1
+    create_and_verify_13_owner_restore_v1, create_and_verify_13_owner_restore_payloads_v1
 }
+use app.dev_server.spk_service_package_v1.{
+    SpkPackageDescriptorV1, build_spk_package_bytes_v1, inspect_spk_bytes_v1
+}
+use app.dev_server.api_router_v1.{ApiHttpRequestV1, DevServerApiRouterV1}
+use app.dev_server.devhub_client_v1.{DevHubClientConfigV1, DevHubSimpleServerClientV1}
+use std.nogc_sync_mut.archive.zip.{zip_text_file}
 
 fn _fail(msg: text) -> i64:
     print "FAIL: {msg}"
@@ -210,13 +216,50 @@ fn main() -> i64:
     )).is_ok():
         return _fail("invalid meeting profile allowed")
 
-    val rest = create_and_verify_13_owner_restore_v1(
+    val rest = create_and_verify_13_owner_restore_payloads_v1(
         "chk-nat", "rev-nat",
+        {"devhub": [100u8, 101u8, 118u8]},
         {"identity": "1", "files": "2", "meetings": "3", "packages": "4", "service_runtime": "5"},
         true, true, true, true
     ).unwrap()
     if rest.extended_owners_verified.len() != 13 or not rest.workers_released:
         return _fail("13-owner restore failed")
+
+    # Wave 2: .spk 3-shape package, 9-route REST API router, and bidirectional DevHub client
+    val spk_bytes = build_spk_package_bytes_v1(SpkPackageDescriptorV1(
+        service_id: "trk-svc", shape: PackageShapeKindV1.ServiceSpk, generation: 2,
+        min_host_abi: "1.0", executable_entry: "tracker.issue_edit",
+        required_dep: "", required_dep_min_gen: 0, secret_ref: "sec:trk", migration_compatible: true
+    ), [zip_text_file("bin/trk", "exec")]).unwrap()
+    val spk_info = inspect_spk_bytes_v1(spk_bytes).unwrap()
+    if spk_info.shape_code != "service" or spk_info.archive_sha256.byte_len() != 64:
+        return _fail("spk inspect failed")
+
+    var api = DevServerApiRouterV1.new_seeded_local_v1()
+    val api_unauth = api.handle_http("http://127.0.0.1:8780", ApiHttpRequestV1(
+        method: "POST", path: "/v1/projects/simple/issues?dry=0", caller_principal: "",
+        tenant_id: "acme", expected_revision: -1, idempotency_key: "k1", correlation_id: "c1", body: "{\"title\":\"Probe\"}"
+    ))
+    val api_ok = api.handle_http("http://127.0.0.1:8780", ApiHttpRequestV1(
+        method: "POST", path: "/v1/projects/simple/issues", caller_principal: "alice",
+        tenant_id: "acme", expected_revision: -1, idempotency_key: "k2", correlation_id: "c2", body: "{\"title\":\"Probe\"}"
+    ))
+    val api_trace = api.handle_http("http://127.0.0.1:8780", ApiHttpRequestV1(
+        method: "GET", path: "/v1/projects/simple/trace/REQ-SDS-008", caller_principal: "alice",
+        tenant_id: "acme", expected_revision: -1, idempotency_key: "", correlation_id: "c3", body: ""
+    ))
+    val api_wiki_nested = api.handle_http("http://127.0.0.1:8780", ApiHttpRequestV1(
+        method: "PUT", path: "/v1/projects/simple/wiki/Guides/Build", caller_principal: "alice",
+        tenant_id: "acme", expected_revision: 0, idempotency_key: "k3", correlation_id: "c4", body: "{\"markdown\":\"# Build\"}"
+    ))
+    if api_unauth.status != 403 or api_ok.status != 200 or not api_trace.body.contains("incomplete_planned") or api_wiki_nested.status != 200 or not api_wiki_nested.body.contains("simple/Guides/Build"):
+        return _fail("api router probe failed")
+
+    val client = DevHubSimpleServerClientV1.new(DevHubClientConfigV1(
+        host_addr: "127.0.0.1:8780", caller_principal: "alice", session_id: "s1", csrf_token: "tok", timeout_ms: 500
+    ))
+    if client.resolve_operation_or_error("issue.create").is_err() or client.resolve_operation_or_error("bad.op").is_ok():
+        return _fail("client catalog probe failed")
 
     print "PASS native_qual_probe owners={rest.extended_owners_verified.len()} scv_writes=1 ops=9 nodes=38"
     0

@@ -2,7 +2,7 @@
 # Debug state dirs are private: 0700 on POSIX, user-only default on Windows; fail closed otherwise.
 use std.spec.{describe, it, expect}
 use std.io_runtime.{dir_remove_all, file_write, host_os, is_dir}
-use std.nogc_sync_mut.io.file_ops.{file_mode_bits}
+use std.nogc_sync_mut.io.file_ops.{file_mode_bits, package_chmod}
 use app.debug_broker.transport.{broker_config, broker_prepare_dirs, broker_private_dir}
 
 val ROOT: text = "build/tmp/broker_private_dirs_spec"
@@ -15,11 +15,11 @@ describe "private debug state dirs":
         expect(is_dir(cfg.request_dir)).to_equal(true)
         expect(is_dir(cfg.response_dir)).to_equal(true)
         if host_os() != "windows":
-            expect(file_mode_bits(cfg.request_dir) & 511).to_equal(448)
-            expect(file_mode_bits(cfg.response_dir) & 511).to_equal(448)
-            expect(file_mode_bits("{ROOT}/a/d") & 511).to_equal(448)
-            expect(file_mode_bits("{ROOT}/a/d/sessions") & 511).to_equal(448)
-            expect(file_mode_bits("{ROOT}/a/d/ledger") & 511).to_equal(448)
+            expect((file_mode_bits(cfg.request_dir) ?? -1) & 511).to_equal(448)
+            expect((file_mode_bits(cfg.response_dir) ?? -1) & 511).to_equal(448)
+            expect((file_mode_bits("{ROOT}/a/d") ?? -1) & 511).to_equal(448)
+            expect((file_mode_bits("{ROOT}/a/d/sessions") ?? -1) & 511).to_equal(448)
+            expect((file_mode_bits("{ROOT}/a/d/ledger") ?? -1) & 511).to_equal(448)
 
     it "tightens a pre-existing permissive dir":
         dir_remove_all("{ROOT}/b")
@@ -27,9 +27,20 @@ describe "private debug state dirs":
         expect(broker_private_dir("{ROOT}/b/d/req")).to_equal(true)
         expect(broker_prepare_dirs(cfg)).to_equal(true)
         if host_os() != "windows":
-            expect(file_mode_bits(cfg.request_dir) & 511).to_equal(448)
+            expect((file_mode_bits(cfg.request_dir) ?? -1) & 511).to_equal(448)
 
     it "fails closed when the dir cannot be made":
         dir_remove_all("{ROOT}/c")
         expect(file_write("{ROOT}/c-blocker", "x")).to_equal(true)
         expect(broker_private_dir("{ROOT}/c-blocker/sub")).to_equal(false)
+
+    it "makes only its own dirs private and leaves a shared root's mode alone":
+        dir_remove_all("{ROOT}/shared")
+        expect(broker_private_dir("{ROOT}/shared")).to_equal(true)
+        if host_os() != "windows":
+            expect(package_chmod("{ROOT}/shared", 493)).to_equal(0)
+            val cfg = broker_config("{ROOT}/shared", "d")
+            expect(broker_prepare_dirs(cfg)).to_equal(true)
+            expect((file_mode_bits("{ROOT}/shared") ?? -1) & 511).to_equal(493)
+            expect((file_mode_bits("{ROOT}/shared/d") ?? -1) & 511).to_equal(448)
+            expect((file_mode_bits("{ROOT}/shared/d/ledger") ?? -1) & 511).to_equal(448)
