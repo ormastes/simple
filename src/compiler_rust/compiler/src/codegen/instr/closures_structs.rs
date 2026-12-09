@@ -711,22 +711,66 @@ pub(crate) fn compile_indirect_call<M: Module>(
     let sig_ref = builder.import_signature(sig);
 
     let mut call_args = vec![closure_ptr];
+    // Todo 1124: the f64 boxes this call owns -- made here
+    // (`rt_value_float` below) or by a MIR `BoxFloat` read only by this call.
+    let mut owned_boxes: Vec<(usize, cranelift_codegen::ir::Value)> = Vec::new();
     for (i, arg) in args.iter().enumerate() {
         let raw = get_vreg_or_default(ctx, builder, arg);
         let ty = param_types.get(i).copied().unwrap_or(TypeId::ANY);
-        call_args.push(box_for_closure_boundary(ctx, builder, raw, ty));
+        let vt = builder.func.dfg.value_type(raw);
+        let boxes_here =
+            matches!(ty, TypeId::F32 | TypeId::F64) || (ty == TypeId::ANY && (vt == types::F32 || vt == types::F64));
+        let boxed = box_for_closure_boundary(ctx, builder, raw, ty);
+        if boxes_here || (boxed == raw && ctx.closure_release_plan.call_owned_boxes.contains(arg)) {
+            owned_boxes.push((i, boxed));
+        }
+        call_args.push(boxed);
     }
+    let releasers = boundary_releasers(ctx, builder, args.len());
 
     let call = builder.ins().call_indirect(sig_ref, fn_ptr, &call_args);
+    let tagged_result = builder.inst_results(call)[0];
+    // The callee is one of this function's lambdas whose entry consumed the
+    // box: nothing can reach it any more.
+    for (i, boxed) in owned_boxes {
+        let consumers: Vec<_> = releasers
+            .iter()
+            .filter(|(_, facts)| facts.consumed_params[i])
+            .map(|(addr, _)| *addr)
+            .collect();
+        if let Some(hit) = entry_is_any_of(builder, fn_ptr, &consumers) {
+            emit_release_if(ctx, builder, hit, boxed);
+        }
+    }
+    let fresh_result_entries: Vec<_> = releasers
+        .iter()
+        .filter(|(_, facts)| facts.fresh_result)
+        .map(|(addr, _)| *addr)
+        .collect();
     let result = if dest.is_some() {
-        let tagged = builder.inst_results(call)[0];
+        let tagged = tagged_result;
         if return_type == TypeId::VOID {
             tagged
         } else {
-            unbox_from_closure_boundary(ctx, builder, tagged, return_type)
+            let value = unbox_from_closure_boundary(ctx, builder, tagged, return_type);
+            if matches!(return_type, TypeId::F32 | TypeId::F64) {
+                // Decoded to a raw double: the answered box is dead now.
+                if let Some(hit) = entry_is_any_of(builder, fn_ptr, &fresh_result_entries) {
+                    emit_release_if(ctx, builder, hit, tagged);
+                }
+            } else if let Some(d) = dest {
+                // An `any` result whose only reader is the next `UnboxFloat`:
+                // that decode frees it (merge has no other predecessor).
+                if direct_blocks.is_empty() && ctx.closure_release_plan.unbox_only_results.contains(d) {
+                    if let Some(hit) = entry_is_any_of(builder, fn_ptr, &fresh_result_entries) {
+                        ctx.closure_result_release.insert(*d, hit);
+                    }
+                }
+            }
+            value
         }
     } else {
-        builder.inst_results(call)[0]
+        tagged_result
     };
     let result_ty = builder.func.dfg.value_type(result);
     if dest.is_some() {
@@ -4193,4 +4237,142 @@ fn redirect_to_trait_vtable<M: Module>(
     builder.switch_to_block(merge);
     builder.seal_block(merge);
     builder.block_params(merge)[0]
+}
+
+/// Todo 1124: per function, what its indirect calls may free (see
+/// `crate::mir::LambdaBoundaryFacts`). Empty unless the function creates a
+/// lambda with recorded facts, so most functions pay one map probe.
+#[derive(Default)]
+pub(crate) struct ClosureReleasePlan {
+    /// `(func_name, facts)` of each distinct lambda the function creates.
+    lambdas: Vec<(String, crate::mir::LambdaBoundaryFacts)>,
+    /// `BoxFloat` dests defined once and read once, by an `IndirectCall`
+    /// later in the same block: a box made for that call alone.
+    pub(crate) call_owned_boxes: std::collections::HashSet<VReg>,
+    /// `IndirectCall` dests read once, by an `UnboxFloat` later in the same
+    /// block.
+    pub(crate) unbox_only_results: std::collections::HashSet<VReg>,
+}
+
+pub(crate) fn closure_release_plan(func: &crate::mir::MirFunction) -> ClosureReleasePlan {
+    use crate::mir::MirInst;
+    use std::collections::HashMap;
+    let mut plan = ClosureReleasePlan::default();
+    if func.lambda_boundary_facts.is_empty() {
+        return plan;
+    }
+    for block in &func.blocks {
+        for inst in &block.instructions {
+            if let MirInst::ClosureCreate { func_name, .. } = inst {
+                if let Some(facts) = func.lambda_boundary_facts.get(func_name) {
+                    if !plan.lambdas.iter().any(|(name, _)| name == func_name) {
+                        plan.lambdas.push((func_name.clone(), facts.clone()));
+                    }
+                }
+            }
+        }
+    }
+    if plan.lambdas.is_empty() {
+        return plan;
+    }
+    let mut uses: HashMap<VReg, usize> = HashMap::new();
+    let mut defs: HashMap<VReg, usize> = HashMap::new();
+    for block in &func.blocks {
+        for inst in &block.instructions {
+            inst.for_each_use(|v| *uses.entry(v).or_insert(0) += 1);
+            inst.for_each_def(|v| *defs.entry(v).or_insert(0) += 1);
+        }
+        for v in block.terminator.uses() {
+            *uses.entry(v).or_insert(0) += 1;
+        }
+    }
+    let once = |map: &HashMap<VReg, usize>, v: &VReg| map.get(v).copied() == Some(1);
+    for block in &func.blocks {
+        let mut boxed_here: std::collections::HashSet<VReg> = std::collections::HashSet::new();
+        let mut pending_results: std::collections::HashSet<VReg> = std::collections::HashSet::new();
+        for inst in &block.instructions {
+            match inst {
+                MirInst::BoxFloat { dest, .. } if once(&defs, dest) && once(&uses, dest) => {
+                    boxed_here.insert(*dest);
+                }
+                MirInst::IndirectCall { dest, args, .. } => {
+                    for arg in args {
+                        if boxed_here.remove(arg) {
+                            plan.call_owned_boxes.insert(*arg);
+                        }
+                    }
+                    if let Some(d) = dest {
+                        if once(&defs, d) && once(&uses, d) {
+                            pending_results.insert(*d);
+                        }
+                    }
+                }
+                MirInst::UnboxFloat { value, .. } if pending_results.remove(value) => {
+                    plan.unbox_only_results.insert(*value);
+                }
+                _ => {}
+            }
+        }
+    }
+    plan
+}
+
+/// The entry addresses of this function's lambdas whose facts cover a call
+/// with `nargs` arguments.
+fn boundary_releasers<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    nargs: usize,
+) -> Vec<(cranelift_codegen::ir::Value, crate::mir::LambdaBoundaryFacts)> {
+    let plan = ctx.closure_release_plan;
+    let mut out = Vec::new();
+    for (name, facts) in &plan.lambdas {
+        if facts.consumed_params.len() != nargs {
+            continue;
+        }
+        let boxed_name = crate::codegen::boxed_entry_name(name);
+        let Some(&id) = ctx.func_ids.get(boxed_name.as_str()) else {
+            continue;
+        };
+        let fref = ctx.module.declare_func_in_func(id, builder.func);
+        let addr = builder.ins().func_addr(types::I64, fref);
+        out.push((addr, facts.clone()));
+    }
+    out
+}
+
+/// `fn_ptr` equals one of `entries`, as an `i8` flag; `None` for no entries.
+fn entry_is_any_of(
+    builder: &mut FunctionBuilder,
+    fn_ptr: cranelift_codegen::ir::Value,
+    entries: &[cranelift_codegen::ir::Value],
+) -> Option<cranelift_codegen::ir::Value> {
+    let mut hit: Option<cranelift_codegen::ir::Value> = None;
+    for addr in entries {
+        let eq = builder.ins().icmp(IntCC::Equal, fn_ptr, *addr);
+        hit = Some(match hit {
+            Some(h) => builder.ins().bor(h, eq),
+            None => eq,
+        });
+    }
+    hit
+}
+
+/// `if flag { rt_float_release_fresh(boxed) }`, continuing in a new block.
+/// The runtime refuses (answers 0) anything but a registered `HeapFloat`.
+pub(crate) fn emit_release_if<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    flag: cranelift_codegen::ir::Value,
+    boxed: cranelift_codegen::ir::Value,
+) {
+    let release = builder.create_block();
+    let cont = builder.create_block();
+    builder.ins().brif(flag, release, &[], cont, &[]);
+    builder.switch_to_block(release);
+    builder.seal_block(release);
+    call_runtime_1(ctx, builder, "rt_float_release_fresh", boxed);
+    builder.ins().jump(cont, &[]);
+    builder.switch_to_block(cont);
+    builder.seal_block(cont);
 }
