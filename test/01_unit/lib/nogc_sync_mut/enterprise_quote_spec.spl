@@ -174,6 +174,7 @@ describe "WP-17 quote records — a quote converts to an order with the same mon
         step("A line whose net would overflow i64 is refused, not wrapped")
         quote_create(store, s, t, rep, envelope("o-c"), "Q-O", 2000)
         expect(quote_add_line(store, s, t, rep, envelope("o-l"), "Q-O", "SKU-A", 5000000000000000, "US-TX").reason).to_equal("invalid-record")  # oracle: 5e15 x 1999 > 2^63 - 1
+        expect(quote_add_line(store, s, t, rep, envelope("o-l2"), "Q-O", "SKU-A", 1000000000000000, "").reason).to_equal("invalid-record")  # oracle: 1e15 x 1999 = 1.999e18 fits i64 but > 2^60 - 1 ceiling
 
         step("Nothing was booked")
         # @capture(statistics): journal and stock after the refusals
@@ -223,6 +224,26 @@ describe "WP-17 quote records — a quote converts to an order with the same mon
         # @capture(statistics): receivable and stock after three accepts
         expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(6492)  # oracle: one order, 5997 + 495
         expect(sale_available_stock(store, "tenant-a", "SKU-A")).to_equal(7)  # oracle: 10 - 3, reserved once
+        store_close(store)
+
+    it "an accept whose order key was already used elsewhere books nothing and leaves the quote sent":
+        # @req REQ-WP17-018
+        val store = fresh_store("squat")
+        val t = tenant_a()
+        val rep = actor("rep-1", "sales")
+        val s = session_for(rep, t)
+        expect(sent_quote(store, "Q-1", "SKU-A", 3, "US-TX")).to_equal(true)
+        step("An earlier command used the key the accept derives for its order")
+        expect(quote_create(store, s, t, rep, envelope("quote-accept:Q-1:r1"), "Q-X", 2000).ok).to_equal(true)
+        step("Accept: the order path would replay that command instead of booking")
+        val r = quote_accept(store, s, t, rep, envelope("acc-1"), "Q-1", 1500)
+        # @capture(statistics): accept verdict, quote status and books
+        expect(r.ok).to_equal(false)
+        expect(r.reason).to_equal("conflict")  # oracle: the replayed result names Q-X, not order Q-1-R1
+        expect(quote_status(store, "tenant-a", "Q-1", 1500)).to_equal("sent")  # oracle: never accepted without an order
+        expect(sale_order_status(store, "tenant-a", "Q-1-R1")).to_equal("")  # oracle: no order row
+        expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(0)  # oracle: no receivable
+        expect(sale_available_stock(store, "tenant-a", "SKU-A")).to_equal(10)  # oracle: no reservation
         store_close(store)
 
     it "another tenant cannot see or accept the quote":

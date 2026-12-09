@@ -35,14 +35,19 @@ quote id and a revision number. Each revision has its own state:
   RBAC: a quote is the pre-image of an order, so quote actions are granted to
   exactly the roles that may place an order (`role_allows(.., "sale.order.place")`);
   foundation's frozen role table is not extended.
-- **Checked arithmetic.** Line net = qty x unit price and the running totals
-  are computed with overflow-checked i64 helpers, and a line whose net would
-  overflow `tax_round_half_up` (net x rate_bp + 5000) is refused
-  `invalid-record` at entry — never wrapped.
+- **Checked arithmetic.** Line net = qty x unit price, the running totals and
+  `tax_round_half_up`'s net x rate_bp + 5000 are kept under the portable
+  amount ceiling 2^60 - 1 (as in sales_invoice); a line that would pass it is
+  refused `invalid-record` at entry — never wrapped.
+- **Accept verifies its order.** The derived order key shares the tenant's
+  idempotency namespace; if another command already used it, the order path
+  replays that command and books nothing, so accept requires the result to
+  name `<quote_id>-R<rev>` and the order to exist, else `conflict` (quote
+  stays sent). Every write's result is checked; a failed write rolls back.
 """
 
 use std.nogc_sync_mut.enterprise_store.store.{
-    EnterpriseStore, store_migrate, store_rows, store_insert_row, uow_begin, uow_commit
+    EnterpriseStore, store_migrate, store_rows, store_insert_row, uow_begin, uow_commit, uow_rollback
 }
 use std.nogc_sync_mut.enterprise_store.records.{
     idempotency_seen, idempotency_result, idempotency_record, outbox_append, audit_append
@@ -53,7 +58,9 @@ use std.nogc_sync_mut.enterprise_sale.foundation.{
     TenantContext, ActorContext, SessionContext, CommandEnvelope, CommandResult,
     accepted, denied, session_valid, role_allows
 }
-use std.nogc_sync_mut.enterprise_sale.goods_sale.{sale_product_price, sale_place_order_taxed}
+use std.nogc_sync_mut.enterprise_sale.goods_sale.{
+    sale_product_price, sale_place_order_taxed, sale_order_status, sale_order_jurisdiction
+}
 
 struct QuoteLine:
     line_no: i64
@@ -80,33 +87,35 @@ fn quote_setup(store: EnterpriseStore) -> bool:
     ok
 
 # =============================================================================
-# Checked arithmetic (non-negative minor units; -1 = overflow)
+# Checked arithmetic (non-negative minor units; -1 = over the ceiling)
 # =============================================================================
 
-val QUOTE_I64_MAX: i64 = 9223372036854775807
+# 2^60 - 1: the portable amount ceiling shared with sales_invoice and
+# common/convert.spl (the JIT tag-boxes i64 and loses the top bits above it).
+val QUOTE_AMOUNT_MAX: i64 = 1152921504606846975
 
 fn quote_mul_checked(a: i64, b: i64) -> i64:
     if a < 0 or b < 0:
         return -1
     if a == 0 or b == 0:
         return 0
-    if a > QUOTE_I64_MAX / b:
+    if a > QUOTE_AMOUNT_MAX / b:
         return -1
     a * b
 
 fn quote_add_checked(a: i64, b: i64) -> i64:
     if a < 0 or b < 0:
         return -1
-    if a > QUOTE_I64_MAX - b:
+    if a > QUOTE_AMOUNT_MAX - b:
         return -1
     a + b
 
 # quote_line_tax is the per-line tax (round-half-up on the minor unit, the tax
-# owner's rule), or -1 when net x rate_bp + 5000 would overflow i64.
+# owner's rule), or -1 when net x rate_bp + 5000 would pass the ceiling.
 fn quote_line_tax(net_cents: i64, rate_bp: i64) -> i64:
     if net_cents < 0:
         return -1
-    if rate_bp > 0 and net_cents > (QUOTE_I64_MAX - 5000) / rate_bp:
+    if rate_bp > 0 and net_cents > (QUOTE_AMOUNT_MAX - 5000) / rate_bp:
         return -1
     tax_round_half_up(net_cents, rate_bp)
 
@@ -221,13 +230,22 @@ fn quote_replay(store: EnterpriseStore, tenant_id: text, key: text) -> CommandRe
 
 fn quote_write_event(store: EnterpriseStore, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, quote_id: text, revision: i64, event: text, detail: text, result: text) -> CommandResult:
     uow_begin(store)
-    store_insert_row(store,
+    val ok = store_insert_row(store,
         "INSERT INTO quote_events (tenant_id, quote_id, revision, event, detail) VALUES (?, ?, ?, ?, ?)",
-        [tenant.tenant_id, quote_id, "{revision}", event, detail])
-    outbox_append(store, tenant.tenant_id, "sales.quote." + event, quote_id + ":r{revision}")
-    audit_append(store, tenant.tenant_id, who.actor_id, "quote." + event, quote_id + ":r{revision}")
-    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, result)
-    uow_commit(store)
+        [tenant.tenant_id, quote_id, "{revision}", event, detail]) and
+        outbox_append(store, tenant.tenant_id, "sales.quote." + event, quote_id + ":r{revision}") and
+        audit_append(store, tenant.tenant_id, who.actor_id, "quote." + event, quote_id + ":r{revision}") and
+        idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, result)
+    quote_finish(store, ok, result)
+
+# quote_finish commits the open unit of work when every write succeeded, and
+# rolls it back (store-error) otherwise — a failed write is never reported ok.
+fn quote_finish(store: EnterpriseStore, ok: bool, result: text) -> CommandResult:
+    if not ok:
+        uow_rollback(store)
+        return denied("store-error", result)
+    if not uow_commit(store):
+        return denied("store-error", result)
     accepted(result)
 
 # quote_create opens revision 1 of a new quote as a draft, valid until
@@ -280,13 +298,12 @@ fn quote_add_line(store: EnterpriseStore, session: SessionContext, tenant: Tenan
     if quote_lines_totals(with_new).gross_cents < 0:
         return denied("invalid-record", quote_id)
     uow_begin(store)
-    store_insert_row(store,
+    val ok = store_insert_row(store,
         "INSERT INTO quote_lines (tenant_id, quote_id, revision, line_no, sku, qty, unit_price_cents, jurisdiction, rate_bp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [tenant.tenant_id, quote_id, "{rev}", "{line_no}", sku, "{qty}", "{price}", jurisdiction, "{rate_bp}"])
-    audit_append(store, tenant.tenant_id, who.actor_id, "quote.line.add", quote_id + ":r{rev}:" + sku)
-    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, quote_id)
-    uow_commit(store)
-    accepted(quote_id)
+        [tenant.tenant_id, quote_id, "{rev}", "{line_no}", sku, "{qty}", "{price}", jurisdiction, "{rate_bp}"]) and
+        audit_append(store, tenant.tenant_id, who.actor_id, "quote.line.add", quote_id + ":r{rev}:" + sku) and
+        idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, quote_id)
+    quote_finish(store, ok, quote_id)
 
 # quote_send freezes the current draft revision (it must have a line).
 fn quote_send(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, quote_id: text) -> CommandResult:
@@ -327,20 +344,19 @@ fn quote_revise(store: EnterpriseStore, session: SessionContext, tenant: TenantC
     val next = rev + 1
     val lines = quote_lines_of(store, tenant.tenant_id, quote_id, rev)
     uow_begin(store)
-    store_insert_row(store,
+    var ok = store_insert_row(store,
         "INSERT INTO quote_events (tenant_id, quote_id, revision, event, detail) VALUES (?, ?, ?, ?, ?)",
-        [tenant.tenant_id, quote_id, "{rev}", "superseded", "r{next}"])
-    store_insert_row(store,
-        "INSERT INTO quote_events (tenant_id, quote_id, revision, event, detail) VALUES (?, ?, ?, ?, ?)",
-        [tenant.tenant_id, quote_id, "{next}", "created", "{valid_until_epoch}"])
-    for line in lines:
+        [tenant.tenant_id, quote_id, "{rev}", "superseded", "r{next}"]) and
         store_insert_row(store,
+            "INSERT INTO quote_events (tenant_id, quote_id, revision, event, detail) VALUES (?, ?, ?, ?, ?)",
+            [tenant.tenant_id, quote_id, "{next}", "created", "{valid_until_epoch}"])
+    for line in lines:
+        ok = ok and store_insert_row(store,
             "INSERT INTO quote_lines (tenant_id, quote_id, revision, line_no, sku, qty, unit_price_cents, jurisdiction, rate_bp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [tenant.tenant_id, quote_id, "{next}", "{line.line_no}", line.sku, "{line.qty}", "{line.unit_price_cents}", line.jurisdiction, "{line.rate_bp}"])
-    audit_append(store, tenant.tenant_id, who.actor_id, "quote.revise", quote_id + ":r{next}")
-    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, quote_id + ":r{next}")
-    uow_commit(store)
-    accepted(quote_id + ":r{next}")
+    ok = ok and audit_append(store, tenant.tenant_id, who.actor_id, "quote.revise", quote_id + ":r{next}") and
+        idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, quote_id + ":r{next}")
+    quote_finish(store, ok, quote_id + ":r{next}")
 
 # quote_reject closes a sent revision as rejected.
 fn quote_reject(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, quote_id: text) -> CommandResult:
@@ -397,6 +413,15 @@ fn quote_accept(store: EnterpriseStore, session: SessionContext, tenant: TenantC
     val placed = sale_place_order_taxed(store, session, tenant, who, order_env, order_id, line.sku, line.qty, line.jurisdiction)
     if not placed.ok:
         return placed
+    # The derived key lives in the shared per-tenant idempotency namespace: if
+    # an unrelated command already used it, the order path "replays" that
+    # command and books nothing. Accept only when the result names THIS order
+    # and the order really exists with the quoted jurisdiction; otherwise the
+    # quote stays sent.
+    if placed.detail != order_id or
+            sale_order_status(store, tenant.tenant_id, order_id) == "" or
+            sale_order_jurisdiction(store, tenant.tenant_id, order_id) != line.jurisdiction:
+        return denied("conflict", quote_id + ":order-key")
     quote_write_event(store, tenant, who, envelope, quote_id, rev, "accepted", order_id, order_id)
 
 export QuoteLine, QuoteTotals

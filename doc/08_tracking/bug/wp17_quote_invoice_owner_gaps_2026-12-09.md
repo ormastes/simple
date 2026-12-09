@@ -68,12 +68,25 @@ invoice/order through qualified DB").
    generalization `it "a quote at another rate and a two-line quote ..."`
    (9319; 14747 + 1064 = 15811). Sabotage (drop the draft-only rung and the
    already-accepted rung) -> 2 failed, restored -> 6/6.
+   Review fix (PR #15821): the derived order key shared the caller-controlled
+   idempotency namespace, so a prior command under `quote-accept:<q>:r<rev>`
+   made `sale_place_order_taxed` replay it and the quote was marked accepted
+   with no order, receivable or reservation. `quote_accept` now requires the
+   result to name `<q>-R<rev>` and the order to exist with the quoted
+   jurisdiction, else `conflict` (quote stays sent). Repro: `it "an accept
+   whose order key was already used elsewhere ..."` (red, then green 7/7;
+   sabotage of the check -> 1 failed). Every quote write is now checked and
+   rolled back on failure; amounts use the 2^60 - 1 ceiling of sales_invoice
+   (new probe: 1e15 x 1999 fits i64 but is refused).
 
 ## Still open (no owner)
 
 | Gap | Where it would live | Probe | Unblock condition |
 |-----|--------------------|-------|-------------------|
 | multi-line quote cannot be accepted | `enterprise_sale/quote.spl` `quote_accept`, the `lines.len() != 1` rung (denies `invalid-record`) | RED, `@tag:in-development`: `enterprise_quote_multiline_accept_spec.spl` (AR 15811 expected) | the multi-line order owner below; then `quote_accept` places one order for all lines |
+| a squatted order id blocks accept | `quote_accept` books order `<q>-R<rev>`; a caller who already placed an order under that id makes `sale_place_order_taxed` deny `invalid-record`, so the quote can never be accepted | not probed (record only) | an order-number allocator owned by the order path (see numbering row) |
+| no reprice path after price/rate drift | `quote_accept` denies `conflict` when catalog price or tax rate changed since entry; revising copies the stale frozen price | not probed (record only) | `quote_revise` (or a reprice command) re-reads catalog price and rate into the new revision |
+| customer-side accept not modelled | `quote_accept` is gated by the seller role (`sale.order.place`); no customer actor/portal | not probed (record only) | a customer identity + action in the RBAC registry |
 | no multi-line sales order/invoice | `sale_place_order` takes ONE sku | not probeable: no API | order/invoice owner accepting lines with discount + tax, totals equal to the accepted quote |
 | no gapless invoice numbering | ids are caller-supplied; uniqueness now enforced for orders only | not probeable: no allocator | per-tenant sequence allocator inside the posting UoW |
 | no partial-payment command | `sale_pay_order` (goods_sale.spl:198) is all-or-nothing; the probe settles through `gl_post_pair` | green spec uses the GL seam | a guarded payment-allocation command |
