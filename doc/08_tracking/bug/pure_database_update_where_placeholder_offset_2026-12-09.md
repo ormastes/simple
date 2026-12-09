@@ -24,9 +24,9 @@ Required shared regression: two rows with different keys; update with
 both SET and WHERE placeholders, assert affected count 1 and exact
 target/non-target before/after values, then reopen and verify durability.
 Cover multiple SET placeholders and non-PK predicates, rollback and
-prepared reuse. The mailbox owner uses the preexisting typed
-`update_value_by_key` API with explicit key/value and now checks the
-affected count and readback before commit. This does not fix general
+prepared reuse. The unmerged sixth-attempt mailbox source `44e2ed8ffb5` uses the
+preexisting typed `update_value_by_key` API with explicit key/value
+and checks the affected count and readback before commit. This does not fix general
 SQL parameter binding.
 
 Raw logs and private WAL retained in
