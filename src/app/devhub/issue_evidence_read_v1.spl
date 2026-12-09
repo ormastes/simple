@@ -13,6 +13,7 @@ use std.scv.db_patch.{DbValue, db_ref_kind, db_ref_context}
 use app.editor.trace_view_host.TraceEvidenceBundleV2
 use app.llm_caret.workbench.a2ui_trace_surface_v1.trace_a2ui_renderable_html_v1
 use std.common.traceability.model.{TraceNodeKind, TraceRelation}
+use std.common.traceability.schema.trace_edge_id
 
 use std.common.traceability.envelope_types_v1.TraceCompletenessV1
 use std.common.traceability.selection_v1.TraceRevisionPinModeV1
@@ -75,6 +76,7 @@ fn _issue_evidence_attempt_v1(binding: DevHubIssueTraceBindingV1, pin: DevHubPro
     val graph = bundle.graph
     if graph.subject.repository_id != pin.repository_id or graph.subject.snapshot_id != pin.snapshot_id or graph.generation_id != pin.generation_id or graph.subject.revision_id != pin.revision_id: return false
     if sel.repository_id != pin.repository_id or sel.snapshot_id != pin.snapshot_id or sel.graph_generation_id != pin.generation_id or sel.pin_mode != TraceRevisionPinModeV1.PinnedSnapshot: return false
+    if sel.worktree_or_agent_id != "": return false
     if sel.entity_id != sspec or (sel.entity_kind != TraceNodeKind.TestCase and sel.entity_kind != TraceNodeKind.ParameterizedCase): return false
     if graph.complete != TraceCompletenessV1.Complete or not bundle.source_present or bundle.stale_banner != "" or bundle.page_complete != TracePageCompletenessV1.Complete or bundle.next_cursor != "": return false
     # This surface admits one retained attempt. Additional collection rows have
@@ -112,14 +114,24 @@ fn _issue_evidence_relation_valid_v1(binding: DevHubIssueTraceBindingV1, issue: 
             if node.kind != TraceNodeKind.Feature: return false
             feature_nodes = feature_nodes + 1
     if issue_nodes != 1 or wiki_nodes != 1 or test_nodes != 1 or feature_nodes != 1: return false
-    var linked_bug = false
-    var linked_wiki = false
-    var linked_test = false
+    val bug_link = trace_edge_id(binding.feature_graph_id, TraceRelation.Contains, binding.issue_graph_id)
+    val wiki_link = trace_edge_id(binding.feature_graph_id, TraceRelation.DescribedBy, binding.wiki_graph_id)
+    val spec_link = trace_edge_id(binding.wiki_graph_id, TraceRelation.GeneratedFrom, sspec)
+    var linked: [text] = []
     for edge in graph.edges:
-        if edge.from_id == binding.feature_graph_id and edge.relation == TraceRelation.Contains and edge.to_id == binding.issue_graph_id: linked_bug = true
-        if edge.from_id == binding.feature_graph_id and edge.relation == TraceRelation.DescribedBy and edge.to_id == binding.wiki_graph_id: linked_wiki = true
-        if edge.from_id == binding.wiki_graph_id and edge.relation == TraceRelation.GeneratedFrom and edge.to_id == sspec: linked_test = true
-    linked_bug and linked_wiki and linked_test
+        var expected = ""
+        if edge.from_id == binding.feature_graph_id and edge.relation == TraceRelation.Contains and edge.to_id == binding.issue_graph_id:
+            expected = bug_link
+        elif edge.from_id == binding.feature_graph_id and edge.relation == TraceRelation.DescribedBy and edge.to_id == binding.wiki_graph_id:
+            expected = wiki_link
+        elif edge.from_id == binding.wiki_graph_id and edge.relation == TraceRelation.GeneratedFrom and edge.to_id == sspec:
+            expected = spec_link
+        if expected != "":
+            if edge.id != expected or linked.contains(expected): return false
+            linked.push(expected)
+        elif edge.id == bug_link or edge.id == wiki_link or edge.id == spec_link:
+            return false
+    linked.len() == 3
 
 @allow(primitive_api)  # Exact authority-owner millisecond clock scalar.
 pub fn devhub_issue_evidence_read_v1(store: AuthorityStoreV1, caller: AuthenticatedSessionV1,
