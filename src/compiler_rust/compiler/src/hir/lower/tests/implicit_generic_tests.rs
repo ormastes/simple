@@ -118,6 +118,24 @@ fn unannotated_parameter_is_rejected_in_arithmetic() {
     assert!(text.contains("unannotated parameter `a` of `add`"), "{text}");
 }
 
+/// Todo 1126: `>>` / `<<` over unannotated parameters cannot be told apart
+/// from composition statically. They are never guessed to compose: the use is
+/// lowered as an integer shift, reported by name (an error under strict).
+#[test]
+fn unannotated_parameter_shift_is_never_guessed_to_compose() {
+    for op in [">>", "<<"] {
+        let source = format!("fn comp(f, g):\n    f {op} g\nfn probe() -> i64:\n    0\n");
+        let text = rejected(&source);
+        assert!(text.contains(&format!("`{op}` (lowered as an integer shift")), "{text}");
+        let module = lower_with(&source, false).expect("default rollout stage: warning only");
+        let comp = module.functions.iter().find(|f| f.name == "comp").unwrap();
+        assert!(
+            !comp.locals.iter().any(|l| l.name.starts_with("$compose_")),
+            "{op} over unknown operands must not build a composition"
+        );
+    }
+}
+
 #[test]
 fn unsafe_and_annotated_uses_stay_permitted() {
     let opaque = "fn opaque(x):\n    val y = x\n    y\n";

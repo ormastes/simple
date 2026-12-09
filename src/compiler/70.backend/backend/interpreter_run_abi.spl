@@ -9,7 +9,7 @@ use std.nogc_sync_mut.sffi.collection_capture.{
 }
 
 use std.nogc_sync_mut.io.retained_file_abi.{rt_file_open_under_root_read_v1}
-use std.nogc_sync_mut.sffi.fs.{io_file_open}
+use std.nogc_sync_mut.sffi.fs.{io_file_open, io_file_close, io_file_seek, io_file_read_all_binary}
 use std.sffi.system_env_core.{env_remove}
 use std.nogc_sync_mut.sffi.platform.{package_host_evidence_raw, platform_name_raw}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_walk_native}
@@ -40,7 +40,7 @@ use std.nogc_sync_mut.sffi.io.{file_size as sffi_io_file_size, file_delete as sf
     path_filename as sffi_io_path_filename, path_extension as sffi_io_path_extension,
     path_normalize as sffi_io_path_normalize}
 use std.nogc_sync_mut.sffi.file_bytes.{file_write_bytes_tagged_native, file_atomic_write_bytes_tagged_native}
-use std.nogc_sync_mut.io.file_bytes.{file_create_excl_raw}
+use std.nogc_sync_mut.io.file_bytes.{file_create_excl_raw, file_read_borrowed_bytes}
 use std.nogc_sync_mut.io_runtime.{rename_path as io_rename_path, thread_sleep as io_thread_sleep,
     time_now_monotonic_ms as io_time_now_monotonic_ms, shell_exec as io_shell_exec, hash_text as io_hash_text}
 use std.nogc_sync_mut.sffi.env.{env_cwd_nullable_raw}
@@ -162,6 +162,12 @@ fn interp_text_handle(s: text) -> i64:
     _interp_text_handle_map[s] = handle
     handle
 
+fn _interp_abi_byte_array(bytes: [u8]) -> Value:
+    var out: [Value] = []
+    for b in bytes:
+        out.push(Value.Int(b as i64))
+    backend_value_option_v1(Some(backend_value_array_v1(out)))
+
 fn interpreter_io_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
     if name == "rt_string_data":
         if args.len() != 1: return Some(Err(BackendError.runtime_error("rt_string_data takes one argument", None)))
@@ -173,6 +179,52 @@ fn interpreter_io_abi(name: text, args: [Value]) -> Result<Value, BackendError>?
         match args[0]:
             case Value.String(s): return Some(Ok(Value.Int(s.len())))
             case _: return None
+    if name == "rt_io_file_open":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_io_file_open takes (path, mode)", None)))
+        var open_path = ""
+        var open_mode: i64 = -1
+        match args[0]:
+            case Value.String(v): open_path = v
+            case _: return Some(Err(BackendError.type_error("rt_io_file_open path must be text", None)))
+        match args[1]:
+            case Value.Int(v): open_mode = v
+            case _: return Some(Err(BackendError.type_error("rt_io_file_open mode must be integer", None)))
+        return Some(Ok(Value.Int(io_file_open(open_path, open_mode))))
+    if name == "rt_io_file_seek":
+        val ints = match interp_abi_ints(name, args, 3):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        if ints[0] < 0 or ints[2] < 0 or ints[2] > 2:
+            return Some(Ok(Value.Int(-1)))
+        if ints[2] == 0 and ints[1] < 0:
+            return Some(Ok(Value.Int(-1)))
+        return Some(Ok(Value.Int(io_file_seek(ints[0], ints[1], ints[2]))))
+    if name == "rt_io_file_read":
+        val ints = match interp_abi_ints(name, args, 2):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        match file_read_borrowed_bytes(ints[0], ints[1]):
+            case Ok(bytes): return Some(Ok(_interp_abi_byte_array(bytes)))
+            case Err(_): return Some(Ok(backend_value_option_v1(None)))
+    if name == "rt_io_file_read_all" or name == "rt_io_file_read_all_binary":
+        val ints = match interp_abi_ints(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        val data_opt = io_file_read_all_binary(ints[0])
+        if data_opt.is_none():
+            return Some(Ok(backend_value_option_v1(None)))
+        return Some(Ok(_interp_abi_byte_array(data_opt.unwrap())))
+    if name == "rt_io_file_close":
+        val ints = match interp_abi_ints(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Bool(io_file_close(ints[0]))))
+    if name == "rt_io_file_close_value":
+        val ints = match interp_abi_ints(name, args, 1):
+            case Ok(v): v
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Int(if io_file_close(ints[0]): 1 else: 0)))
     var mode = -1
     if name == "rt_io_file_open_read": mode = 0
     elif name == "rt_io_file_open_write": mode = 1
@@ -1224,7 +1276,7 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         match args[0]:
             case Value.String(path): return Some(Ok(Value.Bool(dir_is_real_no_follow(path))))
             case _: return Some(Err(BackendError.type_error("No-follow directory probe path must be text", None)))
-    if name == "rt_process_run_bounded_bytes" or name == "rt_io_file_open_read" or name == "rt_io_file_open_write" or name == "rt_io_file_open_append":
+    if name == "rt_process_run_bounded_bytes" or name.starts_with("rt_io_file_"):
         if val r = interpreter_process_abi(name, args): return Some(r)
         return interpreter_io_abi(name, args)
     if name == "rt_string_data" or name == "rt_string_len":

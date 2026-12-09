@@ -3,8 +3,10 @@
 # CLI argument handling, environment variable propagation,
 # mode conversion, run management, and memory reporting.
 
+use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.nogc_sync_mut.io.env_ops.{env_set, env_get}
-use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded_bytes}
 use std.sffi.cli_args.{cli_get_args}
 
 use std.nogc_sync_mut.test_runner.test_runner_types.{TestExecutionMode, TestOptions}
@@ -461,8 +463,63 @@ fn handle_run_management(args: [text]) -> i64:
 
 extern fn rt_host_memory_headroom_bytes_v1() -> i64
 
+fn _vm_stat_line_pages(line: text, prefix: text) -> i64:
+    if not line.starts_with(prefix):
+        return -1
+    val colon_idx = line.index_of(":") ?? -1
+    if colon_idx < 0:
+        return -1
+    var value = line.substring(colon_idx + 1, line.byte_len()).trim()
+    if value.ends_with("."):
+        value = value.substring(0, value.byte_len() - 1).trim()
+    value.to_i64() ?? 0
+
+fn parse_darwin_vm_stat_headroom_bytes(vm_stat_output: text) -> i64:
+    var page_size: i64 = 4096
+    var free_pages: i64 = 0
+    var inactive_pages: i64 = 0
+    var speculative_pages: i64 = 0
+    var purgeable_pages: i64 = 0
+    var saw_pages = false
+    val lines = vm_stat_output.split("\n")
+    var i = 0
+    while i < lines.len():
+        val line = lines[i].trim()
+        val marker = "page size of "
+        val marker_idx = line.index_of(marker) ?? -1
+        if marker_idx >= 0:
+            val rest = line.substring(marker_idx + marker.byte_len(), line.byte_len())
+            val space_idx = rest.index_of(" ") ?? -1
+            val num_str = if space_idx > 0: rest.substring(0, space_idx) else: rest
+            val parsed_ps = num_str.to_i64() ?? 0
+            if parsed_ps > 0:
+                page_size = parsed_ps
+        val p_free = _vm_stat_line_pages(line, "Pages free:")
+        if p_free >= 0:
+            free_pages = p_free
+            saw_pages = true
+        val p_inact = _vm_stat_line_pages(line, "Pages inactive:")
+        if p_inact >= 0:
+            inactive_pages = p_inact
+            saw_pages = true
+        val p_spec = _vm_stat_line_pages(line, "Pages speculative:")
+        if p_spec >= 0:
+            speculative_pages = p_spec
+            saw_pages = true
+        val p_purge = _vm_stat_line_pages(line, "Pages purgeable:")
+        if p_purge >= 0:
+            purgeable_pages = p_purge
+            saw_pages = true
+        i = i + 1
+    if not saw_pages or page_size <= 0:
+        return 0
+    val total_pages = free_pages + inactive_pages + speculative_pages + purgeable_pages
+    if total_pages <= 0:
+        return 0
+    total_pages * page_size
+
 # Pure formatter: Linux MemAvailable line when /proc/meminfo has one, else the
-# host headroom (Windows: min(free phys, free commit) via rt_host_memory_headroom_bytes_v1),
+# host headroom (Windows/macOS via rt_host_memory_headroom_bytes_v1 or vm_stat),
 # else an "unavailable" note. Never an error: this is a debug report.
 fn free_mem_report_line(label: text, meminfo: text, headroom_bytes: i64) -> text:
     val lines = meminfo.split("\n")
@@ -484,6 +541,14 @@ fn report_free_mem(label: text):
     if meminfo == "":
         unsafe(capabilities: [ffi]):
             headroom = rt_host_memory_headroom_bytes_v1()
+        if headroom <= 0 and file_exists("/System/Library/CoreServices/SystemVersion.plist"):
+            val (vm_bytes, _vm_err, vm_code) = process_run_bounded_bytes("/usr/bin/vm_stat", [], 2000, 16384)
+            if vm_code == 0 and vm_bytes.len() > 0:
+                match bytes_to_text_checked(vm_bytes):
+                    case Ok(vm_out):
+                        headroom = parse_darwin_vm_stat_headroom_bytes(vm_out)
+                    case Err(_):
+                        pass
     print free_mem_report_line(label, meminfo, headroom)
 
 # =========================================================================
@@ -511,4 +576,4 @@ export get_cli_args, resolve_effective_profile, resolve_mcdc_mode_for_profile
 export edition_values_from_policy, edition_unknown_warn_count, resolve_edition_from_value
 export apply_mcdc_mode_env, mcdc_mode_error_message, propagate_env_vars, mode_to_str
 export get_flag_value, has_run_management_flag, handle_run_management
-export free_mem_report_line, report_free_mem, EDITION_DEFAULT
+export free_mem_report_line, report_free_mem, parse_darwin_vm_stat_headroom_bytes, EDITION_DEFAULT

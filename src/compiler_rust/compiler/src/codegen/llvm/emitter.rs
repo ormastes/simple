@@ -1418,10 +1418,18 @@ impl CodegenEmitter for LlvmEmitter<'_> {
                             .map_err(|e| format!("LLVM int zext failed: {}", e))?
                     }
                 }
-                BasicValueEnum::FloatValue(v) => self
-                    .builder
-                    .build_float_to_unsigned_int(v, int_type, "method_float_to_uint")
-                    .map_err(|e| format!("LLVM float_to_uint failed: {}", e))?,
+                BasicValueEnum::FloatValue(v) => {
+                    let is_signed = matches!(method, "to_i8" | "to_i16" | "to_i32" | "to_i64" | "to_int");
+                    if is_signed {
+                        self.builder
+                            .build_float_to_signed_int(v, int_type, "method_float_to_sint")
+                            .map_err(|e| format!("LLVM float_to_sint failed: {}", e))?
+                    } else {
+                        self.builder
+                            .build_float_to_unsigned_int(v, int_type, "method_float_to_uint")
+                            .map_err(|e| format!("LLVM float_to_uint failed: {}", e))?
+                    }
+                }
                 BasicValueEnum::PointerValue(v) => self
                     .builder
                     .build_ptr_to_int(v, int_type, "method_ptr_to_int")

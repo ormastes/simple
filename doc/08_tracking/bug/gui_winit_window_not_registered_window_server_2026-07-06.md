@@ -132,3 +132,12 @@ bundled hash `f923ed0f…62aa9`).
 Registration + input delivery are demonstrated live; qualification still needs
 the strict receipt from an admitted pure-Simple full-CLI (Lane 1) and an
 unobstructed close click. Status: open (source repair live-confirmed except close-click).
+
+
+## Apple M4 Host Verification (2026-12-09, Wave 4)
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `BuildVersion 25F71`, 24 GiB RAM)
+- **Source & build verification:**
+  - `src/runtime/spl_winit/src/lib.rs` sets both `NSApplicationActivationPolicy::Regular` (line 446) and `ActivationPolicy::Regular` (lines 613–614); `src/runtime/hosted_cocoa.c:254` and `src/runtime/hosted/cocoa.rs:234` also set `NSApplicationActivationPolicyRegular` / `Regular`.
+  - `cargo check --manifest-path src/runtime/spl_winit/Cargo.toml`: **PASS** (exit 0 on macOS 26.5).
+  - Note: `build/sffi/libspl_winit.dylib` is not prebuilt in `/Users/ormastes/simple/build/sffi/` (only `libspl_metal.dylib` is present), and `scripts/audit/winit-lifecycle-contract.shs` fails its grep pattern at line 42 (`stored_events.remove(&ev).is_some() as i64`) because `src/runtime/spl_winit/src/lib.rs:1299` returns bool `ps.inner.stored_events.remove(&ev).is_some()`. Live Window Server launch remains unbuilt (`libspl_winit.dylib` absent).
