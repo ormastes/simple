@@ -26,6 +26,15 @@ touched:
 ## Storage model — insert-only + derive (never UPDATE)
 
 - `ful_shipments`: one immutable row per shipment (order ref, sku, ordered qty).
+- `ful_ship_stock`: optional, one row per stock-linked shipment
+  (`shipment_create_at`) naming the inventory location it ships from.
+  Dispatch of such a shipment consumes the reservation through
+  `enterprise_inventory.stock_issue_reserved` (an `inv-issue` movement) in the
+  same unit of work, BEFORE the dispatched event: dispatch is where the goods
+  physically leave the location (delivery happens after they are gone). If
+  the reservation does not cover the shipped quantity the dispatch is denied
+  `insufficient-stock` and the shipment stays pending. A shipment raised with
+  plain `shipment_create` has no location and moves no stock.
 - `ful_ship_events`: append-only status stream; the CURRENT status is a pure
   fold over this stream, never a mutated column:
       "" (unknown) -> pending -> dispatched -> delivered
@@ -51,6 +60,7 @@ use std.nogc_sync_mut.enterprise_store.records.{
     outbox_append, audit_append
 }
 use std.nogc_sync_mut.io.sqlite_sffi.{sqlite_row_get}
+use std.nogc_sync_mut.enterprise_inventory.inventory.{stock_issue_reserved}
 use std.nogc_sync_mut.enterprise_sale.foundation.{
     TenantContext, ActorContext, SessionContext,
     CommandEnvelope, CommandResult,
@@ -66,7 +76,17 @@ fn ful_setup(store: EnterpriseStore) -> bool:
         "CREATE TABLE IF NOT EXISTS ful_shipments (id INTEGER PRIMARY KEY, tenant_id TEXT, ship_id TEXT, order_ref TEXT, sku TEXT, qty TEXT)")
     ok = ok and store_migrate(store, "ful_002_ship_events",
         "CREATE TABLE IF NOT EXISTS ful_ship_events (id INTEGER PRIMARY KEY, tenant_id TEXT, ship_id TEXT, event TEXT, detail TEXT)")
+    ok = ok and store_migrate(store, "ful_003_ship_stock",
+        "CREATE TABLE IF NOT EXISTS ful_ship_stock (id INTEGER PRIMARY KEY, tenant_id TEXT, ship_id TEXT, location TEXT)")
     ok
+
+# ful_shipment_location returns the stock location a shipment ships from
+# (set by shipment_create_at), or "" for a shipment not linked to stock.
+fn ful_shipment_location(store: EnterpriseStore, tenant_id: text, ship_id: text) -> text:
+    for row in store_rows(store, "ful_ship_stock", "id, tenant_id, ship_id, location"):
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "ship_id") == ship_id:
+            return sqlite_row_get(row, "location")
+    ""
 
 # =============================================================================
 # Derived reads (pure-Simple folds; see store docstring)
@@ -116,7 +136,20 @@ fn ful_shipments_for_order(store: EnterpriseStore, tenant_id: text, order_ref: t
 # =============================================================================
 
 # shipment_create raises a new shipment for an order ref, in status pending.
+# The shipment is not linked to stock: dispatch moves no inventory (the
+# pre-existing behaviour). Use shipment_create_at to ship reserved stock.
 fn shipment_create(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, ship_id: text, order_ref: text, sku: text, qty: i64) -> CommandResult:
+    shipment_create_from(store, session, tenant, who, envelope, ship_id, order_ref, sku, "", qty)
+
+# shipment_create_at raises a shipment that ships `qty` of `sku` from the
+# inventory `location`. Its dispatch consumes that much of the location's
+# reservation through enterprise_inventory (see shipment_dispatch).
+fn shipment_create_at(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, ship_id: text, order_ref: text, sku: text, location: text, qty: i64) -> CommandResult:
+    if location == "":
+        return denied("invalid-record", ship_id)
+    shipment_create_from(store, session, tenant, who, envelope, ship_id, order_ref, sku, location, qty)
+
+fn shipment_create_from(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, ship_id: text, order_ref: text, sku: text, location: text, qty: i64) -> CommandResult:
     if not session_valid(session, tenant, who):
         return denied("invalid-session", ship_id)
     if not role_allows(who.role, "proc.requisition.create"):
@@ -129,6 +162,10 @@ fn shipment_create(store: EnterpriseStore, session: SessionContext, tenant: Tena
     store_insert_row(store,
         "INSERT INTO ful_shipments (tenant_id, ship_id, order_ref, sku, qty) VALUES (?, ?, ?, ?, ?)",
         [tenant.tenant_id, ship_id, order_ref, sku, "{qty}"])
+    if location != "":
+        store_insert_row(store,
+            "INSERT INTO ful_ship_stock (tenant_id, ship_id, location) VALUES (?, ?, ?)",
+            [tenant.tenant_id, ship_id, location])
     store_insert_row(store,
         "INSERT INTO ful_ship_events (tenant_id, ship_id, event, detail) VALUES (?, ?, ?, ?)",
         [tenant.tenant_id, ship_id, "pending", order_ref + ":" + sku + ":{qty}"])
@@ -156,9 +193,19 @@ fn shipment_dispatch(store: EnterpriseStore, session: SessionContext, tenant: Te
     if replayed:
         return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
     uow_begin(store)
+    # Stock-linked shipment: the goods leave the location here, so consume
+    # the reservation through the inventory owner FIRST. On refusal nothing
+    # was written (stock_issue_reserved checks before its one insert) and the
+    # shipment stays pending.
+    val location = ful_shipment_location(store, tenant.tenant_id, ship_id)
+    if location != "":
+        val ordered = ful_shipment_ordered(store, tenant.tenant_id, ship_id)
+        if not stock_issue_reserved(store, tenant.tenant_id, ordered.0, location, ordered.1, ship_id):
+            uow_rollback(store)
+            return denied("insufficient-stock", "ship-unreserved:" + ship_id + ":" + ordered.0 + "@" + location + ":qty={ordered.1}")
     store_insert_row(store,
         "INSERT INTO ful_ship_events (tenant_id, ship_id, event, detail) VALUES (?, ?, ?, ?)",
-        [tenant.tenant_id, ship_id, "dispatched", ""])
+        [tenant.tenant_id, ship_id, "dispatched", location])
     outbox_append(store, tenant.tenant_id, "fulfillment.shipment.dispatched", ship_id)
     audit_append(store, tenant.tenant_id, who.actor_id, "fulfillment.shipment.dispatch", ship_id)
     idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, ship_id)
@@ -226,5 +273,5 @@ fn shipment_cancel(store: EnterpriseStore, session: SessionContext, tenant: Tena
     accepted(ship_id)
 
 export ful_setup
-export ful_shipment_status, ful_shipment_ordered, ful_delivered_qty, ful_shipments_for_order
-export shipment_create, shipment_dispatch, shipment_deliver, shipment_cancel
+export ful_shipment_status, ful_shipment_ordered, ful_delivered_qty, ful_shipments_for_order, ful_shipment_location
+export shipment_create, shipment_create_at, shipment_dispatch, shipment_deliver, shipment_cancel

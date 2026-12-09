@@ -1,0 +1,221 @@
+"""
+## Purpose and audience
+Purpose: prove that dispatching a stock-linked shipment consumes the matching
+inventory reservation through the inventory owner, atomically and fail-closed.
+Audience: maintainers of the enterprise suite's fulfillment and inventory
+verticals, and the WP-26 logistics pack (`logistics_ship_on_hand_spec.spl`).
+
+# Shipping consumes reserved stock
+
+Gap 2 of `doc/08_tracking/bug/wp26_app_family_gaps_2026-12-09.md`: receive 10,
+reserve 4, ship 4 left on-hand 10 and reserved 4, because no fulfillment step
+touched `inv_moves`.
+
+## Contract pinned here
+
+| Invariant | Oracle |
+|-----------|--------|
+| dispatch issues stock | receive 10, reserve 4, ship 4: on_hand 6, reserved 0, available 6 |
+| reservation consumed, not available | issuing reserved goods leaves `available` unchanged |
+| partial / multiple shipments | 20 received, 5 + 7 reserved: after ship 5 -> 15/7/8, after ship 7 -> 8/0/8 |
+| isolation | another location, SKU and tenant keep their counts |
+| fail-closed | shipping 4 against a reservation of 3 is denied `insufficient-stock`; status stays `pending`, counts unchanged |
+| idempotent | a replayed dispatch consumes the reservation once |
+| unlinked shipment | `shipment_create` (no location) moves no stock, as before |
+
+## Why dispatch, not deliver
+On-hand is the physical count at the location. Goods leave the location when
+the shipment is handed to the carrier (dispatch); delivery happens at the
+customer, after the stock has already left. Consuming at deliver would keep
+in-transit goods counted as on-hand.
+
+## Operator workflow
+`SIMPLE_TIMEOUT_SECONDS=900 src/compiler_rust/target/bootstrap/simple run test/01_unit/lib/nogc_sync_mut/enterprise_ship_stock_issue_spec.spl`
+and read the `SPEC FILE VERDICT` line.
+
+## Compatibility and limitations
+A shipment raised with the old `shipment_create` carries no location and so
+moves no stock; use `shipment_create_at`.
+"""
+# Lifecycle: doc/08_tracking/bug/wp26_app_family_gaps_2026-12-09.md (gap 2)
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_delete, dir_create_all}
+use std.nogc_sync_mut.enterprise_store.store.{EnterpriseStore, store_open, store_close, store_rows}
+use std.nogc_sync_mut.io.sqlite_sffi.{sqlite_row_get}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope
+}
+use std.nogc_sync_mut.enterprise_inventory.inventory.{
+    inv_setup, stock_receive, stock_reserve, stock_on_hand, stock_reserved, stock_available
+}
+use std.nogc_sync_mut.enterprise_fulfillment.shipments.{
+    ful_setup, ful_shipment_status, ful_shipment_location,
+    shipment_create, shipment_create_at, shipment_dispatch, shipment_deliver, shipment_cancel
+}
+
+fn db_path(name: text) -> text:
+    "build/test-artifacts/ship_stock_" + name + ".db"
+
+fn tenant_a() -> TenantContext:
+    TenantContext(tenant_id: "tenant-a", name: "Alpha Trading")
+
+fn tenant_b() -> TenantContext:
+    TenantContext(tenant_id: "tenant-b", name: "Beta Retail")
+
+fn ops_of(t: TenantContext) -> ActorContext:
+    ActorContext(actor_id: "ops-" + t.tenant_id, role: "procurement")
+
+fn session_for(who: ActorContext, tenant: TenantContext) -> SessionContext:
+    SessionContext(token: "tok-" + who.actor_id, actor_id: who.actor_id, tenant_id: tenant.tenant_id, active: true)
+
+fn env(key: text) -> CommandEnvelope:
+    CommandEnvelope(request_id: "req-" + key, idempotency_key: key, action: "x", payload: "")
+
+fn fresh_store(name: text) -> EnterpriseStore:
+    dir_create_all("build/test-artifacts")
+    if file_exists(db_path(name)):
+        file_delete(db_path(name))
+    val store = store_open(db_path(name))
+    inv_setup(store)
+    ful_setup(store)
+    store
+
+fn receive(store: EnterpriseStore, t: TenantContext, key: text, sku: text, loc: text, qty: i64) -> text:
+    val who = ops_of(t)
+    stock_receive(store, session_for(who, t), t, who, env(key), sku, loc, qty).reason
+
+fn reserve(store: EnterpriseStore, t: TenantContext, key: text, sku: text, loc: text, qty: i64) -> text:
+    val who = ops_of(t)
+    stock_reserve(store, session_for(who, t), t, who, env(key), sku, loc, qty).reason
+
+fn create_at(store: EnterpriseStore, t: TenantContext, ship_id: text, sku: text, loc: text, qty: i64) -> text:
+    val who = ops_of(t)
+    shipment_create_at(store, session_for(who, t), t, who, env(ship_id + "-cr"), ship_id, "ord-" + ship_id, sku, loc, qty).reason
+
+fn dispatch(store: EnterpriseStore, t: TenantContext, key: text, ship_id: text) -> text:
+    val who = ops_of(t)
+    shipment_dispatch(store, session_for(who, t), t, who, env(key), ship_id).reason
+
+fn deliver(store: EnterpriseStore, t: TenantContext, ship_id: text, qty: i64) -> text:
+    val who = ops_of(t)
+    shipment_deliver(store, session_for(who, t), t, who, env(ship_id + "-de"), ship_id, qty).reason
+
+fn issue_rows(store: EnterpriseStore) -> i64:
+    var n = 0
+    for row in store_rows(store, "inv_moves", "id, tenant_id, sku, location, delta, reason, ref_id"):
+        if sqlite_row_get(row, "reason") == "inv-issue":
+            n = n + 1
+    n
+
+# @manual_section: fulfillment consumes reserved stock
+describe "shipping a reserved quantity lowers on-hand and consumes the reservation":
+    it "ships 4 reserved of 10 and leaves on-hand 6, reserved 0, available 6":
+        # @req REQ-WP26-GAP2-001
+        val store = fresh_store("repro")
+        val t = tenant_a()
+        step("Receive 10 of SKU-1 at wh-1 and reserve 4 for the order")
+        expect(receive(store, t, "rc", "SKU-1", "wh-1", 10)).to_equal("accepted")
+        expect(reserve(store, t, "rs", "SKU-1", "wh-1", 4)).to_equal("accepted")
+        expect(stock_available(store, "tenant-a", "SKU-1", "wh-1")).to_equal(6)  # oracle: 10 - 4
+
+        step("Raise the shipment from wh-1, dispatch it, deliver all 4")
+        expect(create_at(store, t, "ship-1", "SKU-1", "wh-1", 4)).to_equal("accepted")
+        expect(ful_shipment_location(store, "tenant-a", "ship-1")).to_equal("wh-1")
+        expect(dispatch(store, t, "di", "ship-1")).to_equal("accepted")
+        expect(deliver(store, t, "ship-1", 4)).to_equal("accepted")
+
+        # @capture(statistics): on-hand, reserved, available after shipping
+        step("Stock left the location: on-hand 6, reservation consumed, available unchanged")
+        expect(stock_on_hand(store, "tenant-a", "SKU-1", "wh-1")).to_equal(6)  # oracle: 10 received - 4 shipped
+        expect(stock_reserved(store, "tenant-a", "SKU-1", "wh-1")).to_equal(0)  # oracle: 4 reserved - 4 shipped against it
+        expect(stock_available(store, "tenant-a", "SKU-1", "wh-1")).to_equal(6)  # oracle: on_hand - reserved = 6 - 0
+        expect(issue_rows(store)).to_equal(1)  # oracle: one dispatch, one issue movement
+        store_close(store)
+
+describe "stock issue generalises across quantities, locations, tenants and failures":
+    it "consumes each of two partial reservations exactly and touches nothing else":
+        # @req REQ-WP26-GAP2-002
+        val store = fresh_store("partial")
+        val t = tenant_a()
+        val b = tenant_b()
+        step("Receive 20 of SKU-1 at wh-1, reserve 5 and 7; seed bystander stock")
+        receive(store, t, "rc1", "SKU-1", "wh-1", 20)
+        reserve(store, t, "rs1", "SKU-1", "wh-1", 5)
+        reserve(store, t, "rs2", "SKU-1", "wh-1", 7)
+        receive(store, t, "rc2", "SKU-1", "wh-2", 9)
+        reserve(store, t, "rs3", "SKU-1", "wh-2", 2)
+        receive(store, t, "rc3", "SKU-2", "wh-1", 11)
+        receive(store, b, "rc4", "SKU-1", "wh-1", 30)
+        reserve(store, b, "rs4", "SKU-1", "wh-1", 5)
+
+        step("Ship 5 from wh-1")
+        create_at(store, t, "s-5", "SKU-1", "wh-1", 5)
+        expect(dispatch(store, t, "di5", "s-5")).to_equal("accepted")
+        expect(stock_on_hand(store, "tenant-a", "SKU-1", "wh-1")).to_equal(15)  # oracle: 20 - 5
+        expect(stock_reserved(store, "tenant-a", "SKU-1", "wh-1")).to_equal(7)  # oracle: 12 - 5
+        expect(stock_available(store, "tenant-a", "SKU-1", "wh-1")).to_equal(8)  # oracle: 15 - 7 (unchanged by issue)
+
+        step("Ship the remaining 7 from wh-1")
+        create_at(store, t, "s-7", "SKU-1", "wh-1", 7)
+        expect(dispatch(store, t, "di7", "s-7")).to_equal("accepted")
+        # @capture(statistics): counts after both shipments and bystander counts
+        expect(stock_on_hand(store, "tenant-a", "SKU-1", "wh-1")).to_equal(8)  # oracle: 20 - 5 - 7
+        expect(stock_reserved(store, "tenant-a", "SKU-1", "wh-1")).to_equal(0)  # oracle: 12 - 12
+        expect(stock_available(store, "tenant-a", "SKU-1", "wh-1")).to_equal(8)  # oracle: 8 - 0
+
+        step("Other location, other SKU and other tenant are untouched")
+        expect(stock_on_hand(store, "tenant-a", "SKU-1", "wh-2")).to_equal(9)  # oracle: received only
+        expect(stock_reserved(store, "tenant-a", "SKU-1", "wh-2")).to_equal(2)  # oracle: reserved only
+        expect(stock_on_hand(store, "tenant-a", "SKU-2", "wh-1")).to_equal(11)  # oracle: received only
+        expect(stock_on_hand(store, "tenant-b", "SKU-1", "wh-1")).to_equal(30)  # oracle: tenant isolation
+        expect(stock_reserved(store, "tenant-b", "SKU-1", "wh-1")).to_equal(5)  # oracle: tenant isolation
+        store_close(store)
+
+    it "refuses to dispatch more than is reserved and leaves shipment and stock unchanged":
+        # @req REQ-WP26-GAP2-003
+        val store = fresh_store("short")
+        val t = tenant_a()
+        step("Receive 10, reserve only 3, raise a shipment of 4")
+        receive(store, t, "rc", "SKU-1", "wh-1", 10)
+        reserve(store, t, "rs", "SKU-1", "wh-1", 3)
+        expect(create_at(store, t, "ship-4", "SKU-1", "wh-1", 4)).to_equal("accepted")
+
+        # @capture(statistics): denial reason, shipment status, unchanged counts
+        step("Dispatch is denied insufficient-stock; nothing advances, nothing is issued")
+        expect(dispatch(store, t, "di", "ship-4")).to_equal("insufficient-stock")
+        expect(ful_shipment_status(store, "tenant-a", "ship-4")).to_equal("pending")
+        expect(stock_on_hand(store, "tenant-a", "SKU-1", "wh-1")).to_equal(10)  # oracle: unchanged
+        expect(stock_reserved(store, "tenant-a", "SKU-1", "wh-1")).to_equal(3)  # oracle: unchanged
+        expect(issue_rows(store)).to_equal(0)  # oracle: refusal writes no movement
+
+        step("A shipment from a location with no stock at all is refused the same way")
+        expect(create_at(store, t, "ship-x", "SKU-1", "wh-9", 1)).to_equal("accepted")
+        expect(dispatch(store, t, "dix", "ship-x")).to_equal("insufficient-stock")
+        expect(ful_shipment_status(store, "tenant-a", "ship-x")).to_equal("pending")
+
+        step("The refused shipment can still be cancelled (it never left pending)")
+        val who = ops_of(t)
+        expect(shipment_cancel(store, session_for(who, t), t, who, env("cx"), "ship-4").reason).to_equal("accepted")
+        store_close(store)
+
+    it "consumes once on a replayed dispatch, and an unlinked shipment moves no stock":
+        # @req REQ-WP26-GAP2-004
+        val store = fresh_store("replay")
+        val t = tenant_a()
+        receive(store, t, "rc", "SKU-1", "wh-1", 10)
+        reserve(store, t, "rs", "SKU-1", "wh-1", 4)
+        create_at(store, t, "ship-1", "SKU-1", "wh-1", 4)
+        step("Dispatch, then replay the same idempotency key")
+        expect(dispatch(store, t, "di", "ship-1")).to_equal("accepted")
+        expect(dispatch(store, t, "di", "ship-1")).to_equal("duplicate-key")
+        expect(stock_on_hand(store, "tenant-a", "SKU-1", "wh-1")).to_equal(6)  # oracle: one issue of 4
+        expect(issue_rows(store)).to_equal(1)  # oracle: replay writes nothing
+
+        step("A shipment raised without a location dispatches without touching stock")
+        val who = ops_of(t)
+        shipment_create(store, session_for(who, t), t, who, env("old-cr"), "ship-old", "ord-old", "SKU-1", 2)
+        expect(dispatch(store, t, "di-old", "ship-old")).to_equal("accepted")
+        expect(stock_on_hand(store, "tenant-a", "SKU-1", "wh-1")).to_equal(6)  # oracle: unlinked shipment, no movement
+        expect(ful_shipment_location(store, "tenant-a", "ship-old")).to_equal("")
+        store_close(store)
