@@ -354,6 +354,15 @@ the live session against the issuer's store. The access payload and signed
 wire token are checked before credentials are consumed or rotated.
 
 This source integrates the EdDSA owner merged at
-`102f941c3309977fb9c8b30211c729f68b56320f`. The four earlier SSOD attempts
-remain recorded above. Execution of this SSOD fixture on the integrated
-source is pending.
+`102f941c3309977fb9c8b30211c729f68b56320f`. The five earlier SSOD attempts
+remain recorded above (including Cycle 5's `Result` tuple MIR lowering failure,
+resolved in tested source `b1ce7e6ad1d88344957549bf4d9551d638a1419c` via concrete
+`IssuerSessionTokensV1` / `IssuerSessionPublishedV1` structs).
+
+#### Native SSOD access-session EdDSA evidence
+
+- **Tested source:** `b1ce7e6ad1d88344957549bf4d9551d638a1419c`.
+- **Admitted Stage 2 producer:** `/home/yoon/dev/simple-completion-m0-build-attempt6/stage3/x86_64-unknown-linux-gnu/stage2-admitted/simple` (SHA-256 `11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`), 2 workers, `--entry-closure --runtime-bundle core-c-bootstrap --strip`.
+- **Cycle 6:** build exited `0` (313s, `build.log` SHA-256 `a45c363bc1fe01a992a9cbfa8da71c9693630c01bb9518306a7557de7d5ae979`), probe SHA-256 `e5de46bb258c15bc698d1693cb61d76a53fe1cb79c6a2241d1380292eec0cbb8`, fixture exited `0` (`run.log` SHA-256 `72af1f32af6e02b7c067c0c470461ea4be8ea601f0461dc866a8caab77c8ba63`, peak RSS `392,760` KiB). Output confirmed `PASS SSOD issuer-owned access token and live session binding`.
+- **Logs:** `/home/yoon/dev/simple-completion-a3-ssod-native-20261209/cycle6`.
+- **Scope:** qualifies the local EdDSA issuer-owned access token and live-session binding over the dedicated `ssod` verifier in single-writer synchronous turns; outward mutable-session snapshot isolation stays open with the `authority_outward_snapshot_v1` lane, and hosted HTTP/RPC transport ingress remains open.
