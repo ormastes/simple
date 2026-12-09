@@ -620,6 +620,47 @@ fn an_unannotated_function_argument_is_judged_by_its_inferred_result() {
     check_both(&borrowed);
 }
 
+/// Fable round-3 review of todo 1123: a method of the same name never stands
+/// in for a free function's inferred result (it overwrote it under the bare
+/// name), in either order of declaration.
+#[test]
+fn a_same_named_method_does_not_replace_a_free_functions_inferred_result() {
+    let apply = "fn apply(g: fn(i64) -> i64, v: i64) -> i64:\n    g(v) + 1\n";
+    let main = "fn main() -> i64:\n    apply(h, 7)\n";
+    let free_int = "fn h(x: i64):\n    x + 1\n";
+    let free_text = "fn h(x: i64):\n    \"n{x}\"\n";
+    let class_int = "class K:\n    v: i64\n    fn h(x: i64):\n        x + 1\n";
+    let class_text = "class K:\n    v: i64\n    fn h(x: i64):\n        \"n{x}\"\n";
+    check_both(&[(format!("{free_int}\n{class_text}\n{apply}\n{main}").as_str(), 9)]);
+    assert_type_mismatch(&format!("{free_text}\n{class_int}\n{apply}\n{main}"));
+    assert_type_mismatch(&format!("{apply}\n{main}\n{free_text}\n{class_int}"));
+}
+
+/// Fable round-3 review of todo 1123: an inferred integer result fits a
+/// fn-typed slot's integer result only when it cannot be narrowed: a
+/// narrower or equal width of the same signedness, or an unsigned one
+/// strictly narrower than a signed slot. Base: `x + 5000000000` read through
+/// `fn(i64) -> i32` gave 5000000008 (interpreter) and 705032712 (JIT).
+/// (Negative results are compared inside `main`: the JIT harness reads
+/// `main`'s i64 result zero-extended from 32 bits.)
+#[test]
+fn an_inferred_integer_result_fits_only_a_slot_that_holds_it() {
+    let into_i32 = "fn apply(g: fn(i64) -> i32, v: i64) -> i64:\n    val t = g(v)\n    t + 1\n";
+    let into_i64 = "fn apply(g: fn(i64) -> i64, v: i64) -> i64:\n    g(v) + 1\n";
+    let main = "fn main() -> i64:\n    apply(h, 7)\n";
+    assert_type_mismatch(&format!("fn h(x: i64):\n    x + 5000000000\n\n{into_i32}\n{main}"));
+    assert_type_mismatch(&format!("{into_i32}\n{main}\nfn h(x: i64):\n    x + 5000000000\n"));
+    // u64 into a signed slot of the same width
+    assert_type_mismatch(&format!("fn h(x: i64):\n    val y: u64 = 5\n    y\n\n{into_i64}\n{main}"));
+    let is_neg4 = "fn main() -> i64:\n    if apply(h, 7) == -4:\n        1\n    else:\n        0\n";
+    check_both(&[
+        (format!("fn h(x: i64):\n    val y: i32 = -5\n    y\n\n{into_i64}\n{is_neg4}").as_str(), 1),
+        (format!("{into_i64}\n{is_neg4}\nfn h(x: i64):\n    val y: i32 = -5\n    y\n").as_str(), 1),
+        (format!("fn h(x: i64):\n    val y: u8 = 200\n    y\n\n{into_i64}\n{main}").as_str(), 201),
+        (format!("{into_i64}\n{main}\nfn h(x: i64):\n    val y: u32 = 7\n    y\n").as_str(), 8),
+    ]);
+}
+
 /// Fable review of todo 1123 (fix 3): a local bound to a function declared
 /// after it (`val f = later_fn`) holds that function, not its result.
 #[test]
@@ -660,3 +701,4 @@ fn a_labeled_tuple_field_call_keeps_the_call_checks() {
     assert!(err.contains("not callable") || err.contains("E1003"), "unexpected error: {err}");
     assert_type_mismatch(&with_apply("    val t = (f: half, n: 1)\n    apply(t.f, 7)\n"));
 }
+

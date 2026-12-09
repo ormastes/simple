@@ -225,17 +225,40 @@ impl Lowerer {
     /// Whether a function result `value` may stand where a fn-typed slot's
     /// result `slot` is read. Open (ANY, suffix-guessed) or VOID on either
     /// side is not judged: a VOID result is not evidence the function
-    /// returns nothing. Integers of any width share a raw slot; every other
-    /// pair must be the same type (no int -> f64 inside a function type).
+    /// returns nothing. An integer fits an integer slot it cannot overflow
+    /// (`int_result_widens`); every other pair must be the same type (no
+    /// int -> f64 inside a function type).
     fn fn_result_fits(&self, slot: TypeId, value: TypeId) -> bool {
         let open = |t: TypeId| {
             t == TypeId::ANY || t == TypeId::VOID || t == TypeId::NIL || self.suffix_guessed_return_types.contains(&t)
         };
-        if slot == value || open(slot) || open(value) || (Self::is_int_type(slot) && Self::is_int_type(value)) {
+        if slot == value || open(slot) || open(value) {
             return true;
+        }
+        if Self::is_int_type(slot) && Self::is_int_type(value) {
+            return Self::int_result_widens(value, slot);
         }
         let mut visited = std::collections::HashSet::new();
         self.hir_types_structurally_equal(slot, value, &mut visited, 0)
+    }
+
+    /// Every value of integer type `value` is a value of `slot`: the same
+    /// signedness and no wider, or unsigned and strictly narrower than a
+    /// signed slot (`u8` into `i64`). `x + 5000000000` read through an `i32`
+    /// result is not (the JIT truncated it, the interpreter did not).
+    fn int_result_widens(value: TypeId, slot: TypeId) -> bool {
+        let shape = |t: TypeId| match t {
+            TypeId::I8 => (8, true),
+            TypeId::I16 => (16, true),
+            TypeId::I32 => (32, true),
+            TypeId::I64 => (64, true),
+            TypeId::U8 => (8, false),
+            TypeId::U16 => (16, false),
+            TypeId::U32 => (32, false),
+            _ => (64, false),
+        };
+        let ((vb, vs), (sb, ss)) = (shape(value), shape(slot));
+        (vs == ss && vb <= sb) || (!vs && ss && vb < sb)
     }
 
     /// Once every body is lowered: the fn-value argument result checks that
