@@ -8,6 +8,7 @@
 #   - Atomic refresh-token families with replay detection (replay revokes whole family)
 #   - Monotonic serials, policy revisions, revocation epochs, and idempotent operation ledger
 
+use std.nogc_sync_mut.io.crypto_sffi.random_hex
 use std.common.contracts.security.authority_v1.{
     AuthenticatedSessionV1,
     DeviceId,
@@ -82,10 +83,13 @@ pub class AuthorityStoreV1:
         self.next_serial = self.next_serial + 1
         s
 
+    fn _next_id_value(prefix: text) -> text:
+        "{prefix}-{self.next_seq}"
+
     pub me next_id(prefix: text) -> text:
-        val s = self.next_seq
+        val next = self._next_id_value(prefix)
         self.next_seq = self.next_seq + 1
-        "{prefix}-{s}"
+        next
 
     pub me register_principal(principal_id: text):
         self.principals[principal_id] = PrincipalId(value: principal_id)
@@ -122,7 +126,10 @@ pub class AuthorityStoreV1:
             return Some(self.external_links[key].principal_id)
         None
 
-    pub me create_session(
+    # Proposal for the current synchronous owner turn. No session or ID is
+    # reserved until create_session publishes it.
+    @allow(primitive_api)  # Mirrors create_session's existing millisecond clock and TTL.
+    pub fn preview_session(
         principal_id: text,
         device_id: text,
         assurance: text,
@@ -133,7 +140,7 @@ pub class AuthorityStoreV1:
             return Err("unknown principal '{principal_id}'")
         if ttl_ms <= 0:
             return Err("session ttl_ms must be positive")
-        val sid = self.next_id("sess")
+        val sid = self._next_id_value("sess")
         val sess = AuthenticatedSessionV1(
             session_id: SessionId(value: sid),
             realm: RealmId(value: self.realm),
@@ -145,8 +152,40 @@ pub class AuthorityStoreV1:
             revoked: false,
             assurance: assurance
         )
+        Ok(sess)
+
+    pub me create_session(
+        principal_id: text,
+        device_id: text,
+        assurance: text,
+        now_ms: i64,
+        ttl_ms: i64
+    ) -> Result<AuthenticatedSessionV1, text>:
+        val sess = self.preview_session(principal_id, device_id, assurance, now_ms, ttl_ms)?
+        val sid = self.next_id("sess")
         self.sessions[sid] = sess
         Ok(sess)
+
+    # SSOD sessions use a fresh 128-bit opaque suffix. The caller receives
+    # the proposed row for signing; only this owner can publish it, after the
+    # synchronous preflight succeeds. Ordinary create_session keeps its ABI.
+    @allow(primitive_api)  # Session creation follows the existing millisecond clock and TTL.
+    pub me create_issuer_session_v1<T>(principal_id: text, device_id: text,
+            assurance: text, now_ms: i64, ttl_ms: i64,
+            preflight: fn(AuthenticatedSessionV1) -> Result<T, text>) -> Result<(AuthenticatedSessionV1, T), text>:
+        var session = self.preview_session(principal_id, device_id, assurance, now_ms, ttl_ms)?
+        val suffix = match random_hex(16):
+            case Some(value): value
+            case None: return Err("SSOD_ACCESS_ENTROPY")
+        val slot = session.session_id.value
+        session.session_id = SessionId(value: "{slot}-{suffix}")
+        if self.sessions.contains_key(session.session_id.value): return Err("SSOD_ACCESS_SESSION_COLLISION")
+        val accepted = preflight(session)?
+        if self._next_id_value("sess") != slot or self.sessions.contains_key(session.session_id.value):
+            return Err("SSOD_ACCESS_SESSION_CHANGED")
+        self.next_id("sess")
+        self.sessions[session.session_id.value] = session
+        Ok((session, accepted))
 
     pub me revoke_session(session_id: text) -> bool:
         if not self.sessions.contains_key(session_id):
