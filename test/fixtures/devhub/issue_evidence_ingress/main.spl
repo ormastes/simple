@@ -1,0 +1,289 @@
+use app.devhub.project_authority_v1.*
+use app.devhub.project_binding_registry_v1.*
+use app.devhub.project_permit_issuer_v1.*
+use app.devhub.issue_snapshot_read_v1.*
+use app.devhub.wiki_document_read_v1.*
+use app.devhub.issue_evidence_read_v1.*
+use app.devhub.issue_evidence_ingress_v1.*
+use app.spipe.knowledge_scope_resolver_v1.*
+use std.common.contracts.security.authority_v1.{PrincipalId, RealmId}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.IssuerSessionTokensV1
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodServerV1, SsodClientRegistrationV1}
+use std.common.jwt.eddsa.jwt_sign_eddsa_v1
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_read_regular_no_follow_bounded}
+use app.io.mod.dir_remove_all
+use std.io_runtime.cwd
+use std.common.base_encoding.utilities.text_to_bytes_linear
+use std.scv.db_patch.*
+use std.scv.db_reducer.*
+use std.scv.db_snapshot.*
+use std.scv.db_identity_snapshot.*
+use std.scv.distributed_identity.*
+use std.scv.distributed_identity_map.*
+use std.common.crypto.sha256.sha256_text
+use app.editor.trace_view_host.TraceEvidenceBundleV2
+use app.traceability.query_scenario_matrix_v1.*
+use std.common.traceability.model.*
+use std.common.traceability.schema.trace_edge_id
+use std.common.traceability.envelope_types_v1.TraceCompletenessV1
+use std.common.traceability.trace_ids_v1.TracePageCompletenessV1
+use std.common.traceability.selection_v1.{TraceRevisionPinModeV1, trace_selection_new_v1}
+use std.common.traceability.case_events.TraceCaptureCompletenessV1
+
+var left_root: text = ""
+var right_root: text = ""
+var issue_calls: i64 = 0
+var wiki_calls: i64 = 0
+var pin_calls: i64 = 0
+var trace_calls: i64 = 0
+var issuer_lookup_calls: i64 = 0
+var rogue_wiki_owner: bool = false
+var rogue_pin_repo: bool = false
+var saved_left_issuer: DevHubProjectPermitIssuerV1? = None
+var saved_right_issuer: DevHubProjectPermitIssuerV1? = None
+
+val NS = "00112233445566778899aabbccddeeff"
+val SPEC_LEFT = "SSPEC-DEVHUB-INGRESS-LEFT"
+val SPEC_RIGHT = "SSPEC-DEVHUB-INGRESS-RIGHT"
+
+fn uid(kind: text, counter: u64) -> EntityUid:
+    EntityUid(database_namespace: NS, entity_kind: kind, actor: ActorIncarnation(hex: "ffeeddccbbaa99887766554433221100"), counter: counter)
+
+fn pair_revision(rows: text, aliases: text) -> text:
+    sha256_text("{rows.byte_len()}:{rows}{aliases.byte_len()}:{aliases}")
+
+fn prepare_project_data(dir: text, spec_id: text, md: text, bug_seq: u64, feat_seq: u64) -> Result<text, text>:
+    val bug = entity_ref_provisional(uid("bug", bug_seq))
+    val feature = entity_ref_provisional(uid("feature", feat_seq))
+    val fields = [DbField(name: "title", value: DbValue.Text("Ingress bug")), DbField(name: "feature", value: DbValue.Reference(feature)), DbField(name: "sspec", value: DbValue.Text(spec_id))]
+    val policy = MergePolicy(repository: "repo", namespace: NS, epoch: 1, schema_revision: "s1", reducer_revision: "r1", fields: [DbFieldSchema(kind: "bug", field: "title", rule: FieldMergeRule.ScalarConflict), DbFieldSchema(kind: "bug", field: "feature", rule: FieldMergeRule.ScalarConflict), DbFieldSchema(kind: "bug", field: "sspec", rule: FieldMergeRule.ScalarConflict), DbFieldSchema(kind: "feature", field: "title", rule: FieldMergeRule.ScalarConflict)], constraints: [])
+    val raw = DbPatch(batch_id: "", repository: "repo", namespace: NS, epoch: 1, actor: "ffeeddccbbaa99887766554433221100", actor_counter: 1, base_revision: "", causal_dependencies: [], schema_revision: "s1", reducer_revision: "r1", operations: [DbOperation.Create(feature, "feature", [DbField(name: "title", value: DbValue.Text("Ingress feature"))]), DbOperation.Create(bug, "bug", fields)], payload_digest: "", digest_algorithm: "sha256", digest_version: 1, signer: "fixture", signature_algorithm: "ed25519", signature_version: 1, signature: [], provenance: "fixture")
+    val planned = db_plan_patch(db_empty_state(), db_patch_seal(raw)?, policy)?
+    val allocated = identity_map_allocate(identity_map_empty(NS, 1), uid("bug", bug_seq))
+    val feature_map = identity_map_allocate(allocated.state, uid("feature", feat_seq))
+    val rows = db_snapshot_encode(planned.proposed)?
+    val aliases = db_identity_snapshot_encode(feature_map.state)?
+    if not file_create_exclusive(dir + "/rows", rows) or not file_create_exclusive(dir + "/aliases", aliases) or not file_create_exclusive(dir + "/review.md", md): return Err("fixture_files")
+    Ok(pair_revision(rows, aliases))
+
+fn issuer_lookup(scope: DevHubProjectScopeV1) -> Result<DevHubProjectPermitIssuerV1, text>:
+    issuer_lookup_calls = issuer_lookup_calls + 1
+    if scope.realm.value == "team" and scope.project_id == "left":
+        if val issuer = saved_left_issuer: return Ok(issuer)
+    if scope.realm.value == "team" and scope.project_id == "right":
+        if val issuer = saved_right_issuer: return Ok(issuer)
+    Err("unknown_project_issuer")
+
+fn issue_lookup(scope: DevHubProjectScopeV1) -> Result<DevHubIssueSnapshotV1, text>:
+    issue_calls = issue_calls + 1
+    val dir = if scope.project_id == "left": left_root else: if scope.project_id == "right": right_root else: ""
+    if scope.realm.value != "team" or dir == "": return Err("issue_scope")
+    val rows = file_read_regular_no_follow_bounded(dir + "/rows", 1048576)?
+    val aliases = file_read_regular_no_follow_bounded(dir + "/aliases", 1048576)?
+    Ok(DevHubIssueSnapshotV1(scope: scope, snapshot_revision: pair_revision(rows, aliases), state: db_snapshot_decode(rows)?, identities: db_identity_snapshot_decode(aliases)?))
+
+fn wiki_lookup(scope: DevHubProjectScopeV1, key: KnowledgeScopeKeyV1) -> Result<KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1>:
+    wiki_calls = wiki_calls + 1
+    val owner = if rogue_wiki_owner: "wiki-rogue" else: if scope.project_id == "left": "wiki-left" else: "wiki-right"
+    val dir = if scope.project_id == "left": left_root else: if scope.project_id == "right": right_root else: ""
+    val rev = if scope.project_id == "left": "wiki-left-r1" else: "wiki-right-r1"
+    if scope.realm.value != "team" or dir == "" or key.id != scope.project_id: return Err(KnowledgeScopeMountErrorV1.Unavailable)
+    Ok(KnowledgeScopeMountV1(key: key, owner_id: owner, revision: rev, wiki_root: dir))
+
+fn pin_lookup(scope: DevHubProjectScopeV1) -> Result<DevHubProjectTracePinV1, text>:
+    pin_calls = pin_calls + 1
+    val repo = if rogue_pin_repo: "repo-rogue" else: if scope.project_id == "left": "repo-left" else: "repo-right"
+    Ok(DevHubProjectTracePinV1(scope: scope, repository_id: repo, snapshot_id: "snap-" + scope.project_id, generation_id: "gen-" + scope.project_id, revision_id: "rev-" + scope.project_id))
+
+fn trace_lookup(scope: DevHubProjectScopeV1, issue: DevHubIssueReadV1, wiki: DevHubWikiDocumentV1, sspec: text, pin: DevHubProjectTracePinV1) -> Result<DevHubIssueTraceBindingV1, text>:
+    trace_calls = trace_calls + 1
+    val repo = if scope.project_id == "left": "repo-left" else: "repo-right"
+    val snap = "snap-" + scope.project_id
+    val gen = "gen-" + scope.project_id
+    val rev = "rev-" + scope.project_id
+    val feat_seq: u64 = if scope.project_id == "left": 2 else: 4
+    var selection = trace_selection_new_v1(repo, snap, gen, sspec, TraceNodeKind.TestCase, "")
+    selection.pin_mode = TraceRevisionPinModeV1.PinnedSnapshot
+    selection.attempt_id = Some("planned-" + scope.project_id)
+    selection.target_profile = "linux"
+    val feat_id = "FEATURE-" + scope.project_id
+    val bug_id = "BUG-" + scope.project_id
+    val wiki_id = "WIKI-" + scope.project_id
+    val edges = [
+        TraceEdge(id: trace_edge_id(feat_id, TraceRelation.Contains, bug_id), from_id: feat_id, relation: TraceRelation.Contains, to_id: bug_id),
+        TraceEdge(id: trace_edge_id(feat_id, TraceRelation.DescribedBy, wiki_id), from_id: feat_id, relation: TraceRelation.DescribedBy, to_id: wiki_id),
+        TraceEdge(id: trace_edge_id(wiki_id, TraceRelation.GeneratedFrom, sspec), from_id: wiki_id, relation: TraceRelation.GeneratedFrom, to_id: sspec)
+    ]
+    val nodes = [TraceNode(id: bug_id, kind: TraceNodeKind.Bug, title: "Bug"), TraceNode(id: wiki_id, kind: TraceNodeKind.Document, title: "Wiki"), TraceNode(id: sspec, kind: TraceNodeKind.TestCase, title: "Linked"), TraceNode(id: feat_id, kind: TraceNodeKind.Feature, title: "Feature")]
+    val graph = TraceGraph(subject: SnapshotSubject(repository_id: repo, snapshot_id: snap, kind: "worktree", revision_id: rev, tree_id: "tree", object_format: "sha256"), input_manifest_id: "manifest", nodes: nodes, test_definitions: [], claims: [], edges: edges, edge_origins: [], origins: [], locators: [], diagnostics: [], generation_id: gen, complete: TraceCompletenessV1.Complete)
+    val matrix = ScenarioMatrixProjectionV1(scenario_id: sspec, attempt_id: "planned-" + scope.project_id, revision_id: rev, backend: "aot", target: "linux", capture_completeness: TraceCaptureCompletenessV1.NotCollected, test_outcome: "not_run", formal_status: "not_run", features: [feat_id], layers: [], cells: [], unique_executed_ids: [], transitions: [], page_complete: true, diagnostics: [])
+    val bundle = TraceEvidenceBundleV2(selection: selection, graph: graph, quals: [], coverage: [], matrices: [matrix], defects: [], diagnostics: [], stale_banner: "", page_complete: TracePageCompletenessV1.Complete, next_cursor: "", source_present: true)
+    Ok(DevHubIssueTraceBindingV1(scope: scope, issue_identity: issue.row.entity, issue_snapshot_revision: issue.snapshot_revision, issue_graph_id: bug_id, feature_ref: entity_ref_provisional(uid("feature", feat_seq)), feature_graph_id: feat_id, wiki_owner_id: wiki.owner_id, wiki_revision: wiki.mount_revision, wiki_path: wiki.relative_path, wiki_digest: wiki.content_sha256, wiki_graph_id: wiki_id, sspec_id: sspec, bundle: bundle))
+
+fn seed32(v: u8) -> [u8]:
+    var s: [u8] = []
+    for _ in 0..32: s.push(v)
+    s
+
+fn main() -> i64:
+    val base = secure_temp_dir(cwd(), "devhub-ingress-")
+    if base.is_err(): return 10
+    val base_dir = base.unwrap()
+    val left_dir = secure_temp_dir(base_dir, "left-")
+    val right_dir = secure_temp_dir(base_dir, "right-")
+    if left_dir.is_err() or right_dir.is_err():
+        dir_remove_all(base_dir)
+        return 11
+    left_root = left_dir.unwrap()
+    right_root = right_dir.unwrap()
+
+    val rev_left = prepare_project_data(left_root, SPEC_LEFT, "# Left wiki\n", 1, 2)
+    val rev_right = prepare_project_data(right_root, SPEC_RIGHT, "# Right wiki\n", 3, 4)
+    if rev_left.is_err() or rev_right.is_err():
+        dir_remove_all(base_dir)
+        return 12
+
+    val sdn = "schema: \"devhub-project-bindings/1\"\nbindings: [\n  {realm: \"team\", selector: \"sel-left\", projectId: \"left\", repositoryId: \"repo-left\", wikiOwnerId: \"wiki-left\", roomWorkspaceId: \"room-left\"},\n  {realm: \"team\", selector: \"sel-right\", projectId: \"right\", repositoryId: \"repo-right\", wikiOwnerId: \"wiki-right\", roomWorkspaceId: \"room-right\"}\n]\n"
+    val resolver = devhub_project_binding_resolver_v1(text_to_bytes_linear(sdn))
+    if resolver.is_err():
+        dir_remove_all(base_dir)
+        return 13
+    val bindings = resolver.unwrap()
+
+    val server_res = SsodServerV1.new("team", "https://sso.team.local", seed32(11u8), seed32(22u8), seed32(33u8), seed32(44u8), "sso.team.local", ["https://sso.team.local"])
+    if server_res.is_err():
+        dir_remove_all(base_dir)
+        return 14
+    var ssod = server_res.unwrap()
+    ssod.store.register_principal("alice")
+    ssod.store.register_principal("bob")
+    ssod.register_client(SsodClientRegistrationV1(client_id: "devhub-web", redirect_uri: "http://127.0.0.1:8080/cb", allowed_scopes: ["openid"], is_public_client: true))
+    ssod.register_client(SsodClientRegistrationV1(client_id: "other-svc", redirect_uri: "http://127.0.0.1:8081/cb", allowed_scopes: ["openid"], is_public_client: true))
+
+    val t0: i64 = 1700000000
+    val da = ssod.device_flow.begin_device_authorization("devhub-web", "openid", ssod.issuer_url, t0, 600).unwrap()
+    if ssod.device_flow.approve_user_code(da.user_code, "alice", t0 + 1).is_err(): return 15
+    val ta = ssod.exchange_device_code("devhub-web", da.device_code, t0 + 2).unwrap()
+
+    val db = ssod.device_flow.begin_device_authorization("devhub-web", "openid", ssod.issuer_url, t0 + 10, 600).unwrap()
+    if ssod.device_flow.approve_user_code(db.user_code, "bob", t0 + 11).is_err(): return 16
+    val tb = ssod.exchange_device_code("devhub-web", db.device_code, t0 + 12).unwrap()
+
+    # Sub-second lifetime session (500ms at t0 * 1000 -> expires within the same Unix second t0)
+    val oidc_seed = ssod.oidc_key.seed_32
+    val oidc_kid = ssod.oidc_key.key_id
+    val iss_url = ssod.issuer_url
+    val ms_pub = ssod.store.create_issuer_session_v1("alice", "cli-ms", "ms-check", t0 * 1000, 500,
+        \sess:
+            val payload = "{\"iss\":\"" + iss_url + "\",\"sub\":\"alice\",\"aud\":\"devhub-web\",\"scope\":\"openid\",\"sid\":\"" + sess.session_id.value + "\",\"realm\":\"team\",\"session_generation\":1,\"policy_revision\":1,\"token_use\":\"access\",\"iat\":" + "{t0}" + ",\"exp\":" + "{t0 + 900}" + "}"
+            val tok = jwt_sign_eddsa_v1(payload, oidc_seed, oidc_kid)?
+            Ok(IssuerSessionTokensV1(access_token: tok, id_token: "")))
+    if ms_pub.is_err(): return 18
+    val ms_tok = ms_pub.unwrap().tokens.access_token
+
+    val pol_rev = ssod.store.policy_revision
+    val scope_left = DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: "left", policy_revision: pol_rev)
+    val scope_right = DevHubProjectScopeV1(realm: RealmId(value: "team"), project_id: "right", policy_revision: pol_rev)
+    val reader_roles = [DevHubProjectRoleV1(name: "reader", operations: [DevHubProjectOperationV1.Read])]
+    val left_issuer = devhub_project_permit_issuer_v1(ssod.store, scope_left, reader_roles, [DevHubProjectRoleMemberV1(principal: PrincipalId(value: "alice"), role: "reader")])
+    val right_issuer = devhub_project_permit_issuer_v1(ssod.store, scope_right, reader_roles, [DevHubProjectRoleMemberV1(principal: PrincipalId(value: "bob"), role: "reader")])
+    if left_issuer.is_err() or right_issuer.is_err(): return 17
+    saved_left_issuer = Some(left_issuer.unwrap())
+    saved_right_issuer = Some(right_issuer.unwrap())
+
+    val now_ms = (t0 + 20) * 1000
+    val left_ref = entity_ref_settled(SettledAlias(database_namespace: NS, authority_epoch: 1, entity_kind: "bug", sequence: 1))
+    val right_ref = entity_ref_settled(SettledAlias(database_namespace: NS, authority_epoch: 1, entity_kind: "bug", sequence: 1))
+
+    # 1. Valid authenticated reads for alice (left) and bob (right)
+    val ok_left = devhub_issue_evidence_ingress_read_v1(ssod, bindings, issuer_lookup, "devhub-web", now_ms,
+        DevHubIssueEvidenceIngressRequestV1(access_token: ta.access_token, selector: "sel-left", issue_revision: rev_left.unwrap(), issue_ref: left_ref, wiki_revision: "wiki-left-r1", wiki_path: "review.md"),
+        issue_lookup, wiki_lookup, pin_lookup, trace_lookup)
+    if ok_left.is_err(): return 20
+    val gl = ok_left.unwrap()
+    if gl.principal.value != "alice" or gl.scope.project_id != "left" or gl.repository_id != "repo-left" or gl.wiki_owner_id != "wiki-left" or gl.evidence.sspec_id != SPEC_LEFT or not gl.evidence.trace_html.contains("not_run"): return 21
+
+    val ok_right = devhub_issue_evidence_ingress_read_v1(ssod, bindings, issuer_lookup, "devhub-web", now_ms,
+        DevHubIssueEvidenceIngressRequestV1(access_token: tb.access_token, selector: "sel-right", issue_revision: rev_right.unwrap(), issue_ref: right_ref, wiki_revision: "wiki-right-r1", wiki_path: "review.md"),
+        issue_lookup, wiki_lookup, pin_lookup, trace_lookup)
+    if ok_right.is_err(): return 22
+    if ok_right.unwrap().principal.value != "bob" or ok_right.unwrap().scope.project_id != "right" or ok_right.unwrap().evidence.sspec_id != SPEC_RIGHT: return 23
+    print "PASS authenticated multi-project issue-evidence ingress serves scoped reads"
+
+    # 2. Zero data/issuer invocations on auth, sub-second expiry, audience, tampered token, unbound selector, and non-disclosing RBAC
+    val snap_il = issuer_lookup_calls
+    val snap_i = issue_calls
+    val snap_w = wiki_calls
+    val snap_p = pin_calls
+    val snap_t = trace_calls
+
+    val wrong_aud = devhub_issue_evidence_ingress_read_v1(ssod, bindings, issuer_lookup, "other-svc", now_ms,
+        DevHubIssueEvidenceIngressRequestV1(access_token: ta.access_token, selector: "sel-left", issue_revision: rev_left.unwrap(), issue_ref: left_ref, wiki_revision: "wiki-left-r1", wiki_path: "review.md"),
+        issue_lookup, wiki_lookup, pin_lookup, trace_lookup)
+    if wrong_aud.is_ok() or wrong_aud.unwrap_err() != "issue_ingress_unauthenticated": return 30
+
+    val bad_tok = devhub_issue_evidence_ingress_read_v1(ssod, bindings, issuer_lookup, "devhub-web", now_ms,
+        DevHubIssueEvidenceIngressRequestV1(access_token: ta.access_token + "x", selector: "sel-left", issue_revision: rev_left.unwrap(), issue_ref: left_ref, wiki_revision: "wiki-left-r1", wiki_path: "review.md"),
+        issue_lookup, wiki_lookup, pin_lookup, trace_lookup)
+    if bad_tok.is_ok() or bad_tok.unwrap_err() != "issue_ingress_unauthenticated": return 31
+
+    # Sub-second millisecond expiry check: now_ms / 1000 == t0 (valid seconds), but t0*1000 + 600 >= t0*1000 + 500!
+    val subsec_exp = devhub_issue_evidence_ingress_read_v1(ssod, bindings, issuer_lookup, "devhub-web", t0 * 1000 + 600,
+        DevHubIssueEvidenceIngressRequestV1(access_token: ms_tok, selector: "sel-left", issue_revision: rev_left.unwrap(), issue_ref: left_ref, wiki_revision: "wiki-left-r1", wiki_path: "review.md"),
+        issue_lookup, wiki_lookup, pin_lookup, trace_lookup)
+    if subsec_exp.is_ok() or subsec_exp.unwrap_err() != "issue_ingress_unauthenticated": return 36
+
+    val bad_sel = devhub_issue_evidence_ingress_read_v1(ssod, bindings, issuer_lookup, "devhub-web", now_ms,
+        DevHubIssueEvidenceIngressRequestV1(access_token: ta.access_token, selector: "missing-sel", issue_revision: rev_left.unwrap(), issue_ref: left_ref, wiki_revision: "wiki-left-r1", wiki_path: "review.md"),
+        issue_lookup, wiki_lookup, pin_lookup, trace_lookup)
+    if bad_sel.is_ok() or bad_sel.unwrap_err() != "issue_ingress_unavailable": return 32
+
+    if issuer_lookup_calls != snap_il or issue_calls != snap_i or wiki_calls != snap_w or pin_calls != snap_p or trace_calls != snap_t: return 33
+
+    # bob (only right role) tries sel-left -> non-disclosing issue_ingress_unavailable with zero data callbacks
+    val denied_bob = devhub_issue_evidence_ingress_read_v1(ssod, bindings, issuer_lookup, "devhub-web", now_ms,
+        DevHubIssueEvidenceIngressRequestV1(access_token: tb.access_token, selector: "sel-left", issue_revision: rev_left.unwrap(), issue_ref: left_ref, wiki_revision: "wiki-left-r1", wiki_path: "review.md"),
+        issue_lookup, wiki_lookup, pin_lookup, trace_lookup)
+    if denied_bob.is_ok() or denied_bob.unwrap_err() != "issue_ingress_unavailable": return 34
+    if issue_calls != snap_i or wiki_calls != snap_w or pin_calls != snap_p or trace_calls != snap_t: return 35
+    print "PASS fail-closed auth, ms-expiry, audience, selector and non-disclosing RBAC trigger zero data callbacks"
+
+    # 3. Cross-owner wiki/pin mismatch & stale issue revision
+    rogue_wiki_owner = true
+    val bad_wiki_owner = devhub_issue_evidence_ingress_read_v1(ssod, bindings, issuer_lookup, "devhub-web", now_ms,
+        DevHubIssueEvidenceIngressRequestV1(access_token: ta.access_token, selector: "sel-left", issue_revision: rev_left.unwrap(), issue_ref: left_ref, wiki_revision: "wiki-left-r1", wiki_path: "review.md"),
+        issue_lookup, wiki_lookup, pin_lookup, trace_lookup)
+    rogue_wiki_owner = false
+    if bad_wiki_owner.is_ok() or bad_wiki_owner.unwrap_err() != "wiki_document_unavailable" or pin_calls != snap_p or trace_calls != snap_t: return 40
+
+    rogue_pin_repo = true
+    val bad_pin_repo = devhub_issue_evidence_ingress_read_v1(ssod, bindings, issuer_lookup, "devhub-web", now_ms,
+        DevHubIssueEvidenceIngressRequestV1(access_token: ta.access_token, selector: "sel-left", issue_revision: rev_left.unwrap(), issue_ref: left_ref, wiki_revision: "wiki-left-r1", wiki_path: "review.md"),
+        issue_lookup, wiki_lookup, pin_lookup, trace_lookup)
+    rogue_pin_repo = false
+    if bad_pin_repo.is_ok() or bad_pin_repo.unwrap_err() != "issue_evidence_unavailable" or trace_calls != snap_t: return 41
+
+    val p_before = pin_calls
+    val t_before = trace_calls
+    val stale_issue = devhub_issue_evidence_ingress_read_v1(ssod, bindings, issuer_lookup, "devhub-web", now_ms,
+        DevHubIssueEvidenceIngressRequestV1(access_token: ta.access_token, selector: "sel-left", issue_revision: "stale-rev", issue_ref: left_ref, wiki_revision: "wiki-left-r1", wiki_path: "review.md"),
+        issue_lookup, wiki_lookup, pin_lookup, trace_lookup)
+    if stale_issue.is_ok() or stale_issue.unwrap_err() != "issue_revision_conflict" or pin_calls != p_before or trace_calls != t_before: return 42
+
+    # 4. Revocation and policy revision bump invalidate bearer access immediately with zero data calls
+    val i_before = issue_calls
+    if not ssod.store.revoke_session(gl.session_id.value): return 43
+    val revoked_res = devhub_issue_evidence_ingress_read_v1(ssod, bindings, issuer_lookup, "devhub-web", now_ms,
+        DevHubIssueEvidenceIngressRequestV1(access_token: ta.access_token, selector: "sel-left", issue_revision: rev_left.unwrap(), issue_ref: left_ref, wiki_revision: "wiki-left-r1", wiki_path: "review.md"),
+        issue_lookup, wiki_lookup, pin_lookup, trace_lookup)
+    if revoked_res.is_ok() or revoked_res.unwrap_err() != "issue_ingress_unauthenticated": return 44
+
+    ssod.store.policy_revision = ssod.store.policy_revision + 1
+    val stale_pol = devhub_issue_evidence_ingress_read_v1(ssod, bindings, issuer_lookup, "devhub-web", now_ms,
+        DevHubIssueEvidenceIngressRequestV1(access_token: tb.access_token, selector: "sel-right", issue_revision: rev_right.unwrap(), issue_ref: right_ref, wiki_revision: "wiki-right-r1", wiki_path: "review.md"),
+        issue_lookup, wiki_lookup, pin_lookup, trace_lookup)
+    if stale_pol.is_ok() or stale_pol.unwrap_err() != "issue_ingress_unauthenticated": return 45
+    if issue_calls != i_before or pin_calls != p_before or trace_calls != t_before: return 46
+    dir_remove_all(base_dir)
+    print "PASS cross-owner mismatch, stale revision, revocation and policy-bump denials enforced"
+    0
