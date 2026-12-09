@@ -22,7 +22,7 @@ use std.spec.{describe, it, expect}
 use std.common.engine.math3d.{Vec3}
 use std.nogc_async_mut.engine.component.mesh.{Vertex3D, MeshData, create_cube, create_plane, create_sphere}
 use std.nogc_async_mut.engine.mesh_authoring.mesh_obj.{ObjDocument, obj_parse, obj_format, obj_error_text, obj_document_to_mesh, mesh_to_obj, mesh_from_obj, mesh_save_obj, obj_number_text}
-use std.nogc_async_mut.engine.mesh_authoring.mesh_edit.{MeshEditSession, mesh_edit_move_vertex, mesh_edit_add_face, mesh_edit_delete_face, mesh_validate, mesh_face_count}
+use std.nogc_async_mut.engine.mesh_authoring.mesh_edit.{MeshEditSession, mesh_edit_move_vertex, mesh_edit_add_face, mesh_edit_delete_face, mesh_validate, mesh_face_count, mesh_edit_decode}
 use std.nogc_sync_mut.io.file_ops.{file_read_text}
 
 val CUBE_OBJ = "o cube\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\nf 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n"
@@ -85,6 +85,11 @@ describe "OBJ read and write":
         expect(mesh.indices).to_equal([0, 1, 2])
         expect(mesh.vertices[2].uv_y).to_equal(1.0)  # oracle: vt 3 = (0, 1)
         expect(mesh.vertices[1].normal.z).to_equal(1.0)  # oracle: vn 1 = (0, 0, 1)
+        step("Two triangles sharing an edge reuse the shared v/vt/vn corners")
+        val quad = obj_parse("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvn 0 0 1\nf 1//1 2//1 3//1\nf 1//1 3//1 4//1\n").unwrap()
+        val qm = obj_document_to_mesh(quad)
+        expect(qm.vertices.len()).to_equal(4)  # oracle: 4 distinct corners (1,2,3,4 with normal 1)
+        expect(qm.indices).to_equal([0, 1, 2, 0, 2, 3])
 
     it "malformed lines fail closed with the offending line number":
         # @req REQ-WP21-013
@@ -187,6 +192,9 @@ describe "Mesh edit commands on the shared undo stack":
         expect(s.mesh.indices.len()).to_equal(0)
         expect(s.mesh.vertices.len()).to_equal(24)  # oracle: deleting faces keeps vertices
         expect(mesh_validate(s.mesh).is_ok()).to_equal(true)
+        step("A history label with non-numeric coordinates is refused, not decoded as zeros")
+        expect(mesh_edit_decode("mesh.move_vertex 0 a,b,c 1,2,3").is_err()).to_equal(true)
+        expect(mesh_edit_decode("mesh.move_vertex 0 0.5,-1,2e3 1,2,3").unwrap().from_pos.z).to_equal(2000.0)
         step("A stale command is refused")
         val stale = mesh_edit_delete_face(cube, 0).unwrap()
         expect(s.perform(stale).is_err()).to_equal(true)

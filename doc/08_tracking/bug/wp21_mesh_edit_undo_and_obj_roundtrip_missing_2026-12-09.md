@@ -48,11 +48,6 @@
   `command_history.clear()`, which does not exist. The scene editor does not route
   `mesh.*` labels to `MeshEditSession`. Unblock: fix the `EditorApp`/`CommandHistory`
   API mismatch, then dispatch `mesh.*` labels to `mesh_edit_decode` + apply.
-- **OBJ corner dedupe is O(faces x unique corners).** `obj_document_to_mesh` uses
-  linear search in the non-aligned path because a probe of `Dict<text, i64>.get`
-  under the seed interpreter returned a corrupted value
-  (`Option::Some(4194248286977)` for a stored 3). Unblock: a working text-keyed
-  map in the interpreter, then replace the scan.
 - Not supported (rejected with a line-numbered error, never skipped): `l`, `p`,
   curves/surfaces, rational `v` weights, 3D `vt`, line continuations. `g`, `s`,
   `usemtl`, `mtllib` are accepted and dropped. Vertex colors are not written.
