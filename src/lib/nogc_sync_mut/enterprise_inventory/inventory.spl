@@ -25,10 +25,14 @@ backend-honesty docstring). Reasons partition the ledger:
 - `inv-issue`  (+qty)  — reserved goods physically leave (a shipment is
   dispatched); lowers on-hand AND consumes the same quantity of reservation,
   so available is unchanged. Written only through `stock_issue_reserved`.
+- `inv-move`   (±qty)  — stock moving between two locations: a signed
+  issue/receipt pair under one ref_id (−qty at the source, +qty at the
+  destination). Written only through `stock_move` (inter-location transfers,
+  `enterprise_transfer`); read back with `stock_move_route`.
 
 Derived quantities per (tenant, sku, location):
 
-    on_hand   = sum(delta) over reason in {inv-receive, inv-adjust} - sum(inv-issue)
+    on_hand   = sum(delta) over reason in {inv-receive, inv-adjust, inv-move} - sum(inv-issue)
     reserved  = sum(delta) over reason == inv-reserve - sum(inv-issue)
     available = on_hand - reserved
 
@@ -91,7 +95,7 @@ fn stock_on_hand(store: EnterpriseStore, tenant_id: text, sku: text, location: t
     for row in rows:
         if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "sku") == sku and sqlite_row_get(row, "location") == location:
             val reason = sqlite_row_get(row, "reason")
-            if reason == "inv-receive" or reason == "inv-adjust":
+            if reason == "inv-receive" or reason == "inv-adjust" or reason == "inv-move":
                 total = total + int(sqlite_row_get(row, "delta"))
             elif reason == "inv-issue":
                 total = total - int(sqlite_row_get(row, "delta"))
@@ -217,6 +221,76 @@ fn stock_issue_reserved(store: EnterpriseStore, tenant_id: text, sku: text, loca
         "INSERT INTO inv_moves (tenant_id, sku, location, delta, reason, ref_id) VALUES (?, ?, ?, ?, ?, ?)",
         [tenant_id, sku, location, "{qty}", "inv-issue", ref_id])
 
+# stock_move is the owner's seam for stock physically moving between two
+# locations of one tenant (inter-location transfer), shaped like
+# stock_issue_reserved: the CALLER has already run the guarded sequence and
+# holds the unit of work. It writes an issue/receipt PAIR under one ref_id —
+# `inv-move` -qty at from_loc, then `inv-move` +qty at to_loc — so on-hand
+# falls at the source and rises at the destination, and the tenant's total is
+# conserved. Only AVAILABLE stock moves (reserved goods stay put).
+#
+# Idempotent on (tenant_id, ref_id), the same matching rule as a replayed
+# issue: every `inv-move` row already carrying this ref_id must be exactly
+# this move (same sku, from_loc with -qty, to_loc with +qty); the halves
+# already present are not written again, so a retry after a fault between the
+# two inserts completes the pair instead of moving twice, and a fully written
+# pair returns true with no write. Any row that moved something else refuses
+# (false), never silently excused. Fail-closed and write-nothing-on-refusal:
+# false (no row) on an empty / equal / non-positive argument, a mismatching
+# prior row, or qty above the source's available stock — every check runs
+# before the first insert. The caller must roll back and deny on false.
+fn stock_move(store: EnterpriseStore, tenant_id: text, sku: text, from_loc: text, to_loc: text, qty: i64, ref_id: text) -> bool:
+    if tenant_id == "" or sku == "" or from_loc == "" or to_loc == "" or from_loc == to_loc or qty <= 0 or ref_id == "":
+        return false
+    var has_out = false
+    var has_in = false
+    val rows = store_rows(store, "inv_moves", "id, tenant_id, sku, location, delta, reason, ref_id")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "reason") == "inv-move" and sqlite_row_get(row, "ref_id") == ref_id:
+            val location = sqlite_row_get(row, "location")
+            val delta = sqlite_row_get(row, "delta")
+            if sqlite_row_get(row, "sku") != sku:
+                return false
+            if location == from_loc and delta == "-{qty}":
+                has_out = true
+            elif location == to_loc and delta == "{qty}":
+                has_in = true
+            else:
+                return false
+    if not has_out and qty > stock_available(store, tenant_id, sku, from_loc):
+        return false
+    var ok = true
+    if not has_out:
+        ok = store_insert_row(store,
+            "INSERT INTO inv_moves (tenant_id, sku, location, delta, reason, ref_id) VALUES (?, ?, ?, ?, ?, ?)",
+            [tenant_id, sku, from_loc, "-{qty}", "inv-move", ref_id])
+    if ok and not has_in:
+        ok = store_insert_row(store,
+            "INSERT INTO inv_moves (tenant_id, sku, location, delta, reason, ref_id) VALUES (?, ?, ?, ?, ?, ?)",
+            [tenant_id, sku, to_loc, "{qty}", "inv-move", ref_id])
+    ok
+
+# stock_move_route reads back the move recorded under (tenant_id, ref_id) as
+# (sku, qty, from_loc, to_loc); qty -1 means no move carries that ref_id.
+fn stock_move_route(store: EnterpriseStore, tenant_id: text, ref_id: text) -> (text, i64, text, text):
+    var sku = ""
+    var qty: i64 = -1
+    var from_loc = ""
+    var to_loc = ""
+    val rows = store_rows(store, "inv_moves", "id, tenant_id, sku, location, delta, reason, ref_id")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "reason") == "inv-move" and sqlite_row_get(row, "ref_id") == ref_id:
+            val delta = int(sqlite_row_get(row, "delta"))
+            sku = sqlite_row_get(row, "sku")
+            if delta < 0:
+                qty = 0 - delta
+                from_loc = sqlite_row_get(row, "location")
+            else:
+                qty = delta
+                to_loc = sqlite_row_get(row, "location")
+    (sku, qty, from_loc, to_loc)
+
 export inv_setup
 export stock_on_hand, stock_reserved, stock_available
 export stock_receive, stock_reserve, stock_adjust, stock_issue_reserved
+export stock_move, stock_move_route

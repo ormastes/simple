@@ -1,0 +1,207 @@
+"""
+## Purpose and audience
+Purpose: prove that an inter-location stock transfer moves stock through the
+inventory owner (`enterprise_inventory`, registry row `inventory_stock`) — the
+transfer vertical keeps no stock ledger of its own — atomically, fail-closed
+and replay-safe.
+Audience: maintainers of the enterprise suite's transfer and inventory
+verticals, and reviewers of the ADR-008 owner registry.
+
+# Transfers post into the inventory owner
+
+Owner decision recorded in `doc/08_tracking/bug/wp26_app_family_gaps_2026-12-09.md`
+(ownership note): `enterprise_transfer/transfer.spl` duplicated the
+`inventory_stock` owner with its private `xfer_moves` / `xfer_transfers`
+ledger. A transfer is now an issue/receipt pair through `stock_move`:
+
+    dispatch: source L1          -> in-transit:L2   (one unit of work)
+    receive:  in-transit:L2      -> destination L2  (one unit of work)
+
+## Contract pinned here
+
+| Invariant | Oracle |
+|-----------|--------|
+| inventory sees the transfer | seed 10 at L1, move 4 to L2: `stock_on_hand` L1 6, L2 4 |
+| in transit is visible, not lost | mid-flight: L1 6, in-transit:L2 4, L2 0; sum 10 |
+| transfer reads = owner reads | `location_on_hand` equals `stock_on_hand` at every location |
+| reserved stock stays put | 10 on hand, 3 reserved: moving 8 > available 7 is `insufficient-stock` |
+| no partial write | a refused dispatch leaves L1 10, in-transit 0, no move under the transfer id |
+| replay | same key -> `duplicate-key`; same transfer id + same route under a fresh key -> one effect; a different route -> `invalid-transition` |
+| fault replay | a dispatch interrupted after the issue half is completed, not repeated |
+
+## Operator workflow
+`SIMPLE_TIMEOUT_SECONDS=900 src/compiler_rust/target/bootstrap/simple run test/01_unit/lib/nogc_sync_mut/enterprise_transfer_inventory_owner_spec.spl`
+and read the `SPEC FILE VERDICT` line.
+
+## Compatibility and limitations
+In-transit stock lives at the inventory location `in-transit:<destination>`;
+a user location may not start with `in-transit:`.
+"""
+# @manual_section: Enterprise transfers over the inventory owner
+# Lifecycle: doc/08_tracking/bug/wp26_app_family_gaps_2026-12-09.md (ownership note)
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_delete, dir_create_all}
+use std.nogc_sync_mut.enterprise_store.store.{EnterpriseStore, store_open, store_close, store_insert_row}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope
+}
+use std.nogc_sync_mut.enterprise_inventory.inventory.{
+    inv_setup, stock_reserve, stock_on_hand, stock_available, stock_move, stock_move_route
+}
+use std.nogc_sync_mut.enterprise_transfer.transfer.{
+    xfer_setup, location_on_hand, transfer_status, transfer_route,
+    stock_seed, transfer_dispatch, transfer_receive
+}
+
+fn db_path(name: text) -> text:
+    "build/test-artifacts/transfer_inv_" + name + ".db"
+
+fn tenant_a() -> TenantContext:
+    TenantContext(tenant_id: "tenant-a", name: "Alpha Trading")
+
+fn keeper() -> ActorContext:
+    ActorContext(actor_id: "keeper-1", role: "procurement")
+
+fn session_for(who: ActorContext, tenant: TenantContext) -> SessionContext:
+    SessionContext(token: "tok-" + who.actor_id, actor_id: who.actor_id, tenant_id: tenant.tenant_id, active: true)
+
+fn env(key: text) -> CommandEnvelope:
+    CommandEnvelope(request_id: "req-" + key, idempotency_key: key, action: "x", payload: "")
+
+# seeded opens a fresh store and seeds 10 units of SKU-1 at L1.
+fn seeded(name: text) -> EnterpriseStore:
+    dir_create_all("build/test-artifacts")
+    if file_exists(db_path(name)):
+        file_delete(db_path(name))
+    val store = store_open(db_path(name))
+    inv_setup(store)
+    xfer_setup(store)
+    val t = tenant_a()
+    val k = keeper()
+    stock_seed(store, session_for(k, t), t, k, env(name + "-seed"), "L1", "SKU-1", 10)
+    store
+
+fn oh(store: EnterpriseStore, location: text) -> i64:
+    stock_on_hand(store, "tenant-a", "SKU-1", location)
+
+describe "transfer over the inventory owner — on-hand at both locations":
+    # @req REQ-WP26-GAP4-001
+    it "shows the moved stock at source, in transit and destination through the inventory owner":
+        step("Seed 10 units of SKU-1 at L1 — the inventory owner holds them")
+        val store = seeded("both")
+        val t = tenant_a()
+        val k = keeper()
+        val sk = session_for(k, t)
+        # oracle: seed is an inventory receipt, so on_hand(L1) = 10
+        expect(oh(store, "L1")).to_equal(10)
+
+        step("Dispatch 4 units L1 -> L2")
+        expect(transfer_dispatch(store, sk, t, k, env("both-dsp"), "TR-1", "SKU-1", 4, "L1", "L2").reason).to_equal("accepted")
+        # oracle: issue 4 from L1 into in-transit:L2; L2 unchanged until receipt; 6 + 4 + 0 = 10
+        expect(oh(store, "L1")).to_equal(6)
+        expect(oh(store, "in-transit:L2")).to_equal(4)
+        expect(oh(store, "L2")).to_equal(0)
+        expect(oh(store, "L1") + oh(store, "in-transit:L2") + oh(store, "L2")).to_equal(10)
+
+        step("Receive TR-1")
+        expect(transfer_receive(store, sk, t, k, env("both-rcv"), "TR-1").reason).to_equal("accepted")
+        # oracle: receipt moves 4 from in-transit:L2 into L2; total conserved at 10
+        expect(oh(store, "L1")).to_equal(6)
+        expect(oh(store, "in-transit:L2")).to_equal(0)
+        expect(oh(store, "L2")).to_equal(4)
+        # @capture(statistics: "on_hand L1=6 transit=0 L2=4")
+
+        step("The transfer's own reads are the inventory owner's reads")
+        expect(location_on_hand(store, "tenant-a", "SKU-1", "L1")).to_equal(oh(store, "L1"))
+        expect(location_on_hand(store, "tenant-a", "SKU-1", "L2")).to_equal(oh(store, "L2"))
+        val route = stock_move_route(store, "tenant-a", "xfer:TR-1:receive")
+        expect(route.0).to_equal("SKU-1")
+        expect(route.1).to_equal(4)
+        expect(route.2).to_equal("in-transit:L2")
+        expect(route.3).to_equal("L2")
+        store_close(store)
+
+describe "transfer over the inventory owner — insufficient stock refused":
+    # @req REQ-WP26-GAP4-002
+    it "refuses moving reserved stock and writes nothing":
+        step("Seed 10 at L1 and reserve 3 through the inventory owner")
+        val store = seeded("short")
+        val t = tenant_a()
+        val k = keeper()
+        val sk = session_for(k, t)
+        expect(stock_reserve(store, sk, t, k, env("short-rsv"), "SKU-1", "L1", 3).reason).to_equal("accepted")
+        # oracle: available = on_hand - reserved = 10 - 3 = 7
+        expect(stock_available(store, "tenant-a", "SKU-1", "L1")).to_equal(7)
+
+        step("Dispatch 8 (> available 7) — refused insufficient-stock with the numbers")
+        val r = transfer_dispatch(store, sk, t, k, env("short-dsp"), "TR-S", "SKU-1", 8, "L1", "L2")
+        expect(r.ok).to_be(false)
+        expect(r.reason).to_equal("insufficient-stock")
+        expect(r.detail).to_equal("over-transfer:TR-S:SKU-1@L1:on_hand=10:reserved=3:got=8")
+
+        step("No partial write — nothing issued, nothing in transit, no move recorded")
+        expect(oh(store, "L1")).to_equal(10)
+        expect(oh(store, "in-transit:L2")).to_equal(0)
+        expect(stock_move_route(store, "tenant-a", "xfer:TR-S:dispatch").1).to_equal(-1)
+        expect(transfer_status(store, "tenant-a", "TR-S")).to_equal("")
+
+        step("The owner seam itself refuses with no row: 8 of available 7")
+        expect(stock_move(store, "tenant-a", "SKU-1", "L1", "L3", 8, "direct-1")).to_be(false)
+        expect(oh(store, "L1")).to_equal(10)
+        expect(oh(store, "L3")).to_equal(0)
+        store_close(store)
+
+describe "transfer over the inventory owner — replay":
+    # @req REQ-WP26-GAP4-003
+    it "moves the stock once however the dispatch is replayed":
+        val store = seeded("replay")
+        val t = tenant_a()
+        val k = keeper()
+        val sk = session_for(k, t)
+        step("Dispatch TR-R (4 units L1 -> L2) with key K")
+        expect(transfer_dispatch(store, sk, t, k, env("rp-k"), "TR-R", "SKU-1", 4, "L1", "L2").reason).to_equal("accepted")
+
+        step("Replay key K — duplicate-key, no second issue")
+        expect(transfer_dispatch(store, sk, t, k, env("rp-k"), "TR-R", "SKU-1", 4, "L1", "L2").reason).to_equal("duplicate-key")
+        expect(oh(store, "L1")).to_equal(6)
+
+        step("Same transfer id, same route, fresh key (lost idempotency row) — accepted, still one issue")
+        expect(transfer_dispatch(store, sk, t, k, env("rp-k2"), "TR-R", "SKU-1", 4, "L1", "L2").reason).to_equal("accepted")
+        # oracle: 10 - 4 = 6, not 10 - 8 = 2
+        expect(oh(store, "L1")).to_equal(6)
+        expect(oh(store, "in-transit:L2")).to_equal(4)
+
+        step("Same transfer id, different qty — refused invalid-transition, no effect")
+        val other = transfer_dispatch(store, sk, t, k, env("rp-k3"), "TR-R", "SKU-1", 5, "L1", "L2")
+        expect(other.ok).to_be(false)
+        expect(other.reason).to_equal("invalid-transition")
+        expect(other.detail).to_equal("TR-R:in-transit")
+        expect(oh(store, "L1")).to_equal(6)
+
+        step("Receive twice with one key — one receipt")
+        expect(transfer_receive(store, sk, t, k, env("rp-r"), "TR-R").reason).to_equal("accepted")
+        expect(transfer_receive(store, sk, t, k, env("rp-r"), "TR-R").reason).to_equal("duplicate-key")
+        expect(oh(store, "L2")).to_equal(4)
+        expect(oh(store, "in-transit:L2")).to_equal(0)
+        expect(transfer_route(store, "tenant-a", "TR-R")).to_equal(("SKU-1", 4, "L1", "L2"))
+        store_close(store)
+
+    # @req REQ-WP26-GAP4-004
+    it "completes a dispatch interrupted after the issue half instead of issuing twice":
+        val store = seeded("fault")
+        val t = tenant_a()
+        val k = keeper()
+        step("Simulate a fault: only the issue half of TR-F reached the ledger")
+        store_insert_row(store,
+            "INSERT INTO inv_moves (tenant_id, sku, location, delta, reason, ref_id) VALUES (?, ?, ?, ?, ?, ?)",
+            ["tenant-a", "SKU-1", "L1", "-4", "inv-move", "xfer:TR-F:dispatch"])
+        expect(oh(store, "L1")).to_equal(6)
+
+        step("Retry the dispatch — the receipt half is written, the issue is not repeated")
+        expect(transfer_dispatch(store, session_for(k, t), t, k, env("f-k"), "TR-F", "SKU-1", 4, "L1", "L2").reason).to_equal("accepted")
+        # oracle: L1 stays 10 - 4 = 6; in-transit:L2 gains exactly 4
+        expect(oh(store, "L1")).to_equal(6)
+        expect(oh(store, "in-transit:L2")).to_equal(4)
+        expect(transfer_status(store, "tenant-a", "TR-F")).to_equal("in-transit")
+        store_close(store)

@@ -64,12 +64,23 @@ finance posting grant (`gl.journal.post`: admin, finance).
 ## Ownership note (for ADR-008 follow-up)
 
 `inventory_stock` was registered as owned by `enterprise_inventory/inventory.spl`.
-`src/lib/nogc_sync_mut/enterprise_transfer/transfer.spl` keeps its own
-per-location movement ledger (`xfer_moves`, `location_on_hand`) and
-`enterprise_warehouse/warehouse.spl` keeps bin-level lots; the warehouse
-docstring already defers aggregate on-hand to `enterprise_inventory`. Whether
-transfer should post into the inventory ledger (making it a non-owner
-candidate on the row) is an ADR-008 decision, not made here.
+`enterprise_warehouse/warehouse.spl` keeps bin-level lots; its docstring
+already defers aggregate on-hand to `enterprise_inventory`.
+
+CLOSED 2026-12-10 (owner decision): `enterprise_transfer/transfer.spl` no
+longer keeps its own ledger. The private `xfer_moves` / `xfer_transfers`
+tables and their folds are deleted; dispatch and receive each post one
+issue/receipt pair through the inventory owner's new `stock_move` seam
+(`inv-move` rows; source -> `in-transit:<dest>` -> destination), and
+`location_on_hand` / `transfer_status` / `transfer_route` read the owner
+(`stock_on_hand`, `stock_move_route`). Moves only available stock; idempotent
+on the transfer id with the sku/location/qty matching rule of the stock-issue
+replay fix (PR #15825, mirrored because it was not merged). Spec
+`enterprise_transfer_inventory_owner_spec.spl` (red 0/4 before, green 4/4;
+`enterprise_transfer_spec.spl` 6/6 with unchanged oracles). Not migrated:
+rows already in a store's legacy `xfer_*` tables are not imported (no writer
+outside the probe app and specs existed). Proposed ADR-008 row change:
+`enterprise_transfer` becomes a non-owner consumer of `inventory_stock`.
 
 ## Fixed in this change
 
