@@ -8,7 +8,7 @@ use simple_parser::{self as ast, Expr, Span};
 use crate::hir::lower::context::FunctionContext;
 use crate::hir::lower::deprecation_warning::DeprecationWarning;
 use crate::hir::lower::error::{LowerError, LowerResult};
-use crate::hir::lower::lowerer::Lowerer;
+use crate::hir::lower::lowerer::{LiteralRange, Lowerer};
 use crate::hir::types::*;
 use crate::value::{BUILTIN_JOIN, BUILTIN_REPLY, BUILTIN_SPAWN};
 
@@ -194,15 +194,28 @@ impl Lowerer {
     /// and of every top-level `return`, when they agree; ANY when one is
     /// unknown (a statement-form `match`, an erased value) or they disagree.
     /// VOID for a body with no value. Not a declaration: lowering keeps such
-    /// a function's `return_type` at ANY (value) or VOID. The flag is set
-    /// when every value is an unsuffixed literal (`5`, `2.5`, typed i64 / f64
-    /// only by default): such a result has no width of its own. A literal
-    /// beside a computed value of the same kind takes that value's type.
-    pub(in crate::hir::lower) fn unannotated_body_result(body: &[HirStmt]) -> (TypeId, bool) {
-        let literal = |e: &HirExpr| match e.kind {
-            HirExprKind::Integer(_) => e.ty == TypeId::I64,
-            HirExprKind::Float(_) => e.ty == TypeId::F64,
-            _ => false,
+    /// a function's `return_type` at ANY (value) or VOID. Literal values
+    /// (`5`, `-1`, `2.5`, `5i64`) are recorded as the range they span, not
+    /// by their default type: a body of only literals is `(I64 / F64,
+    /// Some(range))`; a literal beside a computed value of the same kind
+    /// takes that type when its range holds the literals, else I64 / F64.
+    pub(in crate::hir::lower) fn unannotated_body_result(body: &[HirStmt]) -> (TypeId, Option<LiteralRange>) {
+        let literal = |e: &HirExpr| -> Option<LiteralRange> {
+            let (neg, inner) = match &e.kind {
+                HirExprKind::Unary { op: UnaryOp::Neg, operand } => (true, operand.as_ref()),
+                _ => (false, e),
+            };
+            match inner.kind {
+                HirExprKind::Integer(n) if Self::is_int_type(inner.ty) => {
+                    let v = if neg { n.checked_neg()? } else { n };
+                    Some(LiteralRange::Int(v, v))
+                }
+                HirExprKind::Float(f) if Self::is_float_result(inner.ty) => {
+                    let v = if neg { -f } else { f };
+                    Some(LiteralRange::Float(v, v))
+                }
+                _ => None,
+            }
         };
         let returns = body.iter().filter_map(|stmt| match stmt {
             HirStmt::Return(Some(e)) => Some(e),
@@ -212,24 +225,35 @@ impl Lowerer {
             Some(HirStmt::Expr(tail)) if tail.ty != TypeId::NIL && tail.ty != TypeId::VOID => Some(tail),
             _ => None,
         };
-        let (mut computed, mut lit): (Option<TypeId>, Option<TypeId>) = (None, None);
+        let (mut computed, mut lits): (Option<TypeId>, Option<LiteralRange>) = (None, None);
         for e in returns.chain(tail) {
-            let slot = if literal(e) { &mut lit } else { &mut computed };
-            match *slot {
-                None => *slot = Some(e.ty),
+            if let Some(r) = literal(e) {
+                lits = match (lits, r) {
+                    (None, r) => Some(r),
+                    (Some(LiteralRange::Int(a, b)), LiteralRange::Int(c, d)) => Some(LiteralRange::Int(a.min(c), b.max(d))),
+                    (Some(LiteralRange::Float(a, b)), LiteralRange::Float(c, d)) => Some(LiteralRange::Float(a.min(c), b.max(d))),
+                    _ => return (TypeId::ANY, None),
+                };
+                continue;
+            }
+            match computed {
+                None => computed = Some(e.ty),
                 Some(prev) if prev == e.ty => {}
-                Some(_) => return (TypeId::ANY, false),
+                Some(_) => return (TypeId::ANY, None),
             }
         }
-        match (computed, lit) {
-            (Some(ty), None) => (ty, false),
-            (None, Some(l)) => (l, true),
-            (Some(ty), Some(l)) if (Self::is_int_type(ty) && l == TypeId::I64) || (Self::is_float_result(ty) && l == TypeId::F64) => (ty, false),
-            (Some(_), Some(_)) => (TypeId::ANY, false),
-            (None, None) if Self::body_ends_in_unit(body) => (TypeId::VOID, false),
+        match (computed, lits) {
+            (Some(ty), None) => (ty, None),
+            (None, Some(r @ LiteralRange::Int(..))) => (TypeId::I64, Some(r)),
+            (None, Some(r @ LiteralRange::Float(..))) => (TypeId::F64, Some(r)),
+            (Some(ty), Some(r)) if Self::literal_fits(ty, r) => (ty, None),
+            (Some(ty), Some(LiteralRange::Int(..))) if Self::is_int_type(ty) => (TypeId::I64, None),
+            (Some(ty), Some(LiteralRange::Float(..))) if Self::is_float_result(ty) => (TypeId::F64, None),
+            (Some(_), Some(_)) => (TypeId::ANY, None),
+            (None, None) if Self::body_ends_in_unit(body) => (TypeId::VOID, None),
             (None, None) => match body.last() {
-                Some(HirStmt::Expr(_)) | None => (TypeId::VOID, false),
-                Some(_) => (TypeId::ANY, false),
+                Some(HirStmt::Expr(_)) | None => (TypeId::VOID, None),
+                Some(_) => (TypeId::ANY, None),
             },
         }
     }
@@ -238,12 +262,42 @@ impl Lowerer {
         ty == TypeId::F32 || ty == TypeId::F64
     }
 
-    /// `fn_result_fits` for a recorded unannotated result: an unsuffixed
-    /// literal result fits any slot of its kind (`5` into `i32` or `u8`,
-    /// `2.5` into `f32`).
-    fn unannotated_result_fits(&self, slot: TypeId, (result, literal): (TypeId, bool)) -> bool {
-        (literal && ((Self::is_int_type(slot) && result == TypeId::I64) || (Self::is_float_result(slot) && result == TypeId::F64)))
-            || self.fn_result_fits(slot, result)
+    /// Every literal in `range` is a value of `slot`: an integer range inside
+    /// the slot's bounds (`300` / `-1` are not `u8`); a float range into
+    /// `f64`, or into `f32` when every bound is finite and within f32's
+    /// range (`2.5`, `0.1` fit; `1e300` does not). No int -> float.
+    fn literal_fits(slot: TypeId, range: LiteralRange) -> bool {
+        match range {
+            LiteralRange::Int(lo, hi) => {
+                let (min, max): (i128, i128) = match slot {
+                    TypeId::I8 => (i8::MIN.into(), i8::MAX.into()),
+                    TypeId::I16 => (i16::MIN.into(), i16::MAX.into()),
+                    TypeId::I32 => (i32::MIN.into(), i32::MAX.into()),
+                    TypeId::I64 => (i64::MIN.into(), i64::MAX.into()),
+                    TypeId::U8 => (0, u8::MAX.into()),
+                    TypeId::U16 => (0, u16::MAX.into()),
+                    TypeId::U32 => (0, u32::MAX.into()),
+                    TypeId::U64 => (0, u64::MAX.into()),
+                    _ => return false,
+                };
+                min <= i128::from(lo) && i128::from(hi) <= max
+            }
+            LiteralRange::Float(lo, hi) => match slot {
+                TypeId::F64 => true,
+                TypeId::F32 => [lo, hi].iter().all(|v| v.is_finite() && v.abs() <= f64::from(f32::MAX)),
+                _ => false,
+            },
+        }
+    }
+
+    /// `fn_result_fits` for a recorded unannotated result: a literal result
+    /// fits a slot whose range holds every literal (`literal_fits`), or an
+    /// open slot.
+    fn unannotated_result_fits(&self, slot: TypeId, (result, literal): (TypeId, Option<LiteralRange>)) -> bool {
+        match literal {
+            Some(range) => Self::literal_fits(slot, range) || self.fn_result_fits(slot, result),
+            None => self.fn_result_fits(slot, result),
+        }
     }
 
     /// Whether a function result `value` may stand where a fn-typed slot's

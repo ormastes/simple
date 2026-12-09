@@ -683,6 +683,26 @@ fn an_unsuffixed_literal_result_fits_a_narrower_slot() {
     );
 }
 
+/// Fable round-5 review of todo 1123: a literal result fits a slot only when
+/// its value does: `5000000000` into `i32` and `300` / `-1` into `u8` would
+/// be truncated (the JIT printed 705032705 and 45), while `-1` (a negated
+/// literal) into `i32`, `255` into `u8` and `5i64` into `i32` are values of
+/// the slot.
+#[test]
+fn a_literal_result_fits_only_a_slot_whose_range_holds_it() {
+    let into_i32 = "fn apply(g: fn(i32) -> i32, v: i32) -> i64:\n    val t = g(v)\n    t + 1\n";
+    let into_u8 = "fn applyu(g: fn(u8) -> u8, v: u8) -> i64:\n    val t = g(v)\n    if t == 255:\n        1\n    else:\n        0\n";
+    check_both(&[
+        (format!("fn h(x: i32):\n    -1\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 7)\n").as_str(), 0),
+        (format!("fn h(x: i32):\n    5i64\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 7)\n").as_str(), 6),
+        (format!("fn hu(x: u8):\n    255\n\n{into_u8}\nfn main() -> i64:\n    applyu(hu, 7)\n").as_str(), 1),
+    ]);
+    assert_type_mismatch(&format!("fn h(x: i32):\n    5000000000\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 7)\n"));
+    assert_type_mismatch(&format!("fn hu(x: u8):\n    300\n\n{into_u8}\nfn main() -> i64:\n    applyu(hu, 7)\n"));
+    assert_type_mismatch(&format!("fn hu(x: u8):\n    -1\n\n{into_u8}\nfn main() -> i64:\n    applyu(hu, 7)\n"));
+    assert_type_mismatch(&format!("{into_u8}\nfn main() -> i64:\n    applyu(hu, 7)\n\nfn hu(x: u8):\n    300\n"));
+}
+
 /// Fable review of todo 1123 (fix 3): a local bound to a function declared
 /// after it (`val f = later_fn`) holds that function, not its result.
 #[test]

@@ -56,6 +56,13 @@ pub(crate) struct WordArraySlot {
     pub leaf: TypeId,
 }
 
+/// The values a literal-only unannotated result spans (`unannotated_body_result`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum LiteralRange {
+    Int(i64, i64),
+    Float(f64, f64),
+}
+
 pub struct Lowerer {
     pub(super) module: HirModule,
     pub(super) globals: HashMap<String, TypeId>,
@@ -385,9 +392,9 @@ pub struct Lowerer {
     /// also through a local bound to it (`val f = label`).
     pub(super) unannotated_fn_value_owner: HashMap<TypeId, String>,
     /// The result a lowered function with no annotated result produces
-    /// (`unannotated_body_result`: the type, and whether it is only an
-    /// unsuffixed literal); its `return_type` is only ANY or VOID.
-    pub(super) unannotated_fn_results: HashMap<String, (TypeId, bool)>,
+    /// (`unannotated_body_result`: the type, and the range of a literal-only
+    /// result); its `return_type` is only ANY or VOID.
+    pub(super) unannotated_fn_results: HashMap<String, (TypeId, Option<LiteralRange>)>,
     /// fn-value argument result checks against a function with no annotated
     /// result whose body was not lowered yet: (symbol, slot result, message
     /// prefix), judged once every body is lowered
