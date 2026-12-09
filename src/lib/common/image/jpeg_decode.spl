@@ -18,7 +18,7 @@
 # NOT applied by the decoder; callers that honor it use `jpeg_image_upright`
 # (or `apply_exif_orientation` for any ARGB buffer).
 
-struct JpegImage:
+pub struct JpegImage:
     """Decoded JPEG image as ARGB pixel buffer (row-major, alpha 255)."""
     pixels: [u32]
     width: i32
@@ -88,21 +88,26 @@ fn decode_jpeg_to_argb_bounded(data: [u8], max_pixels: i64) -> Result<JpegImage,
         progressive: dec.progressive
     ))
 
-struct OrientedPixels:
+pub struct OrientedPixels:
     """Row-major ARGB buffer after applying an EXIF orientation."""
     pixels: [u32]
     width: i32
     height: i32
 
-fn apply_exif_orientation(pixels: [u32], width: i32, height: i32, orientation: i32) -> OrientedPixels:
+pub fn apply_exif_orientation(pixels: [u32], width: i32, height: i32, orientation: i32) -> Result<OrientedPixels, text>:
     """Return a NEW buffer laid out for display per EXIF/TIFF tag 0x0112.
 
     1 identity, 2 mirror horizontal, 3 rotate 180, 4 mirror vertical,
     5 transpose, 6 rotate 90 CW, 7 transverse, 8 rotate 90 CCW. Values 5..8
     swap width and height. Reserved values (0, >8) are treated as 1. The
-    input buffer is never mutated."""
+    input buffer is never mutated. Negative dimensions or a buffer shorter
+    than width*height is an error."""
     val w = width.to_i64()
     val h = height.to_i64()
+    if w < 0 or h < 0:
+        return Err("EXIF orientation: negative dimensions {w}x{h}")
+    if pixels.len() < w * h:
+        return Err("EXIF orientation: buffer has {pixels.len()} pixels, {w}x{h} needs {w * h}")
     val o = if orientation >= 1 and orientation <= 8: orientation.to_i64() else: 1
     val swap = o >= 5
     val ow = if swap: h else: w
@@ -137,12 +142,12 @@ fn apply_exif_orientation(pixels: [u32], width: i32, height: i32, orientation: i
             out.push(pixels[sy * w + sx])
             x = x + 1
         y = y + 1
-    OrientedPixels(pixels: out, width: ow.to_i32(), height: oh.to_i32())
+    Ok(OrientedPixels(pixels: out, width: ow.to_i32(), height: oh.to_i32()))
 
-fn jpeg_image_upright(img: JpegImage) -> JpegImage:
+pub fn jpeg_image_upright(img: JpegImage) -> Result<JpegImage, text>:
     """Apply `img.exif_orientation` to the pixels; the result reports orientation 1."""
-    val o = apply_exif_orientation(img.pixels, img.width, img.height, img.exif_orientation)
-    JpegImage(pixels: o.pixels, width: o.width, height: o.height, exif_orientation: 1, progressive: img.progressive)
+    val o = apply_exif_orientation(img.pixels, img.width, img.height, img.exif_orientation)?
+    Ok(JpegImage(pixels: o.pixels, width: o.width, height: o.height, exif_orientation: 1, progressive: img.progressive))
 
 fn _jpeg_u16(data: [u8], pos: i64) -> i64:
     (data[pos].to_i64() << 8) | data[pos + 1].to_i64()
