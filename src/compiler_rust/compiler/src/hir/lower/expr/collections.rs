@@ -842,9 +842,6 @@ impl Lowerer {
         let receiver_hir = self.lower_expr(receiver, ctx)?;
         let receiver_ty = receiver_hir.ty;
 
-        // Determine result type (same as input for arrays/strings)
-        let result_ty = receiver_ty;
-
         // Lower start (default: 0)
         let start_hir = if let Some(s) = start {
             self.lower_expr(s, ctx)?
@@ -880,6 +877,8 @@ impl Lowerer {
         self.require_integer_index_operand(receiver_ty, end_hir.ty)?;
         self.require_integer_index_operand(receiver_ty, step_hir.ty)?;
 
+        let result_ty = self.slice_result_type(receiver_ty, &start_hir, &end_hir, &step_hir);
+
         // Generate a builtin call to rt_slice
         Ok(HirExpr {
             kind: HirExprKind::BuiltinCall {
@@ -888,6 +887,58 @@ impl Lowerer {
             },
             ty: result_ty,
         })
+    }
+
+    fn eval_const_slice_i64(expr: &HirExpr) -> Option<i64> {
+        match &expr.kind {
+            HirExprKind::Integer(n) => Some(*n),
+            HirExprKind::Unary {
+                op: UnaryOp::Neg,
+                operand,
+            } => Self::eval_const_slice_i64(operand).and_then(|n| n.checked_neg()),
+            HirExprKind::Binary { op, left, right } => {
+                let l = Self::eval_const_slice_i64(left)?;
+                let r = Self::eval_const_slice_i64(right)?;
+                match op {
+                    BinOp::Add => l.checked_add(r),
+                    BinOp::Sub => l.checked_sub(r),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn slice_result_type(&mut self, receiver_ty: TypeId, start: &HirExpr, end: &HirExpr, step: &HirExpr) -> TypeId {
+        let elem_types: Vec<TypeId> = match self.module.types.get(receiver_ty) {
+            Some(HirType::Tuple(elems)) if !elems.is_empty() => elems.clone(),
+            Some(HirType::LabeledTuple(fields)) if !fields.is_empty() => {
+                fields.iter().map(|(_, ty)| *ty).collect()
+            }
+            _ => return receiver_ty,
+        };
+        if let (Some(s), Some(e), Some(st)) = (
+            Self::eval_const_slice_i64(start),
+            Self::eval_const_slice_i64(end),
+            Self::eval_const_slice_i64(step),
+        ) {
+            if st > 0 {
+                let len = elem_types.len() as i64;
+                let begin = if s < 0 { (len + s).max(0) } else { s.min(len) };
+                let finish = if e < 0 { (len + e).max(0) } else { e.min(len) };
+                let mut sliced = Vec::new();
+                let mut idx = begin;
+                while idx < finish {
+                    sliced.push(elem_types[idx as usize]);
+                    idx = match idx.checked_add(st) {
+                        Some(next) => next,
+                        None => break,
+                    };
+                }
+                return self.module.types.register(HirType::Tuple(sliced));
+            }
+        }
+        self.module.types.register(HirType::Tuple(Vec::new()))
     }
 }
 

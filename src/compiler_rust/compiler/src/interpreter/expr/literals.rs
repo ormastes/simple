@@ -311,6 +311,9 @@ pub(super) fn eval_literal_expr(
             if crate::value::strict_mem_enabled() && env.is_uninit(name) {
                 return Err(CompileError::semantic(format!("strict-mem: read of uninitialized {name}")));
             }
+            // A pending `use lazy` of THIS module that binds `name` loads now,
+            // before any same-named definition can answer (lazy_imports.rs).
+            crate::interpreter::interpreter_module::force_lazy_import_bound_here(name, env, functions, classes)?;
             // A class renamed to its owner-exact symbol (same-named classes of
             // several flattened modules) is named here by the local name its
             // module sees -- its own declaration, or an import / alias of it.
@@ -319,9 +322,6 @@ pub(super) fn eval_literal_expr(
                     return Ok(Some(Value::Constructor { class_name }));
                 }
             }
-            // A pending `use lazy` of THIS module that binds `name` loads now,
-            // before any same-named definition can answer (lazy_imports.rs).
-            crate::interpreter::interpreter_module::force_lazy_import_bound_here(name, env, functions, classes)?;
             // Imported globals can change during a nested call, so refresh only
             // bindings with exact owner provenance at the point of each read.
             if let Some(val) = env.get(name) {

@@ -773,16 +773,19 @@ fn receiver_declared_optional(receiver: &Expr, env: &Env, classes: &HashMap<Stri
     match receiver {
         Expr::Identifier(name) => env.is_declared_optional(name),
         Expr::FieldAccess { receiver: owner, field } => {
-            let class_name = match static_field_path_value(owner, env) {
-                Some(Value::ClassInstance(inst)) => inst.class().to_string(),
-                Some(Value::Object { class, .. }) => class,
+            let class_def = match static_field_path_value(owner, env) {
+                Some(Value::ClassInstance(inst)) => {
+                    let class_name = inst.class().to_string();
+                    inst.with_fields(|fields| {
+                        crate::interpreter::resolve_class_for_instance(classes, &class_name, fields)
+                    })
+                }
+                Some(Value::Object { class, fields }) => {
+                    crate::interpreter::resolve_class_for_instance(classes, &class, &fields)
+                }
                 _ => return false,
             };
-            let Some(class_def) = classes
-                .get(&class_name)
-                .cloned()
-                .or_else(|| crate::interpreter::resolve_class_in_scope(classes, &class_name).ok().flatten())
-            else {
+            let Some(class_def) = class_def else {
                 return false;
             };
             class_def
@@ -1108,7 +1111,11 @@ pub(crate) fn evaluate_method_call(
                 }
             }
             // Try class methods
-            if let Some(class_def) = classes.get(type_name.as_str()).cloned() {
+            if let Some(class_def) = crate::interpreter::resolve_class_in_scope(classes, type_name.as_str())
+                .ok()
+                .flatten()
+                .or_else(|| classes.get(type_name.as_str()).cloned())
+            {
                 if let Some(func) = class_def.methods.iter().find(|m| m.name == method) {
                     // Same fix: build self_fields and pass via self_ctx instead of mutating outer_env.
                     let self_fields = Arc::new(
