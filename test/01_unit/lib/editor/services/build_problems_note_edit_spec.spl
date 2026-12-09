@@ -1,0 +1,113 @@
+"""
+## Purpose and audience
+Build problems keep pointing at their text while the user edits: the one edit
+notification `DiagnosticStore.note_edit(path, new_text)` shifts every build
+marker of the path from the text the build compiled to the edited text.
+Audience: editor/IDE authors maintaining the Problems store.
+## Operator workflow
+bin/simple test test/01_unit/lib/editor/services/build_problems_note_edit_spec.spl
+## Compatibility and limitations
+Lines are 0-based; columns count code points. A problem whose whole line is
+deleted is dropped; one whose characters were replaced moves to the edit start.
+Bug record: doc/08_tracking/bug/ide_problem_markers_do_not_shift_with_edits_2026-12-09.md
+## Verification guidance and troubleshooting
+Each case names the edit and the expected position as an oracle comment.
+"""
+# @manual_section: ide-build-problems
+
+use std.spec
+use std.editor.services.diagnostics.*
+
+val P = "/tmp/wp09_note_edit/a.spl"
+val BASE = "fn main():\n    val a = 1\n    val b = héllo_missing\n"
+
+fn build_problem(line: i64, col: i64) -> EditorDiagnostic:
+    EditorDiagnostic(path: P, line: line, col: col, end_line: line, end_col: col, severity: "error", message: "unknown name", source: "build")
+
+fn store_with(d: EditorDiagnostic) -> DiagnosticStore:
+    var store = DiagnosticStore.new()
+    store.set_source_diagnostics(P, "build", [d])
+    store.track_build_text(P, BASE)
+    store
+
+describe "DiagnosticStore.note_edit shifts build problems":
+
+    it "moves a problem down by the number of lines inserted above it":
+        # @req REQ-WP09-007
+        step("Insert two lines at the top of the file")
+        var store = store_with(build_problem(2, 12))
+        store.note_edit(P, "#\n#\n" + BASE)
+        val d = store.diagnostics_for(P)[0]
+        # @capture(text): shifted marker
+        expect(d.line).to_equal(4)   # oracle: 2 + 2 inserted lines
+        expect(d.col).to_equal(12)
+
+    it "moves the column by the code points inserted before it on the same line":
+        # @req REQ-WP09-007
+        step("Insert 'é漢' (two code points, five bytes) at column 4 of the problem line")
+        var store = store_with(build_problem(2, 12))
+        store.note_edit(P, "fn main():\n    val a = 1\n    é漢val b = héllo_missing\n")
+        val d = store.diagnostics_for(P)[0]
+        expect(d.line).to_equal(2)
+        expect(d.col).to_equal(14)   # oracle: 12 + 2 code points (not + 5 bytes)
+
+    it "keeps the column when text is inserted after it":
+        # @req REQ-WP09-007
+        step("Append text at the end of the problem line")
+        var store = store_with(build_problem(2, 12))
+        store.note_edit(P, "fn main():\n    val a = 1\n    val b = héllo_missing + 1\n")
+        val d = store.diagnostics_for(P)[0]
+        expect(d.line).to_equal(2)
+        expect(d.col).to_equal(12)   # oracle: edit is after the column
+
+    it "moves a problem up when a line above it is deleted":
+        # @req REQ-WP09-007
+        step("Delete line 1 ('    val a = 1')")
+        var store = store_with(build_problem(2, 12))
+        store.note_edit(P, "fn main():\n    val b = héllo_missing\n")
+        val d = store.diagnostics_for(P)[0]
+        expect(d.line).to_equal(1)   # oracle: 2 - 1 deleted line
+        expect(d.col).to_equal(12)
+
+    it "drops a problem whose line is deleted":
+        # @req REQ-WP09-007
+        step("Delete the problem's own line")
+        var store = store_with(build_problem(2, 12))
+        store.note_edit(P, "fn main():\n    val a = 1\n")
+        # @capture(text): remaining problems
+        expect(store.diagnostics_for(P).len()).to_equal(0)   # oracle: the marker's text is gone
+
+    it "follows the text onto the new line when its line is split before it":
+        # @req REQ-WP09-007
+        step("Press Enter after '    val b =' on the problem line")
+        var store = store_with(build_problem(2, 12))
+        store.note_edit(P, "fn main():\n    val a = 1\n    val b =\n héllo_missing\n")
+        val d = store.diagnostics_for(P)[0]
+        expect(d.line).to_equal(3)   # oracle: the identifier now starts line 3
+        expect(d.col).to_equal(1)    # oracle: after the one remaining space
+
+    it "accumulates successive edits from the last known text":
+        # @req REQ-WP09-007
+        step("Insert one line at the top, then one more")
+        var store = store_with(build_problem(2, 12))
+        store.note_edit(P, "#\n" + BASE)
+        store.note_edit(P, "#\n#\n" + BASE)
+        expect(store.diagnostics_for(P)[0].line).to_equal(4)   # oracle: 2 + 1 + 1
+
+    it "drops live diagnostics but keeps build problems on an edit":
+        # @req REQ-WP09-007
+        step("Hold one LSP diagnostic and one build problem, then edit")
+        var store = store_with(build_problem(2, 12))
+        store.set_diagnostics(P, [EditorDiagnostic(path: P, line: 0, col: 0, end_line: 0, end_col: 1, severity: "warning", message: "lsp", source: "simple")])
+        store.note_edit(P, "#\n" + BASE)
+        val left = store.diagnostics_for(P)
+        expect(left.len()).to_equal(1)
+        expect(left[0].source).to_equal("build")
+
+    it "leaves markers alone when no build text was recorded":
+        # @req REQ-WP09-007
+        step("Edit a path whose build text was never tracked")
+        var store = DiagnosticStore.new()
+        store.set_source_diagnostics(P, "build", [build_problem(2, 12)])
+        store.note_edit(P, "#\n" + BASE)
+        expect(store.diagnostics_for(P)[0].line).to_equal(2)   # oracle: no base text, no shift
