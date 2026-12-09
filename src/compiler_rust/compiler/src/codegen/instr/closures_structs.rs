@@ -784,8 +784,13 @@ fn box_for_closure_boundary<M: Module>(
         TypeId::F32 | TypeId::F64 => {
             let f = if vt == types::F32 {
                 builder.ins().fpromote(types::F64, val)
-            } else if vt == types::I64 {
-                builder.ins().bitcast(types::F64, MemFlags::new(), val)
+            } else if vt.is_int() {
+                let wide = if vt.bits() < 64 {
+                    builder.ins().sextend(types::I64, val)
+                } else {
+                    val
+                };
+                builder.ins().fcvt_from_sint(types::F64, wide)
             } else {
                 val
             };
@@ -954,7 +959,14 @@ fn raw_arg_for_lambda_body(
 ) -> cranelift_codegen::ir::Value {
     let vt = builder.func.dfg.value_type(val);
     let raw = match (ty, vt) {
-        (TypeId::F64, types::I64) => builder.ins().bitcast(types::F64, MemFlags::new(), val),
+        (TypeId::F64, t) if t.is_int() => {
+            let wide = if t.bits() < 64 {
+                builder.ins().sextend(types::I64, val)
+            } else {
+                val
+            };
+            builder.ins().fcvt_from_sint(types::F64, wide)
+        }
         (TypeId::I64, types::F64) => builder.ins().bitcast(types::I64, MemFlags::new(), val),
         _ => val,
     };

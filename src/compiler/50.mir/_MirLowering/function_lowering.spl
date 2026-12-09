@@ -831,6 +831,9 @@ impl MirLowering:
         val caller_plain_factory_locals: Dict<i64, text> = self.plain_object_factory_locals
         val caller_last_method_factory_name: text = self.last_plain_method_factory_name
         val caller_last_method_factory_local: i64 = self.last_plain_method_factory_local
+        val caller_push_copy_lets: Dict<i64, bool> = self.push_copy_let_syms
+        val caller_push_chain_depth: i64 = self.push_chain_copy_depth
+        val caller_push_chain_copied: bool = self.push_chain_copied
         val array_move_sites = if am_block_has_place_let(fn_.body):
             array_move_sites_for(fn_.body, self.symbols, self.array_move_ctor_tables(fn_.body))
         else:
@@ -1484,13 +1487,30 @@ impl MirLowering:
                                 case _: ()
                     case _: ()
             case _: ()
+        var fn_tail_into_result = false
+        match tail_plain_expected.kind:
+            case HirTypeKind.Result(_, _):
+                fn_tail_into_result = true
+            case _: ()
+        var fn_tail_into_u64_option_ctor = false
+        match tail_return_type.kind:
+            case HirTypeKind.Optional(tail_u64_inner):
+                match tail_u64_inner.kind:
+                    case HirTypeKind.Int(64, false):
+                        if fn_.body.has and fn_.body.value != None:
+                            match fn_.body.value.kind:
+                                case HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _) | HirExprKind.EnumLit(_, _, _):
+                                    fn_tail_into_u64_option_ctor = true
+                                case _: ()
+                    case _: ()
+            case _: ()
         # Pick the threaded type first and keep the two-arm value `if`
         # below: this is a hot site, and an if/elif over `LocalId?` arms is
         # the construct class this bug doc is about.
         var tail_block_expected: HirType = tail_return_type
-        if fn_tail_conditional_into_plain_tuple or fn_tail_array_lit_into_u8:
+        if fn_tail_conditional_into_plain_tuple or fn_tail_array_lit_into_u8 or fn_tail_into_result:
             tail_block_expected = tail_plain_expected
-        val result = if fn_tail_conditional_into_plain_tuple or fn_returns_bool or fn_tail_conditional_into_scalar_optional or fn_tail_int_literal_into_float or fn_tail_into_trait or fn_tail_array_lit_into_u8:
+        val result = if fn_tail_conditional_into_plain_tuple or fn_returns_bool or fn_tail_conditional_into_scalar_optional or fn_tail_int_literal_into_float or fn_tail_into_trait or fn_tail_array_lit_into_u8 or fn_tail_into_result or fn_tail_into_u64_option_ctor:
             self.lower_block_expected(fn_.body, tail_block_expected)
         else:
             self.lower_block(fn_.body)
@@ -1726,6 +1746,9 @@ impl MirLowering:
         self.plain_object_factory_locals = caller_plain_factory_locals
         self.last_plain_method_factory_name = caller_last_method_factory_name
         self.last_plain_method_factory_local = caller_last_method_factory_local
+        self.push_copy_let_syms = caller_push_copy_lets
+        self.push_chain_copy_depth = caller_push_chain_depth
+        self.push_chain_copied = caller_push_chain_copied
         fn_result
 
     me lower_vulkan_kernel_param_type(param: HirParam) -> MirType:
@@ -2542,7 +2565,19 @@ impl MirLowering:
                             local = packed_u8_local
                             tail_float_coerced = true
                         else:
-                            local = self.lower_expr(value)
+                            var has_expected_enum = false
+                            if val tail_enum_hir = expected_type:
+                                match tail_enum_hir.kind:
+                                    case HirTypeKind.Result(_, _) | HirTypeKind.Optional(_):
+                                        has_expected_enum = true
+                                    case _: ()
+                            if has_expected_enum:
+                                val prev_expected_enum = self.expected_enum_construct_hir_type
+                                self.expected_enum_construct_hir_type = expected_type
+                                local = self.lower_expr(value)
+                                self.expected_enum_construct_hir_type = prev_expected_enum
+                            else:
+                                local = self.lower_expr(value)
             # A tail match may return/abort on every path. Its reserved result
             # has no definition; never box or otherwise consume it afterward.
             if self.builder.current_block_has_explicit_terminator():

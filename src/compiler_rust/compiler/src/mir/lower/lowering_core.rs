@@ -2789,6 +2789,52 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
+    /// A statically integer HIR type: its MIR value is a RAW integer.
+    pub(super) fn is_int_hir_type(&self, ty: TypeId) -> bool {
+        matches!(
+            ty,
+            TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
+        ) || self
+            .type_registry
+            .is_some_and(|tr| matches!(tr.get(ty), Some(crate::hir::HirType::Int { .. })))
+    }
+
+    /// Box a key/index by its HIR type for a runtime call that reads a TAGGED
+    /// `RuntimeValue` (`rt_get`, `rt_dict_get`): u64 losslessly, other ints
+    /// with `BoxInt`, bool with `rt_value_bool`. Anything else is passed
+    /// as-is: a float key is stored raw, and an untyped value is already a
+    /// `RuntimeValue`.
+    pub(super) fn box_runtime_key_by_hir_type(&mut self, key: VReg, ty: TypeId) -> MirLowerResult<VReg> {
+        if ty == TypeId::U64 {
+            return self.box_u64_runtime_value(key);
+        }
+        if ty == TypeId::BOOL {
+            return self.with_func(|func, current_block| {
+                let boxed = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(boxed),
+                    target: CallTarget::from_name("rt_value_bool"),
+                    args: vec![key],
+                });
+                boxed
+            });
+        }
+        if !matches!(
+            ty,
+            TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32
+        ) {
+            return Ok(key);
+        }
+        self.with_func(|func, current_block| {
+            let boxed = func.new_vreg();
+            func.block_mut(current_block)
+                .unwrap()
+                .instructions
+                .push(MirInst::BoxInt { dest: boxed, value: key });
+            boxed
+        })
+    }
+
     /// Box a full-width unsigned integer before it crosses an erased
     /// `RuntimeValue` boundary. `BoxInt` only preserves signed 61-bit values;
     /// using it for u64 also lets low payload bits masquerade as value tags.

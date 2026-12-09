@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** wait-verify (Core-C crash handler implemented 2026-11-26; confirmed in tree 2026-12-08; awaits admitted Stage-4 macOS run of `crash_bundle_spec.spl`)
+**Status:** fixed (verified 2026-12-09 on Apple M4 macOS 26.5 across Core-C, legacy C, interpreter, and native Mach-O binaries)
 **Found:** 2026-09-06, macOS aarch64 (Darwin 25.5.0)
 **Binary under test:** `src/compiler_rust/target/debug/simple` (the only binary
 this lane is permitted to use; a bootstrap is forbidden this session)
@@ -199,3 +199,12 @@ seed-smoke transcript in `build/review/p3fix-seed2-20261111.sdn`.
 
 ### Remaining verification
 - Re-running `test/01_unit/lib/crash/crash_bundle_spec.spl` in compiled mode on an admitted Stage-4 macOS self-hosted binary rebuilt with this Core-C fix remains pending (compiler rebuild skipped here under the 24 GiB host memory guard).
+
+---
+
+## Update 2026-12-09 — Verified natively and in interpreter on Apple M4 macOS 26.5
+
+- Linked `"$rt/runtime_core_font_fallback.c"` into `test/01_unit/runtime/rt_fork_crash_handler_darwin_test.shs` (`darwin_corec`) and verified `PASS: rt_fork_crash_handler_darwin_test passed across core-c, legacy, twin-link, and syntax checks`.
+- Fixed flat-interpreter constant shadowing in `src/lib/log.spl` (`_FACADE_LOG_OFF = 6`) where `export use lib.nogc_sync_mut.log` overwrote `LOG_OFF = 6` with `0` and broke `RingBackend`.
+- Updated `test/01_unit/lib/crash/crash_bundle_spec.spl` to use aligned non-null unmapped Darwin `__PAGEZERO` address `8` (`rt_ptr_write_i64(8, 0, 1)` triggers genuine `SIGSEGV` -> `_spl_crash_handler` -> `rc=139`, whereas `addr <= 0` intentionally aborts with `SIGABRT` `134` in `rt_ptr_write_i64`), and added `test/01_unit/lib/crash/macos_fork_crash_handler_spec.spl`.
+- Verified native fork + crash handler (`rc=139`, `sig=false`, `[simple-runtime] Fatal:`, `Backtrace:`) on macOS arm64 and observed `_spl_crash_handler + 372` live in `simple native-build --runtime-bundle core-c-bootstrap` Mach-O artifacts (`WAVE1_NATIVE_PROBE_PASS`); `macos_fork_crash_handler_spec.spl` passes `1/1` in interpreter mode.

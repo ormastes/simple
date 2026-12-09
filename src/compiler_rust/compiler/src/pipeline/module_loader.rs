@@ -132,6 +132,7 @@ thread_local! {
 /// for missing/unreadable dirs (and caches that), matching the previous
 /// `fs::read_dir(dir).ok()` behaviour where any error meant "no entries".
 fn cached_read_dir(dir: &Path) -> Rc<Vec<(String, PathBuf)>> {
+    record_scan_dir_dep(dir, false);
     if let Some(entries) = PIPELINE_DIR_LISTING_CACHE.with(|cache| cache.borrow().get(dir).cloned()) {
         return entries;
     }
@@ -496,7 +497,8 @@ fn resolve_from_stdlib_root(root: &Path, parts: &[String], use_stmt: &UseStmt) -
         counters.stdlib_root_calls += 1;
         c.set(counters);
     });
-    if let Some(hit) = STDLIB_ROOT_CACHE.with(|cache| cache.borrow().as_ref().and_then(|map| map.get(&key).cloned())) {
+    if let Some((hit, deps)) = STDLIB_ROOT_CACHE.with(|cache| cache.borrow().as_ref().and_then(|map| map.get(&key).cloned())) {
+        merge_scan_deps(&deps);
         return hit;
     }
     LAZY_SCAN_COUNTERS.with(|c| {
@@ -504,12 +506,22 @@ fn resolve_from_stdlib_root(root: &Path, parts: &[String], use_stmt: &UseStmt) -
         counters.stdlib_root_misses += 1;
         c.set(counters);
     });
-    let resolved = resolve_from_stdlib_root_uncached(root, parts, use_stmt);
-    STDLIB_ROOT_CACHE.with(|cache| {
-        if let Some(map) = cache.borrow_mut().as_mut() {
-            map.insert(key, resolved.clone());
-        }
-    });
+    let cache_active = STDLIB_ROOT_CACHE.with(|cache| cache.borrow().is_some());
+    let (resolved, deps) = if cache_active {
+        let _dep_scope = ScanDepScope::enter();
+        let resolved = resolve_from_stdlib_root_uncached(root, parts, use_stmt);
+        (resolved, Some(Rc::new(_dep_scope.take_deps())))
+    } else {
+        (resolve_from_stdlib_root_uncached(root, parts, use_stmt), None)
+    };
+    if let Some(deps) = deps {
+        merge_scan_deps(&deps);
+        STDLIB_ROOT_CACHE.with(|cache| {
+            if let Some(map) = cache.borrow_mut().as_mut() {
+                map.insert(key, (resolved.clone(), deps));
+            }
+        });
+    }
     resolved
 }
 
@@ -2208,10 +2220,13 @@ thread_local! {
     /// none; the JIT lane never defers one.
     static DEFERRED_LAZY_NAMES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// JIT lane: every `use lazy` the current deferring load left unloaded,
-    /// with its importer's directory. On demand, the part of their trees the
-    /// closure lacks is scanned for its top-level names and for items with an
-    /// effect no name shows ([`DeferredLazyLoad::deferred_names`]).
-    static DEFERRED_LAZY_TARGETS: RefCell<Vec<(UseStmt, PathBuf)>> = const { RefCell::new(Vec::new()) };
+    /// with its key and importer's directory. On demand, the part of their
+    /// trees the closure lacks is scanned for its top-level names and for items
+    /// with an effect no name shows ([`DeferredLazyLoad::deferred_names`]).
+    static DEFERRED_LAZY_TARGETS: RefCell<Vec<DeferredLazyEntry>> = const { RefCell::new(Vec::new()) };
+    /// JIT lane: deferred `use lazy` imports that must be loaded eagerly
+    /// during [`load_module_with_imports_reloading_lazy`] (#916).
+    static DEFERRED_FORCE_EAGER: RefCell<HashSet<DeferredLazyKey>> = RefCell::new(HashSet::new());
     /// JIT lane: modules the current deferring load parsed.
     static DEFERRED_PASS_PARSES: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
     /// Set during `load_module_with_imports_reusing_parses`: these modules
@@ -2219,10 +2234,53 @@ thread_local! {
     static REUSE_DEFERRED_PASS_PARSES: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
 }
 
+/// Identifies a specific `use lazy` statement in a specific importer file so
+/// selective reload (#916) can promote only the imports that need loading.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DeferredLazyKey {
+    importer: PathBuf,
+    span_start: usize,
+    span_end: usize,
+    path_segments: Vec<String>,
+    target_key: String,
+}
+
+#[derive(Clone)]
+struct DeferredLazyEntry {
+    key: DeferredLazyKey,
+    use_stmt: UseStmt,
+    dir: PathBuf,
+    binding_names: Vec<String>,
+}
+
+fn format_import_target_key(target: &ImportTarget) -> String {
+    match target {
+        ImportTarget::Glob => "*".to_string(),
+        ImportTarget::Single(name) => format!("S({name})"),
+        ImportTarget::Aliased { name, alias } => format!("A({name}->{alias})"),
+        ImportTarget::Group(items) => {
+            let inner: Vec<String> = items.iter().map(format_import_target_key).collect();
+            format!("G({})", inner.join(","))
+        }
+    }
+}
+
+fn deferred_lazy_key(importer: &Path, use_stmt: &UseStmt) -> DeferredLazyKey {
+    DeferredLazyKey {
+        importer: importer.to_path_buf(),
+        span_start: use_stmt.span.start,
+        span_end: use_stmt.span.end,
+        path_segments: use_stmt.path.segments.clone(),
+        target_key: format_import_target_key(&use_stmt.target),
+    }
+}
+
 fn defer_lazy_import(use_stmt: &UseStmt, importer: &Path) -> bool {
     use_stmt.is_lazy
         && DEFER_LAZY_IMPORTS.with(std::cell::Cell::get)
-        && !(DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(std::cell::Cell::get) && importer_names_lazy_binding(use_stmt, importer))
+        && !(DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(std::cell::Cell::get)
+            && (DEFERRED_FORCE_EAGER.with(|set| !set.borrow().is_empty() && set.borrow().contains(&deferred_lazy_key(importer, use_stmt)))
+                || importer_names_lazy_binding(use_stmt, importer)))
 }
 
 /// Does the importer's own text name a name this `use lazy` brings in (an
@@ -2293,69 +2351,584 @@ fn lazy_scan_full() -> bool {
 /// pairs, `file` a display path and `at` its `file:line` (or an import).
 pub type LazyEagerCauses = Vec<(String, String)>;
 
+#[derive(Clone, Default)]
+struct ScanDeps {
+    dirs: HashMap<PathBuf, bool>,
+    used_cwd: bool,
+}
+
+thread_local! {
+    static SCAN_DEP_STACK: RefCell<Vec<ScanDeps>> = const { RefCell::new(Vec::new()) };
+    static BATCH_FLUSH_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ScanDepScope {
+    taken: bool,
+}
+
+impl ScanDepScope {
+    fn enter() -> Self {
+        crate::fs_probe::push_probe_parent_scope();
+        SCAN_DEP_STACK.with(|stack| stack.borrow_mut().push(ScanDeps::default()));
+        Self { taken: false }
+    }
+
+    fn take_deps(mut self) -> ScanDeps {
+        self.taken = true;
+        let probed = crate::fs_probe::pop_probe_parent_scope();
+        let mut deps = SCAN_DEP_STACK.with(|stack| stack.borrow_mut().pop().unwrap_or_default());
+        for dir in probed {
+            deps.dirs.entry(dir).or_insert(false);
+        }
+        deps
+    }
+}
+
+impl Drop for ScanDepScope {
+    fn drop(&mut self) {
+        if !self.taken {
+            let _ = crate::fs_probe::pop_probe_parent_scope();
+            SCAN_DEP_STACK.with(|stack| {
+                let _ = stack.borrow_mut().pop();
+            });
+        }
+    }
+}
+
+fn record_scan_dir_dep(dir: &Path, include_spl_stamps: bool) {
+    SCAN_DEP_STACK.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        let Some(top) = stack.last_mut() else {
+            return;
+        };
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        top.dirs
+            .entry(dir.to_path_buf())
+            .and_modify(|v| *v |= include_spl_stamps)
+            .or_insert(include_spl_stamps);
+    });
+}
+
+fn record_scan_used_cwd() {
+    SCAN_DEP_STACK.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        if let Some(top) = stack.last_mut() {
+            top.used_cwd = true;
+        }
+    });
+}
+
+fn merge_scan_deps(deps: &ScanDeps) {
+    SCAN_DEP_STACK.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        let Some(top) = stack.last_mut() else {
+            return;
+        };
+        for (dir, include_spl) in &deps.dirs {
+            top.dirs
+                .entry(dir.clone())
+                .and_modify(|v| *v |= *include_spl)
+                .or_insert(*include_spl);
+        }
+        top.used_cwd |= deps.used_cwd;
+    });
+}
+
+fn fnv1a_hash_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_hash_bytes(0xcbf29ce484222325, bytes)
+}
+
+fn system_time_parts(t: std::time::SystemTime) -> Option<(i64, u32)> {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => Some((d.as_secs() as i64, d.subsec_nanos())),
+        Err(e) => {
+            let d = e.duration();
+            Some((-(d.as_secs() as i64), d.subsec_nanos()))
+        }
+    }
+}
+
+fn dir_listing_hash(dir: &Path, include_spl_stamps: bool) -> u64 {
+    let key = (dir.to_path_buf(), include_spl_stamps);
+    if let Some(hit) = DIR_HASH_CACHE.with(|c| c.borrow().as_ref().and_then(|m| m.get(&key).copied())) {
+        return hit;
+    }
+    let hash = match fs::read_dir(dir) {
+        Err(_) => 0x9e37_79b9_7f4a_7c15 ^ (include_spl_stamps as u64),
+        Ok(entries) => {
+            let mut items: Vec<(Vec<u8>, u8, Option<(i64, u32, u64, u64)>)> = Vec::new();
+            let now = std::time::SystemTime::now();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_bytes = name.to_string_lossy().into_owned().into_bytes();
+                let tag = match entry.file_type() {
+                    Ok(ft) if ft.is_dir() => 0,
+                    Ok(ft) if ft.is_file() => 1,
+                    Ok(ft) if ft.is_symlink() => 2,
+                    _ => 3,
+                };
+                let stamp = if include_spl_stamps
+                    && tag == 1
+                    && name_bytes.ends_with(b".spl")
+                    && name_bytes.as_slice() != b"__init__.spl"
+                    && name_bytes.as_slice() != b"mod_stub.spl"
+                {
+                    let ep = entry.path();
+                    fs::metadata(&ep)
+                        .ok()
+                        .and_then(|m| {
+                            let modified = m.modified().ok()?;
+                            let (s, ns) = system_time_parts(modified)?;
+                            let racy = now
+                                .duration_since(modified)
+                                .map_or(true, |age| age < std::time::Duration::from_secs(2));
+                            let ch = if racy {
+                                fs::read(&ep).ok().map_or(0, |b| fnv1a_64(&b))
+                            } else {
+                                0
+                            };
+                            Some((s, ns, m.len(), ch))
+                        })
+                } else {
+                    None
+                };
+                items.push((name_bytes, tag, stamp));
+            }
+            items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let mut h = 0xcbf29ce484222325u64;
+            h = fnv1a_hash_bytes(h, &(items.len() as u64).to_le_bytes());
+            for (name, tag, stamp) in items {
+                h = fnv1a_hash_bytes(h, &(name.len() as u32).to_le_bytes());
+                h = fnv1a_hash_bytes(h, &name);
+                h = fnv1a_hash_bytes(h, &[tag]);
+                if let Some((s, ns, len, ch)) = stamp {
+                    h = fnv1a_hash_bytes(h, &[1]);
+                    h = fnv1a_hash_bytes(h, &s.to_le_bytes());
+                    h = fnv1a_hash_bytes(h, &ns.to_le_bytes());
+                    h = fnv1a_hash_bytes(h, &len.to_le_bytes());
+                    h = fnv1a_hash_bytes(h, &ch.to_le_bytes());
+                } else {
+                    h = fnv1a_hash_bytes(h, &[0]);
+                }
+            }
+            h
+        }
+    };
+    DIR_HASH_CACHE.with(|c| {
+        if let Some(map) = c.borrow_mut().as_mut() {
+            map.insert(key, hash);
+        }
+    });
+    hash
+}
+
+fn compiler_scan_fingerprint() -> u64 {
+    static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let base = *BASE.get_or_init(|| {
+        let mut h = 0xcbf29ce484222325u64;
+        h = fnv1a_hash_bytes(h, env!("CARGO_PKG_VERSION").as_bytes());
+        let cfg = format!("{:?}", crate::pipeline::cfg_strip::cfg_target());
+        h = fnv1a_hash_bytes(h, cfg.as_bytes());
+        let mut rt_names: Vec<&str> = runtime_function_names().iter().copied().collect();
+        rt_names.sort_unstable();
+        for name in rt_names {
+            h = fnv1a_hash_bytes(h, name.as_bytes());
+            h = fnv1a_hash_bytes(h, b"\0");
+        }
+        for name in crate::mir::ast_reachability::IMPLICIT_METHODS {
+            h = fnv1a_hash_bytes(h, name.as_bytes());
+            h = fnv1a_hash_bytes(h, b"\0");
+        }
+        h
+    });
+    base ^ fnv1a_64(crate::stdlib_variant::active_simd_tier_name().as_bytes())
+}
+
+const LAZY_SCAN_CACHE_MAGIC: &[u8; 8] = b"SLZSCAN1";
+const LAZY_SCAN_CACHE_MAX_ENTRIES: usize = 4096;
+
+#[derive(Clone)]
+struct CachedScanEntry {
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    len: u64,
+    content_hash: u64,
+    used_cwd: Option<String>,
+    names: Vec<String>,
+    imports: Vec<String>,
+    eager: bool,
+    eager_line: Option<usize>,
+    unclosed: bool,
+    dir_deps: Vec<(String, bool, u64)>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct LazyScanDiskCache {
+    loaded_path: Option<PathBuf>,
+    loaded_fingerprint: u64,
+    entries: HashMap<String, CachedScanEntry>,
+    dirty: bool,
+    seq: u64,
+}
+
+static LAZY_SCAN_DISK_CACHE: std::sync::OnceLock<std::sync::Mutex<LazyScanDiskCache>> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LAZY_SCAN_CACHE_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+fn lazy_scan_cache_file_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_LAZY_SCAN_CACHE_DIR.with(|d| d.borrow().clone()) {
+        return Some(dir.join("lazy_tree_scan_v1.bin"));
+    }
+    if let Ok(val) = std::env::var("SIMPLE_LAZY_SCAN_CACHE") {
+        if matches!(val.as_str(), "0" | "false" | "off") {
+            return None;
+        }
+    }
+    if let Ok(dir) = std::env::var("SIMPLE_LAZY_SCAN_CACHE_DIR") {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir).join("lazy_tree_scan_v1.bin"));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("simple").join("lazy_tree_scan_v1.bin"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        if !home.is_empty() {
+            return Some(PathBuf::from(home).join(".cache").join("simple").join("lazy_tree_scan_v1.bin"));
+        }
+    }
+    Some(std::env::temp_dir().join("simple_cache").join("lazy_tree_scan_v1.bin"))
+}
+
+fn read_u8(buf: &[u8], cur: &mut usize) -> Option<u8> {
+    let b = *buf.get(*cur)?;
+    *cur += 1;
+    Some(b)
+}
+
+fn read_u32(buf: &[u8], cur: &mut usize) -> Option<u32> {
+    let slice: [u8; 4] = buf.get(*cur..*cur + 4)?.try_into().ok()?;
+    *cur += 4;
+    Some(u32::from_le_bytes(slice))
+}
+
+fn read_u64(buf: &[u8], cur: &mut usize) -> Option<u64> {
+    let slice: [u8; 8] = buf.get(*cur..*cur + 8)?.try_into().ok()?;
+    *cur += 8;
+    Some(u64::from_le_bytes(slice))
+}
+
+fn read_i64(buf: &[u8], cur: &mut usize) -> Option<i64> {
+    let slice: [u8; 8] = buf.get(*cur..*cur + 8)?.try_into().ok()?;
+    *cur += 8;
+    Some(i64::from_le_bytes(slice))
+}
+
+fn read_str(buf: &[u8], cur: &mut usize) -> Option<String> {
+    let len = read_u32(buf, cur)? as usize;
+    let slice = buf.get(*cur..*cur + len)?;
+    *cur += len;
+    std::str::from_utf8(slice).ok().map(str::to_string)
+}
+
+fn read_str_vec(buf: &[u8], cur: &mut usize) -> Option<Vec<String>> {
+    let count = read_u32(buf, cur)? as usize;
+    let mut out = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        out.push(read_str(buf, cur)?);
+    }
+    Some(out)
+}
+
+fn write_str(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn write_str_vec(out: &mut Vec<u8>, items: &[String]) {
+    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    for s in items {
+        write_str(out, s);
+    }
+}
+
+fn decode_lazy_scan_cache(bytes: &[u8], expected_fp: u64) -> Option<HashMap<String, CachedScanEntry>> {
+    if bytes.len() < 20 || &bytes[..8] != LAZY_SCAN_CACHE_MAGIC {
+        return None;
+    }
+    let mut cur = 8usize;
+    let fp = read_u64(bytes, &mut cur)?;
+    if fp != expected_fp {
+        return None;
+    }
+    let count = read_u32(bytes, &mut cur)? as usize;
+    let mut entries = HashMap::with_capacity(count.min(LAZY_SCAN_CACHE_MAX_ENTRIES));
+    for _ in 0..count {
+        let path = read_str(bytes, &mut cur)?;
+        let mtime_secs = read_i64(bytes, &mut cur)?;
+        let mtime_nanos = read_u32(bytes, &mut cur)?;
+        let len = read_u64(bytes, &mut cur)?;
+        let content_hash = read_u64(bytes, &mut cur)?;
+        let used_cwd = match read_u8(bytes, &mut cur)? {
+            0 => None,
+            _ => Some(read_str(bytes, &mut cur)?),
+        };
+        let eager = read_u8(bytes, &mut cur)? != 0;
+        let eager_line = match read_u32(bytes, &mut cur)? {
+            u32::MAX => None,
+            n => Some(n as usize),
+        };
+        let unclosed = read_u8(bytes, &mut cur)? != 0;
+        let names = read_str_vec(bytes, &mut cur)?;
+        let imports = read_str_vec(bytes, &mut cur)?;
+        let dep_count = read_u32(bytes, &mut cur)? as usize;
+        let mut dir_deps = Vec::with_capacity(dep_count.min(256));
+        for _ in 0..dep_count {
+            let dir = read_str(bytes, &mut cur)?;
+            let spl = read_u8(bytes, &mut cur)? != 0;
+            let h = read_u64(bytes, &mut cur)?;
+            dir_deps.push((dir, spl, h));
+        }
+        let last_used = read_u64(bytes, &mut cur)?;
+        entries.insert(
+            path,
+            CachedScanEntry {
+                mtime_secs,
+                mtime_nanos,
+                len,
+                content_hash,
+                used_cwd,
+                names,
+                imports,
+                eager,
+                eager_line,
+                unclosed,
+                dir_deps,
+                last_used,
+            },
+        );
+    }
+    Some(entries)
+}
+
+fn encode_lazy_scan_cache(fp: u64, entries: &HashMap<String, CachedScanEntry>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(entries.len() * 256 + 32);
+    out.extend_from_slice(LAZY_SCAN_CACHE_MAGIC);
+    out.extend_from_slice(&fp.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (path, entry) in entries {
+        write_str(&mut out, path);
+        out.extend_from_slice(&entry.mtime_secs.to_le_bytes());
+        out.extend_from_slice(&entry.mtime_nanos.to_le_bytes());
+        out.extend_from_slice(&entry.len.to_le_bytes());
+        out.extend_from_slice(&entry.content_hash.to_le_bytes());
+        match &entry.used_cwd {
+            None => out.push(0),
+            Some(cwd) => {
+                out.push(1);
+                write_str(&mut out, cwd);
+            }
+        }
+        out.push(u8::from(entry.eager));
+        out.extend_from_slice(&entry.eager_line.map_or(u32::MAX, |n| n as u32).to_le_bytes());
+        out.push(u8::from(entry.unclosed));
+        write_str_vec(&mut out, &entry.names);
+        write_str_vec(&mut out, &entry.imports);
+        out.extend_from_slice(&(entry.dir_deps.len() as u32).to_le_bytes());
+        for (dir, spl, h) in &entry.dir_deps {
+            write_str(&mut out, dir);
+            out.push(u8::from(*spl));
+            out.extend_from_slice(&h.to_le_bytes());
+        }
+        out.extend_from_slice(&entry.last_used.to_le_bytes());
+    }
+    out
+}
+
+fn ensure_lazy_scan_cache_loaded(state: &mut LazyScanDiskCache, cache_path: &Path, fp: u64) {
+    if state.loaded_path.as_deref() == Some(cache_path) && state.loaded_fingerprint == fp {
+        return;
+    }
+    state.loaded_path = Some(cache_path.to_path_buf());
+    state.loaded_fingerprint = fp;
+    state.dirty = false;
+    state.entries = fs::read(cache_path)
+        .ok()
+        .and_then(|bytes| decode_lazy_scan_cache(&bytes, fp))
+        .unwrap_or_default();
+    state.seq = state.entries.values().map(|e| e.last_used).max().unwrap_or(0);
+}
+
+fn flush_lazy_scan_disk_cache() {
+    let Some(cache_path) = lazy_scan_cache_file_path() else {
+        return;
+    };
+    let Some(lock) = LAZY_SCAN_DISK_CACHE.get() else {
+        return;
+    };
+    let Ok(mut state) = lock.lock() else {
+        return;
+    };
+    if !state.dirty || state.loaded_path.as_deref() != Some(cache_path.as_path()) {
+        return;
+    }
+    if state.entries.len() > LAZY_SCAN_CACHE_MAX_ENTRIES {
+        let mut by_age: Vec<(u64, String)> = state
+            .entries
+            .iter()
+            .map(|(k, v)| (v.last_used, k.clone()))
+            .collect();
+        by_age.sort_unstable_by_key(|(used, _)| *used);
+        let drop_count = state.entries.len().saturating_sub(LAZY_SCAN_CACHE_MAX_ENTRIES * 3 / 4);
+        for (_, key) in by_age.into_iter().take(drop_count) {
+            state.entries.remove(&key);
+        }
+    }
+    let bytes = encode_lazy_scan_cache(state.loaded_fingerprint, &state.entries);
+    state.dirty = false;
+    drop(state);
+    if let Some(parent) = cache_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let seq = LAZY_SCAN_DISK_CACHE
+        .get()
+        .and_then(|l| l.lock().ok().map(|mut s| { s.seq += 1; s.seq }))
+        .unwrap_or(0);
+    let tmp = cache_path.with_extension(format!("tmp.{}.{}", std::process::id(), seq));
+    if fs::write(&tmp, &bytes).is_ok() {
+        if fs::rename(&tmp, &cache_path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// What [`scan_deferred_lazy_trees_per_import`] found across the deferred
+/// `use lazy` statements, preserving per-import ownership for selective reload
+/// (#916).
+pub struct DeferredLazyScan {
+    pub tree_names_by_import: Vec<(DeferredLazyKey, HashSet<String>)>,
+    pub deferred_names: HashSet<String>,
+    pub eager_keys: Vec<DeferredLazyKey>,
+    pub causes: LazyEagerCauses,
+    pub all_names: HashSet<String>,
+}
+
 /// The top-level names of the part of the deferred `use lazy` trees that
-/// `closure` (the modules the load flattened) lacks: `Ok`, or `Err` with the
-/// names of the files it could read when some module there must be loaded
-/// although nothing names it (see [`scan_lazy_tree_file`]), with every
-/// cause as `(file, file:line)` (display paths). Text only: a deferred module
-/// is never parsed. A file with a bracket still open at the end does not
-/// parse: it is read as broken and unused, not as a cause.
-fn scan_deferred_lazy_trees(
-    imports: &[(UseStmt, PathBuf)],
+/// `closure` (the modules the load flattened) lacks, tracked per deferred
+/// import so selective reload (#916) only promotes the imports that need it.
+fn scan_deferred_lazy_trees_per_import(
+    imports: &[DeferredLazyEntry],
     closure: &HashSet<PathBuf>,
-) -> Result<HashSet<String>, (HashSet<String>, LazyEagerCauses)> {
+) -> DeferredLazyScan {
     // Files in one directory share most imports: resolve each once.
     let _resolve_scope = ResolveUseCacheScope::enter();
+    struct FlushOnDrop(bool);
+    impl Drop for FlushOnDrop {
+        fn drop(&mut self) {
+            BATCH_FLUSH_ACTIVE.with(|f| f.set(self.0));
+            flush_lazy_scan_disk_cache();
+        }
+    }
+    let _flush_guard = FlushOnDrop(BATCH_FLUSH_ACTIVE.with(|f| f.replace(true)));
     let trace = std::env::var("SIMPLE_NATIVE_BUILD_RUST_TRACE").ok().as_deref() == Some("1");
     let started = std::time::Instant::now();
     let stat_misses = crate::fs_probe::STAT_MISSES.load(std::sync::atomic::Ordering::Relaxed);
     LAZY_SCAN_COUNTERS.with(|c| c.set(LazyScanCounters::default()));
     let mut canonicalize_time = std::time::Duration::ZERO;
     let mut files = 0usize;
-    // Every file (or import) that needs the eager load, for the caller.
+    let mut scanned_cache: HashMap<PathBuf, Option<Rc<ScannedFile>>> = HashMap::new();
+    let mut tree_names_by_import: Vec<(DeferredLazyKey, HashSet<String>)> = Vec::new();
+    let mut deferred_names = HashSet::new();
+    let mut eager_keys = Vec::new();
     let mut causes: Vec<(String, String)> = Vec::new();
-    let mut work = Vec::new();
-    for (use_stmt, dir) in imports {
-        match lazy_use_target_files(use_stmt, dir) {
-            Some(files) => work.extend(files),
+    let mut seen_causes: HashSet<(String, String)> = HashSet::new();
+    let mut all_names = HashSet::new();
+
+    for entry in imports {
+        let mut import_names: HashSet<String> = entry.binding_names.iter().cloned().collect();
+        let mut import_eager = false;
+        let mut work = Vec::new();
+        match lazy_use_target_files(&entry.use_stmt, &entry.dir) {
+            Some(targets) => work.extend(targets),
             None => {
-                let dir = crate::display_path::display_path(dir);
-                causes.push((dir.clone(), format!("an unresolved `use lazy` in {dir}")));
+                import_eager = true;
+                let dir = crate::display_path::display_path(&entry.dir);
+                let cause = (dir.clone(), format!("an unresolved `use lazy` in {dir}"));
+                if seen_causes.insert(cause.clone()) {
+                    causes.push(cause);
+                }
             }
         }
-    }
-    let mut names = HashSet::new();
-    let mut seen_spelled: HashSet<PathBuf> = HashSet::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    while let Some(path) = work.pop() {
-        if !seen_spelled.insert(path.clone()) {
-            continue;
-        }
-        let canonicalizing = std::time::Instant::now();
-        let path = path.canonicalize().unwrap_or(path);
-        canonicalize_time += canonicalizing.elapsed();
-        if closure.contains(&path) || !seen.insert(path.clone()) {
-            continue;
-        }
-        files += 1;
-        let file = crate::display_path::display_path(&path);
-        // An unscannable file forces the reload; the walk goes on so that,
-        // if the reload fails, the names of the rest still guard the prune.
-        let Some(scanned) = scan_lazy_tree_file(&path) else {
-            causes.push((file.clone(), format!("{file} (unreadable)")));
-            continue;
-        };
-        if scanned.eager {
-            let at = format!("{file}:{}", scanned.eager_line.map_or("impl or use".to_string(), |line| line.to_string()));
-            if trace {
-                eprintln!("[rust-jit] use lazy scan eager: {at}");
+        let mut seen_spelled: HashSet<PathBuf> = HashSet::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        while let Some(path) = work.pop() {
+            if !seen_spelled.insert(path.clone()) {
+                continue;
             }
-            causes.push((file, at));
-        } else if scanned.unclosed && trace {
-            eprintln!("[rust-jit] use lazy scan broken (bracket open at the end): {file}");
+            let canonicalizing = std::time::Instant::now();
+            let path = path.canonicalize().unwrap_or(path);
+            canonicalize_time += canonicalizing.elapsed();
+            if closure.contains(&path) || !seen.insert(path.clone()) {
+                continue;
+            }
+            let scanned = if let Some(cached) = scanned_cache.get(&path) {
+                cached.clone()
+            } else {
+                files += 1;
+                let res = scan_lazy_tree_file(&path).map(Rc::new);
+                scanned_cache.insert(path.clone(), res.clone());
+                res
+            };
+            let file = crate::display_path::display_path(&path);
+            let Some(scanned) = scanned else {
+                import_eager = true;
+                let cause = (file.clone(), format!("{file} (unreadable)"));
+                if seen_causes.insert(cause.clone()) {
+                    causes.push(cause);
+                }
+                continue;
+            };
+            if scanned.eager {
+                import_eager = true;
+                let at = format!("{file}:{}", scanned.eager_line.map_or("impl or use".to_string(), |line| line.to_string()));
+                let cause = (file, at);
+                if seen_causes.insert(cause.clone()) {
+                    if trace {
+                        eprintln!("[rust-jit] use lazy scan eager: {}", cause.1);
+                    }
+                    causes.push(cause);
+                }
+            } else if scanned.unclosed && trace {
+                eprintln!("[rust-jit] use lazy scan broken (bracket open at the end): {file}");
+            }
+            import_names.extend(scanned.names.iter().cloned());
+            work.extend(scanned.imports.iter().cloned());
         }
-        names.extend(scanned.names);
-        work.extend(scanned.imports);
+        all_names.extend(import_names.iter().cloned());
+        if import_eager {
+            eager_keys.push(entry.key.clone());
+        } else {
+            deferred_names.extend(import_names.iter().cloned());
+        }
+        tree_names_by_import.push((entry.key.clone(), import_names));
     }
     if trace {
         let complete = causes.is_empty();
@@ -2363,7 +2936,8 @@ fn scan_deferred_lazy_trees(
         let total = started.elapsed();
         eprintln!(
             "[rust-jit] use lazy scan files={files} complete={complete} total_ms={:.1} resolve_ms={:.1} resolves={} \
-             stdlib_root_calls={} stdlib_root_misses={} stat_misses={} canonicalize_ms={:.1} read_and_lines_ms={:.1}",
+             stdlib_root_calls={} stdlib_root_misses={} stat_misses={} canonicalize_ms={:.1} read_and_lines_ms={:.1} \
+             cache_hits={} cache_misses={}",
             total.as_secs_f64() * 1e3,
             counters.resolve_time.as_secs_f64() * 1e3,
             counters.resolves,
@@ -2372,12 +2946,16 @@ fn scan_deferred_lazy_trees(
             crate::fs_probe::STAT_MISSES.load(std::sync::atomic::Ordering::Relaxed) - stat_misses,
             canonicalize_time.as_secs_f64() * 1e3,
             total.saturating_sub(counters.resolve_time + canonicalize_time).as_secs_f64() * 1e3,
+            counters.cache_hits,
+            counters.cache_misses,
         );
     }
-    if causes.is_empty() {
-        Ok(names)
-    } else {
-        Err((names, causes))
+    DeferredLazyScan {
+        tree_names_by_import,
+        deferred_names,
+        eager_keys,
+        causes,
+        all_names,
     }
 }
 
@@ -2388,6 +2966,8 @@ struct LazyScanCounters {
     resolves: u32,
     stdlib_root_calls: u32,
     stdlib_root_misses: u32,
+    cache_hits: u32,
+    cache_misses: u32,
 }
 
 thread_local! {
@@ -2581,13 +3161,152 @@ struct ScannedFile {
 /// member that is not a plain method, an inline `mod` body, or a column-0
 /// line it does not recognise. `None` only for an unreadable file.
 fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
-    let raw = peek_module_source_text(path).ok()?;
+    let canon_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let meta = fs::metadata(&canon_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    let mtime = modified.and_then(system_time_parts);
+    let cache_info = lazy_scan_cache_file_path().zip(canon_path.to_str().map(str::to_string));
+
+    if let (Some((cache_path, path_key)), Some((mtime_secs, mtime_nanos)), Some(modified_time)) =
+        (&cache_info, mtime, modified)
+    {
+        let fp = compiler_scan_fingerprint();
+        let lock = LAZY_SCAN_DISK_CACHE.get_or_init(|| std::sync::Mutex::new(LazyScanDiskCache::default()));
+        let cached = lock.lock().ok().and_then(|mut state| {
+            ensure_lazy_scan_cache_loaded(&mut state, cache_path, fp);
+            let entry = state.entries.get(path_key).cloned()?;
+            if entry.mtime_secs == mtime_secs && entry.mtime_nanos == mtime_nanos && entry.len == len {
+                state.seq += 1;
+                let seq = state.seq;
+                if let Some(slot) = state.entries.get_mut(path_key) {
+                    slot.last_used = seq;
+                }
+                Some(entry)
+            } else {
+                None
+            }
+        });
+        if let Some(entry) = cached {
+            let cwd_ok = entry.used_cwd.as_deref().is_none_or(|expected| {
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|cwd| cwd.to_str().map(|s| s == expected))
+                    .unwrap_or(false)
+            });
+            let racy_mtime = std::time::SystemTime::now()
+                .duration_since(modified_time)
+                .map_or(true, |age| age < std::time::Duration::from_secs(2));
+            let content_ok = !racy_mtime
+                || peek_module_source_text(&canon_path)
+                    .ok()
+                    .is_some_and(|raw| fnv1a_64(raw.as_bytes()) == entry.content_hash);
+            if cwd_ok
+                && content_ok
+                && entry
+                    .dir_deps
+                    .iter()
+                    .all(|(dir, spl, hash)| dir_listing_hash(Path::new(dir), *spl) == *hash)
+            {
+                LAZY_SCAN_COUNTERS.with(|c| {
+                    let mut counters = c.get();
+                    counters.cache_hits += 1;
+                    c.set(counters);
+                });
+                return Some(ScannedFile {
+                    names: entry.names,
+                    imports: entry.imports.into_iter().map(PathBuf::from).collect(),
+                    eager: entry.eager,
+                    eager_line: entry.eager_line,
+                    unclosed: entry.unclosed,
+                });
+            }
+        }
+    }
+
+    LAZY_SCAN_COUNTERS.with(|c| {
+        let mut counters = c.get();
+        counters.cache_misses += 1;
+        c.set(counters);
+    });
+    let raw = peek_module_source_text(&canon_path).ok()?;
+    let content_hash = fnv1a_64(raw.as_bytes());
+    let dep_scope = ScanDepScope::enter();
+    let scanned = scan_lazy_tree_file_uncached(&canon_path, &raw)?;
+    let deps = dep_scope.take_deps();
+
+    if let (Some((cache_path, path_key)), Some((mtime_secs, mtime_nanos))) = (cache_info, mtime) {
+        let used_cwd = if deps.used_cwd {
+            std::env::current_dir().ok().and_then(|p| p.to_str().map(str::to_string))
+        } else {
+            None
+        };
+        let mut dir_deps: Vec<(String, bool, u64)> = Vec::with_capacity(deps.dirs.len());
+        let mut all_utf8 = !deps.used_cwd || used_cwd.is_some();
+        for (dir, spl) in deps.dirs {
+            let Some(dir_str) = dir.to_str() else {
+                all_utf8 = false;
+                break;
+            };
+            let h = dir_listing_hash(&dir, spl);
+            dir_deps.push((dir_str.to_string(), spl, h));
+        }
+        let mut import_strs: Vec<String> = Vec::with_capacity(scanned.imports.len());
+        if all_utf8 {
+            for imp in &scanned.imports {
+                let Some(s) = imp.to_str() else {
+                    all_utf8 = false;
+                    break;
+                };
+                import_strs.push(s.to_string());
+            }
+        }
+        if all_utf8 {
+            dir_deps.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let fp = compiler_scan_fingerprint();
+            let lock = LAZY_SCAN_DISK_CACHE.get_or_init(|| std::sync::Mutex::new(LazyScanDiskCache::default()));
+            if let Ok(mut state) = lock.lock() {
+                ensure_lazy_scan_cache_loaded(&mut state, &cache_path, fp);
+                state.seq += 1;
+                let seq = state.seq;
+                state.entries.insert(
+                    path_key,
+                    CachedScanEntry {
+                        mtime_secs,
+                        mtime_nanos,
+                        len,
+                        content_hash,
+                        used_cwd,
+                        names: scanned.names.clone(),
+                        imports: import_strs,
+                        eager: scanned.eager,
+                        eager_line: scanned.eager_line,
+                        unclosed: scanned.unclosed,
+                        dir_deps,
+                        last_used: seq,
+                    },
+                );
+                state.dirty = true;
+            }
+            if !BATCH_FLUSH_ACTIVE.with(Cell::get) {
+                flush_lazy_scan_disk_cache();
+            }
+        }
+    }
+
+    Some(scanned)
+}
+
+fn scan_lazy_tree_file_uncached(path: &Path, raw: &str) -> Option<ScannedFile> {
     let stripped;
     let source: &str = if raw.contains("@when") {
-        stripped = crate::pipeline::cfg_strip::strip_os_when_blocks(&raw, &crate::pipeline::cfg_strip::cfg_target()).ok()?;
+        stripped = crate::pipeline::cfg_strip::strip_os_when_blocks(raw, &crate::pipeline::cfg_strip::cfg_target()).ok()?;
         &stripped
     } else {
-        &raw
+        raw
     };
     // Globals of this module whose initializer is a literal: naming one keeps
     // an initializer literal.
@@ -3106,12 +3825,13 @@ pub struct DeferredLazyLoad {
     /// The names bound by the `use lazy` imports left unloaded (entry and
     /// nested modules): aliases and their source names.
     pub binding_names: HashSet<String>,
-    /// Those imports, each with its importer's directory.
-    deferred: Vec<(UseStmt, PathBuf)>,
+    /// Those imports, each with its key, importer's directory, and binding names.
+    deferred: Vec<DeferredLazyEntry>,
     /// The modules the load flattened (only kept when `deferred` is not empty).
     closure: HashSet<PathBuf>,
     /// Every module parsed; hand it to
-    /// [`load_module_with_imports_reusing_parses`] for an eager reload.
+    /// [`load_module_with_imports_reusing_parses`] or
+    /// [`load_module_with_imports_reloading_lazy`] for reload.
     pub parsed: HashSet<PathBuf>,
 }
 
@@ -3119,6 +3839,30 @@ impl DeferredLazyLoad {
     /// Whether any `use lazy` was left unloaded.
     pub fn defers_any(&self) -> bool {
         !self.deferred.is_empty()
+    }
+
+    /// Scan every deferred `use lazy` import's tree, tracking per-import
+    /// names and eager causes so selective reload (#916) only promotes the
+    /// imports that need it.
+    pub fn scan_deferred_imports(&self) -> DeferredLazyScan {
+        if !lazy_scan_full() {
+            if std::env::var("SIMPLE_NATIVE_BUILD_RUST_TRACE").ok().as_deref() == Some("1") {
+                eprintln!("[rust-jit] use lazy scan skipped (SIMPLE_LAZY_SCAN=fast)");
+            }
+            let tree_names_by_import = self
+                .deferred
+                .iter()
+                .map(|entry| (entry.key.clone(), entry.binding_names.iter().cloned().collect()))
+                .collect();
+            return DeferredLazyScan {
+                tree_names_by_import,
+                deferred_names: self.binding_names.clone(),
+                eager_keys: Vec::new(),
+                causes: Vec::new(),
+                all_names: self.binding_names.clone(),
+            };
+        }
+        scan_deferred_lazy_trees_per_import(&self.deferred, &self.closure)
     }
 
     /// Every name the unloaded imports would have brought in: the binding
@@ -3129,19 +3873,12 @@ impl DeferredLazyLoad {
     /// read: the caller must reload eagerly. The `Err` also lists every
     /// `(file, file:line)` (or import) that needs it.
     pub fn deferred_names(&self) -> Result<HashSet<String>, (HashSet<String>, LazyEagerCauses)> {
-        let with_bindings = |mut names: HashSet<String>| {
-            names.extend(self.binding_names.iter().cloned());
-            names
-        };
-        if !lazy_scan_full() {
-            if std::env::var("SIMPLE_NATIVE_BUILD_RUST_TRACE").ok().as_deref() == Some("1") {
-                eprintln!("[rust-jit] use lazy scan skipped (SIMPLE_LAZY_SCAN=fast)");
-            }
-            return Ok(with_bindings(HashSet::new()));
+        let scan = self.scan_deferred_imports();
+        if scan.causes.is_empty() {
+            Ok(scan.all_names)
+        } else {
+            Err((scan.all_names, scan.causes))
         }
-        scan_deferred_lazy_trees(&self.deferred, &self.closure)
-            .map(with_bindings)
-            .map_err(|(names, causes)| (with_bindings(names), causes))
     }
 }
 
@@ -3161,7 +3898,7 @@ fn load_deferring_lazy(
     visited: &mut HashSet<PathBuf>,
     only_unnamed: bool,
 ) -> Result<DeferredLazyLoad, CompileError> {
-    struct Restore(bool, bool, HashSet<String>, Vec<(UseStmt, PathBuf)>, HashSet<PathBuf>);
+    struct Restore(bool, bool, HashSet<String>, Vec<DeferredLazyEntry>, HashSet<PathBuf>);
     impl Drop for Restore {
         fn drop(&mut self) {
             DEFER_LAZY_IMPORTS.with(|flag| flag.set(self.0));
@@ -3188,6 +3925,29 @@ fn load_deferring_lazy(
         deferred,
         parsed: DEFERRED_PASS_PARSES.with(|set| std::mem::take(&mut *set.borrow_mut())),
     })
+}
+
+/// Selective reload of `path` (#916): promotes only the deferred `use lazy`
+/// imports in `force_eager` to eager loads while keeping all other unnamed
+/// `use lazy` imports deferred, reusing `parsed` from prior passes.
+pub fn load_module_with_imports_reloading_lazy(
+    path: &Path,
+    visited: &mut HashSet<PathBuf>,
+    parsed: HashSet<PathBuf>,
+    force_eager: &HashSet<DeferredLazyKey>,
+) -> Result<DeferredLazyLoad, CompileError> {
+    struct Restore(HashSet<PathBuf>, HashSet<DeferredLazyKey>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REUSE_DEFERRED_PASS_PARSES.with(|set| *set.borrow_mut() = std::mem::take(&mut self.0));
+            DEFERRED_FORCE_EAGER.with(|set| *set.borrow_mut() = std::mem::take(&mut self.1));
+        }
+    }
+    let _restore = Restore(
+        REUSE_DEFERRED_PASS_PARSES.with(|set| set.replace(parsed)),
+        DEFERRED_FORCE_EAGER.with(|set| set.replace(force_eager.clone())),
+    );
+    load_deferring_lazy(path, visited, true)
 }
 
 /// Plain eager `load_module_with_imports`, after a deferring load of the same
@@ -4030,6 +4790,7 @@ fn collect_matching_package_sibling_paths(
     let Some(package_dir) = package_init_path.parent() else {
         return Ok(Vec::new());
     };
+    record_scan_dir_dep(package_dir, true);
 
     let mut requested_names = Vec::new();
     requested_import_names(&use_stmt.target, &mut requested_names);
@@ -4232,12 +4993,12 @@ fn load_module_with_imports_internal(
             if let Some(raw) = raw_source {
                 crate::interpreter::shared_source_seed(&path, raw, &source, &module);
             }
-            if DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(std::cell::Cell::get) {
-                DEFERRED_PASS_PARSES.with(|set| set.borrow_mut().insert(path.clone()));
-            }
             module
         }
     };
+    if DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(std::cell::Cell::get) {
+        DEFERRED_PASS_PARSES.with(|set| set.borrow_mut().insert(path.clone()));
+    }
     crate::pipeline::cfg_strip::strip_inactive_cfg_arch_fns(&mut module, target_arch);
     // Private fn names must be known before any importer's flattened top-level
     // initializer runs, and to the JIT lane, which never runs the interpreter
@@ -4291,11 +5052,22 @@ fn load_module_with_imports_internal(
                 // neither resolved nor parsed until first use. JIT lane: log
                 // what it would have brought in, for the reload guard.
                 if DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(std::cell::Cell::get) {
-                    if let Some(names) = lazy_binding_names(use_stmt) {
-                        DEFERRED_LAZY_NAMES.with(|log| log.borrow_mut().extend(names.into_iter().map(str::to_string)));
+                    let binding_names: Vec<String> = lazy_binding_names(use_stmt)
+                        .map(|names| names.into_iter().map(str::to_string).collect())
+                        .unwrap_or_default();
+                    if !binding_names.is_empty() {
+                        DEFERRED_LAZY_NAMES.with(|log| log.borrow_mut().extend(binding_names.iter().cloned()));
                     }
                     let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-                    DEFERRED_LAZY_TARGETS.with(|log| log.borrow_mut().push((use_stmt.clone(), dir)));
+                    let key = deferred_lazy_key(&path, use_stmt);
+                    DEFERRED_LAZY_TARGETS.with(|log| {
+                        log.borrow_mut().push(DeferredLazyEntry {
+                            key,
+                            use_stmt: use_stmt.clone(),
+                            dir,
+                            binding_names,
+                        })
+                    });
                 }
                 items.push(item);
                 continue;
@@ -4551,10 +5323,14 @@ fn load_module_with_imports_internal(
 type ResolveUseKey = (PathBuf, Vec<String>, String);
 
 thread_local! {
-    static RESOLVE_USE_CACHE: RefCell<Option<HashMap<ResolveUseKey, Option<(PathBuf, bool)>>>> = const { RefCell::new(None) };
+    static RESOLVE_USE_CACHE: RefCell<Option<HashMap<ResolveUseKey, (Option<(PathBuf, bool)>, Rc<ScanDeps>)>>> =
+        const { RefCell::new(None) };
     static RESOLVE_USE_CACHE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// See [`resolve_from_stdlib_root`]; lives exactly as long as `RESOLVE_USE_CACHE`.
-    static STDLIB_ROOT_CACHE: RefCell<Option<HashMap<ResolveUseKey, Option<PathBuf>>>> = const { RefCell::new(None) };
+    static STDLIB_ROOT_CACHE: RefCell<Option<HashMap<ResolveUseKey, (Option<PathBuf>, Rc<ScanDeps>)>>> =
+        const { RefCell::new(None) };
+    /// Per-scan directory listing hash memo (#915); lives as long as `RESOLVE_USE_CACHE`.
+    static DIR_HASH_CACHE: RefCell<Option<HashMap<(PathBuf, bool), u64>>> = const { RefCell::new(None) };
 }
 
 struct ResolveUseCacheScope;
@@ -4565,6 +5341,7 @@ impl ResolveUseCacheScope {
             if depth.get() == 0 {
                 RESOLVE_USE_CACHE.with(|cache| *cache.borrow_mut() = Some(HashMap::new()));
                 STDLIB_ROOT_CACHE.with(|cache| *cache.borrow_mut() = Some(HashMap::new()));
+                DIR_HASH_CACHE.with(|cache| *cache.borrow_mut() = Some(HashMap::new()));
             }
             depth.set(depth.get() + 1);
         });
@@ -4579,6 +5356,7 @@ impl Drop for ResolveUseCacheScope {
             if depth.get() == 0 {
                 RESOLVE_USE_CACHE.with(|cache| *cache.borrow_mut() = None);
                 STDLIB_ROOT_CACHE.with(|cache| *cache.borrow_mut() = None);
+                DIR_HASH_CACHE.with(|cache| *cache.borrow_mut() = None);
             }
         });
     }
@@ -4604,15 +5382,26 @@ fn resolve_use_to_path_and_kind(use_stmt: &UseStmt, base: &Path) -> Option<(Path
         ImportTarget::Group(_) | ImportTarget::Glob => String::new(),
     };
     let key: ResolveUseKey = (base.to_path_buf(), segments.clone(), target);
-    if let Some(hit) = RESOLVE_USE_CACHE.with(|cache| cache.borrow().as_ref().and_then(|map| map.get(&key).cloned())) {
+    if let Some((hit, deps)) = RESOLVE_USE_CACHE.with(|cache| cache.borrow().as_ref().and_then(|map| map.get(&key).cloned())) {
+        merge_scan_deps(&deps);
         return hit;
     }
-    let resolved = resolve_use_to_path_and_kind_uncached(use_stmt, base);
-    RESOLVE_USE_CACHE.with(|cache| {
-        if let Some(map) = cache.borrow_mut().as_mut() {
-            map.insert(key, resolved.clone());
-        }
-    });
+    let cache_active = RESOLVE_USE_CACHE.with(|cache| cache.borrow().is_some());
+    let (resolved, deps) = if cache_active {
+        let _dep_scope = ScanDepScope::enter();
+        let resolved = resolve_use_to_path_and_kind_uncached(use_stmt, base);
+        (resolved, Some(Rc::new(_dep_scope.take_deps())))
+    } else {
+        (resolve_use_to_path_and_kind_uncached(use_stmt, base), None)
+    };
+    if let Some(deps) = deps {
+        merge_scan_deps(&deps);
+        RESOLVE_USE_CACHE.with(|cache| {
+            if let Some(map) = cache.borrow_mut().as_mut() {
+                map.insert(key, (resolved.clone(), deps));
+            }
+        });
+    }
     resolved
 }
 
@@ -4684,6 +5473,7 @@ fn resolve_use_to_path_and_kind_uncached(use_stmt: &UseStmt, base: &Path) -> Opt
             current = parent.to_path_buf();
         }
 
+        record_scan_used_cwd();
         if let Some(resolved) = resolve_from_stdlib_fallbacks(
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             Path::new(env!("CARGO_MANIFEST_DIR")),
@@ -4703,8 +5493,11 @@ fn resolve_use_to_path_and_kind_uncached(use_stmt: &UseStmt, base: &Path) -> Opt
             if let Some(resolved) = resolve_parts_from_project_root(&root, parts, use_stmt) {
                 return Some(resolved);
             }
-        } else if let Some(cwd_root) = std::env::current_dir().ok().and_then(|cwd| project_root_ancestor(&cwd)) {
-            return resolve_parts_from_project_root(&cwd_root, parts, use_stmt);
+        } else {
+            record_scan_used_cwd();
+            if let Some(cwd_root) = std::env::current_dir().ok().and_then(|cwd| project_root_ancestor(&cwd)) {
+                return resolve_parts_from_project_root(&cwd_root, parts, use_stmt);
+            }
         }
         None
     };
@@ -5475,6 +6268,158 @@ mod tests {
         let split = load_module_with_imports_deferring_unnamed_lazy(&named, &mut HashSet::new()).expect("split load");
         assert!(split.deferred_names().is_ok_and(|names| names.is_empty()));
         assert_eq!(format!("{:?}", split.module), format!("{eager:?}"));
+    }
+
+    /// #915: `scan_lazy_tree_file` caches results across runs on disk and
+    /// invalidates when the file changes, a probed directory listing changes,
+    /// or a lazy package's sibling file changes.
+    #[test]
+    fn lazy_tree_scan_disk_cache_hits_and_invalidates_on_file_and_dir_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let src_dir = temp.path().join("src");
+        let pkg_dir = src_dir.join("pkg");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(src_dir.join("a.spl"), "pub fn a_fn() -> i64:\n    1\n").unwrap();
+        fs::write(pkg_dir.join("__init__.spl"), "export sym_x\n").unwrap();
+        let sib = pkg_dir.join("sib.spl");
+        fs::write(&sib, "pub fn other() -> i64:\n    1\n").unwrap();
+        let target = src_dir.join("target.spl");
+        fs::write(&target, "use a.{a_fn}\nuse pkg.{sym_x}\n\npub fn t_fn() -> i64:\n    1\n").unwrap();
+        clear_module_source_text_cache();
+        clear_pipeline_dir_listing_cache();
+        crate::fs_probe::clear_fs_probe_cache();
+
+        struct ResetTestCacheDir;
+        impl Drop for ResetTestCacheDir {
+            fn drop(&mut self) {
+                TEST_LAZY_SCAN_CACHE_DIR.with(|d| *d.borrow_mut() = None);
+            }
+        }
+        TEST_LAZY_SCAN_CACHE_DIR.with(|d| *d.borrow_mut() = Some(cache_dir.path().to_path_buf()));
+        let _reset_dir = ResetTestCacheDir;
+
+        // 1. Cold scan -> cache miss, persists to disk.
+        LAZY_SCAN_COUNTERS.with(|c| c.set(LazyScanCounters::default()));
+        let first = scan_lazy_tree_file(&target).expect("first scan");
+        assert!(!first.eager);
+        assert_eq!(first.names, ["t_fn"]);
+        let counters1 = LAZY_SCAN_COUNTERS.with(Cell::get);
+        assert_eq!(counters1.cache_misses, 1);
+        assert_eq!(counters1.cache_hits, 0);
+        assert!(cache_dir.path().join("lazy_tree_scan_v1.bin").is_file());
+
+        // 2. Simulate a fresh run (force reload from disk by dropping in-memory cache).
+        {
+            let lock = LAZY_SCAN_DISK_CACHE.get().expect("disk cache initialized");
+            let mut state = lock.lock().unwrap();
+            state.loaded_path = None;
+            state.entries.clear();
+        }
+        LAZY_SCAN_COUNTERS.with(|c| c.set(LazyScanCounters::default()));
+        let second = scan_lazy_tree_file(&target).expect("second scan");
+        let counters2 = LAZY_SCAN_COUNTERS.with(Cell::get);
+        assert_eq!(counters2.cache_hits, 1, "reloaded from disk cache");
+        assert_eq!(counters2.cache_misses, 0);
+        assert_eq!(second.names, first.names);
+        assert_eq!(second.imports, first.imports);
+        assert_eq!(second.eager, first.eager);
+
+        // 3. Same-length overwrite of target.spl invalidates via racy-mtime content hash.
+        let prev_len = fs::read(&target).unwrap().len();
+        let next_src = "use a.{a_fn}\nuse pkg.{sym_x}\n\npub fn u_fn() -> i64:\n    1\n";
+        assert_eq!(next_src.len(), prev_len);
+        fs::write(&target, next_src).unwrap();
+        clear_module_source_text_cache();
+        LAZY_SCAN_COUNTERS.with(|c| c.set(LazyScanCounters::default()));
+        let third = scan_lazy_tree_file(&target).expect("third scan");
+        assert_eq!(LAZY_SCAN_COUNTERS.with(Cell::get).cache_misses, 1);
+        assert_eq!(third.names, ["u_fn"]);
+
+        // 4. Editing pkg/sib.spl so it now defines `sym_x` invalidates via package dir stamp.
+        fs::write(&sib, "pub fn sym_x() -> i64:\n    2\n").unwrap();
+        clear_module_source_text_cache();
+        LAZY_SCAN_COUNTERS.with(|c| c.set(LazyScanCounters::default()));
+        let fourth = scan_lazy_tree_file(&target).expect("fourth scan");
+        assert_eq!(LAZY_SCAN_COUNTERS.with(Cell::get).cache_misses, 1);
+        assert!(
+            fourth.imports.iter().any(|p| p.ends_with("sib.spl")),
+            "updated sibling must appear in imports: {:?}",
+            fourth.imports
+        );
+
+        // 5. Creating a new shadowing file `pkg.spl` next to `pkg/` invalidates via dir listing hash.
+        let pkg_file = src_dir.join("pkg.spl");
+        fs::write(&pkg_file, "pub fn sym_x() -> i64:\n    3\n").unwrap();
+        clear_pipeline_dir_listing_cache();
+        crate::fs_probe::clear_fs_probe_cache();
+        LAZY_SCAN_COUNTERS.with(|c| c.set(LazyScanCounters::default()));
+        let fifth = scan_lazy_tree_file(&target).expect("fifth scan");
+        assert_eq!(LAZY_SCAN_COUNTERS.with(Cell::get).cache_misses, 1);
+        assert!(
+            fifth.imports.iter().any(|p| p.ends_with("pkg.spl")),
+            "newly created shadowing file must be picked up: {:?}",
+            fifth.imports
+        );
+    }
+
+    /// #916: `scan_deferred_imports` isolates eager causes per import and
+    /// `load_module_with_imports_reloading_lazy` promotes only the requested
+    /// imports while keeping unrelated broken lazy imports deferred.
+    #[test]
+    fn selective_lazy_reload_promotes_only_needed_imports() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join("eff.spl"),
+            "fn side() -> i64:\n    1\n\nG = side()\n\npub fn eff_fn() -> i64:\n    0\n",
+        )
+        .unwrap();
+        fs::write(temp.path().join("used_m.spl"), "pub fn used_fn() -> i64:\n    42\n").unwrap();
+        fs::write(temp.path().join("brk.spl"), "pub fn brk_fn() -> i64:\n    let = = 3\n").unwrap();
+        let entry = temp.path().join("entry.spl");
+        fs::write(
+            &entry,
+            "use lazy eff.{eff_fn}\nuse lazy used_m.{used_fn}\nuse lazy brk.{brk_fn}\n\nfn main() -> i64:\n    0\n",
+        )
+        .unwrap();
+        clear_module_source_text_cache();
+
+        let first = load_module_with_imports_deferring_unnamed_lazy(&entry, &mut HashSet::new()).expect("first load");
+        let scan = first.scan_deferred_imports();
+        assert_eq!(scan.eager_keys.len(), 1, "only eff has an eager cause");
+        assert!(scan.causes.iter().any(|(f, _)| f.ends_with("eff.spl")));
+        assert!(!scan.deferred_names.contains("eff_fn"), "eff is scheduled for reload, not deferred");
+        assert!(scan.deferred_names.contains("used_fn"));
+        assert!(scan.deferred_names.contains("brk_fn"));
+
+        let mut force_eager: HashSet<DeferredLazyKey> = scan.eager_keys.into_iter().collect();
+        let reloaded = load_module_with_imports_reloading_lazy(&entry, &mut HashSet::new(), first.parsed, &force_eager)
+            .expect("selective reload of eff succeeds without parsing brk");
+        assert!(
+            reloaded.module.items.iter().any(|i| matches!(i, Node::Function(f) if f.name == "eff_fn")),
+            "eff_fn was flattened"
+        );
+        assert!(
+            !reloaded.module.items.iter().any(|i| matches!(i, Node::Function(f) if f.name == "brk_fn")),
+            "brk_fn stayed deferred"
+        );
+        let scan2 = reloaded.scan_deferred_imports();
+        assert!(scan2.eager_keys.is_empty());
+
+        // Also promote `used_m` selectively while keeping `brk` deferred.
+        for (k, names) in &scan2.tree_names_by_import {
+            if names.contains("used_fn") {
+                force_eager.insert(k.clone());
+            }
+        }
+        let reloaded2 =
+            load_module_with_imports_reloading_lazy(&entry, &mut HashSet::new(), reloaded.parsed, &force_eager)
+                .expect("selective reload of eff + used_m still keeps brk unparsed");
+        assert!(
+            reloaded2.module.items.iter().any(|i| matches!(i, Node::Function(f) if f.name == "used_fn")),
+            "used_fn was flattened"
+        );
+        assert_eq!(reloaded2.deferred.len(), 1, "only brk remains deferred");
     }
 
     /// Ordering pin for the fix above: a same-named `<pkg>.spl` file next to a

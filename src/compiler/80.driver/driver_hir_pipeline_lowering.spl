@@ -26,7 +26,8 @@ use compiler.driver.cache.driver_hir_source_body_custody_identity_v1.{
 use compiler.driver.cache.driver_hir_source_body_surfaces_v1.{driver_hir_source_body_replay_surfaces_v1}
 use std.io_runtime.{exit, hash_text, env_get_opt}
 use compiler.driver.driver_hir_shard_stage_v1.{DriverHirShardStageV1, driver_hir_shard_stage_write_v1,
-    driver_hir_shard_stage_take_v1, driver_hir_shard_stage_discard_v1}
+    driver_hir_shard_stage_take_v1, driver_hir_shard_stage_discard_v1,
+    driver_hir_shard_stage_should_stage_v1}
 use std.env.{env_get}
 use compiler.driver.driver_log_helpers.{build_trace_enabled, log_build_trace}
 use compiler.driver.driver_types.{CompileContext, driver_native_parsed_module_has_no_runtime_body_v1,
@@ -124,6 +125,7 @@ use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_link_ledger_
 use compiler.driver.driver_build.native_mir_shard_export_v1.{native_mir_shard_export_write_dir_v1}
 use compiler.driver.driver_hir_cache.{hir_cache_interface_only_bodies_dropped_v1,
     hir_cache_note_interface_only_bodies_dropped_v1, hir_cache_symbol_rows_pruned_v1}
+use compiler.driver.driver_frozen_provider_bridge_v1.{driver_ir_shm_coordinator_seal_fpt2_pack_v1}
 use compiler.frontend.aspect_registry.{aspect_registry_claim_keys}
 use compiler.driver.driver_mir_shard_hir_residency_v1.{mir_shard_hir_residency_refusal_v1, mir_shard_interface_hir_flag_v1,
     mir_shard_hir_residency_arm_v1, mir_shard_hir_residency_armed_v1,
@@ -1056,11 +1058,12 @@ impl CompilerDriver:
                     # store: its publisher below needs the same encoded body.
                     if archive_input.is_none():
                         if val body = registration_body:
-                            staged_store = driver_hir_shard_stage_write_v1(hir_shard_queue_dir_v1(),
-                                DriverHirShardStageV1(source_path: source.path,
-                                    cache_key: transaction_cache_key, parser_record: parser_record,
-                                    parser_binding: parser_binding, module_name: body.module_name,
-                                    module_path: body.module_path, digest: body.digest, blob: body.blob))
+                            if driver_hir_shard_stage_should_stage_v1(body.blob.byte_len()):
+                                staged_store = driver_hir_shard_stage_write_v1(hir_shard_queue_dir_v1(),
+                                    DriverHirShardStageV1(source_path: source.path,
+                                        cache_key: transaction_cache_key, parser_record: parser_record,
+                                        parser_binding: parser_binding, module_name: body.module_name,
+                                        module_path: body.module_path, digest: body.digest, blob: body.blob))
                     if not staged_store:
                         if val body = registration_body:
                             stored = hir_cache_store_encoded_in_owned_scope(
@@ -1359,6 +1362,7 @@ impl CompilerDriver:
         var unit_import_interface_loads = 0
         var fpt2_interface_loads = 0
         var fpt2_satisfied_paths: Dict<text, bool> = {}
+        self.ensure_ir_shm_configured_v1()
         val ir_shm_fpt2_active = self.ir_shm_enabled and hir_cache_ir_shm_enabled_v1()
         # One TOTAL wait budget per unit (not per row), so stale claims or
         # mutual imports cost at most this much in all.
@@ -1997,6 +2001,11 @@ impl CompilerDriver:
         self.ctx.hir_modules = phase_hir_modules
         self.ctx.hir_module_count_value = streaming_hir_module_count
         self.ctx.bootstrap_entry_hir = phase_entry_hir
+        if self.ir_shm_enabled and not hir_shard_mode and not hir_unit_mode and self.ctx.error_count_value == 0 and phase_hir_modules.len() > 0:
+            val sealed_fpt2 = driver_ir_shm_coordinator_seal_fpt2_pack_v1(
+                self, phase_hir_modules, self.ctx.native_target)
+            if sealed_fpt2.len() > 0:
+                self.ir_shm_fpt2_pack_paths = sealed_fpt2
         log_phase("phase3:hir:ctx_publish:done modules={streaming_hir_module_count} errors={self.ctx.error_count_value}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
         # Poisoned/error-bearing HIR is deliberately excluded from every
         # downstream aggregate pass. Validate layouts only for a clean phase.

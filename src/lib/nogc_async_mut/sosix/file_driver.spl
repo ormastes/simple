@@ -130,7 +130,9 @@ impl SosixSyncWaitDriver for SosixHostedFileDriver:
         self.service(fs)
         SOSIX_NATIVE_WAIT_SIGNALED
 
-class SosixLinuxUringFileDriver:
+class _SosixNativeDriverCore:
+    expected_backend: text
+    write_open_flags: i64
     handle: i64
     paths: [text]
     read_fds: [i64]
@@ -138,17 +140,23 @@ class SosixLinuxUringFileDriver:
     buffers: [text]
     services: u64
 
-    static fn create() -> SosixLinuxUringFileDriver:
+    static fn create(expected_backend: text, write_open_flags: i64) -> _SosixNativeDriverCore:
         val handle = native_driver_create(64)
         if handle < 0:
-            return SosixLinuxUringFileDriver(handle: -1, paths: [""], read_fds: [-1], rw_fds: [-1], buffers: [""], services: 0u64)
-        if native_driver_backend_name(handle) != "io_uring":
+            return _SosixNativeDriverCore(
+                expected_backend: expected_backend, write_open_flags: write_open_flags,
+                handle: -1, paths: [""], read_fds: [-1], rw_fds: [-1], buffers: [""], services: 0u64)
+        if native_driver_backend_name(handle) != expected_backend:
             native_driver_destroy(handle)
-            return SosixLinuxUringFileDriver(handle: -1, paths: [""], read_fds: [-1], rw_fds: [-1], buffers: [""], services: 0u64)
-        SosixLinuxUringFileDriver(handle: handle, paths: [""], read_fds: [-1], rw_fds: [-1], buffers: [""], services: 0u64)
+            return _SosixNativeDriverCore(
+                expected_backend: expected_backend, write_open_flags: write_open_flags,
+                handle: -1, paths: [""], read_fds: [-1], rw_fds: [-1], buffers: [""], services: 0u64)
+        _SosixNativeDriverCore(
+            expected_backend: expected_backend, write_open_flags: write_open_flags,
+            handle: handle, paths: [""], read_fds: [-1], rw_fds: [-1], buffers: [""], services: 0u64)
 
     fn available() -> bool:
-        self.handle >= 0 and native_driver_backend_name(self.handle) == "io_uring"
+        self.handle >= 0 and native_driver_backend_name(self.handle) == self.expected_backend
 
     fn backend_name() -> text:
         if self.handle < 0: "unavailable" else: native_driver_backend_name(self.handle)
@@ -215,8 +223,7 @@ class SosixLinuxUringFileDriver:
             return self.rw_fds[file_slot]
         if is_read and file_slot < self.read_fds.len() and self.read_fds[file_slot] >= 0:
             return self.read_fds[file_slot]
-        # O_CREAT (64) | O_RDWR (2) = 66 for writes; O_RDONLY (0) for reads retains ENOENT.
-        val flags = if is_read: 0 else: 66
+        val flags = if is_read: 0 else: self.write_open_flags
         val open_op = native_driver_submit_open(self.handle, path, flags, 420)
         val fd = self._wait_result(open_op)
         if fd >= 0:
@@ -287,7 +294,7 @@ class SosixLinuxUringFileDriver:
             fs.complete_taken(taken, 0, transferred)
 
     me service_batch(fs: SosixHostedFs, max_batch: i64) -> i64:
-        """Take up to `max_batch` submissions, submit to io_uring in one batch, and reap completions."""
+        """Take up to `max_batch` submissions, submit to the native ring in one batch, and reap completions."""
         if max_batch <= 0:
             return 0
         val limit = if max_batch > 64: 64 else: max_batch
@@ -420,9 +427,76 @@ class SosixLinuxUringFileDriver:
 
         serviced
 
+class SosixLinuxUringFileDriver:
+    """Linux io_uring SOSIX file driver (writes open O_CREAT|O_RDWR = 66)."""
+    core: _SosixNativeDriverCore
+
+    static fn create() -> SosixLinuxUringFileDriver:
+        SosixLinuxUringFileDriver(core: _SosixNativeDriverCore.create("io_uring", 66))
+
+    fn available() -> bool:
+        self.core.available()
+
+    fn backend_name() -> text:
+        self.core.backend_name()
+
+    me close():
+        self.core.close()
+
+    me open_path(path: text) -> SosixCapabilityRef:
+        self.core.open_path(path)
+
+    me buffer_from(bytes: text) -> SosixBufferRef:
+        self.core.buffer_from(bytes)
+
+    fn buffer_bytes(buffer: SosixBufferRef) -> text:
+        self.core.buffer_bytes(buffer)
+
+    me service(fs: SosixHostedFs) -> bool:
+        self.core.service(fs)
+
+    me service_batch(fs: SosixHostedFs, max_batch: i64) -> i64:
+        self.core.service_batch(fs, max_batch)
+
 impl SosixSyncWaitDriver for SosixLinuxUringFileDriver:
     fn wait_once(fs: SosixHostedFs, operation: SosixOperationId, deadline_ns: u64, attempt: u64) -> u8:
-        self.service(fs)
+        self.core.service(fs)
         SOSIX_NATIVE_WAIT_SIGNALED
 
-export SosixHostedFileDriver, SosixLinuxUringFileDriver, SOSIX_FILE_DRIVER_STATUS_IO
+class SosixMacosKqueueFileDriver:
+    """macOS kqueue + threadpool SOSIX file driver (Darwin O_CREAT|O_RDWR = 514)."""
+    core: _SosixNativeDriverCore
+
+    static fn create() -> SosixMacosKqueueFileDriver:
+        SosixMacosKqueueFileDriver(core: _SosixNativeDriverCore.create("kqueue", 514))
+
+    fn available() -> bool:
+        self.core.available()
+
+    fn backend_name() -> text:
+        self.core.backend_name()
+
+    me close():
+        self.core.close()
+
+    me open_path(path: text) -> SosixCapabilityRef:
+        self.core.open_path(path)
+
+    me buffer_from(bytes: text) -> SosixBufferRef:
+        self.core.buffer_from(bytes)
+
+    fn buffer_bytes(buffer: SosixBufferRef) -> text:
+        self.core.buffer_bytes(buffer)
+
+    me service(fs: SosixHostedFs) -> bool:
+        self.core.service(fs)
+
+    me service_batch(fs: SosixHostedFs, max_batch: i64) -> i64:
+        self.core.service_batch(fs, max_batch)
+
+impl SosixSyncWaitDriver for SosixMacosKqueueFileDriver:
+    fn wait_once(fs: SosixHostedFs, operation: SosixOperationId, deadline_ns: u64, attempt: u64) -> u8:
+        self.core.service(fs)
+        SOSIX_NATIVE_WAIT_SIGNALED
+
+export SosixHostedFileDriver, SosixLinuxUringFileDriver, SosixMacosKqueueFileDriver, SOSIX_FILE_DRIVER_STATUS_IO

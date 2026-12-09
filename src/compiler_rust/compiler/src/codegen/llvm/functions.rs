@@ -234,6 +234,7 @@ fn build_vreg_types(
                         match dotted.rsplit('.').next() {
                             Some("to_float" | "to_f64") => { types_map.insert(*dest, TypeId::F64); }
                             Some("to_f32") => { types_map.insert(*dest, TypeId::F32); }
+                            Some("to_u64") => { types_map.insert(*dest, TypeId::U64); }
                             _ => {}
                         }
                         if dotted.rsplit('.').next().is_some_and(|m| super::super::scalar_float_methods::is_native_unary(m) || super::super::scalar_float_methods::rt_math_unary(m).is_some() || super::super::scalar_float_methods::rt_math_binary(m).is_some()) {
@@ -269,7 +270,13 @@ fn build_vreg_types(
                 MirInst::UnitSaturate { dest, .. } => {
                     types_map.insert(*dest, TypeId::I64);
                 }
-                MirInst::BoxInt { dest, .. } | MirInst::UnboxInt { dest, .. } => {
+                MirInst::BoxInt { dest, .. } => {
+                    // BoxInt produces a tagged RuntimeValue, not a raw i64
+                    // (mirrors instr/body.rs), so erased-index / membership
+                    // boxing helpers and nested BoxInt never double-box it.
+                    types_map.insert(*dest, TypeId::ANY);
+                }
+                MirInst::UnboxInt { dest, .. } => {
                     types_map.insert(*dest, TypeId::I64);
                 }
                 MirInst::BoxFloat { dest, .. } | MirInst::UnboxFloat { dest, .. } => {

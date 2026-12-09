@@ -10,6 +10,25 @@ use std.js.engine.interpreter_types.{js_to_string}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_exec.*
 
+fn run_js_budget_walker(source: text, budget: i64) -> text:
+    val logger = JsLogger.new("js-step-budget-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            val interpreter = JsInterpreter.new(logger)
+            var cache = interpreter.bytecode
+            cache.enabled = false
+            interpreter.bytecode = cache
+            if budget > 0:
+                interpreter.execution_step_budget = budget
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
 fn run_js_budget_bc(source: text, budget: i64) -> text:
     val logger = JsLogger.new("js-step-budget-spec", LogLevel.Error)
     val parser = JsParser.new(source, logger)
@@ -102,6 +121,11 @@ describe "JS execution step watchdog":
 
     it "runs more than 100,000 iterations of one while loop":
         expect(run_js_budget("var i = 0; while (i < 120000) { i = i + 1; } var r = String(i);", 0)).to_equal("120000")
+
+    it "runs more than 100,000 iterations of one do-while loop":
+        expect(run_js_budget_walker("var i = 0; do { i = i + 1; } while (i < 5); var r = String(i);", 0)).to_equal("5")
+        expect(run_js_budget_bc("var i = 0; do { i++; } while (i < 100005); var q = 5; var r = String(i) + ':' + String(q);", 0)).to_equal("100005:5")
+        expect(run_js_budget_walker("var i = 0; do i++; while (i < 3); var r = String(i);", 0)).to_equal("3")
 
     it "reports an exhausted budget as a RangeError, not as a successful script":
         expect(run_js_budget("var r = 'before'; while (true) { } r = 'after';", 5000)).to_equal("ERR: RangeError: Script execution step limit reached")

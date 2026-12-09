@@ -24,6 +24,7 @@ mod object_release_tests;
 mod engine_shape_release_tests;
 mod heap_field_release_tests;
 mod erased_arg_scalar_param_tests;
+mod get_index_decided_in_mir;
 mod int_literal_float_slot_tests;
 mod bdd_matcher_boxing;
 mod bdd_fail_twin;

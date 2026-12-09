@@ -1805,6 +1805,13 @@ impl MirLowering:
                         # `??` is immune to that binding; `.?` is too, so the
                         # presence test is unchanged. Only the bare method call
                         # was affected.
+                        val let_type_is_unannotated = if let_type.?:
+                            val type_value_chk: HirType = let_type ?? HirType(kind: HirTypeKind.Error, span: Span.empty())
+                            match type_value_chk.kind:
+                                case HirTypeKind.Infer(_, _): true
+                                case _: false
+                        else:
+                            true
                         val mir_type: MirType = if let_type.?:
                             val type_value: HirType = let_type ?? HirType(kind: HirTypeKind.Error, span: Span.empty())
                             match type_value.kind:
@@ -1814,10 +1821,24 @@ impl MirLowering:
                             MirType.i64()
 
                         var init_local: LocalId = LocalId(id: 0)
+                        val is_push_copy_let = self.push_copy_let_syms.contains(symbol_value_id)
+                        val push_chain_depth = if is_push_copy_let: self.rsf_pushed_chain_depth_v1(let_init) else: 0
+                        val saved_chain_depth = self.push_chain_copy_depth
+                        val saved_chain_copied = self.push_chain_copied
+                        if push_chain_depth >= 2:
+                            self.push_chain_copy_depth = push_chain_depth
+                            self.push_chain_copied = false
+                        else:
+                            self.push_chain_copy_depth = 0
                         if val init_slot_type = let_type:
                             init_local = self.lower_expr_for_slot(let_init, init_slot_type)
                         else:
                             init_local = self.lower_expr(let_init)
+                        val push_chain_did_copy = push_chain_depth >= 2 and self.push_chain_copied
+                        self.push_chain_copy_depth = saved_chain_depth
+                        self.push_chain_copied = saved_chain_copied
+                        if push_chain_depth >= 2 and not push_chain_did_copy:
+                            self.push_copy_let_syms.remove(symbol_value_id)
                         # An initializer can diverge through every match arm.
                         # Preserve its terminator before any coercion or bind.
                         if self.builder.current_block_has_explicit_terminator():
@@ -2165,6 +2186,8 @@ impl MirLowering:
                             self.local_mir_type_of(init_local) ?? mir_type
                         else if self.local_is_tuple(init_local):
                             self.local_mir_type_of(init_local) ?? mir_type
+                        else if let_type_is_unannotated and (self.local_mir_type_of(init_local) ?? MirType.unit()).kind == MirTypeKind.U64:
+                            self.local_mir_type_of(init_local) ?? mir_type
                         else:
                             mir_type
                         val bf_sym = self.bitfield_value_syms.get(init_local_id)
@@ -2249,7 +2272,8 @@ impl MirLowering:
                             # A place read proven owned and dead afterwards
                             # (mir_array_move.spl, Site A) takes that same
                             # path: the handle moves instead of being copied.
-                            val array_copy = self.maybe_copy_array_value(init_local, effective_type, mir_expr_kind_may_alias_place(let_init.kind) and not initializer_is_short and not initializer_moves and not self.array_move_let_skips_copy(symbol_value_id, let_init) and not self.nested_pattern_slot_let(let_init))
+                            val is_push_copy_single = self.push_copy_let_syms.contains(symbol_value_id) and push_chain_depth < 2
+                            val array_copy = self.maybe_copy_array_value(init_local, effective_type, is_push_copy_single or (mir_expr_kind_may_alias_place(let_init.kind) and not initializer_is_short and not initializer_moves and not self.array_move_let_skips_copy(symbol_value_id, let_init) and not self.nested_pattern_slot_let(let_init)))
                             if val array_copy_local = array_copy:
                                 self.bind_local(symbol_value_id, array_copy_local)
                             else:
@@ -2530,6 +2554,13 @@ impl MirLowering:
                         # -- and every annotated `val x: T` would silently fall to the
                         # `MirType.i64()` default. Nil-guard plus a direct field read is the
                         # repo's compiled-safe representation check for a nullable.
+                        val var_type_is_unannotated = if type_ != None:
+                            val ht_chk: HirType = type_
+                            match ht_chk.kind:
+                                case HirTypeKind.Infer(_, _): true
+                                case _: false
+                        else:
+                            true
                         val mir_type = if type_ != None:
                             # TYPED REBIND BEFORE MATCHING -- load-bearing, not style.
                             # `type_` here is a match-ARM BINDING, which arrives ANY-erased
@@ -2626,6 +2657,8 @@ impl MirLowering:
                         else if has_init and self.local_is_bool(init_local):
                             self.local_mir_type_of(init_local) ?? mir_type
                         else if has_init and self.local_is_tuple(init_local):
+                            self.local_mir_type_of(init_local) ?? mir_type
+                        else if has_init and var_type_is_unannotated and (self.local_mir_type_of(init_local) ?? MirType.unit()).kind == MirTypeKind.U64:
                             self.local_mir_type_of(init_local) ?? mir_type
                         else:
                             mir_type
@@ -3799,22 +3832,38 @@ impl MirLowering:
                         case _: ()
                 case _: ()
         var scalar_optional_slot = false
+        var expected_enum_slot = false
         if value != None and declared != None:
             match declared.kind:
                 case HirTypeKind.Optional(optional_inner):
                     scalar_optional_slot = hir_type_is_plain_scalar(optional_inner)
+                    expected_enum_slot = true
+                case HirTypeKind.Result(_, _):
+                    expected_enum_slot = true
                 case _: ()
-        if scalar_optional_slot:
-            match value.kind:
-                case HirExprKind.If(cond, then_, else_):
-                    if else_ != None:
-                        return self.lower_if(cond, then_, else_, Some(declared))
-                case HirExprKind.IfChain(arms, else_):
-                    if else_ != None:
-                        return self.lower_if_chain(arms, else_, Some(declared))
-                case HirExprKind.MatchCase(scrutinee, arms):
-                    return self.lower_match_case(scrutinee, arms, Some(declared))
-                case _: ()
+        if scalar_optional_slot or (value != None and declared != None and expected_enum_slot):
+            var thread_cond_slot = scalar_optional_slot
+            if not thread_cond_slot:
+                match declared.kind:
+                    case HirTypeKind.Result(_, _): thread_cond_slot = true
+                    case _: ()
+            if thread_cond_slot:
+                match value.kind:
+                    case HirExprKind.If(cond, then_, else_):
+                        if else_ != None:
+                            return self.lower_if(cond, then_, else_, Some(declared))
+                    case HirExprKind.IfChain(arms, else_):
+                        if else_ != None:
+                            return self.lower_if_chain(arms, else_, Some(declared))
+                    case HirExprKind.MatchCase(scrutinee, arms):
+                        return self.lower_match_case(scrutinee, arms, Some(declared))
+                    case _: ()
+        if expected_enum_slot:
+            val prev_expected_enum = self.expected_enum_construct_hir_type
+            self.expected_enum_construct_hir_type = Some(declared)
+            val slot_lowered = self.lower_expr(value)
+            self.expected_enum_construct_hir_type = prev_expected_enum
+            return slot_lowered
         self.lower_expr(value)
 
     me lower_method_call_arg(arg: HirCallArg, param_types: [HirType], param_index: i64) -> LocalId:
