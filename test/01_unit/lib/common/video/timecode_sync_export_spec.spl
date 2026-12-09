@@ -1,0 +1,174 @@
+"""
+## Purpose and audience
+WP-24 timeline/video correctness contract, exact-rational slice: SMPTE
+frame <-> timecode conversion (non-drop and drop-frame), frame <-> audio
+sample alignment, and raw export round trips (Y4M video, WAV audio) on the
+existing media owner (`std.common.media`, `std.common.video.y4m`,
+`std.common.audio.wav_*`). Audience: engineers building a video editor or
+exporter on these primitives.
+## Operator workflow
+bin/simple run test/01_unit/lib/common/video/timecode_sync_export_spec.spl
+## Compatibility and limitations
+All time math is integer rational (fps = fps_num / fps_den, e.g. 29.97 is
+30000/1001); there is no floating point anywhere, so there is no drift over
+any duration. Drop-frame is defined only for 30000/1001 and 60000/1001
+(SMPTE ST 12-1). Audio alignment floors to the sample at or before the
+frame start. Timeline edit operations are a separate known-red probe:
+test/01_unit/lib/common/video/timeline_edit_gap_spec.spl.
+## Verification guidance and troubleshooting
+A failing timecode case names the frame; recompute it with the SMPTE 12M
+drop-frame formula quoted in the `# oracle:` comments.
+"""
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+# @manual_section: video-timeline-contract
+
+use std.spec
+use std.spec.step
+use std.common.media.core.{RationalTimebase, ResourceBudget}
+use std.common.media.pixel.{PixelFormat, ColorMatrix, ColorRange, argb_to_yuv420p}
+use std.common.media.timecode.{Timecode, timecode_from_frame, timecode_to_frame, timecode_text, frame_to_audio_sample}
+use std.common.video.y4m.{Y4mStream, encode_y4m, decode_y4m_bounded}
+use std.common.audio.wav_encode.{encode_wav_pcm16}
+use std.common.audio.wav_decode.{decode_wav}
+
+fn _tc_text(frame: i64, num: i64, den: i64, df: bool) -> text:
+    if val Ok(tc) = timecode_from_frame(frame, num, den, df):
+        return timecode_text(tc)
+    "ERR"
+
+fn _tc_frame(h: i64, m: i64, s: i64, f: i64, df: bool, num: i64, den: i64) -> i64:
+    val tc = Timecode(hours: h, minutes: m, seconds: s, frames: f, drop_frame: df)
+    if val Ok(n) = timecode_to_frame(tc, num, den):
+        return n
+    -1
+
+describe "SMPTE timecode in exact rationals":
+    # oracle: SMPTE ST 12-1 drop-frame at 30000/1001: labels ;00 and ;01 are
+    # skipped at the start of every minute except minutes divisible by 10, so
+    # frame = 30*(3600h + 60m + s) + f - 2*(totalMinutes - totalMinutes/10)
+    it "drop-frame 00:01:00;02 is frame 1800 and 00:10:00;00 is frame 17982":
+        # @req REQ-WP24-001
+        # @capture(statistics): drop-frame anchor frames
+        step("Convert the two SMPTE anchor timecodes to frames at 30000/1001")
+        # oracle: 1800 + 2 - 2*(1 - 0) = 1800
+        expect(_tc_frame(0, 1, 0, 2, true, 30000, 1001)).to_equal(1800)
+        # oracle: 18000 - 2*(10 - 1) = 17982
+        expect(_tc_frame(0, 10, 0, 0, true, 30000, 1001)).to_equal(17982)
+        step("Convert the anchor frames back to drop-frame text")
+        expect(_tc_text(1800, 30000, 1001, true)).to_equal("00:01:00;02")
+        expect(_tc_text(1799, 30000, 1001, true)).to_equal("00:00:59;29")
+        expect(_tc_text(17982, 30000, 1001, true)).to_equal("00:10:00;00")
+
+    it "drop-frame refuses the skipped labels 00:01:00;00 and ;01":
+        # @req REQ-WP24-002
+        step("A label SMPTE drops must not map to any frame")
+        expect(_tc_frame(0, 1, 0, 0, true, 30000, 1001)).to_equal(-1)
+        expect(_tc_frame(0, 1, 0, 1, true, 30000, 1001)).to_equal(-1)
+        # oracle: minute 10 keeps its ;00 label
+        expect(_tc_frame(0, 20, 0, 0, true, 30000, 1001)).to_equal(35964)
+
+    it "one hour of 29.97 drop-frame lands on 01:00:00;00 with zero drift":
+        # @req REQ-WP24-003
+        # @capture(statistics): one-hour drop-frame frame count and wall time
+        step("Frame 107892 is exactly one hour of drop-frame timecode")
+        # oracle: 6 * 17982 = 107892 frames per DF hour
+        expect(_tc_text(107892, 30000, 1001, true)).to_equal("01:00:00;00")
+        expect(_tc_frame(1, 0, 0, 0, true, 30000, 1001)).to_equal(107892)
+        step("Its exact wall time is 107892 * 1001/30000 s = 3599.9964 s")
+        val tb = RationalTimebase(num: 1001, den: 30000)
+        # oracle: 107892 * 1001 * 10^6 / 30000 = 3599996400 us, no remainder
+        expect(tb.ticks_to_micros(107892)).to_equal(3599996400)
+        step("Every 7th frame of the hour round-trips frame -> timecode -> frame")
+        var bad: i64 = 0
+        var f: i64 = 0
+        while f <= 107892:
+            if val Ok(tc) = timecode_from_frame(f, 30000, 1001, true):
+                if val Ok(back) = timecode_to_frame(tc, 30000, 1001):
+                    if back != f:
+                        bad = bad + 1
+                else:
+                    bad = bad + 1
+            else:
+                bad = bad + 1
+            f = f + 7
+        expect(bad).to_equal(0)
+
+    it "non-drop 25 fps and 59.94 drop-frame use their own nominal rates":
+        # @req REQ-WP24-004
+        step("25/1 non-drop: one hour is 90000 frames")
+        expect(_tc_text(90000, 25, 1, false)).to_equal("01:00:00:00")
+        expect(_tc_text(1234, 25, 1, false)).to_equal("00:00:49:09")
+        step("60000/1001 drop-frame drops four labels per minute")
+        # oracle: 60*60 + 4 - 4*(1 - 0) = 3600
+        expect(_tc_frame(0, 1, 0, 4, true, 60000, 1001)).to_equal(3600)
+        expect(_tc_text(3600, 60000, 1001, true)).to_equal("00:01:00;04")
+        step("Drop-frame at an integer rate is refused")
+        expect(_tc_text(10, 25, 1, true)).to_equal("ERR")
+
+describe "audio/video sync in exact rationals":
+    # oracle: sample = floor(frame * fps_den * sample_rate / fps_num)
+    it "frame 100 at 25 fps starts at 48 kHz sample 192000":
+        # @req REQ-WP24-005
+        # @capture(statistics): aligned sample indices
+        step("Align frame 100 of a 25/1 video to 48000 Hz audio")
+        var s: i64 = -1
+        if val Ok(v) = frame_to_audio_sample(100, 25, 1, 48000):
+            s = v
+        expect(s).to_equal(192000)
+        step("Frame 30000 at 30000/1001 is exactly 1001 s = 48048000 samples")
+        var s2: i64 = -1
+        if val Ok(v2) = frame_to_audio_sample(30000, 30000, 1001, 48000):
+            s2 = v2
+        expect(s2).to_equal(48048000)
+        step("Frame 1 at 29.97 floors 1601.6 to 1601")
+        var s3: i64 = -1
+        if val Ok(v3) = frame_to_audio_sample(1, 30000, 1001, 48000):
+            s3 = v3
+        expect(s3).to_equal(1601)
+
+describe "raw export round trips":
+    it "Y4M at 30000:1001 round-trips frame count and header fields":
+        # @req REQ-WP24-006
+        # @capture(statistics): decoded y4m header fields
+        step("Encode three 4x2 4:2:0 frames tagged F30000:1001")
+        val tb = RationalTimebase(num: 1001, den: 30000)
+        val px: [u32] = [0xFF102030u32, 0xFF405060u32, 0xFF708090u32, 0xFFA0B0C0u32, 0xFFD0E0F0u32, 0xFF000000u32, 0xFFFFFFFFu32, 0xFF808080u32]
+        var frames_out: i64 = -1
+        var fnum: i64 = -1
+        var fden: i64 = -1
+        var w: i64 = -1
+        var h: i64 = -1
+        var y0_same = false
+        if val Ok(f0) = argb_to_yuv420p(px, 4, 2, ColorMatrix.BT709, ColorRange.Limited, 0, tb):
+            val stream = Y4mStream(width: 4, height: 2, fps_num: 30000, fps_den: 1001, format: PixelFormat.Yuv420p, frames: [f0, f0, f0])
+            if val Ok(bytes) = encode_y4m(stream):
+                step("Decode and compare header fields and frame count")
+                if val Ok(back) = decode_y4m_bounded(bytes, ResourceBudget.default_budget()):
+                    frames_out = back.frames.len()
+                    fnum = back.fps_num
+                    fden = back.fps_den
+                    w = back.width
+                    h = back.height
+                    y0_same = back.frames[2].y_plane == f0.y_plane
+        expect(frames_out).to_equal(3)
+        expect(fnum).to_equal(30000)
+        expect(fden).to_equal(1001)
+        expect(w).to_equal(4)
+        expect(h).to_equal(2)
+        expect(y0_same).to_equal(true)
+
+    it "WAV PCM16 round-trips sample rate, channels and sample count":
+        # @req REQ-WP24-007
+        step("Encode 4 stereo frames at 48 kHz as PCM16 and decode")
+        val samples: [f32] = [0.0, 0.5, -0.5, 0.25, 1.0, -1.0, 0.0, 0.125]
+        val bytes = encode_wav_pcm16(samples, 2, 48000)
+        var rate: i64 = -1
+        var ch: i64 = -1
+        var n: i64 = -1
+        if val Ok(wav) = decode_wav(bytes):
+            rate = wav.sample_rate
+            ch = wav.channels
+            n = wav.samples.len()
+        expect(rate).to_equal(48000)
+        expect(ch).to_equal(2)
+        expect(n).to_equal(8)
