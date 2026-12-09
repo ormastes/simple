@@ -382,7 +382,7 @@ are test oracles only. Filename/source-string/helper existence is insufficient.
 
 | ID | Obligation and required evidence | State |
 |---|---|---|
-| PKG-01 | Every public alias selects common real manifest/resolve/install semantics, including ambiguous registry import dispatch | Partial. Windows native `pkg`, `install` and `spm install` evidence. Full driver, updated manual and registry import-owner audit remain. |
+| PKG-01 | Every public alias selects common real manifest/resolve/install semantics, including ambiguous registry import dispatch | Partial. Windows native `pkg`, `install` and `snpm install` evidence. Full driver, updated manual and registry import-owner audit remain. |
 | PKG-02 | Installed expected bytes exist; failed download/link/copy never writes successful activation receipt | Partial. Windows native Git/path/signed-payload checks passed. Cross-platform failure and activation matrix remains. |
 | LOCK-01 | Warm/cold Git locks replay same commit after remote branch advances | Windows native cold and existing-view replay evidence. POSIX runtime evidence remains. |
 | LOCK-02 | Frozen input mismatch refuses before solving; offline miss makes no network attempt | Partial. Native frozen input and signed cached-lock refusal cases passed. Full offline no-traffic evidence remains. |
@@ -660,20 +660,20 @@ The first scenario run had revealed rejection of the extended-length staging
 path. Its subsequent run reached activation and then failed its recursive
 receipt lookup. The updated manual uses an independently calculated slot and rooted reads.
 
-## SPM package compatibility evidence
+## SNPM package compatibility evidence
 
-The Windows native `spm install`/`pack` entrypoint at `b931a4389f8` had
+The Windows native `snpm install`/`pack` entrypoint at `b931a4389f8` had
 SHA-256 `b35f87f4dced6f1ddae31830eaf642f2bd6cab2f3e8b49a0e4c8b7dccd09cf56`.
-`test/fixtures/pkg/verify_legacy_install.py --spm-cli` verified canonical JSON
+`test/fixtures/pkg/verify_legacy_install.py --snpm-cli` verified canonical JSON
 and dry-run behavior, rejection of missing frozen locks and duplicate aliases,
 real Git source installation into `spl_modules/`, preservation of the legacy
 lock, refusal of an unbound unscoped selector, and signed offline activation.
 The same executable packed the declared payload. Python's independent tar
 reader verified the exact source inside the resulting gzip/tar archive.
 
-The native fixture invoked the focused entrypoint directly with `spm` in its
+The native fixture invoked the focused entrypoint directly with `snpm` in its
 argument vector. Source dispatch routes those commands there. The full host CLI
-and the unrelated legacy `spm` commands need separate execution evidence.
+and the unrelated legacy `snpm` commands need separate execution evidence.
 The standalone release packager shares the canonical pack API and still
 requires execution qualification through its own entrypoint.
 
@@ -738,7 +738,7 @@ and repeatable throughput/memory measurements remain separate gates.
 The Windows top-level `publish` adapter built from `2491f8254aa`
 (SHA-256 `7b73db122a1a1c2025c29bc32d8c2bd3ec1a8ab6b0173e356706e6118a2699ad`) validated the fixture archive and sidecar and refused an
 invocation without `--dry-run` with a structured rejection. The native test
-invoked the focused adapter with the public argument vector. The SPM publish
+invoked the focused adapter with the public argument vector. The SNPM publish
 alias and full host CLI dispatch still require runtime qualification.
 
 The T32 and RC workflow changes stage drafts, keep a tag bound to the expected
