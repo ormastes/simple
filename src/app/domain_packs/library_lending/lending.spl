@@ -15,7 +15,7 @@ use std.nogc_sync_mut.enterprise_sale.foundation.{
     TenantContext, ActorContext, SessionContext, CommandEnvelope, CommandResult
 }
 use std.nogc_sync_mut.enterprise_booking.booking.{
-    booking_setup, booking_create_resource, booking_hold, booking_confirm, booking_status
+    booking_setup, booking_create_resource, booking_hold, booking_confirm, booking_cancel, booking_status
 }
 use std.nogc_sync_mut.enterprise_gl.gl.{gl_setup, gl_post, GlLine}
 
@@ -32,7 +32,12 @@ fn lend_copy(store: EnterpriseStore, session: SessionContext, tenant: TenantCont
     if hold.reason != "accepted":
         return hold
     val confirm_env = CommandEnvelope(request_id: envelope.request_id + ":confirm", idempotency_key: envelope.idempotency_key + ":confirm", action: "booking.confirm", payload: envelope.payload)
-    booking_confirm(store, session, tenant, who, confirm_env, loan_id, now_epoch)
+    val confirmed = booking_confirm(store, session, tenant, who, confirm_env, loan_id, now_epoch)
+    if confirmed.reason != "accepted" and confirmed.reason != "duplicate-key":
+        # Never leave a live hold blocking the copy when the loan was not made.
+        val release_env = CommandEnvelope(request_id: envelope.request_id + ":release", idempotency_key: envelope.idempotency_key + ":release", action: "booking.cancel", payload: envelope.payload)
+        booking_cancel(store, session, tenant, who, release_env, loan_id)
+    confirmed
 
 fn loan_status(store: EnterpriseStore, tenant_id: text, loan_id: text) -> text:
     booking_status(store, tenant_id, loan_id)

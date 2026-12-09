@@ -5,19 +5,37 @@ Date: 2026-12-09. Slice: `src/lib/nogc_sync_mut/domain_pack/manifest.spl`
 `src/app/domain_packs/library_lending/` (pack.sdn + lending.spl), spec
 `test/01_unit/app/universal_platform/domain_pack_sdk_spec.spl`.
 
-## Gap 1 — no registry row for reservations/booking
+## Gap 1 — registry row for reservations/booking (RESOLVED in review round)
 
-- Where: `config/api/capability_owners.sdn` (no `reservation_booking` row);
-  `src/app/domain_packs/library_lending/pack.sdn` `requires:` names it.
-- Effect: validating library_lending against the LIVE registry yields
-  `DPK-002 unknown capability reservation_booking`. The spec's end-to-end case
-  validates against the live registry plus one explicitly labelled proposed
-  row (`owners_with_proposed_rows`, path existence asserted).
-- Unblock: owner adds
-  `reservation_booking, owned, "src/lib/nogc_sync_mut/enterprise_booking/booking.spl", "src/lib/nogc_async_mut/enterprise_booking", D1`
-  (the async tier dir holds only an `__init__.spl` re-export; owner to confirm
-  it as a non-owner wrapper), then the spec
-  helper drops the proposed row.
+- `config/api/capability_owners.sdn` now carries
+  `reservation_booking, owned, "src/lib/nogc_sync_mut/enterprise_booking/booking.spl", "-", D1`
+  (added on coordinator instruction; the file has no `.csm` seal and is not in
+  `config/check/sdn_seal_policy.sdn`). The e2e case validates against the
+  live registry with no injected row. Open: the async tier dir
+  `src/lib/nogc_async_mut/enterprise_booking/` holds only an `__init__.spl`;
+  the ADR-008 owner should decide whether to list it as a non-owner candidate.
+
+## Review fixes (Fable review of PR #15784) — validator made fail-closed
+
+Each is pinned in `domain_pack_sdk_spec.spl` (REQ-WP25-002/006/007/008):
+- unknown keys (`provide:`, `auth:`, `store:`) refused: `DPK-004 unknown field`;
+- ids canonicalised by ONE rule `capability_id_canonical` (trim + lower-case)
+  shared by `registry_owners` and the validator; a non-canonical id is refused
+  (`DPK-005`) and still matched to its owner for DPK-003;
+- empty / unparsable / table-less registry refused (`DPK-006`), never "nothing
+  owned";
+- duplicate top-level keys (raw-text scan, since the parsed dict is last-wins)
+  and duplicate ids in `requires`/`provides` refused (`DPK-007`); every field
+  is required (`provides` may be `[]`), present-but-empty sections refused;
+- one entry point `domain_pack_load_and_validate` returns parse + validate
+  problems; a scalar `provides: search_fts` is refused (`DPK-001 malformed`);
+- `lend_copy` cancels its own hold when confirm is denied, so no hold leaks.
+  Not spec-covered: with the current roles and caller-supplied time, confirm
+  cannot be denied right after an accepted hold (same role grants both, same
+  overlap check), so the branch is unreachable from a test without
+  sabotaging the booking owner;
+- authorization-negative (viewer: `forbidden` on both workflows, nothing
+  written) and negative-fee (`-5` -> `invalid-record`, journal unchanged) cases.
 
 ## Gap 2 — auth/RBAC policy and record store have no registry ids
 
