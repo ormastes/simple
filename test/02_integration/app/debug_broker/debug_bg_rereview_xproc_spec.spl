@@ -1,0 +1,133 @@
+# @req REQ-SSPEC-APP
+# Fable re-review N-P0-1 / N-P1-2 / N-P1-3, real processes, no fakes and no shell between
+# the spec and `simple` (argv goes straight to process_run / process_spawn_async).
+# N-P0-1: `simple debug --bg app.spl` launches `<simple> run <abs app.spl> --on-assert=debug`;
+#   a failed assertion is seen by a SECOND process as STOPPED at file:line, and `inspect`
+#   shows the operands. Host note: the deployed Windows binary is the Rust seed, which does
+#   not implement --on-assert=debug, so the fixture eprints the ASSERT-RECORD line itself
+#   (as cli_debug_ci_supervisor_spec does) before a real `assert`; the interpreter's own
+#   emission is covered by test/01_unit/app/cli/standalone_run_on_assert_spec.spl.
+# N-P1-2: `--output session` output is readable through `wait --after N` (text + --json).
+# N-P1-3: two concurrent waiters must not make a third `--bg` refuse with "live owner".
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait}
+use std.io_runtime.{host_os, cwd, file_write, file_exists, dir_remove_all, mkdir_p, process_run, process_kill, thread_sleep, env_get, env_set}
+use std.daemon_sdk.lock.{read_daemon_pid, is_daemon_running}
+use app.debug_broker.transport.{broker_config}
+
+val ROOT: text = "build/tmp/debug_rr_xproc_spec"
+val MAIN: text = "src/app/cli_debug/main.spl"
+
+fn simple_bin() -> text:
+    val e = env_get("SIMPLE_BIN") ?? ""
+    if e != "":
+        return e
+    if host_os() == "windows":
+        val local = "{cwd()}/bin/simple.exe"
+        if file_exists(local):
+            return local
+    self_exe_path() ?? "bin/simple"
+
+fn debug_run(args: [text]) -> (text, text, i64):
+    process_run(simple_bin(), ["run", MAIN] + args)
+
+fn line_with(out: text, prefix: text) -> text:
+    for l in out.split("\n"):
+        if l.trim().starts_with(prefix):
+            return l.trim()
+    ""
+
+fn fresh(daemon: text):
+    dir_remove_all("{ROOT}/{daemon}")
+    mkdir_p(ROOT)
+    env_set("SIMPLE_DEBUG_ROOT", ROOT)
+    env_set("CI", "false")
+    env_set("SIMPLE_DEBUG_DAEMON", "")
+    env_set("SIMPLE_DEBUG_SESSION", "")
+
+fn stop_owner(daemon: text):
+    val cfg = broker_config(ROOT, daemon)
+    val owner = read_daemon_pid(cfg.lock_path)
+    file_write("{ROOT}/{daemon}/stop", "1")
+    var waited = 0
+    while waited < 100 and is_daemon_running(cfg.lock_path):
+        thread_sleep(100)
+        waited = waited + 1
+    if is_daemon_running(cfg.lock_path):
+        process_kill(owner)
+
+fn sleeper() -> [text]:
+    if host_os() == "windows":
+        return ["C:/Windows/System32/cmd.exe", "/c", "echo sleeper& ping -n 40 127.0.0.1 >nul& exit 0"]
+    ["/bin/sh", "-c", "echo sleeper; sleep 40"]
+
+describe "simple debug --bg re-review fixes across processes":
+    it "a .spl program whose assert fails is STOPPED at file:line for a second process, and inspect shows the operands":
+        fresh("as")
+        val app = "{cwd()}/{ROOT}/assert_app.spl"
+        file_write(app, "print \"before-assert\"\neprint \"ASSERT-RECORD site=__assert at assert_app.spl:3 thread=main cond=false message=a=3 b=4\"\nassert 3 == 4, \"a=3 b=4\"\nprint \"after-assert\"\n")
+        val a = debug_run(["--bg", "--daemon", "as", app])
+        expect(a.2).to_equal(0)
+        expect(line_with(a.0, "RUNNING")).to_equal("RUNNING as/d1")
+
+        # Process B (independent): waits until the stop generation moves.
+        var stopped = ""
+        var tries = 0
+        while stopped == "" and tries < 12:
+            val w = debug_run(["wait", "as/d1", "--after", "0", "--timeout", "10s"])
+            stopped = line_with(w.0, "STOPPED")
+            tries = tries + 1
+        expect(stopped.starts_with("STOPPED as/d1  stop=1")).to_equal(true)
+
+        # Process C: inspect shows the location and both operands, and points at inspect.
+        val c = debug_run(["inspect", "--session", "as/d1"])
+        expect(c.2).to_equal(0)
+        expect(line_with(c.0, "STOPPED").starts_with("STOPPED as/d1")).to_equal(true)
+        expect(line_with(c.0, "Assert:")).to_equal("Assert: at assert_app.spl:3  cond=false  message=a=3 b=4")
+        val cj = debug_run(["inspect", "--session", "as/d1", "--json"])
+        expect(cj.0.contains("\"location\":\"assert_app.spl:3\"")).to_equal(true)
+        expect(cj.0.contains("\"operands\":[\"false\",\"a=3 b=4\"]")).to_equal(true)
+        stop_owner("as")
+
+    it "wait --after N prints the session-only journal entries as [seq stream] text and as a JSON array":
+        fresh("so")
+        val prog = if host_os() == "windows": ["C:/Windows/System32/cmd.exe", "/c", "echo session-only-line& exit 0"] else: ["/bin/sh", "-c", "echo session-only-line"]
+        val a = debug_run(["--bg", "--daemon", "so", "--output", "session"] + prog)
+        expect(a.2).to_equal(0)
+        expect(file_exists("{ROOT}/so/d1/output.jsonl")).to_equal(false)
+        var got = ""
+        var tries = 0
+        while got == "" and tries < 12:
+            val w = debug_run(["wait", "so/d1", "--after", "0", "--timeout", "10s"])
+            got = line_with(w.0, "[1 stdout]")
+            tries = tries + 1
+        expect(got).to_equal("[1 stdout] session-only-line")
+        val j = debug_run(["wait", "so/d1", "--after", "0", "--timeout", "2s", "--json"])
+        expect(j.0.contains("\"output\":[\{\"seq\":1,\"stream\":\"stdout\",\"text\":\"session-only-line")).to_equal(true)
+        # --after is exclusive: past the last entry nothing is repeated.
+        val past = debug_run(["wait", "so/d1", "--after", "1", "--timeout", "1s"])
+        expect(line_with(past.0, "[1 stdout]")).to_equal("")
+        stop_owner("so")
+
+    it "two concurrent waiters do not make a third --bg refuse a live owner":
+        fresh("cw")
+        val a = debug_run(["--bg", "--daemon", "cw"] + sleeper())
+        expect(a.2).to_equal(0)
+        val owner = read_daemon_pid(broker_config(ROOT, "cw").lock_path)
+        val w1 = process_spawn_async(simple_bin(), ["run", MAIN, "wait", "cw/d1", "--after", "99", "--timeout", "20s"])
+        val w2 = process_spawn_async(simple_bin(), ["run", MAIN, "wait", "cw/d1", "--after", "99", "--timeout", "20s"])
+        expect(w1 > 0).to_equal(true)
+        expect(w2 > 0).to_equal(true)
+        # Let both waiters reach the owner and start looping on wait slices.
+        thread_sleep(8000)
+        val c = debug_run(["--bg", "--daemon", "cw"] + sleeper())
+        expect(c.1.contains("refusing to replace a live owner")).to_equal(false)
+        expect(c.2).to_equal(0)
+        expect(line_with(c.0, "RUNNING")).to_equal("RUNNING cw/d2")
+        expect(read_daemon_pid(broker_config(ROOT, "cw").lock_path)).to_equal(owner)
+        process_wait(w1, 60000)
+        process_wait(w2, 60000)
+        debug_run(["close", "cw/d1"])
+        debug_run(["close", "cw/d2"])
+        stop_owner("cw")

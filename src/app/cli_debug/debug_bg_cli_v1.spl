@@ -4,7 +4,7 @@
 # renderers and the cross-process broker client (owner = debug_owner_main_v1.spl).
 use std.common.json.serializer.{json_escape_string}
 use std.common.debug.contracts_v1.{debug_wire_v1}
-use std.nogc_sync_mut.io_runtime.{env_get_or, file_exists, getpid, time_now_unix_micros, time_now_monotonic_ms}
+use std.nogc_sync_mut.io_runtime.{env_get_or, file_exists, getpid, time_now_unix_micros, time_now_monotonic_ms, cwd}
 use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
 use std.daemon_sdk.lock.{is_daemon_running}
 use app.debug_broker.ids.{qualified_id_grammar_ok, qualified_id_format}
@@ -16,6 +16,7 @@ use app.debug_broker.registry.{registry_root, registry_current}
 use app.debug_broker.transport.{broker_config, broker_call, broker_read_incarnation}
 use app.debug_broker.spawn.{broker_ensure_owner_kind}
 use app.debug_broker.launch_payload.{launch_payload_with_sink}
+use app.debug_broker.output_wire.{OutputEntryV1, output_wire_decode}
 use app.cli_debug.ci_failure_contract_v1.{CiFileSinkV1}
 use app.cli_debug.ci_supervisor_v1.{CiRunSpecV1, ci_supervise_v1}
 
@@ -256,8 +257,25 @@ pub fn debug_output_mode_v1(a: DebugBgArgsV1) -> text:
     "both"
 
 # The launch request: program + run_args travel in the payload (P2: they used to be dropped).
+# A `.spl` program runs under the interpreter with --on-assert=debug (so an assertion becomes a
+# STOPPED target through assert_record_v1), in the canonical standalone-run shape
+# `run <abs.spl> --on-assert=debug [-- args]` (standalone_run.spl). The path is made absolute:
+# the owner may serve launchers from other directories. Executables pass through unchanged.
+pub fn debug_bg_argv_v1(program: text, run_args: [text], simple_exe: text, launcher_cwd: text) -> [text]:
+    if not program.ends_with(".spl"):
+        return [program] + run_args
+    val p = program.replace("\\", "/")
+    val absolute = p.starts_with("/") or (p.byte_len() > 1 and p.substring(1, 2) == ":")
+    val base = launcher_cwd.replace("\\", "/")
+    val path = if absolute: p else: base + "/" + p
+    var argv: [text] = [simple_exe, "run", path, "--on-assert=debug"]
+    if run_args.len() > 0:
+        argv = argv + ["--"] + run_args
+    argv
+
 pub fn debug_launch_request_v1(a: DebugBgArgsV1, daemon: text, rid: text) -> BrokerRequestV1:
-    val payload = launch_payload_with_sink([a.program] + a.run_args, debug_output_mode_v1(a), a.output_file)
+    val argv = debug_bg_argv_v1(a.program, a.run_args, self_exe_path() ?? "bin/simple", cwd())
+    val payload = launch_payload_with_sink(argv, debug_output_mode_v1(a), a.output_file)
     broker_request_v1(rid, "launch", daemon, "", 0, "", 0, 0, 30000,
         debug_wire_v1(rid, daemon, "control", "debug", "launch", "text", payload))
 
@@ -389,6 +407,57 @@ fn with_exit_code(lines: [text], json: bool, rc: i64) -> [text]:
         i = i + 1
     out
 
+fn after_text(s: text, key: text) -> text:
+    val i = s.index_of(key)
+    if i < 0:
+        return ""
+    s.substring(i + key.byte_len())
+
+fn before_text(s: text, key: text) -> text:
+    val i = s.index_of(key)
+    if i < 0:
+        return s
+    s.substring(0, i)
+
+fn strip_nl(t: text) -> text:
+    var s = t
+    if s.ends_with("\n"):
+        s = s.substring(0, s.byte_len() - 1)
+    if s.ends_with("\r"):
+        s = s.substring(0, s.byte_len() - 1)
+    s
+
+# The assert stop (record.core = `assert at <loc> thread=.. cond=.. message=..`) and the journal
+# entries after --after: text gets `Assert:` and `[seq stream] text` lines before `Next:`; JSON
+# gets `stop`-site fields and an `output` array inside the one object.
+fn with_stop_and_output(lines: [text], json: bool, rec: SessionRecordV1, entries: [OutputEntryV1]) -> [text]:
+    val stopped = rec.target == TargetStateV1.Stopped and rec.core.starts_with("assert at ")
+    if lines.len() == 0 or (not stopped and entries.len() == 0):
+        return lines
+    val loc = before_text(after_text(rec.core, " at "), " thread=")
+    val cond = before_text(after_text(rec.core, " cond="), " message=")
+    val msg = after_text(rec.core, " message=")
+    if json:
+        val s = lines[0]
+        var extra = ""
+        if stopped:
+            extra = ",\"location\":" + json_str(loc) + ",\"operands\":" + json_str_list([cond, msg])
+        var parts: [text] = []
+        for e in entries:
+            parts.push("\{\"seq\":{e.seq},\"stream\":" + json_str(e.stream) + ",\"text\":" + json_str(e.text) + "\}")
+        extra = extra + ",\"output\":[" + parts.join(",") + "]"
+        return [s.substring(0, s.byte_len() - 1) + extra + "\}"] + lines[1:]
+    var out: [text] = [lines[0]]
+    if stopped:
+        out.push("Assert: at {loc}  cond={cond}  message={msg}")
+    for e in entries:
+        out.push("[{e.seq} {e.stream}] {strip_nl(e.text)}")
+    var i = 1
+    while i < lines.len():
+        out.push(lines[i])
+        i = i + 1
+    out
+
 pub fn debug_session_out_for_v1(reply: BrokerReplyV1, qid_hint: text, json: bool) -> DebugOutV1:
     if not reply_ok(reply):
         return debug_status_out_v1(reply, qid_hint, json)
@@ -405,6 +474,7 @@ pub fn debug_session_out_for_v1(reply: BrokerReplyV1, qid_hint: text, json: bool
                 word.lower(), qid, reply.cursor, wait_next_v1(qid, word, reply.next_hint))
             if rec.target == TargetStateV1.Exited:
                 lines = with_exit_code(lines, json, rec.exit_code)
+            lines = with_stop_and_output(lines, json, rec, output_wire_decode(reply.output))
             DebugOutV1(code: 0, lines: lines)
 
 pub fn debug_session_out_v1(reply: BrokerReplyV1, json: bool) -> DebugOutV1:

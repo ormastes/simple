@@ -35,6 +35,7 @@ pub struct BrokerReplyV1:
     cursor: i64
     observed_at: i64
     next_hint: text
+    output: text = ""
 
 pub fn broker_request_v1(request_id: text, op: text, daemon: text, sid: text, incarnation: i64,
         core: text, expected_stop_gen: i64, after_cursor: i64, timeout_ms: i64,
@@ -144,6 +145,8 @@ pub fn reply_encode(r: BrokerReplyV1) -> DaemonResponse:
     f["cursor"] = "{r.cursor}"
     f["observed_at"] = "{r.observed_at}"
     f["next_hint"] = r.next_hint
+    if r.output != "":
+        f["output"] = r.output
     match r.record:
         case Some(rec):
             val rf = record_encode(rec)
@@ -163,11 +166,16 @@ pub fn reply_decode(d: DaemonResponse) -> Result<BrokerReplyV1, text>:
         match record_decode(rf):
             case Err(e): return Err(e)
             case Ok(r): rec = Some(r)
-    Ok(broker_reply_v1(d.request_id, status_of(d.status), f["reason"] ?? "", rec,
-        field_i64(f, "cursor"), field_i64(f, "observed_at"), f["next_hint"] ?? ""))
+    Ok(reply_with_output(broker_reply_v1(d.request_id, status_of(d.status), f["reason"] ?? "", rec,
+        field_i64(f, "cursor"), field_i64(f, "observed_at"), f["next_hint"] ?? ""), f["output"] ?? ""))
 
 # A lost ack on a mutation: outcome unknown under the same request id; never a fresh id.
 pub fn reply_from_spool_timeout(req: BrokerRequestV1) -> BrokerReplyV1:
     broker_reply_v1(req.request_id, BrokerStatusV1.OutcomeUnknown,
         "no reply within deadline; request may have been applied", None, 0, 0,
         "simple debug observe {req.daemon}/{req.sid}")
+
+# Journal entries (output_wire-encoded) after the request's cursor, for wait/observe replies.
+pub fn reply_with_output(r: BrokerReplyV1, output: text) -> BrokerReplyV1:
+    BrokerReplyV1(request_id: r.request_id, status: r.status, reason: r.reason, record: r.record,
+        cursor: r.cursor, observed_at: r.observed_at, next_hint: r.next_hint, output: output)
