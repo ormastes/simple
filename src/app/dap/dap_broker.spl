@@ -8,10 +8,9 @@
 #    CLI calls, so a second `simple dap` call talks to the same broker session.
 #  - the inferior proof: live capabilities are advertised only after the program was really
 #    launched through the broker adapter.
-# Status: PARTIAL (R10 minimal). Not yet wired into src/app/dap/main.spl; today its only
-# consumer is test/01_unit/app/dap/dap_broker_spec.spl. Wiring the stdio server onto it is the
-# remaining R10 work.
-use std.io_runtime.{file_exists, read_file_text}
+# Wired: `simple dap broker <launch|capabilities|frames|variables|continue|next>` (main.spl)
+# drives dap_broker_cli_v1; the client record lives at <root>/dap_client between CLI calls.
+use std.io_runtime.{file_exists, read_file_text, file_delete, mkdir_p}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use app.debug_broker.ids.{QualifiedSessionId, DaemonName, qualified_id_format}
 use app.debug_broker.launch_payload.{launch_payload_encode}
@@ -95,3 +94,73 @@ pub fn dap_live_capabilities_v1(proven: bool, base: [text]) -> [text]:
     if proven:
         return base
     []
+
+val DAP_BASE_CAPABILITIES: [text] = ["supportsConfigurationDoneRequest", "supportsEvaluateForHovers"]
+
+pub struct DapCliOutV1:
+    code: i64
+    lines: [text]
+
+fn dap_out(code: i64, lines: [text]) -> DapCliOutV1:
+    DapCliOutV1(code: code, lines: lines)
+
+fn dap_record_path(root: text) -> text:
+    "{root}/dap_client"
+
+fn dap_caps_line(proven: bool) -> text:
+    val caps = dap_live_capabilities_v1(proven, DAP_BASE_CAPABILITIES)
+    if caps.len() == 0:
+        return "capabilities: none (no proven inferior; run `simple dap broker launch <program>`)"
+    val joined = caps.join(",")
+    "capabilities: {joined}"
+
+# `simple dap broker ...`: each call is a separate process; the client record carries the
+# session (daemon, sid, incarnation) and the handle epoch between them.
+pub fn dap_broker_cli_v1(args: [text], root: text) -> DapCliOutV1:
+    if args.len() == 0:
+        return dap_out(2, ["usage: simple dap broker <launch <program> [args]|capabilities|frames|variables <handle>|continue|next>"])
+    val cmd = args[0]
+    val rec = dap_record_path(root)
+    if cmd == "launch":
+        if args.len() < 2:
+            return dap_out(2, ["usage: simple dap broker launch <program> [args]"])
+        var argv: [text] = []
+        var i = 1
+        while i < args.len():
+            argv.push(args[i])
+            i = i + 1
+        mkdir_p(root)
+        if file_exists(rec):
+            file_delete(rec)
+        match dap_preflight_launch_v1("{root}/broker", "dap", argv):
+            case Err(e):
+                return dap_out(1, ["error: inferior not proven: {e}", dap_caps_line(false)])
+            case Ok(proof):
+                val c = dap_client_new_v1("dap", "d1", 1)
+                if not dap_client_save_v1(rec, c):
+                    return dap_out(1, ["error: cannot save client record {rec}", dap_caps_line(false)])
+                return dap_out(0, ["proven {proof.qid} ({proof.state})", dap_caps_line(true)])
+    val loaded = dap_client_load_v1(rec)
+    if cmd == "capabilities":
+        return dap_out(0, [dap_caps_line(loaded.is_some())])
+    if loaded.is_none():
+        return dap_out(1, ["error: no DAP session; run `simple dap broker launch <program>`"])
+    val c = loaded.unwrap()
+    if cmd == "frames":
+        val issued = dap_handles_issue_v1(c)
+        if not dap_client_save_v1(rec, issued.client):
+            return dap_out(1, ["error: cannot save client record {rec}"])
+        return dap_out(0, ["frame {issued.handle}"])
+    if cmd == "variables":
+        if args.len() < 2:
+            return dap_out(2, ["usage: simple dap broker variables <handle>"])
+        val h = args[1].to_int()
+        if h.is_none() or not dap_handle_valid_v1(c, h ?? 0):
+            return dap_out(1, ["error: stale handle {args[1]} (epoch {c.epoch}); request frames again"])
+        return dap_out(0, ["variables {args[1]}: valid in epoch {c.epoch}"])
+    if cmd == "continue" or cmd == "next":
+        val next = dap_client_on_resume_v1(c)
+        if not dap_client_save_v1(rec, next):
+            return dap_out(1, ["error: cannot save client record {rec}"])
+        return dap_out(0, ["{cmd}: handles invalidated (epoch {next.epoch})"])
+    dap_out(2, ["error: unknown dap broker command {cmd}"])
