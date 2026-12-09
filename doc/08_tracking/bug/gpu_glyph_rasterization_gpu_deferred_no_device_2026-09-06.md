@@ -109,3 +109,8 @@ cannot be manufactured on this device-free Windows lane. The `# TODO: [gpu]`
 markers correctly remain TODOs. Grant unchanged: a real-GPU lane (Linux
 Vulkan under RenderDoc, or macOS Metal producing an Xcode `.gputrace`) owns
 closure.
+
+## 2026-12-09 Apple M4 Status Note
+
+- CPU `sfnt_glyf` glyph outline rasterization + GPU atlas upload/blit remains the active implementation (`test/02_integration/rendering/sfnt_glyf_bungee_native_probe.spl` passes natively on Apple M4 with `sfnt_glyf_bungee_native_status=pass width=62 height=72 pixels=4464`).
+- No GPU outline-to-coverage compute/fragment glyph rasterizer or Xcode `.gputrace` capture exists on this branch; **recommended DB status: remain `open`**.

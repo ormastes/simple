@@ -1,0 +1,430 @@
+# ALLOC-SCOPE-001: allocation-capable call reached from a bounded operation
+# without a transient scope on that path.
+#
+# A BOUNDED OPERATION is a function that runs once per coordinator poll round
+# or once per cache-publication callback: whatever it allocates must die with
+# a transient scope, or the long-running owner grows by that much every round.
+# Mark one with the existing lint-attribute form (no new keyword):
+#
+#     @deny(alloc_scope_boundary)   # opted-in boundary: findings are errors
+#     @warn(alloc_scope_boundary)   # opted-in boundary: findings are warnings
+#
+# An unmarked function that opens a transient scope is also checked, at
+# WARNING level, from its first scope-begin onward (a failed begin that falls
+# through into an allocation is the defect class this rule exists for).
+#
+# ANALYSIS (one file, source pattern):
+#   * per-function allocation-effect summary: direct evidence (interpolated
+#     string, container push, array literal, string concatenation, a listed
+#     allocating entry point) or a call to an in-file function whose summary
+#     allocates; a fixed point over the call graph, so recursion terminates
+#     and the diagnostic names the helper chain (`a -> b -> c (detail)`);
+#   * a scope is valid inside `if <begin>():` / `if <scope_var>:` blocks, after
+#     an `if not <begin>(): return ...` guard, and inside a block guarded by a
+#     caller-held owner predicate (`transient_array_scope_state_v1() != 0`,
+#     `<NAME>_HOLD_V1 > 0`); it ends at the first `*scope_end*` call;
+#   * `val s = <begin>()` whose result is never tested, and an
+#     `if not s:` block that does not leave, are failed-begin fall-through
+#     paths: an allocation on them is reported;
+#   * in a MARKED body an out-of-file callee whose effect is unknown fails
+#     closed (reported) unless its name is a scope operation, a promotion, a
+#     release/reset, a clock read or a generation read.
+#
+# UNRESOLVED: callees outside this file are matched by NAME only; the typed,
+# cross-module closure is `compiler.semantics.critical_alloc_closure` (HIR).
+
+use compiler.semantics.lint.perf_loop_lines.{
+    perf_line_snapshot, perf_line_indent, perf_line_code, perf_line_is_fn_header,
+    perf_call_sites, perf_is_ident_byte
+}
+
+# reason: lint finding record — severity flag and 1-based source line, not domain values
+@allow(primitive_api)
+pub struct AllocScopeFinding:
+    code: text
+    deny: bool
+    function_name: text
+    chain: text
+    message: text
+    hint: text
+    line_num: i64
+
+struct AsbLine:
+    line_num: i64
+    indent: i64
+    code: text
+    raw: text
+
+struct AsbFn:
+    name: text
+    line_num: i64
+    level: i64
+    lines: [AsbLine]
+
+pub fn alloc_scope_boundary_rule_name() -> text:
+    "alloc_scope_boundary"
+
+# Out-of-file entry points known to allocate their result.
+pub fn alloc_scope_known_alloc_calls() -> [text]:
+    ["parse_full_frontend", "parse_full_frontend_in_borrowed_scope", "file_read",
+     "file_read_text", "file_read_bytes", "file_read_lines", "dir_list",
+     "process_output", "shell_output"]
+
+fn asb_keywords() -> [text]:
+    ["if", "elif", "while", "for", "not", "and", "or", "return", "match", "in",
+     "val", "var", "print", "assert", "case", "Some", "Ok", "Err", "None"]
+
+fn asb_fn_name(code: text) -> text:
+    var t = code.trim()
+    for prefix in ["pub static fn ", "static fn ", "pub fn ", "fn ", "pub me ", "me "]:
+        if t.starts_with(prefix):
+            t = t.substring(prefix.byte_len(), t.byte_len())
+            var e = 0
+            while e < t.byte_len() and perf_is_ident_byte(t.byte_at(e)):
+                e = e + 1
+            return t.substring(0, e)
+    ""
+
+fn asb_functions(source: text) -> [AsbFn]:
+    var fns: [AsbFn] = []
+    var pending_level = 0
+    var in_fn = false
+    var cur_name = ""
+    var cur_line = 0
+    var cur_indent = 0
+    var cur_level = 0
+    var cur_lines: [AsbLine] = []
+    for cl in perf_line_snapshot(source).lines:
+        val code = perf_line_code(cl.raw)
+        val t = code.trim()
+        if t == "":
+            continue
+        val indent = perf_line_indent(cl.raw)
+        if in_fn and indent <= cur_indent:
+            fns.push(AsbFn(name: cur_name, line_num: cur_line, level: cur_level, lines: cur_lines))
+            in_fn = false
+        if in_fn:
+            cur_lines.push(AsbLine(line_num: cl.line_num, indent: indent, code: code, raw: cl.raw))
+            continue
+        if t.starts_with("@"):
+            if t.contains("alloc_scope_boundary"):
+                if t.starts_with("@deny("):
+                    pending_level = 2
+                elif t.starts_with("@warn("):
+                    pending_level = 1
+            continue
+        if perf_line_is_fn_header(code):
+            in_fn = true
+            cur_name = asb_fn_name(code)
+            cur_line = cl.line_num
+            cur_indent = indent
+            cur_level = pending_level
+            cur_lines = []
+        pending_level = 0
+    if in_fn:
+        fns.push(AsbFn(name: cur_name, line_num: cur_line, level: cur_level, lines: cur_lines))
+    fns
+
+# A `{` inside a double-quoted literal of the raw line.
+fn asb_has_interpolation(raw: text) -> bool:
+    var i = 0
+    var in_str = false
+    val n = raw.byte_len()
+    while i < n:
+        val b = raw.byte_at(i)
+        if in_str:
+            if b == 92:
+                i = i + 2
+                continue
+            if b == 34:
+                in_str = false
+            elif b == 123:
+                return true
+        elif b == 34:
+            in_str = true
+        elif b == 39:
+            # char literal: skip to its closing quote
+            var j = i + 1
+            while j < n and raw.byte_at(j) != 39:
+                if raw.byte_at(j) == 92:
+                    j = j + 1
+                j = j + 1
+            i = j
+        elif b == 35:
+            return false
+        i = i + 1
+    false
+
+fn asb_direct_alloc(code: text, raw: text) -> text:
+    if asb_has_interpolation(raw):
+        return "interpolated string"
+    if code.contains(".push("):
+        return "container push"
+    if code.contains("= [") or code.contains("(["):
+        return "array literal"
+    if code.contains("\" +") or code.contains("+ \""):
+        return "string concatenation"
+    for name in alloc_scope_known_alloc_calls():
+        if perf_call_sites(code, name).len() > 0:
+            return name + "() allocates its result"
+    ""
+
+fn asb_calls(code: text) -> [text]:
+    var out: [text] = []
+    val n = code.byte_len()
+    var i = 0
+    while i < n:
+        val starts = perf_is_ident_byte(code.byte_at(i)) and (i == 0 or not perf_is_ident_byte(code.byte_at(i - 1)))
+        if starts:
+            var e = i
+            while e < n and perf_is_ident_byte(code.byte_at(e)):
+                e = e + 1
+            if e < n and code.byte_at(e) == 40:
+                val name = code.substring(i, e)
+                if not asb_keywords().contains(name) and not out.contains(name):
+                    out.push(name)
+            i = e
+        else:
+            i = i + 1
+    out
+
+fn asb_is_scope_op(name: text) -> bool:
+    name.contains("scope_begin") or name.contains("scope_end") or name.contains("scope_pause") or name.contains("scope_state")
+
+# Names whose effect is non-allocating by convention (scope operations,
+# promotions, releases/resets, clock and generation reads, size queries).
+fn asb_non_alloc_name(name: text) -> bool:
+    if asb_is_scope_op(name) or name.contains("promote") or name.contains("_release_"):
+        return true
+    if name.ends_with("_reset") or name.starts_with("time_now") or name.ends_with("_generation_v1"):
+        return true
+    ["len", "is_some", "is_none", "byte_at", "byte_len", "contains_key", "eprint", "panic"].contains(name)
+
+fn asb_index(names: [text], name: text) -> i64:
+    var i = 0
+    while i < names.len():
+        if names[i] == name:
+            return i
+        i = i + 1
+    -1
+
+fn asb_chain(start: text, names: [text], via: [text], detail: [text]) -> text:
+    var chain = start
+    var cur = start
+    var guard = 0
+    while guard <= names.len():
+        val idx = asb_index(names, cur)
+        if idx < 0:
+            return chain
+        if via[idx] == "":
+            return chain + " (" + detail[idx] + ")"
+        cur = via[idx]
+        chain = chain + " -> " + cur
+        guard = guard + 1
+    chain
+
+fn asb_pop(stack: [i64], indent: i64) -> [i64]:
+    var n = stack.len()
+    while n > 0 and indent <= stack[n - 1]:
+        n = n - 1
+    stack[0:n]
+
+fn asb_first_ident(c: text) -> text:
+    var e = 0
+    while e < c.byte_len() and perf_is_ident_byte(c.byte_at(e)):
+        e = e + 1
+    c.substring(0, e)
+
+fn asb_is_owner_predicate(c: text) -> bool:
+    c.contains("transient_array_scope_state_v1() != 0") or c.contains("_HOLD_V1 > 0")
+
+# "open": the block runs inside a valid scope; "fail": the block is the
+# failed scope-begin path; "none": neither.
+fn asb_cond_kind(cond: text, pending: [text]) -> text:
+    val c = cond.trim()
+    if c.starts_with("not "):
+        val rest = c.substring(4, c.byte_len()).trim()
+        val first = asb_first_ident(rest)
+        if first.contains("scope_begin") or pending.contains(first):
+            return "fail"
+        return "none"
+    val first = asb_first_ident(c)
+    if first.contains("scope_begin") or pending.contains(first):
+        val tail = c.substring(first.byte_len(), c.byte_len()).trim()
+        if tail == "" or tail.starts_with("()") or tail.starts_with("and "):
+            return "open"
+    var all_owner = true
+    for part in c.split(" or "):
+        if not asb_is_owner_predicate(part):
+            all_owner = false
+    if all_owner:
+        return "open"
+    "none"
+
+fn asb_block_leaves(lines: [AsbLine], at: i64) -> bool:
+    val header = lines[at].indent
+    var j = at + 1
+    var first = -1
+    while j < lines.len() and lines[j].indent > header:
+        if first < 0:
+            first = lines[j].indent
+        if lines[j].indent == first:
+            val t = lines[j].code.trim()
+            if t.starts_with("return") or t.starts_with("panic(") or t == "continue" or t == "break":
+                return true
+        j = j + 1
+    false
+
+fn asb_condition(t: text) -> text:
+    var c = t
+    if c.starts_with("elif "):
+        c = c.substring(5, c.byte_len())
+    elif c.starts_with("if "):
+        c = c.substring(3, c.byte_len())
+    c = c.trim()
+    if c.ends_with(":"):
+        c = c.substring(0, c.byte_len() - 1)
+    c
+
+fn asb_line_offense(ln: AsbLine, names: [text], alloc: [bool], via: [text], detail: [text], conservative: bool) -> text:
+    val d = asb_direct_alloc(ln.code, ln.raw)
+    if d != "":
+        return "(" + d + ")"
+    for c in asb_calls(ln.code):
+        val idx = asb_index(names, c)
+        if idx >= 0:
+            if alloc[idx]:
+                return asb_chain(c, names, via, detail)
+        elif conservative and not asb_non_alloc_name(c):
+            return c + " (unresolved callee: allocation effect unknown, fail closed)"
+    ""
+
+fn asb_check_fn(f: AsbFn, names: [text], alloc: [bool], via: [text], detail: [text]) -> [AllocScopeFinding]:
+    var out: [AllocScopeFinding] = []
+    val marked = f.level > 0
+    var started = marked
+    var linear_valid = false
+    var unchecked_begin = false
+    var pending: [text] = []
+    var valid_stack: [i64] = []
+    var fail_stack: [i64] = []
+    var i = 0
+    while i < f.lines.len():
+        val ln = f.lines[i]
+        valid_stack = asb_pop(valid_stack, ln.indent)
+        fail_stack = asb_pop(fail_stack, ln.indent)
+        val t = ln.code.trim()
+        val has_begin = t.contains("scope_begin")
+        if has_begin:
+            started = true
+        if t.contains("scope_end"):
+            linear_valid = false
+            valid_stack = []
+            i = i + 1
+            continue
+        if t.starts_with("if ") or t.starts_with("elif "):
+            val kind = asb_cond_kind(asb_condition(t), pending)
+            if kind == "fail":
+                unchecked_begin = false
+                fail_stack.push(ln.indent)
+                if asb_block_leaves(f.lines, i):
+                    linear_valid = true
+                i = i + 1
+                continue
+            if kind == "open":
+                unchecked_begin = false
+                valid_stack.push(ln.indent)
+                i = i + 1
+                continue
+        if has_begin:
+            if t.starts_with("val ") or t.starts_with("var "):
+                val name = asb_first_ident(t.substring(4, t.byte_len()).trim())
+                pending.push(name)
+            unchecked_begin = true
+            i = i + 1
+            continue
+        if started and not t.starts_with("panic("):
+            val valid = fail_stack.len() == 0 and (linear_valid or valid_stack.len() > 0)
+            if not valid:
+                val chain = asb_line_offense(ln, names, alloc, via, detail, marked)
+                if chain != "":
+                    var why = "with no transient scope enclosing it"
+                    if fail_stack.len() > 0:
+                        why = "on the failed scope-begin path"
+                    elif unchecked_begin:
+                        why = "after a scope-begin whose result is not checked (a failed begin falls through)"
+                    var boundary = "scope-opening function"
+                    if marked:
+                        boundary = "bounded operation"
+                    out.push(AllocScopeFinding(
+                        code: "ALLOC-SCOPE-001",
+                        deny: f.level == 2,
+                        function_name: f.name,
+                        chain: chain,
+                        message: "allocation-capable call reached from " + boundary + " `" + f.name + "` " + why + ": " + chain,
+                        hint: "open a transient scope on every path (`if not transient_scope_begin(): return <scalar>`), end it before returning, and return only scalars or promoted values; a failed begin must not fall through into the allocation",
+                        line_num: ln.line_num))
+        i = i + 1
+    out
+
+pub fn check_alloc_scope_boundary(source: text, file_path: text) -> [AllocScopeFinding]:
+    """Report ALLOC-SCOPE-001 in bounded operations and scope-opening functions."""
+    val _ = file_path
+    val fns = asb_functions(source)
+    var names: [text] = []
+    var detail: [text] = []
+    var alloc: [bool] = []
+    var via: [text] = []
+    var callees: [[text]] = []
+    for f in fns:
+        names.push(f.name)
+    for f in fns:
+        var d = ""
+        var cs: [text] = []
+        for ln in f.lines:
+            if d == "":
+                d = asb_direct_alloc(ln.code, ln.raw)
+            for c in asb_calls(ln.code):
+                if asb_index(names, c) >= 0 and not cs.contains(c):
+                    cs.push(c)
+        detail.push(d)
+        alloc.push(d != "")
+        via.push("")
+        callees.push(cs)
+    # Fixed point: a function allocates when any callee does. Each round marks
+    # at least one function or stops, so recursion terminates.
+    var changed = true
+    while changed:
+        changed = false
+        var k = 0
+        while k < fns.len():
+            if not alloc[k]:
+                for c in callees[k]:
+                    val idx = asb_index(names, c)
+                    if idx >= 0 and idx != k and alloc[idx] and not alloc[k]:
+                        alloc[k] = true
+                        via[k] = c
+                        changed = true
+            k = k + 1
+    var out: [AllocScopeFinding] = []
+    for f in fns:
+        for finding in asb_check_fn(f, names, alloc, via, detail):
+            out.push(finding)
+    out
+
+pub fn alloc_scope_function_allocates(source: text, name: text) -> text:
+    """The allocation summary of one function: its helper chain, or "" when it
+    does not allocate (exposed for the summary spec)."""
+    val fns = asb_functions(source)
+    var probe: [text] = []
+    for f in fns:
+        probe.push(f.name)
+    val idx = asb_index(probe, name)
+    if idx < 0:
+        return ""
+    # Reuse the checker's fixed point through a marked shim function.
+    val shim = source + "\n@warn(alloc_scope_boundary)\nfn __asb_probe__():\n    " + name + "()\n"
+    for finding in check_alloc_scope_boundary(shim, ""):
+        if finding.function_name == "__asb_probe__":
+            return finding.chain
+    ""

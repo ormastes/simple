@@ -639,6 +639,28 @@ uint8_t* rt_alloc_ptrmap(int64_t size, int64_t ptrmap) {
 #define PERSISTENT_RAW_REGISTRY_HASH(ptr) rt_transient_raw_hash(ptr)
 #include "persistent_raw_registry_impl.h"
 
+/* Size word (rt_ptrmap.h encoding) of a PERSISTENT raw block, for the rc
+ * graph walk in runtime_native.c.  1 = registered, 0 = not a persistent raw
+ * block (scope-owned transient raw blocks belong to their scope). */
+int32_t spl_persistent_raw_stored_v1(uintptr_t ptr, uint64_t* stored_out) {
+    size_t stored = 0;
+    if (!rt_persistent_raw_lookup_stored((void*)ptr, &stored)) return 0;
+    if (stored_out) *stored_out = (uint64_t)stored;
+    return 1;
+}
+
+/* Drops a raw block from the persistent registry (rc release claims it under
+ * the heap lifecycle lock, before the block is rt_free'd outside it).
+ * 0 = this thread may not free owner blocks (rt_free would no-op): the block
+ * stays registered and the caller must not free it. */
+int32_t spl_persistent_raw_unregister_v1(uintptr_t ptr) {
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    if (!rt_transient_raw_owner_thread_allows()) return 0;
+#endif
+    rt_persistent_raw_unregister((void*)ptr);
+    return 1;
+}
+
 uint8_t* rt_struct_alloc(int64_t size) {
     if (size <= 0) return NULL;
     uint8_t* ptr = rt_alloc(size);
