@@ -688,7 +688,9 @@ fn _diag_extract_balanced(json: text, start: i64, open_ch: text) -> text:
 # Stored problems are 0-based line and code-point col, the EditorBuffer
 # cursor unit. A line with no location is not a jump target and is skipped.
 # Parsing splits on ":" / " at " / " " only, so no byte offset is mixed with
-# a code-point length. Known limit: an F3 path containing a space.
+# a code-point length. An F3 path containing a space is kept whole when it
+# follows a ": " prefix or is absolute (_diag_f3_path); known limit: an
+# unprefixed RELATIVE F3 path containing a space keeps only its last word.
 # ---------------------------------------------------------------------------
 
 struct DiagBuildLocation:
@@ -774,8 +776,8 @@ pub fn diagnostics_parse_compiler_output(output: text) -> [EditorDiagnostic]:
                 sev = "warning"
             result.push(_diag_build(path, loc, sev, msg))
         elif loc.tail.starts_with(" "):
-            val path = _diag_after_last(head, " ")
-            val prefix = _diag_before_last(head, " ")
+            val path = _diag_f3_path(head)
+            val prefix = _diag_f3_prefix(head)
             var msg = loc.tail.trim()
             var sev = "error"
             if prefix.contains("warning") or msg.starts_with("warning: "):
@@ -784,6 +786,25 @@ pub fn diagnostics_parse_compiler_output(output: text) -> [EditorDiagnostic]:
                 msg = _diag_after_first(msg, ": ")
             result.push(_diag_build(path, loc, sev, msg))
     result
+
+# F3 head "[<prefix>: ]<path>": the path is what follows the last ": " (a
+# prefix always ends in ": "), so a path containing spaces stays whole. With
+# no ": ", an absolute path is the whole trimmed head; otherwise the last
+# space-separated word (a relative path with spaces is ambiguous there).
+fn _diag_f3_path(head: text) -> text:
+    if head.contains(": "):
+        return _diag_after_last(head, ": ")
+    val trimmed = head.trim()
+    if trimmed.starts_with("/"):
+        return trimmed
+    _diag_after_last(head, " ")
+
+fn _diag_f3_prefix(head: text) -> text:
+    if head.contains(": "):
+        return _diag_before_last(head, ": ")
+    if head.trim().starts_with("/"):
+        return ""
+    _diag_before_last(head, " ")
 
 fn _diag_build(path: text, loc: DiagBuildLocation, severity: text, message: text) -> EditorDiagnostic:
     EditorDiagnostic(path: path, line: loc.line - 1, col: loc.col - 1, end_line: loc.line - 1, end_col: loc.col - 1, severity: severity, message: message, source: "build")

@@ -1,0 +1,191 @@
+"""
+## Purpose and audience
+The IDE build runner (WP-09 producer half): `:build` runs the workspace's
+configured build/check command as an argv list (no shell), captures its
+stdout+stderr with a deadline, parses the compiler diagnostics into the
+build Problems, reports the exit status, and replaces the previous build's
+problems atomically. LSP ("live") problems are never touched. Audience:
+editor/IDE authors and operators configuring a build command.
+## Operator workflow
+Set `EditorController.build_argv` (default `["bin/simple", "check"]`) and
+`build_timeout_ms` (default 300000), then `:build` (or palette "Build"),
+then F8 / `:next-problem` to walk the problems.
+## Compatibility and limitations
+The command runs in the editor's working directory; relative paths in its
+output resolve against that directory. A run that times out, or that could
+not be launched, clears the previous build problems (its output is not a
+complete build) and says so in the status line. There is no interactive
+cancel yet: the deadline is the cancel.
+## Verification guidance and troubleshooting
+If a path containing a space shows up truncated to its last word in the
+Problems list, the `path:line:col: message` parser split the path on " ".
+"""
+# @manual_section: ide-build-problems
+
+use std.spec
+use std.editor.core.session.{EditSession}
+use std.editor.services.diagnostics.*
+use app.editor.editor_controller.{EditorController}
+use app.editor.editor_ctrl_diagnostics.*
+use app.editor.commands.{editor_parse_commandline}
+use std.io_runtime.{file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros, env_get_or}
+
+fn fresh_dir(tag: text) -> text:
+    val base = env_get_or("TMPDIR", "/tmp")
+    # Space and non-ASCII in the directory on purpose: argv must carry it intact.
+    val dir = "{base}/gap8 build dé_{tag}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(dir)
+    dir
+
+# A fake build command: prints known diagnostics on both streams, then exits
+# with `code`. Paths are passed as positional args ("$1"/"$2"), never pasted
+# into the script text.
+fn fake_build_script(dir: text, code: i64) -> text:
+    val script = dir + "/fake build.shs"
+    var s = "#!/bin/sh\n"
+    s = s + "echo \"$1:3:5: error: unknown name \\`zz\\`\"\n"
+    s = s + "echo \"warning: W-PAD-001: unused binding\" 1>&2\n"
+    s = s + "echo \"  --> $2:2:1\" 1>&2\n"
+    s = s + "echo \"1 error(s) found\"\n"
+    s = s + "exit {code}\n"
+    file_write(script, s)
+    script
+
+fn sleeper_script(dir: text) -> text:
+    val script = dir + "/slow build.shs"
+    file_write(script, "#!/bin/sh\necho \"$1:1:1: error: partial\"\nsleep 20\n")
+    script
+
+fn open_ctrl() -> EditorController:
+    EditorController.new(EditSession.new())
+
+fn live_diag(path: text) -> EditorDiagnostic:
+    EditorDiagnostic(path: path, line: 0, col: 0, end_line: 0, end_col: 1, severity: "error", message: "live lsp problem", source: "lsp")
+
+fn count_source(ctrl: EditorController, source: text) -> i64:
+    var n = 0
+    for d in ctrl.diagnostic_store.diagnostics:
+        if d.source == source:
+            n = n + 1
+    n
+
+describe "build runner -> build Problems":
+
+    it "runs the configured argv and turns its output into exact problems with the exit status":
+        # @req REQ-WP09-010
+        step("Configure a fake build command whose script path and arguments contain spaces")
+        val dir = fresh_dir("ok")
+        val a = dir + "/src dir/a file.spl"
+        val b = dir + "/b é.spl"
+        dir_create_all(dir + "/src dir")
+        file_write(a, "fn main():\n    val x = 1\n    val y = zz\n")
+        file_write(b, "fn f():\n    val pad = 1\n")
+        var ctrl = open_ctrl()
+        ctrl.build_argv = ["sh", fake_build_script(dir, 1), a, b]
+        ctrl.build_timeout_ms = 30000
+        step("Run the build")
+        val action = ctrl_run_build(ctrl)
+        # @capture(text): status line and build problem rows
+        step("Exit status is reported and both problems are exact (path with spaces kept whole)")
+        # oracle: script exits 1; 2 located diagnostics (line 3 col 5 -> 0-based 2/4; line 2 col 1 -> 1/0)
+        expect(action.status_msg).to_equal("build failed (exit 1): 2 problems")
+        val diags = ctrl.diagnostic_store.diagnostics
+        expect(diags.len()).to_equal(2)
+        expect(diags[0].path).to_equal(a)
+        expect(diags[0].line).to_equal(2)
+        expect(diags[0].col).to_equal(4)
+        expect(diags[0].severity).to_equal("error")
+        expect(diags[0].message).to_equal("unknown name `zz`")
+        expect(diags[1].path).to_equal(b)
+        expect(diags[1].line).to_equal(1)
+        expect(diags[1].col).to_equal(0)
+        expect(diags[1].severity).to_equal("warning")
+        expect(diags[1].message).to_equal("W-PAD-001: unused binding")
+        step("F8 lands on the first problem in the spaced path")
+        ctrl_next_problem(ctrl)
+        expect(ctrl.session.active_buffer().path).to_equal(a)
+        expect(ctrl.session.active_buffer().cursor_row).to_equal(2)
+        dir_remove_all(dir)
+
+    it "reports a clean build as exit 0 and replaces old build problems while keeping live ones":
+        # @req REQ-WP09-011
+        step("Seed one live problem and one stale build problem")
+        val dir = fresh_dir("clean")
+        val clean = dir + "/clean build.shs"
+        file_write(clean, "#!/bin/sh\necho \"0 error(s) found\"\nexit 0\n")
+        var ctrl = open_ctrl()
+        var store = ctrl.diagnostic_store
+        store.set_source_diagnostics(dir + "/x.spl", "lsp", [live_diag(dir + "/x.spl")])
+        ctrl.diagnostic_store = store
+        ctrl_load_build_output(ctrl, dir + "/old.spl:9:9: error: stale\n")
+        expect(count_source(ctrl, "build")).to_equal(1)
+        ctrl.build_argv = ["sh", clean]
+        val action = ctrl_run_build(ctrl)
+        # @capture(text): status line
+        step("Old build problem gone, live problem kept, status names exit 0")
+        expect(action.status_msg).to_equal("build ok (exit 0): 0 problems")
+        expect(count_source(ctrl, "build")).to_equal(0)
+        expect(count_source(ctrl, "lsp")).to_equal(1)
+        dir_remove_all(dir)
+
+    it "kills a build that exceeds its deadline, reports the timeout and clears previous build problems":
+        # @req REQ-WP09-012
+        step("Seed a previous build problem, then run a command that sleeps past a 1 s deadline")
+        val dir = fresh_dir("timeout")
+        var ctrl = open_ctrl()
+        ctrl_load_build_output(ctrl, dir + "/old.spl:9:9: error: stale\n")
+        ctrl.build_argv = ["sh", sleeper_script(dir), dir + "/p.spl"]
+        ctrl.build_timeout_ms = 1000
+        val action = ctrl_run_build(ctrl)
+        # @capture(text): status line
+        step("Timeout reported; partial output is not taken as a build; old problems are gone")
+        expect(action.status_msg).to_equal("build timed out after 1000 ms: build problems cleared")
+        expect(count_source(ctrl, "build")).to_equal(0)
+        dir_remove_all(dir)
+
+    it "reports a command that cannot be launched and clears previous build problems":
+        # @req REQ-WP09-012
+        val dir = fresh_dir("missing")
+        var ctrl = open_ctrl()
+        ctrl_load_build_output(ctrl, dir + "/old.spl:9:9: error: stale\n")
+        ctrl.build_argv = [dir + "/no such build tool"]
+        val action = ctrl_run_build(ctrl)
+        # @capture(text): status line
+        step("Not-run is distinct from a failed build")
+        expect(action.status_msg).to_start_with("build not run: ")
+        expect(action.status_msg).to_end_with(": build problems cleared")
+        expect(count_source(ctrl, "build")).to_equal(0)
+        dir_remove_all(dir)
+
+    it "refuses to run with no configured command and leaves problems alone":
+        # @req REQ-WP09-010
+        var ctrl = open_ctrl()
+        ctrl_load_build_output(ctrl, "/tmp/gap8_old.spl:9:9: error: stale\n")
+        ctrl.build_argv = []
+        val action = ctrl_run_build(ctrl)
+        expect(action.status_msg).to_equal("no build command configured")
+        expect(count_source(ctrl, "build")).to_equal(1)
+
+    it "exposes :build on the command line":
+        # @req REQ-WP09-010
+        val cmd = editor_parse_commandline("build")
+        expect(cmd.name).to_equal("build")
+
+describe "path:line:col: message parsing (generalization)":
+
+    it "keeps an absolute path with spaces whole, with or without a prefix":
+        # @req REQ-WP09-013
+        # oracle: F3 "[<prefix>: ]<path>:<line>:<col>: <message>"; the path is everything after the last ": " of the head
+        val d1 = diagnostics_parse_compiler_output("/tmp/a b/c d.spl:4:2: error: boom\n")
+        expect(d1.len()).to_equal(1)
+        expect(d1[0].path).to_equal("/tmp/a b/c d.spl")
+        expect(d1[0].line).to_equal(3)
+        expect(d1[0].col).to_equal(1)
+        expect(d1[0].message).to_equal("boom")
+        val d2 = diagnostics_parse_compiler_output("    semantic: /tmp/a b/c d.spl:4:2: bad\n")
+        expect(d2.len()).to_equal(1)
+        expect(d2[0].path).to_equal("/tmp/a b/c d.spl")
+        val d3 = diagnostics_parse_compiler_output("warning: /tmp/a b/w.spl:1:1: careful\n")
+        expect(d3.len()).to_equal(1)
+        expect(d3[0].path).to_equal("/tmp/a b/w.spl")
+        expect(d3[0].severity).to_equal("warning")
