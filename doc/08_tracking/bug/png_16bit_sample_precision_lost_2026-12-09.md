@@ -1,7 +1,7 @@
 # PNG 16-bit samples lose their low byte; no 16-bit carrier or encoder
 
 - **Date:** 2026-12-09
-- **Status:** PARTIALLY FIXED 2026-12-09 — decode carrier landed; depth-16 encoder still OPEN
+- **Status:** FIXED 2026-12-09 — decode carrier (PR #15795) + depth-16 encoder
 - **Severity:** Medium — WP-19 photo pipeline cannot keep 16-bit fidelity end to end
 - **Area:** `src/lib/common/image/png_decode.spl`, `src/lib/common/image/png_encode.spl`
 
@@ -44,8 +44,23 @@ The ARGB8888 path is unchanged: it keeps the **high byte** of a 16-bit sample
 - Sabotage: making `_png_sample_16bit` drop the low byte at depth 16 turns the
   reproducing spec RED; restored.
 
-## Still open (unblock condition)
+## Fix (encode side, 2026-12-09)
 
-A depth-16 encoder in `png_encode.spl` (color types 0/2/4/6 at 16 bits taking
-a `PngImage16`) so a 16-bit image round-trips decode -> edit -> encode without
-loss. Close this record when that round-trip spec is green.
+`encode_rgba16_to_png(samples: [u16], w, h)` (color type 6) and
+`encode_gray16_to_png(samples: [u16], w, h)` (color type 0) in
+`src/lib/common/image/png_encode.spl` write depth-16 PNGs, samples big-endian
+(ISO/IEC 15948 §7.1), filter 0, stored DEFLATE blocks, sharing the 8-bit
+encoder's CRC-32 helpers (`_encode_png16`). Input layout is
+`PngImage16.samples`, so decode -> edit -> encode is lossless.
+
+- Reproducing: `test/01_unit/lib/common/image/png_encode_rgba16_spec.spl` —
+  "round-trips RGBA16 samples 0x1234, 0xFFFF, 0x0001 exactly" (encoder absent
+  before; GREEN 4/4 after).
+- Generalization: same file — IHDR depth/color-type + big-endian byte layout,
+  gray16 round-trip, and a 120x70 image spanning two 65535-byte stored blocks.
+- Sabotage: writing 0 for the low byte turns the spec RED (0/4); restored.
+
+## Still open
+
+Encoder is uncompressed (stored blocks) and does not write color types 2/4 at
+depth 16 (RGBA16/gray16 cover the carrier losslessly). Not a precision defect.

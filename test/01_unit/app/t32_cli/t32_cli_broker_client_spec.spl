@@ -2,7 +2,7 @@
 # T32 CLI qualified-session path -> broker client; per-op core binding (no process-wide leak).
 use std.spec
 use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_reply_v1}
-use app.t32_cli.broker_client.{t32_broker_op_for, t32_broker_request, t32_broker_render, t32_pick_op_core, t32_broker_target, t32_broker_is_open, t32_broker_launch_payload, t32_owner_gate, t32_after_call, t32_broker_launch_render}
+use app.t32_cli.broker_client.{t32_broker_op_for, t32_broker_request, t32_broker_render, t32_pick_op_core, t32_broker_target, t32_broker_is_open, t32_broker_launch_payload, t32_owner_gate, t32_after_call, t32_broker_launch_render, t32_open_after_call}
 use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
 use app.debug_broker.state.{record_new}
 
@@ -119,3 +119,36 @@ describe "t32 broker client probe_disconnected":
         expect(shown.0.contains("status=probe_disconnected")).to_equal(true)
         expect(shown.0.contains("owner_lost")).to_equal(false)
         expect(shown.0.contains("Next: simple t32 --session lab/t1 status")).to_equal(true)
+
+describe "T32 CLI broker client P2 cleanup":
+    it "keeps a lost launch ack as outcome_unknown with a simple t32 hint":
+        val lost = broker_reply_v1("r", BrokerStatusV1.Error, "no reply within deadline", None, 0, 0, "")
+        val r = t32_open_after_call(lost, "lab", 3, true, 3)
+        expect(r.status == BrokerStatusV1.OutcomeUnknown).to_equal(true)
+        expect(r.next_hint.contains("simple t32")).to_equal(true)
+        expect(r.next_hint.contains("simple debug")).to_equal(false)
+        expect(r.reason.contains("do not resend")).to_equal(true)
+
+    it "keeps a lost launch ack as outcome_unknown even when the owner died":
+        val lost = broker_reply_v1("r", BrokerStatusV1.OutcomeUnknown, "ack lost", None, 0, 0, "simple debug wait x")
+        val r = t32_open_after_call(lost, "lab", 3, false, 0)
+        expect(r.status == BrokerStatusV1.OutcomeUnknown).to_equal(true)
+        expect(r.reason.contains("died")).to_equal(true)
+        expect(r.next_hint.contains("simple t32")).to_equal(true)
+        expect(r.next_hint.contains("simple debug")).to_equal(false)
+
+    it "passes an answered launch reply through unchanged":
+        val ok = broker_reply_v1("r", BrokerStatusV1.Ok, "", None, 0, 0, "")
+        expect(t32_open_after_call(ok, "lab", 3, true, 3).status == BrokerStatusV1.Ok).to_equal(true)
+
+    it "rejects a qualified --session combined with a different --daemon":
+        val r = t32_broker_target(["status"], "lab/t1", "other")
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err().contains("daemon mismatch")).to_equal(true)
+        expect(t32_broker_target(["status"], "lab/t1", "lab").unwrap()).to_equal("lab/t1")
+
+    it "rejects unqualified --session s1 with sessions close s2":
+        val r = t32_broker_target(["sessions", "close", "s2"], "s1", "")
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err().contains("mismatch")).to_equal(true)
+        expect(t32_broker_target(["sessions", "close", "s1"], "s1", "").unwrap()).to_equal("")
