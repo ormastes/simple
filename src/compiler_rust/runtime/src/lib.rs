@@ -678,6 +678,36 @@ fn runtime_symbol_table_signature_contracts_resolve_exact_providers() {
 
 #[cfg(all(test, feature = "runtime-symbol-table"))]
 #[test]
+fn runtime_symbol_table_crypto_v2_contracts_resolve_exact_providers() {
+    for (name, expected) in [
+        (
+            "rt_tls13_aes256_gcm_encrypt",
+            value::rt_tls13_aes256_gcm_encrypt as *const u8,
+        ),
+        (
+            "rt_tls13_aes256_gcm_decrypt",
+            value::rt_tls13_aes256_gcm_decrypt as *const u8,
+        ),
+        (
+            "rt_ssh_aes256_gcm_decrypt_packet_v2",
+            value::rt_ssh_aes256_gcm_decrypt_packet_v2 as *const u8,
+        ),
+        (
+            "rt_ed25519_verify_checked",
+            value::sffi::signature::rt_ed25519_verify_checked as *const u8,
+        ),
+    ] {
+        let actual = RUNTIME_SYMBOL_ENTRIES
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("{name} provider must be registered"))
+            .ptr;
+        assert_eq!(actual, expected, "{name} resolved to a different provider");
+    }
+}
+
+#[cfg(all(test, feature = "runtime-symbol-table"))]
+#[test]
 fn runtime_symbol_table_file_lock_contracts_resolve_exact_providers() {
     for (name, expected) in [
         ("rt_file_lock", value::sffi::file_io::rt_file_lock as *const u8),
