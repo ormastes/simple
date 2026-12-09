@@ -1535,6 +1535,7 @@ impl<'a> MirLowerer<'a> {
                         // Nullable scalar globals (`T?`) are tagged-value slots too,
                         // not just `Any` -- see `slot_holds_tagged_value`.
                         let stored_val = self.box_scalar_for_tagged_slot(target.ty, ty, val_reg)?;
+                        let stored_val = self.unbox_scalar_for_raw_slot(target.ty, ty, stored_val)?;
                         let stored_val = if Self::hir_expr_is_place(&value.kind) {
                             self.copy_if_value_type(stored_val, ty)?
                         } else {

@@ -1,6 +1,6 @@
 # DAW music session: tempo map, MIDI parser and session persistence have no owner (2026-12-09)
 
-Status: open. Lane: WP-23 (DAW), acceptance "music session".
+Status: closed (all three owners landed; see updates below). Lane: WP-23 (DAW), acceptance "music session".
 
 ## Finding
 
@@ -71,3 +71,54 @@ Still open: session save/load. The scenario moved unchanged to
 `@tag:in-development`, fails at import of `std.nogc_sync_mut.media.daw_session`).
 Unblock: that owner lands, saving through `file_atomic_write` with UTF-8-safe
 SDN escaping of track names, and the spec passes unchanged.
+
+## Update 2026-12-09: session save/load landed (closed)
+
+- `src/lib/nogc_sync_mut/media/daw_session.spl` (`DawSession`, `DawTrack`,
+  `DawClip`, `DawSessionError`, `daw_session_save` / `daw_session_load`,
+  `daw_session_encode` / `daw_session_decode`). Reuses: `TempoChange` from
+  `std.common.media.tempo_map` (exact us/quarter ratios; a loaded map is
+  validated by `tempo_tick_to_sample`), canonical SDN from `std.common.sdn`,
+  and `std.nogc_sync_mut.io.file_ops.file_atomic_write` for the save.
+- Layering: the spec's path `std.nogc_sync_mut.media.daw_session` is kept —
+  file I/O is sync and the module imports only `common` and `nogc_sync_mut`.
+  `DawTrack` carries the persisted half of `AudioBusNode` (volume_db, muted,
+  soloed) but does not import `std.nogc_async_mut.engine.audio.bus`; the engine
+  builds its `BusGraph` from the loaded tracks. `clips` and `tempo_changes`
+  are defaulted fields, so the reproducing spec's constructor is unchanged.
+- Fail-closed load: whole document decoded before a session is built; named
+  errors `Io`, `UnknownFormat`, `UnsupportedVersion(v)`, `Corrupt` (missing /
+  extra / mistyped fields, invalid tempo map or clip, any file that is not the
+  canonical encoding of what it parses to). Save rejects non-finite gains and
+  invalid maps before writing anything.
+- Reproducing spec: `test/01_unit/lib/engine/daw_session_persistence_spec.spl`
+  (oracles unchanged; import-fail -> 1/1 green; `@tag:in-development` removed).
+- Generalization spec: `test/01_unit/lib/engine/daw_session_roundtrip_spec.spl`
+  (4/4): empty session; 120 -> 128.5 -> 90 BPM map kept as 120000000/257 and
+  2000000/3 us with tick 2400 -> sample 118412 after reload; clip ticks; gains
+  -3.1 and 0.1+0.2 bit-exact; quoted + emoji name; unknown format, version 2,
+  truncated, mistyped, invalid tempo, missing file; NaN gain writes nothing.
+- Sabotage: saving `uspq_num / uspq_den` with den 1 -> 1 red; accepting any
+  version -> 1 red; restored -> 4/4.
+
+### Review fixes (PR #15792)
+
+- `_check` now also refuses non-finite gains, clips whose
+  `start_tick + length_ticks` overflows i64. A mapping with no `format` key
+  is `UnknownFormat`. The spec gained cases for these and for non-canonical
+  text, and it deletes its `/tmp` files.
+- r2: an interim bpm/tick-0 agreement check was removed again because it made
+  valid sessions unsaveable. Contract: a non-empty `tempo_changes` is
+  authoritative and `bpm` is only nominal; `bpm` is the constant tempo only
+  when `tempo_changes` is empty. 128.5 BPM at tick 0 and SMF uspq 491803 at
+  tick 0 round-trip (spec scenario REQ-WP23-018).
+- Probe: emoji, Hangul and accented names containing `"`, `,`, `]`, `{}` and
+  newlines round-trip byte-exact through encode/decode (the `_sdn_split_top_commas`
+  byte/char concern does not reproduce).
+- Open, not fixed here: `file_atomic_write`'s in-place fallback
+  (`src/lib/nogc_sync_mut/io/file_ops.spl`, `_atomic_in_place_allowed`; taken
+  on EPERM/EACCES/EROFS at temp-open or EBUSY/EXDEV at rename) rewrites the
+  target in place. A crash during that write can leave a truncated session,
+  which the next load rejects as `Corrupt`, but the previous contents are
+  lost. Unblock: a caller-selectable strict mode in `file_ops` (owner
+  decision); `daw_session_save` would then refuse instead of falling back.

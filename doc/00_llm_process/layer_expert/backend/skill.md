@@ -777,8 +777,28 @@ Traps:
   0.2 * bits(0.5) = 9.2e17. Lambdas whose body reads a capture as f32/f64
   are therefore not inlined; they stay a direct call.
 - An unannotated lambda local (`var f = \x: x - k`) is `any`. MIR itself boxes
-  three floats per call, and nothing at the ABI fixes that. See
+  three floats per call: the argument, the `k` operand box for `rt_any_sub`,
+  and the `rt_any_*` result. See
   `doc/08_tracking/bug/jit_open_lambda_local_f64_boxes_per_call_2026-12-09.md`.
+  Todo 1124 (2026-12-09) now frees all three without a raw path:
+  - lambda lowering records `mir::LambdaBoundaryFacts` per lambda in
+    `MirFunction::lambda_boundary_facts`: an f64 parameter, or an `any`
+    parameter whose every mention is a direct operand of `+ - * / %` or
+    `< > <= >=` against a number/`any`, is "consumed"; an f64 result, or an
+    `any` body whose every result leaf is such arithmetic, is "fresh".
+  - the boxed door (`compile_indirect_call`) frees a box it owns (its own
+    `rt_value_float`, or a MIR `BoxFloat` read only by this call in this block)
+    via `rt_float_release_fresh`, only when `fn_ptr` equals the `L$boxed` of a
+    lambda this function creates whose facts cover the position. A fresh `any`
+    result read only by the next `UnboxFloat` is freed by that decode
+    (`InstrContext::closure_result_release`).
+  - `lower_binary_expr` frees the `BoxFloat` of the concrete f64 side right
+    after the mixed `rt_any_*` helper; no `rt_any_*` keeps an operand.
+  - A closure from anywhere else (a param, another function, `arr.map`) still
+    leaks on the boxed door. `rt_float_release_fresh` must be a codegen root
+    (`common_backend::runtime_symbol_is_codegen_root`) or the JIT drops the
+    module with "missing runtime fn". Pinned by
+    `compiler/tests/closure_boundary_box_release.rs`.
 
 Pinned by `compiler/tests/f64_lambda_call_no_box.rs`
 (`rt_heap_live_count_by_kind(Float)` delta, plus interpreter/JIT parity over
