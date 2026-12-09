@@ -148,3 +148,30 @@ regression test and the exact current workflow run-block shell syntax check
 both exit 0. [Parity receipt](completion_c2_item5_phase2_producer_identity_2026-12-09.sdn)
 records each output identity. This removes one inline Python writer, not the
 separate receipt consumer or deployed Stage2/installed toolchain dependencies.
+
+### Executed cross/Darwin matrix list formatter port
+
+The platform-wide tools RC resolver no longer runs the two inline Python
+CSV-to-JSON commands for `cross_platforms_json` and `darwin_platforms_json`.
+Its existing workflow-owned, pre-checkout SHS formatter now handles these
+lists independently of the already migrated tool-shard planner. The target's
+actual dry-run still admits platform keys before either list is constructed.
+The new formatter preserves order, duplicates, empty-list behavior, ASCII
+whitespace trimming and the exact JSON field spacing/final LF; JSON-unsafe
+out-of-contract keys fail before any output. It does not replace the target
+platform catalog or change its validated keys.
+
+From source `e8c44941c2d1` and workflow blob `39a9afc7f625`, the exact old
+Python expression and new SHS function matched 16 direct output byte/exit
+comparisons. The extracted actual resolver selection/dry-run fragment matched
+14 old/new `GITHUB_OUTPUT`/exit comparisons: ten valid dispatches (including
+all/stable/cross, explicit/duplicate/whitespace selections, SimpleOS filter,
+Darwin-only and MSVC-only) and four invalid dispatches (unsupported platform,
+all skipped, invalid tools, invalid width), each refusing with empty output.
+The actual target dry-run owner blob was unchanged. Four direct invalid-key
+controls prove the new helper emits no partial JSON outside the admitted
+platform-key domain; the old unvalidated formatter accepted those strings.
+A tiny, explicitly synthetic historical checkout regression proves the actual
+workflow source-load/checkout/formatter call works even when the target lacks
+the new function; no real release query or build was attempted. The new
+matrix-list and existing shard SHS selftests passed. [Parity receipt](completion_c2_platform_matrix_list_2026-12-09.sdn).
