@@ -1835,6 +1835,11 @@ impl Lowerer {
         if let Some(verdict) = self.unannotated_return_fns.get_mut(&func_name) {
             *verdict = Some(return_type != TypeId::VOID && !Self::body_ends_in_unit(&body));
         }
+        if declared_return_type.is_none() {
+            let result = Self::unannotated_body_result(&body);
+            self.unannotated_fn_results.insert(func_name.clone(), result);
+            self.unannotated_fn_results.insert(f.name.clone(), result);
+        }
 
         // Implicit-return counterpart of the `Node::Return` bool coercion in
         // stmt_lowering: a function declared `-> bool` whose trailing

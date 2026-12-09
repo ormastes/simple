@@ -1001,11 +1001,8 @@ impl Lowerer {
             .resolve_function_alias(name)
             .map(str::to_string)
             .unwrap_or_else(|| name.to_string());
-        if let Some(function) = self.module.functions.iter().find(|function| function.name == target) {
-            return Some(self.module.types.register(HirType::Function {
-                params: function.params.iter().map(|param| param.ty).collect(),
-                ret: function.return_type,
-            }));
+        if let Some(ty) = self.lowered_fn_value_type(&target) {
+            return Some(ty);
         }
         // Not lowered yet: the signature recorded at registration, so
         // `val f = later_fn` (a function declared after the use) is the

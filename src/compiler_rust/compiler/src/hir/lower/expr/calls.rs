@@ -161,41 +161,111 @@ impl Lowerer {
         let HirExprKind::Global(symbol) = &e.kind else {
             return None;
         };
+        let symbol = symbol.clone();
+        self.lowered_fn_value_type(&symbol).or_else(|| {
+            self.declared_function_value_types
+                .get(&symbol)
+                .or_else(|| self.imported_function_value_types.get(&symbol))
+                .copied()
+        })
+    }
+
+    /// The value type of the lowered function `symbol`, registered once per
+    /// symbol (the type registry does not intern). One with no annotated
+    /// result is recorded in `unannotated_fn_value_owner`.
+    pub(in crate::hir::lower) fn lowered_fn_value_type(&mut self, symbol: &str) -> Option<TypeId> {
         if let Some(ty) = self.global_fn_value_type_memo.get(symbol) {
             return Some(*ty);
         }
-        if let Some(function) = self.module.functions.iter().find(|f| &f.name == symbol) {
-            let fn_ty = HirType::Function {
-                params: function.params.iter().map(|param| param.ty).collect(),
-                ret: function.return_type,
-            };
-            let ty = self.module.types.register(fn_ty);
-            self.global_fn_value_type_memo.insert(symbol.clone(), ty);
-            return Some(ty);
+        let function = self.module.functions.iter().find(|f| f.name == symbol)?;
+        let fn_ty = HirType::Function {
+            params: function.params.iter().map(|param| param.ty).collect(),
+            ret: function.return_type,
+        };
+        let ty = self.module.types.register(fn_ty);
+        self.global_fn_value_type_memo.insert(symbol.to_string(), ty);
+        if self.unannotated_fn_results.contains_key(symbol) {
+            self.unannotated_fn_value_owner.insert(ty, symbol.to_string());
         }
-        self.declared_function_value_types
-            .get(symbol)
-            .or_else(|| self.imported_function_value_types.get(symbol))
-            .copied()
+        Some(ty)
     }
 
-    /// `(slot, value)` with both results opened (ANY) when either is VOID: a
-    /// no-return slot (`fn()`, `fn(i64)`) discards whatever the function
-    /// returns, and a function with no annotated result is typed VOID at
-    /// registration, so only the parameters are judged. `true` when the
-    /// results were opened.
-    fn open_void_fn_results(&mut self, slot: TypeId, value: TypeId) -> (TypeId, TypeId, bool) {
-        let (Some(HirType::Function { params: ps, ret: rs }), Some(HirType::Function { params: pv, ret: rv })) =
+    /// The result an unannotated body produces: the type of its value tail
+    /// and of every top-level `return`, when they agree; ANY when one is
+    /// unknown (a statement-form `match`, an erased value) or they disagree.
+    /// VOID for a body with no value. Not a declaration: lowering keeps such
+    /// a function's `return_type` at ANY (value) or VOID.
+    pub(in crate::hir::lower) fn unannotated_body_result(body: &[HirStmt]) -> TypeId {
+        let mut found: Option<TypeId> = None;
+        let mut values = body.iter().filter_map(|stmt| match stmt {
+            HirStmt::Return(Some(e)) => Some(e.ty),
+            _ => None,
+        });
+        let tail = match body.last() {
+            Some(HirStmt::Expr(tail)) if tail.ty != TypeId::NIL && tail.ty != TypeId::VOID => Some(tail.ty),
+            _ => None,
+        };
+        for ty in values.by_ref().chain(tail) {
+            match found {
+                None => found = Some(ty),
+                Some(prev) if prev == ty => {}
+                Some(_) => return TypeId::ANY,
+            }
+        }
+        match (found, Self::body_ends_in_unit(body)) {
+            (Some(ty), _) => ty,
+            (None, true) => TypeId::VOID,
+            (None, false) => match body.last() {
+                Some(HirStmt::Expr(_)) | None => TypeId::VOID,
+                Some(_) => TypeId::ANY,
+            },
+        }
+    }
+
+    /// Whether a function result `value` may stand where a fn-typed slot's
+    /// result `slot` is read. Open (ANY, suffix-guessed) or VOID on either
+    /// side is not judged: a VOID result is not evidence the function
+    /// returns nothing. Integers of any width share a raw slot; every other
+    /// pair must be the same type (no int -> f64 inside a function type).
+    fn fn_result_fits(&self, slot: TypeId, value: TypeId) -> bool {
+        let open = |t: TypeId| {
+            t == TypeId::ANY || t == TypeId::VOID || t == TypeId::NIL || self.suffix_guessed_return_types.contains(&t)
+        };
+        if slot == value || open(slot) || open(value) || (Self::is_int_type(slot) && Self::is_int_type(value)) {
+            return true;
+        }
+        let mut visited = std::collections::HashSet::new();
+        self.hir_types_structurally_equal(slot, value, &mut visited, 0)
+    }
+
+    /// Once every body is lowered: the fn-value argument result checks that
+    /// named a function with no annotated result before its body was lowered.
+    pub(crate) fn judge_pending_fn_result_checks(&mut self) -> LowerResult<()> {
+        for (symbol, slot_ret, prefix) in std::mem::take(&mut self.pending_fn_result_checks) {
+            let Some(&result) = self.unannotated_fn_results.get(&symbol) else {
+                continue;
+            };
+            if !self.fn_result_fits(slot_ret, result) {
+                return Err(LowerError::Unsupported(format!(
+                    "{prefix} `{symbol}`, whose body returns `{}`; a function value keeps one signature",
+                    self.join_type_name(result)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `(slot, value)` with both results opened (ANY): only the parameters
+    /// are judged by the caller, the result separately.
+    fn open_fn_results(&mut self, slot: TypeId, value: TypeId) -> Option<(TypeId, TypeId)> {
+        let (Some(HirType::Function { params: ps, .. }), Some(HirType::Function { params: pv, .. })) =
             (self.module.types.get(slot).cloned(), self.module.types.get(value).cloned())
         else {
-            return (slot, value, false);
+            return None;
         };
-        if rs != TypeId::VOID && rv != TypeId::VOID {
-            return (slot, value, false);
-        }
         let slot = self.module.types.register(HirType::Function { params: ps, ret: TypeId::ANY });
         let value = self.module.types.register(HirType::Function { params: pv, ret: TypeId::ANY });
-        (slot, value, true)
+        Some((slot, value))
     }
 
     /// todo 1123 ("like Rust", owner decision 2026-12-08 / todo 1110): a
@@ -207,8 +277,11 @@ impl Lowerer {
     /// Accepted: the same signature, or one whose open positions (`any`, a
     /// generic parameter, an unannotated lambda parameter or result) unify
     /// with the parameter's; an open lambda local is bound to the unified
-    /// signature from here on, as on a write into a local. A VOID result on
-    /// either side leaves the result unjudged (`open_void_fn_results`).
+    /// signature from here on, as on a write into a local. A function with
+    /// no annotated result is judged by its body's result
+    /// (`unannotated_body_result`, deferred to `judge_pending_fn_result_checks`
+    /// when not lowered yet); a no-return slot, or a VOID result of unknown
+    /// origin, leaves the result unjudged.
     /// Rejected (E1003): two concrete positions that differ, a different
     /// arity, and a non-callable value. Function-type positions are
     /// invariant: an int -> f64 conversion happens for a scalar argument at
@@ -247,13 +320,51 @@ impl Lowerer {
             if matches!(self.module.types.get(arg_ty), Some(HirType::Function { .. })) {
                 let closure_sig = self.lambda_closure_signature(arg, ctx);
                 let value_ty = closure_sig.unwrap_or(arg_ty);
-                let (slot_cmp, value_cmp, opened) = self.open_void_fn_results(slot_ty, value_ty);
-                if self.fn_types_equal(slot_cmp, value_cmp) {
+                let (Some(HirType::Function { ret: slot_ret, .. }), Some(HirType::Function { ret: value_ret, .. })) =
+                    (self.module.types.get(slot_ty).cloned(), self.module.types.get(value_ty).cloned())
+                else {
                     continue;
-                }
-                if let Some(unified) = self.unify_fn_types(slot_cmp, value_cmp) {
-                    if let (Some(_), HirExprKind::Local(source), false) = (closure_sig, &arg.kind, opened) {
-                        ctx.fn_local_resolved_sigs.insert(*source, unified);
+                };
+                // A function with no annotated result is judged by the result
+                // its body produces (now, or once that body is lowered); a
+                // no-return slot discards any result; a VOID result of unknown
+                // origin is not evidence of a procedure. In all three cases the
+                // parameters alone are unified here.
+                let unannotated = self.unannotated_fn_value_owner.get(&value_ty).cloned();
+                let params_only = slot_ret == TypeId::VOID || unannotated.is_some() || value_ret == TypeId::VOID;
+                let (slot_cmp, value_cmp) = if params_only {
+                    match self.open_fn_results(slot_ty, value_ty) {
+                        Some(pair) => pair,
+                        None => continue,
+                    }
+                } else {
+                    (slot_ty, value_ty)
+                };
+                let fits = self.fn_types_equal(slot_cmp, value_cmp) || self.unify_fn_types(slot_cmp, value_cmp).is_some();
+                if fits {
+                    if let (Some(symbol), false) = (unannotated, slot_ret == TypeId::VOID) {
+                        let prefix = format!(
+                            "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed the function",
+                            crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                            i + 1,
+                            self.join_type_name(slot_ty)
+                        );
+                        match self.unannotated_fn_results.get(&symbol).copied() {
+                            Some(result) if !self.fn_result_fits(slot_ret, result) => {
+                                return Err(LowerError::Unsupported(format!(
+                                    "{prefix} `{symbol}`, whose body returns `{}`; a function value keeps one signature",
+                                    self.join_type_name(result)
+                                )));
+                            }
+                            Some(_) => {}
+                            None => self.pending_fn_result_checks.push((symbol, slot_ret, prefix)),
+                        }
+                    } else if !params_only {
+                        if let (Some(_), HirExprKind::Local(source)) = (closure_sig, &arg.kind) {
+                            if let Some(unified) = self.unify_fn_types(slot_ty, value_ty) {
+                                ctx.fn_local_resolved_sigs.insert(*source, unified);
+                            }
+                        }
                     }
                     continue;
                 }

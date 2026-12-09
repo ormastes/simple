@@ -586,6 +586,40 @@ fn function_value_arguments_the_base_seed_ran_keep_lowering() {
     check_both(&borrowed);
 }
 
+/// Fable second review of todo 1123: a function with no annotated result is
+/// judged by the result its body infers, before or after it is lowered, and
+/// through a local bound to it. Base: accepted, and the JIT returned garbage
+/// (`3166029504434`) for a text result read as `i64`.
+#[test]
+fn an_unannotated_function_argument_is_judged_by_its_inferred_result() {
+    let label = "fn label(x: i64):\n    \"n{x}\"\n";
+    let ratio = "fn ratio(x: i64):\n    1.5\n";
+    let apply = "fn apply(g: fn(i64) -> i64, v: i64) -> i64:\n    g(v) + 1\n";
+    for src in [
+        format!("{apply}\nfn main() -> i64:\n    apply(label, 7)\n\n{label}"),
+        format!("{apply}\n{label}\nfn main() -> i64:\n    apply(label, 7)\n"),
+        format!("{apply}\nfn main() -> i64:\n    val f = label\n    apply(f, 7)\n\n{label}"),
+        format!("{apply}\n{label}\nfn main() -> i64:\n    val f = label\n    apply(f, 7)\n"),
+        format!("{apply}\nfn main() -> i64:\n    apply(ratio, 7)\n\n{ratio}"),
+        format!("{apply}\n{ratio}\nfn main() -> i64:\n    apply(ratio, 7)\n"),
+    ] {
+        assert_type_mismatch(&src);
+    }
+    let inc = "fn inc(x: i64):\n    x + 1\n";
+    let cases: Vec<(String, i64)> = vec![
+        (format!("{apply}\nfn main() -> i64:\n    apply(inc, 7)\n\n{inc}"), 9),
+        (format!("{apply}\n{inc}\nfn main() -> i64:\n    apply(inc, 7)\n"), 9),
+        (format!("{apply}\nfn main() -> i64:\n    val f = inc\n    apply(f, 7)\n\n{inc}"), 9),
+        // a no-return slot takes any result
+        (
+            format!("fn run(f: fn(i64)) -> i64:\n    f(1)\n    1\n\n{label}\nfn main() -> i64:\n    run(label)\n"),
+            1,
+        ),
+    ];
+    let borrowed: Vec<(&str, i64)> = cases.iter().map(|(src, want)| (src.as_str(), *want)).collect();
+    check_both(&borrowed);
+}
+
 /// Fable review of todo 1123 (fix 3): a local bound to a function declared
 /// after it (`val f = later_fn`) holds that function, not its result.
 #[test]
