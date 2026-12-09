@@ -6,6 +6,7 @@
 use ..t32_cli.error_codes.{T4010, T4013, T4070, T4071, T4082, T4200, t32_err_not_found, t32_err_no_session_mcp, t32_err_missing_param, t32_err_backend_not_found, t32_err_cmd_failed, t32_err_connection_failed}
 use .session_state.{t32_keep_recent_history}
 use .session_state.{McpT32Session, McpT32HistoryItem, MCP_T32_SESSIONS, MCP_T32_CURRENT_SESSION, MCP_T32_CURRENT_CORE, MCP_T32_HISTORY, MCP_T32_AREA_READY, MCP_T32_AREA_NAME}
+use .session_worker.{t32_area_setup_ready}
 use .ctypes_bridge.{t32_ctypes_load, t32_ctypes_available, t32_ctypes_init, t32_ctypes_eval, t32_ctypes_get_message, t32_ctypes_get_practice_state, t32_ctypes_run_remote, t32_ctypes_set_api_lib_path}
 use std.io_runtime.{read_file, env_get, file_exists}
 use std.nogc_sync_mut.io.process_ops.{process_run_timeout, process_bounded_timed_out}
@@ -858,6 +859,7 @@ fn handle_t32_cmm_run(id: text, body: text) -> text:
     match session_opt:
         nil: return t32_make_tool_error(id, -32602, t32_err_no_session_mcp())
         Some(session):
+            val op_core = MCP_T32_CURRENT_CORE
             # Auto-setup AREA if capture requested and not yet ready
             if capture_area and not MCP_T32_AREA_READY:
                 var area_name = MCP_T32_AREA_NAME
@@ -872,13 +874,16 @@ fn handle_t32_cmm_run(id: text, body: text) -> text:
                 var s3 = ""
                 var r3: i64 = 0
                 (s3, r3) = t32_run_remote(session, "AREA.Select " + area_name)
+                if not t32_area_setup_ready(r2, r3):
+                    MCP_T32_AREA_READY = false
+                    return t32_make_tool_error(id, -32000, "AREA setup failed (create rc=" + str(r2) + ", select rc=" + str(r3) + ")")
                 MCP_T32_AREA_READY = true
                 MCP_T32_AREA_NAME = area_name
             val do_cmd = "DO " + script
             var stdout = ""
             var rc: i64 = 0
             (stdout, rc) = t32_run_remote(session, do_cmd)
-            t32_add_history(do_cmd, stdout.trim(), session.id, MCP_T32_CURRENT_CORE)
+            t32_add_history(do_cmd, stdout.trim(), session.id, op_core)
             if rc != 0 and rc != -1:
                 return t32_make_tool_error(id, -32000, t32_err_cmd_failed("CMM script", str(rc), stdout.trim()))
             if rc == -1:
