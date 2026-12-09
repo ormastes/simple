@@ -54,20 +54,57 @@ fn binop_result_type(op: BinOp, lhs_ty: Option<TypeId>) -> Option<TypeId> {
     }
 }
 
-/// `MethodCallStatic` names whose result is the builtin raw-i64 length of a
-/// text receiver (either `.` or `_dot_` spelling). Owner-gated: a user type's
-/// `len` may return anything, so only the builtin text owners qualify.
+/// Raw integer result type of a builtin `MethodCallStatic` (either `.` or
+/// `_dot_` spelling), or `None`. Owner-gated: a user type's `len` / `max`
+/// may return anything. Text `len` family -> I64; numeric `to_int` /
+/// `to_i64` -> I64, `to_i32` -> I32, `to_u32` -> U32; integer `min` / `max` /
+/// `abs` / `clamp` -> the owner type. An `Array.get` index needs this to
+/// count as a raw int (`ts.get(t.len() - 2)`, `ts.get(n.max(3))`).
 /// Array/dict/tuple `len` lower to `rt_array_len` / `rt_dict_len` /
 /// `rt_tuple_len` Calls, typed in the `MirInst::Call` arm.
-pub(crate) fn is_builtin_len_method(func_name: &str) -> bool {
-    let (owner, method) = match func_name.rsplit_once('.') {
-        Some(split) => split,
-        None => match func_name.rsplit_once("_dot_") {
-            Some(split) => split,
-            None => return false,
-        },
+pub(crate) fn builtin_int_method_result(func_name: &str) -> Option<TypeId> {
+    let (owner, method) = func_name.rsplit_once('.').or_else(|| func_name.rsplit_once("_dot_"))?;
+    let int_owner = match owner {
+        "i8" => Some(TypeId::I8),
+        "i16" => Some(TypeId::I16),
+        "i32" => Some(TypeId::I32),
+        "i64" | "int" => Some(TypeId::I64),
+        "u8" => Some(TypeId::U8),
+        "u16" => Some(TypeId::U16),
+        "u32" => Some(TypeId::U32),
+        "u64" => Some(TypeId::U64),
+        _ => None,
     };
-    matches!(owner, "str" | "String" | "string") && matches!(method, "len" | "length" | "byte_len" | "char_count")
+    let numeric_owner = int_owner.is_some() || matches!(owner, "f64" | "f32" | "float");
+    match method {
+        "len" | "length" | "byte_len" | "char_count" if matches!(owner, "str" | "String" | "string") => {
+            Some(TypeId::I64)
+        }
+        "to_int" | "to_i64" if numeric_owner => Some(TypeId::I64),
+        "to_i32" if numeric_owner => Some(TypeId::I32),
+        "to_u32" if numeric_owner => Some(TypeId::U32),
+        "min" | "max" | "abs" | "clamp" => int_owner,
+        _ => None,
+    }
+}
+
+/// Raw integer results of runtime `Call`s that an `Array.get` index can come
+/// from (`xs.get(xs.len() - 1)`, `xs.get(idxs[0])`). Same types as the
+/// Cranelift `MirInst::Call` arm below; LLVM's `build_vreg_types` uses it.
+pub(crate) fn raw_int_runtime_call_result(name: &str) -> Option<TypeId> {
+    match name {
+        "rt_array_len" | "rt_len" | "rt_dict_len" | "rt_tuple_len" | "rt_typed_words_i64_at" | "spl_load_i64" => {
+            Some(TypeId::I64)
+        }
+        "rt_typed_bytes_u8_at" | "rt_typed_bytes_u8_data_at" | "rt_bytes_u8_at" | "spl_load_u8" => Some(TypeId::U8),
+        "rt_typed_words_u32_at" | "rt_typed_words_u32_unchecked" | "rt_typed_words_u32_data_at" => Some(TypeId::U32),
+        "rt_typed_words_u64_at"
+        | "rt_typed_words_u64_unchecked"
+        | "rt_typed_words_u64_data_at"
+        | "rt_typed_words_u64_data_at_checked"
+        | "rt_typed_words_u64_raw_data_at" => Some(TypeId::U64),
+        _ => None,
+    }
 }
 
 /// Build the `vreg_types: HashMap<VReg, TypeId>` map for a MIR function.
@@ -369,8 +406,8 @@ pub(crate) fn build_vreg_types(
                         dest: Some(d),
                         func_name,
                         ..
-                    } if is_builtin_len_method(func_name) => {
-                        types_map.insert(*d, TypeId::I64);
+                    } if builtin_int_method_result(func_name).is_some() => {
+                        types_map.insert(*d, builtin_int_method_result(func_name).unwrap_or(TypeId::I64));
                     }
                     MirInst::MethodCallStatic { .. } => {}
                     // A hybrid-routed call keeps the callee's declared return
@@ -2260,5 +2297,21 @@ mod tests {
         assert_eq!(map.get(&idx).copied(), Some(TypeId::I64));
         assert_eq!(map.get(&byte_len).copied(), Some(TypeId::I64));
         assert_eq!(map.get(&user_len).copied(), None);
+    }
+
+    /// Integer `min`/`max`/`abs`/`clamp` and numeric `to_*` results are raw
+    /// ints (`ts.get(n.max(3))` read element 1 through `rt_get`); a user
+    /// type's `max` and text `to_int` (an Option) stay untyped.
+    #[test]
+    fn builtin_int_method_result_owner_gated() {
+        assert_eq!(builtin_int_method_result("i64.max"), Some(TypeId::I64));
+        assert_eq!(builtin_int_method_result("i32_dot_min"), Some(TypeId::I32));
+        assert_eq!(builtin_int_method_result("u64.abs"), Some(TypeId::U64));
+        assert_eq!(builtin_int_method_result("f64.to_int"), Some(TypeId::I64));
+        assert_eq!(builtin_int_method_result("str.len"), Some(TypeId::I64));
+        assert_eq!(builtin_int_method_result("f64.max"), None);
+        assert_eq!(builtin_int_method_result("Ring.max"), None);
+        assert_eq!(builtin_int_method_result("str.to_int"), None);
+        assert_eq!(builtin_int_method_result("max"), None);
     }
 }

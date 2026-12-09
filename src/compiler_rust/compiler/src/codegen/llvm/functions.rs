@@ -195,15 +195,12 @@ fn build_vreg_types(
                     } else if target.name() == "rt_typed_f64_at" {
                         // Raw double from the packed `[f64]` accessor.
                         types_map.insert(*dest, TypeId::F64);
-                    } else if matches!(
-                        target.name(),
-                        "rt_array_len" | "rt_len" | "rt_dict_len" | "rt_tuple_len" | "rt_typed_words_i64_at"
-                    ) {
+                    } else if let Some(ty) = crate::codegen::instr::body::raw_int_runtime_call_result(target.name()) {
                         // Raw i64 results (as Cranelift's instr/body.rs map).
                         // An index built from them (`xs.get(xs.len() - 1)`,
                         // `xs.get(idxs[0])`) must count as int: Array.get sends
                         // it to raw-index `rt_at`, an erased `get` boxes it.
-                        types_map.insert(*dest, TypeId::I64);
+                        types_map.insert(*dest, ty);
                     }
                 }
                 MirInst::Call { dest: None, .. } => {}
@@ -231,9 +228,9 @@ fn build_vreg_types(
                     {
                         types_map.insert(*dest, TypeId::STRING);
                     }
-                    // Builtin text length: a raw i64 (`ts.get(t.len() - 2)`).
-                    if crate::codegen::instr::body::is_builtin_len_method(func_name) {
-                        types_map.insert(*dest, TypeId::I64);
+                    // Builtin raw int results (`ts.get(t.len() - 2)`, `n.max(3)`).
+                    if let Some(ty) = crate::codegen::instr::body::builtin_int_method_result(func_name) {
+                        types_map.insert(*dest, ty);
                     }
                     if let Some(ty) = function_return_types.get(func_name.as_str()) {
                         if matches!(ty, &TypeId::F64 | &TypeId::F32) {

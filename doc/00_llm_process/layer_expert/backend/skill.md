@@ -815,7 +815,12 @@ NaN, -0.0, inf and 0.1).
   parameter (`\k: ts.get(k)`), or a `for` variable over an untyped collection
   carries a TAGGED value. So `Array.get` uses the raw-index `rt_at` only when
   the index is int-typed (`array_get_index_is_raw_int`), and otherwise keeps
-  `rt_get`. LLVM sends every `Array.get` to `rt_at` and misreads those
+  `rt_get`. LLVM uses the same gate (`llvm_array_get_index_is_raw_int`),
+  and its `build_vreg_types` shares the int facts through
+  `builtin_int_method_result` (text len, numeric `to_*`, integer
+  `min`/`max`/`abs`/`clamp`) and `raw_int_runtime_call_result`. A raw int
+  producer missing from both lists sends a raw index to `rt_get`: add the
+  fact, never loosen the gate
   (`llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md`).
 - The default `run` lane is the Cranelift JIT. Check
   `SIMPLE_ENGINE_RECEIPT=1` (`engine=cranelift-jit ... demoted=no`) before you

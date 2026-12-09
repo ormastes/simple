@@ -60,11 +60,14 @@ The LLVM backend now uses the same rule as Cranelift:
   its index is int-typed. Any other index keeps the tagged-index `rt_get` and
   is passed as-is. This applies at all three sites: `MethodCallStatic`,
   `BuiltinMethod`, and the qualified `Call` table in `functions/calls.rs`.
-- **LLVM `build_vreg_types`** now types the raw-i64 results the #15669 shapes
-  need. These are the `rt_array_len`, `rt_len`, `rt_dict_len`,
-  `rt_tuple_len` and `rt_typed_words_i64_at` Calls, plus builtin text
-  `len`/`length`/`byte_len`/`char_count`, through the shared
-  `is_builtin_len_method`. So `xs.get(xs.len() - 1)`, `xs.get(idxs[0])` and
+- **LLVM `build_vreg_types`** now types the raw int results that an index can
+  come from. It uses two helpers shared with Cranelift (`codegen/instr/body.rs`).
+  `raw_int_runtime_call_result` covers the `rt_array_len`, `rt_len`,
+  `rt_dict_len` and `rt_tuple_len` Calls and the `rt_typed_words_*` /
+  `rt_typed_bytes_u8` accessors. `builtin_int_method_result` covers text
+  `len`/`length`/`byte_len`/`char_count`, numeric `to_int`/`to_i64`/
+  `to_i32`/`to_u32`, and integer `min`/`max`/`abs`/`clamp`. Both
+  are owner-gated. So `xs.get(xs.len() - 1)`, `xs.get(idxs[0])` and
   `ts.get(t.len() - 2)` stay on `rt_at`. The erased-receiver `get` now boxes
   those indices for `rt_get`, which also fixes the P2
   `erased_receiver_get_untyped_runtime_index_raw_2026-12-09.md`.
@@ -103,6 +106,33 @@ llvm --lib -- codegen::` shows 5 failures. The same 5 fail on base
 `f49dc387f90`: an rv32 layout test, the core-C coverage probe, an
 interp-call f64 signature test, an rv32 cast test, and a bytes-leaf binding
 test.
+
+## Index-source probe
+
+The gate makes LLVM depend on its type map, so a raw producer that LLVM leaves
+untyped would regress. The first gated build regressed `ts.get(n.max(3))`
+and `ts.get(u64s[0])` on LLVM. Both are fixed by the helpers above. The
+`n.max(3)` row was also wrong on JIT and Cranelift at the tip, and is fixed on
+both. The 16-row probe covers range `for`, a lambda capture, `to_int`, i32,
+`as i64`, `%`, unary minus, `max`, `index_of`, a `match` payload, `self.field`,
+a struct field, `[u32]`/`[u64]` elements, `char_count` and text `to_int`. It is
+identical on all lanes except `s.to_int` and `s.cast` on LLVM. Those two
+give None on every seed, because LLVM `f64.to_int()` returns the IEEE bits.
+That is a separate P1, `llvm_f64_to_int_returns_ieee_bits_2026-12-09.md`.
+
+## Reproducer carriers
+
+The engine-probe spec cannot drive an LLVM native build. The reproducers for
+the LLVM lane are therefore:
+
+- the LLVM IR tests above, red at the tip and green after;
+- the native matrices run with `--backend llvm`.
+
+The close-evidence specs pin the same shapes on the interpreter and JIT
+(`cranelift_inline_text_len_array_get_spec.spl`, untyped, lambda and `for`
+rows) and the #15669 element-type and index-shape rows
+(`seed_llvm_array_get_tagged_index_spec.spl`, which runs in-process and also
+names the LLVM IR tests as its native carrier).
 
 ## Remaining
 

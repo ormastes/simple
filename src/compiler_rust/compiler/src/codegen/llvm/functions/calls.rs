@@ -3984,6 +3984,10 @@ mod tests {
         DictLen,
         /// `rt_tuple_len(v0)` (`xs.get(tp.len())`).
         TupleLen,
+        /// `v5.i64.max(v5)` (`xs.get(n.max(3))`).
+        IntMax,
+        /// `rt_typed_words_u64_at(v0, 0)` (`xs.get(u64s[0])`).
+        U64WordsAt,
         /// An untyped parameter: its value is a TAGGED RuntimeValue
         /// (`fn g(xs: [text], k): xs.get(k)`, a lambda `\k: ts.get(k)`).
         UntypedParam,
@@ -4052,6 +4056,19 @@ mod tests {
             }
             GetIndex::DictLen => body.push(call(1, "rt_dict_len", vec![VReg(0)])),
             GetIndex::TupleLen => body.push(call(1, "rt_tuple_len", vec![VReg(0)])),
+            GetIndex::IntMax => {
+                body.push(MirInst::ConstInt { dest: VReg(5), value: 8 });
+                body.push(MirInst::MethodCallStatic {
+                    dest: Some(VReg(1)),
+                    receiver: VReg(5),
+                    func_name: "i64.max".to_string(),
+                    args: vec![VReg(5)],
+                });
+            }
+            GetIndex::U64WordsAt => {
+                body.push(MirInst::ConstInt { dest: VReg(5), value: 0 });
+                body.push(call(1, "rt_typed_words_u64_at", vec![VReg(0), VReg(5)]));
+            }
             GetIndex::UntypedParam => {}
         }
         body.push(inst);
@@ -4118,6 +4135,8 @@ mod tests {
             GetIndex::TypedWordsAt,
             GetIndex::DictLen,
             GetIndex::TupleLen,
+            GetIndex::IntMax,
+            GetIndex::U64WordsAt,
         ] {
             for (label, inst) in array_get_shapes() {
                 let label = format!("{label}_{index:?}");

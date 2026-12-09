@@ -182,12 +182,13 @@ these rows differ on LLVM before and after the fix:
 
 - **Erased receiver, inline text-len index.** `fn f(d, s: text):
   d.get(s.len() - 2)` reads e1 on LLVM. This is the filed P2,
-  `erased_receiver_get_untyped_runtime_index_raw_2026-12-09.md`. LLVM's
-  `build_vreg_types` still lacks the stamp added here for Cranelift.
+  `erased_receiver_get_untyped_runtime_index_raw_2026-12-09.md`, now FIXED
+  on this branch: LLVM `build_vreg_types` gained the same stamps.
 - **Statically-Array `get` with an untyped (tagged) index on LLVM.**
   `fn g(xs: [text], k): xs.get(k)`, a lambda `\k: ts.get(k)`, and
   `for k in ks: xs.get(k)` with `ks` untyped. LLVM answers None for 8 and 3,
   and reads e8 for 1. LLVM routes every `Array.get` to the raw-index `rt_at`
   (#15669), but these indices arrive tagged. Interpreter, JIT and Cranelift
   are right. Filed as
-  `llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md`.
+  `llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md`, now FIXED
+  on this branch with the same int-typed gate as Cranelift.
