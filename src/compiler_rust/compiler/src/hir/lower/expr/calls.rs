@@ -147,6 +147,137 @@ impl Lowerer {
         )
     }
 
+    /// todo 1123 ("like Rust", owner decision 2026-12-08 / todo 1110): a
+    /// function value passed to a parameter declared with a function type is
+    /// judged against that type. Before this, nothing checked it, so
+    /// `apply(half, 7)` with `g: fn(i64) -> i64` and `half: fn(f64) -> f64`
+    /// lowered and the JIT called `half` with a raw i64 (garbage).
+    ///
+    /// Accepted: the same signature; a value known to be a lambda closure
+    /// (`lambda_closure_signature`) whose open positions unify with the
+    /// parameter (an open lambda local is bound to the unified signature from
+    /// here on, as on a write into a local); a value whose own positions are
+    /// all concrete where the parameter is open (an erased generic slot,
+    /// `fn<T, U>(f: fn(T) -> U)`, takes any function, as before).
+    /// Rejected (E1003): two concrete positions that differ, a different
+    /// arity, an open-typed value that is not a known lambda in a concrete
+    /// slot (it may be a function compiled for one signature), and a
+    /// non-callable value. Function-type positions are invariant: an int ->
+    /// f64 conversion happens for a scalar argument at the call, never inside
+    /// a function type (the callee calls through its declared parameter type,
+    /// so a `fn(f64)` passed as `fn(i64)` would receive raw i64 bits).
+    /// Positional calls only (named or spread arguments keep the old path).
+    /// The function type of a global symbol used as a value or callee, when
+    /// it is known for sure. A function whose body is not lowered yet (one
+    /// declared after the use) is typed by its RESULT in `globals`, so
+    /// `e.ty` alone would call `fn later() -> i64` an integer and
+    /// `fn mk() -> fn(i64) -> i64` a `fn(i64) -> i64`. Taken from the
+    /// lowered function, else the signature recorded at registration
+    /// (`declared_function_value_types`) or import; `None` for anything
+    /// else (a flatten-owned or generic function, a global value).
+    fn global_fn_value_type(&mut self, e: &HirExpr) -> Option<TypeId> {
+        let HirExprKind::Global(symbol) = &e.kind else {
+            return None;
+        };
+        if let Some(function) = self.module.functions.iter().find(|f| &f.name == symbol) {
+            let fn_ty = HirType::Function {
+                params: function.params.iter().map(|param| param.ty).collect(),
+                ret: function.return_type,
+            };
+            return Some(self.module.types.register(fn_ty));
+        }
+        self.declared_function_value_types
+            .get(symbol)
+            .or_else(|| self.imported_function_value_types.get(symbol))
+            .copied()
+    }
+
+    pub(in crate::hir::lower) fn check_fn_value_call_args(
+        &mut self,
+        callee_ty: TypeId,
+        args: &[ast::Argument],
+        args_hir: &[HirExpr],
+        callee_name: &str,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<()> {
+        if args.iter().any(|a| a.name.is_some() || matches!(a.value, Expr::Spread(_))) {
+            return Ok(());
+        }
+        let Some(HirType::Function { params, .. }) = self.module.types.get(callee_ty).cloned() else {
+            return Ok(());
+        };
+        for (i, (arg, &slot_ty)) in args_hir.iter().zip(params.iter()).enumerate() {
+            if !matches!(self.module.types.get(slot_ty), Some(HirType::Function { .. })) {
+                continue;
+            }
+            // A global symbol is judged by its declared function type; one
+            // whose type is not known for sure is left alone (see
+            // `global_fn_value_type`).
+            let arg_ty = match &arg.kind {
+                HirExprKind::Global(_) => match self.global_fn_value_type(arg) {
+                    Some(ty) => ty,
+                    None => continue,
+                },
+                _ => arg.ty,
+            };
+            if matches!(self.module.types.get(arg_ty), Some(HirType::Function { .. })) {
+                let closure_sig = self.lambda_closure_signature(arg, ctx);
+                let value_ty = closure_sig.unwrap_or(arg_ty);
+                if self.fn_types_equal(slot_ty, value_ty) {
+                    continue;
+                }
+                if let Some(unified) = self.unify_fn_types(slot_ty, value_ty) {
+                    if closure_sig.is_some() {
+                        if let HirExprKind::Local(source) = arg.kind {
+                            ctx.fn_local_resolved_sigs.insert(source, unified);
+                        }
+                        continue;
+                    }
+                    if !self.fn_type_fills_open_position(value_ty, slot_ty) {
+                        continue;
+                    }
+                }
+                return Err(LowerError::Unsupported(format!(
+                    "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed a function `{}`; \
+                     a function value keeps one signature",
+                    crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                    i + 1,
+                    self.join_type_name(slot_ty),
+                    self.join_type_name(value_ty)
+                )));
+            }
+            // Same exceptions as `reject_scalar_into_function_local`: the
+            // function-valued operators are typed from an operand, and a
+            // suffix-guessed return type is not evidence.
+            if matches!(
+                arg.kind,
+                HirExprKind::Binary { op, .. }
+                    if matches!(op, BinOp::PipeForward | BinOp::LayerConnect | BinOp::Parallel)
+            ) || self.suffix_guessed_return_types.contains(&arg.ty)
+            {
+                continue;
+            }
+            let found = match self.module.types.get(arg.ty) {
+                Some(HirType::Nil) if ctx.unsafe_depth == 0 => "a nil",
+                Some(HirType::Int { .. }) => "an integer",
+                Some(HirType::Float { .. }) => "a float",
+                Some(HirType::Bool) => "a bool",
+                Some(HirType::Char) => "a char",
+                Some(HirType::String) => "a text",
+                Some(HirType::Tuple(_) | HirType::LabeledTuple(_)) => "a tuple",
+                Some(HirType::Array { .. } | HirType::Dict { .. }) => "a collection",
+                _ => continue,
+            };
+            return Err(LowerError::Unsupported(format!(
+                "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed {found} value, which is not callable",
+                crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                i + 1,
+                self.join_type_name(slot_ty)
+            )));
+        }
+        Ok(())
+    }
+
     /// Lower a function call expression to HIR
     ///
     /// Handles:
@@ -531,6 +662,16 @@ impl Lowerer {
         };
         if let Some(checkpoint) = extern_callee_capability_checkpoint {
             self.capability_env = checkpoint;
+        }
+        // todo 1123: a function value passed to a fn-typed parameter.
+        {
+            let callee_name = match callee {
+                Expr::Identifier(name) => name.as_str(),
+                _ => "the callee",
+            };
+            // A callee declared after this call is typed by its result here.
+            let callee_ty = self.global_fn_value_type(&func_hir).unwrap_or(func_hir.ty);
+            self.check_fn_value_call_args(callee_ty, args, &args_hir, callee_name, ctx)?;
         }
 
         // BOOL-ARG STATIC ADMISSION (doc/08_tracking/bug/bool_typed_parameter_accepts_non_bool_and_jit_corrupts_it_2026-08-04):

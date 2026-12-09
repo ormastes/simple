@@ -314,8 +314,9 @@ fn check_both(cases: &[(&str, i64)]) {
 /// lambda's function type, not its body type, or the field read is typed as a
 /// scalar (int- or float-bodied) and the call through it is refused or the
 /// handle is unboxed as a number. Base: "value is not callable: the callee
-/// has an integer type" / "... a float type". (`t.f()` itself is a method
-/// call on a tuple, unsupported by BOTH engines on base and here alike.)
+/// has an integer type" / "... a float type". (`t.f()` with method syntax is
+/// a field load plus a call since todo 1130, see
+/// `calling_a_labeled_tuple_function_field_with_method_syntax`.)
 #[test]
 fn labeled_tuple_lambda_elements_are_callable() {
     check_both(&[
@@ -462,4 +463,124 @@ fn an_open_typed_value_that_is_not_a_known_lambda_keeps_strict_equality() {
 fn nil_written_into_a_lambda_local_inside_unsafe_still_lowers() {
     lower("fn main() -> i64:\n    var f = \\: 1\n    val a = f()\n    unsafe:\n        f = nil\n    a\n")
         .expect("an unsafe nil write into a lambda local lowers");
+}
+
+const APPLY: &str = "fn apply(g: fn(i64) -> i64, v: i64) -> i64:\n    g(v)\n\nfn applyf(g: fn(f64) -> f64, v: f64) -> f64:\n    g(v)\n\nfn applymix(g: fn(i64) -> f64, v: i64) -> f64:\n    g(v)\n\nfn twice(k: fn(fn(i64) -> i64) -> i64) -> i64:\n    k(dbl)\n\nfn mapone<T, U>(f: fn(T) -> U, v: T) -> U:\n    f(v)\n\nfn erased(f: fn(any) -> any) -> i64:\n    0\n\n";
+
+fn with_apply(main_body: &str) -> String {
+    format!("{FN_VALUES}{APPLY}fn main() -> i64:\n{main_body}")
+}
+
+/// todo 1123: a function value passed to a fn-typed parameter is judged
+/// against the declared parameter type, "like Rust" (todo 1110): the same
+/// signature, a lambda (literal or known lambda local) whose open positions
+/// unify with it, a fn-typed parameter passed onward, or an erased generic
+/// slot are accepted, on both engines.
+#[test]
+fn a_function_value_argument_of_the_declared_signature_is_accepted() {
+    let cases: Vec<(String, i64)> = vec![
+        (with_apply("    apply(dbl, 7)\n"), 14),
+        (with_apply("    val f = dbl\n    apply(f, 7)\n"), 14),
+        (with_apply("    apply(\\x: x + 1, 7)\n"), 8),
+        (with_apply("    val t = \\x: x + 3\n    apply(t, 4)\n"), 7),
+        (with_apply("    val h = H(cb: dbl)\n    apply(h.cb, 5)\n"), 10),
+        (with_apply("    if applyf(half, 3.0) == 1.5:\n        1\n    else:\n        0\n"), 1),
+        (with_apply("    twice(\\g: g(4))\n"), 8),
+        (with_apply("    mapone(dbl, 5)\n"), 10),
+        (with_apply("    erased(dbl) + erased(bang)\n"), 0),
+        (
+            format!("{FN_VALUES}{APPLY}fn outer(g: fn(i64) -> i64) -> i64:\n    apply(g, 2)\n\nfn main() -> i64:\n    outer(dbl)\n"),
+            4,
+        ),
+        // A function declared AFTER the call is a forward reference whose
+        // value HIR types by its result (`i64`), not as a function: it is
+        // not a non-callable argument (src/compiler/80.driver/cache/
+        // cache_validator.spl `validate_shb(.., cache_validator_zero_interface_hash)`).
+        (
+            format!("{FN_VALUES}{APPLY}fn main() -> i64:\n    apply(later, 3)\n\nfn later(x: i64) -> i64:\n    x + 40\n"),
+            43,
+        ),
+        // ... judged by its declared signature, not by its result type:
+        // `mk` returns a function, but is itself a `fn() -> fn(i64) -> i64`.
+        (
+            format!(
+                "{FN_VALUES}{APPLY}fn takemk(m: fn() -> fn(i64) -> i64) -> i64:\n    val f = m()\n    f(5)\n\nfn main() -> i64:\n    takemk(mk)\n\nfn mk() -> fn(i64) -> i64:\n    dbl\n"
+            ),
+            10,
+        ),
+        // a callee declared after the call
+        (
+            format!("{FN_VALUES}fn main() -> i64:\n    apply_late(dbl, 2)\n\nfn apply_late(g: fn(i64) -> i64, v: i64) -> i64:\n    g(v)\n"),
+            4,
+        ),
+    ];
+    let borrowed: Vec<(&str, i64)> = cases.iter().map(|(src, want)| (src.as_str(), *want)).collect();
+    check_both(&borrowed);
+}
+
+/// todo 1123: a function value of ANOTHER signature passed to a fn-typed
+/// parameter is E1003 (base: accepted, and the JIT called `half` with a raw
+/// i64 and returned garbage). Function-type positions are invariant: the
+/// int -> f64 conversion applies to a scalar argument, not inside a function
+/// type, since the callee calls through the declared parameter type and no
+/// conversion happens there. A non-callable argument is E1003 too.
+#[test]
+fn a_function_value_argument_of_another_signature_is_a_type_mismatch() {
+    for body in [
+        "    apply(half, 7)\n",
+        "    apply(bang, 7)\n",
+        "    val h = half\n    apply(h, 7)\n",
+        "    applyf(dbl, 2.0)\n    0\n",
+        "    applymix(half, 2)\n    0\n",
+        "    apply(5, 7)\n",
+        "    apply(\"s\", 7)\n",
+        "    apply(\\x: \"t\", 7)\n",
+        "    val t = \\x: x\n    var g = bang\n    g = t\n    apply(t, 7)\n",
+    ] {
+        assert_type_mismatch(&with_apply(body));
+    }
+    // declaration order does not matter: a function argument or a callee
+    // declared after the call is judged by its declared signature
+    assert_type_mismatch(&format!(
+        "{FN_VALUES}{APPLY}fn main() -> i64:\n    apply(half2, 7)\n\nfn half2(x: f64) -> f64:\n    x * 0.5\n"
+    ));
+    assert_type_mismatch(&format!(
+        "{FN_VALUES}fn main() -> i64:\n    apply_late(half, 2)\n\nfn apply_late(g: fn(i64) -> i64, v: i64) -> i64:\n    g(v)\n"
+    ));
+    // a fn value typed open that is not a known lambda (a parameter) may be a
+    // function compiled for one concrete signature: strict, as for a local.
+    assert_type_mismatch(&format!(
+        "{FN_VALUES}{APPLY}fn usep(g: fn(any) -> any) -> i64:\n    apply(g, 7)\n\nfn main() -> i64:\n    0\n"
+    ));
+}
+
+/// todo 1130: `t.f(args)` where `f` is a function-valued field of a labeled
+/// tuple is a field load plus a call (no method `f` exists on a tuple), on
+/// both engines. Base: "method call on a tuple" failed on both.
+#[test]
+fn calling_a_labeled_tuple_function_field_with_method_syntax() {
+    let cases: Vec<(String, i64)> = vec![
+        (with_fn_values("    val t = (f: \\: 1, n: 2)\n    t.f() + t.n\n"), 3),
+        (with_fn_values("    val t = (f: \\x: x + 1, n: 2)\n    t.f(4) + t.n\n"), 7),
+        (with_fn_values("    val t = (f: dbl, n: 1)\n    t.f(3)\n"), 6),
+        (
+            with_fn_values("    val t = (f: half, n: 1)\n    if t.f(3.0) == 1.5:\n        1\n    else:\n        0\n"),
+            1,
+        ),
+        (with_fn_values("    val t = (n: 2, s: bang)\n    t.s(\"a\").len() + t.n\n"), 4),
+        // a builtin tuple method of the same name wins over the label
+        (with_fn_values("    val t = (len: \\: 9, n: 2)\n    t.len()\n"), 2),
+    ];
+    let borrowed: Vec<(&str, i64)> = cases.iter().map(|(src, want)| (src.as_str(), *want)).collect();
+    check_both(&borrowed);
+}
+
+/// todo 1130: the field call is an ordinary call: a non-callable field is
+/// refused, and a field holding a function of another signature passed to a
+/// fn-typed parameter is E1003 (todo 1123).
+#[test]
+fn a_labeled_tuple_field_call_keeps_the_call_checks() {
+    let err = lower(&with_fn_values("    val t = (f: 5, n: 2)\n    t.f()\n")).expect_err("non-callable field");
+    assert!(err.contains("not callable") || err.contains("E1003"), "unexpected error: {err}");
+    assert_type_mismatch(&with_apply("    val t = (f: half, n: 1)\n    apply(t.f, 7)\n"));
 }

@@ -1839,6 +1839,46 @@ impl Lowerer {
             return Ok(result);
         }
 
+        // todo 1130: `t.f(args)` where `f` labels an element of a labeled
+        // tuple. A tuple has no user methods, so once no builtin tuple method
+        // took the name this is a load of that element plus a call through
+        // it (an ordinary call: MIR refuses a non-callable element, and the
+        // fn-value argument check applies). It used to be a runtime method
+        // dispatch on `Tuple.f`, which exists on neither engine.
+        let labeled_field = match self.module.types.get(receiver_hir.ty) {
+            Some(HirType::LabeledTuple(fields)) => fields
+                .iter()
+                .enumerate()
+                .find(|(_, (label, _))| label == method)
+                .map(|(i, (_, ty))| (i, *ty)),
+            _ => None,
+        };
+        if let Some((index, field_ty)) = labeled_field {
+            let ret_ty = match self.module.types.get(field_ty) {
+                Some(HirType::Function { ret, .. }) => *ret,
+                _ => TypeId::ANY,
+            };
+            let func = HirExpr {
+                kind: HirExprKind::Index {
+                    receiver: Box::new(receiver_hir),
+                    index: Box::new(HirExpr {
+                        kind: HirExprKind::Integer(index as i64),
+                        ty: TypeId::I64,
+                    }),
+                },
+                ty: field_ty,
+            };
+            let args_hir = self.lower_call_args(args, ctx)?;
+            self.check_fn_value_call_args(field_ty, args, &args_hir, method, ctx)?;
+            return Ok(HirExpr {
+                kind: HirExprKind::Call {
+                    func: Box::new(func),
+                    args: args_hir,
+                },
+                ty: ret_ty,
+            });
+        }
+
         self.reject_unknown_result_method(receiver_hir.ty, method)?;
 
         // Lower arguments for generic method call
