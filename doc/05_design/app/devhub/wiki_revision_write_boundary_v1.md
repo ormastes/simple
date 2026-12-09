@@ -96,3 +96,11 @@ Record source/toolchain identity, repository object format, exact old/new
 revisions, actual Git observations, draft/receipt/reopen evidence, negative
 results and owner. No such writer or private concurrent fixture has been
 implemented in this documentation-only pass.
+
+## Read-only local Git generation registration
+
+The operator can now register a local bare repository and a full branch ref against the existing project binding and SPipe mount. Each registration binds realm, canonical project ID, repository ID, Wiki owner ID and canonical compatibility mount directory. The registry rejects duplicate project identities, logical domain owners, mount roots and physical repository/ref pairs. The operator owns the configured directory ancestry and keeps its paths stable for the duration of an observation. [Registry](../../../../src/app/devhub/wiki_git_generation_registry_v1.spl)
+
+The request supplies a project selector. The existing binding resolver selects the project in the current realm, and current project Read admission runs before the trusted mount lookup. The registry checks the returned identities and directory before reading Git. It uses the existing isolated Git process owner, disables lazy fetching and replacement objects, and accepts only a direct branch pointing at a commit whose full OID equals the mount revision. The result carries the project scope, logical owners, registered ref, object format and observed commit. A ref can move immediately after observation. [Isolated Git process owner](../../../../src/app/build/trusted_git_process.spl)
+
+The existing directory-backed document reader remains available. This registry observes a Git generation only. An immutable Markdown reader, expected-old publication, durable-intent admission, draft/receipt recovery and reader-visible publication remain open. The private fixture prepares SHA-1 and SHA-256 repositories with distinct project owners and moves one ref externally. It checks exact scope, wrong owner, symbolic and prefix-only refs, stale mount revision and revoked access. Native execution is pending. [Fixture](../../../../test/fixtures/devhub/wiki_git_generation_registry/main.spl)

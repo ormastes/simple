@@ -1,0 +1,42 @@
+#!/bin/sh
+# The native probe only observes. The harness owns and mutates these two
+# private bare repositories, including the one expected-old ref advance.
+set -eu
+[ "$#" -eq 1 ] && [ -x "$1" ] || exit 90
+probe=$(realpath -- "$1")
+umask 077
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/wiki-generation.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir "$scratch/north" "$scratch/south"
+repo_git() {
+    /usr/bin/env -i PATH=/usr/bin:/bin HOME=/dev/null XDG_CONFIG_HOME=/dev/null \
+        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+        /usr/bin/git -c user.name=Fixture -c user.email=fixture@invalid \
+        -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"
+}
+commit_page() {
+    repo=$1; content=$2
+    blob=$(printf '%s\n' "$content" | repo_git --git-dir="$repo" hash-object -w --stdin)
+    tree=$(printf '100644 blob %s\ttopic.md\n' "$blob" | repo_git --git-dir="$repo" mktree)
+    if [ "$#" -eq 3 ]; then
+        repo_git --git-dir="$repo" commit-tree "$tree" -p "$3" -m "$content"
+    else
+        repo_git --git-dir="$repo" commit-tree "$tree" -m "$content"
+    fi
+}
+north=$scratch/north.git; south=$scratch/south.git
+repo_git init -q --bare --object-format=sha1 "$north"
+repo_git init -q --bare --object-format=sha256 "$south"
+first=$(commit_page "$north" first)
+second=$(commit_page "$north" second "$first")
+foreign=$(commit_page "$south" foreign)
+repo_git --git-dir="$north" update-ref refs/heads/wiki "$first"
+repo_git --git-dir="$north" symbolic-ref refs/heads/alias refs/heads/wiki
+repo_git --git-dir="$north" update-ref refs/heads/sub/nested "$first"
+repo_git --git-dir="$south" update-ref refs/heads/wiki "$foreign"
+GIT_DIR="$south" "$probe" "$scratch" "$first" "$second" "$foreign" initial
+repo_git --git-dir="$north" update-ref refs/heads/wiki "$second" "$first"
+GIT_DIR="$south" "$probe" "$scratch" "$first" "$second" "$foreign" advanced
+[ "$(repo_git --git-dir="$north" rev-parse refs/heads/wiki)" = "$second" ]
+[ "$(repo_git --git-dir="$south" rev-parse refs/heads/wiki)" = "$foreign" ]
+printf '%s\n' 'PASS independently observed both direct refs across the external expected-old advance'
