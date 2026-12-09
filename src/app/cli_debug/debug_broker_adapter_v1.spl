@@ -61,6 +61,19 @@ pub fn debug_capture_note_v1(truncated: bool, sink_error: text) -> text:
         notes.push("sink_error: " + sink_error)
     notes.join("; ")
 
+# N4-P2-2: a second note (e.g. the stderr-fallback label) is joined to the capture note.
+pub fn debug_capture_note_join_v1(note: text, extra: text) -> text:
+    if note == "":
+        return extra
+    if extra == "":
+        return note
+    note + "; " + extra
+
+# N4-P2-1: pump skips an exited child, and a stopped one only while it is still alive; a
+# halted inferior that dies must still be folded to EXITED.
+pub fn debug_pump_skip_v1(exited: bool, stopped: bool, code: Option<i64>) -> bool:
+    exited or (stopped and code.is_none())
+
 # `assert at <file:line> thread=.. cond=.. message=..` from the first `ASSERT-RECORD` line
 # (assert_record_render_v1), or "" when the output holds none.
 pub fn debug_assert_stop_v1(output: text) -> text:
@@ -113,10 +126,12 @@ impl DebugServiceBackendV1:
         if not self.children.contains_key(qid) or not self.journals.contains_key(qid):
             return rec
         var c = self.children[qid]
-        if c.exited or rec.target == TargetStateV1.Stopped:
+        if c.exited:
+            return rec
+        val code = debug_child_exit_v1(c)
+        if debug_pump_skip_v1(false, rec.target == TargetStateV1.Stopped, code):
             return rec
         var journal = self.journals[qid]
-        val code = debug_child_exit_v1(c)
         val limit = debug_capture_limit_v1()
         val (out_bytes, out_next, out_full) = debug_tail_capped_v1(c.out_path, c.out_off, limit)
         if out_bytes.len() > 0:
@@ -150,7 +165,7 @@ impl DebugServiceBackendV1:
         val fb_stop = debug_assert_stop_v1(complete)
         val stop = if chan_stop != "": chan_stop else: fb_stop
         if chan_stop == "" and fb_stop != "":
-            next = record_with_capture(next, "assert record from stderr fallback (unverified)")
+            next = record_with_capture(next, debug_capture_note_join_v1(next.capture, "assert record from stderr fallback (unverified)"))
         val reason = if next.core.starts_with("assert at "): next.core else: stop
         match code:
             case Some(rc):
