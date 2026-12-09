@@ -25,7 +25,7 @@ use std.spec
 use app.office.slides.slides_app.{SlidesApp}
 use app.office.slides.slide.{Presentation, Slide, SlideElementKind, set_slide_builds, set_slide_notes, slide_count}
 use app.office.slides.anim_sequence.{AnimSequence, anim_step_new, anim_sequence_new, anim_sequence_add, sequence_click_count}
-use app.office.slides.deck_format.{parse_deck, deck_to_text}
+use app.office.slides.deck_format.{parse_deck, deck_to_text, deck_build_problems}
 use app.office.office_api.{slides_dropped_features}
 
 # Slide 0: onClick a, withPrevious b, onClick c  -> 2 clicks
@@ -243,3 +243,64 @@ describe "slides deck: builds persist through save/load":
         # oracle: deck writes `@build:` lines; the pptx exporter writes no <p:timing>
         expect(slides_dropped_features(app.presentation.slides, "pptx").contains("animation_builds")).to_equal(true)
         expect(slides_dropped_features(app.presentation.slides, "deck").contains("animation_builds")).to_equal(false)
+
+describe "slides deck: build fields are escaped, never injected or lost":
+    it "keeps_a_newline_in_a_build_field_from_injecting_deck_structure":
+        # @req REQ-WP14-019
+        step("Give slide A a build whose target id carries a newline, separator and notes directive")
+        val parsed = parse_deck("A\n---\nB")
+        var seq = anim_sequence_new()
+        seq = anim_sequence_add(seq, anim_step_new("x\n---\n@notes: injected", "fadeIn", "entrance", "onClick", 400, 0))
+        val slides: [Slide] = [set_slide_builds(parsed[0], seq), parsed[1]]
+        step("Save and reload")
+        val saved = deck_to_text(slides)
+        val back = parse_deck(saved)
+        # @capture(text): saved deck text
+        step("Verify still two slides, no injected notes, and the field round-trips exactly")
+        # oracle: the input deck has exactly 2 slides and no notes
+        expect(back.len()).to_equal(2)
+        expect(back[0].notes).to_equal("")
+        expect(back[1].notes).to_equal("")
+        expect(back[0].builds.steps.len()).to_equal(1)
+        expect(back[0].builds.steps[0].target_id).to_equal("x\n---\n@notes: injected")
+        expect(deck_build_problems(saved).len()).to_equal(0)
+
+    it "round_trips_spaces_empty_fields_percent_and_non_ascii_exactly":
+        # @req REQ-WP14-019
+        step("Build a step with a spaced effect, an empty category, a literal %20 and non-ASCII text")
+        var seq = anim_sequence_new()
+        seq = anim_sequence_add(seq, anim_step_new("título 1", "fly in", "", "100%20\t\r", 250, 0))
+        val slides: [Slide] = [set_slide_builds(parse_deck("A")[0], seq)]
+        val back = parse_deck(deck_to_text(slides))
+        step("Verify all four text fields come back byte-for-byte")
+        expect(back[0].builds.steps.len()).to_equal(1)
+        val s = back[0].builds.steps[0]
+        expect(s.target_id).to_equal("título 1")
+        expect(s.effect).to_equal("fly in")
+        expect(s.category).to_equal("")
+        expect(s.trigger).to_equal("100%20\t\r")
+        expect(s.duration_ms).to_equal(250)
+
+    it "reports_each_malformed_build_line_on_load":
+        # @req REQ-WP14-020
+        step("Load a deck with one good and three malformed @build: lines")
+        val content = "A\n@build: title fadeIn entrance onClick 400 0\n@build: title fadeIn entrance onClick\n@build: t e c onClick x 0\n---\nB\n@build: t%ZZ e c onClick 1 0"
+        val back = parse_deck(content)
+        val problems = deck_build_problems(content)
+        # @capture(text): reported problems
+        step("Verify the good step loads and each bad line is reported with its line number")
+        # oracle: lines 3 (5 tokens), 4 (non-integer duration), 7 (unknown %ZZ escape)
+        expect(back[0].builds.steps.len()).to_equal(1)
+        expect(problems.len()).to_equal(3)
+        expect(problems[0]).to_start_with("line 3: ")
+        expect(problems[1]).to_start_with("line 4: ")
+        expect(problems[2]).to_start_with("line 7: ")
+
+    it "keeps_the_last_bytes_of_non_ascii_deck_lines_on_load":
+        # @req REQ-WP14-021
+        step("Load a deck whose title and body end in non-ASCII text, with trailing spaces")
+        val back = parse_deck("Título ñ  \nbody café\n---\nZ")
+        # oracle: only trailing ASCII whitespace is stripped; every code point is kept
+        step("Verify the title and body text are intact")
+        expect(_title(back[0])).to_equal("Título ñ")
+        expect(deck_to_text(back)).to_start_with("Título ñ\nbody café\n---\nZ")

@@ -19,8 +19,19 @@ Lane: WP-14 Slides slice, branch `work/wp14-slides-nav-20261209`.
 - Spec: `test/01_unit/app/office/slides/slides_build_nav_spec.spl` — 0/11 before,
   11/11 after on the seed; sabotage (prev lands at step 0) turns
   `steps_back_into_the_previous_slides_last_build...` red.
-- Known limits: build tokens must not contain spaces; `parse_deck` reassigns slide
-  ids positionally (`slide1..N`) on load; pptx import/export of builds absent.
+- Review fix: `@build:` text fields are escaped (`%-` empty, `%25 %20 %09 %0A %0D`),
+  so newline injection (2 slides -> 3) and space/empty loss are closed; malformed
+  `@build:` lines are listed by `deck_build_problems(content)` (deck parsing had
+  no diagnostic channel). Also fixed `_rstrip` (`deck_format.spl`), which mixed
+  code-point `len()` with byte `slice` and cut the last bytes of every non-ASCII
+  deck line on load. Specs: "keeps_a_newline_in_a_build_field_from_injecting_deck_structure",
+  "round_trips_spaces_empty_fields_percent_and_non_ascii_exactly",
+  "reports_each_malformed_build_line_on_load",
+  "keeps_the_last_bytes_of_non_ascii_deck_lines_on_load" (15/15; sabotaging the
+  `\n` escape turns the injection spec red).
+- Known limits: `parse_deck` reassigns slide ids positionally (`slide1..N`) on
+  load; pptx import/export of builds absent; `macro_open_deck` does not yet
+  surface `deck_build_problems`.
 
 ## Fixed in this change
 
