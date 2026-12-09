@@ -1,0 +1,148 @@
+# MIDI 1.0 short-message parser for WIRE bytes (DIN/USB-MIDI stream payload).
+#
+# Not an SMF track parser: in a Standard MIDI File 0xFF starts a meta event
+# and events carry delta times; here 0xFF is System Reset (real-time) and there
+# are no delta times. Feed only live/wire short-message streams.
+#
+# - Running status: a data byte with no new status reuses the last channel status.
+# - Note-on with velocity 0 is reported as NoteOff (MIDI 1.0 spec).
+# - System real-time bytes (0xF8..0xFF) may appear anywhere, even inside a
+#   message or a sysex; they are skipped and do not touch running status.
+# - System exclusive (0xF0 .. 0xF7) and system common messages (0xF1..0xF6)
+#   are skipped and cancel running status. Any non-real-time status byte
+#   inside a sysex ends it implicitly (MIDI 1.0) and is then parsed normally.
+# - Truncated or malformed input is an Err, never a partial silent result:
+#   a message cut off at end of input, a message interrupted by another
+#   non-real-time status, a data byte with no running status, or a sysex
+#   still open at end of input.
+#
+# Field meaning by kind: note_on/note_off/poly_pressure: note + velocity;
+# control_change: note = controller, velocity = value; program_change and
+# channel_pressure: note = the one data byte, velocity 0; pitch_bend:
+# note = 14-bit value (LSB | MSB << 7), velocity 0.
+
+use std.common.media.core.{CodecError}
+
+pub enum MidiKind:
+    NoteOff
+    NoteOn
+    PolyPressure
+    ControlChange
+    ProgramChange
+    ChannelPressure
+    PitchBend
+
+pub struct MidiEvent:
+    kind: MidiKind
+    channel: i64
+    note: i64
+    velocity: i64
+
+fn _data_len(status: i64) -> i64:
+    val hi = status & 0xF0
+    if hi == 0xC0 or hi == 0xD0:
+        return 1
+    2
+
+fn _system_common_len(status: i64) -> i64:
+    if status == 0xF1 or status == 0xF3:
+        return 1
+    if status == 0xF2:
+        return 2
+    0
+
+fn _event(status: i64, d0: i64, d1: i64) -> MidiEvent:
+    val hi = status & 0xF0
+    val ch = status & 0x0F
+    if hi == 0x80:
+        return MidiEvent(kind: MidiKind.NoteOff, channel: ch, note: d0, velocity: d1)
+    if hi == 0x90:
+        if d1 == 0:
+            return MidiEvent(kind: MidiKind.NoteOff, channel: ch, note: d0, velocity: 0)
+        return MidiEvent(kind: MidiKind.NoteOn, channel: ch, note: d0, velocity: d1)
+    if hi == 0xA0:
+        return MidiEvent(kind: MidiKind.PolyPressure, channel: ch, note: d0, velocity: d1)
+    if hi == 0xB0:
+        return MidiEvent(kind: MidiKind.ControlChange, channel: ch, note: d0, velocity: d1)
+    if hi == 0xC0:
+        return MidiEvent(kind: MidiKind.ProgramChange, channel: ch, note: d0, velocity: 0)
+    if hi == 0xD0:
+        return MidiEvent(kind: MidiKind.ChannelPressure, channel: ch, note: d0, velocity: 0)
+    MidiEvent(kind: MidiKind.PitchBend, channel: ch, note: d0 | (d1 << 7), velocity: 0)
+
+pub fn midi_parse_short_messages(bytes: [u8]) -> Result<[MidiEvent], CodecError>:
+    """Decode channel voice messages from raw MIDI 1.0 bytes."""
+    var events: [MidiEvent] = []
+    var running = -1
+    var i = 0
+    val n = bytes.len()
+    while i < n:
+        val b = bytes[i] as i64
+        if b >= 0xF8:
+            i = i + 1
+        elif b == 0xF0:
+            running = -1
+            var j = i + 1
+            var closed = false
+            while j < n and not closed:
+                val c = bytes[j] as i64
+                if c == 0xF7:
+                    closed = true
+                    j = j + 1
+                elif c >= 0x80 and c < 0xF8:
+                    # Implicit end of sysex: leave the status byte for the outer loop.
+                    closed = true
+                else:
+                    j = j + 1
+            if not closed:
+                return Err(CodecError.TruncatedInput("midi: unterminated sysex at byte {i}"))
+            i = j
+        elif b >= 0xF1:
+            # System common (0xF7 alone is a stray EOX: zero data bytes).
+            running = -1
+            val want = _system_common_len(b)
+            var got = 0
+            var j = i + 1
+            while got < want:
+                if j >= n:
+                    return Err(CodecError.TruncatedInput("midi: system common at byte {i} cut off"))
+                val c = bytes[j] as i64
+                if c >= 0xF8:
+                    j = j + 1
+                elif c >= 0x80:
+                    return Err(CodecError.CorruptData("midi: system common at byte {i} interrupted at byte {j}"))
+                else:
+                    got = got + 1
+                    j = j + 1
+            i = j
+        else:
+            var status = running
+            var j = i
+            if b >= 0x80:
+                status = b
+                j = i + 1
+            if status < 0:
+                return Err(CodecError.CorruptData("midi: data byte at {i} with no running status"))
+            val want = _data_len(status)
+            var d0 = 0
+            var d1 = 0
+            var got = 0
+            while got < want:
+                if j >= n:
+                    return Err(CodecError.TruncatedInput("midi: message at byte {i} cut off"))
+                val c = bytes[j] as i64
+                if c >= 0xF8:
+                    j = j + 1
+                elif c >= 0x80:
+                    return Err(CodecError.CorruptData("midi: message at byte {i} interrupted by status at byte {j}"))
+                else:
+                    if got == 0:
+                        d0 = c
+                    else:
+                        d1 = c
+                    got = got + 1
+                    j = j + 1
+            events.push(_event(status, d0, d1))
+            running = status
+            i = j
+    Ok(events)
