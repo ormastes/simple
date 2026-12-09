@@ -60,6 +60,13 @@ pub(crate) fn ast_extern_runtime_target(f: &ast::FunctionDef) -> Option<String> 
     // (todo 1128): positional args are flat exprs, and `name: "sym"` lands in
     // `named_args` with only an Identifier placeholder in `args`.
     for attr in f.attributes.iter().filter(|a| a.name == "extern") {
+        // Same acceptance as the decorator path: a leading ABI kind other than
+        // runtime/c/C (e.g. "bare", "browser") is not a runtime binding, even
+        // with `name:`. A bare `name:` placeholder Identifier yields None.
+        let kind = attr.args.as_deref().and_then(|a| a.first()).and_then(extract_string_lit_expr);
+        if !matches!(kind.as_deref(), None | Some("runtime" | "c" | "C")) {
+            continue;
+        }
         if let Some(target) = attr
             .named_args
             .iter()

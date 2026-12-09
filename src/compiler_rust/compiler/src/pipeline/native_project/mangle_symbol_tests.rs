@@ -437,3 +437,18 @@ fn bodied_extern_named_attribute_binds_runtime_symbol() {
     assert!(units[0].functions.iter().all(|f| f.blocks.is_empty() || !f.name.ends_with("my_pid")));
     assert!(call_targets(&units[1]).iter().any(|t| t == "rt_getpid"), "{:?}", call_targets(&units[1]));
 }
+
+/// A non-runtime ABI kind with `name:` is not a runtime binding, exactly as on
+/// the decorator path: `@extern("bare", name: "rt_getpid")` keeps its body.
+#[test]
+fn bodied_extern_non_runtime_kind_with_name_keeps_its_body() {
+    let defs = "@extern(\"bare\", name: \"rt_getpid\")\nfn my_pid() -> i64:\n    7\n";
+    let main = "use defs.{my_pid}\n\nfn main():\n    val a = my_pid()\n    print \"{a}\"\n";
+    let units = compile_units(&[("defs.spl", defs), ("main.spl", main)]);
+    assert!(
+        units[0].functions.iter().any(|f| !f.blocks.is_empty() && f.name.ends_with("my_pid")),
+        "body dropped: {:?}",
+        units[0].functions.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+    assert!(!call_targets(&units[1]).iter().any(|t| t == "rt_getpid"), "{:?}", call_targets(&units[1]));
+}
