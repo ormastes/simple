@@ -1,0 +1,227 @@
+"""
+## Purpose and audience
+Unit specification and operator manual for `ManagedServiceHostV1` (4 package shapes, 6 component kinds, fixed 6-stage interceptor pipeline across local/remote calls, 4 single-owner transaction modes, staged generation rollout/drain/rollback, and non-destructive uninstall) and `project_services_v1` (checksummed append journal + torn-tail recovery + ACL-first keyset index).
+Audience: Managed service runtime and textual storage engineers.
+Requirements covered: REQ-SDS-002, REQ-SDS-004, REQ-SDS-005.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/01_unit/app/dev_server/managed_service_and_journal_spec.spl --mode=interpreter` and verify `sh scripts/check/sspec-score-seed-lane.shs test/01_unit/app/dev_server/managed_service_and_journal_spec.spl` reports zero blockers.
+
+## Compatibility and limitations
+Exercises in-process managed service lifecycle, interceptor execution, transaction boundary enforcement, append-journal replay, and ACL-filtered keyset queries.
+
+## Verification guidance and troubleshooting
+Inspect `src/app/dev_server/managed_service_server_v1.spl` and `src/app/dev_server/project_services_v1.spl` if interceptor ordering, cross-owner tx denial, or torn-tail truncation diverges.
+"""
+# Lifecycle: doc/01_research/local/simple_developer_server.md ; doc/03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md ; doc/04_architecture/simple_developer_server_carbon_v1.md ; doc/05_design/simple_developer_server_carbon_design_2026-12-09.md
+# @manual_section: managed-service-and-journal
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use app.dev_server.types_v1.{
+    PackageShapeKindV1, ComponentKindV1, SingletonScopeV1, TransactionModeV1,
+    InvocationEnvelopeV1
+}
+use app.dev_server.managed_service_server_v1.{
+    ServiceManifestV1, ComponentDescriptorV1, ManagedServiceHostV1
+}
+use app.dev_server.project_services_v1.{
+    make_committed_journal_frame_v1, make_torn_journal_frame_v1, replay_textual_journal_v1,
+    IndexDocumentV1, AuthorizedIndexViewV1
+}
+
+# @step: Install four package shapes, upgrade/drain/rollback, and uninstall preserving data root
+fn verify_package_shapes_lifecycle_and_drain() -> text:
+    var host = ManagedServiceHostV1.new("single_team")
+    val web_res = host.install_package(ServiceManifestV1(
+        service_id: "devhub-web", shape: PackageShapeKindV1.WebSwa, archive_ext: "swa",
+        generation: 1, min_host_abi: "1.0", executable_entry: "/app/devhub",
+        required_dep: "", required_dep_min_gen: 0, secret_ref: "sec:web", migration_compatible: true
+    ), "var/devhub")
+    val svc_res = host.install_package(ServiceManifestV1(
+        service_id: "tracker-svc", shape: PackageShapeKindV1.ServiceSpk, archive_ext: "spk",
+        generation: 1, min_host_abi: "1.0", executable_entry: "tracker.issue_edit",
+        required_dep: "", required_dep_min_gen: 0, secret_ref: "sec:trk", migration_compatible: true
+    ), "var/tracker")
+    val cli_res = host.install_package(ServiceManifestV1(
+        service_id: "devhub-cli", shape: PackageShapeKindV1.CliSpk, archive_ext: "spk",
+        generation: 1, min_host_abi: "1.0", executable_entry: "devhub",
+        required_dep: "tracker-svc", required_dep_min_gen: 1, secret_ref: "", migration_compatible: true
+    ), "")
+    val comp_res = host.install_package(ServiceManifestV1(
+        service_id: "team-bundle", shape: PackageShapeKindV1.CompositionSpk, archive_ext: "spk",
+        generation: 1, min_host_abi: "1.0", executable_entry: "bundle",
+        required_dep: "devhub-cli", required_dep_min_gen: 1, secret_ref: "", migration_compatible: true
+    ), "")
+    val upgrade_res = host.install_package(ServiceManifestV1(
+        service_id: "tracker-svc", shape: PackageShapeKindV1.ServiceSpk, archive_ext: "spk",
+        generation: 2, min_host_abi: "1.0", executable_entry: "tracker.issue_edit",
+        required_dep: "", required_dep_min_gen: 0, secret_ref: "sec:trk", migration_compatible: true
+    ), "var/tracker")
+    val rb_gen = host.rollback_package("tracker-svc").unwrap()
+    val kept_data = host.uninstall_package_keep_data("tracker-svc").unwrap()
+    "shapes={web_res.is_ok()},{svc_res.is_ok()},{cli_res.is_ok()},{comp_res.is_ok()};upg={upgrade_res.unwrap()};rb={rb_gen};kept={kept_data}"
+
+# @step: Exercise local/remote interceptor parity, cross-owner tx denial, singleton lease expiry, and partition fencing
+fn verify_managed_interceptors_tx_and_fencing() -> text:
+    var host = ManagedServiceHostV1.new("single_team")
+    val _d1 = host.deploy_component(ComponentDescriptorV1(
+        component_id: "tracker.edit", interface_version: "1.0.0", kind: ComponentKindV1.StatelessRequest,
+        singleton_scope: SingletonScopeV1.ProcessScope, tx_mode: TransactionModeV1.JoinOrStart,
+        data_owner: "tracker", max_concurrent_per_tenant: 4, max_queue_retries: 3,
+        permitted_callers: ["alice"], swa_ref: "devhub", cli_ref: "devhub issue"
+    ), 1, "var/tracker")
+    val _d2 = host.deploy_component(ComponentDescriptorV1(
+        component_id: "room.writer", interface_version: "1.0.0", kind: ComponentKindV1.PartitionSession,
+        singleton_scope: SingletonScopeV1.TenantScope, tx_mode: TransactionModeV1.Independent,
+        data_owner: "messenger", max_concurrent_per_tenant: 8, max_queue_retries: 3,
+        permitted_callers: ["alice"], swa_ref: "chat", cli_ref: "chat send"
+    ), 1, "var/chat")
+    val _d3 = host.deploy_component(ComponentDescriptorV1(
+        component_id: "ops.migrator", interface_version: "1.0.0", kind: ComponentKindV1.ScopedSingleton,
+        singleton_scope: SingletonScopeV1.ClusterScope, tx_mode: TransactionModeV1.RequireExisting,
+        data_owner: "ops", max_concurrent_per_tenant: 1, max_queue_retries: 1,
+        permitted_callers: ["alice"], swa_ref: "", cli_ref: "simple service"
+    ), 1, "var/ops")
+    val _lease = host.acquire_singleton_lease("ops.migrator", "node-a", 1000, 500).unwrap()
+
+    val local_ok = host.invoke_component(InvocationEnvelopeV1(
+        transport: "local", caller_principal: "alice", realm: "acme.lan", project_id: "p1",
+        tenant_id: "t1", interface_version: "1.0.0", operation_id: "op-local-1",
+        component_id: "tracker.edit", partition_key: "issue-1", occurrence_id: "",
+        idempotency_key: "k1", correlation_id: "c1", deadline_ms: 5000, now_ms: 1000,
+        expected_revision: 0, cancelled: false, existing_tx_owner: "", lease_generation: 1, payload: "a"
+    ))
+    val remote_ok = host.invoke_component(InvocationEnvelopeV1(
+        transport: "http", caller_principal: "alice", realm: "acme.lan", project_id: "p1",
+        tenant_id: "t1", interface_version: "1.0.0", operation_id: "op-http-1",
+        component_id: "tracker.edit", partition_key: "issue-1", occurrence_id: "",
+        idempotency_key: "k2", correlation_id: "c2", deadline_ms: 5000, now_ms: 1000,
+        expected_revision: 1, cancelled: false, existing_tx_owner: "tracker", lease_generation: 1, payload: "b"
+    ))
+    val cross_tx = host.invoke_component(InvocationEnvelopeV1(
+        transport: "http", caller_principal: "alice", realm: "acme.lan", project_id: "p1",
+        tenant_id: "t1", interface_version: "1.0.0", operation_id: "op-cross-tx",
+        component_id: "tracker.edit", partition_key: "issue-1", occurrence_id: "",
+        idempotency_key: "k3", correlation_id: "c3", deadline_ms: 5000, now_ms: 1000,
+        expected_revision: 2, cancelled: false, existing_tx_owner: "wiki", lease_generation: 1, payload: "c"
+    ))
+    val part_ok = host.invoke_component(InvocationEnvelopeV1(
+        transport: "http", caller_principal: "alice", realm: "acme.lan", project_id: "p1",
+        tenant_id: "t1", interface_version: "1.0.0", operation_id: "op-part-1",
+        component_id: "room.writer", partition_key: "room-1", occurrence_id: "",
+        idempotency_key: "k4", correlation_id: "c4", deadline_ms: 5000, now_ms: 1000,
+        expected_revision: 0, cancelled: false, existing_tx_owner: "", lease_generation: 1, payload: "m1"
+    ))
+    val stale_part = host.invoke_component(InvocationEnvelopeV1(
+        transport: "http", caller_principal: "alice", realm: "acme.lan", project_id: "p1",
+        tenant_id: "t1", interface_version: "1.0.0", operation_id: "op-part-stale",
+        component_id: "room.writer", partition_key: "room-1", occurrence_id: "",
+        idempotency_key: "k5", correlation_id: "c5", deadline_ms: 5000, now_ms: 1000,
+        expected_revision: 1, cancelled: false, existing_tx_owner: "", lease_generation: 1, payload: "m2"
+    ))
+    val expired_sing = host.invoke_component(InvocationEnvelopeV1(
+        transport: "local", caller_principal: "alice", realm: "acme.lan", project_id: "p1",
+        tenant_id: "t1", interface_version: "1.0.0", operation_id: "op-sing-exp",
+        component_id: "ops.migrator", partition_key: "global", occurrence_id: "",
+        idempotency_key: "k6", correlation_id: "c6", deadline_ms: 5000, now_ms: 2000,
+        expected_revision: 0, cancelled: false, existing_tx_owner: "ops", lease_generation: 1, payload: "mig"
+    ))
+    val unauth_replay = host.invoke_component(InvocationEnvelopeV1(
+        transport: "http", caller_principal: "mallory", realm: "acme.lan", project_id: "p1",
+        tenant_id: "t1", interface_version: "1.0.0", operation_id: "op-local-1",
+        component_id: "tracker.edit", partition_key: "issue-1", occurrence_id: "",
+        idempotency_key: "k1", correlation_id: "c-unauth", deadline_ms: 5000, now_ms: 1000,
+        expected_revision: 0, cancelled: false, existing_tx_owner: "", lease_generation: 1, payload: "a"
+    ))
+    val conflict_op = host.invoke_component(InvocationEnvelopeV1(
+        transport: "http", caller_principal: "alice", realm: "acme.lan", project_id: "p1",
+        tenant_id: "t1", interface_version: "1.0.0", operation_id: "op-local-1",
+        component_id: "tracker.edit", partition_key: "issue-1", occurrence_id: "",
+        idempotency_key: "k1", correlation_id: "c-conf", deadline_ms: 5000, now_ms: 1000,
+        expected_revision: 0, cancelled: false, existing_tx_owner: "", lease_generation: 1, payload: "tampered"
+    ))
+    val zero_part = host.invoke_component(InvocationEnvelopeV1(
+        transport: "http", caller_principal: "alice", realm: "acme.lan", project_id: "p1",
+        tenant_id: "t1", interface_version: "1.0.0", operation_id: "op-part-zero",
+        component_id: "room.writer", partition_key: "room-2", occurrence_id: "",
+        idempotency_key: "k-z", correlation_id: "c-z", deadline_ms: 5000, now_ms: 1000,
+        expected_revision: 0, cancelled: false, existing_tx_owner: "", lease_generation: 0, payload: "m0"
+    ))
+    val ext_bad = match host.deploy_component(ComponentDescriptorV1(
+        component_id: "ext.sfu", interface_version: "1.0.0", kind: ComponentKindV1.ExternalProcess,
+        singleton_scope: SingletonScopeV1.ProcessScope, tx_mode: TransactionModeV1.JoinOrStart,
+        data_owner: "media", max_concurrent_per_tenant: 1, max_queue_retries: 1,
+        permitted_callers: ["alice"], swa_ref: "", cli_ref: ""
+    ), 1, ""):
+        case Ok(_): "OK"
+        case Err(e): e
+    val quar_res = host.record_message_failure("room.writer", "msg-9", 3).unwrap()
+    val same_stages = local_ok.interceptors_executed.join(",") == remote_ok.interceptors_executed.join(",")
+    "stages_match={same_stages};local_rev={local_ok.committed_revision};remote_rev={remote_ok.committed_revision};cross={cross_tx.error_code};part_ok={part_ok.ok};stale={stale_part.error_code};sing={expired_sing.error_code};unauth={unauth_replay.error_code};opconf={conflict_op.error_code};zpart={zero_part.error_code};ext={ext_bad};quar={quar_res}"
+
+# @step: Replay checksummed append journal with duplicate import and torn tail, and query ACL-first index
+fn verify_journal_replay_and_acl_keyset_index() -> text:
+    val f1 = make_committed_journal_frame_v1(1, "ISSUE-1", 0, "mut-1", "create")
+    val f1_dup = make_committed_journal_frame_v1(2, "ISSUE-1", 0, "mut-1", "create")
+    val f2 = make_committed_journal_frame_v1(3, "ISSUE-1", 1, "mut-2", "assign")
+    val torn = make_torn_journal_frame_v1(4, "ISSUE-1", 2, "mut-3", "uncommitted", true)
+    val rep = replay_textual_journal_v1([f1, f1_dup, f2, torn])
+
+    val empty_mut = make_committed_journal_frame_v1(4, "ISSUE-1", 2, "", "empty")
+    val rep_empty = replay_textual_journal_v1([f1, empty_mut])
+
+    var idx = AuthorizedIndexViewV1.new(5, 3)
+    idx.index_doc(IndexDocumentV1(doc_id: "d3", project_id: "p1", scope: "project", title: "Public 2", owner_seq: 3, allowed_principals: ["alice"]))
+    idx.index_doc(IndexDocumentV1(doc_id: "d2", project_id: "p2", scope: "project", title: "Secret P2", owner_seq: 2, allowed_principals: ["bob"]))
+    idx.index_doc(IndexDocumentV1(doc_id: "d1", project_id: "p1", scope: "project", title: "Public 1", owner_seq: 1, allowed_principals: ["alice", "bob"]))
+
+    val alice_p1 = idx.query_keyset("alice", "project", "", 1)
+    val alice_p2 = idx.query_keyset("alice", "project", alice_p1.next_cursor, 1)
+    val stale_cur = idx.query_keyset("alice", "project", "gen4:1", 1)
+    val bad_lim = idx.query_keyset("alice", "project", "", 0)
+    "committed={rep.committed_count};dedup={rep.deduplicated_count};torn={rep.truncated_tail_count};empty_torn={rep_empty.truncated_tail_count};rev={rep.latest_revision_by_record[\"ISSUE-1\"]};alice_total={alice_p1.total_authorized};p2_id={alice_p2.items[0].doc_id};stale={stale_cur.error_code};bad_lim={bad_lim.error_code}"
+
+describe "Managed Service Server & Textual Journal/Index":
+
+    it "installs all four package shapes, rolls back active generations, and preserves data on uninstall":
+        # @req REQ-SDS-004
+        # @capture(exec): package shape install, upgrade, rollback, and uninstall output
+        step("Install web/service/cli/composition packages, upgrade tracker-svc to gen 2, rollback to gen 1, and uninstall preserving data")
+        val res = verify_package_shapes_lifecycle_and_drain()
+        expect(res).to_contain("shapes=true,true,true,true") # oracle: all four package shapes install cleanly
+        expect(res).to_contain("upg=2") # oracle: upgraded tracker-svc to generation 2
+        expect(res).to_contain("rb=1") # oracle: rollback restores generation 1
+        expect(res).to_contain("kept=var/tracker") # oracle: uninstall preserves persistent owner data root
+
+    it "runs identical 6-stage interceptors across local and remote calls and fences cross-owner tx, stale partitions, and expired leases":
+        # @req REQ-SDS-005
+        # @capture(exec): managed interceptor parity and fencing errors
+        step("Invoke components locally and over HTTP, then trigger cross-owner tx, stale partition epoch, and expired singleton lease")
+        val out = verify_managed_interceptors_tx_and_fencing()
+        expect(out).to_contain("stages_match=true") # oracle: local and remote invocations traverse identical 6 interceptor stages
+        expect(out).to_contain("local_rev=1") # oracle: first commit advances revision to 1
+        expect(out).to_contain("remote_rev=2") # oracle: second commit advances revision to 2
+        expect(out).to_contain("cross=TX_CROSS_OWNER_FORBIDDEN") # oracle: cross-owner transaction propagation rejected
+        expect(out).to_contain("stale=STALE_OWNER_GENERATION") # oracle: obsolete partition epoch rejected
+        expect(out).to_contain("sing=SINGLETON_LEASE_EXPIRED") # oracle: expired singleton lease rejected
+        expect(out).to_contain("unauth=CALLER_NOT_PERMITTED") # oracle: unauthorized caller cannot replay operation_id
+        expect(out).to_contain("opconf=OPERATION_ID_CONFLICT") # oracle: operation_id reuse with mismatched payload denied
+        expect(out).to_contain("zpart=STALE_OWNER_GENERATION") # oracle: non-positive partition lease generation rejected
+        expect(out).to_contain("ext=EXTERNAL_PROCESS_NO_DIRECT_TX") # oracle: external process cannot claim owner transactions
+        expect(out).to_contain("quar=true") # oracle: message retries reaching max_queue_retries quarantine message
+
+    it "recovers torn journal tails deterministically and filters index totals before keyset cursor pagination":
+        # @req REQ-SDS-002
+        # @capture(exec): journal replay counts and ACL-first keyset pagination output
+        step("Replay journal with duplicate mutation and torn tail, and paginate ACL-filtered snapshot index")
+        val out = verify_journal_replay_and_acl_keyset_index()
+        expect(out).to_contain("committed=2") # oracle: two unique committed frames applied
+        expect(out).to_contain("dedup=1") # oracle: repeated import deduplicated by mutation_id
+        expect(out).to_contain("torn=1") # oracle: uncommitted corrupt tail truncated
+        expect(out).to_contain("empty_torn=1") # oracle: empty mutation_id truncated fail-closed
+        expect(out).to_contain("rev=2") # oracle: record revision reaches 2 deterministically
+        expect(out).to_contain("alice_total=2") # oracle: unauthorized bob-only doc excluded from alice total
+        expect(out).to_contain("p2_id=d3") # oracle: out-of-order docs sorted by owner_seq yield d3 on page 2
+        expect(out).to_contain("stale=INDEX_CURSOR_REVISION_INCOMPATIBLE") # oracle: cursor from older generation rejected
+        expect(out).to_contain("bad_lim=INDEX_LIMIT_INVALID") # oracle: non-positive keyset limit rejected
