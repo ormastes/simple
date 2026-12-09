@@ -21,32 +21,47 @@ pub fn _extract_flag(cmd_args: [text], flag_name: text, default_val: text) -> te
 
 fn _replace_word(content: text, old_word: text, new_word: text) -> text:
     # Replace all whole-word occurrences of old_word with new_word
+    val old_bytes = old_word.byte_len()
+    val content_bytes = content.byte_len()
+    if old_bytes == 0 or old_bytes > content_bytes:
+        return content
     var result: [text] = []
+    var last_copy = 0
     var pos = 0
-    while pos <= content.len() - old_word.len():
-        val candidate = content.substring(pos, pos + old_word.len())
+    while pos <= content_bytes - old_bytes:
+        val candidate = content.substring(pos, pos + old_bytes)
         if candidate == old_word:
             var left_ok = true
             var right_ok = true
             if pos > 0:
-                val lch = content.substring(pos - 1, pos)
-                val lw = (lch >= "a" and lch <= "z") or (lch >= "A" and lch <= "Z") or (lch >= "0" and lch <= "9") or lch == "_"
+                val lb = content.byte_at(pos - 1)
+                val lw = (lb >= 97 and lb <= 122) or (lb >= 65 and lb <= 90) or (lb >= 48 and lb <= 57) or lb == 95
                 if lw:
                     left_ok = false
-            if pos + old_word.len() < content.len():
-                val rch = content.substring(pos + old_word.len(), pos + old_word.len() + 1)
-                val rw = (rch >= "a" and rch <= "z") or (rch >= "A" and rch <= "Z") or (rch >= "0" and rch <= "9") or rch == "_"
+            if pos + old_bytes < content_bytes:
+                val rb = content.byte_at(pos + old_bytes)
+                val rw = (rb >= 97 and rb <= 122) or (rb >= 65 and rb <= 90) or (rb >= 48 and rb <= 57) or rb == 95
                 if rw:
                     right_ok = false
             if left_ok and right_ok:
+                if pos > last_copy:
+                    result.push(content.substring(last_copy, pos))
                 result.push(new_word)
-                pos = pos + old_word.len()
+                pos = pos + old_bytes
+                last_copy = pos
                 continue
-        result.push(content.substring(pos, pos + 1))
-        pos = pos + 1
-    # Remaining chars
-    if pos < content.len():
-        result.push(content.substring(pos))
+        val b = content.byte_at(pos)
+        if b < 128:
+            pos = pos + 1
+        elif b < 224:
+            pos = pos + 2
+        elif b < 240:
+            pos = pos + 3
+        else:
+            pos = pos + 4
+    # Remaining bytes
+    if last_copy < content_bytes:
+        result.push(content.substring(last_copy))
     result.join("")
 
 fn _collect_symbol_sets(content: text, fn_names: [text], type_names: [text], param_names: [text]):
@@ -99,22 +114,22 @@ fn _classify_token(word: text, col: i64, line: text, kw_list: [text], fn_names: 
             return "keyword"
 
     # Check if it's a type name (starts with uppercase)
-    val first = word.substring(0, 1)
-    val is_upper = first >= "A" and first <= "Z"
-    if is_upper:
-        for tn in type_names:
-            if word == tn:
-                return "type"
-        return "type"
+    if word != "":
+        val first = word.byte_at(0)
+        val is_upper = first >= 65 and first <= 90
+        if is_upper:
+            for tn in type_names:
+                if word == tn:
+                    return "type"
+            return "type"
 
     # Check if it's a function name
     for fn_name in fn_names:
         if word == fn_name:
             # Check if followed by ( on this line
-            val after_pos = col + word.len()
-            if after_pos < line.len():
-                val next_ch = line.substring(after_pos, after_pos + 1)
-                if next_ch == "(":
+            val after_pos = col + word.byte_len()
+            if after_pos < line.byte_len():
+                if line.byte_at(after_pos) == 40:
                     return "function"
             return "function"
 
@@ -124,9 +139,8 @@ fn _classify_token(word: text, col: i64, line: text, kw_list: [text], fn_names: 
             return "parameter"
 
     # Check if preceded by . (property access)
-    if col > 0:
-        val prev = line.substring(col - 1, col)
-        if prev == ".":
+    if col > 0 and col <= line.byte_len():
+        if line.byte_at(col - 1) == 46:
             return "property"
 
     # Check if self
@@ -188,29 +202,29 @@ fn _infer_type_from_rhs(rhs: text, fn_returns: Dict<text, text>) -> text:
     if rhs == "":
         return ""
 
-    val first = rhs.substring(0, 1)
+    val first = rhs.byte_at(0)
 
-    if first == "\"":
+    if first == 34:
         return "text"
     if rhs == "true" or rhs == "false":
         return "bool"
     if rhs == "nil":
         return "nil"
-    if first == "[":
+    if first == 91:
         return "array"
-    if first == "(" and rhs.contains(","):
+    if first == 40 and rhs.contains(","):
         return "tuple"
 
     # Negative number
-    if first == "-" and rhs.len() > 1:
-        val second = rhs.substring(1, 2)
-        val is_d = second >= "0" and second <= "9"
+    if first == 45 and rhs.byte_len() > 1:
+        val second = rhs.byte_at(1)
+        val is_d = second >= 48 and second <= 57
         if is_d:
             if rhs.contains("."):
                 return "f64"
             return "i64"
 
-    val is_digit = first >= "0" and first <= "9"
+    val is_digit = first >= 48 and first <= 57
     if is_digit:
         if rhs.starts_with("0x") or rhs.starts_with("0b") or rhs.starts_with("0o"):
             return "i64"
@@ -240,10 +254,11 @@ pub fn _count_indent(line: text) -> i64:
     count
 
 fn _extract_ident_from(s: text) -> text:
+    val slen = s.byte_len()
     var end_pos = 0
-    while end_pos < s.len():
-        val ch = s.substring(end_pos, end_pos + 1)
-        val ok = (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_"
+    while end_pos < slen:
+        val b = s.byte_at(end_pos)
+        val ok = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
         if not ok:
             break
         end_pos = end_pos + 1
@@ -252,10 +267,11 @@ fn _extract_ident_from(s: text) -> text:
     s.substring(0, end_pos)
 
 fn _extract_params_from(s: text) -> text:
+    val slen = s.byte_len()
     var paren_start = -1
     var pi = 0
-    while pi < s.len():
-        if s.substring(pi, pi + 1) == "(":
+    while pi < slen:
+        if s.byte_at(pi) == 40:
             paren_start = pi
             break
         pi = pi + 1
@@ -264,11 +280,11 @@ fn _extract_params_from(s: text) -> text:
     var depth = 0
     var paren_end = -1
     var qi = paren_start
-    while qi < s.len():
-        val ch = s.substring(qi, qi + 1)
-        if ch == "(":
+    while qi < slen:
+        val b = s.byte_at(qi)
+        if b == 40:
             depth = depth + 1
-        elif ch == ")":
+        elif b == 41:
             depth = depth - 1
             if depth == 0:
                 paren_end = qi
@@ -279,15 +295,15 @@ fn _extract_params_from(s: text) -> text:
     s.substring(paren_start + 1, paren_end)
 
 fn _extract_return_from(s: text) -> text:
+    val slen = s.byte_len()
     var ai = 0
-    while ai < s.len() - 1:
-        val two = s.substring(ai, ai + 2)
-        if two == "->":
+    while ai < slen - 1:
+        if s.byte_at(ai) == 45 and s.byte_at(ai + 1) == 62:
             val after = s.substring(ai + 2).trim()
+            val alen = after.byte_len()
             var end_pos = 0
-            while end_pos < after.len():
-                val ch = after.substring(end_pos, end_pos + 1)
-                if ch == ":":
+            while end_pos < alen:
+                if after.byte_at(end_pos) == 58:
                     break
                 end_pos = end_pos + 1
             return after.substring(0, end_pos).trim()
@@ -296,20 +312,21 @@ fn _extract_return_from(s: text) -> text:
 
 fn _extract_call_name(rhs: text) -> text:
     # Extract function name from a call expression like "foo(x, y)"
+    val rlen = rhs.byte_len()
     var end_pos = 0
-    while end_pos < rhs.len():
-        val ch = rhs.substring(end_pos, end_pos + 1)
-        if ch == "(":
+    while end_pos < rlen:
+        if rhs.byte_at(end_pos) == 40:
             break
         end_pos = end_pos + 1
     if end_pos == 0:
         return ""
     # Handle method calls: obj.method( -> take "method"
     var name_part = rhs.substring(0, end_pos)
+    val nlen = name_part.byte_len()
     var dot_pos = -1
     var di = 0
-    while di < name_part.len():
-        if name_part.substring(di, di + 1) == ".":
+    while di < nlen:
+        if name_part.byte_at(di) == 46:
             dot_pos = di
         di = di + 1
     if dot_pos >= 0:
