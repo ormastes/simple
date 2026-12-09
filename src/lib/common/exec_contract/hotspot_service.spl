@@ -56,6 +56,50 @@ pub fn code_version_state_code(state: CodeVersionState) -> i64:
         case Retired: 3
         case Invalid: 4
 
+pub fn code_version_state_name(state: CodeVersionState) -> text:
+    match state:
+        case Unpublished: "unpublished"
+        case Current: "current"
+        case Superseded: "superseded"
+        case Retired: "retired"
+        case Invalid: "invalid"
+
+# Explicit CodeVersion state transition table (design §6.1):
+#   Unpublished -> Current -> Superseded -> Retired
+#   Current -> Invalid, Superseded -> Invalid
+# Every other edge (20 of 25 pairs) is forbidden.
+pub fn code_version_transition_allowed(from_state: CodeVersionState, to_state: CodeVersionState) -> bool:
+    val from_code = code_version_state_code(from_state)
+    val to_code = code_version_state_code(to_state)
+    if from_code == 0:
+        return to_code == 1
+    if from_code == 1:
+        return to_code == 2 or to_code == 4
+    if from_code == 2:
+        return to_code == 3 or to_code == 4
+    false
+
+pub fn code_version_transition_reason(from_state: CodeVersionState, to_state: CodeVersionState) -> text:
+    if code_version_transition_allowed(from_state, to_state):
+        return ""
+    "code-version-forbidden-transition: " + code_version_state_name(from_state) + " -> " + code_version_state_name(to_state)
+
+pub fn code_version_transition(version: CodeVersion, to_state: CodeVersionState, reason: text) -> Result<CodeVersion, text>:
+    val err = code_version_transition_reason(version.state, to_state)
+    if err != "":
+        return Err(err)
+    Ok(CodeVersion(
+        version_id: version.version_id,
+        key: version.key,
+        tier: version.tier,
+        state: to_state,
+        compiled_module_id: version.compiled_module_id,
+        compiled_fn_index: version.compiled_fn_index,
+        reason: reason,
+        native_entries: version.native_entries,
+        traps: version.traps
+    ))
+
 pub struct CodeVersion:
     version_id: u64
     key: ProfileKey
@@ -113,6 +157,100 @@ pub fn hotspot_benefit_allows_compile(input: BenefitInput) -> bool:
     val saved = _sat_mul(input.expected_remaining_calls, gain_per_call)
     val cost = _sat_add(input.compile_ns, input.margin_ns)
     saved > cost
+
+# Independent compile cost estimate (design §5.4). Bytes are never added to time.
+pub struct CompileCostEstimate:
+    compile_ns_est: i64
+    guard_ns_est: i64
+    profile_ns_est: i64
+    code_bytes_est: i64
+    transient_bytes_est: i64
+    has_background_slot: bool
+
+# Enforce each budget independently; returns "" when admitted, otherwise a stable reason.
+pub fn compile_budget_check(estimate: CompileCostEstimate, budget: CompileBudget) -> text:
+    if estimate.compile_ns_est < 0 or estimate.guard_ns_est < 0 or estimate.profile_ns_est < 0 or estimate.code_bytes_est < 0 or estimate.transient_bytes_est < 0:
+        return "budget-negative-estimate"
+    if budget.code_bytes <= 0 or estimate.code_bytes_est > budget.code_bytes:
+        return "budget-code-bytes-exceeded"
+    if budget.transient_bytes <= 0 or estimate.transient_bytes_est > budget.transient_bytes:
+        return "budget-transient-bytes-exceeded"
+    if not estimate.has_background_slot:
+        if budget.compile_ns <= 0 or estimate.compile_ns_est > budget.compile_ns:
+            return "budget-compile-ns-exceeded"
+    ""
+
+pub struct MeasuredBenefitRow:
+    language: ExecLanguage
+    tier: SharedExecTier
+    saved_ns_per_call: i64
+    compile_ns: i64
+
+# Seeded empty (design §5.4); filled only from measured compilations.
+# While empty for a (language, tier) pair, call-count thresholds decide.
+pub class BenefitTable:
+    rows: [MeasuredBenefitRow]
+
+    static fn empty() -> BenefitTable:
+        BenefitTable(rows: [])
+
+    fn _find_index(language: ExecLanguage, tier: SharedExecTier) -> i64:
+        val lang_code = exec_language_code(language)
+        val tier_code = shared_exec_tier_code(tier)
+        for index in 0..self.rows.len():
+            val r = self.rows[index]
+            if exec_language_code(r.language) == lang_code and shared_exec_tier_code(r.tier) == tier_code:
+                return index
+        -1
+
+    me record_measurement(language: ExecLanguage, tier: SharedExecTier, saved_ns_per_call: i64, compile_ns: i64):
+        val idx = self._find_index(language, tier)
+        val row = MeasuredBenefitRow(
+            language: language,
+            tier: tier,
+            saved_ns_per_call: saved_ns_per_call,
+            compile_ns: compile_ns
+        )
+        if idx >= 0:
+            self.rows[idx] = row
+        else:
+            self.rows.push(row)
+
+    fn lookup(language: ExecLanguage, tier: SharedExecTier) -> MeasuredBenefitRow?:
+        val idx = self._find_index(language, tier)
+        if idx < 0:
+            return None
+        Some(self.rows[idx])
+
+pub fn benefit_table_allows_promotion(
+    table: BenefitTable,
+    language: ExecLanguage,
+    tier: SharedExecTier,
+    observed_calls: i64,
+    remaining_calls_cap: i64,
+    threshold_calls: i64,
+    estimate: CompileCostEstimate
+) -> (bool, text):
+    val row_opt = table.lookup(language, tier)
+    match row_opt:
+        case None:
+            if observed_calls >= threshold_calls:
+                return (true, "jit-threshold-reached")
+            (false, "below-threshold")
+        case Some(row):
+            if observed_calls <= 0 or row.saved_ns_per_call <= 0:
+                return (false, "benefit-not-amortized")
+            val rem = if remaining_calls_cap > 0 and observed_calls > remaining_calls_cap:
+                remaining_calls_cap
+            else:
+                observed_calls
+            val saved_ns = _sat_mul(rem, row.saved_ns_per_call)
+            val base_compile_ns = if estimate.compile_ns_est > 0: estimate.compile_ns_est else: row.compile_ns
+            val overhead_ns = _sat_add(estimate.guard_ns_est, estimate.profile_ns_est)
+            val total_cost_ns = _sat_add(base_compile_ns, overhead_ns)
+            if saved_ns > total_cost_ns:
+                return (true, "benefit-admitted")
+            (false, "benefit-not-amortized")
 
 pub struct HotspotServiceConfig:
     bytecode_threshold: i64
@@ -349,9 +487,11 @@ pub class HotspotService:
             elif self.config.failure_cooldown == 0:
                 failure_blocks_jit = true
 
+        val eff_budget = compile_budget_tighten(self.units[slot].budget_hint, self.config.compile_budget)
+        val budget_ok = eff_budget.compile_ns > 0 and eff_budget.code_bytes > 0 and eff_budget.transient_bytes > 0
         val jit_ready = self.config.allow_jit and hotness >= self.config.jit_threshold
         val jit_eligible = exec_tier_code(elig.max_tier) >= exec_tier_code(ExecTier.BaselineNative)
-        if jit_ready and jit_eligible and not failure_blocks_jit:
+        if jit_ready and jit_eligible and budget_ok and not failure_blocks_jit:
             return SharedHotspotDecision(
                 key: key,
                 from_tier: cur,
@@ -378,6 +518,8 @@ pub class HotspotService:
             "compile-failure-cached: " + self.failures[fail_idx].reason
         elif jit_ready and not jit_eligible:
             elig.reason
+        elif jit_ready and not budget_ok:
+            "compile-budget-zero"
         else:
             "below-threshold"
         SharedHotspotDecision(
@@ -387,6 +529,78 @@ pub class HotspotService:
             should_compile: false,
             eligibility: elig,
             reason: stay_reason,
+            total_hotness: hotness
+        )
+
+    # Pure planning policy enforcing eligibility, failure suppression, independent CompileBudget,
+    # and BenefitTable (empty table falls back to config.jit_threshold).
+    fn plan_promotion(
+        key: ProfileKey,
+        estimate: CompileCostEstimate,
+        benefit_table: BenefitTable,
+        remaining_calls_cap: i64
+    ) -> SharedHotspotDecision:
+        val slot = self._find_slot(key)
+        if slot < 0:
+            return SharedHotspotDecision(
+                key: key,
+                from_tier: SharedExecTier.Interpreted,
+                to_tier: SharedExecTier.Interpreted,
+                should_compile: false,
+                eligibility: TierEligibility(max_tier: ExecTier.Interpreter, reason: "unit-not-registered"),
+                reason: "unit-not-registered",
+                total_hotness: self.get_hotness(key)
+            )
+        val hotness = self.calls_by_slot[slot] + self.backedges_by_slot[slot]
+        val cur = self.tiers[slot]
+        val cur_code = shared_exec_tier_code(cur)
+        val elig = function_unit_eligibility(self.units[slot], self.recoveries[slot])
+        if cur_code >= 2:
+            return SharedHotspotDecision(
+                key: key, from_tier: cur, to_tier: cur, should_compile: false,
+                eligibility: elig, reason: "already-native", total_hotness: hotness
+            )
+        if not self.config.allow_jit:
+            return SharedHotspotDecision(
+                key: key, from_tier: cur, to_tier: cur, should_compile: false,
+                eligibility: elig, reason: "jit-disabled", total_hotness: hotness
+            )
+        val fail_idx = self._find_failure(key)
+        if fail_idx >= 0:
+            val rec = self.failures[fail_idx]
+            if rec.cooldown_remaining > 0 or self.config.failure_cooldown == 0:
+                return SharedHotspotDecision(
+                    key: key, from_tier: cur, to_tier: cur, should_compile: false,
+                    eligibility: elig, reason: "compile-failure-cached: " + rec.reason, total_hotness: hotness
+                )
+        if exec_tier_code(elig.max_tier) < exec_tier_code(ExecTier.BaselineNative):
+            return SharedHotspotDecision(
+                key: key, from_tier: cur, to_tier: cur, should_compile: false,
+                eligibility: elig, reason: elig.reason, total_hotness: hotness
+            )
+        val eff_budget = self.effective_budget_for_key(key)
+        val budget_err = compile_budget_check(estimate, eff_budget)
+        if budget_err != "":
+            return SharedHotspotDecision(
+                key: key, from_tier: cur, to_tier: cur, should_compile: false,
+                eligibility: elig, reason: budget_err, total_hotness: hotness
+            )
+        val (admitted, benefit_reason) = benefit_table_allows_promotion(
+            benefit_table,
+            self.units[slot].language,
+            SharedExecTier.SandboxedJit,
+            hotness,
+            remaining_calls_cap,
+            self.config.jit_threshold,
+            estimate
+        )
+        SharedHotspotDecision(
+            key: key,
+            from_tier: cur,
+            to_tier: if admitted: SharedExecTier.SandboxedJit else: cur,
+            should_compile: admitted,
+            eligibility: elig,
+            reason: benefit_reason,
             total_hotness: hotness
         )
 
@@ -410,23 +624,27 @@ pub class HotspotService:
     # superseding any earlier `Current` version for the same identity.
     me publish(key: ProfileKey, compiled_module_id: i64, compiled_fn_index: i64) -> CodeVersion:
         for index in 0..self.versions.len():
-            var v = self.versions[index]
+            val v = self.versions[index]
             if profile_key_equal(v.key, key) and _version_is_current(v.state):
-                v.state = CodeVersionState.Superseded
-                self.versions[index] = v
+                match code_version_transition(v, CodeVersionState.Superseded, "superseded"):
+                    case Ok(next_v): self.versions[index] = next_v
+                    case Err(_): pass_do_nothing("non-current skipped")
         val version_id = self.next_version_id
         self.next_version_id = self.next_version_id + 1u64
-        val version = CodeVersion(
+        val unpublished = CodeVersion(
             version_id: version_id,
             key: key,
             tier: SharedExecTier.SandboxedJit,
-            state: CodeVersionState.Current,
+            state: CodeVersionState.Unpublished,
             compiled_module_id: compiled_module_id,
             compiled_fn_index: compiled_fn_index,
-            reason: "published",
+            reason: "unpublished",
             native_entries: 0,
             traps: 0
         )
+        val version = match code_version_transition(unpublished, CodeVersionState.Current, "published"):
+            case Ok(v): v
+            case Err(_): unpublished
         if self.versions.len() >= _HOTSPOT_MAX_VERSIONS:
             var kept: [CodeVersion] = []
             for existing_v in self.versions:
@@ -491,11 +709,11 @@ pub class HotspotService:
     # Bytecode/Interpreted while preserving `TierEligibility` for future promotion.
     me invalidate(key: ProfileKey, reason: text):
         for index in 0..self.versions.len():
-            var v = self.versions[index]
+            val v = self.versions[index]
             if profile_key_equal(v.key, key) and _version_is_current(v.state):
-                v.state = CodeVersionState.Invalid
-                v.reason = reason
-                self.versions[index] = v
+                match code_version_transition(v, CodeVersionState.Invalid, reason):
+                    case Ok(next_v): self.versions[index] = next_v
+                    case Err(_): pass_do_nothing("non-current skipped")
         val slot = self._find_slot(key)
         if slot >= 0:
             val fallback = if self.config.allow_bytecode and self.get_hotness(key) >= self.config.bytecode_threshold:
@@ -506,19 +724,20 @@ pub class HotspotService:
 
     me retire_superseded(key: ProfileKey):
         for index in 0..self.versions.len():
-            var v = self.versions[index]
+            val v = self.versions[index]
             if profile_key_equal(v.key, key) and _version_is_superseded(v.state):
-                v.state = CodeVersionState.Retired
-                self.versions[index] = v
+                match code_version_transition(v, CodeVersionState.Retired, "retired"):
+                    case Ok(next_v): self.versions[index] = next_v
+                    case Err(_): pass_do_nothing("non-superseded skipped")
 
     me bump_epoch() -> u64:
         self.current_epoch = self.current_epoch + 1u64
         for index in 0..self.versions.len():
-            var v = self.versions[index]
+            val v = self.versions[index]
             if _version_is_current(v.state):
-                v.state = CodeVersionState.Invalid
-                v.reason = "epoch-invalidated"
-                self.versions[index] = v
+                match code_version_transition(v, CodeVersionState.Invalid, "epoch-invalidated"):
+                    case Ok(next_v): self.versions[index] = next_v
+                    case Err(_): pass_do_nothing("non-current skipped")
         for slot in 0..self.tiers.len():
             if shared_exec_tier_code(self.tiers[slot]) >= 2:
                 self.tiers[slot] = if self.config.allow_bytecode:

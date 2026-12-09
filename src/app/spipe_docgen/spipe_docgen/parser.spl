@@ -937,6 +937,73 @@ fn artifact_kind_from_path(path: text) -> text:
 fn manual_artifact_summary(path: text) -> text:
     "Artifact: " + artifact_kind_from_path(path) + " `" + path + "`"
 
+pub fn cell_mode_from_line(trimmed: text) -> text:
+    """Extract the mode spec from a per-cell `%%mode` directive line, or `""`."""
+    if trimmed.starts_with("%%mode "):
+        return trimmed["%%mode ".len():].trim()
+    if trimmed.starts_with("# %%mode "):
+        return trimmed["# %%mode ".len():].trim()
+    if trimmed.starts_with(">>> %%mode "):
+        return trimmed[">>> %%mode ".len():].trim()
+    ""
+
+pub fn lane_badge_label(mode_spec: text) -> text:
+    """Return a concise lane badge label for a composite notebook mode spec."""
+    val lower = mode_spec.lower().trim()
+    if lower == "":
+        return ""
+    if lower.contains("cuda"):
+        if lower.contains("resident"):
+            return "CUDA resident"
+        return "CUDA"
+    if lower.contains("vulkan"):
+        return "Vulkan"
+    if lower.contains("baremetal"):
+        return "Baremetal"
+    if lower.contains("t32"):
+        return "T32"
+    if lower.contains("openocd"):
+        return "OpenOCD"
+    if lower.contains("ghdl"):
+        return "GHDL"
+    if lower.contains("jit"):
+        return "JIT"
+    if lower.contains("interpreter"):
+        return "Local"
+    "Custom"
+
+pub fn format_lane_mode_badge(mode_spec: text) -> text:
+    """Format a Markdown lane badge for a per-cell `%%mode` directive."""
+    val spec = mode_spec.trim()
+    if spec == "":
+        return ""
+    val label = lane_badge_label(spec)
+    "[Lane: " + label + "] (`%%mode " + spec + "`)"
+
+pub fn extract_cell_mode_directives(lines: [text]) -> [text]:
+    """Collect per-cell `%%mode` mode specs appearing in `lines`, in order."""
+    var modes: [text] = []
+    for line in lines:
+        val mode = cell_mode_from_line(line.trim())
+        if mode != "":
+            modes.push(mode)
+    modes
+
+pub fn render_cell_lane_badges_section(lines: [text]) -> text:
+    """Render a Markdown bullet list of per-cell lane badges for `lines`."""
+    val modes = extract_cell_mode_directives(lines)
+    if modes.len() == 0:
+        return ""
+    var out: [text] = []
+    out.push("**Cell Lanes:**")
+    var idx = 0
+    while idx < modes.len():
+        val badge = format_lane_mode_badge(modes[idx])
+        val cell_num = (idx + 1).to_string()
+        out.push("- Cell " + cell_num + ": " + badge)
+        idx = idx + 1
+    "\n" + out.join("\n") + "\n\n"
+
 fn prev_title_from_metadata_line(trimmed: text) -> text:
     if not (trimmed.starts_with("# @prev") or trimmed.starts_with("@prev")):
         return ""
@@ -1000,7 +1067,7 @@ fn next_manual_step_source_exists(lines: [text], start_index: i64) -> bool:
         if trimmed == "":
             i = i + 1
             continue
-        if is_capture_metadata_line(trimmed):
+        if is_capture_metadata_line(trimmed) or cell_mode_from_line(trimmed) != "":
             i = i + 1
             continue
         if is_step_metadata_line(trimmed):
@@ -1459,7 +1526,7 @@ fn count_manual_step_source_lines(lines: [text]) -> i64:
         if is_step_metadata_line(trimmed):
             i = i + 1
             continue
-        if is_capture_metadata_line(trimmed):
+        if is_capture_metadata_line(trimmed) or cell_mode_from_line(trimmed) != "":
             i = i + 1
             continue
         if pending_label and is_explicit_step_anchor_source_line(trimmed):
@@ -1627,6 +1694,7 @@ fn render_manual_steps(lines: [text], scenario_capture: text) -> text:
     var steps: [text] = []
     var pending_capture = ""
     var pending_label = ""
+    var pending_mode = ""
     var pending_artifacts: [text] = []
     var step_captures: [text] = []
     var step_expected_counts: [i64] = []
@@ -1635,6 +1703,11 @@ fn render_manual_steps(lines: [text], scenario_capture: text) -> text:
     while i < dedented.len():
         val line = dedented[i]
         val line_trimmed = line.trim()
+        val cell_mode = cell_mode_from_line(line_trimmed)
+        if cell_mode != "":
+            pending_mode = cell_mode
+            i = i + 1
+            continue
         val explicit_label = step_label_from_metadata_line(line_trimmed)
         if explicit_label != "":
             pending_label = explicit_label
@@ -1658,6 +1731,8 @@ fn render_manual_steps(lines: [text], scenario_capture: text) -> text:
             step_count = step_count + 1
             val label = if pending_label != "": pending_label else: manual_step_label_from_source(line_trimmed)
             var rendered = "- " + label
+            if pending_mode != "":
+                rendered = rendered + "\n   - Lane: " + format_lane_mode_badge(pending_mode)
             if pending_capture != "":
                 if pending_capture != "off":
                     rendered = rendered + "\n   - " + manual_capture_summary(pending_capture)
@@ -1679,6 +1754,7 @@ fn render_manual_steps(lines: [text], scenario_capture: text) -> text:
             steps.push(rendered)
             pending_capture = ""
             pending_label = ""
+            pending_mode = ""
             pending_artifacts = []
         else:
             val expected_summary = assertion_expected_summary(line_trimmed)
@@ -1723,12 +1799,24 @@ fn render_capture_evidence_summary(scenario_capture: text, lines: [text]) -> tex
         return ""
     "\n" + parts.join("\n\n") + "\n\n"
 
+fn _count_text_occurrences(haystack: text, needle: text) -> i64:
+    if needle == "":
+        return 0
+    val parts = haystack.split(needle)
+    parts.len() - 1
+
 fn render_scenario_body_with_capture(lines: [text], scenario_capture: text) -> text:
     val warnings = render_manual_warnings(lines)
     val without_metadata = strip_manual_metadata_lines(lines)
     val steps = render_manual_steps(lines, scenario_capture)
+    val cell_modes = extract_cell_mode_directives(lines)
+    val step_lane_count = _count_text_occurrences(steps, "   - Lane: ")
+    val lane_badges = if cell_modes.len() > 0 and step_lane_count < cell_modes.len():
+        render_cell_lane_badges_section(lines)
+    else:
+        ""
     val evidence = if steps != "": "" else: render_capture_evidence_summary(scenario_capture, lines)
-    warnings + steps + evidence + render_executable_spipe(without_metadata)
+    warnings + steps + lane_badges + evidence + render_executable_spipe(without_metadata)
 
 fn render_manual_scenario(name: text, suffix: text, body: [text], visibility: text, capture_policy: text, requirement_ids: [text]) -> text:
     if visibility == "skip":

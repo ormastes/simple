@@ -21,6 +21,9 @@
 use std.hardware.fpga_k26.k26_ps_pl_bridge.{AxiLiteBridge, AxiLiteRequest, AxiLiteResponse}
 use std.hardware.fpga_k26.k26_ps_pl_bridge.{WbMasterBus, WbSlaveResponse}
 use std.hardware.fpga_k26.k26_ps_pl_bridge.{bridge_create, axi_to_wb, wb_to_axi, bridge_tick}
+use std.hardware.opensource_rtl.vexriscv_smp.vexriscv_smp_top.{
+    vexriscv_smp_single_core, vexriscv_smp_dual_core, vexriscv_smp_v_filename
+}
 
 # ============================================================================
 # LED Status Encoding
@@ -150,3 +153,102 @@ fn k26_soc_ports(state: K26SocState, uart_tx: bool, wb_resp: WbSlaveResponse) ->
         axi_resp_ok: axi_resp.resp_ok,
         halted: state.core_halted
     )
+
+# ============================================================================
+# VexRiscv-SMP K26 SoC Top Generator
+# ============================================================================
+
+@allow(primitive_api) # reason: hardware core count and AXI bus width parameters
+pub struct K26VexRiscvSocConfig:
+    """Configuration for the VexRiscv-SMP K26 SoC top-level wrapper."""
+    hart_count: i64
+    axi_data_width: i64
+
+pub fn k26_vexriscv_soc_config() -> K26VexRiscvSocConfig:
+    """Default VexRiscv-SMP K26 SoC configuration (1 hart, 128-bit S_AXI_HP0)."""
+    val port_map = vexriscv_smp_single_core()
+    K26VexRiscvSocConfig(
+        hart_count: port_map.hart_count,
+        axi_data_width: port_map.axi_data_width
+    )
+
+pub fn generate_k26_soc_top_vexriscv(cfg: K26VexRiscvSocConfig) -> text:
+    """Generate the SystemVerilog top-level wiring VexRiscv-SMP, AXI-HP0 bridge,
+    CLINT, PLIC, and UART16550 for the Xilinx Kria K26 SOM."""
+    val base_map = if cfg.hart_count > 1:
+        vexriscv_smp_dual_core()
+    else:
+        vexriscv_smp_single_core()
+    val cpu_file = vexriscv_smp_v_filename(base_map)
+    val harts = cfg.hart_count
+    val hp_width = cfg.axi_data_width
+    var lines: [text] = []
+    lines.push("// Auto-generated K26 VexRiscv-SMP SoC top level")
+    lines.push("// CPU RTL source: {cpu_file}")
+    lines.push("module k26_soc_top_vexriscv #(")
+    lines.push("    parameter integer HART_COUNT = {harts},")
+    lines.push("    parameter integer S_AXI_HP0_DATA_WIDTH = {hp_width}")
+    lines.push(") (")
+    lines.push("    input  wire                        clk,")
+    lines.push("    input  wire                        rst_n,")
+    lines.push("    output wire                        uart_tx,")
+    lines.push("    input  wire                        uart_rx,")
+    lines.push("    output wire [3:0]                  led,")
+    lines.push("    // PS S_AXI_HP0 high-performance DDR bridge")
+    lines.push("    output wire [48:0]                 S_AXI_HP0_awaddr,")
+    lines.push("    output wire [S_AXI_HP0_DATA_WIDTH-1:0] S_AXI_HP0_wdata,")
+    lines.push("    output wire                        S_AXI_HP0_awvalid,")
+    lines.push("    input  wire                        S_AXI_HP0_awready,")
+    lines.push("    output wire [48:0]                 S_AXI_HP0_araddr,")
+    lines.push("    output wire                        S_AXI_HP0_arvalid,")
+    lines.push("    input  wire                        S_AXI_HP0_arready,")
+    lines.push("    input  wire [S_AXI_HP0_DATA_WIDTH-1:0] S_AXI_HP0_rdata")
+    lines.push(");")
+    lines.push("    wire timer_irq;")
+    lines.push("    wire external_irq;")
+    lines.push("")
+    lines.push("    // VexRiscv-SMP CPU cluster")
+    lines.push("    VexRiscvLitexSmpCluster u_vexriscv_smp (")
+    lines.push("        .clk          (clk),")
+    lines.push("        .reset        (~rst_n),")
+    lines.push("        .timer_irq    (timer_irq),")
+    lines.push("        .external_irq (external_irq)")
+    lines.push("    );")
+    lines.push("")
+    lines.push("    // K26 AXI4-to-S_AXI_HP0 DDR bridge")
+    lines.push("    k26_axi_hp_bridge #(.DATA_WIDTH(S_AXI_HP0_DATA_WIDTH)) u_axi_hp0_bridge (")
+    lines.push("        .clk              (clk),")
+    lines.push("        .rst_n            (rst_n),")
+    lines.push("        .m_axi_hp0_awaddr (S_AXI_HP0_awaddr),")
+    lines.push("        .m_axi_hp0_wdata  (S_AXI_HP0_wdata),")
+    lines.push("        .m_axi_hp0_awvalid(S_AXI_HP0_awvalid),")
+    lines.push("        .m_axi_hp0_awready(S_AXI_HP0_awready),")
+    lines.push("        .m_axi_hp0_araddr (S_AXI_HP0_araddr),")
+    lines.push("        .m_axi_hp0_arvalid(S_AXI_HP0_arvalid),")
+    lines.push("        .m_axi_hp0_arready(S_AXI_HP0_arready),")
+    lines.push("        .m_axi_hp0_rdata  (S_AXI_HP0_rdata)")
+    lines.push("    );")
+    lines.push("")
+    lines.push("    // CLINT timer/software interrupt controller")
+    lines.push("    clint u_clint (")
+    lines.push("        .clk       (clk),")
+    lines.push("        .rst_n     (rst_n),")
+    lines.push("        .timer_irq (timer_irq)")
+    lines.push("    );")
+    lines.push("")
+    lines.push("    // PLIC external interrupt controller")
+    lines.push("    plic u_plic (")
+    lines.push("        .clk          (clk),")
+    lines.push("        .rst_n        (rst_n),")
+    lines.push("        .external_irq (external_irq)")
+    lines.push("    );")
+    lines.push("")
+    lines.push("    // UART16550 serial console")
+    lines.push("    uart16550 u_uart (")
+    lines.push("        .clk     (clk),")
+    lines.push("        .rst_n   (rst_n),")
+    lines.push("        .uart_tx (uart_tx),")
+    lines.push("        .uart_rx (uart_rx)")
+    lines.push("    );")
+    lines.push("endmodule")
+    lines.join("\n")
