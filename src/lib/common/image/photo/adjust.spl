@@ -1,0 +1,108 @@
+# Photo adjust — non-destructive edit list over an 8-bit sRGB ARGB buffer.
+#
+# A PhotoDocument holds the ORIGINAL pixels plus an ordered edit list. Edits
+# are applied only by `photo_document_render`, which returns a new buffer;
+# the original is never mutated, and a document with no edits renders the
+# original bytes exactly. Exposure and white balance operate in linear light
+# (IEC 61966-2-1 sRGB transfer from std.common.color.lab_xyz), clamped to
+# [0, 1] before re-encoding. Alpha is passed through unchanged.
+
+use std.common.math.{math_pow}
+use std.common.color.lab_xyz.{srgb_channel_to_linear, linear_channel_to_srgb}
+
+pub val PHOTO_EDIT_EXPOSURE: text = "exposure"
+pub val PHOTO_EDIT_WHITE_BALANCE: text = "white_balance"
+
+pub class PhotoEdit:
+    """One edit. Exposure uses `ev`; white balance uses the three gains."""
+    kind: text
+    ev: f64
+    gain_r: f64
+    gain_g: f64
+    gain_b: f64
+
+pub class PhotoDocument:
+    original: [u32]
+    width: i32
+    height: i32
+    edits: [PhotoEdit]
+
+pub fn photo_document_new(pixels: [u32], width: i32, height: i32) -> PhotoDocument:
+    """Wrap a copy of `pixels` as the immutable original with no edits."""
+    var copy: [u32] = []
+    for p in pixels:
+        copy.push(p)
+    PhotoDocument(original: copy, width: width, height: height, edits: [])
+
+pub fn photo_edit_exposure(ev: f64) -> PhotoEdit:
+    """Exposure in stops: linear light is multiplied by 2^ev (+1 EV doubles it)."""
+    PhotoEdit(kind: PHOTO_EDIT_EXPOSURE, ev: ev, gain_r: 1.0, gain_g: 1.0, gain_b: 1.0)
+
+pub fn photo_edit_white_balance(gain_r: f64, gain_g: f64, gain_b: f64) -> PhotoEdit:
+    """Per-channel linear gains; negative gains clamp to 0, results clamp to 1."""
+    PhotoEdit(kind: PHOTO_EDIT_WHITE_BALANCE, ev: 0.0, gain_r: gain_r, gain_g: gain_g, gain_b: gain_b)
+
+fn _photo_with_edits(doc: PhotoDocument, edits: [PhotoEdit]) -> PhotoDocument:
+    PhotoDocument(original: doc.original, width: doc.width, height: doc.height, edits: edits)
+
+pub fn photo_document_with_edit(doc: PhotoDocument, edit: PhotoEdit) -> PhotoDocument:
+    """New document with `edit` appended; `doc` is unchanged."""
+    var edits: [PhotoEdit] = []
+    for e in doc.edits:
+        edits.push(e)
+    edits.push(edit)
+    _photo_with_edits(doc, edits)
+
+pub fn photo_document_without_edit(doc: PhotoDocument, index: i64) -> PhotoDocument:
+    """New document with the edit at `index` removed (out of range: no change)."""
+    var edits: [PhotoEdit] = []
+    var i: i64 = 0
+    for e in doc.edits:
+        if i != index:
+            edits.push(e)
+        i = i + 1
+    _photo_with_edits(doc, edits)
+
+pub fn photo_document_clear_edits(doc: PhotoDocument) -> PhotoDocument:
+    _photo_with_edits(doc, [])
+
+fn _photo_clamp01(v: f64) -> f64:
+    if v < 0.0:
+        return 0.0
+    if v > 1.0:
+        return 1.0
+    v
+
+fn _photo_gain(g: f64) -> f64:
+    if g < 0.0:
+        return 0.0
+    g
+
+pub fn photo_document_render(doc: PhotoDocument) -> [u32]:
+    """Render the edit list over the original into a NEW buffer."""
+    var out: [u32] = []
+    if doc.edits.len() == 0:
+        for p in doc.original:
+            out.push(p)
+        return out
+    # Apply edits in order in linear light, clamping after each edit so a
+    # later edit cannot resurrect clipped light.
+    for p in doc.original:
+        val pi = p.to_i64()
+        var r = srgb_channel_to_linear(((pi >> 16) & 255).to_f64())
+        var g = srgb_channel_to_linear(((pi >> 8) & 255).to_f64())
+        var b = srgb_channel_to_linear((pi & 255).to_f64())
+        for e in doc.edits:
+            if e.kind == PHOTO_EDIT_EXPOSURE:
+                val m = math_pow(2.0, e.ev)
+                r = _photo_clamp01(r * m)
+                g = _photo_clamp01(g * m)
+                b = _photo_clamp01(b * m)
+            else if e.kind == PHOTO_EDIT_WHITE_BALANCE:
+                r = _photo_clamp01(r * _photo_gain(e.gain_r))
+                g = _photo_clamp01(g * _photo_gain(e.gain_g))
+                b = _photo_clamp01(b * _photo_gain(e.gain_b))
+        val a = (pi >> 24) & 255
+        val packed = (a << 24) | (linear_channel_to_srgb(r) << 16) | (linear_channel_to_srgb(g) << 8) | linear_channel_to_srgb(b)
+        out.push(packed.to_u32())
+    out
