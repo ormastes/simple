@@ -1,0 +1,54 @@
+# @req REQ-SSPEC-UNIT
+# bug: doc/08_tracking/bug/cranelift_inline_text_len_array_get_raw_index_2026-12-09.md
+
+"""
+# `ts.get(t.len() - k)` reads the right element on the Cranelift JIT
+
+**Status:** Implemented (Rust seed Cranelift backend)
+
+## Overview
+
+Value contract for `[T].get(i)` (owner decision 2026-11-09: `T?`, present
+iff `0 <= i < len`, absence is a real `None`) when the index is written
+inline over a text length, `ts.get(t.len() - 2)`, for `text`, `i64`, `f64`,
+struct and class elements, a `Dict<i64, text>` and an erased receiver.
+
+On the Cranelift lanes (JIT and native) the `str.len` result is a raw i64,
+but Cranelift's vreg type map had no arm for it, so `t.len() - 2` was
+untyped and its RAW value reached `rt_get`, which reads a TAGGED index:
+8 read element 1, 1..7 answered None, and 16 (past the end) read element 2.
+Through a local the index was typed and right, which is why only the inline
+form failed.
+
+## Why the checks run in a probe
+
+A spec body never reaches the Cranelift JIT: `describe`/`it`/`expect` are
+interpreter intrinsics, so an in-process assertion would be green throughout
+the defect. The block below runs a `fn main` probe under each NAMED engine
+and scores its verdict line.
+
+## Proven to fail
+
+Against the pre-fix seed the JIT arm reports
+`PROBE VERDICT: FAIL text.inline,text.inline_m9,...` (18 shapes) while the
+interpret arm reports PASS.
+
+@tag:regression
+"""
+
+use std.spec
+use std.spec.engine_probe.{engine_stdout}
+
+val _PROBE = "src/app/test/cranelift_inline_text_len_array_get_probe.spl"
+val _PASS = "PROBE VERDICT: PASS"
+
+describe "array .get with an inline text len index on both engines":
+    """
+    The interpreter arm is the control column: it was right throughout the
+    defect. The JIT arm is the one that was red.
+    """
+    it "answers by index under the interpreter":
+        expect(engine_stdout(_PROBE, "interpret")).to_contain(_PASS)
+
+    it "answers by index under the cranelift JIT":
+        expect(engine_stdout(_PROBE, "jit")).to_contain(_PASS)

@@ -1,9 +1,9 @@
 # Cranelift / JIT: `ts.get(t.len() - 2)` inline reads the wrong element
 
-Status: OPEN, P1 (db row `BUG-CRANELIFT-INLINE-TEXT-LEN-ARRAY-GET-RAW-INDEX-20261209`).
+Status: FIXED 2026-12-09 on branch `work/cranelift-inline-get-20261209`, P1
+(db row `BUG-CRANELIFT-INLINE-TEXT-LEN-ARRAY-GET-RAW-INDEX-20261209`).
 Found 2026-12-09 while fixing
-`seed_native_text_array_get_index1_none_2026-12-09.md`. Not fixed on that
-branch; a separate lane owns it.
+`seed_native_text_array_get_index1_none_2026-12-09.md`. See "Fix" below.
 
 ## Repro
 
@@ -70,3 +70,107 @@ the LLVM fix did (`llvm_get_owner_is_array`). `rt_at` is the same operation
 as `.at(i)`, so no boxing and no type-map lookup are needed. Check the
 interpreter / JIT script-entry path separately, because the `run` lane shows
 the same answer.
+
+## Root cause (confirmed 2026-12-09)
+
+There is one defect, in Cranelift codegen, shared by the JIT and Cranelift
+native. The tree-walking interpreter was right throughout:
+`SIMPLE_EXECUTION_MODE=interpret` gives every row of the expected column. The
+`run` row in the table above is the default lane, which is the Cranelift JIT
+(`[engine-receipt] engine=cranelift-jit requested=jit demoted=no`).
+
+The MIR for the inline form is:
+
+```
+MethodCallStatic { dest: v19, receiver: v17, func_name: "str.len", args: [] }
+ConstInt { dest: v20, value: 2 }
+BinOp { dest: v21, op: Sub, left: v19, right: v20 }
+MethodCallStatic { dest: v22, receiver: v15, func_name: "Array.get", args: [v21] }
+```
+
+`build_vreg_types` (`codegen/instr/body.rs`) had no arm for a builtin length
+call such as `str.len`. A `BinOp` takes its type from its left operand, so v21
+stayed untyped. (`builtin_method_result_type` stamps `str.len` as I64, but only
+at codegen time, after the pre-pass already left v21 untyped.) `Array.get` then
+went to `rt_get` with the raw word, because both of its boxing gates depend on
+the map: `box_dict_key`/`key_is_int` in `closures_structs.rs`, and
+`wrap_value` in `methods.rs`. `rt_get` reads a TAGGED index (`raw >> 3`). So 8
+read element 1, 1..7 failed the INT-tag test and answered None, and 16 (past
+the end) read element 2. Through a local, the `Load` carries the declared type
+I64, which is why only the inline form failed. `ts.len()` lowers to
+`Call rt_array_len`, which the map already typed.
+
+The same untyped result reached the erased-receiver `get` (`fn f(d, s: text):
+d.get(s.len() - 2)`), so an erased array read e1 and an erased `Dict<i64, _>`
+looked up the wrong key.
+
+## Fix
+
+- **`build_vreg_types`** types a `MethodCallStatic` builtin length result as
+  I64 (`is_builtin_len_method`). This covers `len`/`length` on
+  `str`/`String`/`string`/`Array`/`Dict`/`Tuple`, and `byte_len`/`char_count`
+  on text only. A user type's `len` stays untyped.
+- **Statically-Array `get` with an int-typed index goes to the raw-index
+  `rt_at`**, as on LLVM. There are three Cranelift sites:
+  `try_compile_builtin_method_call` (`closures_structs.rs`), the
+  `("Array", "get")` arm in `methods.rs`, and the qualified `Call` table in
+  `calls.rs`. All three share `array_get_index_is_raw_int`.
+- **An untyped index keeps `rt_get`.** In Cranelift an untyped index can be
+  TAGGED (an untyped parameter, a lambda parameter, a `for` variable over an
+  erased collection), and `rt_at` would read a tagged 8 as 64. Measured on the
+  base seed: those shapes are right on interpreter, JIT and Cranelift, and
+  stay right after the fix.
+- **The float-key rule is unchanged.** Only an int index or key is boxed for
+  `rt_get`, and dict float keys stay raw (`dict_f64.*` rows).
+
+## Evidence (aarch64 Linux)
+
+Both seeds were built with `cargo build --release --bin simple --features
+llvm`. The before seed is release/1.0.0 `f49dc387f90`; the after seed is the
+fix commit. Native programs were built with `native-build --source src/lib
+--entry-closure --backend cranelift|llvm`.
+
+The P1 matrix has 69 rows. It covers element types text, i64, f64, struct and
+class; index shapes inline `t.len()-k`, through a local, `ts.len()-k`, an
+`[i64]` element, `.at`, past the end (16) and negative; `Dict<i64, text>`
+and `Dict<f64, text>` lookups; erased-receiver `get` with typed parameters;
+and indices from a dict value, a `??`, a function return, a generic, a struct
+field, a tuple element, a `for` variable and `byte_len`.
+
+| lane | before (rows differing from interpreter) | after |
+|---|---|---|
+| interpreter | reference | reference |
+| Cranelift JIT | 17 | 0 |
+| Cranelift native | 17 | 0 |
+| LLVM native | 0 | 0 |
+
+After the fix, stdout is byte-identical on all four lanes (one md5). The 17
+rows before were the inline `len()-2` and `len()-7` shapes for every element
+type, `+6` (past the end) reading element 2, and `byte_len() - 2`.
+
+These tests were red before the fix and are green after it:
+
+- `src/compiler_rust/compiler/tests/seed_jit_inline_text_len_array_get_index.rs`
+  (JIT, source level, bitmask per shape). Before: text 3119, i64 7. After: 0, 0.
+- `build_vreg_types_types_builtin_len_results_as_i64` (`codegen/instr/body.rs`).
+- `test/01_unit/bugs/cranelift_inline_text_len_array_get_spec.spl` via the
+  probe `src/app/test/cranelift_inline_text_len_array_get_probe.spl`. Before:
+  the JIT arm reported `FAIL text.inline,...` (18 shapes), and the interpret arm
+  passed. After: both pass.
+
+## Remaining gaps (LLVM only, not changed here)
+
+The probe file for these shapes is kept separate from the P1 matrix, because
+these rows differ on LLVM before and after the fix:
+
+- **Erased receiver, inline text-len index.** `fn f(d, s: text):
+  d.get(s.len() - 2)` reads e1 on LLVM. This is the filed P2,
+  `erased_receiver_get_untyped_runtime_index_raw_2026-12-09.md`. LLVM's
+  `build_vreg_types` still lacks the stamp added here for Cranelift.
+- **Statically-Array `get` with an untyped (tagged) index on LLVM.**
+  `fn g(xs: [text], k): xs.get(k)`, a lambda `\k: ts.get(k)`, and
+  `for k in ks: xs.get(k)` with `ks` untyped. LLVM answers None for 8 and 3,
+  and reads e8 for 1. LLVM routes every `Array.get` to the raw-index `rt_at`
+  (#15669), but these indices arrive tagged. Interpreter, JIT and Cranelift
+  are right. Filed as
+  `llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md`.

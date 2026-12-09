@@ -606,8 +606,13 @@ pub(crate) fn compile_builtin_method<M: Module>(
         }
         ("Array", "get") | ("array", "get") => {
             let idx_val = ctx.get_vreg(&args[0])?;
-            let wrapped_idx = wrap_value(ctx, builder, args[0], idx_val);
-            Some(call_runtime_2(ctx, builder, "rt_get", receiver_val, wrapped_idx))
+            if super::closures_structs::array_get_index_is_raw_int(ctx, Some(receiver_type), args) {
+                // Raw int index: same operation as `.at(i)`, no boxing.
+                Some(call_runtime_2(ctx, builder, "rt_at", receiver_val, idx_val))
+            } else {
+                let wrapped_idx = wrap_value(ctx, builder, args[0], idx_val);
+                Some(call_runtime_2(ctx, builder, "rt_get", receiver_val, wrapped_idx))
+            }
         }
         ("Array", "set") | ("array", "set") => {
             let idx_val = ctx.get_vreg(&args[0])?;

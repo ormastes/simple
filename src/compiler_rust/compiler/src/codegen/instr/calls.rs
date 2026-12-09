@@ -5378,6 +5378,17 @@ pub fn compile_call<M: Module>(
                 "rfind" | "last_index_of" => Some("rt_string_rfind"),
                 "to_string" | "to_text" | "str" => Some("rt_to_string"),
                 "slice" | "substring" => Some("rt_slice_text_bytes"),
+                // `Array.get(recv, i)` with a raw int index: see
+                // closures_structs::array_get_index_is_raw_int.
+                "get" if args.len() == 2
+                    && super::closures_structs::array_get_index_is_raw_int(
+                        ctx,
+                        Some(&func_name[..dot_pos]),
+                        &args[1..],
+                    ) =>
+                {
+                    Some("rt_at")
+                }
                 "get" => Some("rt_get"),
                 "keys" => Some("rt_dict_keys"),
                 "values" => Some("rt_dict_values"),

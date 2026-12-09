@@ -2993,6 +2993,35 @@ fn builtin_method_result_type(method: &str, receiver_ty: Option<TypeId>) -> Opti
     }
 }
 
+/// True when an `Array.get(i)` call can go to the raw-index `rt_at`: the
+/// receiver is statically an array (`owner`) and the single index vreg is
+/// typed int, so its value is a RAW i64. Any other index keeps `rt_get`,
+/// whose index is a TAGGED RuntimeValue: an untyped index (an untyped or
+/// lambda parameter) already arrives tagged, and `rt_at` would read a tagged
+/// 8 as 64. See
+/// doc/08_tracking/bug/cranelift_inline_text_len_array_get_raw_index_2026-12-09.md.
+pub(super) fn array_get_index_is_raw_int<M: Module>(
+    ctx: &InstrContext<'_, M>,
+    owner: Option<&str>,
+    args: &[VReg],
+) -> bool {
+    matches!(owner, Some("Array" | "array"))
+        && args.len() == 1
+        && matches!(
+            ctx.vreg_types.get(&args[0]).copied(),
+            Some(
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+            )
+        )
+}
+
 /// Try to compile a builtin method call (String, Array methods)
 /// Returns Some(result_value) if the method was handled, None otherwise
 fn try_compile_builtin_method_call<M: Module>(
@@ -3592,6 +3621,12 @@ fn try_compile_builtin_method_call<M: Module>(
         "rfind" | "last_index_of" => "rt_string_rfind",
         "to_string" | "to_text" | "str" => "rt_to_string",
         // Dict/collection methods
+        // A statically-Array `get` with an int-typed (so RAW) index is the
+        // same operation as `.at(i)`: `rt_at` takes the raw index, so no
+        // boxing is needed (matches the LLVM backend). An untyped index may
+        // be a TAGGED value (an untyped parameter, a lambda parameter), so it
+        // keeps the receiver-dispatched `rt_get`, which reads a tagged index.
+        "get" if array_get_index_is_raw_int(ctx, receiver_qual, args) => "rt_at",
         "get" => "rt_get",
         // Receiver-dispatched. This table is keyed on the METHOD NAME ALONE and
         // carries no receiver type, so mapping `remove` straight to
