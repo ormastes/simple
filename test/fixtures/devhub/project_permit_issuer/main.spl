@@ -1,6 +1,6 @@
 use app.devhub.project_permit_issuer_v1.{DevHubProjectRoleV1, DevHubProjectRoleMemberV1, devhub_project_permit_issuer_v1}
 use app.devhub.project_authority_v1.{DevHubProjectOperationV1, DevHubProjectScopeV1,
-    devhub_project_authorize_v1, devhub_project_operation_v1, devhub_project_resource_v1}
+    devhub_project_authorize_v1, devhub_project_operation_v1, devhub_project_resource_v1, devhub_project_current_session_v1}
 use std.common.contracts.security.authority_v1.{PrincipalId, RealmId, AuditDurabilityObligation}
 use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
 
@@ -33,6 +33,7 @@ fn main() -> i64:
     val policy = devhub_project_permit_issuer_v1(north, left, [reader, operator], assignments).unwrap()
     val other_project = devhub_project_permit_issuer_v1(north, right, [reader], [_member("bob", "reader")]).unwrap()
     val other_realm = devhub_project_permit_issuer_v1(south, other, [reader], [_member("alice", "reader")]).unwrap()
+    if devhub_project_current_session_v1(north, alice, left, read, 200).unwrap() != alice: return 32
     val permit = policy.issue(north, alice, left, read, 200).unwrap()
     if permit.principal != alice.principal or permit.session_id != alice.session_id or permit.policy_revision != north.policy_revision or permit.session_generation != alice.session_generation: return 2
     if permit.resource != devhub_project_resource_v1(left) or permit.operation != devhub_project_operation_v1(read) or permit.expires_at_ms != 5200 or permit.durability != AuditDurabilityObligation.Buffered: return 3
@@ -56,7 +57,11 @@ fn main() -> i64:
     if policy.issue(north, changed, left, read, 200).is_ok(): return 16
     changed = alice
     changed.expires_at_ms = alice.expires_at_ms + 1
-    if policy.issue(north, changed, left, read, 200).unwrap_err() != "project_permit_session": return 17
+    if devhub_project_current_session_v1(north, changed, left, read, 200).unwrap_err().code != "CALLER_SESSION_MISMATCH": return 33
+    if policy.issue(north, changed, left, read, 200).unwrap_err() != "CALLER_SESSION_MISMATCH": return 17
+    changed = alice
+    changed.expires_at_ms = 300
+    if devhub_project_current_session_v1(north, changed, left, read, 200).unwrap_err().code != "CALLER_SESSION_MISMATCH": return 34
     if policy.issue(north, alice, left, read, 0).is_ok() or policy.issue(north, bob, left, read, bob.expires_at_ms).is_ok(): return 18
     if devhub_project_permit_issuer_v1(north, left, [reader, reader], []).is_ok(): return 19
     val repeated = DevHubProjectRoleV1(name: "reader", operations: [read, read])
@@ -78,6 +83,7 @@ fn main() -> i64:
     val near_expiry = current.issue(north, near_max, current_scope, read, 9223372036854775701).unwrap()
     if near_expiry.expires_at_ms != 9223372036854775800: return 30
     north.principals["bob"] = PrincipalId(value: "other")
-    if current.issue(north, renewed, current_scope, read, 205).unwrap_err() != "project_permit_session": return 31
+    if devhub_project_current_session_v1(north, renewed, current_scope, read, 205).unwrap_err().code != "SESSION_NOT_ACTIVE": return 35
+    if current.issue(north, renewed, current_scope, read, 205).unwrap_err() != "SESSION_NOT_ACTIVE": return 31
     print "DevHub project permits issued by CapabilityGate, current scoped RBAC, expiry, durability and denial controls"
     0

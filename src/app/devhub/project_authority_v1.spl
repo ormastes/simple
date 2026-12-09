@@ -51,10 +51,9 @@ fn _devhub_project_denial_v1(code: text, operation: text, resource: text, revisi
     AuthorizationDenialV1(code: code, reason: code, operation: operation,
         resource: resource, policy_revision: revision)
 
-# Observe the canonical caller for immediate issuance or effect admission while
-# the authority owner holds its trusted current state.
-@allow(primitive_api)  # Match the existing authority clock in milliseconds.
-pub fn devhub_project_current_session_v1(store: AuthorityStoreV1, caller: AuthenticatedSessionV1,
+# Shared internal checks retain the admission semantics of an already issued
+# permit. Only the exact-session API below exposes a session to other owners.
+fn _project_session_for_admission_v1(store: AuthorityStoreV1, caller: AuthenticatedSessionV1,
         scope: DevHubProjectScopeV1, operation: DevHubProjectOperationV1,
         now_ms: i64) -> Result<AuthenticatedSessionV1, AuthorizationDenialV1>:
     val op = devhub_project_operation_v1(operation)
@@ -81,6 +80,21 @@ pub fn devhub_project_current_session_v1(store: AuthorityStoreV1, caller: Authen
         return Err(_devhub_project_denial_v1("CALLER_SESSION_MISMATCH", op, resource, revision))
     Ok(session)
 
+# Issuance may return a session only when the complete verified snapshot and
+# its registered principal agree with the current authority-owner records.
+@allow(primitive_api)  # Match the existing authority clock in milliseconds.
+pub fn devhub_project_current_session_v1(store: AuthorityStoreV1, caller: AuthenticatedSessionV1,
+        scope: DevHubProjectScopeV1, operation: DevHubProjectOperationV1,
+        now_ms: i64) -> Result<AuthenticatedSessionV1, AuthorizationDenialV1>:
+    val session = _project_session_for_admission_v1(store, caller, scope, operation, now_ms)?
+    if caller != session:
+        return Err(_devhub_project_denial_v1("CALLER_SESSION_MISMATCH", devhub_project_operation_v1(operation),
+            devhub_project_resource_v1(scope), store.policy_revision))
+    if store.principals[session.principal.value] != session.principal:
+        return Err(_devhub_project_denial_v1("SESSION_NOT_ACTIVE", devhub_project_operation_v1(operation),
+            devhub_project_resource_v1(scope), store.policy_revision))
+    Ok(session)
+
 # Called within the authority owner's trusted read/transaction boundary.
 # caller is a verified transport-bound session snapshot; permit comes from
 # CapabilityGate/the admitted authority, not from untrusted serialized input.
@@ -90,7 +104,7 @@ pub fn devhub_project_current_session_v1(store: AuthorityStoreV1, caller: Authen
 pub fn devhub_project_authorize_v1(store: AuthorityStoreV1, caller: AuthenticatedSessionV1,
         scope: DevHubProjectScopeV1, operation: DevHubProjectOperationV1,
         permit: ExecutionPermitV1, now_ms: i64) -> Result<DevHubProjectAdmissionV1, AuthorizationDenialV1>:
-    val session = devhub_project_current_session_v1(store, caller, scope, operation, now_ms)?
+    val session = _project_session_for_admission_v1(store, caller, scope, operation, now_ms)?
     val op = devhub_project_operation_v1(operation)
     val resource = devhub_project_resource_v1(scope)
     val revision = store.policy_revision
