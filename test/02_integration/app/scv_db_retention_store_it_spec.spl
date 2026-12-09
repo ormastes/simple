@@ -6,7 +6,7 @@ use app.scv.db.retention_store.*
 use app.scv.db.evidence_store.{db_evidence_store_put, db_evidence_store_get}
 use app.scv.db.evidence_delete.{db_evidence_delete_held}
 use std.scv.db_retention.*
-use std.scv.sj_capsule.{scv_sj_lease_acquire, scv_sj_lease_release}
+use std.scv.sj_capsule.{scv_sj_lease_begin, scv_sj_lease_finish}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing, path_entry_present}
 use test.fixtures.scv.db_filesystem_fixture.{setup_item2_filesystem_link}
@@ -146,10 +146,10 @@ describe "Durable evidence retention orchestration":
         val node = setup_item2_retention_node(root, parent, "interrupted", 40, 0)
         val registered = db_retention_register(root, parent, "", node.digest, 0, "public").unwrap()
         val prepared = db_retention_prepare(root, parent, registered.head, 28, 0, "linux").unwrap()
-        expect(scv_sj_lease_acquire(root, "fixture-delete-window").starts_with("ok:")).to_be(true)
-        val removed = db_evidence_delete_held(root, parent, node.digest, 0, db_retention_store_quota(), "fixture-delete-window").unwrap()
+        val generation = scv_sj_lease_begin(root, "fixture-delete-window").unwrap()
+        val removed = db_evidence_delete_held(root, parent, node.digest, 0, db_retention_store_quota(), generation).unwrap()
         expect(removed.status).to_equal("unlinked")
-        expect(scv_sj_lease_release(root, "fixture-delete-window").starts_with("ok:")).to_be(true)
+        expect(scv_sj_lease_finish(root, generation).is_ok()).to_be(true)
         expect(db_retention_open(root).unwrap().catalog.entries[0].state).to_equal("delete_pending")
         expect(db_retention_set_pins(root, parent, prepared.head, [DbEvidencePin(root: node.digest, reason: "release", expires_day: 0)], 28)).to_equal(Err("SCVDB_PIN_CLOSURE_UNVERIFIED"))
         val resumed = db_retention_resume(root, parent, prepared.head, 28).unwrap()
@@ -208,7 +208,7 @@ describe "Durable evidence retention orchestration":
         val node = setup_item2_retention_node(root, parent, "lease", 10, 0)
         val registered = db_retention_register(root, parent, "", node.digest, 0, "public").unwrap()
         expect(db_retention_prepare(root, parent, "", 28, 0, "linux")).to_equal(Err("SCVDB_STORE_HEAD_ADVANCED"))
-        expect(scv_sj_lease_acquire(root, "other-retention").starts_with("ok:")).to_be(true)
+        val generation = scv_sj_lease_begin(root, "other-retention").unwrap()
         expect(db_retention_resume(root, parent, registered.head, 28)).to_equal(Err("SCVDB_STORE_BUSY"))
-        expect(scv_sj_lease_release(root, "other-retention").starts_with("ok:")).to_be(true)
+        expect(scv_sj_lease_finish(root, generation).is_ok()).to_be(true)
         expect(path_entry_present(setup_item2_retention_raw(parent, node.digest))).to_equal(Ok(true))

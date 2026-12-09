@@ -1,0 +1,75 @@
+#!/bin/sh
+# Run the independently built native fixture; all filesystem effects are private.
+set -eu
+[ "$#" -eq 1 ] && [ -x "$1" ] || exit 90
+probe=$1
+umask 077
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/sj-generation.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir "$scratch/checkout"
+token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+printf 'sj-lease-fixture-v1\n%s\n%s\n' "$scratch" "$token" > "$scratch/fixture-owner"
+leaf="$scratch/checkout/.sj/lease"
+run() { "$probe" "$scratch" "$token" "$1" "$2"; }
+expect_exit() {
+    wanted=$1; shift
+    actual=0
+    run "$@" || actual=$?
+    if [ "$actual" != "$wanted" ]; then
+        printf 'FAIL %s/%s expected %s observed %s\n' "$1" "$2" "$wanted" "$actual" >&2
+        exit 1
+    fi
+}
+
+# Both processes terminate before either generation can be released.
+run begin left & left_pid=$!
+run begin right & right_pid=$!
+left_status=0; wait "$left_pid" || left_status=$?
+right_status=0; wait "$right_pid" || right_status=$?
+case "$left_status/$right_status" in
+    0/21) winner=left; loser=right ;;
+    21/0) winner=right; loser=left ;;
+    *) printf 'FAIL acquisition exits %s/%s\n' "$left_status" "$right_status" >&2; exit 1 ;;
+esac
+[ ! -e "$scratch/generation-$loser" ]
+printf '%s' '11111111111111111111111111111111' > "$scratch/generation-wrong"
+expect_exit 22 finish wrong
+expect_exit 0 owns "$winner"
+first=$(cat "$scratch/generation-$winner")
+id=$(printf '%s' "$first" | sha256sum | cut -d ' ' -f 1)
+printf 'sj-lease-v2\n%s\nsame-label\n' "$id" > "$scratch/expected-marker"
+cmp "$scratch/expected-marker" "$leaf/holder"
+cmp "$scratch/expected-marker" "$leaf/claim-$id"
+
+# Torn or substituted stable/claim bytes cannot authorize deletion.
+printf 'malformed\n' > "$leaf/holder"
+expect_exit 22 finish "$winner"
+cmp "$scratch/expected-marker" "$leaf/claim-$id"
+cp "$scratch/expected-marker" "$leaf/holder"
+printf 'malformed\n' > "$leaf/claim-$id"
+expect_exit 22 finish "$winner"
+cmp "$scratch/expected-marker" "$leaf/holder"
+cp "$scratch/expected-marker" "$leaf/claim-$id"
+
+run finish "$winner" & release_one=$!
+run finish "$winner" & release_two=$!
+one=0; wait "$release_one" || one=$?
+two=0; wait "$release_two" || two=$?
+case "$one/$two" in
+    0/22|0/23|22/0|23/0) : ;;
+    *) printf 'FAIL duplicate release exits %s/%s\n' "$one" "$two" >&2; exit 1 ;;
+esac
+[ ! -e "$leaf" ]
+expect_exit 0 begin next
+[ "$first" != "$(cat "$scratch/generation-next")" ]
+expect_exit 22 finish "$winner"
+expect_exit 0 owns next
+
+# Nonrecursive release refuses an occupied directory, preserves private evidence
+# and leaves the generation unacknowledged. No automatic recovery is admitted.
+mkdir "$leaf/unexpected"
+printf '%s\n' retained > "$leaf/unexpected/sentinel"
+expect_exit 24 finish next
+[ "$(cat "$leaf/unexpected/sentinel")" = retained ]
+expect_exit 21 begin "$loser"
+printf '%s\n' "PASS private SJ lease contention, marker readback, duplicate release, same-label successor and nonrecursive refusal"

@@ -4,7 +4,7 @@ use std.spec.{describe, it, expect, step}
 use app.io.mod.{file_read, file_delete}
 use app.scv.db.local_store.*
 use std.common.crypto.sha256.{sha256_text}
-use std.scv.sj_capsule.{scv_sj_lease_acquire, scv_sj_lease_release}
+use std.scv.sj_capsule.{scv_sj_lease_begin, scv_sj_lease_finish}
 use test.fixtures.scv.db_apply_fixture.{setup_item2_apply_root}
 use test.fixtures.scv.db_filesystem_fixture.{setup_item2_filesystem_link}
 use test.fixtures.scv.db_checkpoint_storage_fixture.{setup_item2_checkpoint_descriptor}
@@ -30,23 +30,23 @@ describe "Atomic checkpoint storage anchor and writer barrier":
         for channel in ["semantic", "paged", "pages", "bridge", "ci", "retention", "settlement", "settlement-work"]:
             expect(db_store_commit(root, "", sha256_text(channel), "forbidden", channel).code).to_equal("SCVDB_CHECKPOINT_INSTALL_PENDING")
         expect(db_store_checkpoint_install_held(root, "owner", journal.head, initial.head, "", transaction, "snapshot", anchor, "semantic").code).to_equal("SCVDB_STORE_LEASE_IDENTITY")
-        expect(scv_sj_lease_acquire(root, "owner").starts_with("ok:")).to_be(true)
-        val installed = db_store_checkpoint_install_held(root, "owner", journal.head, initial.head, "", transaction, "snapshot", anchor, "semantic")
+        val generation = scv_sj_lease_begin(root, "owner").unwrap()
+        val installed = db_store_checkpoint_install_held(root, generation, journal.head, initial.head, "", transaction, "snapshot", anchor, "semantic")
         expect(installed.code).to_equal("ok")
         expect(installed.head).to_equal(target)
         expect(installed.transaction_id).to_equal(transaction)
         expect(installed.checkpoint_anchor).to_equal(anchor)
         expect(installed.parent).to_equal(initial.head)
-        expect(scv_sj_lease_release(root, "owner").starts_with("ok:")).to_be(true)
+        expect(scv_sj_lease_finish(root, generation).is_ok()).to_be(true)
         step("Reopen installed HEAD before its completion marker and recover the exact generation")
         expect(db_store_read(root).head).to_equal(target)
         expect(db_store_checkpoint_barrier(root)).to_equal(Ok(true))
-        expect(scv_sj_lease_acquire(root, "recovery").starts_with("ok:")).to_be(true)
-        expect(db_store_checkpoint_install_held(root, "recovery", journal.head, initial.head, "", transaction, "snapshot", anchor, "semantic").head).to_equal(target)
-        expect(db_store_commit_held(root, "recovery", target, sha256_text("blocked"), "forbidden", "semantic").code).to_equal("SCVDB_CHECKPOINT_INSTALL_PENDING")
+        val generation2 = scv_sj_lease_begin(root, "recovery").unwrap()
+        expect(db_store_checkpoint_install_held(root, generation2, journal.head, initial.head, "", transaction, "snapshot", anchor, "semantic").head).to_equal(target)
+        expect(db_store_commit_held(root, generation2, target, sha256_text("blocked"), "forbidden", "semantic").code).to_equal("SCVDB_CHECKPOINT_INSTALL_PENDING")
         val completed = setup_item2_checkpoint_descriptor("Installed", "semantic", initial.head, "", anchor, target)
-        expect(db_store_commit_held(root, "recovery", journal.head, sha256_text(completed), completed, "checkpoint-install").code).to_equal("ok")
-        expect(scv_sj_lease_release(root, "recovery").starts_with("ok:")).to_be(true)
+        expect(db_store_commit_held(root, generation2, journal.head, sha256_text(completed), completed, "checkpoint-install").code).to_equal("ok")
+        expect(scv_sj_lease_finish(root, generation2).is_ok()).to_be(true)
         expect(db_store_checkpoint_barrier(root)).to_equal(Ok(false))
         step("Preserve the checkpoint metadata anchor across ordinary future mutations")
         val next = db_store_commit(root, target, sha256_text("next semantic revision"), "next snapshot")
@@ -66,11 +66,11 @@ describe "Atomic checkpoint storage anchor and writer barrier":
         val prepared = setup_item2_checkpoint_descriptor("Prepared", "semantic", source.head, "", anchor, target)
         val journal = db_store_commit(root, "", sha256_text(prepared), prepared, "checkpoint-install")
         expect(journal.code).to_equal("ok")
-        expect(scv_sj_lease_acquire(root, "owner").starts_with("ok:")).to_be(true)
-        expect(db_store_checkpoint_install_held(root, "owner", journal.head, source.head, "", transaction, "target", anchor, "semantic").code).to_equal("SCVDB_CHECKPOINT_PENDING_ADVANCED")
-        expect(db_store_checkpoint_install_held(root, "owner", journal.head, source.head, pending.head, transaction, "target", anchor, "semantic").code).to_equal("SCVDB_CHECKPOINT_INSTALL_MISMATCH")
-        expect(db_store_checkpoint_install_held(root, "owner", journal.head, source.head, "", transaction, "altered", anchor, "semantic").code).to_equal("SCVDB_CHECKPOINT_INSTALL_MISMATCH")
-        expect(scv_sj_lease_release(root, "owner").starts_with("ok:")).to_be(true)
+        val generation = scv_sj_lease_begin(root, "owner").unwrap()
+        expect(db_store_checkpoint_install_held(root, generation, journal.head, source.head, "", transaction, "target", anchor, "semantic").code).to_equal("SCVDB_CHECKPOINT_PENDING_ADVANCED")
+        expect(db_store_checkpoint_install_held(root, generation, journal.head, source.head, pending.head, transaction, "target", anchor, "semantic").code).to_equal("SCVDB_CHECKPOINT_INSTALL_MISMATCH")
+        expect(db_store_checkpoint_install_held(root, generation, journal.head, source.head, "", transaction, "altered", anchor, "semantic").code).to_equal("SCVDB_CHECKPOINT_INSTALL_MISMATCH")
+        expect(scv_sj_lease_finish(root, generation).is_ok()).to_be(true)
         expect(db_store_read(root).head).to_equal(source.head)
         expect(db_store_read(root, "settlement-work").head).to_equal(pending.head)
 
@@ -81,9 +81,9 @@ describe "Atomic checkpoint storage anchor and writer barrier":
         expect(malformed.code).to_equal("ok")
         expect(db_store_checkpoint_barrier(root)).to_equal(Err("SCVDB_CHECKPOINT_BARRIER_CORRUPT"))
         expect(db_store_commit(root, source.head, sha256_text("next"), "next").code).to_equal("SCVDB_CHECKPOINT_BARRIER_CORRUPT")
-        expect(scv_sj_lease_acquire(root, "owner").starts_with("ok:")).to_be(true)
-        expect(db_store_commit_held(root, "owner", source.head, sha256_text("held"), "next", "semantic").code).to_equal("SCVDB_CHECKPOINT_BARRIER_CORRUPT")
-        expect(scv_sj_lease_release(root, "owner").starts_with("ok:")).to_be(true)
+        val generation = scv_sj_lease_begin(root, "owner").unwrap()
+        expect(db_store_commit_held(root, generation, source.head, sha256_text("held"), "next", "semantic").code).to_equal("SCVDB_CHECKPOINT_BARRIER_CORRUPT")
+        expect(scv_sj_lease_finish(root, generation).is_ok()).to_be(true)
         val pointer = "{root}/.scv/db-checkpoint-install/HEAD"
         expect(file_delete(pointer)).to_be(true)
         expect(setup_item2_filesystem_link(root, "{root}/missing-barrier", pointer, false)).to_equal(0)
