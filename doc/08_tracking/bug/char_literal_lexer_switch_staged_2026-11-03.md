@@ -167,3 +167,11 @@ Re-verified at release/1.0.0 tip (worktree @ 79d5af6723f6):
   cargo build + activation-PR owner; not attempted here).
 
 Status stays open (gated). No code change in this lane.
+
+## 2026-12-09 Wave N+5 Pure-Simple Diagnostic & Recovery Tightening (`work/goal-w8-p2-lexer-braces-char-20261209`)
+
+- Fixed two edge-case diagnostic/recovery bugs in `CoreLexer.scan_char_literal` (`src/compiler/10.frontend/core/lexer_struct.spl`, keeping `SIMPLE_CHAR_LITERAL_LEXER` default OFF per ADR-005 user-gated flip boundary):
+  - Backslash before newline (`'\\` at EOL) now emits `"unterminated char literal; use r\"...\" for raw text"` without consuming `\n` or swallowing `TOK_NEWLINE`.
+  - Invalid escapes (`\x`, `\xZZ`, invalid/surrogate `\u{...}`, unknown `\q`) now consume remaining chars through the closing `'` on the same line via `skip_char_literal_rest_on_line()`, preventing cascading phantom errors on subsequent tokens.
+- Added focused unit spec `test/01_unit/compiler/lexer/lexer_char_literal_diagnostics_spec.spl` (**5/5 PASS**) and re-verified `lexer_char_literal_gate_spec.spl` (**7/7 PASS**), `parser_char_literal_gate_spec.spl` (**5/5 PASS**), and `test/01_unit/compiler/lexer/` (**23/23 files PASS**).
+- Status remains `open` (default flip still blocked on ADR-005 stage3 self-build, `raw_quote_migrate` batches, and seed escape narrowing in `src/compiler_rust`).

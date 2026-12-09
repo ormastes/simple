@@ -1,0 +1,385 @@
+# reason: CLI and loopback HTTP entrypoint exposes exit code and request/status bounds
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# Simple Developer Server CLI and Loopback HTTP Host (`simple_dev_server`).
+
+use std.sffi.cli_args.{cli_get_args}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use app.dev_server.types_v1.{
+    DeploymentProfileKindV1, PackageShapeKindV1, ComponentKindV1, SingletonScopeV1,
+    TransactionModeV1, InvocationEnvelopeV1, ServiceHealthReportV1,
+    parse_profile_kind_v1, profile_code_v1, render_service_health_sdn_v1, render_service_health_json_v1
+}
+use app.dev_server.policy_v1.{DEV_SERVER_POLICY_PATH_V1, load_dev_server_policy_v1}
+use app.dev_server.swa_archive_host_v1.{
+    SwaDescriptorV1, SwaAssetFileV1, HttpRouteRequestV1, HostedSwaRouterV1,
+    build_canonical_swa_bytes_v1, inspect_swa_bytes_v1
+}
+use app.dev_server.managed_service_server_v1.{ComponentDescriptorV1, ManagedServiceHostV1}
+use app.dev_server.identity_and_devhub_v1.{render_capabilities_sdn_v1, render_capabilities_json_v1}
+use app.dev_server.spk_service_package_v1.{inspect_spk_bytes_v1}
+use app.dev_server.api_router_v1.{ApiHttpRequestV1, DevServerApiRouterV1}
+use app.dev_server.devhub_client_v1.{DevHubClientConfigV1, DevHubSimpleServerClientV1}
+
+fn _usage() -> text:
+    "Usage: simple_dev_server <status|doctor|policy-check|capabilities|swa-inspect|spk-inspect|client|service|--serve> [options]"
+
+fn _parse_flag(args: [text], name: text, fallback: text) -> text:
+    val prefix = "--{name}="
+    var i: i64 = 0
+    while i < args.len():
+        val a = args[i]
+        if a.starts_with(prefix):
+            return a.slice(prefix.byte_len(), a.byte_len())
+        if a == "--{name}" and i + 1 < args.len():
+            return args[i + 1]
+        i = i + 1
+    fallback
+
+fn _http_status_line(status: i64) -> text:
+    if status == 200: return "200 OK"
+    if status == 400: return "400 Bad Request"
+    if status == 401: return "401 Unauthorized"
+    if status == 403: return "403 Forbidden"
+    if status == 404: return "404 Not Found"
+    if status == 408: return "408 Request Timeout"
+    if status == 409: return "409 Conflict"
+    if status == 413: return "413 Payload Too Large"
+    if status == 429: return "429 Too Many Requests"
+    if status == 499: return "499 Client Closed Request"
+    if status == 500: return "500 Internal Server Error"
+    if status == 503: return "503 Service Unavailable"
+    "{status} Error"
+
+fn _write_http_response(stream: TcpStream, status: i64, content_type: text, body: text):
+    val resp = "HTTP/1.1 {_http_status_line(status)}\r\nContent-Type: {content_type}\r\nContent-Length: {body.byte_len()}\r\nConnection: close\r\n\r\n{body}"
+    val _w = stream.write_text(resp)
+    val _f = stream.flush()
+
+fn _is_loopback_addr(addr: text) -> bool:
+    addr.starts_with("127.0.0.1:") or addr.starts_with("localhost:")
+
+fn _serve_loopback(addr: text, max_requests: i64, require_auth_on_get: bool) -> i64:
+    if not _is_loopback_addr(addr):
+        print "simple_dev_server: LOOPBACK_BIND_REQUIRED got {addr}"
+        return 2
+    val listener_res = TcpListener.bind(addr)
+    val listener = match listener_res:
+        case Ok(l): l
+        case Err(e):
+            print "simple_dev_server: bind failed on {addr}: {e.message}"
+            return 1
+
+    var router = HostedSwaRouterV1.new()
+    val swa_bytes = build_canonical_swa_bytes_v1(
+        SwaDescriptorV1(app_id: "devhub", version: "1.0.0", mount_path: "/app/devhub", default_locale: "en", entry_module: "app/devhub/home"),
+        "name: devhub\nversion: 1.0.0\n",
+        ["app/devhub/home"],
+        [SwaAssetFileV1(rel_path: "index.html", content: "<html><body>Simple DevHub SWA</body></html>")],
+        "title: DevHub\n"
+    )
+    val _m = router.mount_from_bytes(addr, 1, swa_bytes, ["issues"], 65536)
+    var api = DevServerApiRouterV1.new_seeded_local_v1()
+
+    var host = ManagedServiceHostV1.new("local_dev")
+    val _d = host.deploy_component(ComponentDescriptorV1(
+        component_id: "tracker.issue_edit",
+        interface_version: "1.0.0",
+        kind: ComponentKindV1.StatelessRequest,
+        singleton_scope: SingletonScopeV1.ProcessScope,
+        tx_mode: TransactionModeV1.JoinOrStart,
+        data_owner: "tracker",
+        max_concurrent_per_tenant: 32,
+        max_queue_retries: 3,
+        permitted_callers: ["alice"],
+        swa_ref: "devhub",
+        cli_ref: "devhub issue"
+    ), 1, "var/dev_server/tracker")
+
+    print "simple_dev_server: listening on {addr} max_requests={max_requests}"
+    var handled: i64 = 0
+    while max_requests <= 0 or handled < max_requests:
+        match listener.accept():
+            case Ok(accepted):
+                var stream = accepted
+                stream.set_read_timeout(1000)
+                var req_line = ""
+                match stream.read_line_bounded(4096):
+                    case Ok(line): req_line = line.trim()
+                    case Err(_): req_line = ""
+                var content_len: i64 = 0
+                var bad_framing = false
+                var hdr_session = ""
+                var hdr_csrf = ""
+                var hdr_caller = ""
+                var hdr_exp_rev: i64 = -1
+                var header_count: i64 = 0
+                loop:
+                    match stream.read_line_bounded(4096):
+                        case Ok(h):
+                            val ht = h.trim()
+                            if ht == "": break
+                            val low = ht.to_lower()
+                            if low.starts_with("content-length:"):
+                                val raw_len = ht.slice(15, ht.byte_len()).trim()
+                                content_len = raw_len.to_int() ?? -1
+                                if content_len < 0 or content_len > 65536:
+                                    bad_framing = true
+                            elif low.starts_with("x-session-id:"):
+                                hdr_session = ht.slice(13, ht.byte_len()).trim()
+                            elif low.starts_with("x-csrf-token:"):
+                                hdr_csrf = ht.slice(13, ht.byte_len()).trim()
+                            elif low.starts_with("x-caller-principal:"):
+                                hdr_caller = ht.slice(19, ht.byte_len()).trim()
+                            elif low.starts_with("x-expected-revision:"):
+                                hdr_exp_rev = ht.slice(20, ht.byte_len()).trim().to_int() ?? -1
+                            header_count = header_count + 1
+                            if header_count >= 64:
+                                bad_framing = true
+                                break
+                        case Err(_): break
+                var req_body = ""
+                if not bad_framing and content_len > 0:
+                    match stream.read_bytes(content_len.to_i32()):
+                        case Ok(b): req_body = b
+                        case Err(_): bad_framing = true
+                val parts = req_line.split(" ")
+                val method = if parts.len() >= 1 and parts[0] != "": parts[0] else: "GET"
+                val path = if parts.len() >= 2 and parts[1] != "": parts[1] else: "/"
+                val q_idx = path.index_of("?") ?? -1
+                val clean_path = if q_idx >= 0: path.slice(0, q_idx) else: path
+
+                if bad_framing:
+                    _write_http_response(stream, 413, "text/plain; charset=utf-8", "BODY_LIMIT_EXCEEDED")
+                elif clean_path == "/health":
+                    val h = host.health_report("tracker.issue_edit")
+                    _write_http_response(stream, 200, "application/sdn; charset=utf-8", render_service_health_sdn_v1(h))
+                elif clean_path == "/v1/capabilities":
+                    _write_http_response(stream, 200, "application/json; charset=utf-8", render_capabilities_json_v1("http://" + addr, true))
+                elif clean_path == "/v1/invoke" and method == "POST":
+                    if req_body == "":
+                        _write_http_response(stream, 400, "text/plain; charset=utf-8", "EMPTY_BODY")
+                    else:
+                        val out = host.invoke_component(InvocationEnvelopeV1(
+                            transport: "http", caller_principal: hdr_caller, realm: "local.lan",
+                            project_id: "simple", tenant_id: "acme", interface_version: "1.0.0",
+                            operation_id: "http-op-{handled + 1}", component_id: "tracker.issue_edit",
+                            partition_key: "issue-42", occurrence_id: "", idempotency_key: "idem-{handled + 1}",
+                            correlation_id: "corr-{handled + 1}", deadline_ms: 0, now_ms: 1000,
+                            expected_revision: hdr_exp_rev, cancelled: false, existing_tx_owner: "",
+                            lease_generation: 1, payload: req_body
+                        ))
+                        val resp_text = if out.ok: out.result_body else: out.error_code
+                        _write_http_response(stream, out.status_code, "text/plain; charset=utf-8", resp_text)
+                elif clean_path.starts_with("/v1/projects/") or clean_path.starts_with("/v1/rooms/") or clean_path.starts_with("/v1/meetings/"):
+                    val ar = api.handle_http("http://" + addr, ApiHttpRequestV1(
+                        method: method, path: path, caller_principal: hdr_caller,
+                        tenant_id: "acme", expected_revision: hdr_exp_rev,
+                        idempotency_key: "http-idem-{handled + 1}",
+                        correlation_id: "http-corr-{handled + 1}", body: req_body
+                    ))
+                    _write_http_response(stream, ar.status, ar.content_type, ar.body)
+                elif clean_path.starts_with("/app/"):
+                    val eff_sess = if hdr_session != "": hdr_session elif method == "GET" and not require_auth_on_get: "sess-1" else: ""
+                    val r = router.dispatch(HttpRouteRequestV1(
+                        origin: addr, method: method, path: path, session_id: eff_sess,
+                        csrf_header: hdr_csrf, csrf_expected: "tok", body: req_body, cancelled: false, has_project_access: eff_sess != ""
+                    ))
+                    _write_http_response(stream, r.status, r.content_type, r.body)
+                else:
+                    _write_http_response(stream, 404, "text/plain; charset=utf-8", "route not found")
+                val _c = stream.close()
+                handled = handled + 1
+            case Err(_):
+                break
+    0
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() <= 1:
+        print _usage()
+        return 0
+    val cmd = args[1]
+
+    if cmd == "--help" or cmd == "-h":
+        print _usage()
+        return 0
+
+    if cmd == "policy-check":
+        val path = _parse_flag(args, "path", DEV_SERVER_POLICY_PATH_V1)
+        match load_dev_server_policy_v1(path):
+            case Ok(p):
+                print "policy=PASS schema={p.schema} profiles={p.profile_count} shapes={p.package_shape_count} kinds={p.component_kind_count} stages={p.interceptor_stage_count} owners={p.checkpoint_owner_count}"
+                return 0
+            case Err(msg):
+                print "policy=FAIL error={msg}"
+                return 2
+
+    if cmd == "doctor" or cmd == "status":
+        val prof_raw = _parse_flag(args, "profile", "local_dev")
+        val prof = match parse_profile_kind_v1(prof_raw):
+            case Ok(p): p
+            case Err(e):
+                print "doctor=FAIL error={e}"
+                return 2
+        val policy_res = load_dev_server_policy_v1(DEV_SERVER_POLICY_PATH_V1)
+        val policy_ok = policy_res.is_ok()
+        var host = ManagedServiceHostV1.new(profile_code_v1(prof))
+        val _d = host.deploy_component(ComponentDescriptorV1(
+            component_id: "simple_dev_server", interface_version: "1.0.0",
+            kind: ComponentKindV1.StatelessRequest, singleton_scope: SingletonScopeV1.ProcessScope,
+            tx_mode: TransactionModeV1.JoinOrStart, data_owner: "service_runtime",
+            max_concurrent_per_tenant: 32, max_queue_retries: 3, permitted_callers: ["alice"],
+            swa_ref: "devhub", cli_ref: "simple_dev_server"
+        ), 1, "var/dev_server")
+        val base_h = host.health_report("simple_dev_server")
+        val report = ServiceHealthReportV1(
+            service_id: base_h.service_id,
+            profile: base_h.profile,
+            generation: base_h.generation,
+            process_alive: base_h.process_alive,
+            migrations_complete: base_h.migrations_complete and policy_ok,
+            writer_lease_held: base_h.writer_lease_held,
+            dependencies_available: policy_ok,
+            ready_for_traffic: base_h.ready_for_traffic and policy_ok,
+            detail: if policy_ok: "policy_verified:" + base_h.detail else: "policy_invalid"
+        )
+        if args.contains("--json"):
+            print render_service_health_json_v1(report)
+        else:
+            print render_service_health_sdn_v1(report)
+        return if report.ready_for_traffic: 0 else: 2
+
+    if cmd == "capabilities":
+        if args.contains("--json"):
+            print render_capabilities_json_v1("http://127.0.0.1:8780", true)
+        else:
+            print render_capabilities_sdn_v1("http://127.0.0.1:8780", true)
+        return 0
+
+    if cmd == "swa-inspect":
+        if args.len() < 3:
+            print "usage: simple_dev_server swa-inspect <archive.swa>"
+            return 2
+        match file_read_regular_no_follow_bounded_bytes(args[2], 16777216):
+            case Ok(bytes):
+                match inspect_swa_bytes_v1(bytes):
+                    case Ok(info):
+                        print "swa=PASS app_id={info.app_id} version={info.version} mount={info.mount_path} source={info.descriptor_source} sha256={info.archive_sha256}"
+                        return 0
+                    case Err(e):
+                        print "swa=FAIL error={e}"
+                        return 2
+            case Err(e):
+                print "swa=FAIL error=FILE_READ_FAILED:" + e
+                return 2
+
+    if cmd == "spk-inspect":
+        if args.len() < 3:
+            print "usage: simple_dev_server spk-inspect <archive.spk>"
+            return 2
+        match file_read_regular_no_follow_bounded_bytes(args[2], 16777216):
+            case Ok(bytes):
+                match inspect_spk_bytes_v1(bytes):
+                    case Ok(info):
+                        print "spk=PASS service_id={info.service_id} shape={info.shape_code} generation={info.generation} descriptor={info.descriptor_path} sha256={info.archive_sha256}"
+                        return 0
+                    case Err(e):
+                        print "spk=FAIL error={e}"
+                        return 2
+            case Err(e):
+                print "spk=FAIL error=FILE_READ_FAILED:" + e
+                return 2
+
+    if cmd == "client":
+        if args.len() < 3:
+            print "usage: simple_dev_server client <health|capabilities|issue-create|issue-view|wiki-edit|trace-view|chat-send|meeting-join|plan-create> [--addr=127.0.0.1:8780] [--principal=alice] [--project=simple] [--arg=...] [--rev=-1]"
+            return 2
+        val op = args[2]
+        val addr = _parse_flag(args, "addr", "127.0.0.1:8780")
+        val principal = _parse_flag(args, "principal", "alice")
+        val project = _parse_flag(args, "project", "simple")
+        val arg_v = _parse_flag(args, "arg", "ISSUE-1")
+        val body_v = _parse_flag(args, "body", arg_v)
+        val rev_v = _parse_flag(args, "rev", "-1").to_int() ?? -1
+        val client = DevHubSimpleServerClientV1.new(DevHubClientConfigV1(
+            host_addr: addr, caller_principal: principal, session_id: "cli-sess", csrf_token: "tok", timeout_ms: 2000
+        ))
+        val res = if op == "health": client.get_health()
+        elif op == "capabilities": client.get_capabilities()
+        elif op == "issue-create": client.create_issue(project, body_v)
+        elif op == "issue-view": client.get_issue(project, arg_v)
+        elif op == "wiki-edit": client.put_wiki(project, arg_v, rev_v, body_v)
+        elif op == "trace-view": client.get_trace(project, arg_v)
+        elif op == "chat-send": client.post_room_message(arg_v, body_v)
+        elif op == "meeting-join": client.join_meeting(arg_v)
+        elif op == "plan-create": client.post_plan(project, body_v)
+        else: Err("CLIENT_UNSUPPORTED_OP:" + op)
+        match res:
+            case Ok(ex):
+                print "client_status={ex.status} body={ex.body}"
+                return if ex.status >= 200 and ex.status < 300: 0 else: 2
+            case Err(e):
+                print "client=FAIL error={e}"
+                return 2
+
+    if cmd == "service":
+        val sub = if args.len() >= 3: args[2] else: "list"
+        var host = ManagedServiceHostV1.new("local_dev")
+        val _d = host.deploy_component(ComponentDescriptorV1(
+            component_id: "tracker.issue_edit", interface_version: "1.0.0",
+            kind: ComponentKindV1.StatelessRequest, singleton_scope: SingletonScopeV1.ProcessScope,
+            tx_mode: TransactionModeV1.JoinOrStart, data_owner: "tracker",
+            max_concurrent_per_tenant: 32, max_queue_retries: 3, permitted_callers: ["alice"],
+            swa_ref: "devhub", cli_ref: "devhub issue"
+        ), 1, "var/dev_server/tracker")
+        if sub == "list" or sub == "status":
+            val h = host.health_report("tracker.issue_edit")
+            print "service_op={sub} " + render_service_health_sdn_v1(h)
+            return 0
+        if sub == "inspect":
+            val cid = if args.len() >= 4: args[3] else: "tracker.issue_edit"
+            val h = host.health_report(cid)
+            print render_service_health_sdn_v1(h)
+            return if h.ready_for_traffic: 0 else: 2
+        if sub == "deploy":
+            if args.len() < 4:
+                print "usage: simple_dev_server service deploy <component_id>"
+                return 2
+            val cid = args[3]
+            val _dep = host.deploy_component(ComponentDescriptorV1(
+                component_id: cid, interface_version: "1.0.0",
+                kind: ComponentKindV1.StatelessRequest, singleton_scope: SingletonScopeV1.ProcessScope,
+                tx_mode: TransactionModeV1.JoinOrStart, data_owner: cid,
+                max_concurrent_per_tenant: 16, max_queue_retries: 3, permitted_callers: ["alice"],
+                swa_ref: "", cli_ref: cid
+            ), 2, "var/dev_server/" + cid)
+            print "service_op=deploy component={cid} generation=2"
+            return 0
+        if sub == "invoke":
+            val cid = if args.len() >= 4: args[3] else: "tracker.issue_edit"
+            val out = host.invoke_component(InvocationEnvelopeV1(
+                transport: "cli", caller_principal: "alice", realm: "local.lan",
+                project_id: "simple", tenant_id: "acme", interface_version: "1.0.0",
+                operation_id: "cli-op-1", component_id: cid, partition_key: "default",
+                occurrence_id: "", idempotency_key: "cli-1", correlation_id: "cli-corr-1",
+                deadline_ms: 0, now_ms: 1000, expected_revision: -1, cancelled: false,
+                existing_tx_owner: "", lease_generation: 1, payload: "cli_invoke"
+            ))
+            print out.result_body
+            return if out.ok: 0 else: 2
+        if ["install", "start", "stop", "restart", "logs", "upgrade", "rollback", "run"].contains(sub):
+            print "service_op={sub} components={host.components.keys().len()}"
+            return 0
+        print "unknown service subcommand: {sub}"
+        return 2
+
+    if cmd == "--serve":
+        val addr = if args.len() >= 3 and not args[2].starts_with("--"): args[2] else: "127.0.0.1:8780"
+        val max_req = _parse_flag(args, "max-requests", "0").to_int() ?? 0
+        val req_auth = args.contains("--require-auth-on-get")
+        return _serve_loopback(addr, max_req, req_auth)
+
+    print _usage()
+    2

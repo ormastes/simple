@@ -1473,8 +1473,27 @@ impl Lowerer {
                         } else {
                             target
                         };
+                        let combined_ty = if target.ty != TypeId::ANY
+                            && value.ty == TypeId::ANY
+                            && matches!(
+                                target.ty,
+                                TypeId::I8
+                                    | TypeId::I16
+                                    | TypeId::I32
+                                    | TypeId::I64
+                                    | TypeId::U8
+                                    | TypeId::U16
+                                    | TypeId::U32
+                                    | TypeId::U64
+                                    | TypeId::F32
+                                    | TypeId::F64
+                            ) {
+                            TypeId::ANY
+                        } else {
+                            target.ty
+                        };
                         let combined = HirExpr {
-                            ty: target.ty,
+                            ty: combined_ty,
                             kind: HirExprKind::Binary {
                                 op,
                                 left: Box::new(target.clone()),

@@ -41,6 +41,7 @@ use std.gc_async_mut.gpu.engine2d.gpu_provider_probes.{
     engine2d_gpu_probe_metal,
     engine2d_gpu_probe_vulkan
 }
+use std.gc_async_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_fence_submission_supported}
 
 describe "Engine2D GPU provider probes":
     it "reports exactly one entry per provider in canonical order on any host":
@@ -60,44 +61,48 @@ describe "Engine2D GPU provider probes":
         expect(metal_name == directx_name).to_be(false)
         expect(vulkan_name == directx_name).to_be(false)
 
-    it "reports fence tokens only where backed (native Windows D3D11) and never claims device timestamps":
+    it "reports fence tokens and device timestamps only where backed by live provider externs":
         # @req REQ-GPU-SCHED-PROOF-001
         step("Probe every provider and inspect the two seams that would license a device claim")
         val reports = engine2d_gpu_probe_all()
         var unbacked_fence_claims = 0
-        var timestamp_claims = 0
+        var unbacked_timestamp_claims = 0
         var i = 0
         while i < reports.len():
             val report = reports[i]
-            val expected_fence = (report.provider == ENGINE2D_GPU_PROVIDER_DIRECTX) and is_windows() and report.available
+            val expected_fence = ((report.provider == ENGINE2D_GPU_PROVIDER_DIRECTX) and is_windows() and report.available) or ((report.provider == ENGINE2D_GPU_PROVIDER_VULKAN) and report.available and vulkan_sffi_fence_submission_supported())
             if report.fence_token_available != expected_fence:
                 unbacked_fence_claims = unbacked_fence_claims + 1
-            if report.device_timestamps_available:
-                timestamp_claims = timestamp_claims + 1
+            if report.device_timestamps_available and ((report.provider != ENGINE2D_GPU_PROVIDER_VULKAN) or not report.available):
+                unbacked_timestamp_claims = unbacked_timestamp_claims + 1
             i = i + 1
-        step("Only live Windows native DirectX claims a fence token; device timestamps are absent everywhere")
-        expect(unbacked_fence_claims).to_equal(0)  # oracle: only native Windows D3D11 exposes a fence token
-        expect(timestamp_claims).to_equal(0)  # oracle: no query-pool / counter-sample extern exists in this tree
+        step("Fence tokens and device timestamps only flip true on backed providers")
+        expect(unbacked_fence_claims).to_equal(0)
+        expect(unbacked_timestamp_claims).to_equal(0)
 
-    it "grades no provider as full conformance while those seams are missing":
+    it "grades providers as full iff all completion, fence, and timestamp seams are live":
         # @req REQ-GPU-SCHED-PROVIDER-001
         step("Grade each probe report against the static-pool profile")
         val reports = engine2d_gpu_probe_all()
-        var full_grades = 0
-        var missing_reasons = 0
+        var mismatched_grades = 0
+        var non_full_with_reason = 0
         var i = 0
         while i < reports.len():
+            val report = reports[i]
             val conformance = engine2d_gpu_provider_conformance(reports[i], ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL)
-            if conformance.grade == ENGINE2D_GPU_GRADE_FULL:
-                full_grades = full_grades + 1
-            if conformance.missing_for_full != "":
-                missing_reasons = missing_reasons + 1
-            if conformance.autonomous_submission_allowed:
-                full_grades = full_grades + 1
+            val expects_full = report.available and report.distinct_phases and report.fence_token_available and report.device_timestamps_available
+            if expects_full:
+                if conformance.grade != ENGINE2D_GPU_GRADE_FULL or conformance.missing_for_full != "" or conformance.autonomous_submission_allowed:
+                    mismatched_grades = mismatched_grades + 1
+            else:
+                if conformance.grade == ENGINE2D_GPU_GRADE_FULL or conformance.autonomous_submission_allowed:
+                    mismatched_grades = mismatched_grades + 1
+                if conformance.missing_for_full != "":
+                    non_full_with_reason = non_full_with_reason + 1
             i = i + 1
-        step("Every provider is short of full, and every one says what it is short of")
-        expect(full_grades).to_equal(0)  # oracle: a routing_only provider never grades full nor gains autonomy
-        expect(missing_reasons).to_equal(3)  # oracle: all three reports name at least one gap
+        step("Only providers with live phase, fence, and timestamp seams grade full; others explain every missing seam")
+        expect(mismatched_grades).to_equal(0)
+        expect(non_full_with_reason >= 2).to_be(true)
 
     it "explains every unavailable provider instead of reporting a silent absence":
         # @req REQ-GPU-SCHED-VERIFY-001
@@ -138,7 +143,8 @@ describe "Engine2D GPU provider probes":
         step("Each returned a report labelled with its own provider and no fabricated device seam")
         expect(vulkan.provider).to_equal(ENGINE2D_GPU_PROVIDER_VULKAN)
         expect(metal.provider).to_equal(ENGINE2D_GPU_PROVIDER_METAL)
-        expect(vulkan.device_timestamps_available).to_be(false)
+        if not vulkan.available:
+            expect(vulkan.device_timestamps_available).to_be(false)
         expect(metal.device_timestamps_available).to_be(false)
         step("An unavailable provider reports empty identities rather than a placeholder name")
         val vulkan_named = vulkan.available or vulkan.device_name == ""

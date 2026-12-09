@@ -1,0 +1,133 @@
+"""
+## Purpose and audience
+Acceptance oracles for WP-26 of the universal software plan (additional
+application families, §15 "Logistics"): a receive -> reserve -> ship -> count
+vertical is assembled from the registered inventory and fulfillment owners
+without copying them. Audience: an engineer building a warehouse-shaped domain
+pack, and the WP-26 reviewer.
+## Operator workflow
+bin/simple test test/01_unit/app/universal_platform/logistics_inventory_pack_spec.spl
+## Compatibility and limitations
+Shipping does not yet consume the reservation or lower on-hand (no owner
+provides that movement); that oracle is the in-development spec
+logistics_ship_on_hand_spec.spl — see
+doc/08_tracking/bug/wp26_app_family_gaps_2026-12-09.md.
+## Verification guidance and troubleshooting
+Quantities are hand-computed next to each expectation.
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: domain-pack-logistics
+
+use std.spec.*
+use std.io_runtime.{file_read, file_exists, file_delete, dir_create_all}
+use std.nogc_sync_mut.domain_pack.manifest.{DomainPack, domain_pack_load_and_validate}
+use std.nogc_sync_mut.enterprise_store.store.{store_open}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope
+}
+use std.nogc_sync_mut.enterprise_fulfillment.shipments.{shipment_create, shipment_dispatch, shipment_deliver}
+use app.domain_packs.logistics_inventory.logistics.{
+    logistics_setup, receive_stock, reserve_stock, ship_order, shipment_status, count_on_hand
+}
+
+val registry_path = "config/api/capability_owners.sdn"
+val pack_path = "src/app/domain_packs/logistics_inventory/pack.sdn"
+
+fn tenant() -> TenantContext:
+    TenantContext(tenant_id: "wh-1", name: "Warehouse")
+
+fn clerk() -> ActorContext:
+    ActorContext(actor_id: "clerk-1", role: "admin")
+
+fn session_for(who: ActorContext) -> SessionContext:
+    SessionContext(token: "tok-" + who.actor_id, actor_id: who.actor_id, tenant_id: "wh-1", active: true)
+
+fn envelope(key: text) -> CommandEnvelope:
+    CommandEnvelope(request_id: "req-" + key, idempotency_key: key, action: "logistics", payload: "")
+
+fn fresh_store(name: text):
+    dir_create_all("build/test-artifacts")
+    val p = "build/test-artifacts/wp26_logistics_" + name + ".db"
+    if file_exists(p):
+        file_delete(p)
+    val store = store_open(p)
+    logistics_setup(store)
+    store
+
+describe "Logistics/inventory domain pack (WP-26)":
+
+    it "validates the logistics pack against the live registry":
+        # @req REQ-WP26-011
+        step("Load and validate the logistics manifest against the live capability-owner registry")
+        val loaded = domain_pack_load_and_validate(file_read(pack_path), file_read(registry_path))
+        # @capture(statistics): parse + validation problems (expected none)
+        expect(loaded.1).to_equal([])
+        expect(loaded.0.required_caps).to_equal(["inventory_stock", "shipment_fulfillment"])
+        expect(loaded.0.workflows).to_equal(["receive_stock", "reserve_stock", "ship_order", "count_on_hand"])
+
+    it "receives, reserves within available stock and ships an order":
+        # @req REQ-WP26-012
+        val store = fresh_store("e2e")
+        val t = tenant()
+        val who = clerk()
+        val s = session_for(who)
+        step("Receive 10 units of SKU-1 at DOCK-A")
+        expect(receive_stock(store, s, t, who, envelope("rcv-1"), "SKU-1", "DOCK-A", 10).reason).to_equal("accepted")
+        step("Reserve 4 units for order ORD-1")
+        expect(reserve_stock(store, s, t, who, envelope("res-1"), "SKU-1", "DOCK-A", 4).reason).to_equal("accepted")
+        # oracle: on_hand = receipts = 10; reserved = 4; available = 10 - 4 = 6
+        val c = count_on_hand(store, s, t, who, "SKU-1", "DOCK-A")
+        # @capture(statistics): stock position after receive and reserve
+        expect(c.on_hand).to_equal(10)
+        expect(c.reserved).to_equal(4)
+        expect(c.available).to_equal(6)
+        step("Invariant no_over_reservation: reserving 7 of 6 available is refused")
+        expect(reserve_stock(store, s, t, who, envelope("res-2"), "SKU-1", "DOCK-A", 7).reason).to_equal("insufficient-stock")
+        expect(count_on_hand(store, s, t, who, "SKU-1", "DOCK-A").reserved).to_equal(4)
+        step("Ship ORD-1: create, dispatch and deliver 4 units")
+        expect(ship_order(store, s, t, who, envelope("ship-1"), "SHP-1", "ORD-1", "SKU-1", 4).reason).to_equal("accepted")
+        expect(shipment_status(store, "wh-1", "SHP-1")).to_equal("delivered")
+
+    it "refuses an over-delivery and an unauthorized receipt":
+        # @req REQ-WP26-013
+        val store = fresh_store("refuse")
+        val t = tenant()
+        val who = clerk()
+        val s = session_for(who)
+        step("Invariant no_over_delivery: a 3-unit shipment cannot deliver 5")
+        expect(shipment_create(store, s, t, who, envelope("x-create"), "SHP-X", "ORD-X", "SKU-1", 3).reason).to_equal("accepted")
+        expect(shipment_dispatch(store, s, t, who, envelope("x-dispatch"), "SHP-X").reason).to_equal("accepted")
+        expect(shipment_deliver(store, s, t, who, envelope("x-deliver"), "SHP-X", 5).reason).to_equal("insufficient-stock")
+        expect(shipment_status(store, "wh-1", "SHP-X")).to_equal("dispatched")
+        step("A zero-quantity order is refused at the first step")
+        expect(ship_order(store, s, t, who, envelope("ship-y"), "SHP-Y", "ORD-Y", "SKU-1", 0).reason).to_equal("invalid-record")
+        step("A viewer cannot receive stock")
+        val viewer = ActorContext(actor_id: "viewer-1", role: "viewer")
+        expect(receive_stock(store, session_for(viewer), t, viewer, envelope("v"), "SKU-1", "DOCK-A", 5).reason).to_equal("forbidden")
+        # @capture(statistics): stock position after the refused receipt (expected empty)
+        expect(count_on_hand(store, s, t, who, "SKU-1", "DOCK-A").on_hand).to_equal(0)
+        step("A viewer cannot ship: refused before any shipment row is written")
+        expect(ship_order(store, session_for(viewer), t, viewer, envelope("v-ship"), "SHP-V", "ORD-V", "SKU-1", 1).reason).to_equal("forbidden")
+        expect(shipment_status(store, "wh-1", "SHP-V")).to_equal("")
+
+    it "refuses the stock count to a viewer and to a session of another tenant":
+        # @req REQ-WP26-015
+        val store = fresh_store("read-authz")
+        val t = tenant()
+        val who = clerk()
+        val s = session_for(who)
+        expect(receive_stock(store, s, t, who, envelope("rcv"), "SKU-1", "DOCK-A", 10).reason).to_equal("accepted")
+        step("A viewer with a valid session is forbidden and sees zero")
+        val viewer = ActorContext(actor_id: "viewer-1", role: "viewer")
+        val vc = count_on_hand(store, session_for(viewer), t, viewer, "SKU-1", "DOCK-A")
+        # @capture(statistics): denied counts carry no data
+        expect(vc.ok).to_equal(false)
+        expect(vc.reason).to_equal("forbidden")
+        expect(vc.on_hand).to_equal(0)
+        step("An admin session issued for another warehouse tenant is refused")
+        val foreign = SessionContext(token: "tok-clerk-1", actor_id: "clerk-1", tenant_id: "wh-2", active: true)
+        val fc = count_on_hand(store, foreign, t, who, "SKU-1", "DOCK-A")
+        expect(fc.reason).to_equal("invalid-session")
+        expect(fc.on_hand).to_equal(0)
+        step("The clerk's own count is unchanged")
+        expect(count_on_hand(store, s, t, who, "SKU-1", "DOCK-A").on_hand).to_equal(10)

@@ -1,0 +1,263 @@
+"""
+## Purpose and audience
+End-to-end SPipe system specification and operator manual implementing Section 14 ("First end-to-end demonstration") of the Simple Developer Server decision document: sign in via `ssod` with provisioned keys, create a defect via CLI/Tracker, upload a reproducer via Files, edit a Wiki revision, link a failing Caret SSpec case, apply a fix via Orchestrator, publish via SCV queue with post-write GitHub worker restart yielding one topic, reopen from Browser/CLI/DevHub, start a project chat & meeting, revoke membership across chat/recording/attachments, and execute 13-owner isolated restore.
+Audience: Release managers, DevHub/Caret/SCV/Orchestrator/Collaboration engineers, and operators.
+Requirements covered: REQ-SDS-001, REQ-SDS-002, REQ-SDS-003, REQ-SDS-004, REQ-SDS-005, REQ-SDS-006, REQ-SDS-007, REQ-SDS-008, REQ-SDS-009, REQ-SDS-010, REQ-SDS-011, REQ-SDS-012, REQ-SDS-013, REQ-SDS-014.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/03_system/app/dev_server/feature/simple_developer_server_e2e_spec.spl --mode=interpreter` and verify `sh scripts/check/sspec-score-seed-lane.shs test/03_system/app/dev_server/feature/simple_developer_server_e2e_spec.spl` reports zero blockers.
+
+## Compatibility and limitations
+Exercises the full pure-Simple Developer Server domain workflow and negative security controls in-process. Distributed 1.2M messenger and 1,000-participant live media cluster campaigns remain gated by `CollaborationScaleQualifierV1`.
+
+## Verification guidance and troubleshooting
+Inspect `src/app/dev_server/` and `doc/08_tracking/evidence/simple_developer_server_native_qualification_2026-12-09.md` for live Stage-2 native binary and loopback HTTP receipts.
+"""
+# Lifecycle: doc/01_research/local/simple_developer_server.md ; doc/03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md ; doc/04_architecture/simple_developer_server_carbon_v1.md ; doc/05_design/simple_developer_server_carbon_design_2026-12-09.md
+# @manual_section: primary
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use app.dev_server.types_v1.{
+    DeploymentProfileKindV1, PackageShapeKindV1, ComponentKindV1, SingletonScopeV1,
+    TransactionModeV1, InvocationEnvelopeV1
+}
+use app.dev_server.policy_v1.{DEV_SERVER_POLICY_PATH_V1, load_dev_server_policy_v1}
+use app.dev_server.swa_archive_host_v1.{
+    SwaDescriptorV1, SwaAssetFileV1, HttpRouteRequestV1, HostedSwaRouterV1, build_canonical_swa_bytes_v1
+}
+use app.dev_server.managed_service_server_v1.{ServiceManifestV1, ComponentDescriptorV1, ManagedServiceHostV1}
+use app.dev_server.identity_and_devhub_v1.{
+    validate_ssod_deployment_keys_v1, authorize_devhub_project_action_v1,
+    render_capabilities_sdn_v1, render_capabilities_json_v1
+}
+use app.devhub.project_authority_v1.{DevHubProjectOperationV1, DevHubProjectScopeV1, devhub_project_resource_v1}
+use std.common.contracts.security.authority_v1.{
+    AuthenticatedSessionV1, ExecutionPermitV1, AuditDurabilityObligation,
+    RealmId, PrincipalId, DeviceId, SessionId
+}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1}
+use app.dev_server.project_services_v1.{
+    HostedTrackerServiceV1, HostedWikiServiceV1, TraceEvidenceCaseV1, evaluate_caret_trace_rollup_v1
+}
+use app.dev_server.scv_and_orchestrator_v1.{SupervisedScvQueueServiceV1, OrchestratorControlServiceV1}
+use app.dev_server.files_and_mail_v1.{HostedFileServiceV1}
+use app.dev_server.collaboration_and_ops_v1.{
+    HostedMessengerGatewayV1, HostedMeetingControlV1,
+    create_and_verify_13_owner_restore_v1, create_and_verify_13_owner_restore_payloads_v1
+}
+use app.dev_server.spk_service_package_v1.{
+    SpkPackageDescriptorV1, build_spk_package_bytes_v1, inspect_spk_bytes_v1
+}
+use app.dev_server.api_router_v1.{ApiHttpRequestV1, DevServerApiRouterV1}
+use app.dev_server.devhub_client_v1.{DevHubClientConfigV1, DevHubSimpleServerClientV1}
+use std.nogc_sync_mut.archive.zip.{zip_text_file}
+use std.common.crypto.sha256.{sha256_text}
+
+# @step: Provision hosted ssod identity, install SWA + managed service host, and verify capability discovery
+fn step_setup_host_and_identity() -> text:
+    val policy = load_dev_server_policy_v1(DEV_SERVER_POLICY_PATH_V1).unwrap()
+    var real_seed: [u8] = []
+    var i: i64 = 0
+    while i < 32:
+        real_seed.push(((i * 13 + 5) % 256).to_u8())
+        i = i + 1
+    val key_rcpt = validate_ssod_deployment_keys_v1(DeploymentProfileKindV1.SingleTeam, "prod-k1", real_seed, "rec-k1").unwrap()
+    var router = HostedSwaRouterV1.new()
+    val swa = build_canonical_swa_bytes_v1(
+        SwaDescriptorV1(app_id: "devhub", version: "1.0.0", mount_path: "/app/devhub", default_locale: "en", entry_module: "app/devhub/home"),
+        "name: devhub\n", ["app/devhub/home"],
+        [SwaAssetFileV1(rel_path: "index.html", content: "<html>DevHub</html>")], ""
+    )
+    val _m = router.mount_from_bytes("https://team.local", 1, swa, ["issue"], 65536).unwrap()
+    val page = router.dispatch(HttpRouteRequestV1(
+        origin: "https://team.local", method: "GET", path: "/app/devhub/issue", session_id: "sess-a",
+        csrf_header: "", csrf_expected: "", body: "", cancelled: false, has_project_access: true
+    ))
+    val caps_sdn = render_capabilities_sdn_v1("https://team.local", true)
+    val caps_json = render_capabilities_json_v1("https://team.local", true)
+    "policy_ok={policy.ok};entropy={key_rcpt.entropy_verified};swa_http={page.status};sdn={caps_sdn.contains(\"simple.devhub-capabilities/v1\")};json={caps_json.contains(\"operationCount\\\":9\")}"
+
+# @step: Execute Section 14 end-to-end issue, reproducer upload, wiki, Caret trace, orchestrator fix, and SCV crash recovery
+fn step_execute_section14_e2e_demo() -> text:
+    var store = AuthorityStoreV1.new("team.lan")
+    store.register_principal("alice")
+    val sess = AuthenticatedSessionV1(
+        session_id: SessionId(value: "sess-a"), realm: RealmId(value: "team.lan"),
+        principal: PrincipalId(value: "alice"), device_id: DeviceId(value: "laptop-1"),
+        session_generation: 1, policy_revision: 1, expires_at_ms: 9999999, revoked: false, assurance: "strong"
+    )
+    store.sessions["sess-a"] = sess
+    val scope = DevHubProjectScopeV1(realm: RealmId(value: "team.lan"), project_id: "simple", policy_revision: 1)
+    val permit = ExecutionPermitV1(
+        permit_id: "p-1", session_id: SessionId(value: "sess-a"), principal: PrincipalId(value: "alice"),
+        operation: "devhub.project.edit", resource: devhub_project_resource_v1(scope),
+        session_generation: 1, policy_revision: 1, expires_at_ms: 9999999,
+        durability: AuditDurabilityObligation.DurableIntentBeforeEffect
+    )
+    val _adm = authorize_devhub_project_action_v1(store, sess, scope, DevHubProjectOperationV1.Edit, permit, 1000).unwrap()
+
+    var host = ManagedServiceHostV1.new("single_team")
+    val _pkg = host.install_package(ServiceManifestV1(
+        service_id: "tracker-spk", shape: PackageShapeKindV1.ServiceSpk, archive_ext: "spk",
+        generation: 1, min_host_abi: "1.0", executable_entry: "tracker.issue_edit",
+        required_dep: "", required_dep_min_gen: 0, secret_ref: "sec:trk", migration_compatible: true
+    ), "var/tracker").unwrap()
+    val _comp = host.deploy_component(ComponentDescriptorV1(
+        component_id: "tracker.issue_edit", interface_version: "1.0.0", kind: ComponentKindV1.StatelessRequest,
+        singleton_scope: SingletonScopeV1.ProcessScope, tx_mode: TransactionModeV1.JoinOrStart,
+        data_owner: "tracker", max_concurrent_per_tenant: 16, max_queue_retries: 3,
+        permitted_callers: ["alice"], swa_ref: "devhub", cli_ref: "devhub issue"
+    ), 1, "var/tracker").unwrap()
+    val inv = host.invoke_component(InvocationEnvelopeV1(
+        transport: "cli", caller_principal: "alice", realm: "team.lan", project_id: "simple",
+        tenant_id: "acme", interface_version: "1.0.0", operation_id: "op-e2e-1",
+        component_id: "tracker.issue_edit", partition_key: "ISSUE-1", occurrence_id: "",
+        idempotency_key: "idem-e2e-1", correlation_id: "corr-e2e-1", deadline_ms: 5000, now_ms: 1000,
+        expected_revision: 0, cancelled: false, existing_tx_owner: "", lease_generation: 1, payload: "create_defect"
+    ))
+
+    var files = HostedFileServiceV1.new()
+    val repro_bytes = "reproducer trace payload"
+    val uid = files.create_multipart_upload("simple", "repro/bug1.log", repro_bytes.byte_len(), sha256_text(repro_bytes)).unwrap()
+    val _up = files.upload_part(uid, 1, repro_bytes, repro_bytes.byte_len()).unwrap()
+    val fver = files.finalize_upload(uid, 1, ["alice", "bob"]).unwrap()
+
+    var tracker = HostedTrackerServiceV1.new()
+    val iss = tracker.create_with_alias("cli:d1", "Defect in router", "BUG-77", "FEAT-12")
+    val _ed = tracker.edit_checked(iss.issue_id, 1, "", fver.version_id).unwrap()
+
+    var wiki = HostedWikiServiceV1.new()
+    val wp = wiki.create_page("project", "Runbook", "See " + iss.issue_id, ["alice", "bob"]).unwrap()
+    val wp2 = wiki.edit_page_authorized(wp.page_id, 1, "Fixed " + iss.issue_id, "alice").unwrap()
+
+    val fail_trace = evaluate_caret_trace_rollup_v1("REQ-SDS-008", [
+        TraceEvidenceCaseV1(req_id: "REQ-SDS-008", case_id: "t1", layer: "system", snapshot_rev: "c1", state: "failed", run_id: "r1", assertion_id: "a1")
+    ])
+
+    var orch = OrchestratorControlServiceV1.new(1)
+    val plan = orch.create_plan("simple", "fix-runner", "sha256:fix1")
+    val op = orch.apply_plan(plan.plan_id, plan.plan_sha256, plan.project_generation, 1).unwrap()
+
+    var scv = SupervisedScvQueueServiceV1.new()
+    val b40 = "1111111111111111111111111111111111111111"
+    val c40 = "2222222222222222222222222222222222222222"
+    val _adm_q = scv.admit_candidate("ormastes_simple", "alice", "e2e-req-1", b40, c40, sha256_text("fix"), 500).unwrap()
+    val job = scv.claim_tick("gh-worker-1", 501, 60).unwrap().unwrap()
+    val _crash = scv.execute_remote_write_then_crash_before_ack(job, 502).unwrap()
+    val scv_res = scv.reconcile_and_land_after_restart("gh-worker-2", 505, 60).unwrap()
+    val topic_writes = scv.remote_writes_for("ormastes_simple", "alice", "e2e-req-1")
+
+    val closed = tracker.close_verified(iss.issue_id, "fix-commit-1", "simple_developer_server_e2e_spec").unwrap()
+    val pass_trace = evaluate_caret_trace_rollup_v1("REQ-SDS-008", [
+        TraceEvidenceCaseV1(req_id: "REQ-SDS-008", case_id: "t1", layer: "system", snapshot_rev: "c2", state: "verified", run_id: "r2", assertion_id: "a1")
+    ])
+
+    "inv_rev={inv.committed_revision};wiki_rev={wp2.revision};fail_state={fail_trace.aggregate_state};orch={op.state};scv={scv_res}:writes={topic_writes};closed={closed.status};pass_state={pass_trace.aggregate_state}"
+
+# @step: Start project chat and meeting, revoke membership across room/recording/attachments, and verify 13-owner restore
+fn step_collaboration_revocation_and_restore() -> text:
+    var files = HostedFileServiceV1.new()
+    val rec_payload = "meeting-recording-bytes"
+    val rec_u = files.create_multipart_upload("simple", "meetings/m1.webm", rec_payload.byte_len(), sha256_text(rec_payload)).unwrap()
+    val _p = files.upload_part(rec_u, 1, rec_payload, rec_payload.byte_len()).unwrap()
+    val rec_fver = files.finalize_upload(rec_u, 1, ["alice", "bob"]).unwrap()
+    val rec_ticket = files.issue_share_ticket(rec_fver.version_id, 99999).unwrap()
+
+    var chat = HostedMessengerGatewayV1.new()
+    chat.add_member("room-issue-1", "alice", "gw-1")
+    chat.add_member("room-issue-1", "bob", "gw-1")
+    val _m = chat.send_message("room-issue-1", "alice", "c1", "review fix", rec_fver.version_id).unwrap()
+
+    var mtg = HostedMeetingControlV1.new()
+    val _ms = mtg.schedule_meeting("mtg-1", "simple", "ISSUE-1", "interactive_1000", false, true, ["alice", "bob"]).unwrap()
+    val _att = mtg.attach_recording("mtg-1", rec_fver.version_id).unwrap()
+
+    # Revoke Bob's project membership across chat, meeting/recording, and attachment ticket.
+    chat.revoke_member("room-issue-1", "bob")
+    mtg.revoke_participant_access("mtg-1", "bob")
+    files.revoke_share_ticket(rec_ticket)
+    val _acl_upd = files.move_directory_and_recheck_acl(rec_fver.version_id, "meetings/archived/m1.webm", ["alice"]).unwrap()
+
+    val chat_denied = chat.read_since("room-issue-1", "bob", 0).error_code
+    val mtg_denied = match mtg.access_recording("mtg-1", "bob"):
+        case Ok(_): "OK"
+        case Err(e): e
+    val file_denied = match files.download_with_ticket(rec_ticket, "bob", 100):
+        case Ok(_): "OK"
+        case Err(e): e
+
+    val restore = create_and_verify_13_owner_restore_payloads_v1(
+        "chk-e2e-1", "rev-e2e-1",
+        {"devhub": [100u8, 101u8, 118u8]},
+        {"identity": "h1", "files": "h2", "meetings": "h3", "packages": "h4", "service_runtime": "h5"},
+        true, true, true, true
+    ).unwrap()
+    val spk_bytes = build_spk_package_bytes_v1(SpkPackageDescriptorV1(
+        service_id: "e2e-svc", shape: PackageShapeKindV1.ServiceSpk, generation: 1,
+        min_host_abi: "1.0", executable_entry: "tracker.issue_edit",
+        required_dep: "", required_dep_min_gen: 0, secret_ref: "sec:e2e", migration_compatible: true
+    ), [zip_text_file("bin/e2e", "ok")]).unwrap()
+    val spk_info = inspect_spk_bytes_v1(spk_bytes).unwrap()
+    var api = DevServerApiRouterV1.new_seeded_local_v1()
+    val api_issue = api.handle_http("https://team.local", ApiHttpRequestV1(
+        method: "POST", path: "/v1/projects/simple/issues?src=e2e", caller_principal: "alice",
+        tenant_id: "acme", expected_revision: -1, idempotency_key: "e2e-i1", correlation_id: "e2e-c1",
+        body: "{\"title\":\"E2E REST Issue\"}"
+    ))
+    val client = DevHubSimpleServerClientV1.new(DevHubClientConfigV1(
+        host_addr: "127.0.0.1:8780", caller_principal: "alice", session_id: "sess-a", csrf_token: "tok", timeout_ms: 500
+    ))
+    val client_ok = client.resolve_operation_or_error("issue.create").is_ok()
+    "chat={chat_denied};mtg={mtg_denied};file={file_denied};restore_owners={restore.extended_owners_verified.len()};workers={restore.workers_released};spk={spk_info.shape_code};api={api_issue.status};cli={client_ok}"
+
+describe "Simple Developer Server End-to-End Qualification":
+
+    it "provisions hosted identity keys, mounts canonical SWA, and serves matching SDN/JSON capability discovery":
+        # @req REQ-SDS-001
+        # @req REQ-SDS-003
+        # @req REQ-SDS-006
+        # @req REQ-SDS-007
+        # @capture(exec): hosted key provisioning, SWA dispatch, and capability discovery output
+        step("Validate policy, provision hosted ssod key, mount canonical DevHub SWA, and emit SDN/JSON capabilities")
+        val out = step_setup_host_and_identity()
+        expect(out).to_contain("policy_ok=true") # oracle: policy SDN valid
+        expect(out).to_contain("entropy=true") # oracle: non-fixture key entropy verified
+        expect(out).to_contain("swa_http=200") # oracle: mounted SWA route returns 200
+        expect(out).to_contain("sdn=true") # oracle: canonical SDN capability output emitted
+        expect(out).to_contain("json=true") # oracle: explicit JSON interop capability output emitted
+
+    it "executes the Section 14 defect-to-SCV-recovery workflow with single topic creation and Caret verification":
+        # @req REQ-SDS-002
+        # @req REQ-SDS-004
+        # @req REQ-SDS-005
+        # @req REQ-SDS-008
+        # @req REQ-SDS-009
+        # @req REQ-SDS-010
+        # @capture(exec): Section 14 workflow trace from defect creation through SCV crash recovery and closure
+        step("Run authorize -> managed invoke -> file upload -> tracker/wiki -> failing Caret trace -> orchestrator apply -> SCV crash/reconcile -> verified closure")
+        val out = step_execute_section14_e2e_demo()
+        expect(out).to_contain("inv_rev=1") # oracle: managed component invocation commits revision 1
+        expect(out).to_contain("wiki_rev=2") # oracle: wiki base-revision edit advances to 2
+        expect(out).to_contain("fail_state=failed") # oracle: failing SSpec observed before fix
+        expect(out).to_contain("orch=applied") # oracle: orchestrator applies exact reviewed plan digest
+        expect(out).to_contain("scv=published:writes=1") # oracle: worker restart after remote write produces exactly 1 topic
+        expect(out).to_contain("closed=closed_verified") # oracle: defect closes with reproducer, fix, and test ID
+        expect(out).to_contain("pass_state=verified") # oracle: Caret trace transitions to verified after fix
+
+    it "revokes chat, meeting recording, and attachment access on membership removal and verifies 13-owner isolated restore":
+        # @req REQ-SDS-011
+        # @req REQ-SDS-012
+        # @req REQ-SDS-013
+        # @req REQ-SDS-014
+        # @capture(exec): revocation denial outputs and 13-owner isolated restore receipt
+        step("Revoke member across chat, meeting recording, and shared attachment, then run 13-owner isolated restore")
+        val out = step_collaboration_revocation_and_restore()
+        expect(out).to_contain("chat=MEMBERSHIP_REVOKED") # oracle: revoked member denied chat history
+        expect(out).to_contain("mtg=MEETING_RECORDING_ACCESS_DENIED") # oracle: revoked member denied meeting recording
+        expect(out).to_contain("file=SHARE_TICKET_REVOKED_OR_EXPIRED") # oracle: revoked share ticket blocks attachment download
+        expect(out).to_contain("restore_owners=13") # oracle: all 13 server owners verified in isolated restore
+        expect(out).to_contain("workers=true") # oracle: external workers released only after verification and reconciliation
+        expect(out).to_contain("spk=service") # oracle: non-web .spk service archive built and inspected
+        expect(out).to_contain("api=200") # oracle: REST API router admits and creates issue over HTTP contract
+        expect(out).to_contain("cli=true") # oracle: bidirectional DevHub client resolves canonical operation catalog

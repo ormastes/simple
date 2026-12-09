@@ -22,11 +22,14 @@ backend-honesty docstring). Reasons partition the ledger:
 - `inv-receive` (+qty)  — goods arrive; raises on-hand and available.
 - `inv-reserve` (+qty)  — a reservation; lowers available, NOT on-hand.
 - `inv-adjust` (±delta) — an audited physical correction; changes on-hand.
+- `inv-issue`  (+qty)  — reserved goods physically leave (a shipment is
+  dispatched); lowers on-hand AND consumes the same quantity of reservation,
+  so available is unchanged. Written only through `stock_issue_reserved`.
 
 Derived quantities per (tenant, sku, location):
 
-    on_hand   = sum(delta) over reason in {inv-receive, inv-adjust}
-    reserved  = sum(delta) over reason == inv-reserve
+    on_hand   = sum(delta) over reason in {inv-receive, inv-adjust} - sum(inv-issue)
+    reserved  = sum(delta) over reason == inv-reserve - sum(inv-issue)
     available = on_hand - reserved
 
 `stock_reserve` denies with the closed-set reason `insufficient-stock`
@@ -90,6 +93,8 @@ fn stock_on_hand(store: EnterpriseStore, tenant_id: text, sku: text, location: t
             val reason = sqlite_row_get(row, "reason")
             if reason == "inv-receive" or reason == "inv-adjust":
                 total = total + int(sqlite_row_get(row, "delta"))
+            elif reason == "inv-issue":
+                total = total - int(sqlite_row_get(row, "delta"))
     total
 
 # stock_reserved: outstanding reservations for a (tenant, sku, location).
@@ -98,8 +103,11 @@ fn stock_reserved(store: EnterpriseStore, tenant_id: text, sku: text, location: 
     val rows = store_rows(store, "inv_moves", "id, tenant_id, sku, location, delta, reason, ref_id")
     for row in rows:
         if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "sku") == sku and sqlite_row_get(row, "location") == location:
-            if sqlite_row_get(row, "reason") == "inv-reserve":
+            val reason = sqlite_row_get(row, "reason")
+            if reason == "inv-reserve":
                 total = total + int(sqlite_row_get(row, "delta"))
+            elif reason == "inv-issue":
+                total = total - int(sqlite_row_get(row, "delta"))
     total
 
 # stock_available: what may still be reserved = on_hand - reserved.
@@ -189,6 +197,26 @@ fn stock_adjust(store: EnterpriseStore, session: SessionContext, tenant: TenantC
     uow_commit(store)
     accepted(ref)
 
+# stock_issue_reserved is the owner's seam for goods physically leaving a
+# location against an outstanding reservation (fulfillment dispatch), shaped
+# like enterprise_gl.gl_post_pair: the CALLER has already run the guarded
+# sequence and holds the unit of work; this appends one `inv-issue` row.
+# Fail-closed and write-nothing-on-refusal: false (no row) when an argument is
+# empty / non-positive, or when qty exceeds the outstanding reservation or the
+# on-hand count. The caller must roll back and deny on false — every check
+# runs before the single insert, so a refusal leaves no partial effect even on
+# the append-only file backend.
+fn stock_issue_reserved(store: EnterpriseStore, tenant_id: text, sku: text, location: text, qty: i64, ref_id: text) -> bool:
+    if tenant_id == "" or sku == "" or location == "" or qty <= 0:
+        return false
+    if qty > stock_reserved(store, tenant_id, sku, location):
+        return false
+    if qty > stock_on_hand(store, tenant_id, sku, location):
+        return false
+    store_insert_row(store,
+        "INSERT INTO inv_moves (tenant_id, sku, location, delta, reason, ref_id) VALUES (?, ?, ?, ?, ?, ?)",
+        [tenant_id, sku, location, "{qty}", "inv-issue", ref_id])
+
 export inv_setup
 export stock_on_hand, stock_reserved, stock_available
-export stock_receive, stock_reserve, stock_adjust
+export stock_receive, stock_reserve, stock_adjust, stock_issue_reserved

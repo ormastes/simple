@@ -1,0 +1,124 @@
+"""
+## Purpose and audience
+Unit specification and operator manual for `developer_server_policy_v1.sdn` fail-closed validation, SWA ZIP canonical `META-SWA/descriptor.sdn` / legacy `META-SWA/webapp.sdn` compatibility and conflict rejection, and `HostedSwaRouterV1` origin/mount/CSRF/body-limit/SSE/WS dispatch.
+Audience: Packaging, web host, and platform security engineers on `release/1.0.0`.
+Requirements covered: REQ-SDS-003.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/01_unit/app/dev_server/policy_and_swa_host_spec.spl --mode=interpreter` and verify `sh scripts/check/sspec-score-seed-lane.shs test/01_unit/app/dev_server/policy_and_swa_host_spec.spl` reports zero blockers.
+
+## Compatibility and limitations
+Exercises in-memory SWA ZIP archive assembly/inspection and `HostedSwaRouterV1` request dispatch against `config/dev_server/developer_server_policy_v1.sdn`.
+
+## Verification guidance and troubleshooting
+Inspect `src/app/dev_server/policy_v1.spl` and `src/app/dev_server/swa_archive_host_v1.spl`. Any dual conflicting descriptor (`SWA_CONFLICTING_DESCRIPTOR`) or `META-SWA/` exposure over HTTP (`403`) must fail closed.
+"""
+# Lifecycle: doc/01_research/local/simple_developer_server.md ; doc/03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md ; doc/04_architecture/simple_developer_server_carbon_v1.md ; doc/05_design/simple_developer_server_carbon_design_2026-12-09.md
+# @manual_section: policy-and-swa-host
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use app.dev_server.policy_v1.{
+    DEV_SERVER_POLICY_PATH_V1, DEV_SERVER_POLICY_SCHEMA_V1,
+    load_dev_server_policy_v1, parse_dev_server_policy_sdn_v1
+}
+use app.dev_server.swa_archive_host_v1.{
+    SwaDescriptorV1, SwaAssetFileV1, HttpRouteRequestV1, HostedSwaRouterV1,
+    build_canonical_swa_bytes_v1, build_legacy_webapp_swa_bytes_v1,
+    build_conflicting_swa_bytes_v1, inspect_swa_bytes_v1,
+    format_sse_job_event_v1, verify_ws_upgrade_grant_v1
+}
+
+# @step: Validate canonical policy SDN and test malformed policy rejections
+fn verify_policy_loading_and_rejections() -> text:
+    val loaded = load_dev_server_policy_v1(DEV_SERVER_POLICY_PATH_V1)
+    if loaded.is_err():
+        return "err:" + loaded.unwrap_err()
+    val p = loaded.unwrap()
+    val bad_dup = parse_dev_server_policy_sdn_v1("schema: \"simple.developer-server-policy/v1\"\nschema: \"simple.developer-server-policy/v1\"\n")
+    val bad_seed = parse_dev_server_policy_sdn_v1("schema: \"simple.developer-server-policy/v1\"\ndeployment_profiles |profile_id, allow_fixture_seeds, require_egress_isolation_restore, allow_external_connectors|\n    single_team, true, true, true\n")
+    val bad_prof = parse_dev_server_policy_sdn_v1("schema: \"simple.developer-server-policy/v1\"\ndeployment_profiles |profile_id, allow_fixture_seeds, require_egress_isolation_restore, allow_external_connectors|\n    bogus_profile, false, true, false\n")
+    "ok={p.ok};schema={p.schema};profiles={p.profile_count};owners={p.checkpoint_owner_count};dup_ok={bad_dup.ok};seed_ok={bad_seed.ok};prof_ok={bad_prof.ok}"
+
+# @step: Build and inspect canonical, legacy, and conflicting SWA ZIP archives
+fn verify_swa_descriptor_precedence_and_conflict() -> text:
+    val desc1 = SwaDescriptorV1(app_id: "devhub", version: "1.0.0", mount_path: "/app/devhub", default_locale: "en", entry_module: "app/devhub/home")
+    val desc2 = SwaDescriptorV1(app_id: "devhub", version: "2.0.0", mount_path: "/app/other", default_locale: "en", entry_module: "app/devhub/home")
+    val canon_bytes = build_canonical_swa_bytes_v1(
+        desc1, "name: devhub\nversion: 1.0.0\n", ["app/devhub/home"],
+        [SwaAssetFileV1(rel_path: "index.html", content: "<h1>DevHub</h1>")], "hello: Hi\n"
+    )
+    val canon = inspect_swa_bytes_v1(canon_bytes).unwrap()
+    val canon_again = inspect_swa_bytes_v1(canon_bytes).unwrap()
+    val leg = inspect_swa_bytes_v1(build_legacy_webapp_swa_bytes_v1(
+        desc1, [SwaAssetFileV1(rel_path: "app.css", content: "body " + "{" + "}")]
+    )).unwrap()
+    val conflict_err = match inspect_swa_bytes_v1(build_conflicting_swa_bytes_v1(desc1, desc2)):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): e
+    "canon={canon.descriptor_source};sha_len={canon.archive_sha256.byte_len()};sha_eq={canon.archive_sha256 == canon_again.archive_sha256};legacy={leg.descriptor_source};conflict={conflict_err}"
+
+# @step: Mount SWA into HostedSwaRouterV1 and verify dispatch, CSRF, body limit, traversal, and SSE/WS guards
+fn verify_hosted_swa_router_security_and_streams() -> text:
+    var router = HostedSwaRouterV1.new()
+    val desc = SwaDescriptorV1(app_id: "devhub", version: "1.0.0", mount_path: "/app/devhub", default_locale: "en", entry_module: "app/devhub/home")
+    val bytes = build_canonical_swa_bytes_v1(
+        desc, "name: devhub\nversion: 1.0.0\n", ["app/devhub/home"],
+        [SwaAssetFileV1(rel_path: "index.html", content: "<h1>DevHub</h1>")], ""
+    )
+    val _m = router.mount_from_bytes("https://dev.local", 7, bytes, ["issues"], 32).unwrap()
+    val ok_asset = router.dispatch(HttpRouteRequestV1(origin: "https://dev.local", method: "GET", path: "/app/devhub/index.html?tab=1", session_id: "s1", csrf_header: "", csrf_expected: "", body: "", cancelled: false, has_project_access: true))
+    val bad_prefix = router.dispatch(HttpRouteRequestV1(origin: "https://dev.local", method: "GET", path: "/app/devhub-other/index.html", session_id: "s1", csrf_header: "", csrf_expected: "", body: "", cancelled: false, has_project_access: true))
+    val ok_ctrl = router.dispatch(HttpRouteRequestV1(origin: "https://dev.local", method: "POST", path: "/app/devhub/issues", session_id: "s1", csrf_header: "tok", csrf_expected: "tok", body: "hi", cancelled: false, has_project_access: true))
+    val bad_meta = router.dispatch(HttpRouteRequestV1(origin: "https://dev.local", method: "GET", path: "/app/devhub/Meta-SWA/descriptor.sdn", session_id: "s1", csrf_header: "", csrf_expected: "", body: "", cancelled: false, has_project_access: true))
+    val bad_trav = router.dispatch(HttpRouteRequestV1(origin: "https://dev.local", method: "GET", path: "/app/devhub/../etc/passwd", session_id: "s1", csrf_header: "", csrf_expected: "", body: "", cancelled: false, has_project_access: true))
+    val bad_enc = router.dispatch(HttpRouteRequestV1(origin: "https://dev.local", method: "GET", path: "/app/devhub/%2e%2e/secret", session_id: "s1", csrf_header: "", csrf_expected: "", body: "", cancelled: false, has_project_access: true))
+    val bad_csrf = router.dispatch(HttpRouteRequestV1(origin: "https://dev.local", method: "POST", path: "/app/devhub/issues", session_id: "s1", csrf_header: "bad", csrf_expected: "tok", body: "hi", cancelled: false, has_project_access: true))
+    val bad_body = router.dispatch(HttpRouteRequestV1(origin: "https://dev.local", method: "POST", path: "/app/devhub/issues", session_id: "s1", csrf_header: "tok", csrf_expected: "tok", body: "0123456789012345678901234567890123456789", cancelled: false, has_project_access: true))
+    val sse = format_sse_job_event_v1("job-9", 3, "published", "ok")
+    val ws_err = match verify_ws_upgrade_grant_v1("https://dev.local", "https://evil.invalid", "grant-1234567890"):
+        case Ok(_): "OK"
+        case Err(e): e
+    "asset={ok_asset.status};prefix={bad_prefix.status};ctrl={ok_ctrl.status}|gen={ok_ctrl.generation};meta={bad_meta.status}:{bad_meta.error_code};trav={bad_trav.status};enc={bad_enc.status};csrf={bad_csrf.status};body={bad_body.status};sse_has={sse.contains(\"event: job-status\")};ws={ws_err}"
+
+describe "Policy & Hosted SWA Archive/Router":
+
+    it "validates canonical developer_server_policy_v1.sdn and rejects duplicate or hosted-seed policies":
+        # @req REQ-SDS-003
+        # @capture(exec): policy validation summary and negative controls
+        step("Load config/dev_server/developer_server_policy_v1.sdn and test duplicate key and hosted fixture seed rejections")
+        val summary = verify_policy_loading_and_rejections()
+        expect(summary).to_contain("ok=true") # oracle: canonical policy SDN loads cleanly
+        expect(summary).to_contain(DEV_SERVER_POLICY_SCHEMA_V1) # oracle: schema matches simple.developer-server-policy/v1
+        expect(summary).to_contain("profiles=4") # oracle: 4 deployment profiles defined
+        expect(summary).to_contain("owners=13") # oracle: 13 checkpoint owners defined
+        expect(summary).to_contain("dup_ok=false") # oracle: duplicate scalar key rejected
+        expect(summary).to_contain("seed_ok=false") # oracle: hosted profile allowing fixture seeds rejected
+        expect(summary).to_contain("prof_ok=false") # oracle: unknown deployment profile rejected
+
+    it "enforces canonical META-SWA/descriptor.sdn, legacy webapp.sdn fallback, and conflicting duplicate refusal":
+        # @req REQ-SDS-003
+        # @capture(exec): SWA descriptor inspection outcomes
+        step("Inspect canonical descriptor.sdn, legacy-only webapp.sdn, and conflicting dual descriptors")
+        val res = verify_swa_descriptor_precedence_and_conflict()
+        expect(res).to_contain("canon=canonical_descriptor_sdn") # oracle: canonical writer emits META-SWA/descriptor.sdn
+        expect(res).to_contain("sha_len=64") # oracle: archive SHA-256 uses 64 canonical lowercase hex characters
+        expect(res).to_contain("sha_eq=true") # oracle: deterministic SHA-256 hash matches on identical archive bytes
+        expect(res).to_contain("legacy=legacy_webapp_sdn") # oracle: reader supports legacy webapp.sdn only when descriptor.sdn is absent
+        expect(res).to_contain("conflict=SWA_CONFLICTING_DESCRIPTOR") # oracle: conflicting dual descriptors fail closed
+
+    it "serves mounted SWA assets/controllers while blocking META-SWA reads, traversal, invalid CSRF, oversized bodies, and foreign WS origins":
+        # @req REQ-SDS-003
+        # @capture(exec): HostedSwaRouterV1 dispatch & stream security outputs
+        step("Dispatch valid and adversarial HTTP/SSE/WS requests through HostedSwaRouterV1")
+        val out = verify_hosted_swa_router_security_and_streams()
+        expect(out).to_contain("asset=200") # oracle: mounted SWA asset served even with query string
+        expect(out).to_contain("prefix=404") # oracle: non-matching mount prefix does not shadow
+        expect(out).to_contain("ctrl=200|gen=7") # oracle: mounted controller SSR served on generation 7
+        expect(out).to_contain("meta=403:SWA_META_NOT_PUBLIC") # oracle: case-insensitive META-SWA denied over HTTP
+        expect(out).to_contain("trav=403") # oracle: path traversal blocked
+        expect(out).to_contain("enc=403") # oracle: percent-encoded traversal blocked
+        expect(out).to_contain("csrf=403") # oracle: CSRF mismatch blocked
+        expect(out).to_contain("body=413") # oracle: body limit enforced
+        expect(out).to_contain("sse_has=true") # oracle: SSE event stream formatted
+        expect(out).to_contain("ws=WS_ORIGIN_MISMATCH") # oracle: WebSocket origin mismatch rejected
