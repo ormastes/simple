@@ -1,62 +1,110 @@
 """
 ## Purpose and audience
-In-development oracle for WP-26 personal finance: a monthly reconciliation of
-a PAST month must be computed as of that month's end. Audience: whoever adds a
-posting date to the journal owner (`enterprise_gl`), who can promote this spec
-once it passes.
+Oracle for WP-26 personal finance: a monthly reconciliation of a PAST month is
+computed as of that month's end. Audience: maintainers of the personal-finance
+pack and of the journal owner (`enterprise_gl`) whose posting dates it reads.
 ## Operator workflow
 bin/simple test test/01_unit/app/universal_platform/personal_finance_month_end_spec.spl
 ## Compatibility and limitations
-Expected to FAIL today: the shared `journal` table stores no posting date
-(enterprise_finance/reporting.spl documents the same limitation), so the
-ledger balance is always as-of-now. Gap record:
-doc/08_tracking/bug/wp26_app_family_gaps_2026-12-09.md.
+Transactions are recorded with a posting epoch (`record_*_at` -> `gl_post_at`)
+and the month is reconciled with `reconcile_month_as_of` at the statement's
+closing instant (`gl_account_balance_as_of_read`, read-only grant). An undated
+posting is never guessed into the month: it is reported in `undated_lines`
+and the report is not `reconciled`. Gap record (closed):
+doc/08_tracking/bug/wp26_app_family_gaps_2026-12-09.md, gap 1.
 ## Verification guidance and troubleshooting
-Oracle: November closing 236366 is unchanged by a December posting.
+Oracle: November closing 260000 is unchanged by a December posting.
 """
 # doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
 # @manual_section: domain-pack-personal-finance
-# @tag:in-development
 
 use std.spec.*
 use std.io_runtime.{file_exists, file_delete, dir_create_all}
-use std.nogc_sync_mut.enterprise_store.store.{store_open}
+use std.nogc_sync_mut.enterprise_store.store.{EnterpriseStore, store_open}
 use std.nogc_sync_mut.enterprise_sale.foundation.{
     TenantContext, ActorContext, SessionContext, CommandEnvelope
 }
 use app.domain_packs.personal_finance.finance.{
-    Budget, StatementLine, Statement, finance_setup, record_expense, record_income,
-    record_opening_balance, reconcile_month
+    Budget, StatementLine, Statement, finance_setup, record_expense,
+    record_opening_balance_at, record_income_at, record_expense_at, reconcile_month, reconcile_month_as_of
 }
+
+# oracle: UTC epochs (date -u -d <day> +%s): 2026-10-31 = 1793404800,
+# 2026-11-01 = 1793491200, 2026-11-15 = 1794700800, 2026-12-01 = 1796083200,
+# 2026-12-05 = 1796428800. November ends at 2026-12-01 minus one second.
+val OCT_31 = 1793404800
+val NOV_01 = 1793491200
+val NOV_15 = 1794700800
+val NOV_END = 1796083199
+val DEC_05 = 1796428800
 
 fn envelope(key: text) -> CommandEnvelope:
     CommandEnvelope(request_id: "req-" + key, idempotency_key: key, action: "gl.journal.post", payload: "")
 
-describe "Personal-finance month-end reconciliation (WP-26, in development)":
+fn fresh_store(name: text) -> EnterpriseStore:
+    dir_create_all("build/test-artifacts")
+    val p = "build/test-artifacts/wp26_finance_" + name + ".db"
+    if file_exists(p):
+        file_delete(p)
+    val store = store_open(p)
+    finance_setup(store)
+    store
+
+fn november() -> Statement:
+    # oracle: November closing = 100000 + 250000 - 90000 = 260000
+    Statement(month: "2026-11", opening_cents: 100000, closing_cents: 260000,
+        lines: [StatementLine(txn_id: "nov-salary", amount_cents: 250000), StatementLine(txn_id: "nov-rent", amount_cents: -90000)])
+
+describe "Personal-finance month-end reconciliation (WP-26)":
 
     it "reconciles November as of month end after a December posting exists":
         # @req REQ-WP26-005
-        dir_create_all("build/test-artifacts")
-        val p = "build/test-artifacts/wp26_finance_month_end.db"
-        if file_exists(p):
-            file_delete(p)
-        val store = store_open(p)
-        finance_setup(store)
+        val store = fresh_store("month_end")
         val t = TenantContext(tenant_id: "home-1", name: "Household")
         val who = ActorContext(actor_id: "owner-1", role: "admin")
         val s = SessionContext(token: "tok-owner-1", actor_id: "owner-1", tenant_id: "home-1", active: true)
-        step("Post the opening balance, November income and rent, then December rent")
-        expect(record_opening_balance(store, s, t, who, envelope("open"), "open", 100000).reason).to_equal("accepted")
-        expect(record_income(store, s, t, who, envelope("nov-salary"), "nov-salary", "salary", 250000).reason).to_equal("accepted")
-        expect(record_expense(store, s, t, who, envelope("nov-rent"), "nov-rent", "rent", 90000).reason).to_equal("accepted")
-        expect(record_expense(store, s, t, who, envelope("dec-rent"), "dec-rent", "rent", 90000).reason).to_equal("accepted")
-        step("Reconcile the November statement")
-        # oracle: November closing = 100000 + 250000 - 90000 = 260000; the
-        # December rent is after the statement period and must not count.
-        val stmt = Statement(month: "2026-11", opening_cents: 100000, closing_cents: 260000,
-            lines: [StatementLine(txn_id: "nov-salary", amount_cents: 250000), StatementLine(txn_id: "nov-rent", amount_cents: -90000)])
-        val rep = reconcile_month(store, s, t, who, stmt, [Budget(category: "rent", limit_cents: 90000)])
+        step("Post the opening balance, November income and rent, then December rent, each with its date")
+        expect(record_opening_balance_at(store, s, t, who, envelope("open"), "open", 100000, OCT_31).reason).to_equal("accepted")
+        expect(record_income_at(store, s, t, who, envelope("nov-salary"), "nov-salary", "salary", 250000, NOV_01).reason).to_equal("accepted")
+        expect(record_expense_at(store, s, t, who, envelope("nov-rent"), "nov-rent", "rent", 90000, NOV_END).reason).to_equal("accepted")
+        expect(record_expense_at(store, s, t, who, envelope("dec-rent"), "dec-rent", "rent", 90000, DEC_05).reason).to_equal("accepted")
+        step("Reconcile the November statement as of November's last second")
+        # oracle: the December rent is after the statement period and must not count;
+        # nov-rent dated exactly at NOV_END is inside (as-of is inclusive).
+        val rep = reconcile_month_as_of(store, s, t, who, november(), [Budget(category: "rent", limit_cents: 90000)], NOV_END)
         # @capture(statistics): month-end ledger balance and difference
         expect(rep.ledger_balance_cents).to_equal(260000)
         expect(rep.difference_cents).to_equal(0)
+        expect(rep.undated_lines).to_equal(0)
         expect(rep.reconciled).to_equal(true)
+        step("The as-of-now report still sees the December rent")
+        # oracle: 260000 - 90000 = 170000
+        expect(reconcile_month(store, s, t, who, november(), []).ledger_balance_cents).to_equal(170000)
+
+    it "lets a read-only finance role run the report and never guesses an undated posting into the month":
+        # @req REQ-WP26-005
+        val store = fresh_store("month_end_undated")
+        val t = TenantContext(tenant_id: "home-1", name: "Household")
+        val who = ActorContext(actor_id: "owner-1", role: "admin")
+        val s = SessionContext(token: "tok-owner-1", actor_id: "owner-1", tenant_id: "home-1", active: true)
+        record_opening_balance_at(store, s, t, who, envelope("open"), "open", 100000, OCT_31)
+        record_income_at(store, s, t, who, envelope("nov-salary"), "nov-salary", "salary", 250000, NOV_15)
+        record_expense_at(store, s, t, who, envelope("nov-rent"), "nov-rent", "rent", 90000, NOV_15)
+        step("A finance-role bookkeeper (gl.journal.read) runs the month-end report")
+        val bk = ActorContext(actor_id: "bk-1", role: "finance")
+        val bs = SessionContext(token: "tok-bk-1", actor_id: "bk-1", tenant_id: "home-1", active: true)
+        val ok = reconcile_month_as_of(store, bs, t, bk, november(), [], NOV_END)
+        expect(ok.reason).to_equal("accepted")
+        expect(ok.reconciled).to_equal(true)
+        step("A viewer (no gl.journal.read) is refused; a zero as-of epoch is invalid")
+        val viewer = ActorContext(actor_id: "viewer-1", role: "viewer")
+        val vs = SessionContext(token: "tok-viewer-1", actor_id: "viewer-1", tenant_id: "home-1", active: true)
+        expect(reconcile_month_as_of(store, vs, t, viewer, november(), [], NOV_END).reason).to_equal("forbidden")
+        expect(reconcile_month_as_of(store, s, t, who, november(), [], 0).reason).to_equal("invalid-record")
+        step("An undated posting blocks reconciliation instead of being guessed into November")
+        expect(record_expense(store, s, t, who, envelope("undated"), "undated", "misc", 1000).reason).to_equal("accepted")
+        val rep = reconcile_month_as_of(store, s, t, who, november(), [], NOV_END)
+        # @capture(statistics): undated count and verdict
+        expect(rep.ledger_balance_cents).to_equal(260000)  # oracle: undated line left out of the dated fold
+        expect(rep.undated_lines).to_equal(1)  # oracle: one checking line of the undated entry
+        expect(rep.reconciled).to_equal(false)

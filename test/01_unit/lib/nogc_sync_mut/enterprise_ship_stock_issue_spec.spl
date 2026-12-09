@@ -22,6 +22,7 @@ touched `inv_moves`.
 | fail-closed | shipping 4 against a reservation of 3 is denied `insufficient-stock`; status stays `pending`, counts unchanged |
 | idempotent | a replayed dispatch consumes the reservation once |
 | unlinked shipment | `shipment_create` (no location) moves no stock, as before |
+| retry-safe | a dispatch retried after a fault stranded its issue row is accepted and issues once (stock_issue_reserved is idempotent on ref_id) |
 | created once | re-creating a known ship id under a fresh key is `conflict` (status is last-event-wins, so it would reopen a dispatched shipment and issue its stock twice) |
 
 ## Why dispatch, not deliver
@@ -48,7 +49,8 @@ use std.nogc_sync_mut.enterprise_sale.foundation.{
     TenantContext, ActorContext, SessionContext, CommandEnvelope
 }
 use std.nogc_sync_mut.enterprise_inventory.inventory.{
-    inv_setup, stock_receive, stock_reserve, stock_on_hand, stock_reserved, stock_available
+    inv_setup, stock_receive, stock_reserve, stock_on_hand, stock_reserved, stock_available,
+    stock_issue_reserved
 }
 use std.nogc_sync_mut.enterprise_fulfillment.shipments.{
     ful_setup, ful_shipment_status, ful_shipment_location,
@@ -276,4 +278,55 @@ describe "a shipment id is created once":
         step("Replaying the original create key is still duplicate-key; another tenant may reuse the id")
         expect(create_at(store, t, "s-p", "SKU-1", "wh-1", 1)).to_equal("duplicate-key")
         expect(create_at(store, tenant_b(), "s-p", "SKU-1", "wh-1", 1)).to_equal("accepted")  # oracle: tenant isolation
+        store_close(store)
+
+# The fault window: on the acid=false file backend, dispatch's inv-issue append
+# can reach disk while a later event/outbox/audit write fails, leaving the stock
+# issued and the shipment `pending`. `StoreFaults` only guards `buffered_commit`
+# and is not on the dispatch path, so the stranded state is reconstructed
+# directly: the exact row dispatch writes (stock_issue_reserved with ref_id =
+# ship id), with no dispatched event.
+fn strand_issue(store: EnterpriseStore, ship_id: text, qty: i64) -> bool:
+    stock_issue_reserved(store, "tenant-a", "SKU-1", "wh-1", qty, ship_id)
+
+# @manual_section: fulfillment consumes reserved stock
+describe "a dispatch retried after a write fault issues stock once":
+    it "retries a stranded dispatch without consuming another order's reservation":
+        # @req REQ-WP26-GAP2-007
+        val store = fresh_store("retry_fault")
+        val t = tenant_a()
+        step("Receive 10, reserve 8 (two orders), raise ship-1 for 4")
+        receive(store, t, "rc", "SKU-1", "wh-1", 10)
+        reserve(store, t, "rs", "SKU-1", "wh-1", 8)
+        expect(create_at(store, t, "ship-1", "SKU-1", "wh-1", 4)).to_equal("accepted")
+        step("A faulted dispatch left the issue row on disk but the shipment pending")
+        expect(strand_issue(store, "ship-1", 4)).to_equal(true)
+        expect(ful_shipment_status(store, "tenant-a", "ship-1")).to_equal("pending")
+        # @capture(statistics): stock and status after the retried dispatch
+        step("Retry the dispatch with a fresh key: accepted, stock issued once")
+        expect(dispatch(store, t, "di-retry", "ship-1")).to_equal("accepted")
+        expect(ful_shipment_status(store, "tenant-a", "ship-1")).to_equal("dispatched")
+        expect(stock_on_hand(store, "tenant-a", "SKU-1", "wh-1")).to_equal(6)  # oracle: 10 - 4, not 10 - 8
+        expect(stock_reserved(store, "tenant-a", "SKU-1", "wh-1")).to_equal(4)  # oracle: 8 - 4, the other order keeps 4
+        expect(issue_rows(store)).to_equal(1)  # oracle: one issue movement per ship id
+        store_close(store)
+
+    it "retries a stranded dispatch whose own reservation is already consumed":
+        # @req REQ-WP26-GAP2-008
+        val store = fresh_store("retry_exact")
+        val t = tenant_a()
+        receive(store, t, "rc", "SKU-1", "wh-1", 10)
+        reserve(store, t, "rs", "SKU-1", "wh-1", 4)
+        create_at(store, t, "ship-1", "SKU-1", "wh-1", 4)
+        expect(strand_issue(store, "ship-1", 4)).to_equal(true)
+        step("Retry is accepted, not refused insufficient-stock (reserved is already 0)")
+        expect(dispatch(store, t, "di-retry", "ship-1")).to_equal("accepted")
+        expect(stock_on_hand(store, "tenant-a", "SKU-1", "wh-1")).to_equal(6)  # oracle: 10 - 4
+        expect(stock_reserved(store, "tenant-a", "SKU-1", "wh-1")).to_equal(0)  # oracle: 4 - 4
+        expect(issue_rows(store)).to_equal(1)
+        step("A different ship id is not excused by ship-1's issue row")
+        reserve(store, t, "rs2", "SKU-1", "wh-1", 2)
+        expect(create_at(store, t, "ship-2", "SKU-1", "wh-1", 3)).to_equal("accepted")
+        expect(dispatch(store, t, "di-2", "ship-2")).to_equal("insufficient-stock")  # oracle: 3 > reserved 2
+        expect(issue_rows(store)).to_equal(1)
         store_close(store)
