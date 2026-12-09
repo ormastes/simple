@@ -92,6 +92,7 @@ not create, rewrite, or weaken SPipe after verification.
   persisted per bug in the bug database, not merely printed or reported.
 
 ### 4. NFR
+- **GUI / WM / Theme Verification Entrypoint**: Every Carbon or LLM GUI/theme/WM review MUST begin by reading `doc/07_guide/ui/gui_guide.md` and grading rendered Pure-Simple screenshots, animations, and SimpleOS/host WM captures against its 20-Point Mac-Comparison Rubric (`>= 9.0/10` and `>= macOS` per item). Primary GUI checks MUST run in Pure Simple (not Electron/Tauri backed; check Electron/Tauri compatibility only at the very end).
 - Performance benchmarks exist
 - GUI/MDI live evidence wrappers must fail when requested visual/event proof is
   unavailable, times out, or only proves artifact existence. Electron, Tauri

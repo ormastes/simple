@@ -10,7 +10,7 @@ use common.ui.color.{UIColor}
 use common.ui.theme_render_snapshot.{ThemeShadowLayer, ThemeMaterialSemantics, ThemeSemanticColors, ThemeRenderSnapshot, theme_material_sha256}
 use common.ui.native_scalar_text.{ui_native_i64_text}
 use std.common.crypto.sha256.{sha256_text}
-use std.io_runtime.{env_get, file_exists, read_file}
+use std.io_runtime.{env_get, file_exists, file_read, read_file}
 
 val THEME_REGISTRY_PATH = "config/themes/theme.sdn"
 
@@ -212,11 +212,11 @@ fn load_theme_package(theme_id: text) -> ResolvedThemePackage:
         val resolved_family_widget = _theme_asset_path(family_path_for_widget)
         val resolved_family_default = _theme_asset_path(family_default)
         if file_exists(resolved_local):
-            paths = paths.push(resolved_local)
+            paths.push(resolved_local)
         if file_exists(resolved_family_widget):
-            paths = paths.push(resolved_family_widget)
+            paths.push(resolved_family_widget)
         if file_exists(resolved_family_default):
-            paths = paths.push(resolved_family_default)
+            paths.push(resolved_family_default)
     paths = _sorted_unique_paths(paths)
 
     val source_manifest_sha256 = _source_manifest_sha256(paths)
@@ -323,25 +323,17 @@ fn theme_icon_defaults(theme_id: text) -> Dict<text, ResolvedThemeIcon>:
 fn validate_default_theme_package() -> [ThemeValidationIssue]:
     validate_theme_package(THEME_REGISTRY_PATH)
 
-fn validate_theme_package(registry_path: text) -> [ThemeValidationIssue]:
+fn _validate_single_theme_package(registry_path: text, registry: text, theme_id: text) -> [ThemeValidationIssue]:
     var issues: [ThemeValidationIssue] = []
-    if not file_exists(registry_path):
-        return [ThemeValidationIssue(path: registry_path, key: "registry", message: "theme registry file is missing")]
-
-    val registry = read_file(registry_path)
-    val default_id = _root_value(registry, "default_theme")
-    if default_id == "":
-        issues = _push_issue(issues, registry_path, "default_theme", "default_theme is required")
-    val theme_id = if default_id == "": "aetheric_dark" else: default_id
     val theme_path = _section_value(registry, "themes", theme_id)
     if theme_path == "":
-        issues = _push_issue(issues, registry_path, "themes.{theme_id}", "default theme is not listed in themes")
+        issues = _push_issue(issues, registry_path, "themes.{theme_id}", "theme is not listed in themes")
         return issues
     if not file_exists(theme_path):
         issues = _push_issue(issues, theme_path, "themes.{theme_id}", "theme package file is missing")
         return issues
 
-    val theme_sdn = read_file(theme_path)
+    val theme_sdn = _read_if_exists(theme_path)
     val family_id = _root_value(theme_sdn, "family")
     val family_path = _section_value(registry, "families", family_id)
     if family_id == "":
@@ -351,7 +343,7 @@ fn validate_theme_package(registry_path: text) -> [ThemeValidationIssue]:
     elif not file_exists(family_path):
         issues = _push_issue(issues, family_path, "families.{family_id}", "family package file is missing")
 
-    val family_sdn = if family_path != "" and file_exists(family_path): read_file(family_path) else: ""
+    val family_sdn = if family_path != "" and file_exists(family_path): _read_if_exists(family_path) else: ""
     issues = _require_file(issues, theme_path, "base_css", _root_value(theme_sdn, "base_css"))
     issues = _require_file(issues, family_path, "shape_css", _root_value(family_sdn, "shape_css"))
     issues = _require_file(issues, family_path, "icons", _root_value(family_sdn, "icons"))
@@ -390,8 +382,34 @@ fn validate_theme_package(registry_path: text) -> [ThemeValidationIssue]:
         if _section_value(icon_sdn, "sizes", role) == "":
             issues = _push_issue(issues, icons_path, "sizes.{role}", "missing required icon size role")
 
-    issues = issues + _validate_token_layers(base_path, base_css, shape_path, shape_css, local_widget_dir, family_widget_dir, widgets)
-    issues = issues + _validate_var_refs(base_path, base_css, shape_path, shape_css, icons_path, icon_sdn, local_widget_dir, family_widget_dir, widgets)
+    issues = _append_issues(issues, _validate_token_layers(base_path, base_css, shape_path, shape_css, local_widget_dir, family_widget_dir, widgets))
+    issues = _append_issues(issues, _validate_var_refs(base_path, base_css, shape_path, shape_css, icons_path, icon_sdn, local_widget_dir, family_widget_dir, widgets))
+    issues
+
+fn _append_issues(dst: [ThemeValidationIssue], src: [ThemeValidationIssue]) -> [ThemeValidationIssue]:
+    var out = dst
+    var i = 0
+    while i < src.len():
+        out.push(src[i])
+        i = i + 1
+    out
+
+fn validate_theme_package(registry_path: text) -> [ThemeValidationIssue]:
+    var issues: [ThemeValidationIssue] = []
+    if not file_exists(registry_path):
+        return [ThemeValidationIssue(path: registry_path, key: "registry", message: "theme registry file is missing")]
+
+    val registry = _read_if_exists(registry_path)
+    val default_id = _root_value(registry, "default_theme")
+    if default_id == "":
+        issues = _push_issue(issues, registry_path, "default_theme", "default_theme is required")
+    val primary_id = if default_id == "": "aetheric_dark" else: default_id
+    issues = _append_issues(issues, _validate_single_theme_package(registry_path, registry, primary_id))
+
+    val all_themes = _section_keys(registry, "themes")
+    for tid in all_themes:
+        if tid != primary_id:
+            issues = _append_issues(issues, _validate_single_theme_package(registry_path, registry, tid))
     issues
 
 fn _theme_asset_path(path: text) -> text:
@@ -416,6 +434,9 @@ fn _read_if_exists(path: text) -> text:
     val resolved = _theme_asset_path(path)
     if not file_exists(resolved):
         return ""
+    val content = file_read(resolved)
+    if content != "":
+        return content
     read_file(resolved)
 
 fn _push_issue(issues: [ThemeValidationIssue], path: text, key: text, message: text) -> [ThemeValidationIssue]:
@@ -430,29 +451,57 @@ fn _require_file(issues: [ThemeValidationIssue], owner: text, key: text, path: t
         return _push_issue(issues, path, key, "referenced file is missing")
     issues
 
+fn _theme_path_byte_rank(ch: text) -> i64:
+    val table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    val idx = table.index_of(ch)
+    if idx >= 0:
+        return idx + 32
+    127
+
+fn _theme_text_less_than(a: text, b: text) -> bool:
+    val la = a.len()
+    val lb = b.len()
+    val lim = if la < lb: la else: lb
+    var k: i64 = 0
+    while k < lim:
+        val ca = _theme_path_byte_rank(a[k:k + 1])
+        val cb = _theme_path_byte_rank(b[k:k + 1])
+        if ca != cb:
+            return ca < cb
+        k = k + 1
+    la < lb
+
 fn _sorted_unique_paths(paths: [text]) -> [text]:
-    var out: [text] = []
+    var uniq: [text] = []
     for path in paths:
         if path == "":
             continue
         var seen = false
-        for existing in out:
+        for existing in uniq:
             if existing == path:
                 seen = true
                 break
         if not seen:
-            out.push(path)
-    var i = 0
-    while i < out.len():
-        var j = i + 1
-        while j < out.len():
-            if out[j] < out[i]:
-                val tmp = out[i]
-                out[i] = out[j]
-                out[j] = tmp
-            j = j + 1
-        i = i + 1
-    out
+            uniq.push(path)
+    var sorted: [text] = []
+    while sorted.len() < uniq.len():
+        var has_best = false
+        var best = ""
+        for cand in uniq:
+            var already = false
+            for s in sorted:
+                if s == cand:
+                    already = true
+                    break
+            if already:
+                continue
+            if not has_best or _theme_text_less_than(cand, best):
+                best = cand
+                has_best = true
+        if not has_best:
+            break
+        sorted.push(best)
+    sorted
 
 fn _source_manifest_sha256(paths: [text]) -> text:
     var manifest = "theme-source-manifest-v1\n"
@@ -513,6 +562,28 @@ fn _section_value(content: text, section: text, key: text) -> text:
         if current == section and _theme_starts_with_text(trimmed, prefix):
             return _strip_value(trimmed[prefix.len():])
     ""
+
+fn _section_keys(content: text, section: text) -> [text]:
+    var keys: [text] = []
+    var current = ""
+    val section_header = "{section}:"
+    for line in content.split("\n"):
+        val trimmed: text = _theme_trim_text(line)
+        if trimmed == "" or _theme_starts_with_text(trimmed, "#"):
+            continue
+        if trimmed == section_header:
+            current = section
+            continue
+        if not _theme_starts_with_text(line, " ") and _theme_ends_with_text(trimmed, ":"):
+            current = trimmed[0:trimmed.len() - 1]
+            continue
+        if current == section and _theme_contains_text(trimmed, ":"):
+            val parts = trimmed.split(":")
+            if parts.len() >= 1:
+                val key_name = parts[0].trim()
+                if key_name != "":
+                    keys.push(key_name)
+    keys
 
 fn _section_items(content: text, section: text) -> [text]:
     var items: [text] = []
@@ -690,6 +761,15 @@ fn _glass_config_from_colors(colors: ResolvedThemeColors, shape_css: text) -> Re
         bg_bottom: colors.panel & 0x00FFFFFF
     )
 
+fn _saturation_milli(raw: text, fallback: i32) -> i32:
+    val trimmed = _theme_trim_text(raw)
+    if _theme_ends_with_text(trimmed, "%") and trimmed.len() >= 2:
+        val pct_str = trimmed[0:trimmed.len() - 1]
+        val pct = _parse_decimal_i64(pct_str, -1)
+        if pct >= 0:
+            return (pct * 10) as i32
+    _decimal_milli(trimmed, fallback)
+
 fn _material_from_css(base_css: text, shape_css: text, composed_css: text) -> ThemeMaterialSemantics:
     val desktop = _argb_from_css(_css_var(base_css, "--app-bg", "#131315"), 0xFF131315)
     val window = _argb_from_css(_css_var(base_css, "--app-surface", "rgba(31,31,33,0.80)"), 0xCC1F1F21)
@@ -715,7 +795,7 @@ fn _material_from_css(base_css: text, shape_css: text, composed_css: text) -> Th
         # Aetheric's canonical widget material declares saturate(170%). Keep
         # this renderer-neutral value aligned even when no optional numeric
         # override token is present in base.css.
-        backdrop_saturation_milli: _decimal_milli(_css_var(base_css, "--glass-backdrop-saturation", "1.7"), 1700),
+        backdrop_saturation_milli: _saturation_milli(_css_var(base_css, "--glass-backdrop-saturation", "1.7"), 1700),
         border_width_px: _px_int(_css_var(shape_css, "--border-width-hairline", "1px"), 1),
         border_rgba: border,
         # This snapshot describes the WM/window material, not button/input
@@ -905,6 +985,36 @@ fn _clamp_css_alpha(value: f64) -> u32:
         return 255u32
     (((value * 255.0) + 0.5) as i64) as u32
 
+fn _theme_ascii_code_at(s: text, idx: i64) -> i64:
+    if idx < 0 or idx >= s.len():
+        return 0
+    val ch = s[idx:idx + 1]
+    if ch == "0": return 48
+    if ch == "1": return 49
+    if ch == "2": return 50
+    if ch == "3": return 51
+    if ch == "4": return 52
+    if ch == "5": return 53
+    if ch == "6": return 54
+    if ch == "7": return 55
+    if ch == "8": return 56
+    if ch == "9": return 57
+    if ch == "-": return 45
+    if ch == ".": return 46
+    if ch == "a": return 97
+    if ch == "b": return 98
+    if ch == "c": return 99
+    if ch == "d": return 100
+    if ch == "e": return 101
+    if ch == "f": return 102
+    if ch == "A": return 65
+    if ch == "B": return 66
+    if ch == "C": return 67
+    if ch == "D": return 68
+    if ch == "E": return 69
+    if ch == "F": return 70
+    0
+
 fn _decimal_milli(value: text, fallback: i32) -> i32:
     val trimmed = value.trim()
     if trimmed == "":
@@ -917,7 +1027,7 @@ fn _decimal_milli(value: text, fallback: i32) -> i32:
     var negative = false
     var index = 0
     while index < trimmed.len():
-        val code = trimmed.char_code_at(index)
+        val code = _theme_ascii_code_at(trimmed, index)
         if index == 0 and code == 45:
             negative = true
         elif code == 46 and not after_dot:
@@ -940,7 +1050,7 @@ fn _decimal_milli(value: text, fallback: i32) -> i32:
         fraction = fraction * 10
         fraction_digits = fraction_digits + 1
     val milli = whole * 1000 + fraction
-    (if negative: -milli else: milli) as i32
+    (if negative: -milli else: milli).to_i32()
 
 fn _parse_decimal_i64(value: text, fallback: i64) -> i64:
     val trimmed = value.trim()
@@ -951,7 +1061,7 @@ fn _parse_decimal_i64(value: text, fallback: i64) -> i64:
     var saw_digit = false
     var index = 0
     while index < trimmed.len():
-        val code = trimmed.char_code_at(index)
+        val code = _theme_ascii_code_at(trimmed, index)
         if index == 0 and code == 45:
             negative = true
         elif code >= 48 and code <= 57:
@@ -1075,22 +1185,22 @@ fn _argb_from_css(value: text, fallback: u32) -> u32:
     if not _theme_starts_with_text(v, "#"):
         return fallback
     if v.len() == 4:
-        val r = _theme_package_hex_digit(v.char_code_at(1) as i64)
-        val g = _theme_package_hex_digit(v.char_code_at(2) as i64)
-        val b = _theme_package_hex_digit(v.char_code_at(3) as i64)
-        val r_u: u32 = (r * 17) as u32
-        val g_u: u32 = (g * 17) as u32
-        val b_u: u32 = (b * 17) as u32
+        val r = _theme_package_hex_digit(_theme_ascii_code_at(v, 1))
+        val g = _theme_package_hex_digit(_theme_ascii_code_at(v, 2))
+        val b = _theme_package_hex_digit(_theme_ascii_code_at(v, 3))
+        val r_u: u32 = (r * 17).to_u32()
+        val g_u: u32 = (g * 17).to_u32()
+        val b_u: u32 = (b * 17).to_u32()
         return 0xFF000000u32 | (r_u << 16) | (g_u << 8) | b_u
     if v.len() < 7:
         return fallback
     val hex = v[1:7]
-    val r = _theme_package_hex_digit(hex.char_code_at(0) as i64) * 16 + _theme_package_hex_digit(hex.char_code_at(1) as i64)
-    val g = _theme_package_hex_digit(hex.char_code_at(2) as i64) * 16 + _theme_package_hex_digit(hex.char_code_at(3) as i64)
-    val b = _theme_package_hex_digit(hex.char_code_at(4) as i64) * 16 + _theme_package_hex_digit(hex.char_code_at(5) as i64)
-    val r_u: u32 = r as u32
-    val g_u: u32 = g as u32
-    val b_u: u32 = b as u32
+    val r = _theme_package_hex_digit(_theme_ascii_code_at(hex, 0)) * 16 + _theme_package_hex_digit(_theme_ascii_code_at(hex, 1))
+    val g = _theme_package_hex_digit(_theme_ascii_code_at(hex, 2)) * 16 + _theme_package_hex_digit(_theme_ascii_code_at(hex, 3))
+    val b = _theme_package_hex_digit(_theme_ascii_code_at(hex, 4)) * 16 + _theme_package_hex_digit(_theme_ascii_code_at(hex, 5))
+    val r_u: u32 = r.to_u32()
+    val g_u: u32 = g.to_u32()
+    val b_u: u32 = b.to_u32()
     0xFF000000u32 | (r_u << 16) | (g_u << 8) | b_u
 
 fn _theme_package_hex_digit(ch: i64) -> i64:
@@ -1149,7 +1259,8 @@ fn _validate_refs_in_css(issues: [ThemeValidationIssue], path: text, css: text, 
         val end_parts = tail.split(")")
         if end_parts.len() < 1:
             return out
-        val token = end_parts[0].trim()
+        val raw_token = end_parts[0].trim()
+        val token = if raw_token.contains(","): raw_token.split(",")[0].trim() else: raw_token
         if not _has_token(tokens, token):
             out = _push_issue(out, path, token, "unresolved CSS token reference")
         rest = tail

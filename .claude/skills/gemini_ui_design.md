@@ -21,6 +21,7 @@ Delegate GUI/TUI design to Gemini API. Gemini generates designs; Stitch MCP rend
 ### Phase 1: Gather Context
 
 Read these files to build the design prompt:
+- **`doc/07_guide/ui/gui_guide.md` (MANDATORY FIRST READ — executive `liquid`/`aqua` design language, Golden Material Layering Law, patent-clean geometric controls, low-latency analytical springs, and 20-Point Mac-Comparison Rubric)**
 - `doc/02_requirements/feature/<feature>.md` (requirements — auto-generated, stays flat)
 - `src/lib/common/ui/glass_tokens.spl` (glass design tokens — default style)
 - `src/lib/common/ui/glass_theme.spl` (glass_dark / glass_light themes)

@@ -1,12 +1,479 @@
 # UI Theme Colors
 #
-# Extends ui.render.ansi with UI-specific theme colors.
-# Provides per-widget color roles for both dark and light themes.
+# Extends ui.render.ansi with UI-specific theme colors and the canonical
+# Liquid Glass TUI palette compositor backed by nogc_sync_mut.ui.theme_package.
 
+use app.io.env_ops.{env_get}
 use app.ui.render.ansi.{RESET, BOLD, DIM, CYAN, WHITE, BLUE, YELLOW, GREEN, RED,
     BRIGHT_WHITE, BRIGHT_CYAN, BRIGHT_BLUE, BRIGHT_GREEN, BRIGHT_YELLOW, BRIGHT_RED,
     BRIGHT_MAGENTA, MAGENTA, BRIGHT_BLACK,
-    colorize, fg_256}
+    colorize, fg_256, bg_256, fg_rgb, bg_rgb}
+use nogc_sync_mut.tui.style.{RgbColor, rgb_blend_over, rgb_lerp, rgb_contrast_milli, rgb_ensure_contrast}
+use nogc_sync_mut.ui.theme_package.{resolve_theme_alias, theme_package_color_bg,
+    theme_package_color_fg, theme_package_color_accent, theme_package_color_panel,
+    theme_package_color_border, theme_package_render_snapshot}
+use common.ui.theme_render_snapshot.{ThemeRenderSnapshot}
+
+# =========================================================================
+# Liquid Glass TUI Palette & Capability Tiering
+# =========================================================================
+
+struct TuiLiquidPalette:
+    z0_canvas: text
+    z1_well: text
+    z2_surface: text
+    z3_elevated: text
+    z4_overlay: text
+    shadow_cell: text
+    fg_primary: text
+    fg_secondary: text
+    accent: text
+    accent_pill: text
+    border_specular: text
+    border_shadow: text
+    border_focus: text
+    progress_start: text
+    progress_end: text
+    progress_shimmer: text
+    progress_track: text
+    error: text
+    success: text
+    warning: text
+    info: text
+    is_light: bool
+    color_tier: text
+
+struct _TuiLiquidCore:
+    z0: RgbColor
+    z1: RgbColor
+    z2: RgbColor
+    z3: RgbColor
+    z4: RgbColor
+    shadow: RgbColor
+    fg_primary: RgbColor
+    fg_secondary: RgbColor
+    accent: RgbColor
+    pill_fg: RgbColor
+    border_specular: RgbColor
+    border_shadow: RgbColor
+    border_focus: RgbColor
+    progress_start: RgbColor
+    progress_end: RgbColor
+    progress_shimmer: RgbColor
+    progress_track: RgbColor
+    error: RgbColor
+    success: RgbColor
+    warning: RgbColor
+    info: RgbColor
+    is_light: bool
+
+fn tui_theme_is_light(theme: text) -> bool:
+    """Return true when the theme name or its canonical alias represents a light palette."""
+    val resolved = resolve_theme_alias(theme)
+    val t = theme.lower()
+    val r = resolved.lower()
+    return (t == "light" or t == "glass_light" or t == "ios_light"
+        or t == "fluid_light" or t == "fluid"
+        or t == "liquid_light" or t == "liquid"
+        or t == "aqua_light" or t == "aqua" or t == "simple_aqua_light"
+        or t == "simple_liquid_light" or t == "glass_obsidian_light"
+        or r == "fluid_light" or r == "liquid_light" or r == "aqua_light"
+        or r == "glass_light" or r == "ios_light")
+
+fn _is_liquid_package_theme(theme: text) -> bool:
+    val t = theme.lower()
+    return (t == "liquid_dark" or t == "liquid_light" or t == "liquid"
+        or t == "aqua_dark" or t == "aqua_light" or t == "aqua"
+        or t == "simple_aqua_dark" or t == "simple_aqua_light"
+        or t == "fluid_dark" or t == "fluid_light" or t == "fluid"
+        or t == "simple_liquid_dark" or t == "simple_liquid_light")
+
+fn _is_aqua_family_theme(theme: text) -> bool:
+    val t = theme.lower()
+    val r = resolve_theme_alias(theme).lower()
+    return (t == "aqua_light" or t == "aqua_dark" or t == "aqua"
+        or t == "simple_aqua_light" or t == "simple_aqua_dark"
+        or r == "aqua_light" or r == "aqua_dark")
+
+fn tui_color_tier() -> text:
+    """Detect terminal color capability tier: no_color, 16color, 256color, or truecolor."""
+    val no_color = env_get("NO_COLOR") ?? ""
+    if no_color != "":
+        return "no_color"
+    val forced = (env_get("SIMPLE_TUI_COLOR_TIER") ?? "").lower().trim()
+    if forced == "no_color" or forced == "16color" or forced == "256color" or forced == "truecolor":
+        return forced
+    val term = (env_get("TERM") ?? "").lower().trim()
+    if term == "dumb":
+        return "no_color"
+    val colorterm = (env_get("COLORTERM") ?? "").lower().trim()
+    val wt_session = env_get("WT_SESSION") ?? ""
+    if colorterm.contains("truecolor") or colorterm.contains("24bit") or wt_session != "":
+        return "truecolor"
+    if term.contains("256color"):
+        return "256color"
+    if term == "ansi" or term == "vt100" or term == "linux" or term.contains("16color"):
+        return "16color"
+    return "truecolor"
+
+fn _argb_to_rgb(argb: u32) -> RgbColor:
+    val r = ((argb >> 16) & 0xFFu32) as i64
+    val g = ((argb >> 8) & 0xFFu32) as i64
+    val b = (argb & 0xFFu32) as i64
+    return RgbColor(r: r, g: g, b: b)
+
+fn _argb_alpha_milli(argb: u32) -> i64:
+    val a = ((argb >> 24) & 0xFFu32) as i64
+    return (a * 1000 + 127) / 255
+
+fn _clamp_milli_bounds(v: i64, lo: i64, hi: i64) -> i64:
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v
+
+fn _ensure_surfaces_contrast(cand: RgbColor, s1: RgbColor, s2: RgbColor, s3: RgbColor, min_milli: i64) -> RgbColor:
+    var out = rgb_ensure_contrast(cand, s1, min_milli)
+    if rgb_contrast_milli(out, s2) < min_milli:
+        out = rgb_ensure_contrast(out, s2, min_milli)
+    if rgb_contrast_milli(out, s3) < min_milli:
+        out = rgb_ensure_contrast(out, s3, min_milli)
+    return out
+
+fn _cube_level_index(c: i64) -> i64:
+    val levels = [0, 95, 135, 175, 215, 255]
+    var best_i: i64 = 0
+    var best_d: i64 = 999999
+    var i: i64 = 0
+    while i < 6:
+        val diff = c - levels[i]
+        val d = diff * diff
+        if d < best_d:
+            best_d = d
+            best_i = i
+        i = i + 1
+    return best_i
+
+fn _rgb_to_xterm256(c: RgbColor) -> i32:
+    val levels = [0, 95, 135, 175, 215, 255]
+    val ri = _cube_level_index(c.r)
+    val gi = _cube_level_index(c.g)
+    val bi = _cube_level_index(c.b)
+    val cube_idx = 16 + 36 * ri + 6 * gi + bi
+    val dr = c.r - levels[ri]
+    val dg = c.g - levels[gi]
+    val db = c.b - levels[bi]
+    val cube_dist = dr * dr + dg * dg + db * db
+
+    val avg = (c.r + c.g + c.b) / 3
+    var gray_k = (avg - 8 + 5) / 10
+    if gray_k < 0:
+        gray_k = 0
+    if gray_k > 23:
+        gray_k = 23
+    val gv = 8 + gray_k * 10
+    val gr = c.r - gv
+    val gg = c.g - gv
+    val gb = c.b - gv
+    val gray_dist = gr * gr + gg * gg + gb * gb
+    if gray_dist < cube_dist:
+        return (232 + gray_k) as i32
+    return cube_idx as i32
+
+fn _rgb_to_ansi16_offset(c: RgbColor) -> i32:
+    val cr = [0, 170, 0, 170, 0, 170, 0, 170, 85, 255, 85, 255, 85, 255, 85, 255]
+    val cg = [0, 0, 170, 85, 0, 0, 170, 170, 85, 85, 255, 255, 85, 85, 255, 255]
+    val cb = [0, 0, 0, 0, 170, 170, 170, 170, 85, 85, 85, 85, 255, 255, 255, 255]
+    var best: i32 = 0
+    var best_d: i64 = 999999999
+    var i: i64 = 0
+    while i < 16:
+        val dr = c.r - cr[i]
+        val dg = c.g - cg[i]
+        val db = c.b - cb[i]
+        val d = dr * dr + dg * dg + db * db
+        if d < best_d:
+            best_d = d
+            best = i as i32
+        i = i + 1
+    return best
+
+fn _ansi_fg_for_tier(c: RgbColor, tier: text) -> text:
+    if tier == "no_color":
+        return ""
+    if tier == "truecolor":
+        return fg_rgb(c.r as i32, c.g as i32, c.b as i32)
+    if tier == "256color":
+        return fg_256(_rgb_to_xterm256(c))
+    val off = _rgb_to_ansi16_offset(c)
+    val code = if off < 8: 30 + off else: 90 + (off - 8)
+    return "\u{001b}[{code}m"
+
+fn _ansi_bg_for_tier(c: RgbColor, tier: text) -> text:
+    if tier == "no_color":
+        return ""
+    if tier == "truecolor":
+        return bg_rgb(c.r as i32, c.g as i32, c.b as i32)
+    if tier == "256color":
+        return bg_256(_rgb_to_xterm256(c))
+    val off = _rgb_to_ansi16_offset(c)
+    val code = if off < 8: 40 + off else: 100 + (off - 8)
+    return "\u{001b}[{code}m"
+
+fn _ansi_pill_for_tier(fg: RgbColor, bg: RgbColor, tier: text) -> text:
+    if tier == "no_color":
+        return ""
+    if tier == "truecolor":
+        val fr = fg.r as i32
+        val fgc = fg.g as i32
+        val fb = fg.b as i32
+        val br = bg.r as i32
+        val bgc = bg.g as i32
+        val bb = bg.b as i32
+        return "\u{001b}[1;38;2;{fr};{fgc};{fb};48;2;{br};{bgc};{bb}m"
+    if tier == "256color":
+        val fi = _rgb_to_xterm256(fg)
+        val bi = _rgb_to_xterm256(bg)
+        return "\u{001b}[1;38;5;{fi};48;5;{bi}m"
+    val foff = _rgb_to_ansi16_offset(fg)
+    val boff = _rgb_to_ansi16_offset(bg)
+    val fcode = if foff < 8: 30 + foff else: 90 + (foff - 8)
+    val bcode = if boff < 8: 40 + boff else: 100 + (boff - 8)
+    return "\u{001b}[1;{fcode};{bcode}m"
+
+fn _compute_liquid_core(theme: text) -> _TuiLiquidCore:
+    val resolved = resolve_theme_alias(theme)
+    val is_light = tui_theme_is_light(theme)
+    val snap: ThemeRenderSnapshot = theme_package_render_snapshot(resolved)
+    var bg_u32 = theme_package_color_bg(resolved)
+    var fg_u32 = theme_package_color_fg(resolved)
+    var accent_u32 = theme_package_color_accent(resolved)
+    var panel_u32 = theme_package_color_panel(resolved)
+    var border_u32 = theme_package_color_border(resolved)
+    var desktop_u32 = snap.material.desktop_fill_rgba
+    var elev_u32 = snap.material.active_title_fill_rgba
+    var dim_u32 = snap.material.secondary_text_rgba
+    var err_u32 = snap.semantic.error_rgba
+    var ok_u32 = snap.semantic.success_rgba
+    var warn_u32 = snap.semantic.warning_rgba
+    var info_u32 = snap.semantic.info_rgba
+
+    # Guard when assets are unavailable (CWD outside repo root) or CSS fell back to dark stub
+    val is_aqua = _is_aqua_family_theme(theme)
+    val missing_assets = snap.source_manifest_sha256 == "" or snap.composed_css.trim() == ""
+    val fallback_hit = bg_u32 == 0xFF0E0E10u32 and fg_u32 == 0xFFE4E2E4u32
+    if missing_assets or (is_light and fallback_hit):
+        if is_aqua and is_light:
+            bg_u32 = 0xFFE8F0F9u32
+            desktop_u32 = 0xFFF2F6FCu32
+            fg_u32 = 0xFF0F1726u32
+            accent_u32 = 0xFF1C6CE0u32
+            panel_u32 = 0xE0F4F7FCu32
+            elev_u32 = 0xF4FCFDFFu32
+            border_u32 = 0x521E3452u32
+            dim_u32 = 0xC23E4C62u32
+            err_u32 = 0xFFC42B2Bu32
+            warn_u32 = 0xFFA65E00u32
+            ok_u32 = 0xFF0C6644u32
+            info_u32 = 0xFF1250B2u32
+        elif is_aqua:
+            bg_u32 = 0xFF0F1A2Cu32
+            desktop_u32 = 0xFF131A26u32
+            fg_u32 = 0xFFF2F6FCu32
+            accent_u32 = 0xFF4A98FCu32
+            panel_u32 = 0xDA1C2636u32
+            elev_u32 = 0xEE263246u32
+            border_u32 = 0x42D2E4FCu32
+            dim_u32 = 0xC2A8B8D0u32
+            err_u32 = 0xFFE84A52u32
+            warn_u32 = 0xFFF5B841u32
+            ok_u32 = 0xFF6EEEBCu32
+            info_u32 = 0xFF8ACAFFu32
+        elif is_light:
+            bg_u32 = 0xFFEEF3FAu32
+            desktop_u32 = 0xFFF6F9FEu32
+            fg_u32 = 0xFF091326u32
+            accent_u32 = 0xFF0062D6u32
+            panel_u32 = 0xADFFFFFFu32
+            elev_u32 = 0xEBFFFFFFu32
+            border_u32 = 0x578CA8CEu32
+            dim_u32 = 0xC2182642u32
+            err_u32 = 0xFFBA1A1Au32
+            warn_u32 = 0xFFA85D00u32
+            ok_u32 = 0xFF007A5Au32
+            info_u32 = 0xFF0062D6u32
+        else:
+            bg_u32 = 0xFF060A14u32
+            desktop_u32 = 0xFF091020u32
+            fg_u32 = 0xFFF2F7FFu32
+            accent_u32 = 0xFF5CC2FFu32
+            panel_u32 = 0xA80E172Au32
+            elev_u32 = 0xE6142038u32
+            border_u32 = 0x3894C6FFu32
+            dim_u32 = 0xC2C6D8F4u32
+            err_u32 = 0xFFFF5F57u32
+            warn_u32 = 0xFFFFB84Du32
+            ok_u32 = 0xFF2EE59Du32
+            info_u32 = 0xFF5CC2FFu32
+
+    val bg_raw = _argb_to_rgb(bg_u32)
+    val desktop_raw = _argb_to_rgb(desktop_u32)
+    val panel_raw = _argb_to_rgb(panel_u32)
+    val elev_raw = _argb_to_rgb(elev_u32)
+    val border_raw = _argb_to_rgb(border_u32)
+    val accent_raw = _argb_to_rgb(accent_u32)
+
+    # Porter-Duff source-over Z0..Z4 elevation stack
+    val z0_rgb = if is_light:
+        rgb_lerp(bg_raw, desktop_raw, 400)
+    else:
+        rgb_blend_over(bg_raw, desktop_raw, 650)
+
+    val z1_rgb = if is_light:
+        rgb_blend_over(RgbColor(r: 206, g: 220, b: 238), z0_rgb, 600)
+    else:
+        rgb_blend_over(RgbColor(r: 2, g: 5, b: 12), z0_rgb, 550)
+
+    val panel_alpha = _clamp_milli_bounds(_argb_alpha_milli(panel_u32), 540, 740)
+    val z2_rgb = rgb_blend_over(panel_raw, z0_rgb, panel_alpha)
+
+    val z3_rgb = if is_light:
+        rgb_blend_over(elev_raw, z2_rgb, 550)
+    else:
+        rgb_blend_over(elev_raw, z2_rgb, 680)
+
+    val z4_rgb = if is_light:
+        rgb_blend_over(RgbColor(r: 255, g: 255, b: 255), z3_rgb, 920)
+    else:
+        rgb_blend_over(RgbColor(r: 30, g: 46, b: 78), z3_rgb, 620)
+
+    val shadow_rgb = if is_light:
+        rgb_blend_over(RgbColor(r: 18, g: 34, b: 64), z0_rgb, 260)
+    else:
+        rgb_blend_over(RgbColor(r: 1, g: 3, b: 9), z0_rgb, 780)
+
+    # Specular highlight rim (top/left) vs shadowed bevel (bottom/right)
+    val border_spec_rgb = if is_light:
+        rgb_lerp(RgbColor(r: 245, g: 250, b: 255), accent_raw, 420)
+    else:
+        rgb_lerp(border_raw, RgbColor(r: 232, g: 244, b: 255), 680)
+
+    val border_shad_rgb = if is_light:
+        rgb_lerp(z0_rgb, RgbColor(r: 68, g: 86, b: 120), 660)
+    else:
+        rgb_lerp(z0_rgb, border_raw, 420)
+
+    # WCAG contrast-checked foregrounds and semantic colors across Z0..Z4
+    val fg_raw = _argb_to_rgb(fg_u32)
+    val fg_primary_rgb = _ensure_surfaces_contrast(fg_raw, z0_rgb, z2_rgb, z4_rgb, 7000)
+
+    val dim_raw = _argb_to_rgb(dim_u32)
+    val dim_comp = rgb_blend_over(dim_raw, z2_rgb, 780)
+    val fg_secondary_rgb = _ensure_surfaces_contrast(dim_comp, z0_rgb, z2_rgb, z4_rgb, 4500)
+
+    val accent_rgb = _ensure_surfaces_contrast(accent_raw, z0_rgb, z2_rgb, z4_rgb, 4500)
+    val border_focus_rgb = _ensure_surfaces_contrast(accent_raw, z0_rgb, z2_rgb, z3_rgb, 4500)
+
+    val white_rgb = RgbColor(r: 255, g: 255, b: 255)
+    val dark_ink_rgb = RgbColor(r: 6, g: 18, b: 36)
+    val cr_white = rgb_contrast_milli(white_rgb, accent_rgb)
+    val cr_dark = rgb_contrast_milli(dark_ink_rgb, accent_rgb)
+    val pill_seed = if cr_white >= cr_dark: white_rgb else: dark_ink_rgb
+    val pill_fg_rgb = rgb_ensure_contrast(pill_seed, accent_rgb, 4500)
+
+    val err_rgb = _ensure_surfaces_contrast(_argb_to_rgb(err_u32), z0_rgb, z2_rgb, z4_rgb, 4500)
+    val ok_rgb = _ensure_surfaces_contrast(_argb_to_rgb(ok_u32), z0_rgb, z2_rgb, z4_rgb, 4500)
+    val warn_rgb = _ensure_surfaces_contrast(_argb_to_rgb(warn_u32), z0_rgb, z2_rgb, z4_rgb, 4500)
+    val info_rgb = _ensure_surfaces_contrast(_argb_to_rgb(info_u32), z0_rgb, z2_rgb, z4_rgb, 4500)
+
+    val prog_start_rgb = accent_rgb
+    val prog_end_rgb = ok_rgb
+    val prog_shimmer_seed = if is_light:
+        rgb_lerp(accent_rgb, RgbColor(r: 255, g: 255, b: 255), 520)
+    else:
+        rgb_lerp(accent_rgb, RgbColor(r: 255, g: 255, b: 255), 760)
+    val prog_shimmer_rgb = if is_light: prog_shimmer_seed else: rgb_ensure_contrast(prog_shimmer_seed, z1_rgb, 4500)
+    val prog_track_rgb = border_shad_rgb
+
+    return _TuiLiquidCore(
+        z0: z0_rgb,
+        z1: z1_rgb,
+        z2: z2_rgb,
+        z3: z3_rgb,
+        z4: z4_rgb,
+        shadow: shadow_rgb,
+        fg_primary: fg_primary_rgb,
+        fg_secondary: fg_secondary_rgb,
+        accent: accent_rgb,
+        pill_fg: pill_fg_rgb,
+        border_specular: border_spec_rgb,
+        border_shadow: border_shad_rgb,
+        border_focus: border_focus_rgb,
+        progress_start: prog_start_rgb,
+        progress_end: prog_end_rgb,
+        progress_shimmer: prog_shimmer_rgb,
+        progress_track: prog_track_rgb,
+        error: err_rgb,
+        success: ok_rgb,
+        warning: warn_rgb,
+        info: info_rgb,
+        is_light: is_light
+    )
+
+fn tui_liquid_palette_for_tier(theme: text, tier: text) -> TuiLiquidPalette:
+    """Resolve a Liquid Glass TUI palette adapted to a specific terminal color tier."""
+    val core = _compute_liquid_core(theme)
+    return TuiLiquidPalette(
+        z0_canvas: _ansi_bg_for_tier(core.z0, tier),
+        z1_well: _ansi_bg_for_tier(core.z1, tier),
+        z2_surface: _ansi_bg_for_tier(core.z2, tier),
+        z3_elevated: _ansi_bg_for_tier(core.z3, tier),
+        z4_overlay: _ansi_bg_for_tier(core.z4, tier),
+        shadow_cell: _ansi_bg_for_tier(core.shadow, tier),
+        fg_primary: _ansi_fg_for_tier(core.fg_primary, tier),
+        fg_secondary: _ansi_fg_for_tier(core.fg_secondary, tier),
+        accent: _ansi_fg_for_tier(core.accent, tier),
+        accent_pill: _ansi_pill_for_tier(core.pill_fg, core.accent, tier),
+        border_specular: _ansi_fg_for_tier(core.border_specular, tier),
+        border_shadow: _ansi_fg_for_tier(core.border_shadow, tier),
+        border_focus: _ansi_fg_for_tier(core.border_focus, tier),
+        progress_start: _ansi_fg_for_tier(core.progress_start, tier),
+        progress_end: _ansi_fg_for_tier(core.progress_end, tier),
+        progress_shimmer: _ansi_fg_for_tier(core.progress_shimmer, tier),
+        progress_track: _ansi_fg_for_tier(core.progress_track, tier),
+        error: _ansi_fg_for_tier(core.error, tier),
+        success: _ansi_fg_for_tier(core.success, tier),
+        warning: _ansi_fg_for_tier(core.warning, tier),
+        info: _ansi_fg_for_tier(core.info, tier),
+        is_light: core.is_light,
+        color_tier: tier
+    )
+
+fn tui_liquid_palette(theme: text) -> TuiLiquidPalette:
+    """Build a WCAG-verified, capability-tiered Liquid Glass TUI palette backed by theme_package."""
+    return tui_liquid_palette_for_tier(theme, tui_color_tier())
+
+fn tui_combine_bg_fg(bg_sgr: text, fg_sgr: text) -> text:
+    """Combine a surface background SGR sequence with a foreground/attribute SGR sequence."""
+    if bg_sgr == "":
+        return fg_sgr
+    if fg_sgr == "":
+        return bg_sgr
+    return "{bg_sgr}{fg_sgr}"
+
+fn tui_liquid_progress_cell_style(theme: text, t_milli: i64, shimmer_milli: i64) -> text:
+    """Compute gradient + traveling specular highlight ANSI style for one progress bar cell."""
+    val tier = tui_color_tier()
+    if tier == "no_color":
+        return ""
+    val core = _compute_liquid_core(theme)
+    val base_rgb = rgb_lerp(core.progress_start, core.progress_end, t_milli)
+    val final_rgb = if shimmer_milli > 0:
+        rgb_lerp(base_rgb, core.progress_shimmer, shimmer_milli)
+    else:
+        base_rgb
+    return _ansi_fg_for_tier(final_rgb, tier)
 
 # =========================================================================
 # Theme Color Palettes
@@ -17,9 +484,45 @@ pub fn get_theme_color(theme: text, role: text) -> text:
 
     Supports general roles (border, text, accent) plus per-widget roles
     (button, checkbox, input, progress, tab, list, dialog, etc.).
-    Handles glass and iOS theme variants by mapping to dark/light palettes.
+    Handles fluid/liquid theme packages with Porter-Duff compositing and
+    resolves light variants (fluid_light, liquid_light, light, glass_light,
+    ios_light) properly without falling into dark.
     """
-    if theme == "light" or theme == "glass_light" or theme == "ios_light":
+    if _is_liquid_package_theme(theme):
+        val pal = tui_liquid_palette(theme)
+        match role:
+            "border" => pal.border_shadow
+            "border_focused" => pal.border_focus
+            "title" => if pal.color_tier == "no_color": "" else: "{BOLD}{pal.fg_primary}"
+            "text" => pal.fg_primary
+            "text_dim" => pal.fg_secondary
+            "accent" => pal.accent
+            "status_bg" => pal.z3_elevated
+            "menu_bg" => pal.z3_elevated
+            "error" => pal.error
+            "success" => pal.success
+            "warning" => pal.warning
+            "info" => pal.info
+            "button" => pal.accent
+            "button_focused" => pal.accent_pill
+            "checkbox" => pal.fg_primary
+            "checkbox_checked" => pal.success
+            "input" => pal.fg_secondary
+            "input_focused" => pal.fg_primary
+            "progress_fill" => pal.progress_start
+            "progress_empty" => pal.progress_track
+            "tab_active" => pal.accent_pill
+            "tab_inactive" => pal.fg_secondary
+            "list_selected" => pal.accent
+            "list_item" => pal.fg_primary
+            "dialog_border" => pal.border_focus
+            "disabled" => pal.fg_secondary
+            "error_fg" => pal.error
+            "error_border" => pal.error
+            "readonly" => pal.fg_secondary
+            "required_indicator" => pal.error
+            _ => if pal.is_light: get_light_theme_color(role) else: get_dark_theme_color(role)
+    elif tui_theme_is_light(theme):
         return get_light_theme_color(role)
     else:
         return get_dark_theme_color(role)
@@ -83,6 +586,10 @@ fn get_dark_theme_color(role: text) -> text:
         "room_testlab" => fg_256(168)
         _ => RESET
 
+export TuiLiquidPalette
+export tui_liquid_palette, tui_liquid_palette_for_tier, tui_color_tier, tui_theme_is_light
+export tui_combine_bg_fg, tui_liquid_progress_cell_style, get_theme_color
+
 fn get_light_theme_color(role: text) -> text:
     """Light theme color mapping."""
     match role:
@@ -141,3 +648,7 @@ fn get_light_theme_color(role: text) -> text:
         "room_chat" => fg_256(180)
         "room_testlab" => fg_256(168)
         _ => RESET
+
+export TuiLiquidPalette
+export tui_liquid_palette, tui_liquid_palette_for_tier, tui_color_tier, tui_theme_is_light
+export tui_combine_bg_fg, tui_liquid_progress_cell_style, get_theme_color

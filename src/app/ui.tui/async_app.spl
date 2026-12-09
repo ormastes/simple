@@ -27,6 +27,7 @@ use app.ui.tui.event_wait.{collect_event_batch}
 use app.ui.render.tui_widgets.{render_tui_tree}
 use common.ui.layout.{compute_layout}
 
+use app.io.env_ops.{env_get}
 use std.io_runtime.{file_exists}
 use std.io_runtime.{read_file}
 use std.io_runtime.{platform_name}
@@ -70,6 +71,111 @@ fn start_file_watcher_task(channel: Channel, file_path: text, initial_content: t
                 channel.send(UIEvent.FileChanged)
 
 # =========================================================================
+# Bounded On-Demand Motion & Shimmer State
+# =========================================================================
+
+struct TuiMotionState:
+    reduced_motion: bool
+    focus_target_id: text
+    focus_progress_milli: i64
+    focus_velocity_milli: i64
+    shimmer_phase: i64
+    shimmer_steps_left: i64
+
+    static fn from_env(initial_focus: text) -> TuiMotionState:
+        val raw = (env_get("SIMPLE_REDUCE_MOTION") ?? "").trim().lower()
+        val reduced = raw == "1" or raw == "true" or raw == "yes"
+        return TuiMotionState(
+            reduced_motion: reduced,
+            focus_target_id: initial_focus,
+            focus_progress_milli: 1000,
+            focus_velocity_milli: 0,
+            shimmer_phase: 0,
+            shimmer_steps_left: 0
+        )
+
+    fn is_settled() -> bool:
+        if self.reduced_motion:
+            return true
+        return (self.focus_progress_milli >= 1000
+            and self.focus_velocity_milli == 0
+            and self.shimmer_steps_left <= 0)
+
+    fn on_focus_changed(new_target: text) -> TuiMotionState:
+        if new_target == self.focus_target_id:
+            return self
+        if self.reduced_motion:
+            return TuiMotionState(
+                reduced_motion: true,
+                focus_target_id: new_target,
+                focus_progress_milli: 1000,
+                focus_velocity_milli: 0,
+                shimmer_phase: self.shimmer_phase,
+                shimmer_steps_left: 0
+            )
+        val next_shimmer = if self.shimmer_steps_left > 12: self.shimmer_steps_left else: 12
+        return TuiMotionState(
+            reduced_motion: false,
+            focus_target_id: new_target,
+            focus_progress_milli: 0,
+            focus_velocity_milli: 140,
+            shimmer_phase: self.shimmer_phase,
+            shimmer_steps_left: next_shimmer
+        )
+
+    fn trigger_shimmer(steps: i64) -> TuiMotionState:
+        if self.reduced_motion or steps <= 0:
+            return TuiMotionState(
+                reduced_motion: self.reduced_motion,
+                focus_target_id: self.focus_target_id,
+                focus_progress_milli: 1000,
+                focus_velocity_milli: 0,
+                shimmer_phase: self.shimmer_phase,
+                shimmer_steps_left: 0
+            )
+        val clamped = if steps > 36: 36 else: steps
+        return TuiMotionState(
+            reduced_motion: false,
+            focus_target_id: self.focus_target_id,
+            focus_progress_milli: self.focus_progress_milli,
+            focus_velocity_milli: self.focus_velocity_milli,
+            shimmer_phase: self.shimmer_phase,
+            shimmer_steps_left: clamped
+        )
+
+    fn step_frame() -> TuiMotionState:
+        if self.reduced_motion or self.is_settled():
+            return TuiMotionState(
+                reduced_motion: self.reduced_motion,
+                focus_target_id: self.focus_target_id,
+                focus_progress_milli: 1000,
+                focus_velocity_milli: 0,
+                shimmer_phase: self.shimmer_phase,
+                shimmer_steps_left: 0
+            )
+        val err = 1000 - self.focus_progress_milli
+        var vel = (self.focus_velocity_milli * 65 + err * 24) / 100
+        var prog = self.focus_progress_milli + vel
+        if prog >= 980 or (err >= -25 and err <= 25 and vel >= -25 and vel <= 25):
+            prog = 1000
+            vel = 0
+        elif prog < 0:
+            prog = 0
+        var next_phase = self.shimmer_phase
+        var next_left = self.shimmer_steps_left
+        if next_left > 0:
+            next_phase = next_phase + 1
+            next_left = next_left - 1
+        return TuiMotionState(
+            reduced_motion: false,
+            focus_target_id: self.focus_target_id,
+            focus_progress_milli: prog,
+            focus_velocity_milli: vel,
+            shimmer_phase: next_phase,
+            shimmer_steps_left: next_left
+        )
+
+# =========================================================================
 # AsyncTuiApp
 # =========================================================================
 
@@ -79,6 +185,7 @@ class AsyncTuiApp:
     event_channel: Channel
     running: bool
     last_file_content: text
+    motion: TuiMotionState
 
     static fn new(file_path: text) -> Result<AsyncTuiApp, text>:
         """Create a new AsyncTuiApp by parsing the given .ui.sdn file.
@@ -98,12 +205,14 @@ class AsyncTuiApp:
                 var session = UISession.new(tree)
                 session.set_active_backend("tui")
                 val ch = channel_new()
+                val initial_focus = session.current_state().focused_id
                 return Ok(AsyncTuiApp(
                     file_path: file_path,
                     session: session,
                     event_channel: ch,
                     running: true,
-                    last_file_content: content
+                    last_file_content: content,
+                    motion: TuiMotionState.from_env(initial_focus)
                 ))
 
     me run():
@@ -126,27 +235,49 @@ class AsyncTuiApp:
         self.start_input_task()
         self.start_file_watcher_task()
 
-        # Main event loop -- one blocking wait per batch, no timer wake
+        # Main event loop -- 0-CPU blocking wait when settled; bounded ~30 FPS while transitioning
         while self.running:
             var state_changed = false
 
-            val batch = collect_event_batch(self.event_channel)
-            if batch.len() == 0:
-                # The wait returned without an event: either the channel was
-                # closed (stop) or the runtime's 30 s receive cap elapsed while
-                # the channel was still open (a counted platform wake -- keep
-                # waiting rather than treating it as shutdown).
-                if self.event_channel.is_closed():
-                    self.running = false
+            if self.motion.is_settled():
+                val batch = collect_event_batch(self.event_channel)
+                if batch.len() == 0:
+                    # The wait returned without an event: either the channel was
+                    # closed (stop) or the runtime's 30 s receive cap elapsed while
+                    # the channel was still open (a counted platform wake -- keep
+                    # waiting rather than treating it as shutdown).
+                    if self.event_channel.is_closed():
+                        self.running = false
+                else:
+                    var i = 0
+                    while i < batch.len():
+                        state_changed = self.handle_event(batch[i]) or state_changed
+                        if not self.running:
+                            break
+                        i = i + 1
             else:
-                var i = 0
-                while i < batch.len():
-                    state_changed = self.handle_event(batch[i]) or state_changed
-                    if not self.running:
-                        break
-                    i = i + 1
+                val pending = self.event_channel.try_recv()
+                if pending.is_some():
+                    val first_ev: UIEvent = pending
+                    state_changed = self.handle_event(first_ev) or state_changed
+                    var next_ev = self.event_channel.try_recv()
+                    while self.running and next_ev.is_some():
+                        val ev: UIEvent = next_ev
+                        state_changed = self.handle_event(ev) or state_changed
+                        next_ev = self.event_channel.try_recv()
+                elif self.event_channel.is_closed():
+                    self.running = false
+                else:
+                    thread_sleep(33)
+                    val wake_ev = self.event_channel.try_recv()
+                    if wake_ev.is_some():
+                        val ev: UIEvent = wake_ev
+                        state_changed = self.handle_event(ev) or state_changed
+                    else:
+                        self.motion = self.motion.step_frame()
+                        state_changed = true
 
-            # Only re-render when state actually changed
+            # Only re-render when state or active transition changed
             if state_changed and self.running:
                 self.render_frame()
 
@@ -164,6 +295,7 @@ class AsyncTuiApp:
                 return true
             UIEvent.FileChanged:
                 self.reload_file()
+                self.motion = self.motion.trigger_shimmer(12)
                 return true
             UIEvent.Resize(width, height):
                 self.session.set_viewport(width, height, "tui")
@@ -173,6 +305,8 @@ class AsyncTuiApp:
                 val old_state = self.session.current_state()
                 self.session.dispatch(event)
                 val new_state = self.session.current_state()
+                if new_state.focused_id != old_state.focused_id:
+                    self.motion = self.motion.on_focus_changed(new_state.focused_id)
                 # Detect whether state actually changed
                 val changed = (new_state.focused_id != old_state.focused_id
                     or new_state.mode_name() != old_state.mode_name()
@@ -186,7 +320,17 @@ class AsyncTuiApp:
         val height = size.1 - 1  # Reserve one line for input
 
         var screen = Screen.new(width, height)
-        val state = self.session.current_state()
+        val base_state = self.session.current_state()
+        val state = if not self.motion.is_settled() and self.motion.shimmer_steps_left > 0:
+            val tree_with_phase = base_state.tree.with_token("tui_shimmer_phase", "{self.motion.shimmer_phase}")
+            UIState(
+                tree: tree_with_phase,
+                mode: base_state.mode,
+                focused_id: base_state.focused_id,
+                command_buffer: base_state.command_buffer
+            )
+        else:
+            base_state
 
         # Compute layout
         val rects = compute_layout(state.tree.root_node(), 0, 0, width, height)

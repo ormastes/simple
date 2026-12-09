@@ -10,7 +10,12 @@ use app.ui.render.ansi.{RESET, BOLD, DIM, CYAN, WHITE, BLUE, YELLOW, GREEN, RED,
 use app.ui.render.table.{center}
 use common.ui.widget.{WidgetNode, WidgetRect, UIState}
 use app.ui.tui.screen.{Screen}
-use app.ui.render.colors.{get_theme_color}
+use app.ui.render.colors.{TuiLiquidPalette, tui_liquid_palette, tui_combine_bg_fg, get_theme_color}
+
+fn _put_ext_styled(screen: Screen, row: i32, col: i32, content: text, style: text) -> Screen:
+    if style == "":
+        return screen.put_text(row, col, content)
+    return screen.put_styled(row, col, content, style)
 
 fn tui_active_index_or_default(value: text, default_value: i64) -> i64:
     val trimmed = value.trim()
@@ -22,23 +27,25 @@ fn tui_active_index_or_default(value: text, default_value: i64) -> i64:
     return trimmed.to_int() ?? default_value
 
 fn render_tui_textarea(screen: Screen, node: WidgetNode, rect: WidgetRect, focused: bool, theme: text) -> Screen:
-    """Render a multi-line text area with border."""
+    """Render a multi-line text area with recessed Z1 well and focus border."""
     var s = screen
     val value = node.get_prop("value")
     val placeholder = node.get_prop("placeholder")
     val is_readonly = node.get_prop("readonly") == "true"
+    val pal = tui_liquid_palette(theme)
 
-    val border_style = if focused: get_theme_color(theme, "border_focused") elif is_readonly: get_theme_color(theme, "text_dim") else: get_theme_color(theme, "border")
+    val border_style = if focused: pal.border_focus elif is_readonly: pal.fg_secondary else: pal.border_shadow
 
-    # Draw border
-    s = s.draw_box(rect.y, rect.x, rect.w, rect.h, "")
+    # Draw recessed Z1 styled box border (fixes previously discarded border_style)
+    s = s.draw_box_styled(rect.y, rect.x, rect.w, rect.h, "", border_style, pal.z1_well)
 
     # Render text content inside border
     val display = if value != "": value else: placeholder
-    val content_style = if value != "":
-        if is_readonly: get_theme_color(theme, "readonly") else: get_theme_color(theme, "text")
+    val fg_style = if value != "":
+        if is_readonly: pal.fg_secondary else: pal.fg_primary
     else:
-        get_theme_color(theme, "text_dim")
+        pal.fg_secondary
+    val content_style = tui_combine_bg_fg(pal.z1_well, fg_style)
 
     if display != "":
         val inner_w = rect.w - 2
@@ -61,13 +68,13 @@ fn render_tui_textarea(screen: Screen, node: WidgetNode, rect: WidgetRect, focus
                     col_count = col_count + 1
                     text_pos = text_pos + 1
             val line_text = line_chars.join("")
-            s = s.put_styled(row, rect.x + 1, line_text, content_style)
+            s = _put_ext_styled(s, row, rect.x + 1, line_text, content_style)
             row = row + 1
 
     # Show cursor indicator when focused
     if focused and not is_readonly:
-        val cursor_style = get_theme_color(theme, "accent")
-        s = s.put_styled(rect.y + 1, rect.x + rect.w - 2, "\u{2588}", cursor_style)
+        val cursor_style = tui_combine_bg_fg(pal.z1_well, pal.accent)
+        s = _put_ext_styled(s, rect.y + 1, rect.x + rect.w - 2, "\u{2588}", cursor_style)
 
     return s
 
@@ -194,43 +201,77 @@ fn render_tui_navigation_bar(screen: Screen, node: WidgetNode, rect: WidgetRect,
     return s
 
 fn render_tui_tab_bar(screen: Screen, node: WidgetNode, rect: WidgetRect, is_focused: bool, theme: text) -> Screen:
-    """Render a bottom tab bar as a row of icon+label pairs."""
+    """Render a bottom tab bar as centered frosted pills."""
     var s = screen
-    val accent = get_theme_color(theme, "accent")
+    val pal = tui_liquid_palette(theme)
     val active_str = node.get_prop("active_index")
     val active_idx = tui_active_index_or_default(active_str, 0)
+    if pal.z2_surface != "" and rect.w > 0:
+        s = s.put_bg(rect.y, rect.x, rect.w, pal.z2_surface)
 
-    var bar_text = ""
+    var vis_w = 0
+    var count = 0
+    for child in node.children():
+        val icon = child.get_prop("icon")
+        val label = child.get_prop("label")
+        val item_txt = if icon != "": " {icon} {label} " else: " {label} "
+        if count > 0:
+            vis_w = vis_w + 3
+        vis_w = vis_w + item_txt.len()
+        count = count + 1
+
+    var col = if rect.w > vis_w: rect.x + (rect.w - vis_w) / 2 else: rect.x
+    val active_style = pal.accent_pill
+    val inactive_style = tui_combine_bg_fg(pal.z2_surface, pal.fg_secondary)
+    val sep_style = tui_combine_bg_fg(pal.z2_surface, pal.border_shadow)
+
     var idx = 0
     for child in node.children():
         val icon = child.get_prop("icon")
         val label = child.get_prop("label")
         if idx > 0:
-            bar_text = "{bar_text} | "
-        if idx == active_idx:
-            bar_text = "{bar_text}{accent}{BOLD}{icon} {label}{RESET}"
-        else:
-            bar_text = "{bar_text}{DIM}{icon} {label}{RESET}"
+            s = _put_ext_styled(s, rect.y, col, " | ", sep_style)
+            col = col + 3
+        val item_txt = if icon != "": " {icon} {label} " else: " {label} "
+        val item_style = if idx == active_idx: active_style else: inactive_style
+        s = _put_ext_styled(s, rect.y, col, item_txt, item_style)
+        col = col + item_txt.len()
         idx = idx + 1
 
-    val padded = center(bar_text, rect.w)
-    s = s.put_text(rect.y, rect.x, padded)
     return s
 
 fn render_tui_card(screen: Screen, node: WidgetNode, rect: WidgetRect, is_focused: bool, theme: text) -> Screen:
-    """Render a card as a bordered panel in TUI."""
-    # Delegate to panel renderer (card is a styled panel)
-    return render_tui_panel(screen, node, rect, is_focused, theme)
+    """Render a card as an elevated Z3 Liquid Glass surface with drop shadow."""
+    val title = node.get_prop("title")
+    val pal = tui_liquid_palette(theme)
+    val top_left = if is_focused: pal.border_focus else: pal.border_specular
+    val bot_right = if is_focused: pal.border_focus else: pal.border_shadow
+    val bold_prefix = if pal.color_tier == "no_color": "" else: BOLD
+    val title_style = if is_focused: pal.accent_pill else: tui_combine_bg_fg(pal.z3_elevated, "{bold_prefix}{pal.accent}")
+    return screen.draw_glass_box(rect.y, rect.x, rect.w, rect.h, title, top_left, bot_right, pal.z3_elevated, title_style, pal.shadow_cell)
 
 fn render_tui_switch(screen: Screen, node: WidgetNode, rect: WidgetRect, is_focused: bool, theme: text) -> Screen:
-    """Render a toggle switch in TUI."""
+    """Render a toggle switch with a frosted Liquid Glass capsule pill in TUI."""
     var s = screen
     val label = node.get_prop("label")
     val on_val = node.get_prop("on")
-    val accent = get_theme_color(theme, "accent")
-    val indicator = if on_val == "true": "{GREEN}[ON ]{RESET}" else: "{DIM}[ OFF]{RESET}"
-    val focus_marker = if is_focused: "{accent}>{RESET} " else: "  "
-    s = s.put_text(rect.y, rect.x, "{focus_marker}{label}  {indicator}")
+    val pal = tui_liquid_palette(theme)
+    val focus_style = tui_combine_bg_fg(pal.z2_surface, pal.accent)
+    val label_style = tui_combine_bg_fg(pal.z2_surface, pal.fg_primary)
+    var col = rect.x
+    if is_focused:
+        s = _put_ext_styled(s, rect.y, col, "> ", focus_style)
+    else:
+        s = _put_ext_styled(s, rect.y, col, "  ", label_style)
+    col = col + 2
+    s = _put_ext_styled(s, rect.y, col, "{label}  ", label_style)
+    col = col + label.len() + 2
+    if on_val == "true":
+        val on_pill = if pal.color_tier == "no_color": "" else: pal.accent_pill
+        s = _put_ext_styled(s, rect.y, col, " \u{25cf} ON ", on_pill)
+    else:
+        val off_pill = tui_combine_bg_fg(pal.z1_well, pal.fg_secondary)
+        s = _put_ext_styled(s, rect.y, col, " OFF \u{25cb} ", off_pill)
     return s
 
 fn render_tui_segmented_control(screen: Screen, node: WidgetNode, rect: WidgetRect, is_focused: bool, theme: text) -> Screen:

@@ -1,0 +1,99 @@
+use std.spec.{describe, it, expect}
+use app.pkg.cli_args_util.{extract_pkg_cli_args, extract_spm_cli_args}
+use app.pkg.tools_gh_cli.{parse_installed_receipt_summary}
+use app.pkg.tools_gh.{
+    GithubToolsReleaseEntry,
+    available_tools_bundle_apps,
+    match_tools_release_asset,
+    platform_fallback_candidates,
+    select_tools_release_from_entries
+}
+use app.spm.cmd_list.{
+    spm_list_build_tools_args,
+    spm_list_should_delegate_to_tools
+}
+use app.spm.prerelease_policy.{SpmPrereleaseModeV1}
+
+describe "spm list RC apps dispatch, Windows platform matching, and CLI argv extraction":
+    it "delegates spm list to tools release listing for --rc, --beta, --prerelease, --apps, --tools, or missing manifest":
+        expect(spm_list_should_delegate_to_tools(["--rc"], true)).to_equal(true)
+        expect(spm_list_should_delegate_to_tools(["--apps", "--rc", "--limit=5"], true)).to_equal(true)
+        expect(spm_list_should_delegate_to_tools(["--tools"], true)).to_equal(true)
+        expect(spm_list_should_delegate_to_tools(["--beta"], true)).to_equal(true)
+        expect(spm_list_should_delegate_to_tools(["--prerelease"], true)).to_equal(true)
+        expect(spm_list_should_delegate_to_tools(["apps", "--rc"], true)).to_equal(true)
+        expect(spm_list_should_delegate_to_tools([], false)).to_equal(true)
+        expect(spm_list_should_delegate_to_tools([], true)).to_equal(false)
+        expect(spm_list_should_delegate_to_tools(["--outdated"], false)).to_equal(false)
+
+        expect(spm_list_build_tools_args(["--apps", "--rc", "--limit=5"])).to_equal(["--rc", "--limit=5"])
+        expect(spm_list_build_tools_args(["tools", "--beta", "--bundle=mcp"])).to_equal(["--beta", "--bundle=mcp"])
+
+    it "matches windows-x86_64 host against windows-x86_64-msvc RC tool and MCP assets":
+        expect(platform_fallback_candidates("windows-x86_64")).to_equal(["windows-x86_64", "windows-x86_64-msvc"])
+        expect(platform_fallback_candidates("windows-x86_64-msvc")).to_equal(["windows-x86_64-msvc", "windows-x86_64"])
+        expect(platform_fallback_candidates("linux-x86_64")).to_equal(["linux-x86_64"])
+
+        val rc76 = GithubToolsReleaseEntry(
+            tag: "tools-1.0.0-rc.76.1",
+            name: "tools-1.0.0-rc.76.1",
+            prerelease: true,
+            published_at: "2026-12-08T00:00:00Z",
+            assets: [
+                "simple-tools-1.0.0-rc.76.1-windows-x86_64-msvc.tar.gz",
+                "simple-tools-1.0.0-rc.76.1-windows-x86_64-msvc.tar.gz.sha256",
+                "simple-mcp-1.0.0-rc.76.1-windows-x86_64-msvc.tar.gz",
+                "simple-mcp-1.0.0-rc.76.1-windows-x86_64-msvc.tar.gz.sha256"
+            ]
+        )
+        expect(match_tools_release_asset(rc76, "tools", "windows-x86_64", "release"))
+            .to_equal("simple-tools-1.0.0-rc.76.1-windows-x86_64-msvc.tar.gz")
+        expect(match_tools_release_asset(rc76, "mcp", "windows-x86_64", "release"))
+            .to_equal("simple-mcp-1.0.0-rc.76.1-windows-x86_64-msvc.tar.gz")
+        expect(match_tools_release_asset(rc76, "tools", "linux-x86_64", "release"))
+            .to_equal("")
+
+        val selected = select_tools_release_from_entries(
+            [rc76], "", "", "tools", "windows-x86_64", "release", SpmPrereleaseModeV1.Allow
+        )
+        match selected:
+            case Ok(picked):
+                expect(picked.0).to_equal("tools-1.0.0-rc.76.1")
+                expect(picked.2).to_equal("simple-tools-1.0.0-rc.76.1-windows-x86_64-msvc.tar.gz")
+            case Err(msg):
+                expect(msg).to_equal("")
+
+        val apps = available_tools_bundle_apps("tools")
+        expect(apps.contains("devhub")).to_equal(true)
+        expect(apps.contains("caret")).to_equal(true)
+        expect(apps.contains("cs")).to_equal(true)
+        expect(apps.contains("spm")).to_equal(true)
+
+    it "extracts CLI args cleanly across launcher, Windows backslash script paths, and already-stripped argv":
+        expect(extract_pkg_cli_args(["simple.exe", "pkg", "tools", "list", "--rc", "--limit=5"]))
+            .to_equal(["tools", "list", "--rc", "--limit=5"])
+        expect(extract_pkg_cli_args(["pkg", "tools", "list", "--rc"]))
+            .to_equal(["tools", "list", "--rc"])
+        expect(extract_pkg_cli_args(["C:\\dev\\simple.exe", "src\\app\\pkg\\main.spl", "tools", "list", "--rc"]))
+            .to_equal(["tools", "list", "--rc"])
+        expect(extract_pkg_cli_args(["simple.exe", "run", "src/app/pkg/main.spl", "--", "tools", "list", "--rc"]))
+            .to_equal(["tools", "list", "--rc"])
+        expect(extract_pkg_cli_args(["tools", "list", "--rc"]))
+            .to_equal(["tools", "list", "--rc"])
+
+        expect(extract_spm_cli_args(["simple.exe", "spm", "list", "--rc", "--limit=5"]))
+            .to_equal(["list", "--rc", "--limit=5"])
+        expect(extract_spm_cli_args(["C:\\tools\\spm.exe", "install", "spm", "--rc"]))
+            .to_equal(["install", "spm", "--rc"])
+        expect(extract_spm_cli_args(["C:\\dev\\simple.exe", "src\\app\\spm\\main.spl", "list", "--rc"]))
+            .to_equal(["list", "--rc"])
+        expect(extract_spm_cli_args(["simple.exe", "run", "src/app/spm/main.spl", "--", "list", "--rc"]))
+            .to_equal(["list", "--rc"])
+        expect(extract_spm_cli_args(["list", "--rc", "--limit=5"]))
+            .to_equal(["list", "--rc", "--limit=5"])
+
+    it "parses tag and installed app names from canonical SDN tools-install.sdn receipts":
+        val sample = "{tag: tools-1.0.0-rc.76.1, tools: [{name: caret.exe, path: p1}, {name: devhub.exe, path: p2}], version: 1.0.0-rc.76.1}"
+        val summary = parse_installed_receipt_summary(sample)
+        expect(summary.0).to_equal("tools-1.0.0-rc.76.1")
+        expect(summary.1).to_equal(["caret.exe", "devhub.exe"])

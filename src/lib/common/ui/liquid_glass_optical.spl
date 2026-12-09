@@ -1,0 +1,1284 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Optical Liquid Glass v2 ("Prism Hydro") Rendering Engine
+#
+# Pure-Simple, freestanding pixel-space glass pipeline providing:
+# - 3-pass O(1)/px separable sliding-window Gaussian blur (ROI-scoped, 0..48px)
+# - G2 Superellipse (n=4 squircle) SDF with 1.25px smoothstep AA
+# - Confined meniscus Snell refraction & subtle R/B dispersion (<= +/-1.5px)
+#   with 0px displacement in the interior text reading zone
+# - Provable WCAG 2.1 adaptive luminance & variance scrim solver
+# - Dual-angle Schlick Fresnel + calm pointer-reactive studio specular rim
+
+use common.animation.spring.{spring_exp_f64, spring_sqrt_f64}
+use common.ui.liquid_motion.{LiquidRippleWave, liquid_ripple_displacement_milli}
+
+val _LG_MAX_BLUR_RADIUS: i32 = 48
+val _LG_LN2: f64 = 0.6931471805599453
+
+struct LiquidGlassOpticalConfigV2:
+    framebuffer_width: i32
+    framebuffer_height: i32
+    x: i32
+    y: i32
+    width: i32
+    height: i32
+    corner_radius_px: i32
+    blur_radius_px: i32
+    bevel_px: i32
+    ior_milli: i32
+    dispersion_milli: i32
+    saturation_milli: i32
+    fresnel_milli: i32
+    specular_power: i32
+    surface_color: u32
+    surface_alpha_milli: i32
+    gradient_from: u32
+    gradient_to: u32
+    foreground_text_rgba: u32
+    min_contrast_milli: i32
+    dark_mode: bool
+    pointer_tilt_x_milli: i32
+    pointer_tilt_y_milli: i32
+    ripple_active: bool
+    ripple_cx: i32
+    ripple_cy: i32
+    ripple_elapsed_ms: i32
+
+struct LiquidGlassOpticalAuditV2:
+    pixels: [u32]
+    backdrop_luma_milli: i32
+    backdrop_variance_milli: i32
+    applied_scrim_alpha_milli: i32
+    realized_min_contrast_milli: i32
+    interior_max_displacement_px: i32
+    rim_max_displacement_px: i32
+
+struct AdaptiveScrimSolution:
+    applied_alpha_milli: i32
+    backdrop_luma_milli: i32
+    backdrop_variance_milli: i32
+    predicted_min_contrast_milli: i32
+
+struct LiquidBlurCache:
+    fb_w: i32
+    fb_h: i32
+    rx: i32
+    ry: i32
+    rw: i32
+    rh: i32
+    blur_radius_px: i32
+    backdrop_epoch: i64
+    blurred: [u32]
+    valid: bool
+
+fn liquid_blur_cache_empty() -> LiquidBlurCache:
+    LiquidBlurCache(
+        fb_w: 0,
+        fb_h: 0,
+        rx: 0,
+        ry: 0,
+        rw: 0,
+        rh: 0,
+        blur_radius_px: 0,
+        backdrop_epoch: -1,
+        blurred: [],
+        valid: false
+    )
+
+fn liquid_glass_config_dark(
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    min_contrast_milli: i32 = 7000
+) -> LiquidGlassOpticalConfigV2:
+    """Create dark-mode Prism Hydro Liquid Glass preset (Abyssal Prism)."""
+    LiquidGlassOpticalConfigV2(
+        framebuffer_width: fb_w,
+        framebuffer_height: fb_h,
+        x: x,
+        y: y,
+        width: w,
+        height: h,
+        corner_radius_px: 22,
+        blur_radius_px: 28,
+        bevel_px: 7,
+        ior_milli: 1480,
+        dispersion_milli: 28,
+        saturation_milli: 1900,
+        fresnel_milli: 780,
+        specular_power: 36,
+        surface_color: 0xFF0E172Au32,
+        surface_alpha_milli: 660,
+        gradient_from: 0xFF16223Cu32,
+        gradient_to: 0xFF0B1324u32,
+        foreground_text_rgba: 0xFFF1F5F9u32,
+        min_contrast_milli: min_contrast_milli,
+        dark_mode: true,
+        pointer_tilt_x_milli: 0,
+        pointer_tilt_y_milli: 0,
+        ripple_active: false,
+        ripple_cx: x + w / 2,
+        ripple_cy: y + h / 2,
+        ripple_elapsed_ms: 0
+    )
+
+fn liquid_glass_config_light(
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    min_contrast_milli: i32 = 7000
+) -> LiquidGlassOpticalConfigV2:
+    """Create light-mode Prism Hydro Liquid Glass preset (Crystal Daylight)."""
+    LiquidGlassOpticalConfigV2(
+        framebuffer_width: fb_w,
+        framebuffer_height: fb_h,
+        x: x,
+        y: y,
+        width: w,
+        height: h,
+        corner_radius_px: 22,
+        blur_radius_px: 28,
+        bevel_px: 7,
+        ior_milli: 1480,
+        dispersion_milli: 28,
+        saturation_milli: 1850,
+        fresnel_milli: 720,
+        specular_power: 36,
+        surface_color: 0xFFF8FBFFu32,
+        surface_alpha_milli: 720,
+        gradient_from: 0xFFFFFFFFu32,
+        gradient_to: 0xFFEAF3FFu32,
+        foreground_text_rgba: 0xFF0F172Au32,
+        min_contrast_milli: min_contrast_milli,
+        dark_mode: false,
+        pointer_tilt_x_milli: 0,
+        pointer_tilt_y_milli: 0,
+        ripple_active: false,
+        ripple_cx: x + w / 2,
+        ripple_cy: y + h / 2,
+        ripple_elapsed_ms: 0
+    )
+
+fn aqua_glass_config_light(
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    min_contrast_milli: i32 = 7000
+) -> LiquidGlassOpticalConfigV2:
+    """Create light-mode Clearwater Studio micro-satin preset (zero refraction)."""
+    LiquidGlassOpticalConfigV2(
+        framebuffer_width: fb_w,
+        framebuffer_height: fb_h,
+        x: x,
+        y: y,
+        width: w,
+        height: h,
+        corner_radius_px: 12,
+        blur_radius_px: 20,
+        bevel_px: 0,
+        ior_milli: 1000,
+        dispersion_milli: 0,
+        saturation_milli: 1400,
+        fresnel_milli: 320,
+        specular_power: 24,
+        surface_color: 0xFFF6F7FAu32,
+        surface_alpha_milli: 820,
+        gradient_from: 0xFFFAFBFEu32,
+        gradient_to: 0xFFECEEF4u32,
+        foreground_text_rgba: 0xFF1D1D1Fu32,
+        min_contrast_milli: min_contrast_milli,
+        dark_mode: false,
+        pointer_tilt_x_milli: 0,
+        pointer_tilt_y_milli: 0,
+        ripple_active: false,
+        ripple_cx: x + w / 2,
+        ripple_cy: y + h / 2,
+        ripple_elapsed_ms: 0
+    )
+
+fn aqua_glass_config_dark(
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    min_contrast_milli: i32 = 7000
+) -> LiquidGlassOpticalConfigV2:
+    """Create dark-mode Clearwater Pro Graphite micro-satin preset (zero refraction)."""
+    LiquidGlassOpticalConfigV2(
+        framebuffer_width: fb_w,
+        framebuffer_height: fb_h,
+        x: x,
+        y: y,
+        width: w,
+        height: h,
+        corner_radius_px: 12,
+        blur_radius_px: 22,
+        bevel_px: 0,
+        ior_milli: 1000,
+        dispersion_milli: 0,
+        saturation_milli: 1450,
+        fresnel_milli: 320,
+        specular_power: 24,
+        surface_color: 0xFF222327u32,
+        surface_alpha_milli: 800,
+        gradient_from: 0xFF2A2C32u32,
+        gradient_to: 0xFF1E1F23u32,
+        foreground_text_rgba: 0xFFF5F5F7u32,
+        min_contrast_milli: min_contrast_milli,
+        dark_mode: true,
+        pointer_tilt_x_milli: 0,
+        pointer_tilt_y_milli: 0,
+        ripple_active: false,
+        ripple_cx: x + w / 2,
+        ripple_cy: y + h / 2,
+        ripple_elapsed_ms: 0
+    )
+
+# ============================================================================
+# Scalar & Color Helpers (pure Simple, O(1) runtime math)
+# ============================================================================
+
+fn _min_i32(a: i32, b: i32) -> i32:
+    if a < b: a else: b
+
+fn _max_i32(a: i32, b: i32) -> i32:
+    if a > b: a else: b
+
+fn _clamp_i32(v: i32, lo: i32, hi: i32) -> i32:
+    if v < lo: return lo
+    if v > hi: return hi
+    v
+
+fn _lg_clamp_f64(v: f64, lo: f64, hi: f64) -> f64:
+    if v < lo: return lo
+    if v > hi: return hi
+    v
+
+fn _lg_abs_f64(v: f64) -> f64:
+    if v < 0.0: 0.0 - v else: v
+
+fn _lg_floor_i32(v: f64) -> i32:
+    val i = v.to_i32()
+    if v < i.to_f64(): i - 1 else: i
+
+fn _lg_round_u8_i32(v: f64) -> i32:
+    _clamp_i32((v + 0.5).to_i32(), 0, 255)
+
+fn _lg_ln_f64(x: f64) -> f64:
+    if x <= 0.0:
+        return -100.0
+    var m = x
+    var e = 0
+    while m >= 2.0:
+        m = m * 0.5
+        e = e + 1
+    while m < 1.0:
+        m = m * 2.0
+        e = e - 1
+    val z = (m - 1.0) / (m + 1.0)
+    val z2 = z * z
+    var term = z
+    var sum = 0.0
+    var k = 1
+    while k <= 25:
+        sum = sum + term / k.to_f64()
+        term = term * z2
+        k = k + 2
+    2.0 * sum + e.to_f64() * _LG_LN2
+
+fn _pow_pos(base: f64, exp_val: f64) -> f64:
+    if base <= 0.0:
+        return 0.0
+    if exp_val == 0.0:
+        return 1.0
+    spring_exp_f64(exp_val * _lg_ln_f64(base))
+
+fn _build_srgb_lut() -> [f64]:
+    var lut: [f64] = [0.0; 256]
+    var i = 0
+    while i < 256:
+        val c = i.to_f64() / 255.0
+        if c <= 0.04045:
+            lut[i] = c / 12.92
+        else:
+            val base = (c + 0.055) / 1.055
+            lut[i] = base * base * _pow_pos(base, 0.4)
+        i = i + 1
+    lut
+
+fn _pack_argb(a: i32, r: i32, g: i32, b: i32) -> u32:
+    val ca = _clamp_i32(a, 0, 255).to_u32()
+    val cr = _clamp_i32(r, 0, 255).to_u32()
+    val cg = _clamp_i32(g, 0, 255).to_u32()
+    val cb = _clamp_i32(b, 0, 255).to_u32()
+    (ca << 24) | (cr << 16) | (cg << 8) | cb
+
+fn _chan_a(px: u32) -> i32:
+    ((px >> 24) & 0xFFu32).to_i32()
+
+fn _chan_r(px: u32) -> i32:
+    ((px >> 16) & 0xFFu32).to_i32()
+
+fn _chan_g(px: u32) -> i32:
+    ((px >> 8) & 0xFFu32).to_i32()
+
+fn _chan_b(px: u32) -> i32:
+    (px & 0xFFu32).to_i32()
+
+fn _luma_from_rgb(r: i32, g: i32, b: i32, lut: [f64]) -> f64:
+    val lr = lut[_clamp_i32(r, 0, 255)]
+    val lg = lut[_clamp_i32(g, 0, 255)]
+    val lb = lut[_clamp_i32(b, 0, 255)]
+    0.2126 * lr + 0.7152 * lg + 0.0722 * lb
+
+fn _wcag_contrast_f64(l1: f64, l2: f64) -> f64:
+    val hi = if l1 > l2: l1 else: l2
+    val lo = if l1 < l2: l1 else: l2
+    (hi + 0.05) / (lo + 0.05)
+
+fn liquid_wcag_contrast_milli(px_a: u32, px_b: u32) -> i32:
+    """Compute exact WCAG 2.1 contrast ratio * 1000 between two ARGB pixels."""
+    val lut = _build_srgb_lut()
+    val la = _luma_from_rgb(_chan_r(px_a), _chan_g(px_a), _chan_b(px_a), lut)
+    val lb = _luma_from_rgb(_chan_r(px_b), _chan_g(px_b), _chan_b(px_b), lut)
+    (_wcag_contrast_f64(la, lb) * 1000.0).to_i32()
+
+# ============================================================================
+# 3-Pass Separable Sliding-Window Gaussian Blur (O(1)/px, ROI-Scoped)
+# ============================================================================
+
+fn _box_blur_h(
+    src_a: [i32], src_r: [i32], src_g: [i32], src_b: [i32],
+    dst_a: [i32], dst_r: [i32], dst_g: [i32], dst_b: [i32],
+    w: i32, h: i32, rad: i32
+):
+    val ksize = 2 * rad + 1
+    val half_k = ksize / 2
+    var row = 0
+    while row < h:
+        val off = row * w
+        var sa = 0
+        var sr = 0
+        var sg = 0
+        var sb = 0
+        var k = 0 - rad
+        while k <= rad:
+            val sx = _clamp_i32(k, 0, w - 1)
+            val sidx = off + sx
+            sa = sa + src_a[sidx]
+            sr = sr + src_r[sidx]
+            sg = sg + src_g[sidx]
+            sb = sb + src_b[sidx]
+            k = k + 1
+        dst_a[off] = (sa + half_k) / ksize
+        dst_r[off] = (sr + half_k) / ksize
+        dst_g[off] = (sg + half_k) / ksize
+        dst_b[off] = (sb + half_k) / ksize
+        var col = 1
+        while col < w:
+            val out_x = _clamp_i32(col - rad - 1, 0, w - 1)
+            val in_x = _clamp_i32(col + rad, 0, w - 1)
+            val out_i = off + out_x
+            val in_i = off + in_x
+            sa = sa - src_a[out_i] + src_a[in_i]
+            sr = sr - src_r[out_i] + src_r[in_i]
+            sg = sg - src_g[out_i] + src_g[in_i]
+            sb = sb - src_b[out_i] + src_b[in_i]
+            val dst_i = off + col
+            dst_a[dst_i] = (sa + half_k) / ksize
+            dst_r[dst_i] = (sr + half_k) / ksize
+            dst_g[dst_i] = (sg + half_k) / ksize
+            dst_b[dst_i] = (sb + half_k) / ksize
+            col = col + 1
+        row = row + 1
+
+fn _box_blur_v(
+    src_a: [i32], src_r: [i32], src_g: [i32], src_b: [i32],
+    dst_a: [i32], dst_r: [i32], dst_g: [i32], dst_b: [i32],
+    w: i32, h: i32, rad: i32
+):
+    val ksize = 2 * rad + 1
+    val half_k = ksize / 2
+    var col = 0
+    while col < w:
+        var sa = 0
+        var sr = 0
+        var sg = 0
+        var sb = 0
+        var k = 0 - rad
+        while k <= rad:
+            val sy = _clamp_i32(k, 0, h - 1)
+            val sidx = sy * w + col
+            sa = sa + src_a[sidx]
+            sr = sr + src_r[sidx]
+            sg = sg + src_g[sidx]
+            sb = sb + src_b[sidx]
+            k = k + 1
+        dst_a[col] = (sa + half_k) / ksize
+        dst_r[col] = (sr + half_k) / ksize
+        dst_g[col] = (sg + half_k) / ksize
+        dst_b[col] = (sb + half_k) / ksize
+        var row = 1
+        while row < h:
+            val out_y = _clamp_i32(row - rad - 1, 0, h - 1)
+            val in_y = _clamp_i32(row + rad, 0, h - 1)
+            val out_i = out_y * w + col
+            val in_i = in_y * w + col
+            sa = sa - src_a[out_i] + src_a[in_i]
+            sr = sr - src_r[out_i] + src_r[in_i]
+            sg = sg - src_g[out_i] + src_g[in_i]
+            sb = sb - src_b[out_i] + src_b[in_i]
+            val dst_i = row * w + col
+            dst_a[dst_i] = (sa + half_k) / ksize
+            dst_r[dst_i] = (sr + half_k) / ksize
+            dst_g[dst_i] = (sg + half_k) / ksize
+            dst_b[dst_i] = (sb + half_k) / ksize
+            row = row + 1
+        col = col + 1
+
+fn _blur_pass_radii(radius_px: i32) -> (i32, i32, i32):
+    val r = _clamp_i32(radius_px, 1, _LG_MAX_BLUR_RADIUS)
+    if r == 1:
+        return (1, 1, 1)
+    val total = r + (r + 2) / 2
+    val r0 = (total + 2) / 3
+    val r1 = (total + 1) / 3
+    val r2 = _max_i32(1, total / 3)
+    (r0, r1, r2)
+
+fn liquid_blur_region_3pass(
+    backdrop: [u32],
+    fb_w: i32,
+    fb_h: i32,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    radius_px: i32
+) -> [u32]:
+    """O(1)/px 3-pass separable sliding-window Gaussian blur over a padded ROI."""
+    if fb_w <= 0 or fb_h <= 0 or rw <= 0 or rh <= 0 or radius_px <= 0:
+        return backdrop
+    if backdrop.len() < fb_w * fb_h:
+        return backdrop
+    val dst_x0 = _max_i32(0, rx)
+    val dst_y0 = _max_i32(0, ry)
+    val dst_x1 = _min_i32(fb_w, rx + rw)
+    val dst_y1 = _min_i32(fb_h, ry + rh)
+    if dst_x0 >= dst_x1 or dst_y0 >= dst_y1:
+        return backdrop
+
+    val (r0, r1, r2) = _blur_pass_radii(radius_px)
+    val pad = _min_i32(r0 + r1 + r2, _LG_MAX_BLUR_RADIUS + 24)
+    val roi_x0 = _max_i32(0, dst_x0 - pad)
+    val roi_y0 = _max_i32(0, dst_y0 - pad)
+    val roi_x1 = _min_i32(fb_w, dst_x1 + pad)
+    val roi_y1 = _min_i32(fb_h, dst_y1 + pad)
+    val roi_w = roi_x1 - roi_x0
+    val roi_h = roi_y1 - roi_y0
+    val roi_n = roi_w * roi_h
+
+    var buf_a: [i32] = [0i32; roi_n]
+    var buf_r: [i32] = [0i32; roi_n]
+    var buf_g: [i32] = [0i32; roi_n]
+    var buf_b: [i32] = [0i32; roi_n]
+    var tmp_a: [i32] = [0i32; roi_n]
+    var tmp_r: [i32] = [0i32; roi_n]
+    var tmp_g: [i32] = [0i32; roi_n]
+    var tmp_b: [i32] = [0i32; roi_n]
+
+    var py = roi_y0
+    while py < roi_y1:
+        val src_row = py * fb_w
+        val dst_row = (py - roi_y0) * roi_w
+        var px = roi_x0
+        while px < roi_x1:
+            val pxv = backdrop[src_row + px]
+            val idx = dst_row + (px - roi_x0)
+            buf_a[idx] = _chan_a(pxv)
+            buf_r[idx] = _chan_r(pxv)
+            buf_g[idx] = _chan_g(pxv)
+            buf_b[idx] = _chan_b(pxv)
+            px = px + 1
+        py = py + 1
+
+    _box_blur_h(buf_a, buf_r, buf_g, buf_b, tmp_a, tmp_r, tmp_g, tmp_b, roi_w, roi_h, r0)
+    _box_blur_v(tmp_a, tmp_r, tmp_g, tmp_b, buf_a, buf_r, buf_g, buf_b, roi_w, roi_h, r0)
+    _box_blur_h(buf_a, buf_r, buf_g, buf_b, tmp_a, tmp_r, tmp_g, tmp_b, roi_w, roi_h, r1)
+    _box_blur_v(tmp_a, tmp_r, tmp_g, tmp_b, buf_a, buf_r, buf_g, buf_b, roi_w, roi_h, r1)
+    _box_blur_h(buf_a, buf_r, buf_g, buf_b, tmp_a, tmp_r, tmp_g, tmp_b, roi_w, roi_h, r2)
+    _box_blur_v(tmp_a, tmp_r, tmp_g, tmp_b, buf_a, buf_r, buf_g, buf_b, roi_w, roi_h, r2)
+
+    var out = backdrop
+    py = dst_y0
+    while py < dst_y1:
+        val fb_row = py * fb_w
+        val roi_row = (py - roi_y0) * roi_w
+        var px = dst_x0
+        while px < dst_x1:
+            val ri = roi_row + (px - roi_x0)
+            out[fb_row + px] = _pack_argb(buf_a[ri], buf_r[ri], buf_g[ri], buf_b[ri])
+            px = px + 1
+        py = py + 1
+    out
+
+# ============================================================================
+# Bilinear Backdrop Sampler & G2 Superellipse SDF
+# ============================================================================
+
+fn liquid_sample_bilinear_argb(
+    pixels: [u32],
+    w: i32,
+    h: i32,
+    fx: f64,
+    fy: f64
+) -> u32:
+    """Clamped bilinear interpolation of ARGB8888 pixels at subpixel (fx, fy)."""
+    if w <= 0 or h <= 0 or pixels.len() < w * h:
+        return 0u32
+    val max_x = (w - 1).to_f64()
+    val max_y = (h - 1).to_f64()
+    val cx = _lg_clamp_f64(fx, 0.0, max_x)
+    val cy = _lg_clamp_f64(fy, 0.0, max_y)
+    val x0 = _lg_floor_i32(cx)
+    val y0 = _lg_floor_i32(cy)
+    val x1 = _min_i32(x0 + 1, w - 1)
+    val y1 = _min_i32(y0 + 1, h - 1)
+    val tx = cx - x0.to_f64()
+    val ty = cy - y0.to_f64()
+    val w00 = (1.0 - tx) * (1.0 - ty)
+    val w10 = tx * (1.0 - ty)
+    val w01 = (1.0 - tx) * ty
+    val w11 = tx * ty
+    val p00 = pixels[y0 * w + x0]
+    val p10 = pixels[y0 * w + x1]
+    val p01 = pixels[y1 * w + x0]
+    val p11 = pixels[y1 * w + x1]
+    val a = _chan_a(p00).to_f64() * w00 + _chan_a(p10).to_f64() * w10 + _chan_a(p01).to_f64() * w01 + _chan_a(p11).to_f64() * w11
+    val r = _chan_r(p00).to_f64() * w00 + _chan_r(p10).to_f64() * w10 + _chan_r(p01).to_f64() * w01 + _chan_r(p11).to_f64() * w11
+    val g = _chan_g(p00).to_f64() * w00 + _chan_g(p10).to_f64() * w10 + _chan_g(p01).to_f64() * w01 + _chan_g(p11).to_f64() * w11
+    val b = _chan_b(p00).to_f64() * w00 + _chan_b(p10).to_f64() * w10 + _chan_b(p01).to_f64() * w01 + _chan_b(p11).to_f64() * w11
+    _pack_argb(_lg_round_u8_i32(a), _lg_round_u8_i32(r), _lg_round_u8_i32(g), _lg_round_u8_i32(b))
+
+fn _squircle_sdf_and_normal(
+    px_f: f64,
+    py_f: f64,
+    cx: f64,
+    cy: f64,
+    hx: f64,
+    hy: f64,
+    r: f64
+) -> (f64, f64, f64):
+    """Normalized n=4 G2 superellipse signed distance and outward unit normal."""
+    val dx = px_f - cx
+    val dy = py_f - cy
+    val sx = if dx < 0.0: -1.0 else: 1.0
+    val sy = if dy < 0.0: -1.0 else: 1.0
+    val ax = _lg_abs_f64(dx)
+    val ay = _lg_abs_f64(dy)
+    val qx = ax - (hx - r)
+    val qy = ay - (hy - r)
+
+    if qx > 0.0 and qy > 0.0 and r > 0.0:
+        val u = qx / r
+        val v = qy / r
+        val u2 = u * u
+        val v2 = v * v
+        val s4 = u2 * u2 + v2 * v2
+        if s4 > 1.0e-12:
+            val s2 = spring_sqrt_f64(s4)
+            val g = spring_sqrt_f64(s2)
+            val gx_raw = u * u2
+            val gy_raw = v * v2
+            val g_norm = spring_sqrt_f64(gx_raw * gx_raw + gy_raw * gy_raw)
+            val grad_scale = if g_norm > 1.0e-9: g_norm / (s2 * g) else: 1.0
+            val dist = r * (g - 1.0) / grad_scale
+            val inv_gn = if g_norm > 1.0e-9: 1.0 / g_norm else: 1.0
+            return (dist, sx * gx_raw * inv_gn, sy * gy_raw * inv_gn)
+        return (0.0 - r, sx * 0.70710678, sy * 0.70710678)
+
+    if qx >= qy:
+        return (qx - r, sx, 0.0)
+    (qy - r, 0.0, sy)
+
+fn _smoothstep_aa(dist: f64) -> f64:
+    val t = _lg_clamp_f64((0.625 - dist) / 1.25, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+
+# ============================================================================
+# Provable WCAG 2.1 Adaptive Luminance & Variance Scrim Solver
+# ============================================================================
+
+fn _apply_saturation_rgb(r: i32, g: i32, b: i32, sat_scale: f64) -> (i32, i32, i32):
+    if _lg_abs_f64(sat_scale - 1.0) < 0.001:
+        return (r, g, b)
+    val luma = 0.299 * r.to_f64() + 0.587 * g.to_f64() + 0.114 * b.to_f64()
+    val sr = _lg_round_u8_i32(luma + (r.to_f64() - luma) * sat_scale)
+    val sg = _lg_round_u8_i32(luma + (g.to_f64() - luma) * sat_scale)
+    val sb = _lg_round_u8_i32(luma + (b.to_f64() - luma) * sat_scale)
+    (sr, sg, sb)
+
+fn _composite_scrim_rgb(
+    br: i32, bg: i32, bb: i32,
+    tr: i32, tg: i32, tb: i32,
+    alpha_milli: i32
+) -> (i32, i32, i32):
+    val a = _clamp_i32(alpha_milli, 0, 1000).to_f64() / 1000.0
+    val inv = 1.0 - a
+    val r = _lg_round_u8_i32(br.to_f64() * inv + tr.to_f64() * a)
+    val g = _lg_round_u8_i32(bg.to_f64() * inv + tg.to_f64() * a)
+    val b = _lg_round_u8_i32(bb.to_f64() * inv + tb.to_f64() * a)
+    (r, g, b)
+
+fn _compute_row_scrim_tint(
+    config: LiquidGlassOpticalConfigV2,
+    row_t: f64,
+    fg_luma: f64,
+    lut: [f64]
+) -> (i32, i32, i32):
+    val gr = _chan_r(config.gradient_from).to_f64() * (1.0 - row_t) + _chan_r(config.gradient_to).to_f64() * row_t
+    val gg = _chan_g(config.gradient_from).to_f64() * (1.0 - row_t) + _chan_g(config.gradient_to).to_f64() * row_t
+    val gb = _chan_b(config.gradient_from).to_f64() * (1.0 - row_t) + _chan_b(config.gradient_to).to_f64() * row_t
+    val br = _lg_round_u8_i32(_chan_r(config.surface_color).to_f64() * 0.72 + gr * 0.28)
+    val bg = _lg_round_u8_i32(_chan_g(config.surface_color).to_f64() * 0.72 + gg * 0.28)
+    val bb = _lg_round_u8_i32(_chan_b(config.surface_color).to_f64() * 0.72 + gb * 0.28)
+
+    val req_cr = config.min_contrast_milli.to_f64() / 1000.0
+    val cur_cr = _wcag_contrast_f64(_luma_from_rgb(br, bg, bb, lut), fg_luma)
+    if cur_cr >= req_cr:
+        return (br, bg, bb)
+
+    # Pull toward contrast-safe neutral anchor only if configured tint itself falls short.
+    val anchor = if fg_luma > 0.18: 8 else: 250
+    var pull = 10
+    while pull <= 100:
+        val f = pull.to_f64() / 100.0
+        val nr = _lg_round_u8_i32(br.to_f64() * (1.0 - f) + anchor.to_f64() * f)
+        val ng = _lg_round_u8_i32(bg.to_f64() * (1.0 - f) + anchor.to_f64() * f)
+        val nb = _lg_round_u8_i32(bb.to_f64() * (1.0 - f) + anchor.to_f64() * f)
+        if _wcag_contrast_f64(_luma_from_rgb(nr, ng, nb, lut), fg_luma) >= req_cr:
+            return (nr, ng, nb)
+        pull = pull + 10
+    (anchor, anchor, anchor)
+
+fn liquid_solve_adaptive_scrim(
+    blurred: [u32],
+    fb_w: i32,
+    fb_h: i32,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    config: LiquidGlassOpticalConfigV2
+) -> AdaptiveScrimSolution:
+    """Measure local luma + variance and solve minimum scrim alpha guaranteeing min_contrast_milli."""
+    val lut = _build_srgb_lut()
+    val fg_luma = _luma_from_rgb(
+        _chan_r(config.foreground_text_rgba),
+        _chan_g(config.foreground_text_rgba),
+        _chan_b(config.foreground_text_rgba),
+        lut
+    )
+    if fb_w <= 0 or fb_h <= 0 or blurred.len() < fb_w * fb_h or rw <= 0 or rh <= 0:
+        return AdaptiveScrimSolution(
+            applied_alpha_milli: _clamp_i32(config.surface_alpha_milli, 0, 1000),
+            backdrop_luma_milli: 0,
+            backdrop_variance_milli: 0,
+            predicted_min_contrast_milli: 21000
+        )
+
+    val x0 = _max_i32(0, rx)
+    val y0 = _max_i32(0, ry)
+    val x1 = _min_i32(fb_w, rx + rw)
+    val y1 = _min_i32(fb_h, ry + rh)
+    if x0 >= x1 or y0 >= y1:
+        return AdaptiveScrimSolution(
+            applied_alpha_milli: _clamp_i32(config.surface_alpha_milli, 0, 1000),
+            backdrop_luma_milli: 0,
+            backdrop_variance_milli: 0,
+            predicted_min_contrast_milli: 21000
+        )
+
+    val sat_scale = _lg_clamp_f64(config.saturation_milli.to_f64() / 1000.0, 0.0, 2.5)
+    var sum_l = 0.0
+    var sum_l2 = 0.0
+    var count = 0
+    var worst_r = 0
+    var worst_g = 0
+    var worst_b = 0
+    var worst_row = y0
+    var worst_cr = 1.0e9
+
+    var py = y0
+    while py < y1:
+        val row_off = py * fb_w
+        var px = x0
+        while px < x1:
+            val p = blurred[row_off + px]
+            val (sr, sg, sb) = _apply_saturation_rgb(_chan_r(p), _chan_g(p), _chan_b(p), sat_scale)
+            val luma = _luma_from_rgb(sr, sg, sb, lut)
+            sum_l = sum_l + luma
+            sum_l2 = sum_l2 + luma * luma
+            count = count + 1
+            val cr = _wcag_contrast_f64(luma, fg_luma)
+            if cr < worst_cr:
+                worst_cr = cr
+                worst_r = sr
+                worst_g = sg
+                worst_b = sb
+                worst_row = py
+            px = px + 1
+        py = py + 1
+
+    val mean_l = sum_l / count.to_f64()
+    val raw_var = (sum_l2 / count.to_f64()) - mean_l * mean_l
+    val variance = if raw_var > 0.0: raw_var else: 0.0
+    val mean_milli = (mean_l * 1000.0 + 0.5).to_i32()
+    val var_milli = (variance * 1000.0 + 0.5).to_i32()
+
+    val base_alpha = _clamp_i32(config.surface_alpha_milli, 0, 1000)
+    val var_boost = _min_i32(180, (var_milli * 2) / 3)
+    val floor_alpha = _clamp_i32(base_alpha + var_boost, 0, 1000)
+    val target_cr = config.min_contrast_milli.to_f64() / 1000.0
+
+    val denom_h = if config.height > 1: (config.height - 1).to_f64() else: 1.0
+    val worst_row_t = _lg_clamp_f64((worst_row - config.y).to_f64() / denom_h, 0.0, 1.0)
+    val (tr_w, tg_w, tb_w) = _compute_row_scrim_tint(config, worst_row_t, fg_luma, lut)
+
+    # First binary search on the worst saturated pixel, then verify every pixel in ROI.
+    var lo = floor_alpha
+    var hi = 1000
+    var solved = 1000
+    while lo <= hi:
+        val mid = (lo + hi) / 2
+        val (cr_p, cg_p, cb_p) = _composite_scrim_rgb(worst_r, worst_g, worst_b, tr_w, tg_w, tb_w, mid)
+        val mid_cr = _wcag_contrast_f64(_luma_from_rgb(cr_p, cg_p, cb_p, lut), fg_luma)
+        if mid_cr >= target_cr:
+            solved = mid
+            hi = mid - 1
+        else:
+            lo = mid + 1
+
+    # Row gradient tints vary slightly by row; scan all pixels to guarantee exact post-quantization floor.
+    while solved < 1000:
+        var all_ok = true
+        py = y0
+        while py < y1 and all_ok:
+            val rt = _lg_clamp_f64((py - config.y).to_f64() / denom_h, 0.0, 1.0)
+            val (tr, tg, tb) = _compute_row_scrim_tint(config, rt, fg_luma, lut)
+            val row_off = py * fb_w
+            var px = x0
+            while px < x1:
+                val p = blurred[row_off + px]
+                val (sr, sg, sb) = _apply_saturation_rgb(_chan_r(p), _chan_g(p), _chan_b(p), sat_scale)
+                val (fr, fg_c, fb_c) = _composite_scrim_rgb(sr, sg, sb, tr, tg, tb, solved)
+                val c_px = _wcag_contrast_f64(_luma_from_rgb(fr, fg_c, fb_c, lut), fg_luma)
+                if c_px < target_cr:
+                    all_ok = false
+                    break
+                px = px + 1
+            py = py + 1
+        if all_ok:
+            break
+        solved = _min_i32(1000, solved + 5)
+
+    # Measure realized minimum contrast at the solved alpha.
+    var pred_min_cr = 1.0e9
+    py = y0
+    while py < y1:
+        val rt = _lg_clamp_f64((py - config.y).to_f64() / denom_h, 0.0, 1.0)
+        val (tr, tg, tb) = _compute_row_scrim_tint(config, rt, fg_luma, lut)
+        val row_off = py * fb_w
+        var px = x0
+        while px < x1:
+            val p = blurred[row_off + px]
+            val (sr, sg, sb) = _apply_saturation_rgb(_chan_r(p), _chan_g(p), _chan_b(p), sat_scale)
+            val (fr, fg_c, fb_c) = _composite_scrim_rgb(sr, sg, sb, tr, tg, tb, solved)
+            val c_px = _wcag_contrast_f64(_luma_from_rgb(fr, fg_c, fb_c, lut), fg_luma)
+            if c_px < pred_min_cr:
+                pred_min_cr = c_px
+            px = px + 1
+        py = py + 1
+
+    AdaptiveScrimSolution(
+        applied_alpha_milli: solved,
+        backdrop_luma_milli: mean_milli,
+        backdrop_variance_milli: var_milli,
+        predicted_min_contrast_milli: (pred_min_cr * 1000.0).to_i32()
+    )
+
+# ============================================================================
+# Optical Liquid Glass v2 Main Compositor Pass
+# ============================================================================
+
+fn _schlick_fresnel(nz: f64, eta: f64) -> f64:
+    val num = eta - 1.0
+    val den = eta + 1.0
+    val r0 = if den > 1.0e-6: (num / den) * (num / den) else: 0.0
+    val one_minus = _lg_clamp_f64(1.0 - nz, 0.0, 1.0)
+    val om2 = one_minus * one_minus
+    r0 + (1.0 - r0) * om2 * om2 * one_minus
+
+fn liquid_glass_render_v2(
+    backdrop: [u32],
+    config: LiquidGlassOpticalConfigV2
+) -> LiquidGlassOpticalAuditV2:
+    """Render Optical Liquid Glass v2 over backdrop and return rendered pixels + WCAG/refraction audit."""
+    val fb_w = config.framebuffer_width
+    val fb_h = config.framebuffer_height
+    if fb_w <= 0 or fb_h <= 0 or config.width <= 0 or config.height <= 0 or backdrop.len() < fb_w * fb_h:
+        return LiquidGlassOpticalAuditV2(
+            pixels: backdrop,
+            backdrop_luma_milli: 0,
+            backdrop_variance_milli: 0,
+            applied_scrim_alpha_milli: 0,
+            realized_min_contrast_milli: 21000,
+            interior_max_displacement_px: 0,
+            rim_max_displacement_px: 0
+        )
+
+    val min_dim = _min_i32(config.width, config.height)
+    val eff_r = _clamp_i32(config.corner_radius_px, 0, min_dim / 2).to_f64()
+    val eff_bevel_i = if config.bevel_px <= 0:
+        0
+    elif config.bevel_px * 2 >= min_dim:
+        _max_i32(1, min_dim / 2 - 1)
+    else:
+        config.bevel_px
+    val eff_bevel = eff_bevel_i.to_f64()
+
+    val eta = _lg_clamp_f64(config.ior_milli.to_f64() / 1000.0, 1.0, 2.5)
+    val disp_norm = _lg_clamp_f64(config.dispersion_milli.to_f64() / 1000.0, 0.0, 1.0)
+    val sat_scale = _lg_clamp_f64(config.saturation_milli.to_f64() / 1000.0, 0.0, 2.5)
+    val fresnel_scale = _lg_clamp_f64(config.fresnel_milli.to_f64() / 1000.0, 0.0, 2.0)
+    val spec_pow = _clamp_i32(config.specular_power, 2, 128).to_f64()
+
+    # Blur a slightly expanded box so rim refraction never samples unblurred boundary edges.
+    val refract_reach = (eff_bevel * (eta - 1.0) + 3.0).to_i32()
+    val blurred = liquid_blur_region_3pass(
+        backdrop, fb_w, fb_h,
+        config.x - refract_reach,
+        config.y - refract_reach,
+        config.width + 2 * refract_reach,
+        config.height + 2 * refract_reach,
+        config.blur_radius_px
+    )
+
+    val scrim = liquid_solve_adaptive_scrim(
+        blurred, fb_w, fb_h,
+        config.x, config.y, config.width, config.height, config
+    )
+
+    val lut = _build_srgb_lut()
+    val fg_luma = _luma_from_rgb(
+        _chan_r(config.foreground_text_rgba),
+        _chan_g(config.foreground_text_rgba),
+        _chan_b(config.foreground_text_rgba),
+        lut
+    )
+
+    # Studio lights tilted gently by calm pointer tilt (clamped +/-0.15).
+    val tx_tilt = _lg_clamp_f64(config.pointer_tilt_x_milli.to_f64() / 1000.0, -0.15, 0.15)
+    val ty_tilt = _lg_clamp_f64(config.pointer_tilt_y_milli.to_f64() / 1000.0, -0.15, 0.15)
+    val l1x_r = -0.55 + tx_tilt
+    val l1y_r = -0.75 + ty_tilt
+    val l1z_r = 0.36
+    val l1_inv = 1.0 / spring_sqrt_f64(l1x_r * l1x_r + l1y_r * l1y_r + l1z_r * l1z_r)
+    val l1x = l1x_r * l1_inv
+    val l1y = l1y_r * l1_inv
+    val l1z = l1z_r * l1_inv
+
+    val l2x_r = 0.50 + tx_tilt * 0.5
+    val l2y_r = 0.70 + ty_tilt * 0.5
+    val l2z_r = 0.51
+    val l2_inv = 1.0 / spring_sqrt_f64(l2x_r * l2x_r + l2y_r * l2y_r + l2z_r * l2z_r)
+    val l2x = l2x_r * l2_inv
+    val l2y = l2y_r * l2_inv
+    val l2z = l2z_r * l2_inv
+
+    # Halfway vectors H = normalize(L + V) with view V = (0, 0, 1).
+    val h1_inv = 1.0 / spring_sqrt_f64(l1x * l1x + l1y * l1y + (l1z + 1.0) * (l1z + 1.0))
+    val h1x = l1x * h1_inv
+    val h1y = l1y * h1_inv
+    val h1z = (l1z + 1.0) * h1_inv
+
+    val h2_inv = 1.0 / spring_sqrt_f64(l2x * l2x + l2y * l2y + (l2z + 1.0) * (l2z + 1.0))
+    val h2x = l2x * h2_inv
+    val h2y = l2y * h2_inv
+    val h2z = (l2z + 1.0) * h2_inv
+
+    val ripple_wave = LiquidRippleWave(
+        origin_x: config.ripple_cx,
+        origin_y: config.ripple_cy,
+        elapsed_ms: config.ripple_elapsed_ms,
+        duration_ms: 460,
+        amplitude_milli: 1000,
+        active: config.ripple_active
+    )
+
+    val cx = config.x.to_f64() + 0.5 * config.width.to_f64()
+    val cy = config.y.to_f64() + 0.5 * config.height.to_f64()
+    val hx = 0.5 * config.width.to_f64()
+    val hy = 0.5 * config.height.to_f64()
+    val denom_h = if config.height > 1: (config.height - 1).to_f64() else: 1.0
+
+    val x0 = _max_i32(0, config.x - 1)
+    val y0 = _max_i32(0, config.y - 1)
+    val x1 = _min_i32(fb_w, config.x + config.width + 1)
+    val y1 = _min_i32(fb_h, config.y + config.height + 1)
+
+    # Interior O(1)/px fast-path bounds: pixels strictly inside this rectangle
+    # are guaranteed sdf <= -eff_bevel (cov == 1.0, 0px refraction, 0 Fresnel),
+    # bypassing per-pixel SDF hypot/Snell/dispersion math for near-zero delay.
+    val fast_margin = _max_i32(eff_r.to_i32(), eff_bevel_i) + 2
+    val inner_x0 = config.x + fast_margin
+    val inner_y0 = config.y + fast_margin
+    val inner_x1 = config.x + config.width - fast_margin
+    val inner_y1 = config.y + config.height - fast_margin
+    val can_fast_interior = (not config.ripple_active) and (inner_x0 < inner_x1) and (inner_y0 < inner_y1)
+
+    var out = backdrop
+    var interior_max_disp = 0.0
+    var rim_max_disp = 0.0
+    var min_reading_cr = 1.0e9
+    var has_reading_px = false
+    var min_any_cr = 1.0e9
+    var has_any_px = false
+
+    var py = y0
+    while py < y1:
+        val row_t = _lg_clamp_f64((py - config.y).to_f64() / denom_h, 0.0, 1.0)
+        val (tr, tg, tb) = _compute_row_scrim_tint(config, row_t, fg_luma, lut)
+        val fb_row = py * fb_w
+        val row_in_fast = can_fast_interior and (py >= inner_y0) and (py < inner_y1)
+        var px = x0
+        while px < x1:
+            if row_in_fast and px >= inner_x0 and px < inner_x1:
+                val exact_p = blurred[fb_row + px]
+                val (sr, sg, sb) = _apply_saturation_rgb(_chan_r(exact_p), _chan_g(exact_p), _chan_b(exact_p), sat_scale)
+                val (gr, gg, gb) = _composite_scrim_rgb(sr, sg, sb, tr, tg, tb, scrim.applied_alpha_milli)
+                val px_cr = _wcag_contrast_f64(_luma_from_rgb(gr, gg, gb, lut), fg_luma)
+                has_reading_px = true
+                if px_cr < min_reading_cr:
+                    min_reading_cr = px_cr
+                out[fb_row + px] = _pack_argb(255, gr, gg, gb)
+                px = px + 1
+                continue
+            val (dist, gx, gy) = _squircle_sdf_and_normal(
+                px.to_f64() + 0.5, py.to_f64() + 0.5,
+                cx, cy, hx, hy, eff_r
+            )
+            val cov = _smoothstep_aa(dist)
+            if cov > 0.0:
+                val is_interior = dist <= (0.0 - eff_bevel)
+                val is_meniscus = (not is_interior) and (dist < 0.0) and (eff_bevel > 0.0)
+
+                var shift_px = 0.0
+                var disp_px = 0.0
+                var slope = 0.0
+                if is_meniscus:
+                    val tau = _lg_clamp_f64((0.0 - dist) / eff_bevel, 0.0, 1.0)
+                    slope = (1.0 - tau) * (1.0 - tau)
+                    shift_px = eff_bevel * (eta - 1.0) * 0.85 * slope
+                    disp_px = disp_norm * 1.5 * slope
+
+                var rx_off = 0.0
+                var ry_off = 0.0
+                if config.ripple_active:
+                    val r_milli = liquid_ripple_displacement_milli(ripple_wave, px, py)
+                    val rdx = (px - config.ripple_cx).to_f64()
+                    val rdy = (py - config.ripple_cy).to_f64()
+                    val rlen = spring_sqrt_f64(rdx * rdx + rdy * rdy)
+                    val mag = (r_milli.to_f64() / 1000.0) * 1.2
+                    if rlen > 1.0e-5:
+                        rx_off = (rdx / rlen) * mag
+                        ry_off = (rdy / rlen) * mag
+
+                val sx = px.to_f64() - shift_px * gx + rx_off
+                val sy = py.to_f64() - shift_px * gy + ry_off
+                val total_disp = spring_sqrt_f64((sx - px.to_f64()) * (sx - px.to_f64()) + (sy - py.to_f64()) * (sy - py.to_f64())) + disp_px
+
+                if is_interior:
+                    if total_disp > interior_max_disp:
+                        interior_max_disp = total_disp
+                elif is_meniscus:
+                    if total_disp > rim_max_disp:
+                        rim_max_disp = total_disp
+
+                # Sample backdrop (0px interior displacement uses exact blurred pixel directly).
+                var br = 0
+                var bg_c = 0
+                var bb = 0
+                if is_interior and not config.ripple_active:
+                    val exact_p = blurred[fb_row + px]
+                    br = _chan_r(exact_p)
+                    bg_c = _chan_g(exact_p)
+                    bb = _chan_b(exact_p)
+                elif disp_px > 0.001:
+                    val pr = liquid_sample_bilinear_argb(blurred, fb_w, fb_h, sx + disp_px * gx, sy + disp_px * gy)
+                    val pg = liquid_sample_bilinear_argb(blurred, fb_w, fb_h, sx, sy)
+                    val pb = liquid_sample_bilinear_argb(blurred, fb_w, fb_h, sx - disp_px * gx, sy - disp_px * gy)
+                    br = _chan_r(pr)
+                    bg_c = _chan_g(pg)
+                    bb = _chan_b(pb)
+                else:
+                    val pg = liquid_sample_bilinear_argb(blurred, fb_w, fb_h, sx, sy)
+                    br = _chan_r(pg)
+                    bg_c = _chan_g(pg)
+                    bb = _chan_b(pg)
+
+                val (sr, sg, sb) = _apply_saturation_rgb(br, bg_c, bb, sat_scale)
+                var (gr, gg, gb) = _composite_scrim_rgb(sr, sg, sb, tr, tg, tb, scrim.applied_alpha_milli)
+
+                # Dual-angle Schlick Fresnel + studio specular highlight strictly on outer rim bevel.
+                if not is_interior and eff_bevel > 0.0:
+                    val rim_tau = _lg_clamp_f64((0.0 - dist) / eff_bevel, 0.0, 1.0)
+                    val rim_weight = (1.0 - rim_tau) * (1.0 - rim_tau)
+                    val nx3 = gx * (0.78 * rim_weight)
+                    val ny3 = gy * (0.78 * rim_weight)
+                    val nz2 = _lg_clamp_f64(1.0 - nx3 * nx3 - ny3 * ny3, 0.05, 1.0)
+                    val nz3 = spring_sqrt_f64(nz2)
+                    val fres = _schlick_fresnel(nz3, eta) * fresnel_scale * rim_weight
+                    val ndh1 = _lg_clamp_f64(nx3 * h1x + ny3 * h1y + nz3 * h1z, 0.0, 1.0)
+                    val ndh2 = _lg_clamp_f64(nx3 * h2x + ny3 * h2y + nz3 * h2z, 0.0, 1.0)
+                    val spec1 = _pow_pos(ndh1, spec_pow) * 0.85 * rim_weight
+                    val spec2 = _pow_pos(ndh2, spec_pow * 0.75) * 0.32 * rim_weight
+                    val hairline = if dist >= -1.4 and dist <= 0.1: 0.22 else: 0.0
+                    val highlight_warm = _lg_clamp_f64(fres * 0.45 + spec1 + hairline * (if gx + gy < 0.0: 1.0 else: 0.35), 0.0, 0.85)
+                    val highlight_cool = _lg_clamp_f64(spec2 + fres * 0.15, 0.0, 0.55)
+                    val gr_w = gr.to_f64() + (255.0 - gr.to_f64()) * highlight_warm
+                    val gg_w = gg.to_f64() + (255.0 - gg.to_f64()) * highlight_warm
+                    val gb_w = gb.to_f64() + (255.0 - gb.to_f64()) * highlight_warm
+                    val cool_r = if gr_w < 220.0: 220.0 - gr_w else: 0.0
+                    val cool_g = if gg_w < 238.0: 238.0 - gg_w else: 0.0
+                    val cool_b = if gb_w < 255.0: 255.0 - gb_w else: 0.0
+                    gr = _lg_round_u8_i32(gr_w + cool_r * highlight_cool)
+                    gg = _lg_round_u8_i32(gg_w + cool_g * highlight_cool)
+                    gb = _lg_round_u8_i32(gb_w + cool_b * highlight_cool)
+
+                if is_interior and cov >= 0.999:
+                    val px_cr = _wcag_contrast_f64(_luma_from_rgb(gr, gg, gb, lut), fg_luma)
+                    has_reading_px = true
+                    if px_cr < min_reading_cr:
+                        min_reading_cr = px_cr
+                elif cov >= 0.999:
+                    val px_cr = _wcag_contrast_f64(_luma_from_rgb(gr, gg, gb, lut), fg_luma)
+                    has_any_px = true
+                    if px_cr < min_any_cr:
+                        min_any_cr = px_cr
+
+                if cov < 0.9999:
+                    val orig = backdrop[fb_row + px]
+                    val or_c = _chan_r(orig).to_f64()
+                    val og_c = _chan_g(orig).to_f64()
+                    val ob_c = _chan_b(orig).to_f64()
+                    val inv_cov = 1.0 - cov
+                    gr = _lg_round_u8_i32(or_c * inv_cov + gr.to_f64() * cov)
+                    gg = _lg_round_u8_i32(og_c * inv_cov + gg.to_f64() * cov)
+                    gb = _lg_round_u8_i32(ob_c * inv_cov + gb.to_f64() * cov)
+                out[fb_row + px] = _pack_argb(255, gr, gg, gb)
+            px = px + 1
+        py = py + 1
+
+    val realized_cr = if has_reading_px:
+        min_reading_cr
+    elif has_any_px:
+        min_any_cr
+    else:
+        scrim.predicted_min_contrast_milli.to_f64() / 1000.0
+
+    val interior_disp_px = if interior_max_disp <= 1.0e-6: 0 else: (interior_max_disp + 0.999).to_i32()
+    val rim_disp_px = if rim_max_disp <= 1.0e-6: 0 else: (rim_max_disp + 0.999).to_i32()
+
+    LiquidGlassOpticalAuditV2(
+        pixels: out,
+        backdrop_luma_milli: scrim.backdrop_luma_milli,
+        backdrop_variance_milli: scrim.backdrop_variance_milli,
+        applied_scrim_alpha_milli: scrim.applied_alpha_milli,
+        realized_min_contrast_milli: (realized_cr * 1000.0).to_i32(),
+        interior_max_displacement_px: interior_disp_px,
+        rim_max_displacement_px: rim_disp_px
+    )
+
+fn liquid_glass_render_v2_cached(
+    backdrop: [u32],
+    config: LiquidGlassOpticalConfigV2,
+    cache: LiquidBlurCache,
+    backdrop_epoch: i64
+) -> (LiquidGlassOpticalAuditV2, LiquidBlurCache):
+    """Cached dirty-rect blur wrapper around Optical Liquid Glass v2."""
+    val fb_w = config.framebuffer_width
+    val fb_h = config.framebuffer_height
+    val min_dim = _min_i32(config.width, config.height)
+    val eff_bevel_i = if config.bevel_px <= 0:
+        0
+    elif config.bevel_px * 2 >= min_dim:
+        _max_i32(1, min_dim / 2 - 1)
+    else:
+        config.bevel_px
+    val eta = _lg_clamp_f64(config.ior_milli.to_f64() / 1000.0, 1.0, 2.5)
+    val refract_reach = (eff_bevel_i.to_f64() * (eta - 1.0) + 3.0).to_i32()
+    val rx = config.x - refract_reach
+    val ry = config.y - refract_reach
+    val rw = config.width + 2 * refract_reach
+    val rh = config.height + 2 * refract_reach
+
+    val hit = cache.valid and
+        cache.backdrop_epoch == backdrop_epoch and
+        cache.fb_w == fb_w and cache.fb_h == fb_h and
+        cache.rx == rx and cache.ry == ry and
+        cache.rw == rw and cache.rh == rh and
+        cache.blur_radius_px == config.blur_radius_px and
+        cache.blurred.len() == backdrop.len()
+
+    var next_cache = cache
+    var preblurred = backdrop
+    if hit:
+        preblurred = cache.blurred
+    else:
+        preblurred = liquid_blur_region_3pass(backdrop, fb_w, fb_h, rx, ry, rw, rh, config.blur_radius_px)
+        next_cache = LiquidBlurCache(
+            fb_w: fb_w,
+            fb_h: fb_h,
+            rx: rx,
+            ry: ry,
+            rw: rw,
+            rh: rh,
+            blur_radius_px: config.blur_radius_px,
+            backdrop_epoch: backdrop_epoch,
+            blurred: preblurred,
+            valid: true
+        )
+    # Render using zero-blur config over preblurred backdrop (blur already applied once)
+    val no_reblur = LiquidGlassOpticalConfigV2(
+        framebuffer_width: config.framebuffer_width,
+        framebuffer_height: config.framebuffer_height,
+        x: config.x,
+        y: config.y,
+        width: config.width,
+        height: config.height,
+        corner_radius_px: config.corner_radius_px,
+        blur_radius_px: 0,
+        bevel_px: config.bevel_px,
+        ior_milli: config.ior_milli,
+        dispersion_milli: config.dispersion_milli,
+        saturation_milli: config.saturation_milli,
+        fresnel_milli: config.fresnel_milli,
+        specular_power: config.specular_power,
+        surface_color: config.surface_color,
+        surface_alpha_milli: config.surface_alpha_milli,
+        gradient_from: config.gradient_from,
+        gradient_to: config.gradient_to,
+        foreground_text_rgba: config.foreground_text_rgba,
+        min_contrast_milli: config.min_contrast_milli,
+        dark_mode: config.dark_mode,
+        pointer_tilt_x_milli: config.pointer_tilt_x_milli,
+        pointer_tilt_y_milli: config.pointer_tilt_y_milli,
+        ripple_active: config.ripple_active,
+        ripple_cx: config.ripple_cx,
+        ripple_cy: config.ripple_cy,
+        ripple_elapsed_ms: config.ripple_elapsed_ms
+    )
+    val audit = liquid_glass_render_v2(preblurred, no_reblur)
+    (audit, next_cache)
+
+# ============================================================================
+# Fast Perimeter-Only Snell Meniscus Refraction (ior=1.48, 6.5px outer bevel)
+# ============================================================================
+# Samples actual backdrop pixels ONLY within the outer 7px perimeter band of a
+# liquid_* chrome surface (0px interior shift, O(perimeter) < 0.5ms).
+# reason: raw ARGB pixel buffer perimeter refraction for Engine2D / SimpleOS compositors
+# @allow(primitive_api)
+fn liquid_refract_perimeter_bevel(src_pixels: [u32], fb_w: i32, fb_h: i32, x: i32, y: i32, w: i32, h: i32, r: i32, is_light: bool) -> [u32]:
+    var out: [u32] = src_pixels
+    if fb_w <= 0 or fb_h <= 0 or w <= 16 or h <= 16 or src_pixels.len() < fb_w * fb_h:
+        return out
+    val hx: f64 = w.to_f64() * 0.5
+    val hy: f64 = h.to_f64() * 0.5
+    val cx: f64 = x.to_f64() + hx
+    val cy: f64 = y.to_f64() + hy
+    var rad_f: f64 = r.to_f64()
+    if rad_f > hx: rad_f = hx
+    if rad_f > hy: rad_f = hy
+    val bevel: f64 = 6.5
+    val band: i32 = _max_i32(r, 8) + 8
+    val x0: i32 = _max_i32(0, x)
+    val y0: i32 = _max_i32(0, y)
+    val x1: i32 = _min_i32(fb_w, x + w)
+    val y1: i32 = _min_i32(fb_h, y + h)
+    val inner_x0: i32 = x + band
+    val inner_x1: i32 = x + w - band
+    val inner_y0: i32 = y + band
+    val inner_y1: i32 = y + h - band
+    var py: i32 = y0
+    while py < y1:
+        val row_off: i32 = py * fb_w
+        val in_mid_y = py >= inner_y0 and py < inner_y1
+        var px: i32 = x0
+        while px < x1:
+            if in_mid_y and px == inner_x0 and inner_x1 > inner_x0:
+                px = inner_x1
+                if px >= x1:
+                    break
+            val (dist, nx, ny) = _squircle_sdf_and_normal(
+                px.to_f64() + 0.5, py.to_f64() + 0.5,
+                cx, cy, hx, hy, rad_f
+            )
+            if dist <= 0.0 and dist >= (0.0 - bevel):
+                val edge_t = _lg_clamp_f64((bevel + dist) / bevel, 0.0, 1.0)
+                val t2 = edge_t * edge_t
+                # Snell bevel displacement (ior=1.48) + lateral R/B chromatic dispersion
+                val disp = 4.2 * t2
+                val disp_r = disp + 1.15 * edge_t
+                val disp_b = disp - 1.15 * edge_t
+                val sx_r = px.to_f64() - nx * disp_r
+                val sy_r = py.to_f64() - ny * disp_r
+                val sx_g = px.to_f64() - nx * disp
+                val sy_g = py.to_f64() - ny * disp
+                val sx_b = px.to_f64() - nx * disp_b
+                val sy_b = py.to_f64() - ny * disp_b
+                val c_r = liquid_sample_bilinear_argb(src_pixels, fb_w, fb_h, sx_r, sy_r)
+                val c_g = liquid_sample_bilinear_argb(src_pixels, fb_w, fb_h, sx_g, sy_g)
+                val c_b = liquid_sample_bilinear_argb(src_pixels, fb_w, fb_h, sx_b, sy_b)
+                val rr = _chan_r(c_r)
+                val rg = _chan_g(c_g)
+                val rb = _chan_b(c_b)
+                val orig = src_pixels[row_off + px]
+                val or_c = _chan_r(orig)
+                val og_c = _chan_g(orig)
+                val ob_c = _chan_b(orig)
+                # Blend refracted meniscus with original glass + Fresnel specular shoulder
+                val mix_f = 0.52 * edge_t
+                val inv_f = 1.0 - mix_f
+                # Top-left 110-deg catchlight bias (-nx*0.34 - ny*0.94)
+                val light_dot = _lg_clamp_f64((0.0 - nx) * 0.34 - ny * 0.94, 0.0, 1.0)
+                var fresnel_boost: f64 = 22.0 * t2 + 48.0 * t2 * light_dot
+                if is_light:
+                    fresnel_boost = 28.0 * t2 + 44.0 * t2 * light_dot
+                val fr = _lg_round_u8_i32(rr.to_f64() * mix_f + or_c.to_f64() * inv_f + fresnel_boost * 0.88)
+                val fg = _lg_round_u8_i32(rg.to_f64() * mix_f + og_c.to_f64() * inv_f + fresnel_boost * 0.96)
+                val fb_c = _lg_round_u8_i32(rb.to_f64() * mix_f + ob_c.to_f64() * inv_f + fresnel_boost * 1.08)
+                out[row_off + px] = _pack_argb(255, fr, fg, fb_c)
+            px = px + 1
+        py = py + 1
+    out
+
+export LiquidGlassOpticalConfigV2, LiquidGlassOpticalAuditV2, AdaptiveScrimSolution, LiquidBlurCache
+export liquid_blur_cache_empty
+export liquid_glass_config_dark, liquid_glass_config_light
+export aqua_glass_config_light, aqua_glass_config_dark
+export liquid_blur_region_3pass, liquid_sample_bilinear_argb
+export liquid_solve_adaptive_scrim, liquid_wcag_contrast_milli
+export liquid_glass_render_v2, liquid_glass_render_v2_cached
+export liquid_refract_perimeter_bevel
