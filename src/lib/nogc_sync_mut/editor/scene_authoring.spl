@@ -109,6 +109,7 @@ class EditorSceneDocument:
     redo_stack: [GizmoDragUndoEntry]
     entity_undo: [SceneEntityEdit]
     entity_redo: [SceneEntityEdit]
+    seen_ids: [text]
     dragging_active: bool
     drag_obj_idx: i64
     drag_start_x: f64
@@ -164,6 +165,7 @@ class EditorSceneDocument:
                             redo_stack: [],
                             entity_undo: [],
                             entity_redo: [],
+                            seen_ids: objs.map(\o: o.object_id.as_text()),
                             dragging_active: false,
                             drag_obj_idx: -1,
                             drag_start_x: 0.0,
@@ -272,12 +274,39 @@ class EditorSceneDocument:
         self.drag_obj_idx = -1
 
     # Pushes a label on the shared history; a new edit drops every redo branch.
+    # When CommandHistory trims its oldest labels, the matching oldest payloads
+    # are dropped too, so each stack holds exactly its kind's retained labels.
     me _record(label: text):
         self.history.push_command(label)
         self.redo_stack = []
         self.entity_redo = []
+        var moves: i64 = 0
+        var entities: i64 = 0
+        for l in self.history.past:
+            if l == SCENE_EDIT_MOVE:
+                moves = moves + 1
+            elif l == SCENE_EDIT_ENTITY:
+                entities = entities + 1
+        if self.undo_stack.len() > moves:
+            var kept: [GizmoDragUndoEntry] = []
+            var i: i64 = self.undo_stack.len() - moves
+            while i < self.undo_stack.len():
+                kept.push(self.undo_stack[i])
+                i = i + 1
+            self.undo_stack = kept
+        if self.entity_undo.len() > entities:
+            var kept_e: [SceneEntityEdit] = []
+            var j: i64 = self.entity_undo.len() - entities
+            while j < self.entity_undo.len():
+                kept_e.push(self.entity_undo[j])
+                j = j + 1
+            self.entity_undo = kept_e
 
+    # Undo/redo are refused mid-drag: the drag tracks its object by index and
+    # its start position, which an entity edit or replay would invalidate.
     me undo() -> bool:
+        if self.dragging_active:
+            return false
         val label = self.history.undo()
         if label == SCENE_EDIT_MOVE and self.undo_stack.len() > 0:
             val entry = self.undo_stack[self.undo_stack.len() - 1]
@@ -301,6 +330,8 @@ class EditorSceneDocument:
         true
 
     me redo() -> bool:
+        if self.dragging_active:
+            return false
         val label = self.history.redo()
         if label == SCENE_EDIT_MOVE and self.redo_stack.len() > 0:
             val entry = self.redo_stack[self.redo_stack.len() - 1]
@@ -329,18 +360,28 @@ class EditorSceneDocument:
             ids.push(o.object_id.as_text())
         ids
 
-    # Smallest "<prefix>_<n>" (n >= 1) that no object uses.
+    # "<prefix>_<n>" with n = 1 + the largest numeric suffix ever seen for that
+    # prefix in this session (ids at open plus every added id), so a removed or
+    # undone id is never re-issued. Limit: ids removed in an earlier session
+    # (not in the saved file) are unknown and may be re-issued.
     fn allocate_object_id(prefix: text) -> text:
-        var n: i64 = 1
-        while self._find_obj_idx(ObjectId.literal("{prefix}_{n}")) >= 0:
-            n = n + 1
-        "{prefix}_{n}"
+        val head = "{prefix}_"
+        var max_n: i64 = 0
+        for sid in self.seen_ids:
+            if sid.starts_with(head) and sid.len() > head.len():
+                val n = _entity_id_suffix(sid.substring(head.len(), sid.len()))
+                if n > max_n:
+                    max_n = n
+        "{head}{max_n + 1}"
 
     # Appends a new entity as one undoable edit. Refused (scene untouched) for a
     # non-bare id (GAME-EDIT-006), a duplicate id (GAME-EDIT-003), a missing
-    # parent / checkpoint target (GAME-EDIT-005) or a non-finite position.
+    # parent / checkpoint target (GAME-EDIT-005), a non-finite position, or
+    # while a gizmo drag is in progress (GAME-EDIT-008).
     me add_object(obj: AuthoringObjectState) -> Result<text, GameError>:
         val id = obj.object_id.as_text()
+        if self.dragging_active:
+            return Err(GameError.create("GAME-EDIT-008", self.scene_path, id, "id", "cannot add '{id}' during a gizmo drag"))
         if not _entity_id_ok(id):
             return Err(GameError.create("GAME-EDIT-006", self.scene_path, id, "id", "object id '{id}' is not a bare SDN key"))
         if self._find_obj_idx(obj.object_id) >= 0:
@@ -356,6 +397,8 @@ class EditorSceneDocument:
         self._entity_insert(edit)
         self.entity_undo.push(edit)
         self._record(SCENE_EDIT_ENTITY)
+        if not self.seen_ids.contains(id):
+            self.seen_ids.push(id)
         self.dirty = self.content_hash() != self.saved_hash
         Ok(id)
 
@@ -365,6 +408,8 @@ class EditorSceneDocument:
     # removed id through `requires_checkpoint` (GAME-EDIT-004): references are
     # never rewritten, so a remove never silently changes another entity.
     me remove_object(id: ObjectId) -> Result<[text], GameError>:
+        if self.dragging_active:
+            return Err(GameError.create("GAME-EDIT-008", self.scene_path, id.as_text(), "id", "cannot remove '{id.as_text()}' during a gizmo drag"))
         val root = self._find_obj_idx(id)
         if root < 0:
             return Err(GameError.create("GAME-EDIT-007", self.scene_path, id.as_text(), "id", "no object '{id.as_text()}'"))
@@ -456,6 +501,15 @@ class EditorSceneDocument:
         if sess.active:
             sess.game_test.host.close()
             sess.active = false
+
+# Decimal value of an all-digit suffix; 0 when any char is not a digit.
+fn _entity_id_suffix(s: text) -> i64:
+    var n: i64 = 0
+    for c in s.chars():
+        if c < '0' or c > '9':
+            return 0
+        n = n * 10 + (c.ord() - '0'.ord())
+    n
 
 # Same alphabet as schema_sdn's scene_to_sdn id check: [A-Za-z0-9_]+.
 fn _entity_id_ok(id: text) -> bool:

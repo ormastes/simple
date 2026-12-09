@@ -33,9 +33,13 @@ before `file_atomic_write` runs; an id that is not a bare SDN key returns
    `test/01_unit/lib/editor/studio_scene_entity_edit_spec.spl` (0/5 -> 5/5);
    generalization: internal-reference removal, interleaved move/add replay,
    save -> reload equality. Still open: prefab/sprite/asset assignment and
-   label edit (`set_asset` / `set_label` with history entries), and the
-   `CommandHistory` 100-entry trim leaves older payloads in the per-kind
-   stacks (unreachable, not wrong).
+   label edit (`set_asset` / `set_label` with history entries).
+   Review fixes (PR #15816): add/remove return `GAME-EDIT-008` and undo/redo
+   return false while a gizmo drag is active (the drag tracks its object by
+   index); `allocate_object_id` issues 1 + the largest suffix ever seen in the
+   session, so a removed id is not re-issued (ids removed in an earlier session
+   are unknown — limit); payload stacks are trimmed with the 100-label
+   `CommandHistory` window.
 3. **Play-Here is 2D-only.** `play_here_start`
    (`scene_authoring.spl`) always opens `std.game2d.GameTest` with
    `with_coin_garden_rules()`, even for a 3D manifest, although

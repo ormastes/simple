@@ -219,3 +219,68 @@ describe "studio scene editor: reversible entity add and remove":
         # oracle: CommandHistory.push_command empties `future`
         expect(doc.redo()).to_equal(false)
         expect(doc.undo_depth()).to_equal(2)
+
+    it "refuses entity edits and undo/redo while a gizmo drag is in progress":
+        # @req REQ-WP20-015
+        var doc = EditorSceneDocument.open(gap12_project("drag", "platformer-2d")).unwrap()
+        val hash0 = doc.content_hash()
+        val coin2 = ObjectId.literal("coin_2")
+        val p0 = doc.position_of(coin2)
+        step("Start dragging coin_2, then try to remove coin_1 (an earlier index)")
+        expect(doc.begin_gizmo_drag(coin2)).to_equal(true)
+        val refused = doc.remove_object(ObjectId.literal("coin_1"))
+        # @capture(text): refusal code while dragging
+        # oracle: a structural edit mid-drag would shift the dragged index, so it is refused
+        expect(refused.unwrap_err().code).to_equal("GAME-EDIT-008")
+        expect(doc.add_object(AuthoringObjectState.entity("coin_4", "Pickup2D", "", 0.0, 0.0, 0.0)).unwrap_err().code).to_equal("GAME-EDIT-008")
+        expect(doc.undo()).to_equal(false)
+        expect(doc.redo()).to_equal(false)
+        expect(gap12_ids(doc)).to_equal(GAP12_COIN_GARDEN_IDS)
+        doc.update_gizmo_drag(0.5, 0.25)
+        doc.end_gizmo_drag()
+        step("The drag moved coin_2 only, and one undo restores the opening scene")
+        # oracle: coin_2 moved by exactly (+0.5, +0.25); coin_3 untouched
+        expect(doc.position_of(coin2).0).to_equal(p0.0 + 0.5)
+        expect(doc.position_of(coin2).1).to_equal(p0.1 + 0.25)
+        expect(doc.undo_depth()).to_equal(1)
+        expect(doc.undo()).to_equal(true)
+        expect(doc.content_hash()).to_equal(hash0)
+
+    it "never re-issues a removed id within a session":
+        # @req REQ-WP20-016
+        var doc = EditorSceneDocument.open(gap12_project("ids", "platformer-2d")).unwrap()
+        step("Remove coin_3, then allocate a coin id")
+        expect(doc.remove_object(ObjectId.literal("coin_3")).is_ok()).to_equal(true)
+        # oracle: 1 + max suffix ever seen for "coin_" (coin_3 was seen) = 4, not the freed 3
+        expect(doc.allocate_object_id("coin")).to_equal("coin_4")
+        expect(doc.add_object(AuthoringObjectState.entity("coin_4", "Pickup2D", "", 0.0, 0.0, 0.0)).is_ok()).to_equal(true)
+        step("Undo the add; coin_4 stays retired")
+        expect(doc.undo()).to_equal(true)
+        expect(doc.allocate_object_id("coin")).to_equal("coin_5")
+        expect(doc.allocate_object_id("tree")).to_equal("tree_1")
+
+    it "trims undo payloads together with history labels past the history limit":
+        # @req REQ-WP20-017
+        var doc = EditorSceneDocument.open(gap12_project("trim", "platformer-2d")).unwrap()
+        val coin = ObjectId.literal("coin_1")
+        step("Make 122 edits alternating a gizmo move and an entity add")
+        var i: i64 = 0
+        while i < 61:
+            expect(doc.begin_gizmo_drag(coin)).to_equal(true)
+            doc.update_gizmo_drag(0.01, 0.0)
+            doc.end_gizmo_drag()
+            expect(doc.add_object(AuthoringObjectState.entity("t_{i}", "Pickup2D", "", 0.0, 0.0, 0.0)).is_ok()).to_equal(true)
+            i = i + 1
+        # @capture(text): history depth and payload stack sizes
+        # oracle: CommandHistory.with_defaults keeps 100; the oldest 22 (11 moves + 11 adds) are dropped
+        expect(doc.undo_depth()).to_equal(100)
+        expect(doc.undo_stack.len()).to_equal(50)
+        expect(doc.entity_undo.len()).to_equal(50)
+        step("Undo all 100 retained edits")
+        var n: i64 = 0
+        while doc.undo():
+            n = n + 1
+        expect(n).to_equal(100)
+        # oracle: the 11 adds older than the limit stay applied (t_0..t_10)
+        expect(doc.objects.len()).to_equal(21)
+        expect(doc.object_ids()[20]).to_equal("t_10")
