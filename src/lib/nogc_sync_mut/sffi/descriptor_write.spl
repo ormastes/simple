@@ -1,6 +1,4 @@
 # Descriptor byte writes: leaf SFFI owner. The legacy fs facade re-exports these functions.
-use std.common.types.{Capacity}
-use std.common.text_bytes.{text_byte_buffer}
 
 # Native descriptor byte writers consume THREE machine words. An array
 # handle is not a borrowed byte address and has no implicit slice expansion.
@@ -14,70 +12,70 @@ extern fn rt_io_file_write_all(fd: i64, data_ptr: i64, data_len: i64) -> bool
 extern fn rt_array_bytes_basis_len(data: [u8]) -> i64
 @unsafe(reason: "native bytes-basis address is zero for nonpacked or unavailable storage; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
 extern fn rt_array_bytes_basis_ptr(data: [u8]) -> i64
+@unsafe(reason: "native packed byte storage allocation; validate basis immediately; zero or invalid allocation is refused", capabilities: [ffi])
+extern fn rt_byte_array_new(capacity: i64) -> [u8]
 @unsafe(reason: "checked packed-byte append ABI accepts an array handle and a validated machine-word byte; returns zero on failure", capabilities: [ffi])
 extern fn rt_typed_bytes_u8_push(data: [u8], value: i64) -> i8
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _io_file_write_packed", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn _io_file_write_packed(data: [u8]) -> [u8]?:
+@representation_boundary(kind: "ffi", reason: "Retain byte storage locally through synchronous descriptor write and avoid array return representation changes", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi", "raw_ptr"])
+fn _io_file_write_checked(fd: i64, data: [u8], write_all: bool) -> i64:
+    if fd < 0 or fd > 2147483647: return -1
     val count = data.len()
-    if count < 0: return None
+    if count < 0: return -1
+    if count == 0:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            if write_all:
+                return if rt_io_file_write_all(fd, 0, 0): 0 else: -1
+            return rt_io_file_write(fd, 0, 0)
     val basis = unsafe(capabilities: [ffi]):
         rt_array_bytes_basis_len(data)
-    if basis == count: return Some(data)
+    # A native array may lose packed backing when returned through an Option
+    # or copied as a value. Read the basis and borrow the original array in
+    # the same owner scope, before any representation-changing return.
+    if basis == count:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            val address = rt_array_bytes_basis_ptr(data)
+            if address == 0: return -1
+            if write_all:
+                return if rt_io_file_write_all(fd, address, count): count else: -1
+            return rt_io_file_write(fd, address, count)
     # A packed basis whose count disagrees is malformed, not a generic array.
-    if basis >= 0: return None
-    val packed: [u8] = match text_byte_buffer(Capacity(value: count)):
-        case Ok(buffer): buffer
-        case Err(_): return None
+    if basis >= 0: return -1
+    if count > 9223372036854775767: return -1
+    # Keep allocation and consumption in this representation owner. A Result
+    # or Option array return currently loses the packed basis in native code.
+    val packed = unsafe(capabilities: [ffi]):
+        rt_byte_array_new(count)
+    val initial_basis = unsafe(capabilities: [ffi]):
+        rt_array_bytes_basis_len(packed)
+    if initial_basis != 0: return -1
     for byte in data:
         val value = byte as i64
-        if value < 0 or value > 255: return None
-        # Generic push currently lowers this u8 argument as i8 -> ptr in the
-        # native compiler (schema-input-guarded-build.log). Use the existing
-        # checked byte-storage operation with its exact i64-value ABI instead;
-        # allocation failure must reject the write, never truncate silently.
+        if value < 0 or value > 255: return -1
+        # Preserve the existing checked byte-storage operation and reject
+        # allocation/push failure; never narrow or truncate unchecked.
         val appended = unsafe(capabilities: [ffi]):
             rt_typed_bytes_u8_push(packed, value)
-        if appended == 0: return None
+        if appended == 0: return -1
     val copied = unsafe(capabilities: [ffi]):
         rt_array_bytes_basis_len(packed)
-    if copied != count: return None
-    Some(packed)
+    if copied != count: return -1
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val address = rt_array_bytes_basis_ptr(packed)
+        if address == 0: return -1
+        # The local packed owner remains live until this synchronous return;
+        # no array or byte pointer escapes the descriptor owner.
+        if write_all:
+            return if rt_io_file_write_all(fd, address, count): count else: -1
+        rt_io_file_write(fd, address, count)
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in io_file_write", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
 # @allow(primitive_api) reason: native borrowed descriptor and exact partial write byte count (including -1 failure).
 fn io_file_write(fd: i64, data: [u8]) -> i64:
     # Preserve one-write/partial-count semantics. Do not replace with write_all.
-    if fd < 0 or fd > 2147483647: return -1
-    val count = data.len()
-    if count == 0:
-        unsafe(capabilities: [ffi, raw_ptr]):
-            return rt_io_file_write(fd, 0, 0)
-    val retained = match _io_file_write_packed(data):
-        case Some(buffer): buffer
-        case None: return -1
-    unsafe(capabilities: [ffi, raw_ptr]):
-        val address = rt_array_bytes_basis_ptr(retained)
-        if address == 0: return -1
-        # Retain the selected packed owner until this synchronous call returns.
-        # Neither branch resizes, releases or publishes the borrowed storage.
-        rt_io_file_write(fd, address, count)
+    _io_file_write_checked(fd, data, false)
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in io_file_write_all", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
 # @allow(primitive_api) reason: native borrowed descriptor and existing boolean write-all success contract.
 fn io_file_write_all(fd: i64, data: [u8]) -> bool:
-    if fd < 0 or fd > 2147483647: return false
-    val count = data.len()
-    if count == 0:
-        # Keep empty spans on the provider's original no-syscall path.
-        unsafe(capabilities: [ffi, raw_ptr]):
-            return rt_io_file_write_all(fd, 0, 0)
-    val retained = match _io_file_write_packed(data):
-        case Some(buffer): buffer
-        case None: return false
-    unsafe(capabilities: [ffi, raw_ptr]):
-        val address = rt_array_bytes_basis_ptr(retained)
-        if address == 0: return false
-        rt_io_file_write_all(fd, address, count)
+    _io_file_write_checked(fd, data, true) >= 0
 
 export io_file_write, io_file_write_all

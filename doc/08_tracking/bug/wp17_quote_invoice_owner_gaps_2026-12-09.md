@@ -1,0 +1,47 @@
+# WP-17 quote -> invoice: steps with no owner (2026-12-09)
+
+Status: OPEN. Lane: WP-17 business slice ("End-to-end CRM -> quote ->
+invoice/order through qualified DB").
+
+## What exists (probed green)
+
+`test/01_unit/lib/nogc_sync_mut/enterprise_quote_to_invoice_spec.spl`:
+
+- CRM lead -> qualified -> opportunity -> won (`enterprise_crm/crm.spl`); a won
+  opportunity refuses further stage moves (`opp_transition_allowed`, crm.spl:89).
+- Discount and tax rounding: ROUND-HALF-UP on the minor unit
+  (`pricing_percent_discount`, pricing.spl:123; `tax_round_half_up`, tax.spl:98),
+  tax rounded PER LINE (`tax_breakdown`, tax.spl:139). Pinned with a fixture where
+  half-even and per-invoice rounding give different totals (584 vs 583).
+- Invoice as a balanced `gl_post` entry (AR 7652 = revenue 7068 + tax 584),
+  seen once by `gl_trial_balance_of` and `fin_trial_balance`; a partial payment
+  leaves AR exactly 4652.
+
+## Fixed in this change
+
+1. `fin_ar_open` (`enterprise_finance/finance.spl:120`) reported the order's
+   original revenue credit as open AR, so an order partly settled through the
+   journal still showed its full amount (and a tax-inclusive receivable would
+   be understated). It now reports the order's `accounts_receivable`
+   debit - credit. Repro: `it "lists a partly settled order at its remaining
+   receivable"` (5997 - 2000 = 3997; was 5997).
+2. `sale_place_order` (`enterprise_sale/goods_sale.spl:149`) accepted a second
+   order under an existing order id with a new idempotency key: double AR,
+   double stock reservation. It now denies `invalid-record` (replays still
+   return the recorded result). Repro: `it "refuses a second order under an
+   already used order number"`. Generalization: the replay path of the same
+   spec family (`goods_sale_vertical_spec.spl`) still passes.
+
+## Still open (no owner)
+
+| Gap | Where it would live | Probe | Unblock condition |
+|-----|--------------------|-------|-------------------|
+| sales order carries no tax | `goods_sale.spl:174` posts only AR/sales_revenue at price x qty | `enterprise_quote_to_invoice_gaps_spec.spl` (`@tag:in-development`): AR 6492, tax_payable -495 expected, AR 5997 / 0 observed | an order/invoice owner applies `enterprise_tax` and posts `tax_payable` |
+| no quote entity | none (grep `quote` in `src/lib/nogc_sync_mut/enterprise_*`: 0 owners) | not probeable: no API | a sales-document owner with quote lines + accept + edit-after-accept refusal |
+| no multi-line sales order/invoice | `sale_place_order` takes ONE sku | not probeable: no API | order/invoice owner accepting lines with discount + tax, totals equal to the accepted quote |
+| no gapless invoice numbering | ids are caller-supplied; uniqueness now enforced for orders only | not probeable: no allocator | per-tenant sequence allocator inside the posting UoW |
+| no partial-payment command | `sale_pay_order` (goods_sale.spl:198) is all-or-nothing; the probe settles through `gl_post_pair` | green spec uses the GL seam | a guarded payment-allocation command |
+
+Proposed ADR-008 / `config/api/capability_owners.sdn` row (not edited here):
+`sales_document` (quote/order/invoice lines, numbering) -> a single owner under
+`src/lib/nogc_sync_mut/enterprise_sale/`, posting only via `enterprise_gl`.
