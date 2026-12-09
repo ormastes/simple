@@ -870,6 +870,8 @@ pub fn compile_function_body<M: Module>(
     let mut var_idx = 0u32;
     let implicit_param_slots = implicit_local_param_slots(func);
     let float_closure_creates = super::closures_structs::float_closure_creates(func);
+    let closure_release_plan = super::closures_structs::closure_release_plan(func);
+    let mut closure_result_release: HashMap<crate::mir::VReg, cranelift_codegen::ir::Value> = HashMap::new();
 
     for i in 0..implicit_param_slots {
         let var = Variable::from_u32(var_idx);
@@ -1379,6 +1381,8 @@ pub fn compile_function_body<M: Module>(
                     extra_var_base,
                     implicit_param_slots,
                     float_closure_creates: &float_closure_creates,
+                    closure_release_plan: &closure_release_plan,
+                    closure_result_release: &mut closure_result_release,
                     vreg_from_local: &mut vreg_from_local,
                     func,
                     entry_block,
@@ -1428,6 +1432,8 @@ pub fn compile_function_body<M: Module>(
                     extra_var_base,
                     implicit_param_slots,
                     float_closure_creates: &float_closure_creates,
+                    closure_release_plan: &closure_release_plan,
+                    closure_result_release: &mut closure_result_release,
                     vreg_from_local: &mut vreg_from_local,
                     func,
                     entry_block,

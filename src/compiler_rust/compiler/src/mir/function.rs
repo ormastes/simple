@@ -75,6 +75,20 @@ pub struct OutlinedBody {
     pub lambda_returns_bool: bool,
 }
 
+/// What a lambda's boxed entry does with the `f64` boxes crossing it
+/// (todo 1124). A call site that created a box solely for the call may free
+/// it after a call that provably entered THIS lambda.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LambdaBoundaryFacts {
+    /// Per parameter: the box the caller passes never outlives the call
+    /// (an `f64` parameter is unboxed by the entry; an `any` parameter is
+    /// only an operand of non-retaining arithmetic/comparison).
+    pub consumed_params: Vec<bool>,
+    /// Every result the entry answers is a box nothing else holds (an `f64`
+    /// result boxed by the entry, or an `any` result of fresh arithmetic).
+    pub fresh_result: bool,
+}
+
 /// MIR function
 #[derive(Debug, Clone)]
 pub struct MirFunction {
@@ -118,6 +132,11 @@ pub struct MirFunction {
     pub specialization_of: Option<String>,
     /// Type parameter bindings for specializations (e.g., T -> Int)
     pub type_bindings: HashMap<String, TypeId>,
+    /// Per lambda this function creates (keyed by its `ClosureCreate`
+    /// `func_name`): which `f64` boxes handed to / answered by its boxed
+    /// entry provably die with the call (todo 1124). Filled by lambda
+    /// lowering; read by the JIT indirect-call door. Absent: nothing is freed.
+    pub lambda_boundary_facts: HashMap<String, LambdaBoundaryFacts>,
 
     next_vreg: u32,
     next_block: u32,
@@ -150,6 +169,7 @@ impl MirFunction {
             is_generic_template: false,
             specialization_of: None,
             type_bindings: HashMap::new(),
+            lambda_boundary_facts: HashMap::new(),
             next_vreg: 0,
             next_block: 1,
         }

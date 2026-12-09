@@ -3293,7 +3293,46 @@ SPL_VK_EXPORT int64_t rt_vulkan_wait_fence(int64_t fence, int64_t timeout_ns) {
     unlock_state();
 
     VkResult res = wait_fn(dev, 1, &vk_fence, VK_TRUE, timeout);
-    return res == VK_SUCCESS ? 1 : 0;
+    if (res != VK_SUCCESS) {
+        return 0;
+    }
+
+    lock_state();
+    for (uint32_t i = 0; i < g_vk.quarantined_count; i++) {
+        if (!g_vk.quarantined[i].is_async_session_fence &&
+            (g_vk.quarantined[i].wait_handle == fence || g_vk.quarantined[i].fence == vk_fence)) {
+            VkCommandBuffer completed_cmd = g_vk.quarantined[i].cmd;
+            int64_t wh = g_vk.quarantined[i].wait_handle;
+            g_vk.quarantined[i] = g_vk.quarantined[--g_vk.quarantined_count];
+            memset(&g_vk.quarantined[g_vk.quarantined_count], 0, sizeof(QuarantinedSubmission));
+            if (g_vk.device && completed_cmd) {
+                g_vk.dev_api.free_command_buffers(g_vk.device, g_vk.command_pool, 1, &completed_cmd);
+            }
+            if (wh > 0) {
+                size_t fslot = MAX_FENCES;
+                for (size_t s = 0; s < MAX_FENCES; s++) {
+                    if (g_vk.fences[s].handle == 0) { fslot = s; break; }
+                }
+                if (fslot < MAX_FENCES) {
+                    g_vk.fences[fslot].handle = wh;
+                    g_vk.fences[fslot].fence = vk_fence;
+                    g_vk.fences[fslot].in_use_by_wait = 0;
+                } else {
+                    if (g_vk.device && vk_fence != VK_NULL_HANDLE) {
+                        g_vk.dev_api.destroy_fence(g_vk.device, vk_fence, NULL);
+                    }
+                    if (g_vk.retired_fence_count < MAX_RETIRED_FENCES) {
+                        g_vk.retired_fences[g_vk.retired_fence_count++] = wh;
+                    }
+                }
+            } else if (g_vk.device && vk_fence != VK_NULL_HANDLE) {
+                g_vk.dev_api.destroy_fence(g_vk.device, vk_fence, NULL);
+            }
+            break;
+        }
+    }
+    unlock_state();
+    return 1;
 }
 
 SPL_VK_EXPORT int64_t rt_vulkan_destroy_fence(int64_t fence) {
