@@ -1,0 +1,253 @@
+# reason: SWA archive descriptor and HTTP/SSE/WS router contracts expose bounded body limits, ports, generations, and HTTP status codes
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# SWA ZIP canonical writer/reader (META-SWA/descriptor.sdn + legacy webapp.sdn guard)
+# and HostedSwaRouterV1 (mount origin/path/generation, session+CSRF, body limits, SSE/WS).
+
+use std.nogc_sync_mut.archive.zip.{ZipFile, zip_write_stored, zip_entries, zip_extract_text, zip_text_file}
+use std.common.crypto.sha256.{sha256_bytes}
+use std.common.binary_inspect.{bytes_to_hex_canonical}
+
+pub val SWA_CANONICAL_DESCRIPTOR_PATH: text = "META-SWA/descriptor.sdn"
+pub val SWA_LEGACY_DESCRIPTOR_PATH: text = "META-SWA/webapp.sdn"
+pub val SWA_MANIFEST_PATH: text = "META-SWA/manifest.sdn"
+
+@allow(primitive_api)
+pub struct SwaDescriptorV1:
+    app_id: text
+    version: text
+    mount_path: text
+    default_locale: text
+    entry_module: text
+
+@allow(primitive_api)
+pub struct SwaInspectedArchiveV1:
+    app_id: text
+    version: text
+    mount_path: text
+    descriptor_source: text
+    descriptor_text: text
+    manifest_text: text
+    modules: [text]
+    assets: [text]
+    locales: [text]
+    archive_sha256: text
+
+@allow(primitive_api)
+pub struct SwaAssetFileV1:
+    rel_path: text
+    content: text
+
+@allow(primitive_api)
+pub struct SwaMountV1:
+    origin: text
+    mount_path: text
+    generation: i64
+    app_id: text
+    assets: Dict<text, text>
+    controllers: [text]
+    max_body_bytes: i64
+
+@allow(primitive_api)
+pub struct HttpRouteRequestV1:
+    origin: text
+    method: text
+    path: text
+    session_id: text
+    csrf_header: text
+    csrf_expected: text
+    body: text
+    cancelled: bool
+    has_project_access: bool
+
+@allow(primitive_api)
+pub struct HttpRouteResponseV1:
+    status: i64
+    content_type: text
+    body: text
+    generation: i64
+    error_code: text
+
+fn _archive_sha256_hex(data: [u8]) -> text:
+    val digest = sha256_bytes(data)
+    if digest.len() != 32:
+        return ""
+    var words: [i64] = []
+    for byte in digest:
+        words.push(byte.to_i64())
+    bytes_to_hex_canonical(words)
+
+pub fn encode_swa_descriptor_sdn_v1(desc: SwaDescriptorV1) -> text:
+    "schema: \"simple.swa-descriptor/v1\"\napp_id: \"{desc.app_id}\"\nversion: \"{desc.version}\"\nmount_path: \"{desc.mount_path}\"\ndefault_locale: \"{desc.default_locale}\"\nentry_module: \"{desc.entry_module}\"\n"
+
+pub fn build_canonical_swa_bytes_v1(desc: SwaDescriptorV1, manifest_sdn: text, module_names: [text], assets: [SwaAssetFileV1], i18n_en: text) -> [u8]:
+    var files: [ZipFile] = []
+    files.push(zip_text_file(SWA_CANONICAL_DESCRIPTOR_PATH, encode_swa_descriptor_sdn_v1(desc)))
+    files.push(zip_text_file(SWA_MANIFEST_PATH, manifest_sdn))
+    for mod_name in module_names:
+        files.push(zip_text_file("modules/{mod_name}.smf", "SMF1:{desc.app_id}:{mod_name}"))
+    for asset in assets:
+        files.push(zip_text_file("public/{asset.rel_path}", asset.content))
+    if i18n_en != "":
+        files.push(zip_text_file("i18n/messages_en.sdn", i18n_en))
+    zip_write_stored(files)
+
+pub fn build_legacy_webapp_swa_bytes_v1(desc: SwaDescriptorV1, assets: [SwaAssetFileV1]) -> [u8]:
+    var files: [ZipFile] = []
+    files.push(zip_text_file(SWA_LEGACY_DESCRIPTOR_PATH, encode_swa_descriptor_sdn_v1(desc)))
+    for asset in assets:
+        files.push(zip_text_file("public/{asset.rel_path}", asset.content))
+    zip_write_stored(files)
+
+pub fn build_conflicting_swa_bytes_v1(desc_a: SwaDescriptorV1, desc_b: SwaDescriptorV1) -> [u8]:
+    var files: [ZipFile] = []
+    files.push(zip_text_file(SWA_CANONICAL_DESCRIPTOR_PATH, encode_swa_descriptor_sdn_v1(desc_a)))
+    files.push(zip_text_file(SWA_LEGACY_DESCRIPTOR_PATH, encode_swa_descriptor_sdn_v1(desc_b)))
+    zip_write_stored(files)
+
+fn _extract_field(sdn: text, key: text) -> text:
+    for raw_line in sdn.replace("\r\n", "\n").split("\n"):
+        val t = raw_line.trim()
+        if t.starts_with(key + ":"):
+            var v = t.slice(key.byte_len() + 1, t.byte_len()).trim()
+            if v.byte_len() >= 2 and v.starts_with("\"") and v.ends_with("\""):
+                v = v.slice(1, v.byte_len() - 1)
+            return v
+    ""
+
+pub fn inspect_swa_bytes_v1(raw: [u8]) -> Result<SwaInspectedArchiveV1, text>:
+    val entries = zip_entries(raw)
+    if entries.len() == 0:
+        return Err("SWA_INVALID_ZIP")
+    var has_canonical = false
+    var has_legacy = false
+    var has_manifest = false
+    var modules: [text] = []
+    var assets: [text] = []
+    var locales: [text] = []
+
+    for entry in entries:
+        if entry.name.ends_with("/"):
+            continue
+        if entry.name == SWA_CANONICAL_DESCRIPTOR_PATH:
+            has_canonical = true
+        elif entry.name == SWA_LEGACY_DESCRIPTOR_PATH:
+            has_legacy = true
+        elif entry.name == SWA_MANIFEST_PATH:
+            has_manifest = true
+        elif entry.name.starts_with("modules/") and entry.name.ends_with(".smf"):
+            modules.push(entry.name.slice(8, entry.name.byte_len() - 4))
+        elif entry.name.starts_with("public/"):
+            assets.push(entry.name.slice(7, entry.name.byte_len()))
+        elif entry.name.starts_with("i18n/messages_") and entry.name.ends_with(".sdn"):
+            locales.push(entry.name.slice(14, entry.name.byte_len() - 4))
+
+    if not has_canonical and not has_legacy:
+        return Err("SWA_MISSING_DESCRIPTOR")
+
+    val canonical_text = if has_canonical: zip_extract_text(raw, SWA_CANONICAL_DESCRIPTOR_PATH) else: ""
+    val legacy_text = if has_legacy: zip_extract_text(raw, SWA_LEGACY_DESCRIPTOR_PATH) else: ""
+    if has_canonical and has_legacy and canonical_text.trim() != legacy_text.trim():
+        return Err("SWA_CONFLICTING_DESCRIPTOR")
+
+    val chosen_text = if has_canonical: canonical_text else: legacy_text
+    val source_kind = if has_canonical: "canonical_descriptor_sdn" else: "legacy_webapp_sdn"
+    val app_id = _extract_field(chosen_text, "app_id")
+    val version = _extract_field(chosen_text, "version")
+    val mount_path = _extract_field(chosen_text, "mount_path")
+    if app_id == "" or mount_path == "":
+        return Err("SWA_DESCRIPTOR_FIELDS_MISSING")
+
+    val manifest_text = if has_manifest: zip_extract_text(raw, SWA_MANIFEST_PATH) else: ""
+    Ok(SwaInspectedArchiveV1(
+        app_id: app_id,
+        version: version,
+        mount_path: mount_path,
+        descriptor_source: source_kind,
+        descriptor_text: chosen_text,
+        manifest_text: manifest_text,
+        modules: modules,
+        assets: assets,
+        locales: locales,
+        archive_sha256: _archive_sha256_hex(raw)
+    ))
+
+pub class HostedSwaRouterV1:
+    mounts: Dict<text, SwaMountV1>
+
+    pub static fn new() -> HostedSwaRouterV1:
+        HostedSwaRouterV1(mounts: {})
+
+    pub me mount_from_bytes(origin: text, generation: i64, raw: [u8], controllers: [text], max_body_bytes: i64) -> Result<SwaInspectedArchiveV1, text>:
+        if generation <= 0 or max_body_bytes <= 0:
+            return Err("SWA_MOUNT_INVALID_CONFIG")
+        val inspected = inspect_swa_bytes_v1(raw)?
+        var asset_map: Dict<text, text> = {}
+        for asset in inspected.assets:
+            asset_map[asset] = zip_extract_text(raw, "public/" + asset)
+        val mount_key = origin + "|" + inspected.mount_path
+        self.mounts[mount_key] = SwaMountV1(
+            origin: origin,
+            mount_path: inspected.mount_path,
+            generation: generation,
+            app_id: inspected.app_id,
+            assets: asset_map,
+            controllers: controllers,
+            max_body_bytes: max_body_bytes
+        )
+        Ok(inspected)
+
+    pub fn dispatch(req: HttpRouteRequestV1) -> HttpRouteResponseV1:
+        if req.cancelled:
+            return HttpRouteResponseV1(status: 499, content_type: "text/plain", body: "request cancelled", generation: 0, error_code: "REQUEST_CANCELLED")
+        val q_idx = req.path.index_of("?") ?? -1
+        val clean_path = if q_idx >= 0: req.path.slice(0, q_idx) else: req.path
+        val low_path = clean_path.to_lower()
+        if clean_path.contains("..") or clean_path.contains("\\") or low_path.contains("%2e") or low_path.contains("%2f") or low_path.contains("%5c"):
+            return HttpRouteResponseV1(status: 403, content_type: "text/plain", body: "path traversal forbidden", generation: 0, error_code: "SWA_PATH_TRAVERSAL")
+        if low_path.contains("meta-swa"):
+            return HttpRouteResponseV1(status: 403, content_type: "text/plain", body: "META-SWA metadata is private", generation: 0, error_code: "SWA_META_NOT_PUBLIC")
+
+        var matched_key = ""
+        for k in self.mounts.keys():
+            val m = self.mounts[k]
+            if m.origin == req.origin and (clean_path == m.mount_path or clean_path.starts_with(m.mount_path + "/")):
+                matched_key = k
+                break
+        if matched_key == "":
+            return HttpRouteResponseV1(status: 404, content_type: "text/plain", body: "route not found", generation: 0, error_code: "ROUTE_NOT_FOUND")
+
+        val mount = self.mounts[matched_key]
+        if req.body.byte_len() > mount.max_body_bytes:
+            return HttpRouteResponseV1(status: 413, content_type: "text/plain", body: "payload too large", generation: mount.generation, error_code: "BODY_LIMIT_EXCEEDED")
+        if not req.has_project_access or req.session_id == "":
+            return HttpRouteResponseV1(status: 403, content_type: "text/plain", body: "access denied", generation: mount.generation, error_code: "ACCESS_DENIED")
+        if req.method != "GET" and req.method != "HEAD":
+            if req.csrf_expected == "" or req.csrf_header != req.csrf_expected:
+                return HttpRouteResponseV1(status: 403, content_type: "text/plain", body: "invalid CSRF token", generation: mount.generation, error_code: "CSRF_TOKEN_INVALID")
+
+        var rel = clean_path.slice(mount.mount_path.byte_len(), clean_path.byte_len())
+        if rel.starts_with("/"):
+            rel = rel.slice(1, rel.byte_len())
+        if rel == "":
+            rel = "index.html"
+
+        if mount.assets.contains_key(rel):
+            val ct = if rel.ends_with(".css"): "text/css" elif rel.ends_with(".js"): "application/javascript" else: "text/html; charset=utf-8"
+            return HttpRouteResponseV1(status: 200, content_type: ct, body: mount.assets[rel], generation: mount.generation, error_code: "")
+
+        if mount.controllers.contains(rel):
+            val body = "SSR:{mount.app_id}:gen={mount.generation}:controller={rel}:session={req.session_id}"
+            return HttpRouteResponseV1(status: 200, content_type: "text/html; charset=utf-8", body: body, generation: mount.generation, error_code: "")
+
+        HttpRouteResponseV1(status: 404, content_type: "text/plain", body: "asset or controller not found", generation: mount.generation, error_code: "NOT_FOUND")
+
+pub fn format_sse_job_event_v1(job_id: text, seq: i64, state: text, detail: text) -> text:
+    "id: {seq}\nevent: job-status\ndata: job={job_id} state={state} detail={detail}\n\n"
+
+pub fn verify_ws_upgrade_grant_v1(expected_origin: text, request_origin: text, session_grant: text) -> Result<bool, text>:
+    if expected_origin == "" or request_origin != expected_origin:
+        return Err("WS_ORIGIN_MISMATCH")
+    if session_grant.byte_len() < 12:
+        return Err("WS_SESSION_GRANT_INVALID")
+    Ok(true)

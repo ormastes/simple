@@ -1,7 +1,7 @@
 # Vulkan web lane demotes to cpu_fallback on the tall/full-page render (800x2600), passes at <=800x1600
 
 - **ID:** vulkan_web_fullpage_cpu_fallback_demotion_2026-08-10
-- **Status:** wait-verify (2026-12-08 ARM64 Linux audit: `backend_vulkan_demotion_recovery_spec.spl` 7/7 PASS, `vulkan_fallback_read_pixels_spec.spl` 4/4 PASS, `backend_vulkan_text_fallback_spec.spl` 4/4 PASS, `backend_vulkan_showcase_frame_parity_spec.spl` 4/4 PASS, `backend_vulkan_drawing_spec.spl` 44/44 PASS; live `web_standards_showcase_gui.spl` 800x2600 Vulkan timed out at 10s example limit under interpreter)
+- **Status:** FIXED (2026-12-09 on Linux aarch64 NVIDIA GB10 — verified `backend_vulkan_demotion_recovery_spec.spl` 7/7 PASS, `vulkan_fallback_read_pixels_spec.spl` 4/4 PASS, `backend_vulkan_showcase_frame_parity_spec.spl` 4/4 PASS, `backend_vulkan_text_fallback_spec.spl` 4/4 PASS; also fixed `JsInterpreter._native_*` HIR JIT de-opt in `interpreter_native.spl`)
 - **Found by:** gui/web/2D vulkan showcase sweep, 2026-08-10
 - **Area:** `src/lib/gc_async_mut/gpu/engine2d/backend_vulkan*.spl` × the
   simple_web engine2d render path
