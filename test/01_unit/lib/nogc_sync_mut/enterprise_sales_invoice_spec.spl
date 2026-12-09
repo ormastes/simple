@@ -34,12 +34,14 @@ use std.nogc_sync_mut.enterprise_store.store.{EnterpriseStore, store_open, store
 use std.nogc_sync_mut.enterprise_sale.foundation.{
     TenantContext, ActorContext, SessionContext, CommandEnvelope, Money
 }
-use std.nogc_sync_mut.enterprise_sale.goods_sale.{sale_setup, sale_add_product, sale_journal_balanced}
+use std.nogc_sync_mut.enterprise_store.store.{store_insert_row}
+use std.nogc_sync_mut.enterprise_sale.goods_sale.{sale_setup, sale_add_product, sale_journal_balanced, sale_receive_stock, sale_place_order}
 use std.nogc_sync_mut.enterprise_sale.sales_invoice.{
     SaleInvoiceLine, sale_invoice_setup, sale_issue_invoice, sale_invoice_totals,
-    sale_invoice_line_count, sale_invoice_last_number,
-    SaleInvoiceFaults, sale_issue_invoice_faulted
+    sale_invoice_line_count, sale_invoice_last_number
 }
+# Test-only write-fault seam: not part of the sales_invoice public API.
+use std.nogc_sync_mut.enterprise_sale.sales_invoice_core.{SaleInvoiceFaults, sale_issue_invoice_faulted}
 use std.nogc_sync_mut.enterprise_tax.tax.{tax_setup, tax_rate_set}
 use std.nogc_sync_mut.enterprise_gl.gl.{gl_setup, gl_account_balance_of, gl_trial_balance_of, gl_post_pair}
 use std.nogc_sync_mut.ffi.system.{time_now}
@@ -256,20 +258,39 @@ describe "WP-17 sales invoice — review fixes (overflow, checked writes, idempo
         expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(5997 + 495 + 2500 + 50)  # oracle: posted once
         store_close(store)
 
-    it "a journal entry already holding INV-n is never reused by a new header":
+    it "a reserved number with no header is never reused by a new header":
         # @req REQ-WP17-019
         val store = fresh_store("orphan")
         val t = tenant("tenant-a")
         val rep = actor("rep-1", "sales")
         seed_tenant(store, t)
 
-        step("Leave an INV-1 journal entry with no header (what a non-ACID rollback leaves behind)")
-        expect(gl_post_pair(store, "tenant-a", "INV-1", "accounts_receivable", "sales_revenue", 100, time_now())).to_equal(true)
+        step("Leave a reservation of number 1 with no header (what a non-ACID rollback leaves behind)")
+        expect(store_insert_row(store, "INSERT INTO sale_invoice_numbers (tenant_id, invoice_no) VALUES (?, ?)", ["tenant-a", "1"])).to_equal(true)
 
         step("The next invoice takes number 2")
-        # @capture(statistics): allocated number after an orphan journal ref
-        expect(sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("or-1"), "US-TX", one_line()).detail).to_equal("2")  # oracle: 1 + max(header 0, journal INV-1)
+        # @capture(statistics): allocated number after an orphan reservation
+        expect(sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("or-1"), "US-TX", one_line()).detail).to_equal("2")  # oracle: 1 + max(header 0, reservation 1)
         expect(sale_invoice_last_number(store, "tenant-a")).to_equal(2)  # oracle: header 2 only
+        store_close(store)
+
+    it "a goods order named INV-n does not move invoice numbering":
+        # @req REQ-WP17-021
+        val store = fresh_store("orderref")
+        val t = tenant("tenant-a")
+        val rep = actor("rep-1", "sales")
+        val admin = actor("admin-tenant-a", "admin")
+        seed_tenant(store, t)
+
+        step("Place a goods order whose id is INV-7, and post a journal pair under INV-9")
+        sale_receive_stock(store, session_for(admin, t), t, admin, "SKU-A", 10)
+        expect(sale_place_order(store, session_for(rep, t), t, rep, envelope("ord-inv7"), "INV-7", "SKU-A", 1).ok).to_equal(true)
+        expect(gl_post_pair(store, "tenant-a", "INV-9", "accounts_receivable", "sales_revenue", 100, time_now())).to_equal(true)
+
+        step("The first invoice of the tenant is still number 1, the second number 2")
+        # @capture(statistics): allocated numbers next to INV-named journal refs
+        expect(sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("iv-1"), "US-TX", one_line()).detail).to_equal("1")  # oracle: no invoice record exists; journal refs are not invoice records
+        expect(sale_issue_invoice(store, session_for(rep, t), t, rep, envelope("iv-2"), "US-TX", one_line()).detail).to_equal("2")  # oracle: 1 + 1, gap-free
         store_close(store)
 
     it "the same idempotency key over different lines is a conflict, not the old result":
