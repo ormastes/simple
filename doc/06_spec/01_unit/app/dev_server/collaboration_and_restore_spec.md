@@ -1,7 +1,7 @@
 # Messenger, Visual Meetings, Scale Gates & 13-Owner Restore — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [collaboration_and_restore_spec.spl](../../../../test/01_unit/app/dev_server/collaboration_and_restore_spec.spl))
-**Source SHA-256:** `2b04775c63161da6893dd05d5e00c2e23859e4e7e559c6ad32424226728f8ff7`
+**Source SHA-256:** `ba2b776a88c084ce723f56a318d380ee398bfaaf2ad027fd5ba7c9635efed46e`
 **Requirements Covered:** `REQ-SDS-013`, `REQ-SDS-014`
 **Plan, Architecture & Design:** [simple_developer_server_carbon_review_replan_2026-12-09.md](../../../03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md) · [simple_developer_server_carbon_v1.md](../../../04_architecture/simple_developer_server_carbon_v1.md) · [simple_developer_server_carbon_design_2026-12-09.md](../../../05_design/simple_developer_server_carbon_design_2026-12-09.md)
 
@@ -43,7 +43,7 @@ Covers `HostedMessengerGatewayV1`, `HostedMeetingControlV1`, `compute_gateway_cl
 exec captures:
 - seq1=1;dup_seq=1;groups=2;seq3=3;gap=true:1-1;rev_send=MEMBERSHIP_REVOKED;rev_read=MEMBERSHIP_REVOKED
 - e2ee=E2EE_RECORDING_CONFLICT;bob_pub=MEETING_PUBLISH_REVOKED;bob_rec=MEETING_RECORDING_ACCESS_DENIED;nodes=38;fake_sock=QUALIFICATION_EVIDENCE_INCOMPLETE;msg_pass=PASS;mtg_pass=PASS
-- unpaused=RESTORE_EGRESS_MUST_BE_PAUSED;owners=13;released=true
+- unpaused=RESTORE_EGRESS_MUST_BE_PAUSED;owners=13;released=true;custom_owners=13;custom_diff=true;empty_err=EMPTY_LEGACY_OWNER_PAYLOAD:wiki
 ```
 
 ## Verification and Troubleshooting
