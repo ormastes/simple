@@ -117,3 +117,19 @@ proof of generic RSA/ECDSA compatibility, installed SSOD ingress,
 complete runtime closure or broad release readiness. The separate
 SSOD access-session draft still requires strict typed claim/session
 admission and its own bounded native qualification.
+
+**Final manifest-only rebase.** Release advanced to `135cf72250c`
+before landing. Candidate `c7a33a0f88c49b97da5ec81aac00cc0e54f1a9bd`
+preserves the external pack updates and increments only the affected
+floors: `simple_common` 1.17.0 / ABI 1.17; `simple_nogc_sync_mut`
+1.29.1 / ABI 1.29 unchanged. All 19 observed closure module blob IDs
+are identical to the previously reviewed `76af0e97e1e` candidate;
+runtime and counterpart header unchanged. The previously qualified
+native behavior and paired broad evidence are retained at their
+actual source pins, with no repeated native or broad run. The exact
+changed manifest passed the Carbon version check (16 packs, no
+cycles) and build plan (2 rebuild, 14 rebuild-and-relink, 0 version
+bumps required), using base `135cf72250c`. Logs are retained under
+`/home/yoon/dev/simple-completion-eddsa-owner-gates-20261209/rebase2`;
+the 19-blob comparison is retained under the native receipt directory
+as `rebase2-closure-comparison.txt`.
