@@ -1,0 +1,221 @@
+"""
+## Purpose and audience
+Studio scene editor: add and remove entities as reversible edits. The
+editor-owned `EditorSceneDocument` records every edit (gizmo move, entity add,
+entity remove) on its one `CommandHistory`, so undo and redo replay them in the
+order the author made them. Adding an entity requires a unique bare id;
+removing an entity also removes its child subtree (objects whose `parent`
+chain reaches it) and is refused while an entity outside that subtree still
+references a removed id through `requires_checkpoint`. Undo restores the exact
+subtree at its original positions, and every state persists through
+`save()` and reload with the same ids, order and content hash.
+Audience: game-studio and editor owners wiring scene-hierarchy UI to the
+document.
+## Operator workflow
+bin/simple test test/01_unit/lib/editor/studio_scene_entity_edit_spec.spl
+## Compatibility and limitations
+Projects are scaffolded from the installed `platformer-2d` (Coin Garden) and
+`obstacle-course-3d` (Sky Steps) templates into fresh temp directories.
+Removal refuses outside references instead of rewriting them, so no other
+entity is ever silently modified by a remove.
+## Verification guidance and troubleshooting
+If undo of a remove puts objects back at the end of the list instead of their
+original indices, `_entity_insert` in
+`src/lib/nogc_sync_mut/editor/scene_authoring.spl` lost the index merge. If a
+child survives its parent's removal, `_entity_subtree_indices` stopped walking
+the parent chain.
+"""
+# doc-path: doc/08_tracking/bug/studio_game_closure_gaps_2026-12-09.md
+# @manual_section: studio-scene-entity-edit
+
+use std.spec
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.game.{ObjectId}
+use std.nogc_sync_mut.editor.scene_authoring.{EditorSceneDocument, AuthoringObjectState}
+use std.io_runtime.{dir_create_all, getpid, time_now_unix_micros, env_get_or}
+use app.game.new.{cmd_new_with_template}
+
+fn gap12_project(tag: text, template_name: text) -> text:
+    val base = env_get_or("TMPDIR", "/tmp")
+    val proj = "{base}/gap12_entities_{tag}_{getpid()}_{time_now_unix_micros()}/proj"
+    dir_create_all(proj)
+    val rc = cmd_new_with_template(proj, template_name)
+    expect(rc).to_equal(0)
+    "{proj}/data/game.sdn"
+
+fn gap12_ids(doc: EditorSceneDocument) -> text:
+    doc.object_ids().join(",")
+
+# Per-object reference fields in document order: id:parent:requires_checkpoint.
+fn gap12_refs(doc: EditorSceneDocument) -> text:
+    var parts: [text] = []
+    for o in doc.objects:
+        parts.push("{o.object_id.as_text()}:{o.parent}:{o.requires_checkpoint}")
+    parts.join(",")
+
+val GAP12_COIN_GARDEN_IDS = "meadow,ledge,garden,finish_bank,start,coin_1,coin_2,coin_3,midway,gate"
+val GAP12_SKY_STEPS_IDS = "start_deck,first_step,rest_deck,left_step,goal_deck,start,midway,finish"
+
+describe "studio scene editor: reversible entity add and remove":
+
+    it "adds an entity under a fresh unique id and undo/redo replays it exactly":
+        # @req REQ-WP20-010
+        var doc = EditorSceneDocument.open(gap12_project("add", "platformer-2d")).unwrap()
+        val hash0 = doc.content_hash()
+        # oracle: template scene order is the order written in src/app/game/templates.spl
+        expect(gap12_ids(doc)).to_equal(GAP12_COIN_GARDEN_IDS)
+        step("Allocate an id for a new coin and add it")
+        val new_id = doc.allocate_object_id("coin")
+        # oracle: smallest n >= 1 with "coin_<n>" unused; coin_1..coin_3 exist
+        expect(new_id).to_equal("coin_4")
+        val added = doc.add_object(AuthoringObjectState.entity(new_id, "Pickup2D", "", 3.0, 1.0, 0.0))
+        # @capture(text): ids after the add
+        expect(added.is_ok()).to_equal(true)
+        expect(gap12_ids(doc)).to_equal(GAP12_COIN_GARDEN_IDS + ",coin_4")
+        expect(doc.undo_depth()).to_equal(1)
+        expect(doc.dirty).to_equal(true)
+        val hash1 = doc.content_hash()
+        step("Refuse a duplicate id, a non-bare id and a missing parent without touching the scene")
+        val dup = doc.add_object(AuthoringObjectState.entity("coin_4", "Pickup2D", "", 0.0, 0.0, 0.0))
+        expect(dup.is_err()).to_equal(true)
+        expect(dup.unwrap_err().code).to_equal("GAME-EDIT-003")
+        val bad = doc.add_object(AuthoringObjectState.entity("coin 5", "Pickup2D", "", 0.0, 0.0, 0.0))
+        expect(bad.unwrap_err().code).to_equal("GAME-EDIT-006")
+        val orphan = doc.add_object(AuthoringObjectState.entity("coin_5", "Pickup2D", "nowhere", 0.0, 0.0, 0.0))
+        expect(orphan.unwrap_err().code).to_equal("GAME-EDIT-005")
+        # oracle: refused edits are no-ops (same ids, same hash, same history depth)
+        expect(gap12_ids(doc)).to_equal(GAP12_COIN_GARDEN_IDS + ",coin_4")
+        expect(doc.content_hash()).to_equal(hash1)
+        expect(doc.undo_depth()).to_equal(1)
+        step("Undo the add, then redo it")
+        expect(doc.undo()).to_equal(true)
+        # oracle: undo of add == the pre-add scene (ids, hash, clean)
+        expect(gap12_ids(doc)).to_equal(GAP12_COIN_GARDEN_IDS)
+        expect(doc.content_hash()).to_equal(hash0)
+        expect(doc.dirty).to_equal(false)
+        expect(doc.redo()).to_equal(true)
+        expect(gap12_ids(doc)).to_equal(GAP12_COIN_GARDEN_IDS + ",coin_4")
+        expect(doc.content_hash()).to_equal(hash1)
+        expect(doc.redo()).to_equal(false)
+
+    it "removes an entity with its child subtree and undo restores the exact subtree and order":
+        # @req REQ-WP20-011
+        var doc = EditorSceneDocument.open(gap12_project("rm", "platformer-2d")).unwrap()
+        step("Attach a child and a grandchild under the ledge")
+        expect(doc.add_object(AuthoringObjectState.entity("coin_4", "Pickup2D", "ledge", 6.0, 1.5, 0.0)).is_ok()).to_equal(true)
+        expect(doc.add_object(AuthoringObjectState.entity("coin_5", "Pickup2D", "coin_4", 6.5, 2.0, 0.0)).is_ok()).to_equal(true)
+        val ids_before = gap12_ids(doc)
+        val refs_before = gap12_refs(doc)
+        val hash_before = doc.content_hash()
+        step("Remove the ledge")
+        val removed = doc.remove_object(ObjectId.literal("ledge"))
+        # @capture(text): removed ids in document order
+        # oracle: subtree of ledge = {ledge, coin_4 (parent ledge), coin_5 (parent coin_4)}, document order
+        expect(removed.unwrap().join(",")).to_equal("ledge,coin_4,coin_5")
+        expect(gap12_ids(doc)).to_equal("meadow,garden,finish_bank,start,coin_1,coin_2,coin_3,midway,gate")
+        val hash_removed = doc.content_hash()
+        step("Undo restores the subtree at its original indices; redo removes it again")
+        expect(doc.undo()).to_equal(true)
+        # oracle: exact pre-remove order and reference fields, hence the same content hash
+        expect(gap12_ids(doc)).to_equal(ids_before)
+        expect(gap12_refs(doc)).to_equal(refs_before)
+        expect(doc.content_hash()).to_equal(hash_before)
+        expect(doc.redo()).to_equal(true)
+        expect(doc.content_hash()).to_equal(hash_removed)
+        step("Removing an unknown id is refused")
+        val missing = doc.remove_object(ObjectId.literal("ledge"))
+        expect(missing.unwrap_err().code).to_equal("GAME-EDIT-007")
+
+    it "refuses to remove an entity another entity still references and allows internal references":
+        # @req REQ-WP20-012
+        var doc = EditorSceneDocument.open(gap12_project("ref", "obstacle-course-3d")).unwrap()
+        val hash0 = doc.content_hash()
+        step("Try to remove the checkpoint the goal requires")
+        val refused = doc.remove_object(ObjectId.literal("midway"))
+        # @capture(text): refusal names the referencing object and field
+        # oracle: finish.requires_checkpoint == "midway" (templates.spl) and finish is outside midway's subtree
+        expect(refused.is_err()).to_equal(true)
+        expect(refused.unwrap_err().code).to_equal("GAME-EDIT-004")
+        expect(refused.unwrap_err().object_id).to_equal("finish")
+        expect(refused.unwrap_err().field_path).to_equal("requires_checkpoint")
+        expect(gap12_ids(doc)).to_equal(GAP12_SKY_STEPS_IDS)
+        expect(doc.content_hash()).to_equal(hash0)
+        expect(doc.undo_depth()).to_equal(0)
+        step("Remove the goal first, then the checkpoint; undo both")
+        expect(doc.remove_object(ObjectId.literal("finish")).is_ok()).to_equal(true)
+        expect(doc.remove_object(ObjectId.literal("midway")).is_ok()).to_equal(true)
+        expect(gap12_ids(doc)).to_equal("start_deck,first_step,rest_deck,left_step,goal_deck,start")
+        expect(doc.undo()).to_equal(true)
+        expect(doc.undo()).to_equal(true)
+        expect(gap12_ids(doc)).to_equal(GAP12_SKY_STEPS_IDS)
+        expect(gap12_refs(doc).contains("finish::midway")).to_equal(true)
+        expect(doc.content_hash()).to_equal(hash0)
+        step("A reference that lives inside the removed subtree does not block removal")
+        var cp = AuthoringObjectState.entity("cp_2", "Checkpoint3D", "", 2.0, 0.8, -13.0)
+        var goal = AuthoringObjectState.entity("goal_2", "Goal3D", "cp_2", 2.0, 0.6, -14.0)
+        goal.requires_checkpoint = "cp_2"
+        expect(doc.add_object(cp).is_ok()).to_equal(true)
+        expect(doc.add_object(goal).is_ok()).to_equal(true)
+        # oracle: subtree(cp_2) = {cp_2, goal_2}; goal_2's reference is internal
+        expect(doc.remove_object(ObjectId.literal("cp_2")).unwrap().join(",")).to_equal("cp_2,goal_2")
+        expect(gap12_ids(doc)).to_equal(GAP12_SKY_STEPS_IDS)
+
+    it "persists entity edits through save and reload with identical ids, order and hash":
+        # @req REQ-WP20-013
+        val manifest = gap12_project("save", "obstacle-course-3d")
+        var doc = EditorSceneDocument.open(manifest).unwrap()
+        val hash0 = doc.content_hash()
+        step("Add a parented platform, remove a step, save")
+        var plat = AuthoringObjectState.entity("side_deck", "Platform3D", "rest_deck", 3.0, 0.25, -9.0)
+        plat.has_size = true
+        plat.size_x = 2.0
+        plat.size_y = 1.0
+        plat.size_z = 2.0
+        expect(doc.add_object(plat).is_ok()).to_equal(true)
+        expect(doc.remove_object(ObjectId.literal("left_step")).is_ok()).to_equal(true)
+        val edited_hash = doc.content_hash()
+        val edited_refs = gap12_refs(doc)
+        expect(doc.save().is_ok()).to_equal(true)
+        step("Reload and compare")
+        var again = EditorSceneDocument.open(manifest).unwrap()
+        # @capture(text): reloaded ids and reference fields
+        # oracle: save -> load identity of ids, order, parent/requires_checkpoint and content hash
+        expect(gap12_ids(again)).to_equal("start_deck,first_step,rest_deck,goal_deck,start,midway,finish,side_deck")
+        expect(gap12_refs(again)).to_equal(edited_refs)
+        expect(again.content_hash()).to_equal(edited_hash)
+        step("Undo both edits in the editing session, save, and reload the original scene")
+        expect(doc.undo()).to_equal(true)
+        expect(doc.undo()).to_equal(true)
+        expect(doc.dirty).to_equal(true)
+        expect(doc.save().is_ok()).to_equal(true)
+        val back = EditorSceneDocument.open(manifest).unwrap()
+        expect(gap12_ids(back)).to_equal(GAP12_SKY_STEPS_IDS)
+        expect(back.content_hash()).to_equal(hash0)
+
+    it "replays gizmo moves and entity edits from one history in authoring order":
+        # @req REQ-WP20-014
+        var doc = EditorSceneDocument.open(gap12_project("mix", "platformer-2d")).unwrap()
+        val coin = ObjectId.literal("coin_1")
+        val p0 = doc.position_of(coin)
+        step("Move coin_1, add coin_4, then undo twice and redo once")
+        expect(doc.begin_gizmo_drag(coin)).to_equal(true)
+        doc.update_gizmo_drag(0.5, 0.25)
+        doc.end_gizmo_drag()
+        val p1 = doc.position_of(coin)
+        expect(doc.add_object(AuthoringObjectState.entity("coin_4", "Pickup2D", "", 3.0, 1.0, 0.0)).is_ok()).to_equal(true)
+        expect(doc.undo_depth()).to_equal(2)
+        expect(doc.undo()).to_equal(true)
+        # oracle: LIFO — the add (newest) is undone first; the move stays
+        expect(gap12_ids(doc)).to_equal(GAP12_COIN_GARDEN_IDS)
+        expect(doc.position_of(coin).0).to_equal(p1.0)
+        expect(doc.undo()).to_equal(true)
+        expect(doc.position_of(coin).0).to_equal(p0.0)
+        expect(doc.position_of(coin).1).to_equal(p0.1)
+        expect(doc.redo()).to_equal(true)
+        expect(doc.position_of(coin).0).to_equal(p1.0)
+        step("A new edit clears the redo branch")
+        expect(doc.remove_object(ObjectId.literal("coin_3")).is_ok()).to_equal(true)
+        # oracle: CommandHistory.push_command empties `future`
+        expect(doc.redo()).to_equal(false)
+        expect(doc.undo_depth()).to_equal(2)
