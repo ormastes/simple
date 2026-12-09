@@ -146,12 +146,16 @@ struct, a returned capturing closure, closures in struct fields, a named fn
 and a lambda through one param, `fn(i64, f64) -> f64` / `fn(f64) -> i64`, a
 closure forwarded through two callees, a 12-parameter closure (word
 overflow: no facts) and `arr.map` plus a callee. Forcing every word to
-"all consumed, fresh" fails 11 of these on the JIT.
+"all consumed, fresh" fails 11 escape cases on the JIT (5 of the new ones,
+6 of the earlier ones).
 
 **Still leaking (no facts):** a closure from an imported fn value or a
 module-level `val G = F`, an LLVM-built closure, a closure with more than 11
-parameters, and a closure the runtime calls (`arr.map`). `apply(f, x)`
-small enough to be inlined was already flat (the same-function path).
+parameters, and a closure the runtime calls (`arr.map`). A one-line
+`apply(f, x)` called in a loop is inlined into the loop's function, so it was
+already flat on this base (29.6 MB at 1e6); the 115 MB figure above came from
+a shape that was not inlined, and the passed-in loop (`run(f, n)`) is the
+shape that still leaked here (108 MB at 1e6 on base).
 
 **Found on the way:** the seed refuses `fn collect(f: fn(f64) -> [f64], ..)`
 called with `val f: fn(f64) -> [f64] = \x: [x]` with a self-contradictory

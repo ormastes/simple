@@ -6,10 +6,11 @@
 //! called 1e6 times reached ~118 MB RSS; two closures in an untyped array,
 //! 205 MB at 2e6 calls.
 //!
-//! The call site now frees a box it made for the call when the callee is one
-//! of the lambdas this function creates (entry-pointer compare) whose facts
-//! (`mir::LambdaBoundaryFacts`) prove the box dies with the call, and MIR
-//! frees an operand box right after the `rt_any_*` helper that read it.
+//! The call site now frees a box it made for the call when the callee
+//! closure's facts (`mir::LambdaBoundaryFacts`, stamped on the closure object
+//! at creation and read with `rt_closure_boundary_facts`) prove the box dies
+//! with the call -- wherever the closure was created -- and MIR frees an
+//! operand box right after the `rt_any_*` helper that read it.
 //!
 //! The escape tests run both engines (interpreter = oracle): a lambda that
 //! returns, stores, captures or ignores its argument, or answers a value held

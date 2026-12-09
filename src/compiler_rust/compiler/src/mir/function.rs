@@ -76,8 +76,9 @@ pub struct OutlinedBody {
 }
 
 /// What a lambda's boxed entry does with the `f64` boxes crossing it
-/// (todo 1124). A call site that created a box solely for the call may free
-/// it after a call that provably entered THIS lambda.
+/// (todo 1124). Stamped on the closure object at creation (`encode`), so a
+/// call site that created a box solely for the call may free it after
+/// calling any closure whose word says the entry consumed it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LambdaBoundaryFacts {
     /// Per parameter: the box the caller passes never outlives the call
@@ -168,9 +169,11 @@ pub struct MirFunction {
     /// Type parameter bindings for specializations (e.g., T -> Int)
     pub type_bindings: HashMap<String, TypeId>,
     /// Per lambda this function creates (keyed by its `ClosureCreate`
-    /// `func_name`): which `f64` boxes handed to / answered by its boxed
-    /// entry provably die with the call (todo 1124). Filled by lambda
-    /// lowering; read by the JIT indirect-call door. Absent: nothing is freed.
+    /// `func_name`) and per named fn it loads as a value: which `f64` boxes
+    /// handed to / answered by its boxed entry provably die with the call
+    /// (todo 1124). Filled by lambda lowering and
+    /// `record_named_fn_value_facts`; the JIT stamps it on the closure it
+    /// builds. Absent: the closure carries no facts and nothing is freed.
     pub lambda_boundary_facts: HashMap<String, LambdaBoundaryFacts>,
     /// Todo 1124: this function's indirect calls may free the f64 boxes they
     /// made, guided by the facts the callee closure carries. Off for the JIT
