@@ -132,6 +132,36 @@ describe "slides transition: invalid timing is refused":
         step("Verify y control points outside [0, 1] stay legal")
         expect(_refusal(400, "cubic-bezier(0.5, 1.5, 0.5, -0.5)")).to_equal("accepted")
 
+describe "slides transition: an unvalidated timing cannot inject deck structure":
+    it "refuses_an_injected_easing_in_the_slide_setter":
+        # @req REQ-WP14-029
+        step("Set a hand-built timing whose easing carries a separator and a notes directive")
+        val parsed = parse_deck("A\n---\nB")
+        val bad = TransitionTiming(duration_ms: 5, easing: "linear\n---\nInjected\n@notes: pwn")
+        val a = set_slide_transition_timing(set_slide_transition(parsed[0], "fade"), bad)
+        step("Verify the setter refuses it: the slide keeps the default timing")
+        expect(a.transition_timing.duration_ms).to_equal(0)
+        expect(a.transition_timing.easing).to_equal("linear")
+
+    it "escapes_an_injected_easing_on_save_and_reports_it_on_load":
+        # @req REQ-WP14-029
+        step("Bypass the setter with a direct Slide constructor, then save and reload")
+        val parsed = parse_deck("A\n---\nB")
+        val p = parsed[0]
+        val bad = TransitionTiming(duration_ms: 5, easing: "linear\n---\nInjected\n@notes: pwn")
+        val a = Slide(id: p.id, layout: p.layout, elements: p.elements, notes: p.notes, background: p.background, transition: "fade", builds: p.builds, transition_timing: bad)
+        val slides: [Slide] = [a, parsed[1]]
+        val saved = deck_to_text(slides)
+        val back = parse_deck(saved)
+        # @capture(text): saved deck text
+        step("Verify still two slides, no injected notes, and the refused line is reported")
+        # oracle: the input deck has exactly 2 slides and no notes
+        expect(back.len()).to_equal(2)
+        expect(back[0].notes).to_equal("")
+        expect(back[1].notes).to_equal("")
+        expect(back[0].transition_timing.duration_ms).to_equal(0)
+        expect(deck_transition_problems(saved).len()).to_equal(1)
+
 describe "slides transition: presenter progress":
     it "reports_the_shown_slides_eased_progress":
         # @req REQ-WP14-025
@@ -195,6 +225,21 @@ describe "slides deck: transition timing persists":
         expect(problems[0]).to_start_with("line 5: ")
         expect(problems[1]).to_start_with("line 6: ")
         expect(problems[2]).to_start_with("line 9: ")
+
+    it "reports_a_second_valid_timing_line_on_one_slide_as_a_duplicate":
+        # @req REQ-WP14-027
+        step("Load a deck whose slide A has two valid timing lines and slide B one")
+        val content = "A\n@transition-timing: 400 ease-in\n@transition-timing: 900 linear\n---\nB\n@transition-timing: 300 ease-out"
+        val back = parse_deck(content)
+        val problems = deck_transition_problems(content)
+        # @capture(text): reported problems
+        step("Verify the first line wins and only the second line of slide A is reported")
+        # oracle: line 3 is the second valid line of section A; line 6 is the
+        # first (only) line of section B and is not a duplicate
+        expect(back[0].transition_timing.duration_ms).to_equal(400)
+        expect(back[1].transition_timing.duration_ms).to_equal(300)
+        expect(problems.len()).to_equal(1)
+        expect(problems[0]).to_start_with("line 3: duplicate")
 
     it "reports_timing_as_dropped_on_pptx_export_but_kept_by_deck":
         # @req REQ-WP14-028

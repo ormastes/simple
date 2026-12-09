@@ -437,14 +437,24 @@ fn _extract_transition_timing(lines: [text]) -> TransitionTiming:
 fn deck_transition_problems(content: text) -> [text]:
     """One `line <n>: malformed @transition-timing: line: <text>` entry
     (1-based line of `content`) per timing line parse_deck cannot load, so
-    a refused duration/easing is never dropped silently."""
+    a refused duration/easing is never dropped silently; and one
+    `line <n>: duplicate @transition-timing: line ignored: <text>` per valid
+    line after the first valid one of the same slide section (parse_deck
+    keeps the first, so a re-save would drop the later ones)."""
     var out: [text] = []
     var n = 1
+    var have_valid = false
     for line in content.split("\n"):
         val t = line.trim()
-        if t.starts_with(_TRANSITION_TIMING_PREFIX):
+        if t == "---":
+            have_valid = false
+        elif t.starts_with(_TRANSITION_TIMING_PREFIX):
             if _parse_transition_timing_line(t).is_none():
                 out.push("line {n}: malformed @transition-timing: line: {t}")
+            elif have_valid:
+                out.push("line {n}: duplicate @transition-timing: line ignored: {t}")
+            else:
+                have_valid = true
         n = n + 1
     out
 
@@ -879,8 +889,16 @@ fn _slide_content_lines(slide: Slide) -> [text]:
             lines.push("{_NOTES_PREFIX} {slide.notes}")
     if slide.transition != "":
         lines.push("{_TRANSITION_PREFIX} {slide.transition}")
-    if not transition_timing_is_default(slide.transition_timing):
-        lines.push("{_TRANSITION_TIMING_PREFIX} {slide.transition_timing.duration_ms} {slide.transition_timing.easing}")
+    val tt = slide.transition_timing
+    if not transition_timing_is_default(tt):
+        # Defence in depth: a timing built without `transition_timing_new`
+        # may carry a line break. Its easing is then written %-escaped as one
+        # token, so it cannot inject deck structure; the line is refused on
+        # load and listed by `deck_transition_problems`, never lost silently.
+        var easing = tt.easing
+        if transition_timing_new(tt.duration_ms, tt.easing).is_err():
+            easing = _encode_build_field(tt.easing)
+        lines.push("{_TRANSITION_TIMING_PREFIX} {tt.duration_ms} {easing}")
     for b in slide.builds.steps:
         lines.push("{_BUILD_PREFIX} {_encode_build_field(b.target_id)} {_encode_build_field(b.effect)} {_encode_build_field(b.category)} {_encode_build_field(b.trigger)} {b.duration_ms} {b.delay_ms}")
 

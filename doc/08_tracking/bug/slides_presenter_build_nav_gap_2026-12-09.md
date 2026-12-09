@@ -28,8 +28,16 @@ Lane: WP-14 Slides slice, branch `work/wp14-slides-nav-20261209`.
   "solves_a_custom_cubic_bezier_through_the_shared_solver". Sabotage (upper
   clamp disabled) turns "clamps_progress_to_the_unit_interval" red.
 - Known limits: pptx import/export of duration/easing absent (`spd`/`p14:dur`
-  not written); `steps()` easings refused for slides; a second timing line on
-  one slide is ignored (first valid wins), not reported.
+  not written); `steps()` easings refused for slides.
+- Review fixes (#15826): a hand-built `TransitionTiming` with a line break in
+  its easing injected deck structure on save. `set_slide_transition_timing` now
+  refuses an invalid timing (slide unchanged), and `_slide_content_lines` writes
+  an invalid easing %-escaped, so on load it is refused and reported
+  ("refuses_an_injected_easing_in_the_slide_setter",
+  "escapes_an_injected_easing_on_save_and_reports_it_on_load"; writing the raw
+  easing turns the latter red). A second valid `@transition-timing:` line on
+  one slide is now reported as a duplicate by `deck_transition_problems`
+  ("reports_a_second_valid_timing_line_on_one_slide_as_a_duplicate"). 14/14.
 
 ## Closed 2026-12-09 (gaps 1-3)
 
