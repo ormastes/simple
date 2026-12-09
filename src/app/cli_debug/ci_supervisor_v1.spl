@@ -18,6 +18,7 @@ use app.cli_debug.ci_failure_contract_v1.{
     CiRunIdentityV1, CiOutcomeV1, CiRawExitV1, CiFailureRecordV1, CiFailureLatchV1,
     CiDumpStatusV1, CiArtifactSinkV1, CiFinishResultV1, CiStartV1,
     ci_write_starting_status_v1, ci_finish_started_errors_v1, ci_console_lines_v1, ci_failure_id_v1,
+    ci_drain_deadline_ns_v1,
 }
 
 val _SUP_MAX_OUTPUT_BYTES: i64 = 1048576
@@ -44,6 +45,8 @@ pub struct CiSuperviseResultV1:
     finish: CiFinishResultV1
     artifact_dir: text
     console_lines: [text]
+    board_released: bool
+    release_error: text
 
 fn _safe_segment(s: text) -> text:
     s.replace("/", "_").replace("\\", "_").replace(":", "_")
@@ -141,12 +144,27 @@ pub fn ci_exit_failure_v1(failure_id: text, code: i64) -> CiFailureRecordV1:
 fn _early_exit(sink_ok: bool, dir: text) -> CiSuperviseResultV1:
     CiSuperviseResultV1(
         finish: CiFinishResultV1(exit_code: 125, status_written: sink_ok, error_written: false, reporter_errors: ["artifact dir: create failed"]),
-        artifact_dir: dir, console_lines: [])
+        artifact_dir: dir, console_lines: [], board_released: false, release_error: "")
 
 fn _build_id_exact(build_id: text) -> bool:
     build_id.starts_with("sha256:") and build_id.byte_len() == 71
 
+# Releases the worker/board a run held (probe lease, board power/session). Called
+# once, AFTER the final status.json is committed, on every path that created one.
+pub trait CiBoardReleaseV1:
+    me fn release(worker: text, session_id: text, artifact_dir: text) -> Result<(), text>
+
+pub class CiNoBoardV1:
+    released: bool
+
+impl CiBoardReleaseV1 for CiNoBoardV1:
+    me fn release(worker: text, session_id: text, artifact_dir: text) -> Result<(), text>:
+        Ok(())
+
 pub fn ci_supervise_v1<S: CiArtifactSinkV1>(sink: S, spec: CiRunSpecV1) -> CiSuperviseResultV1:
+    ci_supervise_release_v1(sink, spec, CiNoBoardV1(released: false))
+
+pub fn ci_supervise_release_v1<S: CiArtifactSinkV1, B: CiBoardReleaseV1>(sink: S, spec: CiRunSpecV1, board: B) -> CiSuperviseResultV1:
     val dir = ci_artifact_dir_v1(spec.base_dir, spec.run_id, spec.attempt, spec.worker, spec.session_id)
     if dir == "" or not file_exists(dir):
         return _early_exit(false, dir)
@@ -175,7 +193,8 @@ pub fn ci_supervise_v1<S: CiArtifactSinkV1>(sink: S, spec: CiRunSpecV1) -> CiSup
     val code = ran.2
     journal.append(JournalStreamV1.Stdout, text_to_bytes(out))
     journal.append(JournalStreamV1.Stderr, text_to_bytes(err))
-    # Step 2: latch the first failure (set-once).
+    # Step 2: latch the first failure (set-once). The drain budget runs from here.
+    val latched_ns = time_now_nanos()
     val latch = CiFailureLatchV1()
     val failure_id = ci_failure_id_v1("", "F-" + _safe_segment(spec.run_id) + "-{spec.attempt}-" + _safe_segment(spec.worker))
     val assert_line = _first_assert_line(out + "\n" + err)
@@ -211,8 +230,17 @@ pub fn ci_supervise_v1<S: CiArtifactSinkV1>(sink: S, spec: CiRunSpecV1) -> CiSup
                 dump = CiDumpStatusV1(status: "unavailable", reason: "evidence artifacts not writable", bundle_root: "")
     # Steps 3-8: exit code fixed first, then error.md, then final status.json.
     val now_ns = time_now_nanos()
-    val finish = ci_finish_started_errors_v1(sink, identity, start, latch, journal, dump, now_ns + _SUP_DRAIN_BUDGET_NS, now_ns, prior_errors)
+    val finish = ci_finish_started_errors_v1(sink, identity, start, latch, journal, dump, ci_drain_deadline_ns_v1(latched_ns, _SUP_DRAIN_BUDGET_NS), now_ns, prior_errors)
     var console: [text] = []
     if first.is_some():
         console = ci_console_lines_v1(spec.test, first.unwrap(), dir + "/status.json", dir + "/error.md", dump)
-    CiSuperviseResultV1(finish: finish, artifact_dir: dir, console_lines: console)
+    # Release last: the final status.json is already committed above.
+    var held = board
+    var released = false
+    var release_error = ""
+    match held.release(spec.worker, spec.session_id, dir):
+        case Ok(_):
+            released = true
+        case Err(why):
+            release_error = why
+    CiSuperviseResultV1(finish: finish, artifact_dir: dir, console_lines: console, board_released: released, release_error: release_error)

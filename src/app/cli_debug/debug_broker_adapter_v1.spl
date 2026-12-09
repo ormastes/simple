@@ -16,7 +16,7 @@ use app.debug_broker.ids.{QualifiedSessionId, qualified_id_format}
 use app.debug_broker.state.{SessionRecordV1, record_new, record_on_resume, record_close, record_on_exit_code, record_on_assert_exit, record_with_assert_reason, record_with_cursor, record_with_capture, TargetStateV1}
 use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1, OUTPUT_CONFIGURE_CORE_PREFIX}
 use app.debug_broker.launch_payload.{launch_payload_decode, launch_payload_sink}
-use app.debug_broker.output_wire.{OutputEntryV1, output_wire_encode}
+use app.debug_broker.output_wire.{OutputEntryV1, output_wire_encode, output_wire_gap_entry}
 
 pub struct DebugServiceBackendV1:
     service: DebugServiceV1
@@ -264,6 +264,12 @@ impl BrokerBackendV1 for DebugServiceBackendV1:
             return ""
         val read = self.journals[qid].read_after(after, max)
         var es: [OutputEntryV1] = []
+        var gapped = false
+        match output_wire_gap_entry(after, self.journals[qid].next_seq - 1, read.earliest_available, read.dropped_bytes, read.log_path):
+            case Some(gap):
+                es.push(gap)
+                gapped = true
+            case None: ()
         for e in read.entries:
             val s = if e.stream == JournalStreamV1.Stdout: "stdout" else: "stderr"
             es.push(OutputEntryV1(seq: e.seq, stream: s, text: journal_entry_text_v1(e)))
@@ -271,7 +277,8 @@ impl BrokerBackendV1 for DebugServiceBackendV1:
             return ""
         var notes: [OutputEntryV1] = []
         val trunc = journal_truncation_note_v1(read)
-        if trunc != "":
+        # The R39 gap entry already reports the dropped bytes for this read; do not repeat them.
+        if trunc != "" and not gapped:
             notes.push(OutputEntryV1(seq: 0, stream: "dropped", text: trunc))
         if read.sink_error != "":
             notes.push(OutputEntryV1(seq: 0, stream: "sink-error", text: read.sink_error))
