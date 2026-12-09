@@ -3921,8 +3921,6 @@ pub fn _shell_signed_int_or(value: text, default: i64) -> i64:
 # nonblocking step; the pump below polls stdin, stdout and stderr in turn, so a
 # child that fills one pipe while we wait on another cannot deadlock us.
 # stderr state: -2 not separately piped, -1 unknown/error, 0 open, 1 EOF.
-# ponytail: no stdin-close extern yet, so exchange suits children that know the
-# input length (or read none). Add rt_process_close_stdin_v1 when a caller needs EOF.
 use std.nogc_sync_mut.io.time_ops.{sleep_ms}
 
 @unsafe(reason: "raw split-stderr piped spawn; positive PID is owned and -1 is the failure sentinel", capabilities: [ffi])
@@ -3937,6 +3935,8 @@ extern fn rt_process_read_stderr(pid: i64) -> text
 extern fn rt_process_stderr_state_v1(pid: i64) -> i64
 @unsafe(reason: "raw nonblocking [u8] stdin write at offset; count accepted, 0 pipe full, -1 failure; contract: 0 means the operation failed", capabilities: [ffi])
 extern fn rt_process_write_stdin_bytes_some_v1(pid: i64, data: [u8], offset: i64, max_bytes: i64) -> i64
+@unsafe(reason: "closes owned piped child stdin write end so child observes EOF; 0 success, -1 invalid/error", capabilities: [ffi])
+extern fn rt_process_close_stdin_v1(pid: i64) -> i64
 
 @allow(primitive_api)  # reason: raw OS pipe ABI — pid, byte counts and [u8] payloads are the wire format, mirroring the legacy piped wrappers
 pub val PIPED_BYTES_CHUNK_V1: i64 = 65536
@@ -4010,6 +4010,16 @@ pub fn process_write_stdin_bytes_some_result(pid: i64, data: [u8], offset: i64, 
     if accepted < 0: return Err("process_stdin_write_failed")
     Ok(accepted)
 
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in process_close_stdin_result", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid matches sibling piped process wrappers
+pub fn process_close_stdin_result(pid: i64) -> Result<(), text>:
+    if pid <= 0: return Err("invalid_process_handle")
+    var rc: i64 = -1
+    unsafe(capabilities: [ffi]):
+        rc = rt_process_close_stdin_v1(pid)
+    if rc != 0: return Err("process_stdin_close_failed")
+    Ok(())
+
 # One pump step: at most one stdin write and one read of each stream.
 @allow(primitive_api)  # reason: raw OS pipe ABI — pid, byte counts and [u8] payloads are the wire format, mirroring the legacy piped wrappers
 pub struct PipedPumpV1:
@@ -4053,18 +4063,23 @@ pub struct PipedExchangeV1:
     stdout: [u8]
     stderr: [u8]
 
-# Write all of `input` while draining stdout and stderr until both reach EOF.
+# Write all of `input`, close stdin for EOF, and drain stdout and stderr until both reach EOF.
 @allow(primitive_api)  # reason: raw OS pipe ABI — pid, byte counts and [u8] payloads are the wire format, mirroring the legacy piped wrappers
 pub fn process_piped_exchange_bytes_v1(pid: i64, input: [u8], timeout_ms: i64) -> Result<PipedExchangeV1, text>:
     var out: [u8] = []
     var err: [u8] = []
     var offset: i64 = 0
+    var stdin_closed = false
     val deadline = time_now_unix_micros() + timeout_ms * 1000
     while true:
         val step = process_piped_pump_bytes_v1(pid, input, offset)
         if step.is_err(): return Err(step.unwrap_err())
         val s = step.unwrap()
         offset = offset + s.written
+        if not stdin_closed and offset >= input.len():
+            val closed = process_close_stdin_result(pid)
+            if closed.is_err(): return Err(closed.unwrap_err())
+            stdin_closed = true
         out.extend(s.stdout_chunk)
         err.extend(s.stderr_chunk)
         if s.stdout_eof and s.stderr_eof and offset >= input.len():
