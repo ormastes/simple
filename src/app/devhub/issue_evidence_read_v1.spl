@@ -1,0 +1,92 @@
+# Immediate composition of existing DevHub issue/wiki readers and Caret trace
+# rendering. The retained relation is supplied by the trusted trace owner;
+# callers cannot manufacture it from a serialized request.
+use app.devhub.project_authority_v1.DevHubProjectScopeV1
+use app.devhub.issue_snapshot_read_v1.{DevHubIssueSnapshotV1, DevHubIssueReadV1, devhub_issue_snapshot_read_v1}
+use app.devhub.wiki_document_read_v1.{DevHubWikiDocumentV1, devhub_wiki_document_read_v1}
+use app.spipe.knowledge_scope_resolver_v1.{KnowledgeScopeKeyV1, KnowledgeScopePolicyRevisionV1, KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1}
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+use std.scv.distributed_identity.EntityRef
+use std.scv.db_reducer.db_field_value
+use std.scv.db_patch.DbValue
+use app.editor.trace_view_host.TraceEvidenceBundleV2
+use app.llm_caret.workbench.a2ui_trace_surface_v1.trace_a2ui_renderable_html_v1
+use std.common.traceability.model.{TraceNodeKind, TraceRelation}
+
+pub struct DevHubIssueTraceBindingV1:
+    scope: DevHubProjectScopeV1
+    issue_identity: text
+    issue_snapshot_revision: text
+    issue_graph_id: text
+    wiki_owner_id: text
+    wiki_revision: text
+    wiki_path: text
+    wiki_digest: text
+    wiki_graph_id: text
+    sspec_id: text
+    bundle: TraceEvidenceBundleV2
+
+pub struct DevHubIssueEvidenceReadV1:
+    issue: DevHubIssueReadV1
+    wiki: DevHubWikiDocumentV1
+    sspec_id: text
+    trace_html: text
+
+fn _issue_evidence_same_scope_v1(a: DevHubProjectScopeV1, b: DevHubProjectScopeV1) -> bool:
+    a.realm.value == b.realm.value and a.project_id == b.project_id and a.policy_revision == b.policy_revision
+
+fn _issue_evidence_sspec_v1(issue: DevHubIssueReadV1) -> text:
+    match db_field_value(issue.row.fields, "sspec"):
+        case DbValue.Text(value): value
+        case _: ""
+
+fn _issue_evidence_relation_valid_v1(binding: DevHubIssueTraceBindingV1, issue: DevHubIssueReadV1, wiki: DevHubWikiDocumentV1, sspec: text) -> bool:
+    if not _issue_evidence_same_scope_v1(binding.scope, issue.scope) or not _issue_evidence_same_scope_v1(binding.scope, wiki.scope): return false
+    if binding.issue_identity != issue.row.entity or binding.issue_snapshot_revision != issue.snapshot_revision or binding.wiki_owner_id != wiki.owner_id or binding.wiki_revision != wiki.mount_revision or binding.wiki_path != wiki.relative_path or binding.wiki_digest != wiki.content_sha256 or binding.sspec_id != sspec: return false
+    if binding.issue_graph_id == "" or binding.wiki_graph_id == "" or binding.issue_graph_id == binding.wiki_graph_id or binding.issue_graph_id == sspec or binding.wiki_graph_id == sspec: return false
+    val graph = binding.bundle.graph
+    val sel = binding.bundle.selection
+    if sel.entity_id != sspec or (sel.entity_kind != TraceNodeKind.TestCase and sel.entity_kind != TraceNodeKind.ParameterizedCase): return false
+    if graph.nodes.len() > 65536 or graph.edges.len() > 65536: return false
+    var issue_nodes: i64 = 0
+    var wiki_nodes: i64 = 0
+    var test_nodes: i64 = 0
+    for node in graph.nodes:
+        if node.id == binding.issue_graph_id:
+            if node.kind != TraceNodeKind.Bug: return false
+            issue_nodes = issue_nodes + 1
+        if node.id == binding.wiki_graph_id:
+            if node.kind != TraceNodeKind.Document: return false
+            wiki_nodes = wiki_nodes + 1
+        if node.id == sspec:
+            if node.kind != sel.entity_kind: return false
+            test_nodes = test_nodes + 1
+    if issue_nodes != 1 or wiki_nodes != 1 or test_nodes != 1: return false
+    var linked_test = false
+    var linked_wiki = false
+    for edge in graph.edges:
+        if edge.from_id == binding.issue_graph_id and edge.to_id == sspec and edge.relation == TraceRelation.VerifiedBy: linked_test = true
+        if edge.from_id == binding.issue_graph_id and edge.to_id == binding.wiki_graph_id and edge.relation == TraceRelation.DescribedBy: linked_wiki = true
+    linked_test and linked_wiki
+
+@allow(primitive_api)  # Exact authority-owner millisecond clock scalar.
+pub fn devhub_issue_evidence_read_v1(store: AuthorityStoreV1, caller: AuthenticatedSessionV1,
+        scope: DevHubProjectScopeV1, permit: ExecutionPermitV1, now_ms: i64,
+        issue_revision: text, issue_ref: EntityRef, wiki_key: KnowledgeScopeKeyV1, wiki_policy: KnowledgeScopePolicyRevisionV1,
+        wiki_revision: text, wiki_path: text,
+        issue_lookup: fn(DevHubProjectScopeV1) -> Result<DevHubIssueSnapshotV1, text>,
+        wiki_lookup: fn(DevHubProjectScopeV1, KnowledgeScopeKeyV1) -> Result<KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1>,
+        trace_lookup: fn(DevHubProjectScopeV1, DevHubIssueReadV1, DevHubWikiDocumentV1, text) -> Result<DevHubIssueTraceBindingV1, text>) -> Result<DevHubIssueEvidenceReadV1, text>:
+    val issue = devhub_issue_snapshot_read_v1(store, caller, scope, permit, now_ms, issue_revision, issue_ref, issue_lookup)?
+    if issue.row.kind != "bug": return Err("issue_evidence_not_bug_backed")
+    val wiki = devhub_wiki_document_read_v1(store, caller, scope, wiki_key, wiki_policy, permit, now_ms, wiki_revision, wiki_path, wiki_lookup)?
+    val sspec = _issue_evidence_sspec_v1(issue)
+    if sspec == "" or sspec.byte_len() > 256: return Err("issue_evidence_missing_spec")
+    val binding = trace_lookup(scope, issue, wiki, sspec)
+    if binding.is_err(): return Err("issue_evidence_unavailable")
+    val value = binding.unwrap()
+    if not _issue_evidence_relation_valid_v1(value, issue, wiki, sspec): return Err("issue_evidence_relation_mismatch")
+    val rendered = trace_a2ui_renderable_html_v1(value.bundle)
+    if rendered.is_err(): return Err("issue_evidence_unavailable")
+    Ok(DevHubIssueEvidenceReadV1(issue: issue, wiki: wiki, sspec_id: sspec, trace_html: rendered.unwrap()))
