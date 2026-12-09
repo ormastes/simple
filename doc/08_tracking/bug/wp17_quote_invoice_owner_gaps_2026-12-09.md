@@ -1,6 +1,6 @@
 # WP-17 quote -> invoice: steps with no owner (2026-12-09)
 
-Status: OPEN (order tax closed 2026-12-09; single-line quote closed 2026-12-10; multi-line/numbering/partial-payment open). Lane: WP-17 business slice ("End-to-end CRM -> quote ->
+Status: OPEN (order tax, multi-line invoice and invoice numbering closed 2026-12-09; single-line quote closed 2026-12-10; multi-line quote accept/partial-payment open). Lane: WP-17 business slice ("End-to-end CRM -> quote ->
 invoice/order through qualified DB").
 
 ## What exists (probed green)
@@ -50,7 +50,7 @@ invoice/order through qualified DB").
    is stored on the order's `created` event (`sale_order_jurisdiction`) and a
    same-key replay posts nothing (`it "a replayed taxed order ..."`).
 
-4. No quote entity (2026-12-10). New owner `enterprise_sale/quote.spl`:
+6. No quote entity (2026-12-10). New owner `enterprise_sale/quote.spl`:
    revisioned quote records (lines: sku, qty, catalog unit price in minor
    units, jurisdiction, rate frozen at entry); states draft -> sent ->
    accepted | rejected, `expired` derived from a caller-passed epoch (no wall
@@ -79,16 +79,64 @@ invoice/order through qualified DB").
    rolled back on failure; amounts use the 2^60 - 1 ceiling of sales_invoice
    (new probe: 1e15 x 1999 fits i64 but is refused).
 
+4. Multi-line invoice + gap-free numbering (closed 2026-12-09). New owner
+   `enterprise_sale/sales_invoice.spl`: `sale_issue_invoice(..., jurisdiction,
+   lines: [SaleInvoiceLine])` taxes each line through `tax_effective_rate_bp` +
+   `tax_round_half_up` (per line, as `sale_place_order_taxed` and
+   `tax_breakdown` do), totals = sum of lines, posts Dr AR / Cr sales_revenue
+   net and Dr AR / Cr tax_payable tax via `gl_post_pair` under ref `INV-<n>`.
+   The number is `last + 1` of the tenant, read inside the UoW; the header row
+   (the number) is written last; every refusal (empty lines, qty/price <= 0,
+   unknown sku `not-found`, no rate `invalid-record`, period lock) happens
+   before the UoW, so it burns no number; a same-key replay returns the
+   recorded number. Authorization: `session_valid` + `role_allows(...,
+   "sale.order.place")` (no new action; a `sale.invoice.issue` grant would need
+   the foundation ADR). Specs: `enterprise_sales_invoice_spec.spl` 5/5 —
+   repro `it "a three-line invoice with mixed tax rates ..."` (tax 679, AR
+   10796; per-invoice grouping would give 678) and `it "invoice numbers run 1,
+   2, 3 per tenant independently"`; generalization: refused-invoice-no-gap,
+   replay, authz. Red before: module absent (`does not export
+   'sales_invoice'`). Sabotage: dropping the tenant filter in
+   `sale_invoice_last_number` turns the numbering example red (4/5), restored.
+   Known limit: single-writer store; concurrent writers on one tenant would
+   need a unique (tenant_id, invoice_no) constraint the non-ACID backends lack.
+
+5. Review fixes to `sale_issue_invoice` (PR #15798, 2026-12-09):
+   - i64 overflow was accepted (qty 2^62 x 4 + 1 x 5 stored net 5). qty x unit,
+     net x rate_bp + 5000 and the running totals are now checked against
+     2^60 - 1 before the UoW and refused `invalid-record`. Spec `it "an invoice
+     whose amounts overflow is refused instead of wrapping"`.
+   - Line, header, outbox, audit, idempotency and commit writes after the GL
+     post were unchecked. Each is now checked: on failure the UoW is rolled
+     back and the call returns `store-error`. Test seam:
+     `sale_issue_invoice_faulted` / `SaleInvoiceFaults`. Spec `it "a write that
+     fails after the journal posting rolls the invoice back and burns no
+     number"`.
+   - (tenant, invoice_no) uniqueness. The store enforces no UNIQUE (probed: a
+     duplicate insert under UNIQUE(a, b) returns true). The number is now
+     1 + max(header numbers, `INV-<n>` journal refs), so an entry left by a
+     non-ACID rollback is never reused. The header insert is also preceded by
+     an in-UoW existence check (`conflict`). Spec `it "a journal entry already
+     holding INV-n is never reused by a new header"`.
+   - The same idempotency key with a different request (lines or jurisdiction)
+     is now refused `conflict`; the request is stored on the header. Spec
+     `it "the same idempotency key over different lines is a conflict ..."`.
+   - A GL post failure inside the UoW now returns `invalid-transition` only
+     when the period is closed, otherwise `store-error`.
+   - Sabotage: each of the four fixes was disabled in turn, and its spec went
+     red (8/9 or 7/9). All were restored.
+
 ## Still open (no owner)
 
 | Gap | Where it would live | Probe | Unblock condition |
 |-----|--------------------|-------|-------------------|
-| multi-line quote cannot be accepted | `enterprise_sale/quote.spl` `quote_accept`, the `lines.len() != 1` rung (denies `invalid-record`) | RED, `@tag:in-development`: `enterprise_quote_multiline_accept_spec.spl` (AR 15811 expected) | the multi-line order owner below; then `quote_accept` places one order for all lines |
-| a squatted order id blocks accept | `quote_accept` books order `<q>-R<rev>`; a caller who already placed an order under that id makes `sale_place_order_taxed` deny `invalid-record`, so the quote can never be accepted | not probed (record only) | an order-number allocator owned by the order path (see numbering row) |
+| multi-line quote cannot be accepted | `enterprise_sale/quote.spl` `quote_accept`, the `lines.len() != 1` rung (denies `invalid-record`) | RED, `@tag:in-development`: `enterprise_quote_multiline_accept_spec.spl` (AR 15811 expected) | a multi-line ORDER path (`sale_issue_invoice` is multi-line but invoice-only: no order row, no stock reservation); then `quote_accept` places one order for all lines |
+| a squatted order id blocks accept | `quote_accept` books order `<q>-R<rev>`; a caller who already placed an order under that id makes `sale_place_order_taxed` deny `invalid-record`, so the quote can never be accepted | not probed (record only) | an order-number allocator owned by the order path |
 | no reprice path after price/rate drift | `quote_accept` denies `conflict` when catalog price or tax rate changed since entry; revising copies the stale frozen price | not probed (record only) | `quote_revise` (or a reprice command) re-reads catalog price and rate into the new revision |
 | customer-side accept not modelled | `quote_accept` is gated by the seller role (`sale.order.place`); no customer actor/portal | not probed (record only) | a customer identity + action in the RBAC registry |
-| no multi-line sales order/invoice | `sale_place_order` takes ONE sku | not probeable: no API | order/invoice owner accepting lines with discount + tax, totals equal to the accepted quote |
-| no gapless invoice numbering | ids are caller-supplied; uniqueness now enforced for orders only | not probeable: no allocator | per-tenant sequence allocator inside the posting UoW |
+| invoice lines carry no discount / not linked to a quote or order | `sales_invoice.spl` `SaleInvoiceLine` (no discount field, no source quote/order id); no stock reservation | not probeable: no quote | quote owner; invoice built from an accepted quote with `pricing_percent_discount` per line, totals equal to the quote |
+| invoice unit price not checked against the catalog | `sale_issue_invoice` (`sales_invoice.spl`) uses `sale_product_price` only as an existence check; any `unit_cents > 0` is accepted | not probed (record only, review P2) | a pricing policy (catalog price, or catalog price minus an authorized discount) checked before the UoW |
+| no dedicated invoice role action | `sale_issue_invoice` gates on `role_allows(role, "sale.order.place")`; every role that may place orders can issue invoices, so a role that may place orders but must not invoice (e.g. a cashier) cannot be expressed (`foundation.spl:92 role_allows`) | not probed (record only, review P2) | a `sale.invoice.issue` action in the foundation role table (needs the foundation ADR) |
 | no partial-payment command | `sale_pay_order` (goods_sale.spl:198) is all-or-nothing; the probe settles through `gl_post_pair` | green spec uses the GL seam | a guarded payment-allocation command |
 | channel orders are imported untaxed | `enterprise_channel/channel_hub.spl:345` calls `sale_place_order` (no jurisdiction) | not probed: channel orders carry no ship-to jurisdiction | channel import maps the external order's ship-to to a jurisdiction and calls `sale_place_order_taxed` |
 

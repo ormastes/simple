@@ -18,9 +18,12 @@ use app.dev_server.swa_archive_host_v1.{
 }
 use app.dev_server.managed_service_server_v1.{ComponentDescriptorV1, ManagedServiceHostV1}
 use app.dev_server.identity_and_devhub_v1.{render_capabilities_sdn_v1, render_capabilities_json_v1}
+use app.dev_server.spk_service_package_v1.{inspect_spk_bytes_v1}
+use app.dev_server.api_router_v1.{ApiHttpRequestV1, DevServerApiRouterV1}
+use app.dev_server.devhub_client_v1.{DevHubClientConfigV1, DevHubSimpleServerClientV1}
 
 fn _usage() -> text:
-    "Usage: simple_dev_server <status|doctor|policy-check|capabilities|swa-inspect|service|--serve> [options]"
+    "Usage: simple_dev_server <status|doctor|policy-check|capabilities|swa-inspect|spk-inspect|client|service|--serve> [options]"
 
 fn _parse_flag(args: [text], name: text, fallback: text) -> text:
     val prefix = "--{name}="
@@ -36,10 +39,18 @@ fn _parse_flag(args: [text], name: text, fallback: text) -> text:
 
 fn _http_status_line(status: i64) -> text:
     if status == 200: return "200 OK"
+    if status == 400: return "400 Bad Request"
+    if status == 401: return "401 Unauthorized"
     if status == 403: return "403 Forbidden"
     if status == 404: return "404 Not Found"
+    if status == 408: return "408 Request Timeout"
+    if status == 409: return "409 Conflict"
     if status == 413: return "413 Payload Too Large"
-    "400 Bad Request"
+    if status == 429: return "429 Too Many Requests"
+    if status == 499: return "499 Client Closed Request"
+    if status == 500: return "500 Internal Server Error"
+    if status == 503: return "503 Service Unavailable"
+    "{status} Error"
 
 fn _write_http_response(stream: TcpStream, status: i64, content_type: text, body: text):
     val resp = "HTTP/1.1 {_http_status_line(status)}\r\nContent-Type: {content_type}\r\nContent-Length: {body.byte_len()}\r\nConnection: close\r\n\r\n{body}"
@@ -49,7 +60,7 @@ fn _write_http_response(stream: TcpStream, status: i64, content_type: text, body
 fn _is_loopback_addr(addr: text) -> bool:
     addr.starts_with("127.0.0.1:") or addr.starts_with("localhost:")
 
-fn _serve_loopback(addr: text, max_requests: i64) -> i64:
+fn _serve_loopback(addr: text, max_requests: i64, require_auth_on_get: bool) -> i64:
     if not _is_loopback_addr(addr):
         print "simple_dev_server: LOOPBACK_BIND_REQUIRED got {addr}"
         return 2
@@ -69,6 +80,7 @@ fn _serve_loopback(addr: text, max_requests: i64) -> i64:
         "title: DevHub\n"
     )
     val _m = router.mount_from_bytes(addr, 1, swa_bytes, ["issues"], 65536)
+    var api = DevServerApiRouterV1.new_seeded_local_v1()
 
     var host = ManagedServiceHostV1.new("local_dev")
     val _d = host.deploy_component(ComponentDescriptorV1(
@@ -135,15 +147,17 @@ fn _serve_loopback(addr: text, max_requests: i64) -> i64:
                 val parts = req_line.split(" ")
                 val method = if parts.len() >= 1 and parts[0] != "": parts[0] else: "GET"
                 val path = if parts.len() >= 2 and parts[1] != "": parts[1] else: "/"
+                val q_idx = path.index_of("?") ?? -1
+                val clean_path = if q_idx >= 0: path.slice(0, q_idx) else: path
 
                 if bad_framing:
                     _write_http_response(stream, 413, "text/plain; charset=utf-8", "BODY_LIMIT_EXCEEDED")
-                elif path == "/health":
+                elif clean_path == "/health":
                     val h = host.health_report("tracker.issue_edit")
                     _write_http_response(stream, 200, "application/sdn; charset=utf-8", render_service_health_sdn_v1(h))
-                elif path == "/v1/capabilities":
+                elif clean_path == "/v1/capabilities":
                     _write_http_response(stream, 200, "application/json; charset=utf-8", render_capabilities_json_v1("http://" + addr, true))
-                elif path == "/v1/invoke" and method == "POST":
+                elif clean_path == "/v1/invoke" and method == "POST":
                     if req_body == "":
                         _write_http_response(stream, 400, "text/plain; charset=utf-8", "EMPTY_BODY")
                     else:
@@ -158,8 +172,16 @@ fn _serve_loopback(addr: text, max_requests: i64) -> i64:
                         ))
                         val resp_text = if out.ok: out.result_body else: out.error_code
                         _write_http_response(stream, out.status_code, "text/plain; charset=utf-8", resp_text)
-                elif path.starts_with("/app/"):
-                    val eff_sess = if hdr_session != "": hdr_session elif method == "GET": "sess-1" else: ""
+                elif clean_path.starts_with("/v1/projects/") or clean_path.starts_with("/v1/rooms/") or clean_path.starts_with("/v1/meetings/"):
+                    val ar = api.handle_http("http://" + addr, ApiHttpRequestV1(
+                        method: method, path: path, caller_principal: hdr_caller,
+                        tenant_id: "acme", expected_revision: hdr_exp_rev,
+                        idempotency_key: "http-idem-{handled + 1}",
+                        correlation_id: "http-corr-{handled + 1}", body: req_body
+                    ))
+                    _write_http_response(stream, ar.status, ar.content_type, ar.body)
+                elif clean_path.starts_with("/app/"):
+                    val eff_sess = if hdr_session != "": hdr_session elif method == "GET" and not require_auth_on_get: "sess-1" else: ""
                     val r = router.dispatch(HttpRouteRequestV1(
                         origin: addr, method: method, path: path, session_id: eff_sess,
                         csrf_header: hdr_csrf, csrf_expected: "tok", body: req_body, cancelled: false, has_project_access: eff_sess != ""
@@ -253,6 +275,55 @@ fn main() -> i64:
                 print "swa=FAIL error=FILE_READ_FAILED:" + e
                 return 2
 
+    if cmd == "spk-inspect":
+        if args.len() < 3:
+            print "usage: simple_dev_server spk-inspect <archive.spk>"
+            return 2
+        match file_read_regular_no_follow_bounded_bytes(args[2], 16777216):
+            case Ok(bytes):
+                match inspect_spk_bytes_v1(bytes):
+                    case Ok(info):
+                        print "spk=PASS service_id={info.service_id} shape={info.shape_code} generation={info.generation} descriptor={info.descriptor_path} sha256={info.archive_sha256}"
+                        return 0
+                    case Err(e):
+                        print "spk=FAIL error={e}"
+                        return 2
+            case Err(e):
+                print "spk=FAIL error=FILE_READ_FAILED:" + e
+                return 2
+
+    if cmd == "client":
+        if args.len() < 3:
+            print "usage: simple_dev_server client <health|capabilities|issue-create|issue-view|wiki-edit|trace-view|chat-send|meeting-join|plan-create> [--addr=127.0.0.1:8780] [--principal=alice] [--project=simple] [--arg=...] [--rev=-1]"
+            return 2
+        val op = args[2]
+        val addr = _parse_flag(args, "addr", "127.0.0.1:8780")
+        val principal = _parse_flag(args, "principal", "alice")
+        val project = _parse_flag(args, "project", "simple")
+        val arg_v = _parse_flag(args, "arg", "ISSUE-1")
+        val body_v = _parse_flag(args, "body", arg_v)
+        val rev_v = _parse_flag(args, "rev", "-1").to_int() ?? -1
+        val client = DevHubSimpleServerClientV1.new(DevHubClientConfigV1(
+            host_addr: addr, caller_principal: principal, session_id: "cli-sess", csrf_token: "tok", timeout_ms: 2000
+        ))
+        val res = if op == "health": client.get_health()
+        elif op == "capabilities": client.get_capabilities()
+        elif op == "issue-create": client.create_issue(project, body_v)
+        elif op == "issue-view": client.get_issue(project, arg_v)
+        elif op == "wiki-edit": client.put_wiki(project, arg_v, rev_v, body_v)
+        elif op == "trace-view": client.get_trace(project, arg_v)
+        elif op == "chat-send": client.post_room_message(arg_v, body_v)
+        elif op == "meeting-join": client.join_meeting(arg_v)
+        elif op == "plan-create": client.post_plan(project, body_v)
+        else: Err("CLIENT_UNSUPPORTED_OP:" + op)
+        match res:
+            case Ok(ex):
+                print "client_status={ex.status} body={ex.body}"
+                return if ex.status >= 200 and ex.status < 300: 0 else: 2
+            case Err(e):
+                print "client=FAIL error={e}"
+                return 2
+
     if cmd == "service":
         val sub = if args.len() >= 3: args[2] else: "list"
         var host = ManagedServiceHostV1.new("local_dev")
@@ -307,7 +378,8 @@ fn main() -> i64:
     if cmd == "--serve":
         val addr = if args.len() >= 3 and not args[2].starts_with("--"): args[2] else: "127.0.0.1:8780"
         val max_req = _parse_flag(args, "max-requests", "0").to_int() ?? 0
-        return _serve_loopback(addr, max_req)
+        val req_auth = args.contains("--require-auth-on-get")
+        return _serve_loopback(addr, max_req, req_auth)
 
     print _usage()
     2

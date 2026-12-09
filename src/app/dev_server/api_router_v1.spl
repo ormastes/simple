@@ -1,0 +1,413 @@
+# reason: HTTP REST/SSE router exposes status codes, revisions, byte counts, and generations
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# REST & SSE API router for Simple Developer Server (DevHub, Tracker, Wiki,
+# Caret Traceability, Files, Messenger, Meetings, SCV Queue, and Orchestrator).
+
+use app.dev_server.types_v1.{
+    ComponentKindV1, SingletonScopeV1, TransactionModeV1, InvocationEnvelopeV1,
+    InvocationOutcomeV1, render_service_health_sdn_v1
+}
+use app.dev_server.managed_service_server_v1.{ComponentDescriptorV1, ManagedServiceHostV1}
+use app.dev_server.identity_and_devhub_v1.{render_capabilities_json_v1}
+use app.dev_server.swa_archive_host_v1.{format_sse_job_event_v1}
+use app.dev_server.project_services_v1.{
+    HostedTrackerServiceV1, HostedWikiServiceV1, TraceEvidenceCaseV1, evaluate_caret_trace_rollup_v1
+}
+use app.dev_server.scv_and_orchestrator_v1.{SupervisedScvQueueServiceV1, OrchestratorControlServiceV1}
+use app.dev_server.files_and_mail_v1.{HostedFileServiceV1}
+use app.dev_server.collaboration_and_ops_v1.{HostedMessengerGatewayV1, HostedMeetingControlV1}
+use std.common.crypto.sha256.{sha256_text}
+
+@allow(primitive_api)
+pub struct ApiHttpRequestV1:
+    method: text
+    path: text
+    caller_principal: text
+    tenant_id: text
+    expected_revision: i64
+    idempotency_key: text
+    correlation_id: text
+    body: text
+
+@allow(primitive_api)
+pub struct ApiHttpResponseV1:
+    status: i64
+    content_type: text
+    body: text
+    error_code: text
+    operation_id: text
+    generation: i64
+
+fn _json_esc(raw: text) -> text:
+    raw.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+fn _is_ws_byte(b: i64) -> bool:
+    b == 32 or b == 9 or b == 10 or b == 13
+
+fn _skip_ws(s: text, start: i64, n: i64) -> i64:
+    var i = start
+    while i < n and _is_ws_byte(s.byte_at(i)): i = i + 1
+    i
+
+fn _find_closing_quote(s: text, start_after: i64, n: i64) -> i64:
+    var i = start_after
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 92:
+            i = i + 2
+            continue
+        if b == 34: return i
+        i = i + 1
+    -1
+
+fn _unescape_json_str(raw: text) -> text:
+    val n = raw.byte_len()
+    var parts: [text] = []
+    var seg_start: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        if raw.byte_at(i) == 92 and i + 1 < n:
+            if i > seg_start:
+                parts.push(raw.slice(seg_start, i))
+            val esc = raw.byte_at(i + 1)
+            if esc == 34: parts.push("\"")
+            elif esc == 92: parts.push("\\")
+            elif esc == 47: parts.push("/")
+            elif esc == 110: parts.push("\n")
+            elif esc == 114: parts.push("\r")
+            elif esc == 116: parts.push("\t")
+            else: parts.push(raw.slice(i, i + 2))
+            i = i + 2
+            seg_start = i
+            continue
+        i = i + 1
+    if seg_start == 0:
+        return raw
+    if seg_start < n:
+        parts.push(raw.slice(seg_start, n))
+    parts.join("")
+
+fn _parse_json_flat(body: text) -> Dict<text, text>:
+    var out: Dict<text, text> = {}
+    val s = body.trim()
+    val n = s.byte_len()
+    if n < 2 or s.byte_at(0) != 123: return out
+    var i: i64 = 1
+    while i < n:
+        i = _skip_ws(s, i, n)
+        if i < n and s.byte_at(i) == 44:
+            i = _skip_ws(s, i + 1, n)
+        if i >= n or s.byte_at(i) == 125 or s.byte_at(i) != 34: break
+        val k_end = _find_closing_quote(s, i + 1, n)
+        if k_end < 0: break
+        val key = _unescape_json_str(s.slice(i + 1, k_end))
+        i = _skip_ws(s, k_end + 1, n)
+        if i >= n or s.byte_at(i) != 58: break
+        i = _skip_ws(s, i + 1, n)
+        if i >= n: break
+        if s.byte_at(i) == 34:
+            val v_end = _find_closing_quote(s, i + 1, n)
+            if v_end < 0: break
+            out[key] = _unescape_json_str(s.slice(i + 1, v_end))
+            i = v_end + 1
+        else:
+            val v_start = i
+            var depth: i64 = 0
+            while i < n:
+                val b = s.byte_at(i)
+                if b == 34:
+                    val q_end = _find_closing_quote(s, i + 1, n)
+                    if q_end < 0:
+                        i = n
+                        break
+                    i = q_end + 1
+                    continue
+                if b == 123 or b == 91: depth = depth + 1
+                elif b == 125 or b == 93:
+                    if depth == 0: break
+                    depth = depth - 1
+                elif b == 44 and depth == 0: break
+                i = i + 1
+            out[key] = s.slice(v_start, i).trim()
+    out
+
+fn _json_str(fields: Dict<text, text>, k1: text, k2: text, fallback: text) -> text:
+    if fields.contains_key(k1): return fields[k1]
+    if k2 != "" and fields.contains_key(k2): return fields[k2]
+    fallback
+
+fn _json_int(fields: Dict<text, text>, k1: text, k2: text, fallback: i64) -> i64:
+    if fields.contains_key(k1): return fields[k1].to_int() ?? fallback
+    if k2 != "" and fields.contains_key(k2): return fields[k2].to_int() ?? fallback
+    fallback
+
+fn _deploy_api_component(host: ManagedServiceHostV1, component_id: text, owner: text):
+    val _d = host.deploy_component(ComponentDescriptorV1(
+        component_id: component_id, interface_version: "1.0.0",
+        kind: ComponentKindV1.StatelessRequest, singleton_scope: SingletonScopeV1.ProcessScope,
+        tx_mode: TransactionModeV1.JoinOrStart, data_owner: owner,
+        max_concurrent_per_tenant: 64, max_queue_retries: 3,
+        permitted_callers: ["alice", "devhub-bot"], swa_ref: "devhub", cli_ref: "devhub " + owner
+    ), 1, "var/dev_server/" + owner)
+
+pub class DevServerApiRouterV1:
+    host: ManagedServiceHostV1
+    tracker: HostedTrackerServiceV1
+    wiki: HostedWikiServiceV1
+    trace_cases: [TraceEvidenceCaseV1]
+    files: HostedFileServiceV1
+    messenger: HostedMessengerGatewayV1
+    meetings: HostedMeetingControlV1
+    scv: SupervisedScvQueueServiceV1
+    orchestrator: OrchestratorControlServiceV1
+    next_op_seq: i64
+
+    pub static fn new_seeded_local_v1() -> DevServerApiRouterV1:
+        var host = ManagedServiceHostV1.new("local_dev")
+        val owners = [("devhub.tracker", "tracker"), ("devhub.wiki", "wiki"), ("devhub.trace", "trace"), ("devhub.files", "files"), ("devhub.messenger", "messenger"), ("devhub.meeting", "meetings"), ("devhub.scv", "scv"), ("devhub.orchestrator", "orchestrator")]
+        for pair in owners:
+            _deploy_api_component(host, pair.0, pair.1)
+
+        var tracker = HostedTrackerServiceV1.new()
+        val _seed_issue = tracker.create_with_alias("ALIAS-SEED", "Seeded DevHub issue", "BUG-1", "FEAT-1")
+        var wiki = HostedWikiServiceV1.new()
+        val _seed_wiki = wiki.create_page("project", "simple/overview", "# Simple Overview", ["alice", "devhub-bot"])
+        val trace_cases: [TraceEvidenceCaseV1] = [
+            TraceEvidenceCaseV1(req_id: "REQ-SDS-001", case_id: "c1", layer: "unit", snapshot_rev: "rev-1", state: "verified", run_id: "run-1", assertion_id: "a1"),
+            TraceEvidenceCaseV1(req_id: "REQ-SDS-008", case_id: "c2", layer: "unit", snapshot_rev: "rev-1", state: "verified", run_id: "run-2", assertion_id: "a2"),
+            TraceEvidenceCaseV1(req_id: "REQ-SDS-008", case_id: "c3", layer: "system", snapshot_rev: "rev-1", state: "planned", run_id: "", assertion_id: "a3")
+        ]
+        var files = HostedFileServiceV1.new()
+        var messenger = HostedMessengerGatewayV1.new()
+        messenger.add_member("room-1", "alice", "gw-local-1")
+        var meetings = HostedMeetingControlV1.new()
+        val _seed_mtg = meetings.schedule_meeting("mtg-1", "simple", "ISSUE-1", "interactive_1000", false, true, ["alice"])
+        var scv = SupervisedScvQueueServiceV1.new()
+        val base_oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val cand_oid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val _seed_deliv = scv.admit_candidate("simple", "alice", "deliv-1", base_oid, cand_oid, sha256_text("seeded-patch"), 1000)
+        var orch = OrchestratorControlServiceV1.new(1)
+        val seed_plan = orch.create_plan("simple", "devhub-api", "sha256:seed-img-1")
+        val _seed_op = orch.apply_plan(seed_plan.plan_id, seed_plan.plan_sha256, seed_plan.project_generation, 1)
+
+        DevServerApiRouterV1(
+            host: host, tracker: tracker, wiki: wiki, trace_cases: trace_cases,
+            files: files, messenger: messenger, meetings: meetings, scv: scv,
+            orchestrator: orch, next_op_seq: 1
+        )
+
+    fn _ok_json(body: text, op_id: text, generation: i64) -> ApiHttpResponseV1:
+        ApiHttpResponseV1(status: 200, content_type: "application/json; charset=utf-8", body: body, error_code: "", operation_id: op_id, generation: generation)
+
+    fn _err(status: i64, code: text, msg: text, op_id: text, generation: i64) -> ApiHttpResponseV1:
+        val c = _json_esc(code)
+        val m = _json_esc(msg)
+        val body = "{" + "\"error\":\"{c}\",\"message\":\"{m}\"" + "}"
+        ApiHttpResponseV1(status: status, content_type: "application/json; charset=utf-8", body: body, error_code: code, operation_id: op_id, generation: generation)
+
+    me _admit(component_id: text, project_id: text, partition_key: text, req: ApiHttpRequestV1) -> InvocationOutcomeV1:
+        val seq = self.next_op_seq
+        self.next_op_seq = self.next_op_seq + 1
+        val corr_id = if req.correlation_id != "": req.correlation_id else: "api-corr-{seq}"
+        val tenant_id = if req.tenant_id != "": req.tenant_id else: "local"
+        self.host.invoke_component(InvocationEnvelopeV1(
+            transport: "http", caller_principal: req.caller_principal, realm: "local.lan",
+            project_id: project_id, tenant_id: tenant_id, interface_version: "1.0.0",
+            operation_id: "api-op-{seq}", component_id: component_id, partition_key: partition_key,
+            occurrence_id: "", idempotency_key: req.idempotency_key, correlation_id: corr_id,
+            deadline_ms: 0, now_ms: 1000, expected_revision: -1, cancelled: false,
+            existing_tx_owner: "", lease_generation: 1, payload: req.body
+        ))
+
+    me _handle_wiki_put(project_id: text, page: text, req: ApiHttpRequestV1, adm: InvocationOutcomeV1) -> ApiHttpResponseV1:
+        val fields = _parse_json_flat(req.body)
+        val markdown = _json_str(fields, "markdown", "content", req.body)
+        val exp_rev = if req.expected_revision >= 0: req.expected_revision else: _json_int(fields, "expected_revision", "expectedRevision", -1)
+        val full_key = "project:{project_id}/{page}"
+        val short_key = "project:{page}"
+        var resolved_id = ""
+        if self.wiki.pages.contains_key(page):
+            resolved_id = page
+        elif self.wiki.path_to_id.contains_key(full_key):
+            resolved_id = self.wiki.path_to_id[full_key]
+        elif self.wiki.path_to_id.contains_key(short_key):
+            resolved_id = self.wiki.path_to_id[short_key]
+
+        if resolved_id == "":
+            if exp_rev > 0:
+                return self._err(409, "WIKI_BASE_REVISION_CONFLICT", "expected revision {exp_rev} for missing page", adm.operation_id, adm.generation)
+            val acl = if req.caller_principal != "" and req.caller_principal != "alice" and req.caller_principal != "devhub-bot": ["alice", "devhub-bot", req.caller_principal] else: ["alice", "devhub-bot"]
+            match self.wiki.create_page("project", "{project_id}/{page}", markdown, acl):
+                case Ok(created):
+                    val pid = _json_esc(created.page_id)
+                    val pth = _json_esc(created.path)
+                    val j = "{" + "\"pageId\":\"{pid}\",\"scope\":\"project\",\"path\":\"{pth}\",\"revision\":{created.revision}" + "}"
+                    return self._ok_json(j, adm.operation_id, adm.generation)
+                case Err(e):
+                    return self._err(409, e, e, adm.operation_id, adm.generation)
+        match self.wiki.edit_page_authorized(resolved_id, exp_rev, markdown, req.caller_principal):
+            case Ok(updated):
+                val pid = _json_esc(updated.page_id)
+                val pth = _json_esc(updated.path)
+                val j = "{" + "\"pageId\":\"{pid}\",\"scope\":\"{updated.scope}\",\"path\":\"{pth}\",\"revision\":{updated.revision}" + "}"
+                self._ok_json(j, adm.operation_id, adm.generation)
+            case Err(e):
+                val code = if e.starts_with("WIKI_BASE_REVISION_CONFLICT"): "WIKI_BASE_REVISION_CONFLICT" else: e
+                val st = if code == "WIKI_ACCESS_DENIED": 403 elif code == "WIKI_PAGE_NOT_FOUND": 404 else: 409
+                self._err(st, code, e, adm.operation_id, adm.generation)
+
+    pub me handle_http(origin: text, req: ApiHttpRequestV1) -> ApiHttpResponseV1:
+        val q_idx = req.path.index_of("?") ?? -1
+        val clean_path = if q_idx >= 0: req.path.slice(0, q_idx) else: req.path
+        val low_path = clean_path.to_lower()
+        if clean_path.contains("..") or clean_path.contains("\\") or low_path.contains("%2e") or low_path.contains("%2f") or low_path.contains("%5c"):
+            return self._err(403, "API_PATH_TRAVERSAL", "path traversal forbidden", "", 0)
+
+        if req.method == "GET" and clean_path == "/health":
+            val h = self.host.health_report("devhub.tracker")
+            return ApiHttpResponseV1(status: 200, content_type: "application/sdn; charset=utf-8", body: render_service_health_sdn_v1(h), error_code: "", operation_id: "", generation: h.generation)
+        if req.method == "GET" and clean_path == "/v1/capabilities":
+            return ApiHttpResponseV1(status: 200, content_type: "application/json; charset=utf-8", body: render_capabilities_json_v1(origin, true), error_code: "", operation_id: "", generation: 1)
+
+        var segs: [text] = []
+        for part in clean_path.split("/"):
+            if part != "":
+                segs.push(part)
+        if segs.len() < 4 or segs[0] != "v1":
+            return self._err(404, "ROUTE_NOT_FOUND", "route not found", "", 0)
+
+        if segs[1] == "projects":
+            val project_id = segs[2]
+            if req.method == "POST" and segs.len() == 4 and segs[3] == "issues":
+                val adm = self._admit("devhub.tracker", project_id, "issues", req)
+                if not adm.ok:
+                    return self._err(adm.status_code, adm.error_code, adm.error_code, adm.operation_id, adm.generation)
+                val f = _parse_json_flat(req.body)
+                val title = _json_str(f, "title", "", "Untitled issue")
+                val alias = _json_str(f, "provisional_alias", "alias", "")
+                val bug_id = _json_str(f, "bug_id", "bugId", "")
+                val feat_id = _json_str(f, "feature_id", "featureId", "")
+                val rec = self.tracker.create_with_alias(alias, title, bug_id, feat_id)
+                val iid = _json_esc(rec.issue_id)
+                val ttl = _json_esc(rec.title)
+                val j = "{" + "\"issueId\":\"{iid}\",\"projectId\":\"{_json_esc(project_id)}\",\"title\":\"{ttl}\",\"status\":\"{rec.status}\",\"revision\":{rec.revision}" + "}"
+                return self._ok_json(j, adm.operation_id, adm.generation)
+
+            if req.method == "GET" and segs.len() == 5 and segs[3] == "issues":
+                val issue_ref = segs[4]
+                val adm = self._admit("devhub.tracker", project_id, issue_ref, req)
+                if not adm.ok:
+                    return self._err(adm.status_code, adm.error_code, adm.error_code, adm.operation_id, adm.generation)
+                val resolved = if self.tracker.alias_to_id.contains_key(issue_ref): self.tracker.alias_to_id[issue_ref] else: issue_ref
+                if not self.tracker.issues.contains_key(resolved):
+                    return self._err(404, "ISSUE_NOT_FOUND", "issue not found: " + issue_ref, adm.operation_id, adm.generation)
+                val rec = self.tracker.issues[resolved]
+                val j = "{" + "\"issueId\":\"{_json_esc(rec.issue_id)}\",\"projectId\":\"{_json_esc(project_id)}\",\"title\":\"{_json_esc(rec.title)}\",\"status\":\"{rec.status}\",\"revision\":{rec.revision}" + "}"
+                return self._ok_json(j, adm.operation_id, adm.generation)
+
+            if req.method == "PUT" and segs.len() >= 5 and segs[3] == "wiki":
+                var page_parts: [text] = []
+                var wi: i64 = 4
+                while wi < segs.len():
+                    page_parts.push(segs[wi])
+                    wi = wi + 1
+                val page = page_parts.join("/")
+                val adm = self._admit("devhub.wiki", project_id, page, req)
+                if not adm.ok:
+                    return self._err(adm.status_code, adm.error_code, adm.error_code, adm.operation_id, adm.generation)
+                return self._handle_wiki_put(project_id, page, req, adm)
+
+            if req.method == "GET" and segs.len() == 5 and segs[3] == "trace":
+                val req_id = segs[4]
+                val adm = self._admit("devhub.trace", project_id, req_id, req)
+                if not adm.ok:
+                    return self._err(adm.status_code, adm.error_code, adm.error_code, adm.operation_id, adm.generation)
+                val rollup = evaluate_caret_trace_rollup_v1(req_id, self.trace_cases)
+                val j = "{" + "\"reqId\":\"{_json_esc(rollup.req_id)}\",\"projectId\":\"{_json_esc(project_id)}\",\"aggregateState\":\"{rollup.aggregate_state}\",\"totalCases\":{rollup.total_cases},\"verifiedCases\":{rollup.verified_cases},\"plannedUnattemptedCases\":{rollup.planned_unattempted_cases},\"failedCases\":{rollup.failed_cases}" + "}"
+                return self._ok_json(j, adm.operation_id, adm.generation)
+
+            if req.method == "POST" and segs.len() == 5 and segs[3] == "files" and segs[4] == "uploads":
+                val adm = self._admit("devhub.files", project_id, "uploads", req)
+                if not adm.ok:
+                    return self._err(adm.status_code, adm.error_code, adm.error_code, adm.operation_id, adm.generation)
+                val f = _parse_json_flat(req.body)
+                val fpath = _json_str(f, "path", "", "")
+                val exp_bytes = _json_int(f, "expected_bytes", "expectedBytes", 0)
+                val exp_sha = _json_str(f, "expected_sha256", "expectedSha256", "")
+                match self.files.create_multipart_upload(project_id, fpath, exp_bytes, exp_sha):
+                    case Ok(uid):
+                        val j = "{" + "\"uploadId\":\"{_json_esc(uid)}\",\"projectId\":\"{_json_esc(project_id)}\",\"path\":\"{_json_esc(fpath)}\",\"expectedBytes\":{exp_bytes}" + "}"
+                        return self._ok_json(j, adm.operation_id, adm.generation)
+                    case Err(e):
+                        val st = if e == "PROJECT_QUOTA_EXCEEDED": 413 else: 400
+                        return self._err(st, e, e, adm.operation_id, adm.generation)
+
+            if req.method == "GET" and segs.len() == 5 and segs[3] == "deliveries":
+                val deliv_id = segs[4]
+                val adm = self._admit("devhub.scv", project_id, deliv_id, req)
+                if not adm.ok:
+                    return self._err(adm.status_code, adm.error_code, adm.error_code, adm.operation_id, adm.generation)
+                for job in self.scv.queue.jobs:
+                    if job.repository_id == project_id and (job.request_id == deliv_id or job.key == deliv_id):
+                        val j = "{" + "\"deliveryId\":\"{_json_esc(job.request_id)}\",\"jobKey\":\"{_json_esc(job.key)}\",\"repositoryId\":\"{_json_esc(job.repository_id)}\",\"state\":\"{job.state}\",\"attempts\":{job.attempts},\"topicRef\":\"{_json_esc(job.topic_ref)}\"" + "}"
+                        return self._ok_json(j, adm.operation_id, adm.generation)
+                return self._err(404, "DELIVERY_NOT_FOUND", "delivery not found: " + deliv_id, adm.operation_id, adm.generation)
+
+            if req.method == "POST" and segs.len() == 4 and segs[3] == "plans":
+                val adm = self._admit("devhub.orchestrator", project_id, "plans", req)
+                if not adm.ok:
+                    return self._err(adm.status_code, adm.error_code, adm.error_code, adm.operation_id, adm.generation)
+                val f = _parse_json_flat(req.body)
+                val wid = _json_str(f, "workload_id", "workloadId", "devhub-api")
+                val digest = _json_str(f, "desired_image_digest", "desiredImageDigest", "sha256:latest")
+                val plan = self.orchestrator.create_plan(project_id, wid, digest)
+                val j = "{" + "\"planId\":\"{_json_esc(plan.plan_id)}\",\"projectId\":\"{_json_esc(plan.project_id)}\",\"workloadId\":\"{_json_esc(plan.workload_id)}\",\"projectGeneration\":{plan.project_generation},\"planSha256\":\"{_json_esc(plan.plan_sha256)}\"" + "}"
+                return self._ok_json(j, adm.operation_id, adm.generation)
+
+            if req.method == "GET" and segs.len() == 6 and segs[3] == "operations" and segs[5] == "events":
+                val op_id = segs[4]
+                val adm = self._admit("devhub.orchestrator", project_id, op_id, req)
+                if not adm.ok:
+                    return self._err(adm.status_code, adm.error_code, adm.error_code, adm.operation_id, adm.generation)
+                if not self.orchestrator.operations.contains_key(op_id):
+                    return self._err(404, "OPERATION_NOT_FOUND", "operation not found: " + op_id, adm.operation_id, adm.generation)
+                val op = self.orchestrator.operations[op_id]
+                var sse = ""
+                var idx: i64 = 0
+                while idx < op.events.len():
+                    sse = sse + format_sse_job_event_v1(op.operation_id, idx + 1, op.state, op.events[idx])
+                    idx = idx + 1
+                return ApiHttpResponseV1(status: 200, content_type: "text/event-stream; charset=utf-8", body: sse, error_code: "", operation_id: adm.operation_id, generation: adm.generation)
+
+        if segs[1] == "rooms" and req.method == "POST" and segs.len() == 4 and segs[3] == "messages":
+            val room_id = segs[2]
+            val adm = self._admit("devhub.messenger", "chat", room_id, req)
+            if not adm.ok:
+                return self._err(adm.status_code, adm.error_code, adm.error_code, adm.operation_id, adm.generation)
+            val f = _parse_json_flat(req.body)
+            val cmid = _json_str(f, "client_message_id", "clientMessageId", "")
+            val msg_body = _json_str(f, "body", "message", req.body)
+            val att = _json_str(f, "attachment_version_id", "attachmentVersionId", "")
+            match self.messenger.send_message(room_id, req.caller_principal, cmid, msg_body, att):
+                case Ok((msg, fanout)):
+                    val j = "{" + "\"roomId\":\"{_json_esc(msg.room_id)}\",\"seq\":{msg.seq},\"clientMessageId\":\"{_json_esc(msg.client_message_id)}\",\"senderPrincipal\":\"{_json_esc(msg.sender_principal)}\",\"fanoutGroups\":{fanout}" + "}"
+                    return self._ok_json(j, adm.operation_id, adm.generation)
+                case Err(e):
+                    return self._err(403, e, e, adm.operation_id, adm.generation)
+
+        if segs[1] == "meetings" and req.method == "POST" and segs.len() == 4 and segs[3] == "join":
+            val mtg_id = segs[2]
+            val adm = self._admit("devhub.meeting", "meetings", mtg_id, req)
+            if not adm.ok:
+                return self._err(adm.status_code, adm.error_code, adm.error_code, adm.operation_id, adm.generation)
+            match self.meetings.check_publish_grant(mtg_id, req.caller_principal):
+                case Ok(_):
+                    val grant = "grant-" + sha256_text(mtg_id + ":" + req.caller_principal).slice(0, 16)
+                    val j = "{" + "\"meetingId\":\"{_json_esc(mtg_id)}\",\"principal\":\"{_json_esc(req.caller_principal)}\",\"grant\":\"{grant}\",\"publishAllowed\":true" + "}"
+                    return self._ok_json(j, adm.operation_id, adm.generation)
+                case Err(e):
+                    val st = if e == "MEETING_NOT_FOUND": 404 else: 403
+                    return self._err(st, e, e, adm.operation_id, adm.generation)
+
+        self._err(404, "ROUTE_NOT_FOUND", "route not found", "", 0)
