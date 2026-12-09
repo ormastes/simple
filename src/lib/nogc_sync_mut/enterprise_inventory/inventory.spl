@@ -83,6 +83,20 @@ fn inv_setup(store: EnterpriseStore) -> bool:
     store_migrate(store, "inv_001_moves",
         "CREATE TABLE IF NOT EXISTS inv_moves (id INTEGER PRIMARY KEY, tenant_id TEXT, sku TEXT, location TEXT, delta TEXT, reason TEXT, ref_id TEXT)")
 
+# Locations starting with INV_TRANSIT_PREFIX are RESERVED for goods in transit
+# between two locations. Only `stock_move` (the transfer path) may write
+# them; every other command and seam refuses them, so no reservation,
+# receipt, adjustment or shipment can strand goods there.
+val INV_TRANSIT_PREFIX = "in-transit:"
+
+# inv_reserved_location reports whether a location is reserved for transit.
+fn inv_reserved_location(location: text) -> bool:
+    location.starts_with(INV_TRANSIT_PREFIX)
+
+# inv_transit_location names the reserved transit location for a destination.
+fn inv_transit_location(to_loc: text) -> text:
+    INV_TRANSIT_PREFIX + to_loc
+
 # =============================================================================
 # Derived reads (pure-Simple filtering + fold; see module docstring)
 # =============================================================================
@@ -128,7 +142,7 @@ fn stock_receive(store: EnterpriseStore, session: SessionContext, tenant: Tenant
         return denied("invalid-session", sku)
     if not role_allows(who.role, "proc.po.receive"):
         return denied("forbidden", sku)
-    if sku == "" or location == "" or qty <= 0:
+    if sku == "" or location == "" or inv_reserved_location(location) or qty <= 0:
         return denied("invalid-record", sku)
     if idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key):
         return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
@@ -150,7 +164,7 @@ fn stock_reserve(store: EnterpriseStore, session: SessionContext, tenant: Tenant
         return denied("invalid-session", sku)
     if not role_allows(who.role, "proc.po.receive"):
         return denied("forbidden", sku)
-    if sku == "" or location == "" or qty <= 0:
+    if sku == "" or location == "" or inv_reserved_location(location) or qty <= 0:
         return denied("invalid-record", sku)
     val ref = sku + "@" + location
     # The over-reservation check is state-DEPENDENT: `available` shrinks by
@@ -180,7 +194,7 @@ fn stock_adjust(store: EnterpriseStore, session: SessionContext, tenant: TenantC
         return denied("invalid-session", sku)
     if not role_allows(who.role, "inventory.stock.adjust"):
         return denied("forbidden", sku)
-    if sku == "" or location == "" or delta == 0:
+    if sku == "" or location == "" or inv_reserved_location(location) or delta == 0:
         return denied("invalid-record", sku)
     val ref = sku + "@" + location
     # A negative correction may not drive on-hand below outstanding
@@ -211,7 +225,7 @@ fn stock_adjust(store: EnterpriseStore, session: SessionContext, tenant: TenantC
 # runs before the single insert, so a refusal leaves no partial effect even on
 # the append-only file backend.
 fn stock_issue_reserved(store: EnterpriseStore, tenant_id: text, sku: text, location: text, qty: i64, ref_id: text) -> bool:
-    if tenant_id == "" or sku == "" or location == "" or qty <= 0:
+    if tenant_id == "" or sku == "" or location == "" or inv_reserved_location(location) or qty <= 0:
         return false
     if qty > stock_reserved(store, tenant_id, sku, location):
         return false
@@ -221,8 +235,26 @@ fn stock_issue_reserved(store: EnterpriseStore, tenant_id: text, sku: text, loca
         "INSERT INTO inv_moves (tenant_id, sku, location, delta, reason, ref_id) VALUES (?, ?, ?, ?, ?, ?)",
         [tenant_id, sku, location, "{qty}", "inv-issue", ref_id])
 
+# stock_receive_ref is the owner's seam for a receipt another vertical has
+# already authorized (today: importing a legacy transfer seed). The CALLER
+# holds the unit of work. Idempotent on (tenant_id, ref_id): an `inv-receive`
+# row with this ref_id that received exactly this (sku, location, qty) returns
+# true with no write; one that received anything else refuses (false).
+# Refuses (no row) an empty / non-positive argument or a reserved location.
+fn stock_receive_ref(store: EnterpriseStore, tenant_id: text, sku: text, location: text, qty: i64, ref_id: text) -> bool:
+    if tenant_id == "" or sku == "" or location == "" or inv_reserved_location(location) or qty <= 0 or ref_id == "":
+        return false
+    val rows = store_rows(store, "inv_moves", "id, tenant_id, sku, location, delta, reason, ref_id")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "reason") == "inv-receive" and sqlite_row_get(row, "ref_id") == ref_id:
+            return sqlite_row_get(row, "sku") == sku and sqlite_row_get(row, "location") == location and sqlite_row_get(row, "delta") == "{qty}"
+    store_insert_row(store,
+        "INSERT INTO inv_moves (tenant_id, sku, location, delta, reason, ref_id) VALUES (?, ?, ?, ?, ?, ?)",
+        [tenant_id, sku, location, "{qty}", "inv-receive", ref_id])
+
 # stock_move is the owner's seam for stock physically moving between two
-# locations of one tenant (inter-location transfer), shaped like
+# locations of one tenant (inter-location transfer), and the ONLY path that
+# may write a reserved `in-transit:` location (see INV_TRANSIT_PREFIX). Shaped like
 # stock_issue_reserved: the CALLER has already run the guarded sequence and
 # holds the unit of work. It writes an issue/receipt PAIR under one ref_id —
 # `inv-move` -qty at from_loc, then `inv-move` +qty at to_loc — so on-hand
@@ -293,4 +325,5 @@ fn stock_move_route(store: EnterpriseStore, tenant_id: text, ref_id: text) -> (t
 export inv_setup
 export stock_on_hand, stock_reserved, stock_available
 export stock_receive, stock_reserve, stock_adjust, stock_issue_reserved
-export stock_move, stock_move_route
+export stock_receive_ref, stock_move, stock_move_route
+export inv_reserved_location, inv_transit_location

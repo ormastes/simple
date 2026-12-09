@@ -76,10 +76,13 @@ issue/receipt pair through the inventory owner's new `stock_move` seam
 (`stock_on_hand`, `stock_move_route`). Moves only available stock; idempotent
 on the transfer id with the sku/location/qty matching rule of the stock-issue
 replay fix (PR #15825, mirrored because it was not merged). Spec
-`enterprise_transfer_inventory_owner_spec.spl` (red 0/4 before, green 4/4;
-`enterprise_transfer_spec.spl` 6/6 with unchanged oracles). Not migrated:
-rows already in a store's legacy `xfer_*` tables are not imported (no writer
-outside the probe app and specs existed). Proposed ADR-008 row change:
+`enterprise_transfer_inventory_owner_spec.spl` (red 0/4 before, green 7/7;
+`enterprise_transfer_spec.spl` 6/6 with unchanged oracles). Rows a store
+still holds in the legacy `xfer_*` tables are imported into the owner by
+`xfer_setup` (`xfer_legacy_import`, idempotent per row ref); an unimportable
+row makes setup return false and is named, never dropped. `in-transit:`
+locations are reserved: only `stock_move` writes them; receive, reserve,
+adjust, issue and `shipment_create_at` refuse them. Proposed ADR-008 row change:
 `enterprise_transfer` becomes a non-owner consumer of `inventory_stock`.
 
 ## Fixed in this change
