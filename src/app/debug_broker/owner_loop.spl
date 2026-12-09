@@ -10,10 +10,11 @@ use std.daemon_sdk.protocol.{read_daemon_requests, write_daemon_response, read_d
 use std.daemon_sdk.types.{DaemonResponse}
 use std.io_runtime.{file_exists, file_delete, read_file_text, dir_list_or_empty, mkdir_p, getpid, thread_sleep, time_now_unix_micros, time_now_monotonic_ms}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.io.disk_bound.{disk_bound_is_tmp_name_v1}
 use app.debug_broker.state.{SessionRecordV1, record_encode, record_decode}
 use app.debug_broker.owner.{BrokerOwnerV1, OwnerStepBV1, owner_start, owner_handle_raw_b, owner_with_sid_prefix, owner_drain_b}
 use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_reply_v1, reply_encode, reply_decode, validate_request, op_changes_state, payload_digest}
-use app.debug_broker.dedup.{LedgerEntryV1, ledger_restore, ledger_admit, AdmitV1}
+use app.debug_broker.dedup.{LedgerEntryV1, RequestLedgerV1, ledger_restore, ledger_admit, ledger_seq_of, AdmitV1}
 use app.debug_broker.backend.{BrokerBackendV1}
 use app.debug_broker.transport.{OwnerHealthV1, broker_config, broker_prepare_dirs, broker_owner_claim, broker_owner_release, broker_read_incarnation, broker_dir}
 use app.debug_broker.registry.{DaemonRecordV1, registry_publish}
@@ -79,15 +80,21 @@ fn record_from_file(raw: text) -> Option<SessionRecordV1>:
         case Ok(r): Some(r)
         case Err(_): None
 
-# Persist incarnation, the next sid counter and every session record. Counter and
+# Atomic publish that skips a file already holding exactly `content`.
+fn publish_if_changed(path: text, content: text) -> bool:
+    if file_exists(path) and read_file_text(path) == content:
+        return true
+    file_atomic_write(path, content)
+
+# Persist incarnation, the next sid counter and every session record that changed. Counter and
 # records are published BEFORE any reply that names them is written.
 pub fn owner_publish_state(cfg: DaemonConfig, o: BrokerOwnerV1) -> bool:
     val d = state_dir(cfg)
     mkdir_p("{d}/sessions")
-    var ok = file_atomic_write("{d}/incarnation", "{o.incarnation}")
-    ok = ok and file_atomic_write("{d}/sid_counter", "{o.sid_counter}")
+    var ok = publish_if_changed("{d}/incarnation", "{o.incarnation}")
+    ok = ok and publish_if_changed("{d}/sid_counter", "{o.sid_counter}")
     for r in o.records:
-        ok = ok and file_atomic_write("{d}/sessions/{r.id.sid}.sdn", record_file_text(r))
+        ok = ok and publish_if_changed("{d}/sessions/{r.id.sid}.sdn", record_file_text(r))
     ok
 
 # --- persisted request-id ledger (lockless: one atomic file per request id) -------------
@@ -112,12 +119,13 @@ pub fn ledger_persist_intent(cfg: DaemonConfig, req: BrokerRequestV1) -> bool:
     mkdir_p(ledger_dir(cfg))
     file_atomic_write("{ledger_dir(cfg)}/{req.request_id}.intent", payload_digest(req))
 
-pub fn ledger_persist_reply(cfg: DaemonConfig, req: BrokerRequestV1, reply: BrokerReplyV1) -> bool:
+pub fn ledger_persist_reply(cfg: DaemonConfig, req: BrokerRequestV1, reply: BrokerReplyV1, seq: i64) -> bool:
     if not ledger_id_ok(req.request_id):
         return false
     val enc = reply_encode(reply)
     var f = enc.fields
     f["ledger_digest"] = payload_digest(req)
+    f["ledger_seq"] = "{seq}"
     write_daemon_response(DaemonResponse(request_id: enc.request_id, status: enc.status, timestamp: enc.timestamp, fields: f), ledger_dir(cfg))
 
 fn ledger_drop_intent(cfg: DaemonConfig, request_id: text):
@@ -138,9 +146,21 @@ fn ledger_prune(cfg: DaemonConfig, entries: [LedgerEntryV1]):
         if id != "" and not keep.contains_key(id):
             file_delete("{ledger_dir(cfg)}/{name}")
 
+# Delete leftovers of an atomic write that crashed before its rename. Called on owner start,
+# when this process holds the daemon lock, so no live writer owns any `*.tmp` here.
+pub fn ledger_prune_tmp(cfg: DaemonConfig) -> i64:
+    var pruned = 0
+    for name in dir_list_or_empty(ledger_dir(cfg)):
+        # `<id>.resp` / `<id>.intent` are live entries even when the id itself contains ".tmp".
+        if disk_bound_is_tmp_name_v1(name) and not name.ends_with(".resp") and not name.ends_with(".intent"):
+            file_delete("{ledger_dir(cfg)}/{name}")
+            pruned = pruned + 1
+    pruned
+
 fn ledger_load(cfg: DaemonConfig, capacity: i64) -> RequestLedgerV1:
     val dir = ledger_dir(cfg)
     var entries: [LedgerEntryV1] = []
+    var top_seq = 0
     var replied: {text: bool} = {}
     for name in dir_list_or_empty(dir):
         if name.ends_with(".resp"):
@@ -150,7 +170,10 @@ fn ledger_load(cfg: DaemonConfig, capacity: i64) -> RequestLedgerV1:
             if digest != "":
                 match reply_decode(resp):
                     case Ok(reply):
-                        entries.push(LedgerEntryV1(request_id: id, digest: digest, reply: reply))
+                        val seq = (resp.fields["ledger_seq"] ?? "").to_int() ?? 0
+                        if seq > top_seq:
+                            top_seq = seq
+                        entries.push(LedgerEntryV1(request_id: id, digest: digest, reply: reply, seq: seq))
                         replied[id] = true
                     case Err(_): pass
     for name in dir_list_or_empty(dir):
@@ -162,12 +185,15 @@ fn ledger_load(cfg: DaemonConfig, capacity: i64) -> RequestLedgerV1:
                     val reply = broker_reply_v1(id, BrokerStatusV1.OutcomeUnknown,
                         "owner restarted before this request was recorded; it may have been applied", None, 0, 0,
                         "simple debug list")
-                    entries.push(LedgerEntryV1(request_id: id, digest: digest, reply: reply))
+                    # An intent with no reply is the request in flight when the owner died: newest.
+                    top_seq = top_seq + 1
+                    entries.push(LedgerEntryV1(request_id: id, digest: digest, reply: reply, seq: top_seq))
     ledger_restore(capacity, entries)
 
 # Start-of-process state: bump the persisted incarnation, mark every prior record Lost.
 pub fn owner_load_state(cfg: DaemonConfig, daemon: text, now: i64) -> BrokerOwnerV1:
     val d = state_dir(cfg)
+    ledger_prune_tmp(cfg)
     var counter = 0
     if file_exists("{d}/sid_counter"):
         counter = read_file_text("{d}/sid_counter").trim().to_i64() ?? 0
@@ -218,7 +244,7 @@ pub fn owner_serve_cycle<B: BrokerBackendV1>(cfg: DaemonConfig, owner: BrokerOwn
             case Some(req):
                 match ledger_admit(cur.ledger, req):
                     case AdmitV1.Replay(recorded):
-                        if not ledger_persist_reply(cfg, req, recorded):
+                        if not ledger_persist_reply(cfg, req, recorded, ledger_seq_of(cur.ledger, req.request_id)):
                             break
                         ledger_prune(cfg, cur.ledger.entries)
                     case _:
