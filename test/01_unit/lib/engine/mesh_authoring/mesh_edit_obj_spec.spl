@@ -1,0 +1,208 @@
+"""
+## Purpose and audience
+WP-21 mesh authoring contract: reversible mesh edit commands (move vertex,
+delete face, add face) recorded on the scene editor's existing undo stack
+(`std.common.command.history.CommandHistory`), and Wavefront OBJ read/write
+for `v`/`vt`/`vn`/`f` records. Audience: engineers working on the 3D editor
+and asset import/export.
+## Operator workflow
+bin/simple test test/01_unit/lib/engine/mesh_authoring/mesh_edit_obj_spec.spl
+## Compatibility and limitations
+OBJ documents preserve polygons; conversion to MeshData fan-triangulates
+(exact for convex faces only). Vertex colors are not representable in OBJ.
+Unsupported records (`l`, `p`, curves, rational `w`) are rejected, not skipped.
+## Verification guidance and troubleshooting
+Every oracle is exact: counts, index lists, error line numbers, and byte-equal
+OBJ text. Undo/redo equality is checked on the full OBJ text of the mesh
+(shortest round-trip decimals, so equal text means bit-equal f64 values).
+"""
+# @manual_section: mesh-authoring
+
+use std.spec.{describe, it, expect}
+use std.common.engine.math3d.{Vec3}
+use std.nogc_async_mut.engine.component.mesh.{Vertex3D, MeshData, create_cube, create_plane, create_sphere}
+use std.nogc_async_mut.engine.mesh_authoring.mesh_obj.{ObjDocument, obj_parse, obj_format, obj_error_text, obj_document_to_mesh, mesh_to_obj, mesh_from_obj, mesh_save_obj, obj_number_text}
+use std.nogc_async_mut.engine.mesh_authoring.mesh_edit.{MeshEditSession, mesh_edit_move_vertex, mesh_edit_add_face, mesh_edit_delete_face, mesh_validate, mesh_face_count}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+
+val CUBE_OBJ = "o cube\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\nf 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n"
+
+fn _obj(mesh: MeshData) -> text:
+    mesh_to_obj(mesh, "m").unwrap()
+
+fn _parse_error(src: text) -> text:
+    val r = obj_parse(src)
+    if r.is_ok():
+        return "parsed OK"
+    obj_error_text(r.unwrap_err())
+
+fn _position_diffs(a: MeshData, b: MeshData) -> i64:
+    if a.vertices.len() != b.vertices.len():
+        return -1
+    var diffs = 0
+    var i = 0
+    while i < a.vertices.len():
+        val p = a.vertices[i].position
+        val q = b.vertices[i].position
+        if p.x != q.x or p.y != q.y or p.z != q.z:
+            diffs = diffs + 1
+        i = i + 1
+    diffs
+
+describe "OBJ read and write":
+    it "a unit cube parses to 8 positions and 6 quads, re-writes byte-identically and triangulates to 12 triangles":
+        # @req REQ-WP21-011
+        step("Parse the canonical cube")
+        val doc = obj_parse(CUBE_OBJ).unwrap()
+        expect(doc.object_name).to_equal("cube")
+        expect(doc.positions.len()).to_equal(8)  # oracle: a cube has 8 corners
+        expect(doc.faces.len()).to_equal(6)  # oracle: a cube has 6 quad faces
+        expect(doc.faces[0].corners.len()).to_equal(4)
+        expect(doc.positions[6].x).to_equal(1.0)
+        step("Write it back")
+        # @capture(statistics): OBJ text length after round-trip
+        expect(obj_format(doc).unwrap()).to_equal(CUBE_OBJ)  # oracle: canonical integer-coordinate input round-trips byte-for-byte
+        step("Convert to MeshData")
+        val mesh = obj_document_to_mesh(doc)
+        expect(mesh.vertices.len()).to_equal(8)  # oracle: v-only faces keep OBJ positions 1:1
+        expect(mesh.indices.len()).to_equal(36)  # oracle: 6 quads x 2 triangles x 3 indices
+        expect(mesh.indices.slice(0, 6)).to_equal([0, 3, 2, 0, 2, 1])  # oracle: fan (c0,c1,c2),(c0,c2,c3) of `f 1 4 3 2`
+        expect(mesh.aabb_max.z).to_equal(1.0)
+
+    it "negative indices resolve relative to the current line and v/vt/vn triplets keep their attributes":
+        # @req REQ-WP21-012
+        step("Parse a triangle using only relative indices and one shared normal")
+        val src = "v 0 0 0\nv 2 0 0\nv 0 2 0\nvt 0 0\nvt 1 0\nvt 0 1\nvn 0 0 1\nf -3/-3/-1 -2/-2/-1 -1/-1/-1\n"
+        val doc = obj_parse(src).unwrap()
+        expect(doc.faces[0].corners[0].v).to_equal(0)  # oracle: -3 with 3 positions defined -> 0-based 0
+        expect(doc.faces[0].corners[2].vt).to_equal(2)
+        expect(doc.faces[0].corners[1].vn).to_equal(0)  # oracle: -1 with 1 normal defined -> 0
+        step("Write: indices are re-emitted as absolute 1-based triplets")
+        expect(obj_format(doc).unwrap()).to_equal("v 0 0 0\nv 2 0 0\nv 0 2 0\nvt 0 0\nvt 1 0\nvt 0 1\nvn 0 0 1\nf 1/1/1 2/2/1 3/3/1\n")
+        step("Convert: the shared normal is not index-aligned, so corners expand")
+        val mesh = obj_document_to_mesh(doc)
+        expect(mesh.vertices.len()).to_equal(3)
+        expect(mesh.indices).to_equal([0, 1, 2])
+        expect(mesh.vertices[2].uv_y).to_equal(1.0)  # oracle: vt 3 = (0, 1)
+        expect(mesh.vertices[1].normal.z).to_equal(1.0)  # oracle: vn 1 = (0, 0, 1)
+
+    it "malformed lines fail closed with the offending line number":
+        # @req REQ-WP21-013
+        step("Each malformed record is rejected, naming its 1-based line")
+        # @capture(statistics): error messages for malformed OBJ input
+        expect(_parse_error("v 0 0 0\nv 1 2\n")).to_equal("OBJ line 2: v expects 3 coordinates (optional w=1), got 2")
+        expect(_parse_error("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 x\n")).to_equal("OBJ line 4: malformed position index 'x'")
+        expect(_parse_error("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 0 2\n")).to_equal("OBJ line 4: position index 0 is invalid (OBJ indices are 1-based)")
+        expect(_parse_error("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 9\n")).to_equal("OBJ line 4: position index 9 out of range (3 defined)")
+        expect(_parse_error("v 0 0 0\nf -2 -1 -1\n")).to_equal("OBJ line 2: position index -2 out of range (1 defined)")
+        expect(_parse_error("# c\n\nv 1 2 3abc\n")).to_equal("OBJ line 3: malformed number '3abc'")
+        expect(_parse_error("v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nf 1/1 2 3\n")).to_equal("OBJ line 5: face mixes corner forms 'v/vt' and 'v'")
+        expect(_parse_error("v 0 0 0\nv 1 0 0\nf 1 2 1\n")).to_equal("OBJ line 3: degenerate face: position index 1 repeated")
+        expect(_parse_error("v 0 0 0\nv 1 0 0\nf 1 2\n")).to_equal("OBJ line 3: face needs at least 3 corners, got 2")
+        expect(_parse_error("v 0 0 0\nl 1 1\n")).to_equal("OBJ line 2: unsupported record 'l'")
+        expect(_parse_error("v 0 0 0 0.5\n")).to_equal("OBJ line 1: rational vertex weight w=0.5 is unsupported")
+
+    it "non-integer floats round-trip bit-exactly and non-finite values are refused":
+        # @req REQ-WP21-014
+        step("Format numbers with the shortest round-trip decimal")
+        expect(obj_number_text(0.1 + 0.2)).to_equal("0.30000000000000004")  # oracle: shortest repr that parses back to the same f64
+        expect(obj_number_text(-2.0)).to_equal("-2")
+        step("Round-trip a UV sphere (trig coordinates) through MeshData")
+        val src = create_sphere(1.5, 7, 5)
+        val back = mesh_from_obj(mesh_to_obj(src, "sphere").unwrap()).unwrap()
+        expect(_position_diffs(src, back.mesh)).to_equal(0)  # oracle: every f64 survives text exactly
+        expect(back.mesh.indices).to_equal(src.indices)
+        expect(_obj(back.mesh)).to_equal(_obj(src))
+        step("A NaN coordinate cannot be written")
+        val bad = translate_nan(create_plane(1.0, 1.0))
+        expect(mesh_to_obj(bad, "p").is_err()).to_equal(true)
+
+    it "saving goes through the atomic writer and reads back identically":
+        # @req REQ-WP21-015
+        val path = "/tmp/gap9_mesh_edit_obj_spec_save.obj"
+        val cube = create_cube(2.0)
+        expect(mesh_save_obj(path, cube, "c").is_ok()).to_equal(true)
+        expect(file_read_text(path)).to_equal(mesh_to_obj(cube, "c").unwrap())
+
+fn translate_nan(m: MeshData) -> MeshData:
+    val zero = 0.0
+    val nan = zero / zero
+    val v = m.vertices[0]
+    val bad = Vertex3D.create(Vec3(x: nan, y: 0.0, z: 0.0), v.normal, v.uv_x, v.uv_y)
+    MeshData(vertices: [bad], indices: [], aabb_min: Vec3.zero(), aabb_max: Vec3.zero())
+
+describe "Mesh edit commands on the shared undo stack":
+    it "move, delete and add then undo all restores the byte-identical mesh, and redo replays it":
+        # @req REQ-WP21-016
+        step("Perform three edits on a cube")
+        var s = MeshEditSession.new(create_cube(1.0))
+        val original = _obj(s.mesh)
+        expect(s.perform(mesh_edit_move_vertex(s.mesh, 0, Vec3(x: 0.1, y: 0.2, z: -0.7)).unwrap()).is_ok()).to_equal(true)
+        val after1 = _obj(s.mesh)
+        expect(s.perform(mesh_edit_delete_face(s.mesh, 2).unwrap()).is_ok()).to_equal(true)
+        val after2 = _obj(s.mesh)
+        expect(mesh_face_count(s.mesh)).to_equal(11)  # oracle: 12 cube triangles - 1
+        expect(s.perform(mesh_edit_add_face(s.mesh, 0, 5, 10).unwrap()).is_ok()).to_equal(true)
+        val after3 = _obj(s.mesh)
+        expect(mesh_face_count(s.mesh)).to_equal(12)
+        expect(s.mesh.indices.slice(33, 36)).to_equal([0, 5, 10])  # oracle: add appends one triangle
+        expect(s.mesh.vertices[0].position.x).to_equal(0.1)
+        step("Undo three times, checking each intermediate state")
+        expect(s.undo().is_ok()).to_equal(true)
+        expect(_obj(s.mesh)).to_equal(after2)
+        expect(s.undo().is_ok()).to_equal(true)
+        expect(_obj(s.mesh)).to_equal(after1)
+        expect(s.undo().is_ok()).to_equal(true)
+        # @capture(statistics): OBJ text equality after full undo
+        expect(_obj(s.mesh)).to_equal(original)  # oracle: undo restores the exact recorded before-state
+        expect(s.mesh.aabb_min.x).to_equal(-0.5)  # oracle: AABB recomputed from restored vertices
+        expect(s.undo().is_err()).to_equal(true)  # oracle: empty history
+        step("Redo three times")
+        expect(s.redo().is_ok()).to_equal(true)
+        expect(s.redo().is_ok()).to_equal(true)
+        expect(s.redo().is_ok()).to_equal(true)
+        expect(_obj(s.mesh)).to_equal(after3)
+        expect(s.redo().is_err()).to_equal(true)
+        step("A new edit after undo clears the redo branch")
+        expect(s.undo().is_ok()).to_equal(true)
+        expect(s.perform(mesh_edit_delete_face(s.mesh, 0).unwrap()).is_ok()).to_equal(true)
+        expect(s.redo().is_err()).to_equal(true)
+
+    it "invalid edits are refused and leave the mesh untouched":
+        # @req REQ-WP21-017
+        val cube = create_cube(1.0)
+        step("Out-of-range vertex and face indices")
+        expect(mesh_edit_move_vertex(cube, 24, Vec3.zero()).is_err()).to_equal(true)  # oracle: 24 vertices -> valid 0..23
+        expect(mesh_edit_delete_face(cube, 12).is_err()).to_equal(true)  # oracle: 12 faces -> valid 0..11
+        expect(mesh_edit_add_face(cube, 0, 1, 24).is_err()).to_equal(true)
+        step("Degenerate faces")
+        expect(mesh_edit_add_face(cube, 0, 1, 1).unwrap_err()).to_equal("degenerate face (0, 1, 1): repeated vertex")
+        expect(mesh_edit_add_face(cube, 0, 1, 13).unwrap_err()).to_equal("degenerate face (0, 1, 13): zero area")  # oracle: vertex 13 == vertex 0 position
+        step("Deleting every face leaves no dangling index")
+        var s = MeshEditSession.new(cube)
+        var k = 0
+        while k < 12:
+            expect(s.perform(mesh_edit_delete_face(s.mesh, 0).unwrap()).is_ok()).to_equal(true)
+            k = k + 1
+        expect(s.mesh.indices.len()).to_equal(0)
+        expect(s.mesh.vertices.len()).to_equal(24)  # oracle: deleting faces keeps vertices
+        expect(mesh_validate(s.mesh).is_ok()).to_equal(true)
+        step("A stale command is refused")
+        val stale = mesh_edit_delete_face(cube, 0).unwrap()
+        expect(s.perform(stale).is_err()).to_equal(true)
+        expect(s.mesh.indices.len()).to_equal(0)
+
+    it "the same contract holds on a different mesh (plane) with redo after partial undo":
+        # @req REQ-WP21-018
+        var s = MeshEditSession.new(create_plane(4.0, 2.0))
+        val original = _obj(s.mesh)
+        expect(s.perform(mesh_edit_move_vertex(s.mesh, 2, Vec3(x: 3.3, y: 0.7, z: 1.1)).unwrap()).is_ok()).to_equal(true)
+        expect(s.perform(mesh_edit_delete_face(s.mesh, 0).unwrap()).is_ok()).to_equal(true)
+        val after2 = _obj(s.mesh)
+        expect(s.undo().is_ok()).to_equal(true)
+        expect(s.redo().is_ok()).to_equal(true)
+        expect(_obj(s.mesh)).to_equal(after2)
+        expect(s.undo().is_ok()).to_equal(true)
+        expect(s.undo().is_ok()).to_equal(true)
+        expect(_obj(s.mesh)).to_equal(original)
+        expect(s.mesh.vertices[2].position.x).to_equal(2.0)  # oracle: plane half-width 4/2
