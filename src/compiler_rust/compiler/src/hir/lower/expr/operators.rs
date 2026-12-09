@@ -53,6 +53,227 @@ impl Lowerer {
         )
     }
 
+    /// Scalar class of `ty` for the Optional-vs-bare equality rule: types in
+    /// the same class compare with `==` (every int width is one class).
+    fn eq_scalar_class(&self, ty: TypeId) -> Option<u8> {
+        match self.module.types.get(ty) {
+            Some(HirType::Int { .. }) => Some(0),
+            Some(HirType::Float { .. }) => Some(1),
+            Some(HirType::Bool) => Some(2),
+            Some(HirType::String) => Some(3),
+            Some(HirType::Char) => Some(4),
+            _ => None,
+        }
+    }
+
+    /// Short name of the Optional operand (` (`get`)`), so a diagnostic in an
+    /// expression statement, which carries no span, can still be found.
+    fn operand_label(&self, e: &HirExpr, ctx: &FunctionContext) -> String {
+        let name = match &e.kind {
+            HirExprKind::Call { func, .. } => match &func.kind {
+                HirExprKind::Global(n) => Some(n.clone()),
+                _ => None,
+            },
+            HirExprKind::MethodCall { method, .. } => Some(method.clone()),
+            HirExprKind::BuiltinCall { name, .. } => Some(name.clone()),
+            HirExprKind::Local(i) => ctx.locals.get(*i).map(|l| l.name.clone()),
+            HirExprKind::Global(n) => Some(n.clone()),
+            HirExprKind::Index { .. } => Some("[..]".to_string()),
+            HirExprKind::FieldAccess { receiver, field_index } => match self.module.types.get(receiver.ty) {
+                Some(HirType::Struct { fields, .. }) => fields.get(*field_index).map(|(n, _)| n.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        name.map(|n| format!(" (`{n}`)")).unwrap_or_default()
+    }
+
+    /// `x.?` in value position (the `lower_exists_check` shape) or an immutable
+    /// local bound directly to one.
+    fn is_exists_check_value(e: &HirExpr, ctx: &FunctionContext) -> bool {
+        match &e.kind {
+            HirExprKind::Local(idx) => ctx.exists_check_locals.contains(idx),
+            HirExprKind::LetIn { local_idx, body, .. } => matches!(
+                &body.kind,
+                HirExprKind::If { condition, .. }
+                    if matches!(&condition.kind, HirExprKind::BuiltinCall { name, args }
+                        if name == "rt_is_present"
+                            && matches!(args.as_slice(), [a] if matches!(a.kind, HirExprKind::Local(i) if i == *local_idx)))
+            ),
+            _ => false,
+        }
+    }
+
+    /// `x.?` compared with a value of a known non-bool scalar class.
+    pub(in crate::hir::lower) fn reject_exists_check_vs_non_bool(&self, other: &HirExpr) -> LowerResult<()> {
+        match self.eq_scalar_class(other.ty) {
+            Some(class) if class != 2 => self.locate_in_function(Err(LowerError::Unsupported(format!(
+                "{} type mismatch{}: cannot compare an optional `.?` result with a bare `{}`; only \
+                 `x.? == true/false` is a presence test: unwrap with `?? <default>` or test presence \
+                 with `.is_some()` / `.is_none()`",
+                crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                self.current_stmt_line.map(|l| format!(" at line {l}")).unwrap_or_default(),
+                self.scalar_type_name(other.ty)
+            )))),
+            _ => Ok(()),
+        }
+    }
+
+    /// `T? == T` / `T? != T`: an Optional compared with a bare value of its
+    /// payload's scalar class. An Optional is not its payload; the seed used
+    /// to unwrap `Some(v)` here for some payloads and not others (int/bool
+    /// yes, a function-returned `text?` no), which hid stale readers.
+    /// Option-vs-Option (`opt == Some(v)`, `a == b` with both `T?`) and
+    /// absence tests (`opt == None` / `nil`) are not affected. A return type
+    /// borrowed by the untyped-receiver suffix search is not the program's
+    /// declared type, so it never triggers the error.
+    /// Bug: doc/08_tracking/bug/seed_option_equality_unwraps_inconsistently_2026-12-09.md
+    pub(in crate::hir::lower) fn reject_option_vs_bare_eq(
+        &self,
+        left: &HirExpr,
+        right: &HirExpr,
+        asts: [&Expr; 2],
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        // `x.? == true/false` (and a local bound to `x.?`) is the 2026-11-09
+        // owner-decided nil-safe presence comparison. Only a bool on the other
+        // side is covered: `x.?` passes a `T?` through, so `oi().? == 3` is a
+        // payload compare and gets the same E1003. An operand of unknown type
+        // is not judged, as everywhere else in this check.
+        // `"{x.?}"` lowers to the bare `.?` HIR (single-part f-string), but it
+        // is a text value, not an exists-check.
+        for (ex, other, ast) in [(left, right, asts[0]), (right, left, asts[1])] {
+            if matches!(ast, Expr::FString { .. }) || !Self::is_exists_check_value(ex, ctx) {
+                continue;
+            }
+            return self.reject_exists_check_vs_non_bool(other);
+        }
+        let mismatch = |opt: &HirExpr, bare: &HirExpr| -> Option<(TypeId, TypeId, String)> {
+            if self.suffix_guessed_return_types.contains(&opt.ty)
+                || self.is_option_type(bare.ty)
+                || Self::is_some_constructor(bare)
+            {
+                return None;
+            }
+            // A `Some(..)` constructor is only judged against a literal: the
+            // seed types list/dict `last()`/`get()` results as their bare payload,
+            // so `xs.last() != Some("..")` must stay legal.
+            let bare_is_literal = matches!(
+                bare.kind,
+                HirExprKind::Integer(_) | HirExprKind::Float(_) | HirExprKind::String(_) | HirExprKind::Bool(_)
+            );
+            let payload = match &opt.kind {
+                HirExprKind::Call { .. } if Self::is_some_constructor(opt) && !bare_is_literal => return None,
+                HirExprKind::Call { args, .. } if Self::is_some_constructor(opt) => args[0].ty,
+                _ => self.option_payload(opt.ty)?,
+            };
+            let class = self.eq_scalar_class(payload)?;
+            (self.eq_scalar_class(bare.ty) == Some(class)).then(|| (payload, bare.ty, self.operand_label(opt, ctx)))
+        };
+        let Some((payload, bare, label)) = mismatch(left, right).or_else(|| mismatch(right, left)) else {
+            return Ok(());
+        };
+        let (want, got) = (self.scalar_type_name(payload), self.scalar_type_name(bare));
+        self.locate_in_function(Err(LowerError::Unsupported(format!(
+            "{} type mismatch{}: cannot compare an optional `{want}?`{label} with a bare `{got}`; an Optional is not \
+             its payload: compare with `Some(v)`, unwrap with `?? <default>`, or test presence with \
+             `.is_some()` / `.is_none()`",
+            crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+            self.current_stmt_line.map(|l| format!(" at line {l}")).unwrap_or_default()
+        ))))
+    }
+
+    /// Both operands are declared Optionals whose payloads share a scalar
+    /// class whose boxed and flat forms `rt_unwrap_or_self` maps to the same
+    /// tagged word: the BoxInt ints, `bool`, `text`. (`u64`, `f32`/`f64` have
+    /// asymmetric payload encodings; see `optional_boxint_scalar_inner`.)
+    /// Suffix-guessed types do not count.
+    fn both_same_scalar_optional(&self, left: &HirExpr, right: &HirExpr) -> bool {
+        let class = |e: &HirExpr| {
+            if self.suffix_guessed_return_types.contains(&e.ty) {
+                return None;
+            }
+            if self.optional_boxint_scalar_inner(e.ty).is_some() {
+                return Some(0);
+            }
+            match self.option_payload(e.ty).map(|p| self.module.types.get(p)) {
+                Some(Some(HirType::Bool)) => Some(2),
+                Some(Some(HirType::String)) => Some(3),
+                _ => None,
+            }
+        };
+        matches!((class(left), class(right)), (Some(a), Some(b)) if a == b)
+    }
+
+    /// Option-vs-Option equality over tagged words: both absent -> equal,
+    /// one absent -> not equal, both present -> payloads compared through
+    /// `rt_unwrap_or_self` (boxed `Some(x)` -> `x`, flat payload unchanged).
+    /// Operands are bound to temps in source order, each evaluated once.
+    fn lower_optional_pair_eq(&mut self, op: ast::BinOp, left: HirExpr, right: HirExpr, ctx: &mut FunctionContext) -> HirExpr {
+        let eq = matches!(op, ast::BinOp::Eq);
+        let left_idx = ctx.locals.len();
+        ctx.add_local("$opt_eq_left".to_string(), TypeId::ANY, ast::Mutability::Immutable);
+        let right_idx = ctx.locals.len();
+        ctx.add_local("$opt_eq_right".to_string(), TypeId::ANY, ast::Mutability::Immutable);
+        let local = |idx: usize| HirExpr {
+            kind: HirExprKind::Local(idx),
+            ty: TypeId::ANY,
+        };
+        let builtin = |name: &str, arg: HirExpr, ty: TypeId| HirExpr {
+            kind: HirExprKind::BuiltinCall {
+                name: name.to_string(),
+                args: vec![arg],
+            },
+            ty,
+        };
+        let boolean = |b: bool| HirExpr {
+            kind: HirExprKind::Bool(b),
+            ty: TypeId::BOOL,
+        };
+        let if_else = |condition: HirExpr, then_branch: HirExpr, else_branch: HirExpr| HirExpr {
+            kind: HirExprKind::If {
+                condition: Box::new(condition),
+                then_branch: Box::new(then_branch),
+                else_branch: Some(Box::new(else_branch)),
+            },
+            ty: TypeId::BOOL,
+        };
+        let compare = HirExpr {
+            kind: HirExprKind::Binary {
+                op: op.into(),
+                left: Box::new(builtin("rt_unwrap_or_self", local(left_idx), TypeId::ANY)),
+                right: Box::new(builtin("rt_unwrap_or_self", local(right_idx), TypeId::ANY)),
+            },
+            ty: TypeId::BOOL,
+        };
+        // left absent: equal iff right absent too.
+        let left_absent = if_else(
+            builtin("rt_is_none", local(right_idx), TypeId::BOOL),
+            boolean(eq),
+            boolean(!eq),
+        );
+        // left present: unequal when right is absent, else compare payloads.
+        let left_present = if_else(builtin("rt_is_none", local(right_idx), TypeId::BOOL), boolean(!eq), compare);
+        let body = if_else(builtin("rt_is_none", local(left_idx), TypeId::BOOL), left_absent, left_present);
+        let left_tagged = self.box_scalar_into_tagged_result(TypeId::ANY, left);
+        let right_tagged = self.box_scalar_into_tagged_result(TypeId::ANY, right);
+        HirExpr {
+            kind: HirExprKind::LetIn {
+                local_idx: left_idx,
+                value: Box::new(left_tagged),
+                body: Box::new(HirExpr {
+                    kind: HirExprKind::LetIn {
+                        local_idx: right_idx,
+                        value: Box::new(right_tagged),
+                        body: Box::new(body),
+                    },
+                    ty: TypeId::BOOL,
+                }),
+            },
+            ty: TypeId::BOOL,
+        }
+    }
+
     fn is_int_scalar(ty: TypeId) -> bool {
         matches!(
             ty,
@@ -218,6 +439,9 @@ impl Lowerer {
                 op
             )));
         }
+        if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq) {
+            self.reject_option_vs_bare_eq(&left_hir, &right_hir, [left, right], ctx)?;
+        }
 
         // `x == Some(y)` / `x != Some(y)` where exactly one side is a
         // payload-carrying `Some(...)` constructor. `Some(y)` builds a boxed
@@ -302,6 +526,16 @@ impl Lowerer {
                 },
                 ty: TypeId::BOOL,
             });
+        }
+
+        // `a == b` / `a != b` with BOTH sides a scalar-payload Optional of the
+        // same class (`val a: i64? = 3` against a `-> i64?` call). The two
+        // can hold different representations (a flat tagged payload vs a
+        // boxed `Some(..)` enum), so a raw word compare answered `false` for
+        // `Some(3) == Some(3)` under the JIT. Absent equals absent; absent
+        // never equals present; two present values compare their payloads.
+        if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq) && self.both_same_scalar_optional(&left_hir, &right_hir) {
+            return Ok(self.lower_optional_pair_eq(*op, *left_hir, *right_hir, ctx));
         }
 
         // `opt == scalar` / `opt != scalar` where one side is an optional
