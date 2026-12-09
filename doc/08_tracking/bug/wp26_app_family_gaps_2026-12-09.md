@@ -45,6 +45,22 @@ owner, the step was NOT built; the scenario stays red as an in-development spec.
   fulfillment owner (or the pack's `ship_order`) calls it at dispatch. Promote
   the spec when it passes.
 
+## Gap 3 — inventory has no session-checked read
+
+- Where: `src/lib/nogc_sync_mut/enterprise_inventory/inventory.spl:85-110`
+  (`stock_on_hand` / `stock_reserved` / `stock_available` take a bare
+  `tenant_id`; unlike `enterprise_gl.gl_account_balance` there is no
+  session-gated variant).
+- Effect: any caller of the owner can read any tenant's stock. The pack's
+  `count_on_hand` gates itself (session_valid + `proc.po.receive`) and reads
+  with the session's tenant; spec `logistics_inventory_pack_spec.spl`
+  "refuses the stock count to a viewer and to a session of another tenant".
+- Unblock: the inventory owner adds a session-checked read; the pack then
+  calls it instead of gating locally.
+
+Also: the GL owner has no read action, so `reconcile_month` gates on the
+finance posting grant (`gl.journal.post`: admin, finance).
+
 ## Ownership note (for ADR-008 follow-up)
 
 `inventory_stock` was registered as owned by `enterprise_inventory/inventory.spl`.
@@ -64,3 +80,7 @@ candidate on the row) is an ADR-008 decision, not made here.
   from trimmed lines. Spec: `domain_pack_sdk_spec.spl` step "An indented repeat
   of a key is refused too" (red before: only the DPK-003 for search_fts was
   reported; green after).
+- False DPK-007 from a quoted continuation item containing a colon
+  (`provides: [\n  "a: b",\n  "a: c"\n]`): text before the colon is now a key
+  only if it has no quote, space, `[` or `,`. Spec: `domain_pack_sdk_spec.spl`
+  step "A quoted list item containing a colon ..." (red before: 1 DPK-007).

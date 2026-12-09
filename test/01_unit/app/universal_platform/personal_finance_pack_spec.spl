@@ -110,8 +110,11 @@ describe "Personal-finance domain pack (WP-26)":
         step("Run the monthly reconciliation report for the November statement")
         # oracle: closing = 100000 + 250000 - 12345 - 6789 - 90000 - 4500 = 236366
         val stmt = Statement(month: "2026-11", opening_cents: 100000, closing_cents: 236366, lines: november_lines())
-        val rep = reconcile_month(store, "home-1", stmt, budgets())
+        val rep = reconcile_month(store, session_for(owner()), tenant(), owner(), stmt, budgets())
         # @capture(statistics): reconciliation totals and per-category budget lines
+        expect(rep.ok).to_equal(true)
+        expect(rep.statement_consistent).to_equal(true)
+        expect(rep.duplicate_lines).to_equal([])
         expect(rep.matched).to_equal(5)
         expect(rep.missing_in_ledger).to_equal([])
         expect(rep.amount_mismatch).to_equal([])
@@ -143,14 +146,61 @@ describe "Personal-finance domain pack (WP-26)":
         lines.push(StatementLine(txn_id: "nov-fee", amount_cents: -300))
         # oracle: bank closing = 236366 + 345 (groceries charged 120.00 not 123.45) - 300 = 236411
         val stmt = Statement(month: "2026-11", opening_cents: 100000, closing_cents: 236411, lines: lines)
-        val rep = reconcile_month(store, "home-1", stmt, budgets())
+        val rep = reconcile_month(store, session_for(owner()), tenant(), owner(), stmt, budgets())
         # @capture(statistics): unreconciled items and the ledger/bank difference
         expect(rep.matched).to_equal(4)
         expect(rep.amount_mismatch).to_equal(["nov-groc-1"])
         expect(rep.missing_in_ledger).to_equal(["nov-fee"])
+        # oracle: statement arithmetic 100000 + 136411 = 236411 holds
+        expect(rep.statement_consistent).to_equal(true)
         # oracle: difference = ledger 236366 - bank 236411 = -45
         expect(rep.difference_cents).to_equal(-45)
         expect(rep.reconciled).to_equal(false)
+
+    it "counts a repeated statement line once and flags an inconsistent statement":
+        # @req REQ-WP26-006
+        val store = fresh_store("dup")
+        expect(post_november(store)).to_equal(true)
+        step("Reconcile a statement that lists the rent line twice")
+        var lines = november_lines()
+        lines.push(StatementLine(txn_id: "nov-rent", amount_cents: -90000))
+        # oracle: the bank's own arithmetic, 100000 + 136366 - 90000 = 146366
+        val stmt = Statement(month: "2026-11", opening_cents: 100000, closing_cents: 146366, lines: lines)
+        val rep = reconcile_month(store, session_for(owner()), tenant(), owner(), stmt, budgets())
+        # @capture(statistics): duplicate line and per-category totals
+        expect(rep.duplicate_lines).to_equal(["nov-rent"])
+        expect(rep.matched).to_equal(5)
+        # oracle: rent counted once -> 90000, not 180000
+        expect(category_line(rep, "rent").actual_cents).to_equal(90000)
+        expect(rep.reconciled).to_equal(false)
+        step("A statement whose opening plus lines does not equal its closing is not consistent")
+        # oracle: 100000 + 136366 = 236366 != 236000
+        val bad = Statement(month: "2026-11", opening_cents: 100000, closing_cents: 236000, lines: november_lines())
+        val rep2 = reconcile_month(store, session_for(owner()), tenant(), owner(), bad, budgets())
+        expect(rep2.statement_consistent).to_equal(false)
+        expect(rep2.reconciled).to_equal(false)
+
+    it "refuses the report to a viewer and to a session of another tenant":
+        # @req REQ-WP26-007
+        val store = fresh_store("read-authz")
+        expect(post_november(store)).to_equal(true)
+        val stmt = Statement(month: "2026-11", opening_cents: 100000, closing_cents: 236366, lines: november_lines())
+        step("A viewer with a valid session is forbidden and sees no balance")
+        val viewer = ActorContext(actor_id: "viewer-1", role: "viewer")
+        val vr = reconcile_month(store, session_for(viewer), tenant(), viewer, stmt, budgets())
+        # @capture(statistics): denied reports carry no data
+        expect(vr.ok).to_equal(false)
+        expect(vr.reason).to_equal("forbidden")
+        expect(vr.ledger_balance_cents).to_equal(0)
+        expect(vr.categories.len()).to_equal(0)
+        step("An admin session issued for another household cannot read this one")
+        val foreign = SessionContext(token: "tok-owner-1", actor_id: "owner-1", tenant_id: "home-2", active: true)
+        val fr = reconcile_month(store, foreign, tenant(), owner(), stmt, budgets())
+        expect(fr.ok).to_equal(false)
+        expect(fr.reason).to_equal("invalid-session")
+        expect(fr.ledger_balance_cents).to_equal(0)
+        step("The owner's own report is unchanged")
+        expect(reconcile_month(store, session_for(owner()), tenant(), owner(), stmt, budgets()).ledger_balance_cents).to_equal(236366)
 
     it "refuses zero, negative and unauthorized transactions before any write":
         # @req REQ-WP26-004

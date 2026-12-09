@@ -18,7 +18,8 @@ doc/08_tracking/bug/wp26_app_family_gaps_2026-12-09.md.
 
 use std.nogc_sync_mut.enterprise_store.store.{EnterpriseStore}
 use std.nogc_sync_mut.enterprise_sale.foundation.{
-    TenantContext, ActorContext, SessionContext, CommandEnvelope, CommandResult
+    TenantContext, ActorContext, SessionContext, CommandEnvelope, CommandResult,
+    denied, session_valid, role_allows
 }
 use std.nogc_sync_mut.enterprise_inventory.inventory.{
     inv_setup, stock_receive, stock_reserve, stock_on_hand, stock_reserved, stock_available
@@ -29,6 +30,8 @@ use std.nogc_sync_mut.enterprise_fulfillment.shipments.{
 
 # Point-in-time stock position of one SKU at one location.
 struct StockCount:
+    ok: bool
+    reason: text
     on_hand: i64
     reserved: i64
     available: i64
@@ -47,9 +50,15 @@ fn reserve_stock(store: EnterpriseStore, session: SessionContext, tenant: Tenant
 fn _step_env(envelope: CommandEnvelope, step: text, action: text) -> CommandEnvelope:
     CommandEnvelope(request_id: envelope.request_id + ":" + step, idempotency_key: envelope.idempotency_key + ":" + step, action: action, payload: envelope.payload)
 
-# Workflow ship_order: create, dispatch and deliver one shipment. Stops at the
-# first refused step and returns its result.
+# Workflow ship_order: create, dispatch and deliver one shipment. The actor
+# must hold all three fulfillment grants up front (create, dispatch, deliver)
+# so a role allowed only to create never leaves an orphan pending shipment.
+# Otherwise stops at the first refused step and returns its result.
 fn ship_order(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, ship_id: text, order_ref: text, sku: text, qty: i64) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", ship_id)
+    if not role_allows(who.role, "proc.requisition.create") or not role_allows(who.role, "proc.po.receive") or not role_allows(who.role, "proc.invoice.record"):
+        return denied("forbidden", ship_id)
     val created = shipment_create(store, session, tenant, who, _step_env(envelope, "create", "shipment.create"), ship_id, order_ref, sku, qty)
     if not created.ok:
         return created
@@ -61,9 +70,19 @@ fn ship_order(store: EnterpriseStore, session: SessionContext, tenant: TenantCon
 fn shipment_status(store: EnterpriseStore, tenant_id: text, ship_id: text) -> text:
     ful_shipment_status(store, tenant_id, ship_id)
 
-# Workflow count_on_hand.
-fn count_on_hand(store: EnterpriseStore, tenant_id: text, sku: text, location: text) -> StockCount:
+# Workflow count_on_hand. The inventory owner has no session-checked read, so
+# the pack gates here (session -> rbac): the session must match tenant and
+# actor, and the actor must hold the stock-movement grant `proc.po.receive`
+# (admin, procurement). Reads use the session's tenant; a denied count is all
+# zero. Owner gap recorded in doc/08_tracking/bug/wp26_app_family_gaps_2026-12-09.md.
+fn count_on_hand(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, sku: text, location: text) -> StockCount:
+    if not session_valid(session, tenant, who):
+        return StockCount(ok: false, reason: "invalid-session", on_hand: 0, reserved: 0, available: 0)
+    if not role_allows(who.role, "proc.po.receive"):
+        return StockCount(ok: false, reason: "forbidden", on_hand: 0, reserved: 0, available: 0)
+    val tenant_id = session.tenant_id
     StockCount(
+        ok: true, reason: "accepted",
         on_hand: stock_on_hand(store, tenant_id, sku, location),
         reserved: stock_reserved(store, tenant_id, sku, location),
         available: stock_available(store, tenant_id, sku, location))

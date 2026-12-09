@@ -23,9 +23,9 @@ not derivable): doc/08_tracking/bug/wp26_app_family_gaps_2026-12-09.md.
 
 use std.nogc_sync_mut.enterprise_store.store.{EnterpriseStore}
 use std.nogc_sync_mut.enterprise_sale.foundation.{
-    TenantContext, ActorContext, SessionContext, CommandEnvelope, CommandResult
+    TenantContext, ActorContext, SessionContext, CommandEnvelope, CommandResult, session_valid
 }
-use std.nogc_sync_mut.enterprise_gl.gl.{gl_setup, gl_post, gl_entry_lines_of, gl_account_balance_of, GlLine}
+use std.nogc_sync_mut.enterprise_gl.gl.{gl_setup, gl_post, gl_role_allows, gl_entry_lines_of, gl_account_balance, GlLine}
 
 val PF_CHECKING = "asset:checking"
 val PF_EXPENSE_PREFIX = "expense:"
@@ -55,11 +55,20 @@ struct CategoryLine:
     remaining_cents: i64
     over_budget: bool
 
+# ok/reason gate the read: "accepted", "invalid-session" (session does not
+# match tenant/actor) or "forbidden" (role may not see the journal); a denied
+# report carries no data. `statement_consistent` is opening + sum(lines) ==
+# closing; `duplicate_lines` are repeated txn ids, counted once and never
+# reconciled.
 struct ReconciliationReport:
+    ok: bool
+    reason: text
     month: text
     matched: i64
     missing_in_ledger: [text]
     amount_mismatch: [text]
+    duplicate_lines: [text]
+    statement_consistent: bool
     ledger_balance_cents: i64
     statement_closing_cents: i64
     difference_cents: i64
@@ -110,16 +119,39 @@ fn _index_of(names: [text], name: text) -> i64:
 # balance, and report budget vs actual per category over the statement's
 # transactions. Categories with spending but no budget are reported with a
 # zero budget (always over).
-fn reconcile_month(store: EnterpriseStore, tenant_id: text, statement: Statement, budgets: [Budget]) -> ReconciliationReport:
+#
+# Read gate (session -> rbac, as every suite read): the session must match
+# tenant and actor, and the actor must hold the journal role. The GL owner
+# has no separate read action, so the finance role's `gl.journal.post` grant
+# (admin, finance) is the gate; every read then uses the session's tenant.
+fn _denied_report(reason: text, month: text) -> ReconciliationReport:
+    ReconciliationReport(ok: false, reason: reason, month: month, matched: 0, missing_in_ledger: [], amount_mismatch: [],
+        duplicate_lines: [], statement_consistent: false, ledger_balance_cents: 0, statement_closing_cents: 0,
+        difference_cents: 0, reconciled: false, categories: [])
+
+fn reconcile_month(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, statement: Statement, budgets: [Budget]) -> ReconciliationReport:
+    if not session_valid(session, tenant, who):
+        return _denied_report("invalid-session", statement.month)
+    if not gl_role_allows(who.role, "gl.journal.post"):
+        return _denied_report("forbidden", statement.month)
+    val tenant_id = session.tenant_id
     var matched: i64 = 0
     var missing: [text] = []
     var mismatch: [text] = []
+    var dups: [text] = []
+    var seen: [text] = []
+    var line_sum: i64 = 0
     var cat_names: [text] = []
     var cat_actual: [i64] = []
     for b in budgets:
         cat_names.push(b.category)
         cat_actual.push(0)
     for sl in statement.lines:
+        line_sum = line_sum + sl.amount_cents
+        if seen.contains(sl.txn_id):
+            dups.push(sl.txn_id)
+            continue
+        seen.push(sl.txn_id)
         val lines = gl_entry_lines_of(store, tenant_id, sl.txn_id)
         if lines.len() == 0:
             missing.push(sl.txn_id)
@@ -147,12 +179,15 @@ fn reconcile_month(store: EnterpriseStore, tenant_id: text, statement: Statement
         val actual = cat_actual[i]
         cats.push(CategoryLine(category: name, budget_cents: limit, actual_cents: actual, remaining_cents: limit - actual, over_budget: actual > limit))
         i = i + 1
-    val ledger = gl_account_balance_of(store, tenant_id, PF_CHECKING)
+    val ledger = gl_account_balance(store, session, tenant, who, PF_CHECKING)
     val diff = ledger - statement.closing_cents
+    val consistent = statement.opening_cents + line_sum == statement.closing_cents
     ReconciliationReport(
+        ok: true, reason: "accepted",
         month: statement.month, matched: matched, missing_in_ledger: missing, amount_mismatch: mismatch,
+        duplicate_lines: dups, statement_consistent: consistent,
         ledger_balance_cents: ledger, statement_closing_cents: statement.closing_cents, difference_cents: diff,
-        reconciled: diff == 0 and missing.len() == 0 and mismatch.len() == 0,
+        reconciled: diff == 0 and consistent and missing.len() == 0 and mismatch.len() == 0 and dups.len() == 0,
         categories: cats)
 
 fn category_line(report: ReconciliationReport, category: text) -> CategoryLine:
