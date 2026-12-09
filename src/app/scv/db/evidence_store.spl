@@ -1,10 +1,10 @@
 # External immutable evidence CAS. Input is bytes, never an archive extraction
 # or executable reproduction. Authorization/encryption are separate owners.
+use std.scv.sj_lease.{scv_sj_lease_begin, scv_sj_lease_finish}
 use app.io.mod.{is_dir, dir_create, dir_remove_all, file_write_bytes, file_read_regular_no_follow_bounded_bytes, file_is_regular_no_follow, file_exists, file_fsync, directory_fsync, process_run_bounded, env_get}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_publish_noreplace}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing, path_identity_same, path_identity_contains}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
-use std.scv.sj_capsule.{scv_sj_lease_acquire, scv_sj_lease_release}
 use std.scv.db_retention.{DbEvidenceNode, db_evidence_digest}
 
 struct DbEvidenceStoreQuota:
@@ -213,13 +213,10 @@ fn db_evidence_store_put(checkout: text, external_parent: text, node: DbEvidence
     # process IO. No archive paths or caller-provided destination names exist.
     val bytes = _evidence_encode(node, quota)?
     val root = _evidence_scope(checkout, external_parent)?
-    val holder = "evidence-{node.digest}"
-    val acquired = scv_sj_lease_acquire(checkout, holder)
-    if not acquired.starts_with("ok:"):
-        return Err("SCVDB_STORE_BUSY")
+    val holder = scv_sj_lease_begin(checkout, "evidence-{node.digest}")?
     val result = _evidence_put_locked(root, external_parent, node, bytes, quota)
-    val released = scv_sj_lease_release(checkout, holder)
-    if not released.starts_with("ok:"):
+    val released = scv_sj_lease_finish(checkout, holder)
+    if released.is_err():
         return Err("SCVDB_STORE_LEASE_RELEASE")
     # New store directory entry must itself be durable in the external parent.
     if not directory_fsync(external_parent):

@@ -1,0 +1,124 @@
+"""Untyped (tagged) values in `op=` and in erased-receiver method calls.
+
+Regression guard for
+- `doc/08_tracking/bug/compiled_compound_add_assign_untyped_rhs_tagged_2026-12-09.md`:
+  `i += k` with an untyped `k` kept the tagged sum (`1 + 7 << 3`);
+- `doc/08_tracking/bug/erased_receiver_class_get_routed_to_rt_get_2026-12-09.md`:
+  a class's own `get` through an untyped receiver answered `rt_get` (nil),
+  and `match v: case ProbeBag(..)` on an erased value missed natively.
+The trait twin is `untyped_receiver_trait_class_get_probe.spl` (a trait
+declaring `get` changes the dispatch for every erased receiver in a unit).
+
+Each shape prints one line, so the output of every lane can be compared
+byte for byte, then the verdict. Run it under a NAMED engine and score the
+VERDICT LINE, never the exit code:
+
+    SIMPLE_EXECUTION_MODE=interpret bin/simple run src/app/test/untyped_assign_class_get_probe.spl
+    SIMPLE_EXECUTION_MODE=jit       bin/simple run src/app/test/untyped_assign_class_get_probe.spl
+"""
+
+class ProbeBag:
+    base: i64
+    fn get(i: i64) -> i64:
+        self.base + i
+
+struct ProbeShelf:
+    base: i64
+    fn get(i: i64) -> i64:
+        self.base + i
+
+class ProbeCounter:
+    n: i64
+
+fn add_assign(ts: [text], k) -> text:
+    var i = 1
+    i += k
+    ts.get(i) ?? "<none>"
+
+fn sub_assign(ts: [text], k) -> text:
+    var i = 9
+    i -= k
+    ts.get(i) ?? "<none>"
+
+fn mul_assign(ts: [text], k) -> text:
+    var i = 2
+    i *= k
+    ts.get(i) ?? "<none>"
+
+fn div_assign(ts: [text], k) -> text:
+    var i = 16
+    i /= k
+    ts.get(i) ?? "<none>"
+
+fn mod_assign(ts: [text], k) -> text:
+    var i = 17
+    i %= k
+    ts.get(i) ?? "<none>"
+
+fn expanded_add(ts: [text], k) -> text:
+    var i = 1
+    i = i + k
+    ts.get(i) ?? "<none>"
+
+fn loop_sum(k) -> i64:
+    var s = 0
+    var j = 0
+    while j < 3:
+        s += k
+        j += 1
+    s
+
+fn field_add(k) -> i64:
+    var c = ProbeCounter(n: 1)
+    c.n += k
+    c.n
+
+fn elem_add(k) -> i64:
+    var xs: [i64] = [1, 2]
+    xs[0] += k
+    xs[0]
+
+fn erased_get(b, i: i64) -> i64:
+    b.get(i)
+
+fn erased_get_u(b, i) -> i64:
+    b.get(i)
+
+fn erased_get_arr(d, i: i64) -> text:
+    d.get(i) ?? "<none>"
+
+fn erased_bag(v) -> i64:
+    match v:
+        case ProbeBag(base): base
+        case _: -1
+
+fn check(failures: [text], name: text, got: text, want: text) -> [text]:
+    print("{name}={got}")
+    if got == want:
+        return failures
+    failures + [name]
+
+fn main():
+    val ts: [text] = ["e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "e9"]
+    val bag = ProbeBag(base: 100)
+    val shelf = ProbeShelf(base: 200)
+    var f: [text] = []
+    f = check(f, "add_assign", add_assign(ts, 7), "e8")
+    f = check(f, "sub_assign", sub_assign(ts, 1), "e8")
+    f = check(f, "mul_assign", mul_assign(ts, 4), "e8")
+    f = check(f, "div_assign", div_assign(ts, 2), "e8")
+    f = check(f, "mod_assign", mod_assign(ts, 9), "e8")
+    f = check(f, "expanded_add", expanded_add(ts, 7), "e8")
+    f = check(f, "loop_sum", "{loop_sum(3)}", "9")
+    f = check(f, "field_add", "{field_add(7)}", "8")
+    f = check(f, "elem_add", "{elem_add(7)}", "8")
+    f = check(f, "typed_get", "{bag.get(3)} {shelf.get(3)}", "103 203")
+    f = check(f, "erased_class_get", "{erased_get(bag, 3)}", "103")
+    f = check(f, "erased_class_get_u", "{erased_get_u(bag, 3)}", "103")
+    f = check(f, "erased_struct_get", "{erased_get(shelf, 3)}", "203")
+    f = check(f, "erased_arr_get", erased_get_arr(ts, 8), "e8")
+    f = check(f, "erased_class_match", "{erased_bag(bag)} {erased_bag(5)}", "100 -1")
+    if f.len() == 0:
+        print("PROBE VERDICT: PASS untyped op= and erased-receiver get answer like the interpreter")
+    else:
+        print("PROBE VERDICT: FAIL " + f.join(","))

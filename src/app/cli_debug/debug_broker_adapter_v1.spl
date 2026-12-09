@@ -7,16 +7,17 @@
 # State lives in this value: callers must thread the updated backend (owner_*_b entry points).
 use std.common.debug.service_v1.{DebugServiceV1}
 use std.common.debug.contracts_v1.{DebugSessionId, DebugRootOperationV1, DebugPerturbationV1, debug_policy_development_v1}
-use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms}
-use std.io_runtime.{mkdir_p}
+use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms, getpid}
+use std.io_runtime.{mkdir_p, env_set_process, env_remove_process}
+use std.nogc_sync_mut.debug.assert_channel_v1.{ASSERT_CHANNEL_ENV, ASSERT_CHANNEL_OWNER_ENV, assert_channel_record_v1, assert_channel_resumed_record_v1, assert_channel_send_v1}
 use std.common.text_bytes.{text_to_bytes, bytes_to_text}
 use app.cli_debug.output_journal_v1.{OutputJournalV1, JournalStreamV1, JournalSinkModeV1, output_journal_new_v1, journal_entry_text_v1, journal_truncation_note_v1}
 use app.cli_debug.debug_child_v1.{DebugChildV1, debug_child_spawn_v1, debug_child_exit_v1, debug_child_kill_v1, debug_tail_capped_v1, debug_capture_limit_v1}
 use app.debug_broker.ids.{QualifiedSessionId, qualified_id_format}
-use app.debug_broker.state.{SessionRecordV1, record_new, record_on_resume, record_close, record_on_exit_code, record_on_assert_stop, record_with_cursor, record_with_capture, TargetStateV1}
+use app.debug_broker.state.{SessionRecordV1, record_on_assert_stop, record_new, record_on_resume, record_close, record_on_exit_code, record_on_assert_exit, record_with_assert_reason, record_with_cursor, record_with_capture, TargetStateV1}
 use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1, OUTPUT_CONFIGURE_CORE_PREFIX}
 use app.debug_broker.launch_payload.{launch_payload_decode, launch_payload_sink}
-use app.debug_broker.output_wire.{OutputEntryV1, output_wire_encode}
+use app.debug_broker.output_wire.{OutputEntryV1, output_wire_encode, output_wire_gap_entry}
 
 pub struct DebugServiceBackendV1:
     service: DebugServiceV1
@@ -76,6 +77,9 @@ impl DebugServiceBackendV1:
     fn service_session_count() -> i64:
         self.service.session_count()
 
+    fn ctrl_base(id: QualifiedSessionId) -> text:
+        "{self.root}/{id.daemon.value}/{id.sid}/ctrl"
+
     fn handle_of(id: QualifiedSessionId) -> Option<DebugSessionId>:
         val qid = qualified_id_format(id)
         if self.handles.contains_key(qid):
@@ -124,25 +128,43 @@ impl DebugServiceBackendV1:
         c.err_off = err_next
         val now = time_now_monotonic_ms()
         var next = record_with_capture(record_with_cursor(rec, journal.next_seq - 1), debug_capture_note_v1(out_full or err_full, journal.sink_failure()))
-        # --on-assert=debug: the first ASSERT-RECORD line (assert_record_v1) stops the target.
+        # --on-assert=debug: the first ASSERT-RECORD line (assert_record_v1) is kept as the reason.
+        # It only dumps; nothing halts the inferior, so the target stays RUNNING (polling goes on,
+        # trailing output and the real exit code are drained) and becomes EXITED with the assert
+        # kept. STOPPED is reserved for a backend-confirmed halt (plan section 5, N3-P1-1).
         # Lines are complete once the child has exited; while it runs, only a newline-terminated
         # record line is trusted.
         val pending = (self.assert_buf[qid] ?? "") + bytes_to_text(err_bytes)
         val cut = pending.last_index_of("\n")
         val complete = if code.is_some(): pending else: (if cut < 0: "" else: pending.substring(0, cut + 1))
         self.assert_buf[qid] = if code.is_some() or cut < 0: (if code.is_some(): "" else: pending) else: pending.substring(cut + 1)
-        val stop = debug_assert_stop_v1(complete)
+        # R36: the side channel is the only trusted source of a halt. The inferior publishes its record
+        # there and then blocks, so a published record on a live child IS the backend-confirmed halt
+        # (STOPPED, new stop generation). A stderr ASSERT-RECORD line is a forgeable FALLBACK: it is
+        # used only for the exit reason of a child that never used the channel, and is labelled so.
+        val base = self.ctrl_base(id)
+        val chan_live = assert_channel_record_v1(base)
+        val chan_done = assert_channel_resumed_record_v1(base)
+        val chan_line = if chan_live.is_some(): chan_live.unwrap() else: (if chan_done.is_some(): chan_done.unwrap() else: "")
+        val chan_stop = debug_assert_stop_v1(chan_line)
+        val fb_stop = debug_assert_stop_v1(complete)
+        val stop = if chan_stop != "": chan_stop else: fb_stop
+        if chan_stop == "" and fb_stop != "":
+            next = record_with_capture(next, "assert record from stderr fallback (unverified)")
+        val reason = if next.core.starts_with("assert at "): next.core else: stop
         match code:
             case Some(rc):
                 c.exited = true
                 c.exit_code = rc
-                if stop != "":
-                    next = record_on_assert_stop(next, stop, rc, now)
+                if reason != "":
+                    next = record_on_assert_exit(next, reason, rc, now)
                 else:
                     next = record_on_exit_code(next, rc, now)
             case None:
-                if stop != "":
-                    next = record_on_assert_stop(next, stop, -1, now)
+                if chan_live.is_some() and chan_stop != "":
+                    next = record_on_assert_stop(next, chan_stop, -1, now)
+                elif stop != "" and reason == stop:
+                    next = record_with_assert_reason(next, stop, now)
         self.children[qid] = c
         self.records = replace_record(self.records, next)
         next
@@ -160,7 +182,13 @@ impl BrokerBackendV1 for DebugServiceBackendV1:
             val dir = "{self.root}/{id.daemon.value}/{id.sid}"
             if not mkdir_p(dir):
                 return Err("cannot create session dir {dir}")
-            match debug_child_spawn_v1(argv, "{dir}/stdout.raw", "{dir}/stderr.raw"):
+            # R36: the child inherits the channel base through the environment (set only around the spawn).
+            env_set_process(ASSERT_CHANNEL_ENV, "{dir}/ctrl")
+            env_set_process(ASSERT_CHANNEL_OWNER_ENV, "{getpid()}")
+            val spawned = debug_child_spawn_v1(argv, "{dir}/stdout.raw", "{dir}/stderr.raw")
+            env_remove_process(ASSERT_CHANNEL_ENV)
+            env_remove_process(ASSERT_CHANNEL_OWNER_ENV)
+            match spawned:
                 case Err(e):
                     return Err(e)
                 case Ok(c):
@@ -214,13 +242,24 @@ impl BrokerBackendV1 for DebugServiceBackendV1:
                         Err("backend has no service handle for {qualified_id_format(id)}")
                     case Some(sid):
                         val action = if step: "step" else: "resume"
+                        if rec.target == TargetStateV1.Exited:
+                            val raw = if rec.raw_exit_code >= 0 and rec.raw_exit_code != rec.exit_code: "  raw_rc={rec.raw_exit_code}" else: ""
+                            return Err("{action} refused: {qualified_id_format(id)} has exited (rc={rec.exit_code}{raw}); nothing to resume. Next: simple debug inspect {qualified_id_format(id)}")
                         val receipt = self.service.authorize(sid, DebugRootOperationV1.Control, DebugPerturbationV1.Stopping, action)
                         if not receipt.allowed:
                             return Err("DebugServiceV1 denied {action}: {receipt.reason}")
+                        # R36: a backend-confirmed assert halt is released through the channel; a step on
+                        # the break-in continues (the interpreted halt has no single-step).
+                        var reply = action
+                        if rec.target == TargetStateV1.Stopped and self.children.contains_key(qualified_id_format(id)):
+                            if not assert_channel_send_v1(self.ctrl_base(id), "continue"):
+                                return Err("{action} could not release {qualified_id_format(id)}: no halted assert record on its control channel")
+                            if step:
+                                reply = "continued (step requested; an assert halt has no single-step)"
                         val now = time_now_monotonic_ms()
                         val next = record_on_resume(rec, now)
                         self.records = replace_record(self.records, next)
-                        Ok(observation_v1(next, now, action))
+                        Ok(observation_v1(next, now, reply))
 
     me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
         match find_record(self.records, qualified_id_format(id)):
@@ -257,6 +296,12 @@ impl BrokerBackendV1 for DebugServiceBackendV1:
             return ""
         val read = self.journals[qid].read_after(after, max)
         var es: [OutputEntryV1] = []
+        var gapped = false
+        match output_wire_gap_entry(after, self.journals[qid].next_seq - 1, read.earliest_available, read.dropped_bytes, read.log_path):
+            case Some(gap):
+                es.push(gap)
+                gapped = true
+            case None: ()
         for e in read.entries:
             val s = if e.stream == JournalStreamV1.Stdout: "stdout" else: "stderr"
             es.push(OutputEntryV1(seq: e.seq, stream: s, text: journal_entry_text_v1(e)))
@@ -264,7 +309,8 @@ impl BrokerBackendV1 for DebugServiceBackendV1:
             return ""
         var notes: [OutputEntryV1] = []
         val trunc = journal_truncation_note_v1(read)
-        if trunc != "":
+        # The R39 gap entry already reports the dropped bytes for this read; do not repeat them.
+        if trunc != "" and not gapped:
             notes.push(OutputEntryV1(seq: 0, stream: "dropped", text: trunc))
         if read.sink_error != "":
             notes.push(OutputEntryV1(seq: 0, stream: "sink-error", text: read.sink_error))

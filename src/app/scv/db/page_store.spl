@@ -1,12 +1,11 @@
 # Immutable page CAS and small-manifest publication under the root SJ boundary.
 # Unchanged page bytes are not reread during an affected-page commit. Each page
 # is hash-verified on lookup; manifest admission verifies new descriptor closure.
+use std.scv.sj_lease.{scv_sj_lease_begin, scv_sj_lease_finish}
 use app.io.mod.{dir_create, dir_remove_all, file_write_bytes, file_read_regular_no_follow_bounded_bytes, file_is_regular_no_follow, file_fsync, directory_fsync}
 use app.io.file_ops.{secure_temp_dir, file_publish_noreplace}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
-use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing, path_identity_same, path_identity_contains}
-use std.scv.sj_capsule.{scv_sj_lease_acquire, scv_sj_lease_holder, scv_sj_lease_release, scv_sj_lease_is_held}
 use app.scv.db.local_store.{db_store_read, db_store_commit, db_local_path_scope}
 use std.common.crypto.sha256.{sha256_u8_hex}
 use std.scv.db_snapshot.{db_snapshot_hex, db_snapshot_unhex}
@@ -242,15 +241,10 @@ fn db_page_store_commit(root: text, expected_head: text, build: DbPageBuild) -> 
     if current.head != expected_head and not replay: return Err("SCVDB_STORE_HEAD_ADVANCED")
     val pages = _db_page_prepare_changed(build, previous)?
     _db_page_verify_retained(root, build, previous)?
-    val nonce = random_hex(16) ?? ""
-    if nonce.len() != 32: return Err("SCVDB_STORE_ENTROPY")
-    val holder = "scv-pages-{nonce}"
-    if not scv_sj_lease_acquire(root, holder).starts_with("ok:"):
-        return Err("SCVDB_STORE_BUSY")
-    if scv_sj_lease_holder(root) != holder: return Err("SCVDB_STORE_LEASE_IDENTITY")
+    val holder = scv_sj_lease_begin(root, "scv-pages")?
     val written = _db_page_write_owned(root, pages)
-    val released = scv_sj_lease_release(root, holder)
-    if not released.starts_with("ok:") or scv_sj_lease_is_held(root):
+    val released = scv_sj_lease_finish(root, holder)
+    if released.is_err():
         return Err("SCVDB_STORE_RELEASE_UNCERTAIN")
     written?
     # A race between the two short leases can leave harmless immutable orphan
@@ -283,14 +277,10 @@ fn db_page_store_publish_objects(root: text, build: DbPageBuild, previous: DbPag
     if val old = previous: db_pages_manifest_validate(old)?
     val pages = _db_page_prepare_changed(build, previous)?
     _db_page_verify_retained(root, build, previous)?
-    val nonce = random_hex(16) ?? ""
-    if nonce.len() != 32: return Err("SCVDB_STORE_ENTROPY")
-    val holder = "scv-paged-stage-{nonce}"
-    if not scv_sj_lease_acquire(root, holder).starts_with("ok:"): return Err("SCVDB_STORE_BUSY")
-    if scv_sj_lease_holder(root) != holder: return Err("SCVDB_STORE_LEASE_IDENTITY")
+    val holder = scv_sj_lease_begin(root, "scv-paged-stage")?
     val written = _db_page_write_owned(root, pages)
-    val released = scv_sj_lease_release(root, holder)
-    if not released.starts_with("ok:") or scv_sj_lease_is_held(root): return Err("SCVDB_STORE_RELEASE_UNCERTAIN")
+    val released = scv_sj_lease_finish(root, holder)
+    if released.is_err(): return Err("SCVDB_STORE_RELEASE_UNCERTAIN")
     written
 
 export db_page_store_load_page, db_page_store_publish_objects

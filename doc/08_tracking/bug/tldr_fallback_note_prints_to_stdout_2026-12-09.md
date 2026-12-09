@@ -2,7 +2,7 @@
 
 - **ID:** `tldr_fallback_note_prints_to_stdout_2026-12-09`
 - **Severity:** P2 (release regression: corrupts the stdout of every interpreted script that hits a fallback)
-- **Status:** open
+- **Status:** fix-implemented-verification-pending (fixed in source and verified under the Rust seed; the Stage 2 symptom is not re-run, see Resolution)
 - **Layer:** `src/compiler/80.driver/cache/tldr_summary_v1.spl:77` (`_tldr_note_fallback_v1`)
 
 ## Symptom
@@ -43,3 +43,26 @@ spec runners.
 Write the note to stderr (`eprint`), or put it behind a debug/trace flag.
 Keep the `_TLDR_FALLBACKS_V1` counter. Add a spec asserting that an
 interpreted script's stdout starts with its own output.
+
+## Resolution (2026-12-09)
+
+`_tldr_note_fallback_v1` now writes the note with `eprint` from
+`std.nogc_sync_mut.io.process_ops`, the same call the neighbouring `[ir-shm]`
+diagnostics in `driver_unit_tldr_imports_v1.spl` use. The counter
+`_TLDR_FALLBACKS_V1` and the `fallback|<reason>` row are unchanged. The two
+other `[tldr-fallback]` per-module notes
+(`driver_unit_tldr_imports_v1.spl`, opt-in via `emit_fallback_logs`, and
+`driver_tldr_import_route_v1.spl`) moved to `eprint` too; nothing in `src/`,
+`scripts/` or `test/` parses the tag from stdout. The worker summary line
+`[tldr-imports] worker ...` is left on stdout.
+
+Evidence: `test/01_unit/compiler/driver/tldr_fallback_note_stderr_spec.spl`
+(fixture `test/fixtures/tldr_fallback_stderr/probe.spl`) runs the fixture
+through `simple run` and asserts stdout starts with the program's own line and
+has no tag, stderr has the tag, and the fallback is still counted and
+recorded. Under the Rust seed (src/lib and src/compiler are read as source):
+base tree 1/3 (tag on stdout ahead of `USER-FIRST`), fixed tree 3/3, on both
+`interpret` and `jit`.
+
+Not done: a Stage 2 run. Stage 2 bakes the compiler in, so checking it needs
+a fresh Stage 2 built from this tree; none was built for this change.

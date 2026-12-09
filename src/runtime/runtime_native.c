@@ -10629,6 +10629,18 @@ int8_t rt_struct_check_type(int64_t value, int64_t expected_type_id) {
     return actual_type_id == (uint64_t)expected_type_id ? 1 : 0;
 }
 
+/* The runtime type id a typed allocation registered for `value`, or 0 when
+ * it is not a typed struct. An erased-receiver method call reads it once and
+ * compares it with each candidate owner inline. */
+int64_t rt_struct_type_id(int64_t value) {
+    if ((((uintptr_t)value) & (uintptr_t)7) != 1) return 0;
+    uintptr_t ptr = ((uintptr_t)value) & ~(uintptr_t)7;
+    if (ptr < 4096) return 0;
+    uint64_t type_id = 0;
+    if (!rt_struct_type_lookup_ptr((void*)ptr, &type_id)) return 0;
+    return (int64_t)type_id;
+}
+
 int8_t rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t access_width) {
     if (receiver == 0 || byte_offset < 0 || access_width <= 0) return 0;
     if ((((uint64_t)receiver) & RT_VALUE_TAG_MASK) > 1) return 0;

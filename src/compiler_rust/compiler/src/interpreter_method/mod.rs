@@ -329,10 +329,19 @@ pub(crate) fn eval_bdd_matcher_on_values(
             }
             ok
         }
-        "to_be_nil" | "to_be_none" => {
+        "to_be_nil" => {
             let ok = recv_val.is_nil_like();
             if !ok {
                 record_failure(format!("expected {} to be nil", recv_val.to_display_string()));
+            }
+            ok
+        }
+        // Optional presence, the same predicate as `.is_none()` / `.is_some()`
+        // on an Option (`Option::None` and a flat nil are both absent).
+        "to_be_none" => {
+            let ok = recv_val.is_nil_like();
+            if !ok {
+                record_failure(format!("expected None, got {}", recv_val.to_display_string()));
             }
             ok
         }
@@ -678,7 +687,8 @@ pub(crate) fn evaluate_negated_bdd_matcher(
         "to_equal" | "to_be" => Some("to_not_equal"),
         "to_contain" => Some("to_not_contain"),
         "to_include" => Some("to_not_include"),
-        "to_be_nil" | "to_be_none" => Some("to_not_be_nil"),
+        "to_be_nil" => Some("to_not_be_nil"),
+        "to_be_none" => Some("to_be_some"),
         "to_be_some" => Some("to_be_none"),
         "to" => Some("not_to"),
         _ => None,

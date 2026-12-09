@@ -5,7 +5,7 @@ use app.io.mod.{cwd, dir_create, dir_list, file_exists, file_delete, file_write_
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing}
 use app.io.env_ops.{host_os}
-use std.scv.sj_capsule.{scv_sj_lease_acquire, scv_sj_lease_release}
+use std.scv.sj_capsule.{scv_sj_lease_begin, scv_sj_lease_finish}
 use std.scv.db_retention.{DbEvidenceNode, db_evidence_digest}
 use app.scv.db.evidence_store.{DbEvidenceStoreQuota, db_evidence_store_put, db_evidence_store_get}
 use app.scv.db.evidence_delete.{db_evidence_delete_held}
@@ -75,9 +75,9 @@ describe "SCV external evidence CAS real file publication":
         expect(db_evidence_store_put(source, external, node, quota).unwrap().digest).to_equal(node.digest)
         val descriptor = setup_item2_checkpoint_descriptor("Prepared", "semantic", "", "", sha256_text("checkpoint"), sha256_text("target"))
         expect(db_store_commit(source, "", sha256_text(descriptor), descriptor, "checkpoint-install").code).to_equal("ok")
-        expect(scv_sj_lease_acquire(source, "deletion").starts_with("ok:")).to_be(true)
-        expect(db_evidence_delete_held(source, external, node.digest, node.created_day, quota, "deletion")).to_equal(Err("SCVDB_CHECKPOINT_INSTALL_PENDING"))
-        expect(scv_sj_lease_release(source, "deletion").starts_with("ok:")).to_be(true)
+        val generation = scv_sj_lease_begin(source, "deletion").unwrap()
+        expect(db_evidence_delete_held(source, external, node.digest, node.created_day, quota, generation)).to_equal(Err("SCVDB_CHECKPOINT_INSTALL_PENDING"))
+        expect(scv_sj_lease_finish(source, generation).is_ok()).to_be(true)
         expect(db_evidence_store_get(source, external, node.digest, node.created_day, quota)).to_equal(Ok(node))
 
     it "deletes verified owned bytes only under the held writer and distinguishes an absent retry":
@@ -85,13 +85,13 @@ describe "SCV external evidence CAS real file publication":
         val node = setup_item2_store_node([1, 2, 3], [])
         check_item2_store_put(source, external, node)
         expect(db_evidence_delete_held(source, external, node.digest, 10, setup_item2_store_quota(), "owner")).to_equal(Err("SCVDB_DELETE_LEASE"))
-        expect(scv_sj_lease_acquire(source, "owner").starts_with("ok:")).to_be(true)
+        val generation = scv_sj_lease_begin(source, "owner").unwrap()
         expect(db_evidence_delete_held(source, external, node.digest, 10, setup_item2_store_quota(), "forged")).to_equal(Err("SCVDB_DELETE_LEASE"))
-        expect(db_evidence_delete_held(source, external, node.digest, 10, setup_item2_store_quota(), "owner").unwrap().status).to_equal("unlinked")
+        expect(db_evidence_delete_held(source, external, node.digest, 10, setup_item2_store_quota(), generation).unwrap().status).to_equal("unlinked")
         expect(path_entry_present("{external}/scv-evidence-v1/{node.digest}.scve").unwrap()).to_be(false)
-        expect(db_evidence_delete_held(source, external, node.digest, 10, setup_item2_store_quota(), "owner").unwrap().status).to_equal("already_absent_synced")
+        expect(db_evidence_delete_held(source, external, node.digest, 10, setup_item2_store_quota(), generation).unwrap().status).to_equal("already_absent_synced")
         expect(scv_sj_lease_is_held(source)).to_be(true)
-        expect(scv_sj_lease_release(source, "owner").starts_with("ok:")).to_be(true)
+        expect(scv_sj_lease_finish(source, generation).is_ok()).to_be(true)
 
     it "never reports a dangling evidence link as an already absent deletion":
         val (source, external) = setup_item2_store_paths()
@@ -100,10 +100,10 @@ describe "SCV external evidence CAS real file publication":
         val path = "{external}/scv-evidence-v1/{node.digest}.scve"
         expect(file_delete(path)).to_be(true)
         expect(setup_item2_filesystem_link(source, "{external}/missing-target", path, false)).to_equal(0)
-        expect(scv_sj_lease_acquire(source, "owner").starts_with("ok:")).to_be(true)
-        expect(db_evidence_delete_held(source, external, node.digest, 10, setup_item2_store_quota(), "owner")).to_equal(Err("SCVDB_EVIDENCE_UNAVAILABLE"))
+        val generation = scv_sj_lease_begin(source, "owner").unwrap()
+        expect(db_evidence_delete_held(source, external, node.digest, 10, setup_item2_store_quota(), generation)).to_equal(Err("SCVDB_EVIDENCE_UNAVAILABLE"))
         expect(path_entry_present(path).unwrap()).to_be(true)
-        expect(scv_sj_lease_release(source, "owner").starts_with("ok:")).to_be(true)
+        expect(scv_sj_lease_finish(source, generation).is_ok()).to_be(true)
 
     it "publishes immutable binary bytes and dependency edges then reads them back":
         step("Persist an evidence envelope outside the canonical checkout")
@@ -175,11 +175,11 @@ describe "SCV external evidence CAS real file publication":
 
     it "respects an existing SJ writer lease without creating CAS state":
         val (source, external) = setup_item2_store_paths()
-        expect(scv_sj_lease_acquire(source, "other-owner")).to_equal("ok: other-owner")
+        val generation = scv_sj_lease_begin(source, "other-owner").unwrap()
         val node = setup_item2_store_node([1], [])
         check_item2_store_put_error(source, external, node, setup_item2_store_quota(), "SCVDB_STORE_BUSY")
         expect(file_exists("{external}/scv-evidence-v1")).to_be(false)
-        expect(scv_sj_lease_release(source, "other-owner")).to_equal("ok: released")
+        expect(scv_sj_lease_finish(source, generation).is_ok()).to_equal(true)
 
     it "requires a disjoint existing parent before deriving a new CAS leaf":
         val (source, external) = setup_item2_store_paths()

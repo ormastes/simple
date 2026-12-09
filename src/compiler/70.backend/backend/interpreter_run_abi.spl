@@ -16,7 +16,12 @@ use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_walk_native}
 use std.nogc_sync_mut.io.file_ops.{StagedFileMode, file_apply_staged_mode_under_root,
     dir_is_root_owned_no_follow, file_read_root_owned_no_follow_bounded_bytes,
     file_read_regular_no_follow_bounded_bytes, _read_no_follow_failure_code}
-use std.nogc_sync_mut.io.process_ops.{process_run_bounded, _process_run_timeout_raw, _process_is_running_raw, _process_kill_raw}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, _process_run_timeout_raw,
+    _process_is_running_raw, _process_kill_raw, _process_wait_raw,
+    _process_spawn_async_direct_raw, _process_spawn_async_env_direct_raw,
+    _process_tree_support_raw, _process_spawn_session_direct_raw,
+    _process_session_wait_raw, _process_session_is_running_raw,
+    _process_kill_tree_raw}
 use std.nogc_sync_mut.sosix.secure_temp_dir.{
     sosix_secure_temp_dir_set_parent, sosix_secure_temp_dir_set_prefix,
     sosix_secure_temp_dir_make}
@@ -737,9 +742,8 @@ fn interpreter_fs_env_abi(name: text, args: [Value]) -> Result<Value, BackendErr
 # error (unbound extern census, p4_interpreter_orchestrator_rows bug doc).
 # Each arm passes through to the compiled std raw facade for the same runtime
 # symbol: no path rewriting, no new runtime code. Not bound here: rt_exit
-# (would end the interpreter host); rt_file_is_char_device, rt_process_run and
-# rt_process_spawn_async_value (no public raw facade: the public wrappers
-# re-resolve the tool and rewrite the path, so they are not a pass-through).
+# (would end the interpreter host); rt_file_is_char_device and rt_process_run.
+# Async/session process externs route through their direct pass-through helpers.
 var _io_rt_arity_map: Dict<text, i64> = {}
 var _io_rt_arity_ready: i64 = 0
 
@@ -747,6 +751,7 @@ fn _io_rt_arity(name: text) -> i64:
     if _io_rt_arity_ready == 0:
         _io_rt_arity_map["rt_time_now_monotonic_ms"] = 0
         _io_rt_arity_map["rt_env_cwd"] = 0
+        _io_rt_arity_map["rt_process_tree_support"] = 0
         _io_rt_arity_map["rt_file_size"] = 1
         _io_rt_arity_map["rt_file_delete"] = 1
         _io_rt_arity_map["rt_file_hash_sha256"] = 1
@@ -760,6 +765,8 @@ fn _io_rt_arity(name: text) -> i64:
         _io_rt_arity_map["rt_shell_exec"] = 1
         _io_rt_arity_map["rt_process_is_running"] = 1
         _io_rt_arity_map["rt_process_kill"] = 1
+        _io_rt_arity_map["rt_process_session_is_running"] = 1
+        _io_rt_arity_map["rt_process_kill_tree"] = 1
         _io_rt_arity_map["rt_path_absolute"] = 1
         _io_rt_arity_map["rt_path_basename"] = 1
         _io_rt_arity_map["rt_path_parent"] = 1
@@ -776,6 +783,8 @@ fn _io_rt_arity(name: text) -> i64:
         _io_rt_arity_map["rt_dir_create"] = 2
         _io_rt_arity_map["rt_dir_remove"] = 2
         _io_rt_arity_map["rt_env_get_i64"] = 2
+        _io_rt_arity_map["rt_process_wait"] = 2
+        _io_rt_arity_map["rt_process_session_wait"] = 2
         _io_rt_arity_ready = 1
     val hit = _io_rt_arity_map.get(name)
     if hit.is_some():
@@ -788,6 +797,45 @@ fn _io_rt_text(name: text, args: [Value], i: i64) -> Result<text, BackendError>:
     match args[i]:
         case Value.String(s): Ok(s)
         case _: Err(BackendError.type_error(name + " argument " + (i + 1).to_text() + " must be text", None))
+
+fn _interp_process_text_array(name: text, args: [Value], i: i64, label: text) -> Result<[text], BackendError>:
+    match args[i]:
+        case Value.Array(items):
+            var out: [text] = []
+            for item in items:
+                match item:
+                    case Value.String(v): out.push(v)
+                    case _: return Err(BackendError.type_error(name + " " + label + " must be [text]", None))
+            Ok(out)
+        case _:
+            Err(BackendError.type_error(name + " " + label + " must be [text]", None))
+
+fn _interpreter_process_spawn_abi(name: text, args: [Value]) -> Result<Value, BackendError>:
+    if name == "rt_process_run_timeout":
+        if args.len() != 3:
+            return Err(BackendError.runtime_error("rt_process_run_timeout takes (cmd, args, timeout_ms)", None))
+        val prt_cmd = _io_rt_text(name, args, 0)?
+        val prt_argv = _interp_process_text_array(name, args, 1, "args")?
+        val prt_timeout = _io_rt_int(name, args, 2)?
+        val (prt_out, prt_err, prt_code) = _process_run_timeout_raw(prt_cmd, prt_argv, prt_timeout)
+        return Ok(Value.Tuple([Value.String(prt_out), Value.String(prt_err), Value.Int(prt_code.to_i64())]))
+    if name == "rt_process_spawn_async_value" or name == "rt_process_spawn_session_value":
+        if args.len() != 2:
+            return Err(BackendError.runtime_error(name + " takes (cmd, args)", None))
+        val cmd = _io_rt_text(name, args, 0)?
+        val argv = _interp_process_text_array(name, args, 1, "args")?
+        val pid = if name == "rt_process_spawn_session_value":
+            _process_spawn_session_direct_raw(cmd, argv)
+        else:
+            _process_spawn_async_direct_raw(cmd, argv)
+        return Ok(Value.Int(pid))
+    if args.len() != 4:
+        return Err(BackendError.runtime_error("rt_process_spawn_async_env_v1 takes (cmd, args, environment, mode)", None))
+    val cmd = _io_rt_text(name, args, 0)?
+    val argv = _interp_process_text_array(name, args, 1, "args")?
+    val env_list = _interp_process_text_array(name, args, 2, "environment")?
+    val mode = _io_rt_int(name, args, 3)?
+    Ok(Value.Int(_process_spawn_async_env_direct_raw(cmd, argv, env_list, mode)))
 
 fn _io_rt_int(name: text, args: [Value], i: i64) -> Result<i64, BackendError>:
     match args[i]:
@@ -809,8 +857,13 @@ fn _io_rt_call(name: text, args: [Value]) -> Result<Value, BackendError>:
     if name == "rt_thread_sleep":
         io_thread_sleep(_io_rt_int(name, args, 0)?)
         return Ok(Value.Nil)
+    if name == "rt_process_tree_support": return Ok(Value.Int(_process_tree_support_raw()))
     if name == "rt_process_is_running": return Ok(Value.Bool(_process_is_running_raw(_io_rt_int(name, args, 0)?)))
     if name == "rt_process_kill": return Ok(Value.Bool(_process_kill_raw(_io_rt_int(name, args, 0)?)))
+    if name == "rt_process_session_is_running": return Ok(Value.Int(_process_session_is_running_raw(_io_rt_int(name, args, 0)?)))
+    if name == "rt_process_kill_tree": return Ok(Value.Int(_process_kill_tree_raw(_io_rt_int(name, args, 0)?)))
+    if name == "rt_process_wait": return Ok(Value.Int(_process_wait_raw(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?)))
+    if name == "rt_process_session_wait": return Ok(Value.Int(_process_session_wait_raw(_io_rt_int(name, args, 0)?, _io_rt_int(name, args, 1)?)))
     if name == "rt_file_unlock":
         val unlocked = unsafe(capabilities: [ffi]): sffi_io_file_unlock(_io_rt_int(name, args, 0)?)
         return Ok(Value.Bool(unlocked))
@@ -1161,28 +1214,10 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
     # rt_process_run_timeout had no arm, so the extern read as nil and every
     # caller's r[0] failed with "indexing requires an array"
     # (oci_restart_recover_live_spec under P4). Same tuple as the C runtime.
-    if name == "rt_process_run_timeout":
-        if args.len() != 3:
-            return Some(Err(BackendError.runtime_error("rt_process_run_timeout takes (cmd, args, timeout_ms)", None)))
-        var prt_cmd = ""
-        match args[0]:
-            case Value.String(v): prt_cmd = v
-            case _: return Some(Err(BackendError.type_error("rt_process_run_timeout cmd must be text", None)))
-        var prt_argv: [text] = []
-        match args[1]:
-            case Value.Array(items):
-                for item in items:
-                    match item:
-                        case Value.String(v): prt_argv.push(v)
-                        case _: return Some(Err(BackendError.type_error("rt_process_run_timeout args must be [text]", None)))
-            case _: return Some(Err(BackendError.type_error("rt_process_run_timeout args must be [text]", None)))
-        var prt_timeout: i64 = 0
-        match args[2]:
-            case Value.Int(v): prt_timeout = v
-            case _: return Some(Err(BackendError.type_error("rt_process_run_timeout timeout_ms must be integer", None)))
-        val (prt_out, prt_err, prt_code) = _process_run_timeout_raw(prt_cmd, prt_argv, prt_timeout)
-        return Some(Ok(Value.Tuple([Value.String(prt_out), Value.String(prt_err), Value.Int(prt_code.to_i64())])))
-    if name == "rt_package_host_evidence" and module_name == "lib.nogc_sync_mut.sffi.platform" and args.len() == 0:
+    if (name == "rt_process_run_timeout" or name == "rt_process_spawn_async_value" or
+            name == "rt_process_spawn_session_value" or name == "rt_process_spawn_async_env_v1"):
+        return Some(_interpreter_process_spawn_abi(name, args))
+    if name == "rt_package_host_evidence" and (module_name == "lib.nogc_sync_mut.sffi.platform" or module_name == "lib.sffi.platform") and args.len() == 0:
         return Some(Ok(Value.String(package_host_evidence_raw())))
     if name == "rt_text_to_bytes":
         if args.len() != 1:

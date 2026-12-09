@@ -918,6 +918,9 @@ impl Lowerer {
     }
 
     pub(super) fn lower_node(&mut self, node: &Node, ctx: &mut FunctionContext) -> LowerResult<Vec<HirStmt>> {
+        if let Some(span) = node.span() {
+            self.current_stmt_line = Some(span.line);
+        }
         match node {
             Node::Let(let_stmt) => {
                 if let Some(message) = crate::impl_duplicate_check::let_literal_mismatch(let_stmt) {
@@ -1181,6 +1184,11 @@ impl Lowerer {
                 }
                 if let Some(result_payload_types) = result_projection_type {
                     ctx.result_projection_types.insert(local_index, result_payload_types);
+                }
+                if matches!(let_stmt.mutability, ast::Mutability::Immutable)
+                    && matches!(let_stmt.value, Some(Expr::ExistsCheck(_)))
+                {
+                    ctx.exists_check_locals.insert(local_index);
                 }
                 if is_untyped_empty_array_binding {
                     self.untyped_empty_array_locals.insert(local_index);
@@ -1473,21 +1481,13 @@ impl Lowerer {
                         } else {
                             target
                         };
-                        let combined_ty = if target.ty != TypeId::ANY
-                            && value.ty == TypeId::ANY
-                            && matches!(
-                                target.ty,
-                                TypeId::I8
-                                    | TypeId::I16
-                                    | TypeId::I32
-                                    | TypeId::I64
-                                    | TypeId::U8
-                                    | TypeId::U16
-                                    | TypeId::U32
-                                    | TypeId::U64
-                                    | TypeId::F32
-                                    | TypeId::F64
-                            ) {
+                        // `x op v` with a numeric `x` and an `any` `v` is a
+                        // TAGGED value (MIR dispatches it through `rt_any_*`),
+                        // so it is typed `any`, exactly as the written-out
+                        // `x = x op v` is. Typing it as the slot made the
+                        // store skip the decode and keep `v << 3` arithmetic
+                        // (doc/08_tracking/bug/compiled_compound_add_assign_untyped_rhs_tagged_2026-12-09.md).
+                        let combined_ty = if Self::numeric_op_any_right_is_any(target.ty, value.ty) {
                             TypeId::ANY
                         } else {
                             target.ty
@@ -4873,8 +4873,34 @@ impl Lowerer {
             ("to_be_less_than", Some(e)) => Pred::Cmp(BinOp::Lt, e.clone()),
             ("to_be_greater_than_or_equal" | "to_be_gte", Some(e)) => Pred::Cmp(BinOp::GtEq, e.clone()),
             ("to_be_less_than_or_equal" | "to_be_lte", Some(e)) => Pred::Cmp(BinOp::LtEq, e.clone()),
-            // `expect(x).to_be_nil` / `.to_be_none` — arg-less property form.
-            ("to_be_nil" | "to_be_none", None) => Pred::Cmp(BinOp::Eq, Expr::Nil),
+            // `expect(x).to_be_nil` — arg-less property form. The raw-nil
+            // matcher keeps its nil comparison; the `nil` here is synthesized
+            // by the compiler, never written in the spec's safe source.
+            ("to_be_nil", None) => Pred::Cmp(BinOp::Eq, Expr::Nil),
+            // `to_be_none` / `to_be_some` ask whether an Optional is present:
+            // `.is_none()` / `.is_some()`, never a nil comparison (in
+            // compiled code `None == nil` is false).
+            // Bug: doc/08_tracking/bug/seed_to_be_none_lowered_to_nil_compare_2026-12-09.md
+            // Lowered straight to the presence builtins (what `.is_some()` /
+            // `.is_none()` lower to), so a non-Optional subject asks the same
+            // question instead of tripping the Option-receiver shape check.
+            ("to_be_none" | "to_be_some", None) => {
+                let present = (method == "to_be_some") != negated;
+                let subject_hir = self.lower_expr(subject, ctx)?;
+                return Ok(Some(vec![HirStmt::Expr(HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_bdd_expect_truthy_rv".to_string(),
+                        args: vec![HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: if present { "rt_is_some" } else { "rt_is_none" }.to_string(),
+                                args: vec![subject_hir],
+                            },
+                            ty: TypeId::BOOL,
+                        }],
+                    },
+                    ty: TypeId::NIL,
+                })]));
+            }
             // `expect(xs).to_contain(y)` lowers through the builtin `contains`
             // method, which is registered for String/Array/Dict and returns
             // bool (`method_registry/builtins.rs`).
@@ -4948,6 +4974,17 @@ impl Lowerer {
             };
             let left_hir = lower_operand(self, subject)?;
             let right_hir = lower_operand(self, expected)?;
+            // Same rule as the `==` operator: `expect(opt).to_equal(bare)`
+            // is a type error, not an implicit unwrap.
+            self.reject_option_vs_bare_eq(&left_hir, &right_hir, [subject, expected], ctx)?;
+            // That bool is only a presence test against `true`/`false`
+            // (2026-11-09); `expect(x.?).to_equal(3)` gets the `.?` E1003.
+            if matches!(subject, Expr::ExistsCheck(_)) {
+                self.reject_exists_check_vs_non_bool(&right_hir)?;
+            }
+            if matches!(expected, Expr::ExistsCheck(_)) {
+                self.reject_exists_check_vs_non_bool(&left_hir)?;
+            }
             return Ok(Some(vec![HirStmt::Expr(HirExpr {
                 kind: HirExprKind::BuiltinCall {
                     name: "rt_bdd_expect_eq_rv".to_string(),

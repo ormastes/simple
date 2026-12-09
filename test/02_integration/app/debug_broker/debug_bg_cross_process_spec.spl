@@ -192,6 +192,33 @@ describe "simple debug --bg across processes":
             process_kill(owner)
         expect(waited < 100).to_equal(true)
 
+    it "wait with no id resolves to the session the last --bg launch published":
+        dir_remove_all(ROOT)
+        env_set("SIMPLE_DEBUG_ROOT", ROOT)
+        env_set("CI", "false")
+        env_set("SIMPLE_DEBUG_DAEMON", "")
+        env_set("SIMPLE_DEBUG_SESSION", "")
+        val cfg = broker_config(ROOT, "sel")
+        val none = debug_run(["wait", "--after", "0", "--timeout", "1s"])
+        expect(none.2 != 0).to_equal(true)
+        val prog = sh_prog("echo sel-line& exit 0", "echo sel-line; exit 0")
+        val a = debug_run(["--bg", "--daemon", "sel"] + prog)
+        expect(a.2).to_equal(0)
+        expect(file_read("{ROOT}/current_session").trim()).to_equal("sel/d1")
+        val owner = read_daemon_pid(cfg.lock_path)
+        val w = debug_run(["wait", "--after", "0", "--timeout", "10s"])
+        expect(w.2).to_equal(0)
+        val state = if line_with(w.0, "EXITED") != "": line_with(w.0, "EXITED") else: line_with(w.0, "RUNNING")
+        expect(state.contains("sel/d1")).to_equal(true)
+        file_write("{ROOT}/sel/stop", "1")
+        var waited = 0
+        while waited < 100 and is_daemon_running(cfg.lock_path):
+            thread_sleep(100)
+            waited = waited + 1
+        if is_daemon_running(cfg.lock_path):
+            process_kill(owner)
+        expect(waited < 100).to_equal(true)
+
     it "wait against a daemon with no owner is an error and never starts one":
         clean_root()
         env_set("SIMPLE_DEBUG_ROOT", ROOT)

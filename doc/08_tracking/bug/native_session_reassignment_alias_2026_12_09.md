@@ -1,0 +1,9 @@
+# Native session record reassignment can mutate the original
+
+The native private DevHub permit fixture at `ba977912146e3db463df068bda2e3398f3849f56` built successfully and exited 33. It passed the independent equivalent-device and different-device checks, then read, all six effecting operations, and project/realm controls. Its extended-expiry control printed `fixture failure stage=control-33 expected=CALLER_SESSION_MISMATCH observed=session`.
+
+The fixture reassigned an existing mutable record with `changed = alice`, then wrote `changed.expires_at_ms`. In the linked fixture object's `__simple_main`, offsets 0x4b74–0x4b7c copy the existing record pointer from stack offset 0xdc8 to 0xe10. The load at 0x4b9f and store at 0x4bc1 update the expiry at record offset 0x30. This lowering aliases the source record. The native fixture SHA-256 is `911520b31fd19541568abb916c8c1dc693bca9321b6d9cf44441863c045519c6` and the admitted compiler SHA-256 is `11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`.
+
+There is also an authority-owner isolation issue. `AuthorityStoreV1.create_session` inserts the session into its authoritative map and returns that same record. The exact-session verifier compared the extended presentation with the map lookup and returned success in this execution. Code holding a mutable alias of the returned session therefore cannot be assumed isolated from stored authority in this producer. This remains open for the native compiler and the authority owner. A conformance test for independent input presentations cannot qualify mutable-session isolation, a public ingress, or hosted authentication.
+
+The permit fixture now constructs each presentation separately and checks the authoritative session against the original nine field values before and after its negative controls.
