@@ -141,3 +141,58 @@ Local receipts, argv and the retained native fixture are under
 `/home/yoon/dev/simple-completion-a3-project-binding-native-20261209`.
 The `evidence.sha256` manifest SHA-256 is
 `eb039dd675dc3f9a529a040974adde15594e5cd5c43b1a7c9dc08187dbf89546`.
+
+### Operator project roles and immediate permit issuance
+
+Within the trusted local composition boundary, the operator binds role
+definitions and registered principal assignments to one resolved project
+scope and its current positive authority revision. A role grants one or
+more of the existing typed DevHub operations, or grants none. The owner
+accepts up to 64 roles and 256 assignments. Duplicate role definitions,
+operations or assignments and unknown roles or principals reject the
+configuration before a permit issuer is returned. The captured issuer
+has no operation for changing the configured rules. The operator must
+advance the authority policy revision when replacing live role permissions.
+
+The named issuer method checks the verified session directly against the
+current authority. Its captured role lookup takes only that principal’s ID.
+The method also validates the returned permit at the existing project gate
+and checks its exact bounded expiry and durability before returning it.
+
+The project issuer builds an existing `PermissionResolver` for the project
+with an empty direct-grant store. Each role capability is a typed
+`Capability.Custom` containing the literal operation and the exact framed
+project resource. At issuance, the owner checks the current authority
+store, session, principal, realm, session generation and policy revision.
+It builds a `SecurityContext` from the current record with an empty
+capability list. The verified caller supplies neither this context nor
+a permit or role list. Current project membership selects the roles passed
+to `CapabilityGate.admit_operation`, which performs the access decision
+and creates the existing `ExecutionPermitV1`.
+
+The permit expires at the earlier of session expiry and five seconds
+after the authority clock observation. A read carries `Buffered`. All six
+effecting operations carry `DurableIntentBeforeEffect`. The downstream
+project gate checks the complete permit at immediate admission, and the
+effect owner must acknowledge the actual durable intent before acting.
+The generic permit identifier includes the operation and session generation
+but omits the resource and expiry. A consumer needs the complete permit for
+admission and its own operation identity for idempotency.
+
+The private fixture at `test/fixtures/devhub/project_permit_issuer/main.spl`
+uses the existing authority store, role resolver, permit issuer and project
+gate. It exercises two realms with equal local session IDs, two projects,
+two principals, multiple roles, all operations, mismatched scopes and
+sessions, stale policy, near-limit clock arithmetic and revocation.
+The fixture supplies local authority records directly. Hosted authentication
+and remote transport are separate integration boundaries.
+
+The permit fixture exercises independently constructed, read-only session presentations. The native producer showed that a mutation through a reassigned returned record can reach the value observed by the verifier. In-process isolation of mutable session records remains open with the authority owner. [Native session reassignment evidence](../../../08_tracking/bug/native_session_reassignment_alias_2026_12_09.md)
+
+#### Native project permit issuer evidence
+
+- **Tested source:** `043ef53f527af32ff26c57ebb940e0b8f6473a61` (identical `src/` and `test/` blobs to independently approved candidate `5d8713c3af34512cf8b950ea27e2239867c0895a`, rebased cleanly onto `origin/release/1.0.0`).
+- **Admitted Stage 2 producer:** `/home/yoon/dev/simple-completion-m0-build-attempt6/stage3/x86_64-unknown-linux-gnu/stage2-admitted/simple` (SHA-256 `11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`), 2 workers, `--entry-closure --runtime-bundle core-c-bootstrap --strip`.
+- **Cycle 6:** build exited `0` (793s, `build.log` SHA-256 `1462f28874db4e709f68918a90ee9b0161f3b622a2fe66f3f215a3ad39e3db21`), probe SHA-256 `a728b5476c90e396edabb94d141f79be29c3fa4723194cc018891fff62f4b92c`, fixture exited `0` (5s, `run.log` SHA-256 `7b8d9d5516350e348966f2946f9069848947a73886aef37140ea2a80ffb6811c`, peak RSS `1,616` KiB). Output confirmed all 20 fixture stages (`alice` through `near_expiry`) and `DevHub project permits issued by CapabilityGate, current scoped RBAC, expiry, durability and denial controls`.
+- **Logs:** `/home/yoon/dev/simple-completion-a3-project-permit-native-20261209/cycle6`.
+- **Scope:** qualifies the issuer as a trusted internal capability over independently constructed read-only session presentations; in-process mutable-session isolation remains open with the separate authority-store outward-snapshot owner, and hosted authentication/transport remain open.
