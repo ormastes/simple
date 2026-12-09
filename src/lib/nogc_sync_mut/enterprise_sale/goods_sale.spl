@@ -155,14 +155,28 @@ fn sale_place_order(store: EnterpriseStore, session: SessionContext, tenant: Ten
 # SALE_TAX_CATEGORY is the enterprise_tax category this owner sells under.
 val SALE_TAX_CATEGORY = "goods"
 
-# sale_order_tax computes the order's tax through the tax owner
-# (enterprise_tax): ONE line (price x qty) rounded half-up on the minor unit,
-# the pinned per-line rule (tax.spl tax_round_half_up / tax_breakdown).
-# An empty jurisdiction, or one with no configured rate, is 0 tax.
-fn sale_order_tax(store: EnterpriseStore, tenant_id: text, jurisdiction: text, net_cents: i64) -> i64:
+# sale_order_rate_bp resolves the order's tax rate through the tax owner
+# (enterprise_tax): 0 for an untaxed order (empty jurisdiction), -1 for a
+# jurisdiction with no configured rate (unknown or mistyped) — the caller
+# denies that rather than accept the order untaxed.
+fn sale_order_rate_bp(store: EnterpriseStore, tenant_id: text, jurisdiction: text) -> i64:
     if jurisdiction == "":
         return 0
-    tax_round_half_up(net_cents, tax_effective_rate_bp(store, tenant_id, jurisdiction, SALE_TAX_CATEGORY))
+    tax_effective_rate_bp(store, tenant_id, jurisdiction, SALE_TAX_CATEGORY)
+
+# sale_order_jurisdiction reads the tax jurisdiction stored on the order's
+# `created` event ("" for an untaxed or unknown order).
+fn sale_order_jurisdiction(store: EnterpriseStore, tenant_id: text, order_id: text) -> text:
+    val marker = ";jurisdiction="
+    val rows = store_rows(store, "order_events", "id, tenant_id, order_id, event, detail")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "order_id") == order_id and sqlite_row_get(row, "event") == "created":
+            # split, not offsets: no code-point/byte offset mixing on non-ASCII.
+            val parts = sqlite_row_get(row, "detail").split(marker)
+            if parts.len() < 2:
+                return ""
+            return parts[1]
+    ""
 
 # sale_place_order_taxed is sale_place_order for a taxed jurisdiction: the
 # receivable is tax-inclusive. Journal (one UoW, via gl_post_pair):
@@ -182,6 +196,12 @@ fn sale_place_order_taxed(store: EnterpriseStore, session: SessionContext, tenan
     val price = sale_product_price(store, tenant.tenant_id, sku)
     if price < 0:
         return denied("not-found", sku)
+    # A named jurisdiction with no configured rate is a mistyped or unknown
+    # jurisdiction: deny before any effect rather than book the order untaxed.
+    # Rates are insert-only, so this is state-independent and stays here.
+    val rate_bp = sale_order_rate_bp(store, tenant.tenant_id, jurisdiction)
+    if rate_bp < 0:
+        return denied("invalid-record", jurisdiction)
     # 4. idempotency — a replay returns the recorded outcome, no new effect.
     # The rungs stay in the frozen order, but STATE-DEPENDENT feasibility is a
     # question about a command that has NOT yet been recorded: this order's own
@@ -206,12 +226,14 @@ fn sale_place_order_taxed(store: EnterpriseStore, session: SessionContext, tenan
     if not journal_post_allowed(store, tenant.tenant_id, posted_at):
         return denied("invalid-transition", order_id)
     val net_cents = price * qty
-    val tax_cents = sale_order_tax(store, tenant.tenant_id, jurisdiction, net_cents)
+    # Per-line round-half-up on the minor unit (tax.spl tax_round_half_up).
+    val tax_cents = tax_round_half_up(net_cents, rate_bp)
+    val created_detail = if jurisdiction == "": sku + ":{qty}" else: sku + ":{qty};jurisdiction=" + jurisdiction
     # 5. effects — one unit of work
     uow_begin(store)
     store_insert_row(store,
         "INSERT INTO order_events (tenant_id, order_id, event, detail) VALUES (?, ?, ?, ?)",
-        [tenant.tenant_id, order_id, "created", sku + ":{qty}"])
+        [tenant.tenant_id, order_id, "created", created_detail])
     store_insert_row(store,
         "INSERT INTO stock_moves (tenant_id, sku, delta, reason, order_id) VALUES (?, ?, ?, ?, ?)",
         [tenant.tenant_id, sku, "{0 - qty}", "reserve", order_id])
@@ -346,5 +368,5 @@ fn order_sku_qty(store: EnterpriseStore, tenant_id: text, order_id: text) -> (te
 
 export sale_setup
 export sale_add_product, sale_receive_stock
-export sale_product_price, sale_available_stock, sale_order_status, sale_journal_balanced
+export sale_product_price, sale_available_stock, sale_order_status, sale_order_jurisdiction, sale_journal_balanced
 export sale_place_order, sale_place_order_taxed, sale_pay_order, sale_refund_order

@@ -39,10 +39,16 @@ invoice/order through qualified DB").
    Dr AR net / Cr sales_revenue net and Dr AR tax / Cr tax_payable tax via
    `gl_post_pair` in the order's UoW. `sale_refund_order` reverses the tax too
    (Dr tax_payable / Cr cash). `sale_place_order` keeps its signature and is the
-   untaxed (no jurisdiction) form. Repro: `enterprise_quote_to_invoice_gaps_spec.spl`
+   untaxed (no jurisdiction) form. Repro: `enterprise_order_tax_spec.spl`
    `it "a placed order posts its tax ..."` (AR 6492, tax_payable -495; was 5997 / 0);
    generalization: `it "a refund after payment gives the tax back ..."` (every
-   account 0, journal balanced). The spec's `@tag:in-development` is removed (2/2 pass).
+   account 0, journal balanced). The spec's `@tag:in-development` is removed and
+   the file renamed `enterprise_order_tax_spec.spl` (4/4 pass). Review fix: a
+   named jurisdiction with no configured rate (mistyped/unknown) is denied
+   `invalid-record` before any effect instead of booking the order untaxed
+   (`it "an order in an unknown jurisdiction is refused ..."`); the jurisdiction
+   is stored on the order's `created` event (`sale_order_jurisdiction`) and a
+   same-key replay posts nothing (`it "a replayed taxed order ..."`).
 
 ## Still open (no owner)
 
@@ -52,6 +58,7 @@ invoice/order through qualified DB").
 | no multi-line sales order/invoice | `sale_place_order` takes ONE sku | not probeable: no API | order/invoice owner accepting lines with discount + tax, totals equal to the accepted quote |
 | no gapless invoice numbering | ids are caller-supplied; uniqueness now enforced for orders only | not probeable: no allocator | per-tenant sequence allocator inside the posting UoW |
 | no partial-payment command | `sale_pay_order` (goods_sale.spl:198) is all-or-nothing; the probe settles through `gl_post_pair` | green spec uses the GL seam | a guarded payment-allocation command |
+| channel orders are imported untaxed | `enterprise_channel/channel_hub.spl:345` calls `sale_place_order` (no jurisdiction) | not probed: channel orders carry no ship-to jurisdiction | channel import maps the external order's ship-to to a jurisdiction and calls `sale_place_order_taxed` |
 
 Proposed ADR-008 / `config/api/capability_owners.sdn` row (not edited here):
 `sales_document` (quote/order/invoice lines, numbering) -> a single owner under
