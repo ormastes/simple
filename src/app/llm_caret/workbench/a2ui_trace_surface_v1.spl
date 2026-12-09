@@ -1,0 +1,77 @@
+# One request-local read-only surface. Authorization and paging remain with the
+# query owner; this accepts the same already-authorized bundle as the projection.
+use app.editor.trace_view_host.{TraceEvidenceBundleV2}
+use app.llm_caret.workbench.a2ui_trace_evidence_v1.{trace_a2ui_evidence_projection_v1}
+use std.common.crypto.sha256.sha256_text
+use std.common.ui.a2ui.catalog.{a2ui_basic_catalog}
+use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry, A2uiComponentDef, A2uiSurfaceOp, a2ui_component_def, a2ui_value_as_text}
+use std.common.ui.a2ui.surface_state.{A2uiSurfaceRegistry, A2uiSurfaceState, a2ui_surface_to_html}
+
+val TRACE_SURFACE_OWNER_V1 = "caret.trace"
+val TRACE_SURFACE_ID_V1 = "trace-evidence"
+# Bound total page, not just each collection. Query owners must paginate.
+val TRACE_SURFACE_MAX_ROWS_V1 = 1024
+val TRACE_SURFACE_MAX_TEXT_BYTES_V1 = 1048576
+
+fn _trace_surface_value(value: A2uiValue) -> text:
+    match value:
+        case A2uiValue.Null: "(not specified)"
+        case A2uiValue.Array(items):
+            var labels: [text] = []
+            var i = 0
+            for item in items:
+                labels.push((i + 1).to_text() + ": " + a2ui_value_as_text(item))
+                i = i + 1
+            if labels.len() == 0: "(none)" else: labels.join(" | ")
+        case _: a2ui_value_as_text(value)
+
+fn _trace_surface_text(id: text, value: text) -> A2uiComponentDef:
+    var component = a2ui_component_def(id, "Text")
+    component.props = [A2uiObjectEntry(key: "text", value: A2uiValue.Text(value))]
+    component
+
+pub fn trace_a2ui_renderable_surface_v1(bundle: TraceEvidenceBundleV2) -> Result<A2uiSurfaceState, text>:
+    val projection = trace_a2ui_evidence_projection_v1(bundle)?
+    var components: [A2uiComponentDef] = []
+    var children: [text] = []
+    var total_rows = 0
+    var total_bytes = 0
+    for entry in projection.data:
+        val caption = entry.path + ": " + _trace_surface_value(entry.value)
+        total_bytes = total_bytes + caption.byte_len()
+        if total_bytes > TRACE_SURFACE_MAX_TEXT_BYTES_V1: return Err("trace_surface_text_budget")
+        val id = "selection_" + sha256_text(entry.path)
+        components.push(_trace_surface_text(id, caption))
+        children.push(id)
+    for collection in projection.collections:
+        total_rows = total_rows + collection.rows.len()
+        if total_rows > TRACE_SURFACE_MAX_ROWS_V1: return Err("trace_surface_page_budget")
+        val heading_id = "heading_" + sha256_text(collection.path)
+        components.push(_trace_surface_text(heading_id, collection.path + " (" + collection.rows.len().to_text() + ")"))
+        children.push(heading_id)
+        for row in collection.rows:
+            var fields: [text] = []
+            for field in row.fields:
+                fields.push(field.key + ": " + _trace_surface_value(field.value))
+            val caption = fields.join(" | ")
+            total_bytes = total_bytes + caption.byte_len()
+            if total_bytes > TRACE_SURFACE_MAX_TEXT_BYTES_V1: return Err("trace_surface_text_budget")
+            val id = "row_" + sha256_text(collection.path + ":" + row.key)
+            components.push(_trace_surface_text(id, caption))
+            children.push(id)
+    var root = a2ui_component_def("root", "Column")
+    root.children = children
+    components.push(root)
+    val catalog = a2ui_basic_catalog()
+    var registry = A2uiSurfaceRegistry.new(catalog)
+    registry.apply_op(TRACE_SURFACE_OWNER_V1, A2uiSurfaceOp.CreateSurface(
+        surface_id: TRACE_SURFACE_ID_V1, catalog_id: catalog.catalog_id, send_data_model: false, root_id: "root"))?
+    registry.apply_op(TRACE_SURFACE_OWNER_V1, A2uiSurfaceOp.UpdateComponents(
+        surface_id: TRACE_SURFACE_ID_V1, components: components))?
+    match registry.get_surface(TRACE_SURFACE_OWNER_V1, TRACE_SURFACE_ID_V1):
+        case Some(surface): Ok(surface)
+        case None: Err("trace_surface_missing")
+
+pub fn trace_a2ui_renderable_html_v1(bundle: TraceEvidenceBundleV2) -> Result<text, text>:
+    val surface = trace_a2ui_renderable_surface_v1(bundle)?
+    a2ui_surface_to_html(surface)
