@@ -14,7 +14,8 @@ bin/simple run test/01_unit/app/office/calc_slides_lossy_save_spec.spl
 ## Compatibility and limitations
 Calc formats: swbk (native: every sheet + formula text), xlsx/ods/fods (the
 active sheet with formulas; no workbook title), csv (display values of the
-active sheet; no title, sheet name or cell types).
+active sheet; a custom title, a sheet name other than the reload name and
+cells whose type changes on reload are declared dropped).
 No Calc exporter writes cell styles or hidden rows. Slides formats: deck
 (native text) and pptx. pdf/odp have no exporter and are UnsupportedFormat.
 ## Verification guidance and troubleshooting
@@ -28,7 +29,7 @@ src/app/office/office_api.spl.
 use std.spec
 use std.io_runtime.{env_get, mkdir_p, file_exists, file_delete, read_file}
 use app.office.sheets.spreadsheet.{Sheet, Workbook}
-use app.office.sheets.cell.{CellValue, cell_display_text}
+use app.office.sheets.cell.{Cell, CellValue, cell_display_text, default_style}
 use app.office.sheets.workbook_codec.{workbook_load}
 use app.office.file_formats.{recalculate_formula_cells}
 use app.office.slides.slide.{Slide, SlideElement, SlideElementKind}
@@ -120,7 +121,7 @@ describe "Calc save-as: lossy exports are refused or reported, never silent":
         val outcome = _outcome(calc_save_as(_formula_workbook(), path, "csv", false))
         # @capture(text): outcome string naming every dropped feature
         step("Verify the save was refused naming multiple sheets and formulas")
-        expect(outcome).to_equal("lossy:multiple_sheets,formulas,workbook_title,sheet_name,cell_types")
+        expect(outcome).to_equal("lossy:multiple_sheets,formulas,workbook_title,sheet_name")
         step("Verify no file was written")
         expect(file_exists(path)).to_equal(false)
 
@@ -131,19 +132,20 @@ describe "Calc save-as: lossy exports are refused or reported, never silent":
         val outcome = _outcome(calc_save_as(_formula_workbook(), path, "csv", true))
         # @capture(text): warning list returned with the written file
         step("Verify the save succeeded and reported multiple sheets and formulas")
-        expect(outcome).to_equal("ok:multiple_sheets,formulas,workbook_title,sheet_name,cell_types")
+        expect(outcome).to_equal("ok:multiple_sheets,formulas,workbook_title,sheet_name")
         step("Verify the file holds the active sheet's computed values")
         expect(read_file(path)).to_equal("21\n42")
 
-    it "writes a single-sheet values-only workbook to CSV reporting only title, sheet name and cell types":
+    it "saves a single-sheet values-only workbook to CSV without any warning":
         # @req REQ-WP15-003
-        step("Export a one-sheet workbook of plain values to CSV")
+        step("Export a default one-sheet workbook of plain values to CSV")
         val path = _scratch("values.csv")
-        val wb = Workbook(title: "vals", sheets: [_values_sheet("Only")], active_sheet: 0)
-        val outcome = _outcome(calc_save_as(wb, path, "csv", true))
-        # @capture(text): outcome string for the values-only export
-        step("Verify the save succeeded dropping only what CSV cannot carry")
-        expect(outcome).to_equal("ok:workbook_title,sheet_name,cell_types")
+        # Default title, and the sheet name the CSV reader assigns on reload.
+        val wb = Workbook(title: "Untitled Spreadsheet", sheets: [_values_sheet("values.csv")], active_sheet: 0)
+        val outcome = _outcome(calc_save_as(wb, path, "csv", false))
+        # @capture(text): outcome string for the lossless export
+        step("Verify the save succeeded with an empty dropped list")
+        expect(outcome).to_equal("ok:")
         expect(read_file(path)).to_equal("21,apples")
 
     it "refuses a single-sheet XLSX of a multi-sheet workbook and rejects PDF as unsupported":
@@ -229,13 +231,40 @@ describe "Slides save-as: lossy exports are refused or reported, never silent":
 
 describe "Calc save-as: format-specific dropped features are declared":
 
-    it "declares CSV dropping workbook title, sheet name and cell types":
-        step("Export a one-sheet values workbook to CSV without opting in")
-        val path = _scratch("vals_dropped.csv")
-        val wb = Workbook(title: "vals", sheets: [_values_sheet("Only")], active_sheet: 0)
-        val outcome = _outcome(calc_save_as(wb, path, "csv", false))
-        expect(outcome).to_equal("lossy:workbook_title,sheet_name,cell_types")
+    it "declares CSV dropping a custom workbook title":
+        step("Export a titled workbook whose sheet carries the reload name")
+        val path = _scratch("titled.csv")
+        val wb = Workbook(title: "Budget 2027", sheets: [_values_sheet("titled.csv")], active_sheet: 0)
+        expect(_outcome(calc_save_as(wb, path, "csv", false))).to_equal("lossy:workbook_title")
         expect(file_exists(path)).to_equal(false)
+
+    it "declares CSV dropping a sheet name the CSV reader would not restore":
+        step("Export a default-titled workbook whose sheet is named Only")
+        val path = _scratch("named.csv")
+        val wb = Workbook(title: "", sheets: [_values_sheet("Only")], active_sheet: 0)
+        expect(_outcome(calc_save_as(wb, path, "csv", false))).to_equal("lossy:sheet_name")
+
+    it "declares CSV dropping cell types only for cells that reload as another type":
+        step("Numbers and booleans reload as themselves: lossless")
+        val keep_path = _scratch("typed_ok.csv")
+        var keep = _values_sheet("typed_ok.csv")
+        keep.set_value("C1", "true")
+        keep.set_value("D1", "1.5")
+        val keep_wb = Workbook(title: "", sheets: [keep], active_sheet: 0)
+        expect(_outcome(calc_save_as(keep_wb, keep_path, "csv", false))).to_equal("ok:")
+        step("Text 007 reloads as the number 7, an error cell as text: lossy")
+        for kind in ["text007", "texttrue", "error"]:
+            val path = _scratch("typed_{kind}.csv")
+            var s = _values_sheet("typed_{kind}.csv")
+            if kind == "text007":
+                s.set_cell("C1", Cell(value: CellValue.TextVal(value: "007"), style: default_style()))
+            elif kind == "texttrue":
+                s.set_cell("C1", Cell(value: CellValue.TextVal(value: "true"), style: default_style()))
+            else:
+                s.set_cell("C1", Cell(value: CellValue.ErrorVal(message: "#DIV/0!"), style: default_style()))
+            val wb = Workbook(title: "", sheets: [s], active_sheet: 0)
+            val got = _outcome(calc_save_as(wb, path, "csv", false))
+            expect("{kind}:{got}").to_equal("{kind}:lossy:cell_types")
 
     it "declares XLSX, ODS and FODS dropping the workbook title":
         step("Export a titled one-sheet values workbook to each single-sheet format")
