@@ -45,6 +45,7 @@ val TAG_WHITE_LEVEL: i64 = 50717
 
 val PHOTOMETRIC_CFA: i64 = 32803
 val PHOTOMETRIC_LINEAR_RAW: i64 = 34892
+pub val DNG_MAX_SUB_IFDS: i64 = 16
 
 pub struct DngCfaImage:
     """Normalised linear CFA samples; `pattern` is the 2x2 colour index (0 R, 1 G, 2 B) row-major."""
@@ -97,9 +98,23 @@ fn _select_raw_ifd(bytes: [u8], little: bool, ifd0: TiffIfd) -> Result<TiffIfd, 
     val si = tiff_find(ifd0, TAG_SUB_IFDS)
     if si >= 0:
         val e = ifd0.entries[si]
+        # A hostile file could list ~n/4 SubIFDs that all point at one huge IFD
+        # (quadratic CPU): cap the list and skip repeated offsets.
+        if e.count > DNG_MAX_SUB_IFDS:
+            return Err("dng-too-many-subifds: {e.count} > {DNG_MAX_SUB_IFDS}")
+        var seen: [i64] = []
         var k: i64 = 0
         while k < e.count:
-            val sub = tiff_read_ifd(bytes, little, tiff_entry_uint(bytes, little, e, k))
+            val sub_off = tiff_entry_uint(bytes, little, e, k)
+            var repeated = false
+            for s in seen:
+                if s == sub_off:
+                    repeated = true
+            if repeated:
+                k = k + 1
+                continue
+            seen.push(sub_off)
+            val sub = tiff_read_ifd(bytes, little, sub_off)
             if val Err(reason) = sub:
                 return Err(reason)
             val ifd = sub.unwrap()
@@ -250,11 +265,18 @@ pub fn decode_dng_cfa_bounded(bytes: [u8], max_pixels: i64) -> Result<DngCfaImag
         p = p + 1
     Ok(DngCfaImage(width: w, height: h, pattern: pattern, samples: samples))
 
-pub fn dng_demosaic_bilinear(cfa: DngCfaImage) -> DngLinearRgb:
+pub fn dng_demosaic_bilinear(cfa: DngCfaImage) -> Result<DngLinearRgb, text>:
     """Bilinear demosaic: missing colours are the mean of the in-image same-colour
-    samples of the 3x3 neighbourhood; the pixel's own colour is kept exactly."""
+    samples of the 3x3 neighbourhood; the pixel's own colour is kept exactly.
+    A 1-wide or 1-high image has a colour with no neighbour, so it is refused."""
     val w = cfa.width
     val h = cfa.height
+    if w < 2 or h < 2:
+        return Err("dng-image-too-small: {w}x{h}")
+    if cfa.samples.len() != w * h:
+        return Err("dng-sample-count-mismatch: {cfa.samples.len()} != {w}x{h}")
+    if dng_cfa_pattern_name(cfa.pattern) == "":
+        return Err("dng-unsupported-cfa-pattern: {cfa.pattern}")
     var rgb: [f64] = []
     var y: i64 = 0
     while y < h:
@@ -284,13 +306,13 @@ pub fn dng_demosaic_bilinear(cfa: DngCfaImage) -> DngLinearRgb:
                 c = c + 1
             x = x + 1
         y = y + 1
-    DngLinearRgb(width: w, height: h, rgb: rgb)
+    Ok(DngLinearRgb(width: w, height: h, rgb: rgb))
 
 pub fn decode_dng_to_linear_rgb_bounded(bytes: [u8], max_pixels: i64) -> Result<DngLinearRgb, text>:
     val cfa = decode_dng_cfa_bounded(bytes, max_pixels)
     if val Err(reason) = cfa:
         return Err(reason)
-    Ok(dng_demosaic_bilinear(cfa.unwrap()))
+    dng_demosaic_bilinear(cfa.unwrap())
 
 pub fn decode_dng_to_argb_bounded(bytes: [u8], max_pixels: i64) -> Result<DngImage, text>:
     """Decode to opaque 8-bit sRGB ARGB (IEC 61966-2-1 encode of the linear RGB)."""

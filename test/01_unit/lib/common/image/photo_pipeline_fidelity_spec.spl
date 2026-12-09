@@ -29,7 +29,7 @@ use std.spec.step
 use std.spec.{describe, it, expect}
 use std.common.image.png_decode.{decode_png_to_rgba16}
 use std.common.image.image_decode.{image_decoder_format, image_signature_valid, image_format_label, decode_image_to_argb_bounded}
-use std.common.image.dng.{decode_dng_to_linear_rgb_bounded, decode_dng_cfa_bounded, DngLinearRgb}
+use std.common.image.dng.{decode_dng_to_linear_rgb_bounded, decode_dng_cfa_bounded, dng_demosaic_bilinear, DngLinearRgb, DngCfaImage}
 use std.common.image.photo.adjust.{photo_document_new, photo_document_render}
 use std.common.compress.gzip.{gzip_crc32}
 
@@ -321,3 +321,29 @@ describe "DNG uncompressed Bayer CFA decode":
         expect(err_of(patch(grid8(RGGB), 146, [0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8]))).to_start_with("tiff-value-out-of-range")
         # StripOffsets (entry 6) value pointed past the end of the file
         expect(err_of(patch(grid8(RGGB), 90, [0x10u8, 0x27u8, 0u8, 0u8]))).to_start_with("dng-strip-out-of-range")
+        step("Refuse an oversized SubIFD list before reading any of it")
+        # Entry 5 (Photometric, at 70) rewritten as SubIFDs (330) LONG x17 -> offset 8, so IFD0
+        # is not a raw IFD and the 17-entry SubIFD list (cap 16) must be refused, not walked.
+        val subifds = patch(grid8(RGGB), 70, [0x4Au8, 0x01u8, 4u8, 0u8, 17u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8])
+        expect(err_of(subifds)).to_start_with("dng-too-many-subifds")
+
+    it "refuses to demosaic a CFA image narrower or shorter than one Bayer tile":
+        # @req REQ-WP19-007
+        # oracle: a 1-wide/1-high Bayer image has a colour with no same-colour neighbour
+        #   (mean of zero samples is undefined), so the public demosaic must refuse it
+        step("Demosaic a 1x4 and a 4x1 CFA image")
+        val tall = DngCfaImage(width: 1, height: 4, pattern: RGGB, samples: [0.1, 0.2, 0.3, 0.4])
+        val wide = DngCfaImage(width: 4, height: 1, pattern: RGGB, samples: [0.1, 0.2, 0.3, 0.4])
+        var tall_reason = "ok"
+        if val Err(reason) = dng_demosaic_bilinear(tall):
+            tall_reason = reason
+        var wide_reason = "ok"
+        if val Err(reason) = dng_demosaic_bilinear(wide):
+            wide_reason = reason
+        expect(tall_reason).to_start_with("dng-image-too-small")
+        expect(wide_reason).to_start_with("dng-image-too-small")
+        step("A 2x2 tile still demosaics")
+        val tile = DngCfaImage(width: 2, height: 2, pattern: RGGB, samples: [0.25, 0.5, 0.75, 1.0])
+        val rgb = dng_demosaic_bilinear(tile).unwrap()
+        # (0,0) R=0.25, G=(0.5+0.75)/2, B=1.0
+        assert_true(near(rgb_at(rgb, 0, 0, 1), 0.625))
