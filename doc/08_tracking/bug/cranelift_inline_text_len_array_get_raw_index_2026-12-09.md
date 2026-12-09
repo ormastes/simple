@@ -106,26 +106,41 @@ looked up the wrong key.
 
 ## Fix
 
-- **`build_vreg_types`** types a builtin text length result as I64:
-  `MethodCallStatic` `len`/`length`/`byte_len`/`char_count` on
-  `str`/`String`/`string` (`is_builtin_len_method`), and the `rt_dict_len` /
-  `rt_tuple_len` Calls that `d.len()` / `tp.len()` lower to (both return a
-  raw i64; `ts.get(d.len() + 6)` read e1 the same way). A user type's `len`
-  stays untyped.
-- **Statically-Array `get` with an int-typed index goes to the raw-index
-  `rt_at`**, as on LLVM. There are three Cranelift sites:
-  `try_compile_builtin_method_call` (`closures_structs.rs`), the
-  `("Array", "get")` arm in `methods.rs`, and the qualified `Call` table in
-  `calls.rs`. All three share `array_get_index_is_raw_int`.
-- **An untyped index keeps `rt_get`.** In Cranelift an untyped index can be
-  TAGGED (an untyped parameter, a lambda parameter, a `for` variable over an
-  erased collection), and `rt_at` would read a tagged 8 as 64. Measured on the
-  base seed: those shapes are right on interpreter, JIT and Cranelift, and
-  stay right after the fix.
-- **The float-key rule is unchanged.** Only an int index or key is boxed for
-  `rt_get`, and dict float keys stay raw (`dict_f64.*` rows).
+The final fix moves the decision out of both backends and into MIR
+lowering. It supersedes a first, backend-only attempt that gated `rt_at` on
+the Cranelift/LLVM vreg type maps. That attempt was rejected in review: the
+maps are lossy. A user method's i64 return, a trait method and an imported
+function's return all look untyped there, so `ts.get(c.at())` still read
+element 1.
+
+- **`lower_method_call_expr_with_generics`**
+  (`mir/lower/lowering_expr_method.rs`) decides `.get(i)` from the index's
+  HIR type, which is complete at that point. It does this when the receiver
+  is an array, or is erased (`ANY`) and not a dict:
+  - array receiver, int-typed index: `Call rt_at(xs, i)`, with the raw index;
+  - array receiver, any other index: `Call rt_get(xs, k)`, index as-is (an
+    untyped or lambda parameter already holds a tagged value);
+  - erased receiver: `Call rt_get(d, boxed)`. The index is boxed by its HIR
+    type (`box_runtime_key_by_hir_type`, shared with the typed-dict `get`):
+    ints are boxed and floats stay raw.
+- **Both backends map those calls as-is.** The backend changes from the
+  first attempt are reverted, so `codegen/llvm/**`, `closures_structs.rs`,
+  `methods.rs`, `calls.rs` and `common_backend.rs` match release/1.0.0.
+- **Integer `n.max(k)` / `n.min(k)` / `n.clamp(..)`** now decode an untyped
+  argument to the receiver's int type before the raw compare.
+  `3.max(k)` with k = 8 returned 64, and `ts.get(n.max(k))` then read past
+  the end.
+- **Kept from the first attempt:** Cranelift `build_vreg_types` types the
+  text `len` family and the `rt_dict_len` / `rt_tuple_len` results as I64.
+  `get` no longer needs this. `xs.contains(t.len() + 8)` still does, because
+  the `rt_contains` needle is still boxed by the vreg map. That is filed for
+  LLVM as `llvm_array_contains_needle_boxed_by_vreg_type_2026-12-09.md`.
 
 ## Evidence (aarch64 Linux)
+
+The evidence below is for the first, backend-only attempt. The final MIR fix
+is measured over every matrix, including the review probes, in
+`llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md` § Evidence.
 
 Both seeds were built with `cargo build --release --bin simple --features
 llvm`. The before seed is release/1.0.0 `f49dc387f90`; the after seed is the
@@ -183,7 +198,7 @@ these rows differ on LLVM before and after the fix:
 - **Erased receiver, inline text-len index.** `fn f(d, s: text):
   d.get(s.len() - 2)` reads e1 on LLVM. This is the filed P2,
   `erased_receiver_get_untyped_runtime_index_raw_2026-12-09.md`, now FIXED
-  on this branch: LLVM `build_vreg_types` gained the same stamps.
+  on this branch: MIR lowering boxes the index from its HIR type.
 - **Statically-Array `get` with an untyped (tagged) index on LLVM.**
   `fn g(xs: [text], k): xs.get(k)`, a lambda `\k: ts.get(k)`, and
   `for k in ks: xs.get(k)` with `ks` untyped. LLVM answers None for 8 and 3,
@@ -191,4 +206,5 @@ these rows differ on LLVM before and after the fix:
   (#15669), but these indices arrive tagged. Interpreter, JIT and Cranelift
   are right. Filed as
   `llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md`, now FIXED
-  on this branch with the same int-typed gate as Cranelift.
+  on this branch: MIR lowering keeps `rt_get` for an index whose HIR type is
+  not int.

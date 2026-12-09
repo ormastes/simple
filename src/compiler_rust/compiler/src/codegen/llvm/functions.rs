@@ -195,12 +195,6 @@ fn build_vreg_types(
                     } else if target.name() == "rt_typed_f64_at" {
                         // Raw double from the packed `[f64]` accessor.
                         types_map.insert(*dest, TypeId::F64);
-                    } else if let Some(ty) = crate::codegen::instr::body::raw_int_runtime_call_result(target.name()) {
-                        // Raw i64 results (as Cranelift's instr/body.rs map).
-                        // An index built from them (`xs.get(xs.len() - 1)`,
-                        // `xs.get(idxs[0])`) must count as int: Array.get sends
-                        // it to raw-index `rt_at`, an erased `get` boxes it.
-                        types_map.insert(*dest, ty);
                     }
                 }
                 MirInst::Call { dest: None, .. } => {}
@@ -227,10 +221,6 @@ fn build_vreg_types(
                             || (dotted == "char_at" && types_map.get(receiver) == Some(&TypeId::STRING)))
                     {
                         types_map.insert(*dest, TypeId::STRING);
-                    }
-                    // Builtin raw int results (`ts.get(t.len() - 2)`, `n.max(3)`).
-                    if let Some(ty) = crate::codegen::instr::body::builtin_int_method_result(func_name) {
-                        types_map.insert(*dest, ty);
                     }
                     if let Some(ty) = function_return_types.get(func_name.as_str()) {
                         if matches!(ty, &TypeId::F64 | &TypeId::F32) {
@@ -369,30 +359,13 @@ pub(in crate::codegen::llvm) fn llvm_rt_arg_is_tagged_value(
 
 /// `Array.get` (either `.` or `_dot_` spelling) is the SAME operation as
 /// `Array.at` (owner decision 2026-11-09, mir/lower/lowering_expr_method.rs):
-/// route it to `rt_at`, whose index is a RAW i64 in both runtimes, when the
-/// index is int-typed (`llvm_array_get_index_is_raw_int`). `build_vreg_types`
-/// types the raw runtime-call results this needs (`rt_array_len`,
-/// `rt_typed_words_i64_at`, text `len`).
+/// route it to `rt_at`, whose index is a RAW i64 in both runtimes. That needs
+/// no boxing at all, so it does not depend on the LLVM vreg type map, which
+/// leaves runtime-call results such as `rt_array_len` / `rt_typed_words_i64_at`
+/// untyped (`xs.get(xs.len() - 1)` read element 1 through `rt_get`).
 pub(in crate::codegen::llvm) fn llvm_get_owner_is_array(func_name: &str) -> bool {
     let dotted = func_name.replace("_dot_", ".");
     matches!(dotted.rsplit_once('.').map(|(owner, _)| owner), Some("Array" | "array"))
-}
-
-/// The statically-Array `get` index may go to the raw-index `rt_at` only
-/// when its static type is int, so its value is a RAW i64. An untyped index
-/// (an untyped or lambda parameter, an element of an untyped collection) is
-/// a TAGGED RuntimeValue: `rt_at` read a tagged 8 as 64 (None) and a tagged
-/// 1 as 8 (element 8). It keeps the tagged-index `rt_get`, unboxed. Same rule
-/// as Cranelift's `array_get_index_is_raw_int`
-/// (doc/08_tracking/bug/llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md).
-pub(in crate::codegen::llvm) fn llvm_array_get_index_is_raw_int(index_ty: Option<crate::hir::TypeId>) -> bool {
-    use crate::hir::TypeId;
-    matches!(
-        index_ty,
-        Some(
-            TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
-        )
-    )
 }
 
 impl LlvmBackend {
@@ -3346,12 +3319,7 @@ impl LlvmBackend {
                     "rfind" | "last_index_of" => Some("rt_string_rfind"),
                     "to_string" | "to_text" | "str" => Some("rt_to_string"),
                     "slice" | "substring" => Some("rt_slice_text_bytes"),
-                    "get"
-                        if llvm_get_owner_is_array(func_name)
-                            && llvm_array_get_index_is_raw_int(args.first().and_then(|a| vreg_types.get(a).copied())) =>
-                    {
-                        Some("rt_at")
-                    }
+                    "get" if llvm_get_owner_is_array(func_name) => Some("rt_at"),
                     "get" => Some("rt_get"),
                     "keys" => Some("rt_dict_keys"),
                     "values" => Some("rt_dict_values"),
@@ -3945,13 +3913,7 @@ impl LlvmBackend {
                 let rt_name: Option<&str> = match (receiver_type.as_str(), method.as_str()) {
                     ("Array" | "array", "push") => Some("rt_array_push"),
                     ("Array" | "array", "len") => Some("rt_array_len"),
-                    ("Array" | "array", "get")
-                        if llvm_array_get_index_is_raw_int(args.first().and_then(|a| vreg_types.get(a).copied())) =>
-                    {
-                        Some("rt_at") // see llvm_array_get_index_is_raw_int
-                    }
-                    // An untyped index may already be tagged: pass it to `rt_get` as-is.
-                    ("Array" | "array", "get") => Some("rt_get"),
+                    ("Array" | "array", "get") => Some("rt_at"), // see llvm_get_owner_is_array
                     ("Array" | "array", "set") => Some("rt_index_set"),
                     ("Array" | "array", "pop") => Some("rt_array_pop"),
                     ("Array" | "array", "clear") => Some("rt_array_clear"),

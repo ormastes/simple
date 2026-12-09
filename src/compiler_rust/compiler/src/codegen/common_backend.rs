@@ -502,9 +502,6 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                             "rt_dict_values",
                             "rt_index_get",
                             "rt_get",
-                            // `Array.get` with an int-typed index
-                            // (closures_structs::array_get_index_is_raw_int).
-                            "rt_at",
                             "rt_index_set",
                             "rt_len",
                             "rt_method_not_found",

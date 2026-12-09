@@ -624,36 +624,7 @@ impl<'a> MirLowerer<'a> {
                 .unwrap_or(TypeId::ANY);
             let receiver_reg = self.lower_expr(receiver)?;
             let key_reg = self.lower_expr(&args[0])?;
-            let key_ty = args[0].ty;
-            let boxed_key = if key_ty == TypeId::U64 {
-                self.box_u64_runtime_value(key_reg)?
-            } else if matches!(
-                key_ty,
-                TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32
-            ) {
-                self.with_func(|func, current_block| {
-                    let boxed = func.new_vreg();
-                    let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::BoxInt {
-                        dest: boxed,
-                        value: key_reg,
-                    });
-                    boxed
-                })?
-            } else if key_ty == TypeId::BOOL {
-                self.with_func(|func, current_block| {
-                    let boxed = func.new_vreg();
-                    let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::Call {
-                        dest: Some(boxed),
-                        target: crate::mir::effects::CallTarget::from_name("rt_value_bool"),
-                        args: vec![key_reg],
-                    });
-                    boxed
-                })?
-            } else {
-                key_reg
-            };
+            let boxed_key = self.box_runtime_key_by_hir_type(key_reg, args[0].ty)?;
             return self.lower_dict_get_option(receiver_reg, boxed_key, value_ty);
         }
         if method == "get" && args.len() == 1 && self.receiver_is_dict(receiver, receiver_local_ty) {
@@ -669,6 +640,43 @@ impl<'a> MirLowerer<'a> {
                 })
                 .unwrap_or(TypeId::ANY);
             return self.lower_index_expr(receiver, &args[0], value_ty);
+        }
+
+        // `xs.get(i)` on an array, and `.get(i)` on an erased (`ANY`)
+        // receiver, are decided HERE from the index's HIR type; the backends
+        // map the emitted call as-is. Their vreg type maps are lossy (a user
+        // method's i64 return, an imported fn's return), and an index that
+        // looks untyped there may be raw or tagged
+        // (doc/08_tracking/bug/llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md).
+        // - array, int index: `rt_at`, whose index is the RAW i64;
+        // - array, any other index (an untyped or lambda parameter holds a
+        //   TAGGED value): `rt_get`, index as-is;
+        // - erased receiver: `rt_get` with the index boxed by its HIR type
+        //   (int boxed, float raw: dict float keys are stored raw).
+        if method == "get" && args.len() == 1 {
+            let array = self.receiver_is_array(receiver, receiver_local_ty);
+            let erased = !array && receiver_local_ty.unwrap_or(receiver.ty) == TypeId::ANY;
+            if array || erased {
+                let index_ty = args[0].ty;
+                let receiver_reg = self.lower_expr(receiver)?;
+                let index_reg = self.lower_expr(&args[0])?;
+                let (rt_name, index_reg) = if array && self.is_int_hir_type(index_ty) {
+                    ("rt_at", index_reg)
+                } else if array {
+                    ("rt_get", index_reg)
+                } else {
+                    ("rt_get", self.box_runtime_key_by_hir_type(index_reg, index_ty)?)
+                };
+                return self.with_func(|func, current_block| {
+                    let dest = func.new_vreg();
+                    func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                        dest: Some(dest),
+                        target: crate::mir::effects::CallTarget::from_name(rt_name),
+                        args: vec![receiver_reg, index_reg],
+                    });
+                    dest
+                });
+            }
         }
 
         // `d.insert(k, v)` / `d.set(k, v)` on a Dict<K, V> are routed by
@@ -1804,6 +1812,15 @@ impl<'a> MirLowerer<'a> {
         let mut arg_regs = Vec::new();
         for arg in args {
             arg_regs.push(self.lower_expr(arg)?);
+        }
+        // Integer `n.max(k)` / `n.min(k)` / `n.clamp(lo, hi)` compare RAW
+        // words, and HIR types the result as the receiver's int type. An
+        // untyped argument holds a TAGGED word, so `3.max(k)` with k = 8
+        // returned 64. Decode it to the receiver's int type first, as a call
+        // into a declared scalar parameter does.
+        if matches!(method, "max" | "min" | "clamp") && self.is_int_hir_type(receiver.ty) {
+            let params = vec![receiver.ty; args.len()];
+            self.coerce_args_for_param_slots(&params, args, &mut arg_regs, false)?;
         }
 
         // Function-valued struct field invoked with method syntax:

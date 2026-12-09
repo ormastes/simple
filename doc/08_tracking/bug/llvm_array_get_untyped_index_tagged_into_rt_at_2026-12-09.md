@@ -51,93 +51,103 @@ index: `untyped8=e8 untyped3=e3 untyped1=e1`, `erased_for=e8,e1,e3,<none>,`,
 gives e1, `ts.len() - 1` gives None, and `t.len() - 2` gives e1. Each seed
 had half the rows right.
 
-## Fix
+## Fix: decided in MIR lowering
 
-The LLVM backend now uses the same rule as Cranelift:
+A first, backend-only attempt gated `rt_at` on LLVM's vreg type map, plus a
+growing list of int type facts. Review rejected it, because the map is
+lossy. On fully typed code, `ts.get(c.at())` (user method),
+`xs.get(c.at() - 7)`, a trait method, a call inside a generic fn,
+`s.index_of("8") ?? 0`, `lib_eight()` from another module and an imported
+struct method all regressed on LLVM from 0 wrong at the tip to 6 wrong.
+The same class (`ts.get(c.at())`) was already wrong on JIT and Cranelift at
+the tip.
 
-- **`llvm_array_get_index_is_raw_int`** (`codegen/llvm/functions.rs`) gates
-  `rt_at`. A statically-Array `get` goes to the raw-index `rt_at` only when
-  its index is int-typed. Any other index keeps the tagged-index `rt_get` and
-  is passed as-is. This applies at all three sites: `MethodCallStatic`,
-  `BuiltinMethod`, and the qualified `Call` table in `functions/calls.rs`.
-- **LLVM `build_vreg_types`** now types the raw int results that an index can
-  come from. It uses two helpers shared with Cranelift (`codegen/instr/body.rs`).
-  `raw_int_runtime_call_result` covers the `rt_array_len`, `rt_len`,
-  `rt_dict_len` and `rt_tuple_len` Calls and the `rt_typed_words_*` /
-  `rt_typed_bytes_u8` accessors. `builtin_int_method_result` covers text
-  `len`/`length`/`byte_len`/`char_count`, numeric `to_int`/`to_i64`/
-  `to_i32`/`to_u32`, and integer `min`/`max`/`abs`/`clamp`. Both
-  are owner-gated. So `xs.get(xs.len() - 1)`, `xs.get(idxs[0])` and
-  `ts.get(t.len() - 2)` stay on `rt_at`. The erased-receiver `get` now boxes
-  those indices for `rt_get`, which also fixes the P2
-  `erased_receiver_get_untyped_runtime_index_raw_2026-12-09.md`.
-- **The #15669 `rt_get` rule is unchanged.** A known int index is boxed and a
-  float index stays raw (`erased_get_keeps_f64_index_raw_for_rt_get` stays
-  green).
+The decision now uses the index's HIR type, which is complete in
+`lower_method_call_expr_with_generics` (`mir/lower/lowering_expr_method.rs`):
 
-## Evidence (aarch64 Linux)
+| receiver | index HIR type | MIR emitted |
+|---|---|---|
+| array | int (incl. int aliases) | `Call rt_at(xs, i)`, raw index |
+| array | anything else (untyped/lambda parameter: already tagged) | `Call rt_get(xs, k)`, as-is |
+| erased (`ANY`, not a dict) | int / u64 / bool | `Call rt_get(d, boxed)` (`box_runtime_key_by_hir_type`) |
+| erased | float / untyped | `Call rt_get(d, k)`, as-is (dict float keys are stored raw) |
 
-The table counts wrong output lines out of the 76 lines of the extended
-matrix. The matrix is the 69-row P1 matrix plus untyped param, lambda param,
-`for` over an untyped collection, `[i64]` element, `len() - 1` and inline
-`t.len() - k`.
+The typed-dict `get` uses the same box helper, so its behaviour is
+unchanged. Both backends map these calls as-is. The backend gates and type
+facts from the first attempt are removed, so `codegen/llvm/**`,
+`closures_structs.rs`, `methods.rs`, `calls.rs` and `common_backend.rs` are
+byte-identical to release/1.0.0.
 
-| seed | JIT | Cranelift native | LLVM native |
+Integer `n.max(k)` / `n.min(k)` / `n.clamp(..)` with an untyped argument now
+decode it to the receiver's int type first (`coerce_args_for_param_slots`).
+`3.max(k)` with k = 8 returned 64.
+
+## Evidence (aarch64 Linux, rebased on release/1.0.0 `ce2d6525921`)
+
+The table shows wrong rows against the interpreter on JIT / Cranelift
+native / LLVM native, at the tip (`f49dc387f90` seed) and at the fix.
+
+| matrix | rows | tip | fix |
 |---|---|---|---|
-| pre-#15669 `7236c39c0b6` | 18 | 18 | 49 |
-| tip `f49dc387f90` | 18 | 18 | 4 |
-| fix | 0 | 0 | 0 |
+| P1 + untyped/lambda/for/element/`len-1` (`m2`) | 76 | 18 / 18 / 4 | 0 / 0 / 0 |
+| erased receiver | 4 | 4 / 3 / 3 | 0 / 0 / 0 |
+| review typed-only `pd` | 20 | 11 / 11 / 0 | 0 / 0 / 0 |
+| review cross-module `pf` | 11 | 4 / 4 / 3 | 0 / 0 / 0 |
+| review untyped `pc` | 48 | 14 / 14 / 14 | 3 / 3 / 4 |
+| index sources `src3` | 16 | 2 / 2 / 2 | 0 / 0 / 2 |
+| mixed consumers | 18 | 5 / 5 / 1 | 0 / 0 / 1 |
+| spec probe | 1 | FAIL / FAIL / FAIL | PASS |
 
-After the fix, all four lanes give one md5 on the extended matrix, on the
-erased-receiver probe and on the mixed-consumer probe. The probe
-`src/app/test/cranelift_inline_text_len_array_get_probe.spl`, built natively
-with `--backend llvm`, reports `FAIL erased.arr.inline,...,untyped.index8,...`
-at the tip and PASS after.
+Every `get` row now equals the interpreter on all four lanes. The remaining
+rows are separate bugs; each was already wrong at the tip and is filed:
 
-These LLVM IR tests in `codegen/llvm/functions/calls.rs` were red at the tip
-and are green after:
+- `pc` `u_addassign`: `i += k` with an untyped `k`, all compiled lanes
+  (`compiled_compound_add_assign_untyped_rhs_tagged_2026-12-09.md`).
+- `pc` `u8` / `u8elem`: the INTERPRETER answers None for a `u8` index, and
+  the compiled lanes answer e8 (`interp_array_get_u8_index_none_2026-12-09.md`).
+- `src3` `s.to_int` / `s.cast` and `pc` `round`: LLVM `f64.to_int()`
+  returns the IEEE bits (`llvm_f64_to_int_returns_ieee_bits_2026-12-09.md`).
+- mixed `contains`: LLVM boxes the `rt_contains` needle by its vreg map
+  (`llvm_array_contains_needle_boxed_by_vreg_type_2026-12-09.md`).
 
-- `array_get_with_untyped_index_keeps_tagged_rt_get` (4 dispatch shapes).
-- `erased_get_boxes_runtime_len_and_element_indices` (10 shape x index rows).
+MIR tests in `mir/lower/tests/get_index_decided_in_mir.rs` are red on
+release `ce2d6525921` and green after:
 
-`array_get_with_int_typed_index_calls_raw_rt_at` (24 rows) and the existing
-#15669 tests stay green. `cargo test --release -p simple-compiler --features
-llvm --lib -- codegen::` shows 5 failures. The same 5 fail on base
-`f49dc387f90`: an rv32 layout test, the core-C coverage probe, an
-interp-call f64 signature test, an rv32 cast test, and a bytes-leaf binding
-test.
+- `array_and_erased_get_are_decided_from_the_index_hir_type`: 9 rows. At
+  the base all 9 are backend-decided `Array.get` / `get`.
+- `int_max_min_decode_an_untyped_argument`.
 
-## Index-source probe
+`cargo test --release -p simple-compiler --lib` was compared against the
+same release base, `ce2d6525921`:
 
-The gate makes LLVM depend on its type map, so a raw producer that LLVM leaves
-untyped would regress. The first gated build regressed `ts.get(n.max(3))`
-and `ts.get(u64s[0])` on LLVM. Both are fixed by the helpers above. The
-`n.max(3)` row was also wrong on JIT and Cranelift at the tip, and is fixed on
-both. The 16-row probe covers range `for`, a lambda capture, `to_int`, i32,
-`as i64`, `%`, unary minus, `max`, `index_of`, a `match` payload, `self.field`,
-a struct field, `[u32]`/`[u64]` elements, `char_count` and text `to_int`. It is
-identical on all lanes except `s.to_int` and `s.cast` on LLVM. Those two
-give None on every seed, because LLVM `f64.to_int()` returns the IEEE bits.
-That is a separate P1, `llvm_f64_to_int_returns_ieee_bits_2026-12-09.md`.
+- **Without `llvm`:** 10 failures on both, and the same 10. The base also
+  fails the 2 new MIR tests.
+- **With `--features llvm`:** both runs abort with SIGILL in
+  `codegen::llvm::functions::tests::method_call_static_round_matches_interpreter_half_ties`,
+  on the base as well. With that test skipped, head has 30 failures and base
+  has 31. Head fails no new test; the base additionally fails the 2 MIR
+  tests. One test,
+  `sffi_string::tests::string_eq_does_not_leak_a_runtime_string_per_call`
+  (a process-global leak counter), failed once in the parallel head run and
+  passed 3 of 3 times alone.
+- **Also green:** the source-level JIT test
+  `tests/seed_jit_inline_text_len_array_get_index.rs`, the spec probe, and
+  both bug specs.
 
 ## Reproducer carriers
 
-The engine-probe spec cannot drive an LLVM native build. The reproducers for
-the LLVM lane are therefore:
+The engine-probe spec cannot drive an LLVM native build. The reproducers are
+the MIR tests above and the native matrices run with `--backend llvm`. The
+close-evidence specs pin the same shapes on the interpreter and JIT:
 
-- the LLVM IR tests above, red at the tip and green after;
-- the native matrices run with `--backend llvm`.
-
-The close-evidence specs pin the same shapes on the interpreter and JIT
-(`cranelift_inline_text_len_array_get_spec.spl`, untyped, lambda and `for`
-rows) and the #15669 element-type and index-shape rows
-(`seed_llvm_array_get_tagged_index_spec.spl`, which runs in-process and also
-names the LLVM IR tests as its native carrier).
+- `cranelift_inline_text_len_array_get_spec.spl`: untyped, lambda and `for`
+  rows.
+- `seed_llvm_array_get_tagged_index_spec.spl`: the #15669 element-type and
+  index-shape rows.
 
 ## Remaining
 
-LLVM still types a `BoxInt` dest as I64, although its value is tagged. A
-`BoxInt` that reached an `Array.get` index would go to `rt_at`, as it did
-before this fix. No MIR shape measured here does that. The latent hazard is
-listed in the remaining gaps of
-`seed_native_text_array_get_index1_none_2026-12-09.md`.
+- `rt_contains` is still boxed by the backend vreg maps (filed above).
+- An erased receiver that is a user class with its own `get` method reaches
+  `rt_get`, as it already did at the tip (nil on JIT; native lanes reject the
+  handle).
