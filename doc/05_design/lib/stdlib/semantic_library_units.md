@@ -18,11 +18,31 @@ through 549 import lines (§3); the DAG exists only after stage 1.
 ## 1. What was measured
 
 Import graph of `src/lib`, from every `use` / `import` / `export use` / `pub use`
-line (27,597 lines), resolved to files with the rules of
-`99.loader/module_resolver/resolution.spl`: `std.` / `lib.` prefix stripped,
+line (27,597 lines), resolved to files: `std.` / `lib.` prefix stripped,
 `src/lib/<path>` first, then the tiers; longest file match
 (`X.spl`, `X/__init__.spl`, `X/mod.spl`); relative and sibling imports resolved
 against the importer. Tools: `grep` + `awk` only.
+
+**Correction (2026-12-10, Stage 0 review).** That reading missed four line
+forms the parser also turns into a `decl_use_import`, and its search order is
+not the compiler's. The Stage 0 checker reads them all and follows
+`resolution.spl` `resolve()`:
+
+- forms: `use lazy M`; `from M import {..}`; `export A, B from M`,
+  `export * from M`, `export {..} from M` (and a closing `} from M`),
+  `export M.{..}` (a dotless `M` of an export form is a sibling,
+  `parser_decls_use.spl`); `mod X` / `pub mod X`, the child `.X`
+  (`_ParserDecls/enum_module_body.spl`). `export M.*` is an export list, not an
+  import;
+- order: the importer's directory first, then `src/lib`, then the tiers in
+  `TIER_PRECEDENCE` (`resolution.spl:715`: nogc_async_mut, nogc_sync_mut,
+  nogc_async_immut, common, gc_async_mut, nogc_async_mut_noalloc);
+  `X/__init__.spl` before `X.spl`; no `X/mod.spl` candidate (the resolver has
+  none).
+
+At `7b94b2a478b` this gives 28,043 import lines, **572** back edges (not 549)
+and **348** upward imports (not 347). The tables of §2-§4 keep the 549-edge
+measurement; Stage 1 works from the checker's baseline.
 
 | Fact | Value |
 |---|---|
@@ -433,7 +453,38 @@ The compiler (`src/compiler`, 2,968 files) and the app (`src/app`, 4,062
 files) need the same treatment before Stage 3 can pass; their numbered layers
 and sub-apps are the natural units. That partition is not part of this design.
 
-## 7. Open owner decisions
+## 7. Owner decisions
+
+**Answered 2026-12-10.** The owner chose the recommended option on all seven:
+
+1. Source sets are manifest lists (a): no file moves, the tiers stay.
+2. The lib parts that import app or compiler code (`debug`, `scv`, `lsp`,
+   `dap`, `test_runner`, `mcp`, `gpu_lane`) leave `src/lib` and live with
+   their apps.
+3. One archive per family per unit.
+4. The `gc_sync_mut` facades stay inside each domain unit.
+5. `std-web` is accepted at 334 code modules.
+6. 54 units in 25 levels.
+7. Stage 1 (file re-homing included) lands on `release/1.0.0`.
+
+**Stage 0** is `scripts/check/check-lib-unit-graph.shs` (row
+`ci-lib-unit-graph`, the non-required extended job), with the unit map
+(`scripts/check/lib_unit_graph/unit_map.txt`, Appendix A as rules) and two
+baselines. It is not in the required job: there it would run BASE's map and
+baselines against a tip-exact whole tree, so a Stage 1 re-homing (a map edit)
+could not pass, and a back edge landing between baseline and merge would fail
+every later PR. Promotion needs a merge-base-relative mode first, as
+`check-nil-option-reader-mix.shs` has. With the §1 reading (no extra forms,
+old search order) it reproduces this document exactly at `7b94b2a478b`: 549
+back edges, row for row against the PR #15170 list, and 347 upward imports.
+With the corrected reading of §1 it finds 572 and 348 there. At release/1.0.0
+`986b4ae8033` the baselines hold **594 back edges and 349 upward imports**
+over 10,429 files. Two domains created after the measurement were mapped by
+the nearest rule (`spk` -> `compress`, `domain_pack` -> `enterprise`). An
+unmapped file fails the run (the extended job runs the head's map, so a new
+domain lands with its map line). Rows carry no line numbers.
+
+The questions as they were put:
 
 1. **Source-set form.** (a) manifest lists source directories and files, tiers
    stay as they are; or (b) files move to `src/lib/<unit>/<tier>/...` so a unit
@@ -458,7 +509,18 @@ and sub-apps are the natural units. That partition is not part of this design.
 ## 8. Limits of this analysis
 
 - Imports are read from source text. Imports inside multi-line strings are
-  counted when they resolve; implicit prelude imports are not counted.
+  counted when they resolve; implicit prelude imports are not counted. The
+  Stage 0 checker reads one line at a time, so an export list whose `from M`
+  follows a name on a later line is missed (the closing `} from M` line is
+  read).
+- `mod a.b` (188 of the 301 `mod` lines are dotted, mostly in tier-root
+  `*_utils.spl` facades) names the sibling `.b`; the parser marks a dotted
+  `mod` invalid (`child-invalid`). The checker graphs the ones whose sibling
+  exists; 109 relative imports do not resolve and are not edges.
+- The checker's search order follows `resolve()` for `src/lib`; it does not
+  model numbered (`NN.name`) directories, `variants/` roots, `.shs` modules, or
+  non-tier `src/lib` directories as a seventh tier, and it keeps the longest
+  module prefix of a path that ends in symbol names.
 - Tier-root files and the `nogc_sync_mut/io` split were assigned by file-name
   rule, not by reading each file.
 - The order of §2 was found by local search (move one unit at a time to the
