@@ -198,6 +198,38 @@ pub fn ci_write_starting_status_v1<S: CiArtifactSinkV1>(sink: S, identity: CiRun
     else:
         Err("status.json: write failed")
 
+val _TRACE_LINE_MAX_BYTES: i64 = 240
+
+# Last `max_lines` non-empty captured output lines, each bounded to
+# _TRACE_LINE_MAX_BYTES, oldest first.
+pub fn ci_trace_lines_v1(journal: OutputJournalV1, max_lines: i64) -> [text]:
+    var lines: [text] = []
+    for raw in journal.tail_text(4096).split("\n"):
+        val line = raw.trim_end()
+        if line.byte_len() > 0:
+            if line.byte_len() > _TRACE_LINE_MAX_BYTES:
+                lines = lines + [line.substring(0, _TRACE_LINE_MAX_BYTES)]
+            else:
+                lines = lines + [line]
+    if lines.len() > max_lines:
+        return lines[lines.len() - max_lines:]
+    lines
+
+# One reason per piece of evidence the report could not include.
+pub fn ci_missing_evidence_v1(dump: CiDumpStatusV1, journal: OutputJournalV1) -> [text]:
+    var missing: [text] = []
+    if dump.status == "disabled":
+        missing = missing + ["dump disabled ({dump.reason})"]
+    else if dump.status == "unavailable":
+        missing = missing + ["dump unavailable: {dump.reason}"]
+    if journal.tail_text(1).byte_len() == 0:
+        missing = missing + ["trace unavailable: no output was captured before the failure"]
+    missing
+
+# The drain budget starts when the first failure latches, not at finish time.
+pub fn ci_drain_deadline_ns_v1(latched_at_ns: i64, budget_ns: i64) -> i64:
+    latched_at_ns + budget_ns
+
 pub fn ci_error_md_v1(record: CiFailureRecordV1, trace: [text], output_tail: text, missing_evidence: [text], dump: CiDumpStatusV1) -> text:
     var out = "# FAILED {record.location} — {record.reason} failure={record.failure_id}\n\n"
     out = out + "Source: {record.site}\n"
@@ -279,7 +311,7 @@ pub fn ci_finish_started_errors_v1<S: CiArtifactSinkV1>(sink: S, identity: CiRun
     if first.is_some():
         val rec = first.unwrap()
         val error_path = identity.artifact_dir + "/error.md"
-        val error = ci_error_md_v1(rec, [], journal.tail_text(4096), [], dump)
+        val error = ci_error_md_v1(rec, ci_trace_lines_v1(journal, 20), journal.tail_text(4096), ci_missing_evidence_v1(dump, journal), dump)
         error_written = w.write_atomic(error_path, error)
         if error_written:
             artifacts = artifacts + [error_path]

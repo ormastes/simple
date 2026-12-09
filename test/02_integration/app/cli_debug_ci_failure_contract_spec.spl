@@ -19,6 +19,7 @@ use app.cli_debug.ci_failure_contract_v1.{
     CiRunIdentityV1, CiOutcomeV1, CiRawExitV1, CiFailureRecordV1, CiFailureLatchV1,
     CiDumpStatusV1, CiArtifactSinkV1, CiFileSinkV1,
     ci_exit_code_v1, ci_write_starting_status_v1, ci_finish_v1, ci_console_lines_v1,
+    ci_trace_lines_v1, ci_missing_evidence_v1, ci_drain_deadline_ns_v1,
 }
 
 val BUILD_ID = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -238,3 +239,67 @@ describe "parallel workers":
         expect(ci_write_starting_status_v1(sink, b, "interp", 1, "spec_b", BUILD_ID, 1000).is_ok()).to_equal(true)
         expect(file_read(a.artifact_dir + "/status.json").contains("\"worker\": \"w0\"")).to_equal(true)
         expect(file_read(b.artifact_dir + "/status.json").contains("\"worker\": \"w1\"")).to_equal(true)
+
+describe "error.md bounded trace, output tail and missing evidence":
+    it "lists the last trace lines (bounded) and a reason for each missing piece of evidence":
+        # @req: REQ-009
+        step("error.md trace and missing evidence")
+        val dir = "build/test-ci-contract-error-md"
+        val id = identity(dir)
+        val journal = output_journal_new_v1(65536, 4096)
+        var n = 0
+        while n < 80:
+            journal.append(JournalStreamV1.Stdout, text_to_bytes("trace-line-{n}\n"))
+            n = n + 1
+        val trace = ci_trace_lines_v1(journal, 20)
+        expect(trace.len()).to_equal(20)
+        expect(trace[19]).to_equal("trace-line-79")
+        expect(trace[0]).to_equal("trace-line-60")
+        val dump = CiDumpStatusV1(status: "disabled", reason: "--dump=off", bundle_root: "")
+        val sink = CiFileSinkV1()
+        val result = ci_finish_v1(sink, id, fresh_latch(assert_record("F-44")), journal, dump, 5000, 2000)
+        expect(result.error_written).to_equal(true)
+        val error = file_read(dir + "/error.md")
+        expect(error.contains("trace-line-79")).to_equal(true)
+        expect(error.contains("dump disabled (--dump=off)")).to_equal(true)
+    it "reports trace unavailable when no output was captured":
+        # @req: REQ-009
+        step("trace unavailable reason")
+        val empty = output_journal_new_v1(4096, 1024)
+        val dump = CiDumpStatusV1(status: "unavailable", reason: "no exact sha256 build id", bundle_root: "")
+        val missing = ci_missing_evidence_v1(dump, empty)
+        expect(missing.len()).to_equal(2)
+        expect(missing[0].starts_with("dump unavailable: no exact sha256 build id")).to_equal(true)
+        expect(missing[1].starts_with("trace unavailable: ")).to_equal(true)
+        val dir = "build/test-ci-contract-error-md-missing"
+        val id = identity(dir)
+        val sink = CiFileSinkV1()
+        val result = ci_finish_v1(sink, id, fresh_latch(assert_record("F-45")), empty, dump, 5000, 2000)
+        expect(result.error_written).to_equal(true)
+        expect(file_read(dir + "/error.md").contains("- trace unavailable: ")).to_equal(true)
+    it "has no missing evidence when a bundle was written and output exists":
+        # @req: REQ-009
+        step("no missing evidence")
+        val journal = output_journal_new_v1(4096, 1024)
+        journal.append(JournalStreamV1.Stdout, text_to_bytes("x\n"))
+        val dump = CiDumpStatusV1(status: "written", reason: "", bundle_root: "b")
+        expect(ci_missing_evidence_v1(dump, journal).len()).to_equal(0)
+
+describe "drain deadline":
+    it "is computed from the latch time, so a late finish is capture incomplete":
+        # @req: REQ-009
+        step("drain stops at the deadline with capture incomplete")
+        expect(ci_drain_deadline_ns_v1(1000, 500)).to_equal(1500)
+        val dir = "build/test-ci-contract-drain"
+        val id = identity(dir)
+        val journal = output_journal_new_v1(4096, 1024)
+        val dump = CiDumpStatusV1(status: "disabled", reason: "--dump=off", bundle_root: "")
+        val sink = CiFileSinkV1()
+        # latched at 1000 with a 500 budget; finish observed at 2000 -> past the deadline
+        val result = ci_finish_v1(sink, id, fresh_latch(assert_record("F-42")), journal, dump, ci_drain_deadline_ns_v1(1000, 500), 2000)
+        expect(result.status_written).to_equal(true)
+        expect(file_read(dir + "/status.json").contains("\"capture\": \"incomplete\"")).to_equal(true)
+        val dir2 = "build/test-ci-contract-drain-ok"
+        val result2 = ci_finish_v1(sink, identity(dir2), fresh_latch(assert_record("F-43")), journal, dump, ci_drain_deadline_ns_v1(1000, 500), 1400)
+        expect(result2.status_written).to_equal(true)
+        expect(file_read(dir2 + "/status.json").contains("\"capture\": \"complete\"")).to_equal(true)
