@@ -3046,6 +3046,7 @@ GPU_CALL4(int64_t, rt_vulkan_push_constants_raw, SIMPLE_GPU_BACKEND_VULKAN, "rt_
 GPU_CALL3(int64_t, rt_vulkan_read_buffer_bytes, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_read_buffer_bytes", (int64_t)(intptr_t)rt_array_new(0), int64_t, int64_t, int64_t)
 GPU_CALL3(int64_t, rt_vulkan_readback_u32_array, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_readback_u32_array", (int64_t)(intptr_t)rt_array_new(0), int64_t, int64_t, int64_t)
 GPU_CALL3(int64_t, rt_vulkan_readback_u32_array_checksum, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_readback_u32_array_checksum", 0, int64_t, int64_t, int64_t)
+GPU_CALL4(int64_t, rt_vulkan_readback_u32_checksum, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_readback_u32_checksum", -1, int64_t, int64_t, int64_t, int64_t)
 GPU_CALL1(int8_t, rt_vulkan_select_device, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_select_device", 0, int64_t)
 GPU_CALL0(int64_t, rt_vulkan_selected_device_driver_identity, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_driver_identity", rt_string_new(NULL, 0))
 GPU_CALL0(int64_t, rt_vulkan_selected_device_driver_identity_hash, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_driver_identity_hash", 0)

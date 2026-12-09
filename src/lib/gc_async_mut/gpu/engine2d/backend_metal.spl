@@ -28,7 +28,8 @@ use std.gc_async_mut.io.metal_sffi.{
     metal_sffi_destroy_compute_encoder,
     metal_sffi_set_buffer, metal_sffi_set_bytes,
     metal_sffi_quarantine_submission, metal_sffi_reap_submission_quarantine,
-    metal_sffi_release_uncommitted_submission
+    metal_sffi_release_uncommitted_submission,
+    metal_sffi_u32_checksum_raw
 }
 
 extern fn rt_alloc(size: i64) -> i64
@@ -346,6 +347,8 @@ class MetalBackend:
     frame_cmd_buffer_count: i64
     last_frame_cmd_buffer_count: i64
     frame_batching_enabled: bool
+    readback_host_ptr: i64
+    readback_host_cap: i64
 
     static fn create() -> MetalBackend:
         val backend = make_metal_backend()
@@ -378,6 +381,8 @@ fn make_metal_backend() -> MetalBackend:
         frame_cmd_buffer_count: 0,
         last_frame_cmd_buffer_count: 0,
         frame_batching_enabled: not _metal_env_flag("SIMPLE_METAL_NO_BATCH"),
+        readback_host_ptr: 0,
+        readback_host_cap: 0,
         dirty: false,
         initialized: false,
         gpu_frame_complete: false,
@@ -613,6 +618,10 @@ impl RenderBackend for MetalBackend:
         if self.glyph_lut_buffer != 0:
             metal_sffi_free_buffer(self.glyph_lut_buffer)
             self.glyph_lut_buffer = 0
+        if self.readback_host_ptr != 0:
+            metal_host_free(self.readback_host_ptr)
+            self.readback_host_ptr = 0
+            self.readback_host_cap = 0
         self.session.release()
         self.command_queue = 0
         self.device_identity = 0
@@ -835,9 +844,9 @@ impl RenderBackend for MetalBackend:
         # the frame totals must account for them as well as this final flush.
         flushed and self.font.frame_batch_contract_met()
 
-    # TODO: [gpu][P2] Verify ordered font spans with the admitted native backend;
-    # the device-free counter regression is staged but current Stage 2 cold
-    # inventory hits the RSS guard near 1 GB before fixture compilation.
+    # Verified ordered font spans natively on Apple M4 (`tmp/w3_metal_native_verify`
+    # [3a] ordered_font c1=true c3=true sub=true src=device_readback len=6144
+    # nonbg=544 mismatches=0, TODO 409).
 
     me present():
         if not self._flush_metal_shape_batch():
@@ -873,11 +882,21 @@ impl RenderBackend for MetalBackend:
             if self.gpu_only:
                 return engine2d_readback([], "completion_unknown")
         if self.gpu_frame_complete:
-            val gpu_pixels = self.read_pixels_gpu_only()
+            val need_ck = self.cpu_composite_reason == ""
+            val (gpu_pixels, ck) = self._read_pixels_gpu_only_with_checksum(need_ck)
             if gpu_pixels.len() == (self.w * self.h):
                 val source = metal_resolve_gpu_only_readback_source(self.cpu_composite_reason)
                 if self.cpu_composite_reason != "":
                     return engine2d_readback(gpu_pixels, source)
+                if ck >= 0:
+                    return Engine2DReadback(
+                        pixels: gpu_pixels,
+                        source: source,
+                        backend_handle: self.d_framebuffer,
+                        device_identity: self.device_identity,
+                        pixel_count: gpu_pixels.len().to_i64(),
+                        checksum: ck
+                    )
                 val readback = engine2d_readback_with_identity(
                     gpu_pixels, source, self.d_framebuffer,
                     self.device_identity)
@@ -1147,46 +1166,55 @@ impl MetalBackend:
         metal_host_free(params)
         ok
 
-    me read_pixels_gpu_only() -> [u32]:
+    me _acquire_readback_host(need_bytes: i64) -> i64:
+        if need_bytes <= 0:
+            return 0
+        if self.readback_host_ptr != 0 and self.readback_host_cap >= need_bytes:
+            return self.readback_host_ptr
+        if self.readback_host_ptr != 0:
+            metal_host_free(self.readback_host_ptr)
+            self.readback_host_ptr = 0
+            self.readback_host_cap = 0
+        val ptr = metal_host_alloc(need_bytes)
+        if ptr == 0:
+            return 0
+        self.readback_host_ptr = ptr
+        self.readback_host_cap = need_bytes
+        ptr
+
+    me _read_pixels_gpu_only_with_checksum(compute_checksum: bool) -> ([u32], i64):
         if not self._flush_metal_shape_batch():
             self.gpu_frame_complete = false
-            return []
+            return ([], -1)
         if self.font.flush() < 0 or self.font.completion_unknown:
             self.gpu_frame_complete = false
             self.last_error = "Metal deferred font batch failed to submit before readback"
-            return []
+            return ([], -1)
         if not self.initialized or self.d_framebuffer == 0:
             self.last_error = "Metal GPU-only readback unavailable: backend not initialized or framebuffer missing"
-            return []
+            return ([], -1)
         val total_i32 = self.w * self.h
         val total_pixels = _metal_i64(total_i32)
         val byte_size = total_pixels * 4
-        val host = metal_host_alloc(byte_size + 8)
+        val host = self._acquire_readback_host(byte_size + 8)
         if host == 0:
             self.last_error = "Metal GPU-only readback host allocation failed"
-            return []
+            return ([], -1)
         val ok = metal_buffer_download_ptr(host, self.d_framebuffer, byte_size)
         if ok == 0:
-            metal_host_free(host)
             self.last_error = "Metal GPU-only framebuffer download failed"
-            return []
-        # One-call fast path: rt_u32s_from_raw builds the whole [u32] Rust-side.
-        # The per-8-byte metal_host_read_i64 loop below costs ~1.4s at 1024x768
-        # and 90s+ at Retina physical resolution (3.67M interpreted FFI
-        # round-trips). The extern only exists in runtimes built >= 2026-07-03,
-        # and unknown externs are a hard error at call time, so it is opt-in via
-        # SIMPLE_ONE_CALL_READBACK=1 (set by gates/apps that pin a modern
-        # driver). Flip to default-on once the self-hosted bin/simple is
-        # redeployed (blocked on the stage-2 bootstrap bug).
-        val one_call = _metal_env_flag("SIMPLE_ONE_CALL_READBACK")
+            return ([], -1)
+        val ck = if compute_checksum: metal_sffi_u32_checksum_raw(host, total_pixels) else: -1
+        # Default-on one-call bulk readback (`rt_u32s_from_raw`); set
+        # SIMPLE_ONE_CALL_READBACK=0 to force the scalar fallback path.
+        val one_call = (env_get("SIMPLE_ONE_CALL_READBACK") ?? "") != "0"
         if one_call:
             val fast_pixels = metal_u32s_from_ptr(host, total_pixels)
-            metal_host_free(host)
             if fast_pixels.len() != total_i32:
                 self.last_error = "Metal GPU-only one-call conversion length mismatch"
-                return []
+                return ([], -1)
             self.last_error = ""
-            return fast_pixels
+            return (fast_pixels, ck)
         var pixels: [u32] = [0u32; total_i32]
         var i: i64 = 0
         while i < total_pixels:
@@ -1196,8 +1224,11 @@ impl MetalBackend:
             if i < total_pixels:
                 pixels[i as i32] = ((pair >> 32) & 0xFFFFFFFF) as u32
                 i = i + 1
-        metal_host_free(host)
         self.last_error = ""
+        (pixels, ck)
+
+    me read_pixels_gpu_only() -> [u32]:
+        val (pixels, _ck) = self._read_pixels_gpu_only_with_checksum(false)
         pixels
 
     # Disable CPU mirror rasterization. At native Retina resolution the mirror
