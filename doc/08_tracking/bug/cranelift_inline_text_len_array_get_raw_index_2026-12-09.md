@@ -50,7 +50,7 @@ Some(18). The LLVM row is right.
 Fable reproduced the same wrong rows on `bin/local/simple`, a 2026-12-07 seed,
 with `SIMPLE_JIT_SCRIPT_ENTRY=1` and with `SIMPLE_JIT_SCRIPT_ENTRY=0`.
 
-## Diagnosis (likely, not confirmed)
+## Diagnosis (superseded: see "Root cause" below)
 
 This is the raw-index-into-`rt_get` signature, not double boxing. A raw 8
 decodes as element 1, and raw 1 or 3 fail the INT-tag test and return None.
@@ -62,7 +62,7 @@ Cranelift's `box_dict_key` boxes the `rt_get` index only when `key_is_int`
 map, so the raw word reaches `rt_get`. Through a local, the index is typed
 int. `.at` and `ts.len()` take paths that are right.
 
-## Likely fix
+## Likely fix (superseded: see "Fix" below; an unconditional `rt_at` misreads a tagged untyped index)
 
 Route Cranelift's statically-Array `get` (`("Array", "get")` in
 `codegen/instr/methods.rs` and the name tables) to the raw-index `rt_at`, as
@@ -106,10 +106,12 @@ looked up the wrong key.
 
 ## Fix
 
-- **`build_vreg_types`** types a `MethodCallStatic` builtin length result as
-  I64 (`is_builtin_len_method`). This covers `len`/`length` on
-  `str`/`String`/`string`/`Array`/`Dict`/`Tuple`, and `byte_len`/`char_count`
-  on text only. A user type's `len` stays untyped.
+- **`build_vreg_types`** types a builtin text length result as I64:
+  `MethodCallStatic` `len`/`length`/`byte_len`/`char_count` on
+  `str`/`String`/`string` (`is_builtin_len_method`), and the `rt_dict_len` /
+  `rt_tuple_len` Calls that `d.len()` / `tp.len()` lower to (both return a
+  raw i64; `ts.get(d.len() + 6)` read e1 the same way). A user type's `len`
+  stays untyped.
 - **Statically-Array `get` with an int-typed index goes to the raw-index
   `rt_at`**, as on LLVM. There are three Cranelift sites:
   `try_compile_builtin_method_call` (`closures_structs.rs`), the
@@ -148,14 +150,29 @@ After the fix, stdout is byte-identical on all four lanes (one md5). The 17
 rows before were the inline `len()-2` and `len()-7` shapes for every element
 type, `+6` (past the end) reading element 2, and `byte_len() - 2`.
 
+A second probe checked other consumers of the typed result on the JIT, before
+and after, against the interpreter: `char_count`, `length`, `d.len()`,
+`tp.len()` as an index; `==`, `<`, `>` and an untyped `==`; `contains`,
+`has`, `d[...]`, `xs[...]`, `??`, interpolation, arithmetic, `remove`,
+`slice`, `substring`, a range bound, a dict value and `.to_text()`/`.max()`.
+No row that matched before differs after. Fixed as a side effect:
+`xs.contains(t.len() + 8)` was false on the JIT and is now true.
+The 22 `src/app/test/*_probe.spl` give the same JIT output before and after,
+except the new probe (FAIL to PASS) and noise: timings, the hash order of
+`[engine-demotion]` symbol lists, and a digest of the running binary.
+
+The full `cargo test --release -p simple-compiler` run shows 53 failing tests
+after the fix. All 53 also fail on base `f49dc387f90`, so the fix adds no new
+failure. They are interpreter, native_project and contract tests.
+
 These tests were red before the fix and are green after it:
 
 - `src/compiler_rust/compiler/tests/seed_jit_inline_text_len_array_get_index.rs`
-  (JIT, source level, bitmask per shape). Before: text 3119, i64 7. After: 0, 0.
+  (JIT, source level, bitmask per shape). Before (first 12 text bits): text 3119, i64 7. After: 0, 0.
 - `build_vreg_types_types_builtin_len_results_as_i64` (`codegen/instr/body.rs`).
 - `test/01_unit/bugs/cranelift_inline_text_len_array_get_spec.spl` via the
   probe `src/app/test/cranelift_inline_text_len_array_get_probe.spl`. Before:
-  the JIT arm reported `FAIL text.inline,...` (18 shapes), and the interpret arm
+  the JIT arm reported `FAIL text.inline,...` (22 shapes), and the interpret arm
   passed. After: both pass.
 
 ## Remaining gaps (LLVM only, not changed here)

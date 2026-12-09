@@ -799,3 +799,26 @@ NaN, -0.0, inf and 0.1).
   undefined `@Owner.method`.
 - Evidence and the remaining erased-receiver gap:
   `doc/08_tracking/bug/seed_native_text_array_get_index1_none_2026-12-09.md`.
+
+## Seed Cranelift `get` index: raw vs tagged is decided by the vreg type map (2026-12-09)
+
+- `build_vreg_types` (`codegen/instr/body.rs`) is the ONLY thing that tells
+  Cranelift a runtime-call or builtin-method result is a raw i64. A `BinOp`
+  takes its type from its LEFT operand, so an untyped `t.len()` makes
+  `t.len() - 2` untyped too. The codegen-time stamp from
+  `builtin_method_result_type` comes too late for the pre-pass.
+- An untyped index reached `rt_get` RAW. `rt_get` reads a TAGGED index, so 8
+  read element 1, 1..7 answered None, and 16 read element 2. Fixed by typing
+  text `len`/`length`/`byte_len`/`char_count` and the `rt_dict_len` /
+  `rt_tuple_len` Calls as I64.
+- **Trap: an untyped index is NOT always raw.** An untyped parameter, a lambda
+  parameter (`\k: ts.get(k)`), or a `for` variable over an untyped collection
+  carries a TAGGED value. So `Array.get` uses the raw-index `rt_at` only when
+  the index is int-typed (`array_get_index_is_raw_int`), and otherwise keeps
+  `rt_get`. LLVM sends every `Array.get` to `rt_at` and misreads those
+  (`llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md`).
+- The default `run` lane is the Cranelift JIT. Check
+  `SIMPLE_ENGINE_RECEIPT=1` (`engine=cranelift-jit ... demoted=no`) before you
+  blame the interpreter; `SIMPLE_EXECUTION_MODE=interpret` is the real
+  interpreter.
+- Record: `doc/08_tracking/bug/cranelift_inline_text_len_array_get_raw_index_2026-12-09.md`.

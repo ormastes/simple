@@ -205,6 +205,12 @@ seed are byte-identical to the previous green run on both bundles.
   `.get`, was accidentally right through `rt_get` and is now wrong through
   `rt_at`. This matches `.at`'s existing contract (raw index), and `any` is
   confined to unsafe code.
+  Update 2026-12-09: the same misread also hits ordinary safe code, because
+  a lambda parameter (`\k: ts.get(k)`) or an untyped parameter carries a
+  tagged index; filed as
+  `llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md` (P1).
+  Cranelift keeps `rt_get` for an untyped index
+  (`cranelift_inline_text_len_array_get_raw_index_2026-12-09.md`).
 - Cranelift's tagged-key list also has `rt_index_get`, `rt_dict_remove`,
   `rt_collection_remove` and `rt_unwrap_or_value`. These were not probed on
   LLVM.

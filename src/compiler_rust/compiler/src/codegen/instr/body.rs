@@ -55,9 +55,10 @@ fn binop_result_type(op: BinOp, lhs_ty: Option<TypeId>) -> Option<TypeId> {
 }
 
 /// `MethodCallStatic` names whose result is the builtin raw-i64 length of a
-/// text or collection receiver (either `.` or `_dot_` spelling). Owner-gated:
-/// a user type's `len` may return anything, so only builtin owners qualify,
-/// and `byte_len` / `char_count` only on text.
+/// text receiver (either `.` or `_dot_` spelling). Owner-gated: a user type's
+/// `len` may return anything, so only the builtin text owners qualify.
+/// Array/dict/tuple `len` lower to `rt_array_len` / `rt_dict_len` /
+/// `rt_tuple_len` Calls, typed in the `MirInst::Call` arm.
 fn is_builtin_len_method(func_name: &str) -> bool {
     let (owner, method) = match func_name.rsplit_once('.') {
         Some(split) => split,
@@ -66,14 +67,7 @@ fn is_builtin_len_method(func_name: &str) -> bool {
             None => return false,
         },
     };
-    match method {
-        "len" | "length" => matches!(
-            owner,
-            "str" | "String" | "string" | "Array" | "array" | "Dict" | "dict" | "Tuple" | "tuple"
-        ),
-        "byte_len" | "char_count" => matches!(owner, "str" | "String" | "string"),
-        _ => false,
-    }
+    matches!(owner, "str" | "String" | "string") && matches!(method, "len" | "length" | "byte_len" | "char_count")
 }
 
 /// Build the `vreg_types: HashMap<VReg, TypeId>` map for a MIR function.
@@ -433,7 +427,9 @@ pub(crate) fn build_vreg_types(
                             // large whole-program link (x64 freestanding SSH kernel:
                             // `our_version.len().to_i64()` returned garbage → empty
                             // server version → KEX "incorrect signature").
-                            "rt_array_len" | "rt_len" => Some(TypeId::I64),
+                            // `d.len()` / `tp.len()` lower to these Calls; the
+                            // result is a raw i64 (`ts.get(d.len() + 6)`).
+                            "rt_array_len" | "rt_len" | "rt_dict_len" | "rt_tuple_len" => Some(TypeId::I64),
                             // libm-backed math helpers. Declared `-> F64` in
                             // runtime_sffi.rs::RUNTIME_FUNCS, so the Cranelift call
                             // really does produce an F64 value; without the stamp

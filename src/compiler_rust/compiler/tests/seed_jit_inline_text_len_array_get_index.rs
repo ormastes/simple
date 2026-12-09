@@ -60,6 +60,11 @@ fn main() -> i64:
     di[8] = \"d8\"
     di[1] = \"d1\"
     r = r + bit(erased_inline(di, t) == \"d8\", 2048)
+    r = r + bit((ts.get(t.char_count() - 2) ?? \"<none>\") == \"e8\", 4096)
+    r = r + bit((ts.get(t.length() - 2) ?? \"<none>\") == \"e8\", 8192)
+    r = r + bit((ts.get(di.len() + 6) ?? \"<none>\") == \"e8\", 16384)
+    val tp = (1, 2, 3)
+    r = r + bit((ts.get(tp.len() + 5) ?? \"<none>\") == \"e8\", 32768)
     r
 ";
 
