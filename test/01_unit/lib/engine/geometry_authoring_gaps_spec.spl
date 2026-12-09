@@ -1,0 +1,69 @@
+"""
+## Purpose and audience
+WP-21 geometry authoring contract items the mesh owner
+(`std.nogc_async_mut.engine.component.mesh`) does not implement yet: an
+undoable vertex edit and an OBJ export/import round-trip. Audience: the
+engineer who adds those APIs; the scenarios pin the oracle before the code.
+## Operator workflow
+bin/simple test test/01_unit/lib/engine/geometry_authoring_gaps_spec.spl
+## Compatibility and limitations
+Tagged in-development: expected to FAIL until the APIs land. The function
+names used here (`capture_vertex_edit`, `translate_vertices`,
+`undo_vertex_edit`, `mesh_to_obj`, `mesh_from_obj`) are the proposed owner
+API. Tracking: doc/08_tracking/bug/wp21_mesh_edit_undo_and_obj_roundtrip_missing_2026-12-09.md
+## Verification guidance and troubleshooting
+All oracles are exact. Undo must restore a captured snapshot bit-for-bit
+(position - delta is not exact for 0.1/0.3/0.7). OBJ positions must survive
+bit-for-bit because the writer is required to emit round-trip (shortest
+exact) decimal text; face indices are integers and must match exactly; the
+object name is compared as text so a UTF-8 name must not be byte-mangled.
+"""
+# @tag:in-development
+# @manual_section: geometry-authoring-gaps
+
+use std.spec.{describe, it, expect}
+use std.common.engine.math3d.{Vec3}
+use std.nogc_async_mut.engine.component.mesh.{MeshData, create_cube, capture_vertex_edit, translate_vertices, undo_vertex_edit, mesh_to_obj, mesh_from_obj}
+
+fn _position_diffs(a: MeshData, b: MeshData) -> i64:
+    if a.vertices.len() != b.vertices.len():
+        return -1
+    var diffs = 0
+    var i = 0
+    while i < a.vertices.len():
+        val p = a.vertices[i].position
+        val q = b.vertices[i].position
+        if p.x != q.x or p.y != q.y or p.z != q.z:
+            diffs = diffs + 1
+        i = i + 1
+    diffs
+
+describe "WP-21 authoring edit undo":
+    it "translating cube vertices then undoing restores bit-identical vertex data":
+        # @req REQ-WP21-009
+        step("Capture the top face, translate it by a non-dyadic delta")
+        val cube = create_cube(1.0)
+        val ids = [16, 17, 18, 19]
+        val edit = capture_vertex_edit(cube, ids)
+        val moved = translate_vertices(cube, ids, Vec3(x: 0.1, y: 0.3, z: -0.7))
+        expect(moved.vertices[16].position.y).to_be_greater_than(0.5)  # oracle: +0.3 applied to y=0.5
+        expect(cube.vertices[16].position.y).to_equal(0.5)  # oracle: the edit must not mutate the source mesh
+        step("Undo and compare every vertex position bit-for-bit")
+        val restored = undo_vertex_edit(moved, edit)
+        # @capture(statistics): count of vertex positions differing after undo
+        expect(_position_diffs(cube, restored)).to_equal(0)  # oracle: undo restores the captured snapshot exactly
+        expect(restored.aabb_max.y).to_equal(0.5)  # oracle: AABB recomputed from restored vertices
+
+describe "WP-21 OBJ round-trip":
+    it "export then import preserves positions, face indices and a non-ASCII object name":
+        # @req REQ-WP21-010
+        step("Export a translated cube with a Korean + accented object name")
+        val name = "큐브_café"
+        val src = translate_vertices(create_cube(1.0), [0, 1], Vec3(x: 0.1, y: 0.2, z: 0.3))
+        val obj_text = mesh_to_obj(src, name)
+        step("Import the text and compare")
+        val doc = mesh_from_obj(obj_text)
+        # @capture(statistics): imported object name, vertex and index counts
+        expect(doc.object_name).to_equal(name)  # oracle: UTF-8 name survives byte-exact (OBJ `o` record)
+        expect(_position_diffs(src, doc.mesh)).to_equal(0)  # oracle: round-trip decimal formatting is exact for f64
+        expect(doc.mesh.indices).to_equal(src.indices)  # oracle: OBJ 1-based `f` indices map back exactly
