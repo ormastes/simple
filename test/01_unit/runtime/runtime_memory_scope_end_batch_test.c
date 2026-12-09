@@ -27,6 +27,7 @@ int32_t rt_transient_raw_scope_pause(void);
 int32_t rt_transient_raw_scope_end(void);
 int32_t rt_transient_raw_promote(uintptr_t ptr);
 int64_t spl_struct_registry_write_locks_v1(void);
+size_t rt_transient_raw_capacity_for_testing(void);
 
 enum { OWNED = 6000 };
 
@@ -87,6 +88,17 @@ int main(void) {
     assert(again != NULL);
     assert(rt_transient_raw_scope_end() == 1);
     assert(rt_struct_receiver_valid((int64_t)(uintptr_t)again, 0, 8) == 0);
+    /* Retention pin: a huge scope followed by EMPTY scopes must release the
+     * oversized index (the shrink check used to sit inside used != 0, so an
+     * 8 MiB index survived every empty successor). */
+    assert(rt_transient_raw_scope_begin() == 1);
+    for (int i = 0; i < 200000; i++) assert(rt_alloc(16) != NULL);
+    assert(rt_transient_raw_scope_end() == 1);
+    for (int k = 0; k < 5; k++) {
+        assert(rt_transient_raw_scope_begin() == 1);
+        assert(rt_transient_raw_scope_end() == 1);
+        assert(rt_transient_raw_capacity_for_testing() <= ((size_t)1 << 12));
+    }
     printf("PASS runtime_memory_scope_end_batch_test\n");
     return 0;
 }

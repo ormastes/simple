@@ -366,6 +366,10 @@ int32_t rt_transient_raw_promote(uintptr_t ptr) {
 #define RT_TRANSIENT_RAW_RECLAIM_BATCH ((size_t)512)
 #define RT_TRANSIENT_RAW_RETAIN_CAP ((size_t)1 << 12)
 
+#if defined(SIMPLE_RUNTIME_MEMORY_TESTING)
+size_t rt_transient_raw_capacity_for_testing(void) { return rt_transient_raw_cap; }
+#endif
+
 int32_t rt_transient_raw_scope_end(void) {
     if (!rt_transient_raw_active) return 0;
 #if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
@@ -398,15 +402,17 @@ int32_t rt_transient_raw_scope_end(void) {
             }
         }
         if (batched != 0) spl_free_batch_v1(batch, batched);
-        if (rt_transient_raw_cap > RT_TRANSIENT_RAW_RETAIN_CAP &&
-                used * 8 < rt_transient_raw_cap) {
-            free(rt_transient_raw_allocs);
-            rt_transient_raw_allocs = NULL;
-            rt_transient_raw_cap = 0;
-        } else {
-            memset(rt_transient_raw_allocs, 0,
-                rt_transient_raw_cap * sizeof(RtTransientRawAlloc));
-        }
+    }
+    /* Shrink check runs for empty scopes too: an empty successor of one huge
+     * scope must release the oversized index without visiting its slots. */
+    if (rt_transient_raw_cap > RT_TRANSIENT_RAW_RETAIN_CAP &&
+            used * 8 < rt_transient_raw_cap) {
+        free(rt_transient_raw_allocs);
+        rt_transient_raw_allocs = NULL;
+        rt_transient_raw_cap = 0;
+    } else if (used != 0) {
+        memset(rt_transient_raw_allocs, 0,
+            rt_transient_raw_cap * sizeof(RtTransientRawAlloc));
     }
     rt_transient_raw_len = 0;
     rt_transient_raw_tombs = 0;
