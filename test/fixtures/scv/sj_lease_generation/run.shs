@@ -2,7 +2,8 @@
 # Run the independently built native fixture; all filesystem effects are private.
 set -eu
 [ "$#" -eq 1 ] && [ -x "$1" ] || exit 90
-probe=$1
+probe=$(realpath -- "$1")
+fixture_dir=$(dirname -- "$(realpath -- "$0")")
 umask 077
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/sj-generation.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
@@ -51,16 +52,17 @@ expect_exit 22 finish "$winner"
 cmp "$scratch/expected-marker" "$leaf/holder"
 cp "$scratch/expected-marker" "$leaf/claim-$id"
 
-run finish "$winner" & release_one=$!
-run finish "$winner" & release_two=$!
-one=0; wait "$release_one" || one=$?
-two=0; wait "$release_two" || two=$?
-case "$one/$two" in
-    0/22|0/23|22/0|23/0) : ;;
-    *) printf 'FAIL duplicate release exits %s/%s\n' "$one" "$two" >&2; exit 1 ;;
-esac
-[ ! -e "$leaf" ]
-expect_exit 0 begin next
+# Observe the real stale syscall in the frozen executable; its two peers run
+# independently while the losing process is stopped after ownership validation.
+[ "$(uname -s)/$(uname -m)" = Linux/x86_64 ] || exit 91
+SJ_TEST_PROBE="$probe" SJ_TEST_ROOT="$scratch" SJ_TEST_TOKEN="$token" \
+SJ_TEST_SLOT="$winner" SJ_TEST_CLAIM="$leaf/claim-$id" \
+    timeout -k 5s 45s gdb -nx -nh --batch -x "$fixture_dir/delayed_release.gdb" \
+    --args "$probe" "$scratch" "$token" finish "$winner"
+next_id=$(sha256sum "$scratch/generation-next" | cut -d ' ' -f 1)
+printf 'sj-lease-v2\n%s\nsame-label\n' "$next_id" > "$scratch/expected-next"
+cmp "$scratch/expected-next" "$leaf/holder"
+cmp "$scratch/expected-next" "$leaf/claim-$next_id"
 [ "$first" != "$(cat "$scratch/generation-next")" ]
 expect_exit 22 finish "$winner"
 expect_exit 0 owns next
