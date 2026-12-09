@@ -34,15 +34,17 @@ impl DiagnosticStore:
     static fn new() -> DiagnosticStore:
         DiagnosticStore(diagnostics: [], publish_versions: [])
 
+    # Replace the path's live (LSP / lint) diagnostics; build problems and
+    # editor-owned sources stay (see _diag_replace_where).
     me set_diagnostics(path: text, diags: [EditorDiagnostic]):
-        var new_list: [EditorDiagnostic] = []
-        for d in me.diagnostics:
-            if d.path != path:
-                new_list.push(d)
-        for d in diags:
-            new_list.push(d)
-        me.diagnostics = new_list
+        me.diagnostics = _diag_replace_where(me.diagnostics, path, "", diags)
 
+    # Replace only the path's diagnostics of one editor-owned `source`
+    # (e.g. "markdown-properties", "build"); every other source is kept.
+    me set_source_diagnostics(path: text, source: text, diags: [EditorDiagnostic]):
+        me.diagnostics = _diag_replace_where(me.diagnostics, path, source, diags)
+
+    # Full clear of the path, build problems included.
     me clear_diagnostics(path: text):
         var new_list: [EditorDiagnostic] = []
         for d in me.diagnostics:
@@ -50,14 +52,11 @@ impl DiagnosticStore:
                 new_list.push(d)
         me.diagnostics = new_list
 
-    # Edit-time clear: drops the path's live (LSP/lint) diagnostics, which are
-    # republished after the change, but keeps build problems until the next build.
+    # Edit-time clear — the ONE helper every edit path calls: drops the path's
+    # live (LSP/lint) diagnostics, which are republished after the change, but
+    # keeps build problems until the next build.
     me clear_live_diagnostics(path: text):
-        var new_list: [EditorDiagnostic] = []
-        for d in me.diagnostics:
-            if d.path != path or d.source == "build":
-                new_list.push(d)
-        me.diagnostics = new_list
+        me.diagnostics = _diag_replace_where(me.diagnostics, path, "", [])
 
     fn diagnostics_for(path: text) -> [EditorDiagnostic]:
         var result: [EditorDiagnostic] = []
@@ -101,15 +100,28 @@ impl DiagnosticStore:
         if not _diag_publish_should_apply(me, path, version):
             return path
         val diags = _diag_parse_diagnostics(params_json, path)
-        var new_list: [EditorDiagnostic] = []
-        for d in me.diagnostics:
-            if d.path != path:
-                new_list.push(d)
-        for d in diags:
-            new_list.push(d)
-        me.diagnostics = new_list
+        me.diagnostics = _diag_replace_where(me.diagnostics, path, "", diags)
         me.publish_versions = _diag_publish_versions_with(me.publish_versions, path, version)
         path
+
+# The one replace rule of the store. `source == ""` replaces the path's live
+# diagnostics (every source except "build": LSP publishes, lint, editor
+# checks); a named source replaces exactly that source. Build problems are
+# only ever replaced by a named "build" update (ctrl_load_build_output).
+fn _diag_replace_where(current: [EditorDiagnostic], path: text, source: text, diags: [EditorDiagnostic]) -> [EditorDiagnostic]:
+    var new_list: [EditorDiagnostic] = []
+    for d in current:
+        var drop = false
+        if d.path == path:
+            if source == "":
+                drop = d.source != "build"
+            else:
+                drop = d.source == source
+        if not drop:
+            new_list.push(d)
+    for d in diags:
+        new_list.push(d)
+    new_list
 
 fn diagnostic_severity_icon(severity: text) -> text:
     if severity == "error":
@@ -143,12 +155,7 @@ fn diagnostics_store_with_publish(store: DiagnosticStore, params_json: text) -> 
     if not _diag_publish_should_apply(store, path, version):
         return store
     val diags = _diag_parse_diagnostics(params_json, path)
-    var new_list: [EditorDiagnostic] = []
-    for d in store.diagnostics:
-        if d.path != path:
-            new_list.push(d)
-    for d in diags:
-        new_list.push(d)
+    val new_list = _diag_replace_where(store.diagnostics, path, "", diags)
     DiagnosticStore(diagnostics: new_list, publish_versions: _diag_publish_versions_with(store.publish_versions, path, version))
 
 fn diagnostics_publish_path(params_json: text) -> text:
@@ -453,6 +460,38 @@ struct DiagBuildLocation:
     line: i64
     col: i64
     tail: text
+    # true when the column digits run straight into the sentence
+    # ("...:4:9; methods ..." / "...:7:3 (undeclared ...)").
+    glued: bool
+
+# Disk content of one problem file when the build output was loaded; a jump
+# into a buffer whose text differs is stale (dirty or not).
+struct BuildContentSnapshot:
+    path: text
+    content: text
+
+# Next-problem state: where the last jump put the cursor (placed_*) and the
+# problem's own position (ref_*). When the cursor still sits where the jump
+# put it, the next search starts after the problem itself, so a problem whose
+# line/col was clamped to the buffer end cannot be re-selected forever.
+struct ProblemNavState:
+    placed_path: text
+    placed_row: i64
+    placed_col: i64
+    ref_line: i64
+    ref_col: i64
+    snapshots: [BuildContentSnapshot]
+
+pub fn problem_nav_new(snapshots: [BuildContentSnapshot]) -> ProblemNavState:
+    ProblemNavState(placed_path: "", placed_row: -1, placed_col: -1, ref_line: -1, ref_col: -1, snapshots: snapshots)
+
+# reason: Public staleness query compares a file path and buffer text and returns a yes/no answer
+@allow(primitive_api)
+pub fn problem_nav_snapshot_differs(nav: ProblemNavState, path: text, content: text) -> bool:
+    for s in nav.snapshots:
+        if s.path == path:
+            return s.content != content
+    false
 
 pub fn diagnostics_parse_compiler_output(output: text) -> [EditorDiagnostic]:
     var result: [EditorDiagnostic] = []
@@ -476,7 +515,7 @@ pub fn diagnostics_parse_compiler_output(output: text) -> [EditorDiagnostic]:
             continue
         pending_sev = ""
         pending_msg = ""
-        if loc.tail.trim() == "" and head.contains(" at "):
+        if (loc.tail.trim() == "" or loc.glued) and head.contains(" at "):
             val path = _diag_after_last(head, " at ")
             val before = _diag_before_last(head, " at ")
             var msg = before
@@ -485,10 +524,18 @@ pub fn diagnostics_parse_compiler_output(output: text) -> [EditorDiagnostic]:
                 msg = _diag_after_last(before, marker)
             elif before.contains("error: "):
                 msg = _diag_after_last(before, "error: ")
+            elif before.trim().starts_with("warning: "):
+                msg = _diag_after_first(before.trim(), "warning: ")
+            msg = msg.trim()
+            if loc.glued:
+                if loc.tail.starts_with(";"):
+                    msg = msg + loc.tail.trim()
+                else:
+                    msg = msg + " " + loc.tail.trim()
             var sev = "error"
-            if before.trim().starts_with("warning"):
+            if before.trim().starts_with("warning") or msg.starts_with("[W-"):
                 sev = "warning"
-            result.push(_diag_build(path, loc, sev, msg.trim()))
+            result.push(_diag_build(path, loc, sev, msg))
         elif loc.tail.starts_with(" "):
             val path = _diag_after_last(head, " ")
             val prefix = _diag_before_last(head, " ")
@@ -517,12 +564,38 @@ fn _diag_find_location(line: text) -> DiagBuildLocation:
     val parts = line.split(":")
     var k = 1
     while k + 1 < parts.len():
+        val head = _diag_join(parts, 0, k, ":")
         if _diag_all_decimal(parts[k]) and _diag_all_decimal(parts[k + 1]):
             val is_end = k + 2 == parts.len()
             if is_end or parts[k + 2].starts_with(" "):
-                return DiagBuildLocation(found: true, head: _diag_join(parts, 0, k, ":"), line: _diag_decimal_value(parts[k]), col: _diag_decimal_value(parts[k + 1]), tail: _diag_join(parts, k + 2, parts.len(), ":"))
+                return DiagBuildLocation(found: true, head: head, line: _diag_decimal_value(parts[k]), col: _diag_decimal_value(parts[k + 1]), tail: _diag_join(parts, k + 2, parts.len(), ":"), glued: false)
+        # " at <path>:<line>:<col>; ..." / "... <col> (...)" / "... <col> resolves ..."
+        # (HIR lowering, expression_support.spl). Only after " at ", so a
+        # plain "path:1:2x" is never taken as a location.
+        if head.contains(" at ") and _diag_all_decimal(parts[k]):
+            val digits = _diag_leading_decimal(parts[k + 1])
+            if digits != "":
+                val rest = _diag_after_prefix(parts[k + 1], digits)
+                if rest.starts_with(";") or rest.starts_with(" "):
+                    var tail = rest
+                    if k + 2 < parts.len():
+                        tail = tail + ":" + _diag_join(parts, k + 2, parts.len(), ":")
+                    return DiagBuildLocation(found: true, head: head, line: _diag_decimal_value(parts[k]), col: _diag_decimal_value(digits), tail: tail, glued: true)
         k = k + 1
-    DiagBuildLocation(found: false, head: "", line: 0, col: 0, tail: "")
+    DiagBuildLocation(found: false, head: "", line: 0, col: 0, tail: "", glued: false)
+
+fn _diag_leading_decimal(s: text) -> text:
+    var out = ""
+    for ch in s.chars():
+        val v = ch.to_text()
+        if "0123456789".index_of(v) < 0:
+            return out
+        out = out + v
+    out
+
+# `s` without its leading `prefix` (split-based: no byte/code-point mixing).
+fn _diag_after_prefix(s: text, prefix: text) -> text:
+    _diag_after_first("\u{1}" + s, "\u{1}" + prefix)
 
 fn _diag_all_decimal(s: text) -> bool:
     if s == "":

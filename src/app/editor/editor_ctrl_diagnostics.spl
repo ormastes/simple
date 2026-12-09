@@ -13,6 +13,8 @@ use std.editor.view.diagnostics_panel.*
 use std.editor.view.lsp_result_panel.*
 use app.editor.editor_lsp_helpers.*
 use app.editor.editor_path_text_helpers.*
+use std.common.path_pure.{path_normalize}
+use std.io_runtime.{cwd, read_file_text_result}
 
 fn ctrl_request_quickfix(ctrl: mut EditorController) -> EditorAction:
     val doc: EditorDocument = ctrl.session.documents[ctrl.session.active_index]
@@ -171,8 +173,24 @@ fn ctrl_dispatch_diagnostics_panel_key(ctrl: mut EditorController, key: text) ->
 # Replace the build-sourced problems with those parsed from build/test command
 # output (LSP-published problems are kept). Problems carry the line/col of the
 # build; they do not shift with later edits (see ctrl_next_problem).
+# Paths are normalized (relative ones against the editor's cwd) so they match
+# open buffers; the disk content of each problem file is snapshotted so a later
+# jump can tell whether the buffer still holds what the build compiled.
 pub fn ctrl_load_build_output(ctrl: mut EditorController, output: text) -> EditorAction:
-    val parsed = diagnostics_parse_compiler_output(output)
+    val base = cwd()
+    var parsed: [EditorDiagnostic] = []
+    var snapshots: [BuildContentSnapshot] = []
+    for raw in diagnostics_parse_compiler_output(output):
+        var d = raw
+        d.path = _ctrl_build_path(d.path, base)
+        parsed.push(d)
+        var seen = false
+        for s in snapshots:
+            if s.path == d.path:
+                seen = true
+        if not seen:
+            if val Ok(content) = read_file_text_result(d.path):
+                snapshots.push(BuildContentSnapshot(path: d.path, content: content))
     var kept: [EditorDiagnostic] = []
     for d in ctrl.diagnostic_store.diagnostics:
         if d.source != "build":
@@ -182,16 +200,30 @@ pub fn ctrl_load_build_output(ctrl: mut EditorController, output: text) -> Edito
     var store = ctrl.diagnostic_store
     store.diagnostics = kept
     ctrl.diagnostic_store = store
+    ctrl.problem_nav = problem_nav_new(snapshots)
     ctrl.status_msg = "build problems: " + parsed.len().to_text()
     EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
 
+fn _ctrl_build_path(path: text, base: text) -> text:
+    if path.starts_with("/") or base == "":
+        return path_normalize(path)
+    path_normalize(base + "/" + path)
+
 # Move the cursor to the next problem after the cursor (across files, wrapping).
-# A target buffer edited since the build is reported as stale: its markers
-# still hold the build's line/col.
+# A target buffer whose text differs from what the build compiled (dirty, or
+# reloaded/saved since) is reported as stale: its markers still hold the
+# build's line/col.
 pub fn ctrl_next_problem(ctrl: mut EditorController) -> EditorAction:
     val diags = ctrl.diagnostic_store.diagnostics
     val cur: EditorBuffer = ctrl.session.active_buffer()
-    val idx = diagnostics_next_index(diags, cur.path, cur.cursor_row, cur.cursor_col)
+    val nav = ctrl.problem_nav
+    var idx = -1
+    if nav.placed_path != "" and nav.placed_path == cur.path and nav.placed_row == cur.cursor_row and nav.placed_col == cur.cursor_col:
+        # Cursor is where the last jump put it: continue after that problem's
+        # own position (it may have been clamped to the buffer end).
+        idx = diagnostics_next_index(diags, nav.placed_path, nav.ref_line, nav.ref_col)
+    else:
+        idx = diagnostics_next_index(diags, cur.path, cur.cursor_row, cur.cursor_col)
     if idx < 0:
         ctrl.status_msg = "no problems"
         return EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
@@ -203,9 +235,11 @@ pub fn ctrl_next_problem(ctrl: mut EditorController) -> EditorAction:
     var buffer: EditorBuffer = ctrl.session.active_buffer()
     buffer.move_cursor(target.line, target.col)
     ctrl.session.update_active_buffer(buffer)
+    val placed: EditorBuffer = ctrl.session.active_buffer()
+    ctrl.problem_nav = ProblemNavState(placed_path: placed.path, placed_row: placed.cursor_row, placed_col: placed.cursor_col, ref_line: target.line, ref_col: target.col, snapshots: nav.snapshots)
     val pos = diagnostics_order_position(diags, idx)
     var msg = "problem " + pos.to_text() + "/" + diags.len().to_text() + ": " + target.path + ":" + (target.line + 1).to_text() + ":" + (target.col + 1).to_text() + " " + target.severity + ": " + target.message
-    if buffer.dirty:
+    if buffer.dirty or problem_nav_snapshot_differs(nav, target.path, placed.full_text()):
         msg = msg + " (stale: buffer edited since build)"
     ctrl.status_msg = msg
     EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
