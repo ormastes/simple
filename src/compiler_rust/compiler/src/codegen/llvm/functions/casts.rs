@@ -48,14 +48,10 @@ fn explicit_integer_to_f64_source(
     }
 }
 
-fn explicit_float_to_int_target(
-    from_type: crate::hir::TypeId,
-    to_type: crate::hir::TypeId,
-) -> Option<(u32, bool)> {
+/// Width and signedness of an explicit float -> integer conversion target
+/// (`x as u8`, `x.to_i32()`). `None` for every non-primitive-integer target.
+pub(in crate::codegen::llvm) fn float_to_int_target(to_type: crate::hir::TypeId) -> Option<(u32, bool)> {
     use crate::hir::TypeId as T;
-    if !matches!(from_type, T::F32 | T::F64) {
-        return None;
-    }
     match to_type {
         T::I8 => Some((8, true)),
         T::I16 => Some((16, true)),
@@ -69,7 +65,133 @@ fn explicit_float_to_int_target(
     }
 }
 
+/// The integer target type named by a numeric cast method leaf
+/// (`to_int`/`to_i64`/`to_i32`/`to_u8`/...).
+pub(in crate::codegen::llvm) fn int_cast_method_target(method: &str) -> Option<crate::hir::TypeId> {
+    use crate::hir::TypeId as T;
+    match method {
+        "to_i8" => Some(T::I8),
+        "to_i16" => Some(T::I16),
+        "to_i32" => Some(T::I32),
+        "to_i64" | "to_int" => Some(T::I64),
+        "to_u8" => Some(T::U8),
+        "to_u16" => Some(T::U16),
+        "to_u32" => Some(T::U32),
+        "to_u64" => Some(T::U64),
+        _ => None,
+    }
+}
+
+/// The float receiver type MIR lowering recorded in a numeric cast method
+/// name. MIR qualifies the method with the receiver's HIR type
+/// (`f64.to_int`, `f32.to_i32`, or the sanitized `f64_dot_to_int`), so this
+/// is a HIR fact carried by the instruction, not a backend vreg guess.
+pub(in crate::codegen::llvm) fn float_receiver_owner(func_name: &str) -> Option<crate::hir::TypeId> {
+    let dotted = func_name.replace("_dot_", ".");
+    let (owner, _method) = dotted.rsplit_once('.')?;
+    match owner {
+        "f64" => Some(crate::hir::TypeId::F64),
+        "f32" => Some(crate::hir::TypeId::F32),
+        _ => None,
+    }
+}
+
 impl LlvmBackend {
+    /// Explicit float -> integer conversion with the interpreter's semantics
+    /// (`semantics::cast_float_to_numeric`, Rust `as`): truncate toward zero,
+    /// saturate to the target range, NaN -> 0. Cranelift lowers the same
+    /// conversion through `float_to_int_saturating` (`instr/helpers.rs`).
+    /// `llvm.fpto{s,u}i.sat` is used because plain `fptosi` is poison on NaN
+    /// and out-of-range input (aarch64 `fcvtzs` happens to saturate, x86_64
+    /// `cvttsd2si` does not).
+    ///
+    /// `from_type` is the HIR float type (MIR `Cast.from_ty`, or the `f64.`/
+    /// `f32.` owner of a cast method). A float travelling through the i64
+    /// tagged-value ABI is the raw IEEE bits of that float (see
+    /// `coerce_value_to_type`'s f64 <-> i64 bitcast arms), so an integer
+    /// carrier is reinterpreted, never value-converted.
+    ///
+    /// The result is widened back to the runtime integer width (sign-extended
+    /// for signed targets, zero-extended for unsigned) so a narrow result
+    /// reads as the same number wherever it flows, like a narrowing `Cast`.
+    /// doc/08_tracking/bug/llvm_f64_to_int_returns_ieee_bits_2026-12-09.md
+    #[cfg(feature = "llvm")]
+    pub(in crate::codegen::llvm) fn compile_float_to_int(
+        &self,
+        source_val: inkwell::values::BasicValueEnum<'static>,
+        from_type: crate::hir::TypeId,
+        to_type: crate::hir::TypeId,
+        builder: &Builder<'static>,
+        module: &Module<'static>,
+    ) -> Result<inkwell::values::BasicValueEnum<'static>, CompileError> {
+        use inkwell::values::BasicValueEnum;
+        let (bits, signed) = float_to_int_target(to_type).ok_or_else(|| {
+            CompileError::semantic(format!("float-to-int cast to non-integer type {:?}", to_type))
+        })?;
+        let context = self.context_ref();
+        let float = match source_val {
+            BasicValueEnum::FloatValue(value) => value,
+            BasicValueEnum::IntValue(word) => {
+                let width = word.get_type().get_bit_width();
+                let carrier = match width {
+                    32 => context.f32_type(),
+                    64 => context.f64_type(),
+                    _ => {
+                        return Err(CompileError::semantic(format!(
+                            "float-to-int cast of {:?}: {}-bit integer carrier is not a float encoding",
+                            from_type, width
+                        )))
+                    }
+                };
+                builder
+                    .build_bit_cast(word, carrier, "float_carrier")
+                    .map_err(|e| crate::error::factory::llvm_build_failed("float carrier bitcast", &e))?
+                    .into_float_value()
+            }
+            other => {
+                return Err(CompileError::semantic(format!(
+                    "float-to-int cast of {:?} requires a float or float-bits source, got {:?}",
+                    from_type, other
+                )))
+            }
+        };
+        let float_type = float.get_type();
+        let float_bits = if float_type == context.f32_type() { 32 } else { 64 };
+        let int_type = match bits {
+            8 => context.i8_type(),
+            16 => context.i16_type(),
+            32 => context.i32_type(),
+            _ => context.i64_type(),
+        };
+        let intrinsic = format!(
+            "llvm.fpto{}i.sat.i{}.f{}",
+            if signed { "s" } else { "u" },
+            bits,
+            float_bits
+        );
+        let function = module
+            .get_function(&intrinsic)
+            .unwrap_or_else(|| module.add_function(&intrinsic, int_type.fn_type(&[float_type.into()], false), None));
+        let converted = builder
+            .build_call(function, &[float.into()], "float_to_int_sat")
+            .map_err(|e| crate::error::factory::llvm_build_failed(&intrinsic, &e))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CompileError::semantic(format!("{intrinsic} returned no value")))?
+            .into_int_value();
+        let runtime = self.runtime_int_type();
+        if bits >= runtime.get_bit_width() {
+            return Ok(converted.into());
+        }
+        let widened = if signed {
+            builder.build_int_s_extend(converted, runtime, "float_to_int_sext")
+        } else {
+            builder.build_int_z_extend(converted, runtime, "float_to_int_zext")
+        }
+        .map_err(|e| crate::error::factory::llvm_build_failed("float-to-int widen", &e))?;
+        Ok(widened.into())
+    }
+
     // ============================================================================
     // Cast Instructions
     // ============================================================================
@@ -83,6 +205,30 @@ impl LlvmBackend {
         builder: &Builder<'static>,
         module: &Module<'static>,
     ) -> Result<inkwell::values::BasicValueEnum<'static>, CompileError> {
+        // Explicit float -> integer conversion (`x as i64`, `x as u8`). This
+        // used to fall through to the representation-only tail below and
+        // return the float unchanged, so the first i64 consumer bitcast it and
+        // `8.7 as i64` read 4621087282649523814. The HIR source type decides;
+        // a FloatValue source is a real float too (MIR may annotate a float
+        // result with an integer `from_ty`, see Cranelift's `compile_cast`).
+        if float_to_int_target(*to_type).is_some() {
+            let float_from = match (*from_type, source_val) {
+                (crate::hir::TypeId::F32 | crate::hir::TypeId::F64, _) => Some(*from_type),
+                (crate::hir::TypeId::ANY | crate::hir::TypeId::STRING, _) => None,
+                (_, inkwell::values::BasicValueEnum::FloatValue(value)) => {
+                    Some(if value.get_type() == self.context_ref().f32_type() {
+                        crate::hir::TypeId::F32
+                    } else {
+                        crate::hir::TypeId::F64
+                    })
+                }
+                _ => None,
+            };
+            if let Some(float_from) = float_from {
+                return self.compile_float_to_int(source_val, float_from, *to_type, builder, module);
+            }
+        }
+
         if let Some((bits, signed)) = explicit_integer_to_f64_source(*from_type, *to_type) {
             let mut integer = match source_val {
                 inkwell::values::BasicValueEnum::IntValue(value) => value,
@@ -182,49 +328,6 @@ impl LlvmBackend {
             }
         }
 
-        if let Some((bits, signed)) = explicit_float_to_int_target(*from_type, *to_type) {
-            let float_val = match source_val {
-                inkwell::values::BasicValueEnum::FloatValue(fv) => fv,
-                inkwell::values::BasicValueEnum::IntValue(iv) => {
-                    let src_width = iv.get_type().get_bit_width();
-                    if *from_type == crate::hir::TypeId::F32 && src_width == 32 {
-                        builder
-                            .build_bit_cast(iv, self.context_ref().f32_type(), "cast_i32_to_f32")
-                            .map_err(|e| crate::error::factory::llvm_build_failed("float cast bitcast", &e))?
-                            .into_float_value()
-                    } else if src_width == 64 {
-                        builder
-                            .build_bit_cast(iv, self.context_ref().f64_type(), "cast_i64_to_f64")
-                            .map_err(|e| crate::error::factory::llvm_build_failed("float cast bitcast", &e))?
-                            .into_float_value()
-                    } else {
-                        return Err(CompileError::semantic(
-                            "explicit float-to-int cast requires a float or bit-packed float SSA source".to_string(),
-                        ));
-                    }
-                }
-                _ => {
-                    return Err(CompileError::semantic(
-                        "explicit float-to-int cast requires a float SSA source".to_string(),
-                    ));
-                }
-            };
-            let target_int_ty = match bits {
-                8 => self.context_ref().i8_type(),
-                16 => self.context_ref().i16_type(),
-                32 => self.context_ref().i32_type(),
-                64 => self.context_ref().i64_type(),
-                _ => unreachable!("primitive integer cast width"),
-            };
-            let converted = if signed {
-                builder.build_float_to_signed_int(float_val, target_int_ty, "numeric_fptosi")
-            } else {
-                builder.build_float_to_unsigned_int(float_val, target_int_ty, "numeric_fptoui")
-            }
-            .map_err(|e| crate::error::factory::llvm_build_failed("numeric float-to-int cast", &e))?;
-            return Ok(converted.into());
-        }
-
         // Preserve the existing representation-only handling for other cast
         // categories. Numeric integer-to-f64 conversion is handled above;
         // generic ABI reconciliation still preserves an existing float's bits.
@@ -234,7 +337,7 @@ impl LlvmBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::{explicit_float_to_int_target, explicit_integer_to_f64_source, runtime_integer_cast_requires_decode};
+    use super::{explicit_integer_to_f64_source, runtime_integer_cast_requires_decode};
     use crate::hir::TypeId;
 
     #[test]
@@ -255,19 +358,6 @@ mod tests {
         }
         assert_eq!(explicit_integer_to_f64_source(TypeId::I64, TypeId::I64), None);
         assert_eq!(explicit_integer_to_f64_source(TypeId::I64, TypeId::F32), None);
-    }
-
-    #[test]
-    fn explicit_float_to_int_is_gated_by_semantic_type() {
-        assert_eq!(explicit_float_to_int_target(TypeId::F64, TypeId::I64), Some((64, true)));
-        assert_eq!(explicit_float_to_int_target(TypeId::F64, TypeId::U8), Some((8, false)));
-        assert_eq!(explicit_float_to_int_target(TypeId::F32, TypeId::I32), Some((32, true)));
-        assert_eq!(explicit_float_to_int_target(TypeId::F32, TypeId::U64), Some((64, false)));
-        for from in [TypeId::ANY, TypeId::STRING, TypeId::I64, TypeId::BOOL] {
-            assert_eq!(explicit_float_to_int_target(from, TypeId::I64), None);
-        }
-        assert_eq!(explicit_float_to_int_target(TypeId::F64, TypeId::F64), None);
-        assert_eq!(explicit_float_to_int_target(TypeId::F64, TypeId::STRING), None);
     }
 
     #[cfg(feature = "llvm")]
@@ -380,9 +470,187 @@ mod tests {
         backend.verify().unwrap();
     }
 
+    #[test]
+    fn float_to_int_targets_and_owners_are_read_from_mir_names() {
+        use super::{float_receiver_owner, float_to_int_target, int_cast_method_target};
+        assert_eq!(float_to_int_target(TypeId::I64), Some((64, true)));
+        assert_eq!(float_to_int_target(TypeId::I32), Some((32, true)));
+        assert_eq!(float_to_int_target(TypeId::U8), Some((8, false)));
+        assert_eq!(float_to_int_target(TypeId::F64), None);
+        assert_eq!(float_to_int_target(TypeId::ANY), None);
+        assert_eq!(int_cast_method_target("to_int"), Some(TypeId::I64));
+        assert_eq!(int_cast_method_target("to_i32"), Some(TypeId::I32));
+        assert_eq!(int_cast_method_target("to_u8"), Some(TypeId::U8));
+        assert_eq!(int_cast_method_target("to_f64"), None);
+        assert_eq!(float_receiver_owner("f64.to_int"), Some(TypeId::F64));
+        assert_eq!(float_receiver_owner("f64_dot_to_i32"), Some(TypeId::F64));
+        assert_eq!(float_receiver_owner("f32.to_i64"), Some(TypeId::F32));
+        for name in ["to_int", "i64.to_int", "text.to_int", "Holder.to_int", "app__f64.to_int"] {
+            assert_eq!(float_receiver_owner(name), None, "{name}");
+        }
+    }
+
+    /// Every explicit f64 -> integer conversion form, compiled through the real
+    /// MIR entry points (`MirInst::Cast` and `MirInst::MethodCallStatic
+    /// f64.to_*`), JIT-executed on the host and compared with Rust `as`
+    /// (the interpreter's `cast_float_to_numeric`): truncate toward zero,
+    /// saturate, NaN -> 0. Before the fix every 64-bit form returned the IEEE
+    /// bits (`8.7` -> 4621087282649523814) and `as i32`/`as u8` did too.
+    /// doc/08_tracking/bug/llvm_f64_to_int_returns_ieee_bits_2026-12-09.md
     #[cfg(feature = "llvm")]
     #[test]
-    fn explicit_float_to_int_casts_emit_fptosi_and_fptoui() {
+    fn llvm_f64_to_int_cast_and_methods_convert_the_value() {
+        use crate::codegen::llvm::LlvmBackend;
+        use crate::mir::{MirFunction, MirInst, MirLocal, LocalKind, Terminator, VReg};
+        use simple_common::target::Target;
+
+        #[derive(Clone, Copy)]
+        enum Form {
+            Method(&'static str),
+            Cast(TypeId),
+        }
+        let forms: [(&str, Form, fn(f64) -> i64); 9] = [
+            ("m_to_int", Form::Method("f64.to_int"), |x| x as i64),
+            ("m_to_i64", Form::Method("f64.to_i64"), |x| x as i64),
+            ("m_to_i32", Form::Method("f64.to_i32"), |x| x as i32 as i64),
+            ("m_to_u8", Form::Method("f64.to_u8"), |x| x as u8 as i64),
+            ("m_to_u64", Form::Method("f64.to_u64"), |x| x as u64 as i64),
+            ("c_i64", Form::Cast(TypeId::I64), |x| x as i64),
+            ("c_i32", Form::Cast(TypeId::I32), |x| x as i32 as i64),
+            ("c_u8", Form::Cast(TypeId::U8), |x| x as u8 as i64),
+            ("c_i16", Form::Cast(TypeId::I16), |x| x as i16 as i64),
+        ];
+        let inputs = [
+            8.7, -8.7, 0.5, -0.5, 300.7, 3_000_000_000.5, 1.0e20, -1.0e20, f64::NAN, f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let backend = LlvmBackend::new(Target::host()).unwrap();
+        backend.create_module("f64_to_int_matrix").unwrap();
+        for (name, form, _) in forms {
+            // Param form: the f64 arrives as a function parameter.
+            let mut func = MirFunction::new(name.to_string(), TypeId::I64, simple_parser::ast::Visibility::Public);
+            func.params.push(MirLocal {
+                name: "x".to_string(),
+                ty: TypeId::F64,
+                kind: LocalKind::Parameter,
+                is_ghost: false,
+            });
+            func.blocks[0].instructions.push(match form {
+                Form::Method(func_name) => MirInst::MethodCallStatic {
+                    dest: Some(VReg(1)),
+                    receiver: VReg(0),
+                    func_name: func_name.to_string(),
+                    args: vec![],
+                },
+                Form::Cast(to_ty) => MirInst::Cast { dest: VReg(1), source: VReg(0), from_ty: TypeId::F64, to_ty },
+            });
+            func.blocks[0].terminator = Terminator::Return(Some(VReg(1)));
+            backend.compile_function(&func).unwrap();
+        }
+        // Const form: `val fl = 8.7; fl.to_int()` -- the bug record's repro.
+        let mut func = MirFunction::new("const_to_int".to_string(), TypeId::I64, simple_parser::ast::Visibility::Public);
+        func.blocks[0].instructions.push(MirInst::ConstFloat { dest: VReg(0), value: 8.7 });
+        func.blocks[0].instructions.push(MirInst::MethodCallStatic {
+            dest: Some(VReg(1)),
+            receiver: VReg(0),
+            func_name: "f64.to_int".to_string(),
+            args: vec![],
+        });
+        func.blocks[0].instructions.push(MirInst::Cast { dest: VReg(2), source: VReg(0), from_ty: TypeId::F64, to_ty: TypeId::I64 });
+        func.blocks[0].instructions.push(MirInst::BinOp {
+            dest: VReg(3),
+            op: crate::hir::BinOp::Add,
+            left: VReg(1),
+            right: VReg(2),
+        });
+        func.blocks[0].terminator = Terminator::Return(Some(VReg(3)));
+        backend.compile_function(&func).unwrap();
+
+        let ir = backend.get_ir().unwrap();
+        for intrinsic in ["llvm.fptosi.sat.i64.f64", "llvm.fptosi.sat.i32.f64", "llvm.fptoui.sat.i8.f64", "llvm.fptoui.sat.i64.f64", "llvm.fptosi.sat.i16.f64"] {
+            assert!(ir.contains(intrinsic), "missing {intrinsic}:\n{ir}");
+        }
+        assert!(!ir.contains("rt_to_int_dynamic"), "a float receiver must not take the integer identity path:\n{ir}");
+        backend.verify().unwrap();
+
+        let module = backend.take_module().unwrap();
+        let engine = module.create_jit_execution_engine(inkwell::OptimizationLevel::None).unwrap();
+        let param_is_double = module
+            .get_function("m_to_int")
+            .unwrap()
+            .get_type()
+            .get_param_types()
+            .first()
+            .is_some_and(|ty| ty.is_float_type());
+        let mut wrong = Vec::new();
+        for (name, _, expect) in forms {
+            let addr = engine.get_function_address(name).unwrap();
+            for x in inputs {
+                let got = if param_is_double {
+                    let f: unsafe extern "C" fn(f64) -> i64 = unsafe { std::mem::transmute(addr) };
+                    unsafe { f(x) }
+                } else {
+                    let f: unsafe extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(addr) };
+                    unsafe { f(x.to_bits() as i64) }
+                };
+                if got != expect(x) {
+                    wrong.push(format!("{name}({x}) = {got}, want {}", expect(x)));
+                }
+            }
+        }
+        let addr = engine.get_function_address("const_to_int").unwrap();
+        let f: unsafe extern "C" fn() -> i64 = unsafe { std::mem::transmute(addr) };
+        let got = unsafe { f() };
+        if got != 16 {
+            wrong.push(format!("const 8.7.to_int() + (8.7 as i64) = {got}, want 16"));
+        }
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// A float that crossed the i64 tagged-value ABI is its IEEE bits; the
+    /// cast must reinterpret it, never convert the integer word.
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn llvm_f64_bits_carrier_cast_reinterprets_before_converting() {
+        use crate::codegen::llvm::LlvmBackend;
+        use simple_common::target::Target;
+
+        let backend = LlvmBackend::new(Target::host()).unwrap();
+        backend.create_module("f64_carrier_cast").unwrap();
+        {
+            let module_ref = backend.module.borrow();
+            let module = module_ref.as_ref().unwrap();
+            let builder_ref = backend.builder.borrow();
+            let builder = builder_ref.as_ref().unwrap();
+            let word = backend.context_ref().i64_type();
+            let function = module.add_function("carrier_to_i32", word.fn_type(&[word.into()], false), None);
+            builder.position_at_end(backend.context_ref().append_basic_block(function, "entry"));
+            let converted = backend
+                .compile_cast(function.get_first_param().unwrap(), &TypeId::F64, &TypeId::I32, builder, module)
+                .unwrap();
+            builder.build_return(Some(&converted)).unwrap();
+        }
+        let ir = backend.get_ir().unwrap();
+        assert!(ir.contains("bitcast i64") && ir.contains("llvm.fptosi.sat.i32.f64"), "{ir}");
+        backend.verify().unwrap();
+        let module = backend.take_module().unwrap();
+        let engine = module.create_jit_execution_engine(inkwell::OptimizationLevel::None).unwrap();
+        let addr = engine.get_function_address("carrier_to_i32").unwrap();
+        let f: unsafe extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(addr) };
+        for x in [-8.7f64, 8.7, 3.0e9, f64::NAN] {
+            assert_eq!(unsafe { f(x.to_bits() as i64) }, x as i32 as i64, "{x}");
+        }
+    }
+
+    /// Kept from the parallel fix e9065b77679 (gemini-neon lane): an
+    /// explicit float -> integer `Cast` must value-convert, at the target's
+    /// signedness, and never bitcast the double. It asserted plain
+    /// `fptosi`/`fptoui`; the conversion is now the saturating intrinsic
+    /// (`compile_float_to_int`), which is what the interpreter and Cranelift
+    /// compute for NaN and out-of-range input.
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn explicit_float_to_int_casts_emit_saturating_fptosi_and_fptoui() {
         use crate::codegen::llvm::LlvmBackend;
         use simple_common::target::{Target, TargetArch, TargetOS};
 
@@ -395,26 +663,30 @@ mod tests {
             let builder = builder_ref.as_ref().unwrap();
             let f64_ty = backend.context_ref().f64_type();
             let i64_ty = backend.context_ref().i64_type();
-            let u8_ty = backend.context_ref().i8_type();
-
-            let f_signed = module.add_function("f64_to_i64", i64_ty.fn_type(&[f64_ty.into()], false), None);
-            builder.position_at_end(backend.context_ref().append_basic_block(f_signed, "entry"));
-            let s_res = backend
-                .compile_cast(f_signed.get_first_param().unwrap(), &TypeId::F64, &TypeId::I64, builder, module)
-                .unwrap();
-            builder.build_return(Some(&s_res)).unwrap();
-
-            let f_unsigned = module.add_function("f64_to_u8", u8_ty.fn_type(&[f64_ty.into()], false), None);
-            builder.position_at_end(backend.context_ref().append_basic_block(f_unsigned, "entry"));
-            let u_res = backend
-                .compile_cast(f_unsigned.get_first_param().unwrap(), &TypeId::F64, &TypeId::U8, builder, module)
-                .unwrap();
-            builder.build_return(Some(&u_res)).unwrap();
+            for (name, to) in [("f64_to_i64", TypeId::I64), ("f64_to_u8", TypeId::U8)] {
+                let function = module.add_function(name, i64_ty.fn_type(&[f64_ty.into()], false), None);
+                builder.position_at_end(backend.context_ref().append_basic_block(function, "entry"));
+                let res = backend
+                    .compile_cast(function.get_first_param().unwrap(), &TypeId::F64, &to, builder, module)
+                    .unwrap();
+                builder.build_return(Some(&res)).unwrap();
+            }
         }
         let ir = backend.get_ir().unwrap();
-        assert!(ir.contains("fptosi double"), "expected fptosi in IR:\n{ir}");
-        assert!(ir.contains("fptoui double"), "expected fptoui in IR:\n{ir}");
+        assert!(ir.contains("llvm.fptosi.sat.i64.f64"), "expected signed conversion in IR:\n{ir}");
+        assert!(ir.contains("llvm.fptoui.sat.i8.f64"), "expected unsigned conversion in IR:\n{ir}");
         assert!(!ir.contains("bitcast double"), "must not bitcast double to int:\n{ir}");
         backend.verify().unwrap();
+    }
+
+    #[test]
+    fn explicit_float_to_int_targets_cover_every_primitive_integer() {
+        use super::float_to_int_target;
+        assert_eq!(float_to_int_target(TypeId::U8), Some((8, false)));
+        assert_eq!(float_to_int_target(TypeId::I32), Some((32, true)));
+        assert_eq!(float_to_int_target(TypeId::U64), Some((64, false)));
+        for to in [TypeId::F64, TypeId::F32, TypeId::STRING, TypeId::BOOL, TypeId::ANY] {
+            assert_eq!(float_to_int_target(to), None, "{to:?}");
+        }
     }
 }

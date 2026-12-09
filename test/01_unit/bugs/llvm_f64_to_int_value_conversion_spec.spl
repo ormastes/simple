@@ -1,0 +1,77 @@
+# @req REQ-SSPEC-UNIT
+# bug: doc/08_tracking/bug/llvm_f64_to_int_returns_ieee_bits_2026-12-09.md
+
+"""
+# Explicit float -> integer conversion converts the value
+
+**Status:** Implemented (Rust seed LLVM backend)
+
+## Overview
+
+`x.to_int()`, `x.to_i64()`, `x.to_i32()`, `x as i64`, `x as i32` and
+`x as u8` on a float truncate toward zero and saturate to the target range;
+NaN gives 0 (the interpreter's `cast_float_to_numeric`, Rust `as`). Shapes:
+an f64 local, a field, a parameter, an array element, a method result, an
+f32 and an expression result. Saturation and NaN are pinned by
+`llvm_f64_to_int_saturation_spec.spl`.
+
+The Rust seed's LLVM native-build returned the f64's IEEE-754 bits instead
+(`8.7.to_int()` = 4621087282649523814): `Cast f64 -> int` was a no-op and
+the `to_int` method arm reshaped the float as an integer. Both now call
+`llvm.fpto{s,u}i.sat`. The interpreter and Cranelift were already right.
+
+## Known gap
+
+The sspec engine probe has no engine that reaches the seed's
+`native-build --backend llvm` lane, so these scenarios are green on the
+interpreter before and after the fix. The red/green carrier for the LLVM
+lane is `llvm_f64_to_int_cast_and_methods_convert_the_value` in
+`src/compiler_rust/compiler/src/codegen/llvm/functions/casts.rs` plus the
+native matrix `test/fixtures/native/f64_to_int_matrix/main.spl`.
+"""
+
+use std.spec.step
+
+use std.spec
+
+struct ConvHolder:
+    v: f64
+
+impl ConvHolder:
+    fn get_v() -> f64:
+        self.v
+
+describe "explicit float to integer conversion":
+    it "local: truncates toward zero on every form":
+        step("local: truncates toward zero on every form")
+        val fl = 8.7
+        expect(fl.to_int()).to_equal(8)
+        expect(fl.to_i64()).to_equal(8)
+        expect(fl.to_i32() as i64).to_equal(8)
+        expect(fl as i64).to_equal(8)
+        expect((fl as i32) as i64).to_equal(8)
+        expect((fl as u8) as i64).to_equal(8)
+        val nl = -8.7
+        expect(nl.to_int()).to_equal(-8)
+        expect((nl as i32) as i64).to_equal(-8)
+        expect((nl as u8) as i64).to_equal(0)
+    it "field, element, method result and expression":
+        step("field, element, method result and expression")
+        val h = ConvHolder(v: 300.7)
+        expect(h.v.to_int()).to_equal(300)
+        expect((h.v as u8) as i64).to_equal(255)
+        expect(h.get_v() as i64).to_equal(300)
+        val xs = [8.7, -0.5, 3000000000.5]
+        expect(xs[0].to_int()).to_equal(8)
+        expect(xs[1] as i64).to_equal(0)
+        expect(xs[2].to_i64()).to_equal(3000000000)
+        expect(xs[2].to_i32() as i64).to_equal(2147483647)
+        val a = 2.25
+        val b = 4.5
+        expect((a + b).to_int()).to_equal(6)
+        expect(((a - b) as i32) as i64).to_equal(-2)
+    it "f32 receiver":
+        step("f32 receiver")
+        val g: f32 = 8.75
+        expect(g.to_int()).to_equal(8)
+        expect(g as i64).to_equal(8)
