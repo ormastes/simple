@@ -32,7 +32,7 @@ struct AudioBusNode:
     name: text
     volume_db: f64
     muted: bool
-    soloed: bool
+    soloed: bool = false
     send_target: text
     effect_ids: [i64]
 
@@ -130,6 +130,13 @@ impl BusGraph:
             return true
         false
 
+    fn _any_soloed() -> bool:
+        """True when at least one bus in the graph is soloed."""
+        for name in self.buses.keys():
+            if self.buses[name].soloed:
+                return true
+        false
+
     fn _solo_on_chain(name: text) -> bool:
         """True when `name` or any bus on its send_target chain is soloed."""
         var cursor = name
@@ -188,9 +195,13 @@ impl BusGraph:
 
         Returns the product of db_to_linear(volume_db) for each bus on the
         send_target chain (inclusive of `name`). Any muted bus on the chain
-        returns 0.0 immediately. Returns 0.0 if the bus is not found.
+        returns 0.0 immediately. Returns 0.0 if the bus is not found, or when
+        some bus is soloed and no bus on this chain is (silenced by solo,
+        matching render_period).
         """
         if not self.buses.contains_key(name):
+            return 0.0
+        if self._any_soloed() and not self._solo_on_chain(name):
             return 0.0
 
         var gain = 1.0
@@ -244,11 +255,14 @@ impl BusGraph:
         var depths: Dict<text, i64> = {}
         var max_depth: i64 = 0
         var has_root = false
-        var any_solo = false
+        # Solo is computed once per period, per bus (not per source).
+        # With no bus soloed every bus is audible, so a graph that never
+        # uses solo renders exactly as before solo existed.
+        val any_solo = self._any_soloed()
+        var audible: Dict<text, bool> = {}
         for name in names:
             val bus = self.buses[name]
-            if bus.soloed:
-                any_solo = true
+            audible[name] = not any_solo or self._solo_on_chain(name)
             if bus.effect_ids.len() > 0:
                 return Err("render_period: bus '{name}' has effect_ids; effect rendering is not implemented")
             if bus.send_target == "":
@@ -266,7 +280,7 @@ impl BusGraph:
                 return Err("render_period: source routed to unknown bus '{src.bus}'")
             if src.samples.len() != block_len:
                 return Err("render_period: source block for '{src.bus}' has {src.samples.len()} samples, expected {block_len}")
-            if not any_solo or self._solo_on_chain(src.bus):
+            if audible[src.bus]:
                 acc[src.bus] = _mix_into(acc[src.bus], src.samples, 1.0)
 
         var master: [f64] = [0.0; block_len]
