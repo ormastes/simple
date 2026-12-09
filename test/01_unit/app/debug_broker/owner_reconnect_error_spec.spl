@@ -1,0 +1,55 @@
+# @req REQ-SSPEC-APP
+# T32 review P2-5 / P2-4: a reconnect observe that errors updates the stored record to
+# target Unknown (the hardware state is no longer known); the probe-disconnect hint wording
+# is the CLI command ("simple debug observe <id>"), consistent with the T32 CLI "Next: simple t32 ... status".
+use std.spec.{describe, it, expect}
+use std.common.debug.contracts_v1.{debug_wire_v1}
+use app.debug_broker.ids.{QualifiedSessionId}
+use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1, record_new}
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerStatusV1, broker_request_v1}
+use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1}
+use app.debug_broker.owner.{BrokerOwnerV1, owner_start, owner_handle_b, owner_run_b}
+
+fn rec_of(id: QualifiedSessionId, target: TargetStateV1, session: SessionStateV1) -> SessionRecordV1:
+    val r = record_new(id, "fake", 1)
+    SessionRecordV1(id: r.id, backend: r.backend, target: target, session: session, stop_generation: 0,
+        output_cursor: 0, last_observed_at: 2, core: "", exit_code: -1)
+
+class ReconnectBackendV1:
+    mode: i64 = 0
+
+# mode 0: Detached but last known Stopped; mode 1: observe errors.
+impl BrokerBackendV1 for ReconnectBackendV1:
+    me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Stopped, SessionStateV1.Attached), 1, "launched"))
+    me fn observe(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        if self.mode == 1:
+            return Err("probe exploded")
+        Ok(observation_v1(rec_of(id, TargetStateV1.Stopped, SessionStateV1.Detached), 3, "probe disconnected"))
+    me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Running, SessionStateV1.Attached), 4, "resumed"))
+    me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Unknown, SessionStateV1.Closed), 5, "closed"))
+    me fn detach(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Unknown, SessionStateV1.Attached), 5, "detached"))
+    fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
+        ""
+
+fn req(id: text, op: text, sid: text, inc: i64) -> BrokerRequestV1:
+    broker_request_v1(id, op, "host", sid, inc, "", 0, 0, 5000, debug_wire_v1(id, "host/d1", "control", "debug", "x", "text", ""))
+
+describe "owner reconnect error (T32 review P2-5, P2-4)":
+    it "sets the stored target to Unknown when the reconnect observe errors":
+        val o0 = owner_run_b(owner_start("host", 0, 0, [], 1, 64, 3), ReconnectBackendV1(), [req("r1", "launch", "", 0)], 10).owner
+        val down = owner_handle_b(o0, ReconnectBackendV1(), req("o1", "observe", "d1", 1), 20)
+        expect(down.reply.status == BrokerStatusV1.ProbeDisconnected).to_equal(true)
+        expect(down.owner.records[0].target == TargetStateV1.Stopped).to_equal(true)
+        val bad = ReconnectBackendV1(mode: 1)
+        val st = owner_handle_b(down.owner, bad, req("g1", "resume", "d1", 1), 30)
+        expect(st.reply.status == BrokerStatusV1.Error).to_equal(true)
+        expect(st.owner.records[0].target == TargetStateV1.Unknown).to_equal(true)
+
+    it "words the probe-disconnect hint as the CLI command, like the T32 Next: line":
+        val o0 = owner_run_b(owner_start("host", 0, 0, [], 1, 64, 3), ReconnectBackendV1(), [req("r1", "launch", "", 0)], 10).owner
+        val down = owner_handle_b(o0, ReconnectBackendV1(), req("o1", "observe", "d1", 1), 20)
+        expect(down.reply.next_hint.starts_with("simple debug observe host/d1")).to_equal(true)

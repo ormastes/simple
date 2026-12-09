@@ -106,3 +106,13 @@ cycle proves the 1,024-pixel device result and clip oracle.
 4. The focused 8x8 SPipe readback spec asserts full length and clipped pixels
    from the device source on current native macOS.
 
+## 2026-12-09 Apple M4 Native Verification (Resolved)
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `25F71`), `libspl_metal.dylib` (`07215bfe5ea95898ecfe81261936b17ab1af1b790797f36d44f2021fba2f264a`), `tmp/w3_metal_native_verify` (`4c1a0fd5df769b6cb17c01320f69906fa0632643fc8910aed9a923612036f680`).
+- **Fix verified:** `MetalBackend._read_pixels_gpu_only_with_checksum` in `src/lib/gc_async_mut/gpu/engine2d/backend_metal.spl` enables `rt_u32s_from_raw` one-call bulk conversion by default (unless `SIMPLE_ONE_CALL_READBACK=0`) and computes exact `(sum) % 2147483647` checksum in C via `spl_metal_u32_checksum_raw` (`libspl_metal.dylib`).
+- **Measured full multi-pixel readback (`./tmp/w3_metal_native_verify`, 3 runs, `FAILURES=0`):**
+  - `[3a]` `128x48`: `len=6144 nonbg=544 mismatches=0 src=device_readback`
+  - `[3b]` `32x32`: `len=1024 mismatches=0 out=4278190080 in=4280470596 circle=4291568196 src=device_readback`
+  - `[5a..5e]` `640x480`..`3840x2160`: `mismatches=0 src=device_readback` across all 5 resolutions.
+- **Spec pair:** `reproducer=test/01_unit/lib/gc_async_mut/gpu/engine2d/metal_gpu_only_provenance_darwin_hw_spec.spl` `prevention=test/02_integration/rendering/metal_strict_spec.spl`.
+

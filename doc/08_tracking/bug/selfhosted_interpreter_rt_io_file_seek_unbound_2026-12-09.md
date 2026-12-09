@@ -52,3 +52,18 @@ Add an `rt_io_file_seek(fd, offset, whence) -> i64` arm to
 `interpreter_run_abi.spl` beside the open arms, with a spec that runs
 `read_file_text` through the self-hosted interpreter (red before, green
 after). Do not route callers around it with a raw `rt_file_read_text`.
+
+## Closure (2026-12-09)
+
+Closed once, in `doc/08_tracking/bug/db/selfhosted_interpreter_rt_io_file_seek_unbound_2026-12-09.sdn`,
+by `e9065b77679` (arms in `interpreter_io_abi`). Its specs:
+`interpreter_io_file_seek_abi_spec.spl` and
+`interpreter_io_file_session_prevention_spec.spl`.
+
+Verified under Stage 2 on `work/selfhosted-interp-seek-argv-20261209`:
+`test/04_smoke/selfhosted_interp_seek_argv_probe.spl` prints `READ ok` and
+`SEEK-ARGV-SELFCHECK PASS`.
+
+Open follow-up: those arms return `-1` where the seed raises. See
+`selfhosted_interpreter_io_arms_sentinel_vs_seed_raise_2026-12-09.md`
+(owner decision).

@@ -1,0 +1,61 @@
+# Integration spec verifying live multi-block CUDA physics constraint solver
+# on GPU hardware (`grid_x > 1`, velocity + position impulse readback).
+
+use std.spec.*
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_2d}
+use std.nogc_async_mut.engine.physics.data.solver_body2d.{SolverBodyStore2D}
+use std.nogc_async_mut.engine.physics.data.constraint.{ContactConstraintSoA}
+use std.nogc_async_mut.engine.physics.backend_gpu.gpu_solver.{GpuSolver}
+
+fn _make_node(idx: i64) -> NodeId:
+    NodeId(raw: RawHandle.new(idx, 1))
+
+fn _run_multiblock_cuda_solve() -> (bool, f64, f64, f64, f64, f64, f64):
+    var config = default_physics_config_2d()
+    config.velocity_iterations = 1
+    config.position_iterations = 2
+    config.baumgarte_factor = 0.2
+    config.slop = 0.01
+
+    var solver = GpuSolver.create_cuda(config)
+    var bodies = SolverBodyStore2D.create()
+    var constraints = ContactConstraintSoA.create()
+
+    # 140 independent colliding pairs => 280 bodies, 1 color batch of 140 constraints
+    # (launches grid_x = 2 blocks of 128 threads on CUDA).
+    val pair_count: i64 = 140
+    var k: i64 = 0
+    while k < pair_count:
+        val y = (k as f64) * 4.0
+        val a = bodies.add_dynamic(_make_node(k * 2), 0.0, y, 1.0)
+        val b = bodies.add_dynamic(_make_node(k * 2 + 1), 0.8, y, 1.0)
+        bodies.vel_x[a] = 2.0
+        bodies.vel_x[b] = -2.0
+        constraints.add(a, b, 1.0, 0.0, 0.4, y, 0.2, 0.5, 0.3, 0, 0)
+        k = k + 1
+
+    solver.solve(bodies, constraints)
+    val ok = solver.vel_module > 0 and solver.pos_module > 0
+    # Pair 0 (block 0) and pair 135 (block 1):
+    val b0_vx_a = bodies.vel_x[0]
+    val b0_vx_b = bodies.vel_x[1]
+    val b0_px_a = bodies.pos_x[0]
+    val b1_vx_a = bodies.vel_x[270]
+    val b1_vx_b = bodies.vel_x[271]
+    val b1_px_b = bodies.pos_x[271]
+    solver.destroy()
+    (ok, b0_vx_a, b0_vx_b, b0_px_a, b1_vx_a, b1_vx_b, b1_px_b)
+
+describe "GpuSolver live CUDA constraint solve":
+    it "solves >128 independent contacts across multiple CUDA blocks":
+        val (ok, b0_vx_a, b0_vx_b, b0_px_a, b1_vx_a, b1_vx_b, b1_px_b) = _run_multiblock_cuda_solve()
+        expect(ok).to_equal(true)
+        # Approaching pair (+1.0 vs -1.0 with restitution 0.5) must separate (-0.5 vs +0.5):
+        expect(b0_vx_a < 0.0).to_equal(true)
+        expect(b0_vx_b > 0.0).to_equal(true)
+        expect(b1_vx_a < 0.0).to_equal(true)
+        expect(b1_vx_b > 0.0).to_equal(true)
+        # Position solver must push penetrating bodies apart along normal:
+        expect(b0_px_a < 0.0).to_equal(true)
+        expect(b1_px_b > 0.8).to_equal(true)

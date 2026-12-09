@@ -814,3 +814,12 @@ the rerun set. Status: fix-implemented-verification-pending.
   - `src/os/compositor/compositor_engine2d.spl`: added early return in `Engine2dCompositorBackend.draw_text` when `text_str.len() == 0` so empty text draws cannot dispatch empty vector-font batches.
 - **Host specs:** Added `test/01_unit/os/compositor/host_compositor_empty_batch_guard_spec.spl` (`5 total, 5 passed, 0 failed`) and re-ran `wm_coverage_closure_spec.spl` (`12/12`), `host_compositor_core_coverage_closure_spec.spl` (`12/12`), `compositor_engine2d_surface_spec.spl` (`10/10`).
 - **Waiting-for:** macOS hardware verification on an admitted self-hosted compiler with real Vulkan/MoltenVK / Metal `MTLDevice` vector-font execution and live frame capture.
+
+## 2026-12-09 Apple M4 Metal Native & Interpreter Check
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `25F71`), `libspl_metal.dylib` (`07215bfe5ea95898ecfe81261936b17ab1af1b790797f36d44f2021fba2f264a`), `tmp/w3_metal_native_verify` (`4c1a0fd5df769b6cb17c01320f69906fa0632643fc8910aed9a923612036f680`).
+- **Native Metal font proof (`./tmp/w3_metal_native_verify`):** `[3a] ordered_font c1=true c3=true sub=true src=device_readback len=6144 nonbg=544 mismatches=0` (`FAILURES=0` across 3 runs).
+- **Spec pair (`SIMPLE_EXECUTION_MODE=interpret` on prebuilt `bc6068dd8e4f4866`):**
+  - `reproducer=test/01_unit/lib/gpu/engine2d/font_empty_batch_fail_closed_spec.spl`: first 2 empty-batch examples `ok`; example 3 hit `unbound extern function: rt_simd_engine2d_neon_hits`.
+  - `prevention=test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_metal_font_spec.spl`: `starts atlas state invalidated` & `invalidates the Metal atlas owner` `ok`; HIR interpreter failed on by-value `[u8]` mutation (`_font_pack_i32_le`) and `cache_identity_generation` (`font_renderer.spl:4444`).
+- **Disposition:** Metal ordered font path verified natively on Apple M4 (`[3a]`); Vulkan/MoltenVK vector-font native fault & prebuilt interpreter bindings remain open (`wait-verify`).

@@ -4,7 +4,7 @@
 use std.spec.{describe, it, expect}
 use std.common.debug.contracts_v1.{debug_wire_v1}
 use std.daemon_sdk.protocol.{write_daemon_request, read_daemon_response}
-use std.io_runtime.{dir_remove_all}
+use std.io_runtime.{dir_remove_all, file_write, file_exists, file_read}
 use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_request_v1, request_encode, reply_decode}
 use app.debug_broker.transport.{broker_config, broker_prepare_dirs}
 use app.debug_broker.owner.{owner_start}
@@ -78,3 +78,50 @@ describe "persisted request ledger":
         val r = reply_decode(read_daemon_response("r-1", cfg.response_dir)).unwrap()
         expect(status_name(r.status)).to_equal("error")
         expect(c2.owner.sid_counter).to_equal(1)
+
+    it "restores the newest entries in recorded order, not directory-listing order":
+        dir_remove_all("{ROOT}/d")
+        val cfg = broker_config(ROOT, "d")
+        broker_prepare_dirs(cfg)
+        var o = owner_start("d", 0, 0, [], 1, 64, 1)
+        val _p = owner_publish_state(cfg, o)
+        # recorded b first, then a; the directory lists a before b
+        write_daemon_request(request_encode(launch_req("r-b", "d", ["./q"])), cfg.request_dir)
+        val c1 = owner_serve_cycle(cfg, o, debug_service_backend_v1(), 5)
+        write_daemon_request(request_encode(launch_req("r-a", "d", ["./q2"])), cfg.request_dir)
+        val c2 = owner_serve_cycle(cfg, c1.owner, c1.backend, 6)
+        val restarted = owner_load_state(cfg, "d", 9)
+        expect(restarted.ledger.entries.len()).to_equal(2)
+        expect(restarted.ledger.entries[0].request_id).to_equal("r-b")
+        expect(restarted.ledger.entries[1].request_id).to_equal("r-a")
+
+    it "prunes leftovers of a crashed atomic write on owner start and keeps live entries":
+        dir_remove_all("{ROOT}/e")
+        val cfg = broker_config(ROOT, "e")
+        broker_prepare_dirs(cfg)
+        val o0 = owner_start("e", 0, 0, [], 1, 64, 1)
+        val _p = owner_publish_state(cfg, o0)
+        write_daemon_request(request_encode(launch_req("r-1", "e", ["./q"])), cfg.request_dir)
+        val c1 = owner_serve_cycle(cfg, o0, debug_service_backend_v1(), 5)
+        val dir = "{ROOT}/e/ledger"
+        expect(file_write("{dir}/r-9.resp.tmp.123.4", "partial")).to_equal(true)
+        expect(file_write("{dir}/stale.tmp", "partial")).to_equal(true)
+        val o1 = owner_load_state(cfg, "e", 9)
+        expect(file_exists("{dir}/r-9.resp.tmp.123.4")).to_equal(false)
+        expect(file_exists("{dir}/stale.tmp")).to_equal(false)
+        expect(file_exists("{dir}/r-1.resp")).to_equal(true)
+        expect(o1.ledger.entries.len()).to_equal(1)
+
+    it "publishes only the session records that changed":
+        dir_remove_all("{ROOT}/f")
+        val cfg = broker_config(ROOT, "f")
+        broker_prepare_dirs(cfg)
+        val o0 = owner_start("f", 0, 0, [], 1, 64, 1)
+        write_daemon_request(request_encode(launch_req("r-1", "f", ["./q"])), cfg.request_dir)
+        val c1 = owner_serve_cycle(cfg, o0, debug_service_backend_v1(), 5)
+        val rec_file = "{ROOT}/f/sessions/d1.sdn"
+        val before = file_read(rec_file)
+        expect(before != "").to_equal(true)
+        # republishing unchanged state succeeds and leaves the record file byte-identical
+        expect(owner_publish_state(cfg, c1.owner)).to_equal(true)
+        expect(file_read(rec_file)).to_equal(before)

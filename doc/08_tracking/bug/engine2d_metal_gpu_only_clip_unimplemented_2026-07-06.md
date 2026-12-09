@@ -1,6 +1,6 @@
 # Bug: Engine2D Metal GPU-only-mode scissor clip is unimplemented (silent no-op)
 
-- **Status:** implemented; current-source native Metal evidence pending
+- **Status:** verified on Apple M4 native (`FAILURES=0`, 2026-12-09)
 - **Severity:** P2 (implementation complete; deployment evidence remains)
 - **Component:** `src/lib/gc_async_mut/gpu/engine2d/backend_metal.spl`
   (`set_clip` ~line 389, `clear_clip` ~line 400)
@@ -52,3 +52,10 @@ and honestly marked rather than faked.
 Draw a primitive larger than a `set_clip` region on the fast Metal lane, read
 back the full GPU framebuffer, and assert pixels outside the clip rect equal the
 background (absolute-pixel oracle), and pixels inside equal the draw color.
+
+## 2026-12-09 Apple M4 Native Verification (Resolved)
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `25F71`), `libspl_metal.dylib` (`07215bfe5ea95898ecfe81261936b17ab1af1b790797f36d44f2021fba2f264a`), `tmp/w3_metal_native_verify` (`4c1a0fd5df769b6cb17c01320f69906fa0632643fc8910aed9a923612036f680`).
+- **Native verification (`./tmp/w3_metal_native_verify` across 3 runs):**
+  - `[3b] clip_and_readback sub=true src=device_readback len=1024 mismatches=0 out=4278190080 in=4280470596 circle=4291568196` (`CpuBackend` vs `MetalBackend.use_gpu_only()` with `set_clip(8, 8, 16, 16)` + `clear_clip()`, `0` pixel mismatches over 32x32 framebuffer).
+- **Spec pair:** `reproducer=test/02_integration/rendering/metal_engine2d_readback_spec.spl` `prevention=test/02_integration/rendering/gpu_offload_metal_vulkan_emu_consistency_spec.spl`.

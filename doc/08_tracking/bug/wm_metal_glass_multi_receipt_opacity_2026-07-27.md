@@ -403,3 +403,11 @@ constraints documented above.
 - Added host unit coverage in `test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_metal_readback_provenance_and_glass_spec.spl` (4/4 PASS on Windows interpreter host) pinning `draw_ir_apply_glass_material_device` `gpu_only=false` rejection and unavailable `gpu_only=true` fail-closed status.
 - Re-verified `backend_metal_device_identity_spec.spl` (2/2 PASS), `backend_readback_handle_contract_spec.spl` (1/1 PASS), `backend_metal_hardening_spec.spl` (36/36 PASS), and `host_compositor_entry_spec.spl` (54/64 PASS; all Metal glass receipt cases passed, 10 pre-existing unrelated Web/taskbar/wheel/const failures).
 - Transitioned `.sdn` shard row from `open` -> `fix-implemented-verification-pending` (`waiting-for: macOS Metal host verification`).
+
+## 2026-12-09 Apple M4 Verification
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `25F71`), `libspl_metal.dylib` (`07215bfe5ea95898ecfe81261936b17ab1af1b790797f36d44f2021fba2f264a`), `tmp/w3_metal_native_verify` (`4c1a0fd5df769b6cb17c01320f69906fa0632643fc8910aed9a923612036f680`).
+- **Specs:**
+  - `reproducer=test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_metal_device_identity_spec.spl`: `2/2 ok` (`EXIT=0` direct interpret; `simple_test_runner` hit 512 KiB stderr capture cap).
+  - `prevention=test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_metal_readback_provenance_and_glass_spec.spl`: `4/4 PASS` (`outcome=OK`, `simple_test_runner --mode=interpreter --no-session-daemon`).
+- **Native Engine2D readback on Apple M4:** `./tmp/w3_metal_native_verify` `[3b]` (`src=device_readback`, `len=1024`, `mismatches=0`) and `[5a..5e]` (`0` mismatches, `device_readback` across `640x480..3840x2160`) passed (`FAILURES=0`). Note: standalone native multi-receipt sub-opaque glass scene (`test/02_integration/rendering/macos_metal_glass_receipts_native.spl`) remains uncompiled separately here; interpreter `wm_scene_metal_offload_spec.spl` hit pre-existing HIR `dict.get` error at `font_renderer.spl:5993`.
