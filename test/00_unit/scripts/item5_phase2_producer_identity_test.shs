@@ -1,0 +1,40 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
+writer="$root/scripts/check/write-item5-phase2-producer-identity.shs"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+
+compiler="$work/compiler space\\name"
+runtime="$work/runtime archive.a"
+identity="$work/producer-identity.json"
+printf 'abc' > "$compiler"
+: > "$runtime"
+commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+tree=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+sh "$writer" "$compiler" "$runtime" "$identity" "$commit" "$tree"
+cat > "$work/expected.json" <<'JSON'
+{"backend": "llvm", "compiler_sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "runtime_archive_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "schema": "item5-phase2-producer-identity-v1", "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "source_tree_oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "target": "x86_64-unknown-linux-gnu"}
+JSON
+cmp "$work/expected.json" "$identity"
+
+# Input failure must not leave a stale or partial success record.
+for missing in compiler runtime; do
+    printf 'stale receipt' > "$identity"
+    c=$compiler
+    r=$runtime
+    case $missing in compiler) c="$work/absent" ;; runtime) r="$work/absent" ;; esac
+    rc=0
+    sh "$writer" "$c" "$r" "$identity" "$commit" "$tree" 2>"$work/error.log" || rc=$?
+    [ "$rc" -eq 1 ] && [ -f "$identity" ] && [ ! -s "$identity" ]
+done
+
+# Invalid output and out-of-domain OIDs are explicit refusals.
+rc=0
+sh "$writer" "$compiler" "$runtime" "$work" "$commit" "$tree" 2>"$work/error.log" || rc=$?
+[ "$rc" -eq 1 ]
+printf 'unchanged' > "$identity"
+rc=0
+sh "$writer" "$compiler" "$runtime" "$identity" 'not-a-git-oid' "$tree" 2>"$work/error.log" || rc=$?
+[ "$rc" -eq 2 ] && [ "$(cat "$identity")" = unchanged ]
+printf 'PASS Stage2 producer identity JSON bytes and fail-closed evidence paths\n'
