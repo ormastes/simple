@@ -15,6 +15,17 @@ Verified in interpreter mode:
 - `test/01_unit/compiler/common/environment_variant_policy_handoff_try_text_spec.spl`: 5/5 passed
 - `test/01_unit/compiler/common/environment_variant_policy_handoff_try_text_regression_spec.spl`: 3/3 passed
 
+## Verification Update (2026-12-09 ARM64 Linux `bugs-6` @ `ad8a6ed4c56`)
+
+Re-verified via `SIMPLE_LIB=<worktree>/src /home/yoon/dev/simple/bin/local/simple test ... --mode=interpreter`:
+- `test/01_unit/compiler/common/environment_variant_policy_handoff_v1_spec.spl`: **6 total, 6 passed, 0 failed** (`EXIT=0`)
+- `test/01_unit/app/cli/environment_variant_policy_handoff_owner_v1_spec.spl`: **6 total, 6 passed, 0 failed** (`EXIT=0`)
+- `test/01_unit/compiler/common/environment_variant_policy_handoff_try_text_spec.spl`: **5 total, 5 passed, 0 failed** (`EXIT=0`)
+- `test/01_unit/compiler/common/environment_variant_policy_handoff_try_text_regression_spec.spl`: **3 total, 3 passed, 0 failed** (`EXIT=0`)
+- `test/02_integration/app/native_build_environment_variant_policy_handoff_v1_spec.spl`: **2 total, 2 passed, 0 failed** (`EXIT=0`)
+
+Status remains `wait-verify` pending Windows Stage2 rebuild and Stage3 coordinator `--threads 12` preflight on Windows.
+
 ## Authority and symptom
 
 The Windows Stage2 compiler at `D:/b8bfresh/build/bootstrap8b/stage3/x86_64-pc-windows-msvc/stage2-admitted/simple.exe` is admitted for source revision `8b131cbf1c64ebf9034700e4369a015777b35f45`; its SHA-256 is `bee5699df10d7ba1e54263e18c6f81a5b2c5165909711e83ecf4810cbe675c25`. The exact-source speculative Stage3 launch had a valid Stage2 admission and planner receipt, then exited 1 before source loading:

@@ -83,3 +83,15 @@ the runner's `Error:` line with the producer stderr file in `TMPDIR`.
   - `test/01_unit/lib/nogc_sync_mut/test_runner/native_owned_process_classification_spec.spl`: **7 total, 7 passed, 0 failed**.
   - `test/01_unit/lib/test_runner/wa_src_lane7_scoped_child_projection_spec.spl`: **3 total, 3 passed, 0 failed**.
 - **Status:** `wait-verify` pending toolchain binary rebuild (for `resource_scope_failed_child_diagnostics_spec.spl`) and Stage 2 native producer recheck.
+
+### Update (2026-12-09 ARM64 Linux `bugs-6` @ `ad8a6ed4c56`)
+
+- **Verification (`SIMPLE_LIB=<worktree>/src /home/yoon/dev/simple/bin/local/simple test ... --mode=interpreter`):**
+  - `test/01_unit/lib/nogc_sync_mut/test_runner/native_owned_process_classification_spec.spl`: **7 total, 7 passed, 0 failed** (`EXIT=0`).
+  - `test/01_unit/lib/test_runner/wa_src_lane7_scoped_child_projection_spec.spl`: **3 total, 3 passed, 0 failed** (`EXIT=0`).
+  - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_child_spawn_spec.spl`: **12 total, 12 passed, 0 failed** (`EXIT=0`).
+  - `test/01_unit/app/buildrunner/portable_process_hal_spec.spl`: **2 total, 2 passed, 0 failed** (`EXIT=0`).
+  - `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl`: **4 total, 4 passed, 0 failed** (`EXIT=0`).
+  - `test/01_unit/app/test/coverage_wrapper_fail_closed_spec.spl`: **19 total, 19 passed, 0 failed** (`EXIT=0`).
+  - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_failed_child_diagnostics_spec.spl`: **2 total, 1 passed, 1 failed** (`EXIT=1`) against un-rebuilt Dec 5 `bin/local/simple`.
+- **Status:** Remains `wait-verify` pending toolchain binary rebuild with the updated C runtime (`runtime_process_owned.c`) and Stage 2 native producer recheck.
