@@ -1,0 +1,404 @@
+"""
+# Sales Quote — revisioned quote records that convert to a goods order
+
+The quote step of WP-17 (CRM -> quote -> order/invoice). A quote is a set of
+lines (sku, qty, unit price in integer minor units, tax jurisdiction) under a
+quote id and a revision number. Each revision has its own state:
+
+    draft -> sent -> accepted | rejected      (expired is derived, see below)
+
+- **Immutable once sent.** Lines are added only to a `draft` revision. Changing
+  a sent (or rejected) quote is `quote_revise`: a NEW revision (number + 1) is
+  opened as a draft carrying a copy of the previous lines; the old revision's
+  rows are never rewritten, so the revision history is the event stream.
+- **Expiry needs no wall clock.** Every revision carries `valid_until_epoch`;
+  `quote_status(.., now_epoch)` reports `expired` for a sent revision whose
+  validity is before the epoch the caller passes in, and `quote_accept` refuses
+  it (`invalid-transition`).
+- **Accept converts through the existing order owner.** `quote_accept` calls
+  `goods_sale.sale_place_order_taxed` — the only place an order is booked
+  (stock reservation, Dr AR / Cr revenue, Dr AR / Cr tax_payable) — under the
+  deterministic order id `<quote_id>-R<rev>` and the deterministic order
+  idempotency key `quote-accept:<quote_id>:r<rev>`. So:
+  - the order's totals are the quote's totals: the quoted unit price and tax
+    rate are re-checked against the catalog price and the tax owner's current
+    rate, and a drift is denied `conflict` instead of booking different money;
+  - accepting twice (any idempotency key) returns the same order id, and a
+    retry after a failure between the order and the `accepted` event replays
+    the order rather than booking a second one.
+- **Single-line accept only.** `sale_place_order_taxed` books ONE sku; a
+  multi-line quote can be drafted, sent, revised and totalled, but its accept
+  is denied `invalid-record` until a multi-line order owner exists
+  (doc/08_tracking/bug/wp17_quote_invoice_owner_gaps_2026-12-09.md).
+- **Guarded sequence** (frozen contract, like goods_sale):
+  session -> rbac -> domain validation -> idempotency -> effects in one UoW.
+  RBAC: a quote is the pre-image of an order, so quote actions are granted to
+  exactly the roles that may place an order (`role_allows(.., "sale.order.place")`);
+  foundation's frozen role table is not extended.
+- **Checked arithmetic.** Line net = qty x unit price and the running totals
+  are computed with overflow-checked i64 helpers, and a line whose net would
+  overflow `tax_round_half_up` (net x rate_bp + 5000) is refused
+  `invalid-record` at entry — never wrapped.
+"""
+
+use std.nogc_sync_mut.enterprise_store.store.{
+    EnterpriseStore, store_migrate, store_rows, store_insert_row, uow_begin, uow_commit
+}
+use std.nogc_sync_mut.enterprise_store.records.{
+    idempotency_seen, idempotency_result, idempotency_record, outbox_append, audit_append
+}
+use std.nogc_sync_mut.enterprise_tax.tax.{tax_round_half_up, tax_effective_rate_bp}
+use std.nogc_sync_mut.io.sqlite_sffi.{sqlite_row_get}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope, CommandResult,
+    accepted, denied, session_valid, role_allows
+}
+use std.nogc_sync_mut.enterprise_sale.goods_sale.{sale_product_price, sale_place_order_taxed}
+
+struct QuoteLine:
+    line_no: i64
+    sku: text
+    qty: i64
+    unit_price_cents: i64
+    jurisdiction: text
+    rate_bp: i64
+
+struct QuoteTotals:
+    net_cents: i64
+    tax_cents: i64
+    gross_cents: i64
+
+# =============================================================================
+# Schema
+# =============================================================================
+
+fn quote_setup(store: EnterpriseStore) -> bool:
+    var ok = store_migrate(store, "quote_001_events",
+        "CREATE TABLE IF NOT EXISTS quote_events (id INTEGER PRIMARY KEY, tenant_id TEXT, quote_id TEXT, revision TEXT, event TEXT, detail TEXT)")
+    ok = ok and store_migrate(store, "quote_002_lines",
+        "CREATE TABLE IF NOT EXISTS quote_lines (id INTEGER PRIMARY KEY, tenant_id TEXT, quote_id TEXT, revision TEXT, line_no TEXT, sku TEXT, qty TEXT, unit_price_cents TEXT, jurisdiction TEXT, rate_bp TEXT)")
+    ok
+
+# =============================================================================
+# Checked arithmetic (non-negative minor units; -1 = overflow)
+# =============================================================================
+
+val QUOTE_I64_MAX: i64 = 9223372036854775807
+
+fn quote_mul_checked(a: i64, b: i64) -> i64:
+    if a < 0 or b < 0:
+        return -1
+    if a == 0 or b == 0:
+        return 0
+    if a > QUOTE_I64_MAX / b:
+        return -1
+    a * b
+
+fn quote_add_checked(a: i64, b: i64) -> i64:
+    if a < 0 or b < 0:
+        return -1
+    if a > QUOTE_I64_MAX - b:
+        return -1
+    a + b
+
+# quote_line_tax is the per-line tax (round-half-up on the minor unit, the tax
+# owner's rule), or -1 when net x rate_bp + 5000 would overflow i64.
+fn quote_line_tax(net_cents: i64, rate_bp: i64) -> i64:
+    if net_cents < 0:
+        return -1
+    if rate_bp > 0 and net_cents > (QUOTE_I64_MAX - 5000) / rate_bp:
+        return -1
+    tax_round_half_up(net_cents, rate_bp)
+
+# =============================================================================
+# Derived reads
+# =============================================================================
+
+fn quote_role_allows(role: text) -> bool:
+    role_allows(role, "sale.order.place")
+
+# quote_current_revision is the highest revision number of the quote (0 = unknown).
+fn quote_current_revision(store: EnterpriseStore, tenant_id: text, quote_id: text) -> i64:
+    var rev: i64 = 0
+    val rows = store_rows(store, "quote_events", "id, tenant_id, quote_id, revision, event, detail")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "quote_id") == quote_id:
+            val r = int(sqlite_row_get(row, "revision"))
+            if r > rev:
+                rev = r
+    rev
+
+# quote_revision_event returns the LAST event of one revision and its detail:
+# created -> "draft", sent, accepted (detail = order id), rejected, superseded.
+fn quote_revision_event(store: EnterpriseStore, tenant_id: text, quote_id: text, revision: i64) -> (text, text):
+    var event = ""
+    var detail = ""
+    val rows = store_rows(store, "quote_events", "id, tenant_id, quote_id, revision, event, detail")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "quote_id") == quote_id and int(sqlite_row_get(row, "revision")) == revision:
+            event = sqlite_row_get(row, "event")
+            detail = sqlite_row_get(row, "detail")
+    if event == "created":
+        event = "draft"
+    (event, detail)
+
+fn quote_valid_until(store: EnterpriseStore, tenant_id: text, quote_id: text, revision: i64) -> i64:
+    val rows = store_rows(store, "quote_events", "id, tenant_id, quote_id, revision, event, detail")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "quote_id") == quote_id and int(sqlite_row_get(row, "revision")) == revision and sqlite_row_get(row, "event") == "created":
+            return int(sqlite_row_get(row, "detail"))
+    0
+
+# quote_status is the status of the quote's current revision at `now_epoch`:
+# "" (unknown), draft, sent, expired (sent and now_epoch > valid_until),
+# accepted, rejected.
+fn quote_status(store: EnterpriseStore, tenant_id: text, quote_id: text, now_epoch: i64) -> text:
+    val rev = quote_current_revision(store, tenant_id, quote_id)
+    if rev == 0:
+        return ""
+    val ev = quote_revision_event(store, tenant_id, quote_id, rev)
+    if ev.0 == "sent" and now_epoch > quote_valid_until(store, tenant_id, quote_id, rev):
+        return "expired"
+    ev.0
+
+# quote_history lists every revision in order as (revision, last event).
+fn quote_history(store: EnterpriseStore, tenant_id: text, quote_id: text) -> [(i64, text)]:
+    var out: [(i64, text)] = []
+    val top = quote_current_revision(store, tenant_id, quote_id)
+    var r: i64 = 1
+    while r <= top:
+        out.push((r, quote_revision_event(store, tenant_id, quote_id, r).0))
+        r = r + 1
+    out
+
+fn quote_lines_of(store: EnterpriseStore, tenant_id: text, quote_id: text, revision: i64) -> [QuoteLine]:
+    var out: [QuoteLine] = []
+    val rows = store_rows(store, "quote_lines", "id, tenant_id, quote_id, revision, line_no, sku, qty, unit_price_cents, jurisdiction, rate_bp")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "quote_id") == quote_id and int(sqlite_row_get(row, "revision")) == revision:
+            out.push(QuoteLine(
+                line_no: int(sqlite_row_get(row, "line_no")),
+                sku: sqlite_row_get(row, "sku"),
+                qty: int(sqlite_row_get(row, "qty")),
+                unit_price_cents: int(sqlite_row_get(row, "unit_price_cents")),
+                jurisdiction: sqlite_row_get(row, "jurisdiction"),
+                rate_bp: int(sqlite_row_get(row, "rate_bp"))))
+    out
+
+# quote_lines_totals: net, per-line round-half-up tax and gross of a line set;
+# every field -1 on overflow.
+fn quote_lines_totals(lines: [QuoteLine]) -> QuoteTotals:
+    var net: i64 = 0
+    var tax: i64 = 0
+    for line in lines:
+        val line_net = quote_mul_checked(line.qty, line.unit_price_cents)
+        val line_tax = quote_line_tax(line_net, line.rate_bp)
+        if line_net < 0 or line_tax < 0:
+            return QuoteTotals(net_cents: -1, tax_cents: -1, gross_cents: -1)
+        net = quote_add_checked(net, line_net)
+        tax = quote_add_checked(tax, line_tax)
+        if net < 0 or tax < 0:
+            return QuoteTotals(net_cents: -1, tax_cents: -1, gross_cents: -1)
+    val gross = quote_add_checked(net, tax)
+    if gross < 0:
+        return QuoteTotals(net_cents: -1, tax_cents: -1, gross_cents: -1)
+    QuoteTotals(net_cents: net, tax_cents: tax, gross_cents: gross)
+
+# quote_totals of the quote's current revision.
+fn quote_totals(store: EnterpriseStore, tenant_id: text, quote_id: text) -> QuoteTotals:
+    val rev = quote_current_revision(store, tenant_id, quote_id)
+    quote_lines_totals(quote_lines_of(store, tenant_id, quote_id, rev))
+
+fn quote_order_id(quote_id: text, revision: i64) -> text:
+    quote_id + "-R{revision}"
+
+# =============================================================================
+# Guarded commands
+# =============================================================================
+
+fn quote_replay(store: EnterpriseStore, tenant_id: text, key: text) -> CommandResult:
+    CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant_id, key))
+
+fn quote_write_event(store: EnterpriseStore, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, quote_id: text, revision: i64, event: text, detail: text, result: text) -> CommandResult:
+    uow_begin(store)
+    store_insert_row(store,
+        "INSERT INTO quote_events (tenant_id, quote_id, revision, event, detail) VALUES (?, ?, ?, ?, ?)",
+        [tenant.tenant_id, quote_id, "{revision}", event, detail])
+    outbox_append(store, tenant.tenant_id, "sales.quote." + event, quote_id + ":r{revision}")
+    audit_append(store, tenant.tenant_id, who.actor_id, "quote." + event, quote_id + ":r{revision}")
+    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, result)
+    uow_commit(store)
+    accepted(result)
+
+# quote_create opens revision 1 of a new quote as a draft, valid until
+# `valid_until_epoch` (caller-supplied; no wall clock).
+fn quote_create(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, quote_id: text, valid_until_epoch: i64) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", quote_id)
+    if not quote_role_allows(who.role):
+        return denied("forbidden", quote_id)
+    if quote_id == "" or valid_until_epoch <= 0:
+        return denied("invalid-record", quote_id)
+    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    if replayed:
+        return quote_replay(store, tenant.tenant_id, envelope.idempotency_key)
+    if quote_current_revision(store, tenant.tenant_id, quote_id) != 0:
+        return denied("invalid-record", quote_id)
+    quote_write_event(store, tenant, who, envelope, quote_id, 1, "created", "{valid_until_epoch}", quote_id)
+
+# quote_add_line adds a line to the current revision while it is a draft. The
+# unit price is the catalog price and the rate is the tax owner's current rate
+# at entry, both frozen into the line.
+fn quote_add_line(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, quote_id: text, sku: text, qty: i64, jurisdiction: text) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", quote_id)
+    if not quote_role_allows(who.role):
+        return denied("forbidden", quote_id)
+    if qty <= 0 or sku == "":
+        return denied("invalid-record", quote_id)
+    val rev = quote_current_revision(store, tenant.tenant_id, quote_id)
+    if rev == 0:
+        return denied("not-found", quote_id)
+    val price = sale_product_price(store, tenant.tenant_id, sku)
+    if price < 0:
+        return denied("not-found", sku)
+    var rate_bp: i64 = 0
+    if jurisdiction != "":
+        rate_bp = tax_effective_rate_bp(store, tenant.tenant_id, jurisdiction, "goods")
+        if rate_bp < 0:
+            return denied("invalid-record", jurisdiction)
+    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    if replayed:
+        return quote_replay(store, tenant.tenant_id, envelope.idempotency_key)
+    # Immutable once sent: only a draft revision takes lines.
+    if quote_revision_event(store, tenant.tenant_id, quote_id, rev).0 != "draft":
+        return denied("invalid-transition", quote_id)
+    val lines = quote_lines_of(store, tenant.tenant_id, quote_id, rev)
+    var with_new = lines
+    val line_no: i64 = lines.len() + 1
+    with_new.push(QuoteLine(line_no: line_no, sku: sku, qty: qty, unit_price_cents: price, jurisdiction: jurisdiction, rate_bp: rate_bp))
+    if quote_lines_totals(with_new).gross_cents < 0:
+        return denied("invalid-record", quote_id)
+    uow_begin(store)
+    store_insert_row(store,
+        "INSERT INTO quote_lines (tenant_id, quote_id, revision, line_no, sku, qty, unit_price_cents, jurisdiction, rate_bp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [tenant.tenant_id, quote_id, "{rev}", "{line_no}", sku, "{qty}", "{price}", jurisdiction, "{rate_bp}"])
+    audit_append(store, tenant.tenant_id, who.actor_id, "quote.line.add", quote_id + ":r{rev}:" + sku)
+    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, quote_id)
+    uow_commit(store)
+    accepted(quote_id)
+
+# quote_send freezes the current draft revision (it must have a line).
+fn quote_send(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, quote_id: text) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", quote_id)
+    if not quote_role_allows(who.role):
+        return denied("forbidden", quote_id)
+    val rev = quote_current_revision(store, tenant.tenant_id, quote_id)
+    if rev == 0:
+        return denied("not-found", quote_id)
+    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    if replayed:
+        return quote_replay(store, tenant.tenant_id, envelope.idempotency_key)
+    if quote_revision_event(store, tenant.tenant_id, quote_id, rev).0 != "draft":
+        return denied("invalid-transition", quote_id)
+    if quote_lines_of(store, tenant.tenant_id, quote_id, rev).len() == 0:
+        return denied("invalid-record", quote_id)
+    quote_write_event(store, tenant, who, envelope, quote_id, rev, "sent", "", quote_id + ":r{rev}")
+
+# quote_revise opens revision n+1 as a draft copying the lines of a sent or
+# rejected revision n (which is marked superseded and never rewritten).
+fn quote_revise(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, quote_id: text, valid_until_epoch: i64) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", quote_id)
+    if not quote_role_allows(who.role):
+        return denied("forbidden", quote_id)
+    if valid_until_epoch <= 0:
+        return denied("invalid-record", quote_id)
+    val rev = quote_current_revision(store, tenant.tenant_id, quote_id)
+    if rev == 0:
+        return denied("not-found", quote_id)
+    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    if replayed:
+        return quote_replay(store, tenant.tenant_id, envelope.idempotency_key)
+    val state = quote_revision_event(store, tenant.tenant_id, quote_id, rev).0
+    if state != "sent" and state != "rejected":
+        return denied("invalid-transition", quote_id)
+    val next = rev + 1
+    val lines = quote_lines_of(store, tenant.tenant_id, quote_id, rev)
+    uow_begin(store)
+    store_insert_row(store,
+        "INSERT INTO quote_events (tenant_id, quote_id, revision, event, detail) VALUES (?, ?, ?, ?, ?)",
+        [tenant.tenant_id, quote_id, "{rev}", "superseded", "r{next}"])
+    store_insert_row(store,
+        "INSERT INTO quote_events (tenant_id, quote_id, revision, event, detail) VALUES (?, ?, ?, ?, ?)",
+        [tenant.tenant_id, quote_id, "{next}", "created", "{valid_until_epoch}"])
+    for line in lines:
+        store_insert_row(store,
+            "INSERT INTO quote_lines (tenant_id, quote_id, revision, line_no, sku, qty, unit_price_cents, jurisdiction, rate_bp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [tenant.tenant_id, quote_id, "{next}", "{line.line_no}", line.sku, "{line.qty}", "{line.unit_price_cents}", line.jurisdiction, "{line.rate_bp}"])
+    audit_append(store, tenant.tenant_id, who.actor_id, "quote.revise", quote_id + ":r{next}")
+    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, quote_id + ":r{next}")
+    uow_commit(store)
+    accepted(quote_id + ":r{next}")
+
+# quote_reject closes a sent revision as rejected.
+fn quote_reject(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, quote_id: text) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", quote_id)
+    if not quote_role_allows(who.role):
+        return denied("forbidden", quote_id)
+    val rev = quote_current_revision(store, tenant.tenant_id, quote_id)
+    if rev == 0:
+        return denied("not-found", quote_id)
+    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    if replayed:
+        return quote_replay(store, tenant.tenant_id, envelope.idempotency_key)
+    if quote_revision_event(store, tenant.tenant_id, quote_id, rev).0 != "sent":
+        return denied("invalid-transition", quote_id)
+    quote_write_event(store, tenant, who, envelope, quote_id, rev, "rejected", "", quote_id + ":r{rev}")
+
+# quote_accept converts the current sent, unexpired, single-line revision into
+# an order through goods_sale.sale_place_order_taxed and returns the order id.
+# Accepting an already accepted quote returns the same order id, no effect.
+fn quote_accept(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, quote_id: text, now_epoch: i64) -> CommandResult:
+    if not session_valid(session, tenant, who):
+        return denied("invalid-session", quote_id)
+    if not quote_role_allows(who.role):
+        return denied("forbidden", quote_id)
+    val rev = quote_current_revision(store, tenant.tenant_id, quote_id)
+    if rev == 0:
+        return denied("not-found", quote_id)
+    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
+    if replayed:
+        return quote_replay(store, tenant.tenant_id, envelope.idempotency_key)
+    val ev = quote_revision_event(store, tenant.tenant_id, quote_id, rev)
+    if ev.0 == "accepted":
+        return accepted(ev.1)
+    if ev.0 != "sent":
+        return denied("invalid-transition", quote_id)
+    if now_epoch > quote_valid_until(store, tenant.tenant_id, quote_id, rev):
+        return denied("invalid-transition", quote_id + ":expired")
+    val lines = quote_lines_of(store, tenant.tenant_id, quote_id, rev)
+    if lines.len() != 1:
+        return denied("invalid-record", quote_id + ":multi-line")
+    val line = lines[0]
+    # Same totals: the order owner books at the catalog price and the current
+    # rate, so a drift since the quote was drafted is refused, never re-priced.
+    if sale_product_price(store, tenant.tenant_id, line.sku) != line.unit_price_cents:
+        return denied("conflict", quote_id + ":price")
+    var rate_now: i64 = 0
+    if line.jurisdiction != "":
+        rate_now = tax_effective_rate_bp(store, tenant.tenant_id, line.jurisdiction, "goods")
+    if rate_now != line.rate_bp:
+        return denied("conflict", quote_id + ":rate")
+    val order_id = quote_order_id(quote_id, rev)
+    val order_env = CommandEnvelope(request_id: envelope.request_id, idempotency_key: "quote-accept:" + quote_id + ":r{rev}", action: "sale.order.place", payload: quote_id)
+    val placed = sale_place_order_taxed(store, session, tenant, who, order_env, order_id, line.sku, line.qty, line.jurisdiction)
+    if not placed.ok:
+        return placed
+    quote_write_event(store, tenant, who, envelope, quote_id, rev, "accepted", order_id, order_id)
+
+export QuoteLine, QuoteTotals
+export quote_setup, quote_status, quote_history, quote_lines_of, quote_totals, quote_current_revision
+export quote_create, quote_add_line, quote_send, quote_revise, quote_reject, quote_accept

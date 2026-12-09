@@ -1,6 +1,6 @@
 # WP-17 quote -> invoice: steps with no owner (2026-12-09)
 
-Status: OPEN (order tax closed 2026-12-09; quote/multi-line/numbering/partial-payment open). Lane: WP-17 business slice ("End-to-end CRM -> quote ->
+Status: OPEN (order tax closed 2026-12-09; single-line quote closed 2026-12-10; multi-line/numbering/partial-payment open). Lane: WP-17 business slice ("End-to-end CRM -> quote ->
 invoice/order through qualified DB").
 
 ## What exists (probed green)
@@ -50,11 +50,30 @@ invoice/order through qualified DB").
    is stored on the order's `created` event (`sale_order_jurisdiction`) and a
    same-key replay posts nothing (`it "a replayed taxed order ..."`).
 
+4. No quote entity (2026-12-10). New owner `enterprise_sale/quote.spl`:
+   revisioned quote records (lines: sku, qty, catalog unit price in minor
+   units, jurisdiction, rate frozen at entry); states draft -> sent ->
+   accepted | rejected, `expired` derived from a caller-passed epoch (no wall
+   clock); lines only on a draft, `quote_revise` opens revision n+1 and marks
+   n `superseded` (rows never rewritten); `quote_accept` books through the
+   existing `sale_place_order_taxed` under order id `<quote>-R<rev>` and the
+   deterministic order key `quote-accept:<quote>:r<rev>`, so a second accept
+   (any key) or a retry after a crash between order and accept event returns
+   the same order; price/rate drift since entry is denied `conflict`; line
+   net and totals are overflow-checked. RBAC reuses `role_allows(..,
+   "sale.order.place")` (foundation not edited). Repro:
+   `test/01_unit/lib/nogc_sync_mut/enterprise_quote_spec.spl` (red before:
+   no module; 6/6 green) — `it "an accepted quote books an order whose
+   receivable equals the quote total"` (AR 6492 = quote gross);
+   generalization `it "a quote at another rate and a two-line quote ..."`
+   (9319; 14747 + 1064 = 15811). Sabotage (drop the draft-only rung and the
+   already-accepted rung) -> 2 failed, restored -> 6/6.
+
 ## Still open (no owner)
 
 | Gap | Where it would live | Probe | Unblock condition |
 |-----|--------------------|-------|-------------------|
-| no quote entity | none (grep `quote` in `src/lib/nogc_sync_mut/enterprise_*`: 0 owners) | not probeable: no API | a sales-document owner with quote lines + accept + edit-after-accept refusal |
+| multi-line quote cannot be accepted | `enterprise_sale/quote.spl` `quote_accept`, the `lines.len() != 1` rung (denies `invalid-record`) | RED, `@tag:in-development`: `enterprise_quote_multiline_accept_spec.spl` (AR 15811 expected) | the multi-line order owner below; then `quote_accept` places one order for all lines |
 | no multi-line sales order/invoice | `sale_place_order` takes ONE sku | not probeable: no API | order/invoice owner accepting lines with discount + tax, totals equal to the accepted quote |
 | no gapless invoice numbering | ids are caller-supplied; uniqueness now enforced for orders only | not probeable: no allocator | per-tenant sequence allocator inside the posting UoW |
 | no partial-payment command | `sale_pay_order` (goods_sale.spl:198) is all-or-nothing; the probe settles through `gl_post_pair` | green spec uses the GL seam | a guarded payment-allocation command |
