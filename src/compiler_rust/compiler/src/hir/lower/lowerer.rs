@@ -375,6 +375,11 @@ pub struct Lowerer {
     /// at registration so a module-level `val G = f` (lowered before any body)
     /// is typed as a function value rather than ANY.
     pub(super) declared_function_value_types: HashMap<String, TypeId>,
+    /// `HirType::Function` of a lowered function that is in neither
+    /// `declared_function_value_types` nor the import table (flatten-owned or
+    /// generic), registered once per symbol by `global_fn_value_type`: the
+    /// type registry does not intern, so registering per call grew RSS.
+    pub(super) global_fn_value_type_memo: HashMap<String, TypeId>,
     /// Generic free functions `fn f<T>(.., x: T, ..) -> T`: name -> parameter
     /// index/name and generic parameter index of the returned type param.
     /// Erased generics type the call as Any; a struct/class argument (or
@@ -626,6 +631,7 @@ impl Lowerer {
             imported_function_value_types: HashMap::new(),
             imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
+            global_fn_value_type_memo: HashMap::new(),
             generic_identity_param: HashMap::new(),
             unannotated_return_fns: HashMap::new(),
             pending_uninferred_uses: Vec::new(),
@@ -748,6 +754,7 @@ impl Lowerer {
             imported_function_value_types: HashMap::new(),
             imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
+            global_fn_value_type_memo: HashMap::new(),
             generic_identity_param: HashMap::new(),
             unannotated_return_fns: HashMap::new(),
             pending_uninferred_uses: Vec::new(),
@@ -893,6 +900,7 @@ impl Lowerer {
             imported_function_value_types: HashMap::new(),
             imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
+            global_fn_value_type_memo: HashMap::new(),
             generic_identity_param: HashMap::new(),
             unannotated_return_fns: HashMap::new(),
             pending_uninferred_uses: Vec::new(),

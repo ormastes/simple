@@ -147,51 +147,74 @@ impl Lowerer {
         )
     }
 
+    /// The function type of a global symbol used as a value or callee, when
+    /// it is known for sure. A function whose body is not lowered yet (one
+    /// declared after the use) is typed by its RESULT in `globals`, so
+    /// `e.ty` alone would call `fn later() -> i64` an integer and
+    /// `fn mk() -> fn(i64) -> i64` a `fn(i64) -> i64`. Taken from the
+    /// signature recorded at registration (`declared_function_value_types`)
+    /// or import, else from the lowered function (memoised per symbol: the
+    /// type registry does not intern); `None` for anything else (a forward
+    /// flatten-owned or generic function, a global value).
+    fn global_fn_value_type(&mut self, e: &HirExpr) -> Option<TypeId> {
+        let HirExprKind::Global(symbol) = &e.kind else {
+            return None;
+        };
+        if let Some(ty) = self
+            .declared_function_value_types
+            .get(symbol)
+            .or_else(|| self.imported_function_value_types.get(symbol))
+            .or_else(|| self.global_fn_value_type_memo.get(symbol))
+        {
+            return Some(*ty);
+        }
+        let function = self.module.functions.iter().find(|f| &f.name == symbol)?;
+        let fn_ty = HirType::Function {
+            params: function.params.iter().map(|param| param.ty).collect(),
+            ret: function.return_type,
+        };
+        let ty = self.module.types.register(fn_ty);
+        self.global_fn_value_type_memo.insert(symbol.clone(), ty);
+        Some(ty)
+    }
+
+    /// `(slot, value)` with both results opened (ANY) when either is VOID: a
+    /// no-return slot (`fn()`, `fn(i64)`) discards whatever the function
+    /// returns, and a function with no annotated result is typed VOID at
+    /// registration, so only the parameters are judged. `true` when the
+    /// results were opened.
+    fn open_void_fn_results(&mut self, slot: TypeId, value: TypeId) -> (TypeId, TypeId, bool) {
+        let (Some(HirType::Function { params: ps, ret: rs }), Some(HirType::Function { params: pv, ret: rv })) =
+            (self.module.types.get(slot).cloned(), self.module.types.get(value).cloned())
+        else {
+            return (slot, value, false);
+        };
+        if rs != TypeId::VOID && rv != TypeId::VOID {
+            return (slot, value, false);
+        }
+        let slot = self.module.types.register(HirType::Function { params: ps, ret: TypeId::ANY });
+        let value = self.module.types.register(HirType::Function { params: pv, ret: TypeId::ANY });
+        (slot, value, true)
+    }
+
     /// todo 1123 ("like Rust", owner decision 2026-12-08 / todo 1110): a
     /// function value passed to a parameter declared with a function type is
     /// judged against that type. Before this, nothing checked it, so
     /// `apply(half, 7)` with `g: fn(i64) -> i64` and `half: fn(f64) -> f64`
     /// lowered and the JIT called `half` with a raw i64 (garbage).
     ///
-    /// Accepted: the same signature; a value known to be a lambda closure
-    /// (`lambda_closure_signature`) whose open positions unify with the
-    /// parameter (an open lambda local is bound to the unified signature from
-    /// here on, as on a write into a local); a value whose own positions are
-    /// all concrete where the parameter is open (an erased generic slot,
-    /// `fn<T, U>(f: fn(T) -> U)`, takes any function, as before).
+    /// Accepted: the same signature, or one whose open positions (`any`, a
+    /// generic parameter, an unannotated lambda parameter or result) unify
+    /// with the parameter's; an open lambda local is bound to the unified
+    /// signature from here on, as on a write into a local. A VOID result on
+    /// either side leaves the result unjudged (`open_void_fn_results`).
     /// Rejected (E1003): two concrete positions that differ, a different
-    /// arity, an open-typed value that is not a known lambda in a concrete
-    /// slot (it may be a function compiled for one signature), and a
-    /// non-callable value. Function-type positions are invariant: an int ->
-    /// f64 conversion happens for a scalar argument at the call, never inside
-    /// a function type (the callee calls through its declared parameter type,
-    /// so a `fn(f64)` passed as `fn(i64)` would receive raw i64 bits).
-    /// Positional calls only (named or spread arguments keep the old path).
-    /// The function type of a global symbol used as a value or callee, when
-    /// it is known for sure. A function whose body is not lowered yet (one
-    /// declared after the use) is typed by its RESULT in `globals`, so
-    /// `e.ty` alone would call `fn later() -> i64` an integer and
-    /// `fn mk() -> fn(i64) -> i64` a `fn(i64) -> i64`. Taken from the
-    /// lowered function, else the signature recorded at registration
-    /// (`declared_function_value_types`) or import; `None` for anything
-    /// else (a flatten-owned or generic function, a global value).
-    fn global_fn_value_type(&mut self, e: &HirExpr) -> Option<TypeId> {
-        let HirExprKind::Global(symbol) = &e.kind else {
-            return None;
-        };
-        if let Some(function) = self.module.functions.iter().find(|f| &f.name == symbol) {
-            let fn_ty = HirType::Function {
-                params: function.params.iter().map(|param| param.ty).collect(),
-                ret: function.return_type,
-            };
-            return Some(self.module.types.register(fn_ty));
-        }
-        self.declared_function_value_types
-            .get(symbol)
-            .or_else(|| self.imported_function_value_types.get(symbol))
-            .copied()
-    }
-
+    /// arity, and a non-callable value. Function-type positions are
+    /// invariant: an int -> f64 conversion happens for a scalar argument at
+    /// the call, never inside a function type (the callee calls through its
+    /// declared parameter type, so a `fn(f64)` passed as `fn(i64)` would
+    /// receive raw i64 bits). Positional calls only (named or spread
+    /// arguments keep the old path).
     pub(in crate::hir::lower) fn check_fn_value_call_args(
         &mut self,
         callee_ty: TypeId,
@@ -223,19 +246,15 @@ impl Lowerer {
             if matches!(self.module.types.get(arg_ty), Some(HirType::Function { .. })) {
                 let closure_sig = self.lambda_closure_signature(arg, ctx);
                 let value_ty = closure_sig.unwrap_or(arg_ty);
-                if self.fn_types_equal(slot_ty, value_ty) {
+                let (slot_cmp, value_cmp, opened) = self.open_void_fn_results(slot_ty, value_ty);
+                if self.fn_types_equal(slot_cmp, value_cmp) {
                     continue;
                 }
-                if let Some(unified) = self.unify_fn_types(slot_ty, value_ty) {
-                    if closure_sig.is_some() {
-                        if let HirExprKind::Local(source) = arg.kind {
-                            ctx.fn_local_resolved_sigs.insert(source, unified);
-                        }
-                        continue;
+                if let Some(unified) = self.unify_fn_types(slot_cmp, value_cmp) {
+                    if let (Some(_), HirExprKind::Local(source), false) = (closure_sig, &arg.kind, opened) {
+                        ctx.fn_local_resolved_sigs.insert(*source, unified);
                     }
-                    if !self.fn_type_fills_open_position(value_ty, slot_ty) {
-                        continue;
-                    }
+                    continue;
                 }
                 return Err(LowerError::Unsupported(format!(
                     "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed a function `{}`; \

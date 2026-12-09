@@ -547,11 +547,53 @@ fn a_function_value_argument_of_another_signature_is_a_type_mismatch() {
     assert_type_mismatch(&format!(
         "{FN_VALUES}fn main() -> i64:\n    apply_late(half, 2)\n\nfn apply_late(g: fn(i64) -> i64, v: i64) -> i64:\n    g(v)\n"
     ));
-    // a fn value typed open that is not a known lambda (a parameter) may be a
-    // function compiled for one concrete signature: strict, as for a local.
+    // a no-return function slot still judges the parameters
     assert_type_mismatch(&format!(
-        "{FN_VALUES}{APPLY}fn usep(g: fn(any) -> any) -> i64:\n    apply(g, 7)\n\nfn main() -> i64:\n    0\n"
+        "{FN_VALUES}fn run1(f: fn(i64)) -> i64:\n    f(1)\n    1\n\nfn main() -> i64:\n    run1(bang)\n"
     ));
+}
+
+/// Fable review of todo 1123: shapes that ran correctly on the base seed and
+/// must keep lowering. A no-return slot (`fn()`, `fn(i64)`) or a function
+/// whose result is unannotated (`fn inc(x: i64): x + 1`) leaves the result
+/// unjudged (params only); a value whose open positions unify with the slot
+/// is accepted even when it is not a lambda literal (a `var` lambda, an
+/// array element, a generic function); a local bound to a forward-declared
+/// function is that function.
+#[test]
+fn function_value_arguments_the_base_seed_ran_keep_lowering() {
+    let cases: Vec<(String, i64)> = vec![
+        (
+            format!("{FN_VALUES}fn run(f: fn()) -> i64:\n    f()\n    1\n\nfn main() -> i64:\n    run(\\: print(1))\n"),
+            1,
+        ),
+        (
+            format!(
+                "{FN_VALUES}fn each(xs: [i64], f: fn(i64)):\n    for x in xs:\n        f(x)\n\nfn main() -> i64:\n    var out: [i64] = []\n    each([1, 2, 3], \\x: out.push(x))\n    3\n"
+            ),
+            3,
+        ),
+        (format!("{FN_VALUES}{APPLY}fn inc(x: i64):\n    x + 1\n\nfn main() -> i64:\n    apply(inc, 4)\n"), 5),
+        (with_apply("    val k = 1\n    var m = \\x: x - k\n    apply(m, 7)\n"), 6),
+        (with_apply("    val fs = [\\x: x + 100]\n    apply(fs[0], 1)\n"), 101),
+        (format!("{FN_VALUES}{APPLY}fn id<T>(x: T) -> T:\n    x\n\nfn main() -> i64:\n    apply(id, 9)\n"), 9),
+        (
+            format!("{FN_VALUES}{APPLY}fn usep(g: fn(any) -> any) -> i64:\n    apply(g, 7)\n\nfn main() -> i64:\n    usep(dbl)\n"),
+            14,
+        ),
+    ];
+    let borrowed: Vec<(&str, i64)> = cases.iter().map(|(src, want)| (src.as_str(), *want)).collect();
+    check_both(&borrowed);
+}
+
+/// Fable review of todo 1123 (fix 3): a local bound to a function declared
+/// after it (`val f = later_fn`) holds that function, not its result.
+#[test]
+fn a_local_bound_to_a_forward_declared_function_is_a_function_argument() {
+    check_both(&[(
+        format!("{FN_VALUES}{APPLY}fn main() -> i64:\n    val f = later_fn\n    apply(f, 7)\n\nfn later_fn(x: i64) -> i64:\n    x + 1\n").as_str(),
+        8,
+    )]);
 }
 
 /// todo 1130: `t.f(args)` where `f` is a function-valued field of a labeled
