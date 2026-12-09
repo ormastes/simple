@@ -1,0 +1,169 @@
+"""
+Crash-consistent durable package store, lease/GC, and registry auth/index cache unit tests (#785).
+
+**Requirements:** N/A
+**Plan:** doc/08_tracking/todo/package_registry_remaining_acceptance_2026-12-02.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_write, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.dir_ops.{is_dir}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, secure_temp_dir}
+use std.nogc_sync_mut.package.store.{
+    StoreFileSpec,
+    StoreRecoveryOutcome,
+    init_store,
+    commit_generation,
+    recover_journal,
+    acquire_lease,
+    release_lease,
+    gc_unreferenced_generations,
+    rollback_generation,
+    read_active_pointer
+}
+use app.package.registry.types.{PackageInfo, VersionEntry, IndexEntry, RegistryConfig}
+use app.package.registry.auth.{save_token_to, resolve_credentials_from}
+use app.package.registry.index.{latest_version, clear_cache}
+
+fn _ascii_bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    val n = s.byte_len()
+    while i < n:
+        out.push(s.byte_at(i).to_u8())
+        i = i + 1
+    out
+
+describe "Crash-Consistent Durable Package Store (#785)":
+    it "commits generations atomically and skips pointer rewrites on unchanged no-op":
+        step("commits gen1 and verifies unchanged no-op commit reports changed=false")
+        val parent = secure_temp_dir("/tmp", "pkg-store-test-").unwrap()
+        val store_root = parent + "/store"
+        expect(init_store(store_root).is_ok()).to_equal(true)
+
+        val files1 = [StoreFileSpec(path: "lib/a.spl", data: _ascii_bytes("fn a(): 1\n"))]
+        val c1 = commit_generation(store_root, "gen-001", files1, 5)
+        expect(c1.is_ok()).to_equal(true)
+        expect(c1.unwrap().changed).to_equal(true)
+
+        val c1_noop = commit_generation(store_root, "gen-001", files1, 5)
+        expect(c1_noop.is_ok()).to_equal(true)
+        expect(c1_noop.unwrap().changed).to_equal(false)
+
+        val ptr_res = read_active_pointer(store_root)
+        expect(ptr_res.is_ok()).to_equal(true)
+        expect(ptr_res.unwrap().generation).to_equal("gen-001")
+
+        dir_remove_all(parent)
+
+    it "refuses mutation on unresolved pending journal and recovers pre-commit and post-commit crashes":
+        step("verifies pre-pointer-swap rollback and post-pointer-swap forward recovery")
+        val parent = secure_temp_dir("/tmp", "pkg-recover-test-").unwrap()
+        val store_root = parent + "/store"
+        init_store(store_root).unwrap()
+
+        val files1 = [StoreFileSpec(path: "mod.spl", data: _ascii_bytes("v1\n"))]
+        val r1 = commit_generation(store_root, "gen-001", files1, 5).unwrap()
+
+        # Simulate crash BEFORE pointer swap while incomplete gen-002 exists
+        dir_create_all(store_root + "/generations/gen-002/files")
+        file_write(store_root + "/generations/gen-002/files/partial.spl", "corrupt")
+        val pending_before = "state: pending\ntarget_gen: gen-002\ntarget_checksum: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nprevious_gen: gen-001\nprevious_checksum: {r1.checksum}\n"
+        file_atomic_write(store_root + "/store.journal", pending_before)
+
+        # Direct mutation must refuse unresolved journal
+        expect(commit_generation(store_root, "gen-003", files1, 5).is_err()).to_equal(true)
+
+        val rec1 = recover_journal(store_root, 5)
+        expect(rec1.is_ok()).to_equal(true)
+        val rolled_back_to = match rec1.unwrap():
+            case StoreRecoveryOutcome.RolledBack(g): g
+            case _: "WRONG"
+        expect(rolled_back_to).to_equal("gen-001")
+        expect(is_dir(store_root + "/generations/gen-002")).to_equal(false)
+        expect(read_active_pointer(store_root).unwrap().generation).to_equal("gen-001")
+
+        # Commit gen-002 legitimately, then simulate crash AFTER pointer swap with pending journal
+        val r2 = commit_generation(store_root, "gen-002", [StoreFileSpec(path: "mod.spl", data: _ascii_bytes("v2\n"))], 5).unwrap()
+        val pending_after = "state: pending\ntarget_gen: gen-002\ntarget_checksum: {r2.checksum}\nprevious_gen: gen-001\nprevious_checksum: {r1.checksum}\n"
+        file_atomic_write(store_root + "/store.journal", pending_after)
+
+        val rec2 = recover_journal(store_root, 5)
+        expect(rec2.is_ok()).to_equal(true)
+        val finalized = match rec2.unwrap():
+            case StoreRecoveryOutcome.FinalizedForward(g): g
+            case _: "WRONG"
+        expect(finalized).to_equal("gen-002")
+
+        # Rollback back to gen-001
+        val rb = rollback_generation(store_root, 5)
+        expect(rb.is_ok()).to_equal(true)
+        expect(rb.unwrap()).to_equal("gen-001")
+        expect(read_active_pointer(store_root).unwrap().generation).to_equal("gen-001")
+
+        dir_remove_all(parent)
+
+    it "preserves active, rollback, and leased generations during GC and fails closed on corrupt leases":
+        step("runs lease-aware GC and verifies fail-closed protection")
+        val parent = secure_temp_dir("/tmp", "pkg-gc-test-").unwrap()
+        val store_root = parent + "/store"
+        init_store(store_root).unwrap()
+
+        commit_generation(store_root, "gen-1", [StoreFileSpec(path: "a.spl", data: _ascii_bytes("1"))], 5).unwrap()
+        commit_generation(store_root, "gen-2", [StoreFileSpec(path: "a.spl", data: _ascii_bytes("2"))], 5).unwrap()
+        commit_generation(store_root, "gen-3", [StoreFileSpec(path: "a.spl", data: _ascii_bytes("3"))], 5).unwrap()
+        commit_generation(store_root, "gen-4", [StoreFileSpec(path: "a.spl", data: _ascii_bytes("4"))], 5).unwrap()
+
+        # Active=gen-4, previous=gen-3. Lease gen-1 so only gen-2 should be reclaimed.
+        expect(acquire_lease(store_root, "prep-1", "gen-1", "worker-a", 5).is_ok()).to_equal(true)
+        val gc1 = gc_unreferenced_generations(store_root, 5)
+        expect(gc1.is_ok()).to_equal(true)
+        expect(gc1.unwrap().len()).to_equal(1)
+        expect(is_dir(store_root + "/generations/gen-1")).to_equal(true)
+        expect(is_dir(store_root + "/generations/gen-2")).to_equal(false)
+        expect(is_dir(store_root + "/generations/gen-3")).to_equal(true)
+        expect(is_dir(store_root + "/generations/gen-4")).to_equal(true)
+
+        # Corrupt lease file must fail-closed without deleting gen-1
+        file_atomic_write(store_root + "/leases/bad.lease", "owner: broken\n")
+        expect(gc_unreferenced_generations(store_root, 5).is_err()).to_equal(true)
+        expect(is_dir(store_root + "/generations/gen-1")).to_equal(true)
+
+        dir_remove_all(parent)
+
+    it "persists registry tokens atomically, selects highest SemVer index version, and clears cache":
+        step("verifies real registry auth persistence, semver latest_version, and cache clearing")
+        val parent = secure_temp_dir("/tmp", "pkg-reg-test-").unwrap()
+        val cred_path = parent + "/creds/credentials.sdn"
+        expect(save_token_to("tok_secret_123", cred_path)).to_equal(true)
+        expect(save_token_to("bad\ntoken", cred_path)).to_equal(false)
+        val creds = resolve_credentials_from(cred_path)
+        expect(creds.token).to_equal("tok_secret_123")
+
+        val entry = IndexEntry(
+            package: PackageInfo(name: "demo", description: "", homepage: "", license: "", repository: ""),
+            versions: [
+                VersionEntry(version: "1.10.0", checksum: "sha256:aaa", oci_ref: "", yanked: false, published_at: ""),
+                VersionEntry(version: "1.2.0", checksum: "sha256:bbb", oci_ref: "", yanked: false, published_at: ""),
+                VersionEntry(version: "2.0.0", checksum: "sha256:ccc", oci_ref: "", yanked: true, published_at: ""),
+                VersionEntry(version: "2.0.0-rc.1", checksum: "sha256:ddd", oci_ref: "", yanked: false, published_at: "")
+            ],
+            dependencies: []
+        )
+        expect(latest_version(entry)).to_equal("1.10.0")
+
+        val cache_dir = parent + "/cache"
+        dir_create_all(cache_dir + "/de")
+        file_write(cache_dir + "/de/demo.sdn", "cached")
+        val cfg = RegistryConfig(
+            registry_url: "ghcr.io/simple-lang",
+            index_url: "https://example.invalid",
+            cache_dir: cache_dir,
+            credentials_path: cred_path
+        )
+        expect(clear_cache(cfg)).to_equal(true)
+        expect(file_exists(cache_dir + "/de/demo.sdn")).to_equal(false)
+
+        dir_remove_all(parent)
