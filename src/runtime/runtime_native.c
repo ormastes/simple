@@ -16226,6 +16226,12 @@ int64_t rt_index_get(int64_t collection, int64_t idx) {
 int64_t rt_get(int64_t collection, int64_t idx) {
     RtCoreArray* a = rt_core_as_array(collection);
     if (a) {
+        if (a->flags & RT_CORE_ARRAY_FLAG_TUPLE) {
+            if ((idx & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_INT) return rt_core_nil();
+            int64_t raw_idx = idx >> 3;
+            if (raw_idx < 0 || raw_idx >= a->len) return rt_core_nil();
+            return rt_tuple_get(collection, raw_idx);
+        }
         if ((idx & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_INT) return rt_enum_new(1, 1, rt_core_nil());
         return rt_array_at((SplArray*)a, idx >> 3);
     }

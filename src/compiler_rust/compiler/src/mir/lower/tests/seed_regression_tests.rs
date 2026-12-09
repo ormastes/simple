@@ -1008,3 +1008,67 @@ fn primitive_and_fixed_array_default_lower_in_mir() {
         "primitive .default() should lower without dynamic dispatch"
     );
 }
+
+#[test]
+fn unannotated_to_u64_result_ok_and_option_some_box_payload() {
+    let mir = compile_to_mir(
+        r#"fn get_u32(x: u32) -> u32:
+    x
+
+fn make_res(x: u32) -> Result<u64, text>:
+    val n = get_u32(x).to_u64()
+    Ok(n)
+
+fn make_opt(x: u32) -> Option<u64>:
+    val n = get_u32(x).to_u64()
+    Some(n)
+
+fn consume(x: u32) -> Result<u64, text>:
+    val packet_length = make_res(x)?
+    Ok(packet_length)
+"#,
+    )
+    .expect("compile_to_mir should lower unannotated to_u64() Result<u64, text> and Option<u64>");
+
+    let make_res = mir_fn(&mir, "make_res");
+    let make_opt = mir_fn(&mir, "make_opt");
+    let consume = mir_fn(&mir, "consume");
+
+    let has_u64_box_or_int_box = |f: &MirFunction| {
+        f.blocks.iter().flat_map(|b| &b.instructions).any(|inst| match inst {
+            MirInst::Call { target, .. } => target.name() == "rt_value_u64",
+            MirInst::BoxInt { .. } => true,
+            _ => false,
+        })
+    };
+    let has_result_ok = |f: &MirFunction| {
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .any(|inst| matches!(inst, MirInst::ResultOk { .. }))
+    };
+    let has_option_some = |f: &MirFunction| {
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .any(|inst| matches!(inst, MirInst::OptionSome { .. }))
+    };
+
+    assert!(
+        has_call(make_res, "rt_value_u64"),
+        "unannotated val n = x.to_u64(); Ok(n) must box via rt_value_u64, blocks: {:?}",
+        make_res.blocks
+    );
+    assert!(has_result_ok(make_res), "make_res must emit MirInst::ResultOk");
+    assert!(
+        has_call(make_opt, "rt_value_u64"),
+        "unannotated val n = x.to_u64(); Some(n) must box via rt_value_u64, blocks: {:?}",
+        make_opt.blocks
+    );
+    assert!(has_option_some(make_opt), "make_opt must emit MirInst::OptionSome");
+    assert!(
+        has_call(consume, "rt_value_as_u64") && has_u64_box_or_int_box(consume),
+        "consume ? + Ok(packet_length) must unbox u64 and re-box, blocks: {:?}",
+        consume.blocks
+    );
+}
