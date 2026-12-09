@@ -18,7 +18,9 @@
 #   devhub        : devhub
 #   caret_devhub  : caret, caret_suite, cs, devhub
 #   caret_suite   : caret_suite, cs
-#   caret_suite_full : caret, caret_suite, cs, smux, ide, editor, svim, devhub, spm + ide_libs
+#   caret_suite_full : caret, caret_suite, cs, smux, ide, editor, svim, devhub, spm,
+#                      simple_browser + ide_libs
+#   simple_browser : headless Simple Browser CLI (text/json render; --open is opt-in)
 #   ide_libs      : libsimple_editor, libsimple_gui, libsimple_skia,
 #                   libsimple_tooling_kernel, libsimple_smux
 #   macos_sandbox : macos_sandbox_worker, macos_sandbox_host
@@ -38,9 +40,9 @@ DEVHUB_TOOLS="devhub"
 CARET_DEVHUB_TOOLS="caret,caret_suite,cs,devhub"
 IDE_LIB_TOOLS="libsimple_editor,libsimple_gui,libsimple_skia,libsimple_tooling_kernel,libsimple_smux"
 CARET_SUITE_TOOLS="caret_suite,cs"
-CARET_SUITE_FULL_TOOLS="caret,caret_suite,cs,smux,ide,editor,svim,devhub,spm,$IDE_LIB_TOOLS"
+CARET_SUITE_FULL_TOOLS="caret,caret_suite,cs,smux,ide,editor,svim,devhub,spm,simple_browser,$IDE_LIB_TOOLS"
 MACOS_SANDBOX_TOOLS="macos_sandbox_worker,macos_sandbox_host"
-ALL_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli,caret,caret_suite,cs,smux,ide,editor,svim,devhub,spm,$IDE_LIB_TOOLS"
+ALL_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli,caret,caret_suite,cs,smux,ide,editor,svim,devhub,spm,simple_browser,$IDE_LIB_TOOLS"
 
 usage() {
   cat <<'EOF'
@@ -55,7 +57,7 @@ Options:
   --simple-rc-tag <tag>      Simple RC tag that supplied --compiler (recorded in receipt)
   --out <dir>                Output directory for bin/, logs/, receipt.sdn
   --source-root <dir>        Repository root (default: script repo root)
-  --tools <spec>             all (default) | core | mcp | caret | devhub | caret_devhub | caret_suite | caret_suite_full | ide_libs | macos_sandbox | comma-separated tool names
+  --tools <spec>             all (default) | core | mcp | caret | devhub | caret_devhub | caret_suite | caret_suite_full | ide_libs | macos_sandbox | comma-separated tool names (e.g. simple_browser)
   --composition <spec>       auto (default -> core-host-slim if present) | core-host-slim | default
   --variant <mode>           release (default) | debug
   --link-mode <mode>         Link mode: one-binary (default) | dynlib | static
@@ -385,6 +387,17 @@ resolve_tool() {
         TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim"
       else
         TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only"
+      fi
+      ;;
+    simple_browser)
+      # Backend-only by default: text/json render needs no window; the winit
+      # GUI library is dlopen'd only for --open.
+      TOOL_ENTRY="src/app/browser/main.spl"
+      TOOL_KIND="cli"
+      if [ "$COMPOSITION" = "core-host-slim" ]; then
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim src/os"
+      else
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only src/os"
       fi
       ;;
     libsimple_editor)
@@ -724,6 +737,7 @@ run_selftest() {
   _dry_mac=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/mac" --tools all --dry-run)
   printf '%s\n' "$_dry_mac" | grep -Fq 'TARGET_TRIPLE=aarch64-apple-darwin' || { echo "SELFTEST FAIL: missing darwin-arm64 triple" >&2; exit 1; }
   printf '%s\n' "$_dry_mac" | grep -Fq 'TOOL_ARTIFACT=t32_mcp' || { echo "SELFTEST FAIL: missing t32_mcp" >&2; exit 1; }
+  printf '%s\n' "$_dry_mac" | grep -Fqx 'TOOL_ARTIFACT=simple_browser' || { echo "SELFTEST FAIL: missing simple_browser in all" >&2; exit 1; }
   _dry_caret=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/caret" --tools caret --dry-run)
   printf '%s\n' "$_dry_caret" | grep -Fq 'TARGET_TRIPLE=aarch64-apple-darwin' || { echo "SELFTEST FAIL: missing darwin-arm64 triple for caret" >&2; exit 1; }
   printf '%s\n' "$_dry_caret" | grep -Fq 'CACHE_SCOPE=tools-darwin-arm64-release' || { echo "SELFTEST FAIL: missing shared cache scope" >&2; exit 1; }
@@ -769,6 +783,11 @@ run_selftest() {
   printf '%s\n' "$_dry_cs_full" | grep -Fqx 'TOOL_ARTIFACT=ide' || { echo "SELFTEST FAIL: missing ide in caret_suite_full" >&2; exit 1; }
   printf '%s\n' "$_dry_cs_full" | grep -Fqx 'TOOL_ARTIFACT=editor' || { echo "SELFTEST FAIL: missing editor in caret_suite_full" >&2; exit 1; }
   printf '%s\n' "$_dry_cs_full" | grep -Fqx 'TOOL_ARTIFACT=svim' || { echo "SELFTEST FAIL: missing svim in caret_suite_full" >&2; exit 1; }
+  printf '%s\n' "$_dry_cs_full" | grep -Fqx 'TOOL_ARTIFACT=simple_browser' || { echo "SELFTEST FAIL: missing simple_browser in caret_suite_full" >&2; exit 1; }
+  printf '%s\n' "$_dry_cs_full" | grep -Fqx 'TOOL_EXTRA_SOURCES=simple_browser:src/compositions/cuda_disabled src/compositions/core_host_slim src/os' || { echo "SELFTEST FAIL: missing core_host_slim + src/os for simple_browser" >&2; exit 1; }
+  _dry_browser=$(sh "$0" --platform windows-x86_64-msvc --compiler /bin/true --out "$_st_tmp/browser" --tools simple_browser --dry-run)
+  printf '%s\n' "$_dry_browser" | grep -Fqx 'TOOL_ARTIFACT=simple_browser.exe' || { echo "SELFTEST FAIL: missing simple_browser.exe" >&2; exit 1; }
+  [ -f "$DEFAULT_SOURCE_ROOT/src/app/browser/main.spl" ] || { echo "SELFTEST FAIL: simple_browser entry src/app/browser/main.spl is missing" >&2; exit 1; }
   printf '%s\n' "$_dry_cs_full" | grep -Fqx 'TOOL_ARTIFACT=libsimple_editor.a' || { echo "SELFTEST FAIL: missing libsimple_editor.a in caret_suite_full" >&2; exit 1; }
   printf '%s\n' "$_dry_cs_full" | grep -Fqx 'TOOL_ARTIFACT=libsimple_smux.a' || { echo "SELFTEST FAIL: missing libsimple_smux.a in caret_suite_full" >&2; exit 1; }
   _dry_idelib=$(sh "$0" --platform windows-x86_64-msvc --compiler /bin/true --out "$_st_tmp/idelib" --tools ide_libs --dry-run)
@@ -846,7 +865,7 @@ EOF
   grep -Fqx 'tool_ok_count: 2' "$_end" && grep -Fqx 'tool_fail_count: 0' "$_end" &&
     grep -Fqx 'tool_total_count: 2' "$_end" && grep -Fqx 'overall_status: ok' "$_end" || {
     echo "SELFTEST FAIL: completed receipt must report 2 of 2 tools, ok" >&2; exit 1; }
-  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 27 tools/libs + dry-run + darwin env + per-tool receipt verified)"
+  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 28 tools/libs + dry-run + darwin env + per-tool receipt verified)"
   exit 0
 }
 
