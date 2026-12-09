@@ -2,8 +2,9 @@
 # Inter-Location Stock Transfers — move inventory between locations
 
 Lane W22-C of the Simple Enterprise Suite. A stock-transfer vertical layered on
-the durable enterprise store, complementing `enterprise_inventory/inventory.spl`:
-it moves physical stock between warehouses/locations as a two-phase event log.
+the inventory owner (`enterprise_inventory/inventory.spl`, registry row
+`inventory_stock`): it moves physical stock between warehouses/locations in
+two phases and keeps NO stock ledger of its own.
 
     seed (stock-in) -> dispatch (in-transit) -> receive (arrived)
 
@@ -11,41 +12,38 @@ Every write runs the frozen guarded sequence over the durable store:
 
     session -> rbac -> domain validation -> idempotency -> effects in one UoW
 
-## Storage model — insert-only signed movements + derive on read
+## Storage model — the inventory owner's ledger
 
-A single insert-only table `xfer_moves` holds one signed row per movement; a
-transfer's identity/route lives in the insert-only `xfer_transfers` table (one
-immutable row, written at dispatch). There is NO UPDATE anywhere: per-location
-on-hand and transfer status are pure-Simple folds over these rows (the
-interpreter sqlite emulation is non-ACID and ignores WHERE — durable claims
-rest on the file backend; see the store's backend-honesty docstring). Reasons
-partition the ledger:
+Each phase is one issue/receipt pair written through the owner's `stock_move`
+seam inside the command's unit of work:
 
-- `xfer-seed`     (+qty) — guarded initial stock-in at a location.
-- `xfer-dispatch` (−qty) — decrements the SOURCE location; marks in-transit.
-- `xfer-receive`  (+qty) — increments the DESTINATION location; marks received.
+- seed     — `stock_receive` at the location (an inventory receipt).
+- dispatch — `stock_move` source -> `in-transit:<destination>` under ref
+  `xfer:<transfer_id>:dispatch`.
+- receive  — `stock_move` `in-transit:<destination>` -> destination under ref
+  `xfer:<transfer_id>:receive`.
 
-Derived per (tenant, sku, location):
+Per-location on-hand IS the owner's `stock_on_hand`; the transfer's route and
+status are read back from the owner with `stock_move_route`:
 
-    location_on_hand = sum(delta) over all reasons for that location
-
-A transfer's status folds over its own `xfer_moves` rows:
-
-    "" (unknown) -> in-transit (a dispatch move) -> received (a receive move)
+    "" (unknown) -> in-transit (dispatch pair complete) -> received (receive pair complete)
 
 ## Two-phase invariants
 
 - Source is decremented at DISPATCH; destination is incremented only at RECEIVE.
-- Between dispatch and receive the moved quantity is "in transit" — counted at
-  neither location — so total on-hand across locations dips by qty mid-flight
-  and is RESTORED exactly on receive: a completed transfer conserves the grand
-  total on-hand across all locations.
-- `transfer_dispatch` denies the closed-set reason `insufficient-stock` when
-  qty exceeds the source location's on-hand (state-dependent: gated on
-  not-replayed, like inventory's over-reserve check).
+- Between dispatch and receive the moved quantity sits at the inventory
+  location `in-transit:<destination>` — counted at neither endpoint, never
+  lost — and a completed transfer conserves the tenant's total on-hand.
+- `transfer_dispatch` denies `insufficient-stock` when qty exceeds the
+  source's AVAILABLE stock (on-hand minus reservations: reserved goods stay).
 - `transfer_receive` denies `invalid-transition` unless the transfer is
   currently `in-transit` — receiving before dispatch (unknown) or receiving
   twice (already received) both fail with NO effect.
+- Idempotent on the transfer id: a dispatch of a known transfer id under a
+  fresh key with the same route (sku, qty, from, to) is accepted with no
+  second effect — completing a pair a fault left half-written — and with a
+  different route is denied `invalid-transition`.
+- A user location may not start with `in-transit:` (`invalid-record`).
 
 ## RBAC — frozen `procurement` role reused via a LOCAL gate
 
@@ -63,30 +61,107 @@ imports `std.common.crypto.sha256` directly (cross-OS rule, one codebase).
 """
 
 use std.nogc_sync_mut.enterprise_store.store.{
-    EnterpriseStore, store_migrate, store_rows, store_insert_row,
-    uow_begin, uow_commit, uow_rollback
+    EnterpriseStore, store_rows, uow_begin, uow_commit, uow_rollback
 }
+use std.nogc_sync_mut.io.sqlite_sffi.{SqliteRow, sqlite_row_get}
 use std.nogc_sync_mut.enterprise_store.records.{
     idempotency_seen, idempotency_result, idempotency_record,
     outbox_append, audit_append
 }
-use std.nogc_sync_mut.io.sqlite_sffi.{sqlite_row_get}
 use std.nogc_sync_mut.enterprise_sale.foundation.{
     TenantContext, ActorContext, SessionContext,
     CommandEnvelope, CommandResult,
     accepted, denied, session_valid
 }
+use std.nogc_sync_mut.enterprise_inventory.inventory.{
+    inv_setup, stock_on_hand, stock_available, stock_receive,
+    stock_receive_ref, stock_move, stock_move_route,
+    inv_reserved_location, inv_transit_location
+}
 
-# =============================================================================
-# Schema — insert-only signed movements + immutable transfer route rows
-# =============================================================================
-
+# xfer_setup prepares the inventory owner's ledger, which transfers post into,
+# and imports any rows a store still holds in the retired private transfer
+# ledger (see xfer_legacy_import). False when either step fails — a store
+# whose legacy rows cannot be imported is never opened as if they were gone.
 fn xfer_setup(store: EnterpriseStore) -> bool:
-    var ok = store_migrate(store, "xfer_001_moves",
-        "CREATE TABLE IF NOT EXISTS xfer_moves (id INTEGER PRIMARY KEY, tenant_id TEXT, transfer_id TEXT, sku TEXT, location TEXT, delta TEXT, reason TEXT)")
-    ok = ok and store_migrate(store, "xfer_002_transfers",
-        "CREATE TABLE IF NOT EXISTS xfer_transfers (id INTEGER PRIMARY KEY, tenant_id TEXT, transfer_id TEXT, sku TEXT, qty TEXT, from_loc TEXT, to_loc TEXT)")
-    ok
+    if not inv_setup(store):
+        return false
+    xfer_legacy_import(store) == ""
+
+# =============================================================================
+# Legacy import — the retired private ledger (`xfer_moves` / `xfer_transfers`)
+# =============================================================================
+
+# xfer_legacy_import replays a store's legacy transfer rows into the inventory
+# owner, in ledger (id) order, in one unit of work:
+#
+#   xfer-seed     (+qty at L)      -> receipt at L        (ref legacy-xfer:<row id>)
+#   xfer-dispatch (-qty at from)   -> move from -> in-transit:<to>  (ref xfer:<T>:dispatch)
+#   xfer-receive  (+qty at to)     -> move in-transit:<to> -> to    (ref xfer:<T>:receive)
+#
+# so per-location on-hand, in-transit stock and every transfer's status and
+# route survive. Idempotent with no marker table: each row lands under its own
+# ref and the owner's seams write nothing for a ref already carrying exactly
+# that movement, so a re-run (or a run resuming a partial import on the
+# non-ACID file backend) adds nothing. Returns "" on success (including a
+# store with no legacy rows), else an error naming the rows that could not be
+# imported. Every row is validated before the first write; a seam refusal
+# during the write (e.g. a legacy dispatch above stock the inventory owner
+# has since reserved) rolls back and names that row — fail closed, never
+# dropped.
+fn xfer_legacy_import(store: EnterpriseStore) -> text:
+    val moves = store_rows(store, "xfer_moves", "id, tenant_id, transfer_id, sku, location, delta, reason")
+    if moves.len() == 0:
+        return ""
+    val routes = store_rows(store, "xfer_transfers", "id, tenant_id, transfer_id, sku, qty, from_loc, to_loc")
+    var bad: [text] = []
+    for row in moves:
+        val reason = sqlite_row_get(row, "reason")
+        val tag = "xfer_moves#" + sqlite_row_get(row, "id") + "(" + reason + ")"
+        if reason == "xfer-dispatch" or reason == "xfer-receive":
+            if _legacy_to_loc(routes, sqlite_row_get(row, "tenant_id"), sqlite_row_get(row, "transfer_id")) == "":
+                bad.push(tag + ":no-route")
+        elif reason != "xfer-seed":
+            bad.push(tag + ":unknown-reason")
+    if bad.len() > 0:
+        return "legacy-xfer-unimportable: " + bad.join(", ")
+    uow_begin(store)
+    for row in moves:
+        if not _legacy_import_row(store, routes, row):
+            uow_rollback(store)
+            return "legacy-xfer-unimportable: xfer_moves#" + sqlite_row_get(row, "id") + "(" + sqlite_row_get(row, "reason") + "):refused-by-inventory"
+    uow_commit(store)
+    ""
+
+# _legacy_to_loc finds a legacy transfer's destination ("" when unknown).
+fn _legacy_to_loc(routes: [SqliteRow], tenant_id: text, transfer_id: text) -> text:
+    for r in routes:
+        if sqlite_row_get(r, "tenant_id") == tenant_id and sqlite_row_get(r, "transfer_id") == transfer_id:
+            return sqlite_row_get(r, "to_loc")
+    ""
+
+fn _legacy_import_row(store: EnterpriseStore, routes: [SqliteRow], row: SqliteRow) -> bool:
+    val tenant_id = sqlite_row_get(row, "tenant_id")
+    val transfer_id = sqlite_row_get(row, "transfer_id")
+    val sku = sqlite_row_get(row, "sku")
+    val location = sqlite_row_get(row, "location")
+    val delta = int(sqlite_row_get(row, "delta"))
+    val reason = sqlite_row_get(row, "reason")
+    if reason == "xfer-seed":
+        return stock_receive_ref(store, tenant_id, sku, location, delta, "legacy-xfer:" + sqlite_row_get(row, "id"))
+    val to_loc = _legacy_to_loc(routes, tenant_id, transfer_id)
+    if reason == "xfer-dispatch":
+        return stock_move(store, tenant_id, sku, location, _transit_loc(to_loc), 0 - delta, _dispatch_ref(transfer_id))
+    stock_move(store, tenant_id, sku, _transit_loc(to_loc), location, delta, _receive_ref(transfer_id))
+
+fn _transit_loc(to_loc: text) -> text:
+    inv_transit_location(to_loc)
+
+fn _dispatch_ref(transfer_id: text) -> text:
+    "xfer:" + transfer_id + ":dispatch"
+
+fn _receive_ref(transfer_id: text) -> text:
+    "xfer:" + transfer_id + ":receive"
 
 # =============================================================================
 # Local RBAC gate — reuse the frozen `procurement` role (no new grant)
@@ -103,105 +178,94 @@ fn transfer_role_allows(role: text, action: text) -> bool:
     false
 
 # =============================================================================
-# Derived reads (pure-Simple filtering + fold; see module docstring)
+# Reads — all through the inventory owner
 # =============================================================================
 
-# location_on_hand: physical stock currently AT a (tenant, sku, location) =
-# sum of every signed movement delta recorded against that location.
+# location_on_hand: physical stock currently AT a (tenant, sku, location), as
+# the inventory owner counts it.
 fn location_on_hand(store: EnterpriseStore, tenant_id: text, sku: text, location: text) -> i64:
-    var total: i64 = 0
-    val rows = store_rows(store, "xfer_moves", "id, tenant_id, transfer_id, sku, location, delta, reason")
-    for row in rows:
-        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "sku") == sku and sqlite_row_get(row, "location") == location:
-            total = total + int(sqlite_row_get(row, "delta"))
-    total
+    stock_on_hand(store, tenant_id, sku, location)
 
-# transfer_status folds a transfer's movement rows to its current phase:
-# "" (unknown) -> in-transit (dispatch move) -> received (receive move).
+# transfer_status: "" (unknown) -> in-transit (dispatch pair complete) ->
+# received (receive pair complete). A half-written pair is not yet that phase;
+# retrying the command completes it.
 fn transfer_status(store: EnterpriseStore, tenant_id: text, transfer_id: text) -> text:
-    var status = ""
-    val rows = store_rows(store, "xfer_moves", "id, tenant_id, transfer_id, sku, location, delta, reason")
-    for row in rows:
-        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "transfer_id") == transfer_id:
-            val reason = sqlite_row_get(row, "reason")
-            if reason == "xfer-dispatch":
-                status = "in-transit"
-            elif reason == "xfer-receive":
-                status = "received"
-    status
+    val rcv = stock_move_route(store, tenant_id, _receive_ref(transfer_id))
+    if rcv.1 >= 0 and rcv.2 != "" and rcv.3 != "":
+        return "received"
+    val dsp = stock_move_route(store, tenant_id, _dispatch_ref(transfer_id))
+    if dsp.1 >= 0 and dsp.2 != "" and dsp.3 != "":
+        return "in-transit"
+    ""
 
-# transfer_route returns (sku, qty, from_loc, to_loc) for a transfer; qty -1
-# signals an unknown transfer (no dispatch row was ever written).
+# transfer_route returns (sku, qty, from_loc, to_loc) for a dispatched
+# transfer; qty -1 signals an unknown transfer (no complete dispatch pair).
 fn transfer_route(store: EnterpriseStore, tenant_id: text, transfer_id: text) -> (text, i64, text, text):
-    val rows = store_rows(store, "xfer_transfers", "id, tenant_id, transfer_id, sku, qty, from_loc, to_loc")
-    for row in rows:
-        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "transfer_id") == transfer_id:
-            return (sqlite_row_get(row, "sku"), int(sqlite_row_get(row, "qty")), sqlite_row_get(row, "from_loc"), sqlite_row_get(row, "to_loc"))
-    ("", -1, "", "")
+    val dsp = stock_move_route(store, tenant_id, _dispatch_ref(transfer_id))
+    if dsp.1 < 0 or dsp.2 == "" or dsp.3 == "":
+        return ("", -1, "", "")
+    (dsp.0, dsp.1, dsp.2, dsp.3.substring(_transit_loc("").len()))
 
 # =============================================================================
 # Guarded commands (frozen sequence: session -> rbac -> validation ->
 # idempotency -> effects in one unit of work)
 # =============================================================================
 
-# stock_seed: guarded initial stock-in at a location (+qty).
+# stock_seed: guarded initial stock-in at a location — an inventory receipt.
 fn stock_seed(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, location: text, sku: text, qty: i64) -> CommandResult:
     if not session_valid(session, tenant, who):
         return denied("invalid-session", sku)
     if not transfer_role_allows(who.role, "transfer.stock.seed"):
         return denied("forbidden", sku)
-    if sku == "" or location == "" or qty <= 0:
+    if sku == "" or location == "" or inv_reserved_location(location) or qty <= 0:
         return denied("invalid-record", sku)
-    if idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key):
-        return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
-    val ref = sku + "@" + location
-    uow_begin(store)
-    store_insert_row(store,
-        "INSERT INTO xfer_moves (tenant_id, transfer_id, sku, location, delta, reason) VALUES (?, ?, ?, ?, ?, ?)",
-        [tenant.tenant_id, "seed", sku, location, "{qty}", "xfer-seed"])
-    outbox_append(store, tenant.tenant_id, "transfer.stock.seeded", ref + ":{qty}")
-    audit_append(store, tenant.tenant_id, who.actor_id, "transfer.stock.seed", ref + ":{qty}")
-    idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, ref)
-    uow_commit(store)
-    accepted(ref)
+    stock_receive(store, session, tenant, who, envelope, sku, location, qty)
 
-# transfer_dispatch: phase one — decrement the SOURCE location and mark the
-# transfer in-transit. Denies `insufficient-stock` when qty exceeds the source
-# location's on-hand (state-dependent, gated on not-replayed).
+# transfer_dispatch: phase one — move qty from the SOURCE into
+# `in-transit:<destination>` through the inventory owner. Denies
+# `insufficient-stock` when qty exceeds the source's available stock.
 fn transfer_dispatch(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, transfer_id: text, sku: text, qty: i64, from_loc: text, to_loc: text) -> CommandResult:
     if not session_valid(session, tenant, who):
         return denied("invalid-session", transfer_id)
     if not transfer_role_allows(who.role, "transfer.stock.dispatch"):
         return denied("forbidden", transfer_id)
-    if transfer_id == "" or sku == "" or from_loc == "" or to_loc == "" or from_loc == to_loc or qty <= 0:
+    if transfer_id == "" or sku == "" or from_loc == "" or to_loc == "" or from_loc == to_loc or qty <= 0 or inv_reserved_location(from_loc) or inv_reserved_location(to_loc):
         return denied("invalid-record", transfer_id)
-    # The over-transfer check is state-DEPENDENT: source on-hand shrinks by this
-    # command's own effect, so re-judging it on a replay would deny an
-    # already-accepted command. Feasibility is asked only of a command not
-    # already recorded (frozen order: session -> rbac -> validation ->
-    # idempotency).
-    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
-    if not replayed and qty > location_on_hand(store, tenant.tenant_id, sku, from_loc):
-        return denied("insufficient-stock", "over-transfer:" + transfer_id + ":" + sku + "@" + from_loc + ":on_hand={location_on_hand(store, tenant.tenant_id, sku, from_loc)}:got={qty}")
-    if replayed:
+    if idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key):
         return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
+    val transit = _transit_loc(to_loc)
+    # Idempotent on the transfer id: a recorded dispatch must be exactly this
+    # route; its present half is not re-issued, and feasibility is not
+    # re-judged (the source already shrank by this transfer's own effect).
+    val prior = stock_move_route(store, tenant.tenant_id, _dispatch_ref(transfer_id))
+    if prior.1 >= 0:
+        if prior.0 != sku or prior.1 != qty or (prior.2 != "" and prior.2 != from_loc) or (prior.3 != "" and prior.3 != transit):
+            return denied("invalid-transition", transfer_id + ":" + transfer_status(store, tenant.tenant_id, transfer_id))
+    else:
+        val available = stock_available(store, tenant.tenant_id, sku, from_loc)
+        if qty > available:
+            val on_hand = stock_on_hand(store, tenant.tenant_id, sku, from_loc)
+            val reserved = on_hand - available
+            val ref = "over-transfer:" + transfer_id + ":" + sku + "@" + from_loc + ":on_hand={on_hand}"
+            if reserved == 0:
+                return denied("insufficient-stock", ref + ":got={qty}")
+            return denied("insufficient-stock", ref + ":reserved={reserved}:got={qty}")
+    val was_complete = prior.1 >= 0 and prior.2 != "" and prior.3 != ""
     uow_begin(store)
-    store_insert_row(store,
-        "INSERT INTO xfer_transfers (tenant_id, transfer_id, sku, qty, from_loc, to_loc) VALUES (?, ?, ?, ?, ?, ?)",
-        [tenant.tenant_id, transfer_id, sku, "{qty}", from_loc, to_loc])
-    store_insert_row(store,
-        "INSERT INTO xfer_moves (tenant_id, transfer_id, sku, location, delta, reason) VALUES (?, ?, ?, ?, ?, ?)",
-        [tenant.tenant_id, transfer_id, sku, from_loc, "-{qty}", "xfer-dispatch"])
-    outbox_append(store, tenant.tenant_id, "transfer.stock.dispatched", transfer_id + ":" + sku + ":{qty}")
-    audit_append(store, tenant.tenant_id, who.actor_id, "transfer.stock.dispatch", transfer_id + ":{qty}")
+    if not stock_move(store, tenant.tenant_id, sku, from_loc, transit, qty, _dispatch_ref(transfer_id)):
+        uow_rollback(store)
+        return denied("insufficient-stock", "move-refused:" + transfer_id + ":" + sku + "@" + from_loc + ":got={qty}")
+    if not was_complete:
+        outbox_append(store, tenant.tenant_id, "transfer.stock.dispatched", transfer_id + ":" + sku + ":{qty}")
+        audit_append(store, tenant.tenant_id, who.actor_id, "transfer.stock.dispatch", transfer_id + ":{qty}")
     idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, transfer_id)
     uow_commit(store)
     accepted(transfer_id)
 
-# transfer_receive: phase two — increment the DESTINATION location and mark the
-# transfer received. Denies `invalid-transition` unless the transfer is
-# currently in-transit (receive-before-dispatch or double-receive), with NO
-# effect. The route (sku/qty/to_loc) is read from the immutable transfer row.
+# transfer_receive: phase two — move the in-transit quantity into the
+# DESTINATION through the inventory owner. Denies `invalid-transition` unless
+# the transfer is currently in-transit (receive-before-dispatch or
+# double-receive), with NO effect. The route is read back from the owner.
 fn transfer_receive(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, transfer_id: text) -> CommandResult:
     if not session_valid(session, tenant, who):
         return denied("invalid-session", transfer_id)
@@ -209,27 +273,22 @@ fn transfer_receive(store: EnterpriseStore, session: SessionContext, tenant: Ten
         return denied("forbidden", transfer_id)
     if transfer_id == "":
         return denied("invalid-record", transfer_id)
-    # The in-transit -> received transition is state-DEPENDENT (received is this
-    # command's own effect), so it is asked only of a command not already
-    # recorded; a replay returns the recorded result. An unknown transfer (never
-    # dispatched) and an already-received one are BOTH invalid-transition.
-    val status = transfer_status(store, tenant.tenant_id, transfer_id)
-    val replayed = idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key)
-    if not replayed and status != "in-transit":
-        return denied("invalid-transition", transfer_id + ":" + status)
-    if replayed:
+    if idempotency_seen(store, tenant.tenant_id, envelope.idempotency_key):
         return CommandResult(ok: true, reason: "duplicate-key", detail: idempotency_result(store, tenant.tenant_id, envelope.idempotency_key))
+    val status = transfer_status(store, tenant.tenant_id, transfer_id)
+    if status != "in-transit":
+        return denied("invalid-transition", transfer_id + ":" + status)
     val route = transfer_route(store, tenant.tenant_id, transfer_id)
     uow_begin(store)
-    store_insert_row(store,
-        "INSERT INTO xfer_moves (tenant_id, transfer_id, sku, location, delta, reason) VALUES (?, ?, ?, ?, ?, ?)",
-        [tenant.tenant_id, transfer_id, route.0, route.3, "{route.1}", "xfer-receive"])
+    if not stock_move(store, tenant.tenant_id, route.0, _transit_loc(route.3), route.3, route.1, _receive_ref(transfer_id)):
+        uow_rollback(store)
+        return denied("invalid-transition", transfer_id + ":" + status)
     outbox_append(store, tenant.tenant_id, "transfer.stock.received", transfer_id + ":" + route.0 + ":{route.1}")
     audit_append(store, tenant.tenant_id, who.actor_id, "transfer.stock.receive", transfer_id + ":{route.1}")
     idempotency_record(store, tenant.tenant_id, envelope.idempotency_key, transfer_id)
     uow_commit(store)
     accepted(transfer_id)
 
-export xfer_setup, transfer_role_allows
+export xfer_setup, xfer_legacy_import, transfer_role_allows
 export location_on_hand, transfer_status, transfer_route
 export stock_seed, transfer_dispatch, transfer_receive
