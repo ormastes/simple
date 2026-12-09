@@ -1,7 +1,10 @@
 # DomCapabilityContext: typed DOM operations with an authority check and
 # incremental mutation records, shared by page-script engines.
-use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode, BeDomEvent}
 use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id, be_dom_get_attr, be_dom_has_attr, be_dom_get_text_content}
+use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{
+    DomDocumentGeneration, dom_identity_index_build
+}
 use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
 use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
 use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{
@@ -9,6 +12,9 @@ use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{
     DOM_OP_GET_ATTRIBUTE, DOM_OP_SET_ATTRIBUTE, DOM_OP_REMOVE_ATTRIBUTE,
     DOM_OP_GET_TEXT, DOM_OP_SET_TEXT, DOM_OP_INSERT_CHILD, DOM_OP_REMOVE_CHILD,
     DOM_AUTHORITY_READ, DOM_AUTHORITY_MUTATE, dom_op_authority
+}
+use std.gc_async_mut.gpu.browser_engine.script.script_host.{
+    ScriptHost, script_host_apply_event_action
 }
 use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
 
@@ -462,3 +468,63 @@ describe "DomCapabilityContext refuses an insert that would make a cycle":
         expect(next.children.len()).to_equal(2)
         expect(ctx.denied).to_equal("HierarchyRequestError: appendChild")
         expect(ctx.mutations.len()).to_equal(0)
+
+describe "ScriptHost routes event actions through DomCapabilityContext":
+    it "records mutations when ScriptHost delivers deterministic listener actions":
+        var box = BeDomNode.element_with_id(2, "div")
+        box.set_attr("id", "box")
+        box.add_event_listener("click", "set-attr:data-hit=yes")
+        box.add_event_listener("click", "add-class:active")
+        box.add_event_listener("click", "set-text:updated")
+        var root = BeDomNode.element_with_id(1, "body")
+        root.add_child(box)
+        val gen = DomDocumentGeneration.create(1).unwrap()
+        val index = dom_identity_index_build(root, gen).unwrap()
+        val route = index.route_for_author_id("box").unwrap()
+        var host = ScriptHost.new()
+        expect(host.install_document_state(root, index, gen)).to_equal(true)
+        val res = host.inject_dom_event_route(route, BeDomEvent.create("click", "", true, true))
+        expect(res.is_ok()).to_equal(true)
+        expect(host.dom_dirty()).to_equal(true)
+        val updated = be_dom_find_by_id(host.dom_root(), "box").unwrap()
+        expect(be_dom_get_attr(updated, "data-hit")).to_equal("yes")
+        expect(be_dom_get_attr(updated, "class")).to_equal("active")
+        expect(be_dom_get_text_content(updated)).to_equal("updated")
+        val muts = host.dom_ctx().mutations
+        expect(muts.len()).to_equal(3)
+        expect(muts[0].op_id).to_equal(DOM_OP_SET_ATTRIBUTE)
+        expect(muts[0].name).to_equal("data-hit")
+        expect(muts[1].op_id).to_equal(DOM_OP_SET_ATTRIBUTE)
+        expect(muts[1].name).to_equal("class")
+        expect(muts[2].op_id).to_equal(DOM_OP_SET_TEXT)
+
+    it "stops ScriptHost event mutations under read-only capability and leaves DOM unchanged":
+        var box = BeDomNode.element_with_id(2, "div")
+        box.set_attr("id", "box")
+        box.add_event_listener("click", "set-attr:data-hit=yes")
+        var root = BeDomNode.element_with_id(1, "body")
+        root.add_child(box)
+        val gen = DomDocumentGeneration.create(1).unwrap()
+        val index = dom_identity_index_build(root, gen).unwrap()
+        val route = index.route_for_author_id("box").unwrap()
+        var host = ScriptHost.new()
+        expect(host.install_document_state(root, index, gen)).to_equal(true)
+        host.set_dom_capabilities(DomCapabilitySet.read_only())
+        val res = host.inject_dom_event_route(route, BeDomEvent.create("click", "", true, true))
+        expect(res.is_err()).to_equal(true)
+        expect(host.dom_dirty()).to_equal(false)
+        expect(host.dom_ctx().mutations.len()).to_equal(0)
+        expect(be_dom_has_attr(be_dom_find_by_id(host.dom_root(), "box").unwrap(), "data-hit")).to_equal(false)
+
+    it "preserves script_host_apply_event_action behavior for attrs, classes, and text":
+        var node = BeDomNode.element("div")
+        node = script_host_apply_event_action(node, "set-attr:role=button")
+        expect(be_dom_get_attr(node, "role")).to_equal("button")
+        node = script_host_apply_event_action(node, "toggle-class:open")
+        expect(be_dom_get_attr(node, "class")).to_equal("open")
+        node = script_host_apply_event_action(node, "toggle-class:open")
+        expect(be_dom_get_attr(node, "class")).to_equal("")
+        node = script_host_apply_event_action(node, "remove-attr:role")
+        expect(be_dom_has_attr(node, "role")).to_equal(false)
+        node = script_host_apply_event_action(node, "set-text:hello")
+        expect(be_dom_get_text_content(node)).to_equal("hello")

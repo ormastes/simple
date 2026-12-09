@@ -26,6 +26,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub const FATAL_TRAP: i64 = 0;
 /// `before_fatal_memory`: an allocation size the caller cannot have.
 pub const FATAL_MEMORY: i64 = 1;
+/// `before_fatal_div_zero`: integer division or modulo by zero.
+pub const FATAL_DIV_ZERO: i64 = 2;
 
 /// Units of work between two polls in `Poller`.
 pub const POLL_INTERVAL: u32 = 4096;
@@ -163,6 +165,13 @@ pub fn before_fatal() {
 #[inline]
 pub fn before_fatal_memory() {
     call_fatal(FATAL_MEMORY);
+}
+
+/// Call before ending the process because of integer division or modulo by
+/// zero. Inside the sandbox this leaves with `TRAP_DIV_ZERO`.
+#[inline]
+pub fn before_fatal_div_zero() {
+    call_fatal(FATAL_DIV_ZERO);
 }
 
 /// Leave the sandbox if the running task is past its deadline. A no-op on a
