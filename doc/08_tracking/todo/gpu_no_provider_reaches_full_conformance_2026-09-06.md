@@ -22,3 +22,9 @@ and `device_timestamps_available=true` backed by real externs, a conformance rep
 ```
 ts_avail=true;ts_begin=1467338880860288;ts_end=1467339018776544;device=NVIDIA GB10;qualifies=true;profile=gpu_scene_static_pool;phase=gpu_finished;terminal=false;reason=0;missing=0;semantic=none;data=none;autonomy=none;assurance=none;proven=true
 ```
+
+## 2026-12-09 Apple M4 Native Verification
+
+- Metal (`build/sffi/libspl_metal.dylib`, SHA-256 `07215bfe5ea95898ecfe81261936b17ab1af1b790797f36d44f2021fba2f264a`) now reaches `grade=full` on Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `25F71`) in `./tmp/w3_metal_native_verify` (SHA-256 `4c1a0fd5df769b6cb17c01320f69906fa0632643fc8910aed9a923612036f680`):
+  `[1] probe available=true device=Apple M4 type=metal3 id=4294968225 phases=true fence=true ts=true grade=full` (`FAILURES=0`).
+- `gpu_provider_probes_spec.spl`: `6/6 ok` in direct interpret mode (`EXIT=0`). DirectX seams remain marked with their existing TODOs.
