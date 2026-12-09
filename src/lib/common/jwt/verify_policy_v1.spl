@@ -1,0 +1,75 @@
+# Algorithm-neutral JWT compact framing, policy and trusted JWKS selection.
+# The owning verifier supplies only its existing algorithm-specific signature check.
+use std.common.jwt.decode.{split_token, json_parse_object}
+use std.common.jwt.claims.{get_claim}
+use std.common.jwt.encode.{base64url_decode, base64url_decode_to_bytes}
+use std.common.jwt.jwks.{JwkEntryV1, parse_jwks_json}
+
+fn _alg_allowed(alg: text, allowed_algs: [text]) -> bool:
+    if alg == "" or alg == "none" or alg == "None" or alg == "NONE":
+        return false
+    for a in allowed_algs:
+        if a == alg:
+            return true
+    false
+
+pub fn verify_jwk_metadata_v1(entry: JwkEntryV1, alg: text) -> Result<(), text>:
+    if entry.alg != "" and entry.alg != alg:
+        return Err("JWK alg '{entry.alg}' mismatches token alg '{alg}'")
+    if entry.use_claim != "" and entry.use_claim != "sig":
+        return Err("JWK use '{entry.use_claim}' is not 'sig'")
+
+    Ok(())
+
+pub fn verify_jwt_with_jwks_policy_v1(
+    token: text,
+    jwks_json: text,
+    allowed_algs: [text],
+    verify_entry: fn(text, [u8], text, JwkEntryV1) -> Result<bool, text>
+) -> Result<text, text>:
+    val parts = split_token(token)
+    if parts.len() != 3:
+        return Err("malformed JWT: expected 3 dot-separated parts")
+    val header_b64 = parts[0]
+    val payload_b64 = parts[1]
+    val sig_b64 = parts[2]
+    if header_b64 == "" or payload_b64 == "" or sig_b64 == "":
+        return Err("malformed JWT: empty segment")
+
+    val header_json = base64url_decode(header_b64)
+    val header_pairs = json_parse_object(header_json)
+    if header_pairs.len() == 0:
+        return Err("malformed JWT header")
+
+    # Never fetch or trust caller-supplied key URLs (RFC 8725)
+    if get_claim(header_pairs, "jku") != "" or get_claim(header_pairs, "x5u") != "":
+        return Err("untrusted remote JWK URL claims (jku/x5u) rejected")
+
+    val alg = get_claim(header_pairs, "alg")
+    if not _alg_allowed(alg, allowed_algs):
+        return Err("JWT algorithm '{alg}' rejected or disallowed")
+
+    val kid = get_claim(header_pairs, "kid")
+    val keys = parse_jwks_json(jwks_json)?
+    val signing_input = header_b64 + "." + payload_b64
+    val sig_bytes = base64url_decode_to_bytes(sig_b64)
+
+    var matched_kid = false
+    for entry in keys:
+        if kid != "":
+            if entry.kid != kid:
+                continue
+            matched_kid = true
+        match verify_entry(signing_input, sig_bytes, alg, entry):
+            Ok(valid):
+                if valid:
+                    return Ok(base64url_decode(payload_b64))
+                if kid != "":
+                    return Err("JWT signature verification failed for kid '{kid}'")
+            Err(err_msg):
+                if kid != "":
+                    return Err(err_msg)
+
+    if kid != "" and (not matched_kid):
+        return Err("JWT kid '{kid}' not found in trusted JWKS")
+    Err("JWT signature verification failed across JWKS")
