@@ -1,0 +1,137 @@
+# Process-wide library-unit scope for closure import admission
+# (semantic_library_units.md §5 item 5; rule in
+# driver_build/library_unit_resolve_v1.spl).
+#
+# Loaded once: by `driver_library_unit_scope_prepare_v1(entry)` at the start
+# of a closure walk, else lazily on the first checked import. Climb from that
+# file to the nearest `simple.sdn` and read the declarations reachable through
+# `project.dependencies` (decl form; no version required). A closure walk
+# starts at its entry, so the scope is the entry's unit closure. When no unit
+# in it lists `project.source_paths` the scope is INACTIVE and every later
+# check is one integer compare: today's tree takes that path.
+#
+# A manifest that cannot be read or parsed leaves the scope inactive only when
+# no manifest read so far lists sources; once units are declared a load error
+# fails every check closed with that error.
+
+use std.io_runtime.{file_exists, file_read, cwd}
+use compiler.driver.driver_build.library_unit_plan_v1.{LibraryUnitDeclV1,
+    library_unit_decl_parse_v1, library_unit_path_normalize_v1}
+use compiler.driver.driver_build.library_unit_resolve_v1.{LibraryUnitScopeV1,
+    library_unit_scope_v1, library_unit_import_check_v1}
+
+val _LU_SCOPE_UNLOADED_V1: i64 = 0
+val _LU_SCOPE_INACTIVE_V1: i64 = 1
+val _LU_SCOPE_ACTIVE_V1: i64 = 2
+val _LU_SCOPE_FAILED_V1: i64 = 3
+
+var _lu_scope_state_v1: i64 = 0
+# Units of an ACTIVE scope; kept as a plain array (literal module initializer).
+var _lu_units_v1: [LibraryUnitDeclV1] = []
+var _lu_scope_error_v1: text = ""
+
+pub fn driver_library_unit_scope_reset_v1():
+    _lu_scope_state_v1 = _LU_SCOPE_UNLOADED_V1
+    _lu_units_v1 = []
+    _lu_scope_error_v1 = ""
+
+pub fn driver_library_unit_scope_state_v1() -> text:
+    if _lu_scope_state_v1 == _LU_SCOPE_INACTIVE_V1: return "inactive"
+    if _lu_scope_state_v1 == _LU_SCOPE_ACTIVE_V1: return "active"
+    if _lu_scope_state_v1 == _LU_SCOPE_FAILED_V1: return "failed"
+    "unloaded"
+
+# Repo-relative form of a path, so importer, target and manifest dirs compare.
+fn _lu_rel_v1(path: text) -> text:
+    var p = path.replace("\\", "/")
+    if p.starts_with("/"):
+        val here = cwd().replace("\\", "/")
+        if here != "" and p.starts_with(here + "/"):
+            p = p.substring(here.byte_len() + 1)
+    library_unit_path_normalize_v1(base_dir: ".", rel: p)
+
+fn _lu_parent_v1(path: text) -> text:
+    val slash = path.rfind("/")
+    if slash > 0: path.substring(0, slash) else: "."
+
+fn _lu_manifest_v1(dir: text) -> text:
+    if dir == ".": "simple.sdn" else: "{dir}/simple.sdn"
+
+fn _lu_nearest_manifest_dir_v1(file: text) -> text:
+    var dir = _lu_parent_v1(file)
+    while true:
+        if file_exists(_lu_manifest_v1(dir)):
+            return dir
+        if dir == "." or dir == "/" or dir.starts_with(".."):
+            break
+        dir = _lu_parent_v1(dir)
+    ""
+
+fn _lu_scope_load_v1(importer: text):
+    val root = _lu_nearest_manifest_dir_v1(importer)
+    if root == "":
+        _lu_scope_state_v1 = _LU_SCOPE_INACTIVE_V1
+        return
+    var decls: [LibraryUnitDeclV1] = []
+    var seen: {text: bool} = {}
+    var queue: [text] = [root]
+    var listed = false
+    var error = ""
+    var i = 0
+    while i < queue.len() and error == "":
+        val dir = queue[i]
+        i = i + 1
+        if seen.contains_key(dir):
+            continue
+        seen[dir] = true
+        val manifest = _lu_manifest_v1(dir)
+        if not file_exists(manifest):
+            error = "{manifest}: missing manifest (library-unit scope from {importer})"
+            continue
+        val content = file_read(manifest)
+        if content.contains("source_paths"):
+            listed = true
+        match library_unit_decl_parse_v1(dir, content):
+            case Ok(d):
+                decls.push(d)
+                for dep in d.deps:
+                    queue.push(dep)
+            case Err(e):
+                error = e
+    if error != "":
+        if listed:
+            _lu_scope_error_v1 = "LIBRARY_UNIT_SCOPE_INVALID: " + error
+            _lu_scope_state_v1 = _LU_SCOPE_FAILED_V1
+        else:
+            _lu_scope_state_v1 = _LU_SCOPE_INACTIVE_V1
+        return
+    val scope = library_unit_scope_v1(decls)
+    if not scope.active:
+        _lu_scope_state_v1 = _LU_SCOPE_INACTIVE_V1
+        return
+    _lu_units_v1 = decls
+    _lu_scope_state_v1 = _LU_SCOPE_ACTIVE_V1
+
+# Load the scope from `entry_file` now, if not loaded yet. Walks that run
+# their resolution inside transient (reclaimed) scratch scopes call this first,
+# outside any scope, so the process-lived scope is never scope-born.
+pub fn driver_library_unit_scope_prepare_v1(entry_file: text):
+    if _lu_scope_state_v1 == _LU_SCOPE_UNLOADED_V1:
+        _lu_scope_load_v1(_lu_rel_v1(entry_file))
+
+# "" when the import is admitted; otherwise the error text. `importer_file` is
+# the importing source FILE (not its directory): a listed unit may own single
+# files of a directory it shares with other units.
+pub fn driver_library_unit_import_check_v1(importer_file: text, target: text, module_path: text) -> text:
+    if _lu_scope_state_v1 == _LU_SCOPE_INACTIVE_V1:
+        return ""
+    val importer = _lu_rel_v1(importer_file)
+    if _lu_scope_state_v1 == _LU_SCOPE_UNLOADED_V1:
+        _lu_scope_load_v1(importer)
+        if _lu_scope_state_v1 == _LU_SCOPE_INACTIVE_V1:
+            return ""
+    if _lu_scope_state_v1 == _LU_SCOPE_FAILED_V1:
+        return _lu_scope_error_v1
+    match library_unit_import_check_v1(LibraryUnitScopeV1(units: _lu_units_v1, active: true), importer, _lu_rel_v1(target), module_path):
+        case Ok(_): ""
+        case Err(e): e

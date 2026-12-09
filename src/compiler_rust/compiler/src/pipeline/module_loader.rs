@@ -598,14 +598,7 @@ fn resolve_from_stdlib_root_uncached(root: &Path, parts: &[String], use_stmt: &U
                 return Some(numbered);
             }
 
-            for subdir in &[
-                "nogc_async_mut",
-                "nogc_sync_mut",
-                "nogc_async_immut",
-                "common",
-                "gc_async_mut",
-                "nogc_async_mut_noalloc",
-            ] {
+            for subdir in crate::module_resolver::STDLIB_FAMILY_SEARCH_ORDER.iter() {
                 let mut sub_init_path = stdlib_root.join(subdir);
                 for part in &stdlib_parts {
                     sub_init_path = sub_init_path.join(part);
