@@ -38,18 +38,22 @@ use compiler.driver.driver_build.parse_fiber_claim_window_v1.{parse_fiber_claim_
 use compiler.driver.driver_source_pipeline_parsing.{driver_parse_shard_owns_v1, driver_parse_shard_strided_start_v1,
     driver_publish_frontend_cache_scope_v1}
 use compiler.driver.driver_source_loading.{_driver_unique_physical_sources}
-use compiler.driver.driver_parse_diagnostic.{driver_parse_error_message}
 use compiler.driver.cache.module_artifacts_v1.{module_artifact_module_id_v1,
-    module_tldr_companion_path_v1, module_tldr_companion_render_sections_v1,
-    module_tldr_companion_view_sections_v1, module_artifact_publish_atomic_v1}
-use compiler.core.parser.{par_had_error_get, par_had_error_clear_v1}
-use compiler.core.types.{reset_all_pools}
+    module_tldr_companion_path_v1}
+use compiler.core.parser.{par_had_error_clear_v1}
 use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_enabled, frontend_parse_cache_hits, frontend_parse_cache_misses}
 use compiler.driver.driver_phase_gates.{driver_streaming_surface_enabled}
-use compiler.driver.driver_hir_worker_surface_v1.{driver_hir_worker_skeleton_text_v1,
-    driver_parse_shard_skeleton_warm_v1, parse_shard_skeleton_env_v1}
+use compiler.driver.driver_hir_worker_surface_v1.{driver_parse_shard_skeleton_warm_v1, parse_shard_skeleton_env_v1}
 use std.nogc_sync_mut.io_runtime.{env_get}
-use compiler.driver.driver_log_helpers.{log_build_trace, build_trace_enabled}
+use compiler.driver.driver_log_helpers.{log_build_trace, build_trace_enabled, log_phase}
+
+use std.nogc_sync_mut.sffi.host.{heap_live_bytes, heap_aux_live_bytes}
+
+# Runtime-owned heap (objects + container buffers). The parse-fibers child
+# attributes its growth per stage with deltas of this counter; RSS itself is
+# carried by every log_phase line under SIMPLE_PHASE_RSS=1.
+fn _parse_fiber_heap_bytes_v1() -> i64:
+    heap_live_bytes() + heap_aux_live_bytes()
 
 # Same slot layout as cli_native_build_add_bootstrap_input (compile_targets.spl):
 # the driver reads bootstrap_input_0..10 and bootstrap_input_count.
@@ -315,6 +319,13 @@ fn _driver_run_parse_fibers(
             env_get("SIMPLE_HIR_WORKER_SKELETON") ?? "")
     var skeletons = 0
     var skeleton_failures = 0
+    # Heap growth per stage, summed over this child's files (bytes). Each
+    # window and the end of the loop log a phase mark with the running sums,
+    # so SIMPLE_PHASE_RSS=1 shows where the child grows while it parses.
+    var heap_parse = 0
+    var heap_tldr = 0
+    var heap_skeleton = 0
+    log_phase("phase2:parse-fibers:start sources={sources.len()} skeletons={warm_skeletons}")
     while source_index < sources.len():
         var entries: [FileFiberEntryV1] = []
         _g_parse_fiber_keys = {}
@@ -342,54 +353,44 @@ fn _driver_run_parse_fibers(
                 val src_text = if run.source[i] != "": run.source[i] else: e.content
                 if build_trace_enabled():
                     log_build_trace("parse-fibers:file:start n={parsed} path={e.path} bytes={src_text.len()}")
-                val selected = driver.parse_full_frontend_selected_v1(src_text, e.path, e.module_key)
-                if selected.is_err():
-                    run.parse_done(i, "", selected.unwrap_err())
-                elif par_had_error_get():
-                    run.parse_done(i, "", driver_parse_error_message(e.path))
+                val heap_before_parse = _parse_fiber_heap_bytes_v1()
+                # One per-file scope holds the parse, the TLDR view, its render
+                # and the companion publish; only the TLDR text or the error
+                # text survives it (CompilerDriver.parse_tldr_companion_scoped_v1).
+                val module_id = module_artifact_module_id_v1(e.path)
+                val tldr_path = if tldr_dir != "": module_tldr_companion_path_v1(tldr_dir, e.path) else: ""
+                val companion = driver.parse_tldr_companion_scoped_v1(src_text, e.path, e.module_key,
+                    module_id, tldr_path)
+                val heap_after_parse = _parse_fiber_heap_bytes_v1()
+                heap_parse = heap_parse + heap_after_parse - heap_before_parse
+                if companion.is_err():
+                    run.parse_done(i, "", companion.unwrap_err())
                 else:
                     parsed = parsed + 1
-                    val module_id = module_artifact_module_id_v1(e.path)
-                    # The AOT parse above ran in a per-file transient scope that has
-                    # already ended: the flat type/span pools reset inside it (spans,
-                    # named-type fields/modules, ...) are not promoted and now name
-                    # reclaimed storage. The public-summary projection below runs a
-                    # second low-level parse that pushes into those same globals
-                    # (parser_init_with_path does not reset them) -- an access
-                    # violation in flat_span_new / named_type_register on Windows.
-                    # The TLDR view reads only the ParserModule and the source, and
-                    # the next file's parse resets the pools again inside its own
-                    # scope, so give the summary parse fresh process-lived pools.
-                    if build_trace_enabled():
-                        log_build_trace("parse-fibers:file:parsed n={parsed} path={e.path}")
-                    reset_all_pools()
-                    val (sections, _refusal) = module_tldr_companion_view_sections_v1(selected.unwrap(),
-                        e.path, src_text, module_id)
-                    val tldr = module_tldr_companion_render_sections_v1(module_id, src_text, sections)
-                    if tldr_dir != "":
-                        val _published = module_artifact_publish_atomic_v1(
-                            module_tldr_companion_path_v1(tldr_dir, e.path), tldr)
                     if build_trace_enabled():
                         log_build_trace("parse-fibers:file:tldr-done n={parsed} path={e.path}")
-                    run.parse_done(i, tldr, "")
+                    run.parse_done(i, companion.unwrap(), "")
+                    val heap_after_tldr = _parse_fiber_heap_bytes_v1()
+                    heap_tldr = heap_tldr + heap_after_tldr - heap_after_parse
                     # HIR shard workers parse the SKELETON of every module
                     # (driver_surface_parse_text_v1), a different cache key from
                     # the full source above, so without this every worker
                     # re-parsed ~2,300 skeletons (cli-f25: 1,540-2,444 misses per
-                    # worker). Warm that key too, through the same selected parse,
+                    # worker). Warm that key too, in its own per-file scope,
                     # after this module is already done: a skeleton Err is only a
                     # later worker miss, never a failed full-source store. A
                     # transient-scope panic inside the parse still kills the child;
                     # the orphan reclaim in run_parse_shards_with_base reruns it.
                     if warm_skeletons:
-                        val skeleton = driver_hir_worker_skeleton_text_v1(src_text)
-                        if skeleton != src_text:
-                            val warmed = driver.parse_full_frontend_selected_v1(skeleton, e.path, e.module_key)
-                            if warmed.is_ok() and not par_had_error_get():
-                                skeletons = skeletons + 1
-                            else:
-                                skeleton_failures = skeleton_failures + 1
-                            par_had_error_clear_v1()
+                        match driver.warm_skeleton_frontend_cache_scoped_v1(src_text, e.path, e.module_key):
+                            case Some(warmed):
+                                if warmed:
+                                    skeletons = skeletons + 1
+                                else:
+                                    skeleton_failures = skeleton_failures + 1
+                            case None: ()
+                        par_had_error_clear_v1()
+                    heap_skeleton = heap_skeleton + _parse_fiber_heap_bytes_v1() - heap_after_tldr
         file_fiber_end_v1(run)
         if run.close_error != "":
             eprint "error: parse child: FileFiber scope remains open: {run.close_error}"
@@ -404,7 +405,9 @@ fn _driver_run_parse_fibers(
                 if errors < 5: eprint "error: parse fiber {err_entry.path}: {err}"
                 errors = errors + 1
             ei = ei + 1
+        log_phase("phase2:parse-fibers:window ordinal={window_ordinal} claimed={claimed} parsed={parsed} heap_parse_kib={heap_parse / 1024} heap_tldr_kib={heap_tldr / 1024} heap_skeleton_kib={heap_skeleton / 1024} heap_live_kib={_parse_fiber_heap_bytes_v1() / 1024}")
     _g_parse_fiber_keys = {}
+    log_phase("phase2:parse-fibers:done claimed={claimed} parsed={parsed} errors={errors} heap_parse_kib={heap_parse / 1024} heap_tldr_kib={heap_tldr / 1024} heap_skeleton_kib={heap_skeleton / 1024} heap_live_kib={_parse_fiber_heap_bytes_v1() / 1024}")
     print "[parse-fibers] files={claimed} parsed={parsed} done={done} errors={errors} import_parks={import_parks} cache_hits={frontend_parse_cache_hits()} cache_misses={frontend_parse_cache_misses()} skeletons={skeletons} skeleton_failures={skeleton_failures}"
     # This result controls the parse-shard child's exit status.
     errors == 0

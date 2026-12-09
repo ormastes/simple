@@ -1,0 +1,148 @@
+"""
+Bounded safe archive extraction unit tests (#782).
+
+**Requirements:** N/A
+**Plan:** doc/08_tracking/todo/package_registry_remaining_acceptance_2026-12-02.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.dir_ops.{dir_list}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.nogc_sync_mut.package.safe_extract.{
+    ExtractionLimits,
+    ArchiveMemberSpec,
+    validate_archive_entry_path,
+    validate_archive_entries,
+    extract_entries_to_private_stage,
+    extract_ustar_bytes_to_private_stage,
+    extract_targz_bytes_to_private_stage,
+    verify_stage_matches_expected_members
+}
+use std.nogc_sync_mut.package.stream_archive.{
+    StreamPackageMember,
+    encode_ustar_streaming,
+    encode_targz_streaming
+}
+
+fn _ascii_bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    val n = s.byte_len()
+    while i < n:
+        out.push(s.byte_at(i).to_u8())
+        i = i + 1
+    out
+
+describe "Safe Package Extraction (#782)":
+    it "rejects path traversal, absolute paths, drive prefixes, backslashes, and depth violations":
+        step("rejects unsafe archive member paths before staging")
+        val limits = ExtractionLimits.bounded(16, 1024, 4096, 64, 3).unwrap()
+
+        expect(validate_archive_entry_path("", false, limits).is_err()).to_equal(true)
+        expect(validate_archive_entry_path("/etc/passwd", false, limits).is_err()).to_equal(true)
+        expect(validate_archive_entry_path("../escape.txt", false, limits).is_err()).to_equal(true)
+        expect(validate_archive_entry_path("a/../../b.txt", false, limits).is_err()).to_equal(true)
+        expect(validate_archive_entry_path("a/./b.txt", false, limits).is_err()).to_equal(true)
+        expect(validate_archive_entry_path("a//b.txt", false, limits).is_err()).to_equal(true)
+        expect(validate_archive_entry_path("C:foo.txt", false, limits).is_err()).to_equal(true)
+        expect(validate_archive_entry_path("a\\b.txt", false, limits).is_err()).to_equal(true)
+        expect(validate_archive_entry_path("a/b/c/d.txt", false, limits).is_err()).to_equal(true)
+
+        val valid = validate_archive_entry_path("lib/core/mod.spl", false, limits)
+        expect(valid.is_ok()).to_equal(true)
+        expect(valid.unwrap()).to_equal("lib/core/mod.spl")
+
+    it "rejects symlinks, hardlinks, special entries, duplicates, and file/dir collisions":
+        step("refuses non-regular entry kinds and colliding paths")
+        val limits = ExtractionLimits.defaults()
+
+        val sym = [ArchiveMemberSpec(path: "bin/link", kind: "symlink", declared_size: 0, mode: 420, payload: [])]
+        expect(validate_archive_entries(sym, limits).is_err()).to_equal(true)
+
+        val hard = [ArchiveMemberSpec(path: "bin/hard", kind: "hardlink", declared_size: 0, mode: 420, payload: [])]
+        expect(validate_archive_entries(hard, limits).is_err()).to_equal(true)
+
+        val special = [ArchiveMemberSpec(path: "dev/null", kind: "special", declared_size: 0, mode: 420, payload: [])]
+        expect(validate_archive_entries(special, limits).is_err()).to_equal(true)
+
+        val dup = [
+            ArchiveMemberSpec(path: "a/file.txt", kind: "file", declared_size: 2, mode: 420, payload: [65u8, 66u8]),
+            ArchiveMemberSpec(path: "a/File.txt", kind: "file", declared_size: 2, mode: 420, payload: [67u8, 68u8])
+        ]
+        expect(validate_archive_entries(dup, limits).is_err()).to_equal(true)
+
+        val collision = [
+            ArchiveMemberSpec(path: "pkg", kind: "file", declared_size: 2, mode: 420, payload: [65u8, 66u8]),
+            ArchiveMemberSpec(path: "pkg/mod.spl", kind: "file", declared_size: 2, mode: 420, payload: [67u8, 68u8])
+        ]
+        expect(validate_archive_entries(collision, limits).is_err()).to_equal(true)
+
+    it "enforces entry count, single entry byte limit, declared mismatch, and total byte budget":
+        step("refuses oversized payloads and budget violations")
+        val tiny_limits = ExtractionLimits.bounded(2, 4, 6, 64, 4).unwrap()
+
+        val too_many = [
+            ArchiveMemberSpec(path: "a", kind: "file", declared_size: 1, mode: 420, payload: [1u8]),
+            ArchiveMemberSpec(path: "b", kind: "file", declared_size: 1, mode: 420, payload: [2u8]),
+            ArchiveMemberSpec(path: "c", kind: "file", declared_size: 1, mode: 420, payload: [3u8])
+        ]
+        expect(validate_archive_entries(too_many, tiny_limits).is_err()).to_equal(true)
+
+        val too_big_single = [
+            ArchiveMemberSpec(path: "a", kind: "file", declared_size: 5, mode: 420, payload: [1u8, 2u8, 3u8, 4u8, 5u8])
+        ]
+        expect(validate_archive_entries(too_big_single, tiny_limits).is_err()).to_equal(true)
+
+        val too_big_total = [
+            ArchiveMemberSpec(path: "a", kind: "file", declared_size: 4, mode: 420, payload: [1u8, 2u8, 3u8, 4u8]),
+            ArchiveMemberSpec(path: "b", kind: "file", declared_size: 3, mode: 420, payload: [5u8, 6u8, 7u8])
+        ]
+        expect(validate_archive_entries(too_big_total, tiny_limits).is_err()).to_equal(true)
+
+        val mismatch = [
+            ArchiveMemberSpec(path: "a", kind: "file", declared_size: 4, mode: 420, payload: [1u8, 2u8])
+        ]
+        expect(validate_archive_entries(mismatch, tiny_limits).is_err()).to_equal(true)
+
+    it "extracts verified .tar.gz and USTAR archives into private staging with no partial activation on failure":
+        step("extracts valid archive, verifies readback hashes, and refuses digest mismatch cleanly")
+        val parent_res = secure_temp_dir("/tmp", "pkg-extract-test-")
+        expect(parent_res.is_ok()).to_equal(true)
+        val parent = parent_res.unwrap()
+
+        val members = [
+            StreamPackageMember(path: "manifest.sdn", mode: 420, data: _ascii_bytes("name: demo\n")),
+            StreamPackageMember(path: "lib/mod.spl", mode: 420, data: _ascii_bytes("pub fn ok() -> i64: 1\n"))
+        ]
+        val targz_res = encode_targz_streaming(members, 65536, 512, true)
+        expect(targz_res.is_ok()).to_equal(true)
+        val targz = targz_res.unwrap()
+
+        val bad_sha_res = extract_targz_bytes_to_private_stage(
+            targz.archive_bytes,
+            parent,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            ExtractionLimits.defaults()
+        )
+        expect(bad_sha_res.is_err()).to_equal(true)
+        expect(dir_list(parent).len()).to_equal(0)
+
+        val ok_res = extract_targz_bytes_to_private_stage(
+            targz.archive_bytes,
+            parent,
+            targz.archive_sha256,
+            ExtractionLimits.defaults()
+        )
+        expect(ok_res.is_ok()).to_equal(true)
+        val receipt = ok_res.unwrap()
+        expect(receipt.members.len()).to_equal(2)
+        expect(file_exists(receipt.stage_root + "/manifest.sdn")).to_equal(true)
+        expect(file_exists(receipt.stage_root + "/lib/mod.spl")).to_equal(true)
+        expect(verify_stage_matches_expected_members(receipt, ["manifest.sdn", "lib/mod.spl"]).is_ok()).to_equal(true)
+        expect(verify_stage_matches_expected_members(receipt, ["manifest.sdn"]).is_err()).to_equal(true)
+
+        dir_remove_all(parent)

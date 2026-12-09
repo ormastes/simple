@@ -1,7 +1,16 @@
 # Package Upgrade Logic
-# Upgrades an installed package to a new version
+# Upgrades an installed package safely: stages and verifies the new archive BEFORE
+# touching the active installation, backs up config under lock, and cleans staging.
 
-use std.io
+use std.io_runtime.{file_exists, file_copy, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_list}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, secure_temp_dir}
+use std.nogc_sync_mut.package.paths.{PackagePaths}
+use std.nogc_sync_mut.package.manifest.{PackageManifest}
+use std.nogc_sync_mut.package.install.{PackageInstall}
+use std.nogc_sync_mut.package.uninstall.{PackageUninstall}
+use std.nogc_sync_mut.package.safe_extract.{ExtractionLimits, extract_targz_file_to_private_stage}
+use std.db_atomic.{FileLock}
 use std.log.{error, warn, info}
 
 class PackageUpgrade:
@@ -26,61 +35,92 @@ class PackageUpgrade:
             PackageInstall.run(args)
             return
 
-        # Read current manifest
         val current = PackageManifest.from_file(paths.manifest_path())
-
         info("package", "Current installation: {current.name} v{current.version}")
         print ""
 
-        # Extract new package to check version
-        val tmp_dir = "/tmp/simple-upgrade-check"
-        dir_create_all(tmp_dir)
+        val stage_parent = paths.cache_dir()
+        if not is_dir(stage_parent):
+            dir_create_all(stage_parent)
 
-        val tar_cmd = "tar -xzf {package_path} -C {tmp_dir} manifest.sdn"
-        # process_run(tar_cmd)
+        val lock_res = FileLock.acquire(paths.lib_dir() + "/.package", 10)
+        val lock = match lock_res:
+            case Ok(l): l
+            case Err(err):
+                error("package", "Failed to acquire upgrade lock: {err}")
+                return
+
+        # Pre-validate and extract new package BEFORE removing existing install
+        val extract_res = extract_targz_file_to_private_stage(
+            package_path,
+            stage_parent,
+            "",
+            ExtractionLimits.defaults()
+        )
+        val receipt = match extract_res:
+            case Ok(r): r
+            case Err(err):
+                lock.release()
+                error("package", "Upgrade aborted; new package failed safe extraction: {err}")
+                return
+        val tmp_dir = receipt.stage_root
 
         val new_manifest_path = tmp_dir + "/manifest.sdn"
         if not file_exists(new_manifest_path):
             error("package", "Invalid package - missing manifest")
             dir_remove_all(tmp_dir)
+            lock.release()
             return
 
         val new = PackageManifest.from_file(new_manifest_path)
-
         info("package", "Upgrading to: {new.name} v{new.version}")
         print ""
 
-        # Check version compatibility
         if new.version == current.version:
             warn("package", "Same version ({new.version})")
             info("package", "Proceeding with reinstallation...")
             print ""
 
-        # Backup config directory (if not system install)
+        # Backup config directory into private temp directory (if not system install)
         var config_backup = ""
-        if not paths.is_system and file_exists(paths.config_dir()):
-            config_backup = "/tmp/simple-config-backup-{process.pid()}"
-            info("package", "Backing up configuration to {config_backup}")
-            fs.copy_dir(paths.config_dir(), config_backup)
+        if not paths.is_system and is_dir(paths.config_dir()):
+            match secure_temp_dir(stage_parent, "pkg-cfg-backup-"):
+                case Ok(backup_dir):
+                    config_backup = backup_dir
+                    info("package", "Backing up configuration to {config_backup}")
+                    _copy_tree(paths.config_dir(), config_backup)
+                case Err(err):
+                    dir_remove_all(tmp_dir)
+                    lock.release()
+                    error("package", "Upgrade aborted; failed to create private config backup: {err}")
+                    return
 
-        # Uninstall current version (keep config)
+        dir_remove_all(tmp_dir)
+        lock.release()
+
+        # Uninstall current version (keep config) and install verified new version
         info("package", "Removing old version...")
-        PackageUninstall.run(install_args)  # Don't pass --purge
+        PackageUninstall.run(install_args)
 
-        # Install new version
         print ""
         info("package", "Installing new version...")
         PackageInstall.run(args)
 
-        # Restore config if we backed it up
         if config_backup != "":
             info("package", "Restoring configuration...")
-            if file_exists(config_backup):
-                fs.copy_dir(config_backup, paths.config_dir())
+            if is_dir(config_backup):
+                _copy_tree(config_backup, paths.config_dir())
                 dir_remove_all(config_backup)
 
         print ""
-        info("package", "Upgrade complete: v{current.version} → v{new.version}")
+        info("package", "Upgrade complete: v{current.version} -> v{new.version}")
 
-        # Cleanup
-        dir_remove_all(tmp_dir)
+fn _copy_tree(src_dir: text, dst_dir: text):
+    dir_create_all(dst_dir)
+    for item in dir_list(src_dir):
+        val src = src_dir + "/" + item
+        val dst = dst_dir + "/" + item
+        if is_dir(src):
+            _copy_tree(src, dst)
+        elif file_is_regular_no_follow(src):
+            file_copy(src, dst)

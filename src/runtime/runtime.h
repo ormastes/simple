@@ -2599,10 +2599,13 @@ int64_t  rt_sdl2_get_display_usable_h(int64_t index);
  * definition owns its name, but a WEAK one silently loses to the Rust strong
  * copy whenever that archive member is pulled in for any other symbol, while
  * the C allocator / string / array owners stay C (builder3, 2026-12-08: 26
- * weak C rt_* names lost; PR #15521). It is the only hosted ELF composer that
- * passes SIMPLE_RUNTIME_MEMORY_OWNER without SIMPLE_CORE_C_STANDALONE
- * (runtime_compiler.spl); Stage4, core-C, alloc-observer, dynload and the
- * cargo-built runtime_sffi_c all differ, and SimpleOS (__simpleos__) and
+ * weak C rt_* names lost; PR #15521). Among the runtime composers in
+ * runtime_compiler.spl it is the only hosted ELF one that passes
+ * SIMPLE_RUNTIME_MEMORY_OWNER without SIMPLE_CORE_C_STANDALONE; Stage4,
+ * core-C, alloc-observer, dynload and the cargo-built runtime_sffi_c all
+ * differ. Some C-only check scripts under scripts/check/ also pass that pair,
+ * so they get strong definitions too; they link no Rust peer, and a strong
+ * definition is harmless there. SimpleOS (__simpleos__) and
  * non-hosted builds keep their pure-Simple owners. Mach-O/COFF are not ELF:
  * they cede strong C names from the Rust archive at link time instead.
  * SPL_RUST_PEER_WEAK: weak everywhere it was weak before, strong in exactly

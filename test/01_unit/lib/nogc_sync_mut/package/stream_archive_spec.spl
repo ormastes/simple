@@ -1,0 +1,122 @@
+"""
+Exact binary streaming, short-read framing, and archive compatibility unit tests (#786).
+
+**Requirements:** N/A
+**Plan:** doc/08_tracking/todo/package_registry_remaining_acceptance_2026-12-02.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_bytes_durable, secure_temp_dir}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.nogc_sync_mut.package.stream_archive.{
+    StreamPackageMember,
+    encode_ustar_streaming,
+    decode_ustar_streaming,
+    encode_targz_streaming,
+    decode_targz_streaming,
+    read_file_exact_streaming
+}
+use app.package.registry.signing.{hex_to_bytes, bytes_to_hex, sha256_hex_digest, verify_sha256_digest}
+
+fn _ascii_bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    val n = s.byte_len()
+    while i < n:
+        out.push(s.byte_at(i).to_u8())
+        i = i + 1
+    out
+
+fn _slice_prefix(src: [u8], new_len: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < new_len and i < src.len():
+        out.push(src[i])
+        i = i + 1
+    out
+
+describe "Exact Binary Streaming and Archive Compatibility (#786)":
+    it "roundtrips USTAR streams across unaligned short-read chunks and detects truncation":
+        step("encodes and decodes USTAR stream with 7-byte and 13-byte chunking")
+        val members = [
+            StreamPackageMember(path: "simple.sdn", mode: 420, data: _ascii_bytes("package:\n  name: stream_pkg\n  version: 1.0.0\n")),
+            StreamPackageMember(path: "src/main.spl", mode: 493, data: _ascii_bytes("fn main():\n    print \"hello streaming\"\n"))
+        ]
+        val enc_res = encode_ustar_streaming(members, 65536, 13)
+        expect(enc_res.is_ok()).to_equal(true)
+        val enc = enc_res.unwrap()
+        expect(enc.member_count).to_equal(2)
+
+        val dec_res = decode_ustar_streaming(enc.archive_bytes, 7, 65536, 16, 8192, enc.archive_sha256)
+        expect(dec_res.is_ok()).to_equal(true)
+        val decoded = dec_res.unwrap()
+        expect(decoded.len()).to_equal(2)
+        expect(decoded[0].path).to_equal("simple.sdn")
+        expect(decoded[1].path).to_equal("src/main.spl")
+        expect(decoded[1].data).to_equal(members[1].data)
+
+        # Truncated archive (missing terminator / short EOF) must fail explicitly
+        val truncated = _slice_prefix(enc.archive_bytes, enc.archive_bytes.len() - 512)
+        expect(decode_ustar_streaming(truncated, 7, 65536, 16, 8192, "").is_err()).to_equal(true)
+
+        # Digest mismatch must fail explicitly
+        val wrong_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+        expect(decode_ustar_streaming(enc.archive_bytes, 7, 65536, 16, 8192, wrong_sha).is_err()).to_equal(true)
+
+    it "roundtrips RFC 1952 .tar.gz streams in both fixed-Huffman and stored profiles":
+        step("encodes and decodes .tar.gz across 11-byte short reads and rejects CRC/trailing corruption")
+        val members = [
+            StreamPackageMember(path: "a.txt", mode: 420, data: _ascii_bytes("hello hello hello hello streaming archive!")),
+            StreamPackageMember(path: "b.bin", mode: 420, data: [0u8, 1u8, 2u8, 255u8, 254u8])
+        ]
+
+        val gz_fixed = encode_targz_streaming(members, 65536, 128, true).unwrap()
+        val dec_fixed = decode_targz_streaming(gz_fixed.archive_bytes, 11, 65536, 16, 8192, gz_fixed.archive_sha256, false)
+        expect(dec_fixed.is_ok()).to_equal(true)
+        expect(dec_fixed.unwrap().len()).to_equal(2)
+        expect(dec_fixed.unwrap()[1].data).to_equal(members[1].data)
+
+        val gz_stored = encode_targz_streaming(members, 65536, 128, false).unwrap()
+        val dec_stored = decode_targz_streaming(gz_stored.archive_bytes, 11, 65536, 16, 8192, gz_stored.archive_sha256, false)
+        expect(dec_stored.is_ok()).to_equal(true)
+        expect(dec_stored.unwrap()[0].data).to_equal(members[0].data)
+
+        # Corrupt a trailer byte (CRC32) and verify refusal
+        var corrupt_crc: [u8] = []
+        for b in gz_fixed.archive_bytes:
+            corrupt_crc.push(b)
+        val last_idx = corrupt_crc.len() - 6
+        corrupt_crc[last_idx] = (corrupt_crc[last_idx] ^ 255u8)
+        expect(decode_targz_streaming(corrupt_crc, 11, 65536, 16, 8192, "", false).is_err()).to_equal(true)
+
+        # Trailing garbage after gzip footer must fail explicitly
+        var trailing: [u8] = []
+        for b in gz_fixed.archive_bytes:
+            trailing.push(b)
+        trailing.push(42u8)
+        expect(decode_targz_streaming(trailing, 11, 65536, 16, 8192, "", false).is_err()).to_equal(true)
+
+    it "streams retained files with exact length and SHA-256 verification and verifies signing digest helpers":
+        step("reads retained file in 17-byte chunks and verifies hex/sha256 signing helpers")
+        val parent = secure_temp_dir("/tmp", "pkg-stream-file-").unwrap()
+        val fpath = parent + "/payload.bin"
+        val payload = _ascii_bytes("retained-streaming-payload-0123456789abcdef")
+        expect(file_atomic_write_bytes_durable(fpath, payload)).to_equal(true)
+        val expected_sha = sha256_u8_hex(payload)
+
+        val read_res = read_file_exact_streaming(fpath, 17, 4096, expected_sha)
+        expect(read_res.is_ok()).to_equal(true)
+        expect(read_res.unwrap()).to_equal(payload)
+
+        expect(read_file_exact_streaming(fpath, 17, 10, "").is_err()).to_equal(true)
+        expect(verify_sha256_digest(payload, "sha256:" + expected_sha)).to_equal(true)
+        expect(verify_sha256_digest(payload, "sha256:0000000000000000000000000000000000000000000000000000000000000000")).to_equal(false)
+
+        val raw_bytes = hex_to_bytes("0a1bff")
+        expect(raw_bytes.len()).to_equal(3)
+        expect(bytes_to_hex(raw_bytes)).to_equal("0a1bff")
+
+        dir_remove_all(parent)

@@ -109,6 +109,8 @@ class HostedWmCaptureMetrics:
     accent_pixels: i32
     sample_checksum: u64
     render_us: i64
+    theme_id: text
+    theme_source_manifest_sha256: text
     backend_evidence: GuiBackendEvidence
     write_ok: bool
 
@@ -182,10 +184,34 @@ fn capture_shared_hosted_wm_frame(path: text) -> HostedWmCaptureMetrics:
     render_shared_mdi_frame(fb)
     var theme_id = default_theme_id()
     var theme_source_manifest_sha256 = ""
-    if val snapshot = active_wm_theme_render_snapshot():
+    if active_wm_theme_snapshot_present():
+        val snapshot = active_wm_theme_snapshot_unchecked()
         theme_id = snapshot.id
         theme_source_manifest_sha256 = snapshot.source_manifest_sha256
     val elapsed: i64 = 0
+    var non_background_pixels: i32 = 0
+    var bright_pixels: i32 = 0
+    var accent_pixels: i32 = 0
+    var sample_checksum: u64 = 14695981039346656037u64
+    var row: i32 = 0
+    while row < HOSTED_WM_CROP_HEIGHT:
+        var col: i32 = 0
+        while col < HOSTED_WM_CROP_WIDTH:
+            val idx = (HOSTED_WM_CROP_Y + row) * HOSTED_WM_CAPTURE_WIDTH + HOSTED_WM_CROP_X + col
+            val p = if idx >= 0 and idx < fb.pixels.len(): fb.pixels[idx] else: HOSTED_WM_BACKGROUND
+            val rgb = p & 0x00FFFFFFu32
+            if p != HOSTED_WM_BACKGROUND:
+                non_background_pixels = non_background_pixels + 1
+            val r = ((p >> 16u32) & 0xFFu32).to_i32()
+            val g = ((p >> 8u32) & 0xFFu32).to_i32()
+            val b = (p & 0xFFu32).to_i32()
+            if r + g + b > 420:
+                bright_pixels = bright_pixels + 1
+            if rgb == 0x0060A5FAu32 or rgb == 0x0022C55Eu32 or rgb == 0x00F59E0Bu32:
+                accent_pixels = accent_pixels + 1
+            sample_checksum = (sample_checksum ^ p.to_u64()) * 1099511628211u64
+            col = col + 1
+        row = row + 1
     val ok = if path != "": write_argb_crop_ppm(path, HOSTED_WM_CAPTURE_WIDTH, HOSTED_WM_CROP_X, HOSTED_WM_CROP_Y, HOSTED_WM_CROP_WIDTH, HOSTED_WM_CROP_HEIGHT, fb.pixels) else: true
     val evidence = make_gui_backend_evidence(
         "macos_metal",
@@ -198,11 +224,13 @@ fn capture_shared_hosted_wm_frame(path: text) -> HostedWmCaptureMetrics:
         width: HOSTED_WM_CROP_WIDTH,
         height: HOSTED_WM_CROP_HEIGHT,
         pixels: HOSTED_WM_CROP_WIDTH * HOSTED_WM_CROP_HEIGHT,
-        non_background_pixels: 0,
-        bright_pixels: 0,
-        accent_pixels: 0,
-        sample_checksum: 0u64,
+        non_background_pixels: non_background_pixels,
+        bright_pixels: bright_pixels,
+        accent_pixels: accent_pixels,
+        sample_checksum: sample_checksum,
         render_us: elapsed,
+        theme_id: theme_id,
+        theme_source_manifest_sha256: theme_source_manifest_sha256,
         backend_evidence: evidence,
         write_ok: ok
     )
@@ -215,7 +243,13 @@ fn main() -> i64:
     print "hosted_wm_capture_width=" + metrics.width.to_text()
     print "hosted_wm_capture_height=" + metrics.height.to_text()
     print "hosted_wm_capture_pixels=" + metrics.pixels.to_text()
+    print "hosted_wm_capture_non_background_pixels=" + metrics.non_background_pixels.to_text()
+    print "hosted_wm_capture_bright_pixels=" + metrics.bright_pixels.to_text()
+    print "hosted_wm_capture_accent_pixels=" + metrics.accent_pixels.to_text()
+    print "hosted_wm_capture_sample_checksum=" + metrics.sample_checksum.to_text()
     print "hosted_wm_capture_render_us=" + metrics.render_us.to_text()
+    print "hosted_wm_capture_theme_id=" + metrics.theme_id
+    print "hosted_wm_capture_theme_source_manifest_sha256=" + metrics.theme_source_manifest_sha256
     print "hosted_wm_backend_selected=" + metrics.backend_evidence.selected_backend
     print "hosted_wm_backend_fallback_reason=" + metrics.backend_evidence.fallback_reason
     print "hosted_wm_backend_frame_time_us=" + metrics.backend_evidence.frame_time_us.to_text()

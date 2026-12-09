@@ -1,0 +1,449 @@
+# Exact Binary Streaming and Archive Interoperability (#786)
+#
+# Provides bounded incremental USTAR and RFC 1952 (.tar.gz) encoding/decoding,
+# arbitrary short-read framing resilience, local PAX metadata compatibility,
+# streaming SHA-256 verification, and retained positional file streaming.
+
+use std.common.archive.ustar.{UstarEntryHeader}
+use std.common.archive.ustar_stream.{UstarStreamEvent, UstarStreamReader}
+use std.common.archive.ustar_stream_writer.{UstarStreamWriter}
+use std.nogc_sync_mut.compression.gzip.package_stream_v1.{
+    GzipPackageStreamV1, GzipStreamStepV1, GzipStreamErrorV1
+}
+use std.nogc_sync_mut.compression.gzip.package_fixed_encoder_v1.{
+    GzipFixedEncoderV1, GzipFixedEncodeLimitsV1, gzip_fixed_encoded_upper_bound_v1
+}
+use std.nogc_sync_mut.compression.gzip.package_stored_encoder_v1.{
+    GzipStoredEncoderV1, GzipStoredEncodeLimitsV1, gzip_stored_encoded_size_v1
+}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
+use std.nogc_sync_mut.io.retained_file.{retained_file_open, retained_file_identity_unchanged}
+
+@allow(primitive_api) # reason: archive member wire mode is an explicit POSIX permission integer
+pub struct StreamPackageMember:
+    path: text
+    mode: i64
+    data: [u8]
+
+@allow(primitive_api) # reason: encoded archive receipt exposes exact wire byte counts
+pub struct StreamArchiveReceipt:
+    archive_bytes: [u8]
+    archive_sha256: text
+    ustar_bytes_len: i64
+    member_count: i64
+
+fn _slice_u8(src: [u8], start: i64, end: i64) -> [u8]:
+    var out: [u8] = []
+    var i = start
+    while i < end:
+        out.push(src[i])
+        i = i + 1
+    out
+
+class _ByteAcc:
+    var data: [u8]
+
+    me push_all(src: [u8]):
+        for b in src:
+            self.data.push(b)
+
+class _UstarCollector:
+    var members: [StreamPackageMember]
+    var active_path: text
+    var active_mode: i64
+    var active_data: [u8]
+    var active: bool
+
+    static fn create() -> _UstarCollector:
+        _UstarCollector(members: [], active_path: "", active_mode: 0, active_data: [], active: false)
+
+    me consume(events: [UstarStreamEvent]) -> Result<(), text>:
+        for ev in events:
+            match ev:
+                case UstarStreamEvent.Start(hdr):
+                    self.active_path = hdr.path
+                    self.active_mode = hdr.mode
+                    self.active_data = []
+                    self.active = true
+                case UstarStreamEvent.Data(part):
+                    for b in part:
+                        self.active_data.push(b)
+                case UstarStreamEvent.End:
+                    if not self.active:
+                        return Err("Unexpected USTAR End event without Start")
+                    self.members.push(StreamPackageMember(
+                        path: self.active_path,
+                        mode: self.active_mode,
+                        data: self.active_data
+                    ))
+                    self.active = false
+        Ok(())
+
+fn _gzip_error_text(err: GzipStreamErrorV1) -> text:
+    match err:
+        case GzipStreamErrorV1.Bounds: "Gzip stream bounds error"
+        case GzipStreamErrorV1.InputBackpressure: "Gzip stream input backpressure"
+        case GzipStreamErrorV1.InputAfterEof: "Gzip input supplied after EOF"
+        case GzipStreamErrorV1.UnsupportedProfile: "Unsupported gzip header profile"
+        case GzipStreamErrorV1.MalformedHeader: "Malformed gzip header"
+        case GzipStreamErrorV1.MalformedDeflate: "Malformed DEFLATE stream"
+        case GzipStreamErrorV1.Truncated: "Truncated gzip stream"
+        case GzipStreamErrorV1.ExpandedLimit: "Gzip expanded size limit exceeded"
+        case GzipStreamErrorV1.CompressedLimit: "Gzip compressed size limit exceeded"
+        case GzipStreamErrorV1.CrcMismatch: "Gzip CRC-32 mismatch"
+        case GzipStreamErrorV1.SizeMismatch: "Gzip ISIZE mismatch"
+        case GzipStreamErrorV1.TrailingBytes: "Trailing bytes after gzip member"
+        case GzipStreamErrorV1.AlreadyFinished: "Gzip stream already finished"
+        case GzipStreamErrorV1.HeaderLimit: "Gzip optional header limit exceeded"
+
+@allow(primitive_api) # reason: bounded wire size and chunk budgets
+pub fn encode_ustar_streaming(members: [StreamPackageMember], max_bytes: i64,
+        chunk_size: i64) -> Result<StreamArchiveReceipt, text>:
+    """Encode members incrementally into a canonical USTAR stream with exact SHA-256."""
+    if chunk_size < 1 or chunk_size > 8192:
+        return Err("USTAR streaming chunk_size must be in 1..8192")
+
+    var writer = UstarStreamWriter.create(max_bytes, members.len() + 1, chunk_size)?
+    var hasher = sha256_stream_v1_new()
+    var out = _ByteAcc(data: [])
+
+    for m in members:
+        val header_bytes = writer.begin_entry(UstarEntryHeader(
+            path: m.path,
+            mode: m.mode,
+            size: m.data.len() as i64
+        ))?
+        if not hasher.update(header_bytes):
+            return Err("SHA-256 stream update failed on header")
+        out.push_all(header_bytes)
+
+        val dlen = m.data.len() as i64
+        var pos: i64 = 0
+        while pos < dlen:
+            val end = if pos + chunk_size < dlen: pos + chunk_size else: dlen
+            val part = _slice_u8(m.data, pos, end)
+            val emitted = writer.append(part)?
+            if not hasher.update(emitted):
+                return Err("SHA-256 stream update failed on payload")
+            out.push_all(emitted)
+            pos = end
+
+        val pad_bytes = writer.end_entry()?
+        if pad_bytes.len() > 0:
+            if not hasher.update(pad_bytes):
+                return Err("SHA-256 stream update failed on padding")
+            out.push_all(pad_bytes)
+
+    val trailer = writer.finish()?
+    if not hasher.update(trailer):
+        return Err("SHA-256 stream update failed on trailer")
+    out.push_all(trailer)
+
+    val digest = hasher.finish_hex() ?? ""
+    if digest == "":
+        return Err("SHA-256 finalization failed")
+
+    Ok(StreamArchiveReceipt(
+        archive_bytes: out.data,
+        archive_sha256: digest,
+        ustar_bytes_len: out.data.len() as i64,
+        member_count: members.len() as i64
+    ))
+
+@allow(primitive_api) # reason: explicit wire budgets and expected digest for incremental decoding
+pub fn decode_ustar_streaming(ustar_bytes: [u8], chunk_size: i64, max_bytes: i64,
+        max_files: i64, max_entry_bytes: i64, expected_sha256: text) -> Result<[StreamPackageMember], text>:
+    """Decode a USTAR byte stream in arbitrary bounded chunks (supporting short reads),
+    verifying EOF terminator and streaming SHA-256 digest."""
+    if chunk_size < 1 or chunk_size > max_bytes:
+        return Err("Invalid decode chunk_size: {chunk_size}")
+
+    var reader = UstarStreamReader.create(max_bytes, max_files, max_entry_bytes, chunk_size)?
+    var hasher = sha256_stream_v1_new()
+    var collector = _UstarCollector.create()
+
+    val total_len = ustar_bytes.len() as i64
+    var pos: i64 = 0
+    while pos < total_len:
+        val end = if pos + chunk_size < total_len: pos + chunk_size else: total_len
+        val chunk = _slice_u8(ustar_bytes, pos, end)
+        if not hasher.update(chunk):
+            return Err("SHA-256 update failed during USTAR decode")
+        val events = reader.feed(chunk)?
+        collector.consume(events)?
+        pos = end
+
+    reader.finish()?
+    if collector.active:
+        return Err("Incomplete USTAR member at stream finish")
+
+    val actual_sha = hasher.finish_hex() ?? ""
+    if expected_sha256 != "" and expected_sha256 != actual_sha:
+        return Err("USTAR stream SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}")
+
+    Ok(collector.members)
+
+@allow(primitive_api) # reason: explicit wire budgets and local PAX mode flags
+pub fn decode_ustar_with_local_pax_streaming(ustar_bytes: [u8], chunk_size: i64, max_bytes: i64,
+        max_files: i64, max_entry_bytes: i64, max_pax_bytes: i64,
+        allow_utf8: bool) -> Result<[StreamPackageMember], text>:
+    """Decode USTAR stream admitting bounded local PAX metadata headers (ASCII or UTF-8)."""
+    if chunk_size < 1 or chunk_size > max_bytes:
+        return Err("Invalid PAX decode chunk_size: {chunk_size}")
+
+    var reader = if allow_utf8:
+        UstarStreamReader.create_with_local_pax_utf8(max_bytes, max_files, max_entry_bytes, chunk_size, max_pax_bytes)?
+    else:
+        UstarStreamReader.create_with_local_pax(max_bytes, max_files, max_entry_bytes, chunk_size, max_pax_bytes)?
+
+    var collector = _UstarCollector.create()
+
+    val total_len = ustar_bytes.len() as i64
+    var pos: i64 = 0
+    while pos < total_len:
+        val end = if pos + chunk_size < total_len: pos + chunk_size else: total_len
+        val chunk = _slice_u8(ustar_bytes, pos, end)
+        val events = reader.feed(chunk)?
+        collector.consume(events)?
+        pos = end
+
+    reader.finish()?
+    if collector.active:
+        return Err("Incomplete PAX USTAR member at stream finish")
+    Ok(collector.members)
+
+@allow(primitive_api) # reason: explicit gzip/ustar streaming budgets and codec profile selector
+pub fn encode_targz_streaming(members: [StreamPackageMember], max_ustar_bytes: i64,
+        chunk_size: i64, use_fixed_deflate: bool) -> Result<StreamArchiveReceipt, text>:
+    """Encode members into a canonical single-member RFC 1952 .tar.gz stream in pure Simple."""
+    if chunk_size < 1 or chunk_size > 8192:
+        return Err("targz streaming chunk_size must be in 1..8192")
+
+    val ustar_res = encode_ustar_streaming(members, max_ustar_bytes, chunk_size)?
+    val ustar_bytes = ustar_res.archive_bytes
+    val ustar_len = ustar_bytes.len() as i64
+
+    var hasher = sha256_stream_v1_new()
+    var gz_bytes = _ByteAcc(data: [])
+
+    if use_fixed_deflate:
+        val max_out = match gzip_fixed_encoded_upper_bound_v1(ustar_len):
+            case Ok(v): v
+            case Err(_): return Err("Gzip fixed output bound overflow")
+        val limits = GzipFixedEncodeLimitsV1(
+            max_input_bytes: ustar_len,
+            max_output_bytes: max_out,
+            max_chunk_bytes: chunk_size
+        )
+        var enc = match GzipFixedEncoderV1.create(limits):
+            case Ok(e): e
+            case Err(_): return Err("Failed to initialize fixed-Huffman gzip encoder")
+        val hdr = match enc.start():
+            case Ok(h): h
+            case Err(_): return Err("Failed to start fixed-Huffman gzip encoder")
+        hasher.update(hdr)
+        gz_bytes.push_all(hdr)
+
+        var pos: i64 = 0
+        while pos < ustar_len:
+            val end = if pos + chunk_size < ustar_len: pos + chunk_size else: ustar_len
+            val chunk = _slice_u8(ustar_bytes, pos, end)
+            val emitted = match enc.update(chunk):
+                case Ok(out): out
+                case Err(_): return Err("Fixed-Huffman gzip update failed")
+            if emitted.len() > 0:
+                hasher.update(emitted)
+                gz_bytes.push_all(emitted)
+            pos = end
+
+        val fin = match enc.finish():
+            case Ok(out): out
+            case Err(_): return Err("Fixed-Huffman gzip finish failed")
+        if fin.len() > 0:
+            hasher.update(fin)
+            gz_bytes.push_all(fin)
+    else:
+        val max_out = match gzip_stored_encoded_size_v1(ustar_len):
+            case Ok(v): v
+            case Err(_): return Err("Gzip stored output bound overflow")
+        val limits = GzipStoredEncodeLimitsV1(
+            max_input_bytes: ustar_len,
+            max_output_bytes: max_out,
+            max_chunk_bytes: chunk_size
+        )
+        var enc = match GzipStoredEncoderV1.create(limits):
+            case Ok(e): e
+            case Err(_): return Err("Failed to initialize stored gzip encoder")
+        val hdr = match enc.start():
+            case Ok(h): h
+            case Err(_): return Err("Failed to start stored gzip encoder")
+        hasher.update(hdr)
+        gz_bytes.push_all(hdr)
+
+        var pos: i64 = 0
+        while pos < ustar_len:
+            val end = if pos + chunk_size < ustar_len: pos + chunk_size else: ustar_len
+            val chunk = _slice_u8(ustar_bytes, pos, end)
+            val emitted = match enc.update(chunk):
+                case Ok(out): out
+                case Err(_): return Err("Stored gzip update failed")
+            if emitted.len() > 0:
+                hasher.update(emitted)
+                gz_bytes.push_all(emitted)
+            pos = end
+
+        val fin = match enc.finish():
+            case Ok(out): out
+            case Err(_): return Err("Stored gzip finish failed")
+        if fin.len() > 0:
+            hasher.update(fin)
+            gz_bytes.push_all(fin)
+
+    val gz_sha = hasher.finish_hex() ?? ""
+    if gz_sha == "":
+        return Err("Failed to finalize .tar.gz SHA-256")
+
+    Ok(StreamArchiveReceipt(
+        archive_bytes: gz_bytes.data,
+        archive_sha256: gz_sha,
+        ustar_bytes_len: ustar_len,
+        member_count: members.len() as i64
+    ))
+
+@allow(primitive_api) # reason: explicit streaming chunk/member/archive budgets and profile toggle
+pub fn decode_targz_streaming(targz_bytes: [u8], chunk_size: i64, max_ustar_bytes: i64,
+        max_files: i64, max_entry_bytes: i64, expected_sha256: text,
+        allow_optional_gzip_headers: bool) -> Result<[StreamPackageMember], text>:
+    """Stream-decompress an RFC 1952 .tar.gz archive in arbitrary bounded chunks
+    (down to 1-byte short reads) directly into UstarStreamReader, validating CRC-32,
+    ISIZE, EOF, USTAR trailer, and streaming SHA-256."""
+    if chunk_size < 1 or chunk_size > 8192:
+        return Err("targz decode chunk_size must be in 1..8192")
+
+    var gz = if allow_optional_gzip_headers:
+        match GzipPackageStreamV1.create_with_optional_headers(max_ustar_bytes, 1024):
+            case Ok(g): g
+            case Err(e): return Err(_gzip_error_text(e))
+    else:
+        match GzipPackageStreamV1.create(max_ustar_bytes):
+            case Ok(g): g
+            case Err(e): return Err(_gzip_error_text(e))
+
+    var ustar_reader = UstarStreamReader.create(max_ustar_bytes, max_files, max_entry_bytes, 8192)?
+    var hasher = sha256_stream_v1_new()
+    var collector = _UstarCollector.create()
+
+    val total_len = targz_bytes.len() as i64
+    var pos: i64 = 0
+    var finished_gz = false
+
+    while pos < total_len:
+        val end = if pos + chunk_size < total_len: pos + chunk_size else: total_len
+        val chunk = _slice_u8(targz_bytes, pos, end)
+        hasher.update(chunk)
+        match gz.feed(chunk):
+            case Ok(_): pass_do_nothing("chunk accepted")
+            case Err(e): return Err(_gzip_error_text(e))
+
+        var draining = true
+        while draining:
+            match gz.pull(4096):
+                case Ok(step):
+                    match step:
+                        case GzipStreamStepV1.NeedInput:
+                            draining = false
+                        case GzipStreamStepV1.Output(plain):
+                            val events = ustar_reader.feed(plain)?
+                            collector.consume(events)?
+                        case GzipStreamStepV1.Finished(_):
+                            finished_gz = true
+                            draining = false
+                case Err(e):
+                    return Err(_gzip_error_text(e))
+        pos = end
+
+    if not finished_gz:
+        match gz.finish_input():
+            case Ok(_): pass_do_nothing("eof signaled")
+            case Err(e): return Err(_gzip_error_text(e))
+        var draining = true
+        while draining:
+            match gz.pull(4096):
+                case Ok(step):
+                    match step:
+                        case GzipStreamStepV1.NeedInput:
+                            draining = false
+                        case GzipStreamStepV1.Output(plain):
+                            val events = ustar_reader.feed(plain)?
+                            collector.consume(events)?
+                        case GzipStreamStepV1.Finished(_):
+                            finished_gz = true
+                            draining = false
+                case Err(e):
+                    return Err(_gzip_error_text(e))
+
+    if not finished_gz:
+        return Err("Truncated gzip stream: did not reach Finished receipt")
+
+    ustar_reader.finish()?
+    if collector.active:
+        return Err("Incomplete USTAR member after gzip stream completion")
+
+    val actual_sha = hasher.finish_hex() ?? ""
+    if expected_sha256 != "" and expected_sha256 != actual_sha:
+        return Err("targz stream SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}")
+
+    Ok(collector.members)
+
+@allow(primitive_api) # reason: bounded streaming read chunk and maximum byte budgets
+pub fn read_file_exact_streaming(path: text, chunk_size: i64, max_bytes: i64,
+        expected_sha256: text) -> Result<[u8], text>:
+    """Read a regular file through a retained descriptor in bounded chunks,
+    verifying unchanged descriptor identity, EOF completeness, and SHA-256."""
+    if chunk_size < 1 or chunk_size > 1048576 or max_bytes < 0:
+        return Err("Invalid retained streaming read limits")
+    var rf = retained_file_open(path, max_bytes as u64, false)?
+    var hasher = sha256_stream_v1_new()
+    var out = _ByteAcc(data: [])
+
+    var reading = true
+    while reading:
+        val chunk_res = rf.read(chunk_size)
+        match chunk_res:
+            case Ok(chunk):
+                if chunk.len() == 0:
+                    reading = false
+                else:
+                    if (out.data.len() as i64) + (chunk.len() as i64) > max_bytes:
+                        rf.close()
+                        return Err("Retained streaming read exceeded max_bytes ({max_bytes})")
+                    hasher.update(chunk)
+                    out.push_all(chunk)
+            case Err(err):
+                rf.close()
+                return Err(err)
+
+    match retained_file_identity_unchanged(rf):
+        case Ok(unchanged):
+            if not unchanged:
+                rf.close()
+                return Err("File identity changed during streaming read: {path}")
+        case Err(err):
+            rf.close()
+            return Err(err)
+
+    val expected_size = rf.size as i64
+    rf.close()
+
+    if (out.data.len() as i64) != expected_size:
+        return Err("Short read / size mismatch on '{path}': expected {expected_size}, got {out.data.len()}")
+
+    val actual_sha = hasher.finish_hex() ?? ""
+    if expected_sha256 != "" and expected_sha256 != actual_sha:
+        return Err("File SHA-256 mismatch for '{path}': expected {expected_sha256}, got {actual_sha}")
+
+    Ok(out.data)
+
+export StreamPackageMember, StreamArchiveReceipt
+export encode_ustar_streaming, decode_ustar_streaming, decode_ustar_with_local_pax_streaming
+export encode_targz_streaming, decode_targz_streaming, read_file_exact_streaming
