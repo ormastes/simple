@@ -1,0 +1,158 @@
+"""
+## Purpose and audience
+Game Studio IDE profile (gap 1 of
+doc/08_tracking/bug/studio_game_closure_gaps_2026-12-09.md). `--profile studio`
+activates the builtin `game.studio` extension through the narrow
+`onProfile:studio` event, which contributes exactly the four game commands
+that already have owners (scene open/save and Play-Here in
+`EditorSceneDocument`, desktop export in `app.game.export`). Deactivating the
+extension removes them again, an unknown profile name is refused, and the
+chosen profile survives a restart as the `ide.profile` workspace setting.
+Audience: editor/IDE and game-studio owners.
+## Operator workflow
+bin/simple test test/01_unit/app/ide/studio_profile_spec.spl
+## Compatibility and limitations
+The commands are registered in the extension host's command table; no
+dispatch handler is attached (the owners need an open document or project the
+host does not hold). Play-Here stays 2D-only.
+## Verification guidance and troubleshooting
+If the studio commands leak into the editor or caret profile, check the
+`activation.events` row of `builtin/game_studio_ext.spl`. If persistence
+fails with "private fn `workspace_load` ... is not visible", the `export`
+block of `std.editor.core.workspace` was dropped.
+"""
+# @manual_section: studio-ide-profile
+
+use std.spec
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.editor.core.session.{EditSession}
+use std.editor.extensions.builtin.game_studio_ext.{game_studio_ext_load}
+use std.io_runtime.{dir_create_all, getpid, time_now_unix_micros, env_get_or}
+use app.editor.editor_controller.{EditorController}
+use app.editor.profile_plan.{profile_names, profile_activation_plan, profile_apply, profile_persist, profile_restore}
+
+val STUDIO_COMMANDS: [text] = ["game.scene.open", "game.scene.save", "game.play_here", "game.export"]
+
+fn gs14_ctrl() -> EditorController:
+    var session = EditSession.new()
+    session.open_empty()
+    EditorController.new(session)
+
+fn gs14_command_ids(ctrl: EditorController) -> [text]:
+    var ids: [text] = []
+    for entry in ctrl.extension_host.command_registry:
+        ids.push(entry.command.id)
+    ids
+
+# Command ids registered in `after` that are absent in `before`.
+fn gs14_added(before: [text], after: [text]) -> [text]:
+    var added: [text] = []
+    for id in after:
+        if not before.contains(id):
+            added.push(id)
+    added
+
+fn gs14_fresh_root(tag: text) -> text:
+    val base = env_get_or("TMPDIR", "/tmp")
+    val dir = "{base}/gap14_studio_{tag}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(dir)
+    dir
+
+describe "game studio IDE profile":
+
+    it "lists studio as a known profile whose plan uses the narrow studio event":
+        # @req REQ-GAP14-001
+        step("studio is listed")
+        expect(profile_names().contains("studio")).to_equal(true)
+        step("every listed profile has an activation plan")
+        for name in profile_names():
+            expect(profile_activation_plan(name).ok).to_equal(true)
+        val plan = profile_activation_plan("studio")
+        # @capture(plan.steps)
+        expect(plan.steps.contains("event:onProfile:studio")).to_equal(true)
+        expect(plan.steps.contains("event:*")).to_equal(false)
+        step("builtin manifest decodes cleanly")
+        val load = game_studio_ext_load()
+        expect(load.issues.len()).to_equal(0)
+        expect(load.manifest.name).to_equal("game.studio")
+
+    it "activating studio adds exactly the four game commands":
+        # @req REQ-GAP14-002
+        step("baseline: only the Simple language")
+        val base = gs14_ctrl()
+        base.extension_host.activate_language("simple")
+        step("apply the studio profile")
+        val ctrl = gs14_ctrl()
+        profile_apply(ctrl, "studio")
+        val added = gs14_added(gs14_command_ids(base), gs14_command_ids(ctrl))
+        # @capture(added)
+        expect(added.len()).to_equal(STUDIO_COMMANDS.len())
+        for id in STUDIO_COMMANDS:
+            expect(added.contains(id)).to_equal(true)
+        expect(ctrl.extension_host.is_active("game.studio")).to_equal(true)
+        expect(ctrl.extension_host.active_count()).to_equal(2)
+        expect(ctrl.status_msg.contains("unknown profile")).to_equal(false)
+
+    it "editor and caret profiles never expose the studio commands":
+        # @req REQ-GAP14-002
+        for name in ["editor", "caret"]:
+            step("apply {name}")
+            val ctrl = gs14_ctrl()
+            profile_apply(ctrl, name)
+            expect(ctrl.extension_host.is_active("game.studio")).to_equal(false)
+            for id in STUDIO_COMMANDS:
+                expect(ctrl.extension_host.command_registered(id)).to_equal(false)
+        step("studio does not pull in caret commands")
+        val studio = gs14_ctrl()
+        profile_apply(studio, "studio")
+        expect(studio.extension_host.command_registered("caret.agent.quick_switch")).to_equal(false)
+
+    it "deactivating the studio extension removes its commands":
+        # @req REQ-GAP14-003
+        val ctrl = gs14_ctrl()
+        profile_apply(ctrl, "studio")
+        step("deactivate")
+        expect(ctrl.extension_host.deactivate("game.studio")).to_equal(true)
+        for id in STUDIO_COMMANDS:
+            expect(ctrl.extension_host.command_registered(id)).to_equal(false)
+        expect(ctrl.extension_host.extension_leftover_count("game.studio")).to_equal(0)
+        step("re-apply restores them")
+        profile_apply(ctrl, "studio")
+        for id in STUDIO_COMMANDS:
+            expect(ctrl.extension_host.command_registered(id)).to_equal(true)
+
+    it "refuses an unknown profile name without activating anything":
+        # @req REQ-GAP14-004
+        val plan = profile_activation_plan("studoi")
+        expect(plan.ok).to_equal(false)
+        expect(plan.steps.len()).to_equal(0)
+        val ctrl = gs14_ctrl()
+        val before = ctrl.extension_host.active_count()
+        profile_apply(ctrl, "studoi")
+        # @capture(ctrl.status_msg)
+        expect(ctrl.status_msg.contains("unknown profile 'studoi'")).to_equal(true)
+        expect(ctrl.extension_host.active_count()).to_equal(before)
+
+    it "persists the chosen profile and restores it on the next start":
+        # @req REQ-GAP14-005
+        step("fresh workspace restores the default editor profile")
+        val root = gs14_fresh_root("persist")
+        expect(profile_restore(root)).to_equal("editor")
+        step("persist studio")
+        val saved = profile_persist(root, "studio")
+        # @capture(saved)
+        expect(saved.is_ok()).to_equal(true)
+        expect(profile_restore(root)).to_equal("studio")
+        step("an unknown name is refused and the stored profile kept")
+        expect(profile_persist(root, "studoi").is_err()).to_equal(true)
+        expect(profile_restore(root)).to_equal("studio")
+        step("switching back round-trips too")
+        expect(profile_persist(root, "caret").is_ok()).to_equal(true)
+        expect(profile_restore(root)).to_equal("caret")
+        step("restored profile activates the studio commands")
+        expect(profile_persist(root, "studio").is_ok()).to_equal(true)
+        val ctrl = gs14_ctrl()
+        profile_apply(ctrl, profile_restore(root))
+        for id in STUDIO_COMMANDS:
+            expect(ctrl.extension_host.command_registered(id)).to_equal(true)

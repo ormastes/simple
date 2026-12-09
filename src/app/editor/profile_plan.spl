@@ -4,9 +4,12 @@
 # plus the two always-on languages. "caret" is chat-first: it activates only
 # the Simple language plus the builtin `caret.workbench` extension (view
 # container + views), reached by the narrow `onProfile:caret` event, never the
-# wildcard. Any other name is an explicit error with no steps.
+# wildcard. "studio" is the game studio: the Simple language plus the builtin
+# `game.studio` extension (scene open/save, Play-Here, export commands) via
+# `onProfile:studio`. Any other name is an explicit error with no steps.
 
 use app.editor.editor_controller.{EditorController}
+use std.editor.core.workspace.{workspace_load, workspace_save, workspace_get_setting, workspace_set_setting}
 use app.llm_caret.workbench.key_resolver.{KeyFocus}
 use app.llm_caret.workbench.session_source.{publish_live_focus, live_selected_provider}
 
@@ -15,12 +18,36 @@ struct ProfilePlan:
     steps: [text]
     error: text
 
+fn profile_names() -> [text]:
+    ["editor", "caret", "studio"]
+
 fn profile_activation_plan(profile: text) -> ProfilePlan:
     if profile == "caret":
         return ProfilePlan(ok: true, steps: ["language:simple", "event:onProfile:caret"], error: "")
+    if profile == "studio":
+        return ProfilePlan(ok: true, steps: ["language:simple", "event:onProfile:studio"], error: "")
     if profile == "editor" or profile == "":
         return ProfilePlan(ok: true, steps: ["event:*", "language:simple", "language:markdown"], error: "")
-    ProfilePlan(ok: false, steps: [], error: "unknown profile '{profile}' (expected editor or caret)")
+    ProfilePlan(ok: false, steps: [], error: "unknown profile '{profile}' (expected editor, caret or studio)")
+
+# The chosen profile is a workspace setting (`ide.profile`) of the existing
+# WorkspaceConfig owner, saved through its atomic writer. An unknown name is
+# refused before anything is written.
+fn profile_persist(root_path: text, profile: text) -> Result<text, text>:
+    val plan = profile_activation_plan(profile)
+    if not plan.ok:
+        return Err(plan.error)
+    val config = workspace_set_setting(workspace_load(root_path), "ide.profile", profile)
+    if not workspace_save(config):
+        return Err("could not write {config.storage_path}")
+    Ok(profile)
+
+# The persisted profile, or "editor" when none (or an unknown one) is stored.
+fn profile_restore(root_path: text) -> text:
+    val stored = workspace_get_setting(workspace_load(root_path), "ide.profile", "editor")
+    if profile_activation_plan(stored).ok:
+        return stored
+    "editor"
 
 fn profile_apply(ctrl: EditorController, profile: text):
     val plan = profile_activation_plan(profile)
@@ -83,4 +110,5 @@ fn profile_sync_context(ctrl: EditorController, profile: text):
 fn shell_view_ids(ctrl: EditorController) -> [text]:
     ctrl.extension_host.visible_view_ids()
 
+export profile_names, profile_persist, profile_restore
 export shell_key_focus, ProfilePlan,profile_activation_plan, profile_apply, shell_view_ids, caret_context_keys, profile_sync_context_with, profile_sync_context
