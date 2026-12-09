@@ -5,7 +5,8 @@ use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, Executio
 use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
 use std.scv.db_reducer.{MaterializedState, DbRow}
 use std.scv.distributed_identity.{EntityRef, entity_ref_validate, entity_ref_canonical}
-use std.scv.distributed_identity_map.{IdentityMap, identity_map_reverse}
+use std.scv.distributed_identity_map.IdentityMap
+use std.scv.db_identity_resolve.db_resolve_reference
 
 # Constructed only by the trusted projection owner from one retained, validated
 # row+identity generation. Never decode this object from an incoming request.
@@ -20,16 +21,6 @@ pub struct DevHubIssueReadV1:
     snapshot_revision: text
     row_snapshot_revision: text
     row: DbRow
-
-fn _issue_snapshot_key_v1(ref: EntityRef, identities: IdentityMap) -> text:
-    if not entity_ref_validate(ref).valid: return ""
-    if val uid = ref.provisional:
-        if uid.database_namespace != identities.database_namespace or (uid.entity_kind != "bug" and uid.entity_kind != "issue"): return ""
-        return entity_ref_canonical(ref)
-    if val alias = ref.settled:
-        if alias.database_namespace != identities.database_namespace or alias.authority_epoch != identities.authority_epoch or (alias.entity_kind != "bug" and alias.entity_kind != "issue"): return ""
-        return identity_map_reverse(identities, alias.entity_kind, alias.sequence)
-    ""
 
 fn _issue_snapshot_kind_v1(ref: EntityRef) -> text:
     if val uid = ref.provisional: return uid.entity_kind
@@ -52,10 +43,13 @@ pub fn devhub_issue_snapshot_read_v1(store: AuthorityStoreV1, caller: Authentica
     if snapshot.snapshot_revision != expected_revision: return Err("issue_revision_conflict")
     # The local adapter is deliberately bounded. The hosted owner will use its
     # indexed retained generation rather than loading an arbitrary full DB.
-    if snapshot.state.rows.len() > 65536 or snapshot.identities.bindings.len() > 65536: return Err("issue_unavailable")
-    val canonical = _issue_snapshot_key_v1(ref, snapshot.identities)
-    if canonical == "": return Err("issue_unavailable")
+    if snapshot.state.rows.len() > 65536 or snapshot.identities.bindings.len() > 65536 or snapshot.identities.high_water.len() > 65536: return Err("issue_unavailable")
+    if not entity_ref_validate(ref).valid: return Err("issue_unavailable")
     val expected_kind = _issue_snapshot_kind_v1(ref)
+    if expected_kind != "bug" and expected_kind != "issue": return Err("issue_unavailable")
+    val resolved = db_resolve_reference(ref, snapshot.identities)
+    if resolved.is_err(): return Err("issue_unavailable")
+    val canonical = entity_ref_canonical(resolved.unwrap())
     var found: i64 = -1
     for i in 0..snapshot.state.rows.len():
         val row = snapshot.state.rows[i]

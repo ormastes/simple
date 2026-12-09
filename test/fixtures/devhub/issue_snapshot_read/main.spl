@@ -16,6 +16,7 @@ var fixture_root: text = ""
 var calls: i64 = 0
 var wrong_scope: bool = false
 var alias_generation_changed: bool = false
+var malformed_projection: text = ""
 
 fn uid(namespace: text, kind: text, counter: u64) -> EntityUid:
     EntityUid(database_namespace: namespace, entity_kind: kind, actor: ActorIncarnation(hex: "ffeeddccbbaa99887766554433221100"), counter: counter)
@@ -51,7 +52,7 @@ fn lookup(scope: DevHubProjectScopeV1) -> Result<DevHubIssueSnapshotV1, text>:
     if scope.realm.value != "team" or (scope.project_id != "left" and scope.project_id != "right"): return Err("fixture_scope")
     val rows_wire = file_read_regular_no_follow_bounded(fixture_root + "/" + scope.project_id + "-rows", 1048576)?
     val aliases_wire = file_read_regular_no_follow_bounded(fixture_root + "/" + scope.project_id + "-aliases", 1048576)?
-    val state = db_snapshot_decode(rows_wire)?
+    var state = db_snapshot_decode(rows_wire)?
     var aliases = db_identity_snapshot_decode(aliases_wire)?
     var generation = pair_revision(rows_wire, aliases_wire)
     if alias_generation_changed:
@@ -59,6 +60,29 @@ fn lookup(scope: DevHubProjectScopeV1) -> Result<DevHubIssueSnapshotV1, text>:
         if next.code != "allocated": return Err("fixture_new_alias")
         aliases = next.state
         generation = pair_revision(rows_wire, db_identity_snapshot_encode(aliases)?)
+    if malformed_projection != "":
+        var found: i64 = -1
+        for i in 0..state.rows.len():
+            if state.rows[i].kind == "bug": found = i
+        if found < 0: return Err("fixture_no_bug")
+        var row = state.rows[found]
+        if malformed_projection == "duplicate": state.rows.push(row)
+        if malformed_projection == "tombstone":
+            row.tombstoned = true
+            state.rows[found] = row
+        if malformed_projection == "wrong-kind":
+            row.kind = "feature"
+            state.rows[found] = row
+        if malformed_projection == "quota":
+            var rows: [DbRow] = []
+            for i in 0..65537: rows.push(row)
+            state.rows = rows
+        if malformed_projection == "ambiguous-alias":
+            var idx: i64 = -1
+            for i in 0..aliases.bindings.len():
+                if aliases.bindings[i].entity_kind == "bug": idx = i
+            if idx < 0: return Err("fixture_no_alias")
+            aliases.bindings.push(aliases.bindings[idx])
     var returned = scope
     if wrong_scope: returned.project_id = "right"
     Ok(DevHubIssueSnapshotV1(scope: returned, snapshot_revision: generation, state: state, identities: aliases))
@@ -107,6 +131,11 @@ fn main() -> i64:
     alias_generation_changed = false
     val missing = entity_ref_settled(SettledAlias(database_namespace: left_ns, authority_epoch: 1, entity_kind: "bug", sequence: 99))
     if devhub_issue_snapshot_read_v1(store, alice, left, lp, 200, left_rev.unwrap(), missing, lookup).is_ok(): return 25
+    for mode in ["duplicate", "tombstone", "wrong-kind", "quota", "ambiguous-alias"]:
+        malformed_projection = mode
+        val malformed = devhub_issue_snapshot_read_v1(store, alice, left, lp, 200, left_rev.unwrap(), alias, lookup)
+        if malformed.is_ok() or malformed.unwrap_err() != "issue_unavailable": return 26
+    malformed_projection = ""
     wrong_scope = true
     if devhub_issue_snapshot_read_v1(store, alice, left, lp, 200, left_rev.unwrap(), alias, lookup).is_ok(): return 21
     wrong_scope = false
