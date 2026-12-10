@@ -420,9 +420,15 @@ Stage 1 of `doc/05_design/lib/stdlib/semantic_library_units.md`, §5 items 4-5.
   (`std_listed`; no umbrella hard route, no target dir prefix -- Stage 3 target
   is src/app/simple.sdn; the simple-std umbrella must list the tier __init__
   facades); a restricted rebuild after a lost sidecar labels the receipt's
-  objects by module so reuse converges; a cross-family sanitize collision
-  (`a.b` / `a_b` -> one `*_a_b.o`; staging is write-once so a reorder swaps
-  contents) is `LIBRARY_UNIT_OBJECT_NAME_COLLISION`; row paths are
+  objects by matching BYTES (sha256) so reuse converges; staging is write-once
+  but content-checked: an existing `<i>_<mod>.o` with other bytes (another
+  closure over the same unit dir, or a sanitize collision) leaves the row
+  staged as `<i>_<mod>.<sha256[0:16]>.o`, so a staged name never changes
+  content (fresh dirs keep plain names; bug
+  library_unit_write_once_staging_stale_object_identity_2026-12-10; open: the
+  unit key covers files, not closure rows, so a second closure can reuse the
+  first's receipt objects); a cross-family sanitize collision
+  (`a.b` / `a_b` -> one `*_a_b.o`) is still `LIBRARY_UNIT_OBJECT_NAME_COLLISION`; row paths are
   `path_normalize`d before ownership (`src/app/../lib` = `src/lib`); a target
   manifest listing a src/lib file is `LIBRARY_UNIT_TARGET_LISTS_STD`;
   carve-out: in simple-app the primitive-static route (src/lib/{core,pure,math,

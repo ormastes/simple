@@ -572,3 +572,46 @@ describe "library-unit family sidecar with colliding module names":
             if res.is_err():
                 expect(res.unwrap_err().contains("LIBRARY_UNIT_OBJECT_NAME_COLLISION")).to_equal(true)
         val _rm = dir_remove_all(root)
+
+fn _links_symbol(objs: [text], sym: text) -> bool:
+    for o in objs:
+        val (out, _e, _rc) = process_run("/bin/sh", ["-c", "nm '{o}' 2>/dev/null"])
+        for line in out.split("\n"):
+            if line.ends_with(" T {sym}"):
+                return true
+    false
+
+describe "library-unit staged object identity":
+    it "never links another closure's object staged under the same name":
+        # Closure 1 stages px.a_b (gc) as 0_px_a_b.o; closure 2 over the same
+        # unit dir has px.a.b (common) at index 0, same staged name. Write-once
+        # staging must not hand closure 2 the gc object labelled common.
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        val root = "build/spec_lu_staged_identity_{getpid()}"
+        val _c = dir_remove_all(root)
+        val _d = dir_create_all("{root}/objs")
+        val _e = dir_create_all("{root}/dist")
+        val ok = _write_all(root, [
+            ("app/simple.sdn", _manifest("px-app", "application", [], ["../la"])),
+            ("la/simple.sdn", _manifest("px-a", "library", ["common/c.spl", "gc_async_mut/g.spl"], [])),
+            ("la/common/c.spl", "pub fn pc() -> i64: 1\n"),
+            ("la/gc_async_mut/g.spl", "pub fn pg() -> i64: 2\n"),
+            ("app/main.spl", "fn main() -> i64: 0\n")])
+        expect(ok).to_equal(true)
+        val o = "{root}/objs"
+        val rc = _row(root, "px.a.b", "la/common/c.spl", _cc_obj(cc, o, "pc", "int pc(void) {{ return 1; }}\n"))
+        val rg = _row(root, "px.a_b", "la/gc_async_mut/g.spl", _cc_obj(cc, o, "pg", "int pg(void) {{ return 2; }}\n"))
+        val rm = _row(root, "px.main", "app/main.spl", _cc_obj(cc, o, "main", "int main(void) {{ return 0; }}\n"))
+        val first = library_unit_partition_and_archive_closure_v1(_req(root, "app/main.spl", [rg, rm], []), "internal")
+        if first.is_err(): expect(first.unwrap_err()).to_equal("")
+        val ud = first.unwrap().unit_artifacts[0].unit_dir
+        val (_o1, _e1, rmrc) = process_run("/bin/rm", ["-f", "{ud}/object_families.txt"])
+        expect(rmrc).to_equal(0)
+        for _call in [1, 2]:
+            val res = library_unit_partition_and_archive_closure_v1(_req(root, "app/main.spl", [rc, rm], ["common"]), "internal")
+            if res.is_err(): expect(res.unwrap_err()).to_equal("")
+            val objs = res.unwrap().effective_link_objects
+            expect(_links_symbol(objs, "pg")).to_equal(false)
+            expect(_links_symbol(objs, "pc")).to_equal(true)
+        val _rm = dir_remove_all(root)

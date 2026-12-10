@@ -26,7 +26,8 @@ use compiler.driver.driver_build.library_unit_dynlib_v1.{
 }
 use compiler.driver.driver_build.library_unit_static_v1.{
     library_unit_static_whole_archive_flags_v1,
-    library_unit_partition_and_archive_closure_v1
+    library_unit_partition_and_archive_closure_v1,
+    _static_stage_objects_into_unit_dir_v1
 }
 
 fn _compile_static_spec_c_obj(cc: text, src_path: text, obj_path: text, code: text) -> bool:
@@ -236,3 +237,29 @@ describe "library_unit_partition_and_archive_closure_v1":
             expect(run_code).to_equal(0)
 
             val _rm = dir_remove_all(root)
+
+describe "library_unit static object staging identity":
+    it "never serves an existing staged name whose bytes differ from the row's object":
+        val cc = find_c_compiler()
+        val root = "build/spec_lu_stage_identity_{getpid()}"
+        val _c = dir_remove_all(root)
+        expect(dir_create_all("{root}/objs")).to_equal(true)
+        expect(_compile_static_spec_c_obj(cc, "{root}/objs/g.c", "{root}/objs/g.o", "int pg(void) { return 2; }\n")).to_equal(true)
+        expect(_compile_static_spec_c_obj(cc, "{root}/objs/c.c", "{root}/objs/c.o", "int pc(void) { return 1; }\n")).to_equal(true)
+        val ud = "{root}/unit"
+        val first = _static_stage_objects_into_unit_dir_v1(ud, [LibraryUnitClosureModuleRowV1(module_name: "px.a_b", source_path: "", object_path: "{root}/objs/g.o")])
+        expect(first.unwrap()).to_equal(["0_px_a_b.o"])
+        # Same bytes again: the plain name is reused.
+        val again = _static_stage_objects_into_unit_dir_v1(ud, [LibraryUnitClosureModuleRowV1(module_name: "px.a_b", source_path: "", object_path: "{root}/objs/g.o")])
+        expect(again.unwrap()).to_equal(["0_px_a_b.o"])
+        # Another module at the same index and sanitized name: a different,
+        # content-named object holding the row's own bytes.
+        val other = _static_stage_objects_into_unit_dir_v1(ud, [LibraryUnitClosureModuleRowV1(module_name: "px.a.b", source_path: "", object_path: "{root}/objs/c.o")])
+        val name = other.unwrap()[0]
+        expect(name == "0_px_a_b.o").to_equal(false)
+        expect(name.starts_with("0_px_a_b.")).to_equal(true)
+        val (_o1, _e1, same) = process_run("/usr/bin/cmp", ["-s", "{ud}/objects/{name}", "{root}/objs/c.o"])
+        expect(same).to_equal(0)
+        val (_o2, _e2, kept) = process_run("/usr/bin/cmp", ["-s", "{ud}/objects/0_px_a_b.o", "{root}/objs/g.o"])
+        expect(kept).to_equal(0)
+        val _rm = dir_remove_all(root)

@@ -167,8 +167,20 @@ fn _static_stage_objects_into_unit_dir_v1(unit_dir: text, rows: [LibraryUnitClos
             if not file_exists(row.object_path):
                 return Err("missing module object '{row.object_path}' for {row.module_name}")
             val safe_mod = row.module_name.replace("/", "_").replace(".", "_").replace(":", "_")
-            val obj_name = "{idx}_{safe_mod}.o"
-            val dst = "{objs_dir}/{obj_name}"
+            var obj_name = "{idx}_{safe_mod}.o"
+            var dst = "{objs_dir}/{obj_name}"
+            # Staging is write-once, and two closures over one unit dir (or a
+            # reorder) can put different modules at one index (`a.b` and `a_b`
+            # sanitize alike). An existing object with other bytes keeps its
+            # name; this row stages under a content-named sibling, so a staged
+            # name never changes content. Fresh unit dirs keep the plain name.
+            if file_exists(dst):
+                val want = file_hash_sha256_or_shell(row.object_path)
+                if want.byte_len() != 64:
+                    return Err("cannot hash module object '{row.object_path}'")
+                if file_hash_sha256_or_shell(dst) != want:
+                    obj_name = "{idx}_{safe_mod}.{want.substring(0, 16)}.o"
+                    dst = "{objs_dir}/{obj_name}"
             if not file_exists(dst):
                 val tmp_dst = "{dst}.tmp.{getpid()}"
                 val _del_tmp = file_delete(tmp_dst)
@@ -292,7 +304,7 @@ fn _static_read_families_v1(unit_dir: text, object_paths: [text]) -> Option<Dict
 # Staged object `<row index>_<module>.o` -> family of that closure row, merged
 # into the existing sidecar (a rebuild under another row order stages new
 # names beside the receipt's, and both must stay labelled: a receipt object
-# not in the sidecar takes the family of the staged object for the same module,
+# not in the sidecar takes the family of the staged object with the same bytes,
 # so a rebuild after a lost sidecar converges instead of rebuilding every call).
 fn _static_record_families_v1(unit_dir: text, unit: text, names: [text], row_families: [text], receipt_names: [text]) -> Result<Dict<text, text>, text>:
     var out: Dict<text, text> = {}
@@ -308,21 +320,34 @@ fn _static_record_families_v1(unit_dir: text, unit: text, names: [text], row_fam
         if idx < 0 or idx >= row_families.len():
             return Err("unit '{unit}': staged object '{name}' maps to no closure row")
         out[name] = row_families[idx]
-    # Two modules can sanitize to one object name (`a.b` and `a_b`). Staging is
-    # write-once, so after a reorder `<i>_a_b.o` may hold the OTHER module's
-    # code: a name-derived family is only sound when every module sharing the
-    # name has one family. Refuse a cross-family collision instead of guessing
-    # (a gc object labelled common would enter a restricted link).
+    # Two modules can sanitize to one object name (`a.b` and `a_b`). Staged
+    # names are content-stable now (see staging), but a cross-family collision
+    # stays refused (#15949) so family labels never hinge on row order.
     var by_module: Dict<text, text> = {}
     for name in names:
-        val smod = name.substring(name.index_of("_") + 1)
+        # Module part only: `<i>_<mod>.o` and its content-named `<i>_<mod>.<hash>.o`
+        # (`<mod>` has no `.`) are one module.
+        val after = name.substring(name.index_of("_") + 1)
+        val smod = after.substring(0, after.index_of("."))
         if by_module.contains_key(smod) and by_module[smod] != out[name]:
             return Err("LIBRARY_UNIT_OBJECT_NAME_COLLISION: unit '{unit}': modules of families '{by_module[smod]}' and '{out[name]}' both stage as '*_{smod}'; rename one module")
         by_module[smod] = out[name]
+    # A receipt object (possibly another closure's) takes a family only from a
+    # staged object with the same bytes; a name match proves nothing.
+    var by_hash: Dict<text, text> = {}
+    var hashed = false
     for rname in receipt_names:
-        val rmod = rname.substring(rname.index_of("_") + 1)
-        if not out.contains_key(rname) and by_module.contains_key(rmod):
-            out[rname] = by_module[rmod]
+        if out.contains_key(rname):
+            continue
+        if not hashed:
+            for name in names:
+                val h = file_hash_sha256_or_shell("{unit_dir}/objects/{name}")
+                if h.byte_len() == 64:
+                    by_hash[h] = if by_hash.contains_key(h) and by_hash[h] != out[name]: "" else: out[name]
+            hashed = true
+        val rh = file_hash_sha256_or_shell("{unit_dir}/objects/{rname}")
+        if rh.byte_len() == 64 and by_hash.contains_key(rh) and by_hash[rh] != "":
+            out[rname] = by_hash[rh]
     var body = ""
     for key in canonical_identity_sort_texts(out.keys()):
         body = body + "{key}\t{out[key]}\n"
