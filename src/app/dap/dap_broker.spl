@@ -20,10 +20,10 @@ use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.nogc_sync_mut.io_runtime.{getpid, time_now_unix_micros}
 use std.common.debug.contracts_v1.{debug_wire_v1}
 use std.daemon_sdk.lock.{is_daemon_running}
-use app.debug_broker.state.{SessionRecordV1}
+use app.debug_broker.state.{SessionRecordV1, TargetStateV1}
 use app.debug_broker.protocol_v1.{BrokerStatusV1, BrokerReplyV1, BrokerRequestV1, broker_request_v1}
-use app.debug_broker.registry.{registry_root}
-use app.debug_broker.transport.{broker_config, broker_call}
+use app.debug_broker.registry.{registry_root, registry_keyed_path, registry_selection_key}
+use app.debug_broker.transport.{broker_config, broker_call_watching}
 use app.cli_debug.debug_bg_cli_v1.{debug_bg_args_default_v1, debug_launch_request_v1, debug_mutation_request_v1, debug_ensure_owner_v1}
 
 val HANDLES_PER_EPOCH: i64 = 1000000
@@ -125,8 +125,21 @@ pub struct DapCliOutV1:
 fn dap_out(code: i64, lines: [text]) -> DapCliOutV1:
     DapCliOutV1(code: code, lines: lines)
 
-fn dap_record_path(root: text) -> text:
-    "{root}/dap_client"
+# Keyed by the task selection (SIMPLE_DEBUG_TASK, else SIMPLE_AGENT_ID): two tasks in one
+# workspace never share, overwrite or close each other's DAP session.
+pub fn dap_record_path_v1(root: text, key: text) -> text:
+    registry_keyed_path("{root}/dap_client", key)
+
+# The guarded close sent for the previously recorded session before a relaunch replaces it.
+pub fn dap_close_request_v1(c: DapBrokerClientV1, stop_gen: i64, rid: text) -> BrokerRequestV1:
+    debug_mutation_request_v1("close", c.daemon, c.sid, c.incarnation, stop_gen, rid)
+
+# frames/variables describe a stop; any other target state has no frames to report. "" = allowed.
+pub fn dap_inspect_refusal_v1(live: SessionRecordV1) -> text:
+    match live.target:
+        case Stopped: ""
+        case Running: "target is running; pause or wait for a stop before frames/variables"
+        case _: "target is not stopped; no frames to report"
 
 # Unique per invocation and per call; never reused for a retry.
 fn dap_rid(op: text) -> text:
@@ -152,12 +165,28 @@ fn dap_observe(c: DapBrokerClientV1) -> Result<SessionRecordV1, text>:
     val rid = dap_rid("observe")
     val req = broker_request_v1(rid, "observe", c.daemon, c.sid, c.incarnation, "", 0, 0, 1000,
         debug_wire_v1(rid, "{c.daemon}/{c.sid}", "control", "debug", "observe", "text", ""))
-    val reply = broker_call(cfg, req, 11000)
+    val reply = broker_call_watching(cfg, req, 11000)
     if not reply_is_ok(reply):
         return Err("observe {c.daemon}/{c.sid}: {reply.reason}")
     match reply.record:
         case None: Err("observe {c.daemon}/{c.sid}: no session record")
         case Some(r): Ok(r)
+
+# Close the recorded session before its record is replaced. "" = closed or already gone
+# (no live owner / no session to observe); otherwise the reason the close failed.
+fn dap_close_prior(c: DapBrokerClientV1) -> text:
+    val live_r = dap_observe(c)
+    if live_r.is_err():
+        return ""
+    val live = live_r.unwrap()
+    val already_closed = match live.session:
+        case Closed: true
+        case _: false
+    if already_closed:
+        return ""
+    val req = dap_close_request_v1(c, live.stop_generation, dap_rid("close"))
+    val reply = broker_call_watching(broker_config(registry_root(), c.daemon), req, 15000)
+    if reply_is_ok(reply): "" else: "close {c.daemon}/{c.sid}: {reply.reason}"
 
 # Launch through the broker owner (found live or spawned), exactly like `simple debug --bg`.
 fn dap_launch_live(argv: [text]) -> Result<DapBrokerClientV1, text>:
@@ -174,7 +203,7 @@ fn dap_launch_live(argv: [text]) -> Result<DapBrokerClientV1, text>:
         i = i + 1
     a.run_args = rest
     val req = debug_launch_request_v1(a, DAP_DAEMON, dap_rid("launch"))
-    dap_client_from_launch_reply_v1(broker_call(broker_config(root, DAP_DAEMON), req, 30000))
+    dap_client_from_launch_reply_v1(broker_call_watching(broker_config(root, DAP_DAEMON), req, 30000))
 
 # `simple dap broker ...`: each call is a separate process; the client record carries the live
 # broker session (daemon, sid, incarnation, stop generation) and the handle epoch between them.
@@ -182,7 +211,7 @@ pub fn dap_broker_cli_v1(args: [text], root: text) -> DapCliOutV1:
     if args.len() == 0:
         return dap_out(2, ["usage: simple dap broker <launch <program> [args]|capabilities|frames|variables <handle>|continue|next>"])
     val cmd = args[0]
-    val rec = dap_record_path(root)
+    val rec = dap_record_path_v1(root, registry_selection_key())
     if cmd == "launch":
         if args.len() < 2:
             return dap_out(2, ["usage: simple dap broker launch <program> [args]"])
@@ -192,15 +221,27 @@ pub fn dap_broker_cli_v1(args: [text], root: text) -> DapCliOutV1:
             argv.push(args[i])
             i = i + 1
         mkdir_p(root)
+        var notes: [text] = []
+        val prior = dap_client_load_v1(rec)
+        if prior.is_some():
+            val closed = dap_close_prior(prior.unwrap())
+            if closed != "":
+                return dap_out(1, ["error: prior session not closed, record kept: {closed}"])
+            notes.push("closed prior session {prior.unwrap().daemon}/{prior.unwrap().sid}")
         if file_exists(rec):
             file_delete(rec)
         match dap_launch_live(argv):
             case Err(e):
-                return dap_out(1, ["error: inferior not proven: {e}", dap_caps_line(false)])
+                notes.push("error: inferior not proven: {e}")
+                notes.push(dap_caps_line(false))
+                return dap_out(1, notes)
             case Ok(c):
                 if not dap_client_save_v1(rec, c):
                     return dap_out(1, ["error: cannot save client record {rec}", dap_caps_line(false)])
-                return dap_out(0, ["proven {c.daemon}/{c.sid} incarnation {c.incarnation} stop {c.stop_gen}", dap_caps_line(true)])
+                var ok_lines = ["proven {c.daemon}/{c.sid} incarnation {c.incarnation} stop {c.stop_gen}", dap_caps_line(true)]
+                for n in notes:
+                    ok_lines.push(n)
+                return dap_out(0, ok_lines)
     val loaded = dap_client_load_v1(rec)
     if cmd == "capabilities":
         return dap_out(0, [dap_caps_line(loaded.is_some())])
@@ -221,21 +262,28 @@ pub fn dap_broker_cli_v1(args: [text], root: text) -> DapCliOutV1:
         if req_r.is_err():
             return dap_out(1, ["error: {req_r.unwrap_err()}"])
         val req = req_r.unwrap()
-        val reply = broker_call(broker_config(registry_root(), c.daemon), req, 15000)
+        val reply = broker_call_watching(broker_config(registry_root(), c.daemon), req, 15000)
         if not reply_is_ok(reply):
             return dap_out(1, ["error: {cmd} {c.daemon}/{c.sid}: {reply.reason}"])
         val next = dap_client_on_resume_v1(c)
         if not dap_client_save_v1(rec, next):
             return dap_out(1, ["error: cannot save client record {rec}"])
         return dap_out(0, ["{cmd}: {req.op} sent to {c.daemon}/{c.sid} at stop {live.stop_generation}; handles invalidated (epoch {next.epoch})"])
+    # The broker exposes no frame/variable data yet: what is issued is a stop handle only, and it
+    # says so. Never issued for a target that is not stopped.
+    val refusal = dap_inspect_refusal_v1(live)
+    if refusal != "":
+        if not dap_client_save_v1(rec, c):
+            return dap_out(1, ["error: cannot save client record {rec}"])
+        return dap_out(1, ["error: {cmd}: {refusal}"])
     if cmd == "frames":
         val issued = dap_handles_issue_v1(c)
         if not dap_client_save_v1(rec, issued.client):
             return dap_out(1, ["error: cannot save client record {rec}"])
-        return dap_out(0, ["frame {issued.handle} stop {live.stop_generation}"])
+        return dap_out(0, ["frame {issued.handle} stop {live.stop_generation} (stop handle only; frame data unsupported by broker)"])
     if not dap_client_save_v1(rec, c):
         return dap_out(1, ["error: cannot save client record {rec}"])
     val h = args[1].to_int()
     if h.is_none() or not dap_handle_valid_v1(c, h ?? 0):
         return dap_out(1, ["error: stale handle {args[1]} (epoch {c.epoch}); request frames again"])
-    dap_out(0, ["variables {args[1]}: valid at stop {live.stop_generation} (epoch {c.epoch})"])
+    dap_out(0, ["variables {args[1]}: handle valid at stop {live.stop_generation} (epoch {c.epoch}); variable data unsupported by broker"])
