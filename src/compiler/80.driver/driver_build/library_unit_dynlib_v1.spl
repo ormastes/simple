@@ -1652,6 +1652,9 @@ pub fn library_unit_partition_and_package_closure_v1(
     else:
         LibraryUnitListedPartitionV1(owner_by_file: {}, files_by_unit: {})
     val owner_manifests = if any_listed: library_unit_unlisted_manifests_v1(manifests) else: manifests
+    # Once any unit lists a std source, every src/lib row must be claimed by a
+    # listed unit: no directory route (umbrella or target prefix) absorbs a stray.
+    val std_listed = listed.owner_by_file.keys().any(\k: k.starts_with("src/lib/"))
     val plan = match library_unit_plan_v1(decls):
         case Ok(p): p
         case Err(e): return Err(e)
@@ -1683,6 +1686,8 @@ pub fn library_unit_partition_and_package_closure_v1(
                 var listed_bucket = rows_by_unit[listed.owner_by_file[rel_src]]
                 listed_bucket.push(row)
                 rows_by_unit[listed.owner_by_file[rel_src]] = listed_bucket
+            elif std_listed and rel_src.starts_with("src/lib/"):
+                return Err("LIBRARY_UNIT_SOURCE_UNOWNED: closure source '{rel_src}' is claimed by no unit")
             elif rel_src.starts_with("src/lib/") and rows_by_unit.contains_key("simple-std") and manifest_by_name["simple-std"].sources.len() == 0:
                 var std_bucket = rows_by_unit["simple-std"]
                 std_bucket.push(row)
@@ -1714,7 +1719,7 @@ pub fn library_unit_partition_and_package_closure_v1(
         for row in req.rows:
             val rel_src = _dynlib_strip_scv_snapshot_prefix_v1(root, row.source_path)
             val owner = if listed.owner_by_file.contains_key(rel_src): listed.owner_by_file[rel_src] else: _dynlib_most_specific_owner_v1(owner_manifests, rel_src)
-            if any_listed and owner == "":
+            if any_listed and (owner == "" or (std_listed and rel_src.starts_with("src/lib/") and not listed.owner_by_file.contains_key(rel_src))):
                 return Err("LIBRARY_UNIT_SOURCE_UNOWNED: closure source '{rel_src}' is claimed by no unit")
             if owner != "" and owner != target_unit_name and manifest_by_name.contains_key(owner) and
                     manifest_by_name[owner].kind == "library":

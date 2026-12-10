@@ -288,8 +288,10 @@ fn _static_read_families_v1(unit_dir: text, object_paths: [text]) -> Option<Dict
 
 # Staged object `<row index>_<module>.o` -> family of that closure row, merged
 # into the existing sidecar (a rebuild under another row order stages new
-# names beside the receipt's, and both must stay labelled).
-fn _static_record_families_v1(unit_dir: text, unit: text, names: [text], row_families: [text]) -> Result<Dict<text, text>, text>:
+# names beside the receipt's, and both must stay labelled: a receipt object
+# not in the sidecar takes the family of the staged object for the same module,
+# so a rebuild after a lost sidecar converges instead of rebuilding every call).
+fn _static_record_families_v1(unit_dir: text, unit: text, names: [text], row_families: [text], receipt_names: [text]) -> Result<Dict<text, text>, text>:
     var out: Dict<text, text> = {}
     val path = _static_families_path_v1(unit_dir)
     if file_exists(path):
@@ -303,6 +305,13 @@ fn _static_record_families_v1(unit_dir: text, unit: text, names: [text], row_fam
         if idx < 0 or idx >= row_families.len():
             return Err("unit '{unit}': staged object '{name}' maps to no closure row")
         out[name] = row_families[idx]
+    var by_module: Dict<text, text> = {}
+    for name in names:
+        by_module[name.substring(name.index_of("_") + 1)] = out[name]
+    for rname in receipt_names:
+        val rmod = rname.substring(rname.index_of("_") + 1)
+        if not out.contains_key(rname) and by_module.contains_key(rmod):
+            out[rname] = by_module[rmod]
     var body = ""
     for key in canonical_identity_sort_texts(out.keys()):
         body = body + "{key}\t{out[key]}\n"
@@ -382,7 +391,10 @@ fn _static_build_or_reuse_unit_v1(
     # sidecar, no family archives.
     if not families_on:
         return Ok((iface_built.source_digest, iface_built.iface.digest, Some(plain)))
-    val recorded = match _static_record_families_v1(unit_dir, unit_name, staged_names, row_families):
+    val receipt_names = match library_unit_receipt_read_v1(unit_dir):
+        case Ok(r): r.objects
+        case Err(_): []
+    val recorded = match _static_record_families_v1(unit_dir, unit_name, staged_names, row_families, receipt_names):
         case Ok(m): m
         case Err(e): return Err(e)
     val fresh = match _static_with_families_v1(plain, recorded):
@@ -492,6 +504,9 @@ pub fn library_unit_partition_and_archive_closure_v1(
     else:
         LibraryUnitListedPartitionV1(owner_by_file: {}, files_by_unit: {})
     val owner_manifests = if any_listed: library_unit_unlisted_manifests_v1(manifests) else: manifests
+    # Once any unit lists a std source, every src/lib row must be claimed by a
+    # listed unit: no directory route (umbrella or target prefix) absorbs a stray.
+    val std_listed = listed.owner_by_file.keys().any(\k: k.starts_with("src/lib/"))
     # Family filtering applies to closures with a listed unit only: an unlisted
     # closure links exactly as before whatever the policy lists.
     val restrict = any_listed and req.allowed_families.len() > 0
@@ -523,6 +538,8 @@ pub fn library_unit_partition_and_archive_closure_v1(
                     listed.owner_by_file[rel_src] != target_unit_name and
                     manifest_by_name[listed.owner_by_file[rel_src]].kind == "library"):
                 _static_append_unit_row(rows_by_unit, listed.owner_by_file[rel_src], row)
+            elif std_listed and rel_src.starts_with("src/lib/"):
+                return Err("LIBRARY_UNIT_SOURCE_UNOWNED: closure source '{rel_src}' is claimed by no unit")
             elif rel_src.starts_with("src/lib/") and rows_by_unit.contains_key("simple-std") and manifest_by_name["simple-std"].sources.len() == 0:
                 _static_append_unit_row(rows_by_unit, "simple-std", row)
             elif rel_src.starts_with("src/compiler/00.common/") and rows_by_unit.contains_key("simple-compiler-common") and manifest_by_name["simple-compiler-common"].sources.len() == 0:
@@ -545,7 +562,7 @@ pub fn library_unit_partition_and_archive_closure_v1(
         for row in req.rows:
             val rel_src = _static_strip_scv_snapshot_prefix_v1(root, row.source_path)
             val owner = _static_owner_v1(listed, owner_manifests, rel_src)
-            if any_listed and owner == "":
+            if any_listed and (owner == "" or (std_listed and rel_src.starts_with("src/lib/") and not listed.owner_by_file.contains_key(rel_src))):
                 return Err("LIBRARY_UNIT_SOURCE_UNOWNED: closure source '{rel_src}' is claimed by no unit")
             if owner != "" and owner != target_unit_name and manifest_by_name.contains_key(owner) and manifest_by_name[owner].kind == "library":
                 _static_append_unit_row(rows_by_unit, owner, row)
