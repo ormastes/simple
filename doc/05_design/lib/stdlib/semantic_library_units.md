@@ -697,10 +697,12 @@ stay in `encoding`, where §2 puts `structural/parse`); `io/linux_process_owner`
 lines, the implementation) is in `rt-base`; `nogc_async_mut/concurrent/mutex`
 (17 lines) stays in `async`, because moving it adds a back-edge row. The
 tier-less `use std.concurrent.mutex` of `gc_async_mut/http_server/ssr_submitter`
-resolves to the `nogc_async_mut` copy under `TIER_PRECEDENCE` (edge
-`http -> async`) and to the `nogc_sync_mut` copy under the Rust seed's variant
-order (`http -> rt-base`); both are forward, so the checker result does not
-depend on the order, but the unit the file actually links against does.
+resolves to the `nogc_async_mut` copy (edge `http -> async`). The Rust seed
+agrees: `gc_async_mut` has no copy, so it falls back to
+`STDLIB_FAMILY_SEARCH_ORDER` (`module_resolver/mod.rs`), which also starts at
+`nogc_async_mut` (read, not measured; corrects the slice-6 wording, which named
+the seed's importer-tier `VARIANTS` list as its search order). The import is
+still tier-less; naming the tier is the fix (D2).
 
 `io-sffi` size, counted with the loose facade rule (a file is a facade when
 every line is blank, a comment, a docstring, or an import/export form
