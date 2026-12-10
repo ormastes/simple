@@ -27,8 +27,12 @@ Rust seed compiles the same tree cleanly. Two distinct source-level causes:
    (`lower_unresolved_array_push`, chain-copy fallback):
    `MirType(kind: MirTypeKind.Array(MirType.i64(), None))` passed `None` as the
    `size` payload, but `Array(element: MirType, size: i64)` takes a plain i64 —
-   a payload type mismatch. The unsized form is `Slice(element: MirType)`; the
-   fallback now uses `MirType(kind: MirTypeKind.Slice(MirType.i64()))`.
+   a payload type mismatch. The landed fix (9953354e000) uses
+   `MirType(kind: MirTypeKind.Array(MirType.i64(), 0))` — an explicit zero size,
+   NOT `Slice`: `maybe_copy_array_value` only inspects `MirTypeKind.Array(elem,
+   _)` arms, so a `Slice` fallback would miss the copy path. (The p4rel lane's
+   earlier @workaround commit 9906f8a2ea2 used `Slice`; it linked but diverged
+   from the upstream fix and is superseded by it.)
 
 ## Tests
 
