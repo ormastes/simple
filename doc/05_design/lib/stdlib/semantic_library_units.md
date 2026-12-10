@@ -392,10 +392,19 @@ gain; 4-6 block correctness of a split build.
    so either the manifest gains an explicit source list, or the files move so
    that each unit is one directory (§7, decision 1). In both cases a nested
    manifest's files must be subtracted from its parent.
+   *Status 2026-12-10:* implemented as `project.source_paths` (decision 1(a));
+   `library_unit_source_files_v1` subtracts nested manifests and the paths
+   they list (`library_unit_source_list_v1_spec`).
 5. **Unit-aware module resolution.** 3,088 tier-less imports resolve by a tier
    search order that is written four ways in five places (§1). Per-unit builds need one
    order, and an import that resolves outside the importer's declared
    dependencies must be an error, not a silent pick.
+   *Status 2026-12-10:* one order, `SOURCE_ROOT_STD_FAMILY_ORDER_V1`
+   (`00.common/source_root_resolution.spl`; seed `STDLIB_FAMILY_SEARCH_ORDER`).
+   At this base the five sites already agreed in content; they now read one
+   definition. The admission rule (`library_unit_resolve_v1.spl`, direct
+   dependencies only) runs in the three closure walks and is inert until a
+   unit lists its sources (`library_unit_import_resolve_wiring_spec`).
 6. **Family selection inside a unit.** 41 of the 54 units hold both `gc_*` and
    `nogc_*` modules. No-GC target presets (for example the wasm32-wasi preset,
    `target_presets.spl:166`) set `allowed_families` to

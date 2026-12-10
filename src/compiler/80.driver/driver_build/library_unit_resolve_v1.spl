@@ -1,0 +1,68 @@
+# Unit-aware import admission (semantic_library_units.md §5 item 5).
+#
+# Pure: the caller supplies the declarations (library_unit_decl_parse_v1) and
+# repo-relative paths. A path belongs to the unit with the most specific
+# source entry containing it: `project.source_paths` entries when listed, else
+# the manifest directory. Files beat directories, a nested manifest beats its
+# parent, and a sibling sharing only a name prefix never matches.
+#
+# Enforcement is keyed on the IMPORTER: only an importer whose unit lists its
+# sources is checked, so a tree with no listed unit (today's: src/lib is one
+# directory unit) is inert by construction. A checked import must land in the
+# importer's own unit or a DIRECT dependency (§4 lists direct dependencies
+# exhaustively); anything else, including a target no declared unit owns, is
+# an error, never a silent pick.
+
+use compiler.driver.driver_build.library_unit_plan_v1.{LibraryUnitDeclV1}
+
+pub struct LibraryUnitScopeV1:
+    units: [LibraryUnitDeclV1]
+
+pub fn library_unit_scope_v1(decls: [LibraryUnitDeclV1]) -> LibraryUnitScopeV1:
+    LibraryUnitScopeV1(units: decls)
+
+fn _library_unit_within_v1(path: text, entry: text) -> bool:
+    if entry == "" or entry == ".":
+        return not path.starts_with("../") and not path.starts_with("/")
+    path == entry or path.starts_with(entry + "/")
+
+# Index of the owning unit, -1 when none.
+fn _library_unit_owner_index_v1(scope: LibraryUnitScopeV1, path: text) -> i64:
+    var best = -1
+    var best_len: i64 = -1
+    var i = 0
+    while i < scope.units.len():
+        val u = scope.units[i]
+        val entries = if u.sources.len() > 0: u.sources else: [u.dir]
+        for e in entries:
+            if _library_unit_within_v1(path, e):
+                # A whole-file match outranks any directory of equal text length.
+                val score = if path == e: e.byte_len() + 1 else: e.byte_len()
+                if score > best_len:
+                    best_len = score
+                    best = i
+        i = i + 1
+    best
+
+pub fn library_unit_owner_v1(scope: LibraryUnitScopeV1, path: text) -> text:
+    val i = _library_unit_owner_index_v1(scope, path)
+    if i < 0: "" else: scope.units[i].name
+
+pub fn library_unit_import_check_v1(scope: LibraryUnitScopeV1, importer: text,
+        target: text, module_path: text) -> Result<(), text>:
+    val ii = _library_unit_owner_index_v1(scope, importer)
+    if ii < 0:
+        return Ok(())
+    val iu = scope.units[ii]
+    if iu.sources.len() == 0:
+        return Ok(())
+    val ti = _library_unit_owner_index_v1(scope, target)
+    if ti == ii:
+        return Ok(())
+    if ti < 0:
+        return Err("LIBRARY_UNIT_IMPORT_UNDECLARED: import '{module_path}' in {importer} (unit '{iu.name}') resolves to {target}, which no declared unit owns")
+    val tu = scope.units[ti]
+    for dep in iu.deps:
+        if dep == tu.dir:
+            return Ok(())
+    Err("LIBRARY_UNIT_IMPORT_UNDECLARED: import '{module_path}' in {importer} (unit '{iu.name}') resolves to {target} in unit '{tu.name}', which '{iu.name}' does not declare as a dependency")

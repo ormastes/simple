@@ -24,6 +24,7 @@ use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
 use compiler.driver.cache.action_key.{interface_digest_of}
 use compiler.driver.cache.native_interface_slice.{native_interface_decls_v1, native_interface_whole_digest_v1}
 use compiler.driver.driver_build.incremental.{cache_key_frame}
+use compiler.driver.driver_build.library_unit_plan_v1.{LibraryUnitDeclV1, library_unit_decl_parse_v1}
 
 val LIBRARY_UNIT_SOURCE_DIGEST_DOMAIN_V1 = "simple/library-unit-source/v1"
 val LIBRARY_UNIT_IFACE_FORMAT_V1 = "simple/library-unit-iface/v1"
@@ -37,24 +38,103 @@ pub struct LibraryUnitIfaceV1:
     modules: [LibraryUnitModuleIfaceV1]
     digest: text    # library_unit_iface_digest_v1(modules)
 
-fn _library_unit_collect_sources(root: text, rel_dir: text, mut out: [text]):
-    val dir = if rel_dir == "": root else: "{root}/{rel_dir}"
-    for name in canonical_identity_sort_texts(list_dir(dir)):
+fn _library_unit_join_rel_v1(rel_dir: text, name: text) -> text:
+    if rel_dir == "" or rel_dir == ".": name else: "{rel_dir}/{name}"
+
+fn _library_unit_fs_path_v1(root: text, rel: text) -> text:
+    if rel == "" or rel == ".": root else: "{root}/{rel}"
+
+# The manifest at `{root}/{rel_dir}` read as a declaration whose dir and
+# sources are root-relative. Errors name the real manifest path.
+fn _library_unit_root_relative_decl_v1(root: text, rel_dir: text) -> Result<LibraryUnitDeclV1, text>:
+    val manifest_dir = if rel_dir == "": "." else: rel_dir
+    val path = "{_library_unit_fs_path_v1(root, rel_dir)}/simple.sdn"
+    match library_unit_decl_parse_v1(manifest_dir, file_read(path)):
+        case Ok(d): Ok(d)
+        case Err(e): Err(e.replace("{manifest_dir}/simple.sdn", path))
+
+# Walk `rel_dir`. A sub-directory holding its own `simple.sdn` is a nested unit:
+# its subtree is skipped and the paths it lists go to `claimed`, so the caller
+# subtracts them from this unit (semantic_library_units.md §5 item 4).
+fn _library_unit_collect_sources(root: text, rel_dir: text, mut out: [text], mut claimed: [text]) -> Result<bool, text>:
+    for name in canonical_identity_sort_texts(list_dir(_library_unit_fs_path_v1(root, rel_dir))):
         if name == "" or name.starts_with("."):
             continue
-        val rel = if rel_dir == "": name else: "{rel_dir}/{name}"
-        if is_dir("{root}/{rel}"):
-            _library_unit_collect_sources(root: root, rel_dir: rel, out: out)
+        val rel = _library_unit_join_rel_v1(rel_dir, name)
+        val fs = _library_unit_fs_path_v1(root, rel)
+        if is_dir(fs):
+            if file_exists("{fs}/simple.sdn"):
+                val nested = match _library_unit_root_relative_decl_v1(root, rel):
+                    case Ok(d): d
+                    case Err(e): return Err(e)
+                claimed.push(rel)
+                for s in nested.sources:
+                    claimed.push(s)
+                continue
+            match _library_unit_collect_sources(root: root, rel_dir: rel, out: out, claimed: claimed):
+                case Ok(_): ()
+                case Err(e): return Err(e)
         elif name.ends_with(".spl"):
             out.push(rel)
+    Ok(true)
 
-# Every `.spl` under `root`, unit-relative, sorted; dot-directories skipped.
-pub fn library_unit_source_files_v1(root: text) -> [text]:
-    var out: [text] = []
+fn _library_unit_path_within_v1(path: text, prefix: text) -> bool:
+    path == prefix or path.starts_with(prefix + "/")
+
+# Every `.spl` of the unit rooted at `root`, unit-relative, sorted, deduped;
+# dot-directories skipped. When `{root}/simple.sdn` lists `project.source_paths`
+# the walk covers exactly those directories and files (paths may then start
+# with `../`); otherwise it covers `root`, recursive. Nested manifests and the
+# paths they list are subtracted. Err: malformed manifest, missing or non-.spl
+# listed path, or a listed directory that is another unit's manifest directory.
+pub fn library_unit_source_files_result_v1(root: text) -> Result<[text], text>:
     if not is_dir(root):
-        return out
-    _library_unit_collect_sources(root, "", out)
-    canonical_identity_sort_texts(out)
+        return Ok([])
+    var entries: [text] = ["."]
+    if file_exists("{root}/simple.sdn"):
+        val decl = match _library_unit_root_relative_decl_v1(root, ""):
+            case Ok(d): d
+            case Err(e): return Err(e)
+        if decl.sources.len() > 0:
+            entries = decl.sources
+    var out: [text] = []
+    var claimed: [text] = []
+    for entry in entries:
+        val fs = _library_unit_fs_path_v1(root, entry)
+        if is_dir(fs):
+            if entry != "." and file_exists("{fs}/simple.sdn"):
+                return Err("{root}/simple.sdn: source path '{entry}' is another unit's manifest directory")
+            match _library_unit_collect_sources(root: root, rel_dir: entry, out: out, claimed: claimed):
+                case Ok(_): ()
+                case Err(e): return Err(e)
+        elif file_exists(fs):
+            if not entry.ends_with(".spl"):
+                return Err("{root}/simple.sdn: source path '{entry}' is not a .spl file")
+            out.push(entry)
+        else:
+            return Err("{root}/simple.sdn: source path '{entry}' does not exist")
+    var seen: {text: bool} = {}
+    var kept: [text] = []
+    for path in out:
+        if seen.contains_key(path):
+            continue
+        seen[path] = true
+        var owned_elsewhere = false
+        for c in claimed:
+            if _library_unit_path_within_v1(path, c):
+                owned_elsewhere = true
+                break
+        if not owned_elsewhere:
+            kept.push(path)
+    Ok(canonical_identity_sort_texts(kept))
+
+# As `library_unit_source_files_result_v1`; an Err yields [] (missing root
+# keeps its historical empty answer). Callers that must see the reason use the
+# `_result_v1` form.
+pub fn library_unit_source_files_v1(root: text) -> [text]:
+    match library_unit_source_files_result_v1(root):
+        case Ok(xs): xs
+        case Err(_): []
 
 # `entries` are `(unit-relative path, source text)`.
 pub fn library_unit_source_digest_v1(entries: [(text, text)]) -> text:
@@ -417,6 +497,10 @@ pub fn library_unit_iface_materialize_skeletons_v1(target_dir: text,
     if not dir_create_all(target_dir):
         return Err("iface-skeletons: cannot create directory {target_dir}")
     for item in skeletons:
+        # A listed unit (project.source_paths) may name sources outside its
+        # manifest directory; such a path must never escape target_dir.
+        if item.module.starts_with("../") or item.module.contains("/../") or item.module.starts_with("/"):
+            return Err("iface-skeletons: module path {item.module} escapes {target_dir}")
         val full_path = "{target_dir}/{item.module}"
         val slash = full_path.rfind("/")
         if slash > 0:
