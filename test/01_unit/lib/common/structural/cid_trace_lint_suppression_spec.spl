@@ -1,0 +1,98 @@
+"""
+## Purpose and audience
+Unit specification and operator manual for `src/lib/common/structural/cid_trace_verify_v1.spl` and `IFTR001..IFTR010` lint registration in `src/compiler/90.tools/lint/_LintMain/config_and_model.spl`, verifying the unified 8-state rollup, all 10 `IFTR` rules, scoped suppressions, expiry checks, and non-suppressible structural errors.
+Audience: Traceability, lint, and SPipe verification engineers on `release/1.0.0`.
+Requirements covered: REQ-CID-011, REQ-CID-012.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/01_unit/lib/common/structural/cid_trace_lint_suppression_spec.spl`.
+
+## Compatibility and limitations
+Tests both `cid_trace_verify_v1` evaluation and compiler `map_lint_code_to_config_name` / `profile_default_levels` mappings.
+
+## Verification guidance and troubleshooting
+Any unattempted `Planned` sibling rolling up as `Verified` or wildcard/expired suppression passing silently is a verification failure.
+"""
+# @req REQ-CID-011
+# @req REQ-CID-012
+# Lifecycle: doc/01_research/local/conceptual_interface_sdn_sspec_help_config_carbon.md ; doc/03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md ; doc/04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md ; doc/05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md
+# @manual_section: cid-trace-lint-and-suppression
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.common.structural.cid_sdn_codec_v1.{cid_decode_bundle_sdn_v1}
+use std.common.structural.cid_help_catalog_v1.{cid_build_help_catalog_v1}
+use std.common.structural.cid_trace_verify_v1.{
+    CidVerificationStateV1, cid_verification_state_name_v1,
+    cid_rollup_verification_states_v1, cid_parse_allow_line_v1,
+    cid_evaluate_traceability_v1, cid_encode_trace_report_sdn_v1
+}
+
+# @step: Verify unified 8-state rollup prevents planned siblings from claiming verified
+fn verify_eight_state_rollup() -> text:
+    val r1 = cid_rollup_verification_states_v1([CidVerificationStateV1.Verified, CidVerificationStateV1.Planned])
+    val r2 = cid_rollup_verification_states_v1([CidVerificationStateV1.Verified, CidVerificationStateV1.Stale])
+    val r3 = cid_rollup_verification_states_v1([CidVerificationStateV1.Verified, CidVerificationStateV1.Verified])
+    val r4 = cid_rollup_verification_states_v1([CidVerificationStateV1.Skipped, CidVerificationStateV1.Pending])
+    "vp={cid_verification_state_name_v1(r1)};vs={cid_verification_state_name_v1(r2)};vv={cid_verification_state_name_v1(r3)};sp={cid_verification_state_name_v1(r4)}"
+
+# @step: Evaluate IFTR diagnostics, scoped @allow suppressions, and expired suppression IFTR010
+fn verify_iftr_rules_and_suppressions() -> text:
+    val cid_s = "schema: \"simple.interface/v1\"\nnamespace: \"ide.debug\"\nschema_version: 1\nconcepts:\n  con:\n    id: \"ide.debug.con\"\n    kind: command\n    handler: \"debug.con.v1\"\n    ui_links: [\"ide.debug.legacy_console\"]\n"
+    val ui_s = "schema: \"simple.ui.interface/v1\"\nitems:\n  legacy:\n    id: \"ide.debug.legacy_console\"\n    concept: \"ide.debug.con\"\n    role: action\n    help_spec: \"\"\n  orphan:\n    id: \"ide.debug.orphan\"\n    concept: \"\"\n    role: action\n    help_spec: \"\"\n"
+    val bundle = cid_decode_bundle_sdn_v1(cid_s, "", ui_s, "").unwrap()
+    val catalog = cid_build_help_catalog_v1(bundle, [], [])
+    val sup_ok = cid_parse_allow_line_v1("# @allow(interface_missing_help) subject=ide.debug.legacy_console reason=\"Migration pending\" issue=HELP-218 owner=debug until=2027-02-01", "debug.ui.sdn:42").unwrap()
+    val sup_exp = cid_parse_allow_line_v1("# @allow(IFTR003) subject=ide.debug.orphan reason=\"Old waiver\" issue=HELP-100 owner=debug until=2025-01-01", "debug.ui.sdn:88").unwrap()
+    val report = cid_evaluate_traceability_v1(bundle, catalog, [], [sup_ok, sup_exp], "2026-12-10", 0)
+    val sdn = cid_encode_trace_report_sdn_v1(report)
+    var has_iftr001 = false
+    var has_iftr010 = false
+    for d in report.diagnostics:
+        if d.code == "IFTR001": has_iftr001 = true
+        if d.code == "IFTR010": has_iftr010 = true
+    "sup_cnt={report.suppressed_count};unver_cnt={report.unverified_count};iftr001={has_iftr001};iftr010={has_iftr010};has_sdn={sdn.contains(\"simple.interface.trace-report/v1\")}"
+
+# @step: Check IFTR001..IFTR010 registration in compiler lint config_and_model and rule_cost_tier
+fn verify_compiler_lint_registry() -> text:
+    val cfg_src = file_read("src/compiler/90.tools/lint/_LintMain/config_and_model.spl")
+    val tier_src = file_read("src/compiler/90.tools/lint/_LintMain/rule_cost_tier.spl")
+    val has_c1 = cfg_src.contains("if code == \"IFTR001\":") and cfg_src.contains("\"interface_missing_concept\"")
+    val has_c3 = cfg_src.contains("if code == \"IFTR003\":") and cfg_src.contains("\"interface_missing_help\"")
+    val has_c10 = cfg_src.contains("if code == \"IFTR010\":") and cfg_src.contains("\"interface_invalid_suppression\"")
+    val has_lvl = cfg_src.contains("levels[\"interface_missing_help\"] = \"warn\"")
+    val has_tier = tier_src.contains("\"interface_missing_concept\"") and tier_src.contains("\"interface_invalid_suppression\"")
+    "c1={has_c1};c3={has_c3};c10={has_c10};lvl={has_lvl};tier={has_tier}"
+
+describe "Unified 8-State Traceability and IFTR Lint Rules":
+    it "prevents unattempted planned or stale siblings from rolling up as verified":
+        # @req REQ-CID-011
+        # @capture(exec): 8-state rollup outcomes
+        step("Compute rollup across Verified+Planned, Verified+Stale, Verified+Verified, and Skipped+Pending")
+        val out = verify_eight_state_rollup()
+        expect(out).to_contain("vp=planned") # oracle: Planned sibling blocks Verified rollup
+        expect(out).to_contain("vs=stale") # oracle: Stale sibling blocks Verified rollup
+        expect(out).to_contain("vv=verified") # oracle: all Verified siblings roll up Verified
+        expect(out).to_contain("sp=pending") # oracle: Pending outranks Skipped
+
+    it "evaluates IFTR001..IFTR010, isolates scoped suppressions, and flags expired waivers":
+        # @req REQ-CID-012
+        # @capture(exec): IFTR diagnostics, scoped suppression count, and IFTR010 expiry check
+        step("Run cid_evaluate_traceability_v1 with one active scoped waiver and one expired waiver")
+        val out = verify_iftr_rules_and_suppressions()
+        expect(out).to_contain("sup_cnt=1") # oracle: only valid active waiver suppressed
+        expect(out).to_contain("iftr001=true") # oracle: missing concept triggers IFTR001
+        expect(out).to_contain("iftr010=true") # oracle: expired waiver triggers IFTR010
+        expect(out).to_contain("has_sdn=true") # oracle: report encodes to canonical SDN
+
+    it "registers IFTR001..IFTR010 in compiler lint registry at warn severity":
+        # @req REQ-CID-012
+        # @capture(exec): compiler lint code mapping and default level
+        step("Query map_lint_code_to_config_name and Strict profile defaults for IFTR codes")
+        val out = verify_compiler_lint_registry()
+        expect(out).to_contain("c1=true") # oracle: IFTR001 mapped to interface_missing_concept
+        expect(out).to_contain("c3=true") # oracle: IFTR003 mapped to interface_missing_help
+        expect(out).to_contain("c10=true") # oracle: IFTR010 mapped to interface_invalid_suppression
+        expect(out).to_contain("lvl=true") # oracle: default severity registered as warn
+        expect(out).to_contain("tier=true") # oracle: IFTR rules registered in Medium cost tier

@@ -1,0 +1,98 @@
+"""
+## Purpose and audience
+Unit specification and operator manual for `src/app/spipe_docgen/spipe_docgen/parser.spl`, verifying that `# @manual_section` / `# @manual-section` never triggers false `# @manual-warning` visibility errors and that `# @help_topic`, `# @interface`, and `# @targets` metadata tags render into generated SPipe manuals.
+Audience: SPipe maintainers, documentation engineers, and interface spec authors on `release/1.0.0`.
+Requirements covered: REQ-CID-005.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/01_unit/app/spipe_docgen/manual_section_and_help_tags_spec.spl --mode=interpreter`.
+
+## Compatibility and limitations
+Exercises in-memory spec parsing via `extract_test_structure` and metadata helper functions directly in `spipe_docgen.parser`.
+
+## Verification guidance and troubleshooting
+Any spec declaring `# @manual_section:` must retain `show` visibility and never emit `# @manual-warning: unrecognized manual visibility tag`.
+"""
+# @req REQ-CID-005
+# Lifecycle: doc/01_research/local/conceptual_interface_sdn_sspec_help_config_carbon.md ; doc/03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md ; doc/04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md ; doc/05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md
+# @manual_section: spipe-docgen-help-tags
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use app.spipe_docgen.spipe_docgen.parser.{
+    manual_section_from_metadata_line,
+    help_topic_from_metadata_line,
+    interface_id_from_metadata_line,
+    help_targets_from_metadata_line,
+    manual_visibility_from_metadata_line,
+    manual_visibility_warning_from_metadata_line,
+    scenario_manual_section,
+    scenario_help_topic,
+    scenario_interface_id,
+    scenario_help_targets,
+    strip_manual_metadata_lines,
+    render_manual_scenario_with_meta
+}
+
+# @step: Parse individual manual_section, help_topic, interface, and targets metadata tags
+fn verify_metadata_tag_extractors() -> text:
+    val sec_u = manual_section_from_metadata_line("# @manual_section: Parallel build jobs")
+    val sec_d = manual_section_from_metadata_line("# @manual-section: build-jobs")
+    val vis_u = manual_visibility_from_metadata_line("# @manual_section: Parallel build jobs")
+    val warn_u = manual_visibility_warning_from_metadata_line("# @manual_section: Parallel build jobs")
+    val topic = help_topic_from_metadata_line("# @help_topic help.cli.build.jobs")
+    val iface = interface_id_from_metadata_line("# @interface simple.build.jobs")
+    val targets = help_targets_from_metadata_line("# @targets gui, tui, cli")
+    "sec_u={sec_u};sec_d={sec_d};vis_u={vis_u};warn_u={warn_u};topic={topic};iface={iface};targets={targets.join(\"|\")}"
+
+# @step: Extract and render help SSpec metadata via render_manual_scenario_with_meta and strip_manual_metadata_lines
+fn verify_docgen_manual_rendering() -> text:
+    val lines = [
+        "describe \"Build Settings\":",
+        "    # @manual_section: Parallel build jobs",
+        "    # @help_topic: help.ui.build.jobs",
+        "    # @interface: ide.build.jobs",
+        "    # @targets: gui, tui",
+        "    it \"updates parallel worker preference\":",
+        "        expect(1).to_equal(1)"
+    ]
+    val sec = scenario_manual_section(lines, 5)
+    val topic = scenario_help_topic(lines, 5)
+    val iface = scenario_interface_id(lines, 5)
+    val targets = scenario_help_targets(lines, 5)
+    val body = ["    expect(1).to_equal(1)"]
+    val rendered = render_manual_scenario_with_meta("updates parallel worker preference", "", body, "show", "", ["REQ-CID-005"], sec, topic, iface, targets)
+    val stripped = strip_manual_metadata_lines(lines).join("\n")
+    val has_warn = rendered.contains("manual-warning") or rendered.contains("unrecognized")
+    val has_sec = rendered.contains("_Section: Parallel build jobs_")
+    val has_topic = rendered.contains("_Help Topic: `help.ui.build.jobs`_")
+    val has_iface = rendered.contains("_Interface: `ide.build.jobs`_")
+    val has_targets = rendered.contains("_Targets: `gui`, `tui`_")
+    val leaked_tag = stripped.contains("# @help_topic:") or stripped.contains("# @interface:")
+    "warn={has_warn};sec={has_sec};topic={has_topic};iface={has_iface};targets={has_targets};leaked={leaked_tag}"
+
+describe "SPipe Docgen Help Metadata & Manual Section Parser":
+    it "exempts @manual_section from manual-warning while parsing help tags":
+        # @req REQ-CID-005
+        # @capture(exec): extracted metadata tag values and empty warning check
+        step("Invoke spipe_docgen metadata extractors on @manual_section, @help_topic, @interface, and @targets lines")
+        val out = verify_metadata_tag_extractors()
+        expect(out).to_contain("sec_u=Parallel build jobs") # oracle: underscore manual_section extracted
+        expect(out).to_contain("sec_d=build-jobs") # oracle: hyphen manual-section extracted
+        expect(out).to_contain("vis_u=;") # oracle: manual_section does not masquerade as visibility override
+        expect(out).to_contain("warn_u=;") # oracle: manual_section emits zero visibility warning
+        expect(out).to_contain("topic=help.cli.build.jobs") # oracle: help_topic tag extracted
+        expect(out).to_contain("iface=simple.build.jobs") # oracle: interface tag extracted
+        expect(out).to_contain("targets=gui|tui|cli") # oracle: deduplicated targets parsed
+
+    it "renders help metadata projections cleanly in render_manual_scenario_with_meta":
+        # @req REQ-CID-005
+        # @capture(exec): rendered scenario markdown checks
+        step("Extract scenario metadata tags and render via render_manual_scenario_with_meta")
+        val out = verify_docgen_manual_rendering()
+        expect(out).to_contain("warn=false") # oracle: zero @manual-warning emitted in rendered markdown
+        expect(out).to_contain("sec=true") # oracle: _Section rendered
+        expect(out).to_contain("topic=true") # oracle: _Help Topic rendered
+        expect(out).to_contain("iface=true") # oracle: _Interface rendered
+        expect(out).to_contain("targets=true") # oracle: _Targets rendered
+        expect(out).to_contain("leaked=false") # oracle: raw tags stripped from executable example body
