@@ -1,0 +1,259 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{
+    file_exists, file_write, dir_create_all, dir_remove_all,
+    process_run, env_get, getpid
+}
+use std.nogc_sync_mut.io.env_ops.{env_set}
+use compiler.backend.runtime_compiler.{find_c_compiler}
+use compiler.backend.target_presets.{preset_by_name, preset_allowed_families}
+use compiler.driver.driver_build.library_unit_archive_v1.{library_unit_archiver_v1}
+use compiler.driver.driver_build.library_unit_dynlib_v1.{
+    LibraryUnitClosureModuleRowV1, LibraryUnitClosurePackageRequestV1,
+    library_unit_partition_and_package_closure_v1}
+use compiler.driver.driver_build.library_unit_static_v1.{
+    library_unit_partition_and_archive_closure_v1}
+
+# Stage 3 packaging over listed sources (semantic_library_units.md §5 items
+# 4 and 6, owner decision §7.3): files are assigned to units by each
+# manifest's `source_paths`, not by directory prefix, and a unit publishes one
+# archive per memory-model family it holds; the link set takes the families a
+# target allows.
+
+fn _cc_obj(cc: text, dir: text, name: text, code: text) -> text:
+    val src = "{dir}/{name}.c"
+    val obj = "{dir}/{name}.o"
+    if not file_write(src, code): return ""
+    val (_o, _e, rc) = process_run(cc, ["-c", "-fPIC", "-O1", src, "-o", obj])
+    if rc == 0 and file_exists(obj): obj else: ""
+
+fn _manifest(name: text, kind: text, sources: [text], deps: [text]) -> text:
+    var s = "project:\n  name: {name}\n  version: 1.0.0\n  type: {kind}\n"
+    if sources.len() > 0:
+        s = s + "  source_paths:\n"
+        for p in sources: s = s + "    - \"{p}\"\n"
+    if deps.len() > 0:
+        s = s + "  dependencies:\n"
+        for d in deps: s = s + "    - project: {d}\n"
+    s
+
+fn _write_all(root: text, files: [(text, text)]) -> bool:
+    for (rel, body) in files:
+        val path = "{root}/{rel}"
+        val slash = path.rfind("/")
+        if not dir_create_all(path.substring(0, slash)): return false
+        if not file_write(path, body): return false
+    true
+
+fn _row(root: text, module: text, rel: text, obj: text) -> LibraryUnitClosureModuleRowV1:
+    LibraryUnitClosureModuleRowV1(module_name: module, source_path: "{root}/{rel}", object_path: obj)
+
+fn _req(root: text, entry_rel: text, rows: [LibraryUnitClosureModuleRowV1], families: [text]) -> LibraryUnitClosurePackageRequestV1:
+    LibraryUnitClosurePackageRequestV1(
+        repo_root: root, entry_source: "{root}/{entry_rel}",
+        output_path: "{root}/dist/app", cache_root: "{root}/cache",
+        producer_identity: "lu-partition-spec-v1", scope_key: "lu-partition-spec-v1",
+        target_or_os: "", rows: rows, allowed_families: families)
+
+fn _has_suffix(items: [text], suffix: text) -> bool:
+    for x in items:
+        if x.ends_with(suffix): return true
+    false
+
+fn _count_containing(items: [text], part: text) -> i64:
+    var n = 0
+    for x in items:
+        if x.contains(part): n = n + 1
+    n
+
+fn _ar_members(archive: text) -> text:
+    val ar = library_unit_archiver_v1()
+    if ar.is_err(): return "<no archiver>"
+    val (out, _e, rc) = process_run(ar.unwrap(), ["t", archive])
+    if rc == 0: out else: "<ar t failed>"
+
+# Two listed units that share ONE directory (lib/common/x): a directory prefix
+# cannot tell their files apart, the source lists can.
+fn _two_unit_fixture(root: text, cc: text) -> [LibraryUnitClosureModuleRowV1]:
+    val _clean = dir_remove_all(root)
+    val ok = _write_all(root, [
+        ("app/simple.sdn", _manifest("fx-app", "application", [], ["../units/a", "../units/b"])),
+        ("units/a/simple.sdn", _manifest("fx-a", "library", ["../../lib/common/x/a1.spl", "../../lib/common/x/a2.spl"], [])),
+        ("units/b/simple.sdn", _manifest("fx-b", "library", ["../../lib/common/x/b1.spl"], ["../a"])),
+        ("lib/common/x/a1.spl", "pub fn a1() -> i64: 1\n"),
+        ("lib/common/x/a2.spl", "pub fn a2() -> i64: 2\n"),
+        ("lib/common/x/b1.spl", "pub fn b1() -> i64: 3\n"),
+        ("lib/common/x/stray.spl", "pub fn stray() -> i64: 4\n"),
+        ("app/main.spl", "fn main() -> i64: 0\n")])
+    if not ok or not dir_create_all("{root}/objs") or not dir_create_all("{root}/dist"): return []
+    val o = "{root}/objs"
+    [_row(root, "fx.a1", "lib/common/x/a1.spl", _cc_obj(cc, o, "a1", "int a1(void) { return 1; }\n")),
+     _row(root, "fx.a2", "lib/common/x/a2.spl", _cc_obj(cc, o, "a2", "int a2(void) { return 2; }\n")),
+     _row(root, "fx.b1", "lib/common/x/b1.spl", _cc_obj(cc, o, "b1", "extern int a1(void);\nint b1(void) { return a1() + 2; }\n")),
+     _row(root, "fx.main", "app/main.spl", _cc_obj(cc, o, "main",
+        "extern int a2(void);\nextern int b1(void);\nint main(void) { return (a2() + b1() == 5) ? 0 : 1; }\n"))]
+
+# One listed unit holding three families.
+fn _family_fixture(root: text, cc: text) -> [LibraryUnitClosureModuleRowV1]:
+    val _clean = dir_remove_all(root)
+    val ok = _write_all(root, [
+        ("app/simple.sdn", _manifest("fx-fam-app", "application", [], ["../units/m"])),
+        ("units/m/simple.sdn", _manifest("fx-m", "library",
+            ["../../lib/common/f/c.spl", "../../lib/nogc_sync_mut/f/n.spl", "../../lib/gc_async_mut/f/g.spl"], [])),
+        ("lib/common/f/c.spl", "pub fn fc() -> i64: 1\n"),
+        ("lib/nogc_sync_mut/f/n.spl", "pub fn fn_() -> i64: 2\n"),
+        ("lib/gc_async_mut/f/g.spl", "pub fn fg() -> i64: 3\n"),
+        ("app/main.spl", "fn main() -> i64: 0\n")])
+    if not ok or not dir_create_all("{root}/objs") or not dir_create_all("{root}/dist"): return []
+    val o = "{root}/objs"
+    [_row(root, "fx.c", "lib/common/f/c.spl", _cc_obj(cc, o, "fam_c", "int fam_c(void) { return 1; }\n")),
+     _row(root, "fx.n", "lib/nogc_sync_mut/f/n.spl", _cc_obj(cc, o, "fam_n", "int fam_n(void) { return 2; }\n")),
+     _row(root, "fx.g", "lib/gc_async_mut/f/g.spl", _cc_obj(cc, o, "fam_g", "int fam_g(void) { return 3; }\n")),
+     _row(root, "fx.main", "app/main.spl", _cc_obj(cc, o, "fam_main",
+        "extern int fam_c(void);\nextern int fam_n(void);\nint main(void) { return (fam_c() + fam_n() == 3) ? 0 : 1; }\n"))]
+
+
+describe "library-unit partition by listed sources":
+    it "has a clang C compiler and an archiver for these fixtures":
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        expect(cc.contains("clang")).to_equal(true)
+        expect(library_unit_archiver_v1().is_ok()).to_equal(true)
+
+    it "static: splits one shared directory between two listed units and links":
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        val root = "build/spec_lu_partition_static_{getpid()}"
+        val rows = _two_unit_fixture(root, cc)
+        expect(rows.len()).to_equal(4)
+        val res = library_unit_partition_and_archive_closure_v1(_req(root, "app/main.spl", rows, []), "")
+        if res.is_err(): expect(res.unwrap_err()).to_equal("")
+        val plan = res.unwrap()
+        expect(plan.unit_artifacts.len()).to_equal(2)
+        for art in plan.unit_artifacts:
+            val members = _ar_members(art.archive_path)
+            if art.unit == "fx-a":
+                expect(art.object_paths.len()).to_equal(2)
+                expect(members).to_contain("fx_a1")
+                expect(members).to_contain("fx_a2")
+                expect(members.contains("fx_b1")).to_equal(false)
+            else:
+                expect(art.unit).to_equal("fx-b")
+                expect(art.object_paths.len()).to_equal(1)
+                expect(members).to_contain("fx_b1")
+        expect(plan.effective_link_objects).to_equal(["{root}/objs/main.o"])
+        var argv: [text] = []
+        for eo in plan.effective_link_objects: argv.push(eo)
+        for fl in plan.extra_linker_flags: argv.push(fl)
+        argv.push("-o")
+        argv.push("{root}/dist/app")
+        val (lo, le, lc) = process_run(cc, argv)
+        if lc != 0: expect("{le}{lo}").to_equal("")
+        val (_ro, _re, rc) = process_run("{root}/dist/app", [])
+        expect(rc).to_equal(0)
+        val _rm = dir_remove_all(root)
+
+    it "dynlib: packages the same two listed units as two shared libraries":
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        val root = "build/spec_lu_partition_dynlib_{getpid()}"
+        val rows = _two_unit_fixture(root, cc)
+        val res = library_unit_partition_and_package_closure_v1(_req(root, "app/main.spl", rows, []))
+        if res.is_err(): expect(res.unwrap_err()).to_equal("")
+        val plan = res.unwrap()
+        expect(plan.unit_artifacts.len()).to_equal(2)
+        expect(plan.staged_dynlibs.len()).to_equal(2)
+        expect(plan.entry_objects).to_equal(["{root}/objs/main.o"])
+        val _rm = dir_remove_all(root)
+
+    it "refuses a closure row that no unit owns":
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        val root = "build/spec_lu_partition_unowned_{getpid()}"
+        var rows = _two_unit_fixture(root, cc)
+        rows.push(_row(root, "fx.stray", "lib/common/x/stray.spl", rows[0].object_path))
+        val res = library_unit_partition_and_archive_closure_v1(_req(root, "app/main.spl", rows, []), "")
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_contain("LIBRARY_UNIT_SOURCE_UNOWNED")
+        expect(res.unwrap_err()).to_contain("lib/common/x/stray.spl")
+        val dres = library_unit_partition_and_package_closure_v1(_req(root, "app/main.spl", rows, []))
+        expect(dres.is_err()).to_equal(true)
+        expect(dres.unwrap_err()).to_contain("LIBRARY_UNIT_SOURCE_UNOWNED")
+        val _rm = dir_remove_all(root)
+
+    it "refuses a file that two listed units both claim":
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        val root = "build/spec_lu_partition_double_{getpid()}"
+        val rows = _two_unit_fixture(root, cc)
+        # fx-b now lists the whole directory, which also holds fx-a's files.
+        expect(file_write("{root}/units/b/simple.sdn",
+            _manifest("fx-b", "library", ["../../lib/common/x"], ["../a"]))).to_equal(true)
+        val res = library_unit_partition_and_archive_closure_v1(_req(root, "app/main.spl", rows, []), "")
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_contain("LIBRARY_UNIT_SOURCE_DOUBLE_CLAIM")
+        val _rm = dir_remove_all(root)
+
+describe "library-unit family archives":
+    it "publishes one archive per family the unit holds":
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        val root = "build/spec_lu_family_split_{getpid()}"
+        val rows = _family_fixture(root, cc)
+        val res = library_unit_partition_and_archive_closure_v1(_req(root, "app/main.spl", rows, []), "")
+        if res.is_err(): expect(res.unwrap_err()).to_equal("")
+        val art = res.unwrap().unit_artifacts[0]
+        expect(art.family_names).to_equal(["common", "gc_async_mut", "nogc_sync_mut"])
+        expect(art.family_archives.len()).to_equal(3)
+        var i = 0
+        while i < 3:
+            expect(file_exists(art.family_archives[i])).to_equal(true)
+            val members = _ar_members(art.family_archives[i])
+            val want = ["fx_c", "fx_g", "fx_n"]
+            expect(members).to_contain(want[i])
+            i = i + 1
+        val _rm = dir_remove_all(root)
+
+    it "keeps every gc_* object out of a wasm32 link set, from a warm unrestricted cache":
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        val root = "build/spec_lu_family_wasm_{getpid()}"
+        val rows = _family_fixture(root, cc)
+        val wasm = preset_allowed_families(preset_by_name("wasm32"))
+        expect(wasm.contains("gc_async_mut")).to_equal(false)
+        # Warm the cache with every family, then plan for wasm32.
+        val warm = library_unit_partition_and_archive_closure_v1(_req(root, "app/main.spl", rows, []), "")
+        expect(warm.is_ok()).to_equal(true)
+        val ext = library_unit_partition_and_archive_closure_v1(_req(root, "app/main.spl", rows, wasm), "")
+        if ext.is_err(): expect(ext.unwrap_err()).to_equal("")
+        val flags = ext.unwrap().extra_linker_flags
+        expect(_count_containing(flags, "gc_async_mut")).to_equal(0)
+        expect(_count_containing(flags, ".common.a")).to_equal(1)
+        expect(_count_containing(flags, ".nogc_sync_mut.a")).to_equal(1)
+        val internal = library_unit_partition_and_archive_closure_v1(_req(root, "app/main.spl", rows, wasm), "internal")
+        if internal.is_err(): expect(internal.unwrap_err()).to_equal("")
+        val objs = internal.unwrap().effective_link_objects
+        expect(_count_containing(objs, "fx_g")).to_equal(0)
+        expect(_count_containing(objs, "fx_c")).to_equal(1)
+        expect(_count_containing(objs, "fx_n")).to_equal(1)
+        # The restricted link set still links and runs (no gc_* symbol needed).
+        var argv: [text] = []
+        for eo in ext.unwrap().effective_link_objects: argv.push(eo)
+        for fl in flags: argv.push(fl)
+        argv.push("-o")
+        argv.push("{root}/dist/app")
+        val (lo, le, lc) = process_run(cc, argv)
+        if lc != 0: expect("{le}{lo}").to_equal("")
+        val (_ro, _re, rc) = process_run("{root}/dist/app", [])
+        expect(rc).to_equal(0)
+        val _rm = dir_remove_all(root)
+
+    it "refuses a dynlib unit that holds a family the target does not allow":
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        val root = "build/spec_lu_family_dynlib_{getpid()}"
+        val rows = _family_fixture(root, cc)
+        val wasm = preset_allowed_families(preset_by_name("wasm32"))
+        val res = library_unit_partition_and_package_closure_v1(_req(root, "app/main.spl", rows, wasm))
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_contain("LIBRARY_UNIT_FAMILY_DYNLIB_UNSUPPORTED")
+        val _rm = dir_remove_all(root)
