@@ -1316,11 +1316,6 @@ fn _dynlib_unit_owns_rel_source_v1(m: LibraryUnitManifestV1, rel_source: text) -
             return false
     true
 
-# Packaging directory of a unit: a unit that lists `source_paths` is rooted at
-# the workspace (its files may sit outside its manifest directory).
-fn _dynlib_unit_dir_rel_v1(m: LibraryUnitManifestV1) -> text:
-    if m.sources.len() > 0: "." else: m.dir
-
 fn _dynlib_most_specific_owner_v1(manifests: [LibraryUnitManifestV1], rel_source: text) -> text:
     var best_name = ""
     var best_len: i64 = -1
@@ -1677,19 +1672,21 @@ pub fn library_unit_partition_and_package_closure_v1(
                     primitive_static_rows.push(row)
             elif stage3_env == "1" and library_unit_source_is_unneeded_stage3_dynlib_v1(rel_src, host_tag.platform, host_tag.cpu):
                 continue
-            elif any_listed and listed.owner_by_file.contains_key(rel_src):
+            elif (any_listed and listed.owner_by_file.contains_key(rel_src) and
+                    listed.owner_by_file[rel_src] != target_unit_name and
+                    manifest_by_name[listed.owner_by_file[rel_src]].kind == "library"):
                 var listed_bucket = rows_by_unit[listed.owner_by_file[rel_src]]
                 listed_bucket.push(row)
                 rows_by_unit[listed.owner_by_file[rel_src]] = listed_bucket
-            elif rel_src.starts_with("src/lib/") and rows_by_unit.contains_key("simple-std"):
+            elif rel_src.starts_with("src/lib/") and rows_by_unit.contains_key("simple-std") and manifest_by_name["simple-std"].sources.len() == 0:
                 var std_bucket = rows_by_unit["simple-std"]
                 std_bucket.push(row)
                 rows_by_unit["simple-std"] = std_bucket
-            elif rel_src.starts_with("src/compiler/00.common/") and rows_by_unit.contains_key("simple-compiler-common"):
+            elif rel_src.starts_with("src/compiler/00.common/") and rows_by_unit.contains_key("simple-compiler-common") and manifest_by_name["simple-compiler-common"].sources.len() == 0:
                 var common_bucket = rows_by_unit["simple-compiler-common"]
                 common_bucket.push(row)
                 rows_by_unit["simple-compiler-common"] = common_bucket
-            elif rel_src.starts_with("src/compiler/") and rows_by_unit.contains_key("simple-compiler"):
+            elif rel_src.starts_with("src/compiler/") and rows_by_unit.contains_key("simple-compiler") and manifest_by_name["simple-compiler"].sources.len() == 0:
                 var comp_bucket = rows_by_unit["simple-compiler"]
                 comp_bucket.push(row)
                 rows_by_unit["simple-compiler"] = comp_bucket
@@ -1698,7 +1695,7 @@ pub fn library_unit_partition_and_package_closure_v1(
                 if row.object_path != "":
                     app_unit_rows.push(row)
             else:
-                val owner = _dynlib_most_specific_owner_v1(owner_manifests, rel_src)
+                val owner = if listed.owner_by_file.contains_key(rel_src): listed.owner_by_file[rel_src] else: _dynlib_most_specific_owner_v1(owner_manifests, rel_src)
                 if any_listed and owner == "":
                     return Err("LIBRARY_UNIT_SOURCE_UNOWNED: closure source '{rel_src}' is claimed by no unit")
                 if owner != "" and owner != target_unit_name and manifest_by_name.contains_key(owner) and
@@ -2338,18 +2335,12 @@ pub fn library_unit_dynlib_build_project_v1(
             target_unit_name = m.name
     if target_unit_name == "":
         return Err("no target unit resolved at '{req.target_manifest_dir}'")
-    # Listed sources (§5 item 6): when any unit lists `source_paths`, rows go
-    # to units by the listed file map first, then by directory prefix among
-    # the unlisted manifests; a row nobody owns is an error. With no listed
-    # unit the partition below is the directory-prefix rule, unchanged.
-    val any_listed = decls.any(\d: d.sources.len() > 0)
-    val listed = if any_listed:
-        match library_unit_listed_partition_v1(ws, manifests):
-            case Ok(p): p
-            case Err(e): return Err(e)
-    else:
-        LibraryUnitListedPartitionV1(owner_by_file: {}, files_by_unit: {})
-    val owner_manifests = if any_listed: library_unit_unlisted_manifests_v1(manifests) else: manifests
+    # Listed sources are packaged by the closure entry points only. This
+    # project build has no product caller, no Linux test and no family check,
+    # so it keeps refusing a closure with a listed unit.
+    for d in decls:
+        if d.sources.len() > 0:
+            return Err("LIBRARY_UNIT_SOURCES_UNSUPPORTED: unit '{d.name}' ({d.dir}) lists project.source_paths; library_unit_dynlib_build_project_v1 partitions by directory only")
     val plan = match library_unit_plan_v1(decls):
         case Ok(p): p
         case Err(e): return Err(e)
@@ -2372,12 +2363,8 @@ pub fn library_unit_dynlib_build_project_v1(
             val _rm_ws = dir_remove_all(stage_ws_parent)
             return Err("unit '{entry.name}' in closure of '{target_unit_name}' has unsupported kind '{entry.kind}'")
         val m = manifest_by_name[entry.name]
-        val unit_dir_rel = _dynlib_unit_dir_rel_v1(m)
-        val unit_fs_dir = if ws == ".": unit_dir_rel else: "{ws}/{unit_dir_rel}"
-        val rel_files = if m.sources.len() > 0:
-            listed.files_by_unit[entry.name]
-        else:
-            library_unit_without_listed_v1(listed, m.dir, source_inventory_scan_resolve_v1(unit_fs_dir, m.includes, m.excludes))
+        val unit_fs_dir = if ws == ".": m.dir else: "{ws}/{m.dir}"
+        val rel_files = source_inventory_scan_resolve_v1(unit_fs_dir, m.includes, m.excludes)
         val iface_built = match library_unit_iface_build_resolved_v1(
             LibraryUnitIfaceBuildRequestV1(unit: entry.name, root: unit_fs_dir, rel_files: rel_files)):
             case Ok(b): b
@@ -2397,7 +2384,7 @@ pub fn library_unit_dynlib_build_project_v1(
             val dep_art = built_forward[bf_rev]
             if in_unit_closure.contains_key(dep_art.unit):
                 dep_dynlibs.push(dep_art.dynlib_path)
-                dep_skeletons.push((_dynlib_unit_dir_rel_v1(manifest_by_name[dep_art.unit]), dep_art.iface_root_dir))
+                dep_skeletons.push((manifest_by_name[dep_art.unit].dir, dep_art.iface_root_dir))
             bf_rev = bf_rev - 1
         val unit_key = library_unit_cache_key_v1(req.producer_identity, iface_built.source_digest, dep_ifaces)
         val unit_dir = library_unit_archive_dir_v1(req.cache_root, entry.name, unit_key)
@@ -2412,7 +2399,7 @@ pub fn library_unit_dynlib_build_project_v1(
                 pass
         val compile_cache = "{unit_dir}/compile_cache"
         val compiled_objs = match _project_compile_unit_objects_v1(
-                req.compiler_bin, entry.name, ws, stage_ws_root, unit_dir_rel,
+                req.compiler_bin, entry.name, ws, stage_ws_root, m.dir,
                 rel_files, rel_files, dep_skeletons, compile_cache, false):
             case Ok(built): built.objects
             case Err(e):
@@ -2507,13 +2494,12 @@ pub fn library_unit_dynlib_build_project_v1(
                 val _rm_ws = dir_remove_all(stage_ws_parent)
                 return Err("unit '{le.unit}' key mismatch ({art.unit_key} vs expected {le.unit_key})")
             link_order_artifacts.push(art)
-            all_dep_skeletons.push((_dynlib_unit_dir_rel_v1(manifest_by_name[le.unit]), art.iface_root_dir))
+            all_dep_skeletons.push((manifest_by_name[le.unit].dir, art.iface_root_dir))
 
     # Compile ALL of the target application's own sources in isolated workspace against dependency interfaces.
     val target_m = manifest_by_name[target_unit_name]
-    val target_dir_rel = _dynlib_unit_dir_rel_v1(target_m)
-    val target_fs_dir = if ws == ".": target_dir_rel else: "{ws}/{target_dir_rel}"
-    var all_target_files = if target_m.sources.len() > 0: listed.files_by_unit[target_unit_name] else: library_unit_without_listed_v1(listed, target_m.dir, source_inventory_scan_resolve_v1(target_fs_dir, target_m.includes, target_m.excludes))
+    val target_fs_dir = if ws == ".": target_m.dir else: "{ws}/{target_m.dir}"
+    var all_target_files = source_inventory_scan_resolve_v1(target_fs_dir, target_m.includes, target_m.excludes)
     if req.entry_rel_path != "" and not all_target_files.contains(req.entry_rel_path):
         all_target_files.push(req.entry_rel_path)
     val target_compile_roots = if req.entry_rel_path != "":
@@ -2522,7 +2508,7 @@ pub fn library_unit_dynlib_build_project_v1(
         all_target_files
     val entry_compile_cache = "{req.cache_root}/entry_compile/{target_unit_name}"
     val entry_objects = match _project_compile_unit_objects_v1(
-            req.compiler_bin, target_unit_name, ws, stage_ws_root, target_dir_rel,
+            req.compiler_bin, target_unit_name, ws, stage_ws_root, target_m.dir,
             all_target_files, target_compile_roots, all_dep_skeletons, entry_compile_cache, true):
         case Ok(built): built.objects
         case Err(e):
