@@ -1208,22 +1208,54 @@ impl NativeProjectBuilder {
     /// that cannot be inspected counts as a reference (keep the library).
     fn link_inputs_reference_external_sqlite(inputs: &[PathBuf]) -> bool {
         let mut undefined = BTreeSet::new();
+        let mut defined = HashSet::new();
         for input in inputs {
-            match Self::read_undefined_symbol_set(input) {
-                Ok(symbols) => undefined.extend(symbols.into_iter().filter(|sym| sym.starts_with("sqlite3_"))),
-                Err(_) => return true,
+            match Self::sqlite3_symbols_of_link_input(input) {
+                Some((u, d)) => {
+                    undefined.extend(u);
+                    defined.extend(d);
+                }
+                None => return true,
             }
         }
-        if undefined.is_empty() {
-            return false;
-        }
-        for input in inputs {
-            match Self::read_defined_symbol_set(input) {
-                Ok(defined) => undefined.retain(|sym| !defined.contains(sym)),
-                Err(_) => return true,
-            }
-        }
+        undefined.retain(|sym| !defined.contains(sym));
         !undefined.is_empty()
+    }
+
+    /// `(undefined, defined)` `sqlite3_*` globals of one link input, or `None`
+    /// when it cannot be inspected. Unlike `read_undefined_symbol_set`, a
+    /// failed nm (non-zero exit: truncated/corrupt archive, killed by a signal)
+    /// is `None`, never an empty set, so the caller keeps -lsqlite3 (fail closed).
+    fn sqlite3_symbols_of_link_input(input: &Path) -> Option<(Vec<String>, Vec<String>)> {
+        let is_sqlite = |name: &str| name.starts_with("sqlite3_");
+        if let Some(globals) = read_relocatable_globals_in_process(input).ok()? {
+            let (undefined, defined): (Vec<_>, Vec<_>) = globals.into_iter().partition(|(_, undef)| *undef);
+            return Some((
+                undefined.into_iter().map(|(n, _)| n).filter(|n| is_sqlite(n)).collect(),
+                defined.into_iter().map(|(n, _)| n).filter(|n| is_sqlite(n)).collect(),
+            ));
+        }
+        let output = nm_command().ok()?.arg("-g").arg("-p").arg(external_tool_path(input)).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let (mut undefined, mut defined) = (Vec::new(), Vec::new());
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let (sym_type, name) = match parts.as_slice() {
+                [t, n] | [_, t, n] => (*t, *n),
+                _ => continue,
+            };
+            if !is_sqlite(name) {
+                continue;
+            }
+            if matches!(sym_type, "U" | "w" | "v") {
+                undefined.push(name.to_string());
+            } else {
+                defined.push(name.to_string());
+            }
+        }
+        Some((undefined, defined))
     }
 
     pub(crate) fn runtime_retention_symbols(
@@ -4888,7 +4920,7 @@ mod linker_tests {
             let c = temp.path().join(format!("{name}.c"));
             let o = temp.path().join(format!("{name}.o"));
             std::fs::write(&c, source).unwrap();
-            let status = std::process::Command::new("cc")
+            let status = std::process::Command::new("clang")
                 .args(["-c", "-O0"])
                 .arg(&c)
                 .arg("-o")
@@ -4920,6 +4952,11 @@ mod linker_tests {
         assert!(!NativeProjectBuilder::link_inputs_reference_external_sqlite(&[mimic.clone()]));
         assert!(NativeProjectBuilder::link_inputs_reference_external_sqlite(&[mimic.clone(), external.clone()]));
         assert!(NativeProjectBuilder::link_inputs_reference_external_sqlite(&[mimic.clone(), archive.clone()]));
+        // An input nm cannot read (truncated archive: nm exits non-zero) keeps
+        // the library instead of reading as "no sqlite3_* references".
+        let corrupt = temp.path().join("libcorrupt.a");
+        std::fs::write(&corrupt, b"!<arch>\ntruncated").unwrap();
+        assert!(NativeProjectBuilder::link_inputs_reference_external_sqlite(&[mimic.clone(), corrupt]));
         assert!(!NativeProjectBuilder::link_inputs_reference_external_sqlite(&[archive, bundled, mimic]));
     }
 
