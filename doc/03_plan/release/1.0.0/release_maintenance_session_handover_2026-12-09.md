@@ -167,3 +167,29 @@ GitHub records if unavailable.
 
 Publication of this handover itself remains conditional on the mandatory local
 audit. A document-only delta does not establish a passing repository gate.
+
+## 2026-12-10 Continuation Checkpoint
+
+Executed against `release/1.0.0` (tip `2a4d09794495c0fda66a97492d47879606004e48` prior to this checkpoint PR):
+
+- **Blocking dependency #1 (`TODO 957` / `compiler-sync-io-audit`) cleared**:
+  - Merged PR `#15953` (`5f53be575b86` -> merge `c4edbbde89b15b60078c97d8ede59e866d7a3b17`), migrating transient SFFI ownership to `std.nogc_async_mut.sffi.transient` and rewiring compiler/CLI sync-IO and `#15930` `src/compiler/80.driver/scv` imports without relaxing `scripts/audit/compiler_sync_io_baseline.sdn`.
+  - Live `sh scripts/audit/compiler-sync-io-audit.shs --check` on `2a4d09794495` returned `PASS — 5 pure async/Carbon core(s) clean, 12 compiler/interpreter/CLI layer(s) within sync-IO ratchet (10 improved)` (`00.common` `21/22`, `10.frontend` `58/64` & `33/44`, `20.hir` `30/35`, `35.semantics` `18/25` & `14/18`, `50.mir` `5/11`, `60.mir_opt` `3/4`, `70.backend` `192/218` & `73/89`, `80.driver` `418/434` & `170/179`, `app.cli` `185/195` & `44/52`, `app.io` `129/150` & `35/49`).
+  - Closed `compiler_cli_sync_io_import_ratchet_overruns_2026_12_07` (`fixed`) with reproducer/prevention evidence in its shard and updated `.github/workflows/repo-hygiene.yml`.
+- **Merged continuation PRs on `release/1.0.0`**:
+  - PR `#15953` (`c4edbbde89b1`): sync-IO & transient SFFI import migration (`TODO 957`).
+  - PR `#15954` (`7a790e7bccb0`): this handover document (`0c7383eff7b4` rebased).
+  - PR `#15955` (`eaff4645ef8c`): owner/platform checkpoint (`67d301f3bfd7` rebased).
+  - PR `#15957` (`70f4d18cddea`): `owner16` 16 canonical open shards + `.csm` seals (`ea9100d14df8` rebased).
+  - PR `#15956` (`0f90b2da4b13`): `owner12` 9 non-drifted canonical shards + `.csm` seals and 3 source-drift holds (`23d0bf84c97b` rebased).
+- **Disposition of prepared local candidates & Phase 1 batch**:
+  - `owner16` (`ea9100d1`), `owner12` (`23d0bf84`), `owner-checkpoint` (`67d301f3`): **MERGED** via PRs `#15957`, `#15956`, `#15955`.
+  - Carbon immutable-base tooling (`9f1db318`): **SUPERSEDED** by `9dba095f521e` and `036169a00c6f` already on `release/1.0.0` (fails `--selftest` against the current `FAIL` exit-1 contract if cherry-picked); not landed.
+  - Warning typed arguments (`706539f7`) and Test DB load guard (`6d4c161d`): **`RUNTIME-HELD`** (preserved in local Git object store; not merged on this Windows/Rust-seed host because no admitted pure-Simple self-hosted runtime exists to run compiler/strict-lint/test-DB runtime qualification, and the unmerged `adee12a5` / `load-guard` rebase drafts hit merge conflicts / a stray conflict marker).
+  - Phase 1 `2812c0dd5762` (`next17`): confirmed **SUPERSEDED** by PR `#15294` (`79ac921c14a9`, `next15`), leaving only 2 source-drifted `.md` index notes held.
+- **Live tracker tally (`sh scripts/check/bug-db-shard.shs count` on `2a4d09794495` + closure of `compiler_cli_sync_io_import_ratchet_overruns_2026_12_07`)**:
+  - `TOTAL`: P0 `0` open (`7` `fix-implemented-verification-pending`, `31` `fixed`, `5` `verified`); P1 `3` open (`148` `fix-implemented-verification-pending`, `26` `wait-verify`, `338` `fixed`, `201` `closed`, `66` `verified`); P2 `67` open (`471` `fixed`, `342` `closed`, `192` `fix-implemented-verification-pending`, `136` `wait-verify`); P3 `155` open (`463` `fixed`, `458` `closed`, `87` `wait-verify`).
+- **Remaining holds (unchanged external blockers)**:
+  - **Phases 2–6**: `RUNTIME-HELD` awaiting a qualified pure-Simple self-hosted runtime (not the Rust bootstrap seed).
+  - **Phase 7 (`TODO 958–962`)**: `PLATFORM-HELD` (461 deferred platform intents stay deferred; no target admitted).
+  - **Phase 8**: `NOT-READY` (no tag creation/publication).
