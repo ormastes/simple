@@ -16,7 +16,7 @@ use compiler.mir.mir_instruction_support.{MirCallOrigin}
 
 use compiler.hir.hir_types.{SymbolId, SymbolKind, SymbolTable, HirType, hir_type_metadata_symbol_free}
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
-use compiler.hir.hir_definitions.{HirParam, HirConst}
+use compiler.hir.hir_definitions.{HirParam, HirConst, HirExpr, HirExprKind}
 use compiler.hir.target_hir.hir_freeze.{hir_snapshot_session_advance_epoch_v1, hir_snapshot_session_epoch_v1}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.attributes.{vhdl_hardware_metadata_default}
@@ -2506,6 +2506,9 @@ var _bootstrap_fn_dirty_ret_array_element_shape_ambig = false
 var _bootstrap_fn_dirty_ret_ok_shape_ambig = false
 var _bootstrap_fn_dirty_ret_opt_shape_ambig = false
 var _bootstrap_fn_dirty_param_defaults_ambig = false
+var _bootstrap_fn_dirty_param_defaults = false
+var _bootstrap_fn_dirty_param_default_owners = false
+var _bootstrap_fn_dirty_default_providers = false
 var _bootstrap_fn_replaced_param_hir_types = false
 var _bootstrap_fn_replaced_default_rows = false
 # The first promotion in a process adopts every registry wholesale once, so
@@ -2585,6 +2588,9 @@ fn _bootstrap_fn_delta_reset():
     _bootstrap_fn_dirty_ret_ok_shape_ambig = false
     _bootstrap_fn_dirty_ret_opt_shape_ambig = false
     _bootstrap_fn_dirty_param_defaults_ambig = false
+    _bootstrap_fn_dirty_param_defaults = false
+    _bootstrap_fn_dirty_param_default_owners = false
+    _bootstrap_fn_dirty_default_providers = false
     _bootstrap_fn_replaced_param_hir_types = false
     _bootstrap_fn_replaced_default_rows = false
 
@@ -2954,6 +2960,7 @@ fn bootstrap_default_provider_register(owner: text, symbols: SymbolTable, global
     _bootstrap_fn_delta_text(owner)
     _bootstrap_fn_delta_symbol_table(symbols)
     _bootstrap_fn_delta_consts(globals)
+    _bootstrap_fn_dirty_default_providers = _bootstrap_fn_dirty_default_providers or _bootstrap_fn_delta_live()
 
 fn bootstrap_default_provider_symbols(owner: text) -> SymbolTable?:
     _bootstrap_default_provider_symbols.get(owner)
@@ -2986,6 +2993,7 @@ fn bootstrap_fn_param_defaults_register(name: text, params: [HirParam], owner: t
         _bootstrap_fn_param_default_owners[name] = owner
         _bootstrap_fn_delta_text(name)
         _bootstrap_fn_delta_text(owner)
+        _bootstrap_fn_dirty_param_default_owners = _bootstrap_fn_dirty_param_default_owners or _bootstrap_fn_delta_live()
     # Every function is recorded, defaults or not: named-call slot binding
     # (named_call_arguments_v1.spl) needs the parameter NAMES of any callee
     # that receives a named argument. Skipping no-default callees left them
@@ -3000,6 +3008,7 @@ fn bootstrap_fn_param_defaults_register(name: text, params: [HirParam], owner: t
     _bootstrap_fn_param_defaults[name] = params
     _bootstrap_fn_delta_text(name)
     _bootstrap_fn_delta_params(params)
+    _bootstrap_fn_dirty_param_defaults = _bootstrap_fn_dirty_param_defaults or _bootstrap_fn_delta_live()
 
 fn bootstrap_fn_param_defaults_lookup(name: text) -> [HirParam]?:
     if _bootstrap_fn_param_defaults_ambig.contains_key(name):
@@ -3200,6 +3209,16 @@ fn bootstrap_fn_registries_promote() -> bool:
         if _bootstrap_fn_dirty_param_defaults_ambig and not _bootstrap_fn_replaced_default_rows:
             roots = roots + _bootstrap_fn_param_defaults_ambig.len()
             ok = _promote_bootstrap_registry_named("_bootstrap_fn_param_defaults_ambig", _bootstrap_fn_param_defaults_ambig) and ok
+        if _bootstrap_fn_dirty_param_defaults and not _bootstrap_fn_replaced_default_rows:
+            roots = roots + _bootstrap_fn_param_defaults.len()
+            ok = _promote_bootstrap_registry_named("_bootstrap_fn_param_defaults", _bootstrap_fn_param_defaults) and ok
+        if _bootstrap_fn_dirty_param_default_owners and not _bootstrap_fn_replaced_default_rows:
+            roots = roots + _bootstrap_fn_param_default_owners.len()
+            ok = _promote_bootstrap_registry_named("_bootstrap_fn_param_default_owners", _bootstrap_fn_param_default_owners) and ok
+        if _bootstrap_fn_dirty_default_providers and not _bootstrap_fn_replaced_default_rows:
+            roots = roots + _bootstrap_default_provider_symbols.len() + _bootstrap_default_provider_globals.len()
+            ok = _promote_bootstrap_registry_named("_bootstrap_default_provider_symbols", _bootstrap_default_provider_symbols) and ok
+            ok = _promote_bootstrap_registry_named("_bootstrap_default_provider_globals", _bootstrap_default_provider_globals) and ok
         if _bootstrap_fn_replaced_default_rows:
             roots = roots + _bootstrap_fn_param_defaults.len() + _bootstrap_fn_param_defaults_ambig.len() +
                 _bootstrap_fn_param_default_owners.len() + _bootstrap_default_provider_symbols.len() +
@@ -3222,6 +3241,57 @@ fn bootstrap_fn_registries_promote() -> bool:
     _bootstrap_fn_promote_last_roots = roots
     ok
 
+# reason: cross-chunk transient promotion gate called by driver MIR inventory cuts
+@allow(primitive_api)
+pub fn bootstrap_fn_registries_promote_inventory_cut_v1() -> bool:
+    """Wholesale adoption across all 20 `_bootstrap_fn_*` Dicts at MIR setup
+    inventory scope cuts (`driver_mir_inventory_scope_end_v1`, cut every 256
+    modules). Native Dict stores box internal keys/values separately from
+    `_bootstrap_fn_journal_texts`, so chunks 2..K must re-adopt the Dicts."""
+    _bootstrap_fn_registries_adopted = false
+    bootstrap_fn_registries_promote()
+
+# reason: closed-literal predicate over HirExpr without requiring MirLowering self
+@allow(primitive_api)
+pub fn mir_resident_default_has_provider_ref_v1(expression: HirExpr) -> bool:
+    val kind: HirExprKind = expression.kind
+    match kind:
+        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) |
+             HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_) |
+             HirExprKind.CharLit(_) | HirExprKind.UnitLit | HirExprKind.NilLit |
+             HirExprKind.Error:
+            false
+        case HirExprKind.StringLit(_, interpolations):
+            interpolations != None
+        case HirExprKind.Unary(_, operand):
+            val operand_expr: HirExpr = operand
+            mir_resident_default_has_provider_ref_v1(operand_expr)
+        case HirExprKind.ArrayLit(elements, elem_ty):
+            if elements.len() == 0:
+                return false
+            for item in elements:
+                val item_expr: HirExpr = item
+                if mir_resident_default_has_provider_ref_v1(item_expr):
+                    return true
+            false
+        case HirExprKind.DictLit(entries, _, _):
+            if entries.len() == 0:
+                return false
+            for raw_entry in entries:
+                val entry: (HirExpr, HirExpr) = raw_entry
+                if mir_resident_default_has_provider_ref_v1(entry.0) or
+                   mir_resident_default_has_provider_ref_v1(entry.1):
+                    return true
+            false
+        case HirExprKind.TupleLit(elements):
+            for item in elements:
+                val item_expr: HirExpr = item
+                if mir_resident_default_has_provider_ref_v1(item_expr):
+                    return true
+            false
+        case _:
+            true
+
 export use compiler.mir.mir_instruction_support.{BlockId}
 export use compiler.mir.mir_instruction_graph.{MirFunction, MirModule}
 export MirBuilder, MirOwnedRawAllocationFactV1
@@ -3233,7 +3303,7 @@ export bootstrap_fn_param_defaults_register, bootstrap_fn_param_defaults_lookup
 export bootstrap_fn_param_default_owner, bootstrap_default_provider_register
 export bootstrap_default_provider_symbols, bootstrap_default_provider_globals
 export bootstrap_fn_param_defaults_detach_for_archive_v1
-export bootstrap_fn_registries_promote, bootstrap_fn_registries_last_promote_roots_v1, bootstrap_fn_registries_failed_names_v1
+export bootstrap_fn_registries_promote, bootstrap_fn_registries_promote_inventory_cut_v1, bootstrap_fn_registries_last_promote_roots_v1, bootstrap_fn_registries_failed_names_v1, mir_resident_default_has_provider_ref_v1
 export bootstrap_fn_registries_discard_delta_v1
 export bootstrap_fn_registries_reset_after_session_v1, bootstrap_fn_registries_entry_count_v1, bootstrap_fn_session_epoch_v1
 

@@ -1,0 +1,114 @@
+# @req REQ-01
+use std.spec.{describe, it, expect}
+use compiler.backend.backend_types.{Value}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use std.nogc_sync_mut.io.time_ops.{sleep_ms}
+
+fn _call_abi(name: text, args: [Value]) -> Result<Value, text>:
+    if val response = interpreter_run_abi(name, "std.nogc_sync_mut.io.process_ops", true, args, []):
+        match response:
+            case Err(error): return Err(error.message)
+            case Ok(value): return Ok(value)
+    Err("unhandled")
+
+fn _int_val(res: Result<Value, text>) -> i64:
+    match res:
+        case Ok(Value.Int(n)): n
+        case _: -999999
+
+fn _bool_val(res: Result<Value, text>) -> bool:
+    match res:
+        case Ok(Value.Bool(b)): b
+        case _: false
+
+fn _text_val(res: Result<Value, text>) -> text:
+    match res:
+        case Ok(Value.String(s)): s
+        case _: ""
+
+fn _append_byte_vals(dst: [i64], res: Result<Value, text>) -> [i64]:
+    var out = dst
+    match res:
+        case Ok(Value.Array(items)):
+            for item in items:
+                match item:
+                    case Value.Int(b): out.push(b)
+                    case _: pass_dn
+        case _: pass_dn
+    out
+
+describe "split-stderr and byte piped process externs in HIR interpreter ABI":
+    it "spawns split-stderr child, writes bytes, closes stdin, and drains stdout and stderr":
+        val spawn_res = _call_abi("rt_process_spawn_piped_split_v1", [
+            Value.String("/bin/sh"),
+            Value.Int(7),
+            Value.Array([Value.String("-c"), Value.String("printf out; printf err >&2; cat")])
+        ])
+        val pid = _int_val(spawn_res)
+        expect(pid > 0).to_equal(true)
+
+        val payload = Value.Array([Value.Int(65), Value.Int(66), Value.Int(10)])
+        val written = _int_val(_call_abi("rt_process_write_stdin_bytes_some_v1", [
+            Value.Int(pid), payload, Value.Int(0), Value.Int(3)
+        ]))
+        expect(written).to_equal(3)
+        expect(_int_val(_call_abi("rt_process_close_stdin_v1", [Value.Int(pid)]))).to_equal(0)
+
+        var stdout_bytes: [i64] = []
+        var stderr_bytes: [i64] = []
+        var out_eof = false
+        var err_eof = false
+        var tries = 0
+        while (not out_eof or not err_eof) and tries < 1000:
+            val o_chunk = _call_abi("rt_process_read_stdout_bytes_v1", [Value.Int(pid), Value.Int(1024)])
+            val o_len_before = stdout_bytes.len()
+            stdout_bytes = _append_byte_vals(stdout_bytes, o_chunk)
+            if stdout_bytes.len() == o_len_before:
+                if _int_val(_call_abi("rt_process_stdout_state", [Value.Int(pid)])) != 0:
+                    out_eof = true
+
+            val e_chunk = _call_abi("rt_process_read_stderr_bytes_v1", [Value.Int(pid), Value.Int(1024)])
+            val e_len_before = stderr_bytes.len()
+            stderr_bytes = _append_byte_vals(stderr_bytes, e_chunk)
+            if stderr_bytes.len() == e_len_before:
+                if _int_val(_call_abi("rt_process_stderr_state_v1", [Value.Int(pid)])) != 0:
+                    err_eof = true
+            if stdout_bytes.len() == o_len_before and stderr_bytes.len() == e_len_before:
+                sleep_ms(5)
+            tries = tries + 1
+
+        expect(_bool_val(_call_abi("rt_process_close_piped", [Value.Int(pid)]))).to_equal(true)
+        expect(stdout_bytes).to_equal([111, 117, 116, 65, 66, 10])
+        expect(stderr_bytes).to_equal([101, 114, 114])
+
+    it "reads stderr as text through rt_process_read_stderr":
+        val spawn_res = _call_abi("rt_process_spawn_piped_split_v1", [
+            Value.String("/bin/sh"),
+            Value.Int(7),
+            Value.Array([Value.String("-c"), Value.String("printf hello >&2")])
+        ])
+        val pid = _int_val(spawn_res)
+        expect(pid > 0).to_equal(true)
+        var seen = ""
+        var tries = 0
+        var done = false
+        while not done and tries < 1000:
+            val chunk = _text_val(_call_abi("rt_process_read_stderr", [Value.Int(pid)]))
+            if chunk.len() > 0:
+                seen = seen + chunk
+            else:
+                if _int_val(_call_abi("rt_process_stderr_state_v1", [Value.Int(pid)])) != 0:
+                    done = true
+                else:
+                    sleep_ms(5)
+            tries = tries + 1
+        expect(_bool_val(_call_abi("rt_process_close_piped", [Value.Int(pid)]))).to_equal(true)
+        expect(seen).to_equal("hello")
+
+    it "rejects malformed arguments cleanly before touching piped process APIs":
+        expect(_call_abi("rt_process_spawn_piped_split_v1", [Value.String("/bin/sh")]).is_err()).to_equal(true)
+        expect(_call_abi("rt_process_read_stdout_bytes_v1", [Value.Int(1)]).is_err()).to_equal(true)
+        expect(_call_abi("rt_process_write_stdin_bytes_some_v1", [
+            Value.Int(1), Value.String("not-bytes"), Value.Int(0), Value.Int(1)
+        ]).is_err()).to_equal(true)
+        expect(_call_abi("rt_process_close_piped", []).is_err()).to_equal(true)
