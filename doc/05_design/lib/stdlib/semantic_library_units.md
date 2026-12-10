@@ -643,3 +643,6 @@ is a tier twin), 442 -> 389. Slice 3 re-homes 93 more files with 83 lines
 (each removes 1 back edge, or is a tier twin), 389 -> 288. Candidates whose
 tier twins could not follow without a new row (`net/tcp`, `env/variables`,
 `process_limits`, `http_client/types`, `gpu_driver/mod`) were dropped.
+Slice 4 re-homes `common/debug/capability` (no imports; 12 `contracts/mux`
+importers) to `orch-contracts`, so it stays in `src/lib` when `debug` leaves,
+288 -> 276.
