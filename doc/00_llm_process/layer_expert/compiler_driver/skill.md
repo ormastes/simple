@@ -427,9 +427,13 @@ Stage 1 of `doc/05_design/lib/stdlib/semantic_library_units.md`, §5 items 4-5.
   content (fresh dirs keep plain names; bug
   library_unit_write_once_staging_stale_object_identity_2026-12-10); a listed
   rebuild whose staged set is not the receipt's writes `.set-<sha16>.a`
-  archives (archives are write-once too; open bug library_unit_key_omits_closure_rows_reuse_drops_module_2026-12-10: the
-  unit key covers files, not closure rows, so a second closure can reuse the
-  first's receipt objects); a cross-family sanitize collision
+  archives (archives are write-once too); the unit key covers files, not closure
+  rows, so a published unit dir records `object_hashes.txt` and a closure
+  reuses it only when every row object is recorded there by bytes (a subset
+  of the first-published set reuses), else it builds in
+  `<unit_dir>/sets/<sha16 of row hashes>` (full copies, pruned with the key
+  dir) -- static and dynlib, listed or not; hashing 972 objects is ~0.2 s (bug
+  library_unit_key_omits_closure_rows_reuse_drops_module_2026-12-10); a cross-family sanitize collision
   (`a.b` / `a_b` -> one `*_a_b.o`) is still `LIBRARY_UNIT_OBJECT_NAME_COLLISION`; row paths are
   `path_normalize`d before ownership (`src/app/../lib` = `src/lib`); a target
   manifest listing a src/lib file is `LIBRARY_UNIT_TARGET_LISTS_STD`;

@@ -20,6 +20,8 @@ use compiler.driver.driver_build.library_unit_archive_v1.{
 }
 use compiler.driver.driver_build.library_unit_link_v1.{library_unit_link_set_v1}
 use std.nogc_sync_mut.io.env_ops.{env_set}
+use std.io_runtime.{getpid}
+use compiler.backend.runtime_compiler.{find_c_compiler}
 use compiler.backend.linker._LinkerWrapper.native_linking.{direct_linker_translate_extra_flags_v1}
 use compiler.backend.linker.managed_native_args_v1.{managed_native_extra_args_error_v1}
 use compiler.driver.driver_build.library_unit_dynlib_v1.{
@@ -32,7 +34,8 @@ use compiler.driver.driver_build.library_unit_dynlib_v1.{
     library_unit_exec_rpath_flags_v1, library_unit_dynlib_write_v1,
     library_unit_parse_nm_extern_output_v1, library_unit_resolve_repo_root_v1,
     library_unit_partition_and_package_closure_v1,
-    library_unit_dynlib_build_project_v1
+    library_unit_dynlib_build_project_v1,
+    _dynlib_stage_objects_into_unit_dir_v1
 }
 
 fn _resolve_test_compiler_bin_v1() -> text:
@@ -461,3 +464,82 @@ describe "preserve-phase-binary.shs sidecar lib/ preservation":
             ])
             expect(ls_c).to_equal(0)
             val _prm = dir_remove_all(p_root)
+
+# --- closure rows vs reused receipt (bug library_unit_key_omits_closure_rows...) ---
+fn _cover_obj(cc: text, root: text, name: text, body: text) -> text:
+    val dir = "{root}/objs/{name}"
+    if not dir_create_all(dir): return ""
+    if not file_write("{dir}/m.c", body): return ""
+    val (_o, _e, rc) = process_run(cc, ["-c", "-fPIC", "-O1", "{dir}/m.c", "-o", "{dir}/{name}.o"])
+    if rc == 0: "{dir}/{name}.o" else: ""
+
+fn _cover_fixture(root: text, shape: text) -> bool:
+    val _c = dir_remove_all(root)
+    val listed = if shape == "listed": "  source_paths:\n    - \"a.spl\"\n    - \"b.spl\"\n" else: ""
+    val app = if shape == "simple-app": "simple-app" else: "px-app"
+    for d in ["src/app", "src/lib", "dist"]:
+        if not dir_create_all("{root}/{d}"): return false
+    (file_write("{root}/src/app/simple.sdn", "project:\n  name: {app}\n  version: 1.0.0\n  type: application\n  dependencies:\n    - project: ../lib\n") and
+        file_write("{root}/src/lib/simple.sdn", "project:\n  name: simple-std\n  version: 1.0.0\n  type: library\n{listed}") and
+        file_write("{root}/src/lib/a.spl", "pub fn pa() -> i64: 1\n") and
+        file_write("{root}/src/lib/b.spl", "pub fn pb() -> i64: 2\n") and
+        file_write("{root}/src/app/main.spl", "fn main() -> i64: 0\n"))
+
+fn _cover_req(root: text, cache: text, mods: [text], cc: text) -> LibraryUnitClosurePackageRequestV1:
+    var rows: [LibraryUnitClosureModuleRowV1] = []
+    for m in mods:
+        rows.push(LibraryUnitClosureModuleRowV1(module_name: "std.{m}", source_path: "{root}/src/lib/{m}.spl",
+            object_path: _cover_obj(cc, root, m, "int p{m}(void) {{ return 1; }}\n")))
+    rows.push(LibraryUnitClosureModuleRowV1(module_name: "app.main", source_path: "{root}/src/app/main.spl",
+        object_path: _cover_obj(cc, root, "main", "int main(void) {{ return 0; }}\n")))
+    LibraryUnitClosurePackageRequestV1(
+        repo_root: root, entry_source: "{root}/src/app/main.spl", output_path: "{root}/dist/app",
+        cache_root: "{root}/{cache}", producer_identity: "cover-v1", scope_key: "cover-v1",
+        target_or_os: "", rows: rows)
+
+fn _cover_has(files: [text], flag: text, sym: text) -> bool:
+    for f in files:
+        val (out, _e, _rc) = process_run("/bin/sh", ["-c", "nm {flag} '{f}' 2>/dev/null"])
+        for line in out.split("\n"):
+            if line.ends_with(" T {sym}"): return true
+    false
+
+describe "dynlib units: every closure row reaches the link":
+    it "packages each module of a second closure that shares the unit cache":
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        for shape in ["unlisted", "listed", "simple-app"]:
+            val root = "build/spec_lu_cover_dynlib_{getpid()}"
+            expect(_cover_fixture(root, shape)).to_equal(true)
+            for mods in [["a"], ["b"], ["a", "b"], ["b"], ["a", "b"]]:
+                val res = library_unit_partition_and_package_closure_v1(_cover_req(root, "cache", mods, cc))
+                if res.is_err():
+                    expect("{shape}/{mods}: {res.unwrap_err()}").to_equal("")
+                else:
+                    val plan = res.unwrap()
+                    var files: [text] = []
+                    for a in plan.unit_artifacts: files.push(a.dynlib_path)
+                    for m in mods:
+                        expect("{shape}/{mods}/{m}={_cover_has(files, "-D", "p{m}")}").to_equal("{shape}/{mods}/{m}=true")
+            val _rm = dir_remove_all(root)
+
+describe "dynlib object staging identity":
+    it "never serves an existing staged name whose bytes differ from the row's object":
+        val cc = find_c_compiler()
+        val root = "build/spec_lu_dyn_stage_identity_{getpid()}"
+        val _c = dir_remove_all(root)
+        val g = _cover_obj(cc, root, "g", "int pg(void) {{ return 2; }}\n")
+        val c = _cover_obj(cc, root, "c", "int pc(void) {{ return 1; }}\n")
+        val ud = "{root}/unit"
+        val first = _dynlib_stage_objects_into_unit_dir_v1(ud, [LibraryUnitClosureModuleRowV1(module_name: "px.a_b", source_path: "", object_path: g)])
+        expect(first.unwrap()).to_equal(["0_px_a_b.o"])
+        val again = _dynlib_stage_objects_into_unit_dir_v1(ud, [LibraryUnitClosureModuleRowV1(module_name: "px.a_b", source_path: "", object_path: g)])
+        expect(again.unwrap()).to_equal(["0_px_a_b.o"])
+        val other = _dynlib_stage_objects_into_unit_dir_v1(ud, [LibraryUnitClosureModuleRowV1(module_name: "px.a.b", source_path: "", object_path: c)])
+        val name = other.unwrap()[0]
+        expect(name == "0_px_a_b.o").to_equal(false)
+        val (_o1, _e1, same) = process_run("/usr/bin/cmp", ["-s", "{ud}/objects/{name}", c])
+        expect(same).to_equal(0)
+        val (_o2, _e2, kept) = process_run("/usr/bin/cmp", ["-s", "{ud}/objects/0_px_a_b.o", g])
+        expect(kept).to_equal(0)
+        val _rm = dir_remove_all(root)
