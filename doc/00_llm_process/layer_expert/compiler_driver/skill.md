@@ -402,13 +402,22 @@ Stage 1 of `doc/05_design/lib/stdlib/semantic_library_units.md`, §5 items 4-5.
   load keeps draining past a broken manifest and FAILS only if some manifest read
   (parsed or raw text) names `source_paths`; package-form, profile-only and
   config/log_opt manifests stay inactive; an unknown `scv-revision-vN` is
-  refused); the dynlib/static partition
-  refuses any closure with a listed unit (`LIBRARY_UNIT_SOURCES_UNSUPPORTED:`,
-  surfaced as a hard packaging error, not the `no-library-units:` fallback).
+  refused); the dynlib/static partition reads source lists
+  (`library_unit_partition_v1.spl`, 2026-12-10): listed unit = workspace-rooted
+  (unit dir ".", files workspace-relative, so skeleton/module paths never start
+  with `../`); listed map first, then dir-prefix over UNLISTED manifests;
+  `LIBRARY_UNIT_SOURCE_DOUBLE_CLAIM` / `LIBRARY_UNIT_SOURCE_UNOWNED` (unowned only
+  in a closure with a listed unit; simple-app keeps its hard routes for
+  unclaimed rows). Static units also publish `lib<unit>.<family>.a` when they
+  hold 2+ families (family-less = `.nofamily`); `req.allowed_families` (from
+  `ctx.options.allowed_families`; [] = unrestricted, whole archive as before)
+  filters archives and internal-linker objects. Trap: the unit cache key has no
+  family/target axis; a missing or empty family archive is rewritten on reuse. Dynlib
+  fails closed on a disallowed family (`LIBRARY_UNIT_FAMILY_DYNLIB_UNSUPPORTED`).
   All family-list literals (closure core x3, go_to_end, deps scanner, loader map
   build) read the canonical constants; the wiring spec pins ORDER by extracting
   quoted family runs (only `TIER_DIAGNOSTIC_ORDER_V1`, a warning order, stays).
-- Not done: dynlib/static owner assignment by source list (refused instead);
+- Not done: per-family dynlibs; simple-app `app_dep_ifaces` adds listed units but keeps its hard-coded routes;
   the preclosed-alias pass and the interpreter/seed loaders do not run the
   admission check. Owner questions: an unowned importer passes; an entry
   outside every unit leaves the whole closure unchecked.
