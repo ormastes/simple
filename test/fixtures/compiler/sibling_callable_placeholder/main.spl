@@ -1,0 +1,104 @@
+# Direct native diagnostic for the owning HIR surface route. This does not
+# execute a spec-runner substitute or qualify the full compiler CLI.
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_first_error_get}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder, ModuleSurfacesByName,
+    module_surface_placeholder_from_source_v1}
+
+val LEAF_TEXT = "pub enum Token:\n    Decoy(text)\npub fn leaf() -> i64:\n    independent()\n"
+val FACADE_TEXT = "use external.unbuilt.opts.\{Token\}\nexport Token from external.unbuilt.opts\npub fn read_token() -> Result<Token, text>:\n    Err(\"fixture\")\npub fn render_token(value: Token) -> text:\n    \"token\"\npub fn independent() -> i64:\n    37\n"
+val PROVIDER_TEXT = "pub enum Token:\n    Actual(i64)\n"
+
+class NativeSiblingFixture:
+    surfaces: ModuleSurfacesByName
+    leaf: ParserModule
+
+fn parse_fixture(source: SourceFile) -> ParserModule:
+    val module = parse_full_frontend(source.content, source.path, source.module_name, Logger(level: 0))
+    if parser_has_errors(): panic(parser_first_error_get())
+    module
+
+fn native_fixture(real: bool, demanded: bool, empty: bool) -> NativeSiblingFixture:
+    val leaf_text = if demanded: LEAF_TEXT.replace("independent()", "read_token()\n    0") else: LEAF_TEXT
+    val leaf_source = SourceFile(path: "src/pkg/leaf.spl", content: leaf_text, module_name: "pkg.leaf")
+    val facade_source = SourceFile(path: "src/pkg/facade.spl", content: FACADE_TEXT, module_name: "pkg.facade")
+    val provider_text = if empty: "# provider has no declarations\n" else: PROVIDER_TEXT
+    val provider_source = SourceFile(path: "src/external/unbuilt/opts.spl", content: provider_text, module_name: "external.unbuilt.opts")
+    val leaf = parse_fixture(leaf_source)
+    val facade = parse_fixture(facade_source)
+    var builder = ModuleSurfaceBuilder.new()
+    if builder.add_parsed_canonical(leaf, leaf_source, 0, leaf_source.path).is_err(): panic("leaf surface fixture")
+    if builder.add_parsed_canonical(facade, facade_source, 1, facade_source.path).is_err(): panic("facade surface fixture")
+    if real:
+        val provider = parse_fixture(provider_source)
+        if builder.add_parsed_canonical(provider, provider_source, 2, provider_source.path).is_err(): panic("provider surface fixture")
+    else:
+        val placeholder = module_surface_placeholder_from_source_v1(provider_source, provider_source.path, 2).unwrap()
+        if builder.add_surface_canonical_identity(placeholder, provider_source.module_name, provider_source.path).is_err(): panic("placeholder surface fixture")
+    val surfaces = builder.finish().unwrap()
+    val provider_index = surfaces.index_by_name[provider_source.module_name]
+    val facade_index = surfaces.index_by_name[facade_source.module_name]
+    val provider_row = surfaces.surfaces[provider_index]
+    if provider_row.worker_placeholder_v1 == real or provider_row.content_length != provider_source.content.byte_len() or
+            surfaces.surfaces[facade_index].import_target_indices[0] != provider_index:
+        panic("frozen provider provenance or route mismatch")
+    NativeSiblingFixture(surfaces: surfaces, leaf: leaf)
+
+fn error_text(lowering: HirLowering) -> text:
+    var messages = ""
+    for error in lowering.errors: messages = messages + error.message + "\n"
+    messages
+
+fn main() -> i64:
+    val omitted = native_fixture(false, false, false)
+    var worker = hirlowering_for_module("src/pkg/leaf.spl", omitted.surfaces)
+    val worker_hir = worker.lower_module(omitted.leaf)
+    if worker.errors.len() != 0:
+        print "FAIL omitted worker: " + error_text(worker)
+        return 1
+    if not worker.symbols.lookup_or_invalid("independent").is_valid() or
+            worker.symbols.lookup_or_invalid("read_token").is_valid() or worker.symbols.lookup_or_invalid("render_token").is_valid():
+        print "FAIL omitted callable visibility"
+        return 2
+    val demanded = native_fixture(false, true, false)
+    var demand = hirlowering_for_module("src/pkg/leaf.spl", demanded.surfaces)
+    val demand_hir = demand.lower_module(demanded.leaf)
+    if not error_text(demand).contains("unresolved name: read_token"):
+        print "FAIL demanded omitted callable: " + error_text(demand)
+        return 3
+    val empty = native_fixture(true, false, true)
+    var empty_lowering = hirlowering_for_module("src/pkg/leaf.spl", empty.surfaces)
+    val empty_hir = empty_lowering.lower_module(empty.leaf)
+    if not error_text(empty_lowering).contains("unresolved type: Token"):
+        print "FAIL parsed empty provider: " + error_text(empty_lowering)
+        return 4
+    val built = native_fixture(true, false, false)
+    var full = hirlowering_for_module("src/pkg/leaf.spl", built.surfaces)
+    val full_hir = full.lower_module(built.leaf)
+    if full.errors.len() != 0:
+        print "FAIL complete provider: " + error_text(full)
+        return 5
+    val owner = full.symbols.lookup_qualified_type_raw("external.unbuilt.opts", "Token")
+    val decoy = full.symbols.lookup_qualified_type_raw("pkg.leaf", "Token")
+    if owner < 0 or decoy < 0 or owner == decoy: return 6
+    val read_id = full.symbols.lookup_or_invalid("read_token")
+    if not read_id.is_valid(): return 7
+    val signature = full.symbols.symbols[read_id.id].type_.unwrap()
+    match signature.kind:
+        case HirTypeKind.Function(_, result, _):
+            match result.kind:
+                case HirTypeKind.Result(ok, _):
+                    match ok.kind:
+                        case HirTypeKind.Named(symbol, _):
+                            if symbol.id != owner: return 8
+                        case _: return 8
+                case _: return 8
+        case _: return 8
+    print "PASS actual HIR worker placeholder, demanded failure, parsed empty and complete provider owner"
+    0

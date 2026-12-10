@@ -567,3 +567,76 @@ workaround index ONCE (simple check-dbs --fullscan bugs equivalent under the
 seed) and ship it as .simple/workarounds.sdn in wt -- the refresh then takes
 the identical-payload early-Ok path and NO candidate-side parse of the bug DB
 is needed at all.
+
+## 2026-12-09 — release/1.0.0 bounded attempt 6
+
+Source `d6e1edd777d2dba6f9c88d1170b7b8fcaa72ab3e`: Stage 2 native build
+compiled 1,748 modules, zero failed, and passed its bootstrap/runtime sanity.
+Admitted compiler SHA-256
+`11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`.
+The full CLI tool-build row still failed before MIR with
+`src/lib/io_runtime.spl: unresolved type: SdnValue`, after 64 HIR claims
+and zero MIR verdicts. Build log SHA-256
+`24d09d31c08722e06e6fb7fb46f6b1fe0da5995a1eb807fca0423dcd642f1547`.
+The test-runner row was still running when this CLI failure was observed.
+This is the same symptom after the explicit `std.sdn` enum-origin change;
+the previous reduced facade fixture did not reproduce it.
+
+Astra's read-only route review found the exact frozen facade contains both
+its named import and explicit re-export. The failing unit parsed 76 closure
+rows, including the full facade, while the canonical provider logged only
+a released row (the trace alone cannot distinguish placeholder from a partial
+TLDR summary). The selected driver path materializes manifest init files
+while it may omit regular provider rows from the current unit. HIR package
+siblings are eagerly registered in `module_import_resolution.spl`, and
+their callable signatures invoke `materialize_imported_callable_type_dependencies`
+before the explicit re-export placeholder check. This explains attributing
+a facade signature's nominal dependency to the unrelated io_runtime unit.
+The route is a source-supported diagnosis, not yet a measured targeted
+regression result.
+
+The new targeted SSpec
+`test/01_unit/compiler/driver/sibling_callable_placeholder_spec.spl`
+constructs actual frozen worker placeholder rows from the provider source,
+fully parsed sibling/consumer rows, and explicit resolved import indices.
+It distinguishes unused implicit siblings, actual demands, explicit use,
+built-but-missing and parsed-empty providers, mixed missing nominal types,
+competing real glob providers, and exact canonical enum signatures with a
+same-leaf decoy. The source repair is deliberately bounded: explicit import
+registration is unchanged; only non-generic implicit sibling signatures
+whose every named dependency is a primitive/container or an exact direct
+worker-placeholder import may defer. A new ephemeral worker construction
+fact distinguishes parsed-empty from omitted; source-only closure identity
+must remain unchanged. Unknown, competing glob and other nominal dependency
+cases stay on the strict existing path.
+
+Native targeted SSpec execution and the full CLI are unqualified. No
+seventh full bootstrap repair cycle is authorized by the bounded session
+guard; retain the admitted Stage 2 artifact for independent scoped tests.
+
+### Targeted native diagnostic terminal result (December 9 KST)
+
+The standalone fixture at source `3aa54ddae6d6a0b379679c38876d0ad2ffa2b4bc`
+used the admitted attempt-six compiler SHA-256
+`11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`.
+The entry closure contained 526 modules. The build reached native staging
+(32/526 modules in the last staging progress record) but the 1,800-second
+bound expired with exit **124**. There is no published probe or executed
+assertion. The full build log SHA-256 is
+`410595e30349d63a3a585d3c779f4bb1d9a7e2acd11fb5ee2e052b16912634fe`.
+The retained cache occupies approximately 578 MiB; it is not proof of
+completed native compilation. The log also contains fallback parsing
+messages for `compiler.common.gpu_target_metadata` (arrow-update diagnostic
+near a nullable return type); these are observed messages, not a diagnosed
+cause of the timeout or the original SDN failure. Keep this change in draft
+until actual regression execution, and do not begin another full bootstrap.
+
+A separate default `run` invocation (not an explicit backend selection)
+using the same admitted binary, `SIMPLE_LIB=src`, and source pin
+`82461c6eb5e487f77aee239766584bf80a8d9397` timed out after 240 seconds with
+exit **124**. It entered source parsing/surface construction and emitted
+unresolved facade re-export diagnostic messages; no fixture assertion or
+backend-qualified verdict was produced. Log SHA-256
+`cc89dcf92f11fe616643ba98d2b8fdecd9586548ba59d97ebe23cf814565c594`.
+These two bounded standalone probes do not establish the repair. Keep
+PR #15612 draft; no full bootstrap retry is started.
