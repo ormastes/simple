@@ -326,6 +326,8 @@ const RT_KEEP: &[&str] = &[
     "rt_mem_snapshot_open",
     "rt_mem_snapshot_record",
     "rt_mem_snapshot_close",
+    "rt_mem_trace_append_bytes",
+    "rt_mem_trace_append_array",
     "rt_file_write",
     "rt_file_delete",
     "rt_file_size",

@@ -1,0 +1,33 @@
+# @cover src/compiler/80.driver/driver_mem_snapshot.spl
+"""
+# driver_mem_snapshot: Spy trace fd lifecycle (source contract)
+
+The claimed SIMPLE_SPY_TRACE_FILE fd stays open for the build; each marker is
+appended through rt_mem_trace_append_array at its sample (no in-heap buffer, no
+file_write_bytes), an append failure disables markers, and finish/abort close it.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+describe "driver_mem_snapshot Spy trace fd lifecycle":
+    it "claims the trace path and keeps the fd instead of releasing it":
+        val src = file_read("src/compiler/80.driver/driver_mem_snapshot.spl")
+        expect(src).to_contain("_mem_spy_fd = claim_fd")
+        expect(src.contains("_mem_spy_bytes")).to_equal(false)
+        expect(src.contains("file_write_bytes")).to_equal(false)
+
+    it "appends each marker at its sample and disables markers on append failure":
+        val src = file_read("src/compiler/80.driver/driver_mem_snapshot.spl")
+        expect(src).to_contain("rt_mem_trace_append_array(_mem_spy_fd, marker)")
+        val at = src.index_of("if not rt_mem_trace_append_array(")
+        val tail = src.substring(at, at + 260)
+        expect(tail).to_contain("_mem_spy_close()")
+
+    it "closes the trace fd on finish, abort and failed begin":
+        val src = file_read("src/compiler/80.driver/driver_mem_snapshot.spl")
+        expect(src.split("_mem_spy_close()").len() >= 6).to_equal(true)
+        val finish = src.substring(src.index_of("fn mem_snapshot_finish_with_outcome"), src.index_of("fn mem_snapshot_finish()"))
+        expect(finish).to_contain("_mem_spy_close()")
+        val abort = src.substring(src.index_of("fn mem_snapshot_abort()"), src.index_of("# @allow(primitive_api) raw rt_mem_snapshot_open"))
+        expect(abort).to_contain("_mem_spy_close()")
