@@ -28,7 +28,7 @@ pub use mem_snapshot_provider::rt_phase_profile_record;
 // runtime symbol table, which extern-declares them as `-> i8` and takes their
 // addresses. Two definitions of one `#[no_mangle]` symbol in one link is
 // LNK2005; the runtime's copy is the authoritative one.
-pub use simple_runtime::mem_snapshot::{rt_mem_snapshot_close, rt_mem_snapshot_open, rt_mem_snapshot_record};
+pub use simple_runtime::mem_snapshot::{rt_mem_snapshot_close, rt_mem_snapshot_open, rt_mem_snapshot_record, rt_mem_trace_append_bytes};
 
 // Row 3 hosted-compositor SFFI bindings. macOS Cocoa is exported solely by
 // libsimple_runtime.dylib; linking this crate into native-all on macOS would
