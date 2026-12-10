@@ -24,7 +24,7 @@ Plus standard debug tools: breakpoints, step, continue, variables, stack trace.
 
 ## Simple API
 
-### RCL Client (`std.nogc_async_mut.debug.remote.protocol.trace32`)
+### RCL Client (`app.debug.nogc_async_mut.remote.protocol.trace32`)
 ```simple:skip
 val client = Trace32Client(host: "localhost", port: 20000)
 client.connect()?
