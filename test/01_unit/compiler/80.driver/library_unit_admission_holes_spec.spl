@@ -1,5 +1,5 @@
 use std.spec
-use std.io_runtime.{env_set_process, env_remove_process}
+use std.io_runtime.{env_set_process, env_remove_process, file_exists, file_read}
 use compiler.driver.driver_worker_surface_closure_v1.{worker_admitted_edges_v1,
     WORKER_ADMITTED_MEMO_ENV_V1}
 use compiler.driver.driver_library_unit_scope_v1.{
@@ -8,12 +8,8 @@ use compiler.driver.driver_library_unit_scope_v1.{
 use compiler.driver.driver_build.library_unit_iface_v1.{
     LibraryUnitIfaceBuildRequestV1, library_unit_iface_build_resolved_v1,
     library_unit_iface_build_v1}
-use compiler.driver.driver_build.library_unit_dynlib_v1.{
-    LibraryUnitClosurePackageRequestV1, LibraryUnitClosureModuleRowV1,
-    LibraryUnitProjectBuildRequestV1,
-    library_unit_partition_and_package_closure_v1, library_unit_dynlib_build_project_v1}
-use compiler.driver.driver_build.library_unit_static_v1.{
-    library_unit_partition_and_archive_closure_v1}
+use compiler.driver.driver_build.library_unit_manifest_v1.{library_unit_manifest_closure_v1}
+use compiler.driver.driver_build.library_unit_partition_v1.{library_unit_listed_partition_v1}
 
 # Admission holes found in review of semantic_library_units.md §5 items 4-5.
 val FX = "test/fixtures/compiler/library_unit/resolve_units"
@@ -32,14 +28,6 @@ fn shared_walk(memo_raw: text) -> [text]:
     val _r = env_remove_process(WORKER_ADMITTED_MEMO_ENV_V1)
     if got.is_err(): return [got.unwrap_err()]
     got.unwrap().errors
-
-fn package_req(entry: text) -> LibraryUnitClosurePackageRequestV1:
-    LibraryUnitClosurePackageRequestV1(
-        repo_root: "", entry_source: entry,
-        output_path: "build/spec_lu_holes/out", cache_root: "build/spec_lu_holes/cache",
-        producer_identity: "spec-lu-holes", scope_key: "spec-lu-holes", target_or_os: "",
-        rows: [LibraryUnitClosureModuleRowV1(module_name: "probe.user", source_path: entry,
-            object_path: "build/spec_lu_holes/user.o")])
 
 describe "worker walk memo keeps unit admission":
     """
@@ -118,24 +106,18 @@ describe "library-unit source lists fail closed":
         expect(built.is_err()).to_equal(true)
         expect(library_unit_iface_build_v1("fx-missing", root).is_err()).to_equal(true)
 
-describe "directory partition refuses listed units":
+describe "listed partition replaces the directory refusal":
     """
-    # @req LU-HOLE-4: dynlib/static packaging refuses source lists it cannot honour
+    # @req LU-HOLE-4: dynlib/static packaging honours source lists (one owner per file)
     """
-    it "refuses dynlib and static packaging of a closure with a listed unit":
-        val entry = FX + "/lib/common/user/user.spl"
-        val dyn = library_unit_partition_and_package_closure_v1(package_req(entry))
-        expect(dyn.is_err()).to_equal(true)
-        expect(dyn.unwrap_err()).to_start_with("LIBRARY_UNIT_SOURCES_UNSUPPORTED:")
-        val stat = library_unit_partition_and_archive_closure_v1(package_req(entry), "")
-        expect(stat.is_err()).to_equal(true)
-        expect(stat.unwrap_err()).to_start_with("LIBRARY_UNIT_SOURCES_UNSUPPORTED:")
-
-    it "refuses a dynlib project build whose closure has a listed unit":
-        val res = library_unit_dynlib_build_project_v1(LibraryUnitProjectBuildRequestV1(
-            workspace_root: ".", target_manifest_dir: FX + "/units/user", entry_rel_path: "main.spl",
-            output_path: "build/spec_lu_holes/app", cache_root: "build/spec_lu_holes/cache",
-            compiler_bin: "", producer_identity: "spec-lu-holes", scope_key: "spec-lu-holes",
-            target_or_os: ""))
-        expect(res.is_err()).to_equal(true)
-        expect(res.unwrap_err()).to_start_with("LIBRARY_UNIT_SOURCES_UNSUPPORTED:")
+    it "maps every listed file to exactly one unit, workspace-relative":
+        val load = fn(dir: text) -> text:
+            val p = "{dir}/simple.sdn"
+            if file_exists(p): file_read(p) else: ""
+        val ms = library_unit_manifest_closure_v1(FX, load).unwrap()
+        val p = library_unit_listed_partition_v1(".", ms).unwrap()
+        expect(p.owner_by_file[FX + "/lib/common/shared/a.spl"]).to_equal("fx-sa")
+        expect(p.owner_by_file[FX + "/lib/common/shared/b.spl"]).to_equal("fx-sb")
+        expect(p.owner_by_file[FX + "/lib/common/user/user.spl"]).to_equal("fx-user")
+        expect(p.files_by_unit["fx-dep"].len()).to_equal(2)
+        expect(p.files_by_unit["fx-other"]).to_equal([FX + "/lib/nogc_async_mut/probe/unit_probe.spl"])
