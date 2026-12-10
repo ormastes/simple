@@ -407,7 +407,13 @@ Stage 1 of `doc/05_design/lib/stdlib/semantic_library_units.md`, §5 items 4-5.
   (unit dir ".", files workspace-relative, so skeleton/module paths never start
   with `../`); listed map first, then dir-prefix over UNLISTED manifests;
   `LIBRARY_UNIT_SOURCE_DOUBLE_CLAIM` / `LIBRARY_UNIT_SOURCE_UNOWNED` (unowned only
-  in a closure with a listed unit; simple-app keeps its hard routes for
+  in a closure with a listed unit; in simple-app the listed route takes library
+  owners other than the target only, and the simple-std/compiler hard routes
+  apply only while those units are unlisted, so an unclaimed src/lib row is
+  UNOWNED; `build_project` still refuses listed units, no caller, no Linux test;
+  family work only for listed closures, sidecar merged on rebuild and treated as
+  absent when it misses an object; `.nofamily` whole-archived, entry/primitive
+  objects bypass the filter; simple-app keeps its hard routes for
   unclaimed rows). Static units also publish `lib<unit>.<family>.a` when they
   hold 2+ families (family-less = `.nofamily`); `req.allowed_families` (from
   `ctx.options.allowed_families`; [] = unrestricted, whole archive as before)
@@ -421,7 +427,7 @@ Stage 1 of `doc/05_design/lib/stdlib/semantic_library_units.md`, §5 items 4-5.
   All family-list literals (closure core x3, go_to_end, deps scanner, loader map
   build) read the canonical constants; the wiring spec pins ORDER by extracting
   quoted family runs (only `TIER_DIAGNOSTIC_ORDER_V1`, a warning order, stays).
-- Not done: per-family dynlibs; simple-app `app_dep_ifaces` adds listed units but keeps its hard-coded routes;
+- Not done: per-family dynlibs; listed `build_project`; simple-app `app_dep_ifaces` adds listed units but keeps its hard-coded routes;
   the preclosed-alias pass and the interpreter/seed loaders do not run the
   admission check. Owner questions: an unowned importer passes; an entry
   outside every unit leaves the whole closure unchecked.
