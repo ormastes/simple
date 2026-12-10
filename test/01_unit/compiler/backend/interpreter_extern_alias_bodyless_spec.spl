@@ -82,6 +82,25 @@ fn ea_call_targets(src: text, caller: text) -> [text]:
                         case _: ()
     targets
 
+fn ea_import_call_targets(entry_src: text, dep_src: text, dep_name: text, caller: text) -> [text]:
+    val provider = ea_lower(dep_src, dep_name + ".spl", dep_name)
+    val entry = ea_lower_importing(entry_src, "ea_main.spl", "ea_main", dep_src, dep_name + ".spl", dep_name)
+    var mir_lowering = MirLowering.new(entry.symbols)
+    val mir = mir_lowering.lower_module(entry, [provider], true)
+    var targets: [text] = []
+    for fn_val in mir.functions.values():
+        if fn_val.name == caller or fn_val.name.ends_with("." + caller):
+            for block in fn_val.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(target), _):
+                                    targets.push(target)
+                                case _: ()
+                        case _: ()
+    targets
+
 val EA_ALIAS_SRC = "@extern(\"runtime\", \"rt_atomic_int_new\")\nfn ea_new(initial: i64) -> i64\n\n@extern(name: \"rt_atomic_int_load\")\nfn ea_load(handle: i64) -> i64\n\n@extern(\"runtime\", \"rt_atomic_int_fetch_add\")\nextern fn ea_add(handle: i64, value: i64) -> i64\n\nfn ea_caller() -> i64:\n    val h = ea_new(5)\n    ea_add(h, 2)\n    ea_load(h)\n"
 
 describe "body-less @extern alias in the pure-Simple compiler":
@@ -108,6 +127,14 @@ describe "body-less @extern alias in the pure-Simple compiler":
         expect(targets.contains("rt_atomic_int_fetch_add")).to_equal(true)
         for target in targets:
             expect(target.ends_with("ea_new") or target.ends_with("ea_load") or target.ends_with("ea_add")).to_equal(false)
+
+    it "calls the link symbol from an importing module's MIR":
+        val entry = "use ea_dep.\{ea_new, ea_load\}\n\nfn main() -> i64:\n    ea_load(ea_new(7))\n"
+        val targets = ea_import_call_targets(entry, EA_ALIAS_SRC, "ea_dep", "main")
+        expect(targets.contains("rt_atomic_int_new")).to_equal(true)
+        expect(targets.contains("rt_atomic_int_load")).to_equal(true)
+        for target in targets:
+            expect(target.ends_with("ea_new") or target.ends_with("ea_load")).to_equal(false)
 
     it "keeps the declared name for a non-runtime ABI kind":
         val src = "@extern(\"bare\", \"rt_atomic_int_new\")\nfn ea_bare(initial: i64) -> i64\n"
