@@ -15,6 +15,7 @@ use compiler.core.interpreter.eval.{eval_set_error, eval_unit_scope_file}
 use std.common.units.engine.unit_expr.{parse_unit_expression}
 use std.common.units.model.world_units.{UnitExpression}
 use compiler.core.unit_scope.{unit_suffix_scope_error_in, unit_library_set_base}
+use compiler.common.suffix_registry.{SuffixRegistry, CheckedSuffixLookupResult, validate_checked_text_literal}
 use compiler.core.types.{unit_decl_short_symbol_at, unit_decl_find, unit_decl_find_by_suffix, unit_decl_find_by_suffix_in_module, unit_decl_name_at}
 use compiler.core.unit_constraint.{unit_constraint_find, unit_constraint_predicate, unit_constraint_eval}
 use compiler.core.unit_constraint.{unit_constraint_violation_message, unit_constraint_min_text, unit_constraint_max_text}
@@ -40,6 +41,38 @@ fn unit_make(value: i64, suffix: text) -> i64:
 pub fn eval_suffixed_lit(eid: i64, float_value: f64) -> i64:
     val node = expr_get(eid)
     if node.extra == 2:
+        val reg = SuffixRegistry.with_checked_text_pilots()
+        match reg.resolve_checked_visible(node.f_val, "text", eval_unit_scope_file()):
+            case Resolved(entry):
+                val v = validate_checked_text_literal(entry.validator_id, node.s_val, "posix")
+                if not v.ok:
+                    eval_set_error("{v.code}: _{node.f_val} {v.reason} (expected {v.expected}) at bytes {v.byte_start}..{v.byte_end}")
+                    return -1
+                if v.kind == "Path":
+                    return val_make_struct("Path", ["path"], [val_make_text(v.normalized_text)])
+                var oct_vals: [i64] = []
+                for oct in v.octets:
+                    oct_vals.push(val_make_int(oct))
+                val arr_v = val_make_array(oct_vals)
+                if v.kind == "Ipv4Addr":
+                    return val_make_struct("Ipv4Addr", ["octets"], [arr_v])
+                if v.kind == "Ipv6Addr":
+                    return val_make_struct("Ipv6Addr", ["octets"], [arr_v])
+                if v.kind == "IpAddrV4":
+                    val v4 = val_make_struct("Ipv4Addr", ["octets"], [arr_v])
+                    return val_make_struct("IpAddr::V4", ["__tag", "__payload"], [val_make_text("V4"), v4])
+                if v.kind == "IpAddrV6":
+                    val v6 = val_make_struct("Ipv6Addr", ["octets"], [arr_v])
+                    return val_make_struct("IpAddr::V6", ["__tag", "__payload"], [val_make_text("V6"), v6])
+            case Ambiguous(_, owners):
+                var owner_names: [text] = []
+                for o in owners:
+                    owner_names.push(o.module_path + "." + o.type_name)
+                eval_set_error("E_AMBIGUOUS_LITERAL_SUFFIX: ambiguous suffix '_" + node.f_val + "' across " + owner_names.join(", "))
+                return -1
+            case Unbound(_, _):
+                eval_set_error("string unit literals are not supported: _" + node.f_val)
+                return -1
         eval_set_error("string unit literals are not supported: _" + node.f_val)
         return -1
     val scope_err = unit_suffix_scope_error_in(eval_unit_scope_file(), node.s_val)

@@ -52,6 +52,7 @@ use compiler.core.ast.{macro_fact_use_push}
 use compiler.core.ast_expr.{EXPR_IDENT}
 use compiler.core.ast.{expr_binary}
 use compiler.core.ast.{expr_suffixed_int,expr_suffixed_float, expr_suffixed_bool, expr_suffixed_string}
+use compiler.common.suffix_registry.{SuffixRegistry, CheckedSuffixLookupResult, validate_checked_text_literal}
 use compiler.frontend.core._ParserPrimary.unit_literal_check.{parser_unit_literal_suffix_check}
 use compiler.core.ast.{expr_await, expr_yield, expr_spawn, expr_do_block, expr_atom, expr_new_alloc}
 use compiler.core.ast.{expr_list_comp, expr_dict_comp}
@@ -86,6 +87,68 @@ fn parser_primary_trace_line_enabled() -> bool:
 # accepted grammar aligned with the Rust bootstrap lexer: escaped/empty braces
 # remain literal text, while a non-empty balanced interpolation region makes
 # the suffixed form unsupported (and therefore an explicit parse error).
+fn _make_checked_u8_array_expr(octets: [i64]) -> i64:
+    var elems: [i64] = []
+    for oct in octets:
+        elems.push(expr_suffixed_int(oct, "u8", 0))
+    expr_array_lit(elems, 0)
+
+fn _lower_checked_text_literal(
+    str_text: text,
+    sfx: text,
+    str_start: i64,
+    str_end: i64,
+    no_interp: bool,
+    is_triple: bool,
+    str_first: text
+) -> i64:
+    val reg = SuffixRegistry.with_checked_text_pilots()
+    match reg.resolve_checked_visible(sfx, "text", module_get_path()):
+        case Unbound(_, _):
+            parser_error("E_UNKNOWN_LITERAL_SUFFIX: unbound checked text literal suffix '_{sfx}'")
+            if no_interp:
+                return expr_raw_string_lit(str_text, 0)
+            return expr_string_lit(str_text, 0)
+        case Ambiguous(_, owners):
+            var owner_names: [text] = []
+            for o in owners:
+                owner_names.push(o.module_path + "." + o.type_name)
+            parser_error("E_AMBIGUOUS_LITERAL_SUFFIX: ambiguous suffix '_{sfx}' between " + owner_names.join(", "))
+            return expr_string_lit(str_text, 0)
+        case Resolved(entry):
+            if is_triple and not entry.admits_multiline:
+                parser_error("E_INVALID_LITERAL_FORMAT: _{sfx} does not support triple-quoted strings")
+                if no_interp:
+                    return expr_raw_string_lit(str_text, 0)
+                return expr_string_lit(str_text, 0)
+            if str_first == "r" and not entry.admits_raw:
+                parser_error("E_INVALID_LITERAL_FORMAT: _{sfx} does not support raw strings")
+                return expr_raw_string_lit(str_text, 0)
+            if not no_interp and parser_path_literal_has_interpolation(lex_source_slice(str_start, str_end)):
+                parser_error("E_INVALID_LITERAL_FORMAT: _{sfx} does not support interpolated strings")
+                return expr_string_lit(str_text, 0)
+            val v = validate_checked_text_literal(entry.validator_id, str_text, "posix")
+            if not v.ok:
+                parser_error("{v.code}: _{sfx} {v.reason} (expected {v.expected}) at bytes {v.byte_start}..{v.byte_end}")
+                return expr_string_lit(str_text, 0)
+            if v.kind == "IpAddrV4":
+                val arr = _make_checked_u8_array_expr(v.octets)
+                val v4 = expr_call_named(expr_ident("Ipv4Addr", 0), [arr], ["octets"], 0)
+                return expr_method_call(expr_ident("IpAddr", 0), "V4", [v4], 0)
+            if v.kind == "IpAddrV6":
+                val arr = _make_checked_u8_array_expr(v.octets)
+                val v6 = expr_call_named(expr_ident("Ipv6Addr", 0), [arr], ["octets"], 0)
+                return expr_method_call(expr_ident("IpAddr", 0), "V6", [v6], 0)
+            if v.kind == "Ipv4Addr":
+                val arr = _make_checked_u8_array_expr(v.octets)
+                return expr_call_named(expr_ident("Ipv4Addr", 0), [arr], ["octets"], 0)
+            if v.kind == "Ipv6Addr":
+                val arr = _make_checked_u8_array_expr(v.octets)
+                return expr_call_named(expr_ident("Ipv6Addr", 0), [arr], ["octets"], 0)
+            if v.kind == "Path":
+                return expr_call_named(expr_ident("Path", 0), [expr_string_lit(v.normalized_text, 0)], ["path"], 0)
+            expr_string_lit(str_text, 0)
+
 fn parser_path_literal_has_interpolation(value: text) -> bool:
     val n = value.byte_len()
     var i: i64 = 0
@@ -544,6 +607,17 @@ pub fn parse_primary_expr() -> i64:
         if par_kind_get() == TOK_IDENT and par_text_get() == "_path":
             parser_error("_path suffix must be adjacent to its string literal")
             parser_advance()
+        if (par_kind_get() == TOK_IDENT and lex_token_start_get() == str_end and
+                par_text_get().starts_with("_") and par_text_get().byte_len() > 1):
+            val suf_ident = par_text_get()
+            val sfx = suf_ident.substring(1, suf_ident.byte_len())
+            parser_advance()
+            return _lower_checked_text_literal(str_text, sfx, str_start, str_end, no_interp, is_triple, str_first)
+        if (par_kind_get() == TOK_IDENT and
+                (par_text_get() == "_ip" or par_text_get() == "_ipv4" or
+                 par_text_get() == "_ipv6" or par_text_get() == "_file")):
+            parser_error("{par_text_get()} suffix must be adjacent to its string literal")
+            parser_advance()
         if str_suffix == "path":
             if is_triple:
                 parser_error("_path does not support triple-quoted strings")
@@ -556,7 +630,7 @@ pub fn parse_primary_expr() -> i64:
             return expr_call_named(
                 expr_ident("Path", 0), [expr_string_lit(str_text, 0)], ["path"], 0)
         if str_suffix != "":
-            return expr_suffixed_string(str_text, str_suffix, 0)
+            return _lower_checked_text_literal(str_text, str_suffix, str_start, str_end, no_interp, is_triple, str_first)
         if no_interp:
             return expr_raw_string_lit(str_text, 0)
         return expr_string_lit(str_text, 0)

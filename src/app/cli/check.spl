@@ -21,6 +21,7 @@ use app.cli.repo_hygiene_gate.{run_repo_hygiene_gate}
 use app.cli.check_options.{check_option_error}
 use app.check.sspec_source.{check_sspec_guidance}
 use app.check.concurrency_lint.{run_concurrency_api_lint}
+use compiler.semantics.lint.param_tag.{check_attribute_tags_source}
 use compiler.driver.driver_api_compile_single.{check_file}
 use compiler.common.driver_compile_result.{compile_result_is_success, compile_result_errors}
 
@@ -45,7 +46,8 @@ fn log_options_help() -> [text]:
         "--progress <summary|count|dot|none>",
         "--dots | --count | --no-progress",
         "--quiet | --verbose",
-        "--syntax-only                Parse only; semantic coverage is not claimed"
+        "--syntax-only                Parse only; semantic coverage is not claimed",
+        "--check-literals             Validate checked text literals and attribute tags without codegen"
     ]
 
 fn parse_log_options(args: [text]) -> CheckLogOptions:
@@ -277,8 +279,12 @@ fn _check_path(path: text, as_json: bool, syntax_only: bool) -> i64:
     val host_gpu_errors = _host_gpu_lane_lint_errors(source)
     val host_gpu_warnings = _host_gpu_lane_lint_warnings(source)
     val concurrency_errors = run_concurrency_api_lint(source, path)
+    var literal_tag_errors: [text] = []
+    for tf in check_attribute_tags_source(source.split("\n"), path):
+        if tf.severity == "ERROR":
+            literal_tag_errors.push("{tf.code} (line {tf.line_num}, col {tf.col}): {tf.message} — {tf.hint}")
 
-    if errors.len() == 0 and host_gpu_errors.len() == 0 and concurrency_errors.len() == 0 and not parser_has_errors():
+    if errors.len() == 0 and host_gpu_errors.len() == 0 and concurrency_errors.len() == 0 and literal_tag_errors.len() == 0 and not parser_has_errors():
         if not syntax_only:
             ast_reset()
             val check_result = check_file(path)
@@ -302,11 +308,13 @@ fn _check_path(path: text, as_json: bool, syntax_only: bool) -> i64:
             print "{path}: {host_gpu_err}"
         for concurrency_err in concurrency_errors:
             print "{path}: {concurrency_err}"
+        for lit_err in literal_tag_errors:
+            print "{path}: {lit_err}"
         for host_gpu_warning in host_gpu_warnings:
             print "{path}: {host_gpu_warning}"
-        if errors.len() == 0 and host_gpu_errors.len() == 0 and concurrency_errors.len() == 0:
+        if errors.len() == 0 and host_gpu_errors.len() == 0 and concurrency_errors.len() == 0 and literal_tag_errors.len() == 0:
             print "{path}: check failed"
-    val total = errors.len() + host_gpu_errors.len() + concurrency_errors.len()
+    val total = errors.len() + host_gpu_errors.len() + concurrency_errors.len() + literal_tag_errors.len()
     if total > 0: total else: 1
 
 fn run_check(args: [text]) -> i64:
@@ -337,7 +345,8 @@ fn run_check(args: [text]) -> i64:
         ai = ai + 1
 
     val as_json = log_opts.log_mode == "json"
-    val syntax_only = args.contains("--syntax-only")
+    val check_literals_only = args.contains("--check-literals")
+    val syntax_only = args.contains("--syntax-only") or check_literals_only
     if file_args.len() == 0:
         if as_json:
             print "{\"command\":\"check\",\"status\":\"error\",\"checked\":0,\"files\":0,\"errors\":1,\"files_with_errors\":0}"
