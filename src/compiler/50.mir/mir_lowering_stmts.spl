@@ -1093,6 +1093,12 @@ impl MirLowering:
 
     me copy_struct_value_recursive(init_local: LocalId, struct_type_name: text, type_symbol: SymbolId, copy_chain: [text]) -> LocalId:
         """Rebuild a value struct, recursively copying nested value structs."""
+        val copied_pair = self.copy_struct_value_recursive_tracked_v1(init_local, struct_type_name, type_symbol, copy_chain)
+        self.rsf_set_last_copied_struct_inner_tree_v1(copied_pair.1)
+        copied_pair.0
+
+    me copy_struct_value_recursive_tracked_v1(init_local: LocalId, struct_type_name: text, type_symbol: SymbolId, copy_chain: [text]) -> (LocalId, [i64]):
+        """Rebuild a value struct and return the exact inner-field tree that actually allocated nested copies."""
         var effective_struct_name = struct_type_name
         if not effective_struct_name.contains("::") and type_symbol.is_valid():
             val cand = self.mir_struct_symbol_name(type_symbol)
@@ -1109,7 +1115,7 @@ impl MirLowering:
         # unambiguous bare names are unaffected.
         if not effective_struct_name.contains("::") and self.struct_field_order_conflict_warned.contains(effective_struct_name):
             self.error_fatal("struct copy of ambiguous bare layout '{effective_struct_name}': declared with different field lists in several modules and no module-qualified provenance reached this value", None)
-            return init_local
+            return (init_local, [])
         val canonical_type_symbol = self.canonical_mir_type_symbol(type_symbol)
         val record_type = MirType(kind: MirTypeKind.Struct(canonical_type_symbol))
         # A typed place may still carry the runtime nil word or native null.
@@ -1136,6 +1142,7 @@ impl MirLowering:
         val nested_ownership_keys = self.struct_field_type_ownership_key.get(effective_struct_name) ?? []
         val declared_field_types = self.struct_field_hir_type.get(effective_struct_name) ?? []
         var copy_ops: [MirOperand] = []
+        var copied_inner_tree: [i64] = []
         var cfi = 0
         while cfi < field_names.len():
             var field_type = MirType.i64()
@@ -1213,7 +1220,10 @@ impl MirLowering:
                 for seen_name in copy_chain:
                     nested_chain.push(seen_name)
                 nested_chain.push(nested_layout)
-                copied_field = self.copy_struct_value_recursive(field_val, nested_layout, nested_symbol, nested_chain)
+                val nested_pair = self.copy_struct_value_recursive_tracked_v1(field_val, nested_layout, nested_symbol, nested_chain)
+                copied_field = nested_pair.0
+                for word in self.rsf_make_tree_node_v1(cfi, nested_pair.1):
+                    copied_inner_tree.push(word)
 
             copy_ops.push(mir_operand_copy(copied_field))
             cfi = cfi + 1
@@ -1235,7 +1245,7 @@ impl MirLowering:
             self.generic_instance_field_types[result.id] = self.generic_instance_field_types[init_local.id]
         if self.generic_instance_field_struct_names.has(init_local.id):
             self.generic_instance_field_struct_names[result.id] = self.generic_instance_field_struct_names[init_local.id]
-        result
+        (result, copied_inner_tree)
 
     me maybe_copy_struct_value(init_local: LocalId, struct_sym: text?, init_is_place: bool) -> LocalId?:
         """Bug #177 (native struct local-alias copy missing): `var b = a` /
