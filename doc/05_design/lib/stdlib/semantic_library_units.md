@@ -771,3 +771,20 @@ imports: `test_runner_files`, `test_runner_types`, `test_runner_coverage`,
 their own tier defines (`std.spec.in_development`, `std.log`); they now name
 `nogc_sync_mut` explicitly so the binding does not change with the importer's
 location. Upward imports 268 -> 247; back edges stay 298.
+
+`debug` moved to `src/app/debug/<tier>/` (263 of its 298 tier files, from
+`common`, `gc_async_mut`, `nogc_sync_mut` and `nogc_async_mut`; the
+`hardware/debug` VHDL assets are not code and stay). References were rewritten
+with the same seed-binding rule as test_runner. Thirty-five files stay in
+`src/lib`, because lib code outside debug imports them (`jit`, `notebook`,
+`common/contracts/mux`, `terminal`, `baremetal/transport`,
+`hardware/riscv_common`, `debug_doctor`, `replay`) and the closure of their
+own debug imports: the `common/debug` contracts (`capability`, `contracts_v1`,
+`session_core`, `debug_target`, `profile_target`, `debug_profiler`), both
+`coordinator`s with `formats/{debug_provider,debug_types}`, and the
+`remote/{exec,protocol,replay}` pieces the JIT and baremetal transports drive.
+`mcp/session` therefore stays in `src/lib` too. A spec file run as the test entry
+does not get the own-tier preference (the seed resolves an entry file's
+tier-less imports in family order), so the moved `nogc_sync_mut` debug specs
+name the `nogc_async_mut` modules they bound before (13 files, 34 imports). Back edges 298 -> 286, upward
+imports 247 -> 139.
