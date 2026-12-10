@@ -1132,9 +1132,24 @@ impl MirLowering:
         val non_null = guard_bldr.emit_binop(MirBinOp.Ne, mir_operand_copy(address_word), mir_operand_copy(zero_word), MirType.bool())
         val non_nil = guard_bldr.emit_binop(MirBinOp.Ne, mir_operand_copy(address_word), mir_operand_copy(nil_word), MirType.bool())
         val has_value = guard_bldr.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(non_nil), MirType.bool())
+        val tag_check_block = guard_bldr.new_block(Some("structcopy_tagcheck"))
+        val none_check_block = guard_bldr.new_block(Some("structcopy_nonecheck"))
         val copy_block = guard_bldr.new_block(Some("structcopy_present"))
         val merge_block = guard_bldr.new_block(Some("structcopy_merge"))
-        guard_bldr.terminate_if(mir_operand_copy(has_value), copy_block, merge_block)
+        guard_bldr.terminate_if(mir_operand_copy(has_value), tag_check_block, merge_block)
+        guard_bldr.switch_to_block(tag_check_block)
+        val tag_mask = guard_bldr.emit_const_int(7)
+        val heap_tag = guard_bldr.emit_const_int(1)
+        val addr_tag = guard_bldr.emit_binop(MirBinOp.BitAnd, mir_operand_copy(address_word), mir_operand_copy(tag_mask), MirType.i64())
+        val is_heap_tagged = guard_bldr.emit_binop(MirBinOp.Eq, mir_operand_copy(addr_tag), mir_operand_copy(heap_tag), MirType.bool())
+        guard_bldr.terminate_if(mir_operand_copy(is_heap_tagged), none_check_block, copy_block)
+        guard_bldr.switch_to_block(none_check_block)
+        val is_none_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_is_none"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val is_boxed_none = guard_bldr.emit_call(is_none_fn, [mir_operand_copy(address_word)], MirType.bool()) ?? LocalId(id: 0)
+        guard_bldr.terminate_if(mir_operand_copy(is_boxed_none), merge_block, copy_block)
         guard_bldr.switch_to_block(copy_block)
         self.builder = guard_bldr
         val field_names = self.struct_field_order[effective_struct_name]
@@ -2999,10 +3014,10 @@ impl MirLowering:
                                     assigned_value = self.box_runtime_value(assigned_value)
                                 case HirTypeKind.Named(_, _):
                                     assigned_value = self.option_record_receiver_payload_v1(
-                                        HirExpr(kind: value_kind, span: span, type_: None, has_type_: false), assigned_value)
+                                        HirExpr(kind: value_kind, span: span, type_: HirType(kind: HirTypeKind.Unit, span: span), has_type_: false), assigned_value)
                                 case HirTypeKind.Str | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Tuple(_):
                                     assigned_value = self.option_non_scalar_payload_argument_v1(
-                                        HirExpr(kind: value_kind, span: span, type_: None, has_type_: false), assigned_value, declared_type)
+                                        HirExpr(kind: value_kind, span: span, type_: HirType(kind: HirTypeKind.Unit, span: span), has_type_: false), assigned_value, declared_type)
                                 case _:
                                     ()
                     case None:
