@@ -1703,7 +1703,7 @@ pub(super) fn eval_bdd_builtin(
             // src/lib/nogc_sync_mut/spec.spl, which is a documented no-op, and the
             // native path supplies the same no-op via
             // `spipe_inline_helpers()` in
-            // src/lib/nogc_sync_mut/test_runner/test_runner_execute.spl.
+            // src/app/test_runner/nogc_sync_mut/test_runner_execute.spl.
             //
             // This table had no arm for it, so on the interpret path every
             // example calling the documented `step(...)` DSL marker died with

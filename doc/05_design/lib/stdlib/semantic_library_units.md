@@ -752,3 +752,22 @@ constants, imported by ten `llm` modules) with its `helpers_compat`, and
 moves). Privately imported functions of the moved files are `pub` now (83
 `private_import_baseline` rows dropped). Back edges 300 -> 298, upward imports
 273 -> 268.
+
+`test_runner` moved to `src/app/test_runner/<tier>/` (269 of its 284 files over
+five tier directories; the `gc_*` and `nogc_async_mut` copies are facades over
+`nogc_sync_mut`). Every `std.[<tier>.]test_runner.X` and bare
+`<tier>.test_runner.X` reference was rewritten to the file the seed binds
+today: a tier-less import from `src/lib/<tier>/` takes its own tier first,
+anything else the family order (`nogc_async_mut` first). A target that moved
+becomes `app.test_runner.<tier>.X`; a target that stays is named
+`std.<tier>.test_runner.X`. Fifteen files stay in `src/lib`, because lib code
+outside test_runner imports them (`notebook`, `tag_query`,
+`editor/services/diagnostics`) and the closure of their own test_runner
+imports: `test_runner_files`, `test_runner_types`, `test_runner_coverage`,
+`test_manifest`, `test_manifest_scanner` (both tiers), `test_level_detect`,
+`test_executor_composite_parse` (both tiers), `mode_filter`,
+`fixture_discovery`, `doctest_extract`, `compiler_select` and
+`sdoctest/{extractor,types}`. Two moved files named a tier-less std module that
+their own tier defines (`std.spec.in_development`, `std.log`); they now name
+`nogc_sync_mut` explicitly so the binding does not change with the importer's
+location. Upward imports 268 -> 247; back edges stay 298.

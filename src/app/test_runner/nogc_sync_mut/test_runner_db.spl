@@ -1,0 +1,133 @@
+# Test Runner Database Operations
+#
+# Test database tracking, file locking, and result persistence.
+
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestRunResult}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_lock, file_unlock}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.common.path_pure.{path_dirname}
+use std.nogc_sync_mut.database.csm_seal.{csm_write_sealed}
+use app.test_runner.nogc_sync_mut.test_db_lock.{TestDbFileLock}
+use app.test_runner.nogc_sync_mut.test_db_io.{RUNS_PATH, LOCK_TIMEOUT}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.log.{debug}
+
+fn _is_debug_enabled() -> bool:
+    val env = env_get("SIMPLE_LOG")
+    env == "debug" or env == "trace"
+
+# =========================================================================
+# Database Operations
+# =========================================================================
+
+fn write_test_db_run(result: TestRunResult, start_time: i64, end_time: i64):
+    val run_id = start_time
+    val start_iso = micros_to_iso(start_time)
+    val end_iso = micros_to_iso(end_time)
+    val test_count = result.total_passed + result.total_failed
+    val passed = result.total_passed
+    val failed = result.total_failed
+    val timed_out = result.total_timed_out
+
+    # Route legacy test-run persistence to the volatile ledger via shared lock
+    val db_path = RUNS_PATH
+    val result_opt = atomic_update_file_test_db(
+        path: db_path,
+        run_id: run_id,
+        start_time: start_iso,
+        end_time: end_iso,
+        test_count: test_count,
+        passed: passed,
+        failed: failed,
+        timed_out: timed_out
+    )
+
+    match result_opt:
+        case Ok(_):
+            # Success - database updated atomically
+            return
+        case Err(e):
+            # Log error but don't fail the test run
+            print "Warning: Failed to update test database: {e}"
+
+# Atomic file update for test database
+# Uses file locking + atomic write (same pattern as Rust unified_db)
+fn atomic_update_file_test_db(
+    path: text,
+    run_id: i64,
+    start_time: text,
+    end_time: text,
+    test_count: i64,
+    passed: i64,
+    failed: i64,
+    timed_out: i64
+) -> Result<(), str>:
+    if _is_debug_enabled():
+        debug("test", "Writing to {path}")
+    val parent = path_dirname(path)
+    if parent != "" and parent != ".":
+        dir_create_all(parent)
+    # Acquire shared sidecar lock used by V3 database writers
+    val acquired = TestDbFileLock.acquire(path, LOCK_TIMEOUT)
+    if not acquired.is_some():
+        return Err("Failed to acquire lock for {path} within {LOCK_TIMEOUT}s")
+    var lock: TestDbFileLock = acquired.unwrap()
+
+    # Read existing content
+    var content = ""
+    if file_exists(path):
+        content = file_read(path)
+
+    # Build new test_runs row
+    val row = "        {run_id}, \"{start_time}\", \"{end_time}\", 0, \"simple-runner\", \"completed\", {test_count}, {passed}, {failed}, 0, {timed_out}\n"
+
+    # Append to test_runs table
+    var new_content = ""
+    if content.trim() == "":
+        # Create new volatile database with version header and test_runs table
+        val header = "test_runs |run_id, start_time, end_time, pid, hostname, status, test_count, passed, failed, crashed, timed_out|\n"
+        new_content = "# version: 3.0\n\n" + header + row + "\n\n"  # Blank line terminator = \n\n
+    elif content.contains("test_runs |"):
+        # Append to existing test_runs table (maintain blank line terminator)
+        new_content = content.trim() + "\n" + row + "\n\n"  # Blank line terminator = \n\n
+    else:
+        # Add test_runs table at the end (add blank line terminator)
+        val header = "test_runs |run_id, start_time, end_time, pid, hostname, status, test_count, passed, failed, crashed, timed_out|\n"
+        new_content = content.trim() + "\n\n" + header + row + "\n\n"  # Double newline for separator and terminator
+
+    # Atomic sealed write while shared lock is held
+    val success = csm_write_sealed(path, new_content)
+
+    # Release shared lock
+    lock.release()
+
+    if success:
+        return Ok(())
+    else:
+        return Err("Failed to write file")
+
+# Acquire sidecar file lock with timeout, creating missing parent directories.
+fn acquire_file_lock(path: text, timeout_secs: i64) -> Result<i64, text>:
+    val parent = path_dirname(path)
+    if parent != "" and parent != ".":
+        dir_create_all(parent)
+    val lock_path = "{path}.lock"
+    val handle = file_lock(lock_path, timeout_secs)
+    if handle < 0:
+        return Err("Failed to acquire lock for {path} within {timeout_secs}s")
+    Ok(handle)
+
+fn micros_to_iso(micros: i64) -> text:
+    # Simple approximation - just use the unix timestamp
+    val secs = micros / 1000000
+    "{secs}"
+
+# =========================================================================
+# Environment Variable Propagation
+# =========================================================================
+
+# =========================================================================
+# Exports
+# =========================================================================
+
+export write_test_db_run, atomic_update_file_test_db, acquire_file_lock, micros_to_iso

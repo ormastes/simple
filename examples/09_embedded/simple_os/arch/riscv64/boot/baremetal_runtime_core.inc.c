@@ -1169,7 +1169,7 @@ RuntimeValue rt_value_unbox_int(RuntimeValue value)
 }
 
 /* Second tranche of hosted-ABI ports, added for the test-runner component row
- * (std.nogc_sync_mut.test_runner.test_executor_parsing.parse_test_output).
+ * (app.test_runner.nogc_sync_mut.test_executor_parsing.parse_test_output).
  * Same status as the tranche above: ports of names already declared in
  * src/runtime/runtime.h and already implemented for hosted targets, NOT new
  * rt_* symbols. Signatures are taken from that header verbatim. */

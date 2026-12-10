@@ -1919,7 +1919,7 @@ Consequences, both observed:
 - A pattern that scoops digits out of the escape sequence reads `[32m` as
   digits and inflates counts by roughly 10×.
 
-Strip ANSI first (`std.test_runner.test_runner_files.strip_ansi` is the in-tree
+Strip ANSI first (`app.test_runner.nogc_async_mut.test_runner_files.strip_ansi` is the in-tree
 implementation, `test_runner_files.spl`), *then* anchor.
 
 ### Compare example COUNTS, not just failure counts
@@ -1962,7 +1962,7 @@ SIMPLE_COVERAGE=1 bin/simple test <path> --no-cache --no-cover-check --timeout 1
 ```
 
 - Without **both** `--no-cache` and `--no-cover-check`
-  (`src/lib/nogc_sync_mut/test_runner/test_runner_args.spl:458`), a run emits
+  (`src/app/test_runner/nogc_sync_mut/test_runner_args.spl:458`), a run emits
   ~900 lines of lint, exits 0, and executes **zero** tests. Cached results plus
   the coverage precondition check between them satisfy the run without running it.
 - Without `--timeout 1800`, the default budget expires and the timeout surfaces
@@ -2414,7 +2414,7 @@ running.
 `jit(remote(vulkan(spv15)))`. Nothing is implemented yet; do not write specs that assume
 these modes parse.
 
-- Grammar/extractors live in `src/lib/nogc_sync_mut/test_runner/test_executor_composite.spl`
+- Grammar/extractors live in `src/app/test_runner/nogc_sync_mut/test_executor_composite.spl`
   AND its duplicate `test_executor_composite_parse.spl` — a grammar change must touch
   both (plus audit the Rust seed driver's parser). Extending one copy only = specs pass
   under one runner and fail under the other.

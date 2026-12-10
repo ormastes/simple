@@ -1,0 +1,131 @@
+# Test Runner Output Formatting (full, with combined sdoctest SDN support)
+#
+# Re-exports all core spec formatting and adds `combined_test_run_sdn`
+# which serializes `SdoctestRunResult` alongside spec results.
+
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestFileResult, TestRunResult}
+use std.nogc_sync_mut.test_runner.sdoctest.types.{BlockResult, BlockStatus, SdoctestFileResult, SdoctestRunResult, SdoctestModifier}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use app.test_runner.nogc_sync_mut.test_runner_output_core.{
+    test_file_outcome_class, test_file_outcome_tag, print_result_default,
+    print_result_doc, validate_test_output_format, print_result, test_file_group,
+    TEST_RUN_SDN_OUTPUT_MAX, _test_output_record, _test_output_text,
+    _test_output_spec_result, _test_output_consume, _test_output_rows,
+    _test_output_text_budget, _test_output_preflight_spec,
+    spec_test_run_sdn, test_run_result_sdn,
+    aggregate_failed_count, cover_admission_failure_count,
+    run_aborted_before_execution, mcdc_degrade_summary_line,
+    print_summary, in_development_files_line
+}
+export use app.test_runner.nogc_sync_mut.test_runner_output_core.{
+    test_file_outcome_class, test_file_outcome_tag, print_result_default,
+    print_result_doc, validate_test_output_format, print_result, test_file_group,
+    TEST_RUN_SDN_OUTPUT_MAX, spec_test_run_sdn, test_run_result_sdn,
+    aggregate_failed_count, cover_admission_failure_count,
+    run_aborted_before_execution, mcdc_degrade_summary_line,
+    print_summary, in_development_files_line
+}
+
+fn _test_output_modifier(value: SdoctestModifier) -> SdnValue:
+    match value:
+        case SdoctestModifier.Skip: _test_output_record(["kind"], [_test_output_text("skip")])
+        case SdoctestModifier.Ignore: _test_output_record(["kind"], [_test_output_text("ignore")])
+        case SdoctestModifier.ShouldFail: _test_output_record(["kind"], [_test_output_text("should_fail")])
+        case SdoctestModifier.FailAsSuccess: _test_output_record(["kind"], [_test_output_text("fail_as_success")])
+        case SdoctestModifier.IgnoreOutput: _test_output_record(["kind"], [_test_output_text("ignore_output")])
+        case SdoctestModifier.Init(value): _test_output_record(["kind", "value"], [_test_output_text("init"), _test_output_text(value)])
+        case SdoctestModifier.Env(value): _test_output_record(["kind", "value"], [_test_output_text("env"), _test_output_text(value)])
+        case SdoctestModifier.Tag(value): _test_output_record(["kind", "value"], [_test_output_text("tag"), _test_output_text(value)])
+        case SdoctestModifier.RunConfig(value): _test_output_record(["kind", "value"], [_test_output_text("run_config"), _test_output_text(value)])
+
+fn _test_output_sdoc_block(value: BlockResult) -> SdnValue:
+    var modifiers: [SdnValue] = []
+    for modifier in value.block.modifiers: modifiers.push(_test_output_modifier(modifier))
+    val status = match value.status:
+        case BlockStatus.Passed: "passed"
+        case BlockStatus.Failed: "failed"
+        case BlockStatus.Skipped: "skipped"
+        case BlockStatus.Error: "error"
+    val block = _test_output_record(
+        ["source_file", "line_number", "code", "language", "modifiers", "transcript"],
+        [_test_output_text(value.block.source_file), SdnValue.Int(value.block.line_number), _test_output_text(value.block.code),
+            _test_output_text(value.block.language), SdnValue.Array(modifiers), _test_output_text(value.block.transcript)])
+    _test_output_record(
+        ["block", "status", "duration_ms", "stdout", "stderr", "error"],
+        [block, _test_output_text(status), SdnValue.Int(value.duration_ms), _test_output_text(value.stdout),
+            _test_output_text(value.stderr), _test_output_text(value.error)])
+
+fn _test_output_sdoc_file(value: SdoctestFileResult) -> SdnValue:
+    var blocks: [SdnValue] = []
+    for block in value.blocks: blocks.push(_test_output_sdoc_block(block))
+    _test_output_record(
+        ["source_file", "blocks", "total", "passed", "failed", "skipped", "errors", "accepted", "duration_ms"],
+        [_test_output_text(value.source_file), SdnValue.Array(blocks), SdnValue.Int(value.total), SdnValue.Int(value.passed),
+            SdnValue.Int(value.failed), SdnValue.Int(value.skipped), SdnValue.Int(value.errors), SdnValue.Int(value.accepted),
+            SdnValue.Int(value.duration_ms)])
+
+fn _test_output_sdoc_run(value: SdoctestRunResult) -> SdnValue:
+    var files: [SdnValue] = []
+    for file in value.files: files.push(_test_output_sdoc_file(file))
+    _test_output_record(
+        ["total", "passed", "failed", "skipped", "errors", "accepted", "duration_ms", "files"],
+        [SdnValue.Int(value.total), SdnValue.Int(value.passed), SdnValue.Int(value.failed), SdnValue.Int(value.skipped),
+            SdnValue.Int(value.errors), SdnValue.Int(value.accepted), SdnValue.Int(value.duration_ms), SdnValue.Array(files)])
+
+fn _test_output_sdoc_optional(enabled: bool, value: SdoctestRunResult) -> SdnValue:
+    if enabled: _test_output_sdoc_run(value) else: SdnValue.Null
+
+fn _test_output_modifier_text(value: SdoctestModifier) -> text:
+    match value:
+        case SdoctestModifier.Init(item): item
+        case SdoctestModifier.Env(item): item
+        case SdoctestModifier.Tag(item): item
+        case SdoctestModifier.RunConfig(item): item
+        case _: ""
+
+fn _test_output_preflight(spec_enabled: bool, spec: TestRunResult, spl_enabled: bool, spl: SdoctestRunResult, doc_enabled: bool, doc: SdoctestRunResult) -> Result<(), text>:
+    val (rem_avail, rem_rows) = _test_output_preflight_spec(spec_enabled, spec)?
+    var available = rem_avail
+    var rows_left = rem_rows
+    var sdoc_runs: [SdoctestRunResult] = []
+    if spl_enabled: sdoc_runs.push(spl)
+    if doc_enabled: sdoc_runs.push(doc)
+    for result in sdoc_runs:
+        rows_left = _test_output_consume(rows_left, result.files.len())?
+        available = _test_output_rows(available, result.files.len(), 512)?
+        for file in result.files:
+            available = _test_output_text_budget(available, [file.source_file])?
+            rows_left = _test_output_consume(rows_left, file.blocks.len())?
+            available = _test_output_rows(available, file.blocks.len(), 1024)?
+            for block in file.blocks:
+                available = _test_output_text_budget(available, [block.block.source_file, block.block.code,
+                    block.block.language, block.block.transcript, block.stdout, block.stderr, block.error])?
+                rows_left = _test_output_consume(rows_left, block.block.modifiers.len())?
+                available = _test_output_rows(available, block.block.modifiers.len(), 128)?
+                for modifier in block.block.modifiers:
+                    available = _test_output_text_budget(available, [_test_output_modifier_text(modifier)])?
+    Ok(())
+
+pub fn combined_test_run_sdn(
+    runner_ok: bool,
+    spec_enabled: bool,
+    spec_result: TestRunResult,
+    spl_doctest_enabled: bool,
+    spl_doctest_result: SdoctestRunResult,
+    sdoctest_enabled: bool,
+    sdoctest_result: SdoctestRunResult
+) -> Result<text, text>:
+    _test_output_preflight(spec_enabled, spec_result, spl_doctest_enabled, spl_doctest_result, sdoctest_enabled, sdoctest_result)?
+    val success = runner_ok and (not spec_enabled or spec_result.is_ok()) and
+        (not spl_doctest_enabled or spl_doctest_result.is_ok()) and (not sdoctest_enabled or sdoctest_result.is_ok())
+    val value = _test_output_record(
+        ["schema", "success", "runner_ok", "spec", "spl_doctest", "sdoctest"],
+        [_test_output_text("simple.test-runner.output/v1"), SdnValue.Bool(success), SdnValue.Bool(runner_ok),
+            if spec_enabled: _test_output_spec_result(spec_result) else: SdnValue.Null,
+            _test_output_sdoc_optional(spl_doctest_enabled, spl_doctest_result),
+            _test_output_sdoc_optional(sdoctest_enabled, sdoctest_result)])
+    val encoded = sdn_encode_canonical(value)
+    if encoded.len() > TEST_RUN_SDN_OUTPUT_MAX:
+        return Err("test runner SDN output exceeds 1 MiB")
+    Ok(encoded)
