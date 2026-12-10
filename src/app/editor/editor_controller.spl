@@ -67,6 +67,7 @@ use std.io_runtime.{file_exists, time_now_monotonic_ms}
 extern fn rt_file_read_text(path: text) -> text?
 use std.io_runtime.{read_file_text}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write_existing_parent}
+use std.nogc_sync_mut.io.process_ops.{OwnedProcessLease}
 @unsafe(reason: "Editor Controller; contract: the result array, empty when the operation failed", capabilities: [ffi])
 extern fn rt_file_read_bytes(path: text) -> [u8]?
 use std.io_runtime.{file_write_bytes}
@@ -94,6 +95,14 @@ class EditorController:
     # `:build` command: argv list (never a shell string) and its deadline.
     build_argv: [text]
     build_timeout_ms: i64
+    # Directory the build runs in ("" = workspace root found from the active
+    # file, else the cwd). The running build: its owned process lease (None
+    # when idle), the root it runs in, and the output drained so far.
+    build_root: text
+    build_lease: OwnedProcessLease?
+    build_run_root: text
+    build_out: [u8]
+    build_err: [u8]
     diagnostics_view_mode: text
     diagnostics_view_payload: text
     file_watcher: FileWatcher
@@ -173,6 +182,11 @@ impl EditorController:
             problem_nav: problem_nav_new([]),
             build_argv: ["bin/simple", "check"],
             build_timeout_ms: 300000,
+            build_root: "",
+            build_lease: None,
+            build_run_root: "",
+            build_out: [],
+            build_err: [],
             diagnostics_view_mode: "all",
             diagnostics_view_payload: "",
             file_watcher: FileWatcher.new(),
@@ -400,6 +414,8 @@ impl EditorController:
             return ctrl_next_problem(me)
         if command_name == "build":
             return ctrl_run_build(me)
+        if command_name == "build-cancel":
+            return ctrl_cancel_build(me)
         if command_name == "problems":
             return me._show_diagnostics_panel()
         if command_name == "diagnostics-filter":
@@ -1300,6 +1316,10 @@ impl EditorController:
             return action
         me.status_msg = "no debug messages"
         EditorAction(redraw: false, quit: false, status_msg: me.status_msg)
+
+    # Event-loop tick for a running `:build` (never blocks; idle = no redraw).
+    me _poll_build() -> EditorAction:
+        ctrl_poll_build(me)
 
     me _poll_debug_dap_client() -> EditorAction:
         var messages: [EditorDebugDapInboundMessage] = []
