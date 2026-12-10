@@ -125,23 +125,38 @@ fn mem_snapshot_worker_path_v1(base: text, shard_spec: text) -> text:
             return ""
     "{base}.shard{idx}"
 
-var _mem_worker_tried: bool = false
+var _mem_mir_tried: bool = false
+var _mem_mir_sink: bool = false
 
-# Idempotent, lazy (the worker's HIR phase must not have a live sink: its HIR
-# finish would close it before MIR). A failed claim is NON-fatal: the worker
-# keeps building and simply records nothing (append is a no-op once failed).
-fn mem_snapshot_worker_open_v1(shard_spec: text) -> bool:
-    if _mem_worker_tried or _mem_snapshot_fd >= 0:
-        return _mem_snapshot_fd >= 0
-    _mem_worker_tried = true
-    val path = mem_snapshot_worker_path_v1(env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? "", shard_spec)
+# Lazy, idempotent sink for MIR-phase rows (the HIR phase's finish closes the
+# HIR sink first, so MIR rows need their own file). Workers use
+# `<base>.shard<N>`; the owner (spec "") uses `<base>.mir`, because the parent
+# path is already claimed O_EXCL. A failed claim is NON-fatal: nothing is
+# recorded and the build continues. No-op when snapshots are off.
+fn mem_snapshot_mir_open_v1(shard_spec: text) -> bool:
+    if _mem_snapshot_fd >= 0:
+        return true
+    if _mem_mir_tried:
+        return false
+    _mem_mir_tried = true
+    val base = env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? ""
+    if base == "":
+        return false
+    val path = if shard_spec == "": "{base}.mir" else: mem_snapshot_worker_path_v1(base, shard_spec)
     if path == "":
         return false
-    val rc = _mem_snapshot_begin_at(path, false)
-    if rc < 0:
-        eprint "mem snapshot worker sink disabled: {mem_snapshot_begin_error()}"
+    if _mem_snapshot_begin_at(path, false) < 0:
+        eprint "mem snapshot MIR sink disabled: {mem_snapshot_begin_error()}"
         return false
+    _mem_mir_sink = true
     true
+
+# Terminal row + close for the MIR sink; true (no-op) when none was opened.
+fn mem_snapshot_mir_finish_v1() -> bool:
+    if not _mem_mir_sink:
+        return true
+    _mem_mir_sink = false
+    mem_snapshot_finish_with_outcome("mir-complete")
 
 # Returns 0 when disabled, 1 when safely established, -2 when the target
 # already exists (O_EXCL / ERROR_FILE_EXISTS), and -1 on other fail-closed
@@ -275,7 +290,7 @@ pub fn mem_snapshot_begin_error() -> text:
         return "SIMPLE_MEM_SNAPSHOT_FILE already open in this process"
     return "SIMPLE_MEM_SNAPSHOT_FILE could not be established safely"
 
-export mem_snapshot_worker_path_v1, mem_snapshot_worker_open_v1
+export mem_snapshot_worker_path_v1, mem_snapshot_mir_open_v1, mem_snapshot_mir_finish_v1
 export mem_snapshot_begin, mem_snapshot_record, mem_snapshot_finish
 export mem_snapshot_record_promotion, mem_snapshot_spy_markers_v1
 export mem_snapshot_finish_with_outcome, mem_snapshot_abort
