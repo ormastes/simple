@@ -517,25 +517,27 @@ directory is not `units/`: `std.units` is a live module path
 only nested manifests, so a mixed directory is never listed. Dependencies are
 the direct forward cross-unit imports (admission is direct-only); a back edge
 is never declared, so the plan is the §2 order. Inside `src/lib` the
-manifests are nested manifests of `simple-std`: walked as a unit, the umbrella
-keeps only what no manifest lists. A map unit named `simple-std` (last
-`order` line; the tier-root `__init__` facades) is that umbrella: it gets no
-manifest of its own and owns its files by that subtraction.
+manifests are nested manifests of `simple-std`. The map unit `simple-std` (last
+`order` line; the tier-root `__init__` facades) is that umbrella. It gets no
+manifest under `unit_manifests/`, and it LISTS its own files: under the
+activation guards, once any unit lists a `src/lib` source, a row no listed
+unit claims fails the build as UNOWNED, so nested-manifest subtraction alone
+does not give the umbrella its facades.
 `library_unit_std_manifests_spec` pins the plan (54 units, no cycle, and the
-activated umbrella over all 54 in memory) and a census through
-`library_unit_source_files_result_v1`: every `src/lib` `.spl` file is in
-exactly one unit or the umbrella.
+activated umbrella over all 54 in memory, with its facades listed) and a
+census: every `src/lib` `.spl` row is claimed by exactly one listed unit, the
+umbrella included, and the umbrella's list is exactly what the 54 units leave.
 
 No build reads them yet: `src/lib/simple.sdn` does not depend on them, so no
 closure walk reaches them and the import admission stays inactive. Their
 presence does change one answer: `library_unit_source_files_v1("src/lib")`
-now subtracts them and returns 0 files, because the current map assigns every
-file to one of the 54 units. It returns the tier-root `__init__` facades only
-once the map gives them to `simple-std`. The only caller that can ask with that root is the
+now subtracts them and returns only the tier-root `__init__` facades the map
+gives `simple-std`. The only caller that can ask with that root is the
 empty-`rel_files` fallback of `library_unit_iface_build_resolved_v1`.
 **Activation** comes after the dynlib/static partition honours `sources`
-(admission hole 4). It replaces the umbrella's `dependencies` with
-`../compiler_rust` plus `unit_manifests/<unit>` for all 54 (the block printed
+(admission hole 4). It adds `source_paths` (the facades, `src/lib`-relative) to
+the umbrella and replaces its `dependencies` with `../compiler_rust` plus
+`unit_manifests/<unit>` for all 54 (the block printed
 by `gen-lib-unit-manifests.shs --report DIR`, file
 `umbrella_dependencies.sdn`), and flips the spec's inert case. On activation,
 admission reports every back-edge import line and every upward import as

@@ -65,8 +65,10 @@ done
 checker="$script_dir/check-lib-unit-graph.shs"
 MANIFEST_REL="src/lib/unit_manifests"
 # The unit_map unit that is the simple-std umbrella itself (src/lib/simple.sdn):
-# it gets no manifest here, owns the files no unit lists (the tier-root
-# __init__ facades) by nested-manifest subtraction, and depends on every unit.
+# it gets no manifest here and depends on every unit. It owns the files the
+# map gives it (the tier-root __init__ facades) and must LIST them: once any
+# unit lists a src/lib source, an unlisted row fails the build as UNOWNED
+# (activation guards). --report emits that source_paths block.
 UMBRELLA="simple-std"
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/lib-unit-manifests.XXXXXX") || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
@@ -91,7 +93,7 @@ render() {
         }
         close(G "/order")
         printf "" >> (P "/units")
-        # The umbrella (src/lib/simple.sdn) owns the files no unit lists and
+        # The umbrella (src/lib/simple.sdn) lists the files the map gives it and
         # depends on every unit, so it must come last.
         if ((UMB in ORD) && ORD[UMB] != nu) { print "unit map: " UMB " is not the last order line" > (P "/why"); exit 2 }
         nf = 0
@@ -185,7 +187,13 @@ render() {
         } > "$_o/$_u/simple.sdn" || return 2
     done < "$_p/units"
     {
-        echo "  # Activation: replace the umbrella dependencies of src/lib/simple.sdn with:"
+        echo "  # Activation: in the project block of src/lib/simple.sdn, list the umbrella's"
+        echo "  # own files (once any unit lists a src/lib source, an unlisted row is"
+        echo "  # UNOWNED) and replace its dependencies:"
+        if [ -s "$_p/umbrella_files" ]; then
+            echo "  source_paths:"
+            sed 's|^\(.*\)$|    - "\1"|' "$_p/umbrella_files"
+        fi
         echo "  dependencies:"
         echo "    - project: ../compiler_rust"
         sed 's|^|    - project: unit_manifests/|' "$_p/units"
@@ -299,6 +307,7 @@ selftest() {
     st_expect back-pair-closes-cycle 'grep -q "^std-mid -> std-hi	1 import(s)	cycle$" "$_w/rep/back_pairs"'
     st_expect admission-forecast-counts 'read -r _a _b _c _d _e nb nup _x _y < "$_w/rep/stats" && [ "$nb" -eq 1 ] && [ "$nup" -eq 1 ] && [ "$(grep -c "" "$_w/rep/admission")" -eq 2 ]'
     st_expect umbrella-lists-every-unit '[ "$(grep -c "project: unit_manifests/" "$_w/rep/umbrella_dependencies.sdn")" -eq 3 ]'
+    st_expect no-umbrella-no-source-block '! grep -q "source_paths:" "$_w/rep/umbrella_dependencies.sdn"'
     mkdir -p "$_f/$MANIFEST_REL" && cp -R "$_w/out/." "$_f/$MANIFEST_REL/"
     st_expect check-passes-when-identical 'check "$_f" "$_f/map.txt" > "$tmp/st_c1" 2>&1'
     printf '# hand edit\n' >> "$_f/$MANIFEST_REL/mid/simple.sdn"
@@ -317,6 +326,7 @@ selftest() {
     fi
     st_expect umbrella-gets-no-manifest '[ ! -e "$_w/out/simple-std" ] && [ "$(grep -c "" "$_w/rep/units")" -eq 3 ]'
     st_expect umbrella-owns-facades '[ "$(cat "$_w/rep/umbrella_files")" = "common/__init__.spl" ] && ! grep -q "__init__" "$_w/rep/cover"'
+    st_expect umbrella-lists-its-facades 'grep -q "^  source_paths:$" "$_w/rep/umbrella_dependencies.sdn" && grep -q "^    - \"common/__init__.spl\"$" "$_w/rep/umbrella_dependencies.sdn" && [ "$(grep -c "^    - \"" "$_w/rep/umbrella_dependencies.sdn")" -eq 1 ]'
     st_expect umbrella-block-lists-units-only '[ "$(grep -c "project: unit_manifests/" "$_w/rep/umbrella_dependencies.sdn")" -eq 3 ] && ! grep -q "unit_manifests/simple-std" "$_w/rep/umbrella_dependencies.sdn"'
     st_expect umbrella-imports-not-graphed '! grep -q "^simple-std" "$_w/rep/deps" "$_w/rep/back_pairs"'
     st_expect import-of-umbrella-closes-cycle 'grep -q "^std-lo -> simple-std	1 import(s)	cycle$" "$_w/rep/back_pairs"'
