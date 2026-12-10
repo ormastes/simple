@@ -824,3 +824,25 @@ and `<tier>/ref` to `rt-base`, and the 20-line root `io_runtime.spl` facade to
 `composition/provider_publication_owner_v1` (structural). Baseline delta
 against `release/1.0.0`: 44 rows removed, 19 added (those 17 `-> io-sffi`
 rows plus the two `rt_prims` residuals).
+
+**Stage 1 code slices (low/io/ui, 2026-12-10).** Back edges 286 -> 195,
+upward imports stay 139; no row was added. By code, 49 rows (low 12, io 15,
+ui 22): a symbol moves to the unit that owns its meaning, or an unused import
+goes (scalar UTF-8 decode and the AES S-box table into core, `CodecError` into
+compress, `DamageRect` into ui-model, the web_ui DOM contract and logger,
+the ProcessingIR artifact contract into gpu, retained flat ZIP beside
+`retained_file`, wall clock and env reads below io, dbfs id-list helpers into
+the store). By re-home, 42 rows from 25 map lines (low 11, io 3, ui 28), each
+admitted on its header's meaning, not on row count. `script_host/script_compile_config`
+-> exec is re-admitted: it was among the 22 dropped above, but its only
+importers are `script_cache` (exec) and it imports no web code. Four lines
+pass only with a partner (kernel_plugin `contracts` + `status`, sync
+`generation` + `status`, both tiers of `fs/nvfs`, both tiers of
+`render_scene/engine2d_executor`). Not applied: `platform_measurement_observation`
+-> crypto (a neutral measurement contract that crypto only consumes) and
+`sosix/network`, `secure_temp_dir` -> rt-base (weak by meaning). Residual 195: 133
+ordinary rows the lanes left (low 43, io 83, ui 7: io wraps that follow
+async/net order, host-adapter dispatch, real skia/font dependencies, and the
+`tls/hkdf` + `key_schedule` imports of `src.os.crypto` that the checker
+resolves to appfw, a gate resolution bug), 31 in the `io_runtime` cycle, 15
+facade rows, 16 of units leaving `src/lib`.
