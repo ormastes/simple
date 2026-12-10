@@ -874,6 +874,7 @@ pub fn compile_function_body<M: Module>(
     let float_closure_creates = super::closures_structs::float_closure_creates(func);
     let closure_release_plan = super::closures_structs::closure_release_plan(func);
     let mut closure_result_release: HashMap<crate::mir::VReg, cranelift_codegen::ir::Value> = HashMap::new();
+    let mut closure_create_unscoped: HashMap<crate::mir::VReg, cranelift_codegen::ir::Value> = HashMap::new();
 
     for i in 0..implicit_param_slots {
         let var = Variable::from_u32(var_idx);
@@ -1385,6 +1386,7 @@ pub fn compile_function_body<M: Module>(
                     float_closure_creates: &float_closure_creates,
                     closure_release_plan: &closure_release_plan,
                     closure_result_release: &mut closure_result_release,
+                    closure_create_unscoped: &mut closure_create_unscoped,
                     vreg_from_local: &mut vreg_from_local,
                     func,
                     entry_block,
@@ -1436,6 +1438,7 @@ pub fn compile_function_body<M: Module>(
                     float_closure_creates: &float_closure_creates,
                     closure_release_plan: &closure_release_plan,
                     closure_result_release: &mut closure_result_release,
+                    closure_create_unscoped: &mut closure_create_unscoped,
                     vreg_from_local: &mut vreg_from_local,
                     func,
                     entry_block,
@@ -1497,14 +1500,25 @@ pub fn compile_function_body<M: Module>(
             continue;
         }
         // Todo 1124: closures this block created and only called are dead
-        // now (`closures_structs::dead_closures_by_block`).
+        // now (`closures_structs::dead_closures_by_block`). Only one whose
+        // creation was unscoped is released: a scope end may already have
+        // freed a scoped one and its address been reused.
         if let Some(dead) = closure_release_plan.dead_closures_at_end.get(&mir_block.id) {
             if let Some(&release_id) = runtime_funcs.get("rt_closure_release_fresh") {
                 for v in dead {
-                    if let Some(&closure) = vreg_values.get(v) {
-                        let release_ref = module.declare_func_in_func(release_id, builder.func);
-                        builder.ins().call(release_ref, &[closure]);
-                    }
+                    let (Some(&closure), Some(&unscoped)) = (vreg_values.get(v), closure_create_unscoped.get(v)) else {
+                        continue;
+                    };
+                    let release = builder.create_block();
+                    let cont = builder.create_block();
+                    builder.ins().brif(unscoped, release, &[], cont, &[]);
+                    builder.switch_to_block(release);
+                    builder.seal_block(release);
+                    let release_ref = module.declare_func_in_func(release_id, builder.func);
+                    builder.ins().call(release_ref, &[closure]);
+                    builder.ins().jump(cont, &[]);
+                    builder.switch_to_block(cont);
+                    builder.seal_block(cont);
                 }
             }
         }

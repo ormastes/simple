@@ -822,7 +822,11 @@ Traps:
     -- directly or through one local slot whose every access is in that
     block, every load after a store). `body.rs` then emits
     `rt_closure_release_fresh` (refuses pinned closures and live
-    transient/session scopes; C twin in `runtime_native.c`).
+    transient/session scopes; C twin in `runtime_native.c`), guarded by
+    `rt_closure_unscoped` taken RIGHT AFTER creation. Trap: a scope-owned
+    closure can be freed by a scope end mid-block and its address reused by
+    an escaping closure; a release-time check sees a valid unscoped closure
+    and frees the wrong object. Ownership must be decided at creation.
   - Still leaking: an untyped lambda reached by its body's direct `Call`
     (`val f = \x: x + k; f(1.0)`: the `BoxFloat` argument, the `any` result
     and the `rt_any_add` result -- the direct-Call path applies no facts),

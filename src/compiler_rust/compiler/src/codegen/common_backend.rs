@@ -915,8 +915,10 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_closure_set_boundary_facts"
             | "rt_closure_boundary_facts"
             // Todo 1124: a closure created and only called in one block is
-            // freed at the block's end, straight from codegen.
+            // freed at the block's end (when its creation was unscoped),
+            // straight from codegen.
             | "rt_closure_release_fresh"
+            | "rt_closure_unscoped"
             // Runtime-facing closure convention (2026-08-21): ClosureCreate now
             // allocates a real `HeapObjectType::Closure` via rt_closure_new and
             // seats its captures with rt_closure_set_capture; the outlined body

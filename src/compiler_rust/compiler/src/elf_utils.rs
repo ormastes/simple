@@ -741,6 +741,7 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_float_release_fresh" => simple_runtime::rt_float_release_fresh as *const () as usize,
         "rt_closure_set_boundary_facts" => simple_runtime::rt_closure_set_boundary_facts as *const () as usize,
         "rt_closure_release_fresh" => simple_runtime::rt_closure_release_fresh as *const () as usize,
+        "rt_closure_unscoped" => simple_runtime::rt_closure_unscoped as *const () as usize,
         "rt_closure_boundary_facts" => simple_runtime::rt_closure_boundary_facts as *const () as usize,
 
         // Raw memory allocation

@@ -1040,3 +1040,52 @@ fn main() -> i64:
         ("keeper reduce", keeper_reduce, 1),
     ]);
 }
+
+/// Fable review of the todo 1124 lane: a closure created and called inside
+/// a transient array scope is freed by the SCOPE END, mid-block. Its address
+/// is then reused by a closure that escapes (`mk`); the block-end release
+/// must not free that occupant. Ownership is decided at creation: a closure
+/// a scope or session owns is never released by the compiler.
+const SCOPE_ENDS_MID_BLOCK: &str = "extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+fn mk(k: f64) -> fn(f64) -> f64:
+    val g: fn(f64) -> f64 = \\x: x + k
+    g
+
+fn fill(keep: [fn(f64) -> f64], n: i64):
+    var m = 0
+    while m < n:
+        keep.push(mk(m * 1.0))
+        m = m + 1
+
+fn main() -> i64:
+    var keep: [fn(f64) -> f64] = []
+    var s = 0.0
+    var i = 0
+    while i < 20:
+        val k = 5.0
+        val b = rt_transient_array_scope_begin()
+        val f: fn(f64) -> f64 = \\x: x + k
+        s = s + f(1.0)
+        val e = rt_transient_array_scope_end()
+        fill(keep, 3000)
+        i = i + 1
+    var pads: [fn(f64) -> f64] = []
+    fill(pads, 20000)
+    var j = 0
+    var t = 0.0
+    while j < 60000:
+        val h: fn(f64) -> f64 = keep[j]
+        t = t + h(0.0) - (j % 3000) * 1.0
+        j = j + 1
+    if s == 120.0 and t == 0.0:
+        return 1
+    0
+";
+
+#[test]
+fn closure_freed_by_a_scope_end_is_not_released_again() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(jit_run(SCOPE_ENDS_MID_BLOCK), Ok(1));
+}

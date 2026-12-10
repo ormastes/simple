@@ -15258,11 +15258,22 @@ int64_t rt_closure_boundary_facts(int64_t closure_value) {
     return (int64_t)word;
 }
 
+/* Todo 1124: 1 when the closure -- asked right after rt_closure_new -- is
+ * owned by no transient scope or session (scope id 0), so only the compiler's
+ * block-end rt_closure_release_fresh can free it. The compiler releases only
+ * a closure whose creation answered 1: a scope end may free a scoped closure
+ * mid-block and its address be reused, which a release-time check cannot
+ * tell apart. Twin of Rust's rt_closure_unscoped. */
+int64_t rt_closure_unscoped(int64_t closure_value) {
+    RtCoreClosure* closure = rt_core_as_closure(closure_value);
+    return closure && closure->transient_scope_id == 0 ? 1 : 0;
+}
+
 /* Todo 1124: free a closure the compiler proved dead (created and only
- * called in one block). Refuses (0) a non-closure, a closure owned by a
- * transient scope (the scope end frees it) and a pinned closure (its last
- * rt_closure_release frees it). Captures are not freed. Twin of Rust's
- * rt_closure_release_fresh. */
+ * called in one block) whose creation rt_closure_unscoped answered 1.
+ * Refuses (0) a non-closure, a closure owned by a transient scope and a
+ * pinned closure (its last rt_closure_release frees it). Captures are not
+ * freed. Twin of Rust's rt_closure_release_fresh. */
 int64_t rt_closure_release_fresh(int64_t closure_value) {
     RtCoreClosure* closure = rt_core_as_closure(closure_value);
     if (!closure || closure->transient_scope_id != 0) return 0;

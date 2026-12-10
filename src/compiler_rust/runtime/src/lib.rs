@@ -1077,6 +1077,7 @@ pub use value::{
     rt_closure_new,
     rt_closure_release,
     rt_closure_release_fresh,
+    rt_closure_unscoped,
     rt_closure_retain,
     rt_closure_set_capture,
     // Dict operations

@@ -619,6 +619,12 @@ pub(crate) fn compile_closure_create<M: Module>(
         let word = builder.ins().iconst(types::I64, facts_word);
         call_runtime_2(ctx, builder, "rt_closure_set_boundary_facts", closure_val, word);
     }
+    // Todo 1124: a closure the block end may release records, now, whether
+    // any scope or session owns it (`rt_closure_unscoped`).
+    if ctx.closure_release_plan.dead_closures.contains(&dest) {
+        let unscoped = call_runtime_1(ctx, builder, "rt_closure_unscoped", closure_val);
+        ctx.closure_create_unscoped.insert(dest, unscoped);
+    }
 
     // Captures are seated through `rt_closure_set_capture`, which stores the
     // word VERBATIM. That is deliberate: the transport is bit-preserving, so a
@@ -4266,6 +4272,8 @@ pub(crate) struct ClosureReleasePlan {
     /// there (`dead_closures_by_block`), freed with
     /// `rt_closure_release_fresh` after the block's last instruction.
     pub(crate) dead_closures_at_end: std::collections::HashMap<crate::mir::BlockId, Vec<VReg>>,
+    /// Every closure of `dead_closures_at_end`.
+    pub(crate) dead_closures: std::collections::HashSet<VReg>,
 }
 
 pub(crate) fn closure_release_plan(func: &crate::mir::MirFunction) -> ClosureReleasePlan {
@@ -4274,6 +4282,7 @@ pub(crate) fn closure_release_plan(func: &crate::mir::MirFunction) -> ClosureRel
     let mut plan = ClosureReleasePlan::default();
     if func.closure_box_releases {
         plan.dead_closures_at_end = dead_closures_by_block(func);
+        plan.dead_closures = plan.dead_closures_at_end.values().flatten().copied().collect();
     }
     let has_indirect_call = func
         .blocks

@@ -811,6 +811,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_closure_func_ptr", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_closure_set_boundary_facts", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_closure_release_fresh", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_closure_unscoped", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_closure_boundary_facts", &[I64], &[I64]),
     // =========================================================================
     // Enum operations

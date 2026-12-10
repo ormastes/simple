@@ -879,3 +879,16 @@ fn closure_release_fresh_frees_only_an_unpinned_registered_closure() {
     assert_eq!(rt_closure_release_fresh(RuntimeValue::from_int(5)), 0);
     assert_eq!(rt_closure_release_fresh(RuntimeValue::from_float(0.5)), 0);
 }
+
+#[test]
+fn closure_unscoped_answers_zero_for_a_scope_owned_closure() {
+    use super::rt_closure_unscoped;
+    use crate::value::collections::{rt_transient_array_scope_begin, rt_transient_array_scope_end};
+    let free = rt_closure_new(test_closure_func as *const u8, 0);
+    assert_eq!(rt_closure_unscoped(free), 1);
+    assert!(rt_transient_array_scope_begin());
+    let scoped = rt_closure_new(test_closure_func as *const u8, 0);
+    assert_eq!(rt_closure_unscoped(scoped), 0, "the scope owns it and frees it at its end");
+    assert!(rt_transient_array_scope_end());
+    assert_eq!(rt_closure_unscoped(RuntimeValue::from_int(3)), 0);
+}
