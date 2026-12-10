@@ -20,6 +20,7 @@
 use std.common.crypto.sha256.{sha256_text}
 use std.common.sdn.parser (parse)
 use std.common.sdn.value.{SdnValue}
+use std.common.path_pure.{path_normalize}
 use std.io_runtime.{
     file_exists, file_read, file_write, file_copy, file_delete,
     file_rename, file_size_raw, file_hash_sha256_or_shell,
@@ -29,7 +30,7 @@ use std.io_runtime.{
 }
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_keep_newest_dirs}
-use std.nogc_sync_mut.io.env_ops.{env_set, env_unset}
+use std.nogc_async_mut.io.env_ops.{env_set, env_unset}
 use std.nogc_sync_mut.io.native_tool_authority_v1.{
     native_tool_strict_requested_v1, native_tool_strict_resolve_v1
 }
@@ -1166,8 +1167,10 @@ fn _dynlib_is_abs_path_v1(p: text) -> bool:
     p.starts_with("/") or (p.byte_len() > 2 and p.byte_at(1) == 58 and p.byte_at(2) == 47)
 
 fn _dynlib_strip_scv_snapshot_prefix_v1(repo_root: text, raw_path: text) -> text:
-    var p = raw_path.replace("\\", "/")
-    val norm_root = repo_root.replace("\\", "/")
+    # Lexical `..` fold: `src/app/../lib/x.spl` must be judged as `src/lib/x.spl`,
+    # or it would bypass the src/lib ownership guard.
+    var p = path_normalize(raw_path.replace("\\", "/"))
+    val norm_root = path_normalize(repo_root.replace("\\", "/"))
     if norm_root != "" and norm_root != "." and p.starts_with(norm_root + "/"):
         p = p.substring(norm_root.byte_len() + 1)
     val scv_marker = "build/scv/snapshots/"
@@ -1639,7 +1642,7 @@ pub fn library_unit_partition_and_package_closure_v1(
     # to units by the listed file map first, then by directory prefix among
     # the unlisted manifests; a row nobody owns is an error. With no listed
     # unit the partition below is the directory-prefix rule, unchanged.
-    val any_listed = decls.any(\d: d.sources.len() > 0)
+    val any_listed = _dynlib_any_listed_v1(decls)
     val listed = if any_listed:
         match library_unit_listed_partition_v1(root, manifests):
             case Ok(p): p
@@ -1647,6 +1650,12 @@ pub fn library_unit_partition_and_package_closure_v1(
     else:
         LibraryUnitListedPartitionV1(owner_by_file: {}, files_by_unit: {})
     val owner_manifests = if any_listed: library_unit_unlisted_manifests_v1(manifests) else: manifests
+    # Once any unit lists a std source, every src/lib row must be claimed by a
+    # listed unit: no directory route (umbrella or target prefix) absorbs a stray.
+    var std_listed = false
+    for k in listed.owner_by_file.keys():
+        if k.starts_with("src/lib/"):
+            std_listed = true
     val plan = match library_unit_plan_v1(decls):
         case Ok(p): p
         case Err(e): return Err(e)
@@ -1678,15 +1687,17 @@ pub fn library_unit_partition_and_package_closure_v1(
                 var listed_bucket = rows_by_unit[listed.owner_by_file[rel_src]]
                 listed_bucket.push(row)
                 rows_by_unit[listed.owner_by_file[rel_src]] = listed_bucket
-            elif rel_src.starts_with("src/lib/") and rows_by_unit.contains_key("simple-std") and manifest_by_name["simple-std"].sources.len() == 0:
+            elif std_listed and rel_src.starts_with("src/lib/"):
+                return Err("LIBRARY_UNIT_SOURCE_UNOWNED: closure source '{rel_src}' is claimed by no unit")
+            elif rel_src.starts_with("src/lib/") and rows_by_unit.contains_key("simple-std") and _dynlib_manifest_source_count_v1(manifest_by_name, "simple-std") == 0:
                 var std_bucket = rows_by_unit["simple-std"]
                 std_bucket.push(row)
                 rows_by_unit["simple-std"] = std_bucket
-            elif rel_src.starts_with("src/compiler/00.common/") and rows_by_unit.contains_key("simple-compiler-common") and manifest_by_name["simple-compiler-common"].sources.len() == 0:
+            elif rel_src.starts_with("src/compiler/00.common/") and rows_by_unit.contains_key("simple-compiler-common") and _dynlib_manifest_source_count_v1(manifest_by_name, "simple-compiler-common") == 0:
                 var common_bucket = rows_by_unit["simple-compiler-common"]
                 common_bucket.push(row)
                 rows_by_unit["simple-compiler-common"] = common_bucket
-            elif rel_src.starts_with("src/compiler/") and rows_by_unit.contains_key("simple-compiler") and manifest_by_name["simple-compiler"].sources.len() == 0:
+            elif rel_src.starts_with("src/compiler/") and rows_by_unit.contains_key("simple-compiler") and _dynlib_manifest_source_count_v1(manifest_by_name, "simple-compiler") == 0:
                 var comp_bucket = rows_by_unit["simple-compiler"]
                 comp_bucket.push(row)
                 rows_by_unit["simple-compiler"] = comp_bucket
@@ -1709,7 +1720,7 @@ pub fn library_unit_partition_and_package_closure_v1(
         for row in req.rows:
             val rel_src = _dynlib_strip_scv_snapshot_prefix_v1(root, row.source_path)
             val owner = if listed.owner_by_file.contains_key(rel_src): listed.owner_by_file[rel_src] else: _dynlib_most_specific_owner_v1(owner_manifests, rel_src)
-            if any_listed and owner == "":
+            if any_listed and (owner == "" or (std_listed and rel_src.starts_with("src/lib/") and not listed.owner_by_file.contains_key(rel_src))):
                 return Err("LIBRARY_UNIT_SOURCE_UNOWNED: closure source '{rel_src}' is claimed by no unit")
             if owner != "" and owner != target_unit_name and manifest_by_name.contains_key(owner) and
                     manifest_by_name[owner].kind == "library":
@@ -1792,7 +1803,7 @@ pub fn library_unit_partition_and_package_closure_v1(
             if iface_digest_by_unit.contains_key(dep_name) and iface_digest_by_unit[dep_name] != "":
                 app_dep_ifaces.push((dep_name, iface_digest_by_unit[dep_name]))
         for le in plan:
-            if manifest_by_name.contains_key(le.name) and manifest_by_name[le.name].sources.len() > 0 and iface_digest_by_unit.contains_key(le.name):
+            if manifest_by_name.contains_key(le.name) and _dynlib_manifest_source_count_v1(manifest_by_name, le.name) > 0 and iface_digest_by_unit.contains_key(le.name):
                 app_dep_ifaces.push((le.name, iface_digest_by_unit[le.name]))
         var app_dep_dynlibs: [text] = []
         var app_rev = built_forward.len() - 1
@@ -2558,3 +2569,15 @@ pub fn library_unit_dynlib_build_project_v1(
                 entry_objects: entry_objects))
         case Err(e):
             Err(e)
+
+# Typed read of a manifest's listed-source count: the seed loses the value
+# type of `manifest_by_name[k].sources` (struct 'ANY' field 'sources').
+fn _dynlib_manifest_source_count_v1(by_name: {text: LibraryUnitManifestV1}, name: text) -> i64:
+    val m: LibraryUnitManifestV1 = by_name[name]
+    m.sources.len()
+
+fn _dynlib_any_listed_v1(decls: [LibraryUnitDeclV1]) -> bool:
+    for d in decls:
+        if d.sources.len() > 0:
+            return true
+    false

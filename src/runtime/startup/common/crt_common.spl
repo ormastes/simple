@@ -1,0 +1,42 @@
+# reason: low-level C-ABI startup entry points (__spl_zero_bss, __spl_start) accept raw pointer/count handles
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+# Pure-Simple Common CRT Logic (equivalent to src/runtime/startup/common/crt_common.c).
+# Platform @naked _start extracts argc/argv/envp and transfers control to __spl_start().
+# Order invariant: spl_thread_init -> forward init_array -> spl_init_args -> main -> reverse fini_array -> __spl_exit.
+# Allocation, scheduler startup, and Spy instrumentation stay disabled until their init steps run.
+
+@unsafe(reason: "platform CRT thread initialization boundary before constructors", capabilities: [ffi])
+extern fn spl_thread_init()
+@unsafe(reason: "platform CRT argument initialization boundary before main", capabilities: [ffi])
+extern fn spl_init_args(argc: i64, argv: i64)
+@unsafe(reason: "platform CRT terminal exit syscall wrapper", capabilities: [ffi])
+extern fn __spl_exit(status: i64)
+@unsafe(reason: "application entry point invoked by CRT after init_array", capabilities: [ffi])
+extern fn main(argc: i64, argv: i64) -> i64
+
+@unsafe(reason: "raw pointer byte store for baremetal BSS zeroing", capabilities: [ffi, raw_ptr])
+extern fn rt_crt_zero_range(start_addr: i64, end_addr: i64)
+@unsafe(reason: "forward/reverse invocation of linker init/fini function pointer array", capabilities: [ffi, raw_ptr])
+extern fn rt_crt_run_array(start_addr: i64, end_addr: i64, reverse: bool)
+
+@export(C)
+pub fn __spl_zero_bss(bss_start: i64, bss_end: i64):
+    if bss_end <= bss_start:
+        return
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_crt_zero_range(bss_start, bss_end)
+
+@export(C)
+pub fn __spl_start(argc: i64, argv: i64, envp: i64, init_start: i64, init_end: i64, fini_start: i64, fini_end: i64):
+    val _unused_envp = envp
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_thread_init()
+        if init_end > init_start:
+            rt_crt_run_array(init_start, init_end, false)
+        spl_init_args(argc, argv)
+        val status = main(argc, argv)
+        if fini_end > fini_start:
+            rt_crt_run_array(fini_start, fini_end, true)
+        __spl_exit(status)

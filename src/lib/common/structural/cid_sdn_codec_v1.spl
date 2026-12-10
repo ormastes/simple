@@ -1,0 +1,415 @@
+# reason: strict SDN codecs for CID, CLI, UI, and config schemas carry integer schema bounds and boolean policy flags
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# Strict SDN codecs and structural graph validator for Conceptual Interface
+# Definitions (`std-structural`, L4).
+
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_v1}
+use std.common.sdn.encode.{sdn_encode_canonical, sdn_canonical_key_order}
+use std.common.structural.cid_types_v1.{
+    CID_SCHEMA_V1, CID_CLI_SCHEMA_V1, CID_UI_SCHEMA_V1, CID_CONFIG_SCHEMA_V1,
+    CidConceptKindV1, CidValuePresenceV1, CidConversionKindV1, CidSurfaceExemptionV1,
+    CidConstraintSpecV1, CidConceptV1, CidDocumentV1,
+    CidCliItemV1, CidCliSurfaceV1, CidUiItemV1, CidUiSurfaceV1,
+    CidConfigItemSchemaV1, CidConfigGroupSchemaV1, CidConfigSchemaV1, CidBundleV1,
+    cid_concept_kind_name_v1, cid_concept_kind_parse_v1,
+    cid_presence_kind_name_v1, cid_conversion_name_v1, cid_schema_matches_v1,
+    cid_find_concept_v1, cid_concept_exempts_surface_v1
+}
+
+fn _strict_dict(source: text, context_label: text) -> Result<Dict<text, SdnValue>, text>:
+    match sdn_parse_strict_v1(source, sdn_strict_limits_v1()):
+        case Err(issue):
+            Err("SDN_STRICT_PARSE_ERROR:" + context_label + ":" + issue.code + ":" + issue.message)
+        case Ok(doc):
+            match doc.value:
+                case SdnValue.Dict(d): Ok(d)
+                case _: Err("SDN_ROOT_NOT_DICT:" + context_label)
+
+fn _dict_str(d: Dict<text, SdnValue>, key: text, fallback: text) -> text:
+    if not d.contains_key(key):
+        return fallback
+    match d[key]:
+        case SdnValue.String(s): s
+        case SdnValue.Int(n): n.to_text()
+        case SdnValue.Bool(b): if b: "true" else: "false"
+        case SdnValue.Null: fallback
+        case _: fallback
+
+fn _dict_bool(d: Dict<text, SdnValue>, key: text, fallback: bool) -> bool:
+    if not d.contains_key(key):
+        return fallback
+    match d[key]:
+        case SdnValue.Bool(b): b
+        case _: fallback
+
+fn _dict_int_opt(d: Dict<text, SdnValue>, key: text) -> i64?:
+    if not d.contains_key(key):
+        return None
+    match d[key]:
+        case SdnValue.Int(n): Some(n)
+        case _: None
+
+fn _dict_subdict(d: Dict<text, SdnValue>, key: text) -> Dict<text, SdnValue>:
+    if not d.contains_key(key):
+        var empty: Dict<text, SdnValue> = {}
+        return empty
+    match d[key]:
+        case SdnValue.Dict(sub): sub
+        case _:
+            var empty: Dict<text, SdnValue> = {}
+            empty
+
+fn _dict_str_list(d: Dict<text, SdnValue>, key: text) -> [text]:
+    if not d.contains_key(key):
+        return []
+    var out: [text] = []
+    match d[key]:
+        case SdnValue.Array(arr):
+            for item in arr:
+                match item:
+                    case SdnValue.String(s): out.push(s)
+                    case SdnValue.Int(n): out.push(n.to_text())
+                    case _: pass
+        case SdnValue.String(s):
+            if s != "":
+                out.push(s)
+        case _: pass
+    out
+
+fn _parse_presence(d: Dict<text, SdnValue>) -> CidValuePresenceV1:
+    val p = _dict_str(d, "default_presence", "")
+    val raw = _dict_str(d, "default_value", _dict_str(d, "default", ""))
+    if p == "omitted":
+        return CidValuePresenceV1.Omitted
+    if p == "null" or (p == "" and d.contains_key("default") and not d.contains_key("default_presence") and raw == ""):
+        match d["default"]:
+            case SdnValue.Null: return CidValuePresenceV1.NullValue
+            case _: pass
+    if p == "auto" or raw == "auto":
+        return CidValuePresenceV1.AutoValue
+    if p == "literal_zero" or raw == "0":
+        return CidValuePresenceV1.LiteralZero
+    if raw != "":
+        return CidValuePresenceV1.ExplicitDefault(raw: raw)
+    CidValuePresenceV1.Omitted
+
+fn _parse_conversion(raw: text) -> CidConversionKindV1:
+    if raw == "" or raw == "identity":
+        return CidConversionKindV1.Identity
+    if raw.starts_with("reversible:"):
+        return CidConversionKindV1.ReversibleNamed(converter_id: raw.slice(11, raw.byte_len()))
+    if raw.starts_with("one_way:"):
+        return CidConversionKindV1.OneWayProjection(reason: raw.slice(8, raw.byte_len()))
+    CidConversionKindV1.ReversibleNamed(converter_id: raw)
+
+pub fn cid_decode_document_sdn_v1(source: text) -> Result<CidDocumentV1, text>:
+    val root = _strict_dict(source, "cid")?
+    val schema = _dict_str(root, "schema", "")
+    if not cid_schema_matches_v1(schema, CID_SCHEMA_V1, "simple.interface.v1"):
+        return Err("CID_INVALID_SCHEMA:" + schema)
+    val namespace = _dict_str(root, "namespace", "")
+    if namespace == "":
+        return Err("CID_MISSING_NAMESPACE")
+    val ver = match _dict_int_opt(root, "schema_version"):
+        case Some(v): v
+        case None:
+            match _dict_int_opt(root, "version"):
+                case Some(v2): v2
+                case None: 1
+    val concepts_dict = _dict_subdict(root, "concepts")
+    var concepts: [CidConceptV1] = []
+    for key in sdn_canonical_key_order(concepts_dict.keys()):
+        val cd = _dict_subdict(concepts_dict, key)
+        val cid = _dict_str(cd, "id", "")
+        if cid == "":
+            return Err("CID_MISSING_CONCEPT_ID:" + key)
+        val kind = cid_concept_kind_parse_v1(_dict_str(cd, "kind", "parameter"))?
+        val csub = _dict_subdict(cd, "constraints")
+        val type_name = _dict_str(cd, "type", _dict_str(csub, "type", "text"))
+        val min_opt = match _dict_int_opt(cd, "min"):
+            case Some(v): Some(v)
+            case None: _dict_int_opt(csub, "min")
+        val max_opt = match _dict_int_opt(cd, "max"):
+            case Some(v): Some(v)
+            case None: _dict_int_opt(csub, "max")
+        var special_tokens = _dict_str_list(cd, "special")
+        if special_tokens.len() == 0:
+            special_tokens = _dict_str_list(csub, "special")
+        val allowed_vals = _dict_str_list(cd, "allowed_values")
+        val secret_only = _dict_bool(cd, "secret_ref_only", _dict_bool(csub, "secret_ref_only", false))
+        val unit_name = _dict_str(cd, "unit", "")
+        val min_val = match min_opt:
+            case Some(v): v
+            case None: 0
+        val max_val = match max_opt:
+            case Some(v): v
+            case None: 0
+        val constraints = CidConstraintSpecV1(
+            type_name: type_name,
+            has_min: min_opt.is_some(),
+            min_int: min_val,
+            has_max: max_opt.is_some(),
+            max_int: max_val,
+            special_tokens: special_tokens,
+            allowed_values: allowed_vals,
+            secret_ref_only: secret_only,
+            unit_name: unit_name
+        )
+        val presence = _parse_presence(cd)
+        val def_raw = _dict_str(cd, "default_value", _dict_str(cd, "default", ""))
+        val conv = _parse_conversion(_dict_str(cd, "conversion", "identity"))
+        val links = _dict_subdict(cd, "links")
+        var cli_links = _dict_str_list(cd, "cli_links")
+        if cli_links.len() == 0:
+            cli_links = _dict_str_list(links, "cli")
+        var ui_links = _dict_str_list(cd, "ui_links")
+        if ui_links.len() == 0:
+            ui_links = _dict_str_list(links, "ui")
+        var cfg_links = _dict_str_list(cd, "config_links")
+        if cfg_links.len() == 0:
+            cfg_links = _dict_str_list(links, "config")
+        val na_dict = _dict_subdict(cd, "not_applicable")
+        var na_list: [CidSurfaceExemptionV1] = []
+        for sname in sdn_canonical_key_order(na_dict.keys()):
+            na_list.push(CidSurfaceExemptionV1(surface: sname, reason: _dict_str(na_dict, sname, "")))
+        concepts.push(CidConceptV1(
+            id: cid,
+            kind: kind,
+            constraints: constraints,
+            default_presence: presence,
+            default_raw: def_raw,
+            conversion: conv,
+            feature_id: _dict_str(cd, "feature", ""),
+            requirements: _dict_str_list(cd, "requirements"),
+            handler_id: _dict_str(cd, "handler", ""),
+            result_type: _dict_str(cd, "result", ""),
+            parameter_ids: _dict_str_list(cd, "parameters"),
+            cli_links: cli_links,
+            ui_links: ui_links,
+            config_links: cfg_links,
+            not_applicable: na_list,
+            error_ids: _dict_str_list(cd, "errors"),
+            deprecated_since: _dict_str(cd, "deprecated_since", ""),
+            locale_key: _dict_str(cd, "locale_key", "")
+        ))
+    Ok(CidDocumentV1(schema: CID_SCHEMA_V1, namespace: namespace, schema_version: ver, concepts: concepts))
+
+pub fn cid_decode_cli_surface_sdn_v1(source: text) -> Result<CidCliSurfaceV1, text>:
+    val root = _strict_dict(source, "cli")?
+    val schema = _dict_str(root, "schema", "")
+    if not cid_schema_matches_v1(schema, CID_CLI_SCHEMA_V1, "simple.cli.interface.v1"):
+        return Err("CID_CLI_INVALID_SCHEMA:" + schema)
+    val items_dict = _dict_subdict(root, "items")
+    var items: [CidCliItemV1] = []
+    for key in sdn_canonical_key_order(items_dict.keys()):
+        val item_d = _dict_subdict(items_dict, key)
+        val id = _dict_str(item_d, "id", "")
+        if id == "":
+            return Err("CID_CLI_MISSING_ID:" + key)
+        items.push(CidCliItemV1(
+            id: id,
+            concept_id: _dict_str(item_d, "concept", ""),
+            command_id: _dict_str(item_d, "command", ""),
+            spellings: _dict_str_list(item_d, "spellings"),
+            value_mode: _dict_str(item_d, "value_mode", "optional"),
+            value_name: _dict_str(item_d, "value_name", "VAL"),
+            value_source: _dict_str(item_d, "value_source", "invocation_override"),
+            help_spec: _dict_str(item_d, "help_spec", ""),
+            override_default: _dict_str(item_d, "override_default", ""),
+            override_reason: _dict_str(item_d, "override_reason", ""),
+            local_aliases: _dict_str_list(item_d, "aliases")
+        ))
+    Ok(CidCliSurfaceV1(schema: CID_CLI_SCHEMA_V1, items: items))
+
+pub fn cid_decode_ui_surface_sdn_v1(source: text) -> Result<CidUiSurfaceV1, text>:
+    val root = _strict_dict(source, "ui")?
+    val schema = _dict_str(root, "schema", "")
+    if not cid_schema_matches_v1(schema, CID_UI_SCHEMA_V1, "simple.ui.interface.v1"):
+        return Err("CID_UI_INVALID_SCHEMA:" + schema)
+    val items_dict = _dict_subdict(root, "items")
+    var items: [CidUiItemV1] = []
+    for key in sdn_canonical_key_order(items_dict.keys()):
+        val item_d = _dict_subdict(items_dict, key)
+        val id = _dict_str(item_d, "id", "")
+        if id == "":
+            return Err("CID_UI_MISSING_ID:" + key)
+        val gui_d = _dict_subdict(item_d, "gui")
+        val tui_d = _dict_subdict(item_d, "tui")
+        items.push(CidUiItemV1(
+            id: id,
+            concept_id: _dict_str(item_d, "concept", ""),
+            role: _dict_str(item_d, "role", "input"),
+            display_label: _dict_str(item_d, "label", key),
+            value_binding: _dict_str(item_d, "value_binding", ""),
+            action_id: _dict_str(item_d, "action", ""),
+            help_spec: _dict_str(item_d, "help_spec", ""),
+            gui_widget: _dict_str(gui_d, "widget", ""),
+            gui_placement: _dict_str(gui_d, "placement", ""),
+            tui_widget: _dict_str(tui_d, "widget", ""),
+            tui_key_binding: _dict_str(tui_d, "key_binding", "")
+        ))
+    Ok(CidUiSurfaceV1(schema: CID_UI_SCHEMA_V1, items: items))
+
+pub fn cid_decode_config_schema_sdn_v1(source: text) -> Result<CidConfigSchemaV1, text>:
+    val root = _strict_dict(source, "config_schema")?
+    val schema = _dict_str(root, "schema", "")
+    if not cid_schema_matches_v1(schema, CID_CONFIG_SCHEMA_V1, "simple.config.schema.v1"):
+        return Err("CID_CONFIG_INVALID_SCHEMA:" + schema)
+    val groups_dict = _dict_subdict(root, "groups")
+    var groups: [CidConfigGroupSchemaV1] = []
+    for gkey in sdn_canonical_key_order(groups_dict.keys()):
+        val gd = _dict_subdict(groups_dict, gkey)
+        val gid = _dict_str(gd, "id", "")
+        if gid == "":
+            return Err("CID_CONFIG_MISSING_GROUP_ID:" + gkey)
+        val items_dict = _dict_subdict(gd, "items")
+        var items: [CidConfigItemSchemaV1] = []
+        for ikey in sdn_canonical_key_order(items_dict.keys()):
+            val id_dict = _dict_subdict(items_dict, ikey)
+            val iid = _dict_str(id_dict, "id", "")
+            if iid == "":
+                return Err("CID_CONFIG_MISSING_ITEM_ID:" + ikey)
+            items.push(CidConfigItemSchemaV1(
+                id: iid,
+                concept_id: _dict_str(id_dict, "concept", ""),
+                key: _dict_str(id_dict, "key", ikey),
+                persistent: _dict_bool(id_dict, "persistent", true),
+                scopes: _dict_str_list(id_dict, "scope"),
+                merge_rule: _dict_str(id_dict, "merge", "replace_scalar"),
+                secret_ref_only: _dict_bool(id_dict, "secret_ref_only", false),
+                help_spec: _dict_str(id_dict, "help_spec", "")
+            ))
+        groups.push(CidConfigGroupSchemaV1(
+            id: gid,
+            owner: _dict_str(gd, "owner", ""),
+            load_mode: _dict_str(gd, "load", "lazy"),
+            reload_mode: _dict_str(gd, "reload", "transactional"),
+            depends_on: _dict_str_list(gd, "depends_on"),
+            items: items
+        ))
+    Ok(CidConfigSchemaV1(schema: CID_CONFIG_SCHEMA_V1, groups: groups))
+
+pub fn cid_decode_bundle_sdn_v1(cid_src: text, cli_src: text, ui_src: text, cfg_src: text) -> Result<CidBundleV1, text>:
+    val cid = cid_decode_document_sdn_v1(cid_src)?
+    var cli = CidCliSurfaceV1(schema: CID_CLI_SCHEMA_V1, items: [])
+    if cli_src.trim() != "":
+        cli = cid_decode_cli_surface_sdn_v1(cli_src)?
+    var ui = CidUiSurfaceV1(schema: CID_UI_SCHEMA_V1, items: [])
+    if ui_src.trim() != "":
+        ui = cid_decode_ui_surface_sdn_v1(ui_src)?
+    var cfg = CidConfigSchemaV1(schema: CID_CONFIG_SCHEMA_V1, groups: [])
+    if cfg_src.trim() != "":
+        cfg = cid_decode_config_schema_sdn_v1(cfg_src)?
+    Ok(CidBundleV1(cid: cid, cli: cli, ui: ui, config: cfg))
+
+fn _group_has_cycle_dfs(gid: text, dep_map: Dict<text, [text]>, state: Dict<text, i64>) -> bool:
+    if state.contains_key(gid):
+        val s = state[gid]
+        if s == 1:
+            return true
+        if s == 2:
+            return false
+    state[gid] = 1
+    if dep_map.contains_key(gid):
+        for dep in dep_map[gid]:
+            if _group_has_cycle_dfs(dep, dep_map, state):
+                return true
+    state[gid] = 2
+    false
+
+pub fn cid_validate_bundle_v1(bundle: CidBundleV1) -> Result<bool, [text]>:
+    var errors: [text] = []
+    var seen_ids: Dict<text, bool> = {}
+    for c in bundle.cid.concepts:
+        if seen_ids.contains_key(c.id):
+            errors.push("CID_DUPLICATE_ID:" + c.id)
+        seen_ids[c.id] = true
+        match c.kind:
+            case CidConceptKindV1.Command:
+                if c.handler_id == "":
+                    errors.push("CID_COMMAND_MISSING_HANDLER:" + c.id)
+            case _: pass
+        if c.constraints.secret_ref_only and c.default_raw != "" and not c.default_raw.starts_with("secret://"):
+            errors.push("CONFIG_SECRET_LITERAL_FORBIDDEN:" + c.id)
+        if c.constraints.has_min and c.constraints.has_max and c.constraints.min_int > c.constraints.max_int:
+            errors.push("CID_INVALID_RANGE:" + c.id)
+    for c in bundle.cid.concepts:
+        for pid in c.parameter_ids:
+            if not cid_find_concept_v1(bundle.cid, pid).is_some():
+                errors.push("CID_UNKNOWN_PARAMETER:" + c.id + "->" + pid)
+    for item in bundle.cli.items:
+        if seen_ids.contains_key(item.id):
+            errors.push("CID_DUPLICATE_ID:" + item.id)
+        seen_ids[item.id] = true
+        if item.concept_id != "":
+            match cid_find_concept_v1(bundle.cid, item.concept_id):
+                case None: errors.push("CID_UNKNOWN_CONCEPT:" + item.id + "->" + item.concept_id)
+                case Some(c):
+                    val exempt = cid_concept_exempts_surface_v1(c, "cli")
+                    if exempt != "":
+                        errors.push("CID_SURFACE_EXEMPT_CONFLICT:cli:" + item.id + ":" + exempt)
+        if item.override_default != "" and item.override_reason == "":
+            errors.push("CID_OVERRIDE_MISSING_REASON:" + item.id)
+    for item in bundle.ui.items:
+        if seen_ids.contains_key(item.id):
+            errors.push("CID_DUPLICATE_ID:" + item.id)
+        seen_ids[item.id] = true
+        if item.concept_id != "":
+            match cid_find_concept_v1(bundle.cid, item.concept_id):
+                case None: errors.push("CID_UNKNOWN_CONCEPT:" + item.id + "->" + item.concept_id)
+                case Some(c):
+                    val exempt = cid_concept_exempts_surface_v1(c, "ui")
+                    if exempt != "":
+                        errors.push("CID_SURFACE_EXEMPT_CONFLICT:ui:" + item.id + ":" + exempt)
+    var dep_map: Dict<text, [text]> = {}
+    for g in bundle.config.groups:
+        if seen_ids.contains_key(g.id):
+            errors.push("CID_DUPLICATE_ID:" + g.id)
+        seen_ids[g.id] = true
+        dep_map[g.id] = g.depends_on
+        for item in g.items:
+            if seen_ids.contains_key(item.id):
+                errors.push("CID_DUPLICATE_ID:" + item.id)
+            seen_ids[item.id] = true
+            if item.concept_id != "":
+                match cid_find_concept_v1(bundle.cid, item.concept_id):
+                    case None: errors.push("CID_UNKNOWN_CONCEPT:" + item.id + "->" + item.concept_id)
+                    case Some(c):
+                        if item.secret_ref_only and not c.constraints.secret_ref_only:
+                            pass
+    for g in bundle.config.groups:
+        for dep in g.depends_on:
+            if not dep_map.contains_key(dep):
+                errors.push("CONFIG_UNKNOWN_GROUP_DEP:" + g.id + "->" + dep)
+    var visit_state: Dict<text, i64> = {}
+    for g in bundle.config.groups:
+        if _group_has_cycle_dfs(g.id, dep_map, visit_state):
+            errors.push("CONFIG_GROUP_DEPENDENCY_CYCLE:" + g.id)
+            break
+    if errors.len() > 0:
+        return Err(errors)
+    Ok(true)
+
+pub fn cid_encode_summary_sdn_v1(bundle: CidBundleV1) -> text:
+    var root: Dict<text, SdnValue> = {}
+    root["schema"] = SdnValue.String(bundle.cid.schema)
+    root["namespace"] = SdnValue.String(bundle.cid.namespace)
+    root["schema_version"] = SdnValue.Int(bundle.cid.schema_version)
+    root["concept_count"] = SdnValue.Int(bundle.cid.concepts.len())
+    root["cli_count"] = SdnValue.Int(bundle.cli.items.len())
+    root["ui_count"] = SdnValue.Int(bundle.ui.items.len())
+    root["config_group_count"] = SdnValue.Int(bundle.config.groups.len())
+    var concept_rows: [SdnValue] = []
+    for c in bundle.cid.concepts:
+        var cd: Dict<text, SdnValue> = {}
+        cd["id"] = SdnValue.String(c.id)
+        cd["kind"] = SdnValue.String(cid_concept_kind_name_v1(c.kind))
+        cd["type"] = SdnValue.String(c.constraints.type_name)
+        cd["default_presence"] = SdnValue.String(cid_presence_kind_name_v1(c.default_presence))
+        cd["conversion"] = SdnValue.String(cid_conversion_name_v1(c.conversion))
+        concept_rows.push(SdnValue.Dict(cd))
+    root["concepts"] = SdnValue.Array(concept_rows)
+    sdn_encode_canonical(SdnValue.Dict(root))

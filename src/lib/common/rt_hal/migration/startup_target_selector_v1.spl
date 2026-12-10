@@ -1,0 +1,131 @@
+# reason: startup target selector models boolean prologue/ret checks and executable target descriptors
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+# Authoritative target startup provider selection & object verification.
+# Design: doc/05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md §3.2
+
+pub enum StartupExecModeV1:
+    HostedExe
+    Baremetal
+    SharedLib
+    WasiModule
+
+pub struct StartupTargetSpecV1:
+    host_triple: text
+    target_triple: text
+    os: text
+    arch: text
+    abi: text
+    object_format: text
+    exec_mode: StartupExecModeV1
+
+pub struct StartupProviderSelectionV1:
+    entry_source: text
+    crt_source: text
+    entry_symbol: text
+    object_format: text
+    target_triple: text
+    host_triple: text
+    cache_key: text
+
+pub struct StartupObjectCheckV1:
+    expected_target: text
+    object_target: text
+    has_trailing_ret: bool
+    has_prologue: bool
+    has_global_entry: bool
+
+fn _norm_arch_v1(arch: text) -> text:
+    val a = arch.trim().lower()
+    if a == "amd64" or a == "x64": return "x86_64"
+    if a == "aarch64": return "arm64"
+    a
+
+pub fn select_startup_provider_v1(spec: StartupTargetSpecV1) -> Result<StartupProviderSelectionV1, text>:
+    val os_norm = spec.os.trim().lower()
+    val arch_norm = _norm_arch_v1(spec.arch)
+    val abi_norm = spec.abi.trim().lower()
+    if spec.target_triple.trim() == "" or os_norm == "" or arch_norm == "":
+        return Err("UNKNOWN_STARTUP_TARGET: empty target triple, os, or arch")
+    val mode_err = match spec.exec_mode:
+        case StartupExecModeV1.SharedLib: "STARTUP_FORBIDDEN_FOR_MODULE: shared library contract forbids process _start entry"
+        case StartupExecModeV1.WasiModule: "STARTUP_FORBIDDEN_FOR_MODULE: WASI module uses declared call-in entry, not hosted _start"
+        case StartupExecModeV1.Baremetal: "MISSING_STARTUP_PROVIDER: baremetal board/HAL start.spl twin for {arch_norm} not yet qualified"
+        case StartupExecModeV1.HostedExe: ""
+    if mode_err != "":
+        return Err(mode_err)
+    var entry_source = ""
+    var crt_source = ""
+    var entry_symbol = "_start"
+    var expected_format = "elf"
+    if os_norm == "linux":
+        crt_source = "src/runtime/startup/common/crt_common.spl"
+        if arch_norm == "x86_64":
+            entry_source = "src/runtime/startup/linux/x86_64/start.spl"
+        elif arch_norm == "arm64":
+            entry_source = "src/runtime/startup/linux/arm64/start.spl"
+        elif arch_norm == "riscv64":
+            entry_source = "src/runtime/startup/linux/riscv64/start.spl"
+        else:
+            return Err("MISSING_STARTUP_PROVIDER: no Simple start.spl twin for linux/{arch_norm}")
+    elif os_norm == "freebsd":
+        crt_source = "src/runtime/startup/common/crt_common.spl"
+        if arch_norm == "x86_64" or arch_norm == "x86":
+            entry_source = "src/runtime/startup/freebsd/{arch_norm}/start.spl"
+        else:
+            return Err("MISSING_STARTUP_PROVIDER: no Simple start.spl twin for freebsd/{arch_norm}")
+    elif os_norm == "windows":
+        expected_format = "coff"
+        entry_symbol = if abi_norm == "msvc": "mainCRTStartup" else: "_start"
+        crt_source = "src/runtime/startup/common/crt_common.spl"
+        if arch_norm == "x86_64" or arch_norm == "x86" or arch_norm == "arm64":
+            entry_source = "src/runtime/startup/windows/{arch_norm}/start.spl"
+        else:
+            return Err("MISSING_STARTUP_PROVIDER: no Simple start.spl twin for windows/{arch_norm}")
+    elif os_norm == "macos":
+        return Err("MISSING_STARTUP_PROVIDER: macos/{arch_norm} lacks adjacent start.spl twin")
+    else:
+        return Err("UNKNOWN_STARTUP_TARGET: unsupported OS '{spec.os}'")
+    val fmt_norm = spec.object_format.trim().lower()
+    if fmt_norm != "" and fmt_norm != expected_format:
+        return Err("OBJECT_FORMAT_MISMATCH: target {spec.target_triple} requires {expected_format}, got {spec.object_format}")
+    val cache_key = "startup|host={spec.host_triple}|target={spec.target_triple}|fmt={expected_format}|abi={abi_norm}"
+    Ok(StartupProviderSelectionV1(
+        entry_source: entry_source,
+        crt_source: crt_source,
+        entry_symbol: entry_symbol,
+        object_format: expected_format,
+        target_triple: spec.target_triple,
+        host_triple: spec.host_triple,
+        cache_key: cache_key
+    ))
+
+pub fn validate_startup_object_target_v1(chk: StartupObjectCheckV1) -> Result<text, text>:
+    if chk.expected_target != chk.object_target:
+        return Err("WRONG_TARGET_OBJECT: expected '{chk.expected_target}' but cached object is '{chk.object_target}'")
+    if not chk.has_global_entry:
+        return Err("MISSING_GLOBAL_ENTRY: startup object lacks exported global entry symbol")
+    if chk.has_trailing_ret:
+        return Err("NAKED_EPILOGUE_LEAK: @naked startup symbol contains trailing ret (0xc3)")
+    if chk.has_prologue:
+        return Err("NAKED_PROLOGUE_LEAK: @naked startup symbol contains unintended frame-pointer prologue")
+    Ok("STARTUP_OBJECT_VALID")
+
+pub fn channel_startup_matrix_ready_v1(channel: text, qualified_triples: [text]) -> Result<text, text>:
+    val ch = channel.trim().lower()
+    var required_triple = ""
+    if ch == "rc":
+        required_triple = "x86_64-pc-windows-msvc"
+    elif ch == "stable" or ch == "alpha" or ch == "beta":
+        required_triple = "x86_64-unknown-linux-gnu"
+    else:
+        return Err("UNKNOWN_RELEASE_CHANNEL: '{channel}'")
+    var found = false
+    for t in qualified_triples:
+        if t == required_triple:
+            found = true
+            break
+    if not found:
+        return Err("CHANNEL_REQUIRED_TARGET_MISSING: channel '{ch}' requires '{required_triple}' per release/support.sdn")
+    Ok("CHANNEL_MATRIX_READY")

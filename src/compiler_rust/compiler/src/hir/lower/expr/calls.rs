@@ -636,13 +636,17 @@ impl Lowerer {
                     }
                     continue;
                 }
+                let detail = self
+                    .fn_signature_difference(slot_cmp, value_cmp)
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default();
                 return Err(LowerError::Unsupported(format!(
-                    "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed a function `{}`; \
+                    "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed a function `{}`{detail}; \
                      a function value keeps one signature",
                     crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
                     i + 1,
-                    self.join_type_name(slot_ty),
-                    self.join_type_name(value_ty)
+                    self.signature_type_name(slot_ty),
+                    self.signature_type_name(value_ty)
                 )));
             }
             // Same exceptions as `reject_scalar_into_function_local`: the

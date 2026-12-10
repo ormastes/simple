@@ -611,9 +611,16 @@ fn normalize_manual_visibility(value: text) -> text:
     else:
         ""
 
+fn _is_manual_section_line(lower: text) -> bool:
+    lower.starts_with("# @manual_section") or lower.starts_with("# @manual-section") or
+        lower.starts_with("@manual_section") or lower.starts_with("@manual-section")
+
 fn manual_visibility_from_metadata_line(trimmed: text) -> text:
     if trimmed == "# @inline" or trimmed == "@inline":
         return "skip"
+    val lower = trimmed.lower().trim()
+    if _is_manual_section_line(lower) or lower.starts_with("# @manual-file") or lower.starts_with("# @manual_file") or lower.starts_with("# @manual-default") or lower.starts_with("# @manual_default") or lower.starts_with("# @manual-warning") or lower.starts_with("@manual-file") or lower.starts_with("@manual_file") or lower.starts_with("@manual-default") or lower.starts_with("@manual_default") or lower.starts_with("@manual-warning"):
+        return ""
     if trimmed.starts_with("# @manual") or trimmed.starts_with("@manual"):
         return normalize_manual_visibility(trimmed)
     ""
@@ -621,6 +628,10 @@ fn manual_visibility_from_metadata_line(trimmed: text) -> text:
 fn manual_visibility_warning_from_metadata_line(trimmed: text) -> text:
     val lower = trimmed.lower().trim()
     if not (lower.starts_with("# @manual") or lower.starts_with("@manual")):
+        return ""
+    if _is_manual_section_line(lower):
+        return ""
+    if lower.starts_with("# @manual-warning") or lower.starts_with("@manual-warning"):
         return ""
     if lower.starts_with("# @manual-file") or lower.starts_with("# @manual_file"):
         return ""
@@ -884,6 +895,78 @@ fn scenario_requirement_ids(lines: [text], scenario_index: i64) -> [text]:
         k = k - 1
     ids
 
+fn _metadata_tag_value(trimmed: text, tag: text) -> text:
+    for prefix in ["# @" + tag + ":", "# @" + tag + " ", "@" + tag + ":", "@" + tag + " "]:
+        if trimmed.starts_with(prefix):
+            return trimmed[prefix.len():].trim()
+    ""
+
+fn manual_section_from_metadata_line(trimmed: text) -> text:
+    val a = _metadata_tag_value(trimmed, "manual_section")
+    if a != "":
+        return a
+    _metadata_tag_value(trimmed, "manual-section")
+
+fn help_topic_from_metadata_line(trimmed: text) -> text:
+    _metadata_tag_value(trimmed, "help_topic")
+
+fn interface_id_from_metadata_line(trimmed: text) -> text:
+    _metadata_tag_value(trimmed, "interface")
+
+fn help_targets_from_metadata_line(trimmed: text) -> [text]:
+    val raw = _metadata_tag_value(trimmed, "targets")
+    if raw == "":
+        return []
+    var targets: [text] = []
+    for part in raw.split(","):
+        val clean = part.trim()
+        if clean != "" and not targets.contains(clean):
+            targets.push(clean)
+    targets
+
+fn _scenario_metadata_first_value(lines: [text], scenario_index: i64, kind: text) -> text:
+    var j = scenario_index - 1
+    while j >= 0:
+        val trimmed = lines[j].trim()
+        if trimmed == "":
+            j = j - 1
+            continue
+        val found = if kind == "section":
+            manual_section_from_metadata_line(trimmed)
+        elif kind == "topic":
+            help_topic_from_metadata_line(trimmed)
+        elif kind == "interface":
+            interface_id_from_metadata_line(trimmed)
+        else:
+            _metadata_tag_value(trimmed, "targets")
+        if found != "":
+            return found
+        if trimmed.starts_with("#") or trimmed.starts_with("@"):
+            j = j - 1
+            continue
+        break
+    ""
+
+fn scenario_manual_section(lines: [text], scenario_index: i64) -> text:
+    _scenario_metadata_first_value(lines, scenario_index, "section")
+
+fn scenario_help_topic(lines: [text], scenario_index: i64) -> text:
+    _scenario_metadata_first_value(lines, scenario_index, "topic")
+
+fn scenario_interface_id(lines: [text], scenario_index: i64) -> text:
+    _scenario_metadata_first_value(lines, scenario_index, "interface")
+
+fn scenario_help_targets(lines: [text], scenario_index: i64) -> [text]:
+    val raw = _scenario_metadata_first_value(lines, scenario_index, "targets")
+    if raw == "":
+        return []
+    var out: [text] = []
+    for part in raw.split(","):
+        val clean = part.trim()
+        if clean != "" and not out.contains(clean):
+            out.push(clean)
+    out
+
 fn render_scenario_requirements(ids: [text]) -> text:
     if ids.len() == 0:
         return ""
@@ -891,6 +974,23 @@ fn render_scenario_requirements(ids: [text]) -> text:
     for id in ids:
         quoted.push("`" + id + "`")
     "\n_Requirements: " + quoted.join(", ") + "_\n"
+
+fn render_scenario_interface_metadata(section: text, topic: text, iface_id: text, targets: [text]) -> text:
+    var lines: [text] = []
+    if section != "":
+        lines.push("_Section: " + section + "_")
+    if topic != "":
+        lines.push("_Help Topic: `" + topic + "`_")
+    if iface_id != "":
+        lines.push("_Interface: `" + iface_id + "`_")
+    if targets.len() > 0:
+        var quoted_targets: [text] = []
+        for t in targets:
+            quoted_targets.push("`" + t + "`")
+        lines.push("_Targets: " + quoted_targets.join(", ") + "_")
+    if lines.len() == 0:
+        return ""
+    "\n" + lines.join(" · ") + "\n"
 
 fn artifact_path_from_metadata_line(trimmed: text) -> text:
     if not (trimmed.starts_with("# @artifact") or trimmed.starts_with("@artifact")):
@@ -1434,7 +1534,8 @@ fn strip_manual_metadata_lines(lines: [text]) -> [text]:
         val is_warning = manual_warning_from_metadata_line(trimmed) != ""
         val is_step = is_step_metadata_line(trimmed)
         val is_artifact = artifact_path_from_metadata_line(trimmed) != ""
-        if not is_capture and not is_include and not is_warning and not is_step and not is_artifact:
+        val is_help_meta = manual_section_from_metadata_line(trimmed) != "" or help_topic_from_metadata_line(trimmed) != "" or interface_id_from_metadata_line(trimmed) != "" or help_targets_from_metadata_line(trimmed).len() > 0 or trimmed.starts_with("# @allow(")
+        if not is_capture and not is_include and not is_warning and not is_step and not is_artifact and not is_help_meta:
             result.push(line)
         i = i + 1
     result
@@ -1818,16 +1919,19 @@ fn render_scenario_body_with_capture(lines: [text], scenario_capture: text) -> t
     val evidence = if steps != "": "" else: render_capture_evidence_summary(scenario_capture, lines)
     warnings + steps + lane_badges + evidence + render_executable_spipe(without_metadata)
 
-fn render_manual_scenario(name: text, suffix: text, body: [text], visibility: text, capture_policy: text, requirement_ids: [text]) -> text:
+fn render_manual_scenario_with_meta(name: text, suffix: text, body: [text], visibility: text, capture_policy: text, requirement_ids: [text], section: text, topic: text, iface_id: text, targets: [text]) -> text:
     if visibility == "skip":
         return ""
-    val heading = "#### " + name + suffix + "\n" + render_scenario_requirements(requirement_ids)
+    val heading = "#### " + name + suffix + "\n" + render_scenario_requirements(requirement_ids) + render_scenario_interface_metadata(section, topic, iface_id, targets)
     val rendered_body = render_scenario_body_with_capture(body, capture_policy)
     if visibility == "folded" or visibility == "detail":
         val label = if visibility == "detail": "Details: " else: "Advanced: "
         "<details>\n<summary>" + label + name + "</summary>\n\n" + heading + rendered_body + "\n</details>\n\n"
     else:
         heading + rendered_body
+
+fn render_manual_scenario(name: text, suffix: text, body: [text], visibility: text, capture_policy: text, requirement_ids: [text]) -> text:
+    render_manual_scenario_with_meta(name, suffix, body, visibility, capture_policy, requirement_ids, "", "", "", [])
 
 fn render_rendered_scenario_toggle(lines: [text]) -> text:
     var quoted: [text] = []
@@ -2034,7 +2138,11 @@ fn extract_test_structure_with_default(content: text, default_visibility: text) 
             val visibility = scenario_manual_visibility(lines, i, manual_default(resolved_file_visibility, fallback_visibility))
             val capture = scenario_capture_policy(lines, i)
             val requirement_ids = scenario_requirement_ids(lines, i)
-            result_parts.push(render_manual_scenario(name, " _(skipped)_", final_body, visibility, capture, requirement_ids))
+            val section = scenario_manual_section(lines, i)
+            val topic = scenario_help_topic(lines, i)
+            val iface_id = scenario_interface_id(lines, i)
+            val targets = scenario_help_targets(lines, i)
+            result_parts.push(render_manual_scenario_with_meta(name, " _(skipped)_", final_body, visibility, capture, requirement_ids, section, topic, iface_id, targets))
             i = next_index - 1
 
         # pending -> pending bullet
@@ -2049,7 +2157,11 @@ fn extract_test_structure_with_default(content: text, default_visibility: text) 
             val visibility = scenario_manual_visibility(lines, i, manual_default(resolved_file_visibility, fallback_visibility))
             val capture = scenario_capture_policy(lines, i)
             val requirement_ids = scenario_requirement_ids(lines, i)
-            result_parts.push(render_manual_scenario(name, " _(pending)_", final_body, visibility, capture, requirement_ids))
+            val section = scenario_manual_section(lines, i)
+            val topic = scenario_help_topic(lines, i)
+            val iface_id = scenario_interface_id(lines, i)
+            val targets = scenario_help_targets(lines, i)
+            result_parts.push(render_manual_scenario_with_meta(name, " _(pending)_", final_body, visibility, capture, requirement_ids, section, topic, iface_id, targets))
             i = next_index - 1
 
         # slow it -> slow bullet
@@ -2063,7 +2175,11 @@ fn extract_test_structure_with_default(content: text, default_visibility: text) 
             val visibility = scenario_manual_visibility(lines, i, manual_default(resolved_file_visibility, "folded"))
             val capture = scenario_capture_policy(lines, i)
             val requirement_ids = scenario_requirement_ids(lines, i)
-            result_parts.push(render_manual_scenario(name, " _(slow)_", final_body, visibility, capture, requirement_ids))
+            val section = scenario_manual_section(lines, i)
+            val topic = scenario_help_topic(lines, i)
+            val iface_id = scenario_interface_id(lines, i)
+            val targets = scenario_help_targets(lines, i)
+            result_parts.push(render_manual_scenario_with_meta(name, " _(slow)_", final_body, visibility, capture, requirement_ids, section, topic, iface_id, targets))
             i = next_index - 1
 
         # regular it -> check bullet
@@ -2078,7 +2194,11 @@ fn extract_test_structure_with_default(content: text, default_visibility: text) 
             val visibility = scenario_manual_visibility(lines, i, manual_default(resolved_file_visibility, fallback_visibility))
             val capture = scenario_capture_policy(lines, i)
             val requirement_ids = scenario_requirement_ids(lines, i)
-            result_parts.push(render_manual_scenario(name, "", final_body, visibility, capture, requirement_ids))
+            val section = scenario_manual_section(lines, i)
+            val topic = scenario_help_topic(lines, i)
+            val iface_id = scenario_interface_id(lines, i)
+            val targets = scenario_help_targets(lines, i)
+            result_parts.push(render_manual_scenario_with_meta(name, "", final_body, visibility, capture, requirement_ids, section, topic, iface_id, targets))
             i = next_index - 1
 
         i = i + 1

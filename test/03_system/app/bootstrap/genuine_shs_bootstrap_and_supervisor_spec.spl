@@ -1,0 +1,131 @@
+"""
+## Purpose and audience
+System specification and operator manual for genuine SHS bootstrap (`phase1.sh`, `phase1.bat`, `phase1.shs`, `bootstrap.shs`), external seed trust anchoring, two-root same-config fixed-point comparison, SOSIX `ProcessSessionSupervisorV1` (POSIX setsid/cgroup & Windows Job Object), and post-Phase-1 forbidden-interpreter process-tree auditing.
+Audience: Bootstrap, CI/CD, SOSIX, and release engineers.
+Requirements covered: REQ-PRSB-008, REQ-PRSB-009, REQ-PRSB-010, NFR-PRSB-006.
+
+## Operator workflow
+Run `src/compiler_rust/target/bootstrap/simple test test/03_system/app/bootstrap/genuine_shs_bootstrap_and_supervisor_spec.spl` and score via `sh scripts/check/sspec-score-seed-lane.shs test/03_system/app/bootstrap/genuine_shs_bootstrap_and_supervisor_spec.spl`.
+
+## Compatibility and limitations
+Verifies Phase 1 trust anchoring, plan convergence, two-root fixed-point rules, SOSIX process-tree reaping receipts, `pure_simple_cli_v1`, and clean-room interpreter prohibition contracts in-process; live multi-stage self-host rebuilds remain gated on full bootstrap runners.
+
+## Verification guidance and troubleshooting
+Inspect `src/lib/common/rt_hal/migration/bootstrap_shs_contract_v1.spl`, `src/lib/nogc_async_mut/sosix/process_session_v1.spl`, and `src/app/bootstrap_builder/pure_simple_cli_v1.spl`.
+"""
+# Lifecycle: doc/01_research/local/pure_simple_runtime_startup_bootstrap.md ; doc/03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md ; doc/04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon_v1.md ; doc/05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md
+# @manual_section: primary
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use app.bootstrap_builder.pure_simple_cli_v1.{run_pure_simple_bootstrap_cli_v1}
+use std.common.rt_hal.migration.bootstrap_shs_contract_v1.{
+    Phase1LauncherKindV1, Phase1SeedManifestV1, BootstrapPlanRequestV1,
+    verify_phase1_seed_trust_v1, plan_bootstrap_phases_v1,
+    compare_two_root_generations_v1, audit_process_tree_post_phase1_v1
+}
+use std.nogc_async_mut.sosix.process_session_v1.{
+    ProcessSessionPolicyV1, ProcessTreeSampleV1,
+    select_session_backend_for_os_v1, evaluate_process_session_v1
+}
+
+val SEED_DIGEST: text = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val ANCHOR_DIGEST: text = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+val BAD_DIGEST: text = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+val GEN_PAYLOAD_SHA: text = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+
+# @step: Verify external seed trust anchor, normalized Phase 1 launcher plan parity, and two-root fixed-point rules
+fn step_verify_phase1_and_two_root_convergence() -> text:
+    val manifest = Phase1SeedManifestV1(
+        seed_version: "1.0.0-simple-seed",
+        host_triple: "aarch64-unknown-linux-gnu",
+        abi: "gnu",
+        seed_sha256: SEED_DIGEST,
+        trust_anchor_sha256: ANCHOR_DIGEST,
+        signature_valid: true,
+        is_simple_built: true
+    )
+    val trust_ok = verify_phase1_seed_trust_v1(manifest, "aarch64-unknown-linux-gnu", "gnu", SEED_DIGEST, ANCHOR_DIGEST).unwrap()
+    val bad_arch = match verify_phase1_seed_trust_v1(manifest, "x86_64-unknown-linux-gnu", "gnu", SEED_DIGEST, ANCHOR_DIGEST):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("SEED_WRONG_ARCH"): "SEED_WRONG_ARCH" else: e
+    val bad_hash = match verify_phase1_seed_trust_v1(manifest, "aarch64-unknown-linux-gnu", "gnu", BAD_DIGEST, ANCHOR_DIGEST):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("SEED_CORRUPTED_DIGEST"): "SEED_CORRUPTED_DIGEST" else: e
+    val p_sh = plan_bootstrap_phases_v1(BootstrapPlanRequestV1(launcher: Phase1LauncherKindV1.PosixSh, full: true, from_phase: 1, to_phase: 5, with_p6: false, with_p7: false, product: "all", build_mode: "file", p4_link_mode: "one-binary")).unwrap()
+    val p_bat = plan_bootstrap_phases_v1(BootstrapPlanRequestV1(launcher: Phase1LauncherKindV1.WindowsBat, full: true, from_phase: 1, to_phase: 5, with_p6: false, with_p7: false, product: "all", build_mode: "file", p4_link_mode: "one-binary")).unwrap()
+    val p_shs = plan_bootstrap_phases_v1(BootstrapPlanRequestV1(launcher: Phase1LauncherKindV1.GenuineShs, full: true, from_phase: 1, to_phase: 5, with_p6: false, with_p7: false, product: "all", build_mode: "file", p4_link_mode: "one-binary")).unwrap()
+    val plans_match = (p_sh.normalized_plan_key == p_bat.normalized_plan_key) and (p_bat.normalized_plan_key == p_shs.normalized_plan_key)
+    val fp_ok = compare_two_root_generations_v1("p4-release-one-binary", "p4-release-one-binary", "/tmp/root_a", "/tmp/root_b", GEN_PAYLOAD_SHA, GEN_PAYLOAD_SHA).unwrap()
+    val p3_vs_p4_err = match compare_two_root_generations_v1("p3-debug", "p4-release-one-binary", "/tmp/root_a", "/tmp/root_b", GEN_PAYLOAD_SHA, GEN_PAYLOAD_SHA):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("INCOMPATIBLE_GENERATION_CONFIG"): "INCOMPATIBLE_GENERATION_CONFIG" else: e
+    val cli_plan = run_pure_simple_bootstrap_cli_v1(["--plan", "--full", "--product=all"]).unwrap()
+    "trust_ok={trust_ok};bad_arch={bad_arch};bad_hash={bad_hash};plans_match={plans_match};fp_ok={fp_ok};p3_vs_p4={p3_vs_p4_err};cli_has_shs={cli_plan.contains(\"phase1.shs\")}"
+
+# @step: Verify SOSIX ProcessSessionSupervisorV1 descendant reaping, OS backend selection, and clean-room interpreter audit
+fn step_verify_sosix_supervisor_and_clean_room_audit() -> text:
+    val lin_backend = select_session_backend_for_os_v1("linux").unwrap()
+    val win_backend = select_session_backend_for_os_v1("windows").unwrap()
+    val lin_rcpt = evaluate_process_session_v1(
+        ProcessSessionPolicyV1(
+            backend: lin_backend, session_id: "sess-lin-1", timeout_ms: 5000,
+            max_output_bytes: 65536, max_tree_memory_kib: 524288,
+            kill_descendants_on_exit: true, forbid_breakaway: true
+        ),
+        ProcessTreeSampleV1(
+            root_pid: 100, child_pids: [101, 102], grandchild_pids: [201],
+            exit_code: 0, timed_out: true, interrupted: false,
+            output_bytes: 4096, peak_tree_kib: 120000, survivor_pids: []
+        )
+    )
+    val win_survivor = evaluate_process_session_v1(
+        ProcessSessionPolicyV1(
+            backend: win_backend, session_id: "sess-win-1", timeout_ms: 5000,
+            max_output_bytes: 65536, max_tree_memory_kib: 524288,
+            kill_descendants_on_exit: true, forbid_breakaway: true
+        ),
+        ProcessTreeSampleV1(
+            root_pid: 300, child_pids: [301], grandchild_pids: [302],
+            exit_code: 0, timed_out: false, interrupted: false,
+            output_bytes: 1024, peak_tree_kib: 64000, survivor_pids: [302]
+        )
+    )
+    val clean_tree = audit_process_tree_post_phase1_v1(["bin/simple build", "shs scripts/bootstrap/bootstrap.shs", "ld.lld"]).unwrap()
+    val dirty_tree = match audit_process_tree_post_phase1_v1(["bin/simple", "/usr/bin/python3 helper.py"]):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("FORBIDDEN_INTERPRETER_POST_PHASE1"): "FORBIDDEN_INTERPRETER_POST_PHASE1" else: e
+    val cli_dirty = match run_pure_simple_bootstrap_cli_v1(["--audit-process-tree", "sh -c echo"]):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("FORBIDDEN_INTERPRETER_POST_PHASE1"): "FORBIDDEN_INTERPRETER_POST_PHASE1" else: e
+    "lin_verdict={lin_rcpt.verdict};lin_reaped={lin_rcpt.reaped_count};win_backend={win_survivor.backend};win_reason={win_survivor.reason};clean_tree={clean_tree};dirty_tree={dirty_tree};cli_dirty={cli_dirty}"
+
+describe "Genuine SHS Bootstrap, Seed Trust Anchor and SOSIX Supervisor":
+
+    it "enforces external seed trust verification, Phase 1 plan parity, and same-config two-root fixed point":
+        # @req REQ-PRSB-008
+        # @capture(exec): seed trust anchor validation, launcher plan convergence, and two-root fixed-point checks
+        step("Verify external trust anchor, wrong-arch/corrupted-seed negative controls, phase1.sh/bat/shs plan parity, and two-root generation comparison")
+        val out = step_verify_phase1_and_two_root_convergence()
+        expect(out).to_contain("trust_ok=SEED_TRUST_VERIFIED") # oracle: valid external anchor & digest passes before seed launch
+        expect(out).to_contain("bad_arch=SEED_WRONG_ARCH") # oracle: wrong-architecture seed fails before launch
+        expect(out).to_contain("bad_hash=SEED_CORRUPTED_DIGEST") # oracle: corrupted seed digest fails before launch
+        expect(out).to_contain("plans_match=true") # oracle: phase1.sh, phase1.bat, and phase1.shs produce identical normalized plan key
+        expect(out).to_contain("fp_ok=FIXED_POINT_CONVERGED") # oracle: two clean roots with identical config converge
+        expect(out).to_contain("p3_vs_p4=INCOMPATIBLE_GENERATION_CONFIG") # oracle: P3 debug vs P4 release comparison is refused
+        expect(out).to_contain("cli_has_shs=true") # oracle: pure_simple_cli_v1 prints SHS PHASE_PLAN
+
+    it "reaps child and grandchild trees via SOSIX sessions and blocks post-Phase-1 foreign interpreters":
+        # @req REQ-PRSB-009
+        # @req REQ-PRSB-010
+        # @req NFR-PRSB-006
+        # @capture(exec): SOSIX setsid/Job Object reaping receipts and forbidden-interpreter process-tree audit
+        step("Exercise POSIX setsid timeout reaping, Windows Job Object survivor rejection, and post-Phase-1 clean-room process audit")
+        val out = step_verify_sosix_supervisor_and_clean_room_audit()
+        expect(out).to_contain("lin_verdict=REAPED_TIMEOUT") # oracle: timed-out POSIX session reaps full tree
+        expect(out).to_contain("lin_reaped=3") # oracle: both children and grandchild (3 descendants) reaped
+        expect(out).to_contain("win_backend=windows_job_object") # oracle: Windows selects Job Object supervisor without MSYS sh.exe
+        expect(out).to_contain("win_reason=RUNAWAY_DESCENDANTS_SURVIVED") # oracle: surviving grandchild fails session check
+        expect(out).to_contain("clean_tree=PROCESS_TREE_CLEAN") # oracle: pure-Simple & shs process tree passes audit
+        expect(out).to_contain("dirty_tree=FORBIDDEN_INTERPRETER_POST_PHASE1") # oracle: python3 launch post-Phase-1 fails audit
+        expect(out).to_contain("cli_dirty=FORBIDDEN_INTERPRETER_POST_PHASE1") # oracle: bootstrap CLI audit rejects sh -c

@@ -1,0 +1,146 @@
+"""
+## Purpose and audience
+System specification and operator manual for target-authoritative `@naked` startup selection (`startup_target_selector_v1.spl`), Linux ARM64 & x86_64 startup twins, pure-Simple `crt_common.spl`, CMake fail-closed behavior, cross-target isolation, and `release/support.sdn` channel matrix enforcement.
+Audience: Compiler backend, linker, OS/HAL, and release engineers.
+Requirements covered: REQ-PRSB-006, REQ-PRSB-007.
+
+## Operator workflow
+Run `src/compiler_rust/target/bootstrap/simple test test/03_system/runtime/pure_simple_startup_and_crt_spec.spl` and score via `sh scripts/check/sspec-score-seed-lane.shs test/03_system/runtime/pure_simple_startup_and_crt_spec.spl`.
+
+## Compatibility and limitations
+Verifies target selection, object validation negative controls, channel matrix checks, and presence of verified `start.spl` / `crt_common.spl` / fail-closed `CMakeLists.txt` artifacts in the repository. Real native Windows x64/MSVC loader execution remains gated on a Windows runner.
+
+## Verification guidance and troubleshooting
+Inspect `src/lib/common/rt_hal/migration/startup_target_selector_v1.spl`, `src/runtime/startup/linux/arm64/start.spl`, `src/runtime/startup/common/crt_common.spl`, and `src/runtime/startup/CMakeLists.txt`.
+"""
+# Lifecycle: doc/01_research/local/pure_simple_runtime_startup_bootstrap.md ; doc/03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md ; doc/04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon_v1.md ; doc/05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md
+# @manual_section: primary
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{file_exists, file_read}
+use std.common.rt_hal.migration.startup_target_selector_v1.{
+    StartupExecModeV1, StartupTargetSpecV1, StartupObjectCheckV1,
+    select_startup_provider_v1, validate_startup_object_target_v1,
+    channel_startup_matrix_ready_v1
+}
+
+# @step: Verify cross-compilation target selection with poisoned host defaults and module entry restrictions
+fn step_verify_cross_target_startup_selection() -> text:
+    val lin_arm64 = select_startup_provider_v1(StartupTargetSpecV1(
+        host_triple: "x86_64-pc-windows-msvc",
+        target_triple: "aarch64-unknown-linux-gnu",
+        os: "linux",
+        arch: "aarch64",
+        abi: "gnu",
+        object_format: "elf",
+        exec_mode: StartupExecModeV1.HostedExe
+    )).unwrap()
+    val win_arm64 = select_startup_provider_v1(StartupTargetSpecV1(
+        host_triple: "x86_64-unknown-linux-gnu",
+        target_triple: "aarch64-pc-windows-msvc",
+        os: "windows",
+        arch: "arm64",
+        abi: "msvc",
+        object_format: "coff",
+        exec_mode: StartupExecModeV1.HostedExe
+    )).unwrap()
+    val shlib_err = match select_startup_provider_v1(StartupTargetSpecV1(
+        host_triple: "x86_64-unknown-linux-gnu",
+        target_triple: "x86_64-unknown-linux-gnu",
+        os: "linux",
+        arch: "x86_64",
+        abi: "gnu",
+        object_format: "elf",
+        exec_mode: StartupExecModeV1.SharedLib
+    )):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("STARTUP_FORBIDDEN_FOR_MODULE"): "STARTUP_FORBIDDEN_FOR_MODULE" else: e
+    val mac_err = match select_startup_provider_v1(StartupTargetSpecV1(
+        host_triple: "aarch64-apple-darwin",
+        target_triple: "aarch64-apple-darwin",
+        os: "macos",
+        arch: "arm64",
+        abi: "macho",
+        object_format: "macho",
+        exec_mode: StartupExecModeV1.HostedExe
+    )):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("MISSING_STARTUP_PROVIDER"): "MISSING_STARTUP_PROVIDER" else: e
+    val has_arm64_twin = file_exists(lin_arm64.entry_source)
+    val has_crt_spl = file_exists(lin_arm64.crt_source)
+    val cmake_txt = file_read("src/runtime/startup/CMakeLists.txt")
+    val cmake_fatal = cmake_txt.contains("no silent linux fallback") and cmake_txt.contains("no pointer-size fallback")
+    "lin_entry={lin_arm64.entry_source};win_sym={win_arm64.entry_symbol};win_fmt={win_arm64.object_format};shlib_err={shlib_err};mac_err={mac_err};arm64_twin={has_arm64_twin};crt_spl={has_crt_spl};cmake_fatal={cmake_fatal}"
+
+# @step: Verify startup object negative controls (trailing ret, prologue leak, wrong-target cache) and release/support.sdn channel gates
+fn step_verify_startup_negative_controls_and_matrix() -> text:
+    val clean_ok = validate_startup_object_target_v1(StartupObjectCheckV1(
+        expected_target: "aarch64-unknown-linux-gnu",
+        object_target: "aarch64-unknown-linux-gnu",
+        has_trailing_ret: false,
+        has_prologue: false,
+        has_global_entry: true
+    )).unwrap()
+    val ret_err = match validate_startup_object_target_v1(StartupObjectCheckV1(
+        expected_target: "x86_64-unknown-linux-gnu",
+        object_target: "x86_64-unknown-linux-gnu",
+        has_trailing_ret: true,
+        has_prologue: false,
+        has_global_entry: true
+    )):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("NAKED_EPILOGUE_LEAK"): "NAKED_EPILOGUE_LEAK" else: e
+    val prol_err = match validate_startup_object_target_v1(StartupObjectCheckV1(
+        expected_target: "x86_64-unknown-linux-gnu",
+        object_target: "x86_64-unknown-linux-gnu",
+        has_trailing_ret: false,
+        has_prologue: true,
+        has_global_entry: true
+    )):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("NAKED_PROLOGUE_LEAK"): "NAKED_PROLOGUE_LEAK" else: e
+    val wrong_tgt = match validate_startup_object_target_v1(StartupObjectCheckV1(
+        expected_target: "aarch64-pc-windows-msvc",
+        object_target: "x86_64-unknown-linux-gnu",
+        has_trailing_ret: false,
+        has_prologue: false,
+        has_global_entry: true
+    )):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("WRONG_TARGET_OBJECT"): "WRONG_TARGET_OBJECT" else: e
+    val rc_linux_only = match channel_startup_matrix_ready_v1("rc", ["x86_64-unknown-linux-gnu"]):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("CHANNEL_REQUIRED_TARGET_MISSING"): "CHANNEL_REQUIRED_TARGET_MISSING" else: e
+    val rc_win_ok = channel_startup_matrix_ready_v1("rc", ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]).unwrap()
+    "clean_ok={clean_ok};ret_err={ret_err};prol_err={prol_err};wrong_tgt={wrong_tgt};rc_linux={rc_linux_only};rc_win={rc_win_ok}"
+
+describe "Pure Simple Startup Selection, Naked Twin and Channel Matrix":
+
+    it "selects target startup strictly from target triple and rejects fallback or shared-lib _start":
+        # @req REQ-PRSB-006
+        # @req REQ-PRSB-007
+        # @capture(exec): cross-target startup resolution and fail-closed CMake/module checks
+        step("Resolve Linux ARM64 & Windows ARM64 cross-compile startup entries, reject SharedLib/missing macOS, and verify CMakeLists.txt fatal guards")
+        val out = step_verify_cross_target_startup_selection()
+        expect(out).to_contain("lin_entry=src/runtime/startup/linux/arm64/start.spl") # oracle: target triple selects linux/arm64/start.spl even from Windows host
+        expect(out).to_contain("win_sym=mainCRTStartup") # oracle: Windows MSVC target uses mainCRTStartup COFF entry
+        expect(out).to_contain("win_fmt=coff") # oracle: Windows target requires COFF object format
+        expect(out).to_contain("shlib_err=STARTUP_FORBIDDEN_FOR_MODULE") # oracle: shared library forbids process _start
+        expect(out).to_contain("mac_err=MISSING_STARTUP_PROVIDER") # oracle: missing macOS twin fails closed before link
+        expect(out).to_contain("arm64_twin=true") # oracle: linux/arm64/start.spl twin exists on disk
+        expect(out).to_contain("crt_spl=true") # oracle: common/crt_common.spl exists on disk
+        expect(out).to_contain("cmake_fatal=true") # oracle: CMakeLists.txt fails fatally instead of guessing linux/x86
+
+    it "rejects trailing ret, prologue leaks, wrong-target objects, and Linux-only RC claims":
+        # @req REQ-PRSB-006
+        # @req REQ-PRSB-007
+        # @capture(exec): startup object negative controls and release/support.sdn channel qualification checks
+        step("Exercise trailing ret, frame-pointer prologue, wrong-target object, and release/support.sdn RC channel checks")
+        val out = step_verify_startup_negative_controls_and_matrix()
+        expect(out).to_contain("clean_ok=STARTUP_OBJECT_VALID") # oracle: matching clean naked entry passes object gate
+        expect(out).to_contain("ret_err=NAKED_EPILOGUE_LEAK") # oracle: synthetic trailing ret (0xc3) fails gate
+        expect(out).to_contain("prol_err=NAKED_PROLOGUE_LEAK") # oracle: synthetic prologue fails gate
+        expect(out).to_contain("wrong_tgt=WRONG_TARGET_OBJECT") # oracle: wrong-target cached object fails gate
+        expect(out).to_contain("rc_linux=CHANNEL_REQUIRED_TARGET_MISSING") # oracle: Linux alone cannot qualify RC per release/support.sdn
+        expect(out).to_contain("rc_win=CHANNEL_MATRIX_READY") # oracle: Windows x64/MSVC satisfies RC support matrix requirement

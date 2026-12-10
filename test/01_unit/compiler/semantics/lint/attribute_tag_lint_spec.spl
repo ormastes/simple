@@ -1,0 +1,35 @@
+# @req: REQ-CTL-009, REQ-CTL-011
+# @tag: unit, compiler, semantics, lint
+
+use std.spec
+use compiler.semantics.lint.param_tag.{check_attribute_tags_source, apply_attribute_tag_easyfix_source}
+
+describe "Attribute tag lint and EasyFix migration":
+    it "detects quoted closed-domain tags and emits safe bare replacements":
+        val sample = "@repr(\"C\")\nstruct Header:\n    x: i64\n\n@export(\"C\", name: \"c_hdr\")\nfn hdr() -> i64:\n    0\n"
+        val findings = check_attribute_tags_source(sample.split("\n"), "sample.spl")
+        expect(findings.len()).to_equal(2)
+        expect(findings[0].code).to_equal("SPL-TAG-001")
+        expect(findings[0].has_fix).to_equal(true)
+        expect(findings[0].replacement_line).to_equal("@repr(C)")
+        expect(findings[1].code).to_equal("SPL-TAG-001")
+        expect(findings[1].replacement_line).to_equal("@export(C, name: \"c_hdr\")")
+
+        val fixed = apply_attribute_tag_easyfix_source(sample, "sample.spl")
+        expect(fixed).to_contain("@repr(C)")
+        expect(fixed).to_contain("@export(C, name: \"c_hdr\")")
+        expect(check_attribute_tags_source(fixed.split("\n"), "sample.spl").len()).to_equal(0)
+
+    it "rejects unknown closed tags without emitting an autofix and ignores free text":
+        val bad = "@repr(\"Bogus\")\nstruct Bad:\n    x: i64\n\n@deprecated(\"Use NewType\")\nfn old_fn():\n    pass\n"
+        val findings = check_attribute_tags_source(bad.split("\n"), "bad.spl")
+        expect(findings.len()).to_equal(1)
+        expect(findings[0].code).to_equal("E_UNKNOWN_TAG")
+        expect(findings[0].has_fix).to_equal(false)
+
+    it "reports invalid checked text literals with E_INVALID_LITERAL_FORMAT":
+        val bad_lit = "fn f():\n    if false:\n        val x = \"999.0.0.1\"_ip\n"
+        val findings = check_attribute_tags_source(bad_lit.split("\n"), "bad_lit.spl")
+        expect(findings.len()).to_equal(1)
+        expect(findings[0].code).to_equal("E_INVALID_LITERAL_FORMAT")
+        expect(findings[0].line_num).to_equal(3)

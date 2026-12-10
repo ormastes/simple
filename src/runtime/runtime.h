@@ -1051,6 +1051,8 @@ int64_t  rt_closure_set_capture(int64_t closure, int64_t index, int64_t value);
 int64_t  rt_closure_get_capture(int64_t closure, int64_t index);
 int64_t  rt_closure_func_ptr(int64_t closure);
 int64_t  rt_closure_set_boundary_facts(int64_t closure, int64_t facts);
+int64_t  rt_closure_release_fresh(int64_t closure);
+int64_t  rt_closure_unscoped(int64_t closure);
 int64_t  rt_closure_boundary_facts(int64_t closure);
 int64_t  rt_closure_retain(int64_t closure);
 int64_t  rt_closure_release(int64_t closure);

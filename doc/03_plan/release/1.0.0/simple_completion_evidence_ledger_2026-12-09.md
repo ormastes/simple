@@ -58,3 +58,7 @@ The [Simply draft #9](https://github.com/ormastes/simply/pull/9) at `110971ae07f
 - Attempt-six admitted Stage 2 binary SHA-256 `11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464` is an identified diagnostic producer only. The standalone runner image is not qualified; do not substitute it or a seed for the installed toolchain.
 - The first release demonstration remains outstanding in its entirety: installed locked dependency, authorized DevHub bug and SSpec, SCV remote-write recovery, exact web Caret result, and Simply tested install/capture. Mail and container live acceptance remain separate.
 - Continue by closing scoped drafts with exact-head review and actual evidence, then re-evaluate the full acceptance matrix. No source-only or fixture-only result closes a broader installed/deployed gate.
+
+## 2026-12-10 Addendum — Pure-Simple Runtime, Startup & Bootstrap Replan
+
+While retaining all December 9 evidence above intact, workstreams `C2`, `C3`, `C4`, and `C6` now track the 10 December 2026 [pure-Simple runtime, startup and bootstrap decision plan](pure_simple_runtime_startup_bootstrap_plan_2026-12-10.md) and its synchronized [Carbon Review & Replan](pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md) (`b3e6a1b885d`), including the explicit versioned C3 ABI transition (`v1-legacy-rt` → `v2-pure-simple`), target-authoritative `@naked` startup (`release/support.sdn` Linux x86_64 & Windows x64/MSVC), genuine SHS bootstrap with SOSIX process supervision, and dual-baseline `UCB95 <= 1.000` perf/memory/storage gates.

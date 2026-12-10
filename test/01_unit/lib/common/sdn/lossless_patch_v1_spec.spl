@@ -1,0 +1,70 @@
+"""
+## Purpose and audience
+Unit specification and operator manual for `src/lib/common/sdn/lossless_patch_v1.spl` (`std-encoding`), verifying comment/order-preserving SDN structural edits, byte-identical no-op patches, strict validation, and hash-fenced concurrent edit rejection.
+Audience: SDN, configuration, and interface-sync engineers on `release/1.0.0`.
+Requirements covered: REQ-CID-003.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/01_unit/lib/common/sdn/lossless_patch_v1_spec.spl` and `sh scripts/check/sspec-score-seed-lane.shs test/01_unit/lib/common/sdn/lossless_patch_v1_spec.spl`.
+
+## Compatibility and limitations
+Exercises in-memory `sdn_lossless_index_lines_v1`, `sdn_lossless_preview_v1`, `sdn_lossless_plan_v1`, and `sdn_lossless_apply_fenced_v1` over strict SDN documents.
+
+## Verification guidance and troubleshooting
+Any loss of `#` comments, mutation on no-op writes, or acceptance of stale snapshot hashes fails `REQ-CID-003`.
+"""
+# @req REQ-CID-003
+# Lifecycle: doc/01_research/local/conceptual_interface_sdn_sspec_help_config_carbon.md ; doc/03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md ; doc/04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md ; doc/05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md
+# @manual_section: sdn-lossless-patch
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.common.sdn.lossless_patch_v1.{
+    sdn_patch_set_scalar_v1, sdn_patch_insert_child_v1, sdn_patch_remove_key_v1,
+    sdn_lossless_index_lines_v1, sdn_lossless_preview_v1,
+    sdn_lossless_plan_v1, sdn_lossless_apply_fenced_v1
+}
+
+# @step: Preview and apply a lossless scalar patch while preserving comments and unknown fields
+fn verify_lossless_comment_preserving_patch() -> text:
+    val src = "# Header comment\nschema: \"simple.config/v1\"\nexecution:\n  # Keep worker comment\n  jobs: 4  # inline note\n  custom_ext: \"keep-me\"\n"
+    val ops = [
+        sdn_patch_set_scalar_v1("execution.jobs", "8"),
+        sdn_patch_insert_child_v1("execution", "profile", "fast")
+    ]
+    val patched = sdn_lossless_preview_v1(src, ops).unwrap()
+    val noop = sdn_lossless_preview_v1(src, [sdn_patch_set_scalar_v1("execution.jobs", "4")]).unwrap()
+    "has_hdr={patched.contains(\"# Header comment\")};has_inline={patched.contains(\"# inline note\")};has_jobs8={patched.contains(\"jobs: 8\")};has_ext={patched.contains(\"custom_ext: \\\"keep-me\\\"\")};has_prof={patched.contains(\"profile: fast\")};noop_exact={noop == src}"
+
+# @step: Verify hash-fenced apply commits cleanly on matching snapshot and aborts on concurrent edit
+fn verify_fenced_apply_and_remove() -> text:
+    val src = "schema: \"simple.config/v1\"\nexecution:\n  jobs: 4\n  legacy_flag: true\n"
+    val plan = sdn_lossless_plan_v1(src, [sdn_patch_remove_key_v1("execution.legacy_flag")]).unwrap()
+    val ok_out = sdn_lossless_apply_fenced_v1(src, plan).unwrap()
+    val stale_err = match sdn_lossless_apply_fenced_v1(src + "# external edit\n", plan):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): e
+    val lines = sdn_lossless_index_lines_v1(src).unwrap()
+    "removed={!ok_out.contains(\"legacy_flag\")};stale_err={stale_err.starts_with(\"SDN_CONCURRENT_MODIFICATION\")};indexed={lines.len()}"
+
+describe "Lossless Comment-Preserving SDN Patcher":
+    it "preserves comments, ordering, unknown fields, and exact bytes on no-op writes":
+        # @req REQ-CID-003
+        # @capture(exec): lossless patch preview and no-op roundtrip
+        step("Patch an SDN scalar and insert a child key while verifying comments and no-op byte identity")
+        val res = verify_lossless_comment_preserving_patch()
+        expect(res).to_contain("has_hdr=true") # oracle: leading header comment preserved
+        expect(res).to_contain("has_inline=true") # oracle: inline comment preserved
+        expect(res).to_contain("has_jobs8=true") # oracle: targeted scalar updated
+        expect(res).to_contain("has_ext=true") # oracle: unknown extension key preserved
+        expect(res).to_contain("has_prof=true") # oracle: new child scalar inserted
+        expect(res).to_contain("noop_exact=true") # oracle: no-op patch preserves exact original bytes
+
+    it "enforces snapshot fencing on concurrent edits and supports key removal":
+        # @req REQ-CID-003
+        # @capture(exec): snapshot fence conflict and key removal result
+        step("Apply a planned key removal against matching and stale concurrent SDN snapshots")
+        val res = verify_fenced_apply_and_remove()
+        expect(res).to_contain("removed=true") # oracle: targeted key removed cleanly
+        expect(res).to_contain("stale_err=true") # oracle: concurrent edit rejected with SDN_CONCURRENT_MODIFICATION
+        expect(res).to_contain("indexed=4") # oracle: 4 SDN key paths indexed

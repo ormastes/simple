@@ -336,6 +336,12 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
 - Trap: `bin/simple lint` on the seed reports `error[W-ANY-NOTRUN]` ("no check
   worker? set SIMPLE_BINARY") unless `SIMPLE_BINARY=<binary>` is exported; two-arm
   `Option` matches draw `non_exhaustive_match` (same as `project.spl`), left as is.
+- Trap (2026-12-10, broke Stage 2 after #15925): an untyped lambda over a struct
+  field (`decls.any(\d: d.sources.len() > 0)`) fails seed native lowering with
+  `cannot infer field type ... struct 'ANY' field 'sources'`, though the
+  interpreter specs pass. Use an explicit `for` loop (or a typed lambda param) in
+  compiler sources; reproduce with `SIMPLE_BOOTSTRAP=1 SIMPLE_NATIVE_BUILD_RUST=1
+  bin/local/simple native-build --source src/compiler --source src/lib --entry <file> --entry-closure`.
 - Slices 2-5 (2026-11-13, same lane, all unwired): `library_unit_iface_v1.spl`
   (unit source digest; per-module digest = `native_interface_decls_v1` +
   `native_interface_whole_digest_v1`, the body-free carrier — spec proves field
@@ -410,7 +416,19 @@ Stage 1 of `doc/05_design/lib/stdlib/semantic_library_units.md`, §5 items 4-5.
   in a closure with a listed unit; in simple-app the listed route takes library
   owners other than the target only, and the simple-std/compiler hard routes
   apply only while those units are unlisted, so an unclaimed src/lib row is
-  UNOWNED; `build_project` still refuses listed units, no caller, no Linux test;
+  UNOWNED; once any unit lists a src/lib file, EVERY src/lib row must be listed
+  (`std_listed`; no umbrella hard route, no target dir prefix -- Stage 3 target
+  is src/app/simple.sdn; the simple-std umbrella must list the tier __init__
+  facades); a restricted rebuild after a lost sidecar labels the receipt's
+  objects by module so reuse converges; a cross-family sanitize collision
+  (`a.b` / `a_b` -> one `*_a_b.o`; staging is write-once so a reorder swaps
+  contents) is `LIBRARY_UNIT_OBJECT_NAME_COLLISION`; row paths are
+  `path_normalize`d before ownership (`src/app/../lib` = `src/lib`); a target
+  manifest listing a src/lib file is `LIBRARY_UNIT_TARGET_LISTS_STD`;
+  carve-out: in simple-app the primitive-static route (src/lib/{core,pure,math,
+  nogc_async_mut_noalloc}, 14 top-level files, host platform dir) precedes the
+  guard, so strays there never fail UNOWNED (0 gc_* files there, 2026-12-10);
+  `build_project` still refuses listed units, no caller, no Linux test;
   family work only for listed closures, sidecar merged on rebuild and treated as
   absent when it misses an object; `.nofamily` whole-archived, entry/primitive
   objects bypass the filter; simple-app keeps its hard routes for

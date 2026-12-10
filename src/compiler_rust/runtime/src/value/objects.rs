@@ -256,6 +256,81 @@ pub extern "C" fn rt_closure_boundary_facts(closure: RuntimeValue) -> i64 {
     get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure).map_or(0, |p| unsafe { (*p).reserved as i64 })
 }
 
+/// Layout of the boundary-facts word (the compiler's
+/// `mir::LambdaBoundaryFacts::encode` builds it from these): bit `i` =
+/// parameter `i` consumed, bits 11..=14 = arity + 1, bit 15 = fresh result.
+pub const CLOSURE_FACTS_ARITY_SHIFT: u32 = 11;
+pub const CLOSURE_FACTS_ARITY_MASK: i64 = 0xF << CLOSURE_FACTS_ARITY_SHIFT;
+pub const CLOSURE_FACTS_FRESH_RESULT_BIT: i64 = 1 << 15;
+
+/// Todo 1124: the facts of `closure` for a call with `arity` arguments, as a
+/// RUNTIME caller (`rt_array_map`, `rt_array_reduce`, ...) reads them: what
+/// it may free around the call. A closure without facts, or with facts for
+/// another arity, answers "nothing".
+#[derive(Clone, Copy)]
+pub(crate) struct ClosureCallFacts(i64);
+
+impl ClosureCallFacts {
+    pub(crate) fn of(closure: RuntimeValue, arity: usize) -> Self {
+        let word = rt_closure_boundary_facts(closure);
+        let valid = word & CLOSURE_FACTS_ARITY_MASK == (arity as i64 + 1) << CLOSURE_FACTS_ARITY_SHIFT;
+        Self(if valid { word } else { 0 })
+    }
+
+    /// The box passed as parameter `param` never outlives the call.
+    pub(crate) fn consumes(self, param: usize) -> bool {
+        self.0 & (1 << param) != 0
+    }
+
+    /// Every result the closure answers is a box nothing else holds.
+    pub(crate) fn fresh_result(self) -> bool {
+        self.0 & CLOSURE_FACTS_FRESH_RESULT_BIT != 0
+    }
+}
+
+/// Todo 1124: 1 when `closure` -- called right after `rt_closure_new` -- is
+/// owned by no transient scope or session, so nothing but the compiler's
+/// block-end `rt_closure_release_fresh` can free it. The compiler releases
+/// only a closure whose creation answered 1: a scope-owned closure may be
+/// freed by its scope's end mid-block and its address reused by another
+/// object, which a release-time check cannot tell apart.
+#[no_mangle]
+pub extern "C" fn rt_closure_unscoped(closure: RuntimeValue) -> i64 {
+    let is_closure = get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure).is_some();
+    i64::from(is_closure && !super::collections::transient_or_session_heap_live())
+}
+
+/// Todo 1124: free a closure object the compiler proved dead (built by a
+/// `ClosureCreate` whose value is only ever called, never stored, passed or
+/// returned) and whose creation `rt_closure_unscoped` answered 1. Refuses (0)
+/// anything but a registered closure, a closure while a transient scope or
+/// session owns allocations, and a pinned closure (its consumer frees it).
+/// Captured values are not freed.
+#[no_mangle]
+pub extern "C" fn rt_closure_release_fresh(closure: RuntimeValue) -> i64 {
+    let Some(ptr) = get_typed_ptr_mut::<RuntimeClosure>(closure, HeapObjectType::Closure) else {
+        return 0;
+    };
+    if super::collections::transient_or_session_heap_live() {
+        return 0;
+    }
+    if PINNED_CLOSURES.load(std::sync::atomic::Ordering::Acquire) != 0
+        && closure_pins().entries.iter().any(|e| e.addr == ptr as usize)
+    {
+        return 0;
+    }
+    if !super::heap::unregister_heap_ptr_checked_typed(ptr as *mut HeapHeader, HeapObjectType::Closure) {
+        return 0;
+    }
+    unsafe {
+        let size =
+            std::mem::size_of::<RuntimeClosure>() + (*ptr).capture_count as usize * std::mem::size_of::<RuntimeValue>();
+        let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
+        std::alloc::dealloc(ptr as *mut u8, layout);
+    }
+    1
+}
+
 /// Free a heap-allocated closure.
 #[no_mangle]
 pub extern "C" fn rt_closure_free(closure: RuntimeValue) {
@@ -301,6 +376,10 @@ static CLOSURE_PINS: std::sync::Mutex<ClosurePins> = std::sync::Mutex::new(Closu
     releases: 0,
 });
 
+/// Entries in `CLOSURE_PINS` (written under its lock), so the common
+/// "nothing is pinned" case of `rt_closure_release_fresh` takes no lock.
+static PINNED_CLOSURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn closure_pins() -> std::sync::MutexGuard<'static, ClosurePins> {
     CLOSURE_PINS.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -328,7 +407,10 @@ pub extern "C" fn rt_closure_retain(closure: RuntimeValue) -> i64 {
     let mut table = closure_pins();
     match table.entries.iter_mut().find(|e| e.addr == addr) {
         Some(entry) => entry.pins += 1,
-        None => table.entries.push(ClosurePin { addr, pins: 1, orphaned: false }),
+        None => {
+            table.entries.push(ClosurePin { addr, pins: 1, orphaned: false });
+            PINNED_CLOSURES.store(table.entries.len(), std::sync::atomic::Ordering::Release);
+        }
     }
     table.retains += 1;
     1
@@ -352,7 +434,9 @@ pub extern "C" fn rt_closure_release(closure: RuntimeValue) -> i64 {
         table.releases += 1;
         table.entries[index].pins -= 1;
         if table.entries[index].pins == 0 {
-            table.entries.swap_remove(index).orphaned
+            let orphaned = table.entries.swap_remove(index).orphaned;
+            PINNED_CLOSURES.store(table.entries.len(), std::sync::atomic::Ordering::Release);
+            orphaned
         } else {
             false
         }

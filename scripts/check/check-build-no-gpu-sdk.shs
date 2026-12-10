@@ -23,7 +23,7 @@ GPU_LIB_RE='cudart|nvrtc|cublas|cufft|curand|cudnn|nvcuda|libcuda|vulkan-1|libvu
 GPU_ENV_RE='^(CUDA_PATH[A-Z0-9_]*|CUDA_HOME|CUDA_ROOT|HIP_PATH[A-Z0-9_]*|ROCM_PATH|ROCM_HOME|VULKAN_SDK|VK_SDK_PATH)='
 
 # Prints offending GPU library names found in an import listing on stdin.
-gpu_imports() { grep -E 'DLL Name:|NEEDED' | grep -oiE "[A-Za-z0-9_.+-]*($GPU_LIB_RE)[A-Za-z0-9_.+-]*" | sort -u; }
+gpu_imports() { grep -E 'DLL Name:|NEEDED|^[[:space:]]*name .* \(offset [0-9]+\)' | grep -oiE "[A-Za-z0-9_.+-]*($GPU_LIB_RE)[A-Za-z0-9_.+-]*" | sort -u; }
 
 # Prints PATH with GPU SDK directories removed. cuda/vulkan/rocm/nvidia are
 # distinctive enough for a substring match; `hip` is not (shipping, chip-tools,
@@ -52,6 +52,10 @@ selftest() {
     [ "$r" = "2" ] || { echo "selftest: nvcuda/amdhip64 not both flagged ($r)"; st_fail=1; }
     r=$(printf '    DLL Name: KERNEL32.dll\n    DLL Name: WS2_32.dll\n    DLL Name: bcrypt.dll\n' | gpu_imports)
     [ -z "$r" ] || { echo "selftest: clean imports flagged ($r)"; st_fail=1; }
+    r=$(printf '         name /usr/lib/libSystem.B.dylib (offset 24)\n         name @rpath/libvulkan.1.dylib (offset 24)\n' | gpu_imports)
+    [ "$r" = "libvulkan" ] || [ "$r" = "libvulkan.1.dylib" ] || { echo "selftest: Mach-O libvulkan not flagged ($r)"; st_fail=1; }
+    r=$(printf '         name /usr/lib/libSystem.B.dylib (offset 24)\n' | gpu_imports)
+    [ -z "$r" ] || { echo "selftest: clean Mach-O import flagged ($r)"; st_fail=1; }
     r=$(scrub_path '/usr/bin:/c/VulkanSDK/1.4/Bin:/opt/cuda/bin:/opt/rocm/bin:/bin')
     [ "$r" = "/usr/bin:/bin" ] || { echo "selftest: PATH scrub wrong ($r)"; st_fail=1; }
     # Unrelated dirs that merely contain the letters "hip" must survive.
@@ -118,7 +122,7 @@ fi
 objdump_bin=$(command -v llvm-objdump || { [ -n "${NOGPU_TOOLCHAIN_BIN:-}" ] && echo "$NOGPU_TOOLCHAIN_BIN/llvm-objdump"; })
 [ -n "$objdump_bin" ] || { echo "ERROR — nothing was checked (no llvm-objdump for import scan)"; exit 2; }
 "$objdump_bin" -p "$exe" > "$work/imports.txt" 2>&1
-nimports=$(grep -cE 'DLL Name:|NEEDED' "$work/imports.txt")
+nimports=$(grep -cE 'DLL Name:|NEEDED|^[[:space:]]*name .* \(offset [0-9]+\)' "$work/imports.txt")
 [ "$nimports" -gt 0 ] || { echo "ERROR — nothing was checked (import table empty/unreadable)"; exit 2; }
 bad=$(gpu_imports < "$work/imports.txt" | tr '\n' ' ')
 [ -z "$bad" ] || { echo "FAIL — binary links GPU SDK/driver libraries at load time: $bad"; exit 1; }

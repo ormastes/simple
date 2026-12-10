@@ -1,0 +1,116 @@
+"""
+## Purpose and audience
+Unit specification and operator manual for `src/lib/common/structural/cid_config_runtime_v1.spl`, verifying 7-layer precedence, non-bypassable `ConfigAuthorityLockV1`, `secret://` redaction, 100-waiter single-flight coalescing (`1` physical load), cohort leases across staged reloads, `pending_restart`, and idle eviction.
+Audience: Configuration, async runtime, and security engineers on `release/1.0.0`.
+Requirements covered: REQ-CID-008, REQ-CID-009, NFR-CID-006, NFR-CID-009.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/01_unit/lib/common/structural/cid_config_async_runtime_spec.spl`.
+
+## Compatibility and limitations
+Exercises `CidConfigGroupRuntimeV1` deterministic state machine, lease pinning, and redaction without external daemon I/O.
+
+## Verification guidance and troubleshooting
+Any violation of `physical_load_count == 1` across 100 concurrent waiters, unredacted `secret://` output, or authority lock bypass fails `REQ-CID-008`/`REQ-CID-009`.
+"""
+# @req REQ-CID-008
+# @req REQ-CID-009
+# Lifecycle: doc/01_research/local/conceptual_interface_sdn_sspec_help_config_carbon.md ; doc/03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md ; doc/04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md ; doc/05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md
+# @manual_section: cid-config-async-runtime
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.common.structural.cid_types_v1.{CidBundleV1}
+use std.common.structural.cid_sdn_codec_v1.{cid_decode_bundle_sdn_v1}
+use std.common.structural.cid_config_runtime_v1.{
+    ConfigPrecedenceLayerV1, ConfigAuthorityLockV1, ConfigLayerInputV1,
+    ConfigAcquireIntentV1, CidConfigGroupRuntimeV1
+}
+
+fn _cfg_pilot_bundle() -> CidBundleV1:
+    val cid_s = "schema: \"simple.interface/v1\"\nnamespace: \"simple.cfg\"\nschema_version: 1\nconcepts:\n  jobs:\n    id: \"simple.build.jobs\"\n    kind: parameter\n    type: int\n    min: 1\n    max: 1024\n    default_presence: explicit_default\n    default_value: \"4\"\n  token:\n    id: \"caret.auth.token\"\n    kind: parameter\n    type: text\n    secret_ref_only: true\n"
+    val cfg_s = "schema: \"simple.config.schema/v1\"\ngroups:\n  exec:\n    id: \"build.exec\"\n    owner: build\n    load: lazy\n    reload: restart_required\n    depends_on: []\n    items:\n      jobs:\n        id: \"build.exec.jobs\"\n        concept: \"simple.build.jobs\"\n        key: jobs\n  auth:\n    id: \"caret.auth\"\n    owner: caret\n    load: lazy\n    reload: transactional\n    depends_on: []\n    items:\n      token:\n        id: \"caret.auth.token\"\n        concept: \"caret.auth.token\"\n        key: token\n        secret_ref_only: true\n"
+    cid_decode_bundle_sdn_v1(cid_s, "", "", cfg_s).unwrap()
+
+# @step: Exercise 100-waiter single-flight coalescing, lease retention across reload, and idle eviction
+fn verify_single_flight_and_leases() -> text:
+    var rt = CidConfigGroupRuntimeV1.new(_cfg_pilot_bundle(), [])
+    # Simulate 100 concurrent callers attempting first acquire before completion.
+    val first = rt.begin_acquire_group("build.exec")
+    val is_leader = match first:
+        case ConfigAcquireIntentV1.ShouldLoad(g): g == 1
+        case _: false
+    var joined: i64 = 0
+    var i: i64 = 0
+    while i < 99:
+        match rt.begin_acquire_group("build.exec"):
+            case ConfigAcquireIntentV1.JoinInFlight(_): joined = joined + 1
+            case _: pass
+        i = i + 1
+    # Reset back to Unloaded and acquire real lease for reload/eviction test.
+    var rt2 = CidConfigGroupRuntimeV1.new(_cfg_pilot_bundle(), [])
+    var ws1: Dict<text, text> = {}
+    ws1["jobs"] = "8"
+    val lease1 = rt2.acquire_group_with_layers("build.exec", [ConfigLayerInputV1(layer: ConfigPrecedenceLayerV1.WorkspaceProject, values: ws1, duplicate_keys: [])]).unwrap()
+    # Stage reload to 16 -> restart_required keeps active=8, pending_restart=16, retains old leased snap!
+    var ws2: Dict<text, text> = {}
+    ws2["jobs"] = "16"
+    val _gen2 = rt2.stage_reload_group("build.exec", [ConfigLayerInputV1(layer: ConfigPrecedenceLayerV1.WorkspaceProject, values: ws2, duplicate_keys: [])]).unwrap()
+    val retained_while_leased = rt2.retained_snapshot_count("build.exec")
+    val active_val = rt2.active_snapshot("build.exec").unwrap().items[0].effective_value
+    val pending_val = rt2.active_snapshot("build.exec").unwrap().items[0].pending_restart_value
+    rt2.release_lease(lease1)
+    val retained_after_release = rt2.retained_snapshot_count("build.exec")
+    val evicted = rt2.evict_idle_unpinned_groups()
+    val auth_loads = rt2.physical_load_count("caret.auth")
+    "leader={is_leader};joined={joined};loads={rt.physical_load_count(\"build.exec\")};ret_leased={retained_while_leased};ret_rel={retained_after_release};active={active_val};pending={pending_val};evicted={evicted};auth_loads={auth_loads}"
+
+# @step: Verify authority locks cannot be bypassed and secret:// values stay redacted
+fn verify_precedence_lock_and_redaction() -> text:
+    val lock = ConfigAuthorityLockV1(
+        item_id: "build.exec.jobs",
+        has_locked_value: false,
+        locked_value: "",
+        has_min: false,
+        min_int: 0,
+        has_max: true,
+        max_int: 16,
+        forbidden_sources: [],
+        reason: "Org worker ceiling"
+    )
+    var rt = CidConfigGroupRuntimeV1.new(_cfg_pilot_bundle(), [lock])
+    var cli_bad: Dict<text, text> = {}
+    cli_bad["jobs"] = "64"
+    val lock_err = match rt.acquire_group_with_layers("build.exec", [ConfigLayerInputV1(layer: ConfigPrecedenceLayerV1.InvocationOverride, values: cli_bad, duplicate_keys: [])]):
+        case Ok(_): "NONE"
+        case Err(es): es.join(",")
+    var sec_vals: Dict<text, text> = {}
+    sec_vals["token"] = "secret://caret/broker_hmac"
+    val _lease = rt.acquire_group_with_layers("caret.auth", [ConfigLayerInputV1(layer: ConfigPrecedenceLayerV1.WorkspaceProject, values: sec_vals, duplicate_keys: [])]).unwrap()
+    val explain = rt.explain_item_sdn("caret.auth", "caret.auth.token")
+    "lock_blocked={lock_err.contains(\"CONFIG_AUTHORITY_LOCK_VIOLATION\")};redacted={explain.contains(\"[REDACTED:secret_ref]\")};no_raw_secret={!explain.contains(\"broker_hmac\")}"
+
+describe "Grouped Config Runtime and Single-Flight Leases":
+    it "coalesces 100 concurrent acquisitions to 1 physical load and retains leased snapshots across reload":
+        # @req REQ-CID-009
+        # @capture(exec): single-flight waiter coalescing and lease retention metrics
+        step("Run 100 concurrent acquire intents and staged restart_required reload with lease pinning")
+        val out = verify_single_flight_and_leases()
+        expect(out).to_contain("leader=true") # oracle: first caller wins leader load slot
+        expect(out).to_contain("joined=99") # oracle: remaining 99 concurrent callers coalesce
+        expect(out).to_contain("loads=1") # oracle: exactly 1 physical load across 100 callers
+        expect(out).to_contain("ret_leased=2") # oracle: retired snapshot kept while generation 1 lease held
+        expect(out).to_contain("ret_rel=1") # oracle: retired snapshot reclaimed on final lease release
+        expect(out).to_contain("active=8") # oracle: restart_required keeps active runtime value
+        expect(out).to_contain("pending=16") # oracle: candidate value staged as pending_restart
+        expect(out).to_contain("evicted=1") # oracle: idle unpinned group evicted after release
+        expect(out).to_contain("auth_loads=0") # oracle: unrelated group never loaded
+
+    it "enforces non-bypassable authority locks and redacts secret references":
+        # @req REQ-CID-008
+        # @capture(exec): authority lock refusal and redacted explain SDN
+        step("Attempt CLI override above authority max and inspect redacted secret explain output")
+        val out = verify_precedence_lock_and_redaction()
+        expect(out).to_contain("lock_blocked=true") # oracle: authority ceiling cannot be overridden by CLI
+        expect(out).to_contain("redacted=true") # oracle: explain renders [REDACTED:secret_ref]
+        expect(out).to_contain("no_raw_secret=true") # oracle: raw secret ref path never leaked
