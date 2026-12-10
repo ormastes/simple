@@ -467,7 +467,9 @@ link set contains no `gc_*` object.
 
 The compiler (`src/compiler`, 2,968 files) and the app (`src/app`, 4,062
 files) need the same treatment before Stage 3 can pass; their numbered layers
-and sub-apps are the natural units. That partition is not part of this design.
+and sub-apps are the natural units. That partition is not part of this design;
+it is `doc/05_design/lib/stdlib/compiler_app_library_units.md`
+(56 units, 55 populated, gate `check-compiler-app-unit-graph.shs`).
 
 ## 7. Owner decisions
 
@@ -822,3 +824,41 @@ and `<tier>/ref` to `rt-base`, and the 20-line root `io_runtime.spl` facade to
 `composition/provider_publication_owner_v1` (structural). Baseline delta
 against `release/1.0.0`: 44 rows removed, 19 added (those 17 `-> io-sffi`
 rows plus the two `rt_prims` residuals).
+
+**Stage 1 code slices (low/io/ui, 2026-12-10).** Back edges 261 -> 175 on
+top of the facade slice, upward imports stay 139; no row was added (86
+removed). By code, 48 rows (low 12, io 15, ui 21): a symbol moves to the unit
+that owns its meaning, or an unused import goes (scalar UTF-8 decode and the
+AES S-box table into core, `CodecError` into compress, `DamageRect` into
+ui-model, the web_ui DOM contract and logger, the ProcessingIR artifact
+contract into gpu, retained flat ZIP beside `retained_file`, wall clock and
+env reads below io, dbfs id-list helpers into the store). By re-home, 38 rows
+from 22 map lines (low 8 from 5, io 2 from 3, ui 28 from 14), each admitted on
+its header's meaning, not on row count. `script_host/script_compile_config`
+-> exec is re-admitted: it was among the 22 dropped above, but its header and
+design doc make it the background script compilation and packed-library
+cache policy, the same family as `script_trust` (already exec); its importers
+are the four `script_cache` files and it imports no web code. Three lines
+pass only with a partner (kernel_plugin `contracts` + `status` beside `ids`,
+both tiers of `fs/nvfs`, both tiers of `render_scene/engine2d_executor`).
+Dropped on review (Fable, 2026-12-10), 5 rows restored: the sync
+`kernel_plugin/{generation,status}` -> rt-base pair (two files picked out of
+the kernel-plugin registry for one `sffi/dynlib_generation_v1` importer, 3
+rows) and `cuda/peer` -> io-sffi (one CUDA driver binding picked out of the
+gpu `cuda` directory, 1 row) fit by count; and `paint_chunk_rasterizer` keeps
+`oracle_fill_const` (its header names the scalar oracle as ground truth, so
+a local copy of the store loop is not an ownership fix, 1 row). Not applied:
+`platform_measurement_observation` -> crypto (a neutral measurement contract
+that crypto only consumes) and `sosix/network`, `secure_temp_dir` -> rt-base
+(weak by meaning). Residual 175. Before the facade slice the same tree left
+200: 138 ordinary rows the lanes left (low 46, io 84, ui 8: io wraps that
+follow async/net order, host-adapter dispatch, real skia/font dependencies,
+and the `tls/hkdf` + `key_schedule` imports of `src.os.crypto` that the
+checker resolves to appfw, a gate resolution bug), 31 in the `io_runtime`
+cycle, 15 facade rows, 16 of units leaving `src/lib`; the facade slice takes
+a net 25 off that (44 removed, 19 added), and the per-reason split of those
+25 was not re-derived. By source unit the 175 are io-sffi 29, rt-base 23,
+encoding 18, host-adapters 17, net 16, core 15, io-fs 11, sosix 10, others
+36; 50 rows point at io-sffi, 20 of them at `io_runtime`. `std.sffi.wall_clock`
+and `nogc_sync_mut/rt_prims` (both rt-base) now each wrap
+`rt_time_now_unix_micros`; merging the two is a follow-up.
