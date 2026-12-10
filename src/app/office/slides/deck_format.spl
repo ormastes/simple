@@ -40,11 +40,18 @@
 # first and the last `"`. A slide with no title/body content line is written
 # with an `@slide:` marker line so it is kept on reload (a section with no
 # content and no marker — e.g. a stray trailing `---` — is still skipped).
+# On-slide element builds (the animation pane order) are one line per step:
+#   @build: <target_id> <effect> <category> <trigger> <duration_ms> <delay_ms>
+# in sequence order. A deck without `@build:` lines loads with no builds.
+# Text fields are escaped (`_encode_build_field`: `%-` empty, `%25 %20 %09
+# %0A %0D`), so any field round-trips; malformed lines are listed by
+# `deck_build_problems`.
 # Directive lines are not treated as title/body content. An empty transition
 # (the directive line absent) means "no transition"; an absent or `title-body`
 # layout tag means the default title+body arrangement.
 
 use app.office.slides.slide.{Slide, SlideElement, SlideLayout, blank_slide, add_text_box, add_slide_element, SlideElementKind}
+use app.office.slides.anim_sequence.{AnimSequence, AnimStep, anim_step_new}
 
 val _NOTES_PREFIX = "@notes:"
 val _TRANSITION_PREFIX = "@transition:"
@@ -52,6 +59,7 @@ val _LAYOUT_PREFIX = "@layout:"
 val _GEOM_PREFIX = "@geom:"
 val _NOTES_TEXT_PREFIX = "@notes-text:"
 val _SLIDE_MARKER = "@slide:"
+val _BUILD_PREFIX = "@build:"
 
 # =========================================================================
 # Bullet helpers (shared with pptx export and html render)
@@ -334,7 +342,8 @@ fn parse_deck(content: text) -> [Slide]:
                 elements: _apply_geometry(s.elements, all_lines),
                 notes: notes,
                 background: s.background,
-                transition: transition
+                transition: transition,
+                builds: _extract_builds(all_lines)
             )
 
             slides.push(s)
@@ -344,10 +353,12 @@ fn parse_deck(content: text) -> [Slide]:
 
 fn _rstrip(line: text) -> text:
     """Strip trailing whitespace only, preserving leading bullet indentation."""
-    var end = line.len()
+    # Byte offsets throughout: `slice` is byte-indexed, so a code-point
+    # `len()` end would cut the last bytes of any non-ASCII line.
+    var end = line.byte_len()
     while end > 0:
-        val ch = line.slice(end - 1, end)
-        if ch == " " or ch == "\t" or ch == "\r":
+        val b = line.byte_at(end - 1)
+        if b == 32 or b == 9 or b == 13:
             end = end - 1
         else:
             break
@@ -376,13 +387,121 @@ fn _extract_directive(lines: [text], prefix: text) -> text:
 
 fn _strip_directives(lines: [text]) -> [text]:
     """Remove `@layout:` / `@notes:` / `@notes-text:` / `@transition:` /
-    `@geom:` / `@slide:` directive lines, leaving title/body content lines."""
+    `@geom:` / `@slide:` / `@build:` directive lines, leaving title/body
+    content lines."""
     var out: [text] = []
     for line in lines:
         val t = line.trim()
-        if not (t.starts_with(_NOTES_PREFIX) or t.starts_with(_NOTES_TEXT_PREFIX) or t.starts_with(_TRANSITION_PREFIX) or t.starts_with(_LAYOUT_PREFIX) or t.starts_with(_GEOM_PREFIX) or t.starts_with(_SLIDE_MARKER)):
+        if not (t.starts_with(_NOTES_PREFIX) or t.starts_with(_NOTES_TEXT_PREFIX) or t.starts_with(_TRANSITION_PREFIX) or t.starts_with(_LAYOUT_PREFIX) or t.starts_with(_GEOM_PREFIX) or t.starts_with(_SLIDE_MARKER) or t.starts_with(_BUILD_PREFIX)):
             out.push(line)
     out
+
+fn _extract_builds(lines: [text]) -> AnimSequence:
+    """Build steps from `@build: <target> <effect> <category> <trigger> <dur> <delay>`
+    lines, in file order. A malformed line yields no step here; it is
+    reported by `deck_build_problems`."""
+    var steps: [AnimStep] = []
+    for line in lines:
+        val t = line.trim()
+        if t.starts_with(_BUILD_PREFIX):
+            if val step = _parse_build_line(t):
+                steps.push(step)
+    AnimSequence(steps: steps)
+
+fn _parse_build_line(t: text) -> AnimStep?:
+    """One trimmed `@build:` line -> step; None when it does not have six
+    tokens, integer timings, and validly encoded text fields."""
+    var toks: [text] = []
+    for part in t.slice(_BUILD_PREFIX.byte_len(), t.byte_len()).trim().split(" "):
+        if part != "":
+            toks.push(part)
+    if toks.len() != 6 or not _is_int_token(toks[4]) or not _is_int_token(toks[5]):
+        return None
+    var fields: [text] = []
+    var i = 0
+    while i < 4:
+        if val f = _decode_build_field(toks[i]):
+            fields.push(f)
+        else:
+            return None
+        i = i + 1
+    Some(anim_step_new(fields[0], fields[1], fields[2], fields[3], toks[4].to_i32(), toks[5].to_i32()))
+
+fn deck_build_problems(content: text) -> [text]:
+    """One `line <n>: malformed @build: line: <text>` entry (1-based line of
+    `content`) per `@build:` line parse_deck cannot turn into a step, so a
+    load never drops a build silently."""
+    var out: [text] = []
+    var n = 1
+    for line in content.split("\n"):
+        val t = line.trim()
+        if t.starts_with(_BUILD_PREFIX):
+            if _parse_build_line(t).is_none():
+                out.push("line {n}: malformed @build: line: {t}")
+        n = n + 1
+    out
+
+# Build text fields are written as one space-free token: `%-` is the empty
+# field; `%`, space, tab, LF and CR are written `%25` `%20` `%09` `%0A` `%0D`.
+# Every other byte (non-ASCII included) is written as is.
+fn _encode_build_field(s: text) -> text:
+    if s == "":
+        return "%-"
+    val n = s.byte_len()
+    var out = ""
+    var run = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        var esc = ""
+        if b == 37:
+            esc = "%25"
+        elif b == 32:
+            esc = "%20"
+        elif b == 9:
+            esc = "%09"
+        elif b == 10:
+            esc = "%0A"
+        elif b == 13:
+            esc = "%0D"
+        if esc != "":
+            out = "{out}{s.slice(run, i)}{esc}"
+            run = i + 1
+        i = i + 1
+    "{out}{s.slice(run, n)}"
+
+fn _decode_build_field(tok: text) -> text?:
+    """Inverse of `_encode_build_field`; None on an unknown `%` escape."""
+    if tok == "%-":
+        return Some("")
+    val n = tok.byte_len()
+    var out = ""
+    var run = 0
+    var i = 0
+    while i < n:
+        if tok.byte_at(i) == 37:
+            if i + 3 > n:
+                return None
+            val code = tok.slice(i + 1, i + 3)
+            var ch = ""
+            if code == "25":
+                ch = "%"
+            elif code == "20":
+                ch = " "
+            elif code == "09":
+                ch = "\t"
+            elif code == "0A":
+                ch = "\n"
+            elif code == "0D":
+                ch = "\r"
+            else:
+                return None
+            out = "{out}{tok.slice(run, i)}{ch}"
+            i = i + 3
+            run = i
+        else:
+            i = i + 1
+    Some("{out}{tok.slice(run, n)}")
 
 fn _has_slide_marker(lines: [text]) -> bool:
     for line in lines:
@@ -708,5 +827,7 @@ fn _slide_content_lines(slide: Slide) -> [text]:
             lines.push("{_NOTES_PREFIX} {slide.notes}")
     if slide.transition != "":
         lines.push("{_TRANSITION_PREFIX} {slide.transition}")
+    for b in slide.builds.steps:
+        lines.push("{_BUILD_PREFIX} {_encode_build_field(b.target_id)} {_encode_build_field(b.effect)} {_encode_build_field(b.category)} {_encode_build_field(b.trigger)} {b.duration_ms} {b.delay_ms}")
 
     lines

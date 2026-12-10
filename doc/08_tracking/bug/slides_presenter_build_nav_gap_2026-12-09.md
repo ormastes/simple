@@ -1,7 +1,37 @@
 # Slides presenter: build navigation, reorder, transition easing missing (2026-12-09)
 
-Status: open (feature gaps) — two adjacent defects fixed in the same change.
+Status: open (gap 4 only) — gaps 1-3 closed 2026-12-09 on branch
+`work/gap-slides-build-nav-20261209`; two adjacent defects fixed earlier.
 Lane: WP-14 Slides slice, branch `work/wp14-slides-nav-20261209`.
+
+## Closed 2026-12-09 (gaps 1-3)
+
+- `Slide.builds: AnimSequence` (default empty, `src/app/office/slides/slide.spl`);
+  every copy helper carries it; `set_slide_builds` added.
+- Deck format persists builds as `@build: <target> <effect> <category> <trigger> <dur> <delay>`
+  lines (`deck_format.spl` `_extract_builds` / `_slide_content_lines`); old decks load with 0 builds.
+- `SlidesApp.build_step` + `present_next` / `present_prev` (steps through onClick
+  groups, prev from step 0 -> previous slide's last step, clamps at both ends);
+  `delete_slide` keeps the shown slide (shifts index) or restarts at step 0 when it
+  is the shown slide deleted; `move_slide(from, to)` with range checks, active
+  follows its slide.
+- `office_api.spl` reports `animation_builds` as dropped on pptx save (no `<p:timing>` writer).
+- Spec: `test/01_unit/app/office/slides/slides_build_nav_spec.spl` — 0/11 before,
+  11/11 after on the seed; sabotage (prev lands at step 0) turns
+  `steps_back_into_the_previous_slides_last_build...` red.
+- Review fix: `@build:` text fields are escaped (`%-` empty, `%25 %20 %09 %0A %0D`),
+  so newline injection (2 slides -> 3) and space/empty loss are closed; malformed
+  `@build:` lines are listed by `deck_build_problems(content)` (deck parsing had
+  no diagnostic channel). Also fixed `_rstrip` (`deck_format.spl`), which mixed
+  code-point `len()` with byte `slice` and cut the last bytes of every non-ASCII
+  deck line on load. Specs: "keeps_a_newline_in_a_build_field_from_injecting_deck_structure",
+  "round_trips_spaces_empty_fields_percent_and_non_ascii_exactly",
+  "reports_each_malformed_build_line_on_load",
+  "keeps_the_last_bytes_of_non_ascii_deck_lines_on_load" (15/15; sabotaging the
+  `\n` escape turns the injection spec red).
+- Known limits: `parse_deck` reassigns slide ids positionally (`slide1..N`) on
+  load; pptx import/export of builds absent; `macro_open_deck` does not yet
+  surface `deck_build_problems`.
 
 ## Fixed in this change
 
