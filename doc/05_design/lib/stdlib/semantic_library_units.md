@@ -629,3 +629,12 @@ directly under a tier, or a non-tier directory directly under `src/lib`.
 - `std-lsp`: lsp 102, notebook 15
 - `std-enterprise`: payment 26, enterprise_store 6, enterprise_sale 5, enterprise_session 4, enterprise_finance 4, enterprise_booking 3, enterprise_channel 3, enterprise_hcm 3, enterprise_outbox 3, enterprise_payment 3, enterprise_procurement 3, enterprise_restaurant 3, enterprise_assets 2, enterprise_crm 2, enterprise_expense 2, enterprise_fulfillment 2, enterprise_fx 2, enterprise_gl 2, enterprise_inventory 2, enterprise_loyalty 2, enterprise_manufacturing 2, enterprise_notifications 2, enterprise_pricing 2, enterprise_project 2, enterprise_quality 2, enterprise_returns 2, enterprise_storefront 2, enterprise_subscription 2, enterprise_support 2, enterprise_tax 2, enterprise_transfer 2, enterprise_warehouse 2
 - `std-wine`: <tier>/*.spl 87
+
+**Stage 1 re-homing (2026-12-10).** Single files are reassigned by the
+"Stage 1 re-homing" section of `scripts/check/lib_unit_graph/unit_map.txt`,
+which sits above rules 1-9 and overrides them; no file moves on disk. Slice 1
+re-homes 38 files with 34 lines (each removes 3 or more back edges, or is the
+tier twin of such a file) and takes the baseline from 594 to 442 back edges.
+Every line was admitted only if no back-edge row of a new label appears
+(a surviving back edge of a moved file keeps its `A -> B` row). Files of the
+units that leave `src/lib` (decision 2) are not re-homed and are not targets.
