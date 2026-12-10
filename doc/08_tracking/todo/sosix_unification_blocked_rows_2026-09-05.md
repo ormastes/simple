@@ -50,3 +50,15 @@ at the code site where the work lands.
 # TODO: (sosix startup-ab) re-run check-startup-size-performance-audit.shs on a host where its Simple probe rows do not exit 127, and diff against doc/09_report/startup_size_performance_audit_2026-05-27.md
 
 # TODO: (sosix A5) drop the one-line `export use` shims for aliased re-exports once the compiler accepts `export use ... as`; until then every shim in src/os/sosix/core re-exports without renaming
+
+
+## 2026-12-09 Apple M4 Verification (`work/mac-fix-bugs-20261209`)
+
+- **Darwin async & process live selfchecks (all `EXIT=0`):**
+  - `sh test/01_unit/runtime/async_macos_kqueue_driver_test.shs` -> `async_macos_kqueue_driver_test: PASS`.
+  - `runtime_process_observation_v4_darwin_live_selfcheck.c` (compiled with `-Wno-deprecated-declarations` for macOS 26.0 SDK `posix_spawn_file_actions_addfchdir_np` deprecation) -> `runtime_process_observation_v4_darwin_live_selfcheck: PASS`.
+  - `runtime_process_submission_admission_v5_darwin_selfcheck.c` (`-Wno-deprecated-declarations`) -> `EXIT=0`.
+  - `runtime_process_darwin_pin_selfcheck.c` (`-Wno-deprecated-declarations`) -> `runtime_process_darwin_pin_selfcheck: PASS`.
+  - `darwin_thread_code_dispatch_test.c` -> `darwin_thread_code_dispatch: PASS`.
+- **Interpreter boundary note:** `test/03_system/check/sosix_darwin_broker_admission_spec.spl` fails in the Dec 7 prebuilt interpreter on `unbound extern function: rt_process_run` (`EXIT=1`).
+- **Recommendation:** Row `411` (`sosix C5` Darwin kqueue provider) is already `closed`; keep parent TODO `187` `open` (cross-platform) for the remaining Linux/QEMU/disassembly rows (`188-192, 410, 412`).

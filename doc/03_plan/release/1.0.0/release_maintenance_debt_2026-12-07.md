@@ -75,3 +75,22 @@ Phase 1 source-only batch 80: 80 exact further removals (317 cumulative pinned r
     - **P3**: `53` open, `89` `wait-verify`, `8` `blocked`, `1` `fixing`, `196` `fixed`, `309` `closed`, `11` `verified`, `3` `closed-obsolete`, `6` `resolved-duplicate`, `1` `resolved-disappeared`.
   - Aggregate `doc/08_tracking/bug/bug_db.sdn` (`1,425` `bugs_active` + `1,508` `bugs` valid): `0` open P0 (`10` `fix-implemented-verification-pending`, `27` `fixed`, `5` `verified`), `20` open P1 (`132` `fix-implemented-verification-pending`, `1` `fix-in-progress-verification-pending`, `3` `verification-pending`, `1` `deferred`, `274` `fixed`, `196` `closed`, `61` `verified`).
   - Phase 2 remains `TRACKER-PARTIAL-RUNTIME-HELD` pending current-source native runtime qualification and closure of the 2 open P1 shards.
+
+### Wave N+8 Sync Checkpoint (TODO #952 / #953, 2026-12-10 on `4c8ed200958`)
+
+- **#952 (DB integrity & TODO sync)**:
+  - `sh scripts/check/check-tracking-db-unique-ids.shs`: `PASS — 4226 row(s) checked across 2 table(s), 0 duplicate ids` (the PR `#15744` stem mismatch was repaired by PR `#15763` `88220437ce3`).
+  - `sh scripts/check/bug-db-shard.shs check`: `PASS — 1262 shard(s) checked, 0 offenders`.
+  - `sh scripts/check/check-sdn-crc32-sealed.shs --rev HEAD`: `PASS` (`0` stale).
+  - `doc/08_tracking/todo/todo_db.sdn`: `889` valid rows — `490` `closed` (`1` P0, `60` P1, `214` P2, `215` P3), `143` `open` (`2` P0, `30` P1, `30` P2, `81` P3), `256` `blocked` (`3` P0, `103` P1, `104` P2, `45` P3, `1` N2). Newly closed after verification: `#338` (PR `#15775`, `52/52` + `3/3` + `7/7` PASS) and `#499` (PR `#15779`, `31/31` + `4/4` PASS).
+  - Synced Wave N+7/N+8 progress across `#339` (`#15767`), `#408` (`#15779`), `#501` (`#15774`), `#663` (`#15775`), `#760` (`#15849`), `#761` (`#15770`), `#782`/`#784`–`#786` (`#15765`), `#795` (`#15849`), `#895`/`#910`/`#911` (`#15761`), `#923` (`#15775`), `#1099` (`#15770`).
+  - Phase 1 pinned registration ledger remains `PARTIAL-MERGED` (`337/1,102` merged, `765` remaining).
+- **#953 (Bug DB totals via `sh scripts/check/bug-db-shard.shs count` on `4c8ed200958`)**:
+  - Aggregate `TOTAL` (`bugs` + `bugs_active`):
+    - **P0**: `0` open (`7` `fix-implemented-verification-pending`, `31` `fixed`, `5` `verified`).
+    - **P1**: `3` open, `148` `fix-implemented-verification-pending`, `26` `wait-verify`, `4` `fixing`, `1` `deferred`, `337` `fixed`, `201` `closed`, `66` `verified`, `1` `cannot_reproduce`, `1` `closed-obsolete`, `4` `resolved-disappeared`, `1` `resolved-duplicate`, `2` `verification-pending`, `1` `workaround`, `1` `invalid`.
+    - **P2**: `45` open, `192` `fix-implemented-verification-pending`, `136` `wait-verify`, `4` `blocked`, `15` `fixing`, `469` `fixed`, `342` `closed`, `36` `verified`, `17` `closed-obsolete`, `13` `resolved-disappeared`, `3` `resolved-duplicate`, `1` `superseded`, `1` `verification-pending`, `1` `invalid`.
+    - **P3**: `152` open, `14` `fix-implemented-verification-pending`, `87` `wait-verify`, `8` `blocked`, `7` `fixing`, `463` `fixed`, `458` `closed`, `12` `verified`, `4` `closed-obsolete`, `6` `resolved-disappeared`, `8` `resolved-duplicate`.
+    - **Important**: `1` `fix-implemented-verification-pending`, `1` `fixed`.
+  - Landed Wave N+8 PRs: `#15811` (W8-4 CoreLexer/nested JSON), `#15849` (W8-7 `#760`/`#795`), `#15858` (W8-3 undeclared imports & census), `#15860` (W8-6 15 UTF-8 byte scanners), `#15861` (W8-2 `VisibilityChecker`), `#15862` (W8-9 6 unit specs & shard), `#15903` (W8-8 8 wait-verify bug shards), `#15906` (W8-5 5 `pipeline::native_project::tests` fixes & triage shard).
+  - Phase 2 remains `TRACKER-PARTIAL-RUNTIME-HELD` awaiting current-source native runtime qualification and remaining open P1/P2 closures.

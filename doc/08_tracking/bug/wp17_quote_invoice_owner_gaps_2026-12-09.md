@@ -1,6 +1,6 @@
 # WP-17 quote -> invoice: steps with no owner (2026-12-09)
 
-Status: OPEN (order tax, multi-line invoice and invoice numbering closed 2026-12-09; quote/partial-payment open). Lane: WP-17 business slice ("End-to-end CRM -> quote ->
+Status: OPEN (order tax, multi-line invoice and invoice numbering closed 2026-12-09; single-line quote closed 2026-12-10; multi-line quote accept/partial-payment open). Lane: WP-17 business slice ("End-to-end CRM -> quote ->
 invoice/order through qualified DB").
 
 ## What exists (probed green)
@@ -49,6 +49,35 @@ invoice/order through qualified DB").
    (`it "an order in an unknown jurisdiction is refused ..."`); the jurisdiction
    is stored on the order's `created` event (`sale_order_jurisdiction`) and a
    same-key replay posts nothing (`it "a replayed taxed order ..."`).
+
+6. No quote entity (2026-12-10). New owner `enterprise_sale/quote.spl`:
+   revisioned quote records (lines: sku, qty, catalog unit price in minor
+   units, jurisdiction, rate frozen at entry); states draft -> sent ->
+   accepted | rejected, `expired` derived from a caller-passed epoch (no wall
+   clock); lines only on a draft, `quote_revise` opens revision n+1 and marks
+   n `superseded` (rows never rewritten); `quote_accept` books through the
+   existing `sale_place_order_taxed` under order id `<quote>-R<rev>` and the
+   deterministic order key `quote-accept:<quote>:r<rev>`, so a second accept
+   (any key) or a retry after a crash between order and accept event returns
+   the same order; price/rate drift since entry is denied `conflict`; line
+   net and totals are overflow-checked. RBAC reuses `role_allows(..,
+   "sale.order.place")` (foundation not edited). Repro:
+   `test/01_unit/lib/nogc_sync_mut/enterprise_quote_spec.spl` (red before:
+   no module; 6/6 green) — `it "an accepted quote books an order whose
+   receivable equals the quote total"` (AR 6492 = quote gross);
+   generalization `it "a quote at another rate and a two-line quote ..."`
+   (9319; 14747 + 1064 = 15811). Sabotage (drop the draft-only rung and the
+   already-accepted rung) -> 2 failed, restored -> 6/6.
+   Review fix (PR #15821): the derived order key shared the caller-controlled
+   idempotency namespace, so a prior command under `quote-accept:<q>:r<rev>`
+   made `sale_place_order_taxed` replay it and the quote was marked accepted
+   with no order, receivable or reservation. `quote_accept` now requires the
+   result to name `<q>-R<rev>` and the order to exist with the quoted
+   jurisdiction, else `conflict` (quote stays sent). Repro: `it "an accept
+   whose order key was already used elsewhere ..."` (red, then green 7/7;
+   sabotage of the check -> 1 failed). Every quote write is now checked and
+   rolled back on failure; amounts use the 2^60 - 1 ceiling of sales_invoice
+   (new probe: 1e15 x 1999 fits i64 but is refused).
 
 4. Multi-line invoice + gap-free numbering (closed 2026-12-09). New owner
    `enterprise_sale/sales_invoice.spl`: `sale_issue_invoice(..., jurisdiction,
@@ -101,7 +130,10 @@ invoice/order through qualified DB").
 
 | Gap | Where it would live | Probe | Unblock condition |
 |-----|--------------------|-------|-------------------|
-| no quote entity | none (grep `quote` in `src/lib/nogc_sync_mut/enterprise_*`: 0 owners) | not probeable: no API | a sales-document owner with quote lines + accept + edit-after-accept refusal |
+| multi-line quote cannot be accepted | `enterprise_sale/quote.spl` `quote_accept`, the `lines.len() != 1` rung (denies `invalid-record`) | RED, `@tag:in-development`: `enterprise_quote_multiline_accept_spec.spl` (AR 15811 expected) | a multi-line ORDER path (`sale_issue_invoice` is multi-line but invoice-only: no order row, no stock reservation); then `quote_accept` places one order for all lines |
+| a squatted order id blocks accept | `quote_accept` books order `<q>-R<rev>`; a caller who already placed an order under that id makes `sale_place_order_taxed` deny `invalid-record`, so the quote can never be accepted | not probed (record only) | an order-number allocator owned by the order path |
+| no reprice path after price/rate drift | `quote_accept` denies `conflict` when catalog price or tax rate changed since entry; revising copies the stale frozen price | not probed (record only) | `quote_revise` (or a reprice command) re-reads catalog price and rate into the new revision |
+| customer-side accept not modelled | `quote_accept` is gated by the seller role (`sale.order.place`); no customer actor/portal | not probed (record only) | a customer identity + action in the RBAC registry |
 | invoice lines carry no discount / not linked to a quote or order | `sales_invoice.spl` `SaleInvoiceLine` (no discount field, no source quote/order id); no stock reservation | not probeable: no quote | quote owner; invoice built from an accepted quote with `pricing_percent_discount` per line, totals equal to the quote |
 | invoice unit price not checked against the catalog | `sale_issue_invoice` (`sales_invoice.spl`) uses `sale_product_price` only as an existence check; any `unit_cents > 0` is accepted | not probed (record only, review P2) | a pricing policy (catalog price, or catalog price minus an authorized discount) checked before the UoW |
 | no dedicated invoice role action | `sale_issue_invoice` gates on `role_allows(role, "sale.order.place")`; every role that may place orders can issue invoices, so a role that may place orders but must not invoice (e.g. a cashier) cannot be expressed (`foundation.spl:92 role_allows`) | not probed (record only, review P2) | a `sale.invoice.issue` action in the foundation role table (needs the foundation ADR) |

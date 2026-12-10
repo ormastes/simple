@@ -6650,6 +6650,7 @@ static int rt_pin_launch_libs_for_fd(int executable_fd, RtPinLaunchLibs* out) {
 #include "platform/spl_win_utf16_private.h"
 #include "platform/windows_batch_args_private.h"
 #include "platform/windows_program_resolve_private.h"
+#include "platform/win_crash_mode_private.h"
 #include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -6984,6 +6985,7 @@ static bool owned_win_run_bounded_impl(const char* cmd, const char* const* argv,
 
     /* CREATE_SUSPENDED so the child is inside the job before it can fork any
      * grandchild that would otherwise escape the bound. */
+    rt_win_suppress_crash_modal();
     if (!CreateProcessW(wapp, wcmdline, NULL, NULL, TRUE,
                         EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
                         NULL, NULL, &si.StartupInfo, &pi)) {

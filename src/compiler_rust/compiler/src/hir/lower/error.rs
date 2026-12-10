@@ -11,6 +11,12 @@ use super::memory_warning::{MemoryWarningCode, MemoryWarningCollector};
 /// `jit_failure_must_propagate`), so `simple run` exits non-zero.
 pub const LOWERING_TYPE_ERROR_TAG: &str = "error[E1003]";
 
+/// Text of the E1003 Optional-vs-bare equality verdict (`T? == T`, owner
+/// decision 2026-12-09). The run driver looks for it when it type-checks the
+/// statements that only the interpreter runs (exec_core.rs
+/// `reject_option_vs_bare_eq_in_interpreted_code`).
+pub const OPTION_VS_BARE_EQ_MARKER: &str = "cannot compare an optional `";
+
 /// Render the declared-field hint for `CannotInferFieldType`.
 ///
 /// Returns the empty string when nothing is known, so the field-ACCESS path

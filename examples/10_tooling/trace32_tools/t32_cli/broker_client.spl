@@ -15,6 +15,7 @@ use app.cli_debug.debug_bg_cli_v1.{owner_script_for_exe}
 use app.debug_broker.state.{SessionRecordV1}
 use app.debug_broker.transport.{broker_config, broker_call, broker_read_incarnation}
 use app.debug_broker.registry.{registry_root}
+use app.debug_broker.task_selection.{task_selection_publish}
 use app.mcp_t32.session_worker.{t32_pick_op_core}
 
 fn is_mutation_op(op: text) -> bool:
@@ -72,6 +73,14 @@ fn probe_reattach_hint(r: BrokerReplyV1) -> text:
         Some(rec): "simple t32 --session {qualified_id_format(rec.id)} status  (retries the probe and reattaches)"
         None: "retry simple t32 status once the probe is reachable"
 
+# The shared owner words hints for the debug CLI (`simple debug observe|wait <qid> ...`);
+# a T32 session is driven by `simple t32`, so those hints are re-targeted here.
+pub fn t32_hint(hint: text) -> text:
+    val words = hint.split(" ")
+    if words.len() >= 4 and words[0] == "simple" and words[1] == "debug" and (words[2] == "observe" or words[2] == "wait"):
+        return "simple t32 --session {words[3]} status"
+    hint
+
 # (text, exit code). Only Ok exits 0.
 pub fn t32_broker_render(r: BrokerReplyV1) -> (text, i64):
     var out = "status={status_name(r.status)}"
@@ -84,7 +93,7 @@ pub fn t32_broker_render(r: BrokerReplyV1) -> (text, i64):
     if is_probe_disconnected(r.status):
         out = out + "\nNext: {probe_reattach_hint(r)}"
     elif r.next_hint != "":
-        out = out + "\nhint: {r.next_hint}"
+        out = out + "\nhint: {t32_hint(r.next_hint)}"
     (out, if is_ok(r.status): 0 else: 1)
 
 fn stop_gen_of(r: BrokerReplyV1) -> i64:
@@ -246,13 +255,19 @@ pub fn t32_broker_open(daemon: text, args: [text], core: text) -> (text, i64):
     val req = broker_request_v1(rid, "launch", daemon, "", 0, core, 0, 0, 30000, wire)
     val cfg = broker_config(root, daemon)
     val inc = broker_read_incarnation(cfg)
-    val reply = broker_call(cfg, req, 30000)
-    t32_broker_launch_render(t32_open_after_call(reply, daemon, inc, is_daemon_running(cfg.lock_path), broker_read_incarnation(cfg)))
+    val reply = t32_open_after_call(broker_call(cfg, req, 30000), daemon, inc, is_daemon_running(cfg.lock_path), broker_read_incarnation(cfg))
+    # R16: a successful open becomes the task selection, like a `simple debug --bg` launch.
+    if is_ok(reply.status):
+        match reply.record:
+            Some(rec):
+                val _pub = task_selection_publish(root, qualified_id_format(rec.id))
+            None: ()
+    t32_broker_launch_render(reply)
 
 pub fn t32_broker_open_run(daemon: text, args: [text], core: text) -> i64:
     val shown = t32_broker_open(daemon, args, core)
     print shown.0
     shown.1
 
-export t32_pick_op_core, t32_broker_target, t32_broker_op_for, t32_broker_request, t32_broker_render, t32_broker_run, t32_broker_exec
+export t32_hint, t32_pick_op_core, t32_broker_target, t32_broker_op_for, t32_broker_request, t32_broker_render, t32_broker_run, t32_broker_exec
 export t32_owner_gate, t32_after_call, t32_open_after_call, t32_broker_is_open, t32_broker_launch_payload, t32_broker_launch_render, t32_broker_open, t32_broker_open_run

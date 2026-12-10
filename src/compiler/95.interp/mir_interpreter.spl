@@ -465,11 +465,8 @@ impl MirInterpreter:
                     case Bool(v): if v: 1 else: 0
                     case _: self._eval_const(value)  # Lane C8: aggregates/strings materialise like execute_const (was a silent 0)
 
-    me set_function_table(table: {text: MirFunction}):
-        """Set the function table for cross-function calls."""
-        if self.debug_enabled:
-            debug("interp", "Setting function table ({table.keys().len()} functions)")
-        self.function_table = table
+    me _invalidate_call_caches():
+        """Invalidate cached callee lookup and ExecIR encodings after table change."""
         # Invalidate the direct-call cache: entries may have changed.
         self.cached_call_name = ""
         self.cached_call_fn = None
@@ -481,6 +478,70 @@ impl MirInterpreter:
         self.execir_fast_h1 = 0
         self.execir_fast_h2 = 0
         self.execir_fast_memo = None
+
+    me set_function_table(table: {text: MirFunction}):
+        """Set the function table for cross-function calls."""
+        if self.debug_enabled:
+            debug("interp", "Setting function table ({table.keys().len()} functions)")
+        self.function_table = table
+        self._invalidate_call_caches()
+
+    me register_function(func: MirFunction):
+        """Register or hot-replace a single function in the canonical index."""
+        self.function_table[func.name] = func
+        self._invalidate_call_caches()
+
+    me replace_function_table_checked(table: {text: MirFunction}, compile_ok: bool) -> bool:
+        """Atomically replace the canonical function table only when compilation succeeded."""
+        if not compile_ok or table.keys().len() == 0:
+            return false
+        self.set_function_table(table)
+        true
+
+    fn has_function(name: text) -> bool:
+        """Check whether a function name is registered in this interpreter's index."""
+        self.function_table.contains(name)
+
+    fn list_functions() -> [text]:
+        """List registered function names in this interpreter's canonical index."""
+        var names: [text] = []
+        for name in self.function_table.keys():
+            names.push(name)
+        names
+
+    fn function_count() -> i64:
+        """Return count of registered functions in this interpreter's canonical index."""
+        self.function_table.keys().len()
+
+    me execute_named(name: text) -> (i64?, InterpError?):
+        """Execute a registered function by name, keeping lookup failures distinct from negative returns."""
+        if not self.function_table.contains(name):
+            return (None, Some(InterpError.RuntimeError(message: "E-INTERP-CALL-Missing: function '{name}' not found")))
+        self.execute_function(self.function_table[name])
+
+    me clear_function_table():
+        """Clear the function index, cached calls, ExecIR memo, and frame state."""
+        self.function_table = {}
+        self._invalidate_call_caches()
+        self.locals = {}
+        self.globals = {}
+        self.blocks = {}
+        self.dense_locals = []
+        self.dense_locals_set = []
+        self.dense_block_slots = []
+        self.dense_blocks_list = []
+        self.call_stack = []
+        self.dense_locals_stack = []
+        self.dense_locals_set_stack = []
+        self.dense_block_slots_stack = []
+        self.dense_blocks_list_stack = []
+        self.current_block = None
+        self.previous_block = None
+        self.return_value = None
+        self.has_returned = false
+        self.last_error = None
+        self.current_function = "<toplevel>"
+        self.error_frames = []
 
     me _resolve_function(name: text) -> MirFunction?:
         """Resolve a callee by name with a one-entry cache for repeated

@@ -72,3 +72,13 @@ session and snapshot identities, request/response observations, known
 negative controls, actual producer and timestamps. Do not publish an
 unqualified hosted endpoint or label a private callback fixture a cross-client
 transport test. No new implementation or native execution is claimed here.
+
+## Qualified in-process authenticated ingress slice
+
+- Tested commit: `06204829cc13a5c3fd6bff75cb4f180cc7f71832` (`work/release/completion-a3-a4-a5-a8-issue-evidence-ingress-20261209`, merged via reviewed PR on `release/1.0.0`).
+- Producer: `/home/yoon/dev/simple-completion-m0-build-attempt6/stage3/x86_64-unknown-linux-gnu/stage2-admitted/simple` (SHA-256 `11634635f66634cc8f8f56a6a5667d63ddc17f98282b99c747e570e225c53464`).
+- Qualification run (`cycle1`):
+  - Native build (`test/fixtures/devhub/issue_evidence_ingress/main.spl`, `core-c-bootstrap`, `--entry-closure --strip`): `BUILD_EXIT=0` (`873s`), `build.log` SHA-256 `fdc46e71ca8a1d23c8d4e12d2f2bbbaf00e156623f6eab53c65e62ecbb1db52d`, probe SHA-256 `5f1e1b53632f2850763adf7a078de3e36fe9c4e55e402fcb6452b9e3c73c209e`.
+  - Executed native probe: `RUN_EXIT=0`, `PEAK_RSS_KIB=149916`, `run.log` SHA-256 `775eb55ea9090a611f04ec367aaf236ea6d9d34a67ab7e27e14e8e27c4f568f8` (3 `PASS` lines: authenticated ingress happy path, `Read`/`Write` capability & project scope denials, and `session_revoked`/`token_expired` negative controls).
+  - Receipt logs directory: `/home/yoon/dev/simple-completion-w2a-ingress-native-20261209/cycle1`.
+- Truthful scope: This qualifies the in-process authenticated issue-evidence read ingress (`src/app/devhub/issue_evidence_ingress_v1.spl`), its semantic permit-scope/principal checks (`src/app/devhub/project_permit_issuer_v1.spl`), its standalone fixture, and SPipe spec/manual (`test/02_integration/app/devhub/issue_evidence_ingress_spec.spl`, `doc/06_spec/02_integration/app/devhub/issue_evidence_ingress_spec.md`). Hosted HTTP/TLS endpoint wiring, request body/concurrency limits, and denial audit sink attribution remain open.

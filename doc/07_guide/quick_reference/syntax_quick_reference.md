@@ -800,6 +800,33 @@ val city = user?.address?.city ?? "N/A"
 val display = user?.profile?.display_name ?? user?.name ?? "Anonymous"
 ```
 
+### Optional Equality — `T? == T` Is a Type Error (2026-12-09)
+
+An Optional is not its payload. Comparing a `T?` value with a bare `T`, with
+`==` / `!=` or the `to_equal` / `to_be` / `to_not_equal` matchers, is a
+compile-time type error (E1003). This is the owner decision of 2026-12-09.
+
+```text
+fn port() -> i64?: Some(80)
+
+port() == 80                  # error[E1003]: cannot compare an optional `i64?` with a bare `i64`
+port() == Some(80)            # ok: Optional vs Optional
+port() == None                # ok
+(port() ?? -1) == 80          # ok: unwrapped first
+port().is_some()              # ok: presence
+
+expect(port()).to_equal(80)        # error[E1003]
+expect(port()).to_equal(Some(80))  # ok
+expect(port() ?? -1).to_equal(80)  # ok
+```
+
+**Carve-out: `.?` comparisons.** `x.? == true` / `x.? == false` (and a local
+bound directly to `x.?`) keep the 2026-11-09 nil-safe meaning: an absent `x`
+is never equal to either literal. See the next section. The other side must
+be a bool: `x.? == 3`, `x.? == name` (`name: text`) and
+`expect(x.?).to_equal(3)` are E1003 too, because `.?` on a `T?` passes the
+Optional through.
+
 ### Existence Check (`.?`) — Returns `T?`
 
 The `.?` operator checks if a value is **present** (not None AND not empty).

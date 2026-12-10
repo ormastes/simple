@@ -1,0 +1,93 @@
+# @req REQ-SSPEC-APP
+# Windows private-dir verification is a real DACL check (N3-P2-6), never `is_dir`; an
+# unverifiable host reports Unverified and broker_private_dir fails closed.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{dir_remove_all, host_os, is_dir, process_run, env_get, mkdir_p, env_set_process, env_remove_process}
+use app.debug_broker.private_acl.{PrivateDirV1, acl_listing_is_user_only, acl_removal_plan, private_dir_status_windows, private_dir_verify_windows, private_dir_status_word}
+use app.debug_broker.transport.{broker_private_dir, broker_prepare_dirs, broker_config}
+
+val ROOT: text = "build/tmp/broker_private_acl_spec"
+
+describe "acl listing parser":
+    it "accepts the current user plus SYSTEM and Administrators":
+        val l = "C:\w NT AUTHORITY\SYSTEM:(OI)(CI)(F)\n    BUILTIN\Administrators:(OI)(CI)(F)\n    PC\alice:(OI)(CI)(F)\n\nSuccessfully processed 1 files; Failed processing 0 files\n"
+        expect(acl_listing_is_user_only(l, "alice", "C:\w")).to_equal(true)
+
+    it "rejects BUILTIN Users, Everyone and Authenticated Users":
+        expect(acl_listing_is_user_only("C:\w PC\alice:(F)\n    BUILTIN\Users:(I)(OI)(CI)(RX)\n", "alice", "C:\w")).to_equal(false)
+        expect(acl_listing_is_user_only("C:\w Everyone:(OI)(CI)(R)\n    PC\alice:(F)\n", "alice", "C:\w")).to_equal(false)
+        expect(acl_listing_is_user_only("C:\w NT AUTHORITY\Authenticated Users:(M)\n    PC\alice:(F)\n", "alice", "C:\w")).to_equal(false)
+
+    it "rejects a listing that does not grant the current user at all":
+        expect(acl_listing_is_user_only("C:\w NT AUTHORITY\SYSTEM:(F)\n", "alice", "C:\w")).to_equal(false)
+
+    it "rejects an empty listing":
+        expect(acl_listing_is_user_only("", "alice", "C:\w")).to_equal(false)
+
+    it "removal plan keeps the user ACE and removes foreign principals":
+        val p = acl_removal_plan("C:\w Everyone:(R)\n    PC\alice:(OI)(CI)(F)\n", "C:\w", "alice", "PC\alice").unwrap()
+        expect(p.len()).to_equal(1)
+        expect(p[0]).to_equal("Everyone")
+
+    it "removal plan refuses when the granted ACE is unrecognisable (self-lockout)":
+        val r = acl_removal_plan("C:\w S-1-5-21-1-2-3-1001:(OI)(CI)(F)\n    Everyone:(R)\n", "C:\w", "alice", "PC\alice")
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err().contains("self-lockout")).to_equal(true)
+
+describe "windows private dir status":
+    it "Windows: a made-private dir verifies as Private and its real icacls listing is user-only":
+        if host_os() == "windows":
+            dir_remove_all("{ROOT}/w")
+            expect(broker_private_dir("{ROOT}/w/d")).to_equal(true)
+            expect(private_dir_status_word(private_dir_status_windows("{ROOT}/w/d"))).to_equal("private")
+            val (out, _e, code) = process_run("icacls", ["{ROOT}/w/d".replace("/", "\\")])
+            expect(code).to_equal(0)
+            expect(out.contains("BUILTIN\Users")).to_equal(false)
+            expect(out.contains("Everyone")).to_equal(false)
+
+    it "Windows: a dir opened to Everyone is not Private":
+        if host_os() == "windows":
+            dir_remove_all("{ROOT}/x")
+            expect(broker_private_dir("{ROOT}/x/d")).to_equal(true)
+            val (_o, _e, code) = process_run("icacls", ["{ROOT}/x/d".replace("/", "\\"), "/grant", "Everyone:(OI)(CI)R"])
+            expect(code).to_equal(0)
+            expect(private_dir_status_word(private_dir_verify_windows("{ROOT}/x/d"))).to_equal("failed")
+            expect(private_dir_status_word(private_dir_status_windows("{ROOT}/x/d"))).to_equal("private")
+
+    it "Windows: a missing dir is Failed, never Private":
+        if host_os() == "windows":
+            expect(private_dir_status_word(private_dir_status_windows("{ROOT}/nonexistent-dir"))).to_equal("failed")
+
+    it "Windows: broker_prepare_dirs children inherit a user-only DACL":
+        if host_os() == "windows":
+            dir_remove_all("{ROOT}/p")
+            val cfg = broker_config("{ROOT}/p", "d")
+            expect(broker_prepare_dirs(cfg)).to_equal(true)
+            expect(private_dir_status_word(private_dir_verify_windows(cfg.request_dir))).to_equal("private")
+            expect(private_dir_status_word(private_dir_verify_windows(cfg.response_dir))).to_equal("private")
+            expect(private_dir_status_word(private_dir_verify_windows("{ROOT}/p/d/sessions"))).to_equal("private")
+            expect(private_dir_status_word(private_dir_verify_windows("{ROOT}/p/d/ledger"))).to_equal("private")
+
+    it "Windows: a pre-existing child with an explicit Everyone ACE is reset to inherit":
+        if host_os() == "windows":
+            dir_remove_all("{ROOT}/c")
+            mkdir_p("{ROOT}/c/d/requests")
+            val (_o, _e, code) = process_run("icacls", ["{ROOT}/c/d/requests".replace("/", "\\"), "/grant", "Everyone:(OI)(CI)R"])
+            expect(code).to_equal(0)
+            expect(private_dir_status_word(private_dir_status_windows("{ROOT}/c/d"))).to_equal("private")
+            expect(private_dir_status_word(private_dir_verify_windows("{ROOT}/c/d/requests"))).to_equal("private")
+
+    it "Windows: a path with spaces and shell metacharacters is passed verbatim":
+        if host_os() == "windows":
+            dir_remove_all("{ROOT}/s")
+            expect(broker_private_dir("{ROOT}/s/a b&c(1)")).to_equal(true)
+            expect(private_dir_status_word(private_dir_verify_windows("{ROOT}/s/a b&c(1)"))).to_equal("private")
+
+describe "windows DACL escape hatch":
+    it "SIMPLE_DEBUG_ACL=skip reports Private without touching the DACL":
+        if host_os() == "windows":
+            mkdir_p("{ROOT}/skip")
+            env_set_process("SIMPLE_DEBUG_ACL", "skip")
+            val w = private_dir_status_word(private_dir_status_windows("{ROOT}/skip"))
+            env_remove_process("SIMPLE_DEBUG_ACL")
+            expect(w).to_equal("private")

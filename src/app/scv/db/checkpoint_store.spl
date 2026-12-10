@@ -4,6 +4,7 @@
 # Reader IO counts validation source pages/artifacts and variable preflight
 # generations. Immutable staging/import scratch and fixed-count held CAS IO
 # have separate owner bounds; this is NOT a 1GiB whole-install IO/RSS claim.
+use std.scv.sj_lease.{scv_sj_lease_begin, scv_sj_lease_finish}
 use app.scv.db.local_store.*
 use app.scv.db.bridge_store.{db_bridge_store_decode}
 use app.scv.db.settlement_queue_codec.*
@@ -27,9 +28,7 @@ use std.scv.db_identity_snapshot.{db_identity_snapshot_decode}
 use std.scv.db_conflict_catalog.{db_conflict_catalog_decode}
 use std.scv.db_canonical.*
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
-use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
 use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
-use std.scv.sj_capsule.{scv_sj_lease_acquire, scv_sj_lease_release, scv_sj_lease_holder, scv_sj_lease_is_held}
 
 struct DbCheckpointInstallView:
     journal_head: text
@@ -339,12 +338,9 @@ fn db_checkpoint_prepare_install_with_limits(root: text, expected_head: text, en
     reader = db_checkpoint_reader_reserve(reader, 0u64, journal_bytes.len() as u64 * 8u64)?
     db_checkpoint_object_put(root, checkpoint.revision, encoded, false)?
     db_checkpoint_object_put(root, sha256_text(journal_bytes), journal_bytes, true)?
-    val nonce = random_hex(16) ?? ""
-    if nonce.len() != 32: return Err("SCVDB_STORE_ENTROPY")
-    val holder = "checkpoint-prepare-{nonce}"
-    if not scv_sj_lease_acquire(root, holder).starts_with("ok:"): return Err("SCVDB_STORE_BUSY")
+    val holder = scv_sj_lease_begin(root, "checkpoint-prepare")?
     val result = _checkpoint_prepare_held(root, holder, journal, barrier.head)
-    if not scv_sj_lease_release(root, holder).starts_with("ok:") or scv_sj_lease_is_held(root): return Err("SCVDB_STORE_RELEASE_UNCERTAIN")
+    if scv_sj_lease_finish(root, holder).is_err(): return Err("SCVDB_STORE_RELEASE_UNCERTAIN")
     result
 
 fn _checkpoint_resume_held(root: text, holder: text, descriptor: DbStoreView, journal: DbCheckpointInstallJournal) -> Result<DbCheckpointInstallView, text>:
@@ -391,19 +387,16 @@ fn db_checkpoint_resume_install_with_limits(root: text, expected_journal_head: t
     reader = db_checkpoint_reader_reserve(reader, 0u64, checkpoint_wire.len() as u64 * 8u64 + reader.policy_bytes * 4u64)?
     val checkpoint = db_checkpoint_decode(checkpoint_wire, authority)?
     val target = _checkpoint_target(checkpoint)?
-    if target != (journal.channel, journal.transaction_id, journal.target_state): return Err("SCVDB_CHECKPOINT_JOURNAL_TARGET")
+    if target.0 != journal.channel or target.1 != journal.transaction_id or target.2 != journal.target_state: return Err("SCVDB_CHECKPOINT_JOURNAL_TARGET")
     reader = _checkpoint_validate(reader, checkpoint, authority)?
     val active = db_checkpoint_reader_store(reader, journal.channel)?
     reader = active.0
     val current = active.1
     if prepared and current.head == journal.source_head: reader = _checkpoint_current_preserved(reader, current, checkpoint, authority)?
     elif current.head != journal.expected_installed_head: return Err("SCVDB_STORE_HEAD_ADVANCED")
-    val nonce = random_hex(16) ?? ""
-    if nonce.len() != 32: return Err("SCVDB_STORE_ENTROPY")
-    val holder = "checkpoint-resume-{nonce}"
-    if not scv_sj_lease_acquire(root, holder).starts_with("ok:"): return Err("SCVDB_STORE_BUSY")
+    val holder = scv_sj_lease_begin(root, "checkpoint-resume")?
     val result = if prepared: _checkpoint_resume_held(root, holder, barrier, journal) else: _checkpoint_replay_held(root, holder, barrier, journal)
-    if not scv_sj_lease_release(root, holder).starts_with("ok:") or scv_sj_lease_is_held(root): return Err("SCVDB_STORE_RELEASE_UNCERTAIN")
+    if scv_sj_lease_finish(root, holder).is_err(): return Err("SCVDB_STORE_RELEASE_UNCERTAIN")
     result
 
 fn db_checkpoint_read_active(root: text, channel: text, authority: DbCheckpointAuthority) -> Result<DbDatabaseCheckpoint, text>:

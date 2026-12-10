@@ -1618,6 +1618,21 @@ pub fn native_build_path_parent_v1(path: text) -> text:
         return path.substring(0, 3)
     path.substring(0, sep)
 
+# One HIR pool poll round's steady-tick probe: a running worker's tick only
+# re-observes it, so the probe runs in a transient scope and only the bool
+# crosses its end (doc/08_tracking/bug/hir_pool_coordinator_unscoped_poll_growth_2026-12-08.md).
+# A failed scope begin reports "not steady", so the caller takes the ordinary
+# tick path instead of probing unscoped (ALLOC-SCOPE-001).
+@deny(alloc_scope_boundary)
+fn hir_pool_steady_probe_v1(owner: WorkerHirOwnerV1, queue_dir: text) -> bool:
+    val steady_scope = shard_pool_live_probe_scope_begin_v1()
+    if not steady_scope:
+        return false
+    val steady = not hir_shard_recovery_blocked(queue_dir) and
+        owner.tick_is_steady_v1(false, time_now_monotonic_ms())
+    val _closed = shard_pool_live_probe_scope_end_v1(steady_scope)
+    steady
+
 fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         base: [text], queue_dir: text, args: [text], count: i64, parallel: i64,
         simple_bin: text, timeout_ms: i64, spawn_limit: i64 = 0) -> LedgerShardRunV1:
@@ -1731,7 +1746,6 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     # Says once per pool when the probe ran unscoped (its garbage then leaks).
     var probe_scope_noted = false
     # Same, once per pool, for the HIR steady-tick check's scope.
-    var steady_scope_noted = false
     while pending.len() > 0 and not hir_shard_recovery_blocked(queue_dir):
         var replacements: [i64] = []
         # Slot pool, not waves: a worker starts as soon as any of the
@@ -1914,13 +1928,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 # string were never reclaimed: 1/4 of the pool's ~0.9 MiB/s growth.
                 var hir_steady = false
                 if label == "hir-shard" and hir_pool_cleanup_deadline == 0:
-                    val steady_scope = shard_pool_live_probe_scope_begin_v1()
-                    hir_steady = not hir_shard_recovery_blocked(queue_dir) and
-                        hir_owners[idx].tick_is_steady_v1(false, time_now_monotonic_ms())
-                    val steady_scope_closed = shard_pool_live_probe_scope_end_v1(steady_scope)
-                    if (not steady_scope or not steady_scope_closed) and not steady_scope_noted:
-                        steady_scope_noted = true
-                        eprint("[{label}] steady-tick check ran without a transient scope (begin={steady_scope} end={steady_scope_closed}); its garbage is not reclaimed")
+                    hir_steady = hir_pool_steady_probe_v1(hir_owners[idx], queue_dir)
                 if hir_steady:
                     pass
                 elif label == "hir-shard":

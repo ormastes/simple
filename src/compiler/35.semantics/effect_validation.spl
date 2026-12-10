@@ -579,31 +579,41 @@ fn effect_callee_name(callee: HirExpr, fn_names: Dict<i64, text>) -> text:
         case _:
             ""
 
+# Direct-call edges only: feeds the copy-budget closure (compile errors),
+# forbidden-io and rt-criticality, so their edge set stays unchanged.
 fn effect_block_callees(block: HirBlock, fn_names: Dict<i64, text>) -> [text]:
+    effect_block_callees_walk(block, fn_names, false)
+
+# Adds resolved MethodCall/StaticCall edges; used by the warning-only
+# critical allocation closure.
+fn effect_block_callees_resolved(block: HirBlock, fn_names: Dict<i64, text>) -> [text]:
+    effect_block_callees_walk(block, fn_names, true)
+
+fn effect_block_callees_walk(block: HirBlock, fn_names: Dict<i64, text>, resolved: bool) -> [text]:
     var out: [text] = []
     for st in block.stmts:
         val s: HirStmt = st
         match s.kind:
             case HirStmtKind.Expr(e):
-                for n in effect_expr_callees(e, fn_names):
+                for n in effect_expr_callees_walk(e, fn_names, resolved):
                     out = out.push(n)
             case HirStmtKind.Let(_, _, init):
-                for n in effect_expr_callees(init, fn_names):
+                for n in effect_expr_callees_walk(init, fn_names, resolved):
                     out = out.push(n)
             case HirStmtKind.Assign(_, _, value):
-                for n in effect_expr_callees(value, fn_names):
+                for n in effect_expr_callees_walk(value, fn_names, resolved):
                     out = out.push(n)
             case HirStmtKind.Block(inner):
-                for n in effect_block_callees(inner, fn_names):
+                for n in effect_block_callees_walk(inner, fn_names, resolved):
                     out = out.push(n)
             case _:
                 pass_do_nothing("statement kind carries no call")
     if block.has:
-        for n in effect_expr_callees(block.value, fn_names):
+        for n in effect_expr_callees_walk(block.value, fn_names, resolved):
             out = out.push(n)
     out
 
-fn effect_expr_callees(expr: HirExpr, fn_names: Dict<i64, text>) -> [text]:
+fn effect_expr_callees_walk(expr: HirExpr, fn_names: Dict<i64, text>, resolved: bool) -> [text]:
     var out: [text] = []
     match expr.kind:
         case HirExprKind.Call(callee, args, _):
@@ -612,77 +622,102 @@ fn effect_expr_callees(expr: HirExpr, fn_names: Dict<i64, text>) -> [text]:
                 out = out.push(name)
             for a in args:
                 val arg: HirCallArg = a
-                for n in effect_expr_callees(arg.value, fn_names):
+                for n in effect_expr_callees_walk(arg.value, fn_names, resolved):
                     out = out.push(n)
-        case HirExprKind.MethodCall(receiver, _, args, _):
-            for n in effect_expr_callees(receiver, fn_names):
+        case HirExprKind.MethodCall(receiver, _, args, resolution):
+            # Resolved method/UFCS calls are real graph edges too. Omitting
+            # them made every transitive effect proof silently stop at the
+            # most common call syntax.
+            match resolution.get_symbol_id():
+                Some(symbol):
+                    if resolved and fn_names.contains_key(symbol.id):
+                        val resolved_name = fn_names[symbol.id]
+                        if not out.contains(resolved_name):
+                            out = out.push(resolved_name)
+                None:
+                    pass_do_nothing("unresolved method is diagnosed by the owning semantic pass")
+            for n in effect_expr_callees_walk(receiver, fn_names, resolved):
                 out = out.push(n)
             for a in args:
                 val arg: HirCallArg = a
-                for n in effect_expr_callees(arg.value, fn_names):
+                for n in effect_expr_callees_walk(arg.value, fn_names, resolved):
                     out = out.push(n)
+        case HirExprKind.StaticCall(_, _, args, resolution):
+            match resolution.get_symbol_id():
+                Some(symbol):
+                    if resolved and fn_names.contains_key(symbol.id):
+                        val resolved_name = fn_names[symbol.id]
+                        if not out.contains(resolved_name):
+                            out = out.push(resolved_name)
+                None:
+                    pass_do_nothing("unresolved static method is diagnosed by the owning semantic pass")
+            if resolved:
+                for a in args:
+                    val arg: HirCallArg = a
+                    for n in effect_expr_callees_walk(arg.value, fn_names, resolved):
+                        out = out.push(n)
         case HirExprKind.If(cond, then_, else_):
-            for n in effect_expr_callees(cond, fn_names):
+            for n in effect_expr_callees_walk(cond, fn_names, resolved):
                 out = out.push(n)
-            for n in effect_block_callees(then_, fn_names):
+            for n in effect_block_callees_walk(then_, fn_names, resolved):
                 out = out.push(n)
             match else_:
                 Some(eb):
-                    for n in effect_block_callees(eb, fn_names):
+                    for n in effect_block_callees_walk(eb, fn_names, resolved):
                         out = out.push(n)
                 None:
                     pass_do_nothing("if expression has no else block")
         case HirExprKind.IfChain(arms, else_):
             for arm in arms:
                 val typed_arm: HirIfArm = arm
-                for n in effect_expr_callees(typed_arm.cond, fn_names):
+                for n in effect_expr_callees_walk(typed_arm.cond, fn_names, resolved):
                     out = out.push(n)
-                for n in effect_block_callees(typed_arm.then_, fn_names):
+                for n in effect_block_callees_walk(typed_arm.then_, fn_names, resolved):
                     out = out.push(n)
             match else_:
                 Some(eb):
-                    for n in effect_block_callees(eb, fn_names):
+                    for n in effect_block_callees_walk(eb, fn_names, resolved):
                         out = out.push(n)
                 None:
                     pass_do_nothing("if chain has no else block")
         case HirExprKind.MatchCase(scrutinee, arms):
-            for n in effect_expr_callees(scrutinee, fn_names):
+            for n in effect_expr_callees_walk(scrutinee, fn_names, resolved):
                 out = out.push(n)
             for arm in arms:
                 val a: HirMatchArm = arm
-                for n in effect_block_callees(a.body, fn_names):
+                for n in effect_block_callees_walk(a.body, fn_names, resolved):
                     out = out.push(n)
         case HirExprKind.Loop(body, _):
-            for n in effect_block_callees(body, fn_names):
+            for n in effect_block_callees_walk(body, fn_names, resolved):
                 out = out.push(n)
         case HirExprKind.While(cond, body, _):
-            for n in effect_expr_callees(cond, fn_names):
+            for n in effect_expr_callees_walk(cond, fn_names, resolved):
                 out = out.push(n)
-            for n in effect_block_callees(body, fn_names):
+            for n in effect_block_callees_walk(body, fn_names, resolved):
                 out = out.push(n)
         case HirExprKind.For(_, iter, body, _):
-            for n in effect_expr_callees(iter, fn_names):
+            for n in effect_expr_callees_walk(iter, fn_names, resolved):
                 out = out.push(n)
-            for n in effect_block_callees(body, fn_names):
+            for n in effect_block_callees_walk(body, fn_names, resolved):
                 out = out.push(n)
         case HirExprKind.Block(inner):
-            for n in effect_block_callees(inner, fn_names):
+            for n in effect_block_callees_walk(inner, fn_names, resolved):
                 out = out.push(n)
         case HirExprKind.UnsafeBlock(inner):
-            for n in effect_block_callees(inner, fn_names):
+            for n in effect_block_callees_walk(inner, fn_names, resolved):
                 out = out.push(n)
         case HirExprKind.Binary(_, left, right):
-            for n in effect_expr_callees(left, fn_names):
+            for n in effect_expr_callees_walk(left, fn_names, resolved):
                 out = out.push(n)
-            for n in effect_expr_callees(right, fn_names):
+            for n in effect_expr_callees_walk(right, fn_names, resolved):
                 out = out.push(n)
         case HirExprKind.Unary(_, operand):
-            for n in effect_expr_callees(operand, fn_names):
+            for n in effect_expr_callees_walk(operand, fn_names, resolved):
                 out = out.push(n)
         case HirExprKind.Return(value):
             match value:
                 Some(v):
-                    for n in effect_expr_callees(v, fn_names):
+                    for n in effect_expr_callees_walk(v, fn_names, resolved):
                         out = out.push(n)
                 None:
                     pass_do_nothing("bare return has no sub-expression")
@@ -835,7 +870,7 @@ fn effect_find_index(names: [text], target: text) -> i64:
     0 - 1
 
 export validate_effect_contracts, effect_struct_sizes, effect_fn_names
-export effect_block_loops, effect_block_copies, effect_block_callees
+export effect_block_loops, effect_block_copies, effect_block_callees, effect_block_callees_resolved
 export effect_while_bound, effect_for_bound, effect_is_growth_method
 export EffectFunctionFactsV1, effect_function_facts_v1, validate_effect_contract_facts_v1
 export effect_struct_sizes_for_module_v1, effect_fn_names_for_module_v1

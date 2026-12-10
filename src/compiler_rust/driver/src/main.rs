@@ -1598,6 +1598,7 @@ fn dispatch_to_simple_app(app_relative_path: &str, args: &[String], gc_log: bool
     }
 
     let path = resolve_app_path(app_relative_path)?;
+    simple_driver::exec_core::exempt_tool_entry_from_option_eq_precheck(&path);
 
     // `lint`/`fix`/`fmt`: the loader's advisory diagnostics about the LINTER'S OWN
     // import closure are not about the linted file; keep them off stderr.

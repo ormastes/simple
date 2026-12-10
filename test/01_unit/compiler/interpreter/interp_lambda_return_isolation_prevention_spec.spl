@@ -1,0 +1,91 @@
+# @req REQ-SSPEC-COMPILER
+# Prevention spec for interp_lambda_bare_return_ends_main_2026-12-01 (TODO #701):
+# Ensures early `return` (bare, valued, and if-arm) inside lambdas across
+# collection builtins (.filter, .map, .find, .any, .all, .reduce, dict.filter,
+# dict.map_values) and direct lambda calls exits only the lambda, while `?`
+# error propagation still propagates out of the enclosing function.
+#
+# @cover src/compiler_rust/compiler/src/interpreter_helpers/lambda_body.rs
+# @cover src/compiler_rust/compiler/src/interpreter_call/core/lambda.rs
+use std.spec.{describe, it, expect}
+
+var _direct_lambda_step: i64 = 0
+
+fn _call_fn_unit(f: fn()):
+    f()
+
+fn _call_fn_i64(f: fn() -> i64) -> i64:
+    f()
+
+fn _fail_if_even(n: i64) -> Result<i64, text>:
+    if n % 2 == 0:
+        return Err("even:{n}")
+    Ok(n * 10)
+
+fn _map_with_try(xs: [i64]) -> Result<[i64], text>:
+    val out = xs.map(\x: _fail_if_even(x)?)
+    Ok(out)
+
+describe "Lambda return isolation across collection and direct call sites":
+    it "isolates bare and valued return in .map, .find, .any, .all, and .reduce":
+        val mapped = [1, 2, 3].map(\x:
+            if x == 2:
+                return 20
+            x * 10)
+        expect(mapped).to_equal([10, 20, 30])
+
+        val found = [1, 2, 3, 4].find(\x:
+            if x == 1:
+                return
+            x == 3)
+        expect(found ?? -1).to_equal(3)
+
+        val has_three = [1, 2, 3].any(\x:
+            if x == 3:
+                return true
+            false)
+        expect(has_three).to_equal(true)
+
+        val all_pos = [1, 2, 3].all(\x:
+            if x <= 0:
+                return false
+            true)
+        expect(all_pos).to_equal(true)
+
+        val sum = [1, 2, 3].reduce(0, \acc, x:
+            if x == 2:
+                return acc + 20
+            acc + x)
+        expect(sum).to_equal(24)
+
+    it "isolates bare and valued return in dict.filter, dict.map_values, and direct lambda":
+        val m = {"a": 1, "b": 2, "c": 3}
+        val filtered = m.filter(\k, v:
+            if k == "a":
+                return
+            v >= 2)
+        expect(filtered.len()).to_equal(2)
+
+        val doubled = m.map_values(\v:
+            if v == 2:
+                return 200
+            v * 10)
+        expect(doubled["b"]).to_equal(200)
+
+        _direct_lambda_step = 0
+        _call_fn_unit(\:
+            _direct_lambda_step = 1
+            if true:
+                return
+            _direct_lambda_step = 99)
+        expect(_direct_lambda_step).to_equal(1)
+
+        val direct_val = _call_fn_i64(\:
+            if true:
+                return 77
+            88)
+        expect(direct_val).to_equal(77)
+
+    it "preserves ? error propagation out of the enclosing function":
+        val res = _map_with_try([1, 2, 3])
+        expect(res.is_err()).to_equal(true)

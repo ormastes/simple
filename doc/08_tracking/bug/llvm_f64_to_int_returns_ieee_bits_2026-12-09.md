@@ -194,7 +194,8 @@ wrong in 26 of 27 cells at the first-review head `fe78b40b032` (e.g. `area(3,
 
 - An `f32` parameter or struct field arrives as garbage or 0 (`fn row32(x: f32)`
   prints `x=1.1e-44`; `H32(v: 300.5).v` prints `0.0`), so every conversion of
-  it is wrong. Same before and after.
+  it is wrong. Same before and after. Filed and fixed as
+  `llvm_f32_param_field_garbage_2026-12-09.md`.
 - An untyped parameter holding a float reads garbage (`pass_through(8.7)`
   prints `y=1.4e-307`); `pass_through(8.7).to_int()` was a heap word, now 0.
 - `\y: y.to_int()` (erased lambda param) fails to link:
