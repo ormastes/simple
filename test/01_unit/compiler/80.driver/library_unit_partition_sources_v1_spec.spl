@@ -393,3 +393,182 @@ describe "library-unit packaging request from compile options":
         expect(req.allowed_families.contains("gc_async_mut")).to_equal(false)
         val host = driver_aot_unit_closure_request_v1(CompileOptions.default(), "a/main.spl", "out", "cache", "p", "s", "", [])
         expect(host.allowed_families).to_equal([])
+
+# Activation layout (Stage 3): the target is src/app/simple.sdn (`simple-app`,
+# the nearest manifest above src/app/cli/main.spl; there is no root manifest),
+# simple-std at src/lib is the umbrella over nested listed units, and lists
+# only the tier-root `__init__` facades no unit lists.
+fn _umbrella_fixture(root: text, cc: text, std_sources: [text]) -> [LibraryUnitClosureModuleRowV1]:
+    val _c = dir_remove_all(root)
+    val ok = _write_all(root, [
+        ("src/app/simple.sdn", _manifest("simple-app", "application", [], ["../lib"])),
+        ("src/lib/simple.sdn", _manifest("simple-std", "library", std_sources, ["unit_manifests/zc"])),
+        ("src/lib/unit_manifests/zc/simple.sdn", _manifest("std-zc", "library", ["../../common/zq/c.spl"], [])),
+        ("src/lib/common/__init__.spl", "use std.common.zq.c\n"),
+        ("src/lib/common/zq/c.spl", "pub fn pc() -> i64: 1\n"),
+        ("src/lib/common/zq/stray.spl", "pub fn ps() -> i64: 2\n"),
+        ("src/app/zq/main.spl", "fn main() -> i64: 0\n")])
+    if not ok or not dir_create_all("{root}/objs") or not dir_create_all("{root}/dist"): return []
+    val o = "{root}/objs"
+    [_row(root, "std.common", "src/lib/common/__init__.spl", _cc_obj(cc, o, "pf", "int pf(void) { return 0; }\n")),
+     _row(root, "std.common.zq.c", "src/lib/common/zq/c.spl", _cc_obj(cc, o, "pc", "int pc(void) { return 1; }\n")),
+     _row(root, "app.zq.main", "src/app/zq/main.spl", _cc_obj(cc, o, "main",
+        "extern int pc(void);\nextern int pf(void);\nint main(void) { return (pc() + pf() == 1) ? 0 : 1; }\n"))]
+
+fn _stray_row(root: text, cc: text) -> LibraryUnitClosureModuleRowV1:
+    _row(root, "std.common.zq.stray", "src/lib/common/zq/stray.spl", _cc_obj(cc, "{root}/objs", "ps", "int ps(void) { return 2; }\n"))
+
+describe "library-unit activation guards":
+    it "packages a listed simple-std umbrella that owns only the tier facades":
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        val root = "build/spec_lu_umbrella_ok_{getpid()}"
+        val rows = _umbrella_fixture(root, cc, ["common/__init__.spl"])
+        val res = library_unit_partition_and_archive_closure_v1(_req(root, "src/app/zq/main.spl", rows, []), "internal")
+        if res.is_err(): expect(res.unwrap_err()).to_equal("")
+        val plan = res.unwrap()
+        expect(plan.unit_artifacts.len()).to_equal(2)
+        for art in plan.unit_artifacts:
+            if art.unit == "simple-std":
+                expect(_count_containing(art.object_paths, "std_common.o")).to_equal(1)
+                expect(art.object_paths.len()).to_equal(1)
+            else:
+                expect(art.unit).to_equal("std-zc")
+                expect(_count_containing(art.object_paths, "zq_c")).to_equal(1)
+        val _rm = dir_remove_all(root)
+
+    it "refuses a stray src/lib row once the simple-std umbrella lists its sources":
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        val root = "build/spec_lu_umbrella_stray_{getpid()}"
+        var rows = _umbrella_fixture(root, cc, ["common/__init__.spl"])
+        rows.push(_stray_row(root, cc))
+        val res = library_unit_partition_and_archive_closure_v1(_req(root, "src/app/zq/main.spl", rows, []), "internal")
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_contain("LIBRARY_UNIT_SOURCE_UNOWNED")
+        expect(res.unwrap_err()).to_contain("src/lib/common/zq/stray.spl")
+        val _rc = dir_remove_all("{root}/cache")
+        val d = library_unit_partition_and_package_closure_v1(_req(root, "src/app/zq/main.spl", rows, []))
+        expect(d.is_err()).to_equal(true)
+        expect(d.unwrap_err()).to_contain("LIBRARY_UNIT_SOURCE_UNOWNED")
+        val _rm = dir_remove_all(root)
+
+    it "refuses a stray src/lib row that an unlisted umbrella would absorb by directory":
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        val root = "build/spec_lu_umbrella_unlisted_{getpid()}"
+        var rows = _umbrella_fixture(root, cc, [])
+        rows.push(_stray_row(root, cc))
+        val res = library_unit_partition_and_archive_closure_v1(_req(root, "src/app/zq/main.spl", rows, []), "internal")
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_contain("LIBRARY_UNIT_SOURCE_UNOWNED")
+        val _rm = dir_remove_all(root)
+
+    it "never lets a root-level target's directory claim a src/lib row in a listed closure":
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        val root = "build/spec_lu_root_target_{getpid()}"
+        var rows = _umbrella_fixture(root, cc, ["common/__init__.spl"])
+        val (_ro, _re, rm_rc) = process_run("/bin/rm", ["-f", "{root}/src/app/simple.sdn"])
+        expect(rm_rc).to_equal(0)
+        expect(file_write("{root}/simple.sdn", _manifest("simple-app", "application", [], ["src/lib"]))).to_equal(true)
+        rows.push(_stray_row(root, cc))
+        val res = library_unit_partition_and_archive_closure_v1(_req(root, "src/app/zq/main.spl", rows, []), "internal")
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_contain("LIBRARY_UNIT_SOURCE_UNOWNED")
+        val _rc = dir_remove_all("{root}/cache")
+        val d = library_unit_partition_and_package_closure_v1(_req(root, "src/app/zq/main.spl", rows, []))
+        expect(d.is_err()).to_equal(true)
+        expect(d.unwrap_err()).to_contain("LIBRARY_UNIT_SOURCE_UNOWNED")
+        val _rm = dir_remove_all(root)
+
+    it "converges to reuse after a lost sidecar and one restricted rebuild":
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        val root = "build/spec_lu_family_converge_{getpid()}"
+        val rows = _family_fixture(root, cc)
+        val first = library_unit_partition_and_archive_closure_v1(_req(root, "app/main.spl", rows, []), "internal")
+        expect(first.is_ok()).to_equal(true)
+        val ud = first.unwrap().unit_artifacts[0].unit_dir
+        val (_o, _e, rmrc) = process_run("/bin/rm", ["-f", "{ud}/object_families.txt"])
+        expect(rmrc).to_equal(0)
+        val reordered = [rows[2], rows[0], rows[1], rows[3]]
+        val fams = ["common", "nogc_sync_mut"]
+        val rebuilt = library_unit_partition_and_archive_closure_v1(_req(root, "app/main.spl", reordered, fams), "internal")
+        expect(rebuilt.is_ok()).to_equal(true)
+        val again = library_unit_partition_and_archive_closure_v1(_req(root, "app/main.spl", reordered, fams), "internal")
+        if again.is_err(): expect(again.unwrap_err()).to_equal("")
+        expect(again.unwrap().unit_artifacts[0].reused).to_equal(true)
+        expect(_count_containing(again.unwrap().effective_link_objects, "fx_g")).to_equal(0)
+        val _rm = dir_remove_all(root)
+
+describe "library-unit row path and target-listing guards":
+    it "judges a row path with `..` by where it points, not how it is spelled":
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        for target in ["simple-app", "px-app"]:
+            val root = "build/spec_lu_dotdot_{target}_{getpid()}"
+            var rows = _umbrella_fixture(root, cc, ["common/__init__.spl"])
+            expect(file_write("{root}/src/app/simple.sdn", _manifest(target, "application", [], ["../lib"]))).to_equal(true)
+            rows.push(_row(root, "std.common.zq.stray", "src/app/../lib/common/zq/stray.spl",
+                _cc_obj(cc, "{root}/objs", "ps", "int ps(void) {{ return 2; }}\n")))
+            val res = library_unit_partition_and_archive_closure_v1(_req(root, "src/app/zq/main.spl", rows, []), "internal")
+            expect(res.is_err()).to_equal(true)
+            if res.is_err():
+                expect(res.unwrap_err()).to_contain("LIBRARY_UNIT_SOURCE_UNOWNED")
+            val _rc = dir_remove_all("{root}/cache")
+            val d = library_unit_partition_and_package_closure_v1(_req(root, "src/app/zq/main.spl", rows, []))
+            expect(d.is_err()).to_equal(true)
+            if d.is_err():
+                expect(d.unwrap_err()).to_contain("LIBRARY_UNIT_SOURCE_UNOWNED")
+            val _rm = dir_remove_all(root)
+
+    it "refuses a target manifest that lists a src/lib source":
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        val root = "build/spec_lu_target_lists_std_{getpid()}"
+        var rows = _umbrella_fixture(root, cc, ["common/__init__.spl"])
+        expect(file_write("{root}/src/app/simple.sdn",
+            _manifest("px-app", "application", ["zq/main.spl", "../lib/common/zq/stray.spl"], ["../lib"]))).to_equal(true)
+        rows.push(_stray_row(root, cc))
+        val res = library_unit_partition_and_archive_closure_v1(_req(root, "src/app/zq/main.spl", rows, []), "internal")
+        expect(res.is_err()).to_equal(true)
+        if res.is_err():
+            expect(res.unwrap_err()).to_contain("LIBRARY_UNIT_TARGET_LISTS_STD")
+        val _rc = dir_remove_all("{root}/cache")
+        val d = library_unit_partition_and_package_closure_v1(_req(root, "src/app/zq/main.spl", rows, []))
+        expect(d.is_err()).to_equal(true)
+        if d.is_err():
+            expect(d.unwrap_err()).to_contain("LIBRARY_UNIT_TARGET_LISTS_STD")
+        val _rm = dir_remove_all(root)
+
+describe "library-unit family sidecar with colliding module names":
+    it "refuses two modules of different families that stage as one object name":
+        # px.a.b (common) and px.a_b (gc) both stage as `<i>_px_a_b.o`; staging
+        # is write-once, so after a reorder a name-derived family could label
+        # the gc object common and admit it to a restricted link.
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        val root = "build/spec_lu_family_collide_{getpid()}"
+        val _c = dir_remove_all(root)
+        val _d = dir_create_all("{root}/objs")
+        val _e = dir_create_all("{root}/dist")
+        val ok = _write_all(root, [
+            ("app/simple.sdn", _manifest("px-app", "application", [], ["../la"])),
+            ("la/simple.sdn", _manifest("px-a", "library", ["common/c.spl", "gc_async_mut/g.spl", "common/x.spl"], [])),
+            ("la/common/c.spl", "pub fn pc() -> i64: 1\n"),
+            ("la/gc_async_mut/g.spl", "pub fn pg() -> i64: 2\n"),
+            ("la/common/x.spl", "pub fn px() -> i64: 3\n"),
+            ("app/main.spl", "fn main() -> i64: 0\n")])
+        expect(ok).to_equal(true)
+        val o = "{root}/objs"
+        val rc = _row(root, "px.a.b", "la/common/c.spl", _cc_obj(cc, o, "pc", "int pc(void) {{ return 1; }}\n"))
+        val rg = _row(root, "px.a_b", "la/gc_async_mut/g.spl", _cc_obj(cc, o, "pg", "int pg(void) {{ return 2; }}\n"))
+        val rx = _row(root, "px.x", "la/common/x.spl", _cc_obj(cc, o, "px", "int px(void) {{ return 3; }}\n"))
+        val rm = _row(root, "px.main", "app/main.spl", _cc_obj(cc, o, "main", "int main(void) {{ return 0; }}\n"))
+        for (rows, fams) in [([rc, rg, rx, rm], []), ([rx, rc, rg, rm], ["common"]), ([rx, rg, rc, rm], ["common"])]:
+            val res = library_unit_partition_and_archive_closure_v1(_req(root, "app/main.spl", rows, fams), "internal")
+            expect(res.is_err()).to_equal(true)
+            if res.is_err():
+                expect(res.unwrap_err().contains("LIBRARY_UNIT_OBJECT_NAME_COLLISION")).to_equal(true)
+        val _rm = dir_remove_all(root)

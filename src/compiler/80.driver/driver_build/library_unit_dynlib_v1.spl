@@ -20,6 +20,7 @@
 use std.common.crypto.sha256.{sha256_text}
 use std.common.sdn.parser (parse)
 use std.common.sdn.value.{SdnValue}
+use std.common.path_pure.{path_normalize}
 use std.io_runtime.{
     file_exists, file_read, file_write, file_copy, file_delete,
     file_rename, file_size_raw, file_hash_sha256_or_shell,
@@ -1166,8 +1167,10 @@ fn _dynlib_is_abs_path_v1(p: text) -> bool:
     p.starts_with("/") or (p.byte_len() > 2 and p.byte_at(1) == 58 and p.byte_at(2) == 47)
 
 fn _dynlib_strip_scv_snapshot_prefix_v1(repo_root: text, raw_path: text) -> text:
-    var p = raw_path.replace("\\", "/")
-    val norm_root = repo_root.replace("\\", "/")
+    # Lexical `..` fold: `src/app/../lib/x.spl` must be judged as `src/lib/x.spl`,
+    # or it would bypass the src/lib ownership guard.
+    var p = path_normalize(raw_path.replace("\\", "/"))
+    val norm_root = path_normalize(repo_root.replace("\\", "/"))
     if norm_root != "" and norm_root != "." and p.starts_with(norm_root + "/"):
         p = p.substring(norm_root.byte_len() + 1)
     val scv_marker = "build/scv/snapshots/"
@@ -1652,6 +1655,12 @@ pub fn library_unit_partition_and_package_closure_v1(
     else:
         LibraryUnitListedPartitionV1(owner_by_file: {}, files_by_unit: {})
     val owner_manifests = if any_listed: library_unit_unlisted_manifests_v1(manifests) else: manifests
+    # Once any unit lists a std source, every src/lib row must be claimed by a
+    # listed unit: no directory route (umbrella or target prefix) absorbs a stray.
+    var std_listed = false
+    for k in listed.owner_by_file.keys():
+        if k.starts_with("src/lib/"):
+            std_listed = true
     val plan = match library_unit_plan_v1(decls):
         case Ok(p): p
         case Err(e): return Err(e)
@@ -1683,6 +1692,8 @@ pub fn library_unit_partition_and_package_closure_v1(
                 var listed_bucket = rows_by_unit[listed.owner_by_file[rel_src]]
                 listed_bucket.push(row)
                 rows_by_unit[listed.owner_by_file[rel_src]] = listed_bucket
+            elif std_listed and rel_src.starts_with("src/lib/"):
+                return Err("LIBRARY_UNIT_SOURCE_UNOWNED: closure source '{rel_src}' is claimed by no unit")
             elif rel_src.starts_with("src/lib/") and rows_by_unit.contains_key("simple-std") and manifest_by_name["simple-std"].sources.len() == 0:
                 var std_bucket = rows_by_unit["simple-std"]
                 std_bucket.push(row)
@@ -1714,7 +1725,7 @@ pub fn library_unit_partition_and_package_closure_v1(
         for row in req.rows:
             val rel_src = _dynlib_strip_scv_snapshot_prefix_v1(root, row.source_path)
             val owner = if listed.owner_by_file.contains_key(rel_src): listed.owner_by_file[rel_src] else: _dynlib_most_specific_owner_v1(owner_manifests, rel_src)
-            if any_listed and owner == "":
+            if any_listed and (owner == "" or (std_listed and rel_src.starts_with("src/lib/") and not listed.owner_by_file.contains_key(rel_src))):
                 return Err("LIBRARY_UNIT_SOURCE_UNOWNED: closure source '{rel_src}' is claimed by no unit")
             if owner != "" and owner != target_unit_name and manifest_by_name.contains_key(owner) and
                     manifest_by_name[owner].kind == "library":
