@@ -10,15 +10,23 @@
 # in it lists `project.source_paths` the scope is INACTIVE and every later
 # check is one integer compare: today's tree takes that path.
 #
-# A manifest that cannot be read or parsed leaves the scope inactive only when
-# no manifest read so far lists sources; once units are declared a load error
-# fails every check closed with that error.
+# A manifest that cannot be read or parsed FAILS the scope (every check then
+# returns that error): units reachable only through it are unknowable. The one
+# exception is the entry's own manifest when it names neither `source_paths`
+# nor `dependencies` -- it declares no unit at all (the examples/ GPU backend
+# and config/log_opt manifests are of that kind), so the scope is inactive.
+#
+# Paths may be SCV snapshot paths (`<...>/build/scv/snapshots/scv-revision-vN-
+# <id>/<rel>`, the frozen CLI lane and preclosed driver inputs): they map back
+# to `<rel>`, the checkout path whose manifests declare the units. Manifests
+# are read from the checkout, not the snapshot.
 
 use std.io_runtime.{file_exists, file_read, cwd}
 use compiler.driver.driver_build.library_unit_plan_v1.{LibraryUnitDeclV1,
     library_unit_decl_parse_v1, library_unit_path_normalize_v1}
 use compiler.driver.driver_build.library_unit_resolve_v1.{library_unit_scope_v1,
-    library_unit_import_check_v1}
+    library_unit_import_check_v1, library_unit_owner_v1}
+use compiler.driver.cache.native_object_source_key_v1.{native_scv_snapshot_root_v1}
 
 val _LU_SCOPE_UNLOADED_V1: i64 = 0
 val _LU_SCOPE_INACTIVE_V1: i64 = 1
@@ -44,6 +52,9 @@ pub fn driver_library_unit_scope_state_v1() -> text:
 # Repo-relative form of a path, so importer, target and manifest dirs compare.
 fn _lu_rel_v1(path: text) -> text:
     var p = path.replace("\\", "/")
+    val snapshot = native_scv_snapshot_root_v1(p)
+    if snapshot != "":
+        p = p.substring(snapshot.byte_len())
     if p.starts_with("/"):
         val here = cwd().replace("\\", "/")
         if here != "" and p.starts_with(here + "/"):
@@ -75,7 +86,6 @@ fn _lu_scope_load_v1(importer: text):
     var decls: [LibraryUnitDeclV1] = []
     var seen: {text: bool} = {}
     var queue: [text] = [root]
-    var listed = false
     var error = ""
     var i = 0
     while i < queue.len() and error == "":
@@ -89,21 +99,20 @@ fn _lu_scope_load_v1(importer: text):
             error = "{manifest}: missing manifest (library-unit scope from {importer})"
             continue
         val content = file_read(manifest)
-        if content.contains("source_paths"):
-            listed = true
         match library_unit_decl_parse_v1(dir, content):
             case Ok(d):
                 decls.push(d)
                 for dep in d.deps:
                     queue.push(dep)
             case Err(e):
+                if i == 1 and not content.contains("source_paths") and not content.contains("dependencies"):
+                    # The entry's own manifest declares no unit (see header).
+                    _lu_scope_state_v1 = _LU_SCOPE_INACTIVE_V1
+                    return
                 error = e
     if error != "":
-        if listed:
-            _lu_scope_error_v1 = "LIBRARY_UNIT_SCOPE_INVALID: " + error
-            _lu_scope_state_v1 = _LU_SCOPE_FAILED_V1
-        else:
-            _lu_scope_state_v1 = _LU_SCOPE_INACTIVE_V1
+        _lu_scope_error_v1 = "LIBRARY_UNIT_SCOPE_INVALID: " + error
+        _lu_scope_state_v1 = _LU_SCOPE_FAILED_V1
         return
     var listed_unit = false
     for d in decls:
@@ -121,6 +130,14 @@ fn _lu_scope_load_v1(importer: text):
 pub fn driver_library_unit_scope_prepare_v1(entry_file: text):
     if _lu_scope_state_v1 == _LU_SCOPE_UNLOADED_V1:
         _lu_scope_load_v1(_lu_rel_v1(entry_file))
+
+# Name of the unit owning `file` in an ACTIVE scope, else "". A check's verdict
+# depends only on this and the target, so walks that memoize by directory add
+# it to their memo key.
+pub fn driver_library_unit_owner_v1(file: text) -> text:
+    if _lu_scope_state_v1 != _LU_SCOPE_ACTIVE_V1:
+        return ""
+    library_unit_owner_v1(library_unit_scope_v1(_lu_units_v1), _lu_rel_v1(file))
 
 # "" when the import is admitted; otherwise the error text. `importer_file` is
 # the importing source FILE (not its directory): a listed unit may own single

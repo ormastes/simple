@@ -54,7 +54,8 @@ use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_only_
 use compiler.driver.driver_tldr_import_route_v1.{tldr_imports_enabled_v1, tldr_guards_active_v1, tldr_closure_walk_check_v1}
 use compiler.common.source_root_resolution.{SourceRootResolutionV1}
 use compiler.driver.driver_library_mode_resolution_v1.{driver_library_mode_resolve_v1, driver_library_mode_native_owner_v1}
-use compiler.driver.driver_library_unit_scope_v1.{driver_library_unit_scope_prepare_v1, driver_library_unit_import_check_v1}
+use compiler.driver.driver_library_unit_scope_v1.{driver_library_unit_scope_prepare_v1, driver_library_unit_import_check_v1,
+    driver_library_unit_owner_v1}
 use compiler.driver.driver_source_loading.{_driver_entry_import_dirname, _driver_physical_source_key, driver_closure_import_specs_from_source_v1, driver_owner_scope_counters_v1}
 extern fn rt_process_start_identity(pid: i64) -> i64
 extern fn rt_heap_live_bytes() -> i64
@@ -177,7 +178,7 @@ pub fn worker_admitted_sources_scanned_v1() -> i64:
 # resolve + owner rescan, so one unit child's walk over a 3747-module
 # inventory outlived a 31-minute phase-3 run before its first ledger write.
 # SIMPLE_WORKER_ADMITTED_MEMO (default on; 0/false/off rolls back) memoizes the
-# outcome per (candidate, importer dir[, logical owner]) within one walk.
+# outcome per (candidate, importer dir[, logical owner][, library unit]) within one walk.
 var _wa_resolutions: i64 = 0
 pub const WORKER_ADMITTED_MEMO_ENV_V1: text = "SIMPLE_WORKER_ADMITTED_MEMO"
 const WORKER_ADMITTED_MEMO_MISSING_V1: i64 = -2
@@ -195,8 +196,9 @@ fn worker_admitted_memo_enabled_v1(raw: text) -> bool:
 # The resolver reads (candidate, roots, importer dir, library_mode, owner);
 # roots and mode are fixed for one walk, the owner matters only in a
 # library mode.
-fn worker_admitted_memo_key_v1(candidate: text, dir: text, library_mode: text, owner: text) -> text:
-    if library_mode == "": "{candidate}\t{dir}" else: "{candidate}\t{dir}\t{owner}"
+fn worker_admitted_memo_key_v1(candidate: text, dir: text, library_mode: text, owner: text, unit: text) -> text:
+    val base = if library_mode == "": "{candidate}\t{dir}" else: "{candidate}\t{dir}\t{owner}"
+    if unit == "": base else: "{base}\tunit={unit}"
 
 pub struct WorkerAdmittedGraphV1:
     edges: [[i64]]
@@ -260,16 +262,18 @@ pub fn worker_admitted_edges_selected_v1(paths: [text], contents: [text], names:
         for candidate in worker_surface_import_ids_v1(contents[i]):
             if not candidates.contains(candidate): candidates.push(candidate)
         val dir = _driver_entry_import_dirname(paths[i])
+        # The unit check verdict depends on the importer unit, not its directory.
+        val importer_unit = driver_library_unit_owner_v1(paths[i])
         var deps: [i64] = []
         var error = ""
         var memo_keys: [text] = []
         var memo_vals: [i64] = []
         for candidate in candidates:
             val is_required = required.contains(candidate)
-            # Memo hit: same (candidate, importer dir[, owner]) resolved earlier
+            # Memo hit: same (candidate, importer dir[, owner][, unit]) resolved earlier
             # in this walk. Only Found+admitted (dep index) and Missing are
             # memoized; every error-text outcome is recomputed below.
-            val memo_key = worker_admitted_memo_key_v1(candidate, dir, library_mode, names[i])
+            val memo_key = worker_admitted_memo_key_v1(candidate, dir, library_mode, names[i], importer_unit)
             if memo_on and memo.contains_key(memo_key):
                 val hit = memo[memo_key]
                 if hit >= 0:

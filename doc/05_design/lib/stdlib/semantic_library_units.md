@@ -393,8 +393,10 @@ gain; 4-6 block correctness of a split build.
    that each unit is one directory (§7, decision 1). In both cases a nested
    manifest's files must be subtracted from its parent.
    *Status 2026-12-10:* implemented as `project.source_paths` (decision 1(a));
-   `library_unit_source_files_v1` subtracts nested manifests and the paths
-   they list (`library_unit_source_list_v1_spec`).
+   `library_unit_source_files_result_v1` subtracts nested manifests and the paths
+   they list (`library_unit_source_list_v1_spec`). Its errors propagate (no
+   fail-open form); dynlib/static packaging refuses a closure with a listed
+   unit until its partition reads source lists (`library_unit_admission_holes_spec`).
 5. **Unit-aware module resolution.** 3,088 tier-less imports resolve by a tier
    search order that is written four ways in five places (§1). Per-unit builds need one
    order, and an import that resolves outside the importer's declared
@@ -405,6 +407,11 @@ gain; 4-6 block correctness of a split build.
    definition. The admission rule (`library_unit_resolve_v1.spl`, direct
    dependencies only) runs in the three closure walks and is inert until a
    unit lists its sources (`library_unit_import_resolve_wiring_spec`).
+   Follow-up 2026-12-10: the 10-family probes (closure core, go-to-end, deps
+   scanner) read `..._ALL_V1` too (0 of 1,760 multi-family module paths change
+   winner); the check covers worker memo hits (memo keyed by unit), SCV
+   snapshot paths, and a broken manifest fails the scope
+   (`app/cli/library_unit_closure_walk_spec` drives the real frozen walk).
 6. **Family selection inside a unit.** 41 of the 54 units hold both `gc_*` and
    `nogc_*` modules. No-GC target presets (for example the wasm32-wasi preset,
    `target_presets.spl:166`) set `allowed_families` to
