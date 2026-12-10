@@ -767,7 +767,7 @@ impl Lowerer {
     }
 
     /// Payload of a `T?` (shared-pointer form) or an `Option<T>` enum.
-    fn option_payload(&self, ty: TypeId) -> Option<TypeId> {
+    pub(in crate::hir::lower) fn option_payload(&self, ty: TypeId) -> Option<TypeId> {
         if let Some(inner) = self.module.types.optional_inner(ty) {
             return Some(inner);
         }
@@ -777,7 +777,7 @@ impl Lowerer {
         }
     }
 
-    fn scalar_type_name(&self, ty: TypeId) -> String {
+    pub(in crate::hir::lower) fn scalar_type_name(&self, ty: TypeId) -> String {
         match self.module.types.get(ty) {
             _ if ty == TypeId::ANY => "any".to_string(),
             Some(HirType::Bool) => "bool".to_string(),
@@ -1660,6 +1660,7 @@ impl Lowerer {
         // `Expr::Identifier` has no span, so the enclosing function's
         // declaration line is the tightest source location available.
         self.current_function_line = Some(f.span.line);
+        self.current_stmt_line = Some(f.span.line);
         let previous_guessed_float = self.guessed_float_in_function.replace(false);
         self.lifetime_context.set_function(&func_name);
 

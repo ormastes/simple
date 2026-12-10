@@ -1,0 +1,93 @@
+# @req REQ-SSPEC-APP
+# Round-4 review P2s (N4-P2-1/2/3/4/5/7/11): a halted inferior that dies is EXITED, a capture note
+# survives the stderr-fallback note, a reconnect error keeps capture/raw_exit_code, a `wait`
+# cannot switch the output sink, broker_call does not re-run the private-dir setup, the control
+# channel is taken out of the environment once read, and CI cleanup reaches a sidecar.
+use std.spec.{describe, it, expect}
+use std.common.debug.contracts_v1.{debug_wire_v1}
+use std.io_runtime.{env_set_process, env_get, dir_remove_all, dir_create_all, file_exists, file_read}
+use std.nogc_sync_mut.debug.assert_channel_v1.{ASSERT_CHANNEL_ENV, ASSERT_CHANNEL_OWNER_ENV, assert_channel_take_env_v1}
+use app.debug_broker.ids.{QualifiedSessionId}
+use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1, record_new}
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerStatusV1, broker_request_v1}
+use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1, OUTPUT_CONFIGURE_CORE_PREFIX}
+use app.debug_broker.owner.{owner_start, owner_handle_b, owner_run_b}
+use app.cli_debug.debug_broker_adapter_v1.{debug_capture_note_join_v1, debug_pump_skip_v1}
+use app.cli_debug.ci_supervisor_v1.{ci_write_cleanup_v1}
+
+fn rec_of(id: QualifiedSessionId, target: TargetStateV1, session: SessionStateV1) -> SessionRecordV1:
+    val r = record_new(id, "fake", 1)
+    SessionRecordV1(id: r.id, backend: r.backend, target: target, session: session, stop_generation: 0,
+        output_cursor: 0, last_observed_at: 2, core: "", exit_code: -1, capture: "truncated", raw_exit_code: 77)
+
+class R4BackendV1:
+    mode: i64 = 0
+    last_core: text = ""
+
+impl BrokerBackendV1 for R4BackendV1:
+    me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Running, SessionStateV1.Attached), 1, "launched"))
+    me fn observe(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        self.last_core = core
+        if self.mode == 1:
+            return Err("probe exploded")
+        if self.mode == 2:
+            return Ok(observation_v1(rec_of(id, TargetStateV1.Running, SessionStateV1.Attached), 3, "ok"))
+        Ok(observation_v1(rec_of(id, TargetStateV1.Stopped, SessionStateV1.Detached), 3, "probe disconnected"))
+    me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Running, SessionStateV1.Attached), 4, "resumed"))
+    me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Unknown, SessionStateV1.Closed), 5, "closed"))
+    me fn detach(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Unknown, SessionStateV1.Attached), 5, "detached"))
+    fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
+        ""
+
+fn req(id: text, op: text, sid: text, inc: i64, core: text) -> BrokerRequestV1:
+    broker_request_v1(id, op, "host", sid, inc, core, 0, 0, 50, debug_wire_v1(id, "host/d1", "control", "debug", "x", "text", ""))
+
+describe "round-4 P2 (debug broker)":
+    it "N4-P2-1: a stopped inferior is still polled for its exit":
+        expect(debug_pump_skip_v1(true, false, None)).to_equal(true)
+        expect(debug_pump_skip_v1(false, true, None)).to_equal(true)
+        expect(debug_pump_skip_v1(false, true, Some(9))).to_equal(false)
+        expect(debug_pump_skip_v1(false, false, None)).to_equal(false)
+
+    it "N4-P2-2: the stderr-fallback note is joined to the capture note, never replacing it":
+        expect(debug_capture_note_join_v1("truncated", "fallback")).to_equal("truncated; fallback")
+        expect(debug_capture_note_join_v1("", "fallback")).to_equal("fallback")
+        expect(debug_capture_note_join_v1("truncated", "")).to_equal("truncated")
+
+    it "N4-P2-3: a reconnect error keeps capture and raw_exit_code":
+        val o0 = owner_run_b(owner_start("host", 0, 0, [], 1, 64, 3), R4BackendV1(), [req("r1", "launch", "", 0, "")], 10).owner
+        val down = owner_handle_b(o0, R4BackendV1(), req("o1", "observe", "d1", 1, ""), 20)
+        val st = owner_handle_b(down.owner, R4BackendV1(mode: 1), req("g1", "resume", "d1", 1, ""), 30)
+        expect(st.owner.records[0].target == TargetStateV1.Unknown).to_equal(true)
+        expect(st.owner.records[0].capture).to_equal("truncated")
+        expect(st.owner.records[0].raw_exit_code).to_equal(77)
+
+    it "N4-P2-5: a wait whose core carries the configure prefix is refused and never reaches the backend":
+        val o0 = owner_run_b(owner_start("host", 0, 0, [], 1, 64, 3), R4BackendV1(mode: 2), [req("r1", "launch", "", 0, "")], 10).owner
+        val st = owner_handle_b(o0, R4BackendV1(mode: 2), req("w1", "wait", "d1", 1, OUTPUT_CONFIGURE_CORE_PREFIX + "file:x"), 20)
+        expect(st.reply.status == BrokerStatusV1.Error).to_equal(true)
+        expect(st.backend.last_core.starts_with(OUTPUT_CONFIGURE_CORE_PREFIX)).to_equal(false)
+
+    it "N4-P2-11: the control channel is removed from the environment once taken":
+        env_set_process(ASSERT_CHANNEL_ENV, "/tmp/x/ctrl")
+        env_set_process(ASSERT_CHANNEL_OWNER_ENV, "4242")
+        val ch = assert_channel_take_env_v1()
+        expect(ch.base).to_equal("/tmp/x/ctrl")
+        expect(ch.owner_pid).to_equal(4242)
+        expect(env_get(ASSERT_CHANNEL_ENV)).to_equal("")
+        expect(env_get(ASSERT_CHANNEL_OWNER_ENV)).to_equal("")
+        expect(assert_channel_take_env_v1().base).to_equal("")
+
+    it "N4-P2-7: the CI cleanup outcome is written to cleanup.json":
+        val dir = "build/tmp/debug_r4_p2a_spec"
+        dir_remove_all(dir)
+        dir_create_all(dir)
+        expect(ci_write_cleanup_v1(dir, false, "probe busy")).to_equal(true)
+        expect(file_exists(dir + "/cleanup.json")).to_equal(true)
+        val body = file_read(dir + "/cleanup.json")
+        expect(body.contains("\"released\":false")).to_equal(true)
+        expect(body.contains("probe busy")).to_equal(true)

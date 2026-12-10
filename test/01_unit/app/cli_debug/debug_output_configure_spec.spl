@@ -14,7 +14,7 @@ use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_request_v1, request_enc
 use app.debug_broker.transport.{broker_config, broker_prepare_dirs}
 use app.debug_broker.owner.{owner_start, owner_drain_b}
 use app.debug_broker.owner_loop.{owner_publish_state, owner_serve_cycle}
-use app.debug_broker.launch_payload.{launch_payload_with_sink}
+use app.debug_broker.launch_payload.{launch_payload_with_sink, launch_payload_with_sink_cap, launch_payload_sink_cap, launch_payload_with_merge, launch_payload_merged}
 use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
 use app.debug_broker.output_wire.{output_wire_decode}
 use app.debug_broker.backend.{OUTPUT_CONFIGURE_CORE_PREFIX}
@@ -57,6 +57,14 @@ describe "output configure CLI":
         expect(r.core.starts_with(OUTPUT_CONFIGURE_CORE_PREFIX)).to_equal(true)
         expect(op_changes_state("configure")).to_equal(true)
 
+    it "A7: `--output-cap BYTES` rides in the configure request; 0 or junk is refused":
+        val a = parse_debug_bg_args(["output", "configure", "host/d1", "--output", "file", "--output-file", "o.jsonl", "--output-cap", "200"]).unwrap()
+        expect(a.output_cap).to_equal(200)
+        val r = debug_configure_request_v1(a, "host", "d1", 3, "rid-1")
+        expect(launch_payload_sink_cap(r.core.substring(OUTPUT_CONFIGURE_CORE_PREFIX.byte_len()))).to_equal(200)
+        expect(parse_debug_bg_args(["output", "configure", "host/d1", "--output", "file", "--output-cap", "0"]).is_err()).to_equal(true)
+        expect(parse_debug_bg_args(["output", "configure", "host/d1", "--output", "file", "--output-cap", "x"]).is_err()).to_equal(true)
+
 describe "output configure on a running session":
     it "switches a session-only child to a file and the file fills without any waiter":
         dir_remove_all("{ROOT}/a")
@@ -83,6 +91,39 @@ describe "output configure on a running session":
             thread_sleep(100)
             i = i + 1
         expect(file_read(dest).contains("two-late")).to_equal(true)
+
+    it "A7: a file sink configured with a cap rotates, and the rotation is reported on the session":
+        dir_remove_all("{ROOT}/rot")
+        val cfg = broker_config("{ROOT}/rot", "rot")
+        broker_prepare_dirs(cfg)
+        val o0 = owner_start("rot", 0, 0, [], 1, 64, 1)
+        val _p = owner_publish_state(cfg, o0)
+        val argv = prog("ping -n 2 127.0.0.1 >nul& echo rotation-burst-one-0123456789012345678901234567890123456789& ping -n 2 127.0.0.1 >nul& echo rotation-burst-two& ping -n 2 127.0.0.1 >nul& echo rotation-burst-three", "sleep 1; echo rotation-burst-one-0123456789012345678901234567890123456789; sleep 1; echo rotation-burst-two; sleep 1; echo rotation-burst-three")
+        write_daemon_request(request_encode(launch_req("r-1", "rot", argv, "session")), cfg.request_dir)
+        var cyc = owner_serve_cycle(cfg, o0, debug_service_backend_at_v1("{ROOT}/rot"), 5)
+        val dest = "{ROOT}/rot/rot.jsonl"
+        val core = OUTPUT_CONFIGURE_CORE_PREFIX + launch_payload_with_sink_cap([], "file", dest, 150)
+        val creq = broker_request_v1("c-1", "configure", "rot", "d1", 1, core, 0, 0, 5000, debug_wire_v1("c-1", "rot/d1", "control", "debug", "configure", "text", ""))
+        write_daemon_request(request_encode(creq), cfg.request_dir)
+        cyc = owner_serve_cycle(cfg, cyc.owner, cyc.backend, 6)
+        val r = reply_decode(read_daemon_response("c-1", cfg.response_dir)).unwrap()
+        expect(r.status == BrokerStatusV1.Ok).to_equal(true)
+        expect(r.reason.contains("rotates at 150 bytes")).to_equal(true)
+        var o = cyc.owner
+        var be = cyc.backend
+        var i = 0
+        while i < 80 and not file_exists(dest + ".1"):
+            val d = owner_drain_b(o, be, 10 + i)
+            o = d.owner
+            be = d.backend
+            thread_sleep(100)
+            i = i + 1
+        expect(file_exists(dest + ".1")).to_equal(true)
+        var note = ""
+        for rec in be.records:
+            note = note + rec.capture
+        expect(note.contains("sink rotated")).to_equal(true)
+        expect(note.contains(dest + ".1")).to_equal(true)
 
     it "reports an unwritable sink as an error":
         dir_remove_all("{ROOT}/b")
@@ -137,3 +178,48 @@ describe "A6/A7 wire reports":
         for e in output_wire_decode(be.output_after(id, 0, 10)):
             streams.push(e.stream)
         expect(streams.contains("sink-error")).to_equal(true)
+
+describe "A6 merged capture keeps cross-stream arrival order":
+    it "parses `--merge-output` into a merged launch payload":
+        val a = parse_debug_bg_args(["--bg", "--merge-output", "prog.spl"]).unwrap()
+        expect(a.merge_output).to_equal(true)
+        expect(launch_payload_merged(launch_payload_with_merge(launch_payload_with_sink(["prog"], "session", "")))).to_equal(true)
+        expect(launch_payload_merged(launch_payload_with_sink(["prog"], "session", ""))).to_equal(false)
+
+    it "an interleaved stdout/stderr writer is journaled in arrival order as `merged`":
+        dir_remove_all("{ROOT}/mg")
+        val cfg = broker_config("{ROOT}/mg", "mg")
+        broker_prepare_dirs(cfg)
+        val o0 = owner_start("mg", 0, 0, [], 1, 64, 1)
+        val _p = owner_publish_state(cfg, o0)
+        val argv = prog("echo o1& echo e1 1>&2& echo o2& echo e2 1>&2& echo o3", "echo o1; echo e1 1>&2; echo o2; echo e2 1>&2; echo o3")
+        val p = launch_payload_with_merge(launch_payload_with_sink(argv, "session", ""))
+        val req = broker_request_v1("m-1", "launch", "mg", "", 0, "", 0, 0, 5000, debug_wire_v1("m-1", "mg", "control", "debug", "launch", "text", p))
+        write_daemon_request(request_encode(req), cfg.request_dir)
+        val cyc = owner_serve_cycle(cfg, o0, debug_service_backend_at_v1("{ROOT}/mg"), 5)
+        val id = QualifiedSessionId(daemon: DaemonName(value: "mg"), sid: "d1", incarnation: 1)
+        var o = cyc.owner
+        var be = cyc.backend
+        var merged = ""
+        var split = 0
+        var i = 0
+        while i < 80 and not merged.contains("o3"):
+            val d = owner_drain_b(o, be, 10 + i)
+            o = d.owner
+            be = d.backend
+            merged = ""
+            split = 0
+            for e in output_wire_decode(be.output_after(id, 0, 50)):
+                if e.stream == "merged":
+                    merged = merged + e.text
+                elif e.stream == "stdout" or e.stream == "stderr":
+                    split = split + 1
+            thread_sleep(100)
+            i = i + 1
+        expect(split).to_equal(0)
+        val a = merged.index_of("o1")
+        val b = merged.index_of("e1")
+        val c = merged.index_of("o2")
+        val d2 = merged.index_of("e2")
+        val e3 = merged.index_of("o3")
+        expect(a >= 0 and a < b and b < c and c < d2 and d2 < e3).to_equal(true)

@@ -83,6 +83,14 @@ Feature wikis: [cache_identity](../../feature_expert/cache_identity/skill.md),
    kept as an i64; decode with `file_atomic_write_error_text` only when
    printing, never store the text across the store scratch scope).
    See `doc/08_tracking/bug/hir_shard_cache_publication_io_refusal_2026-12-04.md`.
+8. **Diagnostics go to stderr.** The cache layer runs inside the user's
+   `simple run`, so a `print` here lands in the program's stdout. The
+   `[tldr-fallback]` notes (`tldr_summary_v1.spl`, `driver_tldr_import_route_v1.spl`,
+   `driver_unit_tldr_imports_v1.spl`) use `eprint` from
+   `std.nogc_sync_mut.io.process_ops`, like the `[ir-shm]` notes; a Stage 2
+   printed 37 of them ahead of a script's own output before this (2026-12-09).
+   Pinned by `test/01_unit/compiler/driver/tldr_fallback_note_stderr_spec.spl`.
+   See `doc/08_tracking/bug/tldr_fallback_note_prints_to_stdout_2026-12-09.md`.
 
 ## Verification for this layer
 

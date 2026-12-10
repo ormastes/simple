@@ -107,6 +107,9 @@ pub struct Lowerer {
     /// `option_pattern_shape_diag` can name a source location instead of only
     /// the run. `Pattern` itself carries no span; `MatchArm` and `IfStmt` do.
     pub(super) current_pattern_span: Option<(usize, usize)>,
+    /// Line of the statement being lowered, for diagnostics raised below
+    /// statement level (the E1003 Optional-vs-bare equality).
+    pub(super) current_stmt_line: Option<usize>,
     /// Address of the AST node that is the implicit tail of the function body
     /// being lowered, when that tail is a `match` and the function declares a
     /// non-void return: its value is the return value, so a fall-through must
@@ -578,6 +581,7 @@ impl Lowerer {
             guessed_float_in_function: std::cell::Cell::new(false),
             current_function_line: None,
             current_pattern_span: None,
+            current_stmt_line: None,
             value_tail_match: None,
             module_resolver: None,
             current_file: None,
@@ -704,6 +708,7 @@ impl Lowerer {
             guessed_float_in_function: std::cell::Cell::new(false),
             current_function_line: None,
             current_pattern_span: None,
+            current_stmt_line: None,
             value_tail_match: None,
             module_resolver: Some(module_resolver),
             current_file: Some(current_file),
@@ -853,6 +858,7 @@ impl Lowerer {
             guessed_float_in_function: std::cell::Cell::new(false),
             current_function_line: None,
             current_pattern_span: None,
+            current_stmt_line: None,
             value_tail_match: None,
             module_resolver: None,
             current_file: None,

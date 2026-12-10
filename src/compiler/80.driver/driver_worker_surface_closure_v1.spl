@@ -54,6 +54,7 @@ use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_only_
 use compiler.driver.driver_tldr_import_route_v1.{tldr_imports_enabled_v1, tldr_guards_active_v1, tldr_closure_walk_check_v1}
 use compiler.common.source_root_resolution.{SourceRootResolutionV1}
 use compiler.driver.driver_library_mode_resolution_v1.{driver_library_mode_resolve_v1, driver_library_mode_native_owner_v1}
+use compiler.driver.driver_library_unit_scope_v1.{driver_library_unit_scope_prepare_v1, driver_library_unit_import_check_v1}
 use compiler.driver.driver_source_loading.{_driver_entry_import_dirname, _driver_physical_source_key, driver_closure_import_specs_from_source_v1, driver_owner_scope_counters_v1}
 extern fn rt_process_start_identity(pid: i64) -> i64
 extern fn rt_heap_live_bytes() -> i64
@@ -236,6 +237,13 @@ pub fn worker_admitted_edges_selected_v1(paths: [text], contents: [text], names:
         i = i + 1
     val memo_on = worker_admitted_memo_enabled_v1(sosix_env_get_nullable(WORKER_ADMITTED_MEMO_ENV_V1) ?? "")
     var memo: Dict<text, i64> = {}
+    # Load the library-unit scope OUTSIDE the per-source transient scopes below.
+    var si = 0
+    while si < paths.len():
+        if seeds[si]:
+            driver_library_unit_scope_prepare_v1(paths[si])
+            break
+        si = si + 1
     var head = 0
     while head < queue.len():
         i = queue[head]
@@ -290,6 +298,11 @@ pub fn worker_admitted_edges_selected_v1(paths: [text], contents: [text], names:
                     if is_required and candidate.contains(".") and error == "":
                         error = "WORKER_IMPORT_MISSING: " + paths[i] + "|" + candidate
             if target == "": continue
+            # Unit-aware admission (semantic_library_units.md §5 item 5).
+            val unit_error = driver_library_unit_import_check_v1(paths[i], target, candidate)
+            if unit_error != "":
+                if is_required and error == "": error = unit_error
+                continue
             val owner = driver_library_mode_native_owner_v1(target, candidate, dir, library_mode, names[i])
             val physical = _driver_physical_source_key(owner)
             if not by_physical.contains_key(physical):

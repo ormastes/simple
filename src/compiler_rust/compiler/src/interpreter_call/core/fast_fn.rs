@@ -157,7 +157,7 @@ struct CompiledFastFn {
     name: String,
     params: Vec<FastParamTy>,
     slot_count: usize,
-    ret: FastReturn,
+    ret: FastRet,
     is_pure_i64: bool,
     callee_names: Vec<String>,
     body: Vec<FastStmt>,
@@ -418,27 +418,28 @@ fn parse_param_ty(ty: Option<&Type>) -> Option<FastParamTy> {
     }
 }
 
-/// How a compiled function's body becomes its result.
+/// What a compiled fast function hands back to its caller.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FastReturn {
-    /// Declared unit (`-> ()` / `unit` / `void`): every value is discarded.
+enum FastRet {
+    /// Declared unit (`-> ()`, `-> unit`, `-> void`): any tail value is dropped.
     Unit,
-    /// Declared `-> i64` / `-> bool`: the body must yield a value.
+    /// Declared `-> i64` / `-> bool`: every path must produce a value.
     Value,
-    /// No annotation: the tail value or `return x` is the result, and a body
-    /// that yields nothing (a statement tail, a bare `return`, an `if` with
-    /// no taken branch) is unit -- the contract the tree-walking path
-    /// (`function_exec.rs`) applies. Todo 1131: classifying this as `Unit`
-    /// made `fn h(x: i64): x - 12` return nil in interpreter mode.
-    Inferred,
+    /// No declared return type. Like the general interpreter
+    /// (`execute_function_body`), the `return` or tail value comes back as-is
+    /// and a body that produces none yields unit (nil). Treating this as
+    /// `Unit` returned nil from `fn f(k): k` and `fn g(a: i64, b): a + b`
+    /// while every compiled lane returned the value.
+    /// Bug: doc/08_tracking/bug/interp_fast_fn_untyped_return_nil_2026-12-09.md
+    Undeclared,
 }
 
-fn classify_return_ty(ty: Option<&Type>) -> Option<FastReturn> {
+fn classify_return_ty(ty: Option<&Type>) -> Option<FastRet> {
     match ty {
-        None => Some(FastReturn::Inferred),
-        Some(Type::Tuple(v)) if v.is_empty() => Some(FastReturn::Unit),
-        Some(Type::Simple(n)) if n == "()" || n == "unit" || n == "void" => Some(FastReturn::Unit),
-        Some(Type::Simple(n)) if n == "i64" || n == "bool" => Some(FastReturn::Value),
+        None => Some(FastRet::Undeclared),
+        Some(Type::Tuple(v)) if v.is_empty() => Some(FastRet::Unit),
+        Some(Type::Simple(n)) if n == "()" || n == "unit" || n == "void" => Some(FastRet::Unit),
+        Some(Type::Simple(n)) if n == "i64" || n == "bool" => Some(FastRet::Value),
         _ => None,
     }
 }
@@ -477,11 +478,11 @@ fn compile_function(func: &FunctionDef) -> Option<CompiledFastFn> {
         callee_names: Vec::new(),
         callee_indices: HashMap::new(),
     };
-    // Tail values in non-unit functions without explicit `return` must yield cleanly
-    // from their final statement, so bail if the tail statement can fall through empty.
-    // An unannotated body yields its tail too, but may also fall through empty.
-    let body = compiler.compile_block(&func.body, ret != FastReturn::Unit)?;
-    if ret == FastReturn::Value {
+    // Tail values in value-returning functions without explicit `return` must yield
+    // cleanly from their final statement, so bail if the tail statement can fall
+    // through empty. An undeclared return keeps its tail value but may fall through.
+    let body = compiler.compile_block(&func.body, ret != FastRet::Unit)?;
+    if ret == FastRet::Value {
         match body.last() {
             Some(FastStmt::Return(Some(_)) | FastStmt::Expr { yields_tail: true, .. }) => {}
             Some(FastStmt::If { else_body: Some(_), .. }) => {}
@@ -906,8 +907,8 @@ fn call_fn(fn_idx: usize, slots: &mut [FastVal], ctx: &mut ExecCtx<'_>) -> Resul
     let flow = exec_stmts(&f.body, &mut slots[..f.slot_count], callee_map, ctx);
     ctx.depth -= 1;
     match flow? {
-        Flow::Return(v) | Flow::Next(Some(v)) => Ok(if f.ret == FastReturn::Unit { FastVal::Unit } else { v }),
-        Flow::Next(None) if f.ret != FastReturn::Value => Ok(FastVal::Unit),
+        Flow::Return(v) | Flow::Next(Some(v)) => Ok(if f.ret == FastRet::Unit { FastVal::Unit } else { v }),
+        Flow::Next(None) if f.ret != FastRet::Value => Ok(FastVal::Unit),
         Flow::Next(None) => Err(CompileError::semantic(format!(
             "missing return in non-unit function '{}'",
             f.name
@@ -1401,6 +1402,71 @@ mod tests {
         let out = try_exec_fast_fn(&func, &[int_arg(5)], &mut env, &mut fns, &mut classes, &enums, &impl_methods)
             .expect("shadow check");
         assert!(matches!(out, FastCallOutcome::Declined));
+    }
+
+    /// Run `name` through the fast VM, requiring that it was compiled (not declined).
+    fn run_fast(src: &str, name: &str, args: &[Argument]) -> Value {
+        let mut fns = parse_fns(src);
+        let func = Arc::clone(fns.get(name).unwrap());
+        assert!(get_or_compile(&func).is_some(), "`{name}` must be fast-path eligible");
+        let mut env = Env::new();
+        let mut classes = HashMap::new();
+        let enums = HashMap::new();
+        let impl_methods = HashMap::new();
+        match try_exec_fast_fn(&func, args, &mut env, &mut fns, &mut classes, &enums, &impl_methods)
+            .expect("fast_fn call")
+        {
+            FastCallOutcome::Executed(v) => v,
+            FastCallOutcome::Declined => panic!("`{name}` declined"),
+        }
+    }
+
+    // Bug interp_fast_fn_untyped_return_nil_2026-12-09: an undeclared return
+    // type was classified as unit, so these all came back as nil.
+    #[test]
+    fn fast_fn_undeclared_return_keeps_tail_int() {
+        let v = run_fast("fn untr(a: i64, b):\n    a + b\n", "untr", &[int_arg(3), int_arg(4)]);
+        assert!(matches!(v, Value::Int(7)), "got {v:?}");
+        let v = run_fast("fn ident(k):\n    k\n", "ident", &[int_arg(2)]);
+        assert!(matches!(v, Value::Int(2)), "got {v:?}");
+    }
+
+    #[test]
+    fn fast_fn_undeclared_return_keeps_explicit_return_and_bool() {
+        let v = run_fast("fn ret_int(a: i64):\n    return a * 2\n", "ret_int", &[int_arg(21)]);
+        assert!(matches!(v, Value::Int(42)), "got {v:?}");
+        let v = run_fast("fn tail_bool(a: i64):\n    a > 3\n", "tail_bool", &[int_arg(5)]);
+        assert!(matches!(v, Value::Bool(true)), "got {v:?}");
+        let v = run_fast("fn tail_bool(a: i64):\n    a > 3\n", "tail_bool", &[int_arg(1)]);
+        assert!(matches!(v, Value::Bool(false)), "got {v:?}");
+    }
+
+    #[test]
+    fn fast_fn_typed_caller_sees_undeclared_callee_value() {
+        let v = run_fast(
+            "fn ident(k):\n    k\nfn typed_caller(x: i64) -> i64:\n    return ident(x) + 1\n",
+            "typed_caller",
+            &[int_arg(41)],
+        );
+        assert!(matches!(v, Value::Int(42)), "got {v:?}");
+    }
+
+    #[test]
+    fn fast_fn_undeclared_return_without_value_yields_unit() {
+        let v = run_fast("fn proc_only(a: i64):\n    var t = a\n    t = t + 1\n", "proc_only", &[int_arg(3)]);
+        assert!(matches!(v, Value::Nil), "got {v:?}");
+        let v = run_fast(
+            "fn bare_return(a: i64):\n    if a > 0:\n        return\n    var t = a\n    t = t + 1\n",
+            "bare_return",
+            &[int_arg(3)],
+        );
+        assert!(matches!(v, Value::Nil), "got {v:?}");
+    }
+
+    #[test]
+    fn fast_fn_declared_unit_still_drops_tail_value() {
+        let v = run_fast("fn u(a: i64) -> ():\n    a + 1\n", "u", &[int_arg(3)]);
+        assert!(matches!(v, Value::Nil), "got {v:?}");
     }
 
     #[test]

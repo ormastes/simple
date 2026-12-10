@@ -9,6 +9,7 @@ use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1, reco
 use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerStatusV1, broker_request_v1, request_encode}
 use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1}
 use app.debug_broker.owner.{BrokerOwnerV1, owner_start, owner_handle_b, owner_run_b, owner_handle_raw_b}
+use app.debug_broker.stop_lease.{STOP_LEASE_MS}
 
 fn rec_at(id: QualifiedSessionId, stops: i64, cursor: i64) -> SessionRecordV1:
     var r = record_new(id, "fake", 1)
@@ -26,6 +27,8 @@ class FakeBackendV1:
     observe_calls: i64 = 0
     resume_calls: i64 = 0
     advance_on_observe: i64 = 0
+    detach_calls: i64 = 0
+    fail_detach: bool = false
 
 impl BrokerBackendV1 for FakeBackendV1:
     me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
@@ -43,6 +46,9 @@ impl BrokerBackendV1 for FakeBackendV1:
     me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
         Ok(observation_v1(rec_at(id, self.stop_gen, self.cursor), 5, "closed"))
     me fn detach(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        self.detach_calls = self.detach_calls + 1
+        if self.fail_detach:
+            return Err("probe detach failed")
         Ok(observation_v1(rec_at(id, self.stop_gen, self.cursor), 5, "detached"))
     fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
         ""
@@ -174,3 +180,54 @@ describe "debug broker owner loop":
         expect(v.reply.status == BrokerStatusV1.VersionUnsupported).to_equal(true)
         val good = owner_handle_raw_b(fresh_owner(), b, request_encode(req("m3", "ping", "", 0, 0)), 11)
         expect(good.reply.status == BrokerStatusV1.Ok).to_equal(true)
+
+describe "bounded stop lease":
+    it "a stop lease expires and the next resume is stale_stop":
+        val b = FakeBackendV1(stop_gen: 1)
+        val o1 = owner_run_b(fresh_owner(), b, [req("r1", "launch", "", 0, 0), req("o1", "observe", "d1", 1, 0)], 10).owner
+        # inside the lease a resume with the right generation runs
+        val early = owner_handle_b(o1, b, req("m0", "resume", "d1", 1, 1), 10 + STOP_LEASE_MS - 1)
+        expect(early.reply.status == BrokerStatusV1.Ok).to_equal(true)
+        expect(b.resume_calls).to_equal(1)
+        # past the lease the same resume is refused and nothing reaches the target
+        val late = owner_handle_b(o1, b, req("m1", "resume", "d1", 1, 1), 10 + STOP_LEASE_MS + 1)
+        expect(late.reply.status == BrokerStatusV1.StaleStop).to_equal(true)
+        expect(late.reply.reason.contains("stop lease expired")).to_equal(true)
+        expect(b.resume_calls).to_equal(1)
+        match late.reply.record:
+            case Some(r): expect(r.session == SessionStateV1.Detached).to_equal(true)
+            case None: expect("no record").to_equal("")
+    it "polling does not extend a lease, and observe after expiry re-attaches with a fresh lease":
+        val b = FakeBackendV1(stop_gen: 1)
+        val o1 = owner_run_b(fresh_owner(), b, [req("r1", "launch", "", 0, 0), req("o1", "observe", "d1", 1, 0)], 10).owner
+        val poll = owner_handle_b(o1, b, req("o2", "observe", "d1", 1, 0), 10 + STOP_LEASE_MS - 5)
+        # the poll did not extend the lease: a resume just past the original expiry is refused
+        val refused = owner_handle_b(poll.owner, b, req("m9", "resume", "d1", 1, 1), 10 + STOP_LEASE_MS + 1)
+        expect(refused.reply.status == BrokerStatusV1.StaleStop).to_equal(true)
+        val late = owner_handle_b(poll.owner, b, req("o3", "observe", "d1", 1, 0), 10 + STOP_LEASE_MS + 1)
+        expect(late.reply.status == BrokerStatusV1.Ok).to_equal(true)
+        match late.reply.record:
+            case Some(r): expect(r.session == SessionStateV1.Attached).to_equal(true)
+            case None: expect("no record").to_equal("")
+        val again = owner_handle_b(late.owner, b, req("m2", "resume", "d1", 1, 1), 10 + STOP_LEASE_MS + 2)
+        expect(again.reply.status == BrokerStatusV1.Ok).to_equal(true)
+    it "lease expiry never issues a backend detach, on reads or mutations (N4-P1-1)":
+        val b = FakeBackendV1(stop_gen: 1, fail_detach: true)
+        val o1 = owner_run_b(fresh_owner(), b, [req("r1", "launch", "", 0, 0), req("o1", "observe", "d1", 1, 0)], 10).owner
+        # a read past the lease answers from the live session and touches no probe release
+        val read = owner_handle_b(o1, b, req("o2", "observe", "d1", 1, 0), 10 + STOP_LEASE_MS + 1)
+        expect(read.reply.status == BrokerStatusV1.Ok).to_equal(true)
+        expect(b.detach_calls).to_equal(0)
+        # a mutation past the lease is refused as lease-expired, without detaching either
+        val late = owner_handle_b(o1, b, req("m1", "resume", "d1", 1, 1), 10 + STOP_LEASE_MS + 1)
+        expect(late.reply.status == BrokerStatusV1.StaleStop).to_equal(true)
+        expect(late.reply.reason.contains("stop lease expired")).to_equal(true)
+        expect(late.reply.reason.contains("released")).to_equal(false)
+        expect(b.detach_calls).to_equal(0)
+        expect(b.resume_calls).to_equal(0)
+        # ten more minutes of reads never fire a detach
+        val later = owner_handle_b(late.owner, b, req("o3", "observe", "d1", 1, 0), 10 + 2 * STOP_LEASE_MS + 2)
+        expect(later.reply.status == BrokerStatusV1.Ok).to_equal(true)
+        val later2 = owner_handle_b(later.owner, b, req("o4", "observe", "d1", 1, 0), 10 + 3 * STOP_LEASE_MS + 3)
+        expect(later2.reply.status == BrokerStatusV1.Ok).to_equal(true)
+        expect(b.detach_calls).to_equal(0)

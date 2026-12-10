@@ -4,7 +4,9 @@
 # of the append-only sink descriptor.  Driver call sites pass scalar
 # cardinalities; no HIR aggregate is copied or formatted for diagnostics.
 
-use std.nogc_sync_mut.io_runtime.{env_get_opt}
+use std.nogc_sync_mut.io_runtime.{env_get_opt, file_write_bytes, getpid}
+use std.common.trace.observer_contract_v1.{TraceEventV1, TraceEventKindV1}
+use std.common.trace.observer_event_codec_v1.{trace_event_encode_v1}
 
 # The compiler expands semantic text arguments to the provider's ptr/len ABI.
 # Passing raw pairs here would expand them a second time (including in seed builds).
@@ -24,6 +26,51 @@ var _mem_snapshot_seq: i64 = 0
 var _mem_snapshot_enabled: bool = false
 var _mem_snapshot_failed: bool = false
 var _mem_snapshot_last_error: text = ""
+
+# Spy phase markers (opt-in, zero cost unless BOTH SIMPLE_MEM_SNAPSHOT_FILE and
+# SIMPLE_SPY_TRACE_FILE are set). Sample k opens span k (Entry) and closes span
+# k-1 (Exit); both carry payload0 = snapshot seq + 1, the join key `simple spy
+# profile --mem` reads. Timestamps are the snapshot seq (a logical tick); the
+# canonical 96-byte TraceEventV1 codec is the same one the Spy collector uses.
+var _mem_spy_path: text = ""
+var _mem_spy_bytes: [u8] = []
+
+fn _mem_spy_edge(kind: TraceEventKindV1, span: i64, seq: i64, ordinal: i64, pid: i64) -> [u8]:
+    trace_event_encode_v1(TraceEventV1(kind: kind, flags: 0, generation: 1, module_instance: 1,
+        function_id: span as u32, site_id: span as u32, context_id: 1,
+        sequence: ordinal as u64, timestamp: seq as u64, span_token: 0,
+        payload0: (seq + 1) as u64, payload1: pid as u64, payload2: 0))
+
+# Encoded Spy edges for the sample at `seq`: Exit of span seq-1 (seq > 0) then
+# Entry of span seq (not for the terminal sample). Pure; 0, 96 or 192 bytes.
+fn mem_snapshot_spy_markers_v1(event: text, seq: i64, pid: i64) -> [u8]:
+    var out: [u8] = []
+    if seq > 0:
+        out = out + _mem_spy_edge(TraceEventKindV1.Exit, seq - 1, seq, 2 * seq, pid)
+    if event != "terminal":
+        out = out + _mem_spy_edge(TraceEventKindV1.Entry, seq, seq, 2 * seq + 1, pid)
+    out
+
+# Claim the trace path with the snapshot sink's own exclusive create
+# (O_EXCL | O_NOFOLLOW, component-validated) and release the handle at once;
+# the claimed empty file is then the only writer-owned name. A refused claim
+# disables Spy markers (never the snapshot) and says so on stderr.
+fn _mem_spy_claim(spy_path: text):
+    if spy_path == "":
+        return
+    val claim_fd = rt_mem_snapshot_open(spy_path)
+    if claim_fd < 0:
+        eprint "SIMPLE_SPY_TRACE_FILE not claimed (exists, unsafe path or unavailable); Spy phase markers disabled: {spy_path}"
+        return
+    val _ = rt_mem_snapshot_close(claim_fd)
+    _mem_spy_path = spy_path
+
+fn _mem_spy_flush():
+    if _mem_spy_path == "":
+        return
+    val _ = file_write_bytes(_mem_spy_path, _mem_spy_bytes)
+    _mem_spy_path = ""
+    _mem_spy_bytes = []
 
 fn _snapshot_append(
     event: text, phase: text, source_index: i64, source_path: text,
@@ -47,6 +94,8 @@ fn _snapshot_append(
         hir_enums, hir_structs, hir_classes):
         _mem_snapshot_failed = true
         return false
+    if _mem_spy_path != "":
+        _mem_spy_bytes = _mem_spy_bytes + mem_snapshot_spy_markers_v1(event, _mem_snapshot_seq, getpid())
     _mem_snapshot_seq = _mem_snapshot_seq + 1
     true
 
@@ -76,6 +125,8 @@ fn mem_snapshot_begin() -> i64:
     _mem_snapshot_failed = false
     _mem_snapshot_seq = 0
     _mem_snapshot_last_error = ""
+    _mem_spy_path = ""
+    _mem_spy_bytes = []
     _mem_snapshot_fd = rt_mem_snapshot_open(path)
     if _mem_snapshot_fd < 0:
         val open_rc = _mem_snapshot_fd
@@ -83,9 +134,12 @@ fn mem_snapshot_begin() -> i64:
         _mem_snapshot_failed = true
         _mem_snapshot_last_error = mem_snapshot_format_open_error(path, open_rc)
         return open_rc
+    _mem_spy_claim(env_get_opt("SIMPLE_SPY_TRACE_FILE") ?? "")
     if not _snapshot_append("open", "hir", -1, "", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0):
         val _ = rt_mem_snapshot_close(_mem_snapshot_fd)
         _mem_snapshot_fd = -1
+        _mem_spy_path = ""
+        _mem_spy_bytes = []
         _mem_snapshot_last_error = "SIMPLE_MEM_SNAPSHOT_FILE could not write initial open record: {path}"
         return -1
     1
@@ -133,12 +187,32 @@ fn mem_snapshot_record_promotion(
         "promotion", phase, source_index, source_path,
         promoted_nodes, promoted_bytes, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
+# MIR provider-session probe (bug mir_shard_staged_batch_rss_growth_2026-12-07):
+# one "provider_session" row per lowered module, same fixed-arity append.
+# Column map: retained_modules=provider_count, validation_keys=session builds,
+# validation_values=session hits, shared_traits=last reuse reason
+# (mir_provider_session_reuse_reason_v1 code), hir_names=canonical layout
+# rows, hir_symbols=consumer layout names, hir_functions=promotions,
+# hir_constants=provider method rows. No-op when disabled.
+fn mem_snapshot_record_provider_session(
+    source_index: i64, source_path: text, provider_count: i64,
+    builds: i64, hits: i64, last_reason: i64, canonical_rows: i64,
+    consumer_rows: i64, promotions: i64, method_rows: i64
+) -> bool:
+    if not _mem_snapshot_enabled:
+        return true
+    _snapshot_append(
+        "provider_session", "mir", source_index, source_path,
+        provider_count, builds, hits, last_reason, canonical_rows,
+        consumer_rows, promotions, method_rows, 0, 0, 0)
+
 fn mem_snapshot_finish_with_outcome(outcome: text) -> bool:
     if not _mem_snapshot_enabled:
         return true
     val appended = _snapshot_append("terminal", outcome, -1, "", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     val closed = if _mem_snapshot_fd >= 0: rt_mem_snapshot_close(_mem_snapshot_fd) else: false
     _mem_snapshot_fd = -1
+    _mem_spy_flush()
     appended and closed and not _mem_snapshot_failed
 
 fn mem_snapshot_finish() -> bool:
@@ -149,6 +223,7 @@ fn mem_snapshot_abort():
         val _ = rt_mem_snapshot_close(_mem_snapshot_fd)
     _mem_snapshot_fd = -1
     _mem_snapshot_failed = true
+    _mem_spy_flush()
 
 # @allow(primitive_api) raw rt_mem_snapshot_open C ABI return code (-2 EEXIST / -1 unsafe)
 pub fn mem_snapshot_format_open_error(path: text, open_rc: i64) -> text:
@@ -164,6 +239,6 @@ pub fn mem_snapshot_begin_error() -> text:
     return "SIMPLE_MEM_SNAPSHOT_FILE could not be established safely"
 
 export mem_snapshot_begin, mem_snapshot_record, mem_snapshot_finish
-export mem_snapshot_record_promotion
+export mem_snapshot_record_promotion, mem_snapshot_spy_markers_v1
 export mem_snapshot_finish_with_outcome, mem_snapshot_abort
 export mem_snapshot_format_open_error, mem_snapshot_begin_error

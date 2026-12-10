@@ -202,7 +202,7 @@ impl Lowerer {
     ///
     /// The third element is the range of every integer literal the body
     /// returns on ANY path (`path_int_literals`), nested ones included: the
-    /// first two describe only the top-level tail and `return`s (todo 1132).
+    /// first two describe only the top-level tail and `return`s (todo 1133).
     pub(in crate::hir::lower) fn unannotated_body_result(
         body: &[HirStmt],
     ) -> (TypeId, Option<LiteralRange>, Option<(i64, i64)>) {
@@ -270,7 +270,7 @@ impl Lowerer {
     /// A function declared `-> <int>` returning an integer literal outside
     /// that type's range (`-> i32` returning `5000000000`, `-> u8` returning
     /// `300` or `-1`) is an E1003 type mismatch on every return path: the
-    /// tail, `return`, a nested `return`, an if/else tail (todo 1132). The
+    /// tail, `return`, a nested `return`, an if/else tail (todo 1133). The
     /// JIT silently truncated it. Judged by the literal's value, not by the
     /// type the expected-target context gave it; a non-integer slot (int ->
     /// f64 is allowed) and `u64` (a literal above `i64::MAX` is held wrapped)

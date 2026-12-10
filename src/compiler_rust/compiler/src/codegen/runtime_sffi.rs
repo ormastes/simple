@@ -878,6 +878,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_struct_alloc", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_struct_alloc_typed", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_struct_check_type", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_struct_type_id", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_struct_receiver_valid", &[I64, I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_free", &[I64], &[]),
     RuntimeFuncSpec::new("rt_ptr_to_value", &[I64], &[I64]),

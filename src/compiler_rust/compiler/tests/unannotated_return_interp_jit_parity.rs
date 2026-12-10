@@ -4,7 +4,8 @@
 //! The interpreter's scalar fast path (`interpreter_call/core/fast_fn.rs`)
 //! classified a missing annotation as a unit return and threw the value away,
 //! so `fn h(x: i64): x - 12` gave nil under `--mode=interpreter` while the JIT
-//! gave -5. A body that really yields no value must still return unit.
+//! gave -5. Fixed by `FastRet::Undeclared` (917c8cc2682). A body that really
+//! yields no value must still return unit.
 
 use std::collections::HashSet;
 use std::fs;

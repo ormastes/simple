@@ -745,7 +745,7 @@ fn a_labeled_tuple_field_call_keeps_the_call_checks() {
 }
 
 
-/// Todo 1132: a literal on EVERY return path is range-checked, not only a
+/// Todo 1133: a literal on EVERY return path is range-checked, not only a
 /// top-level tail. Base: an unannotated `h` with `if x > 3: return
 /// 5000000000` (or an if/else tail) passed as `fn(i64) -> i32` was accepted
 /// and the JIT truncated it; a declared `-> i32` fn returning `5000000000`
@@ -799,7 +799,7 @@ fn a_literal_on_any_return_path_must_fit_the_result() {
     // returned by the interpreter, and read back as -7 by this harness's JIT.
     // `t + 1` is not compared on this harness: its bare hir::lower ->
     // lower_to_mir -> JIT pipeline gives 4294967290 for `val t: i64 = f(9)`
-    // then `t + 1` with `f -> i32` returning -7 (todo 1134), while
+    // then `t + 1` with `f -> i32` returning -7 (todo 1135), while
     // `SIMPLE_JIT_STRICT=1 simple run --mode=jit` gives -6.
     let neg_tail = "fn f(x: i64) -> i32:\n    if x > 3:\n        -7\n    else:\n        7\n\nfn main() -> i64:\n    val t: i64 = f(9)\n    t + 1\n";
     lower(neg_tail).expect("an in-range negated literal lowers");

@@ -10,16 +10,17 @@ use std.daemon_sdk.lock.{is_daemon_running}
 use app.debug_broker.ids.{qualified_id_grammar_ok, qualified_id_format}
 use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1}
 use app.debug_broker.protocol_v1.{BrokerStatusV1, BrokerReplyV1, BrokerRequestV1, broker_request_v1, broker_reply_v1}
+use app.debug_broker.task_selection.{task_selection_publish, task_selection_read}
 use app.debug_broker.selection.{SelectionInputV1, ModeInputV1, DebugModeV1, ResourceKindV1, select_session, select_mode, classify_inspect_resource}
 use app.debug_broker.help.{help_topic}
 use app.debug_broker.registry.{registry_root, registry_current}
-use app.debug_broker.transport.{broker_config, broker_call, broker_read_incarnation}
+use app.debug_broker.transport.{broker_config, broker_call, broker_call_watching, broker_read_incarnation}
 use app.debug_broker.spawn.{broker_ensure_owner_kind}
-use app.debug_broker.launch_payload.{launch_payload_with_sink}
+use app.debug_broker.launch_payload.{launch_payload_with_sink_cap, launch_payload_with_merge}
 use app.debug_broker.backend.{OUTPUT_CONFIGURE_CORE_PREFIX}
-use app.debug_broker.output_wire.{OutputEntryV1, output_wire_decode}
+use app.debug_broker.output_wire.{OutputEntryV1, output_wire_decode, output_wire_split_gap, output_gap_line}
 use app.cli_debug.ci_failure_contract_v1.{CiFileSinkV1}
-use app.cli_debug.ci_supervisor_v1.{CiRunSpecV1, ci_supervise_v1}
+use app.cli_debug.ci_supervisor_v1.{CiRunSpecV1, CiCommandBoardV1, ci_supervise_v1, ci_supervise_release_v1, ci_cleanup_line_v1}
 
 pub struct DebugBgArgsV1:
     sub: text
@@ -38,6 +39,10 @@ pub struct DebugBgArgsV1:
     output_file: text
     output_given: bool
     stop_gen: i64
+    # A7: `--output-cap BYTES` file-sink rotation size (0 = journal default).
+    output_cap: i64 = 0
+    # A6: `--merge-output` captures stdout+stderr through one handle (arrival order kept).
+    merge_output: bool = false
 
 fn is_digits(s: text) -> bool:
     if s.byte_len() == 0:
@@ -96,6 +101,8 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
     var timeout_ms = 5000
     var backend = ""
     var stop_gen = -1
+    var output_cap = 0
+    var merge_output = false
     var i = 0
     if args.len() > 1 and args[0] == "output" and args[1] == "configure":
         sub = "configure"
@@ -110,6 +117,8 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
             run_args.push(a)
         elif a == "--bg" or a == "--background":
             flag_bg = true
+        elif a == "--merge-output":
+            merge_output = true
         elif a == "--interactive":
             flag_interactive = true
         elif a == "--ci":
@@ -120,7 +129,7 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
             backend = "interpreter"
         elif a == "--lldb":
             backend = "lldb"
-        elif a == "--daemon" or a == "--output" or a == "--output-file" or a == "--after" or a == "--timeout" or a == "--backend" or a == "--stop":
+        elif a == "--daemon" or a == "--output" or a == "--output-file" or a == "--after" or a == "--timeout" or a == "--backend" or a == "--stop" or a == "--output-cap":
             if i + 1 >= args.len():
                 return Err("{a} requires a value")
             val v = args[i + 1]
@@ -129,6 +138,10 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
                 daemon = v
             elif a == "--output-file":
                 output_file = v
+            elif a == "--output-cap":
+                if not is_digits(v) or v == "0":
+                    return Err("invalid --output-cap '{v}': expected a positive byte count")
+                output_cap = v.to_int() ?? 0
             elif a == "--output":
                 output_given = true
                 if v != "session" and v != "file" and v != "both":
@@ -159,12 +172,12 @@ pub fn parse_debug_bg_args(args: [text]) -> Result<DebugBgArgsV1, text>:
         if not output_given:
             return Err("output configure requires --output session|file|both")
     if sub == "wait" or is_mutation_verb(sub):
-        if not qualified_id_grammar_ok(target):
+        if target != "" and not qualified_id_grammar_ok(target):
             return Err("{sub} requires a qualified session id <daemon>/<sid>, e.g. host/d17")
     Ok(DebugBgArgsV1(sub: sub, target: target, program: program, run_args: run_args,
         flag_bg: flag_bg, flag_interactive: flag_interactive, flag_ci: flag_ci, daemon: daemon,
         output: output, force_session: force_session, after: after, timeout_ms: timeout_ms, backend: backend,
-        output_file: output_file, output_given: output_given, stop_gen: stop_gen))
+        output_file: output_file, output_given: output_given, stop_gen: stop_gen, output_cap: output_cap, merge_output: merge_output))
 
 pub fn debug_mode_input_v1(a: DebugBgArgsV1, env_ci: text, agent_ctx: bool, stdin_tty: bool, stdout_tty: bool) -> ModeInputV1:
     ModeInputV1(flag_bg: a.flag_bg, flag_interactive: a.flag_interactive, flag_ci: a.flag_ci,
@@ -184,7 +197,8 @@ pub fn render_running_v1(qid: text, output_path: text) -> [text]:
 
 # The one executable next command for a wait/inspect reply (text `Next:` and JSON argv agree).
 pub fn wait_next_v1(qid: text, state: text, hint: text) -> text:
-    if state == "STOPPED":
+    # EXITED: nothing left to wait for or resume; the dump-only assert/exit lives in inspect.
+    if state == "STOPPED" or state == "EXITED":
         return "simple debug inspect {qid}"
     hint
 
@@ -247,6 +261,29 @@ pub fn debug_fail_v1(json: bool, reason: text, code: i64) -> DebugOutV1:
 fn debug_root_display() -> text:
     env_get_or("SIMPLE_DEBUG_ROOT", ".simple/debug")
 
+# Task session: SIMPLE_DEBUG_SESSION, else the session the last successful `--bg` launch published.
+fn task_session_selected() -> text:
+    val env = env_get_or("SIMPLE_DEBUG_SESSION", "")
+    if env != "":
+        return env
+    task_selection_read(registry_root())
+
+# A command given no id acts on the published selection.
+fn with_selected_target(a: DebugBgArgsV1) -> DebugBgArgsV1:
+    if a.target != "":
+        return a
+    var b = a
+    b.target = task_session_selected()
+    b
+
+# Mutation target: an explicit id, else this task's SIMPLE_DEBUG_SESSION only.
+pub fn with_task_env_target(a: DebugBgArgsV1) -> DebugBgArgsV1:
+    if a.target != "":
+        return a
+    var b = a
+    b.target = env_get_or("SIMPLE_DEBUG_SESSION", "")
+    b
+
 # Daemon selection: --daemon / qualified id / task env / registry current / "local".
 fn resolve_daemon(explicit: text, qualified: text) -> Result<text, text>:
     val cur = registry_current(registry_root())
@@ -291,7 +328,8 @@ pub fn debug_bg_argv_v1(program: text, run_args: [text], simple_exe: text, launc
 
 pub fn debug_launch_request_v1(a: DebugBgArgsV1, daemon: text, rid: text) -> BrokerRequestV1:
     val argv = debug_bg_argv_v1(a.program, a.run_args, self_exe_path() ?? "bin/simple", cwd())
-    val payload = launch_payload_with_sink(argv, debug_output_mode_v1(a), a.output_file)
+    val sink_payload = launch_payload_with_sink_cap(argv, debug_output_mode_v1(a), a.output_file, a.output_cap)
+    val payload = if a.merge_output: launch_payload_with_merge(sink_payload) else: sink_payload
     broker_request_v1(rid, "launch", daemon, "", 0, "", 0, 0, 30000,
         debug_wire_v1(rid, daemon, "control", "debug", "launch", "text", payload))
 
@@ -329,12 +367,16 @@ fn owner_script_path() -> text:
 fn ensure_owner(root: text, daemon: text) -> Result<bool, text>:
     broker_ensure_owner_kind(root, daemon, "debug", self_exe_path() ?? "bin/simple", owner_script_path())
 
+# The broker owner for `daemon`, found live or spawned (used by `simple dap broker launch`).
+pub fn debug_ensure_owner_v1(root: text, daemon: text) -> Result<bool, text>:
+    ensure_owner(root, daemon)
+
 fn call_existing(daemon: text, op: text, sid: text, after: i64, timeout_ms: i64) -> BrokerReplyV1:
     val cfg = broker_config(registry_root(), daemon)
     val req = session_request(op, daemon, sid, broker_read_incarnation(cfg), after, timeout_ms)
     if not is_daemon_running(cfg.lock_path):
         return broker_reply_v1(req.request_id, BrokerStatusV1.OwnerLost, "no live broker owner for daemon '{daemon}'", None, 0, 0, "")
-    broker_call(cfg, req, timeout_ms + 10000)
+    broker_call_watching(cfg, req, timeout_ms + 10000)
 
 fn reply_ok(r: BrokerReplyV1) -> bool:
     match r.status:
@@ -460,9 +502,14 @@ fn strip_nl(t: text) -> text:
 # The assert stop (record.core = `assert at <loc> thread=.. cond=.. message=..`) and the journal
 # entries after --after: text gets `Assert:` and `[seq stream] text` lines before `Next:`; JSON
 # gets `stop`-site fields and an `output` array inside the one object.
-fn with_stop_and_output(lines: [text], json: bool, rec: SessionRecordV1, entries: [OutputEntryV1]) -> [text]:
-    val stopped = rec.target == TargetStateV1.Stopped and rec.core.starts_with("assert at ")
-    if lines.len() == 0 or (not stopped and entries.len() == 0):
+fn with_stop_and_output(lines: [text], json: bool, rec: SessionRecordV1, wire_entries: [OutputEntryV1]) -> [text]:
+    val split = output_wire_split_gap(wire_entries)
+    val entries = split.entries
+    val gap = split.gap
+    # STOPPED (backend-confirmed halt), EXITED (dump-only assert, N3-P1-1) and RUNNING (assert
+    # dumped, inferior not exited yet / hung) all show the site, so a timed-out wait still hints.
+    val stopped = rec.core.starts_with("assert at ")
+    if lines.len() == 0 or (not stopped and entries.len() == 0 and gap.is_none()):
         return lines
     val loc = before_text(after_text(rec.core, " at "), " thread=")
     val cond = before_text(after_text(rec.core, " cond="), " message=")
@@ -475,11 +522,16 @@ fn with_stop_and_output(lines: [text], json: bool, rec: SessionRecordV1, entries
         var parts: [text] = []
         for e in entries:
             parts.push("\{\"seq\":{e.seq},\"stream\":" + json_str(e.stream) + ",\"text\":" + json_str(e.text) + "\}")
+        if gap.is_some():
+            val g = gap.unwrap()
+            extra = extra + ",\"dropped\":\{\"bytes\":{g.dropped_bytes},\"before_seq\":{g.earliest_available},\"log_path\":" + json_str(g.log_path) + "\}"
         extra = extra + ",\"output\":[" + parts.join(",") + "]"
         return [s.substring(0, s.byte_len() - 1) + extra + "\}"] + lines[1:]
     var out: [text] = [lines[0]]
     if stopped:
         out.push("Assert: at {loc}  cond={cond}  message={msg}")
+    if gap.is_some():
+        out.push(output_gap_line(gap.unwrap()))
     for e in entries:
         out.push("[{e.seq} {e.stream}] {strip_nl(e.text)}")
     var i = 1
@@ -519,7 +571,12 @@ pub fn debug_mutation_request_v1(op: text, daemon: text, sid: text, incarnation:
 
 # resume | step | close <daemon>/<sid>: observe the current stop generation unless --stop
 # was given, then send the guarded mutation. Never retried under a fresh id.
-pub fn debug_mutate_v1(a: DebugBgArgsV1, json: bool) -> DebugOutV1:
+# A mutation never falls back to the workspace-wide published selection: two tasks in one
+# workspace share that file, so only an explicit id or this task's SIMPLE_DEBUG_SESSION may name it.
+pub fn debug_mutate_v1(a0: DebugBgArgsV1, json: bool) -> DebugOutV1:
+    val a = with_task_env_target(a0)
+    if a.target == "":
+        return debug_fail_v1(json, "{a0.sub} requires <daemon>/<sid> (or SIMPLE_DEBUG_SESSION); a mutation never uses the workspace selection", 2)
     match resolve_daemon(a.daemon, a.target):
         case Err(e): debug_fail_v1(json, e, 2)
         case Ok(daemon):
@@ -552,7 +609,14 @@ pub fn debug_bg_launch_v1(a: DebugBgArgsV1, json: bool) -> DebugOutV1:
                 case Err(e): debug_fail_v1(json, e, 1)
                 case Ok(_):
                     val req = debug_launch_request_v1(a, daemon, new_request_id("launch"))
-                    debug_launch_out_args_v1(broker_call(broker_config(root, daemon), req, 30000), a, daemon, json)
+                    val reply = broker_call(broker_config(root, daemon), req, 30000)
+                    match reply.record:
+                        case Some(rec):
+                            if reply_ok(reply):
+                                val _pub = task_selection_publish(root, qualified_id_format(rec.id))
+                        case None:
+                            pass
+                    debug_launch_out_args_v1(reply, a, daemon, json)
 
 # wait honours --timeout: the owner blocks at most one slice per request, so poll here until the
 # state, stop generation or output cursor moves past the baseline or the deadline passes.
@@ -575,7 +639,10 @@ fn wait_until_event(daemon: text, sid: text, a: DebugBgArgsV1) -> BrokerReplyV1:
                     return r
     call_existing(daemon, "wait", sid, a.after, 0)
 
-pub fn debug_wait_v1(a: DebugBgArgsV1, json: bool) -> DebugOutV1:
+pub fn debug_wait_v1(a0: DebugBgArgsV1, json: bool) -> DebugOutV1:
+    val a = with_selected_target(a0)
+    if a.target == "":
+        return debug_fail_v1(json, "no session selected: pass <daemon>/<sid> or launch with --bg first", 2)
     match resolve_daemon(a.daemon, a.target):
         case Err(e): debug_fail_v1(json, e, 2)
         case Ok(daemon):
@@ -624,20 +691,25 @@ pub fn debug_ci_run_v1(a: DebugBgArgsV1, json: bool) -> DebugOutV1:
         backend: if a.backend != "": a.backend else: "interp", incarnation: 1,
         test: a.program, build_id: env_get_or("SIMPLE_BUILD_ID", ""),
         program: prog, args: prog_args, timeout_ms: 600000, dump_enabled: false)
-    val result = ci_supervise_v1(CiFileSinkV1(), spec)
+    val release_cmd = env_get_or("SIMPLE_DEBUG_CI_RELEASE", "")
+    val result = if release_cmd != "": ci_supervise_release_v1(CiFileSinkV1(), spec, CiCommandBoardV1(program: release_cmd)) else: ci_supervise_v1(CiFileSinkV1(), spec)
+    # R42: the cleanup outcome is always shown (and persisted in <artifact_dir>/cleanup.json).
+    val cleanup = ci_cleanup_line_v1(result.board_released, result.release_error)
     var lines: [text] = []
     for l in result.console_lines:
         lines.push(l)
+    lines.push(cleanup)
     if json:
-        lines = [render_json_v1(if result.finish.exit_code == 0: "pass" else: "fail", "", 0, [])]
+        val base = render_json_v1(if result.finish.exit_code == 0: "pass" else: "fail", "", 0, [])
+        lines = [base.substring(0, base.byte_len() - 1) + ",\"cleanup\":" + json_str(cleanup) + "\}"]
     DebugOutV1(code: result.finish.exit_code, lines: lines)
 
 # ---- output configure (R37) ----
 
-# `output configure <daemon>/<sid> --output M [--output-file P]`: the sink rides in `core` behind
+# `output configure <daemon>/<sid> --output M [--output-file P] [--output-cap BYTES]`: the sink rides in `core` behind
 # OUTPUT_CONFIGURE_CORE_PREFIX (the broker backend surface is frozen); `configure` is a recorded op.
 pub fn debug_configure_request_v1(a: DebugBgArgsV1, daemon: text, sid: text, incarnation: i64, rid: text) -> BrokerRequestV1:
-    val core = OUTPUT_CONFIGURE_CORE_PREFIX + launch_payload_with_sink([], a.output, a.output_file)
+    val core = OUTPUT_CONFIGURE_CORE_PREFIX + launch_payload_with_sink_cap([], a.output, a.output_file, a.output_cap)
     broker_request_v1(rid, "configure", daemon, sid, incarnation, core, 0, 0, 5000,
         debug_wire_v1(rid, "{daemon}/{sid}", "control", "debug", "configure", "text", ""))
 

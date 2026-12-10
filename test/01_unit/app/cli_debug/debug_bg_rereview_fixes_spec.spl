@@ -1,7 +1,8 @@
 # @req REQ-SSPEC-APP
 # Fable re-review N-P0-1 / N-P1-2 / N-P1-3 (pure pieces, written first).
 # N-P0-1: a `.spl` program is launched as `<simple> run <abs.spl> --on-assert=debug [-- args]`
-#         and an ASSERT-RECORD line in its output becomes a STOPPED target with location+operands.
+#         and an ASSERT-RECORD line keeps location+operands; the inferior is EXITED (dump-only),
+#         never STOPPED unless a backend confirms the halt (N3-P1-1).
 # N-P1-2: wait/observe replies carry the journal entries after --after N; the CLI prints them
 #         as `[seq stream] text` and as a JSON `output` array.
 # N-P1-3: the owner serves pings and other short ops before at most one wait per cycle.
@@ -9,12 +10,12 @@ use std.spec.{describe, it, expect}
 use std.common.debug.contracts_v1.{debug_wire_v1}
 use std.daemon_sdk.types.{DaemonRequest}
 use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
-use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1, record_new, record_on_resume, record_on_assert_stop, record_encode, record_decode}
+use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1, record_new, record_on_resume, record_on_assert_stop, record_on_assert_exit, record_with_assert_reason, record_encode, record_decode}
 use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_request_v1, broker_reply_v1, reply_with_output, reply_encode, reply_decode, request_encode}
 use app.debug_broker.output_wire.{OutputEntryV1, output_wire_encode, output_wire_decode}
 use app.debug_broker.schedule.{owner_schedule_v1}
 use app.cli_debug.debug_bg_cli_v1.{debug_bg_argv_v1, debug_session_out_v1}
-use app.cli_debug.debug_broker_adapter_v1.{debug_assert_stop_v1}
+use app.cli_debug.debug_broker_adapter_v1.{debug_assert_stop_v1, debug_service_backend_v1}
 use std.common.debug.assert_record_v1.{on_assert_parse_v1}
 
 fn qid1() -> QualifiedSessionId:
@@ -47,25 +48,64 @@ describe "N-P0-1 assert stop":
         expect(debug_assert_stop_v1(out)).to_equal("assert at app.spl:4 thread=main cond=false message=a=3 b=4")
     it "is empty when no assert record was printed":
         expect(debug_assert_stop_v1("assertion failed\n")).to_equal("")
-    it "an assert stop moves the target to STOPPED, bumps the stop generation and keeps the exit code":
-        val r = record_on_assert_stop(running_rec(), "assert at app.spl:4 thread=main cond=false message=m", 1, 9)
-        expect(r.target).to_equal(TargetStateV1.Stopped)
-        expect(r.stop_generation).to_equal(1)
+    # N3-P1-1: --on-assert=debug only dumps and exits; nothing halts the inferior, so the
+    # session is EXITED with the assert kept as the reason. STOPPED needs a halting backend.
+    it "an assert reported by an exited inferior is EXITED with the real exit code and the assert kept":
+        val r = record_on_assert_exit(running_rec(), "assert at app.spl:4 thread=main cond=false message=m", 1, 9)
+        expect(r.target).to_equal(TargetStateV1.Exited)
+        expect(r.stop_generation).to_equal(0)
         expect(r.exit_code).to_equal(1)
         val back = record_decode(record_encode(r)).unwrap()
         expect(back.core).to_equal("assert at app.spl:4 thread=main cond=false message=m")
-    it "inspect of an assert-stopped session shows location and operands":
-        val r = record_on_assert_stop(running_rec(), "assert at app.spl:4 thread=main cond=false message=a=3 b=4", 1, 9)
+    it "an assert seen before the exit keeps the target running and the reason pending":
+        val r = record_with_assert_reason(running_rec(), "assert at app.spl:4 thread=main cond=false message=m", 9)
+        expect(r.target).to_equal(TargetStateV1.Running)
+        expect(r.stop_generation).to_equal(0)
+        expect(r.core).to_equal("assert at app.spl:4 thread=main cond=false message=m")
+    it "an assert-exited Windows fail-fast (0xC0000409) renders the CI code 134 plus the raw value":
+        val r = record_on_assert_exit(running_rec(), "assert at app.spl:4 thread=main cond=false message=m", 3221226505, 9)
+        expect(r.exit_code).to_equal(134)
+        expect(r.raw_exit_code).to_equal(3221226505)
         val o = debug_session_out_v1(broker_reply_v1("q", BrokerStatusV1.Ok, "", Some(r), 2, 9, ""), false)
-        expect(o.lines[0].starts_with("STOPPED xp/d1  stop=1")).to_equal(true)
+        expect(o.lines[0].contains("rc=134  raw_rc=3221226505")).to_equal(true)
+        expect(o.lines.join("\n").contains("Assert: at app.spl:4")).to_equal(true)
+    it "a running (not yet exited / hung) session with a pending assert still shows the Assert site":
+        val r = record_with_assert_reason(running_rec(), "assert at app.spl:4 thread=main cond=false message=a=3 b=4", 9)
+        val o = debug_session_out_v1(broker_reply_v1("q", BrokerStatusV1.Ok, "", Some(r), 2, 9, ""), false)
+        expect(o.lines[0].starts_with("RUNNING xp/d1")).to_equal(true)
+        expect(o.lines.join("\n").contains("Assert: at app.spl:4  cond=false  message=a=3 b=4")).to_equal(true)
+    it "inspect of an assert-exited session shows rc, location and operands and points at inspect":
+        val r = record_on_assert_exit(running_rec(), "assert at app.spl:4 thread=main cond=false message=a=3 b=4", 1, 9)
+        val o = debug_session_out_v1(broker_reply_v1("q", BrokerStatusV1.Ok, "", Some(r), 2, 9, ""), false)
+        expect(o.lines[0].starts_with("EXITED xp/d1  stop=0")).to_equal(true)
+        expect(o.lines[0].ends_with("rc=1")).to_equal(true)
         expect(o.lines.join("\n").contains("Assert: at app.spl:4  cond=false  message=a=3 b=4")).to_equal(true)
         expect(o.lines[o.lines.len() - 1]).to_equal("Next: simple debug inspect xp/d1")
-    it "json carries the stop location and operands":
-        val r = record_on_assert_stop(running_rec(), "assert at app.spl:4 thread=main cond=false message=m", 1, 9)
+    it "json of an assert-exited session carries location, operands and exit_code":
+        val r = record_on_assert_exit(running_rec(), "assert at app.spl:4 thread=main cond=false message=m", 1, 9)
         val o = debug_session_out_v1(broker_reply_v1("q", BrokerStatusV1.Ok, "", Some(r), 2, 9, ""), true)
         expect(o.lines.len()).to_equal(1)
+        expect(o.lines[0].contains("\"status\":\"exited\"")).to_equal(true)
+        expect(o.lines[0].contains("\"exit_code\":1")).to_equal(true)
         expect(o.lines[0].contains("\"location\":\"app.spl:4\"")).to_equal(true)
         expect(o.lines[0].contains("\"operands\":[\"false\",\"m\"]")).to_equal(true)
+    it "resume and step on an exited inferior are refused":
+        var b = debug_service_backend_v1()
+        val id = qid1()
+        expect(b.launch({"payload": ""}, id).is_ok()).to_equal(true)
+        b.records = [record_on_assert_exit(running_rec(), "assert at app.spl:4 thread=main cond=false message=m", 1, 9)]
+        val r1 = b.resume(id, "", false)
+        expect(r1.is_err()).to_equal(true)
+        expect(r1.unwrap_err().contains("exited")).to_equal(true)
+        expect(b.resume(id, "", true).is_err()).to_equal(true)
+        expect(b.records[0].target).to_equal(TargetStateV1.Exited)
+    it "a backend-confirmed halt (record_on_assert_stop) is still STOPPED":
+        val r = record_on_assert_stop(running_rec(), "assert at app.spl:4 thread=main cond=false message=m", -1, 9)
+        expect(r.target).to_equal(TargetStateV1.Stopped)
+        expect(r.stop_generation).to_equal(1)
+        val o = debug_session_out_v1(broker_reply_v1("q", BrokerStatusV1.Ok, "", Some(r), 2, 9, ""), false)
+        expect(o.lines[0].starts_with("STOPPED xp/d1  stop=1")).to_equal(true)
+        expect(o.lines.join("\n").contains("Assert: at app.spl:4")).to_equal(true)
 
 describe "N-P1-2 journal entries on wait":
     it "the output wire codec round-trips seq, stream and multi-line text":

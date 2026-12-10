@@ -1,0 +1,56 @@
+# reason: the task-selection file carries a daemon name and a qualified session id as text.
+#![allow(primitive_api)]
+# Task selection (design section 3): the session a successful `--bg` launch published as
+# "current", read back by `wait`/`resume`/`step`/`close` when no id is given.
+# Lockless: one temp file + rename per publish, so a reader sees the old or the new id, never a mix.
+use std.io_runtime.{env_get, file_read, file_write, file_exists, file_rename, mkdir_p, getpid, time_now_unix_micros}
+use app.debug_broker.ids.{qualified_id_grammar_ok}
+use app.debug_broker.registry.{registry_use}
+
+# Selection key (N4-P2-14): SIMPLE_DEBUG_TASK, else SIMPLE_AGENT_ID, so two agents in one
+# workspace keep separate selections. No key keeps the shared workspace file.
+fn selection_key() -> text:
+    val task = env_get("SIMPLE_DEBUG_TASK")
+    if task != "": task else: env_get("SIMPLE_AGENT_ID")
+
+# Only [A-Za-z0-9_-] survive in the file name; anything else becomes "_".
+pub fn task_selection_path_for(root: text, key: text) -> text:
+    if key == "":
+        return "{root}/current_session"
+    var safe = ""
+    for c in key.chars():
+        val ok = (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_" or c == "-"
+        safe = safe + (if ok: c else: "_")
+    "{root}/current_session.{safe}"
+
+fn selection_path(root: text) -> text:
+    task_selection_path_for(root, selection_key())
+
+# Empty text when nothing was published or the file holds a malformed id.
+pub fn task_selection_read(root: text) -> text:
+    val path = selection_path(root)
+    if not file_exists(path):
+        return ""
+    val qid = file_read(path).trim()
+    if qualified_id_grammar_ok(qid):
+        return qid
+    ""
+
+# Publish `<daemon>/<sid>` as the task selection and its daemon as the registry current.
+# Nothing is written when the id is malformed, so a failed launch can never replace a good
+# selection; call this only after the launch reply was RUNNING.
+pub fn task_selection_publish(root: text, qid: text) -> Result<bool, text>:
+    if not qualified_id_grammar_ok(qid):
+        return Err("cannot publish selection: '{qid}' is not <daemon>/<sid>")
+    if not mkdir_p(root):
+        return Err("cannot create {root}")
+    val path = selection_path(root)
+    val tmp = "{path}.tmp.{getpid()}.{time_now_unix_micros()}"
+    if not file_write(tmp, "{qid}\n"):
+        return Err("cannot write {tmp}")
+    if not file_rename(tmp, path):
+        return Err("cannot publish {path}")
+    # The registry current is best effort: an unregistered (in-process) daemon keeps the file selection.
+    val daemon = qid.split("/")[0]
+    val _used = registry_use(root, daemon)
+    Ok(true)
