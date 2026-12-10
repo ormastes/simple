@@ -14,7 +14,7 @@ use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1
 use app.debug_broker.spawn.{broker_ensure_owner_kind}
 use app.cli_debug.debug_bg_cli_v1.{owner_script_for_exe}
 use app.debug_broker.state.{SessionRecordV1}
-use app.debug_broker.transport.{broker_config, broker_call, broker_read_incarnation}
+use app.debug_broker.transport.{broker_config, broker_call_watching, broker_read_incarnation}
 use app.debug_broker.registry.{registry_root}
 use app.debug_broker.task_selection.{task_selection_publish}
 use app.mcp_t32.session_worker.{t32_pick_op_core}
@@ -78,8 +78,17 @@ fn probe_reattach_hint(r: BrokerReplyV1) -> text:
 # a T32 session is driven by `simple t32`, so those hints are re-targeted here.
 pub fn t32_hint(hint: text) -> text:
     val words = hint.split(" ")
-    if words.len() >= 4 and words[0] == "simple" and words[1] == "debug" and (words[2] == "observe" or words[2] == "wait"):
+    if words.len() < 3 or words[0] != "simple" or words[1] != "debug":
+        return hint
+    if words.len() >= 4 and (words[2] == "observe" or words[2] == "wait"):
         return "simple t32 --session {words[3]} status"
+    if words[2] == "launch":
+        # OwnerLost: "simple debug launch (session <daemon>/<sid> lost ...)" -> open a new T32 session.
+        val tail = if hint.len() > 20: hint.substring(20) else: ""
+        if words.len() >= 5 and words[3] == "(session" and words[4].contains("/"):
+            val daemon = words[4].split("/")[0]
+            return "simple t32 --daemon {daemon} sessions open <host> <port> <name> <arch> {tail}"
+        return "simple t32 sessions open <host> <port> <name> <arch> {tail}".trim()
     hint
 
 # (text, exit code). Only Ok exits 0.
@@ -184,7 +193,7 @@ pub fn t32_open_after_call(r: BrokerReplyV1, daemon: text, incarnation: i64, loc
         None, 0, 0, "simple t32 --daemon {daemon} sessions list (check for a new session before opening again)")
 
 fn call_checked(cfg: DaemonConfig, req: BrokerRequestV1, daemon: text, inc: i64) -> BrokerReplyV1:
-    val r = broker_call(cfg, req, 5000)
+    val r = broker_call_watching(cfg, req, 5000)
     t32_after_call(r, daemon, inc, is_daemon_running(cfg.lock_path), broker_read_incarnation(cfg))
 
 # IO: forward one CLI command to the daemon owning `qualified`. Mutations first observe
@@ -257,7 +266,7 @@ pub fn t32_broker_open(daemon: text, args: [text], core: text) -> (text, i64):
     val req = broker_request_v1(rid, "launch", daemon, "", 0, core, 0, 0, 30000, wire)
     val cfg = broker_config(root, daemon)
     val inc = broker_read_incarnation(cfg)
-    val reply = t32_open_after_call(broker_call(cfg, req, 30000), daemon, inc, is_daemon_running(cfg.lock_path), broker_read_incarnation(cfg))
+    val reply = t32_open_after_call(broker_call_watching(cfg, req, 30000), daemon, inc, is_daemon_running(cfg.lock_path), broker_read_incarnation(cfg))
     # R16: a successful open becomes the task selection, like a `simple debug --bg` launch.
     if is_ok(reply.status):
         match reply.record:
