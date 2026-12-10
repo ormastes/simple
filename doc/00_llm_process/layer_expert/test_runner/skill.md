@@ -347,7 +347,7 @@ for retained ports: [tiny_ui layer expert](../tiny_ui/skill.md) § Review traps.
 
 ## Profile pinning from `simple.sdn` (WP-4, 2026-08-07)
 
-`resolve_effective_profile` (`src/lib/nogc_sync_mut/test_runner/test_runner_config.spl`)
+`resolve_effective_profile` (`src/app/test_runner/nogc_sync_mut/test_runner_config.spl`)
 reads the **canonical SDN indent/colon** form only:
 
 ```

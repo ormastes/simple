@@ -27,7 +27,7 @@ Current source seams: `app.traceability.extract.snapshot_pipeline` builds scoped
 graphs with content-derived manifests; `app.traceability.snapshot_preview`
 exposes unverified local inspection through the existing checker entry point.
 `std.common.traceability.run_plan` reconciles actual events against separately
-frozen intent, while `std.nogc_sync_mut.test_runner.trace_transport` checks missing
+frozen intent, while `app.test_runner.nogc_sync_mut.trace_transport` checks missing
 per-file carriers. Runner persistence precedes docgen. None of these source
 changes has native execution evidence yet. Persistent pre-dispatch plans,
 provenance admission, complete reports and trusted gates remain open.

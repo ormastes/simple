@@ -55,7 +55,7 @@
 #define HANDLE_MAGIC 0x5C5700A5  /* "SCV\0" + sentinel */
 
 /* Hardened contract constants — mirrored on the Simple side in
- * src/lib/scv/wasm_shim_contract.spl (the enforced-today half).  */
+ * src/compiler/80.driver/scv/wasm_shim_contract.spl (the enforced-today half).  */
 #define SCV_WASM_MAX_INPUT_BYTES  (16 * 1024 * 1024)  /* per-parse source cap  */
 #define SCV_WASM_FUEL_BUDGET      1000000000ULL       /* instructions per parse */
 #define SCV_WASM_MAX_MEMORY_BYTES (64 * 1024 * 1024)  /* store linear-mem cap  */

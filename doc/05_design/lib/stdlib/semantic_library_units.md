@@ -890,3 +890,8 @@ encoding 18, host-adapters 17, net 16, core 15, io-fs 11, sosix 10, others
 36; 50 rows point at io-sffi, 20 of them at `io_runtime`. `std.sffi.wall_clock`
 and `nogc_sync_mut/rt_prims` (both rt-base) now each wrap
 `rt_time_now_unix_micros`; merging the two is a follow-up.
+
+**Moves follow-ups (2026-12-10).** `app/dap/nogc_sync_mut/dap_comm_adapter`
+is deleted: after `baremetal/mod` dropped its unused import nothing imports the
+file or names `DapCommAdapter`, and its own import (`app.dap.nogc_sync_mut.adapter`)
+names a module that does not exist.

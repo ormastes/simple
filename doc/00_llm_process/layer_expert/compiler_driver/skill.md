@@ -316,7 +316,7 @@ serialize on `build/scv/compile-events/refresh.lock` nor fail with
 copies. Every published SCV object is immutable + content-addressed, the
 pointer swap is an atomic rename with a pre-swap compare, and reclamation is
 age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
-`src/lib/scv/compile_*.spl` or the workaround store: the guard
+`src/compiler/80.driver/scv/compile_*.spl` or the workaround store: the guard
 `scripts/check/check-no-refresh-file-lock.shs` fails closed on it. See
 `doc/05_design/compiler/scv/lockless_refresh.md`.
 
@@ -436,7 +436,7 @@ Stage 1 of `doc/05_design/lib/stdlib/semantic_library_units.md`, §5 items 4-5.
 
 `doc/05_design/lib/stdlib/compiler_app_library_units.md`: 56
 units (23 `c-*` along the numbered layers, `c-scv` reserved empty for the
-src/lib/scv -> 80.driver/scv move; 70.backend, 80.driver, 90.tools and
+src/compiler/80.driver/scv -> 80.driver/scv move; 70.backend, 80.driver, 90.tools and
 llm_caret split by subdirectory; 33 `app-*` grouping the 305 sub-apps by domain, owner-accepted default).
 Map `scripts/check/lib_unit_graph/compiler_app_unit_map.txt` (`path` lines,
 longest match wins); gate `check-compiler-app-unit-graph.shs` (row
