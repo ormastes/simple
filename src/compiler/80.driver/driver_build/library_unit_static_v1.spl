@@ -7,6 +7,7 @@
 #       iface.sdn               unit interface digest + per-module body-free digests
 #       receipt.sdn             write-once ownership receipt (artifact_kind: "archive")
 
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.io_runtime.{file_exists, file_read, file_copy, file_delete, file_rename, file_size_raw, file_hash_sha256_or_shell, dir_create_all, env_get, host_os, host_arch, getpid}
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_keep_newest_dirs}
 use std.nogc_sync_mut.io.pipe.{stdout_flush}
@@ -14,10 +15,12 @@ use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
 use compiler.common.cache.darwin_runtime_provider_manifest.{darwin_runtime_artifact_error_v1}
 use compiler.driver.driver_build.source_inventory_glob_v1.{source_inventory_glob_match_v1}
 use compiler.driver.driver_build.source_inventory_scan_v1.{source_inventory_scan_resolve_v1}
-use compiler.driver.driver_build.library_unit_plan_v1.{LibraryUnitDeclV1, LibraryUnitPlanEntryV1, library_unit_plan_v1, library_unit_cache_key_v1, library_unit_path_normalize_v1,
-    library_unit_partition_sources_guard_v1}
+use compiler.driver.driver_build.library_unit_plan_v1.{LibraryUnitDeclV1, LibraryUnitPlanEntryV1, library_unit_plan_v1, library_unit_cache_key_v1, library_unit_path_normalize_v1}
 use compiler.driver.driver_build.library_unit_manifest_v1.{LibraryUnitManifestV1, library_unit_manifest_closure_v1}
 use compiler.driver.driver_build.library_unit_iface_v1.{LibraryUnitIfaceBuildRequestV1, library_unit_source_digest_v1, library_unit_iface_build_resolved_v1, library_unit_iface_write_v1, library_unit_iface_read_v1}
+use compiler.driver.driver_build.library_unit_partition_v1.{LibraryUnitListedPartitionV1,
+    library_unit_listed_partition_v1, library_unit_unlisted_manifests_v1,
+    library_unit_without_listed_v1, library_unit_source_family_v1}
 use compiler.driver.driver_build.library_unit_archive_v1.{LibraryUnitReceiptV1, LIBRARY_UNIT_ARTIFACT_ARCHIVE_V1, library_unit_archive_dir_v1, library_unit_archive_path_v1, library_unit_iface_path_v1, library_unit_receipt_path_v1, library_unit_receipt_publish_v1, library_unit_receipt_read_v1, library_unit_archive_write_v1, library_unit_archive_complete_v1}
 use compiler.driver.driver_build.library_unit_link_v1.{library_unit_link_set_v1}
 use compiler.driver.driver_build.library_unit_dynlib_v1.{LibraryUnitClosureModuleRowV1, LibraryUnitClosurePackageRequestV1, LibraryUnitHostTagV1, LibraryUnitRepoRootResolveRequestV1, library_unit_resolve_host_tag_v1, library_unit_stage3_host_match_error_v1, library_unit_source_is_primitive_static_for_host_v1, library_unit_source_is_unneeded_stage3_dynlib_v1, library_unit_resolve_repo_root_v1}
@@ -34,6 +37,12 @@ pub struct LibraryUnitStaticArtifactV1:
     receipt_path: text
     iface_digest: text
     reused: bool
+    # One archive per memory-model family the unit holds (owner decision §7.3),
+    # parallel arrays sorted by family; a single-family unit's one entry is
+    # `archive_path` itself. `object_families` is parallel to `object_paths`.
+    family_names: [text] = []
+    family_archives: [text] = []
+    object_families: [text] = []
 
 pub struct LibraryUnitStaticLinkPlanV1:
     effective_link_objects: [text]
@@ -125,6 +134,12 @@ fn _static_most_specific_owner_v1(manifests: [LibraryUnitManifestV1], rel_source
             best_name = m.name
     best_name
 
+# Listed file map first, then the directory-prefix rule over `prefix_manifests`.
+fn _static_owner_v1(listed: LibraryUnitListedPartitionV1, prefix_manifests: [LibraryUnitManifestV1], rel_source: text) -> text:
+    if listed.owner_by_file.contains_key(rel_source):
+        return listed.owner_by_file[rel_source]
+    _static_most_specific_owner_v1(prefix_manifests, rel_source)
+
 fn _static_closure_rel_files_for_unit_v1(root: text, unit_dir_rel: text, rows: [LibraryUnitClosureModuleRowV1]) -> [text]:
     val prefix = if unit_dir_rel == "" or unit_dir_rel == ".": "" else: unit_dir_rel + "/"
     var seen: {text: bool} = {}
@@ -202,9 +217,102 @@ fn _static_verify_reuse_v1(unit_dir: text, unit_name: text, unit_key: text) -> O
         object_paths: object_paths, iface_path: iface_path,
         receipt_path: library_unit_receipt_path_v1(unit_dir), iface_digest: receipt.iface_digest, reused: true))
 
+# Publish one archive per family `art`'s objects hold (owner decision §7.3).
+# `families` maps a staged object name to its family. It is recorded at build
+# time in `object_families.txt` (one `<name>\t<family>` line per object) and
+# read back on reuse: the unit key does not cover closure rows, so a reused
+# artifact's objects cannot be relabelled from the current request's rows.
+# A single-family unit keeps `archive_path` as its one family archive. Family
+# archives live beside the whole-unit archive under the same content key; a
+# missing or empty one is rewritten.
+fn _static_with_families_v1(art: LibraryUnitStaticArtifactV1, families: Dict<text, text>) -> Result<LibraryUnitStaticArtifactV1, text>:
+    var names: [text] = []
+    var obj_fams: [text] = []
+    var fams: [text] = []
+    for op in art.object_paths:
+        val name = op.substring(op.rfind("/") + 1)
+        if not families.contains_key(name):
+            return Err("unit '{art.unit}': staged object '{name}' has no recorded family")
+        val fam = families[name]
+        names.push(name)
+        obj_fams.push(fam)
+        if not fams.contains(fam):
+            fams.push(fam)
+    val sorted = canonical_identity_sort_texts(fams)
+    var archives: [text] = []
+    if sorted.len() <= 1:
+        archives.push(art.archive_path)
+    else:
+        for fam in sorted:
+            val fam_unit = if fam == "": "{art.unit}.nofamily" else: "{art.unit}.{fam}"
+            val path = library_unit_archive_path_v1(art.unit_dir, fam_unit)
+            if not file_exists(path) or file_size_raw(path) <= 0:
+                var members: [text] = []
+                var k = 0
+                while k < names.len():
+                    if obj_fams[k] == fam:
+                        members.push(names[k])
+                    k = k + 1
+                match library_unit_archive_write_v1(art.unit_dir, fam_unit, members):
+                    case Ok(_): pass
+                    case Err(e): return Err(e)
+            archives.push(path)
+    Ok(LibraryUnitStaticArtifactV1(
+        unit: art.unit, unit_key: art.unit_key, unit_dir: art.unit_dir, archive_path: art.archive_path,
+        object_paths: art.object_paths, iface_path: art.iface_path, receipt_path: art.receipt_path,
+        iface_digest: art.iface_digest, reused: art.reused,
+        family_names: sorted, family_archives: archives, object_families: obj_fams))
+
+fn _static_families_path_v1(unit_dir: text) -> text:
+    "{unit_dir}/object_families.txt"
+
+# None when the sidecar is absent, malformed, or misses one of `object_paths`
+# (lost, or written for another row order): the caller then takes the
+# no-sidecar path instead of failing.
+fn _static_read_families_v1(unit_dir: text, object_paths: [text]) -> Option<Dict<text, text>>:
+    val path = _static_families_path_v1(unit_dir)
+    if not file_exists(path):
+        return None
+    var out: Dict<text, text> = {}
+    for line in file_read(path).split("\n"):
+        if line == "":
+            continue
+        val tab = line.index_of("\t")
+        if tab <= 0:
+            return None
+        out[line.substring(0, tab)] = line.substring(tab + 1)
+    for op in object_paths:
+        if not out.contains_key(op.substring(op.rfind("/") + 1)):
+            return None
+    Some(out)
+
+# Staged object `<row index>_<module>.o` -> family of that closure row, merged
+# into the existing sidecar (a rebuild under another row order stages new
+# names beside the receipt's, and both must stay labelled).
+fn _static_record_families_v1(unit_dir: text, unit: text, names: [text], row_families: [text]) -> Result<Dict<text, text>, text>:
+    var out: Dict<text, text> = {}
+    val path = _static_families_path_v1(unit_dir)
+    if file_exists(path):
+        for line in file_read(path).split("\n"):
+            val tab = line.index_of("\t")
+            if tab > 0:
+                out[line.substring(0, tab)] = line.substring(tab + 1)
+    for name in names:
+        val us = name.index_of("_")
+        val idx = if us > 0: (name.substring(0, us).to_i64() ?? -1) else: -1
+        if idx < 0 or idx >= row_families.len():
+            return Err("unit '{unit}': staged object '{name}' maps to no closure row")
+        out[name] = row_families[idx]
+    var body = ""
+    for key in canonical_identity_sort_texts(out.keys()):
+        body = body + "{key}\t{out[key]}\n"
+    if not file_atomic_write(path, body):
+        return Err("unit '{unit}': cannot write {path}")
+    Ok(out)
+
 fn _static_build_or_reuse_unit_v1(
         unit_name: text, unit_fs_dir: text, rel_files: [text],
-        unit_rows: [LibraryUnitClosureModuleRowV1], dep_ifaces: [(text, text)],
+        unit_rows: [LibraryUnitClosureModuleRowV1], row_families: [text], families_on: bool, restricted: bool, dep_ifaces: [(text, text)],
         req: LibraryUnitClosurePackageRequestV1
 ) -> Result<(text, text, Option<LibraryUnitStaticArtifactV1>), text>:
     val iface_built = match library_unit_iface_build_resolved_v1(
@@ -215,8 +323,20 @@ fn _static_build_or_reuse_unit_v1(
     val unit_dir = library_unit_archive_dir_v1(req.cache_root, unit_name, unit_key)
     match _static_verify_reuse_v1(unit_dir, unit_name, unit_key):
         case Some(reused_art):
-            val _pruned = _static_prune_unit_key_dirs_v1(req.cache_root, unit_name, unit_key)
-            return Ok((iface_built.source_digest, iface_built.iface.digest, Some(reused_art)))
+            val fams_opt = if families_on: _static_read_families_v1(unit_dir, reused_art.object_paths) else: None
+            match fams_opt:
+                case Some(fams):
+                    val _pruned = _static_prune_unit_key_dirs_v1(req.cache_root, unit_name, unit_key)
+                    val reused_fam = match _static_with_families_v1(reused_art, fams):
+                        case Ok(a): a
+                        case Err(e): return Err(e)
+                    return Ok((iface_built.source_digest, iface_built.iface.digest, Some(reused_fam)))
+                case None:
+                    # No recorded families (built before the sidecar): fine for
+                    # an unrestricted link (whole archive); a restricted one rebuilds.
+                    if not restricted:
+                        val _pruned_old = _static_prune_unit_key_dirs_v1(req.cache_root, unit_name, unit_key)
+                        return Ok((iface_built.source_digest, iface_built.iface.digest, Some(reused_art)))
         case None:
             pass
     if unit_rows.len() == 0:
@@ -254,10 +374,21 @@ fn _static_build_or_reuse_unit_v1(
     for obj_name in staged_names:
         object_paths.push("{unit_dir}/objects/{obj_name}")
     val _pruned_fresh = _static_prune_unit_key_dirs_v1(req.cache_root, unit_name, unit_key)
-    Ok((iface_built.source_digest, iface_built.iface.digest, Some(LibraryUnitStaticArtifactV1(
+    val plain = LibraryUnitStaticArtifactV1(
         unit: unit_name, unit_key: unit_key, unit_dir: unit_dir, archive_path: verified_archive,
         object_paths: object_paths, iface_path: iface_path, receipt_path: receipt_path,
-        iface_digest: iface_built.iface.digest, reused: false))))
+        iface_digest: iface_built.iface.digest, reused: false)
+    # A closure with no listed unit writes exactly what it wrote before: no
+    # sidecar, no family archives.
+    if not families_on:
+        return Ok((iface_built.source_digest, iface_built.iface.digest, Some(plain)))
+    val recorded = match _static_record_families_v1(unit_dir, unit_name, staged_names, row_families):
+        case Ok(m): m
+        case Err(e): return Err(e)
+    val fresh = match _static_with_families_v1(plain, recorded):
+        case Ok(a): a
+        case Err(e): return Err(e)
+    Ok((iface_built.source_digest, iface_built.iface.digest, Some(fresh)))
 
 fn _static_package_primitive_archive_v1(
         root: text, host_tag: LibraryUnitHostTagV1, cache_root: text,
@@ -296,6 +427,12 @@ fn _static_package_primitive_archive_v1(
         case Err(e): return Err(e)
     val _pruned = _static_prune_unit_key_dirs_v1(cache_root, prim_unit, prim_key)
     Ok(built)
+
+fn _static_row_families_v1(root: text, rows: [LibraryUnitClosureModuleRowV1]) -> [text]:
+    var out: [text] = []
+    for row in rows:
+        out.push(library_unit_source_family_v1(_static_strip_scv_snapshot_prefix_v1(root, row.source_path)))
+    out
 
 fn _static_append_unit_row(mut rows_by_unit: {text: [LibraryUnitClosureModuleRowV1]}, unit_name: text, row: LibraryUnitClosureModuleRowV1):
     var bucket = rows_by_unit[unit_name]
@@ -338,8 +475,21 @@ pub fn library_unit_partition_and_archive_closure_v1(
             target_unit_name = m.name
     if target_unit_name == "":
         return Err("manifest at '{target_dir}' resolved no target unit name")
-    val sources_guard = library_unit_partition_sources_guard_v1(decls)
-    if sources_guard.is_err(): return Err(sources_guard.unwrap_err())
+    # Listed sources (§5 item 6): when any unit lists `source_paths`, rows go
+    # to units by the listed file map first, then by directory prefix among
+    # the unlisted manifests; a row nobody owns is an error. With no listed
+    # unit the partition below is the directory-prefix rule, unchanged.
+    val any_listed = decls.any(\d: d.sources.len() > 0)
+    val listed = if any_listed:
+        match library_unit_listed_partition_v1(root, manifests):
+            case Ok(p): p
+            case Err(e): return Err(e)
+    else:
+        LibraryUnitListedPartitionV1(owner_by_file: {}, files_by_unit: {})
+    val owner_manifests = if any_listed: library_unit_unlisted_manifests_v1(manifests) else: manifests
+    # Family filtering applies to closures with a listed unit only: an unlisted
+    # closure links exactly as before whatever the policy lists.
+    val restrict = any_listed and req.allowed_families.len() > 0
     val plan = match library_unit_plan_v1(decls):
         case Ok(p): p
         case Err(e): return Err(e)
@@ -364,18 +514,24 @@ pub fn library_unit_partition_and_archive_closure_v1(
                     primitive_static_objects.push(row.object_path)
             elif stage3_env == "1" and library_unit_source_is_unneeded_stage3_dynlib_v1(rel_src, host_tag.platform, host_tag.cpu):
                 continue
-            elif rel_src.starts_with("src/lib/") and rows_by_unit.contains_key("simple-std"):
+            elif (any_listed and listed.owner_by_file.contains_key(rel_src) and
+                    listed.owner_by_file[rel_src] != target_unit_name and
+                    manifest_by_name[listed.owner_by_file[rel_src]].kind == "library"):
+                _static_append_unit_row(rows_by_unit, listed.owner_by_file[rel_src], row)
+            elif rel_src.starts_with("src/lib/") and rows_by_unit.contains_key("simple-std") and manifest_by_name["simple-std"].sources.len() == 0:
                 _static_append_unit_row(rows_by_unit, "simple-std", row)
-            elif rel_src.starts_with("src/compiler/00.common/") and rows_by_unit.contains_key("simple-compiler-common"):
+            elif rel_src.starts_with("src/compiler/00.common/") and rows_by_unit.contains_key("simple-compiler-common") and manifest_by_name["simple-compiler-common"].sources.len() == 0:
                 _static_append_unit_row(rows_by_unit, "simple-compiler-common", row)
-            elif rel_src.starts_with("src/compiler/") and rows_by_unit.contains_key("simple-compiler"):
+            elif rel_src.starts_with("src/compiler/") and rows_by_unit.contains_key("simple-compiler") and manifest_by_name["simple-compiler"].sources.len() == 0:
                 _static_append_unit_row(rows_by_unit, "simple-compiler", row)
             elif (rel_src.starts_with("src/app/") or rel_src.starts_with("src/compositions/") or
                     rel_src.starts_with("src/os/") or (stage3_env != "1" and rel_src.starts_with("src/plugins/"))):
                 if row.object_path != "":
                     app_unit_rows.push(row)
             else:
-                val owner = _static_most_specific_owner_v1(manifests, rel_src)
+                val owner = _static_owner_v1(listed, owner_manifests, rel_src)
+                if any_listed and owner == "":
+                    return Err("LIBRARY_UNIT_SOURCE_UNOWNED: closure source '{rel_src}' is claimed by no unit")
                 if owner != "" and owner != target_unit_name and manifest_by_name.contains_key(owner) and manifest_by_name[owner].kind == "library":
                     _static_append_unit_row(rows_by_unit, owner, row)
                 elif row.object_path != "":
@@ -383,7 +539,9 @@ pub fn library_unit_partition_and_archive_closure_v1(
     else:
         for row in req.rows:
             val rel_src = _static_strip_scv_snapshot_prefix_v1(root, row.source_path)
-            val owner = _static_most_specific_owner_v1(manifests, rel_src)
+            val owner = _static_owner_v1(listed, owner_manifests, rel_src)
+            if any_listed and owner == "":
+                return Err("LIBRARY_UNIT_SOURCE_UNOWNED: closure source '{rel_src}' is claimed by no unit")
             if owner != "" and owner != target_unit_name and manifest_by_name.contains_key(owner) and manifest_by_name[owner].kind == "library":
                 _static_append_unit_row(rows_by_unit, owner, row)
             elif row.object_path != "":
@@ -405,18 +563,28 @@ pub fn library_unit_partition_and_archive_closure_v1(
         if entry.kind != "library":
             continue
         val m = manifest_by_name[entry.name]
-        val unit_fs_dir = if root == "" or root == ".": m.dir else: "{root}/{m.dir}"
+        val is_listed = m.sources.len() > 0
+        # A listed unit is rooted at the workspace: its files may sit outside m.dir.
+        val unit_dir_rel = if is_listed: "." else: m.dir
+        val unit_fs_dir = if root == "" or root == ".": unit_dir_rel else: "{root}/{unit_dir_rel}"
         val unit_rows = rows_by_unit[entry.name]
         if is_simple_app and unit_rows.len() == 0:
             source_digest_by_unit[entry.name] = "empty-closure-unit-v1:" + entry.name
             iface_digest_by_unit[entry.name] = "empty-closure-iface-v1:" + entry.name
             continue
-        val resolved_files = if is_simple_app: _static_closure_rel_files_for_unit_v1(root, m.dir, unit_rows) else: source_inventory_scan_resolve_v1(unit_fs_dir, m.includes, m.excludes)
+        val resolved_files = if is_simple_app:
+            _static_closure_rel_files_for_unit_v1(root, unit_dir_rel, unit_rows)
+        elif is_listed:
+            listed.files_by_unit[entry.name]
+        elif any_listed:
+            library_unit_without_listed_v1(listed, m.dir, source_inventory_scan_resolve_v1(unit_fs_dir, m.includes, m.excludes))
+        else:
+            source_inventory_scan_resolve_v1(unit_fs_dir, m.includes, m.excludes)
         var dep_ifaces: [(text, text)] = []
         for dep in entry.deps:
             dep_ifaces.push((dep, iface_digest_by_unit[dep]))
         val (u_src_digest, u_ifc_digest, maybe_art) = match _static_build_or_reuse_unit_v1(
-                entry.name, unit_fs_dir, resolved_files, unit_rows, dep_ifaces, req):
+                entry.name, unit_fs_dir, resolved_files, unit_rows, _static_row_families_v1(root, unit_rows), any_listed, restrict, dep_ifaces, req):
             case Ok(t): t
             case Err(e): return Err(e)
         source_digest_by_unit[entry.name] = u_src_digest
@@ -437,8 +605,11 @@ pub fn library_unit_partition_and_archive_closure_v1(
         for dep_name in ["simple-compiler", "simple-compiler-common", "simple-std"]:
             if iface_digest_by_unit.contains_key(dep_name) and iface_digest_by_unit[dep_name] != "":
                 app_dep_ifaces.push((dep_name, iface_digest_by_unit[dep_name]))
+        for le in plan:
+            if manifest_by_name.contains_key(le.name) and manifest_by_name[le.name].sources.len() > 0 and iface_digest_by_unit.contains_key(le.name):
+                app_dep_ifaces.push((le.name, iface_digest_by_unit[le.name]))
         val (_app_sd, _app_id, maybe_app_art) = match _static_build_or_reuse_unit_v1(
-                "simple-app", app_fs_dir, app_rel_files, app_unit_rows, app_dep_ifaces, req):
+                "simple-app", app_fs_dir, app_rel_files, app_unit_rows, _static_row_families_v1(root, app_unit_rows), any_listed, restrict, app_dep_ifaces, req):
             case Ok(t): t
             case Err(e): return Err(e)
         match maybe_app_art:
@@ -477,10 +648,27 @@ pub fn library_unit_partition_and_archive_closure_v1(
 
     var link_order_archives: [text] = []
     var unit_object_paths_in_link_order: [text] = []
+    # A restricted target (`allowed_families`, listed closure) links only the family archives (and
+    # objects) it allows; a family-neutral source ("") is always linked.
+    # Unrestricted targets link the whole-unit archive exactly as before.
     for art in link_order_artifacts:
-        link_order_archives.push(art.archive_path)
-        for op in art.object_paths:
-            unit_object_paths_in_link_order.push(op)
+        if restrict:
+            var fi = 0
+            while fi < art.family_names.len():
+                val fam = art.family_names[fi]
+                if fam == "" or req.allowed_families.contains(fam):
+                    link_order_archives.push(art.family_archives[fi])
+                fi = fi + 1
+            var oi = 0
+            while oi < art.object_paths.len():
+                val fam = art.object_families[oi]
+                if fam == "" or req.allowed_families.contains(fam):
+                    unit_object_paths_in_link_order.push(art.object_paths[oi])
+                oi = oi + 1
+        else:
+            link_order_archives.push(art.archive_path)
+            for op in art.object_paths:
+                unit_object_paths_in_link_order.push(op)
 
     val target_low = req.target_or_os.trim().lower()
     val use_direct_objects = (linker_env.trim().lower().starts_with("internal") or

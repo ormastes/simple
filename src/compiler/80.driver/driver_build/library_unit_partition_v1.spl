@@ -1,0 +1,70 @@
+# Listed-source partition for dynlib/static packaging (semantic_library_units.md
+# §5 items 4 and 6; Stage 3 builds std unit by unit).
+#
+# A unit whose manifest lists `project.source_paths` owns EXACTLY the files
+# `library_unit_source_files_result_v1` returns for it (nested manifests
+# subtracted). Those lists are joined into one workspace-relative file -> unit
+# map; a file listed by two units is an error. Units without a list keep the
+# directory-prefix rule, minus every listed file. When no unit in a closure
+# lists sources the callers run their old code path unchanged.
+#
+# A listed unit's sources may sit outside its manifest directory
+# (`../../common/crypto/x.spl`), so packaging treats it as rooted at the
+# workspace: unit directory ".", files workspace-relative.
+
+use compiler.common.source_root_resolution.{SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1}
+use compiler.driver.driver_build.library_unit_manifest_v1.{LibraryUnitManifestV1}
+use compiler.driver.driver_build.library_unit_plan_v1.{library_unit_path_normalize_v1}
+use compiler.driver.driver_build.library_unit_iface_v1.{library_unit_source_files_result_v1}
+
+pub struct LibraryUnitListedPartitionV1:
+    owner_by_file: Dict<text, text>    # workspace-relative file -> listed unit
+    files_by_unit: Dict<text, [text]>  # listed unit -> its files, sorted
+
+# `root` is the workspace directory the manifests' `dir` fields are relative to
+# ("" or "." for the current directory).
+pub fn library_unit_listed_partition_v1(root: text, manifests: [LibraryUnitManifestV1]) -> Result<LibraryUnitListedPartitionV1, text>:
+    var owner: Dict<text, text> = {}
+    var files: Dict<text, [text]> = {}
+    for m in manifests:
+        if m.sources.len() == 0:
+            continue
+        val fs_dir = if root == "" or root == ".": m.dir else: "{root}/{m.dir}"
+        val rels = match library_unit_source_files_result_v1(fs_dir):
+            case Ok(xs): xs
+            case Err(e): return Err(e)
+        var mine: [text] = []
+        for rel in rels:
+            val ws_rel = library_unit_path_normalize_v1(base_dir: m.dir, rel: rel)
+            if owner.contains_key(ws_rel) and owner[ws_rel] != m.name:
+                return Err("LIBRARY_UNIT_SOURCE_DOUBLE_CLAIM: '{ws_rel}' is listed by units '{owner[ws_rel]}' and '{m.name}'")
+            owner[ws_rel] = m.name
+            mine.push(ws_rel)
+        files[m.name] = mine
+    Ok(LibraryUnitListedPartitionV1(owner_by_file: owner, files_by_unit: files))
+
+# Manifests that do not list sources (the directory-prefix owners).
+pub fn library_unit_unlisted_manifests_v1(manifests: [LibraryUnitManifestV1]) -> [LibraryUnitManifestV1]:
+    var out: [LibraryUnitManifestV1] = []
+    for m in manifests:
+        if m.sources.len() == 0:
+            out.push(m)
+    out
+
+# `rels` (relative to `unit_dir`, as a directory scan returns them) minus every
+# file some listed unit owns.
+pub fn library_unit_without_listed_v1(p: LibraryUnitListedPartitionV1, unit_dir: text, rels: [text]) -> [text]:
+    var out: [text] = []
+    for rel in rels:
+        if not p.owner_by_file.contains_key(library_unit_path_normalize_v1(base_dir: unit_dir, rel: rel)):
+            out.push(rel)
+    out
+
+# Memory-model family of a workspace-relative source: its first path segment
+# that names a family (`lib/gc_async_mut/x.spl` -> "gc_async_mut"); "" when
+# none (compiler, app, or family-neutral sources: linked for every target).
+pub fn library_unit_source_family_v1(rel: text) -> text:
+    for seg in rel.replace("\\", "/").split("/"):
+        if SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1.contains(seg):
+            return seg
+    ""
