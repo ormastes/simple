@@ -1,0 +1,125 @@
+# A body-less `@extern("runtime", "rt_x") fn alias(...)` binds `rt_x` in the
+# pure-Simple compiler as it does in the Rust seed (todos 1128, 1138): the
+# declaration is an extern, its MIR call sites name `rt_x`, and the HIR
+# interpreter dispatches `rt_x`. A non-runtime ABI kind keeps the declared
+# name, and a bodied local fn shadowing a glob-imported alias keeps its body.
+#
+# @cover src/compiler/10.frontend/core/_ParserDecls/enum_module_body.spl
+# @cover src/compiler/10.frontend/_FlatAstBridge/convert_nodes.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/declaration_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/provider_metadata.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering.MirLowering
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirOperandKind}
+use compiler.mir.mir_types.{MirConstValue}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+
+fn ea_lower(src: text, path: text, module_name: text) -> HirModule:
+    val module = parse_full_frontend(src, path, module_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(module)
+
+fn ea_lower_importing(src: text, path: text, module_name: text, dep_src: text, dep_path: text, dep_name: text) -> HirModule:
+    val log = Logger(level: 0)
+    val dep_module = parse_full_frontend(dep_src, dep_path, dep_name, log)
+    val module = parse_full_frontend(src, path, module_name, log)
+    var modules: Dict<text, Module> = {}
+    modules[dep_name] = dep_module
+    modules[module_name] = module
+    val sources = [SourceFile(path: dep_path, content: dep_src, module_name: dep_name), SourceFile(path: path, content: src, module_name: module_name)]
+    var lowering = hirlowering_for_module(path, module_surfaces_from_modules(modules, sources).unwrap())
+    lowering.lower_module(module)
+
+fn ea_result_text(result: Result<BackendResult, BackendError>) -> text:
+    match result:
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+fn ea_run(entry_src: text, dep_src: text, dep_name: text) -> text:
+    val provider = ea_lower(dep_src, dep_name + ".spl", dep_name)
+    val entry = ea_lower_importing(entry_src, "ea_main.spl", "ea_main", dep_src, dep_name + ".spl", dep_name)
+    var providers: Dict<text, HirModule> = {}
+    providers[dep_name] = provider
+    val no_ownership_providers: Dict<text, HirModule> = {}
+    var backend = InterpreterBackendImpl.new()
+    ea_result_text(backend.interpret_hir_module_with_live_providers(entry, no_ownership_providers, providers))
+
+fn ea_function(hir: HirModule, name: text) -> HirFunction?:
+    for function in hir.functions.values():
+        if function.name == name:
+            return Some(function)
+    None
+
+fn ea_call_targets(src: text, caller: text) -> [text]:
+    val hir = ea_lower(src, "ea_calls.spl", "ea_calls")
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir, [], false)
+    var targets: [text] = []
+    for fn_val in mir.functions.values():
+        if fn_val.name == caller or fn_val.name.ends_with("." + caller):
+            for block in fn_val.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(target), _):
+                                    targets.push(target)
+                                case _: ()
+                        case _: ()
+    targets
+
+val EA_ALIAS_SRC = "@extern(\"runtime\", \"rt_atomic_int_new\")\nfn ea_new(initial: i64) -> i64\n\n@extern(name: \"rt_atomic_int_load\")\nfn ea_load(handle: i64) -> i64\n\n@extern(\"runtime\", \"rt_atomic_int_fetch_add\")\nextern fn ea_add(handle: i64, value: i64) -> i64\n\nfn ea_caller() -> i64:\n    val h = ea_new(5)\n    ea_add(h, 2)\n    ea_load(h)\n"
+
+describe "body-less @extern alias in the pure-Simple compiler":
+    it "lowers the alias as an extern carrying its link symbol":
+        val hir = ea_lower(EA_ALIAS_SRC, "ea_calls.spl", "ea_calls")
+        val positional = ea_function(hir, "ea_new")
+        expect(positional.is_some()).to_equal(true)
+        if val f = positional:
+            expect(f.is_extern).to_equal(true)
+            expect(f.extern_link_name).to_equal("rt_atomic_int_new")
+        expect(ea_function(hir, "ea_load").is_some()).to_equal(true)
+        expect(ea_function(hir, "ea_add").is_some()).to_equal(true)
+        if val f = ea_function(hir, "ea_load"):
+            expect(f.is_extern).to_equal(true)
+            expect(f.extern_link_name).to_equal("rt_atomic_int_load")
+        if val f = ea_function(hir, "ea_add"):
+            expect(f.is_extern).to_equal(true)
+            expect(f.extern_link_name).to_equal("rt_atomic_int_fetch_add")
+
+    it "calls the link symbol, never the alias, from MIR":
+        val targets = ea_call_targets(EA_ALIAS_SRC, "ea_caller")
+        expect(targets.contains("rt_atomic_int_new")).to_equal(true)
+        expect(targets.contains("rt_atomic_int_load")).to_equal(true)
+        expect(targets.contains("rt_atomic_int_fetch_add")).to_equal(true)
+        for target in targets:
+            expect(target.ends_with("ea_new") or target.ends_with("ea_load") or target.ends_with("ea_add")).to_equal(false)
+
+    it "keeps the declared name for a non-runtime ABI kind":
+        val src = "@extern(\"bare\", \"rt_atomic_int_new\")\nfn ea_bare(initial: i64) -> i64\n"
+        val hir = ea_lower(src, "ea_bare.spl", "ea_bare")
+        expect(ea_function(hir, "ea_bare").is_some()).to_equal(true)
+        if val f = ea_function(hir, "ea_bare"):
+            expect(f.extern_link_name).to_equal("")
+
+    it "dispatches the link symbol in the HIR interpreter across an import":
+        val entry = "use ea_dep.\{ea_new, ea_load, ea_add\}\n\nfn main() -> i64:\n    val h = ea_new(5)\n    ea_add(h, 2)\n    ea_load(h)\n"
+        expect(ea_run(entry, EA_ALIAS_SRC, "ea_dep")).to_equal("int:7")
+
+    it "lets a bodied local fn shadow a glob-imported alias":
+        val entry = "use ea_dep.*\n\nfn ea_new(initial: i64) -> i64:\n    40 + initial\n\nfn main() -> i64:\n    ea_new(2)\n"
+        expect(ea_run(entry, EA_ALIAS_SRC, "ea_dep")).to_equal("int:42")
