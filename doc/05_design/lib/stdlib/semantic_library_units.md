@@ -652,3 +652,48 @@ single-file moves could not find it, a co-move search did. Slice 6 re-homes
 puts one of the two remaining cross-unit file cycles in one unit, 269 -> 268.
 The other (29 files around `io_runtime`, over `rt-base`, `io-sffi`, `sosix`,
 `host-adapters`) needs code changes: every whole-cycle move adds rows.
+
+**Review correction (2026-12-10, Fable review of slices 1-6).** Twenty-two
+re-homes that fit by name or by count rather than by meaning were dropped,
+and their back-edge rows restored (268 -> 317; every row is one of the 594 of
+the Stage 0 baseline): the five `structural/parse` scanner providers (they
+stay in `encoding`, where §2 puts `structural/parse`); `io/linux_process_owner`,
+`io/group_process_owner`, `io/windows_process_owner` and
+`io/windows_memory_cap_probe_v1` (`linux_*` / `group_*` / `windows_*` are
+`host-adapters`); `crypto_accel/{cuda,vulkan}_session` (crypto-owned);
+`common/wfc`, `src/collections/site_counters`, `common/media/core`,
+`script_host/script_compile_config`, `examples/testing/smoke_test_example`,
+`spec/engine_probe`; and, on review of meaning, `contracts/sosix/service_ids_v1`
+(a frozen SOSIX id table), `tooling_kernel/{contract/model,plugin_adapter/adapter}`
+(tooling), `render_scene/executor` (a scene rasterizer, ui-toolkit) and
+`web/logging`. Kept, with the reason:
+
+- `sdn/value` -> core: `SdnValue` / `SdnSpan` are plain value types with no
+  parser and no imports; core's config readers hold them.
+- `compute/placement_contracts` (5) -> structural: pure data contracts
+  (semantic ids, handles, residency tiers, planner records), no GPU code;
+  structural execution profiles embed them.
+- `noalloc/execution/mod` -> baremetal: routes test and debug execution to
+  local or on-target adapters, the baremetal execution path.
+- `database/atomic` -> sosix: atomic create/publish/rename of files over
+  `sosix.fs_v1`; an OS file primitive, not SQL.
+- `processing/numeric_index` -> core: a generic numeric-key index (insertion-
+  ordered duplicate chains) that imports only core.
+- `common/api_registry` -> encoding: a reader that parses the API registry
+  SDN; it imports only the SDN parser and text helpers.
+- `sffi/process_memory` -> host-adapters: probes host commit headroom through
+  the host process ABI for shard admission.
+
+`concurrent/mutex` is split by tier: `nogc_sync_mut/concurrent/mutex` (232
+lines, the implementation) is in `rt-base`; `nogc_async_mut/concurrent/mutex`
+(17 lines) stays in `async`, because moving it adds a back-edge row. The
+tier-less `use std.concurrent.mutex` of `gc_async_mut/http_server/ssr_submitter`
+resolves to the `nogc_async_mut` copy under `TIER_PRECEDENCE` (edge
+`http -> async`) and to the `nogc_sync_mut` copy under the Rust seed's variant
+order (`http -> rt-base`); both are forward, so the checker result does not
+depend on the order, but the unit the file actually links against does.
+
+`io-sffi` size, counted with the loose facade rule (a file is a facade when
+every line is blank, a comment, a docstring, or an import/export form
+including multi-line lists): 257 code modules at Stage 0, 275 after slice 6,
+268 after this correction.
