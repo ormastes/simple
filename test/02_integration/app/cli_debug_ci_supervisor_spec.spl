@@ -10,7 +10,7 @@ Design: doc/05_design/app/debug_ci_failure_contract/design.md
 """
 # @req REQ-008 REQ-009 REQ-014
 use std.spec.{describe, it, expect, step}
-use std.nogc_sync_mut.io_runtime.{dir_create_all, file_exists, file_read, file_write}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_exists, file_read, file_write, time_now_monotonic_ms, env_get, env_remove_process}
 use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
 use app.cli_debug.output_journal_v1.{output_journal_new_v1}
 use app.cli_debug.ci_failure_contract_v1.{
@@ -133,6 +133,16 @@ describe "SIMPLE_ON_ASSERT containment":
         val run_src = file_read("src/app/cli/standalone_run.spl")
         expect(run_src.contains("env_set(\"SIMPLE_ON_ASSERT\"")).to_equal(false)
 
+    it "the child is spawned with SIMPLE_CRASH_NO_MODAL=1 and the supervisor's own env is restored":
+        # @req: REQ-014
+        step("crash-modal marker scoped to the spawn (#15896 gates suppression on env markers)")
+        val _u = env_remove_process("SIMPLE_CRASH_NO_MODAL")
+        val script = fixture("modal_probe.spl", "extern fn rt_env_get(key: text) -> text?\nprint \"MODAL=[\" + (rt_env_get(\"SIMPLE_CRASH_NO_MODAL\") ?? \"\") + \"]\"\n")
+        val r = ci_supervise_v1(CiFileSinkV1(), spec_for("build/test-ci-supervisor-modal", script, 60000))
+        expect(r.finish.exit_code).to_equal(0)
+        expect(file_read(r.artifact_dir + "/output.jsonl").contains("MODAL=[1]")).to_equal(true)
+        expect(env_get("SIMPLE_CRASH_NO_MODAL")).to_equal("")
+
 describe "assert record parsing":
     it "a child that emits an ASSERT-RECORD line yields its file:line, operands and thread in error.md":
         # @req: REQ-009
@@ -145,6 +155,21 @@ describe "assert record parsing":
         expect(error.contains("Thread: main")).to_equal(true)
         expect(error.contains("Expected: queue overflow")).to_equal(true)
         expect(r.console_lines[0].contains("queue.spl:9")).to_equal(true)
+
+    it "R42: the drain budget runs from the latched failure, not from the child's exit":
+        # @req: REQ-009
+        step("assert then hang: the run ends near latch + budget, long before the deadline")
+        val script = fixture("record_hang.spl", "eprint \"ASSERT-RECORD site=__assert at drain.spl:4 thread=main cond=false message=hung after assert\"\nvar i = 0\nwhile true:\n    i = i + 1\n")
+        var spec = spec_for("build/test-ci-supervisor-drain", script, 120000)
+        spec.drain_budget_ns = 1000000000
+        val t0 = time_now_monotonic_ms()
+        val r = ci_supervise_v1(CiFileSinkV1(), spec)
+        expect(time_now_monotonic_ms() - t0 < 60000).to_equal(true)
+        expect(r.finish.exit_code).to_equal(134)
+        val status = file_read(r.artifact_dir + "/status.json")
+        expect(status.contains("\"outcome\": \"timeout\"")).to_equal(false)
+        expect(file_read(r.artifact_dir + "/error.md").contains("drain.spl:4")).to_equal(true)
+        expect(file_read(r.artifact_dir + "/cleanup.json").contains("\"released\":true")).to_equal(true)
 
 struct FailFirstSinkV1:
     attempts: i64
