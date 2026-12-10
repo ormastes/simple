@@ -9,7 +9,7 @@ use crate::error::CompileError;
 use crate::interpreter::interpreter_state::{get_concurrent_registry, set_concurrent_registry, InterpreterThreadState};
 use crate::value::{Env, Value};
 use simple_parser::ast::{ClassDef, EnumDef, Expr, FunctionDef};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -22,7 +22,14 @@ use super::super::{evaluate_expr, exec_block_value};
 type Enums = HashMap<String, Arc<EnumDef>>;
 type ImplMethods = HashMap<String, Vec<Arc<FunctionDef>>>;
 
-type ChannelRegistry = Arc<Mutex<HashMap<i64, (Option<Sender<Value>>, Arc<Mutex<Receiver<Value>>>)>>>;
+const MAX_BOUNDED_CHANNEL_CAPACITY: i64 = 1_073_741_824;
+
+pub(crate) enum InterpreterChannelSender {
+    Unbounded(Sender<Value>),
+    Bounded(SyncSender<Value>),
+}
+
+type ChannelRegistry = Arc<Mutex<HashMap<i64, (Option<InterpreterChannelSender>, Arc<Mutex<Receiver<Value>>>)>>>;
 type InterpreterMutex = Arc<(Mutex<bool>, Condvar)>;
 
 // Global storage for thread handles, channels, and results
@@ -759,13 +766,110 @@ pub fn rt_channel_new(_args: &[Value]) -> Result<Value, CompileError> {
     let channel_id = *next_id;
     *next_id += 1;
 
-    channels.insert(channel_id, (Some(tx), Arc::new(Mutex::new(rx))));
+    channels.insert(
+        channel_id,
+        (Some(InterpreterChannelSender::Unbounded(tx)), Arc::new(Mutex::new(rx))),
+    );
 
     Ok(Value::Int(channel_id))
 }
 
+/// Create a new bounded channel (`1..=1_073_741_824`); returns `-1` for invalid capacity.
+pub fn rt_channel_new_bounded(args: &[Value]) -> Result<Value, CompileError> {
+    if args.len() != 1 {
+        return Err(CompileError::Runtime(
+            "rt_channel_new_bounded expects 1 argument (capacity)".to_string(),
+        ));
+    }
+    let capacity = match &args[0] {
+        Value::Int(c) => *c,
+        _ => {
+            return Err(CompileError::Runtime(
+                "rt_channel_new_bounded expects integer capacity".to_string(),
+            ))
+        }
+    };
+    if capacity <= 0 || capacity > MAX_BOUNDED_CHANNEL_CAPACITY {
+        return Ok(Value::Int(-1));
+    }
+
+    let registry = get_concurrent_registry();
+    if registry.backend() != ConcurrentBackend::PureStd {
+        return registry.channel.channel_new().map(Value::Int);
+    }
+
+    let (tx, rx) = sync_channel::<Value>(capacity as usize);
+
+    let mut channels = CHANNELS.lock().unwrap();
+    let mut next_id = NEXT_CHANNEL_ID.lock().unwrap();
+    let channel_id = *next_id;
+    *next_id += 1;
+
+    channels.insert(
+        channel_id,
+        (Some(InterpreterChannelSender::Bounded(tx)), Arc::new(Mutex::new(rx))),
+    );
+
+    Ok(Value::Int(channel_id))
+}
+
+/// Send value to channel with explicit checked status:
+/// `0` = Closed/invalid, `1` = Accepted, `2` = Full.
+pub fn rt_channel_send_checked(args: &[Value]) -> Result<Value, CompileError> {
+    if args.len() != 2 {
+        return Err(CompileError::Runtime(
+            "rt_channel_send_checked expects 2 arguments (channel_id, value)".to_string(),
+        ));
+    }
+
+    let channel_id = match &args[0] {
+        Value::Int(id) => *id,
+        _ => {
+            return Err(CompileError::Runtime(
+                "rt_channel_send_checked expects integer channel_id".to_string(),
+            ))
+        }
+    };
+
+    let registry = get_concurrent_registry();
+    if registry.backend() != ConcurrentBackend::PureStd {
+        let value = args[1].clone();
+        return registry
+            .channel
+            .channel_send(channel_id, value)
+            .map(|admitted| Value::Int(i64::from(admitted)));
+    }
+
+    let channels = CHANNELS.lock().unwrap();
+    let Some((Some(sender), _)) = channels.get(&channel_id) else {
+        return Ok(Value::Int(0));
+    };
+    let value = args[1].clone();
+    let status = match sender {
+        InterpreterChannelSender::Unbounded(tx) => {
+            if tx.send(value).is_ok() {
+                1
+            } else {
+                0
+            }
+        }
+        InterpreterChannelSender::Bounded(tx) => match tx.try_send(value) {
+            Ok(()) => 1,
+            Err(TrySendError::Full(_)) => 2,
+            Err(TrySendError::Disconnected(_)) => 0,
+        },
+    };
+    Ok(Value::Int(status))
+}
+
 /// Send value to channel
 pub fn rt_channel_send(args: &[Value]) -> Result<Value, CompileError> {
+    if args.len() != 2 {
+        return Err(CompileError::Runtime(
+            "rt_channel_send expects 2 arguments (channel_id, value)".to_string(),
+        ));
+    }
+
     let registry = get_concurrent_registry();
     if registry.backend() != ConcurrentBackend::PureStd {
         let channel_id = match &args[0] {
@@ -786,30 +890,9 @@ pub fn rt_channel_send(args: &[Value]) -> Result<Value, CompileError> {
             .map(|admitted| Value::Int(i64::from(admitted)));
     }
 
-    if args.len() != 2 {
-        return Err(CompileError::Runtime(
-            "rt_channel_send expects 2 arguments (channel_id, value)".to_string(),
-        ));
-    }
-
-    let channel_id = match &args[0] {
-        Value::Int(id) => *id,
-        _ => {
-            return Err(CompileError::Runtime(
-                "rt_channel_send expects integer channel_id".to_string(),
-            ))
-        }
-    };
-
-    let channels = CHANNELS.lock().unwrap();
-    if let Some((tx, _)) = channels.get(&channel_id) {
-        let value = args[1].clone();
-        if let Some(sender) = tx {
-            return Ok(Value::Int(i64::from(sender.send(value).is_ok())));
-        }
-        Ok(Value::Int(0))
-    } else {
-        Ok(Value::Int(0))
+    match rt_channel_send_checked(args)? {
+        Value::Int(1) => Ok(Value::Int(1)),
+        _ => Ok(Value::Int(0)),
     }
 }
 
@@ -1032,8 +1115,15 @@ pub fn rt_get_concurrent_backend(_args: &[Value]) -> Result<Value, CompileError>
 mod tests {
     use super::*;
 
+    static TEST_REGISTRY_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_test_registry() -> std::sync::MutexGuard<'static, ()> {
+        TEST_REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn scalar_tls_is_raw_zero_while_generic_tls_is_nil() {
+        let _guard = lock_test_registry();
         let handle = match rt_thread_local_new(&[]).expect("new TLS") {
             Value::Int(handle) => handle,
             other => panic!("expected handle, got {other:?}"),
@@ -1056,6 +1146,7 @@ mod tests {
 
     #[test]
     fn scalar_and_generic_tls_are_released_between_interpreter_test_runs() {
+        let _guard = lock_test_registry();
         let handle = match rt_thread_local_new(&[]).expect("new TLS") {
             Value::Int(handle) => handle,
             other => panic!("expected handle, got {other:?}"),
@@ -1083,6 +1174,7 @@ mod tests {
 
     #[test]
     fn channel_close_preserves_buffered_messages() {
+        let _guard = lock_test_registry();
         let id = new_pure_std_channel();
         assert!(matches!(
             rt_channel_send(&[Value::Int(id), Value::text("queued".to_string())]).expect("send"),
@@ -1098,6 +1190,7 @@ mod tests {
 
     #[test]
     fn channel_close_is_idempotent_and_send_after_close_is_noop() {
+        let _guard = lock_test_registry();
         let id = new_pure_std_channel();
         rt_channel_close(&[Value::Int(id)]).expect("close");
         rt_channel_close(&[Value::Int(id)]).expect("second close");
@@ -1113,6 +1206,43 @@ mod tests {
         ));
         let received = rt_channel_try_recv(&[Value::Int(id)]).expect("try recv");
         assert!(matches!(received, Value::Nil));
+    }
+
+    #[test]
+    fn bounded_channel_send_checked_distinguishes_full_and_closed() {
+        let _guard = lock_test_registry();
+        set_concurrent_registry(ConcurrentProviderRegistry::new(ConcurrentBackend::PureStd));
+        clear_concurrency_registries();
+        assert_eq!(rt_channel_new_bounded(&[Value::Int(0)]).unwrap(), Value::Int(-1));
+        assert_eq!(rt_channel_new_bounded(&[Value::Int(-3)]).unwrap(), Value::Int(-1));
+
+        let id = match rt_channel_new_bounded(&[Value::Int(1)]).expect("bounded channel") {
+            Value::Int(id) => id,
+            other => panic!("expected channel id, got {other:?}"),
+        };
+        assert_eq!(
+            rt_channel_send_checked(&[Value::Int(id), Value::Int(101)]).unwrap(),
+            Value::Int(1)
+        );
+        assert_eq!(
+            rt_channel_send_checked(&[Value::Int(id), Value::Int(202)]).unwrap(),
+            Value::Int(2)
+        );
+        assert_eq!(
+            rt_channel_send(&[Value::Int(id), Value::Int(303)]).unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(rt_channel_try_recv(&[Value::Int(id)]).unwrap(), Value::Int(101));
+        assert_eq!(
+            rt_channel_send_checked(&[Value::Int(id), Value::Int(202)]).unwrap(),
+            Value::Int(1)
+        );
+        assert_eq!(rt_channel_try_recv(&[Value::Int(id)]).unwrap(), Value::Int(202));
+        rt_channel_close(&[Value::Int(id)]).unwrap();
+        assert_eq!(
+            rt_channel_send_checked(&[Value::Int(id), Value::Int(404)]).unwrap(),
+            Value::Int(0)
+        );
     }
 }
 

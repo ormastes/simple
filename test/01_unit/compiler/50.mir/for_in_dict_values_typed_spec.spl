@@ -13,6 +13,7 @@ checks the for-in lowers without that diagnostic.
 use std.spec
 use compiler.common.config.Logger
 use compiler.frontend.frontend.parse_full_frontend
+use compiler.core.parser.{parser_has_errors, parser_first_error_get}
 use compiler.hir.hir_lowering.types.HirLowering
 use compiler.hir.hir_lowering.items.*
 use compiler.mir.mir.*
@@ -21,20 +22,25 @@ use compiler.driver.driver_mir_target.{driver_mir_target_context}
 
 val forin_src = "struct Holder:\n    names: Dict<i64, text>\n\nimpl Holder:\n    fn has_name(folded: text) -> bool:\n        for n in self.names.values():\n            if n == folded:\n                return true\n        false\n"
 
-fn forin_lower(src: text) -> [text]:
+fn forin_lower_module(src: text) -> (MirModule, [text]):
     val file = "testdata/fixture_forin_values.spl"
     val parsed = parse_full_frontend(src, file, "fixture_forin_values", Logger(level: 0))
+    var messages: [text] = []
+    if parser_has_errors():
+        messages = messages.push("parse-error: " + parser_first_error_get())
     var hir_lowering = HirLowering.with_filename(file)
     val hir = hir_lowering.lower_module(parsed)
     val target_context = driver_mir_target_context(driver_core_compile_options_default())
     var lowering = MirLowering.new_for_target(hir.symbols, target_context)
     val mir = lowering.lower_module(hir)
-    var messages: [text] = []
     for e in hir_lowering.errors:
         messages = messages.push(e.message)
     for e in lowering.errors:
         messages = messages.push(e.message)
-    messages
+    (mir, messages)
+
+fn forin_lower(src: text) -> [text]:
+    forin_lower_module(src).1
 
 describe "for-in over Dict.values()":
     it "lowers without the non-array iterable diagnostic":
@@ -63,3 +69,45 @@ describe "for-in over Dict.keys() and Dict-typed params":
         for m in forin_lower(forin_param_src):
             all = all + m + "\n"
         expect(all.contains("#143")).to_equal(false)
+
+# The dictionary pair-array aliases must use the same typed builtin route.
+# Retain the custom method and argument validation boundaries.
+val forin_entries_src = "fn scan() -> i64:\n    var d: Dict<text, i64> = {}\n    d[\"b\"] = 1\n    d[\"a\"] = 2\n    var total = 0\n    for pair in d.entries():\n        total = total + pair[1]\n    total"
+val forin_entries_arity_src = "fn bad() -> i64:\n    var d: Dict<text, i64> = {}\n    val invalid = d.entries(1)\n    0"
+val forin_custom_entries_src = "struct Custom:\n    value: i64\n\nimpl Custom:\n    fn entries() -> i64:\n        self.value\n\nfn call_custom() -> i64:\n    val item = Custom(value: 7)\n    item.entries()"
+
+describe "Dict.entries pair-array alias":
+    it "lowers a typed local entries loop through the existing dict builtin":
+        val messages = forin_lower(forin_entries_src)
+        expect(messages.len()).to_equal(0)
+    it "rejects an argument instead of silently treating entries as a pair array":
+        var all = ""
+        for m in forin_lower(forin_entries_arity_src):
+            all = all + m + "\n"
+        expect(all.contains("Dict.entries expects no arguments")).to_equal(true)
+    it "does not capture a custom entries method as a Dict builtin":
+        val result = forin_lower_module(forin_custom_entries_src)
+        expect(result.1.len()).to_equal(0)
+        var definition = ""
+        var callers = 0
+        var targets: [text] = []
+        for function in result.0.functions.values():
+            if function.name == "Custom.entries" or function.name.ends_with(".Custom.entries"):
+                if function.blocks.len() > 0: definition = function.name
+            if function.name != "call_custom" and not function.name.ends_with(".call_custom"): continue
+            callers = callers + 1
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case Call(_, callee, _):
+                            match callee.kind:
+                                case Const(value, _):
+                                    match value:
+                                        case Str(name):
+                                            if name.ends_with(".entries"): targets = targets.push(name)
+                                        case _: ()
+                                case _: ()
+                        case _: ()
+        expect(callers).to_equal(1)
+        expect(definition != "").to_equal(true)
+        expect(targets).to_equal([definition])

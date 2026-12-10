@@ -351,3 +351,30 @@ describe "Result tuple payload transport", tag: ["only-compiled"]:
         val (_, errors, fatal) = tuple_result_function(source, "choose")
         expect(fatal).to_be(true)
         expect(errors).to_contain("unsupported Result tuple payload element type: slot 1 is Float(32)")
+
+    it "retains exact generic class owner for layout-invariant record slots":
+        val source = "class Carrier<T>:\n    code: i64\n    fn read() -> i64: self.code\nfn choose(value: Result<(Carrier<text>, Carrier<i64>), text>) -> i64:\n    val pair = value.unwrap()\n    pair.0.read() * 100 + pair.1.read()\n"
+        val (function, errors, fatal) = tuple_result_function(source, "choose")
+        expect(errors).to_equal("")
+        expect(fatal).to_be(false)
+        expect(tuple_result_projection_count(function, 0)).to_equal(1)
+        expect(tuple_result_projection_count(function, 1)).to_equal(1)
+        expect(tuple_result_call_count(function, "Carrier.read")).to_equal(2)
+
+    it "rejects a generic class whose stored field depends on its binder":
+        val source = "class Box<T>:\n    data: T\nfn choose(value: Result<(Box<text>, i64), text>) -> i64:\n    val pair = value.unwrap()\n    pair.1\n"
+        val (_, errors, fatal) = tuple_result_function(source, "choose")
+        expect(fatal).to_be(true)
+        expect(errors).to_contain("unsupported Result unwrap payload type: slot 0 is Named(args=1)")
+
+    it "rejects a generic class with a binder nested in its stored field":
+        val source = "class Box<T>:\n    data: [T]\nfn choose(value: Result<(Box<text>, i64), text>) -> i64:\n    val pair = value.unwrap()\n    pair.1\n"
+        val (_, errors, fatal) = tuple_result_function(source, "choose")
+        expect(fatal).to_be(true)
+        expect(errors).to_contain("unsupported Result unwrap payload type: slot 0 is Named(args=1)")
+
+    it "does not admit nested generic arguments without an instance proof":
+        val source = "class Inner<T>:\n    code: i64\nclass Carrier<T>:\n    code: i64\nfn choose(value: Result<(Carrier<Inner<i64>>, i64), text>) -> i64:\n    val pair = value.unwrap()\n    pair.1\n"
+        val (_, errors, fatal) = tuple_result_function(source, "choose")
+        expect(fatal).to_be(true)
+        expect(errors).to_contain("unsupported Result unwrap payload type: slot 0 is Named(args=1)")
