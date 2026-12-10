@@ -29,6 +29,7 @@ use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_enabled, fronte
 use compiler.frontend.cache_dir_evict.{cache_dir_evict_frontend_tick_v1}
 use std.nogc_sync_mut.io.disk_admission.{disk_publish_admitted}
 use compiler.frontend.flat_ast_bridge.{build_module_from_packed_view_v1}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
 use compiler.frontend.core.flat_pool_packed_v1.{SpabDigestV1, SpabImportRefV1, SpabPackViewV1,
     SpabPackEntryInputV1,
     flat_packed_encode_refs_v1, flat_packed_open_v1,
@@ -49,6 +50,14 @@ extern fn rt_transient_array_scope_identity_v1() -> i64
 fn _spab_scope_identity_v1() -> i64:
     unsafe(capabilities: [ffi]):
         rt_transient_array_scope_identity_v1()
+
+@unsafe(reason: "raw transient-owner promotion; false is provider failure", capabilities: [ffi])
+extern fn rt_transient_heap_promote<T>(value: T) -> bool
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _spab_promote_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _spab_promote_raw<T>(value: T) -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_heap_promote(value)
 
 # Default ON (2026-10-25): the packed entry is the store and hit format.
 # SIMPLE_FRONTEND_SPAB=0 opts back into the text `.fpc` line cache.
@@ -104,7 +113,10 @@ var _spab_stores_v1: i64 = 0
 var _spab_last_store_refusal_reason: text = ""
 var _spab_attached_packs_v1: [SpabPackViewV1] = []
 var _spab_pack_capture_armed_v1: bool = false
-var _spab_captured_pack_entries_v1: [SpabPackEntryInputV1] = []
+var _spab_pack_capture_dirty_v1: bool = false
+var _spab_captured_logical_paths_v1: [text] = []
+var _spab_captured_source_shas_v1: [text] = []
+var _spab_captured_artifact_paths_v1: [text] = []
 var _spab_captured_pack_seen_v1: Dict<text, bool> = {}
 
 pub fn frontend_spab_set_attached_packs_v1(packs: [SpabPackViewV1]):
@@ -119,15 +131,49 @@ pub fn frontend_spab_clear_attached_packs_v1():
 
 pub fn frontend_spab_pack_capture_begin_v1():
     _spab_pack_capture_armed_v1 = true
-    _spab_captured_pack_entries_v1 = []
+    _spab_pack_capture_dirty_v1 = false
+    _spab_captured_logical_paths_v1 = []
+    _spab_captured_source_shas_v1 = []
+    _spab_captured_artifact_paths_v1 = []
     _spab_captured_pack_seen_v1 = {}
+
+# reason: frontend parse registry owner promotion returns status bool like sibling registries
+@allow(primitive_api)
+pub fn frontend_spab_promote_transient_owner_v1() -> bool:
+    if not _spab_pack_capture_dirty_v1:
+        return true
+    val ok = _spab_promote_raw(_spab_captured_logical_paths_v1) and
+        _spab_promote_raw(_spab_captured_source_shas_v1) and
+        _spab_promote_raw(_spab_captured_artifact_paths_v1) and
+        _spab_promote_raw(_spab_captured_pack_seen_v1)
+    if ok:
+        _spab_pack_capture_dirty_v1 = false
+    ok
 
 pub fn frontend_spab_pack_capture_take_v1() -> [SpabPackEntryInputV1]:
     _spab_pack_capture_armed_v1 = false
+    _spab_pack_capture_dirty_v1 = false
     var out: [SpabPackEntryInputV1] = []
-    for e in _spab_captured_pack_entries_v1:
-        out.push(e)
-    _spab_captured_pack_entries_v1 = []
+    var idx = 0
+    while idx < _spab_captured_logical_paths_v1.len() and
+            idx < _spab_captured_source_shas_v1.len() and
+            idx < _spab_captured_artifact_paths_v1.len():
+        match file_read_regular_no_follow_bounded_bytes(_spab_captured_artifact_paths_v1[idx], 33554432):
+            case Ok(bytes):
+                if bytes.len() > 0:
+                    out.push(SpabPackEntryInputV1(
+                        logical_path: _spab_captured_logical_paths_v1[idx],
+                        module_key_hex: "",
+                        source_sha256: _spab_captured_source_shas_v1[idx],
+                        blob_bytes: bytes,
+                        flags: 0
+                    ))
+            case Err(_):
+                pass_do_nothing
+        idx = idx + 1
+    _spab_captured_logical_paths_v1 = []
+    _spab_captured_source_shas_v1 = []
+    _spab_captured_artifact_paths_v1 = []
     _spab_captured_pack_seen_v1 = {}
     out
 
@@ -166,13 +212,11 @@ pub fn frontend_spab_store_v1(key: text, file_path: text, blob: text, trace: [i6
     _spab_stores_v1 = _spab_stores_v1 + 1
     if _spab_pack_capture_armed_v1 and file_path != "" and not _spab_captured_pack_seen_v1.contains_key(file_path):
         _spab_captured_pack_seen_v1[file_path] = true
-        _spab_captured_pack_entries_v1.push(SpabPackEntryInputV1(
-            logical_path: file_path,
-            module_key_hex: "",
-            source_sha256: source_sha,
-            blob_bytes: packed,
-            flags: 0
-        ))
+        _spab_captured_logical_paths_v1.push(file_path)
+        _spab_captured_source_shas_v1.push(source_sha)
+        _spab_captured_artifact_paths_v1.push(path)
+        if _spab_scope_identity_v1() > 0:
+            _spab_pack_capture_dirty_v1 = true
     val _evicted = cache_dir_evict_frontend_tick_v1(dir)
     true
 
@@ -274,3 +318,4 @@ export frontend_spab_enabled_v1, frontend_spab_default_decision_v1, frontend_spa
 export frontend_spab_pack_open_v1, frontend_spab_pack_close_v1, frontend_spab_load_from_pack_v1
 export frontend_spab_set_attached_packs_v1, frontend_spab_clear_attached_packs_v1
 export frontend_spab_pack_capture_begin_v1, frontend_spab_pack_capture_take_v1
+export frontend_spab_promote_transient_owner_v1
