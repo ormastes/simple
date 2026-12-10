@@ -26,6 +26,8 @@ use compiler.backend.backend_types.*
 use compiler.backend.interpreter.{InterpreterBackendImpl}
 use compiler.common.config.{Logger}
 use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.abi_interface.{hir_abi_interface_digest_v1}
+use compiler.driver.cache.action_key.{interface_digest_of_source}
 
 fn ea_lower(src: text, path: text, module_name: text) -> HirModule:
     val module = parse_full_frontend(src, path, module_name, Logger(level: 0))
@@ -57,6 +59,11 @@ fn ea_run(entry_src: text, dep_src: text, dep_name: text) -> text:
     val no_ownership_providers: Dict<text, HirModule> = {}
     var backend = InterpreterBackendImpl.new()
     ea_result_text(backend.interpret_hir_module_with_live_providers(entry, no_ownership_providers, providers))
+
+fn ea_iface_digest(src: text) -> text:
+    match hir_abi_interface_digest_v1(ea_lower(src, "ea_q.spl", "ea_q")):
+        case Ok(digest): digest
+        case Err(reason): "err:" + reason
 
 fn ea_function(hir: HirModule, name: text) -> HirFunction?:
     for function in hir.functions.values():
@@ -150,3 +157,33 @@ describe "body-less @extern alias in the pure-Simple compiler":
     it "lets a bodied local fn shadow a glob-imported alias":
         val entry = "use ea_dep.*\n\nfn ea_new(initial: i64) -> i64:\n    40 + initial\n\nfn main() -> i64:\n    ea_new(2)\n"
         expect(ea_run(entry, EA_ALIAS_SRC, "ea_dep")).to_equal("int:42")
+
+    it "keeps the first stacked @extern, as the seed does":
+        val src = "@extern(\"runtime\", \"rt_atomic_int_new\")\n@extern(\"runtime\", \"rt_atomic_int_load\")\nfn ea_two(initial: i64) -> i64\n"
+        val hir = ea_lower(src, "ea_two.spl", "ea_two")
+        if val f = ea_function(hir, "ea_two"):
+            expect(f.extern_link_name).to_equal("rt_atomic_int_new")
+        else:
+            expect("ea_two missing").to_equal("")
+
+    it "links the target for a pub body-less alias":
+        val src = "@extern(\"runtime\", \"rt_atomic_int_new\")\npub fn ea_pub(initial: i64) -> i64\n"
+        val hir = ea_lower(src, "ea_pub.spl", "ea_pub")
+        if val f = ea_function(hir, "ea_pub"):
+            expect(f.extern_link_name).to_equal("rt_atomic_int_new")
+        else:
+            expect("ea_pub missing").to_equal("")
+
+describe "body-less extern alias interface identity":
+    it "changes the HIR interface digest when the alias is retargeted":
+        val a = "@extern(\"runtime\", \"rt_atomic_int_new\")\npub fn ea_q(initial: i64) -> i64\n"
+        val b = "@extern(\"runtime\", \"rt_atomic_int_load\")\npub fn ea_q(initial: i64) -> i64\n"
+        val da = ea_iface_digest(a)
+        val db = ea_iface_digest(b)
+        expect(da.starts_with("err:")).to_equal(false)
+        expect(da == db).to_equal(false)
+
+    it "changes the source interface digest when only the @extern line changes":
+        val a = "@extern(\"runtime\", \"rt_atomic_int_new\")\nfn ea_q(initial: i64) -> i64\n"
+        val b = "@extern(\"runtime\", \"rt_atomic_int_load\")\nfn ea_q(initial: i64) -> i64\n"
+        expect(interface_digest_of_source(a) == interface_digest_of_source(b)).to_equal(false)

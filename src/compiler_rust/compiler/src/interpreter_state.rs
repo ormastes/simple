@@ -866,9 +866,9 @@ thread_local! {
     /// These cannot be reassigned but support functional update with ->
     pub(crate) static IMMUTABLE_VARS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
     pub(crate) static EXTERN_FUNCTIONS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
-    /// Body-less `@extern("runtime", "rt_x") fn alias(...)` declarations:
-    /// alias -> link symbol (todo 1138). Extern dispatch binds the target.
-    pub(crate) static EXTERN_LINK_NAMES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    /// Every extern declaration's (declaring module, link symbol), for
+    /// body-less `@extern("runtime", "rt_x") fn alias(...)` binding (todo 1138).
+    pub(crate) static EXTERN_LINK_NAMES: RefCell<ExternLinks> = RefCell::new(ExternLinks::default());
     /// Current context object for context blocks (DSL support)
     pub(crate) static CONTEXT_OBJECT: RefCell<Option<Value>> = const { RefCell::new(None) };
     /// Name of the variable holding the context object (for mutation persistence)
@@ -1527,7 +1527,7 @@ pub fn clear_interpreter_state() {
     CONST_NAMES.with(|cell| cell.borrow_mut().clear());
     IMMUTABLE_VARS.with(|cell| cell.borrow_mut().clear());
     EXTERN_FUNCTIONS.with(|cell| cell.borrow_mut().clear());
-    EXTERN_LINK_NAMES.with(|cell| cell.borrow_mut().clear());
+    EXTERN_LINK_NAMES.with(|cell| *cell.borrow_mut() = ExternLinks::default());
 
     // Clear user macros
     USER_MACROS.with(|cell| cell.borrow_mut().clear());
@@ -1964,28 +1964,91 @@ pub(crate) fn insert_block_scoped_enum(name: String, def: Arc<EnumDef>) {
     }
 }
 
-/// Register an `extern fn` declaration for interpreter dispatch. A body-less
-/// `@extern("runtime", "rt_x") fn alias(...)` also records alias -> `rt_x`
-/// (same `extern_attribute_link_target` rule as the seed native-build, todo
-/// 1138), so a call to `alias` dispatches the target symbol.
-pub(crate) fn register_extern_decl(ext: &simple_parser::ast::ExternDef) {
-    EXTERN_FUNCTIONS.with(|cell| cell.borrow_mut().insert(ext.name.clone()));
-    if let Some(target) = crate::hir::lower::module_lowering::extern_attribute_link_target(&ext.attributes) {
-        if target != ext.name {
-            EXTERN_LINK_NAMES.with(|cell| cell.borrow_mut().insert(ext.name.clone(), target));
-        }
-    }
+/// Every interpreted extern declaration of a name: (declaring module, link
+/// symbol), the symbol being the name itself unless a body-less
+/// `@extern("runtime", "rt_x")` aliases it. `any_alias` keeps the common
+/// no-alias program on a one-flag fast path.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExternLinks {
+    any_alias: bool,
+    decls: HashMap<String, Vec<(Arc<str>, String)>>,
 }
 
-/// The link symbol a registered extern alias binds, if `name` is one.
+/// Register an `extern fn` declaration for interpreter dispatch, recording
+/// its declaring module and link symbol (same `extern_attribute_link_target`
+/// rule as the seed native-build, todo 1138) so a call to an alias dispatches
+/// the target the CALLER's module binds (`extern_link_target`).
+pub(crate) fn register_extern_decl(ext: &simple_parser::ast::ExternDef) {
+    EXTERN_FUNCTIONS.with(|cell| cell.borrow_mut().insert(ext.name.clone()));
+    let target = crate::hir::lower::module_lowering::extern_attribute_link_target(&ext.attributes)
+        .unwrap_or_else(|| ext.name.clone());
+    let owner: Arc<str> = ext
+        .attributes
+        .iter()
+        .find_map(|a| a.name.strip_prefix(FLATTEN_MODULE_OWNER_ATTR_PREFIX))
+        .map(|raw| Arc::from(crate::interpreter::normalize_path_key(std::path::Path::new(raw)).to_string_lossy().as_ref()))
+        .unwrap_or_else(|| Arc::from("<entry>"));
+    EXTERN_LINK_NAMES.with(|cell| {
+        let mut links = cell.borrow_mut();
+        links.any_alias |= target != ext.name;
+        let decls = links.decls.entry(ext.name.clone()).or_default();
+        if !decls.iter().any(|(o, t)| *o == owner && *t == target) {
+            decls.push((owner, target));
+        }
+    });
+}
+
+/// The link symbol a call of `name` binds when `name` is a body-less extern
+/// alias the CALLING module (`CURRENT_EXEC_MODULE`) sees; `None` keeps the
+/// normal dispatch. Same order as the HIR lane's
+/// `Lowerer::owner_scoped_extern_alias`: a bodied function of the caller's
+/// own module wins, then the caller's own declaration, then the declaration
+/// its import binding names; otherwise only when no function of that name
+/// exists and every declaration agrees. Declarations of one module that
+/// disagree bind nothing, so the call fails loudly as an unknown extern
+/// instead of picking one.
 pub(crate) fn extern_link_target(name: &str) -> Option<String> {
     EXTERN_LINK_NAMES.with(|cell| {
-        let map = cell.borrow();
-        if map.is_empty() {
-            None
-        } else {
-            map.get(name).cloned()
+        let links = cell.borrow();
+        if !links.any_alias {
+            return None;
         }
+        let link = |owner: &str, ext: &str| -> Option<String> {
+            links
+                .decls
+                .get(ext)?
+                .iter()
+                .filter(|(o, _)| &**o == owner)
+                .map(|(_, target)| target.as_str())
+                .reduce(|a, b| if a == b { a } else { ext })
+                .map(str::to_string)
+        };
+        let current = CURRENT_EXEC_MODULE
+            .with(|c| c.borrow().clone())
+            .unwrap_or_else(|| Arc::from("<entry>"));
+        let own_bodied = FUNCTION_OVERLOADS.with(|overloads| {
+            overloads.borrow().get(name).is_some_and(|defs| {
+                defs.iter()
+                    .any(|f| crate::interpreter::interpreter_call::function_module_owner(f).is_some_and(|o| *o == *current))
+            })
+        });
+        if own_bodied {
+            return None;
+        }
+        if let Some(target) = link(&current, name) {
+            return (target != name).then_some(target);
+        }
+        if let Some((source_owner, source)) =
+            owner_bindings(&current).and_then(|b| b.get(name).map(std::borrow::Cow::into_owned))
+        {
+            return link(&source_owner, &source).filter(|target| *target != source);
+        }
+        if FUNCTION_OVERLOADS.with(|overloads| overloads.borrow().contains_key(name)) {
+            return None;
+        }
+        let decls = links.decls.get(name)?;
+        let first = &decls.first()?.1;
+        (first != name && decls.iter().all(|(_, target)| target == first)).then(|| first.clone())
     })
 }
 
@@ -2008,7 +2071,7 @@ interpreter_thread_state! {
     const_names: std::collections::HashSet<String> = CONST_NAMES,
     immutable_vars: std::collections::HashSet<String> = IMMUTABLE_VARS,
     extern_functions: std::collections::HashSet<String> = EXTERN_FUNCTIONS,
-    extern_link_names: HashMap<String, String> = EXTERN_LINK_NAMES,
+    extern_link_names: ExternLinks = EXTERN_LINK_NAMES,
     block_scoped_enums: HashMap<String, Arc<EnumDef>> = BLOCK_SCOPED_ENUMS,
     bitfields: HashMap<String, Arc<BitfieldDef>> = BITFIELDS,
     newtypes: HashMap<String, Arc<NewtypeDef>> = NEWTYPES,

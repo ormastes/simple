@@ -99,3 +99,43 @@ fn bodyless_extern_alias_does_not_hijack_shadowing_local_function() {
         assert!(text(&out.stdout).contains("a=42;"), "interpret={interpret}: {}\n{stderr}", text(&out.stdout));
     }
 }
+
+/// Runs `files` in both lanes and requires `want` in stdout.
+fn assert_prints(tag: &str, files: &[(&str, &str)], want: &str) {
+    let main = write_files(tag, files);
+    for interpret in [false, true] {
+        let (_, out) = run(&main, interpret);
+        let lane = if interpret { "interpreter" } else { "jit" };
+        let stderr = text(&out.stderr);
+        assert!(out.status.success(), "{tag} {lane}: run failed:\n{stderr}");
+        let stdout = text(&out.stdout);
+        assert!(stdout.contains(want), "{tag} {lane}: want {want}, got:\n{stdout}\n{stderr}");
+    }
+}
+
+/// The same private alias name in two modules binds each module's own target.
+#[test]
+fn same_alias_name_in_two_modules_calls_each_modules_target() {
+    let d1 = "@extern(\"runtime\", \"rt_getpid\")\nfn q() -> i64\n\npub fn one() -> i64:\n    q()\n";
+    let d2 = "@extern(\"runtime\", \"rt_time_now_unix_micros\")\nfn q() -> i64\n\npub fn two() -> i64:\n    q()\n";
+    let main = "use d1.{one}\nuse d2.{two}\n\nfn main():\n    val a = one()\n    val b = two()\n    print \"pid_small={a < 100000000}; micros_big={b > 100000000};\"\n";
+    assert_prints(
+        "collision",
+        &[("d1.spl", d1), ("d2.spl", d2), ("main.spl", main)],
+        "pid_small=true; micros_big=true;",
+    );
+}
+
+/// "A bodied local fn wins" means the CALLER's module: an unrelated module's
+/// private bodied fn of the same name must not capture an imported alias.
+#[test]
+fn unrelated_modules_bodied_fn_does_not_capture_imported_alias() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64\n";
+    let helper = "fn my_pid() -> i64:\n    42\n\npub fn h() -> i64:\n    my_pid()\n";
+    let main = "use defs.{my_pid}\nuse helper.{h}\n\nfn main():\n    val a = my_pid()\n    val b = h()\n    print \"alias_is_pid={a != 42}; helper={b};\"\n";
+    assert_prints(
+        "unrelated_shadow",
+        &[("defs.spl", defs), ("helper.spl", helper), ("main.spl", main)],
+        "alias_is_pid=true; helper=42;",
+    );
+}
