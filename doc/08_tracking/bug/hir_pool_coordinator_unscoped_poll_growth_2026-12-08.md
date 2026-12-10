@@ -1,6 +1,9 @@
 # HIR warm-up pool: the native-build coordinator grows ~0.9 MiB/s while it waits
 
-Status: FIXED on `work/coord-rss-20261208` (PR pending). Found from
+Status: verification-pending. Fix commit `39cdce9cdb95` (tick a HIR pool owner
+only when its worker changed) landed on release/1.0.0 via PR #15530 (merge
+`b87484173d71`, branch `work/coord-rss-20261208`). Not re-measured on a full-CLI
+run; see "Verification pending (2026-12-10)" at the end. Found from
 `mir_shard_staged_batch_rss_growth_2026-12-07.md` "Follow-up 2", which
 measured the full-CLI coordinator at 6,586 MiB and blamed it for "memory
 budget cannot fit a MIR worker alongside the coordinator".
@@ -132,6 +135,15 @@ the producer identity), the 4 output files identical; capsule receipts differ
 only by the absolute run-directory paths they record. Both runs fail the final
 link on the known undefined `rt_font_load_bytes`. Coordinator peak 579 MiB fix
 (`e7c48df4651dede4`), 610 MiB base, both at startup.
+
+## Verification pending (2026-12-10)
+
+Fix landed (#15530, merge `b87484173d71`); not verified natively on the full
+CLI. Still needed: a Linux full-CLI `native-build` replay (1,896 closure
+modules, 12 GB cgroup) that reads the coordinator RSS at MIR admission and its
+growth slope against the 583,156 kB figure above, with `SIMPLE_MEM_SNAPSHOT_FILE`
+set. The MIR-stage numbers come from the sibling file
+`mir_shard_staged_batch_rss_growth_2026-12-07.md` ("Verification pending").
 
 ## Not done
 
