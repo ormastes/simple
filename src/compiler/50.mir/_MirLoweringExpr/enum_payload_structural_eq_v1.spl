@@ -1,0 +1,592 @@
+# Structural equality lowering for enums with struct, text, nested-enum, or
+# optional-structural payloads (bug: native_testdb_enum_payload_equality_2026-12-09).
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_types.{LocalId, MirType, MirTypeKind, MirConstValue}
+use compiler.mir.mir_instruction_support.{MirBinOp, MirOperand, MirOperandKind, MirCallOrigin}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir.mir_target_hir_symbol_writes.{mir_symbol_write_record}
+use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+use compiler.mir._MirLoweringExpr.switch_operators_calls.*
+use compiler.mir._MirLoweringExpr.method_calls_literals.*
+use std.common.crypto.sha256.{sha256_text}
+
+impl MirLowering:
+    me enum_eq_table_key_for_name_v1(name: text) -> text:
+        """`q|<qualified key>` or `b|<bare name>` for an enum owner name,
+        "" when none or ambiguous."""
+        if name == "":
+            return ""
+        self.ensure_declaration_enum_runtime_v1(name)
+        if self.enum_variant_index_q.has(name) and self.enum_variant_discriminants_q.has(name):
+            val q_names = self.enum_variant_index_q[name]
+            val q_discs = self.enum_variant_discriminants_q[name]
+            if q_names.len() > 0 and q_names.len() == q_discs.len():
+                return "q|" + name
+            return ""
+        val bare_contested = self.enum_bare_ambiguous.has(name) and self.enum_bare_ambiguous[name]
+        if not bare_contested and self.enum_variant_index.has(name) and self.enum_variant_discriminants.has(name):
+            val b_names = self.enum_variant_index[name]
+            val b_discs = self.enum_variant_discriminants[name]
+            if b_names.len() > 0 and b_names.len() == b_discs.len():
+                return "b|" + name
+        ""
+
+    me enum_eq_struct_user_eq_v1(struct_key: text) -> SymbolId?:
+        """Return the unambiguous `__eq__` method symbol of `struct_key`, if any."""
+        if struct_key == "":
+            return None
+        val method_key = self.struct_owner_method_key(struct_key, "__eq__")
+        if self.struct_method_key_present_v1(method_key) and not self.struct_method_ambiguous.has(method_key) and not (self.struct_trait_method_ambiguous.has(method_key) and self.struct_trait_method_ambiguous[method_key]):
+            return Some(self.struct_method_syms[method_key])
+        None
+
+    me enum_eq_resolve_struct_key_v1(sym: SymbolId) -> text:
+        """Materialize lazy provider layout first, then resolve the module-qualified
+        layout provenance key for a Struct/Class symbol."""
+        if not sym.is_valid():
+            return ""
+        if val info = self.symbols.get_symbol_raw(sym.id):
+            match info.kind:
+                case SymbolKind.Struct:
+                    self.provider_layout_demand_v1(info.name)
+                    return self.struct_value_provenance_key(info)
+                case SymbolKind.Class:
+                    self.provider_layout_demand_v1(info.name)
+                    return mir_class_identity_raw(self.symbols, sym.id)
+                case _: ()
+        ""
+
+    me enum_eq_slot_type_v1(owner_key: text, short: text, declared: HirType, instance: HirType?) -> HirType:
+        """Instantiate declared enum payload slot type when a concrete generic
+        enum instance is available."""
+        if instance.is_none():
+            return declared
+        val substituted = self.substitute_enum_render_slot_type_params_v1(owner_key, short, declared, instance)
+        match substituted.kind:
+            case HirTypeKind.Named(_, _) | HirTypeKind.Float(_) | HirTypeKind.Int(_, _) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Optional(_) | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Tuple(_):
+                return substituted
+            case _: ()
+        declared
+
+    me enum_eq_slot_needs_structural_v1(slot_type: HirType, visiting: [text]) -> bool:
+        """Whether comparing a payload slot of `slot_type` requires compiler-lowered
+        structural equality because `rt_native_eq` cannot inspect raw struct/class
+        aggregates or raw-vs-tagged text slots."""
+        match slot_type.kind:
+            case HirTypeKind.Str:
+                return true
+            case HirTypeKind.Named(sym, _):
+                if val info = self.symbols.get_symbol_raw(sym.id):
+                    match info.kind:
+                        case SymbolKind.Struct | SymbolKind.Class:
+                            val struct_key = self.enum_eq_resolve_struct_key_v1(sym)
+                            if struct_key == "":
+                                return false
+                            if self.enum_eq_struct_user_eq_v1(struct_key) != None:
+                                return true
+                            return self.struct_structural_eq_supported(struct_key)
+                        case SymbolKind.Enum:
+                            val bare = info.name
+                            if bare == "Option" or bare == "Result":
+                                return false
+                            val nested_table = self.enum_render_table_key_v1(sym.id)
+                            if nested_table == "" or visiting.contains(nested_table):
+                                return false
+                            return self.enum_table_needs_structural_eq_v1(nested_table, bare, Some(slot_type), visiting)
+                        case _: ()
+                return false
+            case HirTypeKind.Optional(inner):
+                return self.enum_eq_slot_needs_structural_v1(inner, visiting)
+            case _: ()
+        false
+
+    me enum_table_needs_structural_eq_v1(table_key: text, short: text, instance: HirType?, visiting: [text]) -> bool:
+        """Return true when at least one variant of `table_key` carries a payload
+        slot that `rt_native_eq` cannot compare structurally."""
+        if table_key == "" or short == "Option" or short == "Result":
+            return false
+        if visiting.contains(table_key):
+            return false
+        var next_visiting: [text] = []
+        for seen in visiting:
+            next_visiting.push(seen)
+        next_visiting.push(table_key)
+        val is_q = table_key.starts_with("q|")
+        val key = table_key.substring(2, table_key.byte_len())
+        val names: [text] = if is_q: self.enum_variant_index_q[key] else: self.enum_variant_index[key]
+        var vi = 0
+        while vi < names.len():
+            val pkey = "{key}::{names[vi]}"
+            self.ensure_declaration_enum_payloads_v1(pkey)
+            if self.enum_variant_payload_types.has(pkey):
+                val slot_types: [HirType] = self.enum_variant_payload_types[pkey]
+                var si = 0
+                while si < slot_types.len():
+                    val slot_type = self.enum_eq_slot_type_v1(key, short, slot_types[si], instance)
+                    if self.enum_eq_slot_needs_structural_v1(slot_type, next_visiting):
+                        return true
+                    si = si + 1
+            vi = vi + 1
+        false
+
+    me enum_eq_function_v1(owner_id: i64, instance: HirType? = None) -> text:
+        """Name of the shared `fn(left: i64, right: i64) -> i64` structural
+        equality helper for enum `owner_id`, or "" when `rt_native_eq` suffices."""
+        val table_key = self.enum_render_table_key_v1(owner_id)
+        if table_key == "":
+            return ""
+        val short_label = self.interp_short_name_label(owner_id)
+        val short = if short_label.byte_len() > 2: short_label.substring(1, short_label.byte_len() - 1) else: ""
+        self.enum_eq_function_for_table_v1(table_key, short, instance)
+
+    me enum_eq_function_for_table_v1(table_key: text, short: text, instance: HirType? = None) -> text:
+        """Emit (on first demand) and return the module-local structural equality
+        thunk name `__enum_eq_<short>_<hash>` for `table_key`, or "" when plain
+        `rt_native_eq` already implements exact structural equality."""
+        if table_key == "" or short == "" or short == "Option" or short == "Result":
+            return ""
+        if not self.enum_table_needs_structural_eq_v1(table_key, short, instance, []):
+            return ""
+        val instance_key = self.enum_render_instance_key_v1(instance)
+        val hash_input = if instance_key == "": self.current_module_id + "\n" + table_key else: self.current_module_id + "\n" + table_key + "\n" + instance_key
+        val name = "__enum_eq_" + short + "_" + sha256_text(hash_input).substring(0, 16)
+        val body_instance: HirType? = if instance_key == "": None else: instance
+        for existing in self.native_trait_thunks:
+            if existing.name == name: return name
+        val signature = MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false, params_known: true)
+        val symbol = self.symbols.define(name, SymbolKind.Function, None,
+            Span.empty(), Visibility.Private, false, None)
+        self.symbol_write_ledger = mir_symbol_write_record(self.symbol_write_ledger, "trait_thunk_writes", name, symbol.id)
+        var placeholder_builder = MirBuilder.new()
+        placeholder_builder.begin_function(symbol, name, signature, Span.empty())
+        placeholder_builder.set_terminator(MirTerminator.Unreachable)
+        val slot = self.native_trait_thunks.len()
+        self.native_trait_thunks.push(placeholder_builder.end_function())
+        val outer_builder = self.builder
+        val saved_1 = self.local_symbol_ids
+        val saved_2 = self.local_symbol_values
+        val saved_3 = self.local_symbol_index_slots
+        val saved_4 = self.local_hir_type_ids
+        val saved_5 = self.local_hir_type_values
+        val saved_6 = self.local_hir_type_isolation_states
+        val saved_7 = self.local_hir_type_resource_states
+        val saved_8 = self.bitfield_value_syms
+        val saved_9 = self.struct_value_syms
+        val saved_10 = self.optional_record_owners
+        val saved_11 = self.optional_record_literal_owners
+        val saved_12 = self.result_err_record_owners
+        val saved_13 = self.generic_instance_field_types
+        val saved_14 = self.generic_instance_field_struct_names
+        val saved_15 = self.runtime_array_locals
+        val saved_16 = self.runtime_dict_locals
+        val saved_17 = self.runtime_elem_value_type
+        val saved_18 = self.inferred_array_elem_state
+        val saved_19 = self.array_element_struct_syms
+        val saved_20 = self.runtime_value_local_ids
+        val saved_21 = self.tagged_text_locals
+        val saved_22 = self.fresh_text_temps
+        val saved_23 = self.decoded_text_option_locals
+        val saved_24 = self.exists_collection_locals
+        val saved_25 = self.option_none_locals
+        val saved_26 = self.empty_array_lit_locals
+        val saved_27 = self.option_value_locals
+        val saved_28 = self.native_trait_concrete_option_locals
+        val saved_29 = self.nil_locals
+        val saved_30 = self.untyped_result_ctor_locals
+        val saved_31 = self.untyped_ok_ctor_payload_types
+        val saved_32 = self.untyped_err_ctor_payload_types
+        val saved_33 = self.extern_result_locals
+        val saved_34 = self.static_scalar_locals
+        val saved_35 = self.exists_scalar_word_locals
+        val saved_36 = self.presence_word_locals
+        val saved_37 = self.resource_owned_locals
+        val saved_38 = self.consumed_resource_locals
+        val saved_39 = self.last_plain_struct_call_name
+        val saved_40 = self.last_plain_struct_call_local
+        val saved_41 = self.last_plain_method_factory_name
+        val saved_42 = self.last_plain_method_factory_local
+        val saved_43 = self.returned_struct_release_syms
+        val saved_44 = self.returned_struct_bound_locals
+        val saved_45 = self.returned_struct_inner_syms
+        val saved_46 = self.returned_struct_wrapped_syms
+        val saved_47 = self.returned_struct_wrapped_array_syms
+        val saved_48 = self.returned_struct_release_frames
+        val saved_49 = self.literal_struct_release_syms
+        val saved_50 = self.literal_struct_lend_count
+        self.reset_function_local_tracking()
+        var builder = MirBuilder.new()
+        builder.module = outer_builder.module
+        builder.begin_function(symbol, name, signature, Span.empty())
+        var left_arg = LocalId(id: -1)
+        var right_arg = LocalId(id: -1)
+        for local in builder.locals:
+            match local.kind:
+                case LocalKind.Arg(0): left_arg = local.id
+                case LocalKind.Arg(1): right_arg = local.id
+                case _: ()
+        self.builder = builder
+        val eq_word = self.emit_enum_eq_body_v1(left_arg, right_arg, table_key, short, body_instance)
+        var done = self.builder
+        done.set_terminator(MirTerminator.Ret(Some(mir_operand_copy(eq_word))))
+        val function = done.end_function()
+        var outer = outer_builder
+        outer.module = done.module
+        self.builder = outer
+        self.local_symbol_ids = saved_1
+        self.local_symbol_values = saved_2
+        self.local_symbol_index_slots = saved_3
+        self.local_hir_type_ids = saved_4
+        self.local_hir_type_values = saved_5
+        self.local_hir_type_isolation_states = saved_6
+        self.local_hir_type_resource_states = saved_7
+        self.bitfield_value_syms = saved_8
+        self.struct_value_syms = saved_9
+        self.optional_record_owners = saved_10
+        self.optional_record_literal_owners = saved_11
+        self.result_err_record_owners = saved_12
+        self.generic_instance_field_types = saved_13
+        self.generic_instance_field_struct_names = saved_14
+        self.runtime_array_locals = saved_15
+        self.runtime_dict_locals = saved_16
+        self.runtime_elem_value_type = saved_17
+        self.inferred_array_elem_state = saved_18
+        self.array_element_struct_syms = saved_19
+        self.runtime_value_local_ids = saved_20
+        self.tagged_text_locals = saved_21
+        self.fresh_text_temps = saved_22
+        self.decoded_text_option_locals = saved_23
+        self.exists_collection_locals = saved_24
+        self.option_none_locals = saved_25
+        self.empty_array_lit_locals = saved_26
+        self.option_value_locals = saved_27
+        self.native_trait_concrete_option_locals = saved_28
+        self.nil_locals = saved_29
+        self.untyped_result_ctor_locals = saved_30
+        self.untyped_ok_ctor_payload_types = saved_31
+        self.untyped_err_ctor_payload_types = saved_32
+        self.extern_result_locals = saved_33
+        self.static_scalar_locals = saved_34
+        self.exists_scalar_word_locals = saved_35
+        self.presence_word_locals = saved_36
+        self.resource_owned_locals = saved_37
+        self.consumed_resource_locals = saved_38
+        self.last_plain_struct_call_name = saved_39
+        self.last_plain_struct_call_local = saved_40
+        self.last_plain_method_factory_name = saved_41
+        self.last_plain_method_factory_local = saved_42
+        self.returned_struct_release_syms = saved_43
+        self.returned_struct_bound_locals = saved_44
+        self.returned_struct_inner_syms = saved_45
+        self.returned_struct_wrapped_syms = saved_46
+        self.returned_struct_wrapped_array_syms = saved_47
+        self.returned_struct_release_frames = saved_48
+        self.literal_struct_release_syms = saved_49
+        self.literal_struct_lend_count = saved_50
+        var thunks = self.native_trait_thunks
+        thunks[slot] = function
+        self.native_trait_thunks = thunks
+        name
+
+    me enum_eq_function_for_locals_v1(left_local: LocalId, right_local: LocalId) -> text:
+        """Resolve the structural equality helper for a `bin_is_enum_eq` pair."""
+        var best_owner: i64 = -1
+        var best_instance: HirType? = None
+        if val left_hir = self.find_local_hir_type(left_local.id):
+            val lo = self.interp_enum_owner_id(left_hir)
+            if lo >= 0:
+                best_owner = lo
+                best_instance = Some(left_hir)
+        if val right_hir = self.find_local_hir_type(right_local.id):
+            val ro = self.interp_enum_owner_id(right_hir)
+            if ro >= 0:
+                if best_owner < 0 or (self.enum_render_instance_key_v1(best_instance) == "" and self.enum_render_instance_key_v1(Some(right_hir)) != ""):
+                    best_owner = ro
+                    best_instance = Some(right_hir)
+        if best_owner >= 0:
+            return self.enum_eq_function_v1(best_owner, best_instance)
+        val left_name = self.struct_value_syms.get(left_local.id) ?? ""
+        val right_name = self.struct_value_syms.get(right_local.id) ?? ""
+        val owner_name = if self.binop_struct_name_is_enum(left_name): left_name elif self.binop_struct_name_is_enum(right_name): right_name else: ""
+        if owner_name != "":
+            val table_key = self.enum_eq_table_key_for_name_v1(owner_name)
+            if table_key != "":
+                val key = table_key.substring(2, table_key.byte_len())
+                return self.enum_eq_function_for_table_v1(table_key, self.enum_bare_of(key), None)
+        ""
+
+    me enum_eq_function_for_field_v1(owner_id: i64, field_type: HirType?, ownership_key: text, layout_key: text) -> text:
+        """Resolve the structural equality helper for an enum-typed struct field."""
+        if owner_id >= 0:
+            return self.enum_eq_function_v1(owner_id, field_type)
+        val owner_name = if self.mir_layout_or_runtime_key_is_enum(ownership_key): ownership_key elif self.mir_layout_or_runtime_key_is_enum(layout_key): layout_key else: ""
+        if owner_name != "":
+            val table_key = self.enum_eq_table_key_for_name_v1(owner_name)
+            if table_key != "":
+                val key = table_key.substring(2, table_key.byte_len())
+                return self.enum_eq_function_for_table_v1(table_key, self.enum_bare_of(key), field_type)
+        ""
+
+    me emit_enum_eq_call_bool_v1(fn_name: text, left: LocalId, right: LocalId) -> LocalId:
+        """Call module-local structural enum equality helper `fn_name(left, right) == 1`."""
+        val eq_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str(fn_name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ))
+        var b = self.builder
+        val left_word = b.emit_bitcast(mir_operand_copy(left), MirType.i64())
+        val right_word = b.emit_bitcast(mir_operand_copy(right), MirType.i64())
+        val raw = b.emit_call(eq_fn, [mir_operand_copy(left_word), mir_operand_copy(right_word)], MirType.i64()) ?? LocalId(id: 0)
+        val result = b.emit_binop(MirBinOp.Eq, mir_operand_copy(raw), mir_operand_const_int(1), MirType.bool())
+        self.builder = b
+        result
+
+    me enum_eq_slot_compare_v1(raw_l: LocalId, raw_r: LocalId, slot_type: HirType, tuple_slot: bool) -> LocalId:
+        """Compare one decoded enum payload slot structurally, returning a Bool local."""
+        match slot_type.kind:
+            case HirTypeKind.Str:
+                return self.emit_text_word_eq(raw_l, raw_r)
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                val val_l = if tuple_slot: self.decode_enum_tuple_payload_slot_v1(raw_l, slot_type) else: self.decode_declared_enum_payload_slot(raw_l, slot_type)
+                val val_r = if tuple_slot: self.decode_enum_tuple_payload_slot_v1(raw_r, slot_type) else: self.decode_declared_enum_payload_slot(raw_r, slot_type)
+                var sb = self.builder
+                val scalar_eq = sb.emit_binop(MirBinOp.Eq, mir_operand_copy(val_l), mir_operand_copy(val_r), MirType.bool())
+                self.builder = sb
+                return scalar_eq
+            case HirTypeKind.Named(sym, _):
+                if val info = self.symbols.get_symbol_raw(sym.id):
+                    match info.kind:
+                        case SymbolKind.Struct | SymbolKind.Class:
+                            val struct_key = self.enum_eq_resolve_struct_key_v1(sym)
+                            val val_l = if tuple_slot: self.decode_enum_tuple_payload_slot_v1(raw_l, slot_type) else: self.decode_declared_enum_payload_slot(raw_l, slot_type)
+                            val val_r = if tuple_slot: self.decode_enum_tuple_payload_slot_v1(raw_r, slot_type) else: self.decode_declared_enum_payload_slot(raw_r, slot_type)
+                            if val eq_sym = self.enum_eq_struct_user_eq_v1(struct_key):
+                                val eq_op = self.symbol_to_operand(eq_sym)
+                                val eq_ret = self.resolved_call_return_type(eq_sym)
+                                var bu = self.builder
+                                val call_res = bu.emit_call(eq_op, [mir_operand_copy(val_l), mir_operand_copy(val_r)], eq_ret)
+                                self.builder = bu
+                                if val res_local = call_res:
+                                    match eq_ret.kind:
+                                        case MirTypeKind.Bool: return res_local
+                                        case _:
+                                            var bn = self.builder
+                                            val narrowed = bn.emit_binop(MirBinOp.Ne, mir_operand_copy(res_local), mir_operand_const_int(0), MirType.bool())
+                                            self.builder = bn
+                                            return narrowed
+                                var bf = self.builder
+                                val fallback_false = bf.new_temp(MirType.bool())
+                                bf.emit_const(fallback_false, MirConstValue.Bool(false), MirType.bool())
+                                self.builder = bf
+                                return fallback_false
+                            if struct_key != "" and self.struct_structural_eq_supported(struct_key):
+                                self.struct_value_syms[val_l.id] = struct_key
+                                self.struct_value_syms[val_r.id] = struct_key
+                                return self.lower_struct_structural_eq(val_l, val_r, struct_key, [struct_key])
+                        case SymbolKind.Enum:
+                            val nested_fn = self.enum_eq_function_v1(sym.id, Some(slot_type))
+                            if nested_fn != "":
+                                return self.emit_enum_eq_call_bool_v1(nested_fn, raw_l, raw_r)
+                        case _: ()
+            case HirTypeKind.Optional(inner):
+                if self.enum_eq_slot_needs_structural_v1(inner, []):
+                    val is_none_fn = MirOperand(kind: MirOperandKind.Const(
+                        MirConstValue.Str("rt_is_none"),
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+                    ), call_origin: MirCallOrigin.Runtime)
+                    var pb = self.builder
+                    val opt_slot = pb.emit_entry_alloc(MirType.bool())
+                    val left_none = pb.emit_call(is_none_fn, [mir_operand_copy(raw_l)], MirType.bool()) ?? LocalId(id: 0)
+                    val right_none = pb.emit_call(is_none_fn, [mir_operand_copy(raw_r)], MirType.bool()) ?? LocalId(id: 0)
+                    val same_presence = pb.emit_binop(MirBinOp.Eq, mir_operand_copy(left_none), mir_operand_copy(right_none), MirType.bool())
+                    val same_block = pb.new_block(Some("enum_eq_opt_same"))
+                    val diff_block = pb.new_block(Some("enum_eq_opt_diff"))
+                    val absent_block = pb.new_block(Some("enum_eq_opt_absent"))
+                    val present_block = pb.new_block(Some("enum_eq_opt_present"))
+                    val opt_merge = pb.new_block(Some("enum_eq_opt_merge"))
+                    pb.terminate_if(mir_operand_copy(same_presence), same_block, diff_block)
+                    pb.switch_to_block(diff_block)
+                    val opt_false = pb.new_temp(MirType.bool())
+                    pb.emit_const(opt_false, MirConstValue.Bool(false), MirType.bool())
+                    pb.emit_store(mir_operand_copy(opt_slot), mir_operand_copy(opt_false))
+                    pb.terminate_goto(opt_merge)
+                    pb.switch_to_block(same_block)
+                    pb.terminate_if(mir_operand_copy(left_none), absent_block, present_block)
+                    pb.switch_to_block(absent_block)
+                    val opt_true = pb.new_temp(MirType.bool())
+                    pb.emit_const(opt_true, MirConstValue.Bool(true), MirType.bool())
+                    pb.emit_store(mir_operand_copy(opt_slot), mir_operand_copy(opt_true))
+                    pb.terminate_goto(opt_merge)
+                    pb.switch_to_block(present_block)
+                    self.builder = pb
+                    val ul = self.option_payload_or_self(raw_l)
+                    val ur = self.option_payload_or_self(raw_r)
+                    val inner_eq = self.enum_eq_slot_compare_v1(ul, ur, inner, false)
+                    var om = self.builder
+                    om.emit_store(mir_operand_copy(opt_slot), mir_operand_copy(inner_eq))
+                    om.terminate_goto(opt_merge)
+                    om.switch_to_block(opt_merge)
+                    val opt_res = om.emit_load(mir_operand_copy(opt_slot), MirType.bool())
+                    self.builder = om
+                    return opt_res
+            case _: ()
+        self.emit_runtime_word_eq(raw_l, raw_r)
+
+    me emit_enum_eq_body_v1(left: LocalId, right: LocalId, table_key: text, short: text, instance: HirType? = None) -> LocalId:
+        """Body of a shared enum structural equality helper (`fn(i64, i64) -> i64`).
+
+        Verifies enum handle identity and matching discriminants before dispatching
+        across the enum's static variant table. Non-enum operands, foreign enum IDs,
+        and unknown discriminants delegate safely to `rt_native_eq`."""
+        val is_q = table_key.starts_with("q|")
+        val key = table_key.substring(2, table_key.byte_len())
+        val names: [text] = if is_q: self.enum_variant_index_q[key] else: self.enum_variant_index[key]
+        val discs: [i64] = if is_q: self.enum_variant_discriminants_q[key] else: self.enum_variant_discriminants[key]
+        val expected_enum_id = self.enum_runtime_id(key)
+        val id_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_enum_id"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val disc_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_enum_discriminant"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val payload_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_enum_payload"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val tuple_get_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_tuple_get"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val native_eq_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_native_eq"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+
+        var b = self.builder
+        val result_slot = b.emit_entry_alloc(MirType.i64())
+        val zero = b.emit_const_int(0)
+        val one = b.emit_const_int(1)
+        b.emit_store(mir_operand_copy(result_slot), mir_operand_copy(zero))
+        val left_id = b.emit_call(id_fn, [mir_operand_copy(left)], MirType.i64()) ?? zero
+        val right_id = b.emit_call(id_fn, [mir_operand_copy(right)], MirType.i64()) ?? zero
+        val left_valid = b.emit_binop(MirBinOp.Ge, mir_operand_copy(left_id), mir_operand_copy(zero), MirType.bool())
+        val right_valid = b.emit_binop(MirBinOp.Ge, mir_operand_copy(right_id), mir_operand_copy(zero), MirType.bool())
+        val both_enum = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(left_valid), mir_operand_copy(right_valid), MirType.bool())
+        val same_id = b.emit_binop(MirBinOp.Eq, mir_operand_copy(left_id), mir_operand_copy(right_id), MirType.bool())
+        var owner_ok = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(both_enum), mir_operand_copy(same_id), MirType.bool())
+        if expected_enum_id > 0:
+            val exp_id = b.emit_const_int(expected_enum_id)
+            val matches_exp = b.emit_binop(MirBinOp.Eq, mir_operand_copy(left_id), mir_operand_copy(exp_id), MirType.bool())
+            val is_legacy_zero = b.emit_binop(MirBinOp.Eq, mir_operand_copy(left_id), mir_operand_copy(zero), MirType.bool())
+            val id_ok = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(matches_exp), mir_operand_copy(is_legacy_zero), MirType.bool())
+            owner_ok = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(owner_ok), mir_operand_copy(id_ok), MirType.bool())
+        val disc_block = b.new_block(Some("enum_eq_disc"))
+        val fallback_block = b.new_block(Some("enum_eq_fallback"))
+        val dispatch_block = b.new_block(Some("enum_eq_dispatch"))
+        val merge_block = b.new_block(Some("enum_eq_merge"))
+        b.terminate_if(mir_operand_copy(owner_ok), disc_block, fallback_block)
+
+        b.switch_to_block(fallback_block)
+        val fb_eq = b.emit_call(native_eq_fn, [mir_operand_copy(left), mir_operand_copy(right)], MirType.i64()) ?? zero
+        b.emit_store(mir_operand_copy(result_slot), mir_operand_copy(fb_eq))
+        b.terminate_goto(merge_block)
+
+        b.switch_to_block(disc_block)
+        val left_disc = b.emit_call(disc_fn, [mir_operand_copy(left)], MirType.i64()) ?? zero
+        val right_disc = b.emit_call(disc_fn, [mir_operand_copy(right)], MirType.i64()) ?? zero
+        val same_disc = b.emit_binop(MirBinOp.Eq, mir_operand_copy(left_disc), mir_operand_copy(right_disc), MirType.bool())
+        b.terminate_if(mir_operand_copy(same_disc), dispatch_block, merge_block)
+        b.switch_to_block(dispatch_block)
+        self.builder = b
+
+        var vi = 0
+        while vi < names.len():
+            val variant = names[vi]
+            var b_test = self.builder
+            val want = b_test.emit_const_int(discs[vi])
+            val is_variant = b_test.emit_binop(MirBinOp.Eq, mir_operand_copy(left_disc), mir_operand_copy(want), MirType.bool())
+            val arm_block = b_test.new_block(Some("enum_eq_variant"))
+            val next_block = b_test.new_block(Some("enum_eq_next"))
+            b_test.terminate_if(mir_operand_copy(is_variant), arm_block, next_block)
+            b_test.switch_to_block(arm_block)
+            self.builder = b_test
+
+            var slot_types: [HirType] = []
+            val pkey = "{key}::{variant}"
+            self.ensure_declaration_enum_payloads_v1(pkey)
+            if self.enum_variant_payload_types.has(pkey):
+                slot_types = self.enum_variant_payload_types[pkey]
+            if slot_types.len() == 0:
+                var bu = self.builder
+                bu.emit_store(mir_operand_copy(result_slot), mir_operand_copy(one))
+                bu.terminate_goto(merge_block)
+                bu.switch_to_block(next_block)
+                self.builder = bu
+            else:
+                var variant_needs_structural = false
+                var check_si = 0
+                while check_si < slot_types.len():
+                    val check_ty = self.enum_eq_slot_type_v1(key, short, slot_types[check_si], instance)
+                    if self.enum_eq_slot_needs_structural_v1(check_ty, []):
+                        variant_needs_structural = true
+                        break
+                    check_si = check_si + 1
+                if not variant_needs_structural:
+                    var bp = self.builder
+                    val plain_eq = bp.emit_call(native_eq_fn, [mir_operand_copy(left), mir_operand_copy(right)], MirType.i64()) ?? zero
+                    bp.emit_store(mir_operand_copy(result_slot), mir_operand_copy(plain_eq))
+                    bp.terminate_goto(merge_block)
+                    bp.switch_to_block(next_block)
+                    self.builder = bp
+                else:
+                    var bpl = self.builder
+                    val left_payload = bpl.emit_call(payload_fn, [mir_operand_copy(left)], MirType.i64()) ?? zero
+                    val right_payload = bpl.emit_call(payload_fn, [mir_operand_copy(right)], MirType.i64()) ?? zero
+                    self.builder = bpl
+                    var arm_equal = LocalId(id: 0)
+                    if slot_types.len() == 1:
+                        val slot_type = self.enum_eq_slot_type_v1(key, short, slot_types[0], instance)
+                        arm_equal = self.enum_eq_slot_compare_v1(left_payload, right_payload, slot_type, false)
+                    else:
+                        var bi = self.builder
+                        arm_equal = bi.new_temp(MirType.bool())
+                        bi.emit_const(arm_equal, MirConstValue.Bool(true), MirType.bool())
+                        self.builder = bi
+                        var si = 0
+                        while si < slot_types.len():
+                            var bs = self.builder
+                            val idx_local = bs.emit_const_int(si)
+                            val left_slot = bs.emit_call(tuple_get_fn, [mir_operand_copy(left_payload), mir_operand_copy(idx_local)], MirType.i64()) ?? zero
+                            val right_slot = bs.emit_call(tuple_get_fn, [mir_operand_copy(right_payload), mir_operand_copy(idx_local)], MirType.i64()) ?? zero
+                            self.builder = bs
+                            val slot_type = self.enum_eq_slot_type_v1(key, short, slot_types[si], instance)
+                            val slot_eq = self.enum_eq_slot_compare_v1(left_slot, right_slot, slot_type, true)
+                            var bc = self.builder
+                            arm_equal = bc.emit_binop(MirBinOp.BitAnd, mir_operand_copy(arm_equal), mir_operand_copy(slot_eq), MirType.bool())
+                            self.builder = bc
+                            si = si + 1
+                    var ba = self.builder
+                    val arm_true_block = ba.new_block(Some("enum_eq_arm_true"))
+                    ba.terminate_if(mir_operand_copy(arm_equal), arm_true_block, merge_block)
+                    ba.switch_to_block(arm_true_block)
+                    ba.emit_store(mir_operand_copy(result_slot), mir_operand_copy(one))
+                    ba.terminate_goto(merge_block)
+                    ba.switch_to_block(next_block)
+                    self.builder = ba
+            vi = vi + 1
+
+        var b_end = self.builder
+        val unk_eq = b_end.emit_call(native_eq_fn, [mir_operand_copy(left), mir_operand_copy(right)], MirType.i64()) ?? zero
+        b_end.emit_store(mir_operand_copy(result_slot), mir_operand_copy(unk_eq))
+        b_end.terminate_goto(merge_block)
+        b_end.switch_to_block(merge_block)
+        val final_eq = b_end.emit_load(mir_operand_copy(result_slot), MirType.i64())
+        self.builder = b_end
+        final_eq
