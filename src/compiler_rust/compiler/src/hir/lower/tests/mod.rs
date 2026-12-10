@@ -73,6 +73,7 @@ mod conditional_empty_array_tests;
 mod trait_builtin_named_method_tests;
 mod enum_import_scope_tests;
 mod enum_discriminant_owner_tests;
+mod fn_arg_signature_diag_tests;
 mod option_non_option_tests;
 mod option_bare_equality_tests;
 mod fn_alias_import_scope_tests;
