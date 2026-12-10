@@ -991,6 +991,7 @@ impl Lowerer {
                         );
                         self.reject_callable_for_enum_slot(ty, v, &slot)?;
                         self.reject_float_join_for_int_slot(ty, v, &slot)?;
+                        self.reject_out_of_range_literal(ty, v, &slot)?;
                         self.reject_array_element_mismatch_at(ty, v, &slot, let_stmt.span.line)?;
                     }
                 }
@@ -1368,6 +1369,11 @@ impl Lowerer {
                     None => self.lower_expr(&assign.value, ctx)?,
                 };
                 self.reject_float_join_for_int_slot(target.ty, &value, "the assignment target")?;
+                // A compound assignment's right operand is not the stored
+                // value (`x -= 200` on an i8 holding 100 stores -100).
+                if compound_assign_binop(assign.op).is_none() {
+                    self.reject_out_of_range_literal(target.ty, &value, "the assignment target")?;
+                }
                 self.reject_scalar_into_function_local(&target, &value, ctx)?;
                 // An untyped `var w = []` has no declared element type yet:
                 // its default element is not a word-array declaration.

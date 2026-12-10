@@ -870,3 +870,18 @@ fn a_negative_main_result_reads_back_sign_extended() {
         ]);
     }
 }
+
+/// Fable review of todo 1134: a compound assignment's right operand is not
+/// the stored value, so it is not range-checked against the target slot
+/// (`x -= 200` on an i8 holding 100 stores -100). Base of the review:
+/// all three were a false E1003.
+#[test]
+fn a_compound_assignment_operand_is_not_range_checked_as_the_stored_value() {
+    check_both(&[
+        ("fn main() -> i64:\n    var x: i8 = 100\n    x -= 200\n    if x == -100:\n        1\n    else:\n        0\n", 1),
+        ("fn main() -> i64:\n    var x: u8 = 5\n    x += -1\n    x\n", 4),
+    ]);
+    lower("fn main() -> i64:\n    var h: i32 = 0\n    h -= 4294967295\n    0\n").expect("compound operand is not the stored value");
+    // a plain assignment of the same literal stays E1003
+    assert_type_mismatch("fn main() -> i64:\n    var x: i8 = 100\n    x = 200\n    0\n");
+}
