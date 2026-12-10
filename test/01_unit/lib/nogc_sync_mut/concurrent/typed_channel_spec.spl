@@ -83,6 +83,52 @@ describe "Typed Channel Endpoints (Sender<T> / Receiver<T>)":
             case _:
                 fail("closed channel must return CheckedSendError.Closed")
 
+    it "capacity-one checked send preserves rejected value and retries exactly once":
+        val pair = bounded_typed_channel<text>(1).unwrap()
+        val tx = pair.0
+        val rx = pair.1
+        step("Fill capacity one and retain the rejected second payload")
+        expect(tx.try_send_checked("A").is_ok()).to_equal(true)
+        var recovered = ""
+        match tx.try_send_checked("B"):
+            case Err(CheckedSendError.Full(v)):
+                recovered = v
+            case _:
+                fail("expected Full with the unsent payload")
+        expect(recovered).to_equal("B")
+        expect(tx.is_closed()).to_equal(false)
+
+        step("Drain capacity and retry the retained payload")
+        expect(rx.try_recv()).to_equal(Ok("A"))
+        expect(tx.try_send_checked(recovered).is_ok()).to_equal(true)
+        expect(rx.try_recv()).to_equal(Ok("B"))
+        expect(rx.try_recv()).to_equal(Err(TryRecvError.Empty))
+
+        step("Close and retain the third payload")
+        tx.close()
+        match tx.try_send_checked("C"):
+            case Err(CheckedSendError.Closed(v)):
+                expect(v).to_equal("C")
+            case _:
+                fail("expected Closed with the unsent payload")
+
+    it "legacy sends preserve rejected values but collapse Full and Closed":
+        val pair = bounded_typed_channel<text>(1).unwrap()
+        val tx = pair.0
+        val rx = pair.1
+        step("Fill capacity and observe compatibility errors")
+        expect(tx.send("A").is_ok()).to_equal(true)
+        expect(tx.send("B")).to_equal(Err(SendError.Closed(value: "B")))
+        expect(tx.try_send("C")).to_equal(Err(SendError.Closed(value: "C")))
+        expect(tx.is_closed()).to_equal(false)
+        expect(rx.try_recv()).to_equal(Ok("A"))
+        expect(rx.try_recv()).to_equal(Err(TryRecvError.Empty))
+
+        step("Close and confirm the same legacy error shape")
+        tx.close()
+        expect(tx.send("D")).to_equal(Err(SendError.Closed(value: "D")))
+        expect(tx.try_send("E")).to_equal(Err(SendError.Closed(value: "E")))
+
     it "round-trips a real zero integer payload through a bounded typed channel":
         val pair = bounded_typed_channel<i64>(2).unwrap()
         val tx = pair.0

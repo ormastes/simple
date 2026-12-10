@@ -1,6 +1,6 @@
 # Checked channel adapter collapses provider send status
 
-**Status:** open, source-confirmed mismatch; execution reproduction pending.
+**Status:** repair implemented; failed-before and fixed-after installed execution pending.
 **Priority:** P2 (bounded service worker correctness).
 **Owner:** existing `std.nogc_sync_mut.concurrent.channel` adapter, runtime provider and compiler runtime dispatch owners.
 **Revision:** 64b7d8c82b8adb46c18634f288bc11f7fabb647f.
@@ -63,3 +63,37 @@ closed, transfer rejection, accepted, and typed capacity-one/legacy
 compatibility outcomes; use a provider-specific fixture rather than
 inventing a portable rejected representation. Do not close this bug until
 the relevant installed backends have current receipts.
+
+
+## Pending candidate repair
+
+The Simple adapter now calls the existing `rt_channel_send_checked<T>`
+once and maps 0/1/2/3 directly; unknown values fail rather than silently
+inventing a provider outcome. Raw and typed legacy `send`/`try_send` keep their boolean entrypoint
+and capacity/closed compatibility behavior without requiring checked dispatch. The prior admitted Stage2 executable has a defined
+`rt_channel_send_checked` symbol (observed with `nm -g`); this is only link
+evidence, not a new runtime test. The new
+`test/fixtures/runtime/channel_checked_provider_posix_spec.spl` creates
+an actual capacity-one provider handle, checks Full while open, drains and
+retries the same value, and checks Closed. This bypasses the typed sender's
+software capacity gate so the original provider-status mismatch is exposed.
+Run this suite against both the original adapter and the repaired adapter
+with the exact native producer, and qualify every advertised dispatch mode.
+The Rust seed interpreter registry source still exposes the legacy bool
+entrypoint; it is not a release test producer. Do not infer that a checked
+symbol exported by the native binary is callable in every execution mode.
+
+Astra found the legacy typed methods previously depended on checked dispatch.
+They are now routed through the existing boolean provider API, still sharing
+the typed capacity gate; checked status itself has no fabricated fallback.
+The native POSIX fixture is explicitly selected rather than discovered in the
+generic suite. Windows provider stubs and interpreter-owned handles require
+separate capability/dispatch qualification.
+
+Source-only SFFI audit on this candidate: pointer/reference checker returned
+22 findings; host mapping returned zero new gaps but all link/runtime
+qualification remained untested; C contract checker reported 65 compiled
+PASS / 152 FAIL / 461 UNTESTED rows, link UNTESTED. The checked send symbol
+was not among the emitted contract rows. These broad audits do not qualify
+the new declaration. The general SFFI backlog inventory also failed.
+Record installed provider execution before closing.

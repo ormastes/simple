@@ -1,0 +1,58 @@
+# Standalone POSIX native-provider and typed checked-send diagnostic.
+use std.nogc_sync_mut.concurrent.channel.{ChannelSendStatus, channel_from_id}
+use std.nogc_sync_mut.concurrent.typed_channel.*
+
+@unsafe(reason: "native provider test fixture allocation; bounded capacity one, returned handle is runtime-owned", capabilities: [ffi])
+extern fn rt_channel_new_bounded(capacity: i64) -> i64
+
+fn main() -> i64:
+    val id = unsafe(capabilities: [ffi]):
+        rt_channel_new_bounded(1)
+    if id < 0:
+        print "FAIL: actual provider allocation"
+        return 1
+    val ch = channel_from_id(id)
+    if ch.try_send_status(101) != ChannelSendStatus.Accepted or
+            ch.try_send_status(202) != ChannelSendStatus.Full or ch.is_closed():
+        print "FAIL: provider did not preserve Accepted/Full on open channel"
+        return 2
+    if ch.try_send(303) or (ch.try_recv() ?? -1) != 101:
+        print "FAIL: legacy boolean or first receive"
+        return 3
+    if ch.try_send_status(202) != ChannelSendStatus.Accepted or (ch.try_recv() ?? -1) != 202 or ch.try_recv() != nil:
+        print "FAIL: provider retry or duplicate delivery"
+        return 4
+    ch.close()
+    if ch.try_send_status(404) != ChannelSendStatus.Closed:
+        print "FAIL: provider did not preserve Closed"
+        return 5
+    print "PASS: native checked provider status boundary"
+
+    val pair = bounded_typed_channel<text>(1).unwrap()
+    val tx = pair.0
+    val rx = pair.1
+    if not tx.try_send_checked("A").is_ok(): return 6
+    var recovered = ""
+    match tx.try_send_checked("B"):
+        case Err(CheckedSendError.Full(v)): recovered = v
+        case _: return 7
+    if recovered != "B" or tx.is_closed(): return 8
+    match rx.try_recv():
+        case Ok(v):
+            if v != "A": return 9
+        case _: return 9
+    if not tx.try_send_checked(recovered).is_ok(): return 10
+    match rx.try_recv():
+        case Ok(v):
+            if v != "B": return 11
+        case _: return 11
+    match rx.try_recv():
+        case Err(TryRecvError.Empty): ()
+        case _: return 12
+    tx.close()
+    match tx.try_send_checked("C"):
+        case Err(CheckedSendError.Closed(v)):
+            if v != "C": return 13
+        case _: return 13
+    print "PASS: typed checked send retained unsent values and delivered B once"
+    0

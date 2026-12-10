@@ -5,6 +5,7 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_first_error_get}
 use compiler.frontend.parser_types.{Module}
 use compiler.hir.hir_lowering.types.{hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
@@ -298,3 +299,76 @@ describe "Result try tuples with imported provider handles":
                     returns_original = returns_original + 1
         expect(drops).to_equal(1)
         expect(returns_original).to_equal(1)
+
+# The constructor is imported without importing its result class. A local
+# same-leaf class is a decoy: a successful call must target the provider.
+describe "Result tuple with imported generic layout-invariant class":
+    it "retains the instantiated provider owner through two caller projections":
+        val provider_path = "app/tuple/generic_provider.spl"
+        val consumer_path = "app/tuple/generic_consumer.spl"
+        val provider_name = "app.tuple.generic_provider"
+        val consumer_name = "app.tuple.generic_consumer"
+        val provider_source = "pub class Carrier<T>:\n    code: i64\n    pub fn read() -> i64: self.code\npub fn produce<T>(capacity: i64) -> Result<(Carrier<T>, i64), text>:\n    Ok((Carrier(code: capacity), 1))\n"
+        val consumer_source = "use app.tuple.generic_provider.\{produce\}\nclass Carrier<T>:\n    code: i64\n    fn read() -> i64: 999\nfn inspect() -> i64:\n    val first = produce<text>(1).unwrap()\n    val second = produce<i64>(1).unwrap()\n    first.0.read() + second.0.read()\n"
+        val log = Logger(level: 0)
+        val provider_ast = parse_full_frontend(provider_source, provider_path, provider_name, log)
+        if parser_has_errors(): fail(parser_first_error_get())
+        val consumer_ast = parse_full_frontend(consumer_source, consumer_path, consumer_name, log)
+        if parser_has_errors(): fail(parser_first_error_get())
+        var modules: Dict<text, Module> = {}
+        modules[provider_name] = provider_ast
+        val files = [SourceFile(path: provider_path, content: provider_source, module_name: provider_name)]
+        val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+        var provider_hir = hirlowering_for_module(provider_path, surfaces)
+        var consumer_hir = hirlowering_for_module(consumer_path, surfaces)
+        val provider = provider_hir.lower_module(provider_ast)
+        val consumer = consumer_hir.lower_module(consumer_ast)
+        expect(provider_hir.errors.len()).to_equal(0)
+        expect(consumer_hir.errors.len()).to_equal(0)
+        var lowering = MirLowering.new(consumer.symbols)
+        var prescan_mods: Dict<text, HirModule> = {}
+        prescan_mods[consumer_name] = consumer
+        prescan_mods[provider_name] = provider
+        lowering.prescan_module_struct_names(prescan_mods, consumer_name)
+        lowering.prescan_module_struct_names(prescan_mods, provider_name)
+        # Function-local projection metadata is valid only for this body.
+        # Keep the decoy declaration, but do not emit its method afterward.
+        expect(consumer.symbols.exact_symbols.has("inspect")).to_be(true)
+        val inspect_id = consumer.symbols.exact_symbols["inspect"]
+        lowering.use_explicit_semantic_policy()
+        val mir = lowering.lower_module(consumer, [consumer, provider], true, Some([inspect_id]))
+        expect(lowering.errors.len()).to_equal(0)
+        val owner = lowering.symbols.lookup_qualified_type_raw(provider_name, "Carrier")
+        val decoy = lowering.symbols.lookup_qualified_type_raw(consumer_name, "Carrier")
+        expect(owner >= 0 and decoy >= 0 and owner != decoy).to_be(true)
+        var calls: [text] = []
+        var text_slot = false
+        var int_slot = false
+        var found = false
+        for function in mir.functions.values():
+            if function.name != "inspect" and not function.name.ends_with(".inspect"): continue
+            found = true
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name.ends_with(".Carrier.read"): calls.push(name)
+                                case _: ()
+                        case MirInstKind.GetField(destination, _, field):
+                            if field != 0: continue
+                            if val remembered = lowering.find_local_hir_type(destination.id):
+                                match remembered.kind:
+                                    case HirTypeKind.Named(symbol, args):
+                                        if symbol.id == owner and args.len() == 1:
+                                            expect(lowering.result_try_tuple_nominal_owner(remembered, true)).to_equal(provider_name + ".Carrier")
+                                            match args[0].kind:
+                                                case HirTypeKind.Str: text_slot = true
+                                                case HirTypeKind.Int(bits, signed): int_slot = bits == 64 and signed
+                                                case _: fail("unexpected concrete argument")
+                                    case _: ()
+                        case _: ()
+        expect(found).to_be(true)
+        expect(calls).to_equal([provider_name + ".Carrier.read", provider_name + ".Carrier.read"])
+        expect(text_slot and int_slot).to_be(true)

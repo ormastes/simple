@@ -922,6 +922,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_channel_close", concurrency::rt_channel_close);
     insert_simple!("rt_channel_is_closed", concurrency::rt_channel_is_closed);
     insert_simple!("rt_channel_new", concurrency::rt_channel_new);
+    insert_simple!("rt_channel_new_bounded", concurrency::rt_channel_new_bounded);
     insert_simple!("rt_pool_is_done", concurrency::rt_pool_is_done);
     insert_simple!("rt_pool_join", concurrency::rt_pool_join);
     insert_simple!("rt_pool_submit", concurrency::rt_pool_submit);
@@ -958,6 +959,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_pool_state_destroy_v1", concurrency::rt_pool_state_v1_unavailable);
     insert_simple!("rt_channel_recv", concurrency::rt_channel_recv);
     insert_simple!("rt_channel_send", concurrency::rt_channel_send);
+    insert_simple!("rt_channel_send_checked", concurrency::rt_channel_send_checked);
     insert_simple!("rt_channel_try_recv", concurrency::rt_channel_try_recv);
     insert_simple!("rt_native_eq", sffi_value::rt_native_eq_fn);
     insert_simple!("rt_native_neq", sffi_value::rt_native_neq_fn);
