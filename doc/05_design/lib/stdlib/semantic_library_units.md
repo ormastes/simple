@@ -740,3 +740,15 @@ fourth lib importer, `test_runner/test_executor_hosted_lanes` (four gpu_lane
 imports and two kernel paths), moved to its only importer's directory,
 `src/app/test_runner_new/`, ahead of the test_runner move. Back edges
 305 -> 300, upward imports 279 -> 273.
+
+`mcp` (145 files in two tier copies, including `mcp/dap`) moved to
+`src/app/mcp/<tier>/` (`std.<tier>.mcp.X` -> `app.mcp.<tier>.X`; tier-less
+`std.mcp.X` -> `app.mcp.nogc_async_mut.X`, the copy the seed's fallback order
+picks; `config/di.sdn` follows). Three files stay in `src/lib`, because lib code
+outside mcp imports them: `nogc_async_mut/mcp/helpers` (JSON quote and brace
+constants, imported by ten `llm` modules) with its `helpers_compat`, and
+`nogc_async_mut/mcp/session` (the debug `SessionManager`, imported by
+`debug/coordinator`; it keeps its `compiler.core` upward row until debug
+moves). Privately imported functions of the moved files are `pub` now (83
+`private_import_baseline` rows dropped). Back edges 300 -> 298, upward imports
+273 -> 268.
