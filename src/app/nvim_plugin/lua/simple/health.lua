@@ -83,10 +83,10 @@ function M._check_lsp()
   -- Check for LSP source directories in the current repository
   local cwd = vim.fn.getcwd()
   local lsp_dirs = {
-    "src/lib/gc_sync_mut/lsp",
-    "src/lib/gc_async_mut/lsp",
-    "src/lib/nogc_sync_mut/lsp",
-    "src/lib/nogc_async_mut/lsp",
+    "src/app/lsp/gc_sync_mut",
+    "src/app/lsp/gc_async_mut",
+    "src/app/lsp/nogc_sync_mut",
+    "src/app/lsp/nogc_async_mut",
     "src/app/simple_lsp_mcp",
   }
   local found_source = false
@@ -98,7 +98,7 @@ function M._check_lsp()
   end
   if found_source then
     local handlers = { "hover.spl", "completion.spl", "definition.spl", "references.spl", "semantic_tokens.spl", "diagnostics.spl" }
-    local handler_dir = cwd .. "/src/lib/gc_sync_mut/lsp/handlers"
+    local handler_dir = cwd .. "/src/app/lsp/gc_sync_mut/handlers"
     if vim.fn.isdirectory(handler_dir) == 1 then
       for _, h in ipairs(handlers) do
         local hpath = handler_dir .. "/" .. h

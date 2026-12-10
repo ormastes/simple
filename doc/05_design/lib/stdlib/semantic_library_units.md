@@ -706,3 +706,12 @@ depend on the order, but the unit the file actually links against does.
 every line is blank, a comment, a docstring, or an import/export form
 including multi-line lists): 257 code modules at Stage 0, 275 after slice 6,
 268 after this correction.
+
+**Stage 1 moves out of `src/lib` (owner decisions 2026-12-10).** `lsp` (102
+files in four tier copies) moved to `src/app/lsp/<tier>/`; its module paths
+`std.<tier>.lsp.X` became `app.lsp.<tier>.X` and every importer was rewritten.
+Tier-less `import lsp.X` lines inside it now name their own tier
+(`app.lsp.<tier>.X`), which is what the Rust seed resolved them to; the
+self-hosted resolver (`TIER_PRECEDENCE`) used to pick the `nogc_async_mut`
+copy for them. `nogc_sync_mut/lsp/lsp_code_action` stays in `src/lib`, in
+`std-tooling` (the compiler fix tool imports it). Upward imports 349 -> 297.
