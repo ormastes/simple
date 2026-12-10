@@ -658,6 +658,44 @@ fn make_module_init_dynamic_name(module_name: &str) -> String {
     }
 }
 
+/// Todo 1124: for each module-level `val G = F` whose closure is built over
+/// `F$boxed` by `generate_module_init`, the facts word of that thunk
+/// (`closure_boxed_entry::fn_value_thunk_facts`): from `F`'s own signature
+/// when this unit defines it, else from `G`'s function type (the import
+/// thunk is built from that type). None when releases are off (the JIT
+/// sandbox) or nothing would be freed.
+fn global_init_function_facts(
+    mir: &crate::mir::MirModule,
+    functions: &[crate::mir::MirFunction],
+) -> std::collections::HashMap<String, i64> {
+    let mut out = std::collections::HashMap::new();
+    if !functions.iter().any(|f| f.closure_box_releases) {
+        return out;
+    }
+    for (global_name, func_name) in &mir.global_init_functions {
+        let local = functions.iter().find(|f| &f.name == func_name && !f.blocks.is_empty());
+        let facts = if let Some(func) = local {
+            let params: Vec<crate::hir::TypeId> = func.params.iter().map(|p| p.ty).collect();
+            super::closure_boxed_entry::fn_value_thunk_facts(&params, func.return_type)
+        } else {
+            let fn_ty = mir
+                .globals
+                .iter()
+                .find(|(name, _, _)| name == global_name)
+                .and_then(|(_, ty, _)| mir.type_registry.get(*ty));
+            let Some(crate::hir::HirType::Function { params, ret }) = fn_ty else {
+                continue;
+            };
+            super::closure_boxed_entry::fn_value_thunk_facts(params, *ret)
+        };
+        let word = facts.encode();
+        if word != 0 {
+            out.insert(global_name.clone(), word);
+        }
+    }
+    out
+}
+
 fn find_dynamic_init_func_ids(
     func_ids: &BTreeMap<String, cranelift_module::FuncId>,
     module_name: &Option<String>,
@@ -876,6 +914,11 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             // and read by the indirect-call door, both straight from codegen.
             | "rt_closure_set_boundary_facts"
             | "rt_closure_boundary_facts"
+            // Todo 1124: a closure created and only called in one block is
+            // freed at the block's end (when its creation was unscoped),
+            // straight from codegen.
+            | "rt_closure_release_fresh"
+            | "rt_closure_unscoped"
             // Runtime-facing closure convention (2026-08-21): ClosureCreate now
             // allocates a real `HeapObjectType::Closure` via rt_closure_new and
             // seats its captures with rt_closure_set_capture; the outlined body
@@ -3446,10 +3489,12 @@ impl<M: Module> CodegenBackend<M> {
             || !mir.global_init_structs.is_empty()
             || !dynamic_init_func_ids.is_empty()
         {
+            let init_function_facts = global_init_function_facts(mir, &functions);
             self.generate_module_init(
                 &mir.global_init_strings,
                 &mir.global_init_arrays,
                 &mir.global_init_functions,
+                &init_function_facts,
                 &mir.global_init_structs,
                 &dynamic_init_func_ids,
                 &mir.extern_fn_names,
@@ -3472,6 +3517,7 @@ impl<M: Module> CodegenBackend<M> {
         init_strings: &std::collections::HashMap<String, String>,
         init_arrays: &std::collections::HashMap<String, crate::hir::HirGlobalArrayInit>,
         init_functions: &std::collections::HashMap<String, String>,
+        init_function_facts: &std::collections::HashMap<String, i64>,
         init_structs: &std::collections::HashMap<String, crate::hir::HirGlobalStructInit>,
         dynamic_init_func_ids: &[cranelift_module::FuncId],
         extern_fn_names: &std::collections::HashSet<String>,
@@ -3927,7 +3973,19 @@ impl<M: Module> CodegenBackend<M> {
                 let addr = builder.ins().func_addr(types::I64, boxed_ref);
                 let count = builder.ins().iconst(types::I32, 0);
                 let call = builder.ins().call(new_ref, &[addr, count]);
-                builder.inst_results(call)[0]
+                let closure = builder.inst_results(call)[0];
+                // Todo 1124: the thunk's boundary facts, as a `GlobalLoad`
+                // of the function stamps them (`global_init_function_facts`).
+                if let Some(&word) = init_function_facts.get(global_name.as_str()) {
+                    let set_id = *self
+                        .runtime_funcs
+                        .get("rt_closure_set_boundary_facts")
+                        .ok_or_else(|| BackendError::ModuleError("rt_closure_set_boundary_facts not declared".into()))?;
+                    let set_ref = self.module.declare_func_in_func(set_id, builder.func);
+                    let word = builder.ins().iconst(types::I64, word);
+                    builder.ins().call(set_ref, &[closure, word]);
+                }
+                closure
             } else if is_extern {
                 let func_id = self
                     .func_ids
@@ -4902,7 +4960,7 @@ mod tests {
             backend.ensure_runtime_functions_declared(
                 &HashSet::from(["rt_string_new".to_string()]), &HashSet::new(),
             ).expect("declare runtime string allocator");
-            backend.generate_module_init(&strings, &Default::default(), &Default::default(), &Default::default(), &[], &Default::default())
+            backend.generate_module_init(&strings, &Default::default(), &Default::default(), &Default::default(), &Default::default(), &[], &Default::default())
                 .expect("compile initializer calling runtime");
             super::super::shared::create_body_stub(&mut backend.module, &mut backend.ctx, "outlined_body")
                 .expect("compile outlined body");
@@ -4925,7 +4983,7 @@ mod tests {
         let mut backend = test_backend();
         backend.set_module_prefix("init_owner".to_string());
         backend.generate_module_init(
-            &Default::default(), &Default::default(), &Default::default(),
+            &Default::default(), &Default::default(), &Default::default(), &Default::default(),
             &Default::default(), &[], &Default::default(),
         ).expect("emit module initializer");
         let bytes = backend.module.finish().emit().expect("emit COFF");

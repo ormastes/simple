@@ -557,6 +557,19 @@ pub fn named_fn_value_targets(mir: &crate::mir::MirModule) -> Vec<String> {
     out
 }
 
+/// Todo 1124: the boundary facts of a function value's `$boxed` thunk for a
+/// target with these parameter and result types: an `f32`/`f64` parameter is
+/// decoded by the thunk (`unbox_arg`), so the caller's box is consumed; an
+/// `f32`/`f64` result is boxed afresh (`box_result`). Any other type passes
+/// the tagged word through, so nothing is claimed for it.
+pub fn fn_value_thunk_facts(params: &[TypeId], ret: TypeId) -> crate::mir::LambdaBoundaryFacts {
+    let is_float = |ty: TypeId| matches!(ty, TypeId::F32 | TypeId::F64);
+    crate::mir::LambdaBoundaryFacts {
+        consumed_params: params.iter().map(|ty| is_float(*ty)).collect(),
+        fresh_result: is_float(ret),
+    }
+}
+
 /// Todo 1124: in every function that loads a named function `F` of this unit
 /// as a value (`named_fn_value_targets`), record the boundary facts of the
 /// `F$boxed` thunk the load wraps (`emit_boxed_entry_for`): an `f32`/`f64`
@@ -564,19 +577,27 @@ pub fn named_fn_value_targets(mir: &crate::mir::MirModule) -> Vec<String> {
 /// consumed; an `f32`/`f64` result is boxed afresh (`box_result`). Any other
 /// type passes the tagged word through, so nothing is claimed for it. The
 /// JIT stamps these on the closure `GlobalLoad` builds.
+///
+/// A function of ANOTHER unit loaded as a value (`imported_fn_value_targets`)
+/// gets the same facts from its value type: its thunk
+/// (`emit_boxed_import_entry_resolved`) decodes and boxes through the same
+/// `unbox_arg` / `box_result`.
 pub fn record_named_fn_value_facts(mir: &crate::mir::MirModule, functions: &mut [MirFunction]) {
-    let is_float = |ty: TypeId| matches!(ty, TypeId::F32 | TypeId::F64);
-    let facts: std::collections::HashMap<String, crate::mir::LambdaBoundaryFacts> = named_fn_value_targets(mir)
+    let mut facts: std::collections::HashMap<String, crate::mir::LambdaBoundaryFacts> = named_fn_value_targets(mir)
         .into_iter()
         .filter_map(|name| {
             let target = functions.iter().find(|f| f.name == name)?;
-            let facts = crate::mir::LambdaBoundaryFacts {
-                consumed_params: target.params.iter().map(|p| is_float(p.ty)).collect(),
-                fresh_result: is_float(target.return_type),
-            };
+            let params: Vec<TypeId> = target.params.iter().map(|p| p.ty).collect();
+            let facts = fn_value_thunk_facts(&params, target.return_type);
             (facts.encode() != 0).then_some((name, facts))
         })
         .collect();
+    for (name, params, ret) in imported_fn_value_targets(mir) {
+        let f = fn_value_thunk_facts(&params, ret);
+        if f.encode() != 0 {
+            facts.entry(name).or_insert(f);
+        }
+    }
     if facts.is_empty() {
         return;
     }
