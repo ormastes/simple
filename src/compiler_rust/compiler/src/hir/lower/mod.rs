@@ -16,7 +16,7 @@ mod type_registration;
 mod type_resolver;
 
 pub use deprecation_warning::{DeprecationWarning, DeprecationWarningCollector};
-pub use error::{LowerError, LowerResult, LOWERING_TYPE_ERROR_TAG};
+pub use error::{LowerError, LowerResult, LOWERING_TYPE_ERROR_TAG, OPTION_VS_BARE_EQ_MARKER};
 pub use memory_warning::{MemoryWarning, MemoryWarningCode, MemoryWarningCollector, WarningSummary};
 pub use lowerer::{set_entry_script_mode, take_private_ref_violations, Lowerer, PrivateRefViolation};
 pub use module_lowering::module_with_hoisted_defs;

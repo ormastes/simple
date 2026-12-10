@@ -12,12 +12,13 @@ use std.io_runtime.{file_exists, file_delete, read_file_text, dir_list_or_empty,
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_is_tmp_name_v1}
 use app.debug_broker.state.{SessionRecordV1, record_encode, record_decode}
-use app.debug_broker.owner.{BrokerOwnerV1, OwnerStepBV1, owner_start, owner_handle_raw_b, owner_with_sid_prefix}
+use app.debug_broker.owner.{BrokerOwnerV1, OwnerStepBV1, owner_start, owner_handle_raw_b, owner_with_sid_prefix, owner_drain_b}
 use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_reply_v1, reply_encode, reply_decode, validate_request, op_changes_state, payload_digest}
 use app.debug_broker.dedup.{LedgerEntryV1, RequestLedgerV1, ledger_restore, ledger_admit, ledger_seq_of, AdmitV1}
 use app.debug_broker.backend.{BrokerBackendV1}
 use app.debug_broker.transport.{OwnerHealthV1, broker_config, broker_prepare_dirs, broker_owner_claim, broker_owner_release, broker_read_incarnation, broker_dir}
 use app.debug_broker.registry.{DaemonRecordV1, registry_publish}
+use app.debug_broker.lane.{ipc_lane_advertise, ipc_lane_effective_probe}
 use app.debug_broker.schedule.{owner_schedule_v1}
 
 # What a client does with the owner health it observed. Only a proven-Absent owner is
@@ -276,6 +277,8 @@ pub fn broker_owner_serve_kind<B: BrokerBackendV1>(root: text, daemon: text, kin
     val stop = "{broker_dir(root, daemon)}/stop"
     if file_exists(stop):
         file_delete(stop)
+    # R27b: advertise this owner's IPC lane (best effort; absent/unwritable means file IPC).
+    ipc_lane_advertise(broker_dir(root, daemon), ipc_lane_effective_probe())
     if not file_atomic_write("{broker_dir(root, daemon)}/kind", kind):
         broker_owner_release(receipt)
         return false
@@ -290,6 +293,10 @@ pub fn broker_owner_serve_kind<B: BrokerBackendV1>(root: text, daemon: text, kin
         val c = owner_serve_cycle(cfg, owner, be, time_now_monotonic_ms())
         owner = c.owner
         be = c.backend
+        if kind == "debug":
+            val d = owner_drain_b(owner, be, time_now_monotonic_ms())
+            owner = d.owner
+            be = d.backend
         if c.handled == 0:
             thread_sleep(cfg.poll_interval_ms)
     broker_owner_release(receipt)

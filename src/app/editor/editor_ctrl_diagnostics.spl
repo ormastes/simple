@@ -15,6 +15,7 @@ use app.editor.editor_lsp_helpers.*
 use app.editor.editor_path_text_helpers.*
 use std.common.path_pure.{path_normalize}
 use std.io_runtime.{cwd, read_file_text_result}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, process_bounded_timed_out}
 
 fn ctrl_request_quickfix(ctrl: mut EditorController) -> EditorAction:
     val doc: EditorDocument = ctrl.session.documents[ctrl.session.active_index]
@@ -208,6 +209,47 @@ pub fn ctrl_load_build_output(ctrl: mut EditorController, output: text) -> Edito
     ctrl.problem_nav = problem_nav_new(snapshots)
     ctrl.status_msg = "build problems: " + parsed.len().to_text()
     EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
+
+# `:build`: run `ctrl.build_argv` (argv list, no shell) in the editor's cwd
+# under `ctrl.build_timeout_ms`, and replace the build problems with what its
+# stdout+stderr reports (ctrl_load_build_output; live problems untouched).
+# A timed-out or unlaunchable run clears the previous build problems: its
+# output is not a complete build, and keeping the old ones would present a
+# stale build as current. The deadline is the cancel (no interactive cancel).
+pub fn ctrl_run_build(ctrl: mut EditorController) -> EditorAction:
+    val argv = ctrl.build_argv
+    if argv.len() == 0 or argv[0] == "":
+        ctrl.status_msg = "no build command configured"
+        return EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
+    var args: [text] = []
+    var i = 1
+    while i < argv.len():
+        args.push(argv[i])
+        i = i + 1
+    val timeout_ms = ctrl.build_timeout_ms
+    val (stdout, stderr, code) = process_run_bounded(argv[0], args, timeout_ms, 16777216)
+    if process_bounded_timed_out(code, stderr):
+        ctrl_load_build_output(ctrl, "")
+        ctrl.status_msg = "build timed out after " + timeout_ms.to_text() + " ms: build problems cleared"
+        return EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
+    if code == -1:
+        ctrl_load_build_output(ctrl, "")
+        ctrl.status_msg = "build not run: " + _ctrl_first_line(stderr) + ": build problems cleared"
+        return EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
+    ctrl_load_build_output(ctrl, stdout + "\n" + stderr)
+    var n = 0
+    for d in ctrl.diagnostic_store.diagnostics:
+        if d.source == "build":
+            n = n + 1
+    val verdict = if code == 0 then "build ok" else: "build failed"
+    ctrl.status_msg = verdict + " (exit " + code.to_text() + "): " + n.to_text() + " problems"
+    EditorAction(redraw: true, quit: false, status_msg: ctrl.status_msg)
+
+fn _ctrl_first_line(s: text) -> text:
+    for line in s.split("\n"):
+        if line.trim() != "":
+            return line.trim()
+    "no output"
 
 fn _ctrl_build_path(path: text, base: text) -> text:
     if path.starts_with("/") or base == "":

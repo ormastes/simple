@@ -2,7 +2,8 @@
 # Fable re-review N-P0-1 / N-P1-2 / N-P1-3, real processes, no fakes and no shell between
 # the spec and `simple` (argv goes straight to process_run / process_spawn_async).
 # N-P0-1: `simple debug --bg app.spl` launches `<simple> run <abs app.spl> --on-assert=debug`;
-#   a failed assertion is seen by a SECOND process as STOPPED at file:line, and `inspect`
+#   a failed assertion is seen by a SECOND process as EXITED (rc + assert site; N3-P1-1: dump-only
+#   is never STOPPED), resume/step are refused, and `inspect`
 #   shows the operands. Host note: the deployed Windows binary is the Rust seed, which does
 #   not implement --on-assert=debug, so the fixture eprints the ASSERT-RECORD line itself
 #   (as cli_debug_ci_supervisor_spec does) before a real `assert`; the interpreter's own
@@ -31,6 +32,12 @@ fn simple_bin() -> text:
 
 fn debug_run(args: [text]) -> (text, text, i64):
     process_run(simple_bin(), ["run", MAIN] + args)
+
+fn after_last(s: text, key: text) -> text:
+    val i = s.last_index_of(key)
+    if i < 0:
+        return ""
+    s.substring(i + key.byte_len()).trim()
 
 fn line_with(out: text, prefix: text) -> text:
     for l in out.split("\n"):
@@ -66,31 +73,51 @@ fn sleeper() -> [text]:
     ["/bin/sh", "-c", "echo sleeper; sleep 40"]
 
 describe "simple debug --bg re-review fixes across processes":
-    it "a .spl program whose assert fails is STOPPED at file:line for a second process, and inspect shows the operands":
+    # N3-P1-1: --on-assert=debug only dumps the record; nothing halts the inferior, so the
+    # session is EXITED with the real exit code and the assert site kept, never STOPPED.
+    it "a .spl program whose assert fails is EXITED with its exit code and the assert site for a second process; resume is refused":
         fresh("as")
         val app = "{cwd()}/{ROOT}/assert_app.spl"
-        file_write(app, "print \"before-assert\"\neprint \"ASSERT-RECORD site=__assert at assert_app.spl:3 thread=main cond=false message=a=3 b=4\\n\"\nassert 3 == 4, \"a=3 b=4\"\nprint \"after-assert\"\n")
+        file_write(app, "print \"before-assert\"\neprint \"ASSERT-RECORD site=__assert at assert_app.spl:3 thread=main cond=false message=a=3 b=4\"\nassert 3 == 4, \"a=3 b=4\"\nprint \"after-assert\"\n")
         val a = debug_run(["--bg", "--daemon", "as", app])
         expect(a.2).to_equal(0)
         expect(line_with(a.0, "RUNNING")).to_equal("RUNNING as/d1")
 
-        # Process B (independent): waits until the stop generation moves.
+        # Process B (independent): waits until the inferior has exited.
+        var exited = ""
         var stopped = ""
         var tries = 0
-        while stopped == "" and tries < 12:
+        while exited == "" and tries < 12:
             val w = debug_run(["wait", "as/d1", "--after", "0", "--timeout", "10s"])
-            stopped = line_with(w.0, "STOPPED")
+            exited = line_with(w.0, "EXITED")
+            if stopped == "":
+                stopped = line_with(w.0, "STOPPED")
             tries = tries + 1
-        expect(stopped.starts_with("STOPPED as/d1  stop=1")).to_equal(true)
+        expect(stopped).to_equal("")
+        expect(exited.starts_with("EXITED as/d1  stop=0")).to_equal(true)
+        # The real exit code was drained (not -1, not 0: the assert failed).
+        val rc_text = after_last(exited, "rc=")
+        expect(rc_text != "" and rc_text != "-1" and rc_text != "0").to_equal(true)
 
         # Process C: inspect shows the location and both operands, and points at inspect.
         val c = debug_run(["inspect", "--session", "as/d1"])
         expect(c.2).to_equal(0)
-        expect(line_with(c.0, "STOPPED").starts_with("STOPPED as/d1")).to_equal(true)
+        expect(line_with(c.0, "EXITED").starts_with("EXITED as/d1")).to_equal(true)
         expect(line_with(c.0, "Assert:")).to_equal("Assert: at assert_app.spl:3  cond=false  message=a=3 b=4")
+        expect(line_with(c.0, "Next:")).to_equal("Next: simple debug inspect as/d1")
         val cj = debug_run(["inspect", "--session", "as/d1", "--json"])
+        expect(cj.0.contains("\"status\":\"exited\"")).to_equal(true)
         expect(cj.0.contains("\"location\":\"assert_app.spl:3\"")).to_equal(true)
         expect(cj.0.contains("\"operands\":[\"false\",\"a=3 b=4\"]")).to_equal(true)
+
+        # Process D: resume and step on the dead inferior are refused, the state stays EXITED.
+        val r = debug_run(["resume", "as/d1"])
+        expect(r.2 != 0).to_equal(true)
+        expect(line_with(r.0, "RUNNING")).to_equal("")
+        val s = debug_run(["step", "as/d1"])
+        expect(s.2 != 0).to_equal(true)
+        val after = debug_run(["inspect", "--session", "as/d1"])
+        expect(line_with(after.0, "EXITED").starts_with("EXITED as/d1")).to_equal(true)
         stop_owner("as")
 
     it "wait --after N prints the session-only journal entries as [seq stream] text and as a JSON array":

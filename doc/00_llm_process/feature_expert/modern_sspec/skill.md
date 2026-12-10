@@ -480,3 +480,26 @@ there, so a panic still exits the process (fail closed). No new `rt_*`.
 Spec: `test/01_unit/lib/std/spec/expect_panic_spec.spl` (+ red child fixture
 `test/fixture/spec/expect_panic_negative_fixture.spl`). Native gap:
 `doc/08_tracking/bug/spec_expect_panic_native_lane_no_catch_2026-11-29.md`.
+
+## Optional matchers and Option equality (2026-12-09)
+
+- `to_be_none` / `to_be_some` test presence:
+  - in the seed HIR lowering: `rt_is_none` / `rt_is_some`;
+  - in std.spec: `_expect_is_present`.
+  - They never compare against nil. `to_be_nil` stays the raw-nil matcher.
+  - Both std.spec helpers are `@unsafe(type_erasure)` because
+    `ExpectHelper.value` is `any`.
+- `expect(opt).to_equal(<bare literal>)` and `opt == <bare>` are E1003 on the
+  seed. An Optional is not its payload. Write one of these instead:
+  - `expect(opt ?? <sentinel>).to_equal(v)`, with a sentinel that differs
+    from `v`;
+  - `to_equal(Some(v))`, for interpreter lanes only: the JIT spec-entry lane
+    gets `Some(v)` wrong.
+- The check is static. It cannot see methods of classes reached through a
+  star re-export (`std.*_immut` `PersistentMap.get`), ANY-typed values or
+  suffix-guessed returns, and those still unwrap silently. Write the
+  `?? <sentinel>` form there too.
+- The owner confirmed this rule on 2026-12-09; `x.? == true/false` keeps the
+  2026-11-09 nil-safe carve-out, against a bool only: `x.? == "v"` and
+  `expect(x.?).to_equal(3)` are E1003. See
+  `doc/08_tracking/bug/seed_option_equality_unwraps_inconsistently_2026-12-09.md`.

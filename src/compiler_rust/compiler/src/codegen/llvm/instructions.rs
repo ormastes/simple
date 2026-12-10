@@ -412,12 +412,7 @@ impl LlvmBackend {
                     BinOp::Compose => builder
                         .build_right_shift(l, r, false, "shr")
                         .map_err(|e| crate::error::factory::llvm_build_failed("build_right_shift", &e))?,
-                    BinOp::Pow => {
-                        // Implement power as a runtime call or loop; for now use runtime
-                        // Simple: a^b as repeated multiplication would be slow, so just return a placeholder
-                        // In practice this should call rt_pow or similar
-                        l // placeholder — will be replaced with rt_pow call
-                    }
+                    BinOp::Pow => self.build_int_pow(l, r, builder)?,
                     // Operators that require runtime support — return first operand as fallback
                     BinOp::In | BinOp::NotIn | BinOp::MatMul | BinOp::Parallel => l,
                     _ => return Err(crate::error::factory::unsupported_operation("integer binop", &op)),
@@ -1253,6 +1248,24 @@ impl LlvmBackend {
                     .map_err(|e| crate::error::factory::llvm_build_failed("bitcast_f2i", &e))?;
                 Ok(cast.into())
             }
+            // f32 → i64 word: the word carries the f64-widened value's bits,
+            // the encoding the f64 arm above, `mixed_int_operand_to_float`
+            // and the closure-boundary helpers already use. `fptosi` here
+            // passed an f32 argument / return value as a truncated integer
+            // (`take32(2.5)` arrived as 2's bit pattern and read back 0.0).
+            // Decoding is `f32_word_to_float`, keyed on the MIR type.
+            // doc/08_tracking/bug/llvm_f32_param_field_garbage_2026-12-09.md
+            (BasicValueEnum::FloatValue(fv), BasicTypeEnum::IntType(it))
+                if it.get_bit_width() == 64 && fv.get_type() == self.context_ref().f32_type() =>
+            {
+                let wide = builder
+                    .build_float_ext(fv, self.context_ref().f64_type(), "f32_word_ext")
+                    .map_err(|e| crate::error::factory::llvm_build_failed("build_float_ext", &e))?;
+                let cast = builder
+                    .build_bit_cast(wide, it, "f32_word")
+                    .map_err(|e| crate::error::factory::llvm_build_failed("bitcast_f2i", &e))?;
+                Ok(cast)
+            }
             // float → int (different widths, fall back to fptosi)
             (BasicValueEnum::FloatValue(fv), BasicTypeEnum::IntType(it)) => {
                 let cast = builder
@@ -1308,6 +1321,99 @@ impl LlvmBackend {
             }
             // Types already match or close enough
             _ => Ok(val),
+        }
+    }
+
+    /// Integer `base ** exp` by squaring, wrapping on overflow: the
+    /// interpreter's `wrapping_pow` and Cranelift's repeated `imul` give the
+    /// same value modulo 2^N. An exponent <= 0 yields 1, like Cranelift's loop
+    /// (the interpreter rejects a negative exponent; native lanes cannot).
+    /// The old arm returned `base` (`3 ** 2` = 3).
+    /// doc/08_tracking/bug/llvm_integer_pow_returns_base_2026-12-09.md
+    #[cfg(feature = "llvm")]
+    fn build_int_pow(
+        &self,
+        base: inkwell::values::IntValue<'static>,
+        exp: inkwell::values::IntValue<'static>,
+        builder: &Builder<'static>,
+    ) -> Result<inkwell::values::IntValue<'static>, CompileError> {
+        let failed = |what: &str, e: &dyn std::fmt::Display| crate::error::factory::llvm_build_failed(what, e);
+        let ty = base.get_type();
+        let entry = builder
+            .get_insert_block()
+            .ok_or_else(|| failed("int pow", &"builder has no insert block"))?;
+        let function = entry
+            .get_parent()
+            .ok_or_else(|| failed("int pow", &"insert block has no function"))?;
+        let context = self.context_ref();
+        let header = context.append_basic_block(function, "ipow_header");
+        let body = context.append_basic_block(function, "ipow_body");
+        let done = context.append_basic_block(function, "ipow_done");
+        let one = ty.const_int(1, false);
+        let zero = ty.const_zero();
+        builder.build_unconditional_branch(header).map_err(|e| failed("br", &e))?;
+
+        builder.position_at_end(header);
+        let acc = builder.build_phi(ty, "ipow_acc").map_err(|e| failed("phi", &e))?;
+        let cur = builder.build_phi(ty, "ipow_base").map_err(|e| failed("phi", &e))?;
+        let left = builder.build_phi(ty, "ipow_exp").map_err(|e| failed("phi", &e))?;
+        let acc_v = acc.as_basic_value().into_int_value();
+        let cur_v = cur.as_basic_value().into_int_value();
+        let left_v = left.as_basic_value().into_int_value();
+        let more = builder
+            .build_int_compare(IntPredicate::SGT, left_v, zero, "ipow_more")
+            .map_err(|e| failed("icmp", &e))?;
+        builder
+            .build_conditional_branch(more, body, done)
+            .map_err(|e| failed("br", &e))?;
+
+        builder.position_at_end(body);
+        let odd_bit = builder.build_and(left_v, one, "ipow_bit").map_err(|e| failed("and", &e))?;
+        let odd = builder
+            .build_int_compare(IntPredicate::NE, odd_bit, zero, "ipow_odd")
+            .map_err(|e| failed("icmp", &e))?;
+        let times = builder.build_int_mul(acc_v, cur_v, "ipow_mul").map_err(|e| failed("mul", &e))?;
+        let next_acc = builder
+            .build_select(odd, times, acc_v, "ipow_next_acc")
+            .map_err(|e| failed("select", &e))?
+            .into_int_value();
+        let next_base = builder.build_int_mul(cur_v, cur_v, "ipow_sq").map_err(|e| failed("mul", &e))?;
+        let next_left = builder
+            .build_right_shift(left_v, one, false, "ipow_half")
+            .map_err(|e| failed("lshr", &e))?;
+        builder.build_unconditional_branch(header).map_err(|e| failed("br", &e))?;
+
+        acc.add_incoming(&[(&one, entry), (&next_acc, body)]);
+        cur.add_incoming(&[(&base, entry), (&next_base, body)]);
+        left.add_incoming(&[(&exp, entry), (&next_left, body)]);
+
+        builder.position_at_end(done);
+        Ok(acc_v)
+    }
+
+    /// Decode a 64-bit runtime word whose MIR type is `f32` (a parameter or a
+    /// call result) into the f32 value: the word holds the f64-widened bits
+    /// (see the f32 → i64 arm of `coerce_value_to_type`). Any other value
+    /// passes through `coerce_value_to_type` to `f32`.
+    #[cfg(feature = "llvm")]
+    pub(super) fn f32_word_to_float(
+        &self,
+        val: inkwell::values::BasicValueEnum<'static>,
+        builder: &Builder<'static>,
+    ) -> Result<inkwell::values::BasicValueEnum<'static>, CompileError> {
+        let f32_type = self.context_ref().f32_type();
+        match val {
+            inkwell::values::BasicValueEnum::IntValue(iv) if iv.get_type().get_bit_width() == 64 => {
+                let wide = builder
+                    .build_bit_cast(iv, self.context_ref().f64_type(), "f32_word_bits")
+                    .map_err(|e| crate::error::factory::llvm_build_failed("bitcast_i2f", &e))?
+                    .into_float_value();
+                Ok(builder
+                    .build_float_trunc(wide, f32_type, "f32_word_val")
+                    .map_err(|e| crate::error::factory::llvm_build_failed("build_float_trunc", &e))?
+                    .into())
+            }
+            _ => self.coerce_value_to_type(val, Some(f32_type.into()), builder),
         }
     }
 }

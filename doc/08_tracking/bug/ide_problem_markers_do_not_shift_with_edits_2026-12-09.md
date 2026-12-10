@@ -1,7 +1,7 @@
 # IDE build problems do not shift with edits (2026-12-09)
 
 - **Area:** editor / IDE Problems (WP-09 edit -> diagnose -> jump loop)
-- **Status:** layer 1 and layer 2 FIXED 2026-12-09; build-output producer gap open (below)
+- **Status:** layer 1 and layer 2 FIXED 2026-12-09; build-output producer gap FIXED 2026-12-10 (below)
 - **Spec (green; was red, tag removed):**
   `test/01_unit/lib/editor/services/build_problems_marker_shift_spec.spl`
   -- failed `expected 2 to equal 4` / `expected 10 to equal 12` before the fix: the jump landed
@@ -64,3 +64,22 @@ keybindings.spl, editor_controller.spl handle_key, editor_ctrl_core.spl
 ctrl_dispatch_normal_key; `:next-problem` / palette "Next Problem").
 Unblock: add a build/test task command that captures stdout+stderr and passes
 it to `ctrl_load_build_output`.
+
+**FIXED 2026-12-10.** `ctrl_run_build` (`src/app/editor/editor_ctrl_diagnostics.spl`)
+runs `EditorController.build_argv` (argv list, no shell; default
+`["bin/simple", "check"]`) through the existing
+`process_run_bounded` (`src/lib/nogc_sync_mut/io/process_ops.spl`) under
+`build_timeout_ms` (default 300000), feeds stdout+stderr to
+`ctrl_load_build_output` (build problems replaced, live ones kept) and reports
+`build ok|failed (exit N): K problems`. A timeout
+(`process_bounded_timed_out`) or a launch failure (exit -1) clears the previous
+build problems and says so. Wired as `:build`, palette "Build", and the three
+command dispatchers. Same change fixed the F3 parser's path split: a path with
+spaces after a `<prefix>: ` or an absolute path is now kept whole
+(`_diag_f3_path` in `src/lib/editor/services/diagnostics.spl`; was red:
+`expected d.spl to equal /tmp/a b/c d.spl`). Spec:
+`test/01_unit/lib/editor/services/build_runner_spec.spl` (7 cases: fake `.shs`
+build under a spaced dir, clean build, timeout, unlaunchable, no command,
+`:build` parse, spaced-path generalization). Still open: no interactive cancel
+(the deadline is the cancel); the build blocks the editor loop while it runs;
+an unprefixed RELATIVE F3 path with spaces keeps only its last word.

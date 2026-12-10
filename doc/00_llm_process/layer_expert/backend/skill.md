@@ -875,7 +875,8 @@ f64 -> i64 ABI bitcast, and `compile_cast` had no float -> int arm at all.
 - Test: `casts.rs` `llvm_f64_to_int_cast_and_methods_convert_the_value` (JIT,
   9 forms x 11 inputs vs Rust `as`); native matrix
   `test/fixtures/native/f64_to_int_matrix/` + `compiler/tests/f64_to_int_matrix_engines.rs`.
-- Still open on LLVM (not casts): an `f32` parameter arrives as garbage; an
+- Still open on LLVM (not casts): an `f32` parameter arrives as garbage
+  (fixed 2026-12-09, below); an
   untyped param holding a float reads garbage; `\y: y.to_int()` links to a
   missing `to_int_any_opt`; `(-8).to_i32()` on an INT receiver prints
   4294967288 (zero-extended i32).
@@ -893,5 +894,38 @@ f64 -> i64 ABI bitcast, and `compile_cast` had no float -> int arm at all.
   misreads it. Int-left mixed `+ - * / % **` now types as the float operand
   (`w * s + 1.0` was 4609434218613702656.0). Test:
   `llvm_int_left_mixed_binop_result_feeds_the_next_float_op`.
-- Open: integer `a ** b` on LLVM returns `a` (placeholder arm),
-  `doc/08_tracking/bug/llvm_integer_pow_returns_base_2026-12-09.md`.
+- Fixed 2026-12-09 (section below): integer `a ** b` on LLVM returned `a`.
+
+## 2026-12-09 — seed LLVM integer `**`, lossless float box, f32 word ABI
+
+- Integer `**`: `LlvmBackend::build_int_pow` (`llvm/instructions.rs`) inlines
+  exponentiation by squaring (phi loop, wrapping `mul`). Matches the
+  interpreter's `wrapping_pow` and Cranelift's `imul` loop modulo 2^64; an
+  exponent <= 0 gives 1 like Cranelift (interpreter errors,
+  `semantics::int_pow` gives 0 — recorded, not unified). No narrowing: no lane
+  narrows `**` on i32. Test: `llvm_integer_pow_squares_and_wraps` (JIT).
+- Float box: the 64-bit `build_box_float_value` inlined
+  `(bits >> 3) << 3 | TAG_FLOAT` (lossy: `0.1 + 0.2` printed
+  0.2999999999999998, `2 ** 0.5` 1.414213562373094 — float pow itself was
+  right). Box/unbox now call `rt_value_float` / `rt_value_as_float` like
+  Cranelift. Trap: `build_vreg_types` typed the `BoxFloat` dest F64, so the
+  box word spilled as a double and an `any` closure argument boxed it again;
+  it is ANY now, like `BoxInt`.
+- f32 word ABI: every LLVM param/return is a 64-bit word; a float in a word is
+  the f64-widened bits. `coerce_value_to_type` f32 -> i64 = fpext + bitcast;
+  decoding needs the MIR type, so `f32_word_to_float` runs at the f32 param
+  entry, the f32-typed vreg spill (call results) and an f32 lambda capture.
+  Do not change the generic int -> f32 `sitofp` arm: `val g: f32 = 2` and
+  `P(f: 2)` use it. `field_slot_type` (`functions/objects.rs`) is the one
+  store/load type for StructInit, FieldSet and FieldGet.
+  Tests: `llvm_f32_param_and_return_carry_the_value` (JIT),
+  `llvm_f32_field_store_matches_its_load_width`.
+  Trap: every producer of an f32 vreg must yield a float, never an integer
+  value — `compile_cast` int -> F32 now emits sitofp/uitofp to `float`
+  (it returned the integer and the f32 spill read it as bits: `7 as f32` = 0).
+- Native matrix `test/fixtures/native/pow_f32_matrix/` +
+  `compiler/tests/pow_f32_matrix_engines.rs`: 4 lanes byte-identical.
+- Open (both native backends): an f32-RETURNING lambda is declared I64 by
+  `lambda_outlined_return_type` (closure ABI carries only I64/F64).
+- Records: `doc/08_tracking/bug/llvm_integer_pow_returns_base_2026-12-09.md`,
+  `doc/08_tracking/bug/llvm_f32_param_field_garbage_2026-12-09.md`.

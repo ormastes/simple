@@ -15,10 +15,8 @@ before `file_atomic_write` runs; an id that is not a bare SDN key returns
 
 ## Still open (not fixed here)
 
-1. **No Studio IDE profile.** `src/app/editor/profile_plan.spl:19-22` knows only
-   `caret` and `editor`; nothing activates scene authoring / play / export as a
-   game-studio workspace. Unblock: a `studio` profile row whose steps reuse
-   `EditorSceneDocument` and `app.game.*` (no second implementation).
+1. **(Fixed 2026-12-10, see "Studio IDE profile" below.)** No Studio IDE
+   profile: `src/app/editor/profile_plan.spl` knew only `caret` and `editor`.
 2. **Edit surface: add/remove FIXED (2026-12-10), asset/label edit still open.**
    `EditorSceneDocument` now has `add_object` / `remove_object` / `redo` /
    `allocate_object_id`, recorded on one `std.common.command.history.CommandHistory`
@@ -40,10 +38,26 @@ before `file_atomic_write` runs; an id that is not a bare SDN key returns
    session, so a removed id is not re-issued (ids removed in an earlier session
    are unknown — limit); payload stacks are trimmed with the 100-label
    `CommandHistory` window.
-3. **Play-Here is 2D-only.** `play_here_start`
-   (`scene_authoring.spl`) always opens `std.game2d.GameTest` with
-   `with_coin_garden_rules()`, even for a 3D manifest, although
-   `GameTest3D` exists (`src/lib/nogc_async_mut/game3d/game3d_host.spl`). Unblock: dispatch on `manifest.dimension`.
+3. **Play-Here is 2D-only — PARTLY FIXED 2026-12-10.** `play_here_start`
+   (`scene_authoring.spl:259`) always opens `std.game2d.GameTest`; on a 3D
+   manifest it returned `GAME-DIM-001 Game2D requires dimension 2, got 3`
+   (reproduced on the seed). New entry
+   `play_here_start_at` / `play_here_start_at_point` in
+   `src/lib/nogc_sync_mut/editor/play_here_dispatch.spl` branches on
+   `manifest.dimension`: 2D delegates unchanged to `play_here_start()`;
+   3D opens the existing headless `GameTest3D` (Sky Steps rules) and places
+   the motor and a fresh `CameraRig3D` at the chosen entity or point; other
+   dimensions -> `GAME-PLAYHERE-001`, unknown entity -> `-002`, non-finite
+   point -> `-003`. Specs: `test/01_unit/lib/editor/play_here_3d_spec.spl`
+   (5/5: start transform, deterministic 30-tick free fall
+   `y_N = y0 + g dt^2 N(N+1)/2`, generalization to another entity / point /
+   move input / 45 ticks, 2D parity, named refusals). Still open:
+   (a) 2D Play-Here cannot start at an entity (`GAME-PLAYHERE-004`); unblock:
+   a `GameTest` reset-at API in `game2d_host.spl`. (b) The editor UI does not
+   call the new entry yet; `scene_authoring.spl` is under PR #15816, so the
+   entry lives in a sibling module and is not re-exported from
+   `editor/__init__.spl`. Unblock: route `play_here_start` through
+   `play_here_start_at(doc, "")` once #15816 lands.
 4. **Play-Here plays the saved file, not unsaved edits.** It reopens
    `manifest_path` from disk. Unblock: start the session from
    `to_scene_desc()`.
@@ -73,3 +87,30 @@ before `file_atomic_write` runs; an id that is not a bare SDN key returns
 document: SDN comments, key order inside an object, and unknown keys are
 dropped. Only fields modelled by `SceneObjectDescV1` survive. Unblock for
 lossless save: a span-preserving SDN rewrite that patches only changed values.
+
+## Studio IDE profile (gap 1, fixed 2026-12-10)
+
+- `studio` profile row in `src/app/editor/profile_plan.spl`
+  (`profile_names`, `profile_activation_plan`): steps `language:simple` +
+  `event:onProfile:studio`, never the `event:*` wildcard.
+- Builtin extension `game.studio`
+  (`src/lib/editor/extensions/builtin/game_studio_ext.spl`, registered in
+  `builtin/index.spl`) contributes exactly `game.scene.open`,
+  `game.scene.save`, `game.play_here`, `game.export`, each naming an existing
+  owner (`EditorSceneDocument.open/save/play_here_start`,
+  `app.game.export.cmd_export`). No dispatch handler is attached yet (the
+  owners need an open document/project the host does not hold); the commands
+  are therefore `activatable`, not `bound`.
+- Persistence: `profile_persist` / `profile_restore` store `ide.profile` in
+  the existing `WorkspaceConfig` (`<root>/.simple-editor/workspace.sdn`,
+  `file_atomic_write`). Before this change no profile was persisted at all,
+  and `std.editor.core.workspace` exported nothing, so its load/save were
+  unreachable (red: "private fn `workspace_load` ... is not visible"); it now
+  exports its API. An unknown profile name is refused before any write.
+- Specs: `test/01_unit/app/ide/studio_profile_spec.spl` (6/6 on the seed).
+  Reproducing: "persists the chosen profile and restores it on the next
+  start". Generalization: "editor and caret profiles never expose the studio
+  commands" (sabotage: adding `onProfile:caret` to the manifest turns it red).
+- Still open: gaps 2-6 above (Play-Here 3D dispatch = gap 3); the palette
+  (`editor_all_commands`) lists no extension-contributed commands for any
+  profile, caret included; command handlers for the four studio ids.

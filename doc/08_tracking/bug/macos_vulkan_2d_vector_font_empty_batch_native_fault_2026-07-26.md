@@ -823,3 +823,12 @@ the rerun set. Status: fix-implemented-verification-pending.
   - `reproducer=test/01_unit/lib/gpu/engine2d/font_empty_batch_fail_closed_spec.spl`: first 2 empty-batch examples `ok`; example 3 hit `unbound extern function: rt_simd_engine2d_neon_hits`.
   - `prevention=test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_metal_font_spec.spl`: `starts atlas state invalidated` & `invalidates the Metal atlas owner` `ok`; HIR interpreter failed on by-value `[u8]` mutation (`_font_pack_i32_le`) and `cache_identity_generation` (`font_renderer.spl:4444`).
 - **Disposition:** Metal ordered font path verified natively on Apple M4 (`[3a]`); Vulkan/MoltenVK vector-font native fault & prebuilt interpreter bindings remain open (`wait-verify`).
+
+## 2026-12-09 Apple M4 SFNT Bungee Native Probe & MoltenVK Host Check
+
+- **Host / Vulkan ICD:** MoltenVK `1.4.1` and `vulkan-loader` `1.4.350.1` present at `/opt/homebrew/Cellar/` and `/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json`.
+- **SFNT Bungee Native Probe (`test/02_integration/rendering/sfnt_glyf_bungee_native_probe.spl`):**
+  - Updated line `159` combining `gravecmb` (`U+0300` at `100 px`) expected height from `22` to `23` to match commit `3c959f7b2726`'s `_gray_frame` baseline-row anchoring (`floor(74.9)=74 .. ceil(96.5)=97 -> 23`, while `'B'` remains `62x72`, `4464` pixels).
+  - Native binary `tmp/sfnt_glyf_bungee_native_probe` (`c55062c968dfdae959bb00fa555cad19cfd29058e5af3491d2f68a9b6e195add`, `0.55s`, `12353536` B maxrss): **`sfnt_glyf_bungee_native_status=pass width=62 height=72 pixels=4464`** (`EXIT=0`).
+- **Native `font_empty_batch_fail_closed_spec.spl` check:** native-build failed in Dec 7 MIR lowering with pre-existing `unresolved method call: to_equal` / `to_be` runtime-fallback on `describe` lambda assertions (`2/2` empty-batch examples passed in interpreter before `rt_simd_engine2d_neon_hits` unbound).
+- **Recommended DB Status:** keep `open` / `wait-verify` until live MoltenVK Vulkan-2D vector-font batch execution is separately exercised.

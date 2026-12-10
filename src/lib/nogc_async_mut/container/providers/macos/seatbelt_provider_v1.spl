@@ -490,10 +490,13 @@ impl MacOsSeatbeltAdapterV1:
     fn _state_v1(request: ContainerExecutionRequestV2, reason: text) -> RuntimeStateV1:
         val plan = request.plan
         val exit_status = if self._exit_code >= 0: RuntimeExitStatusV1.Exited(self._exit_code) else: RuntimeExitStatusV1.Unobserved
+        val fence = match container_scope_fence_id_v2(self.scope):
+            case Ok(v): v
+            case Err(_): plan.boot_id
         RuntimeStateV1(phase: seatbelt_runtime_phase_v1(self._lifecycle),
             identity: RuntimeIdentityV1(pod_uid: plan.workload_uid, attempt: plan.attempt,
                 provider_generation: plan.provider_generation, operation_id: plan.operation_id,
-                engine: MACOS_SEATBELT_ENGINE_V1, native_id: self._native_id, node_boot_id: plan.boot_id),
+                engine: MACOS_SEATBELT_ENGINE_V1, native_id: self._native_id, node_boot_id: fence),
             exit_code: self._exit_code, reason: reason, workload_exit: exit_status)
 
     fn _fail_gate_v1(action: text, request: ContainerExecutionRequestV2) -> Option<RuntimeOperationV1>:
@@ -597,11 +600,12 @@ impl MacOsSeatbeltAdapterV1:
                 RUNTIME_STATUS_REJECTED, "seatbelt-control-authority-required")
         val gated = self._fail_gate_v1(action, request)
         if gated.is_some(): return gated.unwrap()
-        val now_ms = time_now_unix_micros() / 1000
-        val rem = container_effect_remaining_ms_v1(deadline, action, request.plan.request_digest, request.plan.operation_id, now_ms)
-        if rem.is_err():
-            return _seatbelt_operation_v1(self._state_v1(request, rem.unwrap_err()), action,
-                RUNTIME_STATUS_REJECTED, rem.unwrap_err())
+        if action == "create" or action == "start":
+            val now_ms = time_now_unix_micros() / 1000
+            val rem = container_effect_remaining_ms_v1(deadline, request.plan.request_digest, request.plan.operation_id, action, now_ms)
+            if rem.is_err():
+                return _seatbelt_operation_v1(self._state_v1(request, rem.unwrap_err()), action,
+                    RUNTIME_STATUS_REJECTED, rem.unwrap_err())
         if action == "prepare":
             val plan = match self.project_policy_v1(request, [], SEATBELT_NETWORK_NONE_V1):
                 case Ok(p): p
@@ -671,7 +675,7 @@ impl MacOsSeatbeltAdapterV1:
             val gated = self._fail_gate_v1(action, request)
             return gated.unwrap()
         val now_ms = time_now_unix_micros() / 1000
-        val rem = container_control_remaining_ms_v1(deadline, action, request.plan.request_digest, request.plan.operation_id, now_ms)
+        val rem = container_control_remaining_ms_v1(deadline, request.plan.request_digest, request.plan.operation_id, action, now_ms)
         if rem.is_err():
             return _seatbelt_operation_v1(self._state_v1(request, rem.unwrap_err()), action,
                 RUNTIME_STATUS_REJECTED, rem.unwrap_err())

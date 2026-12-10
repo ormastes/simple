@@ -141,3 +141,15 @@ unobstructed close click. Status: open (source repair live-confirmed except clos
   - `src/runtime/spl_winit/src/lib.rs` sets both `NSApplicationActivationPolicy::Regular` (line 446) and `ActivationPolicy::Regular` (lines 613–614); `src/runtime/hosted_cocoa.c:254` and `src/runtime/hosted/cocoa.rs:234` also set `NSApplicationActivationPolicyRegular` / `Regular`.
   - `cargo check --manifest-path src/runtime/spl_winit/Cargo.toml`: **PASS** (exit 0 on macOS 26.5).
   - Note: `build/sffi/libspl_winit.dylib` is not prebuilt in `/Users/ormastes/simple/build/sffi/` (only `libspl_metal.dylib` is present), and `scripts/audit/winit-lifecycle-contract.shs` fails its grep pattern at line 42 (`stored_events.remove(&ev).is_some() as i64`) because `src/runtime/spl_winit/src/lib.rs:1299` returns bool `ps.inner.stored_events.remove(&ev).is_some()`. Live Window Server launch remains unbuilt (`libspl_winit.dylib` absent).
+
+
+## 2026-12-09 Apple M4 Fix & Verification (`work/mac-fix-bugs-20261209`)
+
+- **Fix applied (`scripts/audit/winit-lifecycle-contract.shs`):** Updated stale grep assertions at lines 42-44 (`'stored_events.remove(&ev).is_some()'` and `'ps.loop_id != el'`) to match `src/runtime/spl_winit/src/lib.rs:721-724,1299`, where `rt_winit_event_free` returns `bool` and `rt_winit_event_loop_free` guards against `ps.loop_id != el` from `next_native_id()`.
+- **Audit & unit checks:**
+  - `sh scripts/audit/winit-lifecycle-contract.shs` -> `PASS: Winit lifecycle ownership propagates status without extra calls or retained memory` (`EXIT=0`).
+  - `cargo test --manifest-path src/runtime/spl_winit/Cargo.toml` -> `7 passed; 0 failed` (`EXIT=0`).
+  - `sh scripts/build/build_spl_winit.shs` -> staged `build/sffi/libspl_winit.dylib` (`codesign --verify` ok, SHA-256 `ea7c1d8b08a92a0a31ce08aec6271b2ee30d3d1c0831750743bc21841d492ea5`, `EXIT=0`).
+  - `hosted_cocoa_frame_selfcheck.c` + `src/runtime/hosted_cocoa.c` -> `COCOA_FRAME_SELFCHECK_PASS` (`EXIT=0`).
+- **Interpreter boundary:** `test/03_system/app/gui/feature/macos_window_registration_spec.spl` fails in the Dec 7 prebuilt interpreter (`--mode=interpreter`) on `unbound extern function: spl_dlopen` (`EXIT=1`); full WindowServer AX registration requires running a `.app`-bundled native binary via `scripts/gui/gui-run.shs`.
+- **Recommendation:** Keep `open` until live native `.app` WindowServer AX registration check is run under an interactive GUI session (or update DB once `macos_window_registration_spec.spl` passes natively).

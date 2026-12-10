@@ -1421,6 +1421,20 @@ pub fn _process_is_running_raw(pid: i64) -> bool:
     unsafe(capabilities: [ffi]):
         rt_process_is_running(pid)
 
+# reason: raw POSIX/Darwin process async SFFI trampoline for interpreter_run_abi; preserves C ABI primitives
+@allow(primitive_api)
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_spawn_async_direct_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn _process_spawn_async_direct_raw(native_command: text, rargs: [text]) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_process_spawn_async_value(native_command, rargs)
+
+# reason: raw POSIX/Darwin process async env SFFI trampoline for interpreter_run_abi; preserves C ABI primitives
+@allow(primitive_api)
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_spawn_async_env_direct_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn _process_spawn_async_env_direct_raw(native_command: text, rargs: [text], environment: [text], mode: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_process_spawn_async_env_v1(native_command, rargs, environment, mode)
+
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_spawn_async_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn _process_spawn_async_raw(cmd: text, args: [text]) -> i64:
     val (rcmd, rargs) = _resolve_posix_tool(cmd, args)
@@ -1451,33 +1465,47 @@ val RT_PTREE_UNSUPPORTED: i64 = -100000
 val RT_PTREE_NOT_SESSION_LEADER: i64 = -100001
 val RT_PTREE_SWEEP_FAILED_AFTER_REAP: i64 = -100002
 
+# reason: raw session-owned process tree capability probe exported to interpreter_run_abi
+@allow(primitive_api)
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_tree_support_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn _process_tree_support_raw() -> i64:
+pub fn _process_tree_support_raw() -> i64:
     unsafe(capabilities: [ffi]):
         rt_process_tree_support()
+
+# reason: raw session-owned process spawn SFFI trampoline for interpreter_run_abi; preserves C ABI primitives
+@allow(primitive_api)
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_spawn_session_direct_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn _process_spawn_session_direct_raw(native_command: text, rargs: [text]) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_process_spawn_session_value(native_command, rargs)
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_spawn_session_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _process_spawn_session_raw(cmd: text, args: [text]) -> i64:
     val (rcmd, rargs) = _resolve_posix_tool(cmd, args)
     val native_command = host_path_native(rcmd)
     val saved_posix_path = _windows_posix_path_take(native_command)
-    val pid = unsafe(capabilities: [ffi]):
-        rt_process_spawn_session_value(native_command, rargs)
+    val pid = _process_spawn_session_direct_raw(native_command, rargs)
     _windows_posix_path_restore(saved_posix_path)
     pid
 
+# reason: raw session wait SFFI boundary exported to interpreter_run_abi
+@allow(primitive_api)
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_session_wait_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn _process_session_wait_raw(pid: i64, timeout_ms: i64) -> i64:
+pub fn _process_session_wait_raw(pid: i64, timeout_ms: i64) -> i64:
     unsafe(capabilities: [ffi]):
         rt_process_session_wait(pid, timeout_ms)
 
+# reason: raw session liveness probe exported to interpreter_run_abi
+@allow(primitive_api)
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_session_is_running_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn _process_session_is_running_raw(pid: i64) -> i64:
+pub fn _process_session_is_running_raw(pid: i64) -> i64:
     unsafe(capabilities: [ffi]):
         rt_process_session_is_running(pid)
 
+# reason: raw process-tree kill SFFI boundary exported to interpreter_run_abi
+@allow(primitive_api)
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_kill_tree_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn _process_kill_tree_raw(pid: i64) -> i64:
+pub fn _process_kill_tree_raw(pid: i64) -> i64:
     unsafe(capabilities: [ffi]):
         rt_process_kill_tree(pid)
 
@@ -2971,6 +2999,13 @@ pub fn process_read_stderr_timeout_result(pid: i64, timeout_ms: i64) -> Result<P
 pub fn process_run_timeout_unix(cmd: text, args: [text], timeout_ms: i64) -> (text, text, i32):
     """Unix implementation using the native async process facade."""
     val effective_timeout = if timeout_ms <= 0: 120000 else: timeout_ms
+    if not process_runtime_is_aot_native_v1():
+        val (rcmd, rargs) = _resolve_posix_tool(cmd, args)
+        val native_command = host_path_native(rcmd)
+        proc_slot_acquire()
+        val (out, err, code) = _process_run_timeout_raw(native_command, rargs, effective_timeout)
+        proc_slot_release()
+        return (out, err, code)
 
     var temp_dir = env_get("TMPDIR")
     if temp_dir == None or temp_dir == "":
