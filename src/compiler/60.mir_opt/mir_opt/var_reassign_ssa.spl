@@ -1659,11 +1659,23 @@ fn ssa_cross_block_live_locals(blocks: [MirBlock], mir_locals: [MirLocal]) -> [i
     var result_seen: Dict<i64, bool> = {}
     for block in blocks:
         val written = ssa_block_written_local_ids(block)
-        var used_raw: [i64] = []
+        # One fresh use list per instruction, filtered in the same order. A
+        # single block-wide list threaded through the by-value collectors is
+        # copied whole on every push and the copies outlive the pass: 8*N*N/2
+        # bytes for N operand uses in one block (2.4 GiB for the unrolled
+        # SHA-512 loop body of _pbkdf2_s5_iterate).
         for inst in block.instructions:
-            used_raw = _ssa_collect_raw_inst_operand_locals(used_raw, inst)
-        used_raw = _ssa_collect_raw_term_operand_locals(used_raw, block.terminator)
-        for local_id in used_raw:
+            var inst_used: [i64] = []
+            inst_used = _ssa_collect_raw_inst_operand_locals(inst_used, inst)
+            for local_id in inst_used:
+                if not result_seen.contains_key(local_id):
+                    if not params.contains_key(local_id):
+                        if not written.contains_key(local_id):
+                            result_seen[local_id] = true
+                            result = result.push(local_id)
+        var term_used: [i64] = []
+        term_used = _ssa_collect_raw_term_operand_locals(term_used, block.terminator)
+        for local_id in term_used:
             if not result_seen.contains_key(local_id):
                 if not params.contains_key(local_id):
                     if not written.contains_key(local_id):

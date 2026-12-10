@@ -1,0 +1,57 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (section 5c)
+# todo: 1125 (doc/08_tracking/todo/todo_db.sdn)
+#
+# A fresh text argument is freed after a call only when the callee only
+# reads its parameter (`BorrowSummary::text_param_borrows`). `s.len()` is a
+# pure read only while no user function named `len` (or `text.len`) could be
+# what it binds to: here a free `len` keeps its argument, so `measure` must
+# not be summarized as borrowing, and the string it was given stays alive.
+# Measured 2026-12-10 (seed 24281d0c): `s.len()` on a text receiver still
+# binds the builtin here (KEPT_COUNT stays 0), so this pins the
+# conservative refusal; it would catch a wrong free if the user `len` ever
+# became the binding.
+#
+# @jit_spec_entry
+
+use std.spec.step
+
+var KEPT: [text] = []
+var KEPT_COUNT = 0
+
+fn len(s: text) -> i64:
+    KEPT.push(s)
+    KEPT_COUNT = KEPT_COUNT + 1
+    100
+
+fn bang(w: text) -> text:
+    w + "!"
+
+fn measure(s: text) -> i64:
+    s.len()
+
+fn churn() -> i64:
+    var k = 0
+    var acc = 0
+    while k < 2000:
+        val junk = "zz" + "{k}"
+        acc = acc + junk.byte_len()
+        k = k + 1
+    acc
+
+describe "seed JIT text argument release with a user len":
+    it "negative: a callee whose s.len() may keep s does not borrow it":
+        step("Verify: every argument kept by the user len reads back after churn")
+        var acc = 0
+        var i = 0
+        while i < 100:
+            acc = acc + measure(bang("w{i % 10}"))
+            i = i + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < KEPT_COUNT:
+            if KEPT[j] != "w{j % 10}!":
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)

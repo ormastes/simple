@@ -2012,3 +2012,25 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
 - Tests: `mir/lower/tests/erased_receiver_owner_dispatch.rs`,
   `tests/seed_jit_untyped_assign_class_get.rs`,
   `test/01_unit/bugs/untyped_assign_class_get_spec.spl`.
+
+## Seed JIT: fresh text in call args, accumulator writes, trim/case, `T.m` (todo 1125, 2026-12-10)
+
+- **Borrowed text params:** `compute_text_borrows` (`array_move.rs`) marks a
+  free fn's `text` param that every def only reads (`text_local_only_read`)
+  or lends bare to another borrowed param (greatest fixpoint). The plain
+  `Call` arm (`lowering_expr_call.rs`, `text_arg_drops`) drops each owned
+  fresh text argument (unconverted `raw_arg_regs`) right after the call.
+- **Trap (shadowing):** `s.len()` is a read only while no user `len` /
+  `text.len` exists; a user free `len` can keep `s`
+  (`jit_fresh_text_arg_shadow_spec.spl`).
+- **Accumulator writes:** `string_overwrite_locals` admits fresh-text calls;
+  every write goes through `own_fresh_text_write` (`lowering_stmt.rs`), which
+  stores the confirmed register or a private `rt_string_concat(v, "")` copy,
+  because the slot is freed on the next write and at the list's end.
+- **trim/lower/upper:** runtime returns the shared `""` for an empty
+  receiver (never the receiver). The confirmation is skipped when a
+  co-compiled `rt_string_*` definition exists (`core_string.spl`'s
+  `to_upper` returns an empty receiver itself).
+- **Limits:** `substring` (identity fast path returns the receiver),
+  `replace` (no MIR emission site), untyped lambda receivers, method/lambda
+  call arguments. Design: `seed_jit_array_reclamation.md` section 5c.

@@ -93,10 +93,12 @@ pub struct LambdaBoundaryFacts {
 impl LambdaBoundaryFacts {
     /// Most parameters the 16-bit closure word can describe.
     pub const MAX_PARAMS: usize = 11;
-    /// Bits 11..=14 of the word hold `arity + 1` (0: no facts).
-    pub const ARITY_SHIFT: u32 = 11;
-    pub const ARITY_MASK: i64 = 0xF << Self::ARITY_SHIFT;
-    pub const FRESH_RESULT_BIT: i64 = 1 << 15;
+    /// Bits 11..=14 of the word hold `arity + 1` (0: no facts). The layout
+    /// is the runtime's (`objects::CLOSURE_FACTS_*`), which runtime callers
+    /// such as `rt_array_map` decode.
+    pub const ARITY_SHIFT: u32 = simple_runtime::value::CLOSURE_FACTS_ARITY_SHIFT;
+    pub const ARITY_MASK: i64 = simple_runtime::value::CLOSURE_FACTS_ARITY_MASK;
+    pub const FRESH_RESULT_BIT: i64 = simple_runtime::value::CLOSURE_FACTS_FRESH_RESULT_BIT;
 
     /// The facts as the 16-bit word `rt_closure_set_boundary_facts` stores
     /// on the closure object: bit `i` = parameter `i` consumed, bits 11..=14

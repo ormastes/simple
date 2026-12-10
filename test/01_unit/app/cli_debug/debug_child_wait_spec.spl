@@ -4,7 +4,11 @@
 # Hint argv keeps a quoted, spaced argument as one entry (N5-P2-1).
 use std.spec.{describe, it, expect}
 use std.nogc_sync_mut.io.windows_redirected_process.{windows_redirected_terminal_code}
-use app.cli_debug.debug_child_v1.{debug_wait_worker_lost_v1, debug_wait_policy_reason_v1, debug_exit_from_wait_v1}
+use app.cli_debug.debug_child_v1.{debug_wait_worker_lost_v1, debug_wait_policy_reason_v1, debug_exit_from_wait_v1, debug_raw_exit_from_wait_v1}
+use app.cli_debug.ci_supervisor_v1.{ci_wait_policy_failure_v1}
+use app.cli_debug.ci_failure_contract_v1.{CiOutcomeV1, ci_exit_code_v1}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
+use app.debug_broker.state.{record_new, record_on_resume, record_on_exit_code_raw, record_raw_rc_differs_v1}
 use app.cli_debug.debug_bg_cli_v1.{debug_hint_argv_v1}
 
 describe "N5-P1-1 redirected wait terminal codes":
@@ -45,3 +49,34 @@ describe "N5-P2-1 hint argv":
         expect(argv.len()).to_equal(4)
         expect(argv[3]).to_equal("host:s1#1")
         expect(debug_hint_argv_v1("").len()).to_equal(0)
+
+describe "N6-P2-1 policy wait codes reach the record and CI":
+    it "the raw policy code survives into the session record":
+        for w in [-3, -4, -5]:
+            expect(debug_raw_exit_from_wait_v1(w)).to_equal(w)
+        expect(debug_raw_exit_from_wait_v1(7)).to_equal(7)
+        expect(debug_raw_exit_from_wait_v1(-2)).to_equal(-2)
+        val id = QualifiedSessionId(daemon: DaemonName(value: "host"), sid: "d1", incarnation: 1)
+        val rec = record_on_exit_code_raw(record_on_resume(record_new(id, "service-v1", 1), 2), -1, -3, 3)
+        expect(rec.exit_code).to_equal(-1)
+        expect(rec.raw_exit_code).to_equal(-3)
+        expect(record_raw_rc_differs_v1(rec.exit_code, rec.raw_exit_code)).to_equal(true)
+        expect(record_raw_rc_differs_v1(-1, -1)).to_equal(false)
+        expect(record_raw_rc_differs_v1(3, 3)).to_equal(false)
+
+    it "CI maps a deadline kill to Timeout (exit 124)":
+        val f = ci_wait_policy_failure_v1("F-1", -3)
+        expect(f.is_some()).to_equal(true)
+        val r = f.unwrap()
+        expect(r.outcome == CiOutcomeV1.Timeout).to_equal(true)
+        expect(ci_exit_code_v1(r.outcome)).to_equal(124)
+        expect(r.reason.contains("deadline")).to_equal(true)
+
+    it "CI keeps the ceiling / cleanup reason instead of 0xFFFFFFFF":
+        for w in [-4, -5]:
+            val r = ci_wait_policy_failure_v1("F-1", w).unwrap()
+            expect(r.outcome == CiOutcomeV1.Crash).to_equal(true)
+            expect(r.raw.exception.contains("0xFFFFFFFF")).to_equal(false)
+            expect(r.raw.exception != "").to_equal(true)
+        expect(ci_wait_policy_failure_v1("F-1", -1).is_some()).to_equal(false)
+        expect(ci_wait_policy_failure_v1("F-1", 3).is_some()).to_equal(false)

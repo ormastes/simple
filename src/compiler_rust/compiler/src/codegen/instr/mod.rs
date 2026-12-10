@@ -174,6 +174,10 @@ pub struct InstrContext<'a, M: Module> {
     /// `UnboxFloat` after it records, under its dest, the `i8` flag "the
     /// callee answered a fresh box"; that `UnboxFloat` frees the box.
     pub closure_result_release: &'a mut HashMap<VReg, cranelift_codegen::ir::Value>,
+    /// Todo 1124: per closure of `closure_release_plan.dead_closures`, the
+    /// `rt_closure_unscoped` answer taken at its creation; the block-end
+    /// release is guarded by it.
+    pub closure_create_unscoped: &'a mut HashMap<VReg, cranelift_codegen::ir::Value>,
     /// Reverse map: VReg → local_index, for VRegs produced by Load from a local.
     /// Used by push codegen to store the new array pointer back to the local Variable.
     pub vreg_from_local: &'a mut HashMap<VReg, usize>,
@@ -386,6 +390,7 @@ impl<'a, M: Module> InstrContext<'a, M> {
             float_closure_creates: &[],
             closure_release_plan: Box::leak(Box::new(closures_structs::ClosureReleasePlan::default())),
             closure_result_release: Box::leak(Box::new(HashMap::new())),
+            closure_create_unscoped: Box::leak(Box::new(HashMap::new())),
             vreg_from_local,
             func,
             entry_block,

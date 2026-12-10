@@ -4,7 +4,7 @@
 # of the append-only sink descriptor.  Driver call sites pass scalar
 # cardinalities; no HIR aggregate is copied or formatted for diagnostics.
 
-use std.nogc_sync_mut.io_runtime.{env_get_opt, file_write_bytes, getpid}
+use std.io_runtime.{env_get_opt, getpid}
 use std.common.trace.observer_contract_v1.{TraceEventV1, TraceEventKindV1}
 use std.common.trace.observer_event_codec_v1.{trace_event_encode_v1}
 
@@ -20,6 +20,8 @@ extern fn rt_mem_snapshot_record(
     hir_enums: i64, hir_structs: i64, hir_classes: i64
 ) -> bool
 extern fn rt_mem_snapshot_close(fd: i64) -> bool
+# Binary-safe append of one [u8] record to the claimed trace fd, flushed per call.
+extern fn rt_mem_trace_append_array<D>(fd: i64, data: D) -> bool
 
 var _mem_snapshot_fd: i64 = -1
 var _mem_snapshot_seq: i64 = 0
@@ -32,8 +34,7 @@ var _mem_snapshot_last_error: text = ""
 # k-1 (Exit); both carry payload0 = snapshot seq + 1, the join key `simple spy
 # profile --mem` reads. Timestamps are the snapshot seq (a logical tick); the
 # canonical 96-byte TraceEventV1 codec is the same one the Spy collector uses.
-var _mem_spy_path: text = ""
-var _mem_spy_bytes: [u8] = []
+var _mem_spy_fd: i64 = -1
 
 fn _mem_spy_edge(kind: TraceEventKindV1, span: i64, seq: i64, ordinal: i64, pid: i64) -> [u8]:
     trace_event_encode_v1(TraceEventV1(kind: kind, flags: 0, generation: 1, module_instance: 1,
@@ -52,8 +53,10 @@ fn mem_snapshot_spy_markers_v1(event: text, seq: i64, pid: i64) -> [u8]:
     out
 
 # Claim the trace path with the snapshot sink's own exclusive create
-# (O_EXCL | O_NOFOLLOW, component-validated) and release the handle at once;
-# the claimed empty file is then the only writer-owned name. A refused claim
+# (O_EXCL | O_NOFOLLOW, component-validated) and KEEP the claimed fd open for
+# the whole build: each marker is appended and flushed at its sample with
+# rt_mem_trace_append_array, so nothing is buffered on the heap the probe
+# measures and an abort loses no already-written marker. A refused claim
 # disables Spy markers (never the snapshot) and says so on stderr.
 fn _mem_spy_claim(spy_path: text):
     if spy_path == "":
@@ -62,15 +65,12 @@ fn _mem_spy_claim(spy_path: text):
     if claim_fd < 0:
         eprint "SIMPLE_SPY_TRACE_FILE not claimed (exists, unsafe path or unavailable); Spy phase markers disabled: {spy_path}"
         return
-    val _ = rt_mem_snapshot_close(claim_fd)
-    _mem_spy_path = spy_path
+    _mem_spy_fd = claim_fd
 
-fn _mem_spy_flush():
-    if _mem_spy_path == "":
-        return
-    val _ = file_write_bytes(_mem_spy_path, _mem_spy_bytes)
-    _mem_spy_path = ""
-    _mem_spy_bytes = []
+fn _mem_spy_close():
+    if _mem_spy_fd >= 0:
+        val _ = rt_mem_snapshot_close(_mem_spy_fd)
+    _mem_spy_fd = -1
 
 fn _snapshot_append(
     event: text, phase: text, source_index: i64, source_path: text,
@@ -94,8 +94,11 @@ fn _snapshot_append(
         hir_enums, hir_structs, hir_classes):
         _mem_snapshot_failed = true
         return false
-    if _mem_spy_path != "":
-        _mem_spy_bytes = _mem_spy_bytes + mem_snapshot_spy_markers_v1(event, _mem_snapshot_seq, getpid())
+    if _mem_spy_fd >= 0:
+        val marker = mem_snapshot_spy_markers_v1(event, _mem_snapshot_seq, getpid())
+        if not rt_mem_trace_append_array(_mem_spy_fd, marker):
+            eprint "Spy phase marker append failed; markers disabled for the rest of this build"
+            _mem_spy_close()
     _mem_snapshot_seq = _mem_snapshot_seq + 1
     true
 
@@ -109,15 +112,79 @@ fn _snapshot_append(
 fn mem_snapshot_owner_v1(hir_shard_child: bool, mir_shard_child: bool) -> bool:
     not hir_shard_child and not mir_shard_child
 
+# MIR shard workers never own the parent sink (see above) but still record
+# provider_session rows, each to its own file: `<base>.shard<index>` for a
+# SIMPLE_MIR_SHARD "<index>/<count>" spec, claimed O_EXCL like the parent.
+# "" when snapshots are off, the process is not a shard, or the spec is malformed.
+fn mem_snapshot_worker_path_v1(base: text, shard_spec: text) -> text:
+    if base == "" or shard_spec == "":
+        return ""
+    val slash = shard_spec.index_of("/")
+    if slash <= 0:
+        return ""
+    val idx = shard_spec.substring(0, slash)
+    for ch in idx.chars():
+        if "0123456789".index_of(ch) < 0:
+            return ""
+    "{base}.shard{idx}"
+
+var _mem_mir_tried: bool = false
+var _mem_mir_sink: bool = false
+
+# Lazy, idempotent sink for MIR-phase rows (the HIR phase's finish closes the
+# HIR sink first, so MIR rows need their own file). Workers use
+# `<base>.shard<N>`; the owner (spec "") uses `<base>.mir`, because the parent
+# path is already claimed O_EXCL. A failed claim is NON-fatal: nothing is
+# recorded and the build continues. No-op when snapshots are off.
+fn mem_snapshot_mir_open_v1(shard_spec: text) -> bool:
+    if _mem_snapshot_fd >= 0:
+        return true
+    if _mem_mir_tried:
+        return false
+    _mem_mir_tried = true
+    val base = env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? ""
+    if base == "":
+        return false
+    val path = if shard_spec == "": "{base}.mir" else: mem_snapshot_worker_path_v1(base, shard_spec)
+    if path == "":
+        return false
+    var rc = _mem_snapshot_begin_at(path, false, "mir")
+    if rc == -2:
+        # Same-N rerun (fork respawn after kill/OOM, orchestrator retry) finds the
+        # earlier run's file: keep both, never lose rows. Cleanup owner: the
+        # evidence consumer removes <file>, <file>.mir, <file>.shard*, <file>.*.p<pid>.
+        # TODO: a persistent-shm worker has a constant pid, so job 3+ with an identical
+        # shard spec hits EEXIST again here and disables its sink; needs a per-job suffix.
+        rc = _mem_snapshot_begin_at("{path}.p{getpid()}", false, "mir")
+    if rc < 0:
+        eprint "mem snapshot MIR sink disabled: {mem_snapshot_begin_error()}"
+        return false
+    _mem_mir_sink = true
+    true
+
+# Terminal row + close for the MIR sink; true (no-op) when none was opened.
+fn mem_snapshot_mir_finish_v1() -> bool:
+    mem_snapshot_mir_finish_with_outcome_v1("mir-complete")
+
+# Also re-arms the lazy open (one MIR sink per phase run).
+fn mem_snapshot_mir_finish_with_outcome_v1(outcome: text) -> bool:
+    _mem_mir_tried = false
+    if not _mem_mir_sink:
+        return true
+    _mem_mir_sink = false
+    mem_snapshot_finish_with_outcome(outcome)
+
 # Returns 0 when disabled, 1 when safely established, -2 when the target
 # already exists (O_EXCL / ERROR_FILE_EXISTS), and -1 on other fail-closed
 # setup failure.  The runtime owner validates every writable path component
 # without following symlinks and opens an absent regular target O_EXCL,
 # O_NOFOLLOW, O_APPEND and O_CLOEXEC.
 fn mem_snapshot_begin() -> i64:
+    _mem_snapshot_begin_at(env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? "", true)
+
+fn _mem_snapshot_begin_at(path: text, claim_spy: bool, phase: text = "hir") -> i64:
     if _mem_snapshot_fd >= 0:
         return -1
-    val path = env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? ""
     if path == "":
         _mem_snapshot_enabled = false
         return 0
@@ -125,8 +192,7 @@ fn mem_snapshot_begin() -> i64:
     _mem_snapshot_failed = false
     _mem_snapshot_seq = 0
     _mem_snapshot_last_error = ""
-    _mem_spy_path = ""
-    _mem_spy_bytes = []
+    _mem_spy_close()
     _mem_snapshot_fd = rt_mem_snapshot_open(path)
     if _mem_snapshot_fd < 0:
         val open_rc = _mem_snapshot_fd
@@ -134,12 +200,12 @@ fn mem_snapshot_begin() -> i64:
         _mem_snapshot_failed = true
         _mem_snapshot_last_error = mem_snapshot_format_open_error(path, open_rc)
         return open_rc
-    _mem_spy_claim(env_get_opt("SIMPLE_SPY_TRACE_FILE") ?? "")
-    if not _snapshot_append("open", "hir", -1, "", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0):
+    if claim_spy:
+        _mem_spy_claim(env_get_opt("SIMPLE_SPY_TRACE_FILE") ?? "")
+    if not _snapshot_append("open", phase, -1, "", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0):
         val _ = rt_mem_snapshot_close(_mem_snapshot_fd)
         _mem_snapshot_fd = -1
-        _mem_spy_path = ""
-        _mem_spy_bytes = []
+        _mem_spy_close()
         _mem_snapshot_last_error = "SIMPLE_MEM_SNAPSHOT_FILE could not write initial open record: {path}"
         return -1
     1
@@ -212,7 +278,7 @@ fn mem_snapshot_finish_with_outcome(outcome: text) -> bool:
     val appended = _snapshot_append("terminal", outcome, -1, "", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     val closed = if _mem_snapshot_fd >= 0: rt_mem_snapshot_close(_mem_snapshot_fd) else: false
     _mem_snapshot_fd = -1
-    _mem_spy_flush()
+    _mem_spy_close()
     appended and closed and not _mem_snapshot_failed
 
 fn mem_snapshot_finish() -> bool:
@@ -223,7 +289,7 @@ fn mem_snapshot_abort():
         val _ = rt_mem_snapshot_close(_mem_snapshot_fd)
     _mem_snapshot_fd = -1
     _mem_snapshot_failed = true
-    _mem_spy_flush()
+    _mem_spy_close()
 
 # @allow(primitive_api) raw rt_mem_snapshot_open C ABI return code (-2 EEXIST / -1 unsafe)
 pub fn mem_snapshot_format_open_error(path: text, open_rc: i64) -> text:
@@ -238,6 +304,7 @@ pub fn mem_snapshot_begin_error() -> text:
         return "SIMPLE_MEM_SNAPSHOT_FILE already open in this process"
     return "SIMPLE_MEM_SNAPSHOT_FILE could not be established safely"
 
+export mem_snapshot_worker_path_v1, mem_snapshot_mir_open_v1, mem_snapshot_mir_finish_v1, mem_snapshot_mir_finish_with_outcome_v1
 export mem_snapshot_begin, mem_snapshot_record, mem_snapshot_finish
 export mem_snapshot_record_promotion, mem_snapshot_spy_markers_v1
 export mem_snapshot_finish_with_outcome, mem_snapshot_abort

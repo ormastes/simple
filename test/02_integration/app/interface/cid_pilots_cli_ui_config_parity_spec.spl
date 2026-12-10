@@ -1,0 +1,106 @@
+"""
+## Purpose and audience
+Integration specification and operator manual for the five section-11.1 CID pilot interface bundles (`build`, `caret_messaging`, `scv_config`, `office_calc`, `t32`) under `config/interface/pilots/`, verifying strict decoding, cross-surface validation, CLI registry alignment, A2UI op parity, and secret redaction.
+Audience: Pilot app owners (CLI/Build, Caret, SCV, Office Calc, TRACE32) and release gate reviewers on `release/1.0.0`.
+Requirements covered: REQ-CID-001, REQ-CID-007, REQ-CID-014.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/02_integration/app/interface/cid_pilots_cli_ui_config_parity_spec.spl --mode=interpreter`.
+
+## Compatibility and limitations
+Reads live committed SDN files under `config/interface/pilots/` and checks against `app.cli.command_registry`, `app.cli.help_surface_generated_data`, and `common.app_interface.contracts`.
+
+## Verification guidance and troubleshooting
+Every pilot directory must decode cleanly with zero validation errors; `caret_messaging` secret-ref fields must redact raw `secret://` handles on explain/catalog projection.
+"""
+# @req REQ-CID-001
+# @req REQ-CID-007
+# @req REQ-CID-014
+# Lifecycle: doc/01_research/local/conceptual_interface_sdn_sspec_help_config_carbon.md ; doc/03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md ; doc/04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md ; doc/05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md
+# @manual_section: cid-pilots-parity
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use std.common.structural.cid_sdn_codec_v1.{
+    cid_decode_bundle_sdn_v1, cid_validate_bundle_v1, cid_encode_summary_sdn_v1
+}
+use std.common.structural.cid_config_runtime_v1.{
+    CidConfigGroupRuntimeV1, ConfigLayerInputV1, ConfigPrecedenceLayerV1
+}
+use std.common.app_interface.contracts.{AppOpKind, app_op_name}
+use app.cli.command_registry.{
+    cli_registry_has_command_v1, cli_registry_structurally_valid_v1
+}
+use app.cli.help_surface_generated_data.{cli_surface_generated_command_names_v1}
+
+fn _opt_read(path: text) -> text:
+    if not file_exists(path):
+        return ""
+    file_read(path)
+
+fn _validate_pilot(dir: text) -> text:
+    val cid_s = file_read(dir + "/app.interface.sdn")
+    val cli_s = _opt_read(dir + "/cli.interface.sdn")
+    val ui_s = _opt_read(dir + "/ui.interface.sdn")
+    val cfg_s = _opt_read(dir + "/config.schema.sdn")
+    val bundle = cid_decode_bundle_sdn_v1(cid_s, cli_s, ui_s, cfg_s).unwrap()
+    val valid = cid_validate_bundle_v1(bundle).is_ok()
+    val summary = cid_encode_summary_sdn_v1(bundle)
+    "ok={valid};ns={bundle.cid.namespace};concepts={bundle.cid.concepts.len()};has_sdn={summary.contains(\"simple.interface/v1\")}"
+
+# @step: Validate all five §11.1 pilot SDN bundles on disk
+fn verify_all_five_pilots() -> text:
+    val b_build = _validate_pilot("config/interface/pilots/build")
+    val b_caret = _validate_pilot("config/interface/pilots/caret_messaging")
+    val b_scv = _validate_pilot("config/interface/pilots/scv_config")
+    val b_calc = _validate_pilot("config/interface/pilots/office_calc")
+    val b_t32 = _validate_pilot("config/interface/pilots/t32")
+    "build=[{b_build}];caret=[{b_caret}];scv=[{b_scv}];calc=[{b_calc}];t32=[{b_t32}]"
+
+# @step: Check CLI command registry parity, A2UI AppOpKind parity, and caret_messaging secret redaction
+fn verify_registry_and_pilot_runtime_parity() -> text:
+    val cli_valid = cli_registry_structurally_valid_v1()
+    val has_build = cli_registry_has_command_v1("build")
+    val gen_cmds = cli_surface_generated_command_names_v1()
+    val gen_has_build = gen_cmds.contains("build")
+    val op_n = app_op_name(AppOpKind.Invoke)
+
+    val cid_s = file_read("config/interface/pilots/caret_messaging/app.interface.sdn")
+    val cfg_s = file_read("config/interface/pilots/caret_messaging/config.schema.sdn")
+    val bundle = cid_decode_bundle_sdn_v1(cid_s, "", "", cfg_s).unwrap()
+    var rt = CidConfigGroupRuntimeV1.new(bundle, [])
+    var vals: Dict<text, text> = {}
+    vals["room_poll_ms"] = "250"
+    vals["auth_secret_ref"] = "secret://vault/caret/token"
+    val _l = rt.acquire_group_with_layers("caret.messaging", [ConfigLayerInputV1(layer: ConfigPrecedenceLayerV1.WorkspaceProject, values: vals, duplicate_keys: [])]).unwrap()
+    val exp_secret = rt.explain_item_sdn("caret.messaging", "caret.messaging.auth_secret_ref")
+    val exp_poll = rt.explain_item_sdn("caret.messaging", "caret.messaging.room_poll_ms")
+    "cli_valid={cli_valid};has_build={has_build};gen_build={gen_has_build};op={op_n};redacted={exp_secret.contains(\"[REDACTED:secret_ref]\")};no_leak={not exp_secret.contains(\"vault/caret\")};poll={exp_poll.contains(\"250\")}"
+
+describe "CID Pilots CLI, UI & Config Parity":
+    it "decodes and validates all five section-11.1 pilot SDN interface bundles":
+        # @req REQ-CID-001
+        # @req REQ-CID-014
+        # @capture(exec): validation summary across all 5 pilot directories
+        step("Load and strictly validate build, caret_messaging, scv_config, office_calc, and t32 pilot bundles")
+        val out = verify_all_five_pilots()
+        expect(out).to_contain("build=[ok=true;ns=simple.build") # oracle: build pilot valid
+        expect(out).to_contain("caret=[ok=true;ns=caret.messaging") # oracle: caret_messaging pilot valid
+        expect(out).to_contain("scv=[ok=true;ns=simple.scv") # oracle: scv_config pilot valid
+        expect(out).to_contain("calc=[ok=true;ns=office.calc") # oracle: office_calc pilot valid
+        expect(out).to_contain("t32=[ok=true;ns=t32.debug") # oracle: t32 pilot valid
+
+    it "verifies CLI registry parity, A2UI contract op names, and caret secret-ref redaction":
+        # @req REQ-CID-007
+        # @req REQ-CID-014
+        # @capture(exec): CLI/A2UI parity and secret redaction explain output
+        step("Cross-check command_registry, generated help surface, AppOpKind, and caret_messaging explain redaction")
+        val out = verify_registry_and_pilot_runtime_parity()
+        expect(out).to_contain("cli_valid=true") # oracle: CLI command registry valid
+        expect(out).to_contain("has_build=true") # oracle: build command registered
+        expect(out).to_contain("gen_build=true") # oracle: generated help surface matches
+        expect(out).to_contain("op=invoke") # oracle: A2UI Invoke maps canonically
+        expect(out).to_contain("redacted=true") # oracle: secret_ref redacted in explain output
+        expect(out).to_contain("no_leak=true") # oracle: raw secret handle never appears
+        expect(out).to_contain("poll=true") # oracle: non-secret poll interval preserved

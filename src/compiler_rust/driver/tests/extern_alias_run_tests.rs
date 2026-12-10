@@ -1,0 +1,233 @@
+//! Todo 1138: a body-less `@extern("runtime", "rt_x") fn alias(...)` must call
+//! `rt_x` under `simple run` too, in both the Cranelift JIT lane and the
+//! tree-walk interpreter lane (`SIMPLE_EXECUTION_MODE=interpret`), with the
+//! same rules as the seed native-build (todo 1128): the call binds the target
+//! symbol, a bodied local function of the same name wins (glob-import
+//! shadowing), and an import rename reaches the target.
+//!
+//! The tests drive the real `simple` binary. `SIMPLE_EXTERN_ALIAS_TEST_SEED=<path>`
+//! points them at another seed binary (used to record the red run).
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+fn seed() -> PathBuf {
+    std::env::var_os("SIMPLE_EXTERN_ALIAS_TEST_SEED")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_simple")))
+}
+
+fn write_files(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("extern_alias_run_{}_{tag}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    for (name, source) in files {
+        std::fs::write(dir.join(name), source).expect("source");
+    }
+    dir.join("main.spl")
+}
+
+/// Runs `main` and returns (child pid, output).
+fn run(main: &Path, interpret: bool) -> (u32, Output) {
+    let mut command = Command::new(seed());
+    command
+        .arg("run")
+        .arg(main)
+        .current_dir(main.parent().expect("dir"))
+        .env("SIMPLE_RUST_SEED_WARNING", "0")
+        .env("SIMPLE_ENGINE_RECEIPT", "1")
+        .env_remove("SIMPLE_EXECUTION_MODE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if interpret {
+        command.env("SIMPLE_EXECUTION_MODE", "interpret");
+    }
+    let child = command.spawn().expect("spawn seed");
+    let pid = child.id();
+    (pid, child.wait_with_output().expect("seed output"))
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The JIT lane must really run JIT: no splice, no whole-module demotion.
+fn assert_pure_jit(tag: &str, stderr: &str) {
+    assert!(
+        stderr.contains("engine=cranelift-jit") && stderr.contains("demoted=no") && !stderr.contains("[engine-demotion]"),
+        "{tag} jit: not a pure JIT run:\n{stderr}"
+    );
+}
+
+/// Both lanes must print `a=<the seed process's own pid>`.
+fn assert_prints_own_pid(tag: &str, files: &[(&str, &str)]) {
+    let main = write_files(tag, files);
+    for interpret in [false, true] {
+        let (pid, out) = run(&main, interpret);
+        let lane = if interpret { "interpreter" } else { "jit" };
+        let stderr = text(&out.stderr);
+        assert!(out.status.success(), "{tag} {lane}: run failed:\n{stderr}");
+        if !interpret {
+            assert_pure_jit(tag, &stderr);
+        }
+        let stdout = text(&out.stdout);
+        assert!(stdout.contains(&format!("a={pid};")), "{tag} {lane}: want a={pid};, got:\n{stdout}\n{stderr}");
+        assert!(!stdout.contains("same=false"), "{tag} {lane}: alias and target disagree:\n{stdout}");
+    }
+}
+
+#[test]
+fn bodyless_extern_alias_calls_target_in_declaring_file() {
+    let main = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64\n\nfn main():\n    val a = my_pid()\n    print \"a={a};\"\n";
+    assert_prints_own_pid("single", &[("main.spl", main)]);
+}
+
+#[test]
+fn bodyless_extern_named_and_keyword_forms_call_target() {
+    let main = "@extern(name: \"rt_getpid\")\nfn my_pid() -> i64\n\n@extern(\"runtime\", \"rt_getpid\")\nextern fn my_pid_kw() -> i64\n\nfn main():\n    val a = my_pid()\n    val b = my_pid_kw()\n    print \"a={a}; same={a == b}\"\n";
+    assert_prints_own_pid("named_kw", &[("main.spl", main)]);
+}
+
+#[test]
+fn bodyless_extern_alias_calls_target_across_import_and_rename() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64\n";
+    let main = "use defs.{my_pid}\nuse defs.{my_pid as p}\n\nfn main():\n    val a = my_pid()\n    val b = p()\n    print \"a={a}; same={a == b}\"\n";
+    assert_prints_own_pid("import", &[("defs.spl", defs), ("main.spl", main)]);
+}
+
+/// A bodied local function shadowing a glob-imported alias keeps its body.
+#[test]
+fn bodyless_extern_alias_does_not_hijack_shadowing_local_function() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64\n";
+    let main = "use defs.*\n\nfn my_pid() -> i64:\n    42\n\nfn main():\n    val a = my_pid()\n    print \"a={a};\"\n";
+    let main_path = write_files("shadow", &[("defs.spl", defs), ("main.spl", main)]);
+    for interpret in [false, true] {
+        let (_, out) = run(&main_path, interpret);
+        let stderr = text(&out.stderr);
+        assert!(out.status.success(), "interpret={interpret}: run failed:\n{stderr}");
+        if !interpret {
+            assert_pure_jit("shadow", &stderr);
+        }
+        assert!(text(&out.stdout).contains("a=42;"), "interpret={interpret}: {}\n{stderr}", text(&out.stdout));
+    }
+}
+
+/// Runs `files` in both lanes and requires `want` in stdout.
+fn assert_prints(tag: &str, files: &[(&str, &str)], want: &str) {
+    let main = write_files(tag, files);
+    for interpret in [false, true] {
+        let (_, out) = run(&main, interpret);
+        let lane = if interpret { "interpreter" } else { "jit" };
+        let stderr = text(&out.stderr);
+        assert!(out.status.success(), "{tag} {lane}: run failed:\n{stderr}");
+        if !interpret {
+            assert_pure_jit(tag, &stderr);
+        }
+        let stdout = text(&out.stdout);
+        assert!(stdout.contains(want), "{tag} {lane}: want {want}, got:\n{stdout}\n{stderr}");
+    }
+}
+
+/// The same private alias name in two modules binds each module's own target.
+#[test]
+fn same_alias_name_in_two_modules_calls_each_modules_target() {
+    let d1 = "@extern(\"runtime\", \"rt_getpid\")\nfn q() -> i64\n\npub fn one() -> i64:\n    q()\n";
+    let d2 = "@extern(\"runtime\", \"rt_time_now_unix_micros\")\nfn q() -> i64\n\npub fn two() -> i64:\n    q()\n";
+    let main = "use d1.{one}\nuse d2.{two}\n\nfn main():\n    val a = one()\n    val b = two()\n    print \"pid_small={a < 100000000}; micros_big={b > 100000000};\"\n";
+    assert_prints(
+        "collision",
+        &[("d1.spl", d1), ("d2.spl", d2), ("main.spl", main)],
+        "pid_small=true; micros_big=true;",
+    );
+}
+
+/// "A bodied local fn wins" means the CALLER's module: an unrelated module's
+/// private bodied fn of the same name must not capture an imported alias.
+#[test]
+fn unrelated_modules_bodied_fn_does_not_capture_imported_alias() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64\n";
+    let helper = "fn my_pid() -> i64:\n    42\n\npub fn h() -> i64:\n    my_pid()\n";
+    let main = "use defs.{my_pid}\nuse helper.{h}\n\nfn main():\n    val a = my_pid()\n    val b = h()\n    print \"alias_is_pid={a != 42}; helper={b};\"\n";
+    assert_prints(
+        "unrelated_shadow",
+        &[("defs.spl", defs), ("helper.spl", helper), ("main.spl", main)],
+        "alias_is_pid=true; helper=42;",
+    );
+}
+
+/// A rename-only import (`use defs.{my_pid as p}`) binds the alias even when
+/// an unrelated module has a bodied fn of the alias's own name.
+#[test]
+fn renamed_alias_import_binds_target_beside_unrelated_bodied_fn() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64\n";
+    let helper = "fn my_pid() -> i64:\n    42\n\npub fn h() -> i64:\n    my_pid()\n";
+    let main = "use defs.{my_pid as p}\nuse helper.{h}\n\nfn main():\n    val a = p()\n    val b = h()\n    print \"alias_is_pid={a != 42}; helper={b};\"\n";
+    assert_prints(
+        "rename_unrelated",
+        &[("defs.spl", defs), ("helper.spl", helper), ("main.spl", main)],
+        "alias_is_pid=true; helper=42;",
+    );
+}
+
+/// A closure binds the alias of the module that WROTE it, in both
+/// directions: d1's closure invoked from d2, and d2's closure invoked from d1.
+#[test]
+fn closure_binds_alias_of_its_defining_module() {
+    let d1 = "@extern(\"runtime\", \"rt_getpid\")\nfn q() -> i64\n\npub fn one() -> i64:\n    q()\n\npub fn mk() -> fn() -> i64:\n    \\: q()\n\npub fn call_it(f: fn() -> i64) -> i64:\n    f()\n";
+    let d2 = "use d1.{one, call_it}\n\n@extern(\"runtime\", \"rt_time_now_unix_micros\")\nfn q() -> i64\n\npub fn apply(f: fn() -> i64) -> i64:\n    f()\n\npub fn nested() -> i64:\n    val p = one()\n    val m = q()\n    if p < 100000000 and m > 100000000: 1 else: 0\n\npub fn via_d1() -> i64:\n    call_it(\\: q())\n";
+    let main = "use d1.{mk}\nuse d2.{apply, nested, via_d1}\n\nfn main():\n    val f = mk()\n    val a = apply(f)\n    val n = nested()\n    val v = via_d1()\n    print \"closure_pid={a < 100000000}; nested_ok={n}; d2_closure_in_d1_micros={v > 100000000};\"\n";
+    assert_prints(
+        "closure",
+        &[("d1.spl", d1), ("d2.spl", d2), ("main.spl", main)],
+        "closure_pid=true; nested_ok=1; d2_closure_in_d1_micros=true;",
+    );
+}
+
+/// A glob-imported pub alias binds beside an unrelated module's private
+/// same-named alias of another target.
+#[test]
+fn glob_imported_alias_binds_beside_unrelated_private_alias() {
+    let d1 = "@extern(\"runtime\", \"rt_getpid\")\npub fn q() -> i64\n";
+    let d2 = "@extern(\"runtime\", \"rt_time_now_unix_micros\")\nfn q() -> i64\n\npub fn two() -> i64:\n    q()\n";
+    let main = "use d1.*\nuse d2.{two}\n\nfn main():\n    val a = q()\n    val b = two()\n    print \"glob_pid={a < 100000000}; two_micros={b > 100000000};\"\n";
+    assert_prints(
+        "glob",
+        &[("d1.spl", d1), ("d2.spl", d2), ("main.spl", main)],
+        "glob_pid=true; two_micros=true;",
+    );
+}
+
+/// A glob import never reaches a PRIVATE alias: with `use d3.*` (pub q) and
+/// `use d1.*` (private q of another target), `q` is d3's, and d1's own calls
+/// keep d1's target.
+#[test]
+fn glob_import_skips_private_alias_of_later_glob() {
+    let d1 = "@extern(\"runtime\", \"rt_getpid\")\nfn q() -> i64\n\npub fn one() -> i64:\n    q()\n";
+    let d3 = "@extern(\"runtime\", \"rt_time_now_unix_micros\")\npub fn q() -> i64\n";
+    let main = "use d3.*\nuse d1.*\n\nfn main():\n    val a = q()\n    print \"main_q_is_d3_micros={a > 100000000}; one_pid={one() < 100000000};\"\n";
+    let main_path = write_files("privglob", &[("d1.spl", d1), ("d3.spl", d3), ("main.spl", main)]);
+    let (_, out) = run(&main_path, true);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "privglob interpreter: run failed:\n{stderr}");
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("main_q_is_d3_micros=true; one_pid=true;"),
+        "privglob interpreter: got:\n{stdout}\n{stderr}"
+    );
+}
+
+/// A glob import alone does not reach a private alias in the interpreter.
+/// (The JIT lane still does: recorded in todo 1138.)
+#[test]
+fn glob_import_alone_does_not_reach_private_alias_in_interpreter() {
+    let d1 = "@extern(\"runtime\", \"rt_getpid\")\nfn q() -> i64\n\npub fn one() -> i64:\n    q()\n";
+    let main = "use d1.*\n\nfn main():\n    val a = q()\n    print \"private_alias_reached={a > 1};\"\n";
+    let main_path = write_files("privonly", &[("d1.spl", d1), ("main.spl", main)]);
+    let (_, out) = run(&main_path, true);
+    let stdout = text(&out.stdout);
+    assert!(
+        !out.status.success() && !stdout.contains("private_alias_reached=true"),
+        "privonly interpreter: private alias reached through a glob:\n{stdout}\n{}",
+        text(&out.stderr)
+    );
+}

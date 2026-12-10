@@ -1051,6 +1051,8 @@ int64_t  rt_closure_set_capture(int64_t closure, int64_t index, int64_t value);
 int64_t  rt_closure_get_capture(int64_t closure, int64_t index);
 int64_t  rt_closure_func_ptr(int64_t closure);
 int64_t  rt_closure_set_boundary_facts(int64_t closure, int64_t facts);
+int64_t  rt_closure_release_fresh(int64_t closure);
+int64_t  rt_closure_unscoped(int64_t closure);
 int64_t  rt_closure_boundary_facts(int64_t closure);
 int64_t  rt_closure_retain(int64_t closure);
 int64_t  rt_closure_release(int64_t closure);
@@ -2102,6 +2104,7 @@ int         rt_file_clone_extents(
                     const char* destination, int64_t destination_len);
 int64_t     rt_mem_snapshot_open(const char* path, int64_t path_len);
 int         rt_mem_snapshot_append_flush(int64_t fd, const char* record, int64_t record_len);
+int         rt_mem_trace_append_bytes(int64_t fd, const uint8_t* data, int64_t len);
 int         rt_mem_snapshot_record(int64_t fd, int64_t seq,
                     const char* event, int64_t event_len,
                     const char* phase, int64_t phase_len, int64_t source_index,

@@ -927,6 +927,11 @@ impl ModuleBindings {
         ptr.map(|ptr| Cow::Borrowed(unsafe { &*ptr }))
     }
 
+    /// Owners of the whole-surface (glob) import layers, latest first.
+    pub fn layer_owners(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.layers.iter().rev().map(|layer| &layer.owner)
+    }
+
     /// Every DISTINCT binding the glob layers offer for `local_name`,
     /// latest layer first; empty when an explicit or glob-expanded `forward`
     /// entry answers the name. More than one answer means two glob imports

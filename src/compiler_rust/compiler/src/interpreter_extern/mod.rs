@@ -1651,6 +1651,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_mem_snapshot_open", file_io::rt_mem_snapshot_open);
     insert_simple!("rt_mem_snapshot_record", file_io::rt_mem_snapshot_record);
     insert_simple!("rt_mem_snapshot_close", file_io::rt_mem_snapshot_close);
+    insert_simple!("rt_mem_trace_append_array", file_io::rt_mem_trace_append_array);
     insert_simple!("rt_file_delete", native_sffi::rt_file_delete);
     insert_simple!("rt_file_exists", file_io::rt_file_exists);
     insert_simple!("rt_file_exists_probe_begin", file_io::rt_file_exists_probe_begin);
@@ -3908,6 +3909,11 @@ pub(crate) fn call_extern_function_with_values(
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
     // Diagram tracing for extern function calls
+    // A body-less `@extern("runtime", "rt_x") fn alias(...)` dispatches its
+    // link symbol (todo 1138), before the sandbox check so a deny on the real
+    // symbol cannot be sidestepped through an alias.
+    let aliased = crate::interpreter::extern_link_target(name);
+    let name = aliased.as_deref().unwrap_or(name);
     if diagram_sffi::is_diagram_enabled() {
         diagram_sffi::trace_call(name);
     }

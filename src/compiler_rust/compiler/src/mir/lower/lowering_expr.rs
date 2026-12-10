@@ -326,6 +326,21 @@ impl<'a> MirLowerer<'a> {
                     None
                 };
                 self.last_method_result = plain.clone().filter(|(_, r)| *r == reg);
+                // Todo 1125: the `MethodCallStatic` of a `T.m` summarized as
+                // returning fresh text (`BorrowSummary::returns_fresh_text`).
+                if self.block_array_release
+                    && expr_ty == TypeId::STRING
+                    && self.last_method_result.as_ref().is_some_and(|(n, _)| {
+                        self.borrow_summary.returns_fresh_text(n)
+                            && self
+                                .type_registry
+                                .and_then(|r| super::object_borrow::method_factory_key(r, expr))
+                                .as_deref()
+                                == Some(n.as_str())
+                    })
+                {
+                    self.fresh_text_call_regs.insert(reg);
+                }
                 if let Some(lent) = lent {
                     self.check_object_lend(
                         &format!("method call `.{method}`"),

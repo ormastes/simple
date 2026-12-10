@@ -1145,7 +1145,9 @@ fn aliased_extern_target(name: &str) -> Option<String> {
         crate::interpreter::owner_bindings(&current).and_then(|b| b.get(name).map(std::borrow::Cow::into_owned))?;
     for _ in 0..8 {
         if source != name && EXTERN_FUNCTIONS.with(|cell| cell.borrow().contains(source.as_str())) {
-            return Some(source);
+            // A body-less alias binds the target its DECLARING module names
+            // (todo 1138), not whatever the caller would resolve `source` to.
+            return Some(crate::interpreter::extern_link_target_of(&owner, &source).unwrap_or(source));
         }
         let (next_owner, next_source) =
             crate::interpreter::owner_bindings(&owner).and_then(|b| b.get(&source).map(std::borrow::Cow::into_owned))?;
@@ -2342,6 +2344,15 @@ pub(crate) fn evaluate_call(
                 && matches!(env.get(name.as_str()), Some(Value::Function { .. }) | Some(Value::Lambda { .. }))
         };
         phase_end(&pc::EVALCALL_NS_P1_EXTERN_CHECK, t);
+        // A body-less extern alias the calling module binds (its own, or the
+        // one its import names) beats an UNRELATED module's bodied function
+        // of the same name; the caller's own bodied function still wins
+        // inside `extern_link_target` (todo 1138).
+        if is_extern && has_local_def && !local_callable_shadows(env) {
+            if let Some(target) = crate::interpreter::extern_link_target(name) {
+                return call_extern_function(&target, args, env, functions, classes, enums, impl_methods);
+            }
+        }
         if is_extern && !has_local_def && !local_callable_shadows(env) {
             if runtime_profile::is_profiling_active() {
                 runtime_profile::record_full_call(name, None, vec![], runtime_profile::CallType::Ffi);

@@ -492,14 +492,42 @@ struct CollectedTypeError {
 
 impl Lowerer {
     /// Todo 1128 part 2: a body-less `@extern("runtime", "sym") fn alias(...)`
-    /// links `sym`, not `alias`. Record the alias so MIR renames its call and
-    /// function-value sites, and track `sym` as an extern function symbol.
+    /// links `sym`, not `alias`. Record (declaring owner, link symbol) for
+    /// every extern declaration so a call binds the alias of the CALLER's
+    /// module (`owner_scoped_extern_alias`, todo 1138), and track `sym` as an
+    /// extern function symbol carrying the alias's signature. The module-wide
+    /// `extern_link_names` map (MIR's rename of whatever the HIR did not bind)
+    /// keeps a name only while every declaration of it agrees on the target:
+    /// two modules' same-named aliases of different symbols must never be
+    /// renamed last-write-wins.
     pub(crate) fn register_extern_link_alias(&mut self, e: &ast::ExternDef) {
-        if let Some(target) = super::extern_attribute_link_target(&e.attributes) {
-            if target != e.name {
-                self.extern_fn_names.insert(target.clone());
-                self.module.extern_link_names.insert(e.name.clone(), target);
+        let target = super::extern_attribute_link_target(&e.attributes).unwrap_or_else(|| e.name.clone());
+        let owner = Self::flatten_owner_of(e.attributes.iter().map(|a| a.name.as_str()));
+        let decls = self.flatten_extern_owner_links.entry(e.name.clone()).or_default();
+        if !decls.iter().any(|(o, t)| *o == owner && *t == target) {
+            decls.push((owner, target.clone()));
+        }
+        let agreed = decls.iter().all(|(_, t)| *t == target);
+        if target == e.name {
+            if !agreed {
+                self.module.extern_link_names.remove(&e.name);
             }
+            return;
+        }
+        self.extern_fn_names.insert(target.clone());
+        if let Some(ty) = self.method_return_types.get(&e.name).copied() {
+            self.method_return_types.entry(target.clone()).or_insert(ty);
+        }
+        if let Some(ty) = self.globals.get(&e.name).copied() {
+            self.globals.entry(target.clone()).or_insert(ty);
+        }
+        if let Some(params) = self.module.extern_param_types.get(&e.name).cloned() {
+            self.module.extern_param_types.entry(target.clone()).or_insert(params);
+        }
+        if agreed {
+            self.module.extern_link_names.insert(e.name.clone(), target);
+        } else {
+            self.module.extern_link_names.remove(&e.name);
         }
     }
 

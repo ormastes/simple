@@ -20,6 +20,7 @@ Configuration files for build, test, packaging, and tooling.
 | `dl.config.sdn` | Deep learning configuration |
 | `doc_coverage.sdn` | Documentation coverage configuration |
 | `host` | Host config: versioned key schema `host_config.sdn` (values commented; users override in `~/.config/simple/host.sdn`) + legacy per-host `<hostname>.sdn` |
+| `interface` | Conceptual Interface Definition (`CID`) pilot contracts, concrete CLI/UI/config surface overlays, and SSpec help manifests |
 | `docker-compose.test.yml` | Docker test compose |
 | `docker-compose.yml` | Docker compose |
 | `log_opt` | Toolchain build-log optimizer plugin descriptors |

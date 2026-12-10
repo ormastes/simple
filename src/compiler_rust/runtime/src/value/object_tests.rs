@@ -860,3 +860,35 @@ fn closure_boundary_facts_round_trip_and_default_zero() {
     assert_eq!(rt_closure_boundary_facts(RuntimeValue::from_int(5)), 0);
     assert_eq!(rt_closure_boundary_facts(RuntimeValue::from_float(0.25)), 0);
 }
+
+#[test]
+fn closure_release_fresh_frees_only_an_unpinned_registered_closure() {
+    use super::{rt_closure_release, rt_closure_release_fresh, rt_closure_retain};
+    let closure = rt_closure_new(test_closure_func as *const u8, 2);
+    assert_eq!(rt_closure_release_fresh(closure), 1);
+    // Unregistered by the first release (the live count is process-wide and
+    // other tests run in parallel, so the registry refusal is the witness).
+    assert_eq!(rt_closure_release_fresh(closure), 0, "a second release is refused");
+    // A pinned closure belongs to its consumer.
+    let pinned = rt_closure_new(test_closure_func as *const u8, 0);
+    assert_eq!(rt_closure_retain(pinned), 1);
+    assert_eq!(rt_closure_release_fresh(pinned), 0);
+    assert_eq!(rt_closure_func_ptr(pinned), test_closure_func as *const u8, "still alive");
+    rt_closure_release(pinned);
+    // Not a closure: refused.
+    assert_eq!(rt_closure_release_fresh(RuntimeValue::from_int(5)), 0);
+    assert_eq!(rt_closure_release_fresh(RuntimeValue::from_float(0.5)), 0);
+}
+
+#[test]
+fn closure_unscoped_answers_zero_for_a_scope_owned_closure() {
+    use super::rt_closure_unscoped;
+    use crate::value::collections::{rt_transient_array_scope_begin, rt_transient_array_scope_end};
+    let free = rt_closure_new(test_closure_func as *const u8, 0);
+    assert_eq!(rt_closure_unscoped(free), 1);
+    assert!(rt_transient_array_scope_begin());
+    let scoped = rt_closure_new(test_closure_func as *const u8, 0);
+    assert_eq!(rt_closure_unscoped(scoped), 0, "the scope owns it and frees it at its end");
+    assert!(rt_transient_array_scope_end());
+    assert_eq!(rt_closure_unscoped(RuntimeValue::from_int(3)), 0);
+}
