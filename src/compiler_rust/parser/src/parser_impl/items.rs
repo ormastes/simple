@@ -718,8 +718,11 @@ impl<'a> Parser<'a> {
         match &self.current.kind {
             TokenKind::Fn | TokenKind::Kernel | TokenKind::Gen => {
                 let mut node = self.parse_function_with_attrs(vec![], attributes)?;
-                if let Node::Function(ref mut f) = node {
-                    f.visibility = visibility;
+                match node {
+                    Node::Function(ref mut f) => f.visibility = visibility,
+                    // `@extern(...) pub fn` body-less alias (todo 1138).
+                    Node::Extern(ref mut e) => e.visibility = visibility,
+                    _ => {}
                 }
                 Ok(node)
             }

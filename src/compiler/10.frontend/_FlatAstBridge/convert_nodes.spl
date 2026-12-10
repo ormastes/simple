@@ -2658,6 +2658,8 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
         error_binding: contract_error_binding,
         proof_uses: contract_proof_uses
     )
+    var extern_link_target = ""
+    var extern_seen = false
     var fn_attributes: [Attribute] = []
     # Asm-embedding contract (design A.2): rebuild the placement attributes
     # the parser recorded as raw spellings ("naked|section(.text.boot)|align(16)|global").
@@ -2672,6 +2674,13 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
                 continue
             val attr_name = spelling[0:paren]
             val raw_arg = spelling[paren + 1:spelling.len() - 1]
+            if attr_name == "extern":
+                # The FIRST `@extern` decides, as in the seed's
+                # `extern_attribute_link_target`.
+                if not extern_seen:
+                    extern_seen = true
+                    extern_link_target = flat_extern_link_target_v1(raw_arg)
+                continue
             if attr_name == "simd":
                 fn_attributes.push(flat_simd_attribute_v1(raw_arg, span))
             elif attr_name == "align":
@@ -2767,6 +2776,14 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
             for clocked_name in clocked_names:
                 clocked_args.push(Expr(kind: ExprKind.Ident(clocked_name), span: span))
             fn_attributes.push(Attribute(name: "clocked", args: clocked_args, span: span))
+    # Todo 1138: a body-less `@extern("runtime", "rt_x") fn alias(...)` is an
+    # extern whose calls bind `rt_x` (the Rust seed rule, todo 1128). A bodied
+    # `@extern` keeps its body here. Body-less is the PARSED body (no `:` and
+    # no indented block), not the converted statements, which can be empty
+    # for a bodied declaration.
+    val is_extern_alias = extern_link_target != "" and body_len == 0
+    if is_extern_alias:
+        fn_attributes.push(Attribute(name: "extern_link", args: [Expr(kind: ExprKind.StringLit(extern_link_target, None), span: span)], span: span))
     val converted: ParserFunction = parser_function_new(
         name,
         fn_type_params,
@@ -2782,7 +2799,7 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
         false,
         decl_get_is_comptime(idx),
         decl_get_is_gpu_kernel(idx) != 0,
-        false,
+        is_extern_alias,
         fn_attributes,
         false,
         "",
@@ -2792,6 +2809,49 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
     if flat_bridge_bootstrap_enabled() and flat_bridge_trace_enabled():
         eprint("[flat-bridge] fn:done {name}")
     converted
+
+# Todo 1138: the link symbol a recorded `extern(...)` spelling names, or "".
+# The parser records string tokens unquoted (`extern(runtime,rt_x)`,
+# `extern(name:rt_x)`). Same rule as the Rust seed extern_attribute_link_target:
+# a leading ABI kind other than runtime/c/C is not a runtime binding; `name:`
+# wins, else the second positional argument after a runtime/c/C kind.
+fn flat_extern_link_target_v1(raw: text) -> text:
+    var pieces: [text] = []
+    for piece in raw.split(","):
+        var cleaned = piece.trim()
+        if cleaned.byte_len() >= 2:
+            val first_ch = cleaned.substring(0, 1)
+            val last_ch = cleaned.substring(cleaned.byte_len() - 1, cleaned.byte_len())
+            if first_ch == "\"" and last_ch == "\"":
+                cleaned = cleaned.substring(1, cleaned.byte_len() - 1)
+        pieces.push(cleaned)
+    if pieces.len() == 0:
+        return ""
+    val kind = if pieces[0].index_of(":") >= 0: "" else: pieces[0]
+    if kind != "" and kind != "runtime" and kind != "c" and kind != "C":
+        return ""
+    for piece in pieces:
+        if piece.starts_with("name:"):
+            return piece.substring(5, piece.byte_len()).trim()
+    if kind != "" and pieces.len() >= 2 and pieces[1].index_of(":") < 0:
+        return pieces[1]
+    ""
+
+# Todo 1138: `@extern("runtime", "rt_x") extern fn alias(...)` carries its link
+# symbol as an `extern_link` attribute, as the body-less `fn` form does.
+fn flat_extern_link_attributes_v1(idx: i64, span: Span) -> [Attribute]:
+    var out: [Attribute] = []
+    val placement = decl_get_asm_placement(idx)
+    if placement == "":
+        return out
+    for spelling in placement.split("|"):
+        if spelling.starts_with("extern(") and spelling.ends_with(")"):
+            val target = flat_extern_link_target_v1(spelling[7:spelling.len() - 1])
+            if target != "":
+                out.push(Attribute(name: "extern_link", args: [Expr(kind: ExprKind.StringLit(target, None), span: span)], span: span))
+            # First `@extern` decides, as in the seed.
+            return out
+    out
 
 # Decode modes in the same argument representation used by parse_function_attrs.
 fn flat_simd_attribute_v1(raw: text, span: Span) -> Attribute:
@@ -2937,7 +2997,7 @@ fn convert_decl_extern_fn(idx: i64) -> ParserFunction:
         false,
         false,
         true,
-        [],
+        flat_extern_link_attributes_v1(idx, span),
         false,
         "",
         contract_block_empty(),
