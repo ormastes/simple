@@ -8,7 +8,7 @@ use app.io.mod (cwd, dir_create, file_read, file_write, file_exists, file_delete
 use app.scv.db.local_store.{db_store_read, db_store_read_accounted, db_store_commit, db_store_commit_held, db_local_path_scope}
 use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
-use std.scv.sj_capsule.{scv_sj_lease_acquire, scv_sj_lease_release, scv_sj_lease_is_held}
+use std.scv.sj_capsule.{scv_sj_lease_begin, scv_sj_lease_finish, scv_sj_lease_is_held}
 
 fn setup_item2_store() -> text:
     val nonce = random_hex(8) ?? ""
@@ -22,13 +22,13 @@ describe "SJ-owned distributed database local generation store":
         val root = setup_item2_store()
         val transaction = sha256_text("held-retention")
         expect(db_store_commit_held(root, "owner", "", transaction, "pending", "retention").code).to_equal("SCVDB_STORE_LEASE_IDENTITY")
-        expect(scv_sj_lease_acquire(root, "owner").starts_with("ok:")).to_be(true)
+        val generation = scv_sj_lease_begin(root, "owner").unwrap()
         expect(db_store_commit_held(root, "forged", "", transaction, "pending", "retention").code).to_equal("SCVDB_STORE_LEASE_IDENTITY")
-        val written = db_store_commit_held(root, "owner", "", transaction, "pending", "retention")
+        val written = db_store_commit_held(root, generation, "", transaction, "pending", "retention")
         expect(written.code).to_equal("ok")
         expect(db_store_read(root, "retention").state).to_equal("pending")
         expect(scv_sj_lease_is_held(root)).to_be(true)
-        expect(scv_sj_lease_release(root, "owner").starts_with("ok:")).to_be(true)
+        expect(scv_sj_lease_finish(root, generation).is_ok()).to_be(true)
 
     it "admits an OS-resolved root and rejects missing, traversal and noncanonical scopes":
         val root = setup_item2_store()
@@ -50,9 +50,9 @@ describe "SJ-owned distributed database local generation store":
         expect(db_store_read(root, "bridge").state).to_equal("pending")
         expect(db_store_read(root, "ci").state).to_equal("cursor")
         expect(db_store_read(root, "../escape").code).to_equal("SCVDB_STORE_CHANNEL")
-        expect(scv_sj_lease_acquire(root, "other-owner").starts_with("ok:")).to_be(true)
+        val generation = scv_sj_lease_begin(root, "other-owner").unwrap()
         expect(db_store_commit(root, bridge.head, sha256_text("lease-attempt"), "sent", "bridge").code).to_equal("SCVDB_STORE_BUSY")
-        expect(scv_sj_lease_release(root, "other-owner").starts_with("ok:")).to_be(true)
+        expect(scv_sj_lease_finish(root, generation).is_ok()).to_be(true)
 
     it "reopens one complete multiline generation and keeps its parent image":
         step("Publish a complete local image through the SJ writer boundary")
@@ -95,11 +95,11 @@ describe "SJ-owned distributed database local generation store":
     it "respects an existing SJ writer lease and never releases another owner":
         step("Hold the repository lease while a database writer attempts publication")
         val root = setup_item2_store()
-        expect(scv_sj_lease_acquire(root, "other-writer").starts_with("ok:")).to_be(true)
+        val generation = scv_sj_lease_begin(root, "other-writer").unwrap()
         expect(db_store_commit(root, "", sha256_text("blocked"), "state").code).to_equal("SCVDB_STORE_BUSY")
         expect(scv_sj_lease_is_held(root)).to_be(true)
         expect(db_store_read(root).code).to_equal("empty")
-        expect(scv_sj_lease_release(root, "other-writer").starts_with("ok:")).to_be(true)
+        expect(scv_sj_lease_finish(root, generation).is_ok()).to_be(true)
 
     it "detects immutable-image tampering and malformed pointers on reopen":
         step("Modify a persisted image without changing its content-addressed name")

@@ -1,0 +1,72 @@
+#!/bin/bash
+set -eu
+[ "$#" -eq 1 ] && [ -x "$1" ] || exit 90
+probe=$(realpath -- "$1")
+umask 077
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/wiki-git-page.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir "$scratch/wiki-root" "$scratch/wiki-sha1-root" "$scratch/scratch-parent" "$scratch/bad-env"
+repo_git() {
+    /usr/bin/env -i PATH=/usr/bin:/bin HOME=/dev/null XDG_CONFIG_HOME=/dev/null \
+        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+        /usr/bin/git -c user.name=Fixture -c user.email=fixture@invalid \
+        -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"
+}
+
+repo_git init -q --bare --object-format=sha256 "$scratch/wiki.git"
+blob_v0=$(printf '# V0\n' | repo_git --git-dir="$scratch/wiki.git" hash-object -w --stdin)
+blob_sym=$(printf 'secret.md' | repo_git --git-dir="$scratch/wiki.git" hash-object -w --stdin)
+tree_v0=$(printf '100644 blob %s\tguide.md\n120000 blob %s\tlink.md\n' "$blob_v0" "$blob_sym" | repo_git --git-dir="$scratch/wiki.git" mktree)
+c0=$(repo_git --git-dir="$scratch/wiki.git" commit-tree "$tree_v0" -m "init v0")
+repo_git --git-dir="$scratch/wiki.git" update-ref refs/heads/wiki "$c0"
+
+repo_git init -q --bare --object-format=sha1 "$scratch/wiki-sha1.git"
+blob_s1=$(printf '# Init\n' | repo_git --git-dir="$scratch/wiki-sha1.git" hash-object -w --stdin)
+tree_s1=$(printf '100644 blob %s\tsha1.md\n' "$blob_s1" | repo_git --git-dir="$scratch/wiki-sha1.git" mktree)
+c0_sha1=$(repo_git --git-dir="$scratch/wiki-sha1.git" commit-tree "$tree_s1" -m "init sha1")
+repo_git --git-dir="$scratch/wiki-sha1.git" update-ref refs/heads/wiki "$c0_sha1"
+
+GIT_DIR="$scratch/bad-env" "$probe" "$scratch" "$c0" "$c0_sha1" single
+c2=$(cat "$scratch/c2.oid")
+
+# Launch two concurrent native processes attempting CAS publication from c2
+GIT_DIR="$scratch/bad-env" "$probe" "$scratch" "$c2" "A" race &
+pid_a=$!
+GIT_DIR="$scratch/bad-env" "$probe" "$scratch" "$c2" "B" race &
+pid_b=$!
+rc_a=0; wait "$pid_a" || rc_a=$?
+rc_b=0; wait "$pid_b" || rc_b=$?
+[ "$rc_a" -eq 0 ] && [ "$rc_b" -eq 0 ] || { echo "FAIL worker exit rc_a=$rc_a rc_b=$rc_b"; exit 70; }
+
+res_a=$(cat "$scratch/race-A.out")
+res_b=$(cat "$scratch/race-B.out")
+winner_oid=""
+winner_tag=""
+case "$res_a" in
+    published:*)
+        winner_oid=${res_a#published:}
+        winner_tag="A"
+        case "$res_b" in
+            conflict:*) ;;
+            *) echo "FAIL expected conflict for B, got $res_b"; exit 71 ;;
+        esac
+        ;;
+    conflict:*)
+        case "$res_b" in
+            published:*)
+                winner_oid=${res_b#published:}
+                winner_tag="B"
+                ;;
+            *) echo "FAIL expected winner for B, got $res_b"; exit 72 ;;
+        esac
+        ;;
+    *) echo "FAIL unexpected result for A: $res_a"; exit 73 ;;
+esac
+
+[ -n "$winner_oid" ] || exit 74
+[ "$(repo_git --git-dir="$scratch/wiki.git" rev-parse refs/heads/wiki)" = "$winner_oid" ] || exit 75
+[ ! -e "$scratch/wiki.git/index" ] || exit 76
+[ "$(ls -A "$scratch/wiki-root" | wc -l)" -eq 0 ] || exit 77
+repo_git --git-dir="$scratch/wiki.git" fsck --strict >/dev/null
+"$probe" "$scratch" "$winner_oid" "$winner_tag" verify-race
+printf 'PASS concurrent two-process CAS winner=%s oid=%s fsck=clean\n' "$winner_tag" "$winner_oid"

@@ -1,0 +1,241 @@
+# reason: DAP variablesReference/frameId values and broker incarnations are protocol integers.
+#![allow(primitive_api)]
+# DAP over the debug broker (plan row R10), the part that needs no stdio server:
+#  - handle epochs: every frameId/variablesReference the adapter issues carries the epoch of the
+#    stop it describes; a resume/step, or a live observation at a new stop generation, bumps the
+#    epoch so every older handle is stale (DAP: handles are only valid until the next resume).
+#    Ids are never reused across epochs.
+#  - a retained client record (daemon, sid, incarnation, stop generation, epoch, issued count)
+#    persisted between CLI calls, so a second `simple dap` call reuses the live broker session.
+#  - the inferior proof: live capabilities are advertised only after the broker owner accepted the
+#    launch and replied with a session.
+# Wired: `simple dap broker <launch|capabilities|frames|variables|continue|next>` (main.spl)
+# drives dap_broker_cli_v1; the client record lives at <root>/dap_client between CLI calls.
+# `launch` goes through the debug broker owner (daemon "dap", same owner/transport as
+# `simple debug --bg`) and stores the reply's qualified sid + owner incarnation. frames/variables
+# observe the live session; continue/next send a broker resume/step carrying a fresh request id,
+# the stored incarnation and the live stop generation (stale-stop guard).
+use std.io_runtime.{file_exists, read_file_text, file_delete, mkdir_p}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.io_runtime.{getpid, time_now_unix_micros}
+use std.common.debug.contracts_v1.{debug_wire_v1}
+use std.daemon_sdk.lock.{is_daemon_running}
+use app.debug_broker.state.{SessionRecordV1}
+use app.debug_broker.protocol_v1.{BrokerStatusV1, BrokerReplyV1, BrokerRequestV1, broker_request_v1}
+use app.debug_broker.registry.{registry_root}
+use app.debug_broker.transport.{broker_config, broker_call}
+use app.cli_debug.debug_bg_cli_v1.{debug_bg_args_default_v1, debug_launch_request_v1, debug_mutation_request_v1, debug_ensure_owner_v1}
+
+val HANDLES_PER_EPOCH: i64 = 1000000
+
+pub struct DapBrokerClientV1:
+    daemon: text
+    sid: text
+    incarnation: i64
+    epoch: i64
+    issued: i64
+    stop_gen: i64 = 0
+
+pub struct DapIssuedV1:
+    client: DapBrokerClientV1
+    handle: i64
+
+pub fn dap_client_new_v1(daemon: text, sid: text, incarnation: i64) -> DapBrokerClientV1:
+    DapBrokerClientV1(daemon: daemon, sid: sid, incarnation: incarnation, epoch: 1, issued: 0, stop_gen: 0)
+
+# Issue the next handle of the current epoch (epoch * 1_000_000 + 1-based index; 0 is never valid).
+pub fn dap_handles_issue_v1(c: DapBrokerClientV1) -> DapIssuedV1:
+    val n = c.issued + 1
+    val next = DapBrokerClientV1(daemon: c.daemon, sid: c.sid, incarnation: c.incarnation, epoch: c.epoch, issued: n, stop_gen: c.stop_gen)
+    DapIssuedV1(client: next, handle: c.epoch * HANDLES_PER_EPOCH + n)
+
+pub fn dap_handle_valid_v1(c: DapBrokerClientV1, handle: i64) -> bool:
+    if handle <= 0:
+        return false
+    val n = handle % HANDLES_PER_EPOCH
+    handle / HANDLES_PER_EPOCH == c.epoch and n >= 1 and n <= c.issued
+
+# resume / step / continue: every handle issued so far is stale.
+pub fn dap_client_on_resume_v1(c: DapBrokerClientV1) -> DapBrokerClientV1:
+    DapBrokerClientV1(daemon: c.daemon, sid: c.sid, incarnation: c.incarnation, epoch: c.epoch + 1, issued: 0, stop_gen: c.stop_gen)
+
+pub fn dap_client_save_v1(path: text, c: DapBrokerClientV1) -> bool:
+    file_atomic_write(path, "daemon={c.daemon}\nsid={c.sid}\nincarnation={c.incarnation}\nepoch={c.epoch}\nissued={c.issued}\nstop_gen={c.stop_gen}\n")
+
+pub fn dap_client_load_v1(path: text) -> Option<DapBrokerClientV1>:
+    if not file_exists(path):
+        return None
+    var f: {text: text} = {}
+    for line in read_file_text(path).split("\n"):
+        val i = line.index_of("=")
+        if i > 0:
+            f[line.substring(0, i)] = line.substring(i + 1)
+    val daemon = f["daemon"] ?? ""
+    val sid = f["sid"] ?? ""
+    val incarnation = (f["incarnation"] ?? "").to_int()
+    val epoch = (f["epoch"] ?? "").to_int()
+    val issued = (f["issued"] ?? "").to_int()
+    val stop_gen = (f["stop_gen"] ?? "0").to_int()
+    if daemon == "" or sid == "" or incarnation.is_none() or epoch.is_none() or issued.is_none() or stop_gen.is_none():
+        return None
+    Some(DapBrokerClientV1(daemon: daemon, sid: sid, incarnation: incarnation ?? 0, epoch: epoch ?? 1, issued: issued ?? 0, stop_gen: stop_gen ?? 0))
+
+# The launch reply names the live session: store its qualified sid, owner incarnation and stop gen.
+pub fn dap_client_from_launch_reply_v1(reply: BrokerReplyV1) -> Result<DapBrokerClientV1, text>:
+    match reply.status:
+        case BrokerStatusV1.Ok:
+            pass
+        case _:
+            return Err("broker refused launch: {reply.reason}")
+    match reply.record:
+        case None:
+            Err("broker launch reply carried no session")
+        case Some(r):
+            Ok(DapBrokerClientV1(daemon: r.id.daemon.value, sid: r.id.sid, incarnation: r.id.incarnation,
+                epoch: 1, issued: 0, stop_gen: r.stop_generation))
+
+# A live observation at another stop generation means the target moved: older handles are stale.
+pub fn dap_client_on_observe_v1(c: DapBrokerClientV1, live: SessionRecordV1) -> DapBrokerClientV1:
+    if live.stop_generation == c.stop_gen:
+        return c
+    DapBrokerClientV1(daemon: c.daemon, sid: c.sid, incarnation: c.incarnation, epoch: c.epoch + 1, issued: 0,
+        stop_gen: live.stop_generation)
+
+# continue -> resume, next -> step; guarded by request id, the session's owner incarnation and the
+# live stop generation. A session of another owner incarnation is never resumed.
+pub fn dap_resume_request_v1(c: DapBrokerClientV1, cmd: text, live: SessionRecordV1, rid: text) -> Result<BrokerRequestV1, text>:
+    if live.id.incarnation != c.incarnation:
+        return Err("session {c.daemon}/{c.sid} belongs to owner incarnation {c.incarnation}, live is {live.id.incarnation}")
+    val op = if cmd == "next": "step" else: "resume"
+    Ok(debug_mutation_request_v1(op, c.daemon, c.sid, c.incarnation, live.stop_generation, rid))
+
+# Live capabilities exist only with a proven inferior.
+pub fn dap_live_capabilities_v1(proven: bool, base: [text]) -> [text]:
+    if proven:
+        return base
+    []
+
+val DAP_BASE_CAPABILITIES: [text] = ["supportsConfigurationDoneRequest", "supportsEvaluateForHovers"]
+val DAP_DAEMON: text = "dap"
+
+pub struct DapCliOutV1:
+    code: i64
+    lines: [text]
+
+fn dap_out(code: i64, lines: [text]) -> DapCliOutV1:
+    DapCliOutV1(code: code, lines: lines)
+
+fn dap_record_path(root: text) -> text:
+    "{root}/dap_client"
+
+# Unique per invocation and per call; never reused for a retry.
+fn dap_rid(op: text) -> text:
+    "dap-{getpid()}-{time_now_unix_micros()}-{op}"
+
+fn dap_caps_line(proven: bool) -> text:
+    val caps = dap_live_capabilities_v1(proven, DAP_BASE_CAPABILITIES)
+    if caps.len() == 0:
+        return "capabilities: none (no proven inferior; run `simple dap broker launch <program>`)"
+    val joined = caps.join(",")
+    "capabilities: {joined}"
+
+fn reply_is_ok(r: BrokerReplyV1) -> bool:
+    match r.status:
+        case BrokerStatusV1.Ok: true
+        case _: false
+
+# Observe the recorded session on its live broker owner.
+fn dap_observe(c: DapBrokerClientV1) -> Result<SessionRecordV1, text>:
+    val cfg = broker_config(registry_root(), c.daemon)
+    if not is_daemon_running(cfg.lock_path):
+        return Err("no live broker owner for daemon {c.daemon}")
+    val rid = dap_rid("observe")
+    val req = broker_request_v1(rid, "observe", c.daemon, c.sid, c.incarnation, "", 0, 0, 1000,
+        debug_wire_v1(rid, "{c.daemon}/{c.sid}", "control", "debug", "observe", "text", ""))
+    val reply = broker_call(cfg, req, 11000)
+    if not reply_is_ok(reply):
+        return Err("observe {c.daemon}/{c.sid}: {reply.reason}")
+    match reply.record:
+        case None: Err("observe {c.daemon}/{c.sid}: no session record")
+        case Some(r): Ok(r)
+
+# Launch through the broker owner (found live or spawned), exactly like `simple debug --bg`.
+fn dap_launch_live(argv: [text]) -> Result<DapBrokerClientV1, text>:
+    val root = registry_root()
+    val owner = debug_ensure_owner_v1(root, DAP_DAEMON)
+    if owner.is_err():
+        return Err(owner.unwrap_err())
+    var a = debug_bg_args_default_v1()
+    a.program = argv[0]
+    var rest: [text] = []
+    var i = 1
+    while i < argv.len():
+        rest.push(argv[i])
+        i = i + 1
+    a.run_args = rest
+    val req = debug_launch_request_v1(a, DAP_DAEMON, dap_rid("launch"))
+    dap_client_from_launch_reply_v1(broker_call(broker_config(root, DAP_DAEMON), req, 30000))
+
+# `simple dap broker ...`: each call is a separate process; the client record carries the live
+# broker session (daemon, sid, incarnation, stop generation) and the handle epoch between them.
+pub fn dap_broker_cli_v1(args: [text], root: text) -> DapCliOutV1:
+    if args.len() == 0:
+        return dap_out(2, ["usage: simple dap broker <launch <program> [args]|capabilities|frames|variables <handle>|continue|next>"])
+    val cmd = args[0]
+    val rec = dap_record_path(root)
+    if cmd == "launch":
+        if args.len() < 2:
+            return dap_out(2, ["usage: simple dap broker launch <program> [args]"])
+        var argv: [text] = []
+        var i = 1
+        while i < args.len():
+            argv.push(args[i])
+            i = i + 1
+        mkdir_p(root)
+        if file_exists(rec):
+            file_delete(rec)
+        match dap_launch_live(argv):
+            case Err(e):
+                return dap_out(1, ["error: inferior not proven: {e}", dap_caps_line(false)])
+            case Ok(c):
+                if not dap_client_save_v1(rec, c):
+                    return dap_out(1, ["error: cannot save client record {rec}", dap_caps_line(false)])
+                return dap_out(0, ["proven {c.daemon}/{c.sid} incarnation {c.incarnation} stop {c.stop_gen}", dap_caps_line(true)])
+    val loaded = dap_client_load_v1(rec)
+    if cmd == "capabilities":
+        return dap_out(0, [dap_caps_line(loaded.is_some())])
+    if cmd != "frames" and cmd != "variables" and cmd != "continue" and cmd != "next":
+        return dap_out(2, ["error: unknown dap broker command {cmd}"])
+    if loaded.is_none():
+        return dap_out(1, ["error: no DAP session; run `simple dap broker launch <program>`"])
+    if cmd == "variables" and args.len() < 2:
+        return dap_out(2, ["usage: simple dap broker variables <handle>"])
+    val c0 = loaded.unwrap()
+    val live_r = dap_observe(c0)
+    if live_r.is_err():
+        return dap_out(1, ["error: {live_r.unwrap_err()}"])
+    val live = live_r.unwrap()
+    val c = dap_client_on_observe_v1(c0, live)
+    if cmd == "continue" or cmd == "next":
+        val req_r = dap_resume_request_v1(c, cmd, live, dap_rid(cmd))
+        if req_r.is_err():
+            return dap_out(1, ["error: {req_r.unwrap_err()}"])
+        val req = req_r.unwrap()
+        val reply = broker_call(broker_config(registry_root(), c.daemon), req, 15000)
+        if not reply_is_ok(reply):
+            return dap_out(1, ["error: {cmd} {c.daemon}/{c.sid}: {reply.reason}"])
+        val next = dap_client_on_resume_v1(c)
+        if not dap_client_save_v1(rec, next):
+            return dap_out(1, ["error: cannot save client record {rec}"])
+        return dap_out(0, ["{cmd}: {req.op} sent to {c.daemon}/{c.sid} at stop {live.stop_generation}; handles invalidated (epoch {next.epoch})"])
+    if cmd == "frames":
+        val issued = dap_handles_issue_v1(c)
+        if not dap_client_save_v1(rec, issued.client):
+            return dap_out(1, ["error: cannot save client record {rec}"])
+        return dap_out(0, ["frame {issued.handle} stop {live.stop_generation}"])
+    if not dap_client_save_v1(rec, c):
+        return dap_out(1, ["error: cannot save client record {rec}"])
+    val h = args[1].to_int()
+    if h.is_none() or not dap_handle_valid_v1(c, h ?? 0):
+        return dap_out(1, ["error: stale handle {args[1]} (epoch {c.epoch}); request frames again"])
+    dap_out(0, ["variables {args[1]}: valid at stop {live.stop_generation} (epoch {c.epoch})"])

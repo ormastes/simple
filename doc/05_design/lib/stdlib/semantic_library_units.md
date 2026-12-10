@@ -18,11 +18,31 @@ through 549 import lines (§3); the DAG exists only after stage 1.
 ## 1. What was measured
 
 Import graph of `src/lib`, from every `use` / `import` / `export use` / `pub use`
-line (27,597 lines), resolved to files with the rules of
-`99.loader/module_resolver/resolution.spl`: `std.` / `lib.` prefix stripped,
+line (27,597 lines), resolved to files: `std.` / `lib.` prefix stripped,
 `src/lib/<path>` first, then the tiers; longest file match
 (`X.spl`, `X/__init__.spl`, `X/mod.spl`); relative and sibling imports resolved
 against the importer. Tools: `grep` + `awk` only.
+
+**Correction (2026-12-10, Stage 0 review).** That reading missed four line
+forms the parser also turns into a `decl_use_import`, and its search order is
+not the compiler's. The Stage 0 checker reads them all and follows
+`resolution.spl` `resolve()`:
+
+- forms: `use lazy M`; `from M import {..}`; `export A, B from M`,
+  `export * from M`, `export {..} from M` (and a closing `} from M`),
+  `export M.{..}` (a dotless `M` of an export form is a sibling,
+  `parser_decls_use.spl`); `mod X` / `pub mod X`, the child `.X`
+  (`_ParserDecls/enum_module_body.spl`). `export M.*` is an export list, not an
+  import;
+- order: the importer's directory first, then `src/lib`, then the tiers in
+  `TIER_PRECEDENCE` (`resolution.spl:715`: nogc_async_mut, nogc_sync_mut,
+  nogc_async_immut, common, gc_async_mut, nogc_async_mut_noalloc);
+  `X/__init__.spl` before `X.spl`; no `X/mod.spl` candidate (the resolver has
+  none).
+
+At `7b94b2a478b` this gives 28,043 import lines, **572** back edges (not 549)
+and **348** upward imports (not 347). The tables of §2-§4 keep the 549-edge
+measurement; Stage 1 works from the checker's baseline.
 
 | Fact | Value |
 |---|---|
@@ -372,10 +392,19 @@ gain; 4-6 block correctness of a split build.
    so either the manifest gains an explicit source list, or the files move so
    that each unit is one directory (§7, decision 1). In both cases a nested
    manifest's files must be subtracted from its parent.
+   *Status 2026-12-10:* implemented as `project.source_paths` (decision 1(a));
+   `library_unit_source_files_v1` subtracts nested manifests and the paths
+   they list (`library_unit_source_list_v1_spec`).
 5. **Unit-aware module resolution.** 3,088 tier-less imports resolve by a tier
    search order that is written four ways in five places (§1). Per-unit builds need one
    order, and an import that resolves outside the importer's declared
    dependencies must be an error, not a silent pick.
+   *Status 2026-12-10:* one order, `SOURCE_ROOT_STD_FAMILY_ORDER_V1`
+   (`00.common/source_root_resolution.spl`; seed `STDLIB_FAMILY_SEARCH_ORDER`).
+   At this base the five sites already agreed in content; they now read one
+   definition. The admission rule (`library_unit_resolve_v1.spl`, direct
+   dependencies only) runs in the three closure walks and is inert until a
+   unit lists its sources (`library_unit_import_resolve_wiring_spec`).
 6. **Family selection inside a unit.** 41 of the 54 units hold both `gc_*` and
    `nogc_*` modules. No-GC target presets (for example the wasm32-wasi preset,
    `target_presets.spl:166`) set `allowed_families` to
@@ -433,7 +462,38 @@ The compiler (`src/compiler`, 2,968 files) and the app (`src/app`, 4,062
 files) need the same treatment before Stage 3 can pass; their numbered layers
 and sub-apps are the natural units. That partition is not part of this design.
 
-## 7. Open owner decisions
+## 7. Owner decisions
+
+**Answered 2026-12-10.** The owner chose the recommended option on all seven:
+
+1. Source sets are manifest lists (a): no file moves, the tiers stay.
+2. The lib parts that import app or compiler code (`debug`, `scv`, `lsp`,
+   `dap`, `test_runner`, `mcp`, `gpu_lane`) leave `src/lib` and live with
+   their apps.
+3. One archive per family per unit.
+4. The `gc_sync_mut` facades stay inside each domain unit.
+5. `std-web` is accepted at 334 code modules.
+6. 54 units in 25 levels.
+7. Stage 1 (file re-homing included) lands on `release/1.0.0`.
+
+**Stage 0** is `scripts/check/check-lib-unit-graph.shs` (row
+`ci-lib-unit-graph`, the non-required extended job), with the unit map
+(`scripts/check/lib_unit_graph/unit_map.txt`, Appendix A as rules) and two
+baselines. It is not in the required job: there it would run BASE's map and
+baselines against a tip-exact whole tree, so a Stage 1 re-homing (a map edit)
+could not pass, and a back edge landing between baseline and merge would fail
+every later PR. Promotion needs a merge-base-relative mode first, as
+`check-nil-option-reader-mix.shs` has. With the §1 reading (no extra forms,
+old search order) it reproduces this document exactly at `7b94b2a478b`: 549
+back edges, row for row against the PR #15170 list, and 347 upward imports.
+With the corrected reading of §1 it finds 572 and 348 there. At release/1.0.0
+`986b4ae8033` the baselines hold **594 back edges and 349 upward imports**
+over 10,429 files. Two domains created after the measurement were mapped by
+the nearest rule (`spk` -> `compress`, `domain_pack` -> `enterprise`). An
+unmapped file fails the run (the extended job runs the head's map, so a new
+domain lands with its map line). Rows carry no line numbers.
+
+The questions as they were put:
 
 1. **Source-set form.** (a) manifest lists source directories and files, tiers
    stay as they are; or (b) files move to `src/lib/<unit>/<tier>/...` so a unit
@@ -458,7 +518,18 @@ and sub-apps are the natural units. That partition is not part of this design.
 ## 8. Limits of this analysis
 
 - Imports are read from source text. Imports inside multi-line strings are
-  counted when they resolve; implicit prelude imports are not counted.
+  counted when they resolve; implicit prelude imports are not counted. The
+  Stage 0 checker reads one line at a time, so an export list whose `from M`
+  follows a name on a later line is missed (the closing `} from M` line is
+  read).
+- `mod a.b` (188 of the 301 `mod` lines are dotted, mostly in tier-root
+  `*_utils.spl` facades) names the sibling `.b`; the parser marks a dotted
+  `mod` invalid (`child-invalid`). The checker graphs the ones whose sibling
+  exists; 109 relative imports do not resolve and are not edges.
+- The checker's search order follows `resolve()` for `src/lib`; it does not
+  model numbered (`NN.name`) directories, `variants/` roots, `.shs` modules, or
+  non-tier `src/lib` directories as a seventh tier, and it keeps the longest
+  module prefix of a path that ends in symbol names.
 - Tier-root files and the `nogc_sync_mut/io` split were assigned by file-name
   rule, not by reading each file.
 - The order of §2 was found by local search (move one unit at a time to the
@@ -567,3 +638,71 @@ directly under a tier, or a non-tier directory directly under `src/lib`.
 - `std-lsp`: lsp 102, notebook 15
 - `std-enterprise`: payment 26, enterprise_store 6, enterprise_sale 5, enterprise_session 4, enterprise_finance 4, enterprise_booking 3, enterprise_channel 3, enterprise_hcm 3, enterprise_outbox 3, enterprise_payment 3, enterprise_procurement 3, enterprise_restaurant 3, enterprise_assets 2, enterprise_crm 2, enterprise_expense 2, enterprise_fulfillment 2, enterprise_fx 2, enterprise_gl 2, enterprise_inventory 2, enterprise_loyalty 2, enterprise_manufacturing 2, enterprise_notifications 2, enterprise_pricing 2, enterprise_project 2, enterprise_quality 2, enterprise_returns 2, enterprise_storefront 2, enterprise_subscription 2, enterprise_support 2, enterprise_tax 2, enterprise_transfer 2, enterprise_warehouse 2
 - `std-wine`: <tier>/*.spl 87
+
+**Stage 1 re-homing (2026-12-10).** Single files are reassigned by the
+"Stage 1 re-homing" section of `scripts/check/lib_unit_graph/unit_map.txt`,
+which sits above rules 1-9 and overrides them; no file moves on disk. Slice 1
+re-homes 38 files with 34 lines (each removes 3 or more back edges, or is the
+tier twin of such a file) and takes the baseline from 594 to 442 back edges.
+Every line was admitted only if no back-edge row of a new label appears
+(a surviving back edge of a moved file keeps its `A -> B` row). Files of the
+units that leave `src/lib` (decision 2) are not re-homed and are not targets.
+Slice 2 re-homes 37 more files with 26 lines (each removes 2 back edges, or
+is a tier twin), 442 -> 389. Slice 3 re-homes 93 more files with 83 lines
+(each removes 1 back edge, or is a tier twin), 389 -> 288. Candidates whose
+tier twins could not follow without a new row (`net/tcp`, `env/variables`,
+`process_limits`, `http_client/types`, `gpu_driver/mod`) were dropped.
+Slice 4 re-homes `common/debug/capability` (no imports; 12 `contracts/mux`
+importers) to `orch-contracts`, so it stays in `src/lib` when `debug` leaves,
+288 -> 276. Slice 5 re-homes the 9 files of `common/engine/interaction`
+(hit testing and pointer events used by `ui/panel2d`) to `ui-model`, 276 -> 269;
+single-file moves could not find it, a co-move search did. Slice 6 re-homes
+`io/retained_file_abi` and `io/host_identity_store_abi_v1` to `io-sffi`, which
+puts one of the two remaining cross-unit file cycles in one unit, 269 -> 268.
+The other (29 files around `io_runtime`, over `rt-base`, `io-sffi`, `sosix`,
+`host-adapters`) needs code changes: every whole-cycle move adds rows.
+
+**Review correction (2026-12-10, Fable review of slices 1-6).** Twenty-two
+re-homes that fit by name or by count rather than by meaning were dropped,
+and their back-edge rows restored (268 -> 317; every row is one of the 594 of
+the Stage 0 baseline): the five `structural/parse` scanner providers (they
+stay in `encoding`, where §2 puts `structural/parse`); `io/linux_process_owner`,
+`io/group_process_owner`, `io/windows_process_owner` and
+`io/windows_memory_cap_probe_v1` (`linux_*` / `group_*` / `windows_*` are
+`host-adapters`); `crypto_accel/{cuda,vulkan}_session` (crypto-owned);
+`common/wfc`, `src/collections/site_counters`, `common/media/core`,
+`script_host/script_compile_config`, `examples/testing/smoke_test_example`,
+`spec/engine_probe`; and, on review of meaning, `contracts/sosix/service_ids_v1`
+(a frozen SOSIX id table), `tooling_kernel/{contract/model,plugin_adapter/adapter}`
+(tooling), `render_scene/executor` (a scene rasterizer, ui-toolkit) and
+`web/logging`. Kept, with the reason:
+
+- `sdn/value` -> core: `SdnValue` / `SdnSpan` are plain value types with no
+  parser and no imports; core's config readers hold them.
+- `compute/placement_contracts` (5) -> structural: pure data contracts
+  (semantic ids, handles, residency tiers, planner records), no GPU code;
+  structural execution profiles embed them.
+- `noalloc/execution/mod` -> baremetal: routes test and debug execution to
+  local or on-target adapters, the baremetal execution path.
+- `database/atomic` -> sosix: atomic create/publish/rename of files over
+  `sosix.fs_v1`; an OS file primitive, not SQL.
+- `processing/numeric_index` -> core: a generic numeric-key index (insertion-
+  ordered duplicate chains) that imports only core.
+- `common/api_registry` -> encoding: a reader that parses the API registry
+  SDN; it imports only the SDN parser and text helpers.
+- `sffi/process_memory` -> host-adapters: probes host commit headroom through
+  the host process ABI for shard admission.
+
+`concurrent/mutex` is split by tier: `nogc_sync_mut/concurrent/mutex` (232
+lines, the implementation) is in `rt-base`; `nogc_async_mut/concurrent/mutex`
+(17 lines) stays in `async`, because moving it adds a back-edge row. The
+tier-less `use std.concurrent.mutex` of `gc_async_mut/http_server/ssr_submitter`
+resolves to the `nogc_async_mut` copy under `TIER_PRECEDENCE` (edge
+`http -> async`) and to the `nogc_sync_mut` copy under the Rust seed's variant
+order (`http -> rt-base`); both are forward, so the checker result does not
+depend on the order, but the unit the file actually links against does.
+
+`io-sffi` size, counted with the loose facade rule (a file is a facade when
+every line is blank, a comment, a docstring, or an import/export form
+including multi-line lists): 257 code modules at Stage 0, 275 after slice 6,
+268 after this correction.

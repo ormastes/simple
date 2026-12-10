@@ -18,11 +18,14 @@ use compiler.driver.driver_build.incremental.{cache_key_frame}
 
 # One `simple.sdn` as the planner sees it. `dir` and `deps` are repo-relative
 # directories already normalised by `library_unit_path_normalize_v1`.
+# `sources` is `project.source_paths` (directories and files, normalised the
+# same way, declaration order); empty means the manifest directory, recursive.
 pub struct LibraryUnitDeclV1:
     name: text
     kind: text      # project.type: library | runtime | application | other
     dir: text
     deps: [text]
+    sources: [text] = []
 
 # One planned unit. `deps` are unit NAMES; `level` is the longest dependency
 # path from a root, so every unit at one level can build concurrently.
@@ -103,7 +106,41 @@ pub fn library_unit_decl_parse_v1(manifest_dir: text, content: text) -> Result<L
                     return Err("{manifest_dir}/simple.sdn: project.dependencies is not a list")
         case None:
             pass
-    Ok(LibraryUnitDeclV1(name: name, kind: kind, dir: dir, deps: deps))
+    val sources = match library_unit_source_paths_parse_v1(manifest_dir, root):
+        case Ok(xs): xs
+        case Err(e): return Err(e)
+    Ok(LibraryUnitDeclV1(name: name, kind: kind, dir: dir, deps: deps, sources: sources))
+
+fn _library_unit_path_is_absolute_v1(rel: text) -> bool:
+    rel.starts_with("/") or rel.starts_with("\\") or (rel.len() > 1 and rel[1:2] == ":")
+
+# `project.source_paths`: a non-empty list of manifest-relative directories and
+# files (§7.1 of semantic_library_units.md: a unit lists its sources, no file
+# moves). Absent = []. Absolute, empty, duplicate or non-text entries fail.
+pub fn library_unit_source_paths_parse_v1(manifest_dir: text, root: SdnValue) -> Result<[text], text>:
+    val where = "{manifest_dir}/simple.sdn"
+    var out: [text] = []
+    match root.get_path("project.source_paths"):
+        case Some(node):
+            val items = match node.as_array():
+                case Some(xs): xs
+                case None: return Err("{where}: project.source_paths is not a list")
+            if items.len() == 0:
+                return Err("{where}: project.source_paths is empty")
+            for item in items:
+                val rel = item.as_str() ?? ""
+                if rel == "":
+                    return Err("{where}: project.source_paths has a non-text or empty entry")
+                if _library_unit_path_is_absolute_v1(rel):
+                    return Err("{where}: source path '{rel}' is absolute; only manifest-relative paths are accepted")
+                val path = library_unit_path_normalize_v1(base_dir: manifest_dir, rel: rel)
+                for seen in out:
+                    if seen == path:
+                        return Err("{where}: source path '{rel}' is listed twice")
+                out.push(path)
+        case None:
+            pass
+    Ok(out)
 
 fn _library_unit_cycle_text(remaining: {text: [text]}, start: text) -> text:
     # Walk dependency edges inside the unresolved set until a name repeats.

@@ -1,0 +1,64 @@
+use std.spec
+use compiler.driver.driver_build.library_unit_plan_v1.{library_unit_decl_parse_v1}
+use compiler.driver.driver_build.library_unit_manifest_v1.{library_unit_manifest_parse_v1}
+use compiler.driver.driver_build.library_unit_iface_v1.{
+    library_unit_source_files_v1, library_unit_source_files_result_v1}
+
+# Design: doc/05_design/lib/stdlib/semantic_library_units.md §5 item 4, §7.1
+# (owner decision 2026-12-10: a unit's simple.sdn LISTS its source directories
+# and files; no file moves). A manifest without `project.source_paths` keeps
+# its own directory, recursive. A nested manifest's files are subtracted from
+# its parent's source set.
+
+val FIXTURE = "test/fixtures/compiler/library_unit/source_list/parent"
+
+describe "library_unit_decl_parse_v1 source list":
+    it "normalises listed directories and files against the manifest directory":
+        val content = "project:\n  name: std-crypto\n  type: library\n  source_paths: [\"../../common/crypto\", \"../../nogc_sync_mut/crypto/hash.spl\"]\n"
+        val r = library_unit_decl_parse_v1("src/lib/units/crypto", content)
+        expect(r.is_ok()).to_equal(true)
+        val d = r.unwrap()
+        expect(d.sources.len()).to_equal(2)
+        expect(d.sources[0]).to_equal("src/lib/common/crypto")
+        expect(d.sources[1]).to_equal("src/lib/nogc_sync_mut/crypto/hash.spl")
+
+    it "keeps an empty source list when the manifest lists none":
+        val r = library_unit_decl_parse_v1("src/lib", "project:\n  name: simple-std\n  type: library\n")
+        expect(r.unwrap().sources.len()).to_equal(0)
+
+    it "refuses absolute, duplicate, empty and non-list source entries":
+        val abs = library_unit_decl_parse_v1("src/lib/u", "project:\n  name: a\n  type: library\n  source_paths: [\"/src/lib/x\"]\n")
+        val dup = library_unit_decl_parse_v1("src/lib/u", "project:\n  name: a\n  type: library\n  source_paths: [\"../x\", \"../x/\"]\n")
+        val empty = library_unit_decl_parse_v1("src/lib/u", "project:\n  name: a\n  type: library\n  source_paths: []\n")
+        val scalar = library_unit_decl_parse_v1("src/lib/u", "project:\n  name: a\n  type: library\n  source_paths: x\n")
+        expect(abs.is_err()).to_equal(true)
+        expect(dup.is_err()).to_equal(true)
+        expect(empty.is_err()).to_equal(true)
+        expect(scalar.is_err()).to_equal(true)
+
+    it "refuses a manifest that carries both sources globs and a source list":
+        val content = "project:\n  name: a\n  version: 1\n  type: library\n  source_paths: [\"../x\"]\n  sources:\n    include: [\"**/*.spl\"]\n"
+        expect(library_unit_manifest_parse_v1("src/lib/u", content).is_err()).to_equal(true)
+
+describe "library_unit_source_files_v1 source list":
+    it "walks only the listed directories and files, relative to the unit root":
+        val files = library_unit_source_files_v1(FIXTURE + "/units/listed")
+        expect(files.len()).to_equal(3)
+        expect(files[0]).to_equal("../../tierx/dom/deep/x2.spl")
+        expect(files[1]).to_equal("../../tierx/dom/x.spl")
+        expect(files[2]).to_equal("../../tiery/dom/one.spl")
+
+    it "subtracts nested manifests and the files they list from the parent":
+        val files = library_unit_source_files_v1(FIXTURE)
+        expect(files).to_equal(["a.spl", "sub/b.spl", "tiery/dom/two.spl"])
+        expect(files.contains("nested/n.spl")).to_equal(false)
+        expect(files.contains("tierx/dom/x.spl")).to_equal(false)
+        expect(files.contains("tiery/dom/one.spl")).to_equal(false)
+
+    it "keeps the unit_a directory-recursive behaviour when no list is declared":
+        val files = library_unit_source_files_v1("test/fixtures/compiler/library_unit/unit_a/src")
+        expect(files).to_equal(["a.spl", "sub/b.spl"])
+
+    it "fails closed on a listed path that does not exist":
+        val r = library_unit_source_files_result_v1("test/fixtures/compiler/library_unit/source_list/missing_entry")
+        expect(r.is_err()).to_equal(true)

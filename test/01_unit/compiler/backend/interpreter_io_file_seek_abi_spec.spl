@@ -22,7 +22,7 @@ fn _io_seek_int(result: Result<Value, BackendError>?) -> i64:
         case _: -999
 
 describe "Self-hosted interpreter rt_io_file_seek ABI":
-    it "binds rt_io_file_seek for SEEK_SET, SEEK_CUR, SEEK_END and fails closed on invalid inputs":
+    it "binds rt_io_file_seek for SEEK_SET, SEEK_CUR, SEEK_END, raises on contract violations, and returns -1 on OS failure":
         val parent = "build/test-artifacts/interpreter-io-file-seek"
         if not dir_create_all(parent):
             fail("Cannot create rt_io_file_seek fixture parent")
@@ -45,11 +45,13 @@ describe "Self-hosted interpreter rt_io_file_seek ABI":
         expect(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd), Value.Int(0), Value.Int(2)], [])).to_equal(Some(Ok(Value.Int(6))))
         expect(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd), Value.Int(2), Value.Int(0)], [])).to_equal(Some(Ok(Value.Int(2))))
         expect(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd), Value.Int(3), Value.Int(1)], [])).to_equal(Some(Ok(Value.Int(5))))
-        step("Invalid whence, negative SEEK_SET, or closed/invalid fd returns -1")
-        expect(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd), Value.Int(0), Value.Int(9)], [])).to_equal(Some(Ok(Value.Int(-1))))
-        expect(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd), Value.Int(-1), Value.Int(0)], [])).to_equal(Some(Ok(Value.Int(-1))))
-        expect(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(-1), Value.Int(0), Value.Int(0)], [])).to_equal(Some(Ok(Value.Int(-1))))
+        step("Seek contract violations raise the seed's io_file.rs errors (owner decision 2026-12-09)")
+        expect(_io_seek_err(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd), Value.Int(0), Value.Int(9)], []))).to_equal("rt_io_file_seek: invalid whence 9")
+        expect(_io_seek_err(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd), Value.Int(-1), Value.Int(0)], []))).to_equal("rt_io_file_seek: negative SEEK_SET offset")
+        expect(_io_seek_err(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(-1), Value.Int(0), Value.Int(0)], []))).to_equal("rt_io_file_seek: argument 0 must be a valid file descriptor")
         step("Bad arity or non-integer arguments return BackendError")
         expect(_io_seek_err(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd)], []))).to_contain("takes 3 argument")
         expect(_io_seek_err(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.String("bad"), Value.Int(0), Value.Int(0)], []))).to_contain("must be integers")
+        step("An OS failure on a well-formed call still returns the runtime sentinel")
+        expect(interpreter_run_abi("rt_io_file_seek", owner, true, [Value.Int(fd), Value.Int(-100), Value.Int(1)], [])).to_equal(Some(Ok(Value.Int(-1))))
         expect(interpreter_run_abi("rt_io_file_close_value", owner, true, [Value.Int(fd)], [])).to_equal(Some(Ok(Value.Int(1))))

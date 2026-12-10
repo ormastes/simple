@@ -360,6 +360,35 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
   require llvm-ar (`library_unit_archiver_v1`; binutils `ar`/`lib.exe` refused)
   and are built at `<archive>.tmp.<pid>` then renamed — write-once, lockless.
 
+## Library unit source lists + unit-aware resolution (2026-12-10)
+
+Stage 1 of `doc/05_design/lib/stdlib/semantic_library_units.md`, §5 items 4-5.
+- **Source list (owner decision §7.1):** `project.source_paths: ["../../common/crypto", "x.spl"]`
+  (manifest-relative dirs and `.spl` files, `..` allowed, absolute/duplicate/empty
+  refused). `LibraryUnitDeclV1.sources` (default `[]` = manifest dir, recursive).
+  `project.sources` (globs) and `project.source_paths` are mutually exclusive.
+- `library_unit_source_files_v1(root)` honours the list (results may start with
+  `../`); any sub-directory holding a `simple.sdn` is a nested unit: its subtree
+  AND the paths it lists are subtracted. `_result_v1` gives the Err reason (missing
+  listed path, non-.spl file, listed dir that is another unit's manifest dir);
+  the plain form collapses Err to `[]`. Skeleton materialize refuses `../` modules.
+- **One tier order:** `SOURCE_ROOT_STD_FAMILY_ORDER_V1` (00.common) is read by every
+  Simple site (closure core, 99.loader, both HIR files, interpreter loader via
+  `..._ALL_V1` = canonical + 4 families); seed: one `STDLIB_FAMILY_SEARCH_ORDER`
+  in `module_resolver/mod.rs`. Pinned by `tier_resolution_order_source_spec` and
+  `library_unit_import_resolve_wiring_spec`.
+- **Admission:** `library_unit_resolve_v1.spl` (pure: most-specific-entry owner,
+  direct deps only, target owned by no unit = error) +
+  `driver_library_unit_scope_v1.spl` (process scope from the entry's manifest
+  closure; INACTIVE unless a unit in it lists sources — today's tree; checked only
+  for an importer whose unit lists sources). Wired after resolution in the CLI
+  closure walk, the driver pipeline closure walk and the worker admitted-edge walk
+  (`LIBRARY_UNIT_IMPORT_UNDECLARED`). Walks call `..._scope_prepare_v1` before
+  their transient scratch scopes so the process-lived scope is never scope-born.
+- Not done: dynlib/static owner assignment (`_dynlib_most_specific_owner_v1`) is
+  still dir-prefix + globs; the preclosed-alias pass and the interpreter/seed
+  loaders do not run the admission check.
+
 ## Seed `run`: JIT admission decides the engine (2026-12-03)
 
 - Default `simple run` on the seed is JIT with a WHOLE-MODULE drop to the AST

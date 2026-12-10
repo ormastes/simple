@@ -1,0 +1,86 @@
+"""
+## Purpose and audience
+Purpose: acceptance for plan rows A6 and A7. Invalid-UTF-8 and huge output are drained
+with an explicit, visible truncation notice (A6); sink change, rotation and disk-full
+failures are reported instead of silently dropped (A7).
+Audience: maintainers of the Simple debug CLI and the session broker lane.
+"""
+# @req REQ-008 NFR-007
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, dir_remove_all, file_exists, file_read}
+use app.cli_debug.output_journal_v1.{JournalStreamV1, JournalSinkModeV1, output_journal_new_v1, journal_entry_text_v1, journal_truncation_note_v1}
+
+val ROOT: text = "build/tmp/output_journal_report_spec"
+
+describe "A6 drain of invalid UTF-8 and huge output":
+    it "renders invalid UTF-8 bytes as visible escapes, not as an empty string":
+        val j = output_journal_new_v1(65536, 4096)
+        j.append(JournalStreamV1.Stdout, [104, 105, 255, 254, 10])
+        val e = j.read_after(0, 10).entries[0]
+        expect(e.valid_utf8).to_equal(false)
+        val t = journal_entry_text_v1(e)
+        expect(t.contains("hi")).to_equal(true)
+        expect(t.contains("xff") and t.contains("xfe")).to_equal(true)
+        expect(t.len()).to_equal(11)
+
+    it "keeps valid UTF-8 text unchanged":
+        val j = output_journal_new_v1(65536, 4096)
+        j.append(JournalStreamV1.Stderr, [111, 107, 10])
+        expect(journal_entry_text_v1(j.read_after(0, 10).entries[0])).to_equal("ok\n")
+
+    it "says how many bytes a huge write lost when it is cut at the entry cap":
+        val j = output_journal_new_v1(1048576, 16)
+        var big: [u8] = []
+        var i = 0
+        while i < 1000:
+            big = big + [120]
+            i = i + 1
+        j.append(JournalStreamV1.Stdout, big)
+        val note = journal_truncation_note_v1(j.read_after(0, 10))
+        expect(note.contains("984")).to_equal(true)
+        expect(note.contains("dropped")).to_equal(true)
+
+    it "has no truncation note when nothing was dropped":
+        val j = output_journal_new_v1(65536, 4096)
+        j.append(JournalStreamV1.Stdout, [97, 10])
+        expect(journal_truncation_note_v1(j.read_after(0, 10))).to_equal("")
+
+describe "A7 sink failures are reported":
+    it "reports a disk/dir failure after the sink directory disappears":
+        dir_remove_all("{ROOT}/a")
+        dir_create_all("{ROOT}/a")
+        val j = output_journal_new_v1(65536, 4096)
+        val cfg = j.configure_sink(JournalSinkModeV1.Both, "{ROOT}/a/out.jsonl")
+        expect(cfg.is_ok()).to_equal(true)
+        j.append(JournalStreamV1.Stdout, [97, 10])
+        expect(j.read_after(0, 10).sink_error).to_equal("")
+        dir_remove_all("{ROOT}/a")
+        j.append(JournalStreamV1.Stdout, [98, 10])
+        val err = j.read_after(0, 10).sink_error
+        expect(err.contains("out.jsonl")).to_equal(true)
+        expect(err.contains("write failed")).to_equal(true)
+
+    it "rotates the file sink at its cap and counts the rotation":
+        dir_remove_all("{ROOT}/b")
+        dir_create_all("{ROOT}/b")
+        val j = output_journal_new_v1(65536, 4096)
+        j.configure_sink(JournalSinkModeV1.File, "{ROOT}/b/out.jsonl")
+        j.set_sink_cap(200)
+        var i = 0
+        while i < 10:
+            j.append(JournalStreamV1.Stdout, [120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 10])
+            i = i + 1
+        val r = j.read_after(0, 100)
+        expect(r.sink_rotations > 0).to_equal(true)
+        expect(r.sink_error).to_equal("")
+        expect(file_exists("{ROOT}/b/out.jsonl.1")).to_equal(true)
+        expect(file_read("{ROOT}/b/out.jsonl").len() < 400).to_equal(true)
+
+    it "reports a rejected sink change and keeps the previous sink":
+        dir_remove_all("{ROOT}/c")
+        dir_create_all("{ROOT}/c")
+        val j = output_journal_new_v1(65536, 4096)
+        j.configure_sink(JournalSinkModeV1.File, "{ROOT}/c/one.jsonl")
+        val bad = j.configure_sink(JournalSinkModeV1.File, "{ROOT}/c/nodir/two.jsonl")
+        expect(bad.is_err()).to_equal(true)
+        expect(j.read_after(0, 1).log_path).to_equal("{ROOT}/c/one.jsonl")

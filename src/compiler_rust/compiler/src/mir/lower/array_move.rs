@@ -1016,6 +1016,7 @@ fn is_non_escaping_runtime_call(name: &str) -> bool {
             | "rt_enum_check_variant"
             | "rt_enum_check_discriminant"
             | "rt_struct_check_type"
+            | "rt_struct_type_id"
             | "rt_try_is_absent"
             | "rt_value_as_float"
             | "rt_value_as_int"

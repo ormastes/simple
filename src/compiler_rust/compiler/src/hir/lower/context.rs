@@ -72,6 +72,10 @@ pub(super) struct FunctionContext {
     /// ONCE). Only the write and arm checks read it; the local keeps its own
     /// type, so call boundaries are unchanged.
     pub fn_local_resolved_sigs: HashMap<usize, TypeId>,
+    /// Immutable locals bound directly to an `x.?` exists-check (`val e = f().?`).
+    /// They keep the 2026-11-09 nil-safe `.? == true/false` comparison, which
+    /// the Optional-vs-bare E1003 rule exempts.
+    pub exists_check_locals: std::collections::HashSet<usize>,
 }
 
 impl FunctionContext {
@@ -93,6 +97,7 @@ impl FunctionContext {
             unsafe_depth: 0,
             uninferred_locals: HashMap::new(),
             fn_local_resolved_sigs: HashMap::new(),
+            exists_check_locals: std::collections::HashSet::new(),
         }
     }
 
@@ -115,6 +120,7 @@ impl FunctionContext {
             unsafe_depth: 0,
             uninferred_locals: HashMap::new(),
             fn_local_resolved_sigs: HashMap::new(),
+            exists_check_locals: std::collections::HashSet::new(),
         }
     }
 

@@ -542,14 +542,14 @@ fn rsf_expr_may_change_place_v1(e: HirExpr, place: HirExpr, root: i64, captured:
                 return true
             rsf_expr_may_change_place_v1(index, place, root, captured, print_callees)
         case HirExprKind.Call(func, args, _):
-            # A print-family callee only reads its arguments. A `Var` callee carries no name, so
-            # its symbol was resolved by the caller (`rsf_ix_print_callees_v1`); unresolved = not print.
+            # A callee that lowering routes to the print builtin only reads its arguments. A name alone
+            # does not say so (a user `eprint`, a fn-typed `print` param or local, a `val print = \..`
+            # lambda, a module `println` slot all run user code), so the caller resolved every callee
+            # symbol with lowering's own rule (`rsf_ix_print_callees_v1`); unresolved = not print.
             var is_print = false
             match func.kind:
-                case HirExprKind.Var(csym):
+                case HirExprKind.Var(csym) | HirExprKind.NamedVar(csym, _):
                     is_print = print_callees.has(csym.id)
-                case HirExprKind.NamedVar(_, cname):
-                    is_print = rsf_is_print_call_name_v1(cname)
                 case _:
                     return true
             if root >= 0 and captured.has(root):
@@ -569,6 +569,13 @@ fn rsf_expr_may_change_place_v1(e: HirExpr, place: HirExpr, root: i64, captured:
             rsf_block_may_change_place_v1(blk, place, root, captured, print_callees)
         case HirExprKind.UnsafeBlock(blk):
             rsf_block_may_change_place_v1(blk, place, root, captured, print_callees)
+        case HirExprKind.For(_, iterable, body, _):
+            # HIR has no statement-level `for` (a loop statement is HirStmtKind.Expr of this kind).
+            # Iterating the place itself only reads it; the body, or an iterable expression that
+            # changes it, is a change.
+            if not rsf_same_place_v1(iterable, place) and rsf_expr_may_change_place_v1(iterable, place, root, captured, print_callees):
+                return true
+            rsf_block_may_change_place_v1(body, place, root, captured, print_callees)
         case HirExprKind.Lambda(_, _, captures):
             if root >= 0:
                 for cap in captures:
@@ -591,10 +598,6 @@ fn rsf_stmt_may_change_place_v1(stmt: HirStmt, place: HirExpr, root: i64, captur
     match stmt.kind:
         case HirStmtKind.Assign(target, _, value):
             return rsf_expr_mentions_place_v1(target, place, root) or rsf_expr_may_change_place_v1(value, place, root, captured, print_callees)
-        case HirStmtKind.For(_, iterable, body, _):
-            if not rsf_same_place_v1(iterable, place) and rsf_expr_may_change_place_v1(iterable, place, root, captured, print_callees):
-                return true
-            return rsf_block_may_change_place_v1(body, place, root, captured, print_callees)
         case HirStmtKind.Block(nested):
             return rsf_block_may_change_place_v1(nested, place, root, captured, print_callees)
         case _:
@@ -4013,10 +4016,37 @@ impl MirLowering:
             case _:
                 None
 
-    me rsf_ix_print_callees_v1(ix: RsfBodyIndexV1) -> Dict<i64, bool>:
-        """Symbol ids of indexed `Var` callees whose resolved name is a print-family builtin."""
-        var out: Dict<i64, bool> = {}
-        var seen: Dict<i64, bool> = {}
+    me rsf_print_callee_is_builtin_v1(sym: SymbolId, name: text, bound: Dict<i64, bool>) -> bool:
+        """True only when `lower_call_with_value` lowers a direct call of `sym` named `name` to the print
+        builtin. Lowering intercepts `print`/`println`/`_cli_eprint`/`eprint` after demoting a callee that
+        is a local or parameter (`find_local`) and inlining a val-bound lambda (`try_inline_lambda_call`);
+        `eprint` additionally yields to a user top-level fn (`is_known_top_level_function`). This scan runs
+        before the body is lowered, so the local half is decided statically: not bound in this function,
+        and a `Function` symbol in the table (a module fn-pointer slot is a `Const`). Anything else may
+        run user code (a change)."""
+        if not rsf_is_print_call_name_v1(name):
+            return false
+        if bound.has(sym.id):
+            return false
+        var is_function = false
+        if val present_info = self.symbols.get_symbol_raw(sym.id):
+            val info: HirSymbol = present_info
+            match info.kind:
+                case SymbolKind.Function: is_function = true
+                case _: ()
+        if not is_function:
+            return false
+        if name == "eprint" and self.is_known_top_level_function(name, sym):
+            return false
+        true
+
+    me rsf_ix_print_callees_v1(ix: RsfBodyIndexV1, fn_: HirFunction) -> Dict<i64, bool>:
+        """Symbol ids of indexed `Var` / `NamedVar` callees that lowering routes to the print builtin
+        (`rsf_print_callee_is_builtin_v1`). A `Var` is named the way lowering names it (the symbol
+        table entry only); an id seen with two different verdicts is not print."""
+        var verdict: Dict<i64, bool> = {}
+        var bound: Dict<i64, bool> = {}
+        var bound_ready = false
         var i = 0
         while i < ix.kind.len():
             if ix.kind[i] == RSF_IX_CALL_V1:
@@ -4024,16 +4054,44 @@ impl MirLowering:
                     case HirNode.Expr(ce):
                         match ce.kind:
                             case HirExprKind.Call(func, _, _):
+                                var callee_id: i64 = -1
+                                var callee_name = ""
                                 match func.kind:
                                     case HirExprKind.Var(csym):
-                                        if not seen.has(csym.id):
-                                            seen[csym.id] = true
-                                            if rsf_is_print_call_name_v1(self.bootstrap_resolved_call_name(csym)):
-                                                out[csym.id] = true
+                                        callee_id = csym.id
+                                        if val present_sym = self.symbols.get_symbol_raw(csym.id):
+                                            val sym_info: HirSymbol = present_sym
+                                            callee_name = sym_info.name
+                                    case HirExprKind.NamedVar(csym, cname):
+                                        callee_id = csym.id
+                                        callee_name = cname
                                     case _: ()
+                                if callee_id >= 0:
+                                    var is_print = false
+                                    if rsf_is_print_call_name_v1(callee_name):
+                                        if not bound_ready:
+                                            bound_ready = true
+                                            for p in fn_.params:
+                                                bound[p.symbol.id] = true
+                                            for let_sym in ix.let_pos.keys():
+                                                bound[let_sym] = true
+                                            var j = 0
+                                            while j < ix.kind.len():
+                                                if ix.kind[j] == RSF_IX_FOR_V1:
+                                                    bound[ix.sym[j]] = true
+                                                j = j + 1
+                                        is_print = self.rsf_print_callee_is_builtin_v1(SymbolId(id: callee_id), callee_name, bound)
+                                    if not verdict.has(callee_id):
+                                        verdict[callee_id] = is_print
+                                    elif verdict[callee_id] != is_print:
+                                        verdict[callee_id] = false
                             case _: ()
                     case _: ()
             i = i + 1
+        var out: Dict<i64, bool> = {}
+        for k in verdict.keys():
+            if verdict[k]:
+                out[k] = true
         out
 
     me scan_array_release_let_v1(fn_: HirFunction, blk: HirBlock, stmt_index: i64, stmt: HirStmt, sid: i64, init_expr: HirExpr, ix: RsfBodyIndexV1):
@@ -4122,7 +4180,7 @@ impl MirLowering:
                         return
                 ix.ensure_v1(fn_.body)
                 if chain_depth < 2:
-                    if not rsf_rest_may_change_place_v1(blk, stmt_index, push_place, sid, rsf_ix_captured_locals_v1(ix), self.rsf_ix_print_callees_v1(ix)):
+                    if not rsf_rest_may_change_place_v1(blk, stmt_index, push_place, sid, rsf_ix_captured_locals_v1(ix), self.rsf_ix_print_callees_v1(ix, fn_)):
                         return
                 elem_layout = RSF_PRIM_LAYOUT_V1
                 val (pushes, _) = self.rsf_ix_push_scan_v1(ix, fn_.body, sid, elem_layout, false)

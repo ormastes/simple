@@ -122,28 +122,45 @@ BOOTAA64=$REPO_ROOT/vendor/limine/BOOTAA64.EFI
 [ -f "$BOOTAA64" ] || die "missing $BOOTAA64 — run: sh scripts/os/provision_limine_efi.shs"
 [ -s "$KERNEL_ELF" ] || die "missing kernel ELF $KERNEL_ELF (set KERNEL_ELF=... or build the aarch64 Limine kernel lane first)"
 
-command -v mkfs.vfat >/dev/null 2>&1 || command -v /usr/sbin/mkfs.vfat >/dev/null 2>&1 \
-    || die "mkfs.vfat not available (install dosfstools)"
-MKFS=$(command -v mkfs.vfat 2>/dev/null || echo /usr/sbin/mkfs.vfat)
-
 # --- FAT writer -------------------------------------------------------------
 # Preferred: mtools (mmd/mcopy/mdir), a plain packaged build tool on Linux and
-# Homebrew -- no network, no venv. Fallback when mtools is absent: pyfatfs.
-USE_MTOOLS=0
+# Homebrew -- no network, no venv. Fallback 1: dependency-free C FAT32 writer
+# (`scripts/os/build_fat32_esp.c`). Fallback 2: pyfatfs venv.
+FAT_WRITER=none
 if command -v mcopy >/dev/null 2>&1 && command -v mmd >/dev/null 2>&1 && command -v mdir >/dev/null 2>&1; then
-    USE_MTOOLS=1
+    FAT_WRITER=mtools
 fi
-# No mtools and no root-mount available in this environment, so files are
-# written into the FAT image with pyfatfs from a repo-local venv. The venv is
-# created on demand and is a BUILD TOOL, exactly like mkfs.vfat -- it is not
-# product code, and nothing at runtime depends on it.
-if [ "$USE_MTOOLS" = 0 ] && [ ! -x "$VENV/bin/python" ]; then
+CC_ESP=${CC:-}
+if [ -z "$CC_ESP" ]; then
+    for _cc in cc gcc clang; do
+        if command -v "$_cc" >/dev/null 2>&1; then CC_ESP=$_cc; break; fi
+    done
+fi
+ESP_C_SRC=$REPO_ROOT/scripts/os/build_fat32_esp.c
+ESP_C_SUPPORT=$REPO_ROOT/scripts/os/make_os_disk_support.inc.c
+ESP_C_BIN=$OUT_DIR/build_fat32_esp
+if [ "$FAT_WRITER" = none ] && [ -n "$CC_ESP" ] && [ -f "$ESP_C_SRC" ] && [ -f "$ESP_C_SUPPORT" ]; then
+    FAT_WRITER=c_fat32
+fi
+
+if [ "$FAT_WRITER" = mtools ] || [ "$FAT_WRITER" = none ]; then
+    command -v mkfs.vfat >/dev/null 2>&1 || command -v /usr/sbin/mkfs.vfat >/dev/null 2>&1 \
+        || die "mkfs.vfat not available (install dosfstools)"
+    MKFS=$(command -v mkfs.vfat 2>/dev/null || echo /usr/sbin/mkfs.vfat)
+fi
+
+if [ "$FAT_WRITER" = none ] && [ ! -x "$VENV/bin/python" ]; then
     echo "[esp] creating FAT-writer venv at $VENV"
     python3 -m venv "$VENV" >/dev/null 2>&1 || die "could not create venv at $VENV"
     "$VENV/bin/pip" install --quiet pyfatfs 'setuptools<81' >/dev/null 2>&1 \
         || die "could not install pyfatfs into $VENV (network required once)"
+    FAT_WRITER=pyfatfs
+elif [ "$FAT_WRITER" = none ]; then
+    FAT_WRITER=pyfatfs
 fi
-[ "$USE_MTOOLS" = 1 ] || "$VENV/bin/python" -c 'import pyfatfs' >/dev/null 2>&1 || die "pyfatfs unusable in $VENV"
+if [ "$FAT_WRITER" = pyfatfs ]; then
+    "$VENV/bin/python" -c 'import pyfatfs' >/dev/null 2>&1 || die "pyfatfs unusable in $VENV"
+fi
 
 mkdir -p "$OUT_DIR"
 ESP=$OUT_DIR/esp.img
@@ -153,13 +170,8 @@ echo "[esp] firmware  VARS=$AAVMF_VARS"
 echo "[esp] bootloader $BOOTAA64"
 echo "[esp] kernel     $KERNEL_ELF ($(wc -c <"$KERNEL_ELF") bytes)"
 
-# --- fresh FAT image --------------------------------------------------------
+# --- fresh FAT image + populate ---------------------------------------------
 rm -f "$ESP"
-dd if=/dev/zero of="$ESP" bs=1M count="$ESP_MB" status=none 2>/dev/null \
-    || die "could not allocate ${ESP_MB}M image"
-"$MKFS" -F 32 -n SIMPLEESP "$ESP" >/dev/null 2>&1 || die "mkfs.vfat failed on $ESP"
-
-# --- populate ---------------------------------------------------------------
 LIMINE_CONF=$(mktemp)
 case "$BOOT_PROTOCOL" in
     limine)
@@ -173,7 +185,22 @@ esac
 STARTUP_NSH=$(mktemp)
 printf 'FS0:\\EFI\\BOOT\\BOOTAA64.EFI\r\n' > "$STARTUP_NSH"
 
-if [ "$USE_MTOOLS" = 1 ]; then
+if [ "$FAT_WRITER" = c_fat32 ]; then
+    if [ ! -x "$ESP_C_BIN" ] || [ "$ESP_C_SRC" -nt "$ESP_C_BIN" ] || [ "$ESP_C_SUPPORT" -nt "$ESP_C_BIN" ]; then
+        "$CC_ESP" -O2 -std=c99 -Wall -Wextra -Wno-unused-function "$ESP_C_SRC" -o "$ESP_C_BIN" \
+            || die "could not compile $ESP_C_SRC"
+    fi
+    "$ESP_C_BIN" "$ESP" "$ESP_MB" "$BOOTAA64" "$KERNEL_ELF" "$LIMINE_CONF" "$STARTUP_NSH" \
+        || die "build_fat32_esp failed on $ESP"
+    if command -v fsck.vfat >/dev/null 2>&1; then
+        fsck.vfat -n "$ESP" >/dev/null || die "fsck.vfat verification failed on $ESP"
+    elif [ -x /usr/sbin/fsck.vfat ]; then
+        /usr/sbin/fsck.vfat -n "$ESP" >/dev/null || die "fsck.vfat verification failed on $ESP"
+    fi
+elif [ "$FAT_WRITER" = mtools ]; then
+    dd if=/dev/zero of="$ESP" bs=1M count="$ESP_MB" status=none 2>/dev/null \
+        || die "could not allocate ${ESP_MB}M image"
+    "$MKFS" -F 32 -n SIMPLEESP "$ESP" >/dev/null 2>&1 || die "mkfs.vfat failed on $ESP"
     export MTOOLS_SKIP_CHECK=1
     mmd -i "$ESP" ::/EFI ::/EFI/BOOT ::/boot || die "mmd failed on $ESP"
     mcopy -i "$ESP" "$BOOTAA64" ::/EFI/BOOT/BOOTAA64.EFI || die "mcopy BOOTAA64.EFI failed"
@@ -190,6 +217,9 @@ if [ "$USE_MTOOLS" = 1 ]; then
         echo "[esp]   ${dst#::}  $(wc -c <"$src" | tr -d ' ') bytes"
     done
 else
+dd if=/dev/zero of="$ESP" bs=1M count="$ESP_MB" status=none 2>/dev/null \
+    || die "could not allocate ${ESP_MB}M image"
+"$MKFS" -F 32 -n SIMPLEESP "$ESP" >/dev/null 2>&1 || die "mkfs.vfat failed on $ESP"
 ESP="$ESP" BOOTAA64="$BOOTAA64" KERNEL_ELF="$KERNEL_ELF" \
 LIMINE_CONF="$LIMINE_CONF" STARTUP_NSH="$STARTUP_NSH" \
 "$VENV/bin/python" - <<'PY' || die "populating the FAT image failed"

@@ -1,0 +1,101 @@
+use std.spec
+use std.io_runtime.{file_read}
+use compiler.common.source_root_resolution.{SourceRootResolutionV1,
+    SOURCE_ROOT_STD_FAMILY_ORDER_V1, SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1,
+    source_root_std_family_order_v1}
+use compiler.driver.driver_library_mode_resolution_v1.{driver_library_mode_resolve_v1}
+use compiler.driver.driver_library_unit_scope_v1.{
+    driver_library_unit_scope_reset_v1, driver_library_unit_scope_state_v1,
+    driver_library_unit_import_check_v1}
+
+# Design: doc/05_design/lib/stdlib/semantic_library_units.md §5 item 5.
+# (1) One canonical tier search order, defined once in 00.common and used by
+#     every resolver site. (2) The resolver refuses an import that lands
+#     outside the importer unit's declared dependencies, with the canonical
+#     winner in an undeclared unit while a later tier holds a declared one.
+# (3) Today's tree declares no listed unit, so nothing changes for it.
+
+val FX = "test/fixtures/compiler/library_unit/resolve_units"
+
+fn found_path(r: SourceRootResolutionV1) -> text:
+    match r:
+        case SourceRootResolutionV1.Found(p): p.replace("\\", "/")
+        case _: ""
+
+describe "canonical tier search order":
+    it "is one order with the frontend extension as a strict suffix":
+        expect(SOURCE_ROOT_STD_FAMILY_ORDER_V1).to_equal(["nogc_async_mut", "nogc_sync_mut",
+            "nogc_async_immut", "common", "gc_async_mut", "nogc_async_mut_noalloc"])
+        expect(source_root_std_family_order_v1()).to_equal(SOURCE_ROOT_STD_FAMILY_ORDER_V1)
+        val n = SOURCE_ROOT_STD_FAMILY_ORDER_V1.len()
+        expect(SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1.len() > n).to_equal(true)
+        var i = 0
+        while i < n:
+            expect(SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1[i]).to_equal(SOURCE_ROOT_STD_FAMILY_ORDER_V1[i])
+            i = i + 1
+
+    it "is not re-spelled as a literal at any resolver site":
+        val sites = ["src/compiler/99.loader/module_resolver/resolution.spl",
+            "src/compiler/20.hir/hir_lowering/module_surface_registry_index.spl",
+            "src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl",
+            "src/compiler/10.frontend/core/interpreter/module_loader_resolve.spl",
+            "src/compiler/80.driver/driver_entry_closure_core.spl"]
+        for site in sites:
+            val src = file_read(site)
+            expect(src.contains("\"nogc_async_mut\", \"nogc_sync_mut\"")).to_equal(false)
+            expect(src.contains("\"nogc_async_mut\",\n    \"nogc_sync_mut\"")).to_equal(false)
+
+    it "matches the seed's single search-order constant":
+        val rs = file_read("src/compiler_rust/compiler/src/module_resolver/mod.rs")
+        val decl = "const STDLIB_FAMILY_SEARCH_ORDER: [&str; 6] = ["
+        val start = rs.index_of(decl)
+        expect(start >= 0).to_equal(true)
+        val tail = rs.substring(start + decl.len())
+        val body = tail.substring(0, tail.index_of("];"))
+        var names: [text] = []
+        for part in body.split(","):
+            val t = part.trim().replace("\"", "")
+            if t != "":
+                names.push(t)
+        expect(names).to_equal(SOURCE_ROOT_STD_FAMILY_ORDER_V1)
+        # Every seed search loop reads that constant; none re-spells the list.
+        for site in ["src/compiler_rust/compiler/src/interpreter_module/path_resolution.rs",
+                "src/compiler_rust/compiler/src/pipeline/module_loader.rs",
+                "src/compiler_rust/compiler/src/module_resolver/resolution.rs"]:
+            val src = file_read(site)
+            expect(src.contains("STDLIB_FAMILY_SEARCH_ORDER")).to_equal(true)
+            expect(src.contains("\"nogc_async_mut\",\n                \"nogc_sync_mut\"")).to_equal(false)
+
+describe "unit-aware closure resolution":
+    it "refuses the canonical winner when it lies outside the declared dependencies":
+        driver_library_unit_scope_reset_v1()
+        val importer = FX + "/lib/common/user/user.spl"
+        val r = driver_library_mode_resolve_v1("std.probe.unit_probe", [FX + "/lib"], FX + "/lib/common/user", "", "probe.user")
+        val path = found_path(r.unwrap())
+        # The canonical order picks nogc_async_mut (fx-other) over common (fx-dep).
+        expect(path.ends_with("/lib/nogc_async_mut/probe/unit_probe.spl")).to_equal(true)
+        val err = driver_library_unit_import_check_v1(importer, path, "std.probe.unit_probe")
+        expect(err).to_contain("LIBRARY_UNIT_IMPORT_UNDECLARED")
+        expect(err).to_contain("fx-user")
+        expect(err).to_contain("fx-other")
+        expect(driver_library_unit_scope_state_v1()).to_equal("active")
+
+    it "accepts a target in a declared dependency":
+        driver_library_unit_scope_reset_v1()
+        val importer = FX + "/lib/common/user/user.spl"
+        val r = driver_library_mode_resolve_v1("std.probe.dep_only", [FX + "/lib"], FX + "/lib/common/user", "", "probe.user")
+        val path = found_path(r.unwrap())
+        expect(path.ends_with("/lib/common/probe/dep_only.spl")).to_equal(true)
+        expect(driver_library_unit_import_check_v1(importer, path, "std.probe.dep_only")).to_equal("")
+
+    it "stays inactive for today's tree, where no unit lists its sources":
+        driver_library_unit_scope_reset_v1()
+        val err = driver_library_unit_import_check_v1("src/lib/nogc_sync_mut/io/file_ops.spl",
+            "src/compiler/80.driver/driver_build/incremental.spl", "compiler.driver.driver_build.incremental")
+        expect(err).to_equal("")
+        expect(driver_library_unit_scope_state_v1()).to_equal("inactive")
+        driver_library_unit_scope_reset_v1()
+        val err_app = driver_library_unit_import_check_v1("src/app/cli/main.spl",
+            "src/lib/nogc_sync_mut/io/file_ops.spl", "std.io.file_ops")
+        expect(err_app).to_equal("")
+        expect(driver_library_unit_scope_state_v1()).to_equal("inactive")

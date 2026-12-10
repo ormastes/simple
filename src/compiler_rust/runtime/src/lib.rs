@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn rt_struct_alloc(size: i64) -> *mut u8;
     fn rt_struct_alloc_typed(size: i64, type_id: i64) -> *mut u8;
     fn rt_struct_check_type(value: i64, expected_type_id: i64) -> i8;
+    fn rt_struct_type_id(value: i64) -> i64;
 }
 
 #[cfg(feature = "runtime-symbol-table")]
@@ -43,6 +44,7 @@ fn static_runtime_symbol_entries() -> &'static [simple_runtime_abi::RuntimeSymbo
                 ("rt_struct_alloc", rt_struct_alloc as *const u8),
                 ("rt_struct_alloc_typed", rt_struct_alloc_typed as *const u8),
                 ("rt_struct_check_type", rt_struct_check_type as *const u8),
+                ("rt_struct_type_id", rt_struct_type_id as *const u8),
             ] {
                 if !entries.iter().any(|entry| entry.name == name) {
                     entries.push(simple_runtime_abi::RuntimeSymbolEntry::new(name, ptr));

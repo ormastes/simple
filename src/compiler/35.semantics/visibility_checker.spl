@@ -4,16 +4,75 @@
 # Extended with friend access control: supports Internal, Package, and
 # friend-based visibility checks.
 
-use compiler.hir.hir_types.{HirSymbol, SymbolId, SymbolTable}
+use compiler.hir.hir_types.{HirSymbol, SymbolId, SymbolKind, SymbolTable}
 use compiler.common.diagnostics.span.{Span}
-use compiler.common.dependency.visibility.{Visibility, DirManifest, check_friend_access}
+use compiler.common.dependency.visibility.{Visibility, DirManifest}
+use compiler.common.module_path_naming.{module_logical_name_from_path}
 use std.io_runtime.{file_exists}
+
+fn checker_visibility_or_private(visibility: Visibility) -> Visibility:
+    match visibility:
+        case Visibility.Public: Visibility.Public
+        case Visibility.Peer: Visibility.Peer
+        case Visibility.Up: Visibility.Up
+        case Visibility.Internal: Visibility.Internal
+        case Visibility.Package: Visibility.Package
+        case Visibility.Private: Visibility.Private
+        case _: Visibility.Private
+
+fn visibility_is_test_caller(path_or_module: text) -> bool:
+    """Mirror of Rust seed `is_test_caller`: test/** callers may inspect private items."""
+    if path_or_module == "":
+        return false
+    var norm = path_or_module.replace("\\", "/")
+    while norm.starts_with("./"):
+        norm = norm.substring(2)
+    norm.starts_with("test/") or norm.contains("/test/")
+
+fn visibility_norm_owner_key(module_or_path: text) -> text:
+    if module_or_path == "":
+        return ""
+    module_logical_name_from_path(module_or_path)
+
+fn checker_logical_parent(key: text) -> text:
+    val dot = key.last_index_of(".")
+    if dot <= 0:
+        return ""
+    key.substring(0, dot)
+
+fn visibility_skip_symbol_kind(kind: SymbolKind) -> bool:
+    match kind:
+        case SymbolKind.Module: true
+        case SymbolKind.Import: true
+        case SymbolKind.Variable: true
+        case SymbolKind.Parameter: true
+        case SymbolKind.TypeParam: true
+        case _: false
+
+fn checker_strip_dot_slash(path: text) -> text:
+    var norm = path.replace("\\", "/")
+    while norm.starts_with("./"):
+        norm = norm.substring(2)
+    norm
 
 fn checker_parent_dir(path: text) -> text:
     val slash = path.last_index_of("/")
     if slash <= 0:
         return ""
     path.substring(0, slash)
+
+fn visibility_same_dir_sibling(requester_module: text, requester_path: text, owner_module: text) -> bool:
+    val req_src = if requester_path != "": requester_path else: requester_module
+    val req_norm = checker_strip_dot_slash(req_src)
+    val own_norm = checker_strip_dot_slash(owner_module)
+    val req_raw_dir = checker_parent_dir(req_norm)
+    val own_raw_dir = checker_parent_dir(own_norm)
+    if req_raw_dir != "" and own_raw_dir != "" and req_raw_dir == own_raw_dir:
+        return true
+    val req_for_key = if requester_path != "" and not requester_module.contains(".") and not requester_module.contains("/"): requester_path else: requester_module
+    val req_pkg = checker_logical_parent(visibility_norm_owner_key(req_for_key))
+    val own_pkg = checker_logical_parent(visibility_norm_owner_key(owner_module))
+    req_pkg != "" and req_pkg == own_pkg
 
 fn checker_nearest_boundary_dir(path: text) -> text:
     var current = checker_parent_dir(path)
@@ -111,12 +170,14 @@ class VisibilityChecker:
     """
     current_module: text        # Module doing the accessing
     current_package: text       # Package of the accessing module
+    current_path: text          # Source path of the accessing module (optional)
     warnings: [VisibilityWarning]
 
     static fn new(current_module: text) -> VisibilityChecker:
         VisibilityChecker(
             current_module: current_module,
             current_package: "",
+            current_path: "",
             warnings: []
         )
 
@@ -124,36 +185,137 @@ class VisibilityChecker:
         VisibilityChecker(
             current_module: current_module,
             current_package: current_package,
+            current_path: "",
             warnings: []
         )
+
+    static fn with_path(current_module: text, current_path: text) -> VisibilityChecker:
+        val pkg_source = if current_path != "": current_path else: current_module
+        VisibilityChecker(
+            current_module: current_module,
+            current_package: checker_logical_parent(visibility_norm_owner_key(pkg_source)),
+            current_path: current_path,
+            warnings: []
+        )
+
+    fn effective_requester_path() -> text:
+        if self.current_path != "":
+            return self.current_path
+        self.current_module
+
+    fn effective_requester_package() -> text:
+        if self.current_package != "":
+            return self.current_package
+        checker_logical_parent(visibility_norm_owner_key(self.effective_requester_path()))
+
+    fn is_same_module(symbol_module: text) -> bool:
+        if symbol_module == self.current_module:
+            return true
+        val sym_key = visibility_norm_owner_key(symbol_module)
+        if sym_key == "":
+            return false
+        if sym_key == visibility_norm_owner_key(self.current_module):
+            return true
+        self.current_path != "" and sym_key == visibility_norm_owner_key(self.current_path)
 
     fn check_symbol_access(
         symbol: HirSymbol,
         symbol_module: text,
         access_span: Span
-    ) -> has_VisibilityWarning:
+    ) -> VisibilityWarning?:
         """Check if accessing a symbol from another module is allowed.
 
-        Returns warning if accessing a private symbol from another module.
-        Returns nil if access is allowed (public symbol or same module).
+        Returns Some(VisibilityWarning) for disallowed cross-module access, or None
+        when access is permitted (same module, public symbol, test caller, or
+        non-underscore same-directory sibling).
         """
+        if symbol_module == "" or symbol_module.starts_with("<"):
+            return None
+
+        if visibility_skip_symbol_kind(symbol.kind):
+            return None
+
         # Same module? Always allowed
-        if symbol_module == self.current_module:
-            return nil
+        if self.is_same_module(symbol_module):
+            return None
+
+        # Test callers may inspect private names of modules under test
+        if visibility_is_test_caller(self.current_module) or visibility_is_test_caller(self.current_path):
+            return None
 
         # Public symbol? Allowed from any module
-        if symbol.is_public:
-            return nil
+        val vis = checker_visibility_or_private(symbol.visibility)
+        if symbol.is_public or vis == Visibility.Public:
+            return None
 
-        # Private symbol from another module - emit warning
-        VisibilityWarning(
-            message: "accessing private symbol `{symbol.name}` from `{self.current_module}`",
-            symbol_name: symbol.name,
-            accessing_module: self.current_module,
-            defining_module: symbol_module,
-            span: access_span,
-            code: "W0401"
-        )
+        val req_path = self.effective_requester_path()
+        val req_pkg = self.effective_requester_package()
+        val sym_pkg = checker_logical_parent(visibility_norm_owner_key(symbol_module))
+
+        match vis:
+            case Visibility.Public:
+                return None
+            case Visibility.Peer:
+                if checker_same_peer_path(req_path, symbol_module):
+                    return None
+                return Some(VisibilityWarning(
+                    message: "accessing peer-visible symbol `{symbol.name}` outside same-path sibling layer",
+                    symbol_name: symbol.name,
+                    accessing_module: self.current_module,
+                    defining_module: symbol_module,
+                    span: access_span,
+                    code: "W0405"
+                ))
+            case Visibility.Up:
+                if checker_is_parent_facade(req_path, symbol_module):
+                    return None
+                return Some(VisibilityWarning(
+                    message: "accessing parent-visible symbol `{symbol.name}` from non-parent facade",
+                    symbol_name: symbol.name,
+                    accessing_module: self.current_module,
+                    defining_module: symbol_module,
+                    span: access_span,
+                    code: "W0404"
+                ))
+            case Visibility.Internal:
+                if req_pkg != "" and req_pkg == sym_pkg:
+                    return None
+                return Some(VisibilityWarning(
+                    message: "accessing internal symbol `{symbol.name}` from non-friend package `{req_pkg}` (target package: `{sym_pkg}`)",
+                    symbol_name: symbol.name,
+                    accessing_module: self.current_module,
+                    defining_module: symbol_module,
+                    span: access_span,
+                    code: "W0402"
+                ))
+            case Visibility.Package:
+                if req_pkg != "" and req_pkg == sym_pkg:
+                    return None
+                return Some(VisibilityWarning(
+                    message: "accessing package-private symbol `{symbol.name}` from outside package `{sym_pkg}`",
+                    symbol_name: symbol.name,
+                    accessing_module: self.current_module,
+                    defining_module: symbol_module,
+                    span: access_span,
+                    code: "W0403"
+                ))
+            case Visibility.Private:
+                # Same-directory siblings share plain private names, while `_`-prefixed
+                # top-level names remain module-internal.
+                if visibility_same_dir_sibling(self.current_module, self.current_path, symbol_module) and not symbol.name.starts_with("_"):
+                    return None
+                val access_msg = if symbol.kind == SymbolKind.Function:
+                    "accessing private fn `{symbol.name}` of `{symbol_module}` from `{self.current_module}`"
+                else:
+                    "accessing private symbol `{symbol.name}` from `{self.current_module}`"
+                return Some(VisibilityWarning(
+                    message: access_msg,
+                    symbol_name: symbol.name,
+                    accessing_module: self.current_module,
+                    defining_module: symbol_module,
+                    span: access_span,
+                    code: "W0401"
+                ))
 
     fn check_symbol_access_with_friends(
         symbol_name: text,
@@ -171,17 +333,28 @@ class VisibilityChecker:
         - Up: allowed for immediate parent facade
         - Internal: allowed for same package or declared friends
         - Package: allowed for same package only
-        - Private: allowed for same file only
+        - Private: allowed for same file or non-underscore same-dir sibling (or test caller)
         """
-        # Same module? Always allowed
-        if symbol_module == self.current_module:
+        if symbol_module == "" or symbol_module.starts_with("<"):
             return None
+
+        # Same module? Always allowed
+        if self.is_same_module(symbol_module):
+            return None
+
+        # Test callers may inspect private names of modules under test
+        if visibility_is_test_caller(self.current_module) or visibility_is_test_caller(self.current_path):
+            return None
+
+        val req_path = self.effective_requester_path()
+        val req_pkg = self.effective_requester_package()
+        val sym_pkg = if symbol_package != "": symbol_package else: checker_logical_parent(visibility_norm_owner_key(symbol_module))
 
         match symbol_visibility:
             case Visibility.Public:
                 return None
             case Visibility.Peer:
-                if checker_same_peer_path(self.current_module, symbol_module):
+                if checker_same_peer_path(req_path, symbol_module):
                     return None
                 return Some(VisibilityWarning(
                     message: "accessing peer-visible symbol `{symbol_name}` outside same-path sibling layer",
@@ -192,7 +365,7 @@ class VisibilityChecker:
                     code: "W0405"
                 ))
             case Visibility.Up:
-                if checker_is_parent_facade(self.current_module, symbol_module):
+                if checker_is_parent_facade(req_path, symbol_module):
                     return None
                 return Some(VisibilityWarning(
                     message: "accessing parent-visible symbol `{symbol_name}` from non-parent facade",
@@ -204,16 +377,16 @@ class VisibilityChecker:
                 ))
             case Visibility.Internal:
                 # Same package? Allowed
-                if self.current_package == symbol_package:
+                if req_pkg != "" and req_pkg == sym_pkg:
                     return None
                 # Friend check if manifest available
                 if target_manifest.?:
                     val manifest = target_manifest ?? DirManifest.new("")
-                    if manifest.is_friend(self.current_package):
+                    if manifest.is_friend(req_pkg) or manifest.is_friend(self.current_package):
                         return None
                 # Not a friend — warning
                 return Some(VisibilityWarning(
-                    message: "accessing internal symbol `{symbol_name}` from non-friend package `{self.current_package}` (target package: `{symbol_package}`)",
+                    message: "accessing internal symbol `{symbol_name}` from non-friend package `{req_pkg}` (target package: `{sym_pkg}`)",
                     symbol_name: symbol_name,
                     accessing_module: self.current_module,
                     defining_module: symbol_module,
@@ -222,10 +395,10 @@ class VisibilityChecker:
                 ))
             case Visibility.Package:
                 # Same package? Allowed
-                if self.current_package == symbol_package:
+                if req_pkg != "" and req_pkg == sym_pkg:
                     return None
                 return Some(VisibilityWarning(
-                    message: "accessing package-private symbol `{symbol_name}` from outside package `{symbol_package}`",
+                    message: "accessing package-private symbol `{symbol_name}` from outside package `{sym_pkg}`",
                     symbol_name: symbol_name,
                     accessing_module: self.current_module,
                     defining_module: symbol_module,
@@ -233,6 +406,8 @@ class VisibilityChecker:
                     code: "W0403"
                 ))
             case Visibility.Private:
+                if visibility_same_dir_sibling(self.current_module, self.current_path, symbol_module) and not symbol_name.starts_with("_"):
+                    return None
                 return Some(VisibilityWarning(
                     message: "accessing private symbol `{symbol_name}` from `{self.current_module}`",
                     symbol_name: symbol_name,
@@ -276,3 +451,5 @@ fn check_and_warn(
         checker.record_warning(warning_value)
 
 # Export public API
+export VisibilityWarning, VisibilityChecker, check_and_warn
+export visibility_is_test_caller, visibility_same_dir_sibling, visibility_norm_owner_key

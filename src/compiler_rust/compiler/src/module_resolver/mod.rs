@@ -19,6 +19,19 @@ pub(crate) mod var_overlay;
 
 pub(crate) use resolution::clear_numbered_dir_cache;
 
+/// THE tier search order for a tier-less `std.X` import: one definition for every
+/// seed search site, mirroring `SOURCE_ROOT_STD_FAMILY_ORDER_V1`
+/// (src/compiler/00.common/source_root_resolution.spl); parity is pinned by
+/// test/01_unit/compiler/80.driver/library_unit_import_resolve_wiring_spec.spl.
+pub(crate) const STDLIB_FAMILY_SEARCH_ORDER: [&str; 6] = [
+    "nogc_async_mut",
+    "nogc_sync_mut",
+    "nogc_async_immut",
+    "common",
+    "gc_async_mut",
+    "nogc_async_mut_noalloc",
+];
+
 // Re-export public types
 pub use types::{
     ChildModule, DirectoryManifest, ModuleLifecycle, ModuleResolver, ModuleState, ResolveResult, ResolvedModule,

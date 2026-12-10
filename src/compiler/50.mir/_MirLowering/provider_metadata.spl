@@ -1962,6 +1962,27 @@ impl MirLowering:
 # consumer SymbolId or a pointer into a consumer scope. Per-module demand
 # state (provider_method_modules / _consumer / _materialized) is reset by
 # lower_module and emptied before the scope pauses.
+
+# ensure_provider_session_v1 decision codes (memory-retention accounting,
+# emitted by the driver through SIMPLE_MEM_SNAPSHOT_FILE).
+val MIR_PROVIDER_SESSION_HIT_V1: i64 = 0
+val MIR_PROVIDER_SESSION_REBUILD_EMPTY_KEY_V1: i64 = 1
+val MIR_PROVIDER_SESSION_REBUILD_KEY_CHANGED_V1: i64 = 2
+val MIR_PROVIDER_SESSION_REBUILD_COUNT_CHANGED_V1: i64 = 3
+val MIR_PROVIDER_SESSION_REBUILD_NAMES_CHANGED_V1: i64 = 4
+
+fn mir_provider_session_reuse_reason_v1(requested_key: text, installed_key: text,
+        provider_count: i64, installed_names: i64, installed_links: i64, names_match: bool) -> i64:
+    if requested_key == "":
+        return MIR_PROVIDER_SESSION_REBUILD_EMPTY_KEY_V1
+    if requested_key != installed_key:
+        return MIR_PROVIDER_SESSION_REBUILD_KEY_CHANGED_V1
+    if installed_names != provider_count or installed_links != provider_count:
+        return MIR_PROVIDER_SESSION_REBUILD_COUNT_CHANGED_V1
+    if not names_match:
+        return MIR_PROVIDER_SESSION_REBUILD_NAMES_CHANGED_V1
+    MIR_PROVIDER_SESSION_HIT_V1
+
 impl MirLowering:
     fn consumer_binds_bare_struct_v1(leaf_name: text) -> bool:
         """True when the active consumer lexically binds `leaf_name` to a
@@ -2022,17 +2043,22 @@ impl MirLowering:
         snapshot. An empty requested key never authorizes cross-call reuse;
         it builds a fresh one-shot session index for the current module."""
         val requested_key = self.provider_session_requested_key
+        var same = true
         if requested_key != "" and requested_key == self.provider_session_content_key and
                 self.provider_session_names.len() == providers.len() and self.provider_session_links_ready.len() == providers.len():
-            var same = true
             var check_i = 0
             while same and check_i < providers.len():
                 val check_module: HirModule = providers[check_i]
                 if check_module.name != self.provider_session_names[check_i]:
                     same = false
                 check_i = check_i + 1
-            if same:
-                return
+        val reason = mir_provider_session_reuse_reason_v1(requested_key, self.provider_session_content_key,
+            providers.len(), self.provider_session_names.len(), self.provider_session_links_ready.len(), same)
+        self.provider_session_last_reason = reason
+        if reason == MIR_PROVIDER_SESSION_HIT_V1:
+            self.provider_session_hit_count = self.provider_session_hit_count + 1
+            return
+        self.provider_session_build_count = self.provider_session_build_count + 1
         self.provider_session_needs_promotion = true
         self.provider_default_literal_owners_v1 = {}
         self.provider_default_literal_consts_v1 = {}

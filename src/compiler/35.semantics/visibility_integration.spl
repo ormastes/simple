@@ -2,10 +2,11 @@
 #
 # Walks HIR modules to find cross-module symbol accesses and check visibility.
 
-use compiler.hir.hir_types.{HirModule, SymbolId, SymbolTable}
-use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirStmt, HirStmtKind, HirBlock, HirFunction, HirMatchArm, HirCallArg, HirIfArm}
-use visibility_checker.{VisibilityChecker, VisibilityWarning}
+use compiler.hir.hir_types.{HirModule, SymbolId, SymbolTable, MethodResolution}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirStmt, HirStmtKind, HirBlock, HirFunction, HirMatchArm, HirCallArg, HirIfArm, HirEnumPayload, HirCompClauseKind}
+use visibility_checker.{VisibilityChecker, VisibilityWarning, visibility_is_test_caller}
 use compiler.common.diagnostics.span.{Span}
+use compiler.common.module_path_naming.{module_logical_name_from_path}
 
 # Check visibility for all cross-module accesses in a HIR module
 fn check_module_visibility(
@@ -13,14 +14,23 @@ fn check_module_visibility(
     current_module_name: text
 ) -> [VisibilityWarning]:
     """Walk HIR module and collect visibility warnings for cross-module accesses."""
+    if visibility_is_test_caller(current_module_name) or visibility_is_test_caller(hir_module.path):
+        return []
 
-    var checker = VisibilityChecker.new(current_module_name)
+    var checker = VisibilityChecker.with_path(current_module_name, hir_module.path)
     val symbols = hir_module.symbols
 
-    # Check all functions
+    # Check all functions (iterate by keys for Stage 2 native safety)
     val funcs = hir_module.functions
-    for func in funcs.values():
+    for func_id in funcs.keys():
+        val func = funcs[func_id]
         check_function_visibility(func, symbols, checker)
+
+    # Check constant initializers
+    val consts = hir_module.constants
+    for const_id in consts.keys():
+        val const_def = consts[const_id]
+        check_expr_visibility(const_def.value, symbols, checker)
 
     checker.get_warnings()
 
@@ -55,6 +65,25 @@ fn check_args_visibility(
         # HirExpr here copies nested call trees on value-semantics runtimes.
         check_expr_visibility(arg.value, symbols, checker)
 
+fn check_method_resolution_visibility(
+    resolution: MethodResolution,
+    symbols: SymbolTable,
+    checker: VisibilityChecker,
+    access_span: Span
+):
+    """Check visibility of resolved call targets (UFCS free fns, static/instance methods)."""
+    match resolution:
+        case MethodResolution.InstanceMethod(_, method_id):
+            check_symbol_visibility(method_id, symbols, checker, access_span)
+        case MethodResolution.TraitMethod(_, method_id):
+            check_symbol_visibility(method_id, symbols, checker, access_span)
+        case MethodResolution.FreeFunction(func_id):
+            check_symbol_visibility(func_id, symbols, checker, access_span)
+        case MethodResolution.StaticMethod(_, method_id):
+            check_symbol_visibility(method_id, symbols, checker, access_span)
+        case _:
+            pass
+
 fn check_stmt_visibility(
     stmt: HirStmt,
     symbols: SymbolTable,
@@ -84,8 +113,19 @@ fn check_expr_visibility(
     This is where we detect cross-module symbol accesses and check visibility.
     """
     match expr.kind:
+        case StringLit(_, interpolations):
+            match interpolations:
+                case Some(interps):
+                    for interp in interps:
+                        check_expr_visibility(interp.expr, symbols, checker)
+                case None:
+                    pass
+
         case Var(symbol_id):
             # Variable/function/class reference - check visibility
+            check_symbol_visibility(symbol_id, symbols, checker, expr.span)
+
+        case NamedVar(symbol_id, _):
             check_symbol_visibility(symbol_id, symbols, checker, expr.span)
 
         case Field(base, _, resolved):
@@ -96,13 +136,31 @@ fn check_expr_visibility(
                 case None:
                     pass
 
+        case OptionalChain(base, _):
+            check_expr_visibility(base, symbols, checker)
+
+        case NullCoalesce(left, right):
+            check_expr_visibility(left, symbols, checker)
+            check_expr_visibility(right, symbols, checker)
+
+        case ExistsCheck(base):
+            check_expr_visibility(base, symbols, checker)
+
+        case Unwrap(base):
+            check_expr_visibility(base, symbols, checker)
+
         case Call(callee, args, _):
             check_expr_visibility(callee, symbols, checker)
             check_args_visibility(args, symbols, checker)
 
-        case MethodCall(receiver, _, args, _):
+        case MethodCall(receiver, _, args, resolution):
             check_expr_visibility(receiver, symbols, checker)
             check_args_visibility(args, symbols, checker)
+            check_method_resolution_visibility(resolution, symbols, checker, expr.span)
+
+        case StaticCall(_, _, args, resolution):
+            check_args_visibility(args, symbols, checker)
+            check_method_resolution_visibility(resolution, symbols, checker, expr.span)
 
         case Binary(_, left, right):
             check_expr_visibility(left, symbols, checker)
@@ -133,11 +191,40 @@ fn check_expr_visibility(
         case Block(block):
             check_block_visibility(block, symbols, checker)
 
+        case Loop(body, _):
+            check_block_visibility(body, symbols, checker)
+
+        case While(cond, body, _):
+            check_expr_visibility(cond, symbols, checker)
+            check_block_visibility(body, symbols, checker)
+
+        case For(_, iter, body, _):
+            check_expr_visibility(iter, symbols, checker)
+            check_block_visibility(body, symbols, checker)
+
+        case With(items, body):
+            for item in items:
+                check_expr_visibility(item.context_expr, symbols, checker)
+            check_block_visibility(body, symbols, checker)
+
         case ArrayLit(elements, _):
             for elem in elements:
                 check_expr_visibility(elem, symbols, checker)
 
+        case ArrayRepeat(value, count, _):
+            check_expr_visibility(value, symbols, checker)
+            check_expr_visibility(count, symbols, checker)
+
         case TupleLit(elements):
+            for elem in elements:
+                check_expr_visibility(elem, symbols, checker)
+
+        case DictLit(entries, _, _):
+            for (k_expr, v_expr) in entries:
+                check_expr_visibility(k_expr, symbols, checker)
+                check_expr_visibility(v_expr, symbols, checker)
+
+        case SetLit(elements, _):
             for elem in elements:
                 check_expr_visibility(elem, symbols, checker)
 
@@ -148,6 +235,25 @@ fn check_expr_visibility(
                     check_expr_visibility(arm.guard, symbols, checker)
                 check_block_visibility(arm.body, symbols, checker)
 
+        case TryCatch(body, clauses, finally_):
+            check_block_visibility(body, symbols, checker)
+            for clause in clauses:
+                check_block_visibility(clause.body, symbols, checker)
+            match finally_:
+                case Some(fblock):
+                    check_block_visibility(fblock, symbols, checker)
+                case None:
+                    pass
+
+        case CfgSelect(_, arms, else_):
+            for arm_block in arms:
+                check_block_visibility(arm_block, symbols, checker)
+            match else_:
+                case Some(eblock):
+                    check_block_visibility(eblock, symbols, checker)
+                case None:
+                    pass
+
         case Return(value):
             match value:
                 case Some(return_value):
@@ -155,12 +261,93 @@ fn check_expr_visibility(
                 case None:
                     pass
 
+        case Break(_, value):
+            match value:
+                case Some(break_value):
+                    check_expr_visibility(break_value, symbols, checker)
+                case None:
+                    pass
+
+        case Throw(value):
+            check_expr_visibility(value, symbols, checker)
+
+        case Try(inner):
+            check_expr_visibility(inner, symbols, checker)
+
+        case Await(inner):
+            check_expr_visibility(inner, symbols, checker)
+
+        case Yield(value):
+            match value:
+                case Some(yield_value):
+                    check_expr_visibility(yield_value, symbols, checker)
+                case None:
+                    pass
+
+        case StructLit(_, fields):
+            for (_, field_expr) in fields:
+                check_expr_visibility(field_expr, symbols, checker)
+
+        case EnumLit(_, _, payload):
+            match payload:
+                case Some(p):
+                    match p:
+                        case HirEnumPayload.Tuple(values):
+                            for v in values:
+                                check_expr_visibility(v, symbols, checker)
+                        case HirEnumPayload.Struct(fields):
+                            for (_, fv) in fields:
+                                check_expr_visibility(fv, symbols, checker)
+                case None:
+                    pass
+
+        case Cast(inner, _):
+            check_expr_visibility(inner, symbols, checker)
+
+        case As(inner, _):
+            check_expr_visibility(inner, symbols, checker)
+
+        case ConvertCall(inner, _):
+            check_expr_visibility(inner, symbols, checker)
+
+        case Range(start, end, _, step):
+            match start:
+                case Some(s): check_expr_visibility(s, symbols, checker)
+                case None: pass
+            match end:
+                case Some(e): check_expr_visibility(e, symbols, checker)
+                case None: pass
+            match step:
+                case Some(st): check_expr_visibility(st, symbols, checker)
+                case None: pass
+
+        case Comprehension(_, body_expr, clauses):
+            check_expr_visibility(body_expr, symbols, checker)
+            for clause in clauses:
+                match clause.kind:
+                    case HirCompClauseKind.For(_, iter):
+                        check_expr_visibility(iter, symbols, checker)
+                    case HirCompClauseKind.If(cond):
+                        check_expr_visibility(cond, symbols, checker)
+
         case Index(base, index):
             check_expr_visibility(base, symbols, checker)
             check_expr_visibility(index, symbols, checker)
 
+        case TupleIndex(base, _):
+            check_expr_visibility(base, symbols, checker)
+
         case Lambda(_, body, _):
             check_expr_visibility(body, symbols, checker)
+
+        case LossBlock(body):
+            check_block_visibility(body, symbols, checker)
+
+        case NogradBlock(body):
+            check_block_visibility(body, symbols, checker)
+
+        case UnsafeBlock(body):
+            check_block_visibility(body, symbols, checker)
 
         case _:
             pass
@@ -186,15 +373,6 @@ fn check_symbol_visibility(
         case None:
             return  # Local symbol, no visibility check needed
 
-    # The HIR owner can be recorded as a source path while the driver supplies
-    # a dotted module key. Resolve both to the same logical owner before
-    # asking the checker; otherwise a module can warn on access to its own
-    # private symbol merely because the two spellings differ.
-    val owner_key = visibility_owner_key(defining_module)
-    val requester_key = visibility_owner_key(checker.current_module)
-    if owner_key == requester_key:
-        return
-
     # Check visibility and record warning if needed
     val warning = checker.check_symbol_access(symbol, defining_module, access_span)
     match warning:
@@ -204,14 +382,9 @@ fn check_symbol_visibility(
             pass
 
 fn visibility_owner_key(module_name: text) -> text:
-    var owner = module_name
-    while owner.starts_with("../"):
-        owner = owner.substring(3)
-    if owner.starts_with("./"):
-        owner = owner.substring(2)
-    if owner.starts_with("src/"):
-        owner = owner.substring(4)
-    owner.replace(".spl", "").replace(".sdn", "").replace("/", ".")
+    if module_name == "":
+        return ""
+    module_logical_name_from_path(module_name)
 
 export check_module_visibility, visibility_owner_key
 

@@ -4288,6 +4288,16 @@ impl Lowerer {
                 inner,
                 ..
             }) if *inner == TypeId::STRING && default_hir.ty == TypeId::STRING => TypeId::STRING,
+            // The `Option<text>` spelling of the same slot: left as the Option
+            // enum, `(o ?? "") == "x"` compared an Optional with a bare text
+            // (E1003, seed_option_equality_unwraps_inconsistently_2026-12-09).
+            Some(HirType::Enum { name, .. })
+                if name == "Option"
+                    && default_hir.ty == TypeId::STRING
+                    && self.result_like_payload_type(result_ty) == Some(TypeId::STRING) =>
+            {
+                TypeId::STRING
+            }
             // `any?` coalesces to plain `any`: the payload word of an erased
             // optional IS the tagged RuntimeValue an `any` slot holds, and MIR
             // (lowering_expr_builtin.rs, `rt_unwrap_or_self`) only unboxes a
