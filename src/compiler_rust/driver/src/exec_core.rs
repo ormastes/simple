@@ -853,8 +853,10 @@ impl ExecCore {
         // Lower to MIR
         let coverage_enabled = simple_compiler::is_coverage_enabled();
         let coverage_file = coverage_enabled.then(|| "<memory>".to_string());
-        let mir_module = lower_to_mir_jit(&hir_module, coverage_enabled, coverage_file)
+        let mut mir_module = lower_to_mir_jit(&hir_module, coverage_enabled, coverage_file)
             .map_err(|e| format!("MIR lowering error: {}", e))?;
+        // Body-less `@extern("runtime", "rt_x")` aliases call their target (todo 1138).
+        simple_compiler::mir::apply_extern_alias_call_renames(&mut mir_module);
 
         // Check if we have a proper main function
         let has_main_function = mir_module.functions.iter().any(|f| f.name == "main");
@@ -1597,6 +1599,10 @@ impl ExecCore {
             Ok(m) => m,
             Err(e) => return Err(jit_strict_fallback_error_for("MIR lowering error", &e, Some(path))),
         };
+        // Body-less `@extern("runtime", "rt_x")` aliases call their target, as in
+        // native-build (todo 1138). Before reachability and the unresolvable-
+        // extern splice below, which must see the target, not the alias.
+        simple_compiler::mir::apply_extern_alias_call_renames(&mut mir_module);
         phase.mark("mir_lower");
         if trace {
             eprintln!(
@@ -1649,10 +1655,21 @@ impl ExecCore {
         // so filtering here leaves the transformed MIR unchanged; it only stops
         // unused declarations from forcing (and being named in) the splice.
         let referenced = simple_compiler::mir::referenced_function_names(&mir_module);
+        // A bodied function of the same name (a local fn shadowing a
+        // glob-imported extern) is a definition, not an unresolved import:
+        // splicing it sent the call to the interpreter bridge, which found no
+        // such function (todo 1138; native-build already lets the body win).
+        let bodied: HashSet<&str> = mir_module
+            .functions
+            .iter()
+            .filter(|f| !f.blocks.is_empty())
+            .map(|f| f.name.as_str())
+            .collect();
         let unresolvable_externs: HashSet<String> = mir_module
             .extern_fn_names
             .iter()
             .filter(|name| referenced.contains(name.as_str()))
+            .filter(|name| !bodied.contains(name.as_str()))
             .filter(|name| !simple_compiler::codegen::jit::jit_import_resolves(self.symbol_provider.as_ref(), name.as_str()))
             // Byte/word accessors are lowered inline by codegen; they never
             // need a runtime symbol, so they must not be spliced through the

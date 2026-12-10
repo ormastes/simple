@@ -866,6 +866,9 @@ thread_local! {
     /// These cannot be reassigned but support functional update with ->
     pub(crate) static IMMUTABLE_VARS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
     pub(crate) static EXTERN_FUNCTIONS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+    /// Body-less `@extern("runtime", "rt_x") fn alias(...)` declarations:
+    /// alias -> link symbol (todo 1138). Extern dispatch binds the target.
+    pub(crate) static EXTERN_LINK_NAMES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     /// Current context object for context blocks (DSL support)
     pub(crate) static CONTEXT_OBJECT: RefCell<Option<Value>> = const { RefCell::new(None) };
     /// Name of the variable holding the context object (for mutation persistence)
@@ -1524,6 +1527,7 @@ pub fn clear_interpreter_state() {
     CONST_NAMES.with(|cell| cell.borrow_mut().clear());
     IMMUTABLE_VARS.with(|cell| cell.borrow_mut().clear());
     EXTERN_FUNCTIONS.with(|cell| cell.borrow_mut().clear());
+    EXTERN_LINK_NAMES.with(|cell| cell.borrow_mut().clear());
 
     // Clear user macros
     USER_MACROS.with(|cell| cell.borrow_mut().clear());
@@ -1960,6 +1964,31 @@ pub(crate) fn insert_block_scoped_enum(name: String, def: Arc<EnumDef>) {
     }
 }
 
+/// Register an `extern fn` declaration for interpreter dispatch. A body-less
+/// `@extern("runtime", "rt_x") fn alias(...)` also records alias -> `rt_x`
+/// (same `extern_attribute_link_target` rule as the seed native-build, todo
+/// 1138), so a call to `alias` dispatches the target symbol.
+pub(crate) fn register_extern_decl(ext: &simple_parser::ast::ExternDef) {
+    EXTERN_FUNCTIONS.with(|cell| cell.borrow_mut().insert(ext.name.clone()));
+    if let Some(target) = crate::hir::lower::module_lowering::extern_attribute_link_target(&ext.attributes) {
+        if target != ext.name {
+            EXTERN_LINK_NAMES.with(|cell| cell.borrow_mut().insert(ext.name.clone(), target));
+        }
+    }
+}
+
+/// The link symbol a registered extern alias binds, if `name` is one.
+pub(crate) fn extern_link_target(name: &str) -> Option<String> {
+    EXTERN_LINK_NAMES.with(|cell| {
+        let map = cell.borrow();
+        if map.is_empty() {
+            None
+        } else {
+            map.get(name).cloned()
+        }
+    })
+}
+
 /// Insert an enum into `GLOBAL_ENUMS` and record an undo entry if inside a
 /// local block/function/match-arm scope.
 pub(crate) fn insert_block_global_enum(name: String, def: Arc<EnumDef>) {
@@ -1979,6 +2008,7 @@ interpreter_thread_state! {
     const_names: std::collections::HashSet<String> = CONST_NAMES,
     immutable_vars: std::collections::HashSet<String> = IMMUTABLE_VARS,
     extern_functions: std::collections::HashSet<String> = EXTERN_FUNCTIONS,
+    extern_link_names: HashMap<String, String> = EXTERN_LINK_NAMES,
     block_scoped_enums: HashMap<String, Arc<EnumDef>> = BLOCK_SCOPED_ENUMS,
     bitfields: HashMap<String, Arc<BitfieldDef>> = BITFIELDS,
     newtypes: HashMap<String, Arc<NewtypeDef>> = NEWTYPES,

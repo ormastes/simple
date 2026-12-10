@@ -3908,6 +3908,11 @@ pub(crate) fn call_extern_function_with_values(
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
     // Diagram tracing for extern function calls
+    // A body-less `@extern("runtime", "rt_x") fn alias(...)` dispatches its
+    // link symbol (todo 1138), before the sandbox check so a deny on the real
+    // symbol cannot be sidestepped through an alias.
+    let aliased = crate::interpreter::extern_link_target(name);
+    let name = aliased.as_deref().unwrap_or(name);
     if diagram_sffi::is_diagram_enabled() {
         diagram_sffi::trace_call(name);
     }

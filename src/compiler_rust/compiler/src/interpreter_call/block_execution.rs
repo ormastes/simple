@@ -10,7 +10,7 @@ use crate::error::{codes, CompileError, ErrorContext};
 use crate::interpreter::{
     evaluate_expr, exec_assignment, exec_augmented_assignment, lazy_assign_target, exec_with, get_type_name, pattern_matches,
     eval_decision_cond, record_decision_site, sub_elif, SUB_GUARD, SUB_STMT, BLOCK_SCOPED_ENUMS, CONST_NAMES,
-    CONTEXT_OBJECT, CONTEXT_VAR_NAME, EXTERN_FUNCTIONS, GLOBAL_ENUMS, IMMUTABLE_VARS, MACRO_DEFINITION_ORDER, MIXINS,
+    CONTEXT_OBJECT, CONTEXT_VAR_NAME, GLOBAL_ENUMS, IMMUTABLE_VARS, MACRO_DEFINITION_ORDER, MIXINS,
     MODULE_GLOBALS, MODULE_GLOBAL_BINDINGS_BY_OWNER, MODULE_GLOBALS_BY_OWNER, CURRENT_EXEC_MODULE, TRAIT_IMPLS, TRAITS,
     USER_MACROS, visit_pattern_binding_names,
 };
@@ -1076,7 +1076,7 @@ pub(super) fn exec_block_closure_into(
             Node::Extern(ext) => {
                 // Handle extern function declarations inside block closures (like in `it` blocks)
                 // Register the extern function so it can be called within this block
-                EXTERN_FUNCTIONS.with(|cell| cell.borrow_mut().insert(ext.name.clone()));
+                crate::interpreter::register_extern_decl(ext);
                 last_value = Value::Nil;
             }
             Node::With(with_stmt) => {

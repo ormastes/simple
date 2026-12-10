@@ -1321,7 +1321,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
             }
             Node::Extern(ext) => {
                 extern_functions.insert(ext.name.clone(), ext.clone());
-                EXTERN_FUNCTIONS.with(|cell| cell.borrow_mut().insert(ext.name.clone()));
+                crate::interpreter::register_extern_decl(ext);
             }
             Node::ExternClass(ec) => {
                 // Register extern class as a type for SFFI object creation
