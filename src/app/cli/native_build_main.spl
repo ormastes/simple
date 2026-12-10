@@ -44,7 +44,8 @@ use app.cli.native_build_parse_closure_owner.{native_build_publish_parse_closure
     native_build_private_closure_parent_v1, native_build_private_closure_finish_v1,
     native_build_closure_transport_save_v1, native_build_closure_transport_restore_v1,
     NATIVE_BUILD_PARSE_CLOSURE_CONSUMER_ENV_V1, NATIVE_BUILD_PARSE_CLOSURE_SELECTED_ENV_V1}
-use app.cli.native_build_inherited_worker_authority_v1.{native_build_inherited_worker_payload_requires_v1}
+use app.cli.native_build_inherited_worker_authority_v1.{native_build_inherited_worker_payload_requires_v1,
+    native_build_fanout_needs_published_closure_v1}
 use app.io._CliCompile.native_build_closure_request_admit.{native_build_closure_request_admit_v1}
 use compiler.common.library_mode_policy_v1.{library_mode_parse_args_v1, library_mode_closure_digest_v1}
 use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_request_open_v1,
@@ -4222,6 +4223,11 @@ fn _run_native_build_worker_request_v1(
         native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
         return 1
     if not tldr_imports_enabled_v1():
+        # Ordering invariant: this non-forced publish_once runs BEFORE the
+        # focused capsule's ensure_published (fanout-forced) publish. A
+        # non-forced call with expected=false clears the closure env and
+        # returns Ok(false), so it must never run after the forced publish —
+        # that would silently wipe the request the fan-out children inherit.
         val _closure_reused = match native_build_closure_publish_once_v1(args, frontend_cache_dir,
                 policy.handoff.policy_digest, simple_bin, library_policy.mode, selected_compiler,
                 private_closure_parent):
@@ -4804,10 +4810,13 @@ fn native_build_has_entry(args: [text]) -> bool:
 # Ok(false): nothing expected, or this call published (the single walk).
 # Err: missing/mismatched inherited request or failed publication; never a
 # silent re-walk. Must run after the source-authority step.
+# reason: fanout_publish_required mirrors the pinned admission classifier's
+# boolean policy contract (see native_build_fanout_needs_published_closure_v1)
+@allow(primitive_api)
 pub fn native_build_closure_publish_once_v1(args: [text], frontend_cache_dir: text,
         policy_digest: text, simple_bin: text, library_mode: text,
         selected_compiler: NativeBuildSelectedCompilerV1? = None,
-        private_closure_parent: text = "") -> Result<bool, text>:
+        private_closure_parent: text = "", fanout_publish_required: bool = false) -> Result<bool, text>:
     # Publisher marks itself and descendants consumers; SIMPLE_*_SHARD is set
     # inside the child (compile_targets), too late to be the only signal.
     val closure_child = (env_get(NATIVE_BUILD_PARSE_CLOSURE_CONSUMER_ENV_V1) ?? "") == "1" or
@@ -4820,7 +4829,8 @@ pub fn native_build_closure_publish_once_v1(args: [text], frontend_cache_dir: te
         closure_request_dir = frontend_cache_dir
     if closure_request_dir == "":
         closure_request_dir = env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? ""
-    val closure_publication_expected = native_build_inherited_worker_payload_requires_v1(args, false)
+    val closure_publication_expected = native_build_inherited_worker_payload_requires_v1(args, false) or
+        fanout_publish_required
     if closure_publication_expected and not closure_child and closure_request_dir == "":
         return Err("private closure transport was not allocated by the coordinator")
     val inherited_request = env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? ""
@@ -4910,7 +4920,10 @@ pub fn native_build_closure_drop_prepublished_v1(refresh: bool, retire_installed
 # BEFORE the file-worker/HIR/MIR prepass, so its children only consume.
 # Uses the same producer binding, policy digest and library mode that
 # run_native_build_worker would, so the later in-process call reuses it.
-pub fn native_build_coordinator_prepublish_closure_v1(worker_args: [text]) -> bool:
+# reason: boolean fan-out policy passthrough matching the publish_once contract
+@allow(primitive_api)
+pub fn native_build_coordinator_prepublish_closure_v1(worker_args: [text],
+        fanout_publish_required: bool = false) -> bool:
     native_build_bind_cache_dirs_from_args_v1(worker_args)
     val library_policy = match library_mode_parse_args_v1(worker_args):
         case Ok(value): value
@@ -4931,7 +4944,7 @@ pub fn native_build_coordinator_prepublish_closure_v1(worker_args: [text]) -> bo
             return false
     match native_build_closure_publish_once_v1(worker_args,
             native_build_frontend_cache_dir_arg(worker_args), policy.handoff.policy_digest,
-            simple_bin, library_policy.mode):
+            simple_bin, library_policy.mode, None, "", fanout_publish_required):
         case Ok(_): true
         case Err(reason):
             eprint "error: " + reason
@@ -4955,15 +4968,24 @@ pub fn native_build_closure_ensure_published_for_shards_v1(args: [text]) -> bool
         env_get("SIMPLE_MIR_SHARD") ?? "")
     if shard_child or native_build_shard_worker_closure_reused_v1():
         return true
-    if tldr_imports_enabled_v1() or not args.contains("--entry-closure"):
+    val tldr_enabled = tldr_imports_enabled_v1()
+    val fanout_needs = native_build_fanout_needs_published_closure_v1(tldr_enabled,
+        native_build_hir_shard_count(args),
+        (env_get("SIMPLE_MIR_SHARDING") ?? "") != "0")
+    val publish_needed = (args.contains("--entry-closure") and not tldr_enabled) or fanout_needs
+    if not publish_needed:
         return true
     val cache_dir = if native_build_frontend_cache_dir_arg(args) != "":
         native_build_frontend_cache_dir_arg(args)
     else:
         env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? ""
     if cache_dir == "":
+        # Unreachable via the plain CLI (the driver always binds a frontend
+        # cache dir); only an env-scrubbed embedding can arrive here. A
+        # per-file fan-out without a published closure still aborts its
+        # children, matching the pre-fix --entry-closure behavior.
         return true
-    native_build_coordinator_prepublish_closure_v1(args)
+    native_build_coordinator_prepublish_closure_v1(args, fanout_needs)
 
 # Focused Stage3/Stage4 capsule child/link admission: validate an inherited
 # `SIMPLE_PARSE_CLOSURE_REQUEST` (or leave handoff empty when none was published)
