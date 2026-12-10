@@ -4349,6 +4349,13 @@ pub(crate) fn dead_closures_by_block(
 ) -> std::collections::HashMap<crate::mir::BlockId, Vec<VReg>> {
     use crate::mir::MirInst;
     use std::collections::HashMap;
+    let creates_closure = func
+        .blocks
+        .iter()
+        .any(|block| block.instructions.iter().any(|inst| matches!(inst, MirInst::ClosureCreate { .. })));
+    if !creates_closure {
+        return HashMap::new();
+    }
     const TERMINATOR: usize = usize::MAX;
     let mut defs: HashMap<VReg, usize> = HashMap::new();
     let mut uses: HashMap<VReg, Vec<(usize, usize)>> = HashMap::new();

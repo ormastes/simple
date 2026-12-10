@@ -823,7 +823,10 @@ Traps:
     block, every load after a store). `body.rs` then emits
     `rt_closure_release_fresh` (refuses pinned closures and live
     transient/session scopes; C twin in `runtime_native.c`).
-  - Still leaking: an LLVM-built closure, >11 params, a closure passed to a
+  - Still leaking: an untyped lambda reached by its body's direct `Call`
+    (`val f = \x: x + k; f(1.0)`: the `BoxFloat` argument, the `any` result
+    and the `rt_any_add` result -- the direct-Call path applies no facts),
+    an LLVM-built closure, >11 params, a closure passed to a
     runtime helper (`a.any(\x: ..)` in a loop: the closure object itself),
     and the raw fast-path direct blocks of `compile_indirect_call` (a
     call-owned MIR `BoxFloat` argument). `rt_float_release_fresh`,

@@ -8726,11 +8726,11 @@ pub extern "C" fn rt_array_map(array: RuntimeValue, closure: RuntimeValue) -> Ru
     while i < rt_array_len(array) {
         // Todo 1124: an element of a packed `[f64]` is a fresh box, and a
         // fresh result pushed into a packed result is stored by value.
-        let fresh_item = is_packed_f64_array(array);
+        let fresh_item = facts.consumes(0) && is_packed_f64_array(array);
         let item = rt_array_get(array, i);
         let mapped = func(closure, item);
         rt_array_push(result, mapped);
-        if fresh_item && facts.consumes(0) {
+        if fresh_item {
             rt_float_release_fresh(item);
         }
         if facts.fresh_result() && is_packed_f64_array(result) {
@@ -8799,13 +8799,13 @@ pub extern "C" fn rt_array_each(array: RuntimeValue, closure: RuntimeValue) -> R
     let mut i: i64 = 0;
     while i < rt_array_len(array) {
         // Todo 1124: an element of a packed `[f64]` is a fresh box.
-        let fresh_item = is_packed_f64_array(array);
+        let fresh_item = facts.consumes(0) && is_packed_f64_array(array);
         let item = rt_array_get(array, i);
         let answered = func(closure, item);
         if facts.fresh_result() {
             rt_float_release_fresh(answered);
         }
-        if fresh_item && facts.consumes(0) {
+        if fresh_item {
             rt_float_release_fresh(item);
         }
         i += 1;
@@ -8846,13 +8846,13 @@ pub extern "C" fn rt_array_reduce(array: RuntimeValue, init: RuntimeValue, closu
     let mut acc_owned = false;
     let mut i: i64 = 0;
     while i < rt_array_len(array) {
-        let fresh_item = is_packed_f64_array(array);
+        let fresh_item = facts.consumes(1) && is_packed_f64_array(array);
         let item = rt_array_get(array, i);
         let next = func(closure, acc, item);
         if acc_owned && facts.consumes(0) {
             rt_float_release_fresh(acc);
         }
-        if fresh_item && facts.consumes(1) {
+        if fresh_item {
             rt_float_release_fresh(item);
         }
         acc = next;
@@ -9605,14 +9605,14 @@ fn call_predicate_releasing(
     i: i64,
     facts: ClosureCallFacts,
 ) -> bool {
-    let fresh_item = is_packed_f64_array(array);
+    let fresh_item = facts.consumes(0) && is_packed_f64_array(array);
     let item = rt_array_get(array, i);
     let verdict = func(closure, item);
     let truthy = verdict.truthy();
     if facts.fresh_result() {
         rt_float_release_fresh(verdict);
     }
-    if fresh_item && facts.consumes(0) {
+    if fresh_item {
         rt_float_release_fresh(item);
     }
     truthy
