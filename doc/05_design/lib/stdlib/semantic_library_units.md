@@ -651,4 +651,4 @@ single-file moves could not find it, a co-move search did. Slice 6 re-homes
 `io/retained_file_abi` and `io/host_identity_store_abi_v1` to `io-sffi`, which
 puts one of the two remaining cross-unit file cycles in one unit, 269 -> 268.
 The other (29 files around `io_runtime`, over `rt-base`, `io-sffi`, `sosix`,
-`host-adapters`) needs code changes: no whole-cycle move adds no row.
+`host-adapters`) needs code changes: every whole-cycle move adds rows.
