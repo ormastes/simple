@@ -639,4 +639,7 @@ Every line was admitted only if no back-edge row of a new label appears
 (a surviving back edge of a moved file keeps its `A -> B` row). Files of the
 units that leave `src/lib` (decision 2) are not re-homed and are not targets.
 Slice 2 re-homes 37 more files with 26 lines (each removes 2 back edges, or
-is a tier twin), 442 -> 389.
+is a tier twin), 442 -> 389. Slice 3 re-homes 93 more files with 83 lines
+(each removes 1 back edge, or is a tier twin), 389 -> 288. Candidates whose
+tier twins could not follow without a new row (`net/tcp`, `env/variables`,
+`process_limits`, `http_client/types`, `gpu_driver/mod`) were dropped.
