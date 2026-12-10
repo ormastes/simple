@@ -2758,7 +2758,7 @@ impl<'a> MirLowerer<'a> {
                     !body_may_change_iterable
                         && self.block_array_release
                         && iterable_is_text
-                        && super::array_move::text_loop_var_only_read(body, **idx)
+                        && super::array_move::text_loop_var_only_read(body, **idx, &|n| self.borrow_summary.shadows(n))
                 });
                 let collection_reg = entry_snapshot.unwrap_or(collection_reg);
                 if let Some(snapshot) = entry_snapshot {
@@ -3722,6 +3722,16 @@ impl<'a> MirLowerer<'a> {
             || self.is_owned_fresh_text(val, reg)
         {
             return Ok(reg);
+        }
+        // The copy must be the runtime's `rt_string_concat`, not a
+        // co-compiled function of that name.
+        if self.hir_functions_by_name.contains_key("rt_string_concat")
+            || self.function_param_types.contains_key("rt_string_concat")
+        {
+            return Err(super::lowering_core::MirLowerError::Unsupported(format!(
+                "internal: a write of text local {local} admitted as a fresh-text call (todo 1125) did not \
+                 lower to that plain call, and `rt_string_concat` is co-compiled, so no private copy can be made"
+            )));
         }
         let empty = self.lower_string_expr(String::new())?;
         let copy = self.with_func(|func, current_block| {

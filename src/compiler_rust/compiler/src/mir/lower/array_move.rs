@@ -672,6 +672,9 @@ pub(crate) struct BorrowSummary {
     /// The `m` of every `T.m` in `fresh_texts`: a cheap pre-check before a
     /// receiver's `T.m` key is built (`is_fresh_text_expr`).
     fresh_text_methods: HashSet<String>,
+    /// Todo 1125: names a co-compiled function may take over from a builtin
+    /// (`shadows`). Set for every module, whatever the lane.
+    co_compiled: HashSet<String>,
     /// Todo 611: functions and `T.m` methods whose struct/class parameter
     /// at a position is only borrowed (`object_borrow::compute_object_borrows`).
     /// Kept apart from `params`: no array verdict and no `contains` answer
@@ -724,6 +727,21 @@ impl BorrowSummary {
     /// Todo 1125: every call to `name` returns a string only the caller holds.
     pub(crate) fn returns_fresh_text(&self, name: &str) -> bool {
         self.fresh_texts.contains(name)
+    }
+
+    /// Todo 1125: record the names co-compiled functions could take over:
+    /// every free function's name (HIR lowers `dprint(s)` to a BuiltinCall
+    /// even when the module defines `dprint`, and the JIT then binds the
+    /// user body) and the `m` of every `text.m` / `str.m` / `String.m` /
+    /// `string.m` (a text receiver's `s.m()` may bind to it).
+    pub(crate) fn set_co_compiled(&mut self, functions: &[HirFunction]) {
+        self.co_compiled = co_compiled_names(functions);
+    }
+
+    /// Todo 1125: a builtin or text-method `name` some co-compiled function
+    /// could be what a call binds to, so the call is not a known pure read.
+    pub(crate) fn shadows(&self, name: &str) -> bool {
+        self.co_compiled.contains(name)
     }
 
     /// Todo 1125: every definition of the free function `name` takes `nargs`
@@ -883,6 +901,7 @@ pub(crate) fn compute_borrow_summary(
     };
     let span_lend = !functions.iter().any(|f| user_array_write_span(&f.name));
     summary.span_source_lend = span_lend;
+    summary.set_co_compiled(functions);
     let mut order: Vec<&str> = Vec::new();
     let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
     for func in functions {
@@ -1636,14 +1655,7 @@ fn compute_fresh_returns(
 fn compute_text_borrows(functions: &[HirFunction], excluded: &dyn Fn(&str) -> bool) -> HashMap<String, Vec<bool>> {
     // A free `len` or a `text.len` may be what `s.len()` binds to, and it
     // may keep `s` (the lowering-side `is_fresh_text_temp_receiver` gate).
-    let shadow_names: HashSet<&str> = functions
-        .iter()
-        .filter_map(|f| match f.name.split_once('.') {
-            None => Some(f.name.as_str()),
-            Some((owner, m)) if matches!(owner, "text" | "str" | "String" | "string") => Some(m),
-            Some(_) => None,
-        })
-        .collect();
+    let shadow_names = co_compiled_names(functions);
     let shadowed = |m: &str| shadow_names.contains(m);
     let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
     for func in functions {
@@ -1710,6 +1722,18 @@ fn compute_text_borrows(functions: &[HirFunction], excluded: &dyn Fn(&str) -> bo
     }
     table.retain(|_, m| m.iter().any(|&b| b));
     table
+}
+
+/// See `BorrowSummary::set_co_compiled`.
+fn co_compiled_names(functions: &[HirFunction]) -> HashSet<String> {
+    functions
+        .iter()
+        .filter_map(|f| match f.name.split_once('.') {
+            None => Some(f.name.clone()),
+            Some((owner, m)) if matches!(owner, "text" | "str" | "String" | "string") => Some(m.to_string()),
+            Some(_) => None,
+        })
+        .collect()
 }
 
 /// Todo 1125 "returns a fresh text" summary (see `BorrowSummary::fresh_texts`).
@@ -2892,6 +2916,10 @@ trait StringReadScan {
     fn local_ty(&self, idx: usize) -> TypeId;
     fn mark_bad(&mut self, idx: usize);
     fn visit_expr(&mut self, e: &HirExpr);
+    /// Todo 1125: a co-compiled function could be what a builtin or text
+    /// method `name` binds to (`BorrowSummary::shadows`), so a call of it
+    /// may keep its argument and is not a pure read. No summary: assume so.
+    fn shadowed(&self, name: &str) -> bool;
 }
 
 fn is_pure_string_scalar_method(method: &str, arg_count: usize) -> bool {
@@ -2945,7 +2973,10 @@ fn scan_pure_string_consumer<S: StringReadScan>(scan: &mut S, e: &HirExpr) -> bo
             method,
             args,
             ..
-        } if receiver.ty == TypeId::STRING && is_pure_string_scalar_method(method.as_str(), args.len()) => {
+        } if receiver.ty == TypeId::STRING
+            && is_pure_string_scalar_method(method.as_str(), args.len())
+            && !scan.shadowed(method) =>
+        {
             if let HirExprKind::Local(idx) = &receiver.kind {
                 if scan.local_ty(*idx) != TypeId::STRING {
                     scan.mark_bad(*idx);
@@ -2975,13 +3006,15 @@ fn scan_pure_string_consumer<S: StringReadScan>(scan: &mut S, e: &HirExpr) -> bo
             allow_typed_string_local(scan, right);
             true
         }
-        HirExprKind::BuiltinCall { name, args } if is_pure_string_read_builtin(name.as_str()) => {
+        HirExprKind::BuiltinCall { name, args } if is_pure_string_read_builtin(name.as_str()) && !scan.shadowed(name) => {
             for arg in args {
                 allow_typed_string_local(scan, arg);
             }
             true
         }
-        HirExprKind::BuiltinCall { name, args } if name == "rt_value_format_string" && !args.is_empty() => {
+        HirExprKind::BuiltinCall { name, args }
+            if name == "rt_value_format_string" && !args.is_empty() && !scan.shadowed(name) =>
+        {
             allow_typed_string_local(scan, &args[0]);
             for arg in &args[1..] {
                 scan.visit_expr(arg);
@@ -3000,8 +3033,8 @@ fn scan_pure_string_consumer<S: StringReadScan>(scan: &mut S, e: &HirExpr) -> bo
 /// body is replayed after the iteration (the seed's defer stack is
 /// function-wide), so any `defer` makes the answer false. `seen == total`
 /// rejects a mention the statement walk does not reach.
-pub(super) fn text_loop_var_only_read(body: &[HirStmt], var: usize) -> bool {
-    text_locals_only_read(body, &[var], &|_| false, None)[0]
+pub(super) fn text_loop_var_only_read(body: &[HirStmt], var: usize, shadowed: &dyn Fn(&str) -> bool) -> bool {
+    text_locals_only_read(body, &[var], shadowed, None)[0]
 }
 
 /// [`text_loop_var_only_read`] for each text local in `vars` (one walk of
@@ -3043,6 +3076,9 @@ fn text_locals_only_read(
         fn visit_expr(&mut self, e: &HirExpr) {
             self.expr(e);
         }
+        fn shadowed(&self, name: &str) -> bool {
+            (self.shadowed)(name)
+        }
     }
     impl Scan<'_, '_, '_> {
         /// `vars` slot of a bare text-typed mention of one of them.
@@ -3074,8 +3110,7 @@ fn text_locals_only_read(
             }
             // `rt_value_to_string` hands a string argument back unchanged.
             let identity = matches!(&e.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_value_to_string");
-            let shadowed = matches!(&e.kind, HirExprKind::MethodCall { method, .. } if (self.shadowed)(method));
-            if !identity && !shadowed && scan_pure_string_consumer(self, e) {
+            if !identity && scan_pure_string_consumer(self, e) {
                 return;
             }
             match &e.kind {
@@ -3205,6 +3240,9 @@ struct FreshScan {
 impl StringReadScan for ReleaseScan<'_, '_> {
     fn local_ty(&self, idx: usize) -> TypeId {
         self.a.local_ty(idx)
+    }
+    fn shadowed(&self, name: &str) -> bool {
+        self.a.borrow.map_or(true, |b| b.shadows(name))
     }
     fn mark_bad(&mut self, idx: usize) {
         self.bad.insert(idx);
@@ -4259,6 +4297,9 @@ impl Analysis<'_> {
         impl StringReadScan for StringOverwriteScan<'_> {
             fn local_ty(&self, idx: usize) -> TypeId {
                 self.a.local_ty(idx)
+            }
+            fn shadowed(&self, name: &str) -> bool {
+                self.a.borrow.map_or(true, |b| b.shadows(name))
             }
             fn mark_bad(&mut self, idx: usize) {
                 self.bad.insert(idx);
