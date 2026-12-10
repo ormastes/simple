@@ -17,10 +17,27 @@ before `file_atomic_write` runs; an id that is not a bare SDN key returns
 
 1. **(Fixed 2026-12-10, see "Studio IDE profile" below.)** No Studio IDE
    profile: `src/app/editor/profile_plan.spl` knew only `caret` and `editor`.
-2. **Edit surface is move-only.** `EditorSceneDocument`
-   (`scene_authoring.spl`) offers gizmo move + undo; no add/remove object,
-   prefab/sprite/asset assignment or label edit. Unblock: `add_object` /
-   `remove_object` / `set_asset` with undo entries, then extend the spec.
+2. **Edit surface: add/remove FIXED (2026-12-10), asset/label edit still open.**
+   `EditorSceneDocument` now has `add_object` / `remove_object` / `redo` /
+   `allocate_object_id`, recorded on one `std.common.command.history.CommandHistory`
+   together with gizmo moves (labels `scene.move` / `scene.entity`; payloads in
+   per-kind LIFO stacks). Ids must be bare SDN keys and unique
+   (`GAME-EDIT-006` / `GAME-EDIT-003`); a missing parent or checkpoint target is
+   `GAME-EDIT-005`; an unknown id on remove is `GAME-EDIT-007`. Remove takes the
+   whole `parent` subtree and is **refused** (`GAME-EDIT-004`, scene untouched)
+   while an entity outside the subtree references a removed id through
+   `requires_checkpoint` — references are never rewritten. Undo re-inserts the
+   subtree at its recorded indices. Reproducing spec:
+   `test/01_unit/lib/editor/studio_scene_entity_edit_spec.spl` (0/5 -> 5/5);
+   generalization: internal-reference removal, interleaved move/add replay,
+   save -> reload equality. Still open: prefab/sprite/asset assignment and
+   label edit (`set_asset` / `set_label` with history entries).
+   Review fixes (PR #15816): add/remove return `GAME-EDIT-008` and undo/redo
+   return false while a gizmo drag is active (the drag tracks its object by
+   index); `allocate_object_id` issues 1 + the largest suffix ever seen in the
+   session, so a removed id is not re-issued (ids removed in an earlier session
+   are unknown — limit); payload stacks are trimmed with the 100-label
+   `CommandHistory` window.
 3. **Play-Here is 2D-only — PARTLY FIXED 2026-12-10.** `play_here_start`
    (`scene_authoring.spl:259`) always opens `std.game2d.GameTest`; on a 3D
    manifest it returned `GAME-DIM-001 Game2D requires dimension 2, got 3`
