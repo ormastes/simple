@@ -214,6 +214,22 @@ fn _iface_sig_has_generic_params_v1(sig_text: text) -> bool:
     val head = sig_text.substring(0, open_paren)
     head.contains("<") and head.contains(">")
 
+# An importer lowers against the callee's return type. With no `->` after the
+# parameter list the type is inferred from the body, so a stub would change it
+# (measured: `x + untyped()` dropped the operand). A `->` inside a parameter's
+# fn type does not count; a tuple return type reads as "none", which only keeps
+# a body (fail safe).
+fn _iface_sig_has_return_type_v1(sig_text: text) -> bool:
+    val close_paren = sig_text.rfind(")")
+    if close_paren < 0:
+        return false
+    sig_text.substring(close_paren + 1).contains("->")
+
+# A trait's default method bodies are lowered into every implementor that does
+# not override them, including implementors in the importing unit.
+fn _iface_is_trait_header_v1(trimmed: text) -> bool:
+    trimmed.starts_with("trait ") or trimmed.starts_with("pub trait ")
+
 fn _iface_owner_is_generic_header_v1(trimmed: text) -> bool:
     if (trimmed.starts_with("class ") or trimmed.starts_with("pub class ") or
             trimmed.starts_with("struct ") or trimmed.starts_with("pub struct ") or
@@ -291,7 +307,8 @@ fn _iface_next_triple_quote_state_v1(line: text, start_in_tq: bool) -> bool:
 # Produce a parseable, body-stripped Simple interface source where ordinary
 # fn/method bodies are replaced by `panic("library-unit-iface-stub")`, while
 # preserving struct/class fields, enum variants, constants, signatures/defaults,
-# and generic/inline/const bodies (matching hir_function_keeps_body_v1).
+# and generic/inline/const bodies (matching hir_function_keeps_body_v1), trait
+# default bodies, and bodies whose return type is inferred.
 fn _library_unit_iface_source_skeleton_v1(source: text) -> text:
     val lines = source.split("\n")
     var out: [text] = []
@@ -302,6 +319,7 @@ fn _library_unit_iface_source_skeleton_v1(source: text) -> text:
     var sig_accum = ""
     var keep_next_fn_body = false
     var generic_owner_indent: i64 = -1
+    var trait_owner_indent: i64 = -1
     var in_triple_quote = false
     for line in lines:
         val trimmed = line.trim()
@@ -328,7 +346,8 @@ fn _library_unit_iface_source_skeleton_v1(source: text) -> text:
             sig_paren_depth = sig_paren_depth + _iface_paren_delta_v1(code_trimmed)
             if sig_paren_depth <= 0:
                 capturing_sig = false
-                val keep_body = keep_next_fn_body or _iface_sig_has_generic_params_v1(sig_accum) or generic_owner_indent >= 0
+                val keep_body = keep_next_fn_body or _iface_sig_has_generic_params_v1(sig_accum) or
+                    generic_owner_indent >= 0 or trait_owner_indent >= 0 or not _iface_sig_has_return_type_v1(sig_accum)
                 keep_next_fn_body = false
                 if code_trimmed.ends_with(":") and not keep_body:
                     out.push(" ".repeat(sig_indent + 4) + "panic(\"library-unit-iface-stub\")")
@@ -340,6 +359,10 @@ fn _library_unit_iface_source_skeleton_v1(source: text) -> text:
                 generic_owner_indent = -1
             if _iface_owner_is_generic_header_v1(code_trimmed):
                 generic_owner_indent = cur_indent
+            if trait_owner_indent >= 0 and cur_indent <= trait_owner_indent:
+                trait_owner_indent = -1
+            if _iface_is_trait_header_v1(code_trimmed):
+                trait_owner_indent = cur_indent
             if code_trimmed.starts_with("@inline") or code_trimmed.starts_with("@always_inline"):
                 keep_next_fn_body = true
             elif _iface_is_ordinary_fn_header_v1(code_trimmed):
@@ -352,7 +375,8 @@ fn _library_unit_iface_source_skeleton_v1(source: text) -> text:
                     out.push(line)
                     in_triple_quote = _iface_next_triple_quote_state_v1(line, false)
                     continue
-                val keep_body = keep_next_fn_body or _iface_sig_has_generic_params_v1(code_trimmed) or generic_owner_indent >= 0
+                val keep_body = keep_next_fn_body or _iface_sig_has_generic_params_v1(code_trimmed) or
+                    generic_owner_indent >= 0 or trait_owner_indent >= 0 or not _iface_sig_has_return_type_v1(code_trimmed)
                 keep_next_fn_body = false
                 out.push(line)
                 in_triple_quote = _iface_next_triple_quote_state_v1(line, false)
