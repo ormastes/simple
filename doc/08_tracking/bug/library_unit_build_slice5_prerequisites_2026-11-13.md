@@ -236,6 +236,14 @@ codegen transient rather than by a per-module term.
   above is unchanged.
 - The macOS dylib e2e in `library_unit_dynlib_v1_spec` was not run (no macOS host).
 - Macros were not probed against the skeleton carrier.
+- Skeleton shapes still stubbed (Fable review of `9eb817bf90e`, not fixed):
+  a nested typed `fn` inside a kept body is still replaced by the
+  `panic("library-unit-iface-stub")` stub; so are methods of generic enums and
+  methods in `extend X<T>` blocks. An importer that lowers any of them gets
+  the stub, not the body.
+- The iface digest ignores the bodies the skeleton keeps, so a dependent unit
+  is reused stale after a trait-default or inferred-return edit. Filed as
+  `library_unit_iface_digest_ignores_kept_bodies_2026-12-10` (static lane too).
 
 ### Slice log
 
@@ -252,3 +260,10 @@ codegen transient rather than by a per-module term.
 - Slice 2 follow-up: the e2e is gated on `SIMPLE_STAGE3_TEST_COMPILER`, with no
   `bin/simple` fallback (the seed as child goes red, see above). The design note
   and comments are corrected, and the measurements are recorded here.
+- Slice 2 review fix: git admission and the child compiler ran with the
+  inherited environment, so a `GIT_DIR` / `GIT_INDEX_FILE` from a git hook
+  committed "library unit stage" onto the caller's real repository and wrote
+  its index. Every `git rev-parse --local-env-vars` variable is now removed for
+  the three admit calls and for the child, then restored; `git add -f` stages
+  past a global `build/` ignore. Spec: red (real HEAD and index changed, stage
+  empty), then 6/6 green with the Stage 2 child.

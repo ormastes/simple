@@ -1,12 +1,13 @@
 use std.spec
-use std.io_runtime.{file_exists, file_write, dir_create_all, dir_remove_all, process_run, env_get, host_os}
+use std.io_runtime.{file_exists, file_write, dir_create_all, dir_remove_all, process_run, env_get, host_os,
+    env_set_process, env_remove_process}
 use compiler.driver.driver_build.library_unit_iface_v1.{
     LibraryUnitIfaceBuildRequestV1, library_unit_iface_build_resolved_v1,
     library_unit_iface_materialize_skeletons_v1}
 use compiler.driver.driver_build.library_unit_dynlib_v1.{
     LibraryUnitIsolatedCompileRequestV1,
     library_unit_root_module_name_v1, library_unit_root_source_v1,
-    library_unit_isolated_compile_v1}
+    library_unit_isolated_compile_v1, _project_git_admit_stage_v1}
 
 # Semantic library units Stage 2 (doc/05_design/lib/stdlib/semantic_library_units.md
 # §5 items 1-2): a unit compiles in ONE child process, against its own sources
@@ -103,3 +104,35 @@ describe "library_unit_isolated_compile_v1 one process per unit (Linux, native c
                     expect(cmp_code).to_equal(0)
                     i = i + 1
             val _c1 = dir_remove_all(root)
+
+fn _git_out(args: [text]) -> text:
+    val (out, _e, _c) = process_run("git", args)
+    out.trim()
+
+describe "library unit git admission never touches an inherited repository":
+    it "keeps the HEAD and index of a repo named by inherited GIT_DIR / GIT_INDEX_FILE":
+        val (pwd_out, _pe, _pc) = process_run("/bin/pwd", [])
+        val root = "{pwd_out.trim()}/build/spec_library_unit_git_scrub_v1"
+        val _c0 = dir_remove_all(root)
+        val real = "{root}/real"
+        expect(_write_all(real, [("a.txt", "real\n")])).to_equal(true)
+        val _i = process_run("git", ["-C", real, "init", "-q"])
+        val _a = process_run("git", ["-C", real, "add", "-f", "a.txt"])
+        val _m = process_run("git", ["-C", real, "-c", "user.name=t", "-c", "user.email=t@t",
+            "-c", "commit.gpgsign=false", "commit", "-q", "-m", "real"])
+        val head_before = _git_out(["-C", real, "rev-parse", "HEAD"])
+        val index_before = _git_out(["hash-object", "{real}/.git/index"])
+        expect(head_before != "").to_equal(true)
+        val stage = "{root}/stage"
+        expect(_write_all(stage, [("build/x.spl", "fn x() -> i64: 1\n")])).to_equal(true)
+        val _s1 = env_set_process("GIT_DIR", "{real}/.git")
+        val _s2 = env_set_process("GIT_INDEX_FILE", "{real}/.git/index")
+        val res = _project_git_admit_stage_v1(stage, ["build/x.spl"])
+        val _u1 = env_remove_process("GIT_DIR")
+        val _u2 = env_remove_process("GIT_INDEX_FILE")
+        expect(res.is_ok()).to_equal(true)
+        expect(_git_out(["-C", real, "rev-parse", "HEAD"])).to_equal(head_before)
+        expect(_git_out(["hash-object", "{real}/.git/index"])).to_equal(index_before)
+        # The stage got its own commit, with the ignored-by-default build/ path.
+        expect(_git_out(["-C", stage, "ls-files"])).to_equal("build/x.spl")
+        val _c1 = dir_remove_all(root)

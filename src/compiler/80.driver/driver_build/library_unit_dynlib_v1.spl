@@ -24,7 +24,8 @@ use std.io_runtime.{
     file_exists, file_read, file_write, file_copy, file_delete,
     file_rename, file_size_raw, file_hash_sha256_or_shell,
     dir_create_all, dir_remove_all, list_dir, is_dir,
-    is_file, process_run, env_get, host_os, host_arch, getpid
+    is_file, process_run, env_get, host_os, host_arch, getpid,
+    env_set_process, env_remove_process
 }
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_keep_newest_dirs}
@@ -2009,13 +2010,20 @@ fn _project_child_peak_kib_v1(output: text) -> i64:
 # The compiler admits sources only from a git checkout (SCV inventory is
 # `git ls-files`), so the isolated workspace is committed before the child runs.
 fn _project_git_admit_stage_v1(abs_stage_ws: text, staged_rels: [text]) -> Result<text, text>:
+    val saved = _project_git_env_scrub_v1()
+    val admitted = _project_git_admit_stage_scrubbed_v1(abs_stage_ws, staged_rels)
+    _project_git_env_restore_v1(saved)
+    admitted
+
+fn _project_git_admit_stage_scrubbed_v1(abs_stage_ws: text, staged_rels: [text]) -> Result<text, text>:
     val (_io, init_err, init_code) = process_run("git", ["-C", abs_stage_ws, "init", "-q"])
     if init_code != 0:
         return Err("git init of isolated workspace failed: {init_err}")
     val list_path = "{abs_stage_ws}/.git/library-unit-staged-paths"
     if not file_atomic_write(list_path, staged_rels.join("\n") + "\n"):
         return Err("cannot write staged path list {list_path}")
-    val (_ao, add_err, add_code) = process_run("git", ["-C", abs_stage_ws, "add", "--pathspec-from-file={list_path}"])
+    # -f: a global `build/` ignore must not drop a staged module.
+    val (_ao, add_err, add_code) = process_run("git", ["-C", abs_stage_ws, "add", "-f", "--pathspec-from-file={list_path}"])
     if add_code != 0:
         return Err("git add of isolated workspace failed: {add_err}")
     val (_co, commit_err, commit_code) = process_run("git", ["-C", abs_stage_ws,
@@ -2024,6 +2032,40 @@ fn _project_git_admit_stage_v1(abs_stage_ws: text, staged_rels: [text]) -> Resul
     if commit_code != 0:
         return Err("git commit of isolated workspace failed: {commit_err}")
     Ok(abs_stage_ws)
+
+# Repository-local git variables (`git rev-parse --local-env-vars`). Inherited
+# from a git hook, GIT_DIR / GIT_INDEX_FILE would point the stage's init/add/
+# commit -- and the child compiler's `git ls-files` -- at the caller's real
+# repository. The static list is the floor if git cannot be asked.
+val LIBRARY_UNIT_GIT_LOCAL_ENV_V1: [text] = ["GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX",
+    "GIT_SHALLOW_FILE", "GIT_COMMON_DIR"]
+
+# Remove every repository-local git variable from this process; returns the
+# removed (name, value) pairs for _project_git_env_restore_v1.
+fn _project_git_env_scrub_v1() -> [(text, text)]:
+    var names: [text] = []
+    for fixed in LIBRARY_UNIT_GIT_LOCAL_ENV_V1:
+        names.push(fixed)
+    val (out, _e, code) = process_run("git", ["rev-parse", "--local-env-vars"])
+    if code == 0:
+        for line in out.split("\n"):
+            val name = line.trim()
+            if name != "" and not names.contains(name):
+                names.push(name)
+    var saved: [(text, text)] = []
+    for name in names:
+        val value = env_get(name) ?? ""
+        if value != "":
+            saved.push((name, value))
+            val _rm = env_remove_process(name)
+    saved
+
+fn _project_git_env_restore_v1(saved: [(text, text)]):
+    for (name, value) in saved:
+        val _set = env_set_process(name, value)
 
 # One library unit, one child process, own objects only.
 pub fn library_unit_isolated_compile_v1(req: LibraryUnitIsolatedCompileRequestV1) -> Result<LibraryUnitIsolatedCompileV1, text>:
@@ -2119,6 +2161,9 @@ fn _project_compile_unit_objects_v1(compiler_bin: text, unit_name: text,
         source_args.push("--source")
         source_args.push(source_root)
 
+    # The child compiler runs `git ls-files` in the stage: never against an
+    # inherited GIT_DIR / GIT_INDEX_FILE.
+    val git_env_saved = _project_git_env_scrub_v1()
     val old_phase_rss = env_get("SIMPLE_PHASE_RSS") ?? ""
     env_set("SIMPLE_PHASE_RSS", "1")
     val old_reserve = env_get("SIMPLE_BUILD_MEMORY_RESERVE_BYTES") ?? ""
@@ -2186,6 +2231,7 @@ fn _project_compile_unit_objects_v1(compiler_bin: text, unit_name: text,
     env_set("SIMPLE_LIB", old_simple_lib)
     env_set("SIMPLE_MCDC_MODE", old_mcdc)
     env_set("SIMPLE_PHASE_RSS", old_phase_rss)
+    _project_git_env_restore_v1(git_env_saved)
 
     var unit_objects: [text] = []
     if compile_err == "":
