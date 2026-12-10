@@ -46,12 +46,20 @@
 # Text fields are escaped (`_encode_build_field`: `%-` empty, `%25 %20 %09
 # %0A %0D`), so any field round-trips; malformed lines are listed by
 # `deck_build_problems`.
+# A slide's transition duration and CSS easing are one optional line, written
+# only when not the default (0 ms, linear):
+#   @transition-timing: <duration_ms> <easing>
+# where <easing> is the rest of the line (`ease-in`, `cubic-bezier(0.1, 0.7, 1, 0.1)`,
+# ...), validated by `transition_timing_new`. A deck without it loads with the
+# default; a malformed line loads as the default and is listed by
+# `deck_transition_problems`.
 # Directive lines are not treated as title/body content. An empty transition
 # (the directive line absent) means "no transition"; an absent or `title-body`
 # layout tag means the default title+body arrangement.
 
 use app.office.slides.slide.{Slide, SlideElement, SlideLayout, blank_slide, add_text_box, add_slide_element, SlideElementKind}
 use app.office.slides.anim_sequence.{AnimSequence, AnimStep, anim_step_new}
+use app.office.slides.transitions.{TransitionTiming, transition_timing_new, transition_timing_default, transition_timing_is_default}
 
 val _NOTES_PREFIX = "@notes:"
 val _TRANSITION_PREFIX = "@transition:"
@@ -60,6 +68,7 @@ val _GEOM_PREFIX = "@geom:"
 val _NOTES_TEXT_PREFIX = "@notes-text:"
 val _SLIDE_MARKER = "@slide:"
 val _BUILD_PREFIX = "@build:"
+val _TRANSITION_TIMING_PREFIX = "@transition-timing:"
 
 # =========================================================================
 # Bullet helpers (shared with pptx export and html render)
@@ -343,7 +352,8 @@ fn parse_deck(content: text) -> [Slide]:
                 notes: notes,
                 background: s.background,
                 transition: transition,
-                builds: _extract_builds(all_lines)
+                builds: _extract_builds(all_lines),
+                transition_timing: _extract_transition_timing(all_lines)
             )
 
             slides.push(s)
@@ -392,8 +402,60 @@ fn _strip_directives(lines: [text]) -> [text]:
     var out: [text] = []
     for line in lines:
         val t = line.trim()
-        if not (t.starts_with(_NOTES_PREFIX) or t.starts_with(_NOTES_TEXT_PREFIX) or t.starts_with(_TRANSITION_PREFIX) or t.starts_with(_LAYOUT_PREFIX) or t.starts_with(_GEOM_PREFIX) or t.starts_with(_SLIDE_MARKER) or t.starts_with(_BUILD_PREFIX)):
+        if not (t.starts_with(_NOTES_PREFIX) or t.starts_with(_NOTES_TEXT_PREFIX) or t.starts_with(_TRANSITION_PREFIX) or t.starts_with(_LAYOUT_PREFIX) or t.starts_with(_GEOM_PREFIX) or t.starts_with(_SLIDE_MARKER) or t.starts_with(_BUILD_PREFIX) or t.starts_with(_TRANSITION_TIMING_PREFIX)):
             out.push(line)
+    out
+
+fn _parse_transition_timing_line(t: text) -> TransitionTiming?:
+    """One trimmed `@transition-timing: <ms> <easing>` line -> timing; None
+    when the duration is not a non-negative integer (at most 9 digits) or the
+    easing is missing / not admitted by `transition_timing_new`."""
+    val rest = t.slice(_TRANSITION_TIMING_PREFIX.byte_len(), t.byte_len()).trim()
+    val n = rest.byte_len()
+    var sp = 0
+    while sp < n and rest.byte_at(sp) != 32:
+        sp = sp + 1
+    val ms_tok = rest.slice(0, sp)
+    if ms_tok.byte_len() > 9 or not _is_int_token(ms_tok) or sp >= n:
+        return None
+    match transition_timing_new(ms_tok.to_i32(), rest.slice(sp, n).trim()):
+        Ok(timing):
+            Some(timing)
+        Err(_):
+            None
+
+fn _extract_transition_timing(lines: [text]) -> TransitionTiming:
+    """The first valid `@transition-timing:` line of a slide section, else
+    the default (0 ms, linear)."""
+    for line in lines:
+        val t = line.trim()
+        if t.starts_with(_TRANSITION_TIMING_PREFIX):
+            if val timing = _parse_transition_timing_line(t):
+                return timing
+    transition_timing_default()
+
+fn deck_transition_problems(content: text) -> [text]:
+    """One `line <n>: malformed @transition-timing: line: <text>` entry
+    (1-based line of `content`) per timing line parse_deck cannot load, so
+    a refused duration/easing is never dropped silently; and one
+    `line <n>: duplicate @transition-timing: line ignored: <text>` per valid
+    line after the first valid one of the same slide section (parse_deck
+    keeps the first, so a re-save would drop the later ones)."""
+    var out: [text] = []
+    var n = 1
+    var have_valid = false
+    for line in content.split("\n"):
+        val t = line.trim()
+        if t == "---":
+            have_valid = false
+        elif t.starts_with(_TRANSITION_TIMING_PREFIX):
+            if _parse_transition_timing_line(t).is_none():
+                out.push("line {n}: malformed @transition-timing: line: {t}")
+            elif have_valid:
+                out.push("line {n}: duplicate @transition-timing: line ignored: {t}")
+            else:
+                have_valid = true
+        n = n + 1
     out
 
 fn _extract_builds(lines: [text]) -> AnimSequence:
@@ -827,6 +889,16 @@ fn _slide_content_lines(slide: Slide) -> [text]:
             lines.push("{_NOTES_PREFIX} {slide.notes}")
     if slide.transition != "":
         lines.push("{_TRANSITION_PREFIX} {slide.transition}")
+    val tt = slide.transition_timing
+    if not transition_timing_is_default(tt):
+        # Defence in depth: a timing built without `transition_timing_new`
+        # may carry a line break. Its easing is then written %-escaped as one
+        # token, so it cannot inject deck structure; the line is refused on
+        # load and listed by `deck_transition_problems`, never lost silently.
+        var easing = tt.easing
+        if transition_timing_new(tt.duration_ms, tt.easing).is_err():
+            easing = _encode_build_field(tt.easing)
+        lines.push("{_TRANSITION_TIMING_PREFIX} {tt.duration_ms} {easing}")
     for b in slide.builds.steps:
         lines.push("{_BUILD_PREFIX} {_encode_build_field(b.target_id)} {_encode_build_field(b.effect)} {_encode_build_field(b.category)} {_encode_build_field(b.trigger)} {b.duration_ms} {b.delay_ms}")
 

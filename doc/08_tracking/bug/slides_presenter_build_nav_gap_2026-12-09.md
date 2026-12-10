@@ -1,8 +1,43 @@
 # Slides presenter: build navigation, reorder, transition easing missing (2026-12-09)
 
-Status: open (gap 4 only) — gaps 1-3 closed 2026-12-09 on branch
-`work/gap-slides-build-nav-20261209`; two adjacent defects fixed earlier.
+Status: closed — gaps 1-3 closed 2026-12-09 on branch
+`work/gap-slides-build-nav-20261209`; gap 4 closed 2026-12-10 on
+`work/followup-slide-easing-20261210` (stacked on #15806); two adjacent
+defects fixed earlier.
 Lane: WP-14 Slides slice, branch `work/wp14-slides-nav-20261209`.
+
+## Closed 2026-12-10 (gap 4: transition easing)
+
+- `TransitionTiming {duration_ms, easing}` + `transition_timing_new` (refuses
+  duration < 0, `steps(...)`, control bytes, and anything
+  `parse_timing_function` rejects — incl. cubic-bezier x1/x2 outside [0, 1])
+  and `transition_progress(kind, timing, t_ms)` in
+  `src/app/office/slides/transitions.spl`. The easing math is reused from
+  `std.common.animation.timing` (`evaluate_timing` / `cubic_bezier_at`); no
+  new solver. Progress is clamped to [0, 1]; `""`/`none` kind or 0 ms is 1 at once.
+- `Slide.transition_timing` (default 0 ms linear) carried by every copy helper;
+  `set_slide_transition_timing`; `SlidesApp.present_transition_progress(t_ms)`.
+- Deck format: `@transition-timing: <ms> <easing>`, written only when not the
+  default; old decks load with the default; malformed lines load as default
+  and are listed by `deck_transition_problems(content)`.
+- `office_api.spl`: `transition_timing` reported dropped on pptx save
+  (`pptx_export.spl` `_transition_xml` writes the kind only).
+- Spec: `test/01_unit/app/office/slides/slides_transition_easing_spec.spl` —
+  0/11 before, 11/11 after on the seed. Repro: "maps_start_mid_and_end_exactly_for_every_named_easing"
+  (bc-solved mid oracles); generalization: "generalizes_to_an_off_center_point_of_ease_in_out",
+  "solves_a_custom_cubic_bezier_through_the_shared_solver". Sabotage (upper
+  clamp disabled) turns "clamps_progress_to_the_unit_interval" red.
+- Known limits: pptx import/export of duration/easing absent (`spd`/`p14:dur`
+  not written); `steps()` easings refused for slides.
+- Review fixes (#15826): a hand-built `TransitionTiming` with a line break in
+  its easing injected deck structure on save. `set_slide_transition_timing` now
+  refuses an invalid timing (slide unchanged), and `_slide_content_lines` writes
+  an invalid easing %-escaped, so on load it is refused and reported
+  ("refuses_an_injected_easing_in_the_slide_setter",
+  "escapes_an_injected_easing_on_save_and_reports_it_on_load"; writing the raw
+  easing turns the latter red). A second valid `@transition-timing:` line on
+  one slide is now reported as a duplicate by `deck_transition_problems`
+  ("reports_a_second_valid_timing_line_on_one_slide_as_a_duplicate"). 14/14.
 
 ## Closed 2026-12-09 (gaps 1-3)
 
@@ -66,7 +101,7 @@ afterPrevious / onClick start times.
    Unblock: add it with the same range-check contract as `delete_slide`
    (out of range = no change, not modified) and keep `active_slide` on the
    moved slide.
-4. **Transitions have no easing.** `src/app/office/slides/transitions.spl:10`
+4. **(Closed 2026-12-10, see above.) Transitions have no easing.** `src/app/office/slides/transitions.spl:10`
    `SlideTiming` carries transition name, duration and advance only.
    Unblock: add a `TimingFunction` (reuse `std.common.animation.timing`, do not
    reimplement bezier) and evaluate progress with `evaluate_timing`.
