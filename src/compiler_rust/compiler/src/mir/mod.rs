@@ -4,6 +4,7 @@ mod async_sm;
 pub mod closure_call_types;
 mod blocks;
 mod effects;
+pub mod extern_alias;
 mod function;
 mod generator;
 mod ghost_erasure;
@@ -35,6 +36,7 @@ pub use generator::*;
 pub use ghost_erasure::{
     erase_ghost_from_module, ghost_variable_count, has_ghost_variables, GhostErasureError, GhostErasureStats,
 };
+pub use extern_alias::{apply_extern_alias_call_renames, take_extern_alias_call_renames};
 pub use hybrid::{apply_hybrid_transform, referenced_function_names, HybridStats};
 pub use ast_reachability::{
     retain_reachable_ast_functions, retain_reachable_ast_functions_matching, retain_reachable_ast_functions_naming,

@@ -327,6 +327,12 @@ pub struct Lowerer {
     /// by its own module's declaration, not the last one registered. See
     /// `doc/08_tracking/bug/seed_jit_extern_return_type_last_wins_2026-11-27.md`.
     pub(super) flatten_extern_owner_returns: HashMap<String, Vec<(Option<String>, TypeId)>>,
+    /// Extern name -> (declaring owner, link symbol) for every `extern`
+    /// declaration of that name; the symbol is the name itself unless a
+    /// body-less `@extern("runtime", "rt_x")` aliases it. Calls resolve an
+    /// alias through the CALLER's module (`owner_scoped_extern_alias`), so two
+    /// modules' private `q` aliases each bind their own target (todo 1138).
+    pub(super) flatten_extern_owner_links: HashMap<String, Vec<(Option<String>, String)>>,
     /// Flattened unit only: importer owner -> local name -> (source owner,
     /// source name), decoded from every `__simple_flatten_import_binding__`
     /// marker. Keyed by importer, unlike `import_alias_bindings`.
@@ -615,6 +621,7 @@ impl Lowerer {
             import_alias_bindings: HashMap::new(),
             flatten_fn_owners: HashMap::new(),
             flatten_extern_owner_returns: HashMap::new(),
+            flatten_extern_owner_links: HashMap::new(),
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
             flatten_owner_module_namespaces: HashMap::new(),
@@ -742,6 +749,7 @@ impl Lowerer {
             import_alias_bindings: HashMap::new(),
             flatten_fn_owners: HashMap::new(),
             flatten_extern_owner_returns: HashMap::new(),
+            flatten_extern_owner_links: HashMap::new(),
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
             flatten_owner_module_namespaces: HashMap::new(),
@@ -892,6 +900,7 @@ impl Lowerer {
             import_alias_bindings: HashMap::new(),
             flatten_fn_owners: HashMap::new(),
             flatten_extern_owner_returns: HashMap::new(),
+            flatten_extern_owner_links: HashMap::new(),
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
             flatten_owner_module_namespaces: HashMap::new(),
@@ -1373,6 +1382,7 @@ impl Lowerer {
         // `doc/08_tracking/bug/flattened_lane_does_not_mangle_duplicate_function_names_2026-08-10.md`.
         self.flatten_fn_owners.clear();
         self.flatten_extern_owner_returns.clear();
+        self.flatten_extern_owner_links.clear();
         self.flatten_owner_import_bindings.clear();
         self.flatten_owner_glob_sources.clear();
         self.flatten_owner_module_namespaces.clear();
@@ -1555,6 +1565,49 @@ impl Lowerer {
             .iter()
             .find(|(owner, _)| *owner == self.current_function_owner)
             .map(|(_, ty)| *ty)
+    }
+
+    /// Link symbol a CALL of `name` binds when `name` is a body-less
+    /// `@extern("runtime", "rt_x")` alias visible to the calling module, or
+    /// `None` (keep the normal lookup). A bodied function of the caller's own
+    /// module wins; then the caller's own alias declaration; then the
+    /// declaration its selective import names; otherwise (glob or untagged
+    /// unit) only when no visible bodied function of that name exists and
+    /// every declaration of `name` agrees on the target (todo 1138).
+    pub(super) fn owner_scoped_extern_alias(&self, name: &str) -> Option<String> {
+        let current = self.current_function_owner.as_deref();
+        let importer = current.unwrap_or("<entry>");
+        let binding = self
+            .flatten_owner_import_bindings
+            .get(importer)
+            .and_then(|bindings| bindings.get(name));
+        if binding.is_none() && !self.flatten_extern_owner_links.contains_key(name) {
+            return None;
+        }
+        let link = |owner: Option<&str>, ext: &str| {
+            self.flatten_extern_owner_links
+                .get(ext)?
+                .iter()
+                .filter(|(o, _)| o.as_deref() == owner)
+                .map(|(_, target)| target.as_str())
+                .reduce(|a, b| if a == b { a } else { ext })
+                .map(str::to_string)
+        };
+        if self.flatten_owner_defines(current, name) {
+            return None;
+        }
+        if let Some(target) = link(current, name) {
+            return (target != name).then_some(target);
+        }
+        if let Some((source_owner, source_name)) = binding {
+            return link(Some(source_owner), source_name).filter(|target| target != source_name);
+        }
+        if self.flatten_fn_owners.contains_key(name) && !self.flatten_free_fn_out_of_scope(name) {
+            return None;
+        }
+        let decls = self.flatten_extern_owner_links.get(name)?;
+        let first = &decls.first()?.1;
+        (first != name && decls.iter().all(|(_, target)| target == first)).then(|| first.clone())
     }
 
     fn flatten_is_collision(&self, name: &str) -> bool {
