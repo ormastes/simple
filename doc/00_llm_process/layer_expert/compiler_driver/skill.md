@@ -425,7 +425,9 @@ Stage 1 of `doc/05_design/lib/stdlib/semantic_library_units.md`, §5 items 4-5.
   closure over the same unit dir, or a sanitize collision) leaves the row
   staged as `<i>_<mod>.<sha256[0:16]>.o`, so a staged name never changes
   content (fresh dirs keep plain names; bug
-  library_unit_write_once_staging_stale_object_identity_2026-12-10; open: the
+  library_unit_write_once_staging_stale_object_identity_2026-12-10); a listed
+  rebuild whose staged set is not the receipt's writes `.set-<sha16>.a`
+  archives (archives are write-once too; open bug library_unit_key_omits_closure_rows_reuse_drops_module_2026-12-10: the
   unit key covers files, not closure rows, so a second closure can reuse the
   first's receipt objects); a cross-family sanitize collision
   (`a.b` / `a_b` -> one `*_a_b.o`) is still `LIBRARY_UNIT_OBJECT_NAME_COLLISION`; row paths are

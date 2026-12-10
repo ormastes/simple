@@ -7,6 +7,7 @@
 #       iface.sdn               unit interface digest + per-module body-free digests
 #       receipt.sdn             write-once ownership receipt (artifact_kind: "archive")
 
+use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.common.path_pure.{path_normalize}
 use std.io_runtime.{file_exists, file_read, file_copy, file_delete, file_rename, file_size_raw, file_hash_sha256_or_shell, dir_create_all, env_get, host_os, host_arch, getpid}
@@ -240,7 +241,8 @@ fn _static_verify_reuse_v1(unit_dir: text, unit_name: text, unit_key: text) -> O
 # A single-family unit keeps `archive_path` as its one family archive. Family
 # archives live beside the whole-unit archive under the same content key; a
 # missing or empty one is rewritten.
-fn _static_with_families_v1(art: LibraryUnitStaticArtifactV1, families: Dict<text, text>) -> Result<LibraryUnitStaticArtifactV1, text>:
+# `tag` is "" for the receipt's own object set, else the set tag of `_static_set_tag_v1`.
+fn _static_with_families_v1(art: LibraryUnitStaticArtifactV1, families: Dict<text, text>, tag: text) -> Result<LibraryUnitStaticArtifactV1, text>:
     var names: [text] = []
     var obj_fams: [text] = []
     var fams: [text] = []
@@ -259,7 +261,7 @@ fn _static_with_families_v1(art: LibraryUnitStaticArtifactV1, families: Dict<tex
         archives.push(art.archive_path)
     else:
         for fam in sorted:
-            val fam_unit = if fam == "": "{art.unit}.nofamily" else: "{art.unit}.{fam}"
+            val fam_unit = if fam == "": "{art.unit}.nofamily{tag}" else: "{art.unit}.{fam}{tag}"
             val path = library_unit_archive_path_v1(art.unit_dir, fam_unit)
             if not file_exists(path) or file_size_raw(path) <= 0:
                 var members: [text] = []
@@ -355,6 +357,19 @@ fn _static_record_families_v1(unit_dir: text, unit: text, names: [text], row_fam
         return Err("unit '{unit}': cannot write {path}")
     Ok(out)
 
+# Archives are write-once and the unit key does not cover closure rows, so a
+# rebuild whose staged objects are not the published receipt's must not take
+# that receipt's archives: they hold another object set. Staged names are
+# content-stable within a unit dir, so the name list identifies the set.
+fn _static_set_tag_v1(unit_dir: text, staged_names: [text]) -> text:
+    val published = match library_unit_receipt_read_v1(unit_dir):
+        case Ok(r): r.objects.join("\n")
+        case Err(_): ""
+    val mine = staged_names.join("\n")
+    if published == "" or published == mine:
+        return ""
+    ".set-" + sha256_text(mine).substring(0, 16)
+
 fn _static_build_or_reuse_unit_v1(
         unit_name: text, unit_fs_dir: text, rel_files: [text],
         unit_rows: [LibraryUnitClosureModuleRowV1], row_families: [text], families_on: bool, restricted: bool, dep_ifaces: [(text, text)],
@@ -372,7 +387,7 @@ fn _static_build_or_reuse_unit_v1(
             match fams_opt:
                 case Some(fams):
                     val _pruned = _static_prune_unit_key_dirs_v1(req.cache_root, unit_name, unit_key)
-                    val reused_fam = match _static_with_families_v1(reused_art, fams):
+                    val reused_fam = match _static_with_families_v1(reused_art, fams, ""):
                         case Ok(a): a
                         case Err(e): return Err(e)
                     return Ok((iface_built.source_digest, iface_built.iface.digest, Some(reused_fam)))
@@ -397,7 +412,8 @@ fn _static_build_or_reuse_unit_v1(
     match library_unit_iface_write_v1(iface_path, iface_built.iface):
         case Ok(_): pass
         case Err(e): return Err(e)
-    val _archive = match library_unit_archive_write_v1(unit_dir, unit_name, staged_names):
+    val tag = if families_on: _static_set_tag_v1(unit_dir, staged_names) else: ""
+    val set_archive = match library_unit_archive_write_v1(unit_dir, unit_name + tag, staged_names):
         case Ok(a): a
         case Err(e): return Err(e)
     val receipt = LibraryUnitReceiptV1(
@@ -420,7 +436,7 @@ fn _static_build_or_reuse_unit_v1(
         object_paths.push("{unit_dir}/objects/{obj_name}")
     val _pruned_fresh = _static_prune_unit_key_dirs_v1(req.cache_root, unit_name, unit_key)
     val plain = LibraryUnitStaticArtifactV1(
-        unit: unit_name, unit_key: unit_key, unit_dir: unit_dir, archive_path: verified_archive,
+        unit: unit_name, unit_key: unit_key, unit_dir: unit_dir, archive_path: if tag == "": verified_archive else: set_archive,
         object_paths: object_paths, iface_path: iface_path, receipt_path: receipt_path,
         iface_digest: iface_built.iface.digest, reused: false)
     # A closure with no listed unit writes exactly what it wrote before: no
@@ -433,7 +449,7 @@ fn _static_build_or_reuse_unit_v1(
     val recorded = match _static_record_families_v1(unit_dir, unit_name, staged_names, row_families, receipt_names):
         case Ok(m): m
         case Err(e): return Err(e)
-    val fresh = match _static_with_families_v1(plain, recorded):
+    val fresh = match _static_with_families_v1(plain, recorded, tag):
         case Ok(a): a
         case Err(e): return Err(e)
     Ok((iface_built.source_digest, iface_built.iface.digest, Some(fresh)))
