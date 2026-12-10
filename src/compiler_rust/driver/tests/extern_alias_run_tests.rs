@@ -196,3 +196,38 @@ fn glob_imported_alias_binds_beside_unrelated_private_alias() {
         "glob_pid=true; two_micros=true;",
     );
 }
+
+/// A glob import never reaches a PRIVATE alias: with `use d3.*` (pub q) and
+/// `use d1.*` (private q of another target), `q` is d3's, and d1's own calls
+/// keep d1's target.
+#[test]
+fn glob_import_skips_private_alias_of_later_glob() {
+    let d1 = "@extern(\"runtime\", \"rt_getpid\")\nfn q() -> i64\n\npub fn one() -> i64:\n    q()\n";
+    let d3 = "@extern(\"runtime\", \"rt_time_now_unix_micros\")\npub fn q() -> i64\n";
+    let main = "use d3.*\nuse d1.*\n\nfn main():\n    val a = q()\n    print \"main_q_is_d3_micros={a > 100000000}; one_pid={one() < 100000000};\"\n";
+    let main_path = write_files("privglob", &[("d1.spl", d1), ("d3.spl", d3), ("main.spl", main)]);
+    let (_, out) = run(&main_path, true);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "privglob interpreter: run failed:\n{stderr}");
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("main_q_is_d3_micros=true; one_pid=true;"),
+        "privglob interpreter: got:\n{stdout}\n{stderr}"
+    );
+}
+
+/// A glob import alone does not reach a private alias in the interpreter.
+/// (The JIT lane still does: recorded in todo 1138.)
+#[test]
+fn glob_import_alone_does_not_reach_private_alias_in_interpreter() {
+    let d1 = "@extern(\"runtime\", \"rt_getpid\")\nfn q() -> i64\n\npub fn one() -> i64:\n    q()\n";
+    let main = "use d1.*\n\nfn main():\n    val a = q()\n    print \"private_alias_reached={a > 1};\"\n";
+    let main_path = write_files("privonly", &[("d1.spl", d1), ("main.spl", main)]);
+    let (_, out) = run(&main_path, true);
+    let stdout = text(&out.stdout);
+    assert!(
+        !out.status.success() && !stdout.contains("private_alias_reached=true"),
+        "privonly interpreter: private alias reached through a glob:\n{stdout}\n{}",
+        text(&out.stderr)
+    );
+}
