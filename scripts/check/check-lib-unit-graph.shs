@@ -1,0 +1,482 @@
+#!/bin/sh
+# Semantic library unit graph gate — Stage 0 of
+# doc/05_design/lib/stdlib/semantic_library_units.md (§6).
+#
+# Recomputes the src/lib import graph from source, assigns every .spl file to
+# one of the 54 units with the rules in scripts/check/lib_unit_graph/unit_map.txt
+# (Appendix A), and compares two things against frozen baselines:
+#
+#   back edges        an import from a unit to a unit that comes LATER in the
+#                     unit order (§3). Baseline: back_edge_baseline.txt.
+#   upward imports    an import of app.* or compiler.* from inside src/lib
+#                     (§3, "Upward imports"). Baseline: upward_import_baseline.txt.
+#
+# A row the source no longer has is STALE and also fails: a baseline that no
+# longer describes the tree stops ratcheting. A file that no map rule assigns
+# fails as UNMAPPED (a new domain needs a map line).
+#
+# Rows carry no line numbers (an edit above an import must not churn them);
+# the k-th repeat of a row (k >= 2) gets a <TAB>#k suffix.
+#
+#   back edge row:  <importer unit> -> <imported unit><TAB><importer>.spl<TAB><imported module>
+#   upward row:     <importer>.spl<TAB><module as written, std./lib. stripped>
+#
+# Imports read (every line form the parser turns into a decl_use_import):
+# `use` / `use lazy` / `import` / `export use` / `pub use`; `from M import`;
+# `export A, B from M`, `export * from M`, `export {..} from M` (and the
+# closing `} from M` line of a multi-line list); `export M.{..}`; `mod X` /
+# `pub mod X` (the child `.X`). A dotless M of an export form is a sibling.
+# Not read: an export list split so that `from M` sits on a line of its own
+# after a name, and imports inside multi-line strings that match these forms
+# are counted.
+#
+# Resolution follows 99.loader resolution.spl resolve(): leading dots are
+# relative to the importer; otherwise the importer's directory (path as
+# written), then src/lib with `std.` / `lib.` / `src.lib.` stripped, then the
+# tiers in TIER_PRECEDENCE order (nogc_async_mut, nogc_sync_mut,
+# nogc_async_immut, common, gc_async_mut, nogc_async_mut_noalloc), then the
+# other tiers. X/__init__.spl before X.spl; the longest path prefix that names
+# a module wins (the path may end in symbol names).
+#
+# Usage:
+#   sh scripts/check/check-lib-unit-graph.shs [--root DIR] [--map FILE] [--baseline-dir DIR]
+#   sh scripts/check/check-lib-unit-graph.shs --selftest
+#   sh scripts/check/check-lib-unit-graph.shs --generate-baseline   (reviewed updates only)
+#
+# Verdict (last stdout line):
+#   PASS  — <n> file(s), <m> import line(s) checked ... 0 new, 0 stale   exit 0
+#   FAIL  — ...                                                         exit 1
+#   ERROR — nothing was checked (<reason>)                              exit 2
+# --selftest runs before every scan and is fatal.
+set -u
+export LC_ALL=C
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH= cd -- "${script_dir}/../.." && pwd)
+map=""
+bdir=""
+mode=scan
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root arg)"; exit 2; }; root=$2; shift 2 ;;
+        --map) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --map arg)"; exit 2; }; map=$2; shift 2 ;;
+        --baseline-dir) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --baseline-dir arg)"; exit 2; }; bdir=$2; shift 2 ;;
+        --selftest) mode=selftest; shift ;;
+        --generate-baseline) mode=generate; shift ;;
+        *) echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+[ -n "$map" ] || map="$root/scripts/check/lib_unit_graph/unit_map.txt"
+[ -n "$bdir" ] || bdir="$root/scripts/check/lib_unit_graph"
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/lib-unit-graph.XXXXXX") || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+
+# compute ROOT MAP OUTDIR -> OUTDIR/{files,back,up,unmapped,stats}; rc 0 or 2.
+compute() {
+    _r=$1; _m=$2; _o=$3
+    [ -f "$_m" ] || { echo "unit map not found: $_m" > "$_o/why"; return 2; }
+    [ -d "$_r/src/lib" ] || { echo "no src/lib under $_r" > "$_o/why"; return 2; }
+    if [ -e "$_r/.git" ] && git -C "$_r" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        # Tracked plus untracked-not-ignored, minus deleted: what a commit of
+        # the working tree would hold.
+        git -C "$_r" -c core.quotePath=false ls-files -d -- 'src/lib/*.spl' > "$_o/deleted" &&
+            git -C "$_r" -c core.quotePath=false ls-files -c -o --exclude-standard -- 'src/lib/*.spl' |
+            awk -v D="$_o/deleted" 'BEGIN { while ((getline l < D) > 0) del[l] = 1 } !($0 in del) && !seen[$0]++' \
+            > "$_o/files" || { echo "git ls-files failed" > "$_o/why"; return 2; }
+    else
+        (cd "$_r" && find src/lib -type f -name '*.spl') > "$_o/files" || { echo "find failed" > "$_o/why"; return 2; }
+    fi
+    [ -s "$_o/files" ] || { echo "0 .spl files under src/lib" > "$_o/why"; return 2; }
+    # grep exits 1 when a batch has no match (xargs then reports 123), so the
+    # exit status cannot tell "no match" from "unreadable file"; stderr can.
+    (cd "$_r" && tr '\n' '\0' < "$_o/files" | xargs -0 grep -anHE \
+        '^[[:space:]]*(export|pub|use|import|from|mod|\})[[:space:]]' /dev/null) \
+        > "$_o/imports" 2> "$_o/grep.err"
+    _g=$?
+    if [ -s "$_o/grep.err" ] || { [ "$_g" -gt 1 ] && [ "$_g" -ne 123 ]; }; then
+        echo "import scan failed (rc $_g): $(head -n 1 "$_o/grep.err")" > "$_o/why"; return 2
+    fi
+    awk -v MAP="$_m" -v FILES="$_o/files" -v OUT="$_o" '
+    function scope_ok(sc, tier) {
+        if (sc == "any") return 1
+        if (sc == "tier") return tier != "root"
+        return sc == tier
+    }
+    function namematch(pat, base) {
+        if (pat == "*") return 1
+        if (substr(pat, 1, 1) == "=") return base == substr(pat, 2)
+        return index(base, pat) == 1
+    }
+    function dirmatch(pat, d,   l) {
+        l = length(pat)
+        if (substr(pat, l, 1) == "*") return index(d, substr(pat, 1, l - 1)) == 1
+        return d == pat || index(d, pat "/") == 1
+    }
+    function firstin(list, tier, dirp, base,   n, a, i, r) {
+        n = split(list, a, " ")
+        for (i = 1; i <= n; i++) {
+            r = a[i]
+            if (!scope_ok(RSC[r], tier)) continue
+            if (RK[r] == "file") { if (dirp == "" && namematch(RN[r], base)) return r }
+            else if (RK[r] == "dirfile") { if (dirp == RD[r] && namematch(RN[r], base)) return r }
+            else if (dirp != "" && dirmatch(RD[r], dirp "/" base)) return r
+        }
+        return 0
+    }
+    function assign(p,   n, c, i, s, tier, base, dirp, r1, r2) {
+        n = split(p, c, "/")
+        if (c[1] in TIERS) { tier = c[1]; s = 2 } else { tier = "root"; s = 1 }
+        base = c[n]; sub(/\.spl$/, "", base)
+        dirp = ""
+        for (i = s; i < n; i++) dirp = dirp (dirp == "" ? "" : "/") c[i]
+        if (dirp == "") r1 = firstin(FILE_RULES, tier, dirp, base)
+        else {
+            split(dirp, c, "/")
+            r1 = firstin(BUCKET[c[1]], tier, dirp, base)
+            r2 = firstin(STAR_RULES, tier, dirp, base)
+            if (r2 && (!r1 || r2 < r1)) r1 = r2
+        }
+        return r1 ? RU[r1] : ""
+    }
+    function try_base(b, c, n,   k, j, cand) {
+        for (k = n; k >= 1; k--) {
+            cand = b
+            for (j = 1; j <= k; j++) cand = cand (cand == "" ? "" : "/") c[j]
+            if ((cand "/__init__.spl") in F) return cand "/__init__"
+            if ((cand ".spl") in F) return cand
+        }
+        return ""
+    }
+    function dirname_of(p, up,   n, c, i, d) {
+        n = split(p, c, "/")
+        d = ""
+        for (i = 1; i < n - up; i++) d = d (d == "" ? "" : "/") c[i]
+        return d
+    }
+    BEGIN {
+        split("nogc_async_mut nogc_sync_mut nogc_async_immut common gc_async_mut nogc_async_mut_noalloc gc_sync_mut nogc_sync_immut gc_async_immut gc_sync_immut", TL, " ")
+        for (i in TL) TIERS[TL[i]] = 1
+        NT = 10
+        nr = 0; nord = 0
+        while ((getline line < MAP) > 0) {
+            sub(/#.*/, "", line)
+            n = split(line, w, " ")
+            if (n == 0) continue
+            if (w[1] == "order" && n == 2) { ORD[w[2]] = ++nord; continue }
+            nr++
+            RK[nr] = w[1]; RSC[nr] = w[2]
+            if (w[1] == "file" && n == 4) { RN[nr] = w[3]; RU[nr] = w[4]; FILE_RULES = FILE_RULES " " nr }
+            else if (w[1] == "dirfile" && n == 5) { RD[nr] = w[3]; RN[nr] = w[4]; RU[nr] = w[5] }
+            else if (w[1] == "dir" && n == 4) { RD[nr] = w[3]; RU[nr] = w[4] }
+            else { print "bad unit map line: " line > (OUT "/why"); exit 2 }
+            if (!(RU[nr] in ORD)) { print "unit map rule names a unit with no order line: " RU[nr] > (OUT "/why"); exit 2 }
+            if (w[1] != "file") {
+                if (substr(RD[nr], length(RD[nr]), 1) == "*") STAR_RULES = STAR_RULES " " nr
+                else { split(RD[nr], dc, "/"); BUCKET[dc[1]] = BUCKET[dc[1]] " " nr }
+            }
+        }
+        close(MAP)
+        if (nord == 0 || nr == 0) { print "unit map has no order or no rule lines" > (OUT "/why"); exit 2 }
+        nfiles = 0
+        while ((getline p < FILES) > 0) {
+            rel = substr(p, 9)
+            F[rel] = 1; nfiles++
+            u = assign(rel)
+            if (u == "") print rel > (OUT "/unmapped")
+            else UNIT[rel] = u
+        }
+        close(FILES)
+        FS = ":"
+    }
+    {
+        path = $1; lno = $2
+        text = substr($0, length(path) + length(lno) + 3)
+        rel = substr(path, 9)
+        sub(/[[:space:]]+#.*$/, "", text); sub(/[[:space:]]+$/, "", text)
+        # Every form the parser turns into decl_use_import, normalised to the
+        # module path it names (parser_decls_use.spl, enum_module_body.spl).
+        if (text ~ /^[[:space:]]*(export[[:space:]]+use|pub[[:space:]]+use|use|import)[[:space:]]/) {
+            sub(/^[[:space:]]*(export[[:space:]]+use|pub[[:space:]]+use|use|import)[[:space:]]+(lazy[[:space:]]+)?/, "", text)
+        } else if (text ~ /^[[:space:]]*from[[:space:]]+\.*[A-Za-z_][A-Za-z0-9_.]*[[:space:]]+import([[:space:]]|$)/) {
+            sub(/^[[:space:]]*from[[:space:]]+/, "", text)
+        } else if (text ~ /^[[:space:]]*((pub|export)[[:space:]]+)?mod[[:space:]]+[A-Za-z_][A-Za-z0-9_.]*$/) {
+            # `mod a.b` declares the child `.b` (the last segment).
+            sub(/^.*[[:space:].]/, "", text); text = "." text
+        } else if (text ~ /^[[:space:]]*(export[[:space:]].*|\})[[:space:]]*from[[:space:]]+\.*[A-Za-z_][A-Za-z0-9_.]*$/) {
+            # export A, B from M / export * from M / export {..} from M, and the
+            # closing `} from M` line of a multi-line export list.
+            sub(/^.*[[:space:]}]from[[:space:]]+/, "", text)
+            if (text !~ /\./) text = "." text
+        } else if (text ~ /^[[:space:]]*export[[:space:]]+\.*[A-Za-z_][A-Za-z0-9_.]*\.\{/) {
+            # export M.{a, b}; `export M.*` is an export list, not an import.
+            sub(/^[[:space:]]*export[[:space:]]+/, "", text); sub(/\.\{.*$/, "", text)
+            if (text !~ /\./) text = "." text
+        } else next
+        if (!match(text, /^\.*[A-Za-z_][A-Za-z0-9_.]*/)) next
+        mod = substr(text, 1, RLENGTH)
+        nlines++
+        d = 0
+        while (substr(mod, d + 1, 1) == ".") d++
+        mod = substr(mod, d + 1)
+        sub(/\.+$/, "", mod)
+        nraw = split(mod, raw, ".")
+        if (d == 0) sub(/^src\.lib\./, "", mod)
+        n = split(mod, c, ".")
+        if (d == 0 && n > 1 && (c[1] == "std" || c[1] == "lib")) {
+            for (i = 1; i < n; i++) c[i] = c[i + 1]
+            delete c[n]; n--
+            mod = substr(mod, index(mod, ".") + 1)
+        }
+        if (d == 0 && (c[1] == "app" || c[1] == "compiler")) {
+            print rel "\t" mod "\t" lno > (OUT "/up")
+            nup++
+        }
+        # Search order of 99.loader resolution.spl resolve(): the importer
+        # directory (path as written), then src/lib, then the tiers in
+        # TIER_PRECEDENCE, then the other tiers.
+        if (d > 0) target = try_base(dirname_of(rel, d - 1), c, n)
+        else {
+            target = try_base(dirname_of(rel, 0), raw, nraw)
+            if (target == "") target = try_base("", c, n)
+            for (t = 1; target == "" && t <= NT; t++) target = try_base(TL[t], c, n)
+        }
+        if (target == "") { nunres++; next }
+        nres++
+        tf = target ".spl"
+        if (tf == rel || !(rel in UNIT)) next
+        # An edge into an unmapped file is counted; the unmapped file FAILs the run.
+        if (!(tf in UNIT)) { nunmapped_edges++; next }
+        ui = UNIT[rel]; ut = UNIT[tf]
+        if (ui == ut) next
+        if (ORD[ui] < ORD[ut]) { print ui " -> " ut "\t" rel "\t" target "\t" lno > (OUT "/back"); nback++ }
+    }
+    END {
+        printf "%d %d %d %d %d %d %d\n", nfiles, nlines, nres, nunres, nback, nup, nunmapped_edges > (OUT "/stats")
+    }' "$_o/imports" || return 2
+    : >> "$_o/back"; : >> "$_o/up"; : >> "$_o/unmapped"
+    rows_keyed 3 "$_o/back" "$_o/bc" "$_o/bcl"
+    rows_keyed 2 "$_o/up" "$_o/uc" "$_o/ucl"
+    return 0
+}
+
+# rows_keyed NKEY IN ROWS ROWLINES: the first NKEY tab fields of each IN line
+# are its row; the k-th repeat of a row (k >= 2) gets a `<TAB>#k` suffix, so
+# every row is unique (the trusted-base shrink-only overlay compares rows as a
+# set). ROWS is sorted; ROWLINES is `<row><TAB>@<source line>`.
+rows_keyed() {
+    awk -F'\t' -v N="$1" -v L="$4" '{
+        k = $1; for (i = 2; i <= N; i++) k = k "\t" $i
+        if (++seen[k] > 1) k = k "\t#" seen[k]
+        print k; print k "\t@" $(N + 1) > L
+    }' "$2" | sort > "$3"
+    : >> "$4"
+}
+
+# Strip comments/blank lines and sort a baseline into $2.
+baseline_rows() {
+    if [ -f "$1" ]; then grep -v '^#' "$1" | grep -v '^[[:space:]]*$' | sort > "$2"; else return 1; fi
+    return 0
+}
+
+# scan ROOT MAP BDIR WORK -> prints report + verdict; returns 0/1/2.
+scan() {
+    _r=$1; _m=$2; _b=$3; _w=$4
+    mkdir -p "$_w"
+    compute "$_r" "$_m" "$_w"
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        echo "ERROR — nothing was checked ($(cat "$_w/why" 2>/dev/null || echo "graph computation failed"))"
+        return 2
+    fi
+    read -r nf nl nres nunres nback nup nue < "$_w/stats"
+    if [ "${nl:-0}" -eq 0 ] || [ "${nres:-0}" -eq 0 ]; then
+        echo "ERROR — nothing was checked ($nf file(s), $nl import line(s), $nres resolved)"
+        return 2
+    fi
+    baseline_rows "$_b/back_edge_baseline.txt" "$_w/bb" || { echo "ERROR — nothing was checked (missing $_b/back_edge_baseline.txt)"; return 2; }
+    baseline_rows "$_b/upward_import_baseline.txt" "$_w/ub" || { echo "ERROR — nothing was checked (missing $_b/upward_import_baseline.txt)"; return 2; }
+    comm -13 "$_w/bb" "$_w/bc" > "$_w/bnew"
+    comm -23 "$_w/bb" "$_w/bc" > "$_w/bstale"
+    comm -13 "$_w/ub" "$_w/uc" > "$_w/unew"
+    comm -23 "$_w/ub" "$_w/uc" > "$_w/ustale"
+    nbn=$(grep -c '' "$_w/bnew"); nbs=$(grep -c '' "$_w/bstale")
+    nun=$(grep -c '' "$_w/unew"); nus=$(grep -c '' "$_w/ustale")
+    nunm=$(grep -c '' "$_w/unmapped")
+    nbb=$(grep -c '' "$_w/bb"); nub=$(grep -c '' "$_w/ub")
+    # Name each new row with its file:line in the source.
+    awk -F'\t' 'NR == FNR { want[$0] = 1; next }
+        { k = $0; sub(/\t@[0-9]+$/, "", k); if (k in want) { l = $NF; sub(/^@/, "", l); print "  new back edge: " $1 "  src/lib/" $2 ":" l " -> " $3 } }' \
+        "$_w/bnew" "$_w/bcl"
+    awk -F'\t' 'NR == FNR { want[$0] = 1; next }
+        { k = $0; sub(/\t@[0-9]+$/, "", k); if (k in want) { l = $NF; sub(/^@/, "", l); print "  new upward import: src/lib/" $1 ":" l " -> " $2 } }' \
+        "$_w/unew" "$_w/ucl"
+    sed 's/^/  stale back-edge row: /' "$_w/bstale"
+    sed 's/^/  stale upward row: /' "$_w/ustale"
+    # An unmapped file fails: its edges, in or out, cannot be graphed. The
+    # extended job runs the head's map, so a new domain lands with its map line.
+    sed 's/^/  unmapped file (add a unit_map.txt rule): src\/lib\//' "$_w/unmapped"
+    summary="$nf file(s), $nl import line(s) checked ($nres resolved, $nunres unresolved); $nback back edge(s) vs $nbb baselined, $nup upward import(s) vs $nub baselined"
+    if [ "$nbn" -eq 0 ] && [ "$nbs" -eq 0 ] && [ "$nun" -eq 0 ] && [ "$nus" -eq 0 ] && [ "$nunm" -eq 0 ]; then
+        echo "PASS — $summary; 0 new, 0 stale, 0 unmapped"
+        return 0
+    fi
+    echo "FAIL — $summary; new back edges $nbn, new upward $nun, stale back-edge rows $nbs, stale upward rows $nus, unmapped files $nunm (${nue:-0} edge(s) into them not graphed)"
+    return 1
+}
+
+generate() {
+    _w="$tmp/gen"; mkdir -p "$_w"
+    compute "$root" "$map" "$_w" || { echo "ERROR — nothing was checked ($(cat "$_w/why" 2>/dev/null))"; return 2; }
+    if [ -s "$_w/unmapped" ]; then
+        sed 's/^/  unmapped file: src\/lib\//' "$_w/unmapped"
+        echo "ERROR — nothing was checked (unmapped files; add unit_map.txt rules first)"
+        return 2
+    fi
+    {
+        echo "# Back edges of the src/lib semantic unit graph (doc/05_design/lib/stdlib/semantic_library_units.md §3)."
+        echo "# <importer unit> -> <imported unit><TAB><importer>.spl<TAB><imported module>; the k-th repeat of a row (k >= 2) ends in <TAB>#k."
+        echo "# Generated by: sh scripts/check/check-lib-unit-graph.shs --generate-baseline (reviewed updates only)."
+        echo "# Stage 1 removes rows until this file is empty."
+        cat "$_w/bc"
+    } > "$bdir/back_edge_baseline.txt"
+    {
+        echo "# Upward imports (app.* / compiler.*) from inside src/lib (semantic_library_units.md §3)."
+        echo "# <importer>.spl<TAB><module>; the k-th repeat of a row (k >= 2) ends in <TAB>#k."
+        echo "# Generated by: sh scripts/check/check-lib-unit-graph.shs --generate-baseline (reviewed updates only)."
+        echo "# Owner decision 2026-12-10: these parts move out of src/lib to live with their apps."
+        cat "$_w/uc"
+    } > "$bdir/upward_import_baseline.txt"
+    echo "generated: $(grep -c '' "$_w/back") back edge row(s), $(grep -c '' "$_w/up") upward row(s) in $bdir"
+    return 0
+}
+
+st_fail=0
+st_n=0
+st_case() {
+    # st_case NAME EXPECTED_RC EXPECTED_VERDICT_TEXT FIXTURE_ROOT
+    st_n=$((st_n + 1))
+    _out=$(scan "$4" "$4/map.txt" "$4" "$tmp/st_work_$1")
+    _rc=$?
+    _last=$(printf '%s\n' "$_out" | tail -n 1)
+    case "$_last" in
+        *"$3"*) _vok=1 ;;
+        *) _vok=0 ;;
+    esac
+    if [ "$_rc" -eq "$2" ] && [ "$_vok" -eq 1 ]; then
+        echo "selftest: ok   $1 (rc $_rc)"
+    else
+        echo "selftest: FAIL $1 (rc $_rc, want $2 and \"$3\"; verdict: $_last)"
+        st_fail=1
+    fi
+}
+
+selftest() {
+    _f="$tmp/fx_base"
+    mkdir -p "$_f/src/lib/common/low" "$_f/src/lib/common/high" "$_f/src/lib/nogc_sync_mut/high"
+    cat > "$_f/map.txt" <<'EOF'
+order low
+order high
+dirfile any low hi_ high
+dirfile common dup d high
+dir any dup low
+dir any low low
+dir any high high
+EOF
+    printf 'use std.high.h\nuse app.io.mod\n' > "$_f/src/lib/common/low/l.spl"
+    printf 'use std.low.l\nuse .sib\n' > "$_f/src/lib/common/high/h.spl"
+    printf 'fn sib():\n    pass\n' > "$_f/src/lib/common/high/sib.spl"
+    printf 'use high.h\n' > "$_f/src/lib/nogc_sync_mut/high/g.spl"
+    printf 'fn s():\n    pass\n' > "$_f/src/lib/common/low/hi_s.spl"
+    mkdir -p "$_f/src/lib/common/low/high" "$_f/src/lib/common/dup" "$_f/src/lib/nogc_async_mut/dup" "$_f/src/lib/common/high/m2"
+    for _p in common/low/high/h common/dup/d nogc_async_mut/dup/d common/high/m2/mod; do printf 'fn x():\n    pass\n' > "$_f/src/lib/$_p.spl"; done
+    printf '# fixture\nlow -> high\tcommon/low/l.spl\tcommon/high/h\n' > "$_f/back_edge_baseline.txt"
+    printf '# fixture\ncommon/low/l.spl\tapp.io.mod\n' > "$_f/upward_import_baseline.txt"
+    st_case base 0 "PASS — 9 file(s), 5 import line(s)" "$_f"
+
+    _g="$tmp/fx_back"; cp -R "$_f" "$_g"
+    printf 'use nogc_sync_mut.high.g\n' > "$_g/src/lib/common/low/m.spl"
+    st_case added-back-edge 1 "new back edges 1, new upward 0, stale back-edge rows 0, stale upward rows 0" "$_g"
+
+    _g="$tmp/fx_up"; cp -R "$_f" "$_g"
+    printf 'use std.low.l\nuse .sib\nuse compiler.common.config\n' > "$_g/src/lib/common/high/h.spl"
+    st_case added-upward-import 1 "new back edges 0, new upward 1, stale back-edge rows 0, stale upward rows 0" "$_g"
+
+    _g="$tmp/fx_stale"; cp -R "$_f" "$_g"
+    printf 'low -> high\tcommon/low/gone.spl\tcommon/high/h\n' >> "$_g/back_edge_baseline.txt"
+    st_case stale-back-edge-row 1 "new back edges 0, new upward 0, stale back-edge rows 1, stale upward rows 0" "$_g"
+
+    _g="$tmp/fx_stale_up"; cp -R "$_f" "$_g"
+    printf 'common/low/l.spl\tcompiler.gone\n' >> "$_g/upward_import_baseline.txt"
+    st_case stale-upward-row 1 "new back edges 0, new upward 0, stale back-edge rows 0, stale upward rows 1" "$_g"
+
+    _g="$tmp/fx_dup"; cp -R "$_f" "$_g"
+    printf 'use std.high.h\nuse std.high.h\nuse app.io.mod\n' > "$_g/src/lib/common/low/l.spl"
+    st_case repeated-back-edge-counts 1 "new back edges 1, new upward 0, stale back-edge rows 0" "$_g"
+
+    _g="$tmp/fx_dup_gone"; cp -R "$_f" "$_g"
+    printf 'low -> high\tcommon/low/l.spl\tcommon/high/h\t#2\n' >> "$_g/back_edge_baseline.txt"
+    st_case removed-repeat-is-stale 1 "new back edges 0, new upward 0, stale back-edge rows 1" "$_g"
+
+    _g="$tmp/fx_unmapped"; cp -R "$_f" "$_g"
+    mkdir -p "$_g/src/lib/common/newdomain"
+    printf 'use std.high.h\nuse app.x\n' > "$_g/src/lib/common/newdomain/n.spl"
+    st_case unmapped-file-fails 1 "new back edges 0, new upward 1, stale back-edge rows 0, stale upward rows 0, unmapped files 1" "$_g"
+
+    _g="$tmp/fx_shift"; cp -R "$_f" "$_g"
+    printf '# moved down\n\nuse std.high.h\nuse app.io.mod\n' > "$_g/src/lib/common/low/l.spl"
+    st_case line-shift-is-not-new 0 "PASS" "$_g"
+
+    # One fixture per import form; each adds exactly one low -> high edge
+    # through the sibling hi_s.spl (a high-unit file in low/).
+    st_form() {
+        _g="$tmp/fx_form_$1"; cp -R "$_f" "$_g"
+        printf "$2" > "$_g/src/lib/common/low/form.spl"
+        st_case "form-$1" "$3" "$4" "$_g"
+    }
+    _one="new back edges 1, new upward 0, stale back-edge rows 0, stale upward rows 0"
+    _none="PASS"
+    st_form export-names-from 'export A, B from hi_s\n' 1 "$_one"
+    st_form export-star-from 'export * from hi_s\n' 1 "$_one"
+    st_form export-brace-from 'export {A as B} from hi_s\n' 1 "$_one"
+    st_form export-brace-multiline 'export {\n    A,\n    B\n} from hi_s\n' 1 "$_one"
+    st_form export-module-brace 'export hi_s.{A, B}\n' 1 "$_one"
+    st_form export-module-star-is-not-import 'export hi_s.*\n' 0 "$_none"
+    st_form from-import 'from hi_s import {A}\n' 1 "$_one"
+    st_form mod-decl 'pub mod hi_s\n' 1 "$_one"
+    st_form use-lazy-upward 'use lazy compiler.blocks.x.{A}\n' 1 "new back edges 0, new upward 1"
+    st_form importer-dir-first 'use high.h\n' 0 "$_none"
+    st_form tier-precedence 'use std.dup.d\n' 0 "$_none"
+    st_form no-mod-spl-candidate 'use high.m2\n' 0 "$_none"
+
+    _g="$tmp/fx_unreadable"; cp -R "$_f" "$_g"
+    chmod 000 "$_g/src/lib/common/high/sib.spl"
+    # chmod does not deny reads to root or on Windows; the case needs a host
+    # where it does.
+    if [ -r "$_g/src/lib/common/high/sib.spl" ]; then
+        echo "selftest: skip unreadable-file (chmod 000 does not deny reads on this host)"
+    else
+        st_case unreadable-file 2 "ERROR — nothing was checked (import scan failed" "$_g"
+    fi
+    chmod 644 "$_g/src/lib/common/high/sib.spl"
+
+    _g="$tmp/fx_empty"; mkdir -p "$_g/src/lib"; cp "$_f/map.txt" "$_f/back_edge_baseline.txt" "$_f/upward_import_baseline.txt" "$_g/"
+    st_case empty-tree 2 "ERROR — nothing was checked (0 .spl files" "$_g"
+
+    _g="$tmp/fx_nobase"; cp -R "$_f" "$_g"; rm "$_g/back_edge_baseline.txt"
+    st_case missing-baseline 2 "ERROR — nothing was checked (missing" "$_g"
+
+    [ "$st_fail" -eq 0 ]
+}
+
+case "$mode" in
+    selftest)
+        if selftest; then echo "PASS — selftest: $st_n fixture(s)"; exit 0; fi
+        echo "FAIL — selftest"; exit 1 ;;
+    generate)
+        selftest > "$tmp/st.log" || { cat "$tmp/st.log"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
+        generate; exit $? ;;
+esac
+
+selftest > "$tmp/st.log" || { cat "$tmp/st.log"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
+scan "$root" "$map" "$bdir" "$tmp/scan"
+exit $?

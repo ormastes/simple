@@ -24,7 +24,8 @@ use std.io_runtime.{
     file_exists, file_read, file_write, file_copy, file_delete,
     file_rename, file_size_raw, file_hash_sha256_or_shell,
     dir_create_all, dir_remove_all, list_dir, is_dir,
-    is_file, process_run, env_get, host_os, host_arch, getpid
+    is_file, process_run, env_get, host_os, host_arch, getpid,
+    env_set_process, env_remove_process
 }
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_keep_newest_dirs}
@@ -1860,6 +1861,10 @@ fn _project_stage_file_v1(src_file: text, dst_file: text) -> Result<text, text>:
 
 fn _project_norm_cache_source_key_v1(raw: text) -> text:
     var want = native_object_source_key_v1(raw.replace("\\", "/"))
+    # Rows written from an SCV snapshot are keyed `scv-snapshot:<rel>`; the
+    # staged path is the same `<rel>` (measured 2026-12-10, Stage 2 compiler).
+    if want.starts_with("scv-snapshot:"):
+        want = want.substring(13)
     while want.starts_with("./"):
         want = want.substring(2)
     want
@@ -1930,15 +1935,154 @@ fn _project_lookup_cached_obj_in_indices_v1(indices: [ProjectBuildCacheFileIndex
             return matched_outputs[0]
     ""
 
+# Semantic library units Stage 2 (doc/05_design/lib/stdlib/semantic_library_units.md
+# §5 items 1-2): a library unit compiles in ONE child process whose only root is
+# a generated module importing every own module, so the frontend selects the
+# unit's own modules plus the dependency skeletons they reach; a provider
+# contributes only the bodies the skeleton keeps (generic, inline, const,
+# trait-default, inferred-return). Measured 2026-12-10 in
+# doc/08_tracking/bug/library_unit_build_slice5_prerequisites_2026-11-13.md.
+pub struct LibraryUnitIsolatedCompileRequestV1:
+    compiler_bin: text
+    unit_name: text
+    src_ws_root: text              # workspace holding the unit's own sources
+    stage_ws_root: text            # isolated workspace, wiped and rebuilt
+    unit_dir_rel: text             # unit directory, relative to both workspaces
+    unit_files: [text]             # own sources, unit-relative
+    dep_skeletons: [(text, text)]  # (dependency dir rel, its iface_root)
+    compile_cache_dir: text
+
+# reason: a process count and a kernel-reported RSS figure in kB, as receipts record them
+@allow(primitive_api)
+pub struct LibraryUnitIsolatedCompileV1:
+    objects: [text]       # one cached object per own module with emittable items
+    child_runs: i64       # compiler processes spawned for this unit
+    peak_rss_kib: i64     # largest peak_kib any child reported (SIMPLE_PHASE_RSS)
+
+val LIBRARY_UNIT_ROOT_FILE_V1 = "zz_library_unit_root_v1.spl"
+
+# Import name of a workspace-relative module path: `src/lib/X` is `std.X`,
+# anything else its dotted path; `__init__` / `mod` name their directory.
+pub fn library_unit_root_module_name_v1(rel_in_ws: text) -> text:
+    var p = rel_in_ws
+    if p.ends_with(".spl"):
+        p = p.substring(0, p.byte_len() - 4)
+    if p.ends_with("/__init__"):
+        p = p.substring(0, p.byte_len() - 9)
+    elif p.ends_with("/mod"):
+        p = p.substring(0, p.byte_len() - 4)
+    if p.starts_with("src/lib/"):
+        return "std." + p.substring(8).replace("/", ".")
+    p.replace("/", ".")
+
+# The generated unit root: one aliased import per own module, sorted, so the
+# root (and the closure it selects) does not depend on listing order.
+pub fn library_unit_root_source_v1(unit_name: text, rels_in_ws: [text]) -> text:
+    var names: [text] = []
+    for rel in rels_in_ws:
+        val name = library_unit_root_module_name_v1(rel)
+        if not names.contains(name):
+            names.push(name)
+    var out = "# Generated library unit root for {unit_name}; never committed.\n"
+    var index = 0
+    for name in canonical_identity_sort_texts(names):
+        out = out + "use {name} as unit_root_m{index}\n"
+        index = index + 1
+    out + "\npub fn library_unit_root_keep_v1() -> i64:\n    0\n"
+
+# Largest `peak_kib=<n>` in a child's SIMPLE_PHASE_RSS output; 0 when absent.
+fn _project_child_peak_kib_v1(output: text) -> i64:
+    var peak: i64 = 0
+    val parts = output.split("peak_kib=")
+    var index = 1
+    while index < parts.len():
+        val part = parts[index]
+        var value: i64 = 0
+        var at = 0
+        while at < part.byte_len() and part.byte_at(at) >= 48 and part.byte_at(at) <= 57:
+            value = value * 10 + ((part.byte_at(at) as i64) - 48)
+            at = at + 1
+        if at > 0 and value > peak:
+            peak = value
+        index = index + 1
+    peak
+
+# The compiler admits sources only from a git checkout (SCV inventory is
+# `git ls-files`), so the isolated workspace is committed before the child runs.
+fn _project_git_admit_stage_v1(abs_stage_ws: text, staged_rels: [text]) -> Result<text, text>:
+    val saved = _project_git_env_scrub_v1()
+    val admitted = _project_git_admit_stage_scrubbed_v1(abs_stage_ws, staged_rels)
+    _project_git_env_restore_v1(saved)
+    admitted
+
+fn _project_git_admit_stage_scrubbed_v1(abs_stage_ws: text, staged_rels: [text]) -> Result<text, text>:
+    val (_io, init_err, init_code) = process_run("git", ["-C", abs_stage_ws, "init", "-q"])
+    if init_code != 0:
+        return Err("git init of isolated workspace failed: {init_err}")
+    val list_path = "{abs_stage_ws}/.git/library-unit-staged-paths"
+    if not file_atomic_write(list_path, staged_rels.join("\n") + "\n"):
+        return Err("cannot write staged path list {list_path}")
+    # -f: a global `build/` ignore must not drop a staged module.
+    val (_ao, add_err, add_code) = process_run("git", ["-C", abs_stage_ws, "add", "-f", "--pathspec-from-file={list_path}"])
+    if add_code != 0:
+        return Err("git add of isolated workspace failed: {add_err}")
+    val (_co, commit_err, commit_code) = process_run("git", ["-C", abs_stage_ws,
+        "-c", "user.name=simple-library-unit", "-c", "user.email=library-unit@localhost",
+        "-c", "commit.gpgsign=false", "commit", "-q", "-m", "library unit stage"])
+    if commit_code != 0:
+        return Err("git commit of isolated workspace failed: {commit_err}")
+    Ok(abs_stage_ws)
+
+# Repository-local git variables (`git rev-parse --local-env-vars`). Inherited
+# from a git hook, GIT_DIR / GIT_INDEX_FILE would point the stage's init/add/
+# commit -- and the child compiler's `git ls-files` -- at the caller's real
+# repository. The static list is the floor if git cannot be asked.
+val LIBRARY_UNIT_GIT_LOCAL_ENV_V1: [text] = ["GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX",
+    "GIT_SHALLOW_FILE", "GIT_COMMON_DIR"]
+
+# Remove every repository-local git variable from this process; returns the
+# removed (name, value) pairs for _project_git_env_restore_v1.
+fn _project_git_env_scrub_v1() -> [(text, text)]:
+    var names: [text] = []
+    for fixed in LIBRARY_UNIT_GIT_LOCAL_ENV_V1:
+        names.push(fixed)
+    val (out, _e, code) = process_run("git", ["rev-parse", "--local-env-vars"])
+    if code == 0:
+        for line in out.split("\n"):
+            val name = line.trim()
+            if name != "" and not names.contains(name):
+                names.push(name)
+    var saved: [(text, text)] = []
+    for name in names:
+        val value = env_get(name) ?? ""
+        if value != "":
+            saved.push((name, value))
+            val _rm = env_remove_process(name)
+    saved
+
+fn _project_git_env_restore_v1(saved: [(text, text)]):
+    for (name, value) in saved:
+        val _set = env_set_process(name, value)
+
+# One library unit, one child process, own objects only.
+pub fn library_unit_isolated_compile_v1(req: LibraryUnitIsolatedCompileRequestV1) -> Result<LibraryUnitIsolatedCompileV1, text>:
+    _project_compile_unit_objects_v1(req.compiler_bin, req.unit_name, req.src_ws_root,
+        req.stage_ws_root, req.unit_dir_rel, req.unit_files, req.unit_files,
+        req.dep_skeletons, req.compile_cache_dir, false)
+
 fn _project_compile_unit_objects_v1(compiler_bin: text, unit_name: text,
         src_ws_root: text, stage_ws_root: text, unit_dir_rel: text,
         all_unit_files: [text], compile_roots: [text],
         dep_skeletons: [(text, text)], compile_cache_dir: text,
-        is_entry_unit: bool) -> Result<[text], text>:
+        is_entry_unit: bool) -> Result<LibraryUnitIsolatedCompileV1, text>:
     # Stage ONLY `unit`'s own sources + declared transitive dependency `iface_root/`
     # skeletons into an isolated directory (`stage_ws_root`), NEVER mutating
     # `src_ws_root` in-place. Undeclared upward units are absent from `stage_ws_root`,
     # so any undeclared upward import fails closed.
+    var staged_rels: [text] = []
     val _clean_before = dir_remove_all(stage_ws_root)
     if not dir_create_all(stage_ws_root):
         return Err("unit '{unit_name}': cannot create isolated staging workspace {stage_ws_root}")
@@ -1952,14 +2096,23 @@ fn _project_compile_unit_objects_v1(compiler_bin: text, unit_name: text,
         stage_ws_root
     else:
         "{stage_ws_root}/{unit_dir_rel}"
+    var own_rels_in_ws: [text] = []
     for rel in all_unit_files:
         match _project_stage_file_v1("{src_unit_dir}/{rel}", "{staged_unit_dir}/{rel}"):
             case Ok(_): pass
             case Err(e):
                 val _rm = dir_remove_all(stage_ws_root)
                 return Err("unit '{unit_name}': {e}")
+        val rel_in_ws = if unit_dir_rel == ".": rel else: "{unit_dir_rel}/{rel}"
+        own_rels_in_ws.push(rel_in_ws)
+        staged_rels.push(rel_in_ws)
+    var source_roots: [text] = []
+    if unit_dir_rel != ".":
+        source_roots.push(unit_dir_rel)
     for (dep_dir_rel, iface_root) in dep_skeletons:
         val staged_dep_dir = if dep_dir_rel == ".": stage_ws_root else: "{stage_ws_root}/{dep_dir_rel}"
+        if dep_dir_rel != "." and not source_roots.contains(dep_dir_rel):
+            source_roots.push(dep_dir_rel)
         val skel_files = source_inventory_scan_resolve_v1(iface_root, ["**/*.spl"], [])
         for rel in skel_files:
             match _project_stage_file_v1("{iface_root}/{rel}", "{staged_dep_dir}/{rel}"):
@@ -1967,6 +2120,19 @@ fn _project_compile_unit_objects_v1(compiler_bin: text, unit_name: text,
                 case Err(e):
                     val _rm = dir_remove_all(stage_ws_root)
                     return Err("unit '{unit_name}': {e}")
+            val dep_rel_in_ws = if dep_dir_rel == ".": rel else: "{dep_dir_rel}/{rel}"
+            if not staged_rels.contains(dep_rel_in_ws):
+                staged_rels.push(dep_rel_in_ws)
+    # A library unit compiles once, from a generated root over its own modules;
+    # the entry unit keeps its declared roots.
+    var effective_roots: [text] = compile_roots
+    if not is_entry_unit:
+        val root_rel = if unit_dir_rel == ".": LIBRARY_UNIT_ROOT_FILE_V1 else: "{unit_dir_rel}/{LIBRARY_UNIT_ROOT_FILE_V1}"
+        if not file_atomic_write("{stage_ws_root}/{root_rel}", library_unit_root_source_v1(unit_name, own_rels_in_ws)):
+            val _rm = dir_remove_all(stage_ws_root)
+            return Err("unit '{unit_name}': cannot write generated unit root {root_rel}")
+        staged_rels.push(root_rel)
+        effective_roots = [LIBRARY_UNIT_ROOT_FILE_V1]
 
     val (pwd_out, _pwd_err, pwd_code) = process_run("/bin/pwd", [])
     val abs_cwd = if pwd_code == 0 and pwd_out.trim() != "":
@@ -1985,7 +2151,21 @@ fn _project_compile_unit_objects_v1(compiler_bin: text, unit_name: text,
         compiler_bin
     else:
         "{abs_cwd}/{compiler_bin}"
+    match _project_git_admit_stage_v1(abs_stage_ws, staged_rels):
+        case Ok(_): pass
+        case Err(e):
+            val _rm = dir_remove_all(stage_ws_root)
+            return Err("unit '{unit_name}': {e}")
+    var source_args: [text] = []
+    for source_root in source_roots:
+        source_args.push("--source")
+        source_args.push(source_root)
 
+    # The child compiler runs `git ls-files` in the stage: never against an
+    # inherited GIT_DIR / GIT_INDEX_FILE.
+    val git_env_saved = _project_git_env_scrub_v1()
+    val old_phase_rss = env_get("SIMPLE_PHASE_RSS") ?? ""
+    env_set("SIMPLE_PHASE_RSS", "1")
     val old_reserve = env_get("SIMPLE_BUILD_MEMORY_RESERVE_BYTES") ?? ""
     val old_fw = env_get("SIMPLE_FILE_WORKERS") ?? ""
     val old_stage3_dyn = env_get("SIMPLE_STAGE3_LIB_DYNLIB") ?? ""
@@ -2012,23 +2192,27 @@ fn _project_compile_unit_objects_v1(compiler_bin: text, unit_name: text,
     var compiled_in_pass: {text: bool} = {}
     var latest_indices: [ProjectBuildCacheFileIndexV1] = []
     var have_latest_indices = false
-    for rel in compile_roots:
+    var child_runs: i64 = 0
+    var peak_rss_kib: i64 = 0
+    for rel in effective_roots:
         val rel_src_in_ws = if unit_dir_rel == ".": rel else: "{unit_dir_rel}/{rel}"
         if compiled_in_pass.contains_key(rel_src_in_ws):
             continue
         val _del_a = file_delete(tmp_archive)
+        child_runs = child_runs + 1
         val (stdout, stderr, code) = if host_os() == "windows":
-            process_run(abs_compiler, [
-                "native-build", "--threads", "1", "--emit-archive",
-                "{staged_unit_dir}/{rel}", "-o", tmp_archive, "--cache-dir", abs_cache
+            process_run(abs_compiler, ["native-build", "--threads", "1"] + source_args + [
+                "--emit-archive", "{staged_unit_dir}/{rel}", "-o", tmp_archive, "--cache-dir", abs_cache
             ])
         else:
             process_run("/bin/sh", [
                 "-c", "cd \"$1\" && shift && exec \"$@\"", "sh",
-                abs_stage_ws, abs_compiler,
-                "native-build", "--threads", "1", "--emit-archive",
-                rel_src_in_ws, "-o", tmp_archive, "--cache-dir", abs_cache
+                abs_stage_ws, abs_compiler, "native-build", "--threads", "1"] + source_args + [
+                "--emit-archive", rel_src_in_ws, "-o", tmp_archive, "--cache-dir", abs_cache
             ])
+        val child_peak = _project_child_peak_kib_v1(stdout + "\n" + stderr)
+        if child_peak > peak_rss_kib:
+            peak_rss_kib = child_peak
         val _del_after = file_delete(tmp_archive)
         if code != 0:
             compile_err = "unit '{unit_name}' isolated compile failed on {rel_src_in_ws} (exit {code}): {stderr}{stdout}"
@@ -2046,6 +2230,8 @@ fn _project_compile_unit_objects_v1(compiler_bin: text, unit_name: text,
     env_set("SIMPLE_KEEP_ARCHIVE_OBJECTS", old_keep_arch)
     env_set("SIMPLE_LIB", old_simple_lib)
     env_set("SIMPLE_MCDC_MODE", old_mcdc)
+    env_set("SIMPLE_PHASE_RSS", old_phase_rss)
+    _project_git_env_restore_v1(git_env_saved)
 
     var unit_objects: [text] = []
     if compile_err == "":
@@ -2069,7 +2255,7 @@ fn _project_compile_unit_objects_v1(compiler_bin: text, unit_name: text,
         return Err(compile_err)
     if is_entry_unit and unit_objects.len() == 0:
         return Err("entry unit '{unit_name}' produced zero compiled objects")
-    Ok(unit_objects)
+    Ok(LibraryUnitIsolatedCompileV1(objects: unit_objects, child_runs: child_runs, peak_rss_kib: peak_rss_kib))
 
 # End-to-end topological multi-unit `dyn-lib` builder & thin-executable linker:
 #   1. Resolves manifests + dependency-ordered unit plan (`library_unit_plan_v1`).
@@ -2156,7 +2342,7 @@ pub fn library_unit_dynlib_build_project_v1(
         val compiled_objs = match _project_compile_unit_objects_v1(
                 req.compiler_bin, entry.name, ws, stage_ws_root, m.dir,
                 rel_files, rel_files, dep_skeletons, compile_cache, false):
-            case Ok(objs): objs
+            case Ok(built): built.objects
             case Err(e):
                 val _rm_ws = dir_remove_all(stage_ws_parent)
                 return Err(e)
@@ -2265,7 +2451,7 @@ pub fn library_unit_dynlib_build_project_v1(
     val entry_objects = match _project_compile_unit_objects_v1(
             req.compiler_bin, target_unit_name, ws, stage_ws_root, target_m.dir,
             all_target_files, target_compile_roots, all_dep_skeletons, entry_compile_cache, true):
-        case Ok(objs): objs
+        case Ok(built): built.objects
         case Err(e):
             val _rm_ws = dir_remove_all(stage_ws_parent)
             return Err(e)
