@@ -12,9 +12,9 @@
 # This module is NOT that integration. It is a genuinely new, minimal,
 # SAFE, standalone consumer: it owns its OWN pixel buffer (never aliased,
 # never touches `get_pixel_buffer()`), and for each chunk `paint_chunks_raster`
-# reports dirty this frame, paints a flat-colour rect into that buffer using
-# the scalar-oracle blend primitives (`oracle_fill_const` /
-# `oracle_src_over_const` — ground truth, not reinvented blending). Chunks
+# reports dirty this frame, paints a flat-colour rect into that buffer with a
+# plain opaque STORE (`span_store`, the same semantics as the scalar oracle's
+# `oracle_fill_const` — an opaque paint needs no blending). Chunks
 # reported skipped are left byte-for-byte untouched. This proves the
 # revisions -> property-trees -> paint-chunks -> raster-skip pipeline saves
 # real per-pixel work end-to-end, without touching the aliasing hazard.
@@ -29,7 +29,6 @@ use common.ui.render_opt.property_trees.{
     PropertyTrees, PaintChunks, RasterStats, paint_chunks_raster,
     paint_chunks_property_rev
 }
-use common.gpu.engine2d.scalar_oracle.oracle_fill_const
 
 # Per-chunk device-space rect + fill colour, indexed in lockstep with the
 # `PaintChunks` this rasterizer paints. Kept as a separate class (rather than
@@ -131,8 +130,16 @@ fn paint_chunk_rasterizer_run(chunks: PaintChunks, rects: PaintChunkRects,
         k = k + 1
     stats
 
-# Flat-colour fill of one rect via the scalar-oracle store primitive
-# (`oracle_fill_const` — a STORE, not a blend, matching an opaque paint).
+# Opaque span store: `count` pixels from `offset` set to `colour` verbatim
+# (source alpha kept, no blending).
+fn span_store(mut dst: [u32], offset: i64, count: i64, colour: i64):
+    var i: i64 = 0
+    while i < count:
+        dst[(offset + i).to_i32()] = colour as u32
+        i = i + 1
+
+# Flat-colour fill of one rect via an opaque store (`span_store`, same
+# semantics as `oracle_fill_const` — a STORE, not a blend).
 # The fill span is clipped per row to `[0, buf.stride)` in x, the same way
 # `py` is already clipped to `[0, buf.height)` in y — see
 # `doc/08_tracking/bug/paint_rect_negative_x_row_bleed_2026-08-07.md`: without
@@ -152,7 +159,7 @@ fn paint_rect(buf: ChunkRasterBuffer, x: i64, y: i64, w: i64, h: i64, argb: i64)
                 x1 = buf.stride
             if x1 > x0:
                 val row_offset = py * buf.stride + x0
-                oracle_fill_const(buf.pixels, row_offset, x1 - x0, argb)
+                span_store(buf.pixels, row_offset, x1 - x0, argb)
         row = row + 1
 
 export PaintChunkRects, ChunkRasterBuffer, paint_chunk_rasterizer_run, paint_rect
