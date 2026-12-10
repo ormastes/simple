@@ -4,8 +4,17 @@
 # not pull interpreter-only rt_jit_* symbols into native bootstrap closure.
 
 use compiler.interp.execution.tiered_jit.*
+use compiler.interp.execution.jit_cache_witness_v1.{
+    JIT_CACHE_WITNESS_VERSION_V1,
+    JitGenerationIdV1, JitGenerationCapV1,
+    JitEngineKindV1, JitIrProofKindV1, JitAdmissionStatusV1,
+    JitCacheWitnessV1, JitGenerationLedgerV1,
+    jit_witness_matches_v1, jit_admit_promotion_v1,
+    jit_ledger_advance_v1, jit_ledger_retire_v1
+}
 use compiler.mir_opt.pattern.rules_clib_parity.{clib_parity_rule_table}
 use compiler.mir_opt.pattern.rule_engine.{get_eligible_rules_for_function}
+use std.common.crypto.sha256.{sha256_text}
 use std.common.exec_contract.host_operation.{HostOperation}
 use std.common.exec_contract.function_unit.{
     ExecLanguage, FunctionUnit, RecoveryCapability, TierEligibility, function_unit_eligibility
@@ -118,6 +127,25 @@ fn tiered_jit_baseline_compile_source(profile: FunctionProfile) -> text:
     """
     profile.source
 
+val _TJ_DEFAULT_MAX_LIVE_GENERATIONS: i64 = 64
+val _TJ_DEFAULT_WITNESS_BUILD_ID: text = "local-jit-v1"
+val _TJ_DEFAULT_WITNESS_TARGET_TRIPLE: text = "host-native"
+val _TJ_DEFAULT_WITNESS_ABI_HASH: text = "tiered-jit-abi-v1"
+
+fn _tiered_jit_engine_kind(tier: JitTier) -> JitEngineKindV1:
+    match tier:
+        case JitTier.Interpreted: JitEngineKindV1.Interpreter
+        case JitTier.Fast: JitEngineKindV1.FastJit
+        case JitTier.Optimized: JitEngineKindV1.OptimizedJit
+
+fn _tiered_jit_default_ledger(max_live: i64) -> JitGenerationLedgerV1:
+    JitGenerationLedgerV1(
+        active_generation: JitGenerationIdV1(value: 0),
+        live_count: JitGenerationCapV1(value: 0),
+        max_live_generations: JitGenerationCapV1(value: max_live),
+        total_created: JitGenerationCapV1(value: 0)
+    )
+
 class TieredJitManager:
     config: TieredJitConfig
     profiles: Dict<text, FunctionProfile>
@@ -128,6 +156,12 @@ class TieredJitManager:
     profile_keys: Dict<text, ProfileKey>
     profile_slots: Dict<text, i64>
     hotspot_service: HotspotService
+    cache_witnesses: Dict<text, JitCacheWitnessV1>
+    generation_ledger: JitGenerationLedgerV1
+    witness_build_id: text
+    witness_target_triple: text
+    witness_abi_hash: text
+    witness_invalidations: i64
     jit_handle: i64
     jit_creations: i64
     tier1_compilations: i64
@@ -151,6 +185,12 @@ class TieredJitManager:
             profile_keys: {},
             profile_slots: {},
             hotspot_service: jit_hotspot_shared_service_create(config),
+            cache_witnesses: {},
+            generation_ledger: _tiered_jit_default_ledger(_TJ_DEFAULT_MAX_LIVE_GENERATIONS),
+            witness_build_id: _TJ_DEFAULT_WITNESS_BUILD_ID,
+            witness_target_triple: _TJ_DEFAULT_WITNESS_TARGET_TRIPLE,
+            witness_abi_hash: _TJ_DEFAULT_WITNESS_ABI_HASH,
+            witness_invalidations: 0,
             jit_handle: 0,
             jit_creations: 0,
             tier1_compilations: 0,
@@ -174,6 +214,76 @@ class TieredJitManager:
 
     fn compile_failure_error(name: text) -> text:
         self.compile_failed[name] ?? ""
+
+    fn build_cache_witness(name: text, source: text, tier: JitTier) -> JitCacheWitnessV1:
+        val digest = if source == "": "" else: sha256_text(source)
+        JitCacheWitnessV1(
+            version: JIT_CACHE_WITNESS_VERSION_V1,
+            build_id: self.witness_build_id,
+            target_triple: self.witness_target_triple,
+            abi_hash: self.witness_abi_hash,
+            source_digest: digest,
+            opt_tier: _tiered_jit_engine_kind(tier),
+            generation: self.generation_ledger.active_generation
+        )
+
+    fn get_cache_witness(name: text) -> JitCacheWitnessV1?:
+        if self.cache_witnesses.has(name):
+            Some(self.cache_witnesses[name])
+        else:
+            None
+
+    fn get_generation_ledger() -> JitGenerationLedgerV1:
+        self.generation_ledger
+
+    fn witness_invalidation_count() -> i64:
+        self.witness_invalidations
+
+    fn admit_promotion(requested: JitEngineKindV1, proof: JitIrProofKindV1) -> JitAdmissionStatusV1:
+        jit_admit_promotion_v1(requested, proof, self.generation_ledger)
+
+    me set_max_live_generations(max_live: i64):
+        self.generation_ledger = JitGenerationLedgerV1(
+            active_generation: self.generation_ledger.active_generation,
+            live_count: self.generation_ledger.live_count,
+            max_live_generations: JitGenerationCapV1(value: max_live),
+            total_created: self.generation_ledger.total_created
+        )
+
+    me configure_witness_context(build_id: text, target_triple: text, abi_hash: text):
+        self.witness_build_id = build_id
+        self.witness_target_triple = target_triple
+        self.witness_abi_hash = abi_hash
+        var stale: [text] = []
+        for fn_name in self.cache_witnesses.keys():
+            val cached = self.cache_witnesses[fn_name]
+            val expected = JitCacheWitnessV1(
+                version: JIT_CACHE_WITNESS_VERSION_V1,
+                build_id: build_id,
+                target_triple: target_triple,
+                abi_hash: abi_hash,
+                source_digest: cached.source_digest,
+                opt_tier: cached.opt_tier,
+                generation: self.generation_ledger.active_generation
+            )
+            if jit_witness_matches_v1(expected, cached) != JitAdmissionStatusV1.Admitted:
+                stale.push(fn_name)
+        for fn_name in stale:
+            self.invalidate_function(fn_name, "witness-context-changed")
+            self.witness_invalidations = self.witness_invalidations + 1
+
+    me validate_cached_witness(name: text, expected: JitCacheWitnessV1) -> JitAdmissionStatusV1:
+        if not self.cache_witnesses.has(name):
+            return JitAdmissionStatusV1.RejectedWitnessMismatch
+        val status = jit_witness_matches_v1(expected, self.cache_witnesses[name])
+        if status != JitAdmissionStatusV1.Admitted:
+            self.invalidate_function(name, "witness-mismatch")
+            self.witness_invalidations = self.witness_invalidations + 1
+        status
+
+    me validate_cached_source(name: text, source: text, tier: JitTier) -> JitAdmissionStatusV1:
+        val expected = self.build_cache_witness(name, source, tier)
+        self.validate_cached_witness(name, expected)
 
     me _ensure_jit() -> i64:
         if self.jit_handle == 0:
@@ -298,6 +408,9 @@ class TieredJitManager:
         _tj_clear_mru()
         if self.profile_keys.has(name):
             self.hotspot_service.invalidate(self.profile_keys[name], reason)
+        if self.cache_witnesses.has(name) or self.native_ready.has(name):
+            self.generation_ledger = jit_ledger_retire_v1(self.generation_ledger)
+        self.cache_witnesses.remove(name)
         self.native_ready.remove(name)
         self.fn_tiers[name] = JitTier.Interpreted
 
@@ -517,6 +630,13 @@ class TieredJitManager:
             self.compile_failed[name] = "E-JIT-EMPTY-SOURCE: empty JIT source for '" + name + "'"
             self.compile_failures = self.compile_failures + 1
             return 0.0
+        val cap_status = jit_admit_promotion_v1(
+            JitEngineKindV1.FastJit, JitIrProofKindV1.TypedMirVerified, self.generation_ledger
+        )
+        if cap_status == JitAdmissionStatusV1.RejectedGenerationCap:
+            self.compile_failed[name] = "E-JIT-GENERATION-CAP: live JIT generation cap reached"
+            self.compile_failures = self.compile_failures + 1
+            return 0.0
         var handle = self._ensure_jit()
         if handle <= 0:
             val handle_err = "E-JIT-UNAVAILABLE: rt_jit_create returned invalid handle " + handle.to_string()
@@ -544,12 +664,21 @@ class TieredJitManager:
             if self.config.debug_mode:
                 print("  [JIT] compile error: " + missing_err)
         else:
-            self.native_ready[name] = true
-            if self.config.debug_mode:
-                if ms >= 0.0:
-                    print("  [JIT] compiled in " + ms.to_string() + " ms")
-                else:
-                    print("  [JIT] compiled; timing unavailable")
+            match jit_ledger_advance_v1(self.generation_ledger):
+                case Ok(next_ledger):
+                    self.generation_ledger = next_ledger
+                    self.native_ready[name] = true
+                    self.cache_witnesses[name] = self.build_cache_witness(name, source, JitTier.Fast)
+                    if self.config.debug_mode:
+                        if ms >= 0.0:
+                            print("  [JIT] compiled in " + ms.to_string() + " ms")
+                        else:
+                            print("  [JIT] compiled; timing unavailable")
+                case Err(cap_err):
+                    self.compile_failed[name] = "E-JIT-GENERATION-CAP: " + cap_err
+                    self.compile_failures = self.compile_failures + 1
+                    if self.config.debug_mode:
+                        print("  [JIT] compile error: " + cap_err)
         ms
 
     fn call_i64_checked(name: text, arg: i64) -> Result<i64, text>:
@@ -559,6 +688,12 @@ class TieredJitManager:
         if err != "":
             return Err("E-JIT-COMPILE-FAILED: " + err)
         Err("E-JIT-NOT-NATIVE: function '" + name + "' is not compiled to native code")
+
+    me call_i64_checked_witness(name: text, arg: i64, expected: JitCacheWitnessV1) -> Result<i64, text>:
+        val status = self.validate_cached_witness(name, expected)
+        if status != JitAdmissionStatusV1.Admitted:
+            return Err("E-JIT-WITNESS-MISMATCH: cached JIT witness rejected for '" + name + "'")
+        self.call_i64_checked(name, arg)
 
     fn call_i64(name: text, arg: i64) -> i64:
         if self.is_native(name):
@@ -707,4 +842,7 @@ class TieredJitManager:
         self.fn_tiers = {}
         self.profile_keys = {}
         self.profile_slots = {}
+        self.cache_witnesses = {}
+        self.generation_ledger = _tiered_jit_default_ledger(self.generation_ledger.max_live_generations.value)
+        self.witness_invalidations = 0
         self.hotspot_service = jit_hotspot_shared_service_create(self.config)

@@ -1221,6 +1221,45 @@ pub fn rt_mem_snapshot_record(args: &[Value]) -> Result<Value, CompileError> {
     Ok(Value::Bool(ok))
 }
 
+/// Binary-safe append of one `[u8]` record to a claimed sink handle. Same
+/// contract as the native `rt_mem_trace_append_array`: a non-integer element
+/// fails the call, records are 1..=4096 bytes, written through (no fsync).
+/// The handle must be one claimed by `rt_mem_snapshot_open` (table-gated).
+pub fn rt_mem_trace_append_array(args: &[Value]) -> Result<Value, CompileError> {
+    let handle = match snapshot_int(args, 0) {
+        Some(v) => v,
+        None => return Ok(Value::Bool(false)),
+    };
+    let bytes: Vec<u8> = if let Some(view) = args.get(1).and_then(Value::byte_array_view) {
+        view.to_vec()
+    } else {
+        match args.get(1) {
+            Some(Value::Array(arr)) | Some(Value::FrozenArray(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for v in arr.iter() {
+                    match v {
+                        Value::Int(i) => out.push(*i as u8),
+                        Value::UInt { value, .. } => out.push(*value as u8),
+                        _ => return Ok(Value::Bool(false)),
+                    }
+                }
+                out
+            }
+            _ => return Ok(Value::Bool(false)),
+        }
+    };
+    if bytes.is_empty() || bytes.len() > 4096 {
+        return Ok(Value::Bool(false));
+    }
+    let mut files = MEM_SNAPSHOT_FILES.lock().expect("memory snapshot lock");
+    let ok = files
+        .1
+        .get_mut(&handle)
+        .map(|file| file.write_all(&bytes).is_ok())
+        .unwrap_or(false);
+    Ok(Value::Bool(ok))
+}
+
 pub fn rt_mem_snapshot_close(args: &[Value]) -> Result<Value, CompileError> {
     let handle = match snapshot_int(args, 0) {
         Some(v) => v,

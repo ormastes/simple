@@ -10,10 +10,10 @@ use std.nogc_sync_mut.io.windows_process_owner.{WindowsProcessRequestV1, Windows
 use std.nogc_sync_mut.io.env_ops.{env_vars, cwd}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, dir_is_real_no_follow, is_dir}
 use std.nogc_sync_mut.io.file_ops.{file_size}
-use std.nogc_sync_mut.sffi.io.{path_absolute}
+use std.nogc_sync_mut.sffi.path_absolute.{path_absolute}
 use std.nogc_sync_mut.fs.host_path.{host_path_native}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
-use std.io_runtime.{thread_sleep}
+use std.nogc_sync_mut.io_runtime.{thread_sleep}
 
 struct WindowsRedirectedState:
     lease: WindowsProcessLeaseV1
@@ -181,7 +181,7 @@ fn windows_redirected_wait(token: i64, timeout_ms: i64) -> i64:
         val disk_ceiling = windows_redirected_disk_ceiling(state.capture_limit)
         if file_size(state.stdout_path) > disk_ceiling or file_size(state.stderr_path) > disk_ceiling:
             state.failed = true
-            state.failure_reason = "output exceeded capture disk ceiling ({disk_ceiling} bytes)"
+            state.failure_reason = WINDOWS_REDIRECTED_CEILING_PREFIX + " ({disk_ceiling} bytes)"
             _windows_redirected_states[slot] = state
             val cancelled = windows_process_cancel_v1(state.lease)
         match windows_process_poll_v1(state.lease):
@@ -217,6 +217,9 @@ fn windows_redirected_wait(token: i64, timeout_ms: i64) -> i64:
                             val cancelled = windows_process_cancel_v1(state.lease)
                             return -2
                         case Ok(collected):
+                            # Captured before cleanup may overwrite the reason (N5-P1-1).
+                            val ceiling_hit = state.failure_reason.starts_with(WINDOWS_REDIRECTED_CEILING_PREFIX)
+                            var cleanup_ok = true
                             # Hash the closed capture handles' files before the test
                             # collector deletes them. Retain exact owner identity,
                             # never the facade's opaque token as a PID.
@@ -234,6 +237,7 @@ fn windows_redirected_wait(token: i64, timeout_ms: i64) -> i64:
                                 if state.failure_reason == "":
                                     state.failure_reason = "capture file digest unavailable after retries"
                             if not _windows_redirected_cleanup(state.stdout_path):
+                                cleanup_ok = false
                                 state.failed = true
                                 state.failure_reason = "private child scope cleanup failed; further admission blocked"
                             if collected.timed_out: state.failure_reason = "owned child deadline exceeded"
@@ -243,7 +247,8 @@ fn windows_redirected_wait(token: i64, timeout_ms: i64) -> i64:
                             state.stderr_path = ""
                             state.capture_limit = 0
                             _windows_redirected_states[slot] = state
-                            if state.failed or collected.timed_out or collected.cancelled: return -1
+                            return windows_redirected_terminal_code(collected.timed_out, ceiling_hit,
+                                cleanup_ok, state.failed, collected.cancelled, collected.exit_code)
                             return collected.exit_code
         if timeout_ms > 0 and (time_now_unix_micros() - started) / 1000 >= timeout_ms: return -2
         # Each poll observes one retained JobObject; no filesystem tree scan.
@@ -310,6 +315,24 @@ fn windows_redirected_kill(token: i64) -> bool:
     false
 @end
 
+val WINDOWS_REDIRECTED_CEILING_PREFIX = "output exceeded capture disk ceiling"
+val WINDOWS_REDIRECTED_WAIT_LOST = -1
+val WINDOWS_REDIRECTED_WAIT_DEADLINE = -3
+val WINDOWS_REDIRECTED_WAIT_CEILING = -4
+val WINDOWS_REDIRECTED_WAIT_CLEANUP = -5
+
+# N5-P1-1: a collected child's wait result. -1 stays "no exit status can be read"
+# (worker lost); a child the runtime itself ended by policy gets its own code so a
+# caller can report it as an exit and keep its output: -3 deadline, -4 disk ceiling,
+# -5 private-scope cleanup failed. -2 is "still running"; -(128+N) a signal death.
+fn windows_redirected_terminal_code(timed_out: bool, ceiling_hit: bool, cleanup_ok: bool,
+        failed: bool, cancelled: bool, exit_code: i64) -> i64:
+    if timed_out: return WINDOWS_REDIRECTED_WAIT_DEADLINE
+    if ceiling_hit: return WINDOWS_REDIRECTED_WAIT_CEILING
+    if not cleanup_ok: return WINDOWS_REDIRECTED_WAIT_CLEANUP
+    if failed or cancelled: return WINDOWS_REDIRECTED_WAIT_LOST
+    exit_code
+
 fn windows_redirected_disk_ceiling(capture_limit: i64) -> i64:
     """On-disk bytes a redirected stream may reach before the child is cancelled."""
     val scaled = capture_limit * 16
@@ -349,3 +372,5 @@ fn owned_completion_disposition(has_receipt: bool, tree_reaped: bool, still_runn
     "contained"
 
 export windows_redirected_capture_digest, owned_completion_disposition
+export windows_redirected_terminal_code, WINDOWS_REDIRECTED_CEILING_PREFIX
+export WINDOWS_REDIRECTED_WAIT_LOST, WINDOWS_REDIRECTED_WAIT_DEADLINE, WINDOWS_REDIRECTED_WAIT_CEILING, WINDOWS_REDIRECTED_WAIT_CLEANUP

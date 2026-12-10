@@ -1,6 +1,6 @@
 # Spy memory markers need a binary-safe append-to-fd runtime primitive
 
-Status: open (PR #15886 ships the workaround below)
+Status: verification-pending (fix landed on branch work/release/spy-fd-append-20261210; not verified natively)
 
 ## Problem
 `driver_mem_snapshot.spl` emits Spy Entry/Exit phase markers (96-byte
@@ -29,3 +29,30 @@ with C (`src/runtime/runtime.c`, Windows and POSIX) and Rust twins, register it
 with the interpreter externs and runtime symbol lists, keep the claim fd open
 for the build, and append each marker at its sample. Then drop the in-heap
 buffer and `file_write_bytes`.
+
+## Resolution (2026-12-10, verification-pending)
+- Added `rt_mem_trace_append_bytes(fd, ptr, len)` (binary safe, write loop +
+  flush per record, NUL and non-newline records accepted): C in
+  `src/runtime/runtime.c` and `runtime_legacy_core.c` (Windows `WriteFile` +
+  `FlushFileBuffers`, POSIX `write` + `fsync`), Rust twin in
+  `src/compiler_rust/runtime/src/mem_snapshot.rs`.
+- Added the array-valued twin `rt_mem_trace_append_array(fd, [u8])` (C in
+  `runtime_native.c`, Rust in `mem_snapshot.rs`) because compiled `[u8]` is a
+  runtime array value, not a ptr/len pair. Registered in the interpreter
+  externs, `runtime_symbols.rs` and `codegen/runtime_sffi.rs`.
+- `driver_mem_snapshot.spl` keeps the claimed trace fd open and appends each
+  marker at its sample; the in-heap buffer and `file_write_bytes` are gone.
+- C test: `test/01_unit/runtime/mem_trace_append_bytes_test.c`.
+- Remaining: each sample still encodes a transient 96/192-byte `[u8]` marker
+  (`mem_snapshot_spy_markers_v1`) after the snapshot record, so heap values
+  after the first sample can still include that transient; the `spy profile
+  --mem` caveat is reworded, not removed. Native verification is not done.
+- Review fixes (Fable, FIX-FIRST): both symbols added to the bootstrap capsule
+  requested/owned lists (`native_project/tools.rs`, `tests.rs`,
+  `linker/native_binary/stubs.rs`, native_all re-export) and `api_registry.sdn`;
+  EINTR retried; per-record fsync dropped (write-through only); record cap 4096;
+  fd trust boundary documented; interpreter mapping fixed (array name only,
+  non-int element fails). The capsule-list change is `cargo check`-clean but the
+  `test_bootstrap_mutex_capsule_*` / `mixed_native_all_*` tests were not run
+  (the simple-compiler test target does not build on this Windows host: unrelated
+  `run_consume` import error).

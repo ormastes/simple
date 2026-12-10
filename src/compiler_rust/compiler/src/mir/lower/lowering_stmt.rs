@@ -526,6 +526,7 @@ impl<'a> MirLowerer<'a> {
                     } else {
                         vreg
                     };
+                    let vreg = self.own_fresh_text_write(local_idx, val, vreg)?;
                     // S1 block-end release: the register that holds a buffer
                     // no other binding can reach (a fresh literal, or the
                     // private copy just emitted). The slot is released only
@@ -1629,6 +1630,10 @@ impl<'a> MirLowerer<'a> {
                             store_val
                         };
 
+                        let store_val = match &target.kind {
+                            HirExprKind::Local(local_idx) => self.own_fresh_text_write(*local_idx, value, store_val)?,
+                            _ => store_val,
+                        };
                         let release_old_string = self.block_array_release
                             && matches!(&target.kind, HirExprKind::Local(local_idx)
                                 if self.array_move_sites.string_overwrite_locals.contains(local_idx));
@@ -2753,7 +2758,7 @@ impl<'a> MirLowerer<'a> {
                     !body_may_change_iterable
                         && self.block_array_release
                         && iterable_is_text
-                        && super::array_move::text_loop_var_only_read(body, **idx)
+                        && super::array_move::text_loop_var_only_read(body, **idx, &|n| self.borrow_summary.shadows(n))
                 });
                 let collection_reg = entry_snapshot.unwrap_or(collection_reg);
                 if let Some(snapshot) = entry_snapshot {
@@ -3702,6 +3707,46 @@ impl<'a> MirLowerer<'a> {
 
     /// `Drop { STRING }` of the value in `local` (`rt_string_free`, which
     /// leaves shared strings alone).
+    /// Todo 1125: a write of a `string_overwrite_locals` slot whose value
+    /// the proof admitted as a call to a fresh-text function
+    /// (`BorrowSummary::returns_fresh_text`) must store that plain call's
+    /// own result: the slot's value is freed on the next write and at the
+    /// list's end. Any other lowering of the call stores a private copy
+    /// instead (`rt_string_concat` with "" always allocates, or returns a
+    /// shared cached string `rt_string_free` refuses).
+    pub(super) fn own_fresh_text_write(&mut self, local: usize, val: &HirExpr, reg: VReg) -> MirLowerResult<VReg> {
+        if !self.block_array_release
+            || !self.array_move_sites.string_overwrite_locals.contains(&local)
+            || !matches!(val.kind, HirExprKind::Call { .. } | HirExprKind::MethodCall { .. })
+            || super::array_move::is_fresh_string_expr(val)
+            || self.is_owned_fresh_text(val, reg)
+        {
+            return Ok(reg);
+        }
+        // The copy must be the runtime's `rt_string_concat`, not a
+        // co-compiled function of that name.
+        if self.hir_functions_by_name.contains_key("rt_string_concat")
+            || self.function_param_types.contains_key("rt_string_concat")
+        {
+            return Err(super::lowering_core::MirLowerError::Unsupported(format!(
+                "internal: a write of text local {local} admitted as a fresh-text call (todo 1125) did not \
+                 lower to that plain call, and `rt_string_concat` is co-compiled, so no private copy can be made"
+            )));
+        }
+        let empty = self.lower_string_expr(String::new())?;
+        let copy = self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                dest: Some(dest),
+                target: CallTarget::from_name("rt_string_concat"),
+                args: vec![reg, empty],
+            });
+            dest
+        })?;
+        self.fresh_text_call_regs.insert(copy);
+        Ok(copy)
+    }
+
     fn emit_string_local_drop(&mut self, local: usize) -> MirLowerResult<()> {
         self.with_func(|func, current_block| {
             let addr = func.new_vreg();

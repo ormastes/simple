@@ -157,7 +157,7 @@ compute() {
     if [ -s "$_o/grep.err" ] || { [ "$_g" -gt 1 ] && [ "$_g" -ne 123 ]; }; then
         echo "import scan failed (rc $_g): $(head -n 1 "$_o/grep.err")" > "$_o/why"; return 2
     fi
-    awk -v MAP="$_m" -v FILES="$_o/files" -v LIBA="$_o/libassign" -v ROOTS="$_o/roots" -v OUT="$_o" '
+    awk -v RROOT="$_r" -v MAP="$_m" -v FILES="$_o/files" -v LIBA="$_o/libassign" -v ROOTS="$_o/roots" -v OUT="$_o" '
     # The resolver modelled is the native-build closure resolver,
     # src/compiler/80.driver/driver_entry_closure_core.spl
     # _driver_resolve_entry_import (the checkout resolver every closure walk
@@ -271,15 +271,53 @@ compute() {
         return ""
     }
     # _driver_resolve_entry_import: the exact spelling, then drop one
-    # terminal segment at a time (`use module.item`).
-    function resolve(mod, idir, dots,   pr, r) {
+    # terminal segment at a time (`use module.item`). Stripping that lands on
+    # a single-segment namespace-root facade (src/app/__init__.spl) binds only
+    # when the facade names the dropped item (_driver_facade_defines_name_v1).
+    function resolve(mod, idir, dots,   pr, r, it) {
         pr = mod
         while (pr != "") {
-            if ((r = exact(pr, idir, dots)) != "") return r
+            if ((r = exact(pr, idir, dots)) != "") {
+                if (dots == 0 && pr != mod && index(pr, ".") == 0 && r ~ /\/(__init__|mod)\.spl$/) {
+                    it = substr(mod, length(pr) + 2); sub(/\..*$/, "", it)
+                    return defines(r, it) ? r : ""
+                }
+                return r
+            }
             if (index(pr, ".") == 0) return ""
             sub(/\.[^.]*$/, "", pr)
         }
         return ""
+    }
+    # _driver_facade_defines_name_v1: the facade names the item, or one level
+    # of glob re-export (`export m.*`, `export use std.m.*`) reaches a module
+    # that names it (globs inside that module are not followed).
+    function defines(p, name,   f, l, t, ng, g, i, r) {
+        if ((p SUBSEP name) in DEFC) return DEFC[p SUBSEP name]
+        if (names(p, name)) return DEFC[p SUBSEP name] = 1
+        f = RROOT "/" p; ng = 0
+        while ((getline l < f) > 0) {
+            sub(/^[ \t]+/, "", l); sub(/[ \t\r]+$/, "", l)
+            if (l !~ /^export .*\.\*$/) continue
+            t = substr(l, 8, length(l) - 9); sub(/^use +/, "", t)
+            if (t != "" && index(t, " ") == 0) g[++ng] = t
+        }
+        close(f)
+        for (i = 1; i <= ng; i++)
+            if ((r = exact(g[i], dirname_of(p, 0), 0)) != "" && names(r, name)) return DEFC[p SUBSEP name] = 1
+        return DEFC[p SUBSEP name] = 0
+    }
+    function names(p, name,   f, l, n, w, i, hit) {
+        f = RROOT "/" p; hit = 0
+        while (!hit && (getline l < f) > 0) {
+            sub(/^[ \t]+/, "", l)
+            if (l == "" || substr(l, 1, 1) == "#") continue
+            gsub(/[\t,{}()\[\]:.*=<>]/, " ", l)
+            n = split(l, w, " ")
+            for (i = 1; i <= n; i++) if (w[i] == name) { hit = 1; break }
+        }
+        close(f)
+        return hit
     }
     function dirname_of(p, up,   n, c, i, d) {
         n = split(p, c, "/")
@@ -666,16 +704,25 @@ EOF
     printf 'dir any compiler core\n' >> "$_g/libmap.txt"
     st_case src-before-src-lib 0 "PASS" "$_g"
 
-    # A missing module strips down to the nearest facade: compiler.nothere.x
-    # binds src/compiler/__init__.spl, a back edge into the root unit.
+    # A missing module never binds a namespace-root facade: compiler.nothere.x
+    # is unresolved, while compiler.r binds src/compiler/__init__.spl because
+    # that facade defines r (a back edge into the root unit).
     _g="$tmp/fx_facade"; cp -R "$_f" "$_g"
     printf 'fn r():\n    pass\n' > "$_g/src/compiler/__init__.spl"
     printf 'order c-api\npath src/compiler/__init__.spl c-api\n' > "$_g/map.tmp"
     awk 'NR == FNR { if ($1 == "order") o = o $0 "\n"; else p = p $0 "\n"; next }
         /^order c-hir$/ { print; printf "%s", o; next } { print } END { printf "%s", p }' "$_g/map.tmp" "$_g/map.txt" > "$_g/map.new"
     mv "$_g/map.new" "$_g/map.txt"; rm "$_g/map.tmp"
+    printf 'use compiler.frontend.core.parse\nuse app.tool.t\nuse compiler.r\n' > "$_g/src/compiler/20.hir/node.spl"
+    st_case root-facade-defines-item 1 "new back edges 1, new upward 0, undeclared dependencies 0" "$_g"
     printf 'use compiler.frontend.core.parse\nuse app.tool.t\nuse compiler.nothere.x\n' > "$_g/src/compiler/20.hir/node.spl"
-    st_case missing-module-binds-root-facade 1 "new back edges 1, new upward 0, undeclared dependencies 0" "$_g"
+    st_case missing-module-not-root-facade 1 "new back edges 0, new upward 0, undeclared dependencies 0, stale back-edge rows 0, stale upward rows 0, stale dependency rows 0, new unresolved 1" "$_g"
+    # One level of glob re-export: the facade names nothing itself but
+    # `export use compiler.frontend.core.parse.*` reaches a module naming err.
+    # (The facade's own export is the one undeclared c-api -> c-frontend pair.)
+    printf '# glob facade\nexport use compiler.frontend.core.parse.*\n' > "$_g/src/compiler/__init__.spl"
+    printf 'use compiler.frontend.core.parse\nuse app.tool.t\nuse compiler.err\n' > "$_g/src/compiler/20.hir/node.spl"
+    st_case root-facade-glob-reexport 1 "new back edges 1, new upward 0, undeclared dependencies 1, stale back-edge rows 0, stale upward rows 0, stale dependency rows 0, new unresolved 0" "$_g"
 
     _g="$tmp/fx_badmap"; cp -R "$_f" "$_g"
     printf 'path src/compiler/20.hir/x c-nope\n' >> "$_g/map.txt"

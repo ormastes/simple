@@ -149,6 +149,15 @@ closure resolver finds no module and strips down to the root facade.
 (Importer paths without `src/` are under `src/compiler/`; the seed column's
 paths are under `src/compiler/`.)
 
+**A fixed 2026-12-10** (`closure_resolver_stale_module_binds_root_facade_2026_12_10`):
+all 12 lines now use the layer-qualified spelling (`compiler.backend.linker.*`,
+`compiler.common.{dependency.graph,di_runtime,di_config}`,
+`compiler.tools.{sffi_gen,verify}.*`, `compiler.mdsoc.transform.*`,
+`compiler.loader.module_resolver.*`), checked through
+`_driver_resolve_entry_import` from each importer directory. The closure
+resolver no longer strips a missing module down to a root facade; such a
+spelling is now unresolved.
+
 **B. `compiler.mir_opt` (8 lines).** `resolution.spl` binds the
 `src/lib/compiler/mir_opt` copy (unit `std-structural`).
 
@@ -184,6 +193,18 @@ string_builder.spl` and `src/lib/common/string_builder.spl` both exist.
 __init__.spl` (numbered-compiler table). resolution.spl: fails. seed: a
 review trace of the ancestor climb stops at `src/compiler/__init__.spl`
 first; not executed.
+
+**E. `interpreter.backend` under `85.mdsoc` (1 line, found 2026-12-10).**
+
+| Importer | Spelling | closure (native) | seed | resolution.spl |
+|---|---|---|---|---|
+| `test/01_unit/compiler/backend/interpreter_backend_spec.spl:11` | `compiler.mdsoc.feature.codegen.backends.interpreter.backend` | `85.mdsoc/feature/codegen/backends/interpreter/backend.spl` | `85.mdsoc/feature/codegen/backends/interpreter/__init__.spl` (the package facade), then "does not export 'backend'", 0 executed | not traced |
+
+The spec keeps its old spelling `compiler.feature.codegen.backends.interpreter.backend`,
+which the seed resolves (13/13 pass) and the native closure resolver cannot
+find (Missing). Re-pointing it to the native spelling took the seed run to 0
+executed, so it was reverted on `work/closure-resolver-followups-20261210`.
+Either spelling is wrong for one resolver until they share one order.
 
 **Does it matter for Stage 3?** Yes for A and D. A self-hosted closure binds
 the 12 class-A lines to `src/compiler/__init__.spl`, so the importing unit

@@ -3385,6 +3385,9 @@ impl<'a> MirLowerer<'a> {
         } else {
             Default::default()
         };
+        // Todo 1125: every lane, so a scan without the JIT summary still
+        // sees a user function that takes over a builtin name.
+        self.borrow_summary.set_co_compiled(&hir.functions);
         // Which of those borrowed array parameters are only read: a `for`
         // loop that hands its array to such a callee walks it in place.
         if self.block_array_release {

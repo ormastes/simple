@@ -316,7 +316,7 @@ serialize on `build/scv/compile-events/refresh.lock` nor fail with
 copies. Every published SCV object is immutable + content-addressed, the
 pointer swap is an atomic rename with a pre-swap compare, and reclamation is
 age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
-`src/lib/scv/compile_*.spl` or the workaround store: the guard
+`src/compiler/80.driver/scv/compile_*.spl` or the workaround store: the guard
 `scripts/check/check-no-refresh-file-lock.shs` fails closed on it. See
 `doc/05_design/compiler/scv/lockless_refresh.md`.
 
@@ -436,13 +436,12 @@ Stage 1 of `doc/05_design/lib/stdlib/semantic_library_units.md`, §5 items 4-5.
 
 `doc/05_design/lib/stdlib/compiler_app_library_units.md`: 56
 units (23 `c-*` along the numbered layers, `c-scv` reserved empty for the
-src/lib/scv -> 80.driver/scv move; 70.backend, 80.driver, 90.tools and
+src/compiler/80.driver/scv -> 80.driver/scv move; 70.backend, 80.driver, 90.tools and
 llm_caret split by subdirectory; 33 `app-*` grouping the 305 sub-apps by domain, owner-accepted default).
 Map `scripts/check/lib_unit_graph/compiler_app_unit_map.txt` (`path` lines,
 longest match wins); gate `check-compiler-app-unit-graph.shs` (row
-`ci-compiler-app-unit-graph`, extended job) ratchets 364 back edges (279 real,
-85 that bind a root facade because their module is missing), 59 compiler ->
-app imports, 1,032 declared unit dependencies (std included) and 122
+`ci-compiler-app-unit-graph`, extended job) ratchets 279 back edges, 58 compiler ->
+app imports, 1,029 declared unit dependencies (std included) and 126
 unresolved imports (row by row; a fixed one is stale and must be removed).
 - Trap: THREE resolvers. The gate models the native-build closure resolver
   (`_driver_resolve_entry_import`, `80.driver/driver_entry_closure_core.spl`),
@@ -451,12 +450,29 @@ unresolved imports (row by row; a fixed one is stale and must be removed).
   `path_resolution.rs`. Concrete disagreements:
   `doc/08_tracking/bug/std_tier_resolver_orders_disagree_2026-12-01.md`
   (2026-12-10 section).
-- Trap: the closure resolver strips a missing module down to the nearest
-  facade, so a stale spelling (`app.ffi_gen.types`, `compiler.linker.*`)
-  binds `src/app/__init__.spl` / `src/compiler/__init__.spl` silently instead
-  of failing. `compiler.core` works only through the
-  `module_numbered_compiler_candidates_v1` table; a name missing from that
-  table (`compiler.linker`, `compiler.dependency`, ...) gets the facade.
+- Fixed 2026-12-10: the closure resolver's drop-one-segment loop no longer
+  binds a single-segment namespace facade (`src/app/__init__.spl`,
+  `src/compiler/__init__.spl`) unless that facade names the dropped item
+  (`_driver_facade_defines_name_v1`); a stale spelling is now unresolved and
+  the driver walk reports `unresolved import` (the CLI coordinator walk
+  still skips Missing silently). Spec:
+  `test/01_unit/compiler/80.driver/entry_import_stale_root_facade_spec.spl`.
+  The check follows ONE level of glob re-export (`export m.*`, `export use
+  std.m.*`). Still open one level down: a stale `pkg.sub.X` still strips
+  onto a multi-segment facade (454 lines in src/ + test/ name nothing the
+  facade defines, 2026-12-10). test/01_unit spellings the native resolver
+  cannot find (`compiler.35.semantics.*`, `compiler.backend_plugin.*`) pass
+  on the seed but are silently dropped from a self-hosted native closure.
+  Exception (seed/native disagree, 2026-12-10):
+  `compiler.mdsoc.feature.codegen.backends.interpreter.backend` resolves to
+  `85.mdsoc/.../interpreter/backend.spl` natively, but the seed binds the
+  `interpreter/__init__.spl` facade ("does not export 'backend'");
+  `interpreter_backend_spec` keeps the old spelling, which only the seed
+  finds. Filed in `std_tier_resolver_orders_disagree_2026-12-01.md` (class E).
+- Trap: `compiler.core` works only through the
+  `module_numbered_compiler_candidates_v1` table; spell other layers
+  layer-qualified (`compiler.backend.linker`, `compiler.common.*`,
+  `compiler.tools.*`), never `compiler.linker`.
 - Std targets are named via `check-lib-unit-graph.shs --emit-assignment FILE`.
 - Baselines are tip-exact on `release/1.0.0` after the Stage 1 moves
   (PR #15916); regenerate after any move lane (`--generate-baseline`, review

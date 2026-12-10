@@ -133,6 +133,7 @@ var core_last_token_col_slot: [i64] = [0]
 var core_last_token_suffix_slot: [text] = [""]
 var core_token_env_save_slot: [bool] = [false]
 var core_lexer_brace_warnings: [text] = []
+var core_lexer_brace_warnings_dirty: bool = false
 
 fn core_lexer_note_brace_warning(reason: text, line: i64, col: i64):
     # Spelled via char codes: inside a double-quoted string literal `{{` / `}}`
@@ -143,14 +144,38 @@ fn core_lexer_note_brace_warning(reason: text, line: i64, col: i64):
         "W-STR-BRACE-001: `" + ob + "` " + reason + " in string literal at line " + str(line) + " column " + str(col) +
         " is kept as literal text; use " + ob + ob + " for a literal " + ob + " and " + cb + cb + " for a literal " + cb
     )
+    core_lexer_brace_warnings_dirty = true
 
 pub fn core_lexer_brace_warnings_reset():
     core_lexer_brace_warnings = []
+    core_lexer_brace_warnings_dirty = false
 
 pub fn core_lexer_brace_warnings_drain() -> [text]:
+    if core_lexer_brace_warnings.len() == 0:
+        core_lexer_brace_warnings_dirty = false
+        return []
     val out = core_lexer_brace_warnings
     core_lexer_brace_warnings = []
+    core_lexer_brace_warnings_dirty = true
     out
+
+@unsafe(reason: "raw transient-owner promotion; false is provider failure", capabilities: [ffi])
+extern fn rt_transient_heap_promote<T>(value: T) -> bool
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _core_lexer_promote_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _core_lexer_promote_raw<T>(value: T) -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_heap_promote(value)
+
+# @allow(primitive_api) - returns transient-promotion status bool
+@allow(primitive_api)  # reason: transient-owner promotion returns bool provider status
+pub fn core_lexer_brace_warnings_promote_transient_owner() -> bool:
+    if not core_lexer_brace_warnings_dirty:
+        return true
+    val ok = _core_lexer_promote_raw(core_lexer_brace_warnings)
+    if ok:
+        core_lexer_brace_warnings_dirty = false
+    ok
 
 fn core_token_env_save_set(enabled: bool):
     if core_token_env_save_slot.len() == 0:
@@ -2326,7 +2351,9 @@ pub fn core_token_slot_state_take() -> CoreTokenSlotState:
     core_last_token_line_slot = [0]
     core_last_token_col_slot = [0]
     core_last_token_suffix_slot = [""]
-    core_lexer_brace_warnings = []
+    if core_lexer_brace_warnings.len() > 0:
+        core_lexer_brace_warnings = []
+        core_lexer_brace_warnings_dirty = true
     s
 
 pub fn core_token_slot_state_install(s: CoreTokenSlotState):
@@ -2335,5 +2362,7 @@ pub fn core_token_slot_state_install(s: CoreTokenSlotState):
     core_last_token_col_slot = s.core_last_token_col_slot
     core_last_token_suffix_slot = s.core_last_token_suffix_slot
     core_lexer_brace_warnings = s.core_lexer_brace_warnings
+    if s.core_lexer_brace_warnings.len() > 0:
+        core_lexer_brace_warnings_dirty = true
 
-export CoreTokenSlotState, core_token_slot_state_take, core_token_slot_state_install, core_lexer_brace_warnings_reset, core_lexer_brace_warnings_drain
+export CoreTokenSlotState, core_token_slot_state_take, core_token_slot_state_install, core_lexer_brace_warnings_reset, core_lexer_brace_warnings_drain, core_lexer_brace_warnings_promote_transient_owner

@@ -3,7 +3,7 @@
 ## Role
 
 Own feature-specific process knowledge for SCV: the content-addressed,
-parser-aware version-control tool (`src/lib/scv/`, CLI `src/app/scv/main.spl`).
+parser-aware version-control tool (`src/compiler/80.driver/scv/`, CLI `src/app/scv/main.spl`).
 
 ## Pipeline Links
 
@@ -18,7 +18,7 @@ parser-aware version-control tool (`src/lib/scv/`, CLI `src/app/scv/main.spl`).
 - Research: `doc/01_research/app/tools/scv/scv_v2_final_report_2026-08-25.md`,
   `doc/01_research/app/tools/scv/scv_migration_stabilization_2026-08-25.md`
 - Design: `doc/05_design/app/tools/scv.md` (incl. "Stabilization Commands" §)
-- Source: `src/lib/scv/` (store, working_copy, integrity*, stabilize, parser*,
+- Source: `src/compiler/80.driver/scv/` (store, working_copy, integrity*, stabilize, parser*,
   pack*, merge, refs, fast_import, remotes), `src/app/scv/main.spl`
 - Specs: `test/integration/app/scv_*_spec.spl`
 
@@ -31,7 +31,7 @@ parser-aware version-control tool (`src/lib/scv/`, CLI `src/app/scv/main.spl`).
   `state: open|closed`; v1 objects still read (as open) and upgrade on write.
   CLI: `new-change`, `close-change`. Fast-import/merge keep deterministic
   derived ids on purpose (idempotent re-import).
-- Stabilization tooling in `src/lib/scv/stabilize.spl`: `checkpoint`
+- Stabilization tooling in `src/compiler/80.driver/scv/stabilize.spl`: `checkpoint`
   (+`verify`, `list`), `doctor` (OK|STALE|FAIL rows, fail-closed verdict,
   reconciles the derived workspace pointer from the published head view),
   `verify-backends --git <path> [--rev r]` (byte-exact via `git hash-object`).
@@ -68,14 +68,14 @@ and handoff notes in the same change.
 ## Post-W4 / Wave-1 status (2026-08-26)
 Week 4 (SCV-MIG-21..25) and Wave 1 (SCV-IMPL-E-01..03, P-02, P-03, I-02,
 D-02, G-01) are landed and green. New capabilities: conservative quarantine
-GC (`src/lib/scv/gc.spl`), leveled recovery (`stabilize.spl`), dual-write
+GC (`src/compiler/80.driver/scv/gc.spl`), leveled recovery (`stabilize.spl`), dual-write
 independent compare + shadow replication, S4 review
 (`doc/03_plan/app/tools/scv_s4_review.md`, 30-day shadow clock started),
 file-system event watch/source (`src/lib/nogc_async_mut/file_system/`),
 event journal on the W2 WAL, hardened WASM shim contract
 (`src/runtime/scv_wasm_shim.c` + `test/integration/runtime/scv_wasm_shim_contract_spec.spl`),
 true incremental parse (persistent ParserSession), file-history CLI
-(`scv file-history`, `src/lib/scv/file_history.spl`), three-view diff, and
+(`scv file-history`, `src/compiler/80.driver/scv/file_history.spl`), three-view diff, and
 explicit-commit parse policy. All 13 step scripts PQ-signed (WOTS leaves
 27..39; checker re-signed at leaf 40 after being extended to accept SCV-IMPL rows, see doc/08_tracking/bug/scv_migration_checker_ignored_impl_rows_2026-08-26.md); ledger `.spipe/scv-migration/todo.sdn` shows MIG-01..25 + 8 Wave-1
 rows done. Known gaps: Rust notify bridge (src/runtime/fswatch/) TODO;
@@ -87,7 +87,7 @@ parser_incremental, parser_cache, wasm_executor).
 Wave 2 (SCV-IMPL E-04, E-05, P-04, P-05, G-02, G-03, B-03, B-04, I-03) is
 landed and green (closeout sweep 2026-08-26; regressions all held, incl.
 mvp 11/11, file-identity 8/8, incremental-parse 9/9, wasm-shim 8/8). New
-capabilities: event coalescer/settle layer (`src/lib/scv/event_coalesce.spl`);
+capabilities: event coalescer/settle layer (`src/compiler/80.driver/scv/event_coalesce.spl`);
 persistent binary worktree index (`worktree_index.spl` — own store; B-04 DB
 migration is the documented adoption seam); parser trust/lock v2 registry
 (`parser_lock.spl` — pins sha256/ABI/protocol/signature, no implicit
@@ -110,7 +110,7 @@ mvp 11/11, merge 5/5, symbol-entity 3/3, incremental-parse 9/9,
 file-identity 8/8; gates mission-critical PASS with 6 profile rows, crash
 harness 9/9, restore drills 6). New capabilities: warm status with a REAL
 I/O counter at the stat/read choke points — warm clean is 0 stats/0 reads/no
-parse, one change is at most one stable read (`src/lib/scv/warm_status.spl`);
+parse, one change is at most one stable read (`src/compiler/80.driver/scv/warm_status.spl`);
 bulk-update generation that holds the coalescer and reconciles once through
 warm status (`bulk_update.spl`); entity query packs for simple/python/rust on
 one engine — line-structural rules, not grammars; symbol_entity now delegates
@@ -143,7 +143,7 @@ remain blocked on sj repair (`sj --version` rc=139 on 2026-08-26).
 ## Post-Wave-4 (2026-08-26)
 
 Wave 4 landed ten items across four lanes: E-08 watchman adapter
-(`src/lib/scv/watchman_adapter.spl`, protocol-complete, verified against a
+(`src/compiler/80.driver/scv/watchman_adapter.spl`, protocol-complete, verified against a
 replay endpoint — watchman is absent on this host), E-09 editor IPC and P-07 nvim
 `scv/editor/v1` protocol (`editor_ipc.spl`, `nvim_protocol.spl`; transport is a
 pipe-spool because the `rt_unix_socket_*` externs are shape-mismatched
@@ -250,7 +250,7 @@ Design: `doc/05_design/compiler/scv/lockless_refresh.md`. Ratchet:
 
 ## Snapshot reader leases vs named pins (REV-01, 2026-11-15)
 
-`src/lib/scv/compile_snapshot_retention_v1.spl`. Builds use ONE moving lease
+`src/compiler/80.driver/scv/compile_snapshot_retention_v1.spl`. Builds use ONE moving lease
 per process (`scv_compile_snapshot_lease_acquire_v1`, file
 `receipts/<rev>.lease.<pid>`); acquiring moves it. A process holding several
 revisions (LSP) uses named pins (`scv_compile_snapshot_lease_pin_v1` /

@@ -268,6 +268,27 @@ the quick reference for conversions and the staged warning. The lexer switch
 (old multi-scalar `'...'` raw strings become errors) lands after the stage3
 self-build passes; write `r"..."` now.
 
+## Checked text literals and attribute tags
+
+**Language specification amendment · proposed for package opt-in.** These rules apply once a package selects the checked-literal contract and the toolchain admits the corresponding suffix or attribute parameter. Examples below describe the proposed contract. Rollout criteria and backend requirements are in the [implementation plan](../../03_plan/language/checked_text_literals_and_tags.md).
+
+### Text literal expressions
+
+1. A checked text literal consists of one admitted text-literal token immediately followed by an underscore and a suffix identifier, as in `"127.0.0.1"_ip`. The suffix uses the same identifier and adjacency conventions as postfix units. Whitespace or a comment ends the token sequence for this purpose. Numeric units retain their existing input kind and rules.
+2. The frontend first applies the ordinary quoting, escape and interpolation rules. A binding declares which double-quoted, raw or multiline text forms it admits. Their decoded content must be static. A char, a concatenation, a variable, or text containing a Simple interpolation expression cannot supply this literal form. A validator can give braces in decoded raw text its own domain-specific meaning.
+3. Resolve the pair (text input kind, suffix name) through the declarations visible in the source module. Each binding identifies its result type, grammar and validator. An unbound suffix in checked syntax is an error. Two visible competing bindings are an ambiguity error naming both owners. A compiler must not infer a constructor by capitalizing a suffix. The existing `_path` contracts for filesystem paths and lazy system-location templates retain their admitted forms and resolution behavior.
+4. For every admitted literal in active source subject to semantic checking, validate the decoded text before dead-code elimination. Success produces the declared typed constant. Failure is a compile error in Dev, Debug and Release, including in an ordinary untaken branch. Target/configuration-excluded source follows the existing compilation rules. Diagnostics identify the failing portion of the source literal when available.
+5. Ordinary constructor overload resolution takes place first. A direct call such as `IpAddr("127.0.0.1")` has these literal semantics only if the selected declaration explicitly exposes the same pure, constant-representable construction contract and returns the declared type. All other calls have their declared effects, result types and failure behavior. Dynamic input goes through an explicit fallible parsing API such as the proposed `IpAddr.parse(s) -> Result<IpAddr, ParseErr>`.
+6. An admitted constant must preserve observable type, value, representation contract and ownership on each supported execution lane. Compiling or executing that literal must never open a file, resolve a host name or consult the build host's environment. An admitted file-path literal proves only its specified lexical rules. Opening the resulting path remains fallible.
+
+### Attribute arguments
+
+The declaration of an attribute parameter determines whether its argument denotes a tag, text, or an ordinary expression. In a tag position, a bare identifier such as `avx512` in `@target(avx512)` denotes a case-sensitive member of that parameter's declared domain. Lexical variables cannot shadow it. This syntax introduces no general unqualified enum lookup. Lookup of a known tag and validation of its support on the selected target are separate checks.
+
+A closed domain rejects an unknown member in every build mode. A domain that affects execution, ABI, code generation or correctness must have a known consumer for each accepted value. Only explicitly extensible, pass-through metadata may carry an unknown tag. Dev/Debug issue a compatibility warning for that case. Release or the reliable strictness tier requires either a known consumer or an explicit allowance for that domain and that member. An allowance authorizes opaque preservation only. It cannot enable executable semantics or satisfy a verification obligation.
+
+During migration a quoted spelling in a tag position passes through the same lookup. Quoting cannot admit an invalid closed-domain tag. Before opt-in, pre-existing calls follow their established contract. Attributes declared with a free-text or expression parameter continue accepting their declared argument forms.
+
 ## String Interpolation
 
 ```text

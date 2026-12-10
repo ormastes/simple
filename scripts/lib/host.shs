@@ -1020,6 +1020,89 @@ host_sha256_file() {
   return 0
 }
 
+host_sha256_batch() {
+  if [ "$#" -lt 1 ]; then
+    printf '%s\n' 'host.shs: usage: host_sha256_batch FILE...' >&2
+    return 2
+  fi
+  _host_fixture_validate || return $?
+  if [ "${_host_dry:-0}" = 1 ]; then
+    if _host_have sha256sum; then
+      _host_last_cmd="sha256sum $1"
+    elif _host_have shasum; then
+      _host_last_cmd="shasum -a 256 $1"
+    elif _host_have sha256; then
+      _host_last_cmd="sha256 -q $1"
+    elif _host_have openssl; then
+      _host_last_cmd="openssl dgst -sha256 $1"
+    else
+      host_unsupported host_sha256_batch
+      return $?
+    fi
+    for _host_sb_f in "$@"; do
+      printf '0000000000000000000000000000000000000000000000000000000000000000\t%s\n' "${_host_sb_f}"
+    done
+    return 0
+  fi
+  for _host_sb_f in "$@"; do
+    [ -n "${_host_sb_f}" ] && [ -f "${_host_sb_f}" ] && [ -r "${_host_sb_f}" ] || return 1
+  done
+  _host_sb_raw=""
+  _host_sb_rc=1
+  if command -v sha256sum >/dev/null 2>&1; then
+    _host_sb_raw=$(sha256sum -- "$@" 2>/dev/null)
+    _host_sb_rc=$?
+  elif command -v shasum >/dev/null 2>&1; then
+    _host_sb_raw=$(shasum -a 256 -- "$@" 2>/dev/null)
+    _host_sb_rc=$?
+  elif command -v sha256 >/dev/null 2>&1; then
+    _host_sb_raw=$(sha256 -q -- "$@" 2>/dev/null)
+    _host_sb_rc=$?
+  fi
+  if [ "${_host_sb_rc}" -eq 0 ] && [ -n "${_host_sb_raw}" ]; then
+    _host_sb_out=""
+    _host_sb_ok=1
+    _host_sb_tab=$(printf '\t')
+    _host_sb_nl='
+'
+    _host_sb_rem="${_host_sb_raw}${_host_sb_nl}"
+    for _host_sb_f in "$@"; do
+      case "${_host_sb_rem}" in
+        *"${_host_sb_nl}"*)
+          _host_sb_line=${_host_sb_rem%%"${_host_sb_nl}"*}
+          _host_sb_rem=${_host_sb_rem#*"${_host_sb_nl}"}
+          ;;
+        *)
+          _host_sb_ok=0
+          break
+          ;;
+      esac
+      _host_sb_hex=${_host_sb_line#\\}
+      _host_sb_hex=${_host_sb_hex%%[[:space:]]*}
+      case "${_host_sb_hex}" in
+        *[A-F]*) _host_sb_hex=$(printf '%s' "${_host_sb_hex}" | tr 'A-F' 'a-f') ;;
+      esac
+      case "${_host_sb_hex}" in
+        ''|*[!0-9a-f]*) _host_sb_ok=0; break ;;
+      esac
+      if [ "${#_host_sb_hex}" -ne 64 ]; then
+        _host_sb_ok=0
+        break
+      fi
+      _host_sb_out="${_host_sb_out}${_host_sb_hex}${_host_sb_tab}${_host_sb_f}${_host_sb_nl}"
+    done
+    if [ "${_host_sb_ok}" -eq 1 ] && [ -z "${_host_sb_rem}" ]; then
+      printf '%s' "${_host_sb_out}"
+      return 0
+    fi
+  fi
+  for _host_sb_f in "$@"; do
+    _host_sb_hex=$(host_sha256_file "${_host_sb_f}") || return $?
+    printf '%s\t%s\n' "${_host_sb_hex}" "${_host_sb_f}"
+  done
+  return 0
+}
+
 host_timeout() {
   if [ "$#" -lt 2 ] || [ -z "$1" ]; then
     printf '%s\n' 'host.shs: usage: host_timeout SECONDS CMD [ARG...]' >&2
