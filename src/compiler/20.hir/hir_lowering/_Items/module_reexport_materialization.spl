@@ -44,6 +44,35 @@ use std.nogc_sync_mut.io.process_ops.{eprint}
 # Level-gated diagnostic switch, default OFF (.claude/rules/code-style.md).
 val HIR_REEXPORT_IMPL_TRACE = false
 
+fn hir_surface_has_explicit_named_import_v1(surface: ModuleSurface, name: text) -> bool:
+    var import_index = 0
+    while import_index < surface.imports.len() and import_index + 1 < surface.import_item_offsets.len():
+        var item_index = surface.import_item_offsets[import_index]
+        val item_end = surface.import_item_offsets[import_index + 1]
+        while item_index < item_end:
+            if item_index < surface.import_item_names.len() and
+                    item_index < surface.import_item_has_alias.len() and
+                    item_index < surface.import_item_aliases.len():
+                val local_name = if surface.import_item_has_alias[item_index]:
+                    surface.import_item_aliases[item_index]
+                else:
+                    surface.import_item_names[item_index]
+                if local_name == name:
+                    return true
+            item_index = item_index + 1
+        import_index = import_index + 1
+    var route_index = 0
+    while route_index < surface.export_route_locals.len() and
+            route_index < surface.export_route_is_glob.len() and
+            route_index < surface.export_route_target_indices.len():
+        if not surface.export_route_is_glob[route_index] and
+                surface.export_route_target_indices[route_index] >= 0 and
+                surface.export_route_target_indices[route_index] != surface.physical_index and
+                surface.export_route_locals[route_index] == name:
+            return true
+        route_index = route_index + 1
+    false
+
 impl HirLowering:
     me canonical_callable_dependency_candidate(
         target_index: i64, item_name: text
@@ -258,7 +287,10 @@ impl HirLowering:
                 # an explicit route, so it needs neither the facade's own
                 # declaration nor package-sibling inference.
                 val route_target_index = facade_mod.export_route_target_indices[route_index]
-                if route_target_index >= 0 and route_target_index < self.module_surfaces.surfaces.len() and route_target_index != facade_index:
+                val has_explicit_route_target = route_target_index >= 0 and
+                    route_target_index < self.module_surfaces.surfaces.len() and
+                    route_target_index != facade_index
+                if has_explicit_route_target:
                     val route_target: ModuleSurface = self.module_surfaces.surfaces[route_target_index]
                     if hir_module_declares_item(route_target, exp_source):
                         return HirReexportSource(
@@ -270,18 +302,18 @@ impl HirLowering:
                         route_target_index, exp_source, depth + 1, state)
                     if routed.found:
                         return routed
-                if hir_module_declares_item(facade_mod, exp_source):
+                if not has_explicit_route_target and hir_module_declares_item(facade_mod, exp_source):
                     return HirReexportSource(
                         found: true,
                         module_index: facade_index,
                         module_name: facade_mod.preferred_registry_name,
                         item_name: exp_source)
-                if exp_source != wanted:
+                if not has_explicit_route_target and exp_source != wanted:
                     val alias_source: HirReexportSource = self.find_reexport_source_walk(
                         facade_index, exp_source, depth + 1, state)
                     if alias_source.found:
                         return alias_source
-                else:
+                elif not has_explicit_route_target and not hir_surface_has_explicit_named_import_v1(facade_mod, wanted):
                     # BARE `export Name` -- no `use`, no `from`, no alias.
                     # module_surface_registry_index.spl:288-291 pushes target
                     # index -1 and target name "" for EVERY non-glob export
@@ -1465,8 +1497,9 @@ impl HirLowering:
             imported_mod, dependency_name, import_span, materialize_enum)
         if self.qtype_raw_counted(imported_mod.module_name, dependency_name) >= 0:
             return
-        self.materialize_imported_field_package_dependency(
-            imported_mod.physical_index, dependency_name, import_span, materialize_enum)
+        if not hir_surface_has_explicit_named_import_v1(imported_mod, dependency_name):
+            self.materialize_imported_field_package_dependency(
+                imported_mod.physical_index, dependency_name, import_span, materialize_enum)
 
     me materialize_imported_owner_parameter_dependencies(imported_mod: ModuleSurface, imported_mod_name: text, owner_type_params: [ParserTypeParam], import_span: Span, materialize_enum: bool) -> bool:
         var valid = true

@@ -20,6 +20,7 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_lowering.types.HirLowering
 use compiler.hir.hir_lowering.type_aliases.*
 use compiler.hir.hir_lowering.types.{hir_type_env_get}
+use compiler.hir.hir_lowering._Items.module_reexport_materialization.{hir_surface_has_explicit_named_import_v1, hir_dependency_type_name, hir_dependency_is_builtin_type, hir_dependency_is_builtin_container}
 use compiler.hir.hir_lowering.context_helpers.*
 use compiler.hir.hir_lowering.module_surface.*
 use compiler.hir.hir_lowering.expressions.*
@@ -659,6 +660,12 @@ impl HirLowering:
                 sffi_raw_callable_effects(callable.is_extern, callable.span)),
             span: callable.span)
 
+    me imported_surface_has_explicit_named_import_v1(imported_module_name: text, name: text) -> bool:
+        val owner_index = self.surface_index_for_name(imported_module_name)
+        if owner_index < 0 or owner_index >= self.module_surfaces.surfaces.len():
+            return false
+        hir_surface_has_explicit_named_import_v1(self.module_surfaces.surfaces[owner_index], name)
+
     me imported_surface_type(type_: Type, imported_module_name: text) -> HirType:
         val source_name = parser_type_kind_named_name(type_.kind)
         if source_name != "":
@@ -674,6 +681,12 @@ impl HirLowering:
                 imported_module_name, source_name)
             if raw_symbol_id >= 0:
                 return HirType(kind: self.lower_named_symbol_kind(SymbolId(id: raw_symbol_id), arguments, type_.span), span: type_.span)
+            val dep_name = hir_dependency_type_name(source_name)
+            if not hir_dependency_is_builtin_type(dep_name) and
+                    not hir_dependency_is_builtin_container(dep_name) and
+                    self.imported_surface_has_explicit_named_import_v1(imported_module_name, dep_name):
+                self.error("unresolved type: {dep_name}", type_.span)
+                return HirType(kind: HirTypeKind.Error, span: type_.span)
             # SINGLETON-DECLARER REPAIR (cycle-37 endgame, doc
             # compiler_cli_unresolved_mirtype_chase_nondeterminism_2026-10-13,
             # outcome c): the qualified lookup in the callable owner's scope
@@ -887,6 +900,12 @@ impl HirLowering:
                     imported_module_name, type_name[4:])
                 if has_symbol_id >= 0:
                     return HirType(kind: HirTypeKind.Optional(HirType(kind: self.lower_named_symbol_kind(SymbolId(id: has_symbol_id), [], type_.span), span: type_.span)), span: type_.span)
+            val dep_name = hir_dependency_type_name(type_name)
+            if not hir_dependency_is_builtin_type(dep_name) and
+                    not hir_dependency_is_builtin_container(dep_name) and
+                    self.imported_surface_has_explicit_named_import_v1(imported_module_name, dep_name):
+                self.error("unresolved type: {dep_name}", type_.span)
+                return HirType(kind: HirTypeKind.Error, span: type_.span)
             if (hir_type_env_get("SIMPLE_HIR_UNRESOLVED_TYPE_TRACE") ?? "") == "1":
                 eprint("[ist-proj-miss] name={type_name} owner={imported_module_name} lowering={self.module_filename}")
             return HirType(kind: self.named_instance_kind_or_any(type_name, arguments, type_.span, instance_errors_before), span: type_.span)
