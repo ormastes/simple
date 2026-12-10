@@ -94,3 +94,5 @@ Phase 1 source-only batch 80: 80 exact further removals (317 cumulative pinned r
     - **Important**: `1` `fix-implemented-verification-pending`, `1` `fixed`.
   - Landed Wave N+8 PRs: `#15811` (W8-4 CoreLexer/nested JSON), `#15849` (W8-7 `#760`/`#795`), `#15858` (W8-3 undeclared imports & census), `#15860` (W8-6 15 UTF-8 byte scanners), `#15861` (W8-2 `VisibilityChecker`), `#15862` (W8-9 6 unit specs & shard), `#15903` (W8-8 8 wait-verify bug shards), `#15906` (W8-5 5 `pipeline::native_project::tests` fixes & triage shard).
   - Phase 2 remains `TRACKER-PARTIAL-RUNTIME-HELD` awaiting current-source native runtime qualification and remaining open P1/P2 closures.
+
+Phase 1 owner-impact registration candidate: 16 new OPEN records (13 P2, 3 P3), historical exact pinned findings 785 to 769 (16 removals, zero additions). The full owner check passed only on the immutable archival checked tree; current selective transfer preserves newer upstream lifecycle records and makes no latest global queue or runtime-qualification claim. See [owner impact report](release_maintenance_owner_impact_2026-12-07.md).
