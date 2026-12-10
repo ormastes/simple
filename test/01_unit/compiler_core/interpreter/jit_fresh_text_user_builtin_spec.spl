@@ -1,0 +1,86 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (section 5c)
+# todo: 1125 (doc/08_tracking/todo/todo_db.sdn)
+#
+# HIR lowers a call to a builtin name (`dprint`, `print`, ...) to a
+# BuiltinCall even when the module defines a function of that name, and
+# the JIT binds the call to the user body. Such a call is not a pure read
+# of its text argument: a user `dprint` that keeps its argument must keep
+# a fresh argument, an overwritten local and a text-loop character alive.
+#
+# @jit_spec_entry
+
+use std.spec.step
+
+var G: text = ""
+var KEPT: [text] = []
+var KEPT_N = 0
+
+fn dprint(s: text):
+    G = s
+    KEPT.push(s)
+    KEPT_N = KEPT_N + 1
+
+fn bang(w: text) -> text:
+    w + "!"
+
+fn uses_dprint(s: text) -> i64:
+    dprint(s)
+    1
+
+fn direct_dprint(k: i64) -> i64:
+    var s = bang("direct_first_" + "{k}")
+    dprint(s)
+    s = bang("direct_second_" + "{k}")
+    s.byte_len()
+
+fn direct_dprint_concat(k: i64) -> i64:
+    var s = "concat_first_" + "{k}"
+    dprint(s)
+    s = "concat_second_" + "{k}"
+    s.byte_len()
+
+fn loop_dprint(t: text) -> i64:
+    var n = 0
+    for c in t:
+        dprint(c)
+        n = n + 1
+    n
+
+fn churn() -> i64:
+    var k = 0
+    var acc = 0
+    while k < 3000:
+        val junk = "zzzzzzzz" + "{k}"
+        acc = acc + junk.byte_len()
+        k = k + 1
+    acc
+
+describe "seed JIT text release with a user-defined builtin name":
+    it "negative: a fresh argument lent to a keeping user dprint stays alive":
+        step("Verify: the kept argument reads back after churn")
+        uses_dprint("dddddddd" + "{5890}")
+        churn()
+        expect(G).to_equal("dddddddd5890")
+
+    it "negative: an overwritten local a user dprint kept stays alive":
+        step("Verify: both first values read back after churn")
+        KEPT = []
+        KEPT_N = 0
+        direct_dprint(7)
+        direct_dprint_concat(7)
+        churn()
+        expect(KEPT_N).to_equal(2)
+        expect(KEPT[0]).to_equal("direct_first_7!")
+        expect(KEPT[1]).to_equal("concat_first_7")
+
+    it "negative: a text-loop character a user dprint kept stays alive":
+        step("Verify: multi-byte characters read back after churn")
+        KEPT = []
+        KEPT_N = 0
+        expect(loop_dprint("éàü")).to_equal(3)
+        churn()
+        expect(KEPT_N).to_equal(3)
+        expect(KEPT[0]).to_equal("é")
+        expect(KEPT[1]).to_equal("à")
+        expect(KEPT[2]).to_equal("ü")

@@ -127,6 +127,200 @@ fn second_holders(w: text) -> [text]:
     out.push("a{bang(w)}b")
     out
 
+# ---- reassignment and nested call arguments ----------------------------------------
+
+# Borrowing callees: the text parameter is only read.
+fn count_len(s: text) -> i64:
+    s.len()
+
+fn both_len(a: text, b: text) -> i64:
+    if a == b:
+        return 0
+    a.len() + b.len()
+
+fn relay_len(s: text) -> i64:
+    count_len(s)
+
+fn next_word(s: text) -> text:
+    "w" + "{s.len() % 7}"
+
+fn p_reassign(n: i64) -> i64:
+    var s = bang("w")
+    var acc = 0
+    var i = 0
+    while i < n:
+        s = bang("word")
+        acc = acc + s.len()
+        i = i + 1
+    acc
+
+fn p_reassign_self(n: i64) -> i64:
+    var s = next_word("start")
+    var acc = 0
+    var i = 0
+    while i < n:
+        s = next_word(s)
+        acc = acc + s.len()
+        i = i + 1
+    acc
+
+fn p_nested(n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        acc = acc + count_len(bang("word")) + bang(bang("ab")).len()
+        acc = acc + both_len(bang("x"), bang("yz")) + relay_len(bang("q"))
+        i = i + 1
+    acc
+
+# Callees that keep their text parameter somewhere.
+var G_HELD: text = ""
+var HELD: [text] = []
+
+fn first_of(a: text, b: text) -> text:
+    a
+
+fn hold_global(s: text) -> i64:
+    G_HELD = s
+    s.len()
+
+fn hold_array(s: text) -> i64:
+    HELD.push(s)
+    s.len()
+
+fn hold_field(s: text) -> Holder:
+    Holder(name: s)
+
+fn hold_capture(s: text) -> fn() -> text:
+    \: s
+
+fn hold_alias(s: text) -> i64:
+    val t = s
+    HELD.push(t)
+    t.len()
+
+fn hold_via(s: text) -> i64:
+    hold_array(s)
+
+fn hold_interp(s: text) -> text:
+    "{s}"
+
+fn keep_then_fresh(s: text) -> text:
+    HELD.push(s)
+    s + "+"
+
+fn n_nested_holders(w: text) -> [text]:
+    var out: [text] = []
+    out.push(first_of(bang(w + "1"), bang(w)))
+    hold_global(bang(w + "2"))
+    hold_array(bang(w + "3"))
+    out.push(hold_field(bang(w + "4")).name)
+    val g = hold_capture(bang(w + "5"))
+    out.push(g())
+    hold_alias(bang(w + "6"))
+    hold_via(bang(w + "7"))
+    out.push(hold_interp(bang(w + "8")))
+    out
+
+fn n_reassign_holders(w: text) -> [text]:
+    var out: [text] = []
+    var s = bang(w)
+    out.push(s)
+    s = bang(w + "a")
+    var t = bang(w + "b")
+    val alias = t
+    t = bang(w + "c")
+    out.push(alias)
+    var u = bang(w + "d")
+    u = first_of(u, w)
+    out.push(u)
+    var v = bang(w + "e")
+    v = bang(v)
+    out.push(v + "")
+    var x = bang(w + "f")
+    x = keep_then_fresh(x)
+    out.push(x + "")
+    out
+
+# ---- builtin text methods --------------------------------------------------------
+
+fn p_text_methods(w: text, n: i64) -> i64:
+    var acc = 0
+    var s = w.trim()
+    var i = 0
+    while i < n:
+        acc = acc + w.trim().len() + w.lower().len() + w.to_upper().len()
+        val t = w.trim()
+        acc = acc + t.len()
+        s = w.upper()
+        acc = acc + s.len()
+        i = i + 1
+    acc
+
+var G_METHOD: text = ""
+
+fn trimmed_result(w: text) -> text:
+    w.trim()
+
+fn n_text_method_holders(w: text) -> [text]:
+    var out: [text] = []
+    out.push(w.trim())
+    val h = Holder(name: w.lower())
+    out.push(h.name)
+    G_METHOD = w.upper()
+    out.push(trimmed_result(w))
+    var s = w.trim()
+    out.push(s)
+    s = w.lower()
+    out
+
+# ---- user methods ------------------------------------------------------------------
+
+class Tagged:
+    name: text
+
+impl Tagged:
+    fn tag(self) -> text:
+        self.name + "#"
+
+    fn same(self) -> text:
+        self.name
+
+    static fn make(n: i64) -> text:
+        "t" + "{n}"
+
+class Named:
+    name: text
+
+impl Named:
+    fn tag(self) -> text:
+        self.name
+
+fn p_user_methods(n: i64) -> i64:
+    val b = Tagged(name: "box")
+    var acc = 0
+    var s = b.tag()
+    var i = 0
+    while i < n:
+        acc = acc + b.tag().len() + Tagged.make(i % 10).len()
+        val t = b.tag()
+        acc = acc + t.len()
+        s = b.tag()
+        acc = acc + s.len()
+        i = i + 1
+    acc
+
+fn n_user_method_holders(b: Tagged, c: Named) -> [text]:
+    var out: [text] = []
+    out.push(b.tag())
+    out.push(b.same())
+    out.push(c.tag())
+    if b.same() == "box" and c.tag() == "named":
+        out.push(b.same().len().to_string())
+    val h = Holder(name: b.tag())
+    out.push(h.name)
+    out
+
 # ---- lambdas -------------------------------------------------------------------
 
 # Typed: an untyped lambda's `any` result is admitted only when no linked
@@ -321,6 +515,121 @@ describe "seed JIT frees text returned by a call":
         expect(bad).to_equal(0)
         expect(bang("direct") == "direct!").to_equal(true)
         expect(bang("direct").len()).to_equal(7)
+
+    it "a reassigned fresh-text local and fresh-text call arguments":
+        step("Verify: 1000 reassignments and nested calls leave the live-string count flat")
+        val before = live_strings()
+        expect(p_reassign(1000)).to_equal(5000)
+        expect(p_reassign_self(1000)).to_equal(2000)
+        expect(p_nested(1000)).to_equal(16000)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "negative: an argument the callee keeps, and reassigned locals with another holder":
+        step("Verify: kept arguments and aliased old values read back after churn")
+        val before = live_strings()
+        var rows: [[text]] = []
+        var i = 0
+        while i < 50:
+            rows.push(n_nested_holders("w"))
+            rows.push(n_reassign_holders("w"))
+            i = i + 1
+        # Held: 50 x (4 + 5) row strings, 50 x 4 in HELD, G_HELD.
+        expect(live_strings() - before >= 50 * 9 + 200).to_equal(true)
+        churn()
+        expect(G_HELD).to_equal("w2!")
+        expect(HELD.len()).to_equal(200)
+        expect(HELD[0]).to_equal("w3!")
+        expect(HELD[1]).to_equal("w6!")
+        expect(HELD[2]).to_equal("w7!")
+        expect(HELD[3]).to_equal("wf!")
+        var bad = 0
+        var k = 0
+        while k < 50:
+            val a = rows[2 * k]
+            if a[0] != "w1!" or a[1] != "w4!" or a[2] != "w5!" or a[3] != "w8!":
+                bad = bad + 1
+            val b = rows[2 * k + 1]
+            if b[0] != "w!" or b[1] != "wb!" or b[2] != "wd!" or b[3] != "we!!" or b[4] != "wf!+":
+                bad = bad + 1
+            k = k + 1
+        expect(bad).to_equal(0)
+
+    it "trim, lower and upper results":
+        step("Verify: 1000 rounds leave the live-string count flat")
+        val padded = "  Mid" + "Word  "
+        val before = live_strings()
+        # trim 7, lower 11, to_upper 11, t 7, s 11
+        expect(p_text_methods(padded, 1000)).to_equal(1000 * (7 + 11 + 11 + 7 + 11))
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "negative: receivers the method leaves unchanged and stored method results":
+        step("Verify: receivers and stored results read back after churn")
+        val plain = "ab" + "cd"
+        val low = "lo" + "wer"
+        val up = "UP" + "PER"
+        val empty = ""
+        var acc = 0
+        var i = 0
+        while i < 300:
+            acc = acc + plain.trim().len() + low.lower().len() + up.upper().len() + empty.trim().len()
+            if plain.trim() == "abcd" and low.to_lower() == "lower" and up.to_upper() == "UPPER":
+                acc = acc + 1
+            i = i + 1
+        val before = live_strings()
+        var rows: [[text]] = []
+        var k = 0
+        while k < 50:
+            rows.push(n_text_method_holders(" Aa "))
+            k = k + 1
+        expect(live_strings() - before >= 50 * 4).to_equal(true)
+        churn()
+        expect(acc).to_equal(300 * (4 + 5 + 5 + 0 + 1))
+        expect(plain).to_equal("abcd")
+        expect(low).to_equal("lower")
+        expect(up).to_equal("UPPER")
+        expect(G_METHOD).to_equal(" AA ")
+        var bad = 0
+        var j = 0
+        while j < 50:
+            val r = rows[j]
+            if r[0] != "Aa" or r[1] != " aa " or r[2] != "Aa" or r[3] != "Aa":
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
+
+    it "results of user methods summarized as returning fresh text":
+        step("Verify: 1000 rounds leave the live-string count flat")
+        val before = live_strings()
+        # tag 4, make 2, t 4, s 4
+        expect(p_user_methods(1000)).to_equal(1000 * (4 + 2 + 4 + 4))
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "negative: methods returning a field, and stored method results":
+        step("Verify: fields and stored results read back after churn")
+        val b = Tagged(name: "bo" + "x")
+        val c = Named(name: "nam" + "ed")
+        var acc = 0
+        var i = 0
+        while i < 300:
+            acc = acc + b.same().len() + c.tag().len()
+            i = i + 1
+        var rows: [[text]] = []
+        var k = 0
+        while k < 50:
+            rows.push(n_user_method_holders(b, c))
+            k = k + 1
+        churn()
+        expect(acc).to_equal(300 * (3 + 5))
+        expect(b.name).to_equal("box")
+        expect(c.name).to_equal("named")
+        var bad = 0
+        var j = 0
+        while j < 50:
+            val r = rows[j]
+            if r[0] != "box#" or r[1] != "box" or r[2] != "named" or r[3] != "3" or r[4] != "box#":
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
 
     it "an untyped lambda's fresh result read as a receiver":
         step("Verify: 1000 lambda calls leave the live-string count flat")
