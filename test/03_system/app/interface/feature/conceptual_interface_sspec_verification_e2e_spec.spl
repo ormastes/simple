@@ -1,0 +1,139 @@
+"""
+## Purpose and audience
+End-to-end system specification and operator manual exercising the three SSpec help families (`CLI`, `UI`, `Config`), shared `HelpCatalogV1` join, SHA-256 hash-bound receipt freshness vs stale/skipped/failed rejection, 3-way sync reconciliation, and `IFTR001..IFTR010` traceability evaluation on the `build` pilot.
+Audience: Release gate owners, interface architects, and SPipe verification engineers on `release/1.0.0`.
+Requirements covered: REQ-CID-003, REQ-CID-005, REQ-CID-006, REQ-CID-011, REQ-CID-012, REQ-CID-014.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/03_system/app/interface/feature/conceptual_interface_sspec_verification_e2e_spec.spl --mode=interpreter`.
+
+## Compatibility and limitations
+Drives pure-Simple in-memory `cid_sdn_codec_v1`, `cid_help_catalog_v1`, `cid_sync_v1`, `cid_config_runtime_v1`, and `cid_trace_verify_v1` directly over the committed `config/interface/pilots/build` contracts.
+
+## Verification guidance and troubleshooting
+Stale `contract_sha256` or `spec_sha256`, or non-passing receipt outcomes (`skipped`, `failed`), must never promote `verified_any_target=true` or `rollup_state=verified`.
+"""
+# @cover src/app/interface/main.spl 80%
+# @req REQ-CID-003
+# @req REQ-CID-005
+# @req REQ-CID-006
+# @req REQ-CID-011
+# @req REQ-CID-012
+# @req REQ-CID-014
+# Lifecycle: doc/01_research/local/conceptual_interface_sdn_sspec_help_config_carbon.md ; doc/03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md ; doc/04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md ; doc/05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md
+# @manual_section: cid-sspec-e2e-verification
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.structural.cid_sdn_codec_v1.{cid_decode_bundle_sdn_v1}
+use std.common.structural.cid_help_catalog_v1.{
+    HelpScenarioEntryV1, CidVerificationReceiptV1,
+    cid_bundle_digest_v1, cid_build_help_catalog_v1,
+    help_catalog_find_topic_v1, help_catalog_search_v1,
+    help_render_cli_short_v1, help_render_f1_context_v1,
+    help_render_config_schema_help_v1, help_render_catalog_sdn_v1
+}
+use std.common.structural.cid_sync_v1.{
+    CidSyncDirectionV1, cid_plan_sync_v1, cid_apply_sync_plan_transactional_v1
+}
+use std.common.structural.cid_trace_verify_v1.{
+    cid_verification_state_name_v1, cid_evaluate_traceability_v1
+}
+
+fn _load_build_pilot_raw() -> (text, text, text, text):
+    val cid_s = file_read("config/interface/pilots/build/app.interface.sdn")
+    val cli_s = file_read("config/interface/pilots/build/cli.interface.sdn")
+    val ui_s = file_read("config/interface/pilots/build/ui.interface.sdn")
+    val cfg_s = file_read("config/interface/pilots/build/config.schema.sdn")
+    (cid_s, cli_s, ui_s, cfg_s)
+
+# @step: Join build pilot CID with CLI/UI/Config SSpec help scenarios and matching SHA-256 receipts
+fn verify_e2e_help_catalog_and_fresh_receipts() -> text:
+    val (cid_s, cli_s, ui_s, cfg_s) = _load_build_pilot_raw()
+    val bundle = cid_decode_bundle_sdn_v1(cid_s, cli_s, ui_s, cfg_s).unwrap()
+    val csha = cid_bundle_digest_v1(bundle)
+    val ssha = sha256_text("build-sspec-scenario-v1")
+    val scenarios = [
+        HelpScenarioEntryV1(topic_id: "help.cli.build.jobs", interface_id: "simple.build.jobs", targets: ["cli"], req_ids: ["REQ-CID-014"], manual_section: "CLI build jobs", title: "Configure CLI build jobs", steps: ["Run simple build --jobs 4"], captures: ["exec"], public_example: true, spec_path: "test/cli_spec.spl", spec_sha256: ssha),
+        HelpScenarioEntryV1(topic_id: "help.ui.build.jobs", interface_id: "ide.build.jobs", targets: ["gui", "tui"], req_ids: ["REQ-CID-014"], manual_section: "UI build jobs", title: "Set Build Jobs Preference", steps: ["Open Settings > Build", "Adjust Jobs spinbox"], captures: ["gui_state"], public_example: true, spec_path: "test/ui_spec.spl", spec_sha256: ssha),
+        HelpScenarioEntryV1(topic_id: "help.config.build.jobs", interface_id: "build.execution.jobs", targets: ["config"], req_ids: ["REQ-CID-014"], manual_section: "Config build jobs", title: "Persistent execution.jobs schema", steps: ["Set workspace execution.jobs = 8"], captures: ["exec"], public_example: true, spec_path: "test/cfg_spec.spl", spec_sha256: ssha)
+    ]
+    val fresh_receipts = [
+        CidVerificationReceiptV1(receipt_id: "rc-cli", topic_id: "help.cli.build.jobs", spec_path: "test/cli_spec.spl", spec_sha256: ssha, contract_sha256: csha, binary_sha256: "stage2", target: "cli", outcome: "passed", captured_artifacts: ["cli.txt"]),
+        CidVerificationReceiptV1(receipt_id: "rc-gui", topic_id: "help.ui.build.jobs", spec_path: "test/ui_spec.spl", spec_sha256: ssha, contract_sha256: csha, binary_sha256: "stage2", target: "gui", outcome: "passed", captured_artifacts: ["gui.png"]),
+        CidVerificationReceiptV1(receipt_id: "rc-tui", topic_id: "help.ui.build.jobs", spec_path: "test/ui_spec.spl", spec_sha256: ssha, contract_sha256: csha, binary_sha256: "stage2", target: "tui", outcome: "passed", captured_artifacts: ["tui.txt"]),
+        CidVerificationReceiptV1(receipt_id: "rc-cfg", topic_id: "help.config.build.jobs", spec_path: "test/cfg_spec.spl", spec_sha256: ssha, contract_sha256: csha, binary_sha256: "stage2", target: "config", outcome: "passed", captured_artifacts: ["cfg.txt"])
+    ]
+    val catalog = cid_build_help_catalog_v1(bundle, scenarios, fresh_receipts)
+    val rep = cid_evaluate_traceability_v1(bundle, catalog, fresh_receipts, [], "2026-12-10", 0)
+    val cli_h = help_render_cli_short_v1(catalog, "help.cli.build.jobs")
+    val f1_h = help_render_f1_context_v1(catalog, "ide.build.jobs")
+    val cfg_h = help_render_config_schema_help_v1(catalog, "build.execution.jobs")
+    val found = help_catalog_search_v1(catalog, "jobs")
+    val cat_sdn = help_render_catalog_sdn_v1(catalog)
+    "topics={catalog.topics.len()};hits={found.len()};rollup={cid_verification_state_name_v1(rep.rollup_state)};unver={rep.unverified_count};cli={cli_h.contains(\"--jobs\")};f1={f1_h.contains(\"Target tui: verified\")};cfg={cfg_h.contains(\"group=build.execution\")};sdn={cat_sdn.contains(\"simple.help.catalog/v1\")}"
+
+# @step: Reject stale digest or skipped receipt and execute end-to-end 3-way reconcile sync
+fn verify_stale_rejection_and_e2e_sync() -> text:
+    val (cid_s, cli_s, ui_s, cfg_s) = _load_build_pilot_raw()
+    val bundle = cid_decode_bundle_sdn_v1(cid_s, cli_s, ui_s, cfg_s).unwrap()
+    val csha = cid_bundle_digest_v1(bundle)
+    val ssha = sha256_text("build-sspec-scenario-v1")
+    val sc_ui = [HelpScenarioEntryV1(topic_id: "help.ui.build.jobs", interface_id: "ide.build.jobs", targets: ["gui", "tui"], req_ids: ["REQ-CID-014"], manual_section: "UI build jobs", title: "Set Build Jobs Preference", steps: ["Open Settings > Build"], captures: [], public_example: true, spec_path: "test/ui_spec.spl", spec_sha256: ssha)]
+    val stale_receipts = [
+        CidVerificationReceiptV1(receipt_id: "rc-stale", topic_id: "help.ui.build.jobs", spec_path: "test/ui_spec.spl", spec_sha256: ssha, contract_sha256: "outdated-sha", binary_sha256: "stage2", target: "gui", outcome: "passed", captured_artifacts: []),
+        CidVerificationReceiptV1(receipt_id: "rc-skip", topic_id: "help.ui.build.jobs", spec_path: "test/ui_spec.spl", spec_sha256: ssha, contract_sha256: csha, binary_sha256: "stage2", target: "tui", outcome: "skipped", captured_artifacts: [])
+    ]
+    val stale_cat = cid_build_help_catalog_v1(bundle, sc_ui, stale_receipts)
+    val ui_topic = help_catalog_find_topic_v1(stale_cat, "help.ui.build.jobs").unwrap()
+    val gui_st = ui_topic.target_statuses[0].status
+    val tui_st = ui_topic.target_statuses[1].status
+
+    # End-to-end no-op reconcile produces zero patches and preserves all inputs byte-for-byte
+    var hashes: Dict<text, text> = {}
+    hashes["cid"] = sha256_text(cid_s)
+    hashes["cli"] = sha256_text(cli_s)
+    hashes["ui"] = sha256_text(ui_s)
+    hashes["config"] = sha256_text(cfg_s)
+    val noop_plan = cid_plan_sync_v1(Some(bundle), bundle, CidSyncDirectionV1.Reconcile, true, hashes)
+    var files: Dict<text, text> = {}
+    files["cid"] = cid_s
+    files["cli"] = cli_s
+    files["ui"] = ui_s
+    files["config"] = cfg_s
+    val applied = cid_apply_sync_plan_transactional_v1(files, noop_plan).unwrap()
+    "ui_ver={ui_topic.verified_any_target};gui={gui_st};tui={tui_st};patches={noop_plan.file_patches.len()};preserved={applied[\"cid\"] == cid_s}"
+
+describe "Conceptual Interface SSpec End-to-End Verification":
+    it "builds unified HelpCatalogV1 across CLI, UI, and Config with verified receipt rollup":
+        # @req REQ-CID-005
+        # @req REQ-CID-006
+        # @req REQ-CID-011
+        # @req REQ-CID-014
+        # @capture(exec): HelpCatalogV1 multi-surface projection and Verified rollup
+        step("Join build pilot CID with CLI/UI/Config SSpec scenarios and SHA-256 receipts, then evaluate traceability")
+        val out = verify_e2e_help_catalog_and_fresh_receipts()
+        expect(out).to_contain("topics=3") # oracle: CLI, UI, and Config topics projected
+        expect(out).to_contain("hits=3") # oracle: topic search indexes all 3 surfaces
+        expect(out).to_contain("rollup=verified") # oracle: matching fresh receipts yield Verified rollup
+        expect(out).to_contain("unver=0") # oracle: zero unverified topics
+        expect(out).to_contain("cli=true") # oracle: short CLI help shows --jobs
+        expect(out).to_contain("f1=true") # oracle: F1 help verifies tui target
+        expect(out).to_contain("cfg=true") # oracle: config help shows build.execution policy
+        expect(out).to_contain("sdn=true") # oracle: SDN catalog export valid
+
+    it "marks mismatched digest receipts stale, rejects skipped receipts, and keeps no-op sync idempotent":
+        # @req REQ-CID-003
+        # @req REQ-CID-006
+        # @req REQ-CID-012
+        # @req REQ-CID-014
+        # @capture(exec): stale/skipped target statuses and no-op patch count
+        step("Evaluate HelpCatalogV1 with stale contract_sha256 and skipped target, plus no-op Reconcile sync")
+        val out = verify_stale_rejection_and_e2e_sync()
+        expect(out).to_contain("ui_ver=false") # oracle: neither stale nor skipped counts as verified
+        expect(out).to_contain("gui=stale") # oracle: mismatched contract_sha256 flagged stale
+        expect(out).to_contain("tui=skipped") # oracle: skipped outcome preserved, never promoted
+        expect(out).to_contain("patches=0") # oracle: identical CID+surfaces yield zero patches
+        expect(out).to_contain("preserved=true") # oracle: authored CID source untouched

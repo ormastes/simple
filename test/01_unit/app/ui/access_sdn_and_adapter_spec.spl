@@ -1,0 +1,91 @@
+"""
+## Purpose and audience
+Unit specification and operator manual for `src/lib/common/ui/access_cli_grammar.spl`, `src/lib/common/ui/access_adapter.spl`, and `src/lib/common/ui/semantic_contract.spl`, verifying native SDN rendering mode, live adapter registry envelopes vs unregistered refusal, and interface/help reference bindings on semantic UI elements.
+Audience: UI infrastructure, accessibility, and cross-target test harness engineers on `release/1.0.0`.
+Requirements covered: REQ-CID-008, REQ-CID-009, REQ-CID-010.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/01_unit/app/ui/access_sdn_and_adapter_spec.spl --mode=interpreter`.
+
+## Compatibility and limitations
+Exercises surface-neutral `AccessResult`, `UiAccessAdapterRegistry`, and `SemanticElementInfo` / `SemanticUiRecentEvent` contracts.
+
+## Verification guidance and troubleshooting
+Unregistered or disabled UI targets must never claim synthetic pass envelopes; `UiAccessAdapterRegistry.adapt` must emit `adapter.not_registered` or `adapter.disabled` issues fail-closed.
+"""
+# @req REQ-CID-008
+# @req REQ-CID-009
+# @req REQ-CID-010
+# Lifecycle: doc/01_research/local/conceptual_interface_sdn_sspec_help_config_carbon.md ; doc/03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md ; doc/04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md ; doc/05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md
+# @manual_section: ui-access-sdn-and-adapter
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.common.ui.access_cli_grammar.{
+    ACCESS_OUTPUT_SDN, AccessError, AccessResult,
+    access_output_mode_is_valid, access_render_sdn, access_error_to_sdn
+}
+use std.common.ui.access_adapter.{ui_access_adapter_registry_new}
+use std.common.ui.access_source.{ui_access_source_meta, ui_access_adapter_target_for_snapshot}
+use std.common.ui.access_types.{UiAccessEvent, UiAccessNode}
+use std.common.ui.semantic_contract.{
+    SemanticElementInfo, SemanticUiRecentEvent, semantic_element_bind_interface_v1
+}
+
+# @step: Render AccessResult and AccessError payloads in canonical SDN mode
+fn verify_access_sdn_rendering() -> text:
+    val mode_ok = access_output_mode_is_valid(ACCESS_OUTPUT_SDN)
+    val res = AccessResult.kv("Build Interface", [["concept", "simple.build.parallel_jobs"], ["topic", "help.ui.build.jobs"]])
+    val rendered = access_render_sdn(res)
+    val err = AccessError.detailed("adapter.unavailable", "Live UI adapter missing", "UI-ADAPTER-1", "Start GUI/TUI session", true, false)
+    val err_sdn = access_error_to_sdn("snapshot", "req-42", err)
+    "mode_ok={mode_ok};has_schema={rendered.contains(\"simple.access/v1\")};has_kv={rendered.contains(\"simple.build.parallel_jobs\")};err_false={err_sdn.contains(\"ok: false\")};err_code={err_sdn.contains(\"adapter.unavailable\")}"
+
+# @step: Exercise UiAccessAdapterRegistry registered, unregistered, disabled, and semantic interface bindings
+fn verify_adapter_and_semantic_binding() -> text:
+    var reg = ui_access_adapter_registry_new()
+    val src_ok = ui_access_source_meta("tui", "calc", "Calc TUI", "tui://calc", "1.0.0")
+    val tgt_ok = ui_access_adapter_target_for_snapshot(src_ok, "semantic", "formula_bar")
+    val unreg_env = reg.adapt(tgt_ok)
+    val unreg_code = if unreg_env.issues.len() > 0: unreg_env.issues[0].code else: "NONE"
+
+    reg.register_target(tgt_ok, "tui_semantic", "simple_calc_tui", true)
+    val ok_env = reg.adapt(tgt_ok)
+
+    val src_dis = ui_access_source_meta("gui", "t32", "T32 GUI", "gui://t32", "1.0.0")
+    val tgt_dis = ui_access_adapter_target_for_snapshot(src_dis, "semantic", "main")
+    reg.register_target(tgt_dis, "gui_semantic", "t32_gui", false)
+    val dis_env = reg.adapt(tgt_dis)
+    val dis_code = if dis_env.issues.len() > 0: dis_env.issues[0].code else: "NONE"
+
+    val ev = UiAccessEvent(surface_id: "formula_bar", widget_id: "formula_input", canonical_id: "formula_bar#formula_input", event_kind: "action", payload: "confirm", sequence: 9)
+    val rev = SemanticUiRecentEvent.from_access(ev)
+    val node = UiAccessNode(canonical_id: "formula_bar#formula_input", surface_id: "formula_bar", widget_id: "formula_input", kind: "input", visible: true, focused: true, enabled: true, selected: false, text_value: "=SUM(A1:A3)", props: [], child_ids: [], action_names: ["confirm", "help"])
+    val elem = SemanticElementInfo.from_access(node)
+    val iref = semantic_element_bind_interface_v1(elem, "office.calc.formula_confirm", "help.ui.calc.formula_confirm", ok_env.snapshot.snapshot_revision)
+    "unreg={unreg_code};ok_issues={ok_env.issues.len()};ok_nodes={ok_env.snapshot.nodes.len()};dis={dis_code};ev_seq={rev.sequence};iref={iref.concept_id}|{iref.help_topic_id}"
+
+describe "UI Access SDN Grammar, Adapter Registry & Semantic Interface Bindings":
+    it "validates ACCESS_OUTPUT_SDN and renders AccessResult and AccessError in SDN":
+        # @req REQ-CID-008
+        # @capture(exec): SDN rendering flags and structured error output
+        step("Validate sdn output mode and render KV result + AccessError via access_render_sdn / access_error_to_sdn")
+        val out = verify_access_sdn_rendering()
+        expect(out).to_contain("mode_ok=true") # oracle: ACCESS_OUTPUT_SDN accepted
+        expect(out).to_contain("has_schema=true") # oracle: schema simple.access/v1 present
+        expect(out).to_contain("has_kv=true") # oracle: kv payload serialized into SDN
+        expect(out).to_contain("err_false=true") # oracle: ok: false emitted for error
+        expect(out).to_contain("err_code=true") # oracle: adapter.unavailable code preserved
+
+    it "builds live adapter envelopes while failing closed on unregistered or disabled targets":
+        # @req REQ-CID-009
+        # @req REQ-CID-010
+        # @capture(exec): unregistered/disabled adapter issue codes and SemanticInterfaceRefV1 binding
+        step("Probe unregistered, registered+enabled, and disabled adapter targets plus SemanticInterfaceRefV1 binding")
+        val out = verify_adapter_and_semantic_binding()
+        expect(out).to_contain("unreg=adapter.not_registered") # oracle: missing adapter fails closed
+        expect(out).to_contain("ok_issues=0") # oracle: registered enabled adapter yields clean envelope
+        expect(out).to_contain("ok_nodes=1") # oracle: root semantic node synthesized
+        expect(out).to_contain("dis=adapter.disabled") # oracle: disabled adapter warns explicitly
+        expect(out).to_contain("ev_seq=9") # oracle: SemanticUiRecentEvent preserves sequence
+        expect(out).to_contain("iref=office.calc.formula_confirm|help.ui.calc.formula_confirm") # oracle: semantic element carries concept and help refs

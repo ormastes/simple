@@ -1,0 +1,338 @@
+# reason: help catalog entries and receipts carry schema/count metadata and public-example flags
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# Indexed Help Catalog Join (CID + SSpec Help Scenarios + Hash-Bound Receipts)
+# and Deterministic Renderers (`std-structural`, L4).
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.structural.cid_types_v1.{
+    CID_HELP_CATALOG_SCHEMA_V1, CID_RECEIPT_SCHEMA_V1,
+    CidBundleV1, CidConceptV1, cid_find_concept_v1, cid_presence_raw_v1
+}
+
+pub struct HelpScenarioEntryV1:
+    topic_id: text
+    interface_id: text
+    targets: [text]
+    req_ids: [text]
+    manual_section: text
+    title: text
+    steps: [text]
+    captures: [text]
+    public_example: bool
+    spec_path: text
+    spec_sha256: text
+
+pub struct CidVerificationReceiptV1:
+    receipt_id: text
+    topic_id: text
+    spec_path: text
+    spec_sha256: text
+    contract_sha256: text
+    binary_sha256: text
+    target: text
+    outcome: text
+    captured_artifacts: [text]
+
+pub struct HelpTargetStatusV1:
+    target: text
+    status: text
+    receipt_id: text
+    captures: [text]
+
+pub struct HelpTopicProjectionV1:
+    topic_id: text
+    surface_kind: text
+    interface_id: text
+    concept_id: text
+    title: text
+    summary: text
+    type_name: text
+    constraints_summary: text
+    default_display: text
+    spellings: [text]
+    steps: [text]
+    examples_count: i64
+    req_ids: [text]
+    target_statuses: [HelpTargetStatusV1]
+    verified_any_target: bool
+
+pub struct HelpCatalogV1:
+    schema: text
+    namespace: text
+    contract_sha256: text
+    topics: [HelpTopicProjectionV1]
+
+pub fn cid_bundle_digest_v1(bundle: CidBundleV1) -> text:
+    var parts: [text] = [bundle.cid.namespace, bundle.cid.schema_version.to_text()]
+    for c in bundle.cid.concepts:
+        parts.push(c.id + ":" + c.constraints.type_name + ":" + c.default_raw)
+    for cli in bundle.cli.items:
+        parts.push(cli.id + ":" + cli.help_spec)
+    for ui in bundle.ui.items:
+        parts.push(ui.id + ":" + ui.help_spec)
+    for g in bundle.config.groups:
+        for it in g.items:
+            parts.push(it.id + ":" + it.help_spec)
+    sha256_text(parts.join("|"))
+
+fn _constraints_text(c: CidConceptV1) -> text:
+    var parts: [text] = [c.constraints.type_name]
+    if c.constraints.has_min or c.constraints.has_max:
+        val lo = if c.constraints.has_min: c.constraints.min_int.to_text() else: "*"
+        val hi = if c.constraints.has_max: c.constraints.max_int.to_text() else: "*"
+        parts.push("[" + lo + ".." + hi + "]")
+    if c.constraints.special_tokens.len() > 0:
+        parts.push("special=" + c.constraints.special_tokens.join("|"))
+    if c.constraints.secret_ref_only:
+        parts.push("secret_ref_only=true")
+    parts.join(" ")
+
+fn _evaluate_target_status(
+    topic_id: text,
+    target: text,
+    spec_sha256: text,
+    contract_sha256: text,
+    receipts: [CidVerificationReceiptV1]
+) -> HelpTargetStatusV1:
+    for r in receipts:
+        if r.topic_id == topic_id and r.target == target:
+            if r.outcome != "passed":
+                return HelpTargetStatusV1(target: target, status: r.outcome, receipt_id: r.receipt_id, captures: r.captured_artifacts)
+            if r.spec_sha256 != spec_sha256 or r.contract_sha256 != contract_sha256:
+                return HelpTargetStatusV1(target: target, status: "stale", receipt_id: r.receipt_id, captures: r.captured_artifacts)
+            return HelpTargetStatusV1(target: target, status: "verified", receipt_id: r.receipt_id, captures: r.captured_artifacts)
+    HelpTargetStatusV1(target: target, status: "unverified", receipt_id: "", captures: [])
+
+fn _find_scenario_for_topic(scenarios: [HelpScenarioEntryV1], topic_id: text, iface_id: text) -> HelpScenarioEntryV1?:
+    for s in scenarios:
+        if not s.public_example:
+            continue
+        if topic_id != "" and s.topic_id == topic_id:
+            return Some(s)
+    for s in scenarios:
+        if not s.public_example:
+            continue
+        if iface_id != "" and s.interface_id == iface_id:
+            return Some(s)
+    None
+
+pub fn cid_build_help_catalog_v1(
+    bundle: CidBundleV1,
+    scenarios: [HelpScenarioEntryV1],
+    receipts: [CidVerificationReceiptV1]
+) -> HelpCatalogV1:
+    val contract_sha = cid_bundle_digest_v1(bundle)
+    var topics: [HelpTopicProjectionV1] = []
+    for cli in bundle.cli.items:
+        val concept_opt = cid_find_concept_v1(bundle.cid, cli.concept_id)
+        val sc_opt = _find_scenario_for_topic(scenarios, cli.help_spec, cli.id)
+        val topic_id = if cli.help_spec != "": cli.help_spec else: "help.cli." + cli.id
+        val title = match sc_opt:
+            case Some(s): s.title
+            case None: cli.id
+        val steps = match sc_opt:
+            case Some(s): s.steps
+            case None: []
+        val spec_sha = match sc_opt:
+            case Some(s): s.spec_sha256
+            case None: ""
+        val reqs = match concept_opt:
+            case Some(c): c.requirements
+            case None: []
+        val type_n = match concept_opt:
+            case Some(c): c.constraints.type_name
+            case None: "text"
+        val csum = match concept_opt:
+            case Some(c): _constraints_text(c)
+            case None: "text"
+        val def_disp = match concept_opt:
+            case Some(c):
+                if c.constraints.secret_ref_only: "[REDACTED:secret_ref]" else: cid_presence_raw_v1(c.default_presence)
+            case None: ""
+        val ts = _evaluate_target_status(topic_id, "cli", spec_sha, contract_sha, receipts)
+        topics.push(HelpTopicProjectionV1(
+            topic_id: topic_id,
+            surface_kind: "cli",
+            interface_id: cli.id,
+            concept_id: cli.concept_id,
+            title: title,
+            summary: cli.spellings.join(", ") + " (" + cli.value_mode + ")",
+            type_name: type_n,
+            constraints_summary: csum,
+            default_display: def_disp,
+            spellings: cli.spellings,
+            steps: steps,
+            examples_count: steps.len(),
+            req_ids: reqs,
+            target_statuses: [ts],
+            verified_any_target: ts.status == "verified"
+        ))
+    for ui in bundle.ui.items:
+        val concept_opt = cid_find_concept_v1(bundle.cid, ui.concept_id)
+        val sc_opt = _find_scenario_for_topic(scenarios, ui.help_spec, ui.id)
+        val topic_id = if ui.help_spec != "": ui.help_spec else: "help.ui." + ui.id
+        val title = match sc_opt:
+            case Some(s): s.title
+            case None: ui.display_label
+        val steps = match sc_opt:
+            case Some(s): s.steps
+            case None: []
+        val spec_sha = match sc_opt:
+            case Some(s): s.spec_sha256
+            case None: ""
+        val targets = match sc_opt:
+            case Some(s):
+                if s.targets.len() > 0: s.targets else: ["gui", "tui"]
+            case None: ["gui", "tui"]
+        var tstatuses: [HelpTargetStatusV1] = []
+        var any_ver = false
+        for t in targets:
+            val st = _evaluate_target_status(topic_id, t, spec_sha, contract_sha, receipts)
+            if st.status == "verified":
+                any_ver = true
+            tstatuses.push(st)
+        val reqs = match concept_opt:
+            case Some(c): c.requirements
+            case None: []
+        val type_n = match concept_opt:
+            case Some(c): c.constraints.type_name
+            case None: "text"
+        val csum = match concept_opt:
+            case Some(c): _constraints_text(c)
+            case None: "text"
+        val def_disp = match concept_opt:
+            case Some(c):
+                if c.constraints.secret_ref_only: "[REDACTED:secret_ref]" else: cid_presence_raw_v1(c.default_presence)
+            case None: ""
+        topics.push(HelpTopicProjectionV1(
+            topic_id: topic_id,
+            surface_kind: "ui",
+            interface_id: ui.id,
+            concept_id: ui.concept_id,
+            title: title,
+            summary: ui.role + " gui=" + ui.gui_widget + " tui=" + ui.tui_widget,
+            type_name: type_n,
+            constraints_summary: csum,
+            default_display: def_disp,
+            spellings: [ui.tui_key_binding],
+            steps: steps,
+            examples_count: steps.len(),
+            req_ids: reqs,
+            target_statuses: tstatuses,
+            verified_any_target: any_ver
+        ))
+    for g in bundle.config.groups:
+        for cfg in g.items:
+            val concept_opt = cid_find_concept_v1(bundle.cid, cfg.concept_id)
+            val sc_opt = _find_scenario_for_topic(scenarios, cfg.help_spec, cfg.id)
+            val topic_id = if cfg.help_spec != "": cfg.help_spec else: "help.config." + cfg.id
+            val title = match sc_opt:
+                case Some(s): s.title
+                case None: cfg.id
+            val steps = match sc_opt:
+                case Some(s): s.steps
+                case None: []
+            val spec_sha = match sc_opt:
+                case Some(s): s.spec_sha256
+                case None: ""
+            val reqs = match concept_opt:
+                case Some(c): c.requirements
+                case None: []
+            val type_n = match concept_opt:
+                case Some(c): c.constraints.type_name
+                case None: "text"
+            val csum = match concept_opt:
+                case Some(c): _constraints_text(c)
+                case None: "text"
+            val def_disp = if cfg.secret_ref_only:
+                "[REDACTED:secret_ref]"
+            else:
+                match concept_opt:
+                    case Some(c):
+                        if c.constraints.secret_ref_only: "[REDACTED:secret_ref]" else: cid_presence_raw_v1(c.default_presence)
+                    case None: ""
+            val ts = _evaluate_target_status(topic_id, "config", spec_sha, contract_sha, receipts)
+            topics.push(HelpTopicProjectionV1(
+                topic_id: topic_id,
+                surface_kind: "config",
+                interface_id: cfg.id,
+                concept_id: cfg.concept_id,
+                title: title,
+                summary: "group=" + g.id + " load=" + g.load_mode + " reload=" + g.reload_mode,
+                type_name: type_n,
+                constraints_summary: csum,
+                default_display: def_disp,
+                spellings: [cfg.key],
+                steps: steps,
+                examples_count: steps.len(),
+                req_ids: reqs,
+                target_statuses: [ts],
+                verified_any_target: ts.status == "verified"
+            ))
+    HelpCatalogV1(
+        schema: CID_HELP_CATALOG_SCHEMA_V1,
+        namespace: bundle.cid.namespace,
+        contract_sha256: contract_sha,
+        topics: topics
+    )
+
+pub fn help_catalog_find_topic_v1(catalog: HelpCatalogV1, topic_id: text) -> HelpTopicProjectionV1?:
+    for t in catalog.topics:
+        if t.topic_id == topic_id or t.interface_id == topic_id or t.concept_id == topic_id:
+            return Some(t)
+    None
+
+pub fn help_catalog_search_v1(catalog: HelpCatalogV1, query: text) -> [HelpTopicProjectionV1]:
+    val q = query.lower().trim()
+    var out: [HelpTopicProjectionV1] = []
+    for t in catalog.topics:
+        if q == "" or t.topic_id.lower().contains(q) or t.title.lower().contains(q) or t.summary.lower().contains(q) or t.concept_id.lower().contains(q):
+            out.push(t)
+    out
+
+pub fn help_render_cli_short_v1(catalog: HelpCatalogV1, topic_id: text) -> text:
+    match help_catalog_find_topic_v1(catalog, topic_id):
+        case None: "help: unknown topic '" + topic_id + "'"
+        case Some(t): t.spellings.join(", ") + "  " + t.title + " (" + t.constraints_summary + ", default: " + t.default_display + ")"
+
+pub fn help_render_f1_context_v1(catalog: HelpCatalogV1, interface_id: text) -> text:
+    match help_catalog_find_topic_v1(catalog, interface_id):
+        case None: "F1: no help bound to '" + interface_id + "'"
+        case Some(t):
+            var lines: [text] = [
+                "[F1] " + t.title + " [" + t.topic_id + "]",
+                "Concept: " + t.concept_id + " (" + t.constraints_summary + ")",
+                "Default: " + t.default_display
+            ]
+            for st in t.target_statuses:
+                lines.push("Target " + st.target + ": " + st.status)
+            for step_line in t.steps:
+                lines.push("  - " + step_line)
+            lines.join("\n")
+
+pub fn help_render_config_schema_help_v1(catalog: HelpCatalogV1, config_id: text) -> text:
+    match help_catalog_find_topic_v1(catalog, config_id):
+        case None: "config help: unknown key '" + config_id + "'"
+        case Some(t):
+            "Key: " + t.interface_id + "\nConcept: " + t.concept_id + "\nSchema: " + t.constraints_summary + "\nDefault: " + t.default_display + "\nPolicy: " + t.summary
+
+pub fn help_render_catalog_sdn_v1(catalog: HelpCatalogV1) -> text:
+    var root: Dict<text, SdnValue> = {}
+    root["schema"] = SdnValue.String(catalog.schema)
+    root["namespace"] = SdnValue.String(catalog.namespace)
+    root["contract_sha256"] = SdnValue.String(catalog.contract_sha256)
+    root["topic_count"] = SdnValue.Int(catalog.topics.len())
+    var arr: [SdnValue] = []
+    for t in catalog.topics:
+        var td: Dict<text, SdnValue> = {}
+        td["topic_id"] = SdnValue.String(t.topic_id)
+        td["surface"] = SdnValue.String(t.surface_kind)
+        td["interface_id"] = SdnValue.String(t.interface_id)
+        td["concept_id"] = SdnValue.String(t.concept_id)
+        td["verified"] = SdnValue.Bool(t.verified_any_target)
+        arr.push(SdnValue.Dict(td))
+    root["topics"] = SdnValue.Array(arr)
+    sdn_encode_canonical(SdnValue.Dict(root))
