@@ -1,11 +1,10 @@
-/* rt_mem_trace_append_bytes: binary-safe, flush-per-record append to a claimed
- * trace fd (Spy phase markers). Unlike rt_mem_snapshot_append_flush it must
- * accept NUL bytes and records that do not end in '\n'.
+/* rt_mem_trace_append_bytes: binary-safe, written-through (no fsync) append to a
+ * claimed trace fd (Spy phase markers). Unlike rt_mem_snapshot_append_flush it
+ * must accept NUL bytes and records that do not end in a newline.
  *
- * Build (never GCC):
- *   clang -std=gnu11 -I src/runtime test/01_unit/runtime/mem_trace_append_bytes_test.c \
- *     src/runtime/runtime_legacy_core.c -ffunction-sections -Wl,--gc-sections -o mem_trace_append_bytes_test
- * Run: mem_trace_append_bytes_test <scratch-dir>   (exit 0 = pass)
+ * Run: sh scripts/check/check-runtime-mem-trace-append.shs (CC=clang, never GCC)
+ * Manual: clang -std=gnu11 -ffunction-sections -I src/runtime <this file>
+ *   src/runtime/runtime_legacy_core.c -Wl,--gc-sections -o t, then: t <scratch-dir>
  */
 #include <stdint.h>
 #include <stdio.h>

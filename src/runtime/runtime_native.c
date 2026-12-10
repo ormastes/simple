@@ -27288,7 +27288,7 @@ int8_t rt_file_write_bytes_array(int64_t path, int64_t data) {
 int8_t rt_mem_trace_append_array(int64_t fd, int64_t data) {
     SplArray* a = (SplArray*)(intptr_t)data;
     int64_t n, i;
-    unsigned char buf[65536];
+    unsigned char buf[4096];
     int packed;
     if (a == NULL) return 0;
     n = rt_array_len(a);

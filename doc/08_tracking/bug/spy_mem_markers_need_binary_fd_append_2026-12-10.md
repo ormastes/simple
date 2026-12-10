@@ -46,6 +46,13 @@ buffer and `file_write_bytes`.
 - Remaining: each sample still encodes a transient 96/192-byte `[u8]` marker
   (`mem_snapshot_spy_markers_v1`) after the snapshot record, so heap values
   after the first sample can still include that transient; the `spy profile
-  --mem` caveat is reworded, not removed. Native verification and linking the
-  new symbols into the bootstrap capsule export lists
-  (`native_project/tools.rs`, `linker/native_binary/stubs.rs`) are not done.
+  --mem` caveat is reworded, not removed. Native verification is not done.
+- Review fixes (Fable, FIX-FIRST): both symbols added to the bootstrap capsule
+  requested/owned lists (`native_project/tools.rs`, `tests.rs`,
+  `linker/native_binary/stubs.rs`, native_all re-export) and `api_registry.sdn`;
+  EINTR retried; per-record fsync dropped (write-through only); record cap 4096;
+  fd trust boundary documented; interpreter mapping fixed (array name only,
+  non-int element fails). The capsule-list change is `cargo check`-clean but the
+  `test_bootstrap_mutex_capsule_*` / `mixed_native_all_*` tests were not run
+  (the simple-compiler test target does not build on this Windows host: unrelated
+  `run_consume` import error).

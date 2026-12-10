@@ -353,7 +353,7 @@ mod windows_sink {
         if bytes.last() != Some(&b'\n') {
             return false;
         }
-        append_bytes(fd, bytes, 9215)
+        append_bytes(fd, bytes, 9215) && unsafe { FlushFileBuffers(fd as HANDLE) != 0 }
     }
 
     pub fn append_bytes(fd: i64, bytes: &[u8], max: usize) -> bool {
@@ -380,7 +380,7 @@ mod windows_sink {
             }
             done += written as usize;
         }
-        unsafe { FlushFileBuffers(handle) != 0 }
+        true
     }
 
     pub fn memory_kib() -> (i64, i64) {
@@ -697,12 +697,14 @@ pub unsafe extern "C" fn rt_mem_snapshot_record(
 }
 
 /// Binary-safe append of one record to a claimed trace fd (Spy phase markers).
-/// Same durability as the snapshot record writer (write loop + flush) but NUL
-/// bytes and records not ending in `\n` are accepted. C twin:
+/// Written through to the OS per record (no fsync); EINTR is retried. NUL bytes
+/// and records without a trailing newline are accepted. TRUST BOUNDARY: like
+/// `rt_mem_snapshot_record`, `fd` is trusted (pass only the fd claimed by
+/// `rt_mem_snapshot_open`). C twin: `rt_mem_trace_append_bytes` in
 /// `rt_mem_trace_append_bytes` in src/runtime/runtime_legacy_core.c.
 #[no_mangle]
 pub unsafe extern "C" fn rt_mem_trace_append_bytes(fd: i64, data: *const u8, len: i64) -> i8 {
-    if data.is_null() || len <= 0 || len > 65536 {
+    if data.is_null() || len <= 0 || len > 4096 {
         return 0;
     }
     let bytes = std::slice::from_raw_parts(data, len as usize);
@@ -725,16 +727,19 @@ pub fn mem_trace_append(fd: i64, bytes: &[u8]) -> bool {
                     bytes.len() - written,
                 )
             };
+            if count < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
             if count <= 0 {
                 return false;
             }
             written += count as usize;
         }
-        unsafe { libc::fsync(fd as i32) == 0 }
+        true
     }
     #[cfg(windows)]
     {
-        windows_sink::append_bytes(fd, bytes, 65536)
+        windows_sink::append_bytes(fd, bytes, 4096)
     }
     #[cfg(not(any(unix, windows)))]
     {

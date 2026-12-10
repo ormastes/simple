@@ -4550,7 +4550,7 @@ pub unsafe extern "C" fn rt_file_open_under_root_read_v1(root_ptr: *const u8, ro
 #[no_mangle]
 pub extern "C" fn rt_mem_trace_append_array(fd: i64, data: RuntimeValue) -> i8 {
     match crate::value::collections::byte_array_bytes(data) {
-        Some(bytes) if !bytes.is_empty() && bytes.len() <= 65536 => crate::mem_snapshot::mem_trace_append(fd, &bytes) as i8,
+        Some(bytes) if !bytes.is_empty() && bytes.len() <= 4096 => crate::mem_snapshot::mem_trace_append(fd, &bytes) as i8,
         _ => 0,
     }
 }

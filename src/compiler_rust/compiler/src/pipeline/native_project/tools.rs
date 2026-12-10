@@ -2953,6 +2953,8 @@ pub(super) fn bootstrap_mutex_runtime_requested_symbols() -> Vec<String> {
         "rt_mem_snapshot_open",
         "rt_mem_snapshot_record",
         "rt_mem_snapshot_close",
+        "rt_mem_trace_append_bytes",
+        "rt_mem_trace_append_array",
         // The MIR progress line (driver_log_helpers.spl, db00168b079) reads
         // VmRSS through this core-C export; without it the Stage 2 link failed
         // with `undefined symbol: rt_process_rss_kib` (aarch64, 2026-10-20).
@@ -3091,7 +3093,8 @@ mod bootstrap_capsule_ownership_tests {
     #[test]
     fn mixed_native_all_keeps_its_abi_file_and_snapshot_exports() {
         let owned = ["rt_simple_abi_version", "rt_simple_abi_version_deferred", "rt_file_sync",
-            "rt_file_create_excl", "rt_mem_snapshot_open", "rt_mem_snapshot_record", "rt_mem_snapshot_close"];
+            "rt_file_create_excl", "rt_mem_snapshot_open", "rt_mem_snapshot_record", "rt_mem_snapshot_close",
+            "rt_mem_trace_append_bytes", "rt_mem_trace_append_array"];
         let mut requested: Vec<String> = owned.iter().map(|name| name.to_string()).collect();
         requested.extend(["spl_mutex_create".to_string(), "rt_sosix_directory_pair_check_v1".to_string()]);
         let defined = owned.into_iter().map(|name| (name.to_string(), 1)).collect::<BTreeMap<_, _>>();
@@ -3138,7 +3141,8 @@ mod bootstrap_capsule_ownership_tests {
         let directory = std::env::temp_dir().join(format!("bootstrap-capsule-ownership-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let owned = ["rt_simple_abi_version", "rt_simple_abi_version_deferred", "rt_file_sync",
-            "rt_file_create_excl", "rt_mem_snapshot_open", "rt_mem_snapshot_record", "rt_mem_snapshot_close"];
+            "rt_file_create_excl", "rt_mem_snapshot_open", "rt_mem_snapshot_record", "rt_mem_snapshot_close",
+            "rt_mem_trace_append_bytes", "rt_mem_trace_append_array"];
         let compile_archive = |stem: &str, source: &str| {
             let c = directory.join(format!("{stem}.c"));
             let object = directory.join(format!("{stem}.o"));

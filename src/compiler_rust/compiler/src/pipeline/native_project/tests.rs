@@ -5323,6 +5323,7 @@ fn test_bootstrap_mutex_capsule_exports_only_canonical_bootstrap_abi() {
         "rt_mem_snapshot_open",
         "rt_mem_snapshot_record",
         "rt_mem_snapshot_close",
+        "rt_mem_trace_append_bytes",
         "rt_process_rss_kib",
         "rt_file_create_excl",
         "rt_file_sync",
