@@ -10,7 +10,7 @@ Spipe orchestrates; sync is three-way and field-authoritative; published
 releases are immutable; base behavior is observe-only.
 
 Never modify the concurrently developed SCV file-entity identity store as a
-shortcut for lifecycle identity. Use `std.scv.lifecycle.*`.
+shortcut for lifecycle identity. Use `compiler.driver.scv.lifecycle.*`.
 
 ## Research authority
 
@@ -29,7 +29,7 @@ opened and parsed on every push. Measured by strace 2026-09-05: an `integrate_pl
 import there — referenced only from a `plan` arm that pushes never take — opened
 `scv/lifecycle` four times per `bin/sj --help`, putting the entire lifecycle graph
 on the critical path of every push on the machine, where one parse error under
-`src/lib/scv/lifecycle/**` would have broken pushes for every session.
+`src/compiler/80.driver/scv/lifecycle/**` would have broken pushes for every session.
 
 Never add a lifecycle import to `src/app/sj/main.spl`. Route a new large-import
 subcommand to its own entry file and dispatch in `bin/sj` (`plan` ->

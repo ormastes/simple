@@ -364,10 +364,7 @@ batch_sha256_rel() {
             cd "$_b_dir" && xargs -n 200 -P "$_b_jobs" sh -c '
                 _hs="$1"; shift
                 . "$_hs"
-                for _f in "$@"; do
-                    _h=$(host_sha256_file "$_f") || exit 1
-                    printf "%s\t%s\n" "$_h" "$_f"
-                done
+                host_sha256_batch "$@"
             ' _ "$_b_host" < "$_b_list"
         )
         return $?
@@ -703,23 +700,36 @@ compute_pack_digests_git() {
     : > "$_tmp/gfiles"
     _saved_ifs=$IFS
     IFS='+'
+    set --
     for _r in $_roots; do
         [ -n "$_r" ] || continue
-        git -C "$_repo" ls-tree -r --name-only "$_ref" -- "$_r" 2>/dev/null | grep '\.spl$' >> "$_tmp/gfiles" || true
+        if git -C "$_repo" cat-file -e "$_ref:$_r" 2>/dev/null; then
+            set -- "$@" "$_r"
+            git -C "$_repo" ls-tree -r --name-only "$_ref" -- "$_r" 2>/dev/null | grep '\.spl$' >> "$_tmp/gfiles" || true
+        fi
     done
     IFS=$_saved_ifs
     sort -u "$_tmp/gfiles" > "$_tmp/gfiles.sorted"
     rm -rf "$_tmp/gtree"
     mkdir -p "$_tmp/gtree"
+    if [ "$#" -gt 0 ] && [ -s "$_tmp/gfiles.sorted" ] && command -v tar >/dev/null 2>&1; then
+        git -C "$_repo" -c core.autocrlf=false archive --format=tar "$_ref" -- "$@" 2>/dev/null | (cd "$_tmp/gtree" && tar -xf - 2>/dev/null) || true
+    fi
     : > "$_tmp/gfiles.present"
     while IFS= read -r _rel; do
         [ -n "$_rel" ] || continue
-        _gdir=$(dirname "$_tmp/gtree/$_rel")
-        mkdir -p "$_gdir"
-        if git -C "$_repo" show "$_ref:$_rel" > "$_tmp/gtree/$_rel" 2>/dev/null; then
+        if [ -f "$_tmp/gtree/$_rel" ] && [ ! -L "$_tmp/gtree/$_rel" ]; then
             printf '%s\n' "$_rel" >> "$_tmp/gfiles.present"
         else
             rm -f "$_tmp/gtree/$_rel"
+            _gdir="${_tmp}/gtree/${_rel%/*}"
+            [ "$_gdir" = "${_tmp}/gtree/${_rel}" ] && _gdir="$_tmp/gtree"
+            mkdir -p "$_gdir"
+            if git -C "$_repo" show "$_ref:$_rel" > "$_tmp/gtree/$_rel" 2>/dev/null; then
+                printf '%s\n' "$_rel" >> "$_tmp/gfiles.present"
+            else
+                rm -f "$_tmp/gtree/$_rel"
+            fi
         fi
     done < "$_tmp/gfiles.sorted"
     _hash_file_list_layers "$_tmp/gtree" "$_tmp/gfiles.present" "$_tmp"
