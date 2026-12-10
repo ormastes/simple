@@ -4262,12 +4262,19 @@ pub(crate) struct ClosureReleasePlan {
     /// `IndirectCall` dests read once, by an `UnboxFloat` later in the same
     /// block.
     pub(crate) unbox_only_results: std::collections::HashSet<VReg>,
+    /// Per block: closures created there whose value is only ever called
+    /// there (`dead_closures_by_block`), freed with
+    /// `rt_closure_release_fresh` after the block's last instruction.
+    pub(crate) dead_closures_at_end: std::collections::HashMap<crate::mir::BlockId, Vec<VReg>>,
 }
 
 pub(crate) fn closure_release_plan(func: &crate::mir::MirFunction) -> ClosureReleasePlan {
     use crate::mir::MirInst;
     use std::collections::HashMap;
     let mut plan = ClosureReleasePlan::default();
+    if func.closure_box_releases {
+        plan.dead_closures_at_end = dead_closures_by_block(func);
+    }
     let has_indirect_call = func
         .blocks
         .iter()
@@ -4316,6 +4323,134 @@ pub(crate) fn closure_release_plan(func: &crate::mir::MirFunction) -> ClosureRel
         }
     }
     plan
+}
+
+/// Todo 1124: closures that die at the end of the block that created them.
+///
+/// MIR has no scopes, so "a `val f` in a loop body" is proved, not assumed.
+/// A `ClosureCreate { dest: D, func_name: F }` in block B qualifies when its
+/// value can only ever be CALLED, in B, after its creation:
+/// - D is defined once, and every use of D is in B after the create and is
+///   (a) the callee of an `IndirectCall` (not also an argument),
+///   (b) the context argument (slot 0, and no other slot) of a direct
+///       `Call` of `F` -- the lambda's own body, which reads its captures
+///       through it and cannot hand it on, or
+///   (c) a `Store` of D into the address of one local slot L;
+/// - every `LocalAddr` of L in the whole function is in B after the create,
+///   and each such address is used only by `Load`s from it and `Store`s of D
+///   into it; within B every `Load` of L comes after a `Store` of D (so it
+///   never reads the previous iteration's freed closure), and each loaded
+///   value is used, in B, only as in (a) or (b).
+/// Anything else -- a copy, a capture by another closure, an argument to any
+/// other call, a store into a field, array or global, a return, a use in a
+/// terminator or another block -- disqualifies it.
+pub(crate) fn dead_closures_by_block(
+    func: &crate::mir::MirFunction,
+) -> std::collections::HashMap<crate::mir::BlockId, Vec<VReg>> {
+    use crate::mir::MirInst;
+    use std::collections::HashMap;
+    const TERMINATOR: usize = usize::MAX;
+    let mut defs: HashMap<VReg, usize> = HashMap::new();
+    let mut uses: HashMap<VReg, Vec<(usize, usize)>> = HashMap::new();
+    let mut addr_local: HashMap<VReg, usize> = HashMap::new();
+    let mut local_addrs: HashMap<usize, Vec<(usize, usize, VReg)>> = HashMap::new();
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for (ii, inst) in block.instructions.iter().enumerate() {
+            inst.for_each_def(|v| *defs.entry(v).or_insert(0) += 1);
+            inst.for_each_use(|v| uses.entry(v).or_default().push((bi, ii)));
+            if let MirInst::LocalAddr { dest, local_index } = inst {
+                addr_local.insert(*dest, *local_index);
+                local_addrs.entry(*local_index).or_default().push((bi, ii, *dest));
+            }
+        }
+        for v in block.terminator.uses() {
+            uses.entry(v).or_default().push((bi, TERMINATOR));
+        }
+    }
+    let once = |v: &VReg| defs.get(v).copied() == Some(1);
+    // `inst` uses `v` only to call the closure.
+    let calls_only = |inst: &MirInst, v: VReg, func_name: &str| match inst {
+        MirInst::IndirectCall { callee, args, .. } => *callee == v && !args.contains(&v),
+        MirInst::Call { target, args, .. } => {
+            target.name() == func_name && args.first() == Some(&v) && !args[1..].contains(&v)
+        }
+        _ => false,
+    };
+    let mut out: HashMap<crate::mir::BlockId, Vec<VReg>> = HashMap::new();
+    for (bi, block) in func.blocks.iter().enumerate() {
+        'closure: for (ci, inst) in block.instructions.iter().enumerate() {
+            let MirInst::ClosureCreate { dest, func_name, .. } = inst else {
+                continue;
+            };
+            let d = *dest;
+            if !once(&d) {
+                continue;
+            }
+            let mut slot: Option<usize> = None;
+            for &(ub, ui) in uses.get(&d).map(Vec::as_slice).unwrap_or(&[]) {
+                if ub != bi || ui == TERMINATOR || ui <= ci {
+                    continue 'closure;
+                }
+                let user = &block.instructions[ui];
+                if calls_only(user, d, func_name) {
+                    continue;
+                }
+                let MirInst::Store { addr, value, .. } = user else {
+                    continue 'closure;
+                };
+                let Some(&local) = addr_local.get(addr) else {
+                    continue 'closure;
+                };
+                if *value != d || *addr == d || slot.is_some_and(|l| l != local) {
+                    continue 'closure;
+                }
+                slot = Some(local);
+            }
+            if let Some(local) = slot {
+                let addrs = &local_addrs[&local];
+                let mut addr_set: Vec<VReg> = Vec::new();
+                for &(ab, ai, a) in addrs {
+                    if ab != bi || ai <= ci || !once(&a) {
+                        continue 'closure;
+                    }
+                    addr_set.push(a);
+                }
+                // Every use of an address of L: a Store of D, or a Load whose
+                // value only calls the closure -- and only after a Store.
+                for &a in &addr_set {
+                    for &(ub, ui) in uses.get(&a).map(Vec::as_slice).unwrap_or(&[]) {
+                        if ub != bi || ui == TERMINATOR {
+                            continue 'closure;
+                        }
+                        match &block.instructions[ui] {
+                            MirInst::Store { addr, value, .. } if *addr == a && *value == d => {}
+                            MirInst::Load { addr, .. } if *addr == a => {}
+                            _ => continue 'closure,
+                        }
+                    }
+                }
+                let mut stored = false;
+                for inst in &block.instructions[ci + 1..] {
+                    match inst {
+                        MirInst::Store { addr, .. } if addr_set.contains(addr) => stored = true,
+                        MirInst::Load { dest: v, addr, .. } if addr_set.contains(addr) => {
+                            if !stored || !once(v) {
+                                continue 'closure;
+                            }
+                            for &(ub, ui) in uses.get(v).map(Vec::as_slice).unwrap_or(&[]) {
+                                if ub != bi || ui == TERMINATOR || !calls_only(&block.instructions[ui], *v, func_name) {
+                                    continue 'closure;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            out.entry(block.id).or_default().push(d);
+        }
+    }
+    out
 }
 
 /// The callee closure's boundary facts for a call with `nargs` arguments

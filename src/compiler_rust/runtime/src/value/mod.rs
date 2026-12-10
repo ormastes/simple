@@ -104,6 +104,7 @@ pub use aes::{
 
 // Re-export object types
 pub use objects::{RuntimeClosure, RuntimeEnum, RuntimeObject, RuntimeShared, RuntimeUnique, RuntimeWeak};
+pub use objects::{CLOSURE_FACTS_ARITY_MASK, CLOSURE_FACTS_ARITY_SHIFT, CLOSURE_FACTS_FRESH_RESULT_BIT};
 
 // Re-export SFFI object types
 pub use sffi_object::{
@@ -255,7 +256,7 @@ pub use hpcollections::{
 
 // Re-export object SFFI functions
 pub use objects::{
-    declared_variant_discriminant, enum_display_name, hash_variant_discriminant, register_enum_display_name, register_enum_variants, rt_closure_boundary_facts, rt_closure_func_ptr, rt_closure_set_boundary_facts, rt_closure_get_capture, rt_closure_new, rt_closure_release,
+    declared_variant_discriminant, enum_display_name, hash_variant_discriminant, register_enum_display_name, register_enum_variants, rt_closure_boundary_facts, rt_closure_func_ptr, rt_closure_set_boundary_facts, rt_closure_get_capture, rt_closure_new, rt_closure_release, rt_closure_release_fresh,
     rt_closure_retain, rt_closure_set_capture, closure_pin_stats,
     rt_enum_check_discriminant, rt_enum_check_variant, rt_enum_discriminant, rt_enum_id, rt_enum_new, rt_enum_new_none, rt_enum_payload, rt_enum_box_free, rt_enum_release_fresh, rt_float_release_fresh, rt_is_none_variant, rt_enum_register_name, rt_enum_register_renderer, enum_renderer,
     rt_try_is_absent,

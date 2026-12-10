@@ -805,10 +805,30 @@ Traps:
     allow-list has neither helper).
   - `lower_binary_expr` frees the `BoxFloat` of the concrete f64 side right
     after the mixed `rt_any_*` helper; no `rt_any_*` keeps an operand.
-  - Still leaking: closures without facts (an imported fn value, a
-    module-level `val G = F` closure, an LLVM-built closure, >11 params) and
-    runtime callers (`arr.map`). `rt_float_release_fresh`,
-    `rt_closure_set_boundary_facts` and `rt_closure_boundary_facts` must be codegen roots
+  - (2026-12-10) module-level `val G = F` closures get the thunk's facts in
+    `generate_module_init` (`global_init_function_facts`), and imported fn
+    values get them from their value type (`fn_value_thunk_facts`).
+  - (2026-12-10) runtime callers read the facts too: `rt_array_map` /
+    `filter` / `find` / `each` / `reduce` / `any` / `all` free the element
+    box `rt_array_get` made for a packed `[f64]` (decided PER element: a
+    tagged array hands out its own boxes), a fresh verdict, a fresh mapped
+    value pushed into a packed result, and a fresh intermediate `reduce`
+    accumulator (never `init`, never the answer). Layout constants live in
+    the runtime (`objects::CLOSURE_FACTS_*`); `LambdaBoundaryFacts` reuses
+    them. `ClosureCallFacts` is the runtime reader.
+  - (2026-12-10) closure OBJECTS: `closures_structs::dead_closures_by_block`
+    proves a `ClosureCreate` dead at the end of its block (value only called
+    -- `IndirectCall` callee or the body's own direct `Call` with it as ctx
+    -- directly or through one local slot whose every access is in that
+    block, every load after a store). `body.rs` then emits
+    `rt_closure_release_fresh` (refuses pinned closures and live
+    transient/session scopes; C twin in `runtime_native.c`).
+  - Still leaking: an LLVM-built closure, >11 params, a closure passed to a
+    runtime helper (`a.any(\x: ..)` in a loop: the closure object itself),
+    and the raw fast-path direct blocks of `compile_indirect_call` (a
+    call-owned MIR `BoxFloat` argument). `rt_float_release_fresh`,
+    `rt_closure_set_boundary_facts`, `rt_closure_boundary_facts` and
+    `rt_closure_release_fresh` must be codegen roots
     (`common_backend::runtime_symbol_is_codegen_root`) or the JIT drops the
     module with "missing runtime fn". Pinned by
     `compiler/tests/closure_boundary_box_release.rs`.

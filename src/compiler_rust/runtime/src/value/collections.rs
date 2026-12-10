@@ -18,7 +18,7 @@ use super::heap::{
     unregister_heap_ptr_checked, HeapHeader, HeapObjectType,
 };
 use super::objects::{
-    rt_closure_func_ptr, rt_option_map, rt_option_none, rt_option_some, RuntimeClosure, RuntimeEnum, RuntimeObject,
+    rt_closure_func_ptr, rt_float_release_fresh, rt_option_map, ClosureCallFacts, rt_option_none, rt_option_some, RuntimeClosure, RuntimeEnum, RuntimeObject,
 };
 use super::primitive_sort;
 use simple_simd::{clear_host_cpu_config_cache, detect_profile, host_cpu_config, SimdTier};
@@ -8591,14 +8591,32 @@ pub extern "C" fn rt_array_filter(array: RuntimeValue, closure: RuntimeValue) ->
     }
 
     let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(func_ptr) };
+    let facts = ClosureCallFacts::of(closure, 1);
     unsafe {
         for item in (*arr).elements() {
-            if func(closure, item).truthy() {
+            // Todo 1124: an element of a packed `[f64]` is a fresh box.
+            let fresh_item = (*arr).is_f64_packed();
+            let verdict = func(closure, item);
+            let keep = verdict.truthy();
+            if facts.fresh_result() {
+                rt_float_release_fresh(verdict);
+            }
+            if keep {
                 rt_array_push(result, item);
+            }
+            if fresh_item && facts.consumes(0) && (!keep || is_packed_f64_array(result)) {
+                rt_float_release_fresh(item);
             }
         }
     }
     result
+}
+
+/// Todo 1124: `array` is a packed `[f64]`: reading an element answers a
+/// fresh box, and a float pushed into it is stored by value (the pushed box
+/// is no longer referenced).
+fn is_packed_f64_array(array: RuntimeValue) -> bool {
+    get_typed_ptr_packed::<RuntimeArray>(array, HeapObjectType::Array).is_some_and(|a| unsafe { (*a).is_f64_packed() })
 }
 
 /// Return the first element for which the closure predicate is truthy.
@@ -8611,10 +8629,21 @@ pub extern "C" fn rt_array_find(array: RuntimeValue, closure: RuntimeValue) -> R
     }
 
     let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(func_ptr) };
+    let facts = ClosureCallFacts::of(closure, 1);
     unsafe {
         for item in (*arr).elements() {
-            if func(closure, item).truthy() {
+            // Todo 1124: an element of a packed `[f64]` is a fresh box.
+            let fresh_item = (*arr).is_f64_packed();
+            let verdict = func(closure, item);
+            let hit = verdict.truthy();
+            if facts.fresh_result() {
+                rt_float_release_fresh(verdict);
+            }
+            if hit {
                 return item;
+            }
+            if fresh_item && facts.consumes(0) {
+                rt_float_release_fresh(item);
             }
         }
     }
@@ -8692,10 +8721,21 @@ pub extern "C" fn rt_array_map(array: RuntimeValue, closure: RuntimeValue) -> Ru
     }
 
     let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(func_ptr) };
+    let facts = ClosureCallFacts::of(closure, 1);
     let mut i: i64 = 0;
     while i < rt_array_len(array) {
+        // Todo 1124: an element of a packed `[f64]` is a fresh box, and a
+        // fresh result pushed into a packed result is stored by value.
+        let fresh_item = is_packed_f64_array(array);
         let item = rt_array_get(array, i);
-        rt_array_push(result, func(closure, item));
+        let mapped = func(closure, item);
+        rt_array_push(result, mapped);
+        if fresh_item && facts.consumes(0) {
+            rt_float_release_fresh(item);
+        }
+        if facts.fresh_result() && is_packed_f64_array(result) {
+            rt_float_release_fresh(mapped);
+        }
         i += 1;
     }
     result
@@ -8755,10 +8795,19 @@ pub extern "C" fn rt_array_each(array: RuntimeValue, closure: RuntimeValue) -> R
     }
 
     let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(func_ptr) };
+    let facts = ClosureCallFacts::of(closure, 1);
     let mut i: i64 = 0;
     while i < rt_array_len(array) {
+        // Todo 1124: an element of a packed `[f64]` is a fresh box.
+        let fresh_item = is_packed_f64_array(array);
         let item = rt_array_get(array, i);
-        func(closure, item);
+        let answered = func(closure, item);
+        if facts.fresh_result() {
+            rt_float_release_fresh(answered);
+        }
+        if fresh_item && facts.consumes(0) {
+            rt_float_release_fresh(item);
+        }
         i += 1;
     }
     array
@@ -8788,11 +8837,26 @@ pub extern "C" fn rt_array_reduce(array: RuntimeValue, init: RuntimeValue, closu
 
     let func: extern "C" fn(RuntimeValue, RuntimeValue, RuntimeValue) -> RuntimeValue =
         unsafe { std::mem::transmute(func_ptr) };
+    // Todo 1124: an element of a packed `[f64]` is a fresh box; an
+    // accumulator the closure answered fresh is this loop's own (never
+    // `init`, never the answer handed back) and dies when the next call
+    // consumes it.
+    let facts = ClosureCallFacts::of(closure, 2);
     let mut acc = init;
+    let mut acc_owned = false;
     let mut i: i64 = 0;
     while i < rt_array_len(array) {
+        let fresh_item = is_packed_f64_array(array);
         let item = rt_array_get(array, i);
-        acc = func(closure, acc, item);
+        let next = func(closure, acc, item);
+        if acc_owned && facts.consumes(0) {
+            rt_float_release_fresh(acc);
+        }
+        if fresh_item && facts.consumes(1) {
+            rt_float_release_fresh(item);
+        }
+        acc = next;
+        acc_owned = facts.fresh_result();
         i += 1;
     }
     acc
@@ -9521,13 +9585,37 @@ pub extern "C" fn rt_array_all(array: RuntimeValue, closure: RuntimeValue) -> i6
 
     let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(func_ptr) };
     let mut i: i64 = 0;
+    let facts = ClosureCallFacts::of(closure, 1);
     while i < rt_array_len(array) {
-        if !func(closure, rt_array_get(array, i)).truthy() {
+        if !call_predicate_releasing(func, closure, array, i, facts) {
             return 0;
         }
         i += 1;
     }
     1
+}
+
+/// Todo 1124: `func(closure, array[i]).truthy()`, freeing the element box
+/// (fresh when `array` is a packed `[f64]`) and the verdict box when the
+/// closure's facts say they die with the call.
+fn call_predicate_releasing(
+    func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue,
+    closure: RuntimeValue,
+    array: RuntimeValue,
+    i: i64,
+    facts: ClosureCallFacts,
+) -> bool {
+    let fresh_item = is_packed_f64_array(array);
+    let item = rt_array_get(array, i);
+    let verdict = func(closure, item);
+    let truthy = verdict.truthy();
+    if facts.fresh_result() {
+        rt_float_release_fresh(verdict);
+    }
+    if fresh_item && facts.consumes(0) {
+        rt_float_release_fresh(item);
+    }
+    truthy
 }
 
 /// Check if any element is truthy
@@ -9585,8 +9673,9 @@ pub extern "C" fn rt_array_any(array: RuntimeValue, closure: RuntimeValue) -> i6
 
     let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(func_ptr) };
     let mut i: i64 = 0;
+    let facts = ClosureCallFacts::of(closure, 1);
     while i < rt_array_len(array) {
-        if func(closure, rt_array_get(array, i)).truthy() {
+        if call_predicate_releasing(func, closure, array, i, facts) {
             return 1;
         }
         i += 1;

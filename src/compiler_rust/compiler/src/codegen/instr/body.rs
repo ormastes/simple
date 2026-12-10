@@ -1496,6 +1496,18 @@ pub fn compile_function_body<M: Module>(
         if returned_via_yield {
             continue;
         }
+        // Todo 1124: closures this block created and only called are dead
+        // now (`closures_structs::dead_closures_by_block`).
+        if let Some(dead) = closure_release_plan.dead_closures_at_end.get(&mir_block.id) {
+            if let Some(&release_id) = runtime_funcs.get("rt_closure_release_fresh") {
+                for v in dead {
+                    if let Some(&closure) = vreg_values.get(v) {
+                        let release_ref = module.declare_func_in_func(release_id, builder.func);
+                        builder.ins().call(release_ref, &[closure]);
+                    }
+                }
+            }
+        }
         if skip_entry_terminator && mir_block.id == func.entry_block {
             continue;
         }

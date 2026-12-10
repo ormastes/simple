@@ -781,3 +781,262 @@ fn passed_in_shapes_match_interpreter() {
         ("passed named fn", PASSED_NAMED, 1),
     ]);
 }
+
+// ---------------------------------------------------------------------------
+// Todo 1124 remainder: closure objects created in a loop, closures the
+// RUNTIME calls (`reduce`, `filter`, `map` over a packed `[f64]`), and a
+// module-level `val G = F` function value.
+// ---------------------------------------------------------------------------
+
+fn live_closures() -> i64 {
+    rt_heap_live_count_by_kind(HeapObjectType::Closure as i64)
+}
+
+/// Runs `main` (which must answer 1) and returns the growth of live
+/// `HeapFloat` boxes and closure objects across the run.
+fn float_and_closure_growth(src: &str) -> (i64, i64) {
+    let jit = jit_compile(src).expect("compile");
+    let (floats, closures) = (live_floats(), live_closures());
+    let ok = unsafe { jit.call_i64_void("main").expect("main must execute") };
+    assert_eq!(ok, 1, "wrong value:\n{src}");
+    (live_floats() - floats, live_closures() - closures)
+}
+
+/// A capturing lambda built and called once per iteration: the closure object
+/// is dead at the end of the iteration.
+const CREATED_IN_LOOP: &str = "fn bench() -> f64:
+    var s = 0.0
+    var i = 0
+    while i < 2000:
+        val k = i * 1.0
+        val f: fn(f64) -> f64 = \\x: x + k
+        s = s + f(1.0)
+        i = i + 1
+    s
+
+fn main() -> i64:
+    if bench() == 2001000.0:
+        return 1
+    0
+";
+
+/// The runtime folds with the closure: every element of a packed `[f64]` is
+/// boxed for the call, and every intermediate accumulator is a fresh result.
+/// (The few boxes per `reduce` CALL -- `init`, the answer, the `any` sum in
+/// the caller -- are outside the closure boundary; 20 folds of 100 elements
+/// keep them under the bound.)
+const RUNTIME_REDUCE: &str = "fn bench() -> f64:
+    var a: [f64] = []
+    var j = 1
+    while j <= 100:
+        a.push(j * 1.0)
+        j = j + 1
+    var s = 0.0
+    var i = 0
+    while i < 20:
+        s = s + a.reduce(0.0, \\acc, x: acc + x)
+        i = i + 1
+    s
+
+fn main() -> i64:
+    if bench() == 101000.0:
+        return 1
+    0
+";
+
+/// The runtime filters with the closure: the element box dies with the call.
+const RUNTIME_FILTER: &str = "fn bench() -> i64:
+    val a = [0.25, 0.75, 1.5, 2.5, 0.1, 3.0, 0.9, 1.1, 4.0, 0.3]
+    var n = 0
+    var i = 0
+    while i < 200:
+        n = n + a.filter(\\x: x > 1.0).len()
+        i = i + 1
+    n
+
+fn main() -> i64:
+    if bench() == 1000:
+        return 1
+    0
+";
+
+/// A module-level function value called through the global.
+const MODULE_VAL_FN: &str = "fn sq(x: f64) -> f64:
+    x * x
+
+val G = sq
+
+fn bench() -> f64:
+    var s = 0.0
+    var i = 0
+    while i < 2000:
+        s = s + G(1.5)
+        i = i + 1
+    s
+
+fn main() -> i64:
+    if bench() == 4500.0:
+        return 1
+    0
+";
+
+#[test]
+fn closure_created_in_a_loop_is_released() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (floats, closures) = float_and_closure_growth(CREATED_IN_LOOP);
+    assert!(closures < 100, "2000 loop iterations left {closures} live closure objects");
+    assert!(floats < 100, "2000 loop iterations left {floats} live HeapFloat boxes");
+}
+
+#[test]
+fn runtime_reduce_frees_float_boxes() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (floats, _) = float_and_closure_growth(RUNTIME_REDUCE);
+    assert!(floats < 100, "2000 runtime reduce calls left {floats} live HeapFloat boxes");
+}
+
+#[test]
+fn runtime_filter_frees_float_boxes() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (floats, _) = float_and_closure_growth(RUNTIME_FILTER);
+    // The surviving elements are boxed into the filtered arrays: at most 1000.
+    assert!(floats <= 1000 + 100, "2000 runtime filter calls left {floats} live HeapFloat boxes");
+}
+
+#[test]
+fn module_val_fn_value_frees_boundary_boxes() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (floats, _) = float_and_closure_growth(MODULE_VAL_FN);
+    assert!(floats < 100, "2000 calls through `val G = sq` left {floats} live HeapFloat boxes");
+}
+
+/// The released shapes keep their values, and a closure that escapes its
+/// iteration (kept in an array, returned, captured by another closure,
+/// handed to a callee that keeps it) stays alive. Runtime callers keep a
+/// box the closure answers or keeps (`\acc, x: acc`, `\x: x`).
+#[test]
+fn created_and_runtime_called_shapes_match_interpreter() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let kept_in_array = "fn main() -> i64:
+    var fs = []
+    var i = 0
+    while i < 4:
+        val k = i * 1.0
+        val f: fn(f64) -> f64 = \\x: x + k
+        fs.push(f)
+        f(0.0)
+        i = i + 1
+    var s = 0.0
+    for g in fs:
+        s = s + g(1.0)
+    if s == 10.0:
+        return 1
+    0
+";
+    let returned = "fn make(k: f64) -> fn(f64) -> f64:
+    val f: fn(f64) -> f64 = \\x: x * k
+    f(1.0)
+    f
+
+fn main() -> i64:
+    val g = make(3.0)
+    if g(2.0) == 6.0:
+        return 1
+    0
+";
+    let captured_again = "fn main() -> i64:
+    var s = 0.0
+    var hs = []
+    var i = 0
+    while i < 3:
+        val k = i * 1.0
+        val f: fn(f64) -> f64 = \\x: x + k
+        val h = \\y: f(y) * 2.0
+        hs.push(h)
+        i = i + 1
+    for h in hs:
+        s = s + h(1.0)
+    if s == 12.0:
+        return 1
+    0
+";
+    let keeper_reduce = "fn main() -> i64:
+    val a = [1.5, 2.5, 3.5]
+    val first = a.reduce(0.25, \\acc, x: acc)
+    val last = a.reduce(0.25, \\acc, x: x)
+    val m = a.map(\\x: x)
+    if first == 0.25 and last == 3.5 and m[0] + m[1] + m[2] == 7.5:
+        return 1
+    0
+";
+    let read_after_loop = "fn main() -> i64:
+    var last: fn(f64) -> f64 = \\x: x
+    var i = 0
+    while i < 3:
+        val k = i * 1.0
+        val f: fn(f64) -> f64 = \\x: x + k
+        f(0.0)
+        last = f
+        i = i + 1
+    if last(1.0) == 3.0:
+        return 1
+    0
+";
+    let slot_read_after_loop = "fn main() -> i64:
+    var g: fn(f64) -> f64 = \\x: x
+    var i = 0
+    while i < 3:
+        val k = i * 2.0
+        g = \\x: x + k
+        g(1.0)
+        i = i + 1
+    if g(1.0) == 5.0:
+        return 1
+    0
+";
+    let handed_to_callee = "fn keep(f: fn(f64) -> f64, into: [fn(f64) -> f64]) -> f64:
+    into.push(f)
+    f(1.0)
+
+fn main() -> i64:
+    var held: [fn(f64) -> f64] = []
+    var s = 0.0
+    var i = 0
+    while i < 3:
+        val k = i * 1.0
+        val f: fn(f64) -> f64 = \\x: x + k
+        s = s + keep(f, held)
+        i = i + 1
+    for h in held:
+        s = s + h(0.0)
+    if s == 9.0:
+        return 1
+    0
+";
+    // Elements the runtime boxed for the closure and then freed must not be
+    // what the results or the receiver answer afterwards.
+    let reread = "fn main() -> i64:
+    val a = [1.5, 2.5, 4.5, 0.5]
+    val big = a.filter(\\x: x > 2.0)
+    val doubled = a.map(\\x: x * 2.0)
+    val hit = a.find(\\x: x > 4.0)
+    val total = a.reduce(0.0, \\acc, x: acc + x)
+    if big.len() == 2 and big[0] == 2.5 and big[1] == 4.5 and doubled[1] == 5.0 and hit == 4.5 and total == 9.0 and a[1] == 2.5 and a[3] == 0.5 and a.any(\\x: x < 1.0) and a.all(\\x: x > 0.0):
+        return 1
+    0
+";
+    check_both(&[
+        ("read after loop", read_after_loop, 1),
+        ("slot read after loop", slot_read_after_loop, 1),
+        ("handed to callee", handed_to_callee, 1),
+        ("re-read after runtime calls", reread, 1),
+        ("created in loop", CREATED_IN_LOOP, 1),
+        ("runtime reduce", RUNTIME_REDUCE, 1),
+        ("runtime filter", RUNTIME_FILTER, 1),
+        ("module val fn", MODULE_VAL_FN, 1),
+        ("kept in array", kept_in_array, 1),
+        ("returned", returned, 1),
+        ("captured again", captured_again, 1),
+        ("keeper reduce", keeper_reduce, 1),
+    ]);
+}

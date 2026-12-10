@@ -747,6 +747,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_closure_get_capture",
     "rt_closure_func_ptr",
     "rt_closure_set_boundary_facts",
+    "rt_closure_release_fresh",
     "rt_closure_boundary_facts",
     "rt_closure_retain",
     "rt_closure_release",

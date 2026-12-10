@@ -256,6 +256,66 @@ pub extern "C" fn rt_closure_boundary_facts(closure: RuntimeValue) -> i64 {
     get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure).map_or(0, |p| unsafe { (*p).reserved as i64 })
 }
 
+/// Layout of the boundary-facts word (the compiler's
+/// `mir::LambdaBoundaryFacts::encode` builds it from these): bit `i` =
+/// parameter `i` consumed, bits 11..=14 = arity + 1, bit 15 = fresh result.
+pub const CLOSURE_FACTS_ARITY_SHIFT: u32 = 11;
+pub const CLOSURE_FACTS_ARITY_MASK: i64 = 0xF << CLOSURE_FACTS_ARITY_SHIFT;
+pub const CLOSURE_FACTS_FRESH_RESULT_BIT: i64 = 1 << 15;
+
+/// Todo 1124: the facts of `closure` for a call with `arity` arguments, as a
+/// RUNTIME caller (`rt_array_map`, `rt_array_reduce`, ...) reads them: what
+/// it may free around the call. A closure without facts, or with facts for
+/// another arity, answers "nothing".
+#[derive(Clone, Copy)]
+pub(crate) struct ClosureCallFacts(i64);
+
+impl ClosureCallFacts {
+    pub(crate) fn of(closure: RuntimeValue, arity: usize) -> Self {
+        let word = rt_closure_boundary_facts(closure);
+        let valid = word & CLOSURE_FACTS_ARITY_MASK == (arity as i64 + 1) << CLOSURE_FACTS_ARITY_SHIFT;
+        Self(if valid { word } else { 0 })
+    }
+
+    /// The box passed as parameter `param` never outlives the call.
+    pub(crate) fn consumes(self, param: usize) -> bool {
+        self.0 & (1 << param) != 0
+    }
+
+    /// Every result the closure answers is a box nothing else holds.
+    pub(crate) fn fresh_result(self) -> bool {
+        self.0 & CLOSURE_FACTS_FRESH_RESULT_BIT != 0
+    }
+}
+
+/// Todo 1124: free a closure object the compiler proved dead (built by a
+/// `ClosureCreate` whose value is only ever called, never stored, passed or
+/// returned). Refuses (0) anything but a registered closure, a closure while
+/// a transient scope or session owns allocations (the scope frees it), and
+/// a pinned closure (its consumer frees it). Captured values are not freed.
+#[no_mangle]
+pub extern "C" fn rt_closure_release_fresh(closure: RuntimeValue) -> i64 {
+    let Some(ptr) = get_typed_ptr_mut::<RuntimeClosure>(closure, HeapObjectType::Closure) else {
+        return 0;
+    };
+    if super::collections::transient_or_session_heap_live() {
+        return 0;
+    }
+    if closure_pins().entries.iter().any(|e| e.addr == ptr as usize) {
+        return 0;
+    }
+    if !super::heap::unregister_heap_ptr_checked_typed(ptr as *mut HeapHeader, HeapObjectType::Closure) {
+        return 0;
+    }
+    unsafe {
+        let size =
+            std::mem::size_of::<RuntimeClosure>() + (*ptr).capture_count as usize * std::mem::size_of::<RuntimeValue>();
+        let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
+        std::alloc::dealloc(ptr as *mut u8, layout);
+    }
+    1
+}
+
 /// Free a heap-allocated closure.
 #[no_mangle]
 pub extern "C" fn rt_closure_free(closure: RuntimeValue) {
