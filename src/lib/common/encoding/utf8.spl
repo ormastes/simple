@@ -21,93 +21,13 @@ use std.encoding.simd_text_ffi.{
     rt_text_validate_utf8
 }
 
+# Scalar decoding lives in core (std.common.text.utf8_decode); re-exported here
+# so existing std.common.encoding.utf8 importers keep working.
+use std.common.text.utf8_decode.{utf8_seq_len, utf8_decode_one, utf8_decode_all}
+export use std.common.text.utf8_decode.{utf8_seq_len, utf8_decode_one, utf8_decode_all}
+
 fn _dispatch_utf8_count_codepoints(bytes: [i64]) -> i64:
     rt_utf8_count_codepoints(bytes)
-
-# ============================================================================
-# UTF-8 sequence length from lead byte
-# ============================================================================
-
-fn utf8_seq_len(lead_byte: i64) -> i64:
-    """Return the number of bytes in a UTF-8 sequence given the lead byte value.
-    Returns 0 for invalid lead bytes (continuation bytes 0x80..0xBF, or >= 0xF8)."""
-    if lead_byte < 0:
-        return 0
-    if lead_byte < 0x80:
-        return 1
-    if lead_byte < 0xC0:
-        return 0  # continuation byte — invalid as lead
-    if lead_byte < 0xE0:
-        return 2
-    if lead_byte < 0xF0:
-        return 3
-    if lead_byte < 0xF8:
-        return 4
-    0  # 5+ byte sequences not valid UTF-8
-
-# ============================================================================
-# Decode one codepoint from byte array
-# ============================================================================
-
-# @allow(primitive_api) reason: raw UTF-8 byte values in, [codepoint, consumed] out; shared by the utf16/utf32/text codecs
-pub fn utf8_decode_one(bytes: [i64], offset: i64) -> [i64]:
-    """Decode one codepoint from a byte array starting at offset.
-    Returns [codepoint, bytes_consumed].
-    Returns [-1, 1] on invalid sequence (replacement + skip 1 byte)."""
-    if offset < 0 or offset >= bytes.len():
-        return [-1, 0]
-
-    val b0 = bytes[offset]
-    val seq_len = utf8_seq_len(b0)
-
-    if seq_len == 0:
-        return [0xFFFD, 1]  # replacement character
-
-    if seq_len == 1:
-        return [b0, 1]
-
-    # Check we have enough bytes
-    if offset + seq_len > bytes.len():
-        return [0xFFFD, 1]
-
-    if seq_len == 2:
-        val b1 = bytes[offset + 1]
-        if b1 < 0 or b1 > 255:
-            return [0xFFFD, 1]
-        if (b1 & 0xC0) != 0x80:
-            return [0xFFFD, 1]
-        val cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
-        # Reject overlong
-        if cp < 0x80:
-            return [0xFFFD, 2]
-        return [cp, 2]
-
-    if seq_len == 3:
-        val b1 = bytes[offset + 1]
-        val b2 = bytes[offset + 2]
-        if b1 < 0 or b1 > 255 or b2 < 0 or b2 > 255:
-            return [0xFFFD, 1]
-        if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80:
-            return [0xFFFD, 1]
-        val cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
-        # Reject overlong and surrogates
-        if cp < 0x800 or (cp >= 0xD800 and cp <= 0xDFFF):
-            return [0xFFFD, 3]
-        return [cp, 3]
-
-    # seq_len == 4
-    val b1 = bytes[offset + 1]
-    val b2 = bytes[offset + 2]
-    val b3 = bytes[offset + 3]
-    if b1 < 0 or b1 > 255 or b2 < 0 or b2 > 255 or b3 < 0 or b3 > 255:
-        return [0xFFFD, 1]
-    if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80:
-        return [0xFFFD, 1]
-    val cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
-    # Reject overlong and out of range
-    if cp < 0x10000 or cp > 0x10FFFF:
-        return [0xFFFD, 4]
-    [cp, 4]
 
 # ============================================================================
 # Encode one codepoint to UTF-8 byte array
@@ -183,76 +103,6 @@ fn _scalar_utf8_count_codepoints(bytes: [i64]) -> i64:
 fn utf8_count_codepoints(bytes: [i64]) -> i64:
     """Count the number of Unicode codepoints in a UTF-8 byte array."""
     _dispatch_utf8_count_codepoints(bytes)
-
-# ============================================================================
-# Decode full byte array to codepoint array
-# ============================================================================
-
-fn utf8_decode_all(bytes: [i64]) -> [i64]:
-    """Decode a UTF-8 byte array to an array of Unicode codepoints."""
-    val n = bytes.len()
-    var result: [i64] = []
-    var i: i64 = 0
-    while i < n:
-        val b0 = bytes[i]
-        if b0 >= 0 and b0 < 0x80:
-            result.push(b0)
-            i = i + 1
-        elif b0 < 0xC0 or b0 >= 0xF8:
-            result.push(0xFFFD)
-            i = i + 1
-        elif b0 < 0xE0:
-            if i + 2 > n:
-                result.push(0xFFFD)
-                i = i + 1
-            else:
-                val b1 = bytes[i + 1]
-                if b1 < 0x80 or b1 > 0xBF:
-                    result.push(0xFFFD)
-                    i = i + 1
-                else:
-                    val cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
-                    if cp < 0x80:
-                        result.push(0xFFFD)
-                    else:
-                        result.push(cp)
-                    i = i + 2
-        elif b0 < 0xF0:
-            if i + 3 > n:
-                result.push(0xFFFD)
-                i = i + 1
-            else:
-                val b1 = bytes[i + 1]
-                val b2 = bytes[i + 2]
-                if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF:
-                    result.push(0xFFFD)
-                    i = i + 1
-                else:
-                    val cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
-                    if cp < 0x800 or (cp >= 0xD800 and cp <= 0xDFFF):
-                        result.push(0xFFFD)
-                    else:
-                        result.push(cp)
-                    i = i + 3
-        else:
-            if i + 4 > n:
-                result.push(0xFFFD)
-                i = i + 1
-            else:
-                val b1 = bytes[i + 1]
-                val b2 = bytes[i + 2]
-                val b3 = bytes[i + 3]
-                if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF:
-                    result.push(0xFFFD)
-                    i = i + 1
-                else:
-                    val cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
-                    if cp < 0x10000 or cp > 0x10FFFF:
-                        result.push(0xFFFD)
-                    else:
-                        result.push(cp)
-                    i = i + 4
-    result
 
 # ============================================================================
 # Encode codepoint array to UTF-8 byte array
