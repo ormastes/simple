@@ -3,6 +3,7 @@ use compiler.frontend.core._AstExpr.nodes.{asm_arm_owner_abi, asm_arm_owner_arch
 use compiler.frontend.parser_types_expr.{Expr, ExprKind, Interpolation}
 use compiler.frontend.parser_types_utils.{parse_float_literal}
 use compiler.frontend.core.ast_expr.{expr_get_call_type_args}
+use compiler.common.suffix_registry.{SuffixRegistry, CheckedSuffixLookupResult, validate_checked_text_literal}
 use compiler.core.unit_scope.{unit_suffix_scope_error}
 use compiler.core.ast_stmt.{STMT_USE_IMPORT}
 # Flat AST Bridge: flat expr/stmt/type/decl conversion helpers.
@@ -1490,12 +1491,47 @@ pub fn convert_flat_expr(idx: i64) -> Expr:
         # equivalent `<lit> as <suffix>` cast, which the pipeline handles.
         if expr_get_extra(idx) == 2:
             val string_suffix = expr_get_float(idx)
-            val string_value = Expr(kind: ExprKind.StringLit(expr_get_str(idx), None), span: span)
+            val decoded_str = expr_get_str(idx)
+            val string_value = Expr(kind: ExprKind.StringLit(decoded_str, None), span: span)
             if string_suffix == "path":
                 val path_type = Expr(kind: ExprKind.Ident("LazyPathTemplate"), span: span)
                 val path_ctor = Expr(kind: ExprKind.Field(path_type, "new"), span: span)
                 val path_arg = CallArg(has_name: false, name: "", value: string_value, span: span)
                 return Expr(kind: ExprKind.Call(path_ctor, [path_arg]), span: span)
+            val checked_reg = SuffixRegistry.with_checked_text_pilots()
+            match checked_reg.resolve_checked_visible(string_suffix, "text", module_get_path()):
+                case Resolved(entry):
+                    val check_res = validate_checked_text_literal(entry.validator_id, decoded_str, "posix")
+                    if not check_res.ok:
+                        parser_error_at(span.line, span.col, "{check_res.code}: _{string_suffix} {check_res.reason} (expected {check_res.expected}) at bytes {check_res.byte_start}..{check_res.byte_end}")
+                        return string_value
+                    if check_res.kind == "Path":
+                        val p_ctor = Expr(kind: ExprKind.Ident("Path"), span: span)
+                        val p_arg = CallArg(has_name: false, name: "path", value: Expr(kind: ExprKind.StringLit(check_res.normalized_text, None), span: span), span: span)
+                        return Expr(kind: ExprKind.Call(p_ctor, [p_arg]), span: span)
+                    var oct_exprs: [Expr] = []
+                    for oct in check_res.octets:
+                        oct_exprs.push(Expr(kind: ExprKind.Cast(Expr(kind: ExprKind.IntLit(oct), span: span), Type(kind: TypeKind.Named("u8", []), span: span)), span: span))
+                    val arr_expr = Expr(kind: ExprKind.ArrayLit(oct_exprs), span: span)
+                    if check_res.kind == "IpAddrV4":
+                        val v4 = Expr(kind: ExprKind.Call(Expr(kind: ExprKind.Ident("Ipv4Addr"), span: span), [CallArg(has_name: true, name: "octets", value: arr_expr, span: span)]), span: span)
+                        return Expr(kind: ExprKind.Call(Expr(kind: ExprKind.Field(Expr(kind: ExprKind.Ident("IpAddr"), span: span), "V4"), span: span), [CallArg(has_name: false, name: "", value: v4, span: span)]), span: span)
+                    if check_res.kind == "IpAddrV6":
+                        val v6 = Expr(kind: ExprKind.Call(Expr(kind: ExprKind.Ident("Ipv6Addr"), span: span), [CallArg(has_name: true, name: "octets", value: arr_expr, span: span)]), span: span)
+                        return Expr(kind: ExprKind.Call(Expr(kind: ExprKind.Field(Expr(kind: ExprKind.Ident("IpAddr"), span: span), "V6"), span: span), [CallArg(has_name: false, name: "", value: v6, span: span)]), span: span)
+                    if check_res.kind == "Ipv4Addr":
+                        return Expr(kind: ExprKind.Call(Expr(kind: ExprKind.Ident("Ipv4Addr"), span: span), [CallArg(has_name: true, name: "octets", value: arr_expr, span: span)]), span: span)
+                    if check_res.kind == "Ipv6Addr":
+                        return Expr(kind: ExprKind.Call(Expr(kind: ExprKind.Ident("Ipv6Addr"), span: span), [CallArg(has_name: true, name: "octets", value: arr_expr, span: span)]), span: span)
+                case Ambiguous(_, owners):
+                    var owner_names: [text] = []
+                    for o in owners:
+                        owner_names.push(o.module_path + "." + o.type_name)
+                    parser_error_at(span.line, span.col, "E_AMBIGUOUS_LITERAL_SUFFIX: ambiguous suffix '_{string_suffix}' across " + owner_names.join(", "))
+                    return string_value
+                case Unbound(_, _):
+                    parser_error_at(span.line, span.col, "E_UNKNOWN_LITERAL_SUFFIX: unbound checked text literal suffix '_{string_suffix}'")
+                    return string_value
             val string_type = Type(kind: TypeKind.Named(string_suffix, []), span: span)
             return Expr(kind: ExprKind.Cast(string_value, string_type), span: span)
         val suf_scope_err = unit_suffix_scope_error(expr_get_str(idx))
@@ -2710,6 +2746,13 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
                         val value = Expr(kind: ExprKind.StringLit(piece[colon + 1:piece.len()], None), span: span)
                         export_args.push(Expr(kind: ExprKind.Assign(key, None, value), span: span))
                 fn_attributes.push(Attribute(name: attr_name, args: export_args, span: span))
+            elif attr_name == "target" or attr_name == "must" or attr_name == "prefer" or attr_name == "error_not" or attr_name == "warn_not" or attr_name == "plugin_meta" or attr_name == "metadata":
+                var tag_args: [Expr] = []
+                for piece in raw_arg.split(","):
+                    val cleaned = piece.trim()
+                    if cleaned != "":
+                        tag_args.push(Expr(kind: ExprKind.Ident(cleaned), span: span))
+                fn_attributes.push(Attribute(name: attr_name, args: tag_args, span: span))
             elif attr_name == "requires_ready":
                 var rr_args: [Expr] = []
                 for piece in raw_arg.split(","):

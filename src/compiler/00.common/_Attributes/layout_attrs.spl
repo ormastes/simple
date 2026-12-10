@@ -93,7 +93,9 @@ pub fn parse_task_attr(attrs: [Attribute]) -> TaskAttr?:
                 if w.is_some():
                     wait_nodes = w ?? 0
             if named_args.has("policy"):
-                policy = extract_string_arg(named_args["policy"])
+                val p_tag = extract_tag_arg(named_args["policy"])
+                if p_tag.is_valid_form:
+                    policy = p_tag.spelling
             if named_args.has("weight"):
                 val weight_parsed = extract_int_arg(named_args["weight"])
                 if weight_parsed.?:
@@ -105,10 +107,10 @@ pub fn parse_task_attr(attrs: [Attribute]) -> TaskAttr?:
                     has_priority = true
                     priority_value = priority_parsed.unwrap()
             if named_args.has("latency_hint"):
-                val h = extract_string_arg(named_args["latency_hint"])
-                if h.len() > 0:
+                val h_tag = extract_tag_arg(named_args["latency_hint"])
+                if h_tag.is_valid_form and h_tag.spelling.len() > 0:
                     has_latency_hint = true
-                    latency_hint_value = h
+                    latency_hint_value = h_tag.spelling
             if named_args.has("runtime"):
                 val runtime_parsed = extract_int_arg(named_args["runtime"])
                 if runtime_parsed.?:
@@ -262,15 +264,17 @@ pub fn parse_layout_attrs(attrs: [Attribute]) -> LayoutAttr:
     for attr in attrs:
         if attr.name == "repr":
             if attr.args.len() > 0:
-                val repr_kind = extract_string_arg(attr.args[0])
-                if repr_kind == "C":
-                    layout_kind = TypeLayoutKind.C
-                    is_preserve_order = true
-                elif repr_kind == "packed":
-                    layout_kind = TypeLayoutKind.Packed
-                    is_packed = true
-                elif repr_kind == "transparent":
-                    layout_kind = TypeLayoutKind.Transparent
+                val repr_tag = extract_tag_arg(attr.args[0])
+                if repr_tag.is_valid_form:
+                    val repr_kind = repr_tag.spelling
+                    if repr_kind == "C":
+                        layout_kind = TypeLayoutKind.C
+                        is_preserve_order = true
+                    elif repr_kind == "packed":
+                        layout_kind = TypeLayoutKind.Packed
+                        is_packed = true
+                    elif repr_kind == "transparent":
+                        layout_kind = TypeLayoutKind.Transparent
         elif attr.name == "packed":
             layout_kind = TypeLayoutKind.Packed
             is_packed = true
@@ -505,13 +509,376 @@ pub fn parse_platform_attrs(attrs: [Attribute]) -> PlatformParseResult:
         diagnostics: diagnostics
     )
 
-# Extract string value from an expression (for @repr("C"))
+# Extract string value from an expression (for free-text attributes)
 pub fn extract_string_arg(expr: Expr) -> text:
     match expr_kind(expr):
         case StringLit(value, _):
             value
         case _:
             ""
+
+# ============================================================================
+# Typed Attribute Tag Schema, Domain Lookup & Validation
+# ============================================================================
+
+enum AttrTagDomainKind:
+    Closed
+    ExtensiblePassThrough
+    FreeText
+    Expr
+
+# @allow(primitive_api) carries quoted-migration flag and syntactic validity flag
+struct AttrTagArgExtraction:
+    spelling: text
+    was_quoted: bool
+    is_valid_form: bool
+
+struct AttrTagAllowance:
+    domain: text
+    member: text
+
+# @allow(primitive_api) attribute tag diagnostic carries line/col span and opaque-preserve status
+struct AttrTagDiagnostic:
+    code: text
+    severity: text       # "error" | "warning" | "info"
+    domain: text
+    member: text
+    message: text
+    suggestion: text
+    line: i64
+    col: i64
+    preserved_opaque: bool
+
+pub fn extract_tag_arg(expr: Expr) -> AttrTagArgExtraction:
+    """Extract a tag argument from bare Ident or legacy quoted StringLit."""
+    match expr_kind(expr):
+        case Ident(name):
+            AttrTagArgExtraction(spelling: name, was_quoted: false, is_valid_form: true)
+        case StringLit(value, interps):
+            if val parts = interps:
+                if parts.len() > 0:
+                    return AttrTagArgExtraction(spelling: "", was_quoted: true, is_valid_form: false)
+            AttrTagArgExtraction(spelling: value, was_quoted: true, is_valid_form: true)
+        case _:
+            AttrTagArgExtraction(spelling: "", was_quoted: false, is_valid_form: false)
+
+pub fn attr_parameter_domain_kind(attr_name: text, param_name: text) -> AttrTagDomainKind:
+    if attr_name == "repr":
+        return AttrTagDomainKind.Closed
+    if attr_name == "export":
+        if param_name == "name":
+            return AttrTagDomainKind.FreeText
+        return AttrTagDomainKind.Closed
+    if attr_name == "target":
+        return AttrTagDomainKind.Closed
+    if attr_name == "must" or attr_name == "prefer" or attr_name == "error_not" or attr_name == "warn_not":
+        return AttrTagDomainKind.Closed
+    if attr_name == "task":
+        if param_name == "policy" or param_name == "latency_hint":
+            return AttrTagDomainKind.Closed
+        if param_name == "group":
+            return AttrTagDomainKind.FreeText
+        return AttrTagDomainKind.Expr
+    if attr_name == "plugin_meta" or attr_name == "metadata":
+        return AttrTagDomainKind.ExtensiblePassThrough
+    if (attr_name == "deprecated" or attr_name == "section" or attr_name == "unsafe" or
+            attr_name == "danger" or attr_name == "representation_boundary" or
+            attr_name == "driver" or attr_name == "native_lib"):
+        return AttrTagDomainKind.FreeText
+    AttrTagDomainKind.Expr
+
+pub fn attr_closed_domain_members(domain: text) -> [text]:
+    if domain == "repr":
+        return ["C", "packed", "transparent"]
+    if domain == "export":
+        return ["C"]
+    if domain == "target":
+        return [
+            "x86_64", "aarch64", "riscv64", "riscv32", "wasm32",
+            "linux", "macos", "windows", "freebsd",
+            "sse2", "sse4_2", "avx", "avx2", "avx512", "fma",
+            "neon", "sve", "rvv", "simd128"
+        ]
+    if domain == "must" or domain == "prefer" or domain == "error_not" or domain == "warn_not":
+        return ["simd", "avx2", "avx512", "sse", "neon", "riscv_v", "gpu", "cuda", "opencl", "metal", "vulkan", "cpu", "scalar"]
+    if domain == "task.policy":
+        return ["fair", "background", "rt_fifo", "rt_rr", "deadline"]
+    if domain == "task.latency_hint":
+        return ["low", "normal", "high", "batch", "realtime"]
+    []
+
+# @allow(primitive_api) target feature capability predicate matching domain feature against target triple
+pub fn attr_target_feature_supported_for_triple(feature: text, target_triple: text) -> bool:
+    if target_triple == "" or target_triple == "any":
+        return true
+    val triple = target_triple.lower()
+    if feature == "sse2" or feature == "sse4_2" or feature == "avx" or feature == "avx2" or feature == "avx512" or feature == "fma" or feature == "x86_64":
+        return triple.contains("x86_64") or triple.contains("amd64")
+    if feature == "neon" or feature == "sve" or feature == "aarch64":
+        return triple.contains("aarch64") or triple.contains("arm64")
+    if feature == "rvv" or feature == "riscv64" or feature == "riscv32":
+        return triple.contains("riscv")
+    if feature == "simd128" or feature == "wasm32":
+        return triple.contains("wasm")
+    if feature == "linux" or feature == "macos" or feature == "windows" or feature == "freebsd":
+        if feature == "macos":
+            return triple.contains("darwin") or triple.contains("macos")
+        return triple.contains(feature)
+    true
+
+fn _attr_min3(a: i64, b: i64, c: i64) -> i64:
+    var m = a
+    if b < m: m = b
+    if c < m: m = c
+    m
+
+fn _attr_edit_distance_bounded(a: text, b: text) -> i64:
+    """Damerau-Levenshtein distance so adjacent transpositions (e.g. avx521 vs avx512) cost 1."""
+    val n = a.byte_len()
+    val m = b.byte_len()
+    if n == 0: return m
+    if m == 0: return n
+    var prev2: [i64] = []
+    var prev: [i64] = []
+    var j: i64 = 0
+    while j <= m:
+        prev2.push(j)
+        prev.push(j)
+        j = j + 1
+    var i: i64 = 1
+    while i <= n:
+        var cur: [i64] = [i]
+        j = 1
+        while j <= m:
+            val ai = a.byte_at(i - 1) as i64
+            val bj = b.byte_at(j - 1) as i64
+            val cost = if ai == bj: 0 else: 1
+            var v = _attr_min3(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            if i > 1 and j > 1:
+                val ai_prev = a.byte_at(i - 2) as i64
+                val bj_prev = b.byte_at(j - 2) as i64
+                if ai == bj_prev and ai_prev == bj:
+                    val trans = prev2[j - 2] + 1
+                    if trans < v:
+                        v = trans
+            cur.push(v)
+            j = j + 1
+        prev2 = prev
+        prev = cur
+        i = i + 1
+    prev[m]
+
+pub fn attr_suggest_domain_member(domain: text, unknown_member: text) -> text:
+    val members = attr_closed_domain_members(domain)
+    var best = ""
+    var best_dist: i64 = 3
+    for cand in members:
+        val d = _attr_edit_distance_bounded(unknown_member, cand)
+        if d < best_dist:
+            best_dist = d
+            best = cand
+    best
+
+fn _attr_allowance_matches(allowances: [AttrTagAllowance], domain: text, member: text) -> bool:
+    for a in allowances:
+        if a.domain == domain and a.member == member:
+            return true
+    false
+
+pub fn parse_target_attrs(attrs: [Attribute]) -> [text]:
+    """Extract declared @target(...) feature tags from a declaration's attributes."""
+    var out: [text] = []
+    for attr in attrs:
+        if attr.name == "target":
+            for arg in attr.args:
+                val tag = extract_tag_arg(arg)
+                if tag.is_valid_form and tag.spelling != "":
+                    out.push(tag.spelling)
+    out
+
+fn _validate_single_tag_against_closed_domain(
+    domain: text,
+    tag: AttrTagArgExtraction,
+    target_triple: text,
+    line: i64,
+    col: i64,
+    out: [AttrTagDiagnostic]
+) -> [AttrTagDiagnostic]:
+    var diags = out
+    if not tag.is_valid_form:
+        diags.push(AttrTagDiagnostic(
+            code: "E_UNKNOWN_TAG",
+            severity: "error",
+            domain: domain,
+            member: "",
+            message: "invalid expression in typed tag position for @{domain}",
+            suggestion: "",
+            line: line,
+            col: col,
+            preserved_opaque: false
+        ))
+        return diags
+    val members = attr_closed_domain_members(domain)
+    var known = false
+    for m in members:
+        if m == tag.spelling:
+            known = true
+            break
+    if not known:
+        val near = attr_suggest_domain_member(domain, tag.spelling)
+        val hint = if near != "": "did you mean '{near}'?" else: ""
+        diags.push(AttrTagDiagnostic(
+            code: "E_UNKNOWN_TAG",
+            severity: "error",
+            domain: domain,
+            member: tag.spelling,
+            message: "unknown tag '{tag.spelling}' in closed domain '{domain}'",
+            suggestion: hint,
+            line: line,
+            col: col,
+            preserved_opaque: false
+        ))
+        return diags
+    if domain == "target" and not attr_target_feature_supported_for_triple(tag.spelling, target_triple):
+        diags.push(AttrTagDiagnostic(
+            code: "E_UNSUPPORTED_TARGET_FEATURE",
+            severity: "error",
+            domain: domain,
+            member: tag.spelling,
+            message: "target feature '{tag.spelling}' is unsupported for target '{target_triple}'",
+            suggestion: "",
+            line: line,
+            col: col,
+            preserved_opaque: false
+        ))
+    if tag.was_quoted:
+        diags.push(AttrTagDiagnostic(
+            code: "SPL-TAG-001",
+            severity: "warning",
+            domain: domain,
+            member: tag.spelling,
+            message: "quoted attribute tag '\"{tag.spelling}\"' in '{domain}'; prefer bare '{tag.spelling}'",
+            suggestion: tag.spelling,
+            line: line,
+            col: col,
+            preserved_opaque: false
+        ))
+    diags
+
+pub fn validate_attribute_tags(
+    attrs: [Attribute],
+    target_triple: text,
+    build_mode: text,
+    strictness_tier: text,
+    allowances: [AttrTagAllowance]
+) -> [AttrTagDiagnostic]:
+    """Validate attribute tag arguments according to closed, extensible, or free-text domain rules."""
+    var diags: [AttrTagDiagnostic] = []
+    val strict_opaque = (build_mode == "release" or strictness_tier == "reliable" or
+        strictness_tier == "critical" or strictness_tier == "verified")
+    for attr in attrs:
+        val domain_kind = attr_parameter_domain_kind(attr.name, "")
+        match domain_kind:
+            case FreeText | Expr:
+                if attr.name == "task":
+                    for arg in attr.args:
+                        match expr_kind(arg):
+                            case Assign(left, _, right):
+                                match expr_kind(left):
+                                    case Ident(pname):
+                                        if pname == "policy" or pname == "latency_hint":
+                                            val tag = extract_tag_arg(right)
+                                            diags = _validate_single_tag_against_closed_domain(
+                                                "task." + pname, tag, target_triple,
+                                                attr.span.line, attr.span.col, diags
+                                            )
+                                    case _: pass_dn
+                            case _: pass_dn
+            case Closed:
+                var ai: i64 = 0
+                while ai < attr.args.len():
+                    val arg = attr.args[ai]
+                    var is_named_free_text = false
+                    match expr_kind(arg):
+                        case Assign(left, _, right):
+                            match expr_kind(left):
+                                case Ident(pname):
+                                    val pkind = attr_parameter_domain_kind(attr.name, pname)
+                                    match pkind:
+                                        case FreeText | Expr:
+                                            is_named_free_text = true
+                                        case Closed:
+                                            val tag = extract_tag_arg(right)
+                                            diags = _validate_single_tag_against_closed_domain(
+                                                attr.name + "." + pname, tag, target_triple,
+                                                attr.span.line, attr.span.col, diags
+                                            )
+                                            is_named_free_text = true
+                                        case _: pass_dn
+                                case _: pass_dn
+                        case _: pass_dn
+                    if not is_named_free_text:
+                        val tag = extract_tag_arg(arg)
+                        diags = _validate_single_tag_against_closed_domain(
+                            attr.name, tag, target_triple,
+                            attr.span.line, attr.span.col, diags
+                        )
+                    ai = ai + 1
+            case ExtensiblePassThrough:
+                for arg in attr.args:
+                    val tag = extract_tag_arg(arg)
+                    if not tag.is_valid_form or tag.spelling == "":
+                        diags.push(AttrTagDiagnostic(
+                            code: "E_UNKNOWN_TAG",
+                            severity: "error",
+                            domain: attr.name,
+                            member: "",
+                            message: "invalid tag expression in extensible metadata @{attr.name}",
+                            suggestion: "",
+                            line: attr.span.line,
+                            col: attr.span.col,
+                            preserved_opaque: false
+                        ))
+                        continue
+                    val allowed = _attr_allowance_matches(allowances, attr.name, tag.spelling)
+                    if strict_opaque:
+                        if allowed:
+                            diags.push(AttrTagDiagnostic(
+                                code: "PASS_THROUGH_ALLOWED",
+                                severity: "info",
+                                domain: attr.name,
+                                member: tag.spelling,
+                                message: "opaque pass-through metadata '{attr.name}.{tag.spelling}' admitted by allowance",
+                                suggestion: "",
+                                line: attr.span.line,
+                                col: attr.span.col,
+                                preserved_opaque: true
+                            ))
+                        else:
+                            diags.push(AttrTagDiagnostic(
+                                code: "W_UNKNOWN_TAG",
+                                severity: "error",
+                                domain: attr.name,
+                                member: tag.spelling,
+                                message: "unknown pass-through metadata tag '{tag.spelling}' in domain '{attr.name}' requires an explicit allowance in release/reliable mode",
+                                suggestion: "",
+                                line: attr.span.line,
+                                col: attr.span.col,
+                                preserved_opaque: true
+                            ))
+                    else:
+                        diags.push(AttrTagDiagnostic(
+                            code: "W_UNKNOWN_TAG",
+                            severity: "warning",
+                            domain: attr.name,
+                            member: tag.spelling,
+                            message: "unknown pass-through metadata tag '{tag.spelling}' in domain '{attr.name}' preserved opaquely",
+                            suggestion: "",
+                            line: attr.span.line,
+                            col: attr.span.col,
+                            preserved_opaque: true
+                        ))
+    diags
 
 pub fn extract_text_arg(expr: Expr) -> text:
     match expr_kind(expr):
