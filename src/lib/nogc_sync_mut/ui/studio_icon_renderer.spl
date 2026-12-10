@@ -1,0 +1,701 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Simple Studio Multi-Scale Procedural App & Action Icon Renderer (Engine2D)
+#
+# Implements `doc/07_guide/ui/icon_guide.md`:
+#   - 5-layer Studio container stack across liquid_dark, liquid_light, aqua_light, aqua_dark
+#   - 2-layer grounded achromatic shadow (ambient umbra + tight contact penumbra)
+#   - 2-stop vertical Studio gradient clipped inside container plate (<= 14% L delta)
+#   - 1px hairline outer border + 1px 110-deg top specular rim + confined liquid meniscus
+#   - All 46 bespoke clean-room app icon motifs + all 17 integer-snapped toolbar actions
+#   - Zero Apple Finder face, Safari compass, App Store A, Siri orb, or traffic lights
+
+use common.ui.app_icon_registry.{
+    AppIconSpec,
+    AppIconThemeStyle,
+    app_icon_spec_by_id,
+    app_icon_theme_style,
+    app_icon_apply_delta,
+    app_icon_apply_theme_tone
+}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
+
+fn _sc(v: i64, size: i64) -> i64:
+    (v * size + 32) / 64
+
+fn _sc_min1(v: i64, size: i64) -> i64:
+    val r = (v * size + 32) / 64
+    if r < 1: 1 else: r
+
+fn _stroke_px(master_px: i64, size: i64) -> i64:
+    if size <= 18:
+        return 1
+    if size <= 26:
+        return if master_px >= 3: 2 else: 1
+    val s = (master_px * size + 32) / 64
+    if s < 1: 1 else: s
+
+fn _lerp_u32(c0: u32, c1: u32, num: i64, den: i64) -> u32:
+    if den <= 0:
+        return c0
+    val r0 = ((c0 >> 16) & 255u32).to_i64()
+    val g0 = ((c0 >> 8) & 255u32).to_i64()
+    val b0 = (c0 & 255u32).to_i64()
+    val r1 = ((c1 >> 16) & 255u32).to_i64()
+    val g1 = ((c1 >> 8) & 255u32).to_i64()
+    val b1 = (c1 & 255u32).to_i64()
+    val r = r0 + ((r1 - r0) * num) / den
+    val g = g0 + ((g1 - g0) * num) / den
+    val b = b0 + ((b1 - b0) * num) / den
+    rgb(r.to_i32(), g.to_i32(), b.to_i32())
+
+fn _rrect(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, color: u32):
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), r.to_i32(), color)
+
+fn _rrect_out(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, color: u32, t: i64):
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), r.to_i32(), color, t.to_i32())
+
+fn _rect(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, color: u32):
+    eng.draw_rect_filled(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), color)
+
+fn _blend(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, color: u32):
+    eng.draw_rect_blend(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), color)
+
+fn _line(eng: Engine2D, x0: i64, y0: i64, x1: i64, y1: i64, color: u32, t: i64):
+    eng.draw_line(x0.to_i32(), y0.to_i32(), x1.to_i32(), y1.to_i32(), color, t.to_i32())
+
+fn _circ(eng: Engine2D, cx: i64, cy: i64, r: i64, color: u32):
+    eng.draw_circle_filled(cx.to_i32(), cy.to_i32(), r.to_i32(), color)
+
+fn _circ_t(eng: Engine2D, cx: i64, cy: i64, r: i64, color: u32, t: i64):
+    eng.draw_circle_thick(cx.to_i32(), cy.to_i32(), r.to_i32(), color, t.to_i32())
+
+fn _tri(eng: Engine2D, x1: i64, y1: i64, x2: i64, y2: i64, x3: i64, y3: i64, color: u32):
+    eng.draw_triangle_filled(x1.to_i32(), y1.to_i32(), x2.to_i32(), y2.to_i32(), x3.to_i32(), y3.to_i32(), color)
+
+fn _ell_out(eng: Engine2D, cx: i64, cy: i64, rx: i64, ry: i64, color: u32):
+    eng.draw_ellipse(cx.to_i32(), cy.to_i32(), rx.to_i32(), ry.to_i32(), color)
+
+fn _ell_fill(eng: Engine2D, cx: i64, cy: i64, rx: i64, ry: i64, color: u32):
+    eng.draw_ellipse_filled(cx.to_i32(), cy.to_i32(), rx.to_i32(), ry.to_i32(), color)
+
+fn _icon_sin_milli(deg: i64) -> i64:
+    var d: i64 = deg % 360
+    if d < 0:
+        d = d + 360
+    var sign: i64 = 1
+    if d >= 180:
+        d = d - 180
+        sign = -1
+    val p: i64 = d * (180 - d)
+    val den: i64 = 40500 - p
+    if den <= 0:
+        return 0
+    sign * ((4000 * p) / den)
+
+fn _icon_cos_milli(deg: i64) -> i64:
+    _icon_sin_milli(deg + 90)
+
+fn _arc(eng: Engine2D, cx: i64, cy: i64, r: i64, s_deg: i64, e_deg: i64, color: u32, t: i64):
+    val segs: i64 = 24
+    val span: i64 = e_deg - s_deg
+    var prev_x: i64 = cx + (r * _icon_cos_milli(s_deg)) / 1000
+    var prev_y: i64 = cy + (r * _icon_sin_milli(s_deg)) / 1000
+    var i: i64 = 1
+    while i <= segs:
+        val deg: i64 = s_deg + (span * i) / segs
+        val nx: i64 = cx + (r * _icon_cos_milli(deg)) / 1000
+        val ny: i64 = cy + (r * _icon_sin_milli(deg)) / 1000
+        _line(eng, prev_x, prev_y, nx, ny, color, t)
+        prev_x = nx
+        prev_y = ny
+        i = i + 1
+
+fn _poly_line(eng: Engine2D, xs: [i64], ys: [i64], color: u32, t: i64):
+    val n: i64 = xs.len()
+    if n < 2:
+        return
+    var i: i64 = 0
+    while i + 1 < n:
+        _line(eng, xs[i], ys[i], xs[i + 1], ys[i + 1], color, t)
+        if t >= 2 and i + 1 < n - 1:
+            _circ(eng, xs[i + 1], ys[i + 1], t / 2, color)
+        i = i + 1
+
+fn _poly_fill(eng: Engine2D, xs: [i64], ys: [i64], color: u32):
+    var xi: [i32] = []
+    var yi: [i32] = []
+    var i: i64 = 0
+    while i < xs.len():
+        xi.push(xs[i].to_i32())
+        yi.push(ys[i].to_i32())
+        i = i + 1
+    eng.draw_polygon_filled(xi, yi, xs.len().to_i32(), color)
+
+fn _icon_isqrt64(n: i64) -> i64:
+    if n <= 0:
+        return 0
+    var x: i64 = n
+    var y: i64 = (x + 1) / 2
+    while y < x:
+        x = y
+        y = (x + n / x) / 2
+    x
+
+fn _icon_plate_inset_q4(dy_from_corner_q4: i64, rad_q4: i64, is_liquid: bool) -> i64:
+    # Returns horizontal inset from edge in Q4 (1/16 px) for a row inside the corner band.
+    # Liquid uses true G2 superellipse (n=4: u^4 + v^4 = r^4); Aqua uses circular satin (n=2).
+    if rad_q4 <= 0 or dy_from_corner_q4 <= 0:
+        return 0
+    if dy_from_corner_q4 >= rad_q4:
+        return rad_q4
+    if is_liquid:
+        # Scale down to Q2 (1/4 px) so fourth powers stay well within i64 even for large radii.
+        val r4 = rad_q4 / 2
+        val v4 = dy_from_corner_q4 / 2
+        if r4 <= 0:
+            return 0
+        val r2 = r4 * r4
+        val v2 = v4 * v4
+        val rem4 = r2 * r2 - v2 * v2
+        if rem4 <= 0:
+            return rad_q4
+        val u2 = _icon_isqrt64(rem4)
+        val u = _icon_isqrt64(u2)
+        val ins = rad_q4 - u * 2
+        if ins < 0: 0 else: ins
+    else:
+        val rem2 = rad_q4 * rad_q4 - dy_from_corner_q4 * dy_from_corner_q4
+        val u = _icon_isqrt64(rem2)
+        val ins = rad_q4 - u
+        if ins < 0: 0 else: ins
+
+fn _icon_row_inset_q4(ry: i64, size: i64, rad: i64, is_liquid: bool) -> i64:
+    # Center of row `ry` in Q4 is `ry * 16 + 8`. Corner arc centers sit at `rad * 16` and `(size - rad) * 16`.
+    val rad_q4 = rad * 16
+    val y_q4 = ry * 16 + 8
+    val bot_start_q4 = (size - rad) * 16
+    if y_q4 < rad_q4:
+        return _icon_plate_inset_q4(rad_q4 - y_q4, rad_q4, is_liquid)
+    if y_q4 > bot_start_q4:
+        return _icon_plate_inset_q4(y_q4 - bot_start_q4, rad_q4, is_liquid)
+    0
+
+fn _color_with_alpha(c: u32, a: i64) -> u32:
+    val ca = if a < 0: 0 elif a > 255: 255 else: a
+    val cr = ((c >> 16) & 255u32).to_i64()
+    val cg = ((c >> 8) & 255u32).to_i64()
+    val cb = (c & 255u32).to_i64()
+    rgba(cr.to_i32(), cg.to_i32(), cb.to_i32(), ca.to_i32())
+
+fn _draw_studio_plate(eng: Engine2D, x: i64, y: i64, size: i64, spec: AppIconSpec, st: AppIconThemeStyle):
+    val rad = (size * st.corner_ratio_milli + 500) / 1000
+    val top_c = app_icon_apply_theme_tone(spec.grad_top, st.rgb_delta, st.sat_delta_pct)
+    val bot_c = app_icon_apply_theme_tone(spec.grad_bot, st.rgb_delta, st.sat_delta_pct)
+
+    # Layer 1: Smooth 5-ring feathered grounded achromatic shadow (ambient umbra + tight contact penumbra)
+    if size >= 24:
+        val umbra_a_base = ((st.umbra_shadow >> 24) & 255u32).to_i64()
+        val umbra_dy = if st.is_liquid: _sc_min1(4, size) else: _sc_min1(3, size)
+        val max_spread = if size >= 44: 5 elif size >= 32: 4 else: 2
+        var ring: i64 = max_spread
+        while ring >= 1:
+            # Quadratic falloff so outer rings feather softly with zero hard rim
+            val weight = (max_spread + 1 - ring)
+            val ra = (umbra_a_base * weight * weight) / (max_spread * max_spread * 3 + 2)
+            if ra > 0:
+                val sh_c = rgba(6, 12, 26, ra.to_i32())
+                _rrect(eng, x - ring, y + umbra_dy - (ring / 2) + 1, size + ring * 2, size + ring, rad + ring, sh_c)
+            ring = ring - 1
+        val contact_a = ((st.contact_shadow >> 24) & 255u32).to_i64() / 2
+        if contact_a > 0:
+            _rrect(eng, x, y + 1, size, size + 1, rad, rgba(4, 10, 22, contact_a.to_i32()))
+
+    # Layer 2: Continuous per-row linear vertical gradient clipped analytically to
+    # true G2 superellipse squircle (n=4 on liquid_*) or Studio satin (n=2 on aqua_*),
+    # with 4-bit (Q4) horizontal anti-aliased edge endcaps (ZERO 44%/72% band seams!).
+    val den_h = if size > 1: size - 1 else: 1
+    val sheen_rows = if size >= 24: (size * 28) / 100 else: 0
+    val sheen_a_base = ((st.sheen_top >> 24) & 255u32).to_i64()
+    val sheen_r = ((st.sheen_top >> 16) & 255u32).to_i32()
+    val sheen_g = ((st.sheen_top >> 8) & 255u32).to_i32()
+    val sheen_b = (st.sheen_top & 255u32).to_i32()
+    val spec_a_base = ((st.specular_top >> 24) & 255u32).to_i64()
+    val spec_r = ((st.specular_top >> 16) & 255u32).to_i32()
+    val spec_g = ((st.specular_top >> 8) & 255u32).to_i32()
+    val spec_b = (st.specular_top & 255u32).to_i32()
+    val brd_a_base = ((st.outer_border >> 24) & 255u32).to_i64()
+    val brd_r = ((st.outer_border >> 16) & 255u32).to_i32()
+    val brd_g = ((st.outer_border >> 8) & 255u32).to_i32()
+    val brd_b = (st.outer_border & 255u32).to_i32()
+    val men_c_top = if st.is_light: rgba(255, 255, 255, 96) else: rgba(128, 212, 255, 68)
+    val men_c_bot = if st.is_light: rgba(186, 224, 255, 58) else: rgba(164, 146, 255, 48)
+    val spec_wrap_rows = if rad > 3: (rad * 65) / 100 else: 2
+
+    var ry: i64 = 0
+    while ry < size:
+        val ins_q4 = _icon_row_inset_q4(ry, size, rad, st.is_liquid)
+        val ins_px = ins_q4 / 16
+        val frac_q4 = ins_q4 % 16
+        val cov_edge = ((16 - frac_q4) * 255) / 16
+        val inner_left = x + ins_px + (if frac_q4 > 0: 1 else: 0)
+        val inner_right = x + size - ins_px - (if frac_q4 > 0: 1 else: 0)
+        val span_w = inner_right - inner_left
+        val row_c = _lerp_u32(top_c, bot_c, ry, den_h)
+
+        if span_w > 0:
+            _rect(eng, inner_left, y + ry, span_w, 1, row_c)
+        if frac_q4 > 0 and cov_edge > 8:
+            val edge_c = _color_with_alpha(row_c, cov_edge)
+            _blend(eng, x + ins_px, y + ry, 1, 1, edge_c)
+            _blend(eng, x + size - 1 - ins_px, y + ry, 1, 1, edge_c)
+
+        # Layer 3: Feathered 110-deg top-left sheen strictly clipped inside the plate contour
+        if sheen_rows > 1 and ry >= 1 and ry < sheen_rows and span_w > 2:
+            val rem = sheen_rows - ry
+            val sa = (sheen_a_base * rem * rem) / (sheen_rows * sheen_rows)
+            if sa > 0:
+                val sh_col = rgba(sheen_r, sheen_g, sheen_b, sa.to_i32())
+                _blend(eng, inner_left + 1, y + ry, span_w - 2, 1, sh_col)
+                # Subtle 110-deg upper-left key highlight boost
+                val left_w = (span_w - 2) / 2
+                if left_w > 2 and sa > 2:
+                    _blend(eng, inner_left + 1, y + ry, left_w, 1, rgba(sheen_r, sheen_g, sheen_b, (sa / 2).to_i32()))
+
+        # Layer 4: Confined 1.5px optical meniscus (strictly liquid_* at size >= 32, 0px interior shift)
+        if st.is_liquid and size >= 32 and span_w > 4:
+            if ry == 1:
+                _blend(eng, inner_left + 1, y + ry, span_w - 2, 1, men_c_top)
+            elif ry == size - 2:
+                _blend(eng, inner_left + 1, y + ry, span_w - 2, 1, men_c_bot)
+            elif ry > 1 and ry < size - 2:
+                val mc = if ry < size / 2: men_c_top else: men_c_bot
+                _blend(eng, inner_left + 1, y + ry, 1, 1, mc)
+                _blend(eng, inner_right - 2, y + ry, 1, 1, mc)
+
+        # Layer 5: Corner-wrapping 1px top specular catchlight + alpha-blended hairline outer border
+        if ry == 0 and span_w > 0:
+            _blend(eng, inner_left, y, span_w, 1, rgba(brd_r, brd_g, brd_b, brd_a_base.to_i32()))
+        elif ry == 1 and span_w > 2:
+            _blend(eng, inner_left + 1, y + 1, span_w - 2, 1, rgba(spec_r, spec_g, spec_b, spec_a_base.to_i32()))
+        elif ry == size - 1 and span_w > 0:
+            _blend(eng, inner_left, y + ry, span_w, 1, rgba(brd_r, brd_g, brd_b, brd_a_base.to_i32()))
+        elif ry > 0 and ry < size - 1 and span_w > 0:
+            # Outer hairline border on left/right edges following squircle/circle curvature
+            val b_col = rgba(brd_r, brd_g, brd_b, brd_a_base.to_i32())
+            _blend(eng, inner_left, y + ry, 1, 1, b_col)
+            _blend(eng, inner_right - 1, y + ry, 1, 1, b_col)
+            # Corner-wrapping top specular rim down upper 65% of top-left & top-right shoulders
+            if ry > 1 and ry <= spec_wrap_rows and span_w > 4:
+                val sa_w = (spec_a_base * (spec_wrap_rows + 1 - ry)) / (spec_wrap_rows + 1)
+                if sa_w > 4:
+                    val sp_col = rgba(spec_r, spec_g, spec_b, sa_w.to_i32())
+                    _blend(eng, inner_left + 1, y + ry, 1, 1, sp_col)
+                    _blend(eng, inner_right - 2, y + ry, 1, 1, sp_col)
+
+        ry = ry + 1
+
+fn _draw_motif(eng: Engine2D, x: i64, y: i64, size: i64, spec: AppIconSpec, glyph: u32, accent: u32, plate_bot: u32):
+    val m = spec.motif
+    val cx = x + size / 2
+    val cy = y + size / 2
+    val t2 = _stroke_px(2, size)
+    val t3 = _stroke_px(3, size)
+    val t1 = _stroke_px(1, size)
+
+    if m == "globe_prism":
+        val r = _sc_min1(18, size)
+        _circ_t(eng, cx, cy, r, glyph, t2)
+        if size > 24:
+            _ell_out(eng, cx, cy, r, _sc_min1(7, size), accent)
+            _line(eng, cx - r + 1, cy, cx + r - 1, cy, accent, t1)
+        _tri(eng, x + _sc(26, size), y + _sc(27, size), x + _sc(40, size), y + _sc(22, size), x + _sc(34, size), y + _sc(38, size), glyph)
+    elif m == "code_panes":
+        if size > 24:
+            _rrect_out(eng, x + _sc(13, size), y + _sc(15, size), _sc(38, size), _sc(34, size), _sc_min1(5, size), accent, t2)
+            _line(eng, x + _sc(25, size), y + _sc(16, size), x + _sc(25, size), y + _sc(48, size), accent, t1)
+        _poly_line(eng, [x + _sc(21, size), x + _sc(16, size), x + _sc(21, size)], [y + _sc(26, size), y + _sc(32, size), y + _sc(38, size)], glyph, t2)
+        _poly_line(eng, [x + _sc(43, size), x + _sc(48, size), x + _sc(43, size)], [y + _sc(26, size), y + _sc(32, size), y + _sc(38, size)], glyph, t2)
+        _line(eng, x + _sc(36, size), y + _sc(23, size), x + _sc(30, size), y + _sc(41, size), glyph, t2)
+    elif m == "sheet_caret":
+        _rrect_out(eng, x + _sc(17, size), y + _sc(13, size), _sc(30, size), _sc(38, size), _sc_min1(4, size), glyph, t2)
+        _line(eng, x + _sc(22, size), y + _sc(22, size), x + _sc(40, size), y + _sc(22, size), glyph, t2)
+        _line(eng, x + _sc(22, size), y + _sc(30, size), x + _sc(35, size), y + _sc(30, size), glyph, t2)
+        if size > 24:
+            _line(eng, x + _sc(22, size), y + _sc(37, size), x + _sc(32, size), y + _sc(37, size), glyph, t2)
+        _rect(eng, x + _sc(38, size), y + _sc(27, size), _sc_min1(3, size), _sc_min1(14, size), accent)
+    elif m == "prompt_block":
+        _rrect_out(eng, x + _sc(12, size), y + _sc(14, size), _sc(40, size), _sc(36, size), _sc_min1(5, size), accent, t1)
+        _poly_line(eng, [x + _sc(19, size), x + _sc(27, size), x + _sc(19, size)], [y + _sc(24, size), y + _sc(31, size), y + _sc(38, size)], glyph, t3)
+        _rrect(eng, x + _sc(31, size), y + _sc(35, size), _sc(13, size), _sc_min1(4, size), 1, accent)
+    elif m == "file_vault":
+        # Clean-room Studio File Vault layered folder tab (replaces banned Apple Finder face)
+        _poly_fill(eng, [x + _sc(12, size), x + _sc(27, size), x + _sc(31, size), x + _sc(52, size), x + _sc(52, size), x + _sc(12, size)],
+                        [y + _sc(18, size), y + _sc(18, size), y + _sc(22, size), y + _sc(22, size), y + _sc(46, size), y + _sc(46, size)], accent)
+        _rrect(eng, x + _sc(12, size), y + _sc(25, size), _sc(40, size), _sc(22, size), _sc_min1(4, size), glyph)
+        _rrect(eng, x + _sc(25, size), y + _sc(33, size), _sc(14, size), _sc_min1(3, size), 1, plate_bot)
+    elif m == "doc_stack":
+        _rrect(eng, x + _sc(15, size), y + _sc(14, size), _sc(22, size), _sc(26, size), _sc_min1(4, size), accent)
+        _rrect(eng, x + _sc(21, size), y + _sc(19, size), _sc(22, size), _sc(26, size), _sc_min1(4, size), plate_bot)
+        _rrect(eng, x + _sc(26, size), y + _sc(24, size), _sc(23, size), _sc(26, size), _sc_min1(4, size), glyph)
+        _rect(eng, x + _sc(31, size), y + _sc(31, size), _sc(13, size), _sc_min1(2, size), plate_bot)
+        _rect(eng, x + _sc(31, size), y + _sc(37, size), _sc(10, size), _sc_min1(2, size), plate_bot)
+    elif m == "word_sheet":
+        _rrect_out(eng, x + _sc(16, size), y + _sc(13, size), _sc(32, size), _sc(38, size), _sc_min1(4, size), glyph, t2)
+        _rect(eng, x + _sc(21, size), y + _sc(19, size), _sc(22, size), _sc_min1(4, size), accent)
+        _poly_line(eng, [x + _sc(21, size), x + _sc(25, size), x + _sc(32, size), x + _sc(39, size), x + _sc(43, size)],
+                        [y + _sc(28, size), y + _sc(42, size), y + _sc(32, size), y + _sc(42, size), y + _sc(28, size)], glyph, t2)
+    elif m == "ledger_grid":
+        _rrect_out(eng, x + _sc(14, size), y + _sc(15, size), _sc(36, size), _sc(34, size), _sc_min1(4, size), glyph, t2)
+        _rect(eng, x + _sc(16, size), y + _sc(17, size), _sc(12, size), _sc(10, size), accent)
+        _line(eng, x + _sc(28, size), y + _sc(16, size), x + _sc(28, size), y + _sc(48, size), glyph, t1)
+        _line(eng, x + _sc(39, size), y + _sc(16, size), x + _sc(39, size), y + _sc(48, size), glyph, t1)
+        _line(eng, x + _sc(15, size), y + _sc(27, size), x + _sc(49, size), y + _sc(27, size), glyph, t1)
+        _line(eng, x + _sc(15, size), y + _sc(38, size), x + _sc(49, size), y + _sc(38, size), glyph, t1)
+    elif m == "stage_bars":
+        _rrect_out(eng, x + _sc(13, size), y + _sc(16, size), _sc(38, size), _sc(28, size), _sc_min1(4, size), glyph, t2)
+        _line(eng, x + _sc(24, size), y + _sc(44, size), x + _sc(20, size), y + _sc(50, size), glyph, t2)
+        _line(eng, x + _sc(40, size), y + _sc(44, size), x + _sc(44, size), y + _sc(50, size), glyph, t2)
+        _rect(eng, x + _sc(19, size), y + _sc(30, size), _sc(6, size), _sc(9, size), accent)
+        _rect(eng, x + _sc(29, size), y + _sc(25, size), _sc(6, size), _sc(14, size), glyph)
+        _rect(eng, x + _sc(39, size), y + _sc(21, size), _sc(6, size), _sc(18, size), accent)
+    elif m == "envelope_seal":
+        _rrect_out(eng, x + _sc(13, size), y + _sc(18, size), _sc(38, size), _sc(28, size), _sc_min1(4, size), glyph, t2)
+        _poly_line(eng, [x + _sc(15, size), cx, x + _sc(49, size)], [y + _sc(20, size), y + _sc(34, size), y + _sc(20, size)], glyph, t2)
+        _circ(eng, cx, y + _sc(34, size), _sc_min1(3, size), accent)
+    elif m == "ruled_pad":
+        _rrect(eng, x + _sc(17, size), y + _sc(14, size), _sc(30, size), _sc(36, size), _sc_min1(4, size), glyph)
+        _rect(eng, x + _sc(17, size), y + _sc(14, size), _sc(30, size), _sc(8, size), accent)
+        _line(eng, x + _sc(21, size), y + _sc(28, size), x + _sc(43, size), y + _sc(28, size), plate_bot, t1)
+        _line(eng, x + _sc(21, size), y + _sc(35, size), x + _sc(43, size), y + _sc(35, size), plate_bot, t1)
+        _line(eng, x + _sc(21, size), y + _sc(42, size), x + _sc(36, size), y + _sc(42, size), plate_bot, t1)
+    elif m == "kanban_cols":
+        _rrect(eng, x + _sc(14, size), y + _sc(16, size), _sc(10, size), _sc(22, size), _sc_min1(2, size), glyph)
+        _rrect(eng, x + _sc(27, size), y + _sc(16, size), _sc(10, size), _sc(31, size), _sc_min1(2, size), accent)
+        _rrect(eng, x + _sc(40, size), y + _sc(16, size), _sc(10, size), _sc(17, size), _sc_min1(2, size), glyph)
+    elif m == "neural_caret":
+        # Clean-room Prism Neural Caret (^) + Twin Orbit Nodes (zero Siri orb!)
+        _poly_line(eng, [x + _sc(16, size), cx, x + _sc(48, size)], [y + _sc(42, size), y + _sc(18, size), y + _sc(42, size)], glyph, t3)
+        _poly_line(eng, [x + _sc(23, size), cx, x + _sc(41, size)], [y + _sc(43, size), y + _sc(30, size), y + _sc(43, size)], accent, t2)
+        _circ(eng, x + _sc(20, size), y + _sc(21, size), _sc_min1(3, size), accent)
+        _circ(eng, x + _sc(44, size), y + _sc(21, size), _sc_min1(3, size), accent)
+    elif m == "telemetry_grid":
+        _rrect_out(eng, x + _sc(15, size), y + _sc(15, size), _sc(15, size), _sc(15, size), _sc_min1(3, size), glyph, t2)
+        _rrect_out(eng, x + _sc(34, size), y + _sc(15, size), _sc(15, size), _sc(15, size), _sc_min1(3, size), accent, t2)
+        _rrect_out(eng, x + _sc(15, size), y + _sc(34, size), _sc(15, size), _sc(15, size), _sc_min1(3, size), accent, t2)
+        _rrect_out(eng, x + _sc(34, size), y + _sc(34, size), _sc(15, size), _sc(15, size), _sc_min1(3, size), glyph, t2)
+        _poly_line(eng, [x + _sc(18, size), x + _sc(28, size), x + _sc(38, size), x + _sc(46, size)],
+                        [y + _sc(43, size), y + _sc(38, size), y + _sc(42, size), y + _sc(36, size)], glyph, t2)
+    elif m == "hex_forge":
+        _poly_line(eng, [cx, x + _sc(47, size), x + _sc(47, size), cx, x + _sc(17, size), x + _sc(17, size), cx],
+                        [y + _sc(14, size), y + _sc(23, size), y + _sc(41, size), y + _sc(50, size), y + _sc(41, size), y + _sc(23, size), y + _sc(14, size)], glyph, t2)
+        _line(eng, cx, y + _sc(23, size), x + _sc(25, size), y + _sc(37, size), accent, t2)
+        _line(eng, cx, y + _sc(23, size), x + _sc(39, size), y + _sc(37, size), accent, t2)
+        _circ(eng, cx, y + _sc(23, size), _sc_min1(3, size), accent)
+        _circ(eng, x + _sc(25, size), y + _sc(37, size), _sc_min1(3, size), accent)
+        _circ(eng, x + _sc(39, size), y + _sc(37, size), _sc_min1(3, size), accent)
+    elif m == "refraction_panes":
+        _rrect_out(eng, x + _sc(14, size), y + _sc(16, size), _sc(26, size), _sc(26, size), _sc_min1(6, size), accent, t2)
+        _rrect(eng, x + _sc(24, size), y + _sc(22, size), _sc(26, size), _sc(26, size), _sc_min1(6, size), glyph)
+        _rrect(eng, x + _sc(29, size), y + _sc(27, size), _sc(16, size), _sc(16, size), _sc_min1(4, size), plate_bot)
+    elif m == "tiled_wm":
+        _rrect_out(eng, x + _sc(14, size), y + _sc(15, size), _sc(26, size), _sc(20, size), _sc_min1(4, size), accent, t2)
+        _rrect(eng, x + _sc(22, size), y + _sc(24, size), _sc(28, size), _sc(24, size), _sc_min1(4, size), glyph)
+        _rect(eng, x + _sc(25, size), y + _sc(31, size), _sc(22, size), _sc(14, size), plate_bot)
+        # Right-aligned geometric mini capsule ticks (zero traffic lights!)
+        _rect(eng, x + _sc(43, size), y + _sc(26, size), _sc_min1(3, size), _sc_min1(2, size), plate_bot)
+        _rect(eng, x + _sc(38, size), y + _sc(26, size), _sc_min1(3, size), _sc_min1(2, size), plate_bot)
+    elif m == "pulse_scope":
+        _rrect_out(eng, x + _sc(13, size), y + _sc(16, size), _sc(38, size), _sc(32, size), _sc_min1(5, size), glyph, t2)
+        _poly_line(eng, [x + _sc(16, size), x + _sc(24, size), x + _sc(28, size), x + _sc(34, size), x + _sc(39, size), x + _sc(48, size)],
+                        [cy, cy, y + _sc(21, size), y + _sc(42, size), y + _sc(26, size), cy], accent, t2)
+    elif m == "duplex_link":
+        _arc(eng, cx, cy, _sc_min1(18, size), 210, 330, accent, t2)
+        _arc(eng, cx, cy, _sc_min1(18, size), 30, 150, accent, t2)
+        _line(eng, x + _sc(21, size), y + _sc(38, size), x + _sc(43, size), y + _sc(24, size), glyph, t2)
+        _tri(eng, x + _sc(45, size), y + _sc(23, size), x + _sc(37, size), y + _sc(22, size), x + _sc(41, size), y + _sc(30, size), glyph)
+    elif m == "keypad_eq":
+        _rrect_out(eng, x + _sc(16, size), y + _sc(13, size), _sc(32, size), _sc(38, size), _sc_min1(5, size), glyph, t2)
+        _rrect(eng, x + _sc(20, size), y + _sc(17, size), _sc(24, size), _sc(7, size), _sc_min1(2, size), glyph)
+        _rect(eng, x + _sc(20, size), y + _sc(28, size), _sc(6, size), _sc(6, size), glyph)
+        _rect(eng, x + _sc(28, size), y + _sc(28, size), _sc(6, size), _sc(6, size), glyph)
+        _rect(eng, x + _sc(20, size), y + _sc(37, size), _sc(6, size), _sc(6, size), glyph)
+        _rect(eng, x + _sc(28, size), y + _sc(37, size), _sc(6, size), _sc(6, size), glyph)
+        _rrect(eng, x + _sc(36, size), y + _sc(28, size), _sc(8, size), _sc(16, size), _sc_min1(2, size), accent)
+    elif m == "calendar_block":
+        _rrect(eng, x + _sc(15, size), y + _sc(16, size), _sc(34, size), _sc(34, size), _sc_min1(5, size), glyph)
+        _rect(eng, x + _sc(15, size), y + _sc(16, size), _sc(34, size), _sc(10, size), plate_bot)
+        _rect(eng, x + _sc(22, size), y + _sc(12, size), _sc_min1(3, size), _sc(7, size), accent)
+        _rect(eng, x + _sc(39, size), y + _sc(12, size), _sc_min1(3, size), _sc(7, size), accent)
+        _rect(eng, x + _sc(21, size), y + _sc(31, size), _sc(6, size), _sc(6, size), plate_bot)
+        _rect(eng, x + _sc(30, size), y + _sc(31, size), _sc(6, size), _sc(6, size), plate_bot)
+        _rect(eng, x + _sc(39, size), y + _sc(31, size), _sc(5, size), _sc(6, size), plate_bot)
+        _rect(eng, x + _sc(21, size), y + _sc(40, size), _sc(6, size), _sc(5, size), plate_bot)
+        _rect(eng, x + _sc(30, size), y + _sc(40, size), _sc(6, size), _sc(5, size), plate_bot)
+    elif m == "dial_1010":
+        _circ_t(eng, cx, cy, _sc_min1(18, size), glyph, t2)
+        _line(eng, cx, cy, x + _sc(24, size), y + _sc(24, size), glyph, t2)
+        _line(eng, cx, cy, x + _sc(42, size), y + _sc(24, size), glyph, t2)
+        _circ(eng, cx, cy, _sc_min1(3, size), accent)
+    elif m == "gear_8":
+        _circ_t(eng, cx, cy, _sc_min1(13, size), glyph, t3)
+        _circ_t(eng, cx, cy, _sc_min1(5, size), accent, t2)
+        # 4 cardinal teeth (N, S, W, E)
+        _rect(eng, cx - _sc_min1(2, size), y + _sc(11, size), _sc_min1(5, size), _sc_min1(6, size), glyph)
+        _rect(eng, cx - _sc_min1(2, size), y + _sc(47, size), _sc_min1(5, size), _sc_min1(6, size), glyph)
+        _rect(eng, x + _sc(11, size), cy - _sc_min1(2, size), _sc_min1(6, size), _sc_min1(5, size), glyph)
+        _rect(eng, x + _sc(47, size), cy - _sc_min1(2, size), _sc_min1(6, size), _sc_min1(5, size), glyph)
+        # 4 diagonal teeth (NW, NE, SW, SE at +/-45 deg)
+        val d_in = _sc_min1(9, size)
+        val d_out = _sc_min1(15, size)
+        _line(eng, cx - d_in, cy - d_in, cx - d_out, cy - d_out, glyph, t3)
+        _line(eng, cx + d_in, cy - d_in, cx + d_out, cy - d_out, glyph, t3)
+        _line(eng, cx - d_in, cy + d_in, cx - d_out, cy + d_out, glyph, t3)
+        _line(eng, cx + d_in, cy + d_in, cx + d_out, cy + d_out, glyph, t3)
+    elif m == "iso_cube":
+        _poly_line(eng, [cx, x + _sc(48, size), x + _sc(48, size), cx, x + _sc(16, size), x + _sc(16, size), cx],
+                        [y + _sc(13, size), y + _sc(22, size), y + _sc(42, size), y + _sc(51, size), y + _sc(42, size), y + _sc(22, size), y + _sc(13, size)], glyph, t2)
+        _line(eng, cx, cy, x + _sc(16, size), y + _sc(22, size), accent, t2)
+        _line(eng, cx, cy, x + _sc(48, size), y + _sc(22, size), accent, t2)
+        _line(eng, cx, cy, cx, y + _sc(51, size), accent, t2)
+    elif m == "install_tray":
+        _rect(eng, cx - _sc_min1(2, size), y + _sc(14, size), _sc_min1(4, size), _sc(18, size), glyph)
+        _tri(eng, x + _sc(21, size), y + _sc(28, size), x + _sc(43, size), y + _sc(28, size), cx, y + _sc(40, size), glyph)
+        _poly_line(eng, [x + _sc(15, size), x + _sc(15, size), x + _sc(49, size), x + _sc(49, size)],
+                        [y + _sc(39, size), y + _sc(47, size), y + _sc(47, size), y + _sc(39, size)], accent, t3)
+    elif m == "zip_crate":
+        _rrect_out(eng, x + _sc(15, size), y + _sc(14, size), _sc(34, size), _sc(36, size), _sc_min1(5, size), glyph, t2)
+        _rect(eng, x + _sc(29, size), y + _sc(18, size), _sc(3, size), _sc(3, size), accent)
+        _rect(eng, x + _sc(32, size), y + _sc(23, size), _sc(3, size), _sc(3, size), accent)
+        _rect(eng, x + _sc(29, size), y + _sc(28, size), _sc(3, size), _sc(3, size), accent)
+        _rrect(eng, x + _sc(28, size), y + _sc(33, size), _sc(8, size), _sc(9, size), _sc_min1(2, size), glyph)
+    elif m == "disk_platter":
+        _circ_t(eng, cx, y + _sc(30, size), _sc_min1(16, size), glyph, t2)
+        _arc(eng, cx, y + _sc(30, size), _sc_min1(11, size), 30, 150, accent, t3)
+        _circ(eng, cx, y + _sc(30, size), _sc_min1(4, size), glyph)
+        _rrect(eng, x + _sc(17, size), y + _sc(47, size), _sc(30, size), _sc_min1(4, size), _sc_min1(2, size), accent)
+    elif m == "log_rows":
+        _rrect_out(eng, x + _sc(14, size), y + _sc(14, size), _sc(36, size), _sc(36, size), _sc_min1(4, size), glyph, t2)
+        var ri: i64 = 0
+        while ri < 4:
+            val ry = y + _sc(22 + ri * 7, size)
+            _circ(eng, x + _sc(20, size), ry, _sc_min1(2, size), accent)
+            _line(eng, x + _sc(26, size), ry, x + _sc(44, size), ry, glyph, t2)
+            ri = ri + 1
+    elif m == "hex_0x":
+        _rrect_out(eng, x + _sc(15, size), y + _sc(22, size), _sc(13, size), _sc(20, size), _sc_min1(5, size), glyph, t2)
+        _line(eng, x + _sc(33, size), y + _sc(25, size), x + _sc(46, size), y + _sc(42, size), accent, t2)
+        _line(eng, x + _sc(46, size), y + _sc(25, size), x + _sc(33, size), y + _sc(42, size), accent, t2)
+    elif m == "branch_graph":
+        _line(eng, x + _sc(22, size), y + _sc(18, size), x + _sc(22, size), y + _sc(46, size), glyph, t2)
+        _line(eng, x + _sc(22, size), y + _sc(36, size), x + _sc(42, size), y + _sc(22, size), accent, t2)
+        _circ(eng, x + _sc(22, size), y + _sc(18, size), _sc_min1(4, size), glyph)
+        _circ(eng, x + _sc(22, size), y + _sc(46, size), _sc_min1(4, size), glyph)
+        _circ(eng, x + _sc(42, size), y + _sc(22, size), _sc_min1(4, size), accent)
+    elif m == "brush_dots":
+        _line(eng, x + _sc(46, size), y + _sc(16, size), x + _sc(26, size), y + _sc(36, size), glyph, t3)
+        _circ(eng, x + _sc(21, size), y + _sc(41, size), _sc_min1(5, size), glyph)
+        _circ(eng, x + _sc(18, size), y + _sc(24, size), _sc_min1(3, size), accent)
+        _circ(eng, x + _sc(34, size), y + _sc(46, size), _sc_min1(3, size), accent)
+        _circ(eng, x + _sc(45, size), y + _sc(40, size), _sc_min1(3, size), accent)
+    elif m == "color_ring":
+        _arc(eng, cx, cy, _sc_min1(16, size), 0, 110, glyph, t3)
+        _arc(eng, cx, cy, _sc_min1(16, size), 120, 230, accent, t3)
+        _arc(eng, cx, cy, _sc_min1(16, size), 240, 350, rgb(253, 230, 138), t3)
+        _circ(eng, cx, cy, _sc_min1(4, size), glyph)
+    elif m == "type_aa":
+        _line(eng, x + _sc(14, size), y + _sc(44, size), x + _sc(50, size), y + _sc(44, size), accent, t1)
+        _poly_line(eng, [x + _sc(17, size), x + _sc(24, size), x + _sc(31, size)], [y + _sc(42, size), y + _sc(19, size), y + _sc(42, size)], glyph, t2)
+        _line(eng, x + _sc(20, size), y + _sc(34, size), x + _sc(28, size), y + _sc(34, size), glyph, t2)
+        _circ_t(eng, x + _sc(41, size), y + _sc(36, size), _sc_min1(6, size), accent, t2)
+        _line(eng, x + _sc(47, size), y + _sc(30, size), x + _sc(47, size), y + _sc(42, size), accent, t2)
+    elif m == "twin_peaks":
+        _rrect_out(eng, x + _sc(13, size), y + _sc(16, size), _sc(38, size), _sc(32, size), _sc_min1(5, size), glyph, t2)
+        _circ(eng, x + _sc(40, size), y + _sc(24, size), _sc_min1(4, size), accent)
+        _tri(eng, x + _sc(17, size), y + _sc(44, size), x + _sc(29, size), y + _sc(26, size), x + _sc(41, size), y + _sc(44, size), glyph)
+        _tri(eng, x + _sc(31, size), y + _sc(44, size), x + _sc(41, size), y + _sc(31, size), x + _sc(48, size), y + _sc(44, size), accent)
+    elif m == "pdf_loop":
+        _rrect_out(eng, x + _sc(16, size), y + _sc(13, size), _sc(32, size), _sc(38, size), _sc_min1(4, size), glyph, t2)
+        _poly_line(eng, [cx, x + _sc(41, size), x + _sc(23, size), cx], [y + _sc(20, size), y + _sc(37, size), y + _sc(37, size), y + _sc(20, size)], accent, t2)
+        _rect(eng, x + _sc(21, size), y + _sc(42, size), _sc(22, size), _sc_min1(4, size), glyph)
+    elif m == "cinema_play":
+        _rrect_out(eng, x + _sc(13, size), y + _sc(16, size), _sc(38, size), _sc(32, size), _sc_min1(6, size), accent, t2)
+        _tri(eng, x + _sc(26, size), y + _sc(23, size), x + _sc(43, size), cy, x + _sc(26, size), y + _sc(41, size), glyph)
+    elif m == "music_note":
+        _circ_t(eng, cx, cy, _sc_min1(18, size), accent, t1)
+        _ell_fill(eng, x + _sc(24, size), y + _sc(41, size), _sc_min1(4, size), _sc_min1(3, size), glyph)
+        _ell_fill(eng, x + _sc(38, size), y + _sc(38, size), _sc_min1(4, size), _sc_min1(3, size), glyph)
+        _line(eng, x + _sc(28, size), y + _sc(41, size), x + _sc(28, size), y + _sc(22, size), glyph, t2)
+        _line(eng, x + _sc(42, size), y + _sc(38, size), x + _sc(42, size), y + _sc(19, size), glyph, t2)
+        _line(eng, x + _sc(28, size), y + _sc(22, size), x + _sc(42, size), y + _sc(19, size), glyph, t3)
+    elif m == "viewfinder":
+        val b = _sc(14, size)
+        val e = _sc(50, size)
+        val l = _sc(9, size)
+        _poly_line(eng, [x + b, x + b, x + b + l], [y + b + l, y + b, y + b], glyph, t2)
+        _poly_line(eng, [x + e - l, x + e, x + e], [y + b, y + b, y + b + l], glyph, t2)
+        _poly_line(eng, [x + b, x + b, x + b + l], [y + e - l, y + e, y + e], glyph, t2)
+        _poly_line(eng, [x + e - l, x + e, x + e], [y + e, y + e, y + e - l], glyph, t2)
+        _circ_t(eng, cx, cy, _sc_min1(8, size), accent, t2)
+        _circ(eng, cx, cy, _sc_min1(2, size), glyph)
+    elif m == "ssh_shield":
+        _poly_line(eng, [cx, x + _sc(48, size), x + _sc(45, size), cx, x + _sc(19, size), x + _sc(16, size), cx],
+                        [y + _sc(13, size), y + _sc(20, size), y + _sc(39, size), y + _sc(51, size), y + _sc(39, size), y + _sc(20, size), y + _sc(13, size)], accent, t2)
+        _poly_line(eng, [x + _sc(24, size), x + _sc(31, size), x + _sc(24, size)], [y + _sc(26, size), y + _sc(32, size), y + _sc(38, size)], glyph, t2)
+        _line(eng, x + _sc(34, size), y + _sc(38, size), x + _sc(40, size), y + _sc(38, size), glyph, t2)
+    elif m == "contact_card":
+        _rrect_out(eng, x + _sc(16, size), y + _sc(14, size), _sc(33, size), _sc(36, size), _sc_min1(5, size), glyph, t2)
+        _rect(eng, x + _sc(12, size), y + _sc(20, size), _sc(4, size), _sc(5, size), accent)
+        _rect(eng, x + _sc(12, size), y + _sc(30, size), _sc(4, size), _sc(5, size), accent)
+        _rect(eng, x + _sc(12, size), y + _sc(40, size), _sc(4, size), _sc(5, size), accent)
+        _circ(eng, x + _sc(33, size), y + _sc(26, size), _sc_min1(5, size), glyph)
+        _arc(eng, x + _sc(33, size), y + _sc(43, size), _sc_min1(10, size), 200, 340, glyph, t2)
+    elif m == "check_list":
+        _circ_t(eng, x + _sc(24, size), y + _sc(25, size), _sc_min1(8, size), accent, t2)
+        _poly_line(eng, [x + _sc(20, size), x + _sc(23, size), x + _sc(29, size)], [y + _sc(25, size), y + _sc(28, size), y + _sc(21, size)], glyph, t2)
+        _line(eng, x + _sc(36, size), y + _sc(22, size), x + _sc(48, size), y + _sc(22, size), glyph, t2)
+        _line(eng, x + _sc(36, size), y + _sc(32, size), x + _sc(48, size), y + _sc(32, size), glyph, t2)
+        _line(eng, x + _sc(20, size), y + _sc(42, size), x + _sc(48, size), y + _sc(42, size), accent, t2)
+    elif m == "trash_bin":
+        _rrect_out(eng, x + _sc(26, size), y + _sc(14, size), _sc(12, size), _sc(5, size), _sc_min1(2, size), accent, t2)
+        _rrect(eng, x + _sc(16, size), y + _sc(18, size), _sc(32, size), _sc(4, size), _sc_min1(2, size), glyph)
+        _poly_fill(eng, [x + _sc(19, size), x + _sc(45, size), x + _sc(42, size), x + _sc(22, size)],
+                        [y + _sc(24, size), y + _sc(24, size), y + _sc(48, size), y + _sc(48, size)], glyph)
+        _line(eng, x + _sc(27, size), y + _sc(28, size), x + _sc(27, size), y + _sc(44, size), plate_bot, t2)
+        _line(eng, cx, y + _sc(28, size), cx, y + _sc(44, size), plate_bot, t2)
+        _line(eng, x + _sc(37, size), y + _sc(28, size), x + _sc(37, size), y + _sc(44, size), plate_bot, t2)
+    elif m == "mine_flag":
+        val mc_y = y + _sc(35, size)
+        val sp = _sc_min1(14, size)
+        _line(eng, cx - sp, mc_y, cx + sp, mc_y, glyph, t2)
+        _line(eng, cx, mc_y - sp, cx, mc_y + sp, glyph, t2)
+        _line(eng, cx - _sc(10, size), mc_y - _sc(10, size), cx + _sc(10, size), mc_y + _sc(10, size), glyph, t2)
+        _line(eng, cx + _sc(10, size), mc_y - _sc(10, size), cx - _sc(10, size), mc_y + _sc(10, size), glyph, t2)
+        _circ(eng, cx, mc_y, _sc_min1(9, size), glyph)
+        _circ(eng, cx - _sc(3, size), mc_y - _sc(3, size), _sc_min1(2, size), accent)
+        _tri(eng, x + _sc(34, size), y + _sc(14, size), x + _sc(48, size), y + _sc(19, size), x + _sc(34, size), y + _sc(24, size), accent)
+    elif m == "tetrominoes":
+        val u = _sc(10, size)
+        _rrect(eng, x + _sc(15, size), y + _sc(16, size), u, u, _sc_min1(2, size), glyph)
+        _rrect(eng, x + _sc(27, size), y + _sc(16, size), u, u, _sc_min1(2, size), glyph)
+        _rrect(eng, x + _sc(39, size), y + _sc(16, size), u, u, _sc_min1(2, size), glyph)
+        _rrect(eng, x + _sc(27, size), y + _sc(28, size), u, u, _sc_min1(2, size), glyph)
+        _rrect(eng, x + _sc(15, size), y + _sc(38, size), u, u, _sc_min1(2, size), accent)
+        _rrect(eng, x + _sc(27, size), y + _sc(38, size), u, u, _sc_min1(2, size), accent)
+        _rrect(eng, x + _sc(39, size), y + _sc(38, size), u, u, _sc_min1(2, size), accent)
+    elif m == "serpent_pip":
+        val st_t = _stroke_px(5, size)
+        _poly_line(eng, [x + _sc(17, size), x + _sc(34, size), x + _sc(34, size), x + _sc(47, size)],
+                        [y + _sc(42, size), y + _sc(42, size), y + _sc(26, size), y + _sc(26, size)], glyph, st_t)
+        _circ(eng, x + _sc(20, size), y + _sc(21, size), _sc_min1(4, size), accent)
+    elif m == "spade_card":
+        _rrect_out(eng, x + _sc(14, size), y + _sc(18, size), _sc(22, size), _sc(30, size), _sc_min1(4, size), accent, t2)
+        _rrect(eng, x + _sc(23, size), y + _sc(15, size), _sc(25, size), _sc(34, size), _sc_min1(4, size), glyph)
+        _tri(eng, x + _sc(35, size), y + _sc(22, size), x + _sc(28, size), y + _sc(33, size), x + _sc(42, size), y + _sc(33, size), plate_bot)
+        _circ(eng, x + _sc(32, size), y + _sc(34, size), _sc_min1(3, size), plate_bot)
+        _circ(eng, x + _sc(38, size), y + _sc(34, size), _sc_min1(3, size), plate_bot)
+        _rect(eng, x + _sc(34, size), y + _sc(35, size), _sc_min1(3, size), _sc(6, size), plate_bot)
+    else:
+        _rrect_out(eng, x + _sc(16, size), y + _sc(16, size), _sc(32, size), _sc(32, size), _sc_min1(6, size), glyph, t2)
+        _circ(eng, cx, cy, _sc_min1(6, size), accent)
+
+fn draw_studio_app_icon(eng: Engine2D, app_id: text, theme_id: text, x: i64, y: i64, size: i64):
+    val spec = app_icon_spec_by_id(app_id)
+    val st = app_icon_theme_style(theme_id)
+    val plate_bot = app_icon_apply_theme_tone(spec.grad_bot, st.rgb_delta, st.sat_delta_pct)
+    if size >= 16:
+        _draw_studio_plate(eng, x, y, size, spec, st)
+    if size >= 44:
+        # Subtle +1px vertical grounding shadow behind foreground vector glyph
+        _draw_motif(eng, x, y + 1, size, spec, st.glyph_shadow, st.glyph_shadow, plate_bot)
+    _draw_motif(eng, x, y, size, spec, spec.glyph, spec.accent, plate_bot)
+
+fn draw_studio_action_icon(eng: Engine2D, action_id: text, x: i64, y: i64, size: i64, color: u32):
+    # Integer-snapped containerless toolbar & chrome glyph (16/20/24px)
+    val t = if size <= 18: 1 else: 2
+    val s = size
+    val cx = x + s / 2
+    val cy = y + s / 2
+    val pad = if s <= 18: 2 else: 4
+    val left = x + pad
+    val right = x + s - pad
+    val top = y + pad
+    val bot = y + s - pad
+
+    if action_id == "back":
+        _line(eng, right, cy, left + 1, cy, color, t)
+        _poly_line(eng, [left + (s / 4) + 1, left, left + (s / 4) + 1], [top + 1, cy, bot - 1], color, t)
+    elif action_id == "forward":
+        _line(eng, left, cy, right - 1, cy, color, t)
+        _poly_line(eng, [right - (s / 4) - 1, right, right - (s / 4) - 1], [top + 1, cy, bot - 1], color, t)
+    elif action_id == "reload":
+        val r = (s - pad * 2) / 2
+        _arc(eng, cx, cy, r, 45, 315, color, t)
+        val ax = cx + (r * 707) / 1000
+        val ay = cy - (r * 707) / 1000
+        val tip = if s <= 18: 2 else: 3
+        _poly_line(eng, [ax - tip - 1, ax + 1, ax + 1], [ay - 1, ay - 1, ay + tip + 1], color, t)
+    elif action_id == "home":
+        _poly_line(eng, [left, cx, right], [cy, top, cy], color, t)
+        _poly_line(eng, [left + 2, left + 2, right - 2, right - 2], [cy, bot, bot, cy], color, t)
+    elif action_id == "search":
+        val r = (s * 24) / 100
+        _circ_t(eng, x + (s * 42) / 100, y + (s * 42) / 100, if r < 3: 3 else: r, color, t)
+        _line(eng, x + (s * 58) / 100, y + (s * 58) / 100, right, bot, color, t)
+    elif action_id == "bookmark":
+        _poly_line(eng, [left + 2, right - 2, right - 2, cx, left + 2, left + 2],
+                        [top, top, bot, bot - 4, bot, top], color, t)
+    elif action_id == "shield":
+        _poly_line(eng, [cx, right - 1, right - 2, cx, left + 2, left + 1, cx],
+                        [top, top + 3, cy + 2, bot, cy + 2, top + 3, top], color, t)
+    elif action_id == "plus":
+        _line(eng, cx, top, cx, bot, color, t)
+        _line(eng, left, cy, right, cy, color, t)
+    elif action_id == "play":
+        _tri(eng, left + 2, top + 1, right - 1, cy, left + 2, bot - 1, color)
+    elif action_id == "check":
+        _poly_line(eng, [left, x + (s * 42) / 100, right], [cy, bot - 1, top + 2], color, t)
+    elif action_id == "gear":
+        val r_ring = if s <= 18: 3 elif s <= 22: 4 else: 5
+        val r_out = (s - pad * 2) / 2
+        val t_tooth = 1
+        _circ_t(eng, cx, cy, r_ring, color, t)
+        # 4 cardinal teeth
+        _line(eng, cx, cy - r_ring - 1, cx, cy - r_out, color, t)
+        _line(eng, cx, cy + r_ring + 1, cx, cy + r_out, color, t)
+        _line(eng, cx - r_ring - 1, cy, cx - r_out, cy, color, t)
+        _line(eng, cx + r_ring + 1, cy, cx + r_out, cy, color, t)
+        # 4 diagonal teeth (integer-snapped at 16/20/24px)
+        val di = (r_ring * 707) / 1000 + 1
+        val do_p = (r_out * 720) / 1000
+        if do_p >= di:
+            _line(eng, cx - di, cy - di, cx - do_p, cy - do_p, color, t_tooth)
+            _line(eng, cx + di, cy - di, cx + do_p, cy - do_p, color, t_tooth)
+            _line(eng, cx - di, cy + di, cx - do_p, cy + do_p, color, t_tooth)
+            _line(eng, cx + di, cy + di, cx + do_p, cy + do_p, color, t_tooth)
+    elif action_id == "simpleos_prism":
+        # Crisp integer-snapped geometric facet prism mark for the top-left SimpleOS menubar
+        val r_p = (s - 2) / 2
+        _poly_fill(eng, [cx, cx + r_p, cx, cx - r_p], [cy - r_p, cy, cy + r_p, cy], color)
+        val hi = rgba(255, 255, 255, 110)
+        _tri(eng, cx, cy - r_p, cx + r_p, cy, cx, cy, hi)
+        _line(eng, cx - r_p + 2, cy, cx + r_p - 2, cy, rgba(255, 255, 255, 160), 1)
+    elif action_id == "close":
+        _line(eng, left + 1, top + 1, right - 1, bot - 1, color, t)
+        _line(eng, right - 1, top + 1, left + 1, bot - 1, color, t)
+    elif action_id == "minimize":
+        _line(eng, left + 1, cy, right - 1, cy, color, t)
+    elif action_id == "maximize":
+        _rrect_out(eng, left + 1, top + 1, right - left - 2, bot - top - 2, 1, color, t)
+    elif action_id == "folder":
+        _poly_line(eng, [left, x + (s * 44) / 100, x + (s * 54) / 100, right, right, left, left],
+                        [top + 1, top + 1, top + 3, top + 3, bot - 1, bot - 1, top + 1], color, t)
+    elif action_id == "file":
+        _poly_line(eng, [left + 2, right - 5, right - 2, right - 2, left + 2, left + 2],
+                        [top, top, top + 3, bot, bot, top], color, t)
+    elif action_id == "code":
+        _poly_line(eng, [x + (s * 34) / 100, left, x + (s * 34) / 100], [top + 2, cy, bot - 2], color, t)
+        _line(eng, x + (s * 56) / 100, top + 2, x + (s * 44) / 100, bot - 2, color, t)
+        _poly_line(eng, [x + (s * 66) / 100, right, x + (s * 66) / 100], [top + 2, cy, bot - 2], color, t)
+    else:
+        _circ_t(eng, cx, cy, (s - pad * 2) / 2, color, t)

@@ -5,7 +5,7 @@ use common.ui.glyph_bitmap_8x16.{get_glyph_8x16}
 # The compositor traits are declared once, in common.ui.compositor_backend_core;
 # a local redeclaration is a distinct native trait owner that no shared
 # executor (common.ui.window_scene_draw_ir) accepts.
-export use common.ui.compositor_backend_core.{CompositorGlassCapable, CompositorBackend}
+export use common.ui.compositor_backend_core.{CompositorGlassCapable, CompositorPixelBuffer, CompositorBackend}
 
 # ============================================================================
 # Platform Capability Probe & OS-Tier Backend Selector
@@ -151,6 +151,12 @@ impl CompositorBackend for GpuCompositorBackend:
 
     fn as_glass_capable() -> CompositorGlassCapable?:
         Some(GpuCompositorGlassAdapter(backend: self))
+
+    fn as_pixel_buffer() -> CompositorPixelBuffer?:
+        None
+
+    me report_damage(x: i32, y: i32, w: i32, h: i32):
+        pass_dn
 
 # CompositorBackend over a FramebufferDriver (direct MMIO or host-backed).
 # fb_backend.FramebufferBackend renders its widget tree through this adapter.
@@ -321,8 +327,24 @@ impl CompositorBackend for FbCompositorBackend:
             cx = cx + 8
 
     me draw_char_8x16(x: i32, y: i32, ch: u8, fg: u32, bg: u32):
-        if x >= 0 and y >= 0:
-            self.fb.draw_char_8x16(x.to_u32(), y.to_u32(), ch, framebuffer_argb_to_color(fg), framebuffer_argb_to_color(bg))
+        if x < 0 or y < 0:
+            return
+        val bg_alpha: u32 = (bg >> 24) & 0xFFu32
+        if bg_alpha == 0u32:
+            val glyph = get_glyph_8x16(ch)
+            var row: i32 = 0
+            while row < 16:
+                val bits = glyph[row]
+                if bits != 0u8:
+                    var col: i32 = 0
+                    while col < 8:
+                        val mask = 0x80 >> col
+                        if (bits & mask.to_u8()) != 0u8:
+                            self.put_pixel(x + col, y + row, fg)
+                        col = col + 1
+                row = row + 1
+            return
+        self.fb.draw_char_8x16(x.to_u32(), y.to_u32(), ch, framebuffer_argb_to_color(fg), framebuffer_argb_to_color(bg))
 
     me put_pixel(x: i32, y: i32, color: u32):
         if x >= 0 and y >= 0 and x < self.width() and y < self.height():
@@ -353,6 +375,12 @@ impl CompositorBackend for FbCompositorBackend:
 
     fn as_glass_capable() -> CompositorGlassCapable?:
         Some(FbCompositorGlassAdapter(backend: self))
+
+    fn as_pixel_buffer() -> CompositorPixelBuffer?:
+        None
+
+    me report_damage(x: i32, y: i32, w: i32, h: i32):
+        pass_dn
 
 fn make_fb_compositor_backend(fb: FramebufferDriver) -> FbCompositorBackend:
     """Construct the software framebuffer compositor backend."""

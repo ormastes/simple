@@ -1,35 +1,98 @@
-# spm list — Show dependency tree and check for outdated packages
+# spm list — Show dependency tree, outdated packages, or GitHub app/tool releases
 
 use app.pkg.manifest.{Dependency, parse_manifest_file}
+use app.pkg.tools_gh_cli.{run_pkg_tools_command}
 use app.spm.config.{SpmConfig}
+use std.common.string_core.{str_to_lower}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
 
-extern fn rt_file_exists(path: text) -> bool
+fn _is_tools_list_selector(arg: text) -> bool:
+    val clean = str_to_lower(arg.trim())
+    if clean == "--apps" or clean == "--app" or clean == "--tools" or clean == "--tool" or
+            clean == "apps" or clean == "tools" or
+            clean == "--rc" or clean == "--beta" or clean == "--pre" or clean == "--prerelease" or
+            clean == "--include-prerelease" or clean == "--allow-prerelease" or
+            clean == "--no-rc" or clean == "--no-beta" or clean == "--no-prerelease" or
+            clean == "--stable-only":
+        return true
+    clean.starts_with("--channel=") or clean.starts_with("--prerelease=") or
+        clean.starts_with("--beta=") or clean.starts_with("--repo=") or
+        clean.starts_with("--bundle=") or clean.starts_with("--platform=") or
+        clean.starts_with("--limit=") or clean.starts_with("--github-cli=") or
+        clean.starts_with("--install-dir=")
 
-fn cmd_list(config: SpmConfig, args: [text]):
-    """Show dependency tree or check outdated packages."""
+fn spm_list_should_delegate_to_tools(args: [text], has_manifest: bool) -> bool:
     var show_outdated = false
     for arg in args:
+        val clean = str_to_lower(arg.trim())
+        if clean == "--outdated":
+            show_outdated = true
+        elif _is_tools_list_selector(arg):
+            return true
+    not has_manifest and not show_outdated
+
+fn spm_list_build_tools_args(args: [text]) -> [text]:
+    var out: [text] = []
+    for arg in args:
+        val clean = str_to_lower(arg.trim())
+        if clean == "--apps" or clean == "--app" or clean == "--tools" or clean == "--tool" or
+                clean == "apps" or clean == "tools":
+            continue
+        out.push(arg)
+    out
+
+fn _print_list_help():
+    print "Usage: simple spm list [options]"
+    print ""
+    print "Options:"
+    print "  --apps / --tools             List installed apps and GitHub app/tool releases"
+    print "  --rc / --beta / --prerelease Include RC/beta app/tool releases"
+    print "  --bundle=tools|mcp|backends  Filter GitHub release bundle (default: tools)"
+    print "  --platform=PLATFORM          Override host platform for asset availability"
+    print "  --limit=N                    Max GitHub releases to query (default: 20)"
+    print "  --install-dir=DIR            Check installed receipt in DIR"
+    print "  --depth=N                    Workspace dependency tree depth"
+    print "  --outdated                   Check outdated workspace dependencies"
+
+fn cmd_list(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
+    """Show dependency tree, outdated packages, or GitHub app/tool releases."""
+    var show_outdated = false
+    var depth = -1
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "-h" or arg == "--help":
+            _print_list_help()
+            return 0
         if arg == "--outdated":
             show_outdated = true
-        elif arg == "--help" or arg == "-h":
-            print "Usage: spm list [--outdated]"
-            return
+        if arg.starts_with("--depth="):
+            val depth_parts = arg.split("=")
+            if depth_parts.len() >= 2:
+                depth = depth_parts[1].parse_i64() ?? -1
+        i = i + 1
 
-    if not rt_file_exists(config.manifest_name):
+    val has_manifest = file_exists(config.manifest_name)
+    if spm_list_should_delegate_to_tools(args, has_manifest):
+        val forwarded = spm_list_build_tools_args(args)
+        return run_pkg_tools_command(["list"] + forwarded, as_json)
+
+    if not has_manifest:
         print "spm: no {config.manifest_name} found"
-        return
+        return 1
 
     # The shared package codec: Git/path dependencies are nested entries the
     # legacy spm manifest reader cannot see.
     match parse_manifest_file(config.manifest_name):
         Err(msg):
             print "spm: {msg}"
+            return 1
         Ok(manifest):
             if show_outdated:
                 print "Package          Current  Wanted   Latest"
                 for dep in manifest.dependencies:
                     print "{dep.name}  {_get_installed_version(dep.name, config)}  {dep.version_constraint}  (check registry)"
-                return
+                return 0
 
             print "{manifest.name}@{manifest.version}"
             _print_dependencies(manifest.dependencies, config)
@@ -37,6 +100,7 @@ fn cmd_list(config: SpmConfig, args: [text]):
                 print ""
                 print "devDependencies:"
                 _print_dependencies(manifest.dev_dependencies, config)
+            0
 
 fn _print_dependencies(deps: [Dependency], config: SpmConfig):
     var di = 0
@@ -49,3 +113,5 @@ fn _get_installed_version(name: text, config: SpmConfig) -> text:
     match parse_manifest_file("{config.modules_dir}/{name}/package.sdn"):
         Ok(m): m.version
         Err(_): "not installed"
+
+export cmd_list, spm_list_should_delegate_to_tools, spm_list_build_tools_args

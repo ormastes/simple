@@ -7,6 +7,7 @@ use app.pkg.tools_gh.{
     TOOLS_INSTALL_RECEIPT_FILE,
     ToolsInstallRequest,
     ToolsInstallResult,
+    available_tools_bundle_apps,
     default_libs_install_dir,
     default_plugins_install_dir,
     default_simple_install_dir,
@@ -17,6 +18,7 @@ use app.pkg.tools_gh.{
     download_and_install_github_tools,
     expand_requested_tool_names,
     list_github_tools_releases,
+    match_tools_release_asset,
     read_tools_install_receipt_text,
     release_matching_host_asset,
     tools_archive_name,
@@ -26,7 +28,7 @@ use app.pkg.tools_gh.{
 use app.spm.prerelease_policy.{SpmPrereleaseModeV1, parse_prerelease_cli_override_v1}
 use app.spm.prerelease_policy_store.{load_effective_prerelease_policy_v1}
 use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize, json_value_str_array}
-use std.common.string_core.{str_index_of, str_to_lower}
+use std.common.string_core.{str_to_lower}
 use std.log.{error}
 
 pub fn print_pkg_tools_help():
@@ -93,6 +95,7 @@ fn _render_list_json(repo: text, platform: text, bundle: text, entries: [GithubT
         ("repo", JsonValue.Str(repo)),
         ("platform", JsonValue.Str(platform)),
         ("bundle", JsonValue.Str(bundle)),
+        ("apps", json_value_str_array(available_tools_bundle_apps(bundle))),
         ("count", JsonValue.Int(entries.len())),
         ("releases", JsonValue.Array(rel_items))
     ]))
@@ -124,15 +127,56 @@ fn _render_install_json(result: ToolsInstallResult) -> text:
         ("installed", JsonValue.Array(tools_arr))
     ]))
 
+fn _extract_sdn_token_after(text_body: text, marker: text) -> text:
+    val parts = text_body.split(marker)
+    if parts.len() < 2:
+        return ""
+    val tail = parts[1].trim()
+    var end_idx = 0
+    while end_idx < tail.byte_len():
+        val ch = tail.substring(end_idx, end_idx + 1)
+        if ch == "," or ch == "}" or ch == "]" or ch == "\n" or ch == "\r":
+            break
+        end_idx = end_idx + 1
+    var value = tail.substring(0, end_idx).trim()
+    if value.byte_len() >= 2 and value.starts_with("\"") and value.ends_with("\""):
+        value = value.substring(1, value.byte_len() - 1)
+    value
+
+pub fn parse_installed_receipt_summary(receipt_txt: text) -> (text, [text]):
+    val tag = _extract_sdn_token_after(receipt_txt, "tag:")
+    val parts = receipt_txt.split("name:")
+    var names: [text] = []
+    var idx = 1
+    while idx < parts.len():
+        val tail = parts[idx].trim()
+        var end_idx = 0
+        while end_idx < tail.byte_len():
+            val ch = tail.substring(end_idx, end_idx + 1)
+            if ch == "," or ch == "}" or ch == "]" or ch == "\n" or ch == "\r":
+                break
+            end_idx = end_idx + 1
+        var value = tail.substring(0, end_idx).trim()
+        if value.byte_len() >= 2 and value.starts_with("\"") and value.ends_with("\""):
+            value = value.substring(1, value.byte_len() - 1)
+        if value != "" and not names.contains(value):
+            names.push(value)
+        idx = idx + 1
+    (tag, names)
+
 fn _repo_org_name(repo: text) -> text:
-    val slash = str_index_of(repo, "/")
-    if slash > 0:
-        return repo.substring(0, slash)
+    val parts = repo.split("/")
+    if parts.len() >= 2 and parts[0] != "":
+        return parts[0]
     ""
 
 fn _run_tools_list(args: [text], as_json: bool) -> i64:
-    val (cli_mode, clean_args) = match parse_prerelease_cli_override_v1(args):
-        case Ok(pair): pair
+    var cli_mode = SpmPrereleaseModeV1.Inherit
+    var clean_args: [text] = []
+    match parse_prerelease_cli_override_v1(args):
+        case Ok(pair):
+            cli_mode = pair.0
+            clean_args = pair.1
         case Err(msg):
             error("pkg", "pkg tools list: {msg}")
             return 1
@@ -140,6 +184,7 @@ fn _run_tools_list(args: [text], as_json: bool) -> i64:
     var bundle = "tools"
     var platform = ""
     var github_cli = ""
+    var install_dir = ""
     var limit: i64 = 20
     var i = 0
     while i < clean_args.len():
@@ -147,6 +192,8 @@ fn _run_tools_list(args: [text], as_json: bool) -> i64:
         if arg == "-h" or arg == "--help":
             print_pkg_tools_help()
             return 0
+        elif arg == "--apps" or arg == "--app" or arg == "--tools" or arg == "--tool":
+            ()
         elif arg.starts_with("--repo="):
             repo = arg.substring(7)
         elif arg.starts_with("--bundle="):
@@ -155,6 +202,8 @@ fn _run_tools_list(args: [text], as_json: bool) -> i64:
             platform = arg.substring(11)
         elif arg.starts_with("--github-cli="):
             github_cli = arg.substring(13)
+        elif arg.starts_with("--install-dir="):
+            install_dir = arg.substring(14)
         elif arg.starts_with("--limit="):
             limit = arg.substring(8).to_int() ?? 20
         else:
@@ -183,6 +232,25 @@ fn _run_tools_list(args: [text], as_json: bool) -> i64:
     if as_json:
         print _render_list_json(repo, platform, norm_bundle, entries)
         return 0
+    val status_dir = if install_dir.trim() != "":
+        install_dir.trim()
+    elif norm_bundle == "backends":
+        default_plugins_install_dir()
+    else:
+        default_tools_install_dir()
+    match read_tools_install_receipt_text(status_dir):
+        case Ok(receipt_txt):
+            print "Installed {norm_bundle} receipt ({status_dir}/{TOOLS_INSTALL_RECEIPT_FILE}):"
+            val summary = parse_installed_receipt_summary(receipt_txt)
+            if summary.0 != "":
+                print "  tag: {summary.0}"
+            if summary.1.len() > 0:
+                print "  installed ({summary.1.len()}): " + summary.1.join(", ")
+        case Err(_):
+            print "Installed {norm_bundle}: none (dir: {status_dir})"
+    val bundle_apps = available_tools_bundle_apps(norm_bundle)
+    if bundle_apps.len() > 0:
+        print "Available {norm_bundle} apps: " + bundle_apps.join(", ")
     if entries.len() == 0:
         print "No Simple {norm_bundle} releases found on github.com/{repo}"
         return 0
@@ -195,8 +263,12 @@ fn _run_tools_list(args: [text], as_json: bool) -> i64:
     0
 
 fn _run_tools_install(args: [text], as_json: bool) -> i64:
-    val (cli_mode, clean_args) = match parse_prerelease_cli_override_v1(args):
-        case Ok(pair): pair
+    var cli_mode = SpmPrereleaseModeV1.Inherit
+    var clean_args: [text] = []
+    match parse_prerelease_cli_override_v1(args):
+        case Ok(pair):
+            cli_mode = pair.0
+            clean_args = pair.1
         case Err(msg):
             error("pkg", "pkg tools install: {msg}")
             return 1
@@ -370,6 +442,14 @@ fn _run_tools_status(args: [text], as_json: bool) -> i64:
     print receipt
     0
 
+fn _tail_args(xs: [text]) -> [text]:
+    var out: [text] = []
+    var idx = 1
+    while idx < xs.len():
+        out.push(xs[idx])
+        idx = idx + 1
+    out
+
 # reason: CLI exit status code matches app.pkg subcommand contract
 @allow(primitive_api)
 pub fn run_pkg_tools_command(args: [text], as_json: bool) -> i64:
@@ -377,7 +457,7 @@ pub fn run_pkg_tools_command(args: [text], as_json: bool) -> i64:
         print_pkg_tools_help()
         return 0
     val action = args[0]
-    val rest = if args.len() > 1: args[1:] else: []
+    val rest = _tail_args(args)
     match action:
         case "list" | "ls":
             _run_tools_list(rest, as_json)

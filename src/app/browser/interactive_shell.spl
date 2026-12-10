@@ -58,7 +58,12 @@ use common.json.value.{
     json_parse_value, json_value_get, json_value_as_text, json_value_as_i64
 }
 use common.text_advanced.{escape_json}
-use std.io_runtime.{file_write_bytes}
+use std.io_runtime.{file_write_bytes, env_get}
+use std.common.encoding.utf8.{text_codepoints}
+use std.common.encoding.sfnt.{OtFont, parse_offset_table}
+use std.common.encoding.sfnt_cmap.{sfnt_cmap_glyph_id}
+use std.common.encoding.sfnt_glyf.{sfnt_rasterize_glyph_baseline_aligned}
+use std.gc_async_mut.gpu.browser_engine.browser_file_ops.{browser_file_read_bytes}
 use std.nogc_sync_mut.io.tcp.{
     tcp_listener_bind_fd, tcp_listener_accept_fd_timeout,
     tcp_fd_set_read_timeout, tcp_fd_read_line_or_empty,
@@ -116,7 +121,7 @@ pub fn browser_compute_chrome_layout_with_sidebar(
     val pad: i32 = if hidpi: 10 else: 6
     val gap: i32 = if hidpi: 8 else: 6
     val toolbar_h: i32 = if h >= 80: (if hidpi: 54 else: 42) else: (if h > 0: h / 2 else: 0)
-    val bbar_h: i32 = if show_bookmarks_bar == BrowserFlag.On and h > toolbar_h + 48:
+    val bbar_h: i32 = if show_bookmarks_bar == BrowserFlag.On and bookmarks.len() > 0 and h > toolbar_h + 48:
         if hidpi: 34 else: 28
     else:
         0
@@ -128,8 +133,8 @@ pub fn browser_compute_chrome_layout_with_sidebar(
     val btn_w: i32 = if hidpi: 44 else: 32
     val btn_h: i32 = if toolbar_h > pad * 2: toolbar_h - pad * 2 else: toolbar_h
     val btn_y: i32 = pad
-    val badge_w: i32 = if hidpi: 86 else: 68
-    val go_w: i32 = if hidpi: 54 else: 42
+    val badge_w: i32 = if hidpi: 78 else: 60
+    val go_w: i32 = if hidpi: 58 else: 46
     val star_w: i32 = btn_w
 
     var cur_x: i32 = pad
@@ -257,12 +262,166 @@ fn _truncate_label(label: text, max_chars: i32) -> text:
         return label.slice(0, max_chars.to_i64())
     label.slice(0, (max_chars - 3).to_i64()) + "..."
 
+fn _draw_browser_vector_glyph(sw: SoftwareBackend, kind: text, x: i32, y: i32, w: i32, h: i32, fg: u32) -> bool:
+    val cx = x + w / 2
+    val cy = y + h / 2
+    if kind == "<":
+        sw.draw_line(cx + 4, cy, cx - 4, cy, fg, 2)
+        sw.draw_line(cx - 4, cy, cx + 1, cy - 5, fg, 2)
+        sw.draw_line(cx - 4, cy, cx + 1, cy + 5, fg, 2)
+        return true
+    if kind == ">":
+        sw.draw_line(cx - 4, cy, cx + 4, cy, fg, 2)
+        sw.draw_line(cx + 4, cy, cx - 1, cy - 5, fg, 2)
+        sw.draw_line(cx + 4, cy, cx - 1, cy + 5, fg, 2)
+        return true
+    if kind == "R":
+        sw.draw_circle(cx, cy, 5, fg)
+        sw.draw_line(cx + 2, cy - 6, cx + 6, cy - 2, fg, 2)
+        return true
+    if kind == "X":
+        sw.draw_line(cx - 4, cy - 4, cx + 4, cy + 4, fg, 2)
+        sw.draw_line(cx + 4, cy - 4, cx - 4, cy + 4, fg, 2)
+        return true
+    if kind == "*":
+        sw.draw_line(cx - 4, cy - 5, cx + 4, cy - 5, fg, 2)
+        sw.draw_line(cx - 4, cy - 5, cx - 4, cy + 5, fg, 2)
+        sw.draw_line(cx + 4, cy - 5, cx + 4, cy + 5, fg, 2)
+        sw.draw_line(cx - 4, cy + 5, cx, cy + 2, fg, 2)
+        sw.draw_line(cx + 4, cy + 5, cx, cy + 2, fg, 2)
+        return true
+    false
+
+# =========================================================================
+# Bundled SIL OFL AA SFNT TrueType Chrome Text Renderer (Zero 5x7 Fallback)
+# =========================================================================
+
+var _bs_sfnt_init: bool = false
+var _bs_sfnt_ready: bool = false
+var _bs_sfnt_font: Option<OtFont> = None
+
+fn _browser_try_load_font(path: text) -> bool:
+    if path == "":
+        return false
+    val blob = browser_file_read_bytes(path) ?? []
+    if blob.len() < 12:
+        return false
+    match parse_offset_table(blob):
+        Some(f):
+            _bs_sfnt_font = Some(f)
+            _bs_sfnt_ready = true
+            return true
+        None:
+            return false
+
+fn _browser_ensure_sfnt() -> bool:
+    if _bs_sfnt_init:
+        return _bs_sfnt_ready
+    _bs_sfnt_init = true
+    if _browser_try_load_font("assets/fonts/google-fonts/ofl/nunito/Nunito-Medium.ttf"):
+        return true
+    val root = env_get("SIMPLE_ASSET_ROOT") ?? ""
+    if root != "":
+        val joined = if root.ends_with("/"): root + "assets/fonts/google-fonts/ofl/nunito/Nunito-Medium.ttf" else: root + "/assets/fonts/google-fonts/ofl/nunito/Nunito-Medium.ttf"
+        if _browser_try_load_font(joined):
+            return true
+    if _browser_try_load_font("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+        return true
+    if _browser_try_load_font("/usr/share/fonts/TTF/DejaVuSans.ttf"):
+        return true
+    _browser_try_load_font("C:/Windows/Fonts/segoeui.ttf")
+
+fn _browser_sfnt_width(content: text, size_px: i32) -> i32:
+    val cps = text_codepoints(content)
+    val count = cps.len().to_i32()
+    if count <= 0:
+        return 0
+    if not _browser_ensure_sfnt():
+        return count * ((size_px * 3) / 5)
+    match _bs_sfnt_font:
+        Some(font):
+            var total: i32 = 0
+            var idx: i32 = 0
+            while idx < count:
+                val gid = sfnt_cmap_glyph_id(font, cps[idx])
+                match sfnt_rasterize_glyph_baseline_aligned(font, gid, size_px.to_f64(), 0.0):
+                    Some(g):
+                        val adv_i: i32 = (g.advance_px + 0.5) as i32
+                        total = total + (if adv_i > 0: adv_i else: (size_px * 3) / 5)
+                    None:
+                        total = total + (size_px * 5) / 9
+                idx = idx + 1
+            return total
+        None:
+            return count * ((size_px * 3) / 5)
+
+fn _browser_draw_sfnt(sw: SoftwareBackend, x: i32, y: i32, content: text, fg: u32, size_px: i32):
+    val fg_alpha: i32 = ((fg >> 24) & 0xFFu32).to_i32()
+    if fg_alpha <= 0:
+        return
+    val cps = text_codepoints(content)
+    val count = cps.len().to_i32()
+    if count <= 0:
+        return
+    if not _browser_ensure_sfnt():
+        sw.draw_text(x, y, content, fg, size_px)
+        return
+    match _bs_sfnt_font:
+        Some(font):
+            val fg_rgb: u32 = fg & 0x00FFFFFFu32
+            val baseline_y = y + (size_px * 4) / 5 + 1
+            var pen_x: i32 = x
+            var idx: i32 = 0
+            while idx < count:
+                val gid = sfnt_cmap_glyph_id(font, cps[idx])
+                match sfnt_rasterize_glyph_baseline_aligned(font, gid, size_px.to_f64(), 0.0):
+                    Some(g):
+                        val gw = g.width
+                        val gh = g.height
+                        if gw > 0 and gh > 0:
+                            val gx0 = pen_x + g.x0_px
+                            val gy0 = baseline_y + g.y0_px
+                            var r: i32 = 0
+                            while r < gh:
+                                val py = gy0 + r
+                                val row_src = (r as i64) * (gw as i64)
+                                var c: i32 = 0
+                                while c < gw:
+                                    val cov: i32 = g.pixels[row_src + (c as i64)] as i32
+                                    if cov > 0:
+                                        val eff_a = (cov * fg_alpha) / 255
+                                        if eff_a > 0:
+                                            val px_col: u32 = ((eff_a.to_u32() & 0xFFu32) << 24) | fg_rgb
+                                            sw.sw_set_pixel_blend(gx0 + c, py, px_col, true)
+                                    c = c + 1
+                                r = r + 1
+                        val adv_i: i32 = (g.advance_px + 0.5) as i32
+                        pen_x = pen_x + (if adv_i > 0: adv_i else: (size_px * 3) / 5)
+                    None:
+                        pen_x = pen_x + (size_px * 5) / 9
+                idx = idx + 1
+        None:
+            sw.draw_text(x, y, content, fg, size_px)
+
+fn _browser_draw_sfnt_centered(sw: SoftwareBackend, bx: i32, by: i32, bw: i32, bh: i32, content: text, fg: u32, size_px: i32):
+    val tw = _browser_sfnt_width(content, size_px)
+    val tx = bx + (bw - tw) / 2
+    val ty = by + (bh - size_px) / 2 - 1
+    _browser_draw_sfnt(sw, tx, ty, content, fg, size_px)
+
 fn _draw_button(sw: SoftwareBackend, rect: BrowserRect, label: text, enabled: BrowserFlag, hovered: BrowserFlag, fg_override: u32, palette: BrowserChromePaletteV1):
     val x = rect.x.value
     val y = rect.y.value
     val w = rect.width.value
     val h = rect.height.value
     if w <= 0 or h <= 0:
+        return
+    val is_primary = label == "Go" and enabled == BrowserFlag.On
+    if is_primary:
+        val go_bg = if hovered == BrowserFlag.On: palette.bookmark_star_active.value else: palette.addr_focused_border.value
+        sw.draw_rounded_rect(x, y, w, h, 8, go_bg)
+        val font_sz: i32 = if h >= 32: 13 else: 12
+        _browser_draw_sfnt_centered(sw, x, y, w, h, label, 0xFFFFFFFFu32, font_sz)
         return
     val bg = if enabled == BrowserFlag.Off:
         palette.btn_disabled.value
@@ -276,12 +435,12 @@ fn _draw_button(sw: SoftwareBackend, rect: BrowserRect, label: text, enabled: Br
         palette.text_primary.value
     else:
         palette.text_dim.value
-    sw.draw_rect_filled(x, y, w, h, bg)
-    sw.draw_rect(x, y, w, h, palette.border.value)
-    val font_sz: i32 = if h >= 32: 14 else: 12
-    val text_x = x + (if w > 18: (w - label.len().to_i32() * 7) / 2 else: 4)
-    val text_y = y + (if h > font_sz: (h - font_sz) / 2 else: 2)
-    sw.draw_text(if text_x > x + 2: text_x else: x + 2, text_y, label, fg, font_sz)
+    sw.draw_rounded_rect(x, y, w, h, 8, bg)
+    sw.draw_rounded_rect_outline(x, y, w, h, 8, palette.border.value, 1)
+    if _draw_browser_vector_glyph(sw, label, x, y, w, h, fg):
+        return
+    val font_sz: i32 = if h >= 32: 13 else: 12
+    _browser_draw_sfnt_centered(sw, x, y, w, h, label, fg, font_sz)
 
 fn _paint_chrome_onto_sw(
     sw: SoftwareBackend,
@@ -310,27 +469,27 @@ fn _paint_chrome_onto_sw(
     val badge = layout.security_badge_rect
     if badge.width.value > 0 and badge.height.value > 0:
         val badge_bg = _security_badge_color(summary.security_level, palette)
-        sw.draw_rect_filled(badge.x.value, badge.y.value, badge.width.value, badge.height.value, badge_bg)
-        sw.draw_rect(badge.x.value, badge.y.value, badge.width.value, badge.height.value, palette.border.value)
-        val bfont: i32 = if badge.height.value >= 32: 13 else: 11
-        val by = badge.y.value + (if badge.height.value > bfont: (badge.height.value - bfont) / 2 else: 2)
-        sw.draw_text(badge.x.value + 8, by, summary.security_badge_label, palette.text_primary.value, bfont)
+        sw.draw_rounded_rect(badge.x.value, badge.y.value, badge.width.value, badge.height.value, 8, badge_bg)
+        sw.draw_rounded_rect_outline(badge.x.value, badge.y.value, badge.width.value, badge.height.value, 8, palette.border.value, 1)
+        val bfont: i32 = if badge.height.value >= 32: 13 else: 12
+        _browser_draw_sfnt_centered(sw, badge.x.value, badge.y.value, badge.width.value, badge.height.value, summary.security_badge_label, palette.text_primary.value, bfont)
 
     val addr = layout.address_rect
     if addr.width.value > 0 and addr.height.value > 0:
-        sw.draw_rect_filled(addr.x.value, addr.y.value, addr.width.value, addr.height.value, palette.addr_bg.value)
+        sw.draw_rounded_rect(addr.x.value, addr.y.value, addr.width.value, addr.height.value, 9, palette.addr_bg.value)
         val border_col = if summary.address_focused == BrowserFlag.On: palette.addr_focused_border.value else: palette.border.value
-        sw.draw_rect(addr.x.value, addr.y.value, addr.width.value, addr.height.value, border_col)
-        val afont: i32 = if addr.height.value >= 32: 14 else: 12
-        val max_chars = if addr.width.value > 20: (addr.width.value - 16) / 8 else: 1
+        val border_t: i32 = if summary.address_focused == BrowserFlag.On: 2 else: 1
+        sw.draw_rounded_rect_outline(addr.x.value, addr.y.value, addr.width.value, addr.height.value, 9, border_col, border_t)
+        val afont: i32 = if addr.height.value >= 32: 14 else: 13
+        val max_chars = if addr.width.value > 28: (addr.width.value - 24) / 7 else: 1
         val shown = _truncate_label(summary.address_draft, max_chars)
-        val ay = addr.y.value + (if addr.height.value > afont: (addr.height.value - afont) / 2 else: 2)
-        val text_col = if summary.address_focused == BrowserFlag.On: palette.text_primary.value else: palette.text_dim.value
-        sw.draw_text(addr.x.value + 8, ay, shown, text_col, afont)
+        val ay = addr.y.value + (if addr.height.value > afont: (addr.height.value - afont) / 2 - 1 else: 2)
+        val text_col = palette.text_primary.value
+        _browser_draw_sfnt(sw, addr.x.value + 12, ay, shown, text_col, afont)
         if summary.address_focused == BrowserFlag.On:
-            val caret_x = addr.x.value + 8 + shown.len().to_i32() * 7
-            if caret_x < addr.x.value + addr.width.value - 4:
-                sw.draw_rect_filled(caret_x, addr.y.value + 5, 2, if addr.height.value > 10: addr.height.value - 10 else: addr.height.value, palette.addr_focused_border.value)
+            val caret_x = addr.x.value + 13 + _browser_sfnt_width(shown, afont)
+            if caret_x < addr.x.value + addr.width.value - 6:
+                sw.draw_rect_filled(caret_x, addr.y.value + 6, 2, if addr.height.value > 12: addr.height.value - 12 else: addr.height.value, palette.addr_focused_border.value)
 
     _draw_button(sw, layout.go_rect, "Go", BrowserFlag.On, go_hover, 0u32, palette)
     val star_fg = if summary.is_bookmarked == BrowserFlag.On: palette.bookmark_star_active.value else: 0u32
@@ -344,11 +503,11 @@ fn _paint_chrome_onto_sw(
         while i < layout.bookmark_rects.len() and i < layout.bookmark_items.len():
             val r = layout.bookmark_rects[i]
             val item = layout.bookmark_items[i]
-            sw.draw_rect_filled(r.x.value, r.y.value, r.width.value, r.height.value, palette.bookmark_pill_bg.value)
-            sw.draw_rect(r.x.value, r.y.value, r.width.value, r.height.value, palette.border.value)
+            sw.draw_rounded_rect(r.x.value, r.y.value, r.width.value, r.height.value, 7, palette.bookmark_pill_bg.value)
+            sw.draw_rounded_rect_outline(r.x.value, r.y.value, r.width.value, r.height.value, 7, palette.border.value, 1)
             val label_raw = if item.title != "": item.title else: item.url
             val max_c = if r.width.value > 16: (r.width.value - 12) / 7 else: 1
-            sw.draw_text(r.x.value + 6, r.y.value + 5, _truncate_label(label_raw, max_c), palette.text_primary.value, 11)
+            _browser_draw_sfnt_centered(sw, r.x.value, r.y.value, r.width.value, r.height.value, _truncate_label(label_raw, max_c), palette.text_primary.value, 12)
             i = i + 1
 
     val sb = layout.status_bar_rect
@@ -356,8 +515,9 @@ fn _paint_chrome_onto_sw(
         sw.draw_rect_filled(sb.x.value, sb.y.value, sb.width.value, sb.height.value, palette.chrome_bg.value)
         sw.draw_rect_filled(0, sb.y.value, sb.width.value, 1, palette.border.value)
         val status_txt = if summary.status_message != "": summary.status_message else: summary.current_url
-        val max_s = if sb.width.value > 20: (sb.width.value - 16) / 7 else: 1
-        sw.draw_text(sb.x.value + 8, sb.y.value + 5, _truncate_label(status_txt, max_s), palette.text_dim.value, 11)
+        val max_s = if sb.width.value > 24: (sb.width.value - 20) / 7 else: 1
+        val sy = sb.y.value + (if sb.height.value > 12: (sb.height.value - 12) / 2 - 1 else: 2)
+        _browser_draw_sfnt(sw, sb.x.value + 12, sy, _truncate_label(status_txt, max_s), palette.text_dim.value, 12)
 
     val sr = layout.sidebar_rect
     if sr.width.value > 0 and sr.height.value > 0:

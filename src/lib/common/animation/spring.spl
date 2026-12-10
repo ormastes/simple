@@ -1,9 +1,205 @@
-# Damped spring animation for smooth window transitions.
+#![allow(unnamed_duplicate_typed_args)]
+# Analytical damped harmonic oscillator spring animation.
+#
+# Provides exact closed-form integration across under-damped (zeta < 1),
+# critically-damped (zeta ~= 1), and over-damped (zeta > 1) regimes using
+# pure-Simple transcendental kernels with range reduction (dt-invariant).
+
+val _SPRING_PI: f64 = 3.14159265358979323846
+val _SPRING_HALF_PI_1: f64 = 1.57079632673412561417
+val _SPRING_HALF_PI_2: f64 = 6.07710050630396597660e-11
+val _SPRING_HALF_PI_3: f64 = 2.02226624879595063154e-21
+val _SPRING_INV_HALF_PI: f64 = 0.63661977236758134308
+val _SPRING_LN2_HI: f64 = 0.6931471803691238
+val _SPRING_LN2_LO: f64 = 1.9082149292705877e-10
+val _SPRING_INV_LN2: f64 = 1.44269504088896340736
+val _SPRING_CRITICAL_EPS: f64 = 1.0e-6
+
+fn _sp_abs_f64(x: f64) -> f64:
+    if x < 0.0:
+        return 0.0 - x
+    x
+
+fn _sp_floor_f64(x: f64) -> f64:
+    if x != x:
+        return 0.0
+    if x >= 4503599627370496.0 or x <= -4503599627370496.0:
+        return x
+    val i = x.to_i64()
+    val f = i.to_f64()
+    if x < f:
+        return f - 1.0
+    f
+
+fn _sp_sqrt_f64(x: f64) -> f64:
+    if x != x or x <= 0.0:
+        return 0.0
+    if x > 1.0e308:
+        return x
+    var m = x
+    var e: i64 = 0
+    var guard = 0
+    while m >= 4.0 and guard < 600:
+        m = m * 0.25
+        e = e + 1
+        guard = guard + 1
+    guard = 0
+    while m < 1.0 and guard < 600:
+        m = m * 4.0
+        e = e - 1
+        guard = guard + 1
+    var g = 0.5 * (1.0 + m)
+    var iter = 0
+    while iter < 8:
+        g = 0.5 * (g + m / g)
+        iter = iter + 1
+    var scale = 1.0
+    var pow2 = 2.0
+    var rem = if e < 0: 0 - e else: e
+    while rem > 0:
+        if (rem % 2) == 1:
+            scale = scale * pow2
+        pow2 = pow2 * pow2
+        rem = rem / 2
+    if e >= 0:
+        return g * scale
+    g / scale
+
+fn _sp_exp_f64(x: f64) -> f64:
+    if x != x:
+        return 0.0
+    if x < -745.0:
+        return 0.0
+    if x > 709.0:
+        return 1.7976931348623157e308
+    val k_f = _sp_floor_f64(x * _SPRING_INV_LN2 + 0.5)
+    val k = k_f.to_i64()
+    val r = (x - k_f * _SPRING_LN2_HI) - k_f * _SPRING_LN2_LO
+    var term = 1.0
+    var sum = 1.0
+    var n = 1
+    while n <= 20:
+        term = term * r / n.to_f64()
+        sum = sum + term
+        n = n + 1
+    var scale = 1.0
+    var pow2 = 2.0
+    var rem = if k < 0: 0 - k else: k
+    while rem > 0:
+        if (rem % 2) == 1:
+            scale = scale * pow2
+        pow2 = pow2 * pow2
+        rem = rem / 2
+    if k >= 0:
+        return sum * scale
+    sum / scale
+
+fn _sp_poly_sin(r: f64) -> f64:
+    val r2 = r * r
+    var term = r
+    var sum = r
+    var n = 1
+    while n <= 8:
+        val d = (2 * n).to_f64() * (2 * n + 1).to_f64()
+        term = (0.0 - term) * r2 / d
+        sum = sum + term
+        n = n + 1
+    sum
+
+fn _sp_poly_cos(r: f64) -> f64:
+    val r2 = r * r
+    var term = 1.0
+    var sum = 1.0
+    var n = 1
+    while n <= 8:
+        val d = (2 * n - 1).to_f64() * (2 * n).to_f64()
+        term = (0.0 - term) * r2 / d
+        sum = sum + term
+        n = n + 1
+    sum
+
+fn _sp_sin_cos_pair(x: f64) -> (f64, f64):
+    if x != x or x > 1.0e14 or x < -1.0e14:
+        return (0.0, 1.0)
+    val k_f = _sp_floor_f64(x * _SPRING_INV_HALF_PI + 0.5)
+    val k = k_f.to_i64()
+    val r = ((x - k_f * _SPRING_HALF_PI_1) - k_f * _SPRING_HALF_PI_2) - k_f * _SPRING_HALF_PI_3
+    val s = _sp_poly_sin(r)
+    val c = _sp_poly_cos(r)
+    val q = ((k % 4) + 4) % 4
+    if q == 0:
+        return (s, c)
+    if q == 1:
+        return (c, 0.0 - s)
+    if q == 2:
+        return (0.0 - s, 0.0 - c)
+    (0.0 - c, s)
+
+fn _sp_sin_f64(x: f64) -> f64:
+    val (s, _c) = _sp_sin_cos_pair(x)
+    s
+
+fn _sp_cos_f64(x: f64) -> f64:
+    val (_s, c) = _sp_sin_cos_pair(x)
+    c
+
+fn spring_exp_f64(x: f64) -> f64:
+    """Pure-Simple exponential e^x accurate across [-745, 709]."""
+    _sp_exp_f64(x)
+
+fn spring_sin_f64(x: f64) -> f64:
+    """Pure-Simple sine sin(x) with quadrant Cody-Waite reduction."""
+    _sp_sin_f64(x)
+
+fn spring_cos_f64(x: f64) -> f64:
+    """Pure-Simple cosine cos(x) with quadrant Cody-Waite reduction."""
+    _sp_cos_f64(x)
+
+fn spring_sqrt_f64(x: f64) -> f64:
+    """Pure-Simple square root sqrt(x) for x >= 0."""
+    _sp_sqrt_f64(x)
 
 struct SpringConfig:
     stiffness: f64
     damping: f64
     mass: f64
+
+impl SpringConfig:
+    static fn default_config() -> SpringConfig:
+        SpringConfig(stiffness: 200.0, damping: 20.0, mass: 1.0)
+
+    static fn smooth() -> SpringConfig:
+        SpringConfig(stiffness: 100.0, damping: 20.0, mass: 1.0)
+
+    static fn bouncy() -> SpringConfig:
+        SpringConfig(stiffness: 300.0, damping: 10.0, mass: 1.0)
+
+    static fn stiff() -> SpringConfig:
+        SpringConfig(stiffness: 500.0, damping: 30.0, mass: 1.0)
+
+    static fn from_response(response_ms: f64, damping_ratio: f64) -> SpringConfig:
+        val safe_ms = if response_ms < 1.0: 1.0 else: response_ms
+        val safe_zeta = if damping_ratio < 0.0: 0.0 else: damping_ratio
+        val response_sec = safe_ms / 1000.0
+        val omega0 = (2.0 * _SPRING_PI) / response_sec
+        val stiffness = omega0 * omega0
+        val damping = 2.0 * safe_zeta * omega0
+        SpringConfig(stiffness: stiffness, damping: damping, mass: 1.0)
+
+    static fn liquid_crisp() -> SpringConfig:
+        SpringConfig.from_response(110.0, 0.92)
+
+    static fn liquid_morph() -> SpringConfig:
+        SpringConfig.from_response(165.0, 0.90)
+
+    static fn liquid_press() -> SpringConfig:
+        SpringConfig.from_response(90.0, 0.94)
+
+    static fn aqua_studio() -> SpringConfig:
+        SpringConfig.from_response(180.0, 0.96)
+
+    static fn reduced_motion() -> SpringConfig:
+        SpringConfig.from_response(55.0, 1.0)
 
 struct SpringAnimation:
     config: SpringConfig
@@ -14,17 +210,73 @@ struct SpringAnimation:
     elapsed: f64
     is_complete: bool
 
+impl SpringAnimation:
+    static fn create(config: SpringConfig, from_val: f64, to_val: f64) -> SpringAnimation:
+        SpringAnimation(
+            config: config,
+            from_value: from_val,
+            to_value: to_val,
+            velocity: 0.0,
+            current: from_val,
+            elapsed: 0.0,
+            is_complete: false
+        )
+
 fn spring_step(anim: SpringAnimation, dt: f64) -> SpringAnimation:
-    if anim.is_complete:
+    if anim.is_complete or dt <= 0.0:
         return anim
-    val displacement = anim.current - anim.to_value
-    val spring_force = 0.0 - anim.config.stiffness * displacement
-    val damping_force = 0.0 - anim.config.damping * anim.velocity
-    val acceleration = (spring_force + damping_force) / anim.config.mass
-    val new_velocity = anim.velocity + acceleration * dt
-    val new_current = anim.current + new_velocity * dt
+    val m = anim.config.mass
+    val k = anim.config.stiffness
+    val c = anim.config.damping
     val new_elapsed = anim.elapsed + dt
-    val at_rest = spring_is_at_rest_values(new_current, anim.to_value, new_velocity)
+    if m <= 0.0 or k <= 0.0:
+        return SpringAnimation(
+            config: anim.config,
+            from_value: anim.from_value,
+            to_value: anim.to_value,
+            velocity: 0.0,
+            current: anim.to_value,
+            elapsed: new_elapsed,
+            is_complete: true
+        )
+
+    val y0 = anim.current - anim.to_value
+    val v0 = anim.velocity
+    val omega0 = _sp_sqrt_f64(k / m)
+    val safe_c = if c < 0.0: 0.0 else: c
+    val zeta = safe_c / (2.0 * m * omega0)
+
+    var y_next = 0.0
+    var v_next = 0.0
+
+    if zeta < 1.0 - _SPRING_CRITICAL_EPS:
+        val alpha = zeta * omega0
+        val omega_d = omega0 * _sp_sqrt_f64(1.0 - zeta * zeta)
+        val env = _sp_exp_f64(0.0 - alpha * dt)
+        val a_coeff = y0
+        val b_coeff = (v0 + alpha * y0) / omega_d
+        val (sin_wd, cos_wd) = _sp_sin_cos_pair(omega_d * dt)
+        y_next = env * (a_coeff * cos_wd + b_coeff * sin_wd)
+        v_next = env * ((b_coeff * omega_d - alpha * a_coeff) * cos_wd - (a_coeff * omega_d + alpha * b_coeff) * sin_wd)
+    elif zeta <= 1.0 + _SPRING_CRITICAL_EPS:
+        val env = _sp_exp_f64(0.0 - omega0 * dt)
+        val c_coeff = v0 + omega0 * y0
+        y_next = env * (y0 + c_coeff * dt)
+        v_next = env * (v0 - omega0 * c_coeff * dt)
+    else:
+        val sq = _sp_sqrt_f64(zeta * zeta - 1.0)
+        val gamma = omega0 * sq
+        val r2 = (0.0 - omega0) * (zeta + sq)
+        val r1 = (omega0 * omega0) / r2
+        val c1 = (v0 - r2 * y0) / (2.0 * gamma)
+        val c2 = y0 - c1
+        val e1 = _sp_exp_f64(r1 * dt)
+        val e2 = _sp_exp_f64(r2 * dt)
+        y_next = c1 * e1 + c2 * e2
+        v_next = c1 * r1 * e1 + c2 * r2 * e2
+
+    val new_current = anim.to_value + y_next
+    val at_rest = spring_is_at_rest_values(new_current, anim.to_value, v_next)
     if at_rest:
         return SpringAnimation(
             config: anim.config,
@@ -39,9 +291,47 @@ fn spring_step(anim: SpringAnimation, dt: f64) -> SpringAnimation:
         config: anim.config,
         from_value: anim.from_value,
         to_value: anim.to_value,
-        velocity: new_velocity,
+        velocity: v_next,
         current: new_current,
         elapsed: new_elapsed,
+        is_complete: false
+    )
+
+fn spring_step_with_motion_policy(anim: SpringAnimation, dt: f64, reduced_motion: bool) -> SpringAnimation:
+    if reduced_motion:
+        if anim.is_complete or dt <= 0.0:
+            return anim
+        return SpringAnimation(
+            config: anim.config,
+            from_value: anim.from_value,
+            to_value: anim.to_value,
+            velocity: 0.0,
+            current: anim.to_value,
+            elapsed: anim.elapsed + dt,
+            is_complete: true
+        )
+    spring_step(anim, dt)
+
+fn spring_retarget(anim: SpringAnimation, new_to: f64) -> SpringAnimation:
+    """Retarget a spring animation while preserving instantaneous position and velocity."""
+    val at_rest = spring_is_at_rest_values(anim.current, new_to, anim.velocity)
+    if at_rest:
+        return SpringAnimation(
+            config: anim.config,
+            from_value: anim.current,
+            to_value: new_to,
+            velocity: 0.0,
+            current: new_to,
+            elapsed: anim.elapsed,
+            is_complete: true
+        )
+    SpringAnimation(
+        config: anim.config,
+        from_value: anim.current,
+        to_value: new_to,
+        velocity: anim.velocity,
+        current: anim.current,
+        elapsed: anim.elapsed,
         is_complete: false
     )
 
@@ -51,10 +341,9 @@ fn spring_is_at_rest(anim: SpringAnimation) -> bool:
     spring_is_at_rest_values(anim.current, anim.to_value, anim.velocity)
 
 fn spring_is_at_rest_values(current: f64, target: f64, velocity: f64) -> bool:
-    val displacement = current - target
-    val abs_disp = if displacement < 0.0: 0.0 - displacement else: displacement
-    val abs_vel = if velocity < 0.0: 0.0 - velocity else: velocity
-    abs_disp < 0.001 and abs_vel < 0.001
+    val abs_disp = _sp_abs_f64(current - target)
+    val abs_vel = _sp_abs_f64(velocity)
+    abs_disp < 1.0e-5 and abs_vel < 1.0e-5
 
 fn spring_progress(anim: SpringAnimation) -> f64:
     """Compute normalized progress (0.0 to ~1.0) of the animation.
@@ -67,3 +356,8 @@ fn spring_progress(anim: SpringAnimation) -> f64:
     if range == 0.0:
         return 1.0
     (anim.current - anim.from_value) / range
+
+export SpringConfig, SpringAnimation
+export spring_step, spring_step_with_motion_policy, spring_retarget
+export spring_is_at_rest, spring_is_at_rest_values, spring_progress
+export spring_exp_f64, spring_sin_f64, spring_cos_f64, spring_sqrt_f64

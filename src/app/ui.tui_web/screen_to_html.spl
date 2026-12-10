@@ -6,6 +6,7 @@
 # into inline CSS.
 
 use common.string_builder.{StringBuilder}
+use nogc_sync_mut.ui.theme_package.{resolve_theme_alias, theme_package_color_bg, theme_package_color_fg}
 
 val ESC_CHAR: text = "\u{001b}"
 
@@ -164,6 +165,8 @@ fn _escape_html(input: text) -> text:
             sb.push("&gt;")
         elif ch == "\"":
             sb.push("&quot;")
+        elif ch == "'":
+            sb.push("&#39;")
         else:
             sb.push(ch)
     return sb.to_text()
@@ -219,9 +222,10 @@ struct _StyleState:
     fg: text
     bg: text
     is_bold: bool
+    is_dim: bool
 
 fn _default_style() -> _StyleState:
-    return _StyleState(fg: "", bg: "", is_bold: false)
+    return _StyleState(fg: "", bg: "", is_bold: false, is_dim: false)
 
 fn _style_to_span_open(state: _StyleState) -> text:
     """Generate an opening <span> tag from current style state.
@@ -229,7 +233,8 @@ fn _style_to_span_open(state: _StyleState) -> text:
     val has_fg = state.fg != ""
     val has_bg = state.bg != ""
     val has_bold = state.is_bold
-    if not has_fg and not has_bg and not has_bold:
+    val has_dim = state.is_dim
+    if not has_fg and not has_bg and not has_bold and not has_dim:
         return ""
     var css = ""
     if has_fg:
@@ -242,6 +247,10 @@ fn _style_to_span_open(state: _StyleState) -> text:
         if css != "":
             css = "{css};"
         css = "{css}font-weight:bold"
+    if has_dim:
+        if css != "":
+            css = "{css};"
+        css = "{css}opacity:0.68"
     return "<span style=\"{css}\">"
 
 fn _styles_equal(a: _StyleState, b: _StyleState) -> bool:
@@ -252,11 +261,19 @@ fn _styles_equal(a: _StyleState, b: _StyleState) -> bool:
         return false
     if a.is_bold != b.is_bold:
         return false
+    if a.is_dim != b.is_dim:
+        return false
     return true
 
 # =========================================================================
 # Main Converter
 # =========================================================================
+
+fn _argb_to_hex6(argb: u32) -> text:
+    val r = ((argb >> 16) & 0xFFu32) as i32
+    val g = ((argb >> 8) & 0xFFu32) as i32
+    val b = (argb & 0xFFu32) as i32
+    return _rgb_to_hex(r, g, b)
 
 fn screen_to_html(rendered: text) -> text:
     """Convert Screen.render() output text (with ANSI escape sequences)
@@ -268,6 +285,27 @@ fn screen_to_html(rendered: text) -> text:
 
     The output is wrapped in a <pre> block styled for dark-background
     monospace display."""
+    return _render_ansi_to_html(rendered, "#1e1e1e", "#d4d4d4")
+
+fn screen_to_html_themed(rendered: text, theme: text) -> text:
+    """Convert Screen.render() output text into HTML wrapped in theme-accurate canvas colors."""
+    val resolved = resolve_theme_alias(theme)
+    val t = theme.lower()
+    val r_low = resolved.lower()
+    val is_light = (t == "light" or t == "glass_light" or t == "ios_light"
+        or t == "fluid_light" or t == "liquid_light" or t == "liquid" or t == "fluid"
+        or r_low == "fluid_light" or r_low == "liquid_light")
+    var bg_u32 = theme_package_color_bg(resolved)
+    var fg_u32 = theme_package_color_fg(resolved)
+    if is_light and bg_u32 == 0xFF0E0E10u32:
+        bg_u32 = 0xFFEEF3FAu32
+        fg_u32 = 0xFF091326u32
+    elif (t == "liquid_dark" or r_low == "liquid_dark") and bg_u32 == 0xFF0E0E10u32:
+        bg_u32 = 0xFF060A14u32
+        fg_u32 = 0xFFF2F7FFu32
+    return _render_ansi_to_html(rendered, _argb_to_hex6(bg_u32), _argb_to_hex6(fg_u32))
+
+fn _render_ansi_to_html(rendered: text, canvas_bg_hex: text, canvas_fg_hex: text) -> text:
 
     var sb_html = StringBuilder.new()
     var style = _default_style()
@@ -360,7 +398,7 @@ fn screen_to_html(rendered: text) -> text:
         sb_html.push("</span>")
 
     val html = sb_html.to_text()
-    val wrapper_open = "<pre class=\"tui-screen\" style=\"font-family:monospace;background:#1e1e1e;color:#d4d4d4;padding:8px;margin:0;line-height:1.2;\">"
+    val wrapper_open = "<pre class=\"tui-screen\" style=\"font-family:monospace;background:{canvas_bg_hex};color:{canvas_fg_hex};padding:8px;margin:0;line-height:1.2;\">"
     val wrapper_close = "</pre>"
     return "{wrapper_open}{html}{wrapper_close}"
 
@@ -381,6 +419,7 @@ fn _apply_sgr(param_str: text, current: _StyleState) -> _StyleState:
     var fg = current.fg
     var bg = current.bg
     var is_bold = current.is_bold
+    var is_dim = current.is_dim
     var idx = 0
 
     while idx < parts.len():
@@ -391,12 +430,17 @@ fn _apply_sgr(param_str: text, current: _StyleState) -> _StyleState:
             fg = ""
             bg = ""
             is_bold = false
+            is_dim = false
         elif code == 1:
             # Bold
             is_bold = true
         elif code == 2:
-            # Dim — treat as no-op for HTML (no standard dim in CSS)
-            pass_dn
+            # Dim -> translucent CSS opacity
+            is_dim = true
+        elif code == 22:
+            # Normal intensity clears bold and dim
+            is_bold = false
+            is_dim = false
         elif code >= 30 and code <= 37:
             # Basic foreground color
             fg = _basic_fg_to_css(code)
@@ -482,4 +526,4 @@ fn _apply_sgr(param_str: text, current: _StyleState) -> _StyleState:
 
         idx = idx + 1
 
-    return _StyleState(fg: fg, bg: bg, is_bold: is_bold)
+    return _StyleState(fg: fg, bg: bg, is_bold: is_bold, is_dim: is_dim)

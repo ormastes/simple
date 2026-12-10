@@ -1124,7 +1124,12 @@ impl RenderBackend for SoftwareBackend:
     me draw_rounded_rect_outline(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32, thickness: i32):
         if w <= 0 or h <= 0 or thickness <= 0:
             return
+        val ca = color_a(color)
+        if ca == 0:
+            return
         var r = radius
+        if r < 0:
+            r = 0
         if r > w / 2:
             r = w / 2
         if r > h / 2:
@@ -1132,17 +1137,29 @@ impl RenderBackend for SoftwareBackend:
         var t = thickness
         if t > r + 1:
             t = r + 1
+        val use_blend = ca < 255
         var off = 0
         while off < t:
-            self.sw_hline(x + r, y + off, w - 2 * r, color)
-            self.sw_hline(x + r, y + h - 1 - off, w - 2 * r, color)
-            self.sw_vline(x + off, y + r, h - 2 * r, color)
-            self.sw_vline(x + w - 1 - off, y + r, h - 2 * r, color)
-            self.sw_corner_arc(x + r, y + r, r - off, color, -1, -1)
-            self.sw_corner_arc(x + w - 1 - r, y + r, r - off, color, 1, -1)
-            self.sw_corner_arc(x + r, y + h - 1 - r, r - off, color, -1, 1)
-            self.sw_corner_arc(x + w - 1 - r, y + h - 1 - r, r - off, color, 1, 1)
+            if w - 2 * r > 0:
+                if use_blend:
+                    self.sw_hline_blend(x + r, y + off, w - 2 * r, color)
+                    self.sw_hline_blend(x + r, y + h - 1 - off, w - 2 * r, color)
+                else:
+                    self.sw_hline(x + r, y + off, w - 2 * r, color)
+                    self.sw_hline(x + r, y + h - 1 - off, w - 2 * r, color)
+            if h - 2 * r > 0:
+                if use_blend:
+                    self.sw_vline_blend(x + off, y + r, h - 2 * r, color)
+                    self.sw_vline_blend(x + w - 1 - off, y + r, h - 2 * r, color)
+                else:
+                    self.sw_vline(x + off, y + r, h - 2 * r, color)
+                    self.sw_vline(x + w - 1 - off, y + r, h - 2 * r, color)
             off = off + 1
+        if r > 0:
+            self.sw_corner_arc_aa(x + r, y + r, r, t, color, -1, -1)
+            self.sw_corner_arc_aa(x + w - 1 - r, y + r, r, t, color, 1, -1)
+            self.sw_corner_arc_aa(x + r, y + h - 1 - r, r, t, color, -1, 1)
+            self.sw_corner_arc_aa(x + w - 1 - r, y + h - 1 - r, r, t, color, 1, 1)
 
     me draw_gradient_rect_h(x: i32, y: i32, w: i32, h: i32, left_color: u32, right_color: u32):
         if w <= 0 or h <= 0:
@@ -2552,6 +2569,12 @@ impl SoftwareBackend:
             self.sw_set_pixel(x, y + i, color)
             i = i + 1
 
+    me sw_vline_blend(x: i32, y: i32, length: i32, color: u32):
+        var i = 0
+        while i < length:
+            self.sw_set_pixel_blend(x, y + i, color, true)
+            i = i + 1
+
     me sw_bresenham(x1: i32, y1: i32, x2: i32, y2: i32, color: u32):
         var dx = x2 - x1
         var dy = y2 - y1
@@ -2579,18 +2602,73 @@ impl SoftwareBackend:
                 cy = cy + sy
 
     me sw_corner_arc(cx: i32, cy: i32, r: i32, color: u32, sx: i32, sy: i32):
-        var px = r
-        var py = 0
-        var d = 1 - r
-        while px >= py:
-            self.sw_set_pixel(cx + px * sx, cy + py * sy, color)
-            self.sw_set_pixel(cx + py * sx, cy + px * sy, color)
-            py = py + 1
-            if d <= 0:
-                d = d + 2 * py + 1
-            else:
-                px = px - 1
-                d = d + 2 * py - 2 * px + 1
+        self.sw_corner_arc_aa(cx, cy, r, 1, color, sx, sy)
+
+    me sw_corner_arc_aa(cx: i32, cy: i32, r_outer: i32, thickness: i32, color: u32, sx: i32, sy: i32):
+        val ca = color_a(color)
+        if ca == 0 or r_outer <= 0 or thickness <= 0:
+            return
+        val cr = color_r(color)
+        val cg = color_g(color)
+        val cb = color_b(color)
+        val r_in = if r_outer > thickness: r_outer - thickness else: 0
+        # 4x4 subpixel supersampling in Q2 (unit = 4 subpixels per pixel).
+        # Outer boundary at (r_outer + 0.5) * 4 = r_outer * 4 + 2,
+        # inner boundary at (r_in + 0.5 - 1.0) * 4 = r_in * 4 - 2 (clamped >= 0).
+        val ro4: i64 = (r_outer as i64) * 4 + 2
+        val ri4_raw: i64 = (r_in as i64) * 4 - 2
+        val ri4: i64 = if ri4_raw > 0: ri4_raw else: 0
+        val ro2: i64 = ro4 * ro4
+        val ri2: i64 = ri4 * ri4
+        val use_squircle = r_outer >= 16 and r_outer <= 200
+        val ro_p4: i64 = ro2 * ro2
+        val ri_p4: i64 = ri2 * ri2
+        val lim: i32 = r_outer + 1
+        var dy: i32 = 1
+        while dy <= lim:
+            var dx: i32 = 1
+            while dx <= lim:
+                # Coarse bounding reject before 4x4 subpixel loop
+                val dmin_x: i64 = (dx as i64) * 4 - 2
+                val dmin_y: i64 = (dy as i64) * 4 - 2
+                val dmax_x: i64 = (dx as i64) * 4 + 2
+                val dmax_y: i64 = (dy as i64) * 4 + 2
+                var in_band = false
+                if use_squircle:
+                    val min_d4: i64 = (dmin_x * dmin_x) * (dmin_x * dmin_x) + (dmin_y * dmin_y) * (dmin_y * dmin_y)
+                    val max_d4: i64 = (dmax_x * dmax_x) * (dmax_x * dmax_x) + (dmax_y * dmax_y) * (dmax_y * dmax_y)
+                    in_band = max_d4 >= ri_p4 and min_d4 <= ro_p4
+                else:
+                    val min_d2: i64 = dmin_x * dmin_x + dmin_y * dmin_y
+                    val max_d2: i64 = dmax_x * dmax_x + dmax_y * dmax_y
+                    in_band = max_d2 >= ri2 and min_d2 <= ro2
+                if in_band:
+                    var hits: i32 = 0
+                    var sub_y: i32 = 0
+                    while sub_y < 4:
+                        val sy4: i64 = (dy as i64) * 4 - 2 + (sub_y as i64)
+                        val sy4_sq: i64 = sy4 * sy4
+                        val sy4_p4: i64 = sy4_sq * sy4_sq
+                        var sub_x: i32 = 0
+                        while sub_x < 4:
+                            val sx4: i64 = (dx as i64) * 4 - 2 + (sub_x as i64)
+                            val sx4_sq: i64 = sx4 * sx4
+                            if use_squircle:
+                                val d4: i64 = sx4_sq * sx4_sq + sy4_p4
+                                if d4 >= ri_p4 and d4 <= ro_p4:
+                                    hits = hits + 1
+                            else:
+                                val d2: i64 = sx4_sq + sy4_sq
+                                if d2 >= ri2 and d2 <= ro2:
+                                    hits = hits + 1
+                            sub_x = sub_x + 1
+                        sub_y = sub_y + 1
+                    if hits > 0:
+                        val eff_a = (ca * hits + 8) / 16
+                        if eff_a > 0:
+                            self.sw_set_pixel_blend(cx + dx * sx, cy + dy * sy, rgba(cr, cg, cb, eff_a), true)
+                dx = dx + 1
+            dy = dy + 1
 
 # ============================================================================
 # Read-only span helpers (no mutation — safe as free functions)

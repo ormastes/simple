@@ -256,23 +256,35 @@ pub fn platform_from_host_triple(triple: text) -> text:
         case "riscv64gc-unknown-freebsd" | "riscv64-unknown-freebsd": "freebsd-riscv64"
         case _: ""
 
+fn _detect_host_os() -> text:
+    val detected = detect_os()
+    if detected != "" and detected != "unknown":
+        return detected
+    val os_env = str_to_lower((env_get("OS") ?? "").trim())
+    if os_env.contains("windows") or (env_get("WINDIR") ?? "").trim() != "" or
+            (env_get("PROCESSOR_ARCHITECTURE") ?? "").trim() != "":
+        return "windows"
+    detected
+
 # GNU tar on a Windows PATH (Git Bash, msys2) reads `C:/...` as a remote host;
 # the system bsdtar takes drive paths.
 pub fn tools_tar_command() -> text:
-    if detect_os() != "windows": return "tar"
+    if _detect_host_os() != "windows": return "tar"
     val root = (env_get("SystemRoot") ?? "C:/Windows").trim().replace("\\", "/")
     val system_tar = root + "/System32/tar.exe"
     if file_exists(system_tar): system_tar else: "tar"
 
 pub fn detect_host_tools_platform() -> Result<text, text>:
-    val os_name = detect_os()
+    val os_name = _detect_host_os()
     var arch_name = "unknown"
     if os_name == "windows":
         val pa = str_to_lower((env_get("PROCESSOR_ARCHITECTURE") ?? "").trim())
         if pa == "amd64" or pa == "x64" or pa == "x86_64": arch_name = "x86_64"
         elif pa == "arm64" or pa == "aarch64": arch_name = "aarch64"
     else:
-        val (out, _, code) = process_run("uname", ["-m"])
+        val uname_res = process_run("uname", ["-m"])
+        val out = uname_res.0
+        val code = uname_res.2
         if code == 0:
             val m = str_to_lower(out.trim())
             if m == "x86_64" or m == "amd64": arch_name = "x86_64"
@@ -307,12 +319,12 @@ pub fn default_tools_repo() -> text:
     DEFAULT_TOOLS_GH_REPO
 
 fn _host_data_dir() -> text:
-    val os_name = detect_os()
+    val os_name = _detect_host_os()
     if os_name == "windows":
-        val appdata = (env_get("APPDATA") ?? "").trim()
+        val appdata = (env_get("APPDATA") ?? "").trim().replace("\\", "/")
         if appdata != "":
             return appdata
-        val home = (env_get("USERPROFILE") ?? env_get("HOME") ?? "").trim()
+        val home = (env_get("USERPROFILE") ?? env_get("HOME") ?? "").trim().replace("\\", "/")
         if home != "":
             return home + "/AppData/Roaming"
         return ""
@@ -330,12 +342,12 @@ fn _host_data_dir() -> text:
     ""
 
 fn _host_cache_dir() -> text:
-    val os_name = detect_os()
+    val os_name = _detect_host_os()
     if os_name == "windows":
-        val local_app = (env_get("LOCALAPPDATA") ?? "").trim()
+        val local_app = (env_get("LOCALAPPDATA") ?? "").trim().replace("\\", "/")
         if local_app != "":
             return local_app
-        val home = (env_get("USERPROFILE") ?? env_get("HOME") ?? "").trim()
+        val home = (env_get("USERPROFILE") ?? env_get("HOME") ?? "").trim().replace("\\", "/")
         if home != "":
             return home + "/AppData/Local"
         return ""
@@ -355,7 +367,7 @@ fn _host_cache_dir() -> text:
 pub fn default_tools_install_dir() -> text:
     val env_dir = (env_get("SIMPLE_TOOL_DIR") ?? "").trim()
     if env_dir != "":
-        val sep = if detect_os() == "windows": ";" else: ":"
+        val sep = if _detect_host_os() == "windows": ";" else: ":"
         val parts = env_dir.split(sep)
         if parts.len() > 0 and parts[0].trim() != "":
             return parts[0].trim()
@@ -367,7 +379,7 @@ pub fn default_tools_install_dir() -> text:
 pub fn default_plugins_install_dir() -> text:
     val env_dir = (env_get("SIMPLE_PLUGIN_DIR") ?? "").trim()
     if env_dir != "":
-        val sep = if detect_os() == "windows": ";" else: ":"
+        val sep = if _detect_host_os() == "windows": ";" else: ":"
         val parts = env_dir.split(sep)
         if parts.len() > 0 and parts[0].trim() != "":
             return parts[0].trim()
@@ -379,7 +391,7 @@ pub fn default_plugins_install_dir() -> text:
 pub fn default_simple_install_dir() -> text:
     val env_dir = (env_get("SIMPLE_BIN_DIR") ?? "").trim()
     if env_dir != "":
-        val sep = if detect_os() == "windows": ";" else: ":"
+        val sep = if _detect_host_os() == "windows": ";" else: ":"
         val parts = env_dir.split(sep)
         if parts.len() > 0 and parts[0].trim() != "":
             return parts[0].trim()
@@ -391,7 +403,7 @@ pub fn default_simple_install_dir() -> text:
 pub fn default_libs_install_dir() -> text:
     val env_dir = (env_get("SIMPLE_LIBS_DIR") ?? "").trim()
     if env_dir != "":
-        val sep = if detect_os() == "windows": ";" else: ":"
+        val sep = if _detect_host_os() == "windows": ";" else: ":"
         val parts = env_dir.split(sep)
         if parts.len() > 0 and parts[0].trim() != "":
             return parts[0].trim()
@@ -418,10 +430,27 @@ fn _parse_nonneg_int(s: text) -> i64:
         acc = acc * 10 + (b - 48)
     acc
 
+fn _find_str_idx(s: text, sub: text) -> i64:
+    val parts = s.split(sub)
+    if parts.len() <= 1:
+        return -1
+    for p in parts:
+        return p.byte_len()
+    -1
+
+fn _rfind_str_idx(s: text, sub: text) -> i64:
+    val parts = s.split(sub)
+    if parts.len() <= 1:
+        return -1
+    var last_part = ""
+    for p in parts:
+        last_part = p
+    s.byte_len() - last_part.byte_len() - sub.byte_len()
+
 # Parse version key as (major, minor, patch, is_stable(1/0), rc_num, suffix_num)
 fn _tools_version_sort_key(tag: text) -> [i64]:
     val ver = tools_version_from_tag(tag)
-    val dash = ver.index_of("-")
+    val dash = _find_str_idx(ver, "-")
     val core = if dash >= 0: ver.substring(0, dash) else: ver
     val prerelease = if dash >= 0: ver.substring(dash + 1) else: ""
     val core_parts = core.split(".")
@@ -498,7 +527,7 @@ pub fn parse_sha256_sidecar(content: text, expected_filename: text) -> Result<te
     Ok(digest)
 
 fn _parse_certutil_sha256(output: text) -> Result<text, text>:
-    for raw in output.split("\n"):
+    for raw in output.replace("\r\n", "\n").split("\n"):
         val compact = str_to_lower(raw.trim().replace(" ", "").replace("\r", ""))
         if sha256_lower_hex_valid(compact):
             return Ok(compact)
@@ -509,26 +538,26 @@ pub fn compute_file_sha256(path: text) -> Result<text, text>:
         return Err("Cannot hash missing file: {path}")
     # Fast native OS digest tools handle multi-megabyte tool archives without
     # pure-Simple byte-loop overhead; fall back to pure-Simple SHA-256.
-    if detect_os() == "windows":
+    if _detect_host_os() == "windows":
         val win_path = path.replace("/", "\\")
-        val (out_win, _, code_win) = process_run("certutil", ["-hashfile", win_path, "SHA256"])
-        if code_win == 0:
-            match _parse_certutil_sha256(out_win):
+        val cu_res = process_run("certutil", ["-hashfile", win_path, "SHA256"])
+        if cu_res.2 == 0:
+            match _parse_certutil_sha256(cu_res.0):
                 case Ok(d): return Ok(d)
                 case Err(_): ()
-    val (out1, _, code1) = process_run("sha256sum", [path])
-    if code1 == 0:
-        match parse_sha256_sidecar(out1, ""):
+    val r1 = process_run("sha256sum", [path])
+    if r1.2 == 0:
+        match parse_sha256_sidecar(r1.0, ""):
             case Ok(d): return Ok(d)
             case Err(_): ()
-    val (out2, _, code2) = process_run("shasum", ["-a", "256", path])
-    if code2 == 0:
-        match parse_sha256_sidecar(out2, ""):
+    val r2 = process_run("shasum", ["-a", "256", path])
+    if r2.2 == 0:
+        match parse_sha256_sidecar(r2.0, ""):
             case Ok(d): return Ok(d)
             case Err(_): ()
-    val (out3, _, code3) = process_run("sha256", ["-q", path])
-    if code3 == 0:
-        val d = str_to_lower(out3.trim())
+    val r3 = process_run("sha256", ["-q", path])
+    if r3.2 == 0:
+        val d = str_to_lower(r3.0.trim())
         if sha256_lower_hex_valid(d):
             return Ok(d)
     val bytes = file_read_regular_no_follow_bounded_bytes(path, 536870912)?
@@ -557,7 +586,7 @@ pub fn validate_tar_listing(listing: text) -> Result<[text], text>:
 
 fn _basename_of(path: text) -> text:
     val norm = path.replace("\\", "/")
-    val slash = norm.rfind("/")
+    val slash = _rfind_str_idx(norm, "/")
     if slash < 0:
         return norm
     norm.substring(slash + 1)
@@ -634,25 +663,39 @@ pub fn list_github_tools_releases(
     val bounded_limit = if limit < 1: 20 elif limit > 100: 100 else: limit
     val endpoint = "repos/{clean_repo}/releases?per_page={bounded_limit}"
     val gh_cmd = _gh_binary(github_cli)
-    val (gh_out, gh_err, gh_code) = process_run_bounded(gh_cmd,
+    val gh_res = process_run_bounded(gh_cmd,
         ["api", "--hostname", "github.com", "--method", "GET", endpoint], 30000, 4194304)
+    val gh_out = gh_res.0
+    val gh_err = gh_res.1
+    val gh_code = gh_res.2
     if gh_code == 0:
         return _parse_github_releases_json(gh_out, norm_bundle, channel_mode)
     if github_cli.trim() != "":
         val detail = if gh_err.trim() != "": gh_err.trim() else: "exit {gh_code}"
         return Err("GitHub CLI '{gh_cmd}' failed querying {clean_repo} releases: {detail}")
     val api_url = "https://api.github.com/{endpoint}"
-    val (curl_out, curl_err, curl_code) = process_run_bounded("curl",
+    val curl_res = process_run_bounded("curl",
         ["-fsSL", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: simple-pkg-tools", api_url],
         30000, 4194304)
+    val curl_out = curl_res.0
+    val curl_err = curl_res.1
+    val curl_code = curl_res.2
     if curl_code != 0:
         val detail = if curl_err.trim() != "": curl_err.trim() else: "exit {curl_code}"
         return Err("Failed to query GitHub releases for {clean_repo} via gh and curl: {detail}")
     _parse_github_releases_json(curl_out, norm_bundle, channel_mode)
 
+pub fn platform_fallback_candidates(platform: text) -> [text]:
+    val clean = str_to_lower(platform.trim())
+    match clean:
+        case "windows-x86_64": ["windows-x86_64", "windows-x86_64-msvc"]
+        case "windows-x86_64-msvc": ["windows-x86_64-msvc", "windows-x86_64"]
+        case _: [clean]
+
 fn _platform_fallback_candidates_for_bundle(bundle: text, platform: text) -> [text]:
+    val clean = str_to_lower(platform.trim())
     var out: [text] = []
-    match platform:
+    match clean:
         case "windows-x86_64":
             out.push("windows-x86_64")
             out.push("windows-x86_64-msvc")
@@ -664,7 +707,7 @@ fn _platform_fallback_candidates_for_bundle(bundle: text, platform: text) -> [te
                 out.push("x86_64-pc-windows-msvc")
             out.push("windows-x86_64")
         case _:
-            out.push(platform)
+            out.push(clean)
     if bundle == "libs" and not out.contains("noarch"):
         out.push("noarch")
     out
@@ -685,6 +728,26 @@ pub fn release_matching_host_asset(
         if entry.assets.contains(cand_asset):
             return cand_asset
     ""
+
+pub fn match_tools_release_asset(
+    entry: GithubToolsReleaseEntry,
+    bundle: text,
+    platform: text,
+    variant: text = "release"
+) -> text:
+    release_matching_host_asset(entry, bundle, platform, variant)
+
+pub fn available_tools_bundle_apps(bundle: text) -> [text]:
+    val clean = str_to_lower(bundle.trim())
+    if clean == "mcp":
+        return ["simple_mcp_server", "simple_lsp_mcp_server", "serial_mcp", "t32_mcp", "t32_lsp_mcp"]
+    if clean == "backends" or clean == "plugin" or clean == "plugins":
+        return ["libsimple_cranelift_backend", "libsimple_llvm_backend"]
+    if clean == "simple" or clean == "compiler":
+        return ["simple"]
+    if clean == "libs" or clean == "lib" or clean == "stdlib":
+        return ["simple_common", "simple_nogc_sync_mut", "simple_gc_async_mut"]
+    ["devhub", "caret", "caret_suite", "cs", "smux", "ide", "editor", "svim", "spm"]
 
 pub fn select_tools_release_from_entries(
     entries: [GithubToolsReleaseEntry],
@@ -755,16 +818,20 @@ pub fn select_tools_release_from_entries(
 fn _download_github_asset(repo: text, tag: text, asset_name: text, dest_dir: text, github_cli: text) -> Result<text, text>:
     val dest_path = dest_dir + "/" + asset_name
     val gh_cmd = _gh_binary(github_cli)
-    val (_, gh_err, gh_code) = process_run(gh_cmd,
+    val gh_dl = process_run(gh_cmd,
         ["release", "download", tag, "--repo", repo, "--pattern", asset_name, "--dir", dest_dir, "--clobber"])
+    val gh_err = gh_dl.1
+    val gh_code = gh_dl.2
     if gh_code == 0 and file_exists(dest_path):
         return Ok(dest_path)
     if github_cli.trim() != "":
         val detail = if gh_err.trim() != "": gh_err.trim() else: "exit {gh_code}"
         return Err("GitHub CLI '{gh_cmd}' failed downloading '{asset_name}' from {repo}@{tag}: {detail}")
     val url = tools_github_download_url(repo, tag, asset_name)?
-    val (_, curl_err, curl_code) = process_run("curl",
+    val curl_dl = process_run("curl",
         ["-fsSL", "--retry", "3", "-o", dest_path, url])
+    val curl_err = curl_dl.1
+    val curl_code = curl_dl.2
     if curl_code != 0 or not file_exists(dest_path):
         val detail = if curl_err.trim() != "": curl_err.trim() else: "exit {curl_code}"
         return Err("Failed downloading '{asset_name}' from {url}: {detail}")
@@ -880,7 +947,7 @@ fn _tool_entry_stem(filename: text, bundle: text, is_win_target: bool) -> text:
         return filename.substring(0, total_bytes - 4)
     if lower.ends_with(".a") and total_bytes > 2:
         return filename.substring(0, total_bytes - 2)
-    if is_win_target and filename.ends_with(".exe") and total_bytes > 4:
+    if is_win_target and lower.ends_with(".exe") and total_bytes > 4:
         return filename.substring(0, total_bytes - 4)
     filename
 
@@ -916,12 +983,12 @@ fn _install_single_staged_entry(src_path: text, entry_name: text, dst_dir: text,
     file_delete(tmp_dst)
     if not file_copy(src_path, tmp_dst):
         return Err("Failed staging artifact '{entry_name}' into '{dst_dir}'")
-    if set_exec and detect_os() != "windows":
-        val (_, _, chmod_code) = process_run("chmod", ["+x", tmp_dst])
-        if chmod_code != 0:
+    if set_exec and _detect_host_os() != "windows":
+        val chmod_res = process_run("chmod", ["+x", tmp_dst])
+        if chmod_res.2 != 0:
             file_delete(tmp_dst)
             return Err("Failed setting executable mode on '{entry_name}'")
-    if detect_os() == "windows" and file_exists(final_dst):
+    if _detect_host_os() == "windows" and file_exists(final_dst):
         file_delete(final_dst)
     if not file_rename(tmp_dst, final_dst):
         file_delete(tmp_dst)
@@ -1009,16 +1076,18 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
         resolved_ver = if req.version.trim() != "": req.version.trim() else: tools_version_from_tag(resolved_tag)
         archive_url = "file://" + archive_path
     else:
-        val (tag, ver, asset) = if req.tag.trim() != "" and req.dry_run:
+        if req.tag.trim() != "" and req.dry_run:
             val t = validate_gh_tools_tag(req.tag)?
             val v = tools_version_from_tag(t)
-            (t, v, tools_archive_name(bundle, v, platform, variant))
+            resolved_tag = t
+            resolved_ver = v
+            asset_name = tools_archive_name(bundle, v, platform, variant)
         else:
             val releases = list_github_tools_releases(repo, 50, req.github_cli, bundle, req.channel_mode)?
-            select_tools_release_from_entries(releases, req.tag, req.version, bundle, platform, variant, req.channel_mode)?
-        resolved_tag = tag
-        resolved_ver = ver
-        asset_name = asset
+            val picked = select_tools_release_from_entries(releases, req.tag, req.version, bundle, platform, variant, req.channel_mode)?
+            resolved_tag = picked.0
+            resolved_ver = picked.1
+            asset_name = picked.2
         archive_url = tools_github_download_url(repo, resolved_tag, asset_name)?
 
         if req.dry_run:
@@ -1092,7 +1161,10 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
     val tar_cmd = tools_tar_command()
     val list_timeout_ms: i64 = if bundle == "simple" or bundle == "libs": 120000 else: 30000
     val list_max_bytes: i64 = if bundle == "simple" or bundle == "libs": 16777216 else: 1048576
-    val (list_out, list_err, list_code) = process_run_bounded(tar_cmd, ["-tzf", archive_path], list_timeout_ms, list_max_bytes)
+    val list_res = process_run_bounded(tar_cmd, ["-tzf", archive_path], list_timeout_ms, list_max_bytes)
+    val list_out = list_res.0
+    val list_err = list_res.1
+    val list_code = list_res.2
     if list_code != 0:
         val detail = if list_err.trim() != "": list_err.trim() else: "exit {list_code}"
         return Err("Failed listing tools archive '{asset_name}': {detail}")
@@ -1103,7 +1175,9 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
             return Err("Cannot create tools install directory: {install_dir}")
 
     val stage_dir = secure_temp_dir(install_dir, ".simple-tools-stage-")?
-    val (_, extract_err, extract_code) = process_run(tar_cmd, ["-xzf", archive_path, "-C", stage_dir])
+    val extract_res = process_run(tar_cmd, ["-xzf", archive_path, "-C", stage_dir])
+    val extract_err = extract_res.1
+    val extract_code = extract_res.2
     if extract_code != 0:
         dir_remove_all(stage_dir)
         val detail = if extract_err.trim() != "": extract_err.trim() else: "exit {extract_code}"

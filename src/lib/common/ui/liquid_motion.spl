@@ -1,0 +1,299 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Interactive Liquid Glass Motion Engine
+#
+# Provides analytical spring-driven micro-interactions (hover elevation, press
+# compression, calm pointer tilt), sliding pill indicators for tabs/switches,
+# and damped radial hydro ripples. Pure common tier (zero I/O or FFI).
+
+use common.animation.spring.{
+    SpringConfig, SpringAnimation, spring_step_with_motion_policy,
+    spring_retarget, spring_is_at_rest, spring_exp_f64, spring_sin_f64,
+    spring_sqrt_f64
+}
+
+val LIQUID_MAX_TILT_RAD: f64 = 0.12
+val LIQUID_PRESS_SCALE_TARGET: f64 = 0.965
+val _RIPPLE_SPATIAL_K: f64 = 0.095
+val _RIPPLE_SPATIAL_ALPHA: f64 = 0.012
+val _RIPPLE_TEMPORAL_OMEGA: f64 = 14.0
+val _RIPPLE_TEMPORAL_BETA: f64 = 3.6
+
+fn _lm_clamp_f64(v: f64, lo: f64, hi: f64) -> f64:
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    v
+
+fn _lm_clamp_tilt(angle: f64) -> f64:
+    _lm_clamp_f64(angle, 0.0 - LIQUID_MAX_TILT_RAD, LIQUID_MAX_TILT_RAD)
+
+struct LiquidRippleWave:
+    origin_x: i32
+    origin_y: i32
+    elapsed_ms: i32
+    duration_ms: i32
+    amplitude_milli: i32
+    active: bool
+
+fn liquid_ripple_inactive() -> LiquidRippleWave:
+    LiquidRippleWave(
+        origin_x: 0,
+        origin_y: 0,
+        elapsed_ms: 0,
+        duration_ms: 0,
+        amplitude_milli: 0,
+        active: false
+    )
+
+fn liquid_ripple_start(
+    origin_x: i32,
+    origin_y: i32,
+    duration_ms: i32 = 460,
+    amplitude_milli: i32 = 1000
+) -> LiquidRippleWave:
+    """Start an outward damped hydro ripple centered at (origin_x, origin_y)."""
+    if duration_ms <= 0 or amplitude_milli <= 0:
+        return liquid_ripple_inactive()
+    LiquidRippleWave(
+        origin_x: origin_x,
+        origin_y: origin_y,
+        elapsed_ms: 0,
+        duration_ms: duration_ms,
+        amplitude_milli: amplitude_milli,
+        active: true
+    )
+
+fn liquid_ripple_step(wave: LiquidRippleWave, dt_ms: i32) -> LiquidRippleWave:
+    """Advance ripple wave by dt_ms milliseconds, deactivating at duration_ms."""
+    if not wave.active or dt_ms <= 0:
+        return wave
+    val next_elapsed = wave.elapsed_ms + dt_ms
+    if next_elapsed >= wave.duration_ms:
+        return LiquidRippleWave(
+            origin_x: wave.origin_x,
+            origin_y: wave.origin_y,
+            elapsed_ms: wave.duration_ms,
+            duration_ms: wave.duration_ms,
+            amplitude_milli: wave.amplitude_milli,
+            active: false
+        )
+    LiquidRippleWave(
+        origin_x: wave.origin_x,
+        origin_y: wave.origin_y,
+        elapsed_ms: next_elapsed,
+        duration_ms: wave.duration_ms,
+        amplitude_milli: wave.amplitude_milli,
+        active: true
+    )
+
+fn liquid_ripple_displacement_milli(wave: LiquidRippleWave, px: i32, py: i32) -> i32:
+    """Evaluate A * exp(-alpha*r - beta*t) * sin(k*r - omega*t) in milli-units."""
+    if not wave.active or wave.duration_ms <= 0 or wave.amplitude_milli <= 0:
+        return 0
+    val dx = (px - wave.origin_x).to_f64()
+    val dy = (py - wave.origin_y).to_f64()
+    val r = spring_sqrt_f64(dx * dx + dy * dy)
+    val tau = _lm_clamp_f64(wave.elapsed_ms.to_f64() / wave.duration_ms.to_f64(), 0.0, 1.0)
+    val fade = 1.0 - tau
+    val damp = spring_exp_f64(0.0 - _RIPPLE_SPATIAL_ALPHA * r - _RIPPLE_TEMPORAL_BETA * tau)
+    val osc = spring_sin_f64(_RIPPLE_SPATIAL_K * r - _RIPPLE_TEMPORAL_OMEGA * tau)
+    val disp = wave.amplitude_milli.to_f64() * fade * damp * osc
+    val max_amp = wave.amplitude_milli
+    val rounded = if disp >= 0.0: (disp + 0.5).to_i32() else: (disp - 0.5).to_i32()
+    if rounded > max_amp:
+        return max_amp
+    if rounded < 0 - max_amp:
+        return 0 - max_amp
+    rounded
+
+struct LiquidInteractionState:
+    hover_elevation: SpringAnimation
+    press_scale: SpringAnimation
+    tilt_x: SpringAnimation
+    tilt_y: SpringAnimation
+    reduced_motion: bool
+    ripple: LiquidRippleWave
+
+fn liquid_interaction_new(reduced_motion: bool = false) -> LiquidInteractionState:
+    """Construct resting interaction state for a Liquid Glass surface."""
+    val crisp = SpringConfig.liquid_crisp()
+    val press = SpringConfig.liquid_press()
+    LiquidInteractionState(
+        hover_elevation: SpringAnimation.create(crisp, 0.0, 0.0),
+        press_scale: SpringAnimation.create(press, 1.0, 1.0),
+        tilt_x: SpringAnimation.create(crisp, 0.0, 0.0),
+        tilt_y: SpringAnimation.create(crisp, 0.0, 0.0),
+        reduced_motion: reduced_motion,
+        ripple: liquid_ripple_inactive()
+    )
+
+fn liquid_interaction_set_hover(
+    state: LiquidInteractionState,
+    hovered: bool,
+    pointer_nx: f64 = 0.0,
+    pointer_ny: f64 = 0.0
+) -> LiquidInteractionState:
+    """Update hover elevation and calm pointer tilt (clamped to +/-0.12 rad)."""
+    val elev_target = if hovered: 1.0 else: 0.0
+    val tx = if hovered and not state.reduced_motion:
+        _lm_clamp_tilt(pointer_nx * LIQUID_MAX_TILT_RAD)
+    else:
+        0.0
+    val ty = if hovered and not state.reduced_motion:
+        _lm_clamp_tilt(pointer_ny * LIQUID_MAX_TILT_RAD)
+    else:
+        0.0
+    LiquidInteractionState(
+        hover_elevation: spring_retarget(state.hover_elevation, elev_target),
+        press_scale: state.press_scale,
+        tilt_x: spring_retarget(state.tilt_x, tx),
+        tilt_y: spring_retarget(state.tilt_y, ty),
+        reduced_motion: state.reduced_motion,
+        ripple: state.ripple
+    )
+
+fn liquid_interaction_set_tilt(
+    state: LiquidInteractionState,
+    tilt_x_rad: f64,
+    tilt_y_rad: f64
+) -> LiquidInteractionState:
+    """Directly retarget surface tilt angles, calmly clamped to +/-0.12 rad."""
+    val tx = if state.reduced_motion: 0.0 else: _lm_clamp_tilt(tilt_x_rad)
+    val ty = if state.reduced_motion: 0.0 else: _lm_clamp_tilt(tilt_y_rad)
+    LiquidInteractionState(
+        hover_elevation: state.hover_elevation,
+        press_scale: state.press_scale,
+        tilt_x: spring_retarget(state.tilt_x, tx),
+        tilt_y: spring_retarget(state.tilt_y, ty),
+        reduced_motion: state.reduced_motion,
+        ripple: state.ripple
+    )
+
+fn liquid_interaction_set_pressed(state: LiquidInteractionState, pressed: bool) -> LiquidInteractionState:
+    """Retarget press scale between 1.0 (released) and 0.965 (pressed)."""
+    val target_scale = if pressed: LIQUID_PRESS_SCALE_TARGET else: 1.0
+    LiquidInteractionState(
+        hover_elevation: state.hover_elevation,
+        press_scale: spring_retarget(state.press_scale, target_scale),
+        tilt_x: state.tilt_x,
+        tilt_y: state.tilt_y,
+        reduced_motion: state.reduced_motion,
+        ripple: state.ripple
+    )
+
+fn liquid_interaction_trigger_ripple(
+    state: LiquidInteractionState,
+    origin_x: i32,
+    origin_y: i32,
+    duration_ms: i32 = 460,
+    amplitude_milli: i32 = 1000
+) -> LiquidInteractionState:
+    """Trigger an outward hydro ripple wave unless reduced_motion is enabled."""
+    val next_ripple = if state.reduced_motion:
+        liquid_ripple_inactive()
+    else:
+        liquid_ripple_start(origin_x, origin_y, duration_ms, amplitude_milli)
+    LiquidInteractionState(
+        hover_elevation: state.hover_elevation,
+        press_scale: state.press_scale,
+        tilt_x: state.tilt_x,
+        tilt_y: state.tilt_y,
+        reduced_motion: state.reduced_motion,
+        ripple: next_ripple
+    )
+
+fn liquid_interaction_step(state: LiquidInteractionState, dt_sec: f64) -> LiquidInteractionState:
+    """Advance all interaction springs and active ripple wave by dt_sec seconds."""
+    if dt_sec <= 0.0:
+        return state
+    val dt_ms = (dt_sec * 1000.0 + 0.5).to_i32()
+    val next_ripple = if state.reduced_motion:
+        liquid_ripple_inactive()
+    else:
+        liquid_ripple_step(state.ripple, dt_ms)
+    LiquidInteractionState(
+        hover_elevation: spring_step_with_motion_policy(state.hover_elevation, dt_sec, state.reduced_motion),
+        press_scale: spring_step_with_motion_policy(state.press_scale, dt_sec, state.reduced_motion),
+        tilt_x: spring_step_with_motion_policy(state.tilt_x, dt_sec, state.reduced_motion),
+        tilt_y: spring_step_with_motion_policy(state.tilt_y, dt_sec, state.reduced_motion),
+        reduced_motion: state.reduced_motion,
+        ripple: next_ripple
+    )
+
+fn liquid_interaction_is_settled(state: LiquidInteractionState) -> bool:
+    """Return true when all springs are at rest and no ripple is active."""
+    (
+        spring_is_at_rest(state.hover_elevation) and
+        spring_is_at_rest(state.press_scale) and
+        spring_is_at_rest(state.tilt_x) and
+        spring_is_at_rest(state.tilt_y) and
+        not state.ripple.active
+    )
+
+struct LiquidPillIndicator:
+    x: SpringAnimation
+    y: SpringAnimation
+    width: SpringAnimation
+    height: SpringAnimation
+    reduced_motion: bool
+
+fn liquid_pill_new(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    reduced_motion: bool = false
+) -> LiquidPillIndicator:
+    """Create a sliding Liquid Glass tab/switch pill indicator at initial geometry."""
+    val morph = SpringConfig.liquid_morph()
+    LiquidPillIndicator(
+        x: SpringAnimation.create(morph, x, x),
+        y: SpringAnimation.create(morph, y, y),
+        width: SpringAnimation.create(morph, width, width),
+        height: SpringAnimation.create(morph, height, height),
+        reduced_motion: reduced_motion
+    )
+
+fn liquid_pill_retarget(
+    pill: LiquidPillIndicator,
+    new_x: f64,
+    new_y: f64,
+    new_width: f64,
+    new_height: f64
+) -> LiquidPillIndicator:
+    """Retarget pill indicator geometry mid-flight while preserving momentum."""
+    LiquidPillIndicator(
+        x: spring_retarget(pill.x, new_x),
+        y: spring_retarget(pill.y, new_y),
+        width: spring_retarget(pill.width, new_width),
+        height: spring_retarget(pill.height, new_height),
+        reduced_motion: pill.reduced_motion
+    )
+
+fn liquid_pill_step(pill: LiquidPillIndicator, dt_sec: f64) -> LiquidPillIndicator:
+    """Step all pill geometry springs by dt_sec seconds."""
+    if dt_sec <= 0.0:
+        return pill
+    LiquidPillIndicator(
+        x: spring_step_with_motion_policy(pill.x, dt_sec, pill.reduced_motion),
+        y: spring_step_with_motion_policy(pill.y, dt_sec, pill.reduced_motion),
+        width: spring_step_with_motion_policy(pill.width, dt_sec, pill.reduced_motion),
+        height: spring_step_with_motion_policy(pill.height, dt_sec, pill.reduced_motion),
+        reduced_motion: pill.reduced_motion
+    )
+
+fn liquid_pill_is_settled(pill: LiquidPillIndicator) -> bool:
+    """Return true when pill position and size have all reached rest."""
+    (
+        spring_is_at_rest(pill.x) and
+        spring_is_at_rest(pill.y) and
+        spring_is_at_rest(pill.width) and
+        spring_is_at_rest(pill.height)
+    )
+
+export LIQUID_MAX_TILT_RAD, LIQUID_PRESS_SCALE_TARGET
+export LiquidRippleWave, liquid_ripple_inactive, liquid_ripple_start, liquid_ripple_step, liquid_ripple_displacement_milli
+export LiquidInteractionState, liquid_interaction_new, liquid_interaction_set_hover, liquid_interaction_set_tilt
+export liquid_interaction_set_pressed, liquid_interaction_trigger_ripple, liquid_interaction_step, liquid_interaction_is_settled
+export LiquidPillIndicator, liquid_pill_new, liquid_pill_retarget, liquid_pill_step, liquid_pill_is_settled

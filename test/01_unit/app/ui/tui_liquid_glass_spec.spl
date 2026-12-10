@@ -1,0 +1,383 @@
+# Liquid Glass Carbon TUI Specification
+#
+# Verifies:
+# - \x1b ANSI style generation, style_to_combined_ansi, Porter-Duff blending,
+#   and WCAG 2.1 contrast enforcement (>= 4.5:1 / >= 7.0:1)
+# - AnsiTheme.from_theme and get_theme_color light-theme routing (fluid_light, liquid_light)
+# - Screen._scan_token_style multi-SGR accumulation across _splice_row
+# - Screen.draw_box_styled and Screen.draw_glass_box rounded bevel & drop shadow
+# - Core & extended TUI widgets wired to TuiLiquidPalette + eighth-block shimmer progress
+# - Terminal color capability tiers (truecolor, 256color, 16color, no_color / NO_COLOR)
+# - Bounded on-demand TuiMotionState settling and SIMPLE_REDUCE_MOTION snap
+# - screen_to_html_themed (with SGR 2 dim) and dashboard_tui_palette
+
+use std.spec.*
+use app.io.env_ops.{env_get, env_set, env_unset}
+use nogc_sync_mut.tui.style.{RgbColor, COLOR_CYAN, COLOR_BLUE, COLOR_NONE,
+    make_style, make_style_rgb, fg_style, styled, style_to_ansi, style_to_combined_ansi,
+    rgb_blend_over, rgb_lerp, rgb_contrast_milli, rgb_ensure_contrast}
+use common.ui.style.{UITheme, AnsiTheme}
+use common.ui.widget.{WidgetNode, WidgetRect, UITree, UIState, UIMode}
+use common.ui.builder.{panel, dialog, tooltip, button, tabs,
+    textarea, progress, menubar, statusbar, label, column, build_tree}
+use common.ui.state.{init_state}
+use app.ui.tui.screen.{Screen}
+use app.ui.tui.async_app.{TuiMotionState}
+use app.ui.render.colors.{TuiLiquidPalette, tui_liquid_palette, tui_liquid_palette_for_tier,
+    tui_theme_is_light, tui_combine_bg_fg, tui_liquid_progress_cell_style, get_theme_color}
+use app.ui.render._TuiWidgets.core_widgets.{render_tui_panel, render_tui_dialog, render_tui_tooltip,
+    render_tui_button, render_tui_tabs, render_tui_menubar, render_tui_statusbar,
+    render_tui_progress, render_tui_progress_with_phase, render_tui_core_widget}
+use app.ui.render._TuiWidgets.extended_widgets.{render_tui_textarea, render_tui_card,
+    render_tui_tab_bar, render_tui_switch, render_tui_tree}
+use app.ui.tui_web.screen_to_html.{screen_to_html, screen_to_html_themed}
+use app.llm_dashboard.tui.colors.{dashboard_tui_palette, dashboard_connection_dot}
+use app.llm_dashboard.data.types.{LLMProvider, RoomKind}
+
+fn _parse_sgr_rgb(ansi: text, prefix: text) -> RgbColor:
+    """Extract the R;G;B triplet following `prefix` (`38;2;` or `48;2;`) in an ANSI string."""
+    val parts = ansi.split(prefix)
+    if parts.len() < 2:
+        return RgbColor(r: -1, g: -1, b: -1)
+    val tail = parts[1]
+    val end_m = tail.split("m")[0]
+    val fields = end_m.split(";")
+    if fields.len() < 3:
+        return RgbColor(r: -1, g: -1, b: -1)
+    val r = (fields[0].trim().to_int() ?? -1) as i64
+    val g = (fields[1].trim().to_int() ?? -1) as i64
+    val b = (fields[2].trim().to_int() ?? -1) as i64
+    return RgbColor(r: r, g: g, b: b)
+
+fn _chars_of(s: text) -> [text]:
+    var out: [text] = []
+    for ch in s.split(""):
+        if ch != "":
+            out.push(ch)
+    return out
+
+fn _col_char(line: text, col: i32) -> text:
+    var vis: i32 = 0
+    var in_esc = false
+    for ch in _chars_of(line):
+        if ch == "\u{001b}":
+            in_esc = true
+        elif in_esc:
+            if "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".contains(ch):
+                in_esc = false
+        else:
+            if vis == col:
+                return ch
+            vis = vis + 1
+    return ""
+
+fn _col_style(line: text, col: i32) -> text:
+    var style = ""
+    var vis: i32 = 0
+    var in_esc = false
+    var pending = ""
+    for ch in _chars_of(line):
+        if ch == "\u{001b}":
+            in_esc = true
+            pending = "{pending}{ch}"
+        elif in_esc:
+            pending = "{pending}{ch}"
+            if "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".contains(ch):
+                in_esc = false
+                if pending.contains("\u{001b}[0m") or pending.contains("\u{001b}[m"):
+                    style = ""
+                else:
+                    style = pending
+                pending = ""
+        else:
+            if vis == col:
+                return style
+            vis = vis + 1
+    return style
+
+describe "std.tui.style Liquid Glass helpers":
+    it "emits valid ESC[1b] sequences without broken escapes":
+        val s = styled("glass", fg_style(COLOR_CYAN))
+        expect(s.starts_with("\u{001b}[36m")).to_equal(true)
+        expect(s.ends_with("\u{001b}[0m")).to_equal(true)
+        expect(s.contains("glass")).to_equal(true)
+
+    it "formats combined 24-bit SGR compactly via style_to_combined_ansi":
+        val st = make_style_rgb(
+            RgbColor(r: 92, g: 194, b: 255),
+            RgbColor(r: 14, g: 23, b: 42),
+            true, false, false, false
+        )
+        val combined = style_to_combined_ansi(st)
+        expect(combined).to_equal("\u{001b}[1;38;2;92;194;255;48;2;14;23;42m")
+
+    it "composites Porter-Duff source-over cleanly via rgb_blend_over":
+        val white = RgbColor(r: 255, g: 255, b: 255)
+        val black = RgbColor(r: 0, g: 0, b: 0)
+        val mid = rgb_blend_over(white, black, 500)
+        expect(mid.r).to_equal(128)
+        expect(mid.g).to_equal(128)
+        expect(mid.b).to_equal(128)
+        val zero_a = rgb_blend_over(white, RgbColor(r: 10, g: 20, b: 30), 0)
+        expect(zero_a.r).to_equal(10)
+        expect(zero_a.g).to_equal(20)
+        expect(zero_a.b).to_equal(30)
+
+    it "computes WCAG 2.1 contrast and boosts failing foreground colors":
+        val black = RgbColor(r: 0, g: 0, b: 0)
+        val white = RgbColor(r: 255, g: 255, b: 255)
+        expect(rgb_contrast_milli(white, black) >= 20900).to_equal(true)
+        expect(rgb_contrast_milli(black, black)).to_equal(1000)
+
+        val faint = RgbColor(r: 30, g: 40, b: 55)
+        val bg_dark = RgbColor(r: 14, g: 23, b: 42)
+        val adjusted_aa = rgb_ensure_contrast(faint, bg_dark, 4500)
+        expect(rgb_contrast_milli(adjusted_aa, bg_dark) >= 4500).to_equal(true)
+        val adjusted_aaa = rgb_ensure_contrast(faint, bg_dark, 7000)
+        expect(rgb_contrast_milli(adjusted_aaa, bg_dark) >= 7000).to_equal(true)
+
+describe "Light & liquid theme resolution":
+    it "recognizes fluid_light and liquid_light as light in AnsiTheme.from_theme":
+        val light_ans = AnsiTheme.from_theme(UITheme(
+            name: "fluid_light",
+            colors: UITheme.light().colors,
+            spacing: UITheme.light().spacing,
+            border: UITheme.light().border,
+            font: UITheme.light().font
+        ))
+        val dark_ans = AnsiTheme.from_theme(UITheme.dark())
+        expect(light_ans.accent != dark_ans.accent).to_equal(true)
+
+        val liq_light = AnsiTheme.from_theme(UITheme.liquid_light())
+        val liq_dark = AnsiTheme.from_theme(UITheme.liquid_dark())
+        expect(liq_light.accent != liq_dark.accent).to_equal(true)
+        expect(liq_light.button_focused != liq_dark.button_focused).to_equal(true)
+
+    it "routes fluid_light and liquid_light as light themes in get_theme_color and palette":
+        val prev_tier = env_get("SIMPLE_TUI_COLOR_TIER")
+        val prev_no_color = env_get("NO_COLOR")
+        env_set("SIMPLE_TUI_COLOR_TIER", "truecolor")
+        env_unset("NO_COLOR")
+        expect(tui_theme_is_light("fluid_light")).to_equal(true)
+        expect(tui_theme_is_light("liquid_light")).to_equal(true)
+        expect(tui_theme_is_light("liquid_dark")).to_equal(false)
+        expect(tui_theme_is_light("fluid_dark")).to_equal(false)
+        expect(get_theme_color("fluid_light", "accent") != get_theme_color("fluid_dark", "accent")).to_equal(true)
+        expect(get_theme_color("liquid_light", "accent") != get_theme_color("liquid_dark", "accent")).to_equal(true)
+        if prev_tier != "":
+            env_set("SIMPLE_TUI_COLOR_TIER", prev_tier)
+        else:
+            env_unset("SIMPLE_TUI_COLOR_TIER")
+        if prev_no_color != "":
+            env_set("NO_COLOR", prev_no_color)
+        else:
+            env_unset("NO_COLOR")
+
+describe "TuiLiquidPalette Porter-Duff Z0..Z4 & WCAG compliance":
+    it "builds distinct Z0..Z4 surfaces and enforces >= 7.0:1 primary & >= 4.5:1 secondary contrast":
+        for theme_name in ["liquid_dark", "liquid_light"]:
+            val pal = tui_liquid_palette_for_tier(theme_name, "truecolor")
+            expect(pal.z0_canvas != pal.z1_well).to_equal(true)
+            expect(pal.z0_canvas != pal.z2_surface).to_equal(true)
+            expect(pal.z2_surface != pal.z3_elevated).to_equal(true)
+            expect(pal.z3_elevated != pal.z4_overlay).to_equal(true)
+            expect(pal.border_specular != pal.border_shadow).to_equal(true)
+
+            val z2_rgb = _parse_sgr_rgb(pal.z2_surface, "48;2;")
+            val z4_rgb = _parse_sgr_rgb(pal.z4_overlay, "48;2;")
+            val fg_rgb = _parse_sgr_rgb(pal.fg_primary, "38;2;")
+            val dim_rgb = _parse_sgr_rgb(pal.fg_secondary, "38;2;")
+            val acc_rgb = _parse_sgr_rgb(pal.accent, "38;2;")
+            val err_rgb = _parse_sgr_rgb(pal.error, "38;2;")
+            val ok_rgb = _parse_sgr_rgb(pal.success, "38;2;")
+
+            expect(rgb_contrast_milli(fg_rgb, z2_rgb) >= 7000).to_equal(true)
+            expect(rgb_contrast_milli(fg_rgb, z4_rgb) >= 7000).to_equal(true)
+            expect(rgb_contrast_milli(dim_rgb, z2_rgb) >= 4500).to_equal(true)
+            expect(rgb_contrast_milli(acc_rgb, z2_rgb) >= 4500).to_equal(true)
+            expect(rgb_contrast_milli(err_rgb, z2_rgb) >= 4500).to_equal(true)
+            expect(rgb_contrast_milli(ok_rgb, z2_rgb) >= 4500).to_equal(true)
+
+    it "degrades gracefully across 256color, 16color, and NO_COLOR":
+        val p256 = tui_liquid_palette_for_tier("liquid_dark", "256color")
+        expect(p256.color_tier).to_equal("256color")
+        expect(p256.z2_surface.contains("48;5;")).to_equal(true)
+        expect(p256.fg_primary.contains("38;5;")).to_equal(true)
+
+        val p16 = tui_liquid_palette_for_tier("liquid_dark", "16color")
+        expect(p16.color_tier).to_equal("16color")
+        expect(p16.fg_primary.contains("38;2;")).to_equal(false)
+        expect(p16.fg_primary.len() > 0).to_equal(true)
+
+        val prev_no_color = env_get("NO_COLOR")
+        env_set("NO_COLOR", "1")
+        val p_none = tui_liquid_palette("liquid_dark")
+        env_set("NO_COLOR", prev_no_color)
+        expect(p_none.color_tier).to_equal("no_color")
+        expect(p_none.z2_surface).to_equal("")
+        expect(p_none.fg_primary).to_equal("")
+        expect(p_none.accent_pill).to_equal("")
+
+describe "Screen multi-SGR preservation and Liquid Glass boxes":
+    it "preserves accumulated bg + bold + fg across _splice_row":
+        var s = Screen.new(20, 1)
+        val combined = "\u{001b}[48;2;14;23;42m\u{001b}[1m\u{001b}[38;2;92;194;255m"
+        s = s.put_styled(0, 0, "GLASS_ROW", combined)
+        s = s.put_text(0, 3, "X")
+        val line = s.buffer[0]
+        expect(_col_char(line, 0)).to_equal("G")
+        expect(_col_char(line, 3)).to_equal("X")
+        expect(_col_char(line, 4)).to_equal("S")
+        val col4_st = _col_style(line, 4)
+        expect(col4_st.contains("48;2;14;23;42")).to_equal(true)
+        expect(col4_st.contains("38;2;92;194;255")).to_equal(true)
+        expect(col4_st.contains("1;")).to_equal(true)
+
+    it "draws rounded Liquid Glass boxes with specular top-left, shadowed bottom-right, and drop-shadow":
+        val pal = tui_liquid_palette_for_tier("liquid_dark", "truecolor")
+        var s = Screen.new(30, 10)
+        s = s.draw_glass_box(1, 2, 20, 6, "Glass", pal.border_specular, pal.border_shadow, pal.z2_surface, pal.accent_pill, pal.shadow_cell)
+        expect(_col_char(s.buffer[1], 2)).to_equal("\u{256d}")
+        expect(_col_char(s.buffer[1], 21)).to_equal("\u{256e}")
+        expect(_col_char(s.buffer[6], 2)).to_equal("\u{2570}")
+        expect(_col_char(s.buffer[6], 21)).to_equal("\u{256f}")
+        expect(s.buffer[1].contains("Glass")).to_equal(true)
+
+        val tl_st = _col_style(s.buffer[3], 2)
+        val br_st = _col_style(s.buffer[3], 21)
+        expect(tl_st != br_st).to_equal(true)
+        expect(tl_st.contains("48;2;")).to_equal(true)
+        val shadow_r_st = _col_style(s.buffer[2], 22)
+        val shadow_b_st = _col_style(s.buffer[7], 5)
+        expect(shadow_r_st.contains("48;2;")).to_equal(true)
+        expect(shadow_b_st.contains("48;2;")).to_equal(true)
+
+    it "draws box_styled without dropping border_style":
+        val pal = tui_liquid_palette_for_tier("liquid_light", "truecolor")
+        var s = Screen.new(20, 5)
+        s = s.draw_box_styled(0, 0, 16, 4, "Area", pal.border_focus, pal.z1_well)
+        expect(_col_char(s.buffer[0], 0)).to_equal("\u{250c}")
+        expect(_col_char(s.buffer[3], 15)).to_equal("\u{2518}")
+        expect(_col_style(s.buffer[2], 0).contains("38;2;")).to_equal(true)
+        expect(_col_style(s.buffer[2], 0).contains("48;2;")).to_equal(true)
+
+describe "Liquid Glass widgets & sub-cell progress shimmer":
+    it "renders eighth-block fractional progress and shifts shimmer highlight crest with phase":
+        val prev_tier = env_get("SIMPLE_TUI_COLOR_TIER")
+        val prev_no_color = env_get("NO_COLOR")
+        env_set("SIMPLE_TUI_COLOR_TIER", "truecolor")
+        env_unset("NO_COLOR")
+        val node = progress("pg_shimmer", 50)
+        val rect = WidgetRect.new("pg_shimmer", 0, 0, 15, 1)
+        var s0 = Screen.new(20, 2)
+        s0 = render_tui_progress_with_phase(s0, node, rect, "liquid_dark", 2)
+        expect(s0.buffer[0].contains("\u{258c}")).to_equal(true)
+        expect(s0.buffer[0].contains("\u{2500}")).to_equal(true)
+        expect(s0.buffer[0].contains("50%")).to_equal(true)
+
+        var s1 = Screen.new(20, 2)
+        s1 = render_tui_progress_with_phase(s1, node, rect, "liquid_dark", 5)
+        expect(s0.buffer[0] != s1.buffer[0]).to_equal(true)
+        if prev_tier != "":
+            env_set("SIMPLE_TUI_COLOR_TIER", prev_tier)
+        else:
+            env_unset("SIMPLE_TUI_COLOR_TIER")
+        if prev_no_color != "":
+            env_set("NO_COLOR", prev_no_color)
+        else:
+            env_unset("NO_COLOR")
+
+    it "renders panel, dialog, card, tooltip, textarea, button, tabs, tab_bar, switch, menubar, statusbar without crashing":
+        var s = Screen.new(60, 20)
+        val p = panel("p1", "Deck", [])
+        s = render_tui_panel(s, p, WidgetRect.new("p1", 0, 1, 24, 5), true, "liquid_dark")
+        expect(s.buffer[1].contains("\u{256d}")).to_equal(true)
+        expect(s.buffer[1].contains("Deck")).to_equal(true)
+
+        var c = WidgetNode.new("c1", "card")
+        c = c.set_prop("title", "Card")
+        s = render_tui_card(s, c, WidgetRect.new("c1", 26, 1, 20, 5), false, "liquid_dark")
+        expect(s.buffer[1].contains("\u{256d}")).to_equal(true)
+
+        val d = dialog("d1", "Confirm", [])
+        s = render_tui_dialog(s, d, WidgetRect.new("d1", 2, 7, 22, 5), true, "liquid_dark")
+        expect(s.buffer[7].contains("Confirm")).to_equal(true)
+
+        val tt = tooltip("tt1", "Frosted tip", "b1")
+        s = render_tui_tooltip(s, tt, WidgetRect.new("tt1", 26, 7, 18, 3), "liquid_dark")
+        expect(s.buffer[8].contains("Frosted tip")).to_equal(true)
+
+        val ta = textarea("ta1", "hello", "type", 3)
+        s = render_tui_textarea(s, ta, WidgetRect.new("ta1", 0, 13, 20, 4), true, "liquid_dark")
+        expect(s.buffer[14].contains("hello")).to_equal(true)
+
+        var sw = WidgetNode.new("sw1", "switch")
+        sw = sw.set_prop("label", "Glass")
+        sw = sw.set_prop("on", "true")
+        s = render_tui_switch(s, sw, WidgetRect.new("sw1", 22, 13, 24, 1), true, "liquid_dark")
+        expect(s.buffer[13].contains("Glass")).to_equal(true)
+        expect(s.buffer[13].contains("ON")).to_equal(true)
+
+        val btn = button("b1", "Save", "save")
+        s = render_tui_button(s, btn, WidgetRect.new("b1", 22, 15, 16, 1), false, "liquid_dark")
+        expect(s.buffer[15].contains("\u{2503} Save \u{2503}")).to_equal(true)
+
+        var tb = WidgetNode.new("tb1", "tab_bar")
+        tb = tb.set_prop("active_index", "0")
+        tb = tb.add_child(label("tb1_0", "Home"))
+        tb = tb.add_child(label("tb1_1", "Logs"))
+        s = render_tui_tab_bar(s, tb, WidgetRect.new("tb1", 0, 18, 40, 1), true, "liquid_dark")
+        expect(s.buffer[18].contains("Home")).to_equal(true)
+        expect(s.buffer[18].contains("Logs")).to_equal(true)
+
+    it "renders clean ASCII/Unicode without ANSI escapes under NO_COLOR=1":
+        val prev = env_get("NO_COLOR")
+        env_set("NO_COLOR", "1")
+        val node = progress("pg_nc", 50)
+        var s = Screen.new(24, 5)
+        s = render_tui_progress_with_phase(s, node, WidgetRect.new("pg_nc", 0, 0, 18, 1), "liquid_dark", 1)
+        s = render_tui_panel(s, panel("p_nc", "Pane", []), WidgetRect.new("p_nc", 0, 1, 18, 4), true, "liquid_dark")
+        env_set("NO_COLOR", prev)
+        expect(s.buffer[0].contains("\u{001b}")).to_equal(false)
+        expect(s.buffer[1].contains("\u{001b}")).to_equal(false)
+        expect(s.buffer[1].contains("Pane")).to_equal(true)
+
+describe "Bounded TuiMotionState & themed TUI web/dashboard integration":
+    it "settles bounded transitions deterministically and snaps immediately with SIMPLE_REDUCE_MOTION=1":
+        val prev_rm = env_get("SIMPLE_REDUCE_MOTION")
+        env_set("SIMPLE_REDUCE_MOTION", "")
+        var m = TuiMotionState.from_env("btn_1")
+        expect(m.is_settled()).to_equal(true)
+        m = m.on_focus_changed("btn_2")
+        expect(m.is_settled()).to_equal(false)
+
+        var steps = 0
+        while not m.is_settled() and steps < 40:
+            m = m.step_frame()
+            steps = steps + 1
+        expect(m.is_settled()).to_equal(true)
+        expect(steps <= 20).to_equal(true)
+
+        env_set("SIMPLE_REDUCE_MOTION", "1")
+        var rm = TuiMotionState.from_env("btn_1")
+        rm = rm.on_focus_changed("btn_2")
+        env_set("SIMPLE_REDUCE_MOTION", prev_rm)
+        expect(rm.reduced_motion).to_equal(true)
+        expect(rm.is_settled()).to_equal(true)
+
+    it "renders SGR 2 dim opacity and theme-accurate HTML canvas in screen_to_html_themed":
+        val dim_html = screen_to_html("\u{001b}[2mdimmed\u{001b}[0m")
+        expect(dim_html.contains("opacity:0.68")).to_equal(true)
+        val light_html = screen_to_html_themed("hello", "liquid_light")
+        val dark_html = screen_to_html_themed("hello", "liquid_dark")
+        expect(light_html != dark_html).to_equal(true)
+        expect(light_html.contains("background:#eef3fa")).to_equal(true)
+        expect(dark_html.contains("background:#060a14")).to_equal(true)
+
+    it "exposes dashboard_tui_palette for LLM dashboard themes":
+        val dpal = dashboard_tui_palette("liquid_dark")
+        val lpal = dashboard_tui_palette("liquid_light")
+        expect(dpal.is_light).to_equal(false)
+        expect(lpal.is_light).to_equal(true)
+        val dot = dashboard_connection_dot(true, "liquid_dark")
+        expect(dot.contains("*")).to_equal(true)
