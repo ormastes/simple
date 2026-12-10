@@ -10,15 +10,27 @@
 # in it lists `project.source_paths` the scope is INACTIVE and every later
 # check is one integer compare: today's tree takes that path.
 #
-# A manifest that cannot be read or parsed leaves the scope inactive only when
-# no manifest read so far lists sources; once units are declared a load error
-# fails every check closed with that error.
+# Load errors: the BFS keeps draining after a manifest that cannot be read or
+# parsed. If any manifest read (parsed, or the raw text of a broken one) names
+# `source_paths`, the scope FAILS with the first error (every check returns
+# it); otherwise it is INACTIVE -- package-form (`package:` + `dependencies:`),
+# profile-only and other non-unit manifests declare no listed unit. Units
+# reachable ONLY through a broken manifest are not seen (its deps are unknown).
+#
+# Paths may be SCV snapshot paths (`<...>/build/scv/snapshots/scv-revision-vN-
+# <id>/<rel>`, the frozen CLI lane and preclosed driver inputs): v1/v2 map back
+# to `<rel>`; any other version is refused by an active scope. Limits: units
+# and manifests are read from the CURRENT checkout (cwd), not the snapshot, so
+# a snapshot of another checkout, or a manifest edited after the freeze, is
+# judged against today's checkout manifests; paths are compared lexically, so
+# a symlinked source or manifest dir is not resolved to its target.
 
 use std.io_runtime.{file_exists, file_read, cwd}
 use compiler.driver.driver_build.library_unit_plan_v1.{LibraryUnitDeclV1,
     library_unit_decl_parse_v1, library_unit_path_normalize_v1}
 use compiler.driver.driver_build.library_unit_resolve_v1.{library_unit_scope_v1,
-    library_unit_import_check_v1}
+    library_unit_import_check_v1, library_unit_owner_v1}
+use compiler.driver.cache.native_object_source_key_v1.{native_scv_snapshot_root_v1}
 
 val _LU_SCOPE_UNLOADED_V1: i64 = 0
 val _LU_SCOPE_INACTIVE_V1: i64 = 1
@@ -44,11 +56,22 @@ pub fn driver_library_unit_scope_state_v1() -> text:
 # Repo-relative form of a path, so importer, target and manifest dirs compare.
 fn _lu_rel_v1(path: text) -> text:
     var p = path.replace("\\", "/")
+    val snapshot = native_scv_snapshot_root_v1(p)
+    if snapshot != "":
+        p = p.substring(snapshot.byte_len())
     if p.starts_with("/"):
         val here = cwd().replace("\\", "/")
         if here != "" and p.starts_with(here + "/"):
             p = p.substring(here.byte_len() + 1)
     library_unit_path_normalize_v1(base_dir: ".", rel: p)
+
+# A path under `build/scv/snapshots/scv-revision-` that `native_scv_snapshot_root_v1`
+# (v1/v2 markers) does not recognise: an active scope refuses it rather than
+# treating it as unowned.
+fn _lu_unknown_snapshot_v1(path: text) -> bool:
+    val p = path.replace("\\", "/")
+    val marked = p.starts_with("build/scv/snapshots/scv-revision-") or p.contains("/build/scv/snapshots/scv-revision-")
+    marked and native_scv_snapshot_root_v1(p) == ""
 
 fn _lu_parent_v1(path: text) -> text:
     val slash = path.rfind("/")
@@ -75,10 +98,10 @@ fn _lu_scope_load_v1(importer: text):
     var decls: [LibraryUnitDeclV1] = []
     var seen: {text: bool} = {}
     var queue: [text] = [root]
-    var listed = false
     var error = ""
+    var listed = false
     var i = 0
-    while i < queue.len() and error == "":
+    while i < queue.len():
         val dir = queue[i]
         i = i + 1
         if seen.contains_key(dir):
@@ -86,7 +109,7 @@ fn _lu_scope_load_v1(importer: text):
         seen[dir] = true
         val manifest = _lu_manifest_v1(dir)
         if not file_exists(manifest):
-            error = "{manifest}: missing manifest (library-unit scope from {importer})"
+            if error == "": error = "{manifest}: missing manifest (library-unit scope from {importer})"
             continue
         val content = file_read(manifest)
         if content.contains("source_paths"):
@@ -97,13 +120,16 @@ fn _lu_scope_load_v1(importer: text):
                 for dep in d.deps:
                     queue.push(dep)
             case Err(e):
-                error = e
+                # Keep draining: a listed manifest after it must still be seen.
+                if error == "": error = e
+    if error != "" and not listed:
+        # Nothing read declares a source list (package-form, profile-only or
+        # other non-unit manifests): no listed unit, so nothing to enforce.
+        _lu_scope_state_v1 = _LU_SCOPE_INACTIVE_V1
+        return
     if error != "":
-        if listed:
-            _lu_scope_error_v1 = "LIBRARY_UNIT_SCOPE_INVALID: " + error
-            _lu_scope_state_v1 = _LU_SCOPE_FAILED_V1
-        else:
-            _lu_scope_state_v1 = _LU_SCOPE_INACTIVE_V1
+        _lu_scope_error_v1 = "LIBRARY_UNIT_SCOPE_INVALID: " + error
+        _lu_scope_state_v1 = _LU_SCOPE_FAILED_V1
         return
     var listed_unit = false
     for d in decls:
@@ -122,6 +148,14 @@ pub fn driver_library_unit_scope_prepare_v1(entry_file: text):
     if _lu_scope_state_v1 == _LU_SCOPE_UNLOADED_V1:
         _lu_scope_load_v1(_lu_rel_v1(entry_file))
 
+# Name of the unit owning `file` in an ACTIVE scope, else "". A check's verdict
+# depends only on this and the target, so walks that memoize by directory add
+# it to their memo key.
+pub fn driver_library_unit_owner_v1(file: text) -> text:
+    if _lu_scope_state_v1 != _LU_SCOPE_ACTIVE_V1:
+        return ""
+    library_unit_owner_v1(library_unit_scope_v1(_lu_units_v1), _lu_rel_v1(file))
+
 # "" when the import is admitted; otherwise the error text. `importer_file` is
 # the importing source FILE (not its directory): a listed unit may own single
 # files of a directory it shares with other units.
@@ -135,6 +169,9 @@ pub fn driver_library_unit_import_check_v1(importer_file: text, target: text, mo
             return ""
     if _lu_scope_state_v1 == _LU_SCOPE_FAILED_V1:
         return _lu_scope_error_v1
+    for p in [importer_file, target]:
+        if _lu_unknown_snapshot_v1(p):
+            return "LIBRARY_UNIT_SNAPSHOT_PATH_UNKNOWN: {p} is under an SCV snapshot of an unknown revision format; its unit cannot be mapped"
     match library_unit_import_check_v1(library_unit_scope_v1(_lu_units_v1), importer, _lu_rel_v1(target), module_path):
         case Ok(_): ""
         case Err(e): e

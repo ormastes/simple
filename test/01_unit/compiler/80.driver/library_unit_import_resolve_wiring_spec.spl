@@ -22,6 +22,24 @@ fn found_path(r: SourceRootResolutionV1) -> text:
         case SourceRootResolutionV1.Found(p): p.replace("\\", "/")
         case _: ""
 
+# Runs of 3+ consecutive quoted family names (separated only by commas and
+# whitespace), each in file order: a family search order spelled as a literal.
+fn family_runs(src: text) -> [text]:
+    val parts = src.split("\"")
+    var runs: [text] = []
+    var run: [text] = []
+    var k = 1
+    while k < parts.len():
+        val name = parts[k]
+        val gap = parts[k - 1].replace(",", "").trim()
+        if not SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1.contains(name) or (run.len() > 0 and gap != ""):
+            if run.len() >= 3: runs.push(run.join(","))
+            run = []
+        if SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1.contains(name): run.push(name)
+        k = k + 2
+    if run.len() >= 3: runs.push(run.join(","))
+    runs
+
 describe "canonical tier search order":
     it "is one order with the frontend extension as a strict suffix":
         expect(SOURCE_ROOT_STD_FAMILY_ORDER_V1).to_equal(["nogc_async_mut", "nogc_sync_mut",
@@ -34,17 +52,26 @@ describe "canonical tier search order":
             expect(SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1[i]).to_equal(SOURCE_ROOT_STD_FAMILY_ORDER_V1[i])
             i = i + 1
 
-    it "is not re-spelled as a literal at any resolver site":
+    it "is not re-spelled as a family list, in any order, at any resolver site":
         val sites = ["src/compiler/99.loader/module_resolver/resolution.spl",
             "src/compiler/20.hir/hir_lowering/module_surface_registry_index.spl",
             "src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl",
             "src/compiler/10.frontend/core/interpreter/module_loader_resolve.spl",
-            "src/compiler/80.driver/driver_entry_closure_core.spl"]
+            "src/compiler/10.frontend/core/interpreter/module_loader_lazy.spl",
+            "src/compiler/80.driver/driver_entry_closure_core.spl",
+            "src/compiler/80.driver/driver_build/go_to_end.spl",
+            "src/app/deps/scanner.spl"]
+        # Control: the definition site itself is seen, in order.
+        expect(family_runs(file_read("src/compiler/00.common/source_root_resolution.spl"))).to_equal(
+            [SOURCE_ROOT_STD_FAMILY_ORDER_V1.join(","), SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1.join(",")])
         for site in sites:
-            val src = file_read(site)
-            expect(src.contains("\"nogc_async_mut\", \"nogc_sync_mut\"")).to_equal(false)
-            expect(src.contains("\"nogc_async_mut\",\n    \"nogc_sync_mut\"")).to_equal(false)
-
+            # Every run of 3+ quoted family names is a re-spelled search order,
+            # except the loader's ambiguity-warning order (TIER_DIAGNOSTIC_ORDER_V1),
+            # defined once and documented as not a precedence.
+            val allowed = if site.ends_with("/resolution.spl"):
+                "common,nogc_sync_mut,nogc_async_mut,gc_async_mut,nogc_async_mut_noalloc"
+            else: ""
+            expect(site + ": " + family_runs(file_read(site)).join(" | ")).to_equal(site + ": " + allowed)
     it "matches the seed's single search-order constant":
         val rs = file_read("src/compiler_rust/compiler/src/module_resolver/mod.rs")
         val decl = "const STDLIB_FAMILY_SEARCH_ORDER: [&str; 6] = ["

@@ -1,0 +1,141 @@
+use std.spec
+use std.io_runtime.{env_set_process, env_remove_process}
+use compiler.driver.driver_worker_surface_closure_v1.{worker_admitted_edges_v1,
+    WORKER_ADMITTED_MEMO_ENV_V1}
+use compiler.driver.driver_library_unit_scope_v1.{
+    driver_library_unit_scope_reset_v1, driver_library_unit_scope_prepare_v1,
+    driver_library_unit_scope_state_v1, driver_library_unit_import_check_v1}
+use compiler.driver.driver_build.library_unit_iface_v1.{
+    LibraryUnitIfaceBuildRequestV1, library_unit_iface_build_resolved_v1,
+    library_unit_iface_build_v1}
+use compiler.driver.driver_build.library_unit_dynlib_v1.{
+    LibraryUnitClosurePackageRequestV1, LibraryUnitClosureModuleRowV1,
+    LibraryUnitProjectBuildRequestV1,
+    library_unit_partition_and_package_closure_v1, library_unit_dynlib_build_project_v1}
+use compiler.driver.driver_build.library_unit_static_v1.{
+    library_unit_partition_and_archive_closure_v1}
+
+# Admission holes found in review of semantic_library_units.md §5 items 4-5.
+val FX = "test/fixtures/compiler/library_unit/resolve_units"
+val SNAP = "build/scv/snapshots/scv-revision-v2-0123456789abcdef"
+
+# Worker walk over fx-sa/a.spl, fx-sb/b.spl (one directory, two units) and
+# the provider fx-dep owns. Only fx-sa declares fx-dep.
+fn shared_walk(memo_raw: text) -> [text]:
+    driver_library_unit_scope_reset_v1()
+    val _s = env_set_process(WORKER_ADMITTED_MEMO_ENV_V1, memo_raw)
+    val paths = [FX + "/lib/common/shared/a.spl", FX + "/lib/common/shared/b.spl",
+        FX + "/lib/common/probe/dep_only.spl"]
+    val contents = ["use std.probe.dep_only\n", "use std.probe.dep_only\n", "fn dep_only_value() -> i64:\n    11\n"]
+    val names = ["probe.shared.a", "probe.shared.b", "std.probe.dep_only"]
+    val got = worker_admitted_edges_v1(paths, contents, names, [FX + "/lib"], "")
+    val _r = env_remove_process(WORKER_ADMITTED_MEMO_ENV_V1)
+    if got.is_err(): return [got.unwrap_err()]
+    got.unwrap().errors
+
+fn package_req(entry: text) -> LibraryUnitClosurePackageRequestV1:
+    LibraryUnitClosurePackageRequestV1(
+        repo_root: "", entry_source: entry,
+        output_path: "build/spec_lu_holes/out", cache_root: "build/spec_lu_holes/cache",
+        producer_identity: "spec-lu-holes", scope_key: "spec-lu-holes", target_or_os: "",
+        rows: [LibraryUnitClosureModuleRowV1(module_name: "probe.user", source_path: entry,
+            object_path: "build/spec_lu_holes/user.o")])
+
+describe "worker walk memo keeps unit admission":
+    """
+    # @req LU-HOLE-1: a memo hit never admits an import the unit check refuses
+    """
+    it "refuses the second importer of a directory when only the first unit declares the provider":
+        val off = shared_walk("0")
+        expect(off[0]).to_equal("")
+        expect(off[1]).to_contain("LIBRARY_UNIT_IMPORT_UNDECLARED")
+        val on = shared_walk("1")
+        expect(on).to_equal(off)
+
+describe "unit admission on snapshot paths":
+    """
+    # @req LU-HOLE-2: frozen-lane paths map back to their source units
+    """
+    it "refuses an undeclared import when both paths are SCV snapshot paths":
+        driver_library_unit_scope_reset_v1()
+        val err = driver_library_unit_import_check_v1(SNAP + "/" + FX + "/lib/common/user/user.spl",
+            SNAP + "/" + FX + "/lib/nogc_async_mut/probe/unit_probe.spl", "std.probe.unit_probe")
+        expect(err).to_contain("LIBRARY_UNIT_IMPORT_UNDECLARED")
+
+    it "admits a declared import through snapshot paths":
+        driver_library_unit_scope_reset_v1()
+        driver_library_unit_scope_prepare_v1(SNAP + "/" + FX + "/lib/common/user/user.spl")
+        expect(driver_library_unit_scope_state_v1()).to_equal("active")
+        expect(driver_library_unit_import_check_v1(SNAP + "/" + FX + "/lib/common/user/user.spl",
+            SNAP + "/" + FX + "/lib/common/probe/dep_only.spl", "std.probe.dep_only")).to_equal("")
+
+    it "refuses a snapshot path of an unknown revision format":
+        driver_library_unit_scope_reset_v1()
+        driver_library_unit_scope_prepare_v1(FX + "/lib/common/user/user.spl")
+        val v9 = "build/scv/snapshots/scv-revision-v9-0123456789abcdef/"
+        val err = driver_library_unit_import_check_v1(v9 + FX + "/lib/common/user/user.spl",
+            v9 + FX + "/lib/common/probe/dep_only.spl", "std.probe.dep_only")
+        expect(err).to_contain("LIBRARY_UNIT_SNAPSHOT_PATH_UNKNOWN")
+
+describe "library-unit scope load errors":
+    """
+    # @req LU-HOLE-5: a broken manifest never leaves a listed closure unchecked
+    """
+    it "fails when a broken dependency manifest is read before a listed one":
+        driver_library_unit_scope_reset_v1()
+        driver_library_unit_scope_prepare_v1("test/fixtures/compiler/library_unit/broken_dep/src/x.spl")
+        expect(driver_library_unit_scope_state_v1()).to_equal("failed")
+        expect(driver_library_unit_import_check_v1("test/fixtures/compiler/library_unit/broken_dep/src/x.spl",
+            "test/fixtures/compiler/library_unit/broken_dep/src/x.spl", "x")).to_contain("LIBRARY_UNIT_SCOPE_INVALID")
+
+    it "stays inactive under a package-form manifest with dependencies":
+        driver_library_unit_scope_reset_v1()
+        val f = "test/fixtures/compiler/library_unit/package_form/main.spl"
+        driver_library_unit_scope_prepare_v1(f)
+        expect(driver_library_unit_scope_state_v1()).to_equal("inactive")
+        expect(driver_library_unit_import_check_v1(f, f, "main")).to_equal("")
+
+    it "stays inactive for every package_pins fixture manifest":
+        for d in ["base", "base_weak", "clean", "dep_below_robust", "waiver_expired",
+                "waiver_no_expiry", "waiver_no_owner"]:
+            driver_library_unit_scope_reset_v1()
+            driver_library_unit_scope_prepare_v1("test/fixtures/package_pins/{d}/x.spl")
+            expect(d + ":" + driver_library_unit_scope_state_v1()).to_equal(d + ":inactive")
+
+    it "stays inactive under a manifest that declares no unit":
+        driver_library_unit_scope_reset_v1()
+        driver_library_unit_scope_prepare_v1("test/fixtures/compiler/library_unit/non_unit_manifest/y.spl")
+        expect(driver_library_unit_scope_state_v1()).to_equal("inactive")
+
+describe "library-unit source lists fail closed":
+    """
+    # @req LU-HOLE-3: an unreadable source list is an error, never an empty unit
+    """
+    it "refuses to build an interface from a source list with a missing entry":
+        val root = "test/fixtures/compiler/library_unit/source_list/missing_entry"
+        val built = library_unit_iface_build_resolved_v1(
+            LibraryUnitIfaceBuildRequestV1(unit: "fx-missing", root: root, rel_files: []))
+        expect(built.is_err()).to_equal(true)
+        expect(library_unit_iface_build_v1("fx-missing", root).is_err()).to_equal(true)
+
+describe "directory partition refuses listed units":
+    """
+    # @req LU-HOLE-4: dynlib/static packaging refuses source lists it cannot honour
+    """
+    it "refuses dynlib and static packaging of a closure with a listed unit":
+        val entry = FX + "/lib/common/user/user.spl"
+        val dyn = library_unit_partition_and_package_closure_v1(package_req(entry))
+        expect(dyn.is_err()).to_equal(true)
+        expect(dyn.unwrap_err()).to_start_with("LIBRARY_UNIT_SOURCES_UNSUPPORTED:")
+        val stat = library_unit_partition_and_archive_closure_v1(package_req(entry), "")
+        expect(stat.is_err()).to_equal(true)
+        expect(stat.unwrap_err()).to_start_with("LIBRARY_UNIT_SOURCES_UNSUPPORTED:")
+
+    it "refuses a dynlib project build whose closure has a listed unit":
+        val res = library_unit_dynlib_build_project_v1(LibraryUnitProjectBuildRequestV1(
+            workspace_root: ".", target_manifest_dir: FX + "/units/user", entry_rel_path: "main.spl",
+            output_path: "build/spec_lu_holes/app", cache_root: "build/spec_lu_holes/cache",
+            compiler_bin: "", producer_identity: "spec-lu-holes", scope_key: "spec-lu-holes",
+            target_or_os: ""))
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_start_with("LIBRARY_UNIT_SOURCES_UNSUPPORTED:")

@@ -367,13 +367,19 @@ Stage 1 of `doc/05_design/lib/stdlib/semantic_library_units.md`, §5 items 4-5.
   (manifest-relative dirs and `.spl` files, `..` allowed, absolute/duplicate/empty
   refused). `LibraryUnitDeclV1.sources` (default `[]` = manifest dir, recursive).
   `project.sources` (globs) and `project.source_paths` are mutually exclusive.
-- `library_unit_source_files_v1(root)` honours the list (results may start with
+- `library_unit_source_files_result_v1(root)` honours the list (results may start
+  with `../`); any sub-directory holding a `simple.sdn` is a nested unit: its
+  subtree AND the paths it lists are subtracted. Err: missing listed path, non-.spl
+  file, listed dir that is another unit's manifest dir. There is NO fail-open
+  list form (deleted 2026-12-10); `library_unit_iface_build_v1` /
+  `_build_resolved_v1` return `Result` and every caller propagates it.
+  Skeleton materialize refuses `../` modules.
   `../`); any sub-directory holding a `simple.sdn` is a nested unit: its subtree
   AND the paths it lists are subtracted. `_result_v1` gives the Err reason (missing
   listed path, non-.spl file, listed dir that is another unit's manifest dir);
   the plain form collapses Err to `[]`. Skeleton materialize refuses `../` modules.
-- **One tier order:** `SOURCE_ROOT_STD_FAMILY_ORDER_V1` (00.common) is read by every
-  Simple site (closure core, 99.loader, both HIR files, interpreter loader via
+- **One tier order:** `SOURCE_ROOT_STD_FAMILY_ORDER_V1` (00.common) is read by the
+  Simple sites the wiring spec lists (closure core, 99.loader, both HIR files, interpreter loader via
   `..._ALL_V1` = canonical + 4 families); seed: one `STDLIB_FAMILY_SEARCH_ORDER`
   in `module_resolver/mod.rs`. Pinned by `tier_resolution_order_source_spec` and
   `library_unit_import_resolve_wiring_spec`.
@@ -385,9 +391,27 @@ Stage 1 of `doc/05_design/lib/stdlib/semantic_library_units.md`, §5 items 4-5.
   closure walk, the driver pipeline closure walk and the worker admitted-edge walk
   (`LIBRARY_UNIT_IMPORT_UNDECLARED`). Walks call `..._scope_prepare_v1` before
   their transient scratch scopes so the process-lived scope is never scope-born.
-- Not done: dynlib/static owner assignment (`_dynlib_most_specific_owner_v1`) is
-  still dir-prefix + globs; the preclosed-alias pass and the interpreter/seed
-  loaders do not run the admission check.
+- **Holes closed 2026-12-10** (`library_unit_admission_holes_spec`,
+  `app/cli/library_unit_closure_walk_spec` = real frozen CLI walk):
+  worker memo key carries the importer UNIT (`driver_library_unit_owner_v1`;
+  "" when inactive, so today's memo counts are unchanged); SCV snapshot paths
+  (`.../build/scv/snapshots/scv-revision-vN-<id>/<rel>`) map back to `<rel>` in
+  `_lu_rel_v1` (units/manifests read from the CURRENT checkout, not the snapshot:
+  another checkout's snapshot or a post-freeze manifest edit is judged against
+  today's manifests; paths compared lexically, symlinks not resolved); a
+  load keeps draining past a broken manifest and FAILS only if some manifest read
+  (parsed or raw text) names `source_paths`; package-form, profile-only and
+  config/log_opt manifests stay inactive; an unknown `scv-revision-vN` is
+  refused); the dynlib/static partition
+  refuses any closure with a listed unit (`LIBRARY_UNIT_SOURCES_UNSUPPORTED:`,
+  surfaced as a hard packaging error, not the `no-library-units:` fallback).
+  All family-list literals (closure core x3, go_to_end, deps scanner, loader map
+  build) read the canonical constants; the wiring spec pins ORDER by extracting
+  quoted family runs (only `TIER_DIAGNOSTIC_ORDER_V1`, a warning order, stays).
+- Not done: dynlib/static owner assignment by source list (refused instead);
+  the preclosed-alias pass and the interpreter/seed loaders do not run the
+  admission check. Owner questions: an unowned importer passes; an entry
+  outside every unit leaves the whole closure unchecked.
 
 ## Seed `run`: JIT admission decides the engine (2026-12-03)
 
