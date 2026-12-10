@@ -30,6 +30,10 @@ use std.nogc_sync_mut.fs.host_path.{host_path_native}
 use std.nogc_sync_mut.sffi.file_bytes.{file_write_bytes_tagged_native}
 use std.nogc_sync_mut.sffi.cli_args.{cli_arg_count, cli_arg_at}
 use std.nogc_sync_mut.sffi.host_target_code.{compiled_host_arch_v1}
+# Path-free runtime primitives (hash, clocks, sleep, env reads) live in
+# std.nogc_sync_mut.rt_prims; re-exported below so importers are unchanged.
+use std.nogc_sync_mut.rt_prims.{env_get, env_get_opt, time_now_unix_micros, thread_sleep, time_now_monotonic_ms, hash_text}
+use std.nogc_sync_mut.rt_prims.{rt_env_get, rt_time_now_unix_micros, rt_thread_sleep, rt_hash_text, rt_time_now_monotonic_ms}
 # HOST-OS DETECTOR CONSOLIDATION (2026-09-14): the single canonical
 # rt_platform_name wrapper, not a locally re-declared extern. See
 # doc/08_tracking/bug/win_host_os_detector_disagreement_2026-09-14.md.
@@ -117,8 +121,6 @@ extern fn rt_file_copy(src: text, dst: text) -> bool
 extern fn rt_file_read_bytes(path: text) -> [u8]?
 @unsafe(reason: "raw nullable file digest; nil is the missing, unreadable, or runtime-failure result", capabilities: [ffi])
 extern fn rt_file_hash_sha256(path: text) -> text?
-@unsafe(reason: "raw nullable environment lookup; wrapper normalizes absence", capabilities: [ffi])
-extern fn rt_env_get(key: text) -> text?
 @unsafe(reason: "raw environment integer lookup uses the caller default as its failure sentinel", capabilities: [ffi])
 extern fn rt_env_get_i64(key: text, default_value: i64) -> i64
 @unsafe(reason: "raw nullable current-directory lookup; nil means getcwd failed", capabilities: [ffi])
@@ -129,8 +131,6 @@ extern fn rt_env_set(key: text, value_str: text) -> bool
 extern fn rt_env_remove(key: text) -> bool
 @unsafe(reason: "raw process identifier provider; nonpositive result is invalid", capabilities: [ffi])
 extern fn rt_getpid() -> i64
-@unsafe(reason: "raw wall-clock provider; negative sentinel is failure", capabilities: [ffi])
-extern fn rt_time_now_unix_micros() -> i64
 @unsafe(reason: "raw directory-create status; false conflates invalid path, existence, permission, and runtime failure", capabilities: [ffi])
 extern fn rt_dir_create(path: text, recursive: bool) -> bool
 @unsafe(reason: "raw recursive-directory-create status; false sentinel means creation did not complete", capabilities: [ffi])
@@ -158,12 +158,6 @@ extern fn rt_dir_remove_all(path: text) -> bool
 extern fn rt_dir_exists(path: text) -> bool
 @unsafe(reason: "raw character-device predicate; false conflates other type, absence, permission, and runtime failure; contract: false means the operation failed or the handle is invalid", capabilities: [ffi])
 extern fn rt_file_is_char_device(path: text) -> bool
-@unsafe(reason: "raw blocking thread sleep; unit return has no fabricated value", capabilities: [ffi])
-extern fn rt_thread_sleep(millis: i64)
-@unsafe(reason: "raw runtime hash ABI; algorithm identity and cross-provider stability are unverified", capabilities: [ffi])
-extern fn rt_hash_text(s: text) -> i64
-@unsafe(reason: "raw monotonic clock ABI; negative or unavailable provider result is untyped", capabilities: [ffi])
-extern fn rt_time_now_monotonic_ms() -> i64
 @unsafe(reason: "raw shell command ABI; empty conflates empty output, nonzero exit, launch failure, and runtime failure", capabilities: [ffi])
 extern fn rt_shell_exec(cmd: text) -> text
 @unsafe(reason: "raw file-rename status; false sentinel means the rename did not complete", capabilities: [ffi])
@@ -495,12 +489,6 @@ pub fn process_run(cmd: text, args: [text]) -> (text, text, i64):
 # Environment
 # ============================================================================
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in env_get", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-pub fn env_get(key: text) -> text:
-    val value = unsafe(capabilities: [ffi]):
-        rt_env_get(key)
-    value ?? ""
-
 # Exact nullable transport for compiler/runtime owners that must distinguish an
 # explicitly empty environment value from an absent/provider-failed value.
 # One direct ABI call; no allocation, normalization, lookup, or retry.
@@ -514,30 +502,8 @@ pub fn env_get_i64_process(key: text, default_value: i64) -> i64:
     unsafe(capabilities: [ffi]):
         rt_env_get_i64(key, default_value)
 
-# NOTE (env_get_nil_coalesce_dead_fallback_2026-07-25): `env_get` above returns
-# a NON-nullable `text`, so the extremely common `env_get(k) ?? default` idiom is
-# a DEAD fallback -- `??` never fires on `""` and the caller silently gets the
-# empty string instead of its default. `env_get` itself cannot change return type
-# without touching ~680 call sites whose imports must each be checked, so the
-# correct-by-construction sibling lives here instead. Prefer it at every new site
-# that wants a default, and migrate old `?? default` sites to it.
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in env_get_opt", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-@always_inline
-pub fn env_get_opt(key: text) -> text?:
-    """Environment lookup that is nil (not "") when the variable is unset.
-
-    `env_get_opt(k) ?? default` actually takes the default; `env_get(k) ?? default`
-    does not. An explicitly-empty variable also reports nil here, because the two
-    are indistinguishable through `rt_env_get`.
-    """
-    val value = unsafe(capabilities: [ffi]):
-        rt_env_get(key)
-    if value == nil:
-        return None
-    if (value ?? "") == "":
-        return None
-    value
-
+# env_get / env_get_opt live in std.nogc_sync_mut.rt_prims (see its NOTE on
+# the dead `env_get(k) ?? default` fallback); imported and re-exported above.
 pub fn env_get_or(key: text, default_value: text) -> text:
     """Environment lookup with an explicit default. Total, no `??` required."""
     env_get_opt(key) ?? default_value
@@ -608,14 +574,6 @@ pub fn getpid() -> i64:
         panic("E-SFFI-SYSTEM-001: process identifier provider failed")
     pid
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in time_now_unix_micros", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-pub fn time_now_unix_micros() -> i64:
-    val value = unsafe(capabilities: [ffi]):
-        rt_time_now_unix_micros()
-    if value < 0:
-        panic("E-SFFI-TIME-001: wall clock provider failed")
-    value
-
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in get_args", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn get_args() -> [text]:
     unsafe(capabilities: [ffi]):
@@ -625,11 +583,6 @@ pub fn get_args() -> [text]:
 pub fn exit(code: i64):
     unsafe(capabilities: [ffi]):
         rt_exit(code)
-
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in thread_sleep", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-pub fn thread_sleep(ms: i64):
-    unsafe(capabilities: [ffi]):
-        rt_thread_sleep(ms)
 
 # ============================================================================
 # Directory Operations
@@ -807,11 +760,6 @@ pub fn host_os() -> text:
 pub fn platform_name() -> text:
     platform_name_raw()
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in time_now_monotonic_ms", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-pub fn time_now_monotonic_ms() -> i64:
-    unsafe(capabilities: [ffi]):
-        rt_time_now_monotonic_ms()
-
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in shell_exec", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn shell_exec(cmd: text) -> text:
     unsafe(capabilities: [ffi]):
@@ -833,12 +781,6 @@ pub fn file_move_cross_device(old_path: text, new_path: text) -> bool:
 @always_inline
 pub fn process_run_timeout(cmd: text, args: [text], timeout_ms: i64) -> (text, text, i32):
     _io_runtime_process_run_timeout_raw(host_path_native(cmd), args, timeout_ms)
-
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in hash_text", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-@always_inline
-pub fn hash_text(s: text) -> i64:
-    unsafe(capabilities: [ffi]):
-        rt_hash_text(s)
 
 # `uname -m` result, probed once per process: the machine cannot change under
 # a running process, and host_arch() sits in per-source loops (runtime_compiler
@@ -954,3 +896,4 @@ export getpid, process_kill, process_run, process_run_bounded, process_spawn_asy
 export time_now_unix_micros, get_args, cli_arg_count, cli_arg_at, exit, thread_sleep
 export time_now_monotonic_ms, shell_exec, file_rename, process_run_timeout
 export file_move_cross_device
+export env_get_opt, rt_env_get, rt_time_now_unix_micros, rt_thread_sleep, rt_hash_text, rt_time_now_monotonic_ms
