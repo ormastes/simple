@@ -655,6 +655,14 @@ pub(crate) struct BorrowSummary {
     /// that no other name can reach, or the result of another such function.
     /// The caller is the buffer's only holder. Same eligibility as `params`.
     fresh_returns: HashMap<String, TypeId>,
+    /// Todo 1125: free functions declared `-> text` whose every result is a
+    /// string the caller is the only holder of (`compute_fresh_texts`): a
+    /// fresh string (`is_fresh_string_expr`), an interned literal (shared,
+    /// so `rt_string_free` refuses it), a uniquely held accumulator local
+    /// (`string_overwrite_locals`), or the result of another such function.
+    /// Same eligibility as `fresh_returns`. Lowering confirms each call came
+    /// out of the plain `MirInst::Call` arm (`fresh_text_call_regs`).
+    fresh_texts: HashSet<String>,
     /// Todo 611: functions and `T.m` methods whose struct/class parameter
     /// at a position is only borrowed (`object_borrow::compute_object_borrows`).
     /// Kept apart from `params`: no array verdict and no `contains` answer
@@ -702,6 +710,11 @@ impl BorrowSummary {
     /// Element type of the fresh scalar array every call to `name` returns.
     pub(crate) fn returns_fresh(&self, name: &str) -> Option<TypeId> {
         self.fresh_returns.get(name).copied()
+    }
+
+    /// Todo 1125: every call to `name` returns a string only the caller holds.
+    pub(crate) fn returns_fresh_text(&self, name: &str) -> bool {
+        self.fresh_texts.contains(name)
     }
 
     /// Todo 611: parameter `pos` of every definition of `name` (a function, or
@@ -990,6 +1003,8 @@ pub(crate) fn compute_borrow_summary(
     summary.method_params.retain(|_, params| params.iter().any(Option::is_some));
     summary.fresh_returns =
         compute_fresh_returns(functions, registry, type_value_kinds, inject_functions, excluded, &summary);
+    summary.fresh_texts =
+        compute_fresh_texts(functions, registry, type_value_kinds, inject_functions, excluded, &summary);
     // A class handle: one `rt_alloc` block stored by reference, never a
     // value struct (copied on store) and no `@inject` constructor.
     let class_ok = |ty: TypeId| {
@@ -1573,6 +1588,236 @@ fn compute_fresh_returns(
         }
     }
     fresh
+}
+
+/// Todo 1125 "returns a fresh text" summary (see `BorrowSummary::fresh_texts`).
+///
+/// Soundness: a function is admitted only when NO result can alias a value
+/// some other holder keeps. A parameter, global, field, element, method
+/// result (some hand back their receiver: `rt_string_trim` on empty text,
+/// `rt_string_trim_start_matches` on a non-text pattern) or generic
+/// conversion of a string is never a leaf, so `fn id(s: text) -> text: s` and
+/// `fn name(o) -> text: o.name` stay out. Literals are admitted because
+/// every literal evaluation is an interned, shared-flagged string that
+/// `rt_string_free` refuses (a no-op drop, never a free).
+fn compute_fresh_texts(
+    functions: &[HirFunction],
+    registry: &TypeRegistry,
+    type_value_kinds: &HashMap<String, bool>,
+    inject_functions: &HashMap<String, Vec<(TypeId, Option<String>, bool)>>,
+    excluded: &dyn Fn(&str) -> bool,
+    borrow: &BorrowSummary,
+) -> HashSet<String> {
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        by_name.entry(func.name.as_str()).or_default().push(func);
+    }
+    let mut fresh: HashSet<String> = HashSet::new();
+    let mut deps: HashMap<String, Vec<String>> = HashMap::new();
+    'names: for (name, defs) in &by_name {
+        if !borrow_summary_name_ok(name) || excluded(name) {
+            continue;
+        }
+        let mut calls: Vec<String> = Vec::new();
+        for def in defs {
+            if !borrow_summary_def_ok(def) || def.return_type != TypeId::STRING {
+                continue 'names;
+            }
+            let Some(leaves) = return_leaves(&def.body) else {
+                continue 'names;
+            };
+            // Accumulator locals: computed only when a leaf needs them.
+            let mut owned_locals: Option<HashSet<usize>> = None;
+            for leaf in leaves {
+                if leaf.ty != TypeId::STRING {
+                    continue 'names;
+                }
+                match &leaf.kind {
+                    HirExprKind::String(_) => {}
+                    _ if is_fresh_string_expr(leaf) => {}
+                    HirExprKind::Call { func, .. } => match &func.kind {
+                        HirExprKind::Global(callee) => calls.push(callee.clone()),
+                        _ => continue 'names,
+                    },
+                    HirExprKind::Local(idx) => {
+                        let owned = owned_locals.get_or_insert_with(|| {
+                            let mut a = Analysis {
+                                registry,
+                                inject_functions,
+                                type_value_kinds,
+                                nparams: def.params.len(),
+                                local_tys: def.params.iter().chain(def.locals.iter()).map(|l| l.ty).collect(),
+                                disqualified: HashSet::new(),
+                                let_counts: HashMap::new(),
+                                struct_arg_counts: HashMap::new(),
+                                field_store_counts: HashMap::new(),
+                                closure_locals: HashSet::new(),
+                                handed_over: HashSet::new(),
+                                release_bad: HashSet::new(),
+                                poisoned: false,
+                                borrow: Some(borrow),
+                                span_lend: borrow.span_source_lend,
+                            };
+                            a.scan_stmts(&def.body);
+                            // Every value such a local holds is a literal or a
+                            // fresh string, and no other name ever reads it
+                            // as a value: returning it hands the only holder
+                            // over.
+                            a.string_overwrite_locals(def).0
+                        });
+                        if !owned.contains(idx) {
+                            continue 'names;
+                        }
+                    }
+                    _ => continue 'names,
+                }
+            }
+        }
+        fresh.insert(name.to_string());
+        deps.insert(name.to_string(), calls);
+    }
+    // Greatest fixpoint, as in `compute_fresh_returns`.
+    loop {
+        let dropped: Vec<String> = fresh
+            .iter()
+            .filter(|name| deps[*name].iter().any(|callee| !fresh.contains(callee)))
+            .cloned()
+            .collect();
+        if dropped.is_empty() {
+            break;
+        }
+        for name in dropped {
+            fresh.remove(&name);
+        }
+    }
+    fresh
+}
+
+/// Todo 1125: locals bound exactly once, by `val f = \x: ...`, to a lambda
+/// whose every result is a fresh string or an interned literal, and only
+/// ever called afterwards (never reassigned, rebound or read as a value, so
+/// every call `f(..)` runs that body). An untyped body `x + "!"` (typed `any`)
+/// qualifies when an operand is statically text: `rt_any_add` then always
+/// concatenates into a new string.
+pub(super) fn fresh_text_lambda_locals(func: &HirFunction, borrow: Option<&BorrowSummary>) -> HashSet<usize> {
+    fn leaves<'e>(e: &'e HirExpr, out: &mut Vec<&'e HirExpr>) -> bool {
+        match &e.kind {
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => leaves(then_branch, out) && leaves(else_branch, out),
+            HirExprKind::If { else_branch: None, .. } => false,
+            _ => {
+                out.push(e);
+                true
+            }
+        }
+    }
+    let leaf_fresh = |e: &HirExpr| match &e.kind {
+        HirExprKind::String(_) => true,
+        HirExprKind::Binary { op: crate::hir::BinOp::Add, left, right } if e.ty == TypeId::ANY => {
+            left.ty == TypeId::STRING || right.ty == TypeId::STRING
+        }
+        _ => e.ty == TypeId::STRING && is_fresh_text_expr(e, borrow),
+    };
+    // Writes (`Let`, `Assign`, `for`, `LetIn`) and value reads of each local;
+    // a callee position `f(..)` is neither.
+    #[derive(Default)]
+    struct Uses<'e> {
+        writes: HashMap<usize, usize>,
+        reads: HashSet<usize>,
+        lambdas: Vec<(usize, &'e HirExpr)>,
+    }
+    fn walk_stmts<'e>(stmts: &'e [HirStmt], u: &mut Uses<'e>) {
+        for stmt in stmts {
+            match stmt {
+                HirStmt::Let { local_index, value, .. } => {
+                    *u.writes.entry(*local_index).or_default() += 1;
+                    if let Some(v) = value {
+                        if matches!(v.kind, HirExprKind::Lambda { .. }) {
+                            u.lambdas.push((*local_index, v));
+                        }
+                    }
+                }
+                HirStmt::Assign { target, value } => {
+                    // A local target is a write, not a read.
+                    if let HirExprKind::Local(idx) = &target.kind {
+                        *u.writes.entry(*idx).or_default() += 1;
+                    } else {
+                        walk_expr(target, u);
+                    }
+                    walk_expr(value, u);
+                    continue;
+                }
+                HirStmt::For { pattern_local: Some(idx), .. } => {
+                    *u.writes.entry(*idx).or_default() += 1;
+                }
+                _ => {}
+            }
+            for list in child_stmt_lists(stmt) {
+                walk_stmts(list, u);
+            }
+            for e in stmt_direct_exprs(stmt) {
+                walk_expr(e, u);
+            }
+        }
+    }
+    fn walk_expr<'e>(e: &'e HirExpr, u: &mut Uses<'e>) {
+        match &e.kind {
+            HirExprKind::Local(idx) => {
+                u.reads.insert(*idx);
+            }
+            HirExprKind::Call { func, args } if matches!(func.kind, HirExprKind::Local(_)) => {
+                for a in args {
+                    walk_expr(a, u);
+                }
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => walk_stmts(stmts, u),
+            HirExprKind::LetIn { local_idx, value, body } => {
+                *u.writes.entry(*local_idx).or_default() += 1;
+                walk_expr(value, u);
+                walk_expr(body, u);
+            }
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                for c in children {
+                    walk_expr(c, u);
+                }
+            }
+        }
+    }
+    let mut u = Uses::default();
+    walk_stmts(&func.body, &mut u);
+    let nparams = func.params.len();
+    let mut out = HashSet::new();
+    for (idx, lambda) in &u.lambdas {
+        let HirExprKind::Lambda { body, .. } = &lambda.kind else {
+            continue;
+        };
+        let mut ls = Vec::new();
+        if *idx >= nparams
+            && u.writes.get(idx) == Some(&1)
+            && !u.reads.contains(idx)
+            && leaves(body, &mut ls)
+            && ls.iter().all(|l| leaf_fresh(l))
+        {
+            out.insert(*idx);
+        }
+    }
+    out
+}
+
+/// Todo 1125: [`is_fresh_string_expr`], or a direct call to a function whose
+/// every result only the caller holds (`BorrowSummary::returns_fresh_text`).
+/// Analysis only: lowering must also confirm the call lowered plain
+/// (`MirLowerer::is_owned_fresh_text`).
+pub(super) fn is_fresh_text_expr(e: &HirExpr, borrow: Option<&BorrowSummary>) -> bool {
+    is_fresh_string_expr(e)
+        || (e.ty == TypeId::STRING
+            && matches!(&e.kind, HirExprKind::Call { func, .. }
+                if matches!(&func.kind, HirExprKind::Global(name) if borrow.is_some_and(|b| b.returns_fresh_text(name)))))
 }
 
 pub(crate) fn compute_array_move_sites(
@@ -3091,7 +3336,7 @@ impl ReleaseScan<'_, '_> {
                 };
                 let fresh_string = slot_ty == TypeId::STRING
                     && value.ty == TypeId::STRING
-                    && is_fresh_string_expr(value);
+                    && is_fresh_text_expr(value, self.a.borrow);
                 // S3: the result of a function that returns a fresh array of
                 // the slot's element type. Slot and result are both plain
                 // arrays, so nothing wraps the buffer on the way in.

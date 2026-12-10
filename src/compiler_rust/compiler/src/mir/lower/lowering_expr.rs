@@ -196,10 +196,16 @@ impl<'a> MirLowerer<'a> {
         // (`StructReturnReleases::arg_temp_sources`).
         let arg_temp = !self.struct_return_releases.arg_temp_sources.is_empty()
             && self.struct_return_releases.arg_temp_sources.contains(&key);
-        if !pending && !temp && !arg_temp {
+        // Todo 1125: the fresh-text receiver of the method call being lowered.
+        let text_receiver = matches!(self.fresh_text_receiver, Some((k, None)) if k == key);
+        if !pending && !temp && !arg_temp && !text_receiver {
             return self.lower_expr_kind(expr);
         }
         let reg = self.lower_expr_kind(expr)?;
+        if text_receiver {
+            let block = self.with_func(|_, current_block| current_block)?;
+            self.fresh_text_receiver = Some((key, Some((reg, block))));
+        }
         if arg_temp {
             self.record_struct_arg_temp(expr, reg);
         }
@@ -281,12 +287,39 @@ impl<'a> MirLowerer<'a> {
                 if track {
                     self.last_plain_method = None;
                 }
+                // Todo 1125: a fresh-text receiver no name holds dies with
+                // a builtin text query whose scalar result cannot alias it.
+                let text_temp = self.is_fresh_text_temp_receiver(receiver, method, expr_ty);
+                let outer_capture = if text_temp {
+                    self.fresh_text_receiver
+                        .replace((&**receiver as *const HirExpr as usize, None))
+                } else {
+                    None
+                };
                 let reg = match self.try_lower_dict_stored_fn_call(receiver, method, args, expr_ty)? {
                     Some(reg) => reg,
                     None => {
                         self.lower_method_call_expr_with_generics(receiver, method, args, dispatch, generic_args)?
                     }
                 };
+                if text_temp {
+                    let captured = std::mem::replace(&mut self.fresh_text_receiver, outer_capture);
+                    if let Some((_, Some((recv, recv_block)))) = captured {
+                        if self.is_owned_fresh_text(receiver, recv) {
+                            self.with_func(|func, current_block| {
+                                // Only in straight-line code: the receiver's
+                                // block must still be current so the drop
+                                // follows the call on every path.
+                                if current_block == recv_block {
+                                    func.block_mut(current_block).unwrap().instructions.push(crate::mir::instructions::MirInst::Drop {
+                                        value: recv,
+                                        ty: TypeId::STRING,
+                                    });
+                                }
+                            })?;
+                        }
+                    }
+                }
                 let plain = if track {
                     self.last_plain_method.take()
                 } else {

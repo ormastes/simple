@@ -550,7 +550,7 @@ impl<'a> MirLowerer<'a> {
                     .then_some(vreg);
                     let fresh_string_vreg = (effective_declared_ty == TypeId::STRING
                         && value_ty == TypeId::STRING
-                        && super::array_move::is_fresh_string_expr(val))
+                        && self.is_owned_fresh_text(val, vreg))
                     .then_some(vreg);
                     // Object release: the register is the result of the
                     // `StructInit` just emitted (one `rt_alloc` block), not an

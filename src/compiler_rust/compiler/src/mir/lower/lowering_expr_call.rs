@@ -778,6 +778,21 @@ impl<'a> MirLowerer<'a> {
         Ok(())
     }
 
+    /// Todo 1125: `reg`, the value `e` lowered to, is a string nothing else
+    /// holds: a fresh string expression, or the result register of a plain
+    /// direct call to a function summarized as returning one
+    /// (`fresh_text_call_regs`). A register that went through any conversion
+    /// after the call is not that result, so it is not admitted. An `any`
+    /// typed one is an untyped lambda's result (`fresh_text_lambdas`): a
+    /// fresh string or a non-heap number, and `rt_string_free` frees only a
+    /// registered heap string.
+    pub(super) fn is_owned_fresh_text(&self, e: &HirExpr, reg: VReg) -> bool {
+        super::array_move::is_fresh_string_expr(e)
+            || (matches!(e.ty, TypeId::STRING | TypeId::ANY)
+                && matches!(e.kind, HirExprKind::Call { .. })
+                && self.fresh_text_call_regs.contains(&reg))
+    }
+
     /// Lower a call. A callee the release proof summarized
     /// (`array_move::BorrowSummary`: borrowed parameters, fresh results) was
     /// analysed as an ordinary direct call of its own body, so it must come
@@ -1473,6 +1488,12 @@ impl<'a> MirLowerer<'a> {
             // Recorded only when the call went to `name` itself (or the
             // `$dupN` definition of it that matches the arguments).
             self.last_plain_call = (specialized_call_target == call_target_name).then(|| (name.clone(), dest));
+            if specialized_call_target == call_target_name
+                && expr_ty == TypeId::STRING
+                && self.borrow_summary.returns_fresh_text(name)
+            {
+                self.fresh_text_call_regs.insert(dest);
+            }
             Ok(dest)
         } else {
             // Indirect call through closure/function pointer
@@ -1536,6 +1557,13 @@ impl<'a> MirLowerer<'a> {
                 });
                 dest
             })?;
+            // Todo 1125: a call of a lambda local whose every result is a
+            // fresh string (`fresh_text_lambdas`).
+            if matches!(&callee.kind, HirExprKind::Local(idx) if self.fresh_text_lambdas.contains(idx))
+                && matches!(expr_ty, TypeId::STRING | TypeId::ANY)
+            {
+                self.fresh_text_call_regs.insert(dest);
+            }
             // The snapshot of a closure that only reads scalars from its
             // parameter has no holder once the call returned
             // (`returned_struct_free::plan_closure_snapshot_frees`).

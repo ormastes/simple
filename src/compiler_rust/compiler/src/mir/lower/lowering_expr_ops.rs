@@ -380,6 +380,17 @@ impl<'a> MirLowerer<'a> {
             // text. Keep identity (`is`), ANY dispatch, and all other types on
             // their existing paths.
             if matches!(op, BinOp::Eq | BinOp::NotEq) && left.ty == TypeId::STRING && right.ty == TypeId::STRING {
+                // Todo 1125: an operand only this comparison holds (a fresh
+                // string or fresh-text call result) dies here; the result is
+                // a bool, so nothing can alias it. JIT release lane only.
+                let fresh_operands: Vec<VReg> = if self.block_array_release {
+                    [(left, left_reg), (right, right_reg)]
+                        .into_iter()
+                        .filter_map(|(e, r)| self.is_owned_fresh_text(e, r).then_some(r))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 return self.with_func(|func, current_block| {
                     let equal = func.new_vreg();
                     func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
@@ -387,6 +398,12 @@ impl<'a> MirLowerer<'a> {
                         target: crate::mir::CallTarget::from_name("rt_text_eq_any"),
                         args: vec![left_reg, right_reg],
                     });
+                    for reg in fresh_operands {
+                        func.block_mut(current_block).unwrap().instructions.push(MirInst::Drop {
+                            value: reg,
+                            ty: TypeId::STRING,
+                        });
+                    }
                     if op == BinOp::Eq {
                         return equal;
                     }
@@ -470,14 +487,14 @@ impl<'a> MirLowerer<'a> {
                 // boxed first (BoxInt/BoxFloat/rt_value_bool) — passing a raw
                 // i64/f64 to rt_to_string prints "<value:0xN>" (#66).
                 let left_needs_conv = left.ty != TypeId::STRING && left.ty != TypeId::ANY;
-                let left_fresh = left_needs_conv || super::array_move::is_fresh_string_expr(left);
+                let left_fresh = left_needs_conv || self.is_owned_fresh_text(left, left_reg);
                 let left_str = if left_needs_conv {
                     self.emit_to_string(left_reg, left.ty)?
                 } else {
                     left_reg
                 };
                 let right_needs_conv = right.ty != TypeId::STRING && right.ty != TypeId::ANY;
-                let right_fresh = right_needs_conv || super::array_move::is_fresh_string_expr(right);
+                let right_fresh = right_needs_conv || self.is_owned_fresh_text(right, right_reg);
                 let right_str = if right_needs_conv {
                     self.emit_to_string(right_reg, right.ty)?
                 } else {

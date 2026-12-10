@@ -598,6 +598,47 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
+    /// Todo 1125: `receiver.method()` reads a string only this call holds
+    /// and the result cannot hold it: a builtin text query (never a user
+    /// `text.m` / UFCS function of that name, which could keep the receiver)
+    /// with a scalar result. JIT release lane only.
+    pub(super) fn is_fresh_text_temp_receiver(&self, receiver: &HirExpr, method: &str, result_ty: TypeId) -> bool {
+        const TEXT_QUERIES: [&str; 14] = [
+            "len",
+            "length",
+            "byte_len",
+            "char_count",
+            "is_empty",
+            "contains",
+            "starts_with",
+            "ends_with",
+            "index_of",
+            "last_index_of",
+            "count",
+            "char_code_at",
+            "byte_at",
+            "hash",
+        ];
+        if !self.block_array_release || !TEXT_QUERIES.contains(&method) || self.function_param_types.contains_key(method) {
+            return false;
+        }
+        let scalar_result = matches!(
+            result_ty,
+            TypeId::BOOL | TypeId::I32 | TypeId::I64 | TypeId::U32 | TypeId::U64 | TypeId::CHAR
+        );
+        let lambda_call = matches!(&receiver.kind, HirExprKind::Call { func, .. }
+            if matches!(&func.kind, HirExprKind::Local(idx) if self.fresh_text_lambdas.contains(idx)));
+        // Text-typed only: a bare method on an erased (`any`) receiver may be
+        // bound by codegen's name-suffix scan to any linked `T.method`
+        // (`is_bare_builtin_collection_method`), which could keep it.
+        receiver.ty == TypeId::STRING
+            && scalar_result
+            && !TEXT_HASH_OWNERS
+                .iter()
+                .any(|owner| self.function_param_types.contains_key(&format!("{owner}.{method}")))
+            && (lambda_call || super::array_move::is_fresh_text_expr(receiver, Some(&self.borrow_summary)))
+    }
+
     pub(super) fn lower_method_call_expr(
         &mut self,
         receiver: &HirExpr,

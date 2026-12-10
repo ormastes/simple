@@ -1,0 +1,336 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (Option A, slice S1)
+# todo: 1125 (doc/08_tracking/todo/todo_db.sdn)
+#
+# A text a call returns had no owner in the seed JIT: `bang(w).len()`,
+# `val t = bang(w)` and `bang(w) == "x"` each leaked one string per
+# evaluation (96 MB at 1e6 calls), while `val t = w + "!"` stayed flat.
+# A function now counts as returning fresh text (`BorrowSummary::
+# returns_fresh_text`) when every result is a fresh string, an interned
+# literal, a uniquely held accumulator local or another such call; its
+# result is then freed like a fresh concatenation.
+#
+# Positive examples: 1,000 evaluations keep the live-string count flat.
+# Negative examples: a callee that may hand out a string someone else holds
+# (a parameter, a global, a field, an array element, `trim`, a reassigned
+# accumulator) is never summarized, so the other holder still reads its
+# bytes after churn; pushed and bound results survive too.
+#
+# @jit_spec_entry
+# The heap counters only observe runtime heap objects, i.e. the JIT lane.
+
+use std.spec.step
+
+extern fn rt_heap_live_count_by_kind(kind: i64) -> i64
+
+val HEAP_KIND_STRING: i64 = 1
+
+fn live_strings() -> i64:
+    rt_heap_live_count_by_kind(HEAP_KIND_STRING)
+
+# Reuses freed blocks with other strings, so a read of a wrongly freed
+# string shows different bytes.
+fn churn() -> i64:
+    var k = 0
+    var acc = 0
+    while k < 2000:
+        val junk = "zz" + "{k}"
+        acc = acc + junk.len()
+        k = k + 1
+    acc
+
+# ---- fresh-text callees -------------------------------------------------------
+
+fn bang(w: text) -> text:
+    w + "!"
+
+fn wrap(w: text) -> text:
+    bang(w)
+
+fn build(n: i64) -> text:
+    var out = "<"
+    var i = 0
+    while i < n:
+        out = out + "é"
+        i = i + 1
+    out
+
+fn lit_or_fresh(n: i64) -> text:
+    if n > 0:
+        return "lit"
+    "x" + "{n}"
+
+# ---- callees that may hand out another holder's string --------------------------
+
+class Holder:
+    name: text
+
+var G_TEXT: text = ""
+
+fn id_text(s: text) -> text:
+    s
+
+fn global_text() -> text:
+    G_TEXT
+
+fn field_text(h: Holder) -> text:
+    h.name
+
+fn elem_text(a: [text]) -> text:
+    a[0]
+
+fn trimmed(s: text) -> text:
+    s.trim()
+
+fn reassigned(k: text) -> text:
+    var out = "a" + "b"
+    out = k
+    out
+
+fn literal_only() -> text:
+    "literal"
+
+# ---- admitted callees whose result gains a second holder -------------------------
+
+var STASH: [text] = []
+var G_KEEP: text = ""
+
+fn stash(s: text) -> i64:
+    STASH.push(s)
+    STASH.len()
+
+fn returned_binding(w: text) -> text:
+    val t = bang(w)
+    return t
+
+fn second_holders(w: text) -> [text]:
+    var out: [text] = []
+    var keep = ""
+    val t1 = bang(w)
+    keep = t1
+    out.push(keep)
+    val t2 = bang(w + "2")
+    G_KEEP = t2
+    val t3 = bang(w + "3")
+    val f = \: t3 + ""
+    out.push(f())
+    val t4 = bang(w + "4")
+    stash(t4)
+    stash(bang(w + "5"))
+    val h = Holder(name: bang(w + "6"))
+    out.push(h.name)
+    var d: {text: text} = {}
+    d["k"] = bang(w + "7")
+    out.push(d["k"])
+    out.push(returned_binding(w + "8"))
+    out.push("{bang(w + "9")}")
+    out.push("a{bang(w)}b")
+    out
+
+# ---- lambdas -------------------------------------------------------------------
+
+# Typed: an untyped lambda's `any` result is admitted only when no linked
+# function is named `*.len` (an erased receiver may bind to one), which the
+# spec library breaks. The untyped form is measured by the RSS probe.
+fn p_lambda_receiver(n: i64) -> i64:
+    val f: fn(text) -> text = \w: w + "!"
+    var acc = 0
+    var i = 0
+    while i < n:
+        acc = acc + f("word").len()
+        i = i + 1
+    acc
+
+fn call_one(g: fn(text) -> text, x: text) -> text:
+    g(x)
+
+fn n_lambdas(kept: text, n: i64) -> i64:
+    val ident = \w: w
+    val captured = \w: kept
+    var swapped = \w: w + "!"
+    swapped = \w: w
+    val passed = \w: w + "?"
+    var acc = 0
+    var i = 0
+    while i < n:
+        acc = acc + ident(kept).len() + captured("x").len() + swapped(kept).len()
+        acc = acc + call_one(passed, "ab").len()
+        i = i + 1
+    acc
+
+# ---- positive ------------------------------------------------------------------
+
+fn p_receiver_call(n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        acc = acc + bang("word").len()
+        i = i + 1
+    acc
+
+fn p_receiver_concat(w: text, n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        acc = acc + (w + "!").len()
+        i = i + 1
+    acc
+
+fn p_let_bound(n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        val t = bang("word")
+        acc = acc + t.len()
+        i = i + 1
+    acc
+
+fn p_concat_operand(n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        val t = bang("word") + "?"
+        acc = acc + t.len()
+        i = i + 1
+    acc
+
+fn p_equality(n: i64) -> i64:
+    var hits = 0
+    var i = 0
+    while i < n:
+        if bang("word") == "word!":
+            hits = hits + 1
+        i = i + 1
+    hits
+
+fn p_delegate_builder_literal(n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        acc = acc + wrap("ab").len() + build(3).len() + lit_or_fresh(i % 2).len()
+        i = i + 1
+    acc
+
+describe "seed JIT frees text returned by a call":
+    it "receiver temporaries of a fresh-text call or concatenation":
+        step("Verify: 1000 calls leave the live-string count flat")
+        val before = live_strings()
+        val a = p_receiver_call(1000)
+        val b = p_receiver_concat("word", 1000)
+        expect(a).to_equal(5000)
+        expect(b).to_equal(5000)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "a let-bound call result and a concatenation operand":
+        step("Verify: 1000 calls leave the live-string count flat")
+        val before = live_strings()
+        expect(p_let_bound(1000)).to_equal(5000)
+        expect(p_concat_operand(1000)).to_equal(6000)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "an equality operand":
+        step("Verify: 1000 comparisons leave the live-string count flat")
+        val before = live_strings()
+        expect(p_equality(1000)).to_equal(1000)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "delegating, accumulator and literal-or-fresh callees":
+        step("Verify: 1000 calls leave the live-string count flat")
+        val before = live_strings()
+        # wrap: 3, build(3): 4 chars ("<" + 3 x é), lit_or_fresh: 2 or 3
+        expect(p_delegate_builder_literal(1000)).to_equal(1000 * (3 + 4) + 500 * 2 + 500 * 3)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "negative: callees that may return another holder's string":
+        step("Verify: every other holder reads its bytes after churn")
+        G_TEXT = "glo" + "bal"
+        val kept = "ke" + "pt"
+        val h = Holder(name: "fi" + "eld")
+        val arr = ["el" + "em"]
+        val padded = "  pad" + "ded  "
+        var acc = 0
+        var i = 0
+        while i < 500:
+            acc = acc + id_text(kept).len() + global_text().len() + field_text(h).len()
+            acc = acc + elem_text(arr).len() + trimmed(padded).len() + reassigned(kept).len()
+            acc = acc + literal_only().len()
+            if id_text(kept) == "kept" and global_text() == "global":
+                acc = acc + 1
+            i = i + 1
+        churn()
+        expect(acc).to_equal(500 * (4 + 6 + 5 + 4 + 6 + 4 + 7 + 1))
+        expect(kept).to_equal("kept")
+        expect(G_TEXT).to_equal("global")
+        expect(h.name).to_equal("field")
+        expect(arr[0]).to_equal("elem")
+        expect(padded).to_equal("  padded  ")
+        expect(literal_only()).to_equal("literal")
+
+    it "negative: pushed and bound fresh-text results keep their bytes":
+        step("Verify: results stored elsewhere read back after churn")
+        val before = live_strings()
+        var got: [text] = []
+        var i = 0
+        while i < 200:
+            got.push(bang("w{i % 3}"))
+            val t = build(2)
+            got.push(t)
+            i = i + 1
+        expect(live_strings() - before >= 400).to_equal(true)
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 200:
+            if got[2 * j] != "w{j % 3}!" or got[2 * j + 1] != "<éé":
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
+
+    it "negative: an admitted result that gains a second holder keeps its bytes":
+        step("Verify: aliases, globals, captures, stores and nested uses read back after churn")
+        val before = live_strings()
+        var rows: [[text]] = []
+        var i = 0
+        while i < 50:
+            rows.push(second_holders("w"))
+            i = i + 1
+        # A held string freed by mistake lowers the live count even when its
+        # bytes still read back: 50 rows of 7 plus 100 stashed are held.
+        expect(live_strings() - before >= 50 * 7 + 100).to_equal(true)
+        var hits = 0
+        var j = 0
+        while j < 50:
+            if bang("ab").contains(bang("b")) and bang("q") == bang("q"):
+                hits = hits + 1
+            j = j + 1
+        churn()
+        expect(hits).to_equal(50)
+        expect(G_KEEP).to_equal("w2!")
+        expect(STASH.len()).to_equal(100)
+        expect(STASH[0]).to_equal("w4!")
+        expect(STASH[1]).to_equal("w5!")
+        var bad = 0
+        var k = 0
+        while k < 50:
+            val r = rows[k]
+            if r[0] != "w!" or r[1] != "w3!" or r[2] != "w6!" or r[3] != "w7!":
+                bad = bad + 1
+            if r[4] != "w8!" or r[5] != "w9!" or r[6] != "aw!b":
+                bad = bad + 1
+            k = k + 1
+        expect(bad).to_equal(0)
+        expect(bang("direct") == "direct!").to_equal(true)
+        expect(bang("direct").len()).to_equal(7)
+
+    it "an untyped lambda's fresh result read as a receiver":
+        step("Verify: 1000 lambda calls leave the live-string count flat")
+        val before = live_strings()
+        expect(p_lambda_receiver(1000)).to_equal(5000)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "negative: lambdas returning a held string, reassigned or passed on":
+        step("Verify: the held string reads back after churn")
+        val kept = "ke" + "pt"
+        expect(n_lambdas(kept, 300)).to_equal(300 * (4 + 4 + 4 + 3))
+        churn()
+        expect(kept).to_equal("kept")
