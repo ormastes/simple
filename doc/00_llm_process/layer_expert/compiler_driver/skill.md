@@ -336,6 +336,12 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
 - Trap: `bin/simple lint` on the seed reports `error[W-ANY-NOTRUN]` ("no check
   worker? set SIMPLE_BINARY") unless `SIMPLE_BINARY=<binary>` is exported; two-arm
   `Option` matches draw `non_exhaustive_match` (same as `project.spl`), left as is.
+- Trap (2026-12-10, broke Stage 2 after #15925): an untyped lambda over a struct
+  field (`decls.any(\d: d.sources.len() > 0)`) fails seed native lowering with
+  `cannot infer field type ... struct 'ANY' field 'sources'`, though the
+  interpreter specs pass. Use an explicit `for` loop (or a typed lambda param) in
+  compiler sources; reproduce with `SIMPLE_BOOTSTRAP=1 SIMPLE_NATIVE_BUILD_RUST=1
+  bin/local/simple native-build --source src/compiler --source src/lib --entry <file> --entry-closure`.
 - Slices 2-5 (2026-11-13, same lane, all unwired): `library_unit_iface_v1.spl`
   (unit source digest; per-module digest = `native_interface_decls_v1` +
   `native_interface_whole_digest_v1`, the body-free carrier — spec proves field
