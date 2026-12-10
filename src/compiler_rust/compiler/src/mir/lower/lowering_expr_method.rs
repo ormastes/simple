@@ -2008,8 +2008,14 @@ impl<'a> MirLowerer<'a> {
                 let dest =
                     self.lower_builtin_call_expr(runtime_name, std::slice::from_ref(receiver), TypeId::STRING)?;
                 // Todo 1125: a fresh string or the shared "" (see
-                // `array_move::is_fresh_text_method`).
-                if self.block_array_release {
+                // `array_move::is_fresh_text_method`) -- unless a co-compiled
+                // definition of that name (the pure-Simple runtime's
+                // `core_string.spl` returns an empty receiver itself) could
+                // be what the call binds to.
+                if self.block_array_release
+                    && !self.hir_functions_by_name.contains_key(runtime_name)
+                    && !self.function_param_types.contains_key(runtime_name)
+                {
                     self.fresh_text_call_regs.insert(dest);
                 }
                 return Ok(dest);

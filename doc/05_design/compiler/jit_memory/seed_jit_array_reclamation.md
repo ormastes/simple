@@ -739,7 +739,7 @@ Second slice (2026-12-10):
 
 - **Borrowed text parameters** (`compute_text_borrows`, `BorrowSummary::
   text_param_borrows`): a free function's `text` parameter that every
-  definition only reads (`text_local_only_read`: scalar text queries,
+  definition only reads (`text_locals_only_read`: scalar text queries,
   comparisons, `+`, print; never written, bound, returned, stored or
   captured, no `defer`), or passes bare to another borrowed parameter
   (greatest fixpoint). A query method a user function could bind to (a free

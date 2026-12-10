@@ -669,6 +669,9 @@ pub(crate) struct BorrowSummary {
     /// hold the string once the call returns, so a caller may free a fresh
     /// argument right after it.
     text_params: HashMap<String, Vec<bool>>,
+    /// The `m` of every `T.m` in `fresh_texts`: a cheap pre-check before a
+    /// receiver's `T.m` key is built (`is_fresh_text_expr`).
+    fresh_text_methods: HashSet<String>,
     /// Todo 611: functions and `T.m` methods whose struct/class parameter
     /// at a position is only borrowed (`object_borrow::compute_object_borrows`).
     /// Kept apart from `params`: no array verdict and no `contains` answer
@@ -1033,6 +1036,11 @@ pub(crate) fn compute_borrow_summary(
         &summary,
         method_static,
     );
+    summary.fresh_text_methods = summary
+        .fresh_texts
+        .iter()
+        .filter_map(|name| name.split_once('.').map(|(_, m)| m.to_string()))
+        .collect();
     // A class handle: one `rt_alloc` block stored by reference, never a
     // value struct (copied on store) and no `@inject` constructor.
     let class_ok = |ty: TypeId| {
@@ -1621,20 +1629,22 @@ fn compute_fresh_returns(
 /// Todo 1125 "borrows its text parameter" summary (see
 /// `BorrowSummary::text_params`). A text parameter qualifies when every
 /// definition of the name (same arity, `borrow_summary_def_ok`, no `defer`)
-/// only reads it (`text_local_only_read`: scalar text queries no user
+/// only reads it (`text_locals_only_read`: scalar text queries no user
 /// function shadows, comparisons, `+`, print), never writes it, and passes
 /// it bare only to parameters that are borrowed too (greatest fixpoint, so
 /// recursion is admitted and any chain to a keeping use is not).
 fn compute_text_borrows(functions: &[HirFunction], excluded: &dyn Fn(&str) -> bool) -> HashMap<String, Vec<bool>> {
     // A free `len` or a `text.len` may be what `s.len()` binds to, and it
     // may keep `s` (the lowering-side `is_fresh_text_temp_receiver` gate).
-    let names: HashSet<&str> = functions.iter().map(|f| f.name.as_str()).collect();
-    let shadowed = |m: &str| {
-        names.contains(m)
-            || ["text", "str", "String", "string"]
-                .iter()
-                .any(|owner| names.contains(format!("{owner}.{m}").as_str()))
-    };
+    let shadow_names: HashSet<&str> = functions
+        .iter()
+        .filter_map(|f| match f.name.split_once('.') {
+            None => Some(f.name.as_str()),
+            Some((owner, m)) if matches!(owner, "text" | "str" | "String" | "string") => Some(m),
+            Some(_) => None,
+        })
+        .collect();
+    let shadowed = |m: &str| shadow_names.contains(m);
     let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
     for func in functions {
         by_name.entry(func.name.as_str()).or_default().push(func);
@@ -1652,16 +1662,24 @@ fn compute_text_borrows(functions: &[HirFunction], excluded: &dyn Fn(&str) -> bo
         let mut marks: Vec<bool> = (0..arity)
             .map(|pos| defs.iter().all(|f| f.params[pos].ty == TypeId::STRING))
             .collect();
-        for (pos, mark) in marks.iter_mut().enumerate() {
-            if !*mark {
-                continue;
+        let vars: Vec<usize> = (0..arity).filter(|pos| marks[*pos]).collect();
+        if vars.is_empty() {
+            continue;
+        }
+        let mut calls = Vec::new();
+        for f in defs {
+            for (k, ok) in text_locals_only_read(&f.body, &vars, &shadowed, Some(&mut calls))
+                .into_iter()
+                .enumerate()
+            {
+                if !ok {
+                    marks[vars[k]] = false;
+                }
             }
-            let mut calls = Vec::new();
-            *mark = defs
-                .iter()
-                .all(|f| text_local_only_read(&f.body, pos, &shadowed, Some(&mut calls)));
-            if *mark {
-                deps.insert((name.to_string(), pos), calls);
+        }
+        for (k, callee, pos, n) in calls {
+            if marks[vars[k]] {
+                deps.entry((name.to_string(), vars[k])).or_default().push((callee, pos, n));
             }
         }
         if marks.iter().any(|&m| m) {
@@ -1725,7 +1743,7 @@ fn compute_fresh_texts(
     let mut fresh: HashSet<String> = HashSet::new();
     let mut deps: HashMap<String, Vec<String>> = HashMap::new();
     'names: for (name, defs) in &by_name {
-        if !fresh_factory_name_ok(name) || excluded(name) || tails.conflicts(name) {
+        if !fresh_factory_name_ok(name) || excluded(name) || (name.contains('.') && tails.conflicts(name)) {
             continue;
         }
         // `T.m` (todo 1125, as for `object_borrow::compute_fresh_objects`):
@@ -1974,6 +1992,8 @@ pub(super) fn is_fresh_text_expr(e: &HirExpr, borrow: Option<&BorrowSummary>, re
             && matches!(&e.kind, HirExprKind::Call { func, .. }
                 if matches!(&func.kind, HirExprKind::Global(name) if borrow.is_some_and(|b| b.returns_fresh_text(name)))))
         || (e.ty == TypeId::STRING
+            && matches!(&e.kind, HirExprKind::MethodCall { method, .. }
+                if borrow.is_some_and(|b| b.fresh_text_methods.contains(method.as_str())))
             && registry
                 .and_then(|r| super::object_borrow::method_factory_key(r, e))
                 .is_some_and(|key| borrow.is_some_and(|b| b.returns_fresh_text(&key))))
@@ -2981,64 +3001,74 @@ fn scan_pure_string_consumer<S: StringReadScan>(scan: &mut S, e: &HirExpr) -> bo
 /// function-wide), so any `defer` makes the answer false. `seen == total`
 /// rejects a mention the statement walk does not reach.
 pub(super) fn text_loop_var_only_read(body: &[HirStmt], var: usize) -> bool {
-    text_local_only_read(body, var, &|_| false, None)
+    text_locals_only_read(body, &[var], &|_| false, None)[0]
 }
 
-/// [`text_loop_var_only_read`] for any text local `var` of `body`. A method
-/// `shadowed` names may bind to a user body that keeps its receiver, so it
-/// is not a pure read. With `deps` (todo 1125, `compute_text_borrows`),
-/// `var` passed bare as a text argument of a direct call is allowed and
-/// recorded as `(callee, position, argument count)`: the caller drops the
-/// verdict unless that parameter is borrowed too.
-fn text_local_only_read(
+/// [`text_loop_var_only_read`] for each text local in `vars` (one walk of
+/// `body` for all of them). A method `shadowed` names may bind to a user
+/// body that keeps its receiver, so it is not a pure read. With `deps`
+/// (todo 1125, `compute_text_borrows`), `vars[k]` passed bare as a text
+/// argument of a direct call is allowed and recorded as `(k, callee,
+/// position, argument count)`: the caller drops the verdict unless that
+/// parameter is borrowed too.
+fn text_locals_only_read(
     body: &[HirStmt],
-    var: usize,
+    vars: &[usize],
     shadowed: &dyn Fn(&str) -> bool,
-    deps: Option<&mut Vec<(String, usize, usize)>>,
-) -> bool {
+    deps: Option<&mut Vec<(usize, String, usize, usize)>>,
+) -> Vec<bool> {
     if stmts_have_defer(body) {
-        return false;
+        return vec![false; vars.len()];
     }
-    struct Scan<'s, 'd> {
-        var: usize,
-        bad: bool,
-        seen: usize,
+    struct Scan<'v, 's, 'd> {
+        vars: &'v [usize],
+        bad: Vec<bool>,
+        seen: Vec<usize>,
         shadowed: &'s dyn Fn(&str) -> bool,
-        deps: Option<&'d mut Vec<(String, usize, usize)>>,
+        deps: Option<&'d mut Vec<(usize, String, usize, usize)>>,
     }
-    impl StringReadScan for Scan<'_, '_> {
+    impl StringReadScan for Scan<'_, '_, '_> {
         fn local_ty(&self, idx: usize) -> TypeId {
-            if idx == self.var {
+            if self.vars.contains(&idx) {
                 TypeId::STRING
             } else {
                 TypeId::ANY
             }
         }
         fn mark_bad(&mut self, idx: usize) {
-            if idx == self.var {
-                self.bad = true;
+            if let Some(k) = self.vars.iter().position(|v| *v == idx) {
+                self.bad[k] = true;
             }
         }
         fn visit_expr(&mut self, e: &HirExpr) {
             self.expr(e);
         }
     }
-    impl Scan<'_, '_> {
+    impl Scan<'_, '_, '_> {
+        /// `vars` slot of a bare text-typed mention of one of them.
+        fn lent(&self, a: &HirExpr) -> Option<usize> {
+            match a.kind {
+                HirExprKind::Local(i) if a.ty == TypeId::STRING => self.vars.iter().position(|v| *v == i),
+                _ => None,
+            }
+        }
         fn expr(&mut self, e: &HirExpr) {
-            if let (Some(deps), HirExprKind::Call { func, args }) = (self.deps.as_deref_mut(), &e.kind) {
-                if let HirExprKind::Global(callee) = &func.kind {
-                    let var = self.var;
-                    let lent = |a: &HirExpr| a.ty == TypeId::STRING && matches!(a.kind, HirExprKind::Local(i) if i == var);
-                    if args.iter().any(lent) {
-                        for (pos, a) in args.iter().enumerate() {
-                            if lent(a) {
-                                deps.push((callee.clone(), pos, args.len()));
+            if self.deps.is_some() {
+                if let HirExprKind::Call { func, args } = &e.kind {
+                    if let HirExprKind::Global(callee) = &func.kind {
+                        if args.iter().any(|a| self.lent(a).is_some()) {
+                            for (pos, a) in args.iter().enumerate() {
+                                match self.lent(a) {
+                                    Some(k) => {
+                                        if let Some(deps) = self.deps.as_deref_mut() {
+                                            deps.push((k, callee.clone(), pos, args.len()));
+                                        }
+                                    }
+                                    None => self.expr(a),
+                                }
                             }
+                            return;
                         }
-                        for a in args.iter().filter(|a| !lent(a)) {
-                            self.expr(a);
-                        }
-                        return;
                     }
                 }
             }
@@ -3054,8 +3084,10 @@ fn text_local_only_read(
                 | HirExprKind::GeneratorCreate { .. }
                 | HirExprKind::FutureCreate { .. }
                 | HirExprKind::ActorSpawn { .. } => {
-                    if count_mentions_expr(e, self.var) > 0 {
-                        self.bad = true;
+                    let mut locals = Vec::new();
+                    collect_local_uses_expr(e, &mut locals);
+                    for l in locals {
+                        self.mark_bad(l);
                     }
                 }
                 HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => self.stmts(stmts, false),
@@ -3074,7 +3106,13 @@ fn text_local_only_read(
             for stmt in stmts {
                 for e in stmt_direct_exprs(stmt) {
                     if count {
-                        self.seen += count_mentions_expr(e, self.var);
+                        let mut locals = Vec::new();
+                        collect_local_uses_expr(e, &mut locals);
+                        for l in locals {
+                            if let Some(k) = self.vars.iter().position(|v| *v == l) {
+                                self.seen[k] += 1;
+                            }
+                        }
                     }
                     self.expr(e);
                 }
@@ -3085,15 +3123,24 @@ fn text_local_only_read(
         }
     }
     let mut scan = Scan {
-        var,
-        bad: false,
-        seen: 0,
+        vars,
+        bad: vec![false; vars.len()],
+        seen: vec![0; vars.len()],
         shadowed,
         deps,
     };
     scan.stmts(body, true);
-    let total: usize = body.iter().map(|s| count_mentions_stmt(s, var)).sum();
-    !scan.bad && scan.seen == total
+    let mut total = vec![0usize; vars.len()];
+    let mut locals = Vec::new();
+    for stmt in body {
+        collect_local_uses_stmt(stmt, &mut locals);
+    }
+    for l in locals {
+        if let Some(k) = vars.iter().position(|v| *v == l) {
+            total[k] += 1;
+        }
+    }
+    (0..vars.len()).map(|k| !scan.bad[k] && scan.seen[k] == total[k]).collect()
 }
 
 fn stmts_have_defer(stmts: &[HirStmt]) -> bool {
