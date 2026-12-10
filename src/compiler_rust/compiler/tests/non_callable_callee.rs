@@ -744,3 +744,67 @@ fn a_labeled_tuple_field_call_keeps_the_call_checks() {
     assert_type_mismatch(&with_apply("    val t = (f: half, n: 1)\n    apply(t.f, 7)\n"));
 }
 
+
+/// Todo 1133: a literal on EVERY return path is range-checked, not only a
+/// top-level tail. Base: an unannotated `h` with `if x > 3: return
+/// 5000000000` (or an if/else tail) passed as `fn(i64) -> i32` was accepted
+/// and the JIT truncated it; a declared `-> i32` fn returning `5000000000`
+/// on any path (tail, `return`, nested `return`, if/else tail) was accepted
+/// too.
+#[test]
+fn a_literal_on_any_return_path_must_fit_the_result() {
+    let into_i32 = "fn apply(g: fn(i64) -> i32, v: i64) -> i64:\n    val t = g(v)\n    t + 1\n";
+    let into_i64 = "fn apply(g: fn(i64) -> i64, v: i64) -> i64:\n    val t = g(v)\n    t + 1\n";
+    // unannotated fn used as a function value
+    assert_type_mismatch(&format!(
+        "fn h(x: i64):\n    if x > 3:\n        return 5000000000\n    7\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 9)\n"
+    ));
+    assert_type_mismatch(&format!(
+        "fn h(x: i64):\n    if x > 3:\n        5000000000\n    else:\n        7\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 9)\n"
+    ));
+    assert_type_mismatch(&format!(
+        "fn h(x: i64):\n    match x:\n        case 1: 7\n        case _: 5000000000\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 9)\n"
+    ));
+    assert_type_mismatch(&format!(
+        "fn h(x: i64):\n    while x > 3:\n        return 5000000000\n    7\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 9)\n"
+    ));
+    // declared result
+    for body in [
+        "    if x > 3:\n        return 5000000000\n    7\n",
+        "    5000000000\n",
+        "    return 5000000000\n",
+        "    if x > 3:\n        5000000000\n    else:\n        7\n",
+        "    if x > 3:\n        7\n    elif x > 1:\n        -5000000000\n    else:\n        8\n",
+        "    match x:\n        case 1: 7\n        case _: 5000000000\n",
+        "    match x:\n        case 1: 5000000000\n        case _: 7\n",
+        "    match x:\n        case 1:\n            return 5000000000\n        case _: 7\n",
+    ] {
+        assert_type_mismatch(&format!("fn f(x: i64) -> i32:\n{body}\nfn main() -> i64:\n    val t = f(9)\n    t + 1\n"));
+    }
+    assert_type_mismatch("fn f(x: i64) -> u8:\n    if x > 3:\n        return 300\n    7\n\nfn main() -> i64:\n    val t = f(9)\n    t + 1\n");
+    assert_type_mismatch("fn f(x: i64) -> u8:\n    if x > 3:\n        return -1\n    7\n\nfn main() -> i64:\n    val t = f(9)\n    t + 1\n");
+    // in-range literals, i64 slots and int -> f64 stay accepted. `main`
+    // keeps its result inside i32: the interpreter harness reads it as an
+    // i32 exit value.
+    check_both(&[
+        (format!("fn h(x: i64):\n    if x > 3:\n        return 50\n    7\n\n{into_i32}\nfn main() -> i64:\n    apply(h, 9) * 100 + apply(h, 1)\n").as_str(), 5108),
+        (format!("fn h(x: i64):\n    if x > 3:\n        return 5000000000\n    7\n\n{into_i64}\nfn main() -> i64:\n    apply(h, 9) - 4999999000\n").as_str(), 1001),
+        ("fn f(x: i64) -> i32:\n    if x > 3:\n        return 2147483647\n    -2147483648\n\nfn main() -> i64:\n    val a: i64 = f(9)\n    val b: i64 = f(1)\n    a + b\n", -1),
+        ("fn f(x: i64) -> i64:\n    if x > 3:\n        return 5000000000\n    7\n\nfn main() -> i64:\n    f(9) - 4999999000\n", 1000),
+        ("fn f(x: i64) -> i32:\n    match x:\n        case 1: 2147483647\n        case _: 7\n\nfn main() -> i64:\n    val t: i64 = f(9)\n    t\n", 7),
+        ("fn f(x: i64) -> u8:\n    if x > 3:\n        return 255\n    0\n\nfn main() -> i64:\n    val t: i64 = f(9)\n    t\n", 255),
+        ("fn f(x: i64) -> f64:\n    if x > 3:\n        return 5\n    2.5\n\nfn main() -> i64:\n    (f(9) * 2.0) as i64\n", 10),
+    ]);
+    // a negated in-range literal on an if/else tail: lowered (no E1003),
+    // returned by the interpreter, and read back as -7 by this harness's JIT.
+    // `t + 1` is not compared on this harness: its bare hir::lower ->
+    // lower_to_mir -> JIT pipeline gives 4294967290 for `val t: i64 = f(9)`
+    // then `t + 1` with `f -> i32` returning -7 (todo 1135), while
+    // `SIMPLE_JIT_STRICT=1 simple run --mode=jit` gives -6.
+    let neg_tail = "fn f(x: i64) -> i32:\n    if x > 3:\n        -7\n    else:\n        7\n\nfn main() -> i64:\n    val t: i64 = f(9)\n    t + 1\n";
+    lower(neg_tail).expect("an in-range negated literal lowers");
+    assert_eq!(interp_run(neg_tail), Ok(-6));
+    let neg_tail_eq = "fn f(x: i64) -> i32:\n    if x > 3:\n        -7\n    else:\n        7\n\nfn main() -> i64:\n    val t: i64 = f(9)\n    if t == -7:\n        1\n    else:\n        0\n";
+    check_both(&[(neg_tail_eq, 1)]);
+}
+
