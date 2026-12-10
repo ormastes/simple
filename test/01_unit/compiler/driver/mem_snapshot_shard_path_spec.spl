@@ -1,0 +1,27 @@
+"""MIR shard workers record provider_session rows to their own sink file.
+
+Workers never own SIMPLE_MEM_SNAPSHOT_FILE (O_EXCL; see
+mem_snapshot_owner_v1_spec), so an N-shard replay wrote no provider_session
+rows and the MIR peak could not be attributed. Each worker now claims
+`<SIMPLE_MEM_SNAPSHOT_FILE>.shard<index>` (O_EXCL, like the parent), derived
+from its SIMPLE_MIR_SHARD "<index>/<count>" spec, so workers never share a file.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.driver.driver_mem_snapshot.{mem_snapshot_worker_path_v1}
+
+describe "mem_snapshot_worker_path_v1":
+    it "gives each shard its own file derived from the parent path":
+        expect(mem_snapshot_worker_path_v1("/tmp/m.snap", "0/8")).to_equal("/tmp/m.snap.shard0")
+        expect(mem_snapshot_worker_path_v1("/tmp/m.snap", "7/8")).to_equal("/tmp/m.snap.shard7")
+
+    it "never collides between distinct shard indexes":
+        expect(mem_snapshot_worker_path_v1("a", "1/8") != mem_snapshot_worker_path_v1("a", "2/8")).to_equal(true)
+
+    it "yields no path when snapshots are disabled":
+        expect(mem_snapshot_worker_path_v1("", "3/8")).to_equal("")
+
+    it "yields no path for a non-shard process or malformed spec":
+        expect(mem_snapshot_worker_path_v1("/tmp/m.snap", "")).to_equal("")
+        expect(mem_snapshot_worker_path_v1("/tmp/m.snap", "x/8")).to_equal("")
+        expect(mem_snapshot_worker_path_v1("/tmp/m.snap", "/8")).to_equal("")
