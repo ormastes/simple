@@ -1145,7 +1145,9 @@ fn aliased_extern_target(name: &str) -> Option<String> {
         crate::interpreter::owner_bindings(&current).and_then(|b| b.get(name).map(std::borrow::Cow::into_owned))?;
     for _ in 0..8 {
         if source != name && EXTERN_FUNCTIONS.with(|cell| cell.borrow().contains(source.as_str())) {
-            return Some(source);
+            // A body-less alias binds the target its DECLARING module names
+            // (todo 1138), not whatever the caller would resolve `source` to.
+            return Some(crate::interpreter::extern_link_target_of(&owner, &source).unwrap_or(source));
         }
         let (next_owner, next_source) =
             crate::interpreter::owner_bindings(&owner).and_then(|b| b.get(&source).map(std::borrow::Cow::into_owned))?;

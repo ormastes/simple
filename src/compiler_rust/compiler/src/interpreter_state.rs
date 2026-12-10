@@ -1977,8 +1977,10 @@ pub(crate) struct ExternLinks {
 /// Register an `extern fn` declaration for interpreter dispatch, recording
 /// its declaring module and link symbol (same `extern_attribute_link_target`
 /// rule as the seed native-build, todo 1138) so a call to an alias dispatches
-/// the target the CALLER's module binds (`extern_link_target`).
-pub(crate) fn register_extern_decl(ext: &simple_parser::ast::ExternDef) {
+/// the target the CALLER's module binds (`extern_link_target`). The owner is
+/// the flatten owner attribute, else `module_owner` (a separately evaluated
+/// module, or the running module for a block-local extern), else `<entry>`.
+pub(crate) fn register_extern_decl(ext: &simple_parser::ast::ExternDef, module_owner: Option<&str>) {
     EXTERN_FUNCTIONS.with(|cell| cell.borrow_mut().insert(ext.name.clone()));
     let target = crate::hir::lower::module_lowering::extern_attribute_link_target(&ext.attributes)
         .unwrap_or_else(|| ext.name.clone());
@@ -1987,6 +1989,7 @@ pub(crate) fn register_extern_decl(ext: &simple_parser::ast::ExternDef) {
         .iter()
         .find_map(|a| a.name.strip_prefix(FLATTEN_MODULE_OWNER_ATTR_PREFIX))
         .map(|raw| Arc::from(crate::interpreter::normalize_path_key(std::path::Path::new(raw)).to_string_lossy().as_ref()))
+        .or_else(|| module_owner.map(Arc::from))
         .unwrap_or_else(|| Arc::from("<entry>"));
     EXTERN_LINK_NAMES.with(|cell| {
         let mut links = cell.borrow_mut();
@@ -2013,19 +2016,14 @@ pub(crate) fn extern_link_target(name: &str) -> Option<String> {
         if !links.any_alias {
             return None;
         }
-        let link = |owner: &str, ext: &str| -> Option<String> {
-            links
-                .decls
-                .get(ext)?
-                .iter()
-                .filter(|(o, _)| &**o == owner)
-                .map(|(_, target)| target.as_str())
-                .reduce(|a, b| if a == b { a } else { ext })
-                .map(str::to_string)
-        };
-        let current = CURRENT_EXEC_MODULE
-            .with(|c| c.borrow().clone())
-            .unwrap_or_else(|| Arc::from("<entry>"));
+        let link = |owner: &str, ext: &str| links.link(owner, ext);
+        // The module that WROTE the running code: a closure binds its defining
+        // module's alias, not the invoking module's (`private_call_caller`
+        // follows the closure origin stamp). The entry file maps back to the
+        // `<entry>` owner its own declarations are registered under.
+        let caller = crate::interpreter::interpreter_module::private_call_caller();
+        let entry_key = CURRENT_FILE.with(|c| c.borrow().as_deref().map(crate::interpreter::module_cache::module_owner_key));
+        let current: Arc<str> = if entry_key.as_ref() == Some(&caller) { Arc::from("<entry>") } else { caller };
         let own_bodied = FUNCTION_OVERLOADS.with(|overloads| {
             overloads.borrow().get(name).is_some_and(|defs| {
                 defs.iter()
@@ -2038,10 +2036,18 @@ pub(crate) fn extern_link_target(name: &str) -> Option<String> {
         if let Some(target) = link(&current, name) {
             return (target != name).then_some(target);
         }
-        if let Some((source_owner, source)) =
-            owner_bindings(&current).and_then(|b| b.get(name).map(std::borrow::Cow::into_owned))
-        {
+        let bindings = owner_bindings(&current);
+        if let Some((source_owner, source)) = bindings.as_ref().and_then(|b| b.get(name).map(std::borrow::Cow::into_owned)) {
             return link(&source_owner, &source).filter(|target| *target != source);
+        }
+        // A glob import (`use m.*`, recorded as the `*` binding or as layers)
+        // of a module that declares the alias.
+        if let Some(b) = bindings.as_ref() {
+            let star = b.get("*").map(|binding| binding.0.clone());
+            let globbed = star.iter().chain(b.layer_owners()).find_map(|owner| link(owner, name));
+            if let Some(target) = globbed {
+                return (target != name).then_some(target);
+            }
         }
         if FUNCTION_OVERLOADS.with(|overloads| overloads.borrow().contains_key(name)) {
             return None;
@@ -2050,6 +2056,32 @@ pub(crate) fn extern_link_target(name: &str) -> Option<String> {
         let first = &decls.first()?.1;
         (first != name && decls.iter().all(|(_, target)| target == first)).then(|| first.clone())
     })
+}
+
+/// The link symbol of extern `name` as DECLARED by module `owner`, when it is
+/// an alias (an import binding resolved to its declaring module).
+pub(crate) fn extern_link_target_of(owner: &str, name: &str) -> Option<String> {
+    EXTERN_LINK_NAMES.with(|cell| {
+        let links = cell.borrow();
+        if !links.any_alias {
+            return None;
+        }
+        links.link(owner, name).filter(|target| target != name)
+    })
+}
+
+impl ExternLinks {
+    /// `owner`'s link symbol for `ext`; `ext` itself when `owner`'s own
+    /// declarations disagree (binds nothing, so the call fails loudly).
+    fn link(&self, owner: &str, ext: &str) -> Option<String> {
+        self.decls
+            .get(ext)?
+            .iter()
+            .filter(|(o, _)| &**o == owner)
+            .map(|(_, target)| target.as_str())
+            .reduce(|a, b| if a == b { a } else { ext })
+            .map(str::to_string)
+    }
 }
 
 /// Insert an enum into `GLOBAL_ENUMS` and record an undo entry if inside a

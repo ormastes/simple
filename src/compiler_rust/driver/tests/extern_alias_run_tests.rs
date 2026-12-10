@@ -168,3 +168,31 @@ fn renamed_alias_import_binds_target_beside_unrelated_bodied_fn() {
         "alias_is_pid=true; helper=42;",
     );
 }
+
+/// A closure binds the alias of the module that WROTE it, in both
+/// directions: d1's closure invoked from d2, and d2's closure invoked from d1.
+#[test]
+fn closure_binds_alias_of_its_defining_module() {
+    let d1 = "@extern(\"runtime\", \"rt_getpid\")\nfn q() -> i64\n\npub fn one() -> i64:\n    q()\n\npub fn mk() -> fn() -> i64:\n    \\: q()\n\npub fn call_it(f: fn() -> i64) -> i64:\n    f()\n";
+    let d2 = "use d1.{one, call_it}\n\n@extern(\"runtime\", \"rt_time_now_unix_micros\")\nfn q() -> i64\n\npub fn apply(f: fn() -> i64) -> i64:\n    f()\n\npub fn nested() -> i64:\n    val p = one()\n    val m = q()\n    if p < 100000000 and m > 100000000: 1 else: 0\n\npub fn via_d1() -> i64:\n    call_it(\\: q())\n";
+    let main = "use d1.{mk}\nuse d2.{apply, nested, via_d1}\n\nfn main():\n    val f = mk()\n    val a = apply(f)\n    val n = nested()\n    val v = via_d1()\n    print \"closure_pid={a < 100000000}; nested_ok={n}; d2_closure_in_d1_micros={v > 100000000};\"\n";
+    assert_prints(
+        "closure",
+        &[("d1.spl", d1), ("d2.spl", d2), ("main.spl", main)],
+        "closure_pid=true; nested_ok=1; d2_closure_in_d1_micros=true;",
+    );
+}
+
+/// A glob-imported pub alias binds beside an unrelated module's private
+/// same-named alias of another target.
+#[test]
+fn glob_imported_alias_binds_beside_unrelated_private_alias() {
+    let d1 = "@extern(\"runtime\", \"rt_getpid\")\npub fn q() -> i64\n";
+    let d2 = "@extern(\"runtime\", \"rt_time_now_unix_micros\")\nfn q() -> i64\n\npub fn two() -> i64:\n    q()\n";
+    let main = "use d1.*\nuse d2.{two}\n\nfn main():\n    val a = q()\n    val b = two()\n    print \"glob_pid={a < 100000000}; two_micros={b > 100000000};\"\n";
+    assert_prints(
+        "glob",
+        &[("d1.spl", d1), ("d2.spl", d2), ("main.spl", main)],
+        "glob_pid=true; two_micros=true;",
+    );
+}

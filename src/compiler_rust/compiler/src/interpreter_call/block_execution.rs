@@ -1076,7 +1076,8 @@ pub(super) fn exec_block_closure_into(
             Node::Extern(ext) => {
                 // Handle extern function declarations inside block closures (like in `it` blocks)
                 // Register the extern function so it can be called within this block
-                crate::interpreter::register_extern_decl(ext);
+                let owner = crate::interpreter::CURRENT_EXEC_MODULE.with(|c| c.borrow().clone());
+                crate::interpreter::register_extern_decl(ext, owner.as_deref());
                 last_value = Value::Nil;
             }
             Node::With(with_stmt) => {
