@@ -467,7 +467,9 @@ link set contains no `gc_*` object.
 
 The compiler (`src/compiler`, 2,968 files) and the app (`src/app`, 4,062
 files) need the same treatment before Stage 3 can pass; their numbered layers
-and sub-apps are the natural units. That partition is not part of this design.
+and sub-apps are the natural units. That partition is not part of this design;
+it is `doc/05_design/lib/stdlib/compiler_app_library_units.md`
+(56 units, 55 populated, gate `check-compiler-app-unit-graph.shs`).
 
 ## 7. Owner decisions
 
