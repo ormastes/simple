@@ -27281,6 +27281,30 @@ int8_t rt_file_write_bytes_array(int64_t path, int64_t data) {
     return ok;
 }
 
+/* Array-valued entry for compiled Simple `[u8]` (runtime array value, not a
+ * ptr/len pair): decode like rt_file_write_bytes_array, then append the record
+ * to a claimed trace fd with rt_mem_trace_append_bytes. Rust twin:
+ * rt_mem_trace_append_array in compiler_rust/runtime/src/value/sffi/file_io/file_ops.rs. */
+int8_t rt_mem_trace_append_array(int64_t fd, int64_t data) {
+    SplArray* a = (SplArray*)(intptr_t)data;
+    int64_t n, i;
+    unsigned char buf[65536];
+    int packed;
+    if (a == NULL) return 0;
+    n = rt_array_len(a);
+    if (n <= 0 || n > (int64_t)sizeof(buf)) return 0;
+    packed = rt_array_is_byte_packed(a);
+    for (i = 0; i < n; i++) {
+        int64_t v = rt_array_get(a, i);
+        if (!packed) {
+            if (!rt_core_is_int(v)) return 0;
+            v = rt_core_as_int(v);
+        }
+        buf[i] = (unsigned char)(v & 0xFF);
+    }
+    return (int8_t)(rt_mem_trace_append_bytes(fd, buf, n) != 0);
+}
+
 /* Erased collection receivers use a tagged key/index, unlike the raw index
  * accepted by rt_array_remove. Match the Rust receiver dispatcher, including
  * NIL for invalid array indices, missing dict keys and other receivers.

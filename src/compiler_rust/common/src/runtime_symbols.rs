@@ -2585,6 +2585,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_mem_snapshot_close",
     "rt_mem_snapshot_open",
     "rt_mem_snapshot_record",
+    "rt_mem_trace_append_array",
+    "rt_mem_trace_append_bytes",
     "rt_string_parse_int",
     "rt_value_as_bool",
     "rt_value_is_bool",

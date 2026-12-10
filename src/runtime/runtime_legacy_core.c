@@ -773,6 +773,33 @@ int rt_mem_snapshot_append_flush(int64_t fd, const char* record, int64_t len) {
     return rt_mem_snapshot_append_flush_raw(fd, record, len);
 }
 
+/* Binary-safe append of one record to a claimed trace fd (Spy phase markers).
+ * Same durability as rt_mem_snapshot_append_flush (write loop + flush) but
+ * accepts NUL bytes and records not ending in '\n'. Rust twin:
+ * compiler_rust/runtime/src/mem_snapshot.rs rt_mem_trace_append_bytes. */
+int rt_mem_trace_append_bytes(int64_t fd64, const uint8_t* data, int64_t len) {
+#if defined(_WIN32)
+    if (fd64 <= 0 || !data || len <= 0 || len > 65536) return 0;
+    HANDLE file = (HANDLE)(intptr_t)fd64;
+    int64_t off = 0;
+    while (off < len) {
+        DWORD written = 0;
+        if (!WriteFile(file, data + off, (DWORD)(len - off), &written, NULL) || written == 0) return 0;
+        off += (int64_t)written;
+    }
+    return FlushFileBuffers(file) != 0;
+#else
+    if (fd64 < 0 || fd64 > INT_MAX || !data || len <= 0 || len > 65536) return 0;
+    int64_t off = 0;
+    while (off < len) {
+        ssize_t n = write((int)fd64, data + off, (size_t)(len - off));
+        if (n <= 0) return 0;
+        off += n;
+    }
+    return fsync((int)fd64) == 0;
+#endif
+}
+
 static int rt_mem_snapshot_token(char* out, size_t cap, const char* in, int64_t len) {
     size_t used = 0; static const char hex[] = "0123456789ABCDEF";
     if (len < 0 || (len > 0 && !in)) return -1;
