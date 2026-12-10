@@ -29,8 +29,19 @@ use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{FetchRequest, 
 use std.gc_async_mut.gpu.browser_engine.net.entity.url_types.{Url}
 use std.gc_async_mut.gpu.browser_engine.shared.logging.{Logger, BrowserLogLevel}
 use app.browser.https_credential_guard.{RedirectDowngradeStatus, sanitize_redirect_headers}
+use app.io.env_ops.{env_get}
 
 pub val BROWSER_PAGE_HOME_URL: text = "simple://home"
+pub val BROWSER_DEFAULT_MAX_HTML_BYTES: i64 = 8388608
+pub val BROWSER_MAX_HTML_BYTES_ENV: text = "SIMPLE_BROWSER_MAX_HTML_BYTES"
+
+pub fn browser_max_html_bytes() -> i64:
+    """Maximum HTML response body size accepted by the page loader."""
+    val raw = env_get(BROWSER_MAX_HTML_BYTES_ENV) ?? ""
+    if raw.trim() == "":
+        return BROWSER_DEFAULT_MAX_HTML_BYTES
+    val parsed = raw.trim().to_i64() ?? 0
+    if parsed > 0: parsed else: BROWSER_DEFAULT_MAX_HTML_BYTES
 
 pub enum BrowserPageLoadStatus:
     Loaded
@@ -186,6 +197,16 @@ fn _fetch_single_hop_page(engine: FetchEngine, cur_url: text, cur_method: text, 
             body: "",
             error: "HTTP status {response.status}"
         )
+    val max_bytes = browser_max_html_bytes()
+    if response.body.len() > max_bytes:
+        return BrowserPageLoadResult(
+            status: BrowserPageLoadStatus.Blocked,
+            http_status_code: "{response.status}",
+            final_url: cur_url,
+            headers: response.headers,
+            body: "",
+            error: "response body exceeds SIMPLE_BROWSER_MAX_HTML_BYTES ({response.body.len()} > {max_bytes} bytes)"
+        )
     val body = match response.body_text():
         case Ok(t): t
         case Err(msg):
@@ -297,6 +318,8 @@ pub fn browser_load_page_html(url: text) -> Result<text, text>:
             _loaded_error = outcome.error
             Err(outcome.error)
 
-export BROWSER_PAGE_HOME_URL
+export BROWSER_PAGE_HOME_URL, BROWSER_DEFAULT_MAX_HTML_BYTES, BROWSER_MAX_HTML_BYTES_ENV
+export browser_max_html_bytes
 export browser_url_scheme_allowed, browser_scheme_denial_reason
-export browser_load_page_html
+export browser_load_page_html, browser_load_page_with_headers
+export BrowserPageLoadStatus, BrowserPageLoadResult

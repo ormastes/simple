@@ -564,7 +564,7 @@ use std.nogc_sync_mut.concurrent.mutex.{Mutex, mutex_new_gate, mutex_lock_gate, 
 # corrupted on first real use, so it was removed in favor of matching the
 # freestanding path's always-lazy, single-core-safe initialization.
 use std.skia.entity.font.{sk_font_new, sk_font_style_normal, sk_typeface_from_attached_font}
-use std.skia.feature.glyph.ot_parser.{parse_offset_table}
+use std.skia.feature.glyph.ot_parser.{OtFont, parse_offset_table}
 use std.skia.feature.shaper.font_fallback.{fallback_chain_new}
 use std.skia.feature.shaper.shaper.{shaped_run_to_font_glyph_run, shaper_face_blob_sha256_hex_cached, shaper_new, shaper_shape_with_language, shaper_with_ot_face_blob_hex, shaper_with_registered_ot_font}
 use std.skia.feature.shaper.script_detect.{Script, script_of}
@@ -5662,6 +5662,27 @@ fn _resolved_font_empty_shaped() -> _ResolvedShapedGlyphRun:
 fn _shaped_face_blob_sha256_hex(font_path: text, font_blob: [u8], face_identity: text) -> text:
     shaper_face_blob_sha256_hex_cached(font_path + "\n" + font_blob.len().to_string() + "\n" + face_identity, font_blob)
 
+var _shaped_font_asset_paths: [text] = []
+var _shaped_font_asset_blobs: [[u8]] = []
+var _shaped_font_asset_parsed: [OtFont] = []
+
+fn _cached_shaped_font_asset(font_path: text) -> Option<([u8], OtFont)>:
+    var i: i64 = 0
+    while i < _shaped_font_asset_paths.len():
+        if _shaped_font_asset_paths[i] == font_path:
+            return Some((_shaped_font_asset_blobs[i], _shaped_font_asset_parsed[i]))
+        i = i + 1
+    val blob = file_read_bytes(font_path)
+    val parsed = parse_offset_table(blob)
+    if parsed == nil:
+        return None
+    val ot = parsed.?
+    if _shaped_font_asset_paths.len() < 16:
+        _shaped_font_asset_paths.push(font_path)
+        _shaped_font_asset_blobs.push(blob)
+        _shaped_font_asset_parsed.push(ot)
+    Some((blob, ot))
+
 fn _resolve_selected_shaped_glyph_run(candidate: FontAssetCandidate, content: text, font_size: i32, language: text) -> _ResolvedShapedGlyphRun:
     if not selected_font_simple_tuple_accepted(candidate.family, language):
         return _resolved_font_empty_shaped()
@@ -5678,16 +5699,23 @@ fn _resolve_selected_shaped_glyph_run(candidate: FontAssetCandidate, content: te
         candidate.local_path
     else:
         selected_font_asset_physical_path(candidate.local_path)
-    val font_blob = if registered_only:
+    var font_blob: [u8] = []
+    var parsed: Option<OtFont> = None
+    if registered_only:
         val registered = _registered_selected_font_bytes(candidate.local_path)
         if not registered.1:
             return _resolved_font_empty_shaped()
-        registered.0
+        font_blob = registered.0
+        parsed = parse_offset_table(font_blob)
+        if parsed == nil:
+            return _resolved_font_empty_shaped()
     else:
-        file_read_bytes(font_path)
-    val parsed = parse_offset_table(font_blob)
-    if parsed == nil:
-        return _resolved_font_empty_shaped()
+        match _cached_shaped_font_asset(font_path):
+            case Some(cached):
+                font_blob = cached.0
+                parsed = Some(cached.1)
+            case None:
+                return _resolved_font_empty_shaped()
     val shaped = if registered_only:
         val font = sk_font_new(sk_typeface_from_attached_font(candidate.family, sk_font_style_normal(), font_path, 0), font_size.to_f64())
         # Registered bytes were validated against the pinned digest at

@@ -155,6 +155,15 @@ pub(crate) fn font_handle_for_raw(raw: i64) -> i64 {
     handle
 }
 
+/// C-ABI entry point for Cranelift JIT calls to `rt_font_load_array`:
+/// loads the packed byte array via the C adapter and registers the raw
+/// `FontData*` in `FONTS` so `rt_font_glyph_index` / `rt_font_free` see a
+/// live opaque handle rather than a raw pointer.
+pub extern "C" fn rt_font_load_array_jit(data: simple_runtime::value::RuntimeValue) -> i64 {
+    let raw = simple_runtime::packed_byte_adapters::rt_font_load_array(data);
+    font_handle_for_raw(raw)
+}
+
 pub fn rt_font_load_fn(args: &[Value]) -> Result<Value, CompileError> {
     let path = arg_text(args, 0, "rt_font_load", 1)?;
     let Ok(c_path) = CString::new(path) else {
@@ -349,5 +358,23 @@ mod tests {
         assert!(rt_font_free_fn(&[Value::Int(font)]).is_ok());
         assert!(rt_font_glyph_index_fn(&[Value::Int(font), Value::Int(65)]).is_err(), "font use after free");
         assert!(rt_font_free_fn(&[Value::Int(font)]).is_err(), "font double free");
+    }
+
+    #[test]
+    fn jit_font_load_array_registers_live_handle() {
+        use simple_runtime::value::{rt_array_free, rt_byte_array_new_len, rt_bytes_u8_set, RuntimeValue};
+        assert_eq!(rt_font_load_array_jit(RuntimeValue::NIL), 0);
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/fonts/google-fonts/ofl/bungee/Bungee-Regular.ttf");
+        let bytes = std::fs::read(path).expect("read test font");
+        let arr = rt_byte_array_new_len(bytes.len() as u64);
+        for (i, b) in bytes.iter().enumerate() {
+            assert!(rt_bytes_u8_set(arr, i as i64, i64::from(*b)));
+        }
+        let font = rt_font_load_array_jit(arr);
+        rt_array_free(arr);
+        assert!(font > 0, "JIT font load must return an opaque live handle");
+        let glyph = int(rt_font_glyph_index_fn(&[Value::Int(font), Value::Int('A' as i64)]).unwrap());
+        assert!(glyph > 0, "interpreter glyph_index must accept JIT handle");
+        assert!(rt_font_free_fn(&[Value::Int(font)]).is_ok(), "interpreter free must accept JIT handle");
     }
 }

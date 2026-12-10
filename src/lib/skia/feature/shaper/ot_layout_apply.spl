@@ -41,31 +41,49 @@ fn _index_present(indices: [i64], wanted: i64) -> bool:
         if index == wanted: return true
     false
 
+class _GsubValidateMemo:
+    states: [i32]
+
 fn _validate_lookup_recursive(font: OtFont, lookup: GsubLookup, catalog: [GsubLookup],
-                              depth: i64, visiting: [i64], budget: _LayoutBudget) -> bool:
+                              depth: i64, visiting: [i64], memo: _GsubValidateMemo, budget: _LayoutBudget) -> bool:
     if (depth >= 16 or not _gsub_supported_lookup(lookup) or lookup.subtable_offsets.len() == 0 or
         lookup.subtable_offsets.len() != lookup.subtable_ends.len()): return false
+    val lidx = lookup.lookup_index
+    if lidx >= 0 and lidx < memo.states.len():
+        val st = memo.states[lidx]
+        if st == 1: return false
+        if st == 2: return true
     if lookup.flag != 0u32 and (_gdef_limit(font) == None or _gdef_glyph_class(font, 0u32, budget) == None): return false
     if lookup.flag == 16u32 and _mark_filter_contains(font, lookup.mark_filtering_set, 0u32, budget) == None: return false
-    if lookup.lookup_index >= 0 and _index_present(visiting, lookup.lookup_index): return false
+    if lidx >= 0 and _index_present(visiting, lidx): return false
+    if lidx >= 0 and lidx < memo.states.len():
+        memo.states[lidx] = 1
     var path: [i64] = []
     for visited in visiting: path.push(visited)
-    if lookup.lookup_index >= 0: path.push(lookup.lookup_index)
+    if lidx >= 0: path.push(lidx)
     var index: i64 = 0
     var seen_starts: [i64] = []
-    if not _take(budget, lookup.subtable_offsets.len()): return false
+    if not _take(budget, lookup.subtable_offsets.len()):
+        if lidx >= 0 and lidx < memo.states.len(): memo.states[lidx] = 0
+        return false
     while index < lookup.subtable_offsets.len():
         val start = lookup.subtable_offsets[index] as i64
         val limit = lookup.subtable_ends[index] as i64
-        if seen_starts.contains(start) or limit <= start: return false
-        if not _validate_gsub_subtable(font, lookup, index, catalog, depth, path, budget): return false
+        if seen_starts.contains(start) or limit <= start:
+            if lidx >= 0 and lidx < memo.states.len(): memo.states[lidx] = 0
+            return false
+        if not _validate_gsub_subtable(font, lookup, index, catalog, depth, path, memo, budget):
+            if lidx >= 0 and lidx < memo.states.len(): memo.states[lidx] = 0
+            return false
         seen_starts.push(start)
         index = index + 1
+    if lidx >= 0 and lidx < memo.states.len():
+        memo.states[lidx] = 2
     true
 
 fn _lookup_records_valid(font: OtFont, cursor: i64, count: i64, input_count: i64,
                          limit: i64, catalog: [GsubLookup], depth: i64,
-                         visiting: [i64], budget: _LayoutBudget) -> bool:
+                         visiting: [i64], memo: _GsubValidateMemo, budget: _LayoutBudget) -> bool:
     if count < 0 or cursor < 0 or cursor + count * 4 > limit or input_count <= 0: return false
     if not _take(budget, count): return false
     var index: i64 = 0
@@ -73,12 +91,12 @@ fn _lookup_records_valid(font: OtFont, cursor: i64, count: i64, input_count: i64
         val sequence_index = read_u16_be(font.blob, cursor + index * 4) as i64
         val lookup_index = read_u16_be(font.blob, cursor + index * 4 + 2) as i64
         if sequence_index < 0 or sequence_index >= input_count or lookup_index < 0 or lookup_index >= catalog.len(): return false
-        if not _validate_lookup_recursive(font, catalog[lookup_index], catalog, depth + 1, visiting, budget): return false
+        if not _validate_lookup_recursive(font, catalog[lookup_index], catalog, depth + 1, visiting, memo, budget): return false
         index = index + 1
     true
 
 fn _validate_chain_rule(font: OtFont, rule: i64, limit: i64, catalog: [GsubLookup],
-                        depth: i64, visiting: [i64], budget: _LayoutBudget) -> bool:
+                        depth: i64, visiting: [i64], memo: _GsubValidateMemo, budget: _LayoutBudget) -> bool:
     var cursor = rule
     if cursor + 2 > limit: return false
     val backtrack_count = read_u16_be(font.blob, cursor) as i64
@@ -97,10 +115,10 @@ fn _validate_chain_rule(font: OtFont, rule: i64, limit: i64, catalog: [GsubLooku
     if cursor + lookahead_count * 2 + 2 > limit: return false
     cursor = cursor + lookahead_count * 2
     val record_count = read_u16_be(font.blob, cursor) as i64
-    _lookup_records_valid(font, cursor + 2, record_count, input_count, limit, catalog, depth, visiting, budget)
+    _lookup_records_valid(font, cursor + 2, record_count, input_count, limit, catalog, depth, visiting, memo, budget)
 
 fn _validate_chain_rules(font: OtFont, subtable: i64, limit: i64, catalog: [GsubLookup],
-                         classes: bool, depth: i64, visiting: [i64], budget: _LayoutBudget) -> bool:
+                         classes: bool, depth: i64, visiting: [i64], memo: _GsubValidateMemo, budget: _LayoutBudget) -> bool:
     val header = if classes: 12 else: 6
     if subtable + header > limit: return false
     if classes:
@@ -133,14 +151,14 @@ fn _validate_chain_rules(font: OtFont, subtable: i64, limit: i64, catalog: [Gsub
             while rule_index < rule_count:
                 val rule_offset = read_u16_be(font.blob, set + 2 + rule_index * 2) as i64
                 val rule = set + rule_offset
-                if rule_offset == 0 or rule < set or not _validate_chain_rule(font, rule, limit, catalog, depth, visiting, budget): return false
+                if rule_offset == 0 or rule < set or not _validate_chain_rule(font, rule, limit, catalog, depth, visiting, memo, budget): return false
                 rule_index = rule_index + 1
         set_index = set_index + 1
     true
 
 fn _validate_context(font: OtFont, lookup: GsubLookup, subtable: i64, limit: i64,
                      catalog: [GsubLookup], chained: bool, depth: i64,
-                     visiting: [i64], budget: _LayoutBudget) -> bool:
+                     visiting: [i64], memo: _GsubValidateMemo, budget: _LayoutBudget) -> bool:
     val format = read_u16_be(font.blob, subtable)
     if not chained and format == 3u32:
         if subtable + 6 > limit: return false
@@ -153,7 +171,7 @@ fn _validate_context(font: OtFont, lookup: GsubLookup, subtable: i64, limit: i64
             val coverage = read_u16_be(font.blob, subtable + 6 + index * 2) as i64
             if coverage == 0 or not _coverage(font.blob, subtable + coverage, limit, 0u32, budget).valid: return false
             index = index + 1
-        return _lookup_records_valid(font, subtable + 6 + input_count * 2, record_count, input_count, limit, catalog, depth, visiting, budget)
+        return _lookup_records_valid(font, subtable + 6 + input_count * 2, record_count, input_count, limit, catalog, depth, visiting, memo, budget)
     if not chained and format == 1u32:
         if subtable + 6 > limit: return false
         val coverage_offset = read_u16_be(font.blob, subtable + 2) as i64
@@ -180,7 +198,7 @@ fn _validate_context(font: OtFont, lookup: GsubLookup, subtable: i64, limit: i64
                     if (glyph_count <= 0 or rule + 4 + (glyph_count - 1) * 2 > limit or
                         not _take(budget, glyph_count) or
                         not _lookup_records_valid(font, rule + 4 + (glyph_count - 1) * 2,
-                            record_count, glyph_count, limit, catalog, depth, visiting, budget)): return false
+                            record_count, glyph_count, limit, catalog, depth, visiting, memo, budget)): return false
                     rule_index = rule_index + 1
             set_index = set_index + 1
         return true
@@ -211,7 +229,7 @@ fn _validate_context(font: OtFont, lookup: GsubLookup, subtable: i64, limit: i64
                     val record_count = read_u16_be(font.blob, rule + 2) as i64
                     if (glyph_count <= 0 or rule + 4 + (glyph_count - 1) * 2 > limit or
                         not _take(budget, glyph_count) or
-                        not _lookup_records_valid(font, rule + 4 + (glyph_count - 1) * 2, record_count, glyph_count, limit, catalog, depth, visiting, budget)): return false
+                        not _lookup_records_valid(font, rule + 4 + (glyph_count - 1) * 2, record_count, glyph_count, limit, catalog, depth, visiting, memo, budget)): return false
                     rule_index = rule_index + 1
             set_index = set_index + 1
         return true
@@ -252,14 +270,14 @@ fn _validate_context(font: OtFont, lookup: GsubLookup, subtable: i64, limit: i64
         cursor = cursor + lookahead_count * 2
         if cursor + 2 > limit: return false
         val record_count = read_u16_be(font.blob, cursor) as i64
-        _lookup_records_valid(font, cursor + 2, record_count, input_count, limit, catalog, depth, visiting, budget)
+        _lookup_records_valid(font, cursor + 2, record_count, input_count, limit, catalog, depth, visiting, memo, budget)
     else if chained and (format == 1u32 or format == 2u32):
-        _validate_chain_rules(font, subtable, limit, catalog, format == 2u32, depth, visiting, budget)
+        _validate_chain_rules(font, subtable, limit, catalog, format == 2u32, depth, visiting, memo, budget)
     else:
         false
 
 fn _validate_gsub_subtable(font: OtFont, lookup: GsubLookup, index: i64, catalog: [GsubLookup],
-                           depth: i64, visiting: [i64], budget: _LayoutBudget) -> bool:
+                           depth: i64, visiting: [i64], memo: _GsubValidateMemo, budget: _LayoutBudget) -> bool:
     if index < 0 or index >= lookup.subtable_offsets.len(): return false
     val subtable = lookup.subtable_offsets[index] as i64
     val limit = _sub_end(lookup, index)
@@ -319,9 +337,9 @@ fn _validate_gsub_subtable(font: OtFont, lookup: GsubLookup, index: i64, catalog
             set_index = set_index + 1
         true
     else if lookup.lookup_type == 5u32:
-        _validate_context(font, lookup, subtable, limit, catalog, false, depth, visiting, budget)
+        _validate_context(font, lookup, subtable, limit, catalog, false, depth, visiting, memo, budget)
     else if lookup.lookup_type == 6u32:
-        _validate_context(font, lookup, subtable, limit, catalog, true, depth, visiting, budget)
+        _validate_context(font, lookup, subtable, limit, catalog, true, depth, visiting, memo, budget)
     else:
         false
 
@@ -336,8 +354,9 @@ fn layout_validate_gsub_with_catalog(font: OtFont, lookups: [GsubLookup], catalo
 
 fn _layout_validate_gsub(font: OtFont, lookups: [GsubLookup], catalog: [GsubLookup],
                          budget: _LayoutBudget) -> bool:
+    val memo = _GsubValidateMemo(states: [0; catalog.len()])
     for lookup in lookups:
-        if not _validate_lookup_recursive(font, lookup, catalog, 0, [], budget): return false
+        if not _validate_lookup_recursive(font, lookup, catalog, 0, [], memo, budget): return false
     true
 
 fn _budget(table_bytes: i64, records: i64, lookup_count: i64, subtable_count: i64) -> _LayoutBudget:
@@ -792,14 +811,8 @@ fn _chain3_apply(font: OtFont, lookup: GsubLookup, catalog: [GsubLookup],
 fn layout_apply_gsub(font: OtFont, lookups: [GsubLookup], records: [LayoutGlyphRecord]) -> LayoutApplyResult:
     layout_apply_gsub_with_catalog(font, lookups, lookups, records)
 
-fn layout_apply_gsub_with_catalog(font: OtFont, lookups: [GsubLookup], catalog: [GsubLookup],
-                                  records: [LayoutGlyphRecord]) -> LayoutApplyResult:
-    var subtables: i64 = 0
-    for lookup in catalog: subtables = subtables + lookup.subtable_offsets.len()
-    val budget = _budget(font.blob.len(), records.len(), catalog.len(), subtables)
-    # Validation and application debit the same run-derived work budget.
-    if not _layout_validate_gsub(font, lookups, catalog, budget):
-        return LayoutApplyResult(glyphs: _copy_records(records), complete: false)
+fn _layout_apply_gsub_exec(font: OtFont, lookups: [GsubLookup], catalog: [GsubLookup],
+                           records: [LayoutGlyphRecord], budget: _LayoutBudget) -> LayoutApplyResult:
     var current = _copy_records(records)
     for lookup in lookups:
         val next = if lookup.lookup_type == 1u32:
@@ -818,6 +831,23 @@ fn layout_apply_gsub_with_catalog(font: OtFont, lookups: [GsubLookup], catalog: 
             case Some(value): current = value
             case None: return LayoutApplyResult(glyphs: _copy_records(records), complete: false)
     LayoutApplyResult(glyphs: current, complete: true)
+
+fn layout_apply_gsub_with_catalog(font: OtFont, lookups: [GsubLookup], catalog: [GsubLookup],
+                                  records: [LayoutGlyphRecord]) -> LayoutApplyResult:
+    var subtables: i64 = 0
+    for lookup in catalog: subtables = subtables + lookup.subtable_offsets.len()
+    val budget = _budget(font.blob.len(), records.len(), catalog.len(), subtables)
+    # Validation and application debit the same run-derived work budget.
+    if not _layout_validate_gsub(font, lookups, catalog, budget):
+        return LayoutApplyResult(glyphs: _copy_records(records), complete: false)
+    _layout_apply_gsub_exec(font, lookups, catalog, records, budget)
+
+fn _layout_apply_gsub_with_catalog_prevalidated(font: OtFont, lookups: [GsubLookup], catalog: [GsubLookup],
+                                               records: [LayoutGlyphRecord]) -> LayoutApplyResult:
+    var subtables: i64 = 0
+    for lookup in catalog: subtables = subtables + lookup.subtable_offsets.len()
+    val budget = _budget(font.blob.len(), records.len(), catalog.len(), subtables)
+    _layout_apply_gsub_exec(font, lookups, catalog, records, budget)
 
 # Activation-driven GSUB, the twin of gpos_validate/gpos_apply: each
 # LayoutLookupActivation names a catalog lookup by index and the feature mask
@@ -848,6 +878,12 @@ fn layout_apply_gsub_activations(font: OtFont, active: [LayoutLookupActivation],
         case Some(lookups): layout_apply_gsub_with_catalog(font, lookups, catalog, records)
         case None: LayoutApplyResult(glyphs: _copy_records(records), complete: false)
 
-export layout_validate_gsub_activations, layout_apply_gsub_activations
+fn layout_apply_gsub_activations_prevalidated(font: OtFont, active: [LayoutLookupActivation], catalog: [GsubLookup],
+                                              records: [LayoutGlyphRecord]) -> LayoutApplyResult:
+    match _gsub_lookups_for_activations(active, catalog):
+        case Some(lookups): _layout_apply_gsub_with_catalog_prevalidated(font, lookups, catalog, records)
+        case None: LayoutApplyResult(glyphs: _copy_records(records), complete: false)
+
+export layout_validate_gsub_activations, layout_apply_gsub_activations, layout_apply_gsub_activations_prevalidated
 export LayoutGlyphRecord, LayoutApplyResult
 export layout_validate_gsub, layout_validate_gsub_with_catalog, layout_apply_gsub, layout_apply_gsub_with_catalog

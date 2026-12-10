@@ -47,18 +47,34 @@ fn _extension(blob: [u8], subtable: i64, limit: i64) -> _Extension:
 # with all-zero normalized coordinates a VariationIndex contributes its default
 # (0). The plain gpos_data_value rejected ANY device offset, so every pair kern
 # in a variable face (NotoSansArabic) invalidated the whole GPOS run.
-fn _gpos_value(font: OtFont, base: i64, offset: i64, limit: i64, format: u32) -> GposDataValue:
+var _cached_fvar_blob_len: i64 = -1
+var _cached_fvar_table_count: i64 = -1
+var _cached_fvar_first_offset: u32 = 0u32
+var _cached_default_gpos_ctx: GposDataContext = GposDataContext(ppem: 0, normalized_coords: [])
+
+fn _default_gpos_context(font: OtFont) -> GposDataContext:
+    val b_len = font.blob.len()
+    val t_len = font.tables.len()
+    val first_off = if t_len > 0: font.tables[0].offset else: 0u32
+    if b_len == _cached_fvar_blob_len and t_len == _cached_fvar_table_count and first_off == _cached_fvar_first_offset:
+        return _cached_default_gpos_ctx
     var coords: [f64] = []
     for _axis in parse_fvar_axes(font): coords.push(0.0)
-    gpos_data_value_adjusted(font, base, offset, limit, format, gpos_data_context(0, coords))
+    val ctx = gpos_data_context(0, coords)
+    _cached_fvar_blob_len = b_len
+    _cached_fvar_table_count = t_len
+    _cached_fvar_first_offset = first_off
+    _cached_default_gpos_ctx = ctx
+    ctx
+
+fn _gpos_value(font: OtFont, base: i64, offset: i64, limit: i64, format: u32) -> GposDataValue:
+    gpos_data_value_adjusted(font, base, offset, limit, format, _default_gpos_context(font))
 
 # Anchor at the default instance: formats 1 and 2 as before, plus format 3,
 # whose x/y Device or VariationIndex offsets contribute 0 at ppem 0 and
 # all-zero coordinates (gpos_data_anchor rejected format 3 outright).
 fn _gpos_anchor(font: OtFont, offset: i64, limit: i64, budget: GposDataBudget) -> GposDataAnchor:
-    var coords: [f64] = []
-    for _axis in parse_fvar_axes(font): coords.push(0.0)
-    gpos_data_anchor_adjusted(font, offset, limit, budget, gpos_data_context(0, coords))
+    gpos_data_anchor_adjusted(font, offset, limit, budget, _default_gpos_context(font))
 
 # Writes through the array element: the interpreter binds a class parameter
 # by copy, so mutating a `record` parameter was a no-op there (pair kerning
@@ -727,8 +743,11 @@ fn _validate_mark(font: OtFont, kind: u32, sub: i64, limit: i64, budget: GposDat
         if anchor != 0 and not _gpos_anchor(font, targets + anchor, limit, budget).valid: return false
         i = i + 1
     true
+class _GposValidateMemo:
+    states: [i32]
+
 fn _gpos_validate_context(font: OtFont, catalog: [GposLookup], sub: i64, limit: i64,
-                     depth: i64, budget: GposDataBudget) -> bool:
+                     depth: i64, memo: _GposValidateMemo, budget: GposDataBudget) -> bool:
     if depth > 16 or sub + 6 > limit or read_u16_be(font.blob, sub) != 1u32: return false
     val coverage_offset = read_u16_be(font.blob, sub + 2) as i64
     val set_count = read_u16_be(font.blob, sub + 4) as i64
@@ -771,15 +790,14 @@ fn _gpos_validate_context(font: OtFont, catalog: [GposLookup], sub: i64, limit: 
                         if candidate.lookup_index == nested_index: nested = Some(candidate)
                     match nested:
                         case Some(value):
-                            if not _validate_lookup(font, catalog, value, depth + 1, budget): return false
+                            if not _validate_lookup(font, catalog, value, depth + 1, memo, budget): return false
                         case None: return false
                     record = record + 1
                 rule_index = rule_index + 1
         set_index = set_index + 1
     true
-fn _validate_lookup(font: OtFont, catalog: [GposLookup], lookup: GposLookup,
-                    depth: i64, budget: GposDataBudget) -> bool:
-    if depth > 16 or lookup.subtable_offsets.len() == 0 or lookup.subtable_offsets.len() != lookup.subtable_ends.len(): return false
+fn _validate_lookup_inner(font: OtFont, catalog: [GposLookup], lookup: GposLookup,
+                          depth: i64, memo: _GposValidateMemo, budget: GposDataBudget) -> bool:
     var i: i64 = 0
     while i < lookup.subtable_offsets.len():
         if not gpos_data_take(budget): return false
@@ -798,7 +816,7 @@ fn _validate_lookup(font: OtFont, catalog: [GposLookup], lookup: GposLookup,
         else if kind == 4u32 or kind == 5u32 or kind == 6u32:
             if not _validate_mark(font, kind, actual, limit, budget): return false
         else if kind == 7u32:
-            if not _gpos_validate_context(font, catalog, actual, limit, depth + 1, budget): return false
+            if not _gpos_validate_context(font, catalog, actual, limit, depth + 1, memo, budget): return false
         else if kind == 8u32:
             if read_u16_be(font.blob, actual) != 3u32: return false
             var cursor = actual + 2
@@ -845,12 +863,25 @@ fn _validate_lookup(font: OtFont, catalog: [GposLookup], lookup: GposLookup,
                     if candidate.lookup_index == nested_index: found = Some(candidate)
                 match found:
                     case Some(nested):
-                        if not _validate_lookup(font, catalog, nested, depth + 1, budget): return false
+                        if not _validate_lookup(font, catalog, nested, depth + 1, memo, budget): return false
                     case None: return false
                 record = record + 1
         else: return false
         i = i + 1
     true
+fn _validate_lookup(font: OtFont, catalog: [GposLookup], lookup: GposLookup,
+                    depth: i64, memo: _GposValidateMemo, budget: GposDataBudget) -> bool:
+    if depth > 16 or lookup.subtable_offsets.len() == 0 or lookup.subtable_offsets.len() != lookup.subtable_ends.len(): return false
+    val lidx = lookup.lookup_index
+    if lidx >= 0 and lidx < memo.states.len():
+        val st = memo.states[lidx]
+        if st == 1: return false
+        if st == 2: return true
+        memo.states[lidx] = 1
+    val ok = _validate_lookup_inner(font, catalog, lookup, depth, memo, budget)
+    if lidx >= 0 and lidx < memo.states.len():
+        memo.states[lidx] = if ok: 2 else: 0
+    ok
 fn _lookup(font: OtFont, lookups: [GposLookup], lookup: GposLookup, records: [LayoutGlyphRecord],
            depth: i64, budget: GposDataBudget, activation_mask: u64) -> bool:
     if depth > 16 or lookup.subtable_offsets.len() == 0 or lookup.subtable_offsets.len() != lookup.subtable_ends.len(): return false
@@ -883,21 +914,21 @@ fn gpos_validate(font: OtFont, active: [LayoutLookupActivation], catalog: [GposL
                  records: [LayoutGlyphRecord]) -> bool:
     val scratch = _copy(records)
     val budget = gpos_data_budget(records, catalog)
+    val memo = _GposValidateMemo(states: [0; catalog.len()])
     for activation in active:
         if activation.feature_mask == 0u64: return false
         val lookup = match _catalog_lookup(catalog, activation.lookup_index):
             Some(value): value
             None: return false
-        if (not _validate_lookup(font, catalog, lookup, 0, budget) or
+        if (not _validate_lookup(font, catalog, lookup, 0, memo, budget) or
             not _lookup(font, catalog, lookup, scratch, 0, budget, activation.feature_mask)):
             return false
     true
 fn gpos_apply(font: OtFont, active: [LayoutLookupActivation], catalog: [GposLookup],
               records: [LayoutGlyphRecord]) -> LayoutApplyResult:
     gpos_apply_directed(font, active, catalog, records, false)
-fn gpos_apply_directed(font: OtFont, active: [LayoutLookupActivation], catalog: [GposLookup],
-                       records: [LayoutGlyphRecord], rtl: bool) -> LayoutApplyResult:
-    if not gpos_validate(font, active, catalog, records): return LayoutApplyResult(glyphs: _copy(records), complete: false)
+fn _gpos_apply_exec(font: OtFont, active: [LayoutLookupActivation], catalog: [GposLookup],
+                    records: [LayoutGlyphRecord], rtl: bool) -> LayoutApplyResult:
     val result = _copy(records)
     val budget = gpos_data_budget(records, catalog)
     budget.rtl = rtl
@@ -908,4 +939,11 @@ fn gpos_apply_directed(font: OtFont, active: [LayoutLookupActivation], catalog: 
         if not _lookup(font, catalog, lookup, result, 0, budget, activation.feature_mask):
             return LayoutApplyResult(glyphs: _copy(records), complete: false)
     LayoutApplyResult(glyphs: result, complete: true)
-export gpos_validate, gpos_apply, gpos_apply_directed
+fn gpos_apply_directed(font: OtFont, active: [LayoutLookupActivation], catalog: [GposLookup],
+                       records: [LayoutGlyphRecord], rtl: bool) -> LayoutApplyResult:
+    if not gpos_validate(font, active, catalog, records): return LayoutApplyResult(glyphs: _copy(records), complete: false)
+    _gpos_apply_exec(font, active, catalog, records, rtl)
+fn gpos_apply_directed_prevalidated(font: OtFont, active: [LayoutLookupActivation], catalog: [GposLookup],
+                                    records: [LayoutGlyphRecord], rtl: bool) -> LayoutApplyResult:
+    _gpos_apply_exec(font, active, catalog, records, rtl)
+export gpos_validate, gpos_apply, gpos_apply_directed, gpos_apply_directed_prevalidated

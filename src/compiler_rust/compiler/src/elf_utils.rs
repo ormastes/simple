@@ -637,7 +637,7 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_pty_write_bytes_v1" => value::pty::rt_pty_write_bytes_v1 as *const () as usize,
         "rt_pty_exit_code_v1" => value::pty::rt_pty_exit_code_v1 as *const () as usize,
         "rt_pty_resize" => value::pty::rt_pty_resize as *const () as usize,
-        "rt_font_load_array" => simple_runtime::packed_byte_adapters::rt_font_load_array as *const () as usize,
+        "rt_font_load_array" => crate::interpreter::interpreter_extern::font::rt_font_load_array_jit as *const () as usize,
         "rt_metal_load_library_array" => {
             simple_runtime::metal_graphics_runtime::rt_metal_load_library_array as *const () as usize
         }
