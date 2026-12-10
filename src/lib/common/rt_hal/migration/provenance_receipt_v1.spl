@@ -1,0 +1,131 @@
+# reason: provenance and retirement validation enforces exact symbol counts, link-map attribution, and v2 zero-rt rules
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+# Runtime provenance ledger and receipt-gated operation retirement.
+# Design: doc/05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md §2
+
+use std.common.rt_hal.migration.owner_policy_v1.{RuntimeAbiGenV1, runtime_abi_gen_name_v1}
+
+pub val RUNTIME_PROVENANCE_SCHEMA_V1: text = "simple-runtime-provenance/v1"
+pub val RUNTIME_MIGRATION_RECEIPT_SCHEMA_V1: text = "simple-runtime-migration-receipt/v1"
+
+pub enum RuntimeOpDispositionV1:
+    SimpleImpl
+    CompilerIntrinsic
+    PlatformNativeAbi
+    ProvenObsolete
+    OpenBlocker
+
+pub struct RuntimeProvenanceEntryV1:
+    op_id: text
+    source_digest: text
+    object_member: text
+    reloc_or_import: text
+    final_section: text
+    calling_conv: text
+    owner: text
+    disposition: RuntimeOpDispositionV1
+    is_weak_stub: bool
+    is_silent_nil: bool
+
+pub struct RuntimeProvenanceLedgerV1:
+    schema: text
+    build_id: text
+    target_triple: text
+    abi_gen: RuntimeAbiGenV1
+    backend: text
+    profile: text
+    entries: [RuntimeProvenanceEntryV1]
+
+pub struct RuntimeMigrationReceiptV1:
+    schema: text
+    family_id: text
+    abi_gen: RuntimeAbiGenV1
+    retired_ops: [text]
+    replacement_owner: text
+    dual_run_digest: text
+    perf_gate_digest: text
+    clean_cache_verified: bool
+
+pub fn runtime_op_disposition_name_v1(disp: RuntimeOpDispositionV1) -> text:
+    match disp:
+        case RuntimeOpDispositionV1.SimpleImpl: "SimpleImpl"
+        case RuntimeOpDispositionV1.CompilerIntrinsic: "CompilerIntrinsic"
+        case RuntimeOpDispositionV1.PlatformNativeAbi: "PlatformNativeAbi"
+        case RuntimeOpDispositionV1.ProvenObsolete: "ProvenObsolete"
+        case RuntimeOpDispositionV1.OpenBlocker: "OpenBlocker"
+
+fn _is_hex64(s: text) -> bool:
+    if s.len() != 64:
+        return false
+    for i in 0..64:
+        val c = s.substring(i, i + 1)
+        if not ((c >= "0" and c <= "9") or (c >= "a" and c <= "f")):
+            return false
+    true
+
+pub fn validate_provenance_ledger_v1(ledger: RuntimeProvenanceLedgerV1) -> Result<text, text>:
+    if ledger.schema != RUNTIME_PROVENANCE_SCHEMA_V1:
+        return Err("INVALID_PROVENANCE_SCHEMA: expected {RUNTIME_PROVENANCE_SCHEMA_V1}")
+    if not _is_hex64(ledger.build_id):
+        return Err("INVALID_BUILD_ID: provenance ledger requires 64-hex build_id")
+    var seen_ops: [text] = []
+    var seen_owners: [text] = []
+    val is_v2 = match ledger.abi_gen:
+        case RuntimeAbiGenV1.V2PureSimple: true
+        case _: false
+    for entry in ledger.entries:
+        if entry.op_id == "":
+            return Err("EMPTY_OP_ID: provenance entry missing operation identity")
+        if entry.is_weak_stub:
+            return Err("INVALID_WEAK_STUB: {entry.op_id} resolved to weak stub")
+        if entry.is_silent_nil:
+            return Err("SILENT_NIL_EXTERN: {entry.op_id} resolved to unregistered silent nil")
+        if entry.owner == "":
+            return Err("UNATTRIBUTED_OP: {entry.op_id} has empty owner")
+        val is_blocker = match entry.disposition:
+            case RuntimeOpDispositionV1.OpenBlocker: true
+            case _: false
+        if is_blocker:
+            return Err("OPEN_BLOCKER_PRESENT: {entry.op_id} blocks qualification")
+        if is_v2 and entry.op_id.starts_with("rt_"):
+            val is_obsolete = match entry.disposition:
+                case RuntimeOpDispositionV1.ProvenObsolete: true
+                case _: false
+            if not is_obsolete:
+                return Err("RESIDUAL_LEGACY_RT_SYMBOL: {entry.op_id} present in {runtime_abi_gen_name_v1(ledger.abi_gen)} ledger")
+        var i: i64 = 0
+        while i < seen_ops.len():
+            if seen_ops[i] == entry.op_id and seen_owners[i] != entry.owner:
+                return Err("ERR_DUPLICATE_RUNTIME_SYMBOL: {entry.op_id} claimed by both {seen_owners[i]} and {entry.owner}")
+            i = i + 1
+        seen_ops.push(entry.op_id)
+        seen_owners.push(entry.owner)
+    Ok("PROVENANCE_VALID")
+
+pub fn verify_retirement_baseline_delta_v1(prev_count: i64, next_count: i64, receipts: [RuntimeMigrationReceiptV1]) -> Result<text, text>:
+    if next_count > prev_count:
+        return Err("LEGACY_COUNT_GREW: {next_count} > {prev_count}")
+    if next_count == prev_count:
+        return Ok("BASELINE_UNCHANGED")
+    val drop = prev_count - next_count
+    var covered_ops: [text] = []
+    for rcpt in receipts:
+        if rcpt.schema != RUNTIME_MIGRATION_RECEIPT_SCHEMA_V1:
+            return Err("INVALID_RECEIPT_SCHEMA: {rcpt.schema}")
+        if not rcpt.clean_cache_verified:
+            return Err("UNCLEAN_CACHE_RECEIPT: family '{rcpt.family_id}' was not rebuilt from clean caches")
+        if not _is_hex64(rcpt.dual_run_digest) or not _is_hex64(rcpt.perf_gate_digest):
+            return Err("INCOMPLETE_RECEIPT_EVIDENCE: family '{rcpt.family_id}' missing dual-run or perf digest")
+        for op in rcpt.retired_ops:
+            var dup = false
+            for existing in covered_ops:
+                if existing == op:
+                    dup = true
+                    break
+            if not dup:
+                covered_ops.push(op)
+    if covered_ops.len() < drop:
+        return Err("UNATTRIBUTED_BASELINE_DROP: dropped {drop} symbol(s) but receipts cover only {covered_ops.len()}")
+    Ok("RETIREMENT_RECEIPT_VERIFIED")
