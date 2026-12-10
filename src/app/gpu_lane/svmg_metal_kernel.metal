@@ -8,8 +8,8 @@
 // This is a PORT, not a new design. It is the THIRD device-side
 // reimplementation of the host reference VM's `SvmgVm.step`/`SvmgVm.run`
 // (src/lib/common/svmg/ref_vm.spl), after:
-//   - src/lib/gc_async_mut/gpu_lane/svmg_cuda_kernel.ptx    (CUDA / PTX)
-//   - src/lib/gc_async_mut/gpu_lane/svmg_vulkan_kernel.spvasm (Vulkan / SPIR-V)
+//   - src/app/gpu_lane/svmg_cuda_kernel.ptx    (CUDA / PTX)
+//   - src/app/gpu_lane/svmg_vulkan_kernel.spvasm (Vulkan / SPIR-V)
 // It implements the same 50-opcode SVM-G ISA (src/lib/common/svmg/opcodes.spl)
 // against the byte-for-byte identical GMB-1 wire format
 // (src/lib/common/svmg/mailbox_const.spl, src/lib/common/svmg/sgp.spl), so the

@@ -1,11 +1,12 @@
-# `CudaDebugSession` -- DBG-1 / PROF-1 debugging over the CUDA SVM-G lane.
+# `VulkanDebugSession` -- DBG-1 / PROF-1 debugging over the Vulkan SVM-G lane.
 #
-# THIN BY CONSTRUCTION. This module owns no launch sequence, no device
+# THIN BY CONSTRUCTION. This module owns no dispatch sequence, no device
 # handles, and no arena layout of its own. Every launch delegates to
-# `CudaVmExecutor.run_source_persisting_data`, which already does
-# assemble -> build arena -> upload -> launch 1x1 -> sync -> read back. The
-# only thing added here is: poke the DBG-1 block in the arena BEFORE a
-# launch, and read the saved state back out AFTER it.
+# `VulkanVmExecutor.run_source_persisting_data`, which already does
+# assemble -> build arena -> upload -> dispatch 1x1x1 -> fence -> read back.
+# The only thing added here is: poke the DBG-1 block in the arena BEFORE a
+# launch, and read the saved state back out AFTER it. Mirror of
+# `cuda_debug_session.spl`; the two differ only in lane type and `kind()`.
 #
 # WHY THE PERSISTED-ARENA PATH IS THE WHOLE MECHANISM
 # ---------------------------------------------------
@@ -19,8 +20,8 @@
 # -----------------------------------------------------------
 # SVM-G STORE/LOAD and the DBG-1 block address the arena by ABSOLUTE byte
 # offset, never relative to `data_off`. This bug has been introduced and
-# fixed repeatedly in this repo (most recently in `vulkan_vm_executor.spl`'s
-# persisted-arena copy). Every DBG access below goes through `ref_vm`'s
+# fixed repeatedly in this repo, most recently in `vulkan_vm_executor.spl`'s
+# own persisted-arena copy. Every DBG access below goes through `ref_vm`'s
 # `dbg_*` accessors, which take absolute offsets from `mailbox_const.spl` --
 # this file never computes a DBG offset itself, precisely so the trap has no
 # place to reappear.
@@ -36,7 +37,7 @@ use std.common.debug.debug_target.{
     DebugState, debug_state_new, PC_KIND_SVMG,
     STOP_BREAKPOINT, STOP_STEP, STOP_HALT, STOP_TRAP, STOP_TIMEOUT,
 }
-use std.common.debug.profile_target.{ProfileReport, PROFILE_ABSENT, profile_report_new}
+use std.common.debug.profile_target.{ProfileReport, profile_report_new}
 use std.common.debug.session_core.{AttachOpts}
 use std.common.svmg.assembler.{svmg_asm}
 use std.common.svmg.mailbox_const.{
@@ -48,14 +49,14 @@ use std.common.svmg.ref_vm.{
     dbg_read_saved_csp, dbg_read_step_count, dbg_read_saved_stack_slot,
     dbg_read_saved_call_slot,
 }
-use std.gc_async_mut.gpu_lane.cuda_vm_executor.{
-    CudaVmExecutor, SvmgResultRecord, build_svmg_arena,
+use app.gpu_lane.vulkan_vm_executor.{
+    VulkanVmExecutor, SvmgResultRecord, build_svmg_arena,
 }
 
 # One launch's observables, in the same field vocabulary the D3 debug
 # conformance vectors are written in, so an env spec can diff device-vs-ref
 # FIELD FOR FIELD rather than on a summary string.
-pub struct CudaDebugOutcome:
+pub struct VulkanDebugOutcome:
     ok: bool
     error: text
     debug_break: bool
@@ -71,7 +72,7 @@ pub struct CudaDebugOutcome:
     log_text: text
     records: [SvmgResultRecord]
 
-fn _stop_reason(o: CudaDebugOutcome) -> text:
+fn _stop_reason(o: VulkanDebugOutcome) -> text:
     if o.debug_break:
         return STOP_BREAKPOINT
     if o.trapped:
@@ -80,8 +81,8 @@ fn _stop_reason(o: CudaDebugOutcome) -> text:
         return STOP_TIMEOUT
     STOP_HALT
 
-class CudaDebugSession:
-    exec: CudaVmExecutor
+class VulkanDebugSession:
+    exec: VulkanVmExecutor
     source: text
     code: [u8]
     step_budget: i64
@@ -99,20 +100,19 @@ class CudaDebugSession:
     profile_armed: bool
     profile_base_steps: i64
     profiling: bool
-    last: CudaDebugOutcome
+    last: VulkanDebugOutcome
 
-    static fn create() -> CudaDebugSession:
-        CudaDebugSession(
-            exec: CudaVmExecutor.create(), source: "", code: [], step_budget: 0,
+    static fn create() -> VulkanDebugSession:
+        VulkanDebugSession(
+            exec: VulkanVmExecutor.create(), source: "", code: [], step_budget: 0,
             entry_pc: 0, arena: [], data_off: 0, breaks: [], attached: false,
             profile_armed: false, profile_base_steps: 0, profiling: false,
             last: _empty_outcome(),
         )
 
-    # `kernel_bytes` is the checked-in svmg_cuda_kernel.ptx artifact (the
+    # `kernel_bytes` is the checked-in svmg_vulkan_kernel.spv artifact (the
     # caller reads the file; this tier never touches the filesystem).
-    # Returns "" on success, "skip:<reason>" when the host has no usable
-    # device, and a bare error string on a real failure.
+    # Returns "" on success and a bare error string on a real failure.
     me attach_kernel(kernel_bytes: [u8], source: text, opts: AttachOpts) -> text:
         val init_err = self.exec.init(kernel_bytes)
         if init_err != "":
@@ -135,9 +135,9 @@ class CudaDebugSession:
         ""
 
     # --- the one launch primitive everything else delegates to ---------
-    me launch(resume: bool, single_step: bool, set_breakpoints: bool, breakpoints: [i64]) -> CudaDebugOutcome:
+    me launch(resume: bool, single_step: bool, set_breakpoints: bool, breakpoints: [i64]) -> VulkanDebugOutcome:
         if not self.attached:
-            return _err_outcome("cuda-debug-not-attached")
+            return _err_outcome("vulkan-debug-not-attached")
         if set_breakpoints:
             self.breaks = breakpoints
             self.arena = dbg_set_breakpoints(self.arena, breakpoints)
@@ -176,7 +176,7 @@ class CudaDebugSession:
             calls.push(dbg_read_saved_call_slot(self.arena, i))
             i = i + 1
 
-        val out = CudaDebugOutcome(
+        val out = VulkanDebugOutcome(
             ok: true, error: "",
             debug_break: dbg_break,
             # A debug stop is not a trap and not a timeout, even though the
@@ -205,11 +205,11 @@ class CudaDebugSession:
     # COPY of the receiver and silently discards the mutation, which for a
     # debugger would mean a `step()` that never advances.
     fn kind() -> text:
-        "cuda"
+        "vulkan"
 
     fn debug_level() -> CapLevel:
         # Emulated, not Native: breakpoints are SVM-G-level, maintained by
-        # our own kernel, not CUDA hardware breakpoints.
+        # our own kernel, not Vulkan device debug facilities.
         CapLevel.Emulated
 
     me set_breakpoint(loc: i64) -> bool:
@@ -265,10 +265,8 @@ class CudaDebugSession:
 
     fn profile_level() -> CapLevel:
         # Emulated: DBG_STEP_COUNT is an exact instruction count maintained
-        # by our kernel, NOT a cuEvent device-time measurement. `steps` is
-        # trustworthy; `wall_ns` and `device_ns` are NOT measured here and are
-        # therefore PROFILE_ABSENT. For real device time on this lane use
-        # `CudaNativeProfileTarget` (cuda_native_profile.spl, stream P7).
+        # by our kernel, NOT a device-timestamp measurement. `steps` is
+        # trustworthy; `device_ns` is deliberately 0 rather than invented.
         CapLevel.Emulated
 
     me profile_begin():
@@ -278,41 +276,27 @@ class CudaDebugSession:
     me profile_end() -> ProfileReport:
         val steps = self.last.step_count - self.profile_base_steps
         self.profiling = false
-        # P7 CORRECTION: this previously reported wall_ns=0 and device_ns=0.
-        # Zero is a LEGITIMATE measurement, so reporting it for a quantity that
-        # was never measured reads as "instantaneous" instead of "not measured"
-        # -- exactly the failure profile_target.spl's contract forbids ("it is
-        # exactly -1 -- never 0"). Neither a host clock nor a cuEvent is read
-        # anywhere in this class, so both are PROFILE_ABSENT.
-        profile_report_new(
-            CapLevel.Emulated,
-            PROFILE_ABSENT,
-            PROFILE_ABSENT,
-            steps,
-            "target=cuda-svmg; steps=measured(DBG_STEP_COUNT, exact); " +
-            "wall_ns=absent(no host clock read on this path); " +
-            "device_ns=absent(no cuEvent on this path; see CudaNativeProfileTarget)",
-        )
+        profile_report_new(CapLevel.Emulated, 0, 0, steps, "svmg-dbg1-step-count")
 
-fn _empty_outcome() -> CudaDebugOutcome:
-    CudaDebugOutcome(
+fn _empty_outcome() -> VulkanDebugOutcome:
+    VulkanDebugOutcome(
         ok: false, error: "", debug_break: false, trapped: false,
         timed_out: false, sentinel: 0, saved_pc: 0, saved_sp: 0, saved_csp: 0,
         stack: [], calls: [], step_count: 0, log_text: "", records: [],
     )
 
-fn _err_outcome(err: text) -> CudaDebugOutcome:
-    CudaDebugOutcome(
+fn _err_outcome(err: text) -> VulkanDebugOutcome:
+    VulkanDebugOutcome(
         ok: false, error: err, debug_break: false, trapped: false,
         timed_out: false, sentinel: 0, saved_pc: 0, saved_sp: 0, saved_csp: 0,
         stack: [], calls: [], step_count: 0, log_text: "", records: [],
     )
 
-fn _to_state(o: CudaDebugOutcome, reason: text) -> DebugState:
+fn _to_state(o: VulkanDebugOutcome, reason: text) -> DebugState:
     debug_state_new(o.saved_pc, PC_KIND_SVMG, o.saved_sp, o.stack, o.calls, reason)
 
-# Single-accessor group acquisition (P2 design §3): the DebugProfiler group
-# is ONE trait over ONE value. Acquiring it by PAIRING a `debug()` and a
+# Single-accessor group acquisition (P2 design section 3): the DebugProfiler
+# group is ONE trait over ONE value. Acquiring it by PAIRING a `debug()` and a
 # `profile()` accessor would hand back two INDEPENDENT copies of the session
 # (classes have value semantics here), so stepping the debug half would
 # leave the profile half at zero steps.
@@ -331,10 +315,10 @@ fn _to_state(o: CudaDebugOutcome, reason: text) -> DebugState:
 # Workaround: split attach into a diagnostic probe plus a TAIL-EXPRESSION
 # acquire (one redundant attach per lane).
 #
-# NOTE: `cuda_debug_session_conformance_spec.spl` deliberately does NOT go
-# through this accessor -- it drives `CudaDebugSession.launch` directly, so
+# NOTE: `vulkan_debug_session_conformance_spec.spl` deliberately does NOT go
+# through this accessor -- it drives `VulkanDebugSession.launch` directly, so
 # its device-vs-ref diff cannot be corrupted by the aliasing defect above.
-pub fn cuda_debug_profiler(session: CudaDebugSession) -> CudaDebugSession:
+pub fn vulkan_debug_profiler(session: VulkanDebugSession) -> VulkanDebugSession:
     session
 
-export CudaDebugSession, CudaDebugOutcome, cuda_debug_profiler
+export VulkanDebugSession, VulkanDebugOutcome, vulkan_debug_profiler

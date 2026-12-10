@@ -729,3 +729,14 @@ Leaving them in `src/lib` would have turned their imports into new upward rows.
 Privately imported functions of the moved files became `pub` (their
 `private_import_baseline.txt` rows are dropped, none added). Back edges
 317 -> 305, upward imports 297 -> 279.
+
+`gpu_lane` (15 modules plus its kernel assets `svmg_*_kernel.{ptx,spv,spvasm,metal}`
+and their `.sha256` sidecars, which name files by basename) moved to
+`src/app/gpu_lane/` (`std.gc_async_mut.gpu_lane.X` and `std.gpu_lane.X` ->
+`app.gpu_lane.X`; kernel path strings follow). Its three notebook importers
+`notebook/{cuda_exec,vulkan_exec,gpu_mode_probe_live}` moved to
+`src/app/gpu_lane/notebook/`; nothing left in `src/lib` imports them. The
+fourth lib importer, `test_runner/test_executor_hosted_lanes` (four gpu_lane
+imports and two kernel paths), moved to its only importer's directory,
+`src/app/test_runner_new/`, ahead of the test_runner move. Back edges
+305 -> 300, upward imports 279 -> 273.
