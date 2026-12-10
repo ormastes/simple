@@ -421,9 +421,8 @@ src/lib/scv -> 80.driver/scv move; 70.backend, 80.driver, 90.tools and
 llm_caret split by subdirectory; 33 `app-*` grouping the 305 sub-apps by domain, owner-accepted default).
 Map `scripts/check/lib_unit_graph/compiler_app_unit_map.txt` (`path` lines,
 longest match wins); gate `check-compiler-app-unit-graph.shs` (row
-`ci-compiler-app-unit-graph`, extended job) ratchets 364 back edges (279 real,
-85 that bind a root facade because their module is missing), 59 compiler ->
-app imports, 1,032 declared unit dependencies (std included) and 122
+`ci-compiler-app-unit-graph`, extended job) ratchets 279 back edges, 58 compiler ->
+app imports, 1,029 declared unit dependencies (std included) and 126
 unresolved imports (row by row; a fixed one is stale and must be removed).
 - Trap: THREE resolvers. The gate models the native-build closure resolver
   (`_driver_resolve_entry_import`, `80.driver/driver_entry_closure_core.spl`),
@@ -432,12 +431,19 @@ unresolved imports (row by row; a fixed one is stale and must be removed).
   `path_resolution.rs`. Concrete disagreements:
   `doc/08_tracking/bug/std_tier_resolver_orders_disagree_2026-12-01.md`
   (2026-12-10 section).
-- Trap: the closure resolver strips a missing module down to the nearest
-  facade, so a stale spelling (`app.ffi_gen.types`, `compiler.linker.*`)
-  binds `src/app/__init__.spl` / `src/compiler/__init__.spl` silently instead
-  of failing. `compiler.core` works only through the
-  `module_numbered_compiler_candidates_v1` table; a name missing from that
-  table (`compiler.linker`, `compiler.dependency`, ...) gets the facade.
+- Fixed 2026-12-10: the closure resolver's drop-one-segment loop no longer
+  binds a single-segment namespace facade (`src/app/__init__.spl`,
+  `src/compiler/__init__.spl`) unless that facade names the dropped item
+  (`_driver_facade_defines_name_v1`); a stale spelling is now unresolved and
+  the driver walk reports `unresolved import` (the CLI coordinator walk
+  still skips Missing silently). Spec:
+  `test/01_unit/compiler/80.driver/entry_import_stale_root_facade_spec.spl`.
+  Still open one level down: a stale `pkg.sub.X` can still strip onto a
+  non-root facade or file (~100 lines, e.g. `rules.helpers.*`).
+- Trap: `compiler.core` works only through the
+  `module_numbered_compiler_candidates_v1` table; spell other layers
+  layer-qualified (`compiler.backend.linker`, `compiler.common.*`,
+  `compiler.tools.*`), never `compiler.linker`.
 - Std targets are named via `check-lib-unit-graph.shs --emit-assignment FILE`.
 - Baselines are tip-exact on `release/1.0.0` after the Stage 1 moves
   (PR #15916); regenerate after any move lane (`--generate-baseline`, review
