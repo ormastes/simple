@@ -1,0 +1,74 @@
+# @req REQ-SSPEC-APP
+# R39: `--after N` retention. When the journal evicted entries after N, the reply carries the
+# earliest retained cursor, the dropped byte count and the log path; the CLI prints one
+# `Dropped:` line and still delivers the entries that remain.
+use std.spec.{describe, it, expect}
+use std.common.base_encoding.{text_to_bytes}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
+use app.debug_broker.state.{SessionRecordV1, record_new}
+use app.debug_broker.backend.{BrokerBackendV1}
+use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_reply_v1, reply_with_output}
+use app.debug_broker.output_wire.{output_wire_decode, output_wire_gap_entry, output_wire_split_gap}
+use app.cli_debug.output_journal_v1.{JournalStreamV1, output_journal_new_v1}
+use app.cli_debug.debug_broker_adapter_v1.{debug_service_backend_v1}
+use app.cli_debug.debug_bg_cli_v1.{debug_session_out_v1}
+
+fn qid1() -> QualifiedSessionId:
+    QualifiedSessionId(daemon: DaemonName(value: "host"), sid: "d1", incarnation: 1)
+
+fn small_journal_backend():
+    var be = debug_service_backend_v1()
+    # 12-byte session cap: older 5-byte entries are evicted as new ones arrive.
+    var j = output_journal_new_v1(12, 8)
+    j.append(JournalStreamV1.Stdout, text_to_bytes("aaaaa"))
+    j.append(JournalStreamV1.Stdout, text_to_bytes("bbbbb"))
+    j.append(JournalStreamV1.Stdout, text_to_bytes("ccccc"))
+    j.append(JournalStreamV1.Stdout, text_to_bytes("ddddd"))
+    be.journals["host/d1"] = j
+    be
+
+describe "--after retention":
+    it "the gap entry is emitted only when older data is missing":
+        expect(output_wire_gap_entry(0, 4, 1, 0, "").is_none()).to_equal(true)
+        expect(output_wire_gap_entry(4, 4, 5, 0, "").is_none()).to_equal(true)
+        val gap = output_wire_gap_entry(0, 4, 3, 10, "/x/out.jsonl")
+        expect(gap.is_some()).to_equal(true)
+        val split = output_wire_split_gap([gap.unwrap()])
+        expect(split.entries.len()).to_equal(0)
+        expect(split.gap.unwrap().earliest_available).to_equal(3)
+        expect(split.gap.unwrap().dropped_bytes).to_equal(10)
+        expect(split.gap.unwrap().log_path).to_equal("/x/out.jsonl")
+    it "the backend reply leads with the earliest cursor, dropped bytes and log path":
+        var be = small_journal_backend()
+        val wire = be.output_after(qid1(), 0, 100)
+        val split = output_wire_split_gap(output_wire_decode(wire))
+        expect(split.gap.is_some()).to_equal(true)
+        expect(split.gap.unwrap().earliest_available).to_equal(3)
+        expect(split.gap.unwrap().dropped_bytes).to_equal(10)
+        expect(split.entries.len()).to_equal(2)
+        expect(split.entries[0].seq).to_equal(3)
+        # a caller already past the eviction sees no gap and the same entries after its cursor
+        val ok = output_wire_split_gap(output_wire_decode(be.output_after(qid1(), 2, 100)))
+        expect(ok.gap.is_none()).to_equal(true)
+        var journal_entries = 0
+        for e in ok.entries:
+            if e.seq > 0:
+                journal_entries = journal_entries + 1
+        expect(journal_entries).to_equal(2)
+    it "the CLI prints one Dropped line and keeps the retained entries":
+        var be = small_journal_backend()
+        val wire = be.output_after(qid1(), 0, 100)
+        val rec = record_new(qid1(), "fake", 1)
+        val r = reply_with_output(broker_reply_v1("q", BrokerStatusV1.Ok, "", Some(rec), 4, 9, ""), wire)
+        val o = debug_session_out_v1(r, false)
+        var dropped = 0
+        var shown = 0
+        for l in o.lines:
+            if l.starts_with("Dropped: 10 bytes before seq 3"):
+                dropped = dropped + 1
+            if l.starts_with("[3 stdout]") or l.starts_with("[4 stdout]"):
+                shown = shown + 1
+        expect(dropped).to_equal(1)
+        expect(shown).to_equal(2)
+        val j = debug_session_out_v1(r, true)
+        expect(j.lines[0].contains("\"dropped\":\{\"bytes\":10,\"before_seq\":3")).to_equal(true)

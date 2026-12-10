@@ -1,0 +1,106 @@
+"""
+## Purpose and audience
+Purpose: acceptance for plan row R10 (DAP over the debug broker): the adapter proves a real
+inferior before advertising live capabilities, keeps its client record across CLI calls, and
+invalidates every issued handle when the target resumes.
+Audience: maintainers of the Simple DAP adapter and the session broker lane.
+"""
+# @req REQ-008
+use std.spec.{describe, it, expect}
+use std.io_runtime.{dir_remove_all, mkdir_p, host_os}
+use app.dap.dap_broker.{dap_handles_issue_v1, dap_handle_valid_v1, dap_client_new_v1, dap_client_on_resume_v1, dap_client_save_v1, dap_client_load_v1, dap_live_capabilities_v1, dap_client_from_launch_reply_v1, dap_resume_request_v1, dap_client_on_observe_v1}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
+use app.debug_broker.state.{SessionRecordV1, TargetStateV1, record_new}
+use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_reply_v1}
+
+val ROOT: text = "build/tmp/dap_broker_spec"
+
+describe "handles are invalidated on resume":
+    it "a handle issued before resume is stale after it, and new handles never reuse an old id":
+        var c = dap_client_new_v1("host", "d1", 4)
+        val a = dap_handles_issue_v1(c)
+        c = a.client
+        val b = dap_handles_issue_v1(c)
+        c = b.client
+        expect(a.handle != b.handle).to_equal(true)
+        expect(dap_handle_valid_v1(c, a.handle)).to_equal(true)
+        expect(dap_handle_valid_v1(c, b.handle)).to_equal(true)
+        c = dap_client_on_resume_v1(c)
+        expect(dap_handle_valid_v1(c, a.handle)).to_equal(false)
+        expect(dap_handle_valid_v1(c, b.handle)).to_equal(false)
+        val d = dap_handles_issue_v1(c)
+        expect(d.handle != a.handle and d.handle != b.handle).to_equal(true)
+        expect(dap_handle_valid_v1(d.client, d.handle)).to_equal(true)
+
+    it "rejects a handle that was never issued":
+        val c = dap_client_new_v1("host", "d1", 4)
+        expect(dap_handle_valid_v1(c, 0)).to_equal(false)
+        expect(dap_handle_valid_v1(c, 123456789)).to_equal(false)
+
+describe "the client survives across CLI calls":
+    it "round-trips daemon, sid, incarnation and handle state through its record file":
+        dir_remove_all("{ROOT}/c")
+        mkdir_p("{ROOT}/c")
+        var c = dap_client_new_v1("host", "d7", 9)
+        c = dap_handles_issue_v1(c).client
+        c = dap_client_on_resume_v1(c)
+        val issued = dap_handles_issue_v1(c)
+        expect(dap_client_save_v1("{ROOT}/c/dap_client", issued.client)).to_equal(true)
+        val back = dap_client_load_v1("{ROOT}/c/dap_client").unwrap()
+        expect(back.daemon).to_equal("host")
+        expect(back.sid).to_equal("d7")
+        expect(back.incarnation).to_equal(9)
+        expect(dap_handle_valid_v1(back, issued.handle)).to_equal(true)
+        val after = dap_client_on_resume_v1(back)
+        expect(dap_handle_valid_v1(after, issued.handle)).to_equal(false)
+
+    it "refuses a missing or corrupt record":
+        dir_remove_all("{ROOT}/m")
+        expect(dap_client_load_v1("{ROOT}/m/none").is_none()).to_equal(true)
+
+describe "live capabilities need a real inferior":
+    it "advertises no live capability without proof":
+        val base = ["supportsConfigurationDoneRequest", "supportsEvaluateForHovers"]
+        expect(dap_live_capabilities_v1(false, base).len()).to_equal(0)
+        expect(dap_live_capabilities_v1(true, base).len()).to_equal(2)
+
+fn rec(stop: i64, inc: i64) -> SessionRecordV1:
+    val r = record_new(QualifiedSessionId(daemon: DaemonName(value: "dap"), sid: "s7", incarnation: inc), "debug", 0)
+    SessionRecordV1(id: r.id, backend: r.backend, target: TargetStateV1.Stopped, session: r.session,
+        stop_generation: stop, output_cursor: 0, last_observed_at: 0, core: "", exit_code: 0)
+
+describe "live broker session":
+    it "stores the qualified sid and incarnation the owner replied with":
+        val reply = broker_reply_v1("r1", BrokerStatusV1.Ok, "", Some(rec(3, 5)), 0, 0, "")
+        val c = dap_client_from_launch_reply_v1(reply).unwrap()
+        expect(c.daemon).to_equal("dap")
+        expect(c.sid).to_equal("s7")
+        expect(c.incarnation).to_equal(5)
+        expect(c.stop_gen).to_equal(3)
+
+    it "refuses a launch reply that is not Ok or has no record":
+        expect(dap_client_from_launch_reply_v1(broker_reply_v1("r1", BrokerStatusV1.OwnerLost, "gone", None, 0, 0, "")).is_err()).to_equal(true)
+        expect(dap_client_from_launch_reply_v1(broker_reply_v1("r1", BrokerStatusV1.Ok, "", None, 0, 0, "")).is_err()).to_equal(true)
+
+    it "continue/next send resume/step with request id, incarnation and live stop generation":
+        val c = dap_client_new_v1("dap", "s7", 5)
+        val r = dap_resume_request_v1(c, "continue", rec(4, 5), "rid-1").unwrap()
+        expect(r.op).to_equal("resume")
+        expect(r.request_id).to_equal("rid-1")
+        expect(r.sid).to_equal("s7")
+        expect(r.incarnation).to_equal(5)
+        expect(r.expected_stop_gen).to_equal(4)
+        expect(dap_resume_request_v1(c, "next", rec(4, 5), "rid-2").unwrap().op).to_equal("step")
+
+    it "refuses to resume a session of another owner incarnation":
+        val c = dap_client_new_v1("dap", "s7", 5)
+        expect(dap_resume_request_v1(c, "continue", rec(4, 6), "rid-1").is_err()).to_equal(true)
+
+    it "a new stop generation invalidates handles of the old stop":
+        val c0 = dap_client_new_v1("dap", "s7", 5)
+        val iss = dap_handles_issue_v1(dap_client_on_observe_v1(c0, rec(2, 5)))
+        val same = dap_client_on_observe_v1(iss.client, rec(2, 5))
+        expect(dap_handle_valid_v1(same, iss.handle)).to_equal(true)
+        val moved = dap_client_on_observe_v1(iss.client, rec(3, 5))
+        expect(dap_handle_valid_v1(moved, iss.handle)).to_equal(false)
+        expect(moved.stop_gen).to_equal(3)

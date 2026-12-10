@@ -89,21 +89,27 @@ fn _parse_sem_query(query_str: text) -> _SemQuery:
 
 fn _find_word(s: text, word: text) -> i64:
     # Find word with word boundaries in s
+    val s_bytes = s.byte_len()
+    val w_bytes = word.byte_len()
+    if w_bytes == 0 or w_bytes > s_bytes:
+        return -1
     var i = 0
-    while i <= s.len() - word.len():
-        val candidate = s.substring(i, i + word.len())
+    while i <= s_bytes - w_bytes:
+        val candidate = s.substring(i, i + w_bytes)
         if candidate == word:
             var left_ok = true
             var right_ok = true
             if i > 0:
-                val lch = s.substring(i - 1, i)
-                left_ok = lch == " " or lch == "\t"
-            if i + word.len() < s.len():
-                val rch = s.substring(i + word.len(), i + word.len() + 1)
-                right_ok = rch == " " or rch == "\t"
+                val lb = s.byte_at(i - 1)
+                left_ok = lb == 32 or lb == 9
+            if i + w_bytes < s_bytes:
+                val rb = s.byte_at(i + w_bytes)
+                right_ok = rb == 32 or rb == 9
             if left_ok and right_ok:
                 return i
-        i = i + 1
+        val b = s.byte_at(i)
+        val cw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+        i = i + cw
     -1
 
 fn _split_on_and(s: text) -> [text]:
@@ -153,7 +159,7 @@ fn _parse_single_pred(s: text) -> _SemPred:
     val field = _extract_ident_from(s)
     if field == "":
         return _SemPred(kind: "", field: "", op: "", value: "", fn_name: "", fn_arg: "")
-    var rest = s.substring(field.len()).trim()
+    var rest = s.substring(field.byte_len()).trim()
 
     # Determine operator
     var op = ""
@@ -190,7 +196,7 @@ fn _parse_single_pred(s: text) -> _SemPred:
     # Extract value (quoted or bare)
     var value = ""
     if rest.starts_with("\""):
-        val close_q = _find_char(rest.substring(1), "\"")
+        val close_q = rest.substring(1).index_of("\"") ?? -1
         if close_q >= 0:
             value = rest.substring(1, close_q + 1)
         else:
@@ -206,16 +212,18 @@ fn _extract_paren_arg(s: text) -> text:
     if rest.starts_with("("):
         rest = rest.substring(1)
     if rest.starts_with("\""):
-        val close_q = _find_char(rest.substring(1), "\"")
+        val close_q = rest.substring(1).index_of("\"") ?? -1
         if close_q >= 0:
             return rest.substring(1, close_q + 1)
     # Bare
+    val r_bytes = rest.byte_len()
     var end_pos = 0
-    while end_pos < rest.len():
-        val ch = rest.substring(end_pos, end_pos + 1)
-        if ch == ")" or ch == "\"":
+    while end_pos < r_bytes:
+        val b = rest.byte_at(end_pos)
+        if b == 41 or b == 34:
             break
-        end_pos = end_pos + 1
+        val cw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+        end_pos = end_pos + cw
     rest.substring(0, end_pos).trim()
 
 # ============================================================================
@@ -370,7 +378,7 @@ fn _extract_trait_from_impl(sig: text) -> text:
     if rest.starts_with("impl "):
         rest = rest.substring(5).trim()
     val first_word = _extract_ident_from(rest)
-    val after = rest.substring(first_word.len()).trim()
+    val after = rest.substring(first_word.byte_len()).trim()
     if after.starts_with("for "):
         return first_word
     first_word
@@ -466,16 +474,24 @@ fn _glob_match(value: text, pattern: text) -> bool:
         val idx = _index_of_from(value, part, pos)
         if idx < 0:
             return false
-        pos = idx + part.len()
+        pos = idx + part.byte_len()
     true
 
 fn _index_of_from(s: text, needle: text, start: i64) -> i64:
-    var i = start
-    while i <= s.len() - needle.len():
-        if s.substring(i, i + needle.len()) == needle:
-            return i
-        i = i + 1
-    -1
+    val s_bytes = s.byte_len()
+    val n_bytes = needle.byte_len()
+    if start < 0:
+        return s.index_of(needle) ?? -1
+    if n_bytes == 0:
+        if start <= s_bytes:
+            return start
+        return -1
+    if start > s_bytes or n_bytes > s_bytes - start:
+        return -1
+    val rel = s.substring(start).index_of(needle) ?? -1
+    if rel < 0:
+        return -1
+    start + rel
 
 # ============================================================================
 # File Expansion

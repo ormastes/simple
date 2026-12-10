@@ -1,0 +1,134 @@
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1, IssuerSessionTokensV1, RefreshFamilyRecordV1, RefreshRotationOutcomeV1}
+use std.nogc_sync_mut.security.ssod.access_session_v1.ssod_live_session_v1
+use std.common.contracts.security.authority_v1.AuthenticatedSessionV1
+
+fn _session_fields(row: AuthenticatedSessionV1, sid: text, generation: i64, revoked: bool) -> bool:
+    row.session_id.value == sid and row.realm.value == "north" and
+        row.principal.value == "alice" and row.device_id.value == "device-a" and
+        row.session_generation == generation and row.policy_revision == 1 and
+        row.expires_at_ms == 1100 and row.revoked == revoked and row.assurance == "fixture"
+
+fn _canonical_session(store: AuthorityStoreV1, sid: text, generation: i64, revoked: bool) -> bool:
+    if not store.sessions.contains_key(sid): return false
+    _session_fields(store.sessions[sid], sid, generation, revoked)
+
+fn _family_fields(row: RefreshFamilyRecordV1, fid: text, sid: text, current: text,
+        expected_used: [text], generation: i64, revoked: bool) -> bool:
+    if row.family_id != fid or row.client_id != "client" or row.principal_id != "alice" or row.session_id != sid or
+            row.current_token != current or row.generation != generation or row.revoked != revoked or
+            row.used_tokens.len() != expected_used.len(): return false
+    for i in 0..expected_used.len():
+        if row.used_tokens[i] != expected_used[i]: return false
+    true
+
+fn _canonical_family(store: AuthorityStoreV1, fid: text, sid: text, current: text,
+        expected_used: [text], generation: i64, revoked: bool) -> bool:
+    if not store.refresh_families.contains_key(fid): return false
+    _family_fields(store.refresh_families[fid], fid, sid, current, expected_used, generation, revoked)
+
+fn _exercise_session_mutation(value: AuthenticatedSessionV1) -> bool:
+    var changed = value
+    changed.session_id.value = "changed-session"
+    changed.realm.value = "changed-realm"
+    changed.principal.value = "changed-principal"
+    changed.device_id.value = "changed-device"
+    changed.session_generation = 77
+    changed.policy_revision = 88
+    changed.expires_at_ms = 999999
+    changed.revoked = true
+    changed.assurance = "changed-assurance"
+    changed.session_id.value == "changed-session" and changed.realm.value == "changed-realm" and
+        changed.principal.value == "changed-principal" and changed.device_id.value == "changed-device" and
+        changed.session_generation == 77 and changed.policy_revision == 88 and changed.expires_at_ms == 999999 and
+        changed.revoked and changed.assurance == "changed-assurance"
+
+fn _exercise_family_mutation(value: RefreshFamilyRecordV1) -> bool:
+    var changed = value
+    changed.family_id = "different-family"
+    changed.client_id = "different-client"
+    changed.principal_id = "different-principal"
+    changed.session_id = "different-session"
+    changed.current_token = "different-token"
+    changed.generation = 91
+    changed.revoked = true
+    if changed.used_tokens.len() > 0: changed.used_tokens[0] = "changed-history"
+    changed.used_tokens = changed.used_tokens.push("extra-history")
+    changed.family_id == "different-family" and changed.client_id == "different-client" and
+        changed.principal_id == "different-principal" and changed.session_id == "different-session" and
+        changed.current_token == "different-token" and changed.generation == 91 and changed.revoked and
+        changed.used_tokens[changed.used_tokens.len() - 1] == "extra-history" and
+        (changed.used_tokens.len() == 1 or changed.used_tokens[0] == "changed-history")
+
+fn main() -> i64:
+    var store = AuthorityStoreV1.new("north")
+    store.register_principal("alice")
+    val created = store.create_session("alice", "device-a", "fixture", 100, 1000)
+    if created.is_err(): return 10
+    val sid = created.unwrap().session_id.value
+    if sid == "" or not _session_fields(created.unwrap(), sid, 1, false) or not _canonical_session(store, sid, 1, false): return 11
+    if not _exercise_session_mutation(created.unwrap()): return 12
+    if not _canonical_session(store, sid, 1, false): return 13
+    val observed = store.session_snapshot_v1(sid)
+    if observed.is_err() or not _session_fields(observed.unwrap(), sid, 1, false) or store.session_snapshot_v1("unknown").is_ok(): return 14
+    if not _exercise_session_mutation(observed.unwrap()): return 15
+    if not _canonical_session(store, sid, 1, false): return 16
+    print "PASS create and read snapshots isolate outer session and nested identity mutation"
+
+    val issued = store.issue_refresh_family("client", "alice", sid, "initial")
+    val fid = issued.family_id
+    if fid == "" or not _family_fields(issued, fid, sid, "initial", [], 1, false) or not _canonical_family(store, fid, sid, "initial", [], 1, false): return 20
+    if not _exercise_family_mutation(issued): return 21
+    if not _canonical_family(store, fid, sid, "initial", [], 1, false): return 22
+    match store.rotate_refresh_token(fid, "wrong-client", "initial", "next"):
+        case Rejected(reason):
+            if reason != "client_id mismatch on refresh family": return 23
+        case _: return 23
+    match store.rotate_refresh_token(fid, "client", "wrong-token", "next"):
+        case Rejected(reason):
+            if reason != "invalid refresh token": return 24
+        case _: return 24
+    if not _canonical_family(store, fid, sid, "initial", [], 1, false): return 25
+    match store.rotate_refresh_token(fid, "client", "initial", "next"):
+        case Rotated(token, returned):
+            if token != "next" or not _family_fields(returned, fid, sid, "next", ["initial"], 2, false): return 26
+            if not _exercise_family_mutation(returned): return 27
+        case _: return 26
+    if not _canonical_family(store, fid, sid, "next", ["initial"], 2, false): return 28
+    match store.rotate_refresh_token(fid, "client", "initial", "never"):
+        case ReplayDetectedRevokedFamily(found):
+            if found != fid: return 29
+        case _: return 29
+    if not _canonical_family(store, fid, sid, "next", ["initial"], 2, true): return 30
+    if not _canonical_session(store, sid, 1, false): return 31
+    print "PASS refresh issue/rotation snapshots, replay ledger and refusal controls"
+
+    val live_family = store.issue_refresh_family("client", "alice", sid, "last")
+    val last_id = live_family.family_id
+    val pre_revoke = store.session_snapshot_v1(sid).unwrap()
+    val epoch = store.revocation_epoch
+    if not store.revoke_session(sid) or store.revocation_epoch != epoch + 1: return 40
+    if not _canonical_session(store, sid, 2, true): return 41
+    if not _session_fields(pre_revoke, sid, 1, false): return 42
+    if not _canonical_family(store, last_id, sid, "last", [], 1, true): return 43
+    match store.rotate_refresh_token(last_id, "client", "last", "never"):
+        case Rejected(reason):
+            if reason != "refresh family already revoked": return 44
+        case _: return 44
+    print "PASS canonical revocation and retained independent prior session observation"
+
+    val published = store.create_issuer_session_v1("alice", "device-a", "fixture", 100, 1000,
+        \proposed:
+            if not _exercise_session_mutation(proposed): return Err("preflight mutation failed")
+            Ok(IssuerSessionTokensV1(access_token: "acc", id_token: "id")))
+    if published.is_err(): return 50
+    val pub_row = published.unwrap()
+    val issuer_sid = pub_row.session.session_id.value
+    if not _canonical_session(store, issuer_sid, 1, false): return 51
+    if not _exercise_session_mutation(pub_row.session): return 52
+    if not _canonical_session(store, issuer_sid, 1, false): return 53
+    val verified = ssod_live_session_v1(store, "north", "alice", issuer_sid, 1)
+    if verified.is_err() or not _session_fields(verified.unwrap(), issuer_sid, 1, false): return 54
+    if not _exercise_session_mutation(verified.unwrap()): return 55
+    if not _canonical_session(store, issuer_sid, 1, false): return 56
+    print "PASS issuer session creation and live verification snapshots isolate canonical storage"
+    0

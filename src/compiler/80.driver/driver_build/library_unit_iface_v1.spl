@@ -24,6 +24,7 @@ use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
 use compiler.driver.cache.action_key.{interface_digest_of}
 use compiler.driver.cache.native_interface_slice.{native_interface_decls_v1, native_interface_whole_digest_v1}
 use compiler.driver.driver_build.incremental.{cache_key_frame}
+use compiler.driver.driver_build.library_unit_plan_v1.{LibraryUnitDeclV1, library_unit_decl_parse_v1}
 
 val LIBRARY_UNIT_SOURCE_DIGEST_DOMAIN_V1 = "simple/library-unit-source/v1"
 val LIBRARY_UNIT_IFACE_FORMAT_V1 = "simple/library-unit-iface/v1"
@@ -37,24 +38,103 @@ pub struct LibraryUnitIfaceV1:
     modules: [LibraryUnitModuleIfaceV1]
     digest: text    # library_unit_iface_digest_v1(modules)
 
-fn _library_unit_collect_sources(root: text, rel_dir: text, mut out: [text]):
-    val dir = if rel_dir == "": root else: "{root}/{rel_dir}"
-    for name in canonical_identity_sort_texts(list_dir(dir)):
+fn _library_unit_join_rel_v1(rel_dir: text, name: text) -> text:
+    if rel_dir == "" or rel_dir == ".": name else: "{rel_dir}/{name}"
+
+fn _library_unit_fs_path_v1(root: text, rel: text) -> text:
+    if rel == "" or rel == ".": root else: "{root}/{rel}"
+
+# The manifest at `{root}/{rel_dir}` read as a declaration whose dir and
+# sources are root-relative. Errors name the real manifest path.
+fn _library_unit_root_relative_decl_v1(root: text, rel_dir: text) -> Result<LibraryUnitDeclV1, text>:
+    val manifest_dir = if rel_dir == "": "." else: rel_dir
+    val path = "{_library_unit_fs_path_v1(root, rel_dir)}/simple.sdn"
+    match library_unit_decl_parse_v1(manifest_dir, file_read(path)):
+        case Ok(d): Ok(d)
+        case Err(e): Err(e.replace("{manifest_dir}/simple.sdn", path))
+
+# Walk `rel_dir`. A sub-directory holding its own `simple.sdn` is a nested unit:
+# its subtree is skipped and the paths it lists go to `claimed`, so the caller
+# subtracts them from this unit (semantic_library_units.md §5 item 4).
+fn _library_unit_collect_sources(root: text, rel_dir: text, mut out: [text], mut claimed: [text]) -> Result<bool, text>:
+    for name in canonical_identity_sort_texts(list_dir(_library_unit_fs_path_v1(root, rel_dir))):
         if name == "" or name.starts_with("."):
             continue
-        val rel = if rel_dir == "": name else: "{rel_dir}/{name}"
-        if is_dir("{root}/{rel}"):
-            _library_unit_collect_sources(root: root, rel_dir: rel, out: out)
+        val rel = _library_unit_join_rel_v1(rel_dir, name)
+        val fs = _library_unit_fs_path_v1(root, rel)
+        if is_dir(fs):
+            if file_exists("{fs}/simple.sdn"):
+                val nested = match _library_unit_root_relative_decl_v1(root, rel):
+                    case Ok(d): d
+                    case Err(e): return Err(e)
+                claimed.push(rel)
+                for s in nested.sources:
+                    claimed.push(s)
+                continue
+            match _library_unit_collect_sources(root: root, rel_dir: rel, out: out, claimed: claimed):
+                case Ok(_): ()
+                case Err(e): return Err(e)
         elif name.ends_with(".spl"):
             out.push(rel)
+    Ok(true)
 
-# Every `.spl` under `root`, unit-relative, sorted; dot-directories skipped.
-pub fn library_unit_source_files_v1(root: text) -> [text]:
-    var out: [text] = []
+fn _library_unit_path_within_v1(path: text, prefix: text) -> bool:
+    path == prefix or path.starts_with(prefix + "/")
+
+# Every `.spl` of the unit rooted at `root`, unit-relative, sorted, deduped;
+# dot-directories skipped. When `{root}/simple.sdn` lists `project.source_paths`
+# the walk covers exactly those directories and files (paths may then start
+# with `../`); otherwise it covers `root`, recursive. Nested manifests and the
+# paths they list are subtracted. Err: malformed manifest, missing or non-.spl
+# listed path, or a listed directory that is another unit's manifest directory.
+pub fn library_unit_source_files_result_v1(root: text) -> Result<[text], text>:
     if not is_dir(root):
-        return out
-    _library_unit_collect_sources(root, "", out)
-    canonical_identity_sort_texts(out)
+        return Ok([])
+    var entries: [text] = ["."]
+    if file_exists("{root}/simple.sdn"):
+        val decl = match _library_unit_root_relative_decl_v1(root, ""):
+            case Ok(d): d
+            case Err(e): return Err(e)
+        if decl.sources.len() > 0:
+            entries = decl.sources
+    var out: [text] = []
+    var claimed: [text] = []
+    for entry in entries:
+        val fs = _library_unit_fs_path_v1(root, entry)
+        if is_dir(fs):
+            if entry != "." and file_exists("{fs}/simple.sdn"):
+                return Err("{root}/simple.sdn: source path '{entry}' is another unit's manifest directory")
+            match _library_unit_collect_sources(root: root, rel_dir: entry, out: out, claimed: claimed):
+                case Ok(_): ()
+                case Err(e): return Err(e)
+        elif file_exists(fs):
+            if not entry.ends_with(".spl"):
+                return Err("{root}/simple.sdn: source path '{entry}' is not a .spl file")
+            out.push(entry)
+        else:
+            return Err("{root}/simple.sdn: source path '{entry}' does not exist")
+    var seen: {text: bool} = {}
+    var kept: [text] = []
+    for path in out:
+        if seen.contains_key(path):
+            continue
+        seen[path] = true
+        var owned_elsewhere = false
+        for c in claimed:
+            if _library_unit_path_within_v1(path, c):
+                owned_elsewhere = true
+                break
+        if not owned_elsewhere:
+            kept.push(path)
+    Ok(canonical_identity_sort_texts(kept))
+
+# As `library_unit_source_files_result_v1`; an Err yields [] (missing root
+# keeps its historical empty answer). Callers that must see the reason use the
+# `_result_v1` form.
+pub fn library_unit_source_files_v1(root: text) -> [text]:
+    match library_unit_source_files_result_v1(root):
+        case Ok(xs): xs
+        case Err(_): []
 
 # `entries` are `(unit-relative path, source text)`.
 pub fn library_unit_source_digest_v1(entries: [(text, text)]) -> text:
@@ -214,6 +294,22 @@ fn _iface_sig_has_generic_params_v1(sig_text: text) -> bool:
     val head = sig_text.substring(0, open_paren)
     head.contains("<") and head.contains(">")
 
+# An importer lowers against the callee's return type. With no `->` after the
+# parameter list the type is inferred from the body, so a stub would change it
+# (measured: `x + untyped()` dropped the operand). A `->` inside a parameter's
+# fn type does not count; a tuple return type reads as "none", which only keeps
+# a body (fail safe).
+fn _iface_sig_has_return_type_v1(sig_text: text) -> bool:
+    val close_paren = sig_text.rfind(")")
+    if close_paren < 0:
+        return false
+    sig_text.substring(close_paren + 1).contains("->")
+
+# A trait's default method bodies are lowered into every implementor that does
+# not override them, including implementors in the importing unit.
+fn _iface_is_trait_header_v1(trimmed: text) -> bool:
+    trimmed.starts_with("trait ") or trimmed.starts_with("pub trait ")
+
 fn _iface_owner_is_generic_header_v1(trimmed: text) -> bool:
     if (trimmed.starts_with("class ") or trimmed.starts_with("pub class ") or
             trimmed.starts_with("struct ") or trimmed.starts_with("pub struct ") or
@@ -291,7 +387,8 @@ fn _iface_next_triple_quote_state_v1(line: text, start_in_tq: bool) -> bool:
 # Produce a parseable, body-stripped Simple interface source where ordinary
 # fn/method bodies are replaced by `panic("library-unit-iface-stub")`, while
 # preserving struct/class fields, enum variants, constants, signatures/defaults,
-# and generic/inline/const bodies (matching hir_function_keeps_body_v1).
+# and generic/inline/const bodies (matching hir_function_keeps_body_v1), trait
+# default bodies, and bodies whose return type is inferred.
 fn _library_unit_iface_source_skeleton_v1(source: text) -> text:
     val lines = source.split("\n")
     var out: [text] = []
@@ -302,6 +399,7 @@ fn _library_unit_iface_source_skeleton_v1(source: text) -> text:
     var sig_accum = ""
     var keep_next_fn_body = false
     var generic_owner_indent: i64 = -1
+    var trait_owner_indent: i64 = -1
     var in_triple_quote = false
     for line in lines:
         val trimmed = line.trim()
@@ -328,7 +426,8 @@ fn _library_unit_iface_source_skeleton_v1(source: text) -> text:
             sig_paren_depth = sig_paren_depth + _iface_paren_delta_v1(code_trimmed)
             if sig_paren_depth <= 0:
                 capturing_sig = false
-                val keep_body = keep_next_fn_body or _iface_sig_has_generic_params_v1(sig_accum) or generic_owner_indent >= 0
+                val keep_body = keep_next_fn_body or _iface_sig_has_generic_params_v1(sig_accum) or
+                    generic_owner_indent >= 0 or trait_owner_indent >= 0 or not _iface_sig_has_return_type_v1(sig_accum)
                 keep_next_fn_body = false
                 if code_trimmed.ends_with(":") and not keep_body:
                     out.push(" ".repeat(sig_indent + 4) + "panic(\"library-unit-iface-stub\")")
@@ -340,6 +439,10 @@ fn _library_unit_iface_source_skeleton_v1(source: text) -> text:
                 generic_owner_indent = -1
             if _iface_owner_is_generic_header_v1(code_trimmed):
                 generic_owner_indent = cur_indent
+            if trait_owner_indent >= 0 and cur_indent <= trait_owner_indent:
+                trait_owner_indent = -1
+            if _iface_is_trait_header_v1(code_trimmed):
+                trait_owner_indent = cur_indent
             if code_trimmed.starts_with("@inline") or code_trimmed.starts_with("@always_inline"):
                 keep_next_fn_body = true
             elif _iface_is_ordinary_fn_header_v1(code_trimmed):
@@ -352,7 +455,8 @@ fn _library_unit_iface_source_skeleton_v1(source: text) -> text:
                     out.push(line)
                     in_triple_quote = _iface_next_triple_quote_state_v1(line, false)
                     continue
-                val keep_body = keep_next_fn_body or _iface_sig_has_generic_params_v1(code_trimmed) or generic_owner_indent >= 0
+                val keep_body = keep_next_fn_body or _iface_sig_has_generic_params_v1(code_trimmed) or
+                    generic_owner_indent >= 0 or trait_owner_indent >= 0 or not _iface_sig_has_return_type_v1(code_trimmed)
                 keep_next_fn_body = false
                 out.push(line)
                 in_triple_quote = _iface_next_triple_quote_state_v1(line, false)
@@ -393,6 +497,10 @@ pub fn library_unit_iface_materialize_skeletons_v1(target_dir: text,
     if not dir_create_all(target_dir):
         return Err("iface-skeletons: cannot create directory {target_dir}")
     for item in skeletons:
+        # A listed unit (project.source_paths) may name sources outside its
+        # manifest directory; such a path must never escape target_dir.
+        if item.module.starts_with("../") or item.module.contains("/../") or item.module.starts_with("/"):
+            return Err("iface-skeletons: module path {item.module} escapes {target_dir}")
         val full_path = "{target_dir}/{item.module}"
         val slash = full_path.rfind("/")
         if slash > 0:

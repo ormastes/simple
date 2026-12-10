@@ -366,6 +366,10 @@ int32_t rt_transient_raw_promote(uintptr_t ptr) {
 #define RT_TRANSIENT_RAW_RECLAIM_BATCH ((size_t)512)
 #define RT_TRANSIENT_RAW_RETAIN_CAP ((size_t)1 << 12)
 
+#if defined(SIMPLE_RUNTIME_MEMORY_TESTING)
+size_t rt_transient_raw_capacity_for_testing(void) { return rt_transient_raw_cap; }
+#endif
+
 int32_t rt_transient_raw_scope_end(void) {
     if (!rt_transient_raw_active) return 0;
 #if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
@@ -398,15 +402,17 @@ int32_t rt_transient_raw_scope_end(void) {
             }
         }
         if (batched != 0) spl_free_batch_v1(batch, batched);
-        if (rt_transient_raw_cap > RT_TRANSIENT_RAW_RETAIN_CAP &&
-                used * 8 < rt_transient_raw_cap) {
-            free(rt_transient_raw_allocs);
-            rt_transient_raw_allocs = NULL;
-            rt_transient_raw_cap = 0;
-        } else {
-            memset(rt_transient_raw_allocs, 0,
-                rt_transient_raw_cap * sizeof(RtTransientRawAlloc));
-        }
+    }
+    /* Shrink check runs for empty scopes too: an empty successor of one huge
+     * scope must release the oversized index without visiting its slots. */
+    if (rt_transient_raw_cap > RT_TRANSIENT_RAW_RETAIN_CAP &&
+            used * 8 < rt_transient_raw_cap) {
+        free(rt_transient_raw_allocs);
+        rt_transient_raw_allocs = NULL;
+        rt_transient_raw_cap = 0;
+    } else if (used != 0) {
+        memset(rt_transient_raw_allocs, 0,
+            rt_transient_raw_cap * sizeof(RtTransientRawAlloc));
     }
     rt_transient_raw_len = 0;
     rt_transient_raw_tombs = 0;
@@ -633,6 +639,28 @@ uint8_t* rt_alloc_ptrmap(int64_t size, int64_t ptrmap) {
 #define PERSISTENT_RAW_REGISTRY_HASH(ptr) rt_transient_raw_hash(ptr)
 #include "persistent_raw_registry_impl.h"
 
+/* Size word (rt_ptrmap.h encoding) of a PERSISTENT raw block, for the rc
+ * graph walk in runtime_native.c.  1 = registered, 0 = not a persistent raw
+ * block (scope-owned transient raw blocks belong to their scope). */
+int32_t spl_persistent_raw_stored_v1(uintptr_t ptr, uint64_t* stored_out) {
+    size_t stored = 0;
+    if (!rt_persistent_raw_lookup_stored((void*)ptr, &stored)) return 0;
+    if (stored_out) *stored_out = (uint64_t)stored;
+    return 1;
+}
+
+/* Drops a raw block from the persistent registry (rc release claims it under
+ * the heap lifecycle lock, before the block is rt_free'd outside it).
+ * 0 = this thread may not free owner blocks (rt_free would no-op): the block
+ * stays registered and the caller must not free it. */
+int32_t spl_persistent_raw_unregister_v1(uintptr_t ptr) {
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    if (!rt_transient_raw_owner_thread_allows()) return 0;
+#endif
+    rt_persistent_raw_unregister((void*)ptr);
+    return 1;
+}
+
 uint8_t* rt_struct_alloc(int64_t size) {
     if (size <= 0) return NULL;
     uint8_t* ptr = rt_alloc(size);
@@ -663,6 +691,18 @@ int8_t rt_struct_check_type(int64_t value, int64_t expected_type_id) {
     uint64_t actual_type_id = 0;
     if (!rt_struct_type_lookup_ptr((void*)ptr, &actual_type_id)) return 0;
     return actual_type_id == (uint64_t)expected_type_id ? 1 : 0;
+}
+
+/* The runtime type id a typed allocation registered for `value`, or 0 when
+ * it is not a typed struct. An erased-receiver method call reads it once and
+ * compares it with each candidate owner inline. */
+int64_t rt_struct_type_id(int64_t value) {
+    if ((((uintptr_t)value) & (uintptr_t)7) != 1) return 0;
+    uintptr_t ptr = ((uintptr_t)value) & ~(uintptr_t)7;
+    if (ptr < 4096) return 0;
+    uint64_t type_id = 0;
+    if (!rt_struct_type_lookup_ptr((void*)ptr, &type_id)) return 0;
+    return (int64_t)type_id;
 }
 
 int8_t rt_struct_receiver_valid(

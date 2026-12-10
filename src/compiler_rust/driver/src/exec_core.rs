@@ -1712,6 +1712,7 @@ impl ExecCore {
                  JIT refused it)",
                 path.display()
             );
+            reject_option_vs_bare_eq_in_interpreted_code(&ast.items, path)?;
             // From here on the program itself runs: a failure is its verdict,
             // never a reason to fall back and run it again.
             mark_program_started();
@@ -1907,6 +1908,7 @@ impl ExecCore {
         // LAST fallback in the run chain, so a miss here is what actually
         // reaches the user as "no output, exit 0".
         Self::reject_silent_no_op_module(&module.items)?;
+        reject_option_vs_bare_eq_in_interpreted_code(&module.items, path)?;
 
         // Owned: the flattened entry module is freed once registration is
         // done instead of staying alive for the whole of `main`.
@@ -1926,6 +1928,56 @@ impl ExecCore {
 /// by the lowering/codegen paths. `SIMPLE_JIT_STRICT_ALL=1` is a separate,
 /// opt-in diagnostic switch for callers that need the raw first JIT failure;
 /// it never changes the default fallback behavior.
+static OPTION_EQ_PRECHECK_EXEMPT_TOOL: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// The compiler's own bundled tool app (`simple test`'s runner, lint, ...) is
+/// not user code: lowering its entry again on every invocation cost ~0.1 s
+/// per spec file. The src census and the compiled lanes cover it.
+pub fn exempt_tool_entry_from_option_eq_precheck(path: &Path) {
+    let _ = OPTION_EQ_PRECHECK_EXEMPT_TOOL.set(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+}
+
+/// `T? == T` is a compile-time type error (E1003, owner decision 2026-12-09).
+/// HIR lowering enforces it, but code that only the interpreter runs is never
+/// lowered: a spec's module-level examples, a script's top-level statements,
+/// and every module under `SIMPLE_EXECUTION_MODE=interpret`. Type-check that
+/// code the way `simple run` would, by lowering a copy with the entry
+/// synthesized, so every lane refuses the same comparisons. Only the
+/// Optional-vs-bare verdict is acted on: other lowering errors stay the
+/// interpreter's business, as before.
+/// Only this file's own bodies are lowered; its imports give types through the
+/// module resolver, so a violation inside an imported helper file is not seen
+/// here (lowering the flattened import closure cost ~+0.1 s per spec).
+fn reject_option_vs_bare_eq_in_interpreted_code(items: &[simple_parser::ast::Node], path: &Path) -> Result<(), String> {
+    if OPTION_EQ_PRECHECK_EXEMPT_TOOL
+        .get()
+        .is_some_and(|tool| *tool == path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+    {
+        return Ok(());
+    }
+    let own_items = entry_items_for_precheck(path);
+    let mut probe = simple_parser::ast::Module { name: None, items: own_items.unwrap_or_else(|| items.to_vec()) };
+    if !synthesize_spec_main(&mut probe.items) {
+        synthesize_script_main(&mut probe.items);
+    }
+    let project_hint = simple_compiler::pipeline::native_single_file_project_hint(path);
+    let lowered = simple_compiler::hir::lower_with_context_lenient_project_hint_and_duplicate_structs(
+        &probe,
+        path,
+        project_hint.as_deref(),
+        std::collections::HashMap::new(),
+    );
+    // The probe's side tables must not leak into the real lowering.
+    let _ = simple_compiler::hir::take_dropped_unsupported_exprs();
+    let _ = simple_compiler::hir::take_private_ref_violations();
+    match lowered {
+        Err(e) if e.to_string().contains(simple_compiler::hir::OPTION_VS_BARE_EQ_MARKER) => {
+            Err(format!("HIR lowering error: {e} [in {}]", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Wrap module-level executable statements of a `main`-less spec module into a
 /// synthesized `fn main() -> i64`. Only fires when the module declares
 /// module-level BDD examples. Global bindings (`val`/`var`/`const`/`static`)
@@ -3564,4 +3616,21 @@ impl RunPhaseTrace {
             self.last = Some(now);
         }
     }
+}
+
+/// The entry file's own items, parsed alone. The probe lowering resolves its
+/// imports through the module resolver for types, so only this file's bodies
+/// are lowered, not every flattened import body.
+fn entry_items_for_precheck(path: &Path) -> Option<Vec<simple_parser::ast::Node>> {
+    let mut source = std::fs::read_to_string(path).ok()?;
+    if source.contains('\r') {
+        source = source.replace('\r', "");
+    }
+    let source = simple_compiler::pipeline::cfg_strip::strip_inactive_cfg_arch_globals(
+        &source,
+        simple_common::target::TargetArch::host(),
+    );
+    let mut module = simple_parser::Parser::new(&source).parse().ok()?;
+    simple_compiler::pipeline::cfg_strip::strip_inactive_cfg_arch_fns_for_host(&mut module);
+    Some(module.items)
 }

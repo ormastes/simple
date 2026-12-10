@@ -1,0 +1,60 @@
+# @req REQ-SSPEC-APP
+# R27(b): the unix-socket lane is capability-probed; every host falls back to file IPC and
+# says why. A full socket transport is out of scope here (probe + selection only).
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, file_write, dir_remove_all, mkdir_p}
+use app.debug_broker.lane.{IpcLaneV1, IpcLaneProbeV1, ipc_lane_probe, ipc_lane_choose, ipc_lane_word, ipc_lane_advertise, ipc_lane_owner_advertises_socket, ipc_lane_transport_for, ipc_lane_named_pipe_probe, ipc_lane_effective_probe}
+
+val ROOT: text = "build/tmp/broker_socket_lane_spec"
+
+fn sock(reason: text) -> IpcLaneProbeV1:
+    IpcLaneProbeV1(lane: IpcLaneV1.Socket, reason: reason)
+
+fn file(reason: text) -> IpcLaneProbeV1:
+    IpcLaneProbeV1(lane: IpcLaneV1.File, reason: reason)
+
+describe "ipc lane selection":
+    it "uses the socket lane only when both sides are capable":
+        expect(ipc_lane_word(ipc_lane_choose(sock("ok"), true))).to_equal("socket")
+        expect(ipc_lane_word(ipc_lane_choose(sock("ok"), false))).to_equal("file")
+        expect(ipc_lane_word(ipc_lane_choose(file("no"), true))).to_equal("file")
+        expect(ipc_lane_word(ipc_lane_choose(file("no"), false))).to_equal("file")
+
+    it "an owner advertises its lane; absence of the file means file IPC":
+        dir_remove_all("{ROOT}/adv")
+        mkdir_p("{ROOT}/adv")
+        expect(ipc_lane_owner_advertises_socket("{ROOT}/adv")).to_equal(false)
+        expect(ipc_lane_advertise("{ROOT}/adv", sock("ok"))).to_equal(true)
+        expect(ipc_lane_owner_advertises_socket("{ROOT}/adv")).to_equal(true)
+        expect(ipc_lane_advertise("{ROOT}/adv", file("no unix sockets"))).to_equal(true)
+        expect(ipc_lane_owner_advertises_socket("{ROOT}/adv")).to_equal(false)
+
+    it "the probe always states a reason; Windows reports File":
+        val p = ipc_lane_probe()
+        expect(p.reason == "").to_equal(false)
+        if host_os() == "windows":
+            expect(ipc_lane_word(p.lane)).to_equal("file")
+
+describe "ipc lane transport fallback":
+    it "an owner that advertises a socket still gets file IPC while no socket transport exists, and says why":
+        dir_remove_all("{ROOT}/tx")
+        mkdir_p("{ROOT}/tx")
+        expect(ipc_lane_advertise("{ROOT}/tx", sock("ok"))).to_equal(true)
+        val t = ipc_lane_transport_for("{ROOT}/tx")
+        expect(ipc_lane_word(t.lane)).to_equal("file")
+        expect(t.reason.contains("todo 1132")).to_equal(true)
+
+    it "a daemon dir with no advertisement is file IPC":
+        dir_remove_all("{ROOT}/none")
+        val t = ipc_lane_transport_for("{ROOT}/none")
+        expect(ipc_lane_word(t.lane)).to_equal("file")
+
+    it "the named-pipe capability is tested and reported missing on Windows":
+        val p = ipc_lane_named_pipe_probe()
+        expect(ipc_lane_word(p.lane)).to_equal("file")
+        expect(p.reason.contains("named pipe")).to_equal(true)
+
+    it "the owner advertises the effective lane, never a socket it does not listen on":
+        val p = ipc_lane_effective_probe()
+        expect(ipc_lane_word(p.lane)).to_equal("file")
+        expect(p.reason == "").to_equal(false)

@@ -44,3 +44,55 @@ fn expect_eq_exists_check_operand_is_presence_bool() {
     });
     assert!(has_present, "expect(p.?) must lower to the rt_is_present predicate");
 }
+
+fn calls_in(mir: &crate::mir::function::MirModule, func: &str) -> Vec<String> {
+    let f = mir.functions.iter().find(|f| f.name == func).expect("fn");
+    f.blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter_map(|i| match i {
+            MirInst::Call { target, .. } => Some(target.name().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `to_be_none` / `to_be_some` ask whether an Optional is present. They must
+/// not lower to an equality against nil (`rt_bdd_expect_eq_rv(p, nil)`): in
+/// compiled code `None == nil` is false.
+/// Bug: doc/08_tracking/bug/seed_to_be_none_lowered_to_nil_compare_2026-12-09.md
+#[test]
+fn expect_to_be_none_and_some_are_presence_checks_not_nil_compares() {
+    for matcher in ["to_be_none()", "to_be_none", "to_be_some()", "to_be_some"] {
+        let src = format!("fn check(p: i64?):\n    expect(p).{matcher}\n");
+        let mir = compile_to_mir(&src).unwrap_or_else(|e| panic!("{matcher}: fixture lowers: {e:?}"));
+        let calls = calls_in(&mir, "check");
+        assert!(
+            !calls.iter().any(|c| c == "rt_bdd_expect_eq_rv"),
+            "{matcher}: lowered to an equality (nil compare): {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c == "rt_bdd_expect_truthy_rv"),
+            "{matcher}: expected a truthiness assertion over the presence test: {calls:?}"
+        );
+    }
+}
+
+/// A non-Optional subject asks the same presence question; it must not trip
+/// the Option-receiver shape check (SPL-PAT-001), which dropped the whole
+/// module to the interpreter.
+#[test]
+fn expect_presence_matchers_accept_non_optional_subjects() {
+    for (param, matcher) in [("p: i64", "to_be_some()"), ("p: text", "to_be_none()"), ("p: [i64]", "to_be_some()")] {
+        let src = format!("fn check({param}):\n    expect(p).{matcher}\n");
+        let mir = compile_to_mir(&src).unwrap_or_else(|e| panic!("{param} {matcher}: fixture lowers: {e:?}"));
+        assert!(calls_in(&mir, "check").iter().any(|c| c == "rt_bdd_expect_truthy_rv"), "{param} {matcher}");
+    }
+}
+
+/// `to_be_nil` stays the raw-nil matcher.
+#[test]
+fn expect_to_be_nil_keeps_nil_compare() {
+    let mir = compile_to_mir("fn check(p: i64?):\n    expect(p).to_be_nil\n").expect("fixture lowers");
+    assert!(calls_in(&mir, "check").iter().any(|c| c == "rt_bdd_expect_eq_rv"));
+}

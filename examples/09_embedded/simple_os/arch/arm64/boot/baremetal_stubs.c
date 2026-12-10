@@ -3298,6 +3298,21 @@ RuntimeValue rt_invlpg(RuntimeValue a) { (void)a; __asm__ volatile("dsb ish" :::
 S0(rt_read_cr0) S1(rt_write_cr0) S1(rt_read_cr2) S1(rt_read_cr3) S1(rt_write_cr3)
 S0(rt_read_cr4) S1(rt_write_cr4) S1(rt_read_msr) S2(rt_write_msr) S0(rt_cpuid) S0(rt_rdtsc)
 
+/* Shared modules can retain x86 address-space calls in a target closure.
+ * Reaching one on ARM is an architecture violation, not a successful zero. */
+uint64_t rt_read_cr3_raw(void)
+{
+    serial_puts("[arm64-runtime] forbidden x86 CR3 read\r\n");
+    for (;;) __asm__ volatile("wfe");
+}
+
+void rt_write_cr3_raw(uint64_t value)
+{
+    (void)value;
+    serial_puts("[arm64-runtime] forbidden x86 CR3 write\r\n");
+    for (;;) __asm__ volatile("wfe");
+}
+
 S2(rt_register_isr) S1(rt_send_eoi) S0(rt_get_interrupt_flag)
 
 S1(rt_time_now_ms) S0(rt_time_now_nanos) S0(rt_time_monotonic)
@@ -8481,24 +8496,33 @@ RuntimeValue rt_closure_func_ptr(RuntimeValue closure)
     return (RuntimeValue)c->func_ptr;
 }
 
-/* Thread/mutex shim for the single-core freestanding kernel (mirror of the
- * x86_64 primitives.c stubs): one implicit owner CPU, locks always succeed.
- * vfs_boot_state's mount-table mutex uses these around NVMe submission on
- * the boot path; mutual exclusion with IRQ handlers is provided by the
- * request-owner atomics below, matching the historical kernels' behaviour. */
-RuntimeValue spl_mutex_create(void)
+/* Thread/mutex shim for the freestanding ARM64 kernel: real atomic spinlock
+ * handles backed by arm64_mutex_owned[] so concurrent or IRQ-reentrant locks
+ * never silently pass unlocked. */
+#define ARM64_MUTEX_HANDLE_MAX 4096U
+static uint8_t arm64_mutex_owned[ARM64_MUTEX_HANDLE_MAX];
+static volatile uint32_t arm64_mutex_next = 1U;
+
+int64_t spl_mutex_create(void)
 {
-    return ENCODE_INT(1); /* dummy non-nil handle */
+    uint32_t slot = __atomic_fetch_add(&arm64_mutex_next, 1U, __ATOMIC_RELAXED);
+    if (slot == 0U || slot >= ARM64_MUTEX_HANDLE_MAX) return 0;
+    arm64_mutex_owned[slot] = 0U;
+    return (int64_t)slot;
 }
-RuntimeValue spl_mutex_lock(RuntimeValue m)
+int8_t spl_mutex_lock(int64_t handle)
 {
-    (void)m;
-    return TRUE_VALUE;
+    if (handle <= 0 || (uint64_t)handle >= ARM64_MUTEX_HANDLE_MAX) return 0;
+    while (__atomic_test_and_set(&arm64_mutex_owned[handle], __ATOMIC_ACQUIRE))
+        __asm__ volatile("yield");
+    return 1;
 }
-RuntimeValue spl_mutex_unlock(RuntimeValue m)
+int8_t spl_mutex_unlock(int64_t handle)
 {
-    (void)m;
-    return TRUE_VALUE;
+    if (handle <= 0 || (uint64_t)handle >= ARM64_MUTEX_HANDLE_MAX) return 0;
+    if (!__atomic_load_n(&arm64_mutex_owned[handle], __ATOMIC_RELAXED)) return 0;
+    __atomic_clear(&arm64_mutex_owned[handle], __ATOMIC_RELEASE);
+    return 1;
 }
 RuntimeValue spl_thread_current_id(void)
 {

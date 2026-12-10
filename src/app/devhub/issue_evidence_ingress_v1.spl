@@ -1,0 +1,100 @@
+# Authenticated DevHub issue-evidence read ingress (A3/A4/A5/A8).
+# Callers present only an SSOD bearer token, project selector and explicit
+# expected revisions. The trusted host supplies expected_audience and now_ms.
+# Session identity, canonical project scope, policy revision and short-lived
+# Read permit are derived here from trusted owners and never accepted from
+# serialized request structs.
+use app.devhub.project_authority_v1.{DevHubProjectScopeV1, DevHubProjectOperationV1}
+use app.devhub.project_binding_registry_v1.{DevHubProjectBindingResolverV1, DevHubResolvedProjectV1}
+use app.devhub.project_permit_issuer_v1.DevHubProjectPermitIssuerV1
+use app.devhub.issue_snapshot_read_v1.{DevHubIssueSnapshotV1, DevHubIssueReadV1}
+use app.devhub.wiki_document_read_v1.DevHubWikiDocumentV1
+use app.devhub.issue_evidence_read_v1.{DevHubProjectTracePinV1, DevHubIssueTraceBindingV1, DevHubIssueEvidenceReadV1, devhub_issue_evidence_read_v1}
+use app.spipe.knowledge_scope_resolver_v1.{KnowledgeScopeKeyV1, KnowledgeScopeKindV1, KnowledgeScopePolicyRevisionV1, KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1}
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1, PrincipalId, SessionId}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.SsodServerV1
+use std.scv.distributed_identity.EntityRef
+
+@allow(primitive_api)  # Opaque wire bearer token, project selector and expected revisions/paths from client.
+pub struct DevHubIssueEvidenceIngressRequestV1:
+    access_token: text
+    selector: text
+    issue_revision: text
+    issue_ref: EntityRef
+    wiki_revision: text
+    wiki_path: text
+
+@allow(primitive_api)  # Preserves canonical text IDs resolved from DevHubProjectBindingResolverV1.
+pub struct DevHubIssueEvidenceIngressResultV1:
+    scope: DevHubProjectScopeV1
+    principal: PrincipalId
+    session_id: SessionId
+    repository_id: text
+    wiki_owner_id: text
+    evidence: DevHubIssueEvidenceReadV1
+
+fn _same_project_scope_v1(a: DevHubProjectScopeV1, b: DevHubProjectScopeV1) -> bool:
+    a.realm.value == b.realm.value and a.project_id == b.project_id and a.policy_revision == b.policy_revision
+
+@allow(primitive_api)  # Trusted host supplies exact service audience and millisecond clock scalar.
+pub fn devhub_issue_evidence_ingress_read_v1(
+    ssod: SsodServerV1,
+    bindings: DevHubProjectBindingResolverV1,
+    issuer_lookup: fn(DevHubProjectScopeV1) -> Result<DevHubProjectPermitIssuerV1, text>,
+    expected_audience: text,
+    now_ms: i64,
+    request: DevHubIssueEvidenceIngressRequestV1,
+    issue_lookup: fn(DevHubProjectScopeV1) -> Result<DevHubIssueSnapshotV1, text>,
+    wiki_lookup: fn(DevHubProjectScopeV1, KnowledgeScopeKeyV1) -> Result<KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1>,
+    pin_lookup: fn(DevHubProjectScopeV1) -> Result<DevHubProjectTracePinV1, text>,
+    trace_lookup: fn(DevHubProjectScopeV1, DevHubIssueReadV1, DevHubWikiDocumentV1, text, DevHubProjectTracePinV1) -> Result<DevHubIssueTraceBindingV1, text>
+) -> Result<DevHubIssueEvidenceIngressResultV1, text>:
+    if now_ms <= 0 or now_ms > 9223372036825975000 or
+            expected_audience == "" or expected_audience.byte_len() > 256 or
+            request.access_token == "":
+        return Err("issue_ingress_unauthenticated")
+    val verified = ssod.verify_access_session(request.access_token, expected_audience, now_ms / 1000)
+    if verified.is_err():
+        return Err("issue_ingress_unauthenticated")
+    val caller = verified.unwrap()
+    if not caller.is_active_at(now_ms, caller.session_generation, ssod.store.policy_revision):
+        return Err("issue_ingress_unauthenticated")
+    # Non-disclosing denial: unbound selectors, missing issuers, and RBAC refusals
+    # all report the same error without invoking downstream data lookups.
+    if request.selector == "" or request.selector.byte_len() > 128:
+        return Err("issue_ingress_unavailable")
+    val resolved = bindings.resolve(ssod.store, request.selector)
+    if resolved.is_err():
+        return Err("issue_ingress_unavailable")
+    val project = resolved.unwrap()
+    if project.scope.realm.value != ssod.store.realm or project.scope.policy_revision != ssod.store.policy_revision:
+        return Err("issue_ingress_unavailable")
+    val issuer_res = issuer_lookup(project.scope)
+    if issuer_res.is_err():
+        return Err("issue_ingress_unavailable")
+    val issuer = issuer_res.unwrap()
+    val permit_res = issuer.issue(ssod.store, caller, project.scope, DevHubProjectOperationV1.Read, now_ms)
+    if permit_res.is_err():
+        return Err("issue_ingress_unavailable")
+    val permit = permit_res.unwrap()
+    val wiki_key = KnowledgeScopeKeyV1(kind: KnowledgeScopeKindV1.Project, id: project.scope.project_id)
+    val wiki_policy = KnowledgeScopePolicyRevisionV1(value: project.scope.policy_revision)
+    val expected_wiki_owner = project.wiki_owner_id
+    val expected_repo = project.repository_id
+    val expected_scope = project.scope
+    val checked_wiki_lookup = fn(scope: DevHubProjectScopeV1, key: KnowledgeScopeKeyV1) -> Result<KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1>:
+        val loaded = wiki_lookup(scope, key)?
+        if loaded.owner_id != expected_wiki_owner:
+            return Err(KnowledgeScopeMountErrorV1.Invalid)
+        Ok(loaded)
+    val checked_pin_lookup = fn(scope: DevHubProjectScopeV1) -> Result<DevHubProjectTracePinV1, text>:
+        val pin = pin_lookup(scope)?
+        if pin.repository_id != expected_repo or not _same_project_scope_v1(pin.scope, expected_scope):
+            return Err("issue_evidence_relation_mismatch")
+        Ok(pin)
+    val evidence = devhub_issue_evidence_read_v1(ssod.store, caller, project.scope, permit, now_ms,
+        request.issue_revision, request.issue_ref, wiki_key, wiki_policy, request.wiki_revision, request.wiki_path,
+        issue_lookup, checked_wiki_lookup, checked_pin_lookup, trace_lookup)?
+    Ok(DevHubIssueEvidenceIngressResultV1(scope: project.scope, principal: caller.principal,
+        session_id: caller.session_id, repository_id: project.repository_id,
+        wiki_owner_id: project.wiki_owner_id, evidence: evidence))

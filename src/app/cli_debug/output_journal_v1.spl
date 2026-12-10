@@ -7,11 +7,19 @@
 # "assertion failed" is just output -- the journal has no stop state.
 use std.common.text_bytes.{bytes_to_text, utf8_bytes_valid}
 use std.common.json.serializer.{json_escape_string}
-use std.nogc_sync_mut.io_runtime.{file_write, file_append_text, dir_exists}
+use std.nogc_sync_mut.io_runtime.{file_write, file_append_text, dir_exists, file_size, file_rename, file_delete}
 
 pub enum JournalStreamV1:
     Stdout
     Stderr
+    # A6: stdout+stderr captured through ONE handle, so the bytes keep their arrival order.
+    Merged
+
+pub fn journal_stream_name_v1(s: JournalStreamV1) -> text:
+    match s:
+        case JournalStreamV1.Stdout: "stdout"
+        case JournalStreamV1.Stderr: "stderr"
+        case JournalStreamV1.Merged: "merged"
 
 pub enum JournalSinkModeV1:
     Session
@@ -31,6 +39,31 @@ pub struct JournalReadV1:
     earliest_available: i64
     dropped_bytes: i64
     log_path: text
+    sink_error: text
+    sink_rotations: i64
+
+# Text of one entry for a wire/log line. Invalid UTF-8 never collapses to "" (bytes_to_text's
+# total facade does): every byte outside valid UTF-8 shows as a visible `\xNN` escape.
+pub fn journal_entry_text_v1(e: JournalEntryV1) -> text:
+    if e.valid_utf8:
+        return bytes_to_text(e.bytes)
+    val hex = "0123456789abcdef"
+    var out = ""
+    for b in e.bytes:
+        if b == 10 or b == 9 or (b >= 32 and b < 127):
+            out = out + bytes_to_text([b])
+        else:
+            out = out + "\\x" + hex[b / 16:b / 16 + 1] + hex[b % 16:b % 16 + 1]
+    out
+
+# Explicit truncation notice for a read, "" when nothing was evicted or cut.
+pub fn journal_truncation_note_v1(r: JournalReadV1) -> text:
+    if r.dropped_bytes <= 0:
+        return ""
+    "{r.dropped_bytes} bytes dropped (evicted from the session ring or cut at the entry cap)"
+
+# A7: a file sink rotates at this size unless the session configured its own cap.
+pub val JOURNAL_SINK_DEFAULT_CAP_BYTES: i64 = 67108864
 
 pub class OutputJournalV1:
     session_cap_bytes: i64
@@ -41,7 +74,29 @@ pub class OutputJournalV1:
     dropped: i64
     mode: JournalSinkModeV1
     log_path: text
+    sink_cap_bytes: i64
+    sink_bytes: i64
+    sink_rotations: i64
     sink_error: text = ""
+
+    # File sink rotation: at `cap` bytes the file moves to `<path>.1` (one generation kept).
+    # 0 = no rotation.
+    me fn set_sink_cap(cap: i64):
+        self.sink_cap_bytes = cap
+
+    me fn write_sink(line: text):
+        if self.sink_cap_bytes > 0 and self.sink_bytes + line.byte_len() > self.sink_cap_bytes and self.sink_bytes > 0:
+            val old = self.log_path + ".1"
+            file_delete(old)
+            if file_rename(self.log_path, old):
+                self.sink_rotations = self.sink_rotations + 1
+                self.sink_bytes = 0
+            else:
+                self.sink_error = "journal sink rotation failed: " + self.log_path
+        if file_append_text(self.log_path, line):
+            self.sink_bytes = self.sink_bytes + line.byte_len()
+        else:
+            self.sink_error = "journal sink write failed: " + self.log_path
 
     me fn append(stream: JournalStreamV1, bytes: [u8]) -> i64:
         var kept = bytes
@@ -63,10 +118,9 @@ pub class OutputJournalV1:
             self.dropped = self.dropped + old.bytes.len()
             self.entries = self.entries[1:]
         if self.log_path != "":
-            val sname = if stream == JournalStreamV1.Stdout: "stdout" else: "stderr"
-            val line = "{\"seq\":" + str(seq) + ",\"stream\":\"" + sname + "\",\"truncated\":" + str(cut) + ",\"valid_utf8\":" + str(entry.valid_utf8) + ",\"text\":\"" + json_escape_string(bytes_to_text(kept)) + "\"}\n"
-            if not file_append_text(self.log_path, line):
-                self.sink_error = "append to {self.log_path} failed"
+            val sname = journal_stream_name_v1(stream)
+            val line = "{\"seq\":" + str(seq) + ",\"stream\":\"" + sname + "\",\"truncated\":" + str(cut) + ",\"valid_utf8\":" + str(entry.valid_utf8) + ",\"text\":\"" + json_escape_string(journal_entry_text_v1(entry)) + "\"}\n"
+            self.write_sink(line)
         seq
 
     fn read_after(cursor: i64, max_entries: i64) -> JournalReadV1:
@@ -79,7 +133,8 @@ pub class OutputJournalV1:
         val earliest = if self.entries.len() > 0: self.entries[0].seq else: self.next_seq
         JournalReadV1(
             entries: out, next_cursor: next, earliest_available: earliest,
-            dropped_bytes: self.dropped, log_path: self.log_path)
+            dropped_bytes: self.dropped, log_path: self.log_path,
+            sink_error: self.sink_error, sink_rotations: self.sink_rotations)
 
     me fn configure_sink(mode: JournalSinkModeV1, file_path: text) -> Result<(), text>:
         if mode == JournalSinkModeV1.Session:
@@ -98,6 +153,11 @@ pub class OutputJournalV1:
             return Err("cannot open journal sink: " + file_path)
         self.mode = mode
         self.log_path = file_path
+        self.sink_bytes = 0
+        self.sink_error = ""
+        self.sink_rotations = 0
+        if self.sink_cap_bytes <= 0:
+            self.sink_cap_bytes = JOURNAL_SINK_DEFAULT_CAP_BYTES
         Ok(())
 
     fn tail_text(max_bytes: i64) -> text:
@@ -112,6 +172,12 @@ pub class OutputJournalV1:
     fn sink_failure() -> text:
         self.sink_error
 
+    # A7: rotation is reported, never silent: older output lives in `<path>.1`.
+    fn sink_rotation_note() -> text:
+        if self.sink_rotations <= 0:
+            return ""
+        "sink rotated {self.sink_rotations} time(s) at {self.sink_cap_bytes} bytes; older output in {self.log_path}.1"
+
     fn dropped_bytes() -> i64:
         self.dropped
 
@@ -119,4 +185,5 @@ pub fn output_journal_new_v1(session_cap_bytes: i64, entry_cap_bytes: i64) -> Ou
     OutputJournalV1(
         session_cap_bytes: session_cap_bytes, entry_cap_bytes: entry_cap_bytes,
         entries: [], session_bytes: 0, next_seq: 1, dropped: 0,
-        mode: JournalSinkModeV1.Session, log_path: "")
+        mode: JournalSinkModeV1.Session, log_path: "",
+        sink_cap_bytes: 0, sink_bytes: 0, sink_rotations: 0, sink_error: "")

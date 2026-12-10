@@ -3,13 +3,12 @@
 # complete semantic state; this layer does not authenticate that state or claim
 # Git settlement. Readers verify the image named by the atomic HEAD pointer.
 
+use std.scv.sj_lease.{scv_sj_lease_begin, scv_sj_lease_finish, scv_sj_lease_owns}
 use app.io.mod (is_dir, dir_create, dir_remove_all, file_exists, file_write, file_read_regular_no_follow_bounded, file_is_regular_no_follow, file_atomic_write, file_fsync, directory_fsync)
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_publish_noreplace, file_rename}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing, path_identity_same, path_identity_contains, path_entry_present}
 use std.common.crypto.sha256.{sha256_text}
-use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
-use std.scv.sj_capsule.{scv_sj_lease_acquire, scv_sj_lease_holder, scv_sj_lease_release, scv_sj_lease_is_held}
 
 struct DbStoreView:
     code: text
@@ -336,7 +335,7 @@ fn _db_store_request_scope(root: text, expected_head: text, transaction_id: text
 fn db_store_commit_held(root: text, holder: text, expected_head: text, transaction_id: text, state: text, channel: text) -> DbStoreView:
     val scope = _db_store_request_scope(root, expected_head, transaction_id, state, channel)
     if scope != "": return _db_store_error(scope)
-    if holder == "" or not scv_sj_lease_is_held(root) or scv_sj_lease_holder(root) != holder:
+    if not scv_sj_lease_owns(root, holder):
         return _db_store_error("SCVDB_STORE_LEASE_IDENTITY")
     _db_store_commit_owned(root, expected_head, transaction_id, state, channel, \: true)
 
@@ -365,15 +364,9 @@ fn _db_store_commit_with_policy(root: text, expected_head: text, transaction_id:
         if not ["semantic", "bridge", "ci", "settlement", "pages", "retention", "paged", "settlement-work", "checkpoint-install", "gateway-publish-work"].contains(other) or other == channel or seen.contains(other):
             return _db_store_error("SCVDB_STORE_ABSENCE_SCOPE")
         seen.push(other)
-    val nonce = random_hex(16) ?? ""
-    if nonce.len() != 32:
-        return _db_store_error("SCVDB_STORE_ENTROPY")
-    val holder = "scvdb-{nonce}"
-    val acquired = scv_sj_lease_acquire(root, holder)
-    if not acquired.starts_with("ok:"):
-        return _db_store_error("SCVDB_STORE_BUSY")
-    if scv_sj_lease_holder(root) != holder:
-        return _db_store_error("SCVDB_STORE_LEASE_IDENTITY")
+    val acquired = scv_sj_lease_begin(root, "scvdb")
+    if acquired.is_err(): return _db_store_error(acquired.unwrap_err())
+    val holder = acquired.unwrap()
     var result = _db_store_error("SCVDB_STORE_ABSENCE_REQUIRED")
     var absent = true
     for other in absent_channels:
@@ -397,8 +390,8 @@ fn _db_store_commit_with_policy(root: text, expected_head: text, transaction_id:
         else:
             result = _db_store_commit_owned(root, expected_head, transaction_id, state, channel, publish_allowed)
     elif channel == "paged": result = _db_store_error("SCVDB_PAGED_MIGRATION_REQUIRED")
-    val released = scv_sj_lease_release(root, holder)
-    if not released.starts_with("ok:") or scv_sj_lease_is_held(root):
+    val released = scv_sj_lease_finish(root, holder)
+    if released.is_err():
         return DbStoreView(code: "SCVDB_STORE_RELEASE_UNCERTAIN", head: result.head, parent: result.parent, transaction_id: result.transaction_id, state: result.state, checkpoint_anchor: result.checkpoint_anchor)
     result
 
@@ -430,7 +423,7 @@ fn db_store_checkpoint_install_held(root: text, holder: text, expected_journal_h
     val scope = _db_store_request_scope(root, expected_source_head, transaction_id, state, channel)
     if scope != "": return _db_store_error(scope)
     if not ["semantic", "paged"].contains(channel) or not _db_store_digest(checkpoint_anchor): return _db_store_error("SCVDB_CHECKPOINT_INSTALL_SCOPE")
-    if holder == "" or not scv_sj_lease_is_held(root) or scv_sj_lease_holder(root) != holder: return _db_store_error("SCVDB_STORE_LEASE_IDENTITY")
+    if not scv_sj_lease_owns(root, holder): return _db_store_error("SCVDB_STORE_LEASE_IDENTITY")
     val journal = db_store_read(root, "checkpoint-install")
     if journal.code != "ok": return _db_store_error("SCVDB_CHECKPOINT_INSTALL_REQUIRED")
     if journal.head != expected_journal_head: return _db_store_error("SCVDB_STORE_HEAD_ADVANCED")

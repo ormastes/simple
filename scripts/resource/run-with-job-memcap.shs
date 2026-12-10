@@ -1,0 +1,77 @@
+#!/bin/sh
+# Run a heavy local command inside an OS-enforced hard memory cap:
+#   - Windows: Win32 Job Object hard commit limit via run-windows-job-memcap.py
+#   - Linux/POSIX: delegates to run_capped.shs (systemd cgroup MemoryMax) or ulimit
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+max_mem_mib=${SIMPLE_JOB_MAX_MEM_MIB:-12288}
+timeout_seconds=${SIMPLE_JOB_TIMEOUT_SECONDS:-300}
+selftest=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --max-mem-mib)
+      [ "$#" -ge 2 ] || { echo "run-with-job-memcap: --max-mem-mib requires value" >&2; exit 2; }
+      max_mem_mib=$2
+      shift 2
+      ;;
+    --max-mem-mib=*)
+      max_mem_mib=${1#--max-mem-mib=}
+      shift
+      ;;
+    --timeout-seconds)
+      [ "$#" -ge 2 ] || { echo "run-with-job-memcap: --timeout-seconds requires value" >&2; exit 2; }
+      timeout_seconds=$2
+      shift 2
+      ;;
+    --timeout-seconds=*)
+      timeout_seconds=${1#--timeout-seconds=}
+      shift
+      ;;
+    --selftest)
+      selftest=1
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: sh scripts/resource/run-with-job-memcap.shs [--max-mem-mib N] [--timeout-seconds S] [--selftest] -- <cmd...>
+EOF
+      exit 0
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+case "${OS:-}:$(uname -s 2>/dev/null || echo unknown)" in
+  Windows_NT:*|*MINGW*|*MSYS*|*CYGWIN*)
+    py_bin=
+    for cand in python python3; do
+      if command -v "$cand" >/dev/null 2>&1; then
+        py_bin=$cand
+        break
+      fi
+    done
+    [ -n "$py_bin" ] || { echo "run-with-job-memcap: python interpreter not found on Windows" >&2; exit 125; }
+    helper_win=$(cygpath -w "$SCRIPT_DIR/run-windows-job-memcap.py" 2>/dev/null || printf '%s' "$SCRIPT_DIR/run-windows-job-memcap.py")
+    if [ "$selftest" -eq 1 ]; then
+      exec "$py_bin" "$helper_win" --selftest
+    fi
+    [ "$#" -gt 0 ] || { echo "run-with-job-memcap: command is required" >&2; exit 2; }
+    exec "$py_bin" "$helper_win" --max-mem-mib "$max_mem_mib" --timeout-seconds "$timeout_seconds" -- "$@"
+    ;;
+  *)
+    if [ "$selftest" -eq 1 ]; then
+      echo "[job-memcap selftest] PASS: non-Windows fallback skips Win32 Job Object check"
+      exit 0
+    fi
+    [ "$#" -gt 0 ] || { echo "run-with-job-memcap: command is required" >&2; exit 2; }
+    CAP_MEM_MAX="${max_mem_mib}M" exec sh "$SCRIPT_DIR/run_capped.shs" "$@"
+    ;;
+esac

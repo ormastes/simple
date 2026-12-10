@@ -57,7 +57,7 @@ fn _parse_ast_pattern(query_str: text) -> _AstPattern:
     val q = query_str.trim()
     # Expected format: (node_kind pred1: "val1" pred2: "val2")
     # or nested: (node_kind field: (nested_kind pred: "val"))
-    if q.len() < 3:
+    if q.byte_len() < 3:
         return _AstPattern(node_kind: "", predicates: [], has_nested: false, nested_field: "", nested_pattern_kind: "", nested_predicates: [])
     # Strip outer parens
     var inner = q
@@ -71,7 +71,7 @@ fn _parse_ast_pattern(query_str: text) -> _AstPattern:
     if node_kind == "":
         return _AstPattern(node_kind: "", predicates: [], has_nested: false, nested_field: "", nested_pattern_kind: "", nested_predicates: [])
 
-    var rest = inner.substring(node_kind.len()).trim()
+    var rest = inner.substring(node_kind.byte_len()).trim()
     var predicates: [_AstPred] = []
     var has_nested = false
     var nested_field = ""
@@ -86,7 +86,7 @@ fn _parse_ast_pattern(query_str: text) -> _AstPattern:
         val field = _extract_ident_from(rest)
         if field == "":
             break
-        rest = rest.substring(field.len()).trim()
+        rest = rest.substring(field.byte_len()).trim()
         if not rest.starts_with(":"):
             break
         rest = rest.substring(1).trim()
@@ -96,16 +96,20 @@ fn _parse_ast_pattern(query_str: text) -> _AstPattern:
             # Nested pattern — find matching paren
             var depth = 0
             var end_pos = 0
-            while end_pos < rest.len():
-                val ch = rest.substring(end_pos, end_pos + 1)
-                if ch == "(":
+            val rbytes = rest.byte_len()
+            while end_pos < rbytes:
+                val b = rest.byte_at(end_pos)
+                if b == 40:
                     depth = depth + 1
-                elif ch == ")":
+                    end_pos = end_pos + 1
+                elif b == 41:
                     depth = depth - 1
+                    end_pos = end_pos + 1
                     if depth == 0:
-                        end_pos = end_pos + 1
                         break
-                end_pos = end_pos + 1
+                else:
+                    val cw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+                    end_pos = end_pos + cw
             val nested_str = rest.substring(0, end_pos)
             has_nested = true
             nested_field = field
@@ -115,7 +119,7 @@ fn _parse_ast_pattern(query_str: text) -> _AstPattern:
             rest = rest.substring(end_pos).trim()
         elif rest.starts_with("\""):
             # String value
-            val close_q = _find_char(rest.substring(1), "\"")
+            val close_q = rest.substring(1).index_of("\"") ?? -1
             if close_q >= 0:
                 val value = rest.substring(1, close_q + 1)
                 # Determine operator: default is "="
@@ -129,14 +133,14 @@ fn _parse_ast_pattern(query_str: text) -> _AstPattern:
         elif rest.starts_with("@"):
             # Capture binding — skip for now (treat as wildcard match)
             val cap_name = _extract_ident_from(rest.substring(1))
-            rest = rest.substring(1 + cap_name.len()).trim()
+            rest = rest.substring(1 + cap_name.byte_len()).trim()
             predicates.push(_AstPred(field: field, op: "=", value: "*"))
         else:
             # Bare word value
             val bare_val = _extract_ident_from(rest)
             if bare_val != "":
                 predicates.push(_AstPred(field: field, op: "=", value: bare_val))
-                rest = rest.substring(bare_val.len()).trim()
+                rest = rest.substring(bare_val.byte_len()).trim()
             else:
                 break
 
@@ -253,7 +257,7 @@ fn _extract_trait_from_impl(sig: text) -> text:
     if rest.starts_with("impl "):
         rest = rest.substring(5).trim()
     val first_word = _extract_ident_from(rest)
-    val after = rest.substring(first_word.len()).trim()
+    val after = rest.substring(first_word.byte_len()).trim()
     if after.starts_with("for "):
         return first_word
     first_word
@@ -273,16 +277,24 @@ fn _glob_match(value: text, pattern: text) -> bool:
         val idx = _index_of_from(value, part, pos)
         if idx < 0:
             return false
-        pos = idx + part.len()
+        pos = idx + part.byte_len()
     true
 
 fn _index_of_from(s: text, needle: text, start: i64) -> i64:
-    var i = start
-    while i <= s.len() - needle.len():
-        if s.substring(i, i + needle.len()) == needle:
-            return i
-        i = i + 1
-    -1
+    val s_bytes = s.byte_len()
+    val n_bytes = needle.byte_len()
+    if start < 0:
+        return s.index_of(needle) ?? -1
+    if n_bytes == 0:
+        if start <= s_bytes:
+            return start
+        return -1
+    if start > s_bytes or n_bytes > s_bytes - start:
+        return -1
+    val rel = s.substring(start).index_of(needle) ?? -1
+    if rel < 0:
+        return -1
+    start + rel
 
 fn _match_nested(pattern: _AstPattern, parent_name: text, syms: [OutlineSymbol], file: text) -> [_QueryMatch]:
     var matches: [_QueryMatch] = []

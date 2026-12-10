@@ -1,0 +1,58 @@
+"""
+## Purpose and audience
+Purpose: acceptance for plan row R10 wiring: `simple dap broker ...` keeps its client across
+CLI calls (record file), advertises live capabilities only after a real launch, and rejects a
+handle issued before a resume.
+Audience: maintainers of the Simple DAP adapter.
+"""
+# @req REQ-008
+use std.spec.{describe, it, expect}
+use std.io_runtime.{dir_remove_all, host_os}
+use app.dap.dap_broker.{dap_broker_cli_v1}
+
+val ROOT: text = "build/tmp/dap_broker_cli_spec"
+
+fn prog() -> [text]:
+    if host_os() == "windows": ["C:/Windows/System32/cmd.exe", "/c", "ping -n 2 127.0.0.1 >nul"] else: ["/bin/sh", "-c", "sleep 1"]
+
+fn has(lines: [text], s: text) -> bool:
+    for l in lines:
+        if l.contains(s):
+            return true
+    false
+
+describe "simple dap broker":
+    it "advertises no live capability before a launch":
+        dir_remove_all("{ROOT}/a")
+        val o = dap_broker_cli_v1(["capabilities"], "{ROOT}/a")
+        expect(o.code).to_equal(0)
+        expect(has(o.lines, "capabilities: none")).to_equal(true)
+
+    it "a second call reuses the session and rejects a pre-resume handle":
+        dir_remove_all("{ROOT}/b")
+        var args = ["launch"]
+        for a in prog():
+            args.push(a)
+        val l = dap_broker_cli_v1(args, "{ROOT}/b")
+        expect(l.code).to_equal(0)
+        expect(has(l.lines, "proven dap/")).to_equal(true)
+        expect(has(l.lines, "supportsConfigurationDoneRequest")).to_equal(true)
+        val caps = dap_broker_cli_v1(["capabilities"], "{ROOT}/b")
+        expect(has(caps.lines, "supportsConfigurationDoneRequest")).to_equal(true)
+        val f = dap_broker_cli_v1(["frames"], "{ROOT}/b")
+        expect(f.code).to_equal(0)
+        val h = f.lines[0].split(" ")[1]
+        expect(dap_broker_cli_v1(["variables", h], "{ROOT}/b").code).to_equal(0)
+        expect(dap_broker_cli_v1(["continue"], "{ROOT}/b").code).to_equal(0)
+        val stale = dap_broker_cli_v1(["variables", h], "{ROOT}/b")
+        expect(stale.code).to_equal(1)
+        expect(has(stale.lines, "stale handle")).to_equal(true)
+        val f2 = dap_broker_cli_v1(["frames"], "{ROOT}/b")
+        expect(f2.lines[0] == f.lines[0]).to_equal(false)
+
+    it "a failed launch leaves no session and no capability":
+        dir_remove_all("{ROOT}/c")
+        val l = dap_broker_cli_v1(["launch", "C:/definitely/not/here.exe"], "{ROOT}/c")
+        expect(l.code).to_equal(1)
+        expect(has(dap_broker_cli_v1(["capabilities"], "{ROOT}/c").lines, "capabilities: none")).to_equal(true)
+        expect(dap_broker_cli_v1(["frames"], "{ROOT}/c").code).to_equal(1)

@@ -4,6 +4,7 @@
 # the entries after the request's --after cursor so `--output session` output is readable.
 # Flattened as (seq, stream, text) triples through the spool-safe launch_payload codec.
 use app.debug_broker.launch_payload.{launch_payload_encode, launch_payload_decode}
+use app.debug_broker.cursor.{wait_after_check}
 
 pub struct OutputEntryV1:
     seq: i64
@@ -26,3 +27,38 @@ pub fn output_wire_decode(raw: text) -> [OutputEntryV1]:
         out.push(OutputEntryV1(seq: flat[i].to_int() ?? 0, stream: flat[i + 1], text: flat[i + 2]))
         i = i + 3
     out
+
+# R39: `--after N` asked for entries the journal no longer holds. The reply leads with one
+# reserved gap entry (seq -1, stream "gap") carrying the earliest retained cursor, the dropped
+# byte count and the on-disk log path; the CLI renders it and keeps it out of the entry list.
+pub struct OutputGapV1:
+    earliest_available: i64
+    dropped_bytes: i64
+    log_path: text
+
+pub struct OutputSplitV1:
+    gap: Option<OutputGapV1>
+    entries: [OutputEntryV1]
+
+pub fn output_wire_gap_entry(after: i64, current: i64, earliest: i64, dropped: i64, log_path: text) -> Option<OutputEntryV1>:
+    if after > current:
+        return None
+    match wait_after_check(after, current, earliest):
+        case Ok(_): None
+        case Err(_): Some(OutputEntryV1(seq: -1, stream: "gap", text: "{earliest}\t{dropped}\t{log_path}"))
+
+pub fn output_wire_split_gap(entries: [OutputEntryV1]) -> OutputSplitV1:
+    var gap: Option<OutputGapV1> = None
+    var real: [OutputEntryV1] = []
+    for e in entries:
+        if e.seq == -1 and e.stream == "gap":
+            val parts = e.text.split("\t")
+            if parts.len() >= 3:
+                gap = Some(OutputGapV1(earliest_available: parts[0].to_int() ?? 0, dropped_bytes: parts[1].to_int() ?? 0, log_path: parts[2]))
+        else:
+            real.push(e)
+    OutputSplitV1(gap: gap, entries: real)
+
+pub fn output_gap_line(g: OutputGapV1) -> text:
+    val where_ = if g.log_path == "": "no log file" else: "file: {g.log_path}"
+    "Dropped: {g.dropped_bytes} bytes before seq {g.earliest_available} ({where_})"

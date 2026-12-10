@@ -1,0 +1,249 @@
+# Operator-authorized SCV checkpoint install and interrupted-barrier resume (A11).
+# Generic project Read/Edit permits never grant checkpoint restoration. Only
+# an explicit restoration grant ("devhub.checkpoint.restore") scoped to one
+# canonical destination directory and acknowledged with a durable intent can
+# invoke db_checkpoint_prepare_install / db_checkpoint_resume_install.
+use app.devhub.checkpoint_scv_prepare_v1.{DevHubScvCheckpointPlanV1, devhub_checkpoint_prepare_scv_v1}
+use app.devhub.project_authority_v1.{DevHubProjectOperationV1, DevHubProjectScopeV1, devhub_project_resource_v1, devhub_project_current_session_v1}
+use app.scv.db.checkpoint_objects.DbCheckpointPageSource
+use app.scv.db.checkpoint_store.{DbCheckpointInstallView, db_checkpoint_prepare_install, db_checkpoint_resume_install, db_checkpoint_read_active}
+use app.scv.db.local_store.db_store_checkpoint_barrier
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1, AuditDurabilityObligation, PrincipalId, SessionId}
+use std.common.encoding.external_text.bytes_to_text_checked
+use std.nogc_sync_mut.io.dir_ops.dir_is_real_no_follow
+use std.nogc_sync_mut.io.path_identity.path_final_existing
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+use std.scv.db_checkpoint.{DbCheckpointAuthority, DbDatabaseCheckpoint}
+use std.security.types.SecurityContext
+use std.security.enforcement.capability.{Capability, CapabilityStore}
+use std.security.enforcement.resolver.PermissionResolver
+use std.security.enforcement.gate.CapabilityGate
+
+val DEVHUB_CHECKPOINT_RESTORE_OP: text = "devhub.checkpoint.restore"
+
+@allow(primitive_api)  # Preserves canonical project, destination root and checkpoint metadata identities.
+pub struct DevHubCheckpointRestoreGrantV1:
+    principal: PrincipalId
+    session_id: SessionId
+    scope: DevHubProjectScopeV1
+    destination_root: text
+    permit_id: text
+    session_generation: i64
+    policy_revision: i64
+
+@allow(primitive_api)  # Durable-intent acknowledgement payload bound to project, root, checkpoint and channel.
+pub struct DevHubCheckpointInstallIntentV1:
+    operation_id: text
+    phase: text
+    principal: PrincipalId
+    session_id: SessionId
+    scope: DevHubProjectScopeV1
+    destination_root: text
+    channel: text
+    expected_checkpoint: text
+    expected_state_revision: text
+    expected_head: text
+
+@allow(primitive_api)  # Verified installation/resume receipt with active barrier and checkpoint readback state.
+pub struct DevHubCheckpointInstallReceiptV1:
+    operation_id: text
+    scope: DevHubProjectScopeV1
+    destination_root: text
+    channel: text
+    phase: text
+    journal_head: text
+    active_head: text
+    checkpoint_anchor: text
+    checkpoint_revision: text
+    state_revision: text
+    barrier_active: bool
+    principal: PrincipalId
+    session_id: SessionId
+
+fn _scv_canonical_root_valid_v1(path: text) -> bool:
+    if path == "" or path.byte_len() > 4096 or path.ends_with("/") or not path.starts_with("/") or path.contains("\\"):
+        return false
+    for b in path.bytes():
+        if b < 32 or b == 127: return false
+    if not dir_is_real_no_follow(path): return false
+    val actual = path_final_existing(path)
+    actual.is_ok() and actual.unwrap().path == path
+
+@allow(primitive_api)  # Length-framed canonical destination resource binding scope and SCV root.
+pub fn devhub_checkpoint_restore_resource_v1(scope: DevHubProjectScopeV1, destination_root: text) -> text:
+    "{devhub_project_resource_v1(scope)}:scv-root:{destination_root.byte_len()}:{destination_root}"
+
+fn _scv_authorize_restore_v1(store: AuthorityStoreV1, caller: AuthenticatedSessionV1,
+        scope: DevHubProjectScopeV1, destination_root: text, permit: ExecutionPermitV1,
+        now_ms: i64) -> Result<DevHubCheckpointRestoreGrantV1, text>:
+    if not _scv_canonical_root_valid_v1(destination_root):
+        return Err("scv_install_invalid_destination")
+    val session_res = devhub_project_current_session_v1(store, caller, scope, DevHubProjectOperationV1.Edit, now_ms)
+    if session_res.is_err():
+        return Err(session_res.unwrap_err().code)
+    val session = session_res.unwrap()
+    val revision = store.policy_revision
+    val resource = devhub_checkpoint_restore_resource_v1(scope, destination_root)
+    if permit.session_id.value != session.session_id.value or permit.principal.value != session.principal.value:
+        return Err("RESTORE_CALLER_MISMATCH")
+    if permit.operation != DEVHUB_CHECKPOINT_RESTORE_OP or permit.resource != resource:
+        return Err("RESTORE_SCOPE_DENIED")
+    if not permit.is_valid_at(now_ms, session.session_generation, revision, DEVHUB_CHECKPOINT_RESTORE_OP, resource):
+        return Err("RESTORE_PERMIT_EXPIRED")
+    if permit.expires_at_ms > session.expires_at_ms or permit.expires_at_ms - now_ms > 5000:
+        return Err("RESTORE_PERMIT_WINDOW")
+    if permit.durability != AuditDurabilityObligation.DurableIntentBeforeEffect:
+        return Err("DURABLE_INTENT_REQUIRED")
+    Ok(DevHubCheckpointRestoreGrantV1(principal: session.principal, session_id: session.session_id,
+        scope: scope, destination_root: destination_root, permit_id: permit.permit_id,
+        session_generation: session.session_generation, policy_revision: revision))
+
+pub struct DevHubCheckpointRestoreIssuerV1:
+    _scope: DevHubProjectScopeV1
+    _destination_root: text
+    _gate: CapabilityGate
+    _principals: Dict<text, bool>
+
+    @allow(primitive_api)  # Authority millisecond clock scalar for bounded 5-second restoration permits.
+    pub fn issue(self, store: AuthorityStoreV1, caller: AuthenticatedSessionV1, scope: DevHubProjectScopeV1,
+            destination_root: text, now_ms: i64) -> Result<ExecutionPermitV1, text>:
+        if scope.realm.value != self._scope.realm.value or scope.project_id != self._scope.project_id or
+                scope.policy_revision != self._scope.policy_revision or
+                destination_root != self._destination_root or not _scv_canonical_root_valid_v1(destination_root):
+            return Err("scv_restore_scope")
+        val current = devhub_project_current_session_v1(store, caller, scope, DevHubProjectOperationV1.Edit, now_ms)
+        if current.is_err(): return Err(current.unwrap_err().code)
+        val session = current.unwrap()
+        if not self._principals.contains_key(session.principal.value):
+            return Err("scv_restore_denied")
+        val resource = devhub_checkpoint_restore_resource_v1(scope, destination_root)
+        val required = Capability.Custom(name: DEVHUB_CHECKPOINT_RESTORE_OP, scope: resource)
+        val ctx = SecurityContext(peer_addr: "", session_id: session.session_id.value,
+            user_id: session.principal.value, correlation_id: "", capabilities: [])
+        val expiry = if session.expires_at_ms - now_ms > 5000: now_ms + 5000 else: session.expires_at_ms
+        val admitted = self._gate.admit_operation(ctx, ["scv-restore-operator"], required,
+            DEVHUB_CHECKPOINT_RESTORE_OP, resource, session.session_generation,
+            store.policy_revision, expiry, now_ms, AuditDurabilityObligation.DurableIntentBeforeEffect)
+        if admitted.is_err(): return Err(admitted.unwrap_err().code)
+        val permit = admitted.unwrap()
+        if _scv_authorize_restore_v1(store, caller, scope, destination_root, permit, now_ms).is_err():
+            return Err("scv_restore_binding")
+        Ok(permit)
+
+@allow(primitive_api)  # Operator configures exact project scope, canonical root and authorized restore principals.
+pub fn devhub_checkpoint_restore_issuer_v1(store: AuthorityStoreV1, scope: DevHubProjectScopeV1,
+        destination_root: text, principals: [PrincipalId]) -> Result<DevHubCheckpointRestoreIssuerV1, text>:
+    if scope.realm.value == "" or scope.project_id == "" or scope.realm.value != store.realm or
+            scope.policy_revision <= 0 or scope.policy_revision != store.policy_revision or
+            not _scv_canonical_root_valid_v1(destination_root) or principals.len() == 0 or principals.len() > 64:
+        return Err("scv_restore_config")
+    var resolver = PermissionResolver.new(CapabilityStore.new())
+    val resource = devhub_checkpoint_restore_resource_v1(scope, destination_root)
+    resolver.add_role("scv-restore-operator", [Capability.Custom(name: DEVHUB_CHECKPOINT_RESTORE_OP, scope: resource)])
+    var allowed: Dict<text, bool> = {}
+    for p in principals:
+        if p.value == "" or not store.principals.contains_key(p.value) or
+                store.principals[p.value].value != p.value or allowed.contains_key(p.value):
+            return Err("scv_restore_principal")
+        allowed[p.value] = true
+    Ok(DevHubCheckpointRestoreIssuerV1(_scope: scope, _destination_root: destination_root,
+        _gate: CapabilityGate.new(resolver), _principals: allowed))
+
+@allow(primitive_api)  # Trusted operator restore prepare step with independent archive, signer, source and head pins.
+pub fn devhub_checkpoint_prepare_install_scv_v1(
+    store: AuthorityStoreV1,
+    caller: AuthenticatedSessionV1,
+    scope: DevHubProjectScopeV1,
+    permit: ExecutionPermitV1,
+    now_ms: i64,
+    operation_id: text,
+    destination_root: text,
+    channel: text,
+    bundle_path: text,
+    trusted_sha256: text,
+    expected_checkpoint: text,
+    expected_source: text,
+    authority: DbCheckpointAuthority,
+    expected_state_revision: text,
+    expected_active_head: text,
+    page_source: DbCheckpointPageSource,
+    acknowledge_intent: fn(DevHubCheckpointInstallIntentV1) -> Result<bool, text>
+) -> Result<DevHubCheckpointInstallReceiptV1, text>:
+    if operation_id == "" or operation_id.byte_len() > 128 or (channel != "semantic" and channel != "paged"):
+        return Err("scv_install_invalid_request")
+    if (channel == "paged" and authority.paged_policy.is_none()) or
+            (channel == "semantic" and authority.paged_policy.is_some()):
+        return Err("scv_install_channel_mismatch")
+    val grant1 = _scv_authorize_restore_v1(store, caller, scope, destination_root, permit, now_ms)?
+    if db_store_checkpoint_barrier(destination_root)?:
+        return Err("SCVDB_CHECKPOINT_INSTALL_PENDING")
+    val intent = DevHubCheckpointInstallIntentV1(operation_id: operation_id, phase: "Prepared",
+        principal: grant1.principal, session_id: grant1.session_id, scope: scope,
+        destination_root: destination_root, channel: channel,
+        expected_checkpoint: authority.expected_checkpoint,
+        expected_state_revision: expected_state_revision, expected_head: expected_active_head)
+    val ack = acknowledge_intent(intent)
+    if ack.is_err() or not ack.unwrap(): return Err("scv_install_intent_refused")
+    val _grant2 = _scv_authorize_restore_v1(store, caller, scope, destination_root, permit, now_ms)?
+    val plan = devhub_checkpoint_prepare_scv_v1(bundle_path, trusted_sha256, expected_checkpoint,
+        expected_source, authority, expected_state_revision)?
+    val wire_res = bytes_to_text_checked(plan.envelope)
+    if wire_res.is_err(): return Err("scv_checkpoint_envelope")
+    val _grant3 = _scv_authorize_restore_v1(store, caller, scope, destination_root, permit, now_ms)?
+    val view = db_checkpoint_prepare_install(destination_root, expected_active_head, wire_res.unwrap(),
+        authority, page_source)?
+    if view.phase != "Prepared" or view.checkpoint_anchor != plan.checkpoint_revision:
+        return Err("scv_install_prepare_mismatch")
+    val barrier = db_store_checkpoint_barrier(destination_root)?
+    if not barrier: return Err("scv_install_barrier_missing")
+    Ok(DevHubCheckpointInstallReceiptV1(operation_id: operation_id, scope: scope,
+        destination_root: destination_root, channel: channel, phase: view.phase,
+        journal_head: view.journal_head, active_head: view.active_head,
+        checkpoint_anchor: view.checkpoint_anchor, checkpoint_revision: plan.checkpoint_revision,
+        state_revision: plan.state_revision, barrier_active: barrier,
+        principal: grant1.principal, session_id: grant1.session_id))
+
+@allow(primitive_api)  # Operator restore resume/activation step requiring matching journal head and active readback verification.
+pub fn devhub_checkpoint_resume_install_scv_v1(
+    store: AuthorityStoreV1,
+    caller: AuthenticatedSessionV1,
+    scope: DevHubProjectScopeV1,
+    permit: ExecutionPermitV1,
+    now_ms: i64,
+    operation_id: text,
+    destination_root: text,
+    channel: text,
+    expected_journal_head: text,
+    expected_state_revision: text,
+    authority: DbCheckpointAuthority,
+    acknowledge_intent: fn(DevHubCheckpointInstallIntentV1) -> Result<bool, text>
+) -> Result<DevHubCheckpointInstallReceiptV1, text>:
+    if operation_id == "" or operation_id.byte_len() > 128 or expected_journal_head == "" or
+            (channel != "semantic" and channel != "paged"):
+        return Err("scv_install_invalid_request")
+    if (channel == "paged" and authority.paged_policy.is_none()) or
+            (channel == "semantic" and authority.paged_policy.is_some()):
+        return Err("scv_install_channel_mismatch")
+    val grant1 = _scv_authorize_restore_v1(store, caller, scope, destination_root, permit, now_ms)?
+    val intent = DevHubCheckpointInstallIntentV1(operation_id: operation_id, phase: "Installed",
+        principal: grant1.principal, session_id: grant1.session_id, scope: scope,
+        destination_root: destination_root, channel: channel,
+        expected_checkpoint: authority.expected_checkpoint,
+        expected_state_revision: expected_state_revision, expected_head: expected_journal_head)
+    val ack = acknowledge_intent(intent)
+    if ack.is_err() or not ack.unwrap(): return Err("scv_install_intent_refused")
+    val _grant2 = _scv_authorize_restore_v1(store, caller, scope, destination_root, permit, now_ms)?
+    val view = db_checkpoint_resume_install(destination_root, expected_journal_head, authority)?
+    if view.phase != "Installed" or view.checkpoint_anchor != authority.expected_checkpoint:
+        return Err("scv_install_resume_mismatch")
+    val barrier = db_store_checkpoint_barrier(destination_root)?
+    if barrier: return Err("scv_install_barrier_stuck")
+    val active = db_checkpoint_read_active(destination_root, channel, authority)?
+    if active.revision != authority.expected_checkpoint or active.current_revision != expected_state_revision:
+        return Err("scv_install_readback_mismatch")
+    Ok(DevHubCheckpointInstallReceiptV1(operation_id: operation_id, scope: scope,
+        destination_root: destination_root, channel: channel, phase: view.phase,
+        journal_head: view.journal_head, active_head: view.active_head,
+        checkpoint_anchor: view.checkpoint_anchor, checkpoint_revision: active.revision,
+        state_revision: active.current_revision, barrier_active: barrier,
+        principal: grant1.principal, session_id: grant1.session_id))
