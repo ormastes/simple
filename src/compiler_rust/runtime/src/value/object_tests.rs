@@ -843,3 +843,20 @@ fn float_release_fresh_frees_once_and_refuses_non_float() {
     assert_eq!(rt_float_release_fresh(e), 0, "non-float heap object is refused");
     assert_eq!(rt_enum_release_fresh(e), 1);
 }
+
+#[test]
+fn closure_boundary_facts_round_trip_and_default_zero() {
+    use super::{rt_closure_boundary_facts, rt_closure_set_boundary_facts};
+    let closure = rt_closure_new(test_closure_func as *const u8, 1);
+    assert_eq!(rt_closure_boundary_facts(closure), 0, "a new closure carries no facts");
+    assert_eq!(rt_closure_set_boundary_facts(closure, 0x9803), 1);
+    assert_eq!(rt_closure_boundary_facts(closure), 0x9803);
+    assert_eq!(rt_closure_func_ptr(closure), test_closure_func as *const u8, "the entry is untouched");
+    // Only the 16-bit word is kept.
+    assert_eq!(rt_closure_set_boundary_facts(closure, 0x1_0001), 1);
+    assert_eq!(rt_closure_boundary_facts(closure), 1);
+    // Not a closure: refused, answers 0.
+    assert_eq!(rt_closure_set_boundary_facts(RuntimeValue::from_int(5), 0x9803), 0);
+    assert_eq!(rt_closure_boundary_facts(RuntimeValue::from_int(5)), 0);
+    assert_eq!(rt_closure_boundary_facts(RuntimeValue::from_float(0.25)), 0);
+}

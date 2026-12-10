@@ -76,8 +76,9 @@ pub struct OutlinedBody {
 }
 
 /// What a lambda's boxed entry does with the `f64` boxes crossing it
-/// (todo 1124). A call site that created a box solely for the call may free
-/// it after a call that provably entered THIS lambda.
+/// (todo 1124). Stamped on the closure object at creation (`encode`), so a
+/// call site that created a box solely for the call may free it after
+/// calling any closure whose word says the entry consumed it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LambdaBoundaryFacts {
     /// Per parameter: the box the caller passes never outlives the call
@@ -87,6 +88,41 @@ pub struct LambdaBoundaryFacts {
     /// Every result the entry answers is a box nothing else holds (an `f64`
     /// result boxed by the entry, or an `any` result of fresh arithmetic).
     pub fresh_result: bool,
+}
+
+impl LambdaBoundaryFacts {
+    /// Most parameters the 16-bit closure word can describe.
+    pub const MAX_PARAMS: usize = 11;
+    /// Bits 11..=14 of the word hold `arity + 1` (0: no facts).
+    pub const ARITY_SHIFT: u32 = 11;
+    pub const ARITY_MASK: i64 = 0xF << Self::ARITY_SHIFT;
+    pub const FRESH_RESULT_BIT: i64 = 1 << 15;
+
+    /// The facts as the 16-bit word `rt_closure_set_boundary_facts` stores
+    /// on the closure object: bit `i` = parameter `i` consumed, bits 11..=14
+    /// = arity + 1, bit 15 = fresh result. 0 when there is nothing to free
+    /// or the arity does not fit, so the closure carries no facts.
+    pub fn encode(&self) -> i64 {
+        let arity = self.consumed_params.len();
+        if arity > Self::MAX_PARAMS || (!self.fresh_result && !self.consumed_params.contains(&true)) {
+            return 0;
+        }
+        let mut word = Self::arity_field(arity);
+        for (i, consumed) in self.consumed_params.iter().enumerate() {
+            if *consumed {
+                word |= 1 << i;
+            }
+        }
+        if self.fresh_result {
+            word |= Self::FRESH_RESULT_BIT;
+        }
+        word
+    }
+
+    /// The arity field a facts word carries for `arity` parameters.
+    pub fn arity_field(arity: usize) -> i64 {
+        ((arity as i64) + 1) << Self::ARITY_SHIFT
+    }
 }
 
 /// MIR function
@@ -133,10 +169,16 @@ pub struct MirFunction {
     /// Type parameter bindings for specializations (e.g., T -> Int)
     pub type_bindings: HashMap<String, TypeId>,
     /// Per lambda this function creates (keyed by its `ClosureCreate`
-    /// `func_name`): which `f64` boxes handed to / answered by its boxed
-    /// entry provably die with the call (todo 1124). Filled by lambda
-    /// lowering; read by the JIT indirect-call door. Absent: nothing is freed.
+    /// `func_name`) and per named fn it loads as a value: which `f64` boxes
+    /// handed to / answered by its boxed entry provably die with the call
+    /// (todo 1124). Filled by lambda lowering and
+    /// `record_named_fn_value_facts`; the JIT stamps it on the closure it
+    /// builds. Absent: the closure carries no facts and nothing is freed.
     pub lambda_boundary_facts: HashMap<String, LambdaBoundaryFacts>,
+    /// Todo 1124: this function's indirect calls may free the f64 boxes they
+    /// made, guided by the facts the callee closure carries. Off for the JIT
+    /// sandbox (its import allow-list has no release helpers).
+    pub closure_box_releases: bool,
 
     next_vreg: u32,
     next_block: u32,
@@ -170,6 +212,7 @@ impl MirFunction {
             specialization_of: None,
             type_bindings: HashMap::new(),
             lambda_boundary_facts: HashMap::new(),
+            closure_box_releases: false,
             next_vreg: 0,
             next_block: 1,
         }

@@ -15238,6 +15238,26 @@ int64_t rt_closure_func_ptr(int64_t closure_value) {
     return closure ? closure->func_ptr : 0;
 }
 
+/* Todo 1124: the 16-bit boundary-facts word the compiler stamps on a closure
+ * at creation (what its entry does with the f64 boxes crossing it). Twin of
+ * Rust rt_closure_set_boundary_facts / rt_closure_boundary_facts; stored in
+ * the otherwise unused reserved[2]. 0 = nothing known. */
+int64_t rt_closure_set_boundary_facts(int64_t closure_value, int64_t facts) {
+    RtCoreClosure* closure = rt_core_as_closure(closure_value);
+    if (!closure) return 0;
+    uint16_t word = (uint16_t)((uint64_t)facts & 0xFFFFu);
+    memcpy(closure->reserved, &word, sizeof(word));
+    return 1;
+}
+
+int64_t rt_closure_boundary_facts(int64_t closure_value) {
+    RtCoreClosure* closure = rt_core_as_closure(closure_value);
+    if (!closure) return 0;
+    uint16_t word;
+    memcpy(&word, closure->reserved, sizeof(word));
+    return (int64_t)word;
+}
+
 /* Pin a closure for a deferred consumer (see RtCoreClosurePin). Returns 1 when
  * pinned, 0 when `closure_value` is not a registered closure or the table
  * cannot grow -- the caller must then refuse the hand-off. */

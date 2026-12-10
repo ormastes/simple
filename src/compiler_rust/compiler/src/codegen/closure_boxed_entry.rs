@@ -557,6 +557,48 @@ pub fn named_fn_value_targets(mir: &crate::mir::MirModule) -> Vec<String> {
     out
 }
 
+/// Todo 1124: in every function that loads a named function `F` of this unit
+/// as a value (`named_fn_value_targets`), record the boundary facts of the
+/// `F$boxed` thunk the load wraps (`emit_boxed_entry_for`): an `f32`/`f64`
+/// parameter is decoded by the thunk (`unbox_arg`), so the caller's box is
+/// consumed; an `f32`/`f64` result is boxed afresh (`box_result`). Any other
+/// type passes the tagged word through, so nothing is claimed for it. The
+/// JIT stamps these on the closure `GlobalLoad` builds.
+pub fn record_named_fn_value_facts(mir: &crate::mir::MirModule, functions: &mut [MirFunction]) {
+    let is_float = |ty: TypeId| matches!(ty, TypeId::F32 | TypeId::F64);
+    let facts: std::collections::HashMap<String, crate::mir::LambdaBoundaryFacts> = named_fn_value_targets(mir)
+        .into_iter()
+        .filter_map(|name| {
+            let target = functions.iter().find(|f| f.name == name)?;
+            let facts = crate::mir::LambdaBoundaryFacts {
+                consumed_params: target.params.iter().map(|p| is_float(p.ty)).collect(),
+                fresh_result: is_float(target.return_type),
+            };
+            (facts.encode() != 0).then_some((name, facts))
+        })
+        .collect();
+    if facts.is_empty() {
+        return;
+    }
+    // One pass over each function's instructions.
+    for func in functions.iter_mut().filter(|f| f.closure_box_releases) {
+        let mut loaded: Vec<String> = Vec::new();
+        for block in &func.blocks {
+            for inst in &block.instructions {
+                if let crate::mir::MirInst::GlobalLoad { global_name, .. } = inst {
+                    if facts.contains_key(global_name) && !loaded.contains(global_name) {
+                        loaded.push(global_name.clone());
+                    }
+                }
+            }
+        }
+        for name in loaded {
+            let f = facts[&name].clone();
+            func.lambda_boundary_facts.insert(name, f);
+        }
+    }
+}
+
 /// Functions with NO body in this unit that some body loads as a value, with
 /// the parameter and result types of the value's `HirType::Function`. A load
 /// whose type is not a function type carries no arity and is left to the

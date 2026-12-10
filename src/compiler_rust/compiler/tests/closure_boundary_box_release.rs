@@ -6,10 +6,11 @@
 //! called 1e6 times reached ~118 MB RSS; two closures in an untyped array,
 //! 205 MB at 2e6 calls.
 //!
-//! The call site now frees a box it made for the call when the callee is one
-//! of the lambdas this function creates (entry-pointer compare) whose facts
-//! (`mir::LambdaBoundaryFacts`) prove the box dies with the call, and MIR
-//! frees an operand box right after the `rt_any_*` helper that read it.
+//! The call site now frees a box it made for the call when the callee
+//! closure's facts (`mir::LambdaBoundaryFacts`, stamped on the closure object
+//! at creation and read with `rt_closure_boundary_facts`) prove the box dies
+//! with the call -- wherever the closure was created -- and MIR frees an
+//! operand box right after the `rt_any_*` helper that read it.
 //!
 //! The escape tests run both engines (interpreter = oracle): a lambda that
 //! returns, stores, captures or ignores its argument, or answers a value held
@@ -396,5 +397,387 @@ fn main() -> i64:
         ("i64 argument", int_argument, 1),
         ("any int partner", any_int_partner, 1),
         ("mapped", mapped, 1),
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// Closures PASSED IN from another function (the residual of todo 1124). The
+// callee did not create the closure, so it has no same-function facts: the
+// facts now travel with the closure object (`rt_closure_boundary_facts`).
+// Every callee below is a separate function reached through a fn-typed or
+// untyped parameter.
+// ---------------------------------------------------------------------------
+
+/// `fn(f64) -> f64` parameter called in a loop inside the callee.
+const PASSED_TYPED: &str = "fn run(f: fn(f64) -> f64, n: i64) -> f64:
+    var acc = 0.0
+    var i = 0
+    while i < n:
+        acc = f(acc)
+        i = i + 1
+    acc
+
+fn main() -> i64:
+    val k = 0.5
+    val r = run(\\x: x * 0.5 + k, 2000)
+    if r > 0.99 and r < 1.01:
+        return 1
+    0
+";
+
+/// The callee keeps its two closure parameters in an untyped array and calls
+/// them through it.
+const PASSED_UNTYPED: &str = "fn run(f: fn(f64) -> f64, g: fn(f64) -> f64, n: i64) -> f64:
+    val fs = [f, g]
+    var acc = 0.0
+    var i = 0
+    while i < n:
+        val h = fs[i % 2]
+        acc = h(acc)
+        i = i + 1
+    acc
+
+fn main() -> i64:
+    val r = run(\\x: x * 0.5 + 0.5, \\x: x * 0.5 + 0.5, 2000)
+    if r > 0.99 and r < 1.01:
+        return 1
+    0
+";
+
+/// One call per helper invocation (`apply` is small enough to be inlined into
+/// `main`, so this is a value check, not a growth check).
+const PASSED_APPLY: &str = "fn apply(f: fn(f64) -> f64, x: f64) -> f64:
+    f(x)
+
+fn main() -> i64:
+    val g = \\x: x * 0.5 + 0.5
+    var acc = 0.0
+    var i = 0
+    while i < 2000:
+        acc = apply(g, acc)
+        i = i + 1
+    if acc > 0.99 and acc < 1.01:
+        return 1
+    0
+";
+
+/// A closure created by a factory and stored in a struct field, then called
+/// by a third function.
+const PASSED_FROM_STRUCT: &str = "struct Holder:
+    f: fn(f64) -> f64
+
+fn make(k: f64) -> fn(f64) -> f64:
+    \\x: x * 0.5 + k
+
+fn run(h: Holder, n: i64) -> f64:
+    val f = h.f
+    var acc = 0.0
+    var i = 0
+    while i < n:
+        acc = f(acc)
+        i = i + 1
+    acc
+
+fn main() -> i64:
+    val h = Holder(f: make(0.5))
+    val r = run(h, 2000)
+    if r > 0.99 and r < 1.01:
+        return 1
+    0
+";
+
+/// A named `f64` function passed as a value: `GlobalLoad` wraps its
+/// `half$boxed` thunk in a closure that carries the thunk's facts.
+const PASSED_NAMED: &str = "fn half(x: f64) -> f64:
+    x * 0.5 + 0.5
+
+fn run(f: fn(f64) -> f64, n: i64) -> f64:
+    var acc = 0.0
+    var i = 0
+    while i < n:
+        acc = f(acc)
+        i = i + 1
+    acc
+
+fn main() -> i64:
+    val r = run(half, 2000)
+    if r > 0.99 and r < 1.01:
+        return 1
+    0
+";
+
+#[test]
+fn passed_in_named_fn_frees_boundary_boxes() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let grown = float_growth(PASSED_NAMED);
+    assert!(
+        grown < 100,
+        "2000 calls of a named fn passed in as fn(f64) -> f64 left {grown} live HeapFloat boxes"
+    );
+}
+
+#[test]
+fn passed_in_typed_closure_frees_boundary_boxes() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let grown = float_growth(PASSED_TYPED);
+    assert!(
+        grown < 100,
+        "2000 calls of a closure passed in as fn(f64) -> f64 left {grown} live HeapFloat boxes"
+    );
+}
+
+#[test]
+fn passed_in_untyped_closure_frees_boundary_boxes() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let grown = float_growth(PASSED_UNTYPED);
+    assert!(
+        grown < 100,
+        "2000 calls of a closure passed in untyped left {grown} live HeapFloat boxes"
+    );
+}
+
+#[test]
+fn closure_from_struct_field_frees_boundary_boxes() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let grown = float_growth(PASSED_FROM_STRUCT);
+    assert!(
+        grown < 100,
+        "2000 calls of a factory closure read from a struct field left {grown} live HeapFloat boxes"
+    );
+}
+
+/// Passed-in callees that keep, answer or forward the box must keep it alive;
+/// each pairs a keeper with a consumer behind one parameter so the runtime
+/// facts must free for one closure and not the other. A wrong release
+/// recycles the box into a later `rt_value_float`, which changes the sums.
+#[test]
+fn passed_in_escaping_shapes_keep_their_values() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Identity and consumer through a typed parameter.
+    let identity_typed = "fn apply(f: fn(f64) -> f64, x: f64) -> f64:
+    f(x)
+
+fn main() -> i64:
+    val fs = [\\x: x, \\x: x + 0.5]
+    var acc = 0.0
+    var i = 0
+    while i < 1000:
+        acc = apply(fs[i % 2], acc + 0.25)
+        i = i + 1
+    if acc == 500.0:
+        return 1
+    0
+";
+    // Identity and consumer; results kept in an untyped array.
+    let identity_untyped = "fn apply(f: fn(f64) -> f64, x: f64) -> f64:
+    f(x)
+
+fn main() -> i64:
+    val fs = [\\x: x, \\x: x + 0.5]
+    var held = []
+    var i = 0
+    while i < 100:
+        held.push(apply(fs[i % 2], 0.25 + i))
+        i = i + 1
+    var acc = 0.0
+    for h in held:
+        acc = acc + h
+    if acc == 5000.0:
+        return 1
+    0
+";
+    // The argument is read out of an untyped array the caller keeps.
+    let held_by_caller = "fn apply(f: fn(f64) -> f64, x: f64) -> f64:
+    f(x)
+
+fn main() -> i64:
+    val fs = [\\x: x, \\x: x + 0.5]
+    var hs = []
+    var i = 0
+    while i < 50:
+        hs.push(0.25 + i)
+        i = i + 1
+    var acc = 0.0
+    i = 0
+    while i < 50:
+        acc = acc + apply(fs[i % 2], hs[i])
+        i = i + 1
+    var kept = 0.0
+    for h in hs:
+        kept = kept + h
+    if acc == 1250.0 and kept == 1237.5:
+        return 1
+    0
+";
+    // The callee keeps what the closure answers (a struct holding the
+    // argument's value). A `fn(f64) -> [f64]` parameter would be the closer
+    // shape, but the seed refuses it today with a self-contradictory E1003
+    // ("declared `fn(f64) -> [f64]` but is passed a function
+    // `fn(f64) -> [f64]`"), recorded under todo 1124.
+    let stored_by_closure = "struct Cell:
+    v: f64
+
+fn collect(f: fn(f64) -> Cell, n: i64) -> f64:
+    var held = []
+    var i = 0
+    while i < n:
+        held.push(f(0.5 + i))
+        i = i + 1
+    var acc = 0.0
+    for c in held:
+        acc = acc + c.v
+    acc
+
+fn main() -> i64:
+    val r = collect(\\x: Cell(v: x), 100) + collect(\\x: Cell(v: x * 1.0), 100)
+    if r == 10000.0:
+        return 1
+    0
+";
+    // A returned closure capturing its factory's f64 argument, called later
+    // by another function.
+    let returned_closure = "fn make(k: f64) -> fn(f64) -> f64:
+    \\x: x + k
+
+fn run(f: fn(f64) -> f64, n: i64) -> f64:
+    var acc = 0.0
+    var i = 0
+    while i < n:
+        acc = f(acc)
+        i = i + 1
+    acc
+
+fn main() -> i64:
+    var gs = []
+    var i = 0
+    while i < 10:
+        gs.push(make(0.25 + i))
+        i = i + 1
+    var acc = 0.0
+    for g in gs:
+        acc = acc + run(g, 4)
+    if acc == 190.0:
+        return 1
+    0
+";
+    // Closures stored in a struct field and in an array, called by a callee.
+    let stored_in_struct = "struct Holder:
+    f: fn(f64) -> f64
+
+fn call_held(h: Holder, x: f64) -> f64:
+    val f = h.f
+    f(x)
+
+fn main() -> i64:
+    val hs = [Holder(f: \\x: x), Holder(f: \\x: x * 2.0)]
+    var acc = 0.0
+    var i = 0
+    while i < 100:
+        acc = acc + call_held(hs[i % 2], 0.5 + i)
+        i = i + 1
+    if acc == 7525.0:
+        return 1
+    0
+";
+    // A named f64 fn and a lambda through one parameter.
+    let named_fn = "fn half(x: f64) -> f64:
+    x * 0.5
+
+fn twice(f: fn(f64) -> f64, x: f64) -> f64:
+    f(f(x))
+
+fn main() -> i64:
+    var acc = 0.0
+    var i = 0
+    while i < 100:
+        acc = acc + twice(half, 4.0) + twice(\\x: x + 0.5, 1.0)
+        i = i + 1
+    if acc == 300.0:
+        return 1
+    0
+";
+    // Mixed int/f64 signatures.
+    let mixed = "fn mix(f: fn(i64, f64) -> f64, g: fn(f64) -> i64, n: i64) -> f64:
+    var acc = 0.0
+    var i = 0
+    while i < n:
+        acc = acc + f(i, 0.5) + g(1.5 + i)
+        i = i + 1
+    acc
+
+fn main() -> i64:
+    val r = mix(\\a, b: a * 1.0 + b, \\x: 2, 100)
+    if r == 5200.0:
+        return 1
+    0
+";
+    // A callee forwarding its closure parameter to another callee.
+    let forwarded = "fn apply(f: fn(f64) -> f64, x: f64) -> f64:
+    f(x)
+
+fn fwd(f: fn(f64) -> f64, x: f64) -> f64:
+    apply(f, x)
+
+fn main() -> i64:
+    val fs = [\\x: x, \\x: x * 1.0]
+    var hs = []
+    var i = 0
+    while i < 100:
+        hs.push(fwd(fs[i % 2], 0.5 + i))
+        i = i + 1
+    var acc = 0.0
+    for h in hs:
+        acc = acc + h
+    if acc == 5000.0:
+        return 1
+    0
+";
+    // More parameters than the facts word records (none recorded): still
+    // correct.
+    let many_params = "fn call12(f: fn(f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64) -> f64, x: f64) -> f64:
+    f(x, x, x, x, x, x, x, x, x, x, x, x)
+
+fn main() -> i64:
+    val r = call12(\\a, b, c, d, e, g, h, j, k, l, m, n: a + b + c + d + e + g + h + j + k + l + m + n, 0.5)
+    if r == 6.0:
+        return 1
+    0
+";
+    // The runtime calls the closure (`arr.map`), and a callee calls it too.
+    let mapped = "fn apply(f: fn(f64) -> f64, x: f64) -> f64:
+    f(x)
+
+fn main() -> i64:
+    val g = \\x: x * 2.0 - 0.5
+    val ys = [0.25, 1.5, 4.0].map(g)
+    val r = ys[0] + ys[1] + ys[2] + apply(g, 0.25)
+    if r == 10.0:
+        return 1
+    0
+";
+    check_both(&[
+        ("identity typed", identity_typed, 1),
+        ("identity untyped", identity_untyped, 1),
+        ("held by caller", held_by_caller, 1),
+        ("stored by closure", stored_by_closure, 1),
+        ("returned closure", returned_closure, 1),
+        ("stored in struct", stored_in_struct, 1),
+        ("named fn", named_fn, 1),
+        ("mixed signatures", mixed, 1),
+        ("forwarded", forwarded, 1),
+        ("many params", many_params, 1),
+        ("mapped", mapped, 1),
+    ]);
+}
+
+#[test]
+fn passed_in_shapes_match_interpreter() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_both(&[
+        ("passed typed", PASSED_TYPED, 1),
+        ("passed untyped", PASSED_UNTYPED, 1),
+        ("passed apply", PASSED_APPLY, 1),
+        ("passed from struct", PASSED_FROM_STRUCT, 1),
+        ("passed named fn", PASSED_NAMED, 1),
     ]);
 }
