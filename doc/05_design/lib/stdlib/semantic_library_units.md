@@ -795,3 +795,19 @@ does not get the own-tier preference (the seed resolves an entry file's
 tier-less imports in family order), so the moved `nogc_sync_mut` debug specs
 name the `nogc_async_mut` modules they bound before (13 files, 34 imports). Back edges 298 -> 286, upward
 imports 247 -> 139.
+
+**Facade slice (2026-12-10).** Code and map changes for facades, 317 -> 290
+back edges. Eight dangling `gc_*_mut/{package_ffi,spostgre_if/*}` facades are
+deleted; the six path-free wrappers of `nogc_sync_mut/io_runtime` (env read,
+clocks, sleep, `hash_text`) and their five externs move to
+`nogc_sync_mut/rt_prims` (unit `core`; `io_runtime` re-exports them, and the
+`sosix.rt_prims` grant of `config/policy/host_access_policy.sdn` now owns the
+externs). The map adds `order simple-std` as the last order line: the umbrella
+unit of §6 Stage 1 that depends on all 54, holding the 9 tier-root
+`<tier>/__init__.spl` facades. `<tier>/dual_fs` goes to `spec`, `<tier>/atom`
+and `<tier>/ref` to `rt-base`, and the 20-line root `io_runtime.spl` facade to
+`io-sffi`. That last line relabels 9 rows (`core`/`encoding -> rt-base` to
+`-> io-sffi`) and adds 8 back edges the old `rt-base` label hid: six rows from five
+`rt-base` files (`sffi/{io,system,dynamic,dynlib_exact_admission_v1}`,
+`rt_hal/dual_run_ledger`), `tls/certificate` (net) and
+`composition/provider_publication_owner_v1` (structural).
