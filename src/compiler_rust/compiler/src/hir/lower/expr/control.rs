@@ -605,6 +605,59 @@ impl Lowerer {
         }
     }
 
+    /// `join_type_name` that also names structs, enums, tuples and `any`, so a
+    /// function-signature mismatch never prints two identical `fn(_, _) -> _`.
+    pub(crate) fn signature_type_name(&self, ty: TypeId) -> String {
+        match self.module.types.get(ty) {
+            Some(HirType::Any) => "any".to_string(),
+            Some(HirType::Void) => "()".to_string(),
+            Some(HirType::Struct { name, fields, .. }) => format!("{name}{{{} fields}}", fields.len()),
+            Some(HirType::Enum { name, .. }) => name.clone(),
+            Some(HirType::Tuple(elems)) => {
+                let es: Vec<String> = elems.iter().map(|&e| self.signature_type_name(e)).collect();
+                format!("({})", es.join(", "))
+            }
+            Some(HirType::Array { element, .. }) => format!("[{}]", self.signature_type_name(*element)),
+            Some(HirType::Function { params, ret }) => {
+                let ps: Vec<String> = params.iter().map(|&p| self.signature_type_name(p)).collect();
+                format!("fn({}) -> {}", ps.join(", "), self.signature_type_name(*ret))
+            }
+            _ => self.join_type_name(ty),
+        }
+    }
+
+    /// The first parameter/result position where two function types differ,
+    /// with both sides' types and ids (diagnostic detail for E1003).
+    pub(crate) fn fn_signature_difference(&self, a: TypeId, b: TypeId) -> Option<String> {
+        let (Some(HirType::Function { params: pa, ret: ra }), Some(HirType::Function { params: pb, ret: rb })) =
+            (self.module.types.get(a), self.module.types.get(b))
+        else {
+            return None;
+        };
+        if pa.len() != pb.len() {
+            return Some(format!("arity {} vs {}", pa.len(), pb.len()));
+        }
+        let positions = pa
+            .iter()
+            .zip(pb.iter())
+            .enumerate()
+            .map(|(i, (&x, &y))| (format!("parameter {}", i + 1), x, y))
+            .chain(std::iter::once(("result".to_string(), *ra, *rb)));
+        for (label, x, y) in positions {
+            let mut visited = std::collections::HashSet::new();
+            if !self.hir_types_structurally_equal(x, y, &mut visited, 0) {
+                return Some(format!(
+                    "{label} differs: `{}` (type #{}) vs `{}` (type #{})",
+                    self.signature_type_name(x),
+                    x.0,
+                    self.signature_type_name(y),
+                    y.0
+                ));
+            }
+        }
+        None
+    }
+
     /// A float-typed `if`/`match` join stored into an integer slot (annotated
     /// binding, assignment target, struct field). The int -> float promotion
     /// of `join_value_arms` must never reach an int slot silently.
