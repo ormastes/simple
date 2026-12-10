@@ -428,7 +428,9 @@ gain; 4-6 block correctness of a split build.
    when it holds two or more families (a family-less source goes to
    `.nofamily`, linked for every target); a target with `allowed_families`
    links only the allowed family archives (or objects, for the internal
-   linker); unrestricted targets link the whole archive as before. Family is
+   linker) in a closure with a listed unit; unrestricted targets and unlisted
+   closures link the whole archive as before. Object families are recorded at
+   build time (`object_families.txt`) and read back on reuse. Family is
    the first path segment naming a family. The dynlib path has no per-family
    shared libraries: a unit holding a disallowed family fails closed
    (`LIBRARY_UNIT_FAMILY_DYNLIB_UNSUPPORTED`). A wasm32 link set from a warm

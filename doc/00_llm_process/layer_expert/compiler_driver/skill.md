@@ -411,8 +411,12 @@ Stage 1 of `doc/05_design/lib/stdlib/semantic_library_units.md`, §5 items 4-5.
   unclaimed rows). Static units also publish `lib<unit>.<family>.a` when they
   hold 2+ families (family-less = `.nofamily`); `req.allowed_families` (from
   `ctx.options.allowed_families`; [] = unrestricted, whole archive as before)
-  filters archives and internal-linker objects. Trap: the unit cache key has no
-  family/target axis; a missing or empty family archive is rewritten on reuse. Dynlib
+  filters archives and internal-linker objects, in LISTED closures only (an
+  unlisted closure links as before whatever the policy says). Trap: the unit cache key has no
+  family/target axis and does not cover closure rows, so object families are
+  recorded in `object_families.txt` at build time and read back on reuse (never
+  re-derived from the current rows; no sidecar = whole archive, or a rebuild if
+  restricted). Dynlib
   fails closed on a disallowed family (`LIBRARY_UNIT_FAMILY_DYNLIB_UNSUPPORTED`).
   All family-list literals (closure core x3, go_to_end, deps scanner, loader map
   build) read the canonical constants; the wiring spec pins ORDER by extracting
