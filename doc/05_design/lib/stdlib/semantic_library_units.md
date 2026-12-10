@@ -796,18 +796,29 @@ tier-less imports in family order), so the moved `nogc_sync_mut` debug specs
 name the `nogc_async_mut` modules they bound before (13 files, 34 imports). Back edges 298 -> 286, upward
 imports 247 -> 139.
 
-**Facade slice (2026-12-10).** Code and map changes for facades, 317 -> 290
-back edges. Eight dangling `gc_*_mut/{package_ffi,spostgre_if/*}` facades are
-deleted; the six path-free wrappers of `nogc_sync_mut/io_runtime` (env read,
-clocks, sleep, `hash_text`) and their five externs move to
-`nogc_sync_mut/rt_prims` (unit `core`; `io_runtime` re-exports them, and the
-`sosix.rt_prims` grant of `config/policy/host_access_policy.sdn` now owns the
-externs). The map adds `order simple-std` as the last order line: the umbrella
+**Facade slice (2026-12-10).** Code and map changes for facades, 286 -> 261
+back edges on top of `release/1.0.0` (upward imports unchanged at 139). Eight
+dangling `gc_*_mut/{package_ffi,spostgre_if/*}` facades are deleted, and with
+them the map rules `file any package_ffi` and `dir any spostgre_if`, which no
+file matched. The six path-free wrappers of `nogc_sync_mut/io_runtime` (env
+read, clocks, sleep, `hash_text`) and their five externs leave `io_runtime`,
+which re-exports them, split by unit: `hash_text` / `rt_hash_text` go to the
+import-free leaf `nogc_sync_mut/hash_prim` (unit `core`, grant
+`sosix.hash_prim`), which the core collections `hashmap`, `hashset` and
+`persistent_map` import directly; env read, clocks and sleep go to
+`nogc_sync_mut/rt_prims` (unit `rt-base`, grant `sosix.rt_prims`, re-exports
+`hash_prim`), because they are runtime base, not core. Two `core -> rt-base`
+rows into `rt_prims` are accepted residual: `i18n/bundle` (env read) and
+`core/decorators` (monotonic clock) are core files that read the runtime.
+The map adds `order simple-std` as the last order line: the umbrella
 unit of §6 Stage 1 that depends on all 54, holding the 9 tier-root
-`<tier>/__init__.spl` facades. `<tier>/dual_fs` goes to `spec`, `<tier>/atom`
+`<tier>/__init__.spl` facades. `<tier>/dual_fs` (the dual-run
+effect-comparison harness over `spec/dual_run`) goes to `spec`, `<tier>/atom`
 and `<tier>/ref` to `rt-base`, and the 20-line root `io_runtime.spl` facade to
 `io-sffi`. That last line relabels 9 rows (`core`/`encoding -> rt-base` to
 `-> io-sffi`) and adds 8 back edges the old `rt-base` label hid: six rows from five
 `rt-base` files (`sffi/{io,system,dynamic,dynlib_exact_admission_v1}`,
 `rt_hal/dual_run_ledger`), `tls/certificate` (net) and
-`composition/provider_publication_owner_v1` (structural).
+`composition/provider_publication_owner_v1` (structural). Baseline delta
+against `release/1.0.0`: 44 rows removed, 19 added (those 17 `-> io-sffi`
+rows plus the two `rt_prims` residuals).
