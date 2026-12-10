@@ -630,9 +630,14 @@ alter it).
   `app.build.baremetal` (`app/composite_test_entry.spl`) and
   `sdn.serializer` (`app/sdn/commands.spl`; `src/lib/sdn/__init__.spl` does
   not define it and no `to_sdn` exists). None of the four files has an
-  importer. Still open, one level down: about 100 lines drop two or more
-  segments onto a non-root package facade or a file (`rules.helpers.X`
-  binding `fix/rules/rules.spl`); the fix does not cover them. Tracked directory symlinks under `src/`
+  importer. The facade check follows one level of glob re-export (`export m.*`).
+  Still open, one level down (measured 2026-12-10, model over src/ and test/):
+  530 lines strip onto a multi-segment package facade; in 454 of them (283
+  files; 64 lines in src/, 390 in test/) the facade does not name the dropped
+  item even through one glob level, top facades `50.mir/hwir` 98,
+  `70.backend` 42, `80.driver/cache` 36, `app/ui` 27. Not fixed yet. Stripping
+  onto a module FILE (`rules.helpers.X`
+  binding `fix/rules/rules.spl`) is not covered either. Tracked directory symlinks under `src/`
   (`src/app/t32_cli`, `mcp_t32`, `cmm_lsp`, `t32_lsp_mcp` -> `examples/`)
   are followed, as the resolver follows them; the files behind them are not
   scanned as importers.
