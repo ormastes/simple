@@ -647,4 +647,8 @@ Slice 4 re-homes `common/debug/capability` (no imports; 12 `contracts/mux`
 importers) to `orch-contracts`, so it stays in `src/lib` when `debug` leaves,
 288 -> 276. Slice 5 re-homes the 9 files of `common/engine/interaction`
 (hit testing and pointer events used by `ui/panel2d`) to `ui-model`, 276 -> 269;
-single-file moves could not find it, a co-move search did.
+single-file moves could not find it, a co-move search did. Slice 6 re-homes
+`io/retained_file_abi` and `io/host_identity_store_abi_v1` to `io-sffi`, which
+puts one of the two remaining cross-unit file cycles in one unit, 269 -> 268.
+The other (29 files around `io_runtime`, over `rt-base`, `io-sffi`, `sosix`,
+`host-adapters`) needs code changes: no whole-cycle move adds no row.
