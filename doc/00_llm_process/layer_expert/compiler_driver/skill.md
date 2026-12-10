@@ -416,7 +416,12 @@ Stage 1 of `doc/05_design/lib/stdlib/semantic_library_units.md`, §5 items 4-5.
   in a closure with a listed unit; in simple-app the listed route takes library
   owners other than the target only, and the simple-std/compiler hard routes
   apply only while those units are unlisted, so an unclaimed src/lib row is
-  UNOWNED; `build_project` still refuses listed units, no caller, no Linux test;
+  UNOWNED; once any unit lists a src/lib file, EVERY src/lib row must be listed
+  (`std_listed`; no umbrella hard route, no target dir prefix -- Stage 3 target
+  is src/app/simple.sdn; the simple-std umbrella must list the tier __init__
+  facades); a restricted rebuild after a lost sidecar labels the receipt's
+  objects by module so reuse converges;
+  `build_project` still refuses listed units, no caller, no Linux test;
   family work only for listed closures, sidecar merged on rebuild and treated as
   absent when it misses an object; `.nofamily` whole-archived, entry/primitive
   objects bypass the filter; simple-app keeps its hard routes for

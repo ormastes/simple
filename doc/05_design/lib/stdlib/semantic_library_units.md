@@ -406,6 +406,15 @@ gain; 4-6 block correctness of a split build.
    with `LIBRARY_UNIT_SOURCES_UNSUPPORTED`. In a `simple-app` closure the listed
    route takes library owners other than the target only, and the `simple-std` /
    compiler hard routes apply only while those units are unlisted.
+   Activation guard (2026-12-10): once any unit lists a `src/lib` source,
+   every `src/lib` closure row must be claimed by a listed unit; an unlisted
+   `simple-std` umbrella (hard route) or a target's directory prefix (a
+   root-level manifest) never absorbs a stray, which is
+   `LIBRARY_UNIT_SOURCE_UNOWNED`. So the umbrella must list its own sources
+   (the tier-root `__init__` facades) at activation; a listed umbrella packages
+   as is. Stage 3 layout: the full-CLI build's entry is `src/app/cli/main.spl`
+   and the nearest manifest above it is `src/app/simple.sdn` (`simple-app`,
+   no root `simple.sdn` exists), so the target directory is `src/app`.
 5. **Unit-aware module resolution.** 3,088 tier-less imports resolve by a tier
    search order that is written four ways in five places (§1). Per-unit builds need one
    order, and an import that resolves outside the importer's declared
