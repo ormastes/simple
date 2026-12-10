@@ -982,6 +982,8 @@ pub(crate) fn build_import_map(
         },
         Extern {
             name: String,
+            /// Link symbol: the `@extern("runtime", "sym")` target, else `name`.
+            link: String,
         },
         ExternClass {
             methods: Vec<(String, String, String, usize)>,
@@ -1208,7 +1210,9 @@ pub(crate) fn build_import_map(
                         });
                     }
                     simple_parser::ast::Node::Extern(e) => {
-                        items.push(ItemSummary::Extern { name: e.name.clone() });
+                        let link = crate::hir::lower::module_lowering::extern_attribute_link_target(&e.attributes)
+                            .unwrap_or_else(|| e.name.clone());
+                        items.push(ItemSummary::Extern { name: e.name.clone(), link });
                     }
                     simple_parser::ast::Node::ExternClass(ec) => {
                         let methods = ec
@@ -1547,8 +1551,8 @@ pub(crate) fn build_import_map(
                         &mut fn_return_types,
                     );
                 }
-                ItemSummary::Extern { name } => {
-                    raw_to_mangled.entry(name.clone()).or_default().push(name);
+                ItemSummary::Extern { name, link } => {
+                    raw_to_mangled.entry(name).or_default().push(link);
                 }
                 ItemSummary::ExternClass { methods } => {
                     for (raw, bare, mangled, arity) in methods {

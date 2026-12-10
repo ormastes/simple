@@ -452,3 +452,116 @@ fn bodied_extern_non_runtime_kind_with_name_keeps_its_body() {
     );
     assert!(!call_targets(&units[1]).iter().any(|t| t == "rt_getpid"), "{:?}", call_targets(&units[1]));
 }
+
+/// Todo 1128 part 2: a BODY-LESS `@extern("runtime", "rt_getpid") fn my_pid()`
+/// parses to `Node::Extern`; the alias target must reach the call/link symbol
+/// in both the declaring unit and an importer, never the self-named `my_pid`
+/// (which native-build backs with a weak unresolved-symbol stub).
+#[test]
+fn bodyless_extern_runtime_alias_binds_target_symbol_across_units() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64\n\nfn local_pid() -> i64:\n    my_pid()\n";
+    let main = "use defs.{my_pid}\n\nfn main():\n    val a = my_pid()\n    print \"{a}\"\n";
+    let units = compile_units(&[("defs.spl", defs), ("main.spl", main)]);
+    let (definer, importer) = (&units[0], &units[1]);
+    assert!(definer.extern_fn_names.contains("rt_getpid"), "{:?}", definer.extern_fn_names);
+    let definer_calls = call_targets(definer);
+    assert!(definer_calls.iter().any(|t| t == "rt_getpid"), "{definer_calls:?}");
+    assert!(!definer_calls.iter().any(|t| t.ends_with("my_pid")), "{definer_calls:?}");
+    assert!(importer.extern_fn_names.contains("rt_getpid"), "{:?}", importer.extern_fn_names);
+    let importer_calls = call_targets(importer);
+    assert!(importer_calls.iter().any(|t| t == "rt_getpid"), "{importer_calls:?}");
+    assert!(!importer_calls.iter().any(|t| t.ends_with("my_pid")), "{importer_calls:?}");
+}
+
+/// The named form `@extern(name: "rt_getpid")` on a body-less declaration.
+#[test]
+fn bodyless_extern_named_alias_binds_target_symbol() {
+    let defs = "@extern(name: \"rt_getpid\")\nfn my_pid() -> i64\n";
+    let main = "use defs.{my_pid}\n\nfn main():\n    val a = my_pid()\n    print \"{a}\"\n";
+    let units = compile_units(&[("defs.spl", defs), ("main.spl", main)]);
+    let calls = call_targets(&units[1]);
+    assert!(calls.iter().any(|t| t == "rt_getpid"), "{calls:?}");
+    assert!(!calls.iter().any(|t| t.ends_with("my_pid")), "{calls:?}");
+}
+
+/// A non-runtime ABI kind is not an alias: `@extern("bare", "rt_getpid")`
+/// keeps calling the declared name, as does a plain `@extern` with no target.
+#[test]
+fn bodyless_extern_non_runtime_kind_or_no_target_keeps_declared_name() {
+    for attr in ["@extern(\"bare\", \"rt_getpid\")", "@extern(\"bare\", name: \"rt_getpid\")", "@extern"] {
+        let defs = format!("{attr}\nfn my_pid() -> i64\n\nfn local_pid() -> i64:\n    my_pid()\n");
+        let main = "use defs.{my_pid}\n\nfn main():\n    val a = my_pid()\n    print \"{a}\"\n";
+        let units = compile_units(&[("defs.spl", &defs), ("main.spl", main)]);
+        for unit in &units {
+            let calls = call_targets(unit);
+            assert!(!calls.iter().any(|t| t == "rt_getpid"), "{attr}: {calls:?}");
+            assert!(calls.iter().any(|t| t == "my_pid"), "{attr}: {calls:?}");
+        }
+    }
+}
+
+/// The `extern fn` keyword form carries the same `@extern(...)` attribute.
+#[test]
+fn bodyless_extern_keyword_form_alias_binds_target_symbol() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nextern fn my_pid() -> i64\n";
+    let main = "use defs.{my_pid}\n\nfn main():\n    val a = my_pid()\n    print \"{a}\"\n";
+    let units = compile_units(&[("defs.spl", defs), ("main.spl", main)]);
+    let calls = call_targets(&units[1]);
+    assert!(calls.iter().any(|t| t == "rt_getpid"), "{calls:?}");
+    assert!(!calls.iter().any(|t| t.ends_with("my_pid")), "{calls:?}");
+}
+
+/// An import rename (`use defs.{my_pid as p}`) reaches the link symbol in
+/// both units. (Extern function VALUES, `val f = my_pid; f()`, are rejected by
+/// HIR lowering for every extern, aliased or not, so they are not covered.)
+#[test]
+fn bodyless_extern_alias_via_import_rename() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64\n\nfn local_pid() -> i64:\n    my_pid()\n";
+    let main = "use defs.{my_pid as p}\n\nfn main():\n    val a = p()\n    print \"{a}\"\n";
+    let units = compile_units(&[("defs.spl", defs), ("main.spl", main)]);
+    for unit in &units {
+        assert!(unit.extern_fn_names.contains("rt_getpid"), "{:?}", unit.extern_fn_names);
+    }
+    let calls = call_targets(&units[1]);
+    assert!(calls.iter().any(|t| t == "rt_getpid"), "{calls:?}");
+    assert!(!calls.iter().any(|t| t == "p" || t.ends_with("my_pid")), "{calls:?}");
+}
+
+/// Review of todo 1128 part 2: a bodied local function that shadows a
+/// glob-imported alias keeps its own body; the alias rename must not hijack
+/// it (a plain `extern fn my_pid` import behaves the same way).
+#[test]
+fn bodyless_extern_alias_does_not_hijack_shadowing_local_function() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64\n";
+    let main = "use defs.*\n\nfn my_pid() -> i64:\n    42\n\nfn main():\n    val a = my_pid()\n    print \"{a}\"\n";
+    let units = compile_units(&[("defs.spl", defs), ("main.spl", main)]);
+    let calls = call_targets(&units[1]);
+    assert!(!calls.iter().any(|t| t == "rt_getpid"), "{calls:?}");
+    assert!(calls.iter().any(|t| t.ends_with("my_pid")), "{calls:?}");
+    assert!(
+        units[1].functions.iter().any(|f| !f.blocks.is_empty() && f.name.ends_with("my_pid")),
+        "local body dropped: {:?}",
+        units[1].functions.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+}
+
+/// An aliased extern used as a VALUE keeps the declared name, so codegen
+/// gives the same "used as a value" refusal as a plain extern instead of an
+/// unresolved-identifier error on the link symbol. Only calls are renamed.
+#[test]
+fn bodyless_extern_alias_value_use_keeps_declared_name() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64\n\nfn apply(f: fn() -> i64) -> i64:\n    f()\n\nfn use_it() -> i64:\n    apply(my_pid)\n";
+    let units = compile_units(&[("defs.spl", defs)]);
+    let loads: Vec<String> = units[0]
+        .functions
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|b| b.instructions.iter())
+        .filter_map(|i| match i {
+            MirInst::GlobalLoad { global_name, .. } => Some(global_name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!loads.iter().any(|t| t == "rt_getpid"), "{loads:?}");
+    assert!(loads.iter().any(|t| t.ends_with("my_pid")), "{loads:?}");
+}

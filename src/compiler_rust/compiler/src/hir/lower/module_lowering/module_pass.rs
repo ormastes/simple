@@ -491,6 +491,18 @@ struct CollectedTypeError {
 }
 
 impl Lowerer {
+    /// Todo 1128 part 2: a body-less `@extern("runtime", "sym") fn alias(...)`
+    /// links `sym`, not `alias`. Record the alias so MIR renames its call and
+    /// function-value sites, and track `sym` as an extern function symbol.
+    pub(crate) fn register_extern_link_alias(&mut self, e: &ast::ExternDef) {
+        if let Some(target) = super::extern_attribute_link_target(&e.attributes) {
+            if target != e.name {
+                self.extern_fn_names.insert(target.clone());
+                self.module.extern_link_names.insert(e.name.clone(), target);
+            }
+        }
+    }
+
     /// Function type of a module-level initializer that names a free function
     /// (`val G = f`), declared in this unit or imported; `None` otherwise.
     fn function_value_init_type(&self, value: &Expr) -> Option<TypeId> {
@@ -760,6 +772,7 @@ impl Lowerer {
                 self.module
                     .record_extern_system_abi(&e.name, &e.attributes, &param_types, ret_ty);
                 self.module.extern_param_types.insert(e.name.clone(), param_types);
+                self.register_extern_link_alias(e);
             }
             Node::ExternClass(ec) => {
                 // Register extern class type
