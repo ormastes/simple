@@ -1,10 +1,17 @@
 # MIR shard child grows ~1 GB per staged batch: what is resident (2026-12-07)
 
-Status: FIXED for the SMF half (#15288), the record-time `.tldr` emit
-(#15285, a different change: the native-build BuildCache binds no companion
-root) and one MIR lowering allocator ("Follow-up 2"). Open: the rest of the
-lowering growth and the full-CLI worker floor. Gate hardened 2026-12-08, see
-"Follow-up". Raw-struct children missed by the batch reclaim: verification-pending, see "Follow-up 3".
+Status: verification-pending. Landed on release/1.0.0, none re-measured on a
+full-CLI or 260-module run: the SMF half (#15288, merge `408c76c6d6c1`), the
+record-time `.tldr` emit (#15285, merge `3b9a6c98ec77`; a different change: the
+native-build BuildCache binds no companion root), one MIR lowering allocator
+("Follow-up 2"), provider-session instrumentation (#15879, merge
+`d792a9952e51`; no behaviour change), transient raw index shrink and memtrack
+tombstone churn (#15881, merge `39e415e84871`), raw-struct children reclaim
+(#15882, merge `ba01784c83ff`; opt-in `SIMPLE_RC_RAW_GRAPH=1`, see "Follow-up 3").
+#15884 (merge `ae3747748a86`) is an alloc-scope boundary lint, a guard and not a
+fix for this peak. Open: the rest of the lowering growth and the full-CLI worker
+floor. Gate hardened 2026-12-08, see "Follow-up". Remaining verification is listed
+in "Verification pending (2026-12-10)" at the end of this file.
 
 ## Symptom
 
@@ -507,3 +514,18 @@ the Windows host: the deployed `bin/simple` fails to parse the current tree
 Still needed: a Linux full-CLI replay with SIMPLE_MEM_SNAPSHOT_FILE set; if
 the first `provider_session` row shows builds=1 and later rows only hits,
 the fix target is the size of the one index, not reuse.
+
+## Verification pending (2026-12-10)
+
+Nothing in this file is "fixed" until these runs pass on Linux:
+
+1. **Linux full-CLI replay with `SIMPLE_MEM_SNAPSHOT_FILE` set**, to attribute
+   the 15.4 GiB first-claimed-module MIR peak. Read the `provider_session` rows:
+   builds=1 on the first module and hits-only afterwards means the target is the
+   size of the one provider index; repeated builds mean a rebuild on an
+   identical key.
+2. **260-module replay (test_runner_new, dynload) with
+   `SIMPLE_BATCH_MIR_RECLAIM=1 SIMPLE_RC_RAW_GRAPH=1`**, after rebuilding the
+   runtime archive. Compare growth to the 167/165 MiB row above and byte-compare
+   the objects against a run without the knobs. Both knobs must be set together;
+   the raw walk is opt-in for the limits listed under "Known limits" (a, b, c).
