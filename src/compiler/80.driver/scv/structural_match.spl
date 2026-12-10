@@ -1,0 +1,622 @@
+# SCV GumTree-grade structural matching: anchor extraction, top-down/bottom-up
+# matching, edit script generation.
+#
+# Thresholds from Falleri et al. "Fine-grained and accurate source code
+# differencing" (ASE 2014).  Do NOT change without re-reading the paper.
+# TODO(prod-003): empirical calibration pass once WS-A tree-sitter lands.
+
+use app.io.mod (file_exists, file_read, dir_walk)
+use compiler.driver.scv.core.{scv_object_path, scv_parser_index_path, scv_line_set_contains}
+use compiler.driver.scv.store.{scv_hash_text}
+use compiler.driver.scv.anchor.{Anchor, NamedAnchor, OrdinalAnchor, scv_named_anchor, scv_ordinal_anchor, scv_build_qpath, scv_anchor_id}
+use compiler.driver.scv.core.{scv_head_path}
+use compiler.driver.scv.store.{scv_content_id_for_file}
+use compiler.driver.scv.symbol_entity.{scv_symbol_extract_decls}
+use compiler.driver.scv.cst_ir.{scv_cst_atom, scv_cst_named, scv_cst_list, scv_cst_file, scv_cst_document, scv_cst_document_node, scv_cst_kind, scv_cst_label, scv_cst_value, scv_cst_children, scv_cst_hash, scv_cst_root_key, scv_cst_roots_dir, scv_cst_root_store, scv_cst_root_load}
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Low-level node field readers
+# Syntax node SDN format (see parser.spl scv_write_syntax_node):
+#   grammar: ...
+#   version: ...
+#   kind: <kind>
+#   field: <field>
+#   children: <comma-sep ids>
+#   name: <name>   (tree-sitter nodes; may be absent for fallback)
+#   raw: <hash>
+#   syntax: <hash>
+#   ...
+# ---------------------------------------------------------------------------
+
+use compiler.driver.scv.structural_match_types.{StructuralMatchConfig, scv_default_match_config, scv_dice_similarity, EditOp, scv_make_edit_op, scv_match_candidate_cap}
+use compiler.driver.scv.structural_match_source.{scv_find_char_pos, scv_text_def_name, scv_text_block_names, scv_text_block_content, scv_text_block_body, scv_normalize_block, scv_text_block_position, scv_text_preamble, scv_names_contain, scv_intra_block_moves, scv_structural_diff_from_text, scv_structural_merge_from_text, scv_cst_builder_version, scv_cst_root_scan_cap, scv_cst_ambiguity_margin_milli, scv_cst_decl_field, scv_cst_body_atoms, scv_cst_is_container_kind, scv_cst_from_simple_source, scv_cst_current_revision, scv_cst_store_file, scv_cst_root_resolve, CstDeclNode, scv_cst_atom_values_rec, scv_cst_label_kind, scv_cst_flatten_rec, scv_cst_flatten_doc, scv_cst_count_hash, scv_cst_count_label, scv_cst_find_label, scv_cst_find_hash, scv_cst_index_used, scv_cst_match_nodes, scv_cst_pairs_has_head, scv_cst_pairs_has_base, scv_structural_diff_from_cst, scv_cst_diff_ops_for_file}
+
+fn scv_load_node_fields(root: text, node_id: text) -> text:
+    if node_id == "":
+        return ""
+    val path = scv_object_path(root, "syntax", node_id)
+    if not file_exists(path):
+        return ""
+    file_read(path)
+
+fn scv_node_kind(node_fields: text) -> text:
+    for line in node_fields.split("\n"):
+        if line.starts_with("kind:"):
+            return line[5:].trim()
+    ""
+
+fn scv_node_name(node_fields: text) -> text:
+    for line in node_fields.split("\n"):
+        if line.starts_with("name:"):
+            return line[5:].trim()
+    ""
+
+fn scv_node_syntax_hash(node_fields: text) -> text:
+    for line in node_fields.split("\n"):
+        if line.starts_with("syntax:"):
+            return line[7:].trim()
+    ""
+
+fn scv_node_children_ids(node_fields: text) -> [text]:
+    for line in node_fields.split("\n"):
+        if line.starts_with("children:"):
+            val children = line[9:].trim()
+            if children == "":
+                return []
+            return children.split(",")
+    []
+
+# ---------------------------------------------------------------------------
+# Anchor extraction
+# Walk the syntax subtree rooted at node_id; emit Named anchors for nodes
+# that have a name field (function_def, class_def, module etc.), and Ordinal
+# anchors for unnamed statement/expr children of named parents.
+# Returns [] for kind==line (graceful degradation path).
+# ---------------------------------------------------------------------------
+
+fn scv_extract_anchors_rec(root: text, node_id: text, parent_qpath: text, acc: [Anchor]) -> [Anchor]:
+    val fields = scv_load_node_fields(root, node_id)
+    if fields == "":
+        return acc
+    val kind = scv_node_kind(fields)
+    if kind == "line" or kind == "":
+        return acc
+    val name = scv_node_name(fields)
+    var qpath = parent_qpath
+    var result = acc
+    if name != "":
+        qpath = scv_build_qpath(parent_qpath, name)
+        result.push(scv_named_anchor(qpath))
+    val children = scv_node_children_ids(fields)
+    var ordinal_index = 0
+    for child_id in children:
+        val child_fields = scv_load_node_fields(root, child_id)
+        val child_kind = scv_node_kind(child_fields)
+        if child_kind == "line" or child_kind == "":
+            ordinal_index = ordinal_index + 1
+            continue
+        val child_name = scv_node_name(child_fields)
+        if child_name == "" and qpath != "":
+            result.push(scv_ordinal_anchor(qpath, ordinal_index))
+        result = scv_extract_anchors_rec(root, child_id, qpath, result)
+        ordinal_index = ordinal_index + 1
+    result
+
+fn scv_extract_anchors(root: text, node_id: text, parent_qpath: text) -> [Anchor]:
+    if node_id == "":
+        return []
+    val fields = scv_load_node_fields(root, node_id)
+    if fields == "":
+        return []
+    val kind = scv_node_kind(fields)
+    if kind == "line" or kind == "":
+        return []
+    scv_extract_anchors_rec(root, node_id, parent_qpath, [])
+
+# ---------------------------------------------------------------------------
+# Parser index helpers
+# The parser_index.sdn line format:
+#   rel|language|raw|syntax_hash|semantic_hash|kind|parse_status|metric|node=<id>
+# ---------------------------------------------------------------------------
+
+fn scv_parser_index_root_node(root: text, rel: text) -> text:
+    val index_path = scv_parser_index_path(root)
+    if not file_exists(index_path):
+        return ""
+    for line in file_read(index_path).split("\n"):
+        val trimmed = line.trim()
+        if trimmed == "":
+            continue
+        val parts = trimmed.split("|")
+        if parts.len() < 9:
+            continue
+        if parts[0] != rel:
+            continue
+        val marker = "node="
+        if parts[8].starts_with(marker):
+            return parts[8][marker.len():]
+    ""
+
+# ---------------------------------------------------------------------------
+# Subtree hash + Dice similarity
+# ---------------------------------------------------------------------------
+
+fn scv_subtree_hash_rec(root: text, node_id: text, depth: i64) -> text:
+    if depth > 100:
+        return scv_hash_text("subtree", node_id)
+    val fields = scv_load_node_fields(root, node_id)
+    if fields == "":
+        return scv_hash_text("subtree", node_id)
+    val own_hash = scv_node_syntax_hash(fields)
+    val children = scv_node_children_ids(fields)
+    if children.len() == 0:
+        return own_hash
+    var combined = own_hash
+    for child_id in children:
+        combined = combined + "," + scv_subtree_hash_rec(root, child_id, depth + 1)
+    scv_hash_text("subtree", combined)
+
+fn scv_subtree_hash(root: text, node_id: text) -> text:
+    scv_subtree_hash_rec(root, node_id, 0)
+
+fn scv_subtree_height_rec(root: text, node_id: text, depth: i64) -> i64:
+    if depth > 200:
+        return 200
+    val fields = scv_load_node_fields(root, node_id)
+    if fields == "":
+        return 0
+    val children = scv_node_children_ids(fields)
+    if children.len() == 0:
+        return 1
+    var max_child = 0
+    for child_id in children:
+        val h = scv_subtree_height_rec(root, child_id, depth + 1)
+        if h > max_child:
+            max_child = h
+    max_child + 1
+
+fn scv_subtree_height(root: text, node_id: text) -> i64:
+    scv_subtree_height_rec(root, node_id, 0)
+
+fn scv_descendant_labels_rec(root: text, node_id: text, depth: i64, acc: [text]) -> [text]:
+    if depth > 100:
+        return acc
+    val fields = scv_load_node_fields(root, node_id)
+    if fields == "":
+        return acc
+    val kind = scv_node_kind(fields)
+    val name = scv_node_name(fields)
+    var result = acc
+    if name != "":
+        result.push(name)
+    elif kind != "" and kind != "line":
+        result.push(kind)
+    val children = scv_node_children_ids(fields)
+    for child_id in children:
+        result = scv_descendant_labels_rec(root, child_id, depth + 1, result)
+    result
+
+fn scv_descendant_labels(root: text, node_id: text) -> [text]:
+    scv_descendant_labels_rec(root, node_id, 0, [])
+
+# Dice(A,B) = 2|A∩B| / (|A|+|B|)  returned ×1000 fixed-point
+# ---------------------------------------------------------------------------
+# Pair-set helpers
+# Pairs are encoded as "base_id:head_id\n" text for simplicity
+# ---------------------------------------------------------------------------
+
+fn scv_pair_contains_base(pairs: text, base_id: text) -> bool:
+    for line in pairs.split("\n"):
+        val trimmed = line.trim()
+        if trimmed == "":
+            continue
+        val parts = trimmed.split(":")
+        if parts.len() >= 2 and parts[0] == base_id:
+            return true
+    false
+
+fn scv_pair_contains_head(pairs: text, head_id: text) -> bool:
+    for line in pairs.split("\n"):
+        val trimmed = line.trim()
+        if trimmed == "":
+            continue
+        val parts = trimmed.split(":")
+        if parts.len() >= 2 and parts[1] == head_id:
+            return true
+    false
+
+fn scv_pair_rows_contains_base(rows: [text], base_id: text) -> bool:
+    for row in rows:
+        val parts = row.trim().split(":")
+        if parts.len() >= 2 and parts[0] == base_id:
+            return true
+    false
+
+fn scv_pair_rows_contains_head(rows: [text], head_id: text) -> bool:
+    for row in rows:
+        val parts = row.trim().split(":")
+        if parts.len() >= 2 and parts[1] == head_id:
+            return true
+    false
+
+fn scv_pairs_to_list(pairs: text) -> [(text, text)]:
+    var out: [(text, text)] = []
+    for line in pairs.split("\n"):
+        val trimmed = line.trim()
+        if trimmed == "":
+            continue
+        val parts = trimmed.split(":")
+        if parts.len() >= 2:
+            out.push((parts[0], parts[1]))
+    out
+
+# ---------------------------------------------------------------------------
+# Top-down matching: identical subtree hash → high-confidence anchor pair
+# ---------------------------------------------------------------------------
+
+fn scv_collect_node_ids_rec(root: text, node_id: text, depth: i64, acc: [text]) -> [text]:
+    if depth > 200 or node_id == "":
+        return acc
+    var result = acc
+    result.push(node_id)
+    val fields = scv_load_node_fields(root, node_id)
+    if fields == "":
+        return result
+    val children = scv_node_children_ids(fields)
+    for child_id in children:
+        result = scv_collect_node_ids_rec(root, child_id, depth + 1, result)
+    result
+
+fn scv_collect_node_ids(root: text, node_id: text) -> [text]:
+    scv_collect_node_ids_rec(root, node_id, 0, [])
+
+fn scv_match_top_down(root: text, base_root: text, head_root: text, cfg: StructuralMatchConfig) -> [(text, text)]:
+    if base_root == "" or head_root == "":
+        return []
+    val base_height = scv_subtree_height(root, base_root)
+    val head_height = scv_subtree_height(root, head_root)
+    if base_height < cfg.min_height or head_height < cfg.min_height:
+        return []
+    val base_nodes = scv_collect_node_ids(root, base_root)
+    val head_nodes = scv_collect_node_ids(root, head_root)
+    var pairs = ""
+    for base_id in base_nodes:
+        if scv_pair_contains_base(pairs, base_id):
+            continue
+        val base_hash = scv_subtree_hash(root, base_id)
+        for head_id in head_nodes:
+            if scv_pair_contains_head(pairs, head_id):
+                continue
+            val head_hash = scv_subtree_hash(root, head_id)
+            if base_hash == head_hash:
+                pairs = pairs + "{base_id}:{head_id}\n"
+                break
+    scv_pairs_to_list(pairs)
+
+# ---------------------------------------------------------------------------
+# Bottom-up matching: Dice similarity on descendant labels
+# ---------------------------------------------------------------------------
+
+fn scv_match_bottom_up(root: text, base_root: text, head_root: text, existing: [(text, text)], cfg: StructuralMatchConfig) -> [(text, text)]:
+    if base_root == "" or head_root == "":
+        return existing
+    val base_nodes = scv_collect_node_ids(root, base_root)
+    val head_nodes = scv_collect_node_ids(root, head_root)
+    var pair_rows: [text] = []
+    for pair in existing:
+        val (b, h) = pair
+        pair_rows.push("{b}:{h}\n")
+    for base_id in base_nodes:
+        if scv_pair_rows_contains_base(pair_rows, base_id):
+            continue
+        val base_labels = scv_descendant_labels(root, base_id)
+        var best_head = ""
+        var best_dice: i64 = cfg.min_dice
+        for head_id in head_nodes:
+            if scv_pair_rows_contains_head(pair_rows, head_id):
+                continue
+            val head_labels = scv_descendant_labels(root, head_id)
+            val dice = scv_dice_similarity(base_labels, head_labels)
+            if dice > best_dice:
+                best_dice = dice
+                best_head = head_id
+        if best_head != "":
+            pair_rows.push("{base_id}:{best_head}\n")
+    scv_pairs_to_list(pair_rows.join(""))
+
+# ---------------------------------------------------------------------------
+# Edit script
+# ---------------------------------------------------------------------------
+
+fn scv_pair_has_base(pairs: [(text, text)], base_id: text) -> bool:
+    for pair in pairs:
+        val (b, h) = pair
+        if b == base_id:
+            return true
+    false
+
+fn scv_pair_has_head(pairs: [(text, text)], head_id: text) -> bool:
+    for pair in pairs:
+        val (b, h) = pair
+        if h == head_id:
+            return true
+    false
+
+fn scv_compute_edit_script(root: text, base_root: text, head_root: text, cfg: StructuralMatchConfig) -> [EditOp]:
+    val top_pairs = scv_match_top_down(root, base_root, head_root, cfg)
+    val all_pairs = scv_match_bottom_up(root, base_root, head_root, top_pairs, cfg)
+    if all_pairs.len() == 0:
+        return []
+    val base_nodes = scv_collect_node_ids(root, base_root)
+    val head_nodes = scv_collect_node_ids(root, head_root)
+    var ops: [EditOp] = []
+    # Deletes: base nodes with no match in head
+    for base_id in base_nodes:
+        if not scv_pair_has_base(all_pairs, base_id):
+            val fields = scv_load_node_fields(root, base_id)
+            val name = scv_node_name(fields)
+            var anchor = scv_ordinal_anchor("", 0)
+            if name != "":
+                anchor = scv_named_anchor(name)
+            ops.push(scv_make_edit_op("delete", base_id, "", anchor))
+    # Inserts: head nodes with no match in base
+    for head_id in head_nodes:
+        if not scv_pair_has_head(all_pairs, head_id):
+            val fields = scv_load_node_fields(root, head_id)
+            val name = scv_node_name(fields)
+            var anchor = scv_ordinal_anchor("", 0)
+            if name != "":
+                anchor = scv_named_anchor(name)
+            ops.push(scv_make_edit_op("insert", "", head_id, anchor))
+    # Updates/Moves: matched pairs
+    for pair in all_pairs:
+        val (base_id, head_id) = pair
+        val base_fields = scv_load_node_fields(root, base_id)
+        val head_fields = scv_load_node_fields(root, head_id)
+        val base_hash = scv_node_syntax_hash(base_fields)
+        val head_hash = scv_node_syntax_hash(head_fields)
+        val name = scv_node_name(base_fields)
+        var anchor = scv_ordinal_anchor("", 0)
+        if name != "":
+            anchor = scv_named_anchor(name)
+        if base_hash != head_hash:
+            ops.push(scv_make_edit_op("update", base_id, head_id, anchor))
+        else:
+            # Same hash but matched via bottom-up: potentially a move
+            ops.push(scv_make_edit_op("move", base_id, head_id, anchor))
+    ops
+
+# ---------------------------------------------------------------------------
+# Diff display helper — used by diff.spl for --structural mode
+# ---------------------------------------------------------------------------
+
+# Candidate cap for bounded pairing (per base node). Named constant per the
+# scv v2 reports: pairing is bucketed by (kind, size bucket) and capped so the
+# matcher never degenerates to unbounded O(N²).
+# Cap on syntax objects examined when resolving a root by content id via the
+# object-store scan (the parser index only holds the CURRENT row per rel).
+fn scv_syntax_root_scan_cap() -> i64:
+    4096
+
+fn scv_node_raw_hash(node_fields: text) -> text:
+    for line in node_fields.split("\n"):
+        if line.starts_with("raw:"):
+            return line[4:].trim()
+    ""
+
+fn scv_node_path_field(node_fields: text) -> text:
+    for line in node_fields.split("\n"):
+        if line.starts_with("path:"):
+            return line[5:].trim()
+    ""
+
+fn scv_parser_index_root_node_for_raw(root: text, rel: text, raw: text) -> text:
+    val index_path = scv_parser_index_path(root)
+    if not file_exists(index_path):
+        return ""
+    for line in file_read(index_path).split("\n"):
+        val trimmed = line.trim()
+        if trimmed == "":
+            continue
+        val parts = trimmed.split("|")
+        if parts.len() < 9:
+            continue
+        if parts[0] != rel or parts[2] != raw:
+            continue
+        val marker = "node="
+        if parts[8].starts_with(marker):
+            return parts[8][marker.len():]
+    ""
+
+# Resolve a stored parse root for (rel, content id).  Fast path: the parser
+# index row (current parse).  Slow path: bounded scan of the content-addressed
+# syntax object store for a file/binary root whose `path`/`raw` fields match —
+# old roots persist there after the index row is repointed by a re-parse.
+# Returns "" when no stored root exists (caller falls back to text blocks).
+fn scv_syntax_root_for_content(root: text, rel: text, raw: text) -> text:
+    if rel == "" or raw == "":
+        return ""
+    val indexed = scv_parser_index_root_node_for_raw(root, rel, raw)
+    if indexed != "":
+        return indexed
+    # objects/syntax dir derived from scv_object_path (".../syntax/<id>.sdn"):
+    # strip the "/.sdn" suffix of the empty-id probe to get the directory.
+    val probe = scv_object_path(root, "syntax", "")
+    val dir = probe[0:probe.len() - 5]
+    if not file_exists(dir):
+        return ""
+    var scanned = 0
+    for path in dir_walk(dir):
+        if scanned >= scv_syntax_root_scan_cap():
+            return ""
+        scanned = scanned + 1
+        if not path.ends_with(".sdn"):
+            continue
+        val fields = file_read(path)
+        val kind = scv_node_kind(fields)
+        if kind != "file" and kind != "binary":
+            continue
+        if scv_node_raw_hash(fields) != raw or scv_node_path_field(fields) != rel:
+            continue
+        # node id is the file basename without .sdn
+        val name = path.split("/")
+        val base = name[name.len() - 1]
+        return base[0:base.len() - 4]
+    ""
+
+# ---------------------------------------------------------------------------
+# Bounded matching over two stored roots.
+# Candidates are bucketed by (node kind, size bucket of subtree node count)
+# and capped at scv_match_candidate_cap() per base node.  Subtree hashes and
+# labels are computed once per node, never inside the pairing loops.
+# ---------------------------------------------------------------------------
+
+fn scv_size_bucket(n: i64) -> i64:
+    var bucket = 0
+    var limit = 1
+    while limit < n and bucket < 30:
+        limit = limit * 2
+        bucket = bucket + 1
+    bucket
+
+fn scv_subtree_node_count(root: text, node_id: text) -> i64:
+    scv_collect_node_ids(root, node_id).len()
+
+fn scv_bucket_key(root: text, node_id: text) -> text:
+    val fields = scv_load_node_fields(root, node_id)
+    "{scv_node_kind(fields)}#{scv_size_bucket(scv_subtree_node_count(root, node_id))}"
+
+fn scv_match_roots_bounded(root: text, base_root: text, head_root: text, cfg: StructuralMatchConfig) -> [(text, text)]:
+    val base_nodes = scv_collect_node_ids(root, base_root)
+    val head_nodes = scv_collect_node_ids(root, head_root)
+    if base_nodes.len() == 0 or head_nodes.len() == 0:
+        return []
+    if base_nodes.len() > cfg.max_size or head_nodes.len() > cfg.max_size:
+        return []
+    # Precompute per-node hash and bucket key once.
+    var base_hash: [text] = []
+    var base_key: [text] = []
+    for b in base_nodes:
+        base_hash.push(scv_subtree_hash(root, b))
+        base_key.push(scv_bucket_key(root, b))
+    var head_hash: [text] = []
+    var head_key: [text] = []
+    for h in head_nodes:
+        head_hash.push(scv_subtree_hash(root, h))
+        head_key.push(scv_bucket_key(root, h))
+    var pair_rows: [text] = []
+    # Top-down: identical subtree hash within the same (kind, size) bucket.
+    var i = 0
+    while i < base_nodes.len():
+        var candidates = 0
+        var j = 0
+        while j < head_nodes.len():
+            if head_key[j] == base_key[i]:
+                candidates = candidates + 1
+                if candidates > scv_match_candidate_cap():
+                    break
+                if head_hash[j] == base_hash[i] and not scv_pair_rows_contains_head(pair_rows, head_nodes[j]):
+                    pair_rows.push("{base_nodes[i]}:{head_nodes[j]}\n")
+                    break
+            j = j + 1
+        i = i + 1
+    # Bottom-up: Dice similarity on descendant labels, same bucketing + cap.
+    # Nodes with EMPTY label sets are skipped: dice([],[]) == 1000 would pair
+    # arbitrary unmatched fallback-line nodes and emit garbage move/update ops.
+    i = 0
+    while i < base_nodes.len():
+        if scv_pair_rows_contains_base(pair_rows, base_nodes[i]):
+            i = i + 1
+            continue
+        val base_labels = scv_descendant_labels(root, base_nodes[i])
+        if base_labels.len() == 0:
+            i = i + 1
+            continue
+        var best_head = ""
+        var best_dice: i64 = cfg.min_dice
+        var candidates = 0
+        var j = 0
+        while j < head_nodes.len():
+            if head_key[j] == base_key[i] and not scv_pair_rows_contains_head(pair_rows, head_nodes[j]):
+                candidates = candidates + 1
+                if candidates > scv_match_candidate_cap():
+                    break
+                val head_labels = scv_descendant_labels(root, head_nodes[j])
+                if head_labels.len() > 0:
+                    val dice = scv_dice_similarity(base_labels, head_labels)
+                    if dice > best_dice:
+                        best_dice = dice
+                        best_head = head_nodes[j]
+            j = j + 1
+        if best_head != "":
+            pair_rows.push("{base_nodes[i]}:{best_head}\n")
+        i = i + 1
+    scv_pairs_to_list(pair_rows.join(""))
+
+fn scv_edit_script_from_pairs(root: text, base_root: text, head_root: text, all_pairs: [(text, text)]) -> [EditOp]:
+    val base_nodes = scv_collect_node_ids(root, base_root)
+    val head_nodes = scv_collect_node_ids(root, head_root)
+    var ops: [EditOp] = []
+    for base_id in base_nodes:
+        if not scv_pair_has_base(all_pairs, base_id):
+            val fields = scv_load_node_fields(root, base_id)
+            val name = scv_node_name(fields)
+            var anchor = scv_ordinal_anchor("", 0)
+            if name != "":
+                anchor = scv_named_anchor(name)
+            ops.push(scv_make_edit_op("delete", base_id, "", anchor))
+    for head_id in head_nodes:
+        if not scv_pair_has_head(all_pairs, head_id):
+            val fields = scv_load_node_fields(root, head_id)
+            val name = scv_node_name(fields)
+            var anchor = scv_ordinal_anchor("", 0)
+            if name != "":
+                anchor = scv_named_anchor(name)
+            ops.push(scv_make_edit_op("insert", "", head_id, anchor))
+    for pair in all_pairs:
+        val (base_id, head_id) = pair
+        val base_fields = scv_load_node_fields(root, base_id)
+        val head_fields = scv_load_node_fields(root, head_id)
+        val name = scv_node_name(base_fields)
+        var anchor = scv_ordinal_anchor("", 0)
+        if name != "":
+            anchor = scv_named_anchor(name)
+        if scv_node_syntax_hash(base_fields) != scv_node_syntax_hash(head_fields):
+            ops.push(scv_make_edit_op("update", base_id, head_id, anchor))
+        # matched with identical syntax hash: no op (unchanged); position moves
+        # of fallback-line nodes are indistinguishable because line_no is baked
+        # into the syntax hash — real move detection waits on tree-sitter roots.
+    ops
+
+# Real matcher over two STORED parse roots (Gap D).  Returns [] when either
+# root is missing/degenerate or the size guard bails — callers treat [] as
+# "fall back to the text-block path".
+fn scv_structural_diff_from_roots(root: text, base_root_node: text, head_root_node: text, cfg: StructuralMatchConfig) -> [EditOp]:
+    if base_root_node == "" or head_root_node == "":
+        return []
+    val base_kind = scv_node_kind(scv_load_node_fields(root, base_root_node))
+    val head_kind = scv_node_kind(scv_load_node_fields(root, head_root_node))
+    if base_kind == "" or base_kind == "line" or head_kind == "" or head_kind == "line":
+        return []
+    val pairs = scv_match_roots_bounded(root, base_root_node, head_root_node, cfg)
+    if pairs.len() == 0:
+        return []
+    scv_edit_script_from_pairs(root, base_root_node, head_root_node, pairs)
+
+# Diff entry used by diff.spl --structural mode: resolve stored roots for both
+# content ids, then run the bounded matcher.  [] means "no stored root pair".
+fn scv_structural_diff_ops_for_file(root: text, rel: text, base_raw: text, head_raw: text, cfg: StructuralMatchConfig) -> [EditOp]:
+    val base_node = scv_syntax_root_for_content(root, rel, base_raw)
+    if base_node == "":
+        return []
+    val head_node = scv_syntax_root_for_content(root, rel, head_raw)
+    if head_node == "":
+        return []
+    scv_structural_diff_from_roots(root, base_node, head_node, cfg)
+
+
+export StructuralMatchConfig, scv_default_match_config, scv_dice_similarity, EditOp, scv_make_edit_op, scv_match_candidate_cap, scv_find_char_pos, scv_text_def_name, scv_text_block_names, scv_text_block_content, scv_text_block_body, scv_normalize_block, scv_text_block_position, scv_text_preamble, scv_names_contain, scv_intra_block_moves, scv_structural_diff_from_text, scv_structural_merge_from_text, scv_cst_builder_version, scv_cst_root_scan_cap, scv_cst_ambiguity_margin_milli, scv_cst_decl_field, scv_cst_body_atoms, scv_cst_is_container_kind, scv_cst_from_simple_source, scv_cst_current_revision, scv_cst_store_file, scv_cst_root_resolve, CstDeclNode, scv_cst_atom_values_rec, scv_cst_label_kind, scv_cst_flatten_rec, scv_cst_flatten_doc, scv_cst_count_hash, scv_cst_count_label, scv_cst_find_label, scv_cst_find_hash, scv_cst_index_used, scv_cst_match_nodes, scv_cst_pairs_has_head, scv_cst_pairs_has_base, scv_structural_diff_from_cst, scv_cst_diff_ops_for_file
