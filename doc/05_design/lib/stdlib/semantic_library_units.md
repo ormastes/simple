@@ -395,8 +395,17 @@ gain; 4-6 block correctness of a split build.
    *Status 2026-12-10:* implemented as `project.source_paths` (decision 1(a));
    `library_unit_source_files_result_v1` subtracts nested manifests and the paths
    they list (`library_unit_source_list_v1_spec`). Its errors propagate (no
-   fail-open form); dynlib/static packaging refuses a closure with a listed
-   unit until its partition reads source lists (`library_unit_admission_holes_spec`).
+   fail-open form). Follow-up 2026-12-10: dynlib/static packaging partitions by
+   source list (`library_unit_partition_v1.spl`): a listed unit owns exactly its
+   listed files, rooted at the workspace (unit dir "."), a file listed by two
+   units (`LIBRARY_UNIT_SOURCE_DOUBLE_CLAIM`) or a closure row no unit owns
+   (`LIBRARY_UNIT_SOURCE_UNOWNED`) is an error, and unlisted units keep the
+   directory-prefix rule minus listed files (`library_unit_partition_sources_v1_spec`).
+   Only the two closure entry points honour lists: `library_unit_dynlib_build_project_v1`
+   (no product caller, no Linux test, no family check) still refuses a listed unit
+   with `LIBRARY_UNIT_SOURCES_UNSUPPORTED`. In a `simple-app` closure the listed
+   route takes library owners other than the target only, and the `simple-std` /
+   compiler hard routes apply only while those units are unlisted.
 5. **Unit-aware module resolution.** 3,088 tier-less imports resolve by a tier
    search order that is written four ways in five places (§1). Per-unit builds need one
    order, and an import that resolves outside the importer's declared
@@ -419,6 +428,25 @@ gain; 4-6 block correctness of a split build.
    unit archives are linked whole (receipt object lists or `--whole-archive`).
    The link set must select a unit's objects by family, or each unit must
    publish one archive per family.
+   *Status 2026-12-10:* one archive per family per unit (decision §7.3). A
+   static unit writes `lib<unit>.<family>.a` beside its whole `lib<unit>.a`
+   when it holds two or more families (a family-less source goes to
+   `.nofamily`, linked for every target); a target with `allowed_families`
+   links only the allowed family archives (or objects, for the internal
+   linker) in a closure with a listed unit; unrestricted targets and unlisted
+   closures link the whole archive as before. Object families are recorded at
+   build time (`object_families.txt`) and read back on reuse. Family is
+   the first path segment naming a family. The dynlib path has no per-family
+   shared libraries: a unit holding a disallowed family fails closed
+   (`LIBRARY_UNIT_FAMILY_DYNLIB_UNSUPPORTED`). A wasm32 link set from a warm
+   unrestricted cache holds no `gc_*` object (`library_unit_partition_sources_v1_spec`).
+   Family work (sidecar, family archives, filtering) runs only for a closure
+   with a listed unit; others write and link exactly what they did before.
+   Known limits: `.nofamily` is whole-archived for every target; 6 `src/lib`
+   files with no family segment import `gc_*` modules directly (count from
+   review, not re-measured), so a wasm32 link reaching one should fail at link
+   time on the missing gc symbol (read in review, not run); entry and
+   primitive-static objects bypass the family filter.
 
 Already in place and reused unchanged: the plan and cycle check
 (`library_unit_plan_v1`), `iface.sdn` (`library_unit_iface_v1`), archive and

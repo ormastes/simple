@@ -46,9 +46,11 @@ use compiler.driver.driver_build.source_inventory_glob_v1.{source_inventory_glob
 use compiler.driver.driver_build.source_inventory_scan_v1.{source_inventory_scan_resolve_v1}
 use compiler.driver.driver_build.library_unit_plan_v1.{
     LibraryUnitDeclV1, LibraryUnitPlanEntryV1, library_unit_plan_v1,
-    library_unit_cache_key_v1, library_unit_path_normalize_v1,
-    library_unit_partition_sources_guard_v1
+    library_unit_cache_key_v1, library_unit_path_normalize_v1
 }
+use compiler.driver.driver_build.library_unit_partition_v1.{LibraryUnitListedPartitionV1,
+    library_unit_listed_partition_v1, library_unit_unlisted_manifests_v1,
+    library_unit_without_listed_v1, library_unit_source_family_v1}
 use compiler.driver.driver_build.library_unit_manifest_v1.{
     LibraryUnitManifestV1, library_unit_manifest_closure_v1
 }
@@ -178,6 +180,8 @@ pub struct LibraryUnitClosurePackageRequestV1:
     scope_key: text
     target_or_os: text
     rows: [LibraryUnitClosureModuleRowV1]
+    # Target memory-model families (preset `allowed_families`); [] = all.
+    allowed_families: [text] = []
 
 pub struct LibraryUnitClosureLinkPlanV1:
     entry_objects: [text]
@@ -1631,8 +1635,18 @@ pub fn library_unit_partition_and_package_closure_v1(
             target_unit_name = m.name
     if target_unit_name == "":
         return Err("manifest at '{target_dir}' resolved no target unit name")
-    val sources_guard = library_unit_partition_sources_guard_v1(decls)
-    if sources_guard.is_err(): return Err(sources_guard.unwrap_err())
+    # Listed sources (§5 item 6): when any unit lists `source_paths`, rows go
+    # to units by the listed file map first, then by directory prefix among
+    # the unlisted manifests; a row nobody owns is an error. With no listed
+    # unit the partition below is the directory-prefix rule, unchanged.
+    val any_listed = decls.any(\d: d.sources.len() > 0)
+    val listed = if any_listed:
+        match library_unit_listed_partition_v1(root, manifests):
+            case Ok(p): p
+            case Err(e): return Err(e)
+    else:
+        LibraryUnitListedPartitionV1(owner_by_file: {}, files_by_unit: {})
+    val owner_manifests = if any_listed: library_unit_unlisted_manifests_v1(manifests) else: manifests
     val plan = match library_unit_plan_v1(decls):
         case Ok(p): p
         case Err(e): return Err(e)
@@ -1658,15 +1672,21 @@ pub fn library_unit_partition_and_package_closure_v1(
                     primitive_static_rows.push(row)
             elif stage3_env == "1" and library_unit_source_is_unneeded_stage3_dynlib_v1(rel_src, host_tag.platform, host_tag.cpu):
                 continue
-            elif rel_src.starts_with("src/lib/") and rows_by_unit.contains_key("simple-std"):
+            elif (any_listed and listed.owner_by_file.contains_key(rel_src) and
+                    listed.owner_by_file[rel_src] != target_unit_name and
+                    manifest_by_name[listed.owner_by_file[rel_src]].kind == "library"):
+                var listed_bucket = rows_by_unit[listed.owner_by_file[rel_src]]
+                listed_bucket.push(row)
+                rows_by_unit[listed.owner_by_file[rel_src]] = listed_bucket
+            elif rel_src.starts_with("src/lib/") and rows_by_unit.contains_key("simple-std") and manifest_by_name["simple-std"].sources.len() == 0:
                 var std_bucket = rows_by_unit["simple-std"]
                 std_bucket.push(row)
                 rows_by_unit["simple-std"] = std_bucket
-            elif rel_src.starts_with("src/compiler/00.common/") and rows_by_unit.contains_key("simple-compiler-common"):
+            elif rel_src.starts_with("src/compiler/00.common/") and rows_by_unit.contains_key("simple-compiler-common") and manifest_by_name["simple-compiler-common"].sources.len() == 0:
                 var common_bucket = rows_by_unit["simple-compiler-common"]
                 common_bucket.push(row)
                 rows_by_unit["simple-compiler-common"] = common_bucket
-            elif rel_src.starts_with("src/compiler/") and rows_by_unit.contains_key("simple-compiler"):
+            elif rel_src.starts_with("src/compiler/") and rows_by_unit.contains_key("simple-compiler") and manifest_by_name["simple-compiler"].sources.len() == 0:
                 var comp_bucket = rows_by_unit["simple-compiler"]
                 comp_bucket.push(row)
                 rows_by_unit["simple-compiler"] = comp_bucket
@@ -1675,7 +1695,9 @@ pub fn library_unit_partition_and_package_closure_v1(
                 if row.object_path != "":
                     app_unit_rows.push(row)
             else:
-                val owner = _dynlib_most_specific_owner_v1(manifests, rel_src)
+                val owner = if listed.owner_by_file.contains_key(rel_src): listed.owner_by_file[rel_src] else: _dynlib_most_specific_owner_v1(owner_manifests, rel_src)
+                if any_listed and owner == "":
+                    return Err("LIBRARY_UNIT_SOURCE_UNOWNED: closure source '{rel_src}' is claimed by no unit")
                 if owner != "" and owner != target_unit_name and manifest_by_name.contains_key(owner) and
                         manifest_by_name[owner].kind == "library":
                     var other_bucket = rows_by_unit[owner]
@@ -1686,7 +1708,9 @@ pub fn library_unit_partition_and_package_closure_v1(
     else:
         for row in req.rows:
             val rel_src = _dynlib_strip_scv_snapshot_prefix_v1(root, row.source_path)
-            val owner = _dynlib_most_specific_owner_v1(manifests, rel_src)
+            val owner = if listed.owner_by_file.contains_key(rel_src): listed.owner_by_file[rel_src] else: _dynlib_most_specific_owner_v1(owner_manifests, rel_src)
+            if any_listed and owner == "":
+                return Err("LIBRARY_UNIT_SOURCE_UNOWNED: closure source '{rel_src}' is claimed by no unit")
             if owner != "" and owner != target_unit_name and manifest_by_name.contains_key(owner) and
                     manifest_by_name[owner].kind == "library":
                 var bucket = rows_by_unit[owner]
@@ -1711,14 +1735,28 @@ pub fn library_unit_partition_and_package_closure_v1(
         if entry.kind != "library":
             continue
         val m = manifest_by_name[entry.name]
-        val unit_fs_dir = if root == "" or root == ".": m.dir else: "{root}/{m.dir}"
+        val is_listed = m.sources.len() > 0
+        # A listed unit is rooted at the workspace: its files may sit outside m.dir.
+        val unit_dir_rel = if is_listed: "." else: m.dir
+        val unit_fs_dir = if root == "" or root == ".": unit_dir_rel else: "{root}/{unit_dir_rel}"
         val unit_rows = rows_by_unit[entry.name]
+        # No per-family dynlibs: a shared library cannot drop one family's
+        # objects at link time, so a disallowed family fails closed.
+        if any_listed and req.allowed_families.len() > 0:
+            for urow in unit_rows:
+                val fam = library_unit_source_family_v1(_dynlib_strip_scv_snapshot_prefix_v1(root, urow.source_path))
+                if fam != "" and not req.allowed_families.contains(fam):
+                    return Err("LIBRARY_UNIT_FAMILY_DYNLIB_UNSUPPORTED: unit '{entry.name}' holds family '{fam}' which the target does not allow; use static-units")
         if is_simple_app and unit_rows.len() == 0:
             source_digest_by_unit[entry.name] = "empty-closure-unit-v1:" + entry.name
             iface_digest_by_unit[entry.name] = "empty-closure-iface-v1:" + entry.name
             continue
         val resolved_files = if is_simple_app:
-            _dynlib_closure_rel_files_for_unit_v1(root, m.dir, unit_rows)
+            _dynlib_closure_rel_files_for_unit_v1(root, unit_dir_rel, unit_rows)
+        elif is_listed:
+            listed.files_by_unit[entry.name]
+        elif any_listed:
+            library_unit_without_listed_v1(listed, m.dir, source_inventory_scan_resolve_v1(unit_fs_dir, m.includes, m.excludes))
         else:
             source_inventory_scan_resolve_v1(unit_fs_dir, m.includes, m.excludes)
         var dep_ifaces: [(text, text)] = []
@@ -1753,6 +1791,9 @@ pub fn library_unit_partition_and_package_closure_v1(
         for dep_name in ["simple-compiler", "simple-compiler-common", "simple-std"]:
             if iface_digest_by_unit.contains_key(dep_name) and iface_digest_by_unit[dep_name] != "":
                 app_dep_ifaces.push((dep_name, iface_digest_by_unit[dep_name]))
+        for le in plan:
+            if manifest_by_name.contains_key(le.name) and manifest_by_name[le.name].sources.len() > 0 and iface_digest_by_unit.contains_key(le.name):
+                app_dep_ifaces.push((le.name, iface_digest_by_unit[le.name]))
         var app_dep_dynlibs: [text] = []
         var app_rev = built_forward.len() - 1
         while app_rev >= 0:
@@ -2294,8 +2335,12 @@ pub fn library_unit_dynlib_build_project_v1(
             target_unit_name = m.name
     if target_unit_name == "":
         return Err("no target unit resolved at '{req.target_manifest_dir}'")
-    val sources_guard = library_unit_partition_sources_guard_v1(decls)
-    if sources_guard.is_err(): return Err(sources_guard.unwrap_err())
+    # Listed sources are packaged by the closure entry points only. This
+    # project build has no product caller, no Linux test and no family check,
+    # so it keeps refusing a closure with a listed unit.
+    for d in decls:
+        if d.sources.len() > 0:
+            return Err("LIBRARY_UNIT_SOURCES_UNSUPPORTED: unit '{d.name}' ({d.dir}) lists project.source_paths; library_unit_dynlib_build_project_v1 partitions by directory only")
     val plan = match library_unit_plan_v1(decls):
         case Ok(p): p
         case Err(e): return Err(e)
