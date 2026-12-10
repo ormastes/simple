@@ -145,7 +145,13 @@ fn mem_snapshot_mir_open_v1(shard_spec: text) -> bool:
     val path = if shard_spec == "": "{base}.mir" else: mem_snapshot_worker_path_v1(base, shard_spec)
     if path == "":
         return false
-    if _mem_snapshot_begin_at(path, false) < 0:
+    var rc = _mem_snapshot_begin_at(path, false, "mir")
+    if rc == -2:
+        # Same-N rerun (fork respawn after kill/OOM, orchestrator retry) finds the
+        # earlier run's file: keep both, never lose rows. Cleanup owner: the
+        # evidence consumer removes <file>, <file>.mir, <file>.shard*, <file>.*.p<pid>.
+        rc = _mem_snapshot_begin_at("{path}.p{getpid()}", false, "mir")
+    if rc < 0:
         eprint "mem snapshot MIR sink disabled: {mem_snapshot_begin_error()}"
         return false
     _mem_mir_sink = true
@@ -153,10 +159,15 @@ fn mem_snapshot_mir_open_v1(shard_spec: text) -> bool:
 
 # Terminal row + close for the MIR sink; true (no-op) when none was opened.
 fn mem_snapshot_mir_finish_v1() -> bool:
+    mem_snapshot_mir_finish_with_outcome_v1("mir-complete")
+
+# Also re-arms the lazy open (one MIR sink per phase run).
+fn mem_snapshot_mir_finish_with_outcome_v1(outcome: text) -> bool:
+    _mem_mir_tried = false
     if not _mem_mir_sink:
         return true
     _mem_mir_sink = false
-    mem_snapshot_finish_with_outcome("mir-complete")
+    mem_snapshot_finish_with_outcome(outcome)
 
 # Returns 0 when disabled, 1 when safely established, -2 when the target
 # already exists (O_EXCL / ERROR_FILE_EXISTS), and -1 on other fail-closed
@@ -166,7 +177,7 @@ fn mem_snapshot_mir_finish_v1() -> bool:
 fn mem_snapshot_begin() -> i64:
     _mem_snapshot_begin_at(env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? "", true)
 
-fn _mem_snapshot_begin_at(path: text, claim_spy: bool) -> i64:
+fn _mem_snapshot_begin_at(path: text, claim_spy: bool, phase: text = "hir") -> i64:
     if _mem_snapshot_fd >= 0:
         return -1
     if path == "":
@@ -187,7 +198,7 @@ fn _mem_snapshot_begin_at(path: text, claim_spy: bool) -> i64:
         return open_rc
     if claim_spy:
         _mem_spy_claim(env_get_opt("SIMPLE_SPY_TRACE_FILE") ?? "")
-    if not _snapshot_append("open", "hir", -1, "", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0):
+    if not _snapshot_append("open", phase, -1, "", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0):
         val _ = rt_mem_snapshot_close(_mem_snapshot_fd)
         _mem_snapshot_fd = -1
         _mem_spy_path = ""
@@ -290,7 +301,7 @@ pub fn mem_snapshot_begin_error() -> text:
         return "SIMPLE_MEM_SNAPSHOT_FILE already open in this process"
     return "SIMPLE_MEM_SNAPSHOT_FILE could not be established safely"
 
-export mem_snapshot_worker_path_v1, mem_snapshot_mir_open_v1, mem_snapshot_mir_finish_v1
+export mem_snapshot_worker_path_v1, mem_snapshot_mir_open_v1, mem_snapshot_mir_finish_v1, mem_snapshot_mir_finish_with_outcome_v1
 export mem_snapshot_begin, mem_snapshot_record, mem_snapshot_finish
 export mem_snapshot_record_promotion, mem_snapshot_spy_markers_v1
 export mem_snapshot_finish_with_outcome, mem_snapshot_abort
