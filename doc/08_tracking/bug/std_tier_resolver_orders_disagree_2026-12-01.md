@@ -194,6 +194,18 @@ __init__.spl` (numbered-compiler table). resolution.spl: fails. seed: a
 review trace of the ancestor climb stops at `src/compiler/__init__.spl`
 first; not executed.
 
+**E. `interpreter.backend` under `85.mdsoc` (1 line, found 2026-12-10).**
+
+| Importer | Spelling | closure (native) | seed | resolution.spl |
+|---|---|---|---|---|
+| `test/01_unit/compiler/backend/interpreter_backend_spec.spl:11` | `compiler.mdsoc.feature.codegen.backends.interpreter.backend` | `85.mdsoc/feature/codegen/backends/interpreter/backend.spl` | `85.mdsoc/feature/codegen/backends/interpreter/__init__.spl` (the package facade), then "does not export 'backend'", 0 executed | not traced |
+
+The spec keeps its old spelling `compiler.feature.codegen.backends.interpreter.backend`,
+which the seed resolves (13/13 pass) and the native closure resolver cannot
+find (Missing). Re-pointing it to the native spelling took the seed run to 0
+executed, so it was reverted on `work/closure-resolver-followups-20261210`.
+Either spelling is wrong for one resolver until they share one order.
+
 **Does it matter for Stage 3?** Yes for A and D. A self-hosted closure binds
 the 12 class-A lines to `src/compiler/__init__.spl`, so the importing unit
 depends on `c-api` and does not get the module it names; a seed-built stage

@@ -463,6 +463,12 @@ unresolved imports (row by row; a fixed one is stale and must be removed).
   facade defines, 2026-12-10). test/01_unit spellings the native resolver
   cannot find (`compiler.35.semantics.*`, `compiler.backend_plugin.*`) pass
   on the seed but are silently dropped from a self-hosted native closure.
+  Exception (seed/native disagree, 2026-12-10):
+  `compiler.mdsoc.feature.codegen.backends.interpreter.backend` resolves to
+  `85.mdsoc/.../interpreter/backend.spl` natively, but the seed binds the
+  `interpreter/__init__.spl` facade ("does not export 'backend'");
+  `interpreter_backend_spec` keeps the old spelling, which only the seed
+  finds. Filed in `std_tier_resolver_orders_disagree_2026-12-01.md` (class E).
 - Trap: `compiler.core` works only through the
   `module_numbered_compiler_candidates_v1` table; spell other layers
   layer-qualified (`compiler.backend.linker`, `compiler.common.*`,
