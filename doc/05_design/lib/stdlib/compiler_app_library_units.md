@@ -31,8 +31,7 @@ divides the two into **56 units**: 23 compiler units along the numbered
 layers (one of them, `c-scv`, reserved and empty until `scv` moves in, §7
 Q3), and 33 app units that group the 305 sub-app directories by domain.
 No unit holds more than 300 code modules. Today 49 of the 55 populated units sit in one cycle
-through 364 back-edge import lines (279, plus 85 that bind a root facade
-because their module is missing) and 59 compiler-to-app imports (§4). The
+through 279 back-edge import lines and 58 compiler-to-app imports (§4). The
 DAG exists only after those edges are cut.
 
 ## 1. What was measured
@@ -66,34 +65,32 @@ For one spelling the model tries:
 5. the dotted application table (`app.ui.render` is `src/app/ui.render`).
 
 When no step finds the spelling, the last segment is dropped and the steps
-run again (`use module.item`), down to one segment. A spelling whose module
-does not exist therefore binds the nearest package facade, often the root
-`src/app/__init__.spl` or `src/compiler/__init__.spl`: 92 lines do that
-(§4). `src/lib` targets are assigned to std units by the Stage 0 map
+run again (`use module.item`), down to one segment. Stripping that reaches
+a single-segment namespace facade (`src/app/__init__.spl`,
+`src/compiler/__init__.spl`, `src/lib/sdn/__init__.spl`) binds only when that
+facade names the dropped item; otherwise the spelling is unresolved
+(2026-12-10, `closure_resolver_stale_module_binds_root_facade_2026_12_10`).
+Before that fix 94 lines bound a root facade because their module was
+missing; 91 were re-pointed and 3 have no target anywhere (§8). `src/lib`
+targets are assigned to std units by the Stage 0 map
 (`check-lib-unit-graph.shs --emit-assignment`, added here; its own verdict is
 unchanged).
 
-The per-unit figures of §2 and §3 (ext, closure, levels, dependency table)
-were measured with the previous model of this checker (the `resolution.spl`
-order plus the seed's directory fallbacks). The switch changed the target of 378
-import lines (183 newly resolved, 182 retargeted, 13 no longer graphed): 85
-root-facade back edges (§4), 50 `compiler.core` lines that now
-resolve, 8 `compiler.mir_opt` lines that now bind `60.mir_opt` instead of the
-`src/lib` copy (§8), and retargets inside one unit or inside std. The
-cycle figure (49 of 55) and the real back edges (277 then; 279 now, one new
-from `liquid_showcase` and one through the followed `mcp_t32` symlink) were
-unchanged by it; the
-dependency table gained 8 pairs and lost 2.
+All figures in §1-§4 were re-measured on 2026-12-10 with this model, after
+the root-facade fix, on release `972e3804c63` plus the fix. Code counts use the
+loose facade rule and reproduce the previous table for every unit whose file
+set did not change. Closures follow `src/lib` -> `src/lib` edges but not std
+files that import compiler or app modules.
 
 | Fact | Value |
 |---|---|
 | `.spl` files | 8,034: compiler 3,005, app 5,029 (the task brief's 2,968 / 4,062 predate the Stage 1 moves) |
-| code files (not pure facades; loose facade rule of the std design) | 7,330 |
-| import lines | 34,785; 34,441 resolved |
-| unresolved | 122 (0.4%), ratcheted row by row (`compiler_app_unresolved_baseline.txt`) |
+| code files (not pure facades; loose facade rule of the std design) | 7,333 |
+| import lines | 34,785; 34,437 resolved |
+| unresolved | 126 (0.4%), ratcheted row by row (`compiler_app_unresolved_baseline.txt`) |
 | external | 222 lines into roots that are not units: `src/os` 168, `src/plugins` 43, `src/tooling` 5, `test` 4, `src/compositions` 2 |
-| cross-unit file edges between compiler/app units | 7,035 in 433 unit pairs |
-| edges into std units | 12,358 (compiler 2,825, app 9,533) |
+| cross-unit file edges between compiler/app units | 7,016 in 424 unit pairs |
+| edges into std units | 12,360 (compiler 2,825, app 9,535) |
 
 Candidate units before splitting, as files / code files:
 
@@ -138,63 +135,63 @@ longest match wins).
 
 | L | unit | files | code | ext | closure | back | up | main sources |
 |---|---|---|---|---|---|---|---|---|
-| 0 | `c-common` | 252 | 235 | 69 | 775 | 19 | 0 | 00.common/cache_contract 63, 00.common (root) 61, 00.common/assurance 28, 00.common/data 22, 00.common/structural_contracts 14, 00.common/cache 12, 00.common/diagnostics 10 +11 more |
-| 1 | `c-frontend` | 231 | 217 | 105 | 772 | 21 | 2 | 10.frontend/core 129, 10.frontend (root) 42, 10.frontend/desugar 12, 10.frontend/cache_artifact 11, 10.frontend/treesitter 8, 10.frontend/parser 6, 10.frontend/c_import 4 +6 more |
-| 2 | `c-blocks` | 45 | 38 | 21 | 290 | 0 | 0 | 15.blocks/blocks 41, 15.blocks (root) 4 |
-| 3 | `c-hir` | 144 | 134 | 95 | 526 | 30 | 0 | 20.hir/hir_lowering 62, 20.hir (root) 46, 20.hir/target_hir 12, 20.hir/inference 7, 20.hir/generated 6, 20.hir/exhaustiveness 5, 20.hir/archive 2 +2 more |
-| 4 | `c-traits` | 11 | 9 | 8 | 443 | 0 | 0 | 25.traits (root) 11 |
-| 5 | `c-types` | 73 | 63 | 34 | 526 | 6 | 0 | 30.types (root) 41, 30.types/type_infer 18, 30.types/type_system 4, 30.types/generic_subst 3, 30.types/_TypeLayout 3, 30.types/type_check 2, 30.types/units 2 |
-| 6 | `c-semantics` | 253 | 235 | 117 | 831 | 1 | 0 | 35.semantics/lint 96, 35.semantics (root) 59, 35.semantics/perf 27, 35.semantics/param_effects 15, 35.semantics/union_normalize 10, 35.semantics/perf_facts 9, 35.semantics/enum_contract 8 +7 more |
-| 7 | `c-mir` | 204 | 197 | 104 | 684 | 9 | 0 | 50.mir (root) 96, 50.mir/hwir 47, 50.mir/_MirLowering 34, 50.mir/_MirLoweringExpr 23, 50.mir/array_move 2, 50.mir/admission 1, 50.mir/mir 1 |
-| 8 | `c-borrow` | 17 | 15 | 14 | 461 | 0 | 0 | 55.borrow/borrow_check 12, 55.borrow/gc_analysis 5 |
-| 8 | `c-mir-opt` | 102 | 93 | 41 | 651 | 6 | 0 | 60.mir_opt/mir_opt 79, 60.mir_opt (root) 12, 60.mir_opt/hwir_opt 9, 60.mir_opt/_OptimizationPasses 2 |
-| 6 | `c-backend-linker` | 186 | 183 | 76 | 782 | 9 | 1 | 70.backend/linker 186 |
-| 9 | `c-backend` | 301 | 284 | 197 | 1768 | 10 | 1 | 70.backend/backend 226, 70.backend (root) 30, 70.backend/backend_plugin 19, 70.backend/lowering 6, 70.backend/processing 6, 70.backend/baremetal 5, 70.backend/irdsl 4 +3 more |
-| 10 | `c-driver-cache` | 216 | 207 | 237 | 1755 | 54 | 0 | 80.driver/cache 183, 80.driver/smf 14, 80.driver/action_graph 9, 80.driver/shb 7, 80.driver/sif 3 |
-| 11 | `c-driver-build` | 68 | 66 | 157 | 1491 | 19 | 0 | 80.driver/driver_build 68 |
-| 12 | `c-driver` | 274 | 257 | 535 | 1950 | 1 | 1 | 80.driver (root) 229, bootstrap_admission (root) 16, 80.driver/libver 8, 80.driver/watcher 7, kernel_plugin_adapter (root) 5, bootstrap_admission/signature_owner_diagnostic 4, 80.driver/backend 2 +2 more |
-| 11 | `c-mdsoc` | 163 | 121 | 14 | 604 | 0 | 0 | 85.mdsoc/feature 60, 85.mdsoc/transform 30, 85.mdsoc/types 15, 85.mdsoc/construct 12, 85.mdsoc (root) 11, 85.mdsoc/weaving 9, 85.mdsoc/adapters 7 +6 more |
-| 10 | `c-tools-gen` | 84 | 78 | 23 | 605 | 0 | 2 | 90.tools/sffi_gen 73, 90.tools/header_gen 7, 90.tools/ffi_gen 2, 90.tools/sffi_audit 2 |
-| 13 | `c-tools` | 251 | 231 | 221 | 2215 | 0 | 50 | 90.tools/lint 61, 90.tools/fix 44, 90.tools/verify 42, 90.tools/duplicate_check 24, 90.tools (root) 17, 90.tools/leak_check 13, 90.tools/stats 12 +7 more |
-| 11 | `c-interp` | 23 | 16 | 38 | 783 | 0 | 1 | 95.interp/interpreter 10, 95.interp/execution 6, 95.interp (root) 6, 95.interp/load_facade 1 |
-| 13 | `c-loader` | 89 | 79 | 86 | 1876 | 0 | 0 | 99.loader (root) 43, 99.loader/loader 22, 99.loader/completeness_seal 8, 99.loader/module_resolver 6, 99.loader/settlement 5, 99.loader/provider_admission 3, 99.loader/runtime 2 |
-| 10 | `c-api` | 5 | 0 | 5 | 441 | 0 | 0 | (root) 5 |
-| 13 | `c-fixtures` | 13 | 10 | 4 | 1507 | 0 | 0 | test (root) 7, test_pkg (root) 3, test_module (root) 2, (root) 1 |
-| 14 | `app-io` | 126 | 96 | 179 | 2143 | 23 | 0 | io 114, protocol 5, utils 5, common 1, i18n 1 |
-| 0 | `app-ui-render` | 27 | 24 | 18 | 901 | 7 | 0 | ui.render 23, ui.none 4 |
-| 15 | `app-ui` | 291 | 238 | 213 | 1359 | 2 | 0 | wm_compare 47, ui 42, ui.web 33, wm_compare_host 24, ui_showcase 19, gui_perf 17, ui.chromium 14 +21 more |
+| 0 | `c-common` | 252 | 235 | 69 | 743 | 19 | 0 | 00.common/cache_contract 63, 00.common (root) 61, 00.common/assurance 28, 00.common/data 22, 00.common/structural_contracts 14, 00.common/cache 12, 00.common/diagnostics 10 +11 more |
+| 1 | `c-frontend` | 231 | 217 | 105 | 758 | 21 | 2 | 10.frontend/core 129, 10.frontend (root) 42, 10.frontend/desugar 12, 10.frontend/cache_artifact 11, 10.frontend/treesitter 8, 10.frontend/parser 6, 10.frontend/c_import 4 +6 more |
+| 2 | `c-blocks` | 45 | 38 | 21 | 279 | 0 | 0 | 15.blocks/blocks 41, 15.blocks (root) 4 |
+| 3 | `c-hir` | 144 | 134 | 96 | 527 | 30 | 0 | 20.hir/hir_lowering 62, 20.hir (root) 46, 20.hir/target_hir 12, 20.hir/inference 7, 20.hir/generated 6, 20.hir/exhaustiveness 5, 20.hir/archive 2 +2 more |
+| 4 | `c-traits` | 11 | 9 | 8 | 444 | 0 | 0 | 25.traits (root) 11 |
+| 5 | `c-types` | 73 | 63 | 34 | 527 | 6 | 0 | 30.types (root) 41, 30.types/type_infer 18, 30.types/type_system 4, 30.types/generic_subst 3, 30.types/_TypeLayout 3, 30.types/type_check 2, 30.types/units 2 |
+| 6 | `c-semantics` | 253 | 235 | 117 | 823 | 1 | 0 | 35.semantics/lint 96, 35.semantics (root) 59, 35.semantics/perf 27, 35.semantics/param_effects 15, 35.semantics/union_normalize 10, 35.semantics/perf_facts 9, 35.semantics/enum_contract 8 +7 more |
+| 7 | `c-mir` | 204 | 197 | 104 | 680 | 9 | 0 | 50.mir (root) 96, 50.mir/hwir 47, 50.mir/_MirLowering 34, 50.mir/_MirLoweringExpr 23, 50.mir/array_move 2, 50.mir/admission 1, 50.mir/mir 1 |
+| 8 | `c-borrow` | 17 | 15 | 14 | 462 | 0 | 0 | 55.borrow/borrow_check 12, 55.borrow/gc_analysis 5 |
+| 8 | `c-mir-opt` | 102 | 93 | 39 | 645 | 6 | 0 | 60.mir_opt/mir_opt 79, 60.mir_opt (root) 12, 60.mir_opt/hwir_opt 9, 60.mir_opt/_OptimizationPasses 2 |
+| 6 | `c-backend-linker` | 186 | 183 | 77 | 793 | 9 | 1 | 70.backend/linker 186 |
+| 9 | `c-backend` | 301 | 284 | 197 | 1765 | 10 | 1 | 70.backend/backend 226, 70.backend (root) 30, 70.backend/backend_plugin 19, 70.backend/lowering 6, 70.backend/processing 6, 70.backend/baremetal 5, 70.backend/irdsl 4 +3 more |
+| 10 | `c-driver-cache` | 216 | 207 | 237 | 1681 | 54 | 0 | 80.driver/cache 183, 80.driver/smf 14, 80.driver/action_graph 9, 80.driver/shb 7, 80.driver/sif 3 |
+| 11 | `c-driver-build` | 68 | 66 | 157 | 1487 | 19 | 0 | 80.driver/driver_build 68 |
+| 12 | `c-driver` | 274 | 257 | 536 | 1921 | 1 | 1 | 80.driver (root) 229, bootstrap_admission (root) 16, 80.driver/libver 8, 80.driver/watcher 7, kernel_plugin_adapter (root) 5, bootstrap_admission/signature_owner_diagnostic 4, 80.driver/backend 2 +2 more |
+| 11 | `c-mdsoc` | 163 | 121 | 14 | 603 | 0 | 0 | 85.mdsoc/feature 60, 85.mdsoc/transform 30, 85.mdsoc/types 15, 85.mdsoc/construct 12, 85.mdsoc (root) 11, 85.mdsoc/weaving 9, 85.mdsoc/adapters 7 +6 more |
+| 10 | `c-tools-gen` | 84 | 78 | 23 | 611 | 0 | 2 | 90.tools/sffi_gen 73, 90.tools/header_gen 7, 90.tools/ffi_gen 2, 90.tools/sffi_audit 2 |
+| 13 | `c-tools` | 251 | 231 | 226 | 2219 | 0 | 50 | 90.tools/lint 61, 90.tools/fix 44, 90.tools/verify 42, 90.tools/duplicate_check 24, 90.tools (root) 17, 90.tools/leak_check 13, 90.tools/stats 12 +7 more |
+| 11 | `c-interp` | 23 | 16 | 38 | 789 | 0 | 1 | 95.interp/interpreter 10, 95.interp/execution 6, 95.interp (root) 6, 95.interp/load_facade 1 |
+| 13 | `c-loader` | 89 | 79 | 86 | 1846 | 0 | 0 | 99.loader (root) 43, 99.loader/loader 22, 99.loader/completeness_seal 8, 99.loader/module_resolver 6, 99.loader/settlement 5, 99.loader/provider_admission 3, 99.loader/runtime 2 |
+| 10 | `c-api` | 5 | 0 | 5 | 459 | 0 | 0 | (root) 5 |
+| 13 | `c-fixtures` | 13 | 10 | 5 | 1498 | 0 | 0 | test (root) 7, test_pkg (root) 3, test_module (root) 2, (root) 1 |
+| 14 | `app-io` | 126 | 96 | 180 | 2059 | 23 | 0 | io 114, protocol 5, utils 5, common 1, i18n 1 |
+| 15 | `app-ui-render` | 27 | 24 | 22 | 838 | 7 | 0 | ui.render 23, ui.none 4 |
+| 16 | `app-ui` | 293 | 240 | 222 | 1343 | 3 | 0 | wm_compare 47, ui 42, ui.web 33, wm_compare_host 24, ui_showcase 19, gui_perf 17, ui.chromium 14 +21 more |
 | 15 | `app-compile` | 139 | 130 | 105 | 1885 | 4 | 0 | compile 24, startup 21, compiler_perf 19, compiler_entrypoint 15, desugar 14, optimize 12, compiler_schema 10 +13 more |
-| 15 | `app-ffi-gen` | 56 | 54 | 7 | 216 | 0 | 0 | ffi_gen.specs 41, ffi_gen 10, wrapper_gen 3, ffi_gen.templates 1, sffi_gen.templates 1 |
-| 15 | `app-scv` | 88 | 87 | 139 | 1973 | 0 | 0 | scv 79, jj 7, vcs 2 |
-| 15 | `app-debug` | 294 | 251 | 66 | 567 | 0 | 0 | debug 293, (root) 1 |
-| 16 | `app-test-runner` | 423 | 287 | 200 | 1628 | 4 | 0 | test_runner 269, test_runner_new 89, test_daemon 36, gpu_lane 17, test_audit 5, (root) 4, remote_test 2 +1 more |
-| 17 | `app-spipe` | 201 | 175 | 135 | 2198 | 6 | 0 | spipe 42, traceability 40, spipe_knowledge_provider 39, doc_coverage 31, spipe_docgen 18, doc 15, feature_doc 8 +5 more |
-| 18 | `app-tracking` | 48 | 46 | 39 | 1886 | 0 | 0 | stats 21, bug 11, query_error_pattern_gen 6, bug_resolve 3, bug_add 1, bug_closure_check 1, bug_gen 1 +4 more |
-| 17 | `app-os` | 73 | 70 | 91 | 2035 | 0 | 0 | itf 26, nvme_spec_import 8, simpleos_gpu_host 6, hal_provider 5, isa_registry 3, qemu 3, sim 3 +15 more |
-| 17 | `app-dap` | 158 | 131 | 101 | 1989 | 1 | 0 | dap 65, mcpgdb 24, debug_broker 22, cli_debug 17, leak_check 8, leak_finder 8, counterpart 6 +4 more |
-| 15 | `app-lint` | 65 | 57 | 104 | 2174 | 1 | 0 | verify 17, check 16, lint 14, audit 5, any_audit 4, fix 2, ponytail 2 +5 more |
+| 15 | `app-ffi-gen` | 56 | 54 | 16 | 238 | 0 | 0 | ffi_gen.specs 41, ffi_gen 10, wrapper_gen 3, ffi_gen.templates 1, sffi_gen.templates 1 |
+| 15 | `app-scv` | 88 | 87 | 139 | 1956 | 0 | 0 | scv 79, jj 7, vcs 2 |
+| 15 | `app-debug` | 294 | 251 | 67 | 921 | 0 | 0 | debug 293, (root) 1 |
+| 16 | `app-test-runner` | 423 | 287 | 200 | 1538 | 4 | 0 | test_runner 269, test_runner_new 89, test_daemon 36, gpu_lane 17, test_audit 5, (root) 4, remote_test 2 +1 more |
+| 17 | `app-spipe` | 201 | 175 | 135 | 2124 | 6 | 0 | spipe 42, traceability 40, spipe_knowledge_provider 39, doc_coverage 31, spipe_docgen 18, doc 15, feature_doc 8 +5 more |
+| 18 | `app-tracking` | 48 | 46 | 39 | 1787 | 0 | 0 | stats 21, bug 11, query_error_pattern_gen 6, bug_resolve 3, bug_add 1, bug_closure_check 1, bug_gen 1 +4 more |
+| 17 | `app-os` | 73 | 70 | 91 | 2098 | 0 | 0 | itf 26, nvme_spec_import 8, simpleos_gpu_host 6, hal_provider 5, isa_registry 3, qemu 3, sim 3 +15 more |
+| 17 | `app-dap` | 158 | 131 | 105 | 2004 | 2 | 0 | dap 65, mcpgdb 24, debug_broker 22, cli_debug 17, leak_check 8, leak_finder 8, counterpart 6 +4 more |
+| 16 | `app-lint` | 65 | 57 | 104 | 2156 | 1 | 0 | verify 17, check 16, lint 14, audit 5, any_audit 4, fix 2, ponytail 2 +5 more |
 | 0 | `app-caret-commands` | 214 | 213 | 0 | 214 | 0 | 0 | llm_caret/claude_full/commands 214 |
 | 0 | `app-caret-components` | 250 | 250 | 2 | 252 | 2 | 0 | llm_caret/claude_full/components 250 |
-| 15 | `app-caret-core` | 296 | 296 | 23 | 469 | 0 | 0 | llm_caret/claude_full/utils 146, llm_caret/claude_full/bridge 31, llm_caret/claude_full/tools 28, llm_caret/claude_full/cli 19, llm_caret/claude_full/ink 18, llm_caret/claude_full/services 16, llm_caret/claude_full/constants 11 +12 more |
-| 19 | `app-build` | 230 | 225 | 141 | 2542 | 4 | 0 | build 150, sj 13, sj_daemon 13, toolingd 10, cache_gateway 7, _cg 7, depgraph 5 +12 more |
-| 19 | `app-bootstrap` | 114 | 113 | 164 | 2058 | 5 | 0 | bootstrap_builder 67, buildrunner 44, bootstrap_adhoc 3 |
-| 18 | `app-mcp` | 219 | 181 | 125 | 1366 | 7 | 0 | mcp 212, serial_mcp 3, spipe_mcp 2, llm_diag_hook 1, t32_mcp_server 1 |
-| 19 | `app-llm` | 32 | 31 | 47 | 596 | 0 | 0 | llm_runtime 14, slop 11, lms 2, svllm_pack 2, brief 1, llm_process_gen 1, lms_simple 1 |
-| 20 | `app-orchestrator` | 80 | 76 | 173 | 2500 | 5 | 0 | orchestrator 47, simple_process_manager 14, provider_cli 5, daemon 2, macos_sandbox_worker 2, macos_xpc_bundle 2, proton_session_plan 1 +7 more |
-| 15 | `app-servers` | 11 | 11 | 35 | 338 | 1 | 0 | mail_server 3, postgres_mimic_server 3, mail_credentials 1, redis_server 1, saml 1, ssecd 1, ssod 1 |
-| 20 | `app-web` | 268 | 256 | 242 | 3186 | 6 | 0 | devhub 83, llm_dashboard 65, browser 28, portal 23, dashboard 18, dev_server 13, hosted_apps 9 +7 more |
-| 21 | `app-pkg` | 165 | 163 | 112 | 2097 | 0 | 0 | pkg 83, spm 26, release 24, package 8, package.registry 8, domain_packs 3, slang_pack 3 +9 more |
-| 0 | `app-enterprise` | 38 | 38 | 36 | 305 | 0 | 0 | enterprise 28, enterprise_store_app 10 |
-| 16 | `app-game` | 30 | 30 | 78 | 753 | 0 | 0 | sfm_samples 11, game 7, simple_lab 6, game.breakout 2, game.rollball 1, model3d 1, spritesheet 1 +1 more |
-| 17 | `app-interpreter` | 107 | 93 | 41 | 1877 | 0 | 0 | interpreter 98, jupyter_kernel 5, repl 3, js 1 |
-| 22 | `app-tools` | 36 | 34 | 58 | 1964 | 0 | 0 | mem 4, perf 3, profiling 3, sdn 3, diff 2, env 2, item5_perf 2 +12 more |
-| 23 | `app-test` | 193 | 186 | 241 | 2853 | 0 | 0 | test 115, zz_repro_classreg 17, sspec_maintain 16, spec_to_spipe 11, play 10, browser_qual 3, replay 3 +14 more |
-| 24 | `app-cli` | 195 | 187 | 639 | 4333 | 9 | 0 | cli 170, tools 7, plugin 4, (root) 4, cli_composition 2, info 2, dev 1 +5 more |
-| 25 | `app-caret` | 191 | 184 | 173 | 1805 | 5 | 0 | llm_caret 76, llm_caret/messaging 61, llm_caret/workbench 31, llm_caret/observer 10, llm_caret/auth 7, llm_caret/a2ui 6 |
-| 26 | `app-office` | 139 | 139 | 93 | 806 | 0 | 0 | office 123, image_to_markdown 9, md_diagram_update 4, diagram 2, office_cli 1 |
-| 27 | `app-ide` | 229 | 210 | 220 | 1633 | 0 | 0 | lsp 104, editor 45, ide 22, svim 21, simple_lsp_mcp 16, vscode_extension 12, md_lsp 6 +3 more |
+| 15 | `app-caret-core` | 296 | 296 | 23 | 455 | 0 | 0 | llm_caret/claude_full/utils 146, llm_caret/claude_full/bridge 31, llm_caret/claude_full/tools 28, llm_caret/claude_full/cli 19, llm_caret/claude_full/ink 18, llm_caret/claude_full/services 16, llm_caret/claude_full/constants 11 +12 more |
+| 19 | `app-build` | 230 | 225 | 142 | 2473 | 4 | 0 | build 150, sj 13, sj_daemon 13, toolingd 10, cache_gateway 7, _cg 7, depgraph 5 +12 more |
+| 19 | `app-bootstrap` | 114 | 113 | 164 | 1986 | 5 | 0 | bootstrap_builder 67, buildrunner 44, bootstrap_adhoc 3 |
+| 18 | `app-mcp` | 219 | 181 | 128 | 1322 | 7 | 0 | mcp 212, serial_mcp 3, spipe_mcp 2, llm_diag_hook 1, t32_mcp_server 1 |
+| 19 | `app-llm` | 32 | 31 | 47 | 651 | 0 | 0 | llm_runtime 14, slop 11, lms 2, svllm_pack 2, brief 1, llm_process_gen 1, lms_simple 1 |
+| 20 | `app-orchestrator` | 80 | 76 | 173 | 2449 | 5 | 0 | orchestrator 47, simple_process_manager 14, provider_cli 5, daemon 2, macos_sandbox_worker 2, macos_xpc_bundle 2, proton_session_plan 1 +7 more |
+| 15 | `app-servers` | 11 | 11 | 35 | 243 | 1 | 0 | mail_server 3, postgres_mimic_server 3, mail_credentials 1, redis_server 1, saml 1, ssecd 1, ssod 1 |
+| 20 | `app-web` | 268 | 256 | 250 | 3219 | 6 | 0 | devhub 83, llm_dashboard 65, browser 28, portal 23, dashboard 18, dev_server 13, hosted_apps 9 +7 more |
+| 21 | `app-pkg` | 166 | 164 | 112 | 2018 | 0 | 0 | pkg 83, spm 26, release 24, package 8, package.registry 8, domain_packs 3, slang_pack 3 +9 more |
+| 0 | `app-enterprise` | 38 | 38 | 36 | 203 | 0 | 0 | enterprise 28, enterprise_store_app 10 |
+| 17 | `app-game` | 30 | 30 | 78 | 663 | 0 | 0 | sfm_samples 11, game 7, simple_lab 6, game.breakout 2, game.rollball 1, model3d 1, spritesheet 1 +1 more |
+| 18 | `app-interpreter` | 107 | 93 | 39 | 1890 | 0 | 0 | interpreter 98, jupyter_kernel 5, repl 3, js 1 |
+| 22 | `app-tools` | 36 | 34 | 59 | 1906 | 0 | 0 | mem 4, perf 3, profiling 3, sdn 3, diff 2, env 2, item5_perf 2 +12 more |
+| 23 | `app-test` | 193 | 186 | 241 | 2864 | 0 | 0 | test 115, zz_repro_classreg 17, sspec_maintain 16, spec_to_spipe 11, play 10, browser_qual 3, replay 3 +14 more |
+| 24 | `app-cli` | 195 | 187 | 643 | 4369 | 9 | 0 | cli 170, tools 7, plugin 4, (root) 4, cli_composition 2, info 2, dev 1 +5 more |
+| 25 | `app-caret` | 191 | 184 | 173 | 1783 | 5 | 0 | llm_caret 76, llm_caret/messaging 61, llm_caret/workbench 31, llm_caret/observer 10, llm_caret/auth 7, llm_caret/a2ui 6 |
+| 26 | `app-office` | 139 | 139 | 95 | 829 | 0 | 0 | office 123, image_to_markdown 9, md_diagram_update 4, diagram 2, office_cli 1 |
+| 27 | `app-ide` | 229 | 210 | 222 | 1709 | 0 | 0 | lsp 104, editor 45, ide 22, svim 21, simple_lsp_mcp 16, vscode_extension 12, md_lsp 6 +3 more |
 
-Totals (previous resolver model, before `liquid_showcase`): 8,031 files, 7,330 code, 55 populated units (plus empty `c-scv`), 28 levels (L0-L27).
+Totals: 8,034 files, 7,333 code, 55 populated units (plus empty `c-scv`), 28 levels (L0-L27).
 
 Grouping notes:
 
@@ -302,12 +299,12 @@ The proxy is the std design's: about **339 modules** in one worker at
   `app-test-runner` 423. Of the latter, 136 are facades from the moved
   `test_runner` tiers.
 - **Closure.** Today, without interface-only reading, a unit compile holds its
-  closure: 214 modules (`app-caret-commands`) to 4,333 (`app-cli`). Six units
-  have a closure under 339: `c-blocks` 290, `app-ffi-gen` 216,
-  `app-caret-commands` 214, `app-caret-components` 252, `app-enterprise` 305
-  and `app-servers` 338.
-- **Back edges inflate closures.** `c-common`'s closure is 1,544 because its
-  19 back edges reach the layers above it (`10.frontend`, `15.blocks`, `20.hir`,
+  closure: 203 modules (`app-enterprise`) to 4,369 (`app-cli`). Six units
+  have a closure under 339: `c-blocks` 279, `app-ffi-gen` 238,
+  `app-caret-commands` 214, `app-caret-components` 252, `app-enterprise` 203
+  and `app-servers` 243.
+- **Back edges inflate closures.** `c-common`'s closure of 743 modules
+  includes the layers above it, reached through its 19 back edges (`10.frontend`, `15.blocks`, `20.hir`,
   `30.types`, `70.backend`, ...).
 - **Same prerequisites as std.** None of the per-unit numbers above is a
   memory claim until the compiler provides interface-only reading, one
@@ -318,68 +315,68 @@ The proxy is the std design's: about **339 modules** in one worker at
 
 The direct dependencies of each unit, after the back edges and compiler-to-app
 imports are removed. These are the `project.dependencies` of each manifest,
-std units included. `compiler_app_unit_deps.txt` holds them as 1,032 rows: 349
-compiler/app pairs and 683 std pairs; 189 of them rest on a single import line. The checker fails on a pair that is not
+std units included. `compiler_app_unit_deps.txt` holds them as 1,029 rows: 347
+compiler/app pairs and 682 std pairs; 185 of them rest on a single import line. The checker fails on a pair that is not
 listed, the same rule `LIBRARY_UNIT_IMPORT_UNDECLARED` (#15905) applies to a
 unit with a source list.
-The per-unit table below was measured with the previous resolver model; the
-switch added 8 compiler/app pairs and removed 2 (§1).
+The root-facade fix (§1) removed the five `-> c-api` pairs that only stale
+spellings created and added the three real ones they hid (`app-debug -> c-backend-linker`, `app-ffi-gen -> c-tools-gen`, `app-tools -> c-loader`).
 
 | unit | depends on (compiler / app) | std units (count: names, `std-` omitted) |
 |---|---|---|
 | `c-common` | - | 13: async, core, crypto, diagnostics, encoding, exec, io-fs, io-sffi, orch-contracts, rt-base, scv, spec, structural |
 | `c-frontend` | c-common | 11: core, crypto, diagnostics, encoding, host-adapters, io-fs, io-sffi, rt-base, sosix, spec, structural |
-| `c-blocks` | c-common, c-frontend | 7: core, crypto, database-store, diagnostics, encoding, io-fs, rt-base |
+| `c-blocks` | c-common, c-frontend | 7: core, crypto, database-store, diagnostics, encoding, io-fs, io-sffi |
 | `c-hir` | c-common, c-frontend, c-blocks | 7: core, crypto, encoding, io-fs, io-sffi, orch-contracts, rt-base |
 | `c-traits` | c-common, c-frontend, c-hir | 0: - |
 | `c-types` | c-common, c-frontend, c-hir, c-traits | 3: core, io-sffi, rt-base |
 | `c-semantics` | c-common, c-frontend, c-hir, c-traits, c-types | 9: core, crypto, encoding, io-fs, io-sffi, package, processing, rt-base, structural |
 | `c-mir` | c-common, c-frontend, c-blocks, c-hir, c-types, c-semantics | 7: core, crypto, encoding, hardware-rtl, io-sffi, rt-base, spec |
 | `c-borrow` | c-common, c-hir, c-semantics, c-mir | 1: rt-base |
-| `c-mir-opt` | c-common, c-frontend, c-hir, c-types, c-semantics, c-mir | 6: core, crypto, encoding, hardware-rtl, rt-base, structural |
+| `c-mir-opt` | c-common, c-frontend, c-hir, c-types, c-semantics, c-mir | 7: core, crypto, encoding, hardware-rtl, io-sffi, rt-base, structural |
 | `c-backend-linker` | c-common, c-hir, c-traits, c-types | 14: async, compress, core, crypto, diagnostics, encoding, exec, gpu, host-adapters, io-fs, io-sffi, rt-base, spec, structural |
 | `c-backend` | c-common, c-frontend, c-hir, c-types, c-semantics, c-mir, c-borrow, c-mir-opt, c-backend-linker | 16: async, core, crypto, diagnostics, encoding, exec, gpu, hardware-rtl, host-adapters, io-fs, io-sffi, processing, rt-base, sosix, structural, ui-toolkit |
 | `c-driver-cache` | c-common, c-frontend, c-hir, c-types, c-semantics, c-mir, c-backend-linker, c-backend | 15: async, core, crypto, database-sql, encoding, exec, host-adapters, io-fs, io-sffi, orch-contracts, orchestration, rt-base, scv, sosix, structural |
 | `c-driver-build` | c-common, c-frontend, c-hir, c-mir, c-mir-opt, c-backend-linker, c-backend, c-driver-cache | 12: async, core, crypto, encoding, host-adapters, io-fs, io-sffi, orch-contracts, rt-base, scv, sosix, structural |
 | `c-driver` | c-common, c-frontend, c-hir, c-traits, c-types, c-semantics, c-mir, c-borrow, c-mir-opt, c-backend-linker, c-backend, c-driver-cache, c-driver-build | 23: appfw, async, core, crypto, database-store, diagnostics, encoding, exec, gpu, hardware-rtl, host-adapters, io-fs, io-sffi, mcp, orch-contracts, processing, render2d, rt-base, scv, sosix, spec, structural, tooling |
-| `c-mdsoc` | c-common, c-frontend, c-hir, c-mir, c-mir-opt, c-backend, c-driver-cache | 2: crypto, rt-base |
-| `c-tools-gen` | c-common, c-frontend, c-hir, c-types, c-semantics, c-mir, c-backend | 4: core, io-fs, io-sffi, rt-base |
+| `c-mdsoc` | c-common, c-frontend, c-hir, c-mir, c-mir-opt, c-backend, c-driver-cache | 2: crypto, io-sffi |
+| `c-tools-gen` | c-common, c-frontend, c-hir, c-types, c-semantics, c-mir, c-backend | 3: core, io-fs, io-sffi |
 | `c-tools` | c-common, c-frontend, c-blocks, c-hir, c-types, c-semantics, c-mir, c-mir-opt, c-backend, c-driver-cache, c-driver, c-tools-gen | 14: core, crypto, database-store, diagnostics, encoding, host-adapters, io-fs, io-sffi, rt-base, spec, structural, tooling, traceability, ui-toolkit |
 | `c-interp` | c-common, c-hir, c-mir, c-mir-opt, c-backend, c-driver-cache | 7: core, crypto, diagnostics, exec, io-fs, io-sffi, rt-base |
 | `c-loader` | c-common, c-frontend, c-hir, c-backend-linker, c-backend, c-driver-cache, c-driver | 10: compress, core, crypto, editor, encoding, exec, io-fs, io-sffi, rt-base, structural |
 | `c-api` | c-common, c-frontend, c-backend | 0: - |
-| `c-fixtures` | c-frontend, c-driver | 1: io-fs |
+| `c-fixtures` | c-frontend, c-backend-linker, c-driver | 1: io-fs |
 | `app-io` | c-common, c-frontend, c-hir, c-semantics, c-mir-opt, c-backend-linker, c-backend, c-driver-build, c-driver, c-tools, c-loader | 16: core, crypto, database-sql, database-store, diagnostics, encoding, exec, host-adapters, io-fs, io-sffi, render2d, rt-base, scv, sosix, spec, tooling |
-| `app-ui-render` | - | 5: core, io-sffi, rt-base, ui-model, ui-toolkit |
+| `app-ui-render` | app-io | 4: core, io-sffi, ui-model, ui-toolkit |
 | `app-ui` | c-backend, app-io, app-ui-render | 20: async, core, crypto, database-sql, diagnostics, encoding, gpu, io-fs, io-sffi, media, net, render2d, rt-base, security, skia, tooling, ui-model, ui-shell, ui-toolkit, web |
 | `app-compile` | c-common, c-frontend, c-hir, c-mir, c-mir-opt, c-backend-linker, c-backend, c-driver-cache, c-driver-build, c-driver, c-interp, c-loader, app-io | 13: async, core, crypto, diagnostics, encoding, exec, io-fs, io-sffi, rt-base, scv, structural, tooling, ui-toolkit |
-| `app-ffi-gen` | app-io | 5: core, io-fs, rt-base, spec, tooling |
+| `app-ffi-gen` | c-tools-gen, app-io | 5: core, io-fs, io-sffi, spec, tooling |
 | `app-scv` | app-io | 11: core, crypto, database-store, encoding, http, io-fs, io-sffi, rt-base, scv, tooling, traceability |
-| `app-debug` | c-backend-linker, app-io | 13: baremetal, core, crypto, debug, encoding, exec, hardware-rtl, io-sffi, net, orch-contracts, rt-base, spec, test-replay |
+| `app-debug` | c-frontend, c-backend-linker, app-io | 13: baremetal, core, crypto, debug, encoding, exec, hardware-rtl, io-sffi, net, orch-contracts, rt-base, spec, test-replay |
 | `app-test-runner` | c-common, c-frontend, c-hir, c-mir, c-driver-cache, c-driver, app-io, app-debug | 28: async, baremetal, core, crypto, database-sql, debug, diagnostics, encoding, exec, gpu, host-adapters, io-fs, io-sffi, lsp, mcp, orch-contracts, package, render2d, rt-base, scv, sosix, spec, structural, test-runner, tooling, traceability, ui-model, ui-shell |
-| `app-spipe` | c-common, c-frontend, c-semantics, app-io, app-test-runner | 14: core, crypto, database-sql, database-store, encoding, io-fs, io-sffi, mcp, net, rt-base, spec, tooling, traceability, ui-toolkit |
+| `app-spipe` | c-common, c-frontend, c-semantics, app-io, app-test-runner | 13: core, crypto, database-sql, database-store, encoding, io-fs, io-sffi, mcp, net, spec, tooling, traceability, ui-toolkit |
 | `app-tracking` | c-tools, app-io, app-ui-render, app-test-runner, app-spipe | 12: core, crypto, database-sql, encoding, io-fs, io-sffi, orch-contracts, package, rt-base, sosix, tooling, traceability |
 | `app-os` | c-frontend, c-hir, c-mir, c-backend, c-driver, app-io, app-ui-render, app-test-runner | 22: baremetal, core, crypto, encoding, engine-core, game, gpu, hardware-rtl, http, io-fs, io-sffi, media, orch-contracts, processing, render2d, rt-base, security, sosix, structural, test-replay, tooling, ui-toolkit |
 | `app-dap` | c-hir, c-backend, c-tools, app-io, app-ui-render, app-debug, app-test-runner | 16: core, crypto, debug, diagnostics, encoding, hardware-rtl, host-adapters, io-fs, io-sffi, lsp, mcp, orch-contracts, rt-base, spec, tooling, ui-toolkit |
 | `app-lint` | c-common, c-frontend, c-hir, c-semantics, c-mir, c-backend, c-tools, c-loader, app-io, app-ui-render | 9: core, crypto, database-sql, encoding, io-fs, io-sffi, rt-base, tooling, ui-toolkit |
 | `app-caret-commands` | - | 0: - |
 | `app-caret-components` | - | 0: - |
-| `app-caret-core` | app-io, app-caret-commands, app-caret-components | 4: core, crypto, encoding, rt-base |
+| `app-caret-core` | app-io, app-caret-commands, app-caret-components | 4: core, crypto, encoding, io-sffi |
 | `app-build` | c-common, c-hir, c-types, c-mir, c-backend, c-driver-cache, c-driver-build, c-driver, app-io, app-ui-render, app-tracking | 19: async, container, core, crypto, database-store, diagnostics, encoding, host-adapters, io-fs, io-sffi, mcp, orch-contracts, orchestration, processing, rt-base, scv, sosix, structural, tooling |
 | `app-bootstrap` | c-common, c-frontend, c-hir, c-backend-linker, c-driver-cache, c-driver-build, c-driver, c-loader, app-io, app-compile, app-test-runner, app-tracking | 15: async, core, crypto, diagnostics, encoding, host-adapters, io-fs, io-sffi, mcp, orch-contracts, package, rt-base, scv, sosix, traceability |
 | `app-mcp` | c-common, c-frontend, app-io, app-debug, app-test-runner, app-spipe, app-lint | 20: core, crypto, database-sql, database-store, debug, diagnostics, encoding, io-fs, io-sffi, mcp, orch-contracts, orchestration, rt-base, security, sosix, spec, tooling, traceability, ui-model, ui-shell |
-| `app-llm` | app-io, app-ui-render, app-spipe, app-mcp | 13: core, diagnostics, encoding, gpu, io-fs, io-sffi, ml, render2d, rt-base, tooling, traceability, ui-model, ui-toolkit |
+| `app-llm` | app-io, app-ui-render, app-spipe, app-mcp | 12: core, diagnostics, encoding, gpu, io-fs, io-sffi, ml, render2d, tooling, traceability, ui-model, ui-toolkit |
 | `app-orchestrator` | c-common, c-backend-linker, c-driver, app-io, app-dap, app-bootstrap | 17: container, core, crypto, encoding, host-adapters, io-fs, io-sffi, mcp, orch-contracts, orchestration, package, rt-base, security, sosix, structural, tooling, wine |
 | `app-servers` | app-io | 12: auth, core, crypto, database-sql, encoding, io-sffi, messaging, rt-base, security, structural, tooling, ui-shell |
 | `app-web` | app-io, app-ui-render, app-ui, app-scv, app-spipe, app-lint, app-build, app-mcp, app-llm, app-servers | 27: compress, core, crypto, database-sql, encoding, gpu, host-adapters, http, io-fs, io-sffi, mcp, media, net, orch-contracts, render2d, rt-base, scv, security, skia, sosix, structural, tooling, traceability, ui-model, ui-shell, ui-toolkit, web |
 | `app-pkg` | c-common, c-loader, app-io, app-web | 16: compress, core, crypto, database-store, encoding, enterprise, gpu, host-adapters, http, io-fs, io-sffi, package, rt-base, tooling, ui-model, web |
 | `app-enterprise` | - | 5: core, enterprise, http, io-sffi, net |
-| `app-game` | app-io, app-ui | 19: core, crypto, debug, encoding, engine-physics, engine-render, game, http, io-fs, io-sffi, lsp, media, orch-contracts, render2d, render3d, rt-base, tooling, ui-model, ui-toolkit |
+| `app-game` | app-io, app-ui | 18: core, crypto, debug, encoding, engine-physics, engine-render, game, http, io-fs, io-sffi, lsp, media, orch-contracts, render2d, render3d, tooling, ui-model, ui-toolkit |
 | `app-interpreter` | c-frontend, c-types, app-io, app-ui-render, app-game | 11: core, diagnostics, exec, io-fs, io-sffi, lsp, rt-base, spec, structural, tooling, web |
 | `app-tools` | c-semantics, c-loader, app-io, app-ui-render, app-test-runner, app-pkg | 14: core, crypto, database-sql, diagnostics, encoding, gpu, io-fs, io-sffi, rt-base, sosix, spec, tooling, ui-model, ui-toolkit |
 | `app-test` | c-common, c-frontend, c-hir, c-driver-cache, c-driver, app-io, app-ui-render, app-ui, app-compile, app-test-runner, app-spipe, app-os, app-web, app-tools | 35: async, container, core, crypto, diagnostics, encoding, exec, gpu, host-adapters, http, io-fs, io-sffi, mcp, media, ml, net, orch-contracts, package, processing, render2d, render3d, rt-base, scv, security, skia, sosix, spec, structural, test-replay, tooling, traceability, ui-model, ui-shell, ui-toolkit, web |
-| `app-cli` | c-common, c-frontend, c-blocks, c-hir, c-types, c-semantics, c-mir, c-borrow, c-backend-linker, c-backend, c-driver-cache, c-driver-build, c-driver, c-mdsoc, c-tools, c-interp, c-loader, app-io, app-ui-render, app-ui, app-compile, app-scv, app-debug, app-test-runner, app-spipe, app-tracking, app-dap, app-lint, app-build, app-bootstrap, app-orchestrator, app-web, app-pkg, app-test | 27: async, baremetal, compress, core, crypto, database-sql, database-store, diagnostics, encoding, exec, gpu, hardware-rtl, host-adapters, io-fs, io-sffi, orch-contracts, processing, rt-base, scv, security, sosix, spec, structural, test-replay, tooling, ui-model, ui-toolkit |
-| `app-caret` | c-semantics, app-io, app-ui, app-spipe, app-caret-core, app-orchestrator, app-web, app-cli | 29: async, container, core, crypto, database-sql, diagnostics, editor, encoding, gpu, host-adapters, http, io-fs, io-sffi, mcp, messaging, orch-contracts, orchestration, render2d, rt-base, security, sosix, structural, test-runner, tooling, traceability, ui-model, ui-shell, ui-toolkit, web |
+| `app-cli` | c-common, c-frontend, c-blocks, c-hir, c-types, c-semantics, c-mir, c-borrow, c-mir-opt, c-backend-linker, c-backend, c-driver-cache, c-driver-build, c-driver, c-mdsoc, c-tools, c-interp, c-loader, app-io, app-ui-render, app-ui, app-compile, app-scv, app-debug, app-test-runner, app-spipe, app-tracking, app-dap, app-lint, app-build, app-bootstrap, app-orchestrator, app-web, app-pkg, app-test | 27: async, baremetal, compress, core, crypto, database-sql, database-store, diagnostics, encoding, exec, gpu, hardware-rtl, host-adapters, io-fs, io-sffi, orch-contracts, processing, rt-base, scv, security, sosix, spec, structural, test-replay, tooling, ui-model, ui-toolkit |
+| `app-caret` | c-semantics, app-io, app-ui, app-spipe, app-caret-core, app-orchestrator, app-web, app-cli | 28: container, core, crypto, database-sql, diagnostics, editor, encoding, gpu, host-adapters, http, io-fs, io-sffi, mcp, messaging, orch-contracts, orchestration, render2d, rt-base, security, sosix, structural, test-runner, tooling, traceability, ui-model, ui-shell, ui-toolkit, web |
 | `app-office` | app-io, app-ui-render, app-ui, app-cli, app-caret | 17: async, compress, core, crypto, editor, encoding, gpu, io-fs, io-sffi, media, ml, render2d, rt-base, tooling, ui-model, ui-toolkit, web |
 | `app-ide` | c-common, c-frontend, c-blocks, c-semantics, c-tools, c-api, app-io, app-ui-render, app-ui, app-spipe, app-build, app-bootstrap, app-servers, app-cli, app-caret, app-office | 21: auth, core, crypto, database-store, diagnostics, editor, encoding, gpu, http, io-fs, io-sffi, render2d, rt-base, scv, skia, sosix, tooling, traceability, ui-model, ui-shell, ui-toolkit |
 
@@ -400,12 +397,12 @@ The files behind them are still under `src/lib` at the measured tip
 
 | Measure | Value |
 |---|---|
-| back edges (import to a later unit on the same side) | 364 lines in 76 unit pairs: compiler 191, app 173. Of these, 85 (compiler 6, app 79; 67 of them `app-ffi-gen -> app-cli`) bind a root facade, `src/app/__init__.spl` or `src/compiler/__init__.spl`, because the module they name is missing. The other 279 (compiler 185, app 94; 70 pairs) are real; two are new since the first measurement: `liquid_showcase/capture_all_suite.spl -> app.cli.theme_sync` and `cli_debug/debug_owner_main_v1.spl -> app.mcp_t32.worker_port_live` (through the `src/app/mcp_t32` symlink) |
-| compiler -> app imports (upward) | 59 lines (one, `90.tools/ffi_gen/specs/perf.spl`, binds `src/app/__init__.spl`) |
-| files holding a back edge / files targeted | 242 / 150 (real back edges only: 188 / 148) |
+| back edges (import to a later unit on the same side) | 279 lines in 70 unit pairs: compiler 185, app 94. Two are new since the first measurement: `liquid_showcase/capture_all_suite.spl -> app.cli.theme_sync` and `cli_debug/debug_owner_main_v1.spl -> app.mcp_t32.worker_port_live` (through the `src/app/mcp_t32` symlink). Before the root-facade fix (§1) 85 more lines (67 of them `app-ffi-gen -> app-cli`) bound `src/app/__init__.spl` or `src/compiler/__init__.spl` because the module they named was missing |
+| compiler -> app imports (upward) | 58 lines |
+| files holding a back edge / files targeted | 188 / 148 |
 | units in one cycle with these edges | 49 of 55. Outside: `c-fixtures`, `app-caret-commands`, `app-ffi-gen`, `app-enterprise`, `app-game`, `app-interpreter` |
 
-Without the 364 + 59 edges the 55 units are a DAG (the order above is a
+Without the 279 + 58 edges the 55 units are a DAG (the order above is a
 topological order). Worst pairs, as back / forward lines, with one site:
 
 | Pair (importer -> imported) | back / fwd | Example |
@@ -450,7 +447,7 @@ Files most back edges point at:
 | `compiler/35.semantics/narrowing` | 5 | `c-types` |
 | `compiler/15.blocks/blocks/value` | 5 | `c-common`, `c-frontend` |
 
-**Upward imports (compiler -> app), 59 lines:**
+**Upward imports (compiler -> app), 58 lines:**
 
 - 52 are `90.tools` importing `app.io` (`io/mod` 25, `io/__init__` 10,
   `io/cli_ops` 8, `utils/colors` 5): `verify` 20, `stats`, `leak_check`,
@@ -477,18 +474,18 @@ the app side (§7).
 ## 5. The checker
 
 `scripts/check/check-compiler-app-unit-graph.shs`, a sibling of Stage 0 with
-the same verdict convention and a fatal `--selftest` (27 fixtures). It is
+the same verdict convention and a fatal `--selftest` (28 fixtures). It is
 wired as row `ci-compiler-app-unit-graph` in the non-required extended job
 (`code-idiom-gates.yml`, beside `ci-lib-unit-graph`), for the same reason as
 Stage 0: it compares the whole tree with tip-exact baselines.
 
 It recomputes the graph and fails on any of these:
 
-- a new back edge (`compiler_app_back_edge_baseline.txt`, 364 rows);
+- a new back edge (`compiler_app_back_edge_baseline.txt`, 279 rows);
 - a new compiler -> app import (`compiler_app_upward_import_baseline.txt`,
-  59);
-- an undeclared unit dependency (`compiler_app_unit_deps.txt`, 1,032);
-- a new unresolved import (`compiler_app_unresolved_baseline.txt`, 122);
+  58);
+- an undeclared unit dependency (`compiler_app_unit_deps.txt`, 1,029);
+- a new unresolved import (`compiler_app_unresolved_baseline.txt`, 126);
 - a stale row in any of the four (an unresolved row that now resolves is
   stale);
 - an unmapped file under `src/compiler` or `src/app`;
@@ -500,12 +497,12 @@ Rows carry repository-relative paths and no line numbers.
 Measured on the tip:
 
 ```
-PASS — 8034 file(s), 34785 import line(s) checked (34441 resolved, 122 unresolved vs
-122 baselined, 222 external); 364 back edge(s) vs 364 baselined, 59 upward import(s)
-vs 59 baselined, 1032 unit dependenc(ies) vs 1032 declared; 0 new, 0 stale, 0 undeclared, 0 unmapped
+PASS — 8034 file(s), 34785 import line(s) checked (34437 resolved, 126 unresolved vs
+126 baselined, 222 external); 279 back edge(s) vs 279 baselined, 58 upward import(s)
+vs 58 baselined, 1029 unit dependenc(ies) vs 1029 declared; 0 new, 0 stale, 0 undeclared, 0 unmapped
 ```
 
-The run took 24 s wall at 59 MB max RSS under `systemd-run --user --scope
+The run took 25 s wall at 59 MB max RSS under `systemd-run --user --scope
 -p MemoryMax=6G -p MemorySwapMax=0`. About 21 s of that is the selftest,
 which runs the Stage 0 emit, and with it the Stage 0 selftest, once per
 fixture; the scan itself takes about 3 s. gawk and mawk give the same
@@ -580,7 +577,7 @@ alter it).
 8. **Order.** Keep the numeric layer order (185 back edges) rather than the
    locally better order (182)?
 9. **Dependency rows.** `compiler_app_unit_deps.txt` fails on a new unit pair
-   AND on a pair whose last import is removed. 189 of the 1,032 rows rest on
+   AND on a pair whose last import is removed. 185 of the 1,029 rows rest on
    one import line, so deleting one import can fail the gate until the row is
    removed. Should stale dependency rows fail (the table stays exact), or only
    undeclared ones?
@@ -601,9 +598,12 @@ alter it).
   - 12 `compiler.<x>` spellings (`compiler.linker.*`, `compiler.dependency.*`,
     `compiler.sffi_gen.*`, `compiler.transform.*`, `compiler.di_*`, ...) outside
     the numbered-compiler table:
-    the closure resolver binds `src/compiler/__init__.spl`; this checker's
+    the closure resolver bound `src/compiler/__init__.spl`; this checker's
     previous model of the seed's fallbacks found the real file for 7 of them
-    (the other 5 were not traced); `resolution.spl` fails;
+    (the other 5 were not traced); `resolution.spl` fails. Fixed 2026-12-10:
+    all 12 now use the layer-qualified spelling (`compiler.backend.linker`,
+    `compiler.common.*`, `compiler.tools.*`, `compiler.mdsoc.transform`,
+    `compiler.loader.module_resolver`), which every resolver binds the same;
   - 8 `compiler.mir_opt.{optimization_passes,optimizer_manifest}` lines: the
     closure resolver and the seed bind `60.mir_opt/<name>.spl`;
     `resolution.spl` with `stdlib_root` binds the `src/lib/compiler/mir_opt`
@@ -619,16 +619,25 @@ alter it).
   its own rule it defers to the checkout resolver except for a
   root-prefixed hit. Directories are known only through the `.spl` files
   under them, and an external target is counted by its root.
-- **Root-facade fallback.** 92 lines name a module that does not exist
-  under that spelling (`app.ffi_gen.intern_codegen` 23, `app.ffi_gen.types`
-  17, `app.ffi_gen.module_gen` 17, 9 `app.mcp.*` names whose files the
-  Stage 1 move put under `app/mcp/<tier>/` (`helpers` only under `jj/`),
-  ...). The closure resolver strips them down to `src/app/__init__.spl` or
-  `src/compiler/__init__.spl`, and the closure walk keeps that file
-  (`driver_closure_native_owner_v1` re-asks the same resolver and returns
-  the facade, `driver_entry_closure_core.spl:2438`), so they count as back
-  edges or upward imports into `app-cli` or `c-api`. The fix is to correct
-  the spelling or delete the import. Tracked directory symlinks under `src/`
+- **Root-facade fallback (fixed 2026-12-10).** 94 lines named a module that
+  did not exist under that spelling and stripped down to a root facade: 68
+  `app.ffi_gen.*` (the generator is `compiler.tools.sffi_gen`), 9 `app.mcp.*`
+  Stage 1 leftovers, 12 `compiler.<x>` spellings outside the numbered table,
+  `app.package.types`, and four with no target anywhere. 91 were re-pointed;
+  the resolver now leaves a stale spelling unresolved. Four remain unresolved
+  rows with no module to point at: `app.build.quality`
+  (`app/check/render_adapter.spl`, `app/lint/render_adapter.spl`),
+  `app.build.baremetal` (`app/composite_test_entry.spl`) and
+  `sdn.serializer` (`app/sdn/commands.spl`; `src/lib/sdn/__init__.spl` does
+  not define it and no `to_sdn` exists). None of the four files has an
+  importer. The facade check follows one level of glob re-export (`export m.*`).
+  Still open, one level down (measured 2026-12-10, model over src/ and test/):
+  530 lines strip onto a multi-segment package facade; in 454 of them (283
+  files; 64 lines in src/, 390 in test/) the facade does not name the dropped
+  item even through one glob level, top facades `50.mir/hwir` 98,
+  `70.backend` 42, `80.driver/cache` 36, `app/ui` 27. Not fixed yet. Stripping
+  onto a module FILE (`rules.helpers.X`
+  binding `fix/rules/rules.spl`) is not covered either. Tracked directory symlinks under `src/`
   (`src/app/t32_cli`, `mcp_t32`, `cmm_lsp`, `t32_lsp_mcp` -> `examples/`)
   are followed, as the resolver follows them; the files behind them are not
   scanned as importers.
