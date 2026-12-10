@@ -645,4 +645,6 @@ tier twins could not follow without a new row (`net/tcp`, `env/variables`,
 `process_limits`, `http_client/types`, `gpu_driver/mod`) were dropped.
 Slice 4 re-homes `common/debug/capability` (no imports; 12 `contracts/mux`
 importers) to `orch-contracts`, so it stays in `src/lib` when `debug` leaves,
-288 -> 276.
+288 -> 276. Slice 5 re-homes the 9 files of `common/engine/interaction`
+(hit testing and pointer events used by `ui/panel2d`) to `ui-model`, 276 -> 269;
+single-file moves could not find it, a co-move search did.
