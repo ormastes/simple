@@ -2433,6 +2433,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
         &[I8],
     ),
     RuntimeFuncSpec::new("rt_mem_snapshot_close", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_mem_trace_append_bytes", &[I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_mem_trace_append_array", &[I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_file_write_text_at", &[I64, I64, I64], &[I64]), // path RuntimeValue, offset, data RuntimeValue -> bytes written
     RuntimeFuncSpec::new("rt_file_write_text_at_cached", &[I64, I64], &[I64]), // offset, data RuntimeValue -> bytes written on prepared cache
     RuntimeFuncSpec::new("rt_file_write_text_at_cached_repeat", &[I64, I64], &[I64]), // iterations, data RuntimeValue -> bytes written on prepared cache

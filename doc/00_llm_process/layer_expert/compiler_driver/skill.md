@@ -457,8 +457,18 @@ unresolved imports (row by row; a fixed one is stale and must be removed).
   the driver walk reports `unresolved import` (the CLI coordinator walk
   still skips Missing silently). Spec:
   `test/01_unit/compiler/80.driver/entry_import_stale_root_facade_spec.spl`.
-  Still open one level down: a stale `pkg.sub.X` can still strip onto a
-  non-root facade or file (~100 lines, e.g. `rules.helpers.*`).
+  The check follows ONE level of glob re-export (`export m.*`, `export use
+  std.m.*`). Still open one level down: a stale `pkg.sub.X` still strips
+  onto a multi-segment facade (454 lines in src/ + test/ name nothing the
+  facade defines, 2026-12-10). test/01_unit spellings the native resolver
+  cannot find (`compiler.35.semantics.*`, `compiler.backend_plugin.*`) pass
+  on the seed but are silently dropped from a self-hosted native closure.
+  Exception (seed/native disagree, 2026-12-10):
+  `compiler.mdsoc.feature.codegen.backends.interpreter.backend` resolves to
+  `85.mdsoc/.../interpreter/backend.spl` natively, but the seed binds the
+  `interpreter/__init__.spl` facade ("does not export 'backend'");
+  `interpreter_backend_spec` keeps the old spelling, which only the seed
+  finds. Filed in `std_tier_resolver_orders_disagree_2026-12-01.md` (class E).
 - Trap: `compiler.core` works only through the
   `module_numbered_compiler_candidates_v1` table; spell other layers
   layer-qualified (`compiler.backend.linker`, `compiler.common.*`,

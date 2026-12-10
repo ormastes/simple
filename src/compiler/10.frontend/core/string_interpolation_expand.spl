@@ -23,7 +23,7 @@ use compiler.core.parser.{
     parser_set_had_error
 }
 use compiler.frontend.core.lexer.{lex_init_with_path, lexer_state_take, lexer_state_install}
-use compiler.frontend.core.lexer_struct.{core_lexer_brace_warnings_reset, core_lexer_brace_warnings_drain}
+use compiler.frontend.core.lexer_struct.{core_lexer_brace_warnings_reset, core_lexer_brace_warnings_drain, core_lexer_brace_warnings_promote_transient_owner}
 use compiler.frontend.core.parser_expr.{parse_expr}
 use compiler.core.ast_expr.{
     EXPR_CALL,
@@ -278,17 +278,39 @@ fn decode_interpolation_brace_escapes(value: text) -> text:
 # to an error here and in the seed (follow-up bug
 # string_interp_malformed_brace_warning_to_error_2026-11-09).
 var interp_brace_warnings: [text] = []
+var interp_brace_warnings_dirty: bool = false
+
+@unsafe(reason: "raw transient-owner promotion; false is provider failure", capabilities: [ffi])
+extern fn rt_transient_heap_promote<T>(value: T) -> bool
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _interp_brace_promote_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _interp_brace_promote_raw<T>(value: T) -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_heap_promote(value)
+
+@allow(primitive_api)  # reason: transient-owner promotion returns bool provider status
+pub fn interp_brace_warnings_promote_transient_owner() -> bool:
+    var interp_ok = true
+    if interp_brace_warnings_dirty:
+        interp_ok = _interp_brace_promote_raw(interp_brace_warnings)
+        if interp_ok:
+            interp_brace_warnings_dirty = false
+    val lexer_ok = core_lexer_brace_warnings_promote_transient_owner()
+    interp_ok and lexer_ok
 
 pub fn interp_brace_warnings_reset():
     interp_brace_warnings = []
+    interp_brace_warnings_dirty = false
     core_lexer_brace_warnings_reset()
 
 pub fn interpolation_drain_lexer_brace_warnings():
     val warnings = core_lexer_brace_warnings_drain()
-    var wi = 0
-    while wi < warnings.len():
-        interp_brace_warnings.push(warnings[wi])
-        wi = wi + 1
+    if warnings.len() > 0:
+        var wi = 0
+        while wi < warnings.len():
+            interp_brace_warnings.push(warnings[wi])
+            wi = wi + 1
+        interp_brace_warnings_dirty = true
 
 pub fn interp_brace_warning_count() -> i64: interp_brace_warnings.len()
 
@@ -299,6 +321,7 @@ pub fn interpolation_note_malformed_region(region: text):
     val ob = char_from_code(123)
     val cb = char_from_code(125)
     interp_brace_warnings.push("W-STR-BRACE-001: " + region + " in string literal is not a valid interpolation and is kept as literal text; use " + ob + ob + " for a literal " + ob + " and " + cb + cb + " for a literal " + cb)
+    interp_brace_warnings_dirty = true
 
 pub fn interpolation_note_debug_flag_mismatch(flag_count: i64, part_count: i64):
     """A `:?` debug-flag scan that disagrees with the part list: the flags
@@ -307,6 +330,7 @@ pub fn interpolation_note_debug_flag_mismatch(flag_count: i64, part_count: i64):
     reader outside specs."""
     val message = "W-STR-DEBUG-FMT-001: debug-region scan found {flag_count} region(s) but the string has {part_count} interpolation part(s); the :? debug form is ignored for this string"
     interp_brace_warnings.push(message)
+    interp_brace_warnings_dirty = true
     eprint(message)
 
 @allow(primitive_api)  # reason: per-region debug flags from interpolation_region_debug_flags

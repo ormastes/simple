@@ -7356,10 +7356,17 @@ pub extern "C" fn rt_string_repeat(string: RuntimeValue, count: i64) -> RuntimeV
     }
 }
 
+/// Never hands back a heap string it was given: an empty receiver yields the
+/// shared cached empty string (`rt_string_new`, len 0), so the seed JIT may
+/// free a text result as fresh (todo 1125). A non-string comes back as is
+/// (`rt_string_free` refuses anything but a heap string).
 fn trim_string_with(string: RuntimeValue, trim_fn: fn(&str) -> &str) -> RuntimeValue {
     let len = rt_string_len(string);
-    if len <= 0 {
+    if len < 0 {
         return string;
+    }
+    if len == 0 {
+        return rt_string_new(std::ptr::null(), 0);
     }
     let data = rt_string_data(string);
     if data.is_null() {
@@ -7441,8 +7448,12 @@ pub extern "C" fn rt_string_join(array: RuntimeValue, separator: RuntimeValue) -
 #[no_mangle]
 pub extern "C" fn rt_string_to_upper(string: RuntimeValue) -> RuntimeValue {
     let len = rt_string_len(string);
-    if len <= 0 {
+    if len < 0 {
         return string;
+    }
+    if len == 0 {
+        // Shared empty string, never the receiver (see `trim_string_with`).
+        return rt_string_new(std::ptr::null(), 0);
     }
     let data = rt_string_data(string);
     if data.is_null() {
@@ -7457,8 +7468,12 @@ pub extern "C" fn rt_string_to_upper(string: RuntimeValue) -> RuntimeValue {
 #[no_mangle]
 pub extern "C" fn rt_string_to_lower(string: RuntimeValue) -> RuntimeValue {
     let len = rt_string_len(string);
-    if len <= 0 {
+    if len < 0 {
         return string;
+    }
+    if len == 0 {
+        // Shared empty string, never the receiver (see `trim_string_with`).
+        return rt_string_new(std::ptr::null(), 0);
     }
     let data = rt_string_data(string);
     if data.is_null() {

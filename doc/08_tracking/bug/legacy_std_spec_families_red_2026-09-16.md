@@ -38,6 +38,8 @@ cause; each needs an owner decision before spec or lib changes.
 ## D. Compiler/stdlib-level semantic failures inside spec load
 - `test/01_unit/lib/std/compiler/lexer_spec.spl`:
   `type 'List' does not implement required method 'iter' from trait 'Iterable'`.
+  Update 2026-12-10: with its imports re-pointed (work/closure-resolver-followups-20261210) the spec now
+  reaches the real lexer and fails 128/128 with "class `Lexer` has no field named `source`" (stale spec).
 - `test/01_unit/lib/std/gc_spec.spl`:
   `invalid assignment: complex indexed field receiver is not supported`.
 - `test/01_unit/lib/std/core/dsl_spec.spl`:

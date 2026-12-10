@@ -4542,3 +4542,15 @@ pub unsafe extern "C" fn rt_file_open_under_root_read_v1(root_ptr: *const u8, ro
     #[cfg(not(any(target_os = "linux", windows)))]
     { let _ = (root, rel); -1 }
 }
+
+/// Array-valued entry for compiled Simple (`[u8]` is a runtime array value,
+/// not a ptr/len pair): append one binary record to a claimed trace fd. Same
+/// contract as `rt_file_write_bytes_array`; raw twin is
+/// `crate::mem_snapshot::rt_mem_trace_append_bytes`.
+#[no_mangle]
+pub extern "C" fn rt_mem_trace_append_array(fd: i64, data: RuntimeValue) -> i8 {
+    match crate::value::collections::byte_array_bytes(data) {
+        Some(bytes) if !bytes.is_empty() && bytes.len() <= 4096 => crate::mem_snapshot::mem_trace_append(fd, &bytes) as i8,
+        _ => 0,
+    }
+}

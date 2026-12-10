@@ -789,7 +789,7 @@ impl<'a> MirLowerer<'a> {
     pub(super) fn is_owned_fresh_text(&self, e: &HirExpr, reg: VReg) -> bool {
         super::array_move::is_fresh_string_expr(e)
             || (matches!(e.ty, TypeId::STRING | TypeId::ANY)
-                && matches!(e.kind, HirExprKind::Call { .. })
+                && matches!(e.kind, HirExprKind::Call { .. } | HirExprKind::MethodCall { .. })
                 && self.fresh_text_call_regs.contains(&reg))
     }
 
@@ -895,6 +895,8 @@ impl<'a> MirLowerer<'a> {
         for arg in args {
             arg_regs.push(self.lower_expr(arg)?);
         }
+        // Todo 1125: each argument's own register, before any coercion.
+        let raw_arg_regs = arg_regs.clone();
 
         // Direct call or indirect call?
         if let HirExprKind::Global(name) = &callee.kind {
@@ -1444,12 +1446,34 @@ impl<'a> MirLowerer<'a> {
             // The S2 release proof (`array_move::BorrowSummary`) analysed the
             // definitions of `name` itself. A summarized name is non-generic
             // and must never be redirected to a specialized body.
-            if specialized_call_target != call_target_name && self.borrow_summary.contains(name) {
+            if specialized_call_target != call_target_name
+                && (self.borrow_summary.contains(name) || self.borrow_summary.has_text_borrows(name))
+            {
                 return Err(MirLowerError::Unsupported(format!(
                     "internal: call to `{name}` was specialized to `{specialized_call_target}` although its \
                      parameters were summarized as borrowed"
                 )));
             }
+            // Todo 1125: a fresh text argument only this call holds, passed
+            // unconverted to a parameter every definition of `name` only
+            // reads (`BorrowSummary::text_param_borrows`), dies with the call.
+            let text_arg_drops: Vec<VReg> = if self.block_array_release
+                && specialized_call_target == call_target_name
+                && !self.extern_fn_name_set.contains(name.as_str())
+            {
+                args.iter()
+                    .enumerate()
+                    .filter(|(pos, arg)| {
+                        arg.ty == TypeId::STRING
+                            && arg_regs[*pos] == raw_arg_regs[*pos]
+                            && self.borrow_summary.text_param_borrows(name, *pos, args.len())
+                            && self.is_owned_fresh_text(arg, raw_arg_regs[*pos])
+                    })
+                    .map(|(pos, _)| raw_arg_regs[pos])
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let call_target = CallTarget::from_name(&specialized_call_target);
             let dest = self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
@@ -1459,6 +1483,12 @@ impl<'a> MirLowerer<'a> {
                     target: call_target,
                     args: arg_regs,
                 });
+                for value in text_arg_drops {
+                    block.instructions.push(MirInst::Drop {
+                        value,
+                        ty: TypeId::STRING,
+                    });
+                }
                 dest
             })?;
             if self.struct_releases
