@@ -1202,6 +1202,30 @@ impl NativeProjectBuilder {
         Ok(false)
     }
 
+    /// True when an object/archive on the link line leaves a real `sqlite3_*`
+    /// symbol undefined, i.e. only the external libsqlite3 could satisfy it.
+    /// `rt_sqlite_*` is the embedded-engine mimic and never counts. An input
+    /// that cannot be inspected counts as a reference (keep the library).
+    fn link_inputs_reference_external_sqlite(inputs: &[PathBuf]) -> bool {
+        let mut undefined = BTreeSet::new();
+        for input in inputs {
+            match Self::read_undefined_symbol_set(input) {
+                Ok(symbols) => undefined.extend(symbols.into_iter().filter(|sym| sym.starts_with("sqlite3_"))),
+                Err(_) => return true,
+            }
+        }
+        if undefined.is_empty() {
+            return false;
+        }
+        for input in inputs {
+            match Self::read_defined_symbol_set(input) {
+                Ok(defined) => undefined.retain(|sym| !defined.contains(sym)),
+                Err(_) => return true,
+            }
+        }
+        !undefined.is_empty()
+    }
+
     pub(crate) fn runtime_retention_symbols(
         _object_paths: &[PathBuf],
         _main_o: &Path,
@@ -2927,12 +2951,27 @@ int main(int argc, char** argv) {
         let require_openssl = is_linux_target && Self::entry_objects_require_openssl(object_paths)?;
         // host-gpu-native-all never puts the external libsqlite3 on the line
         // (CLAUDE.md "No external SQLite") unless the entry itself asks for it.
+        // A plain native-all link drops it too when no object or archive on
+        // the line leaves a `sqlite3_*` symbol undefined: `-lsqlite3` is
+        // resolved by the driver even under --as-needed, so an unused flag
+        // fails the link on a host without the library (bootstrap Stage 2,
+        // Linux aarch64).
         let omit_sqlite = is_linux_target
+            && !Self::entry_objects_require_sqlite(object_paths)?
             && (host_gpu_native_all_lane
                 || selected_runtime
                     .as_ref()
-                    .is_some_and(|(_, is_native_all)| !is_native_all))
-            && !Self::entry_objects_require_sqlite(object_paths)?;
+                    .is_some_and(|(_, is_native_all)| !is_native_all)
+                || (has_native_all && {
+                    let inputs: Vec<PathBuf> = cmd
+                        .get_args()
+                        .map(PathBuf::from)
+                        .filter(|arg| {
+                            matches!(arg.extension().and_then(OsStr::to_str), Some("a" | "o" | "rlib")) && arg.is_file()
+                        })
+                        .collect();
+                    !Self::link_inputs_reference_external_sqlite(&inputs)
+                }));
         if is_msvc {
             for lib in &link_config.libraries {
                 if Self::should_omit_platform_library(lib, omit_unwind, omit_sqlite) {
@@ -4839,6 +4878,49 @@ mod linker_tests {
 
         assert!(!NativeProjectBuilder::entry_objects_require_sqlite(&[plain_o]).unwrap());
         assert!(NativeProjectBuilder::entry_objects_require_sqlite(&[sqlite_o]).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_all_link_keeps_sqlite_library_only_for_unresolved_sqlite3_symbols() {
+        let temp = tempfile::tempdir().unwrap();
+        let compile = |name: &str, source: &str| {
+            let c = temp.path().join(format!("{name}.c"));
+            let o = temp.path().join(format!("{name}.o"));
+            std::fs::write(&c, source).unwrap();
+            let status = std::process::Command::new("cc")
+                .args(["-c", "-O0"])
+                .arg(&c)
+                .arg("-o")
+                .arg(&o)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            o
+        };
+        // The embedded-engine mimic: rt_sqlite_* defined, no sqlite3_* at all.
+        let mimic = compile(
+            "mimic",
+            "long long rt_sqlite_open(void) { return 1; }\nextern long long rt_sqlite_close(void); long long c(void) { return rt_sqlite_close(); }\n",
+        );
+        let external = compile(
+            "external",
+            "extern int sqlite3_open(void); long long rt_sqlite_open(void) { return sqlite3_open(); }\n",
+        );
+        let bundled = compile("bundled", "int sqlite3_open(void) { return 0; }\n");
+        let archive = temp.path().join("libruntime.a");
+        let status = std::process::Command::new("ar")
+            .arg("rcs")
+            .arg(&archive)
+            .arg(&external)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        assert!(!NativeProjectBuilder::link_inputs_reference_external_sqlite(&[mimic.clone()]));
+        assert!(NativeProjectBuilder::link_inputs_reference_external_sqlite(&[mimic.clone(), external.clone()]));
+        assert!(NativeProjectBuilder::link_inputs_reference_external_sqlite(&[mimic.clone(), archive.clone()]));
+        assert!(!NativeProjectBuilder::link_inputs_reference_external_sqlite(&[archive, bundled, mimic]));
     }
 
     #[test]
