@@ -27,6 +27,15 @@ fn simple_bin() -> text:
 fn debug_run(args: [text]) -> (text, text, i64):
     process_run(simple_bin(), ["run", MAIN] + args)
 
+# N5-P2-7: a failed child exit code is useless without its output.
+fn dump_on_fail(tag: text, r: (text, text, i64)):
+    if r.2 != 0:
+        print "[xproc {tag}] rc={r.2}"
+        print "--- stdout ---"
+        print r.0
+        print "--- stderr ---"
+        print r.1
+
 fn line_with(out: text, prefix: text) -> text:
     for l in out.split("\n"):
         if l.trim().starts_with(prefix):
@@ -89,6 +98,7 @@ describe "simple debug --bg across processes":
         # Process A: launch a real program (prints a line, exits 3), then exit.
         val prog = sh_prog("echo hello-out& exit 3", "echo hello-out; exit 3")
         val a = debug_run(["--bg", "--daemon", "xp"] + prog)
+        dump_on_fail("a", a)
         expect(a.2).to_equal(0)
         expect(line_with(a.0, "RUNNING")).to_equal("RUNNING xp/d1")
         expect(line_with(a.0, "Output:").ends_with("xp/d1/output.jsonl")).to_equal(true)
@@ -99,6 +109,7 @@ describe "simple debug --bg across processes":
 
         # Process B: a fresh `simple debug wait` sees the output (cursor > 0), then the exit.
         val b = debug_run(["wait", "xp/d1", "--after", "0", "--timeout", "10s"])
+        dump_on_fail("b", b)
         expect(b.2).to_equal(0)
         val seen = line_with(b.0, "EXITED")
         val b_line = if seen != "": seen else: line_with(b.0, "RUNNING")
@@ -110,6 +121,7 @@ describe "simple debug --bg across processes":
 
         # Process C: inspect through the transport reports the same exit.
         val c = debug_run(["inspect", "--session", "xp/d1"])
+        dump_on_fail("c", c)
         expect(c.2).to_equal(0)
         val c_line = line_with(c.0, "EXITED")
         expect(c_line.ends_with("rc=3")).to_equal(true)
@@ -122,6 +134,7 @@ describe "simple debug --bg across processes":
 
         # A second launch from a new process reuses the live owner and mints d2 (no replacement).
         val a2 = debug_run(["--bg", "--daemon", "xp", "--output", "session"] + prog)
+        dump_on_fail("a2", a2)
         expect(a2.2).to_equal(0)
         expect(line_with(a2.0, "RUNNING")).to_equal("RUNNING xp/d2")
         expect(line_with(a2.0, "Output:").contains("session")).to_equal(true)
@@ -136,10 +149,13 @@ describe "simple debug --bg across processes":
         val stj = debug_run(["resume", "xp/d2", "--stop", "99", "--json"])
         expect(stj.0.contains("\"status\":\"stale_stop\"")).to_equal(true)
 
-        # Process E: resume then close release the session; observing it afterwards says CLOSED.
+        # Process E: resuming the exited program is refused (R38: nothing to resume, nothing sent);
+        # close releases the session; observing it afterwards says CLOSED.
         val rs = debug_run(["resume", "xp/d1"])
-        expect(rs.2).to_equal(0)
+        expect(rs.2).to_equal(1)
+        expect((rs.0 + rs.1).contains("xp/d1 has exited (rc=3); nothing to resume")).to_equal(true)
         val cl = debug_run(["close", "xp/d1"])
+        dump_on_fail("cl", cl)
         expect(cl.2).to_equal(0)
         expect(line_with(cl.0, "CLOSED")).to_equal("CLOSED xp/d1")
         val after = debug_run(["wait", "xp/d1", "--after", "0", "--timeout", "1s"])
@@ -164,6 +180,7 @@ describe "simple debug --bg across processes":
         val prog = sh_prog("echo live-line& ping -n 100 127.0.0.1 >nul& exit 0", "echo live-line; sleep 100")
         val custom = "{ROOT}/custom_out.jsonl"
         val a = debug_run(["--bg", "--daemon", "lv", "--output-file", custom] + prog)
+        dump_on_fail("a", a)
         expect(a.2).to_equal(0)
         expect(line_with(a.0, "Output:")).to_equal("Output: {custom}")
         expect(file_exists(custom)).to_equal(true)
@@ -204,6 +221,7 @@ describe "simple debug --bg across processes":
         expect(none.2 != 0).to_equal(true)
         val prog = sh_prog("echo sel-line& exit 0", "echo sel-line; exit 0")
         val a = debug_run(["--bg", "--daemon", "sel"] + prog)
+        dump_on_fail("a", a)
         expect(a.2).to_equal(0)
         expect(file_read("{ROOT}/current_session").trim()).to_equal("sel/d1")
         val owner = read_daemon_pid(cfg.lock_path)
