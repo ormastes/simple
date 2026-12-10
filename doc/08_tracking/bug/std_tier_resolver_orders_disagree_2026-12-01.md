@@ -149,6 +149,15 @@ closure resolver finds no module and strips down to the root facade.
 (Importer paths without `src/` are under `src/compiler/`; the seed column's
 paths are under `src/compiler/`.)
 
+**A fixed 2026-12-10** (`closure_resolver_stale_module_binds_root_facade_2026_12_10`):
+all 12 lines now use the layer-qualified spelling (`compiler.backend.linker.*`,
+`compiler.common.{dependency.graph,di_runtime,di_config}`,
+`compiler.tools.{sffi_gen,verify}.*`, `compiler.mdsoc.transform.*`,
+`compiler.loader.module_resolver.*`), checked through
+`_driver_resolve_entry_import` from each importer directory. The closure
+resolver no longer strips a missing module down to a root facade; such a
+spelling is now unresolved.
+
 **B. `compiler.mir_opt` (8 lines).** `resolution.spl` binds the
 `src/lib/compiler/mir_opt` copy (unit `std-structural`).
 
