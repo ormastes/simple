@@ -34,6 +34,7 @@ fn run(main: &Path, interpret: bool) -> (u32, Output) {
         .arg(main)
         .current_dir(main.parent().expect("dir"))
         .env("SIMPLE_RUST_SEED_WARNING", "0")
+        .env("SIMPLE_ENGINE_RECEIPT", "1")
         .env_remove("SIMPLE_EXECUTION_MODE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -50,6 +51,14 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// The JIT lane must really run JIT: no splice, no whole-module demotion.
+fn assert_pure_jit(tag: &str, stderr: &str) {
+    assert!(
+        stderr.contains("engine=cranelift-jit") && stderr.contains("demoted=no") && !stderr.contains("[engine-demotion]"),
+        "{tag} jit: not a pure JIT run:\n{stderr}"
+    );
+}
+
 /// Both lanes must print `a=<the seed process's own pid>`.
 fn assert_prints_own_pid(tag: &str, files: &[(&str, &str)]) {
     let main = write_files(tag, files);
@@ -59,7 +68,7 @@ fn assert_prints_own_pid(tag: &str, files: &[(&str, &str)]) {
         let stderr = text(&out.stderr);
         assert!(out.status.success(), "{tag} {lane}: run failed:\n{stderr}");
         if !interpret {
-            assert!(!stderr.contains("hybrid-interp-splice"), "{tag} {lane}: spliced:\n{stderr}");
+            assert_pure_jit(tag, &stderr);
         }
         let stdout = text(&out.stdout);
         assert!(stdout.contains(&format!("a={pid};")), "{tag} {lane}: want a={pid};, got:\n{stdout}\n{stderr}");
@@ -96,6 +105,9 @@ fn bodyless_extern_alias_does_not_hijack_shadowing_local_function() {
         let (_, out) = run(&main_path, interpret);
         let stderr = text(&out.stderr);
         assert!(out.status.success(), "interpret={interpret}: run failed:\n{stderr}");
+        if !interpret {
+            assert_pure_jit("shadow", &stderr);
+        }
         assert!(text(&out.stdout).contains("a=42;"), "interpret={interpret}: {}\n{stderr}", text(&out.stdout));
     }
 }
@@ -108,6 +120,9 @@ fn assert_prints(tag: &str, files: &[(&str, &str)], want: &str) {
         let lane = if interpret { "interpreter" } else { "jit" };
         let stderr = text(&out.stderr);
         assert!(out.status.success(), "{tag} {lane}: run failed:\n{stderr}");
+        if !interpret {
+            assert_pure_jit(tag, &stderr);
+        }
         let stdout = text(&out.stdout);
         assert!(stdout.contains(want), "{tag} {lane}: want {want}, got:\n{stdout}\n{stderr}");
     }
@@ -135,6 +150,20 @@ fn unrelated_modules_bodied_fn_does_not_capture_imported_alias() {
     let main = "use defs.{my_pid}\nuse helper.{h}\n\nfn main():\n    val a = my_pid()\n    val b = h()\n    print \"alias_is_pid={a != 42}; helper={b};\"\n";
     assert_prints(
         "unrelated_shadow",
+        &[("defs.spl", defs), ("helper.spl", helper), ("main.spl", main)],
+        "alias_is_pid=true; helper=42;",
+    );
+}
+
+/// A rename-only import (`use defs.{my_pid as p}`) binds the alias even when
+/// an unrelated module has a bodied fn of the alias's own name.
+#[test]
+fn renamed_alias_import_binds_target_beside_unrelated_bodied_fn() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64\n";
+    let helper = "fn my_pid() -> i64:\n    42\n\npub fn h() -> i64:\n    my_pid()\n";
+    let main = "use defs.{my_pid as p}\nuse helper.{h}\n\nfn main():\n    val a = p()\n    val b = h()\n    print \"alias_is_pid={a != 42}; helper={b};\"\n";
+    assert_prints(
+        "rename_unrelated",
         &[("defs.spl", defs), ("helper.spl", helper), ("main.spl", main)],
         "alias_is_pid=true; helper=42;",
     );
