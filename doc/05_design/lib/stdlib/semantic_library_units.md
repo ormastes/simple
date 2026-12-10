@@ -697,12 +697,94 @@ stay in `encoding`, where §2 puts `structural/parse`); `io/linux_process_owner`
 lines, the implementation) is in `rt-base`; `nogc_async_mut/concurrent/mutex`
 (17 lines) stays in `async`, because moving it adds a back-edge row. The
 tier-less `use std.concurrent.mutex` of `gc_async_mut/http_server/ssr_submitter`
-resolves to the `nogc_async_mut` copy under `TIER_PRECEDENCE` (edge
-`http -> async`) and to the `nogc_sync_mut` copy under the Rust seed's variant
-order (`http -> rt-base`); both are forward, so the checker result does not
-depend on the order, but the unit the file actually links against does.
+resolves to the `nogc_async_mut` copy (edge `http -> async`). The Rust seed
+agrees: `gc_async_mut` has no copy, so it falls back to
+`STDLIB_FAMILY_SEARCH_ORDER` (`module_resolver/mod.rs`), which also starts at
+`nogc_async_mut` (read, not measured; corrects the slice-6 wording, which named
+the seed's importer-tier `VARIANTS` list as its search order). The import is
+still tier-less; naming the tier is the fix (D2).
 
 `io-sffi` size, counted with the loose facade rule (a file is a facade when
 every line is blank, a comment, a docstring, or an import/export form
 including multi-line lists): 257 code modules at Stage 0, 275 after slice 6,
 268 after this correction.
+
+**Stage 1 moves out of `src/lib` (owner decisions 2026-12-10).** `lsp` (102
+files in four tier copies) moved to `src/app/lsp/<tier>/`; its module paths
+`std.<tier>.lsp.X` became `app.lsp.<tier>.X` and every importer was rewritten.
+Tier-less `import lsp.X` lines inside it now name their own tier
+(`app.lsp.<tier>.X`), which is what the Rust seed resolved them to; the
+self-hosted resolver (`TIER_PRECEDENCE`) used to pick the `nogc_async_mut`
+copy for them. `nogc_sync_mut/lsp/lsp_code_action` stays in `src/lib`, in
+`std-tooling` (the compiler fix tool imports it). Upward imports 349 -> 297.
+
+`dap` (38 files in two tier copies) moved to `src/app/dap/<tier>/`
+(`std.<tier>.dap.X` -> `app.dap.<tier>.X`), with three files that belong to it
+by meaning: `baremetal/dap_comm_adapter` (wraps a DAP `DebugAdapter` as a
+transport; `baremetal/mod` imported it and used nothing from it, the import is
+dropped), `debug/remote/protocol/dbgeng_debug_service_adapter_v1` (the
+DebugServiceV1 bridge over the DbgEng DAP adapter) and the DAP adapter specs
+`debug/formats/test/{dap_live,dbgeng_adapter,lldb_dap}_spec` (both tiers).
+Leaving them in `src/lib` would have turned their imports into new upward rows.
+Privately imported functions of the moved files became `pub` (their
+`private_import_baseline.txt` rows are dropped, none added). Back edges
+317 -> 305, upward imports 297 -> 279.
+
+`gpu_lane` (15 modules plus its kernel assets `svmg_*_kernel.{ptx,spv,spvasm,metal}`
+and their `.sha256` sidecars, which name files by basename) moved to
+`src/app/gpu_lane/` (`std.gc_async_mut.gpu_lane.X` and `std.gpu_lane.X` ->
+`app.gpu_lane.X`; kernel path strings follow). Its three notebook importers
+`notebook/{cuda_exec,vulkan_exec,gpu_mode_probe_live}` moved to
+`src/app/gpu_lane/notebook/`; nothing left in `src/lib` imports them. The
+fourth lib importer, `test_runner/test_executor_hosted_lanes` (four gpu_lane
+imports and two kernel paths), moved to its only importer's directory,
+`src/app/test_runner_new/`, ahead of the test_runner move. Back edges
+305 -> 300, upward imports 279 -> 273.
+
+`mcp` (145 files in two tier copies, including `mcp/dap`) moved to
+`src/app/mcp/<tier>/` (`std.<tier>.mcp.X` -> `app.mcp.<tier>.X`; tier-less
+`std.mcp.X` -> `app.mcp.nogc_async_mut.X`, the copy the seed's fallback order
+picks; `config/di.sdn` follows). Three files stay in `src/lib`, because lib code
+outside mcp imports them: `nogc_async_mut/mcp/helpers` (JSON quote and brace
+constants, imported by ten `llm` modules) with its `helpers_compat`, and
+`nogc_async_mut/mcp/session` (the debug `SessionManager`, imported by
+`debug/coordinator`; it keeps its `compiler.core` upward row until debug
+moves). Privately imported functions of the moved files are `pub` now (83
+`private_import_baseline` rows dropped). Back edges 300 -> 298, upward imports
+273 -> 268.
+
+`test_runner` moved to `src/app/test_runner/<tier>/` (269 of its 284 files over
+five tier directories; the `gc_*` and `nogc_async_mut` copies are facades over
+`nogc_sync_mut`). Every `std.[<tier>.]test_runner.X` and bare
+`<tier>.test_runner.X` reference was rewritten to the file the seed binds
+today: a tier-less import from `src/lib/<tier>/` takes its own tier first,
+anything else the family order (`nogc_async_mut` first). A target that moved
+becomes `app.test_runner.<tier>.X`; a target that stays is named
+`std.<tier>.test_runner.X`. Fifteen files stay in `src/lib`, because lib code
+outside test_runner imports them (`notebook`, `tag_query`,
+`editor/services/diagnostics`) and the closure of their own test_runner
+imports: `test_runner_files`, `test_runner_types`, `test_runner_coverage`,
+`test_manifest`, `test_manifest_scanner` (both tiers), `test_level_detect`,
+`test_executor_composite_parse` (both tiers), `mode_filter`,
+`fixture_discovery`, `doctest_extract`, `compiler_select` and
+`sdoctest/{extractor,types}`. Two moved files named a tier-less std module that
+their own tier defines (`std.spec.in_development`, `std.log`); they now name
+`nogc_sync_mut` explicitly so the binding does not change with the importer's
+location. Upward imports 268 -> 247; back edges stay 298.
+
+`debug` moved to `src/app/debug/<tier>/` (263 of its 298 tier files, from
+`common`, `gc_async_mut`, `nogc_sync_mut` and `nogc_async_mut`; the
+`hardware/debug` VHDL assets are not code and stay). References were rewritten
+with the same seed-binding rule as test_runner. Thirty-five files stay in
+`src/lib`, because lib code outside debug imports them (`jit`, `notebook`,
+`common/contracts/mux`, `terminal`, `baremetal/transport`,
+`hardware/riscv_common`, `debug_doctor`, `replay`) and the closure of their
+own debug imports: the `common/debug` contracts (`capability`, `contracts_v1`,
+`session_core`, `debug_target`, `profile_target`, `debug_profiler`), both
+`coordinator`s with `formats/{debug_provider,debug_types}`, and the
+`remote/{exec,protocol,replay}` pieces the JIT and baremetal transports drive.
+`mcp/session` therefore stays in `src/lib` too. A spec file run as the test entry
+does not get the own-tier preference (the seed resolves an entry file's
+tier-less imports in family order), so the moved `nogc_sync_mut` debug specs
+name the `nogc_async_mut` modules they bound before (13 files, 34 imports). Back edges 298 -> 286, upward
+imports 247 -> 139.

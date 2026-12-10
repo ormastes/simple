@@ -184,7 +184,7 @@ pub fn rt_string_to_int_fn(args: &[Value]) -> Result<Value, CompileError> {
 /// no entry, so any interpreted call died with
 /// `semantic: unknown extern function: rt_string_ends_with`. That is what made
 /// `bin/simple test --sdoctest <file>.md` fail on *every* input: the sdoctest
-/// mode interprets `src/lib/nogc_sync_mut/test_runner/sdoctest/discovery.spl`,
+/// mode interprets `src/app/test_runner/nogc_sync_mut/sdoctest/discovery.spl`,
 /// which calls `file_path.ends_with(".md")`.
 /// See `doc/08_tracking/bug/sdoctest_mode_unknown_extern_rt_string_ends_with_2026-08-07.md`.
 ///

@@ -27,7 +27,7 @@ Usage: simple perf <record|compare|explain|baseline promote> ...
   `Approved`.
 
 All state is read through `RunnerTestDb` /
-`std.test_runner.test_db_compat` — the SAME `doc/08_tracking/test/test_db.sdn`
+`app.test_runner.nogc_async_mut.test_db_compat` — the SAME `doc/08_tracking/test/test_db.sdn`
 the test runner writes, **not** a separate JSON file. This repo uses SDN, not
 JSON/YAML, for all config/data — see `.claude/rules/language.md`.
 

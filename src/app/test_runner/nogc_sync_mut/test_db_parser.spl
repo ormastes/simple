@@ -1,0 +1,425 @@
+# Test Database V3 SDN Parser
+#
+# Parses the V3 SDN table format for test_db.sdn and test_db_runs.sdn.
+
+use std.string_builder.StringBuilder
+use app.test_runner.nogc_sync_mut.string_interner.{TestDbStringInterner, unescape_sdn_string}
+use app.test_runner.nogc_sync_mut.test_db_types.{TrdChangeEvent, TrdCounterRecord, TrdFileRecord, TrdResourceRunRecord, TrdRunRecord, TrdSuiteRecord, TrdTestRecord, TrdTimingRun, TrdTimingSummary}
+
+val RESOURCE_RUNS_HEADER = "resource_runs |run_id, test_path, resource_class, cohort_id, compile_ms, execution_ms, wall_ms, user_cpu_ms, system_cpu_ms, peak_tree_charge_bytes, peak_direct_child_rss_bytes, io_read_bytes, io_write_bytes, pids_peak, evidence_quality, termination, signal, exit_code, budget_status, anomaly_status|"
+
+# =========================================================================
+# Parsed Database
+# =========================================================================
+
+struct ParsedStableDb:
+    interner: TestDbStringInterner
+    files: List<TrdFileRecord>
+    suites: List<TrdSuiteRecord>
+    tests: List<TrdTestRecord>
+    resource_runs: List<TrdResourceRunRecord>
+    integrity_error: text
+
+struct ParsedVolatileDb:
+    counters: List<TrdCounterRecord>
+    timing: List<TrdTimingSummary>
+    timing_runs: List<TrdTimingRun>
+    changes: List<TrdChangeEvent>
+    test_runs: List<TrdRunRecord>
+
+# =========================================================================
+# Table Detection
+# =========================================================================
+
+pub fn detect_table(line: text) -> text:
+    val trimmed = line.trim()
+    if trimmed.starts_with("strings |"):
+        return "strings"
+    if trimmed.starts_with("files |"):
+        return "files"
+    if trimmed.starts_with("suites |"):
+        return "suites"
+    if trimmed.starts_with("tests |"):
+        return "tests"
+    if trimmed.starts_with("counters |"):
+        return "counters"
+    if trimmed.starts_with("timing_runs |"):
+        return "timing_runs"
+    if trimmed.starts_with("timing |"):
+        return "timing"
+    if trimmed.starts_with("changes |"):
+        return "changes"
+    if trimmed.starts_with("test_runs |"):
+        return "test_runs"
+    if trimmed.starts_with("resource_runs |"):
+        return "resource_runs"
+    ""
+
+# =========================================================================
+# CSV-like Field Parsing (handles quoted strings)
+# =========================================================================
+
+pub fn parse_fields(line: text) -> List<text>:
+    var fields: List<text> = []
+    val trimmed = line.trim()
+    var i = 0
+    var current = StringBuilder.new()
+    var in_quote = false
+
+    while i < trimmed.len():
+        val ch = trimmed[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < trimmed.len():
+                current.push(trimmed[i + 1])
+                i = i + 2
+                continue
+            if ch == "\"":
+                in_quote = false
+                i = i + 1
+                continue
+            current.push(ch)
+        else:
+            if ch == "\"":
+                in_quote = true
+                i = i + 1
+                continue
+            if ch == ",":
+                fields.push(current.to_text().trim())
+                current.clear()
+                i = i + 1
+                continue
+            current.push(ch)
+        i = i + 1
+
+    fields.push(current.to_text().trim())
+    fields
+
+# =========================================================================
+# Strict Scalar & Quote Helpers
+# =========================================================================
+
+fn _parse_strict_nonneg_int(s: text) -> i64:
+    val trimmed = s.trim()
+    if trimmed == "":
+        return -1
+    var i = 0
+    while i < trimmed.len():
+        val ch = trimmed[i]
+        if ch < "0" or ch > "9":
+            return -1
+        i = i + 1
+    trimmed.to_int() ?? -1
+
+fn _has_unclosed_quote(line: text) -> bool:
+    val trimmed = line.trim()
+    var i = 0
+    var in_quote = false
+    while i < trimmed.len():
+        val ch = trimmed[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < trimmed.len():
+                i = i + 2
+                continue
+            if ch == "\"":
+                in_quote = false
+        else:
+            if ch == "\"":
+                in_quote = true
+        i = i + 1
+    in_quote
+
+# =========================================================================
+# Parse Stable DB (test_db.sdn)
+# =========================================================================
+
+pub fn parse_stable_db(content: text) -> ParsedStableDb:
+    var interner = TestDbStringInterner.empty()
+    var files: List<TrdFileRecord> = []
+    var suites: List<TrdSuiteRecord> = []
+    var tests: List<TrdTestRecord> = []
+    var resource_runs: List<TrdResourceRunRecord> = []
+    var integrity_error = ""
+
+    var current_table = ""
+    var seen_tables: List<text> = []
+    var string_lines: List<text> = []
+
+    val lines = content.split("\n")
+    for line in lines:
+        val trimmed = line.trim()
+        if trimmed == "":
+            continue
+        if trimmed.starts_with("#"):
+            if trimmed.starts_with("# version:") and trimmed != "# version: 3.0" and integrity_error == "":
+                integrity_error = "unsupported test database version: {trimmed}"
+            continue
+
+        val table = detect_table(line)
+        if table != "":
+            # Flush string lines if switching from strings table
+            if current_table == "strings" and string_lines.len() > 0:
+                # Already parsed inline
+                pass
+            if table == "strings" or table == "files" or table == "suites" or table == "tests" or table == "resource_runs":
+                if seen_tables.contains(table) and integrity_error == "":
+                    integrity_error = "duplicate table header: {table}"
+                elif not seen_tables.contains(table):
+                    seen_tables.push(table)
+            if table == "strings" or table == "files" or table == "suites" or table == "tests":
+                current_table = table
+            elif table == "resource_runs":
+                if trimmed != RESOURCE_RUNS_HEADER and integrity_error == "":
+                    integrity_error = "unsupported resource_runs schema"
+                current_table = table
+            else:
+                if integrity_error == "":
+                    integrity_error = "unsupported stable database table: {table}"
+                current_table = "__unsupported__"
+            continue
+
+        if not line.starts_with(" ") and not line.starts_with("\t"):
+            if integrity_error == "":
+                integrity_error = "unsupported stable database entry: {trimmed}"
+            current_table = "__unsupported__"
+            continue
+
+        if current_table == "__unsupported__":
+            continue
+        if current_table == "":
+            if integrity_error == "":
+                integrity_error = "stable database row appears before any table header"
+            continue
+
+        if current_table == "strings":
+            # Parse: id, value
+            if _has_unclosed_quote(trimmed) and integrity_error == "":
+                integrity_error = "unterminated string literal in strings table"
+            val fields = parse_fields(trimmed)
+            if fields.len() == 2:
+                val sid = _parse_strict_nonneg_int(fields[0])
+                if sid != interner.len() and integrity_error == "":
+                    integrity_error = "strings IDs must be unique and contiguous"
+                if interner.index.has(fields[1]) and integrity_error == "":
+                    integrity_error = "duplicate string value in strings table"
+                interner.intern(fields[1])
+            elif integrity_error == "":
+                integrity_error = "strings row does not match the V3 2-field schema"
+
+        elif current_table == "files":
+            val fields = parse_fields(trimmed)
+            if fields.len() == 2:
+                val fid = _parse_strict_nonneg_int(fields[0])
+                if fid != files.len() and integrity_error == "":
+                    integrity_error = "file IDs must be unique and contiguous"
+                files.push(TrdFileRecord(
+                    file_id: fid,
+                    path_str: _parse_strict_nonneg_int(fields[1])
+                ))
+            elif integrity_error == "":
+                integrity_error = "file row does not match the V3 2-field schema"
+
+        elif current_table == "suites":
+            val fields = parse_fields(trimmed)
+            if fields.len() == 3:
+                val sid = _parse_strict_nonneg_int(fields[0])
+                if sid != suites.len() and integrity_error == "":
+                    integrity_error = "suite IDs must be unique and contiguous"
+                suites.push(TrdSuiteRecord(
+                    suite_id: sid,
+                    file_id: _parse_strict_nonneg_int(fields[1]),
+                    name_str: _parse_strict_nonneg_int(fields[2])
+                ))
+            elif integrity_error == "":
+                integrity_error = "suite row does not match the V3 3-field schema"
+
+        elif current_table == "tests":
+            val fields = parse_fields(trimmed)
+            if fields.len() == 11:
+                val tid = _parse_strict_nonneg_int(fields[0])
+                if tid != tests.len() and integrity_error == "":
+                    integrity_error = "test IDs must be unique and contiguous"
+                if fields[7] != "true" and fields[7] != "false" and integrity_error == "":
+                    integrity_error = "test valid field must be true or false"
+                tests.push(TrdTestRecord(
+                    suite_id: _parse_strict_nonneg_int(fields[1]),
+                    name_str: _parse_strict_nonneg_int(fields[2]),
+                    category_str: _parse_strict_nonneg_int(fields[3]),
+                    status_str: _parse_strict_nonneg_int(fields[4]),
+                    tags_str: fields[5],
+                    description_str: fields[6],
+                    valid: fields[7] != "false",
+                    qualified_by: fields[8],
+                    qualified_at: fields[9],
+                    qualified_reason: fields[10]
+                ))
+            elif integrity_error == "":
+                integrity_error = "test row does not match the V3 11-field schema"
+
+        elif current_table == "resource_runs":
+            val fields = parse_fields(trimmed)
+            if fields.len() == 20 and fields[0] != "" and fields[1] != "":
+                resource_runs.push(TrdResourceRunRecord(
+                    run_id: fields[0],
+                    test_path: fields[1],
+                    resource_class: fields[2],
+                    cohort_id: fields[3],
+                    compile_ms: fields[4],
+                    execution_ms: fields[5],
+                    wall_ms: fields[6],
+                    user_cpu_ms: fields[7],
+                    system_cpu_ms: fields[8],
+                    peak_tree_charge_bytes: fields[9],
+                    peak_direct_child_rss_bytes: fields[10],
+                    io_read_bytes: fields[11],
+                    io_write_bytes: fields[12],
+                    pids_peak: fields[13],
+                    evidence_quality: fields[14],
+                    termination: fields[15],
+                    signal: fields[16],
+                    exit_code: fields[17],
+                    budget_status: fields[18],
+                    anomaly_status: fields[19]
+                ))
+            elif integrity_error == "":
+                integrity_error = "resource_runs row does not match the 20-field schema"
+
+    val string_count = interner.len()
+    for f in files:
+        if (f.path_str < 0 or f.path_str >= string_count) and integrity_error == "":
+            integrity_error = "file path_str references a missing string"
+    for s in suites:
+        if (s.file_id < 0 or s.file_id >= files.len()) and integrity_error == "":
+            integrity_error = "suite references a missing file"
+        if (s.name_str < 0 or s.name_str >= string_count) and integrity_error == "":
+            integrity_error = "suite name_str references a missing string"
+    for t in tests:
+        if (t.suite_id < 0 or t.suite_id >= suites.len()) and integrity_error == "":
+            integrity_error = "test references a missing suite"
+        if (t.name_str < 0 or t.name_str >= string_count) and integrity_error == "":
+            integrity_error = "test name_str references a missing string"
+        if (t.category_str < 0 or t.category_str >= string_count) and integrity_error == "":
+            integrity_error = "test category_str references a missing string"
+        if (t.status_str < 0 or t.status_str >= string_count) and integrity_error == "":
+            integrity_error = "test status_str references a missing string"
+
+    ParsedStableDb(
+        interner: interner,
+        files: files,
+        suites: suites,
+        tests: tests,
+        resource_runs: resource_runs,
+        integrity_error: integrity_error
+    )
+
+# =========================================================================
+# Parse Volatile DB (test_db_runs.sdn)
+# =========================================================================
+
+pub fn parse_volatile_db(content: text) -> ParsedVolatileDb:
+    var counters: List<TrdCounterRecord> = []
+    var timing: List<TrdTimingSummary> = []
+    var timing_runs: List<TrdTimingRun> = []
+    var changes: List<TrdChangeEvent> = []
+    var test_runs: List<TrdRunRecord> = []
+
+    var current_table = ""
+
+    val lines = content.split("\n")
+    for line in lines:
+        val table = detect_table(line)
+        if table != "":
+            current_table = table
+            continue
+
+        val trimmed = line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+
+        val fields = parse_fields(trimmed)
+
+        if current_table == "counters" and fields.len() >= 6:
+            val tid = _parse_strict_nonneg_int(fields[0])
+            if tid < 0:
+                continue
+            val last_10 = if fields.len() >= 7: fields[6] else: ""
+            val fail_rate = if fields.len() >= 8: fields[7].to_float() else: 0.0
+            counters.push(TrdCounterRecord(
+                test_id: tid,
+                total_runs: fields[1].to_int() ?? 0,
+                passed: fields[2].to_int() ?? 0,
+                failed: fields[3].to_int() ?? 0,
+                flaky_count: fields[4].to_int() ?? 0,
+                last_change: fields[5],
+                last_10_runs: last_10,
+                failure_rate_pct: fail_rate
+            ))
+
+        elif current_table == "timing" and fields.len() >= 6:
+            val tid = _parse_strict_nonneg_int(fields[0])
+            if tid < 0:
+                continue
+            timing.push(TrdTimingSummary(
+                test_id: tid,
+                last_ms: fields[1].to_float(),
+                p50: fields[2].to_float(),
+                p90: fields[3].to_float(),
+                p95: fields[4].to_float(),
+                baseline_median: fields[5].to_float(),
+                p99: if fields.len() >= 7: fields[6].to_float() else: 0.0,
+                min_time: if fields.len() >= 8: fields[7].to_float() else: 0.0,
+                max_time: if fields.len() >= 9: fields[8].to_float() else: 0.0,
+                iqr: if fields.len() >= 10: fields[9].to_float() else: 0.0,
+                mean: if fields.len() >= 11: fields[10].to_float() else: 0.0,
+                std_dev: if fields.len() >= 12: fields[11].to_float() else: 0.0,
+                cv_pct: if fields.len() >= 13: fields[12].to_float() else: 0.0,
+                baseline_mean: if fields.len() >= 14: fields[13].to_float() else: 0.0,
+                baseline_std_dev: if fields.len() >= 15: fields[14].to_float() else: 0.0,
+                baseline_cv_pct: if fields.len() >= 16: fields[15].to_float() else: 0.0,
+                baseline_last_updated: if fields.len() >= 17: fields[16] else: "",
+                baseline_run_count: if fields.len() >= 18: (fields[17].to_int() ?? 0) else: 0,
+                baseline_update_reason: if fields.len() >= 19: fields[18] else: ""
+            ))
+
+        elif current_table == "timing_runs" and fields.len() >= 4:
+            val tid = _parse_strict_nonneg_int(fields[0])
+            if tid < 0:
+                continue
+            timing_runs.push(TrdTimingRun(
+                test_id: tid,
+                timestamp: fields[1],
+                duration_ms: fields[2].to_float(),
+                outlier: fields[3] == "true"
+            ))
+
+        elif current_table == "changes" and fields.len() >= 3:
+            val tid = _parse_strict_nonneg_int(fields[0])
+            if tid < 0:
+                continue
+            changes.push(TrdChangeEvent(
+                test_id: tid,
+                change_type: fields[1],
+                run_id: fields[2]
+            ))
+
+        elif current_table == "test_runs" and fields.len() >= 11:
+            test_runs.push(TrdRunRecord(
+                run_id: fields[0],
+                start_time: fields[1],
+                end_time: fields[2],
+                pid: fields[3].to_int() ?? 0,
+                hostname: fields[4],
+                status: fields[5],
+                test_count: fields[6].to_int() ?? 0,
+                passed: fields[7].to_int() ?? 0,
+                failed: fields[8].to_int() ?? 0,
+                crashed: fields[9].to_int() ?? 0,
+                timed_out: fields[10].to_int() ?? 0
+            ))
+
+    ParsedVolatileDb(
+        counters: counters,
+        timing: timing,
+        timing_runs: timing_runs,
+        changes: changes,
+        test_runs: test_runs
+    )

@@ -79,3 +79,29 @@ Verified on ARM64 Linux (`bin/local/simple` seed `f900ca27a82`, `--mode=interpre
   - `test/01_unit/compiler/module_resolver/tier_ambiguity_warning_spec.spl`: 7/7 PASS
   - `test/01_unit/compiler/module_resolver/bare_tier_import_spec.spl`: 2/2 PASS
   - `test/01_unit/compiler/module_resolver/root_lib_shadow_ambiguity_spec.spl`: 3/3 PASS
+
+## 2026-12-10 Concrete instance: `ssr_submitter` and `concurrent.mutex`
+
+`src/lib/gc_async_mut/http_server/ssr_submitter.spl:9` is
+`use std.concurrent.mutex.{mutex_new, mutex_with_lock_keeping, Mutex}`, which is
+tier-less. Two different modules answer that name:
+`nogc_sync_mut/concurrent/mutex.spl` (the 232-line implementation) and
+`nogc_async_mut/concurrent/mutex.spl` (17 lines). `gc_async_mut` has no copy.
+
+By reading the source, both resolvers bind the `nogc_async_mut` copy today:
+- the aligned pure-Simple order and the lib unit-graph checker start at
+  `nogc_async_mut`;
+- the Rust seed first tries the importer's own tier
+  (`preferred_stdlib_variant`, `interpreter_module/path_resolution.rs`), which
+  has no copy here, and then `STDLIB_FAMILY_SEARCH_ORDER`
+  (`module_resolver/mod.rs`), which also starts at `nogc_async_mut`.
+
+This was not measured with a probe. The instance is still live in two ways:
+- the binding flips if either order changes, or if a `gc_async_mut` copy is
+  added;
+- the two copies sit in different lib units (`async` and `rt-base`, see
+  `doc/05_design/lib/stdlib/semantic_library_units.md`), so the unit that
+  `http` depends on is decided by search order rather than by the source text.
+
+Per D2, the fix is to make the import tier-explicit. That is left to the owner
+of `ssr_submitter`.

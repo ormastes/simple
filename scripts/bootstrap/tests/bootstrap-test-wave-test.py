@@ -82,16 +82,16 @@ class WaveTests(unittest.TestCase):
                          'src/app/test_runner_new/main.spl',
                          'src/app/test_runner_new/test_runner_main.spl',
                          'src/app/test_daemon/light_protocol.spl',
-                         'src/lib/nogc_sync_mut/test_runner/test_runner_execute.spl',
-                         'src/lib/nogc_sync_mut/test_runner/test_executor_parsing.spl',
+                         'src/app/test_runner/nogc_sync_mut/test_runner_execute.spl',
+                         'src/app/test_runner/nogc_sync_mut/test_executor_parsing.spl',
                          'src/lib/nogc_sync_mut/spec.spl',
-                         'src/lib/nogc_sync_mut/test_runner/test_runner_output.spl',
-                         'src/lib/nogc_sync_mut/test_runner/sdoctest/runner.spl',
+                         'src/app/test_runner/nogc_sync_mut/test_runner_output.spl',
+                         'src/app/test_runner/nogc_sync_mut/sdoctest/runner.spl',
                          'src/lib/nogc_sync_mut/test_runner/test_runner_files.spl',
-                         'src/lib/nogc_sync_mut/test_runner/test_runner_args.spl',
+                         'src/app/test_runner/nogc_sync_mut/test_runner_args.spl',
                          'src/lib/nogc_sync_mut/test_runner/test_runner_types.spl',
-                         'src/lib/nogc_sync_mut/test_runner/test_runner_async.spl',
-                         'src/lib/nogc_sync_mut/test_runner/worker_memory.spl',
+                         'src/app/test_runner/nogc_sync_mut/test_runner_async.spl',
+                         'src/app/test_runner/nogc_sync_mut/worker_memory.spl',
                          'src/lib/common/convert.spl'):
                 path = source / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -106,7 +106,7 @@ class WaveTests(unittest.TestCase):
                 child.assert_not_called()
             self.assertFalse((output / 'result.json').exists())
             request = json.loads((output / 'request.json').read_text())
-            memory_policy = source / 'src/lib/nogc_sync_mut/test_runner/worker_memory.spl'
+            memory_policy = source / 'src/app/test_runner/nogc_sync_mut/worker_memory.spl'
             self.assertEqual(request['input_hashes'][memory_policy.relative_to(source).as_posix()],
                              GATE.digest(memory_policy))
             original_policy = memory_policy.read_bytes()

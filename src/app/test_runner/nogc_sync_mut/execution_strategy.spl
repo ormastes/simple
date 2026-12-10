@@ -1,0 +1,250 @@
+# Execution Strategy Selection
+#
+# Determines execution mode based on test file path, profile, and configuration.
+# Supports hybrid execution: native, process, safe, container, container-sequential.
+
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestOptions}
+use std.nogc_sync_mut.test_runner.test_level_detect.{path_has_level_segment}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+
+# =========================================================================
+# Execution Mode Enum
+# =========================================================================
+
+enum TestIsolationMode:
+    Native              # Direct process execution (no isolation)
+    Process             # Process with ulimit enforcement
+    Safe                # Process with timeout + ulimit (current safe mode)
+    Container           # Docker/Podman container isolation
+    ContainerSequential # Sequential container (max isolation)
+
+# =========================================================================
+# Execution Strategy
+# =========================================================================
+
+class ExecutionStrategy:
+    mode: text               # "native", "process", "safe", "container", "container_seq"
+    profile_name: text       # "fast", "standard", "slow", "intensive", "critical"
+    container_image: text
+    container_runtime: text  # "docker", "podman", or "auto"
+    memory_mb: i64
+    cpu_cores: f64
+    timeout_sec: i64
+
+impl ExecutionStrategy:
+    static fn create_native() -> ExecutionStrategy:
+        ExecutionStrategy(
+            mode: "native",
+            profile_name: "fast",
+            container_image: "",
+            container_runtime: "",
+            memory_mb: 256,
+            cpu_cores: 1.0,
+            timeout_sec: 60
+        )
+
+    static fn create_process() -> ExecutionStrategy:
+        ExecutionStrategy(
+            mode: "process",
+            profile_name: "standard",
+            container_image: "",
+            container_runtime: "",
+            memory_mb: 512,
+            cpu_cores: 1.0,
+            timeout_sec: 300
+        )
+
+    static fn create_safe() -> ExecutionStrategy:
+        ExecutionStrategy(
+            mode: "safe",
+            profile_name: "standard",
+            container_image: "",
+            container_runtime: "",
+            memory_mb: 512,
+            cpu_cores: 1.0,
+            timeout_sec: 300
+        )
+
+    static fn create_container() -> ExecutionStrategy:
+        ExecutionStrategy(
+            mode: "container",
+            profile_name: "slow",
+            container_image: "simple-test-isolation:latest",
+            container_runtime: "auto",
+            memory_mb: 512,
+            cpu_cores: 1.0,
+            timeout_sec: 600
+        )
+
+    static fn create_container_sequential() -> ExecutionStrategy:
+        ExecutionStrategy(
+            mode: "container_seq",
+            profile_name: "intensive",
+            container_image: "simple-test-isolation:latest",
+            container_runtime: "auto",
+            memory_mb: 512,
+            cpu_cores: 1.0,
+            timeout_sec: 1800
+        )
+
+# =========================================================================
+# Test File Categorization
+# =========================================================================
+
+pub fn categorize_test_file(test_file: text) -> text:
+    """
+    Categorize a test file based on its path.
+
+    Args:
+        test_file: Path to test file
+
+    Returns: Category string (qemu, baremetal, database, integration, unit, other)
+    """
+    if path_has_level_segment(test_file, "qemu") or path_has_level_segment(test_file, "emulator"):
+        return "qemu"
+    if path_has_level_segment(test_file, "baremetal") or path_has_level_segment(test_file, "kernel"):
+        return "baremetal"
+    if path_has_level_segment(test_file, "database"):
+        return "database"
+    # Segment-based so the numbered tree (01_unit/02_integration/03_system)
+    # categorizes identically to the bare mirror.
+    if path_has_level_segment(test_file, "integration"):
+        return "integration"
+    if path_has_level_segment(test_file, "unit"):
+        return "unit"
+    if path_has_level_segment(test_file, "system"):
+        return "system"
+    if path_has_level_segment(test_file, "shared"):
+        return "shared"
+    "other"
+
+# =========================================================================
+# Auto-Selection Logic
+# =========================================================================
+
+fn strategy_auto_select(test_file: text, options: TestOptions) -> ExecutionStrategy:
+    """
+    Automatically select execution strategy based on test file and options.
+
+    Args:
+        test_file: Path to test file
+        options: Test runner options
+
+    Returns: ExecutionStrategy with mode and profile
+    """
+    # CLI override takes precedence
+    val cli_mode = env_get("SIMPLE_TEST_EXECUTION_MODE") ?? ""
+    if cli_mode != "":
+        return strategy_from_mode(mode: cli_mode, test_file: test_file)
+
+    strategy_select_category(test_file)
+
+fn strategy_select_category(test_file: text) -> ExecutionStrategy:
+    # Categorize test file
+    val category = categorize_test_file(test_file)
+
+    # Select strategy based on category
+    if category == "qemu":
+        return ExecutionStrategy(
+            mode: "process",
+            profile_name: "standard",
+            container_image: "",
+            container_runtime: "",
+            memory_mb: 512,
+            cpu_cores: 1.0,
+            timeout_sec: 120
+        )
+    elif category == "baremetal":
+        return ExecutionStrategy(
+            mode: "process",
+            profile_name: "standard",
+            container_image: "",
+            container_runtime: "",
+            memory_mb: 512,
+            cpu_cores: 1.0,
+            timeout_sec: 120
+        )
+    elif category == "database":
+        return ExecutionStrategy(
+            mode: "process",
+            profile_name: "slow",
+            container_image: "",
+            container_runtime: "",
+            memory_mb: 512,
+            cpu_cores: 1.0,
+            timeout_sec: 600
+        )
+    elif category == "integration":
+        return ExecutionStrategy(
+            mode: "safe",
+            profile_name: "standard",
+            container_image: "",
+            container_runtime: "",
+            memory_mb: 512,
+            cpu_cores: 1.0,
+            timeout_sec: 300
+        )
+    elif category == "unit":
+        return ExecutionStrategy(
+            mode: "native",
+            profile_name: "fast",
+            container_image: "",
+            container_runtime: "",
+            memory_mb: 256,
+            cpu_cores: 1.0,
+            timeout_sec: 60
+        )
+    elif category == "system":
+        return ExecutionStrategy(
+            mode: "safe",
+            profile_name: "standard",
+            container_image: "",
+            container_runtime: "",
+            memory_mb: 512,
+            cpu_cores: 1.0,
+            timeout_sec: 300
+        )
+    else:
+        return ExecutionStrategy(
+            mode: "process",
+            profile_name: "standard",
+            container_image: "",
+            container_runtime: "",
+            memory_mb: 512,
+            cpu_cores: 1.0,
+            timeout_sec: 300
+        )
+
+# =========================================================================
+# Mode String Conversion
+# =========================================================================
+
+pub fn strategy_from_mode(mode: text, test_file: text) -> ExecutionStrategy:
+    """
+    Create strategy from explicit mode string (CLI override).
+
+    Args:
+        mode: Execution mode string
+        test_file: Path to test file (unused, for signature compatibility)
+
+    Returns: ExecutionStrategy
+    """
+    if mode == "native" or mode == "compile":
+        return ExecutionStrategy.create_native()
+    elif mode == "process":
+        return ExecutionStrategy.create_process()
+    elif mode == "safe":
+        return ExecutionStrategy.create_safe()
+    elif mode == "container":
+        return ExecutionStrategy.create_container()
+    val container_seq1 = mode == "container-seq"
+    val container_seq2 = mode == "container_seq"
+    val container_seq3 = mode == "container-sequential"
+    if container_seq1 or container_seq2 or container_seq3:
+        return ExecutionStrategy.create_container_sequential()
+    else:
+        return strategy_select_category(test_file)
+
+# =========================================================================
+# Exports
+# =========================================================================
