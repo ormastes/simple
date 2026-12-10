@@ -636,7 +636,7 @@ impl<'a> MirLowerer<'a> {
             && !TEXT_HASH_OWNERS
                 .iter()
                 .any(|owner| self.function_param_types.contains_key(&format!("{owner}.{method}")))
-            && (lambda_call || super::array_move::is_fresh_text_expr(receiver, Some(&self.borrow_summary)))
+            && (lambda_call || super::array_move::is_fresh_text_expr(receiver, Some(&self.borrow_summary), self.type_registry))
     }
 
     pub(super) fn lower_method_call_expr(
@@ -2005,7 +2005,14 @@ impl<'a> MirLowerer<'a> {
                 _ => None,
             };
             if let Some(runtime_name) = unary_runtime {
-                return self.lower_builtin_call_expr(runtime_name, std::slice::from_ref(receiver), TypeId::STRING);
+                let dest =
+                    self.lower_builtin_call_expr(runtime_name, std::slice::from_ref(receiver), TypeId::STRING)?;
+                // Todo 1125: a fresh string or the shared "" (see
+                // `array_move::is_fresh_text_method`).
+                if self.block_array_release {
+                    self.fresh_text_call_regs.insert(dest);
+                }
+                return Ok(dest);
             }
 
             // Canonical substring ABI: rt_slice_text_bytes(text, start, end, 1),

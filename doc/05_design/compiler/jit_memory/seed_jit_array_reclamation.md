@@ -735,12 +735,41 @@ conversions counted as fresh (`is_fresh_string_expr`), so `bang(w).len()`,
   query (`len`, `contains`, ...; text-typed receivers only, never a user
   `text.m` or UFCS function of that name).
 
+Second slice (2026-12-10):
+
+- **Borrowed text parameters** (`compute_text_borrows`, `BorrowSummary::
+  text_param_borrows`): a free function's `text` parameter that every
+  definition only reads (`text_local_only_read`: scalar text queries,
+  comparisons, `+`, print; never written, bound, returned, stored or
+  captured, no `defer`), or passes bare to another borrowed parameter
+  (greatest fixpoint). A query method a user function could bind to (a free
+  `len`, a `text.len`) is not a read. The plain `Call` arm then drops each
+  owned fresh text argument (`is_owned_fresh_text`, unconverted register)
+  right after the call: `count_len(bang(w))`, `bang(bang(w))`.
+- **Call writes to an accumulator**: `string_overwrite_locals` admits a
+  `Let` / assignment whose value is a fresh-text call (or a confirmed method
+  result below), and a text local passed bare to a borrowed parameter
+  (`s = next(s)`) is a read. Lowering (`own_fresh_text_write`) stores the
+  confirmed call register, or a private `rt_string_concat(v, "")` copy when
+  the call did not lower plain (never observed in the jit spec sweep).
+- **`trim` / `lower` / `upper`**: the runtime now returns the shared cached
+  `""` for an empty receiver instead of the receiver itself, so these never
+  hand back a heap string they were given; the MIR fast path that emits
+  `rt_string_trim` / `_to_lower` / `_to_upper` records the result.
+- **`T.m` methods**: `compute_fresh_texts` admits a method under the
+  fresh-object method gates (`fresh_factory_name_ok`, object owner, `self`
+  of exactly the owner, `method_static`, `QualifiedTails`), and lowering
+  confirms the `MethodCallStatic` of that key (`last_method_result`).
+
 Not admitted yet (leaks, never a wrong free): an untyped lambda's result read
-as a receiver (`f(w).len()`, the todo's titled case), call-argument
-temporaries, builtin/method results (`trim`, `substring`, `replace`: not
-attempted), `T.m` callees, a tail `if` statement, call writes to an
-accumulator, and lambda results bound by `val`. Spec:
-`test/01_unit/compiler_core/interpreter/jit_fresh_text_call_release_spec.spl`.
+as a receiver (`f(w).len()`: name-suffix binding of a bare method on `any`),
+`substring` (`rt_slice_text_bytes` returns the receiver for the whole
+string) and `replace` (dispatched by name in codegen, no MIR confirmation
+site), a tail `if` statement, lambda results bound by `val`, arguments of
+lambda / indirect / method calls, and a function returning a local bound to
+a fresh-text call (`fresh_texts` is empty while it is computed). Specs:
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_call_release_spec.spl`,
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_arg_shadow_spec.spl`.
 
 ## 6. Open owner decisions
 
