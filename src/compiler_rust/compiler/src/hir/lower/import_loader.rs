@@ -1485,6 +1485,7 @@ impl Lowerer {
                             ret_ty,
                         );
                         self.module.extern_param_types.insert(extern_fn.name.clone(), param_types);
+                        self.register_extern_link_alias(extern_fn);
                         imported_count += 1;
                     }
                 }

@@ -32,6 +32,44 @@ fn extract_string_lit_expr(expr: &ast::Expr) -> Option<String> {
     }
 }
 
+/// Link target named by an `@extern(...)` attribute: `@extern("runtime", "sym")`
+/// or `@extern(name: "sym")` (ABI kind absent or runtime/c/C). Shared by the
+/// bodied stub form (`FunctionDef`) and the body-less declaration form
+/// (`ExternDef`, todo 1128 part 2). `None` for a plain `@extern`, a non-runtime
+/// ABI kind such as `"bare"`/`"browser"`, or a non-literal target.
+pub(crate) fn extern_attribute_link_target(attributes: &[ast::Attribute]) -> Option<String> {
+    // `extern` is a known attribute name, so source `@extern(...)` is parsed
+    // through `parse_at_as_attribute` into the item attributes, never decorators
+    // (todo 1128): positional args are flat exprs, and `name: "sym"` lands in
+    // `named_args` with only an Identifier placeholder in `args`.
+    for attr in attributes.iter().filter(|a| a.name == "extern") {
+        // Same acceptance as the decorator path: a leading ABI kind other than
+        // runtime/c/C (e.g. "bare", "browser") is not a runtime binding, even
+        // with `name:`. A bare `name:` placeholder Identifier yields None.
+        let kind = attr.args.as_deref().and_then(|a| a.first()).and_then(extract_string_lit_expr);
+        if !matches!(kind.as_deref(), None | Some("runtime" | "c" | "C")) {
+            continue;
+        }
+        if let Some(target) = attr
+            .named_args
+            .iter()
+            .flatten()
+            .find(|(k, _)| k == "name")
+            .and_then(|(_, v)| extract_string_lit_expr(v))
+        {
+            return Some(target);
+        }
+        if let Some([kind, target, ..]) = attr.args.as_deref() {
+            if matches!(extract_string_lit_expr(kind).as_deref(), Some("runtime" | "c" | "C")) {
+                if let Some(target) = extract_string_lit_expr(target) {
+                    return Some(target);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn ast_extern_runtime_target(f: &ast::FunctionDef) -> Option<String> {
     for dec in &f.decorators {
         if let ast::Expr::Identifier(name) = &dec.name {
@@ -57,32 +95,9 @@ pub(crate) fn ast_extern_runtime_target(f: &ast::FunctionDef) -> Option<String> 
     }
     // `extern` is a known attribute name, so source `@extern(...)` is parsed
     // through `parse_at_as_attribute` into `f.attributes`, never `f.decorators`
-    // (todo 1128): positional args are flat exprs, and `name: "sym"` lands in
-    // `named_args` with only an Identifier placeholder in `args`.
-    for attr in f.attributes.iter().filter(|a| a.name == "extern") {
-        // Same acceptance as the decorator path: a leading ABI kind other than
-        // runtime/c/C (e.g. "bare", "browser") is not a runtime binding, even
-        // with `name:`. A bare `name:` placeholder Identifier yields None.
-        let kind = attr.args.as_deref().and_then(|a| a.first()).and_then(extract_string_lit_expr);
-        if !matches!(kind.as_deref(), None | Some("runtime" | "c" | "C")) {
-            continue;
-        }
-        if let Some(target) = attr
-            .named_args
-            .iter()
-            .flatten()
-            .find(|(k, _)| k == "name")
-            .and_then(|(_, v)| extract_string_lit_expr(v))
-        {
-            return Some(target);
-        }
-        if let Some([kind, target, ..]) = attr.args.as_deref() {
-            if matches!(extract_string_lit_expr(kind).as_deref(), Some("runtime" | "c" | "C")) {
-                if let Some(target) = extract_string_lit_expr(target) {
-                    return Some(target);
-                }
-            }
-        }
+    // (todo 1128).
+    if let Some(target) = extern_attribute_link_target(&f.attributes) {
+        return Some(target);
     }
     None
 }

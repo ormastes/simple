@@ -296,6 +296,12 @@ pub struct HirModule {
     /// backend declares these with their real signature and `stdcall` only on
     /// Windows x86 (32-bit); everywhere else the entry is ignored.
     pub extern_system_abi: HashMap<String, (Vec<TypeId>, TypeId)>,
+    /// Body-less extern declarations whose `@extern("runtime", "sym")` /
+    /// `@extern(name: "sym")` attribute names a link symbol other than the
+    /// declared name: declared name -> link symbol (todo 1128 part 2). Calls
+    /// and function values keep the declared name through HIR/MIR lowering
+    /// and are renamed to the link symbol by `apply_abi_symbol_overrides`.
+    pub extern_link_names: HashMap<String, String>,
     /// Function names imported via `use` statements.
     /// These should NOT become global variables in MIR — they are only used
     /// for type resolution during HIR lowering.
@@ -363,6 +369,7 @@ impl HirModule {
             extern_param_types: HashMap::new(),
             imported_method_param_types: HashMap::new(),
             extern_system_abi: HashMap::new(),
+            extern_link_names: HashMap::new(),
             imported_function_names: HashSet::new(),
             type_bindings_log: Vec::new(),
             type_value_kinds: HashMap::new(),

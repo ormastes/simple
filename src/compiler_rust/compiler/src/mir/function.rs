@@ -422,6 +422,9 @@ pub struct MirModule {
     /// `@abi("system")` externs: name -> (param types, return type). Declared
     /// stdcall with real types by the LLVM backend on Windows x86 only.
     pub extern_system_abi: std::collections::HashMap<String, (Vec<crate::hir::TypeId>, crate::hir::TypeId)>,
+    /// Body-less extern alias -> link symbol, copied from
+    /// `HirModule::extern_link_names` (todo 1128 part 2).
+    pub extern_link_names: std::collections::HashMap<String, String>,
     /// Vtable impl records: one entry per `impl Trait for Struct` in this module.
     /// Each entry is (struct_type_id, struct_name, vtable_symbol,
     /// method_fns_by_slot, export_symbol).
@@ -468,6 +471,7 @@ impl MirModule {
             local_globals: std::collections::HashSet::new(),
             extern_fn_names: std::collections::HashSet::new(),
             extern_system_abi: std::collections::HashMap::new(),
+            extern_link_names: std::collections::HashMap::new(),
             vtable_impls: Vec::new(),
             type_value_kinds: std::collections::HashMap::new(),
         }

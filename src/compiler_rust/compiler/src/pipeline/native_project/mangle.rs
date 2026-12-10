@@ -441,6 +441,30 @@ pub(crate) fn apply_abi_symbol_overrides(mir: &mut crate::mir::MirModule, rewrit
 
     let mut renames: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut extern_targets: Vec<String> = Vec::new();
+    // Todo 1128 part 2: body-less extern aliases bind their link symbol at
+    // CALL sites only (`call_renames`). A value use (`GlobalLoad`) keeps the
+    // declared name so codegen refuses it exactly as it refuses a plain
+    // extern used as a value. The alias stays in `extern_fn_names` (as the
+    // bodied form's name does): its module global entry must keep taking the
+    // extern skip in `declare_globals`, or it is re-declared as a
+    // `(i64) -> i64` import of the target and clashes with the target's
+    // runtime signature. A bodied function of the same name in this module
+    // (e.g. a local fn shadowing a glob-imported alias) wins: no rename.
+    // Sorted so an `@abi("system")` signature shared by two aliases of one
+    // target resolves deterministically (first alias by name).
+    let mut call_renames: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut aliases: Vec<(String, String)> = std::mem::take(&mut mir.extern_link_names).into_iter().collect();
+    aliases.sort();
+    for (alias, target) in aliases {
+        if mir.functions.iter().any(|f| f.name == alias && !f.blocks.is_empty()) {
+            continue;
+        }
+        if let Some(sig) = mir.extern_system_abi.remove(&alias) {
+            mir.extern_system_abi.entry(target.clone()).or_insert(sig);
+        }
+        extern_targets.push(target.clone());
+        call_renames.insert(alias, target);
+    }
     for func in &mut mir.functions {
         if let Some(c_sym) = func
             .attributes
@@ -473,7 +497,7 @@ pub(crate) fn apply_abi_symbol_overrides(mir: &mut crate::mir::MirModule, rewrit
     for sym in extern_targets {
         mir.extern_fn_names.insert(sym);
     }
-    if renames.is_empty() {
+    if renames.is_empty() && call_renames.is_empty() {
         return;
     }
     for func in &mut mir.functions {
@@ -481,12 +505,14 @@ pub(crate) fn apply_abi_symbol_overrides(mir: &mut crate::mir::MirModule, rewrit
             for inst in &mut block.instructions {
                 match inst {
                     MirInst::Call { target, .. } => {
-                        if let Some(mapped) = renames.get(target.name()) {
+                        if let Some(mapped) = renames.get(target.name()).or_else(|| call_renames.get(target.name())) {
                             *target = target.with_name(mapped.clone());
                         }
                     }
                     MirInst::InterpCall { func_name, .. } => {
-                        if let Some(mapped) = renames.get(func_name.as_str()) {
+                        if let Some(mapped) =
+                            renames.get(func_name.as_str()).or_else(|| call_renames.get(func_name.as_str()))
+                        {
                             *func_name = mapped.clone();
                         }
                     }
