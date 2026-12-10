@@ -8,6 +8,7 @@
 #       receipt.sdn             write-once ownership receipt (artifact_kind: "archive")
 
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.common.path_pure.{path_normalize}
 use std.io_runtime.{file_exists, file_read, file_copy, file_delete, file_rename, file_size_raw, file_hash_sha256_or_shell, dir_create_all, env_get, host_os, host_arch, getpid}
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_keep_newest_dirs}
 use std.nogc_sync_mut.io.pipe.{stdout_flush}
@@ -76,8 +77,10 @@ pub fn library_unit_static_whole_archive_flags_v1(archives: [text], target_or_os
     flags
 
 fn _static_strip_scv_snapshot_prefix_v1(repo_root: text, raw_path: text) -> text:
-    var p = raw_path.replace("\\", "/")
-    val norm_root = repo_root.replace("\\", "/")
+    # Lexical `..` fold: `src/app/../lib/x.spl` must be judged as `src/lib/x.spl`,
+    # or it would bypass the src/lib ownership guard.
+    var p = path_normalize(raw_path.replace("\\", "/"))
+    val norm_root = path_normalize(repo_root.replace("\\", "/"))
     if norm_root != "" and norm_root != "." and p.starts_with(norm_root + "/"):
         p = p.substring(norm_root.byte_len() + 1)
     val scv_marker = "build/scv/snapshots/"
@@ -305,9 +308,17 @@ fn _static_record_families_v1(unit_dir: text, unit: text, names: [text], row_fam
         if idx < 0 or idx >= row_families.len():
             return Err("unit '{unit}': staged object '{name}' maps to no closure row")
         out[name] = row_families[idx]
+    # Two modules can sanitize to one object name (`a.b` and `a_b`). Staging is
+    # write-once, so after a reorder `<i>_a_b.o` may hold the OTHER module's
+    # code: a name-derived family is only sound when every module sharing the
+    # name has one family. Refuse a cross-family collision instead of guessing
+    # (a gc object labelled common would enter a restricted link).
     var by_module: Dict<text, text> = {}
     for name in names:
-        by_module[name.substring(name.index_of("_") + 1)] = out[name]
+        val smod = name.substring(name.index_of("_") + 1)
+        if by_module.contains_key(smod) and by_module[smod] != out[name]:
+            return Err("LIBRARY_UNIT_OBJECT_NAME_COLLISION: unit '{unit}': modules of families '{by_module[smod]}' and '{out[name]}' both stage as '*_{smod}'; rename one module")
+        by_module[smod] = out[name]
     for rname in receipt_names:
         val rmod = rname.substring(rname.index_of("_") + 1)
         if not out.contains_key(rname) and by_module.contains_key(rmod):

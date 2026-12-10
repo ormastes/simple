@@ -415,6 +415,22 @@ gain; 4-6 block correctness of a split build.
    as is. Stage 3 layout: the full-CLI build's entry is `src/app/cli/main.spl`
    and the nearest manifest above it is `src/app/simple.sdn` (`simple-app`,
    no root `simple.sdn` exists), so the target directory is `src/app`.
+   Carve-out (predates the guard): in a `simple-app` closure the
+   primitive-static route runs BEFORE the guard, so an unlisted row in
+   `src/lib/{core,pure,math,nogc_async_mut_noalloc}/`, one of the 14 top-level
+   `src/lib/*.spl` primitive files, or the host's
+   `src/lib/nogc_sync_mut/platform/<os>[/<cpu>]/` dir links into
+   `libsimple-primitive-<os>-<cpu>.a` and never fails UNOWNED (nor is it
+   family-filtered). Measured 2026-12-10: those dirs hold 0 files under a
+   `gc_*` path segment (core 1, pure 6, math 6, nogc_async_mut_noalloc 188,
+   platform 9). Row paths are folded lexically (`path_normalize`) before
+   ownership, so `src/app/../lib/x.spl` is judged as `src/lib/x.spl`. A
+   non-library (target) manifest that lists a `src/lib` source is refused
+   (`LIBRARY_UNIT_TARGET_LISTS_STD`): target rows link unfiltered, so std must
+   be listed by a library unit. Two modules of different families that
+   sanitize to one staged object name (`a.b`, `a_b`) are refused
+   (`LIBRARY_UNIT_OBJECT_NAME_COLLISION`): staging is write-once, so a
+   name-derived family could label a gc object common after a reorder.
 5. **Unit-aware module resolution.** 3,088 tier-less imports resolve by a tier
    search order that is written four ways in five places (§1). Per-unit builds need one
    order, and an import that resolves outside the importer's declared
