@@ -26,7 +26,7 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
     set(SPL_PLATFORM windows)
 else()
-    set(SPL_PLATFORM linux)  # Default
+    message(FATAL_ERROR "Unsupported startup platform: '${CMAKE_SYSTEM_NAME}' (no silent linux fallback)")
 endif()
 
 # Detect architecture from CMAKE_SYSTEM_PROCESSOR
@@ -45,12 +45,7 @@ elseif(_proc MATCHES "^riscv64")
 elseif(_proc MATCHES "^riscv32")
     set(SPL_ARCH riscv32)
 else()
-    # Fallback to pointer size for x86 family
-    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
-        set(SPL_ARCH x86_64)
-    else()
-        set(SPL_ARCH x86)
-    endif()
+    message(FATAL_ERROR "Unsupported startup architecture: '${CMAKE_SYSTEM_PROCESSOR}' (no pointer-size fallback)")
 endif()
 
 # ---- Hosted CRT (Linux/FreeBSD/macOS/Windows) ----

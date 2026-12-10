@@ -1,0 +1,71 @@
+# reason: pure-Simple array header layout model operates directly on tagged pointer words, flags, and byte lengths
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+# Pilot 1: Pure-Simple array length & byte-validation contract.
+# Aligns asm_constraints_helpers.spl (simple.dense.array_len),
+# core_array.spl (rt_array_len), runtime_native.c, and enum_wire.spl.
+
+pub val PURE_ARRAY_TAG_MASK: i64 = 7
+pub val PURE_ARRAY_TAG_VALUE: i64 = 1
+pub val PURE_ARRAY_MIN_PTR: i64 = 4096
+pub val PURE_ARRAY_HEADER_KIND: i64 = 2
+pub val PURE_ARRAY_PACKED_BYTES_FLAG: i64 = 8
+pub val PURE_ARRAY_INVALID_ERR: i64 = -22
+
+pub struct TaggedArrayHeaderV1:
+    raw_word: i64
+    kind_byte: i64
+    flags: i64
+    length: i64
+    capacity: i64
+
+pub struct PureArrayLenResultV1:
+    length: i64
+    used_fast_path: bool
+    allocations: i64
+    created_future: bool
+    valid_header: bool
+
+pub fn pure_array_fast_path_eligible_v1(raw_word: i64, kind_byte: i64) -> bool:
+    val tag_ok = (raw_word & PURE_ARRAY_TAG_MASK) == PURE_ARRAY_TAG_VALUE
+    val ptr_ok = raw_word >= PURE_ARRAY_MIN_PTR
+    val kind_ok = kind_byte == PURE_ARRAY_HEADER_KIND
+    tag_ok and ptr_ok and kind_ok
+
+pub fn pure_array_len_v1(header: TaggedArrayHeaderV1) -> PureArrayLenResultV1:
+    if pure_array_fast_path_eligible_v1(header.raw_word, header.kind_byte):
+        val safe_len = if header.length < 0: 0 else: header.length
+        return PureArrayLenResultV1(
+            length: safe_len,
+            used_fast_path: true,
+            allocations: 0,
+            created_future: false,
+            valid_header: header.length >= 0
+        )
+    PureArrayLenResultV1(
+        length: 0,
+        used_fast_path: false,
+        allocations: 0,
+        created_future: false,
+        valid_header: false
+    )
+
+pub fn pure_array_bytes_validate_v1(flags: i64, tagged_items: [i64]) -> i64:
+    if flags != 0 and flags != PURE_ARRAY_PACKED_BYTES_FLAG:
+        return PURE_ARRAY_INVALID_ERR
+    if flags == PURE_ARRAY_PACKED_BYTES_FLAG:
+        return tagged_items.len()
+    for item in tagged_items:
+        if (item & PURE_ARRAY_TAG_MASK) != 0:
+            return PURE_ARRAY_INVALID_ERR
+        val byte = item >> 3
+        if byte < 0 or byte > 255:
+            return PURE_ARRAY_INVALID_ERR
+    tagged_items.len()
+
+pub fn pure_array_enum_wire_compat_v1(header: TaggedArrayHeaderV1, declared_arity: i64) -> bool:
+    if declared_arity < 2:
+        return false
+    val res = pure_array_len_v1(header)
+    res.length == declared_arity

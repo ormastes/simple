@@ -1,0 +1,134 @@
+"""
+## Purpose and audience
+System specification and operator manual for separate-artifact host effect dual-run comparison (`read_only_file_view`), independent out-of-band OS effect verification, and non-compensating dual-baseline performance, whole-tree memory, and distribution/storage release gates (`UCB95 <= 1.000`).
+Audience: Runtime, OS/SOSIX, performance qualification, and release engineers.
+Requirements covered: REQ-PRSB-011, REQ-PRSB-012, NFR-PRSB-004, NFR-PRSB-005.
+
+## Operator workflow
+Run `src/compiler_rust/target/bootstrap/simple test test/03_system/runtime/pure_simple_dual_effect_and_perf_gate_spec.spl` and score via `sh scripts/check/sspec-score-seed-lane.shs test/03_system/runtime/pure_simple_dual_effect_and_perf_gate_spec.spl`.
+
+## Compatibility and limitations
+Validates separate-artifact effect comparison logic, silent-no-write detection, `UCB95 <= 1.000` paired gating, Spy contamination invalidation, and non-compensating failure logic in-process. Hardware-specific benchmarks remain pinned per target machine.
+
+## Verification guidance and troubleshooting
+Inspect `src/lib/common/rt_hal/migration/perf_memory_storage_gate_v1.spl` and `src/lib/nogc_sync_mut/io/read_only_file_view.spl`.
+"""
+# Lifecycle: doc/01_research/local/pure_simple_runtime_startup_bootstrap.md ; doc/03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md ; doc/04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon_v1.md ; doc/05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md
+# @manual_section: primary
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.common.rt_hal.migration.perf_memory_storage_gate_v1.{
+    ResourceGateKindV1, MetricDirectionV1, DualBaselineGateVerdictV1,
+    DeterministicCapCheckV1, PairedSampleGateInputV1, ExternalFsEffectV1,
+    evaluate_deterministic_cap_v1, evaluate_paired_gate_v1,
+    evaluate_non_compensating_suite_v1, compare_separate_artifact_effects_v1
+}
+
+val DIGEST_A: text = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+
+fn _verdict_name(v: DualBaselineGateVerdictV1) -> text:
+    match v:
+        case DualBaselineGateVerdictV1.Pass: "PASS"
+        case DualBaselineGateVerdictV1.Fail: "FAIL"
+        case DualBaselineGateVerdictV1.Inconclusive: "INCONCLUSIVE"
+        case DualBaselineGateVerdictV1.Invalidated: "INVALIDATED"
+
+# @step: Run separate-artifact read_only_file_view OS effect comparisons and silent-no-write / symlink negative controls
+fn step_verify_separate_artifact_effects() -> text:
+    val base_eff = ExternalFsEffectV1(
+        returned_ok: true, error_code: "", exists: true, byte_size: 4096,
+        content_sha256: DIGEST_A, mode: 420, symlink_followed: false, descriptor_pinned: true
+    )
+    val cand_eff = ExternalFsEffectV1(
+        returned_ok: true, error_code: "", exists: true, byte_size: 4096,
+        content_sha256: DIGEST_A, mode: 420, symlink_followed: false, descriptor_pinned: true
+    )
+    val match_ok = compare_separate_artifact_effects_v1("artifact-c-v1", "artifact-simple-v2", base_eff, cand_eff, true).unwrap()
+    val same_art_err = match compare_separate_artifact_effects_v1("artifact-same", "artifact-same", base_eff, cand_eff, true):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("SEPARATE_ARTIFACTS_REQUIRED"): "SEPARATE_ARTIFACTS_REQUIRED" else: e
+    val mock_no_write = ExternalFsEffectV1(
+        returned_ok: true, error_code: "", exists: false, byte_size: 0,
+        content_sha256: "", mode: 0, symlink_followed: false, descriptor_pinned: true
+    )
+    val silent_err = match compare_separate_artifact_effects_v1("artifact-c-v1", "artifact-mock", base_eff, mock_no_write, true):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("SILENT_NO_WRITE_DETECTED"): "SILENT_NO_WRITE_DETECTED" else: e
+    val follow_err = match compare_separate_artifact_effects_v1("artifact-c-v1", "artifact-sym", base_eff, ExternalFsEffectV1(
+        returned_ok: true, error_code: "", exists: true, byte_size: 4096,
+        content_sha256: DIGEST_A, mode: 420, symlink_followed: true, descriptor_pinned: true
+    ), true):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("NO_FOLLOW_VIOLATION"): "NO_FOLLOW_VIOLATION" else: e
+    "match_ok={match_ok};same_art={same_art_err};silent={silent_err};nofollow={follow_err}"
+
+# @step: Evaluate dual-baseline UCB95 performance/memory/storage gates, Spy invalidation, and non-compensating rules
+fn step_verify_dual_baseline_resource_gates() -> text:
+    val speed_ok = evaluate_paired_gate_v1(PairedSampleGateInputV1(
+        gate: ResourceGateKindV1.ExecutionSpeed, workload: "cli_version",
+        direction: MetricDirectionV1.LowerIsBetter, spy_enabled: false, n_pairs: 60,
+        ratio_vs_frozen_ucb95: 0.96, ratio_vs_last_ucb95: 0.99,
+        p95_vs_frozen_ucb95: 0.98, p95_vs_last_ucb95: 1.0,
+        timed_out: false, omitted_work: false, noisy_inconclusive: false
+    ))
+    val speed_slow = evaluate_paired_gate_v1(PairedSampleGateInputV1(
+        gate: ResourceGateKindV1.ExecutionSpeed, workload: "cli_version",
+        direction: MetricDirectionV1.LowerIsBetter, spy_enabled: false, n_pairs: 60,
+        ratio_vs_frozen_ucb95: 0.95, ratio_vs_last_ucb95: 1.03,
+        p95_vs_frozen_ucb95: 0.98, p95_vs_last_ucb95: 1.04,
+        timed_out: false, omitted_work: false, noisy_inconclusive: false
+    ))
+    val spy_bad = evaluate_paired_gate_v1(PairedSampleGateInputV1(
+        gate: ResourceGateKindV1.MemoryTree, workload: "build_tree_peak",
+        direction: MetricDirectionV1.LowerIsBetter, spy_enabled: true, n_pairs: 30,
+        ratio_vs_frozen_ucb95: 0.9, ratio_vs_last_ucb95: 0.9,
+        p95_vs_frozen_ucb95: 0.9, p95_vs_last_ucb95: 0.9,
+        timed_out: false, omitted_work: false, noisy_inconclusive: false
+    ))
+    val noisy = evaluate_paired_gate_v1(PairedSampleGateInputV1(
+        gate: ResourceGateKindV1.BuildToolingSpeed, workload: "warm_noop",
+        direction: MetricDirectionV1.LowerIsBetter, spy_enabled: false, n_pairs: 30,
+        ratio_vs_frozen_ucb95: 1.0, ratio_vs_last_ucb95: 1.0,
+        p95_vs_frozen_ucb95: 1.0, p95_vs_last_ucb95: 1.0,
+        timed_out: false, omitted_work: false, noisy_inconclusive: true
+    ))
+    val size_ok = evaluate_deterministic_cap_v1(DeterministicCapCheckV1(
+        gate: ResourceGateKindV1.DistributionStorage, workload: "minimal_bin",
+        frozen_bytes: 500000, last_accepted_bytes: 490000, candidate_bytes: 480000
+    ))
+    val size_big = evaluate_deterministic_cap_v1(DeterministicCapCheckV1(
+        gate: ResourceGateKindV1.DistributionStorage, workload: "minimal_bin",
+        frozen_bytes: 500000, last_accepted_bytes: 490000, candidate_bytes: 495000
+    ))
+    val suite_pass = evaluate_non_compensating_suite_v1([speed_ok, size_ok])
+    val suite_blocked = evaluate_non_compensating_suite_v1([speed_ok, size_big])
+    "speed_ok={_verdict_name(speed_ok)};speed_slow={_verdict_name(speed_slow)};spy_bad={_verdict_name(spy_bad)};noisy={_verdict_name(noisy)};size_ok={_verdict_name(size_ok)};size_big={_verdict_name(size_big)};suite_pass={_verdict_name(suite_pass)};suite_blocked={_verdict_name(suite_blocked)}"
+
+describe "Separate-Artifact Effect Dual-Run and Dual-Baseline Release Gates":
+
+    it "verifies separate-artifact read_only_file_view OS effects and catches silent no-write mocks":
+        # @req REQ-PRSB-011
+        # @capture(exec): separate-artifact effect comparison and silent-no-write / symlink negative controls
+        step("Compare matching separate-artifact file_view effects, reject same-artifact checks, and trigger silent-no-write and symlink negative controls")
+        val out = step_verify_separate_artifact_effects()
+        expect(out).to_contain("match_ok=SEPARATE_ARTIFACT_EFFECTS_MATCH") # oracle: separate artifacts with identical external OS effects pass
+        expect(out).to_contain("same_art=SEPARATE_ARTIFACTS_REQUIRED") # oracle: testing old and new inside same artifact fails
+        expect(out).to_contain("silent=SILENT_NO_WRITE_DETECTED") # oracle: write returning ok without creating file fails
+        expect(out).to_contain("nofollow=NO_FOLLOW_VIOLATION") # oracle: symlink-following candidate fails no-follow check
+
+    it "enforces dual-baseline UCB95 <= 1.000, Spy-free measurements, and non-compensating resource gates":
+        # @req REQ-PRSB-012
+        # @req NFR-PRSB-004
+        # @req NFR-PRSB-005
+        # @capture(exec): dual-baseline statistical/size gates and non-compensating suite verdicts
+        step("Evaluate UCB95 <= 1.000 against frozen and last-accepted baselines, Spy invalidation, inconclusive noise, and storage byte caps")
+        val out = step_verify_dual_baseline_resource_gates()
+        expect(out).to_contain("speed_ok=PASS") # oracle: candidate <= 1.000 vs both frozen and last baselines passes
+        expect(out).to_contain("speed_slow=FAIL") # oracle: regression vs last accepted (> 1.000) fails even when faster than frozen
+        expect(out).to_contain("spy_bad=INVALIDATED") # oracle: Spy instrumentation invalidates shipping measurement
+        expect(out).to_contain("noisy=INCONCLUSIVE") # oracle: noisy tie stays inconclusive and cannot close gate
+        expect(out).to_contain("size_ok=PASS") # oracle: smaller byte footprint <= both baselines passes
+        expect(out).to_contain("size_big=FAIL") # oracle: larger byte footprint than last accepted fails storage cap
+        expect(out).to_contain("suite_pass=PASS") # oracle: all-pass gates promote candidate
+        expect(out).to_contain("suite_blocked=FAIL") # oracle: speed improvement cannot compensate for oversized bundle

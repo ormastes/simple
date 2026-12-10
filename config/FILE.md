@@ -28,7 +28,7 @@ Configuration files for build, test, packaging, and tooling.
 | `media` | Media codec and container format policy (`format_policy.sdn`) |
 | `packaging` | Packaging configurations |
 | `perf` | Entry-point import-closure baselines (`entry_closure_baselines.sdn`) frozen by check-entry-closure-ratchet.shs |
-| `policy` | Policy tables: `unsafe_region_owners.sdn` (E-MC-REP-001 owner/reviewers by path area), `diagnostic_policy.sdn` (scheduled per-rule diagnostic severity, DiagnosticRulePolicy), `host_access_policy.sdn` (reviewed SoSIX/HAL host-access grants and safe replacements) |
+| `policy` | Policy tables: `unsafe_region_owners.sdn` (E-MC-REP-001 owner/reviewers by path area), `diagnostic_policy.sdn` (scheduled per-rule diagnostic severity, DiagnosticRulePolicy), `host_access_policy.sdn` (reviewed SoSIX/HAL host-access grants and safe replacements), `runtime_owner_policy_v1.sdn` (family-granular pure-Simple runtime owner & ABI transition policy) |
 | `process.sdn` | Process configuration |
 | `release` | Release qualification claims: `maturity_claims.sdn` (D0..D6 per product x platform, checked by check-maturity-claims.shs) |
 | `providers` | STile and backend provider descriptors (`provider_descriptor_v1` SDN manifests) |
