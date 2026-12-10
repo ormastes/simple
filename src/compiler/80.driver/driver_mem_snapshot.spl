@@ -112,15 +112,79 @@ fn _snapshot_append(
 fn mem_snapshot_owner_v1(hir_shard_child: bool, mir_shard_child: bool) -> bool:
     not hir_shard_child and not mir_shard_child
 
+# MIR shard workers never own the parent sink (see above) but still record
+# provider_session rows, each to its own file: `<base>.shard<index>` for a
+# SIMPLE_MIR_SHARD "<index>/<count>" spec, claimed O_EXCL like the parent.
+# "" when snapshots are off, the process is not a shard, or the spec is malformed.
+fn mem_snapshot_worker_path_v1(base: text, shard_spec: text) -> text:
+    if base == "" or shard_spec == "":
+        return ""
+    val slash = shard_spec.index_of("/")
+    if slash <= 0:
+        return ""
+    val idx = shard_spec.substring(0, slash)
+    for ch in idx.chars():
+        if "0123456789".index_of(ch) < 0:
+            return ""
+    "{base}.shard{idx}"
+
+var _mem_mir_tried: bool = false
+var _mem_mir_sink: bool = false
+
+# Lazy, idempotent sink for MIR-phase rows (the HIR phase's finish closes the
+# HIR sink first, so MIR rows need their own file). Workers use
+# `<base>.shard<N>`; the owner (spec "") uses `<base>.mir`, because the parent
+# path is already claimed O_EXCL. A failed claim is NON-fatal: nothing is
+# recorded and the build continues. No-op when snapshots are off.
+fn mem_snapshot_mir_open_v1(shard_spec: text) -> bool:
+    if _mem_snapshot_fd >= 0:
+        return true
+    if _mem_mir_tried:
+        return false
+    _mem_mir_tried = true
+    val base = env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? ""
+    if base == "":
+        return false
+    val path = if shard_spec == "": "{base}.mir" else: mem_snapshot_worker_path_v1(base, shard_spec)
+    if path == "":
+        return false
+    var rc = _mem_snapshot_begin_at(path, false, "mir")
+    if rc == -2:
+        # Same-N rerun (fork respawn after kill/OOM, orchestrator retry) finds the
+        # earlier run's file: keep both, never lose rows. Cleanup owner: the
+        # evidence consumer removes <file>, <file>.mir, <file>.shard*, <file>.*.p<pid>.
+        # TODO: a persistent-shm worker has a constant pid, so job 3+ with an identical
+        # shard spec hits EEXIST again here and disables its sink; needs a per-job suffix.
+        rc = _mem_snapshot_begin_at("{path}.p{getpid()}", false, "mir")
+    if rc < 0:
+        eprint "mem snapshot MIR sink disabled: {mem_snapshot_begin_error()}"
+        return false
+    _mem_mir_sink = true
+    true
+
+# Terminal row + close for the MIR sink; true (no-op) when none was opened.
+fn mem_snapshot_mir_finish_v1() -> bool:
+    mem_snapshot_mir_finish_with_outcome_v1("mir-complete")
+
+# Also re-arms the lazy open (one MIR sink per phase run).
+fn mem_snapshot_mir_finish_with_outcome_v1(outcome: text) -> bool:
+    _mem_mir_tried = false
+    if not _mem_mir_sink:
+        return true
+    _mem_mir_sink = false
+    mem_snapshot_finish_with_outcome(outcome)
+
 # Returns 0 when disabled, 1 when safely established, -2 when the target
 # already exists (O_EXCL / ERROR_FILE_EXISTS), and -1 on other fail-closed
 # setup failure.  The runtime owner validates every writable path component
 # without following symlinks and opens an absent regular target O_EXCL,
 # O_NOFOLLOW, O_APPEND and O_CLOEXEC.
 fn mem_snapshot_begin() -> i64:
+    _mem_snapshot_begin_at(env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? "", true)
+
+fn _mem_snapshot_begin_at(path: text, claim_spy: bool, phase: text = "hir") -> i64:
     if _mem_snapshot_fd >= 0:
         return -1
-    val path = env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? ""
     if path == "":
         _mem_snapshot_enabled = false
         return 0
@@ -136,8 +200,9 @@ fn mem_snapshot_begin() -> i64:
         _mem_snapshot_failed = true
         _mem_snapshot_last_error = mem_snapshot_format_open_error(path, open_rc)
         return open_rc
-    _mem_spy_claim(env_get_opt("SIMPLE_SPY_TRACE_FILE") ?? "")
-    if not _snapshot_append("open", "hir", -1, "", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0):
+    if claim_spy:
+        _mem_spy_claim(env_get_opt("SIMPLE_SPY_TRACE_FILE") ?? "")
+    if not _snapshot_append("open", phase, -1, "", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0):
         val _ = rt_mem_snapshot_close(_mem_snapshot_fd)
         _mem_snapshot_fd = -1
         _mem_spy_close()
@@ -239,6 +304,7 @@ pub fn mem_snapshot_begin_error() -> text:
         return "SIMPLE_MEM_SNAPSHOT_FILE already open in this process"
     return "SIMPLE_MEM_SNAPSHOT_FILE could not be established safely"
 
+export mem_snapshot_worker_path_v1, mem_snapshot_mir_open_v1, mem_snapshot_mir_finish_v1, mem_snapshot_mir_finish_with_outcome_v1
 export mem_snapshot_begin, mem_snapshot_record, mem_snapshot_finish
 export mem_snapshot_record_promotion, mem_snapshot_spy_markers_v1
 export mem_snapshot_finish_with_outcome, mem_snapshot_abort
