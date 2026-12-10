@@ -396,10 +396,13 @@ Stage 1 of `doc/05_design/lib/stdlib/semantic_library_units.md`, §5 items 4-5.
   worker memo key carries the importer UNIT (`driver_library_unit_owner_v1`;
   "" when inactive, so today's memo counts are unchanged); SCV snapshot paths
   (`.../build/scv/snapshots/scv-revision-vN-<id>/<rel>`) map back to `<rel>` in
-  `_lu_rel_v1` (manifests are read from the checkout, not the snapshot); a
-  manifest load error FAILS the scope, except the entry's own manifest naming
-  neither `source_paths` nor `dependencies` (examples/08_gpu/backends/*,
-  config/log_opt: not unit manifests -> inactive); the dynlib/static partition
+  `_lu_rel_v1` (units/manifests read from the CURRENT checkout, not the snapshot:
+  another checkout's snapshot or a post-freeze manifest edit is judged against
+  today's manifests; paths compared lexically, symlinks not resolved); a
+  load keeps draining past a broken manifest and FAILS only if some manifest read
+  (parsed or raw text) names `source_paths`; package-form, profile-only and
+  config/log_opt manifests stay inactive; an unknown `scv-revision-vN` is
+  refused); the dynlib/static partition
   refuses any closure with a listed unit (`LIBRARY_UNIT_SOURCES_UNSUPPORTED:`,
   surfaced as a hard packaging error, not the `no-library-units:` fallback).
   All family-list literals (closure core x3, go_to_end, deps scanner, loader map
