@@ -1,0 +1,76 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Closure walk: a missing module never binds a namespace-root facade
+
+`_driver_resolve_entry_import` drops one terminal segment at a time because
+`use module.item` imports the containing module. Without a stop, a spelling
+whose module does not exist (`app.ffi_gen.types` after `ffi_gen` moved,
+`compiler.linker.pe_inspect` outside the numbered-compiler table) dropped all
+the way to `src/app/__init__.spl` or `src/compiler/__init__.spl`: comment-only
+facades that define nothing. The closure then compiled the importer against a
+module that has none of its names, with no diagnostic.
+
+The resolver now answers "" (unresolved) when stripping lands on a
+namespace-root facade (`src/<name>/__init__.spl` or `mod.spl`) that does not
+define the dropped name. Legitimate `module.item` forms still resolve: an item
+of a module file, and an item of a non-root package facade.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:driver
+# @tag:resolver
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{write_file, dir_create_all, dir_remove_all}
+use compiler.common.source_root_resolution.{SourceRootResolutionV1}
+use compiler.driver.driver_source_loading.{_driver_resolve_entry_import, driver_resolve_closure_import_v1}
+
+fn resolved(module: text, importer_dir: text) -> text:
+    _driver_resolve_entry_import(module, importer_dir).replace("\\", "/")
+
+fn fixture_importer_dir() -> text:
+    # Two single-segment packages beside an importer: one facade defines the
+    # imported item, the other is comment-only like src/app/__init__.spl.
+    val root = "build/spec_entry_import_stale_root_facade"
+    val _removed = dir_remove_all(root)
+    val _a = dir_create_all(root + "/zzdefines")
+    val _b = dir_create_all(root + "/zzempty")
+    val _c = write_file(root + "/zzdefines/__init__.spl", "pub fn zz_item() -> i64:\n    1\n")
+    val _d = write_file(root + "/zzempty/__init__.spl", "# namespace root, defines nothing\n")
+    root
+
+fn closure_bind(module: text, importer_dir: text) -> text:
+    # The closure walk's own entry: source-root layer, then checkout fallback.
+    match driver_resolve_closure_import_v1(module, ["src/compiler", "src/app", "src/lib"], importer_dir):
+        case SourceRootResolutionV1.Found(p): p.replace("\\", "/")
+        case SourceRootResolutionV1.Missing: "MISSING"
+        case SourceRootResolutionV1.Ambiguous(r): "AMBIGUOUS:" + r
+
+describe "closure walk stale module spellings":
+    it "does not bind src/compiler/__init__.spl for a missing compiler module":
+        expect(resolved("compiler.zz_no_such_layer_module.item", "src/compiler/20.hir")).to_equal("")
+        expect(resolved("compiler.zz_no_such_module", "src/app/log")).to_equal("")
+
+    it "does not bind src/app/__init__.spl for a missing app module":
+        expect(resolved("app.zz_no_such_app.zz_no_such_module", "src/app/log")).to_equal("")
+        expect(resolved("app.zz_no_such_app.zz_mod.Item", "src/app/cli")).to_equal("")
+
+    it "still resolves module.item to the containing module file":
+        expect(resolved("compiler.hir.hir_types.HirModule", "src/app/log").ends_with("/20.hir/hir_types.spl")).to_equal(true)
+
+    it "still resolves package.item to a non-root package facade":
+        expect(resolved("compiler.hir.ZzItemOfFacade", "src/app/log").ends_with("/20.hir/__init__.spl")).to_equal(true)
+
+    it "still resolves an exact root package spelling":
+        expect(resolved("compiler", "src/app/log").ends_with("src/compiler/__init__.spl")).to_equal(true)
+
+    it "binds a single-segment facade only when it defines the dropped item":
+        val dir = fixture_importer_dir()
+        expect(resolved("zzdefines.zz_item", dir).ends_with("/zzdefines/__init__.spl")).to_equal(true)
+        expect(resolved("zzempty.zz_item", dir)).to_equal("")
+
+    it "reports a stale spelling as Missing to the closure walk":
+        expect(closure_bind("app.zz_no_such_app.zz_mod", "src/app/log")).to_equal("MISSING")
+        expect(closure_bind("compiler.zz_no_such_module.item", "src/compiler/20.hir")).to_equal("MISSING")
+        expect(closure_bind("compiler.hir.hir_types", "src/app/log").ends_with("/20.hir/hir_types.spl")).to_equal(true)
