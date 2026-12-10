@@ -5,6 +5,7 @@
 use app.mcp_t32.session_state.{McpT32Session, MCP_T32_SESSIONS, t32_session_id_next, t32_session_owner_incarnation}
 use app.mcp_t32.session_tools.{t32_run_remote, t32_find_backend}
 use app.mcp_t32.worker_backend.{T32WorkerPort, T32WorkerBackend, t32_worker_backend_new}
+use app.debug_broker.worker_proc.{worker_lost_error}
 
 # The probe session is built disconnected: it only becomes connected once the PING answers.
 pub fn t32_live_probe_session(id: text, host: text, port: i64, name: text, arch: text) -> McpT32Session:
@@ -28,10 +29,20 @@ fn live_open(host: text, port: i64, name: text, arch: text) -> Result<text, text
     MCP_T32_SESSIONS = MCP_T32_SESSIONS + [t32_live_connected_session(probe)]
     Ok(id)
 
+# R25: the remote-command child died (a POSIX signal death, 128+N for N in 1..64 or its
+# runtime form -(128+N), or a negative Windows exception
+# status) rather than answering with an ordinary error rc. -1 is the runtime's own
+# timeout / backend-missing code, which is a probe-side answer, not a dead worker.
+pub fn t32_exec_worker_died(rc: i64) -> bool:
+    (rc >= 129 and rc <= 192) or rc <= -2
+
 fn live_exec(local: text, cmd: text) -> (text, i64):
     for s in MCP_T32_SESSIONS:
         if s.id == local:
-            return t32_run_remote(s, cmd)
+            val r = t32_run_remote(s, cmd)
+            if t32_exec_worker_died(r.1):
+                return (worker_lost_error("t32 remote worker for {local} died (rc={r.1}): {r.0.trim()}"), r.1)
+            return r
     ("not_found: session {local}", 1)
 
 fn live_release(local: text) -> bool:
@@ -52,4 +63,4 @@ pub fn t32_worker_port_live() -> T32WorkerPort:
 pub fn t32_worker_backend_live() -> T32WorkerBackend:
     t32_worker_backend_new(t32_worker_port_live(), t32_session_owner_incarnation())
 
-export t32_worker_port_live, t32_worker_backend_live, t32_live_probe_session, t32_live_connected_session
+export t32_exec_worker_died, t32_worker_port_live, t32_worker_backend_live, t32_live_probe_session, t32_live_connected_session

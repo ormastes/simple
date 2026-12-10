@@ -15,6 +15,24 @@ pub fn worker_lost_error(detail: text) -> text:
 pub fn is_worker_lost(e: text) -> bool:
     e.starts_with(WORKER_LOST_PREFIX)
 
+# A worker-lost error embedded in a wrapped message ("continue failed: worker-lost:..."),
+# normalized so the prefix leads again; None when the text carries no worker loss.
+# reason: scans the worker-lost error-text convention (same as is_worker_lost).
+@allow(primitive_api)
+pub fn worker_lost_in(t: text) -> Option<text>:
+    val i = t.index_of(WORKER_LOST_PREFIX) ?? -1
+    if i < 0:
+        return None
+    Some(t.substring(i, t.byte_len()))
+
+# `e` with any embedded worker loss normalized; other errors unchanged.
+# reason: worker-lost error-text convention.
+@allow(primitive_api)
+pub fn worker_lost_normalize(e: text) -> text:
+    match worker_lost_in(e):
+        case Some(l): l
+        case None: e
+
 # Text after the prefix; the whole text when it is not a worker-lost error.
 pub fn worker_lost_detail(e: text) -> text:
     if is_worker_lost(e):
@@ -23,13 +41,26 @@ pub fn worker_lost_detail(e: text) -> text:
 
 pub class WorkerIsolatedBackendV1<B: BrokerBackendV1>:
     inner: B
-    lost: [text] = []
+    lost: [QualifiedSessionId] = []
 
 pub fn worker_isolated<B: BrokerBackendV1>(inner: B) -> WorkerIsolatedBackendV1<B>:
     WorkerIsolatedBackendV1(inner: inner, lost: [])
 
-fn gate(lost: [text], id: QualifiedSessionId) -> Option<text>:
-    if lost.contains(id.sid):
+# Lost sessions are keyed by the full qualified id (daemon, sid, incarnation): a later owner
+# incarnation or another daemon reusing the same sid text is not gated by an old loss.
+fn same_session(a: QualifiedSessionId, b: QualifiedSessionId) -> bool:
+    a.daemon.value == b.daemon.value and a.sid == b.sid and a.incarnation == b.incarnation
+
+# reason: membership predicate over the lost-session set.
+@allow(primitive_api)
+pub fn lost_contains(lost: [QualifiedSessionId], id: QualifiedSessionId) -> bool:
+    for l in lost:
+        if same_session(l, id):
+            return true
+    false
+
+fn gate(lost: [QualifiedSessionId], id: QualifiedSessionId) -> Option<text>:
+    if lost_contains(lost, id):
         return Some(worker_lost_error("worker for {id.sid} already lost"))
     None
 
@@ -59,7 +90,7 @@ impl<B: BrokerBackendV1> BrokerBackendV1 for WorkerIsolatedBackendV1<B>:
     # reason: frozen BrokerBackendV1 contract (design section 8) fixes i64 cursor params.
     @allow(primitive_api)
     fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
-        if self.lost.contains(id.sid):
+        if lost_contains(self.lost, id):
             return ""
         self.inner.output_after(id, after, max)
 
@@ -68,6 +99,6 @@ impl<B: BrokerBackendV1> WorkerIsolatedBackendV1<B>:
         match r:
             case Err(e):
                 if is_worker_lost(e):
-                    self.lost.push(id.sid)
+                    self.lost.push(id)
             case Ok(_): ()
         r
