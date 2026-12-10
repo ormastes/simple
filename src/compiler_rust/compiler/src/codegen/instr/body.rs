@@ -1584,7 +1584,7 @@ pub fn compile_function_body<M: Module>(
                     } else {
                         // Use signature return type (main returns I32 for C ABI,
                         // all others use I64 to match uniform signature convention)
-                        let ret_ty = if func.name == "main" {
+                        let ret_ty = if crate::codegen::shared::returns_c_int_exit_code(&func.name) {
                             types::I32
                         } else {
                             crate::codegen::runtime_sffi::RUNTIME_FUNCS

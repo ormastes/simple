@@ -607,7 +607,9 @@ impl Lowerer {
 
     /// A float-typed `if`/`match` join stored into an integer slot (annotated
     /// binding, assignment target, struct field). The int -> float promotion
-    /// of `join_value_arms` must never reach an int slot silently.
+    /// of `join_value_arms` must never reach an int slot silently. An
+    /// integer literal (or literal arm) outside the slot's range is refused
+    /// too (`reject_out_of_range_literal`, todo 1134).
     pub(in crate::hir::lower) fn reject_float_join_for_int_slot(
         &self,
         expected: TypeId,
@@ -617,7 +619,7 @@ impl Lowerer {
         if hir_is_value_join(value) {
             self.reject_float_for_int_slot(expected, value, slot)?;
         }
-        Ok(())
+        self.reject_out_of_range_literal(expected, value, slot)
     }
 
     /// Typed join of two value-position `if`/`match` arms. The first concrete
