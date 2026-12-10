@@ -43,7 +43,7 @@ val gdb = GdbClient(host: "localhost", port: 30000)
 gdb.connect()? / gdb.read_registers()?
 ```
 
-### DAP Adapter (`src/lib/nogc_sync_mut/dap/adapter/trace32.spl`)
+### DAP Adapter (`src/app/dap/nogc_sync_mut/adapter/trace32.spl`)
 ```simple:skip
 val adapter = Trace32Adapter(host: "localhost", port: 20000)
 adapter.initialize()? / adapter.launch(program: "fw.elf")?
@@ -155,4 +155,4 @@ ENDDO
 - Config: `config/t32/t32_stm_headless.t32`, `config/t32/t32_stm_gui.t32`, `stm32wb_*.cmm`
 - Scripts: `scripts/t32q.shs`, `scripts/t32_semihost_hello.shs`, `config/t32/trace32_x11_container.shs`, `scripts/t32_host_setup.shs`, `t32_start_stm.shs`, `t32_check_ready.shs`
 - API: `src/lib/nogc_sync_mut/debug/remote/protocol/trace32.spl`, `t32_gdb_bridge.spl`
-- DAP: `src/lib/nogc_sync_mut/dap/adapter/trace32.spl`
+- DAP: `src/app/dap/nogc_sync_mut/adapter/trace32.spl`

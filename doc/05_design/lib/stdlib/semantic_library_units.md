@@ -715,3 +715,15 @@ Tier-less `import lsp.X` lines inside it now name their own tier
 self-hosted resolver (`TIER_PRECEDENCE`) used to pick the `nogc_async_mut`
 copy for them. `nogc_sync_mut/lsp/lsp_code_action` stays in `src/lib`, in
 `std-tooling` (the compiler fix tool imports it). Upward imports 349 -> 297.
+
+`dap` (38 files in two tier copies) moved to `src/app/dap/<tier>/`
+(`std.<tier>.dap.X` -> `app.dap.<tier>.X`), with three files that belong to it
+by meaning: `baremetal/dap_comm_adapter` (wraps a DAP `DebugAdapter` as a
+transport; `baremetal/mod` imported it and used nothing from it, the import is
+dropped), `debug/remote/protocol/dbgeng_debug_service_adapter_v1` (the
+DebugServiceV1 bridge over the DbgEng DAP adapter) and the DAP adapter specs
+`debug/formats/test/{dap_live,dbgeng_adapter,lldb_dap}_spec` (both tiers).
+Leaving them in `src/lib` would have turned their imports into new upward rows.
+Privately imported functions of the moved files became `pub` (their
+`private_import_baseline.txt` rows are dropped, none added). Back edges
+317 -> 305, upward imports 297 -> 279.
