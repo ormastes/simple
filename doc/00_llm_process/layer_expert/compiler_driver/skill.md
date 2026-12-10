@@ -413,6 +413,36 @@ Stage 1 of `doc/05_design/lib/stdlib/semantic_library_units.md`, §5 items 4-5.
   admission check. Owner questions: an unowned importer passes; an entry
   outside every unit leaves the whole closure unchecked.
 
+## Compiler + app library units, graph gate (2026-12-10)
+
+`doc/05_design/lib/stdlib/compiler_app_library_units.md`: 56
+units (23 `c-*` along the numbered layers, `c-scv` reserved empty for the
+src/lib/scv -> 80.driver/scv move; 70.backend, 80.driver, 90.tools and
+llm_caret split by subdirectory; 33 `app-*` grouping the 305 sub-apps by domain, owner-accepted default).
+Map `scripts/check/lib_unit_graph/compiler_app_unit_map.txt` (`path` lines,
+longest match wins); gate `check-compiler-app-unit-graph.shs` (row
+`ci-compiler-app-unit-graph`, extended job) ratchets 364 back edges (279 real,
+85 that bind a root facade because their module is missing), 59 compiler ->
+app imports, 1,032 declared unit dependencies (std included) and 122
+unresolved imports (row by row; a fixed one is stale and must be removed).
+- Trap: THREE resolvers. The gate models the native-build closure resolver
+  (`_driver_resolve_entry_import`, `80.driver/driver_entry_closure_core.spl`),
+  not `99.loader` `resolution.spl` (only `var_resolution` is imported outside
+  its package; it cannot resolve `compiler.core.*`) and not the seed
+  `path_resolution.rs`. Concrete disagreements:
+  `doc/08_tracking/bug/std_tier_resolver_orders_disagree_2026-12-01.md`
+  (2026-12-10 section).
+- Trap: the closure resolver strips a missing module down to the nearest
+  facade, so a stale spelling (`app.ffi_gen.types`, `compiler.linker.*`)
+  binds `src/app/__init__.spl` / `src/compiler/__init__.spl` silently instead
+  of failing. `compiler.core` works only through the
+  `module_numbered_compiler_candidates_v1` table; a name missing from that
+  table (`compiler.linker`, `compiler.dependency`, ...) gets the facade.
+- Std targets are named via `check-lib-unit-graph.shs --emit-assignment FILE`.
+- Baselines are tip-exact on `release/1.0.0` after the Stage 1 moves
+  (PR #15916); regenerate after any move lane (`--generate-baseline`, review
+  the diff).
+
 ## Seed `run`: JIT admission decides the engine (2026-12-03)
 
 - Default `simple run` on the seed is JIT with a WHOLE-MODULE drop to the AST

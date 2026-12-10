@@ -42,6 +42,9 @@
 #   sh scripts/check/check-lib-unit-graph.shs [--root DIR] [--map FILE] [--baseline-dir DIR]
 #   sh scripts/check/check-lib-unit-graph.shs --selftest
 #   sh scripts/check/check-lib-unit-graph.shs --generate-baseline   (reviewed updates only)
+#   sh scripts/check/check-lib-unit-graph.shs --emit-assignment FILE
+#       writes <src/lib path><TAB><unit> per file (no baseline comparison);
+#       an unmapped file is an ERROR. Used by check-compiler-app-unit-graph.shs.
 #
 # Verdict (last stdout line):
 #   PASS  — <n> file(s), <m> import line(s) checked ... 0 new, 0 stale   exit 0
@@ -62,6 +65,7 @@ while [ $# -gt 0 ]; do
         --baseline-dir) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --baseline-dir arg)"; exit 2; }; bdir=$2; shift 2 ;;
         --selftest) mode=selftest; shift ;;
         --generate-baseline) mode=generate; shift ;;
+        --emit-assignment) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --emit-assignment arg)"; exit 2; }; mode=emit; emit_out=$2; shift 2 ;;
         *) echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
     esac
 done
@@ -183,7 +187,7 @@ compute() {
             F[rel] = 1; nfiles++
             u = assign(rel)
             if (u == "") print rel > (OUT "/unmapped")
-            else UNIT[rel] = u
+            else { UNIT[rel] = u; print rel "\t" u > (OUT "/assign") }
         }
         close(FILES)
         FS = ":"
@@ -475,6 +479,19 @@ case "$mode" in
     generate)
         selftest > "$tmp/st.log" || { cat "$tmp/st.log"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
         generate; exit $? ;;
+    emit)
+        # <src/lib-relative path><TAB><unit> for every mapped file; read by
+        # check-compiler-app-unit-graph.shs to name the std unit of an import.
+        selftest > "$tmp/st.log" || { cat "$tmp/st.log"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
+        _w="$tmp/emit"; mkdir -p "$_w"
+        compute "$root" "$map" "$_w" || { echo "ERROR — nothing was checked ($(cat "$_w/why" 2>/dev/null))"; exit 2; }
+        if [ -s "$_w/unmapped" ]; then
+            echo "ERROR — nothing was checked ($(grep -c '' "$_w/unmapped") unmapped src/lib file(s))"; exit 2
+        fi
+        [ -s "$_w/assign" ] || { echo "ERROR — nothing was checked (0 assigned files)"; exit 2; }
+        cp "$_w/assign" "$emit_out" || { echo "ERROR — nothing was checked (cannot write $emit_out)"; exit 2; }
+        echo "PASS — $(grep -c '' "$_w/assign") src/lib file(s) assigned to units, written to $emit_out"
+        exit 0 ;;
 esac
 
 selftest > "$tmp/st.log" || { cat "$tmp/st.log"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
