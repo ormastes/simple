@@ -32,6 +32,9 @@ use std.driver.static_table.{register_static_driver}
 use std.driver.types.{DriverClass, DriverHandle, DriverContext, DeviceId,
                       IoctlCmd, PowerState, ProbeResult}
 use std.nogc_sync_mut.gpu_driver.mod.{GpuDevice, GpuError, gpu_init}
+use std.nogc_sync_mut.driver.native_libs.{nativelib_abi_rev, nativelib_probe, nativelib_attach,
+                                       nativelib_detach, nativelib_suspend,
+                                       nativelib_resume, nativelib_ioctl}
 
 # --- Init state ---------------------------------------------------------
 #
@@ -191,3 +194,33 @@ fn gpu_attach_rejection_reason() -> text:
     if not __gpu_cuda_available:
         return "attach-rejected: precondition-failed:no-initialized-gpu-device"
     return "attach-preconditions-satisfied"
+
+# --- CUDA native-lib adapter --------------------------------------------
+#
+# Registers the CUDA runtime as a NativeLib (not a device Driver): probe and
+# attach are the generic no-op stubs from driver/native_libs.spl, and init
+# forwards to gpu_init() with the same GpuError -> DriverError mapping as the
+# Driver path. Unlike gpu_drv_init it does not touch __gpu_cuda_available.
+# On a CUDA-less host gpu_init returns Err; the registry's tolerant init_all
+# policy then leaves this entry with loaded=false without blocking others.
+
+fn cuda_sffi_init(ctx: DriverContext) -> Result<(), DriverError>:
+    val rc = gpu_init()
+    match rc:
+        case Ok(_): return Ok(())
+        case Err(e): return Err(__gpu_map_err(e))
+
+fn register_cuda_sffi_native_lib() -> Result<i32, DriverError>:
+    val m: DriverManifest = DriverManifest.for_native_lib("cuda_sffi", "1.0")
+    val ops: DriverOps = DriverOps(
+        self_ptr: 0,
+        manifest_abi: nativelib_abi_rev,
+        init_fn:   cuda_sffi_init,
+        probe_fn:  nativelib_probe,
+        attach_fn: nativelib_attach,
+        detach_fn: nativelib_detach,
+        suspend_fn: nativelib_suspend,
+        resume_fn:  nativelib_resume,
+        ioctl_fn:   nativelib_ioctl,
+    )
+    return register_static_driver(m, ops)
