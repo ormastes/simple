@@ -11,7 +11,7 @@
 use std.common.json.serializer.{json_escape_string}
 use std.common.text_bytes.{bytes_to_text}
 use std.nogc_sync_mut.io_runtime.{dir_create, dir_create_all, file_exists, file_write, env_get, env_set_process, env_remove_process, thread_sleep, time_now_monotonic_ms, process_run}
-use app.cli_debug.debug_child_v1.{DebugChildV1, debug_child_spawn_v1, debug_child_exit_v1, debug_child_kill_v1, debug_tail_capped_v1}
+use app.cli_debug.debug_child_v1.{DebugChildV1, debug_child_spawn_v1, debug_child_wait_raw_v1, debug_exit_from_wait_v1, debug_wait_policy_reason_v1, debug_child_kill_v1, debug_tail_capped_v1}
 use std.nogc_sync_mut.io.time_ops.{time_now_nanos}
 use app.cli_debug.output_journal_v1.{OutputJournalV1, JournalStreamV1, JournalSinkModeV1, output_journal_new_v1}
 use app.cli_debug.evidence_write_v1.{write_debug_evidence_bundle_v1}
@@ -143,6 +143,19 @@ pub fn ci_exit_failure_v1(failure_id: text, code: i64) -> CiFailureRecordV1:
         return rec
     _plain_failure(failure_id, CiOutcomeV1.Crash, "child exited with code {code}", code, "")
 
+# N6-P2-1: a child the runtime ended by its own policy. -3 (owned deadline) is a Timeout (exit
+# 124, plan section 6); -4 / -5 are crashes whose reason is kept in raw.exception instead of the
+# meaningless 0xFFFFFFFF. None for every other wait value.
+pub fn ci_wait_policy_failure_v1(failure_id: text, w: i64) -> Option<CiFailureRecordV1>:
+    val why = debug_wait_policy_reason_v1(w)
+    if why == "":
+        return None
+    if w == -3:
+        return Some(_plain_failure(failure_id, CiOutcomeV1.Timeout, "owned child deadline exceeded", w, "SIGKILL"))
+    var rec = _plain_failure(failure_id, CiOutcomeV1.Crash, "child " + why, w, "")
+    rec.raw = CiRawExitV1(exit_code: w, signal: "", exception: why)
+    Some(rec)
+
 fn _early_exit(sink_ok: bool, dir: text) -> CiSuperviseResultV1:
     CiSuperviseResultV1(
         finish: CiFinishResultV1(exit_code: 125, status_written: sink_ok, error_written: false, reporter_errors: ["artifact dir: create failed"]),
@@ -192,6 +205,7 @@ struct CiRunCaptureV1:
     launch_error: text
     latched_ns: i64
     drain_cut: bool
+    wait_raw: i64
 
 # Complete (newline-terminated) lines only: a half-written ASSERT-RECORD is not latched yet.
 fn _complete_lines(s: text) -> text:
@@ -214,7 +228,7 @@ fn _run_streaming(spec: CiRunSpecV1, child_args: [text], dir: text, journal: Out
     var c = DebugChildV1(token: -1, out_path: "", err_path: "", out_off: 0, err_off: 0, exited: false, exit_code: -1)
     match spawned:
         case Err(why):
-            return CiRunCaptureV1(out: "", err: why, code: -1, timed_out: false, launch_error: why, latched_ns: time_now_nanos(), drain_cut: false)
+            return CiRunCaptureV1(out: "", err: why, code: -1, timed_out: false, launch_error: why, latched_ns: time_now_nanos(), drain_cut: false, wait_raw: 0)
         case Ok(child):
             c = child
     val start_ms = time_now_monotonic_ms()
@@ -225,10 +239,12 @@ fn _run_streaming(spec: CiRunSpecV1, child_args: [text], dir: text, journal: Out
     var drain_cut = false
     var code = -1
     var finished = false
+    var wait_raw = 0
     while not finished:
         # Exit status first, then the drain: a child that exits between the two still has all
         # of its output read below.
-        val exit = debug_child_exit_v1(c)
+        val w = debug_child_wait_raw_v1(c)
+        val exit = debug_exit_from_wait_v1(w)
         val (ob, on, _of) = debug_tail_capped_v1(c.out_path, c.out_off, _SUP_MAX_OUTPUT_BYTES)
         val (eb, en, _ef) = debug_tail_capped_v1(c.err_path, c.err_off, _SUP_MAX_OUTPUT_BYTES)
         c.out_off = on
@@ -243,6 +259,7 @@ fn _run_streaming(spec: CiRunSpecV1, child_args: [text], dir: text, journal: Out
             latched_ns = time_now_nanos()
         if exit.is_some():
             code = exit.unwrap()
+            wait_raw = w
             finished = true
         else if latched_ns > 0 and time_now_nanos() >= ci_drain_deadline_ns_v1(latched_ns, spec.drain_budget_ns):
             drain_cut = true
@@ -256,7 +273,7 @@ fn _run_streaming(spec: CiRunSpecV1, child_args: [text], dir: text, journal: Out
         val _k = debug_child_kill_v1(c)
     if latched_ns == 0:
         latched_ns = time_now_nanos()
-    CiRunCaptureV1(out: out, err: err, code: code, timed_out: timed_out, launch_error: "", latched_ns: latched_ns, drain_cut: drain_cut)
+    CiRunCaptureV1(out: out, err: err, code: code, timed_out: timed_out, launch_error: "", latched_ns: latched_ns, drain_cut: drain_cut, wait_raw: wait_raw)
 
 pub fn ci_supervise_v1<S: CiArtifactSinkV1>(sink: S, spec: CiRunSpecV1) -> CiSuperviseResultV1:
     ci_supervise_release_v1(sink, spec, CiNoBoardV1(released: false))
@@ -293,6 +310,7 @@ pub fn ci_supervise_release_v1<S: CiArtifactSinkV1, B: CiBoardReleaseV1>(sink: S
     val latch = CiFailureLatchV1()
     val failure_id = ci_failure_id_v1("", "F-" + _safe_segment(spec.run_id) + "-{spec.attempt}-" + _safe_segment(spec.worker))
     val assert_line = _first_assert_line(out + "\n" + err)
+    val policy_fail = ci_wait_policy_failure_v1(failure_id, ran.wait_raw)
     if ran.launch_error != "":
         val launch_detail = ran.launch_error
         val _l = latch.latch(_plain_failure(failure_id, CiOutcomeV1.LaunchFailed, "launch failed: " + launch_detail, code, ""))
@@ -300,6 +318,8 @@ pub fn ci_supervise_release_v1<S: CiArtifactSinkV1, B: CiBoardReleaseV1>(sink: S
         val _t = latch.latch(_plain_failure(failure_id, CiOutcomeV1.Timeout, "deadline expired ({spec.timeout_ms} ms)", code, "SIGKILL"))
     else if assert_line != "":
         val _a = latch.latch(_assert_failure(failure_id, assert_line))
+    else if policy_fail.is_some():
+        val _p = latch.latch(policy_fail.unwrap())
     else if code != 0:
         val _n = latch.latch(ci_exit_failure_v1(failure_id, code))
     # Step 5: evidence bundle only for a failure with an exact sha256 build id.

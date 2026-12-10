@@ -172,18 +172,46 @@ fn dap_observe(c: DapBrokerClientV1) -> Result<SessionRecordV1, text>:
         case None: Err("observe {c.daemon}/{c.sid}: no session record")
         case Some(r): Ok(r)
 
+pub enum DapPriorActionV1:
+    Skip
+    Close
+    Refuse
+
+# N6-P2-2: what a relaunch does with the prior session, from its observe reply. Only a lost
+# owner, a session the owner no longer knows, or an already-closed session is "gone"; any other failure (busy, error, unknown,
+# probe disconnected, stale) refuses so the record is kept and launch exits 1.
+pub fn dap_close_prior_decision_v1(status: BrokerStatusV1, session_closed: bool, unknown_session: bool) -> DapPriorActionV1:
+    if unknown_session:
+        return DapPriorActionV1.Skip
+    match status:
+        case BrokerStatusV1.OwnerLost: DapPriorActionV1.Skip
+        case BrokerStatusV1.Ok: if session_closed: DapPriorActionV1.Skip else: DapPriorActionV1.Close
+        case _: DapPriorActionV1.Refuse
+
 # Close the recorded session before its record is replaced. "" = closed or already gone
-# (no live owner / no session to observe); otherwise the reason the close failed.
+# (no live owner / owner lost / no session record / Closed); otherwise the reason.
 fn dap_close_prior(c: DapBrokerClientV1) -> text:
-    val live_r = dap_observe(c)
-    if live_r.is_err():
+    val cfg = broker_config(registry_root(), c.daemon)
+    if not is_daemon_running(cfg.lock_path):
         return ""
-    val live = live_r.unwrap()
-    val already_closed = match live.session:
-        case Closed: true
-        case _: false
-    if already_closed:
+    val orid = dap_rid("observe")
+    val oreq = broker_request_v1(orid, "observe", c.daemon, c.sid, c.incarnation, "", 0, 0, 1000,
+        debug_wire_v1(orid, "{c.daemon}/{c.sid}", "control", "debug", "observe", "text", ""))
+    val oreply = broker_call_watching(cfg, oreq, 11000)
+    if reply_is_ok(oreply) and oreply.record.is_none():
         return ""
+    var closed = false
+    if oreply.record.is_some():
+        val prior = oreply.record.unwrap()
+        closed = match prior.session:
+            case Closed: true
+            case _: false
+    val unknown = oreply.record.is_none() and oreply.reason.starts_with("unknown session")
+    match dap_close_prior_decision_v1(oreply.status, closed, unknown):
+        case DapPriorActionV1.Skip: return ""
+        case DapPriorActionV1.Refuse: return "observe {c.daemon}/{c.sid}: {oreply.reason}"
+        case _: pass
+    val live = oreply.record.unwrap()
     val req = dap_close_request_v1(c, live.stop_generation, dap_rid("close"))
     val reply = broker_call_watching(broker_config(registry_root(), c.daemon), req, 15000)
     if reply_is_ok(reply): "" else: "close {c.daemon}/{c.sid}: {reply.reason}"
