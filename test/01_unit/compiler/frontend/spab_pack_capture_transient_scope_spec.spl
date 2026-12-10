@@ -1,0 +1,227 @@
+# Regression test for SPAB pack capture across transient parse scopes.
+# @req REQ-IR-SHM-PARSE-SESSION
+# @cover src/compiler/10.frontend/frontend_spab_cache_v1.spl 80%
+"""
+# SPAB Pack Capture Transient Scope Safety
+
+Ensures `frontend_spab_store_v1` + `frontend_spab_pack_capture_take_v1` never
+leave dangling references to strings/blobs allocated inside per-file transient
+parse scopes when promoted via `frontend_promote_retained_parse_owners_v1`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.hash.xxh3.{xxh3_128_hex_text}
+use std.io_runtime.{cwd, dir_create_all, dir_remove_all, env_get_nullable, env_set, env_remove_process}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end}
+use compiler.frontend.core.flat_pool_codec.{
+    FLAT_POOL_CODEC_VERSION, flat_pool_type_trace_arm_v1, flat_pool_type_trace_take_v1,
+    flat_pool_type_trace_family_v1, flat_pool_enc_i64, flat_pool_enc_text, flat_pool_enc_scalar_bool
+}
+use compiler.frontend.core.flat_pool_packed_v1.{
+    SpabPackEntryInputV1, flat_packed_pack_encode_v1
+}
+use compiler.frontend.frontend_spab_cache_v1.{
+    frontend_spab_enabled_v1, frontend_spab_store_v1,
+    frontend_spab_pack_capture_begin_v1, frontend_spab_pack_capture_take_v1,
+    frontend_spab_promote_transient_owner_v1
+}
+use compiler.frontend.retained_parse_owners_v1.{frontend_promote_retained_parse_owners_v1}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.frontend.core.string_interpolation_expand.{
+    interp_brace_warnings_reset,
+    interp_brace_warning_count,
+    interp_brace_warning_at,
+    interp_brace_warnings_promote_transient_owner,
+    interpolation_note_malformed_region
+}
+
+fn _restore_env(name: text, saved: text?):
+    if saved.is_some():
+        env_set(name, saved!)
+    else:
+        env_remove_process(name)
+
+fn _sample_pool_blob(tag: text) -> (text, [i64]):
+    flat_pool_type_trace_arm_v1()
+    flat_pool_type_trace_family_v1(1)
+    val l1 = flat_pool_enc_i64([1, 2, 3])
+    flat_pool_type_trace_family_v1(2)
+    val l2 = flat_pool_enc_text([tag, "sym"])
+    flat_pool_type_trace_family_v1(4)
+    val l3 = flat_pool_enc_scalar_bool(true)
+    val blob = FLAT_POOL_CODEC_VERSION + "\n" + l1 + l2 + l3
+    (blob, flat_pool_type_trace_take_v1())
+
+pub fn verify_spab_pack_capture_across_transient_scopes() -> text:
+    val saved_fe = env_get_nullable("SIMPLE_FRONTEND_CACHE")
+    val saved_fe_scope = env_get_nullable("SIMPLE_FRONTEND_CACHE_SCOPE")
+    val saved_fe_dir = env_get_nullable("SIMPLE_FRONTEND_CACHE_DIR")
+    val saved_spab = env_get_nullable("SIMPLE_FRONTEND_SPAB")
+    val cache_root = "{cwd()}/build/tmp_spab_capture_transient_{getpid()}"
+    val ok_dir = dir_create_all(cache_root)
+    env_set("SIMPLE_FRONTEND_CACHE", "1")
+    env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "spab-transient-probe-v1")
+    env_set("SIMPLE_FRONTEND_CACHE_DIR", cache_root)
+    env_set("SIMPLE_FRONTEND_SPAB", "1")
+
+    val scoped = transient_scope_begin()
+    if scoped:
+        val _init_p = transient_scope_pause()
+        val _init_e = transient_scope_end()
+    else:
+        val spab_ok = frontend_spab_promote_transient_owner_v1()
+        val brace_ok = interp_brace_warnings_promote_transient_owner()
+        val _cleaned0 = dir_remove_all(cache_root)
+        _restore_env("SIMPLE_FRONTEND_CACHE", saved_fe)
+        _restore_env("SIMPLE_FRONTEND_CACHE_SCOPE", saved_fe_scope)
+        _restore_env("SIMPLE_FRONTEND_CACHE_DIR", saved_fe_dir)
+        _restore_env("SIMPLE_FRONTEND_SPAB", saved_spab)
+        if not (spab_ok and brace_ok):
+            return "promoter-false-in-unscoped-mode"
+        return ""
+
+    var err = ""
+    if not ok_dir or not frontend_spab_enabled_v1():
+        err = "setup-failed"
+
+    frontend_spab_pack_capture_begin_v1()
+
+    var expected_paths: [text] = []
+    var expected_shas: [text] = []
+    if err == "":
+        var idx = 0
+        while idx < 2 and err == "":
+            val name = "src/transient_probe_{idx}_{getpid()}.spl"
+            val src = "fn probe_{idx}() -> i64:\n    {idx + 10}\n"
+            val sha = sha256_text(src)
+            expected_paths.push(name)
+            expected_shas.push(sha)
+            if not transient_scope_begin():
+                err = "scope-begin-failed"
+                break
+            val dyn_path = "src/transient_probe_" + "{idx}" + "_{getpid()}.spl"
+            val dyn_sha = sha256_text("fn probe_" + "{idx}" + "() -> i64:\n    {idx + 10}\n")
+            val dyn_key = xxh3_128_hex_text(dyn_path + ":" + dyn_sha)
+            val (blob, trace) = _sample_pool_blob("tag_{idx}")
+            val stored = frontend_spab_store_v1(dyn_key, dyn_path, blob, trace, [], dyn_sha)
+            val paused = transient_scope_pause()
+            val promoted = if paused: frontend_promote_retained_parse_owners_v1(false) else: false
+            val ended = transient_scope_end()
+            if not (stored and paused and promoted and ended):
+                err = "store-promote-failed:stored={stored}:paused={paused}:promoted={promoted}:ended={ended}"
+            idx = idx + 1
+
+    # Allocate fresh transient strings in a later scope so any unpromoted
+    # handles from previous scopes are clobbered before pack encoding.
+    if err == "":
+        if transient_scope_begin():
+            var k = 0
+            while k < 16:
+                val _scratch = "clobber_{k}_{getpid()}_xxxxxxxxxxxxxxxx"
+                k = k + 1
+            val _p = transient_scope_pause()
+            val _e = transient_scope_end()
+
+    if err == "":
+        val entries: [SpabPackEntryInputV1] = frontend_spab_pack_capture_take_v1()
+        if entries.len() != 2:
+            err = "entry-count-mismatch:{entries.len()}"
+        elif entries[0].logical_path != expected_paths[0] or entries[1].logical_path != expected_paths[1]:
+            err = "logical-path-mismatch"
+        elif entries[0].source_sha256 != expected_shas[0] or entries[1].source_sha256 != expected_shas[1]:
+            err = "source-sha-mismatch"
+        else:
+            match flat_packed_pack_encode_v1(entries, 1):
+                case Err(e):
+                    err = "pack-encode-failed:{e}"
+                case Ok(pack_bytes):
+                    if pack_bytes.len() <= 64:
+                        err = "pack-too-short:{pack_bytes.len()}"
+
+    val _cleaned = dir_remove_all(cache_root)
+    _restore_env("SIMPLE_FRONTEND_CACHE", saved_fe)
+    _restore_env("SIMPLE_FRONTEND_CACHE_SCOPE", saved_fe_scope)
+    _restore_env("SIMPLE_FRONTEND_CACHE_DIR", saved_fe_dir)
+    _restore_env("SIMPLE_FRONTEND_SPAB", saved_spab)
+    err
+
+pub fn verify_brace_warnings_across_transient_scopes() -> text:
+    interp_brace_warnings_reset()
+    val scoped = transient_scope_begin()
+    if not scoped:
+        interpolation_note_malformed_region("brace_unscoped_probe")
+        if interp_brace_warning_count() != 1:
+            return "unscoped-count:{interp_brace_warning_count()}"
+        if not interp_brace_warning_at(0).contains("W-STR-BRACE-001"):
+            return "unscoped-warning-mismatch"
+        interp_brace_warnings_reset()
+        if interp_brace_warning_count() != 0:
+            return "unscoped-reset-failed"
+        if not interp_brace_warnings_promote_transient_owner():
+            return "unscoped-promote-clean-failed"
+        return ""
+
+    interpolation_note_malformed_region("brace_probe_" + "{getpid()}")
+    val paused = transient_scope_pause()
+    val promoted = if paused: frontend_promote_retained_parse_owners_v1(false) else: false
+    val ended = transient_scope_end()
+    if not (paused and promoted and ended):
+        return "brace-note-promote-failed:paused={paused}:promoted={promoted}:ended={ended}"
+    if transient_scope_begin():
+        var c = 0
+        while c < 16:
+            val _clobber = "brace_clobber_{c}_{getpid()}_xxxxxxxxxxxxxxxx"
+            c = c + 1
+        val _cp = transient_scope_pause()
+        val _ce = transient_scope_end()
+
+    val q = "\""
+    val bs = "\\"
+    val lb = "{"
+    val rb = "}"
+    val lit = q + lb + bs + q + "k" + bs + q + ":1" + rb + q
+    val src = "fn brace_probe() -> text:\n    " + lit + "\n"
+    val _parsed = parse_and_build_module(src, "brace_transient_probe.spl")
+
+    if scoped and transient_scope_begin():
+        var c2 = 0
+        while c2 < 16:
+            val _clobber2 = "brace_after_{c2}_{getpid()}_xxxxxxxxxxxxxxxx"
+            c2 = c2 + 1
+        val _cp2 = transient_scope_pause()
+        val _ce2 = transient_scope_end()
+
+    val count = interp_brace_warning_count()
+    val min_count = if scoped: 2 else: 1
+    if count < min_count:
+        return "brace-warning-count-too-low:{count}"
+    var i = 0
+    while i < count:
+        val msg = interp_brace_warning_at(i)
+        if not msg.contains("W-STR-BRACE-001"):
+            return "brace-warning-corrupted:{i}:{msg}"
+        i = i + 1
+    interp_brace_warnings_reset()
+    ""
+
+fn main() -> i32:
+    val spab_res = verify_spab_pack_capture_across_transient_scopes()
+    val brace_res = verify_brace_warnings_across_transient_scopes()
+    if spab_res == "" and brace_res == "":
+        print("spab_pack_capture_transient_scope=PASS")
+        return 0
+    print("spab_pack_capture_transient_scope=FAIL spab={spab_res} brace={brace_res}")
+    1
+
+describe "SPAB pack capture transient scope lifetime":
+    it "wires frontend_spab_promote_transient_owner_v1 into retained_parse_owners_v1":
+        expect(frontend_spab_promote_transient_owner_v1()).to_equal(true)
+        expect(interp_brace_warnings_promote_transient_owner()).to_equal(true)
+
+    it "survives transient parse scope teardown and encodes valid SPABPCK1":
+        expect(verify_spab_pack_capture_across_transient_scopes()).to_equal("")
+
+    it "survives transient parse scope teardown for brace warnings":
+        expect(verify_brace_warnings_across_transient_scopes()).to_equal("")

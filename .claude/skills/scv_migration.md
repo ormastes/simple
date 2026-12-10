@@ -65,6 +65,6 @@ sh scripts/trust/sign-script.shs --name scv-migration-root scripts/scv-migration
   them. Steps reporting `blocked/unsigned` before signing is the intended
   fail-closed state.
 - Never `--apply` the timer from an agent session; that is the operator's call.
-- Never edit `scripts/trust/**`, `src/lib/scv/**`, `src/app/scv/main.spl`, or
+- Never edit `scripts/trust/**`, `src/compiler/80.driver/scv/**`, `src/app/scv/main.spl`, or
   `scripts/check/check-scv-mission-critical.shs` from this lane — other lanes own them.
 - Feature expert: `doc/00_llm_process/feature_expert/scv_migration/skill.md`.

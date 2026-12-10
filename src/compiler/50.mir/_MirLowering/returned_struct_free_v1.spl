@@ -42,6 +42,7 @@ use compiler.common.value_access.{compiler_value_discriminant, compiler_value_pa
 # `fresh_array_returns` / scan layout of an array of bool / integer / float: the buffer is released,
 # there is no element block (seed #14411).
 val RSF_PRIM_LAYOUT_V1: text = "#prim"
+var _rsf_last_copied_struct_inner_tree_v1: [i64] = []
 
 fn rsf_dummy_type_v1() -> HirType:
     HirType(kind: HirTypeKind.Error, span: Span.empty())
@@ -2198,6 +2199,18 @@ impl MirLowering:
                 return self.rsf_value_struct_layout_key_v1(p.type_)
         ""
 
+    me rsf_set_last_copied_struct_inner_tree_v1(tree: [i64]):
+        _rsf_last_copied_struct_inner_tree_v1 = tree
+
+    fn rsf_last_copied_struct_inner_tree_v1() -> [i64]:
+        _rsf_last_copied_struct_inner_tree_v1
+
+    fn rsf_make_tree_node_v1(index: i64, children: [i64]) -> [i64]:
+        rsf_tree_node_v1(index, children)
+
+    fn rsf_intersect_inner_trees_v1(a: [i64], b: [i64]) -> [i64]:
+        rsf_intersect_indices_v1(a, b)
+
     me confirm_param_bind_let_v1(sym_id: i64, init_local: LocalId, bound_local: LocalId) -> bool:
         """The Let of `sym_id` just lowered. True when it bound a fresh private copy of the bare parameter
         (`maybe_copy_struct_value` materialised exactly the bound local from the parameter's own local, seed
@@ -2205,6 +2218,10 @@ impl MirLowering:
         (`param_copy_bind_lets`) as confirmed, or marks its parameter bad: the entry copy is then kept."""
         val copied = bound_local.id >= 0 and bound_local.id != init_local.id and self.last_struct_value_copy_local == bound_local.id
         self.last_struct_value_copy_local = -1
+        val actual_copied_tree = self.rsf_last_copied_struct_inner_tree_v1()
+        if copied and self.returned_struct_inner_syms.has(sym_id):
+            self.returned_struct_inner_syms[sym_id] = rsf_intersect_indices_v1(
+                self.returned_struct_inner_syms[sym_id], actual_copied_tree)
         var from_param = -1
         if self.literal_bind_params.has(sym_id):
             from_param = self.literal_bind_params[sym_id]
@@ -2587,22 +2604,49 @@ impl MirLowering:
         """Every level the entry copy deep-copies (seed `entry_copy_deep_value_fields`, the
         `AggregateFieldCopy.nested` tree): `copy_struct_value_recursive` copies a nested value-struct field
         with the same per-field rule, skipping a layout already on its copy chain."""
-        self.rsf_entry_copy_inner_tree_chain_v1(layout, [layout])
+        var init_sym = SymbolId(id: -1)
+        if val by_key = self.struct_symbol_for_layout_key(layout):
+            init_sym = self.canonical_mir_type_symbol(by_key)
+        else:
+            val bare = self.symbols.lookup_or_invalid(layout)
+            if bare.is_valid():
+                if val info = self.symbols.get_symbol_raw(bare.id):
+                    if info.kind == SymbolKind.Struct:
+                        init_sym = self.canonical_mir_type_symbol(bare)
+        self.rsf_entry_copy_inner_tree_chain_v1(layout, init_sym, [layout])
 
-    me rsf_entry_copy_inner_tree_chain_v1(layout: text, chain: [text]) -> [i64]:
+    me rsf_entry_copy_inner_tree_chain_v1(struct_type_name: text, type_symbol: SymbolId, chain: [text]) -> [i64]:
         var out: [i64] = []
-        if not self.struct_field_hir_type.has(layout):
+        var effective_struct_name = struct_type_name
+        if not effective_struct_name.contains("::") and type_symbol.is_valid():
+            val cand = self.mir_struct_symbol_name(type_symbol)
+            if cand.contains("::") and self.struct_field_order.contains(cand):
+                effective_struct_name = cand
+        if not effective_struct_name.contains("::") and self.current_module_id != "":
+            val mod_cand = self.declared_struct_layout_key("{self.current_module_id}::{effective_struct_name}")
+            if mod_cand.contains("::") and self.struct_field_order.contains(mod_cand):
+                effective_struct_name = mod_cand
+        if not effective_struct_name.contains("::") and self.struct_field_order_conflict_warned.contains(effective_struct_name):
             return out
-        val field_names = self.struct_field_order.get(layout) ?? []
-        val nested_names = self.struct_field_type_name.get(layout) ?? []
-        val nested_ownership_keys = self.struct_field_type_ownership_key.get(layout) ?? []
-        val types = self.struct_field_hir_type[layout]
+        if not self.struct_field_order.has(effective_struct_name) or not self.struct_field_hir_type.has(effective_struct_name):
+            return out
+        val field_names = self.struct_field_order.get(effective_struct_name) ?? []
+        val nested_names = self.struct_field_type_name.get(effective_struct_name) ?? []
+        val nested_ownership_keys = self.struct_field_type_ownership_key.get(effective_struct_name) ?? []
+        val types = self.struct_field_hir_type[effective_struct_name]
         var fi = 0
         while fi < types.len() and fi < field_names.len():
             val raw_type: HirType = types[fi]
-            val field_type = self.rsf_rebound_field_type_v1(layout, fi, raw_type)
+            val field_type = self.rsf_rebound_field_type_v1(effective_struct_name, fi, raw_type)
             val nested = self.rsf_value_struct_layout_key_v1(field_type)
-            if nested != "" and not chain.contains(nested) and not self.native_trait_value_type(raw_type) and not self.native_trait_value_type(field_type):
+            var cfi_declared_is_enum = false
+            match field_type.kind:
+                case HirTypeKind.Named(df_sym, _):
+                    if val df_info = self.symbols.get_symbol_raw(df_sym.id):
+                        if df_info.kind == SymbolKind.Enum:
+                            cfi_declared_is_enum = true
+                case _: ()
+            if nested != "" and not cfi_declared_is_enum and not chain.contains(nested) and not self.native_trait_value_type(raw_type) and not self.native_trait_value_type(field_type):
                 var nested_name = ""
                 if fi < nested_names.len():
                     nested_name = nested_names[fi]
@@ -2628,13 +2672,14 @@ impl MirLowering:
                             if val nested_info = self.symbols.get_symbol_raw(bare_nested.id):
                                 if nested_info.kind == SymbolKind.Struct:
                                     resolved_nested_struct = Some(bare_nested)
-                    if val _ = resolved_nested_struct:
+                    if val valid_nested_sym = resolved_nested_struct:
                         if self.struct_field_order.contains(nested_layout):
+                            val nested_sym = self.canonical_mir_type_symbol(valid_nested_sym)
                             var nested_chain: [text] = []
                             for seen in chain:
                                 nested_chain.push(seen)
                             nested_chain.push(nested_layout)
-                            for word in rsf_tree_node_v1(fi, self.rsf_entry_copy_inner_tree_chain_v1(nested_layout, nested_chain)):
+                            for word in rsf_tree_node_v1(fi, self.rsf_entry_copy_inner_tree_chain_v1(nested_layout, nested_sym, nested_chain)):
                                 out.push(word)
             fi = fi + 1
         out

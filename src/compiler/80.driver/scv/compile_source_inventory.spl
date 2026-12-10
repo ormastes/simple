@@ -1,0 +1,1668 @@
+# Event-maintained canonical source inventory for compile-owned SCV snapshots.
+#
+# This module never discovers files. Git/filesystem adapters submit explicit
+# events, and compilation freezes one admitted immutable generation. All writes
+# are confined to the caller-provided SCV cache root.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote,
+    transient_session_heap_live_v1}
+@allow(star_import) # reason: public compatibility facade over the pure inventory core
+export use compiler.driver.scv.compile_source_inventory_core.*
+use std.nogc_sync_mut.io_runtime.{dir_list_or_empty}
+use std.nogc_sync_mut.sffi.fs.{file_create_excl}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_publish_noreplace_raw, file_modified_time, file_exists}
+use std.nogc_sync_mut.io.stderr_ops.{stderr_write}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.io_runtime.{process_is_running}
+use std.nogc_async_mut.file_system.event_watch.{FsWatchEvent}
+use compiler.driver.scv.compile_cost_v1.{
+    ScvAdmissionTelemetryV1,
+    scv_admission_telemetry_reset_v1, scv_admission_telemetry_snapshot_v1, scv_admission_telemetry_delta_v1,
+    scv_admission_telemetry_record_git_exec_v1, scv_admission_telemetry_record_stat_v1,
+    scv_admission_telemetry_record_open_v1, scv_admission_telemetry_record_read_v1,
+    scv_admission_telemetry_record_hash_v1, scv_admission_telemetry_record_decode_v1,
+    scv_admission_telemetry_record_dir_visit_v1, scv_admission_telemetry_record_generation_reuse_hit_v1,
+    scv_admission_telemetry_record_retry_v1, scv_admission_telemetry_record_decoded_rows_v1
+}
+
+extern fn rt_getpid() -> i64
+
+extern fn rt_file_delete(path: text) -> bool
+extern fn rt_file_is_regular_no_follow(path: text) -> bool
+@unsafe(reason: "Event-maintained canonical source inventory for compile-owned SCV snapshots.; contract: the requested text, empty when unavailable", capabilities: [ffi])
+extern fn rt_file_read_regular_no_follow_bounded(path: text, max_bytes: i64) -> text?
+extern fn rt_file_size(path: text) -> i64
+extern fn rt_dir_create_all(path: text) -> bool
+
+pub fn compile_source_inventory_apply_and_publish_v1(
+    cache_root: text, events: [CompileSourceEventV1],
+    cursor_head: text = "", cursor_rows: i64 = -1,
+    cursor_filesystem_digest: text = "",
+    expected_pointer_digest: text = "",
+    cold_rebuild: bool = false,
+    untracked_src_digest: text = "",
+    untracked_test_digest: text = "",
+    untracked_membership_digest: text = "",
+    untracked_examples_tooling_digest: text = ""
+) -> CompileSourceInventoryReadV1:
+    val pointer_content = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+    if expected_pointer_digest != "" and sha256_text(pointer_content) != expected_pointer_digest:
+        scv_admission_telemetry_record_retry_v1(1)
+        return CompileSourceInventoryReadV1(
+            false, "inventory-publication-failed:publish-cursor-superseded", "", None)
+    val pointer_digest = _compile_source_inventory_pointer_digest_v1(pointer_content)
+    val current = if compile_source_inventory_digest_valid_v1(pointer_digest):
+        compile_source_inventory_read_admitted_digest_v1(cache_root, pointer_digest, true)
+    else:
+        CompileSourceInventoryReadV1(false, "inventory-pointer-invalid", "", None)
+    var inventory = if current.valid:
+        current.inventory!
+    else:
+        CompileSourceInventoryV1(COMPILE_SOURCE_INVENTORY_SCHEMA_V1, 0, [])
+    if cold_rebuild:
+        # A cold listing is complete authority, not a delta. Replaying it on
+        # top of the old generation leaves disappeared sources indexed.
+        val rebuilt = compile_source_inventory_apply_cold_events_v1(0, events)
+        if not rebuilt.valid:
+            return CompileSourceInventoryReadV1(false, rebuilt.reason, "", None)
+        val next_generation = if current.valid:
+            current.inventory!.generation + 1
+        else:
+            1
+        inventory = CompileSourceInventoryV1(
+            COMPILE_SOURCE_INVENTORY_SCHEMA_V1,
+            next_generation, rebuilt.inventory!.entries)
+    else:
+        var seeded = false
+        if inventory.generation == 0 and inventory.entries.len() == 0:
+            if val seed = compile_source_inventory_initial_events_v1(events):
+                inventory = seed
+                seeded = true
+        if not seeded:
+            if events.len() > 1:
+                val changed = compile_source_inventory_apply_warm_batch_v1(
+                    inventory, events)
+                if not changed.valid:
+                    return CompileSourceInventoryReadV1(false, changed.reason, "", None)
+                inventory = changed.inventory!
+            else:
+                for event in events:
+                    val changed = compile_source_inventory_apply_event_v1(inventory, event)
+                    if not changed.valid:
+                        return CompileSourceInventoryReadV1(false, changed.reason, "", None)
+                    inventory = changed.inventory!
+    val published = compile_source_inventory_publish_owned_v1(
+        cache_root, inventory, cursor_head, cursor_rows,
+        cursor_filesystem_digest, expected_pointer_digest,
+        untracked_src_digest, untracked_test_digest,
+        untracked_membership_digest, untracked_examples_tooling_digest, Some(current))
+    val digest = published.0
+    val publish_reason = published.1
+    if digest == "":
+        return CompileSourceInventoryReadV1(
+            false, "inventory-publication-failed:" + publish_reason, "", None)
+    val readback = compile_source_inventory_publication_readback_owned_v1(
+        cache_root, digest, expected_pointer_digest, inventory)
+    # Readback already verified the immutable blob bytes on disk against `digest`.
+    # When outside any caller scope/session, memoize it so immediate snapshot
+    # acquisition in the same process does not decode all rows again.
+    if (transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1() and
+            readback.valid and readback.digest == digest):
+        if val _ = readback.inventory:
+            _admitted_generation_memo_root_v1 = cache_root
+            _admitted_generation_memo_v1 = readback
+    readback
+
+# Only the successful local publisher supplies this owner. Its canonical
+# encoding validated every row and produced published_digest in this call;
+# fresh matching immutable bytes need no second decode. Never retain this
+# authority across requests or expose it as a general reader parameter.
+fn compile_source_inventory_publication_readback_owned_v1(
+    cache_root: text, published_digest: text, expected_pointer_digest: text,
+    inventory: CompileSourceInventoryV1
+) -> CompileSourceInventoryReadV1:
+    val root = compile_source_inventory_storage_v1(cache_root)
+    # Match the ordinary reader's captured-pointer semantics. Immutable bytes
+    # matching the locally published SHA need no additional lock or wait.
+    val pointer_content = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+    val separator = pointer_content.index_of("\n")
+    val pointer = if separator < 0: pointer_content else: pointer_content[:separator]
+    var admitted = CompileSourceInventoryReadV1(false, "inventory-generation-invalid", "", nil)
+    if compile_source_inventory_digest_valid_v1(pointer) and pointer == published_digest:
+        if compile_source_inventory_publication_bytes_match_v1(root, published_digest):
+            admitted = CompileSourceInventoryReadV1(true, "ok", published_digest, Some(inventory))
+    else:
+        # Preserve full admission and first-error diagnostics for a different
+        # or malformed captured pointer; never adopt another writer's owner.
+        admitted = compile_source_inventory_read_at_pointer_v1(cache_root, pointer_content)
+    compile_source_inventory_publication_readback_result_v1(
+        admitted, pointer_content, published_digest, expected_pointer_digest)
+
+# The raw immutable blob and SHA scratch never escape this scalar predicate.
+# A refused nested begin leaves the caller's active/paused scope untouched.
+fn compile_source_inventory_publication_bytes_match_v1(root: text, digest: text) -> bool:
+    val owns_scratch = transient_scope_begin()
+    val content = compile_source_inventory_read_text_v1(
+        "{root}/generations/{digest}.inventory") ?? ""
+    scv_admission_telemetry_record_hash_v1(1)
+    val matches = content != "" and sha256_text(content) == digest
+    if owns_scratch and not transient_scope_end():
+        return false
+    matches
+
+# Consumers that already decoded this pinned digest can recheck the file
+# without reconstructing its canonical row graph.
+fn compile_source_inventory_admitted_bytes_match_v1(cache_root: text, digest: text) -> bool:
+    if not compile_source_inventory_cache_root_valid_v1(cache_root) or
+            not compile_source_inventory_digest_valid_v1(digest):
+        return false
+    compile_source_inventory_publication_bytes_match_v1(
+        compile_source_inventory_storage_v1(cache_root), digest)
+
+fn compile_source_inventory_publication_readback_v1(
+    cache_root: text, published_digest: text, expected_pointer_digest: text
+) -> CompileSourceInventoryReadV1:
+    """Read one captured publication pointer, retaining the first rejection reason.
+
+    Invalid readback and a different admitted generation remain failures.
+    The expected pre-publication pointer hash and captured post-publication
+    pointer hash identify the observed state without claiming a race.
+    """
+    val pointer_content = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+    val admitted = compile_source_inventory_read_at_pointer_v1(cache_root, pointer_content)
+    compile_source_inventory_publication_readback_result_v1(
+        admitted, pointer_content, published_digest, expected_pointer_digest)
+
+fn compile_source_inventory_publication_readback_result_v1(
+    admitted: CompileSourceInventoryReadV1, pointer_content: text,
+    published_digest: text, expected_pointer_digest: text
+) -> CompileSourceInventoryReadV1:
+    if not admitted.valid:
+        return CompileSourceInventoryReadV1(false,
+            "inventory-publication-readback-invalid:{admitted.reason}" +
+            ";published_inventory_sha256={published_digest}" +
+            ";expected_pointer_sha256={expected_pointer_digest}" +
+            ";readback_pointer_sha256={sha256_text(pointer_content)}" +
+            ";readback_inventory_sha256={admitted.digest}", "", nil)
+    if admitted.digest != published_digest:
+        return CompileSourceInventoryReadV1(false,
+            "inventory-publication-digest-mismatch" +
+            ";published_inventory_sha256={published_digest}" +
+            ";expected_pointer_sha256={expected_pointer_digest}" +
+            ";readback_pointer_sha256={sha256_text(pointer_content)}" +
+            ";readback_inventory_sha256={admitted.digest}", "", nil)
+    admitted
+
+fn compile_source_inventory_apply_git_changes_v1(
+    cache_root: text, changes: [CompileSourceGitChangeV1]
+) -> CompileSourceInventoryReadV1:
+    var events: [CompileSourceEventV1] = []
+    for change in changes:
+        events = events.push(compile_source_inventory_git_event_v1(
+            change.operation, change.source_identity, change.content))
+    compile_source_inventory_apply_and_publish_v1(cache_root, events)
+
+# Same publish path as compile_source_inventory_apply_git_changes_v1 above,
+# for a caller (the git inventory bridge) that already reduced each file to
+# an event — digests only, no retained file content — instead of collecting
+# a `[CompileSourceGitChangeV1]` that holds every file's full text at once.
+# On a ~1.6 GB, ~60k-file cold-init walk that array was the dominant retained
+# allocation; producing events per-file as they are listed, rather than
+# batching raw content first, keeps only ~5 fixed-size digests per file live.
+fn compile_source_inventory_apply_git_events_v1(
+    cache_root: text, events: [CompileSourceEventV1]
+) -> CompileSourceInventoryReadV1:
+    compile_source_inventory_apply_and_publish_v1(cache_root, events)
+
+fn compile_source_inventory_translate_filesystem_events_v1(
+    root: text, events: [FsWatchEvent]
+) -> Result<[CompileSourceEventV1], text>:
+    var translated: [CompileSourceEventV1] = []
+    for event in events:
+        if event.kind == "overflow":
+            return Err("inventory-event-overflow")
+        if event.kind != "created" and event.kind != "modified" and
+                event.kind != "deleted" and event.kind != "renamed" and
+                event.kind != "rename_from" and event.kind != "rename_to":
+            return Err("inventory-event-kind-invalid")
+        val identity = compile_source_inventory_event_path_v1(root, event.path)
+        if event.kind == "renamed":
+            if event.related == "":
+                return Err("inventory-event-rename-unpaired")
+            val related = compile_source_inventory_event_path_v1(root, event.related)
+            # A source renamed to a non-source still needs its old source
+            # identity removed. Decide the old and new sides independently.
+            if compile_source_inventory_path_valid_v1(related):
+                translated = translated.push(
+                    compile_source_inventory_filesystem_event_v1(
+                        "delete", related, ""))
+            if not compile_source_inventory_path_valid_v1(identity):
+                continue
+            val renamed_content = compile_source_inventory_read_text_v1(event.path)
+            if renamed_content == nil:
+                return Err("inventory-event-read-failed:{identity}")
+            translated = translated.push(
+                compile_source_inventory_filesystem_event_v1(
+                    "create", identity, renamed_content!))
+            continue
+        # Watch journals cover the whole tree; only compilable source paths
+        # (.spl, simple.sdn) are inventory-tracked, matching the git-event
+        # producer filter. Skipping here keeps one editor saving e.g. a
+        # README from failing the whole batch with event-invalid.
+        if not compile_source_inventory_path_valid_v1(identity):
+            continue
+        if event.kind == "deleted" or event.kind == "rename_from":
+            translated = translated.push(
+                compile_source_inventory_filesystem_event_v1(
+                    "delete", identity, ""))
+            continue
+        val content = compile_source_inventory_read_text_v1(event.path)
+        if content == nil:
+            return Err("inventory-event-read-failed:{identity}")
+        val operation = if event.kind == "created" or event.kind == "rename_to":
+            "create"
+        else:
+            "modify"
+        translated = translated.push(
+            compile_source_inventory_filesystem_event_v1(
+                operation, identity, content!))
+    Ok(translated)
+
+fn compile_source_inventory_apply_filesystem_events_v1(
+    root: text, cache_root: text, events: [FsWatchEvent]
+) -> CompileSourceInventoryReadV1:
+    match compile_source_inventory_translate_filesystem_events_v1(root, events):
+        case Err(reason): CompileSourceInventoryReadV1(false, reason, "", nil)
+        case Ok(translated):
+            compile_source_inventory_apply_and_publish_v1(cache_root, translated)
+
+fn compile_source_inventory_apply_observed_events_v1(
+    root: text, cache_root: text,
+    git_events: [CompileSourceEventV1], filesystem_events: [FsWatchEvent],
+    cursor_head: text = "", cursor_rows: i64 = -1,
+    cursor_filesystem_digest: text = "",
+    expected_pointer_digest: text = "",
+    cold_rebuild: bool = false,
+    untracked_src_digest: text = "",
+    untracked_test_digest: text = "",
+    untracked_membership_digest: text = "",
+    untracked_examples_tooling_digest: text = ""
+) -> CompileSourceInventoryReadV1:
+    # Translation can fail on overflow or an unreadable source. Complete it
+    # before one immutable inventory publication so a rejected journal cannot
+    # leave Git changes published against the previous event cursor.
+    match compile_source_inventory_translate_filesystem_events_v1(
+            root, filesystem_events):
+        case Err(reason): CompileSourceInventoryReadV1(false, reason, "", nil)
+        case Ok(translated):
+            var events = git_events
+            for event in translated:
+                events.push(event)
+            compile_source_inventory_apply_and_publish_v1(
+                cache_root, events, cursor_head, cursor_rows,
+                cursor_filesystem_digest, expected_pointer_digest,
+                cold_rebuild, untracked_src_digest,
+                untracked_test_digest,
+                untracked_membership_digest, untracked_examples_tooling_digest)
+
+fn _compile_source_inventory_apply_batch_v1(
+    initial_generation: i64,
+    initial_entries: [CompileSourceInventoryEntryV1],
+    events: [CompileSourceEventV1],
+    log_progress: bool
+) -> CompileSourceInventoryChangeV1:
+    var by_id: Dict<text, CompileSourceInventoryEntryV1> = {}
+    var active: Dict<text, bool> = {}
+    var order: [text] = []
+    for entry in initial_entries:
+        order.push(entry.source_identity)
+        by_id[entry.source_identity] = entry
+        active[entry.source_identity] = true
+    var generation = initial_generation
+    var content_changed = false
+    var semantics_changed = false
+    var processed = 0
+    for event in events:
+        processed = processed + 1
+        if log_progress and processed % 2000 == 0:
+            stderr_write("[scv] cold-apply progress={processed}/{events.len()}\n")
+        if (not (event.source == "git" or event.source == "filesystem") or
+                not compile_source_inventory_path_valid_v1(event.source_identity)):
+            return CompileSourceInventoryChangeV1(false, "event-invalid", None, false, false)
+        val seen_before = active.has(event.source_identity)
+        val is_active = if seen_before: active[event.source_identity] else: false
+        if event.operation == "delete":
+            if not is_active:
+                continue
+            val old = by_id[event.source_identity]
+            active[event.source_identity] = false
+            generation = generation + 1
+            content_changed = true
+            if (old.semantic_digest != "" or old.export_digest != "" or
+                    old.initializer_digest != "" or old.provider_digest != ""):
+                semantics_changed = true
+            continue
+        if not (event.operation == "create" or event.operation == "modify"):
+            return CompileSourceInventoryChangeV1(false, "event-operation-invalid", None, false, false)
+        if not compile_source_inventory_entry_digests_valid_v1(
+                event.content_digest, event.semantic_digest, event.export_digest,
+                event.initializer_digest, event.provider_digest, event.byte_count):
+            return CompileSourceInventoryChangeV1(false, "event-entry-invalid", None, false, false)
+        val next_entry = CompileSourceInventoryEntryV1(
+            event.source_identity, event.content_digest, event.semantic_digest,
+            event.export_digest, event.initializer_digest, event.provider_digest,
+            event.byte_count)
+        if is_active:
+            val old = by_id[event.source_identity]
+            val c_changed = old.content_digest != next_entry.content_digest or
+                old.byte_count != next_entry.byte_count
+            val s_changed = old.semantic_digest != next_entry.semantic_digest or
+                old.export_digest != next_entry.export_digest or
+                old.initializer_digest != next_entry.initializer_digest or
+                old.provider_digest != next_entry.provider_digest
+            if not c_changed and not s_changed:
+                continue
+            by_id[event.source_identity] = next_entry
+            generation = generation + 1
+            content_changed = content_changed or c_changed
+            semantics_changed = semantics_changed or s_changed
+        else:
+            if not seen_before:
+                order.push(event.source_identity)
+            by_id[event.source_identity] = next_entry
+            active[event.source_identity] = true
+            generation = generation + 1
+            content_changed = true
+            semantics_changed = true
+    var entries: [CompileSourceInventoryEntryV1] = []
+    for identity in order:
+        if active[identity]:
+            entries.push(by_id[identity])
+    val inventory = CompileSourceInventoryV1(
+        1, generation, compile_source_inventory_sort_v1(entries))
+    if log_progress:
+        stderr_write("[scv] cold-apply done entries={entries.len()}\n")
+    val reason = if generation == initial_generation: "ok-no-change" else: "ok"
+    CompileSourceInventoryChangeV1(
+        true, reason, Some(inventory), content_changed, semantics_changed)
+
+# Cold replay retains one slot per distinct identity rather than constructing
+# successively larger inventories for every event, preserving sequential
+# validation, no-ops, facets, and generation increments without per-event wrappers.
+fn compile_source_inventory_apply_cold_events_v1(
+    initial_generation: i64, events: [CompileSourceEventV1]
+) -> CompileSourceInventoryChangeV1:
+    if initial_generation < 0:
+        return CompileSourceInventoryChangeV1(false, "event-invalid", None, false, false)
+    val log_progress = events.len() >= 2000
+    if log_progress:
+        stderr_write("[scv] cold-apply start events={events.len()}\n")
+    # A normal Git cold listing is a unique create batch. The existing
+    # initializer validates every row and sorts once. Refusal is not an error:
+    # duplicates, mixed operations and invalid rows take the indexed batch path
+    # below, preserving first-error diagnostics.
+    val initial = compile_source_inventory_initial_events_v1(events)
+    if initial != nil and initial_generation <= 9223372036854775807 - events.len():
+        val changed = events.len() > 0
+        val inventory = CompileSourceInventoryV1(
+            1, initial_generation + events.len(), initial!.entries)
+        if log_progress:
+            stderr_write("[scv] cold-apply done entries={initial!.entries.len()}\n")
+        return CompileSourceInventoryChangeV1(
+            true, if changed: "ok" else: "ok-no-change",
+            Some(inventory), changed, changed)
+    _compile_source_inventory_apply_batch_v1(initial_generation, [], events, log_progress)
+
+# Warm batches keep the published inventory in one indexed working set and
+# sort the final survivors once.
+fn compile_source_inventory_apply_warm_batch_v1(
+    initial: CompileSourceInventoryV1, events: [CompileSourceEventV1]
+) -> CompileSourceInventoryChangeV1:
+    if initial.schema_version != COMPILE_SOURCE_INVENTORY_SCHEMA_V1 or
+            initial.generation < 0:
+        return CompileSourceInventoryChangeV1(false, "event-invalid", None, false, false)
+    _compile_source_inventory_apply_batch_v1(
+        initial.generation, initial.entries, events, false)
+
+fn compile_source_inventory_storage_v1(cache_root: text) -> text:
+    "{cache_root}/source-inventory"
+
+fn compile_source_inventory_read_pointer_content_v1(cache_root: text) -> text?:
+    """Read the bounded, regular CURRENT record for inventory/cursor admission."""
+    if not compile_source_inventory_cache_root_valid_v1(cache_root):
+        return nil
+    val path = "{compile_source_inventory_storage_v1(cache_root)}/CURRENT"
+    scv_admission_telemetry_record_stat_v1(1)
+    if not rt_file_is_regular_no_follow(path):
+        return nil
+    scv_admission_telemetry_record_stat_v1(1)
+    val size = rt_file_size(path)
+    # v4 includes one additional SHA256 family witness. Keep a closed bound
+    # that also covers a SHA256 Git HEAD and maximal i64 counters.
+    if size <= 0 or size > 1024:
+        return nil
+    scv_admission_telemetry_record_open_v1(1)
+    scv_admission_telemetry_record_read_v1(1)
+    unsafe(capabilities: [ffi]):
+        rt_file_read_regular_no_follow_bounded(path, size)
+
+fn compile_source_inventory_read_text_v1(path: text) -> text?:
+    scv_admission_telemetry_record_stat_v1(1)
+    if not rt_file_is_regular_no_follow(path):
+        return nil
+    scv_admission_telemetry_record_stat_v1(1)
+    val size = rt_file_size(path)
+    if size <= 0 or size > COMPILE_SOURCE_INVENTORY_MAX_BYTES_V1:
+        return nil
+    scv_admission_telemetry_record_open_v1(1)
+    scv_admission_telemetry_record_read_v1(1)
+    unsafe(capabilities: [ffi]):
+        rt_file_read_regular_no_follow_bounded(path, size)
+
+# Strict canonical unsigned wire decimal parser (`0|[1-9][0-9]*`, bounded by
+# INT64_MAX). Returns boxed `Option<i64>` (`Some(n)` / `None`), keeping every
+# nonnegative `i64` (including `0` and reserved tag `3`) distinct from `None`.
+fn compile_source_inventory_decimal_v1(value: text) -> i64?:
+    if value == "" or (value.byte_len() > 1 and value.byte_at(0) == 48):
+        return None
+    var result: i64 = 0
+    var index = 0
+    while index < value.byte_len():
+        val code = value.byte_at(index)
+        if code < 48 or code > 57: return None
+        val digit = code - 48
+        if result > 922337203685477580 or
+                (result == 922337203685477580 and digit > 7):
+            return None
+        result = result * 10 + digit
+        index = index + 1
+    Some(result)
+
+fn compile_source_inventory_decode_v1(content: text) -> CompileSourceInventoryReadV1:
+    compile_source_inventory_decode_content_v1(content, "")
+
+# Canonical rows have five fixed-width digest fields after the identity.
+# Slice those fields directly instead of allocating a seven-item split array.
+# Unexpected widths/separators retain the original parser and its diagnostics.
+fn compile_source_inventory_decode_row_v1(row: text) -> CompileSourceInventoryEntryV1?:
+    val first = row.index_of("|")
+    if first >= 0 and row.byte_len() > first + 325:
+        if row.byte_at(first + 65) == 124 and row.byte_at(first + 130) == 124 and
+                row.byte_at(first + 195) == 124 and row.byte_at(first + 260) == 124 and
+                row.byte_at(first + 325) == 124:
+            val content = row.substring(first + 1, first + 65)
+            val semantic = row.substring(first + 66, first + 130)
+            val exports = row.substring(first + 131, first + 195)
+            val initializer = row.substring(first + 196, first + 260)
+            val provider = row.substring(first + 261, first + 325)
+            val size_text = row.substring(first + 326, row.byte_len())
+            val size_opt = compile_source_inventory_decimal_v1(size_text)
+            if val size = size_opt:
+                return Some(CompileSourceInventoryEntryV1(
+                    row.substring(0, first), content, semantic, exports,
+                    initializer, provider, size))
+            return None
+    val fields = row.split("|")
+    if fields.len() != 7: return None
+    val size_opt = compile_source_inventory_decimal_v1(fields[6])
+    if val size = size_opt:
+        return Some(CompileSourceInventoryEntryV1(
+            fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], size))
+    None
+
+# Only the immutable-generation reader supplies a digest, after hashing the
+# same bounded content and comparing it with the captured pointer. Keep this
+# helper private: callers of the public decoder still get an independent hash.
+fn compile_source_inventory_decode_content_v1(
+    content: text, verified_digest: text
+) -> CompileSourceInventoryReadV1:
+    scv_admission_telemetry_record_decode_v1(1)
+    val lines = content.split("\n")
+    if lines.len() < 3 or lines[0] != "simple-compile-source-inventory-v1" or
+            not lines[1].starts_with("generation=") or
+            not lines[2].starts_with("count="):
+        return CompileSourceInventoryReadV1(false, "inventory-header-invalid", "", nil)
+    val generation_opt = compile_source_inventory_decimal_v1(lines[1].substring(11))
+    val count_opt = compile_source_inventory_decimal_v1(lines[2].substring(6))
+    val generation = generation_opt ?? -1
+    val count = count_opt ?? -1
+    if generation < 0 or count < 0 or count != lines.len() - 3:
+        return CompileSourceInventoryReadV1(false, "inventory-count-invalid", "", nil)
+    var entries: [CompileSourceInventoryEntryV1] = []
+    var previous = ""
+    var canonical = true
+    var index = 3
+    val log_decode_progress = count >= 5000
+    while index < lines.len():
+        val row_num = index - 2
+        if log_decode_progress and row_num % 5000 == 0:
+            stderr_write("[scv] decode progress={row_num}/{count}\n")
+        val decoded = compile_source_inventory_decode_row_v1(lines[index])
+        if val entry = decoded:
+            # The wire header and decimal parser already enforce their canonical
+            # spellings. Validate the remaining encoder invariants directly:
+            # valid fields and strictly increasing byte-ordered unique identities.
+            # Re-encoding every admitted generation duplicates all row strings and
+            # the entire inventory inside a caller-owned transient scope.
+            if not compile_source_inventory_entry_valid_unscoped_v1(entry):
+                # Valid hex and decimal fields cannot contain a delimiter. Only
+                # malformed fields need the exact field-count diagnostic.
+                if lines[index].split("|").len() != 7:
+                    return CompileSourceInventoryReadV1(false, "inventory-row-invalid", "", None)
+                canonical = false
+            elif compile_source_inventory_identity_cmp_v1(previous, entry.source_identity) >= 0:
+                canonical = false
+            previous = entry.source_identity
+            entries.push(entry)
+        else:
+            return CompileSourceInventoryReadV1(false, "inventory-row-invalid", "", nil)
+        index = index + 1
+    val inventory = CompileSourceInventoryV1(1, generation, entries)
+    # Preserve malformed-row precedence over canonicality, as in the original
+    # decode-then-encode validator, even when an earlier row is noncanonical.
+    if not canonical:
+        return CompileSourceInventoryReadV1(false, "inventory-noncanonical", "", nil)
+    val digest = if verified_digest == "":
+        scv_admission_telemetry_record_hash_v1(1)
+        sha256_text(content)
+    else:
+        verified_digest
+    scv_admission_telemetry_record_decoded_rows_v1(entries.len())
+    CompileSourceInventoryReadV1(true, "ok", digest, Some(inventory))
+
+# Prefix probes made by projected reads in this process (cost observability).
+var _compile_source_inventory_prefix_probes_v1: i64 = 0
+
+fn compile_source_inventory_prefix_probe_count_v1() -> i64:
+    _compile_source_inventory_prefix_probes_v1
+
+fn _compile_source_inventory_normalize_prefixes_v1(
+    prefixes: [text], members: Dict<text, bool>
+) -> (bool, [text]):
+    # Returns (match_all, normalized prefixes: first-seen order, no duplicates)
+    # and records each normalized prefix in the caller-owned `members` set.
+    if prefixes.len() == 0:
+        return (true, [])
+    var normalized: [text] = []
+    for raw in prefixes:
+        var p = raw.replace("\\", "/")
+        while p.starts_with("./"):
+            p = p.substring(2)
+        while p.byte_len() > 1 and p.ends_with("/"):
+            p = p.substring(0, p.byte_len() - 1)
+        if p == "" or p == ".":
+            return (true, [])
+        if not members.has(p):
+            members[p] = true
+            normalized.push(p)
+    (false, normalized)
+
+# A source identity is selected when it is a prefix itself or lies below a
+# prefix directory. The caller projects one prefix per snapshot manifest row
+# (21,212 over a 50,642-entry inventory), so each identity is answered from the
+# prefix set and a per-read directory verdict table: the work is linear in
+# entries plus prefixes. Scratch per read: one parent-directory string for an
+# identity that is not itself a prefix, and on the blob-decode path one
+# identity string per row.
+fn _compile_source_inventory_identity_selected_v1(
+    identity: text, members: Dict<text, bool>, dir_verdicts: Dict<text, bool>
+) -> bool:
+    _compile_source_inventory_prefix_probes_v1 = _compile_source_inventory_prefix_probes_v1 + 1
+    if members.has(identity):
+        return true
+    val slash = identity.last_index_of("/")
+    if slash <= 0:
+        return false
+    val parent = identity.substring(0, slash)
+    if dir_verdicts.has(parent):
+        return dir_verdicts[parent]
+    _compile_source_inventory_dir_selected_v1(parent, members, dir_verdicts)
+
+fn _compile_source_inventory_dir_selected_v1(
+    dir: text, members: Dict<text, bool>, dir_verdicts: Dict<text, bool>
+) -> bool:
+    # Walk towards the root until a prefix or an already answered directory,
+    # then record that answer for every directory passed on the way.
+    var visited: [text] = []
+    var current = dir
+    var selected = false
+    var walking = true
+    while walking:
+        _compile_source_inventory_prefix_probes_v1 = _compile_source_inventory_prefix_probes_v1 + 1
+        if dir_verdicts.has(current):
+            selected = dir_verdicts[current]
+            walking = false
+        else:
+            visited.push(current)
+            if members.has(current):
+                selected = true
+                walking = false
+            else:
+                val slash = current.last_index_of("/")
+                if slash <= 0:
+                    walking = false
+                else:
+                    current = current.substring(0, slash)
+    for passed in visited:
+        dir_verdicts[passed] = selected
+    selected
+
+# Selector/prefix-projected decoder: validates the immutable generation header
+# and SHA-256 digest once, then decodes ONLY rows matching the explicit
+# `--source` / manifest prefix(es) in O(selected rows) rather than decoding all
+# 46k repo rows on narrow builds.
+pub fn compile_source_inventory_decode_projected_v1(
+    content: text, verified_digest: text, prefixes: [text]
+) -> CompileSourceInventoryReadV1:
+    var members: Dict<text, bool> = {}
+    val (match_all, normalized) = _compile_source_inventory_normalize_prefixes_v1(prefixes, members)
+    if match_all:
+        return compile_source_inventory_decode_content_v1(content, verified_digest)
+    scv_admission_telemetry_record_decode_v1(1)
+    var dir_verdicts: Dict<text, bool> = {}
+    val lines = content.split("\n")
+    if lines.len() < 3 or lines[0] != "simple-compile-source-inventory-v1" or
+            not lines[1].starts_with("generation=") or
+            not lines[2].starts_with("count="):
+        return CompileSourceInventoryReadV1(false, "inventory-header-invalid", "", None)
+    val generation_opt = compile_source_inventory_decimal_v1(lines[1].substring(11))
+    val count_opt = compile_source_inventory_decimal_v1(lines[2].substring(6))
+    val generation = generation_opt ?? -1
+    val count = count_opt ?? -1
+    if generation < 0 or count < 0 or count != lines.len() - 3:
+        return CompileSourceInventoryReadV1(false, "inventory-count-invalid", "", None)
+    var entries: [CompileSourceInventoryEntryV1] = []
+    var previous = ""
+    var canonical = true
+    var index = 3
+    while index < lines.len():
+        val line = lines[index]
+        # A row without a separator keeps its place in the selection so a
+        # malformed row below a selected directory still fails the read.
+        val bar = line.index_of("|")
+        val identity = if bar < 0: line else: line.substring(0, bar)
+        if _compile_source_inventory_identity_selected_v1(identity, members, dir_verdicts):
+            val decoded = compile_source_inventory_decode_row_v1(line)
+            if val entry = decoded:
+                if not compile_source_inventory_entry_valid_unscoped_v1(entry):
+                    if line.split("|").len() != 7:
+                        return CompileSourceInventoryReadV1(false, "inventory-row-invalid", "", None)
+                    canonical = false
+                elif compile_source_inventory_identity_cmp_v1(previous, entry.source_identity) >= 0:
+                    canonical = false
+                previous = entry.source_identity
+                entries.push(entry)
+            else:
+                return CompileSourceInventoryReadV1(false, "inventory-row-invalid", "", None)
+        index = index + 1
+    if not canonical:
+        return CompileSourceInventoryReadV1(false, "inventory-noncanonical", "", None)
+    val digest = if verified_digest == "":
+        scv_admission_telemetry_record_hash_v1(1)
+        sha256_text(content)
+    else:
+        verified_digest
+    scv_admission_telemetry_record_decoded_rows_v1(entries.len())
+    CompileSourceInventoryReadV1(true, "ok", digest, Some(CompileSourceInventoryV1(1, generation, entries)))
+
+fn compile_source_inventory_publish_v1(
+    cache_root: text, inventory: CompileSourceInventoryV1
+) -> text:
+    """Publish and answer the digest, or "" on any failure.
+
+    Kept for the exported contract. Everything in-tree should call
+    `compile_source_inventory_publish_reasoned_v1` instead and surface the
+    reason: this function has EIGHT distinct failure paths and collapsing them
+    into one empty string is what made a permanently wedged cache read exactly
+    like a full disk. See
+    doc/08_tracking/bug/seed_jit_optional_unwrap_returns_enum_box_2026-09-18.md
+    """
+    val published = compile_source_inventory_publish_reasoned_v1(cache_root, inventory)
+    published.0
+
+fn compile_source_inventory_publish_reasoned_v1(
+    cache_root: text, inventory: CompileSourceInventoryV1,
+    cursor_head: text = "", cursor_rows: i64 = -1,
+    cursor_filesystem_digest: text = "",
+    expected_pointer_digest: text = "",
+    untracked_src_digest: text = "",
+    untracked_test_digest: text = "",
+    untracked_membership_digest: text = "",
+    untracked_examples_tooling_digest: text = ""
+) -> (text, text):
+    """Publish an inventory, answering `(digest, reason)`.
+
+    `reason` is "ok" on success and otherwise names the failure
+    paths fired, so a caller can tell a retryable race
+    (`publish-superseded-by-newer-generation`) from a permanent wedge
+    (`publish-generation-digest-divergence`, which no retry can clear) from an
+    environment failure (`publish-lock-unavailable`, `publish-storage-*`).
+    """
+    compile_source_inventory_publish_owned_v1(
+        cache_root, inventory, cursor_head, cursor_rows,
+        cursor_filesystem_digest, expected_pointer_digest,
+        untracked_src_digest, untracked_test_digest, untracked_membership_digest,
+        untracked_examples_tooling_digest, None)
+
+fn compile_source_inventory_publish_owned_v1(
+    cache_root: text, inventory: CompileSourceInventoryV1, cursor_head: text,
+    cursor_rows: i64, cursor_filesystem_digest: text, expected_pointer_digest: text,
+    untracked_src_digest: text, untracked_test_digest: text,
+    untracked_membership_digest: text, untracked_examples_tooling_digest: text,
+    prior_read: CompileSourceInventoryReadV1?
+) -> (text, text):
+    if not compile_source_inventory_cache_root_valid_v1(cache_root):
+        return ("", "publish-cache-root-invalid")
+    val content = compile_source_inventory_encode_v1(inventory)
+    if content == "":
+        return ("", "publish-encode-empty")
+    scv_admission_telemetry_record_hash_v1(1)
+    val digest = sha256_text(content)
+    # The event cursor and inventory digest share one atomically replaced
+    # CURRENT file. A failed rename leaves both old values in place; replay
+    # from that cursor is then safe because inventory events are idempotent.
+    var pointer_content = digest
+    if cursor_head == "" and (untracked_src_digest != "" or
+            untracked_test_digest != "" or
+            untracked_membership_digest != "" or untracked_examples_tooling_digest != ""):
+        return ("", "publish-untracked-cursor-invalid")
+    if cursor_head != "":
+        if (not (cursor_head.len() == 40 or cursor_head.len() == 64) or
+                cursor_rows < 0 or
+                not compile_source_inventory_digest_valid_v1(cursor_filesystem_digest) or
+                not compile_source_inventory_digest_valid_v1(expected_pointer_digest)):
+            return ("", "publish-cursor-invalid")
+        for ch in cursor_head:
+            if not ((ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f")):
+                return ("", "publish-cursor-invalid")
+        val scoped = untracked_src_digest != "" or untracked_test_digest != ""
+        if scoped and (not compile_source_inventory_digest_valid_v1(untracked_src_digest) or
+                not compile_source_inventory_digest_valid_v1(untracked_test_digest)):
+            return ("", "publish-untracked-cursor-invalid")
+        if untracked_membership_digest != "" and
+                (not scoped or not compile_source_inventory_digest_valid_v1(
+                    untracked_membership_digest)):
+            return ("", "publish-untracked-membership-invalid")
+        if untracked_examples_tooling_digest != "" and (
+                untracked_membership_digest == "" or not scoped or
+                not compile_source_inventory_digest_valid_v1(untracked_examples_tooling_digest)):
+            return ("", "publish-untracked-examples-tooling-invalid")
+        val cursor_version = if untracked_examples_tooling_digest != "":
+            "simple-compile-event-cursor-v4"
+        elif untracked_membership_digest != "":
+            "simple-compile-event-cursor-v3"
+        elif scoped:
+            "simple-compile-event-cursor-v2"
+        else:
+            "simple-compile-event-cursor-v1"
+        var cursor_rows_text = [
+            digest,
+            cursor_version,
+            "git_head={cursor_head}",
+            "filesystem_rows={cursor_rows}",
+            "filesystem_digest={cursor_filesystem_digest}",
+            "inventory_digest={digest}",
+            "inventory_generation={inventory.generation}"
+        ]
+        if scoped:
+            cursor_rows_text = cursor_rows_text.push("untracked_src_digest={untracked_src_digest}")
+            cursor_rows_text = cursor_rows_text.push("untracked_test_digest={untracked_test_digest}")
+        if untracked_membership_digest != "":
+            cursor_rows_text = cursor_rows_text.push(
+                "untracked_membership_digest={untracked_membership_digest}")
+        if untracked_examples_tooling_digest != "":
+            cursor_rows_text = cursor_rows_text.push(
+                "untracked_examples_tooling_digest={untracked_examples_tooling_digest}")
+        pointer_content = cursor_rows_text.join("\n")
+    val root = compile_source_inventory_storage_v1(cache_root)
+    if not rt_dir_create_all("{root}/generations"):
+        return ("", "publish-storage-mkdir-failed")
+    # LOCKLESS publication (doc/05_design/compiler/scv/lockless_refresh.md).
+    # Generation blobs are immutable and content-addressed; CURRENT is a small
+    # pointer replaced by one atomic rename. A concurrent publisher is detected
+    # by re-reading CURRENT, never excluded by a lock: a moved pointer with our
+    # exact content is a benign identical-content race, any other move is
+    # `publish-cursor-superseded` and the refresh owner re-observes from it.
+    val current_pointer_content = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+    if expected_pointer_digest != "" and sha256_text(current_pointer_content) != expected_pointer_digest:
+        if current_pointer_content == pointer_content:
+            return (digest, "ok")
+        scv_admission_telemetry_record_retry_v1(1)
+        return ("", "publish-cursor-superseded")
+    val current = compile_source_inventory_publish_read_base_v1(
+        cache_root, current_pointer_content, prior_read)
+    if current.valid and current.inventory!.generation > inventory.generation:
+        scv_admission_telemetry_record_retry_v1(1)
+        return ("", "publish-superseded-by-newer-generation")
+    if current.valid and current.inventory!.generation == inventory.generation:
+        val existing_digest = current.digest
+        if existing_digest == digest:
+            if cursor_head == "" or
+                    current_pointer_content == pointer_content:
+                return (digest, "ok")
+        else:
+            # Same generation, different content: another publisher advanced
+            # from the same base while we observed. Re-observe from its pointer.
+            scv_admission_telemetry_record_retry_v1(1)
+            return ("", "publish-cursor-superseded")
+    val generation_path = "{root}/generations/{digest}.inventory"
+    if not compile_source_inventory_publish_blob_v1(generation_path, content):
+        return ("", "publish-generation-write-failed path={generation_path}")
+    # Final compare before the swap, for EVERY caller: the base is the pointer
+    # read at the top of this publication (cursor callers additionally bound it
+    # to their observed digest above), so a cursor-less publisher can never
+    # roll CURRENT back over a newer generation. The rename itself is the only
+    # window a concurrent same-base publisher can win; its pointer also names a
+    # complete immutable generation, so the next refresh re-derives from it.
+    val latest = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+    if sha256_text(latest) != sha256_text(current_pointer_content):
+        if latest == pointer_content:
+            return (digest, "ok")
+        scv_admission_telemetry_record_retry_v1(1)
+        return ("", "publish-cursor-superseded")
+    if not file_atomic_write("{root}/CURRENT", pointer_content):
+        return ("", "publish-current-write-failed path={root}/CURRENT")
+    # A sweeper that read the OLD pointer may have just reclaimed a blob we
+    # reused; CURRENT names it now, so put it back (content is in hand).
+    if not file_exists(generation_path) and
+            not compile_source_inventory_publish_blob_v1(generation_path, content):
+        return ("", "publish-generation-write-failed path={generation_path}")
+    val _aged_reclaimed = compile_source_inventory_gc_generations_v1(
+        cache_root, COMPILE_SOURCE_INVENTORY_PUBLISH_GC_MIN_AGE_S_V1)
+    val _excess_reclaimed = compile_source_inventory_prune_generations_v1(
+        cache_root, digest, COMPILE_SOURCE_INVENTORY_MAX_EXTRA_GENERATIONS_V1,
+        COMPILE_SOURCE_INVENTORY_PRUNE_MIN_AGE_S_V1)
+    (digest, "ok")
+
+fn compile_source_inventory_publish_read_base_v1(
+    cache_root: text, pointer_content: text, prior_read: CompileSourceInventoryReadV1?
+) -> CompileSourceInventoryReadV1:
+    # Only apply-and-publish passes a prior read. Its rows came from the same
+    # checkout and authenticated decoder. Verify the captured generation again
+    # before using those rows in the publication guard.
+    if val prior = prior_read:
+        val separator = pointer_content.index_of("\n")
+        val digest = if separator < 0: pointer_content else: pointer_content[:separator]
+        if prior.valid and prior.digest == digest and
+                compile_source_inventory_admitted_bytes_match_v1(cache_root, digest):
+            return prior
+    compile_source_inventory_read_at_pointer_v1(cache_root, pointer_content)
+
+# Half the inventory GC floor (compiler_inventory_gc_v1 uses one day).
+val COMPILE_SOURCE_INVENTORY_REUSE_TOUCH_S: i64 = 43200
+# Publish-time retention: sweep unreferenced generations > 1h old and cap total
+# aged unreferenced blobs in source-inventory/generations/ to newest 3 (+ CURRENT)
+# while protecting young blobs (< 600s) for concurrent lockless readers.
+val COMPILE_SOURCE_INVENTORY_PUBLISH_GC_MIN_AGE_S_V1: i64 = 3600
+val COMPILE_SOURCE_INVENTORY_MAX_EXTRA_GENERATIONS_V1: i64 = 3
+val COMPILE_SOURCE_INVENTORY_PRUNE_MIN_AGE_S_V1: i64 = 600
+
+fn compile_source_inventory_publish_blob_v1(final_path: text, content: text) -> bool:
+    """Publish one content-addressed immutable file without a lock.
+
+    Stage privately (pid + clock in the name), then publish with the
+    no-replace primitive. A loser whose winner holds identical bytes discards
+    its copy; a partial stage never reaches the final name.
+    """
+    if file_exists(final_path):
+        val existing = compile_source_inventory_read_text_v1(final_path)
+        if existing == nil or existing! != content:
+            return false
+        # Reuse refreshes the age an age-based sweeper reads: an identical
+        # record last referenced long ago must not look reclaimable at the
+        # moment a new pointer is about to name it. Rewriting identical bytes
+        # through the atomic replace is harmless to any concurrent reader; a
+        # refused replace (open file on Windows) keeps the existing bytes.
+        val modified = file_modified_time(final_path)
+        if modified > 0 and time_now_unix_micros() / 1000000 - modified > COMPILE_SOURCE_INVENTORY_REUSE_TOUCH_S:
+            val _touched = file_atomic_write(final_path, content)
+        return true
+    val staged = "{final_path}.tmp.{rt_getpid()}.{time_now_unix_micros()}"
+    rt_file_delete(staged)
+    if not file_create_excl(staged, content):
+        return false
+    val published = file_publish_noreplace_raw(staged, final_path)
+    if file_exists(staged):
+        rt_file_delete(staged)
+    if published == 1:
+        return true
+    val raced = compile_source_inventory_read_text_v1(final_path)
+    raced != nil and raced! == content
+
+# Age-based, reference-tolerant reclamation of unreferenced generation blobs.
+# Lock-free: the only referenced blob is the one CURRENT names at this instant;
+# every other blob older than `min_age_s` is deleted, and a delete that loses
+# to a concurrent sweep is not an error. Shard children re-read their admitted
+# generation by digest hours into a build, so callers pass a day-scale age.
+fn compile_source_inventory_gc_generations_v1(cache_root: text, min_age_s: i64) -> i64:
+    if not compile_source_inventory_cache_root_valid_v1(cache_root) or min_age_s <= 0:
+        return 0
+    val root = compile_source_inventory_storage_v1(cache_root)
+    val pointer = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+    val separator = pointer.index_of("\n")
+    val referenced = if separator < 0: pointer else: pointer[:separator]
+    val now = time_now_unix_micros() / 1000000
+    var removed = 0
+    for name in dir_list_or_empty("{root}/generations"):
+        if not name.ends_with(".inventory"):
+            continue
+        val digest = name[:name.len() - ".inventory".len()]
+        if digest == referenced or not compile_source_inventory_digest_valid_v1(digest):
+            continue
+        val path = "{root}/generations/{name}"
+        val modified = file_modified_time(path)
+        if modified <= 0 or now - modified < min_age_s:
+            continue
+        # Re-read the pointer immediately before the unlink: a publisher may
+        # have named this blob since the listing (and touched it on reuse).
+        val latest = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+        val latest_separator = latest.index_of("\n")
+        if digest == (if latest_separator < 0: latest else: latest[:latest_separator]):
+            continue
+        val recheck = file_modified_time(path)
+        if recheck <= 0 or now - recheck < min_age_s:
+            continue
+        if rt_file_delete(path):
+            removed = removed + 1
+    removed
+
+fn _compile_source_inventory_header_generation_v1(path: text) -> i64:
+    val content = compile_source_inventory_read_text_v1(path) ?? ""
+    if content == "":
+        return -1
+    val first_nl = content.index_of("\n")
+    if first_nl < 0 or content.substring(0, first_nl) != "simple-compile-source-inventory-v1":
+        return -1
+    val gen_start = first_nl + 1
+    val second_nl = content.index_of("\n", gen_start)
+    if second_nl <= gen_start:
+        return -1
+    val gen_line = content.substring(gen_start, second_nl)
+    if not gen_line.starts_with("generation="):
+        return -1
+    compile_source_inventory_decimal_v1(
+        gen_line.substring(11, gen_line.byte_len())) ?? -1
+
+fn _compile_source_inventory_pointer_digest_v1(pointer_content: text) -> text:
+    val separator = pointer_content.index_of("\n")
+    if separator < 0: pointer_content else: pointer_content.substring(0, separator)
+
+# Bounded newest-N retention: keeps CURRENT (and `keep_digest`) plus at most
+# `max_extra` newest unreferenced `.inventory` generation blobs ordered by
+# (generation, mtime, digest) descending, while never deleting blobs younger
+# than `min_age_s` (protecting concurrent lockless readers and publishers).
+fn compile_source_inventory_prune_generations_v1(
+    cache_root: text, keep_digest: text, max_extra: i64,
+    min_age_s: i64 = COMPILE_SOURCE_INVENTORY_PRUNE_MIN_AGE_S_V1
+) -> i64:
+    if not compile_source_inventory_cache_root_valid_v1(cache_root) or max_extra < 0:
+        return 0
+    val root = compile_source_inventory_storage_v1(cache_root)
+    val referenced = _compile_source_inventory_pointer_digest_v1(
+        compile_source_inventory_read_pointer_content_v1(cache_root) ?? "")
+    var digests: [text] = []
+    var paths: [text] = []
+    var mtimes: [i64] = []
+    var evicted: Dict<text, bool> = {}
+    for name in dir_list_or_empty("{root}/generations"):
+        if not name.ends_with(".inventory") or name.byte_len() <= 10:
+            continue
+        val digest = name.substring(0, name.byte_len() - 10)
+        if (digest == referenced or digest == keep_digest or
+                not compile_source_inventory_digest_valid_v1(digest)):
+            continue
+        val path = "{root}/generations/{name}"
+        digests.push(digest)
+        paths.push(path)
+        mtimes.push(file_modified_time(path))
+    if digests.len() <= max_extra:
+        return 0
+    val now = time_now_unix_micros() / 1000000
+    var has_eligible = false
+    var ci = 0
+    while ci < mtimes.len():
+        if mtimes[ci] > 0 and (min_age_s <= 0 or now - mtimes[ci] >= min_age_s):
+            has_eligible = true
+        ci = ci + 1
+    if not has_eligible:
+        return 0
+    var gens: [i64] = []
+    var gi = 0
+    while gi < paths.len():
+        gens.push(_compile_source_inventory_header_generation_v1(paths[gi]))
+        gi = gi + 1
+    var remaining = digests.len()
+    var removed = 0
+    while remaining > max_extra:
+        var oldest = -1
+        var i = 0
+        while i < digests.len():
+            if (not evicted.has(digests[i]) and gens[i] >= 0 and mtimes[i] > 0 and
+                    (min_age_s <= 0 or now - mtimes[i] >= min_age_s)):
+                if oldest < 0:
+                    oldest = i
+                elif gens[i] < gens[oldest]:
+                    oldest = i
+                elif gens[i] == gens[oldest] and mtimes[i] < mtimes[oldest]:
+                    oldest = i
+                elif (gens[i] == gens[oldest] and mtimes[i] == mtimes[oldest] and
+                        digests[i] < digests[oldest]):
+                    oldest = i
+            i = i + 1
+        if oldest < 0:
+            break
+        evicted[digests[oldest]] = true
+        remaining = remaining - 1
+        val latest = _compile_source_inventory_pointer_digest_v1(
+            compile_source_inventory_read_pointer_content_v1(cache_root) ?? "")
+        if digests[oldest] == latest or digests[oldest] == keep_digest:
+            continue
+        val recheck_mtime = file_modified_time(paths[oldest])
+        if recheck_mtime <= 0 or (min_age_s > 0 and now - recheck_mtime < min_age_s):
+            continue
+        if rt_file_delete(paths[oldest]):
+            removed = removed + 1
+    removed
+
+fn compile_source_inventory_read_current_v1(
+    cache_root: text
+) -> CompileSourceInventoryReadV1:
+    val pointer_content = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+    compile_source_inventory_read_at_pointer_v1(cache_root, pointer_content)
+
+fn compile_source_inventory_revalidate_verified_pointer_v1(
+    cache_root: text, expected_pointer_content: text, verified_digest: text
+) -> text:
+    """Recheck a captured pointer and the bytes of its immutable generation.
+
+    The caller must either already have fully decoded this exact generation,
+    or pass it to snapshot acquisition for decoding before publishing authority.
+    This check alone does not validate canonical rows. No lock is needed:
+    CURRENT is compared as a complete record and the generation is immutable.
+    Empty result means success; other results preserve the rejection reason.
+    """
+    val pointer_error = compile_source_inventory_revalidate_pointer_content_v1(
+        cache_root, expected_pointer_content, verified_digest)
+    if pointer_error != "": return pointer_error
+    if not compile_source_inventory_publication_bytes_match_v1(
+            compile_source_inventory_storage_v1(cache_root), verified_digest):
+        return "inventory-generation-invalid"
+    ""
+
+fn compile_source_inventory_revalidate_pointer_content_v1(
+    cache_root: text, expected_pointer_content: text, verified_digest: text
+) -> text:
+    # This only checks CURRENT. Snapshot preparation follows with a fresh
+    # verification and decode of the named immutable generation.
+    if not compile_source_inventory_cache_root_valid_v1(cache_root):
+        return "publish-cache-root-invalid"
+    val separator = expected_pointer_content.index_of("\n")
+    val pointer = if separator < 0:
+        expected_pointer_content
+    else:
+        expected_pointer_content[:separator]
+    if not compile_source_inventory_digest_valid_v1(verified_digest) or
+            not compile_source_inventory_digest_valid_v1(pointer) or
+            pointer != verified_digest:
+        return "inventory-pointer-invalid"
+    val current_pointer = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+    if current_pointer != expected_pointer_content:
+        return "publish-cursor-superseded"
+    ""
+
+fn compile_source_inventory_revalidate_pointer_v1(
+    cache_root: text, expected_pointer_content: text
+) -> CompileSourceInventoryReadV1:
+    """Admit an unchanged refresh against the current pointer, lock-free.
+
+    The event owner must first validate fresh Git, journal and membership state.
+    Matching CURRENT bytes do not authorize a cached inventory: reread and
+    validate the complete immutable blob the pointer names. (Only consumers
+    of an already-admitted digest use compile_source_inventory_read_admitted_digest_v1,
+    which verifies once per process per digest.)
+    """
+    if not compile_source_inventory_cache_root_valid_v1(cache_root):
+        return CompileSourceInventoryReadV1(false, "publish-cache-root-invalid", "", nil)
+    val pointer_content = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+    # Preserve publication's complete-byte binding. Native text equality may
+    # stop at an embedded NUL; a changed CURRENT must still be rejected.
+    if sha256_text(pointer_content) != sha256_text(expected_pointer_content):
+        return CompileSourceInventoryReadV1(false, "publish-cursor-superseded", "", nil)
+    compile_source_inventory_read_at_pointer_v1(cache_root, pointer_content)
+
+fn compile_source_inventory_read_at_pointer_v1(
+    cache_root: text, pointer_content: text
+) -> CompileSourceInventoryReadV1:
+    """Read one authenticated generation, retaining only the complete result graph."""
+    # Active and paused scopes belong to the caller. Refused begin preserves
+    # the original reader, including when a foreign owner holds the C scope.
+    if transient_array_scope_state_v1() != 0:
+        return compile_source_inventory_read_at_pointer_unscoped_v1(cache_root, pointer_content)
+    if not transient_scope_begin():
+        return compile_source_inventory_read_at_pointer_unscoped_v1(cache_root, pointer_content)
+    val result = compile_source_inventory_read_at_pointer_unscoped_v1(cache_root, pointer_content)
+    # Entry validation ends only scopes it opened. No per-file scratch owner
+    # or mutable caller trace/cost object is inside this reader boundary.
+    val scope_state = transient_array_scope_state_v1()
+    if scope_state != 1:
+        if scope_state == 2:
+            val ended = transient_scope_end()
+        return CompileSourceInventoryReadV1(false, "inventory-read-scratch-state-invalid", "", nil)
+    if not transient_scope_pause():
+        val ended = transient_scope_end()
+        return CompileSourceInventoryReadV1(false, "inventory-read-scratch-pause-failed", "", nil)
+    val retained = transient_promote(result)
+    val ended = transient_scope_end()
+    # Never access result after a failed promote/end. Construct failure values
+    # after retirement; an end failure is not retried or reported as restored.
+    if not retained:
+        return CompileSourceInventoryReadV1(false, "inventory-read-scratch-promote-failed", "", nil)
+    if not ended:
+        return CompileSourceInventoryReadV1(false, "inventory-read-scratch-end-failed", "", nil)
+    result
+
+var _projected_generation_memo_key_v1: text = ""
+var _projected_generation_memo_v1: CompileSourceInventoryReadV1 = CompileSourceInventoryReadV1(
+    false, "", "", None)
+
+fn _compile_source_inventory_read_projected_unscoped_v1(
+    cache_root: text, pointer_content: text, prefixes: [text]
+) -> CompileSourceInventoryReadV1:
+    if not compile_source_inventory_cache_root_valid_v1(cache_root):
+        return CompileSourceInventoryReadV1(false, "inventory-cache-root-invalid", "", None)
+    val root = compile_source_inventory_storage_v1(cache_root)
+    val separator = pointer_content.index_of("\n")
+    val pointer = if separator < 0: pointer_content else: pointer_content[:separator]
+    if not compile_source_inventory_digest_valid_v1(pointer):
+        return CompileSourceInventoryReadV1(false, "inventory-pointer-invalid", "", None)
+    val content = compile_source_inventory_read_text_v1(
+        "{root}/generations/{pointer}.inventory") ?? ""
+    scv_admission_telemetry_record_hash_v1(1)
+    if content == "" or sha256_text(content) != pointer:
+        return CompileSourceInventoryReadV1(false, "inventory-generation-invalid", "", None)
+    compile_source_inventory_decode_projected_v1(content, pointer, prefixes)
+
+pub fn compile_source_inventory_read_projected_v1(
+    cache_root: text, pointer_content: text, prefixes: [text]
+) -> CompileSourceInventoryReadV1:
+    if prefixes.len() == 0:
+        return compile_source_inventory_read_at_pointer_v1(cache_root, pointer_content)
+    if transient_array_scope_state_v1() != 0:
+        return _compile_source_inventory_read_projected_unscoped_v1(cache_root, pointer_content, prefixes)
+    if not transient_scope_begin():
+        return _compile_source_inventory_read_projected_unscoped_v1(cache_root, pointer_content, prefixes)
+    val result = _compile_source_inventory_read_projected_unscoped_v1(cache_root, pointer_content, prefixes)
+    val scope_state = transient_array_scope_state_v1()
+    if scope_state != 1:
+        if scope_state == 2:
+            val ended = transient_scope_end()
+        return CompileSourceInventoryReadV1(false, "inventory-read-scratch-state-invalid", "", None)
+    if not transient_scope_pause():
+        val ended = transient_scope_end()
+        return CompileSourceInventoryReadV1(false, "inventory-read-scratch-pause-failed", "", None)
+    val retained = transient_promote(result)
+    val ended = transient_scope_end()
+    if not retained:
+        return CompileSourceInventoryReadV1(false, "inventory-read-scratch-promote-failed", "", None)
+    if not ended:
+        return CompileSourceInventoryReadV1(false, "inventory-read-scratch-end-failed", "", None)
+    result
+
+@allow(primitive_api) # reason: selector-projected read with fresh byte re-verification toggle
+pub fn compile_source_inventory_read_admitted_projected_v1(
+    cache_root: text, digest: text, prefixes: [text], fresh: bool = false
+) -> CompileSourceInventoryReadV1:
+    var members: Dict<text, bool> = {}
+    val (match_all, normalized) = _compile_source_inventory_normalize_prefixes_v1(prefixes, members)
+    if match_all:
+        return compile_source_inventory_read_admitted_digest_v1(cache_root, digest, fresh)
+    if (_admitted_generation_memo_v1.valid and _admitted_generation_memo_root_v1 == cache_root and
+            _admitted_generation_memo_v1.digest == digest):
+        if fresh and not compile_source_inventory_admitted_bytes_match_v1(cache_root, digest):
+            return CompileSourceInventoryReadV1(false, "inventory-generation-invalid", "", None)
+        scv_admission_telemetry_record_generation_reuse_hit_v1(1)
+        val full_inv = _admitted_generation_memo_v1.inventory!
+        var dir_verdicts: Dict<text, bool> = {}
+        var matched: [CompileSourceInventoryEntryV1] = []
+        for entry in full_inv.entries:
+            if _compile_source_inventory_identity_selected_v1(
+                    entry.source_identity, members, dir_verdicts):
+                matched.push(entry)
+        return CompileSourceInventoryReadV1(
+            true, "ok", digest, Some(CompileSourceInventoryV1(
+                full_inv.schema_version, full_inv.generation, matched)))
+    # The key joins prefixes with a tab, so a prefix that contains one could
+    # collide with a different list: such a read is answered without the memo.
+    var keyable = true
+    for p in normalized:
+        if p.contains("\t"):
+            keyable = false
+    if not keyable:
+        return compile_source_inventory_read_projected_v1(cache_root, digest, prefixes)
+    val memo_key = cache_root + "|" + digest + "|" + normalized.join("\t")
+    if _projected_generation_memo_key_v1 == memo_key and _projected_generation_memo_v1.valid:
+        if fresh and not compile_source_inventory_admitted_bytes_match_v1(cache_root, digest):
+            return CompileSourceInventoryReadV1(false, "inventory-generation-invalid", "", None)
+        scv_admission_telemetry_record_generation_reuse_hit_v1(1)
+        return _projected_generation_memo_v1
+    val promotable = transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1()
+    val read = compile_source_inventory_read_projected_v1(cache_root, digest, prefixes)
+    if promotable and read.valid and read.digest == digest:
+        if val _ = read.inventory:
+            _projected_generation_memo_key_v1 = memo_key
+            _projected_generation_memo_v1 = read
+    read
+
+# Generation blobs this process read, hashed and decoded (cost observability).
+var _compile_source_inventory_full_reads_v1: i64 = 0
+
+fn compile_source_inventory_full_read_count_v1() -> i64:
+    _compile_source_inventory_full_reads_v1
+
+# One-entry memo of the last generation an admitted-digest read verified.
+var _admitted_generation_memo_root_v1: text = ""
+var _admitted_generation_memo_v1: CompileSourceInventoryReadV1 = CompileSourceInventoryReadV1(
+    false, "", "", None)
+
+fn compile_source_inventory_read_admitted_digest_v1(
+    cache_root: text, digest: text, fresh: bool = false
+) -> CompileSourceInventoryReadV1:
+    """Read the generation a caller already holds as an admitted digest.
+
+    Verified once per process per (cache_root, digest). The blob is
+    content-addressed (its name is its sha256), the first read here verified
+    and decoded all of its bytes, and the decoded value is immutable and
+    promoted out of the reader's transient scope; re-verifying the same bytes
+    in the same process adds no integrity, only cost (a 46k-row tree paid it 21
+    times per warm build). Every process still verifies the complete blob
+    before trusting it, a different digest or cache root is always a fresh
+    full read, and a rejection is never remembered. Publication, refresh and
+    the entry-closure final admission (which must see corruption landing
+    after its own preparation) keep compile_source_inventory_read_at_pointer_v1
+    / _revalidate_pointer_v1, which re-read every time.
+
+    A snapshot owner may request fresh byte verification when refresh only
+    checked CURRENT. A matching memo can still supply the decoded rows.
+
+    Single-threaded by construction: callers are the sequential driver and
+    entrypoint phases (source authority, HIR lowering, cold-HIR seed); the
+    only in-process threads in a native build are the backend group-native
+    object workers, which never reach this reader.
+    """
+    if _admitted_generation_memo_v1.valid and _admitted_generation_memo_root_v1 == cache_root and
+            _admitted_generation_memo_v1.digest == digest:
+        if fresh and not compile_source_inventory_admitted_bytes_match_v1(cache_root, digest):
+            return CompileSourceInventoryReadV1(false, "inventory-generation-invalid", "", None)
+        scv_admission_telemetry_record_generation_reuse_hit_v1(1)
+        return _admitted_generation_memo_v1
+    # A result read under a caller-owned transient scope dies with that scope;
+    # only a result this reader promoted itself may outlive the call. Under a
+    # live build session that promotion is session adoption, not permanence
+    # (runtime_native.c rt_transient_heap_promote, BSM alias): the graph is
+    # reclaimed by rt_session_heap_end, so it must not enter the memo either.
+    val promotable = transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1()
+    val read = compile_source_inventory_read_at_pointer_v1(cache_root, digest)
+    if promotable and read.valid and read.digest == digest:
+        if val _ = read.inventory:
+            _admitted_generation_memo_root_v1 = cache_root
+            _admitted_generation_memo_v1 = read
+    read
+
+fn compile_source_inventory_seed_admitted_digest_v1(cache_root: text, digest: text) -> bool:
+    """Verify and memoize an admitted generation BEFORE the caller opens a scope.
+
+    compile_source_inventory_read_admitted_digest_v1 may only retain a result
+    it promoted itself, so it stores nothing while a caller-owned transient
+    scope is active or paused. Every native-build caller reads under such a
+    scope (source-authority validation opens its own; the parse-closure owner
+    wraps the whole walk), so the memo stayed empty and a warm hello-world
+    coordinator fully re-read, re-hashed and re-decoded one 18.6 MB generation
+    8 times through the admitted reader (measured 2026-11-24, 7 of 8 at scope
+    state 1). A scope owner calls this first, at state 0: the one full
+    verification happens here and the scoped reads that follow are memo hits.
+
+    Adds no trust: it IS the admitted read, moved ahead of the scope. Under an
+    active or paused scope it does nothing and returns false, so it can never
+    add a read. A rejected blob is not remembered and returns false; the
+    caller's own read then fails closed exactly as before.
+
+    Also a no-op under a live build session: promotion there is session
+    adoption (runtime_native.c rt_transient_heap_promote, BSM alias), so the
+    memoized graph would be reclaimed at session end and every later hit
+    would dangle.
+    """
+    if transient_array_scope_state_v1() != 0 or transient_session_heap_live_v1():
+        return false
+    val seeded = compile_source_inventory_read_admitted_digest_v1(cache_root, digest)
+    seeded.valid and seeded.digest == digest
+
+fn compile_source_inventory_read_at_pointer_unscoped_v1(
+    cache_root: text, pointer_content: text
+) -> CompileSourceInventoryReadV1:
+    """Original immutable-generation admission, with scratch owned by its caller."""
+    if not compile_source_inventory_cache_root_valid_v1(cache_root):
+        return CompileSourceInventoryReadV1(false, "inventory-cache-root-invalid", "", nil)
+    val root = compile_source_inventory_storage_v1(cache_root)
+    # `?? ""`, not `x == nil or f(x!)`: in native stage-2 code the `!` unwrap
+    # inside the `or` operand handed the Option box to the validator, so a
+    # valid 64-hex CURRENT read back as inventory-pointer-invalid and every
+    # SCV cold init failed (Windows stage-2, 2026-09-25). An empty result
+    # fails both validations below, so nil still fails closed.
+    val separator = pointer_content.index_of("\n")
+    val pointer = if separator < 0:
+        pointer_content
+    else:
+        pointer_content[:separator]
+    if not compile_source_inventory_digest_valid_v1(pointer):
+        return CompileSourceInventoryReadV1(false, "inventory-pointer-invalid", "", nil)
+    _compile_source_inventory_full_reads_v1 = _compile_source_inventory_full_reads_v1 + 1
+    val content = compile_source_inventory_read_text_v1(
+        "{root}/generations/{pointer}.inventory") ?? ""
+    scv_admission_telemetry_record_hash_v1(1)
+    if content == "" or sha256_text(content) != pointer:
+        return CompileSourceInventoryReadV1(false, "inventory-generation-invalid", "", nil)
+    compile_source_inventory_decode_content_v1(content, pointer)
+
+fn compile_source_inventory_recover_v1(cache_root: text) -> i64:
+    if not compile_source_inventory_cache_root_valid_v1(cache_root):
+        return 0
+    val root = compile_source_inventory_storage_v1(cache_root)
+    # Lock-free: a stage whose owner pid is dead is garbage for every sweeper;
+    # a delete that loses to a concurrent sweep is simply not counted.
+    var removed = 0
+    for name in dir_list_or_empty(root):
+        if name.starts_with("CURRENT.tmp."):
+            val owner = name.substring(12).split(".")[0].to_i64() ?? -1
+            if owner > 0 and not process_is_running(owner) and
+                    rt_file_delete("{root}/{name}"):
+                removed = removed + 1
+    for name in dir_list_or_empty("{root}/generations"):
+        if name.contains(".inventory.tmp."):
+            val parts = name.split(".tmp.")
+            val owner = if parts.len() == 2: parts[1].split(".")[0].to_i64() ?? -1 else: -1
+            if owner > 0 and not process_is_running(owner) and
+                    rt_file_delete("{root}/generations/{name}"):
+                removed = removed + 1
+    removed
+
+fn compile_source_inventory_snapshot_rows_v1(
+    inventory: CompileSourceInventoryV1
+) -> text:
+    val entries = compile_source_inventory_sort_v1(inventory.entries)
+    var rows: [text] = []
+    for entry in entries:
+        if not compile_source_inventory_entry_valid_unscoped_v1(entry):
+            return ""
+        rows.push("{entry.source_identity}|sha256_{entry.content_digest}|{entry.byte_count}")
+    rows.join("\n")
+
+# Single admitted-generation handle reused across coordinator, source authority,
+# and warm receipt validation. Carries normalized path index, logical-file
+# index, ancestor directory presence index, and optional memoized tool manifest
+# identity so warm unchanged closures skip redundant Git execs and decode passes.
+@allow(primitive_api) # reason: carries validity flag and monotonic integer generation on admitted inventory handle
+pub struct CompileSourceAdmittedHandleV1:
+    valid: bool
+    reason: text
+    cache_root: text
+    checkout_root: text
+    digest: text
+    generation: i64
+    pointer_content: text
+    inventory: CompileSourceInventoryV1
+    normalized_path_index: Dict<text, i64>
+    logical_file_index: Dict<text, CompileSourceInventoryEntryV1>
+    known_dirs: Dict<text, bool>
+    tool_manifest_id: text
+
+@allow(primitive_api) # reason: tool manifest cache identity keyed by immutable installation id and file stats
+pub struct CompileSourceToolManifestIdentityV1:
+    valid: bool
+    installation_id: text
+    tool_path: text
+    file_size: i64
+    mtime_s: i64
+    manifest_digest: text
+
+fn _compile_source_inventory_empty_handle_v1(reason: text = "") -> CompileSourceAdmittedHandleV1:
+    CompileSourceAdmittedHandleV1(
+        valid: false,
+        reason: reason,
+        cache_root: "",
+        checkout_root: "",
+        digest: "",
+        generation: -1,
+        pointer_content: "",
+        inventory: CompileSourceInventoryV1(COMPILE_SOURCE_INVENTORY_SCHEMA_V1, 0, []),
+        normalized_path_index: {},
+        logical_file_index: {},
+        known_dirs: {},
+        tool_manifest_id: "")
+
+var _admitted_handle_memo_v1: CompileSourceAdmittedHandleV1 = _compile_source_inventory_empty_handle_v1("")
+var _tool_manifest_memo_v1: Dict<text, CompileSourceToolManifestIdentityV1> = {}
+
+pub fn compile_source_inventory_admitted_handle_reset_v1():
+    if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+        _admitted_handle_memo_v1 = _compile_source_inventory_empty_handle_v1("")
+        _projected_generation_memo_key_v1 = ""
+        _projected_generation_memo_v1 = CompileSourceInventoryReadV1(false, "", "", None)
+
+pub fn compile_source_inventory_tool_manifest_memo_reset_v1():
+    if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+        _tool_manifest_memo_v1 = {}
+
+fn compile_source_inventory_handle_normalize_path_v1(checkout_root: text, raw_path: text) -> text:
+    var path = raw_path.replace("\\", "/")
+    if path.starts_with("./"):
+        path = path.substring(2)
+    if checkout_root != "":
+        val norm_root = checkout_root.replace("\\", "/")
+        val root_prefix = if norm_root.ends_with("/"): norm_root else: norm_root + "/"
+        if path.starts_with(root_prefix):
+            path = path.substring(root_prefix.byte_len())
+    while path.starts_with("./"):
+        path = path.substring(2)
+    path
+
+fn _compile_source_inventory_record_ancestor_dirs_v1(
+    known_dirs: Dict<text, bool>, identity: text
+):
+    var slash = identity.last_index_of("/")
+    while slash > 0:
+        val dir_rel = identity.substring(0, slash)
+        if known_dirs.has(dir_rel):
+            break
+        known_dirs[dir_rel] = true
+        slash = dir_rel.last_index_of("/")
+
+pub fn compile_source_inventory_admitted_handle_build_v1(
+    checkout_root: text, cache_root: text, pointer_content: text,
+    read: CompileSourceInventoryReadV1, tool_manifest_id: text = ""
+) -> CompileSourceAdmittedHandleV1:
+    if not read.valid or read.inventory.is_none():
+        return _compile_source_inventory_empty_handle_v1(read.reason)
+    val inv = read.inventory!
+    var norm_idx: Dict<text, i64> = {}
+    var logical_idx: Dict<text, CompileSourceInventoryEntryV1> = {}
+    var known_dirs: Dict<text, bool> = {}
+    var i = 0
+    while i < inv.entries.len():
+        val entry = inv.entries[i]
+        norm_idx[entry.source_identity] = i
+        logical_idx[entry.source_identity] = entry
+        _compile_source_inventory_record_ancestor_dirs_v1(known_dirs, entry.source_identity)
+        i = i + 1
+    CompileSourceAdmittedHandleV1(
+        valid: true,
+        reason: "ok",
+        cache_root: cache_root,
+        checkout_root: checkout_root.replace("\\", "/"),
+        digest: read.digest,
+        generation: inv.generation,
+        pointer_content: pointer_content,
+        inventory: inv,
+        normalized_path_index: norm_idx,
+        logical_file_index: logical_idx,
+        known_dirs: known_dirs,
+        tool_manifest_id: tool_manifest_id)
+
+@allow(primitive_api) # reason: acquires or reuses admitted generation handle with optional fresh byte verification toggle
+pub fn compile_source_inventory_admitted_handle_get_v1(
+    checkout_root: text, cache_root: text, digest: text = "",
+    verify_bytes: bool = false, tool_manifest_id: text = "",
+    prefixes: [text] = []
+) -> CompileSourceAdmittedHandleV1:
+    if not compile_source_inventory_cache_root_valid_v1(cache_root):
+        return _compile_source_inventory_empty_handle_v1("inventory-cache-root-invalid")
+    var target_digest = digest
+    var pointer_content = ""
+    if target_digest == "":
+        pointer_content = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+        target_digest = _compile_source_inventory_pointer_digest_v1(pointer_content)
+    if not compile_source_inventory_digest_valid_v1(target_digest):
+        return _compile_source_inventory_empty_handle_v1("inventory-pointer-invalid")
+    val norm_checkout = checkout_root.replace("\\", "/")
+    if (_admitted_handle_memo_v1.valid and
+            _admitted_handle_memo_v1.cache_root == cache_root and
+            _admitted_handle_memo_v1.digest == target_digest and
+            (norm_checkout == "" or _admitted_handle_memo_v1.checkout_root == "" or
+                _admitted_handle_memo_v1.checkout_root == norm_checkout) and
+            (tool_manifest_id == "" or _admitted_handle_memo_v1.tool_manifest_id == "" or
+                _admitted_handle_memo_v1.tool_manifest_id == tool_manifest_id)):
+        if verify_bytes and not compile_source_inventory_admitted_bytes_match_v1(cache_root, target_digest):
+            return _compile_source_inventory_empty_handle_v1("inventory-generation-invalid")
+        scv_admission_telemetry_record_generation_reuse_hit_v1(1)
+        return _admitted_handle_memo_v1
+    if prefixes.len() > 0:
+        val proj_read = compile_source_inventory_read_admitted_projected_v1(
+            cache_root, target_digest, prefixes, verify_bytes)
+        if not proj_read.valid:
+            return _compile_source_inventory_empty_handle_v1(proj_read.reason)
+        return compile_source_inventory_admitted_handle_build_v1(
+            norm_checkout, cache_root, pointer_content, proj_read, tool_manifest_id)
+    val read = compile_source_inventory_read_admitted_digest_v1(cache_root, target_digest, verify_bytes)
+    if not read.valid:
+        return _compile_source_inventory_empty_handle_v1(read.reason)
+    val built = compile_source_inventory_admitted_handle_build_v1(
+        norm_checkout, cache_root, pointer_content, read, tool_manifest_id)
+    if built.valid and transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+        _admitted_handle_memo_v1 = built
+    built
+
+pub fn compile_source_inventory_handle_lookup_v1(
+    handle: CompileSourceAdmittedHandleV1, raw_path: text
+) -> CompileSourceInventoryEntryV1?:
+    if not handle.valid:
+        return None
+    val key = compile_source_inventory_handle_normalize_path_v1(handle.checkout_root, raw_path)
+    if handle.logical_file_index.has(key):
+        return Some(handle.logical_file_index[key])
+    if handle.normalized_path_index.has(key):
+        val idx = handle.normalized_path_index[key]
+        if idx >= 0 and idx < handle.inventory.entries.len():
+            return Some(handle.inventory.entries[idx])
+    None
+
+@allow(primitive_api) # reason: O(1) directory presence query on admitted inventory handle
+pub fn compile_source_inventory_handle_contains_dir_v1(
+    handle: CompileSourceAdmittedHandleV1, rel_dir: text
+) -> bool:
+    if not handle.valid:
+        return false
+    val key = compile_source_inventory_handle_normalize_path_v1(handle.checkout_root, rel_dir)
+    handle.known_dirs.has(key)
+
+fn _tool_manifest_memo_key_v1(installation_id: text, tool_path: text) -> text:
+    "{installation_id}|{tool_path}"
+
+@allow(primitive_api) # reason: lookup tool manifest identity keyed by immutable installation identity and file metadata
+pub fn compile_source_inventory_tool_manifest_memo_get_v1(
+    installation_id: text, tool_path: text, file_size: i64, mtime_s: i64
+) -> CompileSourceToolManifestIdentityV1?:
+    if installation_id == "" and tool_path == "":
+        return None
+    val key = _tool_manifest_memo_key_v1(installation_id, tool_path)
+    if not _tool_manifest_memo_v1.has(key):
+        return None
+    val entry = _tool_manifest_memo_v1[key]
+    if not entry.valid:
+        return None
+    # Keyed by immutable installation identity when provided; verify size/mtime
+    # match when caller supplies non-negative file metadata.
+    if file_size >= 0 and entry.file_size >= 0 and entry.file_size != file_size:
+        return None
+    if mtime_s >= 0 and entry.mtime_s >= 0 and entry.mtime_s != mtime_s:
+        return None
+    scv_admission_telemetry_record_generation_reuse_hit_v1(1)
+    Some(entry)
+
+@allow(primitive_api) # reason: stores verified tool manifest digest keyed by immutable installation identity
+pub fn compile_source_inventory_tool_manifest_memo_put_v1(
+    installation_id: text, tool_path: text, file_size: i64, mtime_s: i64, manifest_digest: text
+) -> bool:
+    if not compile_source_inventory_digest_valid_v1(manifest_digest):
+        return false
+    if transient_array_scope_state_v1() != 0 or transient_session_heap_live_v1():
+        return false
+    val key = _tool_manifest_memo_key_v1(installation_id, tool_path)
+    _tool_manifest_memo_v1[key] = CompileSourceToolManifestIdentityV1(
+        valid: true,
+        installation_id: installation_id,
+        tool_path: tool_path,
+        file_size: file_size,
+        mtime_s: mtime_s,
+        manifest_digest: manifest_digest)
+    true
+
+export COMPILE_SOURCE_INVENTORY_SCHEMA_V1
+export CompileSourceInventoryEntryV1, CompileSourceEventV1
+export CompileSourceGitChangeV1
+export CompileSourceInventoryV1, CompileSourceInventoryReadV1
+export CompileSourceInventoryChangeV1
+export CompileSourceAdmittedHandleV1, CompileSourceToolManifestIdentityV1
+export ScvAdmissionTelemetryV1
+export scv_admission_telemetry_reset_v1, scv_admission_telemetry_snapshot_v1, scv_admission_telemetry_delta_v1
+export scv_admission_telemetry_record_git_exec_v1, scv_admission_telemetry_record_stat_v1
+export scv_admission_telemetry_record_open_v1, scv_admission_telemetry_record_read_v1
+export scv_admission_telemetry_record_hash_v1, scv_admission_telemetry_record_decode_v1
+export scv_admission_telemetry_record_dir_visit_v1, scv_admission_telemetry_record_generation_reuse_hit_v1
+export scv_admission_telemetry_record_retry_v1, scv_admission_telemetry_record_decoded_rows_v1
+export compile_source_inventory_decode_projected_v1
+export compile_source_inventory_read_projected_v1
+export compile_source_inventory_read_admitted_projected_v1
+export compile_source_inventory_prefix_probe_count_v1
+export compile_source_inventory_admitted_handle_reset_v1
+export compile_source_inventory_tool_manifest_memo_reset_v1
+export compile_source_inventory_handle_normalize_path_v1
+export compile_source_inventory_admitted_handle_build_v1
+export compile_source_inventory_admitted_handle_get_v1
+export compile_source_inventory_handle_lookup_v1
+export compile_source_inventory_handle_contains_dir_v1
+export compile_source_inventory_tool_manifest_memo_get_v1
+export compile_source_inventory_tool_manifest_memo_put_v1
+export compile_source_inventory_apply_event_v1
+export compile_source_inventory_initial_events_v1
+export compile_source_inventory_path_valid_v1
+export compile_source_inventory_git_event_v1
+export compile_source_inventory_filesystem_event_v1
+export compile_source_inventory_apply_git_changes_v1
+export compile_source_inventory_apply_git_events_v1
+export compile_source_inventory_apply_filesystem_events_v1
+export compile_source_inventory_apply_observed_events_v1
+export compile_source_inventory_encode_v1, compile_source_inventory_decode_v1
+export compile_source_inventory_digest_v1
+export compile_source_inventory_publish_v1, compile_source_inventory_publish_reasoned_v1, compile_source_inventory_read_current_v1
+export compile_source_inventory_read_pointer_content_v1, compile_source_inventory_read_at_pointer_v1
+export compile_source_inventory_read_admitted_digest_v1, compile_source_inventory_full_read_count_v1
+export compile_source_inventory_seed_admitted_digest_v1, compile_source_inventory_admitted_bytes_match_v1
+export compile_source_inventory_revalidate_pointer_v1
+export compile_source_inventory_publication_readback_v1
+export compile_source_inventory_recover_v1
+export compile_source_inventory_publish_blob_v1, compile_source_inventory_gc_generations_v1, compile_source_inventory_prune_generations_v1
+export compile_source_inventory_snapshot_rows_v1
+
+export compile_source_inventory_revalidate_verified_pointer_v1
+export compile_source_inventory_revalidate_pointer_content_v1
