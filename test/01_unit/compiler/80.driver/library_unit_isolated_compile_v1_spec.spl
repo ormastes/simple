@@ -39,6 +39,22 @@ fn _skeleton_root(src_root: text, unit_dir: text, files: [text], out_dir: text) 
         case Ok(_): out_dir
         case Err(_): ""
 
+fn _cache_names_path(cache_dir: text, needle: text) -> bool:
+    val (_o, _e, code) = process_run("grep", ["-rqF", "--include=build_cache.sdn", needle, cache_dir])
+    code == 0
+
+fn _nm_symbols(mode: text, objects: [text]) -> [text]:
+    var out: [text] = []
+    for obj in objects:
+        val (stdout, _e, code) = process_run("nm", [mode, obj])
+        if code == 0:
+            for line in stdout.split("\n"):
+                val parts = line.trim().split(" ")
+                val sym = parts[parts.len() - 1]
+                if sym != "" and not out.contains(sym):
+                    out.push(sym)
+    out
+
 describe "library_unit_root_module_name_v1":
     it "names a src/lib module by its std path":
         expect(library_unit_root_module_name_v1("src/lib/common/aes/cipher.spl")).to_equal("std.common.aes.cipher")
@@ -97,6 +113,23 @@ describe "library_unit_isolated_compile_v1 one process per unit (Linux, native c
                     expect(built.objects.len()).to_equal(2)
                     expect(built.peak_rss_kib > 0).to_equal(true)
                     objs_by_variant.push(built.objects)
+                    # Own modules only: the dependency skeleton gets no object.
+                    expect(_cache_names_path("{root}/cache_{variant}", "u_leaf/")).to_equal(false)
+                    if variant == "a":
+                        # Every u_leaf symbol the unit needs comes from the leaf
+                        # unit's own (full-source) build.
+                        val leaf = library_unit_isolated_compile_v1(LibraryUnitIsolatedCompileRequestV1(
+                            compiler_bin: compiler_bin, unit_name: "u_leaf", src_ws_root: src,
+                            stage_ws_root: "{root}/stage_leaf", unit_dir_rel: "src/lib/u_leaf",
+                            unit_files: leaf_rels, dep_skeletons: [],
+                            compile_cache_dir: "{root}/cache_leaf"))
+                        expect(leaf.is_ok()).to_equal(true)
+                        if leaf.is_ok():
+                            val defined = _nm_symbols("--defined-only", leaf.unwrap().objects)
+                            val needed = _nm_symbols("-u", built.objects).filter(\s: s.contains("u_leaf"))
+                            expect(needed.len() > 0).to_equal(true)
+                            for sym in needed:
+                                expect(sym + (if defined.contains(sym): "" else: " (undefined in u_leaf)")).to_equal(sym)
             if objs_by_variant.len() == 2:
                 var i = 0
                 while i < 2:
