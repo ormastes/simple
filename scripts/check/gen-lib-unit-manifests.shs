@@ -1,0 +1,334 @@
+#!/bin/sh
+# Generator for the 54 std library-unit manifests — Stage 1 of
+# doc/05_design/lib/stdlib/semantic_library_units.md (§4, §6, §7).
+#
+# Owner decisions 2026-12-10: a unit's simple.sdn LISTS its sources
+# (`project.source_paths`), no file moves and the tiers stay; 54 units; the
+# gc_sync_mut facades stay inside each domain unit; simple-std becomes an
+# umbrella over all 54.
+#
+# Input: the import graph of check-lib-unit-graph.shs (--emit-graph), which
+# assigns every src/lib .spl file to a unit with
+# scripts/check/lib_unit_graph/unit_map.txt. Output: one manifest per unit at
+#   src/lib/unit_manifests/<unit>/simple.sdn      (name std-<unit>)
+# with `..`-relative source paths. The directory is not `units/`: that name is
+# a live std module path (`std.units` -> common/units), and a manifest
+# directory must never be an import candidate.
+#
+# Source cover: a directory is listed when EVERY .spl file under it belongs to
+# the unit; otherwise its files (and pure sub-directories) are listed. A
+# unit's own walk subtracts only nested manifests, never a sibling unit's
+# files, so a mixed directory must never be listed.
+#
+# Dependencies: the DIRECT forward cross-unit imports (target earlier in the
+# unit order). Admission (LIBRARY_UNIT_IMPORT_UNDECLARED) is direct-only, so no
+# transitive reduction. A back edge (target later in the order) is never
+# declared: the plan must stay the §2 DAG. --report says which back-edge pairs
+# would close a cycle if declared and which only break the order.
+#
+# INERT: the simple-std umbrella (src/lib/simple.sdn) does not depend on these
+# manifests, so no closure walk reaches them and the import admission stays
+# inactive. Activation (after the dynlib/static partition reads `sources`) is
+# the umbrella dependency block that --report prints; see §6 of the design.
+#
+# Usage:
+#   sh scripts/check/gen-lib-unit-manifests.shs              write the manifests
+#   sh scripts/check/gen-lib-unit-manifests.shs --check      committed == generated?
+#   sh scripts/check/gen-lib-unit-manifests.shs --report DIR census, deps, back
+#                                                            pairs, admission forecast
+#   sh scripts/check/gen-lib-unit-manifests.shs --selftest
+#   [--root DIR] [--map FILE]
+#
+# Verdict (last stdout line):
+#   PASS  — <n> manifest(s) checked ...        exit 0
+#   FAIL  — ...                                exit 1
+#   ERROR — nothing was checked (<reason>)     exit 2
+# --selftest runs before every mode and is fatal.
+set -u
+export LC_ALL=C
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH= cd -- "${script_dir}/../.." && pwd)
+map=""
+mode=write
+report_dir=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root arg)"; exit 2; }; root=$2; shift 2 ;;
+        --map) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --map arg)"; exit 2; }; map=$2; shift 2 ;;
+        --check) mode=check; shift ;;
+        --report) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --report arg)"; exit 2; }; mode=report; report_dir=$2; shift 2 ;;
+        --selftest) mode=selftest; shift ;;
+        *) echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+[ -n "$map" ] || map="$root/scripts/check/lib_unit_graph/unit_map.txt"
+checker="$script_dir/check-lib-unit-graph.shs"
+MANIFEST_REL="src/lib/unit_manifests"
+# The unit_map unit that is the simple-std umbrella itself (src/lib/simple.sdn):
+# it gets no manifest here, owns the files no unit lists (the tier-root
+# __init__ facades) by nested-manifest subtraction, and depends on every unit.
+UMBRELLA="simple-std"
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/lib-unit-manifests.XXXXXX") || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+
+# render GRAPH VERSION OUT REP: manifests into OUT/<unit>/simple.sdn, analysis
+# into REP/{cover,deps,back_pairs,admission,umbrella_dependencies.sdn,stats}.
+render() {
+    _g=$1; _v=$2; _o=$3; _p=$4
+    mkdir -p "$_o" "$_p" || return 2
+    awk -F'\t' -v G="$_g" -v P="$_p" -v UMB="$UMBRELLA" '
+    function anc_dirs(f, n, c, i, d) {
+        n = split(f, c, "/"); d = ""; NA = 0
+        for (i = 1; i < n; i++) { d = d (d == "" ? "" : "/") c[i]; A[++NA] = d }
+    }
+    function nm(u) { return u == UMB ? u : "std-" u }
+    BEGIN {
+        nunits = 0
+        while ((getline l < (G "/order")) > 0) {
+            ORD[l] = ++nu; NAME[nu] = l
+            if (l != UMB) { nunits++; print l > (P "/units") }
+        }
+        close(G "/order")
+        printf "" >> (P "/units")
+        # The umbrella (src/lib/simple.sdn) owns the files no unit lists and
+        # depends on every unit, so it must come last.
+        if ((UMB in ORD) && ORD[UMB] != nu) { print "unit map: " UMB " is not the last order line" > (P "/why"); exit 2 }
+        nf = 0
+        while ((getline l < (G "/assign")) > 0) {
+            split(l, a, "\t"); FU[a[1]] = a[2]; FL[++nf] = a[1]
+            anc_dirs(a[1])
+            for (i = 1; i <= NA; i++) {
+                if (!(A[i] in DU)) DU[A[i]] = a[2]
+                else if (DU[A[i]] != a[2]) DU[A[i]] = "*"
+            }
+        }
+        close(G "/assign")
+        # Cover: the shallowest pure ancestor, else the file itself.
+        for (k = 1; k <= nf; k++) {
+            f = FL[k]; u = FU[f]; e = f
+            anc_dirs(f)
+            if (u == UMB) { numb++; print f > (P "/umbrella_files"); continue }
+            for (i = 1; i <= NA; i++) if (DU[A[i]] != "*") { e = A[i]; break }
+            if (!((u SUBSEP e) in ENT)) { ENT[u SUBSEP e] = 1; print u "\t" e > (P "/cover") }
+            NFILES[u]++
+        }
+        if (UMB in ORD) for (k = 1; k < nu; k++) DL[UMB] = DL[UMB] " " NAME[k]
+        nedge = 0
+        while ((getline l < (G "/edges")) > 0) {
+            split(l, a, "\t"); ui = a[1]; ut = a[2]
+            if (ui == UMB) continue
+            if (ORD[ut] < ORD[ui]) {
+                if (!((ui SUBSEP ut) in DEP)) { DEP[ui SUBSEP ut] = 1; DL[ui] = DL[ui] " " ut; print ui "\t" ut > (P "/deps") }
+            } else {
+                BL[ui SUBSEP ut]++; nback++
+                print "LIBRARY_UNIT_IMPORT_UNDECLARED\t" nm(ui) " -> " nm(ut) "\tsrc/lib/" a[3] ":" a[5] "\t" a[4] > (P "/admission")
+                if (!((ui SUBSEP ut) in BP)) { BP[ui SUBSEP ut] = 1; BPL[++nbp] = ui SUBSEP ut }
+            }
+        }
+        close(G "/edges")
+        nup = 0
+        while ((getline l < (G "/up")) > 0) {
+            split(l, a, "\t"); nup++
+            print "LIBRARY_UNIT_IMPORT_UNDECLARED\t" nm(FU[a[1]]) " -> (no unit)\tsrc/lib/" a[1] ":" a[3] "\t" a[2] > (P "/admission")
+        }
+        close(G "/up")
+        # Imports the checker cannot resolve (not counted above; the compiler
+        # may resolve some of them). Upward ones are already counted.
+        nunres = 0
+        while ((getline l < (G "/unres")) > 0) {
+            split(l, a, "\t")
+            if (a[2] ~ /^(app|compiler)\./) continue
+            nunres++; print nm(FU[a[1]]) "\tsrc/lib/" a[1] ":" a[3] "\t" a[2] > (P "/unresolved")
+        }
+        close(G "/unres")
+        # Forward reachability, units in order (every dep is earlier).
+        for (k = 1; k <= nu; k++) {
+            u = NAME[k]; n = split(DL[u], ds, " ")
+            for (i = 1; i <= n; i++) {
+                R[u SUBSEP ds[i]] = 1
+                for (j = 1; j <= nu; j++) if ((ds[i] SUBSEP NAME[j]) in R) R[u SUBSEP NAME[j]] = 1
+            }
+        }
+        ncyc = 0
+        for (k = 1; k <= nbp; k++) {
+            split(BPL[k], pr, SUBSEP)
+            cyc = ((pr[2] SUBSEP pr[1]) in R) ? "cycle" : "order-only"
+            if (cyc == "cycle") ncyc++
+            print nm(pr[1]) " -> " nm(pr[2]) "\t" BL[BPL[k]] " import(s)\t" cyc > (P "/back_pairs")
+        }
+        ndep = 0; for (x in DEP) ndep++
+        printf "%d %d %d %d %d %d %d %d %d\n", nunits, nf, ndep, nbp, ncyc, nback, nup, numb, nunres > (P "/stats")
+    }' || return 2
+    : >> "$_p/cover"; : >> "$_p/deps"; : >> "$_p/admission"; : >> "$_p/back_pairs"
+    : >> "$_p/umbrella_files"; : >> "$_p/unresolved"
+    sort -o "$_p/cover" "$_p/cover"; sort -o "$_p/deps" "$_p/deps"
+    sort -o "$_p/back_pairs" "$_p/back_pairs"; sort -t "$(printf '\t')" -k3,3 -o "$_p/admission" "$_p/admission"
+    while read -r _u; do
+        mkdir -p "$_o/$_u" || return 2
+        {
+            echo "# Generated by scripts/check/gen-lib-unit-manifests.shs from"
+            echo "# scripts/check/lib_unit_graph/unit_map.txt and the import graph of"
+            echo "# scripts/check/check-lib-unit-graph.shs. Do not edit: regenerate."
+            echo "# Inert until the activation step of"
+            echo "# doc/05_design/lib/stdlib/semantic_library_units.md §6."
+            echo "project:"
+            echo "  name: std-$_u"
+            echo "  version: $_v"
+            echo "  type: library"
+            echo "  source_paths:"
+            awk -F'\t' -v U="$_u" '$1 == U { print "    - \"../../" $2 "\"" }' "$_p/cover"
+            if awk -F'\t' -v U="$_u" '$1 == U { f = 1 } END { exit !f }' "$_p/deps"; then
+                echo "  dependencies:"
+                awk -F'\t' -v U="$_u" '$1 == U { print "    - project: ../" $2 }' "$_p/deps"
+            fi
+        } > "$_o/$_u/simple.sdn" || return 2
+    done < "$_p/units"
+    {
+        echo "  # Activation: replace the umbrella dependencies of src/lib/simple.sdn with:"
+        echo "  dependencies:"
+        echo "    - project: ../compiler_rust"
+        sed 's|^|    - project: unit_manifests/|' "$_p/units"
+    } > "$_p/umbrella_dependencies.sdn"
+    return 0
+}
+
+# build ROOT MAP WORK -> WORK/out (manifests) and WORK/rep; rc 0 or 2.
+build() {
+    _r=$1; _m=$2; _w=$3
+    mkdir -p "$_w" || return 2
+    sh "$checker" --root "$_r" --map "$_m" --emit-graph "$_w/graph" > "$_w/emit.log" 2>&1 ||
+        { tail -n 1 "$_w/emit.log" > "$_w/why"; return 2; }
+    [ -s "$_w/graph/assign" ] || { echo "graph has no files" > "$_w/why"; return 2; }
+    _ver=$(awk '/^project:/ { p = 1; next } p && /^[^ #]/ { p = 0 } p && $1 == "version:" { print $2; exit }' "$_r/src/lib/simple.sdn" 2>/dev/null)
+    [ -n "$_ver" ] || { echo "no project.version in $_r/src/lib/simple.sdn" > "$_w/why"; return 2; }
+    render "$_w/graph" "$_ver" "$_w/out" "$_w/rep" || { echo "render failed" > "$_w/why"; return 2; }
+    return 0
+}
+
+summary() {
+    read -r nu nf ndep nbp ncyc nback nup numb nunres < "$1/stats"
+    echo "$nu unit(s), $nf file(s), $(grep -c '' "$1/cover") source path(s), $ndep direct dependency(ies); $nbp back-edge pair(s) not declared ($ncyc would close a cycle, $((nbp - ncyc)) order-only) over $nback import line(s); $nup upward import(s); $nunres unresolved import(s) not counted; $numb file(s) owned by the $UMBRELLA umbrella"
+}
+
+# check ROOT MAP: committed manifests byte-identical to generated ones.
+check() {
+    _w=$(mktemp -d "$tmp/check.XXXXXX") || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
+    build "$1" "$2" "$_w" || { echo "ERROR — nothing was checked ($(cat "$_w/why" 2>/dev/null))"; return 2; }
+    _c="$1/$MANIFEST_REL"
+    [ -d "$_c" ] || { echo "FAIL — no committed manifests at $MANIFEST_REL (run gen-lib-unit-manifests.shs)"; return 1; }
+    (cd "$_w/out" && find . -type f | sort) > "$_w/want"
+    (cd "$_c" && find . -type f | sort) > "$_w/have"
+    _bad=0
+    comm -23 "$_w/want" "$_w/have" | sed 's/^/  missing: /' > "$_w/diff"
+    comm -13 "$_w/want" "$_w/have" | sed 's/^/  extra: /' >> "$_w/diff"
+    comm -12 "$_w/want" "$_w/have" | while read -r _f; do
+        cmp -s "$_w/out/$_f" "$_c/$_f" || echo "  differs: $_f"
+    done >> "$_w/diff"
+    _n=$(grep -c '' "$_w/want")
+    if [ -s "$_w/diff" ]; then
+        cat "$_w/diff"
+        echo "FAIL — $_n manifest(s) generated, $(grep -c '' "$_w/diff") differ from $MANIFEST_REL (regenerate with gen-lib-unit-manifests.shs)"
+        return 1
+    fi
+    echo "PASS — $_n manifest(s) checked, byte-identical to the generator; $(summary "$_w/rep")"
+    return 0
+}
+
+write_manifests() {
+    _w="$tmp/write"
+    build "$root" "$map" "$_w" || { echo "ERROR — nothing was checked ($(cat "$_w/why" 2>/dev/null))"; return 2; }
+    _c="$root/$MANIFEST_REL"
+    mkdir -p "$_c" || { echo "ERROR — nothing was checked (cannot create $_c)"; return 2; }
+    # Remove manifests of units that no longer exist (only our own files).
+    for _d in "$_c"/*/; do
+        [ -d "$_d" ] || continue
+        _u=$(basename "$_d")
+        [ -d "$_w/out/$_u" ] || { rm -f "$_d/simple.sdn"; rmdir "$_d" 2>/dev/null; }
+    done
+    cp -R "$_w/out/." "$_c/" || { echo "ERROR — nothing was checked (copy failed)"; return 2; }
+    echo "PASS — $(grep -c '' "$_w/rep/units") manifest(s) written to $MANIFEST_REL; $(summary "$_w/rep")"
+    return 0
+}
+
+report() {
+    _w="$tmp/report"
+    build "$root" "$map" "$_w" || { echo "ERROR — nothing was checked ($(cat "$_w/why" 2>/dev/null))"; return 2; }
+    mkdir -p "$report_dir" || { echo "ERROR — nothing was checked (cannot create $report_dir)"; return 2; }
+    cp "$_w/rep/cover" "$_w/rep/deps" "$_w/rep/back_pairs" "$_w/rep/admission" "$_w/rep/umbrella_dependencies.sdn" "$_w/rep/umbrella_files" "$_w/rep/unresolved" "$_w/rep/stats" "$report_dir/" ||
+        { echo "ERROR — nothing was checked (cannot write $report_dir)"; return 2; }
+    awk -F'\t' '{ n[$2]++ } END { for (u in n) print u "\t" n[u] }' "$_w/graph/assign" | sort > "$report_dir/files_per_unit"
+    echo "back-edge pairs that would close a cycle if declared:"
+    grep "	cycle$" "$report_dir/back_pairs" | sed 's/^/  /'
+    echo "PASS — report in $report_dir; $(summary "$_w/rep")"
+    return 0
+}
+
+st_fail=0
+st_n=0
+st_expect() {
+    st_n=$((st_n + 1))
+    if eval "$2"; then :; else echo "selftest: $1: FAILED ($2)"; st_fail=1; fi
+}
+
+selftest() {
+    _f="$tmp/fx"
+    mkdir -p "$_f/src/lib/common/a/deep" "$_f/src/lib/common/m" "$_f/src/lib/nogc_sync_mut/b" "$_f/scripts/check/lib_unit_graph"
+    printf 'project:\n  name: simple-std\n  version: 9.9.9\n  type: library\n' > "$_f/src/lib/simple.sdn"
+    printf 'order lo\norder mid\norder hi\ndir any a lo\ndirfile any m x hi\ndir any m mid\ndir any b hi\nfile any top lo\n' > "$_f/map.txt"
+    printf 'fn a1() -> i64: 1\n' > "$_f/src/lib/common/a/a1.spl"
+    printf 'fn a2() -> i64: 2\n' > "$_f/src/lib/common/a/deep/a2.spl"
+    printf 'use std.b.b1\nfn m1() -> i64: 1\n' > "$_f/src/lib/common/m/m1.spl"
+    printf 'use std.a.a1\nfn x1() -> i64: 1\n' > "$_f/src/lib/common/m/x1.spl"
+    printf 'use std.m.m1\nuse app.cli.main\nfn b1() -> i64: 1\n' > "$_f/src/lib/nogc_sync_mut/b/b1.spl"
+    printf 'fn top() -> i64: 1\n' > "$_f/src/lib/top.spl"
+    _w="$tmp/st"
+    if ! build "$_f" "$_f/map.txt" "$_w"; then
+        echo "selftest: build failed: $(cat "$_w/why" 2>/dev/null)"; return 1
+    fi
+    _lo="$_w/out/lo/simple.sdn"; _mid="$_w/out/mid/simple.sdn"; _hi="$_w/out/hi/simple.sdn"
+    st_expect pure-dir-listed-whole 'grep -q "^    - \"../../common/a\"$" "$_lo"'
+    st_expect pure-subdir-not-repeated '! grep -q "deep" "$_lo"'
+    st_expect root-file-listed 'grep -q "^    - \"../../top.spl\"$" "$_lo"'
+    st_expect mixed-dir-lists-files 'grep -q "^    - \"../../common/m/m1.spl\"$" "$_mid" && grep -q "^    - \"../../common/m/x1.spl\"$" "$_hi"'
+    st_expect mixed-dir-never-listed '! grep -q "\"../../common/m\"$" "$_mid" "$_hi"'
+    st_expect version-from-umbrella 'grep -q "^  version: 9.9.9$" "$_lo"'
+    st_expect forward-deps-declared 'grep -q "^    - project: ../mid$" "$_hi" && grep -q "^    - project: ../lo$" "$_hi"'
+    st_expect root-unit-has-no-deps '! grep -q "dependencies:" "$_lo"'
+    st_expect back-edge-not-declared '! grep -q "dependencies:" "$_mid"'
+    st_expect back-pair-closes-cycle 'grep -q "^std-mid -> std-hi	1 import(s)	cycle$" "$_w/rep/back_pairs"'
+    st_expect admission-forecast-counts 'read -r _a _b _c _d _e nb nup _x _y < "$_w/rep/stats" && [ "$nb" -eq 1 ] && [ "$nup" -eq 1 ] && [ "$(grep -c "" "$_w/rep/admission")" -eq 2 ]'
+    st_expect umbrella-lists-every-unit '[ "$(grep -c "project: unit_manifests/" "$_w/rep/umbrella_dependencies.sdn")" -eq 3 ]'
+    mkdir -p "$_f/$MANIFEST_REL" && cp -R "$_w/out/." "$_f/$MANIFEST_REL/"
+    st_expect check-passes-when-identical 'check "$_f" "$_f/map.txt" > "$tmp/st_c1" 2>&1'
+    printf '# hand edit\n' >> "$_f/$MANIFEST_REL/mid/simple.sdn"
+    st_expect check-fails-on-drift '! check "$_f" "$_f/map.txt" > "$tmp/st_c2" 2>&1 && grep -q "differs: ./mid/simple.sdn" "$tmp/st_c2"'
+    mkdir -p "$_f/$MANIFEST_REL/gone" && printf 'x\n' > "$_f/$MANIFEST_REL/gone/simple.sdn"
+    st_expect check-fails-on-extra '! check "$_f" "$_f/map.txt" > "$tmp/st_c3" 2>&1 && grep -q "extra: ./gone/simple.sdn" "$tmp/st_c3"'
+    # The simple-std umbrella as the last map unit: owns the tier __init__
+    # facades, gets no manifest, depends on every unit.
+    _fu="$tmp/fxu"; cp -R "$_f" "$_fu"; rm -rf "$_fu/$MANIFEST_REL"
+    printf 'order simple-std\nfile tier =__init__ simple-std\n' >> "$_fu/map.txt"
+    printf 'use std.a.a1\n' > "$_fu/src/lib/common/__init__.spl"
+    printf 'use std.common\nfn a2() -> i64: 2\n' > "$_fu/src/lib/common/a/deep/a2.spl"
+    _w="$tmp/stu"
+    if ! build "$_fu" "$_fu/map.txt" "$_w"; then
+        echo "selftest: umbrella build failed: $(cat "$_w/why" 2>/dev/null)"; return 1
+    fi
+    st_expect umbrella-gets-no-manifest '[ ! -e "$_w/out/simple-std" ] && [ "$(grep -c "" "$_w/rep/units")" -eq 3 ]'
+    st_expect umbrella-owns-facades '[ "$(cat "$_w/rep/umbrella_files")" = "common/__init__.spl" ] && ! grep -q "__init__" "$_w/rep/cover"'
+    st_expect umbrella-block-lists-units-only '[ "$(grep -c "project: unit_manifests/" "$_w/rep/umbrella_dependencies.sdn")" -eq 3 ] && ! grep -q "unit_manifests/simple-std" "$_w/rep/umbrella_dependencies.sdn"'
+    st_expect umbrella-imports-not-graphed '! grep -q "^simple-std" "$_w/rep/deps" "$_w/rep/back_pairs"'
+    st_expect import-of-umbrella-closes-cycle 'grep -q "^std-lo -> simple-std	1 import(s)	cycle$" "$_w/rep/back_pairs"'
+    printf 'order late\n' >> "$_fu/map.txt"
+    st_expect umbrella-must-be-last '! build "$_fu" "$_fu/map.txt" "$tmp/stu2" 2>/dev/null'
+    [ "$st_fail" -eq 0 ]
+}
+
+selftest > "$tmp/st.log" 2>&1 || { cat "$tmp/st.log"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
+case "$mode" in
+    selftest) echo "PASS — selftest: $st_n fixture(s)"; exit 0 ;;
+    check) check "$root" "$map"; exit $? ;;
+    report) report; exit $? ;;
+    write) write_manifests; exit $? ;;
+esac
