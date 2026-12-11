@@ -126,3 +126,19 @@ host `xz -d`.
 
 - Re-verified `test/01_unit/lib/common/compress/typed/lzma2_typed_spec.spl` via `bin/local/simple --mode=interpreter`: `30 total, 30 passed, 0 failed`.
 - Confirmed `src/lib/common/compress/typed/lzma2_typed.spl:9-10` still carries the deferral comment and no `LiteralCoder`, `LenCoder`, `PosSlot`, or `lzma2_compress_compressed` implementation exists under `src/lib/common/compress/`. Status remains `open`.
+
+## Update 2026-12-11 (ss6-lzma-match) — untyped encoder gains a general match finder (kept OPEN)
+
+- `src/lib/common/compress/lzma2_encoder.spl` `_encode_lzma2_lz_payload`: greedy
+  LZ parse over hash chains of 3-byte prefixes (65536 heads, depth 24), rep0..rep3
+  and short-rep, plain matches with full distance coding (pos slot, pos-specific,
+  direct + align bits), and matched literals after a match. It mirrors
+  `_lzma_decode_chunk` for lc=3/lp=0/pb=2 and sits after the single-run and
+  small-period encoders, before the raw fallback.
+- Spec `test/01_unit/lib/common/xz_lzma2_lz_match_encode_spec.spl`: 6/6 pass on the
+  seed. On the old encoder the same spec has 4/6 failing, because it did not compress.
+  Host `xz -d` decodes the new streams byte for byte.
+- 100000-byte word text: the old encoder gave 100092 B and the new one gives 15364 B
+  (`xz -6`: 11956 B). Encode takes about 6 s on the seed interpreter.
+- Still deferred: the typed scaffold (`typed/lzma2_typed.spl:9-10`: no carry cache,
+  no `lzma2_compress_compressed`), optimal/lazy parsing, and multi-chunk LZMA2 within one xz block.
