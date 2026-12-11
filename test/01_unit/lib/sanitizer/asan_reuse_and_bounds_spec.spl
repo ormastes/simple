@@ -1,0 +1,61 @@
+"""
+## Purpose and audience
+Regression oracles for two address-sanitizer defects listed as SPY-C3 in
+doc/03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md.
+Audience: anyone changing the cooperative ASan helpers who needs to know that an
+allocation id can be reused after a free and that a bounds check cannot be
+defeated by arithmetic wrap-around.
+## Operator workflow
+bin/simple test test/01_unit/lib/sanitizer/asan_reuse_and_bounds_spec.spl
+## Compatibility and limitations
+Drives the cooperative API only; the generational object directory has its own
+spec. Unsupported: instrumented (automatic) ASan.
+## Verification guidance and troubleshooting
+Both scenarios failed before the fix: the reused id reported a use-after-free,
+and the wrapped offset was accepted as in bounds.
+"""
+# Lifecycle: doc/01_research/local/spy_sessions_and_sanitizers_carbon.md ;
+# doc/03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md ;
+# doc/04_architecture/spy_sessions_and_sanitizers_carbon_v1.md ;
+# doc/05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md
+# @manual_section: asan-defect-regressions
+
+use std.spec
+use std.spec.step
+use std.nogc_async_mut.sanitizer.asan.mod.{asan_enable, asan_on_alloc, asan_on_free, asan_check_access, asan_check_bounds, asan_error_count, asan_reset}
+
+val I64_MAX: i64 = 9223372036854775807
+
+describe "ASan allocation id reuse and overflow-safe bounds":
+
+    it "accepts access to an allocation whose id was freed and then allocated again":
+        # @req REQ-SAN-002
+        asan_reset()
+        asan_enable()
+        step("Allocate id 7, free it, then allocate id 7 again")
+        asan_on_alloc(7, 16, "first")
+        asan_on_free(7)
+        asan_on_alloc(7, 32, "second")
+        # @capture: evidence_manifest("asan_id_reuse") -> asan_reuse_and_bounds_spec.evidence.sdn
+        step("Check access and a bound that only the second, larger allocation satisfies")
+        val live = asan_check_access(7)
+        val in_second = asan_check_bounds(7, 24, 8)
+        expect(live).to_equal(true)
+        expect(in_second).to_equal(true)
+        expect(asan_error_count()).to_equal(0)  # oracle: no use-after-free is reported for the live allocation
+
+    it "rejects an out-of-range access whose offset plus size would wrap (boundary negative case)":
+        # @req REQ-SAN-003
+        asan_reset()
+        asan_enable()
+        step("Allocate 16 bytes and probe with an offset near the i64 maximum")
+        asan_on_alloc(9, 16, "buffer")
+        # @capture: evidence_manifest("asan_bounds_wrap") -> asan_reuse_and_bounds_spec.evidence.sdn
+        step("Check the wrapped access, a negative size, and the last valid byte")
+        val wrapped = asan_check_bounds(9, I64_MAX, 8)
+        val negative = asan_check_bounds(9, 4, -1)
+        val last_byte = asan_check_bounds(9, 15, 1)
+        expect(wrapped).to_equal(false)
+        expect(negative).to_equal(false)
+        expect(last_byte).to_equal(true)
+        expect(asan_error_count()).to_equal(2)  # oracle: exactly the two rejected probes are recorded
