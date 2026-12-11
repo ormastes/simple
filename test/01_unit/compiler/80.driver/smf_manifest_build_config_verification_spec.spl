@@ -1,0 +1,71 @@
+# The cached-SMF route must compare the manifest row's recorded build
+# configuration with the configuration of the run it would replace.
+# Bug: smf_manifest_written_but_never_verified_2026-08-17 (remaining item:
+# backend / opt_level / release / debug_info / gc_off / profile /
+# allowed_families were recorded but never compared at load).
+# A mismatch is a cache miss (full interpret), never a silent hit.
+# @req RB-LOAD-01
+use std.spec.step
+
+use std.io_runtime.{file_read_nullable}
+use compiler.driver.watcher.smf_manifest.{SmfManifestEntry, smf_manifest_entry_new, smf_manifest_entry_matches_build_config}
+use compiler.driver.watcher.watcher_types.{watcher_config_default}
+use compiler.driver.driver_api_interpret.{smf_cached_entry_matches_run_options, driver_interpret_compile_options_v1}
+
+fn row(backend: text, opt_level: i64, release: bool, debug_info: bool, gc_off: bool,
+        profile: text, families: [text]) -> SmfManifestEntry:
+    smf_manifest_entry_new("src/cfg.spl", "build/smf/cfg.smf", 77, backend, opt_level,
+        release, debug_info, gc_off, profile, families)
+
+# The row the watcher records with its default configuration.
+fn watcher_default_row() -> SmfManifestEntry:
+    val c = watcher_config_default()
+    row(c.backend, c.opt_level, c.release, c.debug_info, c.gc_off, c.profile, c.allowed_families)
+
+fn admits_plain_run(entry: SmfManifestEntry) -> bool:
+    smf_cached_entry_matches_run_options(entry, driver_interpret_compile_options_v1("src/cfg.spl"))
+
+describe "SMF manifest build-config verification at cached load":
+    it "admits a watcher-default row for a plain interpret run":
+        step("positive: default writer config == default run config")
+        expect(admits_plain_run(watcher_default_row())).to_equal(true)
+
+    it "rejects a --release LLVM row for a plain interpret run":
+        expect(admits_plain_run(row("llvm", 2, true, true, false, "dev", []))).to_equal(false)
+
+    it "rejects a gc_off row":
+        expect(admits_plain_run(row("auto", 0, false, true, true, "dev", []))).to_equal(false)
+
+    it "rejects a row built without debug info":
+        expect(admits_plain_run(row("auto", 0, false, false, false, "dev", []))).to_equal(false)
+
+    it "rejects a row with a different optimisation level":
+        expect(admits_plain_run(row("auto", 2, false, true, false, "dev", []))).to_equal(false)
+
+    it "rejects a row with a different profile":
+        expect(admits_plain_run(row("auto", 0, false, true, false, "prod", []))).to_equal(false)
+
+    it "rejects a row with different allowed families":
+        expect(admits_plain_run(row("auto", 0, false, true, false, "dev", ["io"]))).to_equal(false)
+
+    it "compares allowed families as a set":
+        val e = row("cranelift", 0, false, true, false, "dev", ["io", "net"])
+        expect(smf_manifest_entry_matches_build_config(e, "auto", 0, false, true, false, "dev", ["net", "io"])).to_equal(true)
+        expect(smf_manifest_entry_matches_build_config(e, "auto", 0, false, true, false, "dev", ["net", "net"])).to_equal(false)
+
+    it "lets an auto request accept any backend but pins an explicit one":
+        val cl = row("cranelift", 0, false, true, false, "dev", [])
+        expect(smf_manifest_entry_matches_build_config(cl, "auto", 0, false, true, false, "dev", [])).to_equal(true)
+        expect(smf_manifest_entry_matches_build_config(cl, "llvm", 0, false, true, false, "dev", [])).to_equal(false)
+        expect(smf_manifest_entry_matches_build_config(cl, "cranelift", 0, false, true, false, "dev", [])).to_equal(true)
+        val unknown = row("", 0, false, true, false, "dev", [])
+        expect(smf_manifest_entry_matches_build_config(unknown, "cranelift", 0, false, true, false, "dev", [])).to_equal(false)
+
+    it "is consulted by try_load_smf_cached before the SMF is read":
+        val src = file_read_nullable("src/compiler/80.driver/driver_api_interpret.spl") ?? ""
+        val fn_at = src.index_of("pub fn try_load_smf_cached") ?? -1
+        expect(fn_at).to_be_greater_than(0)
+        val gate_at = src.index_of("smf_cached_entry_matches_run_options(resolved", fn_at) ?? -1
+        val read_at = src.index_of("file_read_bytes_result(smf_path)", fn_at) ?? -1
+        expect(gate_at).to_be_greater_than(fn_at)
+        expect(read_at).to_be_greater_than(gate_at)

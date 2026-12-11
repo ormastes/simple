@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Filed:** 2026-08-17
-**Status:** PARTIALLY FIXED (source_hash verification landed; options/config check still open)
+**Status:** fix-implemented-verification-pending (source_hash check 2026-08-17; options/config check 2026-12-11 — see end)
 **Area:** compiler / cache consistency
 
 ## Claim audit vs `.claude/rules/commands.md`
@@ -112,3 +112,42 @@ and on iface/ABI gate non-admission). The still-open items stand:
 3. Dependency-aware rebuild stays out of scope per the record.
 
 No code change this lane; recorded for the owning cache lane.
+
+---
+
+## Options/config check implemented 2026-12-11 (lane sub4-smf-bugs)
+
+**Status: fix-implemented-verification-pending.**
+
+The 2026-11-13 reason for not doing this ("a NO-OP while `rt_hash_text`
+returns 0") no longer holds: that bug is RESOLVED, and `try_load_smf_cached`
+no longer calls `validate_smf` at all, so there is no options hash to pass.
+Unit identity already compares iface/ABI/target/profile/families between the
+row and the SMF image, but nothing compared the row with the *run*.
+
+- `smf_manifest_entry_matches_build_config` (`watcher/smf_manifest.spl`),
+  fail-closed: `gc_off`, `release`, `debug_info`, `opt_level`, `profile`
+  must equal; `allowed_families` compare as sets; a requested backend of
+  `auto`/`""` does not constrain, an explicit one must equal (an empty
+  recorded backend never matches it).
+- `smf_cached_entry_matches_run_options` (`driver_api_interpret.spl`) applies
+  it with the fallback interpret's own options
+  (`driver_interpret_compile_options_v1`, opt level via
+  `compileoptions_effective_mir_opt_level`, the same normalisation the
+  `compile_to_smf` writer records). `try_load_smf_cached` calls it after the
+  source-hash check and before reading the SMF; a mismatch is a miss.
+- A watcher-default row (`watcher_config_default`: auto/0/false/true/false/dev/[])
+  still matches a plain interpret run.
+
+Spec `test/01_unit/compiler/80.driver/smf_manifest_build_config_verification_spec.spl`:
+red 0/10 (functions not found; wiring check `expected -1 to be greater than ...`),
+green 10/10. Neighbours: `rb_load_cached_admission_spec` 4/4,
+`smf_unit_identity_roundtrip_spec` 4/4,
+`smf_manifest_source_hash_verification_spec` 6/7 before and after (the failing
+example calls `smf_manifest_entry_new_with_iface_and_mcdc`, which does not
+exist in src — pre-existing, not this change).
+
+Still open, unchanged: writer/reader manifest path mismatch (owner decision),
+dependency-aware rebuild (out of scope).
+
+Evidence binary /home/yoon/dev/simple/bin/local/simple (55214880 bytes, mtime 2026-12-07 14:41:41, --version: Rust bootstrap seed warning banner).
