@@ -1,6 +1,8 @@
 # Phase 2 subsystem test helpers fail MIR lowering
 
-Status: OPEN (P1). No subsystem test binary or test execution is proved by this run.
+**Status:** CLOSED (P1) ? canonical projection of the existing `verified` disposition, recorded in investigation row 1103 (2026-11-13 sweep of the two targeted specs at `9777875d0d2`). Earlier native subsystem execution limits remain historical; this projection asserts no new native evidence.
+
+Historical status: OPEN (P1). No subsystem test binary or test execution is proved by this run.
 
 ## Reproduction and evidence
 
