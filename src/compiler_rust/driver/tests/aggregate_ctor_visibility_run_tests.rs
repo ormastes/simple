@@ -87,7 +87,10 @@ fn text(out: &Output) -> String {
     format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
 }
 
-fn assert_denied_in_every_lane(tag: &str, app: &str, message: &str) {
+/// `compile_message`: the refusal `compile` must print; `None` when a
+/// different compile-time rule refuses the program first (it must still fail
+/// and produce no artifact).
+fn assert_denied_in_every_lane(tag: &str, app: &str, message: &str, compile_message: Option<&str>) {
     let (dir, main) = project(tag, app);
     for interpret in [false, true] {
         let lane = if interpret { "interpreter" } else { "jit" };
@@ -100,7 +103,10 @@ fn assert_denied_in_every_lane(tag: &str, app: &str, message: &str) {
     let artifact = dir.join("forged.bin");
     let out = command(&dir).arg("compile").arg(&main).arg("-o").arg(&artifact).output().expect("spawn seed");
     let all = text(&out);
-    assert!(all.contains(message), "{tag} compile: want `{message}`:\n{all}");
+    assert!(!out.status.success(), "{tag} compile: forged program compiled:\n{all}");
+    if let Some(message) = compile_message {
+        assert!(all.contains(message), "{tag} compile: want `{message}`:\n{all}");
+    }
     assert!(!artifact.exists(), "{tag} compile: produced {}:\n{all}", artifact.display());
 }
 
@@ -121,6 +127,7 @@ fn call_syntax_construction_of_private_state_is_refused() {
         "call",
         "use vault.provider.{Vault, peek}\n\nfn main():\n    val v = Vault(secret: 42)\n    print(\"forged {peek(v)}\")\n",
         DENIED,
+        Some(DENIED),
     );
 }
 
@@ -130,6 +137,7 @@ fn brace_literal_construction_of_private_state_is_refused() {
         "brace",
         "use vault.provider.{Vault, peek}\n\nfn main():\n    val v = Vault { secret: 42 }\n    print(\"forged {peek(v)}\")\n",
         DENIED,
+        Some(DENIED),
     );
 }
 
@@ -143,7 +151,13 @@ fn aliased_import_construction_is_refused() {
         let out = run(&dir, &main, interpret);
         let all = text(&out);
         assert!(!out.status.success(), "alias interpret={interpret}: forged construction ran:\n{all}");
-        assert!(all.contains("is not visible from this module"), "alias interpret={interpret}:\n{all}");
+        assert!(!all.contains("forged"), "alias interpret={interpret}: forged value printed:\n{all}");
+        // The interpreter lane cannot call an aliased class import at all
+        // (`function `Safe` not found`, same on the pre-change seed); the JIT
+        // lane lowers it and must refuse it by visibility.
+        if !interpret {
+            assert!(all.contains(DENIED), "alias jit:\n{all}");
+        }
     }
 }
 
@@ -153,6 +167,8 @@ fn a_callers_parameter_default_is_judged_as_the_caller() {
         "caller_default",
         "use vault.provider.{Vault, peek}\n\nfn forge(v: Vault = Vault(secret: 42)) -> Vault:\n    v\n\nfn main():\n    print(\"forged {peek(forge())}\")\n",
         DENIED,
+        // `compile` refuses an omitted non-literal default first (pre-existing rule).
+        None,
     );
 }
 

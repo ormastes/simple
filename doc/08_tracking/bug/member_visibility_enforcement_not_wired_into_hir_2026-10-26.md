@@ -111,17 +111,17 @@ so enabling enforcement unconditionally will reject self-hosted sources; needs a
   `verify_v2` re-checks at claim time. The planned split (S4, 6 back-edge rows) removes that second check, after
   which a forged instance is an admission.
 
-### Census 2026-12-11 (`sh scripts/check/check-aggregate-ctor-baseline.shs --census`, release/1.0.0 `fd1e1692036`)
+### Census 2026-12-11 (`sh scripts/check/check-aggregate-ctor-baseline.shs --census`, release/1.0.0 `28410f8781a`; first run at `fd1e1692036` gave 33,117 / 8,528 / 3,535 / 21,054)
 A tree-wide run of the self-hosted HIR with the switch set is not available: no self-hosted binary is deployed and
 the seed interprets the HIR lowering at ~2 min per 18 small fixtures. The census is therefore textual and
 over-approximate on the requester side (bare-name match), i.e. an upper bound.
-- 33,117 sealed aggregates (class/struct with at least one non-`pub` field).
-- 8,528 are constructed by non-test code outside the declaring file (49,858 requester files): the baseline
-  (8,382 unique `file|Type` rows: mostly `src`, ~1.5k `test` helpers, rest examples/doc/scripts). They need `pub`
-  fields or a factory. About 440 rows carry a capability-like name (admission/verified/token/grant/receipt/...);
+- 33,120 sealed aggregates (class/struct with at least one non-`pub` field).
+- 8,526 are constructed by non-test code outside the declaring file (49,861 requester files): the baseline
+  (8,380 unique `file|Type` rows: 6,590 `src`, 1,550 `test` helpers, 156 `examples`, 48 `doc`, 36 `scripts`). They need `pub`
+  fields or a factory. 371 rows carry a capability-like name (`admission|verified|token|grant|receipt|capab|permit|witness|proof|attest|credential|authority|admit`);
   those are the leak candidates to review first.
-- 3,535 are constructed outside the declaring file by tests only (exempt, `/test/` rule unchanged).
-- 21,054 are never constructed outside the declaring file: sealed from today, including all three
+- 3,542 are constructed outside the declaring file by tests only (exempt, `/test/` rule unchanged).
+- 21,052 are never constructed outside the declaring file: sealed from today, including all three
   `WindowsPrimaryConnection*` classes.
 - Field reads were not counted (needs type resolution); they stay behind `SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY=1`.
 
@@ -133,7 +133,7 @@ over-approximate on the requester side (bare-name match), i.e. an upper bound.
   tripwires that do run: the seed cargo test and the HIR spec both fail if an admission class is ever listed.
   Promoting the row to the required job is an open item.
 - Cost of the `file|Type` key, stated: a listed type stays constructible by ANY module, new ones included. That
-  covers the ~440 capability-named rows until they are migrated. A requester-qualified key was rejected because
+  covers the 371 capability-named rows until they are migrated. A requester-qualified key was rejected because
   a missed pair is a hard build break and the textual census cannot prove requester completeness.
 - No separate constructor-token guard was added: the capability classes are sealed by not being listed, in both
   lanes, with no switch.
@@ -148,9 +148,33 @@ over-approximate on the requester side (bare-name match), i.e. an upper bound.
   `pub(friend)` fields (no field in the tree uses either); a name declared by several modules is refused only
   when every declaration refuses it; the interpreter does not judge a class whose declaring module it cannot
   establish, and judges a METHOD's parameter default as the caller's code (stricter, never more permissive).
-- Before landing: regenerate the baseline at the landing base (`--generate-baseline`; release has moved since
-  `fd1e1692036`), run a Stage 2 self-compile and a test-tree pass on a seed built from this change. Specs that
-  write multi-module fixtures outside a `test/` path and construct a bare-field type across modules will fail
-  at the next seed redeploy and need `pub` fields.
-- Remaining: migrate the 8,382 baselined pairs to `pub` fields or factories (review the ~440 capability-named
+- Baseline regenerated at `28410f8781a` (8,380 rows; 0 `WindowsPrimaryConnection*` rows). Specs that write
+  multi-module fixtures outside a `test/` path and construct a bare-field type across modules fail at the next
+  seed redeploy and need `pub` fields (five seed cargo fixtures were migrated that way in this change).
+- Remaining: migrate the 8,380 baselined pairs to `pub` fields or factories (review the 371 capability-named
   rows first), then turn on field-read enforcement with its own ratchet.
+
+### Continuation 2026-12-11 (seed lowerer defaults, e2e evidence)
+- False denial found by the seed cargo suite and fixed: the seed lowerer inlines an IMPORTED callee's
+  parameter default at the call site (`fn plan(lim: Limits = Limits())`), and judged the constructor there as
+  the CALLER's. `lower_default_expr_in_callee_scope` now judges it as the callee's declaring file
+  (`imported_fn_default_owner_files`, propagated through `bind_imported_defaults`; `Owner.method` defaults use
+  the owner type's single declaring file). Unknown, ambiguous, local or nested callees fall back to the caller.
+  Red: `imported_constructor_default_lowers_in_caller` failed; green after. Guard:
+  `imported_default_cannot_launder_a_sealed_constructor_from_a_third_module` (a third module's default that
+  constructs `Vault` stays refused, i.e. the callee rule is not a blanket pass).
+- Seed e2e: `src/compiler_rust/driver/tests/aggregate_ctor_visibility_run_tests.rs` drives the real binary
+  (`run` JIT + `SIMPLE_EXECUTION_MODE=interpret`, and `compile`) from fixtures outside `test/`. Against the
+  deployed seed (`SIMPLE_CTOR_VIS_TEST_SEED=bin/local/simple`) 6 of 7 fail (every forge runs, including
+  `WindowsPrimaryConnectionWindowV2(..)` from a non-test module); on this change 7/7 pass.
+- Pre-existing, not changed here: the interpreter lane cannot call an aliased class import at all
+  (`function `X` not found`, same before/after); `compile` refuses an omitted non-literal parameter default
+  before the visibility rule is reached; `cargo test -p simple-driver --lib` does not build at this base
+  (`misc_commands.rs:1510` destructures a 3-tuple from a 4-tuple `parse_run_args`).
+- **Open gap (nominal identity, not constructor visibility):** a consumer that declares its OWN
+  `class Vault: pub secret: i64` and passes it to the provider's `fn peek(v: Vault)` runs (`shadow 77`) in the
+  seed, before and after this change. A capability check that only takes a parameter typed by name can be fed a
+  same-named look-alike. Needs nominal type identity at cross-module call boundaries in the seed; the HIR lane
+  was not probed for it.
+- Remaining admission checks, not done: a Stage 2 self-compile and a whole test-tree pass on a seed built from
+  this change.
