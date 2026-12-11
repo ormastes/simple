@@ -1,0 +1,51 @@
+use std.spec.*
+use std.nogc_sync_mut.env.platform.{get_temp_dir, is_windows}
+use std.nogc_sync_mut.env.{env_get}
+use std.nogc_sync_mut.io_runtime.{env_get_opt, env_set, env_remove_process, file_delete, file_exists, process_run}
+
+fn windows_provider_compiler() -> text:
+    var compiler = env_get("SIMPLE_BINARY")
+    if compiler == "":
+        compiler = "bin/simple.exe"
+    compiler
+
+fn build_windows_provider_fixture(compiler: text, output: text) -> bool:
+    if file_exists(output):
+        file_delete(output)
+    val policy_key = "SIMPLE_RUNTIME_OWNER_POLICY"
+    val previous_policy = env_get_opt(policy_key)
+    val policy_set = env_set(policy_key, "test/fixtures/runtime/windows_argv_exit_provider_policy.sdn")
+    if not policy_set:
+        val restored = if previous_policy == nil: env_remove_process(policy_key) else: env_set(policy_key, previous_policy!)
+        expect(restored).to_equal(true)
+        expect(policy_set).to_equal(true)
+        return false
+    val build = process_run(compiler, [
+        "native-build", "--backend", "llvm", "--runtime-owner", "hybrid",
+        "--mode", "one-binary", "--threads", "1",
+        "test/fixtures/runtime/windows_argv_exit_provider.spl", "-o", output
+    ])
+    val restored = if previous_policy == nil: env_remove_process(policy_key) else: env_set(policy_key, previous_policy!)
+    expect(restored).to_equal(true)
+    expect(build.2).to_equal(0)
+    expect(file_exists(output)).to_equal(true)
+    if build.2 != 0:
+        fail("Windows argv/exit provider fixture build failed: " + build.0 + build.1)
+        return false
+    true
+
+describe "pure-Simple Windows argv and exit providers (not mainCRTStartup)":
+    it "converts quoted, empty, escaped, Korean, and Arabic argv and exits 42":
+        if not is_windows():
+            pending("Windows provider execution requires a Windows host")
+            return
+        val compiler = windows_provider_compiler()
+        if not file_exists(compiler):
+            pending("Set SIMPLE_BINARY to an admitted compiler for the Windows provider test")
+            return
+        val output = get_temp_dir() + "/simple_windows_argv_exit_provider.exe"
+        if not build_windows_provider_fixture(compiler, output):
+            return
+        val run = process_run(output, ["quoted value", "", "escaped \"quote\" \\slash", "한글 مرحبا"])
+        file_delete(output)
+        expect(run.2).to_equal(42)
