@@ -179,7 +179,7 @@ This is the port list: each row is a capability SimpleOS would otherwise have to
 - `src/lib/gc_async_mut/gpu/browser_engine/chrome_webgpu_compute_evidence.spl:5` -> `std.process` **[process]**
 - `src/lib/gc_async_mut/gpu/browser_engine/chrome_webgpu_draw_evidence.spl:4` -> `std.gc_async_mut.io.mod_stub` **[io]**
 - `src/lib/gc_async_mut/gpu/browser_engine/chrome_webgpu_draw_evidence.spl:5` -> `std.process` **[process]**
-- `src/lib/gc_async_mut/gpu/browser_engine/glass_comparison_runner.spl:6` -> `os.compositor.screenshot_compare` **[os]**
+- `src/app/html_layout_compare/glass_comparison_runner.spl:6` -> `os.compositor.screenshot_compare` **[os]** (moved out of `src/lib/gc_async_mut/gpu/browser_engine/` on 2026-12-11; no longer a lib edge)
 - `src/lib/gc_async_mut/gpu/browser_engine/net/dns.spl:14` -> `std.io_runtime` **[io-runtime]**
 - `src/lib/gc_async_mut/gpu/browser_engine/net/dns.spl:15` -> `std.nogc_sync_mut.io.browser_net_runtime` **[io]**
 - `src/lib/gc_async_mut/gpu/browser_engine/net/fetch.spl:31` -> `std.io_runtime` **[io-runtime]**
@@ -438,8 +438,8 @@ DANGLING use targets (unresolved): 4 of 463 distinct modules
   src/app/wm_compare/production_gui_window_taskbar_widget_shells.spl:27  app.ui.render.html_widgets  [A/render]
   src/app/wm_compare/production_gui_window_taskbar_widget_shells.spl:28  app.ui.web.html  [A/render]
   src/app/wm_showcase/session.spl:32  app.ui.render.html_widgets  [A/render]
-  src/lib/gc_async_mut/gpu/browser_engine/glass_pipeline_compare.spl:13  app.ui.web.html  [A/render]
-  src/lib/gc_async_mut/gpu/browser_engine/glass_pipeline_compare.spl:14  app.ui.render.html_widgets  [A/render]
+  src/app/html_layout_compare/glass_pipeline_compare.spl:13  app.ui.web.html  [A/render]
+  src/app/html_layout_compare/glass_pipeline_compare.spl:14  app.ui.render.html_widgets  [A/render]
   src/lib/gc_async_mut/gpu/browser_engine/style/transform.spl:5  examples.browser.shared.matrix4.Matrix4  [?/unclassified]
 ```
 
