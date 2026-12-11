@@ -1,6 +1,6 @@
 # Parser warnings reach users only under frontend trace
 
-**Status:** OPEN (P3) — projected from `bug_db.sdn` status `open` on 2026-12-11; this record had no Status line.
+**Status:** VERIFICATION PENDING (P3) ? Implementation commit `7e99d61e2aa` reports helper spec 8/8, but expressly says the normal-run probe did not emit a warning. The prior `fixed` row is corrected to `verification_pending`; end-to-end verification is still required.
 ## Open 2026-12-11 (P3, UX decision), found in Fable review of #15977
 
 `parser_warn` (`src/compiler/10.frontend/core/parser.spl`) appends to
