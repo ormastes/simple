@@ -1,5 +1,7 @@
 # validate_system_test_covers skips Windows backslash paths
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 `validate_system_test_covers` (src/lib/nogc_sync_mut/test_runner/test_runner_files.spl, and the
 app copy src/app/test_runner_new/test_runner_files.spl) matched the literal `/system/`, so a
 Windows path such as `test\system\x_spec.spl` skipped the `# @cover` admission check and

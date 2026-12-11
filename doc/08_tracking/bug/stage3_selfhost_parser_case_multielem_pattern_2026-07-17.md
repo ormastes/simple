@@ -1,4 +1,6 @@
 # Stage4 blocker: stage3 self-hosted parser fails multi-element case patterns the seed parses (2026-07-17)
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — ... the stage3 cranelift backend — fixed by inspection + ## code-shape evidence, not by a ful
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

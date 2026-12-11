@@ -1,4 +1,6 @@
 # SimpleOS riscv64 in-guest hello world: native GREEN, interpreter blocked on Stage2 admission
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — ..., every archive member x86-64). Fixed by returning no archive for non-host `TargetOS::None
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

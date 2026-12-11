@@ -1,4 +1,6 @@
 # W-MC-RES-001 app-code triage — 2026-08-08
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — in-scope app-side TRUE finding RESOLVED (COUNT 1->0), re-confirmed 2026-08-17
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

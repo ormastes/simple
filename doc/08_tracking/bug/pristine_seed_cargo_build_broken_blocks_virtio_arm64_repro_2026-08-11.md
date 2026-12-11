@@ -1,4 +1,6 @@
 # Pristine seed `cargo build --release` is broken at origin/main HEAD — blocks virtio arm64 defect repro
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Obsolete 2026-09-16 — verified: WideInt mismatch gone, rt_array_each/rt_map now exported; build defect absent from source
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass. Kept for history;

@@ -1,5 +1,7 @@
 # Two bootstrap-seed interpreter bugs (found by Lane H4 pseudo-fs work)
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Triage 2026-11-25 — deferred to the bootstrap lane (status unchanged: OPEN)
 
 Triaged in the P2 ledger pass on worktree `wt-p2w5-al` (release/1.0.0 HEAD

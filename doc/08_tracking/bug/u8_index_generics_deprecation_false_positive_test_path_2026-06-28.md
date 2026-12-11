@@ -1,5 +1,7 @@
 # `[u8]` Indexing Mis-Flagged as Deprecated Generics in Test Path
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 ## Closed 2026-09-13 — `[u8]` indexing no longer emits the deprecated-generics warning
 
 - **measured** Binary: Rust seed `bin/simple` v1.0.0-rc.1 (16,347,136 bytes, 2026-09-02), Windows host.

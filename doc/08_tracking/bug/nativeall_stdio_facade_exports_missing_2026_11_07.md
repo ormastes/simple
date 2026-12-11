@@ -1,5 +1,7 @@
 # Nativeall omits binary stdin and terminal status facade exports
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 - Severity: P1; status: resolved (exports and staticlib/runtime/JIT provider verification completed 2026-11-26, BF-3).
 - Source owner: `src/compiler_rust/runtime/src/value/sffi/io_print.rs`.
 - Session: `01a1afac/nativeall-stdio`; target: `release/1.0.0`.

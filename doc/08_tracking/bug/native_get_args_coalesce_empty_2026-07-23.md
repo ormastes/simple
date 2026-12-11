@@ -1,4 +1,6 @@
 # native (entry-closure): get_args() always [] — `?? []` on non-optional extern result emits rt_is_some on a raw SplArray*
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — ... `-> [T]` return-tag conventions. ## Fix direction - MIR lowering: `x ?? d` where x's decl
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

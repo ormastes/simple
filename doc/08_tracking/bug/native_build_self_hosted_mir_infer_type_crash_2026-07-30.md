@@ -1,4 +1,6 @@
 # `native-build` crashes on module-level globals with a binary-expression initializer (self-hosted compiler, not the Rust seed)
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Resolved 2026-11-04 (n88_a triage) — verified in-tree 2026-11-25
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

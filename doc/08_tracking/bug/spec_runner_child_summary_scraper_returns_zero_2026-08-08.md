@@ -1,4 +1,6 @@
 # `parse_child_example_summary` returns has_summary=0 on every run — a silently dead scraper (2026-08-08)
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

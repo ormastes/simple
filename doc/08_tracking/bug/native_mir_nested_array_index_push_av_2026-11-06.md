@@ -1,5 +1,7 @@
 # native_mir_nested_array_index_push_av_2026-11-06
 
+**Status:** FIXED — projected from `bug_db.sdn` status `verified` on 2026-12-11; this record had no Status line.
+
 - Severity: P1, status: fix-implemented-verification-pending
 - Found while splitting the repro for mutate_through_index_loses_write_2026-07-31.
 

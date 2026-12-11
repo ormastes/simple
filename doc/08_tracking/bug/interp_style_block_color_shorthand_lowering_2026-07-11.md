@@ -1,5 +1,7 @@
 # Interpreter HIR-Lowering Flake on `<style>`-Block `background`/`color` During Software Paint
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Triage 2026-11-25 (lane p2w3-aa)
 
 The failing engine in every reported instance is the Rust seed's

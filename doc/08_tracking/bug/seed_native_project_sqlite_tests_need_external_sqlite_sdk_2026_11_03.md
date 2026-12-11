@@ -1,5 +1,7 @@
 # Seed native_project tests require an external SQLite SDK (Windows)
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 Found 2026-11-03 running `cargo test --lib -p simple-compiler pipeline::native_project` on
 Windows (CC=clang-cl). Two tests fail only because no real SQLite SDK exists on the host:
 

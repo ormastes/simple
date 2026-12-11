@@ -1,5 +1,7 @@
 # A main-less script that fails at runtime runs twice (2026-11-13)
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 - **Id:** `no_main_runtime_error_reruns_on_interpreter_2026-11-13` (P2,
   duplicate side effects).
 - **Found by:** PR #8967 (`visibility_error_jit_fallback_fail_open_2026-11-13.md`),

@@ -1,3 +1,5 @@
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 
 ## 2026-11-04 triage (n88b, opus-n88b): fix already landed, verification-pending
 

@@ -1,5 +1,7 @@
 # Bug: `expect(n).to_equal(0)` mis-reports the integer `0` as falsy
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Verification 2026-11-25 — closure confirmed on pinned binary
 
 - **measured** Binary: pinned tracked `bin/simple.exe` (Rust seed

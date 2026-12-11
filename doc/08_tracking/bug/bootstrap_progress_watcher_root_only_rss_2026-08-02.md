@@ -1,4 +1,6 @@
 # Bootstrap progress watcher reports only wrapper RSS
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — Status Fixed for future canonical runs; tree_* fields added, tests cover
 ## Verified 2026-11-25 — closure confirmed on release/1.0.0
 

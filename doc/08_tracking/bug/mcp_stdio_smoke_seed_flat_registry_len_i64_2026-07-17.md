@@ -1,4 +1,6 @@
 # MCP stdio smoke: seed whole-program flat registry corrupts extract_id() when main_lazy_protocol.spl joins the import closure
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — Symptom 2 root-caused and FIXED 2026-07-17; regression tests fail-to-pass verified
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

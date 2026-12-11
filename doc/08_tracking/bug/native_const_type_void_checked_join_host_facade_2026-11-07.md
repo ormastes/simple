@@ -1,5 +1,7 @@
 # native_const_type_void_checked_join_host_facade_2026-11-07 (P1, open -- root cause fixed; host_facade Stage 3 re-run pending)
 
+**Status:** FIXED — projected from `bug_db.sdn` status `verified` on 2026-12-11; this record had no Status line.
+
 ## Symptom
 Stage3 `s3_fable57s` native-build of batch q0023 (s4e sweep) fails 20x with
 `E-BACKEND-LLVM-CONST-TYPE: integer constant cannot define void` in

@@ -1,5 +1,7 @@
 # private_fn_registry_late_for_importer_top_level_2026-11-14
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 - **Severity:** P3. **Status:** fixed (`work/private-gate-residuals-20261114`).
 - **Found by:** `private_call_gate_skips_import_bound_and_entry_calls_2026-11-14`
   (fixture `p_top_init_glob`).

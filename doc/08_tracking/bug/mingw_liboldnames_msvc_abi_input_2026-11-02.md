@@ -1,5 +1,7 @@
 # mingw link: liboldnames only comes from MSVC-ABI inputs (2026-11-02)
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 - No stage4/native-build link emits `-loldnames`: scripts/bootstrap/p3-manual-link-stage3.shs:168,
   native_all_support.spl `native_all_gnu_support_args` ("windows-mingw"),
   native_linking.spl `native_runtime_archive_inputs_for_platform` (libsimple_*.a unless msvc).

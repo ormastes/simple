@@ -1,4 +1,6 @@
 # X25519MLKEM768: all hot-path operations run interpreted, not JIT-compiled
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Open 2026-09-16 — needs owner triage
 
 ## Triage 2026-11-25

@@ -1,5 +1,7 @@
 # Atomic-write helpers use a fixed path.tmp name shared by concurrent writers
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 Severity: P1. Location: src/app/mcp/main_lazy_ctx_tools.spl:160-165; src/app/mcp/main_lazy_telemetry.spl:55-60; src/app/test_runner_new/test_runner_client.spl:41-49; src/lib/nogc_sync_mut/daemon_sdk/protocol.spl:47,136; src/lib/nogc_sync_mut/oauth2.spl:120; src/lib/nogc_sync_mut/privilege/store_fs.spl:34; src/lib/nogc_async_mut/process_set/ipc.spl:71; src/lib/nogc_async_mut/mcp/fileio_server.spl:398
 
 ## Interleaving

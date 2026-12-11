@@ -1,5 +1,7 @@
 # Native runner resource fields after Result tuple extraction
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 The retained phase2 compiler can lose imported `ScopedChildRun` field layouts
 when the value is extracted from `Result<(ScopedChildRun, text), text>`. Explicit
 annotations on the tuple and child local preserve the result field but do not

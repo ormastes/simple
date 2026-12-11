@@ -1,4 +1,6 @@
 # UI Browser --shared-wm flag silently drops on real launch path
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Resolved — verified 2026-11-25 by code inspection
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

@@ -1,4 +1,6 @@
 # ssh_kex_rsa_contract_spec: import path fixed, but 0 examples execute (likely private-helper symbol collision)
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

@@ -1,5 +1,7 @@
 # Phase 1 seed: `case Ok(value): value` mis-binds when a spec imports `std.common.json.value` (FIXED)
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 Symptom (2026-10-31, Phase 1 seed, `SIMPLE_EXECUTION_MODE=interpret`, any `*_spec.spl`): a table read
 (`DatabaseStoragePortV1.read_table` / `sqlite_format_read_table_bytes`) aborts the whole file with
 `error: semantic: invalid operation: tuple index access on non-tuple type i64` (`executed=0`).

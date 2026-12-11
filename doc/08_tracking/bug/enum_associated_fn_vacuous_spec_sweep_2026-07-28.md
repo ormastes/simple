@@ -1,4 +1,6 @@
 # Sweep: how many specs pass vacuously because of the JIT enum-associated-fn hijack?
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

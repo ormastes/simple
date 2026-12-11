@@ -1,5 +1,7 @@
 # Variant Overlay — compiler/linker reloc_engine: No Active Callers (Seam Not Integrated)
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Closed 2026-09-13 — stale: this is a rejected overlay CANDIDATE record, not a defect
 
 - **inferred** The entry's own verdict rejects the candidate: the per-arch encoders are a deliberate RUNTIME multi-target dispatch (`src/compiler/70.backend/backend/native/mod.spl` imports all four encoders and calls each through a separate function), so baking one at build time would break cross-compilation.

@@ -1,4 +1,6 @@
 # Native `rt_to_string` boxed-integer array probe SIGSEGV
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-11-25 — RESOLVED; the 2026-09-16 "Open — needs owner triage" header was stale (the body's Status section already recorded the fix as resolved and verified)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

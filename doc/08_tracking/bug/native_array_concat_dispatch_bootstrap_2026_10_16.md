@@ -1,5 +1,7 @@
 # Baked native producer cannot dispatch typed array concat
 
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+
 Date: 2026-10-16. Status: source workaround prepared; DB reconciliation pending;
 native verification UNRUN. Recovery base: 1986eb71e4ad1d334d795a4706c2bd06e7a0722b.
 

@@ -1,5 +1,7 @@
 # Bug: Rust seed mangler emits bare extern for free function shared across sibling split-part modules re-exported through a facade
 
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+
 ## Triage 2026-11-25 (lane p2w3-aa)
 
 The "Open 2026-09-16 — needs owner triage" header above is stale bookkeeping;

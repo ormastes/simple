@@ -1,4 +1,6 @@
 # engine2d_render_evidence_spec.spl fails to load: missing `os.kernel.arch.x86.render_capture_ack` module (2026-08-08)
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## RESOLVED 2026-11-25 — missing module now exists
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

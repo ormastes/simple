@@ -1,5 +1,7 @@
 # Seed interpreter: a write through a call-result root over shared storage was dropped silently
 
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+
 - **Found:** 2026-11-07 in the review of PR #7297 (fix for `seed_interp_call_root_place_order_2026-11-06`).
 - **Repro:** `test/01_unit/language/probe_call_root_shared_write.spl`. `get_arr()` returns `h.arr`, where `h` is a class instance holding an array field.
   ```simple

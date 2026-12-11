@@ -1,5 +1,7 @@
 # Stage2: UFCS method result leaves match scrutinee untyped
 
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+
 - **ID:** stage2_ufcs_method_result_untyped_match_payload_2026-11-07 — status open.
 
 ## Re-check 2026-11-08 (lane bootp2)

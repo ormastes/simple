@@ -1,4 +1,6 @@
 # JS VM DOM bridge retention is frame-linear and property-scan quadratic
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Partially resolved — quadratic half merged and verified 2026-11-25; retention half open (owner-reserved, large program)
 
 **Triage 2026-11-25 (release/1.0.0 @ a19165ae174, Windows, pinned

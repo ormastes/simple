@@ -1,4 +1,6 @@
 # Pure parser confirms `a < xs[i] > (c)` as a generic call
+
+**Status:** OPEN (P3) — projected from `bug_db.sdn` status `open` on 2026-12-11; this record had no Status line.
 ## Open 2026-12-11 (P3), found in Fable review of #15977
 
 `try_skip_ident_generic_args` (`src/compiler/10.frontend/core/parser_expr.spl`)

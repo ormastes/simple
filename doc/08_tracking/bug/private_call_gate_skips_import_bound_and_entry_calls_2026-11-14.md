@@ -1,5 +1,7 @@
 # private_call_gate_skips_import_bound_and_entry_calls_2026-11-14
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 - **Severity:** P3. **Status:** fixed (seed interpreter lane).
 - **Found by:** `test_private_access_closure_attribution_2026-11-14` fixture matrix.
 - **Fixed in:** `work/private-gate-gap2-20261114`. Model: Opus (Fable unavailable).

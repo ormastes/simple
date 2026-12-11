@@ -1,5 +1,7 @@
 # Windows terminal raw-byte preservation failure (OPEN)
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 Actual final artifact-only run 38203727926 linked successfully and exited zero with empty stderr. The real Simple entry constructed the 20-byte UTF-8 value `Windows é terminal\n`, passed it through the SOSIX terminal facade and the Rust-owned string accessors. The provider returned 20, but redirected stdout contained 21 bytes ending CRLF. PE SHA256: 56cab628b0023d9afe59923da0e07865fa8719a3e8a6e9d26edeeadef75c59ff.
 
 The retained adapter copies frozen82 `runtime_core_io_exports.c`'s `rt_term_write` body exactly. Its `fwrite(..., stdout)` runs in Windows CRT text mode. This conflicts with the SOSIX facade's raw-text contract and counted byte return, so it is a canonical provider issue. No exact-output assertion was relaxed.

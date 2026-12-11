@@ -1,4 +1,6 @@
 # Bug: sspec test runner kills a heavy subprocess example at a fixed 10s timeout
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## RESOLVED 2026-11-25 — timeout is now configurable (`SIMPLE_TIMEOUT_SECONDS`, `0` disables); verified live on the pinned v1.0.0-rc.1 binary (see note at bottom)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

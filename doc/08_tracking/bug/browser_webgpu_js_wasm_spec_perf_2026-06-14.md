@@ -1,4 +1,6 @@
 # Browser WebGPU JS/WASM System Spec Perf Threshold - 2026-06-14
+
+**Status:** OPEN (P3) — projected from `bug_db.sdn` status `open` on 2026-12-11; this record had no Status line.
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

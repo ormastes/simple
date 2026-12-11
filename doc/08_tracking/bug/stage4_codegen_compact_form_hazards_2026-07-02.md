@@ -1,5 +1,7 @@
 # Stage4 (seed-compiled self-host) codegen hazards — `-c "print(1+1)"` crash chain
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Triage 2026-11-25 (P2 sweep lane) — mixed state; remainder needs seed codegen work / fresh self-hosted rebuild
 
 This is a 20-iteration investigation log, not a single bounded bug. Current

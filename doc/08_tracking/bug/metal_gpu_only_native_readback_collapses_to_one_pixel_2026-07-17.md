@@ -1,5 +1,7 @@
 # Metal GPU-only native readback collapses to one pixel
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Triage 2026-11-25 (lane p2w3-aa)
 
 macOS/Apple-Silicon-hardware-only: every acceptance item requires a native

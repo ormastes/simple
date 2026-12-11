@@ -1,5 +1,7 @@
 # Seed interpreter: a call-result root keeps the old place order
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 - **Found:** 2026-11-06 in the W2a review (PR #7260).
 - **Repro:** `get_arr()[i()] += rhs()` and `get_arr()[i()] = rhs()`, where `get_arr`, `i` and `rhs` each log a side effect.
 - **Symptom:** the place root is not a variable, so `place::resolve_place` returns `None` and `node_exec.rs` falls back to the pre-W2a path. That path evaluates the index before the receiver call.

@@ -1,4 +1,6 @@
 # Full HTML layout engine ~55-60x slower than tag-strip fallback per actual content-frame re-render
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Obsolete 2026-09-16 — referenced path(s) gone, e.g. src/compiler_rust/target/bootstrap/simple run <probe>.spl
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass. Kept for history;

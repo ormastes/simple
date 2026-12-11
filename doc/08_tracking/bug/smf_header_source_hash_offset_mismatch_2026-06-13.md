@@ -1,5 +1,7 @@
 # BUG: SMF header `source_hash` write/read offset mismatch (68 vs 84)
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Closed 2026-09-13 — Fixed: writer and validator now agree on offset 68
 
 - **measured** (grep of current source): `src/compiler/70.backend/linker/smf_header.spl:514` reads `source_hash: bytes_to_u64_le_header(bytes, offset + 68)`, matching the `to_bytes()` write order at `:411`.

@@ -1,4 +1,6 @@
 # Bug: Lean Parser Bitwise/Pipe Precedence Divergence
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Resolved 2026-11-25 — fix verified on release/1.0.0
 
 Verified 2026-11-25 (worktree wt-p3-bas, Windows x86_64, tracked self-hosted

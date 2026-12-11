@@ -1,4 +1,6 @@
 # Native provider `.so` routed to the SimpleOS registry
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — ...expose `simple_provider_query_v1`. ## Fix - Add bounded raw-text host runtime entry points
 
 ## Triage 2026-11-25 (p2w4-ac lane, release/1.0.0)

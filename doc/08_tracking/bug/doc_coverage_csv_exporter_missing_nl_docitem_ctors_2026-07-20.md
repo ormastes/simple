@@ -1,4 +1,6 @@
 # doc_coverage csv_exporter: undefined `NL` import + DocItem missing create_class/create_enum
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-11-25 — all three root causes verified fixed on release/1.0.0
 
 Verified fixed 2026-11-25 (work/p2w2-aa-20261125) at release/1.0.0 HEAD

@@ -1,4 +1,6 @@
 # Interpreter: `Dict<K, ClassInstance>.get()`/`.set()` copies the value — mutations through the fetched instance are silently lost
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Resolved by ruling 2026-09-27 — copy is the specified behaviour (not a defect)
 
 Owner ruling 2026-09-27: classes are value types

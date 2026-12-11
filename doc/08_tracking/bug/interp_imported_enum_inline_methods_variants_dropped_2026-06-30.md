@@ -1,5 +1,7 @@
 # Bug: `std.sdn.*` resolves to a STALE bundled stdlib copy (divergent SdnValue API)
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Closed 2026-09-13 — `std.sdn.*` now resolves to the canonical Int-API SdnValue
 
 - **measured** Binary: Rust seed `bin/simple` v1.0.0-rc.1 (16,347,136 bytes, 2026-09-02), Windows host.

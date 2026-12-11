@@ -1,5 +1,7 @@
 # interp_u64_above_i64_max_signed_compare_and_print_2026-11-03
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 Fix: `uint64_word_eq` in `src/compiler_rust/compiler/src/interpreter/expr/ops.rs`
 (commit 9d21958ee39) compares the 64-bit word for `UInt{64}` vs a negative `Int`.
 
