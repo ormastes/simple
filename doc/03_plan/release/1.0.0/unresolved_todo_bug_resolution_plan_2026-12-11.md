@@ -316,3 +316,73 @@ because its test harness rejected `@representation_boundary` before
 execution. Close only #1151; preserve the linked open bug and compatible
 admitted-runner requirement. Evidence:
 `doc/08_tracking/bug/2026-11-15_ctx_capture_truncation_windows_bounded_run_timeout.md`.
+
+## 2026-12-12 actual merged register refresh
+
+Current decision pin: `4e279854156869d616c8e95d06c645dcdb1b931a`.
+The historical candidate register remains immutable. The new
+[`unresolved_todo_bug_register_current_2026-12-12.sdn`](unresolved_todo_bug_register_current_2026-12-12.sdn)
+records the **1,351** currently unresolved IDs exactly once (419 TODOs and
+932 bugs), using the canonical owner-shard merged view and valid TODO rows.
+It is an actual branch snapshot, not a working-session ownership claim.
+
+| Queue | TODO | Bug | Current routing |
+|---|---:|---:|---|
+| 1. Already owned | 32 | 9 | Keep owner, review latest claims/PR before resuming |
+| 2. Review closure/supersession | 0 | 2 | Original acceptance still needs admitted runner |
+| 3. Open triage | 83 | 240 | Inspect remaining criterion; do not duplicate owner work |
+| 4. Host follow-up | 50 | 0 | Use exact linked bug and artifact/platform |
+| 5. Verification | 0 | 668 | 92 `fix-implemented-verification-pending`, 576 `verification_pending` |
+| 6. Blocked/deferred | 254 | 13 | 254 TODOs; 12 blocked bugs and 1 deferred bug |
+
+Literal open totals: 135 TODOs and 247 bugs (382). There are 30 in-progress
+TODOs and 4 fixing bugs; queue 1 additionally retains explicitly owned open
+records. P0 remains five TODOs (two in progress, three blocked) and seven
+verification-pending bugs. No release exception or product qualification is
+implied by the register.
+
+### Changes since the merged candidate
+
+- Five TODO closures: #1124 and #1125 (PR #16208), #1141 (PR #16207),
+  #1154 (PR #16206), #1151 (PR #16212).
+- Three bugs move from open to `verification_pending`, with individual
+  done claims: `for_loop_struct_copy_per_iteration_alloc_2026-11-05`,
+  `seed_option_equality_unwraps_inconsistently_2026-12-09` (PR #16207),
+  `BUG-NATIVE-F32-INTERP-WIDENED-DIGITS-20261209` (PR #16208). These are
+  *not* terminal closures. Move them to verification, not fresh implementation.
+- No added or newly reopened unresolved ID, no physical removals, and no
+  further bug closure in this interval. Astra did not find another defensible
+  obsolete/duplicate closure in its additional review.
+- The `windows_bug_shard_owner_check_perf_2026_12_07` improvement (PR #16209)
+  remains open for controlled measurement; the new native batch sample was
+  164 s vs 276 s on 2,197 unchanged shards and the full check passed in 235 s.
+
+### Tracker shape follow-up (existing maintenance owner, TODO #952)
+
+The merged-view refresh exposed 16 three-field, line-number-bearing prose
+rows under `bug_fix_claims` across 12 owning shards. They are not claims.
+All 12 owning bug IDs are terminal; the separate `claim_shape_review` table
+lists them and their last structurally valid historical claim. Direct source
+inspection confirmed all 16 rows follow the claim header without a subsequent
+section header in their owning shards (some follow a blank line). Do not
+interpret a line number or a historical fixing state as an active assignment.
+The maintenance owner should reconcile the original prose into the intended
+investigation/strategy table, preserve exact contents and any remaining history,
+and validate owner seals plus merged row shape. No tracker row was changed by
+this audit and no new implementation assignment was made for the terminal IDs.
+
+Two terminal TODO rows (#1123, #1125) contain unescaped inner quotes in
+prose and do not split to the expected field count with the CSV-style reader.
+Their fixed ID/priority prefix and `closed, true` suffix were independently
+checked; neither enters the unresolved register. Refer the prose encoding
+caveat to #952 rather than editing concurrent tracker history here.
+
+Evidence: canonical `bug-db-shard.shs merged` exited zero on the pinned
+checkout. A separate fixed-field extraction verified equality of the entire
+unresolved `(tracker, ID, priority, status)` set, uniqueness, and queue/status
+consistency against the new SDN artifact (1,351/1,351). A separate owner-shard
+read confirmed the 16 claim-shape rows. This was a read-only refresh, not a
+rerun of previously green release-product or full owner checks.
+Astra independently compared the old and new registers: only the five named
+TODO IDs leave the set; only the three named bugs change queue; the 12
+terminal claim-shape IDs create no assignments. No review blocker found.
