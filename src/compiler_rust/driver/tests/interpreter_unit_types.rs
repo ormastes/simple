@@ -222,6 +222,26 @@ main = get_count()
     assert_eq!(result.exit_code, 42);
 }
 
+#[test]
+fn interpreter_record_unit_param_rejects_bool() {
+    let ok = r#"
+unit Count: i64
+fn pick(limit: Count) -> i64:
+    limit.value
+main = pick(Count(value: 5))
+"#;
+    let result = run_code(ok, &[], "").unwrap();
+    assert_eq!(result.exit_code, 5);
+
+    let bad = r#"
+unit Count: i64
+fn pick(limit: Count) -> i64:
+    limit.value
+main = pick(false)
+"#;
+    run_expect_error(bad, "expected unit type 'Count', got non-unit value of type 'bool'");
+}
+
 // ============= Type-Safe Unit Arithmetic Tests (#203) =============
 
 #[test]
