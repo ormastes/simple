@@ -72,6 +72,10 @@ pub(super) struct FunctionContext {
     /// ONCE). Only the write and arm checks read it; the local keeps its own
     /// type, so call boundaries are unchanged.
     pub fn_local_resolved_sigs: HashMap<usize, TypeId>,
+    /// Canonical origin local slot for immutable aliases of closure locals
+    /// (`val g = e`): every alias shares one slot in `fn_local_resolved_sigs`
+    /// and `fn_locals_literal_tail_only`.
+    pub fn_local_origins: HashMap<usize, usize>,
     /// Immutable lambda-closure locals whose result holds an array literal
     /// and whose body has no explicit `return`: the only closures whose
     /// result may match a declared unsized array by its tail type alone
@@ -102,6 +106,7 @@ impl FunctionContext {
             unsafe_depth: 0,
             uninferred_locals: HashMap::new(),
             fn_local_resolved_sigs: HashMap::new(),
+            fn_local_origins: HashMap::new(),
             fn_locals_literal_tail_only: std::collections::HashSet::new(),
             exists_check_locals: std::collections::HashSet::new(),
         }
@@ -126,9 +131,22 @@ impl FunctionContext {
             unsafe_depth: 0,
             uninferred_locals: HashMap::new(),
             fn_local_resolved_sigs: HashMap::new(),
+            fn_local_origins: HashMap::new(),
             fn_locals_literal_tail_only: std::collections::HashSet::new(),
             exists_check_locals: std::collections::HashSet::new(),
         }
+    }
+
+    pub fn canonical_fn_local(&self, mut idx: usize) -> usize {
+        let mut steps = 0usize;
+        while let Some(&parent) = self.fn_local_origins.get(&idx) {
+            if parent == idx || steps >= self.locals.len() {
+                break;
+            }
+            idx = parent;
+            steps += 1;
+        }
+        idx
     }
 
     /// (Re)bind the SPL-UNIT-002 facts of a local; `None` clears a fact so a

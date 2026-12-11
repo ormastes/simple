@@ -1,4 +1,35 @@
-"""SOSIX Windows host memory authority; unknown host capacity is an error."""
-export use std.nogc_sync_mut.io.windows_process_owner.{
-    windows_available_memory_headroom_v1 as sosix_windows_memory_headroom_v1
-}
+"""SOSIX Windows host memory authority; unknown host capacity is an error.
+
+Owns the Windows memory headroom snapshot (moved here from
+io/windows_process_owner on 2026-12-11, lib-split stage 1); the process owner
+re-exports these names, so its importers are unchanged.
+"""
+use std.nogc_sync_mut.io.windows_process_owner_abi.rt_host_memory_headroom_bytes_v1
+
+# MEMORYSTATUSEX is 64 bytes on Win64; physical and commit headroom are
+# distinct. JobObject memory limits account committed bytes.
+# Only the registered runtime provider (GlobalMemoryStatusEx, min of free
+# physical and free commit) is used. The former raw kernel32 fallback hard-aborts
+# under the seed interpreter (unresolved extern) and re-ran the same failing
+# query natively, so a zero snapshot now fails closed with Err.
+fn windows_headroom_from_snapshot_v1(bytes: i64) -> Result<i64, text>:
+    if bytes > 0: return Ok(bytes)
+    Err("Windows available memory snapshot unavailable")
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in windows_available_memory_headroom_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn windows_available_memory_headroom_v1() -> Result<i64, text>:
+    var bytes: i64 = 0
+    unsafe(capabilities: [ffi]):
+        bytes = rt_host_memory_headroom_bytes_v1()
+    windows_headroom_from_snapshot_v1(bytes)
+
+fn windows_capacity_headroom_v1(physical_bytes: i64, commit_bytes: i64) -> i64:
+    if physical_bytes < 0 or commit_bytes < 0: return 0
+    if physical_bytes < commit_bytes: return physical_bytes
+    commit_bytes
+
+fn sosix_windows_memory_headroom_v1() -> Result<i64, text>:
+    windows_available_memory_headroom_v1()
+
+export windows_headroom_from_snapshot_v1, windows_available_memory_headroom_v1, windows_capacity_headroom_v1
+export sosix_windows_memory_headroom_v1

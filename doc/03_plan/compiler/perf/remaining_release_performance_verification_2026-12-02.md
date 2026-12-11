@@ -897,3 +897,58 @@ Local receipts under `C:/dev/wt-perf/` are
 `stage2-3d830617-a05-native-phase-disk-memo/receipt.md`. Each directory
 retains the child argv and emitted object. The second also retains the
 memo and seal under `keys/`.
+
+## Plan 3 TODO 759 Linux aarch64 native checked-array receipt (2026-12-11)
+
+Audited the TODO 759 checked-byte contract in
+`src/compiler/60.mir_opt/mir_opt/bounds_check_elim.spl`
+(SHA-256 `737ffafedbfab55e5778de624126d718504a413037242de8047eb67a20e9aa92`,
+base commit `7dfdc5d890bcc08165a690383caa75f53a71683d`; no source defect found)
+and added 5 differentiating unit test cases to
+`test/01_unit/compiler/mir_opt/bounds_check_elim_spec.spl` covering:
+1. Dominated `rt_bytes_u8_at` after canonical `rt_array_len` + `bounds_check`
+   (same-block, cross-block, and counted loop) rewriting to
+   `rt_typed_bytes_u8_unchecked`.
+2. Standalone unguarded `rt_bytes_u8_at` staying guarded (lenient `0` on OOB).
+3. Intervening `rt_typed_bytes_u8_push`, foreign alias callback, receiver
+   rebind, index mutation, and non-canonical `rt_string_len` invalidating the
+   proof and keeping `rt_bytes_u8_at` guarded.
+4. `rt_bytes_u8_set` never stripped of its dominating `bounds_check` (and
+   loop versioning preserving the checked fallback loop order so exit `1`
+   precedes `F64_PACKED` exit `70`).
+5. Address-taken array (`MirInstKind.Ref`) suppressing unchecked byte rewrite
+   in both block and loop paths.
+
+### Compiler, artifact, and diagnostic test receipts
+
+- **Host:** Linux `aarch64` (`Linux thor 6.8.12-1021-tegra`)
+- **Stage-3 self-hosted native compiler:** `/home/yoon/dev/simple/bin/simple`
+  (`48468984` B, SHA-256
+  `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`)
+- **Diagnostic seed interpreter:** `/home/yoon/dev/simple/bin/local/simple`
+  (`63760408` B, SHA-256
+  `7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d`)
+- **Fixture source:** `test/03_system/app/compiler/feature/fixtures/checked_array_loop.spl`
+  (SHA-256 `2c7b3a92727accd5f5cb1383821152c2fb1341301c4f4732ba7765afb88eb534`)
+- **Native executable:** `/tmp/plan3_todo759/checked_array_loop` (`74920` B,
+  SHA-256 `0b4c15d3db4e6ad94334fec5d28b40abec1a89e82c8f9407121d1f7c7a8c15e2`),
+  built with `SIMPLE_LIB=/tmp/wt-plan3-todo759/src /home/yoon/dev/simple/bin/simple native-build --source /tmp/wt-plan3-todo759/src/lib --cache-dir /tmp/plan3_todo759/cache test/03_system/app/compiler/feature/fixtures/checked_array_loop.spl --output /tmp/plan3_todo759/checked_array_loop`
+
+| Check / Mode | Result | Notes |
+|---|---|---|
+| `test/01_unit/compiler/mir_opt/bounds_check_elim_spec.spl` | `19 passed, 0 failed` | Diagnostic seed `--mode=interpreter` (includes 5 new TODO 759 cases) |
+| `test/01_unit/compiler/backend/llvm_bounds_guard_spec.spl` | `2 passed, 0 failed` | Diagnostic seed `--mode=interpreter` |
+| `test/01_unit/compiler/interpreter/mir_interp_bounds_check_spec.spl` | `6 passed, 0 failed` | Diagnostic seed `--mode=interpreter` |
+| Native `checked_array_loop` `read ""` / `A` / `abc` / `é` | `0` / `65` / `294` / `364` (all rc `0`) | Empty stderr |
+| Native `checked_array_loop` `grow ""` / `alias-grow ""` / `replace ""` | `6` / `6` / `1` (all rc `0`) | Empty stderr |
+| Native `checked_array_loop` `oob` / `extreme-low` / `extreme-high` (`""` and `abc`) | `0` (all 6 rc `0`) | Empty stderr |
+| Native `checked_array_loop` `negative abc` / `negative ""` | `99` / `0` (all rc `0`) | Empty stderr |
+| Native `checked_array_loop` `word-oob ""` / `word-oob abc` | rc `1`, empty stdout | Stderr: `error: semantic: array index out of bounds: index is 0 but length is 0` / `index is 3 but length is 3` |
+| Native `checked_array_loop` `word-negative ""` / `word-negative x` | `11` (rc `0`) / rc `1`, empty stdout | `x` stderr: `error: semantic: array index out of bounds: index is -1 but length is 3` |
+| Native `checked_array_loop` no-args / `unknown ""` | rc `2`, empty stdout/stderr | CLI usage guard |
+
+### Remaining qualification boundary
+
+Full admitted Stage-4 `compiler_checked_array_loop_spec` execution and paired
+A03/A11 timing/memory benchmarks remain open and still await TODO 725 host
+compiler admission.

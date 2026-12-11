@@ -1,0 +1,76 @@
+"""Prescan and surface/TLDR call-origin extern link-name propagation for body-less @extern aliases (TODO 1138 part a)."""
+use std.spec
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_codec.{hir_module_function_keys_in_v1, hir_fn_scalars_with_keys_in_v1}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.{HirModule}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.provider_metadata.*
+use compiler.driver.driver_surface_call_origin_rows_v1.{surface_call_origin_rows_capture_v1}
+
+describe "body-less @extern alias prescan and surface link-name propagation (TODO 1138a)":
+    it "carries extern_link_name through hir_fn_scalars_with_keys_in_v1 and prescan_one_function_v1":
+        step("Lower a body-less @extern runtime alias and inspect HIR scalar bridge + MIR prescan registry")
+        val src = "@extern(\"runtime\", \"rt_getpid\")\npub fn pid_alias() -> i64\n\nextern fn rt_direct_plain() -> i64\n"
+        val parsed = parse_full_frontend(src, "dep_alias.spl", "dep_alias", Logger(level: 0))
+        var hl = HirLowering.with_filename("dep_alias.spl")
+        val hir = hl.lower_module(parsed)
+        expect(hl.errors.len()).to_equal(0)
+
+        var modules: Dict<text, HirModule> = {}
+        modules["dep_alias"] = hir
+        val keys = hir_module_function_keys_in_v1(modules, "dep_alias")
+        expect(keys.len()).to_equal(2)
+
+        var ml = MirLowering.new(hir.symbols)
+        var i = 0
+        while i < keys.len():
+            val scalars = hir_fn_scalars_with_keys_in_v1(modules, "dep_alias", keys, i)
+            ml.prescan_one_function_v1(
+                "dep_alias", hir.symbols,
+                scalars[0], scalars[1], scalars[2],
+                scalars[3], scalars[4], scalars[5],
+                scalars[6], scalars[7], scalars[8],
+                scalars[9]
+            )
+            i = i + 1
+
+        val alias_key = mir_provider_callable_key("dep_alias", "pid_alias")
+        val plain_key = mir_provider_callable_key("dep_alias", "rt_direct_plain")
+        expect(ml.callable_link_names.has(alias_key)).to_equal(true)
+        expect(ml.callable_link_names[alias_key]).to_equal("rt_getpid")
+        expect(ml.callable_text_value_abi[alias_key]).to_equal(false)
+        expect(ml.callable_link_names[plain_key]).to_equal("rt_direct_plain")
+
+    it "carries extern_link_name through ModuleSurface and register_surface_callable_origin_rows_v1":
+        step("Capture SurfaceCallOriginRowsV1 without HIR prescan and verify registered callable_link_names")
+        val dep_src = "@extern(\"runtime\", \"rt_getpid\")\npub fn pid_alias() -> i64\n\nextern fn rt_direct_plain() -> i64\n"
+        val dep_mod = parse_full_frontend(dep_src, "dep_surface_alias.spl", "dep_surface_alias", Logger(level: 0))
+        var mods: Dict<text, Module> = {}
+        mods["dep_surface_alias"] = dep_mod
+        val sources = [SourceFile(path: "dep_surface_alias.spl", content: dep_src, module_name: "dep_surface_alias")]
+        val surfaces = module_surfaces_from_modules(mods, sources).unwrap()
+        val rows = surface_call_origin_rows_capture_v1(surfaces)
+        expect(rows.extern_link_names.len()).to_equal(rows.names.len())
+
+        var hl = HirLowering.with_filename("dep_surface_alias.spl")
+        val hir = hl.lower_module(dep_mod)
+        var ml = MirLowering.new(hir.symbols)
+        val added = ml.register_surface_callable_origin_rows_v1(
+            rows.owners, rows.names, rows.externs,
+            rows.methods, rows.statics, rows.unmangled_abis,
+            rows.extern_link_names
+        )
+        expect(added).to_equal(2)
+        val alias_key = mir_provider_callable_key("dep_surface_alias", "pid_alias")
+        val plain_key = mir_provider_callable_key("dep_surface_alias", "rt_direct_plain")
+        expect(ml.callable_link_names[alias_key]).to_equal("rt_getpid")
+        expect(ml.callable_text_value_abi[alias_key]).to_equal(false)
+        expect(ml.callable_link_names[plain_key]).to_equal("rt_direct_plain")
