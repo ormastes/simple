@@ -119,3 +119,34 @@ verified here. No in-lane change.
   width. Not yet traced to a line; candidates are the shrink-to-fit inline-block
   content width (integer `resolved_font_width` vs `resolved_font_width_milli`)
   and per-glyph advance rounding in `resolve_font_metrics_with_language_milli`.
+
+## 2026-12-11 implementation candidate (work/subsystem5-tab-fractional-font-20261211) — verification pending
+
+Static tracing isolated the remaining loss to the control-label measurement
+helpers, not the fractional style record or `resolve_font_metrics_with_language_milli`.
+At device scale 1, `form_control_label_width_px` and
+`_measure_control_label_width_milli` still measured an oversampled integer-size
+run and scaled its rounded advances back. The inline-button path already used
+exact fractional advances plus a LayoutUnit ceiling; the flex path did not.
+
+The candidate changes both helpers to consume the existing exact milli-px
+resolver at device scale 1, including letter/word spacing, while retaining the
+old measurement as a fallback and leaving device-scale sizing unchanged. No
+public interface or UA font-size constant changes. The existing
+`button_label_width_chrome159_spec.spl` gains seven 13.3333px Arial `Docs`
+buttons: Chrome gives each width 46.375px and left edges 0, 46.375, 92.75,
+139.125, 185.5, 231.875, 278.25; the assertion checks their snapped widths and
+positions. The previous source produced a 45px `Docs` button.
+
+Review follow-up: LayoutUnit ceiling now prefers `metrics.width_q20`, summing q20
+for word-by-word labels and converting CSS spacing to q20 before the single
+ceil; milli-px remains only the fallback when q20 is unavailable. The regression
+also covers 16px DejaVu Sans Mono `button` (3699/64px), whose 57.798 milli-px
+approximation must not ceil to 3700/64. Test expectations explicitly use the
+geometry API's `boxes.bw` snapped-edge/paint semantics, not the canonical
+differ's separate `Math.round(rect.width)` semantics.
+
+No Simple process or build was run in this lane because local Simple execution
+belongs to another agent. `git diff --check` passes; runtime verification is
+still required, so the bug remains **OPEN** and no fixed/verified result is
+claimed here.
