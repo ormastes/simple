@@ -1,0 +1,402 @@
+#!/bin/sh
+# Target-aware static tier for extern-backing-census.shs. Source this file.
+#
+#   sh scripts/check/extern-backing-census.shs --target <triple> [output.tsv]
+#
+# Answers a question the nm-based census cannot: "a non-static C definition of
+# this rt_* symbol exists, but would the build for <triple> ever compile it?"
+# Pure static analysis over tree content -- no binary, no nm, no cross
+# compiler -- so it runs on any host for any target. Design and evidence:
+# doc/08_tracking/bug/posix_gated_runtime_symbols_invisible_on_windows_2026-08-31.md §6.
+#
+# A symbol is `c_source_target_excluded` when EVERY non-static definition site
+# is definitely unavailable for the target, for one of two reasons:
+#   gate       the site is unreachable under the target's platform macros
+#              (three-valued #if/#ifdef/#elif/#else evaluator; both halves of
+#              an `#if !defined(_WIN32) ... #else ...` pair are seen, which is
+#              what the refuted "90 POSIX-gated" count got wrong);
+#   file_list  the defining file is named in a C source list only under a
+#              target condition that is false for this target.
+# and it is ACTIONABLE: referenced from .spl (call or extern declaration), with
+# no Rust `extern "C"` definition and no pure-Simple `fn` of that name.
+# Excluded symbols that are not actionable are reported as
+# `target_excluded_not_actionable`; they never enter a baseline.
+#
+# Unknown always means "possibly present": an unknown macro, a Rust condition
+# this model does not understand, or a file that no list names at all (it may
+# be built by a lane this model does not read) never excludes anything. The
+# tier is therefore a FLOOR on the real set -- it can miss, it cannot invent.
+#
+# Known limits (stated, not closed):
+#   - only rt_* definitions whose signature opens on one line, in non-vendored
+#     src/runtime/**/*.{c,h} (the record's extractor, plus headers);
+#   - the Rust source lists are read with a line-based model of three idioms:
+#     literals inside `if <target cond> { ... }` blocks, `else` blocks
+#     (unknown), and `if *source == "x.c" && <cond> { continue; }` filters,
+#     which apply to every mention of x.c in that file. Anything else counts
+#     as listed;
+#   - list entries are matched by file basename.
+
+CENSUS_TARGET_LISTS_DEFAULT="src/compiler_rust/compiler/src/pipeline/native_project/tools.rs
+src/compiler_rust/runtime/build.rs
+src/compiler/70.backend/backend/runtime_compiler.spl"
+
+census_target_os() {
+  case "$1" in
+    *-windows-*|*-windows) echo windows ;;
+    *-linux-*|*-linux)     echo linux ;;
+    *-apple-*|*-darwin*)   echo macos ;;
+    *-freebsd*)            echo freebsd ;;
+    *) return 1 ;;
+  esac
+}
+
+census_target_write_awk() { # $1 = dir
+  cat > "$1/tri.awk" <<'AWK'
+function tri_and(a,b){ if(a==0||b==0) return 0; if(a==-1||b==-1) return -1; return 1 }
+function tri_or(a,b){ if(a==1||b==1) return 1; if(a==-1||b==-1) return -1; return 0 }
+function tri_not(a){ if(a==-1) return -1; return (a==1)?0:1 }
+function skipws(){ while (substr(expr,pos,1)==" "||substr(expr,pos,1)=="\t") pos++ }
+function ev(s){ pos=1; expr=s; return p_or() }
+function p_or(   l,r){ l=p_and(); while(1){ skipws(); if(substr(expr,pos,2)=="||"){pos+=2; r=p_and(); l=tri_or(l,r)} else return l } }
+function p_and(  l,r){ l=p_un();  while(1){ skipws(); if(substr(expr,pos,2)=="&&"){pos+=2; r=p_un();  l=tri_and(l,r)} else return l } }
+function p_un(   c,r){ skipws(); c=substr(expr,pos,1)
+  if(c=="!" && substr(expr,pos+1,1)!="="){ pos++; return tri_not(p_un()) }
+  if(c=="("){ pos++; r=p_or(); skipws(); if(substr(expr,pos,1)==")") pos++; return r }
+  return p_prim() }
+AWK
+  # C preprocessor gates. Derived from the committed evaluator
+  # doc/08_tracking/bug/data/posix_gate_availability_2026-08-31.awk, with the
+  # macro table parameterised by target OS (-v os=...).
+  cat > "$1/gate.awk" <<'AWK'
+function macro_val(m){
+  if (m ~ /^(_WIN32|_WIN64|WIN32|__MINGW32__|__MINGW64__|_WINDOWS|SPL_OS_WINDOWS)$/) return (os=="windows")?1:0
+  if (m ~ /^(__linux__|__linux|linux|__gnu_linux__)$/) return (os=="linux")?1:0
+  if (m ~ /^(__APPLE__|__MACH__)$/) return (os=="macos")?1:0
+  if (m ~ /^__FreeBSD__$/) return (os=="freebsd")?1:0
+  if (m ~ /^(__unix__|__unix|unix)$/) { if (os=="windows") return 0; if (os=="macos") return -1; return 1 }
+  if (m ~ /^(__NetBSD__|__OpenBSD__|__DragonFly__|__ANDROID__|__EMSCRIPTEN__|__wasm__|__wasm32__|__wasi__|__sun|__HAIKU__|__QNX__|__CYGWIN__|__serenity__)$/) return 0
+  if (m ~ /^(_POSIX_VERSION|_POSIX_C_SOURCE|__USE_POSIX|_GNU_SOURCE|__GLIBC__|__BIONIC__|_POSIX_MAPPED_FILES|_POSIX_TIMERS|_POSIX_THREADS|SPL_POSIX)$/) return (os=="windows")?0:-1
+  if (m ~ /^SPL_BAREMETAL/) return 0
+  return -1
+}
+function p_prim(  rest,m,v){
+  skipws(); rest=substr(expr,pos)
+  if (rest=="") { pos++; return -1 }
+  if (match(rest,/^defined[ \t]*\([ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*\)/)) {
+    m=substr(rest,RSTART,RLENGTH); pos+=RLENGTH
+    sub(/^defined[ \t]*\([ \t]*/,"",m); sub(/[ \t]*\)$/,"",m); return macro_val(m) }
+  if (match(rest,/^defined[ \t]+[A-Za-z_][A-Za-z0-9_]*/)) {
+    m=substr(rest,RSTART,RLENGTH); pos+=RLENGTH; sub(/^defined[ \t]+/,"",m); return macro_val(m) }
+  if (match(rest,/^[0-9]+/)) { v=substr(rest,RSTART,RLENGTH)+0; pos+=RLENGTH; return (v!=0)?1:0 }
+  if (match(rest,/^[A-Za-z_][A-Za-z0-9_]*/)) {
+    m=substr(rest,RSTART,RLENGTH); pos+=RLENGTH; skipws()
+    if (substr(expr,pos,1) ~ /[<>=+*\/-]/) { while(pos<=length(expr) && substr(expr,pos,2)!="&&" && substr(expr,pos,2)!="||" && substr(expr,pos,1)!=")") pos++; return -1 }
+    return macro_val(m) }
+  pos++; return -1 }
+function curstate(   i,s){ s=1; for(i=1;i<=depth;i++) s=tri_and(s,st[i]); return s }
+function curgate(    i,g){ g=""; for(i=1;i<=depth;i++) g=g (g==""?"":" && ") "[" gt[i] "]"; return g }
+BEGIN{ depth=0; incomment=0 }
+FNR==1{ depth=0; incomment=0 }
+{
+  line=$0; sub(/\r$/,"",line); raw=line
+  if (incomment) { if (match(line,/\*\//)) { line=substr(line,RSTART+RLENGTH); incomment=0 } else next }
+  # Blank string and char literals first: `"%s/*"` is not a comment opener
+  # (it swallowed 70 lines of runtime_core_host_services.c, #else included).
+  gsub(/'(\\.|[^'\\])'/,"' '",line); gsub(/"([^"\\]|\\.)*"/,"\"\"",line)
+  while (match(line,/\/\*/)) { pre=substr(line,1,RSTART-1); post=substr(line,RSTART+2)
+    if (match(post,/\*\//)) { line = pre substr(post,RSTART+RLENGTH) } else { line=pre; incomment=1; break } }
+  sub(/\/\/.*$/,"",line)
+  t=line; sub(/^[ \t]*/,"",t)
+  if (substr(t,1,1)=="#") {
+    d=substr(t,2); sub(/^[ \t]*/,"",d)
+    if (match(d,/^ifdef[ \t]+[A-Za-z_][A-Za-z0-9_]*/)) { e=substr(d,RSTART,RLENGTH); sub(/^ifdef[ \t]+/,"",e); v=macro_val(e); depth++; st[depth]=v; anyT[depth]=v; gt[depth]="ifdef " e; next }
+    if (match(d,/^ifndef[ \t]+[A-Za-z_][A-Za-z0-9_]*/)) { e=substr(d,RSTART,RLENGTH); sub(/^ifndef[ \t]+/,"",e); v=tri_not(macro_val(e)); depth++; st[depth]=v; anyT[depth]=v; gt[depth]="ifndef " e; next }
+    if (d ~ /^if[ \t(!]/) { e=d; sub(/^if[ \t]*/,"",e); v=ev(e); depth++; st[depth]=v; anyT[depth]=v; gt[depth]="if " e; next }
+    if (d ~ /^elif[ \t(!]/) { if(depth>0){ e=d; sub(/^elif[ \t]*/,"",e); v=ev(e); st[depth]=tri_and(v,tri_not(anyT[depth])); anyT[depth]=tri_or(anyT[depth],v); gt[depth]="elif " e } next }
+    if (d ~ /^else([ \t]|$)/) { if(depth>0){ st[depth]=tri_not(anyT[depth]); gt[depth]="else-of " gt[depth] } next }
+    if (d ~ /^endif([ \t]|$)/) { if(depth>0) depth--; next }
+    next
+  }
+  if (raw ~ /^[A-Za-z_]/ && raw !~ /;[ \t]*$/ && raw !~ /^(extern|typedef)[ \t]/) {
+    if (match(line,/(^|[ \t*])rt_[A-Za-z0-9_]+[ \t]*\(/)) {
+      sym=substr(line,RSTART,RLENGTH); gsub(/[^A-Za-z0-9_]/,"",sym)
+      isstatic = (line ~ /^static[ \t]/) ? 1 : 0
+      printf "%s\t%d\t%d\t%s:%d\t%s\n", sym, curstate(), isstatic, FILENAME, FNR, curgate()
+    }
+  }
+}
+AWK
+  # C source lists (Rust build logic + the flat Simple list).
+  # Emits: <basename.c> TAB <state: 1 listed | 0 excluded for target | -1 unknown>
+  cat > "$1/lists.awk" <<'AWK'
+function atom_val(a,   neg,m,v){
+  gsub(/^[ \t]+/,"",a); gsub(/[ \t]+$/,"",a)
+  if (a ~ /^\*?source[ \t]*==[ \t]*"/) return 1
+  if (a ~ /^matches!\(target_os/) return (index(a, "\"" os "\"")>0)?1:0
+  if (a ~ /^target_os[ \t]*[!=]=[ \t]*"[a-z0-9_]+"$/) {
+    neg=(a ~ /!=/); m=a; sub(/^[^"]*"/,"",m); sub(/"$/,"",m); v=(m==os)?1:0; return neg?1-v:v }
+  if (a ~ /^target\.os[ \t]*[!=]=[ \t]*[A-Za-z_:]*TargetOS::[A-Za-z]+$/) {
+    neg=(a ~ /!=/); m=a; sub(/^.*TargetOS::/,"",m); v=(tolower(m)==os)?1:0; return neg?1-v:v }
+  return -1
+}
+function p_prim(  start,d,c,two){
+  skipws(); start=pos; d=0
+  while (pos<=length(expr)) {
+    c=substr(expr,pos,1); two=substr(expr,pos,2)
+    if (d==0 && (two=="&&" || two=="||" || c==")")) break
+    if (c=="(") d++
+    if (c==")") d--
+    pos++
+  }
+  if (pos==start) { pos++; return -1 }
+  return atom_val(substr(expr,start,pos-start))
+}
+function cur(   i,s){ s=1; for(i=1;i<=depth;i++) s=tri_and(s,st[i]); return s }
+function flush(   k,s,b){
+  for (k in occ) { split(k,kp,SUBSEP); b=kp[1]; s=occ[k]
+    if (b in filt) s=tri_and(s,tri_not(filt[b]))
+    printf "%s\t%d\n", b, s }
+  for (k in occ) delete occ[k]
+  for (k in filt) delete filt[k]
+  depth=0; pending=""; nocc=0
+}
+FNR==1 && NR>1 { flush() }
+{
+  line=$0; sub(/\r$/,"",line); sub(/(^|[ \t])\/\/.*$/,"",line)
+  if (line ~ /^[ \t]*$/) next
+  if (pending!="") {
+    v=pendv; if (line !~ /^[ \t]*continue[ \t]*;/) v=(v==0)?0:-1
+    filt[pending]=(pending in filt)?tri_or(filt[pending],v):v; pending=""
+  }
+  if (line ~ /rerun-if-changed/) next
+  nolit=line; gsub(/"([^"\\]|\\.)*"/,"\"\"",nolit)
+  isif=0; iselse=0; isfilter=0; v=1
+  if (nolit ~ /(^|[ \t}])if[ \t].*\{[ \t]*$/ && nolit !~ /(^|[ \t}])if[ \t]+let[ \t]/) {
+    isif=1; c=line; sub(/^.*[ \t}]if[ \t]+/,"",c); if (c==line) sub(/^if[ \t]+/,"",c); sub(/[ \t]*\{[ \t]*$/,"",c)
+    v=ev(c)
+    if (nolit ~ /else[ \t]+if[ \t]/) v=(v==0)?0:-1
+    if (c ~ /^\*?source[ \t]*==[ \t]*"[^"]+"/) {
+      isfilter=1; f=c; sub(/^[^"]*"/,"",f); sub(/".*$/,"",f); n=split(f,fp,"/"); pending=fp[n]; pendv=v }
+  } else if (nolit ~ /else[ \t]*\{[ \t]*$/) iselse=1
+  nopen=0; tmp=nolit; nb=gsub(/\{/,"{",tmp)
+  for (i=1;i<=length(nolit);i++) { ch=substr(nolit,i,1)
+    if (ch=="}") { if (depth>0) depth-- }
+    else if (ch=="{") { nopen++; depth++; st[depth]=1
+      if (nopen==nb) { if (isif) st[depth]=isfilter?1:v; else if (iselse) st[depth]=-1 } } }
+  if (isfilter) next
+  rest=line
+  while (match(rest,/"[A-Za-z0-9_\/.-]+\.c"/)) {
+    lit=substr(rest,RSTART+1,RLENGTH-2); rest=substr(rest,RSTART+RLENGTH)
+    n=split(lit,lp,"/"); nocc++; occ[lp[n],nocc]=cur() }
+}
+END { flush() }
+AWK
+}
+
+# $1 = tree root, $2 = target os, $3 = out tsv, $4 = work dir, $5 = min site floor
+# Lists: $CENSUS_TARGET_LISTS (newline separated, relative to root) or default.
+census_target_scan() {
+  ct_root=$1 ct_os=$2 ct_out=$3 ct_w=$4 ct_floor=$5
+  ct_lists=${CENSUS_TARGET_LISTS:-$CENSUS_TARGET_LISTS_DEFAULT}
+  census_target_write_awk "$ct_w"
+  # Headers too: some providers keep their definitions in an included
+  # `*_impl.h`. A header is never in a .c source list, so it can only add
+  # "possibly present" sites (by gate), never a file_list exclusion.
+  ( cd "$ct_root" && find src/runtime \( -name '*.c' -o -name '*.h' \) -not -path 'src/runtime/vendor/*' \
+      | grep -vE '/(miniaudio|stb_image|stb_truetype)\.h$' | LC_ALL=C sort ) > "$ct_w/cfiles.txt"
+  [ -s "$ct_w/cfiles.txt" ] || { echo "ERROR — nothing was checked: no C runtime sources under $ct_root/src/runtime" >&2; return 2; }
+  ( cd "$ct_root" && xargs awk -v os="$ct_os" -f "$ct_w/tri.awk" -f "$ct_w/gate.awk" < "$ct_w/cfiles.txt" ) > "$ct_w/sites.tsv" || return 2
+  ct_sites=$(wc -l < "$ct_w/sites.tsv" | tr -d ' ')
+  if [ "$ct_sites" -lt "$ct_floor" ]; then
+    echo "ERROR — nothing was checked: only $ct_sites rt_* definition site(s) found (floor $ct_floor); the extractor is broken." >&2; return 2
+  fi
+  : > "$ct_w/lists.tsv"
+  for ct_list in $ct_lists; do
+    [ -r "$ct_root/$ct_list" ] || { echo "ERROR — nothing was checked: C source list $ct_list is missing" >&2; return 2; }
+    awk -v os="$ct_os" -f "$ct_w/tri.awk" -f "$ct_w/lists.awk" "$ct_root/$ct_list" > "$ct_w/one-list.tsv" || return 2
+    [ -s "$ct_w/one-list.tsv" ] || { echo "ERROR — nothing was checked: C source list $ct_list names no .c file; the list model is broken." >&2; return 2; }
+    cat "$ct_w/one-list.tsv" >> "$ct_w/lists.tsv"
+  done
+  ( cd "$ct_root" && { grep -rhoE --include='*.spl' '\brt_[A-Za-z0-9_]+[[:space:]]*\(' src 2>/dev/null || true; } ) \
+    | grep -oE 'rt_[A-Za-z0-9_]+' | LC_ALL=C sort -u > "$ct_w/ref.txt" || true
+  ( cd "$ct_root" && { grep -rhoE --include='*.spl' '\bextern[[:space:]]+(unsafe[[:space:]]+)?fn[[:space:]]+rt_[A-Za-z0-9_]+' src 2>/dev/null || true; } ) \
+    | grep -oE 'rt_[A-Za-z0-9_]+' | LC_ALL=C sort -u >> "$ct_w/ref.txt" || true
+  ( cd "$ct_root" && { grep -rhoE --include='*.spl' '^[[:space:]]*(pub[[:space:]]+)?fn[[:space:]]+rt_[A-Za-z0-9_]+' src 2>/dev/null || true; } ) \
+    | grep -oE 'rt_[A-Za-z0-9_]+' | LC_ALL=C sort -u > "$ct_w/splfn.txt" || true
+  if [ -d "$ct_root/src/compiler_rust" ]; then
+    ( cd "$ct_root" && { grep -rhoE --include='*.rs' --exclude-dir=vendor --exclude-dir=target \
+        '(pub[[:space:]]+(unsafe[[:space:]]+)?extern[[:space:]]+"C"[[:space:]]+fn|#\[no_mangle\][[:space:]]*pub[[:space:]]+fn)[[:space:]]+rt_[A-Za-z0-9_]+' \
+        src/compiler_rust 2>/dev/null || true; } ) | grep -oE 'rt_[A-Za-z0-9_]+$' | LC_ALL=C sort -u > "$ct_w/rsdef.txt" || true
+  else
+    : > "$ct_w/rsdef.txt"
+  fi
+  awk -F'\t' -v OFS='\t' '
+    function better(a,b){ if(a==1||b==1) return 1; if(a==-1||b==-1) return -1; return 0 }
+    FILENAME==ARGV[1] { ls[$1]=($1 in ls)?better(ls[$1],$2+0):$2+0; next }
+    FILENAME==ARGV[2] { ref[$1]=1; next }
+    FILENAME==ARGV[3] { spl[$1]=1; next }
+    FILENAME==ARGV[4] { rs[$1]=1; next }
+    $3==0 {
+      site=$4; f=site; sub(/:[0-9]+$/,"",f); n=split(f,p,"/"); b=p[n]
+      g=$2+0; l=(b in ls)?ls[b]:-1
+      s=(g==0||l==0)?0:((g==-1||l==-1)?-1:1)
+      if (!($1 in st)) { st[$1]=s; gs[$1]=g; where[$1]=site; gate[$1]=$5 }
+      else { st[$1]=better(st[$1],s); gs[$1]=better(gs[$1],g) }
+    }
+    END {
+      print "symbol","class","reason","first_definition_site","gate"
+      for (k in st) if (st[k]==0) {
+        reason=(gs[k]==0)?"gate":"file_list"
+        if (!(k in ref))      cls="target_excluded_not_actionable\t" reason ":unreferenced"
+        else if (k in rs)     cls="target_excluded_not_actionable\t" reason ":rust_definition"
+        else if (k in spl)    cls="target_excluded_not_actionable\t" reason ":simple_fn"
+        else                  cls="c_source_target_excluded\t" reason
+        print k, cls, where[k], gate[k]
+      }
+    }' "$ct_w/lists.tsv" "$ct_w/ref.txt" "$ct_w/splfn.txt" "$ct_w/rsdef.txt" "$ct_w/sites.tsv" > "$ct_w/rows.tsv" || return 2
+  { head -1 "$ct_w/rows.tsv"; tail -n +2 "$ct_w/rows.tsv" | LC_ALL=C sort -t "$(printf '\t')" -k2,2 -k1,1; } > "$ct_out"
+  ct_names=$(awk -F'\t' '$3==0{print $1}' "$ct_w/sites.tsv" | LC_ALL=C sort -u | wc -l | tr -d ' ')
+  ct_act=$(awk -F'\t' 'NR>1 && $2=="c_source_target_excluded"' "$ct_w/rows.tsv" | wc -l | tr -d ' ')
+  ct_non=$(awk -F'\t' 'NR>1 && $2!="c_source_target_excluded"' "$ct_w/rows.tsv" | wc -l | tr -d ' ')
+  echo "census --target os=$ct_os: $ct_sites definition site(s), $ct_names non-static rt_* name(s), $ct_act c_source_target_excluded, $ct_non target_excluded_not_actionable" >&2
+}
+
+census_target_main() { # $1 = repo root, $2 = triple, $3 = out
+  ct_os_name=$(census_target_os "$2") || {
+    echo "ERROR — nothing was checked: unsupported --target '$2' (need a windows, linux, apple/darwin or freebsd triple)" >&2; return 2; }
+  ct_tmp=$(mktemp -d) || return 2
+  ct_rc=0
+  census_target_scan "$1" "$ct_os_name" "$ct_tmp/out.tsv" "$ct_tmp" 1000 || ct_rc=$?
+  [ "$ct_rc" -ne 0 ] || cat "$ct_tmp/out.tsv" > "$3"
+  rm -rf "$ct_tmp"
+  return "$ct_rc"
+}
+
+# Fixture tree: every symbol is named for the verdict it must get.
+census_target_selftest() {
+  cs=$(mktemp -d) || return 2
+  mkdir -p "$cs/src/runtime/vendor" "$cs/src/lists" "$cs/src/app" "$cs/src/compiler_rust/rt"
+  cat > "$cs/src/runtime/gated.c" <<'EOF'
+#if !defined(_WIN32)
+int rt_fx_posix_only(void) { return 1; }
+int rt_fx_both_branches(void) { return 1; }
+int rt_fx_posix_only_unreferenced(void) { return 1; }
+int rt_fx_posix_only_rust_backed(void) { return 1; }
+int rt_fx_posix_only_simple_fn(void) { return 1; }
+#else
+int rt_fx_both_branches(void) { return 2; }
+static int rt_fx_static_windows_only(void) { return 2; }
+#endif
+#ifdef SOME_FEATURE_FLAG
+int rt_fx_unknown_macro(void) { return 3; }
+#endif
+#ifdef __linux__
+int rt_fx_linux_only(void) { return 4; }
+#endif
+int rt_fx_everywhere(void) { return 5; }
+#if defined(_WIN32)
+int rt_fx_after_string_glob(void) { const char* p = "%s/*"; return p != 0; }
+#else
+int rt_fx_after_string_glob(void) { return 0; }
+#endif
+int rt_fx_after_string_glob_tail(void) { return 5; }
+EOF
+  echo 'int rt_fx_file_excluded_on_windows(void) { return 6; }' > "$cs/src/runtime/hosted_fixture.c"
+  echo 'int rt_fx_linux_block_only(void) { return 7; }' > "$cs/src/runtime/linux_block.c"
+  echo 'int rt_fx_unlisted_file(void) { return 8; }' > "$cs/src/runtime/unlisted.c"
+  echo 'int rt_fx_vendored(void) { return 9; }' > "$cs/src/runtime/vendor/v.c"
+  # Linux provider lives in a header; the .c only carries the non-Linux stub.
+  printf '#ifdef __linux__\nint rt_fx_header_impl(void) { return 1; }\n#endif\n' > "$cs/src/runtime/fixture_impl.h"
+  printf '#ifndef __linux__\nint rt_fx_header_impl(void) { return 0; }\n#endif\n' > "$cs/src/runtime/header_stub.c"
+  cat > "$cs/src/lists/build.rs" <<'EOF'
+fn main() {
+    println!("cargo:rerun-if-changed=../../runtime/hosted_fixture.c");
+    let mut c_sources = vec!["gated.c"];
+    if target_os != "windows" && !native_all_provider {
+        c_sources.push("hosted_fixture.c");
+    }
+    const LINKED: &[&str] = &[
+        "gated.c",
+        "hosted_fixture.c",
+    ];
+    for source in LINKED {
+        if *source == "hosted_fixture.c" && (target_os == "windows" || native_all_provider) {
+            continue;
+        }
+    }
+}
+EOF
+  cat > "$cs/src/lists/tools.rs" <<'EOF'
+fn inputs() {
+    let mut runtime_inputs = vec!["gated.c"];
+    if target.os == simple_common::target::TargetOS::Linux {
+        // comment naming "hosted_fixture.c" must not count
+        runtime_inputs.extend(["hosted_fixture.c", "linux_block.c"]);
+    }
+}
+EOF
+  printf 'val RUNTIME_SOURCES = ["gated.c", "header_stub.c"]\n' > "$cs/src/lists/flat.spl"
+  cat > "$cs/src/app/use.spl" <<'EOF'
+extern fn rt_fx_posix_only() -> i64
+extern fn rt_fx_file_excluded_on_windows() -> i64
+fn rt_fx_posix_only_simple_fn() -> i64:
+    1
+fn main():
+    rt_fx_both_branches()
+    rt_fx_posix_only_rust_backed()
+    rt_fx_posix_only_simple_fn()
+    rt_fx_linux_only()
+    rt_fx_linux_block_only()
+    rt_fx_unknown_macro()
+    rt_fx_unlisted_file()
+    rt_fx_everywhere()
+    rt_fx_static_windows_only()
+    rt_fx_vendored()
+    rt_fx_header_impl()
+    rt_fx_after_string_glob()
+    rt_fx_after_string_glob_tail()
+EOF
+  echo 'pub extern "C" fn rt_fx_posix_only_rust_backed() -> i64 { 1 }' > "$cs/src/compiler_rust/rt/lib.rs"
+  CENSUS_TARGET_LISTS="src/lists/build.rs
+src/lists/tools.rs
+src/lists/flat.spl"
+  cs_fail=0
+  cs_expect() { # $1 = os, $2 = class filter, $3 = expected "sym:reason ..." (sorted)
+    mkdir -p "$cs/w-$1"
+    if ! census_target_scan "$cs" "$1" "$cs/out-$1.tsv" "$cs/w-$1" 1 2>"$cs/err-$1.txt"; then
+      echo "FAIL — target census selftest: scan os=$1 errored: $(head -1 "$cs/err-$1.txt")" >&2; cs_fail=1; return 0
+    fi
+    cs_got=$(awk -F'\t' -v c="$2" 'NR>1 && $2==c {printf "%s%s:%s", sep, $1, $3; sep=" "}' "$cs/out-$1.tsv")
+    if [ "$cs_got" != "$3" ]; then
+      echo "FAIL — target census selftest: os=$1 class=$2 expected [$3] got [$cs_got]" >&2; cs_fail=1
+    fi
+  }
+  # 1+2: gate-excluded and file-list-excluded are named; the if/else pair, the
+  # unknown macro, the unlisted file, static and vendored definitions are not.
+  cs_expect windows c_source_target_excluded \
+    "rt_fx_file_excluded_on_windows:file_list rt_fx_linux_block_only:file_list rt_fx_linux_only:gate rt_fx_posix_only:gate"
+  # 3: excluded but unreferenced / Rust-backed / shadowed by a Simple fn.
+  cs_expect windows target_excluded_not_actionable \
+    "rt_fx_posix_only_rust_backed:gate:rust_definition rt_fx_posix_only_simple_fn:gate:simple_fn rt_fx_posix_only_unreferenced:gate:unreferenced"
+  # 4: the same tree under a Linux model excludes none of them.
+  cs_expect linux c_source_target_excluded ""
+  cs_expect linux target_excluded_not_actionable ""
+  # 5: a macOS model drops the __linux__ gate and the Linux-only list block.
+  cs_expect macos c_source_target_excluded "rt_fx_linux_block_only:file_list rt_fx_linux_only:gate"
+  # 6: non-vacuity -- a site floor above the fixture, a list naming no .c
+  # file, and an unknown triple must all refuse.
+  mkdir -p "$cs/w-floor" "$cs/w-list"
+  if census_target_scan "$cs" windows "$cs/o.tsv" "$cs/w-floor" 1000 2>/dev/null; then
+    echo "FAIL — target census selftest: site floor did not ERROR" >&2; cs_fail=1; fi
+  echo 'fn nothing() {}' > "$cs/src/lists/empty.rs"
+  CENSUS_TARGET_LISTS="src/lists/empty.rs"
+  if census_target_scan "$cs" windows "$cs/o.tsv" "$cs/w-list" 1 2>/dev/null; then
+    echo "FAIL — target census selftest: empty source list did not ERROR" >&2; cs_fail=1; fi
+  unset CENSUS_TARGET_LISTS
+  if census_target_os riscv64-unknown-none >/dev/null 2>&1; then
+    echo "FAIL — target census selftest: unknown triple was accepted" >&2; cs_fail=1; fi
+  rm -rf "$cs"
+  if [ "$cs_fail" -ne 0 ]; then return 1; fi
+  echo 'PASS — target census selftest: 8 fixture checks (windows gate + file list, not-actionable, linux x2, macos, site floor, empty list, unknown triple)'
+}

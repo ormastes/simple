@@ -59,3 +59,15 @@ method is still called by `kill_tool.spl:69`, `nice_tool.spl:28` and
 `netcat_tool.spl:44,95` (not changed here). The admission gap itself is
 unchanged: still blocked on target-native `/usr/bin/ps` bytes, digest, loader
 token and FAT32/DBFS/NVFS evidence.
+
+## Lane note 2026-12-11 (rel100-ss2-p2a) — the remaining `parse_u64` call sites
+
+`kill_tool`, `nice_tool` (PID and priority, which also called a nonexistent
+`text.parse_u8()`) and `netcat_tool` (connect and listen port) now share one
+strict parser, `os.tools.strict_decimal.parse_strict_decimal_u64` (1..19 ASCII
+digits, no sign/whitespace/suffix); `ps_tool` uses it too instead of its own
+copy. A malformed operand returns the tool's usage error before any syscall or
+socket; netcat additionally requires 1..65535. Pinned by
+`process_tool_artifact_contract_spec` (5/7 before, 7/7 after) and
+`netcat_listen_spec` (3/4 before, 4/4 after), Rust seed runner, interpreter
+mode. The admission gap itself is unchanged.
