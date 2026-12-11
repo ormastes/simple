@@ -91,6 +91,29 @@ impl Lowerer {
             }
             self.expected_target_type = None;
 
+            // A literal mixing integer and float elements (`[1, 2.5, 4]`) is a
+            // float array: the integers widen (int -> float is allowed on every
+            // backend). Typing it by the first element made `[i64]` with the
+            // floats stored as boxed handles, so `a[1]` read a heap address
+            // under the JIT and `a.filter(\x: x > 2)` compared addresses.
+            let mixed_float = elem_target.is_none()
+                && hir_exprs.iter().any(|h| is_integer_type(h.ty))
+                && hir_exprs.iter().any(|h| matches!(h.ty, TypeId::F32 | TypeId::F64))
+                && hir_exprs
+                    .iter()
+                    .all(|h| is_integer_type(h.ty) || matches!(h.ty, TypeId::F32 | TypeId::F64));
+            if mixed_float {
+                let float_ty = if hir_exprs.iter().any(|h| h.ty == TypeId::F64) {
+                    TypeId::F64
+                } else {
+                    TypeId::F32
+                };
+                hir_exprs = hir_exprs
+                    .into_iter()
+                    .map(|h| widen_int_default_for_float_field(Some(float_ty), h))
+                    .collect();
+            }
+
             let elem_ty = if let Some(first) = hir_exprs.first() {
                 first.ty
             } else if let Some(element) = elem_target {

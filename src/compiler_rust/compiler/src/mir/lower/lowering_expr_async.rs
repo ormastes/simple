@@ -19,6 +19,51 @@ impl<'a> MirLowerer<'a> {
         let body_block = self.with_func(|func, _| func.new_block())?;
         self.set_current_block(body_block)?;
 
+        // Todo 1139: every call starts from the captured snapshot (the
+        // interpreter drops a body's `a.push(..)` when the call returns), so a
+        // body that may change a captured array works on a private copy of
+        // its capture slot, never the closure's (or the parent's) buffer.
+        if !captures.is_empty() {
+            let borrow = self.block_array_release.then_some(&self.borrow_summary);
+            let ro: super::array_move::ReadsParamOnly<'_> =
+                &|callee, pos, nargs| borrow.is_some_and(|b| b.reads_param_only(callee, pos, nargs));
+            let changed = super::capture_copy::body_unsafe_locals(body, ro);
+            for &local_idx in captures.iter() {
+                let array_ty = if changed.contains(&local_idx) {
+                    self.local_array_ty(local_idx)?
+                } else {
+                    None
+                };
+                if let Some(array_ty) = array_ty {
+                    self.with_func(|func, current_block| {
+                        let addr = func.new_vreg();
+                        let val = func.new_vreg();
+                        let copy = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::LocalAddr {
+                            dest: addr,
+                            local_index: local_idx,
+                        });
+                        block.instructions.push(MirInst::Load {
+                            dest: val,
+                            addr,
+                            ty: array_ty,
+                        });
+                        block.instructions.push(MirInst::Call {
+                            dest: Some(copy),
+                            target: crate::mir::effects::CallTarget::from_name("rt_array_copy"),
+                            args: vec![val],
+                        });
+                        block.instructions.push(MirInst::Store {
+                            addr,
+                            value: copy,
+                            ty: array_ty,
+                        });
+                    })?;
+                }
+            }
+        }
+
         // Lower the lambda body INTO the body block
         let outer_lambda_params = self.lambda_param_types.len();
         self.lambda_param_types
@@ -140,9 +185,18 @@ impl<'a> MirLowerer<'a> {
         let capture_offsets: Vec<u32> = (0..captures.len()).map(|i| 8 + (i as u32 * 8)).collect();
         let capture_types: Vec<TypeId> = captures.iter().map(|_| TypeId::I64).collect();
 
-        // Load captured variables
+        // Load captured variables. Todo 1139: closures capture BY VALUE, so a
+        // captured array the enclosing function may change after the closure
+        // exists is snapshotted here (`rt_array_copy`); otherwise the closure
+        // shares the buffer, which nothing can observe
+        // (`capture_copy::CapturePlan`).
         let mut capture_regs = Vec::new();
         for &local_idx in captures.iter() {
+            let copy_ty = if self.capture_plan.copy_at_creation(body, local_idx) {
+                self.local_array_ty(local_idx)?
+            } else {
+                None
+            };
             let reg = self.with_func(|func, current_block| {
                 let addr_reg = func.new_vreg();
                 let val_reg = func.new_vreg();
@@ -154,9 +208,19 @@ impl<'a> MirLowerer<'a> {
                 block.instructions.push(MirInst::Load {
                     dest: val_reg,
                     addr: addr_reg,
-                    ty: TypeId::I64,
+                    ty: copy_ty.unwrap_or(TypeId::I64),
                 });
-                val_reg
+                if copy_ty.is_none() {
+                    return val_reg;
+                }
+                let copy_reg = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::Call {
+                    dest: Some(copy_reg),
+                    target: crate::mir::effects::CallTarget::from_name("rt_array_copy"),
+                    args: vec![val_reg],
+                });
+                copy_reg
             })?;
             capture_regs.push(reg);
         }
@@ -200,6 +264,23 @@ impl<'a> MirLowerer<'a> {
             });
             dest
         })
+    }
+
+    /// Todo 1139: the declared type of the local at `local_idx` of the
+    /// current function when it is an array type. Loads feeding
+    /// `rt_array_copy` carry it: an `i64`-typed register is passed as an int.
+    fn local_array_ty(&mut self, local_idx: usize) -> MirLowerResult<Option<TypeId>> {
+        let ty = self.with_func(|func, _| {
+            func.params
+                .iter()
+                .chain(func.locals.iter())
+                .nth(local_idx)
+                .map_or(TypeId::ANY, |l| l.ty)
+        })?;
+        Ok(self
+            .type_registry
+            .is_some_and(|tr| tr.get_array_element(ty).is_some())
+            .then_some(ty))
     }
 
     pub(super) fn lower_yield_expr(&mut self, value: &HirExpr) -> MirLowerResult<VReg> {

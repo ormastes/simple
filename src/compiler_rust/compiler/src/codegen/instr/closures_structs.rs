@@ -632,13 +632,47 @@ pub(crate) fn compile_closure_create<M: Module>(
     // (raw scalar or tagged handle) and the outlined body reads the identical
     // bits back with `rt_closure_get_capture`. Nothing in the runtime ever
     // interprets a capture, so no boxing is owed at this boundary.
+    let dead = ctx.closure_release_plan.dead_closures.contains(&dest);
+    let mut snapshots = Vec::new();
     for (i, cap) in captures.iter().enumerate() {
         let cap_val = get_vreg_or_default(ctx, builder, cap);
         let idx_val = builder.ins().iconst(types::I32, i as i64);
         call_runtime_3(ctx, builder, "rt_closure_set_capture", closure_val, idx_val, cap_val);
+        if dead && is_capture_snapshot(ctx.func, *cap) {
+            snapshots.push(cap_val);
+        }
+    }
+    if !snapshots.is_empty() {
+        ctx.closure_snapshot_copies.insert(dest, snapshots);
     }
 
     ctx.vreg_values.insert(dest, closure_val);
+}
+
+/// Todo 1139: `cap` is a creation-time snapshot -- the `rt_array_copy` MIR
+/// lowering emits for a captured array (`mir/lower/capture_copy.rs`), used
+/// by nothing but this closure.
+fn is_capture_snapshot(func: &crate::mir::MirFunction, cap: VReg) -> bool {
+    use crate::mir::MirInst;
+    let mut defined = false;
+    let mut uses = 0usize;
+    for block in &func.blocks {
+        for inst in &block.instructions {
+            if let MirInst::Call {
+                dest: Some(d),
+                target,
+                args,
+            } = inst
+            {
+                if *d == cap && target.name() == "rt_array_copy" && args.len() == 1 {
+                    defined = true;
+                }
+            }
+            uses += inst.uses().iter().filter(|u| **u == cap).count();
+        }
+        uses += block.terminator.uses().iter().filter(|u| **u == cap).count();
+    }
+    defined && uses == 1
 }
 
 pub(crate) fn compile_indirect_call<M: Module>(

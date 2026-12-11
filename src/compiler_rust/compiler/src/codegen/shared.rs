@@ -794,6 +794,17 @@ fn lambda_capture_local_indices(
                     load_to_local.insert(*dest, *local_index);
                 }
             }
+            // Todo 1139: a capture snapshotted at creation is the private
+            // `rt_array_copy` of the local's load; it still seats that local.
+            MirInst::Call {
+                dest: Some(dest),
+                target,
+                args,
+            } if target.name() == "rt_array_copy" && args.len() == 1 => {
+                if let Some(local_index) = load_to_local.get(&args[0]).copied() {
+                    load_to_local.insert(*dest, local_index);
+                }
+            }
             _ => {}
         }
     }

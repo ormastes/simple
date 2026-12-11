@@ -353,6 +353,9 @@ pub struct MirLowerer<'a> {
     /// instead of copying it; recomputed per function by
     /// `array_move::compute_array_move_sites`.
     pub(super) array_move_sites: super::array_move::ArrayMoveSites,
+    /// Todo 1139: where a lambda must snapshot a captured array when it is
+    /// built (`capture_copy::CapturePlan`); recomputed per function.
+    pub(super) capture_plan: super::capture_copy::CapturePlan,
     /// S1 block-end array release (`array_move.rs`): enabled only on the
     /// in-process JIT lane (`lower_to_mir_jit`); other lanes keep the leak.
     pub(super) block_array_release: bool,
@@ -655,6 +658,7 @@ impl<'a> MirLowerer<'a> {
             local_trait_dispatch: HashMap::new(),
             type_value_kinds: HashMap::new(),
             array_move_sites: Default::default(),
+            capture_plan: Default::default(),
             block_array_release: false,
             struct_releases: true,
             literal_releases: false,
@@ -757,6 +761,7 @@ impl<'a> MirLowerer<'a> {
             local_trait_dispatch: HashMap::new(),
             type_value_kinds: HashMap::new(),
             array_move_sites: Default::default(),
+            capture_plan: Default::default(),
             block_array_release: false,
             struct_releases: true,
             literal_releases: false,
@@ -3880,6 +3885,14 @@ impl<'a> MirLowerer<'a> {
                 &self.inject_functions,
                 self.block_array_release.then_some(&self.borrow_summary),
             );
+        self.capture_plan = if self.array_move_sites.captured_locals.is_empty() {
+            Default::default()
+        } else {
+            let borrow = self.block_array_release.then_some(&self.borrow_summary);
+            let ro: super::array_move::ReadsParamOnly<'_> =
+                &|callee, pos, nargs| borrow.is_some_and(|b| b.reads_param_only(callee, pos, nargs));
+            super::capture_copy::CapturePlan::new(func, ro)
+        };
         self.fresh_text_lambdas = if self.block_array_release {
             super::array_move::fresh_text_lambda_locals(func, Some(&self.borrow_summary))
         } else {

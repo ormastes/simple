@@ -178,6 +178,10 @@ pub struct InstrContext<'a, M: Module> {
     /// `rt_closure_unscoped` answer taken at its creation; the block-end
     /// release is guarded by it.
     pub closure_create_unscoped: &'a mut HashMap<VReg, cranelift_codegen::ir::Value>,
+    /// Todo 1139: per closure of `closure_release_plan.dead_closures`, the
+    /// creation-time array snapshots (`rt_array_copy` captures) only that
+    /// closure holds; freed when the block-end release frees the closure.
+    pub closure_snapshot_copies: &'a mut HashMap<VReg, Vec<cranelift_codegen::ir::Value>>,
     /// Reverse map: VReg → local_index, for VRegs produced by Load from a local.
     /// Used by push codegen to store the new array pointer back to the local Variable.
     pub vreg_from_local: &'a mut HashMap<VReg, usize>,
@@ -391,6 +395,7 @@ impl<'a, M: Module> InstrContext<'a, M> {
             closure_release_plan: Box::leak(Box::new(closures_structs::ClosureReleasePlan::default())),
             closure_result_release: Box::leak(Box::new(HashMap::new())),
             closure_create_unscoped: Box::leak(Box::new(HashMap::new())),
+            closure_snapshot_copies: Box::leak(Box::new(HashMap::new())),
             vreg_from_local,
             func,
             entry_block,

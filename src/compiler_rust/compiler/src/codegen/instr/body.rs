@@ -875,6 +875,7 @@ pub fn compile_function_body<M: Module>(
     let closure_release_plan = super::closures_structs::closure_release_plan(func);
     let mut closure_result_release: HashMap<crate::mir::VReg, cranelift_codegen::ir::Value> = HashMap::new();
     let mut closure_create_unscoped: HashMap<crate::mir::VReg, cranelift_codegen::ir::Value> = HashMap::new();
+    let mut closure_snapshot_copies: HashMap<crate::mir::VReg, Vec<cranelift_codegen::ir::Value>> = HashMap::new();
 
     for i in 0..implicit_param_slots {
         let var = Variable::from_u32(var_idx);
@@ -1387,6 +1388,7 @@ pub fn compile_function_body<M: Module>(
                     closure_release_plan: &closure_release_plan,
                     closure_result_release: &mut closure_result_release,
                     closure_create_unscoped: &mut closure_create_unscoped,
+                    closure_snapshot_copies: &mut closure_snapshot_copies,
                     vreg_from_local: &mut vreg_from_local,
                     func,
                     entry_block,
@@ -1439,6 +1441,7 @@ pub fn compile_function_body<M: Module>(
                     closure_release_plan: &closure_release_plan,
                     closure_result_release: &mut closure_result_release,
                     closure_create_unscoped: &mut closure_create_unscoped,
+                    closure_snapshot_copies: &mut closure_snapshot_copies,
                     vreg_from_local: &mut vreg_from_local,
                     func,
                     entry_block,
@@ -1515,8 +1518,28 @@ pub fn compile_function_body<M: Module>(
                     builder.switch_to_block(release);
                     builder.seal_block(release);
                     let release_ref = module.declare_func_in_func(release_id, builder.func);
-                    builder.ins().call(release_ref, &[closure]);
-                    builder.ins().jump(cont, &[]);
+                    let released_call = builder.ins().call(release_ref, &[closure]);
+                    // Todo 1139: the closure's creation-time array snapshots
+                    // had no other holder; free them only when the closure
+                    // itself was freed (a pinned one is still callable).
+                    let snapshots = closure_snapshot_copies.get(v).cloned().unwrap_or_default();
+                    match runtime_funcs.get("rt_array_free") {
+                        Some(&free_id) if !snapshots.is_empty() => {
+                            let released = builder.inst_results(released_call)[0];
+                            let free_block = builder.create_block();
+                            builder.ins().brif(released, free_block, &[], cont, &[]);
+                            builder.switch_to_block(free_block);
+                            builder.seal_block(free_block);
+                            let free_ref = module.declare_func_in_func(free_id, builder.func);
+                            for snap in snapshots {
+                                builder.ins().call(free_ref, &[snap]);
+                            }
+                            builder.ins().jump(cont, &[]);
+                        }
+                        _ => {
+                            builder.ins().jump(cont, &[]);
+                        }
+                    }
                     builder.switch_to_block(cont);
                     builder.seal_block(cont);
                 }
