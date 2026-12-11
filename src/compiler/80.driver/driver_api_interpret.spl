@@ -5,7 +5,7 @@
 #   - Must NOT import from Tier 2+ files
 #   - Uses `use lazy` for CompilerDriver and cache/watcher modules
 
-use compiler.common.driver_core_types (CompileOptions, CompileMode, CompileResult, OutputFormat, driver_core_compile_options_default, compileoptions_effective_mir_opt_level)
+use compiler.common.driver_core_types (CompileOptions, CompileMode, CompileResult, OutputFormat, driver_core_compile_options_default)
 use std.io_runtime.{file_exists, file_read_nullable, file_read_bytes_result}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.io_runtime.{hash_text}
@@ -100,7 +100,10 @@ fn _interpret_file_with_arguments(path: text, program_args: [text], gc_off: bool
     val driver = compiler_driver_create(options)
     compiler_driver_run_compile(driver)
 
-pub fn try_load_smf_cached(path: text) -> Result<CompileResult?, text>:
+# Admission half of try_load_smf_cached: every manifest-row, artifact and
+# identity check, without executing. Ok(Some(smf_path)) = admitted;
+# Ok(None) = miss (full interpret); Err = refused.
+pub fn smf_cached_admit_path(path: text) -> Result<text?, text>:
     if not _interpret_cache_exists_raw("build/smf/manifest.sdn"):
         return Ok(None)
     val manifest = load_smf_manifest_default_checked()?
@@ -174,15 +177,21 @@ pub fn try_load_smf_cached(path: text) -> Result<CompileResult?, text>:
     val identity_admitted = smf_cached_unit_identity_admit(resolved, smf_bytes)?
     if not identity_admitted:
         return Ok(None)
-    val options = driver_interpret_cached_smf_options_v1(smf_path)
-    val driver = compiler_driver_create(options)
-    val result = compiler_driver_run_compile(driver)
-    Ok(Some(result))
+    Ok(Some(smf_path))
+
+pub fn try_load_smf_cached(path: text) -> Result<CompileResult?, text>:
+    val admitted = smf_cached_admit_path(path)?
+    if val smf_path = admitted:
+        val options = driver_interpret_cached_smf_options_v1(smf_path)
+        val driver = compiler_driver_create(options)
+        val result = compiler_driver_run_compile(driver)
+        return Ok(Some(result))
+    Ok(None)
 
 @allow(primitive_api)  # admission verdict: row config vs run options is a yes/no gate
 pub fn smf_cached_entry_matches_run_options(entry: SmfManifestEntry, options: CompileOptions) -> bool:
     smf_manifest_entry_matches_build_config(entry, options.backend,
-        compileoptions_effective_mir_opt_level(options), options.release,
+        options.opt_level, options.release,
         options.debug_info, options.gc_off, options.profile, options.allowed_families)
 
 # Check a cached SMF's unit identity record against the expectation its

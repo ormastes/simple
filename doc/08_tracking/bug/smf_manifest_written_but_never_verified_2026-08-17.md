@@ -151,3 +151,35 @@ Still open, unchanged: writer/reader manifest path mismatch (owner decision),
 dependency-aware rebuild (out of scope).
 
 Evidence binary /home/yoon/dev/simple/bin/local/simple (55214880 bytes, mtime 2026-12-07 14:41:41, --version: Rust bootstrap seed warning banner).
+
+### Follow-up 2026-12-11: default writer rows must hit (Fable review)
+
+Probed the defaults a plain `native-build hello.spl --emit-smf` resolves
+(`cli_native_build_resolve_mode_v1` + `focused_native_build_target_profile_v1`
+on the evidence binary): `release=false backend=llvm opt=2
+debug_info=line-tables (true) profile=dev`, families `[]`. The first gate
+compared opt_level against the plain run's effective level 0, so that row
+could never hit. opt_level is a speed knob: it is now compared only when the
+run requests one (`CompileOptions.opt_level` is `Some`); release/debug_info/
+gc_off/profile/families stay strict.
+
+Found while building the hit harness: **no row could ever be a full hit
+before this lane either** — `try_load_smf_cached` reached
+`validate_dependencies`, which was private in `cache/cache_validator.spl`, and
+died with a semantic visibility error. It is now `pub`.
+
+`try_load_smf_cached` is split into `smf_cached_admit_path` (every admission
+check, no execution; `Ok(Some(smf_path))` / `Ok(None)` / `Err`) plus the run.
+`rb_load_cached_admission_spec` gains fully admissible artifacts (source hash,
+dependency, unit identity): default native-build row and default watcher row
+are admitted, `--release` and no-debug-info rows miss. Red: with the old
+opt rule restored by mutation, `expected <miss> to equal
+build/smf/rbload_<pid>_nbdefault.smf` (7/8); first attempt before the split
+also hit the `validate_dependencies` visibility error. Green 8/8;
+build-config spec 11/11; unit identity roundtrip 4/4.
+
+Not admission, recorded for the seed owner: executing an admitted stub SMF on
+the 2026-12-07 seed throws `unknown extern function: rt_file_view_map_ro_open_v1`
+on the first execution in a process (the name is absent from that binary,
+present in the seed source), which is why the harness asserts admission
+rather than execution.
