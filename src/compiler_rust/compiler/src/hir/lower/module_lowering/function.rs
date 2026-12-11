@@ -1855,16 +1855,21 @@ impl Lowerer {
                 self.value_tail_match = Some(tail as *const ast::Node as usize);
             }
         }
-        // A bare name that is the implicit return value of a function with a
-        // typed non-optional return is a slot write, not an Option use: a
-        // presence guard still narrows it and the tail returns the payload.
+        // A bare name that is the implicit return value of a function whose
+        // declared return is a narrowable payload type (struct, or a non-Option
+        // enum — the same kinds `narrow_optional_local` narrows to) is a slot
+        // write, not an Option use: a presence guard still narrows it and the
+        // tail returns the payload. Any other return type (scalars included)
+        // keeps the Option view, so `validate_declared_return_type` still
+        // rejects e.g. a guarded `P?` returned through `-> i64` (E1003).
         let mut tail_value_names = std::collections::HashSet::new();
         if declared_return_type.is_some_and(|ty| {
             !self.is_optional_source_type(ty)
-                && !matches!(
-                    self.module.types.get(ty),
-                    None | Some(HirType::Any) | Some(HirType::Nil) | Some(HirType::Void)
-                )
+                && match self.module.types.get(ty) {
+                    Some(HirType::Struct { .. }) => true,
+                    Some(HirType::Enum { name, .. }) => name != "Option",
+                    _ => false,
+                }
         }) {
             super::super::stmt_lowering::collect_tail_value_names(&effective_body.statements, &mut tail_value_names);
         }

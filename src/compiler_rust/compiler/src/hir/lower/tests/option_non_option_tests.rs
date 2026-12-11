@@ -877,4 +877,12 @@ fn presence_guard_tail_value_of_a_payload_returning_function_is_the_payload() {
     // A non-tail `if` with the same arms is not the return value.
     let inner = format!("{GUARD_PRELUDE}fn pick(l: P?, d: P) -> P:\n    val r = if l.?: l else: other()\n    d\n");
     assert_eq!(local_shape(&inner, "pick", "r"), "Opt(P)", "a `val` join keeps the Option");
+    // A scalar return slot is not a payload slot: a guarded `P?` returned
+    // through `-> i64` is still the E1003 type error it was before.
+    let scalar = format!("{GUARD_PRELUDE}fn pick(l: P?, d: P) -> i64:\n    if l.?: l else: d\n");
+    let msg = lower_err(&scalar);
+    assert!(
+        msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG),
+        "-> i64 with a guarded P? tail must stay a type error, got: {msg}"
+    );
 }
