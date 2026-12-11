@@ -179,6 +179,7 @@ impl MirLowering:
         match receiver.kind:
             case HirExprKind.ArrayLit(values, _): elements = values
             case _: return None
+        if elements.len() == 0: return None
         var facts = collection_plan_unproven_facts()
         facts.collection_kind = "set"
         facts.policy = self.target_context.collection_policy
@@ -198,7 +199,7 @@ impl MirLowering:
         if proof:
             # Upper bound for live MIR scalar slots: handle validity guard,
             # literal constants, equality/OR chain, branches, and result.
-            facts.linear_extra_memory_bytes = (4 * elements.len() + 6) * 16
+            facts.linear_extra_memory_bytes = (4 * elements.len() + 9) * 16
         val decision = collection_plan_select(facts)
         var owner = "module"
         if val function = self.builder.current_function:
@@ -227,7 +228,11 @@ impl MirLowering:
         val nil_i64 = b.emit_const_int(3)
         val non_null = b.emit_binop(MirBinOp.Ne, mir_operand_copy(receiver_local), mir_operand_copy(zero_i64), MirType.bool())
         val non_nil = b.emit_binop(MirBinOp.Ne, mir_operand_copy(receiver_local), mir_operand_copy(nil_i64), MirType.bool())
-        val constructed = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(non_nil), MirType.bool())
+        val handle_ok = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(non_nil), MirType.bool())
+        val len_local = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(receiver_local)], MirType.i64())
+        val expected_len = b.emit_const_int(elements.len())
+        val len_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(len_local), mir_operand_copy(expected_len), MirType.bool())
+        val constructed = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(handle_ok), mir_operand_copy(len_ok), MirType.bool())
         val linear = b.new_block(Some("collection_linear"))
         val original = b.new_block(Some("collection_original_on_failed_array"))
         val done = b.new_block(Some("collection_membership_done"))
@@ -255,7 +260,7 @@ impl MirLowering:
         b.terminate_goto(done)
         b.switch_to_block(done)
         report = report.replace("fallback=none-after-selection", "fallback=original-on-materialization-failure")
-        report = report + "\ntyped_mir=consumed\nmaterialization_guard=receiver-handle-valid\nscratch_bound=mir-scalar-spills-16-byte-slots"
+        report = report + "\ntyped_mir=consumed\nmaterialization_guard=receiver-handle-valid-and-len\nscratch_bound=mir-scalar-spills-16-byte-slots"
         var module = b.module
         module.collection_plan_explanations = module.collection_plan_explanations.push(report)
         b.module = module

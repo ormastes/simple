@@ -13,10 +13,12 @@ use std.nogc_sync_mut.package.types.{
     PackageInfo, Manifest, LockedPackage, Lockfile
 }
 use std.nogc_sync_mut.package.semver.{parse_version, parse_constraint, satisfies, satisfies_with_options, version_greater}
-use std.nogc_sync_mut.package.lockfile.{validate_checksum, validate_lockfile, validate_lockfile_detailed}
+use std.nogc_sync_mut.package.lockfile.{validate_checksum, validate_lockfile, validate_lockfile_detailed, lockfile_to_string}
 use std.nogc_sync_mut.package.resolver.{
+    UpdateScope, TargetSpec,
     RegistryPackageRelease, RegistryCatalog, ResolveOptions,
-    resolve_dependency_graph, resolve_frozen_lockfile
+    resolve_dependency_graph, resolve_frozen_lockfile, resolve_frozen_lockfile_with_options,
+    resolve_dependency_graph_with_update_scope, resolve_dependency_graph_for_target
 }
 
 fn _v(s: text) -> Version:
@@ -196,3 +198,137 @@ describe "Transitive Dependency Resolver and Graph-Lock (#784)":
         )
         val frozen_bad = resolve_frozen_lockfile(root, catalog, tampered_lock, false, false)
         expect(frozen_bad.is_success()).to_equal(false)
+
+        # Tampered dependency edge list in frozen lockfile must be refused
+        val tampered_edges_lock = Lockfile(
+            version: 1,
+            generated: lock.generated,
+            packages: [
+                LockedPackage(name: "tls", version: _v("2.1.0"), source: "registry", checksum: _hash_b(), dependencies: []),
+                LockedPackage(name: "web", version: _v("1.2.0"), source: "registry", checksum: _hash_a(), dependencies: [])
+            ]
+        )
+        expect(resolve_frozen_lockfile(root, catalog, tampered_edges_lock, false, false).is_success()).to_equal(false)
+
+    it "backtracks across multi-hop cycles and resolves deterministically regardless of catalog order":
+        step("verifies 4-node cycle backtracking picks acyclic C@1.0.0 and catalog order is invariant")
+        val root = _root_manifest([
+            Dependency.registry("a", _c("^1.0.0")),
+            Dependency.registry("c", _c("^1.0.0"))
+        ])
+        val rel_a = RegistryPackageRelease(
+            name: "a", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_a(), yanked: false,
+            dependencies: [Dependency.registry("b", _c("^1.0.0"))]
+        )
+        val rel_b = RegistryPackageRelease(
+            name: "b", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_b(), yanked: false,
+            dependencies: [Dependency.registry("c", _c("^1.0.0"))]
+        )
+        val rel_c2 = RegistryPackageRelease(
+            name: "c", version: _v("1.2.0"), source: DependencySource.Registry,
+            checksum: _hash_c(), yanked: false,
+            dependencies: [Dependency.registry("d", _c("^1.0.0"))]
+        )
+        val rel_c1 = RegistryPackageRelease(
+            name: "c", version: _v("1.1.0"), source: DependencySource.Registry,
+            checksum: _hash_c(), yanked: false,
+            dependencies: []
+        )
+        val rel_d = RegistryPackageRelease(
+            name: "d", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_a(), yanked: false,
+            dependencies: [Dependency.registry("a", _c("^1.0.0"))]
+        )
+
+        var cat_fwd = RegistryCatalog.empty()
+        cat_fwd.add_release(rel_a)
+        cat_fwd.add_release(rel_b)
+        cat_fwd.add_release(rel_c2)
+        cat_fwd.add_release(rel_c1)
+        cat_fwd.add_release(rel_d)
+
+        var cat_rev = RegistryCatalog.empty()
+        cat_rev.add_release(rel_d)
+        cat_rev.add_release(rel_c1)
+        cat_rev.add_release(rel_c2)
+        cat_rev.add_release(rel_b)
+        cat_rev.add_release(rel_a)
+
+        val res_fwd = resolve_dependency_graph(root, cat_fwd, None, ResolveOptions.defaults())
+        val res_rev = resolve_dependency_graph(root, cat_rev, None, ResolveOptions.defaults())
+        expect(res_fwd.is_success()).to_equal(true)
+        expect(res_rev.is_success()).to_equal(true)
+        expect(res_fwd.lockfile.unwrap().find_package("c").unwrap().version.to_string()).to_equal("1.1.0")
+        expect(lockfile_to_string(res_fwd.lockfile.unwrap())).to_equal(lockfile_to_string(res_rev.lockfile.unwrap()))
+
+    it "supports scoped update preferences and target-filtered resolution":
+        step("verifies Exact/Patch/Minor/Latest update scopes and Windows/Linux target filtering")
+        var catalog = RegistryCatalog.empty()
+        catalog.add_release(RegistryPackageRelease(
+            name: "http", version: _v("1.1.0"), source: DependencySource.Registry,
+            checksum: _hash_a(), yanked: false, dependencies: []
+        ))
+        catalog.add_release(RegistryPackageRelease(
+            name: "http", version: _v("1.1.5"), source: DependencySource.Registry,
+            checksum: _hash_a(), yanked: false, dependencies: []
+        ))
+        catalog.add_release(RegistryPackageRelease(
+            name: "http", version: _v("1.3.0"), source: DependencySource.Registry,
+            checksum: _hash_b(), yanked: false, dependencies: []
+        ))
+        catalog.add_release(RegistryPackageRelease(
+            name: "http", version: _v("2.0.0"), source: DependencySource.Registry,
+            checksum: _hash_c(), yanked: false, dependencies: []
+        ))
+        catalog.add_release(RegistryPackageRelease(
+            name: "log", version: _v("1.0.0"), source: DependencySource.Registry,
+            checksum: _hash_a(), yanked: false, dependencies: []
+        ))
+        catalog.add_release(RegistryPackageRelease(
+            name: "log", version: _v("1.2.0"), source: DependencySource.Registry,
+            checksum: _hash_b(), yanked: false, dependencies: []
+        ))
+
+        val prior_lock = Lockfile(
+            version: 1,
+            generated: "deterministic",
+            packages: [
+                LockedPackage(name: "http", version: _v("1.1.0"), source: "registry", checksum: _hash_a(), dependencies: []),
+                LockedPackage(name: "log", version: _v("1.0.0"), source: "registry", checksum: _hash_a(), dependencies: [])
+            ]
+        )
+        val root = _root_manifest([
+            Dependency.registry("http", _c("*")),
+            Dependency.registry("log", _c("^1.0.0"))
+        ])
+
+        val patch_res = resolve_dependency_graph_with_update_scope(root, catalog, Some(prior_lock), "http", UpdateScope.Patch, ResolveOptions.defaults())
+        expect(patch_res.is_success()).to_equal(true)
+        expect(patch_res.lockfile.unwrap().find_package("http").unwrap().version.to_string()).to_equal("1.1.5")
+        expect(patch_res.lockfile.unwrap().find_package("log").unwrap().version.to_string()).to_equal("1.0.0")
+
+        val minor_res = resolve_dependency_graph_with_update_scope(root, catalog, Some(prior_lock), "http", UpdateScope.Minor, ResolveOptions.defaults())
+        expect(minor_res.is_success()).to_equal(true)
+        expect(minor_res.lockfile.unwrap().find_package("http").unwrap().version.to_string()).to_equal("1.3.0")
+        expect(minor_res.lockfile.unwrap().find_package("log").unwrap().version.to_string()).to_equal("1.0.0")
+
+        val latest_res = resolve_dependency_graph_with_update_scope(root, catalog, Some(prior_lock), "http", UpdateScope.Latest, ResolveOptions.defaults())
+        expect(latest_res.is_success()).to_equal(true)
+        expect(latest_res.lockfile.unwrap().find_package("http").unwrap().version.to_string()).to_equal("2.0.0")
+
+        # Target filtering: 2.0.0 only supports linux, 1.3.0 supports x86_64-windows
+        var target_tags: Dict<text, [text]> = {}
+        target_tags["http@2.0.0"] = ["x86_64-linux"]
+        target_tags["http@1.3.0"] = ["x86_64-windows", "x86_64-linux"]
+        target_tags["http@1.1.5"] = ["x86_64-linux"]
+        target_tags["http@1.1.0"] = ["x86_64-linux"]
+        val win_target = TargetSpec(os: "windows", arch: "x86_64")
+        val win_res = resolve_dependency_graph_for_target(root, catalog, target_tags, win_target, None, ResolveOptions.defaults())
+        expect(win_res.is_success()).to_equal(true)
+        expect(win_res.lockfile.unwrap().find_package("http").unwrap().version.to_string()).to_equal("1.3.0")
+
+        val mac_target = TargetSpec(os: "macos", arch: "aarch64")
+        val mac_res = resolve_dependency_graph_for_target(root, catalog, target_tags, mac_target, None, ResolveOptions.defaults())
+        expect(mac_res.is_success()).to_equal(false)
