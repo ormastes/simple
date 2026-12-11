@@ -6723,8 +6723,8 @@ fn collect_identifiers_stmt(
 /// Recursively walk the expression tree and collect free identifiers.
 fn collect_identifiers_recursive(expr: &Expr, bound: &mut Vec<String>, identifiers: &mut HashSet<String>) {
     match expr {
-        Expr::MacroInvocation { args, .. } => {
-            for simple_parser::ast::MacroArg::Expr(arg) in args {
+        Expr::MacroInvocation { name, args } => {
+            for simple_parser::ast::MacroArg::Expr(arg) in crate::r#macro::macro_value_args(name, args) {
                 collect_identifiers_recursive(arg, bound, identifiers);
             }
         }

@@ -111,6 +111,16 @@ fn expr_to_source_string(expr: &Expr) -> String {
     }
 }
 
+/// Arguments whose values the macro may read from the calling scope.
+pub(crate) fn macro_value_args<'a>(name: &str, args: &'a [MacroArg]) -> &'a [MacroArg] {
+    match name {
+        "stringify" => &[],
+        "assert" | "dbg" | "panic" => &args[..args.len().min(1)],
+        "assert_eq" | "assert_unit" => args.get(..2).unwrap_or(&[]),
+        _ => args,
+    }
+}
+
 pub(crate) fn evaluate_macro_invocation(
     name: &str,
     macro_args: &[MacroArg],

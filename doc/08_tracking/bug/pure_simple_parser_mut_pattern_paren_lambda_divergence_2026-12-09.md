@@ -170,3 +170,9 @@ turned `UsageSite.context_type` in `obj_taker.spl` into
 ("Cannot infer field type: struct 'UsageSite' field 'has_context_type'").
 #15613 landed before #15640, after the triage lane's green Stage 2 at
 b0807d9e1ad.
+
+### Capture semantics decision (2026-12-11, handover item 13e)
+
+The grammar decision above covers both empty parameter spellings. The later
+capture decision gives both spellings inferred captures. An explicit star in
+the Rust seed requests all outer locals.
