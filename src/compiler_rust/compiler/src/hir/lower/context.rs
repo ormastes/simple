@@ -69,6 +69,12 @@ pub(super) struct FunctionContext {
     /// Live value uses per view slot; the view's `let` is emitted only when
     /// this is non-zero.
     pub narrowed_view_uses: HashMap<usize, usize>,
+    /// Option locals proven present at the point under lowering: subjects of
+    /// an enclosing `if x.?:` / `is_some()` / `!= nil` then-block (or an
+    /// absence test's else-block), and of a diverging absence guard for the
+    /// rest of its block. Recorded whether or not the subject narrows (an
+    /// erased generic `T?` payload does not).
+    pub presence_guarded: Vec<usize>,
     /// Nesting depth of `unsafe:` blocks currently being lowered. Non-zero
     /// means the expression under lowering sits inside an unsafe region, which
     /// is the only place `T? as <numeric>` is admitted
@@ -137,6 +143,7 @@ impl FunctionContext {
             narrowed_option_views: HashMap::new(),
             narrowed_view_payloads: HashMap::new(),
             narrowed_view_uses: HashMap::new(),
+            presence_guarded: Vec::new(),
             unsafe_depth: 0,
             uninferred_locals: HashMap::new(),
             fn_local_resolved_sigs: HashMap::new(),
@@ -169,6 +176,7 @@ impl FunctionContext {
             narrowed_option_views: HashMap::new(),
             narrowed_view_payloads: HashMap::new(),
             narrowed_view_uses: HashMap::new(),
+            presence_guarded: Vec::new(),
             unsafe_depth: 0,
             uninferred_locals: HashMap::new(),
             fn_local_resolved_sigs: HashMap::new(),

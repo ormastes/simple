@@ -76,6 +76,7 @@ mod enum_discriminant_owner_tests;
 mod fn_arg_signature_diag_tests;
 mod option_non_option_tests;
 mod option_bare_equality_tests;
+mod option_generic_payload_tests;
 mod fn_alias_import_scope_tests;
 mod same_named_trait_default_tests;
 mod same_named_type_self_tests;
