@@ -39,8 +39,8 @@ make_case() {
       "--runtime-path",$runtime,"--threads",$threads,"--cache-dir","$artifact.cache","--output",$artifact]};
     print "native-aot-invocation|",JSON::PP::encode_json($item),"\n";
   ' "$compiler" "$backend" "$producer_sha" "$spec" "$artifact" "$threads" "$runtime_path" >"$case_dir/runner.log"
-  printf '[native] Running %s\n  PASS  %s (%s passed, 1ms)\nResults: %s total, %s passed, 0 failed\n' \
-    "$artifact" "$spec" "$passed" "$passed" "$passed" >>"$case_dir/runner.log"
+  printf '[native] Running %s\n  PASS  %s (%s passed, 1ms%s)\nResults: %s total, %s passed, 0 failed\n' \
+    "$artifact" "$spec" "$passed" "${5:-}" "$passed" "$passed" >>"$case_dir/runner.log"
 }
 
 make_case pass llvm 20 1
@@ -48,10 +48,20 @@ perl "$validator" "$scratch/pass/runner.log" "$scratch/pass/tmp" "$source_root" 
   "$spec" llvm "$compiler" "$producer_sha" 20 "$runtime_path" "$runtime_identity" "$scratch/pass/evidence.tsv" >/dev/null
 [ -f "$scratch/pass/sample-artifact" ] && [ -f "$scratch/pass/evidence.tsv" ] || exit 1
 [ ! -e "$scratch/pass/tmp" ] || { echo 'transient artifacts were not cleaned' >&2; exit 1; }
-make_case pass_cranelift cranelift 20 1
+make_case pass_cranelift cranelift 20 1 ', peak_rss=10904KiB'
 perl "$validator" "$scratch/pass_cranelift/runner.log" "$scratch/pass_cranelift/tmp" "$source_root" \
   "$spec" cranelift "$compiler" "$producer_sha" 20 "$runtime_path" "$runtime_identity" "$scratch/pass_cranelift/evidence.tsv" >/dev/null
 [ -f "$scratch/pass_cranelift/evidence.tsv" ] || exit 1
+
+suffix_case=0
+for bad_suffix in ', peak_rss=-1KiB' ', peak_rss=12' ', peak_rss=13KiB, cached' ', failed=1' ', incomplete'; do
+  suffix_case=$((suffix_case + 1))
+  make_case "bad_suffix_$suffix_case" llvm 20 1 "$bad_suffix"
+  if perl "$validator" "$case_dir/runner.log" "$case_dir/tmp" "$source_root" \
+      "$spec" llvm "$compiler" "$producer_sha" 20 "$runtime_path" "$runtime_identity" "$case_dir/evidence.tsv" >/dev/null 2>&1; then
+    echo "invalid native verdict suffix admitted: $bad_suffix" >&2; exit 1
+  fi
+done
 
 make_case wrong_backend cranelift 20 1
 if perl "$validator" "$scratch/wrong_backend/runner.log" "$scratch/wrong_backend/tmp" "$source_root" \
