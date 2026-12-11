@@ -21,7 +21,11 @@ A full SPipe test sweep writes its generated spec snapshot and pages under
 `build/tracking/spipe/`; it does not rewrite the canonical workflow table or
 its generated tracking pages. The pure-Simple and bootstrap test generators use the same evidence root.
 Regenerate canonical tracking pages explicitly with `bin/simple feature-gen`;
-do not infer workflow transitions from a test sweep. Test outcomes are observations, not lifecycle
+its pure-Simple command reads `feature_intake`, counts canonical lifecycle
+statuses and reports original intake status. To preview an alternate database
+without altering canonical reports, pass both `--db=<path>` and
+`--output=<directory>`.
+Do not infer workflow transitions from a test sweep. Test outcomes are observations, not lifecycle
 transitions or proof of feature acceptance.
 
 ## Lifecycle
