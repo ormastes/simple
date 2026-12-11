@@ -1,0 +1,84 @@
+# @req REQ-PARSER-ERR-RECOVERY
+# Common-mistake hints are consulted on the parser's ERROR path only, and the
+# three ambiguous token rules are gated so a hint can never flag valid code.
+# Bug row: parser_recovery_detect_common_mistake_uncalled_false_positives_2026_12_11.
+use std.spec
+use compiler.frontend.core.{parse_module_silent}
+use compiler.frontend.core.parser.{par_had_error_mirror_clear, parser_get_error_records}
+use compiler.frontend.core.common_mistake.{CommonMistake, MistakeContext, mistake_context_none,
+    detect_common_mistake, common_mistake_error_hint}
+
+fn ctx(after_next: text, in_params: bool, after_decl: bool) -> MistakeContext:
+    MistakeContext(after_next_lexeme: after_next, in_param_list: in_params, after_decl_name: after_decl)
+
+fn is_mistake(found: CommonMistake?, want: CommonMistake) -> bool:
+    if val m = found:
+        return m == want
+    false
+
+fn first_error(source: text) -> text:
+    par_had_error_mirror_clear()
+    parse_module_silent(source, "common_mistake_hint.spl")
+    val records = parser_get_error_records()
+    if records.len() == 0:
+        return ""
+    records[0].message
+
+fn error_count(source: text) -> i64:
+    par_had_error_mirror_clear()
+    parse_module_silent(source, "common_mistake_valid.spl")
+    parser_get_error_records().len()
+
+describe "common mistake gates":
+    it "flags explicit self only inside a parameter list":
+        expect(detect_common_mistake("self", "Identifier", "LParen", Some(")"), Some("RParen"), ctx(":", false, false)).is_none()).to_equal(true)
+        expect(is_mistake(detect_common_mistake("self", "Identifier", "LParen", Some(")"), Some("RParen"), ctx("->", true, false)), CommonMistake.ExplicitSelf)).to_equal(true)
+
+    it "never flags postfix unwrap as a Rust macro":
+        expect(detect_common_mistake("opt", "Identifier", "Indent", Some("!"), Some("Bang"), ctx(".", false, false)).is_none()).to_equal(true)
+        expect(detect_common_mistake("opt", "Identifier", "LParen", Some("!"), Some("Bang"), ctx(")", false, false)).is_none()).to_equal(true)
+        expect(is_mistake(detect_common_mistake("println", "Identifier", "Indent", Some("!"), Some("Bang"), ctx("(", false, false)), CommonMistake.RustMacro)).to_equal(true)
+        expect(is_mistake(detect_common_mistake("vec", "Identifier", "Assign", Some("!"), Some("Bang"), ctx("[", false, false)), CommonMistake.RustMacro)).to_equal(true)
+
+    it "flags [T] generics only after a declaration name with a closing key":
+        expect(detect_common_mistake("[", "LBracket", "Identifier", Some("MAX"), Some("Identifier"), ctx("]", false, false)).is_none()).to_equal(true)
+        expect(detect_common_mistake("[", "LBracket", "Identifier", Some("N"), Some("Identifier"), ctx("]", false, false)).is_none()).to_equal(true)
+        expect(detect_common_mistake("[", "LBracket", "Identifier", Some("Color"), Some("Identifier"), ctx(".", true, true)).is_none()).to_equal(true)
+        expect(detect_common_mistake("[", "LBracket", "Identifier", Some("T"), Some("Identifier"), ctx("]", false, false)).is_none()).to_equal(true)
+        expect(is_mistake(detect_common_mistake("[", "LBracket", "Identifier", Some("T"), Some("Identifier"), ctx("]", false, true)), CommonMistake.WrongBrackets)).to_equal(true)
+        expect(is_mistake(detect_common_mistake("[", "LBracket", "Identifier", Some("K"), Some("Identifier"), ctx(",", false, true)), CommonMistake.WrongBrackets)).to_equal(true)
+
+    it "stays silent for gated rules without context":
+        expect(detect_common_mistake("self", "Identifier", "LParen", Some(")"), Some("RParen"), mistake_context_none()).is_none()).to_equal(true)
+        expect(detect_common_mistake("println", "Identifier", "Indent", Some("!"), Some("Bang"), mistake_context_none()).is_none()).to_equal(true)
+
+describe "error-path hint builder":
+    it "derives the parameter-list context from the preceding source":
+        expect(common_mistake_error_hint("fn area(", "self", "Identifier", ")", "RParen", "->")).to_contain("implicit")
+        expect(common_mistake_error_hint("me grow<T>(\n    ", "self", "Identifier", ",", "Comma", "x")).to_contain("implicit")
+        expect(common_mistake_error_hint("fn f():\n    g(", "self", "Identifier", ")", "RParen", "")).to_equal("")
+
+    it "derives the declaration context from the preceding source":
+        expect(common_mistake_error_hint("struct Foo", "[", "LBracket", "T", "Identifier", "]")).to_contain("<>")
+        expect(common_mistake_error_hint("    val y = xs", "[", "LBracket", "N", "Identifier", "]")).to_equal("")
+        expect(common_mistake_error_hint("    val y = counts", "[", "LBracket", "Color", "Identifier", ".")).to_equal("")
+
+    it "returns one line":
+        val hint = common_mistake_error_hint("", "def", "Identifier", "add", "Identifier", "(")
+        expect(hint).to_contain("hint:")
+        expect(hint.contains("\n")).to_equal(false)
+
+describe "parser error path":
+    it "appends a hint to the first error when the error token is a mistake":
+        expect(first_error("fn f():\n    val x = foo::<i64>(1)\n")).to_contain("hint: Use <T> directly, not ::<T>.")
+
+    it "leaves an error without a matching mistake unchanged":
+        expect(first_error("fn f():\n    val x = (1, 2\n").contains("hint:")).to_equal(false)
+
+    it "never reports anything for the six valid false-positive shapes":
+        expect(error_count("fn g(x: i64) -> i64:\n    x\nclass P:\n    v: i64\n    fn h() -> i64:\n        g(self.v)\n")).to_equal(0)
+        expect(error_count("struct S:\n    field: i64\nfn f(opt: S?) -> i64:\n    opt!.field\n")).to_equal(0)
+        expect(error_count("val MAX = 1\nfn f(arr: [i64]) -> i64:\n    arr[MAX]\n")).to_equal(0)
+        expect(error_count("val N = 0\nfn f(xs: [i64]) -> i64:\n    xs[N]\n")).to_equal(0)
+        expect(error_count("enum Color:\n    Red\nfn f(counts: Dict<Color, i64>) -> i64:\n    counts[Color.Red]\n")).to_equal(0)
+        expect(error_count("fn f(List: [i64], T: i64) -> i64:\n    List[T]\n")).to_equal(0)
