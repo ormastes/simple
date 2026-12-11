@@ -1365,3 +1365,10 @@ skia (`font_renderer` 3, `image_decode` -> `svg_render`).
 is deleted: after `baremetal/mod` dropped its unused import nothing imports the
 file or names `DapCommAdapter`, and its own import (`app.dap.nogc_sync_mut.adapter`)
 names a module that does not exist.
+
+**Stage 1 rendering dependencies, 2026-12-11.** The media unit owns SVG
+decoding, CPU rasterization, and the pixel, color and geometry types used by
+those operations. The UI toolkit owns text shaping and OpenType layout beside
+its font renderer. Skia imports both sets of primitives through their existing
+module paths. These assignments remove four back edges. The 13 remaining rows
+come from Windows admission and file or runtime imports.
