@@ -386,3 +386,20 @@ rerun of previously green release-product or full owner checks.
 Astra independently compared the old and new registers: only the five named
 TODO IDs leave the set; only the three named bugs change queue; the 12
 terminal claim-shape IDs create no assignments. No review blocker found.
+
+### P1 triage follow-up at `f1f140c9d10f`
+
+- `windows_redirected_stack_marker_inheritance_2026_12_01`: implemented
+  source fix and exact three-case spec still present; historical live 3/3 is
+  report evidence only. Move from open triage to `verification_pending`
+  with the current source-matched admitted Windows runner criterion and
+  a `waiting_verify` claim. Historical stack-overflow causality remains a
+  separate unknown. No terminal count reduction; Astra concurs.
+- `prepush_hook_unpassable_native_build_oom_2026-08-17`: normal work-branch
+  push evidence refutes the old universal push-blocking description. The
+  old native gate still exists but is not named in mandatory wiring; do not
+  infer native-build verification or obsolete retirement from that fact.
+  Keep open under native-build/guard-wiring acceptance. Both reports were
+  updated with the remaining exact criteria; the earlier pinned register
+  is preserved as historical evidence.
+Candidate owner-shard check: `bug-db-shard.shs check` exit 0, 2,197 shards, 0 offenders, merged IDs unique.
