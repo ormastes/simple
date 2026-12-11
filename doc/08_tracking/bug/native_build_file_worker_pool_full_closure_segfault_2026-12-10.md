@@ -81,3 +81,42 @@ COW fork-worker work `715f59c461f`/`77dcaf5c2ee` and the admission hardening
 - Check whether `orphan_picks=67` replay (a worker picking up 67 orphaned
   claims from a dead sibling) dereferences a sealed/terminalized claim — the
   recovery path in `driver_hir_recovery.spl` is a natural crash candidate.
+
+## Follow-up 2026-12-11: reproduces in-process, with fault address
+
+1. **Not fork/worker-specific.** The builder2-built diagnostic P4b release
+   compiler (`handlink-rel12-p4b/simple`, sha256 prefix `83cbc9d14b6e6f11`,
+   1569/1569 objects compiled in 2h57m under a 100G scope with
+   `SIMPLE_MIR_SHARD_COUNT=1` + 64G tree budget, hand-linked past builder2's
+   stale Stage-4 provider list) crashes on a 190-module closure even with no
+   worker processes at all:
+   `--threads 1 SIMPLE_MIR_SHARDING=0 SIMPLE_FILE_WORKERS=0` (24G scope) on
+   `test/02_integration/lib/container/oci_scripted_churn_collector_spec.spl`
+   (190 modules / 424 files) dies in `phase=parse`:
+   `[simple-runtime][error] rejected invalid array handle before dereference;
+   probable compiler/FFI ABI mismatch (value_bits=0x0000c2e92681cd81)` ->
+   `SIGSEGV at 0x13888 (si_code=1: address not mapped)` (exit 139).
+   A 1-file hello closure still compiles and runs (`P4B-HELLO-OK`).
+2. **Official diagnostic verify chain (`p4b-official-20261210-234832-`):**
+   `--version`, hello, and `agent_cli_spec` pass; all native-compiling specs
+   (`optional_interpolation_render`, `if_val_payload_interp_type`,
+   `optional_for_and_generic_class_arg`, `agent_placement`,
+   `agent_legacy_refusal`, `agent_run_plan_v1`,
+   `controller_agent_pane_author_v4`, `container_execution_v2`,
+   `caret_orchestrator_container_agy_acceptance`,
+   `caret_orchestrator_container_agy_linux_acceptance`) fail with the same
+   `invalid array handle` -> exit 139 child crash. `caretcli` pinned exits 1;
+   SSH qualification fails rebuilding its peer (`file-worker pool recorded no
+   MIR module verdict exit=1`). `container_exec_v3`, `container_exec_installed_v3`
+   and `container_primary_attach_v1` return rc=5 on the verify harness's 8G
+   scope cap (16G requested), not a product verdict.
+3. **CI RC74 compiler tested (`rc-1.0.0-rc.74-linux-aarch64`, phase3b sha256
+   `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857` @
+   `da3618d33f3`):** predates both `fb146c97b24` and `27815d2b318`. Clears
+   HIR admission on the 190-module churn closure, then fails phase 3 with
+   `[hir-cache] store failed at write .../*.parser-v4.hir` (Dec-2 cache writer
+   vs the reltip11 snapshot), so it cannot build the newer tree either.
+4. **Stage-5 note:** 8/9 Stage-5 tools built cleanly with builder2. Only
+   `simple_build_runner` failed, on an unrelated short-borrow diagnostic in
+   `src/compiler/80.driver/cache/cas/verified_cas_store.spl:799` (tracked in
+   `todo_db.sdn`).
