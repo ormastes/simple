@@ -419,6 +419,83 @@ pub(crate) fn handle_float_method_values(f: f64, method: &str, args: &[Value]) -
     Ok(Some(result))
 }
 
+/// `f32` twin of [`handle_float_method_values`]: the result is always
+/// narrowed back to `Value::Float32`. Like the native `f32` math lowering
+/// (`codegen/instr/methods.rs`), inexact ops (`sqrt`, `sin`, `pow`, ...) run
+/// through the `f64` libm entry and demote to `f32`, so interpreter and JIT
+/// agree bit-for-bit.
+pub(crate) fn handle_float32_method_values(f: f32, method: &str, args: &[Value]) -> Result<Option<Value>, CompileError> {
+    let d = f as f64;
+    let arg_f64 = |i: usize, default: f64| args.get(i).and_then(|v| v.as_float().ok()).unwrap_or(default);
+    let narrowed = match method {
+        "sqrt" => d.sqrt(),
+        "cbrt" => d.cbrt(),
+        "exp" => d.exp(),
+        "exp2" => d.exp2(),
+        "ln" => d.ln(),
+        "log2" => d.log2(),
+        "log10" => d.log10(),
+        "sin" => d.sin(),
+        "cos" => d.cos(),
+        "tan" => d.tan(),
+        "asin" => d.asin(),
+        "acos" => d.acos(),
+        "atan" => d.atan(),
+        "sinh" => d.sinh(),
+        "cosh" => d.cosh(),
+        "tanh" => d.tanh(),
+        "pow" | "powf" => d.powf(arg_f64(0, 1.0)),
+        "powi" => d.powi(args.first().and_then(|v| v.as_int().ok()).unwrap_or(1) as i32),
+        "log" => d.log(arg_f64(0, std::f64::consts::E)),
+        "atan2" => d.atan2(arg_f64(0, 1.0)),
+        "hypot" => d.hypot(arg_f64(0, 0.0)),
+        "to_degrees" => d.to_degrees(),
+        "to_radians" => d.to_radians(),
+        "round_to" => {
+            let places = args.first().and_then(|v| v.as_int().ok()).unwrap_or(0) as i32;
+            let multiplier = 10f64.powi(places);
+            (d * multiplier).round() / multiplier
+        }
+        "fdiv" => {
+            let divisor = arg_f64(0, 1.0);
+            if divisor == 0.0 {
+                return Err(CompileError::Runtime("division by zero in fdiv".to_string()));
+            }
+            (d / divisor).floor()
+        }
+        _ => {
+            return Ok(handle_float_method_values(d, method, args)?.map(|v| match v {
+                Value::Float(x) => Value::Float32(x as f32),
+                other => other,
+            }));
+        }
+    };
+    Ok(Some(Value::Float32(narrowed as f32)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_float32_methods(
+    f: f32,
+    method: &str,
+    args: &[Argument],
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Option<Value>, CompileError> {
+    let arity = match method {
+        "clamp" => 2,
+        "min" | "max" | "pow" | "powf" | "powi" | "log" | "atan2" | "hypot" | "round_to" | "fdiv" => 1,
+        _ => 0,
+    };
+    let mut evaluated = Vec::with_capacity(arity);
+    for arg in args.iter().take(arity) {
+        evaluated.push(evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)?);
+    }
+    handle_float32_method_values(f, method, &evaluated)
+}
+
 /// Handle Float methods
 #[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
 pub fn handle_float_methods(

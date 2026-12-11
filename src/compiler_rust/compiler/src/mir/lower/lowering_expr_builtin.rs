@@ -632,11 +632,11 @@ impl<'a> MirLowerer<'a> {
             // survives (i64::MAX -> -1, 2^62 -> 0). Same reasoning as the
             // print-arg bypass below; see
             // doc/08_tracking/bug/stress_f02_i64_boxing_truncation_2026-07-17.md.
-            if arg.ty == TypeId::U64 || arg.ty == TypeId::I64 {
-                let raw_fn = if arg.ty == TypeId::U64 {
-                    "rt_raw_u64_to_string"
-                } else {
-                    "rt_raw_i64_to_string"
+            if matches!(arg.ty, TypeId::U64 | TypeId::I64 | TypeId::F32) {
+                let raw_fn = match arg.ty {
+                    TypeId::U64 => "rt_raw_u64_to_string",
+                    TypeId::F32 => "rt_raw_f32_to_string",
+                    _ => "rt_raw_i64_to_string",
                 };
                 return self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
@@ -686,7 +686,7 @@ impl<'a> MirLowerer<'a> {
                     | TypeId::U32
                     | TypeId::U64
             );
-            let needs_float_boxing = matches!(arg.ty, TypeId::F32 | TypeId::F64);
+            let needs_float_boxing = arg.ty == TypeId::F64;
             let needs_bool_boxing = arg.ty == TypeId::BOOL;
 
             return self.with_func(|func, current_block| {
@@ -811,11 +811,12 @@ impl<'a> MirLowerer<'a> {
                 // doc/08_tracking/bug/stress_f02_i64_boxing_truncation_2026-07-17.md).
                 // u64 already routes around this via rt_raw_u64_to_string;
                 // I64 needs the signed counterpart for the same reason.
-                if arg.ty == TypeId::U64 || arg.ty == TypeId::I64 {
-                    let raw_to_string_fn = if arg.ty == TypeId::U64 {
-                        "rt_raw_u64_to_string"
-                    } else {
-                        "rt_raw_i64_to_string"
+                // F32 routes via rt_raw_f32_to_string for shortest f32 digits.
+                if matches!(arg.ty, TypeId::U64 | TypeId::I64 | TypeId::F32) {
+                    let raw_to_string_fn = match arg.ty {
+                        TypeId::U64 => "rt_raw_u64_to_string",
+                        TypeId::F32 => "rt_raw_f32_to_string",
+                        _ => "rt_raw_i64_to_string",
                     };
                     let stringified = self.with_func(|func, current_block| {
                         let stringified = func.new_vreg();
@@ -914,7 +915,7 @@ impl<'a> MirLowerer<'a> {
                     arg.ty,
                     TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::U8 | TypeId::U16 | TypeId::U32
                 );
-                let needs_float_boxing = matches!(arg.ty, TypeId::F32 | TypeId::F64);
+                let needs_float_boxing = arg.ty == TypeId::F64;
                 let needs_bool_boxing = arg.ty == TypeId::BOOL;
                 if needs_int_boxing || needs_float_boxing || needs_bool_boxing {
                     let boxed = if needs_bool_boxing {

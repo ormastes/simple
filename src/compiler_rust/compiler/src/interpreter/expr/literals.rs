@@ -85,7 +85,10 @@ pub(super) fn eval_literal_expr(
             },
             _ => Value::Int(*value),
         })),
-        Expr::Float(value) => Ok(Some(Value::Float(*value))),
+        Expr::Float(value) => Ok(Some(match super::super::current_expected_target_type() {
+            Some(simple_parser::ast::Type::Simple(ref name)) if name == "f32" => Value::Float32(*value as f32),
+            _ => Value::Float(*value),
+        })),
         Expr::TypedFloat(value, suffix) => Ok(Some(match suffix {
             NumericSuffix::Unit(unit_name) => {
                 // Create a Unit value for unit-suffixed floats, with SI prefix support

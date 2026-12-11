@@ -69,7 +69,8 @@ fn assert_only_temporaries(drops: &[Option<String>]) {
             | Some("rt_value_to_string")
             | Some("rt_value_format_string")
             | Some("rt_raw_i64_to_string")
-            | Some("rt_raw_u64_to_string") => {}
+            | Some("rt_raw_u64_to_string")
+            | Some("rt_raw_f32_to_string") => {}
             other => panic!("dropped a non-temporary string (producer {other:?}); drops = {drops:?}"),
         }
     }
@@ -82,7 +83,10 @@ fn count(drops: &[Option<String>], name: &str) -> usize {
 /// Drops of a scalar-to-text conversion result, whichever runtime entry
 /// point the lowering picked for it.
 fn conversions(drops: &[Option<String>]) -> usize {
-    count(drops, "rt_value_to_string") + count(drops, "rt_raw_i64_to_string") + count(drops, "rt_raw_u64_to_string")
+    count(drops, "rt_value_to_string")
+        + count(drops, "rt_raw_i64_to_string")
+        + count(drops, "rt_raw_u64_to_string")
+        + count(drops, "rt_raw_f32_to_string")
 }
 
 #[test]
@@ -100,6 +104,18 @@ fn aot_interpolation_with_format_spec_drops_conversion() {
     let drops = string_drops(&mir, "f");
     assert_only_temporaries(&drops);
     assert_eq!(count(&drops, "rt_value_format_string"), 1, "drops = {drops:?}");
+}
+
+#[test]
+fn f32_interpolation_drops_f32_conversion_and_concat() {
+    for jit in [false, true] {
+        let mir = lower("fn f(x: f32) -> text:\n    \"v={x}!\"\n", jit);
+        let drops = string_drops(&mir, "f");
+        assert_only_temporaries(&drops);
+        assert_eq!(count(&drops, "rt_raw_f32_to_string"), 1, "jit={jit}: drops = {drops:?}");
+        assert_eq!(count(&drops, "rt_value_to_string"), 0, "jit={jit}: drops = {drops:?}");
+        assert_eq!(count(&drops, "rt_string_concat"), 1, "jit={jit}: drops = {drops:?}");
+    }
 }
 
 #[test]

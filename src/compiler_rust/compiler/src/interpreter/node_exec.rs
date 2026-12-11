@@ -39,6 +39,8 @@ use simple_runtime::debug;
 ///   0..=255, becomes packed `Value::ByteArray` storage, so the binding has
 ///   the contiguous bytes `rt_array_data_ptr` needs. Element reads yield `u8`,
 ///   which is the declared element type.
+/// - `f32` / `f64`: integers widen to the declared float width, and an `f32`
+///   slot narrows a `Value::Float` to `Value::Float32`.
 ///
 /// Every interpreter binding site with a declared type uses this: local and
 /// module-level `val`/`var`, `const`, `static`, and declared function returns
@@ -69,16 +71,10 @@ pub(crate) fn coerce_to_declared_type(value: Value, ty: Option<&Type>) -> Value 
             Value::Enum { enum_name, variant, .. } if enum_name == "Option" => Value::Bool(variant == "Some"),
             _ => value,
         },
-        // Integer -> float widening for a float-declared binding/parameter
+        // Integer -> float widening and f64 -> f32 narrowing for a
+        // float-declared binding/parameter
         // (bug: seed_constructor_static_method_no_literal_coercion_2026-07-20).
-        Some(Type::Simple(name)) if name == "f64" && matches!(value, Value::Int(_)) => match value {
-            Value::Int(i) => Value::Float(i as f64),
-            other => other,
-        },
-        Some(Type::Simple(name)) if name == "f32" && matches!(value, Value::Int(_)) => match value {
-            Value::Int(i) => Value::Float32(i as f32),
-            other => other,
-        },
+        Some(Type::Simple(name)) if name == "f64" || name == "f32" => coerce_to_declared_float(value, ty),
         // A `:symbol` bound into a `text` slot becomes its bare text (the same
         // spelling `.to_text()` produces), so `method_missing(name: text, ...)`
         // interpolates `name` without a leading `:`.
@@ -190,6 +186,25 @@ pub(crate) fn coerce_to_declared_signed(value: Value, type_name: &str) -> Value 
     })
 }
 
+/// Float half of [`coerce_to_declared_type`]: an `f32`-declared slot narrows a
+/// `Value::Float` (e.g. an untyped literal or an `f64` intermediate) to
+/// `Value::Float32`, and an `f64`-declared slot widens `Value::Float32`.
+pub(crate) fn coerce_to_declared_float(value: Value, ty: Option<&Type>) -> Value {
+    match ty {
+        Some(Type::Simple(name)) if name == "f32" => match value {
+            Value::Int(i) => Value::Float32(i as f32),
+            Value::Float(f) => Value::Float32(f as f32),
+            other => other,
+        },
+        Some(Type::Simple(name)) if name == "f64" => match value {
+            Value::Int(i) => Value::Float(i as f64),
+            Value::Float32(f) => Value::Float(f as f64),
+            other => other,
+        },
+        _ => value,
+    }
+}
+
 pub(crate) fn coerce_to_declared_unsigned(value: Value, ty: Option<&Type>) -> Value {
     let Some(Type::Simple(type_name)) = ty else {
         return value;
@@ -273,7 +288,10 @@ pub(crate) fn coerce_to_declared_field(
 /// (construction, where the picked `ClassDef` may be a same-name overload).
 pub(crate) fn coerce_to_declared_field_of(class_def: &ClassDef, field: &str, value: Value) -> Value {
     match class_def.fields.iter().find(|f| f.name == field) {
-        Some(decl) => coerce_to_declared_unsigned(value, Some(&decl.ty)),
+        Some(decl) => {
+            let value = coerce_to_declared_unsigned(value, Some(&decl.ty));
+            coerce_to_declared_float(value, Some(&decl.ty))
+        }
         None => value,
     }
 }
@@ -328,7 +346,10 @@ fn coerce_store_at_field_place(
         return value;
     };
     match class_def.fields.iter().find(|f| &f.name == field).map(|f| &f.ty) {
-        Some(Type::Array { element: elem, .. }) => coerce_to_declared_unsigned(value, Some(elem.as_ref())),
+        Some(Type::Array { element: elem, .. }) => {
+            let value = coerce_to_declared_unsigned(value, Some(elem.as_ref()));
+            coerce_to_declared_float(value, Some(elem.as_ref()))
+        }
         _ => value,
     }
 }
@@ -1003,7 +1024,7 @@ pub(crate) fn exec_node(
                             }
                         }
                     }
-                    _ => value,
+                    _ => coerce_let_value(value, type_annotation, let_stmt.value.as_ref()),
                 };
 
                 // Coerce to TraitObject if type annotation is `dyn Trait`
@@ -1944,8 +1965,14 @@ pub(crate) fn exec_assignment(
         }
 
         // Handle method calls on objects - need to persist mutations to self
-        let (value, update) =
-            handle_method_call_with_self_update(&assign.value, env, functions, classes, enums, impl_methods)?;
+        let declared_f32_ty = env
+            .is_declared_f32(name)
+            .then(|| Type::Simple("f32".to_string()));
+        let (value, update) = {
+            let _expected_guard = super::push_expected_target_type(declared_f32_ty.clone());
+            handle_method_call_with_self_update(&assign.value, env, functions, classes, enums, impl_methods)?
+        };
+        let value = coerce_to_declared_float(value, declared_f32_ty.as_ref());
         // Apply side effects from 'me' methods to the receiver object
         // But always do the explicit assignment - the user's assignment takes precedence
         if let Some((ref obj_name, ref new_self)) = update {
@@ -3545,9 +3572,15 @@ pub(crate) fn exec_augmented_assignment(
         }
 
         // Evaluate the RHS (unless the string fast path already did it)
+        let declared_f32_ty = env
+            .is_declared_f32(name)
+            .then(|| Type::Simple("f32".to_string()));
         let mut rhs_value = match pre_evaluated_rhs {
             Some(v) => v,
-            None => evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?,
+            None => {
+                let _expected_guard = super::push_expected_target_type(declared_f32_ty.clone());
+                evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?
+            }
         };
 
         // If suspension, await the value
@@ -3586,6 +3619,7 @@ pub(crate) fn exec_augmented_assignment(
             // Simple ~= assignment
             rhs_value
         };
+        let new_value = coerce_to_declared_float(new_value, declared_f32_ty.as_ref());
 
         // A non-local name that lives in MODULE_GLOBALS (every top-level `var`)
         // is read back from there (expr/literals.rs), so sync it like the plain

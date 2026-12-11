@@ -1393,7 +1393,7 @@ pub struct CowEnv {
     /// loop body's `val x: i64?` every iteration) allocates nothing (todo
     /// 896). i64 is never recorded. A `T?` /
     /// `Option<T>` binding records [`DECLARED_OPTIONAL`] here instead of a
-    /// width.
+    /// width, and an `f32` binding records [`DECLARED_F32`].
     ///
     /// INVARIANT: an entry belongs to exactly one binding of the name. Every
     /// binder that introduces the name — `mark_local` (frame locals, function
@@ -1441,6 +1441,11 @@ pub struct BlockEnumCell {
 /// 8/16/32). It shares the table so it gets the same one-entry-per-binding
 /// clear/shadow/restore discipline; [`CowEnv::declared_int_width`] hides it.
 pub const DECLARED_OPTIONAL: u8 = 0;
+
+/// Entry of [`CowEnv::declared_int_widths`] marking a binding declared `f32`,
+/// so reassigning an untyped float expression (`x = x + 0.05`) narrows back to
+/// `Value::Float32` like the native store. Hidden by [`CowEnv::declared_int_width`].
+pub const DECLARED_F32: u8 = 33;
 
 /// Entry of [`DeclaredWidths::entries`] for a name that currently has no
 /// declared mark. Clearing keeps the slot (and its interned key) instead of
@@ -1760,11 +1765,14 @@ impl CowEnv {
     }
 
     /// The `declared_int_widths` entry a binding declared with `ty` records:
-    /// its narrow signed width, or [`DECLARED_OPTIONAL`] for `T?` /
-    /// `Option<T>`, else `None`.
+    /// its narrow signed width, [`DECLARED_OPTIONAL`] for `T?` / `Option<T>`,
+    /// [`DECLARED_F32`] for `f32`, else `None`.
     pub fn declared_binding_mark_of(ty: Option<&simple_parser::ast::Type>) -> Option<u8> {
         if Self::is_optional_type(ty) {
             return Some(DECLARED_OPTIONAL);
+        }
+        if matches!(ty, Some(simple_parser::ast::Type::Simple(name)) if name == "f32") {
+            return Some(DECLARED_F32);
         }
         Self::narrow_signed_width_of(ty)
     }
@@ -1812,7 +1820,14 @@ impl CowEnv {
         self.declared_int_widths
             .as_ref()?
             .live(name)
-            .filter(|w| *w != DECLARED_OPTIONAL)
+            .filter(|w| *w != DECLARED_OPTIONAL && *w != DECLARED_F32)
+    }
+
+    /// True when the frame-local `name` was declared `f32`.
+    pub fn is_declared_f32(&self, name: &str) -> bool {
+        self.declared_int_widths
+            .as_ref()
+            .is_some_and(|dw| dw.live(name) == Some(DECLARED_F32))
     }
 
     /// Block entry for `name`: stash the enclosing scope's width (if any) so

@@ -906,6 +906,8 @@ impl<'a> MirLowerer<'a> {
         }
 
         // U64 must not go through BoxInt (sign issues); use the raw helper.
+        // F32 uses `rt_raw_f32_to_string` so it renders shortest f32 digits
+        // rather than the f64-widened double's digits.
         //
         // I64 must not either, for the SAME reason and via the signed
         // counterpart: BoxInt packs the payload as `(value << 3) | TAG_INT`,
@@ -920,11 +922,11 @@ impl<'a> MirLowerer<'a> {
         // exceed the 61-bit payload and stay on the BoxInt path.
         // See doc/08_tracking/bug/stress_f02_i64_boxing_truncation_2026-07-17.md
         // and doc/08_tracking/bug/stage3_numeric_interpolation_slot_corruption_2026-08-13.md.
-        if ty == TypeId::U64 || ty == TypeId::I64 {
-            let raw_fn = if ty == TypeId::U64 {
-                "rt_raw_u64_to_string"
-            } else {
-                "rt_raw_i64_to_string"
+        if matches!(ty, TypeId::U64 | TypeId::I64 | TypeId::F32) {
+            let raw_fn = match ty {
+                TypeId::U64 => "rt_raw_u64_to_string",
+                TypeId::F32 => "rt_raw_f32_to_string",
+                _ => "rt_raw_i64_to_string",
             };
             return self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
@@ -951,7 +953,7 @@ impl<'a> MirLowerer<'a> {
                         });
                     boxed
                 }
-                TypeId::F32 | TypeId::F64 => {
+                TypeId::F64 => {
                     let boxed = func.new_vreg();
                     func.block_mut(current_block)
                         .unwrap()

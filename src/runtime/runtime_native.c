@@ -7658,6 +7658,50 @@ int64_t rt_slice_text_bytes(int64_t value, int64_t start, int64_t end, int64_t s
     return rt_string_new((const uint8_t*)s->data + begin, (uint64_t)(finish - begin));
 }
 
+/* Todo 1125: rt_slice_text_bytes twin that never returns its string receiver
+ * (not even for a whole-string substring(0)), so the JIT release lane can own
+ * and release the result. Twin of Rust rt_string_slice_fresh. */
+int64_t rt_string_slice_fresh(int64_t value, int64_t start, int64_t end, int64_t step) {
+    RtCoreString* s = rt_core_as_string_or_data(value);
+    if (!s || step != 1) return rt_slice_text_bytes(value, start, end, step);
+    int64_t len = (int64_t)s->len;
+    int64_t finish = end < 0 ? 0 : (end > len ? len : end);
+    int64_t begin = start < 0 ? 0 : (start > finish ? finish : start);
+    if (begin >= finish) return rt_string_new((const uint8_t*)s->data, 0);
+    if (rt_text_slice_audit_level() != 0) {
+        rt_text_slice_audit_note(RT_TEXT_SLICE_SITE_RT_SLICE_C, "rt_string_slice_fresh_c",
+                                 begin, finish,
+                                 (const uint8_t*)s->data, (uint64_t)len,
+                                 (const uint8_t*)s->data + begin,
+                                 (uint64_t)(finish - begin));
+    }
+    return rt_string_new((const uint8_t*)s->data + begin, (uint64_t)(finish - begin));
+}
+
+/* Todo 1125: non-overlapping occurrence count of delimiter in value without
+ * allocating rt_string_split's parts array. Twin of Rust rt_string_count. */
+int64_t rt_string_count(int64_t value, int64_t delimiter) {
+    const char* s_data;
+    size_t s_len;
+    const char* d_data;
+    size_t d_len;
+    if (!rt_string_bytes_fast(value, &s_data, &s_len) ||
+            !rt_string_bytes_fast(delimiter, &d_data, &d_len)) {
+        return 0;
+    }
+    if (d_len == 0) return rt_string_char_count(value);
+    int64_t count = 0;
+    for (uint64_t i = 0; i + (uint64_t)d_len <= (uint64_t)s_len;) {
+        if (memcmp(s_data + i, d_data, d_len) == 0) {
+            count++;
+            i += (uint64_t)d_len;
+        } else {
+            i++;
+        }
+    }
+    return count;
+}
+
 int64_t rt_string_starts_with(int64_t value, int64_t prefix) {
     const char* p;
     size_t prefix_len;

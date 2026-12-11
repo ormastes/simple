@@ -270,7 +270,7 @@ const LANGUAGE_RUNTIME: &[&str] = &[
     "rt_math_sin", "rt_math_sinh", "rt_math_sqrt", "rt_math_tan", "rt_math_tanh", "rt_math_trunc", "rt_native_cmp",
     "rt_native_eq", "rt_native_neq", "rt_opt_bool_to_string", "rt_opt_f64_to_string", "rt_opt_f64_value_to_string",
     "rt_opt_i64_to_string", "rt_option_float_bits", "rt_option_float_pack", "rt_option_float_tag", "rt_option_float_tagged", "rt_option_map",
-    "rt_opt_value_to_string", "rt_pool_safepoint", "rt_range_inclusive", "rt_raw_i64_to_string", "rt_slice",
+    "rt_opt_value_to_string", "rt_pool_safepoint", "rt_range_inclusive", "rt_raw_f32_to_string", "rt_raw_i64_to_string", "rt_slice",
     "rt_slice_text_bytes", "rt_string_builder_finish", "rt_string_builder_free", "rt_string_builder_len",
     "rt_string_builder_new", "rt_string_builder_push", "rt_string_byte_at", "rt_string_bytes", "rt_string_capitalize",
     "rt_string_center", "rt_string_char_at", "rt_string_char_code_at", "rt_string_char_count", "rt_string_chars",

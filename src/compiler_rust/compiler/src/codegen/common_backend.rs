@@ -934,6 +934,10 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             // straight from codegen.
             | "rt_closure_release_fresh"
             | "rt_closure_unscoped"
+            // Todo 1124: raw fast-path direct blocks of `compile_indirect_call`
+            // take their unscoped token at the call door and release it after
+            // the raw body returns, straight from codegen.
+            | "rt_float_unscoped_token"
             // Runtime-facing closure convention (2026-08-21): ClosureCreate now
             // allocates a real `HeapObjectType::Closure` via rt_closure_new and
             // seats its captures with rt_closure_set_capture; the outlined body

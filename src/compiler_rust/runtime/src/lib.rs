@@ -187,6 +187,13 @@ static SIMPLE_KEEP_RT_RAW_U64_TO_STRING: extern "C" fn(i64) -> RuntimeValue = va
 static SIMPLE_KEEP_RT_RAW_F32_TO_STRING: extern "C" fn(f64) -> RuntimeValue = value::rt_raw_f32_to_string;
 #[cfg(feature = "runtime-symbol-table")]
 #[used]
+static SIMPLE_KEEP_RT_STRING_SLICE_FRESH: extern "C" fn(RuntimeValue, i64, i64, i64) -> RuntimeValue =
+    value::rt_string_slice_fresh;
+#[cfg(feature = "runtime-symbol-table")]
+#[used]
+static SIMPLE_KEEP_RT_STRING_COUNT: extern "C" fn(RuntimeValue, RuntimeValue) -> i64 = value::rt_string_count;
+#[cfg(feature = "runtime-symbol-table")]
+#[used]
 static SIMPLE_KEEP_RT_RAW_I64_TO_STRING: extern "C" fn(i64) -> RuntimeValue = value::rt_raw_i64_to_string;
 #[cfg(feature = "runtime-symbol-table")]
 #[used]
@@ -1185,6 +1192,8 @@ pub use value::{
     rt_shared_release,
     rt_slice,
     rt_slice_text_bytes,
+    rt_string_count,
+    rt_string_slice_fresh,
     // String operations
     rt_any_add,
     rt_tagged_add,
