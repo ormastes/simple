@@ -4711,7 +4711,7 @@ impl Lowerer {
             let closure_sig = self.lambda_closure_signature(value, ctx);
             let value_ty = closure_sig.or(global_ty).unwrap_or(value.ty);
             let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
-            self.reject_unproven_array_result(slot_ty, value_ty, value, ctx)?;
+            self.check_callable_arrays(slot_ty, value_ty, value, ctx)?;
             self.reject_closure_early_return_mismatch(slot_ty, value, &format!("`{name}`"), ctx)?;
             if self.fn_types_equal(slot_ty, value_ty) {
                 return Ok(());

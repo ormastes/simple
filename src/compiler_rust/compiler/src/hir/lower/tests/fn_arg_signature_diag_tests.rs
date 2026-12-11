@@ -472,3 +472,11 @@ fn mixed_array_results_do_not_acquire_the_first_elements_signature() {
     let alias = "fn mk(x: f64):\n    \"a\"\nfn main() -> i64:\n    val f = mk\n    val g: fn(f64) -> f64 = f\n    0\n";
     assert!(lower_err(alias).contains("E1003"));
 }
+
+#[test]
+fn unsized_inferred_result_cannot_satisfy_a_fixed_array_length() {
+    let src = "fn forward(values: [f64]):\n    values\nfn main() -> i64:\n    var pick: fn([f64]) -> [f64; 2] = \\a: [1.5, 2.5]\n    pick = forward\n    0\n";
+    assert!(lower_err(src).contains("E1003"));
+    let narrow = "fn narrow(values: [f64; 2]):\n    values.len()\nfn main() -> i64:\n    var pick: fn([f64]) -> i64 = \\a: a.len()\n    pick = narrow\n    0\n";
+    assert!(lower_err(narrow).contains("E1003"));
+}

@@ -421,11 +421,7 @@ impl Lowerer {
         if Self::is_int_type(slot) && Self::is_int_type(ty) {
             return Self::int_result_widens(ty, slot);
         }
-        let mut visited = std::collections::HashSet::new();
-        slot == ty
-            || self.hir_types_structurally_equal(slot, ty, &mut visited, 0)
-            || self.array_types_agree(slot, ty)
-            || self.literal_result_fits(slot, ty)
+        self.literal_result_fits(slot, ty)
     }
 
     /// The value paths of a body's tail: the tail expression, the branches of
@@ -567,10 +563,7 @@ impl Lowerer {
         if matches!((ss, sv), (Some(a), Some(b)) if a != b) || ss.is_some_and(|n| n != proof.len()) {
             return false;
         }
-        let fits = |this: &Self, t: TypeId| {
-            let mut visited = std::collections::HashSet::new();
-            t == es || this.hir_types_structurally_equal(es, t, &mut visited, 0) || this.array_types_agree(es, t)
-        };
+        let fits = |this: &Self, t: TypeId| this.literal_result_fits(es, t);
         // A concrete element type the closure already has (its own, or the
         // signature a first slot bound it to) must fit as well: `\x: []`
         // bound to `-> [text]` is not then a `-> [i64]`.
@@ -598,20 +591,40 @@ impl Lowerer {
         ps.iter().zip(pv.iter()).all(|(&s, &v)| self.fn_positions_unify(s, v))
     }
 
+    fn array_lengths_fit(&self, target: TypeId, source: TypeId) -> bool {
+        match (self.module.types.get(target), self.module.types.get(source)) {
+            (Some(HirType::Array { size: expected, element: e }), Some(HirType::Array { size: actual, element: a })) =>
+                (expected.is_none() || expected == actual) && self.array_lengths_fit(*e, *a),
+            _ => true,
+        }
+    }
+
     /// A nonuniform literal must be checked even when its inferred type
     /// (taken from element zero) appears to match the expected signature.
-    pub(crate) fn reject_unproven_array_result(
+    pub(crate) fn check_callable_arrays(
         &mut self,
         slot: TypeId,
         actual: TypeId,
         value: &HirExpr,
         ctx: &FunctionContext,
     ) -> LowerResult<()> {
-        let (Some(HirType::Function { ret: wanted, .. }), Some(HirType::Function { ret, .. })) =
+        let (Some(HirType::Function { params: expected_params, ret: wanted }), Some(HirType::Function { params: actual_params, ret })) =
             (self.module.types.get(slot), self.module.types.get(actual))
         else {
             return Ok(());
         };
+        // A caller can pass every permitted slot argument; returned arrays
+        // must meet the slot result size. These checks run in opposite directions.
+        if !expected_params.iter().zip(actual_params).all(|(&expected, &actual)| self.array_lengths_fit(actual, expected))
+            || !self.array_lengths_fit(*wanted, *ret)
+        {
+            let detail = self.fn_signature_difference(slot, actual)
+                .unwrap_or_else(|| "a fixed array length would be required of an unsized value".to_owned());
+            return Err(LowerError::Unsupported(format!(
+                "{} type mismatch: array dimensions of `{}` do not satisfy `{}` ({detail})",
+                crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG, self.signature_type_name(actual), self.signature_type_name(slot),
+            )));
+        }
         if !self.unproven_array_literals.contains(ret)
             || !matches!(self.module.types.get(*wanted), Some(HirType::Array { element, .. }) if !self.fn_position_is_open(*element))
         {
@@ -779,7 +792,7 @@ impl Lowerer {
                 } else {
                     (slot_ty, value_ty)
                 };
-                self.reject_unproven_array_result(slot_ty, value_ty, arg, ctx)?;
+                self.check_callable_arrays(slot_ty, value_ty, arg, ctx)?;
                 let fits = self.fn_types_equal(slot_cmp, value_cmp) || self.unify_fn_types(slot_cmp, value_cmp).is_some();
                 if fits {
                     if let (Some(symbol), false) = (unannotated, slot_ret == TypeId::VOID) {
