@@ -55,10 +55,7 @@ fn string_drops(mir: &MirModule, function: &str) -> Vec<Option<String>> {
     f.blocks
         .iter()
         .flat_map(|b| &b.instructions)
-        .filter_map(|i| match i {
-            MirInst::Drop { value, ty } if *ty == TypeId::STRING => Some(producer.get(value).cloned()),
-            _ => None,
-        })
+        .filter_map(|i| crate::mir::string_release_owner::released_string(i).map(|value| producer.get(&value).cloned()))
         .collect()
 }
 

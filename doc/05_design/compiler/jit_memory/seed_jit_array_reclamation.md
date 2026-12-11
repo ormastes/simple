@@ -761,15 +761,73 @@ Second slice (2026-12-10):
   of exactly the owner, `method_static`, `QualifiedTails`), and lowering
   confirms the `MethodCallStatic` of that key (`last_method_result`).
 
-Not admitted yet (leaks, never a wrong free): an untyped lambda's result read
-as a receiver (`f(w).len()`: name-suffix binding of a bare method on `any`),
-`substring` (`rt_slice_text_bytes` returns the receiver for the whole
-string) and `replace` (dispatched by name in codegen, no MIR confirmation
-site), a tail `if` statement, lambda results bound by `val`, arguments of
-lambda / indirect / method calls, and a function returning a local bound to
-a fresh-text call (`fresh_texts` is empty while it is computed). Specs:
+Third slice (2026-12-11):
+
+- **`replace`**: `rt_string_replace` never hands back its text receiver
+  any more (it copies when the pattern or replacement is not text). In the
+  JIT release lane `s.replace(a, b)` with text `a`, `b` lowers to an
+  explicit `rt_string_replace` call (no longer left to codegen's by-name
+  dispatch) whose result is confirmed; refused when a co-compiled function
+  could be what `replace` or `rt_string_replace` binds to
+  (`fresh_text_runtime_result_ok`, `BorrowSummary::shadows`). An `extern
+  fn` declaration of a runtime name binds to the runtime symbol and no
+  longer refuses (`compiler.core` declares `rt_string_trim` /
+  `rt_string_replace`); a definition in another loaded module is
+  co-compiled and so still refuses.
+- **Fresh receivers**: the fresh receiver of `trim` / `lower` / `upper` /
+  `replace` (`bang(w).trim()`, `(a + b).lower()`) is dropped after the
+  call, only when that call's own result register was confirmed.
+- **Reads through these methods**: `scan_pure_string_consumer` treats a
+  text local used as their receiver (and text arguments) as a pure read
+  unless the method or its runtime name is shadowed, so `s = cut(s.trim())`
+  keeps `s` an owned accumulator. That stops the growth only when `cut`
+  itself frees what it makes: with `cut` built on `replace`, 2,061,372 KB ->
+  30,052 KB per 1e7; with `cut` built on `substring` (whose result is not
+  admitted, below) 2,054,136 KB -> 1,271,168 KB. Fail closed: lowering a method so admitted
+  that does not reach its runtime function (no confirmed result) is an
+  internal error, which demotes the module to the interpreter.
+- **Tail `if` statement** (`return_leaves_with_tail_if`, text summary
+  only): a body ending in `if`/`else` whose arms each end in a value
+  expression (or such an `if`) contributes each arm's leaves.
+- **Returned local bound to a fresh-text call** (`val t = bang(w)`, `t`):
+  `compute_fresh_texts` reruns with the proven set while a local leaf was
+  refused and the set grows (each round assumes only proven names).
+- **Typed lambda result bound by `val`**: `compute_array_move_sites`
+  admits `val t = f(x)` for a text-typed fresh-text lambda local
+  (`fresh_text_lambda_locals`); lowering confirms the call register.
+- **Ownership decided at creation** (`mir::string_release_owner`, the last
+  pass over the JIT lane's MIR): a string made while a transient scope or
+  session is live is that scope's, and its end may free it mid-block and a
+  kept string take the address, which no release-time check can tell
+  apart. Every `Drop { STRING }` becomes `rt_string_release_fresh(v,
+  unscoped)`, with `unscoped` the `rt_string_unscoped(v)` answer asked right
+  after the instruction that made `v` (Rust: no scope or session live; C:
+  no TRANSIENT/SESSION flag). A value read from a local carries the answer
+  taken when the local was written, in a companion `i64` local (0 until
+  written); a local whose address escapes, a parameter, a generator or
+  async function, and a module that co-compiles either name get no release
+  (a leak, never a wrong free). Same shape as `rt_closure_unscoped` (todo
+  1124). Scope begin / fresh text / scope end / 3000 kept strings: the kept
+  strings read back wrong on the previous seed for `replace`, `+`, a fresh
+  call and `trim`, and all read back after (`jit_fresh_text_scope_owner_spec`).
+
+Not admitted yet (leaks, never a wrong free): `substring` results
+(`rt_slice_text_bytes` returns the receiver itself for the whole string;
+copying it instead would allocate wherever the result is not released,
+`b.count(w.substring(0))` 29,972 KB -> 654,588 KB per 1e7), and so a text
+local read through `substring` is not a pure read either; an untyped
+lambda's `any` result read as a receiver (`f(w).len()`: name-suffix
+binding of a bare method on `any`) or bound by `val` (an `any` slot);
+fresh text passed as an argument of a lambda, indirect or method call
+(`b.count(bang(x))`), and as a `replace` pattern or replacement
+(`x.replace("b", bang(x))`). Specs:
 `test/01_unit/compiler_core/interpreter/jit_fresh_text_call_release_spec.spl`,
-`test/01_unit/compiler_core/interpreter/jit_fresh_text_arg_shadow_spec.spl`.
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_tail_forms_spec.spl`,
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_arg_shadow_spec.spl`,
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_method_shadow_spec.spl`,
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_scope_owner_spec.spl`,
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_release_shadow_spec.spl`,
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_user_builtin_spec.spl`.
 
 ## 6. Open owner decisions
 

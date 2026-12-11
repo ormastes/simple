@@ -315,7 +315,7 @@ fn string_drops(mir: &MirModule) -> usize {
     f.blocks
         .iter()
         .flat_map(|b| &b.instructions)
-        .filter(|i| matches!(i, MirInst::Drop { ty, .. } if *ty == crate::hir::TypeId::STRING))
+        .filter(|i| crate::mir::string_release_owner::released_string(i).is_some())
         .count()
 }
 
@@ -492,7 +492,7 @@ fn text_loop_exit_frees_the_unvisited_characters_before_the_array() {
         b.instructions.iter().any(|i| matches!(i, MirInst::IndexGet { .. }))
             && b.instructions
                 .iter()
-                .any(|i| matches!(i, MirInst::Drop { ty, .. } if *ty == hir::TypeId::STRING))
+                .any(|i| crate::mir::string_release_owner::released_string(i).is_some())
     };
     let frees_array = |b: &crate::mir::MirBlock| {
         b.instructions.iter().any(

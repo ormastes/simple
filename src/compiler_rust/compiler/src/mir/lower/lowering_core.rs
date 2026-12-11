@@ -3770,6 +3770,17 @@ impl<'a> MirLowerer<'a> {
             );
         }
 
+        // Todo 1125: every string release the JIT lane inserted frees only
+        // a string no transient scope or session owned at its creation.
+        if self.block_array_release {
+            let co_compiled: std::collections::HashSet<String> =
+                module.functions.iter().map(|f| f.name.clone()).collect();
+            let hir_names = &self.hir_functions_by_name;
+            crate::mir::string_release_owner::guard_string_releases(&mut module.functions, &|name| {
+                co_compiled.contains(name) || hir_names.contains_key(name)
+            });
+        }
+
         // Typed `f64?` locals become an inline (tag, bits) pair; see
         // `mir::float_option_inline`. Same choke point, same reason.
         if let Some(registry) = self.type_registry {

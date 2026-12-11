@@ -1706,6 +1706,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_array_free",
     "rt_array_header_ptr",
     "rt_string_free",
+    "rt_string_unscoped",
+    "rt_string_release_fresh",
     "rt_array_index_of",
     // Receiver-polymorphic index_of (array or text). Codegen emits this name
     // for the `index_of` method; without a manifest entry it resolves to
