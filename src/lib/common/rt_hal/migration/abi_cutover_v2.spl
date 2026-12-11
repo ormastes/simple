@@ -1,0 +1,197 @@
+# reason: v2 ABI cutover, two-root reproducibility, and channel qualification validate primitive flags and digests
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+# M4-M5 v2-pure-simple ABI cutover, two-root reproducibility, and cross-host qualification contracts.
+# Design: doc/05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md
+
+use std.common.rt_hal.migration.owner_policy_v1.{
+    RuntimeAbiGenV1, RUNTIME_ABI_V1_LEGACY, RUNTIME_ABI_V2_PURE,
+    runtime_abi_gen_name_v1, verify_abi_gen_handshake_v1
+}
+use std.common.rt_hal.migration.bootstrap_shs_contract_v1.{
+    compare_two_root_generations_v1
+}
+
+pub val V2_SDK_MANIFEST_SCHEMA_V1: text = "simple-v2-sdk-manifest/v1"
+pub val TWO_ROOT_REPRO_SCHEMA_V1: text = "simple-two-root-repro/v1"
+pub val QUALIFICATION_MATRIX_SCHEMA_V2: text = "simple-cross-host-qualification/v2"
+
+pub struct V2SdkManifestV1:
+    schema: text
+    abi_gen: RuntimeAbiGenV1
+    smf_cache_key: text
+    spk_digest: text
+    jit_cache_key: text
+    exported_symbols: [text]
+    imported_symbols: [text]
+    dynamic_lookup_names: [text]
+    fallback_symbols: [text]
+
+pub struct TwoRootReproEvidenceV1:
+    schema: text
+    root_a: text
+    root_b: text
+    profile_a: text
+    profile_b: text
+    opt_level_a: text
+    opt_level_b: text
+    target_triple_a: text
+    target_triple_b: text
+    phase_a: text
+    phase_b: text
+    signed_envelope_tag_a: text
+    signed_envelope_tag_b: text
+    detached_signature_only_stripped: bool
+    unsigned_payload_sha256_a: text
+    unsigned_payload_sha256_b: text
+
+pub struct ChannelSupportRowV2:
+    channel: text
+    target_triple: text
+    runner: text
+    required: bool
+    receipt_status: text
+    receipt_sha256: text
+
+pub struct QualificationMatrixV2:
+    schema: text
+    channel: text
+    rows: [ChannelSupportRowV2]
+
+fn _is_hex64_v2(digest: text) -> bool:
+    if digest.len() != 64:
+        return false
+    for i in 0..64:
+        val ch = digest.substring(i, i + 1)
+        val is_digit = ch >= "0" and ch <= "9"
+        val is_hex = ch >= "a" and ch <= "f"
+        if not (is_digit or is_hex):
+            return false
+    true
+
+fn _is_abs_path_v2(path: text) -> bool:
+    val t = path.trim()
+    if t.starts_with("/"):
+        return true
+    if t.len() >= 3:
+        val colon = t.substring(1, 2)
+        val sep = t.substring(2, 3)
+        if colon == ":" and (sep == "\\" or sep == "/"):
+            return true
+    false
+
+fn _find_residual_rt_in_surface(surface: text, syms: [text]) -> text:
+    for raw in syms:
+        val s = raw.trim()
+        if s.starts_with("rt_"):
+            return "{surface}:{s}"
+    ""
+
+pub fn validate_v2_sdk_manifest_v1(m: V2SdkManifestV1) -> Result<text, text>:
+    if m.schema != V2_SDK_MANIFEST_SCHEMA_V1:
+        return Err("INVALID_V2_SDK_MANIFEST_SCHEMA: expected {V2_SDK_MANIFEST_SCHEMA_V1}, got '{m.schema}'")
+    val gen_name = runtime_abi_gen_name_v1(m.abi_gen)
+    if gen_name != RUNTIME_ABI_V2_PURE:
+        return Err("ERR_ABI_GENERATION_MISMATCH: requires v2-pure-simple; rebuild package or select previous signed SDK (got '{gen_name}')")
+    if not _is_hex64_v2(m.smf_cache_key):
+        return Err("INVALID_V2_CACHE_KEY: smf_cache_key requires 64 lowercase hex chars")
+    if not _is_hex64_v2(m.spk_digest):
+        return Err("INVALID_V2_CACHE_KEY: spk_digest requires 64 lowercase hex chars")
+    if not _is_hex64_v2(m.jit_cache_key):
+        return Err("INVALID_V2_CACHE_KEY: jit_cache_key requires 64 lowercase hex chars")
+    val exp_leak = _find_residual_rt_in_surface("exported_symbols", m.exported_symbols)
+    if exp_leak != "":
+        return Err("RESIDUAL_LEGACY_RT_SYMBOL: {exp_leak}")
+    val imp_leak = _find_residual_rt_in_surface("imported_symbols", m.imported_symbols)
+    if imp_leak != "":
+        return Err("RESIDUAL_LEGACY_RT_SYMBOL: {imp_leak}")
+    val dyn_leak = _find_residual_rt_in_surface("dynamic_lookup_names", m.dynamic_lookup_names)
+    if dyn_leak != "":
+        return Err("RESIDUAL_LEGACY_RT_SYMBOL: {dyn_leak}")
+    val fb_leak = _find_residual_rt_in_surface("fallback_symbols", m.fallback_symbols)
+    if fb_leak != "":
+        return Err("RESIDUAL_LEGACY_RT_SYMBOL: {fb_leak}")
+    Ok("V2_SDK_MANIFEST_VALID")
+
+pub fn verify_v1_binary_rejection_and_rollback_v1(
+    loader_gen: RuntimeAbiGenV1,
+    artifact_gen: RuntimeAbiGenV1,
+    current_release: text,
+    rollback_release: text,
+    duplicate_runtimes_installed: bool
+) -> Result<text, text>:
+    if duplicate_runtimes_installed:
+        return Err("ERR_DUPLICATE_RUNTIME_INSTALL: duplicate v1 and v2 runtimes cannot share an install prefix")
+    val cur = current_release.trim()
+    val prev = rollback_release.trim()
+    if cur == "" or prev == "" or cur == prev:
+        return Err("ERR_INVALID_ROLLBACK_RELEASE: rollback release '{prev}' must be non-empty and distinct from current '{cur}'")
+    val handshake = verify_abi_gen_handshake_v1(loader_gen, artifact_gen, "v2_sdk_artifact")
+    if not handshake.admitted:
+        if runtime_abi_gen_name_v1(loader_gen) == RUNTIME_ABI_V2_PURE:
+            return Err("ERR_ABI_GENERATION_MISMATCH: requires v2-pure-simple; rebuild package or select previous signed SDK")
+        return Err("ERR_ABI_GENERATION_MISMATCH: loader is {RUNTIME_ABI_V1_LEGACY}; upgrade SDK to v2-pure-simple")
+    Ok("ABI_V2_ADMITTED_WITH_ROLLBACK_READY: current={cur};rollback={prev}")
+
+pub fn evaluate_two_root_repro_v1(ev: TwoRootReproEvidenceV1) -> Result<text, text>:
+    if ev.schema != TWO_ROOT_REPRO_SCHEMA_V1:
+        return Err("INVALID_TWO_ROOT_REPRO_SCHEMA: expected {TWO_ROOT_REPRO_SCHEMA_V1}, got '{ev.schema}'")
+    if not _is_abs_path_v2(ev.root_a) or not _is_abs_path_v2(ev.root_b):
+        return Err("INVALID_BUILD_ROOT: fixed-point verification requires two absolute build root paths")
+    val cfg_a = "{ev.phase_a.trim()}|{ev.profile_a.trim()}|{ev.opt_level_a.trim()}|{ev.target_triple_a.trim()}"
+    val cfg_b = "{ev.phase_b.trim()}|{ev.profile_b.trim()}|{ev.opt_level_b.trim()}|{ev.target_triple_b.trim()}"
+    if cfg_a != cfg_b:
+        return Err("ERR_INVALID_FIXED_POINT_CONFIG_MISMATCH: cannot compare '{cfg_a}' against '{cfg_b}'")
+    if not ev.detached_signature_only_stripped:
+        return Err("ERR_UNDECLARED_STRIP_BOUNDARY: only declared detached signing envelope may be stripped")
+    if ev.signed_envelope_tag_a.trim() == "" or ev.signed_envelope_tag_b.trim() == "":
+        return Err("ERR_MISSING_SIGNING_ENVELOPE_TAG: detached signing envelope tags must be declared")
+    compare_two_root_generations_v1(
+        cfg_a,
+        cfg_b,
+        ev.root_a.trim(),
+        ev.root_b.trim(),
+        ev.unsigned_payload_sha256_a.trim(),
+        ev.unsigned_payload_sha256_b.trim()
+    )
+
+fn _required_target_for_channel_v2(channel: text) -> Result<text, text>:
+    val ch = channel.trim().lower()
+    if ch == "alpha" or ch == "beta" or ch == "stable":
+        return Ok("x86_64-unknown-linux-gnu")
+    if ch == "rc":
+        return Ok("x86_64-pc-windows-msvc")
+    Err("UNKNOWN_RELEASE_CHANNEL: '{channel}' is not in release/support.sdn")
+
+fn _is_passing_host_receipt_v2(status: text) -> bool:
+    val s = status.trim().upper()
+    s == "LOCAL_PASS" or s == "PASS" or s == "PASSED"
+
+pub fn evaluate_channel_qualification_v2(matrix: QualificationMatrixV2) -> Result<text, text>:
+    if matrix.schema != QUALIFICATION_MATRIX_SCHEMA_V2:
+        return Err("INVALID_QUALIFICATION_SCHEMA: expected {QUALIFICATION_MATRIX_SCHEMA_V2}, got '{matrix.schema}'")
+    val ch = matrix.channel.trim().lower()
+    val req_target = _required_target_for_channel_v2(ch)?
+    var saw_required_target = false
+    var passed_required_target = false
+    var missing_required = false
+    for row in matrix.rows:
+        if row.channel.trim().lower() != ch:
+            continue
+        val is_pass = _is_passing_host_receipt_v2(row.receipt_status)
+        if is_pass and not _is_hex64_v2(row.receipt_sha256.trim()):
+            return Err("ERR_INVALID_HOST_RECEIPT_DIGEST: target '{row.target_triple}' passing status lacks 64-hex receipt digest")
+        if row.target_triple.trim() == req_target:
+            saw_required_target = true
+            if not row.required:
+                return Err("ERR_POLICY_REQUIRED_TARGET_FLAG: target '{req_target}' must be marked required=true for channel '{ch}'")
+            if is_pass:
+                passed_required_target = true
+            else:
+                missing_required = true
+        elif row.required and not is_pass:
+            missing_required = true
+    if not saw_required_target or not passed_required_target or missing_required:
+        return Err("ERR_REQUIRED_HOST_RECEIPT_MISSING: channel '{ch}' requires verified receipt for '{req_target}' (cannot close on experimental/optional targets alone)")
+    Ok("CHANNEL_QUALIFIED:{ch}:required={req_target}")

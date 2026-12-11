@@ -1,0 +1,334 @@
+# reason: SOSIX session supervisor validates numeric session IDs, byte limits, RSS budgets, and exit codes
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+"""SOSIX Bootstrap Session Supervisor V1 (`app.bootstrap_builder.session_supervisor_v1`).
+
+Pure-Simple supervisor policy, contract validator, and receipt evaluator matching
+`scripts/bootstrap/bootstrap-session-exec.c` (`SIMPLE_BOOTSTRAP_SESSION_ID`,
+`SIMPLE_BOOTSTRAP_SESSION_EXEC`, exit code `125` fail-closed diagnostics) over
+`std.nogc_async_mut.sosix.process_session_v1` and
+`std.common.rt_hal.migration.bootstrap_shs_contract_v1`.
+"""
+
+use std.nogc_async_mut.sosix.process_session_v1.{
+    ProcessSessionBackendKindV1, ProcessSessionPolicyV1,
+    ProcessTreeSampleV1, ProcessSessionReceiptV1,
+    process_session_backend_name_v1,
+    select_session_backend_for_os_v1,
+    evaluate_process_session_v1
+}
+use std.common.rt_hal.migration.bootstrap_shs_contract_v1.{
+    Phase1LauncherKindV1, BootstrapPlanRequestV1, BootstrapPhasePlanV1,
+    plan_bootstrap_phases_v1, audit_process_tree_post_phase1_v1
+}
+
+pub struct SessionContractCheckV1:
+    valid: bool
+    session_id: i64
+    session_exec: text
+    exit_code: i64
+    diagnostic: text
+
+pub struct BootstrapSupervisorPlanV1:
+    os_name: text
+    backend: ProcessSessionBackendKindV1
+    backend_name: text
+    session_id: text
+    session_exec: text
+    timeout_ms: i64
+    max_output_bytes: i64
+    max_tree_memory_kib: i64
+    kill_descendants_on_exit: bool
+    forbid_breakaway: bool
+    command: text
+    args: [text]
+    policy: ProcessSessionPolicyV1
+
+pub struct OutputLimitCheckV1:
+    within_limit: bool
+    observed_bytes: i64
+    max_output_bytes: i64
+    truncated_bytes: i64
+    exit_code: i64
+    diagnostic: text
+
+fn _is_ascii_alpha_char(ch: text) -> bool:
+    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z")
+
+fn _is_absolute_exec_path(path: text) -> bool:
+    val trimmed = path.trim()
+    if trimmed == "":
+        return false
+    if trimmed.starts_with("/"):
+        return true
+    if trimmed.len() >= 3:
+        val c0 = trimmed.substring(0, 1)
+        val c1 = trimmed.substring(1, 2)
+        val c2 = trimmed.substring(2, 3)
+        if _is_ascii_alpha_char(c0) and c1 == ":" and (c2 == "/" or c2 == "\\"):
+            return true
+    false
+
+fn _parse_positive_session_id(raw: text) -> i64:
+    val s = raw.trim()
+    if s == "" or s.len() > 10:
+        return 0
+    for i in 0..s.len():
+        val ch = s.substring(i, i + 1)
+        if ch < "0" or ch > "9":
+            return 0
+    val parsed = s.to_i64() ?? -1
+    if parsed <= 0 or parsed > 2147483647:
+        return 0
+    parsed
+
+pub fn validate_bootstrap_session_contract_v1(
+    session_id_raw: text,
+    session_exec: text
+) -> SessionContractCheckV1:
+    val sid_s = session_id_raw.trim()
+    val exec_s = session_exec.trim()
+    if sid_s == "" or exec_s == "" or not _is_absolute_exec_path(exec_s):
+        return SessionContractCheckV1(
+            valid: false,
+            session_id: 0,
+            session_exec: exec_s,
+            exit_code: 125,
+            diagnostic: "bootstrap-session: missing session contract"
+        )
+    val parsed = _parse_positive_session_id(sid_s)
+    if parsed <= 0:
+        return SessionContractCheckV1(
+            valid: false,
+            session_id: 0,
+            session_exec: exec_s,
+            exit_code: 125,
+            diagnostic: "bootstrap-session: invalid session ID"
+        )
+    SessionContractCheckV1(
+        valid: true,
+        session_id: parsed,
+        session_exec: exec_s,
+        exit_code: 0,
+        diagnostic: "bootstrap-session: contract valid"
+    )
+
+pub fn validate_bootstrap_session_with_sid_v1(
+    session_id_raw: text,
+    session_exec: text,
+    actual_sid: i64
+) -> SessionContractCheckV1:
+    val base = validate_bootstrap_session_contract_v1(session_id_raw, session_exec)
+    if not base.valid:
+        return base
+    if actual_sid <= 0 or actual_sid != base.session_id:
+        return SessionContractCheckV1(
+            valid: false,
+            session_id: base.session_id,
+            session_exec: base.session_exec,
+            exit_code: 125,
+            diagnostic: "bootstrap-session: unexpected session ID"
+        )
+    base
+
+pub fn build_supervisor_plan_v1(
+    os_name: text,
+    session_id_raw: text,
+    session_exec: text,
+    timeout_ms: i64,
+    max_output_bytes: i64,
+    max_tree_memory_kib: i64,
+    command: text,
+    args: [text]
+) -> Result<BootstrapSupervisorPlanV1, text>:
+    val check = validate_bootstrap_session_contract_v1(session_id_raw, session_exec)
+    if not check.valid:
+        return Err("{check.diagnostic} (exit={check.exit_code})")
+    if timeout_ms <= 0:
+        return Err("bootstrap-session: invalid timeout_ms (exit=125)")
+    if max_output_bytes < 0 or max_tree_memory_kib < 0:
+        return Err("bootstrap-session: negative resource budget (exit=125)")
+    val cmd_s = command.trim()
+    if cmd_s == "":
+        return Err("bootstrap-session: expected -- COMMAND (exit=125)")
+    val backend = select_session_backend_for_os_v1(os_name)?
+    val backend_name = process_session_backend_name_v1(backend)
+    val sid_text = "{check.session_id}"
+    val policy = ProcessSessionPolicyV1(
+        backend: backend,
+        session_id: sid_text,
+        timeout_ms: timeout_ms,
+        max_output_bytes: max_output_bytes,
+        max_tree_memory_kib: max_tree_memory_kib,
+        kill_descendants_on_exit: true,
+        forbid_breakaway: true
+    )
+    Ok(BootstrapSupervisorPlanV1(
+        os_name: os_name.trim().lower(),
+        backend: backend,
+        backend_name: backend_name,
+        session_id: sid_text,
+        session_exec: check.session_exec,
+        timeout_ms: timeout_ms,
+        max_output_bytes: max_output_bytes,
+        max_tree_memory_kib: max_tree_memory_kib,
+        kill_descendants_on_exit: true,
+        forbid_breakaway: true,
+        command: cmd_s,
+        args: args,
+        policy: policy
+    ))
+
+pub fn enforce_output_byte_limit_v1(
+    policy: ProcessSessionPolicyV1,
+    output_bytes: i64,
+    payload: text
+) -> OutputLimitCheckV1:
+    val payload_bytes = payload.len()
+    val observed = if output_bytes >= payload_bytes: output_bytes else: payload_bytes
+    val sample = ProcessTreeSampleV1(
+        root_pid: 1,
+        child_pids: [],
+        grandchild_pids: [],
+        exit_code: 0,
+        timed_out: false,
+        interrupted: false,
+        output_bytes: observed,
+        peak_tree_kib: 0,
+        survivor_pids: []
+    )
+    val receipt = evaluate_process_session_v1(policy, sample)
+    if receipt.output_truncated:
+        return OutputLimitCheckV1(
+            within_limit: false,
+            observed_bytes: observed,
+            max_output_bytes: policy.max_output_bytes,
+            truncated_bytes: policy.max_output_bytes,
+            exit_code: receipt.exit_code,
+            diagnostic: receipt.reason
+        )
+    OutputLimitCheckV1(
+        within_limit: true,
+        observed_bytes: observed,
+        max_output_bytes: policy.max_output_bytes,
+        truncated_bytes: observed,
+        exit_code: 0,
+        diagnostic: "OUTPUT_WITHIN_BUDGET"
+    )
+
+pub fn verify_runaway_descendant_kill_contract_v1(
+    policy: ProcessSessionPolicyV1,
+    root_pid: i64,
+    child_pids: [i64],
+    grandchild_pids: [i64],
+    survivor_pids: [i64],
+    timed_out: bool
+) -> ProcessSessionReceiptV1:
+    val sample = ProcessTreeSampleV1(
+        root_pid: root_pid,
+        child_pids: child_pids,
+        grandchild_pids: grandchild_pids,
+        exit_code: 0,
+        timed_out: timed_out,
+        interrupted: false,
+        output_bytes: 0,
+        peak_tree_kib: 0,
+        survivor_pids: survivor_pids
+    )
+    evaluate_process_session_v1(policy, sample)
+
+pub fn check_whole_tree_rss_limit_v1(
+    policy: ProcessSessionPolicyV1,
+    peak_tree_kib: i64
+) -> ProcessSessionReceiptV1:
+    val sample = ProcessTreeSampleV1(
+        root_pid: 1,
+        child_pids: [],
+        grandchild_pids: [],
+        exit_code: 0,
+        timed_out: false,
+        interrupted: false,
+        output_bytes: 0,
+        peak_tree_kib: peak_tree_kib,
+        survivor_pids: []
+    )
+    evaluate_process_session_v1(policy, sample)
+
+pub fn verify_exit_code_propagation_v1(
+    policy: ProcessSessionPolicyV1,
+    child_exit_code: i64
+) -> ProcessSessionReceiptV1:
+    val sample = ProcessTreeSampleV1(
+        root_pid: 1,
+        child_pids: [],
+        grandchild_pids: [],
+        exit_code: child_exit_code,
+        timed_out: false,
+        interrupted: false,
+        output_bytes: 0,
+        peak_tree_kib: 0,
+        survivor_pids: []
+    )
+    evaluate_process_session_v1(policy, sample)
+
+pub fn build_authority_plan_summary_v1(
+    product: text,
+    authority_check_script: text,
+    spawned_commands: [text]
+) -> Result<text, text>:
+    val plan = plan_bootstrap_phases_v1(BootstrapPlanRequestV1(
+        launcher: Phase1LauncherKindV1.GenuineShs,
+        full: true,
+        from_phase: 1,
+        to_phase: 5,
+        with_p6: false,
+        with_p7: false,
+        product: product,
+        build_mode: "file",
+        p4_link_mode: "one-binary"
+    ))?
+    val audit = audit_process_tree_post_phase1_v1(spawned_commands)?
+    val check_s = authority_check_script.trim()
+    if check_s == "":
+        return Err("AUTHORITY_CHECK_SCRIPT_EMPTY")
+    Ok("AUTHORITY_PLAN|status=CLEAN|launcher={plan.launcher_identity}|authority_check={check_s}|audit={audit}|{plan.normalized_plan_key}")
+
+pub fn build_hello_sanity_plan_summary_v1(
+    target_triple: text,
+    backend_name: text,
+    fixture_path: text,
+    session_id_raw: text,
+    session_exec: text
+) -> Result<text, text>:
+    val check = validate_bootstrap_session_contract_v1(session_id_raw, session_exec)
+    if not check.valid:
+        return Err("{check.diagnostic} (exit={check.exit_code})")
+    val tgt = target_triple.trim()
+    val bkd = backend_name.trim().lower()
+    val fix = fixture_path.trim()
+    if tgt == "":
+        return Err("HELLO_SANITY_TARGET_EMPTY")
+    if bkd != "llvm" and bkd != "cranelift":
+        return Err("HELLO_SANITY_UNSUPPORTED_BACKEND: '{backend_name}'")
+    if fix == "":
+        return Err("HELLO_SANITY_FIXTURE_EMPTY")
+    val plan = plan_bootstrap_phases_v1(BootstrapPlanRequestV1(
+        launcher: Phase1LauncherKindV1.GenuineShs,
+        full: true,
+        from_phase: 1,
+        to_phase: 5,
+        with_p6: false,
+        with_p7: false,
+        product: "slim-compiler",
+        build_mode: "file",
+        p4_link_mode: "one-binary"
+    ))?
+    Ok("HELLO_SANITY_PLAN|status=READY|target={tgt}|backend={bkd}|fixture={fix}|session_id={check.session_id}|mode=one-binary|{plan.normalized_plan_key}")
+
+export SessionContractCheckV1, BootstrapSupervisorPlanV1, OutputLimitCheckV1
+export validate_bootstrap_session_contract_v1, validate_bootstrap_session_with_sid_v1
+export build_supervisor_plan_v1, enforce_output_byte_limit_v1
+export verify_runaway_descendant_kill_contract_v1, check_whole_tree_rss_limit_v1
+export verify_exit_code_propagation_v1
+export build_authority_plan_summary_v1, build_hello_sanity_plan_summary_v1

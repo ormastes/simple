@@ -5,10 +5,123 @@ use std.common.rt_hal.migration.bootstrap_shs_contract_v1.{
     Phase1LauncherKindV1, BootstrapPlanRequestV1,
     plan_bootstrap_phases_v1, audit_process_tree_post_phase1_v1
 }
+use app.bootstrap_builder.session_supervisor_v1.{
+    validate_bootstrap_session_with_sid_v1,
+    build_supervisor_plan_v1,
+    build_authority_plan_summary_v1,
+    build_hello_sanity_plan_summary_v1
+}
+
+fn _parse_nonneg_i64_cli(raw: text) -> Result<i64, text>:
+    val s = raw.trim()
+    if s == "":
+        return Err("EMPTY_INTEGER_FLAG")
+    for i in 0..s.len():
+        val ch = s.substring(i, i + 1)
+        if ch < "0" or ch > "9":
+            return Err("INVALID_INTEGER_FLAG: '{raw}'")
+    val parsed = s.to_i64() ?? -1
+    if parsed < 0:
+        return Err("INTEGER_OVERFLOW_FLAG: '{raw}'")
+    Ok(parsed)
+
+fn _run_supervise_validate_cli(args: [text]) -> Result<text, text>:
+    var os_name = "linux"
+    var session_id = "1001"
+    var session_exec = "/usr/local/bin/bootstrap-session-exec"
+    var timeout_ms: i64 = 5000
+    var max_output_bytes: i64 = 65536
+    var max_rss_kib: i64 = 524288
+    var command = "bin/simple"
+    var has_actual_sid = false
+    var actual_sid: i64 = 0
+    for a in args:
+        if a == "--supervise-validate":
+            continue
+        elif a.starts_with("--os="):
+            os_name = a.substring(5, a.len())
+        elif a.starts_with("--session-id="):
+            session_id = a.substring(13, a.len())
+        elif a.starts_with("--session-exec="):
+            session_exec = a.substring(15, a.len())
+        elif a.starts_with("--timeout-ms="):
+            timeout_ms = _parse_nonneg_i64_cli(a.substring(13, a.len()))?
+        elif a.starts_with("--max-output-bytes="):
+            max_output_bytes = _parse_nonneg_i64_cli(a.substring(19, a.len()))?
+        elif a.starts_with("--max-rss-kib="):
+            max_rss_kib = _parse_nonneg_i64_cli(a.substring(14, a.len()))?
+        elif a.starts_with("--command="):
+            command = a.substring(10, a.len())
+        elif a.starts_with("--actual-sid="):
+            has_actual_sid = true
+            actual_sid = _parse_nonneg_i64_cli(a.substring(13, a.len()))?
+        else:
+            return Err("UNKNOWN_SUPERVISE_VALIDATE_FLAG: '{a}'")
+    if has_actual_sid:
+        val sid_check = validate_bootstrap_session_with_sid_v1(session_id, session_exec, actual_sid)
+        if not sid_check.valid:
+            return Err("{sid_check.diagnostic} (exit={sid_check.exit_code})")
+    val plan = build_supervisor_plan_v1(
+        os_name,
+        session_id,
+        session_exec,
+        timeout_ms,
+        max_output_bytes,
+        max_rss_kib,
+        command,
+        []
+    )?
+    Ok("SUPERVISE_PLAN|status=VALID|backend={plan.backend_name}|session_id={plan.session_id}|session_exec={plan.session_exec}|timeout_ms={plan.timeout_ms}|max_output_bytes={plan.max_output_bytes}|max_rss_kib={plan.max_tree_memory_kib}|forbid_breakaway=true|kill_descendants=true")
+
+fn _run_authority_plan_cli(args: [text]) -> Result<text, text>:
+    var product = "all"
+    var authority_check = "scripts/bootstrap/authority-check-shs.shs"
+    var spawned: [text] = []
+    for a in args:
+        if a == "--authority-plan":
+            continue
+        elif a.starts_with("--product="):
+            product = a.substring(10, a.len())
+        elif a.starts_with("--authority-check="):
+            authority_check = a.substring(18, a.len())
+        elif a.starts_with("--spawned="):
+            val raw_list = a.substring(10, a.len())
+            for item in raw_list.split(","):
+                val trimmed = item.trim()
+                if trimmed != "":
+                    spawned.push(trimmed)
+        else:
+            return Err("UNKNOWN_AUTHORITY_PLAN_FLAG: '{a}'")
+    if spawned.len() == 0:
+        spawned = ["bin/simple", "shs scripts/bootstrap/authority-check-shs.shs"]
+    build_authority_plan_summary_v1(product, authority_check, spawned)
+
+fn _run_hello_sanity_plan_cli(args: [text]) -> Result<text, text>:
+    var target = "aarch64-unknown-linux-gnu"
+    var backend = "llvm"
+    var fixture = "test/04_smoke/windows_native_hello.spl"
+    var session_id = "1001"
+    var session_exec = "/usr/local/bin/bootstrap-session-exec"
+    for a in args:
+        if a == "--hello-sanity-plan":
+            continue
+        elif a.starts_with("--target="):
+            target = a.substring(9, a.len())
+        elif a.starts_with("--backend="):
+            backend = a.substring(10, a.len())
+        elif a.starts_with("--fixture="):
+            fixture = a.substring(10, a.len())
+        elif a.starts_with("--session-id="):
+            session_id = a.substring(13, a.len())
+        elif a.starts_with("--session-exec="):
+            session_exec = a.substring(15, a.len())
+        else:
+            return Err("UNKNOWN_HELLO_SANITY_PLAN_FLAG: '{a}'")
+    build_hello_sanity_plan_summary_v1(target, backend, fixture, session_id, session_exec)
 
 pub fn run_pure_simple_bootstrap_cli_v1(args: [text]) -> Result<text, text>:
     if args.len() == 0 or args[0] == "--help" or args[0] == "-h":
-        return Ok("pure_simple_bootstrap_cli_v1: --version | --plan [--full] [--product=<slim-compiler|all-libs|all-tools|all>] | --audit-process-tree <cmd...>")
+        return Ok("pure_simple_bootstrap_cli_v1: --version | --plan [--full] [--product=<slim-compiler|all-libs|all-tools|all>] | --audit-process-tree <cmd...> | --supervise-validate [opts] | --authority-plan [opts] | --hello-sanity-plan [opts]")
     if args[0] == "--version":
         return Ok("simple-bootstrap-manager 1.0.0-pure-simple")
     if args[0] == "--plan":
@@ -34,4 +147,10 @@ pub fn run_pure_simple_bootstrap_cli_v1(args: [text]) -> Result<text, text>:
     if args[0] == "--audit-process-tree":
         val cmds = if args.len() > 1: args.slice(1, args.len()) else: []
         return audit_process_tree_post_phase1_v1(cmds)
+    if args[0] == "--supervise-validate":
+        return _run_supervise_validate_cli(args)
+    if args[0] == "--authority-plan":
+        return _run_authority_plan_cli(args)
+    if args[0] == "--hello-sanity-plan":
+        return _run_hello_sanity_plan_cli(args)
     Err("UNKNOWN_BOOTSTRAP_CLI_FLAG: '{args[0]}'")

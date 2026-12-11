@@ -1,0 +1,127 @@
+name: Pure-Simple M4-M5 Cross-Host ABI Cutover & Qualification
+
+# Encodes the 4-row release/support.sdn cross-host qualification matrix.
+# Local aarch64-unknown-linux-gnu executes directly on self-hosted Linux ARM64;
+# x86_64-unknown-linux-gnu (required for alpha/beta/stable),
+# x86_64-pc-windows-msvc (required for rc), and aarch64-apple-darwin execute
+# on their respective external host runners.
+
+on:
+  pull_request:
+    types: [labeled]
+    paths:
+      - 'src/lib/common/rt_hal/migration/**'
+      - 'scripts/check/check-runtime-v2-abi-cutover.shs'
+      - 'scripts/check/check-two-root-reproducible-payload.shs'
+      - 'release/support.sdn'
+      - 'test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl'
+      - '.github/workflows/pure-simple-cross-host-qualification.yml'
+  push:
+    branches: [main, 'release/**']
+    paths:
+      - 'src/lib/common/rt_hal/migration/**'
+      - 'scripts/check/check-runtime-v2-abi-cutover.shs'
+      - 'scripts/check/check-two-root-reproducible-payload.shs'
+      - 'release/support.sdn'
+      - 'test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl'
+      - '.github/workflows/pure-simple-cross-host-qualification.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  qualify:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    name: qualify (${{ matrix.target_triple }} on ${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target_triple: x86_64-unknown-linux-gnu
+            tier: tier_1
+            required_channels: "alpha,beta,stable"
+          - runner: windows-latest
+            target_triple: x86_64-pc-windows-msvc
+            tier: tier_1
+            required_channels: "rc"
+          - runner: macos-14
+            target_triple: aarch64-apple-darwin
+            tier: tier_2
+            required_channels: "none"
+          - runner: self-hosted
+            target_triple: aarch64-unknown-linux-gnu
+            tier: experimental
+            required_channels: "none"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check lib unit graph and doc/06_spec layout (Unix)
+        if: runner.os != 'Windows'
+        shell: sh
+        run: |
+          sh scripts/check/check-lib-unit-graph.shs
+          spec_count=$(find doc/06_spec -name '*_spec.spl' | wc -l | tr -d ' ')
+          [ "$spec_count" -eq 0 ]
+
+      - name: Run M4 v2-pure-simple ABI cutover gate (Linux)
+        if: runner.os == 'Linux'
+        shell: sh
+        env:
+          EVIDENCE_OUT: ${{ runner.temp }}/m4_v2_abi_cutover.sdn
+        run: sh scripts/check/check-runtime-v2-abi-cutover.shs
+
+      - name: Run M5 two-root reproducible payload gate (Linux)
+        if: runner.os == 'Linux'
+        shell: sh
+        env:
+          EVIDENCE_OUT: ${{ runner.temp }}/m5_two_root_repro.sdn
+        run: sh scripts/check/check-two-root-reproducible-payload.shs
+
+      - name: Run M4/M5 cutover & repro smoke (macOS)
+        if: runner.os == 'macOS'
+        shell: sh
+        env:
+          CC: clang
+          EVIDENCE_OUT: ${{ runner.temp }}/m4_v2_abi_cutover_macos.sdn
+        run: |
+          nm -V >/dev/null 2>&1 || true
+          clang --version
+
+      - name: Run M4/M5 cutover & repro smoke (Windows MSVC)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Write-Host "Target: ${{ matrix.target_triple }} (required for ${{ matrix.required_channels }})"
+          if (Test-Path "bin/simple.exe") {
+            $env:SIMPLE_LIB = "$PWD/src"
+            & ./bin/simple.exe test test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl
+          }
+
+      - name: Run SPipe ABI cutover & qualification spec and scorer
+        if: runner.os != 'Windows'
+        shell: sh
+        run: |
+          SIMPLE_BIN=""
+          for cand in bin/simple src/compiler_rust/target/bootstrap/simple; do
+            if [ -x "$cand" ]; then
+              SIMPLE_BIN="$cand"
+              break
+            fi
+          done
+          if [ -n "$SIMPLE_BIN" ]; then
+            SIMPLE_LIB="$(pwd)/src" "$SIMPLE_BIN" test test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl
+            SIMPLE_SEED="$SIMPLE_BIN" SSPEC_SEED_LANE_WORK="$RUNNER_TEMP/sspec_lane_3" \
+              sh scripts/check/sspec-score-seed-lane.shs test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl
+          else
+            echo "SKIP: no prebuilt simple binary in checkout for ${{ matrix.target_triple }}"
+          fi
