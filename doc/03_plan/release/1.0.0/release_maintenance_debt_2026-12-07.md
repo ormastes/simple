@@ -109,3 +109,11 @@ Phase 1 owner-impact registration candidate: 16 new OPEN records (13 P2, 3 P3), 
 - **Live DB Status (`2a4d09794495` + PR 6 closure)**:
   - Aggregate `TOTAL` (`bugs` + `bugs_active` via `bug-db-shard.shs count`): P0 `0` open (`7` `fix-implemented-verification-pending`, `31` `fixed`, `5` `verified`); P1 `3` open (`338` `fixed`, `201` `closed`, `66` `verified`); P2 `67` open (`471` `fixed`, `342` `closed`); P3 `155` open (`463` `fixed`, `458` `closed`).
   - Phase 7 (`TODO #958–962`) stays `PLATFORM-HELD`; Phase 8 stays `NOT-READY`.
+
+### Plan-2 Lane T1 Test-DB repair note (2026-12-11, Windows seed interpreter)
+
+- `test_db_validation.spl` (both `nogc_sync_mut` and `test_runner_new`): `process_exists` now uses portable `process_is_running` instead of `/proc`; stale `RunRecord`/`TestRecord` references moved to `TrdRunRecord`/`TrdTestRecord`.
+- `test_db_compat.spl`: `micros_to_rfc3339` uses exact `time_ops.timestamp_*` (the old approximation was wrong for leap years and negative sub-second values).
+- Specs repaired: serializer 9/9, validation 14/14, types 28/28, core_helpers 22/22, edge_cases 3/3, trace_record 5/5. `test_db_integrity_spec` 2/27 -> 22/27 (5 remaining failures are validator-behaviour assertions, still open). `test_db_performance_spec` now saves/loads a private path so running it no longer rewrites tracked `doc/08_tracking/test/test_db.sdn` (4/11 pass; baseline was 3/11).
+- `tracking_doc_registration_test.shs`: fixtures follow TODO closure of the macOS receipt.
+- Still requires an admitted Stage-4 runtime for native confirmation. TODO ids advanced: #952 (registration selftest), #956 (Test DB repairs).
