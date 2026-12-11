@@ -219,6 +219,24 @@ impl Parser<'_> {
         storage_class: StorageClass,
         is_ghost: bool,
     ) -> Result<Node, ParseError> {
+        let node = self.parse_let_impl_inner(start_span, mutability, storage_class, is_ghost)?;
+        if let Node::Let(LetStmt {
+            pattern: Pattern::Identifier(name) | Pattern::MutIdentifier(name),
+            ..
+        }) = &node
+        {
+            self.bound_value_names.push(name.clone());
+        }
+        Ok(node)
+    }
+
+    fn parse_let_impl_inner(
+        &mut self,
+        start_span: Span,
+        mutability: Mutability,
+        storage_class: StorageClass,
+        is_ghost: bool,
+    ) -> Result<Node, ParseError> {
         let mut pattern = self.parse_pattern()?;
         let (ty, ty_cont_indent) = self.parse_optional_type_annotation()?;
         let (value, is_suspend) = self.parse_optional_assignment_with_suspend()?;

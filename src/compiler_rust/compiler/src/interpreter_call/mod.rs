@@ -2272,6 +2272,25 @@ pub(crate) fn evaluate_call(
         Expr::GenericInst { expr, type_args } => (expr.as_ref(), Some(type_args.clone())),
         other => (other, None),
     };
+    // Explicit type arguments on a value (the comparison chain
+    // `a < xs[i] > (c)` parsed as a generic call on `a`) or on a declared
+    // non-generic function: same E1003 verdict as HIR lowering (Fable ruling
+    // 2026-12-11 item 1).
+    if let (Some(_), Expr::Identifier(name)) = (&call_type_args, callee_expr) {
+        if explicit_type_args_rejected(name, env, functions, classes, enums) {
+            return Err(CompileError::Semantic(
+                crate::hir::lower::explicit_type_args_on_value_message(name),
+            ));
+        }
+    }
+    if let Some(type_args) = &call_type_args {
+        let is_value = |n: &str| {
+            env.get(n).is_some() && !functions.contains_key(n) && !classes.contains_key(n) && !enums.contains_key(n)
+        };
+        if let Some(n) = crate::hir::lower::value_named_type_arg(type_args, &is_value) {
+            return Err(CompileError::Semantic(crate::hir::lower::type_arg_names_value_message(n)));
+        }
+    }
     let _pending_generics = crate::interpreter::PendingCallGenericsGuard::push(
         call_type_args.map(|fn_args| crate::interpreter::PendingCallGenerics {
             fn_args: Some(fn_args),
@@ -3693,5 +3712,25 @@ mod qualified_namespace_constructor_tests {
             }
         }
         clear_module_cache();
+    }
+}
+
+/// Whether explicit type arguments on the callee `name` are an E1003 error:
+/// `name` is a local value (any env binding that is not a function, class or
+/// enum), or a declared function with no type parameters. Shared by the call
+/// and value-position (`a<b>`) checks (Fable ruling 2026-12-11 item 1).
+pub(crate) fn explicit_type_args_rejected(
+    name: &str,
+    env: &Env,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    enums: &HashMap<String, Arc<simple_parser::ast::EnumDef>>,
+) -> bool {
+    if classes.contains_key(name) || enums.contains_key(name) {
+        return false;
+    }
+    match functions.get(name) {
+        Some(f) => f.generic_params.is_empty(),
+        None => env.get(name).is_some(),
     }
 }
