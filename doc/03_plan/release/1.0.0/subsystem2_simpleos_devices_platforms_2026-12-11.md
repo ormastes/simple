@@ -161,3 +161,37 @@ Open findings for owners (not fixed):
 - `kill_tool.spl:69`, `nice_tool.spl:28`, `netcat_tool.spl:44,95` call the same nonexistent `parse_u64()` fixed in `ps_tool.spl`.
 - `bug-db-shard.shs check` reports 19 offenders filed 2026-12-11: 3 shards without a seal and 16 whose file stem ends `2026-12-11` while the row id ends `2026_12_11`.
 - `check-no-direct-rt.shs --roots src` is red on the release tip (6384 against baseline 6290), independent of these PRs.
+
+## 8. Pass 2 result (2026-12-11, Linux aarch64)
+
+Second parallel pass on the host-verifiable leftovers of §7. Landed on `release/1.0.0`: #16051, #16054, #16058, #16060, #16074 (lanes) and #16048 (tracker shard hygiene). Same evidence limit as §7: Rust seed interpreter only, no kernel build or boot. This clone has no pre-push hook installed, so no local push gate ran for any PR of either pass; the required CI check was still queued when they were merged.
+
+Moved to `fix-implemented-verification-pending` (claim `waiting_verify`, session `claude-rel100-ss2-20261211`):
+
+| ID | Landed | Still required |
+|---|---|---|
+| `simpleos_loader_owned_image_token_gap_2026-08-20` | #16054 RamFS arms for `MountTable.write`/`pwrite` in `mount_driver_dispatch.spl`, two stale fixtures repaired; `executable_admission_pipeline_spec` 3/6 → 6/6 | execution authority on a booted target |
+| `simpleos_privileged_load_consumer_gap_2026-08-20` | #16054 handle fixture gained provenance fields; `executable_load_consumer_spec` 5/9 → 9/9 | load consumer exercised on a booted target |
+
+Further steps, still `open`:
+
+| ID | Landed |
+|---|---|
+| `virtio_map_bar_capability_authority_2026-08-02` | #16058 generic dispatcher routes syscalls 88/89 fail-closed on the exact BDF/BAR `DeviceBarMap` capability; dispatch spec 5/5. Remaining: x86_64 ring-3 C table arm (still -38) and live map/unmap evidence |
+| `simpleos_dbd_dbfs_tls_auth_gap_2026-08-20` | #16058 `server_accept_spec` executed 0 of 37 (import of a nonexistent module); now 37/37 |
+| `simpleos_process_tool_target_artifact_admission_gap_2026-08-20` | #16060 `kill`/`nice`/`netcat`/`ps` share `os.tools.strict_decimal`; contract spec 5/7 → 7/7, netcat listen spec 3/4 → 4/4 |
+| `posix_gated_runtime_symbols_invisible_on_windows_2026-08-31` | #16060 static `--target` tier in `extern-backing-census.shs` and the unbacked-extern ratchet, Windows baseline 11 symbols; step 2 (`nm` on a Windows link artifact) needs a Windows host; tier not yet wired into `must_check_gates.sdn` |
+| `sosix_qemu_matrix_remaining_owners_2026-08-14` | #16051 shared-owners gate repaired (runtime probe, case count 7, fixture fields, v2 manifest); owners spec 3/4; rv64 case waits on the `smoke_entry.spl` receipt decision |
+| `ipc_wire_canonical_recv_abi_never_landed_2026-09-06` | #16074 owned-syscall spec 11/13 → 13/13; `_vmm_check_pte_flags` fails closed on a zero page-table root |
+| `native_backend_spec_compile_killed_wall_timeout_macos_2026-10-30` | #16074 note only: on Linux aarch64 the failure is a deterministic `--threads 1` worker-pool refusal after ~11 min interpreted, not a wall kill |
+
+Decisions needed from owners before more work is possible:
+- TODO `970`: loan model (per-agent loans or one loan table in `machine_authority_v1.spl`), the capacity owner, the per-incarnation agent bound, and when epoch close refuses. The tracking doc has no acceptance criteria and the cited `DESIGN.md` is not in the tree.
+- rv64 `smoke_entry.spl`: the `RV64_LEGACY_FSEXEC_DISABLED reason=missing-loader-authority-token` receipt was added in `b81cd5afd72` and dropped by transplant `88aac2ffe28`; `qemu_systest_contract.spl:151` and the streamed-FAT loader contract still require it, other gates require `FS_PROGRAM_END rc=37`.
+- Native test runner: it always passes `--threads 1` (`native_compile_contract.spl:135`) and native-build refuses a 1-worker pool (`file_worker_pool_refusal.spl:500`); both defaults are pinned by specs.
+
+New findings (not fixed): seed interpreter reads a top-level enum `as u64` cast as 0 (`src/compiler_rust/compiler/src/interpreter/expr/casting.rs:172-187`), five such casts remain in `server_data_namespace_contract_spec.spl`; `netcat_byte_text_spec.spl` is 0/1 on base; `.claude/rules/vcs.md` still says the unbacked-extern ratchet selftest has 4 fixtures (now 5).
+
+Resolved from §7's findings: the `parse_u64` calls in `kill`/`nice`/`netcat` tools (#16060) and the 19 `bug-db-shard.shs` offenders (#16048, check now PASS).
+
+After both passes: 5 records verification-pending, 1 excluded (other owner), 53 open — of which 17 had a source-level step land and the rest need a Windows, macOS, x86-64 firmware, QEMU or board host, or one of the decisions above.
