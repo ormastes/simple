@@ -133,15 +133,24 @@ alignment.
    for `--xray`), and `driver_pipeline_aop.apply_layout_optimize` (next to
    `apply_xray_policy`) stamps every function's phase and each group's 4 KiB
    alignment into MIR with `layout_optimize_module`. The emitter reads no
-   flag; the stamped phase/align are in the MIR identity, and the two caches
-   that skip MIR fold `layout-optimize=on` only when set (prelower option
-   identity, no-op admission), so ordinary keys are unchanged.
+   flag; the stamped phase/align are in the MIR identity, and the keys that
+   skip MIR fold the flag only when set (prelower option identity, no-op
+   admission, `compile_options_hash_compute`), so ordinary keys are
+   unchanged. `compileoptions_normalize_mir_optimization` re-stores it like
+   `xray_enabled`. Every LLVM/native/SMF `cli_compile_pure_simple` call
+   forwards it; `--layout-optimize` with `--lto`, `--march` or
+   `--xray --backend=native` fails closed (the pure-Simple route has no
+   LTO/march parameters, the XRay-native route no layout field). Without
+   `--backend`, a flagged `--native` build now takes the driver, whose
+   `auto` backend resolves to `llvm`, not `compile_native_source`.
    `SIMPLE_LAYOUT_OPTIMIZE` left the environment-identity allowlist and the
    CLI never touches the environment. Why not a backend option: the frozen
    native capsules rebuild `BackendCompileOptions` in the workers
    (`group_native_compile_pairs.spl`), so a field there would be dropped;
-   MIR is what crosses. Not covered: `--xray` with `--backend=native`
-   (`cli_compile_xray_native`) does not take the flag.
+   MIR is what crosses. Verification-pending: `layout_optimize_module`
+   copies the `MirModule` by value and reassigns `functions`; it has only
+   run on the seed (the normalization comment notes tail-field corruption
+   of large by-value aggregates on older bootstrap binaries).
 2. **Link order under `--function-sections`/`--gc-sections`/`--icf=all`.**
    Measured on aarch64 with llc 23.1.0, LLD 23.1.2 and mold 2.42.0: llc
    emits `.text.<fn>` sections in definition order; two objects linked by
@@ -176,8 +185,14 @@ alignment.
    `=1` does not change the emitted IR, and the MIR stamp alone pads.
 
 Evidence: `layout_phase_link_order_spec`: the 6 new scenarios fail on the
-base (with the stamp stubbed as identity: 8/16 pass, the two padding
-scenarios fail as well); 16/16 with the fix. `native_layout_spec` 6/8 and
+base (with the stamp stubbed as identity: 8/16 pass; the two padding
+scenarios also fail there, a stub artifact); the options-hash scenario fails
+against the first follow-up commit (`unknown argument layout_optimize`);
+18/18 with the fix. `driver_pipeline_split_contract_spec` 0/1 on this
+branch: it expects `compiled.release_codegen_module()` in
+`driver_pipeline_execution.spl`, which this change does not touch (absent
+on the base too); its `driver_pipeline_aop.spl` expectations hold. Lint
+not run; the ELF e2e still waits for a self-hosted binary. `native_layout_spec` 6/8 and
 `naked_no_prologue_spec` 10/11 as on the base;
-`native_noop_invocation_identity_spec` 2/2,
+`native_noop_invocation_identity_spec` 3/3 (on vs off key),
 `llvm_backend_linear_emit_sort_spec` 4/4.
