@@ -5,9 +5,10 @@ use std.spec.{describe, it, expect}
 use std.common.debug.contracts_v1.{debug_wire_v1}
 use std.daemon_sdk.types.{DaemonConfig}
 use std.daemon_sdk.protocol.{write_daemon_response}
+use std.nogc_sync_mut.daemon_sdk.protocol.{daemon_response_to_text}
 use std.io_runtime.{file_write, mkdir_p, dir_remove_all, getpid, file_exists, dir_list_or_empty, time_now_monotonic_ms}
 use app.debug_broker.protocol_v1.{BrokerStatusV1, broker_request_v1, broker_reply_v1, reply_encode, op_changes_state}
-use app.debug_broker.transport.{OwnerHealthV1, broker_config, broker_call, broker_prepare_dirs, broker_owner_claim, broker_owner_release, broker_owner_health_with, broker_may_replace_owner, broker_read_incarnation, broker_call_watching}
+use app.debug_broker.transport.{OwnerHealthV1, broker_config, broker_call, broker_prepare_dirs, broker_owner_claim, broker_owner_release, broker_owner_health_with, broker_may_replace_owner, broker_read_incarnation, broker_call_watching, broker_sock_outcome}
 
 val ROOT: text = "build/tmp/broker_transport_spec"
 
@@ -173,3 +174,33 @@ describe "debug broker owner loss while waiting (A12)":
         write_daemon_response(reply_encode(broker_reply_v1("r-9", BrokerStatusV1.Ok, "done", None, 7, 9, "")), cfg.response_dir)
         val reply = broker_call_watching(cfg, resume_req("r-9"), 2000)
         expect(reply.cursor).to_equal(7)
+
+describe "debug broker socket lane outcome (R27, N7-P2-1)":
+    it "falls back to file IPC only when nothing was sent on the lane":
+        val r = broker_sock_outcome(resume_req("s-1"), false, None, "connect refused")
+        expect(r.is_none()).to_equal(true)
+
+    it "a mutation sent on the lane with no reply is OutcomeUnknown, never a file-IPC replay":
+        val r = broker_sock_outcome(resume_req("s-2"), true, None, "pipe broken")
+        expect(r.is_some()).to_equal(true)
+        var unknown = false
+        var id = ""
+        match r:
+            case Some(x):
+                id = x.request_id
+                match x.status:
+                    case BrokerStatusV1.OutcomeUnknown: unknown = true
+                    case _: unknown = false
+            case None: unknown = false
+        expect(unknown).to_equal(true)
+        expect(id).to_equal("s-2")
+
+    it "an empty reply frame after send is not a fallback either":
+        val r = broker_sock_outcome(resume_req("s-3"), true, Some(""), "")
+        expect(r.is_some()).to_equal(true)
+
+    it "a decoded reply on the lane is returned as-is":
+        val frame = daemon_response_to_text(reply_encode(broker_reply_v1("s-4", BrokerStatusV1.Ok, "done", None, 5, 9, "")))
+        match broker_sock_outcome(resume_req("s-4"), true, Some(frame), ""):
+            case Some(x): expect(x.cursor).to_equal(5)
+            case None: expect(false).to_equal(true)
