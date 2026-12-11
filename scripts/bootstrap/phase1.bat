@@ -18,7 +18,7 @@ set "SHS_ENTRY=0"
 set "PASSTHROUGH="
 
 :parse_args
-if "%~1"=="" goto :args_done
+if "%1"=="" goto :args_done
 set "ARG=%~1"
 if /i "%ARG%"=="--help" goto :show_help
 if /i "%ARG%"=="-h" goto :show_help
