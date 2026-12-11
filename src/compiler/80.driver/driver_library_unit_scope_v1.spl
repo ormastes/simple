@@ -10,6 +10,12 @@
 # in it lists `project.source_paths` the scope is INACTIVE and every later
 # check is one integer compare: today's tree takes that path.
 #
+# With SIMPLE_LIB_UNITS_ACTIVATE set (Fable ruling item 7) the entry is
+# ignored: the scope is read from src/lib/simple.sdn plus the src/compiler and
+# src/app manifests, relative to cwd (the checkout root), so an entry outside
+# every unit cannot switch admission off, and a scope that ends INACTIVE is the
+# error LIBRARY_UNIT_SCOPE_INACTIVE, never a silent no-op.
+#
 # Load errors: the BFS keeps draining after a manifest that cannot be read or
 # parsed. If any manifest read (parsed, or the raw text of a broken one) names
 # `source_paths`, the scope FAILS with the first error (every check returns
@@ -31,7 +37,8 @@ use compiler.driver.driver_build.library_unit_plan_v1.{LibraryUnitDeclV1,
 use compiler.driver.driver_build.library_unit_resolve_v1.{library_unit_scope_v1,
     library_unit_import_check_v1, library_unit_owner_v1}
 use compiler.driver.cache.native_object_source_key_v1.{native_scv_snapshot_root_v1}
-use compiler.driver.driver_build.library_unit_activation_v1.{library_unit_manifest_read_v1}
+use compiler.driver.driver_build.library_unit_activation_v1.{library_unit_manifest_read_v1,
+    library_unit_activation_requested_v1, LibraryUnitActivationV1, LIBRARY_UNIT_ACTIVATION_ENV_V1}
 
 val _LU_SCOPE_UNLOADED_V1: i64 = 0
 val _LU_SCOPE_INACTIVE_V1: i64 = 1
@@ -91,14 +98,32 @@ fn _lu_nearest_manifest_dir_v1(file: text) -> text:
         dir = _lu_parent_v1(dir)
     ""
 
+# Under the opt-in the scope never depends on the entry: it is the closure of
+# the stdlib root manifest plus the compiler and app manifests (the governed
+# roots, so their files are owned), and an inactive result is an error.
 fn _lu_scope_load_v1(importer: text):
-    val root = _lu_nearest_manifest_dir_v1(importer)
-    if root == "":
-        _lu_scope_state_v1 = _LU_SCOPE_INACTIVE_V1
+    if library_unit_activation_requested_v1() == LibraryUnitActivationV1.Off:
+        val root = _lu_nearest_manifest_dir_v1(importer)
+        if root == "":
+            _lu_scope_state_v1 = _LU_SCOPE_INACTIVE_V1
+            return
+        _lu_scope_load_from_v1([root], importer)
         return
+    var roots: [text] = ["src/lib"]
+    for r in ["src/compiler", "src/app"]:
+        if file_exists(_lu_manifest_v1(r)):
+            roots.push(r)
+    _lu_scope_load_from_v1(roots, importer)
+    if _lu_scope_state_v1 == _LU_SCOPE_INACTIVE_V1:
+        _lu_scope_error_v1 = "LIBRARY_UNIT_SCOPE_INACTIVE: {LIBRARY_UNIT_ACTIVATION_ENV_V1} is set but the library-unit scope from src/lib/simple.sdn lists no unit (cwd must be the checkout root)"
+        _lu_scope_state_v1 = _LU_SCOPE_FAILED_V1
+
+fn _lu_scope_load_from_v1(roots: [text], importer: text):
     var decls: [LibraryUnitDeclV1] = []
     var seen: {text: bool} = {}
-    var queue: [text] = [root]
+    var queue: [text] = []
+    for r in roots:
+        queue.push(r)
     var error = ""
     var listed = false
     var i = 0

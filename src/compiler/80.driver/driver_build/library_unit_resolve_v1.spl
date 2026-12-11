@@ -11,7 +11,11 @@
 # directory unit) is inert by construction. A checked import must land in the
 # importer's own unit or a DIRECT dependency (§4 lists direct dependencies
 # exhaustively); anything else, including a target no declared unit owns, is
-# an error, never a silent pick.
+# an error, never a silent pick. An importer under src/lib, src/compiler or
+# src/app that no unit owns is LIBRARY_UNIT_IMPORTER_UNOWNED (Fable ruling
+# item 7); other unowned files are one implicit client unit. Directory units
+# (no source list) are still not enforced as importers: their dependency
+# rule waits for the compiler/app unit manifests.
 
 use compiler.driver.driver_build.library_unit_plan_v1.{LibraryUnitDeclV1}
 
@@ -44,6 +48,10 @@ fn _library_unit_owner_index_v1(scope: LibraryUnitScopeV1, path: text) -> i64:
         i = i + 1
     best
 
+# Repo-relative roots whose every file must belong to a declared unit.
+fn _library_unit_governed_v1(path: text) -> bool:
+    path.starts_with("src/lib/") or path.starts_with("src/compiler/") or path.starts_with("src/app/")
+
 pub fn library_unit_owner_v1(scope: LibraryUnitScopeV1, path: text) -> text:
     val i = _library_unit_owner_index_v1(scope, path)
     if i < 0: "" else: scope.units[i].name
@@ -52,6 +60,11 @@ pub fn library_unit_import_check_v1(scope: LibraryUnitScopeV1, importer: text,
         target: text, module_path: text) -> Result<(), text>:
     val ii = _library_unit_owner_index_v1(scope, importer)
     if ii < 0:
+        # Files outside the governed roots (user code, test/, examples/) are
+        # one implicit client unit; a governed file no unit owns is an error,
+        # never an unchecked importer.
+        if _library_unit_governed_v1(importer):
+            return Err("LIBRARY_UNIT_IMPORTER_UNOWNED: {importer} is under a governed root (src/lib, src/compiler, src/app) but no declared unit owns it; import '{module_path}' cannot be checked")
         return Ok(())
     val iu = scope.units[ii]
     if iu.sources.len() == 0:
