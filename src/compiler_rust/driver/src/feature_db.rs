@@ -331,8 +331,17 @@ fn extract_description(doc_block: &str) -> String {
     doc_block.lines().next().unwrap_or("").trim().to_string()
 }
 
-pub fn update_feature_db_from_spipe(db_path: &Path, specs: &[PathBuf], failed_specs: &[PathBuf]) -> Result<(), String> {
-    let mut db = load_feature_db(db_path).unwrap_or_else(|_| FeatureDb::new());
+pub fn update_feature_db_from_spipe(
+    project_root: &Path,
+    specs: &[PathBuf],
+    failed_specs: &[PathBuf],
+) -> Result<(), String> {
+    // This is an evidence snapshot, not the workflow tracker. Never read or
+    // overwrite its lifecycle, intake, links, validity or closure metadata.
+    // Start from the executed sweep rather than carrying stale observations.
+    let docs_dir = project_root.join("build/tracking/spipe");
+    let db_path = docs_dir.join("feature_db.sdn");
+    let mut db = FeatureDb::new();
     let failed_set: BTreeMap<String, bool> = failed_specs
         .iter()
         .map(|path| (path.display().to_string(), true))
@@ -362,9 +371,11 @@ pub fn update_feature_db_from_spipe(db_path: &Path, specs: &[PathBuf], failed_sp
         record.valid = seen_ids.contains_key(&record.id);
     }
 
-    save_feature_db(db_path, &db).map_err(|e| e.to_string())?;
-    let docs_dir = Path::new("doc/08_tracking/feature");
-    let _ = generate_feature_docs(&db, docs_dir);
+    if let Some(parent) = db_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    save_feature_db(&db_path, &db).map_err(|e| e.to_string())?;
+    generate_feature_docs(&db, &docs_dir)?;
     Ok(())
 }
 
@@ -1227,7 +1238,29 @@ fn title_case_category(value: &str) -> String {
 
 #[cfg(test)]
 mod tracking_status_tests {
-    use super::normalize_tracking_status;
+    use super::{normalize_tracking_status, update_feature_db_from_spipe};
+    use std::fs;
+
+    #[test]
+    fn spipe_snapshot_does_not_mutate_tracking_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let tracking_dir = root.path().join("doc/08_tracking/feature");
+        fs::create_dir_all(&tracking_dir).unwrap();
+        let tracking = tracking_dir.join("feature_db.sdn");
+        let original = "features |id, status, requirement, external_id, valid|\n    FR-1, open, req, GH-42, true\n\nfeature_intake |feature_id, intake_state, raw_status|\n    FR-1, accepted, current\n";
+        fs::write(&tracking, original).unwrap();
+        let spec = root.path().join("feature_spec.spl");
+        fs::write(&spec, "#[id(\"FR-1\")]\ndescribe \"observed feature\":\n    it \"fails\":\n        expect(1).to_equal(2)\n").unwrap();
+        let evidence = root.path().join("build/tracking/spipe");
+        let snapshot = evidence.join("feature_db.sdn");
+        update_feature_db_from_spipe(root.path(), &[spec.clone()], &[spec]).unwrap();
+        assert!(snapshot.is_file());
+        let observed = super::load_feature_db(&snapshot).unwrap();
+        assert_eq!(observed.records["FR-1"].status, "blocked");
+        assert_eq!(fs::read_to_string(&tracking).unwrap(), original);
+        assert!(evidence.join("feature.md").is_file());
+        assert!(!tracking_dir.join("feature.md").exists());
+    }
 
     #[test]
     fn canonical_lifecycle_spellings_survive_normalization() {

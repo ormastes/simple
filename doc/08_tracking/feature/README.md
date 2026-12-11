@@ -16,6 +16,11 @@ this folder tracks workflow state and external task-system links.
 | `group/*.md` | Generated per-group/device/component pages |
 | `TEMPLATE.md` | Manual row/entry guidance |
 
+A full SPipe test sweep writes its generated spec snapshot and pages under
+`build/tracking/spipe/`; it does not rewrite the canonical workflow table or
+its generated tracking pages. Test outcomes are observations, not lifecycle
+transitions or proof of feature acceptance.
+
 ## Lifecycle
 
 `request` means the feature is proposed or imported from GitHub/another task
@@ -23,7 +28,13 @@ system. `current` means accepted or actively being worked. `done` is reserved
 for rows with complete pipeline evidence. `blocked` and `rejected` are terminal
 or waiting states with a note in the description or external issue.
 
-`done` requires these fields to be populated:
+During the reader/writer compatibility rollout, new requests use `open` with
+`feature_intake.intake_state=proposed`. The intake side table keeps
+`feature_id`, `intake_state`, `raw_status`, and `recorded_at` together; a `current`
+legacy record becomes `open`/`accepted` unless explicit active ownership
+justifies `in_progress`. The primary table retains its 27-column layout.
+
+`done` (canonical `closed` with completed disposition) requires these fields to be populated:
 
 `requirement`, `research`, `plan`, `architecture`, `design`, `system_spec`,
 `spec_doc`, and `implementation`.
