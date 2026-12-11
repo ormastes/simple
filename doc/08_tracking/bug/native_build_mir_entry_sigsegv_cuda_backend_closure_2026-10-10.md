@@ -41,3 +41,28 @@ and see whether MIR entry still crashes. If it does, take a backtrace.
   passed `3 total, 3 passed, 0 failed`.
 - **Status:** stays `open` (2026-10-10 MIR-entry SIGSEGV no longer reproduces in
   Rust seed compile; full native link on ARM64 awaits `clang++` / pure-Simple output verification).
+
+## Update 2026-12-11 (sub4-p2-native-verify, linux aarch64, release/1.0.0 `6cba93d6007`)
+
+Both runs were capped with `MemoryMax=12G` and run serially.
+
+- **Rust leg:** the note-4 recipe, run with the deployed seed `bin/local/simple`
+  (sha256 `c51f041049ac5486…`, seed-rev `02c60c366cd`).
+  - Exit 0: compiled 497/497 with 0 failed and **no SIGSEGV**, and **linked via
+    clang** to a 241 KB binary.
+  - Time 239.9 s (230.7 compile + 9.1 link); max RSS 0.56 GB.
+  - The binary runs with rc=0. `cuda_backend.spl` has no `main`, so only the
+    stub main executed.
+- **Pure-Simple leg:** the same recipe, run with the stage2-admitted binary
+  `/home/yoon/dev/simple-stage2-unblock/build/s2tip/stage3/aarch64-unknown-linux-gnu/stage2-admitted/simple`
+  (sha256 `b7e200439cbbe154…`, built from `8a7484785a2`).
+  - Environment: `SIMPLE_PARSE_SHARDING=0 SIMPLE_BOOTSTRAP=1 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1
+    SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1`, with a cold
+    cache scope.
+  - HIR passed 497/497. MIR was **entered without SIGSEGV** and reached
+    320/497 with 0 failed.
+  - It then hit the 2400 s timeout (rc=124; max RSS 0.92 GB). Single MIR
+    modules took up to ~165 s.
+- **Status:** stays open. The MIR-entry SIGSEGV did not reproduce on either
+  producer. Closing still needs a completed pure-Simple build artifact, which
+  needs more than 40 min or a faster MIR.
