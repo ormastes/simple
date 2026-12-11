@@ -58,6 +58,25 @@ pub fn compile_load<M: Module>(
             var
         };
         let val = builder.use_var(var);
+        // Cranelift Variables transport floats across blocks and closure
+        // captures as promoted f64 bit patterns in I64 (see
+        // body::coerce_to_i64_typed and rt_closure_get_capture). Recover the
+        // raw float for a float-typed MIR Load so downstream casts and method
+        // calls do not treat the IEEE-754 bits as an integer.
+        let val = match ctx.vreg_types.get(&dest).copied() {
+            Some(TypeId::F64) if builder.func.dfg.value_type(val) == types::I64 => {
+                builder
+                    .ins()
+                    .bitcast(types::F64, cranelift_codegen::ir::MemFlags::new(), val)
+            }
+            Some(TypeId::F32) if builder.func.dfg.value_type(val) == types::I64 => {
+                let wide = builder
+                    .ins()
+                    .bitcast(types::F64, cranelift_codegen::ir::MemFlags::new(), val);
+                builder.ins().fdemote(types::F32, wide)
+            }
+            _ => val,
+        };
         ctx.vreg_values.insert(dest, val);
         // Track which local this VReg was loaded from (used by push to store back)
         ctx.vreg_from_local.insert(dest, local_index);
