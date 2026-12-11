@@ -1,7 +1,7 @@
 # Perf: native-build of simple_web_html_layout_renderer.spl exceeds 300 s
 
 - Date: 2026-11-16
-- Status: closed (2026-12-11, see update at end)
+- Status: open (2026-12-11 close candidate, see update at end)
 - Area: compiler / native-build per-file compile time (Rust seed lane)
 
 ## Symptom
@@ -61,7 +61,7 @@ Status: open (partial; step 1 landed, steps 2-3 not done)
 - Plan: rebuild seed, run the renderer with the flag and `--timeout 900`, then
   add per-function timing inside the dominant phase to find the outlier.
 
-## Update 2026-12-11 (sub4-p2-native-verify, linux aarch64) — CLOSED
+## Update 2026-12-11 (sub4-p2-native-verify, linux aarch64) — close candidate
 
 Re-measured on release/1.0.0 `6cba93d6007` with the deployed Rust seed
 (`bin/local/simple`, 55214880 B, 2026-12-07, sha256 `c51f041049ac5486…`,
@@ -83,3 +83,6 @@ SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NATIVE_FILE_TIMING=1 SIMPLE_CACHE_SCOPE=<fresh
   open check above.
 - Exit 1 comes only from the link step: 206 `rt_cuda_*` runtime symbols are
   unresolved for this library-only closure. That is unrelated to compile time.
+- Not closed: the CU-015 close gate (`check-bug-close-evidence.shs`) needs a
+  reproducer and a prevention `_spec.spl`. A per-file native-build time budget
+  spec is the remaining work.
