@@ -1,0 +1,70 @@
+# @cover src/lib/common/sdn/parser.spl 60%
+"""
+# SDN parser: JSON-form keys decode; non-ASCII leading comment pins keys
+
+Bug: doc/08_tracking/bug/db/sdn_parser_non_ascii_and_json_keys_2026-11-12.sdn
+Repro 2 reproduced 2026-12-11 (linux-aarch64 seed): parse("{\"code\":\"E1\"}")
+yielded a dict keyed by the literal text "code" (quotes included), so
+.get("code") missed. Fix: mapping/inline-dict/span/duplicate-key key
+extraction routes quoted keys through sdn_decode_quoted_scalar_v1.
+Repro 1 (non-ASCII bytes in a leading # comment shift keys) was observed on
+the Windows seed .exe 2026-11-12 and does not reproduce on the current
+linux-aarch64 seed; pinned here as a no-regression assertion.
+"""
+
+# @tag: unit, lib, sdn, parser
+
+use std.spec.{describe, it, expect}
+use std.common.sdn.parser.{parse}
+use std.common.sdn.value.{SdnValue}
+
+describe "sdn parser json-form keys":
+    it "parses a single-line JSON object without quote characters in keys":
+        match parse("{\"code\":\"E1\"}"):
+            case Ok(v):
+                match v:
+                    case SdnValue.Dict(d):
+                        expect(d.has("code")).to_equal(true)
+                        expect(d.has("\"code\"")).to_equal(false)
+                    case other: expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal("")
+
+    it "parses a multi-line JSON object without quote characters in keys":
+        match parse("{\n  \"code\": \"E1\",\n  \"msg\": \"x\"\n}"):
+            case Ok(v):
+                match v:
+                    case SdnValue.Dict(d):
+                        expect(d.has("code")).to_equal(true)
+                        expect(d.has("msg")).to_equal(true)
+                    case other: expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal("")
+
+    it "decodes quoted keys in inline dicts alongside plain keys":
+        match parse("{{\"a\": 1, b: 2}}"):
+            case Ok(v):
+                match v:
+                    case SdnValue.Dict(d):
+                        expect(d.has("a")).to_equal(true)
+                        expect(d.has("b")).to_equal(true)
+                    case other: expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal("")
+
+    it "keeps plain SDN keys untouched":
+        match parse("code: E1\nmsg: x\n"):
+            case Ok(v):
+                match v:
+                    case SdnValue.Dict(d):
+                        expect(d.has("code")).to_equal(true)
+                    case other: expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal("")
+
+    it "pins keys intact behind a non-ASCII leading comment":
+        val src = "# policy § rules — v2\ndiagnostic_policy:\n    version: 1\n    rules: 3\n"
+        match parse(src):
+            case Ok(v):
+                match v:
+                    case SdnValue.Dict(d):
+                        expect(d.has("diagnostic_policy")).to_equal(true)
+                        expect(d.has("ostic_policy")).to_equal(false)
+                    case other: expect(false).to_equal(true)
+            case Err(e): expect(e).to_equal("")
