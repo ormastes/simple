@@ -854,3 +854,16 @@ fn empty_lambdas_capture_macro_arguments_for_both_spellings() {
         assert_eq!(evaluate_loaded(&main_path), 7, "{spelling}");
     }
 }
+
+#[test]
+fn empty_lambdas_capture_i18n_bindings_for_both_spellings() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    for spelling in [r"\:", r"\():", r"\ *:"] {
+        let source = format!(
+            "fn scope(name: text) -> i32:\n    val greet = {spelling} Greet_\"Hi {{u}}\"{{u: name}}\n    if greet() == \"Hi Ada\":\n        return 1\n    return 0\n\nfn main() -> i32:\n    return scope(\"Ada\")\n"
+        );
+        fs::write(&main_path, source).unwrap();
+        assert_eq!(evaluate_loaded(&main_path), 1, "{spelling}");
+    }
+}

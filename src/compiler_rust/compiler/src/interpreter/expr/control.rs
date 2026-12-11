@@ -1005,6 +1005,19 @@ fn collect_free_vars_recursive(expr: &Expr, bound: &mut Vec<String>, vars: &mut 
                 collect_free_vars_recursive(&arg.value, bound, vars);
             }
         }
+        Expr::I18nTemplate { args, parts, .. } => {
+            for (_, value) in args {
+                collect_free_vars_recursive(value, bound, vars);
+            }
+            for part in parts {
+                if let FStringPart::Expr(expr) | FStringPart::ExprWithFormat(expr, _) = part {
+                    // Bare identifiers name placeholders, while complex expressions run inline.
+                    if !matches!(expr, Expr::Identifier(_)) {
+                        collect_free_vars_recursive(expr, bound, vars);
+                    }
+                }
+            }
+        }
         Expr::FString { parts, .. } => {
             for part in parts {
                 match part {
