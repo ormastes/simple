@@ -602,7 +602,24 @@ impl<'a> MirLowerer<'a> {
     /// and the result cannot hold it: a builtin text query (never a user
     /// `text.m` / UFCS function of that name, which could keep the receiver)
     /// with a scalar result. JIT release lane only.
-    pub(super) fn is_fresh_text_temp_receiver(&self, receiver: &HirExpr, method: &str, result_ty: TypeId) -> bool {
+    /// Todo 1125: the JIT release lane is on and no co-compiled function
+    /// (the pure-Simple runtime's `core_string.spl`, a user definition) is
+    /// named `runtime_name`, so a call emitted to it reaches the Rust runtime,
+    /// whose text results are never a string it was given.
+    pub(super) fn fresh_text_runtime_result_ok(&self, runtime_name: &str) -> bool {
+        self.block_array_release
+            && !self.hir_functions_by_name.contains_key(runtime_name)
+            && !self.function_param_types.contains_key(runtime_name)
+            && !self.borrow_summary.shadows(runtime_name)
+    }
+
+    pub(super) fn is_fresh_text_temp_receiver(
+        &self,
+        receiver: &HirExpr,
+        method: &str,
+        arg_count: usize,
+        result_ty: TypeId,
+    ) -> bool {
         const TEXT_QUERIES: [&str; 14] = [
             "len",
             "length",
@@ -619,7 +636,19 @@ impl<'a> MirLowerer<'a> {
             "byte_at",
             "hash",
         ];
-        if !self.block_array_release || !TEXT_QUERIES.contains(&method) || self.function_param_types.contains_key(method) {
+        if !self.block_array_release {
+            return false;
+        }
+        // Todo 1125: a text-producing builtin (`trim`, `lower`, `upper`,
+        // `replace`, `substring`) whose result never is its receiver. Only
+        // a hint: the receiver is dropped only when the call's own result
+        // register was confirmed (`fresh_text_call_regs`, set where the MIR
+        // emits the runtime function), so any other dispatch keeps it.
+        if result_ty == TypeId::STRING && super::array_move::is_fresh_text_method_name(method, arg_count) {
+            return receiver.ty == TypeId::STRING
+                && super::array_move::is_fresh_text_expr(receiver, Some(&self.borrow_summary), self.type_registry);
+        }
+        if !TEXT_QUERIES.contains(&method) || self.function_param_types.contains_key(method) {
             return false;
         }
         let scalar_result = matches!(
@@ -2012,12 +2041,44 @@ impl<'a> MirLowerer<'a> {
                 // definition of that name (the pure-Simple runtime's
                 // `core_string.spl` returns an empty receiver itself) could
                 // be what the call binds to.
-                if self.block_array_release
-                    && !self.hir_functions_by_name.contains_key(runtime_name)
-                    && !self.function_param_types.contains_key(runtime_name)
-                {
+                if self.fresh_text_runtime_result_ok(runtime_name) {
                     self.fresh_text_call_regs.insert(dest);
                 }
+                return Ok(dest);
+            }
+
+            // Todo 1125: `s.replace(a, b)` with text pattern and replacement,
+            // JIT release lane only. `rt_string_replace` always returns a
+            // string of its own for a text receiver, so the result is
+            // confirmed here instead of leaving it to codegen's by-name
+            // dispatch. Refused (old route, unconfirmed) when a co-compiled
+            // function could be what `replace` or the runtime name binds to.
+            if method == "replace"
+                && args.len() == 2
+                && args[0].ty == TypeId::STRING
+                && args[1].ty == TypeId::STRING
+                && self.fresh_text_runtime_result_ok("rt_string_replace")
+                && !self.borrow_summary.shadows("replace")
+                && !TEXT_HASH_OWNERS
+                    .iter()
+                    .any(|owner| self.function_param_types.contains_key(&format!("{owner}.replace")))
+            {
+                // Lowered in place (not through a cloned argument list): the
+                // receiver's own expression is what a fresh-receiver drop
+                // keys on (`fresh_text_receiver`).
+                let receiver_reg = self.lower_expr(receiver)?;
+                let pattern_reg = self.lower_expr(&args[0])?;
+                let replacement_reg = self.lower_expr(&args[1])?;
+                let dest = self.with_func(|func, current_block| {
+                    let dest = func.new_vreg();
+                    func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                        dest: Some(dest),
+                        target: crate::mir::effects::CallTarget::from_name("rt_string_replace"),
+                        args: vec![receiver_reg, pattern_reg, replacement_reg],
+                    });
+                    dest
+                })?;
+                self.fresh_text_call_regs.insert(dest);
                 return Ok(dest);
             }
 
@@ -2051,7 +2112,7 @@ impl<'a> MirLowerer<'a> {
                         .push(MirInst::ConstInt { dest, value: 1 });
                     dest
                 })?;
-                return self.with_func(|func, current_block| {
+                let dest = self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
                     func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
                         dest: Some(dest),
@@ -2059,7 +2120,13 @@ impl<'a> MirLowerer<'a> {
                         args: vec![receiver_reg, start_reg, end_reg, step_reg],
                     });
                     dest
-                });
+                })?;
+                // Todo 1125: `rt_slice_text_bytes` copies even the whole
+                // string, so a text receiver's slice is a string of its own.
+                if self.fresh_text_runtime_result_ok("rt_slice_text_bytes") {
+                    self.fresh_text_call_regs.insert(dest);
+                }
+                return Ok(dest);
             }
         }
 

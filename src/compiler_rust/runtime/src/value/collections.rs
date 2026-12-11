@@ -7266,8 +7266,14 @@ pub extern "C" fn rt_string_replace(
     let str_len = rt_string_len(string);
     let pat_len = rt_string_len(pattern);
     let rep_len = rt_string_len(replacement);
-    if str_len < 0 || pat_len < 0 || rep_len < 0 {
+    if str_len < 0 {
         return string;
+    }
+    if pat_len < 0 || rep_len < 0 {
+        // Todo 1125: a text receiver always gets a string of its own back
+        // (the seed JIT frees a confirmed `replace` result, so it must
+        // never be the receiver).
+        return rt_string_new(rt_string_data(string), str_len as u64);
     }
 
     let str_data = rt_string_data(string);
@@ -8312,11 +8318,13 @@ pub extern "C" fn rt_slice_text_bytes(collection: RuntimeValue, start: i64, end:
         if step != 1 || start >= end {
             return rt_string_new(std::ptr::null(), 0);
         }
-        // Identity fast path, as in `rt_slice`.
-        if start == 0 && end == len {
-            return collection;
-        }
         let data = str_ptr.add(1) as *const u8;
+        // Todo 1125: the whole string is copied too (no identity fast path):
+        // `substring` always returns a string of its own, so the seed JIT
+        // can free a confirmed result without freeing the receiver.
+        if start == 0 && end == len {
+            return rt_string_new(data, len as u64);
+        }
         // UTF-8 slice audit, stage 1 (COUNTING ONLY, default off).
         if crate::text_slice_audit::enabled() {
             let src = std::slice::from_raw_parts(data, len as usize);

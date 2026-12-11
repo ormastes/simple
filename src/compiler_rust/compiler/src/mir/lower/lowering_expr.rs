@@ -289,7 +289,7 @@ impl<'a> MirLowerer<'a> {
                 }
                 // Todo 1125: a fresh-text receiver no name holds dies with
                 // a builtin text query whose scalar result cannot alias it.
-                let text_temp = self.is_fresh_text_temp_receiver(receiver, method, expr_ty);
+                let text_temp = self.is_fresh_text_temp_receiver(receiver, method, args.len(), expr_ty);
                 let outer_capture = if text_temp {
                     self.fresh_text_receiver
                         .replace((&**receiver as *const HirExpr as usize, None))
@@ -305,7 +305,11 @@ impl<'a> MirLowerer<'a> {
                 if text_temp {
                     let captured = std::mem::replace(&mut self.fresh_text_receiver, outer_capture);
                     if let Some((_, Some((recv, recv_block)))) = captured {
-                        if self.is_owned_fresh_text(receiver, recv) {
+                        // A text result must be the confirmed runtime call
+                        // (never the receiver); a scalar one cannot alias it.
+                        if self.is_owned_fresh_text(receiver, recv)
+                            && (expr_ty != TypeId::STRING || self.fresh_text_call_regs.contains(&reg))
+                        {
                             self.with_func(|func, current_block| {
                                 // Only in straight-line code: the receiver's
                                 // block must still be current so the drop

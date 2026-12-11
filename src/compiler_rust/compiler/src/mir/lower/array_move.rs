@@ -1992,17 +1992,47 @@ pub(super) fn fresh_text_lambda_locals(func: &HirFunction, borrow: Option<&Borro
 }
 
 /// Todo 1125: `s.trim()`, `s.lower()` / `to_lower()`, `s.upper()` /
-/// `to_upper()` on a text receiver. The MIR lowering sends exactly these to
-/// `rt_string_trim` / `_to_lower` / `_to_upper`, which never return a heap
-/// string they were given (an empty one yields the shared cached ""), and
-/// records that call's result (`fresh_text_call_regs`); any other dispatch
-/// is not confirmed and so never freed.
+/// `to_upper()`, `s.replace(a, b)` (text `a`, `b`) and `s.substring(..)` on a
+/// text receiver. The MIR lowering sends these to `rt_string_trim` /
+/// `_to_lower` / `_to_upper` / `rt_string_replace` / `rt_slice_text_bytes`,
+/// which never return a heap string they were given (an empty one yields the
+/// shared cached ""), and records that call's result
+/// (`fresh_text_call_regs`); any other dispatch is not confirmed and so
+/// never freed.
 pub(super) fn is_fresh_text_method(e: &HirExpr) -> bool {
     matches!(&e.kind, HirExprKind::MethodCall { receiver, method, args, .. }
         if e.ty == TypeId::STRING
             && receiver.ty == TypeId::STRING
-            && args.is_empty()
-            && matches!(method.as_str(), "trim" | "lower" | "to_lower" | "upper" | "to_upper"))
+            && is_fresh_text_method_name(method.as_str(), args.len())
+            && (method != "replace" || args.iter().all(|a| a.ty == TypeId::STRING)))
+}
+
+/// Todo 1125: the runtime function the MIR emits for a text-producing
+/// builtin method (see [`is_fresh_text_method_name`]).
+fn fresh_text_method_runtime(method: &str) -> Option<&'static str> {
+    match method {
+        "trim" => Some("rt_string_trim"),
+        "lower" | "to_lower" => Some("rt_string_to_lower"),
+        "upper" | "to_upper" => Some("rt_string_to_upper"),
+        "replace" => Some("rt_string_replace"),
+        "substring" => Some("rt_slice_text_bytes"),
+        _ => None,
+    }
+}
+
+/// Todo 1125: the text-producing builtins whose runtime function never
+/// returns a heap string it was given: `trim` / `lower` / `upper`
+/// (`rt_string_trim` / `_to_lower` / `_to_upper`), `replace(a, b)`
+/// (`rt_string_replace`, a copy even when nothing matches) and
+/// `substring(a[, b])` (`rt_slice_text_bytes`, a copy even of the whole
+/// string). The MIR records a result only where it emits that function.
+pub(super) fn is_fresh_text_method_name(method: &str, arg_count: usize) -> bool {
+    match method {
+        "trim" | "lower" | "to_lower" | "upper" | "to_upper" => arg_count == 0,
+        "replace" => arg_count == 2,
+        "substring" => matches!(arg_count, 1 | 2),
+        _ => false,
+    }
 }
 
 /// Todo 1125: [`is_fresh_string_expr`], or a direct call to a function whose
@@ -2968,6 +2998,31 @@ fn allow_typed_string_local<S: StringReadScan>(scan: &mut S, e: &HirExpr) {
 
 fn scan_pure_string_consumer<S: StringReadScan>(scan: &mut S, e: &HirExpr) -> bool {
     match &e.kind {
+        // Todo 1125: a text-producing builtin only reads its receiver and
+        // text arguments; its result is a string of its own (see
+        // `is_fresh_text_method_name`). Not when a co-compiled function could
+        // be what the method or its runtime function binds to.
+        HirExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } if is_fresh_text_method(e)
+            && !scan.shadowed(method)
+            && fresh_text_method_runtime(method.as_str()).is_some_and(|rt| !scan.shadowed(rt)) =>
+        {
+            if let HirExprKind::Local(idx) = &receiver.kind {
+                if scan.local_ty(*idx) != TypeId::STRING {
+                    scan.mark_bad(*idx);
+                }
+            } else {
+                scan.visit_expr(receiver);
+            }
+            for arg in args {
+                allow_typed_string_local(scan, arg);
+            }
+            true
+        }
         HirExprKind::MethodCall {
             receiver,
             method,

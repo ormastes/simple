@@ -1,0 +1,94 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (section 5c)
+# todo: 1125 (doc/08_tracking/todo/todo_db.sdn)
+#
+# The seed JIT frees the fresh receiver of `trim` / `lower` / `replace` /
+# `substring` and treats a text local read through them as a pure read,
+# because the runtime versions never hand back a string they were given.
+# A module that defines a function of one of those names may bind the call
+# to its own body, which can keep the receiver. Each such call must keep
+# its receiver alive: the kept strings read back after churn. (Today the
+# builtin still wins for a text receiver, so nothing may be kept at all;
+# whatever is kept, and every result, must read back.)
+#
+# @jit_spec_entry
+
+use std.spec.step
+
+var KEPT: [text] = []
+
+fn trim(s: text) -> text:
+    KEPT.push(s)
+    s
+
+fn replace(s: text, a: text, b: text) -> text:
+    KEPT.push(s)
+    s
+
+fn substring(s: text, a: i64) -> text:
+    KEPT.push(s)
+    s
+
+fn bang(w: text) -> text:
+    w + "!"
+
+fn cut(w: text) -> text:
+    w + "."
+
+var RESULTS: [text] = []
+
+fn fresh_receivers(w: text) -> i64:
+    val t = bang(w).trim()
+    val r = bang(w + "r").replace("x", "y")
+    val u = bang(w + "s").substring(0)
+    RESULTS.push(t)
+    RESULTS.push(r)
+    RESULTS.push(u)
+    t.len() + r.len() + u.len()
+
+fn all_in(xs: [text], allowed: [text]) -> bool:
+    var ok = true
+    for x in xs:
+        var hit = false
+        for a in allowed:
+            if x == a:
+                hit = true
+        if not hit:
+            ok = false
+    ok
+
+fn accum(n: i64) -> i64:
+    var s = "a" + "b"
+    var i = 0
+    while i < n:
+        s = cut(s.trim())
+        i = i + 1
+    s.len()
+
+fn churn() -> i64:
+    var k = 0
+    var acc = 0
+    while k < 3000:
+        val junk = "zzzzzzzz" + "{k}"
+        acc = acc + junk.byte_len()
+        k = k + 1
+    acc
+
+describe "seed JIT text method release with user-defined method names":
+    it "negative: a fresh receiver a user trim/replace/substring keeps stays alive":
+        step("Verify: the kept receivers read back after churn")
+        KEPT = []
+        RESULTS = []
+        expect(fresh_receivers("wq")).to_equal(3 + 4 + 4)
+        churn()
+        expect(RESULTS[0]).to_equal("wq!")
+        expect(RESULTS[1]).to_equal("wqr!")
+        expect(RESULTS[2]).to_equal("wqs!")
+        expect(all_in(KEPT, ["wq!", "wqr!", "wqs!"])).to_equal(true)
+
+    it "negative: an accumulator read through a keeping user trim stays alive":
+        step("Verify: every overwritten value reads back after churn")
+        KEPT = []
+        expect(accum(3)).to_equal(5)
+        churn()
+        expect(all_in(KEPT, ["ab", "ab.", "ab.."])).to_equal(true)
