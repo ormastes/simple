@@ -1110,6 +1110,64 @@ over `dbfs_driver` (5); the io HTTP server and WebSocket cores over `http`
 (6); `process_ops` dispatch into the process owners (3); and the
 path-primitive and `rt_prims` rows the owner said to leave.
 
+**Stage 3 back edges, owner decisions (2026-12-11).** For the back edges the
+opt-in Stage 3 closure walk reaches: (1) the `rt_secure_temp_dir_*` crossing
+moves into `nogc_sync_mut/io/secure_temp_dir` (std-io-sffi) and
+`sosix/secure_temp_dir` keeps its names as facades over it (the sosix file
+itself stays in sosix); (2) the path-taking primitives rt-base needs
+(`file_exists`, `file_read_bytes`, `host_os`) move into the rt-base leaf
+`nogc_sync_mut/rt_path_prims`, re-exported by `io_runtime`; `host_os` maps
+the runtime's `rt_platform_name` with no shell fallback; (3) `sffi/admission`
+and `dynlib_exact_admission_v1` move up into a unit above crypto, rt-base
+keeps only the unchecked loader, and crypto stays one unit (shape pending:
+the checked half of `sffi/dynamic` and the rt-base facades that re-export
+`tile_aot`/`sffi_signature` move with it).
+
+**Stage 3 back edges, layering rulings (Fable, 2026-12-11).** All three use
+direct layering; none adds a registration hook or global mutable state.
+Q1, dynamic loading: rt-base keeps the unchecked loader **and** the
+exact-digest loader `ExactArtifactDynLib` (it hashes through the runtime
+extern `rt_file_hash_sha256` and imports nothing above rt-base). This is a
+deliberate deviation from decision (3) above, which kept only the unchecked
+loader. The policy is an explicit immutable value passed as a parameter:
+`DynLoadPolicyV1 = Unchecked | ExactDigest(sha256_hex)` and
+`dynlib_load_by_policy_v1(path, policy)` in `sffi/dynamic` (first consumers:
+`DynLoader.ensure_loaded_checked` and `backend_plugin/dynamic_loader`). A
+signed load is not a third arm: the signature-verified loader moves to
+`sffi/dynamic_signed` (std-security), which verifies the evidence and maps the
+sealed image itself through `ExactArtifactDynLib.load_exact_linux` (now
+`pub(package)`), not through `ExactDigest` or `dynlib_load_by_policy_v1`.
+`sffi/admission`, `dynlib_exact_admission_v1`,
+`dynlib_generation_v1`, `sffi_signature` and its two facades, and
+`environment_variants/signed_native_publication_v1` move to std-security;
+`sffi/tile_aot` moves to std-processing (the two `sffi/__init__` re-exports
+are dropped); the three environment-variant callable owners move to
+std-host-adapters. Q2, process ops: the process owners
+(`group_process_owner`, `linux_process_owner`, `windows_redirected_process`,
+`windows_process_owner`, `windows_process_text`) move down to std-io-sffi;
+the Windows headroom snapshot moves into the io leaf
+`io/windows_memory_headroom_v1` and `sosix/windows_memory_v1` re-exports it.
+Q3, resource scope: the import-free `common/process/resource_contract_v1`
+(std-io-sffi) holds what `io/resource_scope` produces; `perf/execution_metrics`
+re-exports it. With the EnvToolIdentity core leaf the whole-tree back edges go
+136 -> 114 with 0 new. Item 7 admission (enforced under the opt-in only):
+an unowned file under `src/lib`, `src/compiler` or `src/app` is
+`LIBRARY_UNIT_IMPORTER_UNOWNED`; the implicit client unit (test/, examples/,
+user code) may not import the unchecked loader `sffi/dynamic` directly
+(`std.nogc_sync_mut.sffi.dynamic` or `std.sffi.dynamic`, keyed on the
+resolved file) -- `LIBRARY_UNIT_CLIENT_UNCHECKED_LOADER`. The governed roots
+are carried by the scope, so with the opt-in off neither rule fires. The
+Stage 3 walk (entry `src/app`) has no client importer; 21 test/ files import
+the loader directly and would fail if run under the opt-in (spec runs do not
+set it). Known limit: the rule keys on the resolved target file, so a client
+that takes `std.sffi.{DynLib}` through the facade `sffi/__init__.spl` (which
+re-exports `DynLib`, `DynLoader`, `sffi_lib_path`, `sffi_call` from
+`sffi/dynamic`) is not caught. Fable decision (2026-12-11): before the
+default flip, test/ importers are exempt from
+`LIBRARY_UNIT_CLIENT_UNCHECKED_LOADER`, since tests may reach private
+surface; today that exemption needs no code because spec runs do not set the
+opt-in, and the flip must add it explicitly.
+
 **Moves follow-ups (2026-12-10).** `app/dap/nogc_sync_mut/dap_comm_adapter`
 is deleted: after `baremetal/mod` dropped its unused import nothing imports the
 file or names `DapCommAdapter`, and its own import (`app.dap.nogc_sync_mut.adapter`)

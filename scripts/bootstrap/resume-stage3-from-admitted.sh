@@ -1020,6 +1020,17 @@ case "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-}" in
      stage3_whole_program_env=SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 ;;
   *) echo "error: SIMPLE_BOOTSTRAP_WHOLE_PROGRAM must be unset or exactly 1" >&2; exit 1 ;;
 esac
+# Library-unit activation opt-in (semantic_library_units.md §6): only the
+# value 1 is forwarded (as the raw value, like SIMPLE_MIR_SHARDING) to
+# lib/stage3-native-build-worker.sh, which re-validates it and puts
+# SIMPLE_LIB_UNITS_ACTIVATE=1 on its env -i child; the word is hashed into the
+# Stage 3 args receipt. Unset adds nothing.
+stage3_lib_units_env=
+case "${SIMPLE_LIB_UNITS_ACTIVATE:-}" in
+  '') ;;
+  1) stage3_lib_units_env=SIMPLE_LIB_UNITS_ACTIVATE=1 ;;
+  *) echo "error: SIMPLE_LIB_UNITS_ACTIVATE must be unset or exactly 1" >&2; exit 1 ;;
+esac
 # Per-file pipeline knob (P-F): SIMPLE_FILE_WORKERS env > config/bootstrap.sdn
 # stage3_file_workers > unset (compiler default NATIVE_PER_FILE_PIPELINE_DEFAULT_V1
 # in native_file_worker_v1.spl); bootstrap_select_stage3_file_workers in
@@ -1141,7 +1152,7 @@ elif [ "$stage3_guard_watch" = linux-proc-memavailable ]; then
 fi
 stage3_args=$(bootstrap_stage3_args_sha256 \
   "RUST_LOG=error" "LIBRARY_PATH=" "SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=absent" \
-  "SIMPLE_BOOTSTRAP=$stage3_bootstrap_flag" ${stage3_whole_program_env} ${stage3_per_file_env} \
+  "SIMPLE_BOOTSTRAP=$stage3_bootstrap_flag" ${stage3_whole_program_env} ${stage3_lib_units_env} ${stage3_per_file_env} \
   "SIMPLE_ABI_POLICY=$resume_abi_policy" \
   "SIMPLE_ABI_ADMISSION_RECEIPT=$stage2_admission" \
   "SIMPLE_NO_DEPRECATED_WARNINGS=1" \
@@ -1187,7 +1198,7 @@ if [ "$stage3_guard_watch" = linux-proc-memavailable ] &&
     --group "$stage3_guard_unit" \
     --high "$SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB" \
     --maximum "$SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB" -- \
-    env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-8}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
+    env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-8}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" SIMPLE_LIB_UNITS_ACTIVATE="${SIMPLE_LIB_UNITS_ACTIVATE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
     "$path" "$admitted" "$platform" "$stage2_backend" "$stage3_threads" \
     "$stage3_timeout_seconds" "$stage3_cache" "$runtime" "$candidate" \
     "$progress" "$phase_profile" "$memory_snapshot" "$evidence_run_id" \
@@ -1200,7 +1211,7 @@ elif [ "$stage3_guard_watch" = linux-proc-memavailable ]; then
     --property=KillMode=control-group \
     --property="MemoryHigh=${SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB}M" \
     --property="MemoryMax=${SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB}M" \
-    env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-8}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
+    env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-8}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" SIMPLE_LIB_UNITS_ACTIVATE="${SIMPLE_LIB_UNITS_ACTIVATE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
     "$path" "$admitted" "$platform" "$stage2_backend" "$stage3_threads" \
     "$stage3_timeout_seconds" "$stage3_cache" "$runtime" "$candidate" \
     "$progress" "$phase_profile" "$memory_snapshot" "$evidence_run_id" \
@@ -1231,7 +1242,7 @@ elif case "$platform" in *-apple-darwin*) true ;; *) false ;; esac; then
     --max-rss-kib="$stage3_darwin_rss_cap_kib" \
     --interval-ms="${SIMPLE_PROCESS_TREE_RSS_INTERVAL_MS:-100}" \
     --receipt="$stage3_log.rss.env" -- \
-    env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-8}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
+    env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-8}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" SIMPLE_LIB_UNITS_ACTIVATE="${SIMPLE_LIB_UNITS_ACTIVATE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
     "$path" "$admitted" "$platform" "$stage2_backend" "$stage3_threads" \
     "$stage3_timeout_seconds" "$stage3_cache" "$runtime" "$candidate" \
     "$progress" "$phase_profile" "$memory_snapshot" "$evidence_run_id" \
@@ -1240,7 +1251,7 @@ elif case "$platform" in *-apple-darwin*) true ;; *) false ;; esac; then
     "$SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB" \
     "$resume_abi_policy" "$stage2_admission" "$resume_abi_receipt_sha" "$stage3_compiler_ceiling_env" "$stage3_compiler_cap" "$stage3_observation_budget_ms" "$stage3_lowering_lane" "$stage3_rss_cap_mode" --stage3-source-policy-v1 "$@" &
 else
-  env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-8}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
+  env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-8}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" SIMPLE_LIB_UNITS_ACTIVATE="${SIMPLE_LIB_UNITS_ACTIVATE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
     "$path" "$admitted" "$platform" "$stage2_backend" "$stage3_threads" \
     "$stage3_timeout_seconds" "$stage3_cache" "$runtime" "$candidate" \
     "$progress" "$phase_profile" "$memory_snapshot" "$evidence_run_id" \

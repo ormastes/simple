@@ -34,12 +34,6 @@ pub enum LibraryUnitActivationV1:
     Off
     On
 
-fn _lu_act_mode_from_env_v1() -> LibraryUnitActivationV1:
-    if _lu_act_env_on_v1(): LibraryUnitActivationV1.On else: LibraryUnitActivationV1.Off
-
-fn _lu_act_env_on_v1() -> bool:
-    env_get(LIBRARY_UNIT_ACTIVATION_ENV_V1) == "1"
-
 # Pure: `content` with `source_paths` (the facades) inserted before the
 # project's `dependencies:` and the unit dirs appended to that list. Both
 # lists are manifest-relative.
@@ -58,6 +52,9 @@ pub fn library_unit_umbrella_activate_text_v1(content: text, unit_dirs: [text], 
             in_project = true
         elif in_project and line != "" and not line.starts_with(" ") and not line.starts_with("#"):
             in_project = false
+        # Unreachable through library_unit_manifest_text_v1 (it returns an
+        # on-disk-activated umbrella first); kept so this pub fn never emits
+        # a second source_paths list for a direct caller.
         if in_project and line == "  source_paths:":
             return Err("the umbrella already lists source_paths")
         if in_project and line == "  dependencies:" and deps_at < 0:
@@ -94,37 +91,59 @@ fn _lu_act_dir_v1(manifest_path: text) -> text:
 fn _lu_act_join_v1(dir: text, name: text) -> text:
     if dir == ".": name else: "{dir}/{name}"
 
-fn _lu_act_is_umbrella_v1(dir: text, content: text) -> bool:
-    content.contains("\n  name: {_LU_ACT_UMBRELLA_NAME_V1}\n") and is_dir(_lu_act_join_v1(dir, _LU_ACT_UNIT_DIR_V1))
+fn _lu_act_is_umbrella_v1(content: text) -> bool:
+    content.contains("\n  name: {_LU_ACT_UMBRELLA_NAME_V1}\n")
 
-fn _lu_act_failed_text_v1(content: text, reason: text) -> text:
-    content.replace("project:\n", "project:\n  source_paths:\n    - \"/LIBRARY_UNIT_ACTIVATION_FAILED: {reason}\"\n")
+# A constant manifest whose only source path names the failure: every parser
+# refuses it, whatever the original file's spelling.
+fn _lu_act_failed_text_v1(reason: text) -> text:
+    val safe = reason.replace("\"", "'").replace("\n", " ")
+    "project:\n  name: {_LU_ACT_UMBRELLA_NAME_V1}\n  source_paths:\n    - \"/LIBRARY_UNIT_ACTIVATION_FAILED: {safe}\"\n"
 
 # The manifest text a library-unit reader sees: the file's bytes, or the
-# activated umbrella when `mode` is On and this is the std umbrella.
+# activated umbrella when `mode` is On and this is the std umbrella. The
+# umbrella needs its `unit_manifests/` dir; without one it fails closed.
 pub fn library_unit_manifest_text_v1(manifest_path: text, mode: LibraryUnitActivationV1) -> text:
     if not file_exists(manifest_path):
         return ""
     val content = file_read(manifest_path)
     if mode == LibraryUnitActivationV1.Off:
         return content
-    val dir = _lu_act_dir_v1(manifest_path)
-    # Not the umbrella, or already activated on disk: nothing to add.
-    if not _lu_act_is_umbrella_v1(dir, content) or content.contains("\n  source_paths:\n"):
+    # Not the umbrella, or already activated on disk: nothing to add (the
+    # pure activation below assumes no source_paths list yet).
+    if not _lu_act_is_umbrella_v1(content) or content.contains("\n  source_paths:\n"):
         return content
+    val dir = _lu_act_dir_v1(manifest_path)
     val units_root = _lu_act_join_v1(dir, _LU_ACT_UNIT_DIR_V1)
     var unit_dirs: [text] = []
-    for name in canonical_identity_sort_texts(list_dir(units_root)):
-        if name != "" and not name.starts_with(".") and file_exists("{units_root}/{name}/simple.sdn"):
-            unit_dirs.push("{_LU_ACT_UNIT_DIR_V1}/{name}")
+    if is_dir(units_root):
+        for name in canonical_identity_sort_texts(list_dir(units_root)):
+            if name != "" and not name.starts_with(".") and file_exists("{units_root}/{name}/simple.sdn"):
+                unit_dirs.push("{_LU_ACT_UNIT_DIR_V1}/{name}")
     var facades: [text] = []
     for t in _lu_act_tiers_v1():
         if file_exists(_lu_act_join_v1(dir, "{t}/__init__.spl")):
             facades.push("{t}/__init__.spl")
     match library_unit_umbrella_activate_text_v1(content: content, unit_dirs: unit_dirs, facades: facades):
         case Ok(t): t
-        case Err(e): _lu_act_failed_text_v1(content, "{manifest_path}: {e}")
+        case Err(e): _lu_act_failed_text_v1("{manifest_path}: {e}")
 
-# Every library-unit reader's entry point: honours the opt-in env.
+# Err when the opt-in env holds anything but unset or exactly `1`.
+pub fn library_unit_activation_env_check_v1() -> Result<(), text>:
+    val v = env_get(LIBRARY_UNIT_ACTIVATION_ENV_V1)
+    if v == "" or v == "1": Ok(()) else: Err("{LIBRARY_UNIT_ACTIVATION_ENV_V1} must be unset or exactly 1, got {v}")
+
+# Every library-unit reader's entry point: honours the opt-in env. Only `1`
+# turns it on; any other non-empty value is refused (fail closed), like
+# SIMPLE_BOOTSTRAP_WHOLE_PROGRAM.
 pub fn library_unit_manifest_read_v1(manifest_path: text) -> text:
-    library_unit_manifest_text_v1(manifest_path, _lu_act_mode_from_env_v1())
+    match library_unit_activation_env_check_v1():
+        case Err(e): return _lu_act_failed_text_v1(e)
+        case Ok(_): ()
+    library_unit_manifest_text_v1(manifest_path, library_unit_activation_requested_v1())
+
+# Whether the opt-in was asked for at all (any non-empty value). The scope
+# then derives from the stdlib root and must not end inactive; a value other
+# than 1 fails closed through library_unit_activation_env_check_v1.
+pub fn library_unit_activation_requested_v1() -> LibraryUnitActivationV1:
+    if env_get(LIBRARY_UNIT_ACTIVATION_ENV_V1) == "": LibraryUnitActivationV1.Off else: LibraryUnitActivationV1.On

@@ -9,6 +9,7 @@ use compiler.driver.driver_build.library_unit_partition_v1.{library_unit_listed_
 use compiler.driver.driver_build.library_unit_activation_v1.{LIBRARY_UNIT_ACTIVATION_ENV_V1, LibraryUnitActivationV1,
     library_unit_umbrella_activate_text_v1, library_unit_manifest_text_v1,
     library_unit_manifest_read_v1}
+use std.sffi.env.{env_cwd_raw, env_set_cwd_raw}
 use compiler.driver.driver_library_unit_scope_v1.{driver_library_unit_scope_reset_v1,
     driver_library_unit_scope_prepare_v1, driver_library_unit_scope_state_v1,
     driver_library_unit_import_check_v1}
@@ -129,7 +130,8 @@ describe "std umbrella activation opt-in (semantic library units §6)":
             "src/lib/common/platform_measurement_observation.spl",
             "lib.common.platform_measurement_observation")
         expect(back.starts_with("LIBRARY_UNIT_IMPORT_UNDECLARED")).to_equal(true)
-        # An app importer stays unchecked: simple-app lists no sources.
+        # An app importer is owned by the simple-app directory unit; directory
+        # units are not enforced as importers until the compiler/app manifests land.
         expect(driver_library_unit_import_check_v1("src/app/cli/main.spl",
             "src/lib/common/platform_measurement_observation.spl", "std.common.platform_measurement_observation")).to_equal("")
         driver_library_unit_scope_reset_v1()
@@ -144,6 +146,31 @@ describe "std umbrella activation opt-in (semantic library units §6)":
         expect(t.contains("LIBRARY_UNIT_ACTIVATION_FAILED")).to_equal(true)
         expect(library_unit_decl_parse_v1(dir, t).is_err()).to_equal(true)
         expect(library_unit_manifest_text_v1("{dir}/simple.sdn", LibraryUnitActivationV1.Off)).to_equal(MINI)
+        dir_remove_all(dir)
+
+    it "fails closed without unit_manifests, on odd project lines, and on a non-1 env value":
+        val dir = "build/test_tmp/library_unit_activation_holes"
+        dir_remove_all(dir)
+        expect(dir_create_all(dir)).to_equal(true)
+        # Hole A: the umbrella without its unit_manifests dir is not raw text.
+        expect(file_write("{dir}/simple.sdn", MINI)).to_equal(true)
+        val a = library_unit_manifest_text_v1("{dir}/simple.sdn", LibraryUnitActivationV1.On)
+        expect(a.contains("LIBRARY_UNIT_ACTIVATION_FAILED")).to_equal(true)
+        expect(library_unit_decl_parse_v1(dir, a).is_err()).to_equal(true)
+        # Hole B: `project: ` with trailing whitespace still gets the marker.
+        expect(dir_create_all("{dir}/unit_manifests")).to_equal(true)
+        expect(file_write("{dir}/simple.sdn", MINI.replace("project:\n", "project: \n"))).to_equal(true)
+        val b = library_unit_manifest_text_v1("{dir}/simple.sdn", LibraryUnitActivationV1.On)
+        expect(b.contains("LIBRARY_UNIT_ACTIVATION_FAILED")).to_equal(true)
+        expect(library_unit_decl_parse_v1(dir, b).is_err()).to_equal(true)
+        # Only `1` turns the opt-in on; any other non-empty value is refused.
+        val saved = env_get(LIBRARY_UNIT_ACTIVATION_ENV_V1)
+        env_set(LIBRARY_UNIT_ACTIVATION_ENV_V1, "yes")
+        val c = library_unit_manifest_read_v1(UMBRELLA)
+        _restore_env(saved)
+        expect(c.contains("LIBRARY_UNIT_ACTIVATION_FAILED")).to_equal(true)
+        expect(c.contains(LIBRARY_UNIT_ACTIVATION_ENV_V1)).to_equal(true)
+        expect(library_unit_decl_parse_v1("src/lib", c).is_err()).to_equal(true)
         dir_remove_all(dir)
 
     it "packages the Stage 3 closure through the same seam (no half activation)":
@@ -180,3 +207,86 @@ describe "std umbrella activation opt-in (semantic library units §6)":
             case Err(e):
                 print "closure (on) error: {e}"
                 expect(e).to_equal("")
+
+describe "opt-in admission holes fail closed (Fable ruling item 7)":
+    it "derives the opt-in scope from the stdlib root, not the entry":
+        val saved = env_get(LIBRARY_UNIT_ACTIVATION_ENV_V1)
+        env_set(LIBRARY_UNIT_ACTIVATION_ENV_V1, "1")
+        driver_library_unit_scope_reset_v1()
+        # An entry under a package-form manifest outside every unit.
+        driver_library_unit_scope_prepare_v1("test/fixtures/compiler/library_unit/package_form/main.spl")
+        expect(driver_library_unit_scope_state_v1()).to_equal("active")
+        val back = driver_library_unit_import_check_v1(
+            "src/lib/common/crypto/x25519_mlkem768/measurement_qualification.spl",
+            "src/lib/common/platform_measurement_observation.spl",
+            "lib.common.platform_measurement_observation")
+        expect(back.starts_with("LIBRARY_UNIT_IMPORT_UNDECLARED")).to_equal(true)
+        driver_library_unit_scope_reset_v1()
+        _restore_env(saved)
+
+    it "refuses a governed importer that no unit owns and admits client files":
+        val saved = env_get(LIBRARY_UNIT_ACTIVATION_ENV_V1)
+        env_set(LIBRARY_UNIT_ACTIVATION_ENV_V1, "1")
+        driver_library_unit_scope_reset_v1()
+        driver_library_unit_scope_prepare_v1("src/app/cli/main.spl")
+        val err = driver_library_unit_import_check_v1("src/lib/zz_unowned_probe/x.spl",
+            "src/lib/common/text.spl", "std.common.text")
+        expect(err.starts_with("LIBRARY_UNIT_IMPORTER_UNOWNED")).to_equal(true)
+        expect(driver_library_unit_import_check_v1("test/fixtures/compiler/library_unit/package_form/main.spl",
+            "src/lib/common/text.spl", "std.common.text")).to_equal("")
+        driver_library_unit_scope_reset_v1()
+        _restore_env(saved)
+
+    it "makes an inactive scope under the opt-in an error":
+        val saved = env_get(LIBRARY_UNIT_ACTIVATION_ENV_V1)
+        val start = env_cwd_raw()
+        env_set(LIBRARY_UNIT_ACTIVATION_ENV_V1, "1")
+        driver_library_unit_scope_reset_v1()
+        # No src/lib/simple.sdn under this cwd: nothing to enforce.
+        expect(env_set_cwd_raw(start + "/test/fixtures/compiler/library_unit/package_form")).to_equal(true)
+        # prepare surfaces the error itself: a walk that resolves no import
+        # never reaches a check.
+        val prepared = driver_library_unit_scope_prepare_v1("main.spl")
+        val state = driver_library_unit_scope_state_v1()
+        val err = driver_library_unit_import_check_v1("main.spl", "main.spl", "main")
+        expect(env_set_cwd_raw(start)).to_equal(true)
+        expect(state).to_equal("failed")
+        expect(prepared.starts_with("LIBRARY_UNIT_SCOPE_INACTIVE")).to_equal(true)
+        expect(err.starts_with("LIBRARY_UNIT_SCOPE_INACTIVE")).to_equal(true)
+        expect(err.contains("is set")).to_equal(false)
+        driver_library_unit_scope_reset_v1()
+        _restore_env(saved)
+
+    it "names a non-1 opt-in value in the scope error":
+        val saved = env_get(LIBRARY_UNIT_ACTIVATION_ENV_V1)
+        env_set(LIBRARY_UNIT_ACTIVATION_ENV_V1, "yes")
+        driver_library_unit_scope_reset_v1()
+        val prepared = driver_library_unit_scope_prepare_v1("src/app/cli/main.spl")
+        val state = driver_library_unit_scope_state_v1()
+        driver_library_unit_scope_reset_v1()
+        _restore_env(saved)
+        expect(state).to_equal("failed")
+        expect(prepared).to_contain("must be unset or exactly 1, got yes")
+        expect(prepared.contains("is set")).to_equal(false)
+
+    it "refuses a client import of the unchecked rt-base loader under the opt-in":
+        val saved = env_get(LIBRARY_UNIT_ACTIVATION_ENV_V1)
+        env_set(LIBRARY_UNIT_ACTIVATION_ENV_V1, "1")
+        driver_library_unit_scope_reset_v1()
+        expect(driver_library_unit_scope_prepare_v1("src/app/cli/main.spl")).to_equal("")
+        val err = driver_library_unit_import_check_v1("test/fixtures/compiler/library_unit/package_form/main.spl",
+            "src/lib/nogc_sync_mut/sffi/dynamic.spl", "std.sffi.dynamic")
+        driver_library_unit_scope_reset_v1()
+        _restore_env(saved)
+        expect(err.starts_with("LIBRARY_UNIT_CLIENT_UNCHECKED_LOADER")).to_equal(true)
+
+    it "admits an unowned governed importer with the opt-in off":
+        val saved = env_get(LIBRARY_UNIT_ACTIVATION_ENV_V1)
+        env_unset(LIBRARY_UNIT_ACTIVATION_ENV_V1)
+        driver_library_unit_scope_reset_v1()
+        expect(driver_library_unit_scope_prepare_v1("src/app/cli/main.spl")).to_equal("")
+        val err = driver_library_unit_import_check_v1("src/lib/zz_unowned_probe/x.spl",
+            "src/lib/common/text.spl", "std.common.text")
+        driver_library_unit_scope_reset_v1()
+        if saved != "": env_set(LIBRARY_UNIT_ACTIVATION_ENV_V1, saved)
+        expect(err).to_equal("")

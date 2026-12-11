@@ -23,20 +23,16 @@
 
 use std.common.sffi.raw_bytes.{bytes_from_raw}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
-use std.io_runtime.{env_get, host_os}
+use std.nogc_sync_mut.rt_prims.{env_get}
+use std.nogc_sync_mut.rt_path_prims.{host_os}
 use std.nogc_sync_mut.sffi.io.{file_exists}
 use std.nogc_sync_mut.sffi.dynlib_lifetime_owner_v1.{
     dynlib_lifetime_register_v1, dynlib_lifetime_begin_v1,
     dynlib_lifetime_end_v1, dynlib_lifetime_retire_v1,
-    dynlib_lifetime_live_v1, dynlib_lifetime_bind_admission_v1,
-    dynlib_lifetime_admission_matches_v1
+    dynlib_lifetime_live_v1
 }
 use std.nogc_sync_mut.sffi.dynlib_snapshot_registry_v1.{
     dynlib_snapshot_pin_process_v1
-}
-use std.sffi.admission.{
-    SffiAdmissionTrustRootV1, SffiSignedNativeDeploymentV1, SffiRequiredNativeSymbolV1, SignatureVerifiedSffiAdmissionV1,
-    validate_signature_verified_native_image_v1, validate_signature_verified_native_symbols_v1, verify_sffi_evidence_v2,
 }
 
 # ============================================================================
@@ -264,97 +260,6 @@ pub class ExactArtifactDynLib:
     lib: DynLib
     artifact_sha256: text
 
-# Exact sealed artifact paired with a cryptographically verified admission
-# receipt. Signature verification and hashing occur only during construction.
-pub class SignatureVerifiedExactArtifactDynLib:
-    sealed: ExactArtifactDynLib
-    admission: SignatureVerifiedSffiAdmissionV1
-
-impl SignatureVerifiedExactArtifactDynLib:
-    pub fn artifact_digest() -> text:
-        self.sealed.artifact_digest()
-
-    pub fn provider_identity() -> text:
-        self.admission.provider_identity()
-
-    pub fn target_identity() -> text:
-        self.admission.target_identity()
-
-    pub(package) fn verified_admission() -> SignatureVerifiedSffiAdmissionV1:
-        self.admission
-
-    @unsafe(
-        reason: "signature authenticates a caller-authorized provider but cannot prove arbitrary native code memory-safe",
-        capabilities: [ffi],
-    )
-    static fn load_signed_linux(
-        path: text,
-        admission_content: text,
-        signature: [u8],
-        trust_roots: [SffiAdmissionTrustRootV1],
-    ) -> Result<SignatureVerifiedExactArtifactDynLib, text>:
-        val admission = match verify_sffi_evidence_v2(
-            admission_content, signature, trust_roots):
-            case Ok(value): value
-            case Err(error): return Err(error)
-        unsafe(capabilities: [ffi]):
-            _map_signature_verified_image_v1(path, admission)
-
-    @unsafe(
-        reason: "the selected signed image may run native constructors after all expected identities match",
-        capabilities: [ffi],
-    )
-    pub static fn load_expected_signed_linux(
-        deployment: SffiSignedNativeDeploymentV1, trust_roots: [SffiAdmissionTrustRootV1],
-        required_symbols: [SffiRequiredNativeSymbolV1] = [],
-    ) -> Result<SignatureVerifiedExactArtifactDynLib, text>:
-        val admission = match verify_sffi_evidence_v2(
-            deployment.evidence, deployment.signature, trust_roots):
-            case Ok(value): value
-            case Err(error): return Err(error)
-        match validate_signature_verified_native_image_v1(admission, deployment.expected):
-            case Err(error): return Err(error)
-            case Ok(_): pass
-        match validate_signature_verified_native_symbols_v1(admission, required_symbols):
-            case Err(error): return Err(error)
-            case Ok(_):
-                unsafe(capabilities: [ffi]):
-                    _map_signature_verified_image_v1(deployment.path, admission)
-
-    # Only the same-package generation owner may adopt the mapping. The signed
-    # loader's public surface does not hand out an independently closeable lib.
-    pub(package) fn generation_mapping() -> DynLib:
-        self.sealed.lib
-
-    @unsafe(reason: "returns a cached integer-only slot after signed exact-artifact admission", capabilities: [ffi, raw_ptr])
-    pub fn resolve_i64_checked(name: text, arg_count: i64) -> Result<DynI64FnSlot, text>:
-        match _signed_binding_check_v1(self.sealed, self.admission):
-            case Err(error): return Err(error)
-            case Ok(_): pass
-        self.sealed.resolve_i64_checked(name, arg_count)
-
-# Receipt-to-handle binding check, enforced by the lifetime owner rather than
-# by the carrier pair: the open handle's registry entry must carry exactly the
-# receipt digest, and the sealed snapshot must hash to that same digest.
-fn _signed_binding_check_v1(sealed: ExactArtifactDynLib, admission: SignatureVerifiedSffiAdmissionV1) -> Result<bool, text>:
-    val digest = admission.artifact_digest()
-    if sealed.artifact_digest() != digest or
-       not dynlib_lifetime_admission_matches_v1(sealed.lib.lifetime_identity, digest):
-        return Err("E-SFFI-021: provider handle is not bound to its admission receipt: {sealed.lib.path}")
-    Ok(true)
-
-@unsafe(reason: "maps the sealed bytes after signature and caller policy checks", capabilities: [ffi])
-fn _map_signature_verified_image_v1(path: text, admission: SignatureVerifiedSffiAdmissionV1) -> Result<SignatureVerifiedExactArtifactDynLib, text>:
-    val sealed = match ExactArtifactDynLib.load_exact_linux(
-        path, admission.artifact_digest()):
-        case Ok(value): value
-        case Err(error): return Err(error)
-    if not dynlib_lifetime_bind_admission_v1(
-        sealed.lib.lifetime_identity, admission.artifact_digest()):
-        _ = dynlib_lifetime_retire_v1(sealed.lib.lifetime_identity)
-        return Err("E-SFFI-021: provider handle could not be bound to its admission receipt: {path}")
-    Ok(SignatureVerifiedExactArtifactDynLib(sealed: sealed, admission: admission))
-
 impl ExactArtifactDynLib:
     pub fn artifact_digest() -> text:
         self.artifact_sha256
@@ -367,7 +272,7 @@ impl ExactArtifactDynLib:
         reason: "sealed Linux snapshot is hashed and loaded against a caller-supplied digest, not loader-verified trust policy",
         capabilities: [ffi],
     )
-    static fn load_exact_linux(path: text, expected_sha256: text) -> Result<ExactArtifactDynLib, text>:
+    pub(package) static fn load_exact_linux(path: text, expected_sha256: text) -> Result<ExactArtifactDynLib, text>:
         if platform_name() != "linux":
             return Err("E-SFFI-020: exact artifact loading is currently supported only on Linux")
         if not sha256_lower_hex_valid(expected_sha256):
@@ -399,6 +304,28 @@ impl ExactArtifactDynLib:
                             lib: lib, artifact_sha256: actual_sha256.unwrap()))
                     case Err(error): Err(error)
             case Err(error): Err(error)
+
+# Dynamic-load policy (lib-split Q1, 2026-12-11): an explicit immutable value
+# every load site passes; no registration hook and no ambient policy. A signed
+# load is not a third arm: std-security (sffi/dynamic_signed) verifies the
+# evidence and maps the sealed image itself through
+# ExactArtifactDynLib.load_exact_linux (pub(package)), not through this policy.
+pub enum DynLoadPolicyV1:
+    Unchecked
+    ExactDigest(text)
+
+# Loads `path` under `policy`. Unchecked maps the provider as found;
+# ExactDigest maps a sealed snapshot only if it hashes to the lowercase-hex
+# SHA-256 (Linux only today; other hosts fail closed with E-SFFI-020).
+@unsafe(reason: "maps a dynamic provider; the policy decides how much of its identity is checked", capabilities: [ffi])
+pub fn dynlib_load_by_policy_v1(path: text, policy: DynLoadPolicyV1) -> Result<DynLib, text>:
+    match policy:
+        case DynLoadPolicyV1.Unchecked:
+            DynLib.load_checked(path)
+        case DynLoadPolicyV1.ExactDigest(sha256_hex):
+            match ExactArtifactDynLib.load_exact_linux(path, sha256_hex):
+                case Ok(sealed): Ok(sealed.lib)
+                case Err(error): Err(error)
 
 impl DynLib:
     @unsafe(reason: "loads an unverified dynamic provider", capabilities: [ffi])
@@ -601,7 +528,7 @@ impl DynLoader:
         if self.libs.contains(path) and
            dynlib_lifetime_live_v1(self.libs[path].lifetime_identity):
             return Ok(self.libs[path])
-        match DynLib.load_checked(path):
+        match dynlib_load_by_policy_v1(path, DynLoadPolicyV1.Unchecked):
             case Ok(lib):
                 self.libs[path] = lib
                 _dyn_loader_libs[path] = lib

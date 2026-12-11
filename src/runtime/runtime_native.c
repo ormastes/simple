@@ -22292,6 +22292,10 @@ int64_t rt_platform_name(void) {
     const char* name = "linux";
 #elif defined(__illumos__)
     const char* name = "illumos";
+#elif defined(__OpenBSD__)
+    const char* name = "openbsd";
+#elif defined(__NetBSD__)
+    const char* name = "netbsd";
 #elif defined(__sun) && defined(__SVR4)
     const char* name = "solaris";
 #else

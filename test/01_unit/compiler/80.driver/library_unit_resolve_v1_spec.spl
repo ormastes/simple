@@ -1,7 +1,7 @@
 use std.spec
 use compiler.driver.driver_build.library_unit_plan_v1.{LibraryUnitDeclV1}
 use compiler.driver.driver_build.library_unit_resolve_v1.{
-    library_unit_scope_v1, library_unit_owner_v1, library_unit_import_check_v1}
+    library_unit_scope_v1, library_unit_governed_scope_v1, library_unit_owner_v1, library_unit_import_check_v1}
 
 # Design: doc/05_design/lib/stdlib/semantic_library_units.md §5 item 5.
 # An import that resolves outside the importer unit's declared (direct)
@@ -11,6 +11,12 @@ use compiler.driver.driver_build.library_unit_resolve_v1.{
 
 fn unit(name: text, dir: text, sources: [text], deps: [text]) -> LibraryUnitDeclV1:
     LibraryUnitDeclV1(name: name, kind: "library", dir: dir, deps: deps, sources: sources)
+
+val GOVERNED: [text] = ["src/lib", "src/compiler", "src/app"]
+
+fn listed_fixture() -> [LibraryUnitDeclV1]:
+    [unit("std-core", "src/lib/units/core", ["src/lib/common/core"], []),
+     unit("std-crypto", "src/lib/units/crypto", ["src/lib/common/crypto"], ["src/lib/units/core"])]
 
 fn fixture_units() -> [LibraryUnitDeclV1]:
     [unit("std-root", "src/lib", [], ["src/lib/units/core", "src/lib/units/crypto", "src/lib/units/net"]),
@@ -67,3 +73,33 @@ describe "library_unit_import_check_v1":
         val units = [unit("simple-std", "src/lib", [], ["src/compiler_rust"]), unit("simple-compiler", "src/compiler", [], ["src/lib"])]
         val scope = library_unit_scope_v1(units)
         expect(library_unit_import_check_v1(scope, "src/lib/nogc_sync_mut/x.spl", "src/compiler/80.driver/y.spl", "compiler.driver.y").is_ok()).to_equal(true)
+
+    it "refuses a governed importer no unit owns under the opt-in; other files are one client unit":
+        val listed = [unit("std-core", "src/lib/units/core", ["src/lib/common/core"], []),
+            unit("std-crypto", "src/lib/units/crypto", ["src/lib/common/crypto"], ["src/lib/units/core"])]
+        val scope = library_unit_governed_scope_v1(listed, GOVERNED)
+        for importer in ["src/lib/common/stray.spl", "src/compiler/80.driver/x.spl", "src/app/cli/x.spl"]:
+            val r = library_unit_import_check_v1(scope, importer, "src/lib/common/core/a.spl", "std.core.a")
+            match r:
+                case Err(msg): expect(msg).to_start_with("LIBRARY_UNIT_IMPORTER_UNOWNED: " + importer)
+                case Ok(_): expect("unowned governed importer {importer} was admitted").to_equal("")
+        expect(library_unit_import_check_v1(scope, "test/fixtures/x.spl", "src/lib/common/core/a.spl", "std.core.a").is_ok()).to_equal(true)
+        expect(library_unit_import_check_v1(scope, "examples/x.spl", "src/lib/common/crypto/b.spl", "std.crypto.b").is_ok()).to_equal(true)
+
+    it "admits an unowned importer when the scope governs no root (opt-in off)":
+        val scope = library_unit_scope_v1(listed_fixture())
+        for importer in ["src/lib/common/stray.spl", "src/compiler/80.driver/x.spl", "src/app/cli/x.spl"]:
+            expect(library_unit_import_check_v1(scope, importer, "src/lib/common/core/a.spl", "std.core.a").is_ok()).to_equal(true)
+
+    it "refuses a client import of the unchecked rt-base loader under the opt-in":
+        val loader = "src/lib/nogc_sync_mut/sffi/dynamic.spl"
+        val governed = library_unit_governed_scope_v1(listed_fixture(), GOVERNED)
+        for mp in ["std.nogc_sync_mut.sffi.dynamic", "std.sffi.dynamic"]:
+            match library_unit_import_check_v1(governed, "test/fixtures/x.spl", loader, mp):
+                case Err(msg):
+                    expect(msg).to_start_with("LIBRARY_UNIT_CLIENT_UNCHECKED_LOADER: ")
+                    expect(msg).to_contain(mp)
+                case Ok(_): expect("client import of {mp} was admitted").to_equal("")
+        # Other client imports stay admitted; with the opt-in off the rule is inert.
+        expect(library_unit_import_check_v1(governed, "test/fixtures/x.spl", "src/lib/nogc_sync_mut/sffi/dynamic_signed.spl", "std.sffi.dynamic_signed").is_ok()).to_equal(true)
+        expect(library_unit_import_check_v1(library_unit_scope_v1(listed_fixture()), "test/fixtures/x.spl", loader, "std.sffi.dynamic").is_ok()).to_equal(true)
