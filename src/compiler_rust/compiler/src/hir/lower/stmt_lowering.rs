@@ -1176,6 +1176,13 @@ impl Lowerer {
                 if matches!(let_stmt.mutability, ast::Mutability::Immutable) {
                     if let Some(sig) = value.as_ref().and_then(|v| self.lambda_closure_signature(v, ctx)) {
                         ctx.fn_local_resolved_sigs.insert(local_index, sig);
+                        // Scanned only for the rare closure whose result
+                        // holds an array literal.
+                        if self.fn_result_holds_array_literal(sig)
+                            && value.as_ref().is_some_and(|v| self.closure_result_is_tail_only(v, ctx))
+                        {
+                            ctx.fn_locals_literal_tail_only.insert(local_index);
+                        }
                     }
                 }
                 self.record_optional_trait_payload(let_stmt.ty.as_ref().or(pattern_type), local_index, ctx);

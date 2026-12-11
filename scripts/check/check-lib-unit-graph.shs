@@ -45,6 +45,7 @@
 #   sh scripts/check/check-lib-unit-graph.shs --emit-assignment FILE
 #       writes <src/lib path><TAB><unit> per file (no baseline comparison);
 #       an unmapped file is an ERROR. Used by check-compiler-app-unit-graph.shs.
+#   sh scripts/check/check-lib-unit-graph.shs --emit-graph DIR       (graph for the manifest generator)
 #
 # Verdict (last stdout line):
 #   PASS  — <n> file(s), <m> import line(s) checked ... 0 new, 0 stale   exit 0
@@ -65,7 +66,8 @@ while [ $# -gt 0 ]; do
         --baseline-dir) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --baseline-dir arg)"; exit 2; }; bdir=$2; shift 2 ;;
         --selftest) mode=selftest; shift ;;
         --generate-baseline) mode=generate; shift ;;
-        --emit-assignment) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --emit-assignment arg)"; exit 2; }; mode=emit; emit_out=$2; shift 2 ;;
+        --emit-assignment) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --emit-assignment arg)"; exit 2; }; mode=emitassign; emit_out=$2; shift 2 ;;
+        --emit-graph) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --emit-graph arg)"; exit 2; }; mode=emit; emit_dir=$2; shift 2 ;;
         *) echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
     esac
 done
@@ -244,7 +246,7 @@ compute() {
             if (target == "") target = try_base("", c, n)
             for (t = 1; target == "" && t <= NT; t++) target = try_base(TL[t], c, n)
         }
-        if (target == "") { nunres++; next }
+        if (target == "") { nunres++; print rel "\t" mod "\t" lno > (OUT "/unres"); next }
         nres++
         tf = target ".spl"
         if (tf == rel || !(rel in UNIT)) next
@@ -252,12 +254,13 @@ compute() {
         if (!(tf in UNIT)) { nunmapped_edges++; next }
         ui = UNIT[rel]; ut = UNIT[tf]
         if (ui == ut) next
+        print ui "\t" ut "\t" rel "\t" target "\t" lno > (OUT "/edges")
         if (ORD[ui] < ORD[ut]) { print ui " -> " ut "\t" rel "\t" target "\t" lno > (OUT "/back"); nback++ }
     }
     END {
         printf "%d %d %d %d %d %d %d\n", nfiles, nlines, nres, nunres, nback, nup, nunmapped_edges > (OUT "/stats")
     }' "$_o/imports" || return 2
-    : >> "$_o/back"; : >> "$_o/up"; : >> "$_o/unmapped"
+    : >> "$_o/back"; : >> "$_o/up"; : >> "$_o/unmapped"; : >> "$_o/assign"; : >> "$_o/edges"; : >> "$_o/unres"
     rows_keyed 3 "$_o/back" "$_o/bc" "$_o/bcl"
     rows_keyed 2 "$_o/up" "$_o/uc" "$_o/ucl"
     return 0
@@ -352,6 +355,28 @@ generate() {
     } > "$bdir/upward_import_baseline.txt"
     echo "generated: $(grep -c '' "$_w/back") back edge row(s), $(grep -c '' "$_w/up") upward row(s) in $bdir"
     return 0
+}
+
+# emit DIR: the graph for scripts/check/gen-lib-unit-manifests.shs. DIR/assign is
+# <file>.spl<TAB><unit> for every mapped file; DIR/edges is one line per
+# resolved cross-unit import, <importer unit><TAB><imported unit><TAB><importer>
+# <TAB><imported module><TAB><line>; DIR/up the upward imports, DIR/unres the
+# imports no candidate resolves (<file><TAB><module><TAB><line>), DIR/order the
+# unit order. Paths are relative to src/lib. Unmapped files are an error.
+emit() {
+    _w="$tmp/emit"; mkdir -p "$_w" "$emit_dir" || { echo "ERROR — nothing was checked (cannot create $emit_dir)"; return 2; }
+    compute "$root" "$map" "$_w" || { echo "ERROR — nothing was checked ($(cat "$_w/why" 2>/dev/null))"; return 2; }
+    if [ -s "$_w/unmapped" ]; then
+        sed 's/^/  unmapped file: src\/lib\//' "$_w/unmapped"
+        echo "ERROR — nothing was checked (unmapped files; add unit_map.txt rules first)"
+        return 2
+    fi
+    sort "$_w/assign" > "$emit_dir/assign" && sort "$_w/edges" > "$emit_dir/edges" &&
+        sort "$_w/up" > "$emit_dir/up" &&
+        sort "$_w/unres" > "$emit_dir/unres" &&
+        awk '{ sub(/#.*/, "") } $1 == "order" && NF == 2 { print $2 }' "$map" > "$emit_dir/order" ||
+        { echo "ERROR — nothing was checked (cannot write $emit_dir)"; return 2; }
+    echo "emitted: $(grep -c '' "$emit_dir/assign") file(s), $(grep -c '' "$emit_dir/edges") cross-unit import(s), $(grep -c '' "$emit_dir/order") unit(s) in $emit_dir"
 }
 
 st_fail=0
@@ -479,7 +504,7 @@ case "$mode" in
     generate)
         selftest > "$tmp/st.log" || { cat "$tmp/st.log"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
         generate; exit $? ;;
-    emit)
+    emitassign)
         # <src/lib-relative path><TAB><unit> for every mapped file; read by
         # check-compiler-app-unit-graph.shs to name the std unit of an import.
         selftest > "$tmp/st.log" || { cat "$tmp/st.log"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
@@ -492,6 +517,9 @@ case "$mode" in
         cp "$_w/assign" "$emit_out" || { echo "ERROR — nothing was checked (cannot write $emit_out)"; exit 2; }
         echo "PASS — $(grep -c '' "$_w/assign") src/lib file(s) assigned to units, written to $emit_out"
         exit 0 ;;
+    emit)
+        selftest > "$tmp/st.log" || { cat "$tmp/st.log"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
+        emit; exit $? ;;
 esac
 
 selftest > "$tmp/st.log" || { cat "$tmp/st.log"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
