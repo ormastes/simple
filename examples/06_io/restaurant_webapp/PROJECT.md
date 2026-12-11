@@ -31,4 +31,6 @@ Cause for all: the seed rejects current stdlib (`unknown decorator @representati
 Reason: the standalone repo exists and is content-identical (below); it is a leaf application with no importers, so pinning costs nothing and removes 39 files from the monorepo. To handle: the one integration spec reads files by path, so CI must check out submodules or the spec moves into the standalone repo; remove the nested `.gitmodules`. Preconditions before converting to a gitlink: working binary for a real baseline, spec relocation decision, LICENSE, owner approval.
 
 ## Diff vs standalone repo
-Identical file list (39 vs 39; parent-only none, upstream-only none). After normalising CR line endings (parent worktree is CRLF on Windows), content is identical for all 39 files. Pin target if extracted today: `58d124e`.
+Identical file list (39 vs 39, excluding this PROJECT.md; parent-only none, upstream-only none). Committed blobs are LF (`.gitattributes` sets `eol=lf`); CR appears only in a Windows worktree checkout, so the comparison was CR-normalised. Content is identical for all 39 files.
+
+Extraction blockers (observed 2026-12-11): (1) no LICENSE in dir or upstream; (2) `restaurant_webapp_spec.spl` reads files by path, so a gitlink needs submodule checkout in CI or spec relocation; (3) stray nested `.gitmodules`; (4) no executable baseline (seed rejects `@representation_boundary`). Pin target if extracted today: `58d124e`.

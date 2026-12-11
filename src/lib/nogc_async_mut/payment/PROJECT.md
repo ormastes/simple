@@ -40,12 +40,19 @@ Also blocked, same cause: `test/03_system/app/enterprise/payment_boundary_spec.s
 No pass/fail baseline is obtainable until a binary that knows `@representation_boundary` is deployed. Extra gap: in-tree specs redefine `CardBrand`, `CardReadResult`, etc. locally (card_spec.spl) instead of importing the module, so a green run would not prove the library itself.
 
 ## Consumer fixture
-`examples/consumer/payment_consumer.spl` imports `std.nogc_async_mut.payment.src.card.card_validator.{...}` only. Run result: the module path resolves, then the semantic check fails: `private fn luhn_check/detect_brand/mask_card_number/validate_expiry/extract_last4 ... is not visible; mark it pub or export it`. Expected output once the API is public: `payment_consumer: PASS`. This is the first extraction blocker.
+`examples/consumer/payment_consumer.spl` imports `std.nogc_async_mut.payment.src.card.card_validator.{...}` only. Run result: the module path resolves, then the semantic check fails: `private fn luhn_check/detect_brand/mask_card_number/validate_expiry/extract_last4 ... is not visible; mark it pub or export it`. Expected output once the API is public: `payment_consumer: PASS`. The fixture is committed in this EXPECTED-FAIL state on purpose (header comment says so); it is not a `_spec.spl` and sits outside the `src`/`test` roots scanned by `check-use-target-resolves.shs`, so no test lane or CI gate runs it. It is run by hand only, as the acceptance probe for blocker #1.
+
+## Extraction blockers (observed 2026-12-11)
+1. **No public API surface.** No declaration under `src/**` is `pub`/`export`, and `src/mod.spl` is not an aggregate entry point; any external consumer fails at the semantic check (fixture above). Making the API public is an owner API decision and is deliberately not made in this PR.
+2. **No LICENSE** in the dir or in the upstream repo root (parent repo is Apache-2.0).
+3. **Content divergence from upstream** `72345b1`: 15 upstream-only files (M5-M7) and 24 shared files that differ (see diff section).
+4. **No executable baseline**: the deployed `bin/simple.exe` is a Rust seed that rejects `@representation_boundary`, so every in-tree spec reports `executed=0`.
 
 ## Intended integration mode: pinned submodule
 Reason: `.gitmodules` already declares it with a standalone repo; no parent importers (zero coupling to cut); independent release cadence (VERSION 0.1.0). Package+docs is the fallback if the `std.json`/`http_client` imports must stay parent-internal. Preconditions before converting the tree to a gitlink: (1) sync content (below), (2) add `pub`/export surface, (3) add LICENSE, (4) a working binary for a real spec baseline, (5) owner approval.
 
-## Diff vs standalone repo (CR-normalized, file level)
+## Diff vs standalone repo (CR-normalized, file level; counts exclude this PROJECT.md)
+Committed blobs are LF (`.gitattributes` sets `eol=lf`); CR appears only in a Windows worktree checkout, hence the normalisation.
 - Parent 32 files, upstream 47. Upstream-only (15): `hw_terminal/summary.txt`, `mcp_tools/summary.txt`, `store/summary.txt`, `src/hw/{emv_reader,magstripe_reader,nfc_reader,p2pe}.spl`, `src/mcp/{authz_flow,payment_tools,rate_limiter}.spl`, `src/store/{checkout,subscription}.spl`, `test/{hw_terminal,mcp_tools,store}_spec.spl` (upstream M5 HW terminal, M6 MCP tools, M7 web store, commit `72345b1`). Parent-only: none.
 - 24 shared files differ in content: all of `src/agent`, `src/card`, `src/gateway/*`, `src/vault`, and 8 `test/*_spec.spl`. Sample: parent drops the `val` keyword on struct fields (`cents: int` vs upstream `val cents: int`), a parent-side mechanical rewrite. Unchanged: `src/sfm`, `src/mod.spl`, docs, README, VERSION, FILE.md.
 - So the parent is both behind (M5-M7 missing) and divergent (field syntax). Reconcile upstream-first, then decide the `val` syntax, before any gitlink conversion.
