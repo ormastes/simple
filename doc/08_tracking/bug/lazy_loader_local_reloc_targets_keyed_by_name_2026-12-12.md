@@ -24,9 +24,8 @@ After the 2026-12-12 fix the compat loader maps referenced Local `Function` and
 `Data` symbols with `size > 0` in the module's single mapped Code section.
 Still refused (load error, never a wrong binding):
 
-- a Local target in another section (e.g. a separate data section): pulls a
-  second section in and trips "Relocation target section is ambiguous across
-  multiple Code sections";
+- a Local target in a non-Code section (e.g. a separate data section): refused
+  explicitly ("... is in non-Code section N"), checked via `smf_section_kind`;
 - a size-0 Local (e.g. a label) or a Local of any other type (`Type`, which is
   what writer `Section` symbols decode to, `Trait`, `Constant`, ...):
   "Unresolved symbol at index N";

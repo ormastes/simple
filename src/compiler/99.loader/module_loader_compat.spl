@@ -21,7 +21,7 @@ use compiler.loader.module_loader_semantic.{
 use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
 use compiler.backend.linker.obj_taker.{SymbolType, SymbolBinding}
 use compiler.loader.segment_mapper.{SegmentMapper}
-use compiler.loader.smf_segment_load.{SmfSectionExtent, smf_section_extent, smf_section_bytes}
+use compiler.loader.smf_segment_load.{SmfSectionExtent, smf_section_extent, smf_section_bytes, smf_section_kind, SMF_SECTION_KIND_CODE}
 use compiler.loader.smf_cache.{MappedSmf}
 use compiler.loader.smf_mmap_native.{native_alloc_exec_memory, native_alloc_rw_memory, native_write_exec_memory, native_make_executable, native_make_rw, native_flush_icache, native_mmap_read_bytes, native_reloc_write_i32, native_reloc_write_i64, native_call_function_0, native_free_exec_memory}
 use compiler.backend.linker.gpu_smf.smf_reloc_formulas.{smf_reloc_compute_wire}
@@ -87,13 +87,6 @@ fn _compat_release_exec_mappings(allocs: [i64]):
 fn _compat_load_fail(allocs: [i64], message: text) -> LoadResult:
     _compat_release_exec_mappings(allocs)
     LoadResult.Error(message: message)
-
-# Resolution identity of a relocation target: a Local by its symbol-table
-# index (Locals may share names), any other binding by name.
-fn _compat_reloc_target_key(sym: SmfSymbol, index: i64) -> text:
-    if sym.binding == SymbolBinding.Local:
-        return "#local:{index}"
-    sym.name
 
 fn _jit_cached_loaded_symbol(sym_name: text, rec_cache: JitCacheRecord) -> LoadedSymbol:
     val code = rec_cache.code
@@ -1479,11 +1472,18 @@ impl ModuleLoader:
                 # global (bug smf_reader_memory_binding_decode_changes_exported_set_2026-09-19).
                 # Locals are keyed by SYMBOL-TABLE INDEX, never by name: two
                 # Locals may share a name, and a relocation names its target
-                # by index. A Local target is
-                # resolved only through `local_addrs`; an unmappable one (size 0,
-                # or a type that is neither code nor data) fails unresolved.
+                # by index. A Local target is resolved only through
+                # `local_addrs`; an unmappable one (size 0, or a type that is
+                # neither code nor data) fails unresolved, and one outside a
+                # Code section is refused.
                 var local_code_syms: [SmfSymbol] = []
                 var local_code_indexes: [i64] = []
+                # Every Local-bound name of this module: a non-Local target of
+                # that name never resolves through global_symbols. The reader's
+                # name-keyed symbol dict lets a later Local hide a same-named
+                # Global from the exported set, and the fallback would then
+                # bind another module's symbol.
+                var local_binding_names: Dict<text, bool> = {}
                 if relocs.len() > 0:
                     var reloc_target_index: Dict<i64, bool> = {}
                     for reloc in relocs:
@@ -1494,6 +1494,8 @@ impl ModuleLoader:
                     for smf_sym in ordered_symbols:
                         if smf_sym.binding != SymbolBinding.Local:
                             global_names[smf_sym.name] = true
+                        else:
+                            local_binding_names[smf_sym.name] = true
                     var table_index = 0i64
                     for smf_sym in ordered_symbols:
                         val sym_index = table_index
@@ -1504,6 +1506,11 @@ impl ModuleLoader:
                             continue
                         if global_names.has(smf_sym.name):
                             return LoadResult.Error(message: "SMF local symbol {smf_sym.name} shares a name with a global symbol in {path}")
+                        val local_kind = match smf_section_kind(reader, smf_sym.section_index):
+                            case Ok(value): value
+                            case Err(err): return LoadResult.Error(message: err)
+                        if local_kind != SMF_SECTION_KIND_CODE:
+                            return LoadResult.Error(message: "SMF local symbol {smf_sym.name} in {path} is in non-Code section {smf_sym.section_index} (kind {local_kind})")
                         local_code_syms.push(smf_sym)
                         local_code_indexes.push(sym_index)
                         val local_sec_key = smf_sym.section_index as i64
@@ -1614,27 +1621,32 @@ impl ModuleLoader:
                     # doc/08_tracking/bug/smf_gotrel32_applied_as_symbol_value_2026-09-18.md).
                     # One 8-byte RW slot per distinct GOT target, allocated
                     # once for the whole module.
-                    # Slots are keyed by resolution identity: a Local target by
-                    # its table index, any other by name.
-                    var got_slot_addr: Dict<text, i64> = {}
-                    var got_target_keys: [text] = []
+                    # Slots live in two key spaces so a Global's name can never
+                    # collide with a Local's key: a Local target by its table
+                    # index, any other by name.
+                    var got_slot_by_name: Dict<text, i64> = {}
+                    var got_slot_by_index: Dict<i64, i64> = {}
                     var got_target_indexes: [i64] = []
                     for reloc in relocs:
                         if reloc.reloc_type == 4 and reloc.symbol_index >= 0 and reloc.symbol_index < ordered_symbols.len():
-                            val got_key = _compat_reloc_target_key(ordered_symbols[reloc.symbol_index], reloc.symbol_index as i64)
-                            if not got_slot_addr.has(got_key):
-                                got_slot_addr[got_key] = 0
-                                got_target_keys.push(got_key)
-                                got_target_indexes.push(reloc.symbol_index as i64)
-                    if got_target_keys.len() > 0:
-                        val got_base = native_alloc_rw_memory(got_target_keys.len() as i64 * 8)
+                            val got_idx = reloc.symbol_index as i64
+                            val got_sym = ordered_symbols[reloc.symbol_index]
+                            if got_sym.binding == SymbolBinding.Local:
+                                if not got_slot_by_index.has(got_idx):
+                                    got_slot_by_index[got_idx] = 0
+                                    got_target_indexes.push(got_idx)
+                            elif not got_slot_by_name.has(got_sym.name):
+                                got_slot_by_name[got_sym.name] = 0
+                                got_target_indexes.push(got_idx)
+                    if got_target_indexes.len() > 0:
+                        val got_base = native_alloc_rw_memory(got_target_indexes.len() as i64 * 8)
                         if got_base == 0:
                             _ = self.segment_mapper.unmap_owner(path)
                             return _compat_load_fail(allocs, "Failed to allocate GOT for GotRel32 relocations")
                         allocs.push(got_base)
-                        allocs.push(got_target_keys.len() as i64 * 8)
+                        allocs.push(got_target_indexes.len() as i64 * 8)
                         var got_index = 0i64
-                        while got_index < got_target_keys.len():
+                        while got_index < got_target_indexes.len():
                             val slot_addr = got_base + got_index * 8
                             val got_sym_index = got_target_indexes[got_index]
                             val got_sym = ordered_symbols[got_sym_index]
@@ -1644,14 +1656,18 @@ impl ModuleLoader:
                                     got_target_addr = local_addrs[got_sym_index]
                             elif symbols.has(got_sym.name):
                                 got_target_addr = symbols[got_sym.name].address
-                            elif self.global_symbols.has(got_sym.name):
-                                got_target_addr = self.global_symbols[got_sym.name][1].address
+                            elif not local_binding_names.has(got_sym.name):
+                                if self.global_symbols.has(got_sym.name):
+                                    got_target_addr = self.global_symbols[got_sym.name][1].address
                             if got_target_addr == 0:
                                 _ = self.segment_mapper.unmap_owner(path)
                                 return _compat_load_fail(allocs, "Unresolved GOT symbol: {got_sym.name}")
                             unsafe(capabilities: [raw_ptr]):
                                 native_reloc_write_i64(slot_addr, 0, got_target_addr)
-                            got_slot_addr[got_target_keys[got_index]] = slot_addr
+                            if got_sym.binding == SymbolBinding.Local:
+                                got_slot_by_index[got_sym_index] = slot_addr
+                            else:
+                                got_slot_by_name[got_sym.name] = slot_addr
                             got_index = got_index + 1
 
                     # Segments were mapped writable above; patch directly against
@@ -1669,28 +1685,36 @@ impl ModuleLoader:
                             return _compat_load_fail(allocs, "Relocation address overflow at offset {reloc.offset}")
                         var target_addr = 0i64
                         var target_name = ""
-                        var target_key = ""
+                        var target_is_local = false
                         if reloc.symbol_index >= 0 and reloc.symbol_index < ordered_symbols.len():
                             val target_sym = ordered_symbols[reloc.symbol_index]
                             target_name = target_sym.name
-                            target_key = _compat_reloc_target_key(target_sym, reloc.symbol_index as i64)
-                            if target_sym.binding == SymbolBinding.Local:
+                            target_is_local = target_sym.binding == SymbolBinding.Local
+                            if target_is_local:
                                 if local_addrs.has(reloc.symbol_index as i64):
                                     target_addr = local_addrs[reloc.symbol_index as i64]
                             elif symbols.has(target_name):
                                 target_addr = symbols[target_name].address
-                            elif self.global_symbols.has(target_name):
-                                target_addr = self.global_symbols[target_name][1].address
+                            elif not local_binding_names.has(target_name):
+                                if self.global_symbols.has(target_name):
+                                    target_addr = self.global_symbols[target_name][1].address
                         if target_addr == 0:
                             _ = self.segment_mapper.unmap_owner(path)
                             return _compat_load_fail(allocs, "Unresolved symbol at index {reloc.symbol_index}")
                         val place = seg_base + reloc.offset
                         var reloc_s = target_addr
                         if reloc.reloc_type == 4:
-                            if not got_slot_addr.has(target_key):
+                            var got_slot = 0i64
+                            if target_is_local:
+                                if got_slot_by_index.has(reloc.symbol_index as i64):
+                                    got_slot = got_slot_by_index[reloc.symbol_index as i64]
+                            else:
+                                if got_slot_by_name.has(target_name):
+                                    got_slot = got_slot_by_name[target_name]
+                            if got_slot == 0:
                                 _ = self.segment_mapper.unmap_owner(path)
                                 return _compat_load_fail(allocs, "GotRel32 requires GOT synthesis but no slot found for {target_name}")
-                            reloc_s = got_slot_addr[target_key]
+                            reloc_s = got_slot
                         val computed = loader_smf_reloc_value(reloc.reloc_type, reloc_s, place, reloc.addend)
                         match computed:
                             case Ok(value):
