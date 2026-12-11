@@ -2,8 +2,8 @@
 
 - **Generator:** `scripts/check/generate-prsb-m0-census.shs`
 - **Machine-Readable Ledger:** [prsb_m0_script_and_rt_census_2026-12-11.sdn](prsb_m0_script_and_rt_census_2026-12-11.sdn)
-- **Pinned Git HEAD:** `392f412c7fb42758d122f50ca4918f3d58dea673`
-- **Branch:** `subagent-Provenance---Dual-Run-Engineer-self-13ca4384`
+- **Pinned Git HEAD:** `d54d9e82a13319bf83afc51abd5dc9c76b85d50a`
+- **Branch:** `work/pure-simple-m0-m3-parallel-20261211`
 - **Host Architecture:** `aarch64`
 - **Enumeration Method:** `git ls-files` (tracked tree only; untracked/ignored artifacts excluded)
 
@@ -11,11 +11,11 @@
 
 ## 1. `scripts/` Suffix Inventory
 
-Total tracked files under `scripts/`: **3923**
+Total tracked files under `scripts/`: **3930**
 
 | Suffix | Tracked Count |
 |---|---:|
-| `.shs` | 2965 |
+| `.shs` | 2972 |
 | `.py` | 126 |
 | `.sh` | 13 |
 | `.bat` | 4 |
@@ -29,9 +29,9 @@ Total tracked files under `scripts/`: **3923**
 
 | First-Line Classification | Count |
 |---|---:|
-| `sh` / `bash`-family shebang (`#!/bin/sh`: 2806, `#!/usr/bin/env sh`: 74, `#!/bin/bash`: 9, `#!/usr/bin/env bash`: 50, `dash`: 1) | 2940 |
-| Non-sh first line (comments / sourced helper libraries) | 25 |
-| **Total `.shs` under `scripts/`** | **2965** |
+| `sh` / `bash`-family shebang (`#!/bin/sh`: 2811, `#!/usr/bin/env sh`: 74, `#!/bin/bash`: 9, `#!/usr/bin/env bash`: 50, `dash`: 1) | 2945 |
+| Non-sh first line (comments / sourced helper libraries) | 27 |
+| **Total `.shs` under `scripts/`** | **2972** |
 
 ---
 
@@ -47,9 +47,9 @@ Total tracked files under `scripts/`: **3923**
 
 | Scope | Matching Files | Distinct `rt_*` Names | Notes |
 |---|---:|---:|---|
-| `src/runtime/simple_core/*.spl` (`pub fn rt_*`) | 22 | 412 | Pure-Simple core implementations |
+| `src/runtime/simple_core/*.spl` (`pub fn rt_*`) | 23 | 412 | Pure-Simple core implementations |
 | `src/compiler/**/*.spl` (`extern fn rt_*`) | 218 | 265 | Out of 3198 tracked `.spl` files |
-| `src/lib/**/*.spl` (`extern fn rt_*`) | 438 | 2526 | Out of 9431 tracked `.spl` files |
+| `src/lib/**/*.spl` (`extern fn rt_*`) | 438 | 2526 | Out of 9432 tracked `.spl` files |
 
 ---
 
@@ -58,7 +58,7 @@ Total tracked files under `scripts/`: **3923**
 | Entry File | Tracked Count |
 |---|---:|
 | `start.S` | 17 |
-| `start.spl` | 8 |
+| `start.spl` | 17 |
 
 ---
 
