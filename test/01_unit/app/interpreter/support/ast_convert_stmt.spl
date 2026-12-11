@@ -2,13 +2,12 @@
 #
 # Converts std.common.parser (parser_pure) statements to the interpreter AST.
 #
-# Interpreter statements parser_pure cannot produce (loop, with, continue,
-# pass, impl/trait, statement-form if/match, match guards, typed or defaulted
-# parameters, import aliases) have no source variant here.
+# Every conversion failure is returned as Err; nothing is skipped silently.
 
-use std.common.parser.ast.{Stmt, Expr, TypeExpr, LetKind}
-use test.01_unit.app.interpreter.support.ast_types.{Statement, LetBinding, Block, Param, StructField, EnumVariant, Import, ast_pattern_identifier}
-use test.01_unit.app.interpreter.support.ast_convert_expr.convert_expression
+use std.common.parser.ast.{Stmt, Expr, TypeExpr, LetKind, Param as PParam, Field, WithItem, MatchArm, Pattern}
+use test.01_unit.app.interpreter.support.ast_types.{Expr as IExpr, Statement, LetBinding, Block, Param, StructField, EnumVariant, Import, WithItem as IWithItem, MatchCase as IMatchCase, ast_pattern_identifier}
+use test.01_unit.app.interpreter.support.ast_convert_expr.{convert_expression, convert_arguments}
+use test.01_unit.app.interpreter.support.ast_convert_pattern.{convert_pattern}
 
 # =============================================================================
 # Statement Conversion
@@ -39,11 +38,43 @@ pub fn convert_statement(stmt: Stmt) -> Result<Statement, String>:
             return convert_for_statement(var_name, iterable, body)
         case Stmt.Function(name, params, return_type, body):
             return convert_function_def(name, params, return_type, body)
+        case Stmt.FunctionTyped(name, params, return_type, body):
+            return convert_typed_function_def(name, params, return_type, body)
+        case Stmt.FunctionSignature(name, params, return_type):
+            return convert_typed_function_def(name, params, return_type, [])
         case Stmt.Struct(name, fields):
             return convert_struct_def(name, fields)
         case Stmt.Enum(name, variants):
             return convert_enum_def(name, variants)
+        case Stmt.Class(name, fields, methods):
+            return convert_class_def(name, fields, methods)
+        case Stmt.Trait(name, methods):
+            return convert_trait_def(name, methods)
+        case Stmt.Impl(type_name, trait_name, methods):
+            return convert_impl_def(type_name, trait_name, methods)
+        case Stmt.Loop(body):
+            match convert_block(body):
+                case Ok(b): return Ok(Statement.Loop(b))
+                case Err(err): return Err(err)
+        case Stmt.With(items, body):
+            return convert_with_statement(items, body)
+        case Stmt.If(cond, then_block, else_block):
+            return convert_if_statement(cond, then_block, else_block)
+        case Stmt.Match(value, arms):
+            return convert_match_statement(value, arms)
+        case Stmt.Break:
+            return Ok(Statement.Break)
+        case Stmt.Continue:
+            return Ok(Statement.Continue)
+        case Stmt.Pass:
+            return Ok(Statement.Pass)
+        case Stmt.Public(inner):
+            return convert_statement(inner)
         case Stmt.Import(path, _):
+            return Err("import of {path} is module-level; convert it with tree_to_module")
+        case Stmt.ImportAs(path, _):
+            return Err("import of {path} is module-level; convert it with tree_to_module")
+        case Stmt.ImportTargets(path, _):
             return Err("import of {path} is module-level; convert it with tree_to_module")
         case Stmt.Export(names):
             return Ok(Statement.Export { names: names })
@@ -116,7 +147,7 @@ pub fn convert_function_def(name: text, params: [text], return_type: Option<Type
         case Err(err):
             return Err(err)
 
-# parser_pure records parameter names only (no type annotation or default).
+# parser_pure Stmt.Function records parameter names only (no type or default).
 pub fn convert_parameters(params: [text]) -> Array<Param>:
     var out: Array<Param> = []
     for p in params:
@@ -126,6 +157,185 @@ pub fn convert_parameters(params: [text]) -> Array<Param>:
             default_value: None
         })
     return out
+
+pub fn convert_typed_parameters(params: [PParam]) -> Result<Array<Param>, String>:
+    var out: Array<Param> = []
+    for p in params:
+        var annotation: Option<String> = None
+        match p.type_expr:
+            case Some(t): annotation = Some(type_expr_text(t))
+            case None: pass
+        var default_expr: Option<IExpr> = None
+        match p.default_value:
+            case Some(e):
+                match convert_expression(e):
+                    case Ok(ce): default_expr = Some(ce)
+                    case Err(err): return Err(err)
+            case None: pass
+        out.push(Param {
+            name: p.name,
+            type_annotation: annotation,
+            default_value: default_expr
+        })
+    return Ok(out)
+
+pub fn convert_typed_function_def(name: text, params: [PParam], return_type: Option<TypeExpr>, body: [Stmt]) -> Result<Statement, String>:
+    var ret: Option<String> = None
+    match return_type:
+        case Some(t): ret = Some(type_expr_text(t))
+        case None: pass
+    val cparams = match convert_typed_parameters(params):
+        case Ok(p): p
+        case Err(err): return Err(err)
+    match convert_block(body):
+        case Ok(b):
+            return Ok(Statement.FunctionDef {
+                name: name,
+                params: cparams,
+                return_type: ret,
+                body: b
+            })
+        case Err(err):
+            return Err(err)
+
+pub fn convert_class_def(name: text, fields: [Field], methods: [Stmt]) -> Result<Statement, String>:
+    var cfields: Array<StructField> = []
+    for f in fields:
+        var annotation = ""
+        match f.type_expr:
+            case Some(t): annotation = type_expr_text(t)
+            case None: pass
+        var cdefault: Option<IExpr> = None
+        match f.default_value:
+            case Some(e):
+                match convert_expression(e):
+                    case Ok(ce): cdefault = Some(ce)
+                    case Err(err): return Err(err)
+            case None: pass
+        cfields.push(StructField {
+            name: f.name,
+            type_annotation: annotation,
+            default_value: cdefault
+        })
+    match convert_statements(methods):
+        case Ok(cm):
+            return Ok(Statement.ClassDef {
+                name: name,
+                fields: cfields,
+                methods: cm
+            })
+        case Err(err):
+            return Err(err)
+
+pub fn convert_trait_def(name: text, methods: [Stmt]) -> Result<Statement, String>:
+    match convert_statements(methods):
+        case Ok(cm):
+            return Ok(Statement.TraitDef {
+                name: name,
+                methods: cm
+            })
+        case Err(err):
+            return Err(err)
+
+pub fn convert_impl_def(type_name: text, trait_name: Option<text>, methods: [Stmt]) -> Result<Statement, String>:
+    match convert_statements(methods):
+        case Ok(cm):
+            return Ok(Statement.ImplDef {
+                type_name: type_name,
+                trait_name: trait_name,
+                methods: cm
+            })
+        case Err(err):
+            return Err(err)
+
+pub fn convert_with_statement(items: [WithItem], body: [Stmt]) -> Result<Statement, String>:
+    var citems: Array<IWithItem> = []
+    for item in items:
+        val ctx = match convert_expression(item.context_expr):
+            case Ok(c): c
+            case Err(err): return Err(err)
+        citems.push(IWithItem {
+            context_expr: ctx,
+            target: item.target
+        })
+    match convert_block(body):
+        case Ok(b):
+            return Ok(Statement.With {
+                items: citems,
+                body: b
+            })
+        case Err(err):
+            return Err(err)
+
+pub fn convert_if_statement(cond: Expr, then_block: [Stmt], else_block: Option<[Stmt]>) -> Result<Statement, String>:
+    val c = match convert_expression(cond):
+        case Ok(x): x
+        case Err(err): return Err(err)
+    val tb = match convert_block(then_block):
+        case Ok(b): b
+        case Err(err): return Err(err)
+    var eb: Option<Block> = None
+    match else_block:
+        case Some(stmts):
+            match convert_block(stmts):
+                case Ok(b): eb = Some(b)
+                case Err(err): return Err(err)
+        case None: pass
+    return Ok(Statement.If {
+        cond: c,
+        then_block: tb,
+        else_block: eb
+    })
+
+pub fn convert_match_statement(value: Expr, arms: [MatchArm]) -> Result<Statement, String>:
+    val v = match convert_expression(value):
+        case Ok(x): x
+        case Err(err): return Err(err)
+    var cases: Array<IMatchCase> = []
+    for arm in arms:
+        val p = match convert_pattern(arm.pattern):
+            case Ok(x): x
+            case Err(err): return Err(err)
+        var g: Option<IExpr> = None
+        match arm.guard:
+            case Some(ge):
+                match convert_expression(ge):
+                    case Ok(cge): g = Some(cge)
+                    case Err(err): return Err(err)
+            case None: pass
+        val b = match convert_arm_body(arm.body):
+            case Ok(cb): cb
+            case Err(err): return Err(err)
+        cases.push(IMatchCase {
+            pattern: p,
+            guard: g,
+            body: b
+        })
+    return Ok(Statement.Match {
+        value: v,
+        cases: cases
+    })
+
+fn convert_arm_body(body: Expr) -> Result<Block, String>:
+    match body:
+        case Expr.Block(stmts):
+            return convert_block(stmts)
+        case Expr.Return(v):
+            match convert_return_statement(v):
+                case Ok(s): return Ok(Block { statements: [s] })
+                case Err(err): return Err(err)
+        case _:
+            match convert_expression(body):
+                case Ok(e): return Ok(Block { statements: [Statement.Expression(e)] })
+                case Err(err): return Err(err)
+
+fn convert_statements(stmts: [Stmt]) -> Result<Array<Statement>, String>:
+    var out: Array<Statement> = []
+    for s in stmts:
+        match convert_statement(s):
+            case Ok(st): out.push(st)
+            case Err(err): return Err(err)
+    return Ok(out)
 
 pub fn convert_struct_def(name: text, fields: [(text, TypeExpr)]) -> Result<Statement, String>:
     var out: Array<StructField> = []

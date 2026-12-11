@@ -5,13 +5,16 @@
 #
 # Errors are explicit, never a silent fallback:
 # - "unsupported by parser_pure: X"     -- the interpreter AST has X, but
-#   parser_pure delivers it in a lossy form (e.g. `nil` lexed as an identifier).
+#   parser_pure delivers it in a lossy form.
 # - "unsupported by interpreter AST: X" -- parser_pure produced X, but the
-#   interpreter AST has no node for it.
+#   interpreter AST has no node for it (e.g. a guard on an expression-level
+#   match arm).
 
-use std.common.parser.ast.{Expr, BinOp, UnaryOp, Pattern}
+use std.common.parser.ast.{Expr, BinOp, UnaryOp, Pattern, MatchArm}
 use test.01_unit.app.interpreter.support.ast_types.{Expr as IExpr, Pattern as IPattern, BinaryOp,
-    ast_expr_literal, ast_expr_identifier, ast_expr_array, ast_expr_tuple, ast_unary_neg, ast_unary_not, ast_unary_bitnot}
+    ast_expr_literal, ast_expr_identifier, ast_expr_array, ast_expr_tuple, ast_expr_dict,
+    ast_expr_await, ast_expr_try,
+    ast_unary_neg, ast_unary_not, ast_unary_bitnot, ast_unary_ref, ast_unary_deref}
 use test.01_unit.app.interpreter.support.ast_convert_pattern.{convert_pattern, convert_literal}
 
 # =============================================================================
@@ -38,6 +41,18 @@ pub fn convert_expression(expr: Expr) -> Result<IExpr, String>:
             return convert_array_literal(items)
         case Expr.Tuple(items):
             return convert_tuple_literal(items)
+        case Expr.Dict(entries):
+            return convert_dict_literal(entries)
+        case Expr.Await(inner):
+            match convert_expression(inner):
+                case Ok(e): return Ok(ast_expr_await(e))
+                case Err(err): return Err(err)
+        case Expr.Try(inner):
+            match convert_expression(inner):
+                case Ok(e): return Ok(ast_expr_try(e))
+                case Err(err): return Err(err)
+        case Expr.Match(value, arms):
+            return convert_guarded_match_expression(value, arms)
         case Expr.Index(collection, index):
             return convert_index_expression(collection, index)
         case Expr.Slice(_, _, _, _):
@@ -57,16 +72,9 @@ pub fn convert_expression(expr: Expr) -> Result<IExpr, String>:
         case Expr.Return(_):
             return Err("unsupported by interpreter AST: return expression")
 
-# parser_pure lexes these reserved words as plain identifiers.
+# Reserved words that still lack a dedicated AST node surface here as
+# identifiers; once parsed structurally they never reach this fallback.
 pub fn convert_identifier(name: text) -> Result<IExpr, String>:
-    if name == "nil":
-        return Err("unsupported by parser_pure: nil literal (lexed as identifier)")
-    if name == "await":
-        return Err("unsupported by parser_pure: await expression (`await` lexed as identifier)")
-    if name == "pass" or name == "continue":
-        return Err("unsupported by parser_pure: `{name}` statement (lexed as identifier)")
-    if name == "as":
-        return Err("unsupported by parser_pure: `as` alias (import alias or with-target; lexed as identifier)")
     return Ok(ast_expr_identifier(name))
 
 pub fn convert_binary_op(op: BinOp) -> Result<BinaryOp, String>:
@@ -117,6 +125,8 @@ pub fn convert_unary_expression(op: UnaryOp, operand: Expr) -> Result<IExpr, Str
         case UnaryOp.Neg: ast_unary_neg()
         case UnaryOp.Not: ast_unary_not()
         case UnaryOp.BitNot: ast_unary_bitnot()
+        case UnaryOp.Ref: ast_unary_ref()
+        case UnaryOp.Deref: ast_unary_deref()
     match convert_expression(operand):
         case Ok(e):
             return Ok(IExpr.Unary {
@@ -194,6 +204,23 @@ pub fn convert_tuple_literal(items: [Expr]) -> Result<IExpr, String>:
         case Ok(es): return Ok(ast_expr_tuple(es))
         case Err(e): return Err(e)
 
+pub fn convert_dict_literal(entries: [(Expr, Expr)]) -> Result<IExpr, String>:
+    var out: Array<(IExpr, IExpr)> = []
+    for entry in entries:
+        match convert_dict_entry(entry):
+            case Ok(pair): out.push(pair)
+            case Err(e): return Err(e)
+    return Ok(ast_expr_dict(out))
+
+pub fn convert_dict_entry(entry: (Expr, Expr)) -> Result<(IExpr, IExpr), String>:
+    val (key, value) = entry
+    val k = match convert_expression(key):
+        case Ok(x): x
+        case Err(e): return Err(e)
+    match convert_expression(value):
+        case Ok(v): return Ok((k, v))
+        case Err(e): return Err(e)
+
 pub fn convert_lambda(params: [text], body: Expr) -> Result<IExpr, String>:
     match convert_expression(body):
         case Ok(b):
@@ -234,6 +261,16 @@ pub fn convert_match_expression(value: Expr, arms: [(Pattern, Expr)]) -> Result<
         value: v,
         cases: cases
     })
+
+# The interpreter's expression-level Match has no guard slot (only statement
+# MatchCase does), so guarded expression arms fail explicitly.
+pub fn convert_guarded_match_expression(value: Expr, arms: [MatchArm]) -> Result<IExpr, String>:
+    var unguarded: [(Pattern, Expr)] = []
+    for arm in arms:
+        match arm.guard:
+            case Some(_): return Err("unsupported by interpreter AST: match expression guard")
+            case None: unguarded.push((arm.pattern, arm.body))
+    return convert_match_expression(value, unguarded)
 
 pub fn convert_match_arm(arm: (Pattern, Expr)) -> Result<(IPattern, IExpr), String>:
     val (pat, body) = arm

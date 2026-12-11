@@ -3,7 +3,7 @@
 # Core parser methods and statement parsing. Expression parsing is in parser_expr.spl.
 
 use std.parser.lexer (Token, TokenKind, lex_source)
-use std.parser.ast (Expr, Stmt, Pattern, TypeExpr, PureAstModule, BinOp, UnaryOp, Literal, ImportTarget, LetKind)
+use std.parser.ast (Expr, Stmt, Pattern, TypeExpr, PureAstModule, BinOp, UnaryOp, Literal, ImportTarget, LetKind, Param, MatchArm, WithItem, Field)
 
 # Expression parsing methods added to Parser via impl block in parser_expr.spl
 use lib.common.parser.parser_expr.*
@@ -15,6 +15,22 @@ pub struct ParseError:
     message: text
     line: LineNumber
     column: ColumnNumber
+
+# Internal class/trait/impl member: a field or a method.
+struct ParsedMember:
+    field: Field?
+    method: Stmt?
+
+fn make_function_stmt(name: text, params: [Param], return_type: TypeExpr?, body: [Stmt]) -> Stmt:
+    var typed = false
+    var names: [text] = []
+    for p in params:
+        names.push(p.name)
+        if p.type_expr.is_some() or p.default_value.is_some():
+            typed = true
+    if typed:
+        return Stmt.FunctionTyped(name, params, return_type, body)
+    Stmt.Function(name, names, return_type, body)
 
 # Parser state with all parsing methods
 class Parser:
@@ -109,6 +125,21 @@ class Parser:
             case TokenKind.Eof: true
             case _: false
 
+    fn at_assignment() -> bool:
+        if self.current + 1 >= self.tokens.len():
+            return false
+        match self.peek().kind:
+            case TokenKind.Identifier(_):
+                match self.tokens[self.current + 1].kind:
+                    case TokenKind.Operator("="): true
+                    case TokenKind.Operator("+="): true
+                    case TokenKind.Operator("-="): true
+                    case TokenKind.Operator("*="): true
+                    case TokenKind.Operator("/="): true
+                    case TokenKind.Operator("%="): true
+                    case _: false
+            case _: false
+
     me match_token(kind: TokenKind) -> bool:
         if self.is_at_end():
             false
@@ -128,17 +159,12 @@ class Parser:
         while self.match_token(TokenKind.Newline):
             ()
 
-        # Visibility: Stmt has no visibility slot, so `pub` is an explicit
-        # error rather than a silent Identifier(pub) followed by the item.
+        # Visibility: `pub` / `pub(scope)` wraps a declaration in Stmt.Public.
         if self.check("pub"):
-            return Err(ParseError(
-                message: "`pub` visibility is not supported by std.common.parser (Stmt has no visibility slot)",
-                line: self.peek().line,
-                column: self.peek().column
-            ))
+            return self.parse_public()
 
-        # Import statement
-        if self.check("use"):
+        # Import statement (`use ...` or `import ...`)
+        if self.check("use") or self.check("import"):
             return self.parse_import()
 
         # Export statement
@@ -162,17 +188,54 @@ class Parser:
         if self.check("enum"):
             return self.parse_enum()
 
+        # Class, trait and impl definitions
+        if self.check("class"):
+            return self.parse_class()
+
+        if self.check("trait"):
+            return self.parse_trait()
+
+        if self.check("impl"):
+            return self.parse_impl()
+
         # Return statement
         if self.check("return"):
             return self.parse_return()
 
-        # While loop
+        # Loop and control-flow statements
         if self.check("while"):
             return self.parse_while()
 
-        # For loop
         if self.check("for"):
             return self.parse_for()
+
+        if self.check("loop"):
+            return self.parse_loop()
+
+        if self.check("with"):
+            return self.parse_with()
+
+        if self.check("if"):
+            return self.parse_if_statement()
+
+        if self.check("match"):
+            return self.parse_match_statement()
+
+        if self.check("break"):
+            self.advance()
+            return Ok(Stmt.Break)
+
+        if self.check("continue"):
+            self.advance()
+            return Ok(Stmt.Continue)
+
+        if self.at_bare_pass():
+            self.advance()
+            return Ok(Stmt.Pass)
+
+        # Assignment to a plain variable (`x = e`, `x += e`, ...)
+        if self.at_assignment():
+            return self.parse_assign()
 
         # Expression statement
         match self.parse_expression():
@@ -200,24 +263,10 @@ class Parser:
         match self.expect_operator("("):
             case Err(e): return Err(e)
             case Ok(_): ()
-        var params: [text] = []
 
-        while not self.check(")") and not self.is_at_end():
-            match self.peek().kind:
-                case TokenKind.Identifier(p):
-                    self.advance()
-                    params.push(p)
-                case _:
-                    return Err(ParseError(
-                        message: "Expected parameter name",
-                        line: self.peek().line,
-                        column: self.peek().column
-                    ))
-            if self.check(")"):
-                break
-            match self.expect_operator(","):
-                case Err(e): return Err(e)
-                case Ok(_): ()
+        val params = match self.parse_params():
+            case Ok(p): p
+            case Err(e): return Err(e)
 
         match self.expect_operator(")"):
             case Err(e): return Err(e)
@@ -238,7 +287,7 @@ class Parser:
             case Ok(_): ()
         match self.parse_block():
             case Ok(body):
-                Ok(Stmt.Function(name, params, return_type, body))
+                Ok(make_function_stmt(name, params, return_type, body))
             case Err(e):
                 Err(e)
 
@@ -500,9 +549,412 @@ class Parser:
             case Err(e):
                 Err(e)
 
+    me parse_public() -> Result<Stmt, ParseError>:
+        self.consume_keyword("pub")
+        # Optional scope qualifier: `pub(crate)`, `pub(package)`, ...
+        if self.consume_operator("("):
+            match self.peek().kind:
+                case TokenKind.Identifier(_):
+                    self.advance()
+                case _:
+                    return Err(ParseError(
+                        message: "Expected visibility scope after 'pub('",
+                        line: self.peek().line,
+                        column: self.peek().column
+                    ))
+            match self.expect_operator(")"):
+                case Err(e): return Err(e)
+                case Ok(_): ()
+        match self.parse_statement():
+            case Ok(inner):
+                match inner:
+                    case Stmt.Expr(_):
+                        Err(ParseError(
+                            message: "`pub` must precede a declaration",
+                            line: self.peek().line,
+                            column: self.peek().column
+                        ))
+                    case _:
+                        Ok(Stmt.Public(inner))
+            case Err(e):
+                Err(e)
+
+    me parse_params() -> Result<[Param], ParseError>:
+        var params: [Param] = []
+        while not self.check(")") and not self.is_at_end():
+            val pname = match self.peek().kind:
+                case TokenKind.Identifier(p):
+                    self.advance()
+                    p
+                case _:
+                    return Err(ParseError(
+                        message: "Expected parameter name",
+                        line: self.peek().line,
+                        column: self.peek().column
+                    ))
+            var ptype: TypeExpr? = None
+            if self.consume_operator(":"):
+                match self.parse_type():
+                    case Ok(t): ptype = Some(t)
+                    case Err(e): return Err(e)
+            var pdefault: Expr? = None
+            if self.consume_operator("="):
+                match self.parse_expression():
+                    case Ok(e): pdefault = Some(e)
+                    case Err(e): return Err(e)
+            params.push(Param(name: pname, type_expr: ptype, default_value: pdefault))
+            if self.check(")"):
+                break
+            match self.expect_operator(","):
+                case Err(e): return Err(e)
+                case Ok(_): ()
+        Ok(params)
+
+    me parse_loop() -> Result<Stmt, ParseError>:
+        self.consume_keyword("loop")
+        match self.expect_operator(":"):
+            case Err(e): return Err(e)
+            case Ok(_): ()
+        match self.parse_block():
+            case Ok(body):
+                Ok(Stmt.Loop(body))
+            case Err(e):
+                Err(e)
+
+    me parse_with() -> Result<Stmt, ParseError>:
+        self.consume_keyword("with")
+        var items: [WithItem] = []
+        while true:
+            match self.parse_expression():
+                case Ok(ctx):
+                    var target: text? = None
+                    if self.consume_keyword("as"):
+                        match self.peek().kind:
+                            case TokenKind.Identifier(t):
+                                self.advance()
+                                target = Some(t)
+                            case _:
+                                return Err(ParseError(
+                                    message: "Expected target name after 'as' in with",
+                                    line: self.peek().line,
+                                    column: self.peek().column
+                                ))
+                    items.push(WithItem(context_expr: ctx, target: target))
+                case Err(e):
+                    return Err(e)
+            if not self.consume_operator(","):
+                break
+        match self.expect_operator(":"):
+            case Err(e): return Err(e)
+            case Ok(_): ()
+        match self.parse_block():
+            case Ok(body):
+                Ok(Stmt.With(items, body))
+            case Err(e):
+                Err(e)
+
+    me parse_if_statement() -> Result<Stmt, ParseError>:
+        self.consume_keyword("if")
+        match self.parse_expression():
+            case Ok(cond):
+                match self.expect_operator(":"):
+                    case Err(e): return Err(e)
+                    case Ok(_): ()
+                if self.at_newline_or_end():
+                    match self.parse_block():
+                        case Ok(then_block):
+                            return self.parse_else_block(cond, then_block)
+                        case Err(e):
+                            return Err(e)
+                match self.parse_expression():
+                    case Ok(then_expr):
+                        val saved = self.current
+                        while self.match_token(TokenKind.Newline):
+                            ()
+                        if self.consume_keyword("else"):
+                            match self.expect_operator(":"):
+                                case Err(e): return Err(e)
+                                case Ok(_): ()
+                            if self.at_newline_or_end():
+                                match self.parse_block():
+                                    case Ok(else_block):
+                                        return Ok(Stmt.If(cond, [Stmt.Expr(then_expr)], Some(else_block)))
+                                    case Err(e):
+                                        return Err(e)
+                            match self.parse_expression():
+                                case Ok(else_expr):
+                                    return Ok(Stmt.Expr(Expr.If(cond, then_expr, else_expr)))
+                                case Err(e):
+                                    return Err(e)
+                        self.current = saved
+                        Ok(Stmt.If(cond, [Stmt.Expr(then_expr)], None))
+                    case Err(e):
+                        Err(e)
+            case Err(e):
+                Err(e)
+
+    me parse_else_block(cond: Expr, then_block: [Stmt]) -> Result<Stmt, ParseError>:
+        val saved = self.current
+        while self.match_token(TokenKind.Newline):
+            ()
+        if self.consume_keyword("else"):
+            match self.expect_operator(":"):
+                case Err(e): return Err(e)
+                case Ok(_): ()
+            match self.parse_block():
+                case Ok(else_block):
+                    return Ok(Stmt.If(cond, then_block, Some(else_block)))
+                case Err(e):
+                    return Err(e)
+        self.current = saved
+        Ok(Stmt.If(cond, then_block, None))
+
+    me parse_match_statement() -> Result<Stmt, ParseError>:
+        match self.parse_match_expression():
+            case Ok(expr):
+                match expr:
+                    case Expr.Match(value, arms):
+                        var is_stmt = false
+                        var pairs: [(Pattern, Expr)] = []
+                        for arm in arms:
+                            if arm.guard.is_some():
+                                is_stmt = true
+                            match arm.body:
+                                case Expr.Block(_): is_stmt = true
+                                case _: ()
+                            pairs.push((arm.pattern, arm.body))
+                        if is_stmt:
+                            Ok(Stmt.Match(value, arms))
+                        else:
+                            Ok(Stmt.Expr(Expr.MatchCase(value, pairs)))
+                    case _:
+                        Ok(Stmt.Expr(expr))
+            case Err(e):
+                Err(e)
+
+    me parse_assign() -> Result<Stmt, ParseError>:
+        val name = match self.advance().kind:
+            case TokenKind.Identifier(n): n
+            case _:
+                return Err(ParseError(
+                    message: "Expected assignment target",
+                    line: self.peek().line,
+                    column: self.peek().column
+                ))
+        val op_token = self.advance()
+        match self.parse_expression():
+            case Ok(value):
+                match op_token.kind:
+                    case TokenKind.Operator("+="):
+                        Ok(Stmt.Assign(name, Expr.Binary(BinOp.Add, Expr.Identifier(name), value)))
+                    case TokenKind.Operator("-="):
+                        Ok(Stmt.Assign(name, Expr.Binary(BinOp.Sub, Expr.Identifier(name), value)))
+                    case TokenKind.Operator("*="):
+                        Ok(Stmt.Assign(name, Expr.Binary(BinOp.Mul, Expr.Identifier(name), value)))
+                    case TokenKind.Operator("/="):
+                        Ok(Stmt.Assign(name, Expr.Binary(BinOp.Div, Expr.Identifier(name), value)))
+                    case TokenKind.Operator("%="):
+                        Ok(Stmt.Assign(name, Expr.Binary(BinOp.Mod, Expr.Identifier(name), value)))
+                    case _:
+                        Ok(Stmt.Assign(name, value))
+            case Err(e):
+                Err(e)
+
+    # Consume `:` + indented body of a class/trait/impl and dispatch each
+    # member line through `parse_member`.
+    me parse_member_body(kind_label: text, allow_signatures: bool, allow_fields: bool) -> Result<[ParsedMember], ParseError>:
+        var members: [ParsedMember] = []
+        while self.match_token(TokenKind.Newline):
+            ()
+        if not self.match_token(TokenKind.Indent):
+            return Err(ParseError(
+                message: "Expected indented {kind_label} body",
+                line: self.peek().line,
+                column: self.peek().column
+            ))
+        while not self.is_at_end():
+            while self.match_token(TokenKind.Newline):
+                ()
+            if self.match_token(TokenKind.Dedent):
+                break
+            if self.is_at_end():
+                break
+            if self.at_bare_pass():
+                self.advance()
+                if not self.at_newline_or_end():
+                    return Err(ParseError(
+                        message: "Expected newline after 'pass' in {kind_label} body",
+                        line: self.peek().line,
+                        column: self.peek().column
+                    ))
+                continue
+            match self.parse_member(kind_label, allow_signatures, allow_fields):
+                case Ok(m): members.push(m)
+                case Err(e): return Err(e)
+        Ok(members)
+
+    me parse_member(kind_label: text, allow_signatures: bool, allow_fields: bool) -> Result<ParsedMember, ParseError>:
+        var is_pub = false
+        if self.check("pub"):
+            self.advance()
+            is_pub = true
+            if self.consume_operator("("):
+                match self.peek().kind:
+                    case TokenKind.Identifier(_): self.advance()
+                    case _:
+                        return Err(ParseError(message: "Expected visibility scope after 'pub('", line: self.peek().line, column: self.peek().column))
+                match self.expect_operator(")"):
+                    case Err(e): return Err(e)
+                    case Ok(_): ()
+        if self.check("fn") and not self.next_is_lparen():
+            self.advance()
+            val mname = match self.peek().kind:
+                case TokenKind.Identifier(n):
+                    self.advance()
+                    n
+                case _:
+                    return Err(ParseError(message: "Expected method name in {kind_label} body", line: self.peek().line, column: self.peek().column))
+            match self.expect_operator("("):
+                case Err(e): return Err(e)
+                case Ok(_): ()
+            val params = match self.parse_params():
+                case Ok(p): p
+                case Err(e): return Err(e)
+            match self.expect_operator(")"):
+                case Err(e): return Err(e)
+                case Ok(_): ()
+            var ret: TypeExpr? = None
+            if self.consume_operator("->"):
+                match self.parse_type():
+                    case Ok(t): ret = Some(t)
+                    case Err(e): return Err(e)
+            var member: Stmt
+            if self.consume_operator(":"):
+                match self.parse_block():
+                    case Ok(body): member = make_function_stmt(mname, params, ret, body)
+                    case Err(e): return Err(e)
+            else:
+                if not allow_signatures:
+                    return Err(ParseError(message: "Expected ':' after method signature in {kind_label} body", line: self.peek().line, column: self.peek().column))
+                if not self.at_newline_or_end():
+                    return Err(ParseError(message: "Expected newline after trait method signature", line: self.peek().line, column: self.peek().column))
+                member = Stmt.FunctionSignature(mname, params, ret)
+            if is_pub:
+                return Ok(ParsedMember(field: None, method: Stmt.Public(member)))
+            return Ok(ParsedMember(field: None, method: member))
+        if allow_fields:
+            val fname = match self.peek().kind:
+                case TokenKind.Identifier(n):
+                    self.advance()
+                    n
+                case _:
+                    return Err(ParseError(message: "Expected field or method in {kind_label} body", line: self.peek().line, column: self.peek().column))
+            var ftype: TypeExpr? = None
+            if self.consume_operator(":"):
+                match self.parse_type():
+                    case Ok(t): ftype = Some(t)
+                    case Err(e): return Err(e)
+            var fdefault: Expr? = None
+            if self.consume_operator("="):
+                match self.parse_expression():
+                    case Ok(e): fdefault = Some(e)
+                    case Err(e): return Err(e)
+            if ftype.is_none() and fdefault.is_none():
+                return Err(ParseError(message: "Expected ': Type' or '= default' on field {fname}", line: self.peek().line, column: self.peek().column))
+            self.consume_operator(",")
+            if not self.at_newline_or_end():
+                return Err(ParseError(message: "Expected newline after {kind_label} field", line: self.peek().line, column: self.peek().column))
+            return Ok(ParsedMember(field: Some(Field(name: fname, type_expr: ftype, default_value: fdefault)), method: None))
+        Err(ParseError(
+            message: "Expected method in {kind_label} body",
+            line: self.peek().line,
+            column: self.peek().column
+        ))
+
+    me parse_class() -> Result<Stmt, ParseError>:
+        self.consume_keyword("class")
+        val name = match self.peek().kind:
+            case TokenKind.Identifier(n):
+                self.advance()
+                n
+            case _:
+                return Err(ParseError(message: "Expected class name", line: self.peek().line, column: self.peek().column))
+        match self.expect_operator(":"):
+            case Err(e): return Err(e)
+            case Ok(_): ()
+        match self.parse_member_body("class", false, true):
+            case Ok(members):
+                var fields: [Field] = []
+                var methods: [Stmt] = []
+                for m in members:
+                    match m.field:
+                        case Some(f): fields.push(f)
+                        case None:
+                            match m.method:
+                                case Some(method): methods.push(method)
+                                case None: ()
+                Ok(Stmt.Class(name, fields, methods))
+            case Err(e):
+                Err(e)
+
+    me parse_trait() -> Result<Stmt, ParseError>:
+        self.consume_keyword("trait")
+        val name = match self.peek().kind:
+            case TokenKind.Identifier(n):
+                self.advance()
+                n
+            case _:
+                return Err(ParseError(message: "Expected trait name", line: self.peek().line, column: self.peek().column))
+        match self.expect_operator(":"):
+            case Err(e): return Err(e)
+            case Ok(_): ()
+        match self.parse_member_body("trait", true, false):
+            case Ok(members):
+                var methods: [Stmt] = []
+                for m in members:
+                    match m.method:
+                        case Some(method): methods.push(method)
+                        case None: ()
+                Ok(Stmt.Trait(name, methods))
+            case Err(e):
+                Err(e)
+
+    me parse_impl() -> Result<Stmt, ParseError>:
+        self.consume_keyword("impl")
+        val first = match self.peek().kind:
+            case TokenKind.Identifier(n):
+                self.advance()
+                n
+            case _:
+                return Err(ParseError(message: "Expected type or trait name after 'impl'", line: self.peek().line, column: self.peek().column))
+        var trait_name: text? = None
+        var type_name = first
+        if self.consume_keyword("for"):
+            trait_name = Some(first)
+            type_name = match self.peek().kind:
+                case TokenKind.Identifier(n):
+                    self.advance()
+                    n
+                case _:
+                    return Err(ParseError(message: "Expected type name after 'for' in impl", line: self.peek().line, column: self.peek().column))
+        match self.expect_operator(":"):
+            case Err(e): return Err(e)
+            case Ok(_): ()
+        match self.parse_member_body("impl", false, false):
+            case Ok(members):
+                var methods: [Stmt] = []
+                for m in members:
+                    match m.method:
+                        case Some(method): methods.push(method)
+                        case None: ()
+                Ok(Stmt.Impl(type_name, trait_name, methods))
+            case Err(e):
+                Err(e)
+
     me parse_import() -> Result<Stmt, ParseError>:
-        # use module.{name1, name2}
-        self.consume_keyword("use")
+        # use module.{name1, name2} | use m as x | import alpha
+        if not self.consume_keyword("use"):
+            self.consume_keyword("import")
 
         # Parse module path (e.g., "std.pure.parser")
         var module_path = ""
@@ -521,28 +973,64 @@ class Parser:
 
         if module_path == "":
             return Err(ParseError(
-                message: "Expected module name after 'use'",
+                message: "Expected module name after 'use' or 'import'",
                 line: self.peek().line,
                 column: self.peek().column
             ))
 
-        # Parse imported names: {name1, name2} or nothing
+        if self.consume_keyword("as"):
+            match self.peek().kind:
+                case TokenKind.Identifier(alias):
+                    self.advance()
+                    return Ok(Stmt.ImportAs(module_path, alias))
+                case _:
+                    return Err(ParseError(
+                        message: "Expected alias name after 'as' in import",
+                        line: self.peek().line,
+                        column: self.peek().column
+                    ))
+
+        # Glob import: `use module.*` (lexed either as `.` + `*` or as `.*`).
+        if self.consume_operator(".*") or self.consume_operator("*"):
+            return Ok(Stmt.ImportTargets(module_path, [ImportTarget.Glob]))
+
+        # Parse imported names: {name1, name2, name3 as alias, *} or nothing
         var names: [text] = []
+        var targets: [ImportTarget] = []
+        var has_special = false
 
         if self.check("{"):
             self.advance()
 
             while not self.check("}") and not self.is_at_end():
-                match self.peek().kind:
-                    case TokenKind.Identifier(name):
-                        self.advance()
-                        names.push(name)
-                    case _:
-                        return Err(ParseError(
-                            message: "Expected name in import list",
-                            line: self.peek().line,
-                            column: self.peek().column
-                        ))
+                if self.consume_operator("*"):
+                    targets.push(ImportTarget.Glob)
+                    has_special = true
+                else:
+                    match self.peek().kind:
+                        case TokenKind.Identifier(name):
+                            self.advance()
+                            if self.consume_keyword("as"):
+                                match self.peek().kind:
+                                    case TokenKind.Identifier(alias):
+                                        self.advance()
+                                        targets.push(ImportTarget.Aliased(name, alias))
+                                        has_special = true
+                                    case _:
+                                        return Err(ParseError(
+                                            message: "Expected alias name after 'as' in import list",
+                                            line: self.peek().line,
+                                            column: self.peek().column
+                                        ))
+                            else:
+                                names.push(name)
+                                targets.push(ImportTarget.Named(name))
+                        case _:
+                            return Err(ParseError(
+                                message: "Expected name in import list",
+                                line: self.peek().line,
+                                column: self.peek().column
+                            ))
 
                 if self.check("}"):
                     break
@@ -559,6 +1047,8 @@ class Parser:
                 case Err(e): return Err(e)
                 case Ok(_): ()
 
+        if has_special:
+            return Ok(Stmt.ImportTargets(module_path, targets))
         Ok(Stmt.Import(module_path, names))
 
     me parse_export() -> Result<Stmt, ParseError>:
