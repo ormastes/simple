@@ -2403,7 +2403,7 @@ pub(crate) fn exec_assignment(
         // Handle index assignment: arr[i] = value or dict["key"] = value or self.dict[key] = value
         let mut value = evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?;
         if let Some(elem) = super::numeric_array::static_kind(receiver, env, functions, classes).and_then(|kind| kind.element()) {
-            value = elem.store(value);
+            value = elem.checked_element(value)?;
         }
         // A call-result root (`get()[i()] = v`): evaluate the call once after
         // the RHS, then the indices, and write through the bound result.

@@ -320,17 +320,20 @@ pub(super) fn eval_collection_expr(
             };
             let _element_guard = crate::interpreter::push_expected_target_type(element_target);
             let mut arr = Vec::with_capacity(items.len());
+            let mut append = |value| -> Result<(), CompileError> {
+                arr.push(match numeric_element {
+                    Some(kind) => kind.checked_element(value)?,
+                    None => value,
+                });
+                Ok(())
+            };
             for item in items {
                 // Handle spread operator: *expr
                 if let Expr::Spread(inner) = item {
                     let spread_val = evaluate_expr(inner, env, functions, classes, enums, impl_methods)?;
                     match spread_val {
-                        Value::Array(spread_arr) => arr.extend(spread_arr.iter().cloned().map(|value| match numeric_element {
-                            Some(kind) => kind.store(value), None => value,
-                        })),
-                        Value::Tuple(tup) => arr.extend(tup.into_iter().map(|value| match numeric_element {
-                            Some(kind) => kind.store(value), None => value,
-                        })),
+                        Value::Array(spread_arr) => spread_arr.iter().cloned().try_for_each(&mut append)?,
+                        Value::Tuple(tup) => tup.into_iter().try_for_each(&mut append)?,
                         _ => {
                             let ctx = ErrorContext::new()
                                 .with_code(codes::INVALID_OPERATION)
@@ -346,10 +349,7 @@ pub(super) fn eval_collection_expr(
                     }
                 } else {
                     let value = evaluate_expr(item, env, functions, classes, enums, impl_methods)?;
-                    arr.push(match numeric_element {
-                        Some(kind) => kind.store(value),
-                        None => value,
-                    });
+                    append(value)?;
                 }
             }
             Ok(Some(Value::array(arr)))
@@ -401,7 +401,7 @@ pub(super) fn eval_collection_expr(
             let kind = target.as_ref().and_then(crate::interpreter::numeric_array::NumericKind::from_type);
             let _element_target = crate::interpreter::push_expected_target_type(target);
             let val = evaluate_expr(value, env, functions, classes, enums, impl_methods)?;
-            let val = match kind { Some(kind) => kind.store(val), None => val };
+            let val = match kind { Some(kind) => kind.checked_element(val)?, None => val };
             // Large in-domain repeats (`[0u32; w * h]` framebuffers) are stored
             // packed; reads give back exactly the repeated value either way.
             Ok(Some(Value::array(crate::value::ArrayData::repeat(val, count_int as usize))))

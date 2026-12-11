@@ -1302,7 +1302,7 @@ pub(crate) fn evaluate_method_call(
                 if let Some(elem) = static_kind(receiver, env, functions, classes).and_then(|kind| kind.float_element()) {
                     if matches!(method, "push" | "append") {
                         let value = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
-                        return Ok(collections::array_push_value(arr, elem.store(value)));
+                        return Ok(collections::array_push_value(arr, elem.checked_element(value)?));
                     }
                     if static_kind(&args[0].value, env, functions, classes) == Some(NumericKind::INTEGER) {
                         let needle = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;

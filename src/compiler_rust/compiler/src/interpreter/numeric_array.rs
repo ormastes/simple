@@ -90,6 +90,22 @@ impl NumericKind {
         Some(Self(self.0.max(other.0)))
     }
 
+    /// Validate the evaluated operand before publishing a new floating element.
+    /// An erased operand may arrive as any numeric representation.
+    pub(crate) fn checked_element(self, value: Value) -> Result<Value, crate::error::CompileError> {
+        use crate::error::{codes, CompileError, ErrorContext};
+        if matches!(self, Self::F32 | Self::F64)
+            && !matches!(value, Value::Int(_) | Value::UInt { .. } | Value::Float32(_) | Value::Float(_))
+        {
+            let ty = if self == Self::F32 { "f32" } else { "f64" };
+            return Err(CompileError::semantic_with_context(
+                format!("expected a numeric value for [{ty}] element, got {}", value.type_name()),
+                ErrorContext::new().with_code(codes::TYPE_MISMATCH),
+            ));
+        }
+        Ok(self.store(value))
+    }
+
     pub(crate) fn store(self, value: Value) -> Value {
         match (self, value) {
             (Self::F64, Value::Int(i)) => Value::Float(i as f64),
@@ -234,6 +250,16 @@ pub(crate) fn float_integer_eq(float: &Value, integer: &Value) -> Option<bool> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn floating_storage_checks_erased_values_before_they_are_written() {
+        let unsigned = Value::UInt { value: 7, width: 16 };
+        assert_eq!(NumericKind::F32.checked_element(unsigned).unwrap(), Value::Float32(7.0));
+        assert_eq!(NumericKind::F64.checked_element(Value::Int(-9)).unwrap(), Value::Float(-9.0));
+        for value in [Value::Nil, Value::Bool(true), Value::array(vec![])] {
+            assert!(NumericKind::F64.checked_element(value).is_err());
+        }
+    }
 
     #[test]
     fn lookup_matches_exact_integer_without_rounding() {

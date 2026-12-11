@@ -454,11 +454,20 @@ fn eval_array_mutator_args(
         ),
         _ => (None, None),
     };
-    let convert = |operand: Option<Value>| match (element, operand) {
-        (Some(kind), Some(value)) => Some(kind.store(value)),
-        (_, operand) => operand,
-    };
-    Ok((convert(item), idx, convert(second)))
+    if let Some(kind) = element {
+        let item = match item {
+            Some(Value::Array(values)) if method == "extend" => {
+                let converted = values.iter().cloned().map(|value| kind.checked_element(value))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Some(Value::array(converted))
+            }
+            Some(value) if method != "extend" => Some(kind.checked_element(value)?),
+            other => other,
+        };
+        let second = second.map(|value| kind.checked_element(value)).transpose()?;
+        return Ok((item, idx, second));
+    }
+    Ok((item, idx, second))
 }
 
 /// Evaluate (and validate) the operands of a `DICT_MUTATING_METHODS` call
