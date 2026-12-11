@@ -1,0 +1,57 @@
+# @req REQ-PERF-ENTRY-OBJECT-731
+# @cover src/compiler/50.mir/text_extern_abi.spl
+# @cover src/app/cli/native_build_output_plan.spl
+# @cover src/lib/common/cache_host_authority_v1.spl
+# @tag: unit, compiler, driver, entry-object
+"""
+Portable unit regression tests for TODO #731 (native entry-object publication):
+1. `[u8]` data-pointer ABI registry covers `rt_cache_host_pread_receipt_v1` and `rt_cache_host_write_temp_v1`
+2. `--emit-entry-object` / `SIMPLE_NATIVE_BUILD_EMIT_OBJECT=entry` scheduling exclusion predicate
+3. `cache_host_pread_receipt_v1` and `cache_host_pread_sealed_v2` pass `&mut [u8]` cleanly across the interpreter bridge
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.mir.text_extern_abi.{byte_array_data_ptr_arg_indices, text_arg_indices}
+use app.cli.native_build_output_plan.{native_build_emit_entry_object_requested_v1}
+use std.common.cache_host_authority_v1.{
+    CacheObjectAuthorityV1,
+    CacheHostSealedObjectV2,
+    cache_host_pread_receipt_v1,
+    cache_host_pread_sealed_v2
+}
+
+describe "P1 #731 native entry-object publication ABI and pool exclusion":
+    it "registers byte-array data-pointer ABI lowering for cache host read/write externs":
+        step("Verify pread and write_temp register index [2] while non-buffer externs return None")
+        expect(byte_array_data_ptr_arg_indices("rt_cache_host_pread_receipt_v1").unwrap()).to_equal([2])
+        expect(byte_array_data_ptr_arg_indices("rt_cache_host_write_temp_v1").unwrap()).to_equal([2])
+        expect(byte_array_data_ptr_arg_indices("rt_cache_host_open_root_v1").?).to_equal(false)
+        expect(byte_array_data_ptr_arg_indices("rt_cache_host_size_v1").?).to_equal(false)
+        expect(byte_array_data_ptr_arg_indices("rt_file_write_bytes").?).to_equal(false)
+        # Ensure text (ptr, len) table remains disjoint from byte-array data-ptr entries
+        expect(text_arg_indices("rt_cache_host_pread_receipt_v1").?).to_equal(false)
+        expect(text_arg_indices("rt_cache_host_write_temp_v1").?).to_equal(false)
+
+    it "detects --emit-entry-object flag and SIMPLE_NATIVE_BUILD_EMIT_OBJECT=entry for pool exclusion":
+        step("Check positive and negative scheduling predicates for entry-object emit lane")
+        expect(native_build_emit_entry_object_requested_v1(
+            ["native-build", "--emit-entry-object", "src/main.spl"], "")).to_equal(true)
+        expect(native_build_emit_entry_object_requested_v1(
+            ["native-build", "src/main.spl"], "entry")).to_equal(true)
+        expect(native_build_emit_entry_object_requested_v1(
+            ["native-build", "--emit-object", "src/main.spl"], "")).to_equal(false)
+        expect(native_build_emit_entry_object_requested_v1(
+            ["native-build", "src/main.spl"], "1")).to_equal(false)
+        expect(native_build_emit_entry_object_requested_v1(
+            ["native-build", "src/main.spl"], "archive")).to_equal(false)
+        expect(native_build_emit_entry_object_requested_v1(
+            ["native-build", "src/main.spl"], "")).to_equal(false)
+
+    it "forwards &mut [u8] through cache_host_pread_receipt_v1 and cache_host_pread_sealed_v2":
+        step("Call pread wrappers with &mut [u8] on invalid handles and verify clean -1 status instead of borrow error")
+        var buf: [u8] = [0u8, 0u8, 0u8, 0u8]
+        val bad_obj = CacheObjectAuthorityV1(opaque_handle: -1)
+        val bad_sealed = CacheHostSealedObjectV2(opaque_handle: -1)
+        expect(cache_host_pread_receipt_v1(bad_obj, 0, &mut buf)).to_equal(-1)
+        expect(cache_host_pread_sealed_v2(bad_sealed, 0, &mut buf)).to_equal(-1)
+        expect(buf.len()).to_equal(4)
