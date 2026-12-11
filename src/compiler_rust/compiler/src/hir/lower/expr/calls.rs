@@ -425,7 +425,8 @@ impl Lowerer {
             return Self::int_result_widens(value, slot);
         }
         let mut visited = std::collections::HashSet::new();
-        self.hir_types_structurally_equal(slot, value, &mut visited, 0)
+        // `[T; n]` (an array literal's inferred type) fits `[T]`: todo 1140.
+        self.hir_types_structurally_equal(slot, value, &mut visited, 0) || self.array_types_agree(slot, value)
     }
 
     /// Every value of integer type `value` is a value of `slot`: the same

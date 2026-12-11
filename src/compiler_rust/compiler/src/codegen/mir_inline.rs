@@ -6,6 +6,7 @@ pub fn inline_small_pure_functions(_mir: &MirModule, functions: Vec<MirFunction>
     let mut functions = inline_in_pool(functions);
     devirtualize_closure_calls(&mut functions);
     let mut functions = inline_in_pool(functions);
+    release_direct_lambda_call_boxes(&mut functions);
     let mut functions = inline_outlined_lambda_calls(functions);
     eliminate_dead_closures(&mut functions);
     functions
@@ -939,6 +940,219 @@ fn block_dominates(idom: &HashMap<BlockId, BlockId>, a: BlockId, mut b: BlockId,
     false
 }
 
+/// Todo 1124 (a): free the `f64` boxes around a DIRECT call of a lambda
+/// created in this function. `devirtualize_closure_calls` turns
+/// `f(1.0)` on `val f = \x: x + k` into `Call L(closure, box)`, which skips
+/// the indirect-call door that frees boundary boxes, and the caller then
+/// unboxes the `rt_any_*` result it built from the answer. Three boxes per
+/// call were never freed (1e7 calls: 1.1 GB).
+///
+/// Released, each with `rt_float_release_fresh` (which refuses anything but
+/// an unshared registered `HeapFloat`), only on these proofs:
+/// - an argument box: `BoxFloat` defined once, whose only use is this call,
+///   in a parameter the lambda's boundary facts (`LambdaBoundaryFacts`,
+///   recorded at the `ClosureCreate` in this function) mark consumed, and
+///   that `L` takes as `any` (so the box is what the body sees);
+/// - the answer: `L` returns `any`, its facts say every answer is fresh, and
+///   the answer's only use, later in the same block, is an `UnboxFloat` or an
+///   operand of a non-retaining `rt_any_*` arithmetic/comparison helper;
+/// - an `rt_any_{add,sub,mul,div,mod}` result (always a new value) whose
+///   only use, later in the same block, is an `UnboxFloat`;
+/// - the answer of `a.reduce(init, f)` (see the arm).
+/// The release goes right after that only use. A box that is bound to a
+/// local, stored, pushed, returned, captured, passed elsewhere or read in
+/// another block has another use and is kept. Off when the function may not
+/// call release helpers (`closure_box_releases`: the JIT sandbox).
+///
+/// Ownership is decided at CREATION: right after the box is made (after the
+/// `BoxFloat`, or after the call that answered it) `rt_float_unscoped_token`
+/// answers the box itself when no transient scope or session is live, else
+/// 0; the release frees the token. A box made inside a scope may be freed by
+/// that scope's end before the release (a callee can end it) and its address
+/// reused by a live float, which a release-time check cannot tell apart.
+fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
+    const ANY_ARITH: [&str; 5] = ["rt_any_add", "rt_any_sub", "rt_any_mul", "rt_any_div", "rt_any_mod"];
+    const ANY_NON_RETAINING: [&str; 9] = [
+        "rt_any_add",
+        "rt_any_sub",
+        "rt_any_mul",
+        "rt_any_div",
+        "rt_any_mod",
+        "rt_any_lt",
+        "rt_any_gt",
+        "rt_any_le",
+        "rt_any_ge",
+    ];
+    let signatures: HashMap<String, (Vec<crate::hir::TypeId>, crate::hir::TypeId)> = functions
+        .iter()
+        .filter(|f| !f.blocks.is_empty() && crate::codegen::closure_boxed_entry::is_outlined_lambda(f))
+        .map(|f| (f.name.clone(), (f.params.iter().map(|p| p.ty).collect(), f.return_type)))
+        .collect();
+    for func in functions.iter_mut().filter(|f| f.closure_box_releases) {
+        let has_candidate = func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|inst| match inst {
+            MirInst::Call { target, .. } => {
+                ANY_ARITH.contains(&target.name()) || func.lambda_boundary_facts.contains_key(target.name())
+            }
+            MirInst::MethodCallStatic { func_name, .. } => matches!(func_name.as_str(), "Array.reduce" | "Array.fold"),
+            _ => false,
+        });
+        if !has_candidate {
+            continue;
+        }
+        let bindings = ClosureBindings::collect(func);
+        let mut defs: HashMap<VReg, usize> = HashMap::new();
+        let mut uses: HashMap<VReg, Vec<(usize, usize)>> = HashMap::new();
+        // Where each `BoxFloat` result is made: (block, instruction).
+        let mut box_floats: HashMap<VReg, (usize, usize)> = HashMap::new();
+        for (bi, block) in func.blocks.iter().enumerate() {
+            for (ii, inst) in block.instructions.iter().enumerate() {
+                inst.for_each_def(|v| *defs.entry(v).or_insert(0) += 1);
+                inst.for_each_use(|v| uses.entry(v).or_default().push((bi, ii)));
+                if let MirInst::BoxFloat { dest, .. } = inst {
+                    box_floats.insert(*dest, (bi, ii));
+                }
+            }
+            for v in block.terminator.uses() {
+                uses.entry(v).or_default().push((bi, usize::MAX));
+            }
+        }
+        // `v` is a box made in block `bi` before instruction `ii`, defined
+        // once and used only by that instruction: a box made for one call,
+        // never a value hoisted out of a loop or held by the caller.
+        let box_only_for = |v: VReg, bi: usize, ii: usize| -> bool {
+            box_floats.get(&v).is_some_and(|&(db, di)| db == bi && di < ii)
+                && defs.get(&v).copied() == Some(1)
+                && uses.get(&v).map(Vec::as_slice) == Some(&[(bi, ii)][..])
+        };
+        // The single use of `v`, if it is in block `bi` after `after`.
+        let only_use_after = |v: VReg, bi: usize, after: usize| -> Option<usize> {
+            if defs.get(&v).copied() != Some(1) {
+                return None;
+            }
+            match uses.get(&v).map(Vec::as_slice) {
+                Some(&[(ub, ui)]) if ub == bi && ui != usize::MAX && ui > after => Some(ui),
+                _ => None,
+            }
+        };
+        // (block, index of the instruction that makes the box, index of its
+        // last use, box).
+        let mut inserts: Vec<(usize, usize, usize, VReg)> = Vec::new();
+        for (bi, block) in func.blocks.iter().enumerate() {
+            let consumed_by = |v: VReg, at: usize, unbox_only: bool| -> bool {
+                match &block.instructions[at] {
+                    MirInst::UnboxFloat { value, .. } => *value == v,
+                    MirInst::Call { target, args, .. } => {
+                        !unbox_only && ANY_NON_RETAINING.contains(&target.name()) && args.contains(&v)
+                    }
+                    _ => false,
+                }
+            };
+            for (ii, inst) in block.instructions.iter().enumerate() {
+                if let MirInst::MethodCallStatic {
+                    dest: Some(answer),
+                    func_name,
+                    args,
+                    ..
+                } = inst
+                {
+                    // `a.reduce(init, f)`: Cranelift always lowers the
+                    // qualified two-argument form to `rt_array_reduce`
+                    // (`try_compile_builtin_method_call`, built-in first for
+                    // an `Array.` receiver; only that backend runs this
+                    // pass). The runtime frees its intermediate
+                    // accumulators but never `init` or the answer, which is
+                    // `init` (empty array) or `f`'s last result. With `f`
+                    // created here and answering only fresh values, the
+                    // answer dies once its only use (non-retaining, same
+                    // block) has read it. `init` itself is NOT released: on
+                    // a non-empty array it is a second box, but on an empty
+                    // one it IS the answer, and a second release naming an
+                    // already-freed address could free another thread's
+                    // reuse of it.
+                    if matches!(func_name.as_str(), "Array.reduce" | "Array.fold") && args.len() == 2 {
+                        let facts = bindings
+                            .resolve(args[1])
+                            .and_then(|(_, _, lambda, _)| func.lambda_boundary_facts.get(lambda));
+                        // `init` must be a box made only for this call: an
+                        // empty array answers `init` itself, which must not
+                        // be a value the caller still holds.
+                        let own_init = box_only_for(args[0], bi, ii);
+                        if let (true, Some(facts), Some(at)) = (own_init, facts, only_use_after(*answer, bi, ii)) {
+                            if facts.consumed_params.len() == 2 && facts.fresh_result && consumed_by(*answer, at, false)
+                            {
+                                inserts.push((bi, ii, at, *answer));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let MirInst::Call { dest, target, args } = inst else {
+                    continue;
+                };
+                let name = target.name();
+                if ANY_ARITH.contains(&name) {
+                    if let Some(r) = *dest {
+                        if let Some(at) = only_use_after(r, bi, ii) {
+                            if consumed_by(r, at, true) {
+                                inserts.push((bi, ii, at, r));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let (Some(facts), Some((params, ret))) = (func.lambda_boundary_facts.get(name), signatures.get(name))
+                else {
+                    continue;
+                };
+                if args.len() != params.len() || args.len() != facts.consumed_params.len() + 1 {
+                    continue;
+                }
+                for (i, &arg) in args.iter().enumerate().skip(1) {
+                    if facts.consumed_params[i - 1] && params[i] == crate::hir::TypeId::ANY && box_only_for(arg, bi, ii)
+                    {
+                        inserts.push((bi, box_floats[&arg].1, ii, arg));
+                    }
+                }
+                if let (Some(r), true, true) = (*dest, facts.fresh_result, *ret == crate::hir::TypeId::ANY) {
+                    if let Some(at) = only_use_after(r, bi, ii) {
+                        if consumed_by(r, at, false) {
+                            inserts.push((bi, ii, at, r));
+                        }
+                    }
+                }
+            }
+        }
+        // The token right after the box is made, the release of the token
+        // right after the box's only use; back to front so indices stay valid.
+        let mut edits: Vec<(usize, usize, MirInst)> = Vec::new();
+        for (bi, made, at, v) in inserts {
+            let token = func.new_vreg();
+            edits.push((
+                bi,
+                made + 1,
+                MirInst::Call {
+                    dest: Some(token),
+                    target: CallTarget::from_name("rt_float_unscoped_token"),
+                    args: vec![v],
+                },
+            ));
+            edits.push((
+                bi,
+                at + 1,
+                MirInst::Call {
+                    dest: None,
+                    target: CallTarget::from_name("rt_float_release_fresh"),
+                    args: vec![token],
+                },
+            ));
+        }
+        edits.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+        for (bi, pos, inst) in edits {
+            func.blocks[bi].instructions.insert(pos, inst);
+        }
+    }
+}
+
 /// Inline devirtualized direct calls to outlined lambdas when the closure argument
 /// traces cleanly back to a dominating `ClosureCreate`, substituting captured VRegs directly.
 fn inline_outlined_lambda_calls(functions: Vec<MirFunction>) -> Vec<MirFunction> {
@@ -1707,5 +1921,124 @@ mod tests {
             .flat_map(|b| b.instructions.iter())
             .any(|inst| matches!(inst, MirInst::ClosureCreate { .. }));
         assert!(has_closure, "escaped closure creation must be preserved");
+    }
+
+    /// Todo 1124: `release_direct_lambda_call_boxes` frees an argument box
+    /// only when it is made in the call's own block. A box made before a
+    /// loop and used once per iteration has one static def and one static
+    /// use, but freeing it after the first call would hand the next
+    /// iteration a dead box.
+    #[test]
+    fn direct_lambda_call_releases_only_a_box_made_in_its_block() {
+        fn param(name: &str) -> MirLocal {
+            MirLocal {
+                name: name.to_string(),
+                ty: TypeId::ANY,
+                kind: LocalKind::Parameter,
+                is_ghost: false,
+            }
+        }
+        let mut lambda = MirFunction::new("c_outlined_1".to_string(), TypeId::ANY, Visibility::Private);
+        lambda.params.push(param("__closure"));
+        lambda.params.push(param("x"));
+        lambda.outlined_bodies.insert(
+            lambda.entry_block,
+            crate::mir::OutlinedBody {
+                name: "c_outlined_1".to_string(),
+                live_ins: vec![],
+                frame_slots: None,
+                is_lambda: true,
+                lambda_capture_local_indices: vec![],
+                lambda_returns_bool: false,
+            },
+        );
+        let nil = lambda.new_vreg();
+        lambda.blocks[0].instructions = vec![MirInst::ConstInt { dest: nil, value: 0 }];
+        lambda.blocks[0].terminator = Terminator::Return(Some(nil));
+
+        let caller_with_box_in = |box_in_call_block: bool| {
+            let mut caller = MirFunction::new("c".to_string(), TypeId::F64, Visibility::Private);
+            caller.closure_box_releases = true;
+            caller.lambda_boundary_facts.insert(
+                "c_outlined_1".to_string(),
+                crate::mir::LambdaBoundaryFacts {
+                    consumed_params: vec![true],
+                    fresh_result: true,
+                },
+            );
+            let (raw, bx, clo, res, out) = (
+                caller.new_vreg(),
+                caller.new_vreg(),
+                caller.new_vreg(),
+                caller.new_vreg(),
+                caller.new_vreg(),
+            );
+            let body = caller.new_block();
+            let make_box = MirInst::BoxFloat { dest: bx, value: raw };
+            caller.blocks[0].instructions = vec![
+                MirInst::ConstFloat { dest: raw, value: 1.0 },
+                MirInst::ClosureCreate {
+                    dest: clo,
+                    func_name: "c_outlined_1".to_string(),
+                    closure_size: 8,
+                    capture_offsets: vec![],
+                    capture_types: vec![],
+                    captures: vec![],
+                    body_block: None,
+                    lambda_params: vec![],
+                    return_type: TypeId::ANY,
+                },
+            ];
+            caller.blocks[0].terminator = Terminator::Jump(body);
+            let mut insts = Vec::new();
+            if box_in_call_block {
+                insts.push(make_box);
+            } else {
+                caller.blocks[0].instructions.push(make_box);
+            }
+            insts.push(MirInst::Call {
+                dest: Some(res),
+                target: CallTarget::from_name("c_outlined_1"),
+                args: vec![clo, bx],
+            });
+            insts.push(MirInst::UnboxFloat { dest: out, value: res });
+            caller.blocks[1].instructions = insts;
+            caller.blocks[1].terminator = Terminator::Return(Some(out));
+            let mut functions = vec![lambda.clone(), caller];
+            release_direct_lambda_call_boxes(&mut functions);
+            // Each release frees the ownership token taken where its box
+            // was made; map it back to the box.
+            let insts: Vec<&MirInst> = functions[1].blocks.iter().flat_map(|b| b.instructions.iter()).collect();
+            let token_of: HashMap<VReg, VReg> = insts
+                .iter()
+                .filter_map(|inst| match inst {
+                    MirInst::Call {
+                        dest: Some(t),
+                        target,
+                        args,
+                    } if target.name() == "rt_float_unscoped_token" => Some((*t, args[0])),
+                    _ => None,
+                })
+                .collect();
+            let released: Vec<VReg> = insts
+                .iter()
+                .filter_map(|inst| match inst {
+                    MirInst::Call { target, args, .. } if target.name() == "rt_float_release_fresh" => {
+                        Some(token_of[&args[0]])
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(token_of.len(), released.len(), "one token per release");
+            (released, bx, res)
+        };
+        let (released, bx, res) = caller_with_box_in(true);
+        assert_eq!(released, vec![bx, res], "argument box and fresh answer are released");
+        let (released, bx, res) = caller_with_box_in(false);
+        assert!(
+            !released.contains(&bx),
+            "a box made in another block must not be released"
+        );
+        assert_eq!(released, vec![res]);
     }
 }

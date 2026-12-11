@@ -5447,6 +5447,19 @@ int64_t rt_float_release_fresh(int64_t value) {
     return 1;
 }
 
+/* Todo 1124: the ownership token of a float box, taken right after the box
+ * is made: the value itself when it is a HeapFloat owned by no transient
+ * scope (scope id 0), else 0, which rt_float_release_fresh refuses. A scope
+ * end may free a scoped box mid-block and its address be reused, which a
+ * release-time check cannot tell apart. Twin of Rust's
+ * rt_float_unscoped_token. */
+int64_t rt_float_unscoped_token(int64_t value) {
+    if (!rt_core_is_heap(value)) return 0;
+    void* p = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    RtCoreFloat* f = core_float_slab_live(p) ? (RtCoreFloat*)p : rt_core_as_heap_float(value);
+    return f && f->transient_scope_id == 0 ? value : 0;
+}
+
 /* Detect a float (heap-boxed or legacy inline TAG_FLOAT). */
 int8_t rt_value_is_float(int64_t value) {
     return rt_core_is_float(value) ? 1 : 0;

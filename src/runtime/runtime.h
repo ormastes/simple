@@ -1034,6 +1034,7 @@ int64_t  rt_enum_release_fresh(int64_t value);
 int64_t  rt_enum_box_free(int64_t value);
 /* Free a compiler-proven dropped HeapFloat box; refuses (0) non-float/scoped boxes. */
 int64_t  rt_float_release_fresh(int64_t value);
+int64_t  rt_float_unscoped_token(int64_t value);
 /* Formation probe for heap-typed enum/Option payloads at fail-closed
  * handoffs: 1 for a tagged or raw/untagged class reference outside the zero
  * page. This is a FORMATION check, not liveness -- see runtime_native.c. */
