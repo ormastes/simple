@@ -1075,6 +1075,7 @@ impl ExecCore {
     /// Dispatches to JIT or interpreter based on `execution_mode`.
     /// When in JIT mode, falls back to interpreter with args on JIT failure.
     pub fn run_file_with_args(&self, path: &Path, args: Vec<String>) -> Result<i32, String> {
+        let _warnings = simple_compiler::pipeline::module_loader::begin_parser_warning_scope(path);
         let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
         // JIT and compiled-module execution resolve sys_get_args/rt_get_args
@@ -1195,6 +1196,7 @@ impl ExecCore {
     /// Loads with import resolution → HIR → MIR → JIT compile → execute.
     /// Falls back to interpreter for code without `fn main()`.
     pub fn run_file_jit(&self, path: &Path) -> Result<i32, String> {
+        let _warnings = simple_compiler::pipeline::module_loader::begin_parser_warning_scope(path);
         self.run_file_jit_outcome(path).map_err(JitRunError::into_message)
     }
 
@@ -1896,6 +1898,7 @@ impl ExecCore {
     ///
     /// The args are made available to the Simple program via `sys_get_args()`.
     pub fn run_file_interpreted_with_args(&self, path: &Path, args: Vec<String>) -> Result<i32, String> {
+        let _warnings = simple_compiler::pipeline::module_loader::begin_parser_warning_scope(path);
         use simple_compiler::interpreter::{evaluate_module_owned, set_current_file};
         use simple_compiler::pipeline::module_loader::load_module_with_imports_deferring_lazy;
         use simple_compiler::set_interpreter_args;

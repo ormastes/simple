@@ -16,6 +16,8 @@ pub(super) struct ContractLoweringContext {
 pub(super) struct FunctionContext {
     pub locals: Vec<LocalVar>,
     pub local_map: HashMap<String, usize>,
+    /// Local slots introduced by named generic function declarations.
+    pub generic_function_slots: std::collections::HashSet<usize>,
     pub return_type: TypeId,
     /// Contract context for binding names (None when not in contract lowering)
     pub contract_ctx: Option<ContractLoweringContext>,
@@ -114,6 +116,7 @@ impl FunctionContext {
         Self {
             locals: Vec::new(),
             local_map: HashMap::new(),
+            generic_function_slots: Default::default(),
             return_type,
             contract_ctx: None,
             local_capabilities: HashMap::new(),
@@ -144,6 +147,7 @@ impl FunctionContext {
         Self {
             locals: Vec::new(),
             local_map: HashMap::new(),
+            generic_function_slots: Default::default(),
             return_type,
             contract_ctx: None,
             local_capabilities: HashMap::new(),

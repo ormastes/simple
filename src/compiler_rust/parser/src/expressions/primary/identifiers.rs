@@ -187,7 +187,28 @@ impl<'a> Parser<'a> {
         let name = name.to_string();
         self.advance();
         let type_args = if self.check(&TokenKind::Lt) {
-            self.try_parse_ident_generic_args()?
+            let hints_before = self.error_hints.len();
+            let args = self.try_parse_ident_generic_args()?;
+            // The comparison chain `a < xs[i] > (c)` lands here as a generic
+            // call, which lowering rejects (E1003, chain hint) when `a` is a
+            // value. A `[T]` "use angle brackets: xs<...>" warning there would be
+            // wrong, so drop it when the callee or a bracketed arg's head is a
+            // value bound earlier in this fn. A genuine `foo<List[i64]>(x)` still
+            // warns (Fable ruling 2026-12-11 item 1, owner 12-11 "warn").
+            // ponytail: bindings are per fn, not per block, and module-level or
+            // pattern-bound values are not tracked; those print the warning next
+            // to E1003 (safe direction). Upgrade: scope the list per block.
+            let on_value = self.bound_value_names.contains(&name)
+                || args.iter().any(|t| matches!(t, crate::ast::Type::Generic { name: head, .. } if self.bound_value_names.contains(head)));
+            let mut i = hints_before;
+            while on_value && i < self.error_hints.len() {
+                if self.error_hints[i].message == "Deprecated syntax for type parameters" {
+                    self.error_hints.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            args
         } else {
             Vec::new()
         };

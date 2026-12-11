@@ -35,6 +35,7 @@ use compiler.frontend.core.lexer.{lex_token_start_get, lex_token_end_get}
 use compiler.frontend.core.lexer.{lex_source_slice}
 use compiler.frontend.core.common_mistake.{common_mistake_error_hint, mistake_kind_for_lexeme}
 use compiler.core.ast.{module_set_path, module_get_path}
+use compiler.frontend.core.parser_warning_report.{parser_warning_report_file}
 use compiler.core.ast.{ast_reset}
 use compiler.core.ast.{decl_pools_promote_transient_owners}
 use compiler.frontend.core.collection_feedback.{parser_collection_site_reset}
@@ -798,7 +799,7 @@ fn parser_warn_print_if_needed():
         return
     parser_warn("LOG001: use log() instead of print() in non-script code")
 
-fn parser_warnings_get() -> [text]:
+pub fn parser_warnings_get() -> [text]:
     if par_state.par_warnings == nil:
         return []
     par_state.par_warnings
@@ -812,6 +813,29 @@ fn parser_warnings_clear():
         else:
             par_state.par_warnings.clear()
         par_state.par_warnings_file_start = 0
+
+# Number of warnings recorded so far (a mark for parser_drop_type_param_warnings_since).
+# Parser-internal warning index, not a domain value.
+@allow(primitive_api)
+pub fn parser_warning_mark() -> i64:
+    parser_warnings_get().len()
+
+# Drop `[T]` type-parameter deprecations recorded since `mark`. Call-position
+# type args never carry that warning: the comparison chain `a < xs[i] > (c)`
+# lands there and HIR rejects explicit type args on a value with the chain
+# hint (Fable ruling 2026-12-11 item 1).
+@allow(primitive_api)
+pub fn parser_drop_type_param_warnings_since(mark: i64):
+    val ws = parser_warnings_get()
+    if ws.len() <= mark:
+        return
+    var kept: [text] = []
+    var i = 0
+    while i < ws.len():
+        if i < mark or not ws[i].contains(": Deprecated syntax for type parameters."):
+            kept.push(ws[i])
+        i = i + 1
+    par_state.par_warnings = kept
 
 # ===== Skip Newlines =====
 
@@ -1585,6 +1609,10 @@ fn _parse_module_with_diagnostics(source: text, path: text, suppress_diagnostics
     # makes parse_module_silent_checked reliable for statement-local errors
     # such as the explicit `val match` rejection.
     val parse_failed = par_had_error_get() or par_had_error_mirror_get()
+    # Fable ruling 2026-12-11 item 2: a non-silent parse reports its own
+    # warnings (entry package only, capped; see parser_warning_report.spl).
+    if not suppress_diagnostics:
+        parser_warning_report_file(path, parser_warnings_get())
     parser_diagnostics_suppressed_set(saved_diagnostics_suppressed)
     frontend_trace_suppression_set(saved_trace_suppressed)
     frontend_compiler_trace_scope_exit(saved_compiler_trace_scope)

@@ -1826,6 +1826,7 @@ impl Lowerer {
         }
 
         // Generate the condition for this pattern
+        self.check_enum_pattern_arity(&arm.pattern, subject_ty)?;
         self.current_pattern_span = Some((arm.span.line, arm.span.column));
         let condition = self.lower_pattern_condition(subject_idx, subject_ty, &arm.pattern, ctx)?;
 
@@ -3905,6 +3906,118 @@ impl Lowerer {
             }
         }
         None
+    }
+
+    /// Declared payload slot count of `enum_name.variant_name`, only when it is
+    /// known WITHOUT guessing: a named enum owner that is not a merged
+    /// cross-module union, or a `_` owner resolved through the subject's
+    /// static enum type. `None` for Option/Result spellings, positional class
+    /// patterns, and anything ambiguous.
+    fn declared_enum_variant_arity_strict(
+        &self,
+        enum_name: &str,
+        variant_name: &str,
+        expected_ty: TypeId,
+    ) -> Option<usize> {
+        if matches!(variant_name, "Some" | "None" | "Ok" | "Err") || matches!(enum_name, "Option" | "Result") {
+            return None;
+        }
+        let variants_of = |ty: TypeId| -> Option<Vec<(String, Option<Vec<TypeId>>)>> {
+            match self.module.types.get(ty) {
+                Some(HirType::Enum { variants, .. }) if !variants.is_empty() => Some(variants.clone()),
+                _ => None,
+            }
+        };
+        let variants = if enum_name == "_" || enum_name.is_empty() {
+            if expected_ty == TypeId::ANY {
+                return None;
+            }
+            let mut base_ty = expected_ty;
+            for _ in 0..4 {
+                match self.module.types.get(base_ty) {
+                    Some(HirType::Pointer { inner, .. }) => base_ty = *inner,
+                    _ => break,
+                }
+            }
+            variants_of(base_ty)?
+        } else {
+            let bare = enum_name.rsplit(['.', ':']).next().unwrap_or(enum_name);
+            if self
+                .merged_global_enum_names
+                .as_ref()
+                .is_some_and(|names| names.contains(bare) || names.contains(enum_name))
+            {
+                return None;
+            }
+            variants_of(self.module.types.lookup(enum_name)?)?
+        };
+        variants
+            .iter()
+            .find(|(name, _)| name == variant_name)
+            .map(|(_, fields)| fields.as_ref().map_or(0, |f| f.len()))
+    }
+
+    /// Reject an enum pattern whose payload slot count differs from the
+    /// declared variant (no `..` rest). Without this the JIT bound slots by
+    /// PREFIX (`St.Let(name, _, _)` against `Let(K, text, i64, i64)` bound
+    /// `name` to the `K` value, exit 0). Mirrors the pure HIR check in
+    /// `20.hir/hir_lowering/_Expressions/expression_components.spl`.
+    /// Bug: seed_stale_arity_enum_pattern_silently_unmatched_2026-12-11.
+    pub(crate) fn check_enum_pattern_arity(&self, pattern: &Pattern, expected_ty: TypeId) -> LowerResult<()> {
+        match pattern {
+            Pattern::Enum {
+                name: enum_name,
+                variant: variant_name,
+                payload: Some(patterns),
+            } => {
+                let has_rest = patterns.iter().any(|p| matches!(p, Pattern::Rest));
+                if !has_rest {
+                    if let Some(declared) =
+                        self.declared_enum_variant_arity_strict(enum_name, variant_name, expected_ty)
+                    {
+                        if declared != patterns.len() {
+                            return Err(LowerError::Unsupported(format!(
+                                "{} enum pattern payload arity differs from declared variant: {}.{} pattern has {} slot(s), declaration has {}",
+                                LOWERING_TYPE_ERROR_TAG,
+                                enum_name,
+                                variant_name,
+                                patterns.len(),
+                                declared
+                            )));
+                        }
+                    }
+                }
+                let field_types = self.get_enum_variant_field_types_with_hint(enum_name, variant_name, expected_ty);
+                for (i, p) in patterns.iter().enumerate() {
+                    let field_ty = field_types
+                        .as_ref()
+                        .and_then(|types| types.get(i).copied())
+                        .unwrap_or(TypeId::ANY);
+                    self.check_enum_pattern_arity(p, field_ty)?;
+                }
+                Ok(())
+            }
+            Pattern::Tuple(patterns) | Pattern::Array(patterns) => {
+                for p in patterns {
+                    self.check_enum_pattern_arity(p, TypeId::ANY)?;
+                }
+                Ok(())
+            }
+            Pattern::Or(patterns) => {
+                for p in patterns {
+                    self.check_enum_pattern_arity(p, expected_ty)?;
+                }
+                Ok(())
+            }
+            Pattern::Typed { pattern, .. } => self.check_enum_pattern_arity(pattern, expected_ty),
+            Pattern::Struct { fields, .. } => {
+                for (_, p) in fields {
+                    self.check_enum_pattern_arity(p, TypeId::ANY)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Extract variable bindings from a pattern.

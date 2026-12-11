@@ -1,9 +1,9 @@
 # macOS CRT dyld/libSystem lifecycle qualification
 
-- **Status:** OPEN (P3), implementation and native execution pending
+- **Status:** OPEN (P3), implementation and CI wiring present, native execution pending
 - **Owner:** unassigned macOS CRT follow-up
 - **Baseline:** `release/1.0.0` @ `84876d22ff40435ea3aaac322a0f0c37fe1245e7`
-- **Target files:** `src/runtime/startup/macos/crt_macos.spl`, macOS `start.spl` twins, focused startup/linker tests
+- **Target files:** `src/runtime/startup/macos/crt_macos.spl`, macOS `start.spl` twins, `src/compiler/70.backend/linker/macho/{layout,hosted_image,hosted_link,hosted_fixups}.spl`, focused startup/linker tests
 
 ## Selected interface
 
@@ -20,6 +20,8 @@ macOS must use its native loader lifecycle rather than the ELF constructor model
 - Declare the libSystem `exit` boundary with the target-correct C ABI and call it from both x86-64 and Arm64 `__spl_exit` implementations.
 - Preserve the macOS entry twins and dyld-owned section lifecycle. Do not add ELF-only linker symbols or shared Linux/FreeBSD array getters to macOS.
 - Add focused source/object checks plus native execution tests for initialization, finalization, and exact exit status.
+- Internal Mach-O now admits finalizer sections, allocates them in a separate `kind == 10` layout pass, retains them during dead stripping, emits `__mod_term_func` with section flag `0x0a`, and includes them in symbol section mapping.
+- The macOS-15 SPK lane emits a Simple object whose `main` calls production `__spl_exit(42)`, links C constructor/destructor objects through `internal:macho`, inspects both sections and the `exit`/`__spl_exit` symbols, and requires `init` → `main` → `fini` with status 42. No initializer or finalizer is invoked manually.
 
 ## Acceptance evidence
 

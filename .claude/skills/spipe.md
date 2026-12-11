@@ -1458,7 +1458,7 @@ Avoid boolean-wrapper assertions such as `expect(a == b).to_equal(true)` or
 
 Notebook-lane specs verify interactive Python/computational-notebook sessions
 (Jupyter, Codex) without requiring host QEMU, CUDA, or Vulkan. The
-`NotebookExecutor` trait (`src/lib/nogc_sync_mut/notebook/executor.spl`) is the
+`NotebookExecutor` trait (`src/app/notebook/nogc_sync_mut/executor.spl`) is the
 session seam: mode selection (`%mode`/`%%mode` magics), cell execution, probing
 (available/skip:/blocked:), and interrupt/reset/shutdown.
 

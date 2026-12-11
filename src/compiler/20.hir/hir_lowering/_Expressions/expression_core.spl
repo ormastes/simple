@@ -1336,6 +1336,24 @@ impl HirLowering:
                     val call_type_t: Type = call_type
                     hir_type_args = hir_type_args.push(self.lower_type(call_type_t))
                 val lowered_call_callee = self.lower_hir_expr(call_callee_t)
+                # `IDENT<types>(` is always a generic call (one parse rule).
+                # Explicit type arguments on a value -- a local, parameter,
+                # constant or field -- mean the source was a comparison chain
+                # such as `a < xs[i] > (c)`; fail closed instead of calling it.
+                # Fable ruling 2026-12-11 item 1, bug
+                # pure_parser_comparison_chain_index_confirmed_as_generic_call_2026-12-11.
+                if e.explicit_call_types.len() > 0:
+                    val ta_sym = _hir_expr_symbol_or_invalid(lowered_call_callee.kind)
+                    if ta_sym.is_valid():
+                        if val ta_info = self.symbols.get_symbol_raw(ta_sym.id):
+                            if ta_info.kind == SymbolKind.Variable or ta_info.kind == SymbolKind.Parameter or ta_info.kind == SymbolKind.Const or ta_info.kind == SymbolKind.Field or _hir_symbol_is_nongeneric_declared_fn(ta_info):
+                                self.error("explicit type arguments on `" + ta_info.name + "`, which is not a generic function or constructor; comparison chain? write `a < xs[i] and xs[i] > c` or drop the parentheses", e.span)
+                                return HirExpr(kind: HirExprKind.Error, has_type_: false, type_: HirType(kind: HirTypeKind.Error, span: e.span), span: e.span)
+                if e.explicit_call_types.len() > 0:
+                    val value_arg = self._explicit_type_arg_value_name(e.explicit_call_types)
+                    if value_arg != "":
+                        self.error("type argument `" + value_arg + "` names a value, not a type; comparison chain? write `a < xs[i] and xs[i] > c` or drop the parentheses", e.span)
+                        return HirExpr(kind: HirExprKind.Error, has_type_: false, type_: HirType(kind: HirTypeKind.Error, span: e.span), span: e.span)
                 self.check_aggregate_constructor_visible(call_callee_t, lowered_call_callee, e.span)
                 self.check_call_arity(lowered_call_callee, hir_args, e.span)
                 return HirExpr(kind: HirExprKind.Call(lowered_call_callee, hir_args, hir_type_args), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
@@ -2553,7 +2571,39 @@ fn optional_chain_spine_depth(e: Expr) -> i64:
         # SEED PATTERN HAZARD note). Spine depth only needs `?.` links.
         case _: return 0
 
+# A declared function with a signature and no type parameters takes no explicit
+# type arguments. An imported generic without a signature type, or anything
+# unresolved, is not judged (Fable ruling 2026-12-11 item 1).
+fn _hir_symbol_is_nongeneric_declared_fn(info: HirSymbol) -> bool:
+    if info.kind != SymbolKind.Function or info.generic_param_count != 0:
+        return false
+    if val signature = info.type_:
+        match signature.kind:
+            case HirTypeKind.Function(_, _, _): return true
+            case _: return false
+    false
+
 impl HirLowering:
+    # First explicit type argument (or bracketed head/argument) that names a
+    # local, parameter or constant, or "" (Fable ruling 2026-12-11 item 1).
+    fn _explicit_type_arg_value_name(types: [Type]) -> text:
+        for t in types:
+            match t.kind:
+                case TypeKind.Named(type_name, type_args):
+                    if self._name_is_value_binding(type_name):
+                        return type_name
+                    val inner = self._explicit_type_arg_value_name(type_args)
+                    if inner != "":
+                        return inner
+                case _: ()
+        ""
+
+    fn _name_is_value_binding(name: text) -> bool:
+        if val symbol = self.symbols.lookup(name):
+            if val info = self.symbols.get_symbol_raw(symbol.id):
+                return info.kind == SymbolKind.Variable or info.kind == SymbolKind.Parameter or info.kind == SymbolKind.Const
+        false
+
     me optional_chain_receiver_is_result(receiver: Expr) -> bool:
         """True when `receiver` is statically a `Result`. `.?`/`if val` keep a
         Result opaque-present on every lane (docs: `if val v = r.ok.?`), so

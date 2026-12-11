@@ -349,6 +349,25 @@ SHD
     chk "sharded list-active keeps SHARD-2" "SHARD-2 session=s2" "$_list_out2"
     case "$_list_out2" in *SHARD-1*) echo "selftest FAIL: sharded list-active listed released SHARD-1"; _fails=$((_fails+1)) ;; esac
     [ -z "$(find "$_shd/tmp" -mindepth 1 -print -quit)" ] || { echo "selftest FAIL: sharded list-active leaked temp files"; _fails=$((_fails+1)); }
+    # Canonical lifecycle spellings must behave exactly like their legacy forms
+    # (in_progress = fixing, verification_pending = fix-implemented-verification-pending).
+    _fx="$_d/canon_db.sdn"
+    cat > "$_fx" <<'FX'
+#sdn-crc32:0
+strings |id, value|
+
+bugs |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    CANON-IP-5, P2, in_progress, "t", f.spl, 1, x, 2026-10-01, 2026-10-01, true
+    CANON-VP-6, P2, verification_pending, "t", f.spl, 1, x, 2026-10-01, 2026-10-01, true
+    CANON-CL-7, P2, closed, "t", f.spl, 1, x, 2026-10-01, 2026-10-01, true
+
+bug_fix_claims |bug_id, state, session_id, claimed_at, heartbeat_at, prev_status, note|
+FX
+    sh "$RESEAL" --no-selftest "$_fx" >/dev/null 2>&1
+    chk "canon in_progress needs a fixing owner" "requires fixing owner" "$(run check CANON-IP-5)"
+    chk "canon verification_pending needs wait details" "requires waiting_verify" "$(run check CANON-VP-6)"
+    chk "canon unowned in_progress is reapable to open" "CANON-IP-5 (state=none session=- last=-) would revert to open" "$(run reap --report)"
+    chk "canon closed is not claimable" "NOT CLAIMABLE" "$(run claim CANON-CL-7 s9)"
     rm -rf "$_d"
     if [ "$_fails" -eq 0 ]; then echo "bug-claim selftest PASS"; exit 0; fi
     echo "bug-claim selftest FAIL ($_fails)"; exit 1
@@ -632,7 +651,7 @@ cmd_claim() { # bug session [note]
         echo "CLAIMED: $_b already fixing by $_s since $C_CLAIMED (heartbeat refreshed at $_t)"; return 0
     fi
     _prev="$_cur"
-    if [ "$_lc" = fixing ]; then _prev="${C_PREV:-open}"; [ "$_prev" = fixing ] && _prev=open; fi
+    case "$_lc" in fixing|in_progress) _prev="${C_PREV:-open}"; case "$_prev" in fixing|in_progress) _prev=open ;; esac ;; esac
     if [ "$C_STATE" = fixing ]; then
         # stale takeover: close the old claim first so every reader agrees on the holder
         append_row "$_b, released, takeover, $C_CLAIMED, $C_CLAIMED, $_prev, \"stale claim by $C_SESSION taken over\""
@@ -731,8 +750,8 @@ cmd_check() {
     [ -n "$_main" ] || die "unknown bug $1"
     load_current "$1"
     case "$_main" in
-        fixing) _expected=fixing ;;
-        fix-implemented-verification-pending)
+        fixing|in_progress) _expected=fixing ;;
+        fix-implemented-verification-pending|verification_pending)
             # A verifier may release its later claim back to the waiting state.
             # The last waiting event retains the submitter, time and requirement.
             _wait=$(claims_tsv | awk -F'\t' -v id="$1" '$2 == id && $3 == "waiting_verify" { row = $4 "\t" $5 "\t" $8 } END { print row }')
@@ -803,7 +822,7 @@ reap_candidates() {
     /^bugs \|/ { t = 1; next }
     /^[A-Za-z_][A-Za-z0-9_]* [|]/ { t = 0 }
     t && /^[ \t]*[^ \t#\r]/ { s = $0; sub(/^[ \t]+/, "", s); id = rowid($0); p = index(s, ","); r = substr(s, p + 1)
-            q = index(r, ","); r = substr(r, q + 1); e = index(r, ","); if (trim(substr(r, 1, e - 1)) == "fixing") print id }' "$DB" | sort -u
+            q = index(r, ","); r = substr(r, q + 1); e = index(r, ","); _st = trim(substr(r, 1, e - 1)); if (_st == "fixing" || _st == "in_progress") print id }' "$DB" | sort -u
 }
 
 cmd_reap() {
@@ -820,7 +839,7 @@ cmd_reap() {
     for _b in $(reap_candidates); do
         load_current "$_b"
         if [ "$C_STATE" = fixing ] && [ "$C_STALE" = 0 ]; then continue; fi
-        _prev="${C_PREV:-open}"; [ "$C_STATE" = fixing ] || _prev=open; [ "$_prev" = fixing ] && _prev=open
+        _prev="${C_PREV:-open}"; [ "$C_STATE" = fixing ] || _prev=open; case "$_prev" in fixing|in_progress) _prev=open ;; esac
         _n=$((_n + 1))
         if [ "$_report" = 1 ]; then
             echo "ABANDONED: $_b (state=$C_STATE session=${C_SESSION:--} last=${C_HB:-${C_CLAIMED:--}}) would revert to $_prev"

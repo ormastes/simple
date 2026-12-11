@@ -286,7 +286,7 @@ redeploy this lane's contract holds only for the `Results:` line. Note
   `doc/05_design/runtime/gpu_remote_interpreter_architecture.md`.
 - [notebook_lanes](../../feature_expert/notebook_lanes/skill.md) — notebook
   executors validate mode specs through this layer's extractor helpers and
-  share lane locks (`src/lib/nogc_sync_mut/notebook/lane_locks.spl`, landed) with the GPU lanes for board/GPU exclusivity.
+  share lane locks (`src/app/notebook/nogc_sync_mut/lane_locks.spl`, landed) with the GPU lanes for board/GPU exclusivity.
 - [office_suite](../../feature_expert/office_suite/skill.md) — Calc/Sheets;
   its cursor-invariant spec is RED for the interpreter trap below, not for a
   defect in the code under test.

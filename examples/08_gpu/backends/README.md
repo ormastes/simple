@@ -29,7 +29,7 @@ Metal directory prints `skip:metal-unavailable-not-macos`.
 ## The config that does the switching
 
 `gpu:` is a sibling of `project:` in the project manifest the toolchain
-already reads (`src/lib/nogc_sync_mut/notebook/gpu_config.spl`):
+already reads (`src/app/notebook/nogc_sync_mut/gpu_config.spl`):
 
 ```
 gpu:
@@ -43,7 +43,7 @@ whose lane session does not answer `skip:`. The parser is deterministic and
 needs no device, so it is doctested here:
 
 ```sdoctest
->>> use std.nogc_sync_mut.notebook.gpu_config.{parse_gpu_config}
+>>> use app.notebook.nogc_sync_mut.gpu_config.{parse_gpu_config}
 >>> val cfg = parse_gpu_config("project:\n  name: x\ngpu:\n  backend: vulkan\n  submode: jit\n")
 >>> cfg.backend
 vulkan

@@ -53,7 +53,8 @@ use compiler.frontend.frontend_parse_cache.{
     frontend_parse_cache_scope,
     frontend_parse_cache_store,
     frontend_parse_cache_store_unit_conflicts,
-    frontend_parse_cache_load_unit_conflicts
+    frontend_parse_cache_load_unit_conflicts,
+    frontend_parse_cache_store_parser_warnings, frontend_parse_cache_load_parser_warnings
 }
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 
@@ -244,6 +245,7 @@ describe("cache dir default + eviction", fn():
         val _w4 = file_write_exact(fe_dir + "/old1.u006", "conflict-evicted")
         val _w5 = file_write_exact(fe_dir + "/keep2.u006", "conflict-live-spab")
         val _w6 = file_write_exact(fe_dir + "/orphan.u006", "conflict-orphan")
+        val _w7 = file_write_exact(fe_dir + "/orphan.pwarn", "pwarn-v1")
         val removed = _cache_dir_evict_frontend_to_cap_at(fe_dir, 35, 4102444800)
         assert_equal(removed, 1, "combined sweep evicts oldest across .fpc and .spab")
         val rem = (if file_exists(fe_dir + "/old1.fpc"): 20 else: 0) + (if file_exists(spab_dir + "/keep2-sha256-cdigest.spab"): 30 else: 0)
@@ -251,6 +253,7 @@ describe("cache dir default + eviction", fn():
         assert_false(file_exists(fe_dir + "/old1.u006"), "evicted .fpc removes orphan .u006")
         assert_true(file_exists(fe_dir + "/keep2.u006"), "u006 preserved when matching .spab survives")
         assert_false(file_exists(fe_dir + "/orphan.u006"), "orphan .u006 reaped even when artifacts/v1 exists")
+        assert_false(file_exists(fe_dir + "/orphan.pwarn"), "orphan parser warnings reaped during combined eviction")
     )
 
     it("cleans .u006 sidecars on pure .fpc eviction and deletes cleared .u006 files", fn():
@@ -259,12 +262,17 @@ describe("cache dir default + eviction", fn():
         val _w1 = file_write_exact(fpc_only + "/k1.fpc", "01234567890123456789")
         val _w2 = file_write_exact(fpc_only + "/k1.u006", "conflict")
         val _w3 = file_write_exact(fpc_only + "/orphan.u006", "stale")
+        val _w4 = file_write_exact(fpc_only + "/k1.pwarn", "pwarn-v1")
         assert_equal(_cache_dir_evict_to_cap_at(fpc_only, ".fpc", 5, 4102444800), 1, "evicts k1.fpc")
         assert_false(file_exists(fpc_only + "/k1.u006"), "evicted .fpc removes .u006 sidecar")
         assert_false(file_exists(fpc_only + "/orphan.u006"), "aged orphan .u006 reaped")
+        assert_false(file_exists(fpc_only + "/k1.pwarn"), "eviction reaps warning sidecar")
 
         val _scope = env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "u006-delete-scope")
         val _root = env_set("SIMPLE_FRONTEND_CACHE_DIR", fpc_only)
+        assert_true(frontend_parse_cache_store_parser_warnings("k2", "cold-source", ["old warning"]), "store warning sidecar")
+        assert_true(frontend_parse_cache_load_parser_warnings("k2", "new-source").is_none(), "different source cannot replay stale warnings")
+        assert_equal(frontend_parse_cache_load_parser_warnings("k2", "cold-source") ?? [], ["old warning"], "same source replays its warnings")
         assert_true(frontend_parse_cache_store_unit_conflicts("k2", ["SPL-UNIT-006 test"]), "writes non-empty .u006")
         assert_true(file_exists(fpc_only + "/k2.u006"), "k2.u006 created")
         assert_true(frontend_parse_cache_store_unit_conflicts("k2", []), "clears .u006 on clean parse")

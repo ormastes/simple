@@ -72,6 +72,10 @@ pub struct Parser<'a> {
     pub(crate) current_scope: String,
     /// Collected error hints (helpful messages for common mistakes)
     pub(crate) error_hints: Vec<ErrorHint>,
+    /// Value names bound so far in the enclosing `fn` (parameters, then simple
+    /// `val`/`var`/`let` names). Used only to decide whether a call-position
+    /// `[T]` deprecation would sit on a call that lowering rejects (E1003).
+    pub(crate) bound_value_names: Vec<String>,
     /// Unbalanced `@when`/`@elif`/`@else`/`@end` directives: `parse()` fails
     /// closed with this message instead of compiling both branches (the same
     /// contract as the text-level strip path in the compiler crate).
@@ -121,6 +125,10 @@ pub struct Parser<'a> {
     /// parsing the branch they want to interrogate. See doc/08_tracking/bug/
     /// riscv_scalar_product_vhdl_else_parse_2026-08-12.md.
     pub(crate) block_body_ended_on_else: bool,
+    /// Set while parsing an `asm` block body, whose constraint lines
+    /// (`out(reg) x`) are juxtaposed tokens re-read by
+    /// `extract_asm_block_contents`; `check_statement_end` is suspended there.
+    pub(crate) in_asm_block_body: bool,
     /// `Some(call_arg_depth)` while parsing the INLINE then-branch of an `if`
     /// expression. At that depth an `else:` after `expr as Type` belongs to the
     /// `if`, not to the `CastElse` form: `if c: x as i64 else: 0` is an if/else
@@ -195,6 +203,7 @@ impl<'a> Parser<'a> {
             macro_registry: MacroRegistry::new(),
             current_scope: "module".to_string(),
             error_hints: Vec::new(),
+            bound_value_names: Vec::new(),
             cond_structural_error: None,
             pattern_indent_count: 0,
             match_arm_depth: 0,
@@ -207,6 +216,7 @@ impl<'a> Parser<'a> {
             binary_indent_count: 0,
             deferred_dedent_count: 0,
             block_body_ended_on_else: false,
+            in_asm_block_body: false,
             inline_if_then_call_depth: None,
             call_arg_depth: 0,
             ho_arg_depth: 0,
@@ -296,6 +306,7 @@ impl<'a> Parser<'a> {
             macro_registry: MacroRegistry::new(),
             current_scope: "module".to_string(),
             error_hints: Vec::new(),
+            bound_value_names: Vec::new(),
             cond_structural_error: None,
             pattern_indent_count: 0,
             match_arm_depth: 0,
@@ -308,6 +319,7 @@ impl<'a> Parser<'a> {
             binary_indent_count: 0,
             deferred_dedent_count: 0,
             block_body_ended_on_else: false,
+            in_asm_block_body: false,
             inline_if_then_call_depth: None,
             call_arg_depth: 0,
             ho_arg_depth: 0,
@@ -466,6 +478,7 @@ impl<'a> Parser<'a> {
             }
             items.push(item);
             items.append(&mut self.pending_statements);
+            self.check_statement_end();
         }
 
         if !self.trait_alias_forwards.is_empty() {
@@ -1486,6 +1499,49 @@ impl<'a> Parser<'a> {
         // position inside a function body it binds as the contract keyword.
     }
 
+    /// A statement must be followed by NEWLINE, `;`, DEDENT, EOF or a
+    /// continuation keyword the block already allows (`else`/`elif`). A
+    /// statement that itself ended a block (previous token NEWLINE/DEDENT/
+    /// INDENT) is already terminated. Without this `42 43 44` and
+    /// `val y = 42 43` parsed silently as juxtaposed statements and ran.
+    ///
+    /// Fable ruling 2026-12-11 item 3(a), staged: the census found 49 tree
+    /// files past the ruling's ~30-hit threshold, so this redeploy WARNS
+    /// (W-STMT-END-001) and the next one makes it a parse error.
+    /// Bug compiler_parser_accepts_malformed_expression_runs_2026_12_11.
+    pub(crate) fn check_statement_end(&mut self) {
+        if self.in_asm_block_body
+            || matches!(
+                self.previous.kind,
+                TokenKind::Newline | TokenKind::Dedent | TokenKind::Indent
+            )
+        {
+            return;
+        }
+        if matches!(
+            self.current.kind,
+            TokenKind::Newline
+                | TokenKind::Semicolon
+                | TokenKind::Dedent
+                | TokenKind::Eof
+                | TokenKind::Else
+                | TokenKind::Elif
+        ) {
+            return;
+        }
+        use crate::error_recovery::{ErrorHint, ErrorHintLevel};
+        self.error_hints.push(ErrorHint {
+            level: ErrorHintLevel::Warning,
+            message: format!(
+                "W-STMT-END-001: expected end of statement (newline or `;`), found {:?}",
+                self.current.kind
+            ),
+            span: self.current.span,
+            suggestion: Some("put each statement on its own line or separate them with `;`".to_string()),
+            help: Some("this becomes a parse error in the next seed redeploy".to_string()),
+        });
+    }
+
     /// Parse block body (assumes INDENT has already been consumed).
     /// Used when we need to manually handle what comes before the block body.
     pub(crate) fn parse_block_body(&mut self) -> Result<Block, ParseError> {
@@ -1522,6 +1578,7 @@ impl<'a> Parser<'a> {
 
             statements.push(self.parse_item()?);
             statements.append(&mut self.pending_statements);
+            self.check_statement_end();
 
             // Consume newline after statement if present
             if self.check(&TokenKind::Newline) {

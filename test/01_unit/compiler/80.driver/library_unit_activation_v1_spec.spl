@@ -17,7 +17,8 @@ use compiler.driver.driver_library_unit_scope_v1.{driver_library_unit_scope_rese
 # Design: doc/05_design/lib/stdlib/semantic_library_units.md §6 Stage 1,
 # "Activation". The opt-in (env SIMPLE_LIB_UNITS_ACTIVATE=1) makes every
 # library-unit reader see src/lib/simple.sdn as the activated umbrella: it
-# lists the tier-root __init__ facades and depends on every unit under
+# lists the tier-root __init__ facades and the whole-std archive root
+# (std_archive_root.spl) and depends on every unit under
 # src/lib/unit_manifests. The file on disk is unchanged and the default is
 # today's single directory unit.
 
@@ -66,29 +67,31 @@ describe "std umbrella activation opt-in (semantic library units §6)":
         expect(t != file_read(UMBRELLA)).to_equal(true)
         match library_unit_decl_parse_v1("src/lib", t):
             case Ok(d):
-                expect(d.sources.len()).to_equal(9)
+                # The 9 tier-root facades and the archive root.
+                expect(d.sources.len()).to_equal(10)
                 for s in d.sources:
                     expect(s.starts_with("src/lib/")).to_equal(true)
-                    expect(s.ends_with("/__init__.spl")).to_equal(true)
-                expect(d.deps.len()).to_equal(55)
+                    expect(s.ends_with("/__init__.spl") or s == "src/lib/std_archive_root.spl").to_equal(true)
+                expect(d.sources.contains("src/lib/std_archive_root.spl")).to_equal(true)
+                expect(d.deps.len()).to_equal(56)
                 expect(d.deps[0]).to_equal("src/compiler_rust")
                 var unit_deps = 0
                 for dep in d.deps:
                     if dep.starts_with("src/lib/unit_manifests/"):
                         unit_deps = unit_deps + 1
-                expect(unit_deps).to_equal(54)
+                expect(unit_deps).to_equal(55)
             case Err(e):
                 print "decl parse error: {e}"
                 expect(e).to_equal("")
         match library_unit_manifest_parse_v1("src/lib", t):
             case Ok(m):
                 expect(m.name).to_equal("simple-std")
-                expect(m.sources.len()).to_equal(9)
+                expect(m.sources.len()).to_equal(10)
             case Err(e):
                 print "manifest parse error: {e}"
                 expect(e).to_equal("")
 
-    it "plans the activated umbrella over the 54 units and the runtime":
+    it "plans the activated umbrella over the 55 units and the runtime":
         var decls: [LibraryUnitDeclV1] = []
         match library_unit_decl_parse_v1("src/lib", library_unit_manifest_text_v1(UMBRELLA, LibraryUnitActivationV1.On)):
             case Ok(d):
@@ -101,7 +104,7 @@ describe "std umbrella activation opt-in (semantic library units §6)":
         val r = library_unit_plan_v1(decls)
         match r:
             case Ok(plan):
-                expect(plan.len()).to_equal(56)
+                expect(plan.len()).to_equal(57)
                 expect(plan[plan.len() - 1].name).to_equal("simple-std")
             case Err(e):
                 print "plan error: {e}"
@@ -124,11 +127,14 @@ describe "std umbrella activation opt-in (semantic library units §6)":
         # A declared forward import (std-crypto -> std-core) is admitted.
         expect(driver_library_unit_import_check_v1("src/lib/common/crypto/hkdf.spl",
             "src/lib/common/text.spl", "std.common.text")).to_equal("")
-        # A back edge from the graph report (std-crypto -> std-io-fs) is refused.
+        # A back edge from the graph report (std-ui-toolkit -> std-skia,
+        # font_renderer's import of the skia shaper, semantic_library_units.md
+        # Stage 1 round 3) is refused. The lane that removes this edge swaps
+        # the fixture again; with no back edge left it needs a synthetic one.
         val back = driver_library_unit_import_check_v1(
-            "src/lib/common/crypto/x25519_mlkem768/measurement_qualification.spl",
-            "src/lib/common/platform_measurement_observation.spl",
-            "lib.common.platform_measurement_observation")
+            "src/lib/nogc_sync_mut/text_layout/font_renderer.spl",
+            "src/lib/skia/feature/shaper/shaper.spl",
+            "std.skia.feature.shaper.shaper")
         expect(back.starts_with("LIBRARY_UNIT_IMPORT_UNDECLARED")).to_equal(true)
         # An app importer is owned by the simple-app directory unit; directory
         # units are not enforced as importers until the compiler/app manifests land.
@@ -194,7 +200,7 @@ describe "std umbrella activation opt-in (semantic library units §6)":
                 for m in ms:
                     names.push(m.name)
                     if m.name.starts_with("std-"): std_units = std_units + 1
-                expect(std_units).to_equal(54)
+                expect(std_units).to_equal(55)
                 expect(names.contains("simple-std")).to_equal(true)
                 expect(names.contains("simple-app")).to_equal(true)
                 val r = library_unit_listed_partition_v1(".", ms)
@@ -217,9 +223,9 @@ describe "opt-in admission holes fail closed (Fable ruling item 7)":
         driver_library_unit_scope_prepare_v1("test/fixtures/compiler/library_unit/package_form/main.spl")
         expect(driver_library_unit_scope_state_v1()).to_equal("active")
         val back = driver_library_unit_import_check_v1(
-            "src/lib/common/crypto/x25519_mlkem768/measurement_qualification.spl",
-            "src/lib/common/platform_measurement_observation.spl",
-            "lib.common.platform_measurement_observation")
+            "src/lib/nogc_sync_mut/text_layout/font_renderer.spl",
+            "src/lib/skia/feature/shaper/shaper.spl",
+            "std.skia.feature.shaper.shaper")
         expect(back.starts_with("LIBRARY_UNIT_IMPORT_UNDECLARED")).to_equal(true)
         driver_library_unit_scope_reset_v1()
         _restore_env(saved)

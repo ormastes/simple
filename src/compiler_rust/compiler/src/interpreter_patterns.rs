@@ -26,6 +26,28 @@ fn pattern_enum_name_matches(pattern_name: &str, value_name: &str) -> bool {
     })
 }
 
+/// Declared payload slot count of the user variant `enum_name.variant`, looked
+/// up in the module enums, then block-scoped, then global enums. `None` for
+/// Option/Result and for an enum whose definition is not visible here.
+fn declared_variant_arity(enum_name: &str, variant: &str, enums: &Enums) -> Option<usize> {
+    if matches!(enum_name, "Option" | "Result") {
+        return None;
+    }
+    let arity = |def: &simple_parser::ast::EnumDef| {
+        def.variants
+            .iter()
+            .find(|v| v.name == variant)
+            .map(|v| v.fields.as_ref().map_or(0, |f| f.len()))
+    };
+    if let Some(def) = enums.get(enum_name) {
+        return arity(def);
+    }
+    if let Some(n) = BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow().get(enum_name).and_then(|def| arity(def))) {
+        return Some(n);
+    }
+    GLOBAL_ENUMS.with(|cell| cell.borrow().get(enum_name).and_then(|def| arity(def)))
+}
+
 /// Does the user enum `enum_name` declare its own `Some` or `None` variant?
 /// Such an enum is matched by variant name, never through the flat-Option
 /// look-through in `pattern_matches`.
@@ -662,6 +684,41 @@ pub(crate) fn pattern_matches(
                     // Both have no payload
                     if payload.is_none() && value_payload.is_none() {
                         return Ok(true);
+                    }
+                    // A payload pattern whose slot count differs from the
+                    // declared variant is an error, never a silent non-match
+                    // (or a whole-payload bind). Same rule as HIR lowering
+                    // (`check_enum_pattern_arity`) and the pure frontend.
+                    // seed_stale_arity_enum_pattern_silently_unmatched_2026-12-11
+                    if let Some(patterns) = payload {
+                        if !patterns.iter().any(|p| matches!(p, Pattern::Rest)) {
+                            // Enum names are looked up by bare name, and two
+                            // modules can declare same-named enums with
+                            // different shapes; only trust the declaration
+                            // when it agrees with the runtime payload shape.
+                            let shape_agrees = |declared: usize| match (declared, value_payload) {
+                                (0, None) => true,
+                                (1, Some(_)) => true,
+                                (n, Some(vp)) if n >= 2 => {
+                                    matches!(vp.as_ref(), Value::Tuple(vals) if vals.len() == n)
+                                }
+                                _ => false,
+                            };
+                            if let Some(declared) =
+                                declared_variant_arity(ve, vv, enums).filter(|d| shape_agrees(*d))
+                            {
+                                if declared != patterns.len() {
+                                    return Err(CompileError::Semantic(format!(
+                                        "error[E1003] enum pattern payload arity differs from declared variant: \
+                                         {}.{} pattern has {} slot(s), declaration has {}",
+                                        ve,
+                                        vv,
+                                        patterns.len(),
+                                        declared
+                                    )));
+                                }
+                            }
+                        }
                     }
                     // Pattern has payload patterns, value has payload
                     if let (Some(patterns), Some(vp)) = (payload, value_payload) {

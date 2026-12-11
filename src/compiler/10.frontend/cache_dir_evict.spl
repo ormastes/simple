@@ -215,6 +215,8 @@ fn _cache_evict_key_from_name(name: text) -> text:
         return name.substring(0, name.byte_len() - 4)
     if name.ends_with(".u006") and name.byte_len() > 5:
         return name.substring(0, name.byte_len() - 5)
+    if name.ends_with(".pwarn") and name.byte_len() > 6:
+        return name.substring(0, name.byte_len() - 6)
     if name.ends_with(".spab") and name.byte_len() > 5:
         var i: i64 = 0
         val limit = name.byte_len() - 5
@@ -231,9 +233,12 @@ fn _cache_evict_is_coordination_dir(name: text) -> bool:
         name.starts_with("mir-queue-") or
         name.starts_with("closure-request-"))
 
+fn _cache_evict_is_parser_sidecar(name: text) -> bool:
+    name.ends_with(".u006") or name.ends_with(".pwarn")
+
 fn _cache_evict_is_known_file_suffix(name: text) -> bool:
     (name.ends_with(".spab") or name.ends_with(".seal") or
-        name.ends_with(".fpc") or name.ends_with(".u006") or
+        name.ends_with(".fpc") or _cache_evict_is_parser_sidecar(name) or
         name.ends_with(".hirc") or name.ends_with(".mir") or
         name.ends_with(".tldr") or name.ends_with(".tldrs"))
 
@@ -335,24 +340,24 @@ fn _cache_evict_release_live_key(live_key_counts: Dict<text, i64>, path: text):
     val next = live_key_counts[key] - 1
     live_key_counts[key] = if next > 0: next else: 0
 
-fn _cache_evict_reap_orphan_u006_list(dir: text, u006_names: [text],
+fn _cache_evict_reap_orphan_sidecars(dir: text, sidecar_names: [text],
         live_key_counts: Dict<text, i64>, now_secs: i64):
-    for name in u006_names:
+    for name in sidecar_names:
         val stem = _cache_evict_key_from_name(name)
         if stem == "":
             continue
         if live_key_counts.contains_key(stem) and live_key_counts[stem] > 0:
             continue
-        val u006_path = _cache_evict_join(dir, name)
-        val sidecar_mtime = _evict_file_stat(u006_path)
+        val sidecar_path = _cache_evict_join(dir, name)
+        val sidecar_mtime = _evict_file_stat(sidecar_path)
         if sidecar_mtime <= 0 or now_secs - sidecar_mtime < CACHE_EVICT_GRACE_SECS:
             continue
         # Recheck primary .fpc absence and mtime stability to avoid unlinking
-        # a `.u006` written concurrently by a live reparse.
+        # a sidecar written concurrently by a live reparse.
         if _evict_file_exists(_cache_evict_join(dir, stem + ".fpc")):
             continue
-        if _evict_file_stat(u006_path) == sidecar_mtime:
-            val _orphan_u006 = _evict_file_delete(u006_path)
+        if _evict_file_stat(sidecar_path) == sidecar_mtime:
+            val _orphan_sidecar = _evict_file_delete(sidecar_path)
 
 # protect_since_secs > 0: an entry modified at or after it belongs to the
 # running build. It is accounted as if just written, so it counts toward the
@@ -407,7 +412,7 @@ fn _cache_dir_evict_to_cap_at(dir: text, suffix: text, max_bytes: i64, now_secs:
     val spab_tree_present = suffix == ".fpc" and _evict_dir_exists(artifacts_v1)
     val plan = _CacheDirEvictPlan.empty()
     var live_key_counts: Dict<text, i64> = {}
-    var u006_names: [text] = []
+    var sidecar_names: [text] = []
     val entries = _evict_dir_list(dir)
     for name in entries:
         if name == "" or name == "." or name == "..":
@@ -415,8 +420,8 @@ fn _cache_dir_evict_to_cap_at(dir: text, suffix: text, max_bytes: i64, now_secs:
         if name.ends_with(".seal"):
             _cache_evict_maybe_reap_orphan_seal(dir, name, suffix, now_secs)
             continue
-        if suffix == ".fpc" and name.ends_with(".u006"):
-            u006_names.push(name)
+        if suffix == ".fpc" and _cache_evict_is_parser_sidecar(name):
+            sidecar_names.push(name)
             continue
         if disk_bound_is_tmp_name_v1(name):
             continue
@@ -425,11 +430,11 @@ fn _cache_dir_evict_to_cap_at(dir: text, suffix: text, max_bytes: i64, now_secs:
         if _cache_evict_account_file(plan, _cache_evict_join(dir, name), name, now_secs):
             if suffix == ".fpc":
                 _cache_evict_record_live_key(live_key_counts, name)
-    if suffix == ".fpc" and spab_tree_present and u006_names.len() > 0:
+    if suffix == ".fpc" and spab_tree_present and sidecar_names.len() > 0:
         _cache_evict_collect_tree_keys(artifacts_v1, ".spab", live_key_counts)
     _cache_evict_drain_plan(plan, max_bytes, live_key_counts)
-    if suffix == ".fpc" and u006_names.len() > 0:
-        _cache_evict_reap_orphan_u006_list(dir, u006_names, live_key_counts, now_secs)
+    if suffix == ".fpc" and sidecar_names.len() > 0:
+        _cache_evict_reap_orphan_sidecars(dir, sidecar_names, live_key_counts, now_secs)
     plan.removed_count()
 
 pub struct CacheTreeEvictRequestV1:
@@ -549,7 +554,7 @@ pub fn _cache_dir_evict_frontend_to_cap_at(dir: text, max_bytes: i64, now_secs: 
     val plan = _CacheDirEvictPlan.empty()
     val protect_since = disk_bound_build_epoch_secs()
     var live_key_counts: Dict<text, i64> = {}
-    var u006_names: [text] = []
+    var sidecar_names: [text] = []
     val entries = _evict_dir_list(dir)
     for name in entries:
         if name == "" or name == "." or name == "..":
@@ -557,8 +562,8 @@ pub fn _cache_dir_evict_frontend_to_cap_at(dir: text, max_bytes: i64, now_secs: 
         if name.ends_with(".seal"):
             _cache_evict_maybe_reap_orphan_seal(dir, name, ".fpc", now_secs)
             continue
-        if name.ends_with(".u006"):
-            u006_names.push(name)
+        if _cache_evict_is_parser_sidecar(name):
+            sidecar_names.push(name)
             continue
         if disk_bound_is_tmp_name_v1(name) or not name.ends_with(".fpc"):
             continue
@@ -571,8 +576,8 @@ pub fn _cache_dir_evict_frontend_to_cap_at(dir: text, max_bytes: i64, now_secs: 
         _cache_evict_walk_tree_suffixes_into_plan(
             tldr_dir, [".tldr", ".tldrs"], "", now_secs, plan, live_key_counts, false, protect_since)
     _cache_evict_drain_plan(plan, max_bytes, live_key_counts)
-    if u006_names.len() > 0:
-        _cache_evict_reap_orphan_u006_list(dir, u006_names, live_key_counts, now_secs)
+    if sidecar_names.len() > 0:
+        _cache_evict_reap_orphan_sidecars(dir, sidecar_names, live_key_counts, now_secs)
     plan.removed_count()
 
 var _cache_dir_frontend_store_ticks: i64 = 0

@@ -1,0 +1,113 @@
+# ============================================================================
+# std.log_context - current log correlation context (leaf, no imports)
+#
+# ObserveContext correlation (Lane OBS1, follow-up to DS8's OTLP exporter) —
+# module-level "current context" so the log record path (std.log
+# SyslogRecord) can stamp trace/task/actor correlation ids without every call
+# site threading them through explicitly. Zero behavior change when no context
+# is active: accessors return 0 (absent). trace_id halves and task_id/actor_id
+# are plain i64 (never text/struct) — std.log is used from kernel/no-alloc
+# tiers that must stay free of text-through-primitive hazards, and callers
+# above the async tier (web_framework.tracing's ObserveContext) convert their
+# own struct/Option-shaped ids to plain i64 before calling in here.
+#
+# Split out of std.log so the actor scheduler (async unit) can set the actor
+# id without importing the whole log facade; std.log re-exports every name.
+# ============================================================================
+
+var _g_log_ctx_active:     bool = false
+var _g_log_ctx_trace_high: i64 = 0
+var _g_log_ctx_trace_low:  i64 = 0
+var _g_log_ctx_task_id:    i64 = 0
+var _g_log_ctx_actor_id:   i64 = 0
+
+class LogContextSnapshot:
+    """Opaque snapshot of the current log-context state, for nested set/restore."""
+    # @allow(primitive_api) mirrors the module state: active flag plus raw i64 correlation ids
+    active:     bool
+    # @allow(primitive_api) raw high half of the 128-bit trace id, 0 = absent
+    trace_high: i64
+    # @allow(primitive_api) raw low half of the 128-bit trace id, 0 = absent
+    trace_low:  i64
+    # @allow(primitive_api) raw task id, 0 = absent
+    task_id:    i64
+    # @allow(primitive_api) raw actor id, 0 = absent
+    actor_id:   i64
+
+    # @allow(primitive_api) raw correlation ids, same shape as log_context_set
+    static fn new(active: bool, trace_high: i64, trace_low: i64, task_id: i64, actor_id: i64) -> LogContextSnapshot:
+        LogContextSnapshot(active: active, trace_high: trace_high, trace_low: trace_low, task_id: task_id, actor_id: actor_id)
+
+# @allow(primitive_api) correlation ids are plain i64 by contract (kernel/no-alloc tiers), 0 = absent
+pub fn log_context_set(trace_high: i64, trace_low: i64, task_id: i64, actor_id: i64):
+    """Activate correlation ids for subsequent SyslogRecord.new() calls.
+
+    Pass 0 for task_id/actor_id when absent — ids are always plain i64,
+    never text (see module note above).
+    """
+    _g_log_ctx_active = true
+    _g_log_ctx_trace_high = trace_high
+    _g_log_ctx_trace_low = trace_low
+    _g_log_ctx_task_id = task_id
+    _g_log_ctx_actor_id = actor_id
+
+pub fn log_context_clear():
+    """Deactivate the current context. Subsequent SyslogRecord.new() calls
+    carry absent/zero correlation ids again."""
+    _g_log_ctx_active = false
+    _g_log_ctx_trace_high = 0
+    _g_log_ctx_trace_low = 0
+    _g_log_ctx_task_id = 0
+    _g_log_ctx_actor_id = 0
+
+# @allow(primitive_api) presence flag of the module-level context
+pub fn log_context_active() -> bool:
+    _g_log_ctx_active
+
+pub fn log_context_snapshot() -> LogContextSnapshot:
+    """Capture the current context so a caller can restore it later —
+    supports nested set/restore (e.g. an actor handler invoked while a
+    request-scoped context is already active)."""
+    LogContextSnapshot.new(
+        _g_log_ctx_active, _g_log_ctx_trace_high, _g_log_ctx_trace_low,
+        _g_log_ctx_task_id, _g_log_ctx_actor_id
+    )
+
+pub fn log_context_restore(snap: LogContextSnapshot):
+    """Restore a previously captured snapshot (see log_context_snapshot)."""
+    _g_log_ctx_active = snap.active
+    _g_log_ctx_trace_high = snap.trace_high
+    _g_log_ctx_trace_low = snap.trace_low
+    _g_log_ctx_task_id = snap.task_id
+    _g_log_ctx_actor_id = snap.actor_id
+
+# @allow(primitive_api) actor ids are plain i64 by contract, 0 = absent
+pub fn log_context_set_actor(actor_id: i64):
+    """Merge-set: activate actor_id while preserving whatever trace/task ids
+    were already active (0 if none). Lets the actor message-processing loop
+    stamp actor_id around a single handler invocation without clobbering an
+    outer request-scoped trace context — pair with log_context_snapshot()/
+    log_context_restore() for the nested set/restore."""
+    log_context_set(log_context_trace_high(), log_context_trace_low(), log_context_task_id(), actor_id)
+
+# Accessors: the active id, or 0 when no context is active.
+
+# @allow(primitive_api) raw trace id half, 0 = absent
+pub fn log_context_trace_high() -> i64:
+    if _g_log_ctx_active: _g_log_ctx_trace_high else: 0
+
+# @allow(primitive_api) raw trace id half, 0 = absent
+pub fn log_context_trace_low() -> i64:
+    if _g_log_ctx_active: _g_log_ctx_trace_low else: 0
+
+# @allow(primitive_api) raw task id, 0 = absent
+pub fn log_context_task_id() -> i64:
+    if _g_log_ctx_active: _g_log_ctx_task_id else: 0
+
+# @allow(primitive_api) raw actor id, 0 = absent
+pub fn log_context_actor_id() -> i64:
+    if _g_log_ctx_active: _g_log_ctx_actor_id else: 0
+
+export LogContextSnapshot, log_context_set, log_context_clear, log_context_active
+export log_context_snapshot, log_context_restore, log_context_set_actor
+export log_context_trace_high, log_context_trace_low, log_context_task_id, log_context_actor_id

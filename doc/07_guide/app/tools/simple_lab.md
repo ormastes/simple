@@ -127,10 +127,10 @@ Browser / UITestClient
 SimpleLabApp (src/app/simple_lab/main.spl)   -- L2, in-process widget layer
     |
     v  execute_cell(...)
-KernelSessionManager (std.notebook.session_manager)  -- K1, shared with Jupyter
+KernelSessionManager (app.notebook.nogc_sync_mut.session_manager)  -- K1, shared with Jupyter
     |
     v  NotebookExecutor trait
-LocalExec (std.notebook.local_exec)   -- K2, shared with the Jupyter kernel
+LocalExec (app.notebook.nogc_sync_mut.local_exec)   -- K2, shared with the Jupyter kernel
     |
     v  subprocess: bin/simple run <accumulated cell source>
 Simple runtime
@@ -157,9 +157,9 @@ rationale and the other in-repo servers that use the same pattern
 
 Both `main.spl` and `lab_server.spl` construct K2's shared local-lane
 executor directly — there is no Lab-specific executor file. `main.spl`
-imports `LocalExecFactory` from `std.notebook.local_exec`; `lab_server.spl`
+imports `LocalExecFactory` from `app.notebook.nogc_sync_mut.local_exec`; `lab_server.spl`
 imports the same class from
-`std.nogc_sync_mut.notebook.local_exec` (`src/lib/nogc_sync_mut/notebook/local_exec.spl`).
+`app.notebook.nogc_sync_mut.local_exec` (`src/app/notebook/nogc_sync_mut/local_exec.spl`).
 `LocalExec` accumulates cell source per session and replays it through a real
 `bin/simple run` subprocess — the same executor the Jupyter kernel uses.
 
@@ -204,9 +204,9 @@ protocol.
 | `src/app/simple_lab/main.spl` | `SimpleLabApp` — widget-tree UI (toolbar + per-cell panels), L2 |
 | `src/app/simple_lab/lab_server.spl` | `LabServer` — HTTP/WS API + accept loop, L3 |
 | `src/app/simple_lab/export_sdoctest.spl` | Notebook -> sdoctest markdown exporter, L1 |
-| `src/lib/nogc_sync_mut/notebook/session_manager.spl` | `KernelSessionManager` — shared execution core, K1 |
-| `src/lib/nogc_sync_mut/notebook/local_exec.spl` | `LocalExec`/`LocalExecFactory` — shared local-lane executor, K2, directly constructed by both `main.spl` and `lab_server.spl` |
-| `src/lib/nogc_sync_mut/notebook/{ipynb,snb_sdn}.spl` | Notebook document models, L1 |
+| `src/app/notebook/nogc_sync_mut/session_manager.spl` | `KernelSessionManager` — shared execution core, K1 |
+| `src/app/notebook/nogc_sync_mut/local_exec.spl` | `LocalExec`/`LocalExecFactory` — shared local-lane executor, K2, directly constructed by both `main.spl` and `lab_server.spl` |
+| `src/app/notebook/nogc_sync_mut/{ipynb,snb_sdn}.spl` | Notebook document models, L1 |
 | `test/01_unit/app/simple_lab/lab_ui_semantic_spec.spl` | UI widget layer spec, L2 |
 | `test/01_unit/app/simple_lab/export_sdoctest_spec.spl` | Exporter spec, L1 |
 | `test/03_system/tools/simple_lab/lab_http_api_spec.spl` | HTTP/WS API system spec, L3 |

@@ -11,6 +11,47 @@ use super::memory_warning::{MemoryWarningCode, MemoryWarningCollector};
 /// `jit_failure_must_propagate`), so `simple run` exits non-zero.
 pub const LOWERING_TYPE_ERROR_TAG: &str = "error[E1003]";
 
+/// Explicit type arguments on a value callee: `IDENT<types>(` is always a
+/// generic call, so a comparison chain `a < xs[i] > (c)` reaches the call
+/// path as a generic call on `a`. Shared by HIR lowering and the interpreter
+/// (Fable ruling 2026-12-11 item 1).
+pub fn explicit_type_args_on_value_message(name: &str) -> String {
+    format!(
+        "{} explicit type arguments on `{}`, which is not a generic function or constructor; comparison chain? write `a < xs[i] and xs[i] > c` or drop the parentheses",
+        LOWERING_TYPE_ERROR_TAG, name
+    )
+}
+
+/// A type argument that names a value (`ident<n>(4)` with `n` a local, or the
+/// `xs` of `a < xs[i] > (c)`) is not a type (Fable ruling 2026-12-11 item 1).
+pub fn type_arg_names_value_message(name: &str) -> String {
+    format!(
+        "{} type argument `{}` names a value, not a type; comparison chain? write `a < xs[i] and xs[i] > c` or drop the parentheses",
+        LOWERING_TYPE_ERROR_TAG, name
+    )
+}
+
+/// First name in `args` (a simple type, or a generic head or argument) that
+/// `is_value` reports as a value binding.
+pub fn value_named_type_arg<'a>(args: &'a [simple_parser::ast::Type], is_value: &dyn Fn(&str) -> bool) -> Option<&'a str> {
+    use simple_parser::ast::Type;
+    for t in args {
+        match t {
+            Type::Simple(n) if is_value(n) => return Some(n),
+            Type::Generic { name, args } => {
+                if is_value(name) {
+                    return Some(name);
+                }
+                if let Some(n) = value_named_type_arg(args, is_value) {
+                    return Some(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Text of the E1003 Optional-vs-bare equality verdict (`T? == T`, owner
 /// decision 2026-12-09). The run driver looks for it when it type-checks the
 /// statements that only the interpreter runs (exec_core.rs

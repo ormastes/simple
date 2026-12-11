@@ -70,7 +70,10 @@ impl<'a> Parser<'a> {
                 clobbers = self.parse_clobber_list()?;
             }
         } else if self.check(&TokenKind::Newline) {
-            let block = self.parse_block()?;
+            let outer = std::mem::replace(&mut self.in_asm_block_body, true);
+            let block = self.parse_block();
+            self.in_asm_block_body = outer;
+            let block = block?;
             Self::extract_asm_block_contents(&block, &mut instructions, &mut constraints, start_span)?;
         } else {
             return Err(ParseError::syntax_error_with_span(
@@ -842,7 +845,10 @@ impl<'a> Parser<'a> {
     fn parse_asm_match(&mut self, start_span: Span) -> Result<Node, ParseError> {
         self.expect(&TokenKind::Match)?;
         self.expect(&TokenKind::Colon)?;
-        let block = self.parse_block()?;
+        let outer = std::mem::replace(&mut self.in_asm_block_body, true);
+        let block = self.parse_block();
+        self.in_asm_block_body = outer;
+        let block = block?;
         let mut arms = Vec::new();
         for stmt in &block.statements {
             if let Node::Match(match_stmt) = stmt {

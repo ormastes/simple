@@ -1733,6 +1733,60 @@ fn load_matching_package_siblings(
     Ok(collected)
 }
 
+/// Parser warning budget for one file execution, including recursive imports.
+struct ParserWarningRun {
+    entry: PathBuf,
+    package: Option<PathBuf>,
+    packages: HashMap<PathBuf, Option<PathBuf>>,
+    reported: HashSet<PathBuf>,
+    printed: usize,
+    hidden: usize,
+}
+
+fn parser_package(path: &Path) -> Option<PathBuf> {
+    path.parent()?.ancestors().find(|dir| dir.join("simple.sdn").is_file()).map(Path::to_path_buf)
+}
+
+thread_local! {
+    static PARSER_WARNING_RUN: RefCell<Option<ParserWarningRun>> = const { RefCell::new(None) };
+}
+
+/// Keeps nested runner calls scoped and prints one overflow summary when the run ends.
+pub struct ParserWarningScope {
+    previous: Option<ParserWarningRun>,
+    active: bool,
+}
+
+pub fn begin_parser_warning_scope(entry: &Path) -> ParserWarningScope {
+    let entry = normalize_path_key(entry);
+    PARSER_WARNING_RUN.with(|current| {
+        let mut current = current.borrow_mut();
+        if current.as_ref().is_some_and(|run| run.entry == entry) {
+            return ParserWarningScope { previous: None, active: false };
+        }
+        let previous = current.replace(ParserWarningRun {
+            package: parser_package(&entry),
+            entry,
+            packages: HashMap::new(),
+            reported: HashSet::new(),
+            printed: 0,
+            hidden: 0,
+        });
+        ParserWarningScope { previous, active: true }
+    })
+}
+
+impl Drop for ParserWarningScope {
+    fn drop(&mut self) {
+        if self.active {
+            let finished = PARSER_WARNING_RUN.with(|current| current.replace(self.previous.take()));
+            if let Some(run) = finished.filter(|run| run.hidden > 0) {
+                eprintln!("warning: {} more parser warnings", run.hidden);
+            }
+        }
+    }
+}
+
 /// Display parser error hints (warnings, etc.) to stderr
 fn display_parser_hints(parser: &Parser, source: &str, path: &Path) {
     let hints = parser.error_hints();
@@ -1746,6 +1800,14 @@ fn display_parser_hints(parser: &Parser, source: &str, path: &Path) {
     let suppress_non_errors =
         std::env::var("SIMPLE_ALLOW_DEPRECATED").is_ok() || std::env::var("SIMPLE_NO_DEPRECATED_WARNINGS").is_ok();
 
+    let include_warnings = !suppress_non_errors && PARSER_WARNING_RUN.with(|current| {
+        let mut current = current.borrow_mut();
+        let Some(run) = current.as_mut() else { return true };
+        let dir = path.parent().unwrap_or(path);
+        let owner = run.packages.entry(dir.to_path_buf()).or_insert_with(|| parser_package(path));
+        *owner == run.package && run.reported.insert(path.to_path_buf())
+    });
+
     // Index the source lines ONCE. `source.lines().nth(n)` re-walks the file
     // from byte 0 for every hint, making the printer O(hints x file lines).
     let source_lines: Vec<&str> = source.lines().collect();
@@ -1754,6 +1816,22 @@ fn display_parser_hints(parser: &Parser, source: &str, path: &Path) {
     for hint in hints {
         if suppress_non_errors && !matches!(hint.level, ErrorHintLevel::Error) {
             continue;
+        }
+
+        if matches!(hint.level, ErrorHintLevel::Warning) {
+            if !include_warnings || PARSER_WARNING_RUN.with(|current| {
+                let mut current = current.borrow_mut();
+                let Some(run) = current.as_mut() else { return false };
+                if run.printed < 20 {
+                    run.printed += 1;
+                    false
+                } else {
+                    run.hidden += 1;
+                    true
+                }
+            }) {
+                continue;
+            }
         }
 
         let level_str = match hint.level {

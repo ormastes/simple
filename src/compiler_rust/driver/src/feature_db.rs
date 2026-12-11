@@ -887,8 +887,8 @@ impl CategoryCounts {
         self.total += 1;
         match record.status.as_str() {
             "request" | "planned" => self.request += 1,
-            "current" | "in_progress" => self.current += 1,
-            "done" | "complete" => self.done += 1,
+            "current" | "in_progress" | "verification_pending" => self.current += 1,
+            "done" | "complete" | "closed" => self.done += 1,
             "blocked" => self.blocked += 1,
             "rejected" | "failed" | "ignored" => self.rejected += 1,
             _ => self.request += 1,
@@ -1142,8 +1142,15 @@ fn mode_status(modes: &ModeSupport, key: &str) -> String {
 
 fn normalize_tracking_status(status: &str) -> &'static str {
     match status {
+        // Canonical lifecycle spellings (src/lib/common/database/tracking_lifecycle.spl)
+        // are kept as written so a test run never rewrites a migrated row.
+        "open" => "open",
+        "in_progress" => "in_progress",
+        "verification_pending" => "verification_pending",
+        "deferred" => "deferred",
+        "closed" => "closed",
         "done" | "complete" => "done",
-        "current" | "in_progress" => "current",
+        "current" => "current",
         "blocked" | "failed" => "blocked",
         "rejected" | "ignored" => "rejected",
         "request" | "planned" => "request",
@@ -1216,4 +1223,19 @@ fn title_case_category(value: &str) -> String {
         })
         .collect::<Vec<String>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tracking_status_tests {
+    use super::normalize_tracking_status;
+
+    #[test]
+    fn canonical_lifecycle_spellings_survive_normalization() {
+        for s in ["open", "in_progress", "blocked", "verification_pending", "deferred", "closed"] {
+            assert_eq!(normalize_tracking_status(s), s);
+        }
+        assert_eq!(normalize_tracking_status("current"), "current");
+        assert_eq!(normalize_tracking_status("planned"), "request");
+        assert_eq!(normalize_tracking_status("bogus"), "request");
+    }
 }

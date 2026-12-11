@@ -54,6 +54,15 @@ Full schema, exit codes and caveats: `doc/08_tracking/bug/README.md`.
 | `fix-implemented-verification-pending` | Implementation exists; required verification is waiting | `waiting_verify` event records submitting `session_id`, transition time in `claimed_at`, and the required check in `note`; preceding fixing event preserves original work start |
 | `fixed` | Reviewed fix landed through a merged PR | `done` event records session, completion time and PR number |
 
+**Canonical spellings (2026-12-11).** Readers also accept the canonical
+lifecycle spellings from `src/lib/common/database/tracking_lifecycle.spl`:
+`in_progress` is treated exactly like `fixing`, and `verification_pending`
+exactly like `fix-implemented-verification-pending` (by `claim`, `check`,
+`reap`, the bug library and `bug-gen`). Writers still write the legacy
+spellings until the row migration lands; the full legacy-to-canonical map,
+including closure reasons, is that module's `tracking_status_parse` and
+`tracking_closure_reason`.
+
 Run `status <bug_id>` to see both main status and owner details. Run
 `check <bug_id>` for a read-only owner/start/check consistency check (exit 1 on
 missing required links). Historical pending rows without a `waiting_verify`
