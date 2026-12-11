@@ -81,18 +81,45 @@ for a `T?` parameter, `val y: T? = x`, assignment to a `T?` variable).
   (nested tail `if`, absence else-arm, present/absent subject, narrowing kept,
   typed concat).
 
+## Follow-up: value uses of the narrowed name (2026-12-11)
+
+The block-tail fix above left the same class open wherever the narrowed name
+is used as a value in a slot typed from it. Seed native lane on
+`test/fixtures/native_presence_guard_tail_value/general.spl` before this
+follow-up: `array=7,4,4 tuple=7,4,4 some=7,4,4 mixed=16,4,4` (expected
+`7,3,5` / `16,3,5`).
+
+Root cause: narrowing rebinds the NAME to the payload shadow, so every
+occurrence gets the payload type, including occurrences that are not reads
+through the subject. `[l]` was `[P]`, `(l, 1)` was `(P, i64)`, `Some(l)` was
+`P?`; the tail `if` takes the then-arm type, and the sibling arm's `P?` (a
+boxed `Some`) was then read as a `P`.
+
+Fix (`narrowed_value_use` and friends in `hir/lower/expr/mod.rs`,
+`narrow_optional_local` in `stmt_lowering.rs`): a narrowed name has three
+forms, chosen by how the occurrence is used, not by its syntax.
+
+| use | form |
+|-----|------|
+| read through the name (`l.f`, `l.m()`, spread base), `slot = l`, `val a = l`, and any slot declared with a non-optional type (`return` from `-> P`, a `P` parameter of a directly named callee, an element of a `[P]`-typed array literal) | payload shadow (`P`), as before |
+| slot declared `T?` (`return` from `-> P?`, a `P?` parameter of a directly named callee, `val a: P? = l`, assignment to a `P?` target, element of a `[P?]`-typed literal) | the original Option local |
+| every other bare value use (untyped aggregate element, `Some(l)`, block value, method/dynamic-call argument, lambda body, interpolation) | a `P?` view local holding the unwrapped payload (`rt_unwrap_or_self`), emitted only when used |
+
+The view keeps the static type the source declares, so joins agree with their
+siblings, and carries the raw payload, so a slot that turns out to be `P`
+(a method parameter, a struct field) still receives the object.
+
+Evidence: cargo `presence_guard_value_uses_of_the_subject_keep_the_option_type`
+and `presence_guard_typed_payload_slots_still_receive_the_payload`; the
+`array`, `tuple`, `some`, `absence_element`, `mixed`, `returned`, `passed` and
+`after_guard` rows of the general fixture and spec.
+
 ## Not done
 
-- Same miscompile class, NOT fixed here (review 2026-12-11, HIR probes):
-  other joins that receive the narrowed name still type with the payload
-  while sibling arms hold `T?` — `if l.?: [l] else: [other()]`
-  (`Array{element: P}`), `(l, 1)` (`Tuple([P, i64])`), `Some(l)`; see the
-  join typing near `stmt_lowering.rs:105-125`. Needs its own fix + specs.
-- `return l` / `take(l)` inside a guard still pass the narrowed payload local
-  into a `P?` slot without a wrap; it works only because the runtime tolerates
-  a bare payload (`rt_unwrap_or_self`). No spec pins that.
-- No fixture yet for a guarded block that both reads through the subject
-  (`val z = l.kind`) and yields it, now that such a block keeps the Option
-  view; nor for an absent subject whose `else` yields it.
+- A bare alias (`val a = l`) still inherits the payload type, so `[a]` under
+  the guard is `[P]` while a sibling arm may hold `[P?]`. Changing it would
+  make `slot = a` an unguarded Option assignment.
+- Arguments of method calls and of callees without a resolved signature get
+  the `P?` view, not a form chosen from the parameter type.
 - The four concat call sites converted to push loops in `7d5de1eb5ee`
   (PR #15964) were left as they are.

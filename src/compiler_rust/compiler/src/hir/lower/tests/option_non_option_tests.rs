@@ -691,3 +691,139 @@ fn presence_guard_keeps_option_view_when_guarded_block_yields_the_subject() {
         "field read under a presence guard still narrows: {locals:?}"
     );
 }
+
+/// Shape of a type for the presence-guard tests: `P`, `Opt(P)`, `[Opt(P)]`,
+/// `(Opt(P), i64)`.
+fn type_shape(module: &crate::hir::HirModule, ty: crate::hir::TypeId) -> String {
+    use crate::hir::types::HirType;
+    if let Some(inner) = module.types.optional_inner(ty) {
+        return format!("Opt({})", type_shape(module, inner));
+    }
+    match module.types.get(ty) {
+        Some(HirType::Struct { name, .. }) => name.clone(),
+        Some(HirType::Enum { name, .. }) if name == "Option" => "Opt(?)".to_string(),
+        Some(HirType::Array { element, .. }) => format!("[{}]", type_shape(module, *element)),
+        Some(HirType::Tuple(items)) => {
+            let items: Vec<String> = items.iter().map(|item| type_shape(module, *item)).collect();
+            format!("({})", items.join(", "))
+        }
+        Some(HirType::Int { .. }) => "i64".to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// `(module, function)` for a lowered source.
+fn lowered_function(source: &str, function: &str) -> (crate::hir::HirModule, crate::hir::HirFunction) {
+    let module = parse_and_lower(source).unwrap_or_else(|e| panic!("expected HIR pass, got: {e}\n{source}"));
+    let found = module
+        .functions
+        .iter()
+        .find(|f| f.name == function)
+        .unwrap_or_else(|| panic!("function {function} exists"))
+        .clone();
+    (module, found)
+}
+
+/// Type shape of local `name` (the last slot of that name) in `function`.
+fn local_shape(source: &str, function: &str, name: &str) -> String {
+    let (module, function) = lowered_function(source, function);
+    let local = function
+        .locals
+        .iter()
+        .rev()
+        .find(|local| local.name == name)
+        .unwrap_or_else(|| panic!("local {name} exists"));
+    type_shape(&module, local.ty)
+}
+
+/// Type shape of the first bare local (`HirExpr { kind: Local(N), .. }`) that
+/// follows `marker` in the body's HIR dump.
+fn local_shape_after(source: &str, function: &str, marker: &str) -> String {
+    let (module, function) = lowered_function(source, function);
+    let dump = format!("{:?}", function.body);
+    let needle = "HirExpr { kind: Local(";
+    let from = dump
+        .find(marker)
+        .unwrap_or_else(|| panic!("`{marker}` not in HIR of {source}:\n{dump}"))
+        + marker.len();
+    let start = from
+        + dump[from..]
+            .find(needle)
+            .unwrap_or_else(|| panic!("no local after `{marker}` in HIR of {source}:\n{dump}"))
+        + needle.len();
+    let digits: String = dump[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    let index: usize = digits.parse().expect("local index");
+    let slots: Vec<_> = function.params.iter().chain(function.locals.iter()).collect();
+    type_shape(&module, slots[index].ty)
+}
+
+const GUARD_PRELUDE: &str = "struct P:\n    kind: i64\n    span: i64\nfn other() -> P?:\n    Some(P(kind: 7, span: 9))\nfn take(x: P?) -> i64:\n    if val a = x:\n        return a.kind\n    0\nfn use_p(x: P) -> i64:\n    x.kind\n";
+
+/// A presence guard narrows its subject for reads THROUGH it only. Used as a
+/// bare value the name is still the Option: an aggregate element, a `Some(..)`
+/// payload, a returned value or an argument is typed from it, and typing that
+/// slot with the payload disagreed with every sibling still holding `P?`
+/// (`if l.?: [l] else: [other()]` joined as `[P]` over a boxed `Some`).
+/// doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md
+#[test]
+fn presence_guard_value_uses_of_the_subject_keep_the_option_type() {
+    let joined = |then_value: &str, else_value: &str| {
+        format!(
+            "{GUARD_PRELUDE}fn pick(l: P?, k: i64) -> i64:\n    val r = match k:\n        case 1:\n            if l.?: {then_value} else: {else_value}\n        case _: {else_value}\n    0\n"
+        )
+    };
+    for (label, then_value, else_value, expected) in [
+        ("array element", "[l]", "[other()]", "[Opt(P)]"),
+        ("tuple element", "(l, 1)", "(other(), 1)", "(Opt(P), i64)"),
+    ] {
+        assert_eq!(local_shape(&joined(then_value, else_value), "pick", "r"), expected, "{label}");
+    }
+
+    let some = format!("{GUARD_PRELUDE}fn pick(l: P?) -> i64:\n    if l.?:\n        val r = Some(l)\n        return 1\n    0\n");
+    assert_eq!(local_shape_after(&some, "pick", "Global(\"Some\")"), "Opt(P)", "Some payload");
+
+    // The else arm of an absence test is guarded the same way.
+    let absent_else = format!(
+        "{GUARD_PRELUDE}fn pick(l: P?, k: i64) -> i64:\n    val r = match k:\n        case 1:\n            if l.is_none(): [other()] else: [l]\n        case _: [other()]\n    0\n"
+    );
+    assert_eq!(local_shape(&absent_else, "pick", "r"), "[Opt(P)]", "absence else arm");
+
+    // After a diverging absence guard the rest of the block is guarded too.
+    let after_guard = format!(
+        "{GUARD_PRELUDE}fn pick(l: P?) -> i64:\n    if l.is_none():\n        return 0\n    val r = [l]\n    val k = l.kind\n    k\n"
+    );
+    assert_eq!(local_shape(&after_guard, "pick", "r"), "[Opt(P)]", "after a diverging absence guard");
+
+    // A read through the subject and a yield of it in one block.
+    let mixed = format!(
+        "{GUARD_PRELUDE}fn pick(l: P?, k: i64) -> i64:\n    val r = match k:\n        case 1:\n            if l.?:\n                val z = l.kind\n                l\n            else:\n                other()\n        case _: other()\n    0\n"
+    );
+    assert_eq!(local_shape(&mixed, "pick", "r"), "Opt(P)", "mixed read + yield");
+    let mixed_aggregate = format!(
+        "{GUARD_PRELUDE}fn pick(l: P?, k: i64) -> i64:\n    val r = match k:\n        case 1:\n            if l.?:\n                val z = l.kind\n                (l, z)\n            else:\n                (other(), 0)\n        case _: (other(), 0)\n    0\n"
+    );
+    assert_eq!(local_shape(&mixed_aggregate, "pick", "r"), "(Opt(P), i64)", "mixed read + aggregate yield");
+    assert_eq!(local_shape(&mixed_aggregate, "pick", "l"), "P", "the field read still goes through the payload");
+
+    // `return l` from a `-> P?` function and `take(l)` into a `P?` parameter
+    // hand over the Option, not the payload shadow.
+    let returned = format!("{GUARD_PRELUDE}fn pick(l: P?) -> P?:\n    if l.?:\n        return l\n    other()\n");
+    assert_eq!(local_shape_after(&returned, "pick", "Return(Some("), "Opt(P)", "return into P?");
+    let passed = format!("{GUARD_PRELUDE}fn pick(l: P?) -> i64:\n    if l.?:\n        return take(l)\n    0\n");
+    assert_eq!(local_shape_after(&passed, "pick", "Global(\"take\")"), "Opt(P)", "argument for a P? parameter");
+}
+
+/// Slots that declare the payload still receive it.
+#[test]
+fn presence_guard_typed_payload_slots_still_receive_the_payload() {
+    let returned = format!("{GUARD_PRELUDE}fn pick(l: P?, d: P) -> P:\n    if l.?:\n        return l\n    d\n");
+    assert_eq!(local_shape_after(&returned, "pick", "Return(Some("), "P", "return into P");
+    let passed = format!("{GUARD_PRELUDE}fn pick(l: P?) -> i64:\n    if l.?:\n        return use_p(l)\n    0\n");
+    assert_eq!(local_shape_after(&passed, "pick", "Global(\"use_p\")"), "P", "argument for a P parameter");
+    let typed_array = format!("{GUARD_PRELUDE}fn pick(l: P?) -> i64:\n    if l.?:\n        val a: [P] = [l]\n        return a.len()\n    0\n");
+    assert_eq!(local_shape(&typed_array, "pick", "a"), "[P]", "typed array literal");
+    let alias = format!("{GUARD_PRELUDE}fn pick(l: P?) -> i64:\n    if l.?:\n        val a = l\n        return a.kind\n    0\n");
+    assert_eq!(local_shape(&alias, "pick", "a"), "P", "bare alias inherits the narrowing");
+    let optional_let = format!("{GUARD_PRELUDE}fn pick(l: P?) -> i64:\n    if l.?:\n        val a: P? = l\n        return take(a)\n    0\n");
+    assert_eq!(local_shape(&optional_let, "pick", "a"), "Opt(P)", "declared optional let");
+}
