@@ -425,3 +425,11 @@ addresses the direct diagnostic for the previously unbuilt
 `jit_class_mutation_drop_characterization_2026-07-04`. Route the record to
 verification pending with its source-matched self-hosted and system checks
 still due. Astra confirmed the canonical row had no active claim.
+
+### Windows link artifact follow-up at `b7f50bf6430d`
+
+TODO #1155 completed on the frozen Windows GNU Phase 2 capsule. Both the
+runtime archive and linked AMD64 executable defined all 11 names listed as
+excluded by the static Windows census. The current hosted Rust definitions
+sit outside the census's Rust search path. The linked P3 report records
+artifact digests and retains the current release and guard requirements.
