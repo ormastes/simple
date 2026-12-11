@@ -49,9 +49,25 @@ printf '%s\n' module_compile_object '/p/compiler tool' native-build '/p/module f
 cmp -s "$tmp/argv" "$tmp/expected" || { echo 'LLVM object argv mismatch' >&2; exit 1; }
 grep -Fxq -- '--emit-object' "$tmp/command.argv" || exit 1
 
+unset SIMPLE_LIB_UNITS_ACTIVATE
 llvm_id=$(bootstrap_phase_c_tool_input_identity llvm same-runtime same-target same-source)
 crane_id=$(bootstrap_phase_c_tool_input_identity cranelift same-runtime same-target same-source)
 [ "$llvm_id" != "$crane_id" ] || { echo 'backend cache identity collision' >&2; exit 1; }
+
+units_id=$(SIMPLE_LIB_UNITS_ACTIVATE=1 bootstrap_phase_c_tool_input_identity llvm same-runtime same-target same-source)
+[ "$units_id" != "$llvm_id" ] || { echo 'activated units reused the default tool cache identity' >&2; exit 1; }
+[ "$(printf '%s\n' same-runtime same-target same-source llvm | hash_stream)" = "$llvm_id" ] || {
+  echo 'default tool cache identity changed' >&2; exit 1;
+}
+if SIMPLE_LIB_UNITS_ACTIVATE=0 bootstrap_phase_c_tool_input_identity llvm same-runtime same-target same-source >/dev/null 2>&1; then
+  echo 'invalid activation selector acquired a tool cache identity' >&2; exit 1
+fi
+if SIMPLE_LIB_UNITS_ACTIVATE= sh "$root/scripts/bootstrap/phase-c-tool-row-exec.shs" printenv SIMPLE_LIB_UNITS_ACTIVATE; then
+  echo 'empty activation selector reached a legacy tool row' >&2; exit 1
+fi
+if SIMPLE_LIB_UNITS_ACTIVATE=yes sh "$root/scripts/bootstrap/phase-c-tool-row-exec.shs" true >/dev/null 2>&1; then
+  echo 'invalid activation selector reached the tool row' >&2; exit 1
+fi
 
 printf 'verification_backend=llvm\n' >"$tmp/receipt"
 bootstrap_phase_c_validate_backend_receipt llvm "$tmp/receipt" || exit 1
@@ -174,6 +190,7 @@ done
 # argv[1]=native-build is what every tree-RSS / timeout owner keys on).
 (
   GITHUB_TOKEN=secret TMUX=/tmp/tmux-1 BOOTSTRAP_VERIFY_TIMEOUT_SECONDS=1 SIMPLE_BOOTSTRAP_HOME_ROOT=/p/home-root
+  export SIMPLE_LIB_UNITS_ACTIVATE=1
   SIMPLE_BINARY='/p/compiler tool' SIMPLE_RUNTIME_PATH=/p/rt TMPDIR=/p/tmp SIMPLE_MIR_SHARD_COUNT= SIMPLE_CC=/p/clang
   SIMPLE_MIR_SHARDING=1 SIMPLE_MIR_RETRACT_PROVIDER_TYPES=1
   SIMPLE_STAGE3_STREAMING_SURFACES=1 SIMPLE_MIR_SHARD_INTERFACE_HIR=1
@@ -201,7 +218,7 @@ grep -Fxq -- 'SIMPLE_BINARY=/p/compiler tool' "$tmp/env" || { echo 'exact value 
 grep -Fxq -- 'SIMPLE_MIR_SHARD_COUNT=' "$tmp/env" || { echo 'present-but-empty value was not forwarded exactly' >&2; exit 1; }
 grep -Fxq -- 'SIMPLE_CC=/p/clang' "$tmp/env" || { echo 'chain toolchain pin was not forwarded' >&2; exit 1; }
 grep -Fxq -- 'TMPDIR=/p/tmp' "$tmp/env" || { echo 'TMPDIR was not forwarded' >&2; exit 1; }
-for campaign_pin in SIMPLE_COMPILE_FAIL_FAST=1 SIMPLE_KERNEL_K1_POLICY=require SIMPLE_COMPILER_PHASE_PROFILE=1 \
+for campaign_pin in SIMPLE_LIB_UNITS_ACTIVATE=1 SIMPLE_COMPILE_FAIL_FAST=1 SIMPLE_KERNEL_K1_POLICY=require SIMPLE_COMPILER_PHASE_PROFILE=1 \
     SIMPLE_HIR_SHARDING=1 SIMPLE_PHASE_RSS=1 SIMPLE_ICE_CRASH_RETRIES=2 \
     SIMPLE_HOST_MEM_RESERVE_FREE_MIB=8192 SIMPLE_HOST_WORKER_MEM_MIB=1200 SIMPLE_HOST_MAX_THREADS=4 \
     SIMPLE_BOOTSTRAP_WORKER_MEM_MIB=1200 SIMPLE_BUILD_MEMORY_ALLOW_COMMIT_WITNESS=1 \
