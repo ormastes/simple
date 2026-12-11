@@ -123,3 +123,21 @@ Receipts (Windows x86_64, seed rebuilt at `eb775db7603` + this change):
   - Note: the seed's Rust `native-build` CLI on Windows links `<out>.exe`
     correctly but then exits 1 looking for extensionless `<out>` (pre-existing
     path-check quirk, unrelated to this change).
+
+## 2026-12-12: Site-G bare-local binding follow-up (`work/subsystem1-regression-sweep-20261212`)
+
+- Post-merge regression sweep found `class_identity_kind_propagation` (2 tests)
+  failing because Site-G (`plan_struct_copy_elided_lets`) also matched bare
+  `val b = a` (`hir_expr_is_place` includes `HirExprKind::Local`), eliding the
+  copy that keeps two struct locals from aliasing (`neg_plain_for_binds_alias`).
+- Narrowed Site-G to computed places (`HirExprKind::Index` | `FieldAccess`);
+  bare local-to-local bindings keep their `AggregateCopy`.
+- Re-pinned two captured-binding free counts (`struct_bind_local_release.rs`
+  `bind_captured`, `struct_param_copy_exit_free.rs` `bound_captured`: 0 -> 2)
+  and five closure-call free counts (`closure_call_copy_free.rs`) after
+  verifying via MIR that concrete-signature lambdas (`fn(Memo) -> R`) make
+  call-site snapshots redundant and release their own non-escaping entry copies.
+- Receipts (Windows x86_64, `--profile bootstrap`): `class_identity_kind_propagation`
+  32/32, `for_loop_struct_copy_elision` 2/2, `returned_struct_arg_temp_free`
+  15/15, `returned_struct_free` 15/15, `struct_bind_local_release` 9/9,
+  `struct_param_copy_exit_free` 11/11, `closure_call_copy_free` 7/7.
