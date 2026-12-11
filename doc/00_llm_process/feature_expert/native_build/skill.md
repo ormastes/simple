@@ -608,7 +608,8 @@ The coordinator is single-threaded and no-GC: per-poll garbage outside a transie
 `MirFunction.layout_phase`; the LLVM emitter defines functions in
 `layout_link_order` (solver phase groups) and `compile --layout-optimize`
 (`SIMPLE_LAYOUT_OPTIMIZE=1`) adds `align 4096` to each group's first
-`define`. Identity when neither is present. Traps: a fixture named
+`define`. Identity when neither is present; without the flag only annotated
+functions move, and groups keep the sorted order, never Dict insertion order. Traps: a fixture named
 `init_*` / `error_*` goes green from the solver's name heuristics without the
 attribute; a tiny startup fn is inlined away in the seed ELF. The deployed seed
 never runs this lane, so the ELF check is pending a self-hosted binary:

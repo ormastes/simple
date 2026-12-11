@@ -23,6 +23,9 @@ use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instruction_graph.{mir_module_functions_sorted}
+use compiler.backend.native.layout_solver.{layout_link_order}
+use app.io.cli_compile.{cli_compile}
 use compiler.common.attributes.{parse_function_attrs}
 use compiler.backend.{MirToLlvm}
 use compiler.backend.backend.backend_types.{CodegenTarget}
@@ -93,6 +96,22 @@ fn source_ir(layout_optimize: bool) -> text:
     env_set("SIMPLE_LAYOUT_OPTIMIZE", saved)
     ir
 
+fn defines_in_order(ir: text, names: [text]) -> bool:
+    var prev: i64 = -1
+    for name in names:
+        val idx = define_index(ir, name)
+        if idx <= prev:
+            return false
+        prev = idx
+    true
+
+fn link_order_ids(functions: [MirFunction], pad_pages: bool) -> [i64]:
+    val module = module_of(functions)
+    var ids: [i64] = []
+    for f in layout_link_order(mir_module_functions_sorted(module), pad_pages):
+        ids.push(f.symbol.id)
+    ids
+
 describe "@layout(phase=...) attribute parsing":
     it "threads the phase through FunctionAttr":
         step("threads the phase through FunctionAttr")
@@ -109,6 +128,13 @@ describe "@layout(phase=...) attribute parsing":
         val fa = parse_function_attrs(bad.functions["f"].attributes)
         expect(fa.layout_phase).to_equal("")
         expect(fa.placement_error).to_contain("E-LAYOUT-PHASE")
+
+    it "rejects a bare phase, a misspelled key and an empty @layout":
+        step("rejects a bare phase, a misspelled key and an empty @layout")
+        for src in ["@layout(cold)\nfn f():\n    pass\n", "@layout(phse=\"cold\")\nfn f():\n    pass\n", "@layout\nfn f():\n    pass\n"]:
+            val fa = parse_function_attrs(parse_and_build_module(src, "layout_phase_misuse.spl").functions["f"].attributes)
+            expect(fa.layout_phase).to_equal("")
+            expect(fa.placement_error).to_contain("E-LAYOUT-PHASE")
 
 describe "layout plan in the LLVM link inputs (pure-Simple backend)":
     it "defines startup functions before steady before cold":
@@ -161,3 +187,34 @@ describe "@layout(phase=...) from source to the LLVM link inputs":
         val ir = source_ir(true)
         expect(define_line(ir, "beta_boot")).to_contain(" align 4096")
         expect(define_line(ir, "alpha_rare")).to_contain(" align 4096")
+
+describe "layout link order is deterministic and moves only what is asked":
+    it "moves only the annotated function and ignores Dict insertion order":
+        step("moves only the annotated function and ignores Dict insertion order")
+        # c_rare sorts first by name; init_x / error_y would be moved by the
+        # name heuristics. Without --layout-optimize only c_rare may move.
+        val forward = [phase_fn("c_rare", 1, Some(LayoutPhase.Cold)), phase_fn("error_y", 2, None),
+                       phase_fn("init_x", 3, None), phase_fn("zeta", 4, None)]
+        val reverse = [phase_fn("zeta", 4, None), phase_fn("init_x", 3, None),
+                       phase_fn("error_y", 2, None), phase_fn("c_rare", 1, Some(LayoutPhase.Cold))]
+        val expected = ["error_y", "init_x", "zeta", "c_rare"]
+        expect(defines_in_order(ir_with(forward, false), expected)).to_be(true)
+        expect(defines_in_order(ir_with(reverse, false), expected)).to_be(true)
+        expect(link_order_ids(forward, true)).to_equal(link_order_ids(reverse, true))
+
+    it "keeps every function when two share a name":
+        step("keeps every function when two share a name")
+        # Same name, different symbols: each keeps its own phase slot.
+        val ids = link_order_ids([phase_fn("dup", 5, Some(LayoutPhase.Cold)),
+                                  phase_fn("dup", 6, Some(LayoutPhase.Startup))], false)
+        expect(ids).to_equal([6, 5])
+
+describe "compile --layout-optimize is scoped to one compile":
+    it "restores SIMPLE_LAYOUT_OPTIMIZE after cli_compile returns":
+        step("restores SIMPLE_LAYOUT_OPTIMIZE after cli_compile returns")
+        val saved = env_get("SIMPLE_LAYOUT_OPTIMIZE") ?? ""
+        env_set("SIMPLE_LAYOUT_OPTIMIZE", "")
+        val rc = cli_compile(["--layout-optimize", "zz_layout_phase_missing_source.spl"])
+        expect(rc != 0).to_be(true)
+        expect(env_get("SIMPLE_LAYOUT_OPTIMIZE") ?? "").to_equal("")
+        env_set("SIMPLE_LAYOUT_OPTIMIZE", saved)

@@ -412,44 +412,39 @@ export solve_layout, format_layout_plan
 
 # reason: pad_pages mirrors the on/off --layout-optimize switch for the one LLVM caller
 @allow(primitive_api)
-pub fn layout_link_order(module: MirModule, funcs: [MirFunction], pad_pages: bool) -> [MirFunction]:
-    """Definition order handed to the link: the solver's phase groups
-    (startup, first_frame, steady, cold). One object keeps `.text` in
-    definition order and linkers keep intra-section order, so this is the
+pub fn layout_link_order(funcs: [MirFunction], pad_pages: bool) -> [MirFunction]:
+    """Definition order handed to the link: phase groups startup, first_frame,
+    steady, cold, each keeping the order of `funcs` (the deterministic
+    name/id-sorted list), so the result never depends on Dict insertion order
+    and same-named functions keep their own slots. One object keeps `.text`
+    in definition order and linkers keep intra-section order, so this is the
     order within that object's slice of the linked binary (per module, not
-    program-wide). Identity unless a function carries an
-    explicit @layout phase or `pad_pages` (--layout-optimize) asks for it, so
-    ordinary builds are unchanged. With `pad_pages` the first function of each
-    non-empty group is aligned to a 4 KiB page: the padding between groups."""
+    program-wide). Without `pad_pages` only explicitly annotated functions
+    move (the rest count as steady); with `pad_pages` (--layout-optimize)
+    unannotated functions take the solver's inferred phase and the first
+    function of each non-empty group is aligned to 4 KiB, the padding between
+    groups. Identity when neither applies, so ordinary builds are unchanged."""
     var requested = pad_pages
     for f in funcs:
         if f.layout_phase.is_some():
             requested = true
     if not requested:
         return funcs
-    var index_by_name: Dict<text, i64> = {}
-    var i: i64 = 0
-    while i < funcs.len():
-        if not index_by_name.has(funcs[i].name):
-            index_by_name[funcs[i].name] = i
-        i = i + 1
-    var placed: Dict<i64, bool> = {}
+    val ranked_phases = [LayoutPhase.Startup, LayoutPhase.FirstFrame, LayoutPhase.Steady, LayoutPhase.Cold]
     var ordered: [MirFunction] = []
-    for group in solve_layout(module, None).groups:
+    for phase in ranked_phases:
         var first = true
-        for info in group.functions:
-            if index_by_name.has(info.name):
-                val idx = index_by_name[info.name]
-                if not placed.has(idx):
-                    placed[idx] = true
-                    var f = funcs[idx]
-                    if pad_pages and first and f.align < 4096:
-                        f.align = 4096
-                    first = false
-                    ordered.push(f)
-    i = 0
-    while i < funcs.len():
-        if not placed.has(i):
-            ordered.push(funcs[i])
-        i = i + 1
+        for f in funcs:
+            val fn_phase = if val explicit = f.layout_phase:
+                explicit
+            elif pad_pages:
+                infer_phase(f)
+            else:
+                LayoutPhase.Steady
+            if fn_phase == phase:
+                var placed = f
+                if pad_pages and first and placed.align < 4096:
+                    placed.align = 4096
+                first = false
+                ordered.push(placed)
     ordered

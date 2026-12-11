@@ -56,23 +56,34 @@ Three gaps on the pure-Simple path, none of them in the solver:
 
 - `@layout(phase="startup"|"first_frame"|"steady"|"cold")` flows parser ->
   bridge (`Assign(Ident, StringLit)`) -> `FunctionAttr.layout_phase`
-  (trailing, defaulted; unknown phase = `E-LAYOUT-PHASE`) ->
+  (trailing, defaulted; anything but one `phase="<known>"` argument, e.g.
+  `@layout(cold)` or a misspelled key, = `E-LAYOUT-PHASE`) ->
   `MirFunction.layout_phase` (`apply_function_attr_to_mir`). HIR codec
   regenerated, bumped to v27 / canonical v17.
 - `layout_link_order` (`70.backend/backend/native/layout_solver.spl`) orders
-  the definitions by the solver's phase groups and, under `pad_pages`, aligns
-  the first function of each non-empty group to 4096. The LLVM emitter
+  the definitions by phase group (startup, first_frame, steady, cold), each
+  group keeping the name/id-sorted order (never Dict insertion order; same-named
+  functions keep their own slots). Without the flag only annotated functions
+  move; under `pad_pages` unannotated functions take the solver's
+  `infer_phase` and the first function of each non-empty group is aligned
+  to 4096. The LLVM emitter
   (`_MirToLlvm/core_codegen.spl`, `translate_module_with_entry_policy`) uses
   it for its definition loop. One object keeps `.text` in definition order and
   linkers keep intra-section order, so no symbol-ordering file or linker
   script is needed; the `align 4096` on each group's first `define` is the
   page padding. It is the identity unless some function carries an explicit
   phase or `--layout-optimize` is given, so ordinary builds are unchanged.
-- `compile --layout-optimize` exports `SIMPLE_LAYOUT_OPTIMIZE=1` for the
-  compile process; the emitter reads it.
+- `compile --layout-optimize` sets `SIMPLE_LAYOUT_OPTIMIZE=1`; `cli_compile`
+  restores the previous value on return, so a later in-process compile
+  without the flag does not pad. The emitter reads it.
+
+Review follow-up (2026-12-12): positional, Dict-order-independent grouping,
+annotated-only movement without the flag, duplicate names, strict `@layout`
+arguments and the env restore; 4 new scenarios red on `6abc0a4fc48`, all 11
+green after.
 
 Evidence: `test/01_unit/compiler/backend/layout_phase_link_order_spec.spl`,
-7 scenarios incl. source -> HIR -> MIR -> LLVM IR. On the base 1/7 pass
+first 7 scenarios incl. source -> HIR -> MIR -> LLVM IR. On the base 1/7 pass
 (only the identity scenario); with the fix 7/7. Neighbour specs
 (`native_layout_spec` 2 failures, `naked_no_prologue_spec` 1 failure,
 `hir_cache_fast_has_and_compact_span_spec` 1 failure) fail identically on the
