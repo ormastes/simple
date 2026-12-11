@@ -1,0 +1,117 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# @cover src/lib/common/parser/lexer.spl 80%
+# @cover src/lib/common/parser/parser.spl 80%
+# @cover src/lib/common/parser/parser_expr.spl 80%
+"""
+# std.common.parser Reported Defects
+
+**Bug:** std_common_parser_lexer_operator_let_defects_2026-12-11
+**Category:** Library
+**Status:** Implemented
+
+## Overview
+
+Reproducers for the std.common.parser defects found while porting
+app.interpreter onto the pure parser: digit separators, hex literals,
+keyword operators, `1.foo`, `pub fn`, and val/var mutability on `Stmt.Let`.
+Each case parses a whole module and renders it, so a split into several
+statements shows up as extra `;`-separated entries.
+"""
+use std.spec.step
+use std.spipe.*
+use std.parser.ast (Expr, Stmt, BinOp, UnaryOp, Literal, LetKind)
+use std.parser.parser (parse)
+
+fn show_lit(l: Literal) -> text:
+    match l:
+        case Literal.Int(v): "Int({v})"
+        case Literal.Float(s): "Float({s})"
+        case Literal.String(s): "Str({s})"
+        case Literal.Bool(b): "Bool({b})"
+        case Literal.Unit: "Unit"
+
+fn show_binop(op: BinOp) -> text:
+    match op:
+        case BinOp.And: "And"
+        case BinOp.Or: "Or"
+        case BinOp.Eq: "Eq"
+        case BinOp.Add: "Add"
+        case _: "Op"
+
+fn show_expr(e: Expr) -> text:
+    match e:
+        case Expr.Literal(l): show_lit(l)
+        case Expr.Identifier(n): "Id({n})"
+        case Expr.Binary(op, a, b): "Bin({show_binop(op)}, {show_expr(a)}, {show_expr(b)})"
+        case Expr.Unary(op, x):
+            val name = match op:
+                case UnaryOp.Not: "Not"
+                case UnaryOp.Neg: "Neg"
+            "Un({name}, {show_expr(x)})"
+        case Expr.Field(x, n): "Field({show_expr(x)}, {n})"
+        case Expr.Method(x, n, args): "Method({show_expr(x)}, {n}, {args.len()})"
+        case _: "OtherExpr"
+
+fn show_stmt(s: Stmt) -> text:
+    match s:
+        case Stmt.Expr(e): show_expr(e)
+        case Stmt.Let(kind, name, _, init):
+            val k = match kind:
+                case LetKind.Val: "val"
+                case LetKind.Var: "var"
+            "Let({k}, {name}, {show_expr(init)})"
+        case Stmt.Function(name, _, _, body):
+            var parts: [text] = []
+            for b in body:
+                parts.push(show_stmt(b))
+            "Fn({name}, [{parts.join(\"; \")}])"
+        case _: "OtherStmt"
+
+fn show_module(src: text) -> text:
+    match parse(src):
+        case Ok(m):
+            var parts: [text] = []
+            for s in m.statements:
+                parts.push(show_stmt(s))
+            parts.join("; ")
+        case Err(e):
+            "Err({e.message})"
+
+describe "std.common.parser reported defects":
+    it "lexes 1_000 as one integer literal":
+        # @req REQ-SSPEC-LIB
+        step("1_000 is Int(1000), not Int(1) + Identifier(_000)")
+        expect(show_module("1_000")).to_equal("Int(1000)")
+
+    it "lexes 0x10 as one hex integer literal":
+        # @req REQ-SSPEC-LIB
+        step("0x10 is Int(16), not Int(0) + Identifier(x10)")
+        expect(show_module("0x10")).to_equal("Int(16)")
+
+    it "parses and/or/not as operators":
+        # @req REQ-SSPEC-LIB
+        step("1 and 2 is one Binary(And), not three statements")
+        expect(show_module("1 and 2")).to_equal("Bin(And, Int(1), Int(2))")
+        expect(show_module("1 or 2")).to_equal("Bin(Or, Int(1), Int(2))")
+        expect(show_module("not x")).to_equal("Un(Not, Id(x))")
+
+    it "parses 1.foo as a field access on Int(1)":
+        # @req REQ-SSPEC-LIB
+        step("1.foo is Field(Int(1), foo), not Float(1.) + Identifier(foo)")
+        expect(show_module("1.foo")).to_equal("Field(Int(1), foo)")
+
+    it "rejects pub fn explicitly instead of misparsing it":
+        # @req REQ-SSPEC-LIB
+        step("pub fn is a parse error naming pub, never Identifier(pub) + Function")
+        val shown = show_module("pub fn f():\n    1")
+        expect(shown.starts_with("Err(")).to_equal(true)
+        expect(shown.contains("pub")).to_equal(true)
+
+    it "records val vs var on Let":
+        # @req REQ-SSPEC-LIB
+        step("val and var produce distinct LetKind values")
+        expect(show_module("val x = 1")).to_equal("Let(val, x, Int(1))")
+        expect(show_module("var y = 2")).to_equal("Let(var, y, Int(2))")

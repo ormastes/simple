@@ -298,9 +298,14 @@ impl<'a> MirLowerer<'a> {
                 };
                 let reg = match self.try_lower_dict_stored_fn_call(receiver, method, args, expr_ty)? {
                     Some(reg) => reg,
-                    None => {
-                        self.lower_method_call_expr_with_generics(receiver, method, args, dispatch, generic_args)?
-                    }
+                    None => self.lower_method_call_expr_with_generics(
+                        receiver,
+                        method,
+                        args,
+                        dispatch,
+                        generic_args,
+                        expr_ty,
+                    )?,
                 };
                 if text_temp {
                     let captured = std::mem::replace(&mut self.fresh_text_receiver, outer_capture);

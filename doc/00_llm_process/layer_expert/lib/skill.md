@@ -154,3 +154,11 @@ with re-check/restore. Also `storage_view_v1` and `scv_adapter_v1` (opt-in via
 - For hot walks, stat through `descriptor_stat_snapshot_into_v1` with one buffer per walk (0-4 B/call), and use transient scopes per file for string work.
 - The seed interpreter has no `rt_fd_stat_snapshot_v1` extern, so a filled-buffer stat cannot run under `<seed> test`.
 - Evidence: `doc/08_tracking/bug/spl_fp_memo_parse_fails_only_in_stage2_compiler_2026-11-30.md`, RSS section.
+
+## `std.common.parser` (pure AST) lexing and Let mutability (2026-12-11)
+
+- `src/lib/common/parser/` is imported as `std.parser.{lexer,ast,parser}` (strace: the worktree's `src/lib/common/parser/*.spl` are the files opened). It is not `std.pure` (`src/lib/gc_async_mut/pure/`), which is a separate copy with its own `Stmt.Let`.
+- Numbers mirror the compiler's `scan_number` (`src/compiler/10.frontend/core/lexer_struct.spl`): `_` separators, `0x`/`0b`/`0o`, a bad binary/octal digit consumes the run and becomes one `TokenKind.Error`, and `.` is a fraction only before a digit (`1.foo` is `Field(Int(1), foo)`). A type suffix (`10u64`) and a value outside i64 are explicit errors. The pure AST has no suffix slot.
+- `and`/`or`/`not` are keywords (still valid member names after `.`: `a.or(b)`, `x.not()`), with precedence or > and > not > comparison (`parse_logical_not`). `pub` is a keyword whose statement form is an explicit `ParseError`: `Stmt` has no visibility slot.
+- `Stmt.Let(LetKind, name, type, init)` records `val`/`var` as `LetKind.Val`/`LetKind.Var`. **Trap:** a stale 3-field pattern `Stmt.Let(n, _, _)` against the 4-field variant compiles with no arity error. On the seed JIT (`run` of a script with `main`) it matches by prefix and MISBINDS: `n` gets the first field, the `LetKind`. The interpreter (the `test` lane) does not match it, and traps "match statement exhausted" when no wildcard arm follows. Update every consumer when a variant's arity changes (bug seed_stale_arity_enum_pattern_silently_unmatched_2026-12-11, P1). app.interpreter `convert_let_statement` maps `LetKind` to `LetBinding.mutable`.
+- Specs: `test/01_unit/lib/common/parser/common_parser_{reported_defects,lexical_contract}_spec.spl` render the AST to text, so matches stay one level deep (the seed run lane misses nested cross-module enum patterns).

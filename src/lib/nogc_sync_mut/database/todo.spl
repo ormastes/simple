@@ -13,7 +13,8 @@
 
 use nogc_sync_mut.database.core.{SdnDatabase, SdnTable, SdnRow}
 use nogc_sync_mut.database.checker.{DbIssue, check_duplicate_ids, check_valid_column,
-    check_required_fields, check_empty_required, check_file_refs, check_enum_values}
+    check_required_fields, check_empty_required, check_file_refs, check_enum_values,
+    check_orphan_refs}
 
 # Direct extern declarations for bootstrap runtime compatibility
 extern fn rt_file_exists(path: text) -> bool
@@ -30,8 +31,20 @@ struct TodoEntry:
     file: text
     line: i64
     message: text
-    status: text        # "open", "closed", "blocked"
+    status: text        # "open", "in_progress", "working", "closed", "blocked"
     valid: bool
+
+pub struct TodoWorkClaim:
+    todo_id: text
+    state: text         # "working", "waiting_verify", "released", "done"
+    session_id: text
+    claimed_at: text
+    heartbeat_at: text
+    prev_status: text
+    note: text
+
+pub fn todo_work_claim_columns() -> [text]:
+    ["todo_id", "state", "session_id", "claimed_at", "heartbeat_at", "prev_status", "note"]
 
 # ============================================================================
 # Helper Functions
@@ -84,6 +97,85 @@ class TodoDatabase:
 
         result
 
+    # Current effective work claim for a TODO id (same holder rule as todo-claim.shs):
+    # earliest `working` row strictly after the newest non-`working` row; else
+    # the newest row when its state is `working` or `waiting_verify`.
+    fn active_claim(id: text) -> TodoWorkClaim?:
+        val table = match self.db.get_table("todo_work_claims"):
+            case Some(t): t
+            case None: return None
+        var rows: [TodoWorkClaim] = []
+        for row in table.rows:
+            val tid = row.get("todo_id") ?? ""
+            if tid != id:
+                continue
+            rows.push(TodoWorkClaim(
+                todo_id: tid,
+                state: row.get("state") ?? "",
+                session_id: row.get("session_id") ?? "",
+                claimed_at: row.get("claimed_at") ?? "",
+                heartbeat_at: row.get("heartbeat_at") ?? "",
+                prev_status: row.get("prev_status") ?? "",
+                note: row.get("note") ?? ""
+            ))
+        if rows.len() == 0:
+            return None
+        var cut = ""
+        for item in rows:
+            if item.state != "working" and item.claimed_at > cut:
+                cut = item.claimed_at
+        var holder = -1
+        var i = 0
+        while i < rows.len():
+            val item = rows[i]
+            if item.state == "working" and item.claimed_at > cut:
+                if holder < 0 or item.claimed_at < rows[holder].claimed_at:
+                    holder = i
+            i = i + 1
+        if holder >= 0:
+            return Some(rows[holder])
+        var newest = -1
+        var j = 0
+        while j < rows.len():
+            if newest < 0 or rows[j].claimed_at >= rows[newest].claimed_at:
+                newest = j
+            j = j + 1
+        if newest >= 0:
+            val st = rows[newest].state
+            if st == "working" or st == "waiting_verify":
+                return Some(rows[newest])
+        None
+
+    # Session id currently working on (or awaiting verification for) this TODO, or "".
+    fn working_by(id: text) -> text:
+        match self.active_claim(id):
+            case Some(claim):
+                if claim.state == "working" or claim.state == "waiting_verify":
+                    return claim.session_id
+                ""
+            case None:
+                ""
+
+    # All active `working` claims across the database in deterministic first-seen order.
+    fn active_claims() -> [TodoWorkClaim]:
+        val table = match self.db.get_table("todo_work_claims"):
+            case Some(t): t
+            case None: return []
+        var seen: [text] = []
+        var out: [TodoWorkClaim] = []
+        for row in table.rows:
+            val tid = row.get("todo_id") ?? ""
+            if tid == "" or seen.contains(tid):
+                continue
+            seen.push(tid)
+            match self.active_claim(tid):
+                case Some(claim):
+                    if claim.state == "working":
+                        out.push(claim)
+                case None:
+                    pass
+        out
+
     # Validate the todo database
     fn validate() -> [DbIssue]:
         var issues: [DbIssue] = []
@@ -129,10 +221,32 @@ class TodoDatabase:
             issues.push(issue)
 
         # Check status values
-        val valid_statuses = ["open", "closed", "blocked"]
+        val valid_statuses = ["open", "in_progress", "working", "closed", "blocked"]
         val status_issues = check_enum_values(table, "status", valid_statuses, db_name)
         for issue in status_issues:
             issues.push(issue)
+
+        # Check work claims side table when present
+        match self.db.get_table("todo_work_claims"):
+            case Some(claims_table):
+                val claim_col_issues = check_required_fields(claims_table, todo_work_claim_columns(), db_name)
+                for issue in claim_col_issues:
+                    issues.push(issue)
+                val empty_tid = check_empty_required(claims_table, "todo_id", db_name)
+                for issue in empty_tid:
+                    issues.push(issue)
+                val empty_sid = check_empty_required(claims_table, "session_id", db_name)
+                for issue in empty_sid:
+                    issues.push(issue)
+                val claim_states = ["working", "waiting_verify", "released", "done"]
+                val claim_state_issues = check_enum_values(claims_table, "state", claim_states, db_name)
+                for issue in claim_state_issues:
+                    issues.push(issue)
+                val orphan_claims = check_orphan_refs(claims_table, "todo_id", table, "id", db_name)
+                for issue in orphan_claims:
+                    issues.push(issue)
+            case None:
+                pass
 
         # Check referenced files exist
         val file_issues = check_file_refs(table, "file", db_name)

@@ -25,6 +25,7 @@ bin/simple todo-scan                # Update TODO tracking
 bin/simple bug-add --id=X           # Add bug
 bin/simple bug-gen                  # Generate bug report
 bin/simple-free claim helper: sh scripts/check/bug-claim.shs claim|heartbeat|release|done|status|list-active|reap|show --intent ...   # see doc/07_guide/infra/tracking/bug_fix_claims.md
+bin/simple-free todo claim helper: sh scripts/check/todo-claim.shs claim|claim-many|heartbeat|heartbeat-session|release|release-many|done|status|list-active|reap|show --intent ...   # see doc/07_guide/infra/tracking/todo_work_claims.md
 ```
 
 ## A `src/lib/**` change needs NO build (measured 2026-08-09)

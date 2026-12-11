@@ -867,10 +867,11 @@ impl Lowerer {
         Err(LowerError::TypeMismatch { expected, found })
     }
 
-    fn validate_implicit_return_type(&self, body: &[HirStmt], expected: TypeId) -> LowerResult<()> {
+    fn validate_implicit_return_type(&self, body: &[HirStmt], expected: TypeId, ctx: &FunctionContext) -> LowerResult<()> {
         match body.last() {
             Some(HirStmt::Expr(expr)) => {
                 self.reject_array_element_mismatch(expected, expr, "the return value")?;
+                self.reject_closure_early_return_mismatch(expected, expr, "the return value", ctx)?;
                 self.validate_declared_return_type(expected, expr.ty)?;
                 self.reject_out_of_range_return_literal(expected, expr)
             }
@@ -879,8 +880,8 @@ impl Lowerer {
                 else_block: Some(else_block),
                 ..
             }) => {
-                self.validate_implicit_return_type(then_block, expected)?;
-                self.validate_implicit_return_type(else_block, expected)
+                self.validate_implicit_return_type(then_block, expected, ctx)?;
+                self.validate_implicit_return_type(else_block, expected, ctx)
             }
             _ => Ok(()),
         }
@@ -1922,7 +1923,7 @@ impl Lowerer {
             Lowerer::coerce_exists_tail_in_place(&mut body);
         }
         if declared_return_type.is_some() {
-            if let Err(error) = self.validate_implicit_return_type(&body, return_type) {
+            if let Err(error) = self.validate_implicit_return_type(&body, return_type, &ctx) {
                 // The HIR tail carries no span: point at the function instead.
                 // Name the DEFINING module, not the entry file, when the
                 // function reached this unit through import flattening.
