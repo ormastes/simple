@@ -143,3 +143,29 @@ verified/obsolete/duplicate closures, new/reopened IDs, blocked/deferred and
 verification debt separately after each batch. Only actual tracker terminal
 transitions reduce the unresolved total. Release only after formal verify PASS
 and separate publication authorization.
+
+
+## W0 retirement execution delta — 2026-12-11
+
+Refreshed upstream release pin: `d1aea57701b9ea434560b9d4416da9b451643a48`.
+The bug DB paths are unchanged from the register pin; TODO #462 gained a
+progress note without an ID/status change. The register remains the original
+planning snapshot, not a moving tracker view.
+
+Astra independently confirmed administrative retirement of
+[arm64_attested_build_rejects_rust_seed_by_design_2026-09-01](../../../08_tracking/bug/arm64_attested_build_rejects_rust_seed_by_design_2026-09-01.md):
+the prior STALE decision is an ancestor and its referenced scripts are
+unchanged. Last claim is released, no exact-ID open release PR found, and
+the open ARM64 WM/Vulkan record preserves the remaining Stage 4 and
+original-platform firmware acceptance. The owning shard and matching report
+are updated together, and the original ID/history is retained.
+
+The canonical shard write/merged/changed dry run found exactly one changed
+bug ID, with all 3,411 valid IDs preserved. Candidate count effect:
+P3 open bugs 158 -> 157; total unresolved bugs 926 -> 925; terminal bugs
+2,485 -> 2,486. No physical row deletions, no fix credited, no product
+verification claimed. This count is a candidate projection until the
+tracker change lands; the original release baseline remains authoritative.
+The other inspected records (stale 148-spec cluster, FPGA tracker, library
+import census and board Vulkan independence) retain live obligations and
+must not be retired on their titles alone.
