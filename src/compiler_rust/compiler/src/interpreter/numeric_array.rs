@@ -123,6 +123,14 @@ pub(crate) fn static_kind_with(expr: &Expr, lookup: &impl Fn(&str) -> Option<Num
     static_kind_resolved(expr, lookup, &|_| None)
 }
 
+/// A name shared by overloads establishes a result type only if all
+/// declarations agree. Actual argument values never specialize an array.
+fn method_result<'a>(class: &'a super::ClassDef, method: &str) -> Option<&'a Type> {
+    let mut candidates = class.methods.iter().filter(|f| f.name == method);
+    let result = candidates.next()?.return_type.as_ref()?;
+    candidates.all(|f| f.return_type.as_ref() == Some(result)).then_some(result)
+}
+
 /// Resolve a declared receiver class without consulting its current runtime
 /// value. In particular, an untyped argument containing an object stays erased.
 pub(crate) fn static_class(
@@ -151,6 +159,10 @@ pub(crate) fn static_class(
                 from_type(function.return_type.as_ref()?)
             })
         }
+        Expr::MethodCall { receiver, method, .. } => {
+            let owner = static_class(receiver, env, functions, classes)?;
+            from_type(method_result(&owner, method)?)
+        }
         Expr::FieldAccess { receiver, field } => {
             let owner = static_class(receiver, env, functions, classes)?;
             from_type(&owner.fields.iter().find(|f| &f.name == field)?.ty)
@@ -174,6 +186,10 @@ pub(crate) fn static_kind(
     };
     let declaration = |expr: &Expr| match expr {
         Expr::Call { callee, .. } => NumericKind::from_type(named_call(callee)?.return_type.as_ref()?),
+        Expr::MethodCall { receiver, method, .. } => {
+            let owner = static_class(receiver, env, functions, classes)?;
+            NumericKind::from_type(method_result(&owner, method)?)
+        }
         Expr::FieldAccess { receiver, field } => {
             let class = static_class(receiver, env, functions, classes)?;
             NumericKind::from_type(&class.fields.iter().find(|f| &f.name == field)?.ty)
