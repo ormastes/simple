@@ -844,6 +844,24 @@ fn float_release_fresh_frees_once_and_refuses_non_float() {
     assert_eq!(rt_enum_release_fresh(e), 1);
 }
 
+/// Todo 1124: a float box made while a transient scope is live gets no
+/// ownership token (its scope may free it and the address be reused).
+#[test]
+fn float_unscoped_token_is_zero_for_a_scoped_box() {
+    use super::rt_float_unscoped_token;
+    use crate::value::{rt_transient_array_scope_begin, rt_transient_array_scope_end};
+    let f = RuntimeValue::from_float(0.25);
+    assert_eq!(rt_float_unscoped_token(f).to_raw(), f.to_raw());
+    assert_eq!(rt_float_unscoped_token(RuntimeValue::from_int(3)).to_raw(), 0);
+    assert!(rt_transient_array_scope_begin());
+    let scoped = RuntimeValue::from_float(0.5);
+    let token = rt_float_unscoped_token(scoped);
+    assert!(rt_transient_array_scope_end());
+    assert_eq!(token.to_raw(), 0, "a scope-owned box has no token");
+    assert_eq!(rt_float_release_fresh(token), 0);
+    assert_eq!(rt_float_release_fresh(rt_float_unscoped_token(f)), 1);
+}
+
 #[test]
 fn closure_boundary_facts_round_trip_and_default_zero() {
     use super::{rt_closure_boundary_facts, rt_closure_set_boundary_facts};

@@ -85,10 +85,6 @@ fn array_literal_result_fits_unsized_array_slot() {
     if let Err(e) = parse_and_lower(reassigned) {
         panic!("[x, x] lambda must be assignable to a fn(f64) -> [f64] local holding [x]: {e}");
     }
-    let joined = "fn main() -> i64:\n    val c = true\n    val g = if c: \\x: [x] else: \\x: [x, x]\n    0\n";
-    if let Err(e) = parse_and_lower(joined) {
-        panic!("if arms answering [x] and [x, x] must join: {e}");
-    }
 }
 
 #[test]
@@ -124,4 +120,19 @@ fn array_result_with_other_element_is_still_rejected() {
         err.contains("E1003"),
         "[text] lambda must not be assignable to fn(f64) -> [f64]: {err:?}"
     );
+}
+
+/// Both sizes given: they must be equal. A declared `[f64; 3]` result is
+/// read at index 2 (and binds a const-generic size), so a lambda answering
+/// two elements must not fit it; three elements do.
+#[test]
+fn sized_array_result_needs_the_same_size() {
+    let apply3 = "fn apply(g: fn(f64) -> [f64; 3], x: f64) -> f64:\n    g(x)[2]\n";
+    let short = format!("{apply3}\nfn main() -> i64:\n    val r = apply(\\x: [x, x], 2.0)\n    0\n");
+    let err = parse_and_lower(&short).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains("E1003"), "[f64; 2] result must not fit fn(f64) -> [f64; 3]: {err:?}");
+    let exact = format!("{apply3}\nfn main() -> i64:\n    val r = apply(\\x: [x, x, x], 2.0)\n    0\n");
+    if let Err(e) = parse_and_lower(&exact) {
+        panic!("[f64; 3] result must fit fn(f64) -> [f64; 3]: {e}");
+    }
 }

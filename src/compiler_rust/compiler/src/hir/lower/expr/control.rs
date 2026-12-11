@@ -510,7 +510,7 @@ impl Lowerer {
             return Some(x);
         }
         if self.array_types_agree(x, y) {
-            return Some(self.unsized_array(x));
+            return Some(self.unsized_array(x, y));
         }
         self.unify_fn_types(x, y)
     }
@@ -521,24 +521,39 @@ impl Lowerer {
     /// `fn(f64) -> [f64]`, printed as two identical signatures. The size is
     /// not part of an array's identity: every array value is the same
     /// `rt_array_new` handle (MIR and codegen never read `size`), and
-    /// `val a: [f64; 3] = [1.0, 2.0]` is accepted. Elements are compared
-    /// strictly (structurally; nested array sizes again ignored), so
-    /// `[text]` still differs from `[f64]` and no `any` element is opened.
+    /// `val a: [f64; 3] = [1.0, 2.0]` is accepted. Two sizes that are both
+    /// given must still be equal: a declared `[T; 3]` is read at index 2 and
+    /// binds a const-generic `N` (`mir/lower/lowering_core.rs`), so `[T; 2]`
+    /// does not fit it. This runs for a value against a declared slot and
+    /// for a join alike (`unify_fn_types` serves both), so two literals of
+    /// different lengths do not join either. Elements are compared strictly
+    /// (structurally, by the same rule), so `[text]` still differs from
+    /// `[f64]` and no `any` element is opened.
     pub(crate) fn array_types_agree(&self, x: TypeId, y: TypeId) -> bool {
-        let (Some(HirType::Array { element: ex, .. }), Some(HirType::Array { element: ey, .. })) =
-            (self.module.types.get(x), self.module.types.get(y))
+        let (
+            Some(HirType::Array { element: ex, size: sx }),
+            Some(HirType::Array { element: ey, size: sy }),
+        ) = (self.module.types.get(x), self.module.types.get(y))
         else {
             return false;
         };
+        if matches!((sx, sy), (Some(a), Some(b)) if a != b) {
+            return false;
+        }
         let (ex, ey) = (*ex, *ey);
         let mut visited = std::collections::HashSet::new();
         ex == ey || self.hir_types_structurally_equal(ex, ey, &mut visited, 0) || self.array_types_agree(ex, ey)
     }
 
-    /// `[T]` for an array type `[T]` or `[T; n]`.
-    fn unsized_array(&mut self, ty: TypeId) -> TypeId {
+    /// The join of two agreeing array types: `ty` when both carry the same
+    /// size, else `ty` unsized.
+    fn unsized_array(&mut self, ty: TypeId, other: TypeId) -> TypeId {
+        let other_size = match self.module.types.get(other) {
+            Some(HirType::Array { size, .. }) => *size,
+            _ => None,
+        };
         match self.module.types.get(ty) {
-            Some(HirType::Array { element, size: Some(_) }) => {
+            Some(HirType::Array { element, size: Some(n) }) if other_size != Some(*n) => {
                 let element = *element;
                 self.module.types.register(HirType::Array { element, size: None })
             }

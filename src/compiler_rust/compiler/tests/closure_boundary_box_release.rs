@@ -1290,3 +1290,49 @@ fn reduce_keeps_init_and_answer_that_escape() {
         ("reduce escapes", src, 1),
     ]);
 }
+
+/// Fable review of 559e9cb5679: the argument box is made while a transient
+/// scope is live; the lambda ends that scope (freeing the box) and pushes
+/// floats that reuse its address. A release decided at release time freed a
+/// live `keep` element (the seed printed t = 1351642418086.0). Ownership is
+/// now taken where the box is made (`rt_float_unscoped_token`): a scoped box
+/// gets token 0 and is never released.
+const SCOPE_ENDED_BY_CALLEE: &str = "extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+fn fill(keep: [any], n: i64):
+    var m = 0
+    while m < n:
+        keep.push(1000.0 + m * 1.0)
+        m = m + 1
+
+fn fin(keep: [any]) -> f64:
+    val e = rt_transient_array_scope_end()
+    fill(keep, 50)
+    0.0
+
+fn main() -> i64:
+    var keep: [any] = []
+    val k = 0.5
+    var i = 0
+    var s = 0.0
+    while i < 200:
+        val b = rt_transient_array_scope_begin()
+        val f = \\x: fin(keep) + k
+        s = s + f(1.0)
+        i = i + 1
+    var j = 0
+    var t = 0.0
+    while j < keep.len():
+        t = t + keep[j] - 1000.0 - (j % 50) * 1.0
+        j = j + 1
+    if s == 100.0 and t == 0.0:
+        return 1
+    0
+";
+
+#[test]
+fn box_freed_by_a_scope_the_callee_ends_is_not_released() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(jit_run(SCOPE_ENDED_BY_CALLEE), Ok(1));
+}

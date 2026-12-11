@@ -963,6 +963,13 @@ fn block_dominates(idom: &HashMap<BlockId, BlockId>, a: BlockId, mut b: BlockId,
 /// local, stored, pushed, returned, captured, passed elsewhere or read in
 /// another block has another use and is kept. Off when the function may not
 /// call release helpers (`closure_box_releases`: the JIT sandbox).
+///
+/// Ownership is decided at CREATION: right after the box is made (after the
+/// `BoxFloat`, or after the call that answered it) `rt_float_unscoped_token`
+/// answers the box itself when no transient scope or session is live, else
+/// 0; the release frees the token. A box made inside a scope may be freed by
+/// that scope's end before the release (a callee can end it) and its address
+/// reused by a live float, which a release-time check cannot tell apart.
 fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
     const ANY_ARITH: [&str; 5] = ["rt_any_add", "rt_any_sub", "rt_any_mul", "rt_any_div", "rt_any_mod"];
     const ANY_NON_RETAINING: [&str; 9] = [
@@ -982,6 +989,16 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
         .map(|f| (f.name.clone(), (f.params.iter().map(|p| p.ty).collect(), f.return_type)))
         .collect();
     for func in functions.iter_mut().filter(|f| f.closure_box_releases) {
+        let has_candidate = func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|inst| match inst {
+            MirInst::Call { target, .. } => {
+                ANY_ARITH.contains(&target.name()) || func.lambda_boundary_facts.contains_key(target.name())
+            }
+            MirInst::MethodCallStatic { func_name, .. } => matches!(func_name.as_str(), "Array.reduce" | "Array.fold"),
+            _ => false,
+        });
+        if !has_candidate {
+            continue;
+        }
         let bindings = ClosureBindings::collect(func);
         let mut defs: HashMap<VReg, usize> = HashMap::new();
         let mut uses: HashMap<VReg, Vec<(usize, usize)>> = HashMap::new();
@@ -1017,7 +1034,9 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                 _ => None,
             }
         };
-        let mut inserts: Vec<(usize, usize, VReg)> = Vec::new();
+        // (block, index of the instruction that makes the box, index of its
+        // last use, box).
+        let mut inserts: Vec<(usize, usize, usize, VReg)> = Vec::new();
         for (bi, block) in func.blocks.iter().enumerate() {
             let consumed_by = |v: VReg, at: usize, unbox_only: bool| -> bool {
                 match &block.instructions[at] {
@@ -1061,7 +1080,7 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                         if let (true, Some(facts), Some(at)) = (own_init, facts, only_use_after(*answer, bi, ii)) {
                             if facts.consumed_params.len() == 2 && facts.fresh_result && consumed_by(*answer, at, false)
                             {
-                                inserts.push((bi, at, *answer));
+                                inserts.push((bi, ii, at, *answer));
                             }
                         }
                     }
@@ -1075,7 +1094,7 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                     if let Some(r) = *dest {
                         if let Some(at) = only_use_after(r, bi, ii) {
                             if consumed_by(r, at, true) {
-                                inserts.push((bi, at, r));
+                                inserts.push((bi, ii, at, r));
                             }
                         }
                     }
@@ -1091,29 +1110,45 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                 for (i, &arg) in args.iter().enumerate().skip(1) {
                     if facts.consumed_params[i - 1] && params[i] == crate::hir::TypeId::ANY && box_only_for(arg, bi, ii)
                     {
-                        inserts.push((bi, ii, arg));
+                        inserts.push((bi, box_floats[&arg].1, ii, arg));
                     }
                 }
                 if let (Some(r), true, true) = (*dest, facts.fresh_result, *ret == crate::hir::TypeId::ANY) {
                     if let Some(at) = only_use_after(r, bi, ii) {
                         if consumed_by(r, at, false) {
-                            inserts.push((bi, at, r));
+                            inserts.push((bi, ii, at, r));
                         }
                     }
                 }
             }
         }
-        // Insert after the use, back to front so indices stay valid.
-        inserts.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
-        for (bi, at, v) in inserts {
-            func.blocks[bi].instructions.insert(
+        // The token right after the box is made, the release of the token
+        // right after the box's only use; back to front so indices stay valid.
+        let mut edits: Vec<(usize, usize, MirInst)> = Vec::new();
+        for (bi, made, at, v) in inserts {
+            let token = func.new_vreg();
+            edits.push((
+                bi,
+                made + 1,
+                MirInst::Call {
+                    dest: Some(token),
+                    target: CallTarget::from_name("rt_float_unscoped_token"),
+                    args: vec![v],
+                },
+            ));
+            edits.push((
+                bi,
                 at + 1,
                 MirInst::Call {
                     dest: None,
                     target: CallTarget::from_name("rt_float_release_fresh"),
-                    args: vec![v],
+                    args: vec![token],
                 },
-            );
+            ));
+        }
+        edits.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+        for (bi, pos, inst) in edits {
+            func.blocks[bi].instructions.insert(pos, inst);
         }
     }
 }
@@ -1971,15 +2006,30 @@ mod tests {
             caller.blocks[1].terminator = Terminator::Return(Some(out));
             let mut functions = vec![lambda.clone(), caller];
             release_direct_lambda_call_boxes(&mut functions);
-            let released: Vec<VReg> = functions[1]
-                .blocks
+            // Each release frees the ownership token taken where its box
+            // was made; map it back to the box.
+            let insts: Vec<&MirInst> = functions[1].blocks.iter().flat_map(|b| b.instructions.iter()).collect();
+            let token_of: HashMap<VReg, VReg> = insts
                 .iter()
-                .flat_map(|b| b.instructions.iter())
                 .filter_map(|inst| match inst {
-                    MirInst::Call { target, args, .. } if target.name() == "rt_float_release_fresh" => Some(args[0]),
+                    MirInst::Call {
+                        dest: Some(t),
+                        target,
+                        args,
+                    } if target.name() == "rt_float_unscoped_token" => Some((*t, args[0])),
                     _ => None,
                 })
                 .collect();
+            let released: Vec<VReg> = insts
+                .iter()
+                .filter_map(|inst| match inst {
+                    MirInst::Call { target, args, .. } if target.name() == "rt_float_release_fresh" => {
+                        Some(token_of[&args[0]])
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(token_of.len(), released.len(), "one token per release");
             (released, bx, res)
         };
         let (released, bx, res) = caller_with_box_in(true);
