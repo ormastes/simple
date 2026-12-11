@@ -1,7 +1,7 @@
 # Perf: native-build of simple_web_html_layout_renderer.spl exceeds 300 s
 
 - Date: 2026-11-16
-- Status: open (2026-12-11 close candidate, see update at end)
+- Status: closed (2026-12-11, see updates at end)
 - Area: compiler / native-build per-file compile time (Rust seed lane)
 
 ## Symptom
@@ -86,3 +86,23 @@ SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NATIVE_FILE_TIMING=1 SIMPLE_CACHE_SCOPE=<fresh
 - Not closed: the CU-015 close gate (`check-bug-close-evidence.shs`) needs a
   reproducer and a prevention `_spec.spl`. A per-file native-build time budget
   spec is the remaining work.
+
+## Close 2026-12-11 — CLOSED with spec evidence
+
+Two specs now exist:
+
+- **Reproducer:** `test/05_perf/compiler/native_build/web_html_layout_renderer_compile_repro_spec.spl`.
+  It runs the record command with the original `--timeout 300` and a fresh
+  cache scope. It asserts that all 7 renderer phases complete with 0 timeouts.
+- **Prevention:** `test/05_perf/compiler/native_build/web_html_layout_renderer_compile_budget_spec.spl`.
+  It asserts that the renderer's summed `[native-file-phase]` compile time stays
+  under 60 s. The link step is excluded.
+
+Both were run with `SIMPLE_NATIVE_BUILD_BIN=<Rust seed> bin/simple test <spec>`
+under `MemoryMax=12G`, using seed sha256 `c51f041049ac5486…`:
+
+| Spec | Result |
+|------|--------|
+| Reproducer | PASS — 3.12 s, 7 phases, 0 timeouts |
+| Prevention | PASS — 4.05 s against the 60 s budget |
+| Prevention, red check (budget set to 1000 ms) | FAIL, as expected |

@@ -1,0 +1,51 @@
+# Prevention for bug native_build_web_html_layout_renderer_over_300s_2026-11-16.
+#
+# Per-file compile-time budget: the Rust-seed native-build compile phases of
+# src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer.spl
+# (parse + pre_hir + hir + mir + mir_qualify + mir_post + codegen, read from
+# SIMPLE_NATIVE_FILE_TIMING=1 `[native-file-phase]` lines) must stay under
+# 60 s. Measured 2026-12-11 on linux aarch64: 11.1 s (was >300 s).
+#
+# The link step is excluded on purpose: this library-only closure leaves
+# rt_cuda_* runtime symbols unresolved, so native-build exits 1 after compiling.
+#
+# Binary: $SIMPLE_NATIVE_BUILD_BIN, else bin/simple (must be the Rust seed).
+# Run from the repo root. A fresh SIMPLE_CACHE_SCOPE forces a real compile of
+# the renderer; a cached reuse prints no phase lines and FAILS (fail closed).
+# Cost: one cold closure build, about 4-5 min on a 20-core host.
+
+use std.spec.*
+use app.io.mod.{shell}
+
+val BUDGET_MS = 60000
+
+# Prints "OK:<renderer compile ms>:<phase lines>:<build rc>" or "ERROR:<reason>".
+val MEASURE = r"""
+B="${SIMPLE_NATIVE_BUILD_BIN:-bin/simple}"
+F=src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer.spl
+[ -x "$B" ] || { echo "ERROR:no native-build binary at $B"; exit 0; }
+[ -f "$F" ] || { echo "ERROR:renderer source missing (run from repo root)"; exit 0; }
+T=$(mktemp -d)
+SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NATIVE_FILE_TIMING=1 SIMPLE_CACHE_SCOPE="renderer-budget-$$-$(date +%s)" \
+  "$B" native-build --source src/lib --entry-closure --entry "$F" --threads 4 --timeout 900 --output "$T/out" > "$T/log" 2>&1
+RC=$?
+awk '/\[native-file-phase\]/ && $NF ~ /\/simple_web_html_layout_renderer\.spl$/ { split($2, a, "="); sub(/s$/, "", a[2]); s += a[2]; n++ } END { printf "OK:%d:%d", s * 1000, n }' "$T/log"
+echo ":$RC"
+rm -rf "$T"
+"""
+
+describe "native-build per-file compile budget: simple_web_html_layout_renderer.spl":
+    it "keeps the renderer's compile phases under 60 s":
+        val result = shell(MEASURE)
+        val out = result.stdout ?? ""
+        val code = result.exit_code
+        val line = out.trim()
+        print "[perf] renderer compile budget: {line} budget_ms={BUDGET_MS} (shell rc={code})"
+        expect(line.starts_with("OK:")).to_equal(true)
+        val parts = line.replace("OK:", "").split(":")
+        expect(parts.len()).to_equal(3)
+        val compile_ms = parts[0].trim().to_i64() ?? -1
+        val phases = parts[1].trim().to_i64() ?? -1
+        expect(phases).to_equal(7)
+        expect(compile_ms).to_be_greater_than(0)
+        expect(compile_ms).to_be_less_than(BUDGET_MS)

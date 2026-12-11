@@ -1,0 +1,58 @@
+# Reproducer for bug native_build_web_html_layout_renderer_over_300s_2026-11-16.
+#
+# The bug: Rust-seed native-build timed out (300 s per-file limit) on
+# src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer.spl.
+# This runs the bug record's command with the ORIGINAL 300 s per-file limit, a
+# fresh SIMPLE_CACHE_SCOPE (the renderer must be compiled, never reused) and
+# SIMPLE_NATIVE_FILE_TIMING=1. It asserts that the renderer finished every
+# compile phase and that no per-file timeout was reported for it.
+#
+# The link step is not judged: this library-only closure leaves rt_cuda_*
+# runtime symbols unresolved, so native-build exits 1 after compiling.
+#
+# Binary: $SIMPLE_NATIVE_BUILD_BIN, else bin/simple (must be the Rust seed,
+# which carries SIMPLE_NATIVE_BUILD_RUST and the per-file phase timer).
+# Run from the repo root. Cost: one cold closure build, about 4-5 min on a
+# 20-core host. Fail closed: a missing binary or no phase lines is a FAIL,
+# never a pass.
+
+use std.spec.*
+use app.io.mod.{shell}
+
+val RENDERER = "src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer.spl"
+
+# Prints "OK:<renderer compile ms>:<phase lines>:<build rc>:<renderer timeouts>"
+# or "ERROR:<reason>".
+val MEASURE = r"""
+B="${SIMPLE_NATIVE_BUILD_BIN:-bin/simple}"
+F=src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer.spl
+[ -x "$B" ] || { echo "ERROR:no native-build binary at $B"; exit 0; }
+[ -f "$F" ] || { echo "ERROR:renderer source missing (run from repo root)"; exit 0; }
+T=$(mktemp -d)
+SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NATIVE_FILE_TIMING=1 SIMPLE_CACHE_SCOPE="renderer-repro-$$-$(date +%s)" \
+  "$B" native-build --source src/lib --entry-closure --entry "$F" --threads 4 --timeout 300 --output "$T/out" > "$T/log" 2>&1
+RC=$?
+TO=$(grep -c 'simple_web_html_layout_renderer.spl: timeout' "$T/log")
+awk '/\[native-file-phase\]/ && $NF ~ /\/simple_web_html_layout_renderer\.spl$/ { split($2, a, "="); sub(/s$/, "", a[2]); s += a[2]; n++ } END { printf "OK:%d:%d", s * 1000, n }' "$T/log"
+echo ":$RC:$TO"
+rm -rf "$T"
+"""
+
+describe "native-build of simple_web_html_layout_renderer.spl (bug reproducer)":
+    it "compiles the renderer within the original 300 s per-file limit":
+        val result = shell(MEASURE)
+        val out = result.stdout ?? ""
+        val code = result.exit_code
+        val line = out.trim()
+        print "[perf] renderer repro: {line} (shell rc={code})"
+        expect(line.starts_with("OK:")).to_equal(true)
+        val parts = line.replace("OK:", "").split(":")
+        expect(parts.len()).to_equal(4)
+        val compile_ms = parts[0].trim().to_i64() ?? -1
+        val phases = parts[1].trim().to_i64() ?? -1
+        val timeouts = parts[3].trim().to_i64() ?? -1
+        # parse, pre_hir, hir, mir, mir_qualify, mir_post, codegen
+        expect(phases).to_equal(7)
+        expect(timeouts).to_equal(0)
+        expect(compile_ms).to_be_greater_than(0)
+        expect(compile_ms).to_be_less_than(300000)
