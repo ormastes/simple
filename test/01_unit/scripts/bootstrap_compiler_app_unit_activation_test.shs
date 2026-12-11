@@ -1,0 +1,34 @@
+#!/bin/sh
+# Verify tool launch, receipt/cache inputs and outer cache options for each
+# supported selector state. No compiler is run.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+. "$repo/scripts/bootstrap/phase-c-backend-commands.shs"
+. "$repo/scripts/bootstrap/bootstrap-cache-lineage.shs"
+. "$repo/scripts/bootstrap/bootstrap-cache-release-vector.shs"
+hash_stream() { sha256sum | cut -d ' ' -f 1; }
+identity() { bootstrap_phase_c_tool_input_identity llvm runtime target source; }
+launch() { sh "$repo/scripts/bootstrap/phase-c-tool-row-exec.shs" "$@"; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
+unset SIMPLE_LIB_UNITS_ACTIVATE SIMPLE_COMPILER_APP_UNITS_ACTIVATE
+legacy=$(identity)
+std=$(SIMPLE_LIB_UNITS_ACTIVATE=1 identity)
+[ "$std" = "$(printf '%s\n' runtime target source llvm SIMPLE_LIB_UNITS_ACTIVATE=1 | hash_stream)" ] || fail 'std-only cache changed'
+for pair in ':1' '1:0' '0:1' '1:true' '1:1 ' '1 :1'; do
+  SIMPLE_LIB_UNITS_ACTIVATE=${pair%:*} SIMPLE_COMPILER_APP_UNITS_ACTIVATE=${pair#*:}
+  export SIMPLE_LIB_UNITS_ACTIVATE SIMPLE_COMPILER_APP_UNITS_ACTIVATE
+  if identity >/dev/null 2>&1; then fail "invalid identity $pair"; fi
+  if launch true >/dev/null 2>&1; then fail "invalid tool launch $pair"; fi
+  if bootstrap_cache_library_unit_options >/dev/null 2>&1; then fail "invalid Stage 3/4 cache options $pair"; fi
+done
+SIMPLE_LIB_UNITS_ACTIVATE=1 SIMPLE_COMPILER_APP_UNITS_ACTIVATE=1
+both=$(identity)
+[ "$both" != "$std" ] && [ "$both" != "$legacy" ] || fail 'combined identity collides'
+[ "$(launch printenv SIMPLE_COMPILER_APP_UNITS_ACTIVATE)" = 1 ] || fail 'tool child lost compiler/app selector'
+combined=$(bootstrap_cache_library_unit_options)
+expected=$(printf '%s\n' lib-units-activate=present:1:1 compiler-app-units-activate=present:1:1)
+[ "$combined" = "$expected" ] || fail 'combined Stage 3/4 cache options differ'
+SIMPLE_COMPILER_APP_UNITS_ACTIVATE=
+[ "$(identity)" = "$std" ] || fail 'empty compiler/app selector changed std-only cache'
+if launch printenv SIMPLE_COMPILER_APP_UNITS_ACTIVATE; then fail 'disabled selector reached the worker'; fi
+echo 'PASS: compiler/app activation distinguishes every supported bootstrap tool and native cache mode'
