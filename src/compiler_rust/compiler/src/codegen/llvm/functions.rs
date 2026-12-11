@@ -82,6 +82,17 @@ fn binop_result_type(
         {
             rhs_ty
         }
+        // `compile_binop` widens an f32 x f64 pair to f64 (`fmix_ext_*`), so
+        // the result is F64 in either operand order, never the left's F32.
+        // BUG-NATIVE-F32-MIXED-ARITH-PRECISION-20261210.
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow
+            if matches!(
+                (lhs_ty, rhs_ty),
+                (Some(TypeId::F32), Some(TypeId::F64)) | (Some(TypeId::F64), Some(TypeId::F32))
+            ) =>
+        {
+            Some(TypeId::F64)
+        }
         BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => Some(TypeId::BOOL),
         BinOp::Is | BinOp::In | BinOp::NotIn => Some(TypeId::BOOL),
         BinOp::And | BinOp::Or | BinOp::AndSuspend | BinOp::OrSuspend => Some(TypeId::BOOL),
@@ -4480,6 +4491,30 @@ mod tests {
     use crate::mir::{CallTarget, LocalKind, MirInst, MirLocal, Terminator, VReg};
     use simple_common::target::{Target, TargetArch, TargetOS};
     use std::collections::HashMap;
+
+    /// BUG-NATIVE-F32-MIXED-ARITH-PRECISION-20261210: `compile_binop` widens an
+    /// f32 x f64 pair to f64 (`fmix_ext_*`), so the vreg type map must record
+    /// F64 for either operand order, not the LEFT operand's F32. Same-width and
+    /// float x int pairs keep their existing types.
+    #[test]
+    fn llvm_binop_result_type_mixed_float_width_is_f64() {
+        use crate::hir::{BinOp, TypeId};
+        let cases = [
+            (TypeId::F32, TypeId::F64, TypeId::F64),
+            (TypeId::F64, TypeId::F32, TypeId::F64),
+            (TypeId::F32, TypeId::F32, TypeId::F32),
+            (TypeId::F32, TypeId::I64, TypeId::F32),
+            (TypeId::I64, TypeId::F32, TypeId::F32),
+        ];
+        for op in [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div, BinOp::Mod, BinOp::Pow] {
+            for (lhs, rhs, want) in cases {
+                let got = binop_result_type(op, Some(lhs), Some(rhs));
+                assert_eq!(got, Some(want), "{op:?} {lhs:?},{rhs:?}");
+            }
+        }
+        let cmp = binop_result_type(BinOp::Lt, Some(TypeId::F32), Some(TypeId::F64));
+        assert_eq!(cmp, Some(TypeId::BOOL));
+    }
 
     /// MIR callers must not silently discard Yield when they bypass fallback selection.
     #[test]
