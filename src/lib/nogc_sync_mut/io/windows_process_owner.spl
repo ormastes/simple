@@ -2,12 +2,14 @@
 # Ownership is represented by a nonreused slot, not an OS PID. Copied leases
 # refer to the same slot, so collecting one invalidates every copy before handles
 # can be recycled. This owner is single-threaded and bounded to 100000 starts.
-use std.nogc_sync_mut.io.windows_process_owner_abi.{GlobalMemoryStatusEx, HeapFree, rt_host_memory_headroom_bytes_v1, CreateProcessW, CreateProcessAsUserW, GetTokenInformation, CreateJobObjectW, SetInformationJobObject, AssignProcessToJobObject, ResumeThread, WaitForSingleObject, TerminateJobObject, TerminateProcess, CloseHandle, GetExitCodeProcess, QueryInformationJobObject, GetTickCount64, Sleep, CreateFileW, InitializeProcThreadAttributeList, UpdateProcThreadAttribute, DeleteProcThreadAttributeList, GetLastError}
+use std.nogc_sync_mut.io.windows_process_owner_abi.{GlobalMemoryStatusEx, HeapFree, CreateProcessW, CreateProcessAsUserW, GetTokenInformation, CreateJobObjectW, SetInformationJobObject, AssignProcessToJobObject, ResumeThread, WaitForSingleObject, TerminateJobObject, TerminateProcess, CloseHandle, GetExitCodeProcess, QueryInformationJobObject, GetTickCount64, Sleep, CreateFileW, InitializeProcThreadAttributeList, UpdateProcThreadAttribute, DeleteProcThreadAttributeList, GetLastError}
 use std.nogc_sync_mut.io.windows_process_owner_abi.{GetFileInformationByHandleEx, ReadFile, BCryptOpenAlgorithmProvider, BCryptCreateHash, BCryptHashData, BCryptFinishHash, BCryptDestroyHash, BCryptCloseAlgorithmProvider}
 use std.nogc_sync_mut.io.windows_process_owner_abi.{windows_abi_pointer_bytes, windows_abi_pointer_bits, windows_abi_size_t_max, windows_abi_read_ptr, windows_abi_write_ptr, windows_abi_handle_is_invalid, windows_abi_get_process_heap, windows_abi_heap_alloc, windows_abi_heap_free, windows_abi_update_proc_thread_attribute, windows_abi_security_attributes_size, windows_abi_security_attributes_inherit_offset, windows_abi_startupinfo_flags_offset, windows_abi_startupinfo_std_input_offset, windows_abi_startupinfo_std_output_offset, windows_abi_startupinfo_std_error_offset, windows_abi_startupinfoex_size, windows_abi_startupinfoex_attr_list_offset, windows_abi_process_info_size, windows_abi_process_info_process_offset, windows_abi_process_info_thread_offset, windows_abi_process_info_pid_offset, windows_abi_job_extended_limit_size, windows_abi_job_limit_flags_offset, windows_abi_job_active_limit_offset, windows_abi_job_memory_limit_offset, windows_abi_job_peak_memory_offset, windows_abi_job_basic_accounting_size, windows_abi_file_attribute_tag_info_size}
 use std.nogc_sync_mut.io.volatile_ops.{volatile_write_u16, volatile_write_u32, volatile_write_u64, volatile_read_u8, volatile_read_u32, volatile_read_u64}
 use std.nogc_sync_mut.io.windows_process_text.{windows_process_wide_linear_v1, windows_process_quote_arg_linear_v1}
 pub use std.nogc_sync_mut.io.windows_process_text.{windows_process_path_valid_v1}
+pub use std.nogc_sync_mut.sosix.windows_memory_v1.{windows_available_memory_headroom_v1, windows_capacity_headroom_v1,
+    windows_headroom_from_snapshot_v1}
 
 struct WindowsProcessInputV1:
     path: text
@@ -67,27 +69,7 @@ struct WindowsProcessStateV1:
 
 var _windows_process_slots_v1: [WindowsProcessStateV1] = []
 
-# MEMORYSTATUSEX is 64 bytes on Win64; physical and commit headroom are
-# distinct. JobObject memory limits account committed bytes.
-# Only the registered runtime provider (GlobalMemoryStatusEx, min of free
-# physical and free commit) is used. The former raw kernel32 fallback hard-aborts
-# under the seed interpreter (unresolved extern) and re-ran the same failing
-# query natively, so a zero snapshot now fails closed with Err.
-fn windows_headroom_from_snapshot_v1(bytes: i64) -> Result<i64, text>:
-    if bytes > 0: return Ok(bytes)
-    Err("Windows available memory snapshot unavailable")
-
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in windows_available_memory_headroom_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn windows_available_memory_headroom_v1() -> Result<i64, text>:
-    var bytes: i64 = 0
-    unsafe(capabilities: [ffi]):
-        bytes = rt_host_memory_headroom_bytes_v1()
-    windows_headroom_from_snapshot_v1(bytes)
-
-fn windows_capacity_headroom_v1(physical_bytes: i64, commit_bytes: i64) -> i64:
-    if physical_bytes < 0 or commit_bytes < 0: return 0
-    if physical_bytes < commit_bytes: return physical_bytes
-    commit_bytes
+# Memory headroom snapshot: owned by sosix/windows_memory_v1 (moved 2026-12-11).
 
 # Microsoft CRT argv decoding: quote each argument, double a run of backslashes
 # before a quote, and double trailing backslashes before the closing quote.
@@ -760,5 +742,4 @@ fn windows_process_memory_limit_v1(lease: WindowsProcessLeaseV1) -> Result<i64, 
 export windows_process_start_with_memory_v1, windows_process_peak_memory_v1
 export windows_process_memory_limit_v1
 export WindowsProcessAdmissionV1, windows_process_admit_v1, windows_process_admit_with_reserve_v1
-export windows_available_memory_headroom_v1, windows_capacity_headroom_v1, windows_headroom_from_snapshot_v1
 export WindowsProcessContainExtrasV1, windows_process_admit_contained_v1
