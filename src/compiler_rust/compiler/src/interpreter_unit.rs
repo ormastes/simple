@@ -135,7 +135,27 @@ pub(crate) fn is_unit_type(type_name: &str) -> bool {
         return true;
     }
     // Check if it's a compound unit (like "velocity", "acceleration")
-    COMPOUND_UNIT_DIMENSIONS.with(|cell| cell.borrow().contains_key(type_name))
+    if COMPOUND_UNIT_DIMENSIONS.with(|cell| cell.borrow().contains_key(type_name)) {
+        return true;
+    }
+    // Standalone `unit Name: T` / numeric newtypes lowered to a one-field
+    // `value` record class (including owner-mangled collision identities).
+    RECORD_UNIT_CLASSES.with(|cell| cell.borrow().iter().any(|n| record_unit_name_matches(n, type_name)))
+}
+
+fn record_unit_name_matches(class_name: &str, expected_type: &str) -> bool {
+    class_name == expected_type
+        || class_name.ends_with(&format!("__{expected_type}"))
+        || class_name.rsplit('.').next() == Some(expected_type)
+}
+
+fn record_unit_class_of(value: &Value) -> Option<&str> {
+    let class_name = match value {
+        Value::Object { class, fields } if fields.len() == 1 && fields.contains_key("value") => class.as_str(),
+        Value::ClassInstance(inst) if inst.with_fields(|f| f.len() == 1 && f.contains_key("value")) => inst.class(),
+        _ => return None,
+    };
+    is_record_unit_class(class_name).then_some(class_name)
 }
 
 /// Validate that a value matches a unit type annotation
@@ -189,6 +209,12 @@ pub(crate) fn validate_unit_type(value: &Value, expected_type: &str) -> Result<(
                 expected_type, suffix, actual_family
             ))
         }
+        v if record_unit_class_of(v).is_some_and(|c| record_unit_name_matches(c, expected_type)) => Ok(()),
+        v if record_unit_class_of(v).is_some() => Err(format!(
+            "expected unit type '{}', got '{}'",
+            expected_type,
+            record_unit_class_of(v).unwrap_or("<unknown>")
+        )),
         _ => Err(format!(
             "expected unit type '{}', got non-unit value of type '{}'",
             expected_type,
@@ -825,6 +851,21 @@ mod standalone_unit_ctor_tests {
     #[test]
     fn non_unit_name_is_not_a_standalone_unit() {
         assert!(standalone_unit_suffix("NotAUnitName").is_none());
+    }
+
+    #[test]
+    fn record_unit_is_a_unit_type_and_rejects_bool() {
+        register_record_unit_class("Count");
+        assert!(is_unit_type("Count"));
+        let mut fields = std::collections::HashMap::new();
+        fields.insert("value".to_string(), Value::Int(5));
+        let count = Value::Object {
+            class: "Count".to_string(),
+            fields: std::sync::Arc::new(fields),
+        };
+        assert!(validate_unit_type(&count, "Count").is_ok());
+        let err = validate_unit_type(&Value::Bool(false), "Count").unwrap_err();
+        assert_eq!(err, "expected unit type 'Count', got non-unit value of type 'bool'");
     }
 
     #[test]
