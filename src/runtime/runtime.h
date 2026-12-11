@@ -949,6 +949,7 @@ int8_t   rt_typed_words_i64_set(SplArray* array, int64_t idx, int64_t value);
 void     rt_typed_words_byte_write_trap(void);
 void     rt_trap_index_oob(int64_t array, int64_t index);
 void     rt_trap_div_zero(int64_t is_modulo);
+void     rt_trap_negative_exponent(void);
 /* Packed [f64] lane (raw doubles in `data`); see runtime_native.c. */
 double   rt_typed_f64_at(SplArray* array, int64_t idx);
 int8_t   rt_typed_f64_set(SplArray* array, int64_t idx, double value);
@@ -1106,6 +1107,7 @@ int64_t  rt_string_join(int64_t array, int64_t separator);
 int8_t   rt_contains(int64_t collection, int64_t value);
 int64_t  rt_unwrap_or_self(int64_t value);
 int64_t  rt_option_float_bits(int64_t value);
+int64_t  rt_option_float_tagged(int64_t value);
 int64_t  rt_option_float_tag(int64_t value);
 int64_t  rt_option_float_pack(int64_t cached, int64_t tag, double value);
 int64_t  rt_unwrap_or_value(int64_t value, int64_t default_val);

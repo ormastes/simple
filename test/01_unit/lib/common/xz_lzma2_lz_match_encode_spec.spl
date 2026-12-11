@@ -1,0 +1,109 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# Bug: doc/08_tracking/bug/lzma_full_range_model_deferred_2026-06-15.md
+# General LZ match-finder in the pure-Simple LZMA2 encoder: every input must
+# round-trip byte-identical through the existing pure-Simple decoder, and
+# repetitive text must actually compress (the old encoder emitted it raw).
+
+use std.spec.{describe, it, expect}
+use std.common.compress.{CompressionCodec, default_compression_options}
+use std.common.compress.lzma2.{lzma2_compress_xz, lzma2_decompress_xz}
+use std.common.compress.lzma2_encoder.{_encode_lzma2_payload}
+use std.common.compress.lzma2_chunk_decoder.{_encode_lzma2_uncompressed_payload}
+
+fn _lcg_bytes(size: i64, seed_in: i64) -> [u8]:
+    var out: [u8] = []
+    var seed = seed_in
+    while out.len() < size:
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        out.push(((seed / 65536) % 256).to_u8())
+    out
+
+fn _word_text(size: i64) -> [u8]:
+    val words = ["the ", "quick ", "brown ", "fox ", "jumps ", "over ", "lazy ", "dog ", "and ", "compression ", "matches ", "\n"]
+    var out: [u8] = []
+    var seed = 12345
+    while out.len() < size:
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        val w = words[(seed / 65536) % words.len()]
+        for b in w.bytes():
+            if out.len() < size:
+                out.push(b)
+    out
+
+fn _mixed_runs(size: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while out.len() < size:
+        val run = (i * 7) % 40 + 1
+        var k = 0
+        while k < run and out.len() < size:
+            out.push(((i * 37) % 251).to_u8())
+            k = k + 1
+        i = i + 1
+    out
+
+fn _structured_binary(size: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while out.len() < size:
+        out.push(((i * i) % 256).to_u8())
+        out.push((i % 13).to_u8())
+        out.push(0u8)
+        out.push(((i / 16) % 256).to_u8())
+        i = i + 1
+    out
+
+fn _roundtrip(input: [u8]) -> [u8]:
+    val encoded = lzma2_compress_xz(input, default_compression_options(CompressionCodec.lzma2))
+    match lzma2_decompress_xz(encoded):
+        case Ok(decoded): decoded
+        case Err(_): [0xEEu8, 0xEEu8]
+
+describe "LZMA2 encoder general match finder":
+    it "round-trips empty, 1-byte and 3-byte inputs":
+        expect(_roundtrip([])).to_equal([])
+        expect(_roundtrip([0x41u8])).to_equal([0x41u8])
+        expect(_roundtrip([1u8, 2u8, 1u8])).to_equal([1u8, 2u8, 1u8])
+
+    it "compresses repetitive text well below the raw-chunk size and round-trips":
+        val input = _word_text(4000)
+        val raw = _encode_lzma2_uncompressed_payload(input)
+        val payload = _encode_lzma2_payload(input)
+        # Before: the encoder fell back to a raw chunk (input + 3 bytes header + end).
+        expect(raw.len()).to_equal(4004)
+        expect(payload.len() * 3 < raw.len()).to_equal(true)
+        expect(payload[0]).to_equal(0xE0u8)
+        expect(_roundtrip(input)).to_equal(input)
+
+    it "round-trips structured binary and mixed-length runs":
+        val bin = _structured_binary(3000)
+        expect(_roundtrip(bin)).to_equal(bin)
+        val runs = _mixed_runs(5000)
+        expect(_roundtrip(runs)).to_equal(runs)
+        expect(_encode_lzma2_payload(runs).len() < runs.len() / 4).to_equal(true)
+
+    it "round-trips random bytes without expanding past the raw fallback":
+        val input = _lcg_bytes(3000, 777)
+        val raw = _encode_lzma2_uncompressed_payload(input)
+        expect(_encode_lzma2_payload(input).len() <= raw.len()).to_equal(true)
+        expect(_roundtrip(input)).to_equal(input)
+
+    it "codes long distances through the direct and align bits":
+        # A 20000-byte random block repeated: distances ~20000 use pos slots
+        # >= 14 (direct bits + 4 align bits).
+        val block = _lcg_bytes(20000, 4242)
+        var input: [u8] = []
+        for b in block:
+            input.push(b)
+        for b in block:
+            input.push(b)
+        val payload = _encode_lzma2_payload(input)
+        expect(payload.len() < 21000).to_equal(true)
+        expect(_roundtrip(input)).to_equal(input)
+
+    it "round-trips text spanning more than one 64 KiB block":
+        val input = _word_text(70000)
+        val encoded = lzma2_compress_xz(input, default_compression_options(CompressionCodec.lzma2))
+        expect(encoded.len() < 70000 / 4).to_equal(true)
+        expect(_roundtrip(input)).to_equal(input)

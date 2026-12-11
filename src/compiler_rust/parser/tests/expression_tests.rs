@@ -599,22 +599,15 @@ fn test_lambda_capture_all_star() {
 }
 
 #[test]
-fn test_lambda_capture_all_empty_colon() {
-    // `\: expr` - lambda with empty colon (also captures all)
-    let module = parse("\\: 42").unwrap();
-    assert_eq!(module.items.len(), 1);
-    if let Node::Expression(Expr::Lambda {
-        params,
-        capture_all,
-        body,
-        ..
-    }) = &module.items[0]
-    {
-        assert_eq!(params.len(), 0);
-        assert_eq!(*capture_all, true);
-        assert!(matches!(**body, Expr::Integer(42)));
-    } else {
-        panic!("Expected Lambda expression with capture-all");
+fn test_empty_lambda_spellings_infer_captures() {
+    for source in [r"\: used", r"\(): used"] {
+        let module = parse(source).unwrap();
+        let [Node::Expression(Expr::Lambda { params, capture_all, body, .. })] = module.items.as_slice() else {
+            panic!("expected lambda for {source}");
+        };
+        assert!(params.is_empty(), "{source}");
+        assert!(!capture_all, "{source} must infer captures from its body");
+        assert!(matches!(body.as_ref(), Expr::Identifier(name) if name == "used"));
     }
 }
 

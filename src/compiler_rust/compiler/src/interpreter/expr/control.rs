@@ -555,6 +555,28 @@ fn collect_free_vars(expr: &Expr) -> HashSet<String> {
     vars
 }
 
+#[cfg(test)]
+#[test]
+fn macro_free_variables_exclude_quoted_and_ignored_arguments() {
+    use simple_parser::ast::MacroArg;
+
+    for (name, count, expected) in [
+        ("stringify", 1, &[][..]),
+        ("dbg", 2, &["x"][..]),
+        ("assert_eq", 1, &[][..]),
+        ("assert_unit", 3, &["x", "y"][..]),
+        ("vec", 3, &["x", "y", "z"][..]),
+    ] {
+        let args = ["x", "y", "z"][..count]
+            .iter()
+            .map(|name| MacroArg::Expr(Expr::Identifier((*name).into())))
+            .collect();
+        let actual = collect_free_vars(&Expr::MacroInvocation { name: name.into(), args });
+        let expected: HashSet<String> = expected.iter().map(|name| (*name).into()).collect();
+        assert_eq!(actual, expected, "{name}");
+    }
+}
+
 /// Collect the names an outer frame must capture for a lambda body.
 ///
 /// The lambda's own parameters are lexical bindings, not free reads.  Seeding
@@ -793,6 +815,14 @@ fn collect_free_vars_stmt(stmt: &Node, bound: &mut Vec<String>, vars: &mut HashS
 /// Recursively walk the expression tree and collect free identifier names.
 fn collect_free_vars_recursive(expr: &Expr, bound: &mut Vec<String>, vars: &mut HashSet<String>) {
     match expr {
+        Expr::MacroInvocation { name, args } => {
+            for simple_parser::ast::MacroArg::Expr(arg) in crate::r#macro::macro_value_args(name, args) {
+                collect_free_vars_recursive(arg, bound, vars);
+            }
+        }
+        Expr::BlockExpr { kind, payload } => {
+            crate::blocks::visit_block_free_names(kind, payload, |name| note_free_var(name, bound, vars));
+        }
         Expr::Identifier(name) => {
             note_free_var(name, bound, vars);
         }
@@ -973,6 +1003,19 @@ fn collect_free_vars_recursive(expr: &Expr, bound: &mut Vec<String>, vars: &mut 
             collect_free_vars_recursive(target, bound, vars);
             for arg in args {
                 collect_free_vars_recursive(&arg.value, bound, vars);
+            }
+        }
+        Expr::I18nTemplate { args, parts, .. } => {
+            for (_, value) in args {
+                collect_free_vars_recursive(value, bound, vars);
+            }
+            for part in parts {
+                if let FStringPart::Expr(expr) | FStringPart::ExprWithFormat(expr, _) = part {
+                    // Bare identifiers name placeholders, while complex expressions run inline.
+                    if !matches!(expr, Expr::Identifier(_)) {
+                        collect_free_vars_recursive(expr, bound, vars);
+                    }
+                }
             }
         }
         Expr::FString { parts, .. } => {

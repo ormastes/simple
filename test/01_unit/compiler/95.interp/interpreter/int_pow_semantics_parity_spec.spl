@@ -1,0 +1,99 @@
+# Regression for BUG-INT-POW-NARROW-WIDTH-NO-WRAP-20261209 (P3) and
+# BUG-INT-POW-NEGATIVE-EXPONENT-LANES-DIFFER-20261209 (P3).
+#
+# Integer `**` on narrow operands (`u8`/`u16`/`u32`/`i32`) wraps to the declared
+# width on every lane (`ipu8(2, 8)` and `ipu8(16, 2)` are `0`). A negative
+# integer exponent is a runtime error (`negative exponent not supported for
+# integers`, exit 1) on the interpreter, const-eval, Cranelift and LLVM; float
+# bases still allow negative exponents (`2.0 ** -1.0 == 0.5`).
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{env_get, env_set, file_write, file_exists}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io_runtime.{dir_create_all}
+use app.io.process_ops.{process_run_timeout}
+
+fn binary() -> text:
+    val env_bin = env_get("SIMPLE_BINARY") ?? ""
+    if env_bin != "": return env_bin
+    if file_exists("bin/simple.exe"): "bin/simple.exe" else: "bin/simple"
+
+fn work_dir() -> text:
+    val dir = get_temp_dir().replace("\\", "/") + "/sub1_lane5_int_pow"
+    expect(dir_create_all(dir)).to_equal(true)
+    dir
+
+fn run_mode(name: text, source: text, mode: text) -> (text, text, i64):
+    val path = work_dir() + "/" + name + "_" + mode + ".spl"
+    val _w = write_file(path, source)
+    env_set("SIMPLE_EXECUTION_MODE", mode)
+    if mode == "jit":
+        env_set("SIMPLE_JIT_STRICT", "1")
+    env_set("SIMPLE_RUST_SEED_WARNING", "0")
+    env_set("SIMPLE_TIMEOUT_SECONDS", "0")
+    process_run_timeout(binary(), ["run", path], 300000)
+
+fn ipu8(b: u8, e: u8) -> u8:
+    b ** e
+
+fn ipi32(b: i32, e: i32) -> i32:
+    b ** e
+
+describe "integer ** width wrap and negative exponent parity":
+    it "interpreter: u8 and i32 ** wrap at their declared width":
+        expect(ipu8(2, 8)).to_equal(0)
+        expect(ipu8(16, 2)).to_equal(0)
+        expect(ipu8(3, 4)).to_equal(81)
+        expect(ipi32(65536, 2)).to_equal(0)
+        expect(ipi32(46341, 2)).to_equal(-2147479015)
+        expect(ipi32(-3, 3)).to_equal(-27)
+
+    it "JIT: u8/u16/u32/i32 ** wraps at the operand width like the interpreter":
+        step("Run narrow ** cases under strict JIT and compare stdout")
+        val src = """fn ipu8(b: u8, e: u8) -> u8:
+    b ** e
+fn ipi32(b: i32, e: i32) -> i32:
+    b ** e
+fn ipu16(b: u16, e: u16) -> u16:
+    b ** e
+fn ipu32(b: u32, e: u32) -> u32:
+    b ** e
+fn main():
+    print "u8={ipu8(2, 8)} {ipu8(16, 2)}"
+    print "i32={ipi32(65536, 2)} {ipi32(46341, 2)}"
+    print "u16={ipu16(256, 2)} u32={ipu32(65536, 2)}"
+    val a: u8 = 2
+    val b: u8 = 8
+    val c = a ** b
+    print "local={c} {x_wide()}"
+fn x_wide() -> i64:
+    3i64 ** 41
+"""
+        val (out, err, rc) = run_mode("narrow", src, "jit")
+        expect(rc).to_equal(0)
+        expect(err).to_equal("")
+        expect(out.trim()).to_equal("u8=0 0\ni32=0 -2147479015\nu16=0 u32=0\nlocal=0 -420491770248316829")
+
+    it "interpreter and JIT both reject a negative integer exponent with exit 1":
+        step("Run 2 ** -1 in interpret mode and strict JIT mode")
+        val src = """fn ip(b: i64, e: i64) -> i64:
+    b ** e
+fn main():
+    print "{ip(2, -1)}"
+"""
+        val (iout, ierr, irc) = run_mode("neg", src, "interpret")
+        expect(irc).to_equal(1)
+        expect(ierr.contains("negative exponent not supported for integers")).to_equal(true)
+        val (jout, jerr, jrc) = run_mode("neg", src, "jit")
+        expect(jrc).to_equal(1)
+        expect(jerr.contains("negative exponent not supported for integers")).to_equal(true)
+        expect(jout.contains("NO-TRAP")).to_equal(false)
+
+    it "float ** still accepts negative exponents on both lanes":
+        expect(2.0 ** -1.0).to_equal(0.5)
+        val (out, err, rc) = run_mode("float_neg", """fn main():
+    print "{2.0 ** -1.0}"
+""", "jit")
+        expect(rc).to_equal(0)
+        expect(err).to_equal("")
+        expect(out.trim()).to_equal("0.5")

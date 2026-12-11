@@ -240,6 +240,13 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                         // The JIT's zero-divisor check, a cold-branch symbol.
                         names.insert("rt_trap_div_zero".to_string());
                     }
+                    MirInst::BinOp {
+                        op: crate::hir::BinOp::Pow,
+                        ..
+                    } => {
+                        // The integer `**` negative-exponent check.
+                        names.insert("rt_trap_negative_exponent".to_string());
+                    }
                     MirInst::IndexSet { .. } => {
                         names.insert("rt_index_set".to_string());
                     }
@@ -815,6 +822,7 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_enum_new"
             | "rt_enum_new_none"
             | "rt_enum_register_name"
+            | "rt_enum_register_raw_f64_payload"
             | "rt_enum_discriminant"
             | "rt_enum_id"
             | "rt_enum_payload"

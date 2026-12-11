@@ -2617,6 +2617,17 @@ pub extern "C" fn rt_trap_div_zero(is_modulo: i64) {
     std::process::exit(1);
 }
 
+/// Cold-branch entry for the JIT's and AOT backends' integer `**`: a negative
+/// exponent is a runtime error with the interpreter's report and exit 1.
+/// Compiled code used to run an empty loop and answer 1.
+/// Bug: doc/08_tracking/bug/int_pow_negative_exponent_lanes_differ_2026-12-09.md
+#[no_mangle]
+pub extern "C" fn rt_trap_negative_exponent() {
+    crate::sandbox_exit::before_fatal();
+    eprintln!("error: semantic: invalid operation: negative exponent not supported for integers");
+    std::process::exit(1);
+}
+
 /// Write a u32 element into a `[u32]`-style runtime array without generic index dispatch.
 #[no_mangle]
 pub extern "C" fn rt_typed_words_u32_set(array: RuntimeValue, index: i64, value: i64) -> bool {

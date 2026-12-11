@@ -261,7 +261,7 @@ const LANGUAGE_RUNTIME: &[&str] = &[
     "rt_dict_entries", "rt_dict_free", "rt_dict_get", "rt_dict_get_i64_raw", "rt_dict_insert", "rt_dict_keys",
     "rt_dict_len", "rt_dict_new", "rt_dict_remove", "rt_dict_set", "rt_dict_set_i64_raw", "rt_dict_values",
     "rt_enum_check_discriminant", "rt_enum_check_variant", "rt_enum_discriminant", "rt_enum_id", "rt_enum_new",
-    "rt_enum_new_none", "rt_enum_payload", "rt_enum_register_name", "rt_enum_register_renderer", "rt_find", "rt_for_iterable", "rt_hash_text",
+    "rt_enum_new_none", "rt_enum_payload", "rt_enum_register_name", "rt_enum_register_raw_f64_payload", "rt_enum_register_renderer", "rt_find", "rt_for_iterable", "rt_hash_text",
     "rt_i64_to_hex", "rt_index_get", "rt_index_set", "rt_is_none", "rt_is_present", "rt_is_some", "rt_len", "rt_map",
     "rt_math_abs", "rt_math_acos", "rt_math_asin", "rt_math_atan", "rt_math_atan2", "rt_math_cbrt", "rt_math_ceil",
     "rt_math_clamp", "rt_math_cos", "rt_math_cosh", "rt_math_exp", "rt_math_floor", "rt_math_fma", "rt_math_gcd",
@@ -269,7 +269,7 @@ const LANGUAGE_RUNTIME: &[&str] = &[
     "rt_math_log10", "rt_math_log2", "rt_math_max", "rt_math_min", "rt_math_nan", "rt_math_pow", "rt_math_round",
     "rt_math_sin", "rt_math_sinh", "rt_math_sqrt", "rt_math_tan", "rt_math_tanh", "rt_math_trunc", "rt_native_cmp",
     "rt_native_eq", "rt_native_neq", "rt_opt_bool_to_string", "rt_opt_f64_to_string", "rt_opt_f64_value_to_string",
-    "rt_opt_i64_to_string", "rt_option_float_bits", "rt_option_float_pack", "rt_option_float_tag", "rt_option_map",
+    "rt_opt_i64_to_string", "rt_option_float_bits", "rt_option_float_pack", "rt_option_float_tag", "rt_option_float_tagged", "rt_option_map",
     "rt_opt_value_to_string", "rt_pool_safepoint", "rt_range_inclusive", "rt_raw_i64_to_string", "rt_slice",
     "rt_slice_text_bytes", "rt_string_builder_finish", "rt_string_builder_free", "rt_string_builder_len",
     "rt_string_builder_new", "rt_string_builder_push", "rt_string_byte_at", "rt_string_bytes", "rt_string_capitalize",
@@ -291,7 +291,7 @@ const LANGUAGE_RUNTIME: &[&str] = &[
     // Declared for every module with an indexed read or an integer `/`, `%`;
     // sandboxed code never calls them (codegen keeps its trap-code guards
     // there) and both leave through `sandbox_exit::before_fatal`.
-    "rt_trap_div_zero", "rt_trap_index_oob",
+    "rt_trap_div_zero", "rt_trap_index_oob", "rt_trap_negative_exponent",
     "rt_try_is_absent", "rt_tuple_free", "rt_tuple_get", "rt_tuple_len", "rt_tuple_new", "rt_tuple_set",
     "rt_typed_bytes_u8_push", "rt_typed_f64_at", "rt_typed_f64_push", "rt_typed_f64_set",
     "rt_typed_f64_store_type_trap", "rt_typed_words_i64_at", "rt_typed_words_i64_push", "rt_typed_words_i64_set",

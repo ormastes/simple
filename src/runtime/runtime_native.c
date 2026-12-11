@@ -6539,6 +6539,7 @@ typedef struct RtEnumNameSlot {
     _Atomic(const uint8_t*) name;
     int64_t len;
     int64_t arity;
+    _Atomic int raw_f64;           /* non-generic single-f64 payload holds raw IEEE-754 bits */
 } RtEnumNameSlot;
 SPL_BSS_SECTION("spl_enum_names") static RtEnumNameSlot rt_enum_name_slots[RT_ENUM_NAME_SLOTS];
 
@@ -6573,6 +6574,15 @@ void rt_enum_register_name(int32_t enum_id, int32_t discriminant, const uint8_t*
     slot->arity = arity;
     atomic_compare_exchange_strong_explicit(&slot->name, &expected, name,
         memory_order_release, memory_order_relaxed);
+}
+
+/* Twin of rt_enum_register_raw_f64_payload in
+ * src/compiler_rust/runtime/src/value/objects.rs: non-generic single-f64
+ * variants store verbatim IEEE-754 bits rather than a tagged RuntimeValue. */
+void rt_enum_register_raw_f64_payload(int32_t enum_id, int32_t discriminant) {
+    uint64_t key = (((uint64_t)(uint32_t)enum_id << 32) | (uint32_t)discriminant) + 1;
+    RtEnumNameSlot* slot = rt_enum_name_find(key, 1);
+    if (slot) atomic_store_explicit(&slot->raw_f64, 1, memory_order_relaxed);
 }
 
 /* User-enum render functions, registered by codegen at the cold render
@@ -6677,6 +6687,11 @@ static int64_t rt_core_format_enum(RtCoreEnum* e, int64_t value) {
     RtCoreArray* items = slot->arity > 1 ? rt_core_array_ptr((SplArray*)(uintptr_t)e->payload) : NULL;
     if (items) {
         rt_core_push_array_elements(sb, items);
+    } else if (slot->arity == 1 && atomic_load_explicit(&slot->raw_f64, memory_order_relaxed)) {
+        uint64_t bits = (uint64_t)e->payload;
+        double f;
+        memcpy(&f, &bits, sizeof(f));
+        rt_string_builder_push(sb, rt_raw_f64_to_string(f));
     } else {
         rt_string_builder_push(sb, rt_to_string(e->payload));
     }
@@ -7116,9 +7131,33 @@ static int rt_core_enum_eq(
     RtCoreEnum* right,
     RtCoreEqPair* visited,
     size_t visited_len) {
-    return left && right && left->enum_id == right->enum_id &&
-        left->discriminant == right->discriminant &&
-        rt_core_value_eq_inner(left->payload, right->payload, visited, visited_len);
+    if (!left || !right || left->enum_id != right->enum_id ||
+        left->discriminant != right->discriminant) {
+        return 0;
+    }
+    /* Canonical Option (enum_id 1), positional Some = 0: a generic/untyped
+     * producer stores a tagged float payload while an explicit typed `Some(x)`
+     * stores raw IEEE-754 bits. Compare both as floats (IEEE `==`) so
+     * `-0.0 == 0.0` is true and `NaN == NaN` is false. Rust twin:
+     * value/sffi/equality.rs heap_value_eq. */
+    if (left->enum_id == 1u && left->discriminant == 0 &&
+        (rt_core_is_float(left->payload) || rt_core_is_float(right->payload))) {
+        RtCoreFloat* lf = rt_core_as_heap_float(left->payload);
+        RtCoreFloat* rf = rt_core_as_heap_float(right->payload);
+        double l, r;
+        if (lf) {
+            l = lf->value;
+        } else {
+            memcpy(&l, &left->payload, sizeof(l));
+        }
+        if (rf) {
+            r = rf->value;
+        } else {
+            memcpy(&r, &right->payload, sizeof(r));
+        }
+        return l == r;
+    }
+    return rt_core_value_eq_inner(left->payload, right->payload, visited, visited_len);
 }
 
 /* Equality for everything that is not an array/enum (identity, float, wide
@@ -8460,6 +8499,45 @@ int64_t rt_option_float_bits(int64_t value) {
     int64_t bits;
     memcpy(&bits, &out, sizeof(bits));
     return bits;
+}
+
+/* Normalize a PRESENT float optional (`f64?` / `f32?` / `Option<f64>`) or an
+ * erased numeric operand to a tagged float RuntimeValue for equality: an
+ * explicit typed `Some(x)` holds raw IEEE-754 bits, while a flat optional is
+ * already a tagged float. Callers must have checked presence (`!rt_is_none`).
+ * Twin of rt_option_float_tagged in the Rust runtime (value/objects.rs).
+ * jit_f64_list_get_some_compare_false_2026-12-09 */
+int64_t rt_option_float_tagged(int64_t value) {
+    if (rt_core_is_float(value)) return value;
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (e) {
+        if (e->enum_id != RT_OPTION_ENUM_ID) return value;
+        /* Only a registered HeapFloat is a boxed payload: raw IEEE bits (e.g.
+         * 0.1) can carry TAG_FLOAT in their low 3 bits and must be re-boxed
+         * losslessly, never read through the inline float mask. */
+        if (rt_core_as_heap_float(e->payload)) return e->payload;
+        uint32_t ik = spl_core_heap_int_kind(e->payload);
+        if (ik) {
+            uint64_t bits;
+            int is_u64;
+            if (spl_core_int_operand(e->payload, ik, &bits, &is_u64)) {
+                return rt_value_float(is_u64 ? (double)bits : (double)(int64_t)bits);
+            }
+        }
+        double d;
+        memcpy(&d, &e->payload, sizeof(d));
+        return rt_value_float(d);
+    }
+    uint32_t ik = spl_core_heap_int_kind(value);
+    if (ik) {
+        uint64_t bits;
+        int is_u64;
+        if (spl_core_int_operand(value, ik, &bits, &is_u64)) {
+            return rt_value_float(is_u64 ? (double)bits : (double)(int64_t)bits);
+        }
+    }
+    if (rt_core_is_int(value)) return rt_value_float((double)rt_core_as_int(value));
+    return value;
 }
 
 int8_t rt_is_none(int64_t value);
@@ -14505,6 +14583,14 @@ void rt_trap_div_zero(int64_t is_modulo) {
     } else {
         fprintf(stderr, "error[E2001]: division by zero\n  = help: check the divisor before dividing\n");
     }
+    exit(1);
+}
+
+/* Cold-branch entry for integer `**` with a negative exponent: same report and
+ * exit status as the interpreter and the Rust twin (value/collections.rs).
+ * Bug: doc/08_tracking/bug/int_pow_negative_exponent_lanes_differ_2026-12-09.md */
+void rt_trap_negative_exponent(void) {
+    fprintf(stderr, "error: semantic: invalid operation: negative exponent not supported for integers\n");
     exit(1);
 }
 

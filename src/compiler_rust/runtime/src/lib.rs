@@ -1103,6 +1103,7 @@ pub use value::{
     rt_enum_new_none,
     rt_is_none_variant,
     rt_enum_register_name,
+    rt_enum_register_raw_f64_payload,
     rt_enum_register_renderer,
     rt_enum_payload,
     rt_enum_box_free,
@@ -1112,6 +1113,7 @@ pub use value::{
     rt_option_float_bits,
     rt_option_float_pack,
     rt_option_float_tag,
+    rt_option_float_tagged,
     rt_free,
     // Memory operations (raw pointer)
     rt_memcpy,
@@ -1150,6 +1152,7 @@ pub use value::{
     rt_typed_words_byte_write_trap,
     rt_trap_index_oob,
     rt_trap_div_zero,
+    rt_trap_negative_exponent,
     rt_array_new_with_cap_f64,
     rt_typed_f64_at,
     rt_typed_f64_push,

@@ -935,6 +935,54 @@ pub extern "C" fn rt_option_float_bits(value: RuntimeValue) -> i64 {
     value.as_float().to_bits() as i64
 }
 
+/// Normalize a PRESENT float optional (`f64?` / `f32?` / `Option<f64>`) or an
+/// erased numeric operand to a tagged float `RuntimeValue` for equality.
+///
+/// `rt_unwrap_or_self` hands back the raw IEEE-754 bits of an explicit typed
+/// `Some(x)`, while a flat optional (`[f64].get`, `return x` into `f64?`) is
+/// already a tagged float. Comparing those words directly made
+/// `[f64].get(i) == Some(x)` false, `Some(-0.0) == Some(0.0)` false and
+/// `Some(NaN) == Some(NaN)` true. Re-tagging through `rt_option_float_bits`
+/// lets `rt_native_eq` apply IEEE `==`. Callers must have checked presence
+/// (`!rt_is_none`). Twin of `rt_option_float_tagged` in
+/// src/runtime/runtime_native.c.
+/// jit_f64_list_get_some_compare_false_2026-12-09
+#[no_mangle]
+pub extern "C" fn rt_option_float_tagged(value: RuntimeValue) -> RuntimeValue {
+    if value.is_float() {
+        return value;
+    }
+    if let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) {
+        if unsafe { (*p).enum_id } == OPTION_ENUM_ID {
+            let payload = unsafe { (*p).payload };
+            // Only a registered HeapFloat is a boxed payload: raw IEEE bits
+            // (e.g. 0.1) can carry TAG_FLOAT in their low 3 bits and must be
+            // re-boxed losslessly, never read through the inline float mask.
+            if payload.as_heap_float_ptr().is_some() {
+                return payload;
+            }
+            if let Some(i) = payload.as_heap_i64() {
+                return RuntimeValue::from_float(i as f64);
+            }
+            if let Some(u) = payload.as_heap_u64() {
+                return RuntimeValue::from_float(u as f64);
+            }
+            return RuntimeValue::from_float(f64::from_bits(payload.to_raw()));
+        }
+        return value;
+    }
+    if let Some(i) = value.as_heap_i64() {
+        return RuntimeValue::from_float(i as f64);
+    }
+    if let Some(u) = value.as_heap_u64() {
+        return RuntimeValue::from_float(u as f64);
+    }
+    if value.is_int() {
+        return RuntimeValue::from_float(value.as_int() as f64);
+    }
+    value
+}
+
 /// Tag of the inline (tag, bits) layout of a typed `f64?` for the one-word
 /// form `value`: `0` nil, `4` the `Option::None` enum, `1` `Some` holding the
 /// raw IEEE bits, `3` `Some` holding a boxed float, `2` any other word (the
@@ -1933,7 +1981,11 @@ fn enum_display_names() -> &'static dashmap::DashMap<(u32, u32), (std::sync::Arc
 /// Record the display name of one enum variant. `arity` is the payload element
 /// count: 0 = unit, 1 = single value, n > 1 = payload boxed as an array.
 pub fn register_enum_display_name(enum_id: u32, discriminant: u32, enum_name: &str, variant: &str, arity: u32) {
-    let simple = enum_name.rsplit(['.', ':']).next().unwrap_or(enum_name);
+    let unflattened = enum_name
+        .rsplit_once("__")
+        .filter(|(prefix, _)| prefix.starts_with("__spl_flat_"))
+        .map_or(enum_name, |(_, tail)| tail);
+    let simple = unflattened.rsplit(['.', ':']).next().unwrap_or(unflattened);
     enum_display_names()
         .entry((enum_id, discriminant))
         .or_insert_with(|| (std::sync::Arc::from(format!("{simple}::{variant}")), arity));
@@ -1942,4 +1994,22 @@ pub fn register_enum_display_name(enum_id: u32, discriminant: u32, enum_name: &s
 /// Look up a registered variant: `(Enum::Variant, payload arity)`.
 pub fn enum_display_name(enum_id: u32, discriminant: u32) -> Option<(std::sync::Arc<str>, u32)> {
     enum_display_names().get(&(enum_id, discriminant)).map(|e| e.value().clone())
+}
+
+/// Non-generic single-`f64` variants store verbatim IEEE-754 bits in the
+/// enum payload word (see `lowering_expr_builtin.rs` `rt_enum_payload`).
+/// Generic enums share one `enum_id` across instantiations, so they are never
+/// marked here (`Box<f64>` and `Box<i64>` would collide).
+fn raw_f64_enum_payloads() -> &'static dashmap::DashSet<(u32, u32)> {
+    static RAW: std::sync::OnceLock<dashmap::DashSet<(u32, u32)>> = std::sync::OnceLock::new();
+    RAW.get_or_init(dashmap::DashSet::new)
+}
+
+#[no_mangle]
+pub extern "C" fn rt_enum_register_raw_f64_payload(enum_id: u32, discriminant: u32) {
+    raw_f64_enum_payloads().insert((enum_id, discriminant));
+}
+
+pub fn enum_payload_is_raw_f64(enum_id: u32, discriminant: u32) -> bool {
+    raw_f64_enum_payloads().contains(&(enum_id, discriminant))
 }

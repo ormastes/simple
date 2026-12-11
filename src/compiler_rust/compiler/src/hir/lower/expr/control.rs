@@ -4254,14 +4254,31 @@ impl Lowerer {
     /// (`__spl_flat_<module>__JsValue`) and values carry that id, while the
     /// pattern spells the bare name, whose hash matches no such value
     /// (bug seed_jit_nested_enum_pattern_miss_2026-12-01).
+    fn canonical_enum_pattern_owner(&self, enum_name: &str) -> Option<String> {
+        if enum_name.is_empty() || enum_name == "_" || matches!(enum_name, "Result" | "Option") {
+            return None;
+        }
+        let type_id = self
+            .module
+            .types
+            .lookup(enum_name)
+            .or_else(|| self.resolve_type_alias(enum_name).and_then(|target| self.module.types.lookup(target)))?;
+        match self.module.types.get(type_id) {
+            Some(HirType::Enum { name, .. }) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
     fn enum_runtime_id_for_slot_pattern(&self, slot_ty: TypeId, enum_name: &str, variant_name: &str) -> i64 {
+        let canonical = self.canonical_enum_pattern_owner(enum_name);
+        let owner = canonical.as_deref().unwrap_or(enum_name);
         match self.module.types.get(slot_ty) {
             Some(HirType::Enum { name, variants, .. })
                 if variants.iter().any(|(v, _)| v == variant_name)
-                    && (enum_name.is_empty()
-                        || enum_name == "_"
-                        || name == enum_name
-                        || (name.starts_with("__spl_flat_") && name.ends_with(&format!("__{enum_name}")))) =>
+                    && (owner.is_empty()
+                        || owner == "_"
+                        || name == owner
+                        || (name.starts_with("__spl_flat_") && name.ends_with(&format!("__{owner}")))) =>
             {
                 self.enum_runtime_id_for_type(slot_ty)
             }
@@ -4271,6 +4288,9 @@ impl Lowerer {
 
     fn enum_runtime_id_for_pattern(&self, enum_name: &str, variant_name: &str) -> i64 {
         if !enum_name.is_empty() && enum_name != "_" {
+            if let Some(canonical) = self.canonical_enum_pattern_owner(enum_name) {
+                return i64::from(crate::codegen::shared::enum_runtime_type_id(&canonical));
+            }
             return i64::from(crate::codegen::shared::enum_runtime_type_id(enum_name));
         }
 
@@ -6723,6 +6743,14 @@ fn collect_identifiers_stmt(
 /// Recursively walk the expression tree and collect free identifiers.
 fn collect_identifiers_recursive(expr: &Expr, bound: &mut Vec<String>, identifiers: &mut HashSet<String>) {
     match expr {
+        Expr::MacroInvocation { name, args } => {
+            for simple_parser::ast::MacroArg::Expr(arg) in crate::r#macro::macro_value_args(name, args) {
+                collect_identifiers_recursive(arg, bound, identifiers);
+            }
+        }
+        Expr::BlockExpr { kind, payload } => {
+            crate::blocks::visit_block_free_names(kind, payload, |name| note_used_identifier(name, bound, identifiers));
+        }
         Expr::Identifier(name) => {
             note_used_identifier(name, bound, identifiers);
         }

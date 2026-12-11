@@ -166,6 +166,7 @@ pub use collections::{
     rt_typed_words_u64_push_known_data_at, rt_typed_words_u64_raw_data_at, rt_typed_words_u64_set,
     rt_typed_words_u64_store_known_data_at, rt_typed_words_u64_unchecked, rt_typed_words_i64_at,
     rt_typed_words_i64_push, rt_typed_words_i64_set, rt_typed_words_byte_write_trap, rt_trap_index_oob, rt_trap_div_zero,
+    rt_trap_negative_exponent,
     rt_array_new_with_cap_f64, rt_typed_f64_at, rt_typed_f64_push, rt_typed_f64_set, rt_typed_f64_store_type_trap,
 };
 pub use collections::note_user_threads_started;
@@ -265,6 +266,7 @@ pub use objects::{
     rt_option_float_bits,
     rt_option_float_pack,
     rt_option_float_tag,
+    rt_option_float_tagged,
     rt_unwrap_or_self, rt_unwrap_or_trap, rt_unwrap_or_value, rt_expect_or_trap, rt_heap_ref_wellformed,
 };
 
@@ -357,6 +359,7 @@ pub use sffi::{
     rt_value_is_array, rt_value_is_bool, rt_value_is_float, rt_value_is_heap, rt_value_is_int, rt_value_is_nil,
     rt_value_nil, rt_value_not_callable, rt_value_to_ptr, rt_value_truthy, rt_value_unbox_int,
 };
+pub use objects::rt_enum_register_raw_f64_payload;
 
 // Re-export interpreter bridge handler setters (for compiler crate)
 pub use sffi::{set_interp_call_handler, set_interp_eval_handler, InterpCallFn, InterpEvalFn};
