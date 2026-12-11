@@ -33,3 +33,34 @@ syscall trampoline was merged into its runtime archive; do not enable
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 SimpleOS release/admission/artifact-blocked item per in-file status; requires the SimpleOS target-artifact pipeline and owner lanes this Windows seed lane cannot run. No change from this lane.
+
+---
+
+## 2026-12-11 (lane H, work/rel100-ss2-lane-h-20261211, base ba39f22f819)
+
+Provider half is present at this tip: `rt_struct_receiver_valid` is a strong
+symbol in the x86_64 SimpleOS provider
+(`examples/09_embedded/simple_os/arch/common/boot/freestanding_value_registry_impl.h`,
+linked as `registry_o` by `src/compiler/70.backend/backend/simpleos_native_linkers.spl`)
+and in the simple-core bundle (`src/runtime/simple_core/core_memory.spl`).
+
+Both gates that pin it were broken and are repaired here:
+
+- `scripts/check/check-freestanding-value-registry-v1.shs` compiled
+  `src/runtime/test/freestanding_value_registry_v1_selfcheck.c`, which was
+  never committed, so the gate failed before checking anything. The selfcheck
+  now exists: it builds the same implementation header with host hooks and
+  performs guarded struct-receiver field reads (28 checks).
+- `scripts/check/check-x86-64-freestanding-value-registry-provider.shs` still
+  grepped `llvm_native_link.spl`; the link list moved to
+  `simpleos_native_linkers.spl` and gained `service_owners_o`.
+
+Evidence (aarch64 Linux, clang 23, no QEMU): the first gate prints
+`freestanding_value_registry_v1_host_selfcheck=pass` and
+`freestanding_value_registry_v1_x86_64_strong_symbols=pass`; the second prints
+`PASS x86_64 freestanding value registry provider closure`.
+
+Still open: the selfcheck is a host build of the provider, not a freestanding
+native smoke. The original reproducer (`native-build --target
+x86_64-unknown-simpleos` of a struct-receiver program, booted under real
+firmware) was not run: this host has no `qemu-system-*`.

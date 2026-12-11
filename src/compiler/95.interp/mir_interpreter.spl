@@ -20,6 +20,10 @@ use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.interp.mir_interp_runtime.{mir_interp_runtime_arity_v1}
 use compiler.interp.execir.{ExecIrModule, ExecIrArenaCtx, execir_encode_call, execir_binop_code}
 use compiler.interp.mir_simd_interpreter.{MirSimdState, MirSimdShape}
+use compiler.interp.spy_checked_dispatch_v1.{
+    SpyInterpPlanSnapshotV1, InterpEngineRouteV1,
+    spy_interp_fn_selected_v1, spy_interp_select_route_v1
+}
 use compiler.common.diagnostics.span.{Span}
 use std.io_runtime.{env_get_opt}
 use std.nogc_sync_mut.fault_detection.{
@@ -166,6 +170,7 @@ class MirInterpreter:
     execir_probe_count: i64
     pending_exception_type_tag: i64
     simd_state: MirSimdState
+    spy_plan: SpyInterpPlanSnapshotV1?
 
 impl MirInterpreter:
     static fn create() -> MirInterpreter:
@@ -226,7 +231,8 @@ impl MirInterpreter:
             execir_fast_memo: None,
             execir_probe_count: 0,
             pending_exception_type_tag: 0,
-            simd_state: MirSimdState.create()
+            simd_state: MirSimdState.create(),
+            spy_plan: None
         )
 
     fn execir_memo_size() -> i64:
@@ -868,9 +874,9 @@ impl MirInterpreter:
                 self._unsupported_inst("CommitUpdates", inst.span)
 
             case CheckedBinOp(dest, op, left, right):
-                # Miri-mode: real overflow checking under SIMPLE_STRICT_INTERP;
-                # default (unset) behavior unchanged (same as plain BinOp).
-                if self.strict_mode:
+                # Miri-mode or Spy-selected function: real overflow checking;
+                # unselected ExecIR fast path stays untouched.
+                if self.strict_mode or spy_interp_fn_selected_v1(self.spy_plan, "", self.current_function):
                     self._execute_checked_binop(inst.span, dest, op, left, right)
                 else:
                     self.execute_binop(dest, op, left, right)
@@ -1709,6 +1715,17 @@ impl MirInterpreter:
     # Function Execution
     # ========================================================================
 
+    me set_spy_plan_v1(plan: SpyInterpPlanSnapshotV1?):
+        self.spy_plan = plan
+
+    fn spy_route_for_fn_v1(fn_name: text) -> InterpEngineRouteV1:
+        spy_interp_select_route_v1(self.execir_enabled, self.strict_mode, self.spy_plan, "", fn_name)
+
+    fn _should_use_execir_v1(fn_name: text) -> bool:
+        match spy_interp_select_route_v1(self.execir_enabled, self.strict_mode, self.spy_plan, "", fn_name):
+            case InterpEngineRouteV1.ExecIrFastPath: true
+            case InterpEngineRouteV1.CheckedTreeWalk: false
+
     fn _execir_fingerprint(func: MirFunction) -> (i64, i64):
         """Zero-string-allocation structural fingerprint for ExecIR caching."""
         val entry_id = func.entry_block.id
@@ -1897,7 +1914,7 @@ impl MirInterpreter:
         the create-once arena and return the identical (result, error) tuple.
         Otherwise fall through to the tree-walk unchanged. SIMPLE_EXECIR=0
         disables the tier entirely (env read once at create)."""
-        if self.execir_enabled and not self.strict_mode:
+        if self._should_use_execir_v1(func.name):
             val fp = self._execir_fingerprint(func)
             val h1 = fp.0
             val h2 = fp.1

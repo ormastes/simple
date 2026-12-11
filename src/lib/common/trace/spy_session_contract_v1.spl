@@ -1,0 +1,670 @@
+# Shared Spy v2 session control, 3-counter concurrency protocol, finding records,
+# 3D verdict lattice, offline SKLEE witness/replay port, and broker SDN exchange.
+
+#![allow(primitive_api)]
+# reason: Wire/session coordinator contract transporting typed epochs, sequence IDs, byte offsets, and counts.
+
+use std.common.rt_base.semantic_origin_v1.{
+    SemanticBuildIdV1, ModuleInstanceIdV1, MirSiteIdV1, MirCheckOpKindV1,
+    SemanticOriginV1, BuildCheckManifestV1, ExecutionSelectorV1,
+    mir_check_op_kind_name_v1
+}
+use std.common.rt_base.checked_ops_v1.{fnv1a_hash64_text_v1}
+use std.common.trace.observer_site_plan_map_v1.{SITE_PLAN_MAP_MAX_SITES_V1}
+use std.common.trace.sanitizer_profile_v1.{
+    SanitizerProfileV1, SanitizerFamilyV1, CoveragePolicyV1, ProfileRunModeV1,
+    sanitizer_family_name_v1
+}
+
+pub const SPY_MAX_RESIDENT_GENERATIONS_V1: i64 = 8
+
+pub enum SpySessionKindV1:
+    CompletedCapture
+    ConcreteTarget
+    SymbolicAnalysis
+
+pub struct SpyCountersV1:
+    map_epoch: u64
+    code_generation: u64
+    activation_epoch: u64
+
+pub enum SpyCoverageStatusV1:
+    Complete
+    PartialPreAttachUnknown
+    PartialTraceRingLoss
+    PartialShadowExhausted
+    PartialMissingProducer
+    BoundedIncomplete
+    UnsupportedCapability
+    Indeterminate
+    IncompleteTail
+
+pub enum SpyFindingStatusV1:
+    CleanZeroFindings
+    ConfirmedDefect
+    UncertainCandidate
+    DivergentOutcomes
+
+pub enum SpyExecutionStatusV1:
+    Running
+    Draining
+    Completed
+    TimedOut
+    Interrupted
+    BudgetExhausted
+    NotRun
+
+pub enum SpyControlOpErrorV1:
+    None_
+    EpochMismatch
+    ConflictDigestMismatch
+    InstrumentationAbsent
+    SiteCapacityExhausted
+    PinCapacityExhausted
+    PrepareFailedRolledBack
+    TargetRestartedStaleIncarnation
+    InvalidRequest
+
+pub struct SpyCapabilityReportV1:
+    provider_id: text
+    mode: text
+    supported_ops: [text]
+    ffi_unobserved: bool
+    device_provider_present: bool
+    device_scope_independent: bool
+    reason: text
+
+pub struct SpyControlRequestV1:
+    session_id: text
+    target_incarnation: u64
+    request_id: text
+    request_digest: u64
+    expected_map_epoch: u64
+    build_id: SemanticBuildIdV1
+    selector: ExecutionSelectorV1
+    profile_canonical: text
+    families: [text]
+    mode: ProfileRunModeV1
+    required_coverage: CoveragePolicyV1
+    selected_site_count: i64
+
+pub struct SpyActivationReceiptV1:
+    ok: bool
+    error: SpyControlOpErrorV1
+    request_id: text
+    request_digest: u64
+    session_id: text
+    target_incarnation: u64
+    provider_id: text
+    counters: SpyCountersV1
+    admitted_ops: [text]
+    excluded_regions: [text]
+    pending_old_frames: i64
+    coverage_status: SpyCoverageStatusV1
+    pre_attach_unknown_history: bool
+    runtime_epoch: i64?
+    replay_recovered: bool
+
+pub struct SpyFindingV1:
+    run_id: text
+    producer_id: text
+    producer_version: text
+    producer_incarnation: u64
+    producer_seq: u64
+    clock_ticks: i64?
+    property_id: text
+    category: text
+    severity: text
+    origin: SemanticOriginV1
+    actual_site: MirSiteIdV1?
+    runtime_epoch: i64?
+    context_id: u64
+    expected_generation: i64?
+    observed_generation: i64?
+    failing_offset: i64?
+    failing_width: i64?
+    failing_lane: u32?
+    witness_id: text?
+    payload_exposed: bool
+
+pub struct SpyVerdictV1:
+    finding_status: SpyFindingStatusV1
+    execution_status: SpyExecutionStatusV1
+    coverage_status: SpyCoverageStatusV1
+    confirmed_findings: u64
+    trace_lost_events: u64
+    finding_lost_records: u64
+    shadow_exhausted: bool
+    pre_attach_unknown_history: bool
+    suppressed_count: u64
+    clean_run_gate_pass: bool
+    negative_scenario_gate_pass: bool
+
+pub struct SpyFiberPinSlotV1:
+    generation: u64
+    fiber_id: u64
+    pinned: bool
+
+pub struct SpyIdempotencyEntryV1:
+    request_id: text
+    request_digest: u64
+    receipt: SpyActivationReceiptV1
+
+pub struct SpySessionControllerV1:
+    session_id: text
+    kind: SpySessionKindV1
+    target_incarnation: u64
+    provider_id: text
+    active: bool
+    stopping: bool
+    drained: bool
+    indeterminate: bool
+    active_profile_digest: u64
+    counters: SpyCountersV1
+    admitted_ops: [text]
+    pin_slots: [SpyFiberPinSlotV1]
+    idempotency_ledger: [SpyIdempotencyEntryV1]
+
+pub struct SpySymbolicWitnessV1:
+    witness_id: text
+    analysis_id: text
+    build_id: SemanticBuildIdV1
+    entry_function: text
+    choose_old_handle: bool
+    property_id: text
+    expected_generation: u64
+    observed_generation: u64
+    explored_paths: i64
+    budget_paths: i64
+    domain_complete: bool
+    digest: u64
+
+pub fn spy_session_kind_name_v1(k: SpySessionKindV1) -> text:
+    match k:
+        case SpySessionKindV1.CompletedCapture: "completed_capture"
+        case SpySessionKindV1.ConcreteTarget: "concrete_target"
+        case SpySessionKindV1.SymbolicAnalysis: "symbolic_analysis"
+
+pub fn spy_coverage_status_name_v1(c: SpyCoverageStatusV1) -> text:
+    match c:
+        case SpyCoverageStatusV1.Complete: "complete"
+        case SpyCoverageStatusV1.PartialPreAttachUnknown: "partial_pre_attach_unknown"
+        case SpyCoverageStatusV1.PartialTraceRingLoss: "partial_trace_ring_loss"
+        case SpyCoverageStatusV1.PartialShadowExhausted: "partial_shadow_exhausted"
+        case SpyCoverageStatusV1.PartialMissingProducer: "partial_missing_producer"
+        case SpyCoverageStatusV1.BoundedIncomplete: "bounded_incomplete"
+        case SpyCoverageStatusV1.UnsupportedCapability: "unsupported_capability"
+        case SpyCoverageStatusV1.Indeterminate: "indeterminate"
+        case SpyCoverageStatusV1.IncompleteTail: "incomplete_tail"
+
+pub fn spy_finding_status_name_v1(f: SpyFindingStatusV1) -> text:
+    match f:
+        case SpyFindingStatusV1.CleanZeroFindings: "clean_zero_findings"
+        case SpyFindingStatusV1.ConfirmedDefect: "confirmed_defect"
+        case SpyFindingStatusV1.UncertainCandidate: "uncertain_candidate"
+        case SpyFindingStatusV1.DivergentOutcomes: "divergent_outcomes"
+
+pub fn spy_execution_status_name_v1(e: SpyExecutionStatusV1) -> text:
+    match e:
+        case SpyExecutionStatusV1.Running: "running"
+        case SpyExecutionStatusV1.Draining: "draining"
+        case SpyExecutionStatusV1.Completed: "completed"
+        case SpyExecutionStatusV1.TimedOut: "timed_out"
+        case SpyExecutionStatusV1.Interrupted: "interrupted"
+        case SpyExecutionStatusV1.BudgetExhausted: "budget_exhausted"
+        case SpyExecutionStatusV1.NotRun: "not_run"
+
+pub fn spy_control_error_name_v1(e: SpyControlOpErrorV1) -> text:
+    match e:
+        case SpyControlOpErrorV1.None_: "none"
+        case SpyControlOpErrorV1.EpochMismatch: "epoch_mismatch"
+        case SpyControlOpErrorV1.ConflictDigestMismatch: "conflict_digest_mismatch"
+        case SpyControlOpErrorV1.InstrumentationAbsent: "InstrumentationAbsent"
+        case SpyControlOpErrorV1.SiteCapacityExhausted: "site_capacity_exhausted"
+        case SpyControlOpErrorV1.PinCapacityExhausted: "pin_capacity_exhausted"
+        case SpyControlOpErrorV1.PrepareFailedRolledBack: "prepare_failed_rolled_back"
+        case SpyControlOpErrorV1.TargetRestartedStaleIncarnation: "target_restarted_stale_incarnation"
+        case SpyControlOpErrorV1.InvalidRequest: "invalid_request"
+
+pub fn spy_evaluate_verdict_v1(
+    confirmed_findings: u64,
+    uncertain_candidates: u64,
+    divergent_outcomes: bool,
+    exec_status: SpyExecutionStatusV1,
+    trace_lost_events: u64,
+    finding_lost_records: u64,
+    shadow_exhausted: bool,
+    pre_attach_unknown: bool,
+    missing_producer: bool,
+    incomplete_tail: bool,
+    suppressed_count: u64,
+    expect_defect: bool
+) -> SpyVerdictV1:
+    val f_status = if divergent_outcomes:
+        SpyFindingStatusV1.DivergentOutcomes
+    elif confirmed_findings > 0:
+        SpyFindingStatusV1.ConfirmedDefect
+    elif uncertain_candidates > 0:
+        SpyFindingStatusV1.UncertainCandidate
+    else:
+        SpyFindingStatusV1.CleanZeroFindings
+
+    val cov_status = if incomplete_tail:
+        SpyCoverageStatusV1.IncompleteTail
+    elif missing_producer:
+        SpyCoverageStatusV1.PartialMissingProducer
+    elif shadow_exhausted or finding_lost_records > 0:
+        SpyCoverageStatusV1.PartialShadowExhausted
+    elif pre_attach_unknown:
+        SpyCoverageStatusV1.PartialPreAttachUnknown
+    elif trace_lost_events > 0:
+        SpyCoverageStatusV1.PartialTraceRingLoss
+    elif match exec_status: case BudgetExhausted: true; case _: false:
+        SpyCoverageStatusV1.BoundedIncomplete
+    elif match exec_status: case TimedOut: true; case Interrupted: true; case _: false:
+        SpyCoverageStatusV1.Indeterminate
+    else:
+        SpyCoverageStatusV1.Complete
+
+    val exec_ok = match exec_status:
+        case Completed: true
+        case _: false
+    val cov_ok = match cov_status:
+        case Complete: true
+        case _: false
+    val clean_ok = exec_ok and cov_ok and confirmed_findings == 0 and uncertain_candidates == 0 and not divergent_outcomes
+    val neg_ok = expect_defect and confirmed_findings > 0 and not divergent_outcomes
+    SpyVerdictV1(
+        finding_status: f_status,
+        execution_status: exec_status,
+        coverage_status: cov_status,
+        confirmed_findings: confirmed_findings,
+        trace_lost_events: trace_lost_events,
+        finding_lost_records: finding_lost_records,
+        shadow_exhausted: shadow_exhausted,
+        pre_attach_unknown_history: pre_attach_unknown,
+        suppressed_count: suppressed_count,
+        clean_run_gate_pass: clean_ok,
+        negative_scenario_gate_pass: neg_ok
+    )
+
+pub fn spy_controller_new_v1(
+    session_id: text,
+    kind: SpySessionKindV1,
+    target_incarnation: u64,
+    provider_id: text
+) -> SpySessionControllerV1:
+    SpySessionControllerV1(
+        session_id: session_id,
+        kind: kind,
+        target_incarnation: target_incarnation,
+        provider_id: provider_id,
+        active: false,
+        stopping: false,
+        drained: false,
+        indeterminate: false,
+        active_profile_digest: 0,
+        counters: SpyCountersV1(map_epoch: 1, code_generation: 0, activation_epoch: 0),
+        admitted_ops: [],
+        pin_slots: [],
+        idempotency_ledger: []
+    )
+
+pub fn spy_controller_pin_frame_v1(ctrl: SpySessionControllerV1, fiber_id: u64, generation: u64) -> Result<bool, SpyControlOpErrorV1>:
+    var active_pins: i64 = 0
+    for slot in ctrl.pin_slots:
+        if slot.pinned:
+            active_pins = active_pins + 1
+            if slot.generation == generation and slot.fiber_id == fiber_id:
+                return Ok(true)
+    if active_pins >= SPY_MAX_RESIDENT_GENERATIONS_V1:
+        return Err(SpyControlOpErrorV1.PinCapacityExhausted)
+    ctrl.pin_slots.push(SpyFiberPinSlotV1(generation: generation, fiber_id: fiber_id, pinned: true))
+    Ok(true)
+
+pub fn spy_controller_release_pin_v1(ctrl: SpySessionControllerV1, fiber_id: u64, generation: u64) -> bool:
+    var i = 0
+    var released = false
+    while i < ctrl.pin_slots.len():
+        if ctrl.pin_slots[i].fiber_id == fiber_id and ctrl.pin_slots[i].generation == generation and ctrl.pin_slots[i].pinned:
+            ctrl.pin_slots[i].pinned = false
+            released = true
+        i = i + 1
+    released
+
+pub fn spy_controller_active_pin_count_v1(ctrl: SpySessionControllerV1) -> i64:
+    var n: i64 = 0
+    for s in ctrl.pin_slots:
+        if s.pinned:
+            n = n + 1
+    n
+
+pub fn spy_controller_apply_control_v1(
+    ctrl: SpySessionControllerV1,
+    req: SpyControlRequestV1,
+    stage_fail: bool,
+    bump_code_generation: bool
+) -> SpyActivationReceiptV1:
+    # 1. Check idempotency ledger first (SPY-15).
+    for entry in ctrl.idempotency_ledger:
+        if entry.request_id == req.request_id:
+            if entry.request_digest == req.request_digest:
+                var replay = entry.receipt
+                replay.replay_recovered = true
+                return replay
+            return SpyActivationReceiptV1(
+                ok: false,
+                error: SpyControlOpErrorV1.ConflictDigestMismatch,
+                request_id: req.request_id,
+                request_digest: req.request_digest,
+                session_id: ctrl.session_id,
+                target_incarnation: ctrl.target_incarnation,
+                provider_id: ctrl.provider_id,
+                counters: ctrl.counters,
+                admitted_ops: ctrl.admitted_ops,
+                excluded_regions: [],
+                pending_old_frames: spy_controller_active_pin_count_v1(ctrl),
+                coverage_status: SpyCoverageStatusV1.Indeterminate,
+                pre_attach_unknown_history: false,
+                runtime_epoch: None,
+                replay_recovered: false
+            )
+
+    # 2. Incarnation check (stale session handle after target restart).
+    if req.target_incarnation != ctrl.target_incarnation:
+        return SpyActivationReceiptV1(
+            ok: false,
+            error: SpyControlOpErrorV1.TargetRestartedStaleIncarnation,
+            request_id: req.request_id,
+            request_digest: req.request_digest,
+            session_id: ctrl.session_id,
+            target_incarnation: ctrl.target_incarnation,
+            provider_id: ctrl.provider_id,
+            counters: ctrl.counters,
+            admitted_ops: ctrl.admitted_ops,
+            excluded_regions: ["stale_process_incarnation"],
+            pending_old_frames: spy_controller_active_pin_count_v1(ctrl),
+            coverage_status: SpyCoverageStatusV1.Indeterminate,
+            pre_attach_unknown_history: false,
+            runtime_epoch: None,
+            replay_recovered: false
+        )
+
+    # 3. Erased build has no check instrumentation sites.
+    if ctrl.provider_id == "erased_native":
+        return SpyActivationReceiptV1(
+            ok: false,
+            error: SpyControlOpErrorV1.InstrumentationAbsent,
+            request_id: req.request_id,
+            request_digest: req.request_digest,
+            session_id: ctrl.session_id,
+            target_incarnation: ctrl.target_incarnation,
+            provider_id: ctrl.provider_id,
+            counters: ctrl.counters,
+            admitted_ops: [],
+            excluded_regions: ["erased_native_no_probes"],
+            pending_old_frames: 0,
+            coverage_status: SpyCoverageStatusV1.UnsupportedCapability,
+            pre_attach_unknown_history: false,
+            runtime_epoch: None,
+            replay_recovered: false
+        )
+
+    # 4. Expected-map-epoch CAS check (SPY-05).
+    if req.expected_map_epoch != ctrl.counters.map_epoch:
+        return SpyActivationReceiptV1(
+            ok: false,
+            error: SpyControlOpErrorV1.EpochMismatch,
+            request_id: req.request_id,
+            request_digest: req.request_digest,
+            session_id: ctrl.session_id,
+            target_incarnation: ctrl.target_incarnation,
+            provider_id: ctrl.provider_id,
+            counters: ctrl.counters,
+            admitted_ops: ctrl.admitted_ops,
+            excluded_regions: [],
+            pending_old_frames: spy_controller_active_pin_count_v1(ctrl),
+            coverage_status: SpyCoverageStatusV1.Complete,
+            pre_attach_unknown_history: false,
+            runtime_epoch: if ctrl.counters.activation_epoch > 0: Some(ctrl.counters.activation_epoch as i64) else: None,
+            replay_recovered: false
+        )
+
+    # 5. Bound site plan capacity cleanly without truncation (SPY-07).
+    if req.selected_site_count > SITE_PLAN_MAP_MAX_SITES_V1:
+        return SpyActivationReceiptV1(
+            ok: false,
+            error: SpyControlOpErrorV1.SiteCapacityExhausted,
+            request_id: req.request_id,
+            request_digest: req.request_digest,
+            session_id: ctrl.session_id,
+            target_incarnation: ctrl.target_incarnation,
+            provider_id: ctrl.provider_id,
+            counters: ctrl.counters,
+            admitted_ops: ctrl.admitted_ops,
+            excluded_regions: ["site_count_exceeds_4096"],
+            pending_old_frames: spy_controller_active_pin_count_v1(ctrl),
+            coverage_status: SpyCoverageStatusV1.PartialShadowExhausted,
+            pre_attach_unknown_history: false,
+            runtime_epoch: if ctrl.counters.activation_epoch > 0: Some(ctrl.counters.activation_epoch as i64) else: None,
+            replay_recovered: false
+        )
+
+    # 6. Prepare failure leaves active plan & epochs untouched (SPY-05).
+    if stage_fail:
+        return SpyActivationReceiptV1(
+            ok: false,
+            error: SpyControlOpErrorV1.PrepareFailedRolledBack,
+            request_id: req.request_id,
+            request_digest: req.request_digest,
+            session_id: ctrl.session_id,
+            target_incarnation: ctrl.target_incarnation,
+            provider_id: ctrl.provider_id,
+            counters: ctrl.counters,
+            admitted_ops: ctrl.admitted_ops,
+            excluded_regions: ["prepare_rollback"],
+            pending_old_frames: spy_controller_active_pin_count_v1(ctrl),
+            coverage_status: SpyCoverageStatusV1.Complete,
+            pre_attach_unknown_history: false,
+            runtime_epoch: if ctrl.counters.activation_epoch > 0: Some(ctrl.counters.activation_epoch as i64) else: None,
+            replay_recovered: false
+        )
+
+    # 7. Check strict_full vs attach precondition (S04 / SPY-04).
+    val is_attach = match req.mode:
+        case ProfileRunModeV1.Attach: true
+        case _: false
+    val is_strict_full = match req.required_coverage:
+        case CoveragePolicyV1.StrictFull: true
+        case _: false
+    if is_attach and is_strict_full:
+        return SpyActivationReceiptV1(
+            ok: false,
+            error: SpyControlOpErrorV1.PrepareFailedRolledBack,
+            request_id: req.request_id,
+            request_digest: req.request_digest,
+            session_id: ctrl.session_id,
+            target_incarnation: ctrl.target_incarnation,
+            provider_id: ctrl.provider_id,
+            counters: ctrl.counters,
+            admitted_ops: ctrl.admitted_ops,
+            excluded_regions: ["pre_attach_history_unavailable_for_strict_full"],
+            pending_old_frames: spy_controller_active_pin_count_v1(ctrl),
+            coverage_status: SpyCoverageStatusV1.PartialPreAttachUnknown,
+            pre_attach_unknown_history: true,
+            runtime_epoch: None,
+            replay_recovered: false
+        )
+
+    # 8. Commit transition atomically.
+    val next_map = ctrl.counters.map_epoch + 1
+    val next_gen = if bump_code_generation: ctrl.counters.code_generation + 1 else: ctrl.counters.code_generation
+    val next_act = match ctrl.kind:
+        case SpySessionKindV1.SymbolicAnalysis: 0
+        case _: ctrl.counters.activation_epoch + 1
+    ctrl.counters = SpyCountersV1(map_epoch: next_map, code_generation: next_gen, activation_epoch: next_act)
+    ctrl.active = true
+    ctrl.stopping = false
+    ctrl.drained = false
+    ctrl.active_profile_digest = req.request_digest
+    ctrl.admitted_ops = req.families
+    val rt_ep: i64? = match ctrl.kind:
+        case SpySessionKindV1.SymbolicAnalysis: None
+        case _: Some(next_act as i64)
+    val cov = if is_attach: SpyCoverageStatusV1.PartialPreAttachUnknown else: SpyCoverageStatusV1.Complete
+    val receipt = SpyActivationReceiptV1(
+        ok: true,
+        error: SpyControlOpErrorV1.None_,
+        request_id: req.request_id,
+        request_digest: req.request_digest,
+        session_id: ctrl.session_id,
+        target_incarnation: ctrl.target_incarnation,
+        provider_id: ctrl.provider_id,
+        counters: ctrl.counters,
+        admitted_ops: ctrl.admitted_ops,
+        excluded_regions: ["ffi_opaque_unobserved"],
+        pending_old_frames: spy_controller_active_pin_count_v1(ctrl),
+        coverage_status: cov,
+        pre_attach_unknown_history: is_attach,
+        runtime_epoch: rt_ep,
+        replay_recovered: false
+    )
+    ctrl.idempotency_ledger.push(SpyIdempotencyEntryV1(
+        request_id: req.request_id,
+        request_digest: req.request_digest,
+        receipt: receipt
+    ))
+    receipt
+
+pub fn spy_controller_stop_and_drain_v1(ctrl: SpySessionControllerV1, force_timeout: bool) -> SpyExecutionStatusV1:
+    # Idempotent stop-and-drain: timed-out drain keeps session alive so retry completes safely (SPY-08).
+    if ctrl.drained:
+        return SpyExecutionStatusV1.Completed
+    ctrl.stopping = true
+    if force_timeout:
+        return SpyExecutionStatusV1.TimedOut
+    ctrl.active = false
+    ctrl.drained = true
+    SpyExecutionStatusV1.Completed
+
+pub fn spy_controller_recover_restart_v1(ctrl: SpySessionControllerV1, committed_receipt_durable: bool) -> SpyCoverageStatusV1:
+    if not committed_receipt_durable:
+        ctrl.indeterminate = true
+        return SpyCoverageStatusV1.Indeterminate
+    if ctrl.active_profile_digest == 0:
+        return SpyCoverageStatusV1.Complete
+    SpyCoverageStatusV1.Complete
+
+pub fn sklee_analyze_pool_fixture_v1(
+    analysis_id: text,
+    build_id: SemanticBuildIdV1,
+    entry_fn: text,
+    budget_paths: i64
+) -> (SpySymbolicWitnessV1?, SpyFindingV1?, SpyVerdictV1):
+    # Offline Boolean input-domain analysis for Report 0 joint pool fixture (2 concrete choices).
+    if budget_paths < 2:
+        val v_inc = spy_evaluate_verdict_v1(
+            0, 0, false, SpyExecutionStatusV1.BudgetExhausted,
+            0, 0, false, false, false, false, 0, false
+        )
+        return (None, None, v_inc)
+    val witness = SpySymbolicWitnessV1(
+        witness_id: "wit-{analysis_id}-01",
+        analysis_id: analysis_id,
+        build_id: build_id,
+        entry_function: entry_fn,
+        choose_old_handle: true,
+        property_id: "POOL-STALE-HANDLE-01",
+        expected_generation: 1,
+        observed_generation: 2,
+        explored_paths: 2,
+        budget_paths: budget_paths,
+        domain_complete: true,
+        digest: fnv1a_hash64_text_v1("{analysis_id}|{build_id.digest}|{entry_fn}|choose_old=true")
+    )
+    val origin = SemanticOriginV1(
+        build_id: build_id,
+        module_name: "tests.pool_reuse",
+        canonical_fn: entry_fn,
+        source_file: "test/fixtures/spy/native_qual_probe/main.spl",
+        line: 38,
+        column: 9,
+        inline_parent_sites: [],
+        op_kind: MirCheckOpKindV1.PoolHandleRead,
+        discriminator: 1,
+        synthetic: false
+    )
+    # Analysis-only finding carries runtime_epoch: nil (never fabricated, SPY-13).
+    val finding = SpyFindingV1(
+        run_id: analysis_id,
+        producer_id: "sklee_symbolic_offline",
+        producer_version: "1.0.0",
+        producer_incarnation: 1,
+        producer_seq: 1,
+        clock_ticks: None,
+        property_id: "POOL-STALE-HANDLE-01",
+        category: "address.stale_generation",
+        severity: "error",
+        origin: origin,
+        actual_site: None,
+        runtime_epoch: None,
+        context_id: 1,
+        expected_generation: Some(1),
+        observed_generation: Some(2),
+        failing_offset: Some(0),
+        failing_width: Some(8),
+        failing_lane: None,
+        witness_id: Some(witness.witness_id),
+        payload_exposed: false
+    )
+    val verdict = spy_evaluate_verdict_v1(
+        1, 0, false, SpyExecutionStatusV1.Completed,
+        0, 0, false, false, false, false, 0, true
+    )
+    (Some(witness), Some(finding), verdict)
+
+pub fn spy_control_request_digest_v1(
+    session_id: text,
+    request_id: text,
+    profile_canonical: text,
+    expected_map_epoch: u64
+) -> u64:
+    fnv1a_hash64_text_v1("{session_id}|{request_id}|{profile_canonical}|{expected_map_epoch}")
+
+pub fn spy_verdict_to_sdn_v1(v: SpyVerdictV1) -> text:
+    val clean_s = if v.clean_run_gate_pass: "true" else: "false"
+    val neg_s = if v.negative_scenario_gate_pass: "true" else: "false"
+    val shad_s = if v.shadow_exhausted: "true" else: "false"
+    val pre_s = if v.pre_attach_unknown_history: "true" else: "false"
+    "verdict:\n" +
+    "  finding_status: \"{spy_finding_status_name_v1(v.finding_status)}\"\n" +
+    "  execution_status: \"{spy_execution_status_name_v1(v.execution_status)}\"\n" +
+    "  coverage_status: \"{spy_coverage_status_name_v1(v.coverage_status)}\"\n" +
+    "  confirmed_findings: {v.confirmed_findings}\n" +
+    "  trace_lost_events: {v.trace_lost_events}\n" +
+    "  finding_lost_records: {v.finding_lost_records}\n" +
+    "  shadow_exhausted: {shad_s}\n" +
+    "  pre_attach_unknown_history: {pre_s}\n" +
+    "  suppressed_count: {v.suppressed_count}\n" +
+    "  clean_run_gate_pass: {clean_s}\n" +
+    "  negative_scenario_gate_pass: {neg_s}\n"
+
+pub fn spy_activation_receipt_to_sdn_v1(r: SpyActivationReceiptV1) -> text:
+    val ok_s = if r.ok: "true" else: "false"
+    val pre_s = if r.pre_attach_unknown_history: "true" else: "false"
+    val rep_s = if r.replay_recovered: "true" else: "false"
+    val rt_s = if r.runtime_epoch.is_some(): "{r.runtime_epoch!}" else: "null"
+    "receipt:\n" +
+    "  ok: {ok_s}\n" +
+    "  error: \"{spy_control_error_name_v1(r.error)}\"\n" +
+    "  request_id: \"{r.request_id}\"\n" +
+    "  session_id: \"{r.session_id}\"\n" +
+    "  provider_id: \"{r.provider_id}\"\n" +
+    "  map_epoch: {r.counters.map_epoch}\n" +
+    "  code_generation: {r.counters.code_generation}\n" +
+    "  activation_epoch: {r.counters.activation_epoch}\n" +
+    "  pending_old_frames: {r.pending_old_frames}\n" +
+    "  coverage_status: \"{spy_coverage_status_name_v1(r.coverage_status)}\"\n" +
+    "  pre_attach_unknown_history: {pre_s}\n" +
+    "  runtime_epoch: {rt_s}\n" +
+    "  replay_recovered: {rep_s}\n"

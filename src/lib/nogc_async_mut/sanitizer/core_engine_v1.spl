@@ -1,0 +1,463 @@
+# Bounded generational ObjectDirectoryV1, pin-safe retirement, sticky findings ring,
+# and non-reentrant SanitizerFindingStoreV1 in std.nogc_async_mut.sanitizer.
+
+#![allow(primitive_api)]
+# reason: Shadow directory and finding engine managing generational slot IDs, byte extents, and saturation counters.
+
+use std.common.rt_base.semantic_origin_v1.{
+    SemanticBuildIdV1, SemanticOriginV1, MirSiteIdV1, MirCheckOpKindV1
+}
+use std.common.rt_base.checked_ops_v1.{
+    CheckedOpErrorKindV1, CheckedPoolReadOutcomeV1,
+    check_object_generation_v1, check_extent_bounds_v1, checked_op_error_name_v1
+}
+use std.common.trace.spy_session_contract_v1.{SpyFindingV1}
+
+pub enum ObjectLifecycleStateV1:
+    Live
+    Retired
+    SlotRetired
+
+pub struct ObjectEntryV1:
+    addr_space: u8
+    allocator_id: u32
+    slot: u64
+    generation: u64
+    max_generation: u64
+    state: ObjectLifecycleStateV1
+    base_addr: u64
+    extent: i64
+    arena_epoch: u64
+    pin_count: i64
+    pending_reclaim: bool
+    tag: text
+    alloc_origin: SemanticOriginV1
+    free_origin: SemanticOriginV1?
+
+pub struct PoolHandleV1:
+    addr_space: u8
+    allocator_id: u32
+    slot: u64
+    generation: u64
+
+pub struct ObjectDirectoryV1:
+    entries: [ObjectEntryV1]
+    next_slot_id: u64
+    current_arena_epoch: u64
+    pre_attach_unknown: bool
+    shadow_bytes_used: i64
+    shadow_bytes_limit: i64
+    shadow_exhausted: bool
+
+pub struct SanitizerFindingStoreV1:
+    run_id: text
+    runtime_epoch: i64?
+    max_findings: i64
+    first_finding: SpyFindingV1?
+    findings: [SpyFindingV1]
+    dropped_reports: u64
+    lost_shadow_intervals: u64
+    next_seq: u64
+    in_hook: bool
+    suppressed_count: u64
+
+pub fn core_object_directory_new_v1(shadow_bytes_limit: i64, pre_attach_unknown: bool) -> ObjectDirectoryV1:
+    ObjectDirectoryV1(
+        entries: [],
+        next_slot_id: 1,
+        current_arena_epoch: 1,
+        pre_attach_unknown: pre_attach_unknown,
+        shadow_bytes_used: 0,
+        shadow_bytes_limit: if shadow_bytes_limit > 0: shadow_bytes_limit else: 8388608,
+        shadow_exhausted: false
+    )
+
+pub fn core_finding_store_new_v1(run_id: text, runtime_epoch: i64?, max_findings: i64) -> SanitizerFindingStoreV1:
+    SanitizerFindingStoreV1(
+        run_id: run_id,
+        runtime_epoch: runtime_epoch,
+        max_findings: if max_findings > 0: max_findings else: 64,
+        first_finding: None,
+        findings: [],
+        dropped_reports: 0,
+        lost_shadow_intervals: 0,
+        next_seq: 1,
+        in_hook: false,
+        suppressed_count: 0
+    )
+
+pub fn core_record_finding_v1(store: SanitizerFindingStoreV1, finding: SpyFindingV1) -> bool:
+    if store.in_hook:
+        return false
+    store.in_hook = true
+    var rec = finding
+    if rec.producer_seq == 0:
+        rec.producer_seq = store.next_seq
+        store.next_seq = store.next_seq + 1
+    if store.first_finding.is_none():
+        store.first_finding = Some(rec)
+    if store.findings.len() < store.max_findings:
+        store.findings.push(rec)
+    else:
+        store.dropped_reports = store.dropped_reports + 1
+    store.in_hook = false
+    true
+
+pub fn core_record_shadow_exhausted_v1(store: SanitizerFindingStoreV1, dir: ObjectDirectoryV1):
+    dir.shadow_exhausted = true
+    store.lost_shadow_intervals = store.lost_shadow_intervals + 1
+
+fn _find_entry_idx(dir: ObjectDirectoryV1, addr_space: u8, allocator_id: u32, slot: u64) -> i64:
+    var i: i64 = 0
+    while i < dir.entries.len():
+        val e = dir.entries[i]
+        if e.addr_space == addr_space and e.allocator_id == allocator_id and e.slot == slot:
+            return i
+        i = i + 1
+    -1
+
+pub fn core_dir_alloc_slot_v1(
+    dir: ObjectDirectoryV1,
+    store: SanitizerFindingStoreV1,
+    addr_space: u8,
+    allocator_id: u32,
+    requested_slot: u64,
+    base_addr: u64,
+    extent: i64,
+    tag: text,
+    origin: SemanticOriginV1,
+    max_generation: u64
+) -> Result<PoolHandleV1, CheckedOpErrorKindV1>:
+    if extent < 0:
+        return Err(CheckedOpErrorKindV1.NegativeOffsetOrWidth)
+    val entry_cost: i64 = 128
+    if dir.shadow_bytes_used + entry_cost > dir.shadow_bytes_limit:
+        core_record_shadow_exhausted_v1(store, dir)
+    else:
+        dir.shadow_bytes_used = dir.shadow_bytes_used + entry_cost
+
+    val cap_gen: u64 = if max_generation > 0: max_generation else: 4294967295
+    var target_slot = requested_slot
+    if target_slot == 0:
+        target_slot = dir.next_slot_id
+        dir.next_slot_id = dir.next_slot_id + 1
+
+    val idx = _find_entry_idx(dir, addr_space, allocator_id, target_slot)
+    if idx >= 0:
+        val old = dir.entries[idx]
+        val next_gen = old.generation + 1
+        # Rollover prevents ABA reuse by retiring the slot and allocating a fresh slot ID (S25).
+        if next_gen > old.max_generation:
+            dir.entries[idx].state = ObjectLifecycleStateV1.SlotRetired
+            val fresh_slot = dir.next_slot_id
+            dir.next_slot_id = dir.next_slot_id + 1
+            val fresh_entry = ObjectEntryV1(
+                addr_space: addr_space,
+                allocator_id: allocator_id,
+                slot: fresh_slot,
+                generation: 1,
+                max_generation: cap_gen,
+                state: ObjectLifecycleStateV1.Live,
+                base_addr: base_addr,
+                extent: extent,
+                arena_epoch: dir.current_arena_epoch,
+                pin_count: 0,
+                pending_reclaim: false,
+                tag: tag,
+                alloc_origin: origin,
+                free_origin: None
+            )
+            dir.entries.push(fresh_entry)
+            return Ok(PoolHandleV1(addr_space: addr_space, allocator_id: allocator_id, slot: fresh_slot, generation: 1))
+
+        dir.entries[idx].generation = next_gen
+        dir.entries[idx].state = ObjectLifecycleStateV1.Live
+        dir.entries[idx].base_addr = base_addr
+        dir.entries[idx].extent = extent
+        dir.entries[idx].arena_epoch = dir.current_arena_epoch
+        dir.entries[idx].pending_reclaim = false
+        dir.entries[idx].tag = tag
+        dir.entries[idx].alloc_origin = origin
+        dir.entries[idx].free_origin = None
+        return Ok(PoolHandleV1(addr_space: addr_space, allocator_id: allocator_id, slot: target_slot, generation: next_gen))
+
+    val entry = ObjectEntryV1(
+        addr_space: addr_space,
+        allocator_id: allocator_id,
+        slot: target_slot,
+        generation: 1,
+        max_generation: cap_gen,
+        state: ObjectLifecycleStateV1.Live,
+        base_addr: base_addr,
+        extent: extent,
+        arena_epoch: dir.current_arena_epoch,
+        pin_count: 0,
+        pending_reclaim: false,
+        tag: tag,
+        alloc_origin: origin,
+        free_origin: None
+    )
+    dir.entries.push(entry)
+    Ok(PoolHandleV1(addr_space: addr_space, allocator_id: allocator_id, slot: target_slot, generation: 1))
+
+pub fn core_dir_pin_v1(dir: ObjectDirectoryV1, h: PoolHandleV1) -> bool:
+    val idx = _find_entry_idx(dir, h.addr_space, h.allocator_id, h.slot)
+    if idx < 0:
+        return false
+    val e = dir.entries[idx]
+    val live = match e.state:
+        case Live: true
+        case _: false
+    if not live or e.generation != h.generation:
+        return false
+    dir.entries[idx].pin_count = e.pin_count + 1
+    true
+
+pub fn core_dir_unpin_v1(dir: ObjectDirectoryV1, h: PoolHandleV1) -> bool:
+    val idx = _find_entry_idx(dir, h.addr_space, h.allocator_id, h.slot)
+    if idx < 0:
+        return false
+    if dir.entries[idx].pin_count > 0:
+        dir.entries[idx].pin_count = dir.entries[idx].pin_count - 1
+    if dir.entries[idx].pin_count == 0 and dir.entries[idx].pending_reclaim:
+        dir.entries[idx].pending_reclaim = false
+        dir.entries[idx].state = ObjectLifecycleStateV1.Retired
+        return true
+    false
+
+pub fn core_dir_free_v1(
+    dir: ObjectDirectoryV1,
+    store: SanitizerFindingStoreV1,
+    h: PoolHandleV1,
+    free_site: SemanticOriginV1
+) -> CheckedOpErrorKindV1:
+    val idx = _find_entry_idx(dir, h.addr_space, h.allocator_id, h.slot)
+    if idx < 0:
+        val f = SpyFindingV1(
+            run_id: store.run_id,
+            producer_id: "sanitizer.core_directory",
+            producer_version: "1.0.0",
+            producer_incarnation: 1,
+            producer_seq: 0,
+            clock_ticks: None,
+            property_id: "ASAN-UNKNOWN-FREE-01",
+            category: if dir.pre_attach_unknown: "address.pre_attach_unknown_object" else: "address.unknown_free",
+            severity: "error",
+            origin: free_site,
+            actual_site: None,
+            runtime_epoch: store.runtime_epoch,
+            context_id: 1,
+            expected_generation: Some(h.generation as i64),
+            observed_generation: None,
+            failing_offset: None,
+            failing_width: None,
+            failing_lane: None,
+            witness_id: None,
+            payload_exposed: false
+        )
+        core_record_finding_v1(store, f)
+        return CheckedOpErrorKindV1.UnknownObject
+
+    val e = dir.entries[idx]
+    if e.generation != h.generation:
+        val f = SpyFindingV1(
+            run_id: store.run_id,
+            producer_id: "sanitizer.core_directory",
+            producer_version: "1.0.0",
+            producer_incarnation: 1,
+            producer_seq: 0,
+            clock_ticks: None,
+            property_id: "ASAN-STALE-FREE-01",
+            category: "address.stale_generation_free",
+            severity: "error",
+            origin: free_site,
+            actual_site: None,
+            runtime_epoch: store.runtime_epoch,
+            context_id: 1,
+            expected_generation: Some(h.generation as i64),
+            observed_generation: Some(e.generation as i64),
+            failing_offset: None,
+            failing_width: None,
+            failing_lane: None,
+            witness_id: None,
+            payload_exposed: false
+        )
+        core_record_finding_v1(store, f)
+        return CheckedOpErrorKindV1.StaleGeneration
+
+    val is_live = match e.state:
+        case Live: true
+        case _: false
+    if not is_live:
+        val f = SpyFindingV1(
+            run_id: store.run_id,
+            producer_id: "sanitizer.core_directory",
+            producer_version: "1.0.0",
+            producer_incarnation: 1,
+            producer_seq: 0,
+            clock_ticks: None,
+            property_id: "ASAN-DOUBLE-FREE-01",
+            category: "address.double_free",
+            severity: "error",
+            origin: free_site,
+            actual_site: None,
+            runtime_epoch: store.runtime_epoch,
+            context_id: 1,
+            expected_generation: Some(h.generation as i64),
+            observed_generation: Some(e.generation as i64),
+            failing_offset: None,
+            failing_width: None,
+            failing_lane: None,
+            witness_id: None,
+            payload_exposed: false
+        )
+        core_record_finding_v1(store, f)
+        return CheckedOpErrorKindV1.FreedObject
+
+    dir.entries[idx].free_origin = Some(free_site)
+    if e.pin_count > 0:
+        dir.entries[idx].pending_reclaim = true
+        dir.entries[idx].state = ObjectLifecycleStateV1.Retired
+    else:
+        dir.entries[idx].state = ObjectLifecycleStateV1.Retired
+    CheckedOpErrorKindV1.None_
+
+pub fn core_dir_realloc_v1(
+    dir: ObjectDirectoryV1,
+    h: PoolHandleV1,
+    new_extent: i64,
+    simulate_alloc_failure: bool
+) -> bool:
+    if simulate_alloc_failure or new_extent < 0:
+        # Failed realloc strictly preserves old live extent and generation (S04).
+        return false
+    val idx = _find_entry_idx(dir, h.addr_space, h.allocator_id, h.slot)
+    if idx < 0:
+        return false
+    val e = dir.entries[idx]
+    val live = match e.state:
+        case Live: true
+        case _: false
+    if not live or e.generation != h.generation:
+        return false
+    dir.entries[idx].extent = new_extent
+    true
+
+pub fn core_dir_arena_reset_v1(dir: ObjectDirectoryV1, allocator_id: u32, reset_site: SemanticOriginV1):
+    val target_epoch = dir.current_arena_epoch
+    dir.current_arena_epoch = dir.current_arena_epoch + 1
+    var i: i64 = 0
+    while i < dir.entries.len():
+        if dir.entries[i].allocator_id == allocator_id and dir.entries[i].arena_epoch <= target_epoch:
+            dir.entries[i].state = ObjectLifecycleStateV1.Retired
+            dir.entries[i].free_origin = Some(reset_site)
+        i = i + 1
+
+pub fn core_dir_check_access_v1(
+    dir: ObjectDirectoryV1,
+    store: SanitizerFindingStoreV1,
+    h: PoolHandleV1,
+    offset: i64,
+    width: i64,
+    site_origin: SemanticOriginV1,
+    witness_id: text?
+) -> CheckedPoolReadOutcomeV1:
+    val idx = _find_entry_idx(dir, h.addr_space, h.allocator_id, h.slot)
+    if idx < 0:
+        val gen_out = check_object_generation_v1(h.generation, 0, false, false)
+        val f = SpyFindingV1(
+            run_id: store.run_id,
+            producer_id: "sanitizer.core_directory",
+            producer_version: "1.0.0",
+            producer_incarnation: 1,
+            producer_seq: 0,
+            clock_ticks: None,
+            property_id: "POOL-UNKNOWN-HANDLE-01",
+            category: if dir.pre_attach_unknown: "address.pre_attach_unknown_object" else: "address.unknown_object",
+            severity: "error",
+            origin: site_origin,
+            actual_site: None,
+            runtime_epoch: store.runtime_epoch,
+            context_id: 1,
+            expected_generation: Some(h.generation as i64),
+            observed_generation: None,
+            failing_offset: Some(offset),
+            failing_width: Some(width),
+            failing_lane: None,
+            witness_id: witness_id,
+            payload_exposed: false
+        )
+        core_record_finding_v1(store, f)
+        return gen_out
+
+    val e = dir.entries[idx]
+    val live = match e.state:
+        case Live: true
+        case _: false
+    val gen_out = check_object_generation_v1(h.generation, e.generation, live, true)
+    if not gen_out.ok:
+        val f = SpyFindingV1(
+            run_id: store.run_id,
+            producer_id: "sanitizer.core_directory",
+            producer_version: "1.0.0",
+            producer_incarnation: 1,
+            producer_seq: 0,
+            clock_ticks: None,
+            property_id: if gen_out.error == CheckedOpErrorKindV1.StaleGeneration: "POOL-STALE-HANDLE-01" else: "POOL-UAF-01",
+            category: "address.{checked_op_error_name_v1(gen_out.error)}",
+            severity: "error",
+            origin: site_origin,
+            actual_site: None,
+            runtime_epoch: store.runtime_epoch,
+            context_id: 1,
+            expected_generation: Some(h.generation as i64),
+            observed_generation: Some(e.generation as i64),
+            failing_offset: Some(offset),
+            failing_width: Some(width),
+            failing_lane: None,
+            witness_id: witness_id,
+            payload_exposed: false
+        )
+        core_record_finding_v1(store, f)
+        return gen_out
+
+    val b_err = check_extent_bounds_v1(offset, width, e.extent)
+    if b_err != CheckedOpErrorKindV1.None_:
+        val f = SpyFindingV1(
+            run_id: store.run_id,
+            producer_id: "sanitizer.core_directory",
+            producer_version: "1.0.0",
+            producer_incarnation: 1,
+            producer_seq: 0,
+            clock_ticks: None,
+            property_id: "ASAN-OOB-01",
+            category: "address.{checked_op_error_name_v1(b_err)}",
+            severity: "error",
+            origin: site_origin,
+            actual_site: None,
+            runtime_epoch: store.runtime_epoch,
+            context_id: 1,
+            expected_generation: Some(h.generation as i64),
+            observed_generation: Some(e.generation as i64),
+            failing_offset: Some(offset),
+            failing_width: Some(width),
+            failing_lane: None,
+            witness_id: witness_id,
+            payload_exposed: false
+        )
+        core_record_finding_v1(store, f)
+        return CheckedPoolReadOutcomeV1(
+            ok: false,
+            payload_exposed: false,
+            expected_generation: h.generation,
+            actual_generation: e.generation,
+            error: b_err
+        )
+
+    CheckedPoolReadOutcomeV1(
+        ok: true,
+        payload_exposed: true,
+        expected_generation: h.generation,
+        actual_generation: e.generation,
+        error: CheckedOpErrorKindV1.None_
+    )

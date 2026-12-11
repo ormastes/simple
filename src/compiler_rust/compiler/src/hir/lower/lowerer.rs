@@ -116,6 +116,13 @@ pub struct Lowerer {
     /// fail closed like a `val`-position match. Compared by address only.
     /// doc/08_tracking/bug/seed_value_match_no_arm_yields_nil_2026-11-02.md
     pub(super) value_tail_match: Option<usize>,
+    /// Addresses of the bare-name expression statements that are the implicit
+    /// return value of the function being lowered (its tail, through tail
+    /// `if`/`elif`/`else` and `match` arms), when the declared return type is
+    /// a typed non-optional slot. A presence-narrowed name there is returned
+    /// as its payload, not as the Option. Compared by address only.
+    /// doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md
+    pub(super) fn_tail_value_names: std::collections::HashSet<usize>,
     /// Module resolver for loading types from imports (optional for backward compatibility)
     pub(super) module_resolver: Option<ModuleResolver>,
     /// Current file being compiled (for resolving relative imports)
@@ -589,6 +596,7 @@ impl Lowerer {
             current_pattern_span: None,
             current_stmt_line: None,
             value_tail_match: None,
+            fn_tail_value_names: std::collections::HashSet::new(),
             module_resolver: None,
             current_file: None,
             loaded_modules: HashSet::new(),
@@ -717,6 +725,7 @@ impl Lowerer {
             current_pattern_span: None,
             current_stmt_line: None,
             value_tail_match: None,
+            fn_tail_value_names: std::collections::HashSet::new(),
             module_resolver: Some(module_resolver),
             current_file: Some(current_file),
             loaded_modules: HashSet::new(),
@@ -868,6 +877,7 @@ impl Lowerer {
             current_pattern_span: None,
             current_stmt_line: None,
             value_tail_match: None,
+            fn_tail_value_names: std::collections::HashSet::new(),
             module_resolver: None,
             current_file: None,
             loaded_modules: HashSet::new(),

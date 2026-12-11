@@ -1,0 +1,270 @@
+"""
+## Purpose and Audience
+Validates Track 3 host-default static binary generation vs highly-dynloadable provider
+admission, in-memory ELF/Mach-O/COFF object validation, deterministic cache keys,
+static/dynamic provider parity, fast-or-equal hot-path invariants, and zero-leak soak
+behavior for compiler backend engineers.
+
+Scope: std.common.rt_base.codegen_contracts_v1, compiler.common.backend_plugin.dynload_policy_v1, compiler.backend.backend_plugin.highly_dynloadable_v1
+Requirements: REQ-CG-001, REQ-CG-002, REQ-CG-006, REQ-CG-009, REQ-CG-024
+Research: doc/01_research/local/spy_sessions_and_sanitizers_carbon.md
+Plan: doc/03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md
+Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon_v1.md
+Design: doc/05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.common.rt_base.codegen_contracts_v1.{
+    CODEGEN_PLUGIN_ENTRY_SYMBOL_V1,
+    HostDefaultBinaryTargetV1, CodegenLoadResidencyV1, CodegenResidencyDecisionV1,
+    host_default_binary_target_v1, codegen_load_residency_name_v1,
+    classify_codegen_residency_v1, verify_static_dynamic_provider_parity_v1,
+    compute_codegen_cache_key_v1,
+    verify_codegen_fast_or_equal_v1, verify_codegen_zero_leak_soak_v1
+}
+use compiler.common.backend_plugin.model.{
+    BACKEND_PLUGIN_ABI_VERSION_V1, BACKEND_PLUGIN_DESCRIPTOR_MIN_SIZE_V1,
+    BackendRole, BackendCapability, BackendPluginRequestV1, BackendPluginDescriptorV1,
+    backend_plugin_vtable_v1_all_operations,
+    backend_capability_attestation_confirmed_features_v2,
+    backend_capability_attestation_bridge_projected_v2
+}
+use compiler.common.backend_plugin.dynload_policy_v1.{
+    admit_highly_dynloadable_request_v1
+}
+use compiler.backend.backend_plugin.highly_dynloadable_v1.{
+    validate_native_object_bytes_v1,
+    admit_or_reject_codegen_provider_v1,
+    publish_native_artifact_checked_v1
+}
+
+fn _make_request(
+    role: BackendRole,
+    backend_name: text,
+    target: text,
+    features: [text],
+    caps: [BackendCapability],
+    plugin_path: text,
+    has_plugin: bool
+) -> BackendPluginRequestV1:
+    BackendPluginRequestV1(
+        role: role,
+        backend_name: backend_name,
+        target: target,
+        cpu: "generic",
+        features: features,
+        optimization: "O2",
+        mir_abi_digest: "simple-mir-v1",
+        required_capabilities: caps,
+        plugin_path: plugin_path,
+        has_plugin_path: has_plugin
+    )
+
+fn _make_attested_descriptor(
+    backend_name: text,
+    targets: [text],
+    caps: [BackendCapability],
+    features: [text]
+) -> BackendPluginDescriptorV1:
+    BackendPluginDescriptorV1(
+        abi_version: BACKEND_PLUGIN_ABI_VERSION_V1,
+        descriptor_size: BACKEND_PLUGIN_DESCRIPTOR_MIN_SIZE_V1,
+        provider_identity: backend_name,
+        provider_version: "provider-v2.0",
+        build_id: "build-" + backend_name + "-001",
+        mir_abi_digest: "simple-mir-v1",
+        roles: [BackendRole.CompilerAot, BackendRole.InterpreterJit],
+        targets: targets,
+        capabilities: caps,
+        vtable: backend_plugin_vtable_v1_all_operations(),
+        attestation: backend_capability_attestation_confirmed_features_v2(
+            targets, ["generic"], features
+        )
+    )
+
+fn _minimal_valid_elf64_with_func() -> [i64]:
+    # 64-byte ELF64 header + 64-byte null shdr + 64-byte .text shdr (size 4, offset 192) + 4-byte .text + 72-byte .symtab (3 entries)
+    var b: [i64] = []
+    for _ in 0..268:
+        b.push(0)
+    # e_ident: 0x7F 'E' 'L' 'F', ELFCLASS64=2, ELFDATA2LSB=1, EV_CURRENT=1
+    b[0] = 0x7f
+    b[1] = 0x45
+    b[2] = 0x4c
+    b[3] = 0x46
+    b[4] = 2
+    b[5] = 1
+    b[6] = 1
+    # e_type=ET_REL(1), e_machine=EM_X86_64(62), e_version=1
+    b[16] = 1
+    b[18] = 62
+    b[20] = 1
+    # e_shoff = 64
+    b[40] = 64
+    # e_ehsize = 64, e_shentsize = 64, e_shnum = 3
+    b[52] = 64
+    b[58] = 64
+    b[60] = 3
+    # Shdr[1] at 128: .text SHT_PROGBITS(1), SHF_ALLOC|SHF_EXECINSTR(6), sh_offset=256, sh_size=4
+    b[128 + 4] = 1
+    b[128 + 8] = 6
+    b[128 + 24] = 256
+    b[128 + 32] = 4
+    # Shdr[2] at 192: .symtab SHT_SYMTAB(2), sh_size=72 (3 symbols > 2)
+    b[192 + 4] = 2
+    b[192 + 32] = 72
+    # .text bytes at 256: push rbp; mov rax, 42; ret
+    b[256] = 0x55
+    b[257] = 0xb8
+    b[258] = 0x2a
+    b[259] = 0xc3
+    b
+
+fn _compile_native_stub_elf64() -> [i64]:
+    # Simulates compile_native_stub: 1-byte .text [0xc3] and <= 2 symbols
+    var b: [i64] = []
+    for _ in 0..268:
+        b.push(0)
+    b[0] = 0x7f
+    b[1] = 0x45
+    b[2] = 0x4c
+    b[3] = 0x46
+    b[4] = 2
+    b[5] = 1
+    b[6] = 1
+    b[16] = 1
+    b[18] = 62
+    b[20] = 1
+    b[40] = 64
+    b[52] = 64
+    b[58] = 64
+    b[60] = 3
+    # Shdr[1] at 128: .text sh_offset=256, sh_size=1
+    b[128 + 4] = 1
+    b[128 + 8] = 6
+    b[128 + 24] = 256
+    b[128 + 32] = 1
+    # Shdr[2] at 192: .symtab sh_size=48 (only 2 entries)
+    b[192 + 4] = 2
+    b[192 + 32] = 48
+    b[256] = 0xc3
+    b
+
+describe("Host-default static binary generation vs highly-dynloadable codegen policy"):
+    # @manual_section Primary workflow
+    it "classifies host-default native AOT as static resident and all other providers/targets as dynload-required":
+        # @req REQ-CG-001
+        step("Classify host x86_64 native AOT vs llvm, cranelift, gpu, source-emit, cross-ISA, and JIT")
+        val host = host_default_binary_target_v1("linux", "x86_64")
+        val d_host = classify_codegen_residency_v1(host, "native", "host", "compiler_aot", false, false, false)
+        val d_llvm = classify_codegen_residency_v1(host, "llvm", "x86_64", "compiler_aot", false, false, false)
+        val d_cl = classify_codegen_residency_v1(host, "cranelift", "host", "compiler_aot", false, false, false)
+        val d_cuda = classify_codegen_residency_v1(host, "cuda", "cuda-ptx", "compiler_aot", true, false, false)
+        val d_wasm = classify_codegen_residency_v1(host, "wasm", "wasm32", "compiler_aot", false, true, true)
+        val d_arm = classify_codegen_residency_v1(host, "native", "aarch64", "compiler_aot", false, false, true)
+        val d_jit = classify_codegen_residency_v1(host, "native", "host", "interpreter_jit", false, false, false)
+
+        val capture_residency = (
+            codegen_load_residency_name_v1(d_host.residency) + "|" +
+            codegen_load_residency_name_v1(d_llvm.residency) + "|" +
+            codegen_load_residency_name_v1(d_cuda.residency) + "|" +
+            codegen_load_residency_name_v1(d_arm.residency)
+        )
+        expect(host.default_target_triple).to_equal("x86_64-unknown-linux-gnu")
+        expect(host.object_format).to_equal("elf")
+        expect(codegen_load_residency_name_v1(d_host.residency)).to_equal("host_default_static_resident")
+        expect(codegen_load_residency_name_v1(d_llvm.residency)).to_equal("dynload_required")
+        expect(codegen_load_residency_name_v1(d_cl.residency)).to_equal("dynload_required")
+        expect(codegen_load_residency_name_v1(d_cuda.residency)).to_equal("dynload_required")
+        expect(codegen_load_residency_name_v1(d_wasm.residency)).to_equal("dynload_required")
+        expect(codegen_load_residency_name_v1(d_arm.residency)).to_equal("dynload_required")
+        expect(codegen_load_residency_name_v1(d_jit.residency)).to_equal("dynload_required")
+        expect(d_llvm.plugin_entry_symbol).to_equal(CODEGEN_PLUGIN_ENTRY_SYMBOL_V1)
+        expect(capture_residency).to_contain("host_default_static_resident|dynload_required")
+
+    # @fold Secondary and adverse verification
+    it "enforces strict dynload admission and preserves prior good artifact receipt on stub or bad magic failure":
+        # @req REQ-CG-001
+        # @req REQ-CG-002
+        step("Admit static host-default native, reject unattested/builtin dynload providers, and verify ELF stub rejection")
+        val host = host_default_binary_target_v1("linux", "x86_64")
+        val req_host = _make_request(BackendRole.CompilerAot, "native", "host", [], [BackendCapability.ObjectEmit], "", false)
+        val v_host = admit_or_reject_codegen_provider_v1(host, req_host, None, true)
+        expect(v_host.ok).to_equal(true)
+
+        val req_llvm_builtin = _make_request(BackendRole.CompilerAot, "llvm", "x86_64", [], [BackendCapability.ObjectEmit], "", false)
+        val v_llvm_rej = admit_highly_dynloadable_request_v1(host, req_llvm_builtin, None, true)
+        expect(v_llvm_rej.ok).to_equal(false)
+        expect(v_llvm_rej.reason).to_contain("strict dynload policy")
+
+        val bridge_desc = BackendPluginDescriptorV1(
+            abi_version: BACKEND_PLUGIN_ABI_VERSION_V1,
+            descriptor_size: BACKEND_PLUGIN_DESCRIPTOR_MIN_SIZE_V1,
+            provider_identity: "llvm",
+            provider_version: "dynamic-bridge-v1",
+            build_id: "b1",
+            mir_abi_digest: "simple-mir-v1",
+            roles: [BackendRole.CompilerAot],
+            targets: ["x86_64"],
+            capabilities: [BackendCapability.ObjectEmit],
+            vtable: backend_plugin_vtable_v1_all_operations(),
+            attestation: backend_capability_attestation_bridge_projected_v2()
+        )
+        val req_llvm_dyn = _make_request(BackendRole.CompilerAot, "llvm", "x86_64", ["avx2"], [BackendCapability.ObjectEmit], "/plugins/libllvm.so", true)
+        val v_bridge_rej = admit_or_reject_codegen_provider_v1(host, req_llvm_dyn, Some(bridge_desc), true)
+        expect(v_bridge_rej.ok).to_equal(false)
+
+        val good_desc = _make_attested_descriptor("llvm", ["x86_64"], [BackendCapability.ObjectEmit], ["avx2"])
+        val v_llvm_ok = admit_or_reject_codegen_provider_v1(host, req_llvm_dyn, Some(good_desc), true)
+        expect(v_llvm_ok.ok).to_equal(true)
+
+        val valid_elf = _minimal_valid_elf64_with_func()
+        val stub_elf = _compile_native_stub_elf64()
+        val pub_good = publish_native_artifact_checked_v1(None, v_host, valid_elf, "elf64")
+        expect(pub_good.published).to_equal(true)
+        val pub_fail = publish_native_artifact_checked_v1(pub_good.active_receipt_opt, v_host, stub_elf, "elf64")
+        val bad_magic = validate_native_object_bytes_v1([0, 1, 2, 3], "elf64")
+        val capture_pub = "good={pub_good.published}|fail_pub={pub_fail.published}|kept={pub_fail.active_receipt_opt.is_some()}"
+        expect(pub_fail.published).to_equal(false)
+        expect(pub_fail.active_receipt_opt.is_some()).to_equal(true)
+        expect(bad_magic.is_err()).to_equal(true)
+        expect(capture_pub).to_contain("kept=true")
+
+    it "verifies cache-key epoch invariance, static/dynamic parity, fast-or-equal hot-path, and zero-leak soak":
+        # @req REQ-CG-006
+        # @req REQ-CG-009
+        # @req REQ-CG-024
+        step("Check cache-key sensitivity vs session_epoch_ignored, CG09 parity, fast-or-equal, and 1200-cycle zero-leak soak")
+        val k_base = compute_codegen_cache_key_v1("mir-a", "dep-1", "x86_64", "sysv", ["sse2", "avx2"], "drv-1", "prov-1", "chk-off", 1, 10)
+        val k_epoch = compute_codegen_cache_key_v1("mir-a", "dep-1", "x86_64", "sysv", ["avx2", "sse2"], "drv-1", "prov-1", "chk-off", 1, 999)
+        val k_isa = compute_codegen_cache_key_v1("mir-a", "dep-1", "aarch64", "aapcs", ["avx2", "sse2"], "drv-1", "prov-1", "chk-off", 1, 10)
+        val k_prof = compute_codegen_cache_key_v1("mir-a", "dep-1", "x86_64", "sysv", ["avx2", "sse2"], "drv-1", "prov-1", "chk-on", 1, 10)
+        val k_drv = compute_codegen_cache_key_v1("mir-a", "dep-1", "x86_64", "sysv", ["avx2", "sse2"], "drv-2", "prov-1", "chk-off", 1, 10)
+
+        expect(k_base).to_equal(k_epoch)
+        expect(k_base != k_isa).to_equal(true)
+        expect(k_base != k_prof).to_equal(true)
+        expect(k_base != k_drv).to_equal(true)
+
+        val host = host_default_binary_target_v1("linux", "x86_64")
+        val p_cross = verify_static_dynamic_provider_parity_v1(
+            host, "native", "aarch64", 1, 1, "mir-a", "mir-a", 64, 64,
+            ["neon"], ["neon"], ["neon"], ["sse2"], false
+        )
+        val p_host_missing = verify_static_dynamic_provider_parity_v1(
+            host, "native", "x86_64", 1, 1, "mir-a", "mir-a", 64, 64,
+            ["avx512f"], ["avx512f"], ["avx512f"], ["sse2", "avx2"], true
+        )
+        expect(p_cross.ok).to_equal(true)
+        expect(p_host_missing.ok).to_equal(false)
+
+        val valid_elf = _minimal_valid_elf64_with_func()
+        val fast_ok = verify_codegen_fast_or_equal_v1(host, valid_elf, valid_elf, 1000, 950)
+        val fast_slow = verify_codegen_fast_or_equal_v1(host, valid_elf, valid_elf, 1000, 1200)
+        val soak_ok = verify_codegen_zero_leak_soak_v1(1200)
+        val capture_soak = "epoch_eq={k_base == k_epoch}|fast={fast_ok}|soak={soak_ok}"
+        expect(fast_ok).to_equal(true)
+        expect(fast_slow).to_equal(false)
+        expect(soak_ok).to_equal(true)
+        expect(capture_soak).to_contain("soak=true")

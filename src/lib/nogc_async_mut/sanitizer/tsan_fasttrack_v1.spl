@@ -1,0 +1,274 @@
+# Bounded task-indexed FastTrack happens-before race detector in nogc_async_mut.
+# Tracks logical task vector clocks (surviving OS worker migration), interval-split
+# byte-run cells, concurrent shared readers, and release/acquire token synchronization.
+
+#![allow(primitive_api)]
+# reason: Vector-clock epochs, logical task generations, and byte-run boundary indices.
+
+pub struct TsanTaskClockEntryV1:
+    owner_task: u64
+    clock: u64
+
+pub struct TsanTaskClockV1:
+    task_gen: u64
+    entries: [TsanTaskClockEntryV1]
+    local_tick: u64
+
+pub struct TsanEpochPairV1:
+    task_gen: u64
+    clock: u64
+
+pub struct TsanByteRunCellV1:
+    object_key: u64
+    start_off: i64
+    end_off: i64
+    write_epoch: TsanEpochPairV1
+    read_epoch: TsanEpochPairV1
+    shared_readers: [TsanEpochPairV1]
+
+pub struct TsanSyncTokenV1:
+    token_id: u64
+    vector_snapshot: [TsanTaskClockEntryV1]
+
+pub struct TsanRaceReportV1:
+    race_detected: bool
+    reason: text
+    partial_history: bool
+    object_key: u64
+    offset: i64
+    task_gen: u64
+    conflicting_task_gen: u64
+
+pub struct TsanFastTrackEngineV1:
+    clocks: [TsanTaskClockV1]
+    cells: [TsanByteRunCellV1]
+    sync_tokens: [TsanSyncTokenV1]
+    pre_attach_unknown: bool
+    missing_sync_producer: bool
+    first_race: TsanRaceReportV1?
+    total_races: u64
+
+pub fn tsan_ft_new_v1(pre_attach_unknown: bool, missing_sync_producer: bool) -> TsanFastTrackEngineV1:
+    TsanFastTrackEngineV1(
+        clocks: [],
+        cells: [],
+        sync_tokens: [],
+        pre_attach_unknown: pre_attach_unknown,
+        missing_sync_producer: missing_sync_producer,
+        first_race: None,
+        total_races: 0
+    )
+
+fn _ensure_task_clock_idx(eng: TsanFastTrackEngineV1, task_gen: u64) -> i64:
+    var i: i64 = 0
+    while i < eng.clocks.len():
+        if eng.clocks[i].task_gen == task_gen:
+            return i
+        i = i + 1
+    val init_entries = [TsanTaskClockEntryV1(owner_task: task_gen, clock: 1)]
+    eng.clocks.push(TsanTaskClockV1(task_gen: task_gen, entries: init_entries, local_tick: 1))
+    eng.clocks.len() - 1
+
+fn _clock_get(tc: TsanTaskClockV1, owner_task: u64) -> u64:
+    for e in tc.entries:
+        if e.owner_task == owner_task:
+            return e.clock
+    0
+
+fn _clock_set(tc: TsanTaskClockV1, owner_task: u64, val_c: u64) -> TsanTaskClockV1:
+    var updated = tc
+    var i: i64 = 0
+    while i < updated.entries.len():
+        if updated.entries[i].owner_task == owner_task:
+            if val_c > updated.entries[i].clock:
+                updated.entries[i].clock = val_c
+            return updated
+        i = i + 1
+    updated.entries.push(TsanTaskClockEntryV1(owner_task: owner_task, clock: val_c))
+    updated
+
+fn _happens_before(eng: TsanFastTrackEngineV1, earlier: TsanEpochPairV1, current_task: u64) -> bool:
+    if earlier.task_gen == 0 or earlier.clock == 0:
+        return true
+    if earlier.task_gen == current_task:
+        return true
+    val ci = _ensure_task_clock_idx(eng, current_task)
+    val seen = _clock_get(eng.clocks[ci], earlier.task_gen)
+    earlier.clock <= seen
+
+pub fn tsan_ft_task_tick_v1(eng: TsanFastTrackEngineV1, task_gen: u64) -> u64:
+    val ci = _ensure_task_clock_idx(eng, task_gen)
+    val next_c = eng.clocks[ci].local_tick + 1
+    var updated_tc = _clock_set(eng.clocks[ci], task_gen, next_c)
+    updated_tc.local_tick = next_c
+    eng.clocks[ci] = updated_tc
+    next_c
+
+pub fn tsan_ft_release_v1(eng: TsanFastTrackEngineV1, task_gen: u64, token_id: u64):
+    val ci = _ensure_task_clock_idx(eng, task_gen)
+    val snap = eng.clocks[ci].entries
+    _ = tsan_ft_task_tick_v1(eng, task_gen)
+    var i: i64 = 0
+    while i < eng.sync_tokens.len():
+        if eng.sync_tokens[i].token_id == token_id:
+            eng.sync_tokens[i] = TsanSyncTokenV1(token_id: token_id, vector_snapshot: snap)
+            return
+        i = i + 1
+    eng.sync_tokens.push(TsanSyncTokenV1(token_id: token_id, vector_snapshot: snap))
+
+pub fn tsan_ft_acquire_v1(eng: TsanFastTrackEngineV1, task_gen: u64, token_id: u64) -> bool:
+    val ci = _ensure_task_clock_idx(eng, task_gen)
+    var si: i64 = 0
+    while si < eng.sync_tokens.len():
+        if eng.sync_tokens[si].token_id == token_id:
+            for e in eng.sync_tokens[si].vector_snapshot:
+                eng.clocks[ci] = _clock_set(eng.clocks[ci], e.owner_task, e.clock)
+            return true
+        si = si + 1
+    false
+
+pub fn tsan_ft_relaxed_atomic_access_v1(eng: TsanFastTrackEngineV1, task_gen: u64):
+    # Relaxed atomic accesses neither create nor acquire plain-memory synchronization edges (S15).
+    tsan_ft_task_tick_v1(eng, task_gen)
+
+fn _split_cells_for_range(eng: TsanFastTrackEngineV1, object_key: u64, start_off: i64, end_off: i64):
+    var next_cells: [TsanByteRunCellV1] = []
+    var existing_any = false
+    for cell in eng.cells:
+        if cell.object_key != object_key or cell.end_off <= start_off or cell.start_off >= end_off:
+            next_cells.push(cell)
+            continue
+        existing_any = true
+        if cell.start_off < start_off:
+            next_cells.push(TsanByteRunCellV1(
+                object_key: cell.object_key,
+                start_off: cell.start_off,
+                end_off: start_off,
+                write_epoch: cell.write_epoch,
+                read_epoch: cell.read_epoch,
+                shared_readers: cell.shared_readers
+            ))
+        val mid_start = if cell.start_off > start_off: cell.start_off else: start_off
+        val mid_end = if cell.end_off < end_off: cell.end_off else: end_off
+        next_cells.push(TsanByteRunCellV1(
+            object_key: cell.object_key,
+            start_off: mid_start,
+            end_off: mid_end,
+            write_epoch: cell.write_epoch,
+            read_epoch: cell.read_epoch,
+            shared_readers: cell.shared_readers
+        ))
+        if cell.end_off > end_off:
+            next_cells.push(TsanByteRunCellV1(
+                object_key: cell.object_key,
+                start_off: end_off,
+                end_off: cell.end_off,
+                write_epoch: cell.write_epoch,
+                read_epoch: cell.read_epoch,
+                shared_readers: cell.shared_readers
+            ))
+    if not existing_any:
+        val zero_ep = TsanEpochPairV1(task_gen: 0, clock: 0)
+        next_cells.push(TsanByteRunCellV1(
+            object_key: object_key,
+            start_off: start_off,
+            end_off: end_off,
+            write_epoch: zero_ep,
+            read_epoch: zero_ep,
+            shared_readers: []
+        ))
+    while eng.cells.len() > 0:
+        _ = eng.cells.pop()
+    for nc in next_cells:
+        eng.cells.push(nc)
+
+pub fn tsan_ft_check_access_v1(
+    eng: TsanFastTrackEngineV1,
+    task_gen: u64,
+    object_key: u64,
+    offset: i64,
+    width: i64,
+    is_write: bool
+) -> TsanRaceReportV1:
+    val partial = eng.pre_attach_unknown or eng.missing_sync_producer
+    if width <= 0 or offset < 0:
+        return TsanRaceReportV1(
+            race_detected: false, reason: "empty_or_negative_range", partial_history: partial,
+            object_key: object_key, offset: offset, task_gen: task_gen, conflicting_task_gen: 0
+        )
+    val cur_c = tsan_ft_task_tick_v1(eng, task_gen)
+    val cur_ep = TsanEpochPairV1(task_gen: task_gen, clock: cur_c)
+    val end_off = offset + width
+    _split_cells_for_range(eng, object_key, offset, end_off)
+
+    var race_found = false
+    var conflict_task: u64 = 0
+    var race_reason = "clean"
+    var i: i64 = 0
+    while i < eng.cells.len():
+        if eng.cells[i].object_key == object_key and eng.cells[i].start_off < end_off and eng.cells[i].end_off > offset:
+            val cell = eng.cells[i]
+            if not _happens_before(eng, cell.write_epoch, task_gen):
+                race_found = true
+                conflict_task = cell.write_epoch.task_gen
+                race_reason = if is_write: "write_write_race" else: "write_read_race"
+            if is_write:
+                if cell.read_epoch.task_gen != 0 and not _happens_before(eng, cell.read_epoch, task_gen):
+                    race_found = true
+                    conflict_task = cell.read_epoch.task_gen
+                    race_reason = "read_write_race"
+                for sr in cell.shared_readers:
+                    if not _happens_before(eng, sr, task_gen):
+                        race_found = true
+                        conflict_task = sr.task_gen
+                        race_reason = "shared_read_write_race"
+                eng.cells[i] = TsanByteRunCellV1(
+                    object_key: cell.object_key,
+                    start_off: cell.start_off,
+                    end_off: cell.end_off,
+                    write_epoch: cur_ep,
+                    read_epoch: TsanEpochPairV1(task_gen: 0, clock: 0),
+                    shared_readers: []
+                )
+            else:
+                if cell.read_epoch.task_gen == 0 or _happens_before(eng, cell.read_epoch, task_gen):
+                    eng.cells[i] = TsanByteRunCellV1(
+                        object_key: cell.object_key,
+                        start_off: cell.start_off,
+                        end_off: cell.end_off,
+                        write_epoch: cell.write_epoch,
+                        read_epoch: cur_ep,
+                        shared_readers: cell.shared_readers
+                    )
+                else:
+                    # Upgrade read_epoch -> shared_readers (S27).
+                    var next_readers: [TsanEpochPairV1] = []
+                    for sr in cell.shared_readers:
+                        next_readers.push(sr)
+                    if next_readers.len() == 0:
+                        next_readers.push(cell.read_epoch)
+                    next_readers.push(cur_ep)
+                    eng.cells[i] = TsanByteRunCellV1(
+                        object_key: cell.object_key,
+                        start_off: cell.start_off,
+                        end_off: cell.end_off,
+                        write_epoch: cell.write_epoch,
+                        read_epoch: cell.read_epoch,
+                        shared_readers: next_readers
+                    )
+        i = i + 1
+
+    val report = TsanRaceReportV1(
+        race_detected: race_found,
+        reason: if race_found: race_reason else: if partial: "clean_with_partial_history" else: "clean",
+        partial_history: partial,
+        object_key: object_key,
+        offset: offset,
+        task_gen: task_gen,
+        conflicting_task_gen: conflict_task
+    )
+    if race_found:
+        eng.total_races = eng.total_races + 1
+        if eng.first_race.is_none():
+            eng.first_race = Some(report)
+    report

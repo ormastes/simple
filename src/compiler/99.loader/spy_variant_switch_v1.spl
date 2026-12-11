@@ -1,0 +1,204 @@
+# Loader variant switch & 8-slot fiber-pin retention registry for prepared native targets,
+# plus GPU multi-stream fence qualification and active-lane convergence tracking (SPY-03, SPY-06, S10, S11, S18).
+
+#![allow(primitive_api)]
+# reason: Loader generation table, pin counts, and stream fence IDs over 8-slot resident array.
+
+use std.common.rt_base.semantic_origin_v1.{
+    SemanticBuildIdV1, ModuleInstanceIdV1, BuildCheckManifestV1
+}
+use std.common.rt_base.checked_ops_v1.{CheckedMaskOutcomeV1, check_masked_lanes_v1}
+
+pub const LOADER_HOTSWAP_MAX_SLOTS_V1: i64 = 8
+pub const SMF_E_HOTSWAP_FULL_V1: text = "SMF-E-HOTSWAP-FULL"
+pub const LOADER_E_STALE_MANIFEST_V1: text = "LOADER-E-STALE-MANIFEST"
+pub const LOADER_E_UNSUPPORTED_DEVICE_V1: text = "LOADER-E-UNSUPPORTED-DEVICE"
+
+pub enum VariantSwitchStatusV1:
+    Activated
+    RolledBackKeepPrevious
+    CapacityFullHotswap
+    StaleManifestRefused
+
+pub struct VariantSlotRecordV1:
+    generation: u64
+    manifest: BuildCheckManifestV1
+    pinned_frames: i64
+    retired: bool
+
+pub struct PreparedVariantRegistryV1:
+    active_generation: u64
+    slots: [VariantSlotRecordV1]
+    retired_reclaimed_count: i64
+
+pub struct VariantSwitchOutcomeV1:
+    status: VariantSwitchStatusV1
+    error_code: text
+    active_generation: u64
+    active_slot_count: i64
+
+pub fn prepared_variant_registry_new_v1(initial_manifest: BuildCheckManifestV1) -> PreparedVariantRegistryV1:
+    val first = VariantSlotRecordV1(
+        generation: 1,
+        manifest: initial_manifest,
+        pinned_frames: 0,
+        retired: false
+    )
+    PreparedVariantRegistryV1(
+        active_generation: 1,
+        slots: [first],
+        retired_reclaimed_count: 0
+    )
+
+pub fn prepared_variant_pin_frame_v1(reg: PreparedVariantRegistryV1, gen_id: u64) -> bool:
+    var i: i64 = 0
+    while i < reg.slots.len():
+        if reg.slots[i].generation == gen_id and not reg.slots[i].retired:
+            reg.slots[i].pinned_frames = reg.slots[i].pinned_frames + 1
+            return true
+        i = i + 1
+    false
+
+pub fn prepared_variant_release_frame_v1(reg: PreparedVariantRegistryV1, gen_id: u64) -> bool:
+    var i: i64 = 0
+    var released = false
+    while i < reg.slots.len():
+        if reg.slots[i].generation == gen_id:
+            if reg.slots[i].pinned_frames > 0:
+                reg.slots[i].pinned_frames = reg.slots[i].pinned_frames - 1
+            if reg.slots[i].pinned_frames == 0 and reg.slots[i].generation != reg.active_generation and not reg.slots[i].retired:
+                reg.slots[i].retired = true
+                reg.retired_reclaimed_count = reg.retired_reclaimed_count + 1
+            released = true
+        i = i + 1
+    released
+
+fn _live_resident_slot_count(reg: PreparedVariantRegistryV1) -> i64:
+    var count: i64 = 0
+    for s in reg.slots:
+        if not s.retired:
+            count = count + 1
+    count
+
+pub fn prepared_variant_switch_v1(
+    reg: PreparedVariantRegistryV1,
+    expected_build_id: text,
+    candidate_manifest: BuildCheckManifestV1,
+    simulate_stage_fail: bool
+) -> VariantSwitchOutcomeV1:
+    if candidate_manifest.build_id.digest != expected_build_id:
+        return VariantSwitchOutcomeV1(
+            status: VariantSwitchStatusV1.StaleManifestRefused,
+            error_code: LOADER_E_STALE_MANIFEST_V1,
+            active_generation: reg.active_generation,
+            active_slot_count: _live_resident_slot_count(reg)
+        )
+    if simulate_stage_fail:
+        return VariantSwitchOutcomeV1(
+            status: VariantSwitchStatusV1.RolledBackKeepPrevious,
+            error_code: "STAGE-PREPARE-FAILED",
+            active_generation: reg.active_generation,
+            active_slot_count: _live_resident_slot_count(reg)
+        )
+
+    # Reclaim unpinned non-active slots first; if all 8 resident slots remain pinned -> SMF-E-HOTSWAP-FULL (SPY-06).
+    var i: i64 = 0
+    while i < reg.slots.len():
+        if not reg.slots[i].retired and reg.slots[i].generation != reg.active_generation and reg.slots[i].pinned_frames == 0:
+            reg.slots[i].retired = true
+            reg.retired_reclaimed_count = reg.retired_reclaimed_count + 1
+        i = i + 1
+
+    val live_n = _live_resident_slot_count(reg)
+    if live_n >= LOADER_HOTSWAP_MAX_SLOTS_V1:
+        return VariantSwitchOutcomeV1(
+            status: VariantSwitchStatusV1.CapacityFullHotswap,
+            error_code: SMF_E_HOTSWAP_FULL_V1,
+            active_generation: reg.active_generation,
+            active_slot_count: live_n
+        )
+
+    val next_gen = reg.active_generation + 1
+    reg.slots.push(VariantSlotRecordV1(
+        generation: next_gen,
+        manifest: candidate_manifest,
+        pinned_frames: 0,
+        retired: false
+    ))
+    reg.active_generation = next_gen
+    VariantSwitchOutcomeV1(
+        status: VariantSwitchStatusV1.Activated,
+        error_code: "",
+        active_generation: next_gen,
+        active_slot_count: _live_resident_slot_count(reg)
+    )
+
+pub fn prepared_variant_can_resolve_gen_v1(reg: PreparedVariantRegistryV1, gen_id: u64) -> bool:
+    for s in reg.slots:
+        if s.generation == gen_id and not s.retired:
+            return true
+    false
+
+pub struct GpuLaunchRecordV1:
+    launch_id: u64
+    stream_id: u64
+    buffer_id: u64
+    fence_seq: u64
+    fence_completed: bool
+    has_convergent_barrier: bool
+    device_provider_present: bool
+
+pub struct GpuLaunchCheckResultV1:
+    ok: bool
+    host_scope_covered: bool
+    device_scope_covered: bool
+    premature_recycle: bool
+    unsupported_device: bool
+    error_code: text
+
+pub fn gpu_check_buffer_recycle_v1(launch: GpuLaunchRecordV1) -> GpuLaunchCheckResultV1:
+    if not launch.device_provider_present:
+        return GpuLaunchCheckResultV1(
+            ok: false,
+            host_scope_covered: true,
+            device_scope_covered: false,
+            premature_recycle: not launch.fence_completed,
+            unsupported_device: true,
+            error_code: LOADER_E_UNSUPPORTED_DEVICE_V1
+        )
+    if not launch.fence_completed:
+        return GpuLaunchCheckResultV1(
+            ok: false,
+            host_scope_covered: true,
+            device_scope_covered: true,
+            premature_recycle: true,
+            unsupported_device: false,
+            error_code: "GPU-PREMATURE-BUFFER-RECYCLE"
+        )
+    GpuLaunchCheckResultV1(
+        ok: true,
+        host_scope_covered: true,
+        device_scope_covered: true,
+        premature_recycle: false,
+        unsupported_device: false,
+        error_code: ""
+    )
+
+pub fn gpu_check_kernel_lanes_v1(
+    launch: GpuLaunchRecordV1,
+    indices: [i64],
+    mask_bits: u64,
+    elem_width_bytes: i64,
+    extent_bytes: i64
+) -> (GpuLaunchCheckResultV1, CheckedMaskOutcomeV1?):
+    if not launch.device_provider_present:
+        return (GpuLaunchCheckResultV1(
+            ok: false, host_scope_covered: true, device_scope_covered: false,
+            premature_recycle: false, unsupported_device: true, error_code: LOADER_E_UNSUPPORTED_DEVICE_V1
+        ), None)
+    val mask_res = check_masked_lanes_v1(indices, mask_bits, elem_width_bytes, extent_bytes)
+    (GpuLaunchCheckResultV1(
+        ok: mask_res.ok, host_scope_covered: true, device_scope_covered: true,
+        premature_recycle: false, unsupported_device: false,
+        error_code: if mask_res.ok: "" else: "GPU-ACTIVE-LANE-OOB"
+    ), Some(mask_res))
