@@ -1,96 +1,42 @@
 # AST Conversion Module
 #
-# Converts parse tree (CST) to interpreter AST (expressions and statements).
+# Converts std.common.parser (parser_pure) output to the interpreter AST.
 #
-# This module has been refactored into separate components:
-# - ast_types: Core AST type definitions
-# - ast_convert_stmt: Statement and pattern conversion
-# - ast_convert_expr: Expression conversion
+# - ast_types: interpreter AST type definitions
+# - ast_convert_stmt: statement conversion
+# - ast_convert_expr: expression conversion
+# - ast_convert_pattern: literal and pattern conversion
 #
-# This file re-exports all public APIs for backward compatibility.
+# Every conversion failure is returned as Err; nothing is skipped silently.
 
-import parser.treesitter.{Tree, Node}
-import app.interpreter.ast_types.*
-import app.interpreter.ast_convert_stmt.*
-import app.interpreter.ast_convert_expr.*
+use std.common.parser.ast.{PureAstModule, Expr, Stmt}
+use app.interpreter.ast_types.{Module, Statement, Import, Expr as IExpr}
+use app.interpreter.ast_convert_stmt.{convert_statement, convert_import}
+use app.interpreter.ast_convert_expr.{convert_expression}
 
 # =============================================================================
 # Top-Level Conversion Functions
 # =============================================================================
 
-# Convert parse tree to module
-fn tree_to_module(tree: Tree) -> Result<Module, String>:
-    val root = match tree.root():
-        case Some(node): node
-        case None: return Err("Empty parse tree")
-
-    if root.kind != "module":
-        return Err("Expected module node, got: {root.kind}")
-
+# Convert a parsed module to an interpreter module
+pub fn tree_to_module(tree: PureAstModule) -> Result<Module, String>:
     var statements: Array<Statement> = []
     var imports: Array<Import> = []
 
-    for child_id in tree.children(root):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "import_statement":
-                        match convert_import(&tree, child):
-                            case Ok(imp): imports.push(imp)
-                            case Err(e): return Err(e)
-                    case "function_def" | "struct_def" | "enum_def" | "impl_def" |
-                         "let_statement" | "expression_statement" | "return_statement" |
-                         "if_statement" | "match_statement" | "for_statement" |
-                         "while_statement" | "loop_statement":
-                        match convert_statement(&tree, child):
-                            case Ok(stmt): statements.push(stmt)
-                            case Err(e): return Err(e)
-                    case "newline" | "comment" | "empty":
-                        pass  # Skip whitespace/comments
-                    case _("uncovered variants use the default handling"):
-                        # Try to convert as statement
-                        match convert_statement(&tree, child):
-                            case Ok(stmt): statements.push(stmt)
-                            case Err(_): pass
-            case None:
-                pass
+    for stmt in tree.statements:
+        match stmt:
+            case Stmt.Import(path, names):
+                imports.push(convert_import(path, names))
+            case _:
+                match convert_statement(stmt):
+                    case Ok(s): statements.push(s)
+                    case Err(e): return Err(e)
 
     return Ok(Module {
         statements: statements,
         imports: imports
     })
 
-# Convert parse tree to single expression
-fn tree_to_expression(tree: Tree) -> Result<Expr, String>:
-    val root = match tree.root():
-        case Some(node): node
-        case None: return Err("Empty parse tree")
-
-    # Find the expression node
-    match root.kind:
-        case "module":
-            # Look for first expression in module
-            for child_id in tree.children(root):
-                match tree.get_node(child_id):
-                    case Some(child):
-                        match convert_expression(&tree, child):
-                            case Ok(expr): return Ok(expr)
-                            case Err(_): pass
-                    case None: pass
-            return Err("No expression found in parse tree")
-        case _("uncovered variants use the default result"):
-            return convert_expression(&tree, root)
-
-# =============================================================================
-# Re-exports
-# =============================================================================
-
-# Export top-level functions
-
-# Re-export types from ast_types
-
-# Re-export pattern/literal converters (shared, for advanced usage)
-
-# Re-export statement converters (internal, for advanced usage)
-
-# Re-export expression converters (internal, for advanced usage)
+# Convert a parsed expression to an interpreter expression
+pub fn tree_to_expression(tree: Expr) -> Result<IExpr, String>:
+    return convert_expression(tree)

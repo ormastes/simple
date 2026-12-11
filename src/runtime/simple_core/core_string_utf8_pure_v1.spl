@@ -1,0 +1,177 @@
+# reason: pure UTF-8 byte-array validation and decoding operates on raw i64 byte sequences
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+# Pure-Simple M3 runtime family: UTF-8 string & byte ops (`core_string_utf8_pure_v1`).
+# Zero foreign FFI declarations.
+
+pub val PURE_UTF8_INVALID_ERR: i64 = -22
+
+pub struct PureUtf8DecodeStepV1:
+    scalar: i64
+    next_offset: i64
+    byte_len: i64
+
+fn _utf8_is_byte(b: i64) -> bool:
+    b >= 0 and b <= 255
+
+fn _utf8_is_cont(b: i64) -> bool:
+    b >= 128 and b <= 191
+
+pub fn pure_core_utf8_decode_next_v1(bytes: [i64], offset: i64) -> Result<PureUtf8DecodeStepV1, i64>:
+    """Decode one UTF-8 scalar at `offset` in `[i64]` byte array, rejecting overlongs and surrogates."""
+    if offset < 0 or offset >= bytes.len():
+        return Err(PURE_UTF8_INVALID_ERR)
+    val b0 = bytes[offset]
+    if not _utf8_is_byte(b0):
+        return Err(PURE_UTF8_INVALID_ERR)
+    if b0 < 128:
+        return Ok(PureUtf8DecodeStepV1(scalar: b0, next_offset: offset + 1, byte_len: 1))
+    if b0 >= 194 and b0 <= 223:
+        if offset + 1 >= bytes.len():
+            return Err(PURE_UTF8_INVALID_ERR)
+        val b1 = bytes[offset + 1]
+        if not _utf8_is_cont(b1):
+            return Err(PURE_UTF8_INVALID_ERR)
+        val scalar = ((b0 & 31) << 6) | (b1 & 63)
+        return Ok(PureUtf8DecodeStepV1(scalar: scalar, next_offset: offset + 2, byte_len: 2))
+    if b0 >= 224 and b0 <= 239:
+        if offset + 2 >= bytes.len():
+            return Err(PURE_UTF8_INVALID_ERR)
+        val b1 = bytes[offset + 1]
+        val b2 = bytes[offset + 2]
+        if not _utf8_is_cont(b1) or not _utf8_is_cont(b2):
+            return Err(PURE_UTF8_INVALID_ERR)
+        if b0 == 224 and b1 < 160:
+            return Err(PURE_UTF8_INVALID_ERR)
+        if b0 == 237 and b1 >= 160:
+            return Err(PURE_UTF8_INVALID_ERR)
+        val scalar = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+        return Ok(PureUtf8DecodeStepV1(scalar: scalar, next_offset: offset + 3, byte_len: 3))
+    if b0 >= 240 and b0 <= 244:
+        if offset + 3 >= bytes.len():
+            return Err(PURE_UTF8_INVALID_ERR)
+        val b1 = bytes[offset + 1]
+        val b2 = bytes[offset + 2]
+        val b3 = bytes[offset + 3]
+        if not _utf8_is_cont(b1) or not _utf8_is_cont(b2) or not _utf8_is_cont(b3):
+            return Err(PURE_UTF8_INVALID_ERR)
+        if b0 == 240 and b1 < 144:
+            return Err(PURE_UTF8_INVALID_ERR)
+        if b0 == 244 and b1 > 143:
+            return Err(PURE_UTF8_INVALID_ERR)
+        val scalar = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+        return Ok(PureUtf8DecodeStepV1(scalar: scalar, next_offset: offset + 4, byte_len: 4))
+    Err(PURE_UTF8_INVALID_ERR)
+
+pub fn pure_core_utf8_validate_bytes_v1(bytes: [i64]) -> Result<i64, i64>:
+    """Validate RFC 3629 UTF-8 over `[i64]` bytes and return total scalar count."""
+    var offset: i64 = 0
+    var count: i64 = 0
+    while offset < bytes.len():
+        val step = pure_core_utf8_decode_next_v1(bytes, offset)?
+        offset = step.next_offset
+        count = count + 1
+    Ok(count)
+
+pub fn pure_core_utf8_scalar_count_v1(bytes: [i64]) -> Result<i64, i64>:
+    """Return Unicode scalar count for valid UTF-8 `[i64]` bytes, or Err(-22)."""
+    pure_core_utf8_validate_bytes_v1(bytes)
+
+pub fn pure_core_utf8_ascii_to_lower_v1(bytes: [i64]) -> Result<[i64], i64>:
+    """Fold ASCII A-Z (65..90) to a-z (97..122), preserving non-ASCII bytes."""
+    var out: [i64] = []
+    var i: i64 = 0
+    while i < bytes.len():
+        val b = bytes[i]
+        if not _utf8_is_byte(b):
+            return Err(PURE_UTF8_INVALID_ERR)
+        if b >= 65 and b <= 90:
+            out.push(b + 32)
+        else:
+            out.push(b)
+        i = i + 1
+    Ok(out)
+
+pub fn pure_core_utf8_ascii_to_upper_v1(bytes: [i64]) -> Result<[i64], i64>:
+    """Fold ASCII a-z (97..122) to A-Z (65..90), preserving non-ASCII bytes."""
+    var out: [i64] = []
+    var i: i64 = 0
+    while i < bytes.len():
+        val b = bytes[i]
+        if not _utf8_is_byte(b):
+            return Err(PURE_UTF8_INVALID_ERR)
+        if b >= 97 and b <= 122:
+            out.push(b - 32)
+        else:
+            out.push(b)
+        i = i + 1
+    Ok(out)
+
+pub fn pure_core_utf8_bytes_equal_v1(a: [i64], b: [i64]) -> bool:
+    """Return true iff `a` and `b` have equal length and identical byte elements."""
+    if a.len() != b.len():
+        return false
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
+pub fn pure_core_utf8_starts_with_v1(bytes: [i64], prefix: [i64]) -> bool:
+    """Return true iff `bytes` begins with `prefix`."""
+    if prefix.len() > bytes.len():
+        return false
+    var i: i64 = 0
+    while i < prefix.len():
+        if bytes[i] != prefix[i]:
+            return false
+        i = i + 1
+    true
+
+pub fn pure_core_utf8_ends_with_v1(bytes: [i64], suffix: [i64]) -> bool:
+    """Return true iff `bytes` ends with `suffix`."""
+    if suffix.len() > bytes.len():
+        return false
+    val start = bytes.len() - suffix.len()
+    var i: i64 = 0
+    while i < suffix.len():
+        if bytes[start + i] != suffix[i]:
+            return false
+        i = i + 1
+    true
+
+pub fn pure_core_utf8_compare_lex_v1(a: [i64], b: [i64]) -> i64:
+    """Lexicographic comparison over `[i64]` byte slices: returns -1, 0, or 1."""
+    val min_len = if a.len() < b.len(): a.len() else: b.len()
+    var i: i64 = 0
+    while i < min_len:
+        if a[i] < b[i]:
+            return -1
+        if a[i] > b[i]:
+            return 1
+        i = i + 1
+    if a.len() < b.len():
+        return -1
+    if a.len() > b.len():
+        return 1
+    0
+
+pub fn pure_core_utf8_constant_time_eq_v1(a: [i64], b: [i64]) -> bool:
+    """Constant-time byte equality without early exit on differing element values."""
+    if a.len() != b.len():
+        return false
+    var diff: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        diff = diff | (a[i] ^ b[i])
+        i = i + 1
+    diff == 0
+
+export PURE_UTF8_INVALID_ERR, PureUtf8DecodeStepV1
+export pure_core_utf8_decode_next_v1, pure_core_utf8_validate_bytes_v1
+export pure_core_utf8_scalar_count_v1, pure_core_utf8_ascii_to_lower_v1
+export pure_core_utf8_ascii_to_upper_v1, pure_core_utf8_bytes_equal_v1
+export pure_core_utf8_starts_with_v1, pure_core_utf8_ends_with_v1
+export pure_core_utf8_compare_lex_v1, pure_core_utf8_constant_time_eq_v1

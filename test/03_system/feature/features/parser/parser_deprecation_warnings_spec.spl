@@ -1,72 +1,108 @@
-# @cover src/compiler/10.frontend/parser_extensions.spl 80%
-# @cover src/compiler/10.frontend/parser_factory.spl 60%
+# @cover src/compiler/10.frontend/core/_ParserDecls/fn_struct_decls.spl 60%
+# @cover src/compiler/10.frontend/core/parser.spl 40%
 """
 # Parser Deprecation Warnings Specification
 
 **Feature IDs:** #PARSER-DEPREC-001 to #PARSER-DEPREC-031
 **Category:** Infrastructure | Parser
-**Status:** Implemented
+**Status:** Partially implemented (see GAP notes below)
 
-Tests that the parser correctly emits deprecation warnings for
-deprecated syntax (e.g., [] for generics instead of <>).
+Tests that the self-hosted parser keeps ACCEPTING the legacy `[]` generic
+syntax while it is being migrated away (see the "Keep accepting the legacy
+square form" comment in `parse_type_params_with_trait_bounds`), and that it
+reports each legacy usage as a deprecation warning, as the Rust seed does
+("Deprecated syntax for generic parameters", `parser_helpers.rs`).
+
+Project rule: generics use `<>` only. `[]` is array syntax.
 
 ## Key Deprecations
 
 - Generic syntax: `[]` deprecated in favor of `<>`
-- Affects: functions, structs, classes, enums, traits, impl blocks
-- Array types `[i32]` and literals `[1,2,3]` should NOT warn
+- Affects: functions, structs, classes, enums, traits, impl blocks, type
+  annotations and return types
+- Array types `[i32]`, fixed arrays `[i32; 10]`, array literals and `[]` text
+  inside strings or comments must NOT warn, and must still parse
+
+## GAP (open)
+
+- The pure-Simple parser accepts `[T]` generics with NO warning: nothing in
+  `src/compiler/10.frontend/core/` calls `parser_warn` for the square form.
+  Every "warns about deprecated [] syntax" case fails until it does.
+- `const N: usize` generic parameters (accepted by the Rust seed) are rejected
+  by `parse_type_params_with_trait_bounds` with "expected type parameter name".
 
 ## API
 
 ```simple
-use std.spec.step
+use compiler.frontend.core.{parse_module_silent, parser_warnings_get, parser_warnings_clear}
+use compiler.frontend.core.parser.{par_had_error_mirror_clear}
 
-use std.parser.{Parser, ErrorHint, ErrorHintLevel}
-
-var parser = Parser.new(source)
-parser.parse()
-val hints = parser.error_hints()
+parser_warnings_clear()
+par_had_error_mirror_clear()
+val failed = parse_module_silent(source, path)   # true when the parse failed
+val warnings = parser_warnings_get()             # ["line L:C: message", ...]
 ```
 """
 
-use std.spec
-use std.parser.{Parser, ErrorHintLevel}
+use std.spec.step
+use compiler.frontend.core.{parse_module_silent, parser_warnings_get, parser_warnings_clear}
+use compiler.frontend.core.parser.{par_had_error_mirror_clear}
+
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+fn parse_failed(source: text) -> bool:
+    """Parse `source` quietly from a clean warning list; true when it failed."""
+    parser_warnings_clear()
+    par_had_error_mirror_clear()
+    val failed: bool = parse_module_silent(source, "parser_deprecation_input.spl")
+    failed
+
+fn is_generic_deprecation(warning: text) -> bool:
+    val deprecated = warning.contains("Deprecated") or warning.contains("deprecated")
+    deprecated and warning.contains("generic")
+
+fn generic_deprecation_count() -> i64:
+    """Deprecated-generic warnings emitted by the most recent parse."""
+    var count = 0
+    for w in parser_warnings_get():
+        if is_generic_deprecation(w):
+            count = count + 1
+    count
+
+fn expect_accepted_with_deprecation(source: text, min_warnings: i64):
+    # Legacy [] generics are still ACCEPTED during the migration ...
+    expect(parse_failed(source)).to_equal(false)
+    # ... but every legacy usage must be reported as deprecated.
+    expect(generic_deprecation_count() >= min_warnings).to_equal(true)
+
+fn expect_accepted_without_deprecation(source: text):
+    expect(parse_failed(source)).to_equal(false)
+    expect(generic_deprecation_count()).to_equal(0)
 
 
 # ============================================================================
 # Test Group 1: Function Generic Parameters
 # ============================================================================
 
-use std.spec.step
-
 describe "Function Generic Deprecation Warnings":
     # @manual scenario evidence
     """
     ## Generic Function Syntax
 
-    Tests deprecation warnings for function generic parameters.
+    `fn name[T]` is accepted but warned; `fn name<T>` parses with no warning.
     """
 
     it "warns about deprecated [] syntax in function generics":
-        var parser = Parser.new("fn test[T](x: T) -> T:\n    x")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_warning = hints.any(_1.level == ErrorHintLevel::Warning and h.message.contains("Deprecated"))
-        assert_true(has_warning)
+        expect_accepted_with_deprecation("fn test[T](x: T) -> T:\n    x", 1)
 
     it "warns about deprecated [] syntax with multiple params":
-        var parser = Parser.new("fn map[T, U](f: fn(T) -> U) -> U:\n    pass")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_warning = hints.any(_1.level == ErrorHintLevel::Warning and h.message.contains("Deprecated"))
-        assert_true(has_warning)
+        expect_accepted_with_deprecation("fn map[T, U](f: fn(T) -> U) -> U:\n    pass", 1)
 
     it "does NOT warn about <> syntax in function generics":
-        var parser = Parser.new("fn test<T>(x: T) -> T:\n    x")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_deprecation = hints.any(_1.message.contains("Deprecated") and h.message.contains("generic"))
-        assert_true(not has_deprecation)
+        expect_accepted_without_deprecation("fn test<T>(x: T) -> T:\n    x")
 
 
 # ============================================================================
@@ -77,22 +113,14 @@ describe "Struct Generic Deprecation Warnings":
     """
     ## Generic Struct Syntax
 
-    Tests deprecation warnings for struct generic parameters.
+    `struct Name[T]` is accepted but warned; `struct Name<T>` is clean.
     """
 
     it "warns about deprecated [] syntax in struct":
-        var parser = Parser.new("struct Container[T]:\n    value: T")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_warning = hints.any(_1.level == ErrorHintLevel::Warning and h.message.contains("Deprecated"))
-        assert_true(has_warning)
+        expect_accepted_with_deprecation("struct Container[T]:\n    value: T", 1)
 
     it "does NOT warn about <> syntax in struct":
-        var parser = Parser.new("struct Container<T>:\n    value: T")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_deprecation = hints.any(_1.message.contains("Deprecated") and h.message.contains("generic"))
-        assert_true(not has_deprecation)
+        expect_accepted_without_deprecation("struct Container<T>:\n    value: T")
 
 
 # ============================================================================
@@ -103,36 +131,20 @@ describe "Type Annotation Deprecation Warnings":
     """
     ## Generic Type Annotation Syntax
 
-    Tests deprecation warnings for type annotations.
+    `Option[Int]` in an annotation is accepted but warned; `Option<Int>` is clean.
     """
 
     it "warns about deprecated [] syntax in Option type":
-        var parser = Parser.new("val x: Option[Int] = None")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_warning = hints.any(_1.level == ErrorHintLevel::Warning and h.message.contains("Deprecated"))
-        assert_true(has_warning)
+        expect_accepted_with_deprecation("val x: Option[Int] = None", 1)
 
     it "warns about deprecated [] syntax in Result type":
-        var parser = Parser.new("val x: Result[Int, String] = Ok(42)")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_warning = hints.any(_1.level == ErrorHintLevel::Warning and h.message.contains("Deprecated"))
-        assert_true(has_warning)
+        expect_accepted_with_deprecation("val x: Result[Int, String] = Ok(42)", 1)
 
     it "warns about deprecated [] syntax in List type":
-        var parser = Parser.new("val nums: List[Int] = []")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_warning = hints.any(_1.level == ErrorHintLevel::Warning and h.message.contains("Deprecated"))
-        assert_true(has_warning)
+        expect_accepted_with_deprecation("val nums: List[Int] = []", 1)
 
     it "does NOT warn about <> syntax in type annotation":
-        var parser = Parser.new("val x: Option<Int> = None")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_deprecation = hints.any(_1.message.contains("Deprecated") and h.message.contains("generic"))
-        assert_true(not has_deprecation)
+        expect_accepted_without_deprecation("val x: Option<Int> = None")
 
 
 # ============================================================================
@@ -143,22 +155,14 @@ describe "Nested Generic Deprecation Warnings":
     """
     ## Nested Generic Syntax
 
-    Tests deprecation warnings for nested generic types.
+    Each nested `[]` generic usage is reported separately.
     """
 
     it "warns about both nested [] usages":
-        var parser = Parser.new("val x: List[Option[String]] = []")
-        parser.parse()
-        val hints = parser.error_hints()
-        val warning_count = hints.filter(_1.level == ErrorHintLevel::Warning and h.message.contains("Deprecated")).len()
-        assert_true(warning_count >= 2)
+        expect_accepted_with_deprecation("val x: List[Option[String]] = []", 2)
 
     it "does NOT warn about nested <> syntax":
-        var parser = Parser.new("val x: List<Option<String>> = []")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_deprecation = hints.any(_1.message.contains("Deprecated") and h.message.contains("generic"))
-        assert_true(not has_deprecation)
+        expect_accepted_without_deprecation("val x: List<Option<String>> = []")
 
 
 # ============================================================================
@@ -169,22 +173,14 @@ describe "Array Type No Deprecation Warnings":
     """
     ## Array Type Syntax
 
-    Tests that array types do NOT trigger deprecation warnings.
+    Array types parse and do NOT trigger deprecation warnings.
     """
 
     it "does NOT warn about array type [i32]":
-        var parser = Parser.new("val arr: [i32] = [1, 2, 3]")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_deprecation = hints.any(_1.message.contains("Deprecated") and h.message.contains("generic"))
-        assert_true(not has_deprecation)
+        expect_accepted_without_deprecation("val arr: [i32] = [1, 2, 3]")
 
     it "does NOT warn about fixed-size array [i32; 10]":
-        var parser = Parser.new("val arr: [i32; 10] = []")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_deprecation = hints.any(_1.message.contains("Deprecated") and h.message.contains("generic"))
-        assert_true(not has_deprecation)
+        expect_accepted_without_deprecation("val arr: [i32; 10] = []")
 
 
 # ============================================================================
@@ -195,22 +191,14 @@ describe "Array Literal No Deprecation Warnings":
     """
     ## Array Literal Syntax
 
-    Tests that array literals do NOT trigger deprecation warnings.
+    Array literals parse and do NOT trigger deprecation warnings.
     """
 
     it "does NOT warn about array literal":
-        var parser = Parser.new("val arr = [1, 2, 3, 4, 5]")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_deprecation = hints.any(_1.message.contains("Deprecated") and h.message.contains("generic"))
-        assert_true(not has_deprecation)
+        expect_accepted_without_deprecation("val arr = [1, 2, 3, 4, 5]")
 
     it "does NOT warn about empty array literal":
-        var parser = Parser.new("val arr = []")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_deprecation = hints.any(_1.message.contains("Deprecated") and h.message.contains("generic"))
-        assert_true(not has_deprecation)
+        expect_accepted_without_deprecation("val arr = []")
 
 
 # ============================================================================
@@ -221,22 +209,14 @@ describe "String and Comment No Deprecation Warnings":
     """
     ## Bracket Syntax in Strings/Comments
 
-    Tests that [] in strings and comments do NOT trigger warnings.
+    `[]` inside strings and comments parses and does NOT trigger warnings.
     """
 
     it "does NOT warn about [] in string literal":
-        var parser = Parser.new("val s = \"This is List[T] in a string\"")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_deprecation = hints.any(_1.message.contains("Deprecated") and h.message.contains("generic"))
-        assert_true(not has_deprecation)
+        expect_accepted_without_deprecation("val s = \"This is List[T] in a string\"")
 
     it "does NOT warn about [] in comment":
-        var parser = Parser.new("# This is Option[T] in a comment\nval x = 42")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_deprecation = hints.any(_1.message.contains("Deprecated") and h.message.contains("generic"))
-        assert_true(not has_deprecation)
+        expect_accepted_without_deprecation("# This is Option[T] in a comment\nval x = 42")
 
 
 # ============================================================================
@@ -247,24 +227,12 @@ describe "Multiple Deprecation Warnings":
     """
     ## Multiple Deprecated Usages
 
-    Tests that multiple deprecations in same file all warn.
+    Every deprecated usage in one file is reported.
     """
 
     it "warns about multiple deprecations in same file":
-        val source = """
-fn map[T, U](list: List[T], f: fn(T) -> U) -> List[U]:
-    []
-
-struct Container[T]:
-    value: T
-
-val opt: Option[String] = None
-"""
-        var parser = Parser.new(source)
-        parser.parse()
-        val hints = parser.error_hints()
-        val warning_count = hints.filter(_1.level == ErrorHintLevel::Warning and h.message.contains("Deprecated")).len()
-        assert_true(warning_count >= 5)
+        val source = "fn map[T, U](list: List[T], f: fn(T) -> U) -> List[U]:\n    []\n\nstruct Container[T]:\n    value: T\n\nval opt: Option[String] = None\n"
+        expect_accepted_with_deprecation(source, 5)
 
 
 # ============================================================================
@@ -275,22 +243,14 @@ describe "Class Generic Deprecation Warnings":
     """
     ## Generic Class Syntax
 
-    Tests deprecation warnings for class generic parameters.
+    `class Name[T]` is accepted but warned; `class Name<T>` is clean.
     """
 
     it "warns about deprecated [] syntax in class":
-        var parser = Parser.new("class MyClass[T]:\n    val data: T")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_warning = hints.any(_1.level == ErrorHintLevel::Warning and h.message.contains("Deprecated"))
-        assert_true(has_warning)
+        expect_accepted_with_deprecation("class MyClass[T]:\n    val data: T", 1)
 
     it "does NOT warn about <> syntax in class":
-        var parser = Parser.new("class MyClass<T>:\n    val data: T")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_deprecation = hints.any(_1.message.contains("Deprecated") and h.message.contains("generic"))
-        assert_true(not has_deprecation)
+        expect_accepted_without_deprecation("class MyClass<T>:\n    val data: T")
 
 
 # ============================================================================
@@ -301,22 +261,14 @@ describe "Enum Generic Deprecation Warnings":
     """
     ## Generic Enum Syntax
 
-    Tests deprecation warnings for enum generic parameters.
+    `enum Name[T, E]` is accepted but warned; `enum Name<T, E>` is clean.
     """
 
     it "warns about deprecated [] syntax in enum":
-        var parser = Parser.new("enum Result[T, E]:\n    Ok(T)\n    Err(E)")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_warning = hints.any(_1.level == ErrorHintLevel::Warning and h.message.contains("Deprecated"))
-        assert_true(has_warning)
+        expect_accepted_with_deprecation("enum Result[T, E]:\n    Ok(T)\n    Err(E)", 1)
 
     it "does NOT warn about <> syntax in enum":
-        var parser = Parser.new("enum Result<T, E>:\n    Ok(T)\n    Err(E)")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_deprecation = hints.any(_1.message.contains("Deprecated") and h.message.contains("generic"))
-        assert_true(not has_deprecation)
+        expect_accepted_without_deprecation("enum Result<T, E>:\n    Ok(T)\n    Err(E)")
 
 
 # ============================================================================
@@ -327,22 +279,14 @@ describe "Trait Generic Deprecation Warnings":
     """
     ## Generic Trait Syntax
 
-    Tests deprecation warnings for trait generic parameters.
+    `trait Name[T]` is accepted but warned; `trait Name<T>` is clean.
     """
 
     it "warns about deprecated [] syntax in trait":
-        var parser = Parser.new("trait Iterator[T]:\n    fn next() -> Option[T]")
-        parser.parse()
-        val hints = parser.error_hints()
-        val warning_count = hints.filter(_1.level == ErrorHintLevel::Warning and h.message.contains("Deprecated")).len()
-        assert_true(warning_count >= 1)
+        expect_accepted_with_deprecation("trait Iterator[T]:\n    fn next() -> Option[T]", 1)
 
     it "does NOT warn about <> syntax in trait":
-        var parser = Parser.new("trait Iterator<T>:\n    fn next() -> Option<T>")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_deprecation = hints.any(_1.message.contains("Deprecated") and h.message.contains("generic"))
-        assert_true(not has_deprecation)
+        expect_accepted_without_deprecation("trait Iterator<T>:\n    fn next() -> Option<T>")
 
 
 # ============================================================================
@@ -353,22 +297,14 @@ describe "Return Type Deprecation Warnings":
     """
     ## Generic Return Type Syntax
 
-    Tests deprecation warnings for return type annotations.
+    `-> Option[Int]` is accepted but warned; `-> Option<Int>` is clean.
     """
 
     it "warns about deprecated [] syntax in return type":
-        var parser = Parser.new("fn get() -> Option[Int]:\n    None")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_warning = hints.any(_1.level == ErrorHintLevel::Warning and h.message.contains("Deprecated"))
-        assert_true(has_warning)
+        expect_accepted_with_deprecation("fn get() -> Option[Int]:\n    None", 1)
 
     it "does NOT warn about <> syntax in return type":
-        var parser = Parser.new("fn get() -> Option<Int>:\n    None")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_deprecation = hints.any(_1.message.contains("Deprecated") and h.message.contains("generic"))
-        assert_true(not has_deprecation)
+        expect_accepted_without_deprecation("fn get() -> Option<Int>:\n    None")
 
 
 # ============================================================================
@@ -379,22 +315,15 @@ describe "Const Generic Deprecation Warnings":
     """
     ## Const Generic Syntax
 
-    Tests deprecation warnings for const generic parameters.
+    `const N: usize` generic parameters parse in both bracket forms (the Rust
+    seed accepts them); only the `[]` form warns.
     """
 
     it "warns about deprecated [] syntax with const generics":
-        var parser = Parser.new("struct Array[T, const N: usize]:\n    data: [T; N]")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_warning = hints.any(_1.level == ErrorHintLevel::Warning and h.message.contains("Deprecated"))
-        assert_true(has_warning)
+        expect_accepted_with_deprecation("struct Array[T, const N: usize]:\n    data: [T; N]", 1)
 
     it "does NOT warn about <> syntax with const generics":
-        var parser = Parser.new("struct Array<T, const N: usize>:\n    data: [T; N]")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_deprecation = hints.any(_1.message.contains("Deprecated") and h.message.contains("generic"))
-        assert_true(not has_deprecation)
+        expect_accepted_without_deprecation("struct Array<T, const N: usize>:\n    data: [T; N]")
 
 
 # ============================================================================
@@ -405,22 +334,14 @@ describe "Impl Block Deprecation Warnings":
     """
     ## Generic Impl Block Syntax
 
-    Tests deprecation warnings for impl block generics.
+    `impl[T] Name[T]` is accepted but each `[]` is warned; `impl<T>` is clean.
     """
 
     it "warns about [] in impl block":
-        var parser = Parser.new("impl[T] Container[T]:\n    fn new(val: T) -> Container[T]:\n        pass")
-        parser.parse()
-        val hints = parser.error_hints()
-        val warning_count = hints.filter(_1.level == ErrorHintLevel::Warning and h.message.contains("Deprecated")).len()
-        assert_true(warning_count >= 2)
+        expect_accepted_with_deprecation("impl[T] Container[T]:\n    fn new(val: T) -> Container[T]:\n        pass", 2)
 
     it "does NOT warn about <> in impl block":
-        var parser = Parser.new("impl<T> Container<T>:\n    fn new(val: T) -> Container<T>:\n        pass")
-        parser.parse()
-        val hints = parser.error_hints()
-        val has_deprecation = hints.any(_1.message.contains("Deprecated") and h.message.contains("generic"))
-        assert_true(not has_deprecation)
+        expect_accepted_without_deprecation("impl<T> Container<T>:\n    fn new(val: T) -> Container<T>:\n        pass")
 
 
 # ============================================================================
@@ -431,18 +352,13 @@ describe "Deprecation Warning Edge Cases":
     """
     ## Mixed and Edge Case Syntax
 
-    Tests edge cases for deprecation warnings.
+    Warnings do not leak from one parse into the next.
     """
 
     it "old syntax warns, new syntax does not":
-        var parser_old = Parser.new("fn legacy[T](x: T) -> T:\n    x")
-        parser_old.parse()
-        val old_warns = parser_old.error_hints().any(_1.message.contains("Deprecated"))
-
-        var parser_new = Parser.new("fn modern<U>(y: U) -> U:\n    y")
-        parser_new.parse()
-        val new_warns = parser_new.error_hints().any(_1.message.contains("Deprecated") and h.message.contains("generic"))
-
-        assert_true(old_warns)
-        assert_true(not new_warns)
-
+        expect(parse_failed("fn legacy[T](x: T) -> T:\n    x")).to_equal(false)
+        val old_warns = generic_deprecation_count()
+        expect(parse_failed("fn modern<U>(y: U) -> U:\n    y")).to_equal(false)
+        val new_warns = generic_deprecation_count()
+        expect(old_warns >= 1).to_equal(true)
+        expect(new_warns).to_equal(0)

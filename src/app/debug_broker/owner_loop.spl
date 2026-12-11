@@ -18,7 +18,10 @@ use app.debug_broker.dedup.{LedgerEntryV1, RequestLedgerV1, ledger_restore, ledg
 use app.debug_broker.backend.{BrokerBackendV1}
 use app.debug_broker.transport.{OwnerHealthV1, broker_config, broker_prepare_dirs, broker_owner_claim, broker_owner_release, broker_read_incarnation, broker_dir}
 use app.debug_broker.registry.{DaemonRecordV1, registry_publish, registry_withdraw}
-use app.debug_broker.lane.{ipc_lane_advertise, ipc_lane_effective_probe}
+use app.debug_broker.lane.{IpcLaneV1, IpcLaneProbeV1, ipc_lane_advertise, ipc_lane_effective_probe_for, ipc_lane_new_endpoint, ipc_lane_file}
+use app.debug_broker.sock_lane.{BrokerListenerV1, broker_sock_listen, broker_sock_close, broker_sock_accept, broker_sock_reply}
+use std.nogc_sync_mut.daemon_sdk.protocol.{daemon_request_from_text, daemon_response_to_text}
+use std.daemon_sdk.types.{DaemonRequest}
 use app.debug_broker.schedule.{owner_schedule_v1}
 
 # What a client does with the owner health it observed. Only a proven-Absent owner is
@@ -33,21 +36,32 @@ pub struct OwnerMainArgsV1:
     root: text
     daemon: text
     kind: text
+    # "file" (default) or "socket" (R27 named pipe / unix socket lane, opt-in)
+    lane: text
 
-# Owner argv: `... <root> <daemon> [--kind=debug|t32]`. Kind travels in argv, never env:
-# a detached owner (Win32_Process.Create) does not inherit the launcher's environment.
+# Owner argv: `... <root> <daemon> [--kind=debug|t32] [--lane=file|socket]` (trailing flags in
+# any order). Kind and lane travel in argv, never env: a detached owner (Win32_Process.Create)
+# does not inherit the launcher's environment.
 pub fn owner_main_args_v1(args: [text]) -> Result<OwnerMainArgsV1, text>:
-    val n = args.len()
     var kind = "debug"
-    var end = n
-    if n > 0 and args[n - 1].starts_with("--kind="):
-        kind = args[n - 1].substring(7, args[n - 1].len())
-        end = n - 1
+    var lane = "file"
+    var end = args.len()
+    while end > 0 and args[end - 1].starts_with("--"):
+        val a = args[end - 1]
+        if a.starts_with("--kind="):
+            kind = a.substring(7, a.byte_len())
+        elif a.starts_with("--lane="):
+            lane = a.substring(7, a.byte_len())
+        else:
+            return Err("unknown owner flag '{a}'")
+        end = end - 1
     if kind != "debug" and kind != "t32":
         return Err("unknown owner kind '{kind}' (expected debug or t32)")
+    if lane != "file" and lane != "socket":
+        return Err("unknown owner lane '{lane}' (expected file or socket)")
     if end < 2:
-        return Err("usage: <owner script> <root> <daemon> [--kind=debug|t32]")
-    Ok(OwnerMainArgsV1(root: args[end - 2], daemon: args[end - 1], kind: kind))
+        return Err("usage: <owner script> <root> <daemon> [--kind=debug|t32] [--lane=file|socket]")
+    Ok(OwnerMainArgsV1(root: args[end - 2], daemon: args[end - 1], kind: kind, lane: lane))
 
 pub fn owner_sid_prefix_for(kind: text) -> text:
     if kind == "t32": "t" else: "d"
@@ -224,40 +238,77 @@ pub fn owner_serve_cycle<B: BrokerBackendV1>(cfg: DaemonConfig, owner: BrokerOwn
     var be = backend
     var done: [text] = []
     for d in owner_schedule_v1(read_daemon_requests(cfg.request_dir)):
-        var intent_req: Option<BrokerRequestV1> = None
-        match validate_request(d):
-            case Ok(req):
-                if op_changes_state(req.op):
-                    match ledger_admit(cur.ledger, req):
-                        case AdmitV1.Fresh:
-                            if not ledger_persist_intent(cfg, req):
-                                val refuse = broker_reply_v1(req.request_id, BrokerStatusV1.Error, "cannot persist request intent; request not run", None, 0, now, "")
-                                if write_daemon_response(reply_encode(refuse), cfg.response_dir):
-                                    done.push(d.id)
-                                continue
-                            intent_req = Some(req)
-                        case _: pass
-            case Err(_): pass
-        val step = owner_handle_raw_b(cur, be, d, now)
-        cur = step.owner
-        be = step.backend
-        match intent_req:
-            case Some(req):
-                match ledger_admit(cur.ledger, req):
-                    case AdmitV1.Replay(recorded):
-                        if not ledger_persist_reply(cfg, req, recorded, ledger_seq_of(cur.ledger, req.request_id)):
-                            break
-                        ledger_prune(cfg, cur.ledger.entries)
-                    case _:
-                        ledger_drop_intent(cfg, req.request_id)
-            case None: pass
-        if not owner_publish_state(cfg, cur):
-            break
-        if not write_daemon_response(reply_encode(step.reply), cfg.response_dir):
-            break
-        done.push(d.id)
+        val a = owner_answer_v1(cfg, cur, be, d, now)
+        cur = a.owner
+        be = a.backend
+        match a.reply:
+            case Some(r):
+                if not write_daemon_response(r, cfg.response_dir):
+                    break
+                done.push(d.id)
+            case None: break
     acknowledge_processed_requests(cfg.request_dir, done)
     OwnerServeV1(owner: cur, backend: be, handled: done.len())
+
+pub struct OwnerAnswerV1<B>:
+    owner: BrokerOwnerV1
+    backend: B
+    # None = a ledger/state publish failed: send nothing and stop the cycle.
+    reply: DaemonResponse?
+
+# One request through the pure core with the ledger and state publishes around it. Shared by
+# the file spool and the socket lane, so both answer the same request identically.
+pub fn owner_answer_v1<B: BrokerBackendV1>(cfg: DaemonConfig, owner: BrokerOwnerV1, backend: B, d: DaemonRequest, now: i64) -> OwnerAnswerV1<B>:
+    var intent_req: Option<BrokerRequestV1> = None
+    match validate_request(d):
+        case Ok(req):
+            if op_changes_state(req.op):
+                match ledger_admit(owner.ledger, req):
+                    case AdmitV1.Fresh:
+                        if not ledger_persist_intent(cfg, req):
+                            val refuse = broker_reply_v1(req.request_id, BrokerStatusV1.Error, "cannot persist request intent; request not run", None, 0, now, "")
+                            return OwnerAnswerV1(owner: owner, backend: backend, reply: Some(reply_encode(refuse)))
+                        intent_req = Some(req)
+                    case _: pass
+        case Err(_): pass
+    val step = owner_handle_raw_b(owner, backend, d, now)
+    val cur = step.owner
+    match intent_req:
+        case Some(req):
+            match ledger_admit(cur.ledger, req):
+                case AdmitV1.Replay(recorded):
+                    if not ledger_persist_reply(cfg, req, recorded, ledger_seq_of(cur.ledger, req.request_id)):
+                        return OwnerAnswerV1(owner: cur, backend: step.backend, reply: None)
+                    ledger_prune(cfg, cur.ledger.entries)
+                case _:
+                    ledger_drop_intent(cfg, req.request_id)
+        case None: pass
+    if not owner_publish_state(cfg, cur):
+        return OwnerAnswerV1(owner: cur, backend: step.backend, reply: None)
+    OwnerAnswerV1(owner: cur, backend: step.backend, reply: Some(reply_encode(step.reply)))
+
+# Socket lane: answer every client waiting now (zero-wait accept; each request frame must
+# arrive within sock_lane's read slice). Returns how many were answered.
+pub fn owner_serve_sock<B: BrokerBackendV1>(cfg: DaemonConfig, l: BrokerListenerV1, owner: BrokerOwnerV1, backend: B, now: i64) -> OwnerServeV1<B>:
+    var cur = owner
+    var be = backend
+    var n: i64 = 0
+    while n < 16:
+        match broker_sock_accept(l):
+            case Ok(Some(inb)):
+                val d = daemon_request_from_text(inb.request)
+                val a = owner_answer_v1(cfg, cur, be, d, now)
+                cur = a.owner
+                be = a.backend
+                match a.reply:
+                    case Some(r): broker_sock_reply(inb.conn, daemon_response_to_text(r))
+                    # No reply: the client's call fails after send and is treated as a spool
+                    # timeout (OutcomeUnknown for a mutation), exactly like a failed spool write.
+                    case None: broker_sock_reply(inb.conn, "")
+                n = n + 1
+            case Ok(None): break
+            case Err(_): n = n + 1
+    OwnerServeV1(owner: cur, backend: be, handled: n)
 
 # Process entry body: claim, publish, serve until `<root>/<daemon>/stop` appears.
 pub fn broker_owner_serve<B: BrokerBackendV1>(root: text, daemon: text, backend: B) -> bool:
@@ -266,6 +317,10 @@ pub fn broker_owner_serve<B: BrokerBackendV1>(root: text, daemon: text, backend:
 # The kind file is published right after the claim, before the first ping is answered, so
 # a client that sees the owner Live also sees its kind.
 pub fn broker_owner_serve_kind<B: BrokerBackendV1>(root: text, daemon: text, kind: text, backend: B) -> bool:
+    broker_owner_serve_lane(root, daemon, kind, "file", backend)
+
+# `lane` = "socket" also serves the R27 named pipe / unix socket next to the file spool.
+pub fn broker_owner_serve_lane<B: BrokerBackendV1>(root: text, daemon: text, kind: text, lane: text, backend: B) -> bool:
     val base = broker_config(root, daemon)
     val cfg = DaemonConfig(lock_path: base.lock_path, request_dir: base.request_dir, response_dir: base.response_dir,
         poll_interval_ms: 100, request_timeout_ms: base.request_timeout_ms, max_concurrent: base.max_concurrent)
@@ -283,8 +338,19 @@ pub fn broker_owner_serve_kind<B: BrokerBackendV1>(root: text, daemon: text, kin
     if not file_atomic_write(broker_stop_token_path(root, daemon), stop_token):
         broker_owner_release(receipt)
         return false
-    # R27b: advertise this owner's IPC lane (best effort; absent/unwritable means file IPC).
-    ipc_lane_advertise(broker_dir(root, daemon), ipc_lane_effective_probe())
+    # R27: listen first, then advertise only the lane actually served (file IPC otherwise).
+    var listener: BrokerListenerV1? = None
+    var probe = ipc_lane_effective_probe_for(lane)
+    match probe.lane:
+        case IpcLaneV1.Socket:
+            val ep = ipc_lane_new_endpoint(broker_dir(root, daemon))
+            match broker_sock_listen(ep):
+                case Ok(l):
+                    listener = Some(l)
+                    probe = IpcLaneProbeV1(lane: IpcLaneV1.Socket, reason: probe.reason, endpoint: ep)
+                case Err(e): probe = ipc_lane_file("socket lane listen failed ({e}); using file IPC")
+        case IpcLaneV1.File: pass
+    ipc_lane_advertise(broker_dir(root, daemon), probe)
     if not file_atomic_write("{broker_dir(root, daemon)}/kind", kind):
         broker_owner_release(receipt)
         return false
@@ -299,12 +365,26 @@ pub fn broker_owner_serve_kind<B: BrokerBackendV1>(root: text, daemon: text, kin
         val c = owner_serve_cycle(cfg, owner, be, time_now_monotonic_ms())
         owner = c.owner
         be = c.backend
+        var handled = c.handled
+        match listener:
+            case Some(l):
+                val s = owner_serve_sock(cfg, l, owner, be, time_now_monotonic_ms())
+                owner = s.owner
+                be = s.backend
+                handled = handled + s.handled
+            case None: pass
         if kind == "debug":
             val d = owner_drain_b(owner, be, time_now_monotonic_ms())
             owner = d.owner
             be = d.backend
-        if c.handled == 0:
-            thread_sleep(cfg.poll_interval_ms)
+        if handled == 0:
+            # the socket lane is polled more often than the spool: a pipe client waits on it
+            thread_sleep(if listener.is_some(): 10 else: cfg.poll_interval_ms)
+    # Stop serving the socket lane before the claim goes; clients then fall back to file IPC.
+    ipc_lane_advertise(broker_dir(root, daemon), ipc_lane_file("owner stopped"))
+    match listener:
+        case Some(l): broker_sock_close(l)
+        case None: pass
     # Withdraw this owner's registry entry (debug and t32 alike) before releasing the claim.
     registry_withdraw(root, daemon, getpid(), owner.incarnation)
     file_delete(stop)

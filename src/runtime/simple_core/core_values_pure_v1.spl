@@ -1,0 +1,126 @@
+# reason: low-level pure value ABI encoders and decoders operate on raw tagged i64 words and IEEE-754 bit patterns
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+# Pure-Simple M3 runtime family: tagged values (`core_values_pure_v1`).
+# Zero foreign FFI declarations.
+# Matches `core_values.spl` tag layout:
+#   0b000 (0) -> inline 61-bit signed integer (`value << 3`)
+#   0b001 (1) -> heap pointer (`ptr | 1`)
+#   0b010 (2) -> inline float-bits fallback (`(bits & -8) | 2`)
+#   0b011 (3) -> special immediate (nil=3, true=11, false=19, inline enum header=...|131)
+
+pub val PURE_VALUE_TAG_MASK: i64 = 7
+pub val PURE_VALUE_TAG_INT: i64 = 0
+pub val PURE_VALUE_TAG_PTR: i64 = 1
+pub val PURE_VALUE_TAG_FLOAT: i64 = 2
+pub val PURE_VALUE_TAG_SPECIAL: i64 = 3
+
+pub val PURE_VALUE_NIL: i64 = 3
+pub val PURE_VALUE_TRUE: i64 = 11
+pub val PURE_VALUE_FALSE: i64 = 19
+pub val PURE_VALUE_ENUM_INLINE_MARKER: i64 = 131
+pub val PURE_VALUE_ENUM_MARKER_MASK: i64 = 255
+pub val PURE_VALUE_ENUM_ID_MAX: i64 = 65535
+pub val PURE_VALUE_ENUM_DISC_MAX: i64 = 2147483647
+
+pub val PURE_VALUE_INT_MIN: i64 = -1152921504606846976
+pub val PURE_VALUE_INT_MAX: i64 = 1152921504606846975
+pub val PURE_VALUE_INVALID_ERR: i64 = -22
+
+pub fn pure_core_value_tag_v1(raw: i64) -> i64:
+    """Extract the 3-bit low runtime tag from a tagged word."""
+    raw & PURE_VALUE_TAG_MASK
+
+pub fn pure_core_value_int_in_range_v1(value: i64) -> bool:
+    """Return true when `value` fits in an inline 61-bit signed tagged integer."""
+    value >= PURE_VALUE_INT_MIN and value <= PURE_VALUE_INT_MAX
+
+pub fn pure_core_value_encode_int_v1(value: i64) -> Result<i64, i64>:
+    """Encode a signed 61-bit integer into a tagged word, or Err(-22) if out of range."""
+    if not pure_core_value_int_in_range_v1(value):
+        return Err(PURE_VALUE_INVALID_ERR)
+    Ok(value << 3)
+
+pub fn pure_core_value_decode_int_v1(raw: i64) -> Result<i64, i64>:
+    """Decode an inline tagged integer word, or Err(-22) if tag != 0."""
+    if (raw & PURE_VALUE_TAG_MASK) != PURE_VALUE_TAG_INT:
+        return Err(PURE_VALUE_INVALID_ERR)
+    Ok(raw >> 3)
+
+pub fn pure_core_value_encode_bool_v1(flag: bool) -> i64:
+    """Encode a boolean into canonical tagged word (true=11, false=19)."""
+    if flag: PURE_VALUE_TRUE else: PURE_VALUE_FALSE
+
+pub fn pure_core_value_decode_bool_v1(raw: i64) -> Result<bool, i64>:
+    """Decode a canonical tagged boolean word, or Err(-22) for non-boolean words."""
+    if raw == PURE_VALUE_TRUE:
+        return Ok(true)
+    if raw == PURE_VALUE_FALSE:
+        return Ok(false)
+    Err(PURE_VALUE_INVALID_ERR)
+
+pub fn pure_core_value_nil_v1() -> i64:
+    """Return the canonical tagged nil value (3)."""
+    PURE_VALUE_NIL
+
+pub fn pure_core_value_is_nil_v1(raw: i64) -> bool:
+    """Return true iff `raw` is the canonical tagged nil word."""
+    raw == PURE_VALUE_NIL
+
+pub fn pure_core_value_is_truthy_v1(raw: i64) -> bool:
+    """Return false for nil (3), false (19), and tagged int 0 (0); true otherwise."""
+    if raw == PURE_VALUE_NIL or raw == PURE_VALUE_FALSE or raw == 0:
+        return false
+    true
+
+pub fn pure_core_value_encode_float_bits_v1(ieee_bits: i64) -> i64:
+    """Encode IEEE-754 f64 bits into the inline float-tagged word (tag 2)."""
+    (ieee_bits & -8) | PURE_VALUE_TAG_FLOAT
+
+pub fn pure_core_value_decode_float_bits_v1(raw: i64) -> Result<i64, i64>:
+    """Decode the truncated IEEE-754 bits from a float-tagged word (tag 2)."""
+    if (raw & PURE_VALUE_TAG_MASK) != PURE_VALUE_TAG_FLOAT:
+        return Err(PURE_VALUE_INVALID_ERR)
+    Ok(raw & -8)
+
+pub fn pure_core_value_encode_enum_header_v1(enum_id: i64, discriminant: i64) -> Result<i64, i64>:
+    """Pack a bounded (enum_id, discriminant) pair into a tagged special word."""
+    if enum_id < 0 or enum_id > PURE_VALUE_ENUM_ID_MAX:
+        return Err(PURE_VALUE_INVALID_ERR)
+    if discriminant < 0 or discriminant > PURE_VALUE_ENUM_DISC_MAX:
+        return Err(PURE_VALUE_INVALID_ERR)
+    val packed = (enum_id << 40) | (discriminant << 8) | PURE_VALUE_ENUM_INLINE_MARKER
+    Ok(packed)
+
+pub fn pure_core_value_enum_id_v1(raw: i64) -> Result<i64, i64>:
+    """Extract enum_id from an inline enum header word, or Err(-22) if invalid."""
+    if (raw & PURE_VALUE_ENUM_MARKER_MASK) != PURE_VALUE_ENUM_INLINE_MARKER:
+        return Err(PURE_VALUE_INVALID_ERR)
+    Ok((raw >> 40) & PURE_VALUE_ENUM_ID_MAX)
+
+pub fn pure_core_value_enum_discriminant_v1(raw: i64) -> Result<i64, i64>:
+    """Extract discriminant from an inline enum header word, or Err(-22) if invalid."""
+    if (raw & PURE_VALUE_ENUM_MARKER_MASK) != PURE_VALUE_ENUM_INLINE_MARKER:
+        return Err(PURE_VALUE_INVALID_ERR)
+    Ok((raw >> 8) & PURE_VALUE_ENUM_DISC_MAX)
+
+pub fn pure_core_value_enum_matches_v1(raw: i64, expected_enum_id: i64, expected_discriminant: i64) -> bool:
+    """Return true when `raw` is an inline enum header matching both enum_id and discriminant."""
+    if (raw & PURE_VALUE_ENUM_MARKER_MASK) != PURE_VALUE_ENUM_INLINE_MARKER:
+        return false
+    val actual_id = (raw >> 40) & PURE_VALUE_ENUM_ID_MAX
+    val actual_disc = (raw >> 8) & PURE_VALUE_ENUM_DISC_MAX
+    val id_ok = expected_enum_id == 0 or actual_id == 0 or actual_id == expected_enum_id
+    id_ok and actual_disc == expected_discriminant
+
+export PURE_VALUE_TAG_MASK, PURE_VALUE_TAG_INT, PURE_VALUE_TAG_PTR, PURE_VALUE_TAG_FLOAT, PURE_VALUE_TAG_SPECIAL
+export PURE_VALUE_NIL, PURE_VALUE_TRUE, PURE_VALUE_FALSE, PURE_VALUE_ENUM_INLINE_MARKER
+export PURE_VALUE_INT_MIN, PURE_VALUE_INT_MAX, PURE_VALUE_INVALID_ERR
+export pure_core_value_tag_v1, pure_core_value_int_in_range_v1
+export pure_core_value_encode_int_v1, pure_core_value_decode_int_v1
+export pure_core_value_encode_bool_v1, pure_core_value_decode_bool_v1
+export pure_core_value_nil_v1, pure_core_value_is_nil_v1, pure_core_value_is_truthy_v1
+export pure_core_value_encode_float_bits_v1, pure_core_value_decode_float_bits_v1
+export pure_core_value_encode_enum_header_v1, pure_core_value_enum_id_v1
+export pure_core_value_enum_discriminant_v1, pure_core_value_enum_matches_v1

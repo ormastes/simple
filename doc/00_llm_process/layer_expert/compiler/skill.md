@@ -317,3 +317,16 @@ typed literal (`268435456u64`). `var`, out-of-range, negative-unsigned and
 `src/app/build/scheduler/` calls were hidden until something imported them.
 Specs: `hir/lower/tests/const_default_callsite_tests.rs`. Bug:
 `doc/08_tracking/bug/seed_typed_val_default_not_callsite_constant_2026-12-09.md`.
+
+## 2026-12-11 - pure-Simple parser warns on legacy `[T]` generics
+
+`parser_warn_bracket_generic` (`10.frontend/core/parser.spl`) emits the seed's
+wording through `parser_warn` (read back with `parser_warnings_get`):
+"Deprecated syntax for generic parameters" at declaration lists
+(`parse_type_params_with_trait_bounds`), "Deprecated syntax for type
+parameters" at type arguments (`parser_parse_type_impl`) and impl targets
+(`parse_impl_target_type`). `[T]` still parses. A position reports once, so the
+impl header's token re-read does not double it. Array types, indexing (also
+inside `<`/`>` comparisons), slices and list literals never warn. Open:
+`const N: usize` generic params are rejected ("expected type parameter name").
+Spec: `test/01_unit/compiler/10.frontend/parser_bracket_generic_deprecation_spec.spl`.

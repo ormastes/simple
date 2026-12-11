@@ -1,0 +1,303 @@
+#!/bin/sh
+# check-aarch64-startup-native.shs — Native AArch64 Linux startup + CRT verification
+# Assembles src/runtime/startup/linux/arm64/start.S, compiles common/crt_common.c +
+# linux/crt_linux.c + a freestanding -nostdlib C program, links a real Linux aarch64
+# ELF, executes it natively, verifies ELF entry / objdump / stdout / exit code,
+# verifies a negative-control object with trailing ret (d65f03c0) is rejected, and
+# writes doc/08_tracking/evidence/m1_pilot2_startup_aarch64_2026-12-11.sdn.
+set -u
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+cd "$ROOT" || exit 2
+
+AS_BIN=${AS_BIN:-/usr/bin/as}
+GCC_BIN=${GCC_BIN:-/usr/bin/gcc}
+READELF_BIN=${READELF_BIN:-/usr/bin/readelf}
+OBJDUMP_BIN=${OBJDUMP_BIN:-/usr/bin/objdump}
+NM_BIN=${NM_BIN:-/usr/bin/nm}
+
+for tool in "$AS_BIN" "$GCC_BIN" "$READELF_BIN" "$OBJDUMP_BIN" "$NM_BIN"; do
+    if [ ! -x "$tool" ]; then
+        echo "ERROR — nothing was checked (missing tool: $tool)"
+        exit 2
+    fi
+done
+
+HOST_ARCH=$(uname -m)
+if [ "$HOST_ARCH" != "aarch64" ]; then
+    echo "ERROR — nothing was checked (native aarch64 host required, got $HOST_ARCH)"
+    exit 2
+fi
+
+TMP=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
+trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+
+# Extract instruction hex words for <symbol> from objdump -d output (no spaces).
+sym_words_aarch64() {
+    "$OBJDUMP_BIN" -d "$1" 2>/dev/null | awk -v s="<$2>:" '
+        index($0, s) { p = 1; next }
+        p && /^$/ { exit }
+        p {
+            n = split($0, parts, "\t")
+            if (n >= 2) {
+                gsub(/ /, "", parts[2])
+                printf "%s", parts[2]
+            }
+        }'
+}
+
+# Verify an AArch64 @naked startup object: global symbol, zero prologue, zero ret (d65f03c0).
+check_aarch64_naked_object() {
+    obj=$1
+    sym=$2
+    [ -f "$obj" ] || { echo "FAIL: missing object $obj"; return 1; }
+    "$NM_BIN" "$obj" | grep -qE " T ${sym}\$" || {
+        echo "FAIL: $sym is not a global text symbol in $obj"
+        return 1
+    }
+    words=$(sym_words_aarch64 "$obj" "$sym")
+    [ -n "$words" ] || {
+        echo "FAIL: empty disassembly for $sym in $obj"
+        return 1
+    }
+    disasm=$("$OBJDUMP_BIN" -d "$obj" 2>/dev/null | awk -v s="<$sym>:" '
+        index($0, s) { p = 1; next }
+        p && /^$/ { exit }
+        p { print }')
+    # Reject AArch64 frame-pointer prologue (stp x29, x30, ...)
+    if printf '%s\n' "$disasm" | grep -qE 'stp[[:space:]]+x29,[[:space:]]*x30'; then
+        echo "FAIL: $sym contains unintended frame-pointer prologue (stp x29, x30)"
+        return 1
+    fi
+    # Reject any ret instruction (d65f03c0) inside or trailing the naked symbol
+    case "$words" in
+        *d65f03c0*)
+            echo "FAIL: $sym contains trailing/embedded ret (d65f03c0)"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# 1. Negative control: object containing trailing ret (d65f03c0) MUST be rejected.
+cat > "$TMP/neg_ret.s" <<'EOF'
+    .section .text
+    .global _start
+    .type _start, %function
+_start:
+    mov     x29, #0
+    brk     #0x1
+    ret
+    .size _start, . - _start
+EOF
+"$AS_BIN" -o "$TMP/neg_ret.o" "$TMP/neg_ret.s" || {
+    echo "ERROR — nothing was checked (negative-control assemble failed)"
+    exit 2
+}
+neg_out=$(check_aarch64_naked_object "$TMP/neg_ret.o" "_start" 2>&1)
+neg_rc=$?
+if [ "$neg_rc" -eq 0 ]; then
+    echo "FAIL — negative-control object with trailing ret (d65f03c0) was NOT rejected"
+    exit 1
+fi
+neg_verdict="REJECTED_TRAILING_RET"
+
+# 2. Assemble real src/runtime/startup/linux/arm64/start.S
+START_S="src/runtime/startup/linux/arm64/start.S"
+CRT_COMMON_C="src/runtime/startup/common/crt_common.c"
+CRT_LINUX_C="src/runtime/startup/linux/crt_linux.c"
+
+"$AS_BIN" -o "$TMP/start.o" "$START_S" || {
+    echo "FAIL — failed to assemble $START_S"
+    exit 1
+}
+check_aarch64_naked_object "$TMP/start.o" "_start" || exit 1
+start_bytes=$(sym_words_aarch64 "$TMP/start.o" "_start")
+
+# 3. Compile crt_common.c, crt_linux.c, and freestanding -nostdlib test program
+cat > "$TMP/test_main.c" <<'EOF'
+#include <stdint.h>
+
+static volatile int g_thread_inited = 0;
+static volatile int g_ctor_ran = 0;
+static volatile int g_args_inited = 0;
+static volatile int g_saved_argc = 0;
+
+static void sys_write(int fd, const char *buf, unsigned long len) {
+    register long x0 __asm__("x0") = fd;
+    register long x1 __asm__("x1") = (long)buf;
+    register long x2 __asm__("x2") = (long)len;
+    register long x8 __asm__("x8") = 64; /* SYS_write = 64 on aarch64 */
+    __asm__ volatile (
+        "svc #0\n"
+        : "+r" (x0)
+        : "r" (x1), "r" (x2), "r" (x8)
+        : "memory"
+    );
+}
+
+static unsigned long c_strlen(const char *s) {
+    unsigned long n = 0;
+    while (s && s[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+
+static void write_cstr(const char *s) {
+    sys_write(1, s, c_strlen(s));
+}
+
+static void write_dec(int v) {
+    char buf[16];
+    int idx = 0;
+    unsigned int uv = (unsigned int)v;
+    if (v < 0) {
+        sys_write(1, "-", 1);
+        uv = (unsigned int)(-v);
+    }
+    if (uv == 0) {
+        sys_write(1, "0", 1);
+        return;
+    }
+    while (uv > 0 && idx < 16) {
+        buf[idx++] = (char)('0' + (uv % 10));
+        uv /= 10;
+    }
+    while (idx > 0) {
+        sys_write(1, &buf[--idx], 1);
+    }
+}
+
+void spl_thread_init(void) {
+    g_thread_inited = 1;
+}
+
+void spl_init_args(int argc, char **argv) {
+    (void)argv;
+    if (g_thread_inited == 1 && g_ctor_ran == 1) {
+        g_args_inited = 1;
+    }
+    g_saved_argc = argc;
+}
+
+static void ctor_one(void) {
+    if (g_thread_inited == 1) {
+        g_ctor_ran = 1;
+    }
+    write_cstr("init:");
+}
+
+static void dtor_one(void) {
+    write_cstr("fini\n");
+}
+
+typedef void (*init_fn_t)(void);
+
+__attribute__((section(".init_array"), used))
+static init_fn_t init_entries[1] = { ctor_one };
+
+__attribute__((section(".fini_array"), used))
+static init_fn_t fini_entries[1] = { dtor_one };
+
+int main(int argc, char **argv) {
+    if (g_thread_inited != 1 || g_ctor_ran != 1 || g_args_inited != 1 || g_saved_argc != argc) {
+        return 99;
+    }
+    write_cstr("main(argc=");
+    write_dec(argc);
+    write_cstr(",argv1=");
+    write_cstr(argc > 1 ? argv[1] : "(null)");
+    write_cstr(",argv2=");
+    write_cstr(argc > 2 ? argv[2] : "(null)");
+    write_cstr("):");
+    return 42;
+}
+EOF
+
+"$GCC_BIN" -ffreestanding -nostdlib -fno-builtin -fno-stack-protector -Isrc/runtime/startup/common \
+    -c "$CRT_COMMON_C" -o "$TMP/crt_common.o" || {
+    echo "FAIL — failed to compile $CRT_COMMON_C"
+    exit 1
+}
+"$GCC_BIN" -ffreestanding -nostdlib -fno-builtin -fno-stack-protector -Isrc/runtime/startup/common \
+    -c "$CRT_LINUX_C" -o "$TMP/crt_linux.o" || {
+    echo "FAIL — failed to compile $CRT_LINUX_C"
+    exit 1
+}
+"$GCC_BIN" -ffreestanding -nostdlib -fno-builtin -fno-stack-protector \
+    -c "$TMP/test_main.c" -o "$TMP/test_main.o" || {
+    echo "FAIL — failed to compile test_main.c"
+    exit 1
+}
+
+# Link static ELF with explicit _start entry (define __bss_end=_end for crt_common.o's __spl_zero_bss)
+"$GCC_BIN" -nostdlib -static -no-pie -Wl,-e,_start -Wl,--defsym=__bss_end=_end \
+    "$TMP/start.o" "$TMP/crt_common.o" "$TMP/crt_linux.o" "$TMP/test_main.o" \
+    -o "$TMP/hello_arm64" || {
+    echo "FAIL — failed to link native aarch64 ELF"
+    exit 1
+}
+
+# 4. Verify readelf -h Entry point matches _start in nm, and linked _start has no ret/prologue
+entry_hex=$("$READELF_BIN" -h "$TMP/hello_arm64" | awk '/Entry point address:/ { print $4 }')
+nm_start_raw=$("$NM_BIN" "$TMP/hello_arm64" | awk '$3 == "_start" { print $1 }')
+if [ -z "$entry_hex" ] || [ -z "$nm_start_raw" ]; then
+    echo "FAIL — missing ELF entry point ($entry_hex) or _start symbol ($nm_start_raw)"
+    exit 1
+fi
+entry_norm=$(printf '%s' "$entry_hex" | sed 's/^0x//; s/^0*//')
+nm_norm=$(printf '%s' "$nm_start_raw" | sed 's/^0*//')
+if [ "$entry_norm" != "$nm_norm" ]; then
+    echo "FAIL — readelf entry point ($entry_hex) != nm _start (0x$nm_start_raw)"
+    exit 1
+fi
+nm_start_hex="0x${nm_norm}"
+check_aarch64_naked_object "$TMP/hello_arm64" "_start" || exit 1
+
+elf_size=$(wc -c < "$TMP/hello_arm64" | tr -d ' ')
+
+# 5. Execute natively and verify stdout + exit code
+"$TMP/hello_arm64" hello arm64 > "$TMP/stdout.txt"
+exit_rc=$?
+observed_stdout=$(cat "$TMP/stdout.txt")
+expected_stdout="init:main(argc=3,argv1=hello,argv2=arm64):fini"
+
+if [ "$observed_stdout" != "$expected_stdout" ]; then
+    echo "FAIL — stdout mismatch: got '$observed_stdout' expected '$expected_stdout'"
+    exit 1
+fi
+if [ "$exit_rc" -ne 42 ]; then
+    echo "FAIL — exit code mismatch: got $exit_rc expected 42"
+    exit 1
+fi
+
+# 6. Write tracking evidence SDN
+EVIDENCE_PATH="doc/08_tracking/evidence/m1_pilot2_startup_aarch64_2026-12-11.sdn"
+mkdir -p "$(dirname "$EVIDENCE_PATH")"
+cat > "$EVIDENCE_PATH" <<EOF
+# M1 Pilot 2 — Native AArch64 Linux Startup & CRT Verification Evidence
+version: 1
+schema: "m1-pilot2-startup-aarch64-evidence/v1"
+date: "2026-12-11"
+host_arch: "$HOST_ARCH"
+start_s_source: "$START_S"
+start_spl_twin: "src/runtime/startup/linux/arm64/start.spl"
+crt_common_source: "$CRT_COMMON_C"
+crt_linux_source: "$CRT_LINUX_C"
+entry_symbol: "_start"
+entry_address: "$entry_hex"
+nm_start_address: "$nm_start_hex"
+elf_size_bytes: $elf_size
+start_bytes_hex: "$start_bytes"
+has_trailing_ret: false
+has_prologue: false
+stdout_observed: "$observed_stdout"
+exit_code_observed: $exit_rc
+negative_control_ret_opcode: "d65f03c0"
+negative_control_verdict: "$neg_verdict"
+status: "PASS"
+EOF
+
+echo "PASS — aarch64 native startup verified: entry=$entry_hex size=${elf_size}B stdout='$observed_stdout' exit=$exit_rc neg=$neg_verdict"
+exit 0

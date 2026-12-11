@@ -34,6 +34,112 @@ pub fn llvm_runtime_owner_v1() -> Result<text, text>:
         return Err("unsupported runtime owner 'simple': no pure-Simple owner set exists for the hosted rt_* symbol classes (runtime_native/thread/process/memory); use --runtime-owner=c or --runtime-owner=rust")
     Err("unknown runtime owner '{requested}' (expected c, rust or simple)")
 
+pub fn llvm_runtime_owner_mode_v2() -> Result<text, text>:
+    val requested = env_get("SIMPLE_RUNTIME_OWNER") ?? ""
+    val owner = if requested == "": "c" else: requested.lower()
+    if owner == "c" or owner == "rust":
+        return Ok(owner)
+    if owner == "simple" or owner == "hybrid":
+        val policy_path = env_get("SIMPLE_RUNTIME_OWNER_POLICY") ?? ""
+        if policy_path == "":
+            return Err("runtime owner '{owner}' requires SIMPLE_RUNTIME_OWNER_POLICY to name an existing simple-runtime-owner-policy/v1 file")
+        if not file_exists(policy_path):
+            return Err("runtime owner '{owner}' requires SIMPLE_RUNTIME_OWNER_POLICY ('{policy_path}') to exist")
+        val policy_sdn = file_read(policy_path)
+        if not policy_sdn.contains("schema: \"simple-runtime-owner-policy/v1\""):
+            return Err("runtime owner '{owner}' requires SIMPLE_RUNTIME_OWNER_POLICY ('{policy_path}') to contain schema: \"simple-runtime-owner-policy/v1\"")
+        return Ok(owner)
+    Err("unknown runtime owner '{requested}' (expected c, rust, simple or hybrid)")
+
+fn _runtime_owner_unquote_v2(raw: text) -> text:
+    val t = raw.trim()
+    if t.len() >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        return t.substring(1, t.len() - 1)
+    t
+
+fn _runtime_owner_is_relative_v2(path: text) -> bool:
+    not path.contains("/") and not path.contains("\\")
+
+pub fn llvm_runtime_owner_policy_resolved_archives_v2(owner: text) -> Result<[text], text>:
+    val norm_owner = owner.trim().lower()
+    if norm_owner == "c" or norm_owner == "rust":
+        return Ok([])
+    if norm_owner != "hybrid" and norm_owner != "simple":
+        return Err("unknown runtime owner '{owner}' (expected c, rust, simple or hybrid)")
+    val policy_path = env_get("SIMPLE_RUNTIME_OWNER_POLICY") ?? ""
+    if policy_path == "":
+        return Err("runtime owner '{norm_owner}' requires SIMPLE_RUNTIME_OWNER_POLICY to name an existing simple-runtime-owner-policy/v1 file")
+    if not file_exists(policy_path):
+        return Err("runtime owner '{norm_owner}' requires SIMPLE_RUNTIME_OWNER_POLICY ('{policy_path}') to exist")
+    val policy_sdn = file_read(policy_path)
+    var schema = ""
+    var in_table = false
+    var family_count: i64 = 0
+    var group_names: [text] = []
+    var group_owners: [text] = []
+    var archives: [text] = []
+    var archive_dir = (env_get("SIMPLE_RUNTIME_FAMILY_ARCHIVE_DIR") ?? "").trim()
+    if archive_dir.ends_with("/") or archive_dir.ends_with("\\"):
+        archive_dir = archive_dir.substring(0, archive_dir.len() - 1)
+    val require_archives = (env_get("SIMPLE_RUNTIME_OWNER_REQUIRE_ARCHIVES") ?? "") == "1"
+    for raw_line in policy_sdn.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if line.starts_with("schema:"):
+            schema = _runtime_owner_unquote_v2(line.substring(7, line.len()))
+        elif line.starts_with("families |"):
+            in_table = true
+        elif in_table:
+            if not line.contains(",") and line.contains(":"):
+                in_table = false
+                continue
+            val cols = line.split(",")
+            if cols.len() < 7:
+                return Err("malformed families row in runtime owner policy: {line}")
+            val family_id = _runtime_owner_unquote_v2(cols[0])
+            val fam_owner = _runtime_owner_unquote_v2(cols[1]).lower()
+            val fam_archive = _runtime_owner_unquote_v2(cols[3])
+            val fam_receipt = _runtime_owner_unquote_v2(cols[4])
+            val fam_group = _runtime_owner_unquote_v2(cols[6])
+            if fam_owner != "c" and fam_owner != "rust" and fam_owner != "simple" and fam_owner != "intrinsic" and fam_owner != "platform_abi":
+                return Err("unknown family owner '{fam_owner}' for family '{family_id}'")
+            family_count = family_count + 1
+            if fam_group != "" and fam_group != "none":
+                var g_idx: i64 = 0
+                var g_matched = false
+                while g_idx < group_names.len():
+                    if group_names[g_idx] == fam_group:
+                        g_matched = true
+                        if group_owners[g_idx] != fam_owner:
+                            return Err("ERR_MIXED_OWNERSHIP_GROUP: group '{fam_group}' mixes owners '{group_owners[g_idx]}' and '{fam_owner}' at family '{family_id}'")
+                    g_idx = g_idx + 1
+                if not g_matched:
+                    group_names.push(fam_group)
+                    group_owners.push(fam_owner)
+            if norm_owner == "simple" and (fam_owner == "c" or fam_owner == "rust"):
+                return Err("ERR_UNQUALIFIED_SIMPLE_OWNER_FAMILY: family '{family_id}' is owned by '{fam_owner}' under --runtime-owner=simple")
+            if fam_owner == "simple":
+                if not _runtime_owner_digest_valid_v1(fam_receipt):
+                    return Err("ERR_RECEIPT_DIGEST_MISMATCH: simple family '{family_id}' requires a valid 64-hex lowercase receipt_sha256")
+                if fam_archive == "":
+                    return Err("ERR_MISSING_PROVIDER_ARCHIVE: simple family '{family_id}' requires a non-empty provider_archive")
+                val resolved_archive = if archive_dir != "" and _runtime_owner_is_relative_v2(fam_archive):
+                    archive_dir + "/" + fam_archive
+                else:
+                    fam_archive
+                if not archives.contains(resolved_archive):
+                    archives.push(resolved_archive)
+    if schema != "simple-runtime-owner-policy/v1":
+        return Err("runtime owner '{norm_owner}' requires policy schema: \"simple-runtime-owner-policy/v1\" (got '{schema}')")
+    if family_count == 0:
+        return Err("runtime owner '{norm_owner}' policy '{policy_path}' contains no families")
+    if require_archives:
+        for archive in archives:
+            if not file_exists(archive):
+                return Err("ERR_MISSING_FAMILY_ARCHIVE: resolved archive '{archive}' does not exist")
+    Ok(archives)
+
 pub fn llvm_runtime_owner_coff_flavor_v1(hosted_os: text, target: text, mingw: bool) -> text:
     """Explicit target ABI wins over the host; empty/host retains native routing."""
     if target.ends_with("-windows-gnu") or target.ends_with("-windows-gnullvm"):
@@ -340,7 +446,7 @@ pub fn llvm_runtime_owner_c_macho_archive_v1(native_all: text, c_objects: [text]
     return Err(MACHO_NOT_BUILT_ERROR)
     @end
 
-export llvm_runtime_owner_v1, llvm_runtime_owner_compile_bundle_v1, llvm_runtime_owner_compile_owner_v1
+export llvm_runtime_owner_v1, llvm_runtime_owner_mode_v2, llvm_runtime_owner_policy_resolved_archives_v2, llvm_runtime_owner_compile_bundle_v1, llvm_runtime_owner_compile_owner_v1
 export llvm_runtime_owner_c_archive_v1
 export llvm_runtime_owner_coff_flavor_v1, llvm_runtime_owner_gnu_machine_v1, llvm_runtime_owner_c_gnu_archive_v1
 export llvm_runtime_owner_macho_cputype_v1, llvm_runtime_owner_c_macho_archive_v1
