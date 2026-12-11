@@ -17,16 +17,130 @@ extern fn __spl_exit(status: i64)
 extern fn main(argc: i64, argv: i64) -> i64
 
 @unsafe(reason: "raw pointer byte store for baremetal BSS zeroing", capabilities: [ffi, raw_ptr])
-extern fn rt_crt_zero_range(start_addr: i64, end_addr: i64)
+extern fn spl_crt_zero_range_v1(start_addr: i64, end_addr: i64)
 @unsafe(reason: "forward/reverse invocation of linker init/fini function pointer array", capabilities: [ffi, raw_ptr])
-extern fn rt_crt_run_array(start_addr: i64, end_addr: i64, reverse: bool)
+extern fn spl_crt_run_array_v1(start_addr: i64, end_addr: i64, reverse: bool)
+
+pub struct CrtLifecycleTraceV1:
+    steps: [text]
+    thread_initialized: bool
+    init_array_completed: bool
+    args_initialized: bool
+    main_completed: bool
+    fini_array_completed: bool
+    exited: bool
+
+fn _is_early_side_effect_step(step: text) -> bool:
+    step.contains("alloc") or step.contains("Alloc") or step.contains("scheduler") or step.contains("Scheduler") or step.contains("spy") or step.contains("Spy")
+
+pub fn verify_hosted_crt_order_v1(steps: [text]) -> Result<bool, text>:
+    """Verify the canonical hosted CRT lifecycle sequence and reject early side effects."""
+    val expected: [text] = [
+        "spl_thread_init",
+        "forward_init_array",
+        "spl_init_args",
+        "main",
+        "reverse_fini_array",
+        "__spl_exit"
+    ]
+    if steps.len() == 0:
+        return Err("ERR_CRT_ORDER: empty lifecycle trace")
+
+    var trace = CrtLifecycleTraceV1(
+        steps: steps,
+        thread_initialized: false,
+        init_array_completed: false,
+        args_initialized: false,
+        main_completed: false,
+        fini_array_completed: false,
+        exited: false
+    )
+
+    var i = 0
+    while i < steps.len():
+        val step = steps[i]
+        if _is_early_side_effect_step(step):
+            if not trace.thread_initialized or not trace.args_initialized:
+                return Err("ERR_EARLY_INIT_VIOLATION: step '{step}' executed before CRT thread and argument initialization")
+            return Err("ERR_CRT_ORDER: unexpected side-effect step '{step}' in canonical CRT lifecycle")
+        if i >= expected.len():
+            return Err("ERR_CRT_ORDER: unexpected extra step '{step}' at index {i}")
+        val want = expected[i]
+        if step != want:
+            return Err("ERR_CRT_ORDER: expected '{want}' at index {i}, got '{step}'")
+        if step == "spl_thread_init":
+            trace = CrtLifecycleTraceV1(
+                steps: trace.steps,
+                thread_initialized: true,
+                init_array_completed: trace.init_array_completed,
+                args_initialized: trace.args_initialized,
+                main_completed: trace.main_completed,
+                fini_array_completed: trace.fini_array_completed,
+                exited: trace.exited
+            )
+        elif step == "forward_init_array":
+            trace = CrtLifecycleTraceV1(
+                steps: trace.steps,
+                thread_initialized: trace.thread_initialized,
+                init_array_completed: true,
+                args_initialized: trace.args_initialized,
+                main_completed: trace.main_completed,
+                fini_array_completed: trace.fini_array_completed,
+                exited: trace.exited
+            )
+        elif step == "spl_init_args":
+            trace = CrtLifecycleTraceV1(
+                steps: trace.steps,
+                thread_initialized: trace.thread_initialized,
+                init_array_completed: trace.init_array_completed,
+                args_initialized: true,
+                main_completed: trace.main_completed,
+                fini_array_completed: trace.fini_array_completed,
+                exited: trace.exited
+            )
+        elif step == "main":
+            trace = CrtLifecycleTraceV1(
+                steps: trace.steps,
+                thread_initialized: trace.thread_initialized,
+                init_array_completed: trace.init_array_completed,
+                args_initialized: trace.args_initialized,
+                main_completed: true,
+                fini_array_completed: trace.fini_array_completed,
+                exited: trace.exited
+            )
+        elif step == "reverse_fini_array":
+            trace = CrtLifecycleTraceV1(
+                steps: trace.steps,
+                thread_initialized: trace.thread_initialized,
+                init_array_completed: trace.init_array_completed,
+                args_initialized: trace.args_initialized,
+                main_completed: trace.main_completed,
+                fini_array_completed: true,
+                exited: trace.exited
+            )
+        elif step == "__spl_exit":
+            trace = CrtLifecycleTraceV1(
+                steps: trace.steps,
+                thread_initialized: trace.thread_initialized,
+                init_array_completed: trace.init_array_completed,
+                args_initialized: trace.args_initialized,
+                main_completed: trace.main_completed,
+                fini_array_completed: trace.fini_array_completed,
+                exited: true
+            )
+        i = i + 1
+
+    if steps.len() != expected.len():
+        return Err("ERR_CRT_ORDER: expected {expected.len()} lifecycle steps, got {steps.len()}")
+
+    Ok(trace.thread_initialized and trace.init_array_completed and trace.args_initialized and trace.main_completed and trace.fini_array_completed and trace.exited)
 
 @export(C)
 pub fn __spl_zero_bss(bss_start: i64, bss_end: i64):
     if bss_end <= bss_start:
         return
     unsafe(capabilities: [ffi, raw_ptr]):
-        rt_crt_zero_range(bss_start, bss_end)
+        spl_crt_zero_range_v1(bss_start, bss_end)
 
 @export(C)
 pub fn __spl_start(argc: i64, argv: i64, envp: i64, init_start: i64, init_end: i64, fini_start: i64, fini_end: i64):
@@ -34,9 +148,11 @@ pub fn __spl_start(argc: i64, argv: i64, envp: i64, init_start: i64, init_end: i
     unsafe(capabilities: [ffi, raw_ptr]):
         spl_thread_init()
         if init_end > init_start:
-            rt_crt_run_array(init_start, init_end, false)
+            spl_crt_run_array_v1(init_start, init_end, false)
         spl_init_args(argc, argv)
         val status = main(argc, argv)
         if fini_end > fini_start:
-            rt_crt_run_array(fini_start, fini_end, true)
+            spl_crt_run_array_v1(fini_start, fini_end, true)
         __spl_exit(status)
+
+export CrtLifecycleTraceV1, verify_hosted_crt_order_v1, __spl_zero_bss, __spl_start

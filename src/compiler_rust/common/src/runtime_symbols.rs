@@ -3003,6 +3003,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_enum_box_free",
     "rt_enum_release_fresh",
     "rt_float_release_fresh",
+    "rt_float_unscoped_token",
     "rt_file_apply_under_root_mode_tagged_v1",
     "rt_file_open_under_root_read_v1",
     "rt_privcred_add_group_v1",

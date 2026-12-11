@@ -793,6 +793,23 @@ pub extern "C" fn rt_enum_box_free(value: RuntimeValue) -> i64 {
     1
 }
 
+/// Todo 1124: the ownership token of a float box, taken right after the box
+/// is made: `value` itself when it is a registered `HeapFloat` and no
+/// transient scope or session is live (so nothing but the compiler's
+/// `rt_float_release_fresh(token)` can free it), else 0, which that release
+/// refuses. A box made while a scope is live may be freed by the scope's end
+/// mid-block and its address reused by another float; a release-time check
+/// cannot tell the two apart, so the decision is taken at creation.
+#[no_mangle]
+pub extern "C" fn rt_float_unscoped_token(value: RuntimeValue) -> RuntimeValue {
+    let is_float = value.is_heap() && value.heap_type() == Some(HeapObjectType::Float);
+    if is_float && !super::collections::transient_or_session_heap_live() {
+        value
+    } else {
+        RuntimeValue::from_raw(0)
+    }
+}
+
 /// Free a freshly heap-boxed float (`HeapFloat`) that the compiler proved the
 /// caller drops after a non-escaping call. Fail-closed: returns 0 for non-heap
 /// values (such as `None` or inline floats), non-`Float` heap objects,

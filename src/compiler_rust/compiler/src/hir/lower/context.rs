@@ -56,6 +56,17 @@ pub(super) struct FunctionContext {
     /// only an if-let / match payload binding inherits it as its
     /// `trait_dispatch_owner`, so the payload call lowers to vtable dispatch.
     pub optional_trait_payloads: HashMap<usize, crate::hir::HirTraitDispatch>,
+    /// Presence-guard narrowing (`if x.?:`): the payload shadow local of `x`,
+    /// keyed to its two Option-typed views `(view, subject)`. `subject` is the
+    /// original Option local; `view` is a `T?` local holding the unwrapped
+    /// payload, used where the name escapes as a value to an untyped slot.
+    /// See `Lowerer::narrowed_value_use`.
+    pub narrowed_option_views: HashMap<usize, (usize, usize)>,
+    /// Reverse of `narrowed_option_views`: view slot -> payload shadow slot.
+    pub narrowed_view_payloads: HashMap<usize, usize>,
+    /// Live value uses per view slot; the view's `let` is emitted only when
+    /// this is non-zero.
+    pub narrowed_view_uses: HashMap<usize, usize>,
     /// Nesting depth of `unsafe:` blocks currently being lowered. Non-zero
     /// means the expression under lowering sits inside an unsafe region, which
     /// is the only place `T? as <numeric>` is admitted
@@ -114,6 +125,9 @@ impl FunctionContext {
             local_lambda_unit_sigs: HashMap::new(),
             result_projection_types: HashMap::new(),
             optional_trait_payloads: HashMap::new(),
+            narrowed_option_views: HashMap::new(),
+            narrowed_view_payloads: HashMap::new(),
+            narrowed_view_uses: HashMap::new(),
             unsafe_depth: 0,
             uninferred_locals: HashMap::new(),
             fn_local_resolved_sigs: HashMap::new(),
@@ -141,6 +155,9 @@ impl FunctionContext {
             local_lambda_unit_sigs: HashMap::new(),
             result_projection_types: HashMap::new(),
             optional_trait_payloads: HashMap::new(),
+            narrowed_option_views: HashMap::new(),
+            narrowed_view_payloads: HashMap::new(),
+            narrowed_view_uses: HashMap::new(),
             unsafe_depth: 0,
             uninferred_locals: HashMap::new(),
             fn_local_resolved_sigs: HashMap::new(),
