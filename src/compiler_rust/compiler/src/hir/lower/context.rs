@@ -4,6 +4,14 @@ use simple_parser::ast::{Mutability, ReferenceCapability};
 
 use super::super::types::{LocalVar, TypeId};
 
+/// What proves the type of one element of a lambda's array-literal result:
+/// the lambda's own parameter at that position, or a concrete element type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrayElemProof {
+    Param(usize),
+    Typed(TypeId),
+}
+
 /// Context for contract expression lowering
 #[derive(Debug, Clone, Default)]
 pub(super) struct ContractLoweringContext {
@@ -98,6 +106,11 @@ pub(super) struct FunctionContext {
     /// assignment, struct field, function return, `if`/`match` join) judges all
     /// recorded early returns against the slot's declared result type.
     pub fn_local_early_returns: HashMap<usize, Vec<TypeId>>,
+    /// Immutable locals bound directly to a lambda whose body is an array
+    /// literal: what proves each element's type (todo 1146,
+    /// `closure_open_array_result_fits`), keyed by local slot (aliases look
+    /// it up through `canonical_fn_local`).
+    pub fn_local_array_proofs: HashMap<usize, Vec<ArrayElemProof>>,
     /// Active lambda-body return expectation when lowering inside a lambda:
     /// - `None`: directly inside the enclosing function (`return` uses `return_type`).
     /// - `Some(None)`: inside a lambda with no contextual `fn(...) -> R` slot.
@@ -134,6 +147,7 @@ impl FunctionContext {
             fn_local_origins: HashMap::new(),
             fn_locals_literal_tail_only: std::collections::HashSet::new(),
             fn_local_early_returns: HashMap::new(),
+            fn_local_array_proofs: HashMap::new(),
             lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
         }
@@ -164,6 +178,7 @@ impl FunctionContext {
             fn_local_origins: HashMap::new(),
             fn_locals_literal_tail_only: std::collections::HashSet::new(),
             fn_local_early_returns: HashMap::new(),
+            fn_local_array_proofs: HashMap::new(),
             lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
         }

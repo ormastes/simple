@@ -372,3 +372,58 @@ fn untyped_lambda_local_with_array_result_keeps_one_signature() {
         "h bound to fn(f64) -> [f64] must not then fit fn(text) -> [text]"
     );
 }
+
+// Review of todos 1145/1146 (Fable, 2026-12-11): every shape below was
+// accepted and printed garbage under the JIT. A named fn written into a
+// typed fn local is accepted only when every value path of its body is
+// PROVEN to fit the slot's result; an untyped lambda's array element only
+// when it is the parameter itself or of a concrete fitting type.
+#[test]
+fn fn_slot_unproven_results_are_rejected() {
+    const G: &str = "fn main() -> i64:\n    var g: fn(f64) -> f64 = \\x: x + 1.0\n    g = mk\n    0\n";
+    for (what, mk) in [
+        ("open result from an unannotated helper", "fn helper(x: f64):\n    \"txt\"\n\nfn mk(x: f64):\n    helper(x)\n"),
+        ("text/f64 branches", "fn mk(x: f64):\n    if x > 1.0:\n        \"big\"\n    else:\n        2.0\n"),
+        ("early int return", "fn mk(x: f64):\n    if x > 1.0:\n        return 7\n    x\n"),
+        ("early nil return", "fn mk(x: f64):\n    if x > 1.0:\n        return nil\n    x\n"),
+        ("bare early return", "fn mk(x: f64):\n    if x > 1.0:\n        return\n    x\n"),
+        ("assignment tail", "fn mk(x: f64):\n    var y = x\n    y = y + 1.0\n"),
+        ("while tail", "fn mk(x: f64):\n    var i = 0\n    while i < 2:\n        i = i + 1\n"),
+        ("int literal into f64", "fn mk(x: f64):\n    3\n"),
+    ] {
+        for source in [format!("{mk}\n{G}"), format!("{G}\n{mk}")] {
+            let err = lower_err(&source);
+            assert!(err.contains("E1003"), "{what}: must be E1003, got {err:?}\n{source}");
+        }
+    }
+    let text_slot = "fn helper(x: f64):\n    x * 2.0\n\nfn mk(x: f64):\n    helper(x)\n\nfn main() -> i64:\n    var g: fn(f64) -> text = \\x: \"a\"\n    g = mk\n    0\n";
+    assert!(lower_err(text_slot).contains("E1003"), "f64 result into fn(f64) -> text");
+}
+
+#[test]
+fn fn_slot_unproven_array_elements_are_rejected() {
+    const APPLY2: &str = "fn apply(g: fn(f64) -> [f64], x: f64) -> f64:\n    g(x)[0] + g(x)[1]\n";
+    for (what, lambda) in [
+        ("text element", "\\x: [x, \"a\"]"),
+        ("any from an unannotated call", "\\x: [t(x), t(x)]"),
+        ("bool element", "\\x: [x / 2, x > 1.0]"),
+        ("nil element", "\\x: [x, nil]"),
+    ] {
+        let arg = format!("fn t(v: f64):\n    \"txt\"\n\n{APPLY2}\nfn main() -> i64:\n    val h = {lambda}\n    val r = apply(h, 2.5)\n    0\n");
+        assert!(lower_err(&arg).contains("E1003"), "{what} (argument): {}", lower_err(&arg));
+        let assign = format!("fn t(v: f64):\n    \"txt\"\n\nfn main() -> i64:\n    val h = {lambda}\n    var g: fn(f64) -> [f64] = \\x: [x]\n    g = h\n    0\n");
+        assert!(lower_err(&assign).contains("E1003"), "{what} (assignment): {}", lower_err(&assign));
+    }
+}
+
+#[test]
+fn fn_slot_bound_lambda_keeps_its_signature() {
+    let alias = "fn main() -> i64:\n    val h = \\x: [x, x]\n    val h2 = h\n    var g: fn(f64) -> [f64] = \\x: [x]\n    g = h2\n    var t: fn(text) -> [text] = \\x: [x]\n    t = h\n    0\n";
+    assert!(lower_err(alias).contains("E1003"), "alias bound to f64 must not then fit fn(text): {}", lower_err(alias));
+    let direct = "fn apply(g: fn(f64) -> [f64], x: f64) -> f64:\n    g(x)[0]\n\nfn main() -> i64:\n    val h = \\x: [x, x]\n    val r = apply(h, 2.5)\n    val z = h(\"s\")\n    0\n";
+    assert!(lower_err(direct).contains("E1003"), "direct call with text after binding to f64: {}", lower_err(direct));
+    let direct_ok = "fn apply(g: fn(f64) -> [f64], x: f64) -> f64:\n    g(x)[0]\n\nfn main() -> i64:\n    val h = \\x: [x, x]\n    val r = apply(h, 2.5)\n    val z = h(1.5)\n    0\n";
+    if let Err(e) = parse_and_lower(direct_ok) {
+        panic!("direct call with f64 after binding to f64 must lower: {e}");
+    }
+}

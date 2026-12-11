@@ -1314,6 +1314,11 @@ impl Lowerer {
                                 _ => local_index,
                             };
                             ctx.fn_local_resolved_sigs.entry(origin).or_insert(sig);
+                            if origin == local_index {
+                                if let Some(proof) = self.lambda_array_proof(v) {
+                                    ctx.fn_local_array_proofs.insert(local_index, proof);
+                                }
+                            }
                             // Scanned only for the rare closure whose result
                             // holds an array literal.
                             if self.fn_result_holds_array_literal(sig) && self.closure_result_is_tail_only(v, ctx) {
@@ -4761,10 +4766,13 @@ impl Lowerer {
             if !fills_open
                 && closure_sig.is_some()
                 && (self.closure_literal_result_fits(slot_ty, value_ty)
-                    || self.closure_open_array_result_fits(slot_ty, value_ty))
+                    || self
+                        .array_elem_proof(value, ctx)
+                        .is_some_and(|proof| self.closure_open_array_result_fits(slot_ty, value_ty, &proof)))
             {
                 if let HirExprKind::Local(source) = value.kind {
-                    ctx.fn_local_resolved_sigs.insert(source, slot_ty);
+                    let origin = ctx.canonical_fn_local(source);
+                    ctx.fn_local_resolved_sigs.insert(origin, slot_ty);
                 }
                 return Ok(());
             }
