@@ -5283,10 +5283,10 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
   bootstrap_link_compat_sha256=absent
   if [ "${os}" = "linux" ]; then
     bootstrap_unwind_link_name=$(
-      "${cc_abs:-cc}" -print-file-name=libunwind.so 2>/dev/null || true
+      "${cc_abs:-clang}" -print-file-name=libunwind.so 2>/dev/null || true
     )
     bootstrap_unwind_runtime=$(
-      "${cc_abs:-cc}" -print-file-name=libunwind.so.8 2>/dev/null || true
+      "${cc_abs:-clang}" -print-file-name=libunwind.so.8 2>/dev/null || true
     )
     if [ "${bootstrap_unwind_link_name}" = "libunwind.so" ] &&
        [ -f "${bootstrap_unwind_runtime}" ]; then
