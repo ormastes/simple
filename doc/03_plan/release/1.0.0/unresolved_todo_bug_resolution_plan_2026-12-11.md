@@ -1,0 +1,145 @@
+# Release 1.0.0 unresolved TODO and bug resolution — SPipe execution plan
+
+Status: **planning and administrative triage only; release verification NOT RUN**.
+Source snapshot: `release/1.0.0 @ b3f08b5c10b3ba7d5eabf8dc158310b75e1b43db`.
+Original decision snapshot: `263b4e0386038f9744684b1d90f5826ef02feac1`, 2026-12-11 18:46:05 KST.
+
+This plan supplements the existing implementation/maintenance plans rather than
+taking their claims. [Exact item register](unresolved_todo_bug_register_2026-12-11.sdn)
+assigns every unresolved ID to one primary queue. It is a planning projection,
+not a tracker, claim, verification verdict or duplicate of acceptance criteria.
+The original owning TODO row, bug shard and report remain authoritative.
+
+## Reconciliation receipt
+
+Extracted both pinned Git trees into disposable directories and ran each tree's
+`scripts/check/bug-db-shard.shs merged` over the archived legacy and shard tree.
+Counted unique valid IDs from TODO and both merged bug tables, respecting quoted
+fields and status/priority boundaries. The three tracker paths
+(`todo/todo_db.sdn`, `bug/bug_db.sdn`, `bug/db/`) have no Git diff between the
+two commits. No new, removed, reopened or status-changed IDs between these pins.
+The shared local checkout was not used as release authority; Astra noted a
+local-only reopened #698 at a44310af0c81.
+
+| Status | TODO | Bug |
+|---|---:|---:|
+| Open | 145 | 275 |
+| In progress / fixing | 30 | 4 |
+| Blocked | 255 | 12 |
+| Awaiting verification (including wait-verify) | 0 | 634 |
+| Deferred | 0 | 1 |
+| Unresolved | 430 | 926 |
+| Terminal | 521 | 2,485 |
+| Valid total | 951 | 3,411 |
+
+The register's 1,356 distinct tracker/ID keys match the six queue counts.
+Its last-claim columns are historical tracker observations, not proof of
+current liveness. Refresh claims, heartbeats, pending PRs and release SHA at
+the start of each execution batch. No claim was acquired or released.
+
+| Queue | TODO | Bug | Accountable lane / next step |
+|---|---:|---:|---|
+| 1 Existing work | 32 | 4 | Existing owner; reconcile current PR and residual criterion |
+| 2 Closure review | 0 | 2 | Diagnostics / source-guard owners; admitted release runner |
+| 3 Open triage | 90 | 273 | Relevant feature owner; classify source fix vs remaining implementation |
+| 4 Host followups | 53 | 0 | Original host operator; preserve paired bug criterion |
+| 5 Verification | 0 | 634 | Fix owner + matching artifact/host verifier |
+| 6 Blocked/deferred | 255 | 13 | Dependency owner; explicit resume event or release exception |
+
+## Bounded execution waves
+
+1. **W0 reconciliation and owner routing (this change):** validate exact queue
+   partition, assess the first retirement candidates below, record blockers.
+2. **W1 P0:** preserve #952/#953 in-progress claims
+   `antigravity-win-rel100-736605f6`. The six P0 verification records with
+   last claim `goal-a-a0-2` remain with that verification lane until its owner
+   confirms release or transfer. The macOS full-graph record's last claim is
+   released; macOS operator must accept ownership. Reserve the required
+   Cosmos+/OpenSSD fixture for #185, Linux showcase host for #198, and macOS
+   ARM64 producer for #320 (jobs=8, peak RSS <1,000,000,000 bytes).
+   A matching producer run can satisfy multiple existing receipts, but each
+   original acceptance criterion is evaluated independently.
+3. **W2 closure-first review:** complete the first batch below before claiming
+   fresh P2 implementation. Never interpret a terminal-sounding report header
+   as release execution evidence.
+4. **W3 P1 then remaining work:** route unclaimed open implementation through
+   seed/Phase 1 only, special-environment, P0/P1, common bootstrap (Linux only
+   where accepted), then remaining common lanes. Link
+   [Plan 2](plan2_p0_p1_release_priority_parallel_2026-12-11.md),
+   [Plan 3](plan3_special_environment_bootstrap_2026-12-11.md), and
+   [Plan 4](plan4_common_bootstrap_linux_plan_2026-12-11.md) with its
+   [review replan](plan4_common_bootstrap_linux_carbon_review_replan_2026-12-11.md).
+   Their historical open counts are not new claims. In particular B1–B4 from
+   Plan 2 are now verification-pending; reconcile existing fix evidence instead
+   of reimplementing. Preserve #759/#913/#1103 host holds.
+5. **W4 verification:** batch by compatibility of exact producer, stage,
+   source, OS/architecture and fixture; P0 then P1 then P2/P3. For host-linked
+   TODOs #1151–1203 credit a shared run once, but retain both ID outcomes.
+   Existing source/metadata evidence is not a substitute for qualified runtime.
+6. **W5 blocked/deferred:** name owner, dependency, resume event, remaining
+   criterion and any approved scope exception; no automatic status transition.
+
+Astra high-reasoning planning review independently confirmed the unchanged
+remote tracker snapshot, five unresolved P0 TODOs, historic Plan 2 dependencies
+and active maintenance claims. Its recommendations: retain #42 pending seed
+deployment, review individual superseded maintenance packets under #952 and
+#957 without closing parents, and do not assign before checking claims.
+This is a planning review, not a broker-admitted release review.
+
+## First administrative batch: disposition recorded
+
+| Record | Evidence at pin | Disposition and resume gate |
+|---|---|---|
+| #509 / #885 | Both blocked; #509 depends on #508, source backports already absent; #885 retains owner Claude, #882 non-hand linker lineage, Linux VERIFY and digest | HOLD both; consolidation candidate only after owner confirms equivalent artifact/obligation. Transfer all evidence, prerequisites and ownership to #509 before closing #885; preserve external lane retirement. |
+| Two open P2 closure candidates in queue 2 | Both reports describe fixes but explicitly lack qualified execution; relevant tracked source/spec/report paths unchanged since original decision pin | HOLD open. Deployed Windows `bin/simple.exe --version` identifies Rust bootstrap seed (build 1343b77bbaa783bb426683cbf50eb8654bed251d), not admitted product runner; no deployed release runtime on this host. |
+| #42 / #43 | Both blocked on corrected seed deployment; separate source locations | HOLD; require admitted deployment receipt and verify separate EOF behavior, then retire workarounds in their owner lanes. |
+| #952 / #957 | Astra identified registration packet 2812c0dd5762 superseded by PR #15294; source-only packet 9f1db318 by 9dba095f521e + 036169a00c6f | REVIEW packet-level ancestry and coverage against maintenance ledger; retain both parent records and runtime-held work. |
+| #517 | Recorded post-1.0.0 deferral, not cancelled requirement | HOLD; approved exception does not reduce unresolved count. |
+| Library import census | Existing narrowed report retains in-development module re-merge work | HOLD open; retain live criterion. |
+
+Queue 2 exact acceptance anchors:
+- `test/02_integration/app/diagnostics/check_diagnostics_contract_spec.spl`:
+  deployed CLI text/JSON formatting, exit codes and unresolved-import warning.
+- `test/01_unit/compiler/hir/symbol_table_dict_get_source_spec.spl` and
+  `test/01_unit/compiler/hir/module_lowering_dict_keys_source_spec.spl`:
+  compatible runner, real assertion execution, correct owner paths and sorted
+  traversal. Also run any remaining source guards named in the original report.
+
+Result: **zero unconditional deletions, zero closures, zero tracker edits**.
+The seed identity observation is a blocker, not a failed product test.
+
+## SPipe evidence and landing protocol
+
+Use one isolated worktree and disjoint claimed path scope. Reconcile the row's
+latest report, claim, PR and exact artifact before running its existing SSpec.
+Each execution receipt contains tracker ID, acceptance identifier, source SHA,
+host/triple, producer stage/digest, actual mode, command/exit, assertion counts,
+log URI and reviewer. Missing prerequisite = BLOCKED/NOT_RUN; partial source
+fix = verification pending; failed acceptance = return to owner for fixing.
+Never automate vulnerability reproduction or offensive workflows; route
+security-sensitive items to authorized defensive review and remediation.
+No test placeholders, source-text proxy PASS, or seed substitution.
+
+For retirement, verify a release decision removed the requirement and all
+caller/platform/successor obligations transferred or ended. Preserve ID and
+history in terminal notes; bug status is written to its owning sealed shard,
+with report synchronized. No physical purge without separate proven data-error
+decision and durable tombstone/identity/reference protection. Confirm no
+unrelated ID changes, orphan claim, stale seal, or resurrection; run shard
+merged/changed/check/count, closure evidence and TODO integrity checks on the
+candidate change. Tracker transitions must be evidence-backed and reviewed.
+
+Bound each batch: one discovery pass, at most six changed verify/fix cycles,
+one confirmation of previously unverified acceptance. Do not repeat PASS.
+SPipe release plugin's generic session planner currently rejects the repository
+target `refs/heads/release/1.0.0` (requires release/X.Y), and the local
+session-start token is absent. Use the repository's authorized isolated Git PR
+workflow for planning changes; never directly mutate protected refs or claim
+SPipe admission. No release tag or publication is authorized by this plan.
+
+Completion: every unresolved ID has accepted closure evidence or a named
+accountable owner, exact remaining criterion and dependency. Report counts of
+verified/obsolete/duplicate closures, new/reopened IDs, blocked/deferred and
+verification debt separately after each batch. Only actual tracker terminal
+transitions reduce the unresolved total. Release only after formal verify PASS
+and separate publication authorization.
