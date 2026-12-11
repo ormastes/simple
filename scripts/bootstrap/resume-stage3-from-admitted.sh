@@ -711,9 +711,35 @@ bootstrap_release_resume_cleanup() {
 }
 trap bootstrap_release_resume_cleanup EXIT
 
+# The writer publishes its map before the manifest. A terminated writer may
+# therefore leave a complete map with no manifest. Identify that map by its
+# sealed vector and the current candidate before moving it into this attempt.
+prior_map="$manifest.authority-map.env"
+if [ -e "$prior_map" ] || [ -L "$prior_map" ]; then
+  [ -f "$prior_map" ] && [ ! -L "$prior_map" ] &&
+    [ -f "$candidate" ] && [ ! -L "$candidate" ] &&
+    prior_candidate_sha=$(bootstrap_stage3_hash_file "$candidate") &&
+    prior_vector_sha=$(tail -n +5 "$prior_map" | bootstrap_stage3_hash_stream) &&
+    [ "${#prior_candidate_sha}" = 64 ] && [ "${#prior_vector_sha}" = 64 ] &&
+    [ "$(bootstrap_stage3_manifest_value schema "$prior_map")" = simple-stage3-bound-artifact-authority-map-v2 ] &&
+    [ "$(bootstrap_stage3_manifest_value status "$prior_map")" = ready ] &&
+    [ "$(bootstrap_stage3_manifest_value output_display "$prior_map")" = "$candidate" ] &&
+    [ "$(bootstrap_stage3_manifest_value output_sha256 "$prior_map")" = "$prior_candidate_sha" ] &&
+    [ "$(bootstrap_stage3_manifest_value map_vector_sha256 "$prior_map")" = "$prior_vector_sha" ] ||
+    bootstrap_stage3_error "unclaimed prior Stage 3 authority map: $prior_map"
+fi
+
+bootstrap_stage3_prepare_unit_output "$candidate" "$stage3" "$archive" "${SIMPLE_LIB_UNITS_ACTIVATE:-0}" ||
+  bootstrap_stage3_error "cannot prepare Stage 3 unit output: $stage3"
+
 for old in "$candidate" "$stage3_transcript" "$stage3_log" "$stage3_status" "$stage3_sanity" "$manifest"; do
   if [ -e "$old" ]; then cp -p "$old" "$archive/$(basename "$old").before-resume"; fi
 done
+if [ -f "$prior_map" ]; then
+  [ ! -e "$archive/prior-authority-map.env" ] && [ ! -L "$archive/prior-authority-map.env" ] ||
+    bootstrap_stage3_error 'prior authority map archive destination exists'
+  mv -- "$prior_map" "$archive/prior-authority-map.env" || bootstrap_stage3_error 'cannot archive prior authority map'
+fi
 rm -f "$candidate" "$stage3_transcript" "$stage3_log" "$stage3_status" "$stage3_sanity" "$manifest"
 # Matching retries retain objects; explicit cleanup is guarded by lineage ownership.
 bootstrap_cache_new_path_validate "$stage3_cache" || bootstrap_stage3_error 'noncanonical stage3 cache selection'
