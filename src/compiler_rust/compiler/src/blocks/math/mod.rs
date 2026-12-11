@@ -16,6 +16,7 @@
 //! - `\alpha` → `alpha`
 //! - `\sum_{i=1}^{n}` → `sum(i, 1..n)`
 
+mod captures;
 mod lexer;
 mod parser;
 mod eval;
@@ -52,6 +53,15 @@ pub fn to_text(input: &str) -> Result<String, CompileError> {
 pub fn to_lean(input: &str) -> Result<String, CompileError> {
     let (expr, _warnings) = parser::parse_math(input)?;
     Ok(expr.to_lean())
+}
+
+/// Visit the outer names the evaluator can read. Invalid payloads report
+/// their parse error at evaluation and do not read any variables.
+pub(super) fn visit_free_names(payload: &str, visit: impl FnMut(&str)) {
+    let (source, _) = parse_backend_directive(payload);
+    if let Ok((expr, _)) = parser::parse_math(source) {
+        captures::visit_free_names(&expr, visit);
+    }
 }
 
 /// Math block handler
