@@ -1335,13 +1335,11 @@ Code (-8, four commits). JSON field scanning moves to
 SDK (-1; `mcp_sdk/core/json` keeps its names as delegates). The log
 correlation context moves to the import-free leaf `log_context.spl` (unit
 async), so the actor scheduler no longer imports the log facade (-1); `std.log`
-re-exports every name. The handle-based HTTP server and the WebSocket client
-(`io/http_server_core`, `io/ws_client_core`) are unit http and `io/http_sffi`
-no longer re-exports them (-6): `HttpServer`, `WebSocket`, `http_server_*` and
-`ws_*` are imported from the two cores (or from `app.io.http_sffi`), not from
-`std.io` or `io.http_sffi`; `app-io` declares `std-http`. The gc_async
-`gpu/engine2d/sffi_dispatch` drops a backend-selection block that duplicated
-`ffi_dispatch` (0 rows, it kept M5 from adding one).
+re-exports every name. The HTTP unit owns the server, WebSocket client, and their public HTTP
+facades. Lower units call the client primitives directly. Existing imports of
+the server and WebSocket API continue to resolve through the standard library
+and application facades. The GC async GPU SFFI facade re-exports probe-based
+backend selection from its existing FFI implementation.
 
 **Stage 1 round 3 (integration), 2026-12-11.** Map, decisions, leave and code
 together on `release/1.0.0` after the Stage 3 back-edge work above landed
