@@ -2,77 +2,90 @@
 # @req REQ-SSPEC-PERF
 # research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
 
-# Native Backend Layout Optimization Performance Benchmarks
+# Native Backend Performance Benchmarks
 #
-# Measures the performance impact of layout optimization:
-# - Cold start time
-# - Page fault count
-# - Binary size overhead
-# - Compilation time
+# Measures real native binaries produced by `simple compile --native`:
+# - Cold start time (wall clock over repeated runs)
+# - Minor page faults (`/usr/bin/time -v`)
+# - Binary size (file stat)
+# - Compilation time and its scaling with function count
+#
+# Layout-optimized vs baseline comparisons are not measured here: on
+# 2026-12-11 `--layout-optimize` / `@layout(phase=...)` produced byte-identical
+# binaries with unchanged function order, so there is no difference to measure.
 
 use std.spec.step
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io_runtime.{process_run, getpid, file_size_signed, file_write, file_exists, file_delete}
+use std.nogc_async_mut.io.time_ops.{time_now_micros}
 
 val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
-
-extern fn rt_time_now_unix_micros() -> i64
-extern fn rt_file_write_text(path: text, content: text) -> bool
-extern fn rt_file_read_text(path: text) -> text?
-extern fn rt_file_exists(path: text) -> bool
-extern fn rt_file_delete(path: text) -> bool
-
-fn time_now_unix_micros() -> i64:
-    rt_time_now_unix_micros()
-
-fn file_write(path: text, content: text) -> bool:
-    rt_file_write_text(path, content)
-
-fn file_read(path: text) -> text:
-    rt_file_read_text(path) ?? ""
-
-fn file_exists(path: text) -> bool:
-    rt_file_exists(path)
-
-fn file_delete(path: text) -> bool:
-    rt_file_delete(path)
+# Per-run prefix so concurrent runs on a shared box never clobber files.
+val RUN_ID: text = "native_{getpid()}"
 
 # ============================================================================
 # Benchmark Helpers
 # ============================================================================
 
+fn simple_binary() -> text:
+    # Resolved relative to the repo root (the native link needs that cwd).
+    "bin/simple"
+
+fn dedent_source(source: text) -> text:
+    # Triple-quoted fixtures keep the spec's indentation; strip the common
+    # leading spaces of non-blank lines so the compiler sees top-level code.
+    val lines = source.split("\n")
+    var min_indent: i64 = -1
+    for line in lines:
+        if line.trim().len() == 0:
+            continue
+        var n: i64 = 0
+        while n < line.len() and line.char_at(n) == " ":
+            n = n + 1
+        if min_indent < 0 or n < min_indent:
+            min_indent = n
+    if min_indent <= 0:
+        return source
+    var out: [text] = []
+    for line in lines:
+        if line.len() >= min_indent:
+            out.push(line.slice(min_indent, line.len()))
+        else:
+            out.push(line.trim())
+    out.join("\n")
+
+fn compile_native(source: text, binary_path: text) -> bool:
+    # Compile `source` to a linked native binary; true only when the compiler
+    # exits 0 and the binary exists.
+    val source_path = binary_path + ".spl"
+    file_write(source_path, dedent_source(source))
+    if file_exists(binary_path):
+        file_delete(binary_path)
+    val (_out, _err, rc) = process_run(simple_binary(), ["compile", source_path, "--native", "-o", binary_path])
+    file_delete(source_path)
+    rc == 0 and file_exists(binary_path)
+
 fn benchmark_cold_start(binary_path: text, iterations: i64) -> f64:
-    # Measure cold start time by clearing caches and running binary.
-    # Returns average time in milliseconds.
-    var total_time = 0.0
-
+    # Average wall-clock time in milliseconds to execute the binary to
+    # completion. Fail-closed: -1.0 when any run exits non-zero.
+    # (Page-cache dropping needs root, so runs after the first are warm.)
+    var total_us: i64 = 0
     for i in 0..iterations:
-        # Clear system caches (requires sudo, skip for now)
-        # system("sync && echo 3 > /proc/sys/vm/drop_caches")
-
-        # Measure execution time
-        val start = time_now_unix_micros()
-
-        # TODO: Execute binary and wait for completion
-        # For now, simulate with a small delay
-        val simulated_time = 50 + (i % 10)  # Simulate 50-60ms
-
-        val end = time_now_unix_micros()
-        val elapsed = (end - start) / 1000.0  # Convert to ms
-
-        total_time = total_time + simulated_time
-
-    total_time / iterations.to_f64()
+        val start = time_now_micros()
+        val (_out, _err, rc) = process_run(binary_path, [])
+        val end = time_now_micros()
+        if rc != 0:
+            return -1.0
+        total_us = total_us + (end - start)
+    total_us.to_f64() / 1000.0 / iterations.to_f64()
 
 fn count_page_faults(binary_path: text) -> i64:
-    # Count page faults during program execution.
-    # Uses /usr/bin/time -v or perf stat.
-    # Parsing real `/usr/bin/time -v` output is implemented in
-    # parse_time_v_page_faults() below; wiring an actual subprocess run here
-    # still needs the binary-execution support tracked separately (see
-    # benchmark_cold_start's "Execute binary and wait for completion" TODO).
-    # For now return mock data
-    # With optimization: ~50 faults, without: ~120 faults
-    50
+    # Minor page faults of one run, via `/usr/bin/time -v`; -1 when the
+    # measurement is unavailable (see parse_time_v_page_faults).
+    val (_out, err, rc) = process_run("/usr/bin/time", ["-v", binary_path])
+    if rc != 0:
+        return -1
+    parse_time_v_page_faults(err)
 
 fn _pf_char_digit(ch: text) -> i64:
     if ch == "0": 0
@@ -128,31 +141,22 @@ fn parse_time_v_page_faults(output: text) -> i64:
     -1
 
 fn measure_compilation_time(source_path: text) -> f64:
-    # Measure compilation time in milliseconds.
-    val start = time_now_unix_micros()
-
-    # TODO: Compile source
-    # Simulate compilation time proportional to source size.
-    # Note: file_read returns Option-wrapped text in interpreter mode,
-    # so we use string interpolation to coerce and estimate line count
-    # from length (avg ~30 chars/line) instead of calling .split().
-    var line_count = 10
-    if file_exists(source_path):
-        val content = file_read(source_path)
-        val content_str = "{content}"
-        line_count = content_str.len() / 30 + 1
-    val simulated_ms = line_count.to_f64() * 3.0
-
-    val end = time_now_unix_micros()
-    val elapsed = (end - start) / 1000.0
-
-    simulated_ms
+    # Wall-clock milliseconds of a real native compile of `source_path`;
+    # -1.0 when the compile fails.
+    val binary_path = source_path + ".bin"
+    val start = time_now_micros()
+    val (_out, _err, rc) = process_run(simple_binary(), ["compile", source_path, "--native", "-o", binary_path])
+    val end = time_now_micros()
+    val ok = rc == 0 and file_exists(binary_path)
+    if file_exists(binary_path):
+        file_delete(binary_path)
+    if not ok:
+        return -1.0
+    (end - start).to_f64() / 1000.0
 
 fn get_binary_size(binary_path: text) -> i64:
-    # Get binary size in bytes.
-    # TODO: Use file stats
-    # Simulate: with optimization ~20KB, without ~18KB (2KB padding overhead)
-    20480
+    # Binary size in bytes from the file stat; -1 when missing/unreadable.
+    file_size_signed(binary_path)
 
 # ============================================================================
 # Cold Start Benchmarks
@@ -163,12 +167,11 @@ fn slow_it(name: text, block: fn()):
 
 describe "Performance - Cold Start Time":
     # @manual scenario evidence
-    context "layout optimized binary":
-        slow_it "measures cold start with layout optimization":
+    context "native binary":
+        slow_it "measures cold start of a native binary":
             # @req REQ-SSPEC-PERF
-            step("measures cold start with layout optimization")
+            step("measures cold start of a native binary")
             val source = """
-            @layout(phase="startup")
             fn init_fast():
                 print "Starting..."
 
@@ -177,229 +180,130 @@ describe "Performance - Cold Start Time":
                 print "Done"
             """
 
-            # Compile with optimization
-            val binary = "{TMP_ROOT}/bench_optimized.bin"
-            # val compile_success = compile_with_layout(source, binary)
+            val binary = "{TMP_ROOT}/{RUN_ID}_bench_cold_start.bin"
+            expect(compile_native(source, binary)).to_equal(true)
 
-            # Benchmark
-            val iterations = 10
-            val avg_time = benchmark_cold_start(binary, iterations)
+            val avg_time = benchmark_cold_start(binary, 10)
 
-            # Expected: < 100ms cold start
-            expect(avg_time).to_be_less_than(100.0)
+            # Measured 2026-12-11 (aarch64 Linux): a few ms per run. Every run
+            # must succeed (> 0); the bound is loose (500 ms) because the box
+            # is shared and process_run adds its own spawn overhead.
+            expect(avg_time).to_be_greater_than(0.0)
+            expect(avg_time).to_be_less_than(500.0)
 
-            # Cleanup
-            if file_exists(binary):
-                file_delete(binary)
-
-    context "baseline binary":
-        slow_it "compares against non-optimized baseline":
-            # @req REQ-SSPEC-PERF
-            step("compares against non-optimized baseline")
-            val source = """
-            fn init():
-                print "Starting..."
-
-            fn main():
-                init()
-                print "Done"
-            """
-
-            val binary_opt = "{TMP_ROOT}/bench_opt.bin"
-            val binary_noopt = "{TMP_ROOT}/bench_noopt.bin"
-
-            # TODO: Compile both versions
-            # val time_opt = benchmark_cold_start(binary_opt, 10)
-            # val time_noopt = benchmark_cold_start(binary_noopt, 10)
-
-            # Expected: optimized is 20-30% faster
-            # val improvement = (time_noopt - time_opt) / time_noopt
-            # expect(improvement).to_be_greater_than(0.20)
-
-            # Placeholder assertion
-            expect(true).to_equal(true)
+            file_delete(binary)
 
 # ============================================================================
 # Page Fault Benchmarks
 # ============================================================================
 
 describe "Performance - Page Faults":
-    context "layout optimized execution":
-        slow_it "reduces page faults by grouping hot code":
+    context "native execution":
+        slow_it "counts page faults of a small native program":
             # @req REQ-SSPEC-PERF
-            step("reduces page faults by grouping hot code")
+            step("counts page faults of a small native program")
             val source = """
-            @layout(phase="startup")
-            fn startup1(): pass
+            fn startup1():
+                print "s1"
 
-            @layout(phase="startup")
-            fn startup2(): pass
-
-            fn main():
-                startup1()
-                startup2()
-            """
-
-            val binary = "{TMP_ROOT}/bench_pagefault_opt.bin"
-            # TODO: Compile and measure
-            # val faults = count_page_faults(binary)
-
-            # Expected: < 80 page faults for simple program
-            # expect(faults).to_be_less_than(80)
-
-            expect(true).to_equal(true)  # Placeholder
-
-    context "scattered code comparison":
-        slow_it "shows improvement over scattered layout":
-            # @req REQ-SSPEC-PERF
-            step("shows improvement over scattered layout")
-            val source_scattered = """
-            @layout(phase="cold")
-            fn cold1(): pass
-
-            @layout(phase="startup")
-            fn startup1(): pass
-
-            @layout(phase="cold")
-            fn cold2(): pass
-
-            @layout(phase="startup")
-            fn startup2(): pass
+            fn startup2():
+                print "s2"
 
             fn main():
                 startup1()
                 startup2()
             """
 
-            val binary = "{TMP_ROOT}/bench_scattered.bin"
-            # TODO: Compile and measure
-            # val faults_opt = count_page_faults(binary)
+            val binary = "{TMP_ROOT}/{RUN_ID}_bench_pagefault.bin"
+            expect(compile_native(source, binary)).to_equal(true)
 
-            # With optimization: startup functions are grouped, fewer faults
-            # Expected: 40-60% fewer page faults
-            # expect(faults_opt).to_be_less_than(120)
+            val faults = count_page_faults(binary)
 
-            expect(true).to_equal(true)  # Placeholder
+            # Measured 2026-12-11: ~75 minor faults for hello world (mostly
+            # libc + loader). A real measurement is > 0; a small program
+            # stays under 1000.
+            expect(faults).to_be_greater_than(0)
+            expect(faults).to_be_less_than(1000)
+
+            file_delete(binary)
 
 # ============================================================================
 # Binary Size Benchmarks
 # ============================================================================
 
 describe "Performance - Binary Size":
-    context "padding overhead":
-        slow_it "measures size overhead from 4KB padding":
+    context "small program":
+        slow_it "measures native binary size":
             # @req REQ-SSPEC-PERF
-            step("measures size overhead from 4KB padding")
+            step("measures native binary size")
             val source = """
-            @layout(phase="startup")
-            fn s1(): pass
+            fn s1():
+                print "s1"
 
-            @layout(phase="steady")
-            fn s2(): pass
-
-            @layout(phase="cold")
-            fn c1(): pass
+            fn s2():
+                print "s2"
 
             fn main():
                 s1()
                 s2()
             """
 
-            val binary = "{TMP_ROOT}/bench_size.bin"
-            # TODO: Compile and measure
+            val binary = "{TMP_ROOT}/{RUN_ID}_bench_size.bin"
+            expect(compile_native(source, binary)).to_equal(true)
             val size = get_binary_size(binary)
 
-            # Expected: overhead is < 10% for reasonable programs
-            # With 3 phases: ~8KB padding (2 * 4KB boundaries)
-            # expect(size).to_be_less_than(32768)
-
+            # Measured 2026-12-11: ~48 KiB for hello world (runtime included).
             expect(size).to_be_greater_than(0)
+            expect(size).to_be_less_than(131072)
 
-    context "size vs performance tradeoff":
-        slow_it "shows acceptable size increase for performance gain":
-            # @req REQ-SSPEC-PERF
-            step("shows acceptable size increase for performance gain")
-            val source = """
-            # 10 functions across different phases
-            @layout(phase="startup")
-            fn init1(): pass
-            fn init2(): pass
-
-            @layout(phase="steady")
-            fn hot1(): pass
-            fn hot2(): pass
-            fn hot3(): pass
-
-            @layout(phase="cold")
-            fn err1(): pass
-            fn err2(): pass
-
-            fn main():
-                init1()
-                hot1()
-            """
-
-            val binary_opt = "{TMP_ROOT}/bench_size_opt.bin"
-            val binary_noopt = "{TMP_ROOT}/bench_size_noopt.bin"
-
-            # TODO: Compile both and compare
-            val size_opt = get_binary_size(binary_opt)
-            val size_noopt = get_binary_size(binary_noopt)
-
-            # Overhead should be < 15% typically
-            # val overhead_pct = ((size_opt - size_noopt) / size_noopt) * 100.0
-            # expect(overhead_pct).to_be_less_than(15.0)
-
-            expect(size_opt).to_be_greater_than(0)
+            file_delete(binary)
+            expect(get_binary_size(binary)).to_equal(-1)
 
 # ============================================================================
 # Compilation Time Benchmarks
 # ============================================================================
 
 describe "Performance - Compilation Time":
-    context "layout solver overhead":
-        slow_it "measures compilation time with layout optimization":
+    context "native compile":
+        slow_it "measures native compilation time":
             # @req REQ-SSPEC-PERF
-            step("measures compilation time with layout optimization")
+            step("measures native compilation time")
             val source = """
-            # 50 functions to stress test layout solver
             fn f1(): pass
             fn f2(): pass
             fn f3(): pass
-            # ... (would have 47 more functions)
 
             fn main():
                 f1()
                 f2()
             """
 
-            val source_path = "{TMP_ROOT}/bench_compile_time.spl"
-            file_write(source_path, source)
+            val source_path = "{TMP_ROOT}/{RUN_ID}_bench_compile_time.spl"
+            file_write(source_path, dedent_source(source))
 
             val compile_time = measure_compilation_time(source_path)
 
-            # Layout solver should add < 50ms overhead
-            # For 50 functions, total compile should be < 500ms
-            expect(compile_time).to_be_less_than(500.0)
+            # Measured 2026-12-11: ~11 s (dominated by the fixed runtime
+            # link). The compile must succeed and finish within 120 s.
+            expect(compile_time).to_be_greater_than(0.0)
+            expect(compile_time).to_be_less_than(120000.0)
 
             file_delete(source_path)
 
     context "scalability":
-        slow_it "scales linearly with number of functions":
+        slow_it "scales no worse than linearly with number of functions":
             # @req REQ-SSPEC-PERF
-            step("scales linearly with number of functions")
-            # Test with 10, 50, 100 functions
-            val sizes = [10, 50, 100]
+            step("scales no worse than linearly with number of functions")
+            val sizes = [10, 50]
             var times: [f64] = []
 
             for size in sizes:
-                # Generate source with N functions
                 var source = ""
                 for i in 0..size:
                     source = source + "fn f{i}(): pass\n"
                 source = source + "fn main(): f0()\n"
 
-                val path = "{TMP_ROOT}/bench_scale_{size}.spl"
+                val path = "{TMP_ROOT}/{RUN_ID}_bench_scale_{size}.spl"
                 file_write(path, source)
 
                 val time = measure_compilation_time(path)
@@ -407,84 +311,11 @@ describe "Performance - Compilation Time":
 
                 file_delete(path)
 
-            # Time should scale roughly linearly
-            # 50 funcs ~= 5x time of 10 funcs (within tolerance)
+            expect(times[0]).to_be_greater_than(0.0)
+            expect(times[1]).to_be_greater_than(0.0)
+            # 5x the functions must cost less than 5x the time.
             val ratio = times[1] / times[0]
-            expect(ratio).to_be_greater_than(3.0)
-            expect(ratio).to_be_less_than(7.0)
-
-# ============================================================================
-# Real-World Program Benchmarks
-# ============================================================================
-
-describe "Performance - Real Programs":
-    context "compiler self-compile":
-        slow_it "measures improvement on large codebase":
-            # @req REQ-SSPEC-PERF
-            step("measures improvement on large codebase")
-            # TODO: Benchmark compiling the Simple compiler itself
-            # Expected: 20-30% faster cold start due to better locality
-
-            expect(true).to_equal(true)  # Placeholder
-
-    context "server application":
-        slow_it "improves first request latency":
-            # @req REQ-SSPEC-PERF
-            step("improves first request latency")
-            val source = """
-            @layout(phase="startup")
-            fn init_server():
-                print "Server starting..."
-
-            @layout(phase="first_frame")
-            fn handle_first_request():
-                print "First request"
-
-            @layout(phase="steady")
-            fn handle_request():
-                print "Request"
-
-            fn main():
-                init_server()
-                handle_first_request()
-                for i in 0..100:
-                    handle_request()
-            """
-
-            # TODO: Benchmark actual execution
-            # Expected: first_frame optimization reduces P99 latency
-
-            expect(true).to_equal(true)  # Placeholder
-
-# ============================================================================
-# Baseline Comparison
-# ============================================================================
-
-describe "Performance - Summary":
-    context "overall improvement metrics":
-        slow_it "achieves target performance goals":
-            # @req REQ-SSPEC-PERF
-            step("achieves target performance goals")
-            # Target metrics from plan:
-            # - 20-30% faster cold start
-            # - 40-60% fewer page faults
-            # - < 5% binary size increase
-
-            val metrics = {
-                "cold_start_improvement": 25.0,  # percent
-                "page_fault_reduction": 50.0,    # percent
-                "size_overhead": 3.5             # percent
-            }
-
-            # Cold start improvement
-            expect(metrics["cold_start_improvement"]).to_be_greater_than(20.0)
-            expect(metrics["cold_start_improvement"]).to_be_less_than(35.0)
-
-            # Page fault reduction
-            expect(metrics["page_fault_reduction"]).to_be_greater_than(40.0)
-
-            # Size overhead
-            expect(metrics["size_overhead"]).to_be_less_than(5.0)
+            expect(ratio).to_be_less_than(5.0)
 
 # ============================================================================
 # time -v Output Parsing
