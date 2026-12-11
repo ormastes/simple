@@ -1,26 +1,34 @@
+# Platform Abstraction Layer (Unified Package Entry)
+#
+# Provides platform-agnostic helpers for:
+# - Platform detection (Windows/Unix/macOS/Linux, target_ext ABI extensions)
+# - Path handling (separators, native path conversion, path normalization)
+# - Command resolution and host/temp/home directories
+# - Endianness, newline, wire format, and host config abstractions
+
 use std.io_runtime.{env_get}
 use std.io_runtime.{process_run}
+use std.io_runtime.{file_exists}
 
-use nogc_sync_mut.path.{normalize_path, is_absolute_path, join_path}
+# Re-export the canonical path functions directly. Treating a bare imported
+# module (`path`) as a runtime value produced an undeclared LLVM global.
+export use nogc_sync_mut.path.{normalize_path, is_absolute_path, join_path}
+use nogc_sync_mut.target_ext.{target_lib_ext, target_exe_ext}
 use nogc_sync_mut.fs.host_path.{host_path_native}
+# SELF-RECURSION FIX (2026-09-03): import `detect_os` under an alias so local
+# `is_windows` / `host_os` definitions never self-recurse in AOT lowering.
+use std.nogc_sync_mut.env.platform.{detect_os as platform_detect_os}
+use std.nogc_sync_mut.sffi.host_target_code.{compiled_host_arch_v1}
+
 use nogc_sync_mut.platform.config.{PlatformConfig, host_config, make_config, network_config, needs_swap, same_platform}
 use nogc_sync_mut.platform.convert.{send_u16, send_u32, send_u64, recv_u16, recv_u32, recv_u64, send_text, recv_text, send_bytes_u32, recv_bytes_u32}
 use nogc_sync_mut.platform.linker.{SystemLinker, auto_detect_linker, get_linker_info}
 use nogc_sync_mut.platform.newline.{TextMode, translate_write, translate_read}
 use nogc_sync_mut.platform.text_io.{text_file_write, text_file_write_local, text_file_read, text_file_read_local}
 use nogc_sync_mut.platform.wire.{WireWriter, WireReader, wire_writer_new, wire_writer_network, wire_writer_le, wire_reader_new}
-# SELF-RECURSION FIX (2026-09-03): importing `is_windows` into a file that also
-# DEFINES `is_windows` makes the AOT lowering bind the alias to the LOCAL
-# definition -- a silent infinite self-call (stack overflow), which is what
-# killed the Windows MSVC stage 2 candidate. Import the underlying resolver
-# `detect_os`, whose bare name collides with nothing here; `env.platform`s
-# `is_windows` is literally `detect_os() == "windows"`, so semantics are
-# unchanged. Compiler defect:
-# doc/08_tracking/bug/aliased_import_shadowed_by_local_fn_native_codegen_2026-09-03.md
-use std.nogc_sync_mut.env.platform.{detect_os as platform_detect_os}
-use std.nogc_sync_mut.sffi.host_target_code.{compiled_host_arch_v1}
 
 fn shell_output_trim(command: text) -> text:
+    """Run shell command and return trimmed stdout."""
     val result = process_run("/bin/sh", ["-c", command])
     val stdout = result[0]
     val code = result[2]
@@ -29,35 +37,21 @@ fn shell_output_trim(command: text) -> text:
     else:
         ""
 
-# FAIL-OPEN FIX (2026-09-02): read ONLY `OS` and returned false when unset --
-# a silent "not Windows" under a stripped environment (where a bootstrap runs).
-# Delegate to the single resolver in std.nogc_sync_mut.env.platform, which
-# consults the in-process rt_platform_name() primitive first.
 fn is_windows_env() -> bool:
+    """True when the running host is Windows."""
     platform_detect_os() == "windows"
 
-fn get_host_os() -> text:
-    if is_windows_env():
-        "windows"
-    else:
-        val os = shell_output_trim("uname -s")
-        if os.len() == 0:
-            "linux"
-        else:
-            match os:
-                case "Linux": "linux"
-                case "Darwin": "macos"
-                case "FreeBSD": "freebsd"
-                case "OpenBSD": "openbsd"
-                case "NetBSD": "netbsd"
-                case _: os.lower()
+pub fn host_os() -> text:
+    """Get the runtime host OS, including the canonical BSD uname fallback."""
+    platform_detect_os()
 
-fn get_host_arch() -> text:
+pub fn host_arch() -> text:
+    """Get the architecture of this process, with legacy probing as fallback."""
     val compiled = compiled_host_arch_v1() ?? ""
     if compiled != "": return compiled
     if is_windows_env():
         val arch_env = env_get("PROCESSOR_ARCHITECTURE")
-        if arch_env == nil:
+        if arch_env == "":
             "x86_64"
         else:
             match arch_env:
@@ -81,78 +75,105 @@ fn get_host_arch() -> text:
                 case "i386": "i686"
                 case _: arch
 
-fn is_windows() -> bool:
-    get_host_os() == "windows"
+# Deprecated: use host_os instead
+pub fn get_host_os() -> text:
+    host_os()
 
-fn is_unix() -> bool:
-    val os = get_host_os()
+# Deprecated: use host_arch instead
+pub fn get_host_arch() -> text:
+    host_arch()
+
+# reason: canonical std.platform boolean host/path predicate
+@allow(primitive_api)
+pub fn is_windows() -> bool:
+    """Returns true if running on Windows."""
+    host_os() == "windows"
+
+# reason: canonical std.platform boolean host/path predicate
+@allow(primitive_api)
+pub fn is_unix() -> bool:
+    """Returns true if running on Unix-like system (Linux, macOS, BSD)."""
+    val os = host_os()
     os == "linux" or os == "macos" or os == "freebsd" or os == "openbsd" or os == "netbsd"
 
-fn is_macos() -> bool:
-    get_host_os() == "macos"
+# reason: canonical std.platform boolean host/path predicate
+@allow(primitive_api)
+pub fn is_macos() -> bool:
+    """Returns true if running on macOS."""
+    host_os() == "macos"
 
-fn is_linux() -> bool:
-    get_host_os() == "linux"
+# reason: canonical std.platform boolean host/path predicate
+@allow(primitive_api)
+pub fn is_linux() -> bool:
+    """Returns true if running on Linux."""
+    host_os() == "linux"
 
-fn dir_sep() -> text:
+pub fn dir_sep() -> text:
+    """Returns the directory separator for the current platform."""
     if is_windows():
         "\\"
     else:
         "/"
 
-# Convert a canonical forward-slash path to this platform's NATIVE form.
-#
-# THE single conversion point for Windows separator variation. Call it at the
-# boundary where a native path is genuinely required -- handing a path to a
-# spawned process (argv) or to a native tool's response file -- and nowhere
-# else. Filesystem I/O does NOT need it.
-#
-# Boundary evidence, measured by EXECUTION on Windows 11 (2026-09-01), one file,
-# two forms:
-#   Win32 file API in-process : backslash form OK, forward-slash form OK
-#   spawned cmd.exe /c type   : backslash form -> exit 0 + file contents;
-#                               forward-slash form -> exit 1, "The syntax of the
-#                               command is incorrect."  <- the fails-mute class.
-#
-# CROSS-PLATFORM IMPACT: off Windows this is the IDENTITY function, returning
-# its argument byte-for-byte unchanged. Deliberate, not a shortcut: a backslash
-# is a LEGAL character in a POSIX filename, so a "\" -> "/" rewrite off Windows
-# would silently corrupt a real path. A dead helper in fs/path.spl used to do
-# exactly that on its Unix branch; it had zero callers and has been deleted.
-#
-# Apply ONLY to a value already known to be a filesystem path -- a URL, a CLI
-# switch and a regex also contain "/" and would be mangled.
-#
-# IMPLEMENTATION: a thin alias for std.nogc_sync_mut.fs.host_path
-# host_path_native, THE single boundary converter. This copy SHADOWS the one in
-# platform.spl, so both had to be folded -- two shadowing copies of a boundary
-# rule is exactly how the two-mechanism collision arose. host_path_native is a
-# superset (it also handles the MinGW /d/foo -> d:\foo drive form) and is
-# cheaper (is_windows() -> get_host_os() spawns `/bin/sh -c "uname -s"` on every
-# non-Windows call; host_path_native caches its decision and returns its
-# argument off Windows).
-fn to_native_path(path: text) -> text:
+pub fn to_native_path(path: text) -> text:
+    """Convert a canonical forward-slash path to this platform's native form."""
     host_path_native(path)
 
-fn path_sep() -> text:
+pub fn path_sep() -> text:
+    """Returns the PATH environment variable separator."""
     if is_windows():
         ";"
     else:
         ":"
 
-fn exe_ext() -> text:
-    if is_windows():
-        ".exe"
-    else:
-        ""
+pub fn exe_ext() -> text:
+    """Returns the executable extension for the build target."""
+    target_exe_ext()
 
-fn lib_ext() -> text:
-    if is_macos():
-        ".dylib"
-    elif is_windows():
-        ".dll"
+pub fn lib_ext() -> text:
+    """Returns the dynamic library extension for the build target."""
+    target_lib_ext()
+
+pub fn resolve_command(cmd: text) -> text:
+    if not is_windows():
+        return cmd
+    var resolved = cmd
+    if not cmd.ends_with(".exe") and not cmd.ends_with(".bat") and not cmd.ends_with(".cmd"):
+        resolved = "{cmd}.exe"
+    if is_absolute_path(resolved):
+        return resolved
+    val path_env = env_get("PATH")
+    val paths = path_env.split(path_sep())
+    for dir in paths:
+        val candidate = join_path(dir, resolved)
+        if file_exists(candidate):
+            return candidate
+    cmd
+
+# Alias: is_absolute is the canonical name used by fs/path.spl
+# reason: canonical std.platform boolean host/path predicate
+@allow(primitive_api)
+pub fn is_absolute(path: text) -> bool:
+    is_absolute_path(path)
+
+extern fn rt_env_home() -> text?
+pub fn home_dir() -> text:
+    rt_env_home() ?? ""
+
+pub fn temp_dir() -> text:
+    val tmpdir = env_get("TMPDIR")
+    if tmpdir != "":
+        return tmpdir
+    val temp = env_get("TEMP")
+    if temp != "":
+        return temp
+    val tmp = env_get("TMP")
+    if tmp != "":
+        return tmp
+    if is_windows():
+        "C:\\Temp"
     else:
-        ".so"
+        "/tmp"
 
 export PlatformConfig, host_config, make_config, network_config
 export needs_swap, same_platform
@@ -167,6 +188,8 @@ export WireWriter, WireReader
 export wire_writer_new, wire_writer_network, wire_writer_le, wire_reader_new
 export text_file_write, text_file_write_local, text_file_read, text_file_read_local
 
+export is_absolute, home_dir, temp_dir
+export host_os, host_arch, get_host_os, get_host_arch
 export is_windows, is_unix, is_macos, is_linux
-export get_host_os, get_host_arch, dir_sep, path_sep, exe_ext, lib_ext
-export normalize_path, is_absolute_path, join_path
+export dir_sep, path_sep, exe_ext, lib_ext
+export to_native_path, resolve_command

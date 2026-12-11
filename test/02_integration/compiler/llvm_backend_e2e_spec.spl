@@ -11,6 +11,54 @@ use std.spec.step
 use std.spec
 use compiler.backend.llvm_backend.{LlvmBackend, find_llc, llc_available, generate_runtime_declarations}
 use compiler.backend.backend_types.{CodegenTarget, OptimizationLevel}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_instruction_graph.{MirFunction, MirModule}
+use compiler.mir.mir_instructions.{BlockId, MirBlock, MirOperand, MirOperandKind, MirTerminator}
+use compiler.mir.mir_types.{MirConstValue, MirSignature, MirType}
+
+fn make_minimal_llvm_mir_module() -> MirModule:
+    val span = Span(start: 0, end: 1, line: 1, col: 1, file: "llvm_e2e.spl", length: 1)
+    val ret_op = MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(42), MirType.i64()))
+    val entry = MirBlock(
+        id: BlockId(id: 0),
+        label: Some("entry"),
+        instructions: [],
+        terminator: MirTerminator.Ret(Some(ret_op))
+    )
+    val sig = MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)
+    val func = MirFunction(
+        symbol: SymbolId(id: 1),
+        name: "main",
+        signature: sig,
+        locals: [],
+        blocks: [entry],
+        entry_block: BlockId(id: 0),
+        span: span,
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[SymbolId(id: 1)] = func
+    MirModule(
+        name: "llvm_e2e_minimal",
+        functions: functions,
+        statics: {},
+        constants: {},
+        types: {}
+    )
 
 # ============================================================================
 # Environment Tests
@@ -122,7 +170,7 @@ describe "LLVM Backend E2E - Backend Creation":
             step("creates compatibility backend")
             val backend = LlvmBackend.compatibility_build(CodegenTarget.X86_64, OptimizationLevel.Speed)
             expect(backend.cpu_override.?).to_equal(true)
-            expect(backend.cpu_override ?? "<absent>").to_equal("x86-64")
+            expect(backend.cpu_override ?? "<absent>").to_equal("x86-64-v1")
 
     context "bare-metal backend":
         it "creates bare-metal backend":
@@ -193,10 +241,27 @@ describe "LLVM Backend E2E - Compilation":
                 # Skip if llc not installed
                 pending("llc not installed")
             else:
-                # TODO: Create minimal MirModule and compile
-                # For now just verify backend creation works
                 val backend = LlvmBackend.create(CodegenTarget.X86_64, OptimizationLevel.Debug)
-                expect(backend.target).to_equal(CodegenTarget.X86_64)
+                val module = make_minimal_llvm_mir_module()
+                val result = backend.compile_module(module)
+                expect(result.is_ok()).to_equal(true)
+                val compiled = result.unwrap()
+                expect(compiled.module_name).to_equal("llvm_e2e_minimal")
+                expect(compiled.has_object_code()).to_equal(true)
+                expect((compiled.object_code ?? []).len()).to_be_greater_than(0)
+
+        it "translates minimal MirModule to LLVM IR without llc":
+            # @req REQ-SSPEC-INTEGRATION
+            step("translates minimal MirModule to LLVM IR without llc")
+            val backend = LlvmBackend.create(CodegenTarget.X86_64, OptimizationLevel.Debug)
+                .with_llvm_ir()
+            val module = make_minimal_llvm_mir_module()
+            val result = backend.compile_module(module)
+            expect(result.is_ok()).to_equal(true)
+            val compiled = result.unwrap()
+            expect(compiled.module_name).to_equal("llvm_e2e_minimal")
+            expect(compiled.llvm_ir.?).to_equal(true)
+            expect(compiled.llvm_ir ?? "").to_contain("define")
 
 # ============================================================================
 # Error Handling Tests

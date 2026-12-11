@@ -547,7 +547,10 @@ impl Lowerer {
     pub(crate) fn lambda_closure_signature(&self, e: &HirExpr, ctx: &FunctionContext) -> Option<TypeId> {
         match &e.kind {
             HirExprKind::Lambda { .. } => Some(e.ty),
-            HirExprKind::Local(index) => ctx.fn_local_resolved_sigs.get(index).copied(),
+            HirExprKind::Local(index) => ctx
+                .fn_local_resolved_sigs
+                .get(&ctx.canonical_fn_local(*index))
+                .copied(),
             HirExprKind::Block(stmts) => match stmts.last() {
                 Some(HirStmt::Expr(tail)) => self.lambda_closure_signature(tail, ctx).map(|_| e.ty),
                 _ => None,
@@ -577,7 +580,9 @@ impl Lowerer {
     pub(crate) fn closure_result_is_tail_only(&self, e: &HirExpr, ctx: &FunctionContext) -> bool {
         match &e.kind {
             HirExprKind::Lambda { body, .. } => !format!("{body:?}").contains("Return("),
-            HirExprKind::Local(index) => ctx.fn_locals_literal_tail_only.contains(index),
+            HirExprKind::Local(index) => ctx
+                .fn_locals_literal_tail_only
+                .contains(&ctx.canonical_fn_local(*index)),
             HirExprKind::Block(stmts) => match stmts.last() {
                 Some(HirStmt::Expr(tail)) => self.closure_result_is_tail_only(tail, ctx),
                 _ => false,
