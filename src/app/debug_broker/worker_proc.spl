@@ -4,6 +4,7 @@
 # This wrapper is the owner-side proxy: once a session's worker is lost it is never called again.
 use app.debug_broker.ids.{QualifiedSessionId}
 use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1}
+use std.io_runtime.{process_spawn_async, process_is_running, process_kill}
 
 val WORKER_LOST_PREFIX: text = "worker-lost:"
 
@@ -102,3 +103,75 @@ impl<B: BrokerBackendV1> WorkerIsolatedBackendV1<B>:
                     self.lost.push(id)
             case Ok(_): ()
         r
+
+# R25: one real OS worker process per session. `launch` spawns `worker_cmd worker_args` and
+# binds the session to its PID; before every later op the PID must still be running, else the
+# op fails with worker_lost_error (the owner then marks that session alone Lost). `close`
+# reaps the worker. Wrap in worker_isolated(..) so a lost session is never called again.
+pub class ProcessWorkerBackendV1<B: BrokerBackendV1>:
+    inner: B
+    worker_cmd: text
+    worker_args: [text]
+    ids: [QualifiedSessionId] = []
+    pids: [i64] = []
+
+pub fn process_workers<B: BrokerBackendV1>(inner: B, worker_cmd: text, worker_args: [text]) -> ProcessWorkerBackendV1<B>:
+    ProcessWorkerBackendV1(inner: inner, worker_cmd: worker_cmd, worker_args: worker_args, ids: [], pids: [])
+
+# reason: OS PIDs are host integers.
+@allow(primitive_api)
+pub fn process_worker_pid<B: BrokerBackendV1>(be: ProcessWorkerBackendV1<B>, id: QualifiedSessionId) -> i64:
+    var i = 0
+    while i < be.ids.len():
+        if same_session(be.ids[i], id):
+            return be.pids[i]
+        i = i + 1
+    0
+
+# reason: OS PIDs are host integers.
+@allow(primitive_api)
+fn worker_alive_gate(pid: i64, id: QualifiedSessionId) -> Option<text>:
+    if pid <= 0:
+        return Some(worker_lost_error("no worker process for {id.sid}"))
+    if not process_is_running(pid):
+        return Some(worker_lost_error("worker process {pid} for {id.sid} exited"))
+    None
+
+impl<B: BrokerBackendV1> BrokerBackendV1 for ProcessWorkerBackendV1<B>:
+    me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
+        val pid = process_spawn_async(self.worker_cmd, self.worker_args)
+        if pid <= 0:
+            return Err("could not spawn a worker process for {id.sid}")
+        self.ids.push(id)
+        self.pids.push(pid)
+        val r = self.inner.launch(spec, id)
+        if r.is_err():
+            val _k = process_kill(pid)
+        r
+    me fn observe(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        match worker_alive_gate(process_worker_pid(self, id), id):
+            case Some(e): return Err(e)
+            case None: ()
+        self.inner.observe(id, core)
+    me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
+        match worker_alive_gate(process_worker_pid(self, id), id):
+            case Some(e): return Err(e)
+            case None: ()
+        self.inner.resume(id, core, step)
+    me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        val pid = process_worker_pid(self, id)
+        match worker_alive_gate(pid, id):
+            case Some(e): return Err(e)
+            case None: ()
+        val r = self.inner.close(id, core)
+        val _k = process_kill(pid)
+        r
+    me fn detach(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        match worker_alive_gate(process_worker_pid(self, id), id):
+            case Some(e): return Err(e)
+            case None: ()
+        self.inner.detach(id, core)
+    # reason: frozen BrokerBackendV1 contract (design section 8) fixes i64 cursor params.
+    @allow(primitive_api)
+    fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
+        self.inner.output_after(id, after, max)

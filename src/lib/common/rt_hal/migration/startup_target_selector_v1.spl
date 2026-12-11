@@ -39,8 +39,25 @@ pub struct StartupObjectCheckV1:
 fn _norm_arch_v1(arch: text) -> text:
     val a = arch.trim().lower()
     if a == "amd64" or a == "x64": return "x86_64"
+    if a == "i386" or a == "i486" or a == "i586" or a == "i686": return "x86"
     if a == "aarch64": return "arm64"
+    if a == "arm" or a == "armv7" or a == "armv7l": return "arm32"
     a
+
+pub fn startup_crt_handoff_symbol_v1(spec: StartupTargetSpecV1) -> Result<text, text>:
+    val os_norm = spec.os.trim().lower()
+    match spec.exec_mode:
+        case StartupExecModeV1.SharedLib:
+            Err("STARTUP_FORBIDDEN_FOR_MODULE: shared library contract forbids process _start entry")
+        case StartupExecModeV1.WasiModule:
+            Err("STARTUP_FORBIDDEN_FOR_MODULE: WASI module uses declared call-in entry, not hosted _start")
+        case StartupExecModeV1.Baremetal:
+            Ok("__spl_start_bare")
+        case StartupExecModeV1.HostedExe:
+            if os_norm == "windows":
+                Ok("__spl_start_win")
+            else:
+                Ok("__spl_start")
 
 pub fn select_startup_provider_v1(spec: StartupTargetSpecV1) -> Result<StartupProviderSelectionV1, text>:
     val os_norm = spec.os.trim().lower()
@@ -48,25 +65,35 @@ pub fn select_startup_provider_v1(spec: StartupTargetSpecV1) -> Result<StartupPr
     val abi_norm = spec.abi.trim().lower()
     if spec.target_triple.trim() == "" or os_norm == "" or arch_norm == "":
         return Err("UNKNOWN_STARTUP_TARGET: empty target triple, os, or arch")
-    val mode_err = match spec.exec_mode:
-        case StartupExecModeV1.SharedLib: "STARTUP_FORBIDDEN_FOR_MODULE: shared library contract forbids process _start entry"
-        case StartupExecModeV1.WasiModule: "STARTUP_FORBIDDEN_FOR_MODULE: WASI module uses declared call-in entry, not hosted _start"
-        case StartupExecModeV1.Baremetal: "MISSING_STARTUP_PROVIDER: baremetal board/HAL start.spl twin for {arch_norm} not yet qualified"
-        case StartupExecModeV1.HostedExe: ""
+    var is_baremetal = false
+    var mode_err = ""
+    match spec.exec_mode:
+        case StartupExecModeV1.SharedLib:
+            mode_err = "STARTUP_FORBIDDEN_FOR_MODULE: shared library contract forbids process _start entry"
+        case StartupExecModeV1.WasiModule:
+            mode_err = "STARTUP_FORBIDDEN_FOR_MODULE: WASI module uses declared call-in entry, not hosted _start"
+        case StartupExecModeV1.Baremetal:
+            is_baremetal = true
+        case StartupExecModeV1.HostedExe:
+            pass_do_nothing
     if mode_err != "":
         return Err(mode_err)
     var entry_source = ""
     var crt_source = ""
     var entry_symbol = "_start"
     var expected_format = "elf"
-    if os_norm == "linux":
+    if is_baremetal:
+        if os_norm != "none" and os_norm != "baremetal" and os_norm != "freestanding":
+            return Err("UNKNOWN_STARTUP_TARGET: baremetal mode requires os 'none' or 'baremetal', got '{spec.os}'")
+        crt_source = "src/runtime/startup/baremetal/crt_baremetal.c"
+        if arch_norm == "arm32" or arch_norm == "arm64" or arch_norm == "riscv32" or arch_norm == "riscv64" or arch_norm == "x86" or arch_norm == "x86_64":
+            entry_source = "src/runtime/startup/baremetal/{arch_norm}/start.spl"
+        else:
+            return Err("MISSING_STARTUP_PROVIDER: no Simple start.spl twin for baremetal/{arch_norm}")
+    elif os_norm == "linux":
         crt_source = "src/runtime/startup/common/crt_common.spl"
-        if arch_norm == "x86_64":
-            entry_source = "src/runtime/startup/linux/x86_64/start.spl"
-        elif arch_norm == "arm64":
-            entry_source = "src/runtime/startup/linux/arm64/start.spl"
-        elif arch_norm == "riscv64":
-            entry_source = "src/runtime/startup/linux/riscv64/start.spl"
+        if arch_norm == "x86_64" or arch_norm == "x86" or arch_norm == "arm64" or arch_norm == "riscv64":
+            entry_source = "src/runtime/startup/linux/{arch_norm}/start.spl"
         else:
             return Err("MISSING_STARTUP_PROVIDER: no Simple start.spl twin for linux/{arch_norm}")
     elif os_norm == "freebsd":
@@ -83,14 +110,23 @@ pub fn select_startup_provider_v1(spec: StartupTargetSpecV1) -> Result<StartupPr
             entry_source = "src/runtime/startup/windows/{arch_norm}/start.spl"
         else:
             return Err("MISSING_STARTUP_PROVIDER: no Simple start.spl twin for windows/{arch_norm}")
-    elif os_norm == "macos":
-        return Err("MISSING_STARTUP_PROVIDER: macos/{arch_norm} lacks adjacent start.spl twin")
+    elif os_norm == "macos" or os_norm == "darwin":
+        expected_format = "macho"
+        entry_symbol = "__start"
+        crt_source = "src/runtime/startup/common/crt_common.spl"
+        if arch_norm == "x86_64" or arch_norm == "arm64":
+            entry_source = "src/runtime/startup/macos/{arch_norm}/start.spl"
+        else:
+            return Err("MISSING_STARTUP_PROVIDER: no Simple start.spl twin for macos/{arch_norm}")
     else:
         return Err("UNKNOWN_STARTUP_TARGET: unsupported OS '{spec.os}'")
     val fmt_norm = spec.object_format.trim().lower()
     if fmt_norm != "" and fmt_norm != expected_format:
         return Err("OBJECT_FORMAT_MISMATCH: target {spec.target_triple} requires {expected_format}, got {spec.object_format}")
-    val cache_key = "startup|host={spec.host_triple}|target={spec.target_triple}|fmt={expected_format}|abi={abi_norm}"
+    val cache_key = if is_baremetal:
+        "startup|host={spec.host_triple}|target={spec.target_triple}|fmt={expected_format}|abi={abi_norm}|crt=__spl_start_bare"
+    else:
+        "startup|host={spec.host_triple}|target={spec.target_triple}|fmt={expected_format}|abi={abi_norm}"
     Ok(StartupProviderSelectionV1(
         entry_source: entry_source,
         crt_source: crt_source,

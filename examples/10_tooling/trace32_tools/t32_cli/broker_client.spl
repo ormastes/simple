@@ -3,12 +3,12 @@
 # T32 CLI broker client: `simple t32 --session <daemon>/t<sid> ...` is forwarded to the
 # daemon's T32 worker backend (worker_backend.spl) through the file-IPC transport.
 # design: doc/05_design/app/t32_session_worker/design.md section 6.
-use std.io_runtime.{getpid, time_now_unix_micros, env_get_or}
+use std.io_runtime.{getpid, time_now_unix_micros, env_get_or, file_exists, file_read, file_write, mkdir_p}
 use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
 use std.daemon_sdk.types.{DaemonConfig}
 use std.daemon_sdk.lock.{is_daemon_running}
 use std.common.debug.contracts_v1.{debug_wire_v1}
-use app.debug_broker.launch_payload.{launch_payload_encode}
+use app.debug_broker.launch_payload.{launch_payload_encode, launch_payload_decode}
 use app.debug_broker.ids.{qualified_id_parse, qualified_id_format}
 use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerReplyV1, BrokerStatusV1, broker_request_v1, broker_reply_v1}
 use app.debug_broker.spawn.{broker_ensure_owner_kind}
@@ -93,8 +93,38 @@ pub fn t32_hint(hint: text) -> text:
         return "simple t32 sessions open <host> <port> <name> <arch>"
     hint
 
+# A5: where a successful `sessions open` recorded its args (client-side; the owner never
+# keeps the probe target), so an OwnerLost reply for that session can name a real reopen.
+pub fn t32_open_args_path(root: text, qid: text) -> text:
+    val key = qid.replace("/", "_")
+    root + "/t32_open/" + key + ".args"
+
+fn quote_arg(a: text) -> text:
+    val q = "\""
+    if a == "" or a.contains(" ") or a.contains("\t"): q + a + q else: a
+
+# Like t32_hint, but with the session's recorded open payload (launch_payload_encode of
+# host/port/name/arch) the OwnerLost reopen is an executable `sessions open` command.
+pub fn t32_hint_with_open(hint: text, open_payload: text) -> text:
+    val generic = t32_hint(hint)
+    if open_payload == "" or not generic.contains("sessions open <host>"):
+        return generic
+    val a = launch_payload_decode(open_payload)
+    if a.len() != 4:
+        return generic
+    val args = "{quote_arg(a[0])} {quote_arg(a[1])} {quote_arg(a[2])} {quote_arg(a[3])}"
+    generic.replace("<host> <port> <name> <arch>", args)
+
+fn stored_open_payload(root: text, qid: text) -> text:
+    val p = t32_open_args_path(root, qid)
+    if file_exists(p): file_read(p).trim() else: ""
+
 # (text, exit code). Only Ok exits 0.
 pub fn t32_broker_render(r: BrokerReplyV1) -> (text, i64):
+    t32_broker_render_with_open(r, "")
+
+# `open_payload` = the session's recorded `sessions open` payload ("" = unknown).
+pub fn t32_broker_render_with_open(r: BrokerReplyV1, open_payload: text) -> (text, i64):
     var out = "status={status_name(r.status)}"
     if r.reason != "":
         out = out + " reason={r.reason}"
@@ -105,7 +135,7 @@ pub fn t32_broker_render(r: BrokerReplyV1) -> (text, i64):
     if is_probe_disconnected(r.status):
         out = out + "\nNext: {probe_reattach_hint(r)}"
     elif r.next_hint != "":
-        out = out + "\nhint: {t32_hint(r.next_hint)}"
+        out = out + "\nhint: {t32_hint_with_open(r.next_hint, open_payload)}"
     (out, if is_ok(r.status): 0 else: 1)
 
 fn stop_gen_of(r: BrokerReplyV1) -> i64:
@@ -211,7 +241,7 @@ pub fn t32_broker_exec(qualified: text, args: [text], core: text) -> (text, i64)
     val daemon = q.daemon.value
     val cfg = broker_config(registry_root(), daemon)
     val inc = match t32_owner_gate(daemon, is_daemon_running(cfg.lock_path), broker_read_incarnation(cfg)):
-        Err(lost): return t32_broker_render(lost)
+        Err(lost): return t32_broker_render_with_open(lost, stored_open_payload(registry_root(), qualified))
         Ok(i): i
     var stop_gen: i64 = 0
     if is_mutation_op(op):
@@ -220,12 +250,12 @@ pub fn t32_broker_exec(qualified: text, args: [text], core: text) -> (text, i64)
             Ok(p): p
         val observed = call_checked(cfg, probe, daemon, inc)
         if not is_ok(observed.status):
-            return t32_broker_render(observed)
+            return t32_broker_render_with_open(observed, stored_open_payload(registry_root(), qualified))
         stop_gen = stop_gen_of(observed)
     val req = match t32_broker_request(op, qualified, inc, core, stop_gen, fresh_id(op)):
         Err(e): return ("error: {e}", 1)
         Ok(rq): rq
-    t32_broker_render(call_checked(cfg, req, daemon, inc))
+    t32_broker_render_with_open(call_checked(cfg, req, daemon, inc), stored_open_payload(registry_root(), qualified))
 
 pub fn t32_broker_run(qualified: text, args: [text], core: text) -> i64:
     val shown = t32_broker_exec(qualified, args, core)
@@ -274,6 +304,9 @@ pub fn t32_broker_open(daemon: text, args: [text], core: text) -> (text, i64):
         match reply.record:
             Some(rec):
                 val _pub = task_selection_publish(root, qualified_id_format(rec.id))
+                # A5: remember the probe target so a later OwnerLost names an executable reopen.
+                val _dir = mkdir_p(root + "/t32_open")
+                val _saved = file_write(t32_open_args_path(root, qualified_id_format(rec.id)), payload)
             None: ()
     t32_broker_launch_render(reply)
 
@@ -283,4 +316,5 @@ pub fn t32_broker_open_run(daemon: text, args: [text], core: text) -> i64:
     shown.1
 
 export t32_hint, t32_pick_op_core, t32_broker_target, t32_broker_op_for, t32_broker_request, t32_broker_render, t32_broker_run, t32_broker_exec
+export t32_hint_with_open, t32_open_args_path, t32_broker_render_with_open
 export t32_owner_gate, t32_after_call, t32_open_after_call, t32_broker_is_open, t32_broker_launch_payload, t32_broker_launch_render, t32_broker_open, t32_broker_open_run

@@ -17,12 +17,15 @@
 use std.common.sdn.parser (parse)
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
-use std.io_runtime.{file_exists, file_read, file_write, file_delete, file_rename, process_run, env_get, getpid}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.io_runtime.{file_exists, file_read, file_write, file_delete, file_rename, file_hash_sha256_or_shell, process_run, env_get, getpid}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_create_exclusive}
+use std.io_runtime.{dir_exists, dir_create_all}
 use std.nogc_async_mut.io.env_ops.{host_os}
 use compiler.backend.llvm_capability.{find_archive_portable}
 use compiler.backend.linker.archive_response_file.{ArchiveCommand, archive_command_build}
 use compiler.driver.driver_build.library_unit_plan_v1.{library_unit_cache_key_v1}
+use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
 
 val LIBRARY_UNIT_RECEIPT_FORMAT_V1 = "simple/library-unit-receipt/v1"
 val LIBRARY_UNIT_VERDICT_OK_V1 = "ok"
@@ -253,3 +256,62 @@ pub fn library_unit_archive_complete_v1(dir: text, unit: text) -> Result<text, t
     if not file_exists(archive):
         return Err("unit '{unit}' receipt is ok but {archive} is missing")
     Ok(archive)
+
+# --- Closure-row coverage (bug library_unit_key_omits_closure_rows_reuse_drops_module_2026-12-10) ---
+# The unit key covers the unit's files, not the closure's rows, so closures
+# with different rows share one base unit dir, and its receipt, archive and
+# objects are each write-once with no single writer. The base dir is bound to
+# ONE row set by a claim, `object_hashes.txt` (the sorted sha256 of that set's
+# row objects), created exclusively BEFORE anything is built there; only that set writes
+# the base receipt and the base archive or dynlib. Every other closure reuses
+# it only when it is complete and the claim holds all of its rows (by bytes),
+# else works in `<base>/sets/<sha16 of its sorted row hashes>`, its own dir.
+# One exception: a listed restricted subset closure whose object_families.txt
+# was lost rebuilds in the base dir as a non-claimant; it stages only
+# content-stable names, re-records object_families.txt by bytes, and writes
+# its own `.set-<sha16>.a` archives, never
+# the base ones. No locks.
+
+pub fn library_unit_object_hashes_path_v1(dir: text) -> text:
+    "{dir}/object_hashes.txt"
+
+# sha256 of each object, in order; Err when one cannot be hashed.
+pub fn library_unit_object_hashes_v1(paths: [text]) -> Result<[text], text>:
+    var out: [text] = []
+    for p in paths:
+        val h = file_hash_sha256_or_shell(p)
+        if h.byte_len() != 64:
+            return Err("cannot hash object '{p}'")
+        out.push(h)
+    Ok(out)
+
+# The unit dir this closure builds or reuses in. `base_complete` says the base
+# dir's receipt and artifact verify. A base dir that exists without a claim
+# (built before claims, or mid-claim by another lane) is never trusted.
+@allow(primitive_api) # reason: base_complete is the caller's artifact-kind-specific verify verdict (static archive or dynlib), a plain yes/no
+pub fn library_unit_rows_dir_v1(base: text, row_hashes: [text], base_complete: bool) -> text:
+    if row_hashes.len() == 0:
+        return base
+    val sorted = canonical_identity_sort_texts(row_hashes)
+    val mine = sorted.join("\n") + "\n"
+    val own = "{base}/sets/{sha256_text(mine).substring(0, 16)}"
+    val claim = library_unit_object_hashes_path_v1(base)
+    if not file_exists(claim):
+        if dir_exists(base) or not dir_create_all(base):
+            return own
+        val _claimed = file_create_exclusive(claim, mine)
+    if not file_exists(claim):
+        return own
+    val claimed = file_read(claim)
+    if claimed == mine:
+        return base
+    if not base_complete:
+        return own
+    var have: Dict<text, bool> = {}
+    for line in claimed.split("\n"):
+        if line != "":
+            have[line] = true
+    for h in sorted:
+        if not have.contains_key(h):
+            return own
+    base
