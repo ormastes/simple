@@ -118,7 +118,7 @@ _host_set_raw_os_label() {
 }
 
 # ---------------------------------------------------------------------------
-# Public v1 API (18 functions)
+# Public v1 API (18 functions + host_path_native_many, the batch form)
 # ---------------------------------------------------------------------------
 
 host_unsupported() {
@@ -277,6 +277,48 @@ host_path_native() {
     _host_last_cmd="passthrough $1"
   fi
   printf '%s\n' "$1"
+  return 0
+}
+
+# host_path_native_many m|w PATH... -> one converted path per line, in order.
+# Batch form of host_path_native: ONE cygpath process for all paths (a fork per
+# path is what made seal gates miss their time budget on Windows). Callers must
+# compare the output line count with the argument count before trusting it.
+host_path_native_many() {
+  if [ "$#" -lt 2 ]; then
+    printf '%s\n' 'host.shs: usage: host_path_native_many m|w PATH...' >&2
+    return 2
+  fi
+  _host_pnm_mode=$1
+  shift
+  case "${_host_pnm_mode}" in
+    m|w) ;;
+    *) printf 'host.shs: host_path_native_many mode must be m or w (got %s)\n' "${_host_pnm_mode}" >&2; return 2 ;;
+  esac
+  for _host_pnm_p in "$@"; do
+    if [ -z "${_host_pnm_p}" ]; then
+      printf '%s\n' 'host.shs: usage: host_path_native_many m|w PATH...' >&2
+      return 2
+    fi
+  done
+  _host_get_os || return $?
+  if [ "${_host_v_os}" = windows ]; then
+    if ! _host_have cygpath; then
+      host_unsupported host_path_native_many
+      return $?
+    fi
+    if [ "${_host_dry:-0}" = 1 ]; then
+      _host_last_cmd="cygpath -${_host_pnm_mode} $*"
+      printf '%s\n' "$@"
+      return 0
+    fi
+    cygpath "-${_host_pnm_mode}" "$@"
+    return $?
+  fi
+  if [ "${_host_dry:-0}" = 1 ]; then
+    _host_last_cmd="passthrough $*"
+  fi
+  printf '%s\n' "$@"
   return 0
 }
 
@@ -1237,6 +1279,10 @@ _host_st_run_fixtures() {
   [ "${_host_last_cmd}" = "cygpath -m /c/dev/foo" ] && _host_st_ok || _host_st_bad "mingw64_path_native_m(${_host_last_cmd})"
   host_path_native "/c/dev/foo" w >/dev/null 2>&1
   [ "${_host_last_cmd}" = "cygpath -w /c/dev/foo" ] && _host_st_ok || _host_st_bad "mingw64_path_native_w(${_host_last_cmd})"
+  host_path_native_many m "/c/dev/foo" "/c/dev/bar" >/dev/null 2>&1
+  [ "${_host_last_cmd}" = "cygpath -m /c/dev/foo /c/dev/bar" ] && _host_st_ok || _host_st_bad "mingw64_path_native_many(${_host_last_cmd})"
+  _host_st_expect_eq "path_native_many_bad_mode_rc2" 2 "" host_path_native_many x "/c/dev/foo"
+  _host_st_expect_eq "path_native_many_no_path_rc2" 2 "" host_path_native_many m
   host_path_posix "C:\\dev\\foo" >/dev/null 2>&1
   [ "${_host_last_cmd}" = "cygpath -u C:\\dev\\foo" ] && _host_st_ok || _host_st_bad "mingw64_path_posix(${_host_last_cmd})"
   host_ncpu >/dev/null 2>&1
@@ -1265,6 +1311,9 @@ _host_st_run_fixtures() {
   _host_st_expect_eq "linux_x64_exe" 0 "" host_exe_suffix
   host_path_native "/tmp/a" >/dev/null 2>&1
   [ "${_host_last_cmd}" = "passthrough /tmp/a" ] && _host_st_ok || _host_st_bad "linux_path_native(${_host_last_cmd})"
+  _h_out=$(host_path_native_many m "/tmp/a" "/tmp/b" 2>/dev/null); _h_rc=$?
+  { [ "${_h_rc}" -eq 0 ] && [ "${_h_out}" = "/tmp/a
+/tmp/b" ]; } && _host_st_ok || _host_st_bad "linux_path_native_many(rc=${_h_rc}, out='${_h_out}')"
   host_ncpu >/dev/null 2>&1
   [ "${_host_last_provider}" = "getconf" ] && _host_st_ok || _host_st_bad "linux_ncpu(${_host_last_provider})"
   host_stat_size "f" >/dev/null 2>&1
@@ -1374,6 +1423,7 @@ _host_st_run_fixtures() {
   SIMPLE_HOST_FIXTURE_UNAME_S="MINGW64_NT-10.0"
   SIMPLE_HOST_FIXTURE_HAVE=""
   _host_st_expect_eq "windows_no_cygpath_rc3" 3 "" host_path_native "/c/foo"
+  _host_st_expect_eq "windows_no_cygpath_many_rc3" 3 "" host_path_native_many m "/c/foo" "/c/bar"
 
   unset SIMPLE_HOST_FIXTURE_UNAME_M
   _host_st_expect_eq "partial_fixture_missing_m_rc2" 2 "" host_os
