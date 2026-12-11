@@ -57,7 +57,7 @@ Next: [syntax quick reference](doc/07_guide/quick_reference/syntax_quick_referen
 - [LLVM toolchain on SimpleOS](doc/07_guide/os/simpleos_llvm_toolchain.md)
 
 ### Applications
-- [Simple Browser](src/app/browser) (`simple browser`; guide: [doc/07_guide/app/simple_web_browser_fable_guide.md](doc/07_guide/app/simple_web_browser_fable_guide.md)). Ego is its backend, exposed in service/headless mode under [src/app/browser/service](src/app/browser/service)
+- [Simple Browser](src/app/browser) (`simple browser`; guide: [doc/07_guide/app/simple_web_browser_fable_guide.md](doc/07_guide/app/simple_web_browser_fable_guide.md)); its service layer (broker, IPC auth, CLI access, transport, session adapter) lives under [src/app/browser/service](src/app/browser/service)
 - [Application sources](src/app) (dashboards, web stack, office, game samples, and more)
 
 ### Libraries & Examples
