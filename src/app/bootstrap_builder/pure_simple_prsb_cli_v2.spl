@@ -1,0 +1,157 @@
+# reason: PRSB v2 CLI parses numeric KiB budgets and boolean startup object flags
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+"""Pure-Simple PRSB Verifier CLI V2 (`app.bootstrap_builder.pure_simple_prsb_cli_v2`).
+
+Standalone bootstrap_builder CLI surface validating Windows Job Object default
+policies, startup target and v2 SDK manifest contracts, and zero-`rt_*` symbol
+table cleanliness via `std.common.rt_hal.migration.pure_simple_verifier_v2`.
+"""
+
+use std.nogc_async_mut.sosix.process_session_windows_job_v1.{
+    default_windows_job_flags_v1,
+    validate_windows_job_flags_v1,
+    windows_job_limit_mask_v1
+}
+use std.common.rt_hal.migration.owner_policy_v1.{RuntimeAbiGenV1}
+use std.common.rt_hal.migration.abi_cutover_v2.{
+    V2_SDK_MANIFEST_SCHEMA_V1,
+    V2SdkManifestV1,
+    validate_v2_sdk_manifest_v1
+}
+use std.common.rt_hal.migration.startup_target_selector_v1.{
+    StartupExecModeV1,
+    StartupTargetSpecV1,
+    StartupObjectCheckV1,
+    select_startup_provider_v1,
+    startup_crt_handoff_symbol_v1,
+    validate_startup_object_target_v1
+}
+use std.common.rt_hal.migration.pure_simple_verifier_v2.{
+    verify_nm_symbol_table_zero_rt_v2
+}
+
+fn _parse_nonneg_i64_v2(raw: text) -> Result<i64, text>:
+    val s = raw.trim()
+    if s == "":
+        return Err("EMPTY_INTEGER_FLAG")
+    for i in 0..s.byte_len():
+        val ch = s.substring(i, i + 1)
+        if ch < "0" or ch > "9":
+            return Err("INVALID_INTEGER_FLAG: '{raw}'")
+    val parsed = s.to_i64() ?? -1
+    if parsed < 0:
+        return Err("INTEGER_OVERFLOW_FLAG: '{raw}'")
+    Ok(parsed)
+
+fn _parse_bool_flag_v2(raw: text) -> Result<bool, text>:
+    val s = raw.trim().lower()
+    if s == "true" or s == "1" or s == "yes":
+        return Ok(true)
+    if s == "false" or s == "0" or s == "no":
+        return Ok(false)
+    Err("INVALID_BOOL_FLAG: '{raw}'")
+
+fn _run_check_windows_job_default_v2(args: [text]) -> Result<text, text>:
+    var max_rss_kib: i64 = 524288
+    for a in args:
+        if a == "--check-windows-job-default":
+            continue
+        elif a.starts_with("--max-rss-kib="):
+            max_rss_kib = _parse_nonneg_i64_v2(a.substring(14, a.byte_len()))?
+        else:
+            return Err("UNKNOWN_WINDOWS_JOB_FLAG: '{a}'")
+    val flags = default_windows_job_flags_v1(max_rss_kib)
+    val valid = validate_windows_job_flags_v1(flags)?
+    val mask = windows_job_limit_mask_v1(flags)
+    Ok("WINDOWS_JOB_DEFAULT|status=VALID|valid={valid}|kill_on_job_close={flags.kill_on_job_close}|breakaway_ok={flags.breakaway_ok}|silent_breakaway_ok={flags.silent_breakaway_ok}|die_on_unhandled_exception={flags.die_on_unhandled_exception}|job_memory_limit_kib={flags.job_memory_limit_kib}|limit_mask={mask}")
+
+fn _run_audit_startup_contract_v2(args: [text]) -> Result<text, text>:
+    var target = "x86_64-pc-windows-msvc"
+    var os_name = "windows"
+    var arch = "x86_64"
+    var abi = "msvc"
+    var object_target = ""
+    var has_trailing_ret = false
+    var has_prologue = false
+    var has_global_entry = true
+    for a in args:
+        if a == "--audit-startup-contract":
+            continue
+        elif a.starts_with("--target="):
+            target = a.substring(9, a.byte_len())
+        elif a.starts_with("--os="):
+            os_name = a.substring(5, a.byte_len())
+        elif a.starts_with("--arch="):
+            arch = a.substring(7, a.byte_len())
+        elif a.starts_with("--abi="):
+            abi = a.substring(6, a.byte_len())
+        elif a.starts_with("--object-target="):
+            object_target = a.substring(16, a.byte_len())
+        elif a.starts_with("--trailing-ret="):
+            has_trailing_ret = _parse_bool_flag_v2(a.substring(15, a.byte_len()))?
+        elif a.starts_with("--prologue="):
+            has_prologue = _parse_bool_flag_v2(a.substring(11, a.byte_len()))?
+        elif a.starts_with("--global-entry="):
+            has_global_entry = _parse_bool_flag_v2(a.substring(15, a.byte_len()))?
+        else:
+            return Err("UNKNOWN_STARTUP_AUDIT_FLAG: '{a}'")
+    val resolved_obj_target = if object_target.trim() != "": object_target else: target
+    val spec = StartupTargetSpecV1(
+        host_triple: target,
+        target_triple: target,
+        os: os_name,
+        arch: arch,
+        abi: abi,
+        object_format: "",
+        exec_mode: StartupExecModeV1.HostedExe
+    )
+    val sel = select_startup_provider_v1(spec)?
+    val handoff = startup_crt_handoff_symbol_v1(spec)?
+    val obj_ok = validate_startup_object_target_v1(StartupObjectCheckV1(
+        expected_target: target,
+        object_target: resolved_obj_target,
+        has_trailing_ret: has_trailing_ret,
+        has_prologue: has_prologue,
+        has_global_entry: has_global_entry
+    ))?
+    val zero_hex = "0000000000000000000000000000000000000000000000000000000000000000"
+    val manifest_ok = validate_v2_sdk_manifest_v1(V2SdkManifestV1(
+        schema: V2_SDK_MANIFEST_SCHEMA_V1,
+        abi_gen: RuntimeAbiGenV1.V2PureSimple,
+        smf_cache_key: zero_hex,
+        spk_digest: zero_hex,
+        jit_cache_key: zero_hex,
+        exported_symbols: [sel.entry_symbol, handoff],
+        imported_symbols: [],
+        dynamic_lookup_names: [],
+        fallback_symbols: []
+    ))?
+    Ok("STARTUP_CONTRACT_AUDIT|status=VALID|target={sel.target_triple}|format={sel.object_format}|entry_symbol={sel.entry_symbol}|crt_handoff={handoff}|entry_source={sel.entry_source}|crt_source={sel.crt_source}|object_check={obj_ok}|manifest={manifest_ok}")
+
+fn _run_check_nm_clean_v2(args: [text]) -> Result<text, text>:
+    var nm_line = ""
+    if args[0].starts_with("--check-nm-clean="):
+        nm_line = args[0].substring(17, args[0].len())
+    elif args.len() >= 2:
+        nm_line = args[1]
+    if nm_line.trim() == "":
+        return Err("MISSING_NM_LINE: --check-nm-clean requires a symbol table line")
+    val scan = verify_nm_symbol_table_zero_rt_v2(nm_line)?
+    Ok("NM_CLEAN|status=PASS|clean={scan.clean}|lines_scanned={scan.lines_scanned}|legacy_rt_count={scan.legacy_rt_count}")
+
+pub fn run_pure_simple_prsb_cli_v2(args: [text]) -> Result<text, text>:
+    if args.len() == 0 or args[0] == "--help" or args[0] == "-h":
+        return Ok("pure_simple_prsb_cli_v2: --version | --check-windows-job-default [--max-rss-kib=<kib>] | --audit-startup-contract [opts] | --check-nm-clean <line>")
+    if args[0] == "--version":
+        return Ok("simple-prsb-verifier 2.0.0-pure-simple")
+    if args[0] == "--check-windows-job-default":
+        return _run_check_windows_job_default_v2(args)
+    if args[0] == "--audit-startup-contract":
+        return _run_audit_startup_contract_v2(args)
+    if args[0] == "--check-nm-clean" or args[0].starts_with("--check-nm-clean="):
+        return _run_check_nm_clean_v2(args)
+    Err("UNKNOWN_PRSB_CLI_V2_FLAG: '{args[0]}'")
+
+export run_pure_simple_prsb_cli_v2

@@ -499,7 +499,8 @@ impl Lowerer {
             return Self::int_result_widens(value, slot);
         }
         let mut visited = std::collections::HashSet::new();
-        self.hir_types_structurally_equal(slot, value, &mut visited, 0)
+        // `[T; n]` (an array literal's inferred type) fits `[T]`: todo 1140.
+        self.hir_types_structurally_equal(slot, value, &mut visited, 0) || self.array_types_agree(slot, value)
     }
 
     /// Every value of integer type `value` is a value of `slot`: the same
@@ -1189,6 +1190,26 @@ impl Lowerer {
             vec![first, callback]
         } else {
             self.lower_call_args(args, ctx)?
+        };
+        // A presence-narrowed name passed positionally takes the form its
+        // parameter declares: the Option for `T?`, the payload for `T`.
+        let mut args_hir = if args_hir.iter().any(|a| matches!(a.kind, HirExprKind::Local(i) if ctx.narrowed_view_payloads.contains_key(&i)))
+            && args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
+        {
+            let callee_ty = self.global_fn_value_type(&func_hir).unwrap_or(func_hir.ty);
+            match self.module.types.get(callee_ty).cloned() {
+                Some(HirType::Function { params, .. }) => args_hir
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, arg)| match params.get(i) {
+                        Some(&param) => self.narrowed_value_for_slot(arg, param, ctx),
+                        None => arg,
+                    })
+                    .collect(),
+                _ => args_hir,
+            }
+        } else {
+            args_hir
         };
         if let Some(checkpoint) = extern_callee_capability_checkpoint {
             self.capability_env = checkpoint;

@@ -70,6 +70,88 @@ fn main() -> i64:
     }
 }
 
+// Todo 1140: an array literal's inferred type carries `size: Some(n)`, so a
+// lambda answering `[x, x]` was typed `fn(f64) -> [f64; 2]` and rejected
+// against a declared `fn(f64) -> [f64]`, printed as two identical
+// signatures. The size is not part of an array's identity (one runtime
+// handle; `val a: [f64; 3] = [1.0, 2.0]` is accepted); the element still is.
+
+const APPLY: &str = "fn apply(g: fn(f64) -> [f64], x: f64) -> f64:
+    g(x)[0]
+";
+
+#[test]
+fn array_literal_result_fits_unsized_array_slot() {
+    let lambda = format!("{APPLY}\nfn main() -> i64:\n    val r = apply(\\x: [x, x], 2.0)\n    0\n");
+    if let Err(e) = parse_and_lower(&lambda) {
+        panic!("lambda answering [x, x] must fit fn(f64) -> [f64]: {e}");
+    }
+    let named =
+        format!("{APPLY}\nfn mk(x: f64):\n    [x, x]\n\nfn main() -> i64:\n    val r = apply(mk, 2.0)\n    0\n");
+    if let Err(e) = parse_and_lower(&named) {
+        panic!("unannotated fn answering [x, x] must fit fn(f64) -> [f64]: {e}");
+    }
+    let defined_later =
+        format!("{APPLY}\nfn main() -> i64:\n    val r = apply(mk, 2.0)\n    0\n\nfn mk(x: f64):\n    [x, x]\n");
+    if let Err(e) = parse_and_lower(&defined_later) {
+        panic!("unannotated fn defined after its caller must fit fn(f64) -> [f64]: {e}");
+    }
+    let reassigned = "fn main() -> i64:\n    var g: fn(f64) -> [f64] = \\x: [x]\n    g = \\x: [x, x]\n    0\n";
+    if let Err(e) = parse_and_lower(reassigned) {
+        panic!("[x, x] lambda must be assignable to a fn(f64) -> [f64] local holding [x]: {e}");
+    }
+}
+
+#[test]
+fn array_result_with_other_element_is_still_rejected() {
+    let lambda = format!("{APPLY}\nfn main() -> i64:\n    val r = apply(\\x: [\"a\", \"b\"], 2.0)\n    0\n");
+    let err = parse_and_lower(&lambda)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(
+        err.contains("E1003"),
+        "[text] result must not fit fn(f64) -> [f64]: {err:?}"
+    );
+    let named =
+        format!("{APPLY}\nfn mk(x: f64):\n    [\"a\"]\n\nfn main() -> i64:\n    val r = apply(mk, 2.0)\n    0\n");
+    let err = parse_and_lower(&named).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(
+        err.contains("E1003"),
+        "unannotated fn answering [text] must not fit: {err:?}"
+    );
+    let nested = "fn apply2(g: fn(f64) -> [[f64]], x: f64) -> i64:\n    g(x).len()\n\nfn main() -> i64:\n    val r = apply2(\\x: [[\"a\"]], 2.0)\n    0\n";
+    let err = parse_and_lower(nested).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(
+        err.contains("E1003"),
+        "[[text]] result must not fit fn(f64) -> [[f64]]: {err:?}"
+    );
+    let reassigned = "fn main() -> i64:\n    var g: fn(f64) -> [f64] = \\x: [x]\n    g = \\x: [\"a\"]\n    0\n";
+    let err = parse_and_lower(reassigned)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(
+        err.contains("E1003"),
+        "[text] lambda must not be assignable to fn(f64) -> [f64]: {err:?}"
+    );
+}
+
+/// Both sizes given: they must be equal. A declared `[f64; 3]` result is
+/// read at index 2 (and binds a const-generic size), so a lambda answering
+/// two elements must not fit it; three elements do.
+#[test]
+fn sized_array_result_needs_the_same_size() {
+    let apply3 = "fn apply(g: fn(f64) -> [f64; 3], x: f64) -> f64:\n    g(x)[2]\n";
+    let short = format!("{apply3}\nfn main() -> i64:\n    val r = apply(\\x: [x, x], 2.0)\n    0\n");
+    let err = parse_and_lower(&short).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err.contains("E1003"), "[f64; 2] result must not fit fn(f64) -> [f64; 3]: {err:?}");
+    let exact = format!("{apply3}\nfn main() -> i64:\n    val r = apply(\\x: [x, x, x], 2.0)\n    0\n");
+    if let Err(e) = parse_and_lower(&exact) {
+        panic!("[f64; 3] result must fit fn(f64) -> [f64; 3]: {e}");
+    }
+}
+
 const EARLY_RET_LIB: &str = "struct Holder:
     cb: fn(i64) -> [text]
 

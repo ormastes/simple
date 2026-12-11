@@ -739,6 +739,7 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_enum_box_free" => simple_runtime::rt_enum_box_free as *const () as usize,
         "rt_enum_release_fresh" => simple_runtime::rt_enum_release_fresh as *const () as usize,
         "rt_float_release_fresh" => simple_runtime::rt_float_release_fresh as *const () as usize,
+        "rt_float_unscoped_token" => simple_runtime::rt_float_unscoped_token as *const () as usize,
         "rt_closure_set_boundary_facts" => simple_runtime::rt_closure_set_boundary_facts as *const () as usize,
         "rt_closure_release_fresh" => simple_runtime::rt_closure_release_fresh as *const () as usize,
         "rt_closure_unscoped" => simple_runtime::rt_closure_unscoped as *const () as usize,
