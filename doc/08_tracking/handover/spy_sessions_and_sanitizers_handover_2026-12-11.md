@@ -1,7 +1,7 @@
 # Handover — Spy Sessions, LLVM-Free Sanitizers, Dynloadable SKLEE, Highly-Dynloadable Codegen (Tracks 0–3)
 
 - **Date:** 2026-12-11
-- **Landed on `release/1.0.0`:** PR #16023 (lane), PR #16046 (compile fix, unused module), and the WP-1A follow-up PR #16076
+- **Landed on `release/1.0.0`:** PR #16023 (lane), PR #16046 (compile fix, unused module), the WP-1A follow-up PR #16076, and a closeout PR (tracker externs in the seed interpreter, generated manuals)
 - **Plan and per-item status:** [spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md](../../03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md) § 5
 - **Evidence:** [spy_sessions_and_sanitizers_native_qualification_2026-12-11.md](../evidence/spy_sessions_and_sanitizers_native_qualification_2026-12-11.md)
 
@@ -18,7 +18,7 @@ records what was found once specs could run.
 | Track 1 engines (object directory, MSan two-plane, TSan FastTrack, LSan reachability), tracker lease | Landed as additive `_v1` modules |
 | Track 1 pack inversion (WP-1A), UBSan / ASan / LSan defect fixes (SPY-C3) | Landed |
 | Track 2 SKLEE, Track 3 codegen policy | Landed |
-| Specs | 17 legacy and 12 of 14 lane specs pass in full; 2 scenarios blocked (§ 3) |
+| Specs | 17 legacy and 14 of 14 lane specs pass in full on a seed built from current source |
 
 ## 2. What executing the specs found
 
@@ -54,14 +54,19 @@ The lane's specs had never run: two did not parse, and five more failed.
 
 | Item | Why | Resume |
 |---|---|---|
-| 2 lease scenarios blocked under the interpreter | Seed interpreter registers no `spl_memtrack_*` extern (`doc/08_tracking/bug/seed_interp_memtrack_externs_unregistered_2026-12-11.md`). Same flow passes natively in the probe | Re-run `sanitizer_facade_lease_spec.spl` and `spy_broker_and_evidence_recovery_spec.spl` on a runner that registers them |
 | Spec evidence is seed-run | The pure-Simple CLI is not deployed on the working host (`bin/simple` dangling) | Re-run the 32 specs on a deployed self-hosted binary |
-| `set_spy_plan_v1` has no production caller | No Spy session launches the MIR interpreter with a plan | Wire from the session launcher |
+| The deployed seed predates the tracker-extern fix | `src/compiler_rust/target/bootstrap/simple` on the host still lacks `spl_memtrack_*`; with it, the two tracker-lease scenarios fail. A seed built from current source passes all 14 lane specs | Rebuild the seed |
+| Interpreter-side Spy selection has no production path | `MirInterpreter` has no production instantiation on `release/1.0.0`, so `set_spy_plan_v1` has no production caller | Wire it with the change that makes the MIR interpreter a production engine |
 | Five modules imported only by specs and probes | `spy_broker_endpoint_v1`, `sanitize_attrs_v1`, `checked_native_pilot_v1`, `spy_variant_switch_v1`, `lsan_reachability_v1` | Wire or delete with their work packages |
-| 12 spec manuals are authored, not generated | Canonical docgen is not runnable here; seed docgen scores 94–97 | Regenerate with pure-Simple docgen |
-| `driver_xray_policy.spl` not built natively | Its driver closure did not finish in 30 min with the Stage-2 capsule; it loads and runs under the seed | Build with a Stage-3 compiler |
+| `driver_xray_policy.spl` not built natively | Its 719-module driver closure has not completed with the Stage-2 capsule; it loads and runs under the seed | Build with a Stage-3 compiler |
 | Unreproduced review notes | `tsan_fasttrack_v1` clock aliasing, `checked_ops_v1` lanes ≥ 64, shadow cost on free | Write a failing spec first |
 | `leak_check_owner_imports_spec.spl` fails one scenario | Present on `release/1.0.0` independently of this lane | Owner of `90.tools/leak_check` |
+| Compiler/app unit graph: one new back edge | `src/app/test/capture_receipt_driver.spl`, from PR #16053, not this lane | Owner of that change |
+
+Closed since the previous version of this handover: the two tracker-lease
+scenarios (seed interpreter now registers the tracker externs), and the spec
+manuals (now `spipe-docgen` output with a provenance line; see the plan § 5 for
+the command).
 
 ## 4. Stage-2 / harness facts worth keeping
 

@@ -38,6 +38,17 @@ tracker, which needs runtime externs the interpreter does not register.
 If a scenario cannot resolve a name, a facade's re-export list has drifted from
 the implementation in `src/lib/nogc_async_mut/sanitizer/`.
 
+## Scope
+The modules imported by this spec, driven through their public functions only.
+## Assumptions and preconditions
+Run from the repository root. No hardware, network or deployed service is needed.
+## Traceability
+Each scenario names the requirement ids it covers.
+## Evidence
+Each scenario builds a capture string from the values it observed and asserts on that string, so a failure shows the observed values.
+## Generation history
+The manual under doc/06_spec is generated from this file by spipe-docgen; change the spec, not the manual.
+
 ## Scenarios
 
 ### nogc_sync_mut sanitizer and mem_tracker facades after the pack inversion
@@ -160,4 +171,6 @@ expect(entry.tag).to_equal("compiler")
 
 </details>
 
-Source: `test/01_unit/lib/nogc_sync_mut/sanitizer/sync_facade_forwarding_spec.spl`; SHA-256: `9fb42b9bafe9b0f94e22eaf9710d3633337cc5622dd708431ef5156cb75657a0`.
+## Provenance
+
+Source: `test/01_unit/lib/nogc_sync_mut/sanitizer/sync_facade_forwarding_spec.spl`; SHA-256: `eb5d8982c3a67eca098052104114e90f50704f21e22934f28581920a99d476b9`.
