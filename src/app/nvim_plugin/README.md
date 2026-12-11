@@ -1,6 +1,6 @@
 # simple.nvim
 
-Neovim plugin for the [Simple programming language](https://github.com/nicholasgasior/simple).
+Neovim plugin for the [Simple programming language](https://github.com/ormastes/simple).
 
 ## Features
 
