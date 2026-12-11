@@ -135,3 +135,37 @@ phase-ladder: phase 2 build failed
 - **Local-run gotchas (in case this needs reproducing):** SCV refuses a checkout whose `.git` points at
   a Windows path (`git-event-source-unavailable`), and a 9p git walk fails
   (`git-event-refresh-failed`). The workers also need a writable `TMPDIR`.
+
+## Update 2026-12-11 (Plan-2 B4): resource telemetry sampler & pre-starvation guardrail
+
+- **Supervisor telemetry & guardrail (`scripts/bootstrap/phase-ladder-linux-deadline.py`):**
+  - Added a portable periodic resource telemetry sampler (`PHASE_LADDER_SAMPLE_INTERVAL_S`,
+    default `10.0` s) inside the Linux subreaper supervisor that reads `/proc/meminfo`
+    (`MemAvailable`, `MemFree`, `SwapTotal`, `SwapFree` in MiB), free disk space on `.`
+    and `TMPDIR` (`os.statvfs` on POSIX with `shutil.disk_usage` fallback), and descendant
+    process-tree total `VmRSS` (KiB) via `/proc/<pid>/status`.
+  - Appends structured sample lines to `PHASE_LADDER_RESOURCE_LOG` (default
+    `build/ladder/resource-samples.log`, creating parent directories as needed) and flushes
+    concise `[phase-ladder-telemetry]` summaries to stdout so live step logs retain the
+    last reading even if a hosted runner later loses communication.
+  - Added pre-starvation guardrails controlled by `PHASE_LADDER_MIN_DISK_MIB` (default
+    `1536` MiB; `0` disables) and `PHASE_LADDER_MIN_AVAIL_MEM_SWAP_MIB` (default `512`
+    MiB; `0` disables). When either threshold is breached, the supervisor records a final
+    diagnostic snapshot, cleanly stops and reaps the build tree via `stop_children()`,
+    writes `status=resource-starvation-guard`, `exit_status=125`, `quiescent=...`, and
+    `starvation_reason=...` into the deadline receipt, and exits `125` so GitHub Actions
+    post-steps and diagnostic artifact uploads survive.
+  - Preserves 100% backward compatibility with existing CLI arguments and receipt fields
+    (`status`, `exit_status`, `quiescent`).
+- **Preflight snapshot (`scripts/bootstrap/build-next-phase-ci.shs`):**
+  - Logs a compact one-line `[phase-ladder-preflight]` Linux memory/swap/disk snapshot
+    (`MemAvailable`/`MemFree`/`SwapFree`/`df -Pk`) immediately before invoking
+    `native-build` when `/proc/meminfo` is readable (no-op on non-Linux hosts).
+- **Tests (`scripts/bootstrap/tests/phase-ladder-linux-deadline-test.py`):**
+  - Added 5 portable deterministic unit tests covering periodic telemetry logging,
+    disk-threshold starvation abort, mem+swap-threshold starvation abort, `0`-threshold
+    disablement, and real disk-usage lookup (while retaining the Linux subreaper/setsid
+    integration suite on Linux hosts).
+- **Status:** Remains open / verification-pending — final closure still waits on the next
+  Linux CI `phase-ladder.yml` rung 2 verification run to observe phase 2 completion (or
+  capture a clean `resource-starvation-guard` / core backtrace artifact).

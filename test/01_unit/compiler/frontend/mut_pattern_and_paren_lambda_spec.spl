@@ -1,0 +1,308 @@
+# Purpose and audience: compiler engineers who own the pure-Simple parser,
+# flat AST bridge, HIR lowering, and core interpreter.
+# @req REQ-SSPEC-COMPILER
+# Tracks: doc/08_tracking/bug/pure_simple_parser_mut_pattern_paren_lambda_divergence_2026-12-09.md
+"""
+# Parenthesized backslash lambdas and `mut` bindings inside patterns
+
+Covers both seed/pure-Simple grammar divergences fixed under Option 1:
+1. Parenthesized backslash lambdas (`\():`, `\(frame):`, `\(a, b):`, block bodies,
+   and malformed negative controls).
+2. `mut` binding mode inside constructor and tuple patterns (`Some(mut x)`,
+   `Ok(mut stream)`, `Pair(mut a, b)`, `(mut a, b)`) across `match` (`case`,
+   caseless `:`, and `| ->`), `if val`/`elif val`, `while val`, and expression
+   `if val`, verifying parse, AST `PatternKind.Binding(_, true)`, and HIR
+   `HirPatternKind.Binding(sym, true)` / `HirSymbol.is_mutable`.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:parser
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.core.ast.{ast_reset}
+use compiler.core.types.{reset_all_pools}
+use compiler.core.parser.{parse_module_silent_checked, parser_has_errors, parser_get_errors}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.core.interpreter.mod.{core_interpret}
+use compiler.core.interpreter.eval.{eval_get_error, eval_has_error}
+use compiler.core.interpreter.value.{val_get_int}
+
+fn run_core_int(source: text, path: text) -> i64:
+    val result = core_interpret(source, path)
+    if eval_has_error() or result < 0:
+        print "core_interpret error ({path}): {eval_get_error()}"
+        return -9999991
+    val_get_int(result)
+
+fn check_parse_failed(source: text) -> bool:
+    reset_all_pools()
+    ast_reset()
+    parse_module_silent_checked(source, "testdata/mut_pattern_paren_lambda.spl")
+
+fn lower_to_hir_and_errors(source: text) -> (HirModule, text):
+    val file = "testdata/mut_pattern_paren_lambda.spl"
+    val parsed = parse_full_frontend(source, file, "mut_pattern_paren_lambda", Logger(level: 0))
+    if parser_has_errors():
+        var perrs = "PARSE:"
+        for e in parser_get_errors():
+            perrs = perrs + e + "\n"
+        var empty_lowering = HirLowering.with_filename(file)
+        return (empty_lowering.lower_module(parsed), perrs)
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir: HirModule = hir_lowering.lower_module(parsed)
+    var errs = ""
+    for e in hir_lowering.errors:
+        errs = errs + e.message + "\n"
+    (hir, errs)
+
+fn find_symbol_mutability(hir: HirModule, target_name: text) -> i64:
+    # Returns 1 if mutable, 0 if immutable, -1 if not found.
+    for _, sym in hir.symbols.symbols:
+        if sym.name == target_name:
+            if sym.is_mutable:
+                return 1
+            return 0
+    -1
+
+describe "parenthesized backslash lambdas":
+    it "parses and lowers zero-param, single-param, and multi-param paren lambdas":
+        val src = """fn use_lambdas() -> i64:
+    val f0 = \(): 7
+    val f1 = \(frame): frame + 1
+    val f2 = \(a, b): a + b
+    val f3 = \(a, _): a
+    f0() + f1(2) + f2(3, 4) + f3(5, 9)
+"""
+        expect(check_parse_failed(src)).to_equal(false)
+        val (_, errs) = lower_to_hir_and_errors(src)
+        expect(errs).to_equal("")
+
+    it "parses and lowers block-bodied paren lambdas and call-nested paren lambdas":
+        val src = """fn apply2(f: fn(i64, i64) -> i64, x: i64, y: i64) -> i64:
+    f(x, y)
+
+fn run0(f: fn() -> i64) -> i64:
+    f()
+
+fn test_nested() -> i64:
+    val a = apply2(\(x, y): x + y, 10, 20)
+    val b = run0(\():
+        val k = 7
+        k + 5
+    )
+    a + b
+"""
+        expect(check_parse_failed(src)).to_equal(false)
+        val (_, errs) = lower_to_hir_and_errors(src)
+        expect(errs).to_equal("")
+
+    it "rejects malformed parenthesized backslash lambdas":
+        expect(check_parse_failed("fn f():\n    val g = \\(a, ): a\n")).to_equal(true)
+        expect(check_parse_failed("fn f():\n    val g = \\(123): 1\n")).to_equal(true)
+        expect(check_parse_failed("fn f():\n    val g = \\(a b): a\n")).to_equal(true)
+        expect(check_parse_failed("fn f():\n    val g = \\(a, b: a + b\n")).to_equal(true)
+
+describe "mut bindings inside constructor and tuple patterns":
+    it "parses and lowers Some(mut x) in match with reassignment":
+        val src = """fn inc_opt(opt: i64?) -> i64:
+    match opt:
+        case Some(mut x):
+            x = x + 1
+            return x
+        case None:
+            return 0
+"""
+        expect(check_parse_failed(src)).to_equal(false)
+        val (hir, errs) = lower_to_hir_and_errors(src)
+        expect(errs).to_equal("")
+        expect(find_symbol_mutability(hir, "x")).to_equal(1)
+
+    it "parses and lowers Ok(mut stream) in match, if val, elif val, and while val with me method call":
+        val src = """class FakeStream:
+    closed: bool
+    me close():
+        self.closed = true
+
+fn accept_once(res: Result<FakeStream, text>) -> bool:
+    match res:
+        Ok(mut stream):
+            stream.close()
+            return stream.closed
+        Err(_):
+            return false
+
+fn accept_if_val(res: Result<FakeStream, text>, fallback: Result<FakeStream, text>) -> bool:
+    if val Ok(mut s1) = res:
+        s1.close()
+        return s1.closed
+    elif val Ok(mut s2) = fallback:
+        s2.close()
+        return s2.closed
+    false
+
+fn drain_while_val(first: FakeStream?) -> i64:
+    var cur: FakeStream? = first
+    var n = 0
+    while val Some(mut item) = cur:
+        item.close()
+        n = n + 1
+        cur = None
+    n
+"""
+        expect(check_parse_failed(src)).to_equal(false)
+        val (hir, errs) = lower_to_hir_and_errors(src)
+        expect(errs).to_equal("")
+        expect(find_symbol_mutability(hir, "stream")).to_equal(1)
+        expect(find_symbol_mutability(hir, "s1")).to_equal(1)
+        expect(find_symbol_mutability(hir, "s2")).to_equal(1)
+        expect(find_symbol_mutability(hir, "item")).to_equal(1)
+
+    it "preserves mixed mutability in Pair(mut a, b) and tuple patterns (mut p, q)":
+        val src = """enum Pair:
+    Mk(i64, i64)
+
+fn mix_pair(v: Pair) -> i64:
+    match v:
+        | Pair.Mk(mut a, b) ->
+            a = a + b
+            a
+
+fn mix_tuple(t: (i64, i64)) -> i64:
+    match t:
+        case (mut p, q):
+            p = p + q
+            return p
+"""
+        expect(check_parse_failed(src)).to_equal(false)
+        val (hir, errs) = lower_to_hir_and_errors(src)
+        expect(errs).to_equal("")
+        expect(find_symbol_mutability(hir, "a")).to_equal(1)
+        expect(find_symbol_mutability(hir, "b")).to_equal(0)
+        expect(find_symbol_mutability(hir, "p")).to_equal(1)
+        expect(find_symbol_mutability(hir, "q")).to_equal(0)
+
+    it "parses and lowers expression-position if val Some(mut x)":
+        val src = """fn expr_if_val(opt: i64?) -> i64:
+    val out = if val Some(mut v) = opt:
+        v = v + 10
+        v
+    else:
+        0
+    out
+"""
+        expect(check_parse_failed(src)).to_equal(false)
+        val (hir, errs) = lower_to_hir_and_errors(src)
+        expect(errs).to_equal("")
+        expect(find_symbol_mutability(hir, "v")).to_equal(1)
+
+    it "keeps bare mut as an ordinary identifier when no binding name follows":
+        val src = """fn bare_mut(opt: i64?) -> i64:
+    match opt:
+        case Some(mut):
+            return mut
+        case None:
+            return 0
+
+fn bare_mut_guard(n: i64) -> i64:
+    match n:
+        case mut if mut > 0:
+            return mut
+        case _:
+            return 0
+"""
+        expect(check_parse_failed(src)).to_equal(false)
+        val (hir, errs) = lower_to_hir_and_errors(src)
+        expect(errs).to_equal("")
+        expect(find_symbol_mutability(hir, "mut")).to_equal(0)
+
+    it "rejects malformed mut patterns such as Some(mut 123)":
+        expect(check_parse_failed("fn f(opt: i64?):\n    match opt:\n        case Some(mut 123):\n            pass\n        case None:\n            pass\n")).to_equal(true)
+        expect(check_parse_failed("fn f(opt: i64?):\n    if val Some(mut 123) = opt:\n        pass\n")).to_equal(true)
+
+describe "pure-Simple core interpreter execution":
+    it "executes parenthesized backslash lambdas in core_interpret":
+        val src = """fn main() -> i64:
+    val f0 = \(): 7
+    val f1 = \(frame): frame + 1
+    val f2 = \(a, b): a + b
+    val f3 = \():
+        val k = 10
+        k + 2
+    f0() + f1(2) + f2(3, 4) + f3()
+"""
+        expect(run_core_int(src, "testdata/core_paren_lambda.spl")).to_equal(29)
+
+    it "executes Some(mut x) reassignment in match, if val, and multi-iteration while val":
+        val src = """enum Opt:
+    Some(i64)
+    None
+
+fn next_item(items: [i64], idx: i64) -> Opt:
+    if idx < items.len():
+        return Opt.Some(items[idx])
+    Opt.None
+
+fn bump_match(opt: Opt) -> i64:
+    match opt:
+        case Some(mut x):
+            x = x + 5
+            return x
+        case None:
+            return 0
+
+fn bump_if_val(opt: Opt) -> i64:
+    if val Some(mut y) = opt:
+        y = y * 2
+        return y
+    0
+
+fn sum_while_val() -> i64:
+    var items = [10, 20, 30]
+    var idx = 0
+    var acc = 0
+    while val Some(mut cur) = next_item(items, idx):
+        idx = idx + 1
+        cur = cur + 1
+        acc = acc + cur
+    acc
+
+fn main() -> i64:
+    bump_match(Opt.Some(10)) + bump_if_val(Opt.Some(7)) + sum_while_val()
+"""
+        expect(run_core_int(src, "testdata/core_mut_pattern_loops.spl")).to_equal(92)
+
+    it "executes Ok(mut stream) me method call and tuple (mut a, b) destructuring":
+        val src = """class CounterStream:
+    hits: i64
+    me bump(delta: i64):
+        self.hits = self.hits + delta
+
+enum StreamRes:
+    Ok(CounterStream)
+    Err(text)
+
+fn use_ok(res: StreamRes) -> i64:
+    match res:
+        Ok(mut stream):
+            stream.bump(4)
+            stream.bump(6)
+            return stream.hits
+        Err(_):
+            return -1
+
+fn use_tuple(pair: (i64, i64)) -> i64:
+    match pair:
+        case (mut a, b):
+            a = a + b * 2
+            return a
+
+fn main() -> i64:
+    val s = CounterStream(hits: 1)
+    use_ok(StreamRes.Ok(s)) + use_tuple((3, 5))
+"""
+        expect(run_core_int(src, "testdata/core_mut_stream_tuple.spl")).to_equal(24)
