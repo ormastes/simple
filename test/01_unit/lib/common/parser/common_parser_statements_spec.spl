@@ -1,0 +1,269 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# @cover src/lib/common/parser/parser.spl 80%
+# @cover src/lib/common/parser/ast.spl 80%
+"""
+# std.common.parser Statement Gaps
+
+**Bug:** parser_pure_gap_statements_2026_12_11
+**Category:** Library
+**Status:** Implemented
+
+## Overview
+
+Covers `loop`, `with`, `break`/`continue`/`pass`, statement `if`, `match`
+guards, typed/defaulted parameters, `class`/`trait`/`impl` declarations,
+`pub` visibility, `import` keyword form, and `use`/`import` aliases, checking
+both the pure AST and conversion into the interpreter AST.
+"""
+use std.spec.step
+use std.spipe.*
+use std.common.parser.ast.{Expr, Stmt, Param, Field, WithItem, MatchArm, ImportTarget, LetKind, TypeExpr, Literal}
+use std.common.parser.parser.{parse}
+use test.01_unit.app.interpreter.support.ast_convert.{tree_to_module}
+
+fn conv_module(src: text) -> text:
+    match parse(src):
+        case Err(e): "Err({e.message})"
+        case Ok(m):
+            match tree_to_module(m):
+                case Ok(im): "{im}"
+                case Err(msg): "ConvErr({msg})"
+
+describe "std.common.parser loop, with, break, continue and pass":
+    it "parses loop statements with block and inline bodies":
+        # @req REQ-SSPEC-LIB
+        step("loop produces Stmt.Loop and converts to Statement.Loop")
+        match parse("loop:\n    break\n"):
+            case Err(e): fail("unexpected parse error: {e.message}")
+            case Ok(m):
+                match m.statements[0]:
+                    case Stmt.Loop(body):
+                        expect(body.len()).to_equal(1)
+                        match body[0]:
+                            case Stmt.Break: expect(true).to_be(true)
+                            case _: fail("expected Break in loop body")
+                    case _: fail("expected Stmt.Loop")
+        expect(conv_module("loop: pass\n")).to_contain("Loop(")
+        expect(conv_module("loop:\n    break\n")).to_contain("Break")
+
+    it "parses with statements with optional targets and multiple items":
+        # @req REQ-SSPEC-LIB
+        step("with items carry context_expr and optional as-target")
+        match parse("with open(\"a\") as f, lock:\n    pass\n"):
+            case Err(e): fail("unexpected parse error: {e.message}")
+            case Ok(m):
+                match m.statements[0]:
+                    case Stmt.With(items, body):
+                        expect(items.len()).to_equal(2)
+                        match items[0].target:
+                            case Some(t): expect(t).to_equal("f")
+                            case None: fail("expected target f")
+                        expect(items[1].target.is_none()).to_be(true)
+                        expect(body.len()).to_equal(1)
+                    case _: fail("expected Stmt.With")
+        val shown = conv_module("with open(\"a\") as f, lock:\n    pass\n")
+        expect(shown.contains("With(")).to_be(true)
+        expect(shown.contains("target: Option::Some(f)")).to_be(true)
+
+    it "parses continue and pass as standalone statements":
+        # @req REQ-SSPEC-LIB
+        step("continue, break and pass produce dedicated Stmt variants")
+        match parse("fn f():\n    pass\n    continue\n    break\n"):
+            case Err(e): fail("unexpected parse error: {e.message}")
+            case Ok(m):
+                match m.statements[0]:
+                    case Stmt.Function(_, _, _, body):
+                        expect(body.len()).to_equal(3)
+                        match body[0]:
+                            case Stmt.Pass: expect(true).to_be(true)
+                            case _: fail("expected Pass")
+                        match body[1]:
+                            case Stmt.Continue: expect(true).to_be(true)
+                            case _: fail("expected Continue")
+                        match body[2]:
+                            case Stmt.Break: expect(true).to_be(true)
+                            case _: fail("expected Break")
+                    case _: fail("expected Function")
+        expect(conv_module("pass\n")).to_contain("Pass")
+        expect(conv_module("continue\n")).to_contain("Continue")
+
+describe "std.common.parser statement if and match guards":
+    it "parses if/else statement blocks without swallowing following statements":
+        # @req REQ-SSPEC-LIB
+        step("statement if converts to Statement.If and keeps the next statement")
+        val src = "if x:\n    1\nelse:\n    2\nval y = 3\n"
+        match parse(src):
+            case Err(e): fail("unexpected parse error: {e.message}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(2)
+                match m.statements[0]:
+                    case Stmt.If(_, tb, eb):
+                        expect(tb.len()).to_equal(1)
+                        match eb:
+                            case Some(stmts): expect(stmts.len()).to_equal(1)
+                            case None: fail("expected else block")
+                    case _: fail("expected Stmt.If")
+        val shown = conv_module(src)
+        expect(shown.contains("If(")).to_be(true)
+        expect(shown.contains("Let(")).to_be(true)
+
+    it "parses inline if with else as an expression statement and without else as Stmt.If":
+        # @req REQ-SSPEC-LIB
+        step("inline if-else is Expr.If; inline if without else is Stmt.If")
+        match parse("if x: 1 else: 2\nif x: 3\n"):
+            case Err(e): fail("unexpected parse error: {e.message}")
+            case Ok(m):
+                match m.statements[0]:
+                    case Stmt.Expr(Expr.If(_, _, _)): expect(true).to_be(true)
+                    case _: fail("expected Expr.If statement")
+                match m.statements[1]:
+                    case Stmt.If(_, _, eb): expect(eb.is_none()).to_be(true)
+                    case _: fail("expected Stmt.If without else")
+            case _: ()
+
+    it "parses match guards and block bodies into Stmt.Match":
+        # @req REQ-SSPEC-LIB
+        step("guarded arms produce Stmt.Match with guard and block body")
+        match parse("match x:\n    case 1 if x > 0: 10\n    case _:\n        return\n"):
+            case Err(e): fail("unexpected parse error: {e.message}")
+            case Ok(m):
+                match m.statements[0]:
+                    case Stmt.Match(_, arms):
+                        expect(arms.len()).to_equal(2)
+                        expect(arms[0].guard.is_some()).to_be(true)
+                        expect(arms[1].guard.is_none()).to_be(true)
+                    case _: fail("expected Stmt.Match")
+        val shown = conv_module("match x:\n    case 1 if x > 0: 10\n    case _:\n        return\n")
+        expect(shown.contains("Match(")).to_be(true)
+        expect(shown.contains("guard: Option::Some(")).to_be(true)
+        expect(shown.contains("Return(Option::None)")).to_be(true)
+
+describe "std.common.parser typed/defaulted params, class, trait and impl":
+    it "keeps plain params on Stmt.Function and uses Stmt.FunctionTyped for typed or defaulted params":
+        # @req REQ-SSPEC-LIB
+        step("typed and defaulted parameters preserve type and default expressions")
+        match parse("fn plain(a, b): a\nfn typed(a: i64, b: text = \"hi\", c = 1) -> i64:\n    a\n"):
+            case Err(e): fail("unexpected parse error: {e.message}")
+            case Ok(m):
+                match m.statements[0]:
+                    case Stmt.Function(_, params, _, _): expect(params.len()).to_equal(2)
+                    case _: fail("expected Stmt.Function for plain params")
+                match m.statements[1]:
+                    case Stmt.FunctionTyped(name, params, _, _):
+                        expect(name).to_equal("typed")
+                        expect(params.len()).to_equal(3)
+                        expect(params[0].name).to_equal("a")
+                        expect(params[0].type_expr.is_some()).to_be(true)
+                        expect(params[0].default_value.is_none()).to_be(true)
+                        expect(params[1].default_value.is_some()).to_be(true)
+                        expect(params[2].type_expr.is_none()).to_be(true)
+                        expect(params[2].default_value.is_some()).to_be(true)
+                    case _: fail("expected Stmt.FunctionTyped")
+        val shown = conv_module("fn typed(a: i64, b: text = \"hi\", c = 1) -> i64:\n    a\n")
+        expect(shown.contains("type_annotation: Option::Some(i64)")).to_be(true)
+        expect(shown.contains("default_value: Option::Some(")).to_be(true)
+
+    it "parses trait signatures and default methods":
+        # @req REQ-SSPEC-LIB
+        step("trait holds bodiless FunctionSignature and default Function members")
+        match parse("trait Render:\n    fn draw()\n    fn area() -> i64:\n        0\n"):
+            case Err(e): fail("unexpected parse error: {e.message}")
+            case Ok(m):
+                match m.statements[0]:
+                    case Stmt.Trait(name, members):
+                        expect(name).to_equal("Render")
+                        expect(members.len()).to_equal(2)
+                        match members[0]:
+                            case Stmt.FunctionSignature(mname, _, _): expect(mname).to_equal("draw")
+                            case _: fail("expected FunctionSignature")
+                        match members[1]:
+                            case Stmt.Function(mname, _, _, _): expect(mname).to_equal("area")
+                            case _: fail("expected default Function method")
+                    case _: fail("expected Stmt.Trait")
+        expect(conv_module("trait Render:\n    fn draw()\n")).to_contain("TraitDef(")
+
+    it "parses inherent and trait impl blocks":
+        # @req REQ-SSPEC-LIB
+        step("impl Type and impl Trait for Type map to Stmt.Impl and Statement.ImplDef")
+        match parse("impl Widget:\n    fn get(): 1\nimpl Render for Widget:\n    fn draw(): 1\n"):
+            case Err(e): fail("unexpected parse error: {e.message}")
+            case Ok(m):
+                match m.statements[0]:
+                    case Stmt.Impl(tname, tr, methods):
+                        expect(tname).to_equal("Widget")
+                        expect(tr.is_none()).to_be(true)
+                        expect(methods.len()).to_equal(1)
+                    case _: fail("expected inherent Stmt.Impl")
+                match m.statements[1]:
+                    case Stmt.Impl(tname, tr, _):
+                        expect(tname).to_equal("Widget")
+                        match tr:
+                            case Some(t): expect(t).to_equal("Render")
+                            case None: fail("expected Render trait")
+                    case _: fail("expected trait Stmt.Impl")
+        expect(conv_module("impl Render for Widget:\n    fn draw(): 1\n")).to_contain("ImplDef(")
+
+    it "parses class fields with defaults and methods":
+        # @req REQ-SSPEC-LIB
+        step("class holds Field entries and method statements")
+        val src = "class Counter:\n    count: i64 = 0\n    label: text\n    pub fn inc(self) -> i64:\n        self.count + 1\n"
+        match parse(src):
+            case Err(e): fail("unexpected parse error: {e.message}")
+            case Ok(m):
+                match m.statements[0]:
+                    case Stmt.Class(name, fields, methods):
+                        expect(name).to_equal("Counter")
+                        expect(fields.len()).to_equal(2)
+                        expect(fields[0].name).to_equal("count")
+                        expect(fields[0].default_value.is_some()).to_be(true)
+                        expect(fields[1].default_value.is_none()).to_be(true)
+                        expect(methods.len()).to_equal(1)
+                        match methods[0]:
+                            case Stmt.Public(_): expect(true).to_be(true)
+                            case _: fail("expected pub method")
+                    case _: fail("expected Stmt.Class")
+        val shown = conv_module(src)
+        expect(shown.contains("ClassDef(")).to_be(true)
+        expect(shown.contains("name: inc")).to_be(true)
+
+describe "std.common.parser pub visibility and import aliases":
+    it "wraps pub and pub(scope) declarations in Stmt.Public and rejects pub expressions":
+        # @req REQ-SSPEC-LIB
+        step("pub wraps declarations and rejects non-declarations")
+        match parse("pub val x = 1\npub(crate) struct S:\n    x: i64\n"):
+            case Err(e): fail("unexpected parse error: {e.message}")
+            case Ok(m):
+                match m.statements[0]:
+                    case Stmt.Public(Stmt.Let(LetKind.Val, name, _, _)): expect(name).to_equal("x")
+                    case _: fail("expected Stmt.Public(Stmt.Let)")
+                match m.statements[1]:
+                    case Stmt.Public(Stmt.Struct(name, _)): expect(name).to_equal("S")
+                    case _: fail("expected Stmt.Public(Stmt.Struct)")
+        expect(conv_module("pub 1")).to_equal("Err(`pub` must precede a declaration)")
+
+    it "parses import keyword, module aliases and item aliases":
+        # @req REQ-SSPEC-LIB
+        step("import alpha, use m as x and use m.{{a as b}} convert to Module.imports")
+        match parse("import alpha\nuse m as x\nimport a.b as c\nuse m.{{a as b}}\nuse m.*\n"):
+            case Err(e): fail("unexpected parse error: {e.message} at {e.line.value}:{e.column.value}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(5)
+                match tree_to_module(m):
+                    case Ok(im):
+                        expect(im.imports.len()).to_equal(5)
+                        expect(im.imports[0].path).to_equal("alpha")
+                        expect(im.imports[0].alias.is_none()).to_be(true)
+                        expect(im.imports[1].path).to_equal("m")
+                        match im.imports[1].alias:
+                            case Some(a): expect(a).to_equal("x")
+                            case None: fail("expected alias x")
+                        expect(im.imports[2].path).to_equal("a.b")
+                        match im.imports[3].alias:
+                            case Some(a): expect(a).to_equal("b")
+                            case None: fail("expected alias b")
+                        expect(im.imports[4].names).to_equal(["*"])
+                    case Err(msg): fail("conversion failed: {msg}")
+            case _: ()

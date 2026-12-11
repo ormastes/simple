@@ -84,16 +84,21 @@ describe "parser facade compatibility (std.common.parser)":
                 expect(e.message).to_equal("Expected expression")
                 expect(e.line.value).to_equal(1)
                 expect(e.column.value).to_equal(4)
-        # Tuple literals are a gap case pinned red in ast_convert_expr_spec
-        # (parser_pure_gap_expressions_2026_12_11); not duplicated here.
-        # GAP expressions (parser_pure_gap_expressions_2026_12_11): no postfix `?`,
-        # so `x?` fails at the `?` token.
+        # Postfix `?` is a Try expression (parser_pure_gap_expressions_2026_12_11).
         match parse("x?"):
-            case Ok(m): fail("expected parse error for trailing '?', got {m.statements}")
+            case Err(e): fail("unexpected parse error for 'x?': {e.message}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(1)
+                match m.statements[0]:
+                    case Stmt.Expr(Expr.Try(Expr.Identifier(name))): expect(name).to_equal("x")
+                    case _: fail("expected Try(Identifier(x)) for 'x?'")
+        # An unmatched closing delimiter fails at its own position.
+        match parse("x )"):
+            case Ok(m): fail("expected parse error for 'x )', got {m.statements}")
             case Err(e):
                 expect(e.message).to_equal("Expected expression")
                 expect(e.line.value).to_equal(1)
-                expect(e.column.value).to_equal(2)
+                expect(e.column.value).to_equal(3)
 
     # old: root lookup and source text through the canonical tree owner
     it "exposes the module root and its single statement":
@@ -168,9 +173,8 @@ describe "parser facade compatibility (std.common.parser)":
                             expect(names.len()).to_equal(0)
                         case _: fail("expected import statement alpha, got {m.statements}")
 
-    # RED (parser_pure_gap_statements_2026_12_11: pub visibility;
-    # std.common.parser rejects `pub` with an explicit ParseError because Stmt
-    # has no visibility slot; std_common_parser_lexer_operator_let_defects_2026-12-11).
+    # parser_pure_gap_statements_2026_12_11: `pub` wraps the declaration in
+    # Stmt.Public so the inner Stmt.Function keeps its 4-field shape.
     it "parses pub fn as a single function statement":
         match parse("pub fn visible():\n    1\n"):
             case Err(e): fail("parse error: {e.message} at {e.line.value}:{e.column.value}")
@@ -178,8 +182,11 @@ describe "parser facade compatibility (std.common.parser)":
                 expect(m.statements.len()).to_equal(1)
                 if m.statements.len() == 1:
                     match m.statements[0]:
-                        case Stmt.Function(name, _, _, _): expect(name).to_equal("visible")
-                        case _: fail("expected function statement visible, got {m.statements}")
+                        case Stmt.Public(inner):
+                            match inner:
+                                case Stmt.Function(name, _, _, _): expect(name).to_equal("visible")
+                                case _: fail("expected function statement inside Stmt.Public, got {inner}")
+                        case _: fail("expected Stmt.Public function statement visible, got {m.statements}")
 
     # RED (parser_pure_gap_statements_2026_12_11): no class declaration; the
     # enum AST has no class variant yet, so assert one non-expression statement.
@@ -279,7 +286,7 @@ describe "parser facade compatibility (std.common.parser)":
 
     # std_common_parser_defects_2026_12_11: parse_expr rejects trailing tokens.
     it "rejects trailing tokens in parse_expr":
-        for src in ["1 2", "1 + 2 3", "x?"]:
+        for src in ["1 2", "1 + 2 3"]:
             match parse_expr(src):
                 case Ok(e): fail("expected trailing-token error for {src}, got {e}")
                 case Err(e):

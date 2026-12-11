@@ -4,7 +4,7 @@
 # for the Parser class via an impl block.
 
 use std.parser.lexer (Token, TokenKind)
-use std.parser.ast (Expr, Stmt, Pattern, TypeExpr, BinOp, UnaryOp, Literal)
+use std.parser.ast (Expr, Stmt, Pattern, TypeExpr, BinOp, UnaryOp, Literal, MatchArm)
 use lib.common.parser.parser.{Parser, ParseError, parse_expr}
 
 impl Parser:
@@ -114,7 +114,7 @@ impl Parser:
                 Err(e)
 
     me parse_comparison() -> Result<Expr, ParseError>:
-        match self.parse_bitwise_or():
+        match self.parse_range():
             case Ok(left):
                 var current = left
                 while self.check("<") or self.check(">") or self.check("<=") or self.check(">="):
@@ -125,12 +125,29 @@ impl Parser:
                         case TokenKind.Operator("<="): BinOp.LtEq
                         case TokenKind.Operator(">="): BinOp.GtEq
                         case _: BinOp.Lt
-                    match self.parse_bitwise_or():
+                    match self.parse_range():
                         case Ok(right):
                             current = Expr.Binary(op, current, right)
                         case Err(e):
                             return Err(e)
                 Ok(current)
+            case Err(e):
+                Err(e)
+
+    me parse_range() -> Result<Expr, ParseError>:
+        match self.parse_bitwise_or():
+            case Ok(left):
+                if self.check("..") or self.check("..="):
+                    val op = if self.consume_operator("..="): BinOp.RangeInclusive else: BinOp.Range
+                    if op == BinOp.Range:
+                        self.advance()
+                    match self.parse_bitwise_or():
+                        case Ok(right):
+                            Ok(Expr.Binary(op, left, right))
+                        case Err(e):
+                            Err(e)
+                else:
+                    Ok(left)
             case Err(e):
                 Err(e)
 
@@ -253,13 +270,39 @@ impl Parser:
                 Err(e)
 
     me parse_unary() -> Result<Expr, ParseError>:
-        if self.check("-") or self.check("!") or self.check("~"):
+        if self.check("await"):
+            self.advance()
+            match self.parse_unary():
+                case Ok(inner):
+                    Ok(Expr.Await(inner))
+                case Err(e):
+                    Err(e)
+        else if self.check("-") or self.check("!") or self.check("~") or self.check("not") or self.check("&") or self.check("*"):
             val op_token = self.advance()
             val op = match op_token.kind:
                 case TokenKind.Operator("-"): UnaryOp.Neg
                 case TokenKind.Operator("!"): UnaryOp.Not
                 case TokenKind.Operator("~"): UnaryOp.BitNot
+                case TokenKind.Operator("&"): UnaryOp.Ref
+                case TokenKind.Operator("*"): UnaryOp.Deref
+                case TokenKind.Keyword("not"): UnaryOp.Not
                 case _: UnaryOp.Neg
+
+            # `-9223372036854775808` is the one i64 literal whose magnitude
+            # exceeds i64 max; fold it after applying unary minus. Smaller
+            # magnitudes keep the Unary(Neg, Literal) shape.
+            if op == UnaryOp.Neg:
+                match self.peek().kind:
+                    case TokenKind.Number(n):
+                        match number_literal(n):
+                            case Err(_):
+                                match negative_integer_literal(n):
+                                    case Some(lit):
+                                        self.advance()
+                                        return Ok(Expr.Literal(lit))
+                                    case None: ()
+                            case Ok(_): ()
+                    case _: ()
 
             match self.parse_unary():
                 case Ok(right):
@@ -326,6 +369,11 @@ impl Parser:
                             case Err(e): return Err(e)
                     case Err(e):
                         return Err(e)
+
+            # Try operator: expr?
+            elif self.check("?"):
+                self.advance()
+                current = Expr.Try(current)
             else:
                 break
 
@@ -435,19 +483,81 @@ impl Parser:
                 self.advance()
                 Ok(Expr.Literal(Literal.Bool(false)))
 
+            case TokenKind.Keyword("nil"):
+                self.advance()
+                Ok(Expr.Literal(Literal.Nil))
+
+            case TokenKind.Char(c):
+                self.advance()
+                Ok(Expr.Literal(Literal.Char(c)))
+
             case TokenKind.Identifier(name):
                 self.advance()
                 Ok(Expr.Identifier(name))
 
             case TokenKind.Operator("("):
                 self.advance()
+                if self.check(")"):
+                    return Err(ParseError(
+                        message: "Expected expression",
+                        line: token.line,
+                        column: token.column
+                    ))
                 match self.parse_expression():
-                    case Ok(expr):
+                    case Ok(first):
+                        if not self.consume_operator(","):
+                            match self.expect_operator(")"):
+                                case Ok(_): return Ok(first)
+                                case Err(e): return Err(e)
+                        var items: [Expr] = [first]
+                        while not self.check(")") and not self.is_at_end():
+                            match self.parse_expression():
+                                case Ok(item):
+                                    items.push(item)
+                                case Err(e):
+                                    return Err(e)
+                            if not self.check(")"):
+                                match self.expect_operator(","):
+                                    case Err(e): return Err(e)
+                                    case Ok(_): ()
                         match self.expect_operator(")"):
-                            case Ok(_): Ok(expr)
+                            case Ok(_): Ok(Expr.Tuple(items))
                             case Err(e): Err(e)
                     case Err(e):
                         Err(e)
+
+            case TokenKind.Operator("{"):
+                self.advance()
+                var entries: [(Expr, Expr)] = []
+                if self.consume_operator("}"):
+                    return Ok(Expr.Dict(entries))
+                while true:
+                    match self.parse_expression():
+                        case Ok(key):
+                            match self.expect_operator(":"):
+                                case Err(e): return Err(e)
+                                case Ok(_): ()
+                            match self.parse_expression():
+                                case Ok(value):
+                                    entries.push((key, value))
+                                case Err(e):
+                                    return Err(e)
+                        case Err(e):
+                            return Err(e)
+                    if self.consume_operator("}"):
+                        break
+                    match self.expect_operator(","):
+                        case Err(e): return Err(e)
+                        case Ok(_): ()
+                    if self.consume_operator("}"):
+                        break
+                Ok(Expr.Dict(entries))
+
+            case TokenKind.Keyword("if"):
+                self.parse_if_expression()
+
+            case TokenKind.Keyword("match"):
+                self.parse_match_expression()
 
             case TokenKind.Operator("["):
                 self.advance()
@@ -503,6 +613,222 @@ impl Parser:
             case _:
                 Err(ParseError(
                     message: "Expected expression",
+                    line: token.line,
+                    column: token.column
+                ))
+
+    me parse_if_expression() -> Result<Expr, ParseError>:
+        self.advance()  # consume `if`
+        match self.parse_expression():
+            case Ok(cond):
+                match self.expect_operator(":"):
+                    case Err(e): return Err(e)
+                    case Ok(_): ()
+                match self.parse_branch_expr():
+                    case Ok(then_expr):
+                        while self.match_token(TokenKind.Newline):
+                            ()
+                        if not self.consume_keyword("else"):
+                            return Err(ParseError(
+                                message: "Expected 'else' in if expression",
+                                line: self.peek().line,
+                                column: self.peek().column
+                            ))
+                        match self.expect_operator(":"):
+                            case Err(e): return Err(e)
+                            case Ok(_): ()
+                        match self.parse_branch_expr():
+                            case Ok(else_expr):
+                                Ok(Expr.If(cond, then_expr, else_expr))
+                            case Err(e):
+                                Err(e)
+                    case Err(e):
+                        Err(e)
+            case Err(e):
+                Err(e)
+
+    # An inline expression, or an indented block (unwrapped when it holds a
+    # single expression statement).
+    me parse_branch_expr() -> Result<Expr, ParseError>:
+        if self.at_newline_or_end():
+            match self.parse_block():
+                case Ok(stmts):
+                    if stmts.len() == 1:
+                        match stmts[0]:
+                            case Stmt.Expr(e): return Ok(e)
+                            case _: ()
+                    Ok(Expr.Block(stmts))
+                case Err(e):
+                    Err(e)
+        else:
+            self.parse_expression()
+
+    me parse_match_expression() -> Result<Expr, ParseError>:
+        self.advance()  # consume `match`
+        match self.parse_expression():
+            case Ok(value):
+                match self.expect_operator(":"):
+                    case Err(e): return Err(e)
+                    case Ok(_): ()
+                while self.match_token(TokenKind.Newline):
+                    ()
+                if not self.match_token(TokenKind.Indent):
+                    return Err(ParseError(
+                        message: "Expected indented match body",
+                        line: self.peek().line,
+                        column: self.peek().column
+                    ))
+                var arms: [MatchArm] = []
+                while not self.is_at_end():
+                    while self.match_token(TokenKind.Newline):
+                        ()
+                    if self.match_token(TokenKind.Dedent):
+                        break
+                    if self.is_at_end():
+                        break
+                    if not self.consume_keyword("case"):
+                        return Err(ParseError(
+                            message: "Expected 'case' in match body",
+                            line: self.peek().line,
+                            column: self.peek().column
+                        ))
+                    match self.parse_pattern():
+                        case Ok(pat):
+                            var guard: Expr? = None
+                            if self.consume_keyword("if"):
+                                match self.parse_expression():
+                                    case Ok(g): guard = Some(g)
+                                    case Err(e): return Err(e)
+                            match self.expect_operator(":"):
+                                case Err(e): return Err(e)
+                                case Ok(_): ()
+                            match self.parse_branch_expr():
+                                case Ok(body):
+                                    arms.push(MatchArm(pattern: pat, guard: guard, body: body))
+                                case Err(e):
+                                    return Err(e)
+                        case Err(e):
+                            return Err(e)
+                if arms.len() == 0:
+                    return Err(ParseError(
+                        message: "Expected at least one case in match body",
+                        line: self.peek().line,
+                        column: self.peek().column
+                    ))
+                Ok(Expr.Match(value, arms))
+            case Err(e):
+                Err(e)
+
+    me parse_constructor_tail(name: text) -> Result<Pattern, ParseError>:
+        var args: [Pattern] = []
+        if self.consume_operator("("):
+            if not self.check(")"):
+                while true:
+                    match self.parse_pattern():
+                        case Ok(p): args.push(p)
+                        case Err(e): return Err(e)
+                    if not self.consume_operator(","):
+                        break
+                    if self.check(")"):
+                        break
+            match self.expect_operator(")"):
+                case Err(e): return Err(e)
+                case Ok(_): ()
+        Ok(Pattern.Constructor(name, args))
+
+    me parse_pattern() -> Result<Pattern, ParseError>:
+        val token = self.peek()
+        match token.kind:
+            case TokenKind.Identifier("_"):
+                self.advance()
+                return Ok(Pattern.Wildcard)
+            case TokenKind.Identifier(name):
+                self.advance()
+                var full_name = name
+                while self.consume_operator("."):
+                    match self.peek().kind:
+                        case TokenKind.Identifier(part):
+                            self.advance()
+                            full_name = full_name + "." + part
+                        case TokenKind.Keyword(k):
+                            self.advance()
+                            full_name = full_name + "." + k
+                        case _:
+                            return Err(ParseError(
+                                message: "Expected name after '.' in pattern",
+                                line: self.peek().line,
+                                column: self.peek().column
+                            ))
+                if self.check("(") or full_name.contains("."):
+                    return self.parse_constructor_tail(full_name)
+                return Ok(Pattern.Identifier(name))
+            case TokenKind.Keyword(k):
+                if k == "Some" or k == "Ok" or k == "Err" or k == "None":
+                    self.advance()
+                    return self.parse_constructor_tail(k)
+                if k == "true":
+                    self.advance()
+                    return Ok(Pattern.Literal(Literal.Bool(true)))
+                if k == "false":
+                    self.advance()
+                    return Ok(Pattern.Literal(Literal.Bool(false)))
+                if k == "nil":
+                    self.advance()
+                    return Ok(Pattern.Literal(Literal.Nil))
+                Err(ParseError(message: "Expected pattern", line: token.line, column: token.column))
+            case TokenKind.Number(_):
+                match self.parse_primary():
+                    case Ok(Expr.Literal(lit)): return Ok(Pattern.Literal(lit))
+                    case Ok(_): return Err(ParseError(message: "Expected literal pattern", line: token.line, column: token.column))
+                    case Err(e): return Err(e)
+            case TokenKind.Char(c):
+                self.advance()
+                return Ok(Pattern.Literal(Literal.Char(c)))
+            case TokenKind.String(s):
+                self.advance()
+                return Ok(Pattern.Literal(Literal.String(s)))
+            case TokenKind.Operator("-"):
+                self.advance()
+                val num_tok = self.peek()
+                match num_tok.kind:
+                    case TokenKind.Number(n):
+                        self.advance()
+                        match number_literal(n):
+                            case Ok(Literal.Int(v)):
+                                return Ok(Pattern.Literal(Literal.Int(-v)))
+                            case Ok(_):
+                                return Err(ParseError(message: "Expected integer literal after '-' in pattern", line: num_tok.line, column: num_tok.column))
+                            case Err(_):
+                                match negative_integer_literal(n):
+                                    case Some(lit):
+                                        return Ok(Pattern.Literal(lit))
+                                    case None:
+                                        return Err(ParseError(message: "integer literal out of range: {n}", line: num_tok.line, column: num_tok.column))
+                    case _:
+                        return Err(ParseError(message: "Expected integer literal after '-' in pattern", line: num_tok.line, column: num_tok.column))
+            case TokenKind.Operator("("):
+                self.advance()
+                var items: [Pattern] = []
+                if self.check(")"):
+                    self.advance()
+                    return Ok(Pattern.Tuple(items))
+                while true:
+                    match self.parse_pattern():
+                        case Ok(p): items.push(p)
+                        case Err(e): return Err(e)
+                    if not self.consume_operator(","):
+                        break
+                    if self.check(")"):
+                        break
+                match self.expect_operator(")"):
+                    case Err(e): return Err(e)
+                    case Ok(_): ()
+                if items.len() == 1:
+                    return Ok(items[0])
+                return Ok(Pattern.Tuple(items))
+            case _:
+                Err(ParseError(
+                    message: "Expected pattern",
                     line: token.line,
                     column: token.column
                 ))
@@ -690,14 +1016,24 @@ impl Parser:
                 ))
 
 # Convert a lexer Number token's raw text into a literal value. `_`
-# separators are dropped; 0x / 0b / 0o use their radix; a `.` or an
-# exponent makes a Float (stored as its cleaned text); anything that does
-# not fit an i64 is an error, never a wrapped or default value.
+# separators are dropped; 0x / 0b / 0o (case-insensitive) use their radix;
+# a `.` or an exponent makes a Float (stored as its cleaned text); anything
+# that does not fit an i64 is an error, never a wrapped or default value.
+# `negative` permits exactly 2^63 so unary minus can form i64::MIN.
 fn number_literal(raw: text) -> Result<Literal, text>:
+    integer_literal(raw, false)
+
+fn negative_integer_literal(raw: text) -> Literal?:
+    match integer_literal(raw, true):
+        case Ok(lit): Some(lit)
+        case Err(_): None
+
+fn integer_literal(raw: text, negative: bool) -> Result<Literal, text>:
     val digits = raw.replace("_", "")
     val prefix = if digits.len() > 1: digits[0:2] else: ""
-    if prefix == "0x" or prefix == "0b" or prefix == "0o":
-        val radix = if prefix == "0x": 16 else: (if prefix == "0b": 2 else: 8)
+    if prefix == "0x" or prefix == "0X" or prefix == "0b" or prefix == "0B" or prefix == "0o" or prefix == "0O":
+        val lower_prefix = if prefix == "0X": "0x" else: (if prefix == "0B": "0b" else: (if prefix == "0O": "0o" else: prefix))
+        val radix = if lower_prefix == "0x": 16 else: (if lower_prefix == "0b": 2 else: 8)
         val max_i64 = 9223372036854775807
         var value = 0
         var i = 2
@@ -706,12 +1042,18 @@ fn number_literal(raw: text) -> Result<Literal, text>:
             if d < 0 or d >= radix:
                 return Err("invalid digit in integer literal: {raw}")
             if value > (max_i64 - d) / radix:
+                # The magnitude 2^63 is exactly one step past the i64 max
+                # check on the final digit; only unary minus can use it.
+                if negative and i == digits.len() - 1 and value == (max_i64 - d) / radix + 1:
+                    return Ok(Literal.Int(-9223372036854775807 - 1))
                 return Err("integer literal out of range: {raw}")
             value = value * radix + d
             i = i + 1
         return Ok(Literal.Int(value))
     if digits.contains(".") or digits.contains("e") or digits.contains("E"):
         return Ok(Literal.Float(digits))
+    if negative and digits == "9223372036854775808":
+        return Ok(Literal.Int(-9223372036854775807 - 1))
     match digits.to_int():
         case Some(v):
             Ok(Literal.Int(v))
