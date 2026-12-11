@@ -10,6 +10,9 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 uname() { printf 'Linux\n'; }
 triple=aarch64-unknown-linux-gnu
 stage2_slim_single_shape normal slim "$triple" 1 1 1 0 || fail "canonical shape"
+SIMPLE_LIB_UNITS_ACTIVATE=1 stage2_slim_single_shape normal slim "$triple" 1 1 1 0 || fail "standard guest activation"
+if SIMPLE_LIB_UNITS_ACTIVATE=yes stage2_slim_single_shape normal slim "$triple" 1 1 1 0; then fail "malformed activation"; fi
+if SIMPLE_LIB_UNITS_ACTIVATE=1 SIMPLE_COMPILER_APP_UNITS_ACTIVATE=1 stage2_slim_single_shape normal slim "$triple" 1 1 1 0; then fail "experimental activation"; fi
 for bad in "full full $triple 1 1 1 0" "normal slim $triple 2 1 1 0" "normal slim $triple 1 2 1 0" \
   "normal slim $triple 1 1 2 0" "normal slim $triple 1 1 1 1" "normal slim aarch64-apple-darwin 1 1 1 0"; do
   # The strings above are literal test vectors.
@@ -30,12 +33,30 @@ if stage2_verification_rss_export 1 . normal slim "$triple"; then fail "over-bud
 BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE=/scope
 stage2_slim_kernel_snapshot() { cat "$tmp/snapshot"; }
 echo '8192 2 1' >"$tmp/snapshot"
+cat >"$tmp/summary" <<'ROWS'
+kernel_memory_profile=stage2-linux-slim-serial-6g-v1
+kernel_memory_max_bytes=6442450944
+kernel_swap_max_bytes=0
+kernel_verifier_profile=slim
+kernel_tool_build_concurrency=1
+kernel_std_unit_activation=1
+phase=stage2
+strategy=normal
+build_threads=1
+test_workers=1
+test_execution=in-process
+compiler_cli_entry=src/app/cli/_CliMain/main_and_help.spl
+ROWS
 for name in compiler_cli_build test_runner_build compiler_bootstrap_tests interpreter_interpreter_tests loader_interpreter_tests; do
   stage2_slim_measure_task "$name" "$tmp/summary" true || fail "$name"
 done
 stage2_slim_verify_kernel_rows "$tmp/summary" || fail "complete evidence"
-sed '1d' "$tmp/summary" >"$tmp/partial"
+sed '/kernel_task=loader_interpreter_tests/d' "$tmp/summary" >"$tmp/partial"
 if stage2_slim_verify_kernel_rows "$tmp/partial"; then fail "missing evidence"; fi
+for edit in '/kernel_memory_profile=/d' 's/strategy=normal/strategy=full/' 's/build_threads=1/build_threads=4/' 's/test_workers=1/test_workers=2/' 's/kernel_tool_build_concurrency=1/kernel_tool_build_concurrency=2/' 's/kernel_verifier_profile=slim/kernel_verifier_profile=full/' 's/test_execution=in-process/test_execution=delegated-seed/'; do
+  sed "$edit" "$tmp/summary" >"$tmp/wrong-shape"
+  if stage2_slim_verify_kernel_rows "$tmp/wrong-shape"; then fail "mislabelled resource evidence: $edit"; fi
+done
 cat "$tmp/summary" "$tmp/summary" >"$tmp/duplicate"
 if stage2_slim_verify_kernel_rows "$tmp/duplicate"; then fail "duplicate evidence"; fi
 ss_test_oom() { echo '16384 3 2' >"$tmp/snapshot"; }
