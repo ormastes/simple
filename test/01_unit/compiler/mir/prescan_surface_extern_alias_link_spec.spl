@@ -6,14 +6,50 @@ use compiler.common.driver_core_types.{SourceFile}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{Module}
 use compiler.hir.hir_codec.{hir_module_function_keys_in_v1, hir_fn_scalars_with_keys_in_v1}
-use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.hir.hir_types.{HirModule}
 use compiler.mir.mir_lowering.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir._MirLowering.provider_metadata.*
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirOperandKind}
+use compiler.mir.mir_types.{MirConstValue}
 use compiler.driver.driver_surface_call_origin_rows_v1.{surface_call_origin_rows_capture_v1}
+
+val ALIAS_DEP_SRC = "@extern(\"runtime\", \"rt_getpid\")\npub fn pid_alias() -> i64\n\n@extern(\"bare\", \"rt_other\")\npub fn bare_alias() -> i64\n\nextern fn rt_plain() -> i64\n"
+
+fn lower_importing_entry(entry_src: text, dep_src: text, dep_name: text, entry_name: text) -> HirModule:
+    val log = Logger(level: 0)
+    val dep_mod = parse_full_frontend(dep_src, dep_name + ".spl", dep_name, log)
+    val entry_mod = parse_full_frontend(entry_src, entry_name + ".spl", entry_name, log)
+    var mods: Dict<text, Module> = {}
+    mods[dep_name] = dep_mod
+    mods[entry_name] = entry_mod
+    val sources = [
+        SourceFile(path: dep_name + ".spl", content: dep_src, module_name: dep_name),
+        SourceFile(path: entry_name + ".spl", content: entry_src, module_name: entry_name)
+    ]
+    var hl = hirlowering_for_module(entry_name + ".spl", module_surfaces_from_modules(mods, sources).unwrap())
+    val hir = hl.lower_module(entry_mod)
+    expect(hl.errors.len()).to_equal(0)
+    hir
+
+fn mir_caller_targets(mir_mod, caller: text) -> [text]:
+    var targets: [text] = []
+    for fn_val in mir_mod.functions.values():
+        if fn_val.name == caller or fn_val.name.ends_with("." + caller):
+            for block in fn_val.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(target), _):
+                                    targets.push(target)
+                                case _: ()
+                        case _: ()
+    targets
 
 describe "body-less @extern alias prescan and surface link-name propagation (TODO 1138a)":
     it "carries extern_link_name through hir_fn_scalars_with_keys_in_v1 and prescan_one_function_v1":
@@ -74,3 +110,127 @@ describe "body-less @extern alias prescan and surface link-name propagation (TOD
         expect(ml.callable_link_names[alias_key]).to_equal("rt_getpid")
         expect(ml.callable_text_value_abi[alias_key]).to_equal(false)
         expect(ml.callable_link_names[plain_key]).to_equal("rt_direct_plain")
+
+    it "binds an imported alias in MIR when only the closure-module prescan registered the provider":
+        step("Prescan provider via prescan_module_struct_names only, then lower importing MIR with no provider HIR")
+        val dep_name = "dep_prescan_only"
+        val entry_name = "main_prescan_only"
+        val dep_mod = parse_full_frontend(ALIAS_DEP_SRC, dep_name + ".spl", dep_name, Logger(level: 0))
+        var hl = HirLowering.with_filename(dep_name + ".spl")
+        val dep_hir = hl.lower_module(dep_mod)
+        expect(hl.errors.len()).to_equal(0)
+
+        val entry_src = "use " + dep_name + ".\{pid_alias, bare_alias, rt_plain\}\n\nfn main() -> i64:\n    pid_alias() + rt_plain()\n"
+        val entry_hir = lower_importing_entry(entry_src, ALIAS_DEP_SRC, dep_name, entry_name)
+
+        var modules: Dict<text, HirModule> = {}
+        modules[dep_name] = dep_hir
+        var ml = MirLowering.new(entry_hir.symbols)
+        ml.prescan_module_struct_names(modules, dep_name)
+
+        val alias_key = mir_provider_callable_key(dep_name, "pid_alias")
+        val bare_key = mir_provider_callable_key(dep_name, "bare_alias")
+        expect(ml.callable_link_names[alias_key]).to_equal("rt_getpid")
+        expect(ml.callable_link_names[bare_key]).to_equal(dep_name + ".bare_alias")
+
+        val mir = ml.lower_module(entry_hir, [], true)
+        expect(ml.errors.len()).to_equal(0)
+        val targets = mir_caller_targets(mir, "main")
+        expect(targets.contains("rt_getpid")).to_equal(true)
+        expect(targets.contains("rt_plain")).to_equal(true)
+        expect(targets.contains("rt_other")).to_equal(false)
+        for target in targets:
+            expect(target == "pid_alias" or target.ends_with(".pid_alias")).to_equal(false)
+
+    it "keeps a bodied local fn shadowing a glob-imported alias when only the prescan ran":
+        step("Prescan provider only, then lower an importing module whose local bodied fn shadows the alias")
+        val dep_name = "dep_prescan_shadow"
+        val entry_name = "main_prescan_shadow"
+        val dep_mod = parse_full_frontend(ALIAS_DEP_SRC, dep_name + ".spl", dep_name, Logger(level: 0))
+        var hl = HirLowering.with_filename(dep_name + ".spl")
+        val dep_hir = hl.lower_module(dep_mod)
+        expect(hl.errors.len()).to_equal(0)
+
+        val entry_src = "use " + dep_name + ".*\n\nfn pid_alias() -> i64:\n    42\n\nfn main() -> i64:\n    pid_alias()\n"
+        val entry_hir = lower_importing_entry(entry_src, ALIAS_DEP_SRC, dep_name, entry_name)
+
+        var modules: Dict<text, HirModule> = {}
+        modules[dep_name] = dep_hir
+        var ml = MirLowering.new(entry_hir.symbols)
+        ml.prescan_module_struct_names(modules, dep_name)
+        ml.prescan_module_struct_names(modules, entry_name)
+
+        val mir = ml.lower_module(entry_hir, [], true)
+        expect(ml.errors.len()).to_equal(0)
+        val targets = mir_caller_targets(mir, "main")
+        expect(targets.contains("rt_getpid")).to_equal(false)
+        var found_local = false
+        for target in targets:
+            if target == "pid_alias" or target.ends_with(".pid_alias"):
+                found_local = true
+        expect(found_local).to_equal(true)
+
+    it "binds an imported alias in MIR when only surface/TLDR origin rows registered the provider":
+        step("Register provider solely through surface/TLDR rows (no provider HIR) and lower importing MIR")
+        val dep_name = "dep_surface_only"
+        val entry_name = "main_surface_only"
+        val dep_mod = parse_full_frontend(ALIAS_DEP_SRC, dep_name + ".spl", dep_name, Logger(level: 0))
+        var mods: Dict<text, Module> = {}
+        mods[dep_name] = dep_mod
+        val sources = [SourceFile(path: dep_name + ".spl", content: ALIAS_DEP_SRC, module_name: dep_name)]
+        val surfaces = module_surfaces_from_modules(mods, sources).unwrap()
+        val rows = surface_call_origin_rows_capture_v1(surfaces)
+
+        val entry_src = "use " + dep_name + ".\{pid_alias, bare_alias, rt_plain\}\n\nfn main() -> i64:\n    pid_alias() + rt_plain()\n"
+        val entry_hir = lower_importing_entry(entry_src, ALIAS_DEP_SRC, dep_name, entry_name)
+
+        var ml = MirLowering.new(entry_hir.symbols)
+        val added = ml.register_surface_callable_origin_rows_v1(
+            rows.owners, rows.names, rows.externs,
+            rows.methods, rows.statics, rows.unmangled_abis,
+            rows.extern_link_names
+        )
+        expect(added).to_equal(3)
+        expect(ml.callable_link_names[mir_provider_callable_key(dep_name, "pid_alias")]).to_equal("rt_getpid")
+        expect(ml.callable_link_names[mir_provider_callable_key(dep_name, "bare_alias")]).to_equal(dep_name + ".bare_alias")
+
+        val mir = ml.lower_module(entry_hir, [], true)
+        expect(ml.errors.len()).to_equal(0)
+        val targets = mir_caller_targets(mir, "main")
+        expect(targets.contains("rt_getpid")).to_equal(true)
+        expect(targets.contains("rt_plain")).to_equal(true)
+        expect(targets.contains("rt_other")).to_equal(false)
+        for target in targets:
+            expect(target == "pid_alias" or target.ends_with(".pid_alias")).to_equal(false)
+
+    it "registers a surface-only alias through register_surface_callable_origins_v1 and keeps existing rows authoritative":
+        step("Single-owner surface registration resolves the alias and fill-only-absent keeps the first row")
+        val owner = "dep_surface_single"
+        var hl = HirLowering.with_filename(owner + ".spl")
+        val hir = hl.lower_module(parse_full_frontend(ALIAS_DEP_SRC, owner + ".spl", owner, Logger(level: 0)))
+        var ml = MirLowering.new(hir.symbols)
+        val added = ml.register_surface_callable_origins_v1(
+            owner,
+            ["pid_alias", "bare_alias", "rt_plain"],
+            [true, false, true],
+            [false, false, false],
+            [false, false, false],
+            [],
+            ["rt_getpid", "", ""]
+        )
+        expect(added).to_equal(3)
+        expect(ml.callable_link_names[mir_provider_callable_key(owner, "pid_alias")]).to_equal("rt_getpid")
+        expect(ml.callable_link_names[mir_provider_callable_key(owner, "bare_alias")]).to_equal(owner + ".bare_alias")
+        expect(ml.callable_link_names[mir_provider_callable_key(owner, "rt_plain")]).to_equal("rt_plain")
+
+        val again = ml.register_surface_callable_origins_v1(
+            owner,
+            ["pid_alias"],
+            [true],
+            [false],
+            [false],
+            [],
+            ["rt_replaced"]
+        )
+        expect(again).to_equal(0)
+        expect(ml.callable_link_names[mir_provider_callable_key(owner, "pid_alias")]).to_equal("rt_getpid")

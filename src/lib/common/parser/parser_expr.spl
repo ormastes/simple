@@ -736,6 +736,74 @@ impl Parser:
                 case Ok(_): ()
         Ok(Pattern.Constructor(name, args))
 
+    me skip_struct_pattern_layout():
+        while true:
+            if self.match_token(TokenKind.Newline):
+                continue
+            if self.match_token(TokenKind.Indent):
+                continue
+            if self.match_token(TokenKind.Dedent):
+                continue
+            break
+
+    me parse_struct_pattern_tail(name: text) -> Result<Pattern, ParseError>:
+        match self.expect_operator("{"):
+            case Err(e): return Err(e)
+            case Ok(_): ()
+        var fields: [(text, Pattern)] = []
+        var seen_rest = false
+        self.skip_struct_pattern_layout()
+        if not self.check("}"):
+            while true:
+                if self.consume_operator(".."):
+                    if seen_rest:
+                        return Err(ParseError(
+                            message: "Duplicate '..' in struct pattern",
+                            line: self.peek().line,
+                            column: self.peek().column
+                        ))
+                    seen_rest = true
+                    self.skip_struct_pattern_layout()
+                    if not self.check("}") and not self.check(","):
+                        return Err(ParseError(
+                            message: "'..' must be the last entry in a struct pattern",
+                            line: self.peek().line,
+                            column: self.peek().column
+                        ))
+                else:
+                    if seen_rest:
+                        return Err(ParseError(
+                            message: "'..' must be the last entry in a struct pattern",
+                            line: self.peek().line,
+                            column: self.peek().column
+                        ))
+                    val field_token = self.peek()
+                    val field_name = match field_token.kind:
+                        case TokenKind.Identifier(fname):
+                            self.advance()
+                            fname
+                        case _:
+                            return Err(ParseError(
+                                message: "Expected field name in struct pattern",
+                                line: field_token.line,
+                                column: field_token.column
+                            ))
+                    var field_pat: Pattern = Pattern.Identifier(field_name)
+                    if self.consume_operator(":"):
+                        match self.parse_pattern():
+                            case Ok(p): field_pat = p
+                            case Err(e): return Err(e)
+                    fields.push((field_name, field_pat))
+                if not self.consume_operator(","):
+                    break
+                self.skip_struct_pattern_layout()
+                if self.check("}"):
+                    break
+        match self.expect_operator("}"):
+            case Err(e): return Err(e)
+            case Ok(_): ()
+        Ok(Pattern.Struct(name, fields))
+
     me parse_pattern() -> Result<Pattern, ParseError>:
         val token = self.peek()
         match token.kind:
@@ -759,6 +827,8 @@ impl Parser:
                                 line: self.peek().line,
                                 column: self.peek().column
                             ))
+                if self.check("{"):
+                    return self.parse_struct_pattern_tail(full_name)
                 if self.check("(") or full_name.contains("."):
                     return self.parse_constructor_tail(full_name)
                 return Ok(Pattern.Identifier(name))

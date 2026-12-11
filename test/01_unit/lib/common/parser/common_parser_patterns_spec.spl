@@ -1,0 +1,213 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# @cover src/lib/common/parser/parser_expr.spl 80%
+# @cover src/lib/common/parser/ast.spl 80%
+"""
+# std.common.parser Struct Patterns
+
+**Bug:** parser_pure_gap_patterns_2026_12_11
+**Category:** Library
+**Status:** Implemented
+
+## Overview
+
+Covers named-field struct patterns (`Point { x, y: 0, .. }`) in match arms:
+shorthand bindings, explicit subpatterns, qualified names, empty patterns,
+trailing commas, the optional `..` rest marker, multiline layout, nesting
+inside tuples, constructors and structs, and interpreter AST conversion, plus
+fail-closed errors for malformed struct patterns.
+"""
+use std.spec.step
+use std.spipe.*
+use std.common.parser.ast.{Expr, Stmt, Literal, Pattern}
+use std.common.parser.parser.{parse, parse_expr}
+use test.01_unit.app.interpreter.support.ast_convert_expr.{convert_expression}
+use test.01_unit.app.interpreter.support.ast_convert_stmt.{convert_match_statement}
+use test.01_unit.app.interpreter.support.ast_convert_pattern.{convert_pattern}
+
+fn first_arm_pattern(src: text) -> Pattern:
+    match parse_expr(src):
+        case Err(e):
+            fail("unexpected parse error for {src}: {e.message} at {e.line.value}:{e.column.value}")
+            Pattern.Wildcard
+        case Ok(Expr.Match(_, arms)):
+            if arms.len() == 0:
+                fail("expected at least one match arm")
+            arms[0].pattern
+        case Ok(e):
+            fail("expected Expr.Match, got {e}")
+            Pattern.Wildcard
+
+fn expect_field(fields: [(text, Pattern)], index: i64, name: text) -> Pattern:
+    if index >= fields.len():
+        fail("expected field {index} '{name}', only {fields.len()} fields")
+    val (fname, fpat) = fields[index]
+    expect(fname).to_equal(name)
+    fpat
+
+fn conv(src: text) -> text:
+    match parse_expr(src):
+        case Err(e): "Err({e.message})"
+        case Ok(e):
+            match convert_expression(e):
+                case Ok(ie): "{ie}"
+                case Err(msg): "ConvErr({msg})"
+
+describe "std.common.parser struct patterns":
+    it "parses shorthand, explicit, wildcard and rest fields":
+        # @req REQ-SSPEC-LIB
+        step("Point {{ x, y: 0, .. }} binds x and matches y against 0")
+        match first_arm_pattern("match p:\n    case Point {{ x, y }}: x"):
+            case Pattern.Struct(name, fields):
+                expect(name).to_equal("Point")
+                expect(fields.len()).to_equal(2)
+                match expect_field(fields, 0, "x"):
+                    case Pattern.Identifier(n): expect(n).to_equal("x")
+                    case other: fail("expected shorthand identifier x, got {other}")
+                match expect_field(fields, 1, "y"):
+                    case Pattern.Identifier(n): expect(n).to_equal("y")
+                    case other: fail("expected shorthand identifier y, got {other}")
+            case other: fail("expected Struct pattern, got {other}")
+
+        match first_arm_pattern("match p:\n    case Point {{ x, y: 0, .. }}: x"):
+            case Pattern.Struct(name, fields):
+                expect(name).to_equal("Point")
+                expect(fields.len()).to_equal(2)
+                match expect_field(fields, 0, "x"):
+                    case Pattern.Identifier(n): expect(n).to_equal("x")
+                    case other: fail("expected identifier x, got {other}")
+                match expect_field(fields, 1, "y"):
+                    case Pattern.Literal(Literal.Int(v)): expect(v).to_equal(0)
+                    case other: fail("expected literal 0 for y, got {other}")
+            case other: fail("expected Struct pattern with rest, got {other}")
+
+        match first_arm_pattern("match p:\n    case Point {{ x: -1, y: _, .., }}: y"):
+            case Pattern.Struct(name, fields):
+                expect(name).to_equal("Point")
+                expect(fields.len()).to_equal(2)
+                match expect_field(fields, 0, "x"):
+                    case Pattern.Literal(Literal.Int(v)): expect(v).to_equal(-1)
+                    case other: fail("expected literal -1 for x, got {other}")
+                match expect_field(fields, 1, "y"):
+                    case Pattern.Wildcard: expect(true).to_be(true)
+                    case other: fail("expected wildcard for y, got {other}")
+            case other: fail("expected Struct pattern with trailing comma, got {other}")
+
+    it "parses empty, qualified, nested and multiline struct patterns":
+        # @req REQ-SSPEC-LIB
+        step("empty braces, module-qualified names, nested patterns and multiline fields")
+        match first_arm_pattern("match p:\n    case Point {{}}: 0"):
+            case Pattern.Struct(name, fields):
+                expect(name).to_equal("Point")
+                expect(fields.len()).to_equal(0)
+            case other: fail("expected empty Struct pattern, got {other}")
+
+        match first_arm_pattern("match p:\n    case geom.Point {{ x: 1, y }}: y"):
+            case Pattern.Struct(name, fields):
+                expect(name).to_equal("geom.Point")
+                expect(fields.len()).to_equal(2)
+                match expect_field(fields, 0, "x"):
+                    case Pattern.Literal(Literal.Int(v)): expect(v).to_equal(1)
+                    case other: fail("expected literal 1 for x, got {other}")
+            case other: fail("expected qualified Struct pattern, got {other}")
+
+        match first_arm_pattern("match p:\n    case Outer {{ inner: Point {{ x, y: 0, .. }}, tag: \"a\", .. }}: x"):
+            case Pattern.Struct(name, fields):
+                expect(name).to_equal("Outer")
+                expect(fields.len()).to_equal(2)
+                match expect_field(fields, 0, "inner"):
+                    case Pattern.Struct(inner_name, inner_fields):
+                        expect(inner_name).to_equal("Point")
+                        expect(inner_fields.len()).to_equal(2)
+                    case other: fail("expected nested Point pattern, got {other}")
+                match expect_field(fields, 1, "tag"):
+                    case Pattern.Literal(Literal.String(s)): expect(s).to_equal("\"a\"")
+                    case other: fail("expected string literal for tag, got {other}")
+            case other: fail("expected Outer Struct pattern, got {other}")
+
+        match first_arm_pattern("match p:\n    case (Point {{ x, .. }}, Some(Point {{ y: 2, .. }})): x + y"):
+            case Pattern.Tuple(items):
+                expect(items.len()).to_equal(2)
+                match items[0]:
+                    case Pattern.Struct(n, _): expect(n).to_equal("Point")
+                    case other: fail("expected tuple Point pattern, got {other}")
+                match items[1]:
+                    case Pattern.Constructor(cname, cargs):
+                        expect(cname).to_equal("Some")
+                        expect(cargs.len()).to_equal(1)
+                        match cargs[0]:
+                            case Pattern.Struct(n, _): expect(n).to_equal("Point")
+                            case other: fail("expected Some(Point) payload, got {other}")
+                    case other: fail("expected Some constructor, got {other}")
+            case other: fail("expected Tuple pattern, got {other}")
+
+        val multiline = "match p:\n    case Point {{\n        x,\n        y: 0,\n        ..\n    }}: x\n    case _: 0\n"
+        match parse_expr(multiline):
+            case Err(e): fail("unexpected parse error for multiline struct pattern: {e.message}")
+            case Ok(Expr.Match(_, arms)):
+                expect(arms.len()).to_equal(2)
+                match arms[0].pattern:
+                    case Pattern.Struct(name, fields):
+                        expect(name).to_equal("Point")
+                        expect(fields.len()).to_equal(2)
+                    case other: fail("expected multiline Struct pattern, got {other}")
+            case Ok(e): fail("expected Expr.Match, got {e}")
+
+    it "converts struct patterns into the interpreter AST":
+        # @req REQ-SSPEC-LIB
+        step("convert_pattern, match expressions and match statements convert Struct patterns and recurse into field subpatterns")
+        # The seed cannot destructure or debug-format enum struct-variants
+        # (`IPattern.Struct`), so conversion is verified by Ok(_) plus recursive
+        # subpattern error propagation through the struct's field list.
+        match convert_pattern(Pattern.Struct("Point", [("x", Pattern.Identifier("x")), ("y", Pattern.Literal(Literal.Int(0)))])):
+            case Ok(_): expect(true).to_be(true)
+            case Err(msg): fail("struct pattern conversion failed: {msg}")
+
+        match convert_pattern(Pattern.Struct("Outer", [("inner", Pattern.Struct("Point", [("x", Pattern.Identifier("x"))]))])):
+            case Ok(_): expect(true).to_be(true)
+            case Err(msg): fail("nested struct pattern conversion failed: {msg}")
+
+        match convert_pattern(Pattern.Struct("Point", [("bad", Pattern.Literal(Literal.Unit))])):
+            case Ok(_): fail("expected unit-literal subpattern error inside struct pattern")
+            case Err(msg): expect(msg).to_equal("unsupported by interpreter AST: unit literal ()")
+
+        match convert_pattern(Pattern.Struct("Outer", [("inner", Pattern.Struct("Point", [("bad", Pattern.Literal(Literal.Unit))]))])):
+            case Ok(_): fail("expected nested unit-literal subpattern error inside struct pattern")
+            case Err(msg): expect(msg).to_equal("unsupported by interpreter AST: unit literal ()")
+
+        match parse_expr("match p:\n    case Point {{ x, y: 0, .. }}: x"):
+            case Err(e): fail("unexpected parse error: {e.message}")
+            case Ok(e):
+                match convert_expression(e):
+                    case Ok(_): expect(true).to_be(true)
+                    case Err(msg): fail("match expression with struct pattern failed: {msg}")
+
+        val stmt_src = "match p:\n    case Point {{ x, y: 0, .. }}:\n        return x\n    case _:\n        return 0\n"
+        match parse(stmt_src):
+            case Err(e): fail("unexpected statement parse error: {e.message}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(1)
+                match m.statements[0]:
+                    case Stmt.Match(value, arms):
+                        match convert_match_statement(value, arms):
+                            case Ok(_): expect(true).to_be(true)
+                            case Err(msg): fail("match statement with struct pattern failed: {msg}")
+                    case other: fail("expected Stmt.Match, got {other}")
+
+    it "rejects malformed struct patterns":
+        # @req REQ-SSPEC-LIB
+        step("missing subpatterns, bad field names, missing commas, unclosed braces and misplaced '..' fail closed")
+        expect(conv("match p:\n    case Point {{ x: }}: 1")).to_equal("Err(Expected pattern)")
+        expect(conv("match p:\n    case Point {{ 1: x }}: 1")).to_equal("Err(Expected field name in struct pattern)")
+        expect(conv("match p:\n    case Point {{ true: x }}: 1")).to_equal("Err(Expected field name in struct pattern)")
+        expect(conv("match p:\n    case Point {{: 1")).to_equal("Err(Expected field name in struct pattern)")
+        expect(conv("match p:\n    case Point {{ x: 1")).to_equal("Err(Expected '}')")
+        expect(conv("match p:\n    case Point {{ x, y")).to_equal("Err(Expected '}')")
+        expect(conv("match p:\n    case Point {{ x, y,")).to_equal("Err(Expected field name in struct pattern)")
+        expect(conv("match p:\n    case Point {{ x y }}: 1")).to_equal("Err(Expected '}')")
+        expect(conv("match p:\n    case Point {{ .., x }}: 1")).to_equal("Err('..' must be the last entry in a struct pattern)")
+        expect(conv("match p:\n    case Point {{ .. x }}: 1")).to_equal("Err('..' must be the last entry in a struct pattern)")
+        expect(conv("match p:\n    case Point {{ .., .. }}: 1")).to_equal("Err(Duplicate '..' in struct pattern)")
+        expect(conv("match p:\n    case Point {{ x, ..")).to_equal("Err('..' must be the last entry in a struct pattern)")
