@@ -74,7 +74,7 @@ use compiler.core.parser.{par_kind_get, par_text_get, par_line_get, par_col_get}
 use compiler.core.types.{flat_span_new, span_is_valid, span_start, span_line, span_col}
 use compiler.core.parser.{parser_tok_save, parser_tok_restore}
 use compiler.core.parser.{parser_advance, parser_expect, parser_error, parser_skip_newlines}
-use compiler.core.parser.{parser_has_errors}
+use compiler.core.parser.{parser_has_errors, parser_warning_mark, parser_drop_type_param_warnings_since}
 use compiler.core.parser.{parser_parse_type, parser_parse_cast_type}
 use compiler.frontend.desugar.placeholder_lambda.{transform_placeholder_lambda, transform_placeholder_call_arg, placeholder_enter_call_arg, placeholder_exit_call_arg, placeholder_callee_name_is_higher_order, placeholder_callee_expr_is_higher_order}
 use std.nogc_sync_mut.io.process_ops.{eprint}
@@ -1025,7 +1025,7 @@ fn extract_dotted_path(eid: i64) -> text:
 # Uses lex_snapshot_save / lex_snapshot_restore for full state save/restore.
 # Parity target: Rust src/compiler_rust/parser/src/expressions/postfix.rs
 #                try_skip_ident_generic_args()
-fn try_skip_ident_generic_args() -> [i64]:
+fn try_skip_ident_generic_args(callee: text) -> [i64]:
     # Only trigger on < or <-in-generic-context
     val cur = par_kind_get()
     if cur != 82 and cur != 86:
@@ -1175,13 +1175,26 @@ fn try_skip_ident_generic_args() -> [i64]:
     lex_snapshot_rollback(snap)
     parser_tok_restore(saved_tok_nums, saved_tok_text)
     parser_advance()
+    val warn_mark = parser_warning_mark()
+    # `[T]` deprecations are dropped only where HIR rejects the call (E1003):
+    # the callee or a bracketed head is a bound value. A genuine generic call
+    # `ident<Option[i64]>(o)` keeps its warning (owner 12-11: warn).
+    # ponytail: params of class methods and pattern bindings are not tracked;
+    # those print the warning next to E1003 (safe direction).
+    var on_value = callee != "" and arrow_is_bound(callee)
     var parsed_types: [i64] = []
     while true:
+        # A bracketed arg whose head is a bound value (`xs` of `xs[i]`) marks a
+        # comparison chain, not a type list.
+        if arrow_is_bound(par_text_get()):
+            on_value = true
         parsed_types.push(parser_parse_type())
         if par_kind_get() != 160:
             break
         parser_advance()
     parser_expect(83)
+    if on_value:
+        parser_drop_type_param_warnings_since(warn_mark)
     parsed_types
 
 # Nested tuple-index re-split: `pair.0.1`.
@@ -1362,6 +1375,22 @@ pub fn arrow_note_tuple(encoded: text, is_val: bool):
             else:
                 arrow_note_var(nm)
 
+# Whether `name` is a `val`/`var`/parameter bound in the enclosing fn so far
+# (scopes closed by arrow_scope_leave are gone). Decides whether a call-position
+# `[T]` deprecation sits on a call HIR rejects as E1003 (Fable ruling
+# 2026-12-11 item 1).
+# @allow(primitive_api) parser-internal flag/identifier-name hook, same raw-scalar parser API surface as the sibling parser_* helpers
+pub fn arrow_is_bound(name: text) -> bool:
+    var i = expr_nest_state.g_arrow_names.len() - 1
+    while i >= 0:
+        val n = expr_nest_state.g_arrow_names[i]
+        if n == "":
+            return false
+        if n == name:
+            return true
+        i = i - 1
+    false
+
 fn arrow_is_val(name: text) -> bool:
     var i = expr_nest_state.g_arrow_names.len() - 1
     while i >= 0:
@@ -1495,7 +1524,7 @@ fn parse_postfix_on(base_expr: i64) -> i64:
     var explicit_call_types: [i64] = []
     if (expr_get_tag(base_expr) == EXPR_IDENT and
         (par_kind_get() == 82 or par_kind_get() == 86)):
-        val parsed_types = try_skip_ident_generic_args()
+        val parsed_types = try_skip_ident_generic_args(expr_get_str(base_expr))
         if par_kind_get() == 140:
             explicit_call_types = parsed_types
         elif par_kind_get() == 164 or par_kind_get() == 162:
@@ -1746,7 +1775,7 @@ fn parse_postfix() -> i64:
     var explicit_call_types: [i64] = []
     if (expr_get_tag(base) == EXPR_IDENT and
         (par_kind_get() == 82 or par_kind_get() == 86)):
-        val parsed_types = try_skip_ident_generic_args()
+        val parsed_types = try_skip_ident_generic_args(expr_get_str(base))
         if par_kind_get() == 140:
             explicit_call_types = parsed_types
         elif par_kind_get() == 164 or par_kind_get() == 162:
@@ -1839,7 +1868,7 @@ fn parse_postfix() -> i64:
             # followed by `.` or `(`, and backtracks transparently otherwise, so
             # a genuine `a.b < c` comparison is unaffected.
             if par_kind_get() == 82 or par_kind_get() == 86:
-                try_skip_ident_generic_args()
+                try_skip_ident_generic_args("")
             # Check for method call: obj.method(args)
             var pp_after_member = par_kind_get()
             if pp_after_member == 140:

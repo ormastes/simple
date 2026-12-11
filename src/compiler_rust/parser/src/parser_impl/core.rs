@@ -72,6 +72,10 @@ pub struct Parser<'a> {
     pub(crate) current_scope: String,
     /// Collected error hints (helpful messages for common mistakes)
     pub(crate) error_hints: Vec<ErrorHint>,
+    /// Value names bound so far in the enclosing `fn` (parameters, then simple
+    /// `val`/`var`/`let` names). Used only to decide whether a call-position
+    /// `[T]` deprecation would sit on a call that lowering rejects (E1003).
+    pub(crate) bound_value_names: Vec<String>,
     /// Unbalanced `@when`/`@elif`/`@else`/`@end` directives: `parse()` fails
     /// closed with this message instead of compiling both branches (the same
     /// contract as the text-level strip path in the compiler crate).
@@ -199,6 +203,7 @@ impl<'a> Parser<'a> {
             macro_registry: MacroRegistry::new(),
             current_scope: "module".to_string(),
             error_hints: Vec::new(),
+            bound_value_names: Vec::new(),
             cond_structural_error: None,
             pattern_indent_count: 0,
             match_arm_depth: 0,
@@ -301,6 +306,7 @@ impl<'a> Parser<'a> {
             macro_registry: MacroRegistry::new(),
             current_scope: "module".to_string(),
             error_hints: Vec::new(),
+            bound_value_names: Vec::new(),
             cond_structural_error: None,
             pattern_indent_count: 0,
             match_arm_depth: 0,

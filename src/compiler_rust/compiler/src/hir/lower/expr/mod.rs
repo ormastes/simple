@@ -499,7 +499,18 @@ impl Lowerer {
             Expr::I18nTemplate { name, parts, args } => self.lower_i18n_template(name, parts, args),
             Expr::I18nRef(name) => self.lower_i18n_ref(name),
             Expr::Identifier(name) => self.lower_identifier(name, ctx),
-            Expr::GenericInst { expr, .. } => self.lower_expr(expr, ctx),
+            Expr::GenericInst { expr, .. } => {
+                // `a<b>` on a local is never a generic instantiation: the
+                // comparison chain `a < b > (c)` (Fable ruling 2026-12-11 item 1).
+                if let Expr::Identifier(name) = expr.as_ref() {
+                    if ctx.lookup(name).is_some() || self.declared_function_value_types.contains_key(name) {
+                        return Err(LowerError::Unsupported(
+                            crate::hir::lower::explicit_type_args_on_value_message(name),
+                        ));
+                    }
+                }
+                self.lower_expr(expr, ctx)
+            }
             Expr::Symbol(name) => {
                 if ctx.lookup(name).is_some()
                     || self.globals.contains_key(name)
