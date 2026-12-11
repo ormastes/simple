@@ -1,7 +1,7 @@
 # BUG: fixing `SmfReaderMemory.parse_binding` changes what `exported_symbols()` returns for a mixed-binding module
 
 - **Filed:** 2026-09-19 (Fable review of lane A12, `doc/03_plan/compiler/linker/mold_mdsocpp_linker_plan_2026-09-18.md`)
-- **Status:** OPEN — behaviour change is real and intentional (it is the
+- **Status:** fix-implemented-verification-pending (2026-12-11, see end) — behaviour change is real and intentional (it is the
   correct decode), but it is a live risk surface, not fully closed
 - **Severity:** Low today, Medium if unaddressed before any writer other than
   `80.driver/smf_writer.spl` starts emitting real `Local`-bound symbols
@@ -115,3 +115,53 @@ these paths.
 ## Addendum 2026-11-13 — lane p3-comp1 (worktree p3comp1-wt, branch work/p3-compiler-p1-20261113)
 
 Concurs with the recorded status: OPEN — the exported-set change for mixed-binding modules is real and intentional (it is the fix); the remaining question is consumer acceptance, an owner decision. No in-lane change.
+
+## Resolution 2026-12-11 (lane sub4-smf-bugs) — remaining gap found and fixed
+
+**Status: fix-implemented-verification-pending.**
+
+The decode change stays (it is correct). The open question was whether any
+loader resolves relocations through `exported_symbols()`. One does: the compat
+`ModuleLoader` (`99.loader/module_loader_compat.spl`, exported as
+`compiler.loader.ModuleLoader`) built its `symbols` dict from
+`exported_symbols()` only, then fell back to the process-wide
+`global_symbols`. The lazy loader (`loader/module_loader.spl`) already maps
+Local code symbols for relocation without publishing them; compat did not.
+
+Reproduced with `SmfWriter` fixtures (Global at 0 with an Abs64 slot ->
+target at 8), `test/01_unit/compiler/loader/compat_loader_local_reloc_target_spec.spl`:
+
+- red 1/3: Local target -> `Unresolved symbol at index 1`; and with another
+  module already exporting the same name globally, the relocation was bound
+  to THAT module's address (`expected [0,64,65,91,83,228,0,0] to equal
+  [8,48,65,91,83,228,0,0]`) — a silent cross-module mis-bind, worse than the
+  latent risk this record described. Global-target control passed.
+- fix: compat collects Local, Function, size>0 symbols from
+  `symbols_in_table_order()` when the module has relocations (empty name or a
+  name equal to an export is refused), maps their sections, bounds-checks and
+  binds them under `<path>#local:<name>` into a module-private `local_addrs`
+  map, and resolves relocation and GOT targets as exports -> locals ->
+  `global_symbols`. Locals are never put into `symbols`, so they are never
+  published or unloaded as globals.
+- green 3/3. Neighbours: `loader_reloc_wire4_spec` 5/5,
+  `loader_reloc_oracle_spec` 9/9, `smf_group_private_load_spec` 2/2;
+  `module_loader_spec` 9/22 with the identical failing set before and after;
+  `module_loader_partial_mapping_rollback_spec` is a pre-existing spec-level
+  semantic error (`file_read_bytes(...).unwrap()` on an Array), 0 executed,
+  unrelated.
+
+Other `exported_symbols()` callers (`object_resolver`, `link.spl`,
+`linker_wrapper_lib_support`, `object_provider`) build export/link symbol
+sets, where excluding Locals is the correct decode; not changed.
+
+Evidence binary /home/yoon/dev/simple/bin/local/simple (55214880 bytes, mtime
+2026-12-07 14:41:41, Rust bootstrap seed).
+
+Hardening (same day, review follow-up): only Local symbols that are actually
+relocation targets are mapped (an unreferenced Local in another section can no
+longer trip the multi-section ambiguity refusal), and a Local-bound name is
+never resolved through `global_symbols` even when it is not mappable (size 0 /
+non-function) — it fails as unresolved. Two more examples: unmappable Local +
+same-named foreign global -> red at the first fix commit (`expected false to
+equal true`), now refused; load -> unload -> load of a Local-target module
+succeeds both rounds. Spec 5/5; neighbours unchanged.
