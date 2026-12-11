@@ -6,6 +6,13 @@ use std.gc_async_mut.smtp.mime.{
     mime_generate_boundary, mime_boundary_start, mime_boundary_end
 }
 use std.gc_async_mut.smtp.utilities.{base64_encode_with_line_breaks}
+# Header lines are built by the SMTP owner (config/api/capability_owners.sdn
+# `mail_smtp` = std.nogc_sync_mut.smtp): header_field checks the field name and
+# keeps the value to one line, header_param_quoted escapes a quoted parameter,
+# header_msg_id_value keeps an id inside its angle brackets. These builders are
+# pure text functions, so this tier delegates instead of keeping a second,
+# unguarded copy (CRLF in any argument used to add a header such as "Bcc:").
+use std.nogc_sync_mut.smtp.send.{header_field, header_param_quoted, header_msg_id_value}
 # Email Address Validation and Parsing
 
 fn email_is_valid_char(ch: text) -> bool:
@@ -130,50 +137,50 @@ fn email_sanitize_body(body: text) -> text:
 # Email Headers
 # RFC 5322
 
-fn header_from(email: text) -> text:
-    return "From: {email}\r\n"
+pub fn header_from(email: text) -> text:
+    header_field("From", email)
 
-fn header_to(email: text) -> text:
-    return "To: {email}\r\n"
+pub fn header_to(email: text) -> text:
+    header_field("To", email)
 
 fn header_cc(email: text) -> text:
-    return "Cc: {email}\r\n"
+    header_field("Cc", email)
 
 fn header_bcc(email: text) -> text:
-    return "Bcc: {email}\r\n"
+    header_field("Bcc", email)
 
-fn header_subject(subject: text) -> text:
-    return "Subject: {subject}\r\n"
+pub fn header_subject(subject: text) -> text:
+    header_field("Subject", subject)
 
 fn header_date(date: text) -> text:
-    return "Date: {date}\r\n"
+    header_field("Date", date)
 
-fn header_message_id(id: text) -> text:
-    return "Message-ID: <{id}>\r\n"
+pub fn header_message_id(id: text) -> text:
+    header_field("Message-ID", header_msg_id_value(id))
 
 fn header_content_type(content_type: text) -> text:
-    return "Content-Type: {content_type}\r\n"
+    header_field("Content-Type", content_type)
 
 fn header_content_transfer_encoding(encoding: text) -> text:
-    return "Content-Transfer-Encoding: {encoding}\r\n"
+    header_field("Content-Transfer-Encoding", encoding)
 
 fn header_mime_version() -> text:
     return "MIME-Version: 1.0\r\n"
 
 fn header_reply_to(email: text) -> text:
-    return "Reply-To: {email}\r\n"
+    header_field("Reply-To", email)
 
 fn header_sender(email: text) -> text:
-    return "Sender: {email}\r\n"
+    header_field("Sender", email)
 
-fn header_return_path(email: text) -> text:
-    return "Return-Path: <{email}>\r\n"
+pub fn header_return_path(email: text) -> text:
+    header_field("Return-Path", header_msg_id_value(email))
 
 fn header_content_disposition(disposition: text) -> text:
-    return "Content-Disposition: {disposition}\r\n"
+    header_field("Content-Disposition", disposition)
 
-fn header_custom(name: text, value: text) -> text:
-    return "{name}: {value}\r\n"
+pub fn header_custom(name: text, value: text) -> text:
+    header_field(name, value)
 
 # Header Folding (RFC 5322)
 
@@ -268,7 +275,7 @@ fn message_build_multipart_alternative(from: text, to: text, subject: text, text
     parts.push(mime_boundary_end(boundary))
     return parts.join("")
 
-fn message_build_with_attachment(from: text, to: text, subject: text, body: text, attachment_name: text, attachment_data: text) -> text:
+pub fn message_build_with_attachment(from: text, to: text, subject: text, body: text, attachment_name: text, attachment_data: text) -> text:
     var boundary = mime_generate_boundary()
     var content_type = mime_type_multipart_mixed() + "; boundary=\"{boundary}\""
 
@@ -288,7 +295,7 @@ fn message_build_with_attachment(from: text, to: text, subject: text, body: text
 
     parts.push(mime_boundary_start(boundary))
     parts.push(header_content_type(mime_type_application_octet_stream()))
-    var disposition = "attachment; filename=\"{attachment_name}\""
+    var disposition = "attachment; filename=" + header_param_quoted(attachment_name)
     parts.push(header_content_disposition(disposition))
     parts.push(header_content_transfer_encoding("base64"))
     parts.push("\r\n")
@@ -299,13 +306,13 @@ fn message_build_with_attachment(from: text, to: text, subject: text, body: text
     parts.push(mime_boundary_end(boundary))
     return parts.join("")
 
-fn message_build_reply(original_message_id: text, from: text, to: text, subject: text, body: text) -> text:
+pub fn message_build_reply(original_message_id: text, from: text, to: text, subject: text, body: text) -> text:
     var parts: [text] = []
     parts.push(header_from(from))
     parts.push(header_to(to))
     parts.push(header_subject(subject))
-    parts.push(header_custom("In-Reply-To", "<{original_message_id}>"))
-    parts.push(header_custom("References", "<{original_message_id}>"))
+    parts.push(header_custom("In-Reply-To", header_msg_id_value(original_message_id)))
+    parts.push(header_custom("References", header_msg_id_value(original_message_id)))
     parts.push(header_content_type(mime_type_text_plain()))
     parts.push("\r\n")
     parts.push(body)

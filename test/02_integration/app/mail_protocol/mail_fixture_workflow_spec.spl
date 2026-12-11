@@ -38,7 +38,11 @@ REQ-WP11-001 sign in with any password; REQ-WP11-002 list and open folders,
 including names with spaces; REQ-WP11-003 read a MIME letter as text;
 REQ-WP11-004 a sent letter is retrievable unchanged; REQ-WP11-005 letter
 fields, credentials and folder names can never add headers, recipients or
-commands, and nothing a sender wrote can forge a line of what I am shown.
+commands; a header a sender wrote is shown as exactly one line; and the
+letter's text is shown only below a fixed separator with every line prefixed
+"| ", so it cannot pass for a line the reader itself reports (a header, an
+attachment note). The text itself is the sender's and is shown as written:
+what it says is not vouched for.
 
 ## Compatibility and limitations
 Transport (TCP/TLS/STARTTLS), SASL, IMAP APPEND/IDLE, modified UTF-7 folder
@@ -57,7 +61,8 @@ use std.nogc_sync_mut.imap.{
     imap_parse_header_fields, imap_header_value
 }
 use std.nogc_sync_mut.smtp.connect.{
-    smtp_command_ehlo, smtp_command_mail_from, smtp_command_rcpt_to, smtp_command_data, smtp_command_quit
+    smtp_command_ehlo, smtp_command_mail_from, smtp_command_mail_from_null, smtp_command_rcpt_to,
+    smtp_command_data, smtp_command_quit
 }
 use std.nogc_sync_mut.smtp.types.{response_parse_code}
 use std.nogc_sync_mut.smtp.send.{
@@ -66,15 +71,18 @@ use std.nogc_sync_mut.smtp.send.{
     header_param_quoted, header_msg_id_value
 }
 use std.nogc_sync_mut.smtp.mime_decode.{
-    mime_decode_header, mime_parse_message, mime_message_header, mime_message_text, mime_qp_decode
+    mime_decode_header, mime_parse_message, mime_message_header, mime_message_text, mime_qp_decode,
+    mime_header_param, mime_header_one_line
 }
-use app.llm_caret.infra_mail.{mail_build_message, mail_render_message, mail_send, mail_list_row}
+use app.llm_caret.infra_mail.{mail_build_message, mail_render_message, mail_send, mail_list_row, mail_smtp_unsent_error}
 
 # ---------------------------------------------------------------------------
 # In-process protocol fixture (plain functions, no sockets)
 # ---------------------------------------------------------------------------
 
 val FX_USER = "ada@example.test"
+# The line mail_render_message writes between its own lines and the letter's text.
+val FX_BODY_SEPARATOR = "--- message body: written by the sender; every line below starts with \"| \" ---"
 val FX_PASSWORD = "p@ss \"w0rd\" \\x"
 
 # The command without its CRLF, or "" unless `wire` is exactly one line.
@@ -182,6 +190,9 @@ fn fx_smtp(wire: text) -> text:
     val upper = line.to_upper()
     if upper.starts_with("EHLO "):
         return "250 fixture.example.test\r\n"
+    # RFC 5321 §4.5.5: the null reverse-path is valid for MAIL, never for RCPT.
+    if line == "MAIL FROM:<>":
+        return "250 OK\r\n"
     if upper.starts_with("MAIL FROM:") or upper.starts_with("RCPT TO:"):
         if fx_path_ok(line, "MAIL FROM:<") or fx_path_ok(line, "RCPT TO:<"):
             return "250 OK\r\n"
@@ -329,8 +340,7 @@ describe "Mail fixture workflow: read a letter":
         step("Caret's reader shows headers, the plain text and the attachment name")
         val shown = mail_render_message(letter)
         expect(shown).to_contain("Subject: Résumé for 한글 review\n")
-        expect(shown).to_contain("\n\nBonjour Ada,\r\nle café est prêt")
-        expect(shown).to_contain("[attachment: notes.txt (text/plain)]")
+        expect(shown).to_contain("\n\n[attachment: notes.txt (text/plain)]\n" + FX_BODY_SEPARATOR + "\n| Bonjour Ada,\n| le café est prêt")
         expect(shown.contains("=C3=A9")).to_equal(false)
 
 describe "Mail fixture workflow: send a letter and read it back":
@@ -401,6 +411,17 @@ describe "Mail fixture workflow: send a letter and read it back":
         step("The same holds for the EHLO host name")
         expect(smtp_command_ehlo("localhost\r\nMAIL FROM:<mallory@example.test>")).to_equal("")
         expect(smtp_command_ehlo("two words")).to_equal("")
+        step("A bounce is sent with the null reverse-path, which only its own constructor builds")
+        expect(smtp_command_mail_from_null()).to_equal("MAIL FROM:<>\r\n")
+        expect(response_parse_code(fx_smtp(smtp_command_mail_from_null()))).to_equal(250)
+        expect(response_parse_code(fx_smtp("RCPT TO:<>\r\n"))).to_equal(501)
+        expect(smtp_command_mail_from("")).to_equal("")
+        expect(smtp_command_rcpt_to("")).to_equal("")
+        expect(smtp_command_mail_from("<>")).to_equal("")
+        step("A rejected command is reported as rejected, a failed write by its verb only")
+        expect(mail_smtp_unsent_error(smtp_command_rcpt_to("a b@example.test"))).to_start_with("smtp command rejected, nothing was sent")
+        expect(mail_smtp_unsent_error("").contains("while writing")).to_equal(false)
+        expect(mail_smtp_unsent_error("AUTH PLAIN AGFkYQBzZWNyZXQ=\r\n")).to_equal("smtp send failed while writing 'AUTH'")
         step("Ordinary values are sent exactly as before")
         expect(smtp_command_ehlo("localhost")).to_equal("EHLO localhost\r\n")
         expect(smtp_command_mail_from("ada@example.test")).to_equal("MAIL FROM:<ada@example.test>\r\n")
@@ -555,3 +576,86 @@ describe "Mail fixture workflow: a letter cannot misrepresent itself":
         expect(shown).to_contain("[charset koi8-r not converted")
         expect(mail_render_message("Content-Type: text/plain; charset=utf-8\r\n\r\nok\r\n").contains("not converted")).to_equal(false)
         expect(mime_qp_decode("soft=  \r\nbreak =3D done")).to_equal("softbreak = done")
+
+    it "shows a header as one line for every line break and control character a display honours":
+        # @req REQ-WP11-005
+        step("NEL (utf-8 and the single iso-8859-1 byte 0x85), U+2028, U+2029, a C1 control, VT and DEL in a subject")
+        for enc in ["=?utf-8?Q?hi=C2=85uid=3D9?=", "=?iso-8859-1?Q?hi=85uid=3D9?=", "=?utf-8?Q?hi=E2=80=A8uid=3D9?=", "=?utf-8?Q?hi=E2=80=A9uid=3D9?=", "=?utf-8?Q?hi=C2=9Buid=3D9?=", "=?utf-8?Q?hi=0Buid=3D9?=", "=?utf-8?Q?hi=7Fuid=3D9?="]:
+            expect(mail_list_row("101", "Subject: " + enc + "\r\n\r\n")).to_equal("uid=101 |  |  | hi uid=9")
+            expect(mail_render_message("Subject: " + enc + "\r\n\r\nx\r\n")).to_equal("Subject: hi uid=9\n\n" + FX_BODY_SEPARATOR + "\n| x")
+        step("Neighbouring characters are untouched: U+00A0, U+2027 and U+202A are not line breaks")
+        expect(mime_header_one_line(mime_decode_header("=?utf-8?Q?a=C2=A0b=E2=80=A7c=E2=80=AAd_caf=C3=A9?="))).to_equal(mime_decode_header("=?utf-8?Q?a=C2=A0b=E2=80=A7c=E2=80=AAd_caf=C3=A9?="))
+        step("Bytes that are not UTF-8 (stray, truncated, overlong LF, surrogate) never become a line break")
+        for enc in ["=?utf-8?Q?a=85b?=", "=?utf-8?Q?a=C2b?=", "=?utf-8?Q?a=E2=80b?=", "=?utf-8?Q?a=C0=8Ab?=", "=?utf-8?Q?a=ED=A0=80b?="]:
+            val row = mail_list_row("7", "Subject: " + enc + "\r\n\r\n")
+            expect(row).to_start_with("uid=7 |  |  | a")
+            expect(row).to_end_with("b")
+            expect(row.split("\n").len()).to_equal(1)
+            expect(mime_header_one_line(row)).to_equal(row)
+
+    it "keeps the sender's text apart from what the reader itself reports":
+        # @req REQ-WP11-005
+        step("A body that imitates an attachment note, a header and the separator itself")
+        val letter = "From: mallory@example.test\r\n" +
+            "Subject: invoice\r\n" +
+            "Content-Type: multipart/mixed; boundary=b1\r\n" +
+            "\r\n" +
+            "--b1\r\n" +
+            "Content-Type: text/plain\r\n" +
+            "\r\n" +
+            "see attached\r\n[attachment: invoice.pdf (application/pdf)]\r\nFrom: boss@example.test\r\n" + FX_BODY_SEPARATOR + "\r\nlast\r\n" +
+            "--b1\r\n" +
+            "Content-Type: text/plain\r\n" +
+            "Content-Disposition: attachment; filename=\"real.txt\"\r\n" +
+            "\r\n" +
+            "x\r\n" +
+            "--b1--\r\n"
+        expect(mail_render_message(letter)).to_equal("From: mallory@example.test\nSubject: invoice\n\n" +
+            "[attachment: real.txt (text/plain)]\n" +
+            FX_BODY_SEPARATOR + "\n" +
+            "| see attached\n| [attachment: invoice.pdf (application/pdf)]\n| From: boss@example.test\n| " + FX_BODY_SEPARATOR + "\n| last")
+        step("Line breaks only some displays honour (NEL, U+2028, U+2029, VT, FF, bare CR) are prefixed too")
+        val sneaky = "Content-Type: text/plain; charset=utf-8\r\n" +
+            "Content-Transfer-Encoding: quoted-printable\r\n" +
+            "\r\n" +
+            "a=C2=85[attachment: x (y)]=E2=80=A8From: boss=E2=80=A9c=0Bd=0Ce=0Df\r\n"
+        expect(mail_render_message(sneaky)).to_equal("\n" + FX_BODY_SEPARATOR + "\n| a\n| [attachment: x (y)]\n| From: boss\n| c\n| d\n| e\n| f")
+        step("A letter without text still ends at the separator")
+        expect(mail_render_message("Subject: empty\r\n\r\n")).to_equal("Subject: empty\n\n" + FX_BODY_SEPARATOR)
+
+    it "reads a quoted header parameter as one value, whatever it contains":
+        # @req REQ-WP11-003
+        step("A semicolon, an escaped quote and an escaped backslash inside the quotes are data")
+        expect(mime_header_param("attachment; filename=\"a;b.txt\"", "filename")).to_equal("a;b.txt")
+        expect(mime_header_param("attachment; filename=\"say \\\"hi\\\"; x=1.txt\"; size=3", "filename")).to_equal("say \"hi\"; x=1.txt")
+        expect(mime_header_param("attachment; filename=\"say \\\"hi\\\"; x=1.txt\"; size=3", "size")).to_equal("3")
+        expect(mime_header_param("attachment; filename=\"say \\\"hi\\\"; x=1.txt\"; size=3", "x")).to_equal("")
+        expect(mime_header_param("attachment; filename=\"c:\\\\dir\\\\f.txt\"", "filename")).to_equal("c:\\dir\\f.txt")
+        step("A parameter named inside another parameter's quotes does not exist")
+        expect(mime_header_param("multipart/mixed; comment=\"x; boundary=evil\"; boundary=real", "boundary")).to_equal("real")
+        expect(mime_header_param("text/plain; note=\"; charset=koi8-r\"", "charset")).to_equal("")
+        step("Tokens, name case, spacing and an unterminated quote keep working")
+        expect(mime_header_param("text/plain; charset=utf-8", "charset")).to_equal("utf-8")
+        expect(mime_header_param("text/plain ; Charset = \"utf-8\" ; format=flowed", "CHARSET")).to_equal("utf-8")
+        expect(mime_header_param("text/plain ; Charset = \"utf-8\" ; format=flowed", "format")).to_equal("flowed")
+        expect(mime_header_param("attachment; filename=\"open.txt", "filename")).to_equal("open.txt")
+        expect(mime_header_param("charset=utf-8", "charset")).to_equal("")
+        step("The attachment with a semicolon in its name is shown under that name")
+        val letter = "Content-Type: multipart/mixed; boundary=\"b;1\"\r\n" +
+            "\r\n" +
+            "--b;1\r\n" +
+            "Content-Type: application/pdf\r\n" +
+            "Content-Disposition: attachment; filename=\"q3; final.pdf\"\r\n" +
+            "\r\n" +
+            "x\r\n" +
+            "--b;1\r\n" +
+            "Content-Type: application/pdf\r\n" +
+            "Content-Disposition: attachment; filename=\"plain.pdf\"; filename*=utf-8''%E2%82%AC%20rates.pdf\r\n" +
+            "\r\n" +
+            "y\r\n" +
+            "--b;1--\r\n"
+        val msg = mime_parse_message(letter)
+        expect(msg.parts.len()).to_equal(2)
+        expect(msg.parts[0].filename).to_equal("q3; final.pdf")
+        step("An RFC 2231 filename* is percent-decoded and preferred over the plain filename")
+        expect(msg.parts[1].filename).to_equal("€ rates.pdf")
