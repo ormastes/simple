@@ -12,8 +12,10 @@ use compiler.core.ast_traversal.{
     flat_arm_child_exprs, flat_arm_child_stmts
 }
 use app.optimize.sprof_collection_profile.{
-    SprofCollectionSetIndex, sprof_source_module_identity_from_text,
+    SprofCollectionSetIndex, SprofCollectionMetricIndex,
+    sprof_source_module_identity_from_text,
     sprof_load_collection_profile_file, sprof_build_collection_set_index,
+    sprof_build_collection_metric_index, sprof_indexed_collection_metric_stats,
     sprof_prepared_collection_profile_for_site
 }
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{
@@ -96,7 +98,8 @@ fn collection_plan_source_sites(source: text, path: text) -> [CollectionPlanSour
 
 fn _collection_plan_initial_explain(
     site: CollectionPlanSourceSite, target: text,
-    index: SprofCollectionSetIndex?
+    index: SprofCollectionSetIndex?,
+    metric_index: SprofCollectionMetricIndex? = None
 ) -> text:
     val runtime_profile = adaptive_set_default_profile()
     var profile_found = false
@@ -104,6 +107,8 @@ fn _collection_plan_initial_explain(
     var profile_lookups: i64 = -1
     var profile_hash_probes: i64 = -1
     var profile_hash_collisions: i64 = -1
+    var profile_distinct_keys: i64 = -1
+    var profile_materializations: i64 = -1
     if val prepared = index:
         val selected = sprof_prepared_collection_profile_for_site(
             prepared, site.site_id, target
@@ -114,6 +119,16 @@ fn _collection_plan_initial_explain(
             profile_lookups = selected.profile.lookup_count_p95
             profile_hash_probes = selected.profile.hash_probe_count_p95
             profile_hash_collisions = selected.profile.hash_collision_count_p95
+            if val metrics = metric_index:
+                if metrics.admitted:
+                    val distinct_keys = sprof_indexed_collection_metric_stats(
+                        metrics, site.site_id, target, "distinct_key_count")
+                    val materializations = sprof_indexed_collection_metric_stats(
+                        metrics, site.site_id, target, "materialization_count")
+                    if distinct_keys.found:
+                        profile_distinct_keys = distinct_keys.p95
+                    if materializations.found:
+                        profile_materializations = materializations.p95
     val profile_pressure = profile_found and
         (profile_size > runtime_profile.linear_size_limit or
             profile_lookups >= runtime_profile.lookup_promotion_count)
@@ -165,6 +180,8 @@ fn _collection_plan_initial_explain(
     val profile_lookups_text = if profile_found: "{profile_lookups}" else: "unknown"
     val profile_hash_probes_text = if profile_hash_probes >= 0: "{profile_hash_probes}" else: "unknown"
     val profile_hash_collisions_text = if profile_hash_collisions >= 0: "{profile_hash_collisions}" else: "unknown"
+    val profile_distinct_keys_text = if profile_distinct_keys >= 0: "{profile_distinct_keys}" else: "unknown"
+    val profile_materializations_text = if profile_materializations >= 0: "{profile_materializations}" else: "unknown"
     val initializer_guard = if site.direct_new: "direct-new" else: "unproved-custom-initializer"
     var live_collision_guard = "window={runtime_profile.lookup_promotion_count},high=collisions>probes/4,promote=high>window/4"
     if site.attribute != "auto":
@@ -180,6 +197,8 @@ fn _collection_plan_initial_explain(
         "profile.lookups_p95={profile_lookups_text}",
         "profile.hash_probes_p95={profile_hash_probes_text}",
         "profile.hash_collisions_p95={profile_hash_collisions_text}",
+        "profile.distinct_keys_p95={profile_distinct_keys_text}",
+        "profile.materializations_p95={profile_materializations_text}",
         "guard.initializer={initializer_guard}", "guard.typed_mir=unconnected",
         "guard.key_order={key_order_guard}",
         "guard.live_hash_collision={live_collision_guard}",
@@ -197,6 +216,7 @@ fn collection_plan_explain_file(
         return "error: source file not found"
     val source = file_read(path)
     var index: SprofCollectionSetIndex? = None
+    var metric_index: SprofCollectionMetricIndex? = None
     if profile_path != "":
         if workload == "" or target == "":
             return "error: profile explanation requires --collection-workload and --collection-target"
@@ -216,13 +236,14 @@ fn collection_plan_explain_file(
         if not target_found:
             return "error: collection profile has no samples for target"
         index = Some(prepared)
+        metric_index = Some(sprof_build_collection_metric_index(loaded))
     val parsed = collection_plan_source_sites(source, path)
     if parsed.is_none():
         return "error: source parse or collection-site inspection failed"
     var reports: [text] = []
     for site in parsed.unwrap():
         if site_filter == "" or site.site_id == site_filter:
-            reports.push(_collection_plan_initial_explain(site, target, index))
+            reports.push(_collection_plan_initial_explain(site, target, index, metric_index))
     if reports.len() == 0:
         return "error: no matching attributed collection site"
     reports.join("\n")

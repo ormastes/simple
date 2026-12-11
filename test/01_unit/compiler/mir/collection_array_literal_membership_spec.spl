@@ -1,0 +1,57 @@
+# @req REQ-PSC-005 REQ-PSC-006 REQ-PSC-007
+# Guarded typed MIR lowering for literal integer array membership (`[1, 2].contains(k)`).
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+
+fn array_literal_graph(source: text, budget: i64, level: i64 = 2, requested_target: text = "x86_64-unknown-linux-gnu") -> MirModule:
+    val file = "collection_array_literal_membership.spl"
+    val ast = parse_full_frontend(source, file, file, Logger(level: 0))
+    var hl = HirLowering.with_filename(file)
+    val hir = hl.lower_module(ast)
+    var target = mir_target_context_from(requested_target, "x86_64", "linux", "llvm", -1)
+    target.collection_opt_level = level
+    target.collection_memory_budget_bytes = budget
+    var ml = MirLowering.new_for_target(hir.symbols, target)
+    val mir = ml.lower_module(hir)
+    expect(hl.errors.len()).to_equal(0)
+    expect(ml.errors.len()).to_equal(0)
+    mir
+
+fn array_literal_mir(source: text, budget: i64, level: i64 = 2, requested_target: text = "x86_64-unknown-linux-gnu") -> text:
+    serialize_mir_module(array_literal_graph(source, budget, level, requested_target))
+
+describe "literal array membership physical consumer":
+    it "consumes bounded linear set selection for proven i64 literal array membership":
+        val mir = array_literal_mir("fn pick(key: i64) -> bool:\n    [1, 2].contains(key)\n", 224)
+        expect(mir).to_contain("kind=set")
+        expect(mir).to_contain("selected=linear")
+        expect(mir).to_contain("typed_mir=consumed")
+        expect(mir).to_contain("materialization_guard=receiver-handle-valid")
+        expect(mir).to_contain("collection_original_on_failed_array")
+
+    it "falls back to original at one byte below scratch budget or at O0 or unadmitted target":
+        val src = "fn pick(key: i64) -> bool:\n    [1, 2].contains(key)\n"
+        val under_budget = array_literal_mir(src, 223)
+        expect(under_budget).to_contain("memory-budget-exceeded")
+        expect(under_budget).to_contain("typed_mir=original")
+
+        val at_o0 = array_literal_mir(src, 512, 0)
+        expect(at_o0).to_contain("typed_mir=original")
+
+        val bad_target = array_literal_mir(src, 512, 2, "x86_64-madeup")
+        expect(bad_target).to_contain("target.admitted=false")
+        expect(bad_target).to_contain("typed_mir=original")
+
+    it "rejects non-i64 literal arrays and oversized arrays above the linear limit":
+        val text_arr = array_literal_mir("fn pick(key: text) -> bool:\n    [\"a\", \"b\"].contains(key)\n", 512)
+        expect(text_arr).to_contain("typed_mir=original")
+
+        val large_arr = array_literal_mir("fn pick(key: i64) -> bool:\n    [1, 2, 3, 4, 5, 6, 7, 8, 9].contains(key)\n", 1024)
+        expect(large_arr).to_contain("typed_mir=original")
