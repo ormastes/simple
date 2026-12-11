@@ -105,15 +105,159 @@ impl<'a> MirLowerer<'a> {
             .collect()
     }
 
+    /// Convert a value of static type `value_ty` to the slot representation
+    /// `result_ty` shared across the branches of an erased-receiver dispatch
+    /// chain.
+    fn convert_erased_chain_value(
+        &mut self,
+        value: VReg,
+        value_ty: TypeId,
+        result_ty: TypeId,
+    ) -> MirLowerResult<VReg> {
+        if result_ty == TypeId::VOID || value_ty == result_ty {
+            return Ok(value);
+        }
+        if self.slot_holds_tagged_value(result_ty) {
+            self.box_scalar_for_tagged_slot(result_ty, value_ty, value)
+        } else {
+            self.unbox_scalar_for_raw_slot(result_ty, value_ty, value)
+        }
+    }
+
+    /// Representation returned by the bare builtin-collection fallback for
+    /// `method(args)` on an erased receiver (`rt_contains` -> raw bool,
+    /// `rt_find` non-callable -> raw i64, `rt_len` -> raw i64, `rt_get` ->
+    /// tagged ANY, etc.). Used so a fallback result can be boxed/unboxed to
+    /// match `result_ty` when a user class or trait disagrees on return type.
+    fn erased_builtin_fallback_ret_ty(&self, method: &str, args: &[HirExpr], default_ty: TypeId) -> TypeId {
+        let arg_is_callable = args.first().is_some_and(|a| {
+            matches!(a.kind, crate::hir::HirExprKind::Lambda { .. })
+                || self
+                    .type_registry
+                    .and_then(|tr| tr.get(a.ty))
+                    .is_some_and(|t| matches!(t, HirType::Function { .. }))
+        });
+        match method {
+            "contains" | "has" | "contains_key" | "has_key" | "starts_with" | "ends_with" | "is_empty"
+            | "is_some" | "is_none" | "is_ok" | "is_err" | "to_bool" => TypeId::BOOL,
+            "any" | "all" if args.len() == 1 && arg_is_callable => TypeId::BOOL,
+            "len" | "length" | "size" | "index_of" | "rfind" | "last_index_of" | "byte_len" | "char_count"
+            | "to_i64" => TypeId::I64,
+            "find" if args.len() == 1 && !arg_is_callable => TypeId::I64,
+            "get" | "remove" | "slice" | "pop" | "keys" | "values" | "items" | "entries" | "unwrap"
+            | "unwrap_or" | "expect" | "map" | "and_then" | "or_else" | "to_int" | "parse_f64"
+            | "parse_float" | "parse_f64_safe" => TypeId::ANY,
+            "to_string" | "to_text" => TypeId::STRING,
+            "to_i8" => TypeId::I8,
+            "to_i16" => TypeId::I16,
+            "to_i32" => TypeId::I32,
+            "to_u8" => TypeId::U8,
+            "to_u16" => TypeId::U16,
+            "to_u32" => TypeId::U32,
+            "to_u64" => TypeId::U64,
+            "to_f32" => TypeId::F32,
+            "to_float" | "to_f64" => TypeId::F64,
+            "push" | "append" | "insert" | "set" | "put" | "clear" => TypeId::VOID,
+            _ => default_ty,
+        }
+    }
+
+    /// Lower the builtin-collection fallback for an erased receiver when
+    /// `rt_struct_type_id(recv) == 0` (array, dict, tuple, text, primitive)
+    /// or after all class owners miss on the non-trait path. Returns a value
+    /// converted to `result_ty`.
+    fn lower_erased_collection_fallback(
+        &mut self,
+        receiver_reg: VReg,
+        method: &str,
+        args: &[HirExpr],
+        arg_regs: &[VReg],
+        result_ty: TypeId,
+    ) -> MirLowerResult<VReg> {
+        if method == "get" && args.len() == 1 {
+            let index = self.box_runtime_key_by_hir_type(arg_regs[0], args[0].ty)?;
+            let unwrapped = self.with_func(|func, current_block| {
+                let raw = func.new_vreg();
+                let unwrapped = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::Call {
+                    dest: Some(raw),
+                    target: crate::mir::effects::CallTarget::from_name("rt_get"),
+                    args: vec![receiver_reg, index],
+                });
+                // `rt_get` returns a boxed Option (`Some(elem)` / `None`) for an
+                // array receiver while dict/tuple/text return the flat element
+                // (or nil). On an erased (`ANY`) receiver the call is not typed
+                // `T?`, so unwrap one Option layer to the flat tagged value
+                // (`elem` / `nil`), matching the interpreter and keeping
+                // arithmetic (`s + b.get(i)`), `==`, `match Some`, `??`, and
+                // `.unwrap()` consistent
+                // (doc/08_tracking/bug/erased_receiver_collection_method_gaps_2026-12-09.md).
+                block.instructions.push(MirInst::Call {
+                    dest: Some(unwrapped),
+                    target: crate::mir::effects::CallTarget::from_name("rt_unwrap_or_self"),
+                    args: vec![raw],
+                });
+                unwrapped
+            })?;
+            return self.convert_erased_chain_value(unwrapped, TypeId::ANY, result_ty);
+        }
+        if matches!(method, "contains" | "has" | "contains_key" | "has_key")
+            && args.len() == 1
+            && matches!(
+                args[0].ty,
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+            )
+        {
+            let needle = self.box_runtime_key_by_hir_type(arg_regs[0], args[0].ty)?;
+            let raw = self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: crate::mir::effects::CallTarget::from_name("rt_contains"),
+                    args: vec![receiver_reg, needle],
+                });
+                dest
+            })?;
+            return self.convert_erased_chain_value(raw, TypeId::BOOL, result_ty);
+        }
+        let mut fallback_args = arg_regs.to_vec();
+        self.box_method_args_for_any_params(method, args, &mut fallback_args)?;
+        let raw = self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::MethodCallStatic {
+                dest: Some(dest),
+                receiver: receiver_reg,
+                func_name: method.to_string(),
+                args: fallback_args,
+            });
+            dest
+        })?;
+        let fb_ret_ty = self.erased_builtin_fallback_ret_ty(method, args, result_ty);
+        self.convert_erased_chain_value(raw, fb_ret_ty, result_ty)
+    }
+
     /// For a method call on a receiver of unknown type: read the receiver's
     /// runtime struct type id ONCE (`rt_struct_type_id`, 0 for anything that
     /// is not a typed struct), and when it is non-zero compare it inline with
     /// each `owners` entry; on a hit call that owner's method directly. A
     /// collection receiver therefore pays one runtime call whatever the
-    /// number of owners. The result is converted to `result_ty` (the
-    /// representation of the fallback call) and kept in a temp local. Leaves
-    /// the builder in the miss block, where the caller lowers its fallback and
-    /// hands the result to [`Self::finish_erased_receiver_owner_chain`].
+    /// number of owners. When `untyped_collection_method` is `Some(method)`
+    /// (the erased trait-virtual path for a builtin collection name), the
+    /// `actual_id == 0` branch takes the builtin collection fallback directly
+    /// and merges into `merge_block`, while `actual_id != 0` after all owner
+    /// misses reaches `fallback_block` (the vtable call). The result is
+    /// converted to `result_ty` and kept in a temp local (omitted when
+    /// `result_ty == TypeId::VOID`). Leaves the builder in `fallback_block`,
+    /// where the caller lowers its fallback and hands the result to
+    /// [`Self::finish_erased_receiver_owner_chain`].
     /// `arg_regs` are the arguments as lowered, before any coercion.
     fn lower_erased_receiver_owner_chain(
         &mut self,
@@ -122,27 +266,41 @@ impl<'a> MirLowerer<'a> {
         arg_regs: &[VReg],
         owners: &[(String, i64)],
         result_ty: TypeId,
-    ) -> MirLowerResult<Option<(usize, BlockId)>> {
-        if owners.is_empty() {
+        untyped_collection_method: Option<&str>,
+    ) -> MirLowerResult<Option<(Option<usize>, BlockId)>> {
+        if owners.is_empty() && untyped_collection_method.is_none() {
             return Ok(None);
         }
-        let temp_local = self.with_func(|func, _| {
-            let index = func.params.len() + func.locals.len();
-            func.locals.push(MirLocal {
-                name: format!("__erased_method_{}", index),
-                ty: result_ty,
-                kind: LocalKind::Local,
-                is_ghost: false,
-            });
-            index
-        })?;
+        let temp_local = if result_ty == TypeId::VOID {
+            None
+        } else {
+            Some(self.with_func(|func, _| {
+                let index = func.params.len() + func.locals.len();
+                func.locals.push(MirLocal {
+                    name: format!("__erased_method_{}", index),
+                    ty: result_ty,
+                    kind: LocalKind::Local,
+                    is_ghost: false,
+                });
+                index
+            })?)
+        };
         let merge_block = self.with_func(|func, _| func.new_block())?;
-        let (actual_id, fallback_block, compare_block) = self.with_func(|func, current_block| {
+        let (actual_id, untyped_block, fallback_block, compare_block) = self.with_func(|func, current_block| {
             let actual_id = func.new_vreg();
             let zero = func.new_vreg();
             let untyped = func.new_vreg();
             let fallback_block = func.new_block();
-            let compare_block = func.new_block();
+            let untyped_block = if untyped_collection_method.is_some() {
+                func.new_block()
+            } else {
+                fallback_block
+            };
+            let compare_block = if owners.is_empty() {
+                fallback_block
+            } else {
+                func.new_block()
+            };
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::Call {
                 dest: Some(actual_id),
@@ -158,64 +316,77 @@ impl<'a> MirLowerer<'a> {
             });
             block.terminator = Terminator::Branch {
                 cond: untyped,
-                then_block: fallback_block,
+                then_block: untyped_block,
                 else_block: compare_block,
             };
-            (actual_id, fallback_block, compare_block)
+            (actual_id, untyped_block, fallback_block, compare_block)
         })?;
-        self.set_current_block(compare_block)?;
-        let last = owners.len() - 1;
-        for (position, (func_name, type_id)) in owners.iter().enumerate() {
-            let (hit_block, miss_block) = self.with_func(|func, current_block| {
-                let id_reg = func.new_vreg();
-                let is_owner = func.new_vreg();
-                let hit_block = func.new_block();
-                let miss_block = if position == last { fallback_block } else { func.new_block() };
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::ConstInt {
-                    dest: id_reg,
-                    value: *type_id,
-                });
-                block.instructions.push(MirInst::BinOp {
-                    dest: is_owner,
-                    op: BinOp::Eq,
-                    left: actual_id,
-                    right: id_reg,
-                });
-                block.terminator = Terminator::Branch {
-                    cond: is_owner,
-                    then_block: hit_block,
-                    else_block: miss_block,
-                };
-                (hit_block, miss_block)
-            })?;
-            self.set_current_block(hit_block)?;
-            let mut owner_args = arg_regs.to_vec();
-            self.box_method_args_for_any_params(func_name, args, &mut owner_args)?;
-            let owner_name = func_name.clone();
-            let raw = self.with_func(|func, current_block| {
-                let dest = func.new_vreg();
-                func.block_mut(current_block).unwrap().instructions.push(MirInst::MethodCallStatic {
-                    dest: Some(dest),
-                    receiver: receiver_reg,
-                    func_name: owner_name,
-                    args: owner_args,
-                });
-                dest
-            })?;
-            let owner_ret = self
-                .hir_functions_by_name
-                .get(func_name)
-                .map(|f| f.return_type)
-                .unwrap_or(TypeId::ANY);
-            let value = if self.slot_holds_tagged_value(result_ty) {
-                self.box_scalar_for_tagged_slot(result_ty, owner_ret, raw)?
-            } else {
-                self.unbox_scalar_for_raw_slot(result_ty, owner_ret, raw)?
-            };
-            self.store_erased_chain_result(temp_local, value, result_ty)?;
+        if let Some(collection_method) = untyped_collection_method {
+            self.set_current_block(untyped_block)?;
+            let value =
+                self.lower_erased_collection_fallback(receiver_reg, collection_method, args, arg_regs, result_ty)?;
+            if let Some(local_idx) = temp_local {
+                self.store_erased_chain_result(local_idx, value, result_ty)?;
+            }
             self.finalize_block_jump(merge_block)?;
-            self.set_current_block(miss_block)?;
+        }
+        self.set_current_block(compare_block)?;
+        if !owners.is_empty() {
+            let last = owners.len() - 1;
+            for (position, (func_name, type_id)) in owners.iter().enumerate() {
+                let (hit_block, miss_block) = self.with_func(|func, current_block| {
+                    let id_reg = func.new_vreg();
+                    let is_owner = func.new_vreg();
+                    let hit_block = func.new_block();
+                    let miss_block = if position == last {
+                        fallback_block
+                    } else {
+                        func.new_block()
+                    };
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::ConstInt {
+                        dest: id_reg,
+                        value: *type_id,
+                    });
+                    block.instructions.push(MirInst::BinOp {
+                        dest: is_owner,
+                        op: BinOp::Eq,
+                        left: actual_id,
+                        right: id_reg,
+                    });
+                    block.terminator = Terminator::Branch {
+                        cond: is_owner,
+                        then_block: hit_block,
+                        else_block: miss_block,
+                    };
+                    (hit_block, miss_block)
+                })?;
+                self.set_current_block(hit_block)?;
+                let mut owner_args = arg_regs.to_vec();
+                self.box_method_args_for_any_params(func_name, args, &mut owner_args)?;
+                let owner_name = func_name.clone();
+                let raw = self.with_func(|func, current_block| {
+                    let dest = func.new_vreg();
+                    func.block_mut(current_block).unwrap().instructions.push(MirInst::MethodCallStatic {
+                        dest: Some(dest),
+                        receiver: receiver_reg,
+                        func_name: owner_name,
+                        args: owner_args,
+                    });
+                    dest
+                })?;
+                let owner_ret = self
+                    .hir_functions_by_name
+                    .get(func_name)
+                    .map(|f| f.return_type)
+                    .unwrap_or(TypeId::ANY);
+                let value = self.convert_erased_chain_value(raw, owner_ret, result_ty)?;
+                if let Some(local_idx) = temp_local {
+                    self.store_erased_chain_result(local_idx, value, result_ty)?;
+                }
+                self.finalize_block_jump(merge_block)?;
+                self.set_current_block(miss_block)?;
+            }
         }
         Ok(Some((temp_local, merge_block)))
     }
@@ -224,31 +395,44 @@ impl<'a> MirLowerer<'a> {
     /// owner chain opened by [`Self::lower_erased_receiver_owner_chain`].
     fn finish_erased_receiver_owner_chain(
         &mut self,
-        chain: Option<(usize, BlockId)>,
+        chain: Option<(Option<usize>, BlockId)>,
         value: VReg,
         result_ty: TypeId,
     ) -> MirLowerResult<VReg> {
         let Some((temp_local, merge_block)) = chain else {
             return Ok(value);
         };
-        self.store_erased_chain_result(temp_local, value, result_ty)?;
+        if let Some(local_idx) = temp_local {
+            self.store_erased_chain_result(local_idx, value, result_ty)?;
+        }
         self.finalize_block_jump(merge_block)?;
         self.set_current_block(merge_block)?;
-        self.with_func(|func, current_block| {
-            let addr = func.new_vreg();
-            let dest = func.new_vreg();
-            let block = func.block_mut(current_block).unwrap();
-            block.instructions.push(MirInst::LocalAddr {
-                dest: addr,
-                local_index: temp_local,
-            });
-            block.instructions.push(MirInst::Load {
-                dest,
-                addr,
-                ty: result_ty,
-            });
-            dest
-        })
+        if let Some(local_idx) = temp_local {
+            self.with_func(|func, current_block| {
+                let addr = func.new_vreg();
+                let dest = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::LocalAddr {
+                    dest: addr,
+                    local_index: local_idx,
+                });
+                block.instructions.push(MirInst::Load {
+                    dest,
+                    addr,
+                    ty: result_ty,
+                });
+                dest
+            })
+        } else {
+            self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block)
+                    .unwrap()
+                    .instructions
+                    .push(MirInst::ConstInt { dest, value: 0 });
+                dest
+            })
+        }
     }
 
     fn store_erased_chain_result(&mut self, temp_local: usize, value: VReg, ty: TypeId) -> MirLowerResult<()> {
@@ -678,8 +862,9 @@ impl<'a> MirLowerer<'a> {
         method: &str,
         args: &[HirExpr],
         dispatch: &DispatchMode,
+        expr_ty: TypeId,
     ) -> MirLowerResult<VReg> {
-        self.lower_method_call_expr_with_generics(receiver, method, args, dispatch, &[])
+        self.lower_method_call_expr_with_generics(receiver, method, args, dispatch, &[], expr_ty)
     }
 
     pub(super) fn lower_method_call_expr_with_generics(
@@ -689,6 +874,7 @@ impl<'a> MirLowerer<'a> {
         args: &[HirExpr],
         dispatch: &DispatchMode,
         generic_args: &[TypeId],
+        expr_ty: TypeId,
     ) -> MirLowerResult<VReg> {
         let receiver_local_ty: Option<TypeId> = self.recover_receiver_type(receiver);
 
@@ -3316,32 +3502,56 @@ impl<'a> MirLowerer<'a> {
                     // The trait was found by NAME for a receiver of unknown
                     // type. An object of a class that declares its own
                     // `method` without implementing that trait carries no
-                    // vtable: test for each such class first and call its
-                    // method directly; only the rest go through the vtable
-                    // (doc/08_tracking/bug/erased_receiver_trait_and_class_method_vtable_crash_2026-12-09.md).
-                    let erased_chain = if recv_type_name.is_none() && declared_dispatch.is_none() {
+                    // vtable, and a builtin collection (array/dict/tuple/text)
+                    // has `rt_struct_type_id == 0` and no vtable either:
+                    // - `actual_id == 0` for a builtin-collection name goes to
+                    //   the collection fallback (`rt_get`+`rt_unwrap_or_self`,
+                    //   `rt_contains`, etc.);
+                    // - `actual_id != 0` tests each non-implementing owner and
+                    //   only misses take the vtable call (trait implementers).
+                    // When HIR typed the unannotated call `TypeId::ANY`, every
+                    // non-implementing owner joins the chain regardless of its
+                    // return type and the vtable result is boxed into `ANY`
+                    // (doc/08_tracking/bug/erased_receiver_collection_method_gaps_2026-12-09.md).
+                    let is_erased_trait_fallback = recv_type_name.is_none() && declared_dispatch.is_none();
+                    let chain_result_ty = if is_erased_trait_fallback && expr_ty == TypeId::ANY {
+                        TypeId::ANY
+                    } else {
+                        return_type
+                    };
+                    let erased_chain = if is_erased_trait_fallback {
                         let implementers: Vec<String> = self
                             .dependency_graph
                             .get_implementations(&trait_name)
                             .map(|impls| impls.to_vec())
                             .unwrap_or_default();
-                        // HIR typed this call with the TRAIT's return type
-                        // (`agreed_trait_method_return_type`), so only an owner
-                        // returning exactly that type can answer here; any
-                        // other result would be reinterpreted as it. Owners
-                        // with another return type keep the vtable call.
                         let owners: Vec<(String, i64)> = self
                             .erased_receiver_method_owners(method, args.len(), |owner| {
                                 implementers.iter().any(|i| i == owner)
                             })
                             .into_iter()
                             .filter(|(func_name, _)| {
-                                self.hir_functions_by_name
-                                    .get(func_name)
-                                    .is_some_and(|f| f.return_type == return_type)
+                                chain_result_ty == TypeId::ANY
+                                    || self
+                                        .hir_functions_by_name
+                                        .get(func_name)
+                                        .is_some_and(|f| f.return_type == return_type)
                             })
                             .collect();
-                        self.lower_erased_receiver_owner_chain(receiver_reg, args, &arg_regs, &owners, return_type)?
+                        let untyped_collection =
+                            crate::codegen::instr::closures_structs::is_bare_builtin_collection_method(
+                                method,
+                                args.len(),
+                            )
+                            .then_some(method);
+                        self.lower_erased_receiver_owner_chain(
+                            receiver_reg,
+                            args,
+                            &arg_regs,
+                            &owners,
+                            chain_result_ty,
+                            untyped_collection,
+                        )?
                     } else {
                         None
                     };
@@ -3360,39 +3570,68 @@ impl<'a> MirLowerer<'a> {
                         });
                         dest
                     })?;
-                    self.finish_erased_receiver_owner_chain(erased_chain, dest, return_type)
+                    let vtable_val = self.convert_erased_chain_value(dest, return_type, chain_result_ty)?;
+                    self.finish_erased_receiver_owner_chain(erased_chain, vtable_val, chain_result_ty)
                 } else {
-                    // No trait or owner claimed `.get(i)` on an erased receiver:
-                    // the backends would reach the receiver-dispatched `rt_get`,
-                    // which reads a TAGGED index. Box it here by its HIR type
-                    // (int boxed, float raw: dict float keys are stored raw)
-                    // instead of by their lossy vreg maps
-                    // (doc/08_tracking/bug/erased_receiver_get_untyped_runtime_index_raw_2026-12-09.md).
-                    //
-                    // `rt_get` answers for collections only. An object of a
-                    // user class or struct declaring its own `get` reaches
-                    // here too (a class argument is not specialized into the
-                    // callee, a struct one is): test for each such owner
-                    // first and call its method
-                    // (doc/08_tracking/bug/erased_receiver_class_get_routed_to_rt_get_2026-12-09.md).
-                    if func_name == "get"
-                        && args.len() == 1
-                        && receiver_local_ty.unwrap_or(receiver.ty) == TypeId::ANY
-                    {
+                    // No trait or owner claimed this call on an erased
+                    // (`ANY`) receiver: test registered user-class owners
+                    // first before falling back to the builtin collection
+                    // runtime (`rt_get` + `rt_unwrap_or_self`, `rt_contains`,
+                    // `rt_find`, ...) or bare static dispatch
+                    // (doc/08_tracking/bug/erased_receiver_collection_method_gaps_2026-12-09.md).
+                    let is_erased_unknown =
+                        recv_type_name.is_none() && receiver_local_ty.unwrap_or(receiver.ty) == TypeId::ANY;
+                    if func_name == "get" && args.len() == 1 && is_erased_unknown {
                         let owners = self.erased_receiver_method_owners(method, args.len(), |_| false);
-                        let erased_chain =
-                            self.lower_erased_receiver_owner_chain(receiver_reg, args, &arg_regs, &owners, TypeId::ANY)?;
-                        let index = self.box_runtime_key_by_hir_type(arg_regs[0], args[0].ty)?;
-                        let dest = self.with_func(|func, current_block| {
-                            let dest = func.new_vreg();
-                            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
-                                dest: Some(dest),
-                                target: crate::mir::effects::CallTarget::from_name("rt_get"),
-                                args: vec![receiver_reg, index],
-                            });
-                            dest
-                        })?;
+                        let erased_chain = self.lower_erased_receiver_owner_chain(
+                            receiver_reg,
+                            args,
+                            &arg_regs,
+                            &owners,
+                            TypeId::ANY,
+                            None,
+                        )?;
+                        let dest = self.lower_erased_collection_fallback(
+                            receiver_reg,
+                            "get",
+                            args,
+                            &arg_regs,
+                            TypeId::ANY,
+                        )?;
                         return self.finish_erased_receiver_owner_chain(erased_chain, dest, TypeId::ANY);
+                    }
+                    if is_erased_unknown {
+                        let chain_result_ty = expr_ty;
+                        let owners: Vec<(String, i64)> = self
+                            .erased_receiver_method_owners(method, args.len(), |_| false)
+                            .into_iter()
+                            .filter(|(owner_fn, _)| {
+                                chain_result_ty == TypeId::ANY
+                                    || chain_result_ty == TypeId::VOID
+                                    || self
+                                        .hir_functions_by_name
+                                        .get(owner_fn)
+                                        .is_some_and(|f| f.return_type == chain_result_ty)
+                            })
+                            .collect();
+                        if !owners.is_empty() {
+                            let erased_chain = self.lower_erased_receiver_owner_chain(
+                                receiver_reg,
+                                args,
+                                &arg_regs,
+                                &owners,
+                                chain_result_ty,
+                                None,
+                            )?;
+                            let fb_val = self.lower_erased_collection_fallback(
+                                receiver_reg,
+                                &func_name,
+                                args,
+                                &arg_regs,
+                                chain_result_ty,
+                            )?;
+                            return self.finish_erased_receiver_owner_chain(erased_chain, fb_val, chain_result_ty);
+                        }
                     }
                     self.box_method_args_for_any_params(&func_name, args, &mut arg_regs)?;
                     // Fallback: not a registered trait method — use static dispatch

@@ -253,7 +253,8 @@ pub fn owner_serve_cycle<B: BrokerBackendV1>(cfg: DaemonConfig, owner: BrokerOwn
 pub struct OwnerAnswerV1<B>:
     owner: BrokerOwnerV1
     backend: B
-    # None = a ledger/state publish failed: send nothing and stop the cycle.
+    # None = a ledger/state publish failed: the spool sends nothing, the socket lane sends an
+    # empty frame; both stop the current cycle/tick.
     reply: DaemonResponse?
 
 # One request through the pure core with the ledger and state publishes around it. Shared by
@@ -300,12 +301,15 @@ pub fn owner_serve_sock<B: BrokerBackendV1>(cfg: DaemonConfig, l: BrokerListener
                 val a = owner_answer_v1(cfg, cur, be, d, now)
                 cur = a.owner
                 be = a.backend
+                n = n + 1
                 match a.reply:
                     case Some(r): broker_sock_reply(inb.conn, daemon_response_to_text(r))
-                    # No reply: the client's call fails after send and is treated as a spool
-                    # timeout (OutcomeUnknown for a mutation), exactly like a failed spool write.
-                    case None: broker_sock_reply(inb.conn, "")
-                n = n + 1
+                    # No reply (a ledger/state publish failed): send an empty frame, which the
+                    # client answers as OutcomeUnknown for a mutation, and stop this tick exactly
+                    # like owner_serve_cycle stops its spool cycle.
+                    case None:
+                        broker_sock_reply(inb.conn, "")
+                        break
             case Ok(None): break
             case Err(_): n = n + 1
     OwnerServeV1(owner: cur, backend: be, handled: n)

@@ -404,7 +404,7 @@ pub struct Lowerer {
     /// (`unannotated_body_result`: the type, the range of a literal-only
     /// result, and the range of every integer literal on any return path);
     /// its `return_type` is only ANY or VOID.
-    pub(super) unannotated_fn_results: HashMap<String, (TypeId, Option<LiteralRange>, Option<(i64, i64)>)>,
+    pub(super) unannotated_fn_results: HashMap<String, (TypeId, Option<LiteralRange>, Option<(i64, i64)>, bool)>,
     /// fn-value argument result checks against a function with no annotated
     /// result whose body was not lowered yet: (symbol, slot result, message
     /// prefix), judged once every body is lowered

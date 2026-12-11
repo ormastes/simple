@@ -2,7 +2,7 @@
 
 - **ID:** `pure_simple_parser_mut_pattern_paren_lambda_divergence_2026-12-09`
 - **Severity:** P1 (each occurrence stops every full-CLI / Stage 2 native build in the parse phase)
-- **Status:** open — owner decision requested (below); live sites fixed, tree ratchet added
+- **Status:** resolved (Option 1 — pure-Simple parser grown to match seed grammar, 2026-12-11)
 - **Layer:** `src/compiler/10.frontend` (pure-Simple parser) vs `src/compiler_rust/parser` (Rust seed)
 - **Found by:** release-tip triage 2026-12-09; PRs #15639 and #15640 fixed the sites that broke the tip
 
@@ -127,6 +127,36 @@ Pick one, so the two parsers stop disagreeing:
    decide whether `\:` should keep capture-all in the seed at all.
 
 Until decided, the ratchet (run by hand until its bootstrap row is promoted from `todo`) keeps new occurrences out of `src/`.
+
+## Resolution (2026-12-11, Option 1)
+
+Selected Option 1 (grow the pure-Simple parser to match the seed grammar):
+
+1. **Parenthesized backslash lambdas (`\():`, `\(x):`, `\(a, b):`)**:
+   - `src/compiler/10.frontend/core/_ParserPrimary/primary_expr.spl` parses an
+     optional `(` param-list `)` after `\` before entering the shared
+     `lex_enable_forced_indentation()` / `:` / body path, rejecting malformed
+     forms such as `\(a, ): x` and `\(123): x` with a parse error.
+2. **`mut` binding inside constructor/tuple patterns (`Some(mut x)`, `Ok(mut stream)`, `Pair(mut a, b)` in `match`, `if val`, `while val`)**:
+   - Added scoped `par_pattern_depth` on `ExprNestState` (`parser_expr.spl`,
+     reset in `parser_init_with_path` and swapped by `ParseContext`), entered
+     around pattern heads in `parse_if_stmt`, `parse_while_stmt`,
+     `parse_match_arms_common` (`case` and caseless arms), `parse_receive_stmt`,
+     and `parse_if_expr` (`parser_stmts.spl`), and restored before guards/bodies.
+   - `parse_call_arg_raw()` (`parser_expr.spl`) and `parse_primary_expr()`
+     (`primary_expr.spl`) rewrite `mut <ident>` inside pattern heads to the
+     marker call `__mut_pattern(name)` (leaving bare `mut` with no following
+     binding identifier as a normal identifier).
+   - `convert_flat_pattern` (`_FlatAstBridge/convert_nodes.spl`) lowers
+     `__mut_pattern(name)` to `PatternKind.Binding(name, true)`, which HIR
+     lowering (`expression_components.spl`) defines as a mutable variable
+     (`HirPatternKind.Binding(sym, true)` / `sym.is_mutable == true`).
+   - The pure-Simple core interpreter (`eval.spl`, `eval_tables.spl`,
+     `resolve.spl`) recognizes `__mut_pattern(name)` (and tuple patterns) when
+     matching arms and refreshes fast-local slots on match binding.
+3. **Documentation & regression coverage**:
+   - Documented both forms in `doc/07_guide/quick_reference/syntax_quick_reference.md`.
+   - Added unit regression spec `test/01_unit/compiler/frontend/mut_pattern_and_paren_lambda_spec.spl`.
 
 ## Related: release tip Stage 2 after #15640 (not this bug)
 

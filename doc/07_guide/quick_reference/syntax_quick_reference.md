@@ -1043,8 +1043,14 @@ code use `ch.char_code_at(0)`, not `ch.to_int()`.
 
 ```text
 # Short form
+val zero = \: 7
 val double = \x: x * 2
 val add = \a, b: a + b
+
+# Parenthesized parameter list (accepted by both seed and pure-Simple parsers)
+val zero_paren = \(): 7
+val single_paren = \(frame): frame
+val pair_paren = \(a, b): a + b
 
 # With type annotations
 val parse = \s: text: s.to_int() ?? 0   # text.to_int() is i64?
@@ -1054,6 +1060,10 @@ val process = \x:
     val result = compute(x)
     result * 2
 ```
+
+`\(): expr` and `\:` both declare a zero-parameter lambda; in the self-hosted
+compiler they produce the same lambda AST (under the Rust bootstrap seed, bare
+`\:` sets capture-all whereas `\():` captures only referenced locals).
 
 ### Trailing Lambda
 
@@ -1189,6 +1199,23 @@ match point:
         print "on y-axis at {y}"
     case (x, y):
         print "at ({x}, {y})"
+
+# Mutable bindings inside constructor and tuple patterns (`match`, `if val`, `while val`)
+match opt:
+    case Some(mut x):
+        x = x + 1
+    case None:
+        pass
+
+if val Ok(mut stream) = listener.accept():
+    stream.close()
+
+while val Some(mut item) = queue.pop():
+    item.process()
+
+match pair:
+    case Pair(mut a, b):
+        a = a + b
 
 # Struct destructuring
 match person:

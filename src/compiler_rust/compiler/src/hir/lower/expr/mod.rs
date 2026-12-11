@@ -2050,9 +2050,10 @@ impl Lowerer {
 
         // Look up return type from module functions
         let recv_ty = receiver_hir.ty;
+        let unannotated_erased = self.is_unannotated_erased_receiver(&receiver_hir, ctx);
         let mut return_ty = match tuple_get_return_ty {
             Some(ty) => ty,
-            None => self.method_return_type_marking_guess(recv_ty, method),
+            None => self.method_return_type_marking_guess_with_erased(recv_ty, method, unannotated_erased),
         };
         if let Some(&first_generic) = resolved_generic_args.first() {
             if first_generic != TypeId::ANY
@@ -2146,7 +2147,16 @@ impl Lowerer {
     }
 
     pub(in crate::hir::lower) fn method_return_type_marking_guess(&mut self, recv_ty: TypeId, method: &str) -> TypeId {
-        let ty = self.lookup_method_return_type(recv_ty, method);
+        self.method_return_type_marking_guess_with_erased(recv_ty, method, false)
+    }
+
+    fn method_return_type_marking_guess_with_erased(
+        &mut self,
+        recv_ty: TypeId,
+        method: &str,
+        unannotated_erased: bool,
+    ) -> TypeId {
+        let ty = self.lookup_method_return_type_with_erased(recv_ty, method, unannotated_erased);
         // A suffix-GUESSED `Result` return is tagged too, so the unknown-method
         // check never rejects code typed only by a guess.
         if self.last_method_return_guessed.get()
@@ -2214,8 +2224,17 @@ impl Lowerer {
 
     /// Look up the return type of a method from pre-registered signatures.
     fn lookup_method_return_type(&self, recv_ty: TypeId, method: &str) -> TypeId {
+        self.lookup_method_return_type_with_erased(recv_ty, method, false)
+    }
+
+    fn lookup_method_return_type_with_erased(
+        &self,
+        recv_ty: TypeId,
+        method: &str,
+        unannotated_erased: bool,
+    ) -> TypeId {
         self.last_method_return_guessed.set(false);
-        let ret = self.lookup_method_return_type_inner(recv_ty, method);
+        let ret = self.lookup_method_return_type_inner_with_erased(recv_ty, method, unannotated_erased);
         if std::env::var("SIMPLE_DEBUG_METHOD_DISPATCH").is_ok() {
             eprintln!(
                 "[HIR-METHOD-RET] .{} recv_ty={:?} recv_hir={:?} -> {:?} ({:?})",
@@ -2227,6 +2246,41 @@ impl Lowerer {
             );
         }
         ret
+    }
+
+    /// True when `receiver` is an unannotated parameter (`fn g(b, i)`) or an
+    /// explicitly `Any`-annotated local (`b: Any`), rather than a declared
+    /// trait-typed receiver (`x: Trait`, `val h = make_host()`, `Trait?`,
+    /// `self.backend`). Such a receiver can hold a builtin collection, a trait
+    /// implementer, or an unrelated class whose method returns another type.
+    fn is_unannotated_erased_receiver(&self, receiver: &HirExpr, ctx: &FunctionContext) -> bool {
+        if receiver.ty != TypeId::ANY {
+            return false;
+        }
+        let HirExprKind::Local(idx) = receiver.kind else {
+            return false;
+        };
+        let Some(local) = ctx.locals.get(idx) else {
+            return false;
+        };
+        if local.trait_dispatch_owner.is_some() {
+            return false;
+        }
+        ctx.uninferred_locals.contains_key(&idx)
+            || matches!(local.type_name_hint.as_deref(), Some("Any" | "any"))
+            || matches!(
+                ctx.local_type_names.get(&local.name).map(String::as_str),
+                Some("Any" | "any")
+            )
+    }
+
+    /// True when `method_return_types` records any owner for `.method` whose
+    /// declared return type differs from `expected_ty`.
+    fn has_disagreeing_method_owner(&self, method: &str, expected_ty: TypeId) -> bool {
+        let suffix = format!(".{method}");
+        self.method_return_types
+            .iter()
+            .any(|(name, &rt)| name.ends_with(&suffix) && rt != expected_ty)
     }
 
     /// The declared return type of `method` when every trait that declares it
@@ -2277,6 +2331,15 @@ impl Lowerer {
     }
 
     fn lookup_method_return_type_inner(&self, recv_ty: TypeId, method: &str) -> TypeId {
+        self.lookup_method_return_type_inner_with_erased(recv_ty, method, false)
+    }
+
+    fn lookup_method_return_type_inner_with_erased(
+        &self,
+        recv_ty: TypeId,
+        method: &str,
+        unannotated_erased: bool,
+    ) -> TypeId {
         // Optional unwrap: `T?` is represented as `Pointer { inner: T }`
         // (type_resolver.rs). `.unwrap()`/`.expect(...)` on such a value yields
         // the inner `T`. Genuine `Option<T>`/`Result<T,E>` enum cases are already
@@ -2404,6 +2467,9 @@ impl Lowerer {
             || matches!(self.module.types.get(recv_ty), Some(HirType::Pointer { inner, .. }) if *inner == TypeId::ANY);
         if trait_like_receiver {
             if let Some(return_type) = self.agreed_trait_method_return_type(method) {
+                if unannotated_erased && self.has_disagreeing_method_owner(method, return_type) {
+                    return TypeId::ANY;
+                }
                 return return_type;
             }
         }
@@ -2432,6 +2498,9 @@ impl Lowerer {
             }
         }
         if impls_disagree {
+            if unannotated_erased {
+                return TypeId::ANY;
+            }
             for trait_info in self.canonical_trait_infos() {
                 if let Some(sig) = trait_info.methods.get(method) {
                     if sig.return_type != TypeId::ANY && sig.return_type != TypeId::VOID {
@@ -3759,7 +3828,35 @@ impl Lowerer {
             // Dict receiver is never a trait object.
             let result_ty = match result_ty {
                 Some(builtin_ty) if dict_kv.is_none() => {
-                    Some(self.agreed_trait_method_return_type(method).unwrap_or(builtin_ty))
+                    if self.is_unannotated_erased_receiver(&receiver, ctx) {
+                        // An unannotated/Any receiver may hold a builtin
+                        // collection, a trait implementer, or an unrelated
+                        // class whose method returns another type. Keep ANY
+                        // when the builtin itself is polymorphic (`get`,
+                        // `remove`, ...) or when any trait/class owner
+                        // disagrees on the return type, so MIR can box each
+                        // branch into ANY instead of reinterpreting it as the
+                        // trait's or builtin's return type. Declared trait
+                        // receivers (`ScreenHost`, `RenderBackend`, `Trait?`)
+                        // take the `else` arm unchanged.
+                        let trait_ret = self.agreed_trait_method_return_type(method);
+                        let effective = if builtin_ty == TypeId::ANY {
+                            TypeId::ANY
+                        } else if let Some(tr) = trait_ret {
+                            if tr != builtin_ty || self.has_disagreeing_method_owner(method, tr) {
+                                TypeId::ANY
+                            } else {
+                                tr
+                            }
+                        } else if self.has_disagreeing_method_owner(method, builtin_ty) {
+                            TypeId::ANY
+                        } else {
+                            builtin_ty
+                        };
+                        Some(effective)
+                    } else {
+                        Some(self.agreed_trait_method_return_type(method).unwrap_or(builtin_ty))
+                    }
                 }
                 other => other,
             };

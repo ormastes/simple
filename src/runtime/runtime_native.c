@@ -6043,6 +6043,27 @@ static uint64_t rt_str_first_non_ascii(const uint8_t* data, uint64_t len) {
  * runtime_simd_dispatch.h now keeps them disjoint (count in bits [29:4], valid
  * at bit 30, ASCII memo at bit 3), but this fast path has no count to write.
  * See doc/08_tracking/bug/rt_text_slice_cp_index_quadratic_scv_prime_hang_2026-11-12.md. */
+typedef struct {
+    const RtCoreString* str;
+    const uint8_t* data;
+    uint64_t len;
+    uint64_t sig;
+    uint64_t char_index;
+    uint64_t byte_index;
+} RtStringCharCursor;
+
+static _Thread_local RtStringCharCursor rt_string_char_cursors[4];
+static _Thread_local uint32_t rt_string_char_cursor_next = 0;
+
+static inline uint64_t rt_string_cursor_sig(const uint8_t* data, uint64_t len) {
+    return (((uint64_t)data[0])
+        | ((uint64_t)data[len >> 1] << 8)
+        | ((uint64_t)data[len - 1] << 16)
+        | ((uint64_t)data[len >> 2] << 24)
+        | ((uint64_t)data[(len * 3) >> 2] << 32))
+        ^ (len * 0x9e3779b97f4a7c15ULL);
+}
+
 int64_t rt_string_char_code_at(int64_t string, int64_t index) {
     RtCoreString* s = rt_core_as_string_or_data(string);
     const uint8_t* data;
@@ -6058,11 +6079,10 @@ int64_t rt_string_char_code_at(int64_t string, int64_t index) {
         if (!data) return 0;
         len = strlen((const char*)data);
     }
-    if ((uint64_t)index >= len) {
+    if (len == 0 || (uint64_t)index >= len) {
         /* Byte length bounds the character count, so an index at or past it can
-         * only resolve inside a multi-byte string; let the walk decide (it
-         * returns 0 when the index is genuinely out of range). */
-        if (s && (s->reserved & SIMD_CACHE_FLAG_IS_ASCII)) return 0;
+         * never resolve even inside a multi-byte string. */
+        return 0;
     } else if (s && (s->reserved & SIMD_CACHE_FLAG_IS_ASCII)) {
         return data[index];
     } else {
@@ -6076,7 +6096,25 @@ int64_t rt_string_char_code_at(int64_t string, int64_t index) {
             /* `index` lies strictly inside the ASCII prefix. */
             return data[index];
         }
-        /* Multi-byte content at or before `index`: fall through to the walk. */
+        /* Skip the proven ASCII prefix before resuming from cursor or walking. */
+        byte_index = first_hi;
+        char_index = first_hi;
+    }
+    int hit_slot = -1;
+    uint64_t sig = 0;
+    if (s && data) {
+        sig = rt_string_cursor_sig(data, len);
+        for (int slot = 0; slot < 4; ++slot) {
+            const RtStringCharCursor* c = &rt_string_char_cursors[slot];
+            if (c->str == s && c->data == data && c->len == len && c->sig == sig) {
+                hit_slot = slot;
+                if (c->byte_index <= len && (uint64_t)index >= c->char_index && c->char_index >= char_index) {
+                    char_index = c->char_index;
+                    byte_index = c->byte_index;
+                }
+                break;
+            }
+        }
     }
     while (byte_index < len) {
         uint8_t b0 = data[byte_index];
@@ -6092,9 +6130,19 @@ int64_t rt_string_char_code_at(int64_t string, int64_t index) {
             width = 4;
             code = ((int64_t)(b0 & 7) << 18) | ((int64_t)(data[byte_index + 1] & 63) << 12) | ((int64_t)(data[byte_index + 2] & 63) << 6) | (data[byte_index + 3] & 63);
         }
-        if (char_index == (uint64_t)index) return code;
+        if (char_index == (uint64_t)index) {
+            if (s && data) {
+                int dst = (hit_slot >= 0) ? hit_slot : (int)(rt_string_char_cursor_next++ & 3U);
+                rt_string_char_cursors[dst] = (RtStringCharCursor){ s, data, len, sig, char_index, byte_index };
+            }
+            return code;
+        }
         byte_index += width;
         char_index += 1;
+    }
+    if (s && data) {
+        int dst = (hit_slot >= 0) ? hit_slot : (int)(rt_string_char_cursor_next++ & 3U);
+        rt_string_char_cursors[dst] = (RtStringCharCursor){ s, data, len, sig, char_index, byte_index };
     }
     return 0;
 }

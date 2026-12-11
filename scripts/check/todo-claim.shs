@@ -1,0 +1,930 @@
+#!/bin/sh
+# todo-claim.shs -- "working" claims for the TODO DB (doc/08_tracking/todo/todo_db.sdn).
+#
+# Concurrent agents must not work the same TODO. A claim appends a row to the
+# side table:
+#   todo_work_claims |todo_id, state, session_id, claimed_at, heartbeat_at, prev_status, note|
+# state: working, waiting_verify, released, done. History is kept.
+# Main table `todos` keeps exactly 11 columns (required by check-tracking-doc-registration
+# and todo-scan). When `prev_status` is `open`, claiming flips `todos.status` to
+# `in_progress` (restored to `open` on release/reap). When `prev_status` is `blocked`,
+# `todos.status` remains `blocked` so blocked tracking docs stay consistent while the
+# active `working` row in `todo_work_claims` records who is working on unblocking it.
+#
+# Usage:
+#   todo-claim.shs claim <todo_id> <session_id> [note]
+#   todo-claim.shs claim-many <session_id> <note> <todo_id> [todo_id ...]
+#   todo-claim.shs heartbeat <todo_id> <session_id>
+#   todo-claim.shs heartbeat-session <session_id>
+#   todo-claim.shs release <todo_id> <session_id>
+#   todo-claim.shs release-many <session_id> <todo_id> [todo_id ...]
+#   todo-claim.shs done <todo_id> <session_id> [--pr <n> | <n>]
+#   todo-claim.shs wait-verify <todo_id> <session_id> <required-check>
+#   todo-claim.shs check <todo_id>
+#   todo-claim.shs status <todo_id>
+#   todo-claim.shs list-active
+#   todo-claim.shs list                 (alias of list-active)
+#   todo-claim.shs reap [--max-age 24h] [--report]
+#   todo-claim.shs show <todo_id> --intent for_working --session <id> [--note <n>]
+#   todo-claim.shs show <todo_id> --intent not_for_working        (read-only)
+#   todo-claim.shs --selftest
+#
+# Exit codes: 0 ok, 2 usage/error, 3 refused (held by another live session or
+# not the holder), 4 not claimable (todo closed/unknown).
+# Env (specs): TODO_CLAIM_DB (db path), TODO_CLAIM_NOW (ISO UTC "now"),
+#   TODO_CLAIM_MAX_AGE (e.g. 24h), TODO_CLAIM_TEST_RACE_ROW (inject a rival row).
+
+set -u
+
+die() { echo "ERROR: $*" >&2; exit 2; }
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../.." && pwd)
+DB="${TODO_CLAIM_DB:-$ROOT/doc/08_tracking/todo/todo_db.sdn}"
+RESEAL="$HERE/reseal-sdn-crc32.shs"
+. "$HERE/sdn-seal-lib.shs"
+REAL_DB="$DB"
+LOCKDIR="$REAL_DB.lock"
+WORK_DB="$REAL_DB.work.$$"
+LOCK_OWNER_FILE=''
+TABLE_HDR='todo_work_claims |todo_id, state, session_id, claimed_at, heartbeat_at, prev_status, note|'
+
+init_db() {
+    REAL_DB="$DB"
+    LOCKDIR="$REAL_DB.lock"
+    WORK_DB="$REAL_DB.work.$$"
+    [ -f "$DB" ] || die "$DB not found"
+}
+
+now_iso() { if [ -n "${TODO_CLAIM_NOW:-}" ]; then echo "$TODO_CLAIM_NOW"; else date -u +%Y-%m-%dT%H:%M:%SZ; fi; }
+
+AWKLIB='
+function epoch(ts,   y, m, d, hh, mi, ss, era, yoe, doy, doe, days, mp) {
+    if (ts !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/) return 0
+    y = substr(ts,1,4)+0; m = substr(ts,6,2)+0; d = substr(ts,9,2)+0
+    hh = substr(ts,12,2)+0; mi = substr(ts,15,2)+0; ss = substr(ts,18,2)+0
+    if (m <= 2) y -= 1
+    era = int(y / 400)
+    yoe = y - era * 400
+    mp = (m + 9) % 12
+    doy = int((153 * mp + 2) / 5) + d - 1
+    doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+    days = era * 146097 + doe - 719468
+    return days * 86400 + hh * 3600 + mi * 60 + ss
+}
+function trim(s) { gsub(/^[ \t\r]+/, "", s); gsub(/[ \t\r]+$/, "", s); return s }
+function rowid(l,   p) { sub(/^[ \t]+/, "", l); p = index(l, ","); if (p == 0) return ""; return trim(substr(l, 1, p - 1)) }
+function qsplit(line, arr,   i, c, field, n, inquote, L) {
+    n = 0; field = ""; inquote = 0; L = length(line)
+    for (i = 1; i <= L; i++) {
+        c = substr(line, i, 1)
+        if (inquote) {
+            if (c == "\"") {
+                if (substr(line, i + 1, 1) == "\"") { field = field "\""; i++ }
+                else inquote = 0
+            } else field = field c
+        } else {
+            if (c == "\"") inquote = 1
+            else if (c == ",") { n++; arr[n] = field; field = "" }
+            else field = field c
+        }
+    }
+    n++; arr[n] = field
+    return n
+}
+function replace_field(line, fn, newval,   i, c, inquote, fieldidx, start, starts, ends, L, pre, post, raw, lead) {
+    inquote = 0; fieldidx = 1; start = 1; L = length(line)
+    for (i = 1; i <= L; i++) {
+        c = substr(line, i, 1)
+        if (c == "\"") { inquote = !inquote; continue }
+        if (!inquote && c == ",") {
+            starts[fieldidx] = start; ends[fieldidx] = i - 1
+            fieldidx++
+            start = i + 1
+        }
+    }
+    starts[fieldidx] = start; ends[fieldidx] = L
+    if (!(fn in starts)) return line
+    pre = substr(line, 1, starts[fn] - 1)
+    post = substr(line, ends[fn] + 1)
+    raw = substr(line, starts[fn], ends[fn] - starts[fn] + 1)
+    lead = raw
+    sub(/[^ \t].*$/, "", lead)
+    return pre lead newval post
+}
+'
+
+to_epoch() { awk "$AWKLIB"' BEGIN { print epoch(ARGV[1]) }' "$1"; }
+
+parse_age() {
+    _num="${1%[hmds]}"
+    case "$_num" in ''|*[!0-9]*) die "bad --max-age '$1' (use 24h, 90m, 2d, 3600s)" ;; esac
+    case "$1" in
+        *h) echo $(( _num * 3600 )) ;;
+        *m) echo $(( _num * 60 )) ;;
+        *d) echo $(( _num * 86400 )) ;;
+        *) echo "$_num" ;;
+    esac
+}
+MAX_AGE_S=$(parse_age "${TODO_CLAIM_MAX_AGE:-24h}")
+LOCK_RETRIES="${TODO_CLAIM_LOCK_RETRIES:-60}"
+case "$LOCK_RETRIES" in ''|*[!0-9]*) die "bad TODO_CLAIM_LOCK_RETRIES" ;; esac
+
+valid_todo_id() {
+    case "$1" in
+        -*) die "flag-like value '$1' is not a valid todo id" ;;
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+valid_session_id() {
+    case "$1" in
+        -*) die "flag-like value '$1' is not a valid session id" ;;
+        ''|*[!A-Za-z0-9._/:+-]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+flagval() { case "$2" in --*) die "$1 got flag-like value '$2'" ;; esac; }
+clean_note() { printf '%s' "$1" | tr '\r\n\t' '   ' | tr '"' ' ' | tr "'" ' ' | tr '\134' ' '; }
+
+# --- table readers ---------------------------------------------------------
+claims_tsv() {
+    awk -F'\n' '
+    function trim(s) { gsub(/^[ \t\r]+/, "", s); gsub(/[ \t\r]+$/, "", s); return s }
+    /^todo_work_claims \|/ { t = 1; next }
+    t && (/^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/) { t = 0 }
+    t && /^[ \t]*[^ \t#\r]/ {
+        s = $0; sub(/^[ \t]+/, "", s); sub(/\r$/, "", s)
+        for (i = 1; i <= 6; i++) {
+            p = index(s, ",")
+            if (p == 0) { f[i] = trim(s); s = "" }
+            else { f[i] = trim(substr(s, 1, p - 1)); s = substr(s, p + 1) }
+        }
+        n = trim(s); gsub(/^"|"$/, "", n)
+        printf "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", NR, f[1], f[2], f[3], f[4], f[5], f[6], n
+    }' "$DB"
+}
+
+main_status() {
+    awk -v id="$1" "$AWKLIB"'
+    /^todos \|/ { t = 1; next }
+    t && (/^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/) { t = 0 }
+    t && /^[ \t]*[^ \t#\r]/ && rowid($0) == id {
+        m = qsplit($0, f)
+        if (m >= 11) { print trim(f[10]); exit }
+    }' "$DB"
+}
+
+set_main_status() { # todo_id new_status
+    _tmp="$DB.edit.$$"
+    awk -v id="$1" -v st="$2" "$AWKLIB"'
+    /^todos \|/ { t = 1; print; next }
+    t && (/^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/) { t = 0 }
+    t && /^[ \t]*[^ \t#\r]/ && rowid($0) == id {
+        print replace_field($0, 10, st); next
+    }
+    { print }' "$DB" > "$_tmp" && mv "$_tmp" "$DB"
+}
+
+load_current() { # todo_id
+    C_STATE=none; C_SESSION=''; C_CLAIMED=''; C_HB=''; C_PREV=''; C_NOTE=''; C_LIVE=0; C_STALE=0
+    _out=$(claims_tsv | awk -F'\t' -v id="$1" '
+    $2 == id { n++; st[n]=$3; se[n]=$4; cl[n]=$5; hb[n]=$6; pv[n]=$7; nt[n]=$8
+               if ($3 != "working" && $5 > cut) cut = $5 }
+    END {
+        h = 0
+        for (i = 1; i <= n; i++)
+            if (st[i] == "working" && cl[i] > cut && (h == 0 || cl[i] < cl[h])) h = i
+        if (h == 0) for (i = 1; i <= n; i++) if (h == 0 || cl[i] >= cl[h]) h = i
+        if (h > 0) printf "C_STATE=%s\nC_SESSION=%s\nC_CLAIMED=%s\nC_HB=%s\nC_PREV=%s\nC_NOTE=%s\n", q(st[h]), q(se[h]), q(cl[h]), q(hb[h]), q(pv[h]), q(nt[h])
+    }
+    function q(s) { gsub(/\047/, "", s); return "\047" s "\047" }')
+    [ -n "$_out" ] && eval "$_out"
+    if [ "$C_STATE" = working ]; then
+        _last="$C_HB"; [ -n "$_last" ] || _last="$C_CLAIMED"
+        _le=$(to_epoch "$_last"); _ne=$(to_epoch "$(now_iso)")
+        if [ $(( _ne - _le )) -le "$MAX_AGE_S" ]; then C_LIVE=1; else C_STALE=1; fi
+    fi
+}
+
+# --- table writers ---------------------------------------------------------
+append_table_row() { # exact header, complete indented row
+    _tmp="$DB.edit.$$"
+    _table=${1%% *}
+    _headers=$(awk -v table="$_table" '
+        /^[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*[|]/ {
+            name = $0; sub(/^[ \t]+/, "", name); sub(/[ \t]*[|].*$/, "", name)
+            if (name == table) n++
+        }
+        END { print n + 0 }' "$DB")
+    [ "$_headers" -le 1 ] || die "duplicate $_table table headers"
+    if ! grep -Fqx "$1" "$DB"; then
+        [ "$_headers" -eq 0 ] || die "unexpected $_table table header"
+        _last_ch=$(tail -c 1 "$DB" 2>/dev/null | wc -l | tr -d ' ')
+        if [ "$_last_ch" = "0" ]; then
+            { cat "$DB"; printf '\n\n%s\n%s\n' "$1" "$2"; } > "$_tmp" && mv "$_tmp" "$DB"
+        else
+            { cat "$DB"; printf '\n%s\n%s\n' "$1" "$2"; } > "$_tmp" && mv "$_tmp" "$DB"
+        fi
+        return
+    fi
+    awk -v hdr="$1" -v row="$2" '
+    $0 == hdr { t = 1; print; next }
+    t && (/^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/) {
+        if (!done) { print row; done = 1 }; t = 0
+    }
+    { print }
+    END { if (t && !done) print row }' "$DB" > "$_tmp" && mv "$_tmp" "$DB"
+}
+
+append_row() { append_table_row "$TABLE_HDR" "    $1"; }
+
+remove_row() {
+    _tmp="$DB.edit.$$"
+    awk -v row="    $1" '
+    { l[NR] = $0 }
+    END { gone = 0; for (i = NR; i >= 1; i--) if (!gone && l[i] == row) { gone = 1; skip = i }
+          for (i = 1; i <= NR; i++) if (i != skip) print l[i] }' "$DB" > "$_tmp" && mv "$_tmp" "$DB"
+}
+
+set_heartbeat() { # todo_id session ts
+    _tmp="$DB.edit.$$"
+    awk -v id="$1" -v se="$2" -v ts="$3" '
+    function trim(s) { gsub(/^[ \t\r]+/, "", s); gsub(/[ \t\r]+$/, "", s); return s }
+    { l[NR] = $0 }
+    /^todo_work_claims \|/ { t = 1; next }
+    t && (/^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/) { t = 0 }
+    t && /^[ \t]*[^ \t#\r]/ {
+        s = $0; sub(/^[ \t]+/, "", s)
+        for (i = 1; i <= 6; i++) { p = index(s, ","); f[i] = trim(substr(s, 1, p - 1)); s = substr(s, p + 1) }
+        if (f[1] == id && f[2] == "working" && f[3] == se) { last = NR; cl[NR] = f[4]; pv[NR] = f[6]; nt[NR] = trim(s) }
+    }
+    END { for (i = 1; i <= NR; i++) {
+              if (i == last) print "    " id ", working, " se ", " cl[i] ", " ts ", " pv[i] ", " nt[i]
+              else print l[i] } }' "$DB" > "$_tmp" && mv "$_tmp" "$DB"
+}
+
+refuse_held() {
+    echo "REFUSED: todo $1 is being worked on by session $C_SESSION since $C_CLAIMED (last heartbeat ${C_HB:-$C_CLAIMED}); pick another todo" >&2
+    echo "REFUSED: todo $1 is being worked on by session $C_SESSION since $C_CLAIMED (last heartbeat ${C_HB:-$C_CLAIMED}); pick another todo"
+    exit 3
+}
+
+# --- locking and atomic publication ----------------------------------------
+owns_lock() { [ -n "$LOCK_OWNER_FILE" ] && [ -f "$LOCK_OWNER_FILE" ]; }
+cleanup() {
+    rm -f "$WORK_DB" "$WORK_DB".edit.* "$WORK_DB".batch.* 2>/dev/null
+    if owns_lock && rm "$LOCK_OWNER_FILE" 2>/dev/null; then
+        rmdir "$LOCKDIR" 2>/dev/null || :
+    fi
+}
+lock() {
+    _i=0
+    while ! mkdir "$LOCKDIR" 2>/dev/null; do
+        _i=$((_i + 1))
+        [ "$_i" -gt "$LOCK_RETRIES" ] && die "could not lock $REAL_DB (lock dir $LOCKDIR)"
+        sleep 1
+    done
+    LOCK_OWNER_FILE=$(mktemp "$LOCKDIR/owner.v1.$$.XXXXXXXX") || die "cannot mark lock ownership for $REAL_DB"
+    trap cleanup EXIT
+    trap 'exit 130' INT TERM
+    cp "$REAL_DB" "$WORK_DB" || die "cannot copy $REAL_DB"
+    DB="$WORK_DB"
+}
+commit_db() {
+    owns_lock || die "lost lock ownership for $REAL_DB"
+    csm_strip_legacy "$WORK_DB" || die "cannot strip legacy header in $WORK_DB"
+    _alg=$(csm_policy_algo "$ROOT/config/check/sdn_seal_policy.sdn" "$REAL_DB")
+    _hx=$(csm_hash_hex "$_alg" "$WORK_DB") || die "cannot hash $WORK_DB with $_alg"
+    _new="$(csm_stem "$REAL_DB").${_alg}_$_hx.csm"
+    : > "$_new" || die "cannot write seal $_new"
+    owns_lock || die "lost lock ownership before publishing $REAL_DB"
+    mv "$WORK_DB" "$REAL_DB" || die "cannot publish $REAL_DB"
+    csm_prune_other_seals "$REAL_DB" "$_new"
+    DB="$REAL_DB"
+}
+
+# --- commands --------------------------------------------------------------
+cmd_claim() {
+    if [ $# -ge 1 ] && case "$*" in *--session*|*--note*) true ;; *) false ;; esac; then
+        _cb="$1"; shift; _cs=""; _cn=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --session) [ $# -ge 2 ] || die "--session needs a value"; flagval --session "$2"; _cs="$2"; shift 2 ;;
+                --session=*) _cs="${1#--session=}"; shift ;;
+                --note) [ $# -ge 2 ] || die "--note needs a value"; flagval --note "$2"; _cn="$2"; shift 2 ;;
+                --note=*) _cn="${1#--note=}"; shift ;;
+                *) die "unknown claim option $1" ;;
+            esac
+        done
+        set -- "$_cb" "$_cs" "$_cn"
+    fi
+    [ $# -ge 2 ] || die "usage: claim <todo_id> <session_id> [note]"
+    _id="$1"; _s="$2"; _n=$(clean_note "${3:-}")
+    valid_todo_id "$_id" || die "bad todo_id '$_id'"
+    valid_session_id "$_s" || die "bad session_id '$_s'"
+    lock
+    _cur=$(main_status "$_id")
+    [ -n "$_cur" ] || { echo "ERROR: unknown todo $_id" >&2; exit 4; }
+    load_current "$_id"
+    if [ "$C_STATE" = working ] && [ "$C_LIVE" = 1 ] && [ "$C_SESSION" != "$_s" ]; then refuse_held "$_id"; fi
+    _lc=$(printf '%s' "$_cur" | tr 'A-Z' 'a-z')
+    if [ "$_lc" = closed ]; then
+        echo "NOT CLAIMABLE: todo $_id is $_cur (closed todos need no claim)"; exit 4
+    fi
+    _t=$(now_iso)
+    if [ "$C_STATE" = working ] && [ "$C_SESSION" = "$_s" ]; then
+        set_heartbeat "$_id" "$_s" "$_t"; commit_db
+        echo "CLAIMED: todo $_id already working by $_s since $C_CLAIMED (heartbeat refreshed at $_t)"; return 0
+    fi
+    _prev="$_cur"
+    if [ "$_lc" = in_progress ] || [ "$_lc" = working ]; then
+        _prev="${C_PREV:-open}"
+        [ "$_prev" = in_progress ] || [ "$_prev" = working ] && _prev=open
+    fi
+    if [ "$C_STATE" = working ]; then
+        append_row "$_id, released, takeover, $C_CLAIMED, $C_CLAIMED, $_prev, \"stale claim by $C_SESSION taken over\""
+    fi
+    _row="$_id, working, $_s, $_t, $_t, $_prev, \"$_n\""
+    append_row "$_row"
+    if [ "$_lc" = open ]; then
+        set_main_status "$_id" in_progress
+    fi
+    if [ -n "${TODO_CLAIM_TEST_RACE_ROW:-}" ] && [ -n "${TODO_CLAIM_NOW:-}" ]; then
+        append_row "${TODO_CLAIM_TEST_RACE_ROW#    }"
+    fi
+    load_current "$_id"
+    if [ "$C_STATE" = working ] && [ "$C_SESSION" != "$_s" ]; then
+        remove_row "$_row"; commit_db
+        echo "LOST RACE: backed out my claim"; refuse_held "$_id"
+    fi
+    commit_db
+    echo "CLAIMED: todo $_id working by $_s at $_t (prev status $_prev)"
+}
+
+cmd_claim_many() { # session note id1 [id2 ...]
+    [ $# -ge 3 ] || die "usage: claim-many <session_id> <note> <todo_id> [todo_id ...]"
+    _s="$1"; _n=$(clean_note "$2"); shift 2
+    valid_session_id "$_s" || die "bad session_id '$_s'"
+    _ids=""
+    for _id in "$@"; do
+        valid_todo_id "$_id" || die "bad todo_id '$_id'"
+        _ids="$_ids $_id"
+    done
+    lock
+    _t=$(now_iso)
+    _now_ep=$(to_epoch "$_t")
+    _plan="$WORK_DB.batch.plan"
+    _err="$WORK_DB.batch.err"
+    _rc=0
+    awk -v ids_str="$_ids" -v sess="$_s" -v ts="$_t" -v now_ep="$_now_ep" -v max_age="$MAX_AGE_S" -v note="$_n" "$AWKLIB"'
+    BEGIN {
+        nreq = split(ids_str, req, " ")
+        for (i = 1; i <= nreq; i++) {
+            if (req[i] != "" && !(req[i] in want)) { want[req[i]] = 1; order[++no] = req[i] }
+        }
+    }
+    /^todos \|/ { tbl = "todos"; next }
+    /^todo_work_claims \|/ { tbl = "claims"; next }
+    /^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/ { tbl = ""; next }
+    tbl == "todos" && /^[ \t]*[^ \t#\r]/ {
+        id = rowid($0)
+        if (id in want) {
+            m = qsplit($0, f)
+            if (m >= 11) main_st[id] = trim(f[10])
+        }
+    }
+    tbl == "claims" && /^[ \t]*[^ \t#\r]/ {
+        s = $0; sub(/^[ \t]+/, "", s); sub(/\r$/, "", s)
+        for (i = 1; i <= 6; i++) {
+            p = index(s, ",")
+            if (p == 0) { cf[i] = trim(s); s = "" }
+            else { cf[i] = trim(substr(s, 1, p - 1)); s = substr(s, p + 1) }
+        }
+        id = cf[1]
+        if (id in want) {
+            c = ++ccnt[id]
+            cst[id, c] = cf[2]; cse[id, c] = cf[3]; ccl[id, c] = cf[4]; chb[id, c] = cf[5]; cpv[id, c] = cf[6]
+            if (cf[2] != "working" && cf[4] > ccut[id]) ccut[id] = cf[4]
+        }
+    }
+    END {
+        rc = 0
+        for (k = 1; k <= no; k++) {
+            id = order[k]
+            if (!(id in main_st)) {
+                printf "ERROR: unknown todo %s\n", id > "/dev/stderr"; rc = 4; continue
+            }
+            cur = tolower(main_st[id])
+            if (cur == "closed") {
+                printf "NOT CLAIMABLE: todo %s is %s\n", id, main_st[id] > "/dev/stderr"; rc = 4; continue
+            }
+            h = 0; c = ccnt[id]; ct = ccut[id]
+            for (i = 1; i <= c; i++)
+                if (cst[id, i] == "working" && ccl[id, i] > ct && (h == 0 || ccl[id, i] < ccl[id, h])) h = i
+            if (h == 0)
+                for (i = 1; i <= c; i++)
+                    if (h == 0 || ccl[id, i] >= ccl[id, h]) h = i
+            if (h > 0 && cst[id, h] == "working") {
+                last = (chb[id, h] != "") ? chb[id, h] : ccl[id, h]
+                live = ((now_ep - epoch(last)) <= max_age) ? 1 : 0
+                if (live && cse[id, h] != sess) {
+                    printf "REFUSED: todo %s is being worked on by session %s since %s\n", id, cse[id, h], ccl[id, h] > "/dev/stderr"
+                    if (rc == 0) rc = 3
+                    continue
+                }
+                if (cse[id, h] == sess) {
+                    printf "HB\t%s\n", id
+                    continue
+                }
+                prev = main_st[id]
+                if (cur == "in_progress" || cur == "working") {
+                    prev = (cpv[id, h] != "" && cpv[id, h] != "in_progress" && cpv[id, h] != "working") ? cpv[id, h] : "open"
+                }
+                printf "TAKEOVER\t%s\t%s\t%s\t%s\n", id, cse[id, h], ccl[id, h], prev
+                printf "CLAIM\t%s\t%s\t%s\n", id, prev, (cur == "open" ? "in_progress" : main_st[id])
+            } else {
+                prev = main_st[id]
+                if (cur == "in_progress" || cur == "working") prev = "open"
+                printf "CLAIM\t%s\t%s\t%s\n", id, prev, (cur == "open" ? "in_progress" : main_st[id])
+            }
+        }
+        exit rc
+    }' "$DB" > "$_plan" 2> "$_err" || _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        cat "$_err" >&2
+        cat "$_err"
+        exit "$_rc"
+    fi
+    _tmp="$DB.edit.$$"
+    awk -v plan="$_plan" -v hdr="$TABLE_HDR" -v sess="$_s" -v ts="$_t" -v note="$_n" "$AWKLIB"'
+    BEGIN {
+        while ((getline p < plan) > 0) {
+            split(p, f, "\t")
+            if (f[1] == "HB") hb_id[f[2]] = 1
+            else if (f[1] == "TAKEOVER") {
+                app[++napp] = "    " f[2] ", released, takeover, " f[4] ", " f[4] ", " f[5] ", \"stale claim by " f[3] " taken over\""
+            } else if (f[1] == "CLAIM") {
+                if (f[4] != f[3]) new_st[f[2]] = f[4]
+                app[++napp] = "    " f[2] ", working, " sess ", " ts ", " ts ", " f[3] ", \"" note "\""
+            }
+        }
+        close(plan)
+        seen_hdr = 0; flushed = 0; tbl = ""
+    }
+    function flush_claims(   i) {
+        if (flushed) return
+        for (i = 1; i <= napp; i++) print app[i]
+        flushed = 1
+    }
+    /^todos \|/ { tbl = "todos"; print; next }
+    $0 == hdr { tbl = "claims"; seen_hdr = 1; print; next }
+    tbl == "claims" && (/^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/) {
+        flush_claims(); tbl = ""; print; next
+    }
+    /^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/ { tbl = ""; print; next }
+    tbl == "todos" && /^[ \t]*[^ \t#\r]/ {
+        id = rowid($0)
+        if (id in new_st) { print replace_field($0, 10, new_st[id]); next }
+        print; next
+    }
+    tbl == "claims" && /^[ \t]*[^ \t#\r]/ {
+        s = $0; sub(/^[ \t]+/, "", s); sub(/\r$/, "", s)
+        for (i = 1; i <= 6; i++) {
+            p = index(s, ",")
+            if (p == 0) { cf[i] = trim(s); s = "" }
+            else { cf[i] = trim(substr(s, 1, p - 1)); s = substr(s, p + 1) }
+        }
+        if ((cf[1] in hb_id) && cf[2] == "working" && cf[3] == sess) {
+            print "    " cf[1] ", working, " sess ", " cf[4] ", " ts ", " cf[6] ", " trim(s)
+            next
+        }
+        print; next
+    }
+    { print }
+    END {
+        if (tbl == "claims") {
+            flush_claims()
+        } else if (!seen_hdr && napp > 0) {
+            print ""
+            print hdr
+            flush_claims()
+        }
+    }' "$DB" > "$_tmp" && mv "$_tmp" "$DB"
+    _cnt=$(wc -l < "$_plan" | tr -d ' ')
+    commit_db
+    echo "CLAIMED-MANY: $_cnt todo action(s) by $_s at $_t"
+}
+
+cmd_heartbeat() {
+    [ $# -ge 2 ] || die "usage: heartbeat <todo_id> <session_id>"
+    valid_todo_id "$1" && valid_session_id "$2" || die "bad id"
+    lock; load_current "$1"
+    if [ "$C_STATE" != working ] || [ "$C_SESSION" != "$2" ]; then
+        echo "REFUSED: todo $1 is not claimed as working by $2 (state=$C_STATE session=$C_SESSION)"; exit 3
+    fi
+    _t=$(now_iso); set_heartbeat "$1" "$2" "$_t"; commit_db
+    echo "HEARTBEAT: todo $1 $2 at $_t"
+}
+
+cmd_heartbeat_session() {
+    [ $# -eq 1 ] || die "usage: heartbeat-session <session_id>"
+    valid_session_id "$1" || die "bad session_id"
+    lock
+    _t=$(now_iso)
+    _tmp="$DB.edit.$$"
+    _n=$(awk -v se="$1" -v ts="$_t" -v out="$_tmp" '
+    function trim(s) { gsub(/^[ \t\r]+/, "", s); gsub(/[ \t\r]+$/, "", s); return s }
+    { l[NR] = $0 }
+    /^todo_work_claims \|/ { t = 1; next }
+    t && (/^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/) { t = 0 }
+    t && /^[ \t]*[^ \t#\r]/ {
+        s = $0; sub(/^[ \t]+/, "", s); sub(/\r$/, "", s)
+        for (i = 1; i <= 6; i++) { p = index(s, ","); f[i] = trim(substr(s, 1, p - 1)); s = substr(s, p + 1) }
+        id = f[1]
+        c = ++cnt[id]; ln[id, c] = NR; st[id, c] = f[2]; sess[id, c] = f[3]; cl[id, c] = f[4]; pv[id, c] = f[6]; nt[id, c] = trim(s)
+        if (f[2] != "working" && f[4] > cut[id]) cut[id] = f[4]
+        ids[id] = 1
+    }
+    END {
+        u = 0
+        for (id in ids) {
+            h = 0; c = cnt[id]; ct = cut[id]
+            for (i = 1; i <= c; i++)
+                if (st[id, i] == "working" && cl[id, i] > ct && (h == 0 || cl[id, i] < cl[id, h])) h = i
+            if (h > 0 && sess[id, h] == se) {
+                upd[ln[id, h]] = "    " id ", working, " se ", " cl[id, h] ", " ts ", " pv[id, h] ", " nt[id, h]
+                u++
+            }
+        }
+        for (i = 1; i <= NR; i++) {
+            if (i in upd) print upd[i] > out
+            else print l[i] > out
+        }
+        close(out)
+        print u
+    }' "$DB")
+    mv "$_tmp" "$DB"
+    commit_db
+    echo "HEARTBEAT-SESSION: $_n active claim(s) refreshed for $1 at $_t"
+}
+
+finish() { # todo_id session newstate main_status note
+    valid_todo_id "$1" && valid_session_id "$2" || die "bad id"
+    lock; load_current "$1"
+    if [ "$C_STATE" != working ] || [ "$C_SESSION" != "$2" ]; then
+        echo "REFUSED: todo $1 is not claimed as working by $2 (state=$C_STATE session=$C_SESSION)"; exit 3
+    fi
+    _t=$(now_iso); _prev="${C_PREV:-open}"
+    _st="$4"; [ -n "$_st" ] || _st="$_prev"
+    append_row "$1, $3, $2, $_t, $_t, $_prev, \"$5\""
+    set_main_status "$1" "$_st"
+    commit_db
+    echo "$(printf '%s' "$3" | tr 'a-z' 'A-Z'): todo $1 by $2 at $_t (status $_st)"
+}
+cmd_release() { [ $# -ge 2 ] || die "usage: release <todo_id> <session_id>"; finish "$1" "$2" released "" "released"; }
+
+cmd_release_many() { # session id1 [id2 ...]
+    [ $# -ge 2 ] || die "usage: release-many <session_id> <todo_id> [todo_id ...]"
+    _s="$1"; shift
+    valid_session_id "$_s" || die "bad session_id '$_s'"
+    _ids=""
+    for _id in "$@"; do
+        valid_todo_id "$_id" || die "bad todo_id '$_id'"
+        _ids="$_ids $_id"
+    done
+    lock
+    _t=$(now_iso)
+    _plan="$WORK_DB.batch.plan"
+    _err="$WORK_DB.batch.err"
+    _rc=0
+    awk -v ids_str="$_ids" -v sess="$_s" "$AWKLIB"'
+    BEGIN {
+        nreq = split(ids_str, req, " ")
+        for (i = 1; i <= nreq; i++) {
+            if (req[i] != "" && !(req[i] in want)) { want[req[i]] = 1; order[++no] = req[i] }
+        }
+    }
+    /^todo_work_claims \|/ { tbl = "claims"; next }
+    /^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/ { tbl = ""; next }
+    tbl == "claims" && /^[ \t]*[^ \t#\r]/ {
+        s = $0; sub(/^[ \t]+/, "", s); sub(/\r$/, "", s)
+        for (i = 1; i <= 6; i++) {
+            p = index(s, ",")
+            if (p == 0) { cf[i] = trim(s); s = "" }
+            else { cf[i] = trim(substr(s, 1, p - 1)); s = substr(s, p + 1) }
+        }
+        id = cf[1]
+        if (id in want) {
+            c = ++ccnt[id]
+            cst[id, c] = cf[2]; cse[id, c] = cf[3]; ccl[id, c] = cf[4]; cpv[id, c] = cf[6]
+            if (cf[2] != "working" && cf[4] > ccut[id]) ccut[id] = cf[4]
+        }
+    }
+    END {
+        rc = 0
+        for (k = 1; k <= no; k++) {
+            id = order[k]
+            h = 0; c = ccnt[id]; ct = ccut[id]
+            for (i = 1; i <= c; i++)
+                if (cst[id, i] == "working" && ccl[id, i] > ct && (h == 0 || ccl[id, i] < ccl[id, h])) h = i
+            if (h == 0 || cst[id, h] != "working" || cse[id, h] != sess) {
+                printf "REFUSED: todo %s is not claimed as working by %s\n", id, sess > "/dev/stderr"
+                rc = 3; continue
+            }
+            prev = (cpv[id, h] != "") ? cpv[id, h] : "open"
+            printf "REL\t%s\t%s\n", id, prev
+        }
+        exit rc
+    }' "$DB" > "$_plan" 2> "$_err" || _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        cat "$_err" >&2
+        cat "$_err"
+        exit "$_rc"
+    fi
+    _tmp="$DB.edit.$$"
+    awk -v plan="$_plan" -v hdr="$TABLE_HDR" -v sess="$_s" -v ts="$_t" "$AWKLIB"'
+    BEGIN {
+        while ((getline p < plan) > 0) {
+            split(p, f, "\t")
+            if (f[1] == "REL") {
+                new_st[f[2]] = f[3]
+                app[++napp] = "    " f[2] ", released, " sess ", " ts ", " ts ", " f[3] ", \"released\""
+            }
+        }
+        close(plan)
+        flushed = 0; tbl = ""
+    }
+    function flush_claims(   i) {
+        if (flushed) return
+        for (i = 1; i <= napp; i++) print app[i]
+        flushed = 1
+    }
+    /^todos \|/ { tbl = "todos"; print; next }
+    $0 == hdr { tbl = "claims"; print; next }
+    tbl == "claims" && (/^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/) {
+        flush_claims(); tbl = ""; print; next
+    }
+    /^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/ { tbl = ""; print; next }
+    tbl == "todos" && /^[ \t]*[^ \t#\r]/ {
+        id = rowid($0)
+        if (id in new_st) { print replace_field($0, 10, new_st[id]); next }
+        print; next
+    }
+    { print }
+    END { if (tbl == "claims") flush_claims() }' "$DB" > "$_tmp" && mv "$_tmp" "$DB"
+    _cnt=$(wc -l < "$_plan" | tr -d ' ')
+    commit_db
+    echo "RELEASED-MANY: $_cnt todo(s) by $_s at $_t"
+}
+
+cmd_done() {
+    _du="usage: done <todo_id> <session_id> [--pr <n> | <n>]"
+    [ $# -ge 2 ] || die "$_du"
+    _tid="$1"; _ds="$2"; shift 2; _pr=""
+    case "$#:${1:-}" in
+        0:) ;;
+        1:--pr=?*) _pr="${1#--pr=}" ;;
+        2:--pr) _pr="$2" ;;
+        1:*) _pr="${1#\#}" ;;
+        *) die "$_du" ;;
+    esac
+    case "$_pr" in *[!0-9]*) die "$_du" ;; esac
+    _dn="no PR"; [ -n "$_pr" ] && _dn="PR #$_pr"
+    finish "$_tid" "$_ds" done closed "$_dn"
+}
+
+cmd_wait_verify() {
+    [ $# -eq 3 ] || die "usage: wait-verify <todo_id> <session_id> <required-check>"
+    _required=$(clean_note "$3")
+    [ -n "$(printf '%s' "$_required" | tr -d '[:space:]')" ] || die "required-check must contain text after sanitization"
+    finish "$1" "$2" waiting_verify "" "$_required"
+}
+
+cmd_check() {
+    [ $# -eq 1 ] || die "usage: check <todo_id>"
+    valid_todo_id "$1" || die "bad todo_id"
+    _main=$(main_status "$1")
+    [ -n "$_main" ] || die "unknown todo $1"
+    load_current "$1"
+    case "$_main" in
+        in_progress|working)
+            if [ "$C_STATE" != working ] || [ -z "$C_SESSION" ] || [ "$(to_epoch "$C_CLAIMED")" = 0 ]; then
+                echo "CHECK FAIL: todo $1 status=$_main requires active working claim"; return 1
+            fi
+            echo "CHECK PASS: todo $1 status=$_main session=$C_SESSION since=$C_CLAIMED"; return 0 ;;
+        *)
+            if [ "$C_STATE" = working ]; then
+                echo "CHECK PASS: todo $1 status=$_main session=$C_SESSION since=$C_CLAIMED"
+            else
+                echo "CHECK PASS: todo $1 status=$_main (no active owner required)"
+            fi
+            return 0 ;;
+    esac
+}
+
+cmd_status() {
+    [ $# -ge 1 ] || die "usage: status <todo_id>"
+    valid_todo_id "$1" || die "bad todo_id"
+    load_current "$1"
+    _flag=''; [ "$C_STALE" = 1 ] && _flag=' STALE'; [ "$C_LIVE" = 1 ] && _flag=' live'
+    _main=$(main_status "$1")
+    if [ "$C_STATE" = none ]; then echo "$1: state=none status=$_main"; return 0; fi
+    echo "$1: state=$C_STATE session=$C_SESSION claimed_at=$C_CLAIMED heartbeat_at=$C_HB prev_status=$C_PREV note=\"$C_NOTE\"$_flag status=$_main"
+}
+
+cmd_list_active() {
+    _now_epoch=$(to_epoch "$(now_iso)")
+    awk -v now_ep="$_now_epoch" -v max_age="$MAX_AGE_S" "$AWKLIB"'
+    /^todo_work_claims \|/ { t = 1; next }
+    t && (/^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/) { t = 0 }
+    t && /^[ \t]*[^ \t#\r]/ {
+        s = $0; sub(/^[ \t]+/, "", s); sub(/\r$/, "", s)
+        for (i = 1; i <= 6; i++) {
+            p = index(s, ",")
+            if (p == 0) { f[i] = trim(s); s = "" }
+            else { f[i] = trim(substr(s, 1, p - 1)); s = substr(s, p + 1) }
+        }
+        tid = f[1]; if (tid == "") next
+        n = ++cnt[tid]
+        st[tid, n] = f[2]; se[tid, n] = f[3]; cl[tid, n] = f[4]; hb[tid, n] = f[5]
+        if (f[2] != "working" && f[4] > cut[tid]) cut[tid] = f[4]
+        ids[tid] = 1
+    }
+    END {
+        for (tid in ids) {
+            h = 0; c = cnt[tid]; ct = cut[tid]
+            for (i = 1; i <= c; i++)
+                if (st[tid, i] == "working" && cl[tid, i] > ct && (h == 0 || cl[tid, i] < cl[tid, h])) h = i
+            if (h == 0)
+                for (i = 1; i <= c; i++)
+                    if (h == 0 || cl[tid, i] >= cl[tid, h]) h = i
+            if (h > 0 && st[tid, h] == "working") {
+                last = (hb[tid, h] != "") ? hb[tid, h] : cl[tid, h]
+                fl = ((now_ep - epoch(last)) <= max_age) ? "live" : "STALE"
+                printf "%s session=%s since=%s heartbeat=%s %s\n", tid, se[tid, h], cl[tid, h], last, fl
+            }
+        }
+    }' "$DB" | LC_ALL=C sort -n
+}
+
+reap_candidates() {
+    awk "$AWKLIB"'
+    /^todos \|/ { t = "todos"; next }
+    /^todo_work_claims \|/ { t = "claims"; next }
+    /^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/ { t = ""; next }
+    t == "todos" && /^[ \t]*[^ \t#\r]/ {
+        m = qsplit($0, f)
+        if (m >= 11) {
+            st = tolower(trim(f[10]))
+            if (st == "in_progress" || st == "working") seen[trim(f[1])] = 1
+        }
+    }
+    t == "claims" && /^[ \t]*[^ \t#\r]/ {
+        id = rowid($0)
+        if (id != "") seen[id] = 1
+    }
+    END { for (id in seen) print id }' "$DB" | LC_ALL=C sort -n
+}
+
+cmd_reap() {
+    _report=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --report) _report=1; shift ;;
+            --max-age) [ $# -ge 2 ] || die "--max-age needs a value"; MAX_AGE_S=$(parse_age "$2"); shift 2 ;;
+            *) die "unknown reap option $1" ;;
+        esac
+    done
+    [ "$_report" = 1 ] || lock
+    _n=0
+    for _id in $(reap_candidates); do
+        load_current "$_id"
+        _ms=$(main_status "$_id")
+        if [ "$C_STATE" = working ] && [ "$C_STALE" = 0 ]; then continue; fi
+        if [ "$C_STATE" != working ] && [ "$_ms" != in_progress ] && [ "$_ms" != working ]; then continue; fi
+        _prev="${C_PREV:-open}"; [ "$C_STATE" = working ] || _prev=open
+        [ "$_prev" = in_progress ] || [ "$_prev" = working ] && _prev=open
+        _n=$((_n + 1))
+        if [ "$_report" = 1 ]; then
+            echo "ABANDONED: todo $_id (state=$C_STATE session=${C_SESSION:--} last=${C_HB:-${C_CLAIMED:--}}) would revert to $_prev"
+        else
+            _t=$(now_iso)
+            append_row "$_id, released, reaper, $_t, $_t, $_prev, \"abandoned (reaped)\""
+            set_main_status "$_id" "$_prev"
+            echo "REAPED: todo $_id reverted to $_prev"
+        fi
+    done
+    if [ "$_report" != 1 ] && [ "$_n" -gt 0 ]; then commit_db; fi
+    echo "reap: $_n abandoned working todo(s)"
+    return 0
+}
+
+cmd_show() {
+    [ $# -ge 1 ] || die "usage: show <todo_id> --intent for_working|not_for_working [--session <id>] [--note <n>]"
+    _id="$1"; shift; _intent=''; _s=''; _n=''
+    valid_todo_id "$_id" || die "bad todo_id"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --intent) [ $# -ge 2 ] || die "--intent needs a value"; flagval --intent "$2"; _intent="$2"; shift 2 ;;
+            --intent=*) _intent="${1#--intent=}"; shift ;;
+            --session) [ $# -ge 2 ] || die "show --intent for_working requires --session <id>"; flagval --session "$2"; _s="$2"; shift 2 ;;
+            --session=*) _s="${1#--session=}"; shift ;;
+            --note) [ $# -ge 2 ] || die "--note needs a value"; flagval --note "$2"; _n="$2"; shift 2 ;;
+            --note=*) _n="${1#--note=}"; shift ;;
+            *) die "unknown show option $1" ;;
+        esac
+    done
+    case "$_intent" in
+        for_working|for_fixing) [ -n "$_s" ] || die "show --intent $_intent requires --session <id>" ;;
+        not_for_working|not_for_fixing) ;;
+        '') die "show requires --intent for_working|not_for_working" ;;
+        *) die "bad --intent '$_intent' (use for_working or not_for_working)" ;;
+    esac
+    [ -n "$(main_status "$_id")" ] || { echo "ERROR: unknown todo $_id" >&2; exit 4; }
+    if [ "$_intent" = for_working ] || [ "$_intent" = for_fixing ]; then
+        cmd_claim "$_id" "$_s" "$_n" || exit $?
+    fi
+    echo "== main row =="
+    awk -v id="$_id" "$AWKLIB"'/^todos \|/ { t = 1; next } t && (/^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/) { t = 0 } t && /^[ \t]*[^ \t#\r]/ && rowid($0) == id { print; exit }' "$DB"
+    echo "== claim =="
+    cmd_status "$_id"
+}
+
+# --- selftest --------------------------------------------------------------
+selftest() {
+    SDN_SEAL_ALGO=crc32; export SDN_SEAL_ALGO
+    _d=$(mktemp -d) || die "mktemp failed"
+    _fx="$_d/todo_db.sdn"
+    cat > "$_fx" <<'FX'
+todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|
+    10, TODO, compiler, P1, "Open item, with comma", src/a.spl, 12, , "", open, true
+    20, TODO, bootstrap, P1, "Blocked item waiting on stage4", doc/08_tracking/todo/b.md, 1, , "stage4", blocked, true
+    30, TODO, runtime, P2, "Closed item", src/c.spl, 5, , "", closed, true
+    40, TODO, compiler, P2, "Second open item", src/d.spl, 9, , "", open, true
+FX
+    sh "$RESEAL" --no-selftest "$_fx" >/dev/null 2>&1
+    _fails=0
+    run() { (
+        DB="$_fx"; REAL_DB="$DB"; LOCKDIR="$DB.lock"; WORK_DB="$DB.work.$$"
+        TODO_CLAIM_NOW="${TODO_CLAIM_TEST_NOW:-2026-12-11T01:00:00Z}"
+        LOCK_RETRIES="${TODO_CLAIM_LOCK_RETRIES:-60}"
+        dispatch "$@"
+    ) 2>&1; }
+    chk() {
+        case "$3" in *"$2"*) ;; *) echo "selftest FAIL: $1: want '$2' got '$3'"; _fails=$((_fails+1)) ;; esac
+    }
+    chk "claim open" "CLAIMED: todo 10 working by s1" "$(run claim 10 s1 "working on 10")"
+    chk "open flips to in_progress" "status=in_progress" "$(run status 10)"
+    chk "list has 10" "10 session=s1" "$(run list)"
+    chk "refused other" "REFUSED: todo 10 is being worked on by session s1" "$(run claim 10 s2)"
+    chk "closed refused" "NOT CLAIMABLE: todo 30" "$(run claim 30 s1)"
+    chk "unknown refused" "ERROR: unknown todo 999" "$(run claim 999 s1)"
+    chk "claim blocked preserves blocked status" "CLAIMED: todo 20 working by s1" "$(run claim 20 s1 "unblocking")"
+    chk "blocked status preserved" "status=blocked" "$(run status 20)"
+    chk "blocked claim live" "state=working session=s1" "$(run status 20)"
+    chk "blocked refused to rival" "REFUSED: todo 20" "$(run claim 20 s2)"
+    chk "show read-only" "== main row ==" "$(run show 10 --intent not_for_working)"
+    chk "show for_working" "CLAIMED: todo 40 working by s4" "$(run show 40 --intent for_working --session s4 --note hi)"
+    chk "heartbeat" "HEARTBEAT: todo 10 s1" "$(TODO_CLAIM_TEST_NOW=2026-12-11T02:00:00Z run heartbeat 10 s1)"
+    chk "heartbeat-session" "HEARTBEAT-SESSION: 2 active claim(s)" "$(TODO_CLAIM_TEST_NOW=2026-12-11T02:30:00Z run heartbeat-session s1)"
+    chk "release restores open" "RELEASED: todo 10 by s1" "$(TODO_CLAIM_TEST_NOW=2026-12-11T03:00:00Z run release 10 s1)"
+    chk "status back to open" "status=open" "$(run status 10)"
+    chk "claim-many refused when 20 held" "REFUSED: todo 20" "$(TODO_CLAIM_TEST_NOW=2026-12-11T03:05:00Z run claim-many s5 "batch" 10 20)"
+    chk "release 20" "RELEASED: todo 20 by s1" "$(TODO_CLAIM_TEST_NOW=2026-12-11T03:06:00Z run release 20 s1)"
+    chk "claim-many succeeds" "CLAIMED-MANY: 2 todo action(s) by s5" "$(TODO_CLAIM_TEST_NOW=2026-12-11T03:07:00Z run claim-many s5 "batch" 10 20)"
+    chk "done closes" "DONE: todo 10 by s5" "$(TODO_CLAIM_TEST_NOW=2026-12-11T03:08:00Z run done 10 s5 --pr 999)"
+    chk "done status closed" "status=closed" "$(run status 10)"
+    chk "release-many" "RELEASED-MANY: 1 todo(s) by s5" "$(TODO_CLAIM_TEST_NOW=2026-12-11T03:09:00Z run release-many s5 20)"
+    chk "reap report stale 40" "ABANDONED: todo 40" "$(TODO_CLAIM_TEST_NOW=2026-12-13T03:00:00Z run reap --report)"
+    chk "reap reverts stale 40" "REAPED: todo 40 reverted to open" "$(TODO_CLAIM_TEST_NOW=2026-12-13T03:00:00Z run reap)"
+    chk "40 back to open" "status=open" "$(run status 40)"
+    rm -rf "$_d"
+    if [ "$_fails" -eq 0 ]; then echo "todo-claim selftest PASS"; exit 0; fi
+    echo "todo-claim selftest FAIL ($_fails)"; exit 1
+}
+
+dispatch() {
+    [ $# -ge 1 ] || die "usage: todo-claim.shs claim|claim-many|heartbeat|heartbeat-session|release|release-many|done|wait-verify|check|status|list|list-active|reap|show ..."
+    _cmd="$1"; shift
+    case "$_cmd" in
+        claim) cmd_claim "$@" ;;
+        claim-many) cmd_claim_many "$@" ;;
+        heartbeat) cmd_heartbeat "$@" ;;
+        heartbeat-session) cmd_heartbeat_session "$@" ;;
+        release) cmd_release "$@" ;;
+        release-many) cmd_release_many "$@" ;;
+        done) cmd_done "$@" ;;
+        wait-verify) cmd_wait_verify "$@" ;;
+        check) cmd_check "$@" ;;
+        status) cmd_status "$@" ;;
+        list|list-active) cmd_list_active ;;
+        reap) cmd_reap "$@" ;;
+        show) cmd_show "$@" ;;
+        *) die "unknown command '$_cmd'" ;;
+    esac
+}
+
+[ "${1:-}" = "--selftest" ] && selftest
+init_db
+dispatch "$@"

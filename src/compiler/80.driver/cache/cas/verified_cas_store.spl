@@ -16,11 +16,15 @@ use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 use std.common.io.file_read_policy.{FileReadPolicyV1}
 use std.async.cancellation.{cancellation_token_new}
 use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
+use std.nogc_sync_mut.io.file_view_buffered.{
+    BufferedFileViewErrorV1,
+    file_view_buffered_read_v1,
+    file_view_range_valid_v1
+}
 use std.nogc_sync_mut.io.read_only_file_view.{
     PersistentMappedFileViewV1, ReadOnlyFileViewV1, ReadOnlyFileViewErrorV1,
     FILE_VIEW_DEFAULT_ADDRESS_SPACE_BUDGET_V1,
     read_only_file_view_open_v1,
-    read_only_file_view_read_v1,
     read_only_file_view_close_v1,
     read_only_file_view_map_ro_open_v1,
     read_only_file_view_map_ro_size_v1,
@@ -518,23 +522,38 @@ fn _cas_slice_range_valid(base: i64, span: i64, offset: i64, length: i64) -> boo
         return false
     true
 
+fn _cas_buffered_view_err_v1(error: BufferedFileViewErrorV1) -> ReadOnlyFileViewErrorV1:
+    match error:
+        case BufferedFileViewErrorV1.cancelled: ReadOnlyFileViewErrorV1.cancelled
+        case BufferedFileViewErrorV1.invalid_range: ReadOnlyFileViewErrorV1.invalid_range
+        case BufferedFileViewErrorV1.short_read: ReadOnlyFileViewErrorV1.short_read
+        case BufferedFileViewErrorV1.identity_changed: ReadOnlyFileViewErrorV1.identity_changed
+        case BufferedFileViewErrorV1.read_failed: ReadOnlyFileViewErrorV1.open_failed
+
 fn _cas_buffered_read_slice_v1(
-    fview: &ReadOnlyFileViewV1,
+    fview: ReadOnlyFileViewV1,
     offset: i64,
     length: i64
 ) -> Result<[u8], text>:
     if offset < 0 or length < 0:
         return Err("E_FROZEN_TAMPERED: invalid buffered read range")
+    if not fview.open or fview.descriptor < 0:
+        return Err(_cas_file_view_err_text(ReadOnlyFileViewErrorV1.closed))
+    val off_u64 = offset.to_u64()
+    val len_u64 = length.to_u64()
+    if not file_view_range_valid_v1(fview.identity.size, off_u64, len_u64):
+        return Err(_cas_file_view_err_text(ReadOnlyFileViewErrorV1.invalid_range))
     var cancel = cancellation_token_new()
-    val read_res = read_only_file_view_read_v1(fview, offset.to_u64(), length.to_u64(), cancel)
+    val read_res = file_view_buffered_read_v1(
+        fview.descriptor, fview.identity, off_u64, len_u64, cancel)
     _ = cancel.release()
     match read_res:
-        case Ok(s):
-            if s.bytes.len() != length:
+        case Ok(bytes):
+            if bytes.len() != length:
                 return Err("E_FROZEN_TAMPERED: short buffered read")
-            Ok(s.bytes)
+            Ok(bytes)
         case Err(err):
-            Err(_cas_file_view_err_text(err))
+            Err(_cas_file_view_err_text(_cas_buffered_view_err_v1(err)))
 
 fn _cas_validate_inner_header_with_readers(
     header: CanonicalFrozenImmutableHeaderV1,
@@ -678,7 +697,7 @@ fn _cas_open_buffered_fallback(
         _ = read_only_file_view_close_v1(fview)
         return _cas_mapped_open_err("E_FROZEN_TAMPERED: truncated kind-6 mapped file")
     val prefix_bytes = match _cas_buffered_read_slice_v1(
-            &fview, 0, CANONICAL_FROZEN_ENVELOPE_AND_HEADER_BYTES_V1):
+            fview, 0, CANONICAL_FROZEN_ENVELOPE_AND_HEADER_BYTES_V1):
         case Ok(b): b
         case Err(err):
             _ = read_only_file_view_close_v1(fview)
@@ -690,7 +709,7 @@ fn _cas_open_buffered_fallback(
         return _cas_mapped_open_err(fixed.error)
     val schema_off = CANONICAL_FROZEN_ENVELOPE_AND_HEADER_BYTES_V1
     val meta_bytes = match _cas_buffered_read_slice_v1(
-            &fview, schema_off, fixed.schema_id_len + fixed.revision_id_len):
+            fview, schema_off, fixed.schema_id_len + fixed.revision_id_len):
         case Ok(b): b
         case Err(err):
             _ = read_only_file_view_close_v1(fview)
@@ -724,7 +743,7 @@ fn _cas_open_buffered_fallback(
     val inner_res = _cas_validate_inner_header_with_readers(
         header,
         fn(off: i64, len: i64) -> Result<[u8], text>:
-            _cas_buffered_read_slice_v1(&fview, off, len)
+            _cas_buffered_read_slice_v1(fview, off, len)
     )
     val (spab_sections, inner_hdr_read) = match inner_res:
         case Ok(pair): pair
@@ -796,7 +815,7 @@ pub fn verified_cas_frozen_mapped_read_slice_with_port_v1(
             val fview = match view.buffered_view:
                 case Some(v): v
                 case None: return Err("E_FROZEN_TAMPERED: buffered view unavailable")
-            _cas_buffered_read_slice_v1(&fview, abs_off, length)
+            _cas_buffered_read_slice_v1(fview, abs_off, length)
         case _:
             match (port.read_slice_fn)(view.mapped_view, abs_off.to_u64(), length.to_u64()):
                 case Ok(b):

@@ -1,0 +1,130 @@
+# Opt-in activation of the std library-unit manifests
+# (doc/05_design/lib/stdlib/semantic_library_units.md §6 Stage 1, "Activation").
+#
+# With `SIMPLE_LIB_UNITS_ACTIVATE=1`, every library-unit reader sees the
+# `simple-std` umbrella manifest (the `simple.sdn` beside `unit_manifests/`)
+# as the activation step writes it: `project.source_paths` lists the tier-root
+# `__init__` facades and `project.dependencies` adds `unit_manifests/<unit>`
+# for every unit. The file on disk is never changed. Unset (the default), every
+# reader gets the file's bytes, i.e. today's single directory unit.
+#
+# Readers that must go through `library_unit_manifest_read_v1` so the scope
+# and the packaging never disagree: the admission scope
+# (driver_library_unit_scope_v1), the static/dynlib manifest closures, the
+# interface builder's root manifest and `simple build units`.
+#
+# Fail closed: when the opt-in is on and the umbrella cannot be activated, the
+# returned text carries an invalid `source_paths` entry naming the reason, so
+# every parser refuses it instead of silently building the inactive layout.
+
+use std.io_runtime.{file_exists, file_read, list_dir, is_dir, env_get}
+use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
+
+pub val LIBRARY_UNIT_ACTIVATION_ENV_V1: text = "SIMPLE_LIB_UNITS_ACTIVATE"
+
+val _LU_ACT_UMBRELLA_NAME_V1 = "simple-std"
+val _LU_ACT_UNIT_DIR_V1 = "unit_manifests"
+
+fn _lu_act_tiers_v1() -> [text]:
+    ["common", "gc_async_immut", "gc_async_mut", "gc_sync_immut", "gc_sync_mut",
+        "nogc_async_immut", "nogc_async_mut", "nogc_async_mut_noalloc", "nogc_sync_immut", "nogc_sync_mut"]
+
+# Whether a reader activates the std umbrella.
+pub enum LibraryUnitActivationV1:
+    Off
+    On
+
+fn _lu_act_mode_from_env_v1() -> LibraryUnitActivationV1:
+    if _lu_act_env_on_v1(): LibraryUnitActivationV1.On else: LibraryUnitActivationV1.Off
+
+fn _lu_act_env_on_v1() -> bool:
+    env_get(LIBRARY_UNIT_ACTIVATION_ENV_V1) == "1"
+
+# Pure: `content` with `source_paths` (the facades) inserted before the
+# project's `dependencies:` and the unit dirs appended to that list. Both
+# lists are manifest-relative.
+pub fn library_unit_umbrella_activate_text_v1(content: text, unit_dirs: [text], facades: [text]) -> Result<text, text>:
+    if unit_dirs.len() == 0:
+        return Err("no unit manifests to depend on")
+    if facades.len() == 0:
+        return Err("no tier-root __init__ facades to list")
+    val lines = content.split("\n")
+    var in_project = false
+    var deps_at = -1
+    var i = 0
+    while i < lines.len():
+        val line = lines[i]
+        if line == "project:":
+            in_project = true
+        elif in_project and line != "" and not line.starts_with(" ") and not line.starts_with("#"):
+            in_project = false
+        if in_project and line == "  source_paths:":
+            return Err("the umbrella already lists source_paths")
+        if in_project and line == "  dependencies:" and deps_at < 0:
+            deps_at = i
+        i = i + 1
+    if deps_at < 0:
+        return Err("no `  dependencies:` list in the project block")
+    var deps_end = deps_at + 1
+    while deps_end < lines.len() and lines[deps_end].starts_with("    "):
+        deps_end = deps_end + 1
+    var out: [text] = []
+    i = 0
+    while i < deps_at:
+        out.push(lines[i])
+        i = i + 1
+    out.push("  source_paths:")
+    for f in facades:
+        out.push("    - \"{f}\"")
+    while i < deps_end:
+        out.push(lines[i])
+        i = i + 1
+    for d in unit_dirs:
+        out.push("    - project: {d}")
+    while i < lines.len():
+        out.push(lines[i])
+        i = i + 1
+    Ok(out.join("\n"))
+
+fn _lu_act_dir_v1(manifest_path: text) -> text:
+    val p = manifest_path.replace("\\", "/")
+    val slash = p.rfind("/")
+    if slash > 0: p.substring(0, slash) elif slash == 0: "/" else: "."
+
+fn _lu_act_join_v1(dir: text, name: text) -> text:
+    if dir == ".": name else: "{dir}/{name}"
+
+fn _lu_act_is_umbrella_v1(dir: text, content: text) -> bool:
+    content.contains("\n  name: {_LU_ACT_UMBRELLA_NAME_V1}\n") and is_dir(_lu_act_join_v1(dir, _LU_ACT_UNIT_DIR_V1))
+
+fn _lu_act_failed_text_v1(content: text, reason: text) -> text:
+    content.replace("project:\n", "project:\n  source_paths:\n    - \"/LIBRARY_UNIT_ACTIVATION_FAILED: {reason}\"\n")
+
+# The manifest text a library-unit reader sees: the file's bytes, or the
+# activated umbrella when `mode` is On and this is the std umbrella.
+pub fn library_unit_manifest_text_v1(manifest_path: text, mode: LibraryUnitActivationV1) -> text:
+    if not file_exists(manifest_path):
+        return ""
+    val content = file_read(manifest_path)
+    if mode == LibraryUnitActivationV1.Off:
+        return content
+    val dir = _lu_act_dir_v1(manifest_path)
+    # Not the umbrella, or already activated on disk: nothing to add.
+    if not _lu_act_is_umbrella_v1(dir, content) or content.contains("\n  source_paths:\n"):
+        return content
+    val units_root = _lu_act_join_v1(dir, _LU_ACT_UNIT_DIR_V1)
+    var unit_dirs: [text] = []
+    for name in canonical_identity_sort_texts(list_dir(units_root)):
+        if name != "" and not name.starts_with(".") and file_exists("{units_root}/{name}/simple.sdn"):
+            unit_dirs.push("{_LU_ACT_UNIT_DIR_V1}/{name}")
+    var facades: [text] = []
+    for t in _lu_act_tiers_v1():
+        if file_exists(_lu_act_join_v1(dir, "{t}/__init__.spl")):
+            facades.push("{t}/__init__.spl")
+    match library_unit_umbrella_activate_text_v1(content: content, unit_dirs: unit_dirs, facades: facades):
+        case Ok(t): t
+        case Err(e): _lu_act_failed_text_v1(content, "{manifest_path}: {e}")
+
+# Every library-unit reader's entry point: honours the opt-in env.
+pub fn library_unit_manifest_read_v1(manifest_path: text) -> text:
+    library_unit_manifest_text_v1(manifest_path, _lu_act_mode_from_env_v1())

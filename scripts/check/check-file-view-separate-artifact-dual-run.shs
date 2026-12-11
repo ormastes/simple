@@ -10,13 +10,22 @@ set -u
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$ROOT_DIR" || exit 1
 
-GCC_BIN="/usr/bin/gcc"
-if [ ! -x "$GCC_BIN" ]; then
-    echo "FAIL: required compiler $GCC_BIN not found" >&2
+CC_BIN=$(command -v "${CC:-clang}" 2>/dev/null || printf "%s" "${CC:-clang}")
+if [ ! -x "$CC_BIN" ]; then
+    echo "FAIL: required compiler $CC_BIN not found" >&2
     exit 1
 fi
 
-HOST_ARCH="$(uname -m 2>/dev/null || printf 'unknown')"
+. "$ROOT_DIR/scripts/lib/host.shs"
+
+# Portable `ls` readers for the two fields host.shs has no helper for.
+file_mode_octal() {
+    ls -ld -- "$1" | awk '{ m = 0; for (i = 2; i <= 10; i++) { m *= 2; if (substr($1, i, 1) != "-") m++ } printf "%o\n", m }'
+}
+file_inode() {
+    ls -di -- "$1" | awk '{ print $1 }'
+}
+HOST_ARCH="$(host_arch 2>/dev/null || printf 'unknown')"
 HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || printf 'unknown')"
 RECEIPT_OUT="doc/08_tracking/evidence/m3_file_view_dual_run_aarch64_2026-12-11.sdn"
 
@@ -442,15 +451,15 @@ int main(int argc, char **argv) {
 EOF
 
 # ---------------------------------------------------------------------------
-# 3. Compile both separate artifacts with /usr/bin/gcc -O2
+# 3. Compile both separate artifacts with clang -O2
 # ---------------------------------------------------------------------------
-"$GCC_BIN" -O2 -Wall -Wextra -Werror -o "$BIN_A" "$SRC_A" || exit 1
-"$GCC_BIN" -O2 -Wall -Wextra -Werror -o "$BIN_B" "$SRC_B" || exit 1
+"$CC_BIN" -O2 -Wall -Wextra -Werror -o "$BIN_A" "$SRC_A" || exit 1
+"$CC_BIN" -O2 -Wall -Wextra -Werror -o "$BIN_B" "$SRC_B" || exit 1
 
-SHA_BIN_A="$(sha256sum "$BIN_A" | awk '{print $1}')"
-SHA_BIN_B="$(sha256sum "$BIN_B" | awk '{print $1}')"
-BYTES_BIN_A="$(stat -c '%s' "$BIN_A")"
-BYTES_BIN_B="$(stat -c '%s' "$BIN_B")"
+SHA_BIN_A="$(host_sha256_file "$BIN_A")"
+SHA_BIN_B="$(host_sha256_file "$BIN_B")"
+BYTES_BIN_A="$(host_stat_size "$BIN_A")"
+BYTES_BIN_B="$(host_stat_size "$BIN_B")"
 
 if [ -z "$SHA_BIN_A" ] || [ -z "$SHA_BIN_B" ] || [ "$SHA_BIN_A" = "$SHA_BIN_B" ]; then
     echo "FAIL: artifact_a and artifact_b must have distinct non-empty SHA-256 digests" >&2
@@ -479,8 +488,8 @@ create_snapshot_fixture() {
     printf 'PINNED_RENAME_PAYLOAD_V1_fedcba9876543210\n' > "$snap/pin/rename_target.bin"
     chmod 0644 "$snap/pin/rename_target.bin"
 
-    ln -s "$OUTSIDE_SECRET" "$snap/symlink_escape.txt"
-    ln -s "$snap/nested" "$snap/dir_symlink"
+    host_symlink "$OUTSIDE_SECRET" "$snap/symlink_escape.txt"
+    host_symlink "$snap/nested" "$snap/dir_symlink"
 }
 
 SNAP_A="$TMP_DIR/snap_a"
@@ -488,18 +497,18 @@ SNAP_B="$TMP_DIR/snap_b"
 create_snapshot_fixture "$SNAP_A"
 create_snapshot_fixture "$SNAP_B"
 
-FIX_REG_SHA="$(sha256sum "$SNAP_A/nested/payload.bin" | awk '{print $1}')"
-FIX_REG_BYTES="$(stat -c '%s' "$SNAP_A/nested/payload.bin")"
-FIX_REG_MODE_OCT="$(stat -c '%a' "$SNAP_A/nested/payload.bin")"
+FIX_REG_SHA="$(host_sha256_file "$SNAP_A/nested/payload.bin")"
+FIX_REG_BYTES="$(host_stat_size "$SNAP_A/nested/payload.bin")"
+FIX_REG_MODE_OCT="$(file_mode_octal "$SNAP_A/nested/payload.bin")"
 FIX_REG_MODE_DEC="$((0$FIX_REG_MODE_OCT))"
 
-FIX_UNLINK_SHA="$(sha256sum "$SNAP_A/pin/unlink_target.bin" | awk '{print $1}')"
-FIX_UNLINK_BYTES="$(stat -c '%s' "$SNAP_A/pin/unlink_target.bin")"
+FIX_UNLINK_SHA="$(host_sha256_file "$SNAP_A/pin/unlink_target.bin")"
+FIX_UNLINK_BYTES="$(host_stat_size "$SNAP_A/pin/unlink_target.bin")"
 
-FIX_RENAME_SHA="$(sha256sum "$SNAP_A/pin/rename_target.bin" | awk '{print $1}')"
-FIX_RENAME_BYTES="$(stat -c '%s' "$SNAP_A/pin/rename_target.bin")"
-PIN_RENAME_INO_A="$(stat -c '%i' "$SNAP_A/pin/rename_target.bin")"
-PIN_RENAME_INO_B="$(stat -c '%i' "$SNAP_B/pin/rename_target.bin")"
+FIX_RENAME_SHA="$(host_sha256_file "$SNAP_A/pin/rename_target.bin")"
+FIX_RENAME_BYTES="$(host_stat_size "$SNAP_A/pin/rename_target.bin")"
+PIN_RENAME_INO_A="$(file_inode "$SNAP_A/pin/rename_target.bin")"
+PIN_RENAME_INO_B="$(file_inode "$SNAP_B/pin/rename_target.bin")"
 
 TOTAL_CASES=0
 PASSED_CASES=0
@@ -523,12 +532,12 @@ RC_REG_B=$?
 
 [ "$RC_REG_A" -eq 0 ] && [ "$RC_REG_B" -eq 0 ] || fail_case "regular_nested_read" "exit mismatch a=$RC_REG_A b=$RC_REG_B"
 [ -f "$OUT_REG_A" ] && [ -f "$OUT_REG_B" ] || fail_case "regular_nested_read" "missing output file"
-OBS_REG_SHA_A="$(sha256sum "$OUT_REG_A" | awk '{print $1}')"
-OBS_REG_SHA_B="$(sha256sum "$OUT_REG_B" | awk '{print $1}')"
-OBS_REG_BYTES_A="$(stat -c '%s' "$OUT_REG_A")"
-OBS_REG_BYTES_B="$(stat -c '%s' "$OUT_REG_B")"
-OBS_REG_MODE_A="$((0$(stat -c '%a' "$OUT_REG_A")))"
-OBS_REG_MODE_B="$((0$(stat -c '%a' "$OUT_REG_B")))"
+OBS_REG_SHA_A="$(host_sha256_file "$OUT_REG_A")"
+OBS_REG_SHA_B="$(host_sha256_file "$OUT_REG_B")"
+OBS_REG_BYTES_A="$(host_stat_size "$OUT_REG_A")"
+OBS_REG_BYTES_B="$(host_stat_size "$OUT_REG_B")"
+OBS_REG_MODE_A="$((0$(file_mode_octal "$OUT_REG_A")))"
+OBS_REG_MODE_B="$((0$(file_mode_octal "$OUT_REG_B")))"
 [ "$OBS_REG_SHA_A" = "$FIX_REG_SHA" ] && [ "$OBS_REG_SHA_B" = "$FIX_REG_SHA" ] || fail_case "regular_nested_read" "sha256 mismatch"
 [ "$OBS_REG_BYTES_A" -eq "$FIX_REG_BYTES" ] && [ "$OBS_REG_BYTES_B" -eq "$FIX_REG_BYTES" ] || fail_case "regular_nested_read" "byte count mismatch"
 [ "$OBS_REG_MODE_A" -eq "$FIX_REG_MODE_DEC" ] && [ "$OBS_REG_MODE_B" -eq "$FIX_REG_MODE_DEC" ] || fail_case "regular_nested_read" "mode mismatch"
@@ -587,12 +596,12 @@ LOG_UNL_B="$("$BIN_B" pin-unlink "$SNAP_B" "pin/unlink_target.bin" "$OUT_UNL_B")
 RC_UNL_B=$?
 
 [ "$RC_UNL_A" -eq 0 ] && [ "$RC_UNL_B" -eq 0 ] || fail_case "post_open_unlink_pin" "exit mismatch a=$RC_UNL_A b=$RC_UNL_B"
-OBS_UNL_SHA_A="$(sha256sum "$OUT_UNL_A" | awk '{print $1}')"
-OBS_UNL_SHA_B="$(sha256sum "$OUT_UNL_B" | awk '{print $1}')"
-OBS_UNL_BYTES_A="$(stat -c '%s' "$OUT_UNL_A")"
-OBS_UNL_BYTES_B="$(stat -c '%s' "$OUT_UNL_B")"
-REPL_UNL_SHA_A="$(sha256sum "$SNAP_A/pin/unlink_target.bin" | awk '{print $1}')"
-REPL_UNL_SHA_B="$(sha256sum "$SNAP_B/pin/unlink_target.bin" | awk '{print $1}')"
+OBS_UNL_SHA_A="$(host_sha256_file "$OUT_UNL_A")"
+OBS_UNL_SHA_B="$(host_sha256_file "$OUT_UNL_B")"
+OBS_UNL_BYTES_A="$(host_stat_size "$OUT_UNL_A")"
+OBS_UNL_BYTES_B="$(host_stat_size "$OUT_UNL_B")"
+REPL_UNL_SHA_A="$(host_sha256_file "$SNAP_A/pin/unlink_target.bin")"
+REPL_UNL_SHA_B="$(host_sha256_file "$SNAP_B/pin/unlink_target.bin")"
 [ "$OBS_UNL_SHA_A" = "$FIX_UNLINK_SHA" ] && [ "$OBS_UNL_SHA_B" = "$FIX_UNLINK_SHA" ] || fail_case "post_open_unlink_pin" "pinned bytes diverged"
 [ "$OBS_UNL_BYTES_A" -eq "$FIX_UNLINK_BYTES" ] && [ "$OBS_UNL_BYTES_B" -eq "$FIX_UNLINK_BYTES" ] || fail_case "post_open_unlink_pin" "byte count diverged"
 [ "$REPL_UNL_SHA_A" != "$FIX_UNLINK_SHA" ] && [ "$REPL_UNL_SHA_B" != "$FIX_UNLINK_SHA" ] || fail_case "post_open_unlink_pin" "replacement check failed"
@@ -608,13 +617,13 @@ LOG_REN_B="$("$BIN_B" pin-rename "$SNAP_B" "pin/rename_target.bin" "$OUT_REN_B")
 RC_REN_B=$?
 
 [ "$RC_REN_A" -eq 0 ] && [ "$RC_REN_B" -eq 0 ] || fail_case "post_open_rename_pin" "exit mismatch a=$RC_REN_A b=$RC_REN_B"
-OBS_REN_SHA_A="$(sha256sum "$OUT_REN_A" | awk '{print $1}')"
-OBS_REN_SHA_B="$(sha256sum "$OUT_REN_B" | awk '{print $1}')"
-OBS_REN_BYTES_A="$(stat -c '%s' "$OUT_REN_A")"
-OBS_REN_BYTES_B="$(stat -c '%s' "$OUT_REN_B")"
-MOVED_INO_A="$(stat -c '%i' "$SNAP_A/pin/renamed_away.bin")"
-MOVED_INO_B="$(stat -c '%i' "$SNAP_B/pin/renamed_away.bin")"
-REPL_REN_SHA_A="$(sha256sum "$SNAP_A/pin/rename_target.bin" | awk '{print $1}')"
+OBS_REN_SHA_A="$(host_sha256_file "$OUT_REN_A")"
+OBS_REN_SHA_B="$(host_sha256_file "$OUT_REN_B")"
+OBS_REN_BYTES_A="$(host_stat_size "$OUT_REN_A")"
+OBS_REN_BYTES_B="$(host_stat_size "$OUT_REN_B")"
+MOVED_INO_A="$(file_inode "$SNAP_A/pin/renamed_away.bin")"
+MOVED_INO_B="$(file_inode "$SNAP_B/pin/renamed_away.bin")"
+REPL_REN_SHA_A="$(host_sha256_file "$SNAP_A/pin/rename_target.bin")"
 [ "$OBS_REN_SHA_A" = "$FIX_RENAME_SHA" ] && [ "$OBS_REN_SHA_B" = "$FIX_RENAME_SHA" ] || fail_case "post_open_rename_pin" "pinned bytes diverged"
 [ "$OBS_REN_BYTES_A" -eq "$FIX_RENAME_BYTES" ] && [ "$OBS_REN_BYTES_B" -eq "$FIX_RENAME_BYTES" ] || fail_case "post_open_rename_pin" "byte count diverged"
 [ "$MOVED_INO_A" = "$PIN_RENAME_INO_A" ] && [ "$MOVED_INO_B" = "$PIN_RENAME_INO_B" ] || fail_case "post_open_rename_pin" "moved inode mismatch"
@@ -654,7 +663,7 @@ date: "2026-12-11"
 pilot: "read_only_file_view"
 host_arch: "$HOST_ARCH"
 git_head: "$HEAD_SHA"
-compiler: "$GCC_BIN -O2"
+compiler: "$CC_BIN -O2"
 artifact_a_role: "sosix_mmap_shared_leaf_model"
 artifact_a_sha256: "$SHA_BIN_A"
 artifact_a_bytes: $BYTES_BIN_A
