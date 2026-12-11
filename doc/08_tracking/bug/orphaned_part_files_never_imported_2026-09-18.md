@@ -272,3 +272,5 @@ unavailable.
 - Re-ran `sh scripts/check/check-orphan-part-files.shs`: `selftest: 9 fixture(s) passed`, `PASS — 311 part-file(s) checked, 0 new orphan(s), 0 stale baseline entr(ies) (0 baselined)`.
 - `test/01_unit/compiler/hir/module_tldr_registration_spec.spl` (`--mode=interpreter`): `1 total, 1 passed, 0 failed` (`outcome=OK`).
 - Status `wait-verify`: formal closure still requires a second distinct `.spl` prevention spec.
+
+- **status:** 2026-12-11 correction (release/1.0.0): `src/os/port/_initramfs_pack/archive.spl` is NOT an orphan on this line — `src/os/port/initramfs_pack.spl:34` re-exports it (`export use os.port._initramfs_pack.archive.*`) and exports its `NewcArchiveWriter`; the 2026-11-25 deletion broke the packer and `initramfs_role_gate_spec` (1/4). Restored; `check-orphan-part-files.shs` passes with it present. Do not delete it again while that re-export exists.
