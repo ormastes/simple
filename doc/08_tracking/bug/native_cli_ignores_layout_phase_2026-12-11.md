@@ -137,10 +137,13 @@ alignment.
    skip MIR fold the flag only when set (prelower option identity, no-op
    admission, `compile_options_hash_compute`), so ordinary keys are
    unchanged. `compileoptions_normalize_mir_optimization` re-stores it like
-   `xray_enabled`. Every LLVM/native/SMF `cli_compile_pure_simple` call
-   forwards it; `--layout-optimize` with `--lto`, `--march` or
-   `--xray --backend=native` fails closed (the pure-Simple route has no
-   LTO/march parameters, the XRay-native route no layout field). Without
+   `xray_enabled`. Only the hosted LLVM native route carries it;
+   `cli_layout_optimize_route_error` fails every other route closed before
+   routing: a non-LLVM backend (`requires the llvm backend`), SMF output
+   (`auto` without `--native`), `--backend-plugin`, driver packaging,
+   bare-metal / SimpleOS / WASM targets, and `--lto` / `--march` (the
+   pure-Simple route has no LTO/march parameters). A set
+   `SIMPLE_LAYOUT_OPTIMIZE` prints a one-line note that it is ignored. Without
    `--backend`, a flagged `--native` build now takes the driver, whose
    `auto` backend resolves to `llvm`, not `compile_native_source`.
    `SIMPLE_LAYOUT_OPTIMIZE` left the environment-identity allowlist and the
@@ -188,7 +191,7 @@ Evidence: `layout_phase_link_order_spec`: the 6 new scenarios fail on the
 base (with the stamp stubbed as identity: 8/16 pass; the two padding
 scenarios also fail there, a stub artifact); the options-hash scenario fails
 against the first follow-up commit (`unknown argument layout_optimize`);
-18/18 with the fix. `driver_pipeline_split_contract_spec` 0/1 on this
+19/19 with the fix (incl. the route-error scenario). `driver_pipeline_split_contract_spec` 0/1 on this
 branch: it expects `compiled.release_codegen_module()` in
 `driver_pipeline_execution.spl`, which this change does not touch (absent
 on the base too); its `driver_pipeline_aop.spl` expectations hold. Lint
