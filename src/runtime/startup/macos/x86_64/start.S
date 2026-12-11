@@ -13,11 +13,9 @@
  */
 
     .section __TEXT,__text
-    .global _main
     .global __start
 
 __start:
-_main:
     xor     %rbp, %rbp              /* ABI: clear frame pointer */
 
     mov     (%rsp), %rdi            /* argc */
