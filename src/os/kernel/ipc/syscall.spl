@@ -86,6 +86,19 @@ fn _cap_check(ipc: IpcManager, task: TaskId, kind: CapabilityKind) -> bool:
     var ipc_mgr = ipc
     ipc_mgr.cap_check(task, kind)
 
+@allow(primitive_api)  # raw syscall ABI registers: arg0 = packed PCI BDF, arg1 = BAR index
+pub fn _device_bar_map_allowed(ipc: IpcManager, caller: TaskId, bdf: u64, bar: u64) -> bool:
+    """Exact BDF/BAR authority for MapDeviceBar (88).
+
+    Shared by this dispatcher and the x86_64 C-ABI shim
+    (`spl_handle_map_device_bar`) so the two entry paths cannot drift.
+    Out-of-range coordinates are refused before narrowing so they cannot
+    alias a capability the caller holds for another device or BAR.
+    """
+    if bdf > 0xFFFFFFu64 or bar > 5u64:
+        return false
+    _cap_check(ipc, caller, CapabilityKind.DeviceBarMap(bdf_bus: pci_bdf_bus(bdf), bdf_device: pci_bdf_device(bdf), bdf_func: pci_bdf_function(bdf), bar_index: bar.to_u8()))
+
 fn _cap_check_file(ipc: IpcManager, task: TaskId, path: text, perm: text) -> bool:
     """Check file access capability including unveil path restrictions."""
     var ipc_mgr = ipc
@@ -510,14 +523,8 @@ fn syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klo
                 return SyscallResult(value: SYSCALL_EPERM)
             _handle_sync_dma_for_cpu(args, caller)
         case 88:    # MapDeviceBar
-            # Exact BDF/BAR authority. Out-of-range coordinates are refused
-            # before narrowing so they cannot alias a capability the caller
-            # holds for another device or BAR.
-            val window_bdf = args.arg0
-            val window_bar = args.arg1
-            if window_bdf > 0xFFFFFFu64 or window_bar > 5u64:
-                return SyscallResult(value: SYSCALL_EPERM)
-            if not _cap_check(ipc, caller, CapabilityKind.DeviceBarMap(bdf_bus: pci_bdf_bus(window_bdf), bdf_device: pci_bdf_device(window_bdf), bdf_func: pci_bdf_function(window_bdf), bar_index: window_bar.to_u8())):
+            # Exact BDF/BAR authority (shared with the C-ABI shim).
+            if not _device_bar_map_allowed(ipc, caller, args.arg0, args.arg1):
                 return SyscallResult(value: SYSCALL_EPERM)
             _handle_map_device_bar(args, caller)
         case 89:    # UnmapDeviceBar (owner-authorized: only the caller's own syscall-88 ledger record)
