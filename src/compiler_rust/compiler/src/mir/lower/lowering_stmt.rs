@@ -199,7 +199,7 @@ impl<'a> MirLowerer<'a> {
     /// `match`, block tail). Used by the array-local-alias and value-struct
     /// copy guards so `var m = if cond: xs else: ys` gets a private
     /// `rt_array_copy` instead of aliasing `xs` or `ys`.
-    fn hir_expr_is_place(kind: &HirExprKind) -> bool {
+    pub(super) fn hir_expr_is_place(kind: &HirExprKind) -> bool {
         match kind {
             HirExprKind::Local(_)
             | HirExprKind::Global(_)
@@ -653,7 +653,10 @@ impl<'a> MirLowerer<'a> {
                     // results can reinterpret an aggregate return value as an
                     // aliased heap handle during staged bootstrap.
                     let pre_copy_vreg = vreg;
-                    let vreg = if Self::hir_expr_is_place(&val.kind) {
+                    let stmt_key = stmt as *const HirStmt as usize;
+                    let elide_place_copy = self.struct_copy_elided_lets.contains(&stmt_key)
+                        && !self.param_copy_binds.contains_key(&stmt_key);
+                    let vreg = if Self::hir_expr_is_place(&val.kind) && !elide_place_copy {
                         self.copy_if_value_type(vreg, effective_declared_ty)?
                     } else {
                         vreg
@@ -3002,8 +3005,46 @@ impl<'a> MirLowerer<'a> {
                     _ => None,
                 };
 
+                // A value-struct element binds by value. When the loop variable
+                // is only read through scalar field chains, is never mutated or
+                // handed out, and the collection is not mutated in the body,
+                // reading the element in place observes the same words and the
+                // per-iteration `AggregateCopy` (`rt_alloc`) is skipped.
+                // Otherwise (field write `v.x = ...`, escape, capture, or a
+                // body that mutates the collection) the private copy is
+                // required so writes cannot leak into the array.
+                let elide_for_struct_copy = if !self.copies_as_value_struct(element_ty) {
+                    true
+                } else if let Some(p) = pattern_local {
+                    let summary = &self.borrow_summary;
+                    let root_captured = super::array_move::place_root_local_pub(iterable)
+                        .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
+                    let source = match &iterable.kind {
+                        HirExprKind::MethodCall { receiver, method, args, .. }
+                            if method == "enumerate" && args.is_empty() =>
+                        {
+                            receiver.as_ref()
+                        }
+                        _ => iterable,
+                    };
+                    super::returned_struct_free::mentions_are_scalar_field_reads(body, *p)
+                        && super::array_move::local_never_mutated_or_escaping(
+                            body,
+                            *p,
+                            &super::array_move::EscapeExempt::default(),
+                        )
+                        && !super::array_move::stmts_may_change_place_with_captures(
+                            body,
+                            source,
+                            &|callee, pos, nargs| summary.reads_param_only(callee, pos, nargs),
+                            root_captured,
+                        )
+                } else {
+                    false
+                };
+
                 // Load current index and get element
-                self.with_func(|func, current_block| {
+                let element = self.with_func(|func, current_block| {
                     // Allocate all vregs first
                     let addr = func.new_vreg();
                     let current_idx = func.new_vreg();
@@ -3023,7 +3064,6 @@ impl<'a> MirLowerer<'a> {
                     } else {
                         element
                     };
-                    let var_addr = func.new_vreg();
 
                     // Now get the block and emit instructions
                     let block = func.block_mut(current_block).unwrap();
@@ -3098,8 +3138,19 @@ impl<'a> MirLowerer<'a> {
                             value: raw_element,
                         });
                     }
+                    element
+                })?;
 
-                    // Store element to loop variable's local
+                let element = if elide_for_struct_copy {
+                    element
+                } else {
+                    self.copy_if_value_type(element, element_ty)?
+                };
+
+                // Store element to loop variable's local
+                self.with_func(|func, current_block| {
+                    let var_addr = func.new_vreg();
+                    let block = func.block_mut(current_block).unwrap();
                     block.instructions.push(MirInst::LocalAddr {
                         dest: var_addr,
                         local_index: pattern_local_index,

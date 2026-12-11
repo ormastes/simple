@@ -172,6 +172,136 @@ impl HmInferContext:
             case _:
                 Err(TypeInferError.Other(message: "unsupported binary operator: {op}", span: span))
 
+    # =========================================================================
+    # Optional-vs-Bare Equality (E1003)
+    # =========================================================================
+    # Mirrors the seed's reject_option_vs_bare_eq (hir/lower/expr/operators.rs,
+    # owner decision 2026-12-09): comparing `T?` with a bare `T` of the same
+    # scalar class is a type error, not an implicit unwrap. Option-vs-Option
+    # (`opt == Some(v)`, `opt == None`, `a == b` with both `T?`), `??` defaults,
+    # `.is_some()` / `.is_none()`, unknown types, and `x.? == true/false` (the
+    # 2026-11-09 nil-safe presence test) stay legal.
+    # Bug: doc/08_tracking/bug/seed_option_equality_unwraps_inconsistently_2026-12-09.md
+
+    fn option_eq_scalar_class(ty: HirType) -> i64:
+        """Scalar class of a resolved type for the Optional-vs-bare rule
+        (0=int, 1=float, 2=bool, 3=text, 4=char; -1 for anything else)."""
+        match ty.kind:
+            case HirTypeKind.Int(_, _): 0
+            case HirTypeKind.Float(_): 1
+            case HirTypeKind.Bool: 2
+            case HirTypeKind.Str: 3
+            case HirTypeKind.Char: 4
+            case _: -1
+
+    fn is_some_constructor_expr(expr: HirExpr) -> bool:
+        match expr.kind:
+            case HirExprKind.Call(callee, args, _):
+                if args.len() != 1:
+                    return false
+                match callee.kind:
+                    case HirExprKind.NamedVar(_, name): name == "Some"
+                    case _: false
+            case _: false
+
+    fn is_bare_literal_expr(expr: HirExpr) -> bool:
+        match expr.kind:
+            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.StringLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_):
+                true
+            case _: false
+
+    me is_exists_check_value(expr: HirExpr) -> bool:
+        """`x.?` in value position or an immutable local bound directly to one."""
+        match expr.kind:
+            case HirExprKind.ExistsCheck(_): true
+            case HirExprKind.Var(sym): self.exists_check_locals.contains_key(sym.id)
+            case HirExprKind.NamedVar(sym, _): self.exists_check_locals.contains_key(sym.id)
+            case _: false
+
+    fn option_vs_bare_operand_label(expr: HirExpr) -> text:
+        """Short ` (`name`)` suffix naming the Optional operand in diagnostics."""
+        match expr.kind:
+            case HirExprKind.Call(callee, _, _):
+                match callee.kind:
+                    case HirExprKind.NamedVar(_, name): " (`{name}`)"
+                    case _: ""
+            case HirExprKind.MethodCall(_, method, _, _): " (`{method}`)"
+            case HirExprKind.NamedVar(_, name): " (`{name}`)"
+            case HirExprKind.Var(sym):
+                if self.symbol_names.contains_key(sym.id):
+                    val name = self.symbol_names[sym.id]
+                    " (`{name}`)"
+                else:
+                    ""
+            case HirExprKind.Index(_, _): " (`[..]`)"
+            case _: ""
+
+    me reject_exists_check_vs_non_bool(other_ty: HirType, anchor: Span) -> bool:
+        val resolved = self.resolve(other_ty)
+        val cls = self.option_eq_scalar_class(resolved)
+        if cls < 0 or cls == 2:
+            return false
+        val got = self.nil_compare_type_name(resolved)
+        self.error(TypeInferError.Other(
+            "error[E1003] type mismatch: cannot compare an optional `.?` result with a bare `{got}`; only `x.? == true/false` is a presence test: unwrap with `?? <default>` or test presence with `.is_some()` / `.is_none()`",
+            anchor))
+        true
+
+    me option_vs_bare_pair_check(opt_expr: HirExpr, opt_ty: HirType, bare_expr: HirExpr, bare_ty: HirType, anchor: Span) -> bool:
+        val resolved_opt = self.resolve(opt_ty)
+        val resolved_bare = self.resolve(bare_ty)
+        if self.option_eq_scalar_class(resolved_bare) < 0:
+            return false
+        if self.is_some_constructor_expr(bare_expr):
+            return false
+        var payload_opt: HirType? = None
+        match resolved_opt.kind:
+            case HirTypeKind.Optional(inner):
+                payload_opt = Some(inner)
+            case HirTypeKind.Named(sym, args):
+                if args.len() == 1 and self.symbol_names.contains_key(sym.id):
+                    if self.symbol_names[sym.id] == "Option":
+                        payload_opt = Some(args[0])
+            case _: pass
+        if not payload_opt.?:
+            return false
+        # A `Some(..)` constructor is only judged against a literal: list/dict
+        # `last()`/`get()` results may be typed as their bare payload, so
+        # `xs.last() != Some("..")` must stay legal.
+        if self.is_some_constructor_expr(opt_expr) and not self.is_bare_literal_expr(bare_expr):
+            return false
+        val payload = self.resolve(payload_opt.unwrap())
+        if self.option_eq_scalar_class(payload) != self.option_eq_scalar_class(resolved_bare):
+            return false
+        val want = self.nil_compare_type_name(payload)
+        val got = self.nil_compare_type_name(resolved_bare)
+        val label = self.option_vs_bare_operand_label(opt_expr)
+        self.error(TypeInferError.Other(
+            "error[E1003] type mismatch: cannot compare an optional `{want}?`{label} with a bare `{got}`; an Optional is not its payload: compare with `Some(v)`, unwrap with `?? <default>`, or test presence with `.is_some()` / `.is_none()`",
+            anchor))
+        true
+
+    me option_vs_bare_eq_check(op: HirBinOp, left: HirExpr, right: HirExpr, left_ty: HirType, right_ty: HirType, span: Span) -> bool:
+        """True when the equality comparison was handled here (either exempted
+        as `x.? == bool` or reported as E1003); false to run ordinary unify."""
+        match op:
+            case HirBinOp.Eq | HirBinOp.NotEq: pass
+            case _: return false
+        val anchor = self.compare_anchor(span, left, right)
+        if self.is_exists_check_value(left):
+            if self.reject_exists_check_vs_non_bool(right_ty, anchor):
+                return true
+            if self.option_eq_scalar_class(self.resolve(right_ty)) == 2:
+                return true
+        if self.is_exists_check_value(right):
+            if self.reject_exists_check_vs_non_bool(left_ty, anchor):
+                return true
+            if self.option_eq_scalar_class(self.resolve(left_ty)) == 2:
+                return true
+        if self.option_vs_bare_pair_check(left, left_ty, right, right_ty, anchor):
+            return true
+        self.option_vs_bare_pair_check(right, right_ty, left, left_ty, anchor)
+
     me infer_unary_op(op: HirUnaryOp, operand: HirType, span: Span) -> Result<HirType, TypeInferError>:
         """Infer type of unary operation."""
         match op:

@@ -128,6 +128,15 @@ fn assert_prints(tag: &str, files: &[(&str, &str)], want: &str) {
     }
 }
 
+/// Todo 1141: a BODIED `@extern("runtime", "rt_x") fn f(): <body>` runs `<body>`
+/// in every lane (native-build, JIT, interpreter, pure-Simple); only a
+/// body-less `@extern(runtime, rt_x)` declaration is an alias to `rt_x`.
+#[test]
+fn bodied_extern_runtime_runs_its_body_in_jit_and_interpreter() {
+    let main = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64:\n    42\n\nfn main():\n    val a = my_pid()\n    print \"a={a};\"\n";
+    assert_prints("bodied_extern", &[("main.spl", main)], "a=42;");
+}
+
 /// The same private alias name in two modules binds each module's own target.
 #[test]
 fn same_alias_name_in_two_modules_calls_each_modules_target() {

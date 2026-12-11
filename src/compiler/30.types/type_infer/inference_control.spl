@@ -574,6 +574,16 @@ impl HmInferContext:
                     case Ok(init_ty):
                         self.exit_level()
 
+                        # `val e = x.?` (unannotated, immutable) keeps the `.?`
+                        # presence-comparison rule at `e == true/false`.
+                        if not has_annotation or (self.local_annotation_provenance.contains_key(symbol.id) and not self.local_annotation_provenance[symbol.id]):
+                            val init_is_exists = match init.kind:
+                                case HirExprKind.ExistsCheck(_): true
+                                case _: false
+                            val mut_opt = self.mutable_symbols.get(symbol.id)
+                            if init_is_exists and mut_opt.? and not mut_opt.unwrap():
+                                self.exists_check_locals[symbol.id] = true
+
                         # Generalize the type for let-polymorphism
                         val scheme = self.generalize(init_ty)
                         val name = symbol.id.to_text()
@@ -1021,6 +1031,7 @@ impl HmInferContext:
         val saved_fn_name = self.current_fn_name
         self.current_return_type = if has_return_type: Some(fn_.return_type) else: None
         self.current_fn_name = fn_.name
+        self.exists_check_locals = {}
 
         # Infer body with bidirectional checking
         if has_return_type:
@@ -1143,6 +1154,7 @@ impl HmInferContext:
         self.collect_impls_from_module(module)
         self.register_module_type_methods(module)
         self._register_module_symbols(module)
+        self.local_annotation_provenance = module.local_annotation_provenance
         self._bind_imported_function_symbols(module)
         self.module_env_vars = self.env_free_var_ids()
         self.module_env_vars_ready = true
@@ -1189,6 +1201,7 @@ impl HmInferContext:
 
         self.module_env_vars_ready = false
         self.module_env_vars = {}
+        self.local_annotation_provenance = {}
         self.env_trail_names = []
         self.env_trail_prev = []
         self.env_trail_had = []

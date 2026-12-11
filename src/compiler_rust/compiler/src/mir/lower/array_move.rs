@@ -5234,6 +5234,60 @@ fn field_chain_root(e: &HirExpr) -> Option<usize> {
     }
 }
 
+/// Copy-elision gate: `p` is never mutated and never escapes in `body`.
+///
+/// Stricter than the scope-exit release gate ([`local_escapes_except`]): a
+/// write through a field chain rooted at `p` (`p.x = 1`, `p.inner.x = 1`)
+/// does not let `p` escape, so the release gate allows it, but without a
+/// private copy that write would land in the aliased source slot (an array
+/// element or tuple slot). Any `defer`, bare mention (return, call argument,
+/// binding, method receiver, capture, `Ref`/`Cast`), suspension point or
+/// rebinding also keeps the copy.
+/// Bug: doc/08_tracking/bug/for_loop_struct_copy_per_iteration_alloc_2026-11-05.md
+pub(super) fn local_never_mutated_or_escaping(body: &[HirStmt], p: usize, ex: &EscapeExempt) -> bool {
+    if stmts_have_defer(body) || local_escapes_except(body, p, ex) {
+        return false;
+    }
+    !stmts_assign_local(body, p)
+}
+
+fn stmts_assign_local(stmts: &[HirStmt], p: usize) -> bool {
+    stmts.iter().any(|stmt| {
+        if let HirStmt::Assign { target, .. } = stmt {
+            if expr_mentions_local(target, p) {
+                return true;
+            }
+        }
+        child_stmt_lists(stmt)
+            .into_iter()
+            .any(|list| stmts_assign_local(list, p))
+            || stmt_direct_exprs(stmt).into_iter().any(|e| expr_assigns_local(e, p))
+    })
+}
+
+fn expr_assigns_local(e: &HirExpr, p: usize) -> bool {
+    match &e.kind {
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => stmts_assign_local(stmts, p),
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children.into_iter().any(|c| expr_assigns_local(c, p))
+        }
+    }
+}
+
+/// The storage place whose mutation could change the struct block a place
+/// read (`arr[i]`, `s.f`, `arr[i].f`, or a bare `s`) loaded: the outermost
+/// `Local` / `Global` / `FieldAccess` chain. `None` for computed shapes
+/// (`if`, `let`, block), which keep their copy.
+pub(super) fn place_storage_root(e: &HirExpr) -> Option<&HirExpr> {
+    match &e.kind {
+        HirExprKind::Local(_) | HirExprKind::Global(_) => Some(e),
+        HirExprKind::FieldAccess { receiver, .. } | HirExprKind::Index { receiver, .. } => place_storage_root(receiver),
+        _ => None,
+    }
+}
+
 /// The statement the HIR emits to open an inlined sspec `it` or `describe` scope.
 pub(super) fn is_bdd_example_start(stmt: &HirStmt) -> bool {
     matches!(stmt, HirStmt::Expr(HirExpr { kind: HirExprKind::BuiltinCall { name, .. }, .. }) if matches!(name.as_str(), "rt_bdd_it_start_rv" | "rt_bdd_describe_start_rv"))

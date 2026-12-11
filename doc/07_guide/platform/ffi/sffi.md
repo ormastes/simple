@@ -59,6 +59,41 @@ extern fn rt_file_exists(path: text) -> bool
 
 Naming convention: `rt_` prefix maps to C functions in `src/runtime/runtime.c`.
 
+### `@extern` alias vs bodied function (TODO #1141 rule, 2026-12-11)
+
+`@extern("runtime", "rt_x")` (also `"c"` / `"C"`, or `@extern(name: "rt_x")`)
+has one meaning in every execution lane — seed `native-build` (Cranelift and
+LLVM), `simple run` (Cranelift JIT and interpreter), and the pure-Simple
+compiler:
+
+- **Body-less declaration** (`@extern("runtime", "rt_x") fn alias(...) -> T`
+  with no `:` body): an **alias**. There is no Simple body, so calls to
+  `alias` bind to `rt_x`.
+- **Bodied function** (`@extern("runtime", "rt_x") fn f(...): <body>`): **the
+  written body wins**. `f` is an ordinary Simple function whose implementation
+  is `<body>`; the compiler never discards `<body>` to call `rt_x` instead.
+  (Non-`runtime` kinds such as `@extern("bare", ...)` and `@extern("browser", ...)`
+  likewise keep a written body.)
+
+Rationale: silently deleting a written body in `native-build` while `simple
+run` and `simple test` executed it made the same source produce different
+results across lanes. Nor was the discarded body a working "fallback stub" —
+`native-build` emitted an unresolved `rt_x` import when the symbol was absent.
+To wrap or extend a runtime symbol, declare a body-less alias (or `extern fn
+rt_x(...)`) and call it from your bodied wrapper:
+
+```simple:skip
+@extern("runtime", "rt_getpid")
+fn raw_getpid() -> i64
+
+fn my_pid() -> i64:
+    raw_getpid()
+```
+
+Pinned by `src/compiler_rust/compiler/src/pipeline/native_project/mangle_symbol_tests.rs`,
+`src/compiler_rust/driver/tests/extern_alias_run_tests.rs`, and
+`test/01_unit/compiler/backend/extern_bodied_body_wins_spec.spl`.
+
 ### Tier 2: Safe Simple Wrapper
 
 ```simple

@@ -404,12 +404,12 @@ fn call_targets(module: &MirModule) -> Vec<String> {
         .collect()
 }
 
-/// Todo 1128: `@extern("runtime", "rt_getpid")` is parsed as an attribute
-/// (`extern` is a known attribute name), so a bodied stub must bind the
-/// runtime symbol: no module-mangled body in the definer, and both the
-/// definer's own call and the importer's call target `rt_getpid`.
+/// Todo 1141: `@extern("runtime", "rt_getpid")` on a BODIED function keeps its
+/// body in native-build too, matching `simple run` (JIT + interpreter) and the
+/// pure-Simple compiler: a bodied function's body wins in every lane; only a
+/// body-less `@extern(runtime, rt_x)` declaration is an alias to `rt_x`.
 #[test]
-fn bodied_extern_runtime_attribute_binds_runtime_symbol_across_units() {
+fn bodied_extern_runtime_attribute_keeps_body_across_units() {
     let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64:\n    7\n\nfn local_pid() -> i64:\n    my_pid()\n";
     let main = "use defs.{my_pid}\n\nfn main():\n    val a = my_pid()\n    print \"{a}\"\n";
     let units = compile_units(&[("defs.spl", defs), ("main.spl", main)]);
@@ -420,23 +420,36 @@ fn bodied_extern_runtime_attribute_binds_runtime_symbol_across_units() {
         .filter(|f| !f.blocks.is_empty())
         .map(|f| f.name.as_str())
         .collect();
-    assert!(!bodies.iter().any(|n| n.ends_with("my_pid")), "stub body kept: {bodies:?}");
+    assert!(bodies.iter().any(|n| n.ends_with("my_pid")), "written body dropped: {bodies:?}");
     assert!(!bodies.contains(&"rt_getpid"), "runtime symbol defined as a body: {bodies:?}");
-    assert!(definer.extern_fn_names.contains("rt_getpid"), "{:?}", definer.extern_fn_names);
-    assert!(call_targets(definer).iter().any(|t| t == "rt_getpid"), "{:?}", call_targets(definer));
+    assert!(call_targets(definer).iter().any(|t| t.ends_with("my_pid")), "{:?}", call_targets(definer));
+    assert!(!call_targets(definer).iter().any(|t| t == "rt_getpid"), "{:?}", call_targets(definer));
     let importer_calls = call_targets(importer);
-    assert!(importer_calls.iter().any(|t| t == "rt_getpid"), "{importer_calls:?}");
-    assert!(!importer_calls.iter().any(|t| t.ends_with("my_pid")), "{importer_calls:?}");
+    assert!(importer_calls.iter().any(|t| t.ends_with("my_pid")), "{importer_calls:?}");
+    assert!(!importer_calls.iter().any(|t| t == "rt_getpid"), "{importer_calls:?}");
 }
 
-/// The named form `@extern(name: "rt_getpid")` binds the same way.
+/// The named form `@extern(name: "rt_getpid")` on a bodied function also keeps
+/// its body.
 #[test]
-fn bodied_extern_named_attribute_binds_runtime_symbol() {
+fn bodied_extern_named_attribute_keeps_body() {
     let defs = "@extern(name: \"rt_getpid\")\nfn my_pid() -> i64:\n    7\n";
     let main = "use defs.{my_pid}\n\nfn main():\n    val a = my_pid()\n    print \"{a}\"\n";
     let units = compile_units(&[("defs.spl", defs), ("main.spl", main)]);
+    assert!(units[0].functions.iter().any(|f| !f.blocks.is_empty() && f.name.ends_with("my_pid")));
+    assert!(call_targets(&units[1]).iter().any(|t| t.ends_with("my_pid")), "{:?}", call_targets(&units[1]));
+    assert!(!call_targets(&units[1]).iter().any(|t| t == "rt_getpid"), "{:?}", call_targets(&units[1]));
+}
+
+/// A body-less generic `@extern("runtime", "rt_getpid") fn my_pid<T>()` stays a
+/// `FunctionDef` in the parser (only non-generic body-less declarations become
+/// `Node::Extern`) with empty MIR blocks; it still binds the runtime symbol.
+#[test]
+fn bodyless_generic_extern_runtime_attribute_binds_runtime_symbol() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid<T>() -> i64\n";
+    let units = compile_units(&[("defs.spl", defs)]);
     assert!(units[0].functions.iter().all(|f| f.blocks.is_empty() || !f.name.ends_with("my_pid")));
-    assert!(call_targets(&units[1]).iter().any(|t| t == "rt_getpid"), "{:?}", call_targets(&units[1]));
+    assert!(units[0].extern_fn_names.contains("rt_getpid"), "{:?}", units[0].extern_fn_names);
 }
 
 /// A non-runtime ABI kind with `name:` is not a runtime binding, exactly as on
