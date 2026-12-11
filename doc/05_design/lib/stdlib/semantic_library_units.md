@@ -963,7 +963,7 @@ encoding 18, host-adapters 17, net 16, core 15, io-fs 11, sosix 10, others
 and `nogc_sync_mut/rt_prims` (both rt-base) now each wrap
 `rt_time_now_unix_micros`; merging the two is a follow-up.
 
-**Stage 1 round 2 (2026-12-11).** Back edges 174 -> 142 on `release/1.0.0`
+**Stage 1 round 2 (2026-12-11).** Back edges 174 -> 145 on `release/1.0.0`
 (175 when the lanes started; the release dropped one stale `io_runtime` row
 itself). Upward imports 57 -> 59. No back-edge row was added apart from five
 relabelled by the gate fix below.
@@ -1003,7 +1003,7 @@ outside `src/lib`, so it is now an upward import: the two `net -> appfw` rows
 go and two upward rows appear. Filing it as unresolved was rejected, because
 that hides a real `src/lib -> src/os` dependency.
 
-By re-home, 23 rows from 20 map lines, each admitted on its header's meaning
+By re-home, 20 rows from 17 map lines, each admitted on its header's meaning
 and measured cumulatively to add no row: `common/process/{observation_v4,
 inspection_v1,deadline_v4}` -> io-sffi (the pure observation V4 family,
 beside `observation_v1`); `io/process_limit_enforcer` -> io-fs (ulimit
@@ -1014,16 +1014,14 @@ distributed_{authority_snapshot,grant_verification}_v2` -> host-adapters
 (HostAuthority-private, no MCP code); `storage/{storage_class,
 nvme_feature_policy}` -> io-fs (the NVFS storage-class axis);
 `io/sqlite_{embedded,sffi,ffi}` -> database-sql (the SQLite-shaped API over
-`PureDatabase`); `compute.spl` and `src/testing/gpu_helpers` -> gpu;
-`std_archive_root` -> simple-std (the umbrella now owns 10 files: the 9
-tier-root facades and the archive root); `fiber/io_reactor` -> io-sffi (the
+`PureDatabase`); `fiber/io_reactor` -> io-sffi (the
 fiber IO completion reactor over `io/native_driver`); `common/io/types` ->
 rt-base (the import-free `IoError` contract that async and net hold; it
 bites only with the gate fix). The compiler/app deps follow: `app-enterprise`
 depends on `std-database-sql` instead of `std-io-sffi`, and `app-bootstrap ->
 std-mcp` is gone.
 
-Dropped on review (Fable, 2026-12-11), 22 rows stay: `sosix/network` and
+Dropped on review (Fable, 2026-12-11), 25 rows stay: `sosix/network` and
 `sosix/secure_temp_dir` -> io-sffi (SOSIX files stay in sosix, 3);
 `process/supervisor_v1` and its runner -> diagnostics (process supervision
 that consumes the incident contract, 4); `perf/execution_metrics` -> io-sffi
@@ -1034,14 +1032,18 @@ storage_v2}` -> host-adapters (a WAL is a database concept, 4); `tag_query`
 -> rt-base (needs an untested patch, 2); `spm` -> security and
 `env_access/model` -> rt-base (by count, 2); `llm/task_skill_selector` ->
 spec and `mcp_sdk/core/json` -> encoding (path and content say llm and MCP
-SDK, 2). Owner calls, not applied (6 rows): SHA-256 into core (5) and
+SDK, 2); and `compute.spl` + `src/testing/gpu_helpers` -> gpu (3): right by
+meaning, but it only passes with `std_archive_root` -> simple-std, and the
+unit manifests model the umbrella as the 9 tier-root facades
+(`library_unit_std_manifests_spec` fails with a tenth file), so that is a
+call for the manifest design, not for a re-home line. Owner calls, not applied (6 rows): SHA-256 into core (5) and
 `structural/identity/entity_id` -> encoding (1).
 
-Residual 142. By source unit: rt-base 22, io-sffi 18, encoding 18,
-host-adapters 12, core 12, net 11, io-fs 9, sosix 8, crypto 6, debug 5,
+Residual 145. By source unit: rt-base 22, io-sffi 18, encoding 18,
+core 15, host-adapters 12, net 11, io-fs 9, sosix 8, crypto 6, debug 5,
 others 21; 45 rows point at io-sffi, 19 of them at `io_runtime` (the cycle
 another change owns). By reason: those 19; 10 rows of units that leave
-`src/lib` (5 from debug, 4 into mcp, 1 into test-runner); the 28 dropped or
+`src/lib` (5 from debug, 4 into mcp, 1 into test-runner); the 31 dropped or
 owner-call rows above (one of them is also an `io_runtime` row); and about
 86 real dependencies the lanes left with a reason each. The larger groups:
 `windows_primary_connection_admission_v2` (8, an opaque verified capability
