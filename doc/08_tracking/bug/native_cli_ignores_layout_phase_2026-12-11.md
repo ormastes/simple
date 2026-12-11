@@ -65,17 +65,16 @@ Three gaps on the pure-Simple path, none of them in the solver:
   group keeping the name/id-sorted order (never Dict insertion order; same-named
   functions keep their own slots). Without the flag only annotated functions
   move; under `pad_pages` unannotated functions take the solver's
-  `infer_phase` and the first function of each non-empty group is aligned
+  heuristic phase and the first function of each non-empty group is aligned
   to 4096. The LLVM emitter
   (`_MirToLlvm/core_codegen.spl`, `translate_module_with_entry_policy`) uses
-  it for its definition loop. One object keeps `.text` in definition order and
-  linkers keep intra-section order, so no symbol-ordering file or linker
-  script is needed; the `align 4096` on each group's first `define` is the
+  it for its definition loop. llc emits one `.text.<fn>` section per function in
+  definition order and lld/mold keep input-section order (measured in the
+  follow-up below), so no symbol-ordering file or linker script is needed; the `align 4096` on each group's first `define` is the
   page padding. It is the identity unless some function carries an explicit
   phase or `--layout-optimize` is given, so ordinary builds are unchanged.
-- `compile --layout-optimize` sets `SIMPLE_LAYOUT_OPTIMIZE=1`; `cli_compile`
-  restores the previous value on return, so a later in-process compile
-  without the flag does not pad. The emitter reads it.
+- `compile --layout-optimize` (superseded by the follow-up below) first
+  travelled as `SIMPLE_LAYOUT_OPTIMIZE=1`; it is now a compile option.
 
 Review follow-up (2026-12-12): positional, Dict-order-independent grouping,
 annotated-only movement without the flag, duplicate names, strict `@layout`
@@ -105,10 +104,8 @@ Also needed before the e2e scenario below can run on the self-hosted CLI:
 - pure-Simple `compile --native` without `--backend=llvm` routes
   `compile_native_source` to the C path (`aot_c_file`), not the LLVM lane
   this fix wires; use `--backend=llvm` or route the default.
-- `SIMPLE_LAYOUT_OPTIMIZE` is process environment, not a `CompileOptions`
-  field. It is folded into the native-build module semantic environment
-  identity (`native_build_environment_identity.spl`) beside
-  `SIMPLE_DEBUG_INFO_LEVEL`; explicit phases are in the MIR identity
+- `--layout-optimize` is `CompileOptions.layout_optimize` (follow-up
+  below); explicit and stamped phases and alignment are in the MIR identity
   (`native_capsule_mir_identity.spl`).
 
 Limits of the fix, stated rather than closed:
@@ -124,3 +121,63 @@ once the self-hosted CLI deploys (neutral names, both functions called from
 --layout-optimize`): ELF symbol of the startup function < cold function, and
 both addresses 4096-aligned; without the flag, same order and no 4 KiB
 alignment.
+
+## Review follow-up 2 (2026-12-12)
+
+1. **`--layout-optimize` is a compile option, not process environment.**
+   The env flag raced between concurrent in-process compiles, and the
+   restore wrote `""` where it had been unset, a present `name=` pair that
+   changed the native-build module environment identity. Now
+   `CompileOptions.layout_optimize`: `cli_compile` routes a flagged
+   `--native`/`--backend=llvm` build through `cli_compile_pure_simple` (as
+   for `--xray`), and `driver_pipeline_aop.apply_layout_optimize` (next to
+   `apply_xray_policy`) stamps every function's phase and each group's 4 KiB
+   alignment into MIR with `layout_optimize_module`. The emitter reads no
+   flag; the stamped phase/align are in the MIR identity, and the two caches
+   that skip MIR fold `layout-optimize=on` only when set (prelower option
+   identity, no-op admission), so ordinary keys are unchanged.
+   `SIMPLE_LAYOUT_OPTIMIZE` left the environment-identity allowlist and the
+   CLI never touches the environment. Why not a backend option: the frozen
+   native capsules rebuild `BackendCompileOptions` in the workers
+   (`group_native_compile_pairs.spl`), so a field there would be dropped;
+   MIR is what crosses. Not covered: `--xray` with `--backend=native`
+   (`cli_compile_xray_native`) does not take the flag.
+2. **Link order under `--function-sections`/`--gc-sections`/`--icf=all`.**
+   Measured on aarch64 with llc 23.1.0, LLD 23.1.2 and mold 2.42.0: llc
+   emits `.text.<fn>` sections in definition order; two objects linked by
+   `clang -fuse-ld={lld,mold} -Wl,--gc-sections -Wl,--icf=all` place the
+   functions in object then definition order, and `align 4096` starts a
+   page (`zz_startup 0x11118, mm_steady 0x1111c, aa_cold 0x12000, yy_boot
+   0x12008, bb_rare 0x13000` for both). No `--symbol-ordering-file` is
+   needed. Reorder triggers that would break this, none used today:
+   `-z keep-text-section-prefix` (a function LLVM marks `cold` goes to
+   `.text.unlikely.<fn>` and moved after `main` in the same probe), lld's
+   call-graph-profile sort if a PGO lane ever emits `.llvm.call-graph-profile`,
+   and `--icf` folding identical bodies into the first copy. Mach-O and COFF
+   are unmeasured.
+3. **Rust-seed `@layout` forms stay errors.** The seed (`#[layout(...)]`,
+   `module_lowering/function.rs`) also accepts `anchor="..."`, `pin`,
+   several arguments and `layout = "x"`, and silently ignores unknown keys
+   and phases. No source in `src/`, `test/` or `examples/` uses any of
+   them (only the seed's own doc comments). `FunctionAttr` has no warning
+   channel, so accept-and-ignore would be silent; `E-LAYOUT-PHASE` now names
+   `anchor`, `pin` and multi-argument use as "a Rust-seed @layout form, not
+   supported here". Deliberate break with the seed.
+4. **Group padding skips explicitly placed functions; heuristics match
+   tokens.** The first `@naked` or `@section` function of a group keeps its
+   alignment and the next one takes the 4 KiB start. The `--layout-optimize`
+   heuristic (`infer_link_phase`) matches whole name tokens split at `.` and
+   `_` (`finite_loop` is not startup, `freeze_frame` not cold);
+   `infer_phase` stays as it was because `solve_layout` uses it for the
+   in-house native backend's ordinary builds.
+5. The env-restore spec started and ended at `""`. Replaced by: an absent
+   `SIMPLE_LAYOUT_OPTIMIZE` stays absent after `cli_compile` (checked in the
+   `env_list` snapshot, since `env_get` cannot tell unset from empty), env
+   `=1` does not change the emitted IR, and the MIR stamp alone pads.
+
+Evidence: `layout_phase_link_order_spec`: the 6 new scenarios fail on the
+base (with the stamp stubbed as identity: 8/16 pass, the two padding
+scenarios fail as well); 16/16 with the fix. `native_layout_spec` 6/8 and
+`naked_no_prologue_spec` 10/11 as on the base;
+`native_noop_invocation_identity_spec` 2/2,
+`llvm_backend_linear_emit_sort_spec` 4/4.
