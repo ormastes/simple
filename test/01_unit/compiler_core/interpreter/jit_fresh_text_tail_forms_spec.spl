@@ -1,0 +1,220 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (section 5c)
+# todo: 1125 (doc/08_tracking/todo/todo_db.sdn)
+#
+# Three more shapes of a function or lambda returning fresh text, each of
+# which leaked one string per call in the seed JIT: a tail `if` statement
+# whose arms are fresh, a function returning a local bound to a fresh-text
+# call, and a text-typed lambda's result bound by `val`.
+#
+# Positive examples: 1,000 evaluations keep the live-string count flat.
+# Negative examples: an arm, local or lambda that may hand out a string
+# someone else holds is never summarized, so the holder reads its bytes
+# after churn; kept results read back too.
+#
+# @jit_spec_entry
+
+use std.spec.step
+
+extern fn rt_heap_live_count_by_kind(kind: i64) -> i64
+
+val HEAP_KIND_STRING: i64 = 1
+
+fn live_strings() -> i64:
+    rt_heap_live_count_by_kind(HEAP_KIND_STRING)
+
+fn churn() -> i64:
+    var k = 0
+    var acc = 0
+    while k < 2000:
+        val junk = "zz" + "{k}"
+        acc = acc + junk.len()
+        k = k + 1
+    acc
+
+fn bang(w: text) -> text:
+    w + "!"
+
+# ---- tail if ---------------------------------------------------------------------
+
+fn pick(n: i64, w: text) -> text:
+    if n > 0:
+        w + "a"
+    else:
+        bang(w)
+
+fn pick_nested(n: i64, w: text) -> text:
+    if n > 1:
+        w + "x"
+    else:
+        if n > 0:
+            "lit"
+        else:
+            w + "yy"
+
+# An arm returns the parameter: not summarized.
+fn pick_param(n: i64, w: text) -> text:
+    if n > 0:
+        w + "a"
+    else:
+        w
+
+var G_TAIL: text = ""
+
+# An arm returns a global: not summarized.
+fn pick_global(n: i64, w: text) -> text:
+    if n > 0:
+        w + "a"
+    else:
+        G_TAIL
+
+fn p_tail_if(w: text, n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        acc = acc + pick(i % 2, w).len() + pick_nested(i % 3, w).len()
+        val t = pick(1, w)
+        acc = acc + t.len()
+        i = i + 1
+    acc
+
+# ---- returned local ----------------------------------------------------------------
+
+fn twice(w: text) -> text:
+    val t = bang(w)
+    t
+
+fn twice_nested(w: text) -> text:
+    val t = twice(w + "-")
+    t
+
+var HELD: [text] = []
+
+# The local also has another holder: not summarized.
+fn twice_kept(w: text) -> text:
+    val t = bang(w)
+    HELD.push(t)
+    t
+
+fn p_returned_local(w: text, n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        acc = acc + twice(w).len() + twice_nested(w).len()
+        val t = twice(w)
+        acc = acc + t.len()
+        i = i + 1
+    acc
+
+# ---- lambda result bound by val ------------------------------------------------------
+
+fn p_lambda_val(w: text, n: i64) -> i64:
+    val f: fn(text) -> text = \x: x + "!"
+    var acc = 0
+    var i = 0
+    while i < n:
+        val t = f(w)
+        acc = acc + t.len()
+        i = i + 1
+    acc
+
+fn n_lambda_val(kept: text, n: i64) -> [text]:
+    val ident: fn(text) -> text = \x: x
+    val captured: fn(text) -> text = \x: kept
+    var swapped: fn(text) -> text = \x: x + "!"
+    swapped = \x: x
+    var out: [text] = []
+    var i = 0
+    while i < n:
+        val a = ident(kept)
+        val b = captured("q")
+        val c = swapped(kept)
+        if a.len() + b.len() + c.len() != 3 * kept.len():
+            out.push("bad")
+        i = i + 1
+    val f: fn(text) -> text = \x: x + "?"
+    val d = f(kept)
+    out.push(d)
+    out
+
+describe "seed JIT frees fresh text from tail ifs, returned locals and val-bound lambdas":
+    it "a tail if statement whose arms are fresh":
+        step("Verify: 1000 calls leave the live-string count flat")
+        val w = "ab" + "c"
+        val before = live_strings()
+        val got = p_tail_if(w, 999)
+        expect(got > 0).to_equal(true)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "negative: tail ifs returning a parameter or a global, and kept results":
+        step("Verify: every holder reads its bytes after churn")
+        G_TAIL = "gl" + "obal"
+        val w = "ke" + "pt"
+        var rows: [text] = []
+        var acc = 0
+        var i = 0
+        while i < 300:
+            acc = acc + pick_param(0, w).len() + pick_global(0, w).len()
+            rows.push(pick(i % 2, w))
+            rows.push(pick_nested(i % 3, w))
+            i = i + 1
+        churn()
+        expect(acc).to_equal(300 * (4 + 6))
+        expect(w).to_equal("kept")
+        expect(G_TAIL).to_equal("global")
+        var bad = 0
+        var j = 0
+        while j < 300:
+            val want_pick = if j % 2 == 1: "kepta" else: "kept!"
+            if rows[2 * j] != want_pick:
+                bad = bad + 1
+            val m = j % 3
+            val want_nested = if m == 2: "keptx" else: if m == 1: "lit" else: "keptyy"
+            if rows[2 * j + 1] != want_nested:
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
+
+    it "a function returning a local bound to a fresh-text call":
+        step("Verify: 1000 calls leave the live-string count flat")
+        val w = "ab" + "c"
+        val before = live_strings()
+        # twice 4, twice_nested 5, t 4
+        expect(p_returned_local(w, 1000)).to_equal(1000 * (4 + 5 + 4))
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "negative: a returned local with a second holder, and kept results":
+        step("Verify: the held and kept strings read back after churn")
+        HELD = []
+        val w = "ho" + "ld"
+        var rows: [text] = []
+        var i = 0
+        while i < 100:
+            rows.push(twice_kept(w).trim())
+            rows.push(twice(w))
+            rows.push(twice_nested(w))
+            i = i + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 100:
+            if HELD[j] != "hold!" or rows[3 * j] != "hold!" or rows[3 * j + 1] != "hold!" or rows[3 * j + 2] != "hold-!":
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
+
+    it "a text-typed lambda's result bound by val":
+        step("Verify: 1000 calls leave the live-string count flat")
+        val w = "ab" + "c"
+        val before = live_strings()
+        expect(p_lambda_val(w, 1000)).to_equal(1000 * 4)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "negative: val-bound lambdas returning a held string, reassigned, or kept":
+        step("Verify: the held string and the kept result read back after churn")
+        val kept = "ke" + "pt"
+        val out = n_lambda_val(kept, 300)
+        churn()
+        expect(kept).to_equal("kept")
+        expect(out.len()).to_equal(1)
+        expect(out[0]).to_equal("kept?")

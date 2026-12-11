@@ -761,15 +761,47 @@ Second slice (2026-12-10):
   of exactly the owner, `method_static`, `QualifiedTails`), and lowering
   confirms the `MethodCallStatic` of that key (`last_method_result`).
 
-Not admitted yet (leaks, never a wrong free): an untyped lambda's result read
-as a receiver (`f(w).len()`: name-suffix binding of a bare method on `any`),
-`substring` (`rt_slice_text_bytes` returns the receiver for the whole
-string) and `replace` (dispatched by name in codegen, no MIR confirmation
-site), a tail `if` statement, lambda results bound by `val`, arguments of
-lambda / indirect / method calls, and a function returning a local bound to
-a fresh-text call (`fresh_texts` is empty while it is computed). Specs:
+Third slice (2026-12-11):
+
+- **`replace` / `substring`**: the runtime never hands back its text
+  receiver any more: `rt_string_replace` copies when the pattern or
+  replacement is not text, and `rt_slice_text_bytes` copies the whole
+  string instead of its identity fast path (cost: a whole-string
+  `substring(0)` now allocates, 0.13 s -> 1.23 s per 1e7, RSS flat). In the
+  JIT release lane `s.replace(a, b)` with text `a`, `b` lowers to an
+  explicit `rt_string_replace` call (no longer left to codegen's by-name
+  dispatch) and the substring fast path records its result; both refuse
+  when a co-compiled function could be what `replace` or the runtime name
+  binds to (`fresh_text_runtime_result_ok`, `BorrowSummary::shadows`).
+- **Fresh receivers**: the fresh receiver of `trim` / `lower` / `upper` /
+  `replace` / `substring` (`bang(w).trim()`, `(a + b).lower()`) is dropped
+  after the call, only when that call's own result register was confirmed
+  (so any other dispatch keeps the receiver).
+- **Reads through these methods**: `scan_pure_string_consumer` treats a
+  text local used as their receiver (and text arguments) as a pure read,
+  unless the method or its runtime name is shadowed: `s = cut(s.trim())`
+  keeps `s` an owned accumulator, and `fn cut(w: text)` reading
+  `w.substring(..)` borrows `w`.
+- **Tail `if` statement** (`return_leaves_with_tail_if`, text summary
+  only): a body ending in `if`/`else` whose arms each end in a value
+  expression (or such an `if`) contributes each arm's leaves.
+- **Returned local bound to a fresh-text call** (`val t = bang(w)`, `t`):
+  `compute_fresh_texts` reruns with the proven set while a local leaf was
+  refused and the set grows (each round assumes only proven names).
+- **Typed lambda result bound by `val`**: `compute_array_move_sites`
+  admits `val t = f(x)` for a text-typed fresh-text lambda local
+  (`fresh_text_lambda_locals`); lowering confirms the call register.
+
+Not admitted yet (leaks, never a wrong free): an untyped lambda's `any`
+result read as a receiver (`f(w).len()`: name-suffix binding of a bare
+method on `any`) or bound by `val` (an `any` slot); fresh text passed as
+an argument of a lambda, indirect or method call (`b.count(bang(x))`), and
+as a `replace` pattern or replacement (`x.replace("b", bang(x))`). Specs:
 `test/01_unit/compiler_core/interpreter/jit_fresh_text_call_release_spec.spl`,
-`test/01_unit/compiler_core/interpreter/jit_fresh_text_arg_shadow_spec.spl`.
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_tail_forms_spec.spl`,
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_arg_shadow_spec.spl`,
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_method_shadow_spec.spl`,
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_user_builtin_spec.spl`.
 
 ## 6. Open owner decisions
 
