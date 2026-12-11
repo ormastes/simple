@@ -15353,15 +15353,31 @@ int64_t rt_closure_unscoped(int64_t closure_value) {
  * scope end (even one reached through a wrapper fn) may free a scoped object
  * mid-block and its address be reused, which a release-time check cannot tell
  * apart. A raw block answers from its transient registry entry (a paused
- * scope block is unowned); any other heap value answers 0 while a transient
- * scope or session is live. Twin of Rust's rt_object_unscoped. */
+ * scope's block is unowned) or the persistent registry (no scope or session
+ * reclaims raw blocks there); an array/enum/dict from its own scope tag (0 =
+ * process-owned); anything else answers 0. Twin of Rust's
+ * rt_object_unscoped. */
 int64_t rt_object_unscoped(int64_t value) {
     if (!rt_core_is_heap(value)) return 0;
     /* No scope or session live: nothing can own it (the common case). */
     if (!rt_core_transient_array_scope_active && !rt_core_session_heap_live_id) return 1;
-    int8_t owned = 0;
     void* ptr = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
-    return rt_transient_raw_owner_query(ptr, NULL, &owned) && !owned ? 1 : 0;
+    int8_t owned = 0;
+    if (rt_transient_raw_owner_query(ptr, NULL, &owned)) return owned ? 0 : 1;
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    uint64_t stored = 0;
+    if (spl_persistent_raw_stored_v1((uintptr_t)ptr, &stored)) return 1;
+#else
+    size_t stored = 0;
+    if (rt_persistent_raw_lookup_stored(ptr, &stored)) return 1;
+#endif
+    RtCoreArray* array = rt_core_as_registered_array(value);
+    if (array) return array->transient_scope_id == 0 ? 1 : 0;
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (e) return e->transient_scope_id == 0 ? 1 : 0;
+    RtCoreDict* d = rt_core_as_dict(value);
+    if (d) return d->transient_scope_id == 0 ? 1 : 0;
+    return 0;
 }
 
 /* Todo 1124: free a closure the compiler proved dead (created and only

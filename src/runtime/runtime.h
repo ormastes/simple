@@ -634,6 +634,7 @@ int64_t  rt_string_new(const uint8_t* bytes, uint64_t len);
 int64_t  rt_cstring_to_text(const char* cstr);
 int64_t  rt_string_free(int64_t value);
 int64_t  rt_string_unscoped(int64_t value);
+int64_t  rt_object_unscoped(int64_t value);   /* Todo 1149: 1 = no scope/session owns the object */
 int64_t  rt_string_release_fresh(int64_t value, int64_t unscoped);
 /* Interned literal boxing: same ABI as rt_string_new but caches by the
  * literal's stable rodata (ptr, len). Static literal data ONLY. */

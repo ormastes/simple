@@ -5015,8 +5015,9 @@ pub extern "C" fn rt_string_unscoped(value: RuntimeValue) -> i64 {
 /// scope end (even one reached through a wrapper fn) may free a scoped object
 /// mid-block and its address be reused, which a release-time check cannot
 /// tell apart. A raw block answers from its registry entry (a paused scope's
-/// block is unowned); any other heap value answers 0 while a transient scope
-/// or session is live. Twin of C's rt_object_unscoped (runtime_native.c).
+/// block is unowned); a heap array/enum/dict from its own scope and session
+/// membership (a paused scope does not track it). Twin of C's
+/// rt_object_unscoped (runtime_native.c).
 #[no_mangle]
 pub extern "C" fn rt_object_unscoped(value: RuntimeValue) -> i64 {
     use super::tags::{TAG_HEAP, TAG_MASK};
@@ -5028,7 +5029,11 @@ pub extern "C" fn rt_object_unscoped(value: RuntimeValue) -> i64 {
     if !transient_or_session_heap_live() {
         return 1;
     }
-    i64::from(unsafe { spl_raw_block_scope_owner_v1((value.0 & !TAG_MASK) as usize) } == 0)
+    match unsafe { spl_raw_block_scope_owner_v1((value.0 & !TAG_MASK) as usize) } {
+        1 => 0,
+        0 => 1,
+        _ => i64::from(!rc_graph_scope_owns(value) && !session_heap_owns(value)),
+    }
 }
 
 /// Todo 1125: the compiler's release of a string it proved dead; frees only
