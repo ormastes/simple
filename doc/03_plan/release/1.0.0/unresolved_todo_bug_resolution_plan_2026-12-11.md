@@ -268,3 +268,29 @@ the two missing XXH3 sidecars. Neither SDN file nor any claim/status
 was changed. Preserve their original ownership and unresolved criteria.
 The first failed full check remains a failure; the corrected candidate
 requires its own integrity check.
+
+## Final rebase reconciliation — c193bd012441
+
+The corrected candidate at the prior pin passed the complete shard
+integrity check: 2,197 shards, zero offenders, exit 0, 438.956 s.
+The next upstream base `c193bd012441ac200912998642e856907cc27a8f`
+closed unrelated TODO #1138, preserved with both original claim rows.
+The rebase combined these with our two exact status transitions and
+four claim rows, and resealed the combined TODO DB. The previously
+passed reseal fixtures were not repeated on identical checker inputs.
+
+Upstream changed only two bug shards between the previous and this
+pin. Their current owner identities and seals, and the two restored
+seals, passed direct incremental verification; canonical merged output
+contains unique valid IDs. The parser-pattern bug moved to
+`verification_pending`, not terminal. The updated candidate register
+supersedes the preceding f0c7 count and records **424 TODOs + 932 bugs
+= 1,356 unresolved** (upstream base 426 + 933). Only our two TODO
+completions and one obsolete bug account for the candidate reduction.
+No other status, row, or owner was changed by our transition.
+
+Upstream also integrated a later host-facade portability refinement to
+the merged fixture cache (commit f79f9be91c4d). Its changed source
+identity requires the ordinary cold fixture path if the exact current
+key is not available. The actual close-evidence range scan remains
+mandatory; no prior marker is treated as proof for different bytes.
