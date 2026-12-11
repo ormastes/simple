@@ -197,6 +197,15 @@ fn route_expr(
             calls::eval_call_expr(expr, env, functions, classes, enums, impl_methods).transpose()
         }
         Expr::GenericInst { expr: inner, .. } => {
+            // `a<b>` on a value is the comparison chain `a < b > (c)`, never an
+            // instantiation (Fable ruling 2026-12-11 item 1).
+            if let Expr::Identifier(name) = inner.as_ref() {
+                if crate::interpreter::interpreter_call::explicit_type_args_rejected(name, env, functions, classes, enums) {
+                    return Some(Err(CompileError::Semantic(
+                        crate::hir::lower::explicit_type_args_on_value_message(name),
+                    )));
+                }
+            }
             Some(evaluate_expr(inner, env, functions, classes, enums, impl_methods))
         }
         // --- collections & indexing ---

@@ -808,6 +808,25 @@ impl Lowerer {
             Expr::GenericInst { expr, .. } => expr.as_ref(),
             other => other,
         };
+        // `IDENT<types>(` is always a generic call (one parse rule), so a
+        // comparison chain `a < xs[i] > (c)` arrives here as a generic call on
+        // the value `a`. A local or parameter is never generic (a closure takes
+        // no type arguments), so explicit type arguments on one are a compile
+        // error, as in pure HIR (Fable ruling 2026-12-11 item 1).
+        // A declared non-generic module function (`fn foo(x: i64)` called as
+        // `foo<i64>(x)`) takes no type arguments either.
+        if let (Expr::GenericInst { .. }, Expr::Identifier(name)) = (orig_callee, callee) {
+            if self.explicit_type_args_on_value(name, ctx) {
+                return Err(LowerError::Unsupported(
+                    crate::hir::lower::explicit_type_args_on_value_message(name),
+                ));
+            }
+        }
+        if let Expr::GenericInst { type_args, .. } = orig_callee {
+            if let Some(n) = crate::hir::lower::value_named_type_arg(type_args, &|n| ctx.lookup(n).is_some()) {
+                return Err(LowerError::Unsupported(crate::hir::lower::type_arg_names_value_message(n)));
+            }
+        }
         // PAREN-FORM STRUCT SPREAD: `S(..base, field: v)`.
         // `Expr::StructSpread` is produced ONLY by `parse_arguments`, so an
         // argument list carrying one is a struct-update construction and never

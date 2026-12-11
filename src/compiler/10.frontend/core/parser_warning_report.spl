@@ -1,0 +1,125 @@
+# Parser warning reporting for normal (non-trace) runs.
+#
+# Fable ruling 2026-12-11 item 2, bug
+# parser_deprecation_warnings_only_printed_under_frontend_trace_2026-12-11:
+# parser warnings ([T] generic deprecation, W-STMT-END-001, ...) used to be
+# printed only under frontend trace, so legacy syntax was accepted silently.
+# A non-silent parse now reports its warnings on stderr when
+#   - an entry was registered (`parser_warning_report_begin`, done by the CLI
+#     run path), and the parsed file belongs to the entry's own package: the
+#     same nearest `simple.sdn` ancestor (or none, the implicit client unit).
+#     Dependencies and the stdlib, which is parsed as source every run, stay
+#     quiet;
+#   - the warning is not lint-only: LOG001 is shown by `simple lint` / check;
+#   - `--allow-deprecated` / SIMPLE_ALLOW_DEPRECATED=1 is not set (the seed's
+#     switch and env name).
+# At most PARSER_WARNING_PRINT_CAP lines per run; the rest are counted and
+# summarised once by `parser_warning_report_finish`.
+use std.io_runtime.{env_get_opt, file_exists, cwd}
+
+val PARSER_WARNING_PRINT_CAP: i64 = 20
+
+var _pwr_entry_package: text = ""
+var _pwr_active: bool = false
+var _pwr_printed: i64 = 0
+var _pwr_hidden: i64 = 0
+var _pwr_package_cache: Dict<text, text> = {}
+# Paths already reported this run: the driver parses the entry more than once.
+var _pwr_seen: Dict<text, bool> = {}
+
+fn _pwr_parent_dir(path: text) -> text:
+    val slash = path.last_index_of("/")
+    if slash < 0:
+        return ""
+    if slash == 0:
+        return "/"
+    path.substring(0, slash)
+
+# Nearest ancestor directory of `path` holding a `simple.sdn`, or "" when the
+# file sits outside every manifest (the implicit client unit).
+pub fn parser_warning_package_of(path: text) -> text:
+    # Absolute first: a relative entry and an absolute import path must land on
+    # the same root.
+    val rel = if path.starts_with("./"): path.substring(2) else: path
+    val abs = if rel.starts_with("/"): rel else: cwd() + "/" + rel
+    var dir = _pwr_parent_dir(abs)
+    var visited: [text] = []
+    var found = ""
+    while true:
+        if val cached = _pwr_package_cache.get(dir):
+            found = cached
+            break
+        visited.push(dir)
+        val manifest = if dir == "": "simple.sdn" else: dir + "/simple.sdn"
+        if file_exists(manifest):
+            found = dir
+            break
+        if dir == "" or dir == "/":
+            break
+        dir = _pwr_parent_dir(dir)
+    for v in visited:
+        _pwr_package_cache[v] = found
+    found
+
+fn parser_warnings_allowed_by_env() -> bool:
+    val allow = env_get_opt("SIMPLE_ALLOW_DEPRECATED") ?? ""
+    val no_warn = env_get_opt("SIMPLE_NO_DEPRECATED_WARNINGS") ?? ""
+    (allow != "" and allow != "0") or (no_warn != "" and no_warn != "0")
+
+fn parser_warning_is_lint_only(warning: text) -> bool:
+    warning.contains("LOG001:")
+
+# Register the entry file whose package's warnings are reported this run.
+pub fn parser_warning_report_begin(entry_path: text):
+    _pwr_entry_package = parser_warning_package_of(entry_path)
+    _pwr_active = true
+    _pwr_printed = 0
+    _pwr_hidden = 0
+    _pwr_seen = {}
+
+# Whether a parse of `path` would be reported now. A parse-cache hit with no
+# recorded warnings must re-parse such a file instead of staying silent.
+# Reporter-internal predicate, not a domain value.
+@allow(primitive_api)
+pub fn parser_warning_report_wants(path: text) -> bool:
+    _pwr_active and not parser_warnings_allowed_by_env() and not _pwr_seen.contains_key(path) and parser_warning_package_of(path) == _pwr_entry_package
+
+# Lines to print for one parsed file's warnings; updates the run counters.
+pub fn parser_warning_report_lines(path: text, warnings: [text]) -> [text]:
+    var out: [text] = []
+    if not _pwr_active or warnings.len() == 0:
+        return out
+    if parser_warnings_allowed_by_env():
+        return out
+    if parser_warning_package_of(path) != _pwr_entry_package:
+        return out
+    if _pwr_seen.contains_key(path):
+        return out
+    _pwr_seen[path] = true
+    for w in warnings:
+        if parser_warning_is_lint_only(w):
+            continue
+        if _pwr_printed < PARSER_WARNING_PRINT_CAP:
+            out.push("warning: {path}: {w}")
+            _pwr_printed = _pwr_printed + 1
+        else:
+            _pwr_hidden = _pwr_hidden + 1
+    out
+
+pub fn parser_warning_report_file(path: text, warnings: [text]):
+    for line in parser_warning_report_lines(path, warnings):
+        eprint(line)
+
+# The "N more" line, or "" when nothing was held back. Ends the run.
+pub fn parser_warning_report_finish_line() -> text:
+    val hidden = _pwr_hidden
+    _pwr_active = false
+    _pwr_hidden = 0
+    if hidden == 0:
+        return ""
+    "warning: {hidden} more parser warning(s) not shown (use --allow-deprecated to silence)"
+
+pub fn parser_warning_report_finish():
+    val line = parser_warning_report_finish_line()
+    if line != "":
+        eprint(line)
