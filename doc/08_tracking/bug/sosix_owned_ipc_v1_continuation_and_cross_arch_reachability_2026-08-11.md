@@ -52,12 +52,7 @@ No existing boot/list/program receipt proves these gates.
 SOSIX cross-architecture/QEMU reachability item per in-file status; needs the SOSIX + QEMU lane. No change from this lane.
 ## 2026-12-11 lane I (work/rel100-ss2-lane-i-20261211) — no gate closed, stays OPEN
 
-Source-level hardening only: syscalls 132/133 now reject null-page,
-kernel-half, straddling and wrapping user ranges through
-`ipc_user_range_check` before the copy helpers run, and a rejected receive
-still leaves the message queued (`ipc_owned_syscall_v1_spec.spl`, 14/15 on the
-seed interpreter; the red case is the enum-cast defect, not this path).
-
-Unchanged: a nonzero receive wait policy is still `ENOSYS` (pinned by the same
-spec), and resume gates 2-5 all need a guest boot per architecture. No QEMU
-run was made from this aarch64 host.
+Re-read at release/1.0.0: a nonzero receive wait policy is still `ENOSYS`
+(pinned by `ipc_owned_syscall_v1_spec.spl`), and resume gates 2-5 all need a
+guest boot per architecture. No QEMU run was made from this aarch64 host and
+no handler behaviour changed.

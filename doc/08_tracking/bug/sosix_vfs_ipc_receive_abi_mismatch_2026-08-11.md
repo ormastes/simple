@@ -82,9 +82,6 @@ Source state against the "Contradiction" list:
   implement (20: tagged copied form or legacy metadata form; 21:
   `(port, timeout)` returning a materialized kernel address) and name 133 as
   the caller-buffer receive.
-- 132/133 now apply the `ipc_wire` user-range policy before any copy; see
-  `ipc_wire_canonical_recv_abi_never_landed_2026-09-06.md` for the spec result
-  (14/15, the red case is the seed enum-cast defect).
 
 Still open: acceptance 3-5 need a real request/reply round trip with
 `SosixOperationId` correlation and a completion worker, in a booted guest.

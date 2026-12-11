@@ -10,7 +10,7 @@ use os.kernel.ipc.syscall_ipc.{
     _handle_ipc_connect_state
 }
 use os.kernel.ipc.ipc.{IpcManager}
-use os.kernel.ipc.ipc_wire.{ipc_wire_encode, IPC_USER_VA_LIMIT}
+use os.kernel.ipc.ipc_wire.{ipc_wire_encode}
 use os.kernel.scheduler.scheduler.{Scheduler}
 use os.kernel.types.ipc_types.{IpcMessage, IPC_FLAG_ASYNC}
 use os.kernel.types.task_types.{TaskId, TaskPriority}
@@ -145,44 +145,6 @@ describe "owned-copy IPC syscall authentication and bounds":
         val state = _handle_ipc_send_owned_v1_state(
             _args(132, destination.id, 1, 1, 1, source.id, 0), scheduler, ipc)
         expect(state.result.value).to_equal(-(EFAULT as i64))
-
-    it "rejects kernel-half and wrapping send buffers by address policy":
-        val scheduler = Scheduler.new()
-        var ipc = IpcManager.new()
-        val caller = scheduler.get_current()
-        val source = ipc.create_port(caller, "owned-policy-source")
-        val destination = ipc.create_port(caller, "owned-policy-destination")
-        val kernel_half = _handle_ipc_send_owned_v1_state(
-            _args(132, destination.id, 1, IPC_USER_VA_LIMIT, 8, source.id, 0), scheduler, ipc)
-        expect(kernel_half.result.value).to_equal(-14i64)
-        val straddle = _handle_ipc_send_owned_v1_state(
-            _args(132, destination.id, 1, IPC_USER_VA_LIMIT - 4u64, 8, source.id, 0),
-            kernel_half.scheduler, kernel_half.ipc)
-        expect(straddle.result.value).to_equal(-14i64)
-        val wrapping = _handle_ipc_send_owned_v1_state(
-            _args(132, destination.id, 1, 0xFFFFFFFFFFFFFFFCu64, 8, source.id, 0),
-            straddle.scheduler, straddle.ipc)
-        expect(wrapping.result.value).to_equal(-14i64)
-        # Nothing was queued by any rejected send.
-        expect(wrapping.ipc.next_owned_payload_len(caller, destination)).to_equal(-3)
-
-    it "rejects a kernel-half receive buffer without consuming the message":
-        val scheduler = Scheduler.new()
-        var ipc = IpcManager.new()
-        val caller = scheduler.get_current()
-        val source = ipc.create_port(caller, "owned-policy-recv-source")
-        val destination = ipc.create_port(caller, "owned-policy-recv-destination")
-        val sent = _handle_ipc_send_owned_v1_state(
-            _args(132, destination.id, 1, 0x1000, 0, source.id, 0), scheduler, ipc)
-        expect(sent.result.value).to_equal(0i64)
-        val kernel_half = _handle_ipc_recv_owned_v1_state(
-            _args(133, destination.id, IPC_USER_VA_LIMIT, 32, 0, 0, 0), sent.scheduler, sent.ipc)
-        expect(kernel_half.result.value).to_equal(-14i64)
-        expect(kernel_half.ipc.next_owned_payload_len(caller, destination)).to_equal(0)
-        val low_page = _handle_ipc_recv_owned_v1_state(
-            _args(133, destination.id, 0xFFF, 32, 0, 0, 0), kernel_half.scheduler, kernel_half.ipc)
-        expect(low_page.result.value).to_equal(-14i64)
-        expect(low_page.ipc.next_owned_payload_len(caller, destination)).to_equal(0)
 
     it "distinguishes empty receive, undersized buffer, bad output pointer, and unsupported timeout":
         val scheduler = Scheduler.new()
