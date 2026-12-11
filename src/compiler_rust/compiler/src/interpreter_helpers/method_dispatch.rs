@@ -67,7 +67,7 @@ fn exec_method_with_values_and_self_checked(
     self_ctx: Option<(&str, &Arc<HashMap<String, Value>>)>,
 ) -> Result<Value, CompileError> {
     if let Some(exprs) = arg_exprs {
-        crate::interpreter::interpreter_call::reject_bool_literal_args_with_self(
+        crate::interpreter::interpreter_call::reject_typed_literal_args_with_self(
             &func.params,
             exprs,
             self_ctx.is_some(),
@@ -1183,7 +1183,7 @@ pub(crate) fn call_method_on_value_with_args(
         .cloned()
     {
         if let (Some(rest), Some(exprs)) = (func.params.get(1..), arg_exprs) {
-            crate::interpreter::interpreter_call::reject_bool_literal_args_for_slice(rest, exprs)
+            crate::interpreter::interpreter_call::reject_typed_literal_args_for_slice(rest, exprs)
                 .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, &func))?;
         }
         // Prepend receiver to the arguments

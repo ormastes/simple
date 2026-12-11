@@ -299,7 +299,7 @@ impl Lowerer {
         expr: &HirExpr,
     ) -> LowerResult<()> {
         match self.out_of_range_literal(expected, expr) {
-            Some(value) => {
+            Some((expected, value)) => {
                 let func = self.current_function_name.clone().unwrap_or_default();
                 let want = self.join_type_name(expected);
                 Err(LowerError::Unsupported(format!(
@@ -323,7 +323,7 @@ impl Lowerer {
         slot: &str,
     ) -> LowerResult<()> {
         match self.out_of_range_literal(expected, value) {
-            Some(literal) => {
+            Some((expected, literal)) => {
                 let want = self.join_type_name(expected);
                 Err(LowerError::Unsupported(format!(
                     "{} type mismatch: {slot} is declared as `{want}` but receives the literal `{literal}`, which is out of range for `{want}`",
@@ -334,13 +334,35 @@ impl Lowerer {
         }
     }
 
+    fn has_narrow_integer_payload(&self, ty: TypeId) -> bool {
+        if let Some(inner) = self.module.types.optional_inner(ty) {
+            return self.has_narrow_integer_payload(inner);
+        }
+        match self.module.types.get(ty) {
+            Some(HirType::Array { element, .. }) => self.has_narrow_integer_payload(*element),
+            _ => matches!(ty, TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::U8 | TypeId::U16 | TypeId::U32),
+        }
+    }
+
     /// The literal `value` can produce that does not fit the integer slot
     /// `expected`, if any. Judged by the literals' range (smallest and
     /// largest, a negated literal included), not by the type the
     /// expected-target context gave them; a non-integer slot (int -> f64 is
     /// allowed) and `u64` (a literal above `i64::MAX` is held wrapped) are
     /// not judged.
-    fn out_of_range_literal(&self, expected: TypeId, value: &HirExpr) -> Option<i64> {
+    fn out_of_range_literal(&self, expected: TypeId, value: &HirExpr) -> Option<(TypeId, i64)> {
+        if let Some(inner) = self.module.types.optional_inner(expected) {
+            return self.out_of_range_literal(inner, value);
+        }
+        if let Some(HirType::Array { element, .. }) = self.module.types.get(expected) {
+            return match &value.kind {
+                HirExprKind::Array(values) if self.has_narrow_integer_payload(*element) => {
+                    values.iter().find_map(|v| self.out_of_range_literal(*element, v))
+                }
+                HirExprKind::ArrayRepeat { value, .. } => self.out_of_range_literal(*element, value),
+                _ => None,
+            };
+        }
         if !Self::is_int_type(expected) || expected == TypeId::U64 {
             return None;
         }
@@ -348,14 +370,14 @@ impl Lowerer {
         if Self::literal_fits(expected, LiteralRange::Int(lo, hi)) {
             return None;
         }
-        Some(if Self::literal_fits(expected, LiteralRange::Int(lo, lo)) { hi } else { lo })
+        Some((expected, if Self::literal_fits(expected, LiteralRange::Int(lo, lo)) { hi } else { lo }))
     }
 
     /// The range of every integer literal an expression yields as its
     /// value: the literal itself, or the arms of a value `if` (a `match`
     /// lowers to an `if` chain, possibly under a `LetIn` binding its
     /// scrutinee) and the tail of a block arm. Computed arms are not judged.
-    fn value_int_literals(e: &HirExpr) -> Option<(i64, i64)> {
+    pub(super) fn value_int_literals(e: &HirExpr) -> Option<(i64, i64)> {
         fn walk(e: &HirExpr, acc: &mut Option<(i64, i64)>) {
             if let Some(LiteralRange::Int(v, _)) = Lowerer::literal_range(e) {
                 *acc = Some(acc.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))));

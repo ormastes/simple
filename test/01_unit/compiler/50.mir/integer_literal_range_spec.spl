@@ -1,0 +1,58 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req: REQ-1147 — Integer literal range parity at typed destinations
+use std.spec
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+
+fn range_errors(source: text) -> [text]:
+    val path = "integer_literal_range.spl"
+    val ast = parse_full_frontend(source, path, path, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(path)
+    val hir = hir_lowering.lower_module(ast)
+    expect(hir_lowering.errors.len()).to_equal(0)
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    var messages: [text] = []
+    for error in lowering.errors:
+        messages.push(error.message)
+    messages
+
+describe "REQ-1147 integer literal range at a declared destination":
+    it "rejects an overflowing module binding":
+        step("Lower an i32 global initialized above i32::MAX")
+        val messages = range_errors("val X: i32 = 5000000000\nfn main() -> i32:\n    0\n")
+        expect(messages).to_equal(["E1003: literal 5000000000 is out of range for i32"])
+
+    it "checks optional payloads and array elements at their declared width":
+        step("Lower out-of-range literals in optional and array bindings")
+        val messages = range_errors("fn main() -> i32:\n    val o: u8? = -1\n    val a: [i16] = [32767, 32768]\n    0\n")
+        expect(messages).to_contain("E1003: literal -1 is out of range for u8")
+        expect(messages).to_contain("E1003: literal 32768 is out of range for i16")
+
+    it "checks named arguments and returned literals":
+        step("Lower a call and a return whose literals exceed their declared widths")
+        val messages = range_errors("fn take(x: u8) -> i8:\n    128\nfn main() -> i8:\n    take(x: 256)\n")
+        expect(messages).to_contain("E1003: literal 128 is out of range for i8")
+        expect(messages).to_contain("E1003: literal 256 is out of range for u8")
+
+    it "checks assignments to a local and a field":
+        step("Assign oversized literals after both destinations are initialized")
+        val messages = range_errors("struct P:\n    n: u8\nfn main() -> i32:\n    var p = P(n: 0)\n    var n: i16 = 0\n    p.n = 300\n    n = 32768\n    0\n")
+        expect(messages).to_contain("E1003: literal 300 is out of range for u8")
+        expect(messages).to_contain("E1003: literal 32768 is out of range for i16")
+
+    it "checks positional arguments and explicit return expressions":
+        step("Pass an out-of-range argument to a function with a negative unsigned return")
+        val messages = range_errors("fn take(x: i8) -> u16:\n    return -1\nfn main() -> u16:\n    take(-129)\n")
+        expect(messages).to_contain("E1003: literal -1 is out of range for u16")
+        expect(messages).to_contain("E1003: literal -129 is out of range for i8")
+
+    it "preserves boundary values, explicit casts and compound assignment operands":
+        step("Lower signed and unsigned boundaries with a cast and a compound assignment")
+        val messages = range_errors("fn main() -> i32:\n    val a: [u8] = [0, 255]\n    val c: i32 = 0xFFFF0000 as i32\n    var n: i8 = 127\n    n -= 200\n    val low: i8 = -128\n    return 0\n")
+        expect(messages).to_equal([])

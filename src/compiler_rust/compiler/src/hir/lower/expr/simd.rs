@@ -372,6 +372,26 @@ impl Lowerer {
             args_hir = self.bind_named_method_args(Some(&owner), method, args, args_hir, ctx)?.0;
         }
 
+        // Named calls have just been rebound to declared slots when the
+        // owner has a name row. Avoid interpreting source order as slot order.
+        if !args.iter().any(|a| matches!(a.value, ast::Expr::Spread(_)))
+            && args_hir.iter().any(|a| Self::value_int_literals(a).is_some())
+        {
+            let owner = class_name.rsplit('.').next().unwrap_or(class_name);
+            let key = format!("{owner}.{method}");
+            if self.static_method_names.contains(&key)
+                && (args.iter().all(|a| a.name.is_none()) || self.method_param_names.get(&key).is_some_and(|row| !row.is_empty()))
+            {
+                if let Some(types) = self.method_param_type_names.get(&key) {
+                    for (i, (arg, name)) in args_hir.iter().zip(types).enumerate() {
+                        if let Some(ty) = name.as_deref().and_then(|n| self.module.types.lookup(n)) {
+                            self.reject_out_of_range_literal(ty, arg, &format!("argument {} of `{key}`", i + 1))?;
+                        }
+                    }
+                }
+            }
+        }
+
         // Look up the return type from the module's functions
         let return_ty = self
             .module
