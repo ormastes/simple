@@ -31,3 +31,30 @@ On the compiler side, `simple-common` (`cc_detect.rs`) and `simple-compiler`
 (`is_msvc_target`) for `*-windows-gnu` targets so an MSVC `clang` earlier on
 `PATH` no longer hijacks GNU builds; the host-local activation script itself
 still needs updating on machines that generate it outside the repo.
+
+## 2026-12-11 Windows host follow-up (TODO #1154)
+
+Release source reference: `aa5c872d590dd7d67b397ea15bb2dc2fc61509f7`.
+On the Windows x86-64 host, both original activation scripts selected
+`x86_64-pc-windows-msvc` from bare `clang -dumpmachine`. Both host-local
+scripts were updated to prepend the installed llvm-mingw UCRT bin directory
+before the LLVM 23.1.1 MSVC bin directory, preserving the LLVM library prefix
+and DLL path. They validate the installed GNU driver before changing PATH.
+The default is host-local and the existing LLVM_MINGW_ROOT and
+SIMPLE_LLVM_MINGW_ROOT overrides are respected. Only the current activation
+process's PATH changes; no system/user PATH was edited.
+
+| Independent activation check | PowerShell | Git Bash |
+|---|---|---|
+| bare clang | x86_64-w64-windows-gnu | x86_64-w64-windows-gnu |
+| x86_64-w64-mingw32-clang | x86_64-w64-windows-gnu | x86_64-w64-windows-gnu |
+| i686-w64-mingw32-clang | i686-w64-windows-gnu | i686-w64-windows-gnu |
+| LLVM prefix llvm-config --version | 23.1.1 | 23.1.1 |
+| LLVM-C.dll exists; repeated activation keeps PATH unchanged | PASS | PASS |
+
+Both command processes exited 0; Bash syntax check also passed. Reversible
+script backups are adjacent to the originals, suffix
+`.bak-rel100-20261211-233946`. This is direct host-local evidence for TODO
+#1154, not a new compiler build or a qualification of other Windows hosts.
+Keep the bug open for outstanding host-local copies and any broader compiler
+acceptance; no repository-wide fixed claim is made.

@@ -294,3 +294,15 @@ the merged fixture cache (commit f79f9be91c4d). Its changed source
 identity requires the ordinary cold fixture path if the exact current
 key is not available. The actual close-evidence range scan remains
 mandatory; no prior marker is treated as proof for different bytes.
+
+### Follow-up: Windows LLVM activation (TODO #1154)
+
+On the Windows x86-64 host, both host-local activation scripts originally
+selected MSVC-target `clang`. The corrected scripts now select GNU/UCRT
+clang first and keep LLVM 23.1.1 library discovery intact. Separate PowerShell
+and Git Bash checks passed for bare clang, both architecture-specific
+GNU drivers, library presence and repeat activation. See the dated evidence in
+`doc/08_tracking/bug/windows_llvm_activation_msvc_clang_shadows_llvm_mingw_i686_2026-11-22.md`.
+Close only the host TODO; the linked bug remains open and the historical
+candidate register is unchanged. No compiler bootstrap or product qualification
+was performed for this follow-up.
