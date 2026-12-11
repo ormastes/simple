@@ -1216,6 +1216,15 @@ refused back edge. That edge is now inside crypto, so the spec uses
 a true cycle that needs a port design. Compiler/app: 279 back edges and 119
 upward imports, both unchanged; the deps file follows the moved files.
 
+net-io (-10, 105 -> 95, separate commit). The `net/` (all four tiers),
+`net_server/` and `dns/` (both nogc tiers) socket wrappers over `io/tcp`,
+`io/udp` and `io/http_sffi` become the unit net-io, which sits right after
+io-sffi; that is 48 files. The rest of net (tls, the tcp codec, websocket,
+quic and the others) is protocol code that io imports, and it stays in net,
+before io-sffi. Manifests go 54 -> 55. Decision D0 is still open. If the owner
+chooses to fold these files into io-sffi instead, the delta is the same -10 and
+there are 54 manifests. Folding them in only means swapping this one commit.
+
 **Moves follow-ups (2026-12-10).** `app/dap/nogc_sync_mut/dap_comm_adapter`
 is deleted: after `baremetal/mod` dropped its unused import nothing imports the
 file or names `DapCommAdapter`, and its own import (`app.dap.nogc_sync_mut.adapter`)
