@@ -1061,9 +1061,9 @@ val process = \x:
     result * 2
 ```
 
-`\(): expr` and `\:` both declare a zero-parameter lambda; in the self-hosted
-compiler they produce the same lambda AST (under the Rust bootstrap seed, bare
-`\:` sets capture-all whereas `\():` captures only referenced locals).
+`\(): expr` and `\: expr` both declare a zero-parameter lambda. Each captures
+the outer locals referenced by its body. The Rust bootstrap seed also accepts
+`\ *: expr` to request capture of all outer locals.
 
 ### Trailing Lambda
 
