@@ -1285,6 +1285,12 @@ impl Lowerer {
                 };
                 ctx.bind_local_unit_facts(&name, unit_kind, type_name, lambda_sig);
                 let local_index = ctx.add_local(name, ty, let_stmt.mutability);
+                if has_explicit_type && matches!(self.module.types.get(ty), Some(HirType::Function { .. })) {
+                    if let Some(init @ HirExpr { kind: HirExprKind::Global(_), .. }) = value.as_ref() {
+                        let target = HirExpr { ty, kind: HirExprKind::Local(local_index) };
+                        self.reject_scalar_into_function_local(&target, init, ctx)?;
+                    }
+                }
                 if let_stmt.ty.is_none() && pattern_type.is_none() {
                     self.bind_uninferred_local(local_index, value.as_ref(), ctx);
                 }
@@ -1315,6 +1321,9 @@ impl Lowerer {
                             };
                             ctx.fn_local_resolved_sigs.entry(origin).or_insert(sig);
                             if origin == local_index {
+                                if let HirExprKind::Lambda { params, .. } = &v.kind {
+                                    ctx.fn_local_param_names.insert(origin, params.iter().map(|(name, _)| name.clone()).collect());
+                                }
                                 if let Some(proof) = self.lambda_array_proof(v) {
                                     ctx.fn_local_array_proofs.insert(local_index, proof);
                                 }
@@ -4739,7 +4748,7 @@ impl Lowerer {
                             super::error::LOWERING_TYPE_ERROR_TAG,
                             self.signature_type_name(slot_ty)
                         );
-                        self.judge_unannotated_fn_result(symbol, slot_ret, prefix, true)?;
+                        self.judge_unannotated_fn_result(symbol, slot_ret, prefix)?;
                     }
                     return Ok(());
                 }

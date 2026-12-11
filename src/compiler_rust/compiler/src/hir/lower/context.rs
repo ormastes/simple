@@ -106,6 +106,8 @@ pub(super) struct FunctionContext {
     /// assignment, struct field, function return, `if`/`match` join) judges all
     /// recorded early returns against the slot's declared result type.
     pub fn_local_early_returns: HashMap<usize, Vec<TypeId>>,
+    /// Parameter names of each known lambda local for named argument binding.
+    pub fn_local_param_names: HashMap<usize, Vec<String>>,
     /// Immutable locals bound directly to a lambda whose body is an array
     /// literal: what proves each element's type (todo 1146,
     /// `closure_open_array_result_fits`), keyed by local slot (aliases look
@@ -147,6 +149,7 @@ impl FunctionContext {
             fn_local_origins: HashMap::new(),
             fn_locals_literal_tail_only: std::collections::HashSet::new(),
             fn_local_early_returns: HashMap::new(),
+            fn_local_param_names: HashMap::new(),
             fn_local_array_proofs: HashMap::new(),
             lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
@@ -178,6 +181,7 @@ impl FunctionContext {
             fn_local_origins: HashMap::new(),
             fn_locals_literal_tail_only: std::collections::HashSet::new(),
             fn_local_early_returns: HashMap::new(),
+            fn_local_param_names: HashMap::new(),
             fn_local_array_proofs: HashMap::new(),
             lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),

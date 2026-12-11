@@ -427,3 +427,27 @@ fn fn_slot_bound_lambda_keeps_its_signature() {
         panic!("direct call with f64 after binding to f64 must lower: {e}");
     }
 }
+
+#[test]
+fn concrete_function_arguments_and_initializers_require_matching_results() {
+    let apply = "fn apply(g: fn(f64) -> f64) -> f64:\n    g(2.0)\n";
+    for body in ["print(x)", "nil", "helper(x)", "if x > 1.0:\n        return 3\n    x"] {
+        let source = format!(
+            "fn helper(x: f64):\n    \"text\"\nfn candidate(x: f64):\n    {body}\n{apply}\nfn main() -> i64:\n    val r = apply(candidate)\n    0\n"
+        );
+        assert!(lower_err(&source).contains("E1003"), "{body}");
+    }
+    let init = "fn mk(x: f64):\n    \"text\"\nfn main() -> i64:\n    val g: fn(f64) -> f64 = mk\n    0\n";
+    assert!(lower_err(init).contains("E1003"));
+    let mixed = "fn apply(g: fn(f64) -> [f64]) -> f64:\n    g(2.0)[0]\nfn main() -> i64:\n    val r = apply(\\x: [x, \"a\"])\n    0\n";
+    assert!(lower_err(mixed).contains("E1003"));
+}
+
+#[test]
+fn bound_lambda_checks_named_and_open_arguments() {
+    let prefix = "fn apply(g: fn(f64) -> [f64]) -> f64:\n    g(2.0)[0]\nfn helper(x: f64):\n    \"text\"\nfn main() -> i64:\n    val h = \\x: [x, x]\n    val first = apply(h)\n";
+    for call in ["h(x: \"text\")", "h(helper(1.0))"] {
+        assert!(lower_err(&format!("{prefix}    val r = {call}\n    0\n")).contains("E1003"));
+    }
+    parse_and_lower(&format!("{prefix}    val r = h(x: 3.0)\n    0\n")).expect("matching named argument");
+}

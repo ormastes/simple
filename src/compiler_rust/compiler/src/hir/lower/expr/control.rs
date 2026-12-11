@@ -666,16 +666,9 @@ impl Lowerer {
     /// return-type set. `return` with no expression records `TypeId::NIL`.
     pub(crate) fn collect_lambda_early_return_types(body: &HirExpr) -> Vec<TypeId> {
         let mut out = Vec::new();
-        walk_return_expr(body, &mut out);
-        out
-    }
-
-    /// The type of every explicit `return` in a function body, at any depth
-    /// (same walk as `collect_lambda_early_return_types`: nested lambdas own
-    /// their returns; a bare `return` records `TypeId::NIL`).
-    pub(crate) fn collect_body_return_types(body: &[HirStmt]) -> Vec<TypeId> {
-        let mut out = Vec::new();
-        walk_return_stmts(body, &mut out);
+        walk_return_expr(body, &mut |value| {
+            push_unique_return(&mut out, value.map_or(TypeId::NIL, |e| e.ty));
+        });
         out
     }
 
@@ -6586,14 +6579,12 @@ pub(crate) fn pattern_kind_name(pattern: &Pattern) -> &'static str {
     }
 }
 
-// Return-type walk shared by `collect_lambda_early_return_types` and
-// `collect_body_return_types`.
 fn push_unique_return(out: &mut Vec<TypeId>, ty: TypeId) {
     if !out.contains(&ty) {
         out.push(ty);
     }
 }
-fn walk_return_expr(expr: &HirExpr, out: &mut Vec<TypeId>) {
+fn walk_return_expr(expr: &HirExpr, out: &mut impl FnMut(Option<&HirExpr>)) {
     match &expr.kind {
         // Nested callable/concurrency boundaries own their own returns.
         HirExprKind::Lambda { .. }
@@ -6691,15 +6682,15 @@ fn walk_return_expr(expr: &HirExpr, out: &mut Vec<TypeId>) {
         }
     }
 }
-fn walk_return_stmts(stmts: &[HirStmt], out: &mut Vec<TypeId>) {
+pub(super) fn walk_return_stmts(stmts: &[HirStmt], out: &mut impl FnMut(Option<&HirExpr>)) {
     for stmt in stmts {
         match stmt {
             HirStmt::Return(Some(e)) => {
-                push_unique_return(out, e.ty);
+                out(Some(e));
                 walk_return_expr(e, out);
             }
             HirStmt::Return(None) => {
-                push_unique_return(out, TypeId::NIL);
+                out(None);
             }
             HirStmt::Let { value: Some(e), .. } | HirStmt::Expr(e) => walk_return_expr(e, out),
             HirStmt::Let { value: None, .. } => {}

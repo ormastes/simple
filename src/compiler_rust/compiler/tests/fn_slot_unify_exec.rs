@@ -72,6 +72,7 @@ fn accepted_fn_slot_shapes_run_on_both_engines() {
         ("fn apply(g: fn(f64) -> [f64], x: f64) -> f64:\n    g(x)[0] + g(x)[1]\n\nfn main() -> i64:\n    val h = \\x: [x, 1.0]\n    val h2 = h\n    if apply(h2, 2.5) == 3.5: 1 else: 0\n".to_string(), 1),
         ("fn main() -> i64:\n    val h = \\x: [x, x]\n    var g: fn(f64) -> [f64] = \\x: [x]\n    g = h\n    if g(2.5)[1] == 2.5: 1 else: 0\n".to_string(), 1),
         ("fn apply(g: fn(f64) -> [f64], x: f64) -> f64:\n    g(x)[0]\n\nfn main() -> i64:\n    val h = \\x: [x, x]\n    val r = apply(h, 2.5)\n    if h(1.5)[1] == 1.5: 1 else: 0\n".to_string(), 1),
+        ("fn apply(g: fn(f64) -> [f64]) -> f64:\n    g(2.0)[0]\n\nfn main() -> i64:\n    val h = \\x: [x, x]\n    val r = apply(h)\n    if h(x: 1.5)[1] == 1.5: 1 else: 0\n".to_string(), 1),
     ];
     check_both(&cases);
 }

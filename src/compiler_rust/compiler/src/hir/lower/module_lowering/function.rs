@@ -1912,10 +1912,10 @@ impl Lowerer {
                 Some(_) => func_name.clone(),
                 None => self.flatten_emitted_symbol(fn_flatten_owner.as_deref(), &f.name),
             };
-            self.unannotated_fn_results.insert(emitted, result);
-            if owner_type.is_none() && fn_flatten_owner.is_none() {
-                self.unannotated_fn_results.insert(f.name.clone(), result);
+            if owner_type.is_none() && fn_flatten_owner.is_none() && emitted != f.name {
+                self.unannotated_fn_results.insert(f.name.clone(), result.clone());
             }
+            self.unannotated_fn_results.insert(emitted, result);
         }
 
         // Implicit-return counterpart of the `Node::Return` bool coercion in
