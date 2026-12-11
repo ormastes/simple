@@ -153,3 +153,9 @@ CLI entry-closure resolver candidate remains unverified without a
 manifest-attested full CLI, and the full-CLI link is separately blocked
 (see stage4_full_cli_unlinkable_579_unresolved_runtime_symbols_2026-09-01).
 No Windows-side signal can advance it.
+
+## Triage 2026-12-11 (subsystem plan 4 bootstrap-gated, a10fa9d4/sub4, base release/1.0.0 9646b50035e)
+
+Verdict: **needs-artifact:stage4**. Left open. No admitted Stage 3 or Stage 4 artifact exists on this host, and a concurrent bootstrap blocked starting one.
+
+Artifact needed to settle this record: a manifest-attested full CLI (receipted Stage 4).

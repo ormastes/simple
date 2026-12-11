@@ -85,3 +85,11 @@ feature-sized: rt_cli_*/rt_crnelift_* are genuinely missing providers, the
 optional families belong in RT_OPTIONAL_SYMBOLS (seed
 native_project/stubs.rs). Seed-lane + per-family provider work; this lane did
 not re-run the link.
+
+## Triage 2026-12-11 (subsystem plan 4 bootstrap-gated, a10fa9d4/sub4, base release/1.0.0 9646b50035e)
+
+Verdict: **needs-artifact:stage4**. Left open. No admitted Stage 3 or Stage 4 artifact exists on this host, and a concurrent bootstrap blocked starting one.
+
+At this base, `rt_cli_dispatch_rust`, `rt_cli_handle_compile`, `rt_cli_run_lint` and `rt_alloc_page_aligned` still have `extern fn` declarations in `src/`. None has a C runtime definition, and none is listed in `RT_OPTIONAL_SYMBOLS` (`src/compiler_rust/compiler/src/pipeline/native_project/stubs.rs:114`). Datapoint only: an unreceipted 2026-12-08 aarch64 dynload Stage 3 full-CLI artifact (sha256 6d4214e8b462…) shows 0 undefined `rt_*` under `nm -u`, but that is a different build and mode.
+
+Artifact needed to settle this record: a receipted x86_64 full-CLI link with the recorded command.
