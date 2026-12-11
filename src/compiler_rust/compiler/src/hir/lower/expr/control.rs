@@ -509,7 +509,41 @@ impl Lowerer {
         if self.hir_types_structurally_equal(x, y, &mut visited, 0) {
             return Some(x);
         }
+        if self.array_types_agree(x, y) {
+            return Some(self.unsized_array(x));
+        }
         self.unify_fn_types(x, y)
+    }
+
+    /// Two array types whose elements agree, whatever their `size` (todo
+    /// 1140). An array literal's inferred type carries `size: Some(n)`, so
+    /// `\x: [x, x]` answered `[f64; 2]` and was rejected against a declared
+    /// `fn(f64) -> [f64]`, printed as two identical signatures. The size is
+    /// not part of an array's identity: every array value is the same
+    /// `rt_array_new` handle (MIR and codegen never read `size`), and
+    /// `val a: [f64; 3] = [1.0, 2.0]` is accepted. Elements are compared
+    /// strictly (structurally; nested array sizes again ignored), so
+    /// `[text]` still differs from `[f64]` and no `any` element is opened.
+    pub(crate) fn array_types_agree(&self, x: TypeId, y: TypeId) -> bool {
+        let (Some(HirType::Array { element: ex, .. }), Some(HirType::Array { element: ey, .. })) =
+            (self.module.types.get(x), self.module.types.get(y))
+        else {
+            return false;
+        };
+        let (ex, ey) = (*ex, *ey);
+        let mut visited = std::collections::HashSet::new();
+        ex == ey || self.hir_types_structurally_equal(ex, ey, &mut visited, 0) || self.array_types_agree(ex, ey)
+    }
+
+    /// `[T]` for an array type `[T]` or `[T; n]`.
+    fn unsized_array(&mut self, ty: TypeId) -> TypeId {
+        match self.module.types.get(ty) {
+            Some(HirType::Array { element, size: Some(_) }) => {
+                let element = *element;
+                self.module.types.register(HirType::Array { element, size: None })
+            }
+            _ => ty,
+        }
     }
 
     /// A function type position an unannotated lambda left open (see

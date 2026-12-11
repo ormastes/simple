@@ -1089,3 +1089,204 @@ fn closure_freed_by_a_scope_end_is_not_released_again() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(jit_run(SCOPE_ENDS_MID_BLOCK), Ok(1));
 }
+
+// ---------------------------------------------------------------------------
+// Todo 1124 (a): an untyped lambda local created in the calling function is
+// devirtualized to a direct `Call L(closure, box)`, which bypasses the
+// indirect-call door. Its argument box, its `any` result and the `rt_any_*`
+// result the caller unboxes were never freed (~110 B per call; 1e7 calls
+// reached 1.1 GB).
+// ---------------------------------------------------------------------------
+
+/// `acc + f(1.0)`: argument box, result box, and the caller's `rt_any_add`
+/// result (unboxed into `acc`).
+const UNTYPED_DIRECT_ADD: &str = "fn bench() -> f64:
+    val k = 0.5
+    var acc = 0.0
+    var i = 0
+    while i < 2000:
+        val f = \\x: x + k
+        acc = acc + f(1.0)
+        i = i + 1
+    acc
+
+fn main() -> i64:
+    if bench() == 3000.0:
+        return 1
+    0
+";
+
+/// `acc = f(acc)`: the result is unboxed straight into the f64 local.
+const UNTYPED_DIRECT_UNBOX: &str = "fn bench() -> f64:
+    val k = 0.25
+    var acc = 0.0
+    var i = 0
+    while i < 2000:
+        val f = \\x: x * 2.0 + k
+        acc = f(acc) * 0.5
+        i = i + 1
+    acc
+
+fn main() -> i64:
+    val r = bench()
+    if r == 250.0:
+        return 1
+    0
+";
+
+#[test]
+fn untyped_lambda_direct_call_frees_its_float_boxes() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Base: three HeapFloats per call (argument, result, caller's add) = ~6000.
+    let grown = float_growth(UNTYPED_DIRECT_ADD);
+    assert!(
+        grown < 100,
+        "2000 direct calls of an untyped lambda local left {grown} live HeapFloat boxes"
+    );
+    let grown = float_growth(UNTYPED_DIRECT_UNBOX);
+    assert!(
+        grown < 100,
+        "2000 direct calls whose result is unboxed left {grown} live HeapFloat boxes"
+    );
+}
+
+/// Every box below outlives the call that made or answered it: an identity
+/// lambda answers its argument box, a result bound to a local is read after
+/// later calls allocated, a caller's live `any` local is passed as the
+/// argument and read again, a result is pushed into an array, and a lambda
+/// captures its argument in the closure it returns. A wrong release recycles
+/// the box into a later `rt_value_float`, which changes the sums.
+#[test]
+fn untyped_lambda_direct_call_keeps_escaping_boxes() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let locals = "fn main() -> i64:
+    val k = 0.5
+    var acc = 0.0
+    var i = 0
+    while i < 300:
+        val f = \\x: x
+        val g = \\x: x + k
+        val r = g(1.0)
+        val y = f(2.0)
+        val q = g(y)
+        acc = acc + r + y + q + g(4.0) + y
+        i = i + 1
+    if acc == 3750.0:
+        return 1
+    0
+";
+    let pushed = "fn main() -> i64:
+    val k = 0.5
+    var keep = [0.0]
+    var i = 0
+    while i < 300:
+        val g = \\x: x + k
+        keep.push(g(1.0 * i))
+        val t = g(7.0)
+        i = i + 1
+    var s = 0.0
+    for v in keep:
+        s = s + v
+    if s == 44850.0 + 150.0:
+        return 1
+    0
+";
+    let captured = "fn main() -> i64:
+    var acc = 0.0
+    var i = 0
+    while i < 300:
+        val h = \\x: \\y: x + y
+        val inner = h(1.5)
+        val t = h(9.0)
+        acc = acc + inner(1.0)
+        i = i + 1
+    if acc == 750.0:
+        return 1
+    0
+";
+    check_both(&[
+        ("direct add", UNTYPED_DIRECT_ADD, 1),
+        ("direct unbox", UNTYPED_DIRECT_UNBOX, 1),
+        ("bound, identity, live argument", locals, 1),
+        ("pushed result", pushed, 1),
+        ("captured argument", captured, 1),
+    ]);
+}
+
+/// Todo 1124 (c): `s = s + a.reduce(0.0, f)` -- the `init` box, the answer
+/// and the caller's `rt_any_add` result, three boxes per reduce. The answer
+/// and the add result are freed; `init` is not (on an empty array it IS the
+/// answer, see `release_direct_lambda_call_boxes`).
+const REDUCE_IN_LOOP: &str = "fn bench() -> f64:
+    val a = [1.0, 2.0, 3.0, 4.0]
+    var s = 0.0
+    var i = 0
+    while i < 2000:
+        s = s + a.reduce(0.0, \\acc, x: acc + x)
+        i = i + 1
+    s
+
+fn main() -> i64:
+    if bench() == 20000.0:
+        return 1
+    0
+";
+
+/// An empty array answers `init` itself: released once, as the answer.
+const REDUCE_EMPTY_IN_LOOP: &str = "fn bench() -> f64:
+    val e: [f64] = []
+    var s = 0.0
+    var i = 0
+    while i < 2000:
+        s = s + e.reduce(1.5, \\acc, x: acc + x)
+        i = i + 1
+    s
+
+fn main() -> i64:
+    if bench() == 3000.0:
+        return 1
+    0
+";
+
+#[test]
+fn reduce_answer_boxes_are_freed() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Base: 4000 (init + answer). The 2000 `init` boxes stay (todo 1124).
+    let grown = float_growth(REDUCE_IN_LOOP);
+    assert!(
+        grown <= 2000 + 100,
+        "2000 reduce calls left {grown} live HeapFloat boxes"
+    );
+    let grown = float_growth(REDUCE_EMPTY_IN_LOOP);
+    assert!(
+        grown < 100,
+        "2000 empty-array reduce calls left {grown} live HeapFloat boxes"
+    );
+}
+
+/// An empty array answers `init` itself; a caller's live value passed as
+/// `init` comes back as the answer; an answer bound to a local is read after
+/// later reduces allocated. None of them may be released.
+#[test]
+fn reduce_keeps_init_and_answer_that_escape() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let src = "fn main() -> i64:
+    val a = [1.0, 2.0, 3.0, 4.0]
+    val e: [f64] = []
+    var s = 0.0
+    var i = 0
+    while i < 300:
+        val z = e.reduce(2.5, \\acc, x: acc + x)
+        val r = a.reduce(0.0, \\acc, x: acc + x)
+        s = s + e.reduce(z, \\acc, x: acc + x) + a.reduce(1.0, \\acc, x: acc * x) + z + r
+        i = i + 1
+    if s == 300.0 * (2.5 + 24.0 + 2.5 + 10.0):
+        return 1
+    0
+";
+    check_both(&[
+        ("reduce in loop", REDUCE_IN_LOOP, 1),
+        ("empty reduce in loop", REDUCE_EMPTY_IN_LOOP, 1),
+        ("reduce escapes", src, 1),
+    ]);
+}
