@@ -41,9 +41,9 @@ describe "Compiler alias analysis registry":
 # Ported 2026-12-11 from the retired CST facade `std.parser.treesitter`
 # (vendored snapshot only) to the current outline tree-sitter
 # `compiler.treesitter`. The outline parser has no language argument, no CST
-# root/cursor and no tree version, so cases asserting those keep their
-# pre-port bodies until a CST tree-sitter exists in owned src/
-# (gap shard treesitter_cst_exists_only_in_vendored_snapshot_2026_12_11).
+# root/cursor and no tree version; per the owner decision the cases that
+# asserted those now check the owned std.common.parser enum AST (walk =
+# traversal of Stmt/Expr children; span = parse-error line/column).
 #
 # The outline skips function bodies and `val` initialisers, so statement and
 # expression cases are parsed by the real compiler parser
@@ -56,6 +56,83 @@ use compiler.frontend.core.ast.{expr_get_tag, expr_get_left, expr_get_right, exp
 use compiler.frontend.core.ast.{DECL_FN, DECL_VAL, STMT_EXPR, STMT_VAL_DECL, STMT_IF, STMT_FOR, STMT_WHILE, STMT_MATCH}
 use compiler.frontend.core.ast.{EXPR_INT_LIT, EXPR_IDENT, EXPR_BINARY, EXPR_CALL, EXPR_METHOD_CALL, EXPR_ARRAY_LIT}
 use std.text.{NL}
+use std.common.parser.parser.{parse}
+use std.common.parser.ast.{Expr, Stmt, Literal, PureAstModule}
+
+# The owned parser (std.common.parser) returns an enum AST. There is no tree
+# object, cursor, version or span: a "walk" is a recursive traversal of the
+# Stmt/Expr children, recorded as "Kind@depth" in pre-order.
+
+fn parsed(source: text) -> PureAstModule:
+    match parse(source):
+        case Ok(m): m
+        case Err(e):
+            fail("unexpected parse error: {e.message}")
+            PureAstModule(statements: [])
+
+fn expr_kind(e: Expr) -> text:
+    match e:
+        case Expr.Literal(_): "Literal"
+        case Expr.Identifier(_): "Identifier"
+        case Expr.Binary(_, _, _): "Binary"
+        case Expr.Unary(_, _): "Unary"
+        case Expr.Call(_, _): "Call"
+        case Expr.Method(_, _, _): "Method"
+        case Expr.Field(_, _): "Field"
+        case Expr.Index(_, _): "Index"
+        case Expr.List(_): "List"
+        case Expr.Lambda(_, _): "Lambda"
+        case _: "Other"
+
+fn expr_children(e: Expr) -> [Expr]:
+    var out: [Expr] = []
+    match e:
+        case Expr.Binary(_, l, r):
+            out.push(l)
+            out.push(r)
+        case Expr.Unary(_, x): out.push(x)
+        case Expr.Call(c, args):
+            out.push(c)
+            for a in args: out.push(a)
+        case Expr.Method(o, _, args):
+            out.push(o)
+            for a in args: out.push(a)
+        case Expr.Field(o, _): out.push(o)
+        case Expr.Index(c, i):
+            out.push(c)
+            out.push(i)
+        case Expr.List(items):
+            for a in items: out.push(a)
+        case Expr.Lambda(_, b): out.push(b)
+        case _: pass
+    out
+
+fn walk_expr(e: Expr, depth: i64) -> [text]:
+    var out = ["{expr_kind(e)}@{depth}"]
+    for c in expr_children(e):
+        for s in walk_expr(c, depth + 1):
+            out.push(s)
+    out
+
+fn walk_stmt(s: Stmt, depth: i64) -> [text]:
+    var out: [text] = []
+    match s:
+        case Stmt.Expr(e):
+            out.push("Expr@{depth}")
+            for x in walk_expr(e, depth + 1): out.push(x)
+        case Stmt.Function(_, _, _, body):
+            out.push("Function@{depth}")
+            for b in body:
+                for x in walk_stmt(b, depth + 1): out.push(x)
+        case Stmt.Return(_): out.push("Return@{depth}")
+        case _: out.push("Stmt@{depth}")
+    out
+
+fn walk(m: PureAstModule) -> [text]:
+    var out: [text] = []
+    for s in m.statements:
+        for x in walk_stmt(s, 0): out.push(x)
+    out
 
 
 fn outline_of(source: text) -> OutlineModule:
@@ -282,18 +359,17 @@ describe "Tree Structure":
         expect(expr_get_int(e)).to_equal(42)
 
     it "tree has version 0 initially":
-        # var parser = TreeSitterParser.new("simple").unwrap()
-        # val tree = parser.parse("1").unwrap()
-        # expect tree.version == 0
-        expect true
+        # No version counter on the enum AST: a fresh parse is a pure value,
+        # so parsing the same source twice yields equal modules.
+        val first = parsed("1")
+        val second = parsed("1")
+        expect(first.statements.len()).to_equal(1)
+        expect("{first.statements}").to_equal("{second.statements}")
 
     it "can walk tree with cursor":
-        # var parser = TreeSitterParser.new("simple").unwrap()
-        # val tree = parser.parse("x + y").unwrap()
-        # var cursor = tree.walk()
-        # val node = cursor.node()
-        # expect node.is_some()
-        expect true
+        # Walk = recursive traversal of Stmt/Expr children.
+        val nodes = walk(parsed("x + y"))
+        expect(nodes).to_equal(["Expr@0", "Binary@1", "Identifier@2", "Identifier@2"])
 
 
 # ============================================================================
@@ -306,29 +382,36 @@ describe "Node Properties":
     """
 
     it "node has kind":
-        # var parser = TreeSitterParser.new("simple").unwrap()
-        # val tree = parser.parse("42").unwrap()
-        # val root = tree.root().unwrap()
-        # expect root.kind.len() > 0
-        expect true
+        # Kind = enum variant: `7` is Stmt.Expr(Expr.Literal(Literal.Int(7))).
+        val m = parsed("7")
+        match m.statements[0]:
+            case Stmt.Expr(e):
+                expect(expr_kind(e)).to_equal("Literal")
+                match e:
+                    case Expr.Literal(Literal.Int(n)): expect(n).to_equal(7)
+                    case _: fail("expected Int literal 7")
+            case _: fail("expected expression statement")
 
     it "node has span":
-        # var parser = TreeSitterParser.new("simple").unwrap()
-        # val tree = parser.parse("abc").unwrap()
-        # val root = tree.root().unwrap()
-        # expect root.span.start_byte >= 0
-        # expect root.span.end_byte >= root.span.start_byte
-        expect true
+        # The enum AST carries no spans; the only source positions are the
+        # line/column of a parse error.
+        match parse("abc\nval = 1"):
+            case Ok(m): fail("expected parse error, got {m.statements}")
+            case Err(e):
+                expect(e.line.value).to_equal(2)
+                expect(e.column.value).to_equal(5)
+                expect(e.message).to_equal("Expected variable name")
 
     it "leaf node has no children":
-        # var parser = TreeSitterParser.new("simple").unwrap()
-        # val tree = parser.parse("42").unwrap()
-        # var cursor = tree.walk()
-        # while cursor.goto_first_child():
-        #     pass
-        # val leaf = cursor.node().unwrap()
-        # expect leaf.child_count() >= 0
-        expect true
+        val m = parsed("7")
+        match m.statements[0]:
+            case Stmt.Expr(e):
+                var leaf = e
+                while expr_children(leaf).len() > 0:
+                    leaf = expr_children(leaf)[0]
+                expect(expr_kind(leaf)).to_equal("Literal")
+                expect(expr_children(leaf).len()).to_equal(0)
+            case _: fail("expected expression statement")
 
 
 # ============================================================================
@@ -362,41 +445,34 @@ describe "Tree Cursor Navigation":
     """
 
     it "cursor starts at root":
-        # var parser = TreeSitterParser.new("simple").unwrap()
-        # val tree = parser.parse("1 + 2").unwrap()
-        # var cursor = tree.walk()
-        # expect cursor.depth == 0
-        expect true
+        # Traversal starts at the top-level statement, depth 0.
+        val nodes = walk(parsed("1 + 2"))
+        expect(nodes[0]).to_equal("Expr@0")
+        expect(nodes.len()).to_equal(4)
 
     it "goto_first_child increases depth":
-        # var parser = TreeSitterParser.new("simple").unwrap()
-        # val tree = parser.parse("fn f(): 1").unwrap()
-        # var cursor = tree.walk()
-        # val had_child = cursor.goto_first_child()
-        # if had_child:
-        #     expect cursor.depth == 1
-        expect true
+        val nodes = walk(parsed("fn f(): 1"))
+        expect(nodes[0]).to_equal("Function@0")
+        expect(nodes[1]).to_equal("Expr@1")
 
     it "goto_parent decreases depth":
-        # var parser = TreeSitterParser.new("simple").unwrap()
-        # val tree = parser.parse("fn f(): 1").unwrap()
-        # var cursor = tree.walk()
-        # if cursor.goto_first_child():
-        #     val old_depth = cursor.depth
-        #     if cursor.goto_parent():
-        #         expect cursor.depth == old_depth - 1
-        expect true
+        # After the function body subtree the walk returns to depth 0.
+        val nodes = walk(parsed("fn f(): 1\n2"))
+        expect(nodes).to_equal(["Function@0", "Expr@1", "Literal@2", "Expr@0", "Literal@1"])
 
     it "goto_next_sibling moves horizontally":
-        # var parser = TreeSitterParser.new("simple").unwrap()
-        # val tree = parser.parse("a + b + c").unwrap()
-        # var cursor = tree.walk()
-        # if cursor.goto_first_child():
-        #     val first_node = cursor.node()
-        #     if cursor.goto_next_sibling():
-        #         val second_node = cursor.node()
-        #         expect first_node.is_some() and second_node.is_some()
-        expect true
+        # `a + b + c` is left-associative: Binary(Binary(a, b), c); the root
+        # binary has two sibling children.
+        val m = parsed("a + b + c")
+        match m.statements[0]:
+            case Stmt.Expr(e):
+                val kids = expr_children(e)
+                expect(kids.len()).to_equal(2)
+                expect(expr_kind(kids[0])).to_equal("Binary")
+                match kids[1]:
+                    case Expr.Identifier(name): expect(name).to_equal("c")
+                    case _: fail("expected identifier c as second sibling")
+            case _: fail("expected expression statement")
 
 
 # ============================================================================
