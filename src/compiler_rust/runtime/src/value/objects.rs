@@ -935,6 +935,54 @@ pub extern "C" fn rt_option_float_bits(value: RuntimeValue) -> i64 {
     value.as_float().to_bits() as i64
 }
 
+/// Normalize a PRESENT float optional (`f64?` / `f32?` / `Option<f64>`) or an
+/// erased numeric operand to a tagged float `RuntimeValue` for equality.
+///
+/// `rt_unwrap_or_self` hands back the raw IEEE-754 bits of an explicit typed
+/// `Some(x)`, while a flat optional (`[f64].get`, `return x` into `f64?`) is
+/// already a tagged float. Comparing those words directly made
+/// `[f64].get(i) == Some(x)` false, `Some(-0.0) == Some(0.0)` false and
+/// `Some(NaN) == Some(NaN)` true. Re-tagging through `rt_option_float_bits`
+/// lets `rt_native_eq` apply IEEE `==`. Callers must have checked presence
+/// (`!rt_is_none`). Twin of `rt_option_float_tagged` in
+/// src/runtime/runtime_native.c.
+/// jit_f64_list_get_some_compare_false_2026-12-09
+#[no_mangle]
+pub extern "C" fn rt_option_float_tagged(value: RuntimeValue) -> RuntimeValue {
+    if value.is_float() {
+        return value;
+    }
+    if let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) {
+        if unsafe { (*p).enum_id } == OPTION_ENUM_ID {
+            let payload = unsafe { (*p).payload };
+            // Only a registered HeapFloat is a boxed payload: raw IEEE bits
+            // (e.g. 0.1) can carry TAG_FLOAT in their low 3 bits and must be
+            // re-boxed losslessly, never read through the inline float mask.
+            if payload.as_heap_float_ptr().is_some() {
+                return payload;
+            }
+            if let Some(i) = payload.as_heap_i64() {
+                return RuntimeValue::from_float(i as f64);
+            }
+            if let Some(u) = payload.as_heap_u64() {
+                return RuntimeValue::from_float(u as f64);
+            }
+            return RuntimeValue::from_float(f64::from_bits(payload.to_raw()));
+        }
+        return value;
+    }
+    if let Some(i) = value.as_heap_i64() {
+        return RuntimeValue::from_float(i as f64);
+    }
+    if let Some(u) = value.as_heap_u64() {
+        return RuntimeValue::from_float(u as f64);
+    }
+    if value.is_int() {
+        return RuntimeValue::from_float(value.as_int() as f64);
+    }
+    value
+}
+
 /// Tag of the inline (tag, bits) layout of a typed `f64?` for the one-word
 /// form `value`: `0` nil, `4` the `Option::None` enum, `1` `Some` holding the
 /// raw IEEE bits, `3` `Some` holding a boxed float, `2` any other word (the

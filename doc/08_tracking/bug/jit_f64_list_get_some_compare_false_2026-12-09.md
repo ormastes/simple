@@ -1,7 +1,7 @@
 # Seed JIT: `[f64].get(i) == Some(x)` is false for a present element (2026-12-09)
 
 - **Severity:** P2
-- **Status:** open
+- **Status:** fixed (2026-12-11, `work/subsystem1-seed-numeric-20261211`)
 - **Component:** Rust seed JIT lowering of `x == Some(..)` over an f64 payload
 - **Found by:** review of `work/seed-option-eq-to-be-none-20261209` (pre-existing on base)
 
@@ -42,3 +42,33 @@ main()
   `(xs.get(i) ?? 1.0) != 0.0`. It is correct on both lanes.
 - Related owner decision 2026-12-07: a native `d.get` over f64 is a real
   tagged Option.
+
+## Fix (2026-12-11)
+
+Confirmed root cause: an explicit typed `Some(x)` stores raw IEEE-754 bits in
+`RuntimeEnum.payload`, whereas `[f64].get(i)` (and `return x` into `f64?`)
+produces a flat tagged float. `rt_unwrap_or_self` returns the raw bits
+unchanged, so `rt_native_eq` compared raw bits against a tagged float word.
+
+- Added `rt_option_float_tagged` (Rust `runtime/src/value/objects.rs` and C
+  twin `src/runtime/runtime_native.c`), which normalizes a present float
+  optional (raw-bits `Some`, boxed-float `Some`, or flat tagged float) or an
+  erased integer operand to a tagged float so `rt_native_eq` applies IEEE `==`
+  (`Some(NaN) == Some(NaN)` is false, `Some(-0.0) == Some(0.0)` is true).
+- HIR `operators.rs`: `x == Some(y)` (including `Some(x) == Some(y)` with a
+  float payload) uses `rt_option_float_tagged` when the `Some` payload or the
+  subject optional is a float, promoting a bare integer subject to `f64`
+  first. `both_same_scalar_optional` became `same_scalar_optional_class`,
+  covering `f32`/`f64` (class 1, normalized through `rt_option_float_tagged`)
+  and `u64` (class 0).
+- `rt_native_eq` (`value/sffi/equality.rs` and `rt_core_enum_eq` in
+  `runtime_native.c`) compares two canonical `Option::Some` enums as floats
+  when either payload is already a tagged float (generic/untyped producers
+  crossing `any`).
+- `mir/float_option_inline.rs` rewrites `rt_option_float_tagged` of an inline
+  `(tag, bits)` pair directly to `BoxFloat(bits)`.
+
+Tests: `src/compiler_rust/compiler/tests/seed_option_float_equality_parity.rs`
+(6 tests) and
+`test/01_unit/compiler/95.interp/interpreter/option_float_equality_parity_spec.spl`
+(4 examples).

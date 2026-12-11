@@ -1112,6 +1112,7 @@ pub use value::{
     rt_option_float_bits,
     rt_option_float_pack,
     rt_option_float_tag,
+    rt_option_float_tagged,
     rt_free,
     // Memory operations (raw pointer)
     rt_memcpy,
@@ -1150,6 +1151,7 @@ pub use value::{
     rt_typed_words_byte_write_trap,
     rt_trap_index_oob,
     rt_trap_div_zero,
+    rt_trap_negative_exponent,
     rt_array_new_with_cap_f64,
     rt_typed_f64_at,
     rt_typed_f64_push,

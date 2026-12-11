@@ -510,7 +510,7 @@ fn apply_float_option_inline_with_scratch(
         let read_aware = |inst: &MirInst| match inst {
             MirInst::Store { addr, .. } => is_candidate_addr(addr),
             MirInst::Call { dest, target, args } if args.len() == 1 => match target.name() {
-                "rt_is_some" | "rt_is_none" | "rt_option_float_bits" => true,
+                "rt_is_some" | "rt_is_none" | "rt_option_float_bits" | "rt_option_float_tagged" => true,
                 "rt_unwrap_or_self" => dest.map_or(true, |d| {
                     let idx = d.0 as usize;
                     !kept_payload[idx] || erased_payload[idx]
@@ -847,6 +847,12 @@ fn apply_float_option_inline_with_scratch(
                         }
                         "rt_option_float_bits" if is_read => {
                             out.push(MirInst::Copy { dest: *dest, src: bits });
+                        }
+                        "rt_option_float_tagged" if is_read => {
+                            out.push(MirInst::BoxFloat {
+                                dest: *dest,
+                                value: bits,
+                            });
                         }
                         "rt_unwrap_or_self" if is_read && forms.erased_payload[dest.0 as usize] => {
                             let tag = erased_tag(&mut next_vreg, out, tag);

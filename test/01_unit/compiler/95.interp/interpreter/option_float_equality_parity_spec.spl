@@ -1,0 +1,98 @@
+# Regression for jit_f64_list_get_some_compare_false_2026-12-09 (P2).
+#
+# An explicit typed `Some(x)` stores raw IEEE-754 bits in `RuntimeEnum.payload`,
+# while `[f64].get(i)` returns a flat tagged float. The seed JIT unwrapped both
+# sides with `rt_unwrap_or_self` and compared raw bits against a tagged float,
+# so `[f64].get(i) == Some(x)` was false, `Some(-0.0) == Some(0.0)` was false,
+# and `Some(NaN) == Some(NaN)` was true. The JIT now normalizes present float
+# payloads to tagged floats (`rt_option_float_tagged`) before `rt_native_eq`.
+#
+# The spec body checks the interpreter oracle directly; each case also runs a
+# fixture through `SIMPLE_BINARY` in strict JIT mode so a silent interpreter
+# fallback cannot produce a false green.
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{env_get, env_set, file_write, file_exists}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io_runtime.{dir_create_all}
+use app.io.process_ops.{process_run_timeout}
+
+fn binary() -> text:
+    val env_bin = env_get("SIMPLE_BINARY") ?? ""
+    if env_bin != "": return env_bin
+    if file_exists("bin/simple.exe"): "bin/simple.exe" else: "bin/simple"
+
+fn work_dir() -> text:
+    val dir = get_temp_dir().replace("\\", "/") + "/sub1_lane5_option_float_eq"
+    expect(dir_create_all(dir)).to_equal(true)
+    dir
+
+fn run_jit(name: text, source: text) -> (text, text, i64):
+    val path = work_dir() + "/" + name + ".spl"
+    val _w = write_file(path, source)
+    env_set("SIMPLE_EXECUTION_MODE", "jit")
+    env_set("SIMPLE_JIT_STRICT", "1")
+    env_set("SIMPLE_RUST_SEED_WARNING", "0")
+    env_set("SIMPLE_TIMEOUT_SECONDS", "0")
+    process_run_timeout(binary(), ["run", path], 300000)
+
+describe "float optional equality parity (jit_f64_list_get_some_compare_false_2026-12-09)":
+    it "interpreter: [f64].get(i) == Some(x) and ?? agree":
+        val xs: [f64] = [0.0, 2.5]
+        expect(xs.get(0) == Some(0.0)).to_equal(true)
+        expect(xs.get(1) == Some(2.5)).to_equal(true)
+        expect(xs.get(5) == Some(0.0)).to_equal(false)
+        expect((xs.get(0) ?? 1.0) == 0.0).to_equal(true)
+        expect(xs.get(0) != Some(0.0)).to_equal(false)
+        expect(Some(2.5) == xs.get(1)).to_equal(true)
+
+    it "JIT: [f64].get(i) == Some(x) repro prints z=true t=true m=false c=true":
+        step("Run the assigned repro under strict JIT and compare stdout")
+        val (out, err, rc) = run_jit("repro", """fn main():
+    val xs: [f64] = [0.0, 2.5]
+    print "z={xs.get(0) == Some(0.0)} t={xs.get(1) == Some(2.5)} m={xs.get(5) == Some(0.0)} c={(xs.get(0) ?? 1.0) == 0.0}"
+main()
+""")
+        expect(rc).to_equal(0)
+        expect(err).to_equal("")
+        expect(out.trim()).to_equal("z=true t=true m=false c=true")
+
+    it "interpreter: Some(NaN) is unequal to itself and -0.0 equals 0.0":
+        val nan = 0.0 / 0.0
+        expect(Some(nan) == Some(nan)).to_equal(false)
+        expect(Some(nan) != Some(nan)).to_equal(true)
+        expect(Some(-0.0) == Some(0.0)).to_equal(true)
+        val a: f64? = Some(-0.0)
+        val b: f64? = Some(0.0)
+        expect(a == b).to_equal(true)
+
+    it "JIT: NaN, -0.0, flat/boxed f64?, f32, u64 and generic producers match the interpreter":
+        step("Run the cross-representation equality matrix under strict JIT")
+        val src = """fn flat(x: f64) -> f64?:
+    return x
+fn boxed(x: f64) -> f64?:
+    return Some(x)
+fn uflat(x: u64) -> u64?:
+    return x
+fn uboxed(x: u64) -> u64?:
+    return Some(x)
+fn pick<T>(xs: [T]) -> T?:
+    return Some(xs[0])
+fn w(x):
+    return Some(x)
+fn main():
+    val nan = 0.0 / 0.0
+    print "nn={Some(nan) == Some(nan)} nneq={Some(nan) != Some(nan)} nz={Some(-0.0) == Some(0.0)}"
+    val a: f64? = Some(-0.0)
+    val b: f64? = Some(0.0)
+    print "opt_nz={a == b} fb={flat(2.5) == boxed(2.5)} fb_nn={flat(nan) == boxed(nan)}"
+    val fs: [f32] = [1.5]
+    print "f32={fs.get(0) == Some(1.5)}"
+    print "u64={uflat(5) == uboxed(5)} u64_max={uflat(18446744073709551615) == uboxed(18446744073709551615)}"
+    val xs: [f64] = [2.5]
+    print "pick={pick(xs) == Some(2.5)} w={w(2.5) == Some(2.5)} mixed={5 == Some(5.0)}"
+"""
+        val (out, err, rc) = run_jit("matrix", src)
+        expect(rc).to_equal(0)
+        expect(err).to_equal("")
+        expect(out.trim()).to_equal("nn=false nneq=true nz=true\nopt_nz=true fb=true fb_nn=false\nf32=true\nu64=true u64_max=true\npick=true w=true mixed=true")

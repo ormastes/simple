@@ -79,7 +79,7 @@ impl BinaryOpSemantics {
                     BinaryOpResult::int(left % right)
                 }
             }
-            BinOp::Pow => BinaryOpResult::int(Self::int_pow(left, right)),
+            BinOp::Pow => Self::int_pow(left, right),
 
             // Comparison
             BinOp::Eq => BinaryOpResult::bool(left == right),
@@ -105,21 +105,12 @@ impl BinaryOpSemantics {
     }
 
     /// Integer power (iterative to avoid float precision issues).
-    fn int_pow(base: i64, exp: i64) -> i64 {
+    /// A negative exponent is a semantic error, matching the interpreter.
+    fn int_pow(base: i64, exp: i64) -> BinaryOpResult {
         if exp < 0 {
-            return 0; // Integer division rounds down for negative exponents
+            return BinaryOpResult::error("invalid operation: negative exponent not supported for integers");
         }
-        let mut result: i64 = 1;
-        let mut base = base;
-        let mut exp = exp as u64;
-        while exp > 0 {
-            if exp & 1 == 1 {
-                result = result.wrapping_mul(base);
-            }
-            exp >>= 1;
-            base = base.wrapping_mul(base);
-        }
-        result
+        BinaryOpResult::int(base.wrapping_pow(exp as u32))
     }
 
     //==========================================================================
@@ -291,6 +282,21 @@ mod tests {
             BinaryOpSemantics::eval_int_int(&BinOp::Pow, 5, 0),
             BinaryOpResult::int(1)
         );
+        assert_eq!(
+            BinaryOpSemantics::eval_int_int(&BinOp::Pow, 3, 41),
+            BinaryOpResult::int(3i64.wrapping_pow(41))
+        );
+    }
+
+    #[test]
+    fn test_int_pow_negative_exponent_is_error() {
+        for exp in [-1, -3, i64::MIN] {
+            let result = BinaryOpSemantics::eval_int_int(&BinOp::Pow, 2, exp);
+            assert_eq!(
+                result,
+                BinaryOpResult::error("invalid operation: negative exponent not supported for integers")
+            );
+        }
     }
 
     // FloorDiv operator removed - use .fdiv() method instead
