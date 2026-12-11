@@ -1,0 +1,375 @@
+# Purpose and audience: executable acceptance evidence for WP-11 (mail protocol integration).
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# bugs: doc/08_tracking/bug/imap_login_select_unquoted_astring_2026-12-11.md ;
+#       doc/08_tracking/bug/smtp_header_injection_and_rfc2047_subject_2026-12-11.md
+# @manual_section: mail-protocol
+
+"""
+## Purpose and audience
+I keep my mail on an ordinary IMAP/SMTP provider and want the Simple mail stack
+(Caret's mail tools today, the Office mail profile next) to sign me in, show my
+folders, let me read a letter a normal client wrote, and send one that arrives
+exactly as I typed it. Audience: the WP-11 reviewer and anyone changing
+`std.nogc_sync_mut.imap`, `std.nogc_sync_mut.smtp` or `app.llm_caret.infra_mail`.
+
+## Operator workflow
+bin/simple test test/02_integration/app/mail_protocol/mail_fixture_workflow_spec.spl
+
+## How the fixture works
+`fx_imap` / `fx_smtp` / `fx_smtp_data` below are an in-process loopback mail
+server: they take the exact bytes the owners' builders produce and answer in
+RFC 3501 / RFC 5321 wire format, with their own independent argument
+tokenizer and dot-unstuffing (so a builder bug cannot cancel against the same
+bug in a parser). The mailbox is a `[text]` the scenario owns. No sockets.
+
+## Requirements
+REQ-WP11-001 sign in with any password; REQ-WP11-002 list and open folders,
+including names with spaces; REQ-WP11-003 read a MIME letter as text;
+REQ-WP11-004 a sent letter is retrievable unchanged; REQ-WP11-005 letter
+fields can never add headers, recipients or commands.
+
+## Compatibility and limitations
+Transport (TCP/TLS/STARTTLS), SASL, IMAP APPEND/IDLE, modified UTF-7 folder
+names and charsets beyond utf-8 / iso-8859-1 are not exercised here.
+"""
+
+use std.spec.step
+
+use std.spec.*
+use std.nogc_sync_mut.imap.{
+    ImapTag, imap_build_login, imap_build_list, imap_build_select, imap_build_fetch, imap_build_uid_fetch,
+    imap_parse_tagged_response, imap_status_is_ok, imap_parse_list_response,
+    imap_parse_fetch_response, imap_fetch_uid, imap_fetch_item_prefixed,
+    imap_parse_header_fields, imap_header_value
+}
+use std.nogc_sync_mut.smtp.connect.{
+    smtp_command_ehlo, smtp_command_mail_from, smtp_command_rcpt_to, smtp_command_data, smtp_command_quit
+}
+use std.nogc_sync_mut.smtp.types.{response_parse_code}
+use std.nogc_sync_mut.smtp.send.{header_subject}
+use std.nogc_sync_mut.smtp.mime_decode.{
+    mime_decode_header, mime_parse_message, mime_message_header, mime_message_text
+}
+use app.llm_caret.infra_mail.{mail_build_message, mail_render_message, mail_send}
+
+# ---------------------------------------------------------------------------
+# Loopback fixture server
+# ---------------------------------------------------------------------------
+
+val FX_USER = "ada@example.test"
+val FX_PASSWORD = "p@ss \"w0rd\" \\x"
+
+# The command without its CRLF, or "" unless `wire` is exactly one line.
+fn fx_one_line(wire: text) -> text:
+    if not wire.ends_with("\r\n"):
+        return ""
+    val line = wire.substring(0, wire.byte_len() - 2)
+    if line.contains("\r") or line.contains("\n"):
+        return ""
+    line
+
+# Server-side argument tokenizer: atoms and quoted strings (RFC 3501 §4.3).
+fn fx_args(line: text) -> [text]:
+    var out: [text] = []
+    var cur = ""
+    var in_quote = false
+    var have = false
+    var i = 0
+    val n = line.byte_len()
+    while i < n:
+        val ch = line.substring(i, i + 1)
+        if in_quote:
+            if ch == "\\" and i + 1 < n:
+                cur = cur + line.substring(i + 1, i + 2)
+                i = i + 2
+                continue
+            if ch == "\"":
+                in_quote = false
+            else:
+                cur = cur + ch
+        elif ch == "\"":
+            in_quote = true
+            have = true
+        elif ch == " ":
+            if have:
+                out.push(cur)
+            cur = ""
+            have = false
+        else:
+            cur = cur + ch
+            have = true
+        i = i + 1
+    if have:
+        out.push(cur)
+    out
+
+fn fx_lit(body: text) -> text:
+    "{" + body.byte_len().to_text() + "}\r\n" + body
+
+fn fx_imap(inbox: [text], wire: text) -> text:
+    val line = fx_one_line(wire)
+    if line == "":
+        return "* BAD one command per line\r\n"
+    val a = fx_args(line)
+    if a.len() < 2:
+        return "* BAD missing command\r\n"
+    val tag = a[0]
+    val verb = a[1].to_upper()
+    if verb == "LOGIN":
+        if a.len() != 4:
+            return tag + " BAD LOGIN takes two arguments\r\n"
+        if a[2] == FX_USER and a[3] == FX_PASSWORD:
+            return tag + " OK LOGIN completed\r\n"
+        return tag + " NO [AUTHENTICATIONFAILED] invalid credentials\r\n"
+    if verb == "LIST":
+        return "* LIST (\\HasNoChildren) \"/\" INBOX\r\n" +
+            "* LIST (\\HasNoChildren \\Sent) \"/\" " + fx_lit("Sent Items") + "\r\n" +
+            "* LIST (\\HasChildren) \"/\" \"Archive/2026\"\r\n" +
+            tag + " OK LIST completed\r\n"
+    if verb == "SELECT":
+        if a.len() != 3:
+            return tag + " BAD SELECT takes one argument\r\n"
+        if a[2] == "INBOX":
+            return "* " + inbox.len().to_text() + " EXISTS\r\n" + tag + " OK [READ-WRITE] SELECT completed\r\n"
+        if a[2] == "Sent Items" or a[2] == "Archive/2026":
+            return "* 0 EXISTS\r\n" + tag + " OK [READ-WRITE] SELECT completed\r\n"
+        return tag + " NO no such mailbox\r\n"
+    if verb == "FETCH":
+        var out = ""
+        var seq = 1
+        for m in inbox:
+            val head = m.substring(0, m.index_of("\r\n\r\n") + 4)
+            out = out + "* " + seq.to_text() + " FETCH (UID " + (100 + seq).to_text() +
+                " BODY[HEADER.FIELDS (SUBJECT FROM DATE)] " + fx_lit(head) + ")\r\n"
+            seq = seq + 1
+        return out + tag + " OK FETCH completed\r\n"
+    if verb == "UID" and a.len() >= 4 and a[2].to_upper() == "FETCH":
+        val index = (a[3].to_i64() ?? 0) - 101
+        if index < 0 or index >= inbox.len():
+            return tag + " OK FETCH completed (no messages)\r\n"
+        return "* " + (index + 1).to_text() + " FETCH (UID " + a[3] + " BODY[] " + fx_lit(inbox[index]) + ")\r\n" +
+            tag + " OK FETCH completed\r\n"
+    tag + " BAD unknown command\r\n"
+
+fn fx_path_ok(line: text, prefix: text) -> bool:
+    if not line.to_upper().starts_with(prefix) or not line.ends_with(">"):
+        return false
+    val path = line.substring(prefix.byte_len(), line.byte_len() - 1)
+    path.contains("@") and not path.contains(" ") and not path.contains("<") and not path.contains(">")
+
+fn fx_smtp(wire: text) -> text:
+    val line = fx_one_line(wire)
+    if line == "":
+        return "500 one command per line\r\n"
+    val upper = line.to_upper()
+    if upper.starts_with("EHLO "):
+        return "250 fixture.example.test\r\n"
+    if upper.starts_with("MAIL FROM:") or upper.starts_with("RCPT TO:"):
+        if fx_path_ok(line, "MAIL FROM:<") or fx_path_ok(line, "RCPT TO:<"):
+            return "250 OK\r\n"
+        return "501 malformed path\r\n"
+    if upper == "DATA":
+        return "354 end data with <CRLF>.<CRLF>\r\n"
+    if upper == "QUIT":
+        return "221 bye\r\n"
+    "500 unknown command\r\n"
+
+# RFC 5321 §4.5.2 receiver: [stored message, bytes left after the terminator].
+fn fx_smtp_data(wire: text) -> [text]:
+    val end = wire.index_of("\r\n.\r\n")
+    if end < 0:
+        return ["", wire]
+    var lines: [text] = []
+    for l in wire.substring(0, end).split("\r\n"):
+        if l.starts_with("."):
+            lines.push(l.substring(1, l.byte_len()))
+        else:
+            lines.push(l)
+    [lines.join("\r\n") + "\r\n", wire.substring(end + 5, wire.byte_len())]
+
+# A letter as a mainstream client writes it: encoded-word headers, a nested
+# multipart/alternative (quoted-printable text, base64 HTML) and an attachment.
+fn recorded_letter() -> text:
+    "From: =?iso-8859-1?Q?Ren=E9_Dupont?= <rene@example.test>\r\n" +
+    "To: ada@example.test\r\n" +
+    "Date: Fri, 11 Dec 2026 09:30:00 +0000\r\n" +
+    "Subject: =?utf-8?B?UsOpc3Vtw6k=?=\r\n =?utf-8?Q?_for_=ED=95=9C=EA=B8=80_review?=\r\n" +
+    "MIME-Version: 1.0\r\n" +
+    "Content-Type: multipart/mixed; boundary=\"outer-1\"\r\n" +
+    "\r\n" +
+    "This is a multi-part message in MIME format.\r\n" +
+    "--outer-1\r\n" +
+    "Content-Type: multipart/alternative; boundary=inner-2\r\n" +
+    "\r\n" +
+    "--inner-2\r\n" +
+    "Content-Type: text/plain; charset=utf-8\r\n" +
+    "Content-Transfer-Encoding: quoted-printable\r\n" +
+    "\r\n" +
+    "Bonjour Ada,\r\nle caf=C3=A9 est pr=C3=AAt =E2=80=94 see the attached no=\r\ntes. 1+1=3D2\r\n" +
+    "--inner-2\r\n" +
+    "Content-Type: text/html; charset=utf-8\r\n" +
+    "Content-Transfer-Encoding: base64\r\n" +
+    "\r\n" +
+    "PHA+Qm9uam91ciA8Yj5BZGE8L2I+PC9wPg==\r\n" +
+    "--inner-2--\r\n" +
+    "--outer-1\r\n" +
+    "Content-Type: text/plain; name=\"notes.txt\"\r\n" +
+    "Content-Disposition: attachment; filename=\"notes.txt\"\r\n" +
+    "Content-Transfer-Encoding: base64\r\n" +
+    "\r\n" +
+    "bGluZSBvbmUKbGluZSB0d28K\r\n" +
+    "--outer-1--\r\n"
+
+fn nth_tag(seq: i64) -> ImapTag:
+    ImapTag(seq: seq)
+
+fn imap_ok(reply: text) -> bool:
+    val lines = reply.split("\r\n")
+    imap_status_is_ok(imap_parse_tagged_response(lines[lines.len() - 2]).status)
+
+# ---------------------------------------------------------------------------
+# Scenarios
+# ---------------------------------------------------------------------------
+
+describe "Mail fixture workflow: sign in and browse folders":
+
+    it "signs me in when my password has spaces, quotes and a backslash":
+        # @req REQ-WP11-001
+        step("Send LOGIN built by the IMAP owner to the fixture server")
+        val inbox: [text] = []
+        val reply = fx_imap(inbox, imap_build_login(nth_tag(1), FX_USER, FX_PASSWORD))
+        expect(reply).to_equal("A1 OK LOGIN completed\r\n")
+        step("A wrong password is still refused, not accepted by accident")
+        expect(imap_ok(fx_imap(inbox, imap_build_login(nth_tag(2), FX_USER, "p@ss")))).to_equal(false)
+
+    it "delivers every awkward password or user name to the server as one unchanged argument":
+        # @req REQ-WP11-001
+        step("Round-trip each value through the builder and the server tokenizer")
+        for secret in ["plain", "two words", "quote\"inside", "back\\slash", "paren(s)", "star*", "per%cent", "brack]et", ""]:
+            val args = fx_args(fx_one_line(imap_build_login(nth_tag(3), secret, secret)))
+            expect(args.len()).to_equal(4)
+            expect(args[2]).to_equal(secret)
+            expect(args[3]).to_equal(secret)
+        step("A line break inside a password cannot start a second command")
+        val smuggled = imap_build_login(nth_tag(4), FX_USER, "pw\r\nA9 LOGOUT")
+        expect(fx_args(fx_one_line(smuggled))[3]).to_equal("pwA9 LOGOUT")
+        step("Plain atoms stay bare, as existing servers and transcripts expect")
+        expect(imap_build_login(nth_tag(5), "ada", "secret")).to_equal("A5 LOGIN ada secret\r\n")
+        expect(imap_build_select(nth_tag(6), "INBOX")).to_equal("A6 SELECT INBOX\r\n")
+
+    it "shows my folders, including the one with a space in its name, and opens it":
+        # @req REQ-WP11-002
+        step("LIST every folder")
+        val inbox: [text] = [recorded_letter()]
+        val boxes = imap_parse_list_response(fx_imap(inbox, imap_build_list(nth_tag(2), "", "*")), "A2")
+        expect(boxes.len()).to_equal(3)
+        expect(boxes[0].name).to_equal("INBOX")
+        expect(boxes[1].name).to_equal("Sent Items")
+        expect(boxes[1].flags).to_contain("\\Sent")
+        expect(boxes[2].name).to_equal("Archive/2026")
+        expect(boxes[2].delimiter).to_equal("/")
+        step("Open each listed folder by the name the server gave")
+        for box in boxes:
+            expect(imap_ok(fx_imap(inbox, imap_build_select(nth_tag(3), box.name)))).to_equal(true)
+        step("A folder that does not exist is reported, not silently opened")
+        expect(imap_ok(fx_imap(inbox, imap_build_select(nth_tag(4), "Sent")))).to_equal(false)
+
+describe "Mail fixture workflow: read a letter":
+
+    it "lists the letter with a readable sender and subject":
+        # @req REQ-WP11-003
+        step("FETCH the header fields of every message")
+        val inbox: [text] = [recorded_letter()]
+        val raw = fx_imap(inbox, imap_build_fetch(nth_tag(4), "1:*", "(UID BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])"))
+        val listing = imap_parse_fetch_response(raw, "A4")
+        expect(listing.error).to_equal("")
+        expect(listing.messages.len()).to_equal(1)
+        val fields = imap_parse_header_fields(imap_fetch_item_prefixed(listing.messages[0], "BODY[HEADER"))
+        step("Encoded-word headers decode to what the sender typed")
+        expect(mime_decode_header(imap_header_value(fields, "Subject"))).to_equal("Résumé for 한글 review")
+        expect(mime_decode_header(imap_header_value(fields, "From"))).to_equal("René Dupont <rene@example.test>")
+        expect(imap_fetch_uid(listing.messages[0])).to_equal("101")
+
+    it "shows the text of a multipart letter instead of its transfer encoding":
+        # @req REQ-WP11-003
+        step("UID FETCH the whole message and split it into parts")
+        val inbox: [text] = [recorded_letter()]
+        val raw = fx_imap(inbox, imap_build_uid_fetch(nth_tag(5), "101", "(BODY.PEEK[])"))
+        val fetched = imap_parse_fetch_response(raw, "A5")
+        val letter = imap_fetch_item_prefixed(fetched.messages[0], "BODY[")
+        expect(letter).to_equal(recorded_letter())
+        val msg = mime_parse_message(letter)
+        expect(msg.parts.len()).to_equal(3)
+        step("Quoted-printable text, soft line break and UTF-8 are decoded")
+        expect(mime_message_text(msg, "text/plain")).to_equal("Bonjour Ada,\r\nle café est prêt — see the attached notes. 1+1=2")
+        step("The base64 HTML alternative and the attachment are decoded too")
+        expect(mime_message_text(msg, "text/html")).to_equal("<p>Bonjour <b>Ada</b></p>")
+        expect(msg.parts[2].filename).to_equal("notes.txt")
+        expect(msg.parts[2].body).to_equal("line one\nline two\n")
+        step("Caret's reader shows headers, the plain text and the attachment name")
+        val shown = mail_render_message(letter)
+        expect(shown).to_contain("Subject: Résumé for 한글 review\n")
+        expect(shown).to_contain("\n\nBonjour Ada,\r\nle café est prêt")
+        expect(shown).to_contain("[attachment: notes.txt (text/plain)]")
+        expect(shown.contains("=C3=A9")).to_equal(false)
+
+describe "Mail fixture workflow: send a letter and read it back":
+
+    it "delivers my letter unchanged, even with a lone dot line and a non-ASCII subject":
+        # @req REQ-WP11-004
+        val subject = "Réunion 한글 – agenda for the quarterly planning review and budget follow-up"
+        val body = "Hello Ada,\n.hidden file\n..\n.\nlast line"
+        var inbox: [text] = []
+        step("Run the SMTP dialogue with the owners' command builders")
+        expect(response_parse_code(fx_smtp(smtp_command_ehlo("localhost")))).to_equal(250)
+        expect(response_parse_code(fx_smtp(smtp_command_mail_from("ada@example.test")))).to_equal(250)
+        expect(response_parse_code(fx_smtp(smtp_command_rcpt_to("ada@example.test")))).to_equal(250)
+        expect(response_parse_code(fx_smtp(smtp_command_data()))).to_equal(354)
+        step("Transmit the DATA section and let the server store it")
+        val wire = mail_build_message("ada@example.test", "ada@example.test", subject, body)
+        expect(wire.replace("\r\n", "").contains("\n")).to_equal(false)
+        val stored = fx_smtp_data(wire)
+        expect(stored[1]).to_equal("")
+        inbox.push(stored[0])
+        expect(response_parse_code(fx_smtp(smtp_command_quit()))).to_equal(221)
+        step("Fetch the delivered letter over IMAP and compare with what I typed")
+        val raw = fx_imap(inbox, imap_build_uid_fetch(nth_tag(6), "101", "(BODY.PEEK[])"))
+        val msg = mime_parse_message(imap_fetch_item_prefixed(imap_parse_fetch_response(raw, "A6").messages[0], "BODY["))
+        expect(mime_message_header(msg, "Subject")).to_equal(subject)
+        expect(mime_message_header(msg, "To")).to_equal("ada@example.test")
+        expect(mime_message_text(msg, "text/plain")).to_equal("Hello Ada,\r\n.hidden file\r\n..\r\n.\r\nlast line\r\n")
+
+    it "keeps every subject readable on the wire: ASCII as typed, anything else as short encoded-words":
+        # @req REQ-WP11-004
+        step("ASCII subjects are not rewritten")
+        expect(header_subject("Hello World")).to_equal("Subject: Hello World\r\n")
+        step("Non-ASCII subjects use 7-bit lines of at most 76 characters and decode back")
+        for subject in ["café", "한글 제목입니다", "Ünïcödé subject that keeps going well past one encoded-word, then past a second one, and ends in 끝", "日本語のメールの件名がとても長い場合でも正しく折り返される必要があります"]:
+            val line = header_subject(subject)
+            for physical in line.split("\r\n"):
+                expect(physical.byte_len() <= 76).to_equal(true)
+                expect(physical.byte_len()).to_equal(physical.length())
+            val fields = imap_parse_header_fields(line + "\r\n")
+            expect(mime_decode_header(imap_header_value(fields, "Subject"))).to_equal(subject)
+
+    it "never lets a subject or an address add a header, a recipient or a command":
+        # @req REQ-WP11-005
+        step("A subject carrying CRLF + 'Bcc:' stays one Subject header")
+        val wire = mail_build_message("ada@example.test", "bob@example.test",
+            "Lunch?\r\nBcc: mallory@example.test\r\n\r\nInjected body", "real body")
+        val msg = mime_parse_message(fx_smtp_data(wire)[0])
+        expect(imap_header_value(msg.headers, "Bcc")).to_equal("")
+        expect(mime_message_text(msg, "text/plain")).to_equal("real body\r\n")
+        step("The same holds for the From and To fields")
+        for field in ["a@example.test\r\nBcc: mallory@example.test", "a@example.test\nCc: mallory@example.test"]:
+            val forged = mime_parse_message(fx_smtp_data(mail_build_message(field, field, "s", "b"))[0])
+            expect(imap_header_value(forged.headers, "Bcc")).to_equal("")
+            expect(imap_header_value(forged.headers, "Cc")).to_equal("")
+        step("An address cannot close the SMTP path and start another RCPT")
+        val smuggled = smtp_command_rcpt_to("a@example.test>\r\nRCPT TO:<mallory@example.test")
+        expect(fx_one_line(smuggled) != "").to_equal(true)
+        expect(response_parse_code(fx_smtp(smuggled))).to_equal(501)
+        step("Caret's mail_send refuses such a recipient before touching the network")
+        val (sent, why) = mail_send("a@example.test\r\nRCPT TO:<mallory@example.test>", "s", "b")
+        expect(sent).to_equal(false)
+        expect(why).to_contain("one bare address")

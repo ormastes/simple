@@ -57,6 +57,9 @@ use std.nogc_sync_mut.smtp.connect.{
 }
 use std.nogc_sync_mut.smtp.auth.{auth_plain_encode}
 use std.nogc_sync_mut.smtp.send.{header_from, header_to, header_subject, header_content_type, smtp_dot_stuff}
+use std.nogc_sync_mut.smtp.mime_decode.{
+    mime_decode_header, mime_parse_message, mime_message_header, mime_message_text
+}
 use std.nogc_sync_mut.io.tcp.{
     TcpStream, tcp_fd_write_text, tcp_fd_read_line_or_empty, tcp_fd_close,
     tcp_fd_set_read_timeout
@@ -349,7 +352,8 @@ fn _format_list(raw: text, tag: text) -> (bool, text):
             continue
         val fields = imap_parse_header_fields(imap_fetch_item_prefixed(m, "BODY[HEADER"))
         rows.push("uid=" + uid + " | " + imap_header_value(fields, "Date") + " | " +
-            imap_header_value(fields, "From") + " | " + imap_header_value(fields, "Subject"))
+            mime_decode_header(imap_header_value(fields, "From")) + " | " +
+            mime_decode_header(imap_header_value(fields, "Subject")))
     var rev: [text] = []
     var i = rows.len() - 1
     while i >= 0:
@@ -357,7 +361,28 @@ fn _format_list(raw: text, tag: text) -> (bool, text):
         i = i - 1
     (true, rev.join("\n"))
 
-# Extracts the BODY[] literal of a UID FETCH reply.
+# What a reader sees of one RFC 5322 message: decoded From / To / Date /
+# Subject, an empty line, then the text/plain part (text/html when there is no
+# plain part) with its transfer encoding and charset removed, and one line per
+# attachment. A raw BODY[] shows base64 / quoted-printable / "=?utf-8?B?...?="
+# to the model instead of the letter.
+pub fn mail_render_message(raw: text) -> text:
+    val msg = mime_parse_message(raw)
+    var out = ""
+    for name in ["From", "To", "Date", "Subject"]:
+        val value = mime_message_header(msg, name)
+        if value != "":
+            out = out + name + ": " + value + "\n"
+    var body = mime_message_text(msg, "text/plain")
+    if body == "":
+        body = mime_message_text(msg, "text/html")
+    out = out + "\n" + body
+    for part in msg.parts:
+        if part.filename != "":
+            out = out + "\n[attachment: " + part.filename + " (" + part.content_type + ")]"
+    out
+
+# Extracts and renders the BODY[] literal of a UID FETCH reply.
 fn _format_message(raw: text, tag: text, uid: text) -> (bool, text):
     val parsed = imap_parse_fetch_response(raw, tag)
     if parsed.error != "":
@@ -366,7 +391,7 @@ fn _format_message(raw: text, tag: text, uid: text) -> (bool, text):
         return (false, "imap uid fetch failed: " + parsed.tag_message)
     if parsed.messages.len() == 0:
         return (false, "mail_read: no message with uid " + uid)
-    var body = imap_fetch_item_prefixed(parsed.messages[0], "BODY[")
+    var body = mail_render_message(imap_fetch_item_prefixed(parsed.messages[0], "BODY["))
     if body.length() > MAIL_MAX_BODY:
         body = body.substring(0, MAIL_MAX_BODY) + "\n... [truncated at " + MAIL_MAX_BODY.to_text() + " bytes]"
     (true, body)
@@ -548,6 +573,8 @@ fn mail_send(to: text, subject: text, body: text) -> (bool, text):
         return (false, "mail_send: missing required 'to'")
     if not to.contains("@"):
         return (false, "mail_send: 'to' is not an email address: " + to)
+    if to.contains("\r") or to.contains("\n") or to.contains(" ") or to.contains("<") or to.contains(">"):
+        return (false, "mail_send: 'to' must be one bare address without spaces, angle brackets or line breaks")
     if subject == "":
         return (false, "mail_send: missing required 'subject'")
     if config_mail_smtp_host() == "":

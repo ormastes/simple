@@ -1,0 +1,234 @@
+# MIME reader — the receive-side twin of mime.spl / utilities.spl
+# RFC 2045 (transfer encodings), RFC 2046 (multipart), RFC 2047 (encoded-words)
+#
+# Pure functions over message text: no sockets, no state. Base64 is the
+# canonical std.common.base_encoding owner; RFC 5322 header splitting is the
+# IMAP owner's imap_parse_header_fields (one header parser for the mail stack).
+# Charsets: utf-8 / us-ascii natively, iso-8859-1 by code-point mapping. Any
+# other charset is passed through as UTF-8-lossy text, not transcoded.
+
+use std.common.base_encoding.base64.{base64_decode_bytes}
+use std.common.base_encoding.utilities.{base_encoding_bytes_to_text, base_encoding_text_to_bytes}
+use std.nogc_sync_mut.imap.parse.{ImapFetchItem, imap_parse_header_fields, imap_header_value}
+
+struct MimePart:
+    content_type: text      # lower-case "type/subtype"
+    charset: text           # lower-case charset parameter, "" when absent
+    filename: text          # attachment / inline file name, "" when absent
+    body: text              # transfer-decoded and charset-decoded content
+
+struct MimeMessage:
+    headers: [ImapFetchItem]    # top-level header fields, values still encoded
+    parts: [MimePart]           # leaf entities in document order
+
+val MIME_MAX_DEPTH = 8
+
+fn _mime_hex(b: i64) -> i64:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 65 and b <= 70:
+        return b - 55
+    if b >= 97 and b <= 102:
+        return b - 87
+    -1
+
+# Quoted-printable (RFC 2045 §6.7) to raw bytes. `q_word` selects the RFC 2047
+# "Q" variant, where "_" is a space. Malformed escapes are kept verbatim.
+pub fn mime_qp_decode_bytes(data: text, q_word: bool) -> [u8]:
+    val src = base_encoding_text_to_bytes(data)
+    val n = src.len()
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        val b = src[i] as i64
+        if b == 95 and q_word:
+            out.push(32u8)
+            i = i + 1
+            continue
+        if b != 61:
+            out.push(src[i])
+            i = i + 1
+            continue
+        if i + 2 < n and (src[i + 1] as i64) == 13 and (src[i + 2] as i64) == 10:
+            i = i + 3
+            continue
+        if i + 1 < n and (src[i + 1] as i64) == 10:
+            i = i + 2
+            continue
+        if i + 2 < n:
+            val hi = _mime_hex(src[i + 1] as i64)
+            val lo = _mime_hex(src[i + 2] as i64)
+            if hi >= 0 and lo >= 0:
+                out.push((hi * 16 + lo) as u8)
+                i = i + 3
+                continue
+        out.push(src[i])
+        i = i + 1
+    out
+
+# Bytes in `charset` to text.
+pub fn mime_charset_text(data: [u8], charset: text) -> text:
+    val cs = charset.trim().to_lower()
+    if cs != "iso-8859-1" and cs != "latin1":
+        return base_encoding_bytes_to_text(data)
+    var utf8: [u8] = []
+    for raw in data:
+        val b = raw as i64
+        if b < 128:
+            utf8.push(raw)
+        else:
+            utf8.push((192 + (b >> 6)) as u8)
+            utf8.push((128 + (b & 63)) as u8)
+    base_encoding_bytes_to_text(utf8)
+
+pub fn mime_qp_decode(data: text) -> text:
+    base_encoding_bytes_to_text(mime_qp_decode_bytes(data, false))
+
+# Decodes every RFC 2047 encoded-word ("=?charset?B|Q?payload?=") in a header
+# value. Whitespace between two adjacent encoded-words is dropped (§6.2); text
+# that only looks like an encoded-word is kept verbatim.
+pub fn mime_decode_header(value: text) -> text:
+    val total = value.byte_len()
+    var out = ""
+    var pos = 0
+    var prev_encoded = false
+    while pos < total:
+        val rel = value.substring(pos, total).index_of("=?")
+        if rel < 0:
+            break
+        val start = pos + rel
+        val q1_rel = value.substring(start + 2, total).index_of("?")
+        var end_rel = -1
+        var q1 = 0
+        if q1_rel > 0:
+            q1 = start + 2 + q1_rel
+            if q1 + 3 <= total and value.substring(q1 + 2, q1 + 3) == "?":
+                end_rel = value.substring(q1 + 3, total).index_of("?=")
+        if end_rel < 0:
+            out = out + value.substring(pos, start + 2)
+            pos = start + 2
+            prev_encoded = false
+            continue
+        val gap = value.substring(pos, start)
+        if not (prev_encoded and gap.trim() == ""):
+            out = out + gap
+        val charset = value.substring(start + 2, q1)
+        val kind = value.substring(q1 + 1, q1 + 2).to_upper()
+        val payload = value.substring(q1 + 3, q1 + 3 + end_rel)
+        pos = q1 + 3 + end_rel + 2
+        if kind == "B":
+            out = out + mime_charset_text(base64_decode_bytes(payload), charset)
+            prev_encoded = true
+        elif kind == "Q":
+            out = out + mime_charset_text(mime_qp_decode_bytes(payload, true), charset)
+            prev_encoded = true
+        else:
+            out = out + value.substring(start, pos)
+            prev_encoded = false
+    if pos < total:
+        out = out + value.substring(pos, total)
+    out
+
+# `name` parameter of a structured header value ("text/plain; charset=utf-8"),
+# unquoted; "" when absent. Parameter names are case-insensitive.
+pub fn mime_header_param(value: text, name: text) -> text:
+    val want = name.to_lower()
+    var first = true
+    for piece in value.split(";"):
+        if first:
+            first = false
+            continue
+        val item = piece.trim()
+        val eq = item.index_of("=")
+        if eq <= 0:
+            continue
+        if item.substring(0, eq).trim().to_lower() != want:
+            continue
+        val raw = item.substring(eq + 1, item.byte_len()).trim()
+        val n = raw.byte_len()
+        if n >= 2 and raw.substring(0, 1) == "\"" and raw.substring(n - 1, n) == "\"":
+            return raw.substring(1, n - 1)
+        return raw
+    ""
+
+# Content after the first empty line ("" when the entity has no body).
+fn _mime_body_of(entity: text) -> text:
+    val total = entity.byte_len()
+    if entity.starts_with("\r\n"):
+        return entity.substring(2, total)
+    if entity.starts_with("\n"):
+        return entity.substring(1, total)
+    val crlf = entity.index_of("\r\n\r\n")
+    val lf = entity.index_of("\n\n")
+    if crlf >= 0 and (lf < 0 or crlf < lf):
+        return entity.substring(crlf + 4, total)
+    if lf >= 0:
+        return entity.substring(lf + 2, total)
+    ""
+
+fn _mime_strip_edge_breaks(segment: text) -> text:
+    var s = segment
+    if s.starts_with("\r\n"):
+        s = s.substring(2, s.byte_len())
+    elif s.starts_with("\n"):
+        s = s.substring(1, s.byte_len())
+    if s.ends_with("\r\n"):
+        s = s.substring(0, s.byte_len() - 2)
+    elif s.ends_with("\n"):
+        s = s.substring(0, s.byte_len() - 1)
+    s
+
+fn _mime_leaves(entity: text, depth: i64) -> [MimePart]:
+    var out: [MimePart] = []
+    val headers = imap_parse_header_fields(entity)
+    val body = _mime_body_of(entity)
+    var ctype = imap_header_value(headers, "Content-Type")
+    if ctype == "":
+        ctype = "text/plain"
+    val media = ctype.split(";")[0].trim().to_lower()
+    val boundary = mime_header_param(ctype, "boundary")
+    if media.starts_with("multipart/") and boundary != "" and depth < MIME_MAX_DEPTH:
+        var index = 0
+        for segment in body.split("--" + boundary):
+            index = index + 1
+            if index == 1:
+                continue
+            if segment.starts_with("--"):
+                break
+            for leaf in _mime_leaves(_mime_strip_edge_breaks(segment), depth + 1):
+                out.push(leaf)
+        return out
+    val charset = mime_header_param(ctype, "charset").to_lower()
+    val encoding = imap_header_value(headers, "Content-Transfer-Encoding").trim().to_lower()
+    var filename = mime_header_param(imap_header_value(headers, "Content-Disposition"), "filename")
+    if filename == "":
+        filename = mime_header_param(ctype, "name")
+    var decoded = body
+    if encoding == "base64":
+        decoded = mime_charset_text(base64_decode_bytes(body), charset)
+    elif encoding == "quoted-printable":
+        decoded = mime_charset_text(mime_qp_decode_bytes(body, false), charset)
+    elif charset == "iso-8859-1" or charset == "latin1":
+        decoded = mime_charset_text(base_encoding_text_to_bytes(body), charset)
+    out.push(MimePart(content_type: media, charset: charset, filename: mime_decode_header(filename), body: decoded))
+    out
+
+# Splits one RFC 5322 message into its decoded leaf parts.
+pub fn mime_parse_message(raw: text) -> MimeMessage:
+    MimeMessage(headers: imap_parse_header_fields(raw), parts: _mime_leaves(raw, 0))
+
+# Decoded value of a top-level header ("" when absent).
+pub fn mime_message_header(msg: MimeMessage, name: text) -> text:
+    mime_decode_header(imap_header_value(msg.headers, name))
+
+# Body of the first non-attachment part of `content_type` ("" when absent).
+pub fn mime_message_text(msg: MimeMessage, content_type: text) -> text:
+    val want = content_type.to_lower()
+    for part in msg.parts:
+        if part.content_type == want and part.filename == "":
+            return part.body
+    ""
+
+export MimePart, MimeMessage
+export mime_qp_decode_bytes, mime_qp_decode, mime_charset_text, mime_decode_header, mime_header_param
+export mime_parse_message, mime_message_header, mime_message_text

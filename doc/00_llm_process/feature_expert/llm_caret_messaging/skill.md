@@ -126,6 +126,22 @@ greenmail, ~10 s, `PASS — 2 live row(s)`), reproduced by two independent runs.
 Its `classify_log` derives live rows as `passed - skipped == 2` gated rows, so
 extra permanently-BLOCKED rows (ftp, wiki) don't break PASS.
 
+**WP-11 mail protocol slice (2026-12-11).** `mail_read` now returns
+`mail_render_message(BODY[])`: decoded From/To/Date/Subject, an empty line, the
+text/plain part (text/html when there is none), one `[attachment: ...]` line
+each; `mail_list` rows decode encoded-word From/Subject. The reader is
+`std.nogc_sync_mut.smtp.mime_decode` (quoted-printable, base64 via
+`std.common.base_encoding`, multipart, RFC 2047; charsets utf-8 /
+iso-8859-1 only). IMAP builders quote astrings (`imap_quote_astring`) and the
+facade parses LIST (`imap_parse_list_response`); SMTP header builders drop
+CR/LF and RFC 2047-encode the Subject; `mail_send` rejects a `to` with spaces,
+angle brackets or line breaks. Socket-free workflow spec with an in-file
+loopback IMAP/SMTP server:
+`test/02_integration/app/mail_protocol/mail_fixture_workflow_spec.spl`. The
+greenmail live rows above have not been re-run against the new `mail_read`
+shape. Bugs: `doc/08_tracking/bug/imap_login_select_unquoted_astring_2026-12-11.md`,
+`doc/08_tracking/bug/smtp_header_injection_and_rfc2047_subject_2026-12-11.md`.
+
 ### MCP `caret_*` tools
 
 All nine tools are exposed by `bin/simple_mcp_server` as `caret_*`. Handlers:
