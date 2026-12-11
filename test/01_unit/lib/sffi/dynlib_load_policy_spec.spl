@@ -8,6 +8,10 @@ the exact-digest one in std.nogc_sync_mut.sffi.dynamic_signed (std-security).
 use std.spec.*
 use std.nogc_sync_mut.sffi.dynamic.{DynLoadPolicyV1, dynlib_load_by_policy_v1}
 use std.nogc_sync_mut.sffi.dynamic_signed.{SignatureVerifiedExactArtifactDynLib}
+use std.sffi.admission.{SffiAdmissionTrustRootV1}
+use std.common.crypto.ed25519.{pure_ed25519_keypair_from_seed, pure_ed25519_sign}
+use std.common.string_core.{text_to_bytes}
+use std.io_runtime.{host_os}
 
 val ZERO_DIGEST = "0000000000000000000000000000000000000000000000000000000000000000"
 
@@ -31,8 +35,40 @@ describe "dynlib_load_by_policy_v1":
             case Err(reason): expect(reason.contains("E-SFFI-004") or reason.contains("E-SFFI-020")).to_equal(true)
             case Ok(_): expect("mismatched artifact was loaded").to_equal("")
 
+fn _signed_evidence(digest: text) -> text:
+    "schema\tsimple.sffi-evidence.v2\n" +
+        "provider_id\ttest.probe\n" +
+        "target\tlinux-probe\n" +
+        "signer_key_id\ttest-key\n" +
+        "artifact_sha256\t{digest}\n" +
+        "canonical_source_tree_sha256\t{digest}\n" +
+        "exact_build_input_sha256\t{digest}\n" +
+        "compiler_artifact_sha256\t{digest}\n" +
+        "abi_registry_sha256\t{digest}\n" +
+        "verification_report_sha256\t{digest}\n" +
+        "symbol_count\t1\n" +
+        "symbol\trt_probe_add\t{digest}\n"
+
 describe "signature-verified loader":
-    it "lives in the security-side dynamic_signed module":
+    it "fails at verification on empty evidence":
         val r = unsafe(capabilities: [ffi]):
             SignatureVerifiedExactArtifactDynLib.load_signed_linux("build/test_tmp/no_such_provider_q1.so", "", [], [])
-        expect(r.is_err()).to_equal(true)
+        match r:
+            case Err(reason): expect(reason.contains("E-SFFI-004")).to_equal(false)
+            case Ok(_): expect("unsigned provider was loaded").to_equal("")
+
+    it "maps through load_exact_linux once the evidence verifies":
+        if host_os() != "linux":
+            return
+        val seed: [u8] = [7u8; 32]
+        val pair = pure_ed25519_keypair_from_seed(seed)
+        val evidence = _signed_evidence(ZERO_DIGEST)
+        val sig = pure_ed25519_sign(seed, pair.1, text_to_bytes(evidence))
+        val root = SffiAdmissionTrustRootV1.create("test-key", pair.1).unwrap()
+        # Valid signature over a digest the file does not hash to: verification
+        # passes and the exact-digest mapping refuses the bytes (E-SFFI-004).
+        val r = unsafe(capabilities: [ffi]):
+            SignatureVerifiedExactArtifactDynLib.load_signed_linux("src/lib/nogc_sync_mut/sffi/dynamic.spl", evidence, sig, [root])
+        match r:
+            case Err(reason): expect(reason).to_contain("E-SFFI-004")
+            case Ok(_): expect("mismatched signed artifact was loaded").to_equal("")
