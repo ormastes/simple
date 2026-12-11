@@ -42,3 +42,48 @@ host follow-up #1153; the performance bug remains **open** because
 the Windows owner-check time is still substantial and no controlled
 performance target has been met. No release-product test or runtime
 admission is asserted.
+
+## 2026-12-12 Windows attribution and native XXH3 batch improvement
+
+Pinned release base: `7b618df3905e46288ed3ea5ea8825cac4e5f35c6`.
+The isolated checkout contained 2,197 owning shards. Native `xxhsum 0.8.4`
+(x86-64 GCC 15.3.0, AVX2) was available. Timed the canonical seal library's
+`csm_hash_batch xxh3` on the complete sorted shard manifest, then the
+canonical `bug-db-shard.shs merged` command. Baseline: manifest 2 s,
+2,197 hashes 276 s, merged view 18 s (6,357,534 bytes). This identifies the
+hash batch as the dominant measured phase, not merge materialization.
+
+The existing XXH3 batch parser already validates digest width, alphabet and
+exact count before committing each group. Replace its per-group temporary
+result file and `rm`/`cat`/`rm` subprocesses with a bounded (at most 80 lines)
+validated shell value and a single built-in append. On invalid parse/count
+retain the existing per-file fallback; append failure returns failure.
+BLAKE3, CRC32, CR normalization, target selection, batch size, row ownership,
+seal admission and duplicate checks are unchanged.
+
+| Measurement | Before | After |
+|---|---:|---:|
+| XXH3, same 2,197-shard corpus | 276 s | 164 s |
+| Produced digest rows | 2,197 | 2,197 |
+| Real complete `bug-db-shard.shs check` | not timed on this pin | 235 s, PASS (0 offenders) |
+
+Hash-phase wall reduction: 40.6% (one sequential pair on a shared host, not a
+controlled performance target). In the after run a process-local diagnostic
+wrapper made scalar fallback return failure; all 2,197 hashes still completed,
+proving native batch use. The full checker ran separately without that wrapper
+and returned exit 0. `reseal-sdn-crc32.shs --selftest` passed including the new
+nonadjacent repeated-input order/count and mixed CRLF normalization controls,
+and its Windows no-path-conversion recursion. Astra review: no merge blocker;
+no validation removed. Source SHA-256 of the edited seal library:
+`31257a09db2325046bb0e886293eb6e5943401157237289040c9450abaa30cfe`.
+
+Keep the performance bug open until the maintenance owner reconciles the
+historical receipt-monitor lane and obtains a quiet-host repeated measurement
+against its chosen budget. The earlier #1153 host sample and this current
+improvement are separate evidence; neither implies all historical receipt
+producers or release-product gates passed.
+
+Independent seal-state suite: `check-sdn-crc32-sealed.shs --selftest`
+returned exit 0, including the four fixture repositories and seven range
+cases. Its BLAKE3 fixture was explicitly skipped because neither b3sum nor
+an admitted CLI was available; no BLAKE3 code changed in this patch.
