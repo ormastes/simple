@@ -45,8 +45,8 @@ stores into a *local* array work on both binaries.
   `HirExprKind.Index`) builds a new array (`updated[idx] = assigned`,
   `backend_value_array_v1(updated)`) and `store_place`s it into the callee's
   own binding. The caller's array is never touched.
-- `push` mutates the shared backing storage in place, which is why it does
-  reach the caller.
+- `push` through the same parameter is observed to reach the caller (not
+  traced; presumably it mutates shared backing storage in place).
 
 This is a different lane from
 `mut_param_annotation_no_reference_propagation_2026-07-20`, which fixed `mut`
@@ -75,3 +75,10 @@ write-back. The fix needs a Stage 2 rebuild to verify on a self-hosted binary.
 Add a spec that runs the probe above (indexed store, `push`, and an `i64`
 element store through a `mut` array parameter) and require it to pass on a
 self-hosted binary, not only on the seed.
+
+Candidate existing specs to run on a self-hosted binary first (written for the
+seed-interpreter variants of this class):
+`test/01_unit/compiler/interpreter/aliased_param_writeback_spec.spl`,
+`test/01_unit/compiler/interpreter/module_var_mut_array_param_write_spec.spl`.
+No existing record covers the `70.backend` lane (checked rc71/p4/hir-provider
+interpreter records on 2026-12-12).
