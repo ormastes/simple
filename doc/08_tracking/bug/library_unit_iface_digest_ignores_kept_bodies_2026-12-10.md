@@ -51,3 +51,31 @@ inverted: that method has no `->`, so the skeleton keeps its body.
 
 Remaining verification: a self-hosted-binary run of the spec and a dependent-unit
 rebuild proving the action key moves.
+
+## Self-hosted verification attempt (2026-12-11, lane sub4-remaining, `fd1e1692036`) — NOT verified
+
+Binary: the stage2-admitted self-hosted
+`/home/yoon/dev/simple-stage2-unblock/build/s2tip/stage3/aarch64-unknown-linux-gnu/stage2-admitted/simple`
+(sha256 prefix `b7e200439cbbe154`). Runs were capped with
+`systemd-run --user --scope -p MemoryMax=8G` and run one at a time.
+
+1. `<bin> test test/01_unit/compiler/80.driver/library_unit_iface_v1_spec.spl`
+   failed with `CORE-E-OPTIONAL-TOOL`, rc 2. This is a slim-core binary with no
+   `test` command, and no `simple_test_runner` is installed beside it.
+2. `<bin> run src/app/test_runner_new/main.spl <spec>`, with `SIMPLE_BINARY`
+   pinned to the binary so that no child falls back to the seed `bin/simple`,
+   failed with `unbound extern function: rt_process_run` at `main.spl:48`, rc 1.
+3. `<bin> run <spec>`, run directly, gave no `SPEC FILE VERDICT`. The source
+   listing examples printed 2/2 `ok`. Then:
+   - `library_unit_source_digest_v1` "is deterministic and independent of entry
+     order" **FAILED**: expected `a35c7cbb…`, got `24cc5049…`.
+   - The run aborted on entering `library_unit_module_iface_digest_v1` with
+     `unresolved method call: rfind (receiver kind text)` at
+     `library_unit_iface_v1.spl:314:23` (`sig_text.rfind(")")`). That line is
+     in the fix's walker, so none of the kept-body examples executed. rc 1.
+
+Verdict: the fix is still unverified on a self-hosted binary. These blockers
+belong to the self-hosted interpret lane (`text.rfind` has no method binding;
+the source digest is order-dependent there), not to evidence against the fix.
+Status stays `fix-implemented-verification-pending`. The other required check,
+a dependent-unit rebuild showing the action key moves, was not run.
