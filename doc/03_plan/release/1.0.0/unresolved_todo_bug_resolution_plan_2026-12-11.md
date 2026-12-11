@@ -306,3 +306,13 @@ GNU drivers, library presence and repeat activation. See the dated evidence in
 Close only the host TODO; the linked bug remains open and the historical
 candidate register is unchanged. No compiler bootstrap or product qualification
 was performed for this follow-up.
+
+### Follow-up: Windows bounded capture (TODO #1151)
+
+The explicit seed instrumentation completed on Windows: raw, observed and
+MCP context finite over-cap producers returned retained output with the
+correct truncation flag/counter. The original unchanged spec had no verdict
+because its test harness rejected `@representation_boundary` before
+execution. Close only #1151; preserve the linked open bug and compatible
+admitted-runner requirement. Evidence:
+`doc/08_tracking/bug/2026-11-15_ctx_capture_truncation_windows_bounded_run_timeout.md`.
