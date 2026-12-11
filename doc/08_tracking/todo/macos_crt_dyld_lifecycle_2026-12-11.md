@@ -1,0 +1,35 @@
+# macOS CRT dyld/libSystem lifecycle qualification
+
+- **Status:** OPEN (P3), implementation and native execution pending
+- **Owner:** unassigned macOS CRT follow-up
+- **Baseline:** `release/1.0.0` @ `84876d22ff40435ea3aaac322a0f0c37fe1245e7`
+- **Target files:** `src/runtime/startup/macos/crt_macos.spl`, macOS `start.spl` twins, focused startup/linker tests
+
+## Selected interface
+
+macOS must use its native loader lifecycle rather than the ELF constructor model:
+
+1. dyld runs `__mod_init_func` before the process entry point and owns initialization.
+2. Normal process termination goes through libSystem `exit`, allowing dyld to run `__mod_term_func` and other finalizers.
+3. `__spl_exit(status: i64)` converts the status to the C `int` ABI and calls libSystem `exit`; it does not issue a raw XNU exit syscall.
+4. Do not add `__init_array_start` / `__init_array_end` or `__fini_array_start` / `__fini_array_end` handling to macOS, and do not invoke `__mod_init_func` or `__mod_term_func` manually. Those would risk duplicate initialization or finalization.
+5. The existing raw-syscall `crt_macos.spl` is source inventory only, not evidence that this contract is implemented or qualified.
+
+## Implementation scope
+
+- Declare the libSystem `exit` boundary with the target-correct C ABI and call it from both x86-64 and Arm64 `__spl_exit` implementations.
+- Preserve the macOS entry twins and dyld-owned section lifecycle. Do not add ELF-only linker symbols or shared Linux/FreeBSD array getters to macOS.
+- Add focused source/object checks plus native execution tests for initialization, finalization, and exact exit status.
+
+## Acceptance evidence
+
+Run on real macOS x86-64 and Arm64 hosts and retain the exact source, compiler artifact, link map, commands, and results:
+
+- One constructor call before application `main`, never two.
+- One destructor/finalizer call during normal termination, never zero and never two.
+- Exact nonzero exit status propagation.
+- Mach-O entry, symbols, relocations, and libSystem import inspection show the selected interface.
+- No manual `__mod_init_func` / `__mod_term_func` calls and no ELF init/fini array references.
+- No new legacy `rt_*` declarations, providers, or fallback paths.
+
+Until these results exist, plan and evidence documents must describe this work as **implementation and native verification pending**, not as a completed platform qualification.
