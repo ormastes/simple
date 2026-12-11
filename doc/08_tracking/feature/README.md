@@ -9,12 +9,20 @@ this folder tracks workflow state and external task-system links.
 | File | Purpose |
 |------|---------|
 | `feature_db.sdn` | Source of truth for feature tracking rows |
-| `feature.md` | Generated group/status index |
+| `feature.md` | Generated compatibility group/status index |
+| `lifecycle_feature.md` | Generated canonical lifecycle counts, intake and per-ID raw status |
 | `request_feature.md` | Generated requested-feature list |
 | `current_feature.md` | Generated current-work list |
 | `done_feature.md` | Generated done-feature list |
 | `group/*.md` | Generated per-group/device/component pages |
 | `TEMPLATE.md` | Manual row/entry guidance |
+
+A full SPipe test sweep writes its generated spec snapshot and pages under
+`build/tracking/spipe/`; it does not rewrite the canonical workflow table or
+its generated tracking pages. The pure-Simple and bootstrap test generators use the same evidence root.
+Regenerate canonical tracking pages explicitly with `bin/simple feature-gen`;
+do not infer workflow transitions from a test sweep. Test outcomes are observations, not lifecycle
+transitions or proof of feature acceptance.
 
 ## Lifecycle
 
@@ -23,7 +31,13 @@ system. `current` means accepted or actively being worked. `done` is reserved
 for rows with complete pipeline evidence. `blocked` and `rejected` are terminal
 or waiting states with a note in the description or external issue.
 
-`done` requires these fields to be populated:
+During the reader/writer compatibility rollout, new requests use `open` with
+`feature_intake.intake_state=proposed`. The intake side table keeps
+`feature_id`, `intake_state`, `raw_status`, and `recorded_at` together; a `current`
+legacy record becomes `open`/`accepted` unless explicit active ownership
+justifies `in_progress`. The primary table retains its 27-column layout.
+
+`done` (canonical `closed` with completed disposition) requires these fields to be populated:
 
 `requirement`, `research`, `plan`, `architecture`, `design`, `system_spec`,
 `spec_doc`, and `implementation`.

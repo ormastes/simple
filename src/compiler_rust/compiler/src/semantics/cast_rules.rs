@@ -91,6 +91,18 @@ pub fn cast_int_to_numeric(value: i64, target: NumericType) -> CastNumericResult
     }
 }
 
+/// Cast a u64 to a target numeric type, returning integer results as i64.
+///
+/// Float targets convert the unsigned magnitude (matching `fcvt_from_uint` /
+/// `uitofp`); integer targets truncate the two's-complement bit pattern.
+pub fn cast_uint_to_numeric(value: u64, target: NumericType) -> CastNumericResult {
+    match target {
+        NumericType::F32 => CastNumericResult::Float(value as f32 as f64),
+        NumericType::F64 => CastNumericResult::Float(value as f64),
+        _ => cast_int_to_numeric(value as i64, target),
+    }
+}
+
 /// Cast an f64 to a target numeric type.
 pub fn cast_float_to_numeric(value: f64, target: NumericType) -> CastNumericResult {
     match target {
@@ -223,6 +235,30 @@ mod tests {
 
         // i64 -> u8 (negative becomes positive due to wrap)
         assert_eq!(cast_int_to_numeric(-1, NumericType::U8), CastNumericResult::Int(255));
+    }
+
+    #[test]
+    fn test_cast_uint_to_numeric() {
+        assert_eq!(
+            cast_uint_to_numeric(u64::MAX, NumericType::F64),
+            CastNumericResult::Float(18446744073709551616.0)
+        );
+        assert_eq!(
+            cast_uint_to_numeric(u64::MAX, NumericType::F32),
+            CastNumericResult::Float(18446744073709551616.0)
+        );
+        assert_eq!(
+            cast_uint_to_numeric(1u64 << 63, NumericType::F64),
+            CastNumericResult::Float(9223372036854775808.0)
+        );
+        assert_eq!(
+            cast_uint_to_numeric(u64::MAX, NumericType::I64),
+            CastNumericResult::Int(-1)
+        );
+        assert_eq!(
+            cast_uint_to_numeric(u64::MAX, NumericType::U32),
+            CastNumericResult::Int(u32::MAX as i64)
+        );
     }
 
     #[test]

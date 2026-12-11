@@ -33,7 +33,7 @@ fn feature_request_row_line(feature: FeatureRequestRow) -> text:
     fields.push(_feature_csv(feature.component))
     fields.push(_feature_csv(feature.title))
     fields.push(_feature_csv(feature.description))
-    fields.push(_feature_csv("request"))
+    fields.push(_feature_csv("open"))
     fields.push(_feature_csv(feature.priority))
     fields.push(_feature_csv(feature.source_file))
     fields.push(_feature_csv(""))
@@ -57,15 +57,58 @@ fn feature_request_row_line(feature: FeatureRequestRow) -> text:
     "    " + fields.join(", ")
 
 fn feature_request_exists(content: text, id: text) -> bool:
-    content.contains("\"" + id + "\"")
+    var in_features = false
+    val quoted_prefix = _feature_csv(id) + ","
+    for line in content.split("\n"):
+        if not line.starts_with(" ") and line.contains(" |"):
+            in_features = line.starts_with("features |")
+        if in_features and line.starts_with("    "):
+            val row = line.trim()
+            if row.starts_with(quoted_prefix) or row.starts_with(id + ","):
+                return true
+    false
+
+fn feature_request_content(content: text, feature: FeatureRequestRow) -> text?:
+    """Insert the workflow row and its proposed intake in their named tables.
+    The caller publishes both together, including when side tables already exist."""
+    if feature_request_exists(content, feature.id):
+        return Some(content)
+    val features_header = "features |id, group, device, component, title, description, status, priority, source_file, requirement, research, plan, architecture, design, system_spec, spec_doc, implementation, unit_tests, integration_tests, guide, external_system, external_id, external_url, last_synced_at, created_at, updated_at, valid|"
+    val intake_header = "feature_intake |feature_id, intake_state, raw_status, recorded_at|"
+    val intake_row = "    " + [_feature_csv(feature.id), _feature_csv("proposed"), _feature_csv("open"), _feature_csv(feature.created_at)].join(", ")
+    var lines: [text] = []
+    var has_features = false
+    var has_intake = false
+    for line in content.split("\n"):
+        lines.push(line)
+        if line.starts_with("features |"):
+            if has_features or line.trim() != features_header:
+                return None
+            has_features = true
+            lines.push(feature_request_row_line(feature))
+        elif line.starts_with("feature_intake |"):
+            if has_intake or line.trim() != intake_header:
+                return None
+            has_intake = true
+            lines.push(intake_row)
+    if not has_features:
+        return None
+    var updated = lines.join("\n")
+    if not has_intake:
+        val sep = if updated.ends_with("\n"): "\n" else: "\n\n"
+        updated = updated + sep + intake_header + "\n" + intake_row + "\n"
+    Some(updated)
 
 fn add_feature_request_row(path: text, feature: FeatureRequestRow) -> bool:
     if not file_exists(path):
         return false
     val content = file_read(path)
-    if feature_request_exists(content, feature.id):
-        return true
-    val sep = if content.ends_with("\n"): "" else: "\n"
-    file_write(path, content + sep + feature_request_row_line(feature) + "\n")
+    val updated = feature_request_content(content, feature)
+    match updated:
+        Some(value):
+            if value == content:
+                return true
+            file_write(path, value)
+        None: false
 
-export FeatureRequestRow, feature_request_row_line, feature_request_exists, add_feature_request_row
+export FeatureRequestRow, feature_request_row_line, feature_request_exists, feature_request_content, add_feature_request_row

@@ -21,10 +21,12 @@ current equivalent and names it.
 The outline skips function bodies and `val` initialisers, so cases about
 statements and expressions are parsed by the real compiler parser
 (`compiler.frontend.core.parser.parse_module_silent`) and assert the
-frontend AST node tags (`compiler.frontend.core.ast`). The garbage cases
-below fail that parse, but the parser does not reject every malformed
-input: `1 + * 2` and `42 43 44` are accepted (bug
-compiler_parser_accepts_malformed_expression_runs_2026_12_11).
+frontend AST node tags (`compiler.frontend.core.ast`). Unseparated same-line
+statement runs such as `42 43 44` are rejected
+(compiler_parser_accepts_malformed_expression_runs_2026_12_11). Prefix `*x`
+is unary pointer dereference in the seed grammar, so `1 + * 2` parses as
+`1 + (*2)` and is rejected by HM type inference (see
+test/01_unit/compiler/30.types/match_literal_and_deref_inference_spec.spl).
 
 ## API
 
@@ -46,7 +48,8 @@ use compiler.frontend.core.ast.{module_get_decls, decl_get_tag, decl_get_body, s
 use compiler.frontend.core.ast.{expr_get_tag, expr_get_left, expr_get_right, expr_get_args, expr_get_int, expr_get_str}
 use compiler.frontend.core.ast.{DECL_FN, DECL_VAL, STMT_EXPR, STMT_IF, STMT_FOR, STMT_WHILE}
 use compiler.frontend.core.ast.{EXPR_INT_LIT, EXPR_BINARY, EXPR_METHOD_CALL, EXPR_ARRAY_LIT, EXPR_DICT_LIT, EXPR_LAMBDA}
-use compiler.frontend.core.ast.{expr_get_stmts, EXPR_IDENT}
+use compiler.frontend.core.ast.{expr_get_stmts, EXPR_IDENT, EXPR_UNARY}
+use compiler.core.tokens.{TOK_STAR}
 
 
 fn outline_of(source: text) -> OutlineModule:
@@ -114,6 +117,44 @@ describe "TreeSitter Garbage Rejection":
     it "rejects a garbage val initialiser":
         step("The real parser rejects an initialiser the outline tree-sitter skipped")
         expect(val_accepted("val x = ((( + ] if while")).to_equal(false)
+
+    # compiler_parser_accepts_malformed_expression_runs_2026_12_11
+    it "rejects unseparated expression runs in a function body":
+        step("Same-line statements without ';' or a newline are a parse error")
+        expect(body_accepted("42 43 44")).to_equal(false)
+        expect(body_accepted("a b c")).to_equal(false)
+        expect(body_accepted("f() g()")).to_equal(false)
+        expect(body_accepted("val a = 1 val b = 2")).to_equal(false)
+        expect(body_accepted("if true:\n    1 2")).to_equal(false)
+
+    it "rejects unseparated top-level runs":
+        step("Module-level statements and val initialisers also require separators")
+        expect(val_accepted("42 43 44")).to_equal(false)
+        expect(val_accepted("val a = 1 val b = 2")).to_equal(false)
+        expect(val_accepted("val x = 1 2")).to_equal(false)
+
+    it "accepts semicolon, newline and inline if-else separators":
+        step("Explicit ';', newlines and trailing else remain valid")
+        expect(body_accepted("42; 43; 44")).to_equal(true)
+        expect(body_accepted("42\n43\n44")).to_equal(true)
+        expect(body_accepted("if x > 0: y = 1 else: y = 2")).to_equal(true)
+        expect(val_accepted("val a = 1; val b = 2")).to_equal(true)
+
+    it "parses 1 + * 2 as addition over unary dereference (seed grammar parity)":
+        step("Prefix '*' is unary deref; rejecting '*2' on an Int is a typecheck error")
+        val e = body_expr("1 + * 2")
+        expect(expr_get_tag(e)).to_equal(EXPR_BINARY)
+        val right = expr_get_right(e)
+        expect(expr_get_tag(right)).to_equal(EXPR_UNARY)
+        expect(expr_get_int(right)).to_equal(TOK_STAR)
+        expect(expr_get_int(expr_get_left(right))).to_equal(2)
+
+    # cfg_not_and_match_on_constants_parser_limits_2026-09-26 (Symptom 1)
+    it "accepts @cfg(not(...)) per-declaration conditions":
+        step("@cfg(not(x86_64)) and nested not(...) strip cleanly and parse")
+        expect(val_accepted("@cfg(not(x86_64))\nval MACHINE: text = \"unknown\"\n")).to_equal(true)
+        expect(val_accepted("@cfg(not(false))\nval kept = 1\n")).to_equal(true)
+        expect(val_accepted("@cfg(not(not(true)))\nval kept = 2\n")).to_equal(true)
 
 
 # ============================================================================

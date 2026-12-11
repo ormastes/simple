@@ -1,5 +1,7 @@
 # CUDA/GPU defects uncovered by opening the P15 env gates (2026-08-09)
 
+**Status:** CLOSED (P2) ? canonical projection of the existing prior verified disposition (closure reason fixed) tracker status, recorded by `4f957c9100c`. This migration does not assert new verification evidence.
+
 ## Triage 2026-09-13
 OPEN, out of scope for this lane: needs SIMPLE_CUDA_TEST=1 plus real CUDA
 hardware to re-run the three gated specs this doc characterizes. The
@@ -60,7 +62,7 @@ than 0` assertion is the ready-made regression oracle for item 3.
 Status stays open. No code change in this lane.
 
 
-Status: OPEN (P2)
+Historical status: OPEN (P2)
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 
 Stream F1. Three gated specs were run with `SIMPLE_CUDA_TEST=1` (runner prints
