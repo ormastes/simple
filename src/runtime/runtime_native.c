@@ -24363,11 +24363,13 @@ int64_t rt_time_now_unix_micros(void) {
 #if defined(_WIN32)
     /* Same cause as rt_time_now_ns: `clock_gettime` becomes the unresolved
        `clock_gettime64` and is stubbed, so this returned -1 and rt_time_ms
-       with it. GetSystemTimeAsFileTime is 100 ns ticks since 1601-01-01;
+       with it. GetSystemTimePreciseAsFileTime is 100 ns ticks since
+       1601-01-01 (unlike GetSystemTimeAsFileTime's ~1 ms system tick, which
+       collapses sub-millisecond benchmarks to 0 elapsed micros);
        11644473600 seconds separate that epoch from the Unix one. */
     FILETIME ft;
     ULARGE_INTEGER u;
-    GetSystemTimeAsFileTime(&ft);
+    GetSystemTimePreciseAsFileTime(&ft);
     u.LowPart = ft.dwLowDateTime;
     u.HighPart = ft.dwHighDateTime;
     /* 100 ns ticks -> microseconds, then rebase onto the Unix epoch. */
