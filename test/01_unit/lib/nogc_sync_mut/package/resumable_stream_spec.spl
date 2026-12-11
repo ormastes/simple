@@ -9,7 +9,7 @@ Pooled connection reuse and resumable byte-range spool transfer unit tests (#786
 
 use std.spec.{describe, it, expect, step}
 use std.io_runtime.{file_exists, dir_remove_all}
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_read_regular_no_follow_bounded_bytes, file_atomic_write_bytes_durable}
 use std.common.crypto.sha256.{sha256_u8_hex}
 use std.nogc_sync_mut.package.resumable_stream.{
     TransferPoolConfig,
@@ -133,5 +133,22 @@ describe "Pooled and Resumable Byte-Range Streaming (#786)":
         expect(s.accept_range_chunk("bytes 10-{last_idx}/{total}", "\"e1\"", _slice(payload, 10, total)).unwrap()).to_equal(total)
         expect(s.finalize_verified(parent + "/out.spk").is_err()).to_equal(true)
         expect(file_exists(parent + "/out.spk")).to_equal(false)
+
+        dir_remove_all(parent)
+
+    it "replaces a stale spool on the first chunk and appends each later chunk":
+        step("the part file is always exactly the accepted prefix")
+        val parent = secure_temp_dir("/tmp", "pkg-resume-append-").unwrap()
+        val spool_dir = parent + "/spool"
+        val payload = _bytes("abcdefghijklmnopqrstuvwxyz")
+        val total = payload.len() as i64
+        var s = ResumableSpoolTransfer.begin_or_resume(spool_dir, "xfer-app", "https://packages.simple-lang.org", "/pkg.spk", total, sha256_u8_hex(payload), "\"e1\"").unwrap()
+        val part = spool_dir + "/xfer-app.part"
+        file_atomic_write_bytes_durable(part, _bytes("stale-bytes-from-an-earlier-run"))
+
+        s.accept_range_chunk("bytes 0-9/{total}", "\"e1\"", _slice(payload, 0, 10)).unwrap()
+        expect(file_read_regular_no_follow_bounded_bytes(part, 4096).unwrap()).to_equal(_slice(payload, 0, 10))
+        s.accept_range_chunk("bytes 10-19/{total}", "\"e1\"", _slice(payload, 10, 20)).unwrap()
+        expect(file_read_regular_no_follow_bounded_bytes(part, 4096).unwrap()).to_equal(_slice(payload, 0, 20))
 
         dir_remove_all(parent)

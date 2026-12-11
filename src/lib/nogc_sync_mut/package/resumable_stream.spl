@@ -9,11 +9,25 @@ use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow}
 use std.nogc_sync_mut.io.file_ops.{
     file_atomic_write,
     file_atomic_write_bytes_durable,
+    file_fsync,
     file_is_regular_no_follow,
     file_read_regular_no_follow_bounded_bytes
 }
+use std.nogc_sync_mut.io.file.{FileHandle}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.nogc_sync_mut.package.stream_archive.{read_file_exact_streaming}
+
+fn _append_chunk_durable(path: text, chunk: [u8]) -> bool:
+    if not file_is_regular_no_follow(path):
+        return false
+    match FileHandle.append(path):
+        case Ok(opened):
+            var handle = opened
+            val written = handle.write_all(chunk)
+            handle.close()
+            written.is_ok() and file_fsync(path)
+        case Err(_):
+            false
 
 @allow(primitive_api) # reason: explicit connection, chunk, total-byte, and retry bounds
 pub struct TransferPoolConfig:
@@ -322,10 +336,16 @@ pub class ResumableSpoolTransfer:
         val expected_chunk_len = (cr.end_inclusive - cr.start) + 1
         if (chunk_bytes.len() as i64) != expected_chunk_len:
             return Err("Short or oversized range chunk: header spans {expected_chunk_len} bytes, got {chunk_bytes.len()}")
+        # First chunk replaces any stale spool; later chunks append only their own bytes.
+        if self.buffer.len() == 0:
+            if not file_atomic_write_bytes_durable(self.part_path, chunk_bytes):
+                return Err("Failed to durably write partial spool file")
+        elif not _append_chunk_durable(self.part_path, chunk_bytes):
+            # Drop any torn tail so a retry appends at the checkpointed offset.
+            file_atomic_write_bytes_durable(self.part_path, self.buffer)
+            return Err("Failed to durably append partial spool file")
         for b in chunk_bytes:
             self.buffer.push(b)
-        if not file_atomic_write_bytes_durable(self.part_path, self.buffer):
-            return Err("Failed to durably write partial spool file")
         val new_recv = self.buffer.len() as i64
         self.checkpoint = ResumableTransferCheckpoint(
             origin: self.checkpoint.origin,
