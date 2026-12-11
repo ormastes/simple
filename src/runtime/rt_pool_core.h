@@ -24,6 +24,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define RT_POOL_NOINLINE __declspec(noinline)
+#define RT_POOL_UNLIKELY(condition) (condition)
+#else
+#define RT_POOL_NOINLINE __attribute__((noinline))
+#define RT_POOL_UNLIKELY(condition) __builtin_expect(!!(condition), 1)
+#endif
+
 static int rt_pool_clamp_worker_count(int64_t count) {
     if (count < 1) return 1;
     if (count > RT_POOL_MAX_WORKERS) return RT_POOL_MAX_WORKERS;

@@ -2207,7 +2207,7 @@ int64_t rt_pool_uses_work_stealing(void) {
 
 /* Kept out of line so the per-loop-back-edge rt_pool_safepoint call on a
  * non-worker thread is a TLS load and a return, with no stack frame. */
-static __attribute__((noinline)) int64_t pool_safepoint_yield_worker(void) {
+static RT_POOL_NOINLINE int64_t pool_safepoint_yield_worker(void) {
     rt_pool_mark_worker_blocked();
     int64_t spawned = rt_pool_maybe_spawn_compensation_worker();
 #ifdef SPL_THREAD_PTHREAD
@@ -2220,7 +2220,7 @@ static __attribute__((noinline)) int64_t pool_safepoint_yield_worker(void) {
 }
 
 int64_t rt_pool_safepoint(void) {
-    if (__builtin_expect(!g_pool_worker_tls, 1)) return 0;
+    if (RT_POOL_UNLIKELY(!g_pool_worker_tls)) return 0;
     return pool_safepoint_yield_worker();
 }
 

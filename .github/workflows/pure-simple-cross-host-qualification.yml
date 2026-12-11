@@ -316,9 +316,9 @@ jobs:
             exit 1
           fi
 
-          # Unsigned Mach-O __TEXT,__text and binary two-root bit-for-bit match
-          text_sha_a=$(otool -t "$ROOT_A/out/repro_payload" | shasum -a 256 | awk '{print $1}')
-          text_sha_b=$(otool -t "$ROOT_B/out/repro_payload" | shasum -a 256 | awk '{print $1}')
+          # Hash section contents, not otool's root-specific pathname header.
+          text_sha_a=$(otool -t "$ROOT_A/out/repro_payload" | sed '1d' | shasum -a 256 | awk '{print $1}')
+          text_sha_b=$(otool -t "$ROOT_B/out/repro_payload" | sed '1d' | shasum -a 256 | awk '{print $1}')
           [ "$text_sha_a" = "$text_sha_b" ] || {
             echo "FAIL: Mach-O __TEXT,__text SHA-256 diverged ($text_sha_a vs $text_sha_b)" >&2
             exit 1
@@ -542,9 +542,40 @@ jobs:
         run: |
           set -eu
           SIMPLE_BIN=""
+          SPEC_RUNNER=""
+          SPEC_RUNTIME=""
+          select_spec_runtime() {
+            candidate="$1"
+            [ -x "$candidate" ] || return 1
+            if "$candidate" run --help >/dev/null 2>&1; then
+              SPEC_RUNTIME="$candidate"
+              return 0
+            fi
+            return 1
+          }
+          select_simple_candidate() {
+            candidate="$1"
+            [ -x "$candidate" ] || return 1
+            if "$candidate" test --help >/dev/null 2>&1; then
+              SIMPLE_BIN="$candidate"
+              return 0
+            fi
+            return 1
+          }
+          build_spec_runner() {
+            candidate="$1"
+            [ -x "$candidate" ] || return 1
+            command -v cargo >/dev/null 2>&1 || return 1
+            cargo build --manifest-path src/compiler_rust/Cargo.toml --release --bin simple
+            runner_output="src/compiler_rust/target/release/simple"
+            if [ -x "$runner_output" ]; then
+              SPEC_RUNNER="$runner_output"
+              return 0
+            fi
+            return 1
+          }
           for cand in bin/simple src/compiler_rust/target/bootstrap/simple; do
-            if [ -x "$cand" ]; then
-              SIMPLE_BIN="$cand"
+            if select_simple_candidate "$cand"; then
               break
             fi
           done
@@ -559,36 +590,91 @@ jobs:
               if [ -n "$asset" ]; then
                 if gh release download "$tag" -R "$GITHUB_REPOSITORY" --pattern "$asset" -D "$dl_dir/dl" >/dev/null 2>&1; then
                   tar -xzf "$dl_dir/dl/$asset" -C "$dl_dir/ext" || continue
-                  cand=$(find "$dl_dir/ext" \( -path '*/bin/simple-runtime' -o -path '*/bin/simple' \) -type f | head -n 1 || true)
-                  if [ -n "$cand" ]; then
+                  cand_list="$dl_dir/ext/candidates.txt"
+                  find "$dl_dir/ext" \( -path '*/bin/simple-runtime' -o -path '*/bin/simple' \) -type f > "$cand_list" || true
+                  while IFS= read -r cand; do
+                    [ -n "$cand" ] || continue
                     chmod +x "$cand"
-                    SIMPLE_BIN="$cand"
-                    echo "Using RC SPK binary from $tag ($asset): $SIMPLE_BIN"
+                    if select_simple_candidate "$cand"; then
+                      echo "Using test-capable RC SPK binary from $tag ($asset): $SIMPLE_BIN"
+                      break
+                    fi
+                  done < "$cand_list"
+                  if [ -n "$SIMPLE_BIN" ]; then
                     break
                   fi
                 fi
               fi
             done
           fi
-          if [ -n "$SIMPLE_BIN" ]; then
+          if [ -z "$SIMPLE_BIN" ]; then
+            candidate_list="$RUNNER_TEMP/compiler-candidates.txt"
+            : > "$candidate_list"
+            for cand in bin/simple src/compiler_rust/target/bootstrap/simple; do
+              if [ -x "$cand" ]; then
+                printf '%s\n' "$cand" >> "$candidate_list"
+              fi
+            done
+            if [ -d "$dl_dir/ext" ]; then
+              find "$dl_dir/ext" \( -path '*/bin/simple-runtime' -o -path '*/bin/simple' \) -type f >> "$candidate_list" || true
+            fi
+            while IFS= read -r cand; do
+              [ -n "$cand" ] || continue
+              if build_spec_runner "$cand"; then
+                SIMPLE_BIN="$cand"
+                echo "Built standalone spec runner with $SIMPLE_BIN: $SPEC_RUNNER"
+                break
+              fi
+            done < "$candidate_list"
+          fi
+          if [ -z "$SIMPLE_BIN" ]; then
+            echo "FAIL: unsupported-compiler: no candidate supports 'test --help' and no candidate could build a standalone spec runner for ${{ matrix.target_triple }}" >&2
+            exit 1
+          fi
+          runtime_list="$RUNNER_TEMP/spec-runtime-candidates.txt"
+            : > "$runtime_list"
+            for cand in bin/simple src/compiler_rust/target/bootstrap/simple; do
+              if [ -x "$cand" ]; then
+                printf '%s\n' "$cand" >> "$runtime_list"
+              fi
+            done
+            if [ -n "${dl_dir:-}" ] && [ -d "$dl_dir/ext" ]; then
+              find "$dl_dir/ext" \( -path '*/bin/simple-runtime' -o -path '*/bin/simple' \) -type f >> "$runtime_list" || true
+            fi
+            while IFS= read -r cand; do
+              [ -n "$cand" ] || continue
+              if select_spec_runtime "$cand"; then
+                echo "Using run-capable spec executor: $SPEC_RUNTIME"
+                break
+              fi
+            done < "$runtime_list"
+            if [ -z "$SPEC_RUNTIME" ]; then
+              command -v cargo >/dev/null 2>&1
+              cargo build --manifest-path src/compiler_rust/Cargo.toml --release --bin simple
+              SPEC_RUNNER="src/compiler_rust/target/release/simple"
+              runtime_copy="$RUNNER_TEMP/spec-runtime/simple"
+              mkdir -p "$(dirname "$runtime_copy")"
+              cp src/compiler_rust/target/release/simple "$runtime_copy"
+              select_spec_runtime "$runtime_copy"
+            fi
+            if [ -z "$SPEC_RUNTIME" ]; then
+              echo "FAIL: no run-capable runtime exists for spec execution on ${{ matrix.target_triple }}" >&2
+              exit 1
+            fi
+            if [ -n "$SPEC_RUNNER" ]; then
+              if [ "$SPEC_RUNTIME" = "$SPEC_RUNNER" ] || [ "$SPEC_RUNNER" -ef "$SPEC_RUNTIME" ]; then
+                echo "FAIL: recursive spec invocation: runner and executor are identical ($SPEC_RUNNER)" >&2
+                exit 1
+              fi
+            fi
             export SIMPLE_LIB="$(pwd)/src"
             run_spec() {
               spec="$1"
-              set +e
-              spec_output=$("$SIMPLE_BIN" test "$spec" 2>&1)
-              spec_status=$?
-              set -e
-              if [ "$spec_status" -eq 0 ]; then
-                printf '%s\n' "$spec_output"
-                return 0
+              if [ -n "$SPEC_RUNNER" ]; then
+                SIMPLE_BINARY="$SPEC_RUNTIME" SIMPLE_RUNTIME="$SPEC_RUNTIME" "$SPEC_RUNNER" "$spec"
+              else
+                SIMPLE_BINARY="$SPEC_RUNTIME" SIMPLE_RUNTIME="$SPEC_RUNTIME" "$SIMPLE_BIN" test "$spec"
               fi
-              if [ "$spec_output" = "error: unknown command 'test'" ]; then
-                printf '%s\n' "$spec_output"
-                "$SIMPLE_BIN" run src/app/test_runner_new/main.spl "$spec"
-                return $?
-              fi
-              printf '%s\n' "$spec_output" >&2
-              return "$spec_status"
             }
             for spec in \
               test/01_unit/compiler/backend/runtime_owner_spec.spl \
@@ -662,17 +748,13 @@ jobs:
               }
               echo "PASS: macOS dyld init -> main -> fini with __mod_init_func/__mod_term_func and exit 42"
             fi
-            SIMPLE_SEED="$SIMPLE_BIN" SSPEC_SEED_LANE_WORK="$RUNNER_TEMP/sspec_lane" \
+            SIMPLE_SEED="$SPEC_RUNTIME" SSPEC_SEED_LANE_WORK="$RUNNER_TEMP/sspec_lane" \
               sh scripts/check/sspec-score-seed-lane.shs \
               test/03_system/runtime/pure_simple_runtime_owner_and_abi_spec.spl \
               test/03_system/runtime/pure_simple_startup_and_crt_spec.spl \
               test/03_system/app/bootstrap/genuine_shs_bootstrap_and_supervisor_spec.spl \
               test/03_system/runtime/pure_simple_dual_effect_and_perf_gate_spec.spl \
               test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl
-          else
-            echo "FAIL: required Simple compiler/evidence missing: no local binary or published RC SPK matched ${{ matrix.spk_pattern }} for ${{ matrix.target_triple }}" >&2
-            exit 1
-          fi
 
       - name: Run Pure-Simple SPipe specs (Windows MSVC)
         if: runner.os == 'Windows'
@@ -683,6 +765,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $simpleBin = $null
+          $runtimeCandidates = @()
           $dlRoot = Join-Path $env:RUNNER_TEMP 'rc_spk_win'
           $dlDir = Join-Path $dlRoot 'dl'
           $extDir = Join-Path $dlRoot 'ext'
@@ -699,13 +782,14 @@ jobs:
                   $spkPath = Join-Path $dlDir $asset
                   & tar.exe -xzf $spkPath -C $extDir
                   if ($LASTEXITCODE -eq 0) {
-                    $found = Get-ChildItem -Path $extDir -Recurse -File -Filter 'simple.exe' |
-                      Where-Object { $_.FullName -match '[\\/]bin[\\/]simple\.exe$' } |
-                      Select-Object -First 1
-                    if ($found) {
-                      $simpleBin = $found.FullName
-                      Write-Host "Using RC SPK $spkPath from $tag ($asset): $simpleBin"
-                      break
+                    $found = @(Get-ChildItem -Path $extDir -Recurse -File -Filter 'simple*.exe' |
+                      Where-Object { $_.FullName -match '[\\/]bin[\\/]simple(?:-runtime)?\.exe$' })
+                    foreach ($candidate in $found) {
+                      $runtimeCandidates += $candidate.FullName
+                      if (-not $simpleBin) {
+                        $simpleBin = $candidate.FullName
+                        Write-Host "Using RC SPK $spkPath from $tag ($asset): $simpleBin"
+                      }
                     }
                   }
                 }
@@ -715,6 +799,40 @@ jobs:
           if (-not $simpleBin) {
             throw "No published RC SPK matched ${{ matrix.spk_pattern }} with bin/simple.exe for ${{ matrix.target_triple }}"
           }
+          $specRuntime = $null
+          foreach ($candidate in $runtimeCandidates) {
+            & $candidate run --help *> $null
+            if ($LASTEXITCODE -eq 0) {
+              $specRuntime = $candidate
+              Write-Host "Using run-capable spec executor: $specRuntime"
+              break
+            }
+          }
+          if (-not $specRuntime) {
+            if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw "cargo is required to provision the spec runtime" }
+            cargo build --manifest-path src/compiler_rust/Cargo.toml --release --bin simple
+            if ($LASTEXITCODE -ne 0) { throw "Failed to build the spec runtime with cargo" }
+            $specRuntime = "src/compiler_rust/target/release/simple.exe"
+          }
+          $toolsTag = 'tools-1.0.0-rc.76.1'
+          $toolsAsset = 'simple-tools-1.0.0-rc.76.1-windows-x86_64-msvc.tar.gz'
+          $toolsDlDir = Join-Path $dlRoot 'tools-dl'
+          $toolsExtDir = Join-Path $dlRoot 'tools-ext'
+          New-Item -ItemType Directory -Force -Path $toolsDlDir, $toolsExtDir | Out-Null
+          & gh release download $toolsTag -R $env:GITHUB_REPOSITORY --pattern $toolsAsset -D $toolsDlDir
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download $toolsAsset from $toolsTag" }
+          & tar.exe -xzf (Join-Path $toolsDlDir $toolsAsset) -C $toolsExtDir
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract $toolsAsset" }
+          $runnerFile = Get-ChildItem -Path $toolsExtDir -Recurse -File -Filter 'simple_test_runner.exe' |
+            Where-Object { $_.FullName -match '[\\/]bin[\\/]simple_test_runner\.exe$' } |
+            Select-Object -First 1
+          if (-not $runnerFile) { throw "$toolsAsset does not contain bin/simple_test_runner.exe" }
+          $specRunner = $runnerFile.FullName
+          if ([IO.Path]::GetFullPath($specRuntime) -eq [IO.Path]::GetFullPath($specRunner)) {
+            throw "Recursive self-invocation: executor and spec runner are identical ($specRuntime)"
+          }
+          $env:SIMPLE_BINARY = $specRuntime
+          $env:SIMPLE_RUNTIME = $specRuntime
           $env:SIMPLE_LIB = "$PWD/src"
           $specs = @(
             'test/01_unit/compiler/backend/runtime_owner_spec.spl',
@@ -727,6 +845,6 @@ jobs:
             'test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl'
           )
           foreach ($spec in $specs) {
-            & $simpleBin test $spec
-            if ($LASTEXITCODE -ne 0) { throw "Spec failed: $spec" }
+            & $specRunner $spec
+            if ($LASTEXITCODE -ne 0) { throw "Spec failed: $spec (runner=$specRunner, executor=$specRuntime)" }
           }
