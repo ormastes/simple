@@ -1,0 +1,328 @@
+# R25 (plan section 4): the broker owner resolves sessions and serializes control; each session's
+# backend runs in its own worker PROCESS. IpcWorkerBackendV1 is the owner-side proxy: `launch`
+# spawns `<simple> run <worker_script> <root> <wdir> <owner_pid>` and every op is one request
+# record over file IPC in <root>/<daemon>/<sid>/worker/ (req-<n> written by the owner, rep-<n> by
+# the worker, both temp+rename). A worker that exits or stops answering yields worker_lost_error;
+# wrap in worker_isolated(..) so the owner marks that session alone Lost and never calls it again.
+# Lockless: one writer per file, atomic publish, sequence-numbered request records.
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
+use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1}
+use app.debug_broker.state.{record_encode, record_decode}
+use app.debug_broker.worker_proc.{worker_lost_error}
+use std.io_runtime.{process_spawn_async, process_is_running, process_kill, file_exists, file_delete, read_file_text, mkdir_p, thread_sleep, time_now_monotonic_ms, time_now_unix_micros}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.io_runtime.{getpid}
+use std.common.base_encoding.base64.{base64_encode, base64_decode}
+
+# --- request/reply record codec: one `key=base64(value)` per line ----------------------------
+pub fn worker_kv_encode(f: {text: text}) -> text:
+    var lines: [text] = []
+    for k in f.keys():
+        lines.push("{k}={base64_encode(f[k] ?? \"\")}")
+    lines.join("\n") + "\n"
+
+pub fn worker_kv_decode(raw: text) -> {text: text}:
+    var f: {text: text} = {}
+    for line in raw.split("\n"):
+        val i = line.index_of("=") ?? -1
+        if i <= 0:
+            continue
+        f[line.substring(0, i)] = base64_decode(line.substring(i + 1, line.byte_len()))
+    f
+
+fn id_fields(f: {text: text}, id: QualifiedSessionId) -> {text: text}:
+    var o = f
+    o["daemon"] = id.daemon.value
+    o["sid"] = id.sid
+    o["incarnation"] = "{id.incarnation}"
+    o
+
+# reason: incarnation is a host integer in the frozen id contract.
+@allow(primitive_api)
+pub fn worker_id_of(f: {text: text}) -> QualifiedSessionId:
+    QualifiedSessionId(daemon: DaemonName(value: f["daemon"] ?? ""), sid: f["sid"] ?? "",
+        incarnation: (f["incarnation"] ?? "0").to_int() ?? 0)
+
+fn obs_fields(r: Result<SessionObservationV1, text>) -> {text: text}:
+    var o: {text: text} = {}
+    match r:
+        case Err(e):
+            o["ok"] = "0"
+            o["err"] = e
+        case Ok(ob):
+            o["ok"] = "1"
+            val rf = record_encode(ob.record)
+            for k in rf.keys():
+                o["r." + k] = rf[k] ?? ""
+            o["stop_generation"] = "{ob.stop_generation}"
+            o["output_cursor"] = "{ob.output_cursor}"
+            o["observed_at"] = "{ob.observed_at}"
+            o["detail"] = ob.detail
+    o
+
+# reason: observation cursors/timestamps are i64 in the frozen backend contract.
+@allow(primitive_api)
+fn obs_from(f: {text: text}) -> Result<SessionObservationV1, text>:
+    if (f["ok"] ?? "0") != "1":
+        return Err(f["err"] ?? "worker reply carried no result")
+    var rf: {text: text} = {}
+    for k in f.keys():
+        if k.starts_with("r."):
+            rf[k.substring(2, k.byte_len())] = f[k] ?? ""
+    match record_decode(rf):
+        case Err(e): Err("worker reply record undecodable: {e}")
+        case Ok(rec):
+            Ok(SessionObservationV1(record: rec, stop_generation: (f["stop_generation"] ?? "0").to_int() ?? 0,
+                output_cursor: (f["output_cursor"] ?? "0").to_int() ?? 0,
+                observed_at: (f["observed_at"] ?? "0").to_int() ?? 0, detail: f["detail"] ?? ""))
+
+# --- worker side ------------------------------------------------------------------------------
+# reason: cursor params of the frozen backend contract are i64.
+@allow(primitive_api)
+fn worker_dispatch<B: BrokerBackendV1>(be: B, f: {text: text}) -> (B, {text: text}):
+    var b = be
+    val op = f["op"] ?? ""
+    val id = worker_id_of(f)
+    val core = f["core"] ?? ""
+    if op == "launch":
+        var spec: {text: text} = {}
+        for k in f.keys():
+            if k.starts_with("s."):
+                spec[k.substring(2, k.byte_len())] = f[k] ?? ""
+        val r = b.launch(spec, id)
+        return (b, obs_fields(r))
+    if op == "observe":
+        val r = b.observe(id, core)
+        return (b, obs_fields(r))
+    if op == "resume":
+        val r = b.resume(id, core, (f["step"] ?? "0") == "1")
+        return (b, obs_fields(r))
+    if op == "close":
+        val r = b.close(id, core)
+        return (b, obs_fields(r))
+    if op == "detach":
+        val r = b.detach(id, core)
+        return (b, obs_fields(r))
+    if op == "output_after":
+        var o: {text: text} = {}
+        o["ok"] = "1"
+        o["text"] = b.output_after(id, (f["after"] ?? "0").to_int() ?? 0, (f["max"] ?? "0").to_int() ?? 0)
+        return (b, o)
+    (b, obs_fields(Err("worker: unknown op '{op}'")))
+
+# Serve one session's requests until it is closed or the owner process is gone (the worker then
+# closes its session so the inferior does not outlive both). One request is outstanding at a
+# time: `req` is deleted BEFORE `rep` is published, so the owner's next `req` is never lost.
+# Returns the number of requests served.
+# reason: owner PID is a host integer.
+@allow(primitive_api)
+pub fn worker_serve_v1<B: BrokerBackendV1>(wdir: text, owner_pid: i64, backend: B) -> i64:
+    var be = backend
+    var served = 0
+    var idle = 0
+    var last_id: Option<QualifiedSessionId> = None
+    val req = "{wdir}/req"
+    while true:
+        if file_exists(req):
+            val f = worker_kv_decode(read_file_text(req))
+            val (nb, rep0) = worker_dispatch(be, f)
+            be = nb
+            var reply = rep0
+            reply["token"] = f["token"] ?? ""
+            file_delete(req)
+            if not file_atomic_write("{wdir}/rep", worker_kv_encode(reply)):
+                return served
+            served = served + 1
+            idle = 0
+            val op = f["op"] ?? ""
+            val ok = (reply["ok"] ?? "0") == "1"
+            if op == "launch" and ok:
+                last_id = Some(worker_id_of(f))
+            if op == "close" or (op == "launch" and not ok):
+                return served
+        else:
+            idle = idle + 1
+            if idle % 200 == 0 and owner_pid > 0 and not process_is_running(owner_pid):
+                match last_id:
+                    case Some(id):
+                        val _c = be.close(id, "")
+                    case None: ()
+                return served
+            thread_sleep(if idle < 100: 1 else: 5)
+    served
+
+# --- owner side -------------------------------------------------------------------------------
+pub class IpcWorkerBackendV1:
+    root: text
+    simple_bin: text
+    worker_script: text
+    ids: [QualifiedSessionId] = []
+    pids: [i64] = []
+    # A closed session keeps its final observation here: its worker has exited, and later
+    # observe/close/detach answer from this record instead of reporting a lost worker.
+    closed_ids: [QualifiedSessionId] = []
+    closed_obs: [SessionObservationV1] = []
+
+# reason: owner PID is a host integer.
+@allow(primitive_api)
+pub fn ipc_workers(root: text, simple_bin: text, worker_script: text) -> IpcWorkerBackendV1:
+    IpcWorkerBackendV1(root: root, simple_bin: simple_bin, worker_script: worker_script, ids: [], pids: [], closed_ids: [], closed_obs: [])
+
+fn same_session(a: QualifiedSessionId, b: QualifiedSessionId) -> bool:
+    a.daemon.value == b.daemon.value and a.sid == b.sid and a.incarnation == b.incarnation
+
+# reason: OS PIDs are host integers.
+@allow(primitive_api)
+pub fn ipc_worker_pid(be: IpcWorkerBackendV1, id: QualifiedSessionId) -> i64:
+    var i = 0
+    while i < be.ids.len():
+        if same_session(be.ids[i], id):
+            return be.pids[i]
+        i = i + 1
+    0
+
+pub fn ipc_worker_dir(root: text, id: QualifiedSessionId) -> text:
+    "{root}/{id.daemon.value}/{id.sid}/worker"
+
+# Worker startup interprets the backend modules; later ops only wait on a live worker.
+val LAUNCH_TIMEOUT_MS: i64 = 300000
+val OP_TIMEOUT_MS: i64 = 60000
+
+# One request/reply round trip, matched by token (a stale reply from a timed-out request is
+# dropped). Lost when the worker exits without answering or does not answer in time.
+# reason: OS PIDs and deadlines are host integers.
+@allow(primitive_api)
+fn round_trip(wdir: text, pid: i64, req: {text: text}, timeout_ms: i64, sid: text) -> Result<{text: text}, text>:
+    val rep = "{wdir}/rep"
+    if file_exists(rep):
+        file_delete(rep)
+    val token = "{time_now_unix_micros()}"
+    var r = req
+    r["token"] = token
+    if not file_atomic_write("{wdir}/req", worker_kv_encode(r)):
+        return Err(worker_lost_error("cannot write a request for the worker of {sid}"))
+    val deadline = time_now_monotonic_ms() + timeout_ms
+    var polls = 0
+    while true:
+        if file_exists(rep):
+            val f = worker_kv_decode(read_file_text(rep))
+            file_delete(rep)
+            if (f["token"] ?? "") == token:
+                return Ok(f)
+        elif not process_is_running(pid):
+            if not file_exists(rep):
+                return Err(worker_lost_error("worker process {pid} for {sid} exited"))
+        elif time_now_monotonic_ms() > deadline:
+            val _k = process_kill(pid)
+            return Err(worker_lost_error("worker process {pid} for {sid} did not answer within {timeout_ms} ms"))
+        polls = polls + 1
+        thread_sleep(if polls < 200: 1 else: 5)
+    Err(worker_lost_error("unreachable"))
+
+# reason: OS PIDs are host integers.
+@allow(primitive_api)
+fn call_worker(be: IpcWorkerBackendV1, id: QualifiedSessionId, req: {text: text}) -> Result<{text: text}, text>:
+    val pid = ipc_worker_pid(be, id)
+    if pid <= 0:
+        return Err(worker_lost_error("no worker process for {id.sid}"))
+    if not process_is_running(pid):
+        return Err(worker_lost_error("worker process {pid} for {id.sid} exited"))
+    round_trip(ipc_worker_dir(be.root, id), pid, id_fields(req, id), OP_TIMEOUT_MS, id.sid)
+
+fn closed_obs_of(be: IpcWorkerBackendV1, id: QualifiedSessionId) -> Option<SessionObservationV1>:
+    var i = 0
+    while i < be.closed_ids.len():
+        if same_session(be.closed_ids[i], id):
+            return Some(be.closed_obs[i])
+        i = i + 1
+    None
+
+fn obs_call(be: IpcWorkerBackendV1, id: QualifiedSessionId, req: {text: text}) -> Result<SessionObservationV1, text>:
+    if ipc_worker_pid(be, id) <= 0:
+        match closed_obs_of(be, id):
+            case Some(o): return Ok(o)
+            case None: ()
+    match call_worker(be, id, req):
+        case Err(e): Err(e)
+        case Ok(f): obs_from(f)
+
+fn op_req(op: text, core: text) -> {text: text}:
+    var r: {text: text} = {}
+    r["op"] = op
+    r["core"] = core
+    r
+
+impl IpcWorkerBackendV1:
+    me fn forget(id: QualifiedSessionId):
+        var keep_ids: [QualifiedSessionId] = []
+        var keep_pids: [i64] = []
+        var i = 0
+        while i < self.ids.len():
+            if not same_session(self.ids[i], id):
+                keep_ids.push(self.ids[i])
+                keep_pids.push(self.pids[i])
+            i = i + 1
+        self.ids = keep_ids
+        self.pids = keep_pids
+
+impl BrokerBackendV1 for IpcWorkerBackendV1:
+    me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
+        val wdir = ipc_worker_dir(self.root, id)
+        if not mkdir_p(wdir):
+            return Err("cannot create worker dir {wdir}")
+        var req = op_req("launch", "")
+        for k in spec.keys():
+            req["s." + k] = spec[k] ?? ""
+        req["token"] = "launch"
+        # The launch request is published before the worker starts, so it is its first read.
+        if not file_atomic_write("{wdir}/req", worker_kv_encode(id_fields(req, id))):
+            return Err("cannot write the launch request for {id.sid}")
+        val pid = process_spawn_async(self.simple_bin, ["run", self.worker_script, self.root, wdir, "{getpid()}"])
+        if pid <= 0:
+            file_delete("{wdir}/req")
+            return Err("could not spawn a worker process for {id.sid}")
+        val rep = "{wdir}/rep"
+        val deadline = time_now_monotonic_ms() + LAUNCH_TIMEOUT_MS
+        while not file_exists(rep):
+            if not process_is_running(pid):
+                if file_exists(rep):
+                    break
+                return Err("worker process {pid} for {id.sid} exited before answering launch")
+            if time_now_monotonic_ms() > deadline:
+                val _k = process_kill(pid)
+                return Err("worker process {pid} for {id.sid} did not answer launch within {LAUNCH_TIMEOUT_MS} ms")
+            thread_sleep(5)
+        val f = worker_kv_decode(read_file_text(rep))
+        file_delete(rep)
+        val r = obs_from(f)
+        if r.is_ok() and closed_obs_of(self, id).is_none():
+            self.ids.push(id)
+            self.pids.push(pid)
+        r
+    me fn observe(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        obs_call(self, id, op_req("observe", core))
+    me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
+        var r = op_req("resume", core)
+        r["step"] = if step: "1" else: "0"
+        obs_call(self, id, r)
+    me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        val r = obs_call(self, id, op_req("close", core))
+        if r.is_ok() and closed_obs_of(self, id).is_none():
+            self.forget(id)
+            match r:
+                case Ok(o):
+                    self.closed_ids.push(id)
+                    self.closed_obs.push(o)
+                case Err(_): ()
+        r
+    me fn detach(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        obs_call(self, id, op_req("detach", core))
+    # reason: frozen BrokerBackendV1 contract (design section 8) fixes i64 cursor params.
+    @allow(primitive_api)
+    fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
+        var r = op_req("output_after", "")
+        r["after"] = "{after}"
+        r["max"] = "{max}"
+        match call_worker(self, id, r):
+            case Ok(f): f["text"] ?? ""
+            case Err(_): ""

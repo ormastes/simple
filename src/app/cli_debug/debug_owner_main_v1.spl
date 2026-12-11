@@ -1,22 +1,32 @@
 # Broker owner process entry:
-#   `<simple> run src/app/cli_debug/debug_owner_main_v1.spl <root> <daemon> [--kind=debug|t32] [--lane=file|socket]`.
+#   `<simple> run src/app/cli_debug/debug_owner_main_v1.spl <root> <daemon> [--kind=debug|t32] [--lane=file|socket] [--worker=proc|inproc]`.
 # Spawned detached by `simple debug --bg` (kind debug) and `simple t32 --daemon <d> sessions
 # open` (kind t32) through app.debug_broker.spawn.broker_ensure_owner_kind; never started by
 # help, doctor, bundle inspect or an ordinary run. The kind selects the backend.
-use std.io_runtime.{get_args}
+# R25: kind debug runs each session's DebugServiceBackendV1 in its own worker process by
+# default (debug_worker_main_v1.spl); `--worker=inproc` keeps it in the owner. Kind t32 is
+# already isolated per command: every TRACE32 remote op is a child process whose death is
+# classified as worker-lost (app.mcp_t32.worker_port_live), so it keeps the in-owner port.
+use std.io_runtime.{get_args, env_get}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
 use app.debug_broker.owner_loop.{broker_owner_serve_lane, owner_main_args_v1}
 use app.cli_debug.debug_broker_adapter_v1.{debug_service_backend_at_v1}
+use app.cli_debug.debug_owner_backend_v1.{debug_owner_worker_backend_v1, debug_worker_script_for}
 use app.mcp_t32.worker_port_live.{t32_worker_backend_live}
 use app.debug_broker.worker_proc.{worker_isolated}
 
 fn main():
-    match owner_main_args_v1(get_args()):
+    val args = get_args()
+    match owner_main_args_v1(args):
         case Err(e):
             print e
         case Ok(a):
             if a.kind == "t32":
                 broker_owner_serve_lane(a.root, a.daemon, a.kind, a.lane, worker_isolated(t32_worker_backend_live()))
-            else:
+            elif a.worker == "inproc" or (env_get("SIMPLE_DEBUG_WORKER") ?? "") == "inproc":
                 broker_owner_serve_lane(a.root, a.daemon, a.kind, a.lane, worker_isolated(debug_service_backend_at_v1(a.root)))
+            else:
+                broker_owner_serve_lane(a.root, a.daemon, a.kind, a.lane,
+                    debug_owner_worker_backend_v1(a.root, self_exe_path() ?? "bin/simple", debug_worker_script_for(args)))
 
 main()

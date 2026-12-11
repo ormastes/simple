@@ -1,0 +1,36 @@
+# R25: backend selection for the `debug` broker owner. Default: one worker PROCESS per session
+# running DebugServiceBackendV1 (debug_worker_main_v1.spl), so a backend crash loses only that
+# session. `--worker=inproc` on the owner argv (launcher env SIMPLE_DEBUG_WORKER=inproc) keeps
+# the backend inside the owner as a fallback.
+use std.io_runtime.{file_exists}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use app.debug_broker.worker_proc.{WorkerIsolatedBackendV1, worker_isolated}
+use app.debug_broker.worker_ipc.{IpcWorkerBackendV1, ipc_workers}
+
+pub val DEBUG_WORKER_SCRIPT_REL: text = "src/app/cli_debug/debug_worker_main_v1.spl"
+val OWNER_SCRIPT_NAME: text = "debug_owner_main_v1.spl"
+
+# The worker script beside the running owner script (from the owner's argv), else the nearest
+# ancestor of the simple binary that holds it (as owner_script_for_exe), else cwd-relative.
+pub fn debug_worker_script_for(owner_argv: [text]) -> text:
+    for a in owner_argv:
+        val p = a.replace("\\", "/")
+        if p.ends_with(OWNER_SCRIPT_NAME):
+            val cand = p.substring(0, p.byte_len() - OWNER_SCRIPT_NAME.byte_len()) + "debug_worker_main_v1.spl"
+            if file_exists(cand):
+                return cand
+    var dir = (self_exe_path() ?? "").replace("\\", "/")
+    var depth = 0
+    while depth < 6:
+        val i = dir.last_index_of("/")
+        if i < 0:
+            break
+        dir = dir.substring(0, i)
+        val cand = "{dir}/{DEBUG_WORKER_SCRIPT_REL}"
+        if file_exists(cand):
+            return cand
+        depth = depth + 1
+    DEBUG_WORKER_SCRIPT_REL
+
+pub fn debug_owner_worker_backend_v1(root: text, simple_bin: text, worker_script: text) -> WorkerIsolatedBackendV1<IpcWorkerBackendV1>:
+    worker_isolated(ipc_workers(root, simple_bin, worker_script))
