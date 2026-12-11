@@ -11,7 +11,7 @@ Run `src/compiler_rust/target/bootstrap/simple test test/03_system/app/bootstrap
 Verifies Phase 1 trust anchoring, plan convergence, two-root fixed-point rules, SOSIX process-tree reaping receipts, `pure_simple_cli_v1`, and clean-room interpreter prohibition contracts in-process; live multi-stage self-host rebuilds remain gated on full bootstrap runners.
 
 ## Verification guidance and troubleshooting
-Inspect `src/lib/common/rt_hal/migration/bootstrap_shs_contract_v1.spl`, `src/lib/nogc_async_mut/sosix/process_session_v1.spl`, and `src/app/bootstrap_builder/pure_simple_cli_v1.spl`.
+Inspect `src/lib/common/rt_hal/migration/bootstrap_shs_contract_v1.spl`, `src/lib/nogc_async_mut/sosix/process_session_v1.spl`, `src/app/bootstrap_builder/session_supervisor_v1.spl`, and `src/app/bootstrap_builder/pure_simple_cli_v1.spl`.
 """
 # Lifecycle: doc/01_research/local/pure_simple_runtime_startup_bootstrap.md ; doc/03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md ; doc/04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon_v1.md ; doc/05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md
 # @manual_section: primary
@@ -19,6 +19,14 @@ Inspect `src/lib/common/rt_hal/migration/bootstrap_shs_contract_v1.spl`, `src/li
 use std.spec.{describe, it, expect}
 use std.spec.step
 use app.bootstrap_builder.pure_simple_cli_v1.{run_pure_simple_bootstrap_cli_v1}
+use app.bootstrap_builder.session_supervisor_v1.{
+    validate_bootstrap_session_contract_v1,
+    validate_bootstrap_session_with_sid_v1,
+    build_supervisor_plan_v1,
+    enforce_output_byte_limit_v1,
+    check_whole_tree_rss_limit_v1,
+    verify_exit_code_propagation_v1
+}
 use std.common.rt_hal.migration.bootstrap_shs_contract_v1.{
     Phase1LauncherKindV1, Phase1SeedManifestV1, BootstrapPlanRequestV1,
     verify_phase1_seed_trust_v1, plan_bootstrap_phases_v1,
@@ -100,6 +108,19 @@ fn step_verify_sosix_supervisor_and_clean_room_audit() -> text:
         case Err(e): if e.contains("FORBIDDEN_INTERPRETER_POST_PHASE1"): "FORBIDDEN_INTERPRETER_POST_PHASE1" else: e
     "lin_verdict={lin_rcpt.verdict};lin_reaped={lin_rcpt.reaped_count};win_backend={win_survivor.backend};win_reason={win_survivor.reason};clean_tree={clean_tree};dirty_tree={dirty_tree};cli_dirty={cli_dirty}"
 
+# @step: Verify bootstrap-session-exec.c contract parity, output/RSS enforcement, and pure_simple_cli_v1 authority/hello plans
+fn step_verify_session_supervisor_parity_and_cli_plans() -> text:
+    val missing_c = validate_bootstrap_session_contract_v1("", "relative/path")
+    val bad_sid = validate_bootstrap_session_with_sid_v1("777", "/tmp/bootstrap-session-exec", 888)
+    val sup_plan = build_supervisor_plan_v1("linux", "777", "/tmp/bootstrap-session-exec", 5000, 64, 262144, "bin/simple", ["--version"]).unwrap()
+    val out_over = enforce_output_byte_limit_v1(sup_plan.policy, 128, "payload")
+    val rss_over = check_whole_tree_rss_limit_v1(sup_plan.policy, 524288)
+    val prop_37 = verify_exit_code_propagation_v1(sup_plan.policy, 37)
+    val cli_sup = run_pure_simple_bootstrap_cli_v1(["--supervise-validate", "--os=linux", "--session-id=777", "--session-exec=/tmp/bootstrap-session-exec", "--actual-sid=777"]).unwrap()
+    val cli_auth = run_pure_simple_bootstrap_cli_v1(["--authority-plan", "--product=all"]).unwrap()
+    val cli_hello = run_pure_simple_bootstrap_cli_v1(["--hello-sanity-plan", "--target=aarch64-unknown-linux-gnu", "--backend=llvm"]).unwrap()
+    "missing_rc={missing_c.exit_code};sid_rc={bad_sid.exit_code};out_reason={out_over.diagnostic};rss_rc={rss_over.exit_code};prop_rc={prop_37.exit_code};cli_sup_ok={cli_sup.contains(\"SUPERVISE_PLAN|status=VALID\")};cli_auth_ok={cli_auth.contains(\"AUTHORITY_PLAN|status=CLEAN\")};cli_hello_ok={cli_hello.contains(\"HELLO_SANITY_PLAN|status=READY\")}"
+
 describe "Genuine SHS Bootstrap, Seed Trust Anchor and SOSIX Supervisor":
 
     it "enforces external seed trust verification, Phase 1 plan parity, and same-config two-root fixed point":
@@ -129,3 +150,18 @@ describe "Genuine SHS Bootstrap, Seed Trust Anchor and SOSIX Supervisor":
         expect(out).to_contain("clean_tree=PROCESS_TREE_CLEAN") # oracle: pure-Simple & shs process tree passes audit
         expect(out).to_contain("dirty_tree=FORBIDDEN_INTERPRETER_POST_PHASE1") # oracle: python3 launch post-Phase-1 fails audit
         expect(out).to_contain("cli_dirty=FORBIDDEN_INTERPRETER_POST_PHASE1") # oracle: bootstrap CLI audit rejects sh -c
+
+    it "enforces session contract parity, output/RSS limits, and CLI authority/hello sanity plans":
+        # @req REQ-PRSB-009
+        # @req REQ-PRSB-010
+        # @capture(exec): bootstrap-session-exec.c contract exit 125 parity, output/RSS caps, and CLI supervisor/authority/hello plans
+        step("Validate missing/unexpected session contracts, output and whole-tree RSS limits, exact exit-code 37 propagation, and pure_simple_cli_v1 --supervise-validate/--authority-plan/--hello-sanity-plan")
+        val out = step_verify_session_supervisor_parity_and_cli_plans()
+        expect(out).to_contain("missing_rc=125") # oracle: missing session contract exits 125 matching bootstrap-session-exec.c
+        expect(out).to_contain("sid_rc=125") # oracle: mismatched SID exits 125 matching bootstrap-session-exec.c
+        expect(out).to_contain("out_reason=OUTPUT_EXCEEDED_BUDGET") # oracle: output byte cap violation is rejected
+        expect(out).to_contain("rss_rc=137") # oracle: whole-tree RSS cap violation returns 137
+        expect(out).to_contain("prop_rc=37") # oracle: non-zero child exit code 37 propagates intact
+        expect(out).to_contain("cli_sup_ok=true") # oracle: pure_simple_cli_v1 --supervise-validate emits VALID plan
+        expect(out).to_contain("cli_auth_ok=true") # oracle: pure_simple_cli_v1 --authority-plan emits CLEAN plan
+        expect(out).to_contain("cli_hello_ok=true") # oracle: pure_simple_cli_v1 --hello-sanity-plan emits READY plan

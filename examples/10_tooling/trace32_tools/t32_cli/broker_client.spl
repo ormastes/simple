@@ -3,7 +3,8 @@
 # T32 CLI broker client: `simple t32 --session <daemon>/t<sid> ...` is forwarded to the
 # daemon's T32 worker backend (worker_backend.spl) through the file-IPC transport.
 # design: doc/05_design/app/t32_session_worker/design.md section 6.
-use std.io_runtime.{getpid, time_now_unix_micros, env_get_or, file_exists, file_read, file_write, mkdir_p}
+use std.io_runtime.{getpid, time_now_unix_micros, env_get_or, file_exists, file_read, file_delete, mkdir_p}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
 use std.daemon_sdk.types.{DaemonConfig}
 use std.daemon_sdk.lock.{is_daemon_running}
@@ -99,9 +100,20 @@ pub fn t32_open_args_path(root: text, qid: text) -> text:
     val key = qid.replace("/", "_")
     root + "/t32_open/" + key + ".args"
 
-fn quote_arg(a: text) -> text:
+# Double-quote an argument for a shell-pasteable hint; embedded `\` and `"` are escaped.
+pub fn t32_quote_arg(a: text) -> text:
     val q = "\""
-    if a == "" or a.contains(" ") or a.contains("\t"): q + a + q else: a
+    val bs = "\\"
+    if a == "" or a.contains(" ") or a.contains("\t") or a.contains(q) or a.contains(bs):
+        return q + a.replace(bs, bs + bs).replace(q, bs + q) + q
+    a
+
+# A5: a closed session's recorded open args are deleted (only after a successful close).
+pub fn t32_open_args_forget(root: text, qid: text, args: [text], r: BrokerReplyV1) -> bool:
+    if not (args.len() >= 2 and args[0] == "sessions" and args[1] == "close" and is_ok(r.status)):
+        return false
+    val p = t32_open_args_path(root, qid)
+    if file_exists(p): file_delete(p) else: false
 
 # Like t32_hint, but with the session's recorded open payload (launch_payload_encode of
 # host/port/name/arch) the OwnerLost reopen is an executable `sessions open` command.
@@ -112,7 +124,7 @@ pub fn t32_hint_with_open(hint: text, open_payload: text) -> text:
     val a = launch_payload_decode(open_payload)
     if a.len() != 4:
         return generic
-    val args = "{quote_arg(a[0])} {quote_arg(a[1])} {quote_arg(a[2])} {quote_arg(a[3])}"
+    val args = "{t32_quote_arg(a[0])} {t32_quote_arg(a[1])} {t32_quote_arg(a[2])} {t32_quote_arg(a[3])}"
     generic.replace("<host> <port> <name> <arch>", args)
 
 fn stored_open_payload(root: text, qid: text) -> text:
@@ -255,7 +267,10 @@ pub fn t32_broker_exec(qualified: text, args: [text], core: text) -> (text, i64)
     val req = match t32_broker_request(op, qualified, inc, core, stop_gen, fresh_id(op)):
         Err(e): return ("error: {e}", 1)
         Ok(rq): rq
-    t32_broker_render_with_open(call_checked(cfg, req, daemon, inc), stored_open_payload(registry_root(), qualified))
+    val final = call_checked(cfg, req, daemon, inc)
+    val open_payload = stored_open_payload(registry_root(), qualified)
+    val _forgot = t32_open_args_forget(registry_root(), qualified, args, final)
+    t32_broker_render_with_open(final, open_payload)
 
 pub fn t32_broker_run(qualified: text, args: [text], core: text) -> i64:
     val shown = t32_broker_exec(qualified, args, core)
@@ -306,7 +321,7 @@ pub fn t32_broker_open(daemon: text, args: [text], core: text) -> (text, i64):
                 val _pub = task_selection_publish(root, qualified_id_format(rec.id))
                 # A5: remember the probe target so a later OwnerLost names an executable reopen.
                 val _dir = mkdir_p(root + "/t32_open")
-                val _saved = file_write(t32_open_args_path(root, qualified_id_format(rec.id)), payload)
+                val _saved = file_atomic_write(t32_open_args_path(root, qualified_id_format(rec.id)), payload)
             None: ()
     t32_broker_launch_render(reply)
 
@@ -316,5 +331,5 @@ pub fn t32_broker_open_run(daemon: text, args: [text], core: text) -> i64:
     shown.1
 
 export t32_hint, t32_pick_op_core, t32_broker_target, t32_broker_op_for, t32_broker_request, t32_broker_render, t32_broker_run, t32_broker_exec
-export t32_hint_with_open, t32_open_args_path, t32_broker_render_with_open
+export t32_hint_with_open, t32_open_args_path, t32_quote_arg, t32_open_args_forget, t32_broker_render_with_open
 export t32_owner_gate, t32_after_call, t32_open_after_call, t32_broker_is_open, t32_broker_launch_payload, t32_broker_launch_render, t32_broker_open, t32_broker_open_run

@@ -1,634 +1,192 @@
 # AST Statement Conversion
 #
-# Converts parse tree (CST) statements to interpreter AST.
-# Handles statements, patterns, and structural definitions.
+# Converts std.common.parser (parser_pure) statements to the interpreter AST.
+#
+# Interpreter statements parser_pure cannot produce (loop, with, continue,
+# pass, impl/trait, statement-form if/match, match guards, typed or defaulted
+# parameters, import aliases) have no source variant here.
 
-import parser.treesitter.{Tree, Node}
-import app.interpreter.ast_types.*
-import app.interpreter.ast_convert_pattern.{convert_pattern, convert_struct_pattern, convert_field_pattern, convert_enum_pattern}
-import app.interpreter.ast_convert_expr.convert_expression
+use std.common.parser.ast.{Stmt, Expr, TypeExpr, LetKind}
+use app.interpreter.ast_types.{Statement, LetBinding, Block, Param, StructField, EnumVariant, Import, ast_pattern_identifier}
+use app.interpreter.ast_convert_expr.convert_expression
 
 # =============================================================================
-# Internal Conversion Helpers - Statements
+# Statement Conversion
 # =============================================================================
 
-fn convert_import(tree: &Tree, node: Node) -> Result<Import, String>:
-    var path = ""
-    var names: Array<String> = []
-    var alias: Option<String> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "module_path":
-                        path = child.text.clone()
-                    case "import_names":
-                        names = parse_import_names(tree, child)
-                    case "import_alias":
-                        alias = Some(child.text.clone())
-                    case _("uncovered variants need no action"): pass
-            case None: pass
-
-    return Ok(Import {
+pub fn convert_import(path: text, names: [text]) -> Import:
+    return Import {
         path: path,
         names: names,
-        alias: alias
-    })
+        alias: None
+    }
 
-fn parse_import_names(tree: &Tree, node: Node) -> Array<String>:
-    var names: Array<String> = []
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                if child.kind == "identifier":
-                    names.push(child.text.clone())
-            case None: pass
-    return names
+pub fn convert_statement(stmt: Stmt) -> Result<Statement, String>:
+    match stmt:
+        case Stmt.Expr(e):
+            match convert_expression(e):
+                case Ok(x): return Ok(Statement.Expression(x))
+                case Err(err): return Err(err)
+        case Stmt.Let(kind, name, type_expr, value):
+            return convert_let_statement(kind, name, type_expr, value)
+        case Stmt.Assign(name, _):
+            return Err("unsupported by interpreter AST: assignment to {name}")
+        case Stmt.Return(value):
+            return convert_return_statement(value)
+        case Stmt.While(cond, body):
+            return convert_while_statement(cond, body)
+        case Stmt.For(var_name, iterable, body):
+            return convert_for_statement(var_name, iterable, body)
+        case Stmt.Function(name, params, return_type, body):
+            return convert_function_def(name, params, return_type, body)
+        case Stmt.Struct(name, fields):
+            return convert_struct_def(name, fields)
+        case Stmt.Enum(name, variants):
+            return convert_enum_def(name, variants)
+        case Stmt.Import(path, _):
+            return Err("import of {path} is module-level; convert it with tree_to_module")
+        case Stmt.Export(names):
+            return Ok(Statement.Export { names: names })
+        case Stmt.ExportUseStmt(_, _):
+            return Err("unsupported by interpreter AST: export use / glob re-export")
 
-fn convert_statement(tree: &Tree, node: Node) -> Result<Statement, String>:
-    match node.kind:
-        case "let_statement" | "val_statement":
-            return convert_let_statement(tree, node)
-        case "var_statement":
-            return convert_var_statement(tree, node)
-        case "return_statement":
-            return convert_return_statement(tree, node)
-        case "if_statement":
-            return convert_if_statement(tree, node)
-        case "match_statement":
-            return convert_match_statement(tree, node)
-        case "for_statement":
-            return convert_for_statement(tree, node)
-        case "while_statement":
-            return convert_while_statement(tree, node)
-        case "loop_statement":
-            return convert_loop_statement(tree, node)
-        case "with_statement":
-            return convert_with_statement(tree, node)
-        case "break_statement":
-            return Ok(Statement.Break)
-        case "continue_statement":
-            return Ok(Statement.Continue)
-        case "pass_statement":
-            return Ok(Statement.Pass)
-        case "function_def":
-            return convert_function_def(tree, node)
-        case "struct_def":
-            return convert_struct_def(tree, node)
-        case "enum_def":
-            return convert_enum_def(tree, node)
-        case "impl_def":
-            return convert_impl_def(tree, node)
-        case "expression_statement":
-            # Import expression converter from ast_convert_expr module
-            for child_id in tree.children(node):
-                match tree.get_node(child_id):
-                    case Some(child):
-                        match convert_expression(tree, child):
-                            case Ok(expr): return Ok(Statement.Expression(expr))
-                            case Err(e): return Err(e)
-                    case None: pass
-            return Err("Empty expression statement")
-        case _("uncovered variants use the default handling"):
-            # Try as expression
-            match convert_expression(tree, node):
-                case Ok(expr): return Ok(Statement.Expression(expr))
-                case Err(e): return Err("Unknown statement kind: {node.kind}")
-
-fn convert_let_statement(tree: &Tree, node: Node) -> Result<Statement, String>:
-    var name = ""
-    var type_annotation: Option<String> = None
-    var value: Option<Expr> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "identifier":
-                        name = child.text.clone()
-                    case "type_annotation":
-                        type_annotation = Some(child.text.clone())
-                    case _("uncovered variants use the default handling"):
-                        match convert_expression(tree, child):
-                            case Ok(expr): value = Some(expr)
-                            case Err(_): pass
-            case None: pass
-
-    match value:
-        case Some(v):
+pub fn convert_let_statement(kind: LetKind, name: text, type_expr: Option<TypeExpr>, value: Expr) -> Result<Statement, String>:
+    val mutable = match kind:
+        case LetKind.Val: false
+        case LetKind.Var: true
+    var annotation: Option<String> = None
+    match type_expr:
+        case Some(t): annotation = Some(type_expr_text(t))
+        case None: pass
+    match convert_expression(value):
+        case Ok(v):
             return Ok(Statement.Let(LetBinding {
                 name: name,
-                type_annotation: type_annotation,
+                type_annotation: annotation,
                 value: v,
-                mutable: false
+                mutable: mutable
             }))
-        case None:
-            return Err("Let statement missing value")
+        case Err(err):
+            return Err(err)
 
-fn convert_var_statement(tree: &Tree, node: Node) -> Result<Statement, String>:
-    var name = ""
-    var type_annotation: Option<String> = None
-    var value: Option<Expr> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "identifier":
-                        name = child.text.clone()
-                    case "type_annotation":
-                        type_annotation = Some(child.text.clone())
-                    case _("uncovered variants use the default handling"):
-                        match convert_expression(tree, child):
-                            case Ok(expr): value = Some(expr)
-                            case Err(_): pass
-            case None: pass
-
+pub fn convert_return_statement(value: Option<Expr>) -> Result<Statement, String>:
     match value:
         case Some(v):
-            return Ok(Statement.Let(LetBinding {
-                name: name,
-                type_annotation: type_annotation,
-                value: v,
-                mutable: true
-            }))
+            match convert_expression(v):
+                case Ok(e): return Ok(Statement.Return(Some(e)))
+                case Err(err): return Err(err)
         case None:
-            return Err("Var statement missing value")
+            return Ok(Statement.Return(None))
 
-fn convert_return_statement(tree: &Tree, node: Node) -> Result<Statement, String>:
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match convert_expression(tree, child):
-                    case Ok(expr): return Ok(Statement.Return(Some(expr)))
-                    case Err(_): pass
-            case None: pass
+pub fn convert_while_statement(cond: Expr, body: [Stmt]) -> Result<Statement, String>:
+    val c = match convert_expression(cond):
+        case Ok(x): x
+        case Err(err): return Err(err)
+    match convert_block(body):
+        case Ok(b): return Ok(Statement.While { cond: c, body: b })
+        case Err(err): return Err(err)
 
-    return Ok(Statement.Return(None))
-
-fn convert_if_statement(tree: &Tree, node: Node) -> Result<Statement, String>:
-    var cond: Option<Expr> = None
-    var then_block: Option<Block> = None
-    var else_block: Option<Block> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "condition":
-                        match convert_expression(tree, child):
-                            case Ok(expr): cond = Some(expr)
-                            case Err(_): pass
-                    case "then_block" | "block":
-                        if cond.is_some() and then_block.is_none():
-                            match convert_block(tree, child):
-                                case Ok(blk): then_block = Some(blk)
-                                case Err(_): pass
-                    case "else_block":
-                        match convert_block(tree, child):
-                            case Ok(blk): else_block = Some(blk)
-                            case Err(_): pass
-                    case _("uncovered variants use the default handling"):
-                        if cond.is_none():
-                            match convert_expression(tree, child):
-                                case Ok(expr): cond = Some(expr)
-                                case Err(_): pass
-            case None: pass
-
-    match (cond, then_block):
-        case (Some(c), Some(tb)):
-            return Ok(Statement.If {
-                cond: c,
-                then_block: tb,
-                else_block: else_block
-            })
-        case _("uncovered variants report an error"):
-            return Err("If statement missing condition or body")
-
-fn convert_match_statement(tree: &Tree, node: Node) -> Result<Statement, String>:
-    var value: Option<Expr> = None
-    var cases: Array<MatchCase> = []
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "match_value":
-                        match convert_expression(tree, child):
-                            case Ok(expr): value = Some(expr)
-                            case Err(_): pass
-                    case "case_clause":
-                        match convert_case_clause(tree, child):
-                            case Ok(mc): cases.push(mc)
-                            case Err(_): pass
-                    case _("uncovered variants use the default handling"):
-                        if value.is_none():
-                            match convert_expression(tree, child):
-                                case Ok(expr): value = Some(expr)
-                                case Err(_): pass
-            case None: pass
-
-    match value:
-        case Some(v):
-            return Ok(Statement.Match {
-                value: v,
-                cases: cases
-            })
-        case None:
-            return Err("Match statement missing value")
-
-fn convert_case_clause(tree: &Tree, node: Node) -> Result<MatchCase, String>:
-    var pattern: Option<Pattern> = None
-    var guard: Option<Expr> = None
-    var body: Option<Block> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "pattern":
-                        match convert_pattern(tree, child):
-                            case Ok(p): pattern = Some(p)
-                            case Err(_): pass
-                    case "guard":
-                        match convert_expression(tree, child):
-                            case Ok(expr): guard = Some(expr)
-                            case Err(_): pass
-                    case "block":
-                        match convert_block(tree, child):
-                            case Ok(blk): body = Some(blk)
-                            case Err(_): pass
-                    case _("uncovered variants use the default handling"):
-                        if pattern.is_none():
-                            match convert_pattern(tree, child):
-                                case Ok(p): pattern = Some(p)
-                                case Err(_): pass
-            case None: pass
-
-    match (pattern, body):
-        case (Some(p), Some(b)):
-            return Ok(MatchCase {
-                pattern: p,
-                guard: guard,
-                body: b
-            })
-        case _("uncovered variants report an error"):
-            return Err("Case clause missing pattern or body")
-
-fn convert_for_statement(tree: &Tree, node: Node) -> Result<Statement, String>:
-    var pattern: Option<Pattern> = None
-    var iterable: Option<Expr> = None
-    var body: Option<Block> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "pattern" | "identifier":
-                        match convert_pattern(tree, child):
-                            case Ok(p): pattern = Some(p)
-                            case Err(_): pass
-                    case "iterable":
-                        match convert_expression(tree, child):
-                            case Ok(expr): iterable = Some(expr)
-                            case Err(_): pass
-                    case "block":
-                        match convert_block(tree, child):
-                            case Ok(blk): body = Some(blk)
-                            case Err(_): pass
-                    case _("uncovered variants use the default handling"):
-                        if iterable.is_none() and pattern.is_some():
-                            match convert_expression(tree, child):
-                                case Ok(expr): iterable = Some(expr)
-                                case Err(_): pass
-            case None: pass
-
-    match (pattern, iterable, body):
-        case (Some(p), Some(i), Some(b)):
+pub fn convert_for_statement(var_name: text, iterable: Expr, body: [Stmt]) -> Result<Statement, String>:
+    val it = match convert_expression(iterable):
+        case Ok(x): x
+        case Err(err): return Err(err)
+    match convert_block(body):
+        case Ok(b):
             return Ok(Statement.For {
-                pattern: p,
-                iterable: i,
+                pattern: ast_pattern_identifier(var_name),
+                iterable: it,
                 body: b
             })
-        case _("uncovered variants report an error"):
-            return Err("For statement missing pattern, iterable, or body")
+        case Err(err):
+            return Err(err)
 
-fn convert_while_statement(tree: &Tree, node: Node) -> Result<Statement, String>:
-    var cond: Option<Expr> = None
-    var body: Option<Block> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "condition":
-                        match convert_expression(tree, child):
-                            case Ok(expr): cond = Some(expr)
-                            case Err(_): pass
-                    case "block":
-                        match convert_block(tree, child):
-                            case Ok(blk): body = Some(blk)
-                            case Err(_): pass
-                    case _("uncovered variants use the default handling"):
-                        if cond.is_none():
-                            match convert_expression(tree, child):
-                                case Ok(expr): cond = Some(expr)
-                                case Err(_): pass
-            case None: pass
-
-    match (cond, body):
-        case (Some(c), Some(b)):
-            return Ok(Statement.While {
-                cond: c,
-                body: b
-            })
-        case _("uncovered variants report an error"):
-            return Err("While statement missing condition or body")
-
-fn convert_loop_statement(tree: &Tree, node: Node) -> Result<Statement, String>:
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                if child.kind == "block":
-                    match convert_block(tree, child):
-                        case Ok(blk): return Ok(Statement.Loop(blk))
-                        case Err(e): return Err(e)
-            case None: pass
-
-    return Err("Loop statement missing body")
-
-fn convert_with_statement(tree: &Tree, node: Node) -> Result<Statement, String>:
-    var items: Array<WithItem> = []
-    var body: Option<Block> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "with_item":
-                        # Parse context expression and optional target
-                        var context_expr: Option<Expr> = None
-                        var target: Option<String> = None
-
-                        for item_child_id in tree.children(child):
-                            match tree.get_node(item_child_id):
-                                case Some(item_child):
-                                    match item_child.kind:
-                                        case "identifier":
-                                            # This is the 'as' target
-                                            target = Some(tree.get_text(item_child))
-                                        case _("uncovered variants use the default handling"):
-                                            # Try to parse as expression
-                                            if context_expr.is_none():
-                                                match convert_expression(tree, item_child):
-                                                    case Ok(expr): context_expr = Some(expr)
-                                                    case Err(_): pass
-                                case None: pass
-
-                        # Create WithItem if we have a context expression
-                        match context_expr:
-                            case Some(expr):
-                                items.push(WithItem {
-                                    context_expr: expr,
-                                    target: target
-                                })
-                            case None: pass
-
-                    case "block":
-                        match convert_block(tree, child):
-                            case Ok(blk): body = Some(blk)
-                            case Err(_): pass
-
-                    case _("uncovered variants use the default handling"):
-                        # Try to parse as context expression directly
-                        if items.is_empty():
-                            match convert_expression(tree, child):
-                                case Ok(expr):
-                                    items.push(WithItem {
-                                        context_expr: expr,
-                                        target: nil
-                                    })
-                                case Err(_): pass
-            case None: pass
-
-    match body:
-        case Some(b):
-            if items.is_empty():
-                return Err("With statement missing context managers")
-            return Ok(Statement.With {
-                items: items,
-                body: b
-            })
-        case None:
-            return Err("With statement missing body")
-
-fn convert_function_def(tree: &Tree, node: Node) -> Result<Statement, String>:
-    var name = ""
-    var params: Array<Param> = []
-    var return_type: Option<String> = None
-    var body: Option<Block> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "identifier" | "function_name":
-                        name = child.text.clone()
-                    case "parameters":
-                        params = convert_parameters(tree, child)
-                    case "return_type":
-                        return_type = Some(child.text.clone())
-                    case "block":
-                        match convert_block(tree, child):
-                            case Ok(blk): body = Some(blk)
-                            case Err(_): pass
-            case None: pass
-
-    match body:
-        case Some(b):
+pub fn convert_function_def(name: text, params: [text], return_type: Option<TypeExpr>, body: [Stmt]) -> Result<Statement, String>:
+    var ret: Option<String> = None
+    match return_type:
+        case Some(t): ret = Some(type_expr_text(t))
+        case None: pass
+    match convert_block(body):
+        case Ok(b):
             return Ok(Statement.FunctionDef {
                 name: name,
-                params: params,
-                return_type: return_type,
+                params: convert_parameters(params),
+                return_type: ret,
                 body: b
             })
-        case None:
-            return Err("Function missing body")
+        case Err(err):
+            return Err(err)
 
-fn convert_parameters(tree: &Tree, node: Node) -> Array<Param>:
-    var params: Array<Param> = []
+# parser_pure records parameter names only (no type annotation or default).
+pub fn convert_parameters(params: [text]) -> Array<Param>:
+    var out: Array<Param> = []
+    for p in params:
+        out.push(Param {
+            name: p,
+            type_annotation: None,
+            default_value: None
+        })
+    return out
 
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                if child.kind == "parameter":
-                    match convert_parameter(tree, child):
-                        case Ok(p): params.push(p)
-                        case Err(_): pass
-            case None: pass
-
-    return params
-
-fn convert_parameter(tree: &Tree, node: Node) -> Result<Param, String>:
-    var name = ""
-    var type_annotation: Option<String> = None
-    var default_value: Option<Expr> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "identifier":
-                        name = child.text.clone()
-                    case "type_annotation":
-                        type_annotation = Some(child.text.clone())
-                    case "default_value":
-                        match convert_expression(tree, child):
-                            case Ok(expr): default_value = Some(expr)
-                            case Err(_): pass
-            case None: pass
-
-    return Ok(Param {
-        name: name,
-        type_annotation: type_annotation,
-        default_value: default_value
-    })
-
-fn convert_struct_def(tree: &Tree, node: Node) -> Result<Statement, String>:
-    var name = ""
-    var fields: Array<StructField> = []
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "identifier" | "type_identifier":
-                        name = child.text.clone()
-                    case "struct_field":
-                        match convert_struct_field(tree, child):
-                            case Ok(f): fields.push(f)
-                            case Err(_): pass
-            case None: pass
-
+pub fn convert_struct_def(name: text, fields: [(text, TypeExpr)]) -> Result<Statement, String>:
+    var out: Array<StructField> = []
+    for field in fields:
+        val (fname, ftype) = field
+        out.push(convert_struct_field(fname, ftype))
     return Ok(Statement.StructDef {
         name: name,
-        fields: fields
+        fields: out
     })
 
-fn convert_struct_field(tree: &Tree, node: Node) -> Result<StructField, String>:
-    var name = ""
-    var type_annotation = ""
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "identifier":
-                        name = child.text.clone()
-                    case "type_annotation" | "type":
-                        type_annotation = child.text.clone()
-            case None: pass
-
-    return Ok(StructField {
+pub fn convert_struct_field(name: text, field_type: TypeExpr) -> StructField:
+    return StructField {
         name: name,
-        type_annotation: type_annotation,
-        default_value: nil
-    })
+        type_annotation: type_expr_text(field_type),
+        default_value: None
+    }
 
-fn convert_enum_def(tree: &Tree, node: Node) -> Result<Statement, String>:
-    var name = ""
-    var variants: Array<EnumVariant> = []
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "identifier" | "type_identifier":
-                        name = child.text.clone()
-                    case "enum_variant":
-                        match convert_enum_variant(tree, child):
-                            case Ok(v): variants.push(v)
-                            case Err(_): pass
-            case None: pass
-
+pub fn convert_enum_def(name: text, variants: [(text, [TypeExpr])]) -> Result<Statement, String>:
+    var out: Array<EnumVariant> = []
+    for variant in variants:
+        val (vname, vtypes) = variant
+        out.push(convert_enum_variant(vname, vtypes))
     return Ok(Statement.EnumDef {
         name: name,
-        variants: variants
+        variants: out
     })
 
-fn convert_enum_variant(tree: &Tree, node: Node) -> Result<EnumVariant, String>:
-    var name = ""
-    var fields: Option<Array<StructField>> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "identifier":
-                        name = child.text.clone()
-                    case "variant_fields":
-                        fields = Some(convert_variant_fields(tree, child))
-            case None: pass
-
-    return Ok(EnumVariant {
-        name: name,
-        fields: fields
-    })
-
-fn convert_variant_fields(tree: &Tree, node: Node) -> Array<StructField>:
+# Positional payload types become fields named by position ("0", "1", ...).
+pub fn convert_enum_variant(name: text, types: [TypeExpr]) -> EnumVariant:
+    if types.len() == 0:
+        return EnumVariant { name: name, fields: None }
     var fields: Array<StructField> = []
+    var i = 0
+    for t in types:
+        fields.push(convert_struct_field("{i}", t))
+        i = i + 1
+    return EnumVariant { name: name, fields: Some(fields) }
 
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                if child.kind == "struct_field":
-                    match convert_struct_field(tree, child):
-                        case Ok(f): fields.push(f)
-                        case Err(_): pass
-            case None: pass
+pub fn convert_block(stmts: [Stmt]) -> Result<Block, String>:
+    var out: Array<Statement> = []
+    for s in stmts:
+        match convert_statement(s):
+            case Ok(st): out.push(st)
+            case Err(err): return Err(err)
+    return Ok(Block { statements: out })
 
-    return fields
+# Render a parser_pure type expression as interpreter type-annotation text.
+pub fn type_expr_text(t: TypeExpr) -> String:
+    match t:
+        case TypeExpr.Named(n):
+            return n
+        case TypeExpr.Generic(n, args):
+            return "{n}<{type_list_text(args)}>"
+        case TypeExpr.Function(params, ret):
+            return "fn({type_list_text(params)}) -> {type_expr_text(ret)}"
+        case TypeExpr.Tuple(items):
+            return "({type_list_text(items)})"
 
-fn convert_impl_def(tree: &Tree, node: Node) -> Result<Statement, String>:
-    var type_name = ""
-    var trait_name: Option<String> = None
-    var methods: Array<Statement> = []
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "type_identifier":
-                        type_name = child.text.clone()
-                    case "trait_name":
-                        trait_name = Some(child.text.clone())
-                    case "function_def":
-                        match convert_function_def(tree, child):
-                            case Ok(stmt): methods.push(stmt)
-                            case Err(_): pass
-            case None: pass
-
-    return Ok(Statement.ImplDef {
-        type_name: type_name,
-        trait_name: trait_name,
-        methods: methods
-    })
-
-fn convert_block(tree: &Tree, node: Node) -> Result<Block, String>:
-    var statements: Array<Statement> = []
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match convert_statement(tree, child):
-                    case Ok(stmt): statements.push(stmt)
-                    case Err(_): pass
-            case None: pass
-
-    return Ok(Block { statements: statements })
-
-# =============================================================================
-# Exports
-# =============================================================================
-
+fn type_list_text(items: [TypeExpr]) -> String:
+    var parts: [text] = []
+    for item in items:
+        parts.push(type_expr_text(item))
+    return parts.join(", ")

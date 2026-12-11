@@ -62,3 +62,8 @@ The [Simply draft #9](https://github.com/ormastes/simply/pull/9) at `110971ae07f
 ## 2026-12-10 Addendum — Pure-Simple Runtime, Startup & Bootstrap Replan
 
 While retaining all December 9 evidence above intact, workstreams `C2`, `C3`, `C4`, and `C6` now track the 10 December 2026 [pure-Simple runtime, startup and bootstrap decision plan](pure_simple_runtime_startup_bootstrap_plan_2026-12-10.md) and its synchronized [Carbon Review & Replan](pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md) (`b3e6a1b885d`), including the explicit versioned C3 ABI transition (`v1-legacy-rt` → `v2-pure-simple`), target-authoritative `@naked` startup (`release/support.sdn` Linux x86_64 & Windows x64/MSVC), genuine SHS bootstrap with SOSIX process supervision, and dual-baseline `UCB95 <= 1.000` perf/memory/storage gates.
+
+## 2026-12-11 Addendum — Plan 4 Common Bootstrap on Linux (Carbon Sync)
+
+All `76` open common Linux bootstrap records (`26` TODOs + `50` Bugs pinned at `7dfdc5d890`) are tracked under the synchronized [Plan 4 Decision Plan](plan4_common_bootstrap_linux_plan_2026-12-11.md), [Plan 4 Carbon Review & Replan](plan4_common_bootstrap_linux_carbon_review_replan_2026-12-11.md) (`f53641eedff`), [Plan 4 Carbon Architecture v1](../../../04_architecture/infra/plan4_common_bootstrap_linux_carbon_v1.md), and [Plan 4 Carbon Detail Design v1](../../../05_design/infra/plan4_common_bootstrap_linux_carbon_design_2026-12-11.md).
+

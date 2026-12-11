@@ -1,0 +1,141 @@
+# reason: pure 64-bit FNV-1a, keyed hash mixing, constant-time slice compare, and bounds-checked slice copy operate on i64 bytes
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+# Pure-Simple M3 runtime family: FNV-1a 64-bit hash, keyed mixing hash, constant-time equality, bounds-checked copy (`core_hash_crypto_pure_v1`).
+# Zero foreign FFI declarations.
+# Uses 32-bit limb arithmetic (`& 0xFFFFFFFF`) to prevent signed i64 multiplication overflow in interpreter/JIT/AOT.
+
+pub val PURE_HASH_MASK32: i64 = 4294967295
+pub val PURE_HASH_SIGN32: i64 = 2147483648
+pub val PURE_HASH_MOD32: i64 = 4294967296
+pub val PURE_HASH_INVALID_ERR: i64 = -22
+pub val PURE_HASH_BOUNDS_ERR: i64 = -34
+
+# FNV-1a 64-bit offset basis 0xcbf29ce484222325 split into 32-bit limbs
+pub val PURE_FNV1A_64_INIT_HI: i64 = 3421674724
+pub val PURE_FNV1A_64_INIT_LO: i64 = 2216829733
+pub val PURE_FNV1A_64_PRIME_LO: i64 = 435
+pub val PURE_FNV1A_64_PRIME_HI: i64 = 256
+
+fn _limbs_to_i64(hi: i64, lo: i64) -> i64:
+    val h32 = hi & PURE_HASH_MASK32
+    val l32 = lo & PURE_HASH_MASK32
+    val signed_hi = if h32 >= PURE_HASH_SIGN32: h32 - PURE_HASH_MOD32 else: h32
+    (signed_hi << 32) | l32
+
+fn _limbs_to_hex16(hi: i64, lo: i64) -> text:
+    val hex_digits = "0123456789abcdef"
+    var out = ""
+    var shift: i64 = 28
+    while shift >= 0:
+        val nibble = (hi >> shift) & 15
+        out = out + hex_digits.substring(nibble, nibble + 1)
+        shift = shift - 4
+    shift = 28
+    while shift >= 0:
+        val nibble = (lo >> shift) & 15
+        out = out + hex_digits.substring(nibble, nibble + 1)
+        shift = shift - 4
+    out
+
+fn _rotl32(v: i64, r: i64) -> i64:
+    val x = v & PURE_HASH_MASK32
+    val k = r & 31
+    if k == 0:
+        return x
+    ((x << k) | (x >> (32 - k))) & PURE_HASH_MASK32
+
+fn _fnv1a_step_limbs(hi: i64, lo: i64, byte: i64) -> [i64]:
+    val xlo = lo ^ (byte & 255)
+    val prod_lo = xlo * PURE_FNV1A_64_PRIME_LO
+    val next_lo = prod_lo & PURE_HASH_MASK32
+    val carry = prod_lo >> 32
+    val next_hi = ((hi * PURE_FNV1A_64_PRIME_LO) + (xlo * PURE_FNV1A_64_PRIME_HI) + carry) & PURE_HASH_MASK32
+    [next_hi, next_lo]
+
+fn _fnv1a_compute_limbs(bytes: [i64]) -> Result<[i64], i64>:
+    var hi: i64 = PURE_FNV1A_64_INIT_HI
+    var lo: i64 = PURE_FNV1A_64_INIT_LO
+    var i: i64 = 0
+    while i < bytes.len():
+        val b = bytes[i]
+        if b < 0 or b > 255:
+            return Err(PURE_HASH_INVALID_ERR)
+        val next = _fnv1a_step_limbs(hi, lo, b)
+        hi = next[0]
+        lo = next[1]
+        i = i + 1
+    Ok([hi, lo])
+
+pub fn pure_core_fnv1a_64_v1(bytes: [i64]) -> Result<i64, i64>:
+    """Compute exact 64-bit FNV-1a hash over `[i64]` bytes (returned as two's-complement i64)."""
+    val limbs = _fnv1a_compute_limbs(bytes)?
+    Ok(_limbs_to_i64(limbs[0], limbs[1]))
+
+pub fn pure_core_fnv1a_64_hex_v1(bytes: [i64]) -> Result<text, i64>:
+    """Compute exact 64-bit FNV-1a hash over `[i64]` bytes as a 16-char lowercase hex string."""
+    val limbs = _fnv1a_compute_limbs(bytes)?
+    Ok(_limbs_to_hex16(limbs[0], limbs[1]))
+
+pub fn pure_core_keyed_hash64_v1(key0: i64, key1: i64, bytes: [i64]) -> Result<i64, i64>:
+    """Compute a 64-bit keyed Sip/FNV-style ARX mixing hash over `[i64]` bytes."""
+    var v0_hi: i64 = ((key0 >> 32) & PURE_HASH_MASK32) ^ 1936682341
+    var v0_lo: i64 = (key0 & PURE_HASH_MASK32) ^ 1886610805
+    var v1_hi: i64 = ((key1 >> 32) & PURE_HASH_MASK32) ^ 1685025377
+    var v1_lo: i64 = (key1 & PURE_HASH_MASK32) ^ 1852075885
+    var i: i64 = 0
+    while i < bytes.len():
+        val b = bytes[i]
+        if b < 0 or b > 255:
+            return Err(PURE_HASH_INVALID_ERR)
+        val stepped = _fnv1a_step_limbs(v0_hi, v0_lo, b)
+        v0_hi = stepped[0]
+        v0_lo = stepped[1]
+        v1_lo = _rotl32(v1_lo ^ v0_lo, 13)
+        v1_hi = _rotl32(v1_hi ^ v0_hi, 17)
+        v0_lo = (v0_lo + v1_hi) & PURE_HASH_MASK32
+        v0_hi = (v0_hi + v1_lo) & PURE_HASH_MASK32
+        i = i + 1
+    # Finalization rounds with byte length domain separation
+    val len_step = _fnv1a_step_limbs(v0_hi ^ ((bytes.len() >> 8) & 255), v0_lo, bytes.len() & 255)
+    val final_hi = _rotl32(len_step[0] ^ v1_hi, 7)
+    val final_lo = _rotl32(len_step[1] ^ v1_lo, 11)
+    Ok(_limbs_to_i64(final_hi, final_lo))
+
+pub fn pure_core_ct_slice_eq_v1(a: [i64], b: [i64]) -> bool:
+    """Constant-time byte slice equality (no early exit on differing contents)."""
+    if a.len() != b.len():
+        return false
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] < 0 or a[i] > 255 or b[i] < 0 or b[i] > 255:
+            return false
+        acc = acc | (a[i] ^ b[i])
+        i = i + 1
+    acc == 0
+
+pub fn pure_core_bounds_checked_copy_v1(src: [i64], src_off: i64, dst: [i64], dst_off: i64, count: i64) -> Result<[i64], i64>:
+    """Copy `count` validated bytes from `src[src_off..]` into `dst[dst_off..]`, returning Err(-34) on out-of-bounds."""
+    if src_off < 0 or dst_off < 0 or count < 0:
+        return Err(PURE_HASH_BOUNDS_ERR)
+    if count > src.len() - src_off or count > dst.len() - dst_off:
+        return Err(PURE_HASH_BOUNDS_ERR)
+    var out: [i64] = []
+    var i: i64 = 0
+    while i < dst.len():
+        out.push(dst[i])
+        i = i + 1
+    var k: i64 = 0
+    while k < count:
+        val b = src[src_off + k]
+        if b < 0 or b > 255:
+            return Err(PURE_HASH_INVALID_ERR)
+        out[dst_off + k] = b
+        k = k + 1
+    Ok(out)
+
+export PURE_HASH_INVALID_ERR, PURE_HASH_BOUNDS_ERR
+export pure_core_fnv1a_64_v1, pure_core_fnv1a_64_hex_v1
+export pure_core_keyed_hash64_v1, pure_core_ct_slice_eq_v1, pure_core_bounds_checked_copy_v1

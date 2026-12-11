@@ -23,6 +23,8 @@ use compiler.backend.cranelift_gemm_fusion.{GemmAddFusion, detect_gemm_add_pair}
 use compiler.backend.cranelift_global_address.*
 use compiler.backend.cranelift_runtime_imports.{translate_runtime_import_call_f64_i64, translate_runtime_import_call_i64_f64, translate_runtime_import_call_i64_i64_f64_i64, translate_runtime_import_call_i64, translate_runtime_import_call_i8, translate_runtime_import_call_void, cl_declare_import_function, cl_import_ledger_begin, cl_import_ledger_end, cl_jit_refuse_call_abi, cl_jit_import_refused, cl_aot_call_abi_begin, cl_aot_call_abi_end, cl_aot_refuse_call_abi}
 use compiler.backend.mir_target_context_provider.{backend_requested_aot_target_triple}
+use compiler.backend.aot_target_normalization.{backend_normalize_requested_aot_target}
+use compiler.backend.linker.platform_defaults.{resolve_hardening}
 use compiler.mir.mir_instruction_graph.{mir_module_functions_sorted, mir_module_statics_sorted}
 use compiler.mir.mir_call_ownership.{mir_runtime_owned_call_name, mir_runtime_owned_local_symbol}
 use compiler.mir.text_extern_abi.{runtime_tuple_result_facade}
@@ -258,6 +260,80 @@ class CraneliftCodegenAdapter:
     retained_target_triple: text? = None
     retained_cpu_v2: text? = None
     retained_features_v2: [text] = []
+    bare_metal: bool = false
+    hardening_preset: text = "hosted"
+
+pub struct CraneliftSimpleOsSspPolicy:
+    """Explicit SimpleOS SSP admission verdict for the Cranelift backend."""
+    target_os: text
+    bare_metal: bool
+    hardening_preset: text
+    ssp_required: bool
+    allowed: bool
+    refusal_reason: text
+
+pub fn cranelift_simpleos_ssp_enabled(target_os: text, bare_metal: bool, hardening_preset: text) -> bool:
+    """Return true when SimpleOS SSP is required for this target/preset, matching MirToLlvm."""
+    val normalized_os = target_os.trim().lower()
+    normalized_os == "simpleos" and not bare_metal and resolve_hardening(hardening_preset).ssp
+
+pub fn cranelift_simpleos_ssp_refusal_error(target_os: text, bare_metal: bool, hardening_preset: text) -> text:
+    """Return an explicit fail-closed refusal message when hosted SimpleOS requires SSP on Cranelift."""
+    val normalized_os = target_os.trim().lower()
+    if not cranelift_simpleos_ssp_enabled(normalized_os, bare_metal, hardening_preset):
+        return ""
+    val preset_label = if hardening_preset.trim() == "": "hosted" else: hardening_preset.trim()
+    "E-BACKEND-CRANELIFT-SSP: hosted SimpleOS target requires stack-smashing protector (hardening_preset='{preset_label}'), which Cranelift lacks (no stack-canary prologue/epilogue codegen); use LLVM backend or opt out via bare_metal=true or hardening_preset='embedded_with_heap'"
+
+pub fn cranelift_simpleos_ssp_policy(target_os: text, bare_metal: bool, hardening_preset: text) -> CraneliftSimpleOsSspPolicy:
+    """Resolve explicit SimpleOS SSP policy and fail-closed Cranelift admission verdict."""
+    val normalized_os = target_os.trim().lower()
+    val ssp_required = cranelift_simpleos_ssp_enabled(normalized_os, bare_metal, hardening_preset)
+    val refusal_reason = cranelift_simpleos_ssp_refusal_error(normalized_os, bare_metal, hardening_preset)
+    CraneliftSimpleOsSspPolicy(
+        target_os: normalized_os,
+        bare_metal: bare_metal,
+        hardening_preset: hardening_preset,
+        ssp_required: ssp_required,
+        allowed: not ssp_required,
+        refusal_reason: refusal_reason
+    )
+
+fn cranelift_is_simpleos_triple(triple: text) -> bool:
+    val lower = triple.trim().lower()
+    lower == "simpleos" or lower.contains("-simpleos") or lower.starts_with("simpleos-")
+
+fn cranelift_effective_target_os(target: CodegenTarget, retained_target_triple: text?) -> text:
+    if target == CodegenTarget.SimpleOS_X86_64:
+        return "simpleos"
+    if val triple = retained_target_triple:
+        if cranelift_is_simpleos_triple(triple):
+            return "simpleos"
+        if triple.trim() != "":
+            return ""
+    val env_target = unsafe(capabilities: [ffi]):
+        (rt_env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? "").trim().lower()
+    if cranelift_is_simpleos_triple(env_target):
+        return "simpleos"
+    ""
+
+pub fn cranelift_simpleos_ssp_compile_guard(
+    target: CodegenTarget,
+    retained_target_triple: text?,
+    bare_metal: bool,
+    hardening_preset: text
+) -> Result<bool, CompileError>:
+    """Refuse silent unguarded Cranelift emission when hosted SimpleOS requires SSP."""
+    val target_os = cranelift_effective_target_os(target, retained_target_triple)
+    val policy = cranelift_simpleos_ssp_policy(target_os, bare_metal, hardening_preset)
+    if not policy.allowed:
+        return Err(compileerror_backend_error(BackendKind.Cranelift, policy.refusal_reason))
+    Ok(true)
+
+fn cranelift_resolve_aot_target_triple(target: CodegenTarget, retained_target_triple: text?) -> text:
+    if val triple = retained_target_triple:
+        return backend_normalize_requested_aot_target(triple)
+    backend_requested_aot_target_triple(target.to_text())
 
 pub fn cranelift_isa_opt_level_v2(options: BackendCompileOptions) -> i64:
     match options.opt_level:
@@ -366,14 +442,19 @@ pub fn cranelift_jit_run_main(module: MirModule) -> Result<i64, text>:
 
 pub fn cranelift_compile_module_direct(options: BackendCompileOptions, module: MirModule,
     retained_target_triple: text? = None, retained_cpu_v2: text? = None,
-    retained_features_v2: [text] = []) -> Result<CodegenOutput, CompileError>:
+    retained_features_v2: [text] = [],
+    bare_metal: bool = false, hardening_preset: text = "hosted") -> Result<CodegenOutput, CompileError>:
     val trace_direct = _cl_direct_trace_enabled()
     if trace_direct:
         print "[cranelift-direct] start"
     val target_code = codegen_target_to_cl(options.target)
     if target_code < 0:
         return Err(compileerror_target_unsupported(BackendKind.Cranelift, options.target))
-    val target_triple = retained_target_triple ?? backend_requested_aot_target_triple(options.target.to_text())
+    match cranelift_simpleos_ssp_compile_guard(
+        options.target, retained_target_triple, bare_metal, hardening_preset):
+        case Err(err): return Err(err)
+        case Ok(_): ()
+    val target_triple = cranelift_resolve_aot_target_triple(options.target, retained_target_triple)
     if trace_direct:
         print "[cranelift-direct] target"
 
@@ -420,7 +501,11 @@ impl Codegen for CraneliftCodegenAdapter:
         val target_code = codegen_target_to_cl(self.options.target)
         if target_code < 0:
             return Err(compileerror_target_unsupported(BackendKind.Cranelift, self.options.target))
-        val target_triple = self.retained_target_triple ?? backend_requested_aot_target_triple(self.options.target.to_text())
+        match cranelift_simpleos_ssp_compile_guard(
+            self.options.target, self.retained_target_triple, self.bare_metal, self.hardening_preset):
+            case Err(err): return Err(err)
+            case Ok(_): ()
+        val target_triple = cranelift_resolve_aot_target_triple(self.options.target, self.retained_target_triple)
 
         # Create AOT module
         val cl_module = cranelift_new_aot_for_request_v2(

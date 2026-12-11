@@ -1,7 +1,15 @@
 use std.spec.*
 use std.spec.step
 use compiler.backend.mir_to_llvm.{MirToLlvm}
-use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.backend.backend_types.{CodegenTarget, BackendCompileOptions, compileoptions_default_options}
+use compiler.backend.cranelift_codegen_adapter.{
+    CraneliftCodegenAdapter,
+    cranelift_compile_module_direct,
+    cranelift_simpleos_ssp_enabled,
+    cranelift_simpleos_ssp_policy,
+    cranelift_simpleos_ssp_refusal_error
+}
+use compiler.backend.linker.platform_defaults.{resolve_hardening}
 use compiler.backend.llvm_target.{llvm_explicit_target_config}
 use compiler.common.diagnostics.span.{Span}
 use compiler.mir.mir_data.*
@@ -32,6 +40,23 @@ fn ssp_probe_ir(target_os: text, bare_metal: bool, naked: bool, hardening_preset
         "ssp.probe", CodegenTarget.X86_64, "x86_64", "unknown", target_os,
         "", false, "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
         bare_metal, hardening_preset).translate_module(ssp_probe_module(naked))
+
+fn cranelift_ssp_probe_module() -> MirModule:
+    var builder = MirBuilder.new()
+    builder.begin_function(
+        SymbolId.new(1), "main",
+        MirSignature(params: [], return_type: MirType.i64(), is_variadic: false), Span.empty())
+    val ret_const = MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(42), MirType.i64()))
+    builder.terminate_return(Some(ret_const))
+    val function = builder.end_function()
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[function.symbol] = function
+    MirModule(name: "cl.ssp.probe", functions: functions, statics: {}, constants: {}, types: {})
+
+fn simpleos_cranelift_options() -> BackendCompileOptions:
+    var opts = compileoptions_default_options()
+    opts.target = CodegenTarget.SimpleOS_X86_64
+    opts
 
 describe "SimpleOS LLVM stack protector policy":
     it "admits hosted SimpleOS explicitly while keeping none-elf bare metal":
@@ -74,3 +99,91 @@ describe "SimpleOS LLVM stack protector policy":
         expect(ir).to_contain("E-NAKED-BODY")
         expect(ir).to_contain("simple_llvm_codegen_error")
         expect(ir.contains("sspstrong")).to_equal(false)
+
+describe "SimpleOS Cranelift stack protector policy":
+    it "matches LLVM resolve_hardening parity across hosted, embedded_with_heap, bare-metal, and Linux":
+        step("Compare Cranelift SSP policy against resolve_hardening and LLVM sspstrong")
+        val hosted = cranelift_simpleos_ssp_policy("simpleos", false, "hosted")
+        expect(hosted.ssp_required).to_equal(resolve_hardening("hosted").ssp)
+        expect(hosted.ssp_required).to_equal(true)
+        expect(hosted.allowed).to_equal(false)
+        expect(hosted.refusal_reason).to_contain("E-BACKEND-CRANELIFT-SSP")
+        expect(cranelift_simpleos_ssp_enabled("simpleos", false, "hosted")).to_equal(
+            ssp_probe_ir("simpleos", false, false, "hosted").contains("sspstrong"))
+
+        val fallback = cranelift_simpleos_ssp_policy("simpleos", false, "")
+        expect(fallback.ssp_required).to_equal(resolve_hardening("").ssp)
+        expect(fallback.ssp_required).to_equal(true)
+        expect(fallback.allowed).to_equal(false)
+
+        val embedded = cranelift_simpleos_ssp_policy("simpleos", false, "embedded_with_heap")
+        expect(embedded.ssp_required).to_equal(resolve_hardening("embedded_with_heap").ssp)
+        expect(embedded.ssp_required).to_equal(false)
+        expect(embedded.allowed).to_equal(true)
+        expect(embedded.refusal_reason).to_equal("")
+        expect(cranelift_simpleos_ssp_enabled("simpleos", false, "embedded_with_heap")).to_equal(
+            ssp_probe_ir("simpleos", false, false, "embedded_with_heap").contains("sspstrong"))
+
+        val bare_hosted = cranelift_simpleos_ssp_policy("simpleos", true, "hosted")
+        expect(bare_hosted.ssp_required).to_equal(false)
+        expect(bare_hosted.allowed).to_equal(true)
+        expect(bare_hosted.refusal_reason).to_equal("")
+        expect(cranelift_simpleos_ssp_enabled("simpleos", true, "hosted")).to_equal(
+            ssp_probe_ir("simpleos", true, false, "hosted").contains("sspstrong"))
+
+        val bare_preset = cranelift_simpleos_ssp_policy("simpleos", true, "baremetal")
+        expect(bare_preset.ssp_required).to_equal(resolve_hardening("baremetal").ssp)
+        expect(bare_preset.ssp_required).to_equal(false)
+        expect(bare_preset.allowed).to_equal(true)
+
+        val linux_hosted = cranelift_simpleos_ssp_policy("linux", false, "hosted")
+        expect(linux_hosted.ssp_required).to_equal(false)
+        expect(linux_hosted.allowed).to_equal(true)
+        expect(cranelift_simpleos_ssp_refusal_error("linux", false, "hosted")).to_equal("")
+
+    it "fails closed when hosted SimpleOS SSP is requested on Cranelift":
+        step("Verify direct and adapter Cranelift compilation refuse hosted SimpleOS instead of omitting SSP")
+        val module = cranelift_ssp_probe_module()
+        val opts = simpleos_cranelift_options()
+
+        val direct_res = cranelift_compile_module_direct(opts, module)
+        expect(direct_res.is_err()).to_equal(true)
+        expect(direct_res.unwrap_err().message).to_contain("E-BACKEND-CRANELIFT-SSP")
+
+        val adapter = CraneliftCodegenAdapter(options: opts)
+        val adapter_res = adapter.compile_module(module)
+        expect(adapter_res.is_err()).to_equal(true)
+        expect(adapter_res.unwrap_err().message).to_contain("E-BACKEND-CRANELIFT-SSP")
+
+        val triple_opts = compileoptions_default_options()
+        val triple_res = cranelift_compile_module_direct(
+            triple_opts, module, Some("x86_64-unknown-simpleos"))
+        expect(triple_res.is_err()).to_equal(true)
+        expect(triple_res.unwrap_err().message).to_contain("E-BACKEND-CRANELIFT-SSP")
+
+    it "allows Cranelift SimpleOS emission when embedded_with_heap or bare_metal opts out":
+        step("Verify opted-out and bare-metal SimpleOS compilation still emit Cranelift objects")
+        val module = cranelift_ssp_probe_module()
+        val opts = simpleos_cranelift_options()
+
+        val embedded_res = cranelift_compile_module_direct(
+            opts, module, None, None, [], false, "embedded_with_heap")
+        expect(embedded_res.is_ok()).to_equal(true)
+        val embedded_out = embedded_res.unwrap()
+        expect(embedded_out.has_object_code).to_equal(true)
+        expect(embedded_out.object_code.len() > 0).to_equal(true)
+
+        val bare_res = cranelift_compile_module_direct(
+            opts, module, None, None, [], true, "hosted")
+        expect(bare_res.is_ok()).to_equal(true)
+        val bare_out = bare_res.unwrap()
+        expect(bare_out.has_object_code).to_equal(true)
+        expect(bare_out.object_code.len() > 0).to_equal(true)
+
+        val adapter = CraneliftCodegenAdapter(
+            options: opts,
+            bare_metal: false,
+            hardening_preset: "embedded_with_heap")
+        val adapter_res = adapter.compile_module(module)
+        expect(adapter_res.is_ok()).to_equal(true)
+        expect(adapter_res.unwrap().object_code.len() > 0).to_equal(true)

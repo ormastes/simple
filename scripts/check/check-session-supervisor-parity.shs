@@ -1,0 +1,285 @@
+#!/bin/sh
+# check-session-supervisor-parity.shs
+# Compiles scripts/bootstrap/bootstrap-session-exec.c (POSIX branch) into /tmp
+# and tests differential parity against POSIX setsid/process-group supervision
+# across 5 real Linux cases plus clean-room shs 0.2 authority-check execution.
+#
+# Emits: doc/08_tracking/evidence/m2_m3_script_ci_retirement_aarch64_2026-12-11.sdn
+#
+# Usage: sh scripts/check/check-session-supervisor-parity.shs [--no-write-evidence]
+set -u
+export LC_ALL=C
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
+. "$ROOT_DIR/scripts/lib/host.shs"
+
+WRITE_EVIDENCE=1
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --no-write-evidence) WRITE_EVIDENCE=0; shift ;;
+    --help|-h)
+      echo "Usage: sh scripts/check/check-session-supervisor-parity.shs [--no-write-evidence]"
+      exit 0
+      ;;
+    *)
+      printf 'ERROR: unknown option %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+fail() {
+  printf 'FAIL — %s\n' "$*" >&2
+  exit 1
+}
+
+compute_sha256() {
+  _f=$1
+  if [ ! -f "$_f" ]; then
+    printf 'missing\n'
+    return 0
+  fi
+  host_sha256_file "$_f" 2>/dev/null || printf 'unavailable\n'
+}
+
+resolve_cc() {
+  for _cc in "${CC:-}" cc gcc clang; do
+    [ -n "$_cc" ] || continue
+    if command -v "$_cc" >/dev/null 2>&1; then
+      printf '%s\n' "$_cc"
+      return 0
+    fi
+  done
+  return 1
+}
+
+resolve_shs_bin() {
+  if [ -n "${SHS_BIN:-}" ] && [ -x "${SHS_BIN:-}" ]; then
+    printf '%s\n' "$SHS_BIN"
+    return 0
+  fi
+  _arch=$(host_arch 2>/dev/null || printf unknown)
+  _search_roots="$ROOT_DIR"
+  _common_git=$(git -C "$ROOT_DIR" rev-parse --git-common-dir 2>/dev/null || true)
+  if [ -n "$_common_git" ]; then
+    case "$_common_git" in
+      /*) ;;
+      *) _common_git="$ROOT_DIR/$_common_git" ;;
+    esac
+    _common_root=$(CDPATH= cd -- "$_common_git/.." 2>/dev/null && pwd -P || true)
+    if [ -n "$_common_root" ] && [ "$_common_root" != "$ROOT_DIR" ]; then
+      _search_roots="$_search_roots $_common_root"
+    fi
+  fi
+  for _r in $_search_roots; do
+    for _cand in \
+      "$_r/bin/release/${_arch}-unknown-linux-gnu/shs" \
+      "$_r/bin/release/aarch64-unknown-linux-gnu/shs" \
+      "$_r/bin/release/x86_64-unknown-linux-gnu/shs" \
+      "$_r/bin/release/aarch64-apple-darwin/shs" \
+      "$_r/bin/release/x86_64-apple-darwin/shs"; do
+      if [ -x "$_cand" ]; then
+        printf '%s\n' "$_cand"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+C_SRC="$ROOT_DIR/scripts/bootstrap/bootstrap-session-exec.c"
+AUTH_SHS="$ROOT_DIR/scripts/bootstrap/authority-check-shs.shs"
+[ -f "$C_SRC" ] || fail "missing $C_SRC"
+[ -f "$AUTH_SHS" ] || fail "missing $AUTH_SHS"
+command -v setsid >/dev/null 2>&1 || fail "missing setsid command"
+
+CC_BIN=$(resolve_cc || true)
+[ -n "$CC_BIN" ] || fail "no C compiler (cc/gcc/clang) found"
+
+SHS_EXE=$(resolve_shs_bin || true)
+[ -n "$SHS_EXE" ] || fail "missing executable shs binary (checked bin/release/<triple>/shs)"
+
+TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/session-supervisor-parity.XXXXXX") || fail "mktemp failed"
+cleanup() {
+  if [ -n "${CASE3_SESS_PID:-}" ]; then
+    kill -KILL -"$CASE3_SESS_PID" >/dev/null 2>&1 || true
+    kill -KILL "$CASE3_SESS_PID" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${CASE3_GC_PID:-}" ]; then
+    kill -KILL "$CASE3_GC_PID" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT HUP INT TERM
+
+EXEC_BIN="$TMP_DIR/bootstrap-session-exec"
+"$CC_BIN" -O2 -Wall -Wextra -o "$EXEC_BIN" "$C_SRC" >"$TMP_DIR/compile.log" 2>&1 || \
+  fail "failed compiling $C_SRC: $(cat "$TMP_DIR/compile.log")"
+
+# Case 1: Normal exit 0 inside setsid session
+setsid sh -c '
+  export SIMPLE_BOOTSTRAP_SESSION_ID=$$
+  export SIMPLE_BOOTSTRAP_SESSION_EXEC="'"$EXEC_BIN"'"
+  exec "'"$EXEC_BIN"'" -- sh -c "exit 0"
+' >"$TMP_DIR/case1.log" 2>&1
+case1_rc=$?
+[ "$case1_rc" -eq 0 ] || fail "case 1 (normal exit 0) got rc=$case1_rc: $(cat "$TMP_DIR/case1.log")"
+
+# Case 2: Non-zero exact exit 37 inside setsid session
+setsid sh -c '
+  export SIMPLE_BOOTSTRAP_SESSION_ID=$$
+  export SIMPLE_BOOTSTRAP_SESSION_EXEC="'"$EXEC_BIN"'"
+  exec "'"$EXEC_BIN"'" -- sh -c "exit 37"
+' >"$TMP_DIR/case2.log" 2>&1
+case2_rc=$?
+[ "$case2_rc" -eq 37 ] || fail "case 2 (exact exit 37) expected rc=37, got rc=$case2_rc: $(cat "$TMP_DIR/case2.log")"
+
+# Case 3: Timeout + background runaway grandchild (sleep 30 &) -> assert BOTH child and grandchild reaped
+SESS_PID_FILE="$TMP_DIR/case3_sess.pid"
+GC_PID_FILE="$TMP_DIR/case3_gc.pid"
+setsid sh -c '
+  export SIMPLE_BOOTSTRAP_SESSION_ID=$$
+  export SIMPLE_BOOTSTRAP_SESSION_EXEC="'"$EXEC_BIN"'"
+  echo $$ > "'"$SESS_PID_FILE"'"
+  exec "'"$EXEC_BIN"'" -- sh -c "sleep 30 & echo \$! > \"'"$GC_PID_FILE"'\"; sleep 30"
+' >"$TMP_DIR/case3.log" 2>&1 &
+wrap_pid=$!
+
+waited=0
+while [ "$waited" -lt 40 ]; do
+  if [ -s "$SESS_PID_FILE" ] && [ -s "$GC_PID_FILE" ]; then
+    break
+  fi
+  sleep 0.05 2>/dev/null || sleep 1
+  waited=$((waited + 1))
+done
+
+[ -s "$SESS_PID_FILE" ] || fail "case 3 did not record session child PID"
+[ -s "$GC_PID_FILE" ] || fail "case 3 did not record runaway grandchild PID"
+
+CASE3_SESS_PID=$(tr -d '[:space:]' < "$SESS_PID_FILE")
+CASE3_GC_PID=$(tr -d '[:space:]' < "$GC_PID_FILE")
+
+kill -0 "$CASE3_SESS_PID" 2>/dev/null || fail "case 3 child pid $CASE3_SESS_PID exited prematurely"
+kill -0 "$CASE3_GC_PID" 2>/dev/null || fail "case 3 grandchild pid $CASE3_GC_PID exited prematurely"
+
+SID_BEFORE=$("$EXEC_BIN" --sid "$CASE3_SESS_PID" "$CASE3_GC_PID" 2>&1) || fail "case 3 --sid before reap failed"
+printf '%s\n' "$SID_BEFORE" | grep -q "^$CASE3_SESS_PID $CASE3_SESS_PID$" || fail "case 3 child not in expected session: $SID_BEFORE"
+printf '%s\n' "$SID_BEFORE" | grep -q "^$CASE3_GC_PID $CASE3_SESS_PID$" || fail "case 3 grandchild escaped session: $SID_BEFORE"
+
+# Timeout reached -> reap whole process group
+kill -TERM -"$CASE3_SESS_PID" >/dev/null 2>&1 || true
+sleep 0.1 2>/dev/null || sleep 1
+kill -KILL -"$CASE3_SESS_PID" >/dev/null 2>&1 || true
+wait "$wrap_pid" >/dev/null 2>&1 || true
+reap_wait=0
+while [ "$reap_wait" -lt 20 ]; do
+  if ! kill -0 "$CASE3_SESS_PID" 2>/dev/null && ! kill -0 "$CASE3_GC_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.05 2>/dev/null || sleep 1
+  reap_wait=$((reap_wait + 1))
+done
+
+if kill -0 "$CASE3_SESS_PID" 2>/dev/null; then
+  fail "case 3 child pid $CASE3_SESS_PID survived process-group reap"
+fi
+if kill -0 "$CASE3_GC_PID" 2>/dev/null; then
+  fail "case 3 runaway grandchild pid $CASE3_GC_PID survived process-group reap"
+fi
+
+SID_AFTER=$("$EXEC_BIN" --sid "$CASE3_SESS_PID" "$CASE3_GC_PID" 2>&1) || fail "case 3 --sid after reap failed"
+printf '%s\n' "$SID_AFTER" | grep -q "^$CASE3_SESS_PID 0$" || fail "case 3 child SID not 0 after reap: $SID_AFTER"
+printf '%s\n' "$SID_AFTER" | grep -q "^$CASE3_GC_PID 0$" || fail "case 3 grandchild SID not 0 after reap: $SID_AFTER"
+CASE3_SESS_PID=""
+CASE3_GC_PID=""
+
+# Case 4: Missing / invalid session contract -> exit 125
+env -u SIMPLE_BOOTSTRAP_SESSION_ID -u SIMPLE_BOOTSTRAP_SESSION_EXEC \
+  "$EXEC_BIN" -- sh -c "exit 0" >"$TMP_DIR/case4a.log" 2>&1
+case4a_rc=$?
+[ "$case4a_rc" -eq 125 ] || fail "case 4a (missing contract) expected rc=125, got $case4a_rc"
+grep -q 'bootstrap-session: missing session contract' "$TMP_DIR/case4a.log" || \
+  fail "case 4a missing diagnostic: $(cat "$TMP_DIR/case4a.log")"
+
+env SIMPLE_BOOTSTRAP_SESSION_ID=notanumber SIMPLE_BOOTSTRAP_SESSION_EXEC="$EXEC_BIN" \
+  "$EXEC_BIN" --check >"$TMP_DIR/case4b.log" 2>&1
+case4b_rc=$?
+[ "$case4b_rc" -eq 125 ] || fail "case 4b (invalid session ID) expected rc=125, got $case4b_rc"
+grep -q 'bootstrap-session: invalid session ID' "$TMP_DIR/case4b.log" || \
+  fail "case 4b invalid session ID diagnostic: $(cat "$TMP_DIR/case4b.log")"
+
+# Case 5: Clean-room shs 0.2 execution of authority-check-shs.shs under env -i PATH=/nonexistent
+AUTH_LINE1=$(head -n 1 "$AUTH_SHS" | tr -d '\r')
+case "$AUTH_LINE1" in
+  '#!/bin/sh'*|'#!/bin/bash'*|'#!/usr/bin/env '*)
+    fail "$AUTH_SHS must not start with POSIX shell shebang (got '$AUTH_LINE1')"
+    ;;
+  '# genuine shs 0.2'*) ;;
+  *) fail "$AUTH_SHS must start with '# genuine shs 0.2' (got '$AUTH_LINE1')" ;;
+esac
+
+SHS_VERSION=$(env -i PATH=/nonexistent "$SHS_EXE" --version 2>&1) || fail "shs --version failed in clean env"
+env -i PATH=/nonexistent "$SHS_EXE" "$AUTH_SHS" --root="$ROOT_DIR" >"$TMP_DIR/case5_pos.log" 2>&1
+case5_pos_rc=$?
+[ "$case5_pos_rc" -eq 0 ] || fail "case 5 positive authority-check-shs.shs failed (rc=$case5_pos_rc): $(cat "$TMP_DIR/case5_pos.log")"
+grep -q '^AUTHORITY_CHECK_PASS|' "$TMP_DIR/case5_pos.log" || fail "case 5 missing AUTHORITY_CHECK_PASS marker"
+
+mkdir -p "$TMP_DIR/missing_repo"
+env -i PATH=/nonexistent "$SHS_EXE" "$AUTH_SHS" --root="$TMP_DIR/missing_repo" >"$TMP_DIR/case5_neg.log" 2>&1
+case5_neg_rc=$?
+[ "$case5_neg_rc" -ne 0 ] || fail "case 5 negative missing-root authority-check-shs.shs expected non-zero rc, got 0"
+grep -q '^AUTHORITY_CHECK_FAIL|' "$TMP_DIR/case5_neg.log" || fail "case 5 missing AUTHORITY_CHECK_FAIL marker on negative control"
+
+HEAD_SHA=$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null || printf unknown)
+HOST_OS=$(host_kernel 2>/dev/null || printf unknown)
+HOST_OS=${HOST_OS%% *}
+HOST_ARCH=$(host_arch 2>/dev/null || printf unknown)
+
+C_SRC_SHA=$(compute_sha256 "$C_SRC")
+EXEC_BIN_SHA=$(compute_sha256 "$EXEC_BIN")
+AUTH_SHS_SHA=$(compute_sha256 "$AUTH_SHS")
+SHS_BIN_SHA=$(compute_sha256 "$SHS_EXE")
+SUP_SPL_SHA=$(compute_sha256 "$ROOT_DIR/src/app/bootstrap_builder/session_supervisor_v1.spl")
+CLI_SPL_SHA=$(compute_sha256 "$ROOT_DIR/src/app/bootstrap_builder/pure_simple_cli_v1.spl")
+
+EVIDENCE_PATH="$ROOT_DIR/doc/08_tracking/evidence/m2_m3_script_ci_retirement_aarch64_2026-12-11.sdn"
+if [ "$WRITE_EVIDENCE" -eq 1 ]; then
+  mkdir -p "$ROOT_DIR/doc/08_tracking/evidence"
+  cat > "$EVIDENCE_PATH" <<EOF
+# M2-M3 Session Supervisor Parity, Genuine shs 0.2 Authority & Clean-Room Evidence
+version: 1
+schema: "m2-m3-session-supervisor-parity/v1"
+date: "2026-12-11"
+milestone: "M2-M3"
+base_head_oid: "$HEAD_SHA"
+host_os: "$HOST_OS"
+host_arch: "$HOST_ARCH"
+cc_bin: "$CC_BIN"
+shs_version: "$SHS_VERSION"
+shs_bin_sha256: "$SHS_BIN_SHA"
+clean_room_env: "env -i PATH=/nonexistent"
+
+digests |artifact, sha256|
+    scripts/bootstrap/bootstrap-session-exec.c, $C_SRC_SHA
+    /tmp/bootstrap-session-exec, $EXEC_BIN_SHA
+    scripts/bootstrap/authority-check-shs.shs, $AUTH_SHS_SHA
+    src/app/bootstrap_builder/session_supervisor_v1.spl, $SUP_SPL_SHA
+    src/app/bootstrap_builder/pure_simple_cli_v1.spl, $CLI_SPL_SHA
+
+parity_checks |case_id, target, expected, observed, status|
+    case1_normal_exit_0, bootstrap-session-exec, rc=0, rc=$case1_rc, PASS
+    case2_exact_nonzero_exit_37, bootstrap-session-exec, rc=37, rc=$case2_rc, PASS
+    case3_timeout_reap_grandchild, bootstrap-session-exec+setsid, child+grandchild_reaped_sid=0, child+grandchild_reaped_sid=0, PASS
+    case4a_missing_session_contract, bootstrap-session-exec, rc=125, rc=$case4a_rc, PASS
+    case4b_invalid_session_id, bootstrap-session-exec, rc=125, rc=$case4b_rc, PASS
+    case5_cleanroom_shs_authority_pos, scripts/bootstrap/authority-check-shs.shs, rc=0, rc=$case5_pos_rc, PASS
+    case5_cleanroom_shs_authority_neg, scripts/bootstrap/authority-check-shs.shs, rc!=0, rc=$case5_neg_rc, PASS
+
+status: "PASS"
+EOF
+fi
+
+printf 'PASS — session supervisor parity & clean-room shs 0.2 authority verified (7/7 checks, cc=%s, shs=%s)\n' "$CC_BIN" "$SHS_VERSION"
+exit 0
