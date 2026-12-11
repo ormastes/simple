@@ -97,13 +97,15 @@ section before treating any row above as done.
 | **Refcounted tracker lease** | Landed (#16023) | `nogc_async_mut/mem_tracker/lease_v1.spl`. |
 | **WP-1D history engines, object directory** | Landed as additive `_v1` modules | Not wired into the cooperative facades. Object-directory rollover no longer rekeys onto a live explicit slot. |
 | **SKLEE pool fixture analysis** | Landed (follow-up) | `sklee_analyze_pool_fixture_v1` runs both input choices through `check_object_generation_v1` and reports what that check rejects. It still analyses the built-in pool model only; profile-driven analysis is `sklee_engine_v1`. |
-| **Interpreter module guard** | Landed (follow-up) | `MirInterpreter.set_spy_plan_v1(plan, module_name)` and the selection guard now receive the module name. |
+| **Interpreter module guard** | Landed (follow-up) | `MirInterpreter.set_spy_plan_v1(plan, module_name)` and the selection guard now receive the module name. A scenario that constructs two interpreters fails when the argument is reverted to `""`. |
+| **Leak-dump parser** | Landed (follow-up) | `parse_leak_dump` skips rows whose id or size is not an integer instead of recording 0. `stage4_mem_tracker_parse_contract.spl` exited 71 on `release/1.0.0`; it exits 30 (success) now, natively and under the seed. |
+| **Sync-tier facades** | Verified (follow-up) | `sync_facade_forwarding_spec.spl` and a native entry drive the cooperative API through `std.nogc_sync_mut.*` and show it shares state with the async path. |
 
 Executed-spec state after the follow-up (Rust seed runner, interpreter mode;
 the pure-Simple CLI is not deployed on the working host):
 
 - 17 legacy cooperative sanitizer / `mem_tracker` specs: pass.
-- 13 lane specs (12 original plus the ASan regression spec): 11 pass in full.
+- 14 lane specs (12 original, the ASan regression spec and the sync-facade spec): 12 pass in full.
 - **Blocked, 2 scenarios:** "keeps LSan included in san_enable_all and isolates
   overlapping consumer leases" (`sanitizer_facade_lease_spec.spl`) and "returns
   lease counters to zero steady state after 1,000 sequential sessions"

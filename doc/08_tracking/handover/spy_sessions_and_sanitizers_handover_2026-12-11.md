@@ -1,7 +1,7 @@
 # Handover — Spy Sessions, LLVM-Free Sanitizers, Dynloadable SKLEE, Highly-Dynloadable Codegen (Tracks 0–3)
 
 - **Date:** 2026-12-11
-- **Landed on `release/1.0.0`:** PR #16023 (lane), PR #16046 (compile fix, unused module), and the WP-1A follow-up from `work/spy-wp1a-inversion-20261211`
+- **Landed on `release/1.0.0`:** PR #16023 (lane), PR #16046 (compile fix, unused module), and the WP-1A follow-up PR #16076
 - **Plan and per-item status:** [spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md](../../03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md) § 5
 - **Evidence:** [spy_sessions_and_sanitizers_native_qualification_2026-12-11.md](../evidence/spy_sessions_and_sanitizers_native_qualification_2026-12-11.md)
 
@@ -18,7 +18,7 @@ records what was found once specs could run.
 | Track 1 engines (object directory, MSan two-plane, TSan FastTrack, LSan reachability), tracker lease | Landed as additive `_v1` modules |
 | Track 1 pack inversion (WP-1A), UBSan / ASan / LSan defect fixes (SPY-C3) | Landed |
 | Track 2 SKLEE, Track 3 codegen policy | Landed |
-| Specs | 17 legacy and 11 of 13 lane specs pass in full; 2 scenarios blocked (§ 3) |
+| Specs | 17 legacy and 12 of 14 lane specs pass in full; 2 scenarios blocked (§ 3) |
 
 ## 2. What executing the specs found
 
@@ -43,7 +43,10 @@ The lane's specs had never run: two did not parse, and five more failed.
    `offset + size`; **LSan** shared the manual tracker lease.
 7. **Fixture witness** was a constant; **interpreter guard** got an empty
    module name. Both fixed.
-8. 139 `nil` literals, missing `primitive_api` allowances, a stale unit
+8. **`parse_leak_dump`** recorded malformed rows as id 0 / size 0; the
+   pre-existing `stage4_mem_tracker_parse_contract.spl` failed on the release
+   line because of it. Fixed.
+9. 139 `nil` literals, missing `primitive_api` allowances, a stale unit
    manifest, an unimported module, and pack versions re-derived three times as
    the release line moved.
 
@@ -52,7 +55,7 @@ The lane's specs had never run: two did not parse, and five more failed.
 | Item | Why | Resume |
 |---|---|---|
 | 2 lease scenarios blocked under the interpreter | Seed interpreter registers no `spl_memtrack_*` extern (`doc/08_tracking/bug/seed_interp_memtrack_externs_unregistered_2026-12-11.md`). Same flow passes natively in the probe | Re-run `sanitizer_facade_lease_spec.spl` and `spy_broker_and_evidence_recovery_spec.spl` on a runner that registers them |
-| Spec evidence is seed-run | The pure-Simple CLI is not deployed on the working host (`bin/simple` dangling) | Re-run the 30 specs on a deployed self-hosted binary |
+| Spec evidence is seed-run | The pure-Simple CLI is not deployed on the working host (`bin/simple` dangling) | Re-run the 32 specs on a deployed self-hosted binary |
 | `set_spy_plan_v1` has no production caller | No Spy session launches the MIR interpreter with a plan | Wire from the session launcher |
 | Five modules imported only by specs and probes | `spy_broker_endpoint_v1`, `sanitize_attrs_v1`, `checked_native_pilot_v1`, `spy_variant_switch_v1`, `lsan_reachability_v1` | Wire or delete with their work packages |
 | 12 spec manuals are authored, not generated | Canonical docgen is not runnable here; seed docgen scores 94–97 | Regenerate with pure-Simple docgen |

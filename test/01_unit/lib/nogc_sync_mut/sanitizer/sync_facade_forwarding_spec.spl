@@ -1,0 +1,88 @@
+"""
+## Purpose and audience
+Shows that the `std.nogc_sync_mut.sanitizer.*` and `std.nogc_sync_mut.mem_tracker.*`
+paths still work after the implementations moved to `nogc_async_mut` (WP-1A),
+and that they reach the same implementation rather than a second copy.
+Audience: owners of code that imports the sync-tier paths, such as
+`src/compiler/90.tools/leak_check`.
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_sync_mut/sanitizer/sync_facade_forwarding_spec.spl
+## Compatibility and limitations
+Covers the cooperative API only. Unsupported: anything that enables the memory
+tracker, which needs runtime externs the interpreter does not register.
+## Verification guidance and troubleshooting
+If a scenario cannot resolve a name, a facade's re-export list has drifted from
+the implementation in `src/lib/nogc_async_mut/sanitizer/`.
+"""
+# Lifecycle: doc/01_research/local/spy_sessions_and_sanitizers_carbon.md ;
+# doc/03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md ;
+# doc/04_architecture/spy_sessions_and_sanitizers_carbon_v1.md ;
+# doc/05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md
+# @manual_section: sync-tier-facades
+
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.sanitizer.asan.mod.{asan_enable, asan_on_alloc, asan_check_bounds, asan_error_count, asan_get_events, asan_reset}
+use std.nogc_sync_mut.sanitizer.tsan.mod.{tsan_enable, tsan_set_thread, tsan_lock_acquire, tsan_error_count, tsan_reset}
+use std.nogc_sync_mut.sanitizer.ubsan.mod.{ubsan_enable, ubsan_shl_i64, ubsan_div_i64, ubsan_error_count, ubsan_reset}
+use std.nogc_sync_mut.sanitizer.msan.mod.{msan_enable, msan_alloc_uninit, msan_check_init, msan_init, msan_reset}
+use std.nogc_sync_mut.sanitizer.types.{SanEvent}
+use std.nogc_sync_mut.mem_tracker.types.{MemLeakEntry}
+use std.nogc_async_mut.sanitizer.asan.mod as async_asan
+
+describe "nogc_sync_mut sanitizer and mem_tracker facades after the pack inversion":
+
+    it "runs the cooperative checks through the sync-tier import paths":
+        # @req REQ-SAN-001
+        asan_reset()
+        tsan_reset()
+        ubsan_reset()
+        msan_reset()
+        step("Drive ASan, TSan lock order, UBSan arithmetic and MSan through std.nogc_sync_mut")
+        asan_enable()
+        asan_on_alloc(3, 16, "buffer")
+        val in_bounds = asan_check_bounds(3, 8, 8)
+        val out_of_bounds = asan_check_bounds(3, 12, 8)
+        tsan_enable()
+        tsan_set_thread(1)
+        tsan_lock_acquire("a")
+        tsan_lock_acquire("b")
+        tsan_set_thread(2)
+        tsan_lock_acquire("b")
+        tsan_lock_acquire("a")
+        ubsan_enable()
+        val shifted = ubsan_shl_i64(5, 3)
+        val div_zero = ubsan_div_i64(10, 0)
+        msan_enable()
+        msan_alloc_uninit("region", 8)
+        val before_init = msan_check_init("region")
+        msan_init("region")
+        val after_init = msan_check_init("region")
+        # @capture: evidence_manifest("sync_facade_checks") -> sync_facade_forwarding_spec.evidence.sdn
+        step("Read back each sanitizer's verdicts")
+        val first: SanEvent = asan_get_events()[0]
+        expect(in_bounds).to_equal(true)
+        expect(out_of_bounds).to_equal(false)
+        expect(first.kind).to_equal("asan")
+        expect(tsan_error_count()).to_equal(1)  # oracle: one reverse lock-order acquisition
+        expect(shifted).to_equal(40)  # oracle: 5 << 3
+        expect(div_zero).to_equal(0)  # oracle: division by zero is reported and yields 0
+        expect(ubsan_error_count()).to_equal(1)  # oracle: only the division is an error
+        expect(before_init).to_equal(false)
+        expect(after_init).to_equal(true)
+
+    it "rejects the idea of a second implementation: sync and async paths share one state (negative case)":
+        # @req REQ-SAN-009
+        asan_reset()
+        step("Enable and record through the sync path only")
+        asan_enable()
+        asan_on_alloc(11, 4, "shared")
+        val rejected = asan_check_bounds(11, 4, 1)
+        # @capture: evidence_manifest("sync_async_shared_state") -> sync_facade_forwarding_spec.evidence.sdn
+        step("Observe the same state through the async path and build a tracker record via the sync type path")
+        val entry = MemLeakEntry(alloc_id: 41, size: 64, tag: "compiler")
+        expect(rejected).to_equal(false)
+        expect(async_asan.asan_is_enabled()).to_equal(true)
+        expect(async_asan.asan_error_count()).to_equal(asan_error_count())
+        expect(async_asan.asan_error_count()).to_equal(1)  # oracle: the one out-of-bounds probe above
+        expect(entry.tag).to_equal("compiler")

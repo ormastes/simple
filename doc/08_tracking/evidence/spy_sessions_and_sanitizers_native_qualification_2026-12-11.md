@@ -83,6 +83,10 @@ lines.
 | 12 lane specs | 5 pass; 2 do not parse; 5 fail | 10 pass in full; 2 have one blocked scenario each |
 | `asan_reuse_and_bounds_spec.spl` (new) | 0 of 2 (run against the unfixed ASan) | 2 of 2 |
 | `resource_interp_drop_spec.spl` (constructs `MirInterpreter`) | — | 3 of 3 |
+| `sync_facade_forwarding_spec.spl` (new; cooperative API through `std.nogc_sync_mut.*`) | — | 2 of 2 |
+| Interpreter-owner scenario in `spy_interp_and_loader_switch_spec.spl` (new) | 3 of 4 with the module argument sabotaged back to `""` | 4 of 4 |
+
+Seed identity for every spec run above: sha256 `d99f98ab558214aa45ff744ea7b945db997c91c5e7de6ebf788c93d21c133bab`, 75,265,608 bytes, mtime 2026-12-11 14:59:52.
 
 The two blocked scenarios need `spl_memtrack_*` externs the seed interpreter
 does not register; see the bug doc named in the handover § 3.
@@ -91,12 +95,20 @@ Native, same capsule and flags as § 0, one `XDG_CACHE_HOME` per build, at the t
 
 | Binary | SHA-256 | Result |
 |---|---|---|
-| `simple_spy` | `129ad1efefbe4ffbf7709eeea73166ce3ad115e51b4cad3f1e64154587405e7f` | `capabilities`, `demo-joint`, `sklee run` exit 0; `finding_status: "confirmed_defect"` |
-| `spy_native_qual_probe` | `bf2cfb9163a70cdba72d5d35f697b3e239b41efd29cfe649d9bf1f659f5ce0dd` | exit 0, `PASS`, `delta_kb=628`, AB/BA `6` vs `7` us, 12 of 12 `gate=100 mirror=current`; `--deliberate-red` exit 1 |
-| `spy_codegen_x86_probe` | `0bf08dca6ffcfe66ce1737f9dbd584af71f7df6c324ff89a26ac7cd19ceeab61` | exit 0, `PASS`, encode parity `1590` vs `1631` us, `delta_kb=48` |
+| `simple_spy` | `767a73f097f84a34ddcba4e9ba340d27d83e59c0603c66c3787761ed44da9f91` | `capabilities`, `demo-joint`, `sklee run` exit 0; `finding_status: "confirmed_defect"` |
+| `spy_native_qual_probe` | `ebd73e0bae1e9cf06822aed0c00430c43b04e481c0971421042282d69cb35106` | exit 0, `PASS`, `delta_kb=624`, AB/BA `6` vs `7` us, 12 of 12 `gate=100 mirror=current`; `--deliberate-red` exit 1 |
+| `spy_codegen_x86_probe` | `96608200872449c4083793fb67cbc1e5d92cae66c8bf2eff7f499a1650e49070` | exit 0, `PASS` |
+
+| `stage4_mem_tracker_parse_contract` (imports the sync-tier path) | `7ce35eeb1b4162f96e518de905098d017df68e24c54b9dbf8c6ce4ad2e5c4db0` | exit 30 (its success code); the same entry built from `release/1.0.0` before this change exits 71 |
+| sync-tier facade entry (`san_enable_all`, ASan, `MemLeakEntry` via `std.nogc_sync_mut.*`) | `5e19b5bf36106690e7b8e557b18edb7a8ad22154b0d0e240cbccd2ee3049d83b` | exit 0 |
 
 The probe passing natively covers the struct-to-class changes, the lease flow
 and the inverted packs under Cranelift.
+The probe gained `lsan_disable_keeps_manual_default_lease` (lease count 2 with
+LSan on, 1 after `lsan_disable`), which the shared-lease implementation would
+fail. `demo-joint`, `findings` and `sklee run` print byte-identical output on
+the first implementation's binary and on this one, so the derived fixture
+witness equals the constants it replaced.
 
 ## 1. Compiled Native Binaries & Dependency Isolation (LLVM / Clang / Z3 Absent)
 
