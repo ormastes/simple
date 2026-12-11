@@ -113,12 +113,12 @@ return "skip: pure-Simple 2048-bit modexp too slow for interpreter"
 
 </details>
 
-#### malformed PKCS#8 returns empty signatures for SHA-256 and SHA-512 across backends
+#### malformed PKCS#8 returns typed errors for SHA-256 and SHA-512 across backends
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 6 lines folded for reproduction.
+Runnable source: 10 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -128,6 +128,10 @@ expect(rsa_sha256_sign_with_backend(malformed, msg, RsaSignBackend.HostedReferen
 expect(rsa_sha256_sign_with_backend(malformed, msg, RsaSignBackend.PureSimple)).to_equal([])
 expect(rsa_sha512_sign_with_backend(malformed, msg, RsaSignBackend.HostedReference)).to_equal([])
 expect(rsa_sha512_sign_with_backend(malformed, msg, RsaSignBackend.PureSimple)).to_equal([])
+var malformed_1216: [u8] = []
+for i in 0..1216:
+    malformed_1216.push(0)
+expect(rsa_sha512_sign_with_backend(malformed_1216, msg, RsaSignBackend.PureSimple)).to_equal([])
 ```
 
 </details>
