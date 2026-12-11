@@ -87,12 +87,12 @@ lines.
 The two blocked scenarios need `spl_memtrack_*` externs the seed interpreter
 does not register; see the bug doc named in the handover § 3.
 
-Native, same capsule and flags as § 0, one `XDG_CACHE_HOME` per build:
+Native, same capsule and flags as § 0, one `XDG_CACHE_HOME` per build, at the tree merged with `release/1.0.0`:
 
 | Binary | SHA-256 | Result |
 |---|---|---|
-| `simple_spy` | `c50a4e3c93ba28e397966351527cfc790538b78f508cd016537a1e3ebd52fdf9` | `capabilities`, `demo-joint`, `sklee run` exit 0; `finding_status: "confirmed_defect"` |
-| `spy_native_qual_probe` | `00c05c7ace4029b976770d64ad9e52bb3e0f79f2565ddfea08aba99914774d40` | exit 0, `PASS`, `delta_kb=648`, AB/BA `6` vs `7` us, 12 of 12 `gate=100 mirror=current`; `--deliberate-red` exit 1 |
+| `simple_spy` | `129ad1efefbe4ffbf7709eeea73166ce3ad115e51b4cad3f1e64154587405e7f` | `capabilities`, `demo-joint`, `sklee run` exit 0; `finding_status: "confirmed_defect"` |
+| `spy_native_qual_probe` | `bf2cfb9163a70cdba72d5d35f697b3e239b41efd29cfe649d9bf1f659f5ce0dd` | exit 0, `PASS`, `delta_kb=628`, AB/BA `6` vs `7` us, 12 of 12 `gate=100 mirror=current`; `--deliberate-red` exit 1 |
 | `spy_codegen_x86_probe` | `0bf08dca6ffcfe66ce1737f9dbd584af71f7df6c324ff89a26ac7cd19ceeab61` | exit 0, `PASS`, encode parity `1590` vs `1631` us, `delta_kb=48` |
 
 The probe passing natively covers the struct-to-class changes, the lease flow
