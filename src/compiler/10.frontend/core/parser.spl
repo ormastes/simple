@@ -244,6 +244,8 @@ pub fn parser_promote_transient_owners() -> bool:
 # Perf: cache SIMPLE_BOOTSTRAP_PAR_ENV_SAVE env var to avoid per-token getenv() syscall.
 # -1 = uncached, 0 = disabled, 1 = enabled
 var par_env_save_cached: i64 = -1
+# Index of the first warning of the file being parsed (see parser_warn_bracket_generic).
+var par_warnings_file_start: i64 = 0
 
 extern fn rt_is_debug_mode_enabled() -> bool
 
@@ -430,6 +432,7 @@ fn parser_init_with_path(source: text, path: text):
     par_state.par_errors = []
     par_state.par_error_records = []
     par_state.par_warnings = []
+    par_warnings_file_start = 0
     par_state.par_struct_names = []
     if par_state.par_kind_slot == nil:
         par_state.par_kind_slot = [0]
@@ -715,9 +718,15 @@ pub fn parser_warn_bracket_generic(what: text, name: text):
     val hint = if name == "": "Use angle brackets <...> instead of [...]" else: "Use angle brackets: " + name + "<...> instead of " + name + "[...]"
     val msg = "Deprecated syntax for " + what + ". " + hint + ". Run `simple migrate --fix-generics` to automatically update your code"
     val at = "line " + int_to_str(par_line_get()) + ":" + int_to_str(par_col_get()) + ": Deprecated syntax for "
-    for seen in parser_warnings_get():
-        if seen.starts_with(at):
+    # Scan only this file's warnings: parse_module_file appends a file whose
+    # positions restart at 1:1, so an earlier file's warning at the same
+    # line:col must not suppress this one.
+    val ws = parser_warnings_get()
+    var i = par_warnings_file_start
+    while i < ws.len():
+        if ws[i].starts_with(at):
             return
+        i = i + 1
     parser_warn(msg)
 
 fn parser_path_is_script(path: text) -> bool:
@@ -1560,6 +1569,7 @@ fn parse_module_file(source: text, path: text):
         par_state.par_error_records = []
     if par_state.par_warnings == nil:
         par_state.par_warnings = []
+    par_warnings_file_start = par_state.par_warnings.len()
     if par_state.par_struct_names == nil:
         par_state.par_struct_names = []
     par_state.par_had_error = false
