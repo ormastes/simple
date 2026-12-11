@@ -10,7 +10,8 @@ use app.build.signed_build_gate_provider.{
 use app.build.signed_build_signature_provider.{
     SignedBuildSshProviderConfigV2,
     verify_signed_build_private_artifact_with_ssh_v2}
-use app.build.signed_build_verifier.{SignedBuildFileDecisionV2}
+use app.build.signed_build_verifier.{SignedBuildFileDecisionV2,
+    consume_signed_build_private_decision_v2}
 
 fn verify_protected_signed_build_candidate_v2(
         receipt_wire: text, signature_text: text,
@@ -18,15 +19,17 @@ fn verify_protected_signed_build_candidate_v2(
         protected_manifest_text: text, protected_manifest_digest: text,
         protected_issuer: text, ssh: SignedBuildSshProviderConfigV2,
         downloaded_path: text, private_artifact_parent: text,
-        artifact_limit: i64) -> SignedBuildFileDecisionV2:
+        artifact_limit: i64,
+        consume: fn(text) -> bool) -> SignedBuildFileDecisionV2:
     """Reuse only after protected gates, signature and copied artifact agree.
 
     A FULL_BUILD decision means the required CI job must execute its ordinary
-    build and report that result. A REUSE decision supplies the private
-    copied artifact path plus its retained snapshot handle. The caller hands
-    the path to the consumer without reopening the mutable download path,
-    calls signed_build_snapshot_confirm_v1 before spawn and after exit (false
-    means FULL_BUILD) and finally signed_build_snapshot_release_v1.
+    build and report that result. On REUSE the controller calls consume with
+    the private copied artifact path (never the mutable download path),
+    confirming the retained snapshot before and after it; a changed snapshot,
+    a false return or a failed release turns the result into FULL_BUILD. The
+    snapshot is released on every path, so the returned decision carries no
+    path or handle.
     """
     val gates = verify_protected_bootstrap_gates_v2(gate_receipt, expected,
         protected_manifest_text, protected_manifest_digest, protected_issuer)
@@ -34,8 +37,9 @@ fn verify_protected_signed_build_candidate_v2(
         return SignedBuildFileDecisionV2(
             SignedBuildAdmissionV1("FULL_BUILD", "gates: " + gates.reason),
             "", "", None)
-    verify_signed_build_private_artifact_with_ssh_v2(receipt_wire,
-        signature_text, expected, gates.gates, ssh, downloaded_path,
-        private_artifact_parent, artifact_limit)
+    val decision = verify_signed_build_private_artifact_with_ssh_v2(
+        receipt_wire, signature_text, expected, gates.gates, ssh,
+        downloaded_path, private_artifact_parent, artifact_limit)
+    consume_signed_build_private_decision_v2(decision, consume)
 
 export verify_protected_signed_build_candidate_v2

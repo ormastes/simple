@@ -20,6 +20,7 @@ use app.build.signed_build_stream.{
 }
 use app.build.signed_build_artifact_snapshot.{
     snapshot_signed_build_artifact_v2, SignedBuildSnapshotHandleV1,
+    signed_build_snapshot_path_v1, signed_build_snapshot_confirm_v1,
     signed_build_snapshot_release_v1}
 
 # Resource ceiling for both in-memory controllers, independent of receipt data.
@@ -27,8 +28,8 @@ use app.build.signed_build_artifact_snapshot.{
 # streaming entrypoint supports larger protected limits without whole-file arrays.
 # Retrieval stays caller-owned. Immutable handoff is facade-owned: the private
 # path decision carries a SignedBuildSnapshotHandleV1 (retained descriptor,
-# hashed through the descriptor) that the stream producer reads from and the
-# parent confirms around the child consumer (signed_build_artifact_snapshot).
+# hashed through the descriptor), and consume_signed_build_private_decision_v2
+# confirms it around the consumer and releases it on every path.
 val SIGNED_BUILD_VERIFIER_MAX_ARTIFACT_BYTES_V1 = 16777216
 
 struct SignedBuildSignatureResultV1:
@@ -240,9 +241,52 @@ fn verify_signed_build_private_artifact_v2(
         signature, gates, copied.digest, copied.length)
     val handle = copied.handle.unwrap()
     if admitted.decision != "REUSE":
-        signed_build_snapshot_release_v1(handle)
+        if not signed_build_snapshot_release_v1(handle):
+            return SignedBuildFileDecisionV2(_verification_full_build_v1(
+                admitted.reason + "; snapshot-release-failed"), "", "", None)
         return SignedBuildFileDecisionV2(admitted, "", "", None)
     SignedBuildFileDecisionV2(admitted, copied.snapshot_root,
         copied.snapshot_path, Some(handle))
 
+fn _private_consume_reason_v2(handle: SignedBuildSnapshotHandleV1,
+        consume: fn(text) -> bool) -> text:
+    if not signed_build_snapshot_confirm_v1(handle):
+        return "snapshot-changed-before-consume"
+    if not consume(signed_build_snapshot_path_v1(handle)):
+        return "consumer-failed"
+    if not signed_build_snapshot_confirm_v1(handle):
+        return "snapshot-changed-after-consume"
+    ""
+
+fn consume_signed_build_private_decision_v2(decision: SignedBuildFileDecisionV2,
+        consume: fn(text) -> bool) -> SignedBuildFileDecisionV2:
+    """Run the consumer on a REUSE snapshot, confirmed around it, then release.
+
+    The snapshot is confirmed before the consumer is given its path and again
+    after the consumer returns; a changed snapshot, a failed consumer or a
+    failed release yields FULL_BUILD. The handle is released exactly once on
+    every path, and the returned decision never carries a root, path or
+    handle. A non-REUSE decision is returned without calling the consumer.
+    """
+    if decision.snapshot.is_none():
+        if decision.admission.decision == "REUSE":
+            return SignedBuildFileDecisionV2(
+                _verification_full_build_v1("snapshot-handle-missing"),
+                "", "", None)
+        return SignedBuildFileDecisionV2(decision.admission, "", "", None)
+    val handle = decision.snapshot.unwrap()
+    var reason = "snapshot-not-reusable"
+    if decision.admission.decision == "REUSE":
+        reason = _private_consume_reason_v2(handle, consume)
+    if not signed_build_snapshot_release_v1(handle):
+        if reason == "":
+            reason = "snapshot-release-failed"
+        else:
+            reason = reason + "; snapshot-release-failed"
+    if reason != "":
+        return SignedBuildFileDecisionV2(_verification_full_build_v1(reason),
+            "", "", None)
+    SignedBuildFileDecisionV2(decision.admission, "", "", None)
+
 export SignedBuildFileDecisionV2, verify_signed_build_private_artifact_v2
+export consume_signed_build_private_decision_v2
