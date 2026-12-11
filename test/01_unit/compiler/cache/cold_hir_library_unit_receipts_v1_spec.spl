@@ -1,29 +1,47 @@
+# @req REQ-SSPEC-COMPILER
+"""Library-unit object publication covers every owned source, including objectless modules."""
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_aot_native_output.{driver_cold_hir_persist_verified_objects_v1}
+use std.io_runtime.{env_get, env_set}
 use std.spec.{describe, it, expect}
 use compiler.driver.cache.cold_hir_semantic_seed_v1.{
     ColdHirSemanticSeedV1, ColdHirTypedReceiptV1
 }
 use compiler.driver.cache.cold_hir_native_object_persistence_v1.{
-    cold_hir_receipts_produced_v1
+    cold_hir_library_unit_receipts_v1
 }
-
-# A library unit build lowers only its own modules; the dependency skeletons it
-# parsed have typed receipts but no object and no objectless record. Only the
-# produced modules are this build's cold-HIR publication.
 
 fn _receipt(name: text) -> ColdHirTypedReceiptV1:
     ColdHirTypedReceiptV1(ColdHirSemanticSeedV1(name, "src/{name}.spl", "d", "i", "a", []), "", "")
 
-describe "cold_hir_receipts_produced_v1":
-    it "keeps modules with an object or an objectless record, drops skeletons":
-        val objects: Dict<text, text> = {"own_a": "a.o"}
-        val objectless: Dict<text, bool> = {"own_facade": true}
-        val kept = cold_hir_receipts_produced_v1(
-            [_receipt("own_a"), _receipt("dep_leaf"), _receipt("own_facade")], objects, objectless)
+describe "cold_hir_library_unit_receipts_v1":
+    it "keeps exactly the declared source identities, in receipt order":
+        val selected = cold_hir_library_unit_receipts_v1(
+            [_receipt("own_a"), _receipt("dep_leaf"), _receipt("own_facade")],
+            ["src/own_facade.spl", "src/own_a.spl"])
+        expect(selected.is_ok()).to_equal(true)
+        val kept = selected.unwrap()
         expect(kept.len()).to_equal(2)
         expect(kept[0].seed.module_identity).to_equal("own_a")
         expect(kept[1].seed.module_identity).to_equal("own_facade")
 
-    it "keeps nothing when nothing was produced":
-        val objects: Dict<text, text> = {}
-        val objectless: Dict<text, bool> = {}
-        expect(cold_hir_receipts_produced_v1([_receipt("dep_leaf")], objects, objectless).len()).to_equal(0)
+    it "names a declared source missing its typed receipt":
+        val selected = cold_hir_library_unit_receipts_v1([_receipt("dep_leaf")], ["src/own_a.spl"])
+        expect(selected.unwrap_err()).to_equal("cold-object-library-unit-missing-receipt:src/own_a.spl")
+
+    it "refuses duplicate receipts for one declared source":
+        val selected = cold_hir_library_unit_receipts_v1(
+            [_receipt("own_a"), _receipt("own_a")], ["src/own_a.spl"])
+        expect(selected.unwrap_err()).to_equal("cold-object-library-unit-duplicate-receipt:src/own_a.spl")
+
+describe "library-unit cold-HIR object publication":
+    it "refuses an owned module without either an accepted object or an objectless record":
+        val ctx = CompileContext.create(driver_core_compile_options_default())
+        ctx.cold_hir_typed_receipts = [_receipt("facade"), _receipt("missing"), _receipt("skeleton")]
+        ctx.cold_hir_objectless_modules["facade"] = true
+        val previous = env_get("SIMPLE_LIBRARY_UNIT_OWN_PATHS") ?? ""
+        env_set("SIMPLE_LIBRARY_UNIT_OWN_PATHS", "src/facade.spl\nsrc/missing.spl")
+        val reason = driver_cold_hir_persist_verified_objects_v1(ctx, "build/own-receipt-spec")
+        env_set("SIMPLE_LIBRARY_UNIT_OWN_PATHS", previous)
+        expect(reason).to_equal("cold-object-inventory-incomplete")
