@@ -1,7 +1,7 @@
 # Seed interpreter registers no `spl_memtrack_*` extern
 
 - **Date:** 2026-12-11
-- **Status:** OPEN
+- **Status:** fixed in source 2026-12-11 (`interpreter_extern/memtrack.rs`); takes effect in any seed built after that
 - **Severity:** P2 (blocks interpreter-mode specs that enable the memory tracker)
 - **Area:** Rust seed interpreter extern registry
 
@@ -42,3 +42,17 @@ Register `spl_memtrack_enable`, `spl_memtrack_disable`, `spl_memtrack_is_enabled
 `spl_memtrack_snapshot`, `spl_memtrack_count_since`, `spl_memtrack_bytes_since`,
 `spl_memtrack_live_count`, `spl_memtrack_live_bytes` and `spl_memtrack_reset` in
 the interpreter's extern dispatch, backed by the runtime's own functions.
+
+## Fix (2026-12-11)
+
+`src/compiler_rust/compiler/src/interpreter_extern/memtrack.rs` forwards
+`spl_memtrack_{enable,disable,is_enabled,snapshot,live_count,live_bytes,reset,count_since,bytes_since,clear_listener}`
+to the C runtime functions already linked through the runtime crate, and
+`interpreter_extern/mod.rs` registers them. `spl_memtrack_set_listener` is not
+registered: it takes a native callback pointer the interpreter cannot supply.
+
+Observed with a seed built from that source (`cargo build --release --bin simple`):
+both affected specs went from `executed=3 passed=2 failed=1` to
+`executed=3 passed=3 failed=0`. The seed deployed at
+`src/compiler_rust/target/bootstrap/simple` on the working host predates the
+fix and still fails them until it is rebuilt.

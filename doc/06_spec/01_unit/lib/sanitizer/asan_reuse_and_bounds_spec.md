@@ -38,6 +38,17 @@ spec. Unsupported: instrumented (automatic) ASan.
 Both scenarios failed before the fix: the reused id reported a use-after-free,
 and the wrapped offset was accepted as in bounds.
 
+## Scope
+The modules imported by this spec, driven through their public functions only.
+## Assumptions and preconditions
+Run from the repository root. No hardware, network or deployed service is needed.
+## Traceability
+Each scenario names the requirement ids it covers.
+## Evidence
+Each scenario builds a capture string from the values it observed and asserts on that string, so a failure shows the observed values.
+## Generation history
+The manual under doc/06_spec is generated from this file by spipe-docgen; change the spec, not the manual.
+
 ## Scenarios
 
 ### ASan allocation id reuse and overflow-safe bounds
@@ -130,4 +141,6 @@ expect(asan_error_count()).to_equal(2)  # oracle: exactly the two rejected probe
 
 </details>
 
-Source: `test/01_unit/lib/sanitizer/asan_reuse_and_bounds_spec.spl`; SHA-256: `80709237833d86954b6a52df5f1f5ad46a9ded01f0448ecb4bdadf532d97ef58`.
+## Provenance
+
+Source: `test/01_unit/lib/sanitizer/asan_reuse_and_bounds_spec.spl`; SHA-256: `d29ce1c8503ef89a0ae8f3adb75f45c608129ebc801c3c32f629c05284ff8365`.

@@ -1,8 +1,8 @@
 # Bounded incremental pure-Simple USTAR decoder. No filesystem, codec or payload
 # retention. Start is emitted only after the shared header validation succeeds;
 # callers apply package host-path policy before accepting Data into private staging.
-use std.common.archive.ustar.{UstarEntryHeader, ustar_decode_header, ustar_decode_local_pax_header}
-use std.common.archive.pax_local.{PaxLocalMetadataV1, pax_local_metadata_v1, pax_local_metadata_utf8_v1}
+use std.common.archive.ustar.{UstarEntryHeader, ustar_decode_header, ustar_decode_local_pax_header, ustar_decode_global_pax_header}
+use std.common.archive.pax_local.{PaxLocalMetadataV1, PaxExtendedMetadataV1, pax_local_metadata_v1, pax_local_metadata_utf8_v1, pax_local_metadata_extended_v1, pax_global_metadata_v1}
 
 enum UstarStreamEvent:
     Start(UstarEntryHeader)
@@ -35,15 +35,20 @@ pub struct UstarStreamReader:
     terminator_bytes: i64
     max_pax_bytes: i64
     allow_pax_utf8: bool
+    allow_global_pax: bool
     reading_pax: bool
+    reading_global_pax: bool
     pax_bytes: [u8]
     pending_pax: PaxLocalMetadataV1?
+    pending_pax_ext: PaxExtendedMetadataV1?
+    global_pax: PaxExtendedMetadataV1?
+    last_member_pax: PaxExtendedMetadataV1?
 
 impl UstarStreamReader:
     @allow(primitive_api) # reason: explicit bounded byte and member counts at the archive stream boundary
     static fn create(max_archive_bytes: i64, max_files: i64, max_entry_bytes: i64,
             max_chunk_bytes: i64) -> Result<UstarStreamReader, text>:
-        UstarStreamReader._create(max_archive_bytes, max_files, max_entry_bytes, max_chunk_bytes, 0, false)
+        UstarStreamReader._create(max_archive_bytes, max_files, max_entry_bytes, max_chunk_bytes, 0, false, false)
 
     # Explicit structural-only profile; canonical package readers call create().
     @allow(primitive_api) # reason: explicit archive, member and local metadata wire budgets
@@ -51,7 +56,7 @@ impl UstarStreamReader:
             max_chunk_bytes: i64, max_pax_bytes: i64) -> Result<UstarStreamReader, text>:
         if max_pax_bytes <= 0 or max_pax_bytes > 4096 or max_entry_bytes > 1099511627776:
             return Err("Invalid local PAX stream limits")
-        UstarStreamReader._create(max_archive_bytes, max_files, max_entry_bytes, max_chunk_bytes, max_pax_bytes, false)
+        UstarStreamReader._create(max_archive_bytes, max_files, max_entry_bytes, max_chunk_bytes, max_pax_bytes, false, false)
 
     # Explicit UTF-8 local PAX structural profile; ASCII default stays unchanged.
     @allow(primitive_api) # reason: explicit archive, member and local metadata wire budgets
@@ -59,11 +64,22 @@ impl UstarStreamReader:
             max_chunk_bytes: i64, max_pax_bytes: i64) -> Result<UstarStreamReader, text>:
         if max_pax_bytes <= 0 or max_pax_bytes > 4096 or max_entry_bytes > 1099511627776:
             return Err("Invalid local PAX stream limits")
-        UstarStreamReader._create(max_archive_bytes, max_files, max_entry_bytes, max_chunk_bytes, max_pax_bytes, true)
+        UstarStreamReader._create(max_archive_bytes, max_files, max_entry_bytes, max_chunk_bytes, max_pax_bytes, true, false)
+
+    # Explicit PAX profile supporting POSIX.1-2001 global ('g') and local ('x') extended headers.
+    @allow(primitive_api) # reason: explicit archive, member, metadata wire budgets and PAX profile flags
+    static fn create_with_pax_profile(max_archive_bytes: i64, max_files: i64, max_entry_bytes: i64,
+            max_chunk_bytes: i64, max_pax_bytes: i64, allow_pax_utf8: bool,
+            allow_global_pax: bool) -> Result<UstarStreamReader, text>:
+        if max_pax_bytes <= 0 or max_pax_bytes > 4096 or max_entry_bytes > 1099511627776:
+            return Err("Invalid PAX stream limits")
+        UstarStreamReader._create(max_archive_bytes, max_files, max_entry_bytes, max_chunk_bytes,
+            max_pax_bytes, allow_pax_utf8, allow_global_pax)
 
     @allow(primitive_api) # reason: internal exact wire byte budgets
     static fn _create(max_archive_bytes: i64, max_files: i64, max_entry_bytes: i64,
-            max_chunk_bytes: i64, max_pax_bytes: i64, allow_pax_utf8: bool) -> Result<UstarStreamReader, text>:
+            max_chunk_bytes: i64, max_pax_bytes: i64, allow_pax_utf8: bool,
+            allow_global_pax: bool) -> Result<UstarStreamReader, text>:
         if max_archive_bytes < 1024 or max_files < 0 or max_entry_bytes < 0 or
                 max_entry_bytes > max_archive_bytes or max_chunk_bytes <= 0 or
                 max_chunk_bytes > max_archive_bytes:
@@ -72,7 +88,10 @@ impl UstarStreamReader:
             max_entry_bytes: max_entry_bytes, max_chunk_bytes: max_chunk_bytes,
             phase: UstarStreamPhase.Header, header: [], seen: {}, input_bytes: 0,
             files: 0, payload_remaining: 0, padding_remaining: 0, terminator_bytes: 0,
-            max_pax_bytes: max_pax_bytes, allow_pax_utf8: allow_pax_utf8, reading_pax: false, pax_bytes: [], pending_pax: None))
+            max_pax_bytes: max_pax_bytes, allow_pax_utf8: allow_pax_utf8,
+            allow_global_pax: allow_global_pax, reading_pax: false, reading_global_pax: false,
+            pax_bytes: [], pending_pax: None, pending_pax_ext: None,
+            global_pax: None, last_member_pax: None))
 
     me feed(chunk: [u8]) -> Result<[UstarStreamEvent], text>:
         if self.phase == UstarStreamPhase.Failed:
@@ -86,6 +105,7 @@ impl UstarStreamReader:
                 self.header = []
                 self.pax_bytes = []
                 self.pending_pax = None
+                self.pending_pax_ext = None
                 Err(reason)
 
     me _consume(chunk: [u8]) -> Result<[UstarStreamEvent], text>:
@@ -155,6 +175,22 @@ impl UstarStreamReader:
                 continue
             if self.files >= self.max_files:
                 return Err("USTAR member limit exceeded")
+            if self.max_pax_bytes > 0 and self.allow_global_pax and self.header[156] == 103u8:
+                if val metadata = self.pending_pax:
+                    return Err("Global PAX header cannot follow pending local PAX header")
+                val envelope = ustar_decode_global_pax_header(self.header)?
+                val padding = (512 - envelope.size % 512) % 512
+                if envelope.size <= 0 or envelope.size > self.max_pax_bytes or
+                        envelope.size + padding > self.max_archive_bytes - self.input_bytes - 1024:
+                    return Err("Global PAX metadata limit exceeded")
+                self.header = []
+                self.reading_pax = true
+                self.reading_global_pax = true
+                self.pax_bytes = []
+                self.payload_remaining = envelope.size
+                self.padding_remaining = padding
+                self.phase = UstarStreamPhase.Payload
+                continue
             if self.max_pax_bytes > 0 and self.header[156] == 120u8:
                 if val metadata = self.pending_pax:
                     return Err("Consecutive local PAX headers are unsupported")
@@ -165,20 +201,47 @@ impl UstarStreamReader:
                     return Err("Local PAX metadata limit exceeded")
                 self.header = []
                 self.reading_pax = true
+                self.reading_global_pax = false
                 self.pax_bytes = []
                 self.payload_remaining = envelope.size
                 self.padding_remaining = padding
                 self.phase = UstarStreamPhase.Payload
                 continue
             val raw_entry = ustar_decode_header(self.header)?
-            var entry = raw_entry
+            var path = raw_entry.path
+            var size = raw_entry.size
+            var eff_mtime: text? = None
+            var eff_uid: i64? = None
+            var eff_gid: i64? = None
+            var eff_uname: text? = None
+            var eff_gname: text? = None
+            if val gmeta = self.global_pax:
+                if val gp = gmeta.path: path = gp
+                if val gs = gmeta.size: size = gs
+                eff_mtime = gmeta.mtime
+                eff_uid = gmeta.uid
+                eff_gid = gmeta.gid
+                eff_uname = gmeta.uname
+                eff_gname = gmeta.gname
+            if val lmeta = self.pending_pax_ext:
+                if val lp = lmeta.path: path = lp
+                if val ls = lmeta.size: size = ls
+                if val lm = lmeta.mtime: eff_mtime = Some(lm)
+                if val lu = lmeta.uid: eff_uid = Some(lu)
+                if val lg = lmeta.gid: eff_gid = Some(lg)
+                if val lun = lmeta.uname: eff_uname = Some(lun)
+                if val lgn = lmeta.gname: eff_gname = Some(lgn)
+                self.pending_pax_ext = None
             if val metadata = self.pending_pax:
-                var path = raw_entry.path
-                var size = raw_entry.size
                 if val selected_path = metadata.path: path = selected_path
                 if val selected_size = metadata.size: size = selected_size
-                entry = UstarEntryHeader(path: path, mode: raw_entry.mode, size: size)
                 self.pending_pax = None
+            val entry = UstarEntryHeader(path: path, mode: raw_entry.mode, size: size)
+            if self.allow_global_pax:
+                self.last_member_pax = Some(PaxExtendedMetadataV1(
+                    path: Some(path), size: Some(size), mtime: eff_mtime,
+                    uid: eff_uid, gid: eff_gid, uname: eff_uname, gname: eff_gname
+                ))
             self.header = []
             if self.seen.contains_key(entry.path):
                 return Err("Duplicate USTAR path: {entry.path}")
@@ -199,11 +262,34 @@ impl UstarStreamReader:
         Ok(events)
 
     me _finish_pax() -> Result<(), text>:
-        val metadata = if self.allow_pax_utf8:
-            pax_local_metadata_utf8_v1(self.pax_bytes, self.max_pax_bytes, self.max_entry_bytes)?
+        if self.reading_global_pax:
+            val incoming = pax_global_metadata_v1(self.pax_bytes, self.max_pax_bytes, self.max_entry_bytes, self.allow_pax_utf8)?
+            var merged = incoming
+            if val prev = self.global_pax:
+                val m_path = if incoming.path.is_some(): incoming.path else: prev.path
+                val m_size = if incoming.size.is_some(): incoming.size else: prev.size
+                val m_mtime = if incoming.mtime.is_some(): incoming.mtime else: prev.mtime
+                val m_uid = if incoming.uid.is_some(): incoming.uid else: prev.uid
+                val m_gid = if incoming.gid.is_some(): incoming.gid else: prev.gid
+                val m_uname = if incoming.uname.is_some(): incoming.uname else: prev.uname
+                val m_gname = if incoming.gname.is_some(): incoming.gname else: prev.gname
+                merged = PaxExtendedMetadataV1(path: m_path, size: m_size, mtime: m_mtime,
+                    uid: m_uid, gid: m_gid, uname: m_uname, gname: m_gname)
+            self.global_pax = Some(merged)
+            self.pax_bytes = []
+            self.reading_pax = false
+            self.reading_global_pax = false
+            return Ok(())
+        if self.allow_global_pax:
+            val ext = pax_local_metadata_extended_v1(self.pax_bytes, self.max_pax_bytes, self.max_entry_bytes, self.allow_pax_utf8)?
+            self.pending_pax_ext = Some(ext)
+            self.pending_pax = Some(PaxLocalMetadataV1(path: ext.path, size: ext.size))
         else:
-            pax_local_metadata_v1(self.pax_bytes, self.max_pax_bytes, self.max_entry_bytes)?
-        self.pending_pax = Some(metadata)
+            val metadata = if self.allow_pax_utf8:
+                pax_local_metadata_utf8_v1(self.pax_bytes, self.max_pax_bytes, self.max_entry_bytes)?
+            else:
+                pax_local_metadata_v1(self.pax_bytes, self.max_pax_bytes, self.max_entry_bytes)?
+            self.pending_pax = Some(metadata)
         self.pax_bytes = []
         self.reading_pax = false
         Ok(())

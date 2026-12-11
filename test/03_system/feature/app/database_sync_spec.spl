@@ -142,15 +142,22 @@ struct FileLock:
     lock_path: text
     released: bool
 
+# A database operation running on its own isolated OS thread.
+# wait() joins the worker and returns the value the operation produced.
 struct Task<T>:
-    value: T
+    handle: i64
 
 impl Task<T>:
-    static fn completed(result: T) -> Task<T>:
-        Task(value: result)
-
     fn wait() -> T:
-        self.value
+        val result = rt_thread_join(self.handle)
+        rt_thread_free(self.handle)
+        result
+
+# Thread SFFI. std.concurrent.thread's ThreadHandle.join() is typed `-> i64?`,
+# so it cannot hand a Result/struct back; join through the runtime directly.
+extern fn rt_thread_spawn_isolated_with_args(closure: Any, data1: Any, data2: Any) -> i64
+extern fn rt_thread_join(handle: i64) -> Any
+extern fn rt_thread_free(handle: i64)
 
 # External FFI
 extern fn rt_file_exists(path: text) -> bool
@@ -1051,24 +1058,28 @@ fn current_time_ms() -> i64:
     # Get current time in milliseconds
     rt_current_time_ms()
 
+fn load_todo_db_worker(path: text, _unused: i64) -> Result<TodoDb, text>:
+    load_todo_db(path)
+
+fn read_database_worker(path: text, _unused: i64) -> Result<(), text>:
+    match load_todo_db(path):
+        Ok(_) : Ok(())
+        Err(e) : Err(e)
+
 fn async_save_todo_db(path: text, db: TodoDb) -> Task<Result<(), text>>:
-    # Async save in background
-    # TODO: Implement async operations when Task type is available
-    Task.completed(save_todo_db(path, db))
+    # Save on a background thread; wait() joins it
+    Task(handle: rt_thread_spawn_isolated_with_args(save_todo_db, path, db))
 
 fn async_load_todo_db(path: text) -> Task<Result<TodoDb, text>>:
-    # Async load in background
-    # TODO: Implement async operations when Task type is available
-    Task.completed(load_todo_db(path))
+    # Load on a background thread; wait() joins it
+    Task(handle: rt_thread_spawn_isolated_with_args(load_todo_db_worker, path, 0))
 
 fn async_read_database(path: text) -> Task<Result<(), text>>:
-    # Async read database
-    # TODO: Implement async operations when Task type is available
-    Task.completed(Ok(()))
+    # Read (load and discard) on a background thread; wait() joins it
+    Task(handle: rt_thread_spawn_isolated_with_args(read_database_worker, path, 0))
 
 fn async_write_database(path: text, db: TodoDb) -> Task<Result<(), text>>:
-    # Async write database
-    # TODO: Implement async operations when Task type is available
-    Task.completed(save_todo_db(path, db))
+    # Write on a background thread; wait() joins it
+    Task(handle: rt_thread_spawn_isolated_with_args(save_todo_db, path, db))
 
 # External FFI declarations (declared above)

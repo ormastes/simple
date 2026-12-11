@@ -280,3 +280,29 @@ Spec: test/01_unit/lib/text/text_unit_parity_scanner_spec.spl
   - `test/01_unit/app/scv/github_provider_spec.spl`: **9/9 PASS**
   - `test/01_unit/app/duplicate_check/semantic_spec.spl`: **41/41 PASS**
   - `test/01_unit/app/lsp_handlers_spec.spl`: **8/8 PASS**
+
+## 2026-12-11 Batch 7 Parser/Codec/Protocol/Path Migration (`work/rel100-ss6-lenscan2-20261211`, release/1.0.0)
+
+- **Migrated 42 len()-bounded scanners in 28 files** to `byte_len()` / `byte_at()` / `substring()`:
+  - protocol: `debug/{nogc_sync_mut,nogc_async_mut}/remote/protocol/gdb_rsp` (`compute_checksum`, `_hex_to_i32`),
+    `mcpgdb/resident_mi_v1` (`resident_mi_quote_v1`, `resident_mi_record_v1`, `resident_newline_v1`, `resident_take_line_v1`),
+    `stomp/message` (`encode_stomp_header_value`), `stomp/utilities` (`count_frames`), `http_server/tls_server`
+    (`alpn_from_extension_hex`), `contracts/mux/wire_primitives_v1` (`mux_wire_decode_u64_v1`), `structural/wire` (`wire_magic`),
+    `ui.ipc/protocol` (`_hex4_to_int`), `web/browser_session_url` (hostname / port / scheme scanners)
+  - codec / parser: `{nogc_sync_mut,nogc_async_mut}/df/df_io` (`csv_has_decimal`, `parse_csv_f64`, `parse_iso_date_days`),
+    `database/vector/codec` (`_parse_vector_f64`), `config_core/schema` (`config_parse_int`, `config_is_int_text`, `config_is_f64_text`),
+    `convert` (`parse_positive_i64_exact_or_zero`), `package/semver_old` (`parse_int_component`),
+    `{nogc_sync_mut,nogc_async_mut}/env/variables` (`expand_var`), `contracts/container/host_capability_sdn_v1` (`_decode_v1`),
+    hex decoders in `spipe/model/uid`, `js/node/buffer_module`, `composition/abi_digest`,
+    `llm_caret/claude_full/bridge` (`parseLeadingInt`, `parseSafeInteger`, `trimTrailingSlashes` x2)
+  - path: `oci/descriptor_v1` (`oci_layer_whiteout_target_v1`), `orchestration/resource_v1` (`resource_envelope_path`),
+    `ui/renderdoc_diff/jsonflat` (`json_pair_has_prefix`)
+- **Seed finding:** on the tracked `bin/simple.exe`, `char_code_at(i)` is character-indexed (`"h\u{e9}llo".char_code_at(2)` = 108),
+  so `len()` + `char_code_at` loops were moved to `byte_len()` + `byte_at()`, never to `byte_len()` + `char_code_at()`.
+- **Baselines pruned:** exactly the rows `check-text-len-unit-mix.shs --changed origin/release/1.0.0..HEAD src/lib src/app` reported
+  stale — 42 from `text_len_bounded_byte_scan_baseline.txt` (**646 -> 604**) and 3 from `text_len_unit_mix_baseline.txt`
+  (**642 -> 639**). Re-run: `PASS — 28 touched file(s) checked, ... 0 new, 0 stale`.
+- **Regression spec:** `test/01_unit/lib/text/non_ascii_parser_codec_scanners_spec.spl` uses the built-in describe/it (no
+  `use std.spec.*`, which does not load on the seed). `bin/simple.exe run` before the fix: 0/3 (checksum `e9` vs `6c`, whiteout
+  target cut to `etc/caf\xC3`, envelope cut to `caf\xC3`); after: **3/3 PASS**.
+- Remains open with 604 baselined rows.

@@ -76,30 +76,107 @@ fn _retained_zip_approved_name(central: [u8], start: i64, length: i64, expected:
         if equal: return name
     ""
 
+val ZIP64_EOCD_SIG: u32 = 0x06064B50u32
+val ZIP64_EOCD_LOCATOR_SIG: u32 = 0x07064B50u32
+val ZIP64_EXTRA_ID: u16 = 0x0001u16
+val ZIP64_MAX_ARCHIVE_BYTES: u64 = 17179869184u64
+
+fn _read_u64_le(data: [u8], offset: i64) -> u64:
+    val lo = read_u32_le(data, offset) as u64
+    val hi = read_u32_le(data, offset + 4) as u64
+    lo | (hi << 32u64)
+
+fn _parse_zip64_extra_fields(extra: [u8], need_uncomp: bool, need_comp: bool, need_offset: bool,
+        fallback_uncomp: u64, fallback_comp: u64, fallback_offset: u64) -> Result<(u64, u64, u64), text>:
+    if extra.len() < 4:
+        return Err("ZIP_RETAINED_ZIP64_EXTRA")
+    val header_id = read_u16_le(extra, 0)
+    val data_size = read_u16_le(extra, 2) as i64
+    if header_id != ZIP64_EXTRA_ID or 4 + data_size != extra.len():
+        return Err("ZIP_RETAINED_ZIP64_EXTRA")
+    var expected_bytes = 0
+    if need_uncomp: expected_bytes = expected_bytes + 8
+    if need_comp: expected_bytes = expected_bytes + 8
+    if need_offset: expected_bytes = expected_bytes + 8
+    if data_size != expected_bytes:
+        return Err("ZIP_RETAINED_ZIP64_EXTRA")
+    var pos = 4
+    var uncomp = fallback_uncomp
+    var comp = fallback_comp
+    var loc_off = fallback_offset
+    if need_uncomp:
+        uncomp = _read_u64_le(extra, pos)
+        pos = pos + 8
+    if need_comp:
+        comp = _read_u64_le(extra, pos)
+        pos = pos + 8
+    if need_offset:
+        loc_off = _read_u64_le(extra, pos)
+        pos = pos + 8
+    Ok((uncomp, comp, loc_off))
+
+fn _slice_u8_range(data: [u8], start: i64, length: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < length:
+        out.push(data[start + i])
+        i = i + 1
+    out
+
 # Read the bounded, exact metadata of one regular local record. Comparing the
 # fixed fields and raw name prevents interpreting inconsistent central records.
 fn _retained_zip_local(file: RetainedFile, central: [u8], pos: i64,
         local_offset: u64, central_offset: u64, metadata_used: u64,
-        limits: RetainedZipLimits) -> Result<u64, text>:
+        limits: RetainedZipLimits, allow_zip64: bool,
+        expected_comp: u64, expected_expanded: u64) -> Result<u64, text>:
     val name_length = read_u16_le(central, pos + 28) as i64
-    val local_bytes = (30 + name_length) as u64
-    if local_offset > central_offset or local_bytes > central_offset - local_offset:
+    val base_local_bytes = (30 + name_length) as u64
+    if local_offset > central_offset or base_local_bytes > central_offset - local_offset:
         return Err("ZIP_RETAINED_LOCAL_RANGE")
-    if metadata_used > limits.max_metadata_bytes or local_bytes > limits.max_metadata_bytes - metadata_used:
+    if metadata_used > limits.max_metadata_bytes or base_local_bytes > limits.max_metadata_bytes - metadata_used:
         return Err("ZIP_RETAINED_METADATA_QUOTA")
-    val local = retained_file_read_exact_at(file, local_offset, local_bytes as i64)?
-    if read_u32_le(local, 0) != ZIP_LOCAL_FILE_SIG or read_u16_le(local, 26) as i64 != name_length or
-            read_u16_le(local, 28) != 0u16:
+    val local = retained_file_read_exact_at(file, local_offset, base_local_bytes as i64)?
+    val local_extra_len = read_u16_le(local, 28) as i64
+    if read_u32_le(local, 0) != ZIP_LOCAL_FILE_SIG or read_u16_le(local, 26) as i64 != name_length:
         return Err("ZIP_RETAINED_LOCAL_HEADER")
-    # Version needed through expanded size occupy identical bytes, shifted by
-    # two bytes in the central header (version made by precedes them).
-    for i in 0..22:
-        if local[4 + i] != central[pos + 6 + i]:
-            return Err("ZIP_RETAINED_LOCAL_MISMATCH")
+    if not allow_zip64:
+        if local_extra_len != 0:
+            return Err("ZIP_RETAINED_LOCAL_HEADER")
+        # Version needed through expanded size occupy identical bytes, shifted by
+        # two bytes in the central header (version made by precedes them).
+        for i in 0..22:
+            if local[4 + i] != central[pos + 6 + i]:
+                return Err("ZIP_RETAINED_LOCAL_MISMATCH")
+    else:
+        # Compare version needed, flags, method, mod time/date, and CRC-32 (bytes 4..18).
+        for i in 0..14:
+            if local[4 + i] != central[pos + 6 + i]:
+                return Err("ZIP_RETAINED_LOCAL_MISMATCH")
+        val loc_comp32 = read_u32_le(local, 18) as u64
+        val loc_uncomp32 = read_u32_le(local, 22) as u64
+        val total_local_bytes = (30 + name_length + local_extra_len) as u64
+        if total_local_bytes > central_offset - local_offset:
+            return Err("ZIP_RETAINED_LOCAL_RANGE")
+        if total_local_bytes > limits.max_metadata_bytes - metadata_used:
+            return Err("ZIP_RETAINED_METADATA_QUOTA")
+        if local_extra_len == 0:
+            if loc_comp32 == 4294967295u64 or loc_uncomp32 == 4294967295u64:
+                return Err("ZIP_RETAINED_ZIP64_EXTRA")
+            if loc_comp32 != expected_comp or loc_uncomp32 != expected_expanded:
+                return Err("ZIP_RETAINED_LOCAL_MISMATCH")
+        else:
+            if local_extra_len != 20:
+                return Err("ZIP_RETAINED_LOCAL_HEADER")
+            if loc_comp32 != 4294967295u64 or loc_uncomp32 != 4294967295u64:
+                return Err("ZIP_RETAINED_ZIP64_EXTRA")
+            val extra_bytes = retained_file_read_exact_at(file, local_offset + base_local_bytes, local_extra_len)?
+            val (loc_uncomp64, loc_comp64, _) = _parse_zip64_extra_fields(extra_bytes, true, true, false, 0u64, 0u64, 0u64)?
+            if loc_comp64 != expected_comp or loc_uncomp64 != expected_expanded:
+                return Err("ZIP_RETAINED_LOCAL_MISMATCH")
     for i in 0..name_length:
         if local[30 + i] != central[pos + 46 + i]:
             return Err("ZIP_RETAINED_NAME_MISMATCH")
-    Ok(local_offset + local_bytes)
+    Ok(local_offset + ((30 + name_length + local_extra_len) as u64))
 
 # Preflight exact expected flat names on the original retained handle. No file
 # is created and the sequential cursor is unchanged. The caller must retain
@@ -108,16 +185,23 @@ fn _retained_zip_local(file: RetainedFile, central: [u8], pos: i64,
 # every compression method except STORE) fail explicitly.
 pub fn inspect_retained_flat_zip(file: RetainedFile, expected_names: [text],
         limits: RetainedZipLimits) -> Result<[RetainedZipMember], text>:
-    _inspect_retained_flat_zip_core(file, expected_names, limits, false)
+    _inspect_retained_flat_zip_core(file, expected_names, limits, false, false)
 
 # Strict retained flat ZIP32 inventory allowing DEFLATE (method 8) alongside
 # STORE (method 0) within the same member/total expansion budgets.
 pub fn inspect_retained_flat_zip_deflate(file: RetainedFile, expected_names: [text],
         limits: RetainedZipLimits) -> Result<[RetainedZipMember], text>:
-    _inspect_retained_flat_zip_core(file, expected_names, limits, true)
+    _inspect_retained_flat_zip_core(file, expected_names, limits, true, false)
+
+# Strict retained flat ZIP64 inventory (also accepting classic ZIP32) with
+# explicit 64-bit EOCD/locator and ZIP64 extra field (0x0001) verification.
+@allow(primitive_api) # reason: explicit boolean DEFLATE codec toggle for ZIP64 envelope inspection
+pub fn inspect_retained_flat_zip64(file: RetainedFile, expected_names: [text],
+        limits: RetainedZipLimits, allow_deflate: bool) -> Result<[RetainedZipMember], text>:
+    _inspect_retained_flat_zip_core(file, expected_names, limits, allow_deflate, true)
 
 fn _inspect_retained_flat_zip_core(file: RetainedFile, expected_names: [text],
-        limits: RetainedZipLimits, allow_deflate: bool) -> Result<[RetainedZipMember], text>:
+        limits: RetainedZipLimits, allow_deflate: bool, allow_zip64: bool) -> Result<[RetainedZipMember], text>:
     if expected_names.len() == 0 or expected_names.len() > 256 or
             limits.max_metadata_bytes < 22u64 or limits.max_metadata_bytes > 1048576u64:
         return Err("ZIP_RETAINED_INVENTORY_QUOTA")
@@ -126,23 +210,74 @@ fn _inspect_retained_flat_zip_core(file: RetainedFile, expected_names: [text],
         if not _retained_zip_flat_name(name) or expected_folded.contains(name.lower()):
             return Err("ZIP_RETAINED_ALLOWLIST")
         expected_folded.push(name.lower())
-    if file.size < 22u64 or file.size >= 4294967295u64:
+    val max_file_size = if allow_zip64: ZIP64_MAX_ARCHIVE_BYTES else: 4294967294u64
+    if file.size < 22u64 or file.size > max_file_size:
         return Err("ZIP_RETAINED_ZIP32_SIZE")
     val eocd_offset = file.size - 22u64
     val end_record = retained_file_read_exact_at(file, eocd_offset, 22)?
     if read_u32_le(end_record, 0) != ZIP_EOCD_SIG or read_u16_le(end_record, 20) != 0u16 or
             read_u16_le(end_record, 4) != 0u16 or read_u16_le(end_record, 6) != 0u16:
         return Err("ZIP_RETAINED_EOCD_UNSUPPORTED")
-    val count = read_u16_le(end_record, 10) as i64
-    val central_size = read_u32_le(end_record, 12) as u64
-    val central_offset = read_u32_le(end_record, 16) as u64
-    if count == 65535 or central_size == 4294967295u64 or central_offset == 4294967295u64:
-        return Err("ZIP_RETAINED_ZIP64_UNSUPPORTED")
-    if count != expected_names.len() or read_u16_le(end_record, 8) as i64 != count:
-        return Err("ZIP_RETAINED_MEMBER_COUNT")
-    if central_offset > eocd_offset or central_size != eocd_offset - central_offset or central_size == 0u64:
+    val eocd_disk_count = read_u16_le(end_record, 8) as i64
+    val eocd_count = read_u16_le(end_record, 10) as i64
+    val eocd_central_size = read_u32_le(end_record, 12) as u64
+    val eocd_central_offset = read_u32_le(end_record, 16) as u64
+
+    var count = eocd_count
+    var central_size = eocd_central_size
+    var central_offset = eocd_central_offset
+    var central_end_limit = eocd_offset
+    var metadata_overhead = 22u64
+
+    var has_zip64_eocd = false
+    if allow_zip64 and eocd_offset >= 76u64:
+        val locator_offset = eocd_offset - 20u64
+        val locator = retained_file_read_exact_at(file, locator_offset, 20)?
+        if read_u32_le(locator, 0) == ZIP64_EOCD_LOCATOR_SIG:
+            if read_u32_le(locator, 4) != 0u32 or read_u32_le(locator, 16) != 1u32:
+                return Err("ZIP_RETAINED_ZIP64_LOCATOR")
+            val z64_offset = _read_u64_le(locator, 8)
+            if z64_offset + 56u64 != locator_offset:
+                return Err("ZIP_RETAINED_ZIP64_LOCATOR")
+            if 98u64 > limits.max_metadata_bytes:
+                return Err("ZIP_RETAINED_METADATA_QUOTA")
+            val z64 = retained_file_read_exact_at(file, z64_offset, 56)?
+            if read_u32_le(z64, 0) != ZIP64_EOCD_SIG or _read_u64_le(z64, 4) != 44u64:
+                return Err("ZIP_RETAINED_ZIP64_EOCD")
+            val z64_ver_needed = read_u16_le(z64, 14)
+            if z64_ver_needed < 10u16 or z64_ver_needed > 45u16 or
+                    read_u32_le(z64, 16) != 0u32 or read_u32_le(z64, 20) != 0u32:
+                return Err("ZIP_RETAINED_ZIP64_EOCD")
+            val z64_disk_entries = _read_u64_le(z64, 24)
+            val z64_total_entries = _read_u64_le(z64, 32)
+            if z64_disk_entries != z64_total_entries or z64_total_entries != (expected_names.len() as u64):
+                return Err("ZIP_RETAINED_MEMBER_COUNT")
+            val z64_cd_size = _read_u64_le(z64, 40)
+            val z64_cd_offset = _read_u64_le(z64, 48)
+            if eocd_count != 65535 and (eocd_count as u64) != z64_total_entries:
+                return Err("ZIP_RETAINED_ZIP64_EOCD")
+            if eocd_disk_count != 65535 and (eocd_disk_count as u64) != z64_disk_entries:
+                return Err("ZIP_RETAINED_ZIP64_EOCD")
+            if eocd_central_size != 4294967295u64 and eocd_central_size != z64_cd_size:
+                return Err("ZIP_RETAINED_ZIP64_EOCD")
+            if eocd_central_offset != 4294967295u64 and eocd_central_offset != z64_cd_offset:
+                return Err("ZIP_RETAINED_ZIP64_EOCD")
+            count = z64_total_entries as i64
+            central_size = z64_cd_size
+            central_offset = z64_cd_offset
+            central_end_limit = z64_offset
+            metadata_overhead = 98u64
+            has_zip64_eocd = true
+
+    if not has_zip64_eocd:
+        if eocd_count == 65535 or eocd_central_size == 4294967295u64 or eocd_central_offset == 4294967295u64:
+            return Err("ZIP_RETAINED_ZIP64_UNSUPPORTED")
+        if count != expected_names.len() or eocd_disk_count != count:
+            return Err("ZIP_RETAINED_MEMBER_COUNT")
+
+    if central_offset > central_end_limit or central_size != central_end_limit - central_offset or central_size == 0u64:
         return Err("ZIP_RETAINED_CENTRAL_RANGE")
-    if central_size > limits.max_metadata_bytes - 22u64:
+    if central_size > limits.max_metadata_bytes - metadata_overhead:
         return Err("ZIP_RETAINED_METADATA_QUOTA")
     val central = retained_file_read_exact_at(file, central_offset, central_size as i64)?
     var members: [RetainedZipMember] = []
@@ -150,15 +285,19 @@ fn _inspect_retained_flat_zip_core(file: RetainedFile, expected_names: [text],
     var pos = 0
     var local_offset = 0u64
     var expanded_total = 0u64
-    var metadata_used = 22u64 + central_size
+    var metadata_used = metadata_overhead + central_size
     for entry_index in 0..count:
         if pos > central.len() or central.len() - pos < 46 or read_u32_le(central, pos) != ZIP_CENTRAL_DIR_SIG:
             return Err("ZIP_RETAINED_CENTRAL_HEADER")
         val name_length = read_u16_le(central, pos + 28) as i64
+        val cd_extra_len = read_u16_le(central, pos + 30) as i64
         if name_length < 1 or name_length > 255 or name_length > central.len() - pos - 46:
             return Err("ZIP_RETAINED_NAME_RANGE")
-        if read_u16_le(central, pos + 30) != 0u16 or read_u16_le(central, pos + 32) != 0u16 or
-                read_u16_le(central, pos + 34) != 0u16:
+        if cd_extra_len > central.len() - pos - 46 - name_length:
+            return Err("ZIP_RETAINED_CENTRAL_HEADER")
+        if read_u16_le(central, pos + 32) != 0u16 or read_u16_le(central, pos + 34) != 0u16:
+            return Err("ZIP_RETAINED_CENTRAL_UNSUPPORTED")
+        if not allow_zip64 and cd_extra_len != 0:
             return Err("ZIP_RETAINED_CENTRAL_UNSUPPORTED")
         val version = read_u16_le(central, pos + 6)
         val flags = read_u16_le(central, pos + 8)
@@ -168,7 +307,8 @@ fn _inspect_retained_flat_zip_core(file: RetainedFile, expected_names: [text],
             flags == 0u16 or flags == 2u16 or flags == 4u16 or flags == 6u16 or flags == 2048u16 or flags == 2050u16
         else:
             flags == 0u16 or flags == 2048u16
-        if version < 10u16 or version > 20u16 or not flags_allowed or not method_allowed:
+        val max_version = if allow_zip64: 45u16 else: 20u16
+        if version < 10u16 or version > max_version or not flags_allowed or not method_allowed:
             return Err("ZIP_RETAINED_MEMBER_UNSUPPORTED")
         if not _retained_zip_regular(read_u16_le(central, pos + 4), read_u32_le(central, pos + 38)):
             return Err("ZIP_RETAINED_MEMBER_KIND")
@@ -176,11 +316,28 @@ fn _inspect_retained_flat_zip_core(file: RetainedFile, expected_names: [text],
         if name == "" or seen.contains(name):
             return Err("ZIP_RETAINED_MEMBER_ALLOWLIST")
         seen.push(name)
-        val compressed = read_u32_le(central, pos + 20) as u64
-        val expanded = read_u32_le(central, pos + 24) as u64
-        if compressed == 4294967295u64 or expanded == 4294967295u64 or
-                read_u32_le(central, pos + 42) == 4294967295u32:
-            return Err("ZIP_RETAINED_ZIP64_UNSUPPORTED")
+        val raw_comp = read_u32_le(central, pos + 20) as u64
+        val raw_exp = read_u32_le(central, pos + 24) as u64
+        val raw_loc = read_u32_le(central, pos + 42) as u64
+        var compressed = raw_comp
+        var expanded = raw_exp
+        var declared_local_offset = raw_loc
+        val need_z64_uncomp = raw_exp == 4294967295u64
+        val need_z64_comp = raw_comp == 4294967295u64
+        val need_z64_off = raw_loc == 4294967295u64
+        if need_z64_uncomp or need_z64_comp or need_z64_off:
+            if not allow_zip64:
+                return Err("ZIP_RETAINED_ZIP64_UNSUPPORTED")
+            if cd_extra_len == 0:
+                return Err("ZIP_RETAINED_ZIP64_EXTRA")
+            val cd_extra = _slice_u8_range(central, pos + 46 + name_length, cd_extra_len)
+            val (u64_exp, u64_comp, u64_off) = _parse_zip64_extra_fields(cd_extra,
+                need_z64_uncomp, need_z64_comp, need_z64_off, raw_exp, raw_comp, raw_loc)?
+            expanded = u64_exp
+            compressed = u64_comp
+            declared_local_offset = u64_off
+        elif cd_extra_len != 0:
+            return Err("ZIP_RETAINED_CENTRAL_UNSUPPORTED")
         if method == 0u16 and compressed != expanded:
             return Err("ZIP_RETAINED_STORE_SIZE")
         if method == 8u16 and (compressed == 0u64 or compressed > limits.max_member_bytes or compressed > 67108864u64):
@@ -188,9 +345,9 @@ fn _inspect_retained_flat_zip_core(file: RetainedFile, expected_names: [text],
         if expanded > limits.max_member_bytes or expanded > limits.max_total_expanded_bytes - expanded_total:
             return Err("ZIP_RETAINED_EXPANSION_QUOTA")
         expanded_total = expanded_total + expanded
-        if read_u32_le(central, pos + 42) as u64 != local_offset:
+        if declared_local_offset != local_offset:
             return Err("ZIP_RETAINED_LOCAL_ORDER")
-        val data_offset = _retained_zip_local(file, central, pos, local_offset, central_offset, metadata_used, limits)?
+        val data_offset = _retained_zip_local(file, central, pos, local_offset, central_offset, metadata_used, limits, allow_zip64, compressed, expanded)?
         metadata_used = metadata_used + (data_offset - local_offset)
         if compressed > central_offset - data_offset:
             return Err("ZIP_RETAINED_DATA_RANGE")
@@ -198,7 +355,7 @@ fn _inspect_retained_flat_zip_core(file: RetainedFile, expected_names: [text],
         members.push(RetainedZipMember(name: name, method: method, flags: flags,
             crc32: read_u32_le(central, pos + 16), compressed_size: compressed,
             expanded_size: expanded, data_offset: data_offset))
-        pos = pos + 46 + name_length
+        pos = pos + 46 + name_length + cd_extra_len
     if pos != central.len() or local_offset != central_offset:
         return Err("ZIP_RETAINED_UNACCOUNTED_BYTES")
     retained_file_identity_unchanged(file)?
@@ -238,15 +395,20 @@ fn _inflate_retained_zip_member(compressed: [u8], expected_expanded: u64, expect
 # checks ZIP consistency, not cryptographic identity.
 pub fn verify_retained_flat_zip_payloads(file: RetainedFile, expected_names: [text],
         limits: RetainedZipLimits) -> Result<[RetainedZipMember], text>:
-    _verify_retained_flat_zip_payloads_core(file, expected_names, limits, false)
+    _verify_retained_flat_zip_payloads_core(file, expected_names, limits, false, false)
 
 pub fn verify_retained_flat_zip_payloads_deflate(file: RetainedFile, expected_names: [text],
         limits: RetainedZipLimits) -> Result<[RetainedZipMember], text>:
-    _verify_retained_flat_zip_payloads_core(file, expected_names, limits, true)
+    _verify_retained_flat_zip_payloads_core(file, expected_names, limits, true, false)
+
+@allow(primitive_api) # reason: explicit boolean DEFLATE codec toggle for ZIP64 payload verification
+pub fn verify_retained_flat_zip64_payloads(file: RetainedFile, expected_names: [text],
+        limits: RetainedZipLimits, allow_deflate: bool) -> Result<[RetainedZipMember], text>:
+    _verify_retained_flat_zip_payloads_core(file, expected_names, limits, allow_deflate, true)
 
 fn _verify_retained_flat_zip_payloads_core(file: RetainedFile, expected_names: [text],
-        limits: RetainedZipLimits, allow_deflate: bool) -> Result<[RetainedZipMember], text>:
-    val members = _inspect_retained_flat_zip_core(file, expected_names, limits, allow_deflate)?
+        limits: RetainedZipLimits, allow_deflate: bool, allow_zip64: bool) -> Result<[RetainedZipMember], text>:
+    val members = _inspect_retained_flat_zip_core(file, expected_names, limits, allow_deflate, allow_zip64)?
     for member in members:
         if member.method == 8u16:
             val compressed = _read_retained_deflate_member_bytes(file, member)?
@@ -282,21 +444,26 @@ pub struct RetainedZipMemberDigest:
 @allow(primitive_api) # reason: exact authenticated archive length and ZIP wire offsets
 pub fn bind_retained_flat_zip_members(file: RetainedFile, expected_names: [text], limits: RetainedZipLimits,
         expected_archive_bytes: u64, expected_archive_sha256: text) -> Result<[RetainedZipMemberDigest], text>:
-    _bind_retained_flat_zip_members_core(file, expected_names, limits, expected_archive_bytes, expected_archive_sha256, false)
+    _bind_retained_flat_zip_members_core(file, expected_names, limits, expected_archive_bytes, expected_archive_sha256, false, false)
 
 @allow(primitive_api) # reason: exact authenticated archive length and ZIP wire offsets
 pub fn bind_retained_flat_zip_members_deflate(file: RetainedFile, expected_names: [text], limits: RetainedZipLimits,
         expected_archive_bytes: u64, expected_archive_sha256: text) -> Result<[RetainedZipMemberDigest], text>:
-    _bind_retained_flat_zip_members_core(file, expected_names, limits, expected_archive_bytes, expected_archive_sha256, true)
+    _bind_retained_flat_zip_members_core(file, expected_names, limits, expected_archive_bytes, expected_archive_sha256, true, false)
+
+@allow(primitive_api) # reason: exact authenticated archive length and boolean DEFLATE toggle for ZIP64 binding
+pub fn bind_retained_flat_zip64_members(file: RetainedFile, expected_names: [text], limits: RetainedZipLimits,
+        expected_archive_bytes: u64, expected_archive_sha256: text, allow_deflate: bool) -> Result<[RetainedZipMemberDigest], text>:
+    _bind_retained_flat_zip_members_core(file, expected_names, limits, expected_archive_bytes, expected_archive_sha256, allow_deflate, true)
 
 fn _bind_retained_flat_zip_members_core(file: RetainedFile, expected_names: [text], limits: RetainedZipLimits,
         expected_archive_bytes: u64, expected_archive_sha256: text,
-        allow_deflate: bool) -> Result<[RetainedZipMemberDigest], text>:
+        allow_deflate: bool, allow_zip64: bool) -> Result<[RetainedZipMemberDigest], text>:
     if not sha256_lower_hex_valid(expected_archive_sha256):
         return Err("ZIP_RETAINED_ARCHIVE_DIGEST_REQUIRED")
     if file.size != expected_archive_bytes:
         return Err("ZIP_RETAINED_ARCHIVE_SIZE")
-    val members = _inspect_retained_flat_zip_core(file, expected_names, limits, allow_deflate)?
+    val members = _inspect_retained_flat_zip_core(file, expected_names, limits, allow_deflate, allow_zip64)?
     var archive_hash = sha256_stream_v1_new()
     var receipts: [RetainedZipMemberDigest] = []
     var offset = 0u64
@@ -498,7 +665,7 @@ fn _extract_retained_flat_zip_into_stage(file: RetainedFile, members: [RetainedZ
 pub fn extract_retained_flat_zip_to_private_stage(file: RetainedFile, expected_names: [text],
         limits: RetainedZipLimits, expected_archive_bytes: u64, expected_archive_sha256: text,
         owned_parent: text) -> Result<RetainedZipExtractedStage, text>:
-    _extract_retained_flat_zip_to_private_stage_core(file, expected_names, limits, expected_archive_bytes, expected_archive_sha256, owned_parent, false)
+    _extract_retained_flat_zip_to_private_stage_core(file, expected_names, limits, expected_archive_bytes, expected_archive_sha256, owned_parent, false, false)
 
 # Exclusive bounded extraction for an authenticated flat ZIP supporting both
 # STORE (method 0) and DEFLATE (method 8) members within strict byte budgets.
@@ -506,15 +673,23 @@ pub fn extract_retained_flat_zip_to_private_stage(file: RetainedFile, expected_n
 pub fn extract_retained_flat_zip_deflate_to_private_stage(file: RetainedFile, expected_names: [text],
         limits: RetainedZipLimits, expected_archive_bytes: u64, expected_archive_sha256: text,
         owned_parent: text) -> Result<RetainedZipExtractedStage, text>:
-    _extract_retained_flat_zip_to_private_stage_core(file, expected_names, limits, expected_archive_bytes, expected_archive_sha256, owned_parent, true)
+    _extract_retained_flat_zip_to_private_stage_core(file, expected_names, limits, expected_archive_bytes, expected_archive_sha256, owned_parent, true, false)
+
+# Exclusive bounded extraction for an authenticated flat ZIP64 (or ZIP32) envelope
+# supporting STORE and optional DEFLATE within strict byte budgets and full stage rollback.
+@allow(primitive_api) # reason: exact authenticated archive byte length bound and DEFLATE toggle
+pub fn extract_retained_flat_zip64_to_private_stage(file: RetainedFile, expected_names: [text],
+        limits: RetainedZipLimits, expected_archive_bytes: u64, expected_archive_sha256: text,
+        owned_parent: text, allow_deflate: bool) -> Result<RetainedZipExtractedStage, text>:
+    _extract_retained_flat_zip_to_private_stage_core(file, expected_names, limits, expected_archive_bytes, expected_archive_sha256, owned_parent, allow_deflate, true)
 
 fn _extract_retained_flat_zip_to_private_stage_core(file: RetainedFile, expected_names: [text],
         limits: RetainedZipLimits, expected_archive_bytes: u64, expected_archive_sha256: text,
-        owned_parent: text, allow_deflate: bool) -> Result<RetainedZipExtractedStage, text>:
+        owned_parent: text, allow_deflate: bool, allow_zip64: bool) -> Result<RetainedZipExtractedStage, text>:
     if not is_absolute_path(owned_parent) or not dir_is_real_no_follow(owned_parent):
         return Err("ZIP_RETAINED_STAGE_PARENT")
-    val digests = _bind_retained_flat_zip_members_core(file, expected_names, limits, expected_archive_bytes, expected_archive_sha256, allow_deflate)?
-    val members = _inspect_retained_flat_zip_core(file, expected_names, limits, allow_deflate)?
+    val digests = _bind_retained_flat_zip_members_core(file, expected_names, limits, expected_archive_bytes, expected_archive_sha256, allow_deflate, allow_zip64)?
+    val members = _inspect_retained_flat_zip_core(file, expected_names, limits, allow_deflate, allow_zip64)?
     val stage_root = secure_temp_dir(owned_parent, ".simple-zip-stage-")?
     match _extract_retained_flat_zip_into_stage(file, members, digests, stage_root):
         case Ok(_):

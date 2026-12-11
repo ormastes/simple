@@ -21,6 +21,7 @@ static / dynamic library units separately bring each process under 6 GB?
 | Stage 2 native build of `src/compositions/kernel_llvm_cranelift` (seed `native-build` workers) | 2.24 GB each, one at a time >200 MB | yes, with `--jobs=1` |
 | Stage 2 matrix row `compiler_cli_build` (`native_build_worker.spl --entry-closure`, full CLI, `--low-memory`) | **35.7 GB VmHWM**, one process (stage3v run, pin `35861602ee8f`, which carries the #15112 alias fix) | **no** |
 | Stage 3 full CLI root process | >50 GB, OOM at HIR adopt 3667/4139 (`full_cli_phase3_root_process_exceeds_50g_during_hir_readoption_2026-11-22`) | **no** |
+| 2026-12-11: pure-Simple stage2-admitted `native-build --entry-closure --entry src/plugins/backend_cuda/cuda_backend.spl` (498 modules, `--threads 4`, binary sha256 `b7e200439cbbe154`) | **10.6 GB** peak RSS; `rss_mib=9684` already at codegen start (MIR memory held into codegen) | **no** |
 
 Stage 1 + 2 cgroup `memory.current` peaked at 11.6 GB, which includes page
 cache; process RSS sampling (60 s) never saw two processes above 200 MB at
