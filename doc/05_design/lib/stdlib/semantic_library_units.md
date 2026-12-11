@@ -1370,5 +1370,5 @@ names a module that does not exist.
 decoding, CPU rasterization, and the pixel, color and geometry types used by
 those operations. The UI toolkit owns text shaping and OpenType layout beside
 its font renderer. Skia imports both sets of primitives through their existing
-module paths. These assignments remove four back edges. The 13 remaining rows
+module paths. These assignments remove four back edges. The 12 remaining rows
 come from Windows admission and file or runtime imports.
