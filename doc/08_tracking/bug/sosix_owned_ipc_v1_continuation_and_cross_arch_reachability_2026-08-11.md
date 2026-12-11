@@ -50,3 +50,9 @@ No existing boot/list/program receipt proves these gates.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 SOSIX cross-architecture/QEMU reachability item per in-file status; needs the SOSIX + QEMU lane. No change from this lane.
+## 2026-12-11 lane I (work/rel100-ss2-lane-i-20261211) — no gate closed, stays OPEN
+
+Re-read at release/1.0.0: a nonzero receive wait policy is still `ENOSYS`
+(pinned by `ipc_owned_syscall_v1_spec.spl`), and resume gates 2-5 all need a
+guest boot per architecture. No QEMU run was made from this aarch64 host and
+no handler behaviour changed.

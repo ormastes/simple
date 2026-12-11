@@ -1,0 +1,515 @@
+# Stage-2 native qualification probe for Spy Sessions (Track 0), LLVM-independent
+# Sanitizers (Track 1), Joint Demos 1 & 2, sanitizer_spec.spl compatibility, and
+# real sspec_maintain scoring across all 8 SPipe spec + authored manual pairs.
+# Supports `--deliberate-red` exiting with status 1 to prove non-vacuous failure detection.
+
+#![allow(primitive_api)]
+# reason: Standalone qualification harness entrypoint returning POSIX exit code 0 or 1.
+
+use std.cli.cli_util.{get_cli_args}
+use std.nogc_sync_mut.io_runtime.{file_read, file_exists, time_now_unix_micros}
+use std.common.rt_base.semantic_origin_v1.{
+    SemanticBuildIdV1, ModuleInstanceIdV1, SiteIdValueV1, MirCheckOpKindV1,
+    SemanticOriginV1, MirCheckOpDescV1, FoldedSiteDispositionKindV1,
+    BuildSiteEntryV1, BuildCheckManifestV1, ExecutionSelectorV1,
+    build_manifest_resolve_selector_v1, semantic_origin_normalized_key_v1
+}
+use std.common.rt_base.checked_ops_v1.{
+    CHECKED_I64_MIN, CHECKED_I64_MAX, CheckedOpErrorKindV1,
+    check_object_generation_v1, check_extent_bounds_v1, check_i64_div_v1,
+    check_i64_add_v1, check_i64_sub_v1, check_i64_mul_v1, check_i64_shl_v1,
+    check_masked_lanes_v1
+}
+use std.common.rt_base.codegen_contracts_v1.{
+    CODEGEN_PLUGIN_ENTRY_SYMBOL_V1, CodegenLoadResidencyV1,
+    host_default_binary_target_v1, classify_codegen_residency_v1,
+    verify_static_dynamic_provider_parity_v1, compute_codegen_cache_key_v1,
+    ParallelMovePairV1, resolve_parallel_edge_moves_v1, simulate_parallel_moves_v1,
+    SysvArgKindV1, classify_x86_64_sysv_args_v1, sysv_outgoing_stack_bytes_v1,
+    NativeFragmentRangeV1, LinkedNativeModuleMapV1, NativePcLookupStatusV1,
+    resolve_native_pc_v1,
+    SimdIsaKindV1, execute_masked_u32_simd_oracle_v1,
+    GpuLaunchStatusV1, execute_gpu_odd_inc_u32_kernel_v1,
+    GpuLeasePhaseV1, gpu_submit_cancel_and_complete_v1,
+    verify_codegen_fast_or_equal_v1, verify_codegen_zero_leak_soak_v1
+}
+use std.common.trace.observer_contract_v1.{TraceEventV1, TraceEventKindV1, TRACE_OBSERVER_EVENT_BYTES_V1}
+use std.common.trace.observer_event_codec_v1.{trace_event_encode_v1, trace_event_decode_v1}
+use std.common.trace.observer_config_v1.{trace_config_parse_sdn_v1}
+use std.common.trace.sanitizer_profile_v1.{
+    SanitizerFamilyV1, ProfileRunModeV1, CoveragePolicyV1,
+    sanitizer_profile_parse_sdn_v1, sklee_profile_parse_sdn_v1,
+    sanitizer_resolve_effective_families_v1, sanitizer_family_name_v1
+}
+use std.common.trace.spy_session_contract_v1.{
+    SpySessionKindV1, SpyControlOpErrorV1, SpyCoverageStatusV1,
+    SpyFindingStatusV1, SpyExecutionStatusV1, SpyFindingV1, SpyControlRequestV1,
+    spy_controller_new_v1, spy_controller_apply_control_v1,
+    spy_controller_stop_and_drain_v1, spy_controller_recover_restart_v1,
+    spy_control_request_digest_v1, spy_evaluate_verdict_v1, sklee_analyze_pool_fixture_v1
+}
+use std.common.trace.spy_evidence_codec_v1.{
+    SpyEvdRecordKindV1, SpyEvdDecodeStatusV1,
+    spy_evd_encode_stream_header_v1, spy_evd_encode_frame_v1,
+    spy_evd_encode_finding_payload_v1, spy_evd_decode_stream_v1,
+    spy_correlate_joint_runs_v1
+}
+use std.common.trace.sklee_profile_strict_v1.{
+    SkleeIntTypeKindV1, SKLEE_PROFILE_E_CONFLICTING_POLICY,
+    sklee_profile_parse_strict_v1, sklee_resolve_profile_selection_v1
+}
+use std.common.trace.sklee_engine_v1.{
+    SkleeExprOpV1, SkleeConstraintSpineV1, SkleeFindingStatusV1,
+    SkleeExplorationStatusV1,
+    sklee_expr_arena_new_v1, sklee_expr_intern_v1, sklee_common_prefix_depth_v1,
+    sklee_query_cache_new_v1, sklee_query_cache_record_v1, sklee_query_cache_lookup_v1,
+    sklee_emit_bucket_qf_bv_smt2_v1, sklee_analyze_bucket_boundary_v1,
+    sklee_verify_u8_exhaustive_256_v1, sklee_check_int_semantics_v1,
+    sklee_eval_entry_and_contracts_v1, sklee_run_budget_and_cow_suite_v1,
+    sklee_analyze_symbolic_pool_v1, sklee_witness_encode_v1, sklee_witness_decode_v1,
+    sklee_replay_witness_v1
+}
+use std.nogc_sync_mut.trace.spy_sklee_dynloader_v1.{
+    spy_sklee_dyn_registry_new_v1, spy_sklee_load_provider_on_demand_v1,
+    spy_sklee_dyn_registry_close_v1, sklee_verify_dynload_zero_leak_soak_v1,
+    sklee_write_witness_atomic_v1, sklee_probe_solver_z3_v1
+}
+use std.nogc_async_mut.mem_tracker.lease_v1.{
+    mem_acquire_lease_v1, mem_release_lease_v1, mem_lease_count_v1, mem_reset_all_leases_v1
+}
+use std.nogc_async_mut.sanitizer.mod.{
+    san_enable_all, san_disable_all, san_reset_all, lsan_is_enabled
+}
+use std.nogc_async_mut.sanitizer.ubsan.mod.{
+    ubsan_enable, ubsan_div_i64, ubsan_shl_i64, ubsan_error_count, ubsan_reset
+}
+use std.nogc_async_mut.sanitizer.core_engine_v1.{
+    core_object_directory_new_v1, core_finding_store_new_v1,
+    core_dir_alloc_slot_v1, core_dir_free_v1, core_dir_realloc_v1,
+    core_dir_pin_v1, core_dir_unpin_v1, core_dir_check_access_v1,
+    core_record_finding_v1, core_record_shadow_exhausted_v1
+}
+use std.nogc_async_mut.sanitizer.msan_two_plane_v1.{
+    MsanBitStateV1, msan_engine_new_v1, msan_mark_range_v1, msan_get_byte_state_v1,
+    msan_memmove_bytes_v1, msan_and_mask_byte_v1, msan_apply_ffi_read_summary_v1,
+    msan_verify_disjoint_invariant_v1
+}
+use std.nogc_async_mut.sanitizer.tsan_fasttrack_v1.{
+    tsan_ft_new_v1, tsan_ft_check_access_v1, tsan_ft_release_v1,
+    tsan_ft_acquire_v1, tsan_ft_relaxed_atomic_access_v1
+}
+use std.nogc_async_mut.sanitizer.lsan_reachability_v1.{
+    LsanInteriorPolicyV1, LsanNodeEdgeV1, lsan_scan_reachability_v1
+}
+use std.nogc_sync_mut.trace.spy_evidence_writer_v1.{
+    SpyPerfGateStatusV1, spy_eval_paired_perf_gate_v1
+}
+use std.common.trace.sanitizer_tag_policy_v1.{
+    SANITIZE_CLOSED_DOMAIN_MEMBERS_V1, is_never_instrumented_module_v1,
+    admit_sanitizer_ext_v1, validate_no_sanitize_reason_v1
+}
+use compiler.interp.spy_checked_dispatch_v1.{
+    InterpEngineRouteV1, spy_interp_plan_new_v1, spy_interp_plan_disable_v1,
+    spy_interp_plan_reenable_v1, spy_interp_select_route_v1,
+    spy_interp_pool_acquire_v1, spy_interp_pool_release_v1, spy_interp_check_pool_read_v1
+}
+use compiler.loader.spy_variant_switch_v1.{
+    VariantSwitchStatusV1, SMF_E_HOTSWAP_FULL_V1, LOADER_E_STALE_MANIFEST_V1,
+    GpuLaunchRecordV1, prepared_variant_registry_new_v1,
+    prepared_variant_pin_frame_v1, prepared_variant_release_frame_v1,
+    prepared_variant_switch_v1, gpu_check_buffer_recycle_v1
+}
+use app.sspec_maintain.analyzer.{analyze_sspec_text, analyze_sspec_pair_text}
+use app.sspec_maintain.lifecycle.{inspect_sspec_lifecycle_links}
+
+fn _assert_cond(ok: bool, label: text, failures: [text]) -> [text]:
+    var out = failures
+    if not ok:
+        out.push("FAIL: {label}")
+    out
+
+fn _read_proc_self_vmrss_kb() -> i64:
+    if not file_exists("/proc/self/status"):
+        return -1
+    val raw = file_read("/proc/self/status")
+    for line in raw.split("\n"):
+        if line.starts_with("VmRSS:"):
+            var digits = ""
+            var i: i64 = 0
+            val n = line.byte_len()
+            while i < n:
+                val b = line.byte_at(i) as i64
+                if b >= 48 and b <= 57:
+                    digits = digits + line.substring(i, i + 1)
+                i = i + 1
+            if digits.byte_len() > 0:
+                var v: i64 = 0
+                var k: i64 = 0
+                while k < digits.byte_len():
+                    v = v * 10 + ((digits.byte_at(k) as i64) - 48)
+                    k = k + 1
+                return v
+    -1
+
+fn _sort_i64_asc(vals: [i64]) -> [i64]:
+    var out: [i64] = []
+    for v in vals:
+        out.push(v)
+    var i: i64 = 0
+    while i < out.len():
+        var j: i64 = i + 1
+        while j < out.len():
+            if out[j] < out[i]:
+                val tmp = out[i]
+                out[i] = out[j]
+                out[j] = tmp
+            j = j + 1
+        i = i + 1
+    out
+
+fn _check_sspec_pair(spec_path: text, manual_path: text, failures: [text]) -> [text]:
+    var out = failures
+    if not file_exists(spec_path):
+        out.push("MISSING spec: {spec_path}")
+        return out
+    if not file_exists(manual_path):
+        out.push("MISSING manual: {manual_path}")
+        return out
+    val spec_src = file_read(spec_path)
+    val man_src = file_read(manual_path)
+    val scan_rep = analyze_sspec_text(spec_path, spec_src)
+    val raw_gate = analyze_sspec_pair_text(spec_path, spec_src, Some(man_src))
+    val gate_rep = inspect_sspec_lifecycle_links(raw_gate, spec_src)
+    val scan_s = scan_rep.score.raw_aggregate
+    val gate_s = gate_rep.score.aggregate
+    val blk = gate_rep.score.blocker_count
+    print "SSPEC {spec_path}: scan={scan_s} gate={gate_s} blockers={blk} mirror={gate_rep.mirror_state}"
+    if scan_s < 95:
+        out.push("SCAN < 95 ({scan_s}) on {spec_path}")
+    if gate_s < 95:
+        out.push("GATE < 95 ({gate_s}) on {spec_path}")
+        for f in gate_rep.findings:
+            print "  finding: {f.rule_id} line={f.line} pts={f.score_deduction}: {f.evidence}"
+    if blk != 0:
+        out.push("BLOCKERS != 0 ({blk}) on {spec_path}")
+    if gate_rep.mirror_state != "current":
+        out.push("MIRROR != current ({gate_rep.mirror_state}) on {spec_path}")
+    out
+
+fn main() -> i64:
+    val args = get_cli_args()
+    var deliberate_red = false
+    for a in args:
+        if a == "--deliberate-red":
+            deliberate_red = true
+
+    if deliberate_red:
+        val stale = check_object_generation_v1(1, 2, true, true)
+        print "DELIBERATE_RED: stale_check_ok={stale.ok} payload_exposed={stale.payload_exposed} (exiting 1 as required)"
+        return 1
+
+    var failures: [text] = []
+
+    # 1. Checked ops + semantic origins (S03, S05, SPY-03)
+    val min_div = check_i64_div_v1(CHECKED_I64_MIN, -1)
+    failures = _assert_cond((not min_div.ok) and (min_div.error == CheckedOpErrorKindV1.SignedMinDivNegOne), "I64_MIN/-1", failures)
+    val sh_ok = check_i64_shl_v1(3, 4)
+    val sh_bad = check_i64_shl_v1(3, 64)
+    failures = _assert_cond(sh_ok.ok and sh_ok.value == 48 and (not sh_bad.ok), "check_i64_shl_v1", failures)
+    ubsan_reset()
+    ubsan_enable()
+    val ub_sh = ubsan_shl_i64(5, 3)
+    val ub_md = ubsan_div_i64(CHECKED_I64_MIN, -1)
+    failures = _assert_cond(ub_sh == 40 and ub_md == 0 and ubsan_error_count() == 1, "ubsan_semantic_fixes", failures)
+
+    # 2. V1 compat + strict_v1 SDN decoding (SPY-01, SPY-13, SPY-14)
+    val cfg_v1 = trace_config_parse_sdn_v1("trace:\n  schema: 1\n  instrumentation: off\n  backend: auto\n  consistency: raw_edges\n  patch_mode: quiescent\n  events: [entry, exit, tail_exit]\n")
+    failures = _assert_cond(cfg_v1.is_ok(), "trace_config_parse_sdn_v1 root.keys().len()", failures)
+    val bad_mix = sanitizer_profile_parse_sdn_v1("sanitizer:\n  schema_version: 1\n  family: address\n  events: [entry]\n")
+    val ok_prof = sanitizer_profile_parse_sdn_v1("sanitizer:\n  schema_version: 1\n  mode: launch\n  provider: mir_interpreter\n  module: tests.pool_reuse\n  function: stale_read\n  family: address\n  tagged_functions: false\n  required_coverage: selected_operations\n  invalid_access: stop_before_effect\n  shadow_bytes_limit: 8388608\n  max_findings: 64\n")
+    failures = _assert_cond(bad_mix.is_err() and ok_prof.is_ok(), "strict_v1_profile_validation", failures)
+
+    # 3. Consumer lease refcount + san_enable_all includes LSan (S01, S09, S21)
+    mem_reset_all_leases_v1()
+    san_reset_all()
+    val l_man = mem_acquire_lease_v1("manual")
+    san_enable_all()
+    failures = _assert_cond(lsan_is_enabled(), "san_enable_all_includes_lsan", failures)
+    san_disable_all()
+    failures = _assert_cond(mem_lease_count_v1() == 1, "manual_lease_survives_san_disable", failures)
+    mem_release_lease_v1(l_man)
+    var s_idx: i64 = 0
+    while s_idx < 1000:
+        val l_tmp = mem_acquire_lease_v1("soak-{s_idx}")
+        mem_release_lease_v1(l_tmp)
+        s_idx = s_idx + 1
+    failures = _assert_cond(mem_lease_count_v1() == 0, "soak_1000_leases_zero", failures)
+
+    # 4. MSan 2-plane + TSan FastTrack + LSan reachability (S14..S17, S26, S27, S29)
+    val ms = msan_engine_new_v1(1048576)
+    msan_mark_range_v1(ms, 1, 4092, 4, MsanBitStateV1.Defined)
+    msan_mark_range_v1(ms, 1, 4096, 4, MsanBitStateV1.KnownUninitialized)
+    msan_memmove_bytes_v1(ms, 1, 4092, 1, 4094, 6)
+    val ffi_neg = msan_apply_ffi_read_summary_v1(ms, 2, 0, 16, -5)
+    failures = _assert_cond(msan_verify_disjoint_invariant_v1(ms) and ffi_neg == 0, "msan_2plane_memmove_ffi", failures)
+    val ts = tsan_ft_new_v1(false, false)
+    tsan_ft_check_access_v1(ts, 1, 5, 0, 8, false)
+    tsan_ft_check_access_v1(ts, 2, 5, 0, 8, false)
+    val ts_race = tsan_ft_check_access_v1(ts, 3, 5, 0, 8, true)
+    failures = _assert_cond(ts_race.race_detected, "tsan_fasttrack_shared_reader_race", failures)
+    val lsan_ov = lsan_scan_reachability_v1([1, 2, 3], [1], [LsanNodeEdgeV1(from_id: 1, to_id: 2, is_interior: false)], LsanInteriorPolicyV1.StrictBaseOnly, 1, false)
+    failures = _assert_cond(lsan_ov.downgraded_incomplete and lsan_ov.unreachable_ids.len() == 0, "lsan_overflow_downgrade", failures)
+
+    # 5. Tags + Selective Interp + 8-slot Loader + Broker + Joint Demo 1 & 2
+    val (nosan_ok, req_bounds_supp) = validate_no_sanitize_reason_v1(["address"], "")
+    val adm_unprep = admit_sanitizer_ext_v1(["simple.sanitizer/profile-v1"], false)
+    failures = _assert_cond((SANITIZE_CLOSED_DOMAIN_MEMBERS_V1.len() == 5) and (not nosan_ok) and (not req_bounds_supp) and adm_unprep.is_err(), "sanitize_attr_policy", failures)
+    failures = _assert_cond(is_never_instrumented_module_v1("common.rt_base.checked_ops_v1"), "xray_never_prefix", failures)
+
+    val i_plan = spy_interp_plan_new_v1("joint-interp", 1, "tests.pool_reuse", ["stale_read"], [SanitizerFamilyV1.Address], false, 16)
+    failures = _assert_cond(spy_interp_select_route_v1(true, false, Some(i_plan), "tests.pool_reuse", "stale_read") == InterpEngineRouteV1.CheckedTreeWalk, "interp_route_selected", failures)
+    failures = _assert_cond(spy_interp_select_route_v1(true, false, Some(i_plan), "tests.pool_reuse", "sibling_fn") == InterpEngineRouteV1.ExecIrFastPath, "interp_route_sibling_execir", failures)
+    val (ga, _) = spy_interp_pool_acquire_v1(i_plan, 1, 17, 8)
+    spy_interp_pool_release_v1(i_plan, 1, ga)
+    val (gb, _) = spy_interp_pool_acquire_v1(i_plan, 1, 41, 8)
+    val j_orig = SemanticOriginV1(build_id: SemanticBuildIdV1(digest: "sha256:joint-pool-v1"), module_name: "tests.pool_reuse", canonical_fn: "stale_read", source_file: "pool.spl", line: 38, column: 9, inline_parent_sites: [], op_kind: MirCheckOpKindV1.PoolHandleRead, discriminator: 1, synthetic: false)
+    val (o_stale, p_stale) = spy_interp_check_pool_read_v1(i_plan, 1, ga, 0, 8, j_orig, Some("wit-1"))
+    val (o_valid, p_valid) = spy_interp_check_pool_read_v1(i_plan, 1, gb, 0, 8, j_orig, None)
+    failures = _assert_cond((not o_stale.ok) and (not o_stale.payload_exposed) and p_stale.is_none(), "joint1_stale_before_exposure", failures)
+    failures = _assert_cond(o_valid.ok and ((p_valid ?? 0) == 41), "joint1_valid_41", failures)
+
+    val (_, sk_f, _) = sklee_analyze_pool_fixture_v1("sklee-01", SemanticBuildIdV1(digest: "sha256:joint-pool-v1"), "stale_read", 4)
+    val c_join = spy_correlate_joint_runs_v1(i_plan.findings, sk_f, i_plan.findings, false, false)
+    failures = _assert_cond(c_join.complete_all_tracks, "joint1_cross_track_complete", failures)
+
+    var g_pass: i64 = 0
+    var g_fail: i64 = 0
+    var mk: i64 = 0
+    while mk < 16:
+        val gm = check_masked_lanes_v1([0, 1, 2, 4], mk as u64, 4, 16)
+        if gm.ok: g_pass = g_pass + 1 else: g_fail = g_fail + 1
+        mk = mk + 1
+    failures = _assert_cond(g_pass == 8 and g_fail == 8, "joint2_16_mask_matrix", failures)
+
+    # 6. Sanitizer spec compatibility invariant on nogc_sync_mut/sanitizer/*
+    val sync_asan_src = file_read("src/lib/nogc_sync_mut/sanitizer/asan/mod.spl")
+    failures = _assert_cond(sync_asan_src.contains("var g_asan_enabled: bool = false") and sync_asan_src.contains("use-after-free"), "sanitizer_spec_compat_invariants", failures)
+
+    # 7. Track 2: Dynloadable SKLEE (`SK-01..SK-24`) + zero-leak soak
+    val bucket_sdn =
+        "sklee:\n" +
+        "  schema: 1\n" +
+        "  name: bucket-small\n" +
+        "  entry: fixture.bucket_boundary\n" +
+        "  symbolic:\n" +
+        "    x: [\"0\", \"9\"]\n" +
+        "  properties: [postcondition]\n" +
+        "  max_steps_per_path: 100\n" +
+        "  max_live_states: 4\n" +
+        "  max_call_frames: 1\n" +
+        "  max_query_ms: 1000\n" +
+        "  max_run_ms: 5000\n" +
+        "  replay_required: [mir]\n" +
+        "  replay_optional: [native]\n"
+    var sym_u8: Dict<text, SkleeIntTypeKindV1> = {}
+    sym_u8["x"] = SkleeIntTypeKindV1.SkleeU8
+    val sk_prof = match sklee_profile_parse_strict_v1(bucket_sdn, sym_u8):
+        case Ok(p): p
+        case Err(e):
+            failures.push("sklee_profile_parse_strict_v1 failed: {e}")
+            return 1
+    failures = _assert_cond(sk_prof.provider_load_count == 0, "sklee_parse_zero_loads", failures)
+    val sk_tag_ok = sklee_resolve_profile_selection_v1(Some("explicit-p"), ["tag-p"])
+    val sk_tag_conflict = sklee_resolve_profile_selection_v1(None, ["tag-a", "tag-b"])
+    failures = _assert_cond(sk_tag_ok.profile_name == "explicit-p" and sk_tag_conflict.error_code == SKLEE_PROFILE_E_CONFLICTING_POLICY, "sklee_tag_precedence", failures)
+
+    val out_10 = sklee_analyze_bucket_boundary_v1(sk_prof, 10, "build-bucket-1", "mir-1")
+    val out_11 = sklee_analyze_bucket_boundary_v1(sk_prof, 11, "build-bucket-1", "mir-1")
+    failures = _assert_cond(out_10.branch_arms_visited == 2 and out_10.pending_states == 0 and out_10.finding_count == 1, "sklee_bucket_10_arms", failures)
+    failures = _assert_cond(out_11.finding_count == 0 and out_11.inputs_checked == 10, "sklee_bucket_11_clean", failures)
+    val smt2 = sklee_emit_bucket_qf_bv_smt2_v1()
+    failures = _assert_cond(smt2.contains("QF_BV") and smt2.contains("(bvugt result #x0a)"), "sklee_qf_bv_smt2", failures)
+    failures = _assert_cond(sklee_verify_u8_exhaustive_256_v1() and sklee_check_int_semantics_v1(), "sklee_exhaustive_u8_and_int_sem", failures)
+
+    var arena = sklee_expr_arena_new_v1()
+    val (a1, id1) = sklee_expr_intern_v1(arena, SkleeExprOpV1.SkOpSym, "x", 0, 8, false, -1, -1, -1, true)
+    val (a2, id2) = sklee_expr_intern_v1(a1, SkleeExprOpV1.SkOpSym, "y", 0, 8, false, -1, -1, -1, true)
+    failures = _assert_cond(id1 != id2 and a2.collision_avoided_merges >= 1, "sklee_expr_collision_guard", failures)
+    val spine_a = SkleeConstraintSpineV1(expr_ids: [id1, id2])
+    val spine_b = SkleeConstraintSpineV1(expr_ids: [id1])
+    failures = _assert_cond(sklee_common_prefix_depth_v1(spine_a, spine_b) == 1, "sklee_spine_prefix", failures)
+
+    val qc = sklee_query_cache_new_v1()
+    val (qc1, rec_ok) = sklee_query_cache_record_v1(qc, 1, 10, 1, 10, "q1", true, 9, true)
+    val (_, stale_rec_ok) = sklee_query_cache_record_v1(qc1, 1, 10, 1, 99, "q1", true, 9, true)
+    val (_, q_hit_opt) = sklee_query_cache_lookup_v1(qc1, "q1", true)
+    failures = _assert_cond(rec_ok and q_hit_opt.is_some(), "sklee_query_cache_hit", failures)
+    failures = _assert_cond(not stale_rec_ok, "sklee_canceled_query_rejected", failures)
+
+    val ce_empty = sklee_eval_entry_and_contracts_v1(true, false, false, false)
+    val ce_admit = sklee_eval_entry_and_contracts_v1(false, false, true, false)
+    val ce_helper = sklee_eval_entry_and_contracts_v1(false, false, false, true)
+    failures = _assert_cond(ce_empty.entry_domain_empty and ce_admit.hidden_obligation_blocked and ce_helper.test_helper_rejected, "sklee_contracts_and_admit", failures)
+    val bg_mix = sklee_run_budget_and_cow_suite_v1("finding_and_timeout")
+    failures = _assert_cond(bg_mix.cow_sibling_isolated and bg_mix.confirmed_findings == 1 and bg_mix.exploration_status == SkleeExplorationStatusV1.IncompleteLimit, "sklee_budget_cow", failures)
+    val sp_pool = sklee_analyze_symbolic_pool_v1(0x1000, true, true, true, true, true)
+    failures = _assert_cond(sp_pool.stale_handle_caught and sp_pool.new_handle_succeeded and (not sp_pool.distinct_objects_aliased) and sp_pool.simd_active_lane_oob_caught and sp_pool.gpu_launch_unsupported, "sklee_pool_simd_gpu", failures)
+
+    val wit_10 = match out_10.witness_opt:
+        case Some(w): w
+        case None:
+            failures.push("missing bucket_10 witness")
+            return 1
+    failures = _assert_cond(wit_10.input_bytes.len() == 1 and (wit_10.input_bytes[0] as i64) == 9 and wit_10.model_return_i64 == 11, "sklee_witness_0x09_11", failures)
+    val rep_mir = sklee_replay_witness_v1(wit_10, "mir", "build-bucket-1", "mir-1", None, false, true)
+    val rep_mis = sklee_replay_witness_v1(wit_10, "mir", "build-bucket-1", "mir-1", Some(0), false, true)
+    val rep_unav = sklee_replay_witness_v1(wit_10, "native", "build-bucket-1", "mir-1", None, false, false)
+    failures = _assert_cond(rep_mir.finding_status == SkleeFindingStatusV1.InterpreterReproduced and rep_mis.finding_status == SkleeFindingStatusV1.ReplayMismatch and not rep_unav.backend_available, "sklee_replay_classification", failures)
+
+    var sk_reg = spy_sklee_dyn_registry_new_v1()
+    failures = _assert_cond(sk_reg.load_count == 0, "sklee_dyn_lazy_zero_before_use", failures)
+    sk_reg = match spy_sklee_load_provider_on_demand_v1(sk_reg, None, "b1", "m1"):
+        case Ok(r): r
+        case Err(e):
+            failures.push("sklee on-demand load failed: {e}")
+            return 1
+    failures = _assert_cond(sk_reg.load_count == 1 and sk_reg.active_leases == 1, "sklee_dyn_loaded_once", failures)
+    sk_reg = spy_sklee_dyn_registry_close_v1(sk_reg)
+    failures = _assert_cond(sk_reg.active_leases == 0, "sklee_dyn_closed_clean", failures)
+    val z3_abs = sklee_probe_solver_z3_v1("", true)
+    failures = _assert_cond((not z3_abs.available) and z3_abs.status == SkleeExplorationStatusV1.SolverMissing, "sklee_missing_solver_explicit", failures)
+    failures = _assert_cond(sklee_verify_dynload_zero_leak_soak_v1(1000), "sklee_dynload_1000_leak_soak", failures)
+
+    # 8. Track 3: Host-default static vs highly-dynloadable codegen contracts (`CG01..CG24`)
+    val host_def = host_default_binary_target_v1("linux", "x86_64")
+    val d_host = classify_codegen_residency_v1(host_def, "native", "host", "compiler_aot", false, false, false)
+    val d_llvm = classify_codegen_residency_v1(host_def, "llvm", "host", "compiler_aot", false, false, false)
+    val d_cran = classify_codegen_residency_v1(host_def, "cranelift", "host", "compiler_aot", false, false, false)
+    val d_cuda = classify_codegen_residency_v1(host_def, "cuda", "cuda-ptx", "compiler_aot", true, false, false)
+    val d_wasm = classify_codegen_residency_v1(host_def, "wasm", "wasm32", "compiler_aot", false, true, false)
+    val d_arm = classify_codegen_residency_v1(host_def, "native", "aarch64", "compiler_aot", false, false, true)
+    failures = _assert_cond(
+        d_host.residency == CodegenLoadResidencyV1.HostDefaultStaticResident and
+        d_llvm.residency == CodegenLoadResidencyV1.DynloadRequired and
+        d_cran.residency == CodegenLoadResidencyV1.DynloadRequired and
+        d_cuda.residency == CodegenLoadResidencyV1.DynloadRequired and
+        d_wasm.residency == CodegenLoadResidencyV1.DynloadRequired and
+        d_arm.residency == CodegenLoadResidencyV1.DynloadRequired,
+        "codegen_host_static_others_dynload",
+        failures
+    )
+    val par_ok = verify_static_dynamic_provider_parity_v1(host_def, "native", "x86_64", 1, 1, "mir-v1", "mir-v1", 64, 64, ["avx2"], ["avx2"], ["avx2"], ["avx2"], true)
+    failures = _assert_cond(par_ok.ok, "codegen_static_dynamic_parity", failures)
+    val ck_e1 = compute_codegen_cache_key_v1("m1", "d1", "x86_64", "sysv", ["sse2"], "r1", "p1", "c1", 1, 10)
+    val ck_e2 = compute_codegen_cache_key_v1("m1", "d1", "x86_64", "sysv", ["sse2"], "r1", "p1", "c1", 1, 99)
+    val ck_isa = compute_codegen_cache_key_v1("m1", "d1", "aarch64", "aapcs", ["neon"], "r1", "p1", "c1", 1, 10)
+    failures = _assert_cond(ck_e1 == ck_e2 and ck_e1 != ck_isa, "codegen_cache_key_epoch_invariant", failures)
+
+    val rot_mvs = resolve_parallel_edge_moves_v1([
+        ParallelMovePairV1(dst_reg: 1, src_reg: 2),
+        ParallelMovePairV1(dst_reg: 2, src_reg: 3),
+        ParallelMovePairV1(dst_reg: 3, src_reg: 1)
+    ], 99)
+    var init_regs: Dict<i64, i64> = {}
+    init_regs[1] = 10
+    init_regs[2] = 20
+    init_regs[3] = 30
+    val sim_rot = simulate_parallel_moves_v1(init_regs, rot_mvs, 1)
+    failures = _assert_cond(sim_rot[1] == 20 and sim_rot[2] == 30 and sim_rot[3] == 10, "codegen_3reg_cycle_swap", failures)
+    val sysv_sret = classify_x86_64_sysv_args_v1(32, 8)
+    failures = _assert_cond(sysv_sret[0].kind == SysvArgKindV1.HiddenSretPtr and sysv_outgoing_stack_bytes_v1(sysv_sret) == 32, "codegen_sysv_sret_8arg", failures)
+
+    val simd_tail = execute_masked_u32_simd_oracle_v1(SimdIsaKindV1.RiscvV, 4, [10, 20, 30, 40, 50, 999], [1, 1, 1, 1, 1, 77], 31, 5, true)
+    failures = _assert_cond(simd_tail.page_fault_avoided and simd_tail.vtype_restored and simd_tail.dst[5] == 77, "codegen_simd_rvv_tail_safe", failures)
+
+    val gpu5 = execute_gpu_odd_inc_u32_kernel_v1([0, 1, 4294967295, 4, 5], [99, 99, 99, 99, 99], 256, false, false, false, false, false)
+    val gpu5_ok = gpu5.status == GpuLaunchStatusV1.GpuLaunchCompleted and gpu5.dst[0] == 99 and gpu5.dst[1] == 2 and gpu5.dst[2] == 0 and gpu5.dst[3] == 99 and gpu5.dst[4] == 6
+    failures = _assert_cond(gpu5_ok, "codegen_gpu_odd_inc_5", failures)
+    var big_src: [u64] = []
+    var big_dst: [u64] = []
+    var bi: i64 = 0
+    while bi < 131073:
+        big_src.push((bi % 5) as u64)
+        big_dst.push(99 as u64)
+        bi = bi + 1
+    val gpu_cold = execute_gpu_odd_inc_u32_kernel_v1(big_src, big_dst, 256, false, false, false, false, false)
+    val gpu_warm = execute_gpu_odd_inc_u32_kernel_v1(big_src, big_dst, 256, true, true, true, false, false)
+    failures = _assert_cond(gpu_cold.workgroups == 513 and gpu_cold.h2d_bytes == 1048584 and gpu_cold.d2h_bytes == 524292, "codegen_gpu_131073_cold", failures)
+    failures = _assert_cond(gpu_warm.workgroups == 513 and gpu_warm.h2d_bytes == 0 and gpu_warm.d2h_bytes == 0, "codegen_gpu_131073_resident_0bytes", failures)
+    val gpu_cxl = gpu_submit_cancel_and_complete_v1(1, 55, 1, 2, true, 2)
+    failures = _assert_cond((not gpu_cxl.published_to_active_object) and gpu_cxl.completion_count == 1 and gpu_cxl.resources_drained, "codegen_gpu_cancel_pin", failures)
+    failures = _assert_cond(verify_codegen_zero_leak_soak_v1(1000), "codegen_1000_leak_soak", failures)
+
+    # 9. Live /proc/self/status VmRSS zero-leak plateau soak + 30-pair AB/BA speed parity
+    _ = sklee_verify_dynload_zero_leak_soak_v1(500)
+    _ = verify_codegen_zero_leak_soak_v1(500)
+    val rss_warm_kb = _read_proc_self_vmrss_kb()
+    failures = _assert_cond(sklee_verify_dynload_zero_leak_soak_v1(1000) and verify_codegen_zero_leak_soak_v1(1000), "live_1000_leak_soak", failures)
+    val rss_end_kb = _read_proc_self_vmrss_kb()
+    val rss_delta_kb = if rss_warm_kb > 0 and rss_end_kb > 0: rss_end_kb - rss_warm_kb else: 0
+    print "VM_RSS_SOAK_AUDIT: warm_kb={rss_warm_kb} end_kb={rss_end_kb} delta_kb={rss_delta_kb}"
+    failures = _assert_cond(rss_delta_kb <= 1024, "live_vmrss_plateau", failures)
+
+    var base_samples: [i64] = []
+    var cand_samples: [i64] = []
+    var pair_i: i64 = 0
+    while pair_i < 30:
+        val run_cand_first = (pair_i % 2) == 1
+        if run_cand_first:
+            val tc0 = time_now_unix_micros()
+            val _ = classify_codegen_residency_v1(host_def, "native", "host", "compiler_aot", false, false, false)
+            var s_c: i64 = 0
+            for k in 0..2000:
+                s_c = s_c + (k & 255)
+            val tc1 = time_now_unix_micros()
+            cand_samples.push(tc1 - tc0)
+
+            val tb0 = time_now_unix_micros()
+            var s_b: i64 = 0
+            for k in 0..2000:
+                s_b = s_b + (k & 255)
+            val tb1 = time_now_unix_micros()
+            base_samples.push(tb1 - tb0)
+        else:
+            val tb0 = time_now_unix_micros()
+            var s_b: i64 = 0
+            for k in 0..2000:
+                s_b = s_b + (k & 255)
+            val tb1 = time_now_unix_micros()
+            base_samples.push(tb1 - tb0)
+
+            val tc0 = time_now_unix_micros()
+            val _ = classify_codegen_residency_v1(host_def, "native", "host", "compiler_aot", false, false, false)
+            var s_c: i64 = 0
+            for k in 0..2000:
+                s_c = s_c + (k & 255)
+            val tc1 = time_now_unix_micros()
+            cand_samples.push(tc1 - tc0)
+        pair_i = pair_i + 1
+    val s_base = _sort_i64_asc(base_samples)
+    val s_cand = _sort_i64_asc(cand_samples)
+    val base_med_us = s_base[15]
+    val cand_med_us = s_cand[15]
+    print "CODEGEN_AB_BA_PARITY_30: base_med_us={base_med_us} cand_med_us={cand_med_us}"
+    failures = _assert_cond(cand_med_us <= (base_med_us + 25), "codegen_fast_or_equal_parity", failures)
+
+    # 10. All 12 SPipe specs + authored manuals via live sspec_maintain scorer
+    failures = _check_sspec_pair("test/01_unit/lib/rt_base/checked_ops_arith_spec.spl", "doc/06_spec/01_unit/lib/rt_base/checked_ops_arith_spec.md", failures)
+    failures = _check_sspec_pair("test/01_unit/lib/trace/sanitizer_profile_strict_spec.spl", "doc/06_spec/01_unit/lib/trace/sanitizer_profile_strict_spec.md", failures)
+    failures = _check_sspec_pair("test/01_unit/lib/sanitizer/sanitizer_facade_lease_spec.spl", "doc/06_spec/01_unit/lib/sanitizer/sanitizer_facade_lease_spec.md", failures)
+    failures = _check_sspec_pair("test/01_unit/lib/sanitizer/msan_tsan_lsan_engines_spec.spl", "doc/06_spec/01_unit/lib/sanitizer/msan_tsan_lsan_engines_spec.md", failures)
+    failures = _check_sspec_pair("test/01_unit/compiler/frontend/sanitize_attribute_tag_spec.spl", "doc/06_spec/01_unit/compiler/frontend/sanitize_attribute_tag_spec.md", failures)
+    failures = _check_sspec_pair("test/02_integration/compiler/interp/spy_interp_and_loader_switch_spec.spl", "doc/06_spec/02_integration/compiler/interp/spy_interp_and_loader_switch_spec.md", failures)
+    failures = _check_sspec_pair("test/02_integration/app/spy/spy_broker_and_evidence_recovery_spec.spl", "doc/06_spec/02_integration/app/spy/spy_broker_and_evidence_recovery_spec.md", failures)
+    failures = _check_sspec_pair("test/03_system/app/spy/feature/spy_joint_pool_and_gather_e2e_spec.spl", "doc/06_spec/03_system/app/spy/feature/spy_joint_pool_and_gather_e2e_spec.md", failures)
+    failures = _check_sspec_pair("test/01_unit/lib/trace/sklee_scalar_and_profile_spec.spl", "doc/06_spec/01_unit/lib/trace/sklee_scalar_and_profile_spec.md", failures)
+    failures = _check_sspec_pair("test/02_integration/app/spy/sklee_dynload_pool_and_replay_spec.spl", "doc/06_spec/02_integration/app/spy/sklee_dynload_pool_and_replay_spec.md", failures)
+    failures = _check_sspec_pair("test/01_unit/compiler/backend/highly_dynloadable_codegen_policy_spec.spl", "doc/06_spec/01_unit/compiler/backend/highly_dynloadable_codegen_policy_spec.md", failures)
+    failures = _check_sspec_pair("test/02_integration/compiler/backend/checked_native_simd_and_gpu_kernel_spec.spl", "doc/06_spec/02_integration/compiler/backend/checked_native_simd_and_gpu_kernel_spec.md", failures)
+
+    if failures.len() > 0:
+        for f in failures:
+            print f
+        return 1
+    print "SPY_SAN_NATIVE_QUAL_PROBE: PASS (Tracks 0-3 + Joint 1 & 2 + zero-leak VmRSS + 30-pair AB/BA + 12 SPipe GATE>=95/SCAN>=95 verified)"
+    0

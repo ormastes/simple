@@ -347,6 +347,12 @@ age-based. Do not reintroduce `file_lock` in `src/app/compiler_entrypoint/`,
   `native_interface_whole_digest_v1`, the body-free carrier — spec proves field
   reorder / variant insert / `val` value / method default change it, bodies do
   not; `iface.sdn` decode fails closed), `library_unit_archive_v1.spl`
+  **(2026-12-11)** the module digest ALSO folds every body the iface skeleton
+  keeps (trait defaults, no-`->` inferred returns, generic / generic-owner /
+  `@inline` / `const fn`), ordered + length-framed, taken from the same walker
+  (`_library_unit_iface_skeleton_and_kept_v1`) so digest and skeleton cannot
+  disagree; stripped (typed, non-generic) bodies stay out. Modules with no kept
+  body keep their old digest. Bug `library_unit_iface_digest_ignores_kept_bodies_2026-12-10`.
   (archive via `find_archive_portable` + `archive_command_build`; write-once
   `receipt.sdn` re-verifies unit_key and records scope_key),
   `library_unit_graph_v1.spl` (plan → `ParallelBuilder`; poison/buildable),

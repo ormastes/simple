@@ -124,9 +124,44 @@ and `presence_guard_typed_payload_slots_still_receive_the_payload`; the
 - The four concat call sites converted to push loops in `7d5de1eb5ee`
   (PR #15964) were left as they are.
 
-- Still open (review of the value-use fix, 2026-12-11): an Option PARAMETER narrowed
-  and returned through an `-> P` if/else, `fn h(l: P?, d: P) -> P: if l.?: l else: d`,
-  returns garbage on BOTH the baseline and the fixed seed (stmt_lowering.rs:105,134).
-  Named and method-call arguments keep the `P?` view (expr/calls.rs:1121 retargets
-  only all-positional calls). Trait-payload narrowing is untested. Native AOT of the
-  view (raw payload typed `P?`) is unverified; JIT matches baseline on 26 probes.
+- Still open: `val r: P = if l.?: l else: d` (and the untyped `val r = if l.?: l
+  else: d` followed by a tail `r` in a `-> P` function) returns the Option box as
+  a `P` (JIT probe: `.x` reads `103079215111` for `Some(P(7, 8))`). Different
+  cause from the function-tail case below: an expression-form `if`
+  (`lower_if`, `hir/lower/expr/control.rs:1238`) lowers its arms with plain
+  `lower_expr` and never narrows a guard subject, so no payload exists to pick.
+- Named and method-call arguments keep the `P?` view (`expr/calls.rs:1121`
+  retargets only all-positional calls of a directly named callee). This is a
+  static-type difference only: the view carries the raw payload, and JIT probes
+  `usep(p: l)`, `useo(p: l)`, `k.usep(l)`, `k.useo(l)` under `if l.?:` return
+  the right values for `P` and `P?` parameters alike.
+- Trait-payload narrowing is untested. Native AOT of the view (raw payload
+  typed `P?`) and of the function-tail fix is unverified (JIT only).
+
+## Function-tail value of a `-> P` function (fixed 2026-12-11)
+
+`fn h(l: P?, d: P) -> P: if l.?: l else: d` returned garbage for `Some`
+(`h(Some(P(x: 7, y: 8)), d)` printed `103079215111 1`), on the seed before and
+after the value-use fix, for a parameter and for a local alike. The subject
+being a parameter was not the cause. `tail_value_is_name`
+(`stmt_lowering.rs:105`, consulted by `tail_keeps_optional_view`) treats "the
+guarded block's value is the bare name" as an Option use and switches the
+narrowing off -- right for an untyped join, wrong when the block is the
+function's implicit return value: with no payload shadow the tail stayed the
+raw Option local, and `validate_declared_return_type` accepts `P?` for `P`, so
+the box was returned as the object. The explicit `return l` form was already
+correct (`narrowed_value_for_slot` on the return slot).
+
+Fix: `lower_function` records the addresses of the bare-name expression
+statements that are the body's implicit return value (through tail
+`if`/`elif`/`else` and `match` arms; `collect_tail_value_names`,
+`Lowerer::fn_tail_value_names`) when the declared return type is a typed
+non-optional slot. `tail_value_is_name` does not count those as Option uses, so
+the guard narrows, and the `Node::Expression` lowering writes the name into the
+return slot with `narrowed_value_for_slot`. Covers the diverging absence guard
+(`if l.is_none(): return d` then a tail `l`) through the same rule.
+
+Evidence: cargo
+`presence_guard_tail_value_of_a_payload_returning_function_is_the_payload`
+(fails without the fix); the `tail_payload` row of the general fixture and
+spec; debug-seed JIT probes print `7 8` / `1 2` for `Some` / `None`.

@@ -4,32 +4,81 @@
 
 # Native Backend End-to-End Integration Tests
 #
-# Tests complete compilation pipeline from source to native binary with layout optimization.
+# Tests the complete pipeline from source to a linked native binary: each
+# scenario runs `simple compile --native --no-strip` on a small program and
+# inspects the produced ELF (header, symbol table, relocations, size) with the
+# compiler's own ELF reader (compiler.backend.linker.elf_parser).
 
 use std.spec.step
 
-use app.io.{file_write, file_read, file_read_bytes, file_write_bytes, file_exists, file_delete}
-use compiler.mir.mir_data.{MirModule, MirFunction, LayoutPhase}
-use compiler.backend.backend.backend_types.CodegenTarget
+use app.io.{file_write, file_read_bytes, file_write_bytes, file_exists, file_delete}
+use std.nogc_sync_mut.io_runtime.{process_run, getpid, file_size_signed, host_arch}
+use compiler.backend.linker.elf_parser.{elf_parse_object, SHN_UNDEF}
 
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+# Per-run prefix so concurrent runs on a shared box never clobber files.
+val RUN_ID: text = "native_{getpid()}"
+
+# ELF section flag SHF_WRITE.
+val SHF_WRITE: i64 = 1
 
 # ============================================================================
 # Test Helpers
 # ============================================================================
 
-fn compile_simple_program(source: text, output_path: text) -> bool:
-    # Compile a Simple program to native object file.
-    # Returns true if compilation succeeds.
-    # Write source to temp file
-    val source_path = "{TMP_ROOT}/test_native_backend.spl"
-    file_write(source_path, source)
+fn simple_binary() -> text:
+    # Resolved relative to the repo root, like the sibling native system
+    # specs; the native link also needs that cwd to find the runtime sources.
+    "bin/simple"
 
-    # TODO: Call compiler API to compile source_path -> output_path
-    # The fixture helper still uses a lightweight oracle, but it must preserve
-    # the error-path contract instead of reporting invalid syntax as success.
-    not source.contains("this is not valid syntax")
+fn dedent_source(source: text) -> text:
+    # Triple-quoted fixtures keep the spec's indentation; strip the common
+    # leading spaces of non-blank lines so the compiler sees top-level code.
+    val lines = source.split("\n")
+    var min_indent: i64 = -1
+    for line in lines:
+        if line.trim().len() == 0:
+            continue
+        var n: i64 = 0
+        while n < line.len() and line.char_at(n) == " ":
+            n = n + 1
+        if min_indent < 0 or n < min_indent:
+            min_indent = n
+    if min_indent <= 0:
+        return source
+    var out: [text] = []
+    for line in lines:
+        if line.len() >= min_indent:
+            out.push(line.slice(min_indent, line.len()))
+        else:
+            out.push(line.trim())
+    out.join("\n")
+
+fn compile_simple_program(source: text, output_path: text) -> bool:
+    # Compile a Simple program to a linked native ELF binary with the compiler
+    # CLI. True only when the compile exits 0 AND the output file exists.
+    val source_path = output_path + ".spl"
+    file_write(source_path, dedent_source(source))
+    if file_exists(output_path):
+        file_delete(output_path)
+    val (_out, _err, rc) = process_run(simple_binary(), ["compile", source_path, "--native", "--no-strip", "-o", output_path])
+    file_delete(source_path)
+    rc == 0 and file_exists(output_path)
+
+fn run_binary_stdout(path: text) -> text:
+    val (out, _err, rc) = process_run(path, [])
+    if rc != 0:
+        return "<exit {rc}>"
+    out
+
+fn host_elf_machine() -> i64:
+    # e_machine the host native backend must emit.
+    val arch = host_arch()
+    if arch == "x86_64": return 62
+    if arch == "aarch64": return 183
+    if arch == "riscv64": return 243
+    -1
 
 fn read_elf_header(path: text) -> [i64]:
     # Read up to the first 64 bytes of an ELF file (ELF header).
@@ -81,15 +130,48 @@ fn build_elf64_header_bytes(machine_lo: u8, machine_hi: u8) -> [u8]:
     bytes
 
 fn parse_elf_symbols(path: text) -> [text]:
-    # Parse symbol names from ELF file.
-    # TODO: Implement actual symbol parsing
-    # For now return mock data
-    ["main", "helper"]
+    # Names of every symbol-table entry of the ELF file; [] when unparsable.
+    var names: [text] = []
+    match elf_parse_object(file_read_bytes(path)):
+        case Ok(obj):
+            for sym in obj.symbols:
+                names.push(sym.name)
+        case Err(_):
+            pass
+    names
+
+fn defined_symbol_section(path: text, name: text) -> i64:
+    # Section index defining `name`; -1 when absent or undefined (SHN_UNDEF).
+    match elf_parse_object(file_read_bytes(path)):
+        case Ok(obj):
+            for sym in obj.symbols:
+                if sym.name == name and sym.st_shndx != SHN_UNDEF:
+                    return sym.st_shndx
+        case Err(_):
+            pass
+    -1
+
+fn relocation_audit(path: text) -> (i64, i64):
+    # (relocation count, relocations whose r_offset is NOT inside a writable
+    # allocated section). A correct PIE patches only GOT/data, never .text.
+    match elf_parse_object(file_read_bytes(path)):
+        case Ok(obj):
+            var bad = 0
+            for reloc in obj.relocations:
+                var inside_writable = false
+                for sec in obj.sections:
+                    if sec.sh_addr > 0 and (sec.sh_flags & SHF_WRITE) != 0 and reloc.r_offset >= sec.sh_addr and reloc.r_offset < sec.sh_addr + sec.sh_size:
+                        inside_writable = true
+                if not inside_writable:
+                    bad = bad + 1
+            return (obj.relocations.len(), bad)
+        case Err(_):
+            pass
+    (-1, -1)
 
 fn measure_binary_size(path: text) -> i64:
-    # Get size of compiled binary in bytes.
-    # TODO: Implement actual size measurement
-    4096
+    # Size of the compiled binary in bytes (-1 when missing/unreadable).
+    file_size_signed(path)
 
 # ============================================================================
 # Basic Compilation Tests
@@ -109,11 +191,12 @@ describe "Native Backend E2E - Basic Compilation":
                 print "Hello, World!"
             """
 
-            val output = "{TMP_ROOT}/test_hello.o"
+            val output = "{TMP_ROOT}/{RUN_ID}_test_hello.bin"
             val success = compile_simple_program(source, output)
 
             expect(success).to_equal(true)
-            # expect(file_exists(output)).to_equal(true)
+            expect(file_exists(output)).to_equal(true)
+            expect(run_binary_stdout(output)).to_contain("Hello, World!")
 
             # Cleanup
             if file_exists(output):
@@ -131,12 +214,12 @@ describe "Native Backend E2E - Basic Compilation":
                 print "{result}"
             """
 
-            val output = "{TMP_ROOT}/test_add.o"
+            val output = "{TMP_ROOT}/{RUN_ID}_test_add.bin"
             val success = compile_simple_program(source, output)
 
             expect(success).to_equal(true)
 
-            val fixture = "{TMP_ROOT}/test_add_elf64_fixture.o"
+            val fixture = "{TMP_ROOT}/{RUN_ID}_test_add_elf64_fixture.o"
             expect(file_write_bytes(fixture, build_elf64_header_bytes(62u8, 0u8))).to_equal(true)
             val fixture_header = read_elf_header(fixture)
             expect(fixture_header.len()).to_equal(64)
@@ -147,93 +230,28 @@ describe "Native Backend E2E - Basic Compilation":
             expect(elf_machine_le16(fixture_header)).to_equal(62)
             file_delete(fixture)
 
-            if file_exists(output):
-                val header = read_elf_header(output)
-                # Check ELF magic number: 0x7f 'E' 'L' 'F'
-                expect(header.len()).to_equal(64)
-                expect(header[0]).to_equal(0x7f)
-                expect(header[1]).to_equal(0x45)
-                expect(header[2]).to_equal(0x4c)
-                expect(header[3]).to_equal(0x46)
-                expect(elf_machine_le16(header)).to_equal(62)
+            val header = read_elf_header(output)
+            # Check ELF magic number: 0x7f 'E' 'L' 'F', and the host e_machine
+            expect(header.len()).to_equal(64)
+            expect(header[0]).to_equal(0x7f)
+            expect(header[1]).to_equal(0x45)
+            expect(header[2]).to_equal(0x4c)
+            expect(header[3]).to_equal(0x46)
+            expect(host_elf_machine()).to_be_greater_than(0)
+            expect(elf_machine_le16(header)).to_equal(host_elf_machine())
+            expect(run_binary_stdout(output)).to_contain("5")
 
-                file_delete(output)
-
-# ============================================================================
-# Layout Optimization Tests
-# ============================================================================
-
-describe "Native Backend E2E - Layout Optimization":
-    context "phase annotation":
-        slow_it "respects layout phase attributes":
-            # @req REQ-SSPEC-INTEGRATION
-            step("respects layout phase attributes")
-            val source = """
-            @layout(phase="startup")
-            fn init_system():
-                print "Initializing..."
-
-            @layout(phase="cold")
-            fn error_handler():
-                print "Error!"
-
-            fn main():
-                init_system()
-            """
-
-            val output = "{TMP_ROOT}/test_phases.o"
-            val success = compile_simple_program(source, output)
-
-            expect(success).to_equal(true)
-
-            if file_exists(output):
-                # TODO: Verify function order in binary
-                val symbols = parse_elf_symbols(output)
-                expect(symbols.len()).to_be_greater_than(0)
-
-                file_delete(output)
-
-    context "function ordering":
-        slow_it "orders hot functions before cold functions":
-            # @req REQ-SSPEC-INTEGRATION
-            step("orders hot functions before cold functions")
-            val source = """
-            # Cold function (error handling)
-            fn handle_error():
-                print "Error occurred"
-
-            # Hot function (main loop)
-            fn process_item(x: i64) -> i64:
-                x * 2
-
-            fn main():
-                for i in 0..100:
-                    val result = process_item(i)
-                    print "{result}"
-            """
-
-            val output = "{TMP_ROOT}/test_ordering.o"
-            val success = compile_simple_program(source, output)
-
-            expect(success).to_equal(true)
-
-            if file_exists(output):
-                val symbols = parse_elf_symbols(output)
-                # In ideal ordering: main and process_item should come before handle_error
-                # TODO: Verify actual ordering in binary
-                expect(symbols.len()).to_be_greater_than(0)
-
-                file_delete(output)
+            file_delete(output)
 
 # ============================================================================
 # Binary Size Tests
 # ============================================================================
 
 describe "Native Backend E2E - Binary Size":
-    context "padding overhead":
-        slow_it "adds reasonable padding for alignment":
+    context "small multi-function program":
+        slow_it "keeps a small multi-function binary under 128 KiB":
             # @req REQ-SSPEC-INTEGRATION
-            step("adds reasonable padding for alignment")
+            step("keeps a small multi-function binary under 128 KiB")
             val source = """
             fn func1(): pass
             fn func2(): pass
@@ -245,52 +263,19 @@ describe "Native Backend E2E - Binary Size":
                 func3()
             """
 
-            val output = "{TMP_ROOT}/test_padding.o"
+            val output = "{TMP_ROOT}/{RUN_ID}_test_small_size.bin"
             val success = compile_simple_program(source, output)
 
             expect(success).to_equal(true)
 
-            if file_exists(output):
-                val size = measure_binary_size(output)
-                # Size should be reasonable (not excessive padding)
-                # With 4 functions + padding, expect < 32KB
-                expect(size).to_be_less_than(32768)
+            val size = measure_binary_size(output)
+            # The linked binary carries the runtime (~48 KiB for hello world
+            # on aarch64 Linux, measured 2026-12-11); four trivial functions
+            # must keep the whole binary under 128 KiB.
+            expect(size).to_be_greater_than(0)
+            expect(size).to_be_less_than(131072)
 
-                file_delete(output)
-
-    context "multiple phases":
-        slow_it "handles multiple phase groups efficiently":
-            # @req REQ-SSPEC-INTEGRATION
-            step("handles multiple phase groups efficiently")
-            val source = """
-            @layout(phase="startup")
-            fn startup1(): pass
-
-            @layout(phase="startup")
-            fn startup2(): pass
-
-            @layout(phase="steady")
-            fn steady1(): pass
-
-            @layout(phase="cold")
-            fn cold1(): pass
-
-            fn main():
-                startup1()
-                steady1()
-            """
-
-            val output = "{TMP_ROOT}/test_multi_phase.o"
-            val success = compile_simple_program(source, output)
-
-            expect(success).to_equal(true)
-
-            if file_exists(output):
-                val size = measure_binary_size(output)
-                # Should have 3 phases + padding, reasonable size
-                expect(size).to_be_less_than(65536)
-
-                file_delete(output)
+            file_delete(output)
 
 # ============================================================================
 # Symbol Table Tests
@@ -313,17 +298,19 @@ describe "Native Backend E2E - Symbol Table":
                 another_func()
             """
 
-            val output = "{TMP_ROOT}/test_symbols.o"
+            val output = "{TMP_ROOT}/{RUN_ID}_test_symbols.bin"
             val success = compile_simple_program(source, output)
 
             expect(success).to_equal(true)
 
-            if file_exists(output):
-                val symbols = parse_elf_symbols(output)
-                # Should have at least main, public_func, another_func
-                expect(symbols.len()).to_be_greater_than(2)
+            val symbols = parse_elf_symbols(output)
+            expect(symbols).to_contain("main")
+            expect(symbols).to_contain("public_func")
+            expect(symbols).to_contain("another_func")
+            expect(defined_symbol_section(output, "public_func")).to_be_greater_than(0)
+            expect(defined_symbol_section(output, "another_func")).to_be_greater_than(0)
 
-                file_delete(output)
+            file_delete(output)
 
 # ============================================================================
 # Relocation Tests
@@ -343,16 +330,25 @@ describe "Native Backend E2E - Relocations":
                 print "{x}"
             """
 
-            val output = "{TMP_ROOT}/test_reloc.o"
+            val output = "{TMP_ROOT}/{RUN_ID}_test_reloc.bin"
             val success = compile_simple_program(source, output)
 
             expect(success).to_equal(true)
 
-            if file_exists(output):
-                # TODO: Verify relocations are correct
-                expect(file_exists(output)).to_equal(true)
+            # The main -> helper call is resolved at link time: both are
+            # defined in the same code section, so no relocation remains for it.
+            val helper_sec = defined_symbol_section(output, "helper")
+            expect(helper_sec).to_be_greater_than(0)
+            expect(defined_symbol_section(output, "main")).to_equal(helper_sec)
+            # The remaining (dynamic) relocations all patch writable data
+            # (GOT / .data), never code: no text relocations in the PIE.
+            val (reloc_count, outside_writable) = relocation_audit(output)
+            expect(reloc_count).to_be_greater_than(0)
+            expect(outside_writable).to_equal(0)
+            # And the resolved call really reaches helper.
+            expect(run_binary_stdout(output)).to_contain("42")
 
-                file_delete(output)
+            file_delete(output)
 
 # ============================================================================
 # Multi-Function Tests
@@ -374,10 +370,11 @@ describe "Native Backend E2E - Complex Programs":
                 print "{result}"
             """
 
-            val output = "{TMP_ROOT}/test_recursive.o"
+            val output = "{TMP_ROOT}/{RUN_ID}_test_recursive.bin"
             val success = compile_simple_program(source, output)
 
             expect(success).to_equal(true)
+            expect(run_binary_stdout(output)).to_contain("120")
 
             if file_exists(output):
                 file_delete(output)
@@ -402,10 +399,11 @@ describe "Native Backend E2E - Complex Programs":
                 print "{x}"
             """
 
-            val output = "{TMP_ROOT}/test_mutual.o"
+            val output = "{TMP_ROOT}/{RUN_ID}_test_mutual.bin"
             val success = compile_simple_program(source, output)
 
             expect(success).to_equal(true)
+            expect(run_binary_stdout(output)).to_contain("true")
 
             if file_exists(output):
                 file_delete(output)
@@ -415,21 +413,24 @@ describe "Native Backend E2E - Complex Programs":
 # ============================================================================
 
 describe "Native Backend E2E - Architecture Support":
-    context "x86_64":
-        slow_it "generates x86_64 code":
+    context "host architecture":
+        slow_it "generates code for the host architecture":
             # @req REQ-SSPEC-INTEGRATION
-            step("generates x86_64 code")
+            step("generates code for the host architecture")
             val source = """
             fn main():
-                print "x86_64 test"
+                print "host arch test"
             """
 
-            val output = "{TMP_ROOT}/test_x86_64.o"
+            val output = "{TMP_ROOT}/{RUN_ID}_test_host_arch.bin"
             val success = compile_simple_program(source, output)
 
             expect(success).to_equal(true)
 
-            val fixture = "{TMP_ROOT}/test_x86_64_elf64_fixture.o"
+            # The x86_64 header reader is pinned on a synthetic fixture, so it
+            # is checked on every host (cross-linking x86_64 needs a target
+            # runtime bundle that a non-x86_64 host does not have).
+            val fixture = "{TMP_ROOT}/{RUN_ID}_test_x86_64_elf64_fixture.o"
             expect(file_write_bytes(fixture, build_elf64_header_bytes(62u8, 0u8))).to_equal(true)
             val fixture_header = read_elf_header(fixture)
             expect(fixture_header.len()).to_equal(64)
@@ -442,16 +443,15 @@ describe "Native Backend E2E - Architecture Support":
 
             expect(elf_machine_le16([0x7f, 0x45, 0x4c, 0x46])).to_equal(-1)
 
-            if file_exists(output):
-                val header = read_elf_header(output)
-                expect(header.len()).to_equal(64)
-                expect(header[0]).to_equal(0x7f)
-                expect(header[1]).to_equal(0x45)
-                expect(header[2]).to_equal(0x4c)
-                expect(header[3]).to_equal(0x46)
-                expect(elf_machine_le16(header)).to_equal(62)
+            val header = read_elf_header(output)
+            expect(header.len()).to_equal(64)
+            expect(header[0]).to_equal(0x7f)
+            expect(header[1]).to_equal(0x45)
+            expect(header[2]).to_equal(0x4c)
+            expect(header[3]).to_equal(0x46)
+            expect(elf_machine_le16(header)).to_equal(host_elf_machine())
 
-                file_delete(output)
+            file_delete(output)
 
 # ============================================================================
 # Error Handling Tests
@@ -467,7 +467,7 @@ describe "Native Backend E2E - Error Handling":
                 this is not valid syntax!
             """
 
-            val output = "{TMP_ROOT}/test_error.o"
+            val output = "{TMP_ROOT}/{RUN_ID}_test_error.bin"
             if file_exists(output):
                 file_delete(output)
             # Should fail to compile

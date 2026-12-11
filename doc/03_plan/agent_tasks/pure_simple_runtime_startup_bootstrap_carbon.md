@@ -29,7 +29,7 @@
 ## Wave-2 (2026-12-11, synced post-`b68f6670075` / `#15980` / `#15985` / `#15986`)
 
 - **Five Carbon Review Findings & Disjoint Lanes:**
-  - **Lane 1 (Startup/CRT):** Zero-`rt_*` `crt_common.spl`, `5/5` platform `crt_*.spl` (`linux`/`windows`/`macos`/`freebsd`/`baremetal`), `17/17` `start.spl`, and `generate_pure_simple_hosted_entry_ir_v2`.
+  - **Lane 1 (Startup/CRT):** Zero-`rt_*` `crt_common.spl`, source coverage of `5/5` platform `crt_*.spl` (`linux`/`windows`/`macos`/`freebsd`/`baremetal`), `17/17` `start.spl`, and `generate_pure_simple_hosted_entry_ir_v2`. Source coverage is not platform qualification. macOS uses dyld for init/fini and libSystem `exit` for `__spl_exit`, with implementation and native verification tracked in [TODO #1150](../../08_tracking/todo/macos_crt_dyld_lifecycle_2026-12-11.md).
   - **Lane 2 (Owner & Verifier):** `llvm_native_link_runtime_owner.spl` quote-aware SDN + strict archive verifier, and `pure_simple_verifier_v2.spl` Mach-O/COFF/ELF & `UCB95` verification.
   - **Lane 3 (Supervisor & SHS):** `process_session_windows_job_v1.spl` (Windows Job Object native SOSIX supervision) + `prsb-verify-shs.shs`.
   - **Lane 4 (Cross-Host CI & Evidence):** 4-runner `.github/workflows/pure-simple-cross-host-qualification.yml` (`ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025`, `macos-15`) with clean-room `PATH=C:\Windows\System32;C:\Windows` `phase1.bat`, PE/COFF & Mach-O negative controls, [qualification evidence](../../08_tracking/evidence/pure_simple_runtime_startup_bootstrap_qualification_2026-12-10.md), and Wave-2 plan docs.

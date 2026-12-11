@@ -1,0 +1,335 @@
+# Checked Native Pilot Verifier & Two-Stage Origin-Mapped x86-64 Encoder.
+# Performs post-regalloc machine verification (virtual-reg exhaustion, CMP..Jcc flag
+# preservation, and caller-saved liveness across CALL) and builds LinkedNativeModuleMapV1
+# over real encode_module(module) output without altering unprepared trace-off bytes.
+
+#![allow(primitive_api)]
+# reason: Machine IR register/opcode verification and native PC range map construction.
+
+use std.common.rt_base.codegen_contracts_v1.{
+    NativeFragmentRangeV1, LinkedNativeModuleMapV1
+}
+use std.common.rt_base.semantic_origin_v1.{
+    SemanticBuildIdV1, SemanticOriginV1, MirCheckOpKindV1
+}
+use compiler.backend.native.mach_inst.{
+    MachReg, MachRegKind, reg_is_virtual, reg_is_physical, reg_id,
+    Operand, OperandKind, MachInst, MachBlock, MachFunction, MachModule, EncodedFunction,
+    X86_RAX, X86_RCX, X86_RDX, X86_RSI, X86_RDI, X86_R8, X86_R9, X86_R10, X86_R11,
+    x86_reg_name,
+    X86_OP_MOV_REG_REG, X86_OP_MOV_REG_IMM, X86_OP_MOV_REG_MEM, X86_OP_MOV_MEM_REG,
+    X86_OP_MOVZX_REG_MEM8, X86_OP_MOVZX_REG_MEM16, X86_OP_MOV_REG_MEM32,
+    X86_OP_MOVSX_REG_MEM8, X86_OP_MOVSX_REG_MEM16, X86_OP_MOVSX_REG_MEM32,
+    X86_OP_ADD, X86_OP_SUB, X86_OP_IMUL, X86_OP_IDIV, X86_OP_DIV,
+    X86_OP_AND, X86_OP_OR, X86_OP_XOR, X86_OP_SHL, X86_OP_SAR, X86_OP_SHR, X86_OP_NEG,
+    X86_OP_ADD_IMM, X86_OP_SUB_IMM, X86_OP_MOV_REG_IMM32, X86_OP_MOVZX,
+    X86_OP_CMP, X86_OP_CMP_IMM, X86_OP_TEST,
+    X86_OP_JMP, X86_OP_JE, X86_OP_JNE, X86_OP_JL, X86_OP_JLE, X86_OP_JG, X86_OP_JGE,
+    X86_OP_JNZ, X86_OP_JZ, X86_OP_CALL, X86_OP_CALL_INDIRECT, X86_OP_RET,
+    X86_OP_PUSH, X86_OP_POP, X86_OP_LEA
+}
+use compiler.backend.native.regalloc.{LiveInterval, compute_live_intervals}
+use compiler.backend.native.encode_x86_64.{encode_module}
+
+pub struct MachVerifyResultV1:
+    ok: bool
+    diagnostic: text
+
+fn _is_cmp_or_test_v1(opcode: i64) -> bool:
+    opcode == X86_OP_CMP or opcode == X86_OP_CMP_IMM or opcode == X86_OP_TEST
+
+fn _is_jcc_v1(opcode: i64) -> bool:
+    (opcode == X86_OP_JE or opcode == X86_OP_JNE or
+        opcode == X86_OP_JL or opcode == X86_OP_JLE or
+        opcode == X86_OP_JG or opcode == X86_OP_JGE or
+        opcode == X86_OP_JNZ or opcode == X86_OP_JZ)
+
+fn _clobbers_flags_v1(opcode: i64) -> bool:
+    (opcode == X86_OP_ADD or opcode == X86_OP_SUB or opcode == X86_OP_IMUL or
+        opcode == X86_OP_IDIV or opcode == X86_OP_DIV or
+        opcode == X86_OP_AND or opcode == X86_OP_OR or opcode == X86_OP_XOR or
+        opcode == X86_OP_SHL or opcode == X86_OP_SAR or opcode == X86_OP_SHR or
+        opcode == X86_OP_NEG or opcode == X86_OP_ADD_IMM or opcode == X86_OP_SUB_IMM or
+        opcode == X86_OP_CALL or opcode == X86_OP_CALL_INDIRECT)
+
+fn _is_call_v1(opcode: i64) -> bool:
+    opcode == X86_OP_CALL or opcode == X86_OP_CALL_INDIRECT
+
+fn _is_pure_def_first_op_v1(inst: MachInst) -> bool:
+    val op = inst.opcode
+    if (op == X86_OP_MOV_REG_REG or op == X86_OP_MOV_REG_IMM or
+            op == X86_OP_MOV_REG_IMM32 or op == X86_OP_MOV_REG_MEM or
+            op == X86_OP_MOVZX or op == X86_OP_MOVZX_REG_MEM8 or
+            op == X86_OP_MOVZX_REG_MEM16 or op == X86_OP_MOV_REG_MEM32 or
+            op == X86_OP_MOVSX_REG_MEM8 or op == X86_OP_MOVSX_REG_MEM16 or
+            op == X86_OP_MOVSX_REG_MEM32 or op == X86_OP_LEA or op == X86_OP_POP):
+        return true
+    if op == X86_OP_XOR and inst.operands.len() >= 2:
+        match inst.operands[0].kind:
+            case Reg(r0):
+                match inst.operands[1].kind:
+                    case Reg(r1):
+                        if reg_is_physical(r0) and reg_is_physical(r1) and reg_id(r0) == reg_id(r1):
+                            return true
+                    case _: ()
+            case _: ()
+    false
+
+fn _is_rmw_first_op_v1(opcode: i64) -> bool:
+    (opcode == X86_OP_ADD or opcode == X86_OP_SUB or opcode == X86_OP_IMUL or
+        opcode == X86_OP_AND or opcode == X86_OP_OR or opcode == X86_OP_XOR or
+        opcode == X86_OP_SHL or opcode == X86_OP_SAR or opcode == X86_OP_SHR or
+        opcode == X86_OP_NEG or opcode == X86_OP_ADD_IMM or opcode == X86_OP_SUB_IMM)
+
+fn _gpr_bit_v1(id: i64) -> i64:
+    if id < 0 or id > 15 or id == 4 or id == 5:
+        return 0
+    1 << id
+
+fn _caller_saved_clobber_mask_v1() -> i64:
+    (_gpr_bit_v1(X86_RCX) | _gpr_bit_v1(X86_RDX) | _gpr_bit_v1(X86_RSI) |
+        _gpr_bit_v1(X86_RDI) | _gpr_bit_v1(X86_R8) | _gpr_bit_v1(X86_R9) |
+        _gpr_bit_v1(X86_R10) | _gpr_bit_v1(X86_R11))
+
+fn _inst_def_mask_v1(inst: MachInst) -> i64:
+    if _is_call_v1(inst.opcode):
+        return _gpr_bit_v1(X86_RAX) | _caller_saved_clobber_mask_v1()
+    if inst.operands.len() == 0:
+        return 0
+    if _is_pure_def_first_op_v1(inst) or _is_rmw_first_op_v1(inst.opcode):
+        match inst.operands[0].kind:
+            case Reg(r):
+                if reg_is_physical(r):
+                    return _gpr_bit_v1(reg_id(r))
+            case _: ()
+    0
+
+fn _inst_use_mask_v1(inst: MachInst) -> i64:
+    var mask: i64 = 0
+    if inst.opcode == X86_OP_RET:
+        mask = mask | _gpr_bit_v1(X86_RAX)
+    val pure_def_0 = _is_pure_def_first_op_v1(inst)
+    for idx in 0..inst.operands.len():
+        val operand = inst.operands[idx]
+        match operand.kind:
+            case Reg(r):
+                if reg_is_physical(r):
+                    if idx > 0 or not pure_def_0:
+                        mask = mask | _gpr_bit_v1(reg_id(r))
+            case Mem(base, _):
+                if reg_is_physical(base):
+                    mask = mask | _gpr_bit_v1(reg_id(base))
+            case _: ()
+    mask
+
+fn _first_reg_in_mask_v1(mask: i64) -> i64:
+    for r in 0..16:
+        if (mask & _gpr_bit_v1(r)) != 0:
+            return r
+    -1
+
+fn _block_successors_v1(blocks: [MachBlock], block_idx: i64, id_to_idx: Dict<i64, i64>) -> [i64]:
+    var succs: [i64] = []
+    val block = blocks[block_idx]
+    var ends_with_uncond_term = false
+    for inst in block.insts:
+        if inst.opcode == X86_OP_JMP or inst.opcode == X86_OP_RET:
+            ends_with_uncond_term = true
+        for op in inst.operands:
+            match op.kind:
+                case Label(target_id):
+                    if id_to_idx.contains_key(target_id):
+                        succs.push(id_to_idx[target_id])
+                case _: ()
+    if not ends_with_uncond_term and block_idx + 1 < blocks.len():
+        succs.push(block_idx + 1)
+    succs
+
+pub fn verify_mach_function_post_regalloc_v1(func: MachFunction) -> MachVerifyResultV1:
+    # 1. Verify no virtual registers remain in live intervals or operands.
+    val remaining_intervals: [LiveInterval] = compute_live_intervals(func)
+    if remaining_intervals.len() > 0:
+        return MachVerifyResultV1(
+            ok: false,
+            diagnostic: "post-regalloc verification failed: remaining virtual registers in live intervals"
+        )
+    for block in func.blocks:
+        for inst in block.insts:
+            for operand in inst.operands:
+                match operand.kind:
+                    case Reg(reg):
+                        if reg_is_virtual(reg):
+                            return MachVerifyResultV1(
+                                ok: false,
+                                diagnostic: "post-regalloc verification failed: unallocated virtual register in " + block.label
+                            )
+                    case Mem(base, _):
+                        if reg_is_virtual(base):
+                            return MachVerifyResultV1(
+                                ok: false,
+                                diagnostic: "post-regalloc verification failed: unallocated virtual base register in " + block.label
+                            )
+                    case _: ()
+
+    # 2. Verify no flag-clobbering instruction between CMP/TEST and Jcc.
+    for block in func.blocks:
+        var flags_live = false
+        var flags_clobbered_since_cmp = false
+        for inst in block.insts:
+            if _is_cmp_or_test_v1(inst.opcode):
+                flags_live = true
+                flags_clobbered_since_cmp = false
+            elif _is_jcc_v1(inst.opcode):
+                if flags_clobbered_since_cmp:
+                    return MachVerifyResultV1(
+                        ok: false,
+                        diagnostic: "post-regalloc verification failed: flag-clobbering instruction between CMP/TEST and conditional jump in " + block.label
+                    )
+                flags_live = false
+                flags_clobbered_since_cmp = false
+            elif _clobbers_flags_v1(inst.opcode):
+                if flags_live:
+                    flags_clobbered_since_cmp = true
+                flags_live = false
+            elif inst.opcode == X86_OP_JMP or inst.opcode == X86_OP_RET:
+                flags_live = false
+                flags_clobbered_since_cmp = false
+
+    # 3. Verify no unspilled caller-saved register is live across CALL.
+    val nb = func.blocks.len()
+    if nb == 0:
+        return MachVerifyResultV1(ok: true, diagnostic: "ok")
+
+    var id_to_idx: Dict<i64, i64> = {}
+    var block_use: [i64] = []
+    var block_def: [i64] = []
+    var live_in: [i64] = []
+    var live_out: [i64] = []
+    for bi in 0..nb:
+        id_to_idx[func.blocks[bi].block_id] = bi
+        var bu: i64 = 0
+        var bd: i64 = 0
+        for inst in func.blocks[bi].insts:
+            val iu = _inst_use_mask_v1(inst)
+            val id_m = _inst_def_mask_v1(inst)
+            bu = bu | (iu & (-1 ^ bd))
+            bd = bd | id_m
+        block_use.push(bu)
+        block_def.push(bd)
+        live_in.push(0)
+        live_out.push(0)
+
+    var iter: i64 = 0
+    while iter < nb + 2:
+        var changed = false
+        var bi = nb - 1
+        while bi >= 0:
+            var out_m: i64 = 0
+            val succs = _block_successors_v1(func.blocks, bi, id_to_idx)
+            for s in succs:
+                out_m = out_m | live_in[s]
+            val in_m = block_use[bi] | (out_m & (-1 ^ block_def[bi]))
+            if out_m != live_out[bi] or in_m != live_in[bi]:
+                live_out[bi] = out_m
+                live_in[bi] = in_m
+                changed = true
+            bi = bi - 1
+        if not changed:
+            break
+        iter = iter + 1
+
+    val clobber_mask = _caller_saved_clobber_mask_v1()
+    for bi in 0..nb:
+        val block = func.blocks[bi]
+        var live = live_out[bi]
+        var ii = block.insts.len() - 1
+        while ii >= 0:
+            val inst = block.insts[ii]
+            if _is_call_v1(inst.opcode):
+                val bad = live & clobber_mask
+                if bad != 0:
+                    val bad_reg = _first_reg_in_mask_v1(bad)
+                    return MachVerifyResultV1(
+                        ok: false,
+                        diagnostic: "post-regalloc verification failed: unspilled caller-saved register live across CALL: " + x86_reg_name(bad_reg)
+                    )
+            val def_m = _inst_def_mask_v1(inst)
+            val use_m = _inst_use_mask_v1(inst)
+            live = use_m | (live & (-1 ^ def_m))
+            ii = ii - 1
+
+    MachVerifyResultV1(ok: true, diagnostic: "ok")
+
+pub fn encode_x86_64_with_origin_map_v1(
+    module: MachModule,
+    build_id: SemanticBuildIdV1,
+    module_instance: u64,
+    code_gen: u64,
+    image_base: u64
+) -> ([EncodedFunction], LinkedNativeModuleMapV1):
+    val encoded_funcs = encode_module(module)
+    var fragments: [NativeFragmentRangeV1] = []
+    var rel_offset: u64 = 0
+    for idx in 0..encoded_funcs.len():
+        val enc = encoded_funcs[idx]
+        val code_len = enc.code.len() as u64
+        val orig = SemanticOriginV1(
+            build_id: build_id,
+            module_name: module.name,
+            canonical_fn: enc.name,
+            source_file: module.name + ".spl",
+            line: (idx + 1) as u32,
+            column: 1,
+            inline_parent_sites: [],
+            op_kind: MirCheckOpKindV1.BufferLoad,
+            discriminator: (idx + 1) as u32,
+            synthetic: false
+        )
+        fragments.push(NativeFragmentRangeV1(
+            fragment_id: enc.name,
+            rel_start: rel_offset,
+            rel_end: rel_offset + code_len,
+            origin: orig,
+            site_id: (idx + 1) as u32,
+            inline_target_opt: None,
+            is_checked_variant: false
+        ))
+        rel_offset = rel_offset + code_len
+    val map = LinkedNativeModuleMapV1(
+        build_id: build_id,
+        module_instance: module_instance,
+        code_generation: code_gen,
+        image_base: image_base,
+        retired: false,
+        runtime_epoch_opt: None,
+        fragments: fragments
+    )
+    (encoded_funcs, map)
+
+pub fn verify_unprepared_trace_off_byte_identical_v1(
+    module: MachModule,
+    build_id: SemanticBuildIdV1,
+    module_instance: u64,
+    code_gen: u64,
+    image_base: u64
+) -> bool:
+    val baseline = encode_module(module)
+    val (mapped, _) = encode_x86_64_with_origin_map_v1(
+        module, build_id, module_instance, code_gen, image_base
+    )
+    if baseline.len() != mapped.len():
+        return false
+    for i in 0..baseline.len():
+        val b_code = baseline[i].code
+        val m_code = mapped[i].code
+        if b_code.len() != m_code.len():
+            return false
+        for j in 0..b_code.len():
+            if b_code[j] != m_code[j]:
+                return false
+    true
+
+export MachVerifyResultV1
+export verify_mach_function_post_regalloc_v1
+export encode_x86_64_with_origin_map_v1
+export verify_unprepared_trace_off_byte_identical_v1

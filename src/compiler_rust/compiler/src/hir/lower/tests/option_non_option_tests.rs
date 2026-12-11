@@ -827,3 +827,62 @@ fn presence_guard_typed_payload_slots_still_receive_the_payload() {
     let optional_let = format!("{GUARD_PRELUDE}fn pick(l: P?) -> i64:\n    if l.?:\n        val a: P? = l\n        return take(a)\n    0\n");
     assert_eq!(local_shape(&optional_let, "pick", "a"), "Opt(P)", "declared optional let");
 }
+
+/// Type shapes of the implicit return values of `function`: the body's tail
+/// expression, through tail `if`/`else` arms.
+fn tail_value_shapes(source: &str, function: &str) -> Vec<String> {
+    fn walk(module: &crate::hir::HirModule, body: &[crate::hir::HirStmt], out: &mut Vec<String>) {
+        match body.last() {
+            Some(crate::hir::HirStmt::Expr(expr)) => out.push(type_shape(module, expr.ty)),
+            Some(crate::hir::HirStmt::If { then_block, else_block, .. }) => {
+                walk(module, then_block, out);
+                if let Some(else_block) = else_block {
+                    walk(module, else_block, out);
+                }
+            }
+            other => out.push(format!("{other:?}")),
+        }
+    }
+    let (module, function) = lowered_function(source, function);
+    let mut out = Vec::new();
+    walk(&module, &function.body, &mut out);
+    out
+}
+
+/// A presence-guarded name that is the implicit return value of a `-> P`
+/// function is written into the return slot, so it is the payload: `fn h(l:
+/// P?, d: P) -> P: if l.?: l else: d` returned the Option box as a `P`
+/// (`h(Some(P(7, 8)), d).kind` read the box header), because the tail-value
+/// rule that keeps the Option view for an untyped join also switched the
+/// narrowing off here.
+/// doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md
+#[test]
+fn presence_guard_tail_value_of_a_payload_returning_function_is_the_payload() {
+    let cases = [
+        ("inline if/else on a parameter", "fn pick(l: P?, d: P) -> P:\n    if l.?: l else: d\n", 2),
+        ("block if/else on a parameter", "fn pick(l: P?, d: P) -> P:\n    if l.?:\n        l\n    else:\n        d\n", 2),
+        ("local alias", "fn pick(l: P?, d: P) -> P:\n    val m = l\n    if m.?: m else: d\n", 2),
+        ("absence test, else arm", "fn pick(l: P?, d: P) -> P:\n    if l.is_none(): d else: l\n", 2),
+        ("nested tail if", "fn pick(l: P?, d: P) -> P:\n    if l.?:\n        if d.kind > 0: l else: d\n    else:\n        d\n", 3),
+        ("after a diverging absence guard", "fn pick(l: P?, d: P) -> P:\n    if l.is_none():\n        return d\n    l\n", 1),
+    ];
+    for (label, body, arms) in cases {
+        let shapes = tail_value_shapes(&format!("{GUARD_PRELUDE}{body}"), "pick");
+        assert_eq!(shapes, vec!["P"; arms], "{label}: every implicit return value is the payload");
+    }
+
+    // An Option-returning function still hands the Option on.
+    let optional = format!("{GUARD_PRELUDE}fn pick(l: P?) -> P?:\n    if l.?: l else: other()\n");
+    assert_eq!(tail_value_shapes(&optional, "pick"), vec!["Opt(P)"; 2], "-> P? keeps the Option");
+    // A non-tail `if` with the same arms is not the return value.
+    let inner = format!("{GUARD_PRELUDE}fn pick(l: P?, d: P) -> P:\n    val r = if l.?: l else: other()\n    d\n");
+    assert_eq!(local_shape(&inner, "pick", "r"), "Opt(P)", "a `val` join keeps the Option");
+    // A scalar return slot is not a payload slot: a guarded `P?` returned
+    // through `-> i64` is still the E1003 type error it was before.
+    let scalar = format!("{GUARD_PRELUDE}fn pick(l: P?, d: P) -> i64:\n    if l.?: l else: d\n");
+    let msg = lower_err(&scalar);
+    assert!(
+        msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG),
+        "-> i64 with a guarded P? tail must stay a type error, got: {msg}"
+    );
+}

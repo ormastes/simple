@@ -61,11 +61,14 @@ use os.kernel.log.klog.{KernelLog}
 use os.kernel.types.task_types.{TaskId}
 use os.kernel.loader.executable_source.{_set_synthetic_vfs_file_for_test, _clear_synthetic_vfs_for_test}
 use os.posix.fd_table.{fd_table_init}
+use os.kernel.ipc.syscall_shared.{CURRENT_EXEC_ARCH}
+use os.kernel.hal.arch_context.{Architecture}
 
 extern fn rt_string_data(s: text) -> i64
 
 # ============================================================================
-# Minimal x86_64 ELF fixture (same shape as execve_spec.spl's _make_x86_64_exec)
+# Minimal ELF64 fixture for the arch this spec runs on (same shape as
+# execve_spec.spl _make_x86_64_exec, with e_machine from CURRENT_EXEC_ARCH)
 # ============================================================================
 
 fn _push_u16_le(buf: [u8], value: i64) -> [u8]:
@@ -88,7 +91,15 @@ fn _push_u64_le(buf: [u8], value: i64) -> [u8]:
     out = _push_u32_le(out, (value >> 32) & 0xFFFFFFFF)
     out
 
-fn _make_x86_64_exec() -> [u8]:
+# spl_handle_spawn_binary loads for CURRENT_EXEC_ARCH, so a fixed EM_X86_64 (62)
+# fixture is rejected with -8 ENOEXEC on an arm64 or riscv64 host.
+fn _current_exec_machine() -> i64:
+    match CURRENT_EXEC_ARCH:
+        Architecture.Arm64: 183
+        Architecture.Riscv64: 243
+        _: 62
+
+fn _make_current_arch_exec() -> [u8]:
     """Build a minimal valid x86_64 ELF binary with one PT_LOAD segment."""
     var bytes: [u8] = []
     bytes.push(0x7F.to_u8())
@@ -103,7 +114,7 @@ fn _make_x86_64_exec() -> [u8]:
     while bytes.len() < 16:
         bytes.push(0.to_u8())
     bytes = _push_u16_le(bytes, 2)
-    bytes = _push_u16_le(bytes, 62)
+    bytes = _push_u16_le(bytes, _current_exec_machine())
     bytes = _push_u32_le(bytes, 1)
     bytes = _push_u64_le(bytes, 0x400000)
     bytes = _push_u64_le(bytes, 64)
@@ -145,7 +156,7 @@ describe "spl_handle_spawn_binary (syscall 13) C-ABI shim":
         fd_table_init()
         val path = "/sys/apps/shim_state_hello"
         _clear_synthetic_vfs_for_test()
-        _set_synthetic_vfs_file_for_test(path, _make_x86_64_exec())
+        _set_synthetic_vfs_file_for_test(path, _make_current_arch_exec())
 
         shim_init(Scheduler.new(), IpcManager.new(), KernelLog.new(16))
 

@@ -103,7 +103,7 @@ Auditing the 10 December 2026 **Simple completion plan: a pure Simple runtime, s
 ## 5. Wave-2 (2026-12-11, synced post-`b68f6670075` / `#15980` / `#15985` / `#15986`)
 
 - **Five Carbon Review Findings:**
-  1. `crt_common.spl` leaked legacy `rt_*` externs and 4 platform `crt_*.spl` modules were incomplete — fixed with zero-`rt_*` `crt_common.spl`, `5/5` platform `crt_*.spl` (`linux`, `windows`, `macos`, `freebsd`, `baremetal`), `17/17` `start.spl`, and `generate_pure_simple_hosted_entry_ir_v2`.
+  1. `crt_common.spl` leaked legacy `rt_*` externs and 4 platform `crt_*.spl` modules were incomplete — addressed with zero-`rt_*` `crt_common.spl`, source coverage of `5/5` platform `crt_*.spl` (`linux`, `windows`, `macos`, `freebsd`, `baremetal`), `17/17` `start.spl`, and `generate_pure_simple_hosted_entry_ir_v2`. Source coverage is not platform qualification. macOS requires dyld-owned init/fini and libSystem `exit`; its implementation and native verification remain open in [TODO #1150](../../../08_tracking/todo/macos_crt_dyld_lifecycle_2026-12-11.md).
   2. `llvm_native_link_runtime_owner.spl` needed quote-aware SDN parsing and strict archive verification — hardened to fail closed on any unretired `rt_*` symbol.
   3. Cross-format binary verification lacked Mach-O/COFF coverage alongside ELF & `UCB95` — closed via `pure_simple_verifier_v2.spl`.
   4. Windows process-session supervision and genuine `shs` verification lacked native Job Object & harness wiring — closed via `process_session_windows_job_v1.spl` + `prsb-verify-shs.shs`.

@@ -2,6 +2,7 @@
 
 ## Allowed Entries
 - README.md
+- PROJECT.md
 - VERSION.md
 - FILE.md
 - src/

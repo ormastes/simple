@@ -51,21 +51,7 @@ use os.tls13.server.{
 }
 use os.tls13.handshake13.{build_finished_bytes}
 use os.tls13.record13.{RecordKey, record13_decrypt_for_suite, record13_encrypt_for_suite, RecordResult}
-use std.nogc_sync_mut.io.signature_sffi.{ed25519_sign_pkcs8, ed25519_verify}
-use os.tls13.server.{
-    process_client_hello,
-    select_cipher_suite, select_named_group,
-    build_server_hello, build_encrypted_extensions_server_side,
-    build_certificate, build_certificate_verify,
-    build_certificate_verify_signing_input,
-    tls13_accept, tls13_accept_client_hello_record_for_test,
-    tls13_accept_client_hello_record_with_server_material_for_test,
-    tls13_accept_client_finished_record_for_test,
-    tls13_prepare_server_handshake_from_record_for_test,
-    ClientHello13, Tls13ServerConfig, Tls13AcceptResult,
-    Tls13ServerHandshakeResult
-}
-use std.nogc_sync_mut.io.signature_ffi.{ed25519_sign, ed25519_verify}
+use std.nogc_sync_mut.io.signature_sffi.{ed25519_sign_pkcs8}
 
 # ============================================================================
 # Test fixtures — deterministic CH bytes + key material
@@ -129,6 +115,18 @@ fn _ed25519_pkcs8() -> [u8]:
 
 # 32-byte transcript hash (SHA-256-shaped) — content does not matter for
 # byte-format invariants; only the length matters.
+# Reference signature over `message` with the fixture key; empty when the
+# hosted signer reports an error.
+fn _reference_signature(message: [u8]) -> [u8]:
+    match ed25519_sign_pkcs8(_ed25519_pkcs8(), message):
+        case Ok(signature): signature
+        case Err(_): []
+
+# Structurally invalid PKCS#8 (an empty SEQUENCE): present, so config
+# validation passes, but no signer can produce a signature from it.
+fn _unsignable_pkcs8() -> [u8]:
+    [0x30u8, 0x00u8]
+
 fn _transcript_hash_32() -> [u8]:
     var out: [u8] = []
     var i: u64 = 0
@@ -643,7 +641,7 @@ describe "build_certificate_verify byte structure":
             expect(cv[5u64]).to_equal(0x07u8)
             # signature_len at offset 6..8
             val sig_len: u64 = (cv[6u64].to_u64() << 8) | cv[7u64].to_u64()
-            val ref_sig = ed25519_sign_pkcs8(_ed25519_pkcs8(), build_certificate_verify_signing_input(_transcript_hash_32()))
+            val ref_sig = _reference_signature(build_certificate_verify_signing_input(_transcript_hash_32()))
             expect(sig_len).to_equal(ref_sig.len().to_u64())
             # body_len = 4 + sig_len
             expect(body_len).to_equal(4u64 + sig_len)
@@ -669,7 +667,7 @@ describe "build_certificate_verify byte structure":
             # The same signing input the builder used:
             val signing_input = build_certificate_verify_signing_input(_transcript_hash_32())
             # Independently sign with the same pkcs8 to get a reference signature.
-            val ref_sig = ed25519_sign_pkcs8(_ed25519_pkcs8(), signing_input)
+            val ref_sig = _reference_signature(signing_input)
             # Ed25519 is deterministic — both signatures must be byte-identical.
             expect(sig.len().to_u64()).to_equal(ref_sig.len().to_u64())
             var same = true
@@ -698,7 +696,7 @@ describe "build_certificate_verify byte structure":
         # The same signing input the builder used:
         val signing_input = build_certificate_verify_signing_input(_transcript_hash_32())
         # Independently sign with the same pkcs8 to get a reference signature.
-        val ref_sig = ed25519_sign(_ed25519_pkcs8(), signing_input)
+        val ref_sig = _reference_signature(signing_input)
         # Ed25519 is deterministic — both signatures must be byte-identical.
         expect(sig.len().to_u64()).to_equal(ref_sig.len().to_u64())
         var same = true
@@ -721,7 +719,7 @@ describe "build_certificate_verify byte structure":
         expect(cv[5u64]).to_equal(0x07u8)
         # signature_len at offset 6..8
         val sig_len: u64 = (cv[6u64].to_u64() << 8) | cv[7u64].to_u64()
-        val ref_sig = ed25519_sign(_ed25519_pkcs8(), build_certificate_verify_signing_input(_transcript_hash_32()))
+        val ref_sig = _reference_signature(build_certificate_verify_signing_input(_transcript_hash_32()))
         expect(sig_len).to_equal(ref_sig.len().to_u64())
         # body_len = 4 + sig_len
         expect(body_len).to_equal(4u64 + sig_len)
@@ -798,7 +796,7 @@ describe "tls13_accept prerequisite gate":
         step("fails closed when CertificateVerify cannot be signed")
         val cfg = Tls13ServerConfig(
             cert_chain: [_cert_der_fixture()],
-            server_pkcs8: _ed25519_pkcs8(),
+            server_pkcs8: _unsignable_pkcs8(),
             server_sig_scheme: 0x0807u16,
             alpn_protocols: []
         )
@@ -808,7 +806,7 @@ describe "tls13_accept prerequisite gate":
             _server_random_32(),
             _server_scalar_32()
         ):
-            case Tls13AcceptResult.Failed(reason): expect(reason).to_equal("certificate_verify_failed")
+            case Tls13AcceptResult.Failed(reason): expect(reason.starts_with("certificate_verify_failed")).to_equal(true)
             case _: fail("unexpected TLS13 server accept result branch")
 
     it "rejects invalid explicit server random before encrypted flight":
@@ -854,7 +852,7 @@ describe "tls13_prepare_server_handshake_from_record_for_test":
         step("stops before server flight material when CertificateVerify signing fails")
         val cfg = Tls13ServerConfig(
             cert_chain: [_cert_der_fixture()],
-            server_pkcs8: _ed25519_pkcs8(),
+            server_pkcs8: _unsignable_pkcs8(),
             server_sig_scheme: 0x0807u16,
             alpn_protocols: []
         )
@@ -863,7 +861,7 @@ describe "tls13_prepare_server_handshake_from_record_for_test":
             cfg,
             _server_scalar_32()
         ):
-            case Tls13ServerHandshakeResult.Failed(reason): expect(reason).to_equal("certificate_verify_failed")
+            case Tls13ServerHandshakeResult.Failed(reason): expect(reason.starts_with("certificate_verify_failed")).to_equal(true)
             case _: fail("unexpected TLS13 server accept result branch")
 
     it "does not emit encrypted server flight records without CertificateVerify":
@@ -871,7 +869,7 @@ describe "tls13_prepare_server_handshake_from_record_for_test":
         step("does not emit encrypted server flight records without CertificateVerify")
         val cfg = Tls13ServerConfig(
             cert_chain: [_cert_der_fixture()],
-            server_pkcs8: _ed25519_pkcs8(),
+            server_pkcs8: _unsignable_pkcs8(),
             server_sig_scheme: 0x0807u16,
             alpn_protocols: []
         )
@@ -880,7 +878,7 @@ describe "tls13_prepare_server_handshake_from_record_for_test":
             cfg,
             _server_scalar_32()
         ):
-            case Tls13ServerHandshakeResult.Failed(reason): expect(reason).to_equal("certificate_verify_failed")
+            case Tls13ServerHandshakeResult.Failed(reason): expect(reason.starts_with("certificate_verify_failed")).to_equal(true)
             case _: fail("unexpected TLS13 server accept result branch")
 
     it "rejects invalid offline server scalar length":

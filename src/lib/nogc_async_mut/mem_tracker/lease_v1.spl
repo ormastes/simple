@@ -1,0 +1,66 @@
+# Refcounted consumer lease manager for memory tracking & sanitizer observers.
+# Ensures Spy, LSan, and manual callers never prematurely blind each other.
+
+#![allow(primitive_api)]
+# reason: Lease lifecycle counters and consumer epoch identifiers.
+
+extern fn spl_memtrack_enable()
+extern fn spl_memtrack_disable()
+extern fn spl_memtrack_is_enabled() -> i64
+
+pub struct TrackerConsumerLeaseV1:
+    consumer_id: text
+    epoch: u64
+    active: bool
+
+var _ACTIVE_LEASES: [text] = []
+var _NEXT_LEASE_EPOCH: u64 = 1
+
+fn _has_consumer(cid: text) -> bool:
+    for item in _ACTIVE_LEASES:
+        if item == cid:
+            return true
+    false
+
+pub fn mem_acquire_lease_v1(consumer_id: text) -> TrackerConsumerLeaseV1:
+    val was_empty = _ACTIVE_LEASES.len() == 0
+    if not _has_consumer(consumer_id):
+        _ACTIVE_LEASES.push(consumer_id)
+    val ep = _NEXT_LEASE_EPOCH
+    if was_empty:
+        _NEXT_LEASE_EPOCH = _NEXT_LEASE_EPOCH + 1
+        spl_memtrack_enable()
+    TrackerConsumerLeaseV1(consumer_id: consumer_id, epoch: ep, active: true)
+
+pub fn mem_release_lease_v1(lease: TrackerConsumerLeaseV1) -> TrackerConsumerLeaseV1:
+    if not lease.active:
+        return lease
+    var updated: [text] = []
+    for item in _ACTIVE_LEASES:
+        if item != lease.consumer_id:
+            updated.push(item)
+    _ACTIVE_LEASES = updated
+    if _ACTIVE_LEASES.len() == 0 and spl_memtrack_is_enabled() != 0:
+        spl_memtrack_disable()
+    TrackerConsumerLeaseV1(consumer_id: lease.consumer_id, epoch: lease.epoch, active: false)
+
+pub fn mem_release_consumer_id_v1(consumer_id: text):
+    val dummy = TrackerConsumerLeaseV1(consumer_id: consumer_id, epoch: 0, active: true)
+    mem_release_lease_v1(dummy)
+
+pub fn mem_lease_count_v1() -> i64:
+    _ACTIVE_LEASES.len()
+
+pub fn mem_lease_epoch_v1() -> u64:
+    _NEXT_LEASE_EPOCH
+
+pub fn mem_active_lease_consumers_v1() -> [text]:
+    var copy: [text] = []
+    for c in _ACTIVE_LEASES:
+        copy.push(c)
+    copy
+
+pub fn mem_reset_all_leases_v1():
+    _ACTIVE_LEASES = []
+    if spl_memtrack_is_enabled() != 0:
+        spl_memtrack_disable()

@@ -2,7 +2,8 @@
 
 Bug: wm_host_external_content_owner_2026-07-29
 Plan: doc/03_plan/ui/wm_remote_app/remote_app_presentation_plan.md
-Filed from the wave 2 review, 2026-11-26. None of these is done.
+Filed from the wave 2 review, 2026-11-26. Item 2 is done (2026-12-11); items
+1 and 3 are open.
 
 ## 1. A present copies the whole slot on the frame thread (P1, perf)
 
@@ -23,7 +24,14 @@ Acceptance: a spec that presents a 16 x 16 damage rectangle on a large
 surface and shows the bytes read are proportional to the rectangle, plus the
 existing truncated-slot case still refused.
 
-## 2. A remote window gets no input before its first accepted present (P2)
+## 2. A remote window gets no input before its first accepted present (P2) - DONE 2026-12-11
+
+Done: `remote_input_target` takes the open remote surface ids and
+`hosted_remote_app_pump_forward_input` passes them from the surface table;
+`content_owner` is no longer consulted for input. Case "queues a button
+press for a remote window that has not presented yet" in
+`test/02_integration/app/hosted_remote_app_input_spec.spl` (3/3 pass; it fails
+without the change). Original report:
 
 `HostGuiEventRouter.remote_input_target`
 (`src/os/compositor/host_gui_event_router.spl`) recognises a remote window by
