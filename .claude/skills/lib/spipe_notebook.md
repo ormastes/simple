@@ -17,7 +17,7 @@ Notebook session testing separates unit and system tiers:
 ### Unit Tier — Session Seam
 
 Unit tests verify the `NotebookExecutor` trait
-(`src/lib/nogc_sync_mut/notebook/executor.spl`) and its modes/magics without
+(`src/app/notebook/nogc_sync_mut/executor.spl`) and its modes/magics without
 live kernel. Test:
 
 1. **Mode selection** — `%mode` and `%%mode` magics parse and route correctly

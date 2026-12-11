@@ -22,7 +22,7 @@ that keep the READMEs honest.
   `examples/08_gpu/simple_cuda_example/README.md`
 - Source: `src/lib/nogc_sync_mut/cuda/`, `src/lib/nogc_sync_mut/io/cuda_sffi.spl`,
   `src/lib/gc_async_mut/gpu_ops.spl`, `src/lib/nogc_sync_mut/gpu_runtime/mod.spl`,
-  `src/app/gpu_lane/{cuda,vulkan,metal}_*`, `src/lib/nogc_sync_mut/notebook/gpu_config.spl`
+  `src/app/gpu_lane/{cuda,vulkan,metal}_*`, `src/app/notebook/nogc_sync_mut/gpu_config.spl`
 - Specs: `test/01_unit/lib/gpu/*_spec.spl` (extern ABI, typed transfer round-trip, backend probe,
   public surface, Vulkan honesty), `examples/08_gpu/backends/backends_spec.spl`,
   `test/01_unit/compiler/mdsoc/gpu_layer_facets_spec.spl`, `test/03_system/gpu_lane/*`
