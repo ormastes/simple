@@ -129,3 +129,59 @@ describe "the Windows primary-connection admission capability cannot be forged":
             "test.forge_spec", "test/02_integration/lib/forge_spec.spl")
         expect(has_message(errors, "fixture error")).to_be(false)
         expect(has_message(errors, "is not visible")).to_be(false)
+
+fn baseline_reexport_errors(type_name: text) -> [text]:
+    # `src/app/release/policy.spl|BackportRequest` is a row of
+    # scripts/check/aggregate_ctor_baseline.txt; the consumer reaches the type
+    # through a facade, so the lookup must key on the declaring module.
+    val log = Logger(level: 0)
+    val leaf_source = "pub struct " + type_name + ":\n    secret: i64"
+    val facade_source = "export use app.release.policy.\{" + type_name + "\}"
+    val consumer_source = "use app.release.facade.\{" + type_name + "\}\nfn build() -> " + type_name + ":\n    " + type_name + "(secret: 1)"
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.release.policy"] = parse_full_frontend(
+        leaf_source, "src/app/release/policy.spl", "app.release.policy", log)
+    modules["app.release.facade"] = parse_full_frontend(
+        facade_source, "src/app/release/facade.spl", "app.release.facade", log)
+    val surfaces_result = module_surfaces_from_modules(modules, [
+        SourceFile(path: "src/app/release/policy.spl", content: leaf_source, module_name: "app.release.policy"),
+        SourceFile(path: "src/app/release/facade.spl", content: facade_source, module_name: "app.release.facade")
+    ])
+    if surfaces_result.is_err():
+        return ["surface error: " + surfaces_result.unwrap_err()]
+    val surfaces: ModuleSurfacesByName = surfaces_result.unwrap()
+    var lowering = hirlowering_for_module("src/client/consumer.spl", surfaces)
+    lowering.lower_module(parse_full_frontend(
+        consumer_source, "src/client/consumer.spl", "client.consumer", log))
+    lowering.diagnostic_messages
+
+describe "the frozen baseline keeps legacy pairs constructible":
+    it "allows a baselined file and type pair":
+        step("given a pair listed in aggregate_ctor_baseline.txt when another module constructs it then no diagnostic is emitted")
+        val errors = default_lowering_errors(
+            "app.release.policy", "src/app/release/policy.spl",
+            "pub struct BackportRequest:\n    secret: i64",
+            "client.consumer", "src/client/consumer.spl",
+            "use app.release.policy.\{BackportRequest\}\nfn build() -> BackportRequest:\n    BackportRequest(secret: 1)")
+        expect(has_message(errors, "surface error")).to_be(false)
+        expect(has_message(errors, "is not visible")).to_be(false)
+
+    it "rejects an unlisted type declared in the same baselined file":
+        step("given a type the baseline does not list when another module constructs it then lowering rejects it")
+        val errors = default_lowering_errors(
+            "app.release.policy", "src/app/release/policy.spl",
+            "pub struct NotListedV0:\n    secret: i64",
+            "client.consumer", "src/client/consumer.spl",
+            "use app.release.policy.\{NotListedV0\}\nfn build() -> NotListedV0:\n    NotListedV0(secret: 1)")
+        expect(has_message(errors, "aggregate constructor `NotListedV0` is not visible from this module")).to_be(true)
+
+    it "allows a baselined pair reached through a re-export facade":
+        step("given a baselined type re-exported by a facade when a consumer of the facade constructs it then no diagnostic is emitted")
+        val errors = baseline_reexport_errors("BackportRequest")
+        expect(has_message(errors, "surface error")).to_be(false)
+        expect(has_message(errors, "is not visible")).to_be(false)
+
+    it "rejects an unlisted type reached through the same facade":
+        step("given an unlisted type re-exported by a facade when a consumer constructs it then lowering rejects it")
+        val errors = baseline_reexport_errors("NotListedV0")
+        expect(has_message(errors, "aggregate constructor `NotListedV0` is not visible from this module")).to_be(true)

@@ -156,6 +156,9 @@ pub(super) fn eval_collection_expr(
                 crate::interpreter::interpreter_module::gate_aggregate_ctor(&class_name, &class_def)?;
                 for field in &class_def.fields {
                     let val = if let Some(default_expr) = &field.default {
+                        // A field default is the declaring module's code.
+                        let _default_owner = crate::interpreter::class_def_owner(&class_def)
+                            .map(|owner| crate::interpreter::interpreter_module::ClosureOriginGuard::enter_owned(&owner));
                         evaluate_expr(default_expr, env, functions, classes, enums, impl_methods)?
                     } else {
                         Value::Nil

@@ -1265,6 +1265,7 @@ pub(crate) fn exec_function_with_values_and_self(
             SelfMode::IncludeSelf
         };
 
+        let _default_callee = super::arg_binding::DefaultArgCallee::enter(func);
         let bound = bind_args_with_values(
             &func.params,
             args,
@@ -1311,6 +1312,7 @@ pub(crate) fn exec_function_with_captured_env(
         let mut local_env = captured_env_with_live_globals(func, captured_env);
 
         let self_mode = SelfMode::IncludeSelf;
+        let _default_callee = super::arg_binding::DefaultArgCallee::enter(func);
         let (bound_args, arg_places) = bind_args_with_places(
             &func.params,
             args,
@@ -2880,6 +2882,7 @@ fn exec_function_inner(
     } else {
         SelfMode::IncludeSelf
     };
+    let _default_callee = super::arg_binding::DefaultArgCallee::enter(func);
     let (bound, arg_places) = bind_args_with_places(
         &func.params,
         args,
@@ -2964,6 +2967,7 @@ fn exec_function_with_values_and_writeback_inner(
     phase_end(&pc::OWNED_NS_SCOPE, t);
     let self_mode = SelfMode::IncludeSelf;
     let t = phase_start();
+    let _default_callee = super::arg_binding::DefaultArgCallee::enter(func);
     let bound = bind_args_with_values_named(
         &func.params,
         &args,
@@ -3045,6 +3049,7 @@ fn exec_function_with_values_inner(
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
     let self_mode = SelfMode::IncludeSelf;
+    let _default_callee = super::arg_binding::DefaultArgCallee::enter(func);
     let bound = bind_args_with_values(
         &func.params,
         args,

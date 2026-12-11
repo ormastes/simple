@@ -127,20 +127,30 @@ over-approximate on the requester side (bare-name match), i.e. an upper bound.
 
 ### Decision and fix 2026-12-11
 - Constructor rule is default-on in BOTH lanes with no off switch; the env var now gates field reads only.
-- Legacy pairs are frozen in `scripts/check/aggregate_ctor_baseline.txt` (`file|Type`, shrink-only, gate
-  `check-aggregate-ctor-baseline.shs`, manifest row `local-aggregate-ctor-baseline`). A type that is not listed
-  today can never be listed, so no separate constructor-token guard is needed for capability classes: they are
-  sealed by not being in the file, and the file cannot grow.
+- Legacy pairs are frozen in `scripts/check/aggregate_ctor_baseline.txt` (`file|Type`), checked by
+  `check-aggregate-ctor-baseline.shs` (stale row or added row fails; manifest row `local-aggregate-ctor-baseline`).
+  That row is `local` tier with no CI job yet, so "the file only shrinks" is enforced by review plus two
+  tripwires that do run: the seed cargo test and the HIR spec both fail if an admission class is ever listed.
+  Promoting the row to the required job is an open item.
+- Cost of the `file|Type` key, stated: a listed type stays constructible by ANY module, new ones included. That
+  covers the ~440 capability-named rows until they are migrated. A requester-qualified key was rejected because
+  a missed pair is a hard build break and the textual census cannot prove requester completeness.
+- No separate constructor-token guard was added: the capability classes are sealed by not being listed, in both
+  lanes, with no switch.
 - Seed: `aggregate_ctor_denied` (`interpreter_module/module_loader.rs`), enforced at
-  `Lowerer::lower_struct_init_fields` (JIT run + `compile`; `T(..)`, `T { .. }`, alias, qualified, spread) and at
-  `instantiate_class_with_def` (interpreter). Message matches the HIR text; the driver never falls back to the
-  interpreter on it.
-- Self-hosted HIR: `member_ctor_denied` is consulted without the switch; `record_imported_member_visibility`
-  skips baselined pairs (`aggregate_ctor_is_baselined`).
+  `Lowerer::lower_struct_init_fields` (JIT run + `compile`; `T(..)`, `T { .. }`, alias, qualified, spread) and in
+  the interpreter at `instantiate_class_with_def` and the brace-literal arm. Message matches the HIR text; the
+  driver never falls back to the interpreter on it. Parameter and field defaults are judged as the declaring
+  module's code.
+- Self-hosted HIR: `member_ctor_denied` is recorded and consulted without the switch;
+  `record_imported_member_visibility` skips baselined pairs (`aggregate_ctor_is_baselined`).
 - Known limits: the seed treats `pub(peer)` fields as private and does not test `internal_export` for
   `pub(friend)` fields (no field in the tree uses either); a name declared by several modules is refused only
   when every declaration refuses it; the interpreter does not judge a class whose declaring module it cannot
-  establish.
+  establish, and judges a METHOD's parameter default as the caller's code (stricter, never more permissive).
+- Before landing: regenerate the baseline at the landing base (`--generate-baseline`; release has moved since
+  `fd1e1692036`), run a Stage 2 self-compile and a test-tree pass on a seed built from this change. Specs that
+  write multi-module fixtures outside a `test/` path and construct a bare-field type across modules will fail
+  at the next seed redeploy and need `pub` fields.
 - Remaining: migrate the 8,382 baselined pairs to `pub` fields or factories (review the ~440 capability-named
-  rows first), then turn on field-read enforcement with its own ratchet. A Stage 2 self-compile under the new
-  default is the admission check for the self-hosted side before this lands.
+  rows first), then turn on field-read enforcement with its own ratchet.

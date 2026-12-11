@@ -784,6 +784,7 @@ fn bind_args_impl(
     for param in &params_to_bind {
         if !bound.contains_key(&param.name) {
             if let Some(default_expr) = &param.default {
+                let _default_owner = default_arg_owner_scope(params);
                 let v = evaluate_expr(default_expr, outer_env, functions, classes, enums, impl_methods)?;
                 let v = coerce_param(wrap_trait_object!(v, param.ty.as_ref()), param.ty.as_ref());
                 validate_unit!(
@@ -1087,6 +1088,7 @@ pub(crate) fn bind_args_with_values_named(
             // Automatically await Promise arguments
             await_value(v)?
         } else if let Some(default_expr) = &param.default {
+            let _default_owner = default_arg_owner_scope(params);
             evaluate_expr(default_expr, outer_env, functions, classes, enums, impl_methods)?
         } else {
             let ctx = ErrorContext::new()
@@ -1227,4 +1229,44 @@ mod scalar_array_param_tests {
             other => panic!("pts became {other:?}"),
         }
     }
+}
+
+thread_local! {
+    /// The function whose arguments are being bound: (definition address,
+    /// address of its parameter list). Set by `DefaultArgCallee`.
+    static DEFAULT_ARG_CALLEE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Names the callee for the argument binding that follows, so a parameter
+/// default can be judged as the callee module's code (`default_arg_owner_scope`).
+pub(crate) struct DefaultArgCallee((usize, usize));
+
+impl DefaultArgCallee {
+    pub(crate) fn enter(func: &FunctionDef) -> Self {
+        let key = (func as *const FunctionDef as usize, func.params.as_ptr() as usize);
+        Self(DEFAULT_ARG_CALLEE.with(|c| c.replace(key)))
+    }
+}
+
+impl Drop for DefaultArgCallee {
+    fn drop(&mut self) {
+        DEFAULT_ARG_CALLEE.with(|c| c.set(self.0));
+    }
+}
+
+/// A parameter default is the CALLEE's code, but it is evaluated here, before
+/// the callee's frame exists, so visibility rules would judge it as the
+/// caller's (a `fn f(v: Vault = Vault(..))` called from another module read
+/// as that module constructing `Vault`). Returns a scope that names the
+/// callee's module as the writer when these are the parameters of the
+/// module-owned function named by `DefaultArgCallee`; anything else (a
+/// method, a closure, a nested call's parameters) leaves the invoking frame
+/// as the caller, which is never more permissive.
+fn default_arg_owner_scope(params: &[Parameter]) -> Option<crate::interpreter::interpreter_module::ClosureOriginGuard> {
+    let (func_key, params_key) = DEFAULT_ARG_CALLEE.with(|c| c.get());
+    if func_key == 0 || params.is_empty() || params_key != params.as_ptr() as usize {
+        return None;
+    }
+    let owner = crate::interpreter::FUNCTION_MODULE_OWNER.with(|cell| cell.borrow().get(&func_key).cloned())?;
+    Some(crate::interpreter::interpreter_module::ClosureOriginGuard::enter_owned(&owner))
 }

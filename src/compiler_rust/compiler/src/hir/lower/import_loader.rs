@@ -74,8 +74,9 @@ impl Lowerer {
             Some(HirType::Struct { name: registered, .. }) => Some(registered.as_str()),
             _ => None,
         };
+        let spelled = crate::interpreter::flatten_owner_source_name(name);
         let name = match registered {
-            Some(registered) if !self.aggregate_field_visibility.contains_key(crate::interpreter::flatten_owner_source_name(name)) => registered,
+            Some(registered) if !self.aggregate_field_visibility.contains_key(spelled) => registered,
             _ => name,
         };
         let source_name = crate::interpreter::flatten_owner_source_name(name);
@@ -96,9 +97,12 @@ impl Lowerer {
             (None, Some(file)) => crate::interpreter::normalize_path_key(file).to_string_lossy().into_owned(),
             (None, None) => return Ok(()),
         };
-        let refused = |(owner, fields): &(Option<String>, Vec<simple_parser::ast::Visibility>)| match owner {
-            Some(owner) => crate::interpreter::interpreter_module::aggregate_ctor_denied(source_name, owner, &requester, fields),
-            None => false,
+        use crate::interpreter::interpreter_module::aggregate_ctor_denied;
+        // A declaration with no recorded owner (entry-declared) is never refused.
+        let refused = |(owner, fields): &(Option<String>, Vec<simple_parser::ast::Visibility>)| {
+            owner
+                .as_deref()
+                .is_some_and(|owner| aggregate_ctor_denied(source_name, owner, &requester, fields))
         };
         if !declarations.is_empty() && declarations.iter().all(refused) {
             return Err(crate::hir::lower::error::LowerError::Unsupported(
