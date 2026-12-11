@@ -1,0 +1,94 @@
+# @req REQ-SSPEC-UNIT
+# R25: a session's worker is a real OS process. Killing that process by PID makes only its
+# session Lost (OwnerLost reply); the owner and the other sessions keep working.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, process_kill, process_is_running}
+use std.common.debug.contracts_v1.{debug_wire_v1}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
+use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1, record_new, record_on_assert_exit_raw, record_raw_rc_differs_v1}
+use app.cli_debug.debug_child_v1.{debug_raw_exit_from_wait_v1}
+use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1}
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerStatusV1, broker_request_v1}
+use app.debug_broker.owner.{owner_start, owner_handle_b}
+use app.debug_broker.worker_proc.{worker_isolated, process_workers, process_worker_pid}
+
+fn rec_of(id: QualifiedSessionId, target: TargetStateV1) -> SessionRecordV1:
+    val r = record_new(id, "fake", 1)
+    SessionRecordV1(id: r.id, backend: r.backend, target: target, session: SessionStateV1.Attached, stop_generation: 1,
+        output_cursor: 0, last_observed_at: 2, core: "", exit_code: -1)
+
+class HealthyBackendV1:
+    n: i64 = 0
+
+impl BrokerBackendV1 for HealthyBackendV1:
+    me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Stopped), 1, "launched"))
+    me fn observe(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Stopped), 3, "observed"))
+    me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Running), 4, "resumed"))
+    me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Unknown), 5, "closed"))
+    me fn detach(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        Ok(observation_v1(rec_of(id, TargetStateV1.Unknown), 5, "detached"))
+    fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
+        ""
+
+fn req(id: text, op: text, sid: text) -> BrokerRequestV1:
+    broker_request_v1(id, op, "host", sid, 1, "", 0, 0, 5000, debug_wire_v1(id, "host/" + sid, "control", "debug", "x", "text", ""))
+
+fn req_gen(id: text, op: text, sid: text, sg: i64) -> BrokerRequestV1:
+    broker_request_v1(id, op, "host", sid, 1, "", sg, 0, 5000, debug_wire_v1(id, "host/" + sid, "control", "debug", "x", "text", ""))
+
+fn q(sid: text) -> QualifiedSessionId:
+    QualifiedSessionId(daemon: DaemonName(value: "host"), sid: sid, incarnation: 1)
+
+fn worker_cmd() -> text:
+    if host_os() == "windows": "ping" else: "sleep"
+
+fn worker_args() -> [text]:
+    if host_os() == "windows": ["-n", "120", "127.0.0.1"] else: ["120"]
+
+describe "R25 real worker process":
+    it "killing one session's worker process loses only that session":
+        val be0 = worker_isolated(process_workers(HealthyBackendV1(), worker_cmd(), worker_args()))
+        val s1 = owner_handle_b(owner_start("host", 0, 0, [], 1, 64, 3), be0, req("l1", "launch", ""), 10)
+        expect(s1.reply.status == BrokerStatusV1.Ok).to_equal(true)
+        val s2 = owner_handle_b(s1.owner, s1.backend, req("l2", "launch", ""), 11)
+        expect(s2.reply.status == BrokerStatusV1.Ok).to_equal(true)
+        val sid1 = s1.reply.record.unwrap().id.sid
+        val sid2 = s2.reply.record.unwrap().id.sid
+        val pid1 = process_worker_pid(s2.backend.inner, s1.reply.record.unwrap().id)
+        val pid2 = process_worker_pid(s2.backend.inner, s2.reply.record.unwrap().id)
+        expect(pid1 > 0).to_equal(true)
+        expect(pid2 > 0).to_equal(true)
+        expect(pid1 != pid2).to_equal(true)
+        expect(process_is_running(pid1)).to_equal(true)
+        expect(process_kill(pid1)).to_equal(true)
+        var tries = 0
+        while process_is_running(pid1) and tries < 200:
+            tries = tries + 1
+        val o1 = owner_handle_b(s2.owner, s2.backend, req("o1", "observe", sid1), 20)
+        expect(o1.reply.status == BrokerStatusV1.OwnerLost).to_equal(true)
+        expect(o1.reply.reason.contains("worker process")).to_equal(true)
+        val o2 = owner_handle_b(o1.owner, o1.backend, req("o2", "observe", sid2), 21)
+        expect(o2.reply.status == BrokerStatusV1.Ok).to_equal(true)
+        expect(process_is_running(pid2)).to_equal(true)
+        val c2 = owner_handle_b(o2.owner, o2.backend, req_gen("c2", "close", sid2, o2.reply.record.unwrap().stop_generation), 22)
+        expect(c2.reply.status == BrokerStatusV1.Ok).to_equal(true)
+        # close reaps the session's own worker process
+        var waits = 0
+        while process_is_running(pid2) and waits < 200:
+            waits = waits + 1
+        expect(process_is_running(pid2)).to_equal(false)
+
+describe "R25 assert exit keeps the raw policy code":
+    it "an assert record that exits on a policy code stores the raw code beside the CI exit":
+        val r0 = rec_of(q("d9"), TargetStateV1.Running)
+        val raw = debug_raw_exit_from_wait_v1(-4)
+        expect(raw).to_equal(-4)
+        val r = record_on_assert_exit_raw(r0, "assert at app.spl:4 thread=main cond=false message=m", -1, raw, 9)
+        expect(r.target == TargetStateV1.Exited).to_equal(true)
+        expect(r.raw_exit_code).to_equal(-4)
+        expect(r.core.starts_with("assert at app.spl:4")).to_equal(true)
+        expect(record_raw_rc_differs_v1(r.exit_code, r.raw_exit_code)).to_equal(true)
