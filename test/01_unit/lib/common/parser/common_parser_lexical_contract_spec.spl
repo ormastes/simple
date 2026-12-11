@@ -19,8 +19,8 @@ literals follow the compiler lexer (src/compiler/10.frontend/core/lexer_struct.s
 scan_number): separators, 0x/0b/0o, bad radix digits and type suffixes are
 explicit errors, `.` starts a fraction only before a digit, and values that
 do not fit i64 are errors. Keyword operators follow the compiler precedence
-or > and > not > comparison. Every `pub` declaration form is an explicit
-error (the AST has no visibility slot), and Let records val/var in blocks.
+or > and > not > comparison. Every `pub` declaration form is wrapped in
+Stmt.Public, and Let records val/var in blocks.
 """
 use std.spec.step
 use std.spipe.*
@@ -53,6 +53,8 @@ fn show_expr(e: Expr) -> text:
                 case UnaryOp.Not: "Not"
                 case UnaryOp.Neg: "Neg"
                 case UnaryOp.BitNot: "BitNot"
+                case UnaryOp.Ref: "Ref"
+                case UnaryOp.Deref: "Deref"
             "Un({name}, {show_expr(x)})"
         case Expr.Field(x, n): "Field({show_expr(x)}, {n})"
         case Expr.Method(x, n, args): "Method({show_expr(x)}, {n}, {args.len()})"
@@ -71,6 +73,7 @@ fn show_stmt(s: Stmt) -> text:
             for b in body:
                 parts.push(show_stmt(b))
             "Fn({name}, [{parts.join(\"; \")}])"
+        case Stmt.Public(inner): "Pub({show_stmt(inner)})"
         case _: "OtherStmt"
 
 fn show_module(src: text) -> text:
@@ -138,13 +141,15 @@ describe "std.common.parser keyword operator precedence":
         expect(show_module("not not a")).to_equal("Un(Not, Un(Not, Id(a)))")
 
 describe "std.common.parser declarations":
-    it "rejects every pub declaration form explicitly":
+    it "wraps every pub declaration form in Stmt.Public":
         # @req REQ-SSPEC-LIB
-        step("pub val, pub struct and pub enum are errors, not Identifier(pub)")
-        val msg = "Err(`pub` visibility is not supported by std.common.parser (Stmt has no visibility slot))"
-        expect(show_module("pub val x = 1")).to_equal(msg)
-        expect(show_module("pub struct S:")).to_equal(msg)
-        expect(show_module("pub enum E:")).to_equal(msg)
+        step("pub val, pub struct and pub enum wrap their declaration, never Identifier(pub)")
+        expect(show_module("pub val x = 1")).to_equal("Pub(Let(val, x, Int(1)))")
+        expect(show_module("pub struct S:\n    x: i64")).to_equal("Pub(OtherStmt)")
+        expect(show_module("pub enum E:\n    A")).to_equal("Pub(OtherStmt)")
+        expect(show_module("pub(crate) fn f(): 1")).to_equal("Pub(Fn(f, [Int(1)]))")
+        expect(show_module("pub struct S:")).to_equal("Err(Expected indented struct body)")
+        expect(show_module("pub enum E:")).to_equal("Err(Expected indented enum body)")
 
     it "records val and var on Let inside a function body":
         # @req REQ-SSPEC-LIB

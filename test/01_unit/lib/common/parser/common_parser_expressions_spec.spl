@@ -1,0 +1,167 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# @cover src/lib/common/parser/lexer.spl 80%
+# @cover src/lib/common/parser/parser_expr.spl 80%
+"""
+# std.common.parser Expression Gaps
+
+**Bug:** parser_pure_gap_expressions_2026_12_11
+**Category:** Library
+**Status:** Implemented
+
+## Overview
+
+Covers dict literals, `await`, postfix `?` (try), `if` and `match`
+expressions, unary `&`/`*` (ref/deref), tuple literals, and `..`/`..=`
+range expressions, including precedence and interpreter AST conversion.
+"""
+use std.spec.step
+use std.spipe.*
+use std.common.parser.ast.{Expr, Stmt, BinOp, UnaryOp, Literal, Pattern, MatchArm, LetKind}
+use std.common.parser.parser.{parse, parse_expr}
+use test.01_unit.app.interpreter.support.ast_convert_expr.{convert_expression}
+
+fn conv(src: text) -> text:
+    match parse_expr(src):
+        case Err(e): "Err({e.message})"
+        case Ok(e):
+            match convert_expression(e):
+                case Ok(ie): "{ie}"
+                case Err(msg): "ConvErr({msg})"
+
+fn conv_shape(src: text, head: text, parts: [text]):
+    match parse_expr(src):
+        case Err(e): fail("unexpected parse error for {src}: {e.message}")
+        case Ok(e):
+            match convert_expression(e):
+                case Ok(ie):
+                    val shown = "{ie}"
+                    if not shown.starts_with(head):
+                        fail("expected '{shown}' to start with '{head}'")
+                    for part in parts:
+                        if not shown.contains(part):
+                            fail("expected '{shown}' to contain '{part}'")
+                case Err(msg): fail("conversion failed for {src}: {msg}")
+
+describe "std.common.parser dict literals":
+    it "parses empty, identifier-key and expression-key dicts":
+        # @req REQ-SSPEC-LIB
+        step("dict literals produce Expr.Dict entries in source order")
+        expect(conv("{{}}")).to_equal("Expr::Dict([])")
+        expect(conv("{{\"k\": 1}}")).to_equal("Expr::Dict([(Expr::Literal(Literal::String(k)), Expr::Literal(Literal::Int(1)))])")
+        expect(conv("{{a: 2, \"b\": [3, 4],}}")).to_equal("Expr::Dict([(Expr::Identifier(a), Expr::Literal(Literal::Int(2))), (Expr::Literal(Literal::String(b)), Expr::Array([Expr::Literal(Literal::Int(3)), Expr::Literal(Literal::Int(4))]))])")
+
+    it "rejects malformed dict literals":
+        # @req REQ-SSPEC-LIB
+        step("missing colon, value or closing brace fails closed")
+        expect(conv("{{a:}}")).to_equal("Err(Expected expression)")
+        match parse_expr("{{a: 1"):
+            case Ok(e): fail("expected error, got {e}")
+            case Err(e): expect(e.message).to_equal("Expected ','")
+            case _: ()
+        match parse_expr("{{a 1}}"):
+            case Ok(e): fail("expected error, got {e}")
+            case Err(e): expect(e.message).to_equal("Expected ':'")
+            case _: ()
+
+describe "std.common.parser await and try expressions":
+    it "parses await with unary precedence and converts it":
+        # @req REQ-SSPEC-LIB
+        step("await wraps its operand expression")
+        expect(conv("await x")).to_equal("Expr::Await(Expr::Identifier(x))")
+        conv_shape("await f(1)", "Expr::Await(", ["Call(", "callee: Expr::Identifier(f)", "Expr::Literal(Literal::Int(1))"])
+        conv_shape("await x + 1", "Binary(", ["op: BinaryOp::Add", "Await(", "Expr::Identifier(x)", "right: Expr::Literal(Literal::Int(1))"])
+
+    it "parses postfix ? and chains with calls and optional operators":
+        # @req REQ-SSPEC-LIB
+        step("postfix ? wraps its operand without stealing ?. or ??")
+        expect(conv("x?")).to_equal("Expr::Try(Expr::Identifier(x))")
+        expect(conv("f(1)?")).to_contain("Expr::Try(")
+        match parse_expr("(await f())?"):
+            case Ok(Expr.Try(Expr.Await(Expr.Call(_, _)))): expect(true).to_be(true)
+            case Ok(e): fail("unexpected AST for (await f())?: {e}")
+            case Err(e): fail("unexpected parse error: {e.message}")
+        match parse_expr("x ?? y"):
+            case Ok(Expr.Binary(BinOp.Coalesce, _, _)): expect(true).to_be(true)
+            case Ok(e): fail("expected Coalesce, got {e}")
+            case Err(e): fail("unexpected parse error: {e.message}")
+
+describe "std.common.parser if expressions":
+    it "parses inline and multiline if-else expressions":
+        # @req REQ-SSPEC-LIB
+        step("if expressions produce Expr.If with cond, then and else")
+        conv_shape("if true: 1 else: 2", "If(", ["cond: Expr::Literal(Literal::Bool(true))", "then_expr: Expr::Literal(Literal::Int(1))", "else_expr: Expr::Literal(Literal::Int(2))"])
+        expect(conv("if a: 1 else: if b: 2 else: 3")).to_contain("If(")
+        match parse_expr("if a:\n    1\nelse:\n    2"):
+            case Ok(Expr.If(_, Expr.Literal(Literal.Int(1)), Expr.Literal(Literal.Int(2)))): expect(true).to_be(true)
+            case Ok(e): fail("unexpected AST for multiline if: {e}")
+            case Err(e): fail("unexpected parse error: {e.message}")
+
+    it "rejects if expressions missing else or branch values":
+        # @req REQ-SSPEC-LIB
+        step("if expressions fail closed without else or branch expression")
+        expect(conv("if true: 1")).to_equal("Err(Expected 'else' in if expression)")
+        expect(conv("if true: 1 else:")).to_equal("Err(Expected expression)")
+
+describe "std.common.parser match expressions":
+    it "parses wildcard, literal, constructor and tuple patterns":
+        # @req REQ-SSPEC-LIB
+        step("match arms carry patterns and bodies into Expr.Match")
+        conv_shape("match x:\n    case _: 0", "Match(", ["value: Expr::Identifier(x)", "Pattern::Wildcard", "Expr::Literal(Literal::Int(0))"])
+        expect(conv("match x:\n    case 1: 2\n    case -3: 4\n    case _: 0")).to_contain("Pattern::Literal(Literal::Int(-3))")
+        conv_shape("match opt:\n    case Some(v): v\n    case None: 0", "Match(", ["variant: Some", "Pattern::Identifier(v)", "variant: None"])
+        match parse_expr("match p:\n    case (a, b): a"):
+            case Ok(Expr.Match(_, arms)):
+                expect(arms.len()).to_equal(1)
+                match arms[0].pattern:
+                    case Pattern.Tuple(items): expect(items.len()).to_equal(2)
+                    case _: fail("expected tuple pattern")
+            case Ok(e): fail("unexpected AST: {e}")
+            case Err(e): fail("unexpected parse error: {e.message}")
+
+    it "rejects malformed match bodies and reports guards explicitly":
+        # @req REQ-SSPEC-LIB
+        step("non-case lines fail; guarded expression matches name the missing guard slot")
+        expect(conv("match x:\n    1: 2")).to_equal("Err(Expected 'case' in match body)")
+        expect(conv("match x:\n    case 1 if x > 0: 2")).to_equal("ConvErr(unsupported by interpreter AST: match expression guard)")
+
+describe "std.common.parser unary ref/deref and tuples and ranges":
+    it "parses unary & and * without breaking binary & and *":
+        # @req REQ-SSPEC-LIB
+        step("prefix & and * map to Ref and Deref; infix forms stay binary")
+        conv_shape("&1", "Unary(", ["op: UnaryOp::Ref", "operand: Expr::Literal(Literal::Int(1))"])
+        conv_shape("*p", "Unary(", ["op: UnaryOp::Deref", "operand: Expr::Identifier(p)"])
+        match parse_expr("a & *b"):
+            case Ok(Expr.Binary(BinOp.BitAnd, _, Expr.Unary(UnaryOp.Deref, _))): expect(true).to_be(true)
+            case Ok(e): fail("unexpected AST: {e}")
+            case Err(e): fail("unexpected parse error: {e.message}")
+
+    it "parses tuple literals and keeps (x) as a parenthesized expression":
+        # @req REQ-SSPEC-LIB
+        step("comma-separated parens produce Expr.Tuple; () stays an error")
+        expect(conv("(1, \"a\")")).to_equal("Expr::Tuple([Expr::Literal(Literal::Int(1)), Expr::Literal(Literal::String(a))])")
+        match parse_expr("(1,)"):
+            case Ok(Expr.Tuple(items)): expect(items.len()).to_equal(1)
+            case Ok(e): fail("expected 1-tuple, got {e}")
+            case Err(e): fail("unexpected parse error: {e.message}")
+        match parse_expr("(1)"):
+            case Ok(Expr.Literal(Literal.Int(1))): expect(true).to_be(true)
+            case Ok(e): fail("expected parenthesized Int(1), got {e}")
+            case Err(e): fail("unexpected parse error: {e.message}")
+        expect(conv("()")).to_equal("Err(Expected expression)")
+
+    it "parses .. and ..= ranges with tighter binding than comparison":
+        # @req REQ-SSPEC-LIB
+        step("range operators map to BinOp.Range and BinOp.RangeInclusive")
+        conv_shape("1..3", "Range(", ["start: Expr::Literal(Literal::Int(1))", "end: Expr::Literal(Literal::Int(3))", "inclusive: false"])
+        conv_shape("1..=3", "Range(", ["start: Expr::Literal(Literal::Int(1))", "end: Expr::Literal(Literal::Int(3))", "inclusive: true"])
+        match parse_expr("1..3 + 1"):
+            case Ok(Expr.Binary(BinOp.Range, _, Expr.Binary(BinOp.Add, _, _))): expect(true).to_be(true)
+            case Ok(e): fail("unexpected AST for 1..3 + 1: {e}")
+            case Err(e): fail("unexpected parse error: {e.message}")
+        match parse_expr("1 < 2..3"):
+            case Ok(Expr.Binary(BinOp.Lt, _, Expr.Binary(BinOp.Range, _, _))): expect(true).to_be(true)
+            case Ok(e): fail("unexpected AST for 1 < 2..3: {e}")
+            case Err(e): fail("unexpected parse error: {e.message}")
