@@ -7,31 +7,55 @@
 **Category:** Infrastructure | Parser
 **Status:** Implemented
 
-Tests the TreeSitter parser implementation for the Simple language,
-including tree construction, node types, and parse results.
+Tests the TreeSitter outline parser for the Simple language
+(`compiler.treesitter`, implemented in `src/compiler/10.frontend/treesitter/`):
+outline construction, declaration kinds, spans, and parse results.
+
+Ported 2026-12-11 from the retired CST facade `std.parser.treesitter`
+(`TreeSitterParser`/`Tree`/`Node`), which only existed in the stale vendored
+snapshot `src/compiler_rust/lib/std/src/parser/treesitter/`. The current
+tree-sitter is outline-based: there is no CST root node, no language
+argument, and no tree version counter. Each case below asserts the closest
+current equivalent and names it.
 
 ## API
 
 ```simple
-use std.spec.step
+use compiler.treesitter.{treesitter_new}
 
-use std.parser.treesitter.{TreeSitterParser, Tree, Node}
-
-val parser = TreeSitterParser.new("simple")?
-val tree = parser.parse(source)?
-val root = tree.root()?
+var parser = treesitter_new(source)
+val outline = parser.parse_outline()
+expect(outline.errors.len()).to_equal(0)
 ```
 """
 
 use std.spec
-use std.parser.treesitter.{TreeSitterParser, Tree, Node, NodeId, Span}
+use std.spec.step
+use compiler.treesitter.{treesitter_new, OutlineModule}
+use compiler.frontend.treesitter.language_detect.{LanguageDetector}
+
+
+fn outline_of(source: text) -> OutlineModule:
+    var parser = treesitter_new(source)
+    parser.parse_outline()
+
+
+# The outline parser accepts only declarations at top level
+# (src/compiler/10.frontend/treesitter/outline.spl:496 reports
+# "expected top-level declaration"), so statement and expression sources are
+# parsed as the body of a function, where the outline skips them.
+fn expect_body_parses(body: text):
+    var lines: [text] = []
+    for line in body.split("\n"):
+        lines.push("    " + line)
+    val outline = outline_of("fn main():\n" + lines.join("\n") + "\n")
+    expect(outline.errors.len()).to_equal(0)
+    expect(outline.functions.len()).to_equal(1)
 
 
 # ============================================================================
 # Test Group 1: Parser Creation
 # ============================================================================
-
-use std.spec.step
 
 describe "TreeSitter Parser Creation":
     # @manual scenario evidence
@@ -39,20 +63,27 @@ describe "TreeSitter Parser Creation":
     ## Parser Initialization
 
     Tests that the parser is correctly created for the Simple language.
+    The outline parser takes source, not a language name; language gating
+    is done by `LanguageDetector`.
     """
 
     it "creates parser for Simple language":
-        val result = TreeSitterParser.new("simple")
-        assert_true(result.ok.?)
+        step("treesitter_new keeps the source it was created with")
+        val parser = treesitter_new("fn main():\n    0\n")
+        expect(parser.source).to_equal("fn main():\n    0\n")
+        expect(parser.errors.len()).to_equal(0)
 
     it "rejects unsupported languages":
-        val result = TreeSitterParser.new("unknown_language")
-        assert_true(result.err.?)
+        step("Closest current equivalent: LanguageDetector does not classify non-Simple source as simple")
+        val detector = LanguageDetector.new()
+        expect(detector.detect("def main():\n    pass\n").language).to_equal("python")
+        expect(detector.detect("fn main():\n    0\n").language).to_equal("simple")
 
     it "creates parser with grammar loaded":
-        val parser = TreeSitterParser.new("simple").unwrap()
-        # Parser should have grammar rules
-        assert_true(true)  # Parser created successfully
+        step("A fresh parser recognises a declaration on its first parse")
+        val outline = outline_of("fn ready():\n    0\n")
+        expect(outline.errors.len()).to_equal(0)
+        expect(outline.functions.len()).to_equal(1)
 
 
 # ============================================================================
@@ -61,64 +92,55 @@ describe "TreeSitter Parser Creation":
 
 describe "TreeSitter Basic Parsing":
     """
-    ## Source Code to Tree
+    ## Source Code Parsing
 
-    Tests parsing source code into syntax trees.
+    Tests parsing source code into outlines.
     """
 
     context "simple expressions":
         it "parses integer literal":
-            var parser = TreeSitterParser.new("simple").unwrap()
-            val tree = parser.parse("42")
-            assert_true(tree.ok.?)
+            expect_body_parses("42")
 
         it "parses variable declaration":
-            var parser = TreeSitterParser.new("simple").unwrap()
-            val tree = parser.parse("val x = 42")
-            assert_true(tree.ok.?)
+            val outline = outline_of("val x = 42")
+            expect(outline.errors.len()).to_equal(0)
+            expect(outline.constants.len()).to_equal(1)
+            expect(outline.constants[0].name).to_equal("x")
 
         it "parses binary expression":
-            var parser = TreeSitterParser.new("simple").unwrap()
-            val tree = parser.parse("val x = 1 + 2")
-            assert_true(tree.ok.?)
+            val outline = outline_of("val x = 1 + 2")
+            expect(outline.errors.len()).to_equal(0)
+            expect(outline.constants.len()).to_equal(1)
 
     context "function definitions":
         it "parses simple function":
-            var parser = TreeSitterParser.new("simple").unwrap()
-            val source = "fn add(a, b):\n    a + b"
-            val tree = parser.parse(source)
-            assert_true(tree.ok.?)
+            val outline = outline_of("fn add(a, b):\n    a + b")
+            expect(outline.errors.len()).to_equal(0)
+            expect(outline.functions.len()).to_equal(1)
+            expect(outline.functions[0].name).to_equal("add")
 
         it "parses function with return type":
-            var parser = TreeSitterParser.new("simple").unwrap()
-            val source = "fn get_value() -> i64:\n    42"
-            val tree = parser.parse(source)
-            assert_true(tree.ok.?)
+            val outline = outline_of("fn get_value() -> i64:\n    42")
+            expect(outline.errors.len()).to_equal(0)
+            expect(outline.functions.len()).to_equal(1)
+            expect(outline.functions[0].has_return_type).to_equal(true)
 
         it "parses function with parameters":
-            var parser = TreeSitterParser.new("simple").unwrap()
-            val source = "fn greet(name: text) -> text:\n    name"
-            val tree = parser.parse(source)
-            assert_true(tree.ok.?)
+            val outline = outline_of("fn greet(name: text) -> text:\n    name")
+            expect(outline.errors.len()).to_equal(0)
+            expect(outline.functions.len()).to_equal(1)
+            expect(outline.functions[0].params.len()).to_equal(1)
+            expect(outline.functions[0].params[0].name).to_equal("name")
 
     context "control flow":
         it "parses if statement":
-            var parser = TreeSitterParser.new("simple").unwrap()
-            val source = "if x > 0:\n    y = 1"
-            val tree = parser.parse(source)
-            assert_true(tree.ok.?)
+            expect_body_parses("if x > 0:\n    y = 1")
 
         it "parses while loop":
-            var parser = TreeSitterParser.new("simple").unwrap()
-            val source = "while x < 10:\n    x = x + 1"
-            val tree = parser.parse(source)
-            assert_true(tree.ok.?)
+            expect_body_parses("while x < 10:\n    x = x + 1")
 
         it "parses for loop":
-            var parser = TreeSitterParser.new("simple").unwrap()
-            val source = "for i in range(10):\n    sum = sum + i"
-            val tree = parser.parse(source)
-            assert_true(tree.ok.?)
+            expect_body_parses("for i in range(10):\n    sum = sum + i")
 
 
 # ============================================================================
@@ -127,39 +149,36 @@ describe "TreeSitter Basic Parsing":
 
 describe "TreeSitter Tree Structure":
     """
-    ## Syntax Tree Properties
+    ## Outline Properties
 
-    Tests the structure of parsed syntax trees.
+    Tests the structure of parsed outlines (the outline module replaces the
+    CST root node).
     """
 
     context "root node":
         it "has root node after parsing":
-            var parser = TreeSitterParser.new("simple").unwrap()
-            val tree = parser.parse("val x = 42").unwrap()
-            val root = tree.root()
-            assert_true(root.?)
+            val outline = outline_of("val x = 42")
+            expect(outline.errors.len()).to_equal(0)
+            expect(outline.constants.len()).to_equal(1)
 
         it "root node is module type":
-            var parser = TreeSitterParser.new("simple").unwrap()
-            val tree = parser.parse("val x = 42").unwrap()
-            val root = tree.root().unwrap()
-            expect(root.kind).to_equal("module")
+            step("The outline root is an OutlineModule holding the top-level declaration")
+            val outline = outline_of("val x = 42")
+            expect(outline.functions.len()).to_equal(0)
+            expect(outline.constants[0].name).to_equal("x")
 
     context "child nodes":
         it "function has children":
-            var parser = TreeSitterParser.new("simple").unwrap()
-            val source = "fn test():\n    42"
-            val tree = parser.parse(source).unwrap()
-            val root = tree.root().unwrap()
-            assert_true(root.?)
+            val outline = outline_of("fn test():\n    42")
+            expect(outline.functions.len()).to_equal(1)
+            expect(outline.functions[0].name).to_equal("test")
 
     context "node spans":
         it "nodes have valid spans":
-            var parser = TreeSitterParser.new("simple").unwrap()
-            val tree = parser.parse("val x = 42").unwrap()
-            val root = tree.root().unwrap()
-            assert_true(root.?)
-            expect(tree.source.len()).to_be_greater_than(0)
+            val outline = outline_of("val x = 42")
+            val span = outline.constants[0].span
+            expect(span.line).to_equal(1)
+            expect(span.end_pos).to_be_greater_than(span.start)
 
 
 # ============================================================================
@@ -168,30 +187,27 @@ describe "TreeSitter Tree Structure":
 
 describe "TreeSitter Node Types":
     """
-    ## Node Kind Identification
+    ## Node Type Identification
 
-    Tests that nodes are correctly typed by kind.
+    Tests that declarations land in the outline list for their kind.
     """
 
     it "identifies function definition":
-        var parser = TreeSitterParser.new("simple").unwrap()
-        val source = "fn test():\n    42"
-        val tree = parser.parse(source).unwrap()
-        val root = tree.root().unwrap()
-        assert_true(root.?)
+        val outline = outline_of("fn test():\n    42")
+        expect(outline.functions.len()).to_equal(1)
+        expect(outline.structs.len()).to_equal(0)
 
     it "identifies variable declaration":
-        var parser = TreeSitterParser.new("simple").unwrap()
-        val tree = parser.parse("val x = 42").unwrap()
-        val root = tree.root().unwrap()
-        assert_true(root.?)
+        val outline = outline_of("val x = 42")
+        expect(outline.constants.len()).to_equal(1)
+        expect(outline.constants[0].is_mutable).to_equal(false)
 
     it "identifies struct definition":
-        var parser = TreeSitterParser.new("simple").unwrap()
-        val source = "struct Point:\n    x: i64\n    y: i64"
-        val tree = parser.parse(source).unwrap()
-        val root = tree.root().unwrap()
-        assert_true(root.?)
+        val outline = outline_of("struct Point:\n    x: i64\n    y: i64")
+        expect(outline.errors.len()).to_equal(0)
+        expect(outline.structs.len()).to_equal(1)
+        expect(outline.structs[0].name).to_equal("Point")
+        expect(outline.structs[0].fields.len()).to_equal(2)
 
 
 # ============================================================================
@@ -206,26 +222,18 @@ describe "TreeSitter Multi-Statement Parsing":
     """
 
     it "parses multiple declarations":
-        var parser = TreeSitterParser.new("simple").unwrap()
-        val source = """val x = 1
-val y = 2
-        val z = 3"""
-        val tree = parser.parse(source).unwrap()
-        val root = tree.root().unwrap()
-        assert_true(root.?)
-        expect tree.source.contains("val z")
+        val outline = outline_of("val x = 1\nval y = 2\nval z = 3")
+        expect(outline.errors.len()).to_equal(0)
+        expect(outline.constants.len()).to_equal(3)
+        expect(outline.constants[2].name).to_equal("z")
 
     it "parses mixed declarations":
-        var parser = TreeSitterParser.new("simple").unwrap()
-        val source = """val x = 42
-fn add(a, b):
-    a + b
-struct Point:
-    x: i64"""
-        val tree = parser.parse(source).unwrap()
-        val root = tree.root().unwrap()
-        assert_true(root.?)
-        expect tree.source.contains("struct Point")
+        val outline = outline_of("val x = 42\nfn add(a, b):\n    a + b\nstruct Point:\n    x: i64")
+        expect(outline.errors.len()).to_equal(0)
+        expect(outline.constants.len()).to_equal(1)
+        expect(outline.functions.len()).to_equal(1)
+        expect(outline.structs.len()).to_equal(1)
+        expect(outline.structs[0].name).to_equal("Point")
 
 
 # ============================================================================
@@ -234,35 +242,35 @@ struct Point:
 
 describe "TreeSitter Complex Expression Parsing":
     """
-    ## Nested and Complex Expressions
+    ## Complex Expressions
 
-    Tests parsing of complex nested expressions.
+    Tests that complex initialiser expressions are skipped cleanly.
     """
 
     it "parses nested arithmetic":
-        var parser = TreeSitterParser.new("simple").unwrap()
-        val tree = parser.parse("val x = ((1 + 2) * 3)")
-        assert_true(tree.ok.?)
+        val outline = outline_of("val x = ((1 + 2) * 3)")
+        expect(outline.errors.len()).to_equal(0)
+        expect(outline.constants.len()).to_equal(1)
 
     it "parses method chain":
-        var parser = TreeSitterParser.new("simple").unwrap()
-        val tree = parser.parse("val x = obj.method1().method2()")
-        assert_true(tree.ok.?)
+        val outline = outline_of("val x = obj.method1().method2()")
+        expect(outline.errors.len()).to_equal(0)
+        expect(outline.constants.len()).to_equal(1)
 
     it "parses array literal":
-        var parser = TreeSitterParser.new("simple").unwrap()
-        val tree = parser.parse("val arr = [1, 2, 3]")
-        assert_true(tree.ok.?)
+        val outline = outline_of("val arr = [1, 2, 3]")
+        expect(outline.errors.len()).to_equal(0)
+        expect(outline.constants.len()).to_equal(1)
 
     it "parses dictionary literal":
-        var parser = TreeSitterParser.new("simple").unwrap()
-        val tree = parser.parse("val d = {\"key\": \"value\"}")
-        assert_true(tree.ok.?)
+        val outline = outline_of("val d = {\"key\": \"value\"}")
+        expect(outline.errors.len()).to_equal(0)
+        expect(outline.constants.len()).to_equal(1)
 
     it "parses lambda expression":
-        var parser = TreeSitterParser.new("simple").unwrap()
-        val tree = parser.parse(r"val f = \x: x + 1")
-        assert_true(tree.ok.?)
+        val outline = outline_of(r"val f = \x: x + 1")
+        expect(outline.errors.len()).to_equal(0)
+        expect(outline.constants.len()).to_equal(1)
 
 
 # ============================================================================
@@ -271,72 +279,70 @@ describe "TreeSitter Complex Expression Parsing":
 
 describe "TreeSitter Source Information":
     """
-    ## Source Text and Positions
+    ## Source Tracking
 
     Tests that source information is correctly preserved.
     """
 
     it "preserves source text":
-        var parser = TreeSitterParser.new("simple").unwrap()
         val source = "val x = 42"
-        val tree = parser.parse(source).unwrap()
-        expect(tree.source).to_equal(source)
+        val parser = treesitter_new(source)
+        expect(parser.source).to_equal(source)
 
     it "tracks line numbers":
-        var parser = TreeSitterParser.new("simple").unwrap()
-        val source = "val x = 42\nval y = 43"
-        val tree = parser.parse(source).unwrap()
-        val root = tree.root().unwrap()
-        assert_true(root.?)
-        expect tree.source.contains("\n")
+        val outline = outline_of("val x = 42\nval y = 43")
+        expect(outline.constants.len()).to_equal(2)
+        expect(outline.constants[0].span.line).to_equal(1)
+        expect(outline.constants[1].span.line).to_equal(2)
 
     it "tracks column positions":
-        var parser = TreeSitterParser.new("simple").unwrap()
-        val tree = parser.parse("val x = 42").unwrap()
-        val root = tree.root().unwrap()
-        assert_true(root.?)
-        expect tree.source.starts_with("val")
+        val outline = outline_of("fn f():\n    0\nval x = 42")
+        expect(outline.functions[0].span.col).to_equal(1)
+        expect(outline.constants[0].span.col).to_equal(1)
 
 
 # ============================================================================
-# Test Group 8: Tree Version
+# Test Group 8: Tree Versioning
 # ============================================================================
 
 describe "TreeSitter Tree Versioning":
     """
-    ## Tree Version Tracking
+    ## Version Tracking
 
-    Tests tree version management for incremental parsing.
+    The outline parser has no tree version counter; re-parsing is done with a
+    fresh `treesitter_new(new_source)`, as in treesitter_incremental_spec.
     """
 
     it "initial tree has version 0":
-        var parser = TreeSitterParser.new("simple").unwrap()
-        val tree = parser.parse("val x = 42").unwrap()
-        expect tree.root().?
+        step("Closest current equivalent: a fresh parse of unchanged source")
+        val outline = outline_of("val x = 42")
+        expect(outline.errors.len()).to_equal(0)
+        expect(outline.constants[0].name).to_equal("x")
 
     it "incremental parse increments version":
-        var parser = TreeSitterParser.new("simple").unwrap()
-        val tree1 = parser.parse("val x = 42").unwrap()
-        expect tree1.root().?
+        step("Closest current equivalent: re-parse edited source and observe the change")
+        val before = outline_of("val x = 42")
+        val after = outline_of("val x = 42\nval y = 43")
+        expect(before.constants.len()).to_equal(1)
+        expect(after.constants.len()).to_equal(2)
 
 
 # ============================================================================
-# Test Group 9: Parse Result
+# Test Group 9: Parse Results
 # ============================================================================
 
 describe "TreeSitter Parse Results":
     """
-    ## Success and Error Results
+    ## Parse Result Types
 
-    Tests that parsing returns appropriate results.
+    Tests that parsing reports errors only for invalid syntax.
     """
 
     it "returns Ok for valid syntax":
-        var parser = TreeSitterParser.new("simple").unwrap()
-        val result = parser.parse("val x = 42")
-        assert_true(result.ok.?)
+        val outline = outline_of("val x = 42")
+        expect(outline.errors.len()).to_equal(0)
 
     it "returns tree for valid syntax":
-        var parser = TreeSitterParser.new("simple").unwrap()
-        val tree = parser.parse("fn test():\n    42").unwrap()
-        expect tree.root().?
+        val outline = outline_of("fn test():\n    42")
+        expect(outline.errors.len()).to_equal(0)
+        expect(outline.functions.len()).to_equal(1)
