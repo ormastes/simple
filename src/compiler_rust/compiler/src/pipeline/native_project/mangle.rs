@@ -733,6 +733,15 @@ pub(crate) fn mangle_mir(
                             continue;
                         }
                         if known_mangled.contains(name.as_str()) {
+                            // A bare ABI target can also be the authored name of
+                            // a different imported Simple function. An extern
+                            // declaration in this module already has its ABI
+                            // identity, as does any locally mangled definition.
+                            if !extern_fns.contains(&name) && !local_mangled.contains_key(&name) {
+                                if let Some(resolved) = use_map.get(&name) {
+                                    *target = target.with_name(resolved.clone());
+                                }
+                            }
                             continue;
                         }
                         if name.contains("_dot_") {

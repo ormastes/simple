@@ -313,6 +313,15 @@ fn main():
 
 #[test]
 fn native_build_separates_runtime_target_from_imported_simple_namesake() {
+    assert_native_imported_namesake("native_target_shadow", "use defs.{actual_pid, rt_getpid}");
+}
+
+#[test]
+fn native_build_separates_runtime_target_from_glob_imported_simple_namesake() {
+    assert_native_imported_namesake("native_glob_target_shadow", "use defs.*");
+}
+
+fn assert_native_imported_namesake(tag: &str, imports: &str) {
     let defs = r#"@extern("runtime", "rt_getpid")
 pub fn actual_pid() -> i64:
     -1
@@ -320,7 +329,7 @@ pub fn actual_pid() -> i64:
 pub fn rt_getpid() -> i64:
     -2
 "#;
-    let source = r#"use defs.{actual_pid, rt_getpid}
+    let source = r#"IMPORTS
 use defs.{actual_pid as other_pid}
 
 fn main():
@@ -328,8 +337,8 @@ fn main():
     val b = other_pid()
     val local = rt_getpid()
     print "a={a}; same={a == b}; local={local}"
-"#;
-    let main = write_files("native_target_shadow", &[("defs.spl", defs), ("main.spl", source)]);
+"#.replacen("IMPORTS", imports, 1);
+    let main = write_files(tag, &[("defs.spl", defs), ("main.spl", &source)]);
     let dir = main.parent().expect("source root");
     let binary = dir.join("main");
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).expect("repo root");
