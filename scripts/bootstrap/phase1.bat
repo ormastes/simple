@@ -60,25 +60,8 @@ if /i "%ARG%"=="--profile" (
   shift
   goto :parse_args
 )
-if /i "%ARG:~0,9%"=="--output=" (
-  set "OUT_DIR=%ARG:~9%"
-  if not defined OUT_DIR (
-    echo error: phase1.bat: --output requires a non-empty directory path 1>&2
-    exit /b 2
-  )
-  shift
-  goto :parse_args
-)
-if /i "%ARG%"=="--output" (
-  if "%~2"=="" (
-    echo error: phase1.bat: --output requires a directory path 1>&2
-    exit /b 2
-  )
-  set "OUT_DIR=%~2"
-  shift
-  shift
-  goto :parse_args
-)
+if /i "%ARG:~0,9%"=="--output=" goto :parse_output_inline
+if /i "%ARG%"=="--output" goto :parse_output
 if /i "%ARG:~0,10%"=="--product=" (
   set "PRODUCT=%ARG:~10%"
   goto :validate_product
@@ -136,6 +119,19 @@ if "%ARG%"=="--" (
 )
 echo error: phase1.bat: unknown option '%ARG%' 1>&2
 exit /b 2
+
+:parse_output_inline
+set "OUT_DIR=%ARG:~9%"
+if not defined OUT_DIR goto :err_output_empty
+shift
+goto :parse_args
+
+:parse_output
+if "%~2"=="" goto :err_output_missing
+set "OUT_DIR=%~2"
+shift
+shift
+goto :parse_args
 
 :validate_product
 if /i "%PRODUCT%"=="slim-compiler" ( shift & goto :parse_args )
@@ -345,3 +341,11 @@ if /i "%~1"=="%SystemRoot%\System32\bash.exe" exit /b 0
 if /i "%~1"=="%LocalAppData%\Microsoft\WindowsApps\bash.exe" exit /b 0
 set "BOOTSTRAP_SH=%~1"
 exit /b 0
+
+:err_output_empty
+echo error: phase1.bat: --output requires a non-empty directory path 1>&2
+exit /b 2
+
+:err_output_missing
+echo error: phase1.bat: --output requires a directory path 1>&2
+exit /b 2
