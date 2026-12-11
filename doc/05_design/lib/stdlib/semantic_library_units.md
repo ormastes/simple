@@ -1313,8 +1313,9 @@ dependencies that were only SHA-256 and `c-driver -> std-sosix-base`, and gains
   lowering refuses that constructor only under the opt-in
   `SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY=1` (`hir_lowering/types.spl`), and the
   seed does not run that check. Today a forged instance still goes through
-  `verify_v2` at claim; after the split it would not. Not applied; needs a
-  Fable/owner call.
+  `verify_v2` at claim; after the split it would not. Held at integration
+  (2026-12-11): S4 stays out until the constructor check runs by default on
+  the deployed compiler.
 
 Leave (-7, 95 -> 88, upward 59 -> 58, three commits). 23 files leave
 `src/lib` because only apps import them. `notebook/` (12 files, all of unit
@@ -1328,6 +1329,36 @@ beside its command, to `src/app/tag_query/nogc_sync_mut` (-3, one of them
 `io_runtime`). With lsp gone, folding net-io into io-sffi (D0) would leave 53
 manifests. The 26 debug, 14 test_runner and 3 `mcp/` files that lib code
 imports stay. Compiler/app: 279 back edges and 119 upward imports, unchanged.
+
+Code (-8, four commits). JSON field scanning moves to
+`common/json/field_scan.spl` and `ui_test/parse` imports it instead of the MCP
+SDK (-1; `mcp_sdk/core/json` keeps its names as delegates). The log
+correlation context moves to the import-free leaf `log_context.spl` (unit
+async), so the actor scheduler no longer imports the log facade (-1); `std.log`
+re-exports every name. The handle-based HTTP server and the WebSocket client
+(`io/http_server_core`, `io/ws_client_core`) are unit http and `io/http_sffi`
+no longer re-exports them (-6): `HttpServer`, `WebSocket`, `http_server_*` and
+`ws_*` are imported from the two cores (or from `app.io.http_sffi`), not from
+`std.io` or `io.http_sffi`; `app-io` declares `std-http`. The gc_async
+`gpu/engine2d/sffi_dispatch` drops a backend-selection block that duplicated
+`ffi_dispatch` (0 rows, it kept M5 from adding one).
+
+**Stage 1 round 3 (integration), 2026-12-11.** Map, decisions, leave and code
+together on `release/1.0.0`: back edges 145 -> 39, upward imports 59 -> 58,
+54 manifests; one row is a relabel (`io/file_ops` -> `sosix/secure_temp_dir`,
+now io-sffi -> sosix-base), none is new. Compiler/app: 279 back edges and 119
+upward imports, row-identical; deps 1039 -> 1022. The moved notebook and
+tag_query files bound their byte scans with `byte_len()` (the text-len
+baselines are shrink-only, so their five rows could not follow the files), and
+`notebook` joins the Stage 2 build-input app dirs. The 39 rows left: 11 import
+`io_runtime` (owned by the io_runtime lane); 8 are the rt-base sffi/ffi
+wrappers and `dynlib_exact_admission_v1` over io file ops and views, plus
+`font_registry_io` -> `io/file_ops`; 6 are D13 S4 (held); 5 are `process_ops`
+and `resource_scope` dispatch into the process owners and execution metrics;
+4 are skia (`font_renderer` 3, `image_decode` -> `svg_render`); and 5 single
+rows (`src/map` -> `sffi/host_heap`, `sffi/admission` -> `ed25519`,
+`process_task_arena` -> `env_access/model`, `dynlib_exact_admission_v1` ->
+`path`, `io/file_ops` -> `sosix/secure_temp_dir`).
 
 **Moves follow-ups (2026-12-10).** `app/dap/nogc_sync_mut/dap_comm_adapter`
 is deleted: after `baremetal/mod` dropped its unused import nothing imports the
