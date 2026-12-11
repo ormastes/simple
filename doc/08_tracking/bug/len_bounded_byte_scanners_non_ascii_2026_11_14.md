@@ -306,3 +306,54 @@ Spec: test/01_unit/lib/text/text_unit_parity_scanner_spec.spl
   `use std.spec.*`, which does not load on the seed). `bin/simple.exe run` before the fix: 0/3 (checksum `e9` vs `6c`, whiteout
   target cut to `etc/caf\xC3`, envelope cut to `caf\xC3`); after: **3/3 PASS**.
 - Remains open with 604 baselined rows.
+
+## 2026-12-11 Batch 8 Network/Auth/Protocol/Validator Migration (`work/rel100-ss6-lenscan3-20261211`, release/1.0.0)
+
+- **Migrated 58 len()-bounded scanners in 42 files** to `byte_len()` / `byte_at()` / `substring()`:
+  - auth / signature / constant-time: `tls/validation` (`constant_time_compare`), `structural/transfer/process_frame_auth`
+    (`process_transfer_auth_tag_matches`), `llm_caret/messaging/application/enrollment` (`enrollment_constant_match` — byte
+    compare; before, `"caf\u{e9}"` matched `"caf\u{e8}"`), `{app/llm_caret/workbench,lib/daemon_sdk}/distributed_grant_verification_v2`
+    (`distributed_signature_bytes_v2` — signed bytes were a char-count prefix of the message), `trust/script_signature`
+    (`script_signature_verify` sig/auth hex), `structural/digest/hash256` (`hash256_hex_valid`, `hash256_byte`),
+    `llm_dashboard/web_login` (`_auth_username_valid`)
+  - network / protocol: `udp_utils` (`calculate_datagram_checksum`, `create_fragment`), `ldap/build` (`ldap_text_bytes` — now the
+    UTF-8 bytes, not `char_code_at().to_u8()`), `io/windows_tcp` (`_tcp_decimal`), `web/browser_session_context`
+    (`_browser_csp_port_valid`), `simple_web_server/cli` (`hosted_web_listen_port`), `mcpgdb/backend_common`
+    (`find_lsp_message_for_id` — Content-Length is bytes), `mcpgdb/windows_gdb_v1` (`wg_number_v1`, `wg_register_v1`),
+    `mcpgdb/console_admission_v1` (`console_admission_v1_validate`), `mcp/nogc_async_mut/lazy_protocol_{io,schemas}`
+    (`make_init_response`, `make_tool_schema`), `endpoint_policy_v1` (`cidr_digits_v1`)
+  - remote / shell / git input: `scv/db/git_candidate` (`_db_candidate_remote_allowed`), `scv/db/git_settlement_transport`
+    (`_db_git_remote_allowed`; `remote[19:]` -> `remote.substring(19)`), `debug/remote/protocol/trace32` (`shell_quote`),
+    `verify/tooling_gate` (`parse_git_status_output`), `traceability/snapshot/{git_tree,push_refs}` (oid validators),
+    `scv/gateway_{config,draft_store}_v1`
+  - parsers / file formats: `sdn/structural_inline_lexer_v2` (`_inline_tokens_v2`), `js/engine/runtime` (`_node_package_json_main`),
+    `js/engine/interpreter_native` (`_native_webassembly_normalize_hex`), `browser_engine/html_tokenizer`
+    (`_named_reference_text_less`), `ndarray/ndarray_generators` (`array_from_csv_text`), `fs_driver/fat32_format`
+    (`_fat32_put_text`), `plugin/registry` (`_plugin_manifest_named_blocks`), `io/windows_image_owner` (`windows_image_decode`)
+  - container / process validators: `oci/{workload_v1,descriptor_v1}`, `linux/oci_runtime_v1` (`_safe_token`),
+    `container_session/podman_session_v1` (4 validators), `contracts/container/exec_v3` (`exec_name_v3`, `exec_path_v3`),
+    `io/process_ops` (`process_environment_key_valid_v1`), `io/windows_process_owner` (`windows_process_request_valid_v1`;
+    `assignment[0:separator]` -> `substring`)
+- **Deliberately not migrated this batch:** `mcp/main_dispatch` `_extract_result_text` (its finder `_mcp_disp_find` is char-sliced
+  and shared), `shell/shebang_script` `shebang_msys_quoted_word` and `llm_caret/redact` (mix `s[i]` char indexing throughout),
+  `mcpgdb/resident_mi_value_v1` (depends on char-indexed `GdbMiParser.find_char`), `semihost/reader` `load_smt_json_file`,
+  hash functions whose output would change stored digests (`_fnv1a_hex`, `fnv1a32_hex`), and the earlier skips
+  (`wrap_text_hard`, `cbor_text_to_bytes`, `platform/wire` `write_text`).
+- **Baselines pruned:** exactly the 58 rows `check-text-len-unit-mix.shs --changed origin/release/1.0.0..HEAD src/lib src/app`
+  reported stale from `text_len_bounded_byte_scan_baseline.txt` (**601 -> 543**); it reported 0 new / 0 stale unit-mix rows, so
+  `text_len_unit_mix_baseline.txt` is unchanged.
+- **Regression spec:** `test/01_unit/lib/text/non_ascii_protocol_auth_scanners_spec.spl` (built-in describe/it). On seed
+  `D:/dev/cargo-target-ss6b/release/simple.exe run`: before the fix **0/7** (LDAP bytes len 2, signature bytes len 5,
+  `caf\u{e9}` == `caf\u{e8}`, fragment `""`, shell quote `'caf\xC3'`, listen port `-1`, LSP frame `""`); after **7/7 PASS**.
+- **Existing specs of touched modules, seed `run` after the fix:** PASS — `tls_facade` 5/5, `browser_session_context` 2/2,
+  `parent_commit_authenticated_session` 3/3, `email_enrollment` 2/2, `distributed_grant_verification_v2` 6/6, `simple_web_server/config`
+  7/7, `trace32_runtime_config` 6/6, `script_signature` 6/6, `endpoint_policy_v1` 3/3, `tooling_gate` 8/8, `hash256_contract` 29/29,
+  `windows_image_decode` 4/4, `html_tokenizer` 55/55, `html_tokenizer_abrupt_comment` 4/4, `fat32_format` 5/5, `js_runtime_eval_coload`
+  3/3, `endpoint_network_decode_v1` 4/4, `podman_session_v1` 19/19, `traceability/{git_tree 9/9, push_refs 10/10}`,
+  `scv/gateway_{draft_service 5/5, service 10/10}`, `plugin/manifest` 5/5, `windows_command_owner_v2` 11/11, batch-7
+  `non_ascii_parser_codec_scanners` 3/3. Identical failures with the pre-fix sources restored (pre-existing): `gateway_publish_client_v2`
+  7/8, `console_admission_v1` 2/3 (`variable int not found` at spec:16), `browser_session_wasm_host` 106/110. Do not load on the
+  seed (pre-existing, outside the edited lines): `udp_utils_{numeric_guard,facade}` (E1003 `parse_address_port`, udp_utils.spl:568),
+  `linux/{engine_exec_codec_v3,containment_profile_v1}` (E1003 `distributed_operation_checkpoint_decode_v2`).
+  `browser_session_security_boundary_spec` timed out at 900 s.
+- Remains open with 543 baselined len()-bounded rows (unit-mix baseline unchanged).
