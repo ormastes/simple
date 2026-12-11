@@ -28,6 +28,18 @@ use compiler.semantics.narrowing.*
 use compiler.types.type_infer.inference_expr_calls.*
 use compiler.types.type_infer.inference_expr_ops.*
 
+# Range check for an unsuffixed integer literal adopting a concrete integer
+# slot's width (val annotation, call argument, or match pattern arm). 64-bit
+# slots accept every i64 bit pattern (u64 literals above i64::MAX wrap, as in
+# the seed); unknown widths are left to ordinary unification.
+fn int_literal_fits_width(value: i64, bits: i64, signed: bool) -> bool:
+    if bits <= 0 or bits >= 64:
+        return true
+    if signed:
+        val half = 1 << (bits - 1)
+        return value >= 0 - half and value <= half - 1
+    value >= 0 and value <= (1 << bits) - 1
+
 impl HmInferContext:
     # =========================================================================
     # Bidirectional Type Checking
@@ -276,9 +288,19 @@ impl HmInferContext:
                                 case Ok(arm_type):
                                     if not arm_terminates:
                                         has_value_arm = true
-                                        match self.subsume(arm_type, expected):
-                                            case Ok(_): pass
-                                            case Err(e): return Err(e)
+                                        var checked_tail = false
+                                        if typed_arm.body.has:
+                                            match self.resolve(expected).kind:
+                                                case HirTypeKind.Int(_, _):
+                                                    checked_tail = true
+                                                    match self.check_expr(typed_arm.body.value, expected):
+                                                        case Err(e): return Err(e)
+                                                        case _: pass
+                                                case _: pass
+                                        if not checked_tail:
+                                            match self.subsume(arm_type, expected):
+                                                case Ok(_): pass
+                                                case Err(e): return Err(e)
                                 case Err(e): return Err(e)
                         if has_value_arm:
                             return Ok(())
@@ -317,6 +339,45 @@ impl HmInferContext:
                         Ok(())
                     case _:
                         self._subsume_fallback(expr, expected)
+
+            # Unsuffixed integer literal in a known integer slot: adopt the
+            # expected width/signedness when the value fits instead of
+            # defaulting to i64 and failing unification against i32/u8/... .
+            # A literal that already carries a concrete type (e.g. a suffixed
+            # `22i64` or a typed constant pattern) keeps strict unification.
+            case IntLit(value, None):
+                if expr.has_type_:
+                    match expr.type_.kind:
+                        case HirTypeKind.Int(_, _):
+                            return self.subsume(expr.type_, expected)
+                        case _: pass
+                val resolved_int_expected = self.resolve(expected)
+                match resolved_int_expected.kind:
+                    case HirTypeKind.Int(bits, signed):
+                        if not int_literal_fits_width(value, bits, signed):
+                            return Err(TypeInferError.Other(
+                                message: "integer literal {value} is out of range for '{resolved_int_expected.kind}'",
+                                span: span))
+                        Ok(())
+                    case _:
+                        self._subsume_fallback(expr, expected)
+
+            # Negated integer literal (`-1` arm body or `-> i32` tail): judge
+            # the negated value against the expected width so i32::MIN fits.
+            case Unary(HirUnaryOp.Neg, operand):
+                match operand.kind:
+                    case IntLit(magnitude, None):
+                        if not operand.has_type_ and magnitude != -9223372036854775808:
+                            match self.resolve(expected).kind:
+                                case HirTypeKind.Int(bits, signed):
+                                    if not int_literal_fits_width(0 - magnitude, bits, signed):
+                                        return Err(TypeInferError.Other(
+                                            message: "integer literal {0 - magnitude} is out of range for '{expected.kind}'",
+                                            span: span))
+                                    return Ok(())
+                                case _: pass
+                    case _: pass
+                self._subsume_fallback(expr, expected)
 
             # For all other expressions, synthesize and subsume
             case _:
