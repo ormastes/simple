@@ -3,17 +3,21 @@
 # Right after the copy the facade opens the copy once as a retained descriptor
 # (SignedBuildSnapshotHandleV1) and hashes through that descriptor, never by
 # reopening a pathname. A consuming child process still receives the path
-# (signed_build_snapshot_path_v1); the parent calls
-# signed_build_snapshot_confirm_v1 before spawn and after exit and falls back
-# to a full build when it returns false. The owner of a REUSE handle calls
-# signed_build_snapshot_release_v1 (idempotent; later calls are no-ops).
+# (signed_build_snapshot_path_v1). consume_signed_build_private_decision_v2
+# (signed_build_verifier) is the only REUSE consumer: it calls
+# signed_build_snapshot_confirm_v1 before and after the consumer, falls back to
+# a full build when it returns false, and calls
+# signed_build_snapshot_release_v1 exactly once on every path.
+# Limit: the handle keeps the private root as text, not a retained directory
+# descriptor, so a same-uid process that renames the whole 0700 root away,
+# puts a different directory at that name and renames it back is not
+# detected; confirm only pins the artifact file under whatever the root
+# pathname names at the time.
 use app.io.mod.{secure_temp_dir, dir_remove_all, directory_fsync,
     file_is_regular_no_follow, file_size_raw, file_copy, file_fsync,
     file_hash_sha256}
 use app.build.host_path_policy.{build_host_abs_path_valid_v1}
-use app.build.signed_build_stream.{SignedBuildArtifactStreamV2,
-    SIGNED_BUILD_ARTIFACT_MAX_CHUNK_BYTES_V2,
-    signed_build_artifact_stream_update_v2}
+use app.build.signed_build_stream.{SIGNED_BUILD_ARTIFACT_MAX_CHUNK_BYTES_V2}
 use std.common.crypto.sha256.{sha256_stream_v1_new}
 use std.nogc_sync_mut.io.retained_file.{RetainedFile,
     retained_file_open_under_root_v1, retained_file_identity_unchanged,
@@ -121,16 +125,6 @@ fn signed_build_snapshot_confirm_v1(handle: SignedBuildSnapshotHandleV1) -> bool
             same_file
         case Err(_): false
 
-fn signed_build_snapshot_feed_stream_v1(handle: SignedBuildSnapshotHandleV1,
-        mut stream: SignedBuildArtifactStreamV2) -> Result<(), text>:
-    """Feed a stream producer from the retained descriptor, never the path."""
-    var offset: i64 = 0
-    while offset < handle.length:
-        val chunk = _snapshot_chunk_v1(handle.file, offset, handle.length)?
-        signed_build_artifact_stream_update_v2(stream, chunk)?
-        offset = offset + chunk.len()
-    Ok(())
-
 fn signed_build_snapshot_release_v1(handle: SignedBuildSnapshotHandleV1) -> bool:
     """Close the descriptor and remove the private root.
 
@@ -211,4 +205,4 @@ export SIGNED_BUILD_PRIVATE_MAX_BYTES_V2, SignedBuildPrivateArtifactV2
 export SignedBuildSnapshotHandleV1
 export snapshot_signed_build_artifact_v2
 export signed_build_snapshot_path_v1, signed_build_snapshot_confirm_v1
-export signed_build_snapshot_feed_stream_v1, signed_build_snapshot_release_v1
+export signed_build_snapshot_release_v1
