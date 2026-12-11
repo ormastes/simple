@@ -14,3 +14,31 @@ Owner route: tracking maintenance. A later owner may investigate measured perfor
 Original audit proposal: `windows_bug_shard_owner_check_perf.proposal.sdn` (SHA-256 `ae20bbc9ba28f029e3a7dfcd9f8badcfa006f5adc6dd16b1e004fc4f517842b2`). Historical owner-anchor pin `4a2ca81ce42900e2181e8893bfa685da761e3aa3`; current owner anchors retain exact blobs.
 
 No test or owner check was executed by this registration intake. Keep open pending owner implementation/verification; P2 classification is an independent registration review, not a current failure or closure claim.
+
+## Windows full-shard timing — 2026-12-11 (#1153)
+
+Evidence run: exact isolated candidate
+`f68bb26f1d774d5cc9c8c809957f4ad282e926d7` (base
+`8ac7f4678e47cbf39f936863a10c5d6cf2729627`), Windows NT 10.0.26100 X64,
+Git Bash, native xxhsum 0.8.4 on PATH. The checker and host-path helper
+are unchanged between that release base and `2dfcaeb648d9`. Source
+checker SHA-256:
+`0ad7e9d773c0c0769a4d5dde96c4ce3701cae36aabe8372fd36868ff65a3f5ba`.
+
+The real isolated Git checkout contained all 1,421 shard files and
+their seals (zero CR-bearing shards), plus the checker and host helper.
+Command: `timeout 600 sh scripts/check/bug-db-shard.shs check`.
+
+Result: **PASS — 1421 shard(s) checked, 0 offenders (merged view has no duplicate bug id)**.
+Exit 0; elapsed wall time **479.095 s** measured with the Windows
+Stopwatch around the invocation. Other host sessions were active, so
+this is one loaded-host observation; it is not a controlled speedup
+comparison or per-operation attribution.
+
+An earlier disposable-archive run omitted the host helper and was
+cancelled without a verdict. It is excluded from the measurement.
+The actual complete-checkout sample fulfills the measurement-only
+host follow-up #1153; the performance bug remains **open** because
+the Windows owner-check time is still substantial and no controlled
+performance target has been met. No release-product test or runtime
+admission is asserted.
