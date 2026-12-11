@@ -1,0 +1,50 @@
+#!/bin/sh
+# Exercise the options and real cache reuse gate used by Stage 3 and Stage 4.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+. "$repo/scripts/bootstrap/bootstrap-cache-lineage.shs"
+. "$repo/scripts/bootstrap/bootstrap-cache-release-vector.shs"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+fail() { echo "FAIL: $*" >&2; exit 1; }
+unset SIMPLE_ABI_POLICY SIMPLE_LIB_UNITS_ACTIVATE
+bootstrap_cache_release_options_v1 inherited '' absent > "$work/legacy"
+SIMPLE_LIB_UNITS_ACTIVATE=1; export SIMPLE_LIB_UNITS_ACTIVATE
+bootstrap_cache_release_options_v1 inherited '' absent > "$work/activated"
+grep -qx 'lib-units-activate=present:1:1' "$work/activated" || fail 'Stage 4 cache omits activated library units'
+sed '/^lib-units-activate=/d' "$work/activated" | cmp -s "$work/legacy" - || fail 'activation changes other native cache options'
+bootstrap_cache_release_options_v1 stripped '' absent > "$work/stripped"
+cmp -s "$work/legacy" "$work/stripped" || fail 'stripped native child inherited activation'
+SIMPLE_LIB_UNITS_ACTIVATE=0
+if bootstrap_cache_release_options_v1 inherited '' absent > "$work/invalid"; then fail 'invalid activation accepted'; fi
+SIMPLE_LIB_UNITS_ACTIVATE=
+bootstrap_cache_release_options_v1 inherited '' absent > "$work/inactive"
+cmp -s "$work/legacy" "$work/inactive" || fail 'disabled units changed historical cache options'
+unset SIMPLE_LIB_UNITS_ACTIVATE
+# Both the Stage 3 inline and resume owners call this option builder after
+# verifying their Stage 2 admission. Exercise real reuse of the outer cache.
+printf '%s\n' 'fixture receipt bytes' > "$work/receipt"
+producer=$(bootstrap_cache_hash_file "$work/receipt")
+bootstrap_cache_abi_admission_options "$work/receipt" v1 > "$work/stage3-off"
+printf 'abi-admission-sha256=%s\n' "$producer" | cmp -s - "$work/stage3-off" || fail 'legacy Stage 3 vector changed'
+SIMPLE_LIB_UNITS_ACTIVATE=1; export SIMPLE_LIB_UNITS_ACTIVATE
+bootstrap_cache_abi_admission_options "$work/receipt" v1 > "$work/stage3-on"
+SIMPLE_LIB_UNITS_ACTIVATE=invalid
+if bootstrap_cache_abi_admission_options "$work/receipt" v1 > "$work/invalid"; then fail 'Stage 3 accepted invalid selector'; fi
+for phase in stage3 stage4; do
+  case "$phase" in
+    stage3) before=stage3-off after=stage3-on ;;
+    stage4) before=legacy after=activated ;;
+  esac
+  cold=$(bootstrap_cache_hash_file "$work/$before")
+  active=$(bootstrap_cache_hash_file "$work/$after")
+  cache=$work/managed/$phase
+  bootstrap_cache_prepare "$work/managed" "$cache" "$phase" "$producer" "$cold" bootstrap-main reuse
+  bootstrap_cache_writer_release "$cache"
+  printf '%s\n' retained > "$cache/sentinel"
+  if bootstrap_cache_prepare "$work/managed" "$cache" "$phase" "$producer" "$active" bootstrap-main reuse > "$work/reuse.log" 2>&1; then
+    fail "$phase reused an inactive cache under activation"
+  fi
+  grep -Fq 'changed: inputs_sha256' "$work/reuse.log" && grep -Fxq retained "$cache/sentinel" || fail "$phase failed to preserve the mismatched cache"
+done
+echo 'PASS: Stage 3 and Stage 4 refuse incompatible activation while retaining existing caches'
