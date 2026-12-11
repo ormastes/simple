@@ -359,6 +359,7 @@ pub use sffi::{
     rt_value_is_array, rt_value_is_bool, rt_value_is_float, rt_value_is_heap, rt_value_is_int, rt_value_is_nil,
     rt_value_nil, rt_value_not_callable, rt_value_to_ptr, rt_value_truthy, rt_value_unbox_int,
 };
+pub use objects::rt_enum_register_raw_f64_payload;
 
 // Re-export interpreter bridge handler setters (for compiler crate)
 pub use sffi::{set_interp_call_handler, set_interp_eval_handler, InterpCallFn, InterpEvalFn};

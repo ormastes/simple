@@ -24,7 +24,8 @@ use compiler.core.tokens.{TOK_KW_PASS, TOK_KW_PASS_TODO, TOK_KW_PASS_DO_NOTHING,
 use compiler.core.tokens.{TOK_KW_AS}
 use compiler.core.tokens.{TOK_PLUS, TOK_MINUS}
 use compiler.core.tokens.{TOK_ASSIGN}
-use compiler.core.tokens.{TOK_LPAREN, TOK_RPAREN, TOK_LBRACKET}
+use compiler.core.tokens.{TOK_LPAREN, TOK_RPAREN, TOK_LBRACKET, TOK_DOT}
+use compiler.core.tokens.{TOK_EQ, TOK_PLUS_ASSIGN, TOK_MINUS_ASSIGN, TOK_WALRUS}
 use compiler.core.tokens.{TOK_RBRACKET, TOK_LBRACE, TOK_RBRACE, TOK_ERROR}
 use compiler.core.tokens.{TOK_COLON, TOK_COMMA, TOK_PIPE, TOK_FAT_ARROW, TOK_ARROW}
 use compiler.core.tokens.{TOK_QUESTION}
@@ -158,6 +159,27 @@ fn parser_stmt_with_header_ahead() -> bool:
     lex_snapshot_rollback(snap)
     parser_tok_restore(tok_nums, tok_text)
     candidate
+
+# Statement-leading `discard <expr>` (soft keyword, like `with`): `discard`
+# followed on the same line by an expression. Assignments (`discard = 1`,
+# `discard := 1`), member/index uses (`discard.f()`, `discard[0]`), a trailing
+# block colon, and a bare end-of-line `discard` keep ordinary identifier parsing.
+fn parser_stmt_discard_ahead() -> bool:
+    val kw_line = par_line_get()
+    val snap = lex_snapshot_save()
+    val (tok_nums, tok_text) = parser_tok_save()
+    parser_advance()
+    val next_kind = par_kind_get()
+    val same_line = par_line_get() == kw_line
+    lex_snapshot_rollback(snap)
+    parser_tok_restore(tok_nums, tok_text)
+    same_line and next_kind != TOK_ASSIGN and next_kind != TOK_WALRUS and
+        next_kind != TOK_PLUS_ASSIGN and next_kind != TOK_MINUS_ASSIGN and
+        next_kind != TOK_EQ and next_kind != TOK_NEQ and
+        next_kind != TOK_DOT and next_kind != TOK_LBRACKET and
+        next_kind != TOK_COLON and next_kind != TOK_NEWLINE and
+        next_kind != TOK_DEDENT and next_kind != TOK_EOF and
+        next_kind != TOK_SEMICOLON
 
 fn parse_optional_rationale_args() -> text:
     var msg = ""
@@ -1285,6 +1307,16 @@ fn parse_statement() -> i64:
             if msg == "":
                 parser_warn("REQC003: todo requires two strings: todo(\"what remains\", \"hint or issue\")")
             return stmt_expr_stmt(expr_pass_todo_call(msg, 0), 0)
+
+        if ident_text == "discard" and parser_stmt_discard_ahead():
+            val discard_start = lex_token_start_get()
+            val discard_end = lex_token_end_get()
+            val discard_line = par_line_get()
+            val discard_col = par_col_get()
+            parser_advance()
+            val discard_value = parse_expr()
+            val discard_span = flat_span_new(discard_start, discard_end, discard_line, discard_col)
+            return stmt_assign_stmt(expr_ident("_", discard_span), discard_value, discard_span)
 
         if ident_text == "gpu_launch":
             return parse_gpu_launch_stmt()

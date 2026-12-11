@@ -6539,6 +6539,7 @@ typedef struct RtEnumNameSlot {
     _Atomic(const uint8_t*) name;
     int64_t len;
     int64_t arity;
+    _Atomic int raw_f64;           /* non-generic single-f64 payload holds raw IEEE-754 bits */
 } RtEnumNameSlot;
 SPL_BSS_SECTION("spl_enum_names") static RtEnumNameSlot rt_enum_name_slots[RT_ENUM_NAME_SLOTS];
 
@@ -6573,6 +6574,15 @@ void rt_enum_register_name(int32_t enum_id, int32_t discriminant, const uint8_t*
     slot->arity = arity;
     atomic_compare_exchange_strong_explicit(&slot->name, &expected, name,
         memory_order_release, memory_order_relaxed);
+}
+
+/* Twin of rt_enum_register_raw_f64_payload in
+ * src/compiler_rust/runtime/src/value/objects.rs: non-generic single-f64
+ * variants store verbatim IEEE-754 bits rather than a tagged RuntimeValue. */
+void rt_enum_register_raw_f64_payload(int32_t enum_id, int32_t discriminant) {
+    uint64_t key = (((uint64_t)(uint32_t)enum_id << 32) | (uint32_t)discriminant) + 1;
+    RtEnumNameSlot* slot = rt_enum_name_find(key, 1);
+    if (slot) atomic_store_explicit(&slot->raw_f64, 1, memory_order_relaxed);
 }
 
 /* User-enum render functions, registered by codegen at the cold render
@@ -6677,6 +6687,11 @@ static int64_t rt_core_format_enum(RtCoreEnum* e, int64_t value) {
     RtCoreArray* items = slot->arity > 1 ? rt_core_array_ptr((SplArray*)(uintptr_t)e->payload) : NULL;
     if (items) {
         rt_core_push_array_elements(sb, items);
+    } else if (slot->arity == 1 && atomic_load_explicit(&slot->raw_f64, memory_order_relaxed)) {
+        uint64_t bits = (uint64_t)e->payload;
+        double f;
+        memcpy(&f, &bits, sizeof(f));
+        rt_string_builder_push(sb, rt_raw_f64_to_string(f));
     } else {
         rt_string_builder_push(sb, rt_to_string(e->payload));
     }
