@@ -1344,21 +1344,21 @@ no longer re-exports them (-6): `HttpServer`, `WebSocket`, `http_server_*` and
 `ffi_dispatch` (0 rows, it kept M5 from adding one).
 
 **Stage 1 round 3 (integration), 2026-12-11.** Map, decisions, leave and code
-together on `release/1.0.0`: back edges 145 -> 39, upward imports 59 -> 58,
-54 manifests; one row is a relabel (`io/file_ops` -> `sosix/secure_temp_dir`,
-now io-sffi -> sosix-base), none is new. Compiler/app: 279 back edges and 119
-upward imports, row-identical; deps 1039 -> 1022. The moved notebook and
-tag_query files bound their byte scans with `byte_len()` (the text-len
-baselines are shrink-only, so their five rows could not follow the files), and
-`notebook` joins the Stage 2 build-input app dirs. The 39 rows left: 11 import
-`io_runtime` (owned by the io_runtime lane); 8 are the rt-base sffi/ffi
-wrappers and `dynlib_exact_admission_v1` over io file ops and views, plus
-`font_registry_io` -> `io/file_ops`; 6 are D13 S4 (held); 5 are `process_ops`
-and `resource_scope` dispatch into the process owners and execution metrics;
-4 are skia (`font_renderer` 3, `image_decode` -> `svg_render`); and 5 single
-rows (`src/map` -> `sffi/host_heap`, `sffi/admission` -> `ed25519`,
-`process_task_arena` -> `env_access/model`, `dynlib_exact_admission_v1` ->
-`path`, `io/file_ops` -> `sosix/secure_temp_dir`).
+together on `release/1.0.0` after the Stage 3 back-edge work above landed
+(release at 114): back edges 114 -> 17, upward imports 59 -> 58, 54 manifests,
+no row added. The round's own numbers above (145 -> 105 -> 54 and so on) were
+measured before that work; 22 of their rows were removed by both. Where the
+two overlapped the Stage 3 ruling stands: `io/windows_process_text` is
+std-io-sffi (Q2), not sosix-base, so sosix-base is 11 leaves. Compiler/app:
+279 back edges and 119 upward imports, row-identical; deps 1041 -> 1024. The
+moved notebook and tag_query files bound their byte scans with `byte_len()`
+(the text-len baselines are shrink-only, so their five rows could not follow
+the files), and `notebook` joins the Stage 2 build-input app dirs. The 17 rows
+left: 6 are D13 S4 (held); 5 import `io_runtime` (`font_registry_io`,
+`tls/certificate`, `rt_hal/dual_run_ledger`, `sffi/system`,
+`composition/provider_publication_owner_v1`; owned by the io_runtime lane);
+2 import `io/file_ops` from below (`font_registry_io`, `sffi/package`); 4 are
+skia (`font_renderer` 3, `image_decode` -> `svg_render`).
 
 **Moves follow-ups (2026-12-10).** `app/dap/nogc_sync_mut/dap_comm_adapter`
 is deleted: after `baremetal/mod` dropped its unused import nothing imports the
