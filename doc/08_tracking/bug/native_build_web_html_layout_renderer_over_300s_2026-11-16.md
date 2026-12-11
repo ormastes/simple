@@ -1,7 +1,7 @@
 # Perf: native-build of simple_web_html_layout_renderer.spl exceeds 300 s
 
 - Date: 2026-11-16
-- Status: open
+- Status: closed (2026-12-11, see update at end)
 - Area: compiler / native-build per-file compile time (Rust seed lane)
 
 ## Symptom
@@ -60,3 +60,26 @@ Status: open (partial; step 1 landed, steps 2-3 not done)
   per-file worker may swallow it); verify with a trivial 1-file native-build.
 - Plan: rebuild seed, run the renderer with the flag and `--timeout 900`, then
   add per-function timing inside the dominant phase to find the outlier.
+
+## Update 2026-12-11 (sub4-p2-native-verify, linux aarch64) — CLOSED
+
+Re-measured on release/1.0.0 `6cba93d6007` with the deployed Rust seed
+(`bin/local/simple`, 55214880 B, 2026-12-07, sha256 `c51f041049ac5486…`,
+seed-rev `02c60c366cd`), cold cache scope, `MemoryMax=12G`:
+
+```
+SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NATIVE_FILE_TIMING=1 SIMPLE_CACHE_SCOPE=<fresh> \
+  simple native-build --source src/lib --entry-closure \
+  --entry src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer.spl \
+  --threads 4 --timeout 900
+```
+
+- `compiled=411 reused=0 failed=0`; whole build 4:15 wall, max single-process RSS 1.26 GB.
+- The renderer itself: parse 0.04 s + pre_hir 0.76 + hir 6.90 + mir 0.31 +
+  codegen 3.11 = **11.1 s** (was >300 s). The slowest renderer sibling,
+  `simple_web_html_layout_renderer_layout_engine.spl`, takes ~18 s. The file
+  is now 2698 lines, with 24 split `simple_web_html_layout_renderer_*` siblings.
+- `[native-file-phase]` lines do reach the parent's stderr, which settles the
+  open check above.
+- Exit 1 comes only from the link step: 206 `rt_cuda_*` runtime symbols are
+  unresolved for this library-only closure. That is unrelated to compile time.

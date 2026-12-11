@@ -173,3 +173,26 @@ verified on this artifact; name that gap rather than closing.
   - `test/01_unit/lib/gc_async_mut/gpu/engine2d/vulkan_init_guard_prevention_spec.spl`: 5/5 PASS
   - `test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_vulkan_drawing_spec.spl`: 44/44 PASS
 - Stage2 status: prebuilt `/home/yoon/dev/simple/bin/simple --help` continues to expose only `compile` and `native-build` (no `run`), so Stage2-built `VK_PROBE PASS` verification remains pending. Status stays **OPEN**.
+
+## Update 2026-12-11 (sub4-p2-native-verify, linux aarch64) — SIGSEGV gone, init fails; stays OPEN
+
+- **Binary:** the deployed `bin/simple` is the Rust seed, so it was not used
+  for the self-hosted leg. The self-hosted leg used the stage2-admitted binary
+  `/home/yoon/dev/simple-stage2-unblock/build/s2tip/stage3/aarch64-unknown-linux-gnu/stage2-admitted/simple`:
+  132965360 B, built 2026-12-11 09:36 from `8a7484785a2`, sha256 `b7e200439cbbe154…`.
+  It has `run` and 150 real `rt_vulkan_*` symbols. Source: release/1.0.0
+  `6cba93d6007`. Every run was capped with `MemoryMax=12G`.
+- **Run 1** (the reproducer above, plus INIT_FAIL/MISMATCH prints) failed at HIR
+  with rc=1: 19x `E_ATTR_REQUIRED_UNINIT` in
+  `src/lib/gc_async_mut/gpu/engine2d/backend_vulkan_spirv.spl`. Its two
+  `BackendProbeResult(...)` constructions omitted the required
+  `has_compute`/`has_graphics`/`has_present`. Fixed in this branch, with the
+  same values `BackendProbeResult.create` uses.
+- **Run 2** (after the fix): **no SIGSEGV**. It prints `INIT_FAIL`, taking
+  4:13 wall and 2.36 GB RSS.
+- **Run 3** (`VK_ICD_FILENAMES=.../lvp_icd.json`): `INIT_FAIL`.
+- **Control:** the seed with `SIMPLE_EXECUTION_MODE=interpret` on the same
+  probe prints `VK_PROBE PASS`.
+- **Side finding:** the stage2 process exited 0 even though `main` returned 1.
+- **Remaining:** `VulkanBackend.init` returns false only on the self-hosted
+  binary. Diagnosing why is the next step.
