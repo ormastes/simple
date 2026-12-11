@@ -1,0 +1,245 @@
+"""
+## Purpose and audience
+System specification and operator manual for M4-M5 `v2-pure-simple` ABI cutover validation (`simple-v2-sdk-manifest/v1`), legacy `v1-legacy-rt` rejection and clean rollback checks, two-root identical-configuration payload reproducibility (`simple-two-root-repro/v1`), and cross-host `release/support.sdn` qualification enforcement (`simple-cross-host-qualification/v2`).
+Audience: Runtime, compiler backend, linker, and release engineers.
+Requirements covered: REQ-PRSB-002, REQ-PRSB-005, REQ-PRSB-006, REQ-PRSB-007, NFR-PRSB-001, NFR-PRSB-003.
+
+## Operator workflow
+Run `sh scripts/check/check-runtime-v2-abi-cutover.shs`, `sh scripts/check/check-two-root-reproducible-payload.shs`, and score via `sh scripts/check/sspec-score-seed-lane.shs test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl`.
+
+## Compatibility and limitations
+Verifies `v2-pure-simple` SDK manifest rules, `v1-legacy-rt` rejection and rollback, two-root fixed-point convergence, and cross-host `release/support.sdn` gating locally on Linux `aarch64`; external `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and `aarch64-apple-darwin` host receipts remain `PENDING_EXTERNAL_HOST_RUNNER`.
+
+## Verification guidance and troubleshooting
+Inspect `src/lib/common/rt_hal/migration/abi_cutover_v2.spl`, `scripts/check/check-runtime-v2-abi-cutover.shs`, `scripts/check/check-two-root-reproducible-payload.shs`, and `doc/08_tracking/evidence/m5_cross_host_qualification_status_2026-12-11.sdn`.
+"""
+# Lifecycle: doc/01_research/local/pure_simple_runtime_startup_bootstrap.md ; doc/03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md ; doc/04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon_v1.md ; doc/05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md
+# @manual_section: primary
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{file_read}
+use std.common.rt_hal.migration.{
+    RuntimeAbiGenV1,
+    V2_SDK_MANIFEST_SCHEMA_V1, TWO_ROOT_REPRO_SCHEMA_V1, QUALIFICATION_MATRIX_SCHEMA_V2,
+    V2SdkManifestV1, TwoRootReproEvidenceV1, ChannelSupportRowV2, QualificationMatrixV2,
+    validate_v2_sdk_manifest_v1, verify_v1_binary_rejection_and_rollback_v1,
+    evaluate_two_root_repro_v1, evaluate_channel_qualification_v2
+}
+
+val KEY_A_SHA: text = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val KEY_B_SHA: text = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+val KEY_C_SHA: text = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+val PAYLOAD_SHA: text = "7961dd5241796105c25524c8360bfe9a28432e0735a442214371c6ab6addb7c5"
+
+# @step: Validate v2-pure-simple SDK manifests, reject leaked rt_* or v1 binaries, and check M4 cutover receipt
+fn step_verify_v2_abi_cutover_and_rollback() -> text:
+    val clean_m = V2SdkManifestV1(
+        schema: V2_SDK_MANIFEST_SCHEMA_V1,
+        abi_gen: RuntimeAbiGenV1.V2PureSimple,
+        smf_cache_key: KEY_A_SHA,
+        spk_digest: KEY_B_SHA,
+        jit_cache_key: KEY_C_SHA,
+        exported_symbols: ["simple_v2_array_len"],
+        imported_symbols: ["simple_v2_abi_handshake"],
+        dynamic_lookup_names: ["simple_v2_dispatch"],
+        fallback_symbols: []
+    )
+    val clean_ok = validate_v2_sdk_manifest_v1(clean_m).unwrap()
+    val leaked_m = V2SdkManifestV1(
+        schema: V2_SDK_MANIFEST_SCHEMA_V1,
+        abi_gen: RuntimeAbiGenV1.V2PureSimple,
+        smf_cache_key: KEY_A_SHA,
+        spk_digest: KEY_B_SHA,
+        jit_cache_key: KEY_C_SHA,
+        exported_symbols: [],
+        imported_symbols: [],
+        dynamic_lookup_names: ["rt_legacy_probe"],
+        fallback_symbols: []
+    )
+    val leak_err = match validate_v2_sdk_manifest_v1(leaked_m):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("RESIDUAL_LEGACY_RT_SYMBOL"): "RESIDUAL_LEGACY_RT_SYMBOL" else: e
+    val v1_m = V2SdkManifestV1(
+        schema: V2_SDK_MANIFEST_SCHEMA_V1,
+        abi_gen: RuntimeAbiGenV1.V1LegacyRt,
+        smf_cache_key: KEY_A_SHA,
+        spk_digest: KEY_B_SHA,
+        jit_cache_key: KEY_C_SHA,
+        exported_symbols: [],
+        imported_symbols: [],
+        dynamic_lookup_names: [],
+        fallback_symbols: []
+    )
+    val v1_manifest_err = match validate_v2_sdk_manifest_v1(v1_m):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("ERR_ABI_GENERATION_MISMATCH"): "ERR_ABI_GENERATION_MISMATCH" else: e
+    val v1_reject_msg = match verify_v1_binary_rejection_and_rollback_v1(
+        RuntimeAbiGenV1.V2PureSimple, RuntimeAbiGenV1.V1LegacyRt, "1.0.0-rc2", "1.0.0-rc1", false
+    ):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): e
+    val dup_err = match verify_v1_binary_rejection_and_rollback_v1(
+        RuntimeAbiGenV1.V2PureSimple, RuntimeAbiGenV1.V2PureSimple, "1.0.0-rc2", "1.0.0-rc1", true
+    ):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("ERR_DUPLICATE_RUNTIME_INSTALL"): "ERR_DUPLICATE_RUNTIME_INSTALL" else: e
+    val rb_ok = verify_v1_binary_rejection_and_rollback_v1(
+        RuntimeAbiGenV1.V2PureSimple, RuntimeAbiGenV1.V2PureSimple, "1.0.0-rc2", "1.0.0-rc1", false
+    ).unwrap()
+    val m4_sdn = file_read("doc/08_tracking/evidence/m4_v2_abi_cutover_aarch64_2026-12-11.sdn")
+    val m4_pass = m4_sdn.contains("verdict: \"PASS\"") and m4_sdn.contains("nm_rt_count: 0")
+    "clean={clean_ok};leak={leak_err};v1_m={v1_manifest_err};v1_reject={v1_reject_msg};dup={dup_err};rb={rb_ok};m4_pass={m4_pass}"
+
+# @step: Evaluate two-root identical-configuration reproducibility after signature strip and reject P3-debug vs P4-release
+fn step_verify_two_root_repro() -> text:
+    val ok_ev = TwoRootReproEvidenceV1(
+        schema: TWO_ROOT_REPRO_SCHEMA_V1,
+        root_a: "/tmp/simple-repro-root-a",
+        root_b: "/tmp/simple-repro-root-b",
+        profile_a: "nogc_async_mut",
+        profile_b: "nogc_async_mut",
+        opt_level_a: "-O2",
+        opt_level_b: "-O2",
+        target_triple_a: "aarch64-unknown-linux-gnu",
+        target_triple_b: "aarch64-unknown-linux-gnu",
+        phase_a: "P4-release",
+        phase_b: "P4-release",
+        signed_envelope_tag_a: "SIMPLE-DETACHED-SIG-V1:HOST=A",
+        signed_envelope_tag_b: "SIMPLE-DETACHED-SIG-V1:HOST=B",
+        detached_signature_only_stripped: true,
+        unsigned_payload_sha256_a: PAYLOAD_SHA,
+        unsigned_payload_sha256_b: PAYLOAD_SHA
+    )
+    val repro_ok = evaluate_two_root_repro_v1(ok_ev).unwrap()
+    val p3_vs_p4_ev = TwoRootReproEvidenceV1(
+        schema: TWO_ROOT_REPRO_SCHEMA_V1,
+        root_a: "/tmp/simple-repro-root-a",
+        root_b: "/tmp/simple-repro-root-p3",
+        profile_a: "nogc_async_mut",
+        profile_b: "nogc_async_mut",
+        opt_level_a: "-O2",
+        opt_level_b: "-O0",
+        target_triple_a: "aarch64-unknown-linux-gnu",
+        target_triple_b: "aarch64-unknown-linux-gnu",
+        phase_a: "P4-release",
+        phase_b: "P3-debug",
+        signed_envelope_tag_a: "SIMPLE-DETACHED-SIG-V1:HOST=A",
+        signed_envelope_tag_b: "SIMPLE-DETACHED-SIG-V1:HOST=B",
+        detached_signature_only_stripped: true,
+        unsigned_payload_sha256_a: PAYLOAD_SHA,
+        unsigned_payload_sha256_b: KEY_A_SHA
+    )
+    val cfg_err = match evaluate_two_root_repro_v1(p3_vs_p4_ev):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("ERR_INVALID_FIXED_POINT_CONFIG_MISMATCH"): "ERR_INVALID_FIXED_POINT_CONFIG_MISMATCH" else: e
+    val same_root_ev = TwoRootReproEvidenceV1(
+        schema: TWO_ROOT_REPRO_SCHEMA_V1,
+        root_a: "/tmp/simple-repro-root-a",
+        root_b: "/tmp/simple-repro-root-a",
+        profile_a: "nogc_async_mut",
+        profile_b: "nogc_async_mut",
+        opt_level_a: "-O2",
+        opt_level_b: "-O2",
+        target_triple_a: "aarch64-unknown-linux-gnu",
+        target_triple_b: "aarch64-unknown-linux-gnu",
+        phase_a: "P4-release",
+        phase_b: "P4-release",
+        signed_envelope_tag_a: "SIMPLE-DETACHED-SIG-V1:HOST=A",
+        signed_envelope_tag_b: "SIMPLE-DETACHED-SIG-V1:HOST=B",
+        detached_signature_only_stripped: true,
+        unsigned_payload_sha256_a: PAYLOAD_SHA,
+        unsigned_payload_sha256_b: PAYLOAD_SHA
+    )
+    val same_root_err = match evaluate_two_root_repro_v1(same_root_ev):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("SAME_BUILD_ROOT"): "SAME_BUILD_ROOT" else: e
+    val m5_sdn = file_read("doc/08_tracking/evidence/m5_two_root_repro_aarch64_2026-12-11.sdn")
+    val m5_pass = m5_sdn.contains("verdict: \"PASS\"") and m5_sdn.contains("negative_controls_passed: 1")
+    "repro={repro_ok};cfg_err={cfg_err};same_root={same_root_err};m5_pass={m5_pass}"
+
+# @step: Enforce release/support.sdn channel rules and reject closing RC or Stable on aarch64 alone
+fn step_verify_cross_host_qualification() -> text:
+    val support_sdn = file_read("release/support.sdn")
+    val policy_ok = support_sdn.contains("x86_64-pc-windows-msvc") and support_sdn.contains("x86_64-unknown-linux-gnu")
+    val rc_pending = QualificationMatrixV2(
+        schema: QUALIFICATION_MATRIX_SCHEMA_V2,
+        channel: "rc",
+        rows: [
+            ChannelSupportRowV2(channel: "rc", target_triple: "x86_64-pc-windows-msvc", runner: "self-hosted", required: true, receipt_status: "PENDING_EXTERNAL_HOST_RUNNER", receipt_sha256: ""),
+            ChannelSupportRowV2(channel: "rc", target_triple: "aarch64-unknown-linux-gnu", runner: "self-hosted", required: false, receipt_status: "LOCAL_PASS", receipt_sha256: PAYLOAD_SHA)
+        ]
+    )
+    val rc_block = match evaluate_channel_qualification_v2(rc_pending):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("ERR_REQUIRED_HOST_RECEIPT_MISSING"): "ERR_REQUIRED_HOST_RECEIPT_MISSING" else: e
+    val stable_pending = QualificationMatrixV2(
+        schema: QUALIFICATION_MATRIX_SCHEMA_V2,
+        channel: "stable",
+        rows: [
+            ChannelSupportRowV2(channel: "stable", target_triple: "x86_64-unknown-linux-gnu", runner: "ubuntu-latest", required: true, receipt_status: "PENDING_EXTERNAL_HOST_RUNNER", receipt_sha256: ""),
+            ChannelSupportRowV2(channel: "stable", target_triple: "aarch64-unknown-linux-gnu", runner: "self-hosted", required: false, receipt_status: "LOCAL_PASS", receipt_sha256: PAYLOAD_SHA)
+        ]
+    )
+    val stable_block = match evaluate_channel_qualification_v2(stable_pending):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("ERR_REQUIRED_HOST_RECEIPT_MISSING"): "ERR_REQUIRED_HOST_RECEIPT_MISSING" else: e
+    val rc_pass = evaluate_channel_qualification_v2(QualificationMatrixV2(
+        schema: QUALIFICATION_MATRIX_SCHEMA_V2,
+        channel: "rc",
+        rows: [
+            ChannelSupportRowV2(channel: "rc", target_triple: "x86_64-pc-windows-msvc", runner: "windows-latest", required: true, receipt_status: "PASS", receipt_sha256: KEY_A_SHA),
+            ChannelSupportRowV2(channel: "rc", target_triple: "aarch64-unknown-linux-gnu", runner: "self-hosted", required: false, receipt_status: "LOCAL_PASS", receipt_sha256: PAYLOAD_SHA)
+        ]
+    )).unwrap()
+    val stable_pass = evaluate_channel_qualification_v2(QualificationMatrixV2(
+        schema: QUALIFICATION_MATRIX_SCHEMA_V2,
+        channel: "stable",
+        rows: [
+            ChannelSupportRowV2(channel: "stable", target_triple: "x86_64-unknown-linux-gnu", runner: "ubuntu-latest", required: true, receipt_status: "PASS", receipt_sha256: KEY_B_SHA),
+            ChannelSupportRowV2(channel: "stable", target_triple: "aarch64-unknown-linux-gnu", runner: "self-hosted", required: false, receipt_status: "LOCAL_PASS", receipt_sha256: PAYLOAD_SHA)
+        ]
+    )).unwrap()
+    val status_sdn = file_read("doc/08_tracking/evidence/m5_cross_host_qualification_status_2026-12-11.sdn")
+    val status_honest = status_sdn.contains("LOCAL_PASS") and status_sdn.contains("PENDING_EXTERNAL_HOST_RUNNER")
+    "policy_ok={policy_ok};rc_block={rc_block};stable_block={stable_block};rc_pass={rc_pass};stable_pass={stable_pass};status_honest={status_honest}"
+
+describe "Pure Simple M4-M5 ABI Cutover, Reproducibility and Cross-Host Qualification":
+
+    it "admits zero-rt v2-pure-simple SDK manifests and rejects leaked rt_* or v1-legacy-rt binaries":
+        # @req REQ-PRSB-002
+        # @req REQ-PRSB-005
+        # @req NFR-PRSB-001
+        # @capture(exec): v2 SDK manifest validation, rt_* leak rejection, v1 binary rejection, and M4 receipt check
+        step("Validate clean v2 manifest, reject rt_* dynamic lookup, reject v1 manifest, verify v1 rollback diagnostic, and read M4 receipt")
+        val out = step_verify_v2_abi_cutover_and_rollback()
+        expect(out).to_contain("clean=V2_SDK_MANIFEST_VALID") # oracle: zero-rt v2-pure-simple manifest with 64-hex keys passes
+        expect(out).to_contain("leak=RESIDUAL_LEGACY_RT_SYMBOL") # oracle: dynamic lookup containing rt_legacy_probe is rejected
+        expect(out).to_contain("v1_m=ERR_ABI_GENERATION_MISMATCH") # oracle: v1-legacy-rt manifest rejected by v2 gate
+        expect(out).to_contain("ERR_ABI_GENERATION_MISMATCH: requires v2-pure-simple; rebuild package or select previous signed SDK") # oracle: mixed v1 binary emits exact cutover/rollback diagnostic
+        expect(out).to_contain("dup=ERR_DUPLICATE_RUNTIME_INSTALL") # oracle: duplicate v1/v2 runtime installs in one prefix fail closed
+        expect(out).to_contain("rb=ABI_V2_ADMITTED_WITH_ROLLBACK_READY") # oracle: clean v2 release admits with distinct rollback target
+        expect(out).to_contain("m4_pass=true") # oracle: M4 aarch64 ELF/archive zero-rt evidence receipt records PASS
+
+    it "verifies two-root identical-configuration reproducibility and rejects P3-debug vs P4-release mismatch":
+        # @req REQ-PRSB-006
+        # @req NFR-PRSB-003
+        # @capture(exec): two-root fixed-point convergence after detached signature strip and P3-vs-P4 rejection
+        step("Compare identical P4-release builds across two /tmp roots, reject P3-debug vs P4-release and same-root checks, and read M5 repro receipt")
+        val out = step_verify_two_root_repro()
+        expect(out).to_contain("repro=FIXED_POINT_CONVERGED") # oracle: identical config across distinct roots converges after signature strip
+        expect(out).to_contain("cfg_err=ERR_INVALID_FIXED_POINT_CONFIG_MISMATCH") # oracle: P3-debug (-O0) vs P4-release (-O2) is rejected
+        expect(out).to_contain("same_root=SAME_BUILD_ROOT") # oracle: comparing a single root against itself is rejected
+        expect(out).to_contain("m5_pass=true") # oracle: M5 two-root reproducibility receipt records PASS
+
+    it "enforces release/support.sdn channel requirements and blocks closing RC or Stable on aarch64 alone":
+        # @req REQ-PRSB-007
+        # @capture(exec): release/support.sdn cross-host qualification matrix enforcement
+        step("Verify RC requires x86_64-pc-windows-msvc, Stable requires x86_64-unknown-linux-gnu, and local aarch64 alone cannot close either")
+        val out = step_verify_cross_host_qualification()
+        expect(out).to_contain("policy_ok=true") # oracle: release/support.sdn pins Windows MSVC for RC and Linux x86_64 for Stable
+        expect(out).to_contain("rc_block=ERR_REQUIRED_HOST_RECEIPT_MISSING") # oracle: RC fails closed when only local aarch64 passed
+        expect(out).to_contain("stable_block=ERR_REQUIRED_HOST_RECEIPT_MISSING") # oracle: Stable fails closed when only local aarch64 passed
+        expect(out).to_contain("rc_pass=CHANNEL_QUALIFIED:rc:required=x86_64-pc-windows-msvc") # oracle: RC passes once Windows MSVC receipt is present
+        expect(out).to_contain("stable_pass=CHANNEL_QUALIFIED:stable:required=x86_64-unknown-linux-gnu") # oracle: Stable passes once Linux x86_64 receipt is present
+        expect(out).to_contain("status_honest=true") # oracle: cross-host status SDN honestly marks aarch64 LOCAL_PASS and external runners PENDING_EXTERNAL_HOST_RUNNER

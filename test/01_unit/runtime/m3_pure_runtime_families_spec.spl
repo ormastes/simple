@@ -1,0 +1,231 @@
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_read}
+use runtime.simple_core.core_values_pure_v1.{
+    PURE_VALUE_NIL, PURE_VALUE_TRUE, PURE_VALUE_FALSE, PURE_VALUE_INT_MIN, PURE_VALUE_INT_MAX,
+    pure_core_value_tag_v1, pure_core_value_int_in_range_v1,
+    pure_core_value_encode_int_v1, pure_core_value_decode_int_v1,
+    pure_core_value_encode_bool_v1, pure_core_value_decode_bool_v1,
+    pure_core_value_nil_v1, pure_core_value_is_nil_v1, pure_core_value_is_truthy_v1,
+    pure_core_value_encode_float_bits_v1, pure_core_value_decode_float_bits_v1,
+    pure_core_value_encode_enum_header_v1, pure_core_value_enum_id_v1,
+    pure_core_value_enum_discriminant_v1, pure_core_value_enum_matches_v1
+}
+use runtime.simple_core.core_string_utf8_pure_v1.{
+    pure_core_utf8_decode_next_v1, pure_core_utf8_validate_bytes_v1,
+    pure_core_utf8_scalar_count_v1, pure_core_utf8_ascii_to_lower_v1,
+    pure_core_utf8_ascii_to_upper_v1, pure_core_utf8_bytes_equal_v1,
+    pure_core_utf8_starts_with_v1, pure_core_utf8_ends_with_v1,
+    pure_core_utf8_compare_lex_v1, pure_core_utf8_constant_time_eq_v1
+}
+use runtime.simple_core.core_memory_ownership_v1.{
+    PURE_MEM_OWNER_SIMPLE, PURE_MEM_OWNER_C,
+    pure_core_arena_new_v1, pure_core_arena_alloc_v1, pure_core_arena_free_v1,
+    pure_core_arena_retain_v1, pure_core_arena_release_v1,
+    pure_core_arena_pin_v1, pure_core_arena_unpin_v1,
+    pure_core_arena_live_count_v1, pure_core_arena_teardown_verify_v1
+}
+use runtime.simple_core.core_concurrency_sync_v1.{
+    PureChannelStatusV1,
+    pure_core_channel_status_name_v1, pure_core_channel_new_v1,
+    pure_core_channel_try_send_v1, pure_core_channel_try_recv_v1, pure_core_channel_close_v1,
+    pure_core_park_permit_new_v1, pure_core_unpark_v1, pure_core_park_v1,
+    pure_core_cancel_scope_new_v1, pure_core_cancel_request_v1, pure_core_cancel_propagate_v1,
+    pure_core_io_begin_v1, pure_core_io_complete_v1,
+    pure_core_cancel_teardown_v1, pure_core_cancel_force_abort_io_v1
+}
+use runtime.simple_core.core_hash_crypto_pure_v1.{
+    pure_core_fnv1a_64_v1, pure_core_fnv1a_64_hex_v1,
+    pure_core_keyed_hash64_v1, pure_core_ct_slice_eq_v1, pure_core_bounds_checked_copy_v1
+}
+
+describe "M3 pure-Simple runtime families (zero extern fn)":
+    it "verifies all five M3 pure-Simple runtime modules have zero extern fn declarations":
+        val files = [
+            "src/runtime/simple_core/core_values_pure_v1.spl",
+            "src/runtime/simple_core/core_string_utf8_pure_v1.spl",
+            "src/runtime/simple_core/core_memory_ownership_v1.spl",
+            "src/runtime/simple_core/core_concurrency_sync_v1.spl",
+            "src/runtime/simple_core/core_hash_crypto_pure_v1.spl"
+        ]
+        for path in files:
+            val src = file_read(path)
+            expect(src.len()).to_be_greater_than(0)
+            expect(src.contains("extern fn")).to_equal(false)
+
+    it "encodes, decodes, and validates tagged values, floats, and inline enum headers":
+        expect(pure_core_value_int_in_range_v1(0)).to_equal(true)
+        expect(pure_core_value_int_in_range_v1(PURE_VALUE_INT_MAX)).to_equal(true)
+        expect(pure_core_value_int_in_range_v1(PURE_VALUE_INT_MIN)).to_equal(true)
+        expect(pure_core_value_int_in_range_v1(PURE_VALUE_INT_MAX + 1)).to_equal(false)
+        expect(pure_core_value_encode_int_v1(PURE_VALUE_INT_MAX + 1).is_err()).to_equal(true)
+
+        val enc_neg = pure_core_value_encode_int_v1(-42).unwrap()
+        expect(pure_core_value_tag_v1(enc_neg)).to_equal(0)
+        expect(pure_core_value_decode_int_v1(enc_neg).unwrap()).to_equal(-42)
+        expect(pure_core_value_decode_int_v1(PURE_VALUE_NIL).is_err()).to_equal(true)
+
+        val t_word = pure_core_value_encode_bool_v1(true)
+        val f_word = pure_core_value_encode_bool_v1(false)
+        expect(t_word).to_equal(PURE_VALUE_TRUE)
+        expect(f_word).to_equal(PURE_VALUE_FALSE)
+        expect(pure_core_value_decode_bool_v1(t_word).unwrap()).to_equal(true)
+        expect(pure_core_value_decode_bool_v1(f_word).unwrap()).to_equal(false)
+        expect(pure_core_value_decode_bool_v1(0).is_err()).to_equal(true)
+
+        expect(pure_core_value_is_nil_v1(pure_core_value_nil_v1())).to_equal(true)
+        expect(pure_core_value_is_truthy_v1(PURE_VALUE_NIL)).to_equal(false)
+        expect(pure_core_value_is_truthy_v1(PURE_VALUE_FALSE)).to_equal(false)
+        expect(pure_core_value_is_truthy_v1(0)).to_equal(false)
+        expect(pure_core_value_is_truthy_v1(PURE_VALUE_TRUE)).to_equal(true)
+
+        val fbits = pure_core_value_encode_float_bits_v1(4607182418800017408)
+        expect(pure_core_value_tag_v1(fbits)).to_equal(2)
+        expect(pure_core_value_decode_float_bits_v1(fbits).unwrap()).to_equal(4607182418800017408)
+
+        val enum_hdr = pure_core_value_encode_enum_header_v1(2, 1).unwrap()
+        expect(pure_core_value_tag_v1(enum_hdr)).to_equal(3)
+        expect(pure_core_value_is_nil_v1(enum_hdr)).to_equal(false)
+        expect(pure_core_value_enum_id_v1(enum_hdr).unwrap()).to_equal(2)
+        expect(pure_core_value_enum_discriminant_v1(enum_hdr).unwrap()).to_equal(1)
+        expect(pure_core_value_enum_matches_v1(enum_hdr, 2, 1)).to_equal(true)
+        expect(pure_core_value_enum_matches_v1(enum_hdr, 2, 0)).to_equal(false)
+
+    it "validates UTF-8 sequences, scalar counts, ASCII case-fold, and byte comparisons":
+        # "hello" + U+00E9 (C3 A9) + U+20AC (E2 82 AC) + U+1F600 (F0 9F 98 80) -> 8 scalars
+        val utf8_ok: [i64] = [104, 101, 108, 108, 111, 195, 169, 226, 130, 172, 240, 159, 152, 128]
+        expect(pure_core_utf8_validate_bytes_v1(utf8_ok).unwrap()).to_equal(8)
+        expect(pure_core_utf8_scalar_count_v1(utf8_ok).unwrap()).to_equal(8)
+        val step = pure_core_utf8_decode_next_v1(utf8_ok, 5).unwrap()
+        expect(step.scalar).to_equal(233)
+        expect(step.byte_len).to_equal(2)
+        expect(step.next_offset).to_equal(7)
+
+        # Reject overlong, surrogate (ED A0 80), > U+10FFFF (F4 90 80 80), truncated
+        expect(pure_core_utf8_validate_bytes_v1([224, 128, 128]).is_err()).to_equal(true)
+        expect(pure_core_utf8_validate_bytes_v1([237, 160, 128]).is_err()).to_equal(true)
+        expect(pure_core_utf8_validate_bytes_v1([244, 144, 128, 128]).is_err()).to_equal(true)
+        expect(pure_core_utf8_validate_bytes_v1([195]).is_err()).to_equal(true)
+
+        val mixed: [i64] = [65, 98, 67, 195, 169]
+        val lower = pure_core_utf8_ascii_to_lower_v1(mixed).unwrap()
+        val upper = pure_core_utf8_ascii_to_upper_v1(lower).unwrap()
+        expect(pure_core_utf8_bytes_equal_v1(lower, [97, 98, 99, 195, 169])).to_equal(true)
+        expect(pure_core_utf8_bytes_equal_v1(upper, [65, 66, 67, 195, 169])).to_equal(true)
+        expect(pure_core_utf8_starts_with_v1(lower, [97, 98])).to_equal(true)
+        expect(pure_core_utf8_ends_with_v1(lower, [195, 169])).to_equal(true)
+        expect(pure_core_utf8_compare_lex_v1([97, 98], [97, 99])).to_equal(-1)
+        expect(pure_core_utf8_compare_lex_v1([97, 98], [97, 98])).to_equal(0)
+        expect(pure_core_utf8_constant_time_eq_v1([1, 2, 3], [1, 2, 3])).to_equal(true)
+        expect(pure_core_utf8_constant_time_eq_v1([1, 2, 3], [1, 2, 4])).to_equal(false)
+
+    it "enforces slab allocation bounds, ownership, refcount, pinning, and zero-leak teardown":
+        val arena0 = pure_core_arena_new_v1(PURE_MEM_OWNER_SIMPLE, 64).unwrap()
+        # Zero-sized alloc succeeds
+        val z_out = pure_core_arena_alloc_v1(arena0, 0, 8).unwrap()
+        expect(z_out.offset).to_equal(0)
+        # Invalid alignment rejected
+        expect(pure_core_arena_alloc_v1(z_out.arena, 16, 3).is_err()).to_equal(true)
+        # Aligned alloc
+        val a1 = pure_core_arena_alloc_v1(z_out.arena, 20, 16).unwrap()
+        expect(a1.offset).to_equal(0)
+        val a2 = pure_core_arena_alloc_v1(a1.arena, 16, 16).unwrap()
+        expect(a2.offset).to_equal(32)
+        # OOM rejected cleanly
+        expect(pure_core_arena_alloc_v1(a2.arena, 32, 1).is_err()).to_equal(true)
+
+        # Cross-owner free rejected
+        expect(pure_core_arena_free_v1(a2.arena, a1.handle, PURE_MEM_OWNER_C).unwrap_err()).to_contain("ERR_CROSS_OWNER_MISMATCH")
+
+        # Pin blocks free until unpinned
+        val pinned = pure_core_arena_pin_v1(a2.arena, a1.handle, PURE_MEM_OWNER_SIMPLE).unwrap()
+        expect(pure_core_arena_free_v1(pinned, a1.handle, PURE_MEM_OWNER_SIMPLE).unwrap_err()).to_contain("ERR_BLOCK_PINNED")
+        val unpinned = pure_core_arena_unpin_v1(pinned, a1.handle, PURE_MEM_OWNER_SIMPLE).unwrap()
+
+        # Retain/release refcount lifecycle
+        val retained = pure_core_arena_retain_v1(unpinned, a1.handle, PURE_MEM_OWNER_SIMPLE).unwrap()
+        val rel1 = pure_core_arena_release_v1(retained, a1.handle, PURE_MEM_OWNER_SIMPLE).unwrap()
+        expect(pure_core_arena_live_count_v1(rel1)).to_equal(3)
+        val rel2 = pure_core_arena_release_v1(rel1, a1.handle, PURE_MEM_OWNER_SIMPLE).unwrap()
+        expect(pure_core_arena_live_count_v1(rel2)).to_equal(2)
+
+        # Double-free rejected
+        expect(pure_core_arena_free_v1(rel2, a1.handle, PURE_MEM_OWNER_SIMPLE).unwrap_err()).to_contain("ERR_DOUBLE_FREE")
+
+        # Teardown fails while live blocks remain, then passes once all freed
+        expect(pure_core_arena_teardown_verify_v1(rel2).unwrap_err()).to_contain("ERR_MEMORY_LEAK")
+        val freed_z = pure_core_arena_free_v1(rel2, z_out.handle, PURE_MEM_OWNER_SIMPLE).unwrap()
+        val freed_all = pure_core_arena_free_v1(freed_z, a2.handle, PURE_MEM_OWNER_SIMPLE).unwrap()
+        expect(pure_core_arena_teardown_verify_v1(freed_all).unwrap()).to_equal(3)
+
+    it "distinguishes Ok(0)/Empty/Full/Closed channels, preserves park permits, and gates pending-IO teardown":
+        val ch0 = pure_core_channel_new_v1(2).unwrap()
+        val empty_r = pure_core_channel_try_recv_v1(ch0)
+        expect(pure_core_channel_status_name_v1(empty_r.status)).to_equal("empty")
+        expect(empty_r.has_value).to_equal(false)
+
+        # Send 0 payload and 99, then overflow -> Full
+        val s1 = pure_core_channel_try_send_v1(ch0, 0)
+        expect(pure_core_channel_status_name_v1(s1.status)).to_equal("ok")
+        val s2 = pure_core_channel_try_send_v1(s1.channel, 99)
+        expect(pure_core_channel_status_name_v1(s2.status)).to_equal("ok")
+        val s_full = pure_core_channel_try_send_v1(s2.channel, 100)
+        expect(pure_core_channel_status_name_v1(s_full.status)).to_equal("full")
+
+        # Close drains buffered items before returning Closed
+        val ch_closed = pure_core_channel_close_v1(s2.channel)
+        expect(pure_core_channel_status_name_v1(pure_core_channel_try_send_v1(ch_closed, 1).status)).to_equal("closed")
+        val r_zero = pure_core_channel_try_recv_v1(ch_closed)
+        expect(pure_core_channel_status_name_v1(r_zero.status)).to_equal("ok")
+        expect(r_zero.has_value).to_equal(true)
+        expect(r_zero.value).to_equal(0)
+        val r_next = pure_core_channel_try_recv_v1(r_zero.channel)
+        expect(r_next.value).to_equal(99)
+        val r_closed = pure_core_channel_try_recv_v1(r_next.channel)
+        expect(pure_core_channel_status_name_v1(r_closed.status)).to_equal("closed")
+        expect(r_closed.has_value).to_equal(false)
+
+        # Park/unpark permit (no lost wakeup)
+        val p0 = pure_core_park_permit_new_v1()
+        val p1 = pure_core_unpark_v1(p0)
+        expect(p1.permit_available).to_equal(true)
+        val p2 = pure_core_park_v1(p1)
+        expect(p2.parked).to_equal(false)
+        expect(p2.permit_available).to_equal(false)
+        expect(p2.wakeups).to_equal(1)
+
+        # Cancellation propagation and pending-IO teardown refusal
+        val parent = pure_core_cancel_scope_new_v1()
+        val child0 = pure_core_cancel_scope_new_v1()
+        val child_io = pure_core_io_begin_v1(child0).unwrap()
+        expect(pure_core_cancel_teardown_v1(child_io).unwrap_err()).to_contain("ERR_PENDING_IO_TEARDOWN")
+        val parent_cancelled = pure_core_cancel_request_v1(parent)
+        val child_cancelled = pure_core_cancel_propagate_v1(child_io, parent_cancelled)
+        expect(child_cancelled.cancelled).to_equal(true)
+        expect(pure_core_io_begin_v1(child_cancelled).is_err()).to_equal(true)
+        val child_aborted = pure_core_cancel_force_abort_io_v1(child_cancelled)
+        expect(child_aborted.aborted_io_count).to_equal(1)
+        expect(pure_core_cancel_teardown_v1(child_aborted).is_ok()).to_equal(true)
+
+    it "computes exact FNV-1a 64-bit hashes, keyed hashes, constant-time equality, and bounds-checked copies":
+        expect(pure_core_fnv1a_64_hex_v1([]).unwrap()).to_equal("cbf29ce484222325")
+        expect(pure_core_fnv1a_64_hex_v1([97]).unwrap()).to_equal("af63dc4c8601ec8c")
+        expect(pure_core_fnv1a_64_hex_v1([102, 111, 111, 98, 97, 114]).unwrap()).to_equal("85944171f73967e8")
+        expect(pure_core_fnv1a_64_v1([102, 111, 111, 98, 97, 114]).is_ok()).to_equal(true)
+
+        val kh1 = pure_core_keyed_hash64_v1(12345, 67890, [1, 2, 3]).unwrap()
+        val kh2 = pure_core_keyed_hash64_v1(12345, 67891, [1, 2, 3]).unwrap()
+        expect(kh1 == kh2).to_equal(false)
+
+        expect(pure_core_ct_slice_eq_v1([10, 20, 30], [10, 20, 30])).to_equal(true)
+        expect(pure_core_ct_slice_eq_v1([10, 20, 30], [10, 20, 31])).to_equal(false)
+
+        val copied = pure_core_bounds_checked_copy_v1([10, 20, 30, 40], 1, [0, 0, 0, 0], 1, 2).unwrap()
+        expect(pure_core_ct_slice_eq_v1(copied, [0, 20, 30, 0])).to_equal(true)
+        expect(pure_core_bounds_checked_copy_v1([10, 20], 1, [0, 0], 0, 2).unwrap_err()).to_equal(-34)
+
+    it "confirms M3 runtime families aarch64 hardware benchmark receipt records PASS":
+        val receipt = file_read("doc/08_tracking/evidence/m3_runtime_families_aarch64_2026-12-11.sdn")
+        expect(receipt).to_contain("schema: \"simple-perf-gate-receipt/v1\"")
+        expect(receipt).to_contain("verdict: PASS")
+        expect(receipt).to_contain("cand_rt_nm_u_count: 0")
+        expect(receipt).to_contain("cand_rt_reloc_count: 0")

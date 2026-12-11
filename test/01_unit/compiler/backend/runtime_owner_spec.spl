@@ -1,8 +1,8 @@
 use std.spec.*
 use compiler.backend.linker.coff.coff_runtime_owner.{runtime_owner_select_v1, runtime_owner_object_definitions_v1, runtime_owner_cede_archive_file_v1, runtime_owner_cede_archive_file_for_machine_v1, runtime_owner_write_bytes_v1}
-use compiler.backend.llvm_native_link_runtime_owner.{llvm_runtime_owner_compile_owner_v1, llvm_runtime_owner_coff_flavor_v1, llvm_runtime_owner_gnu_machine_v1, llvm_runtime_owner_c_archive_v1}
+use compiler.backend.llvm_native_link_runtime_owner.{llvm_runtime_owner_compile_owner_v1, llvm_runtime_owner_coff_flavor_v1, llvm_runtime_owner_gnu_machine_v1, llvm_runtime_owner_c_archive_v1, llvm_runtime_owner_mode_v2, llvm_runtime_owner_policy_resolved_archives_v2}
 use compiler.backend.llvm_native_link_runtime_owner_v2.{llvm_runtime_owner_resolve_family_v2, llvm_runtime_owner_ceded_symbols_v2}
-use std.nogc_sync_mut.io_runtime.{dir_create_all, file_read}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_read, file_write, file_delete, env_get, env_set}
 
 # Hand-built AMD64 COFF member in an ar archive (374 bytes):
 #   section 1 .text  COMDAT: rt_x (ceded) + alias_y at the same offset (kept)
@@ -152,5 +152,66 @@ describe "Runtime symbol owner switch":
     it "resolves verified pure-Simple runtime families and cedes symbols via v2 policy":
         val policy_sdn = file_read("config/policy/runtime_owner_policy_v1.sdn")
         expect(llvm_runtime_owner_resolve_family_v2("simple", policy_sdn, "pure_array").unwrap()).to_equal("simple")
+        expect(llvm_runtime_owner_resolve_family_v2("simple", policy_sdn, "pure_values").unwrap()).to_equal("simple")
+        expect(llvm_runtime_owner_resolve_family_v2("simple", policy_sdn, "pure_string_utf8").unwrap()).to_equal("simple")
+        expect(llvm_runtime_owner_resolve_family_v2("simple", policy_sdn, "pure_hash_crypto").unwrap()).to_equal("simple")
+        expect(llvm_runtime_owner_resolve_family_v2("simple", policy_sdn, "pure_concurrency_sync").unwrap()).to_equal("simple")
         expect(llvm_runtime_owner_ceded_symbols_v2(policy_sdn, "pure_array").unwrap().len()).to_equal(3)
         expect(llvm_runtime_owner_resolve_family_v2("simple", policy_sdn, "ownership_mem").is_err()).to_equal(true)
+
+    it "resolves family provider archives for hybrid and fails closed on unqualified simple or mixed ownership groups":
+        val prev_owner = env_get("SIMPLE_RUNTIME_OWNER") ?? ""
+        val prev_policy = env_get("SIMPLE_RUNTIME_OWNER_POLICY") ?? ""
+        val prev_dir = env_get("SIMPLE_RUNTIME_FAMILY_ARCHIVE_DIR") ?? ""
+        val prev_req = env_get("SIMPLE_RUNTIME_OWNER_REQUIRE_ARCHIVES") ?? ""
+
+        expect(llvm_runtime_owner_policy_resolved_archives_v2("c").unwrap().len()).to_equal(0)
+        expect(llvm_runtime_owner_policy_resolved_archives_v2("rust").unwrap().len()).to_equal(0)
+
+        env_set("SIMPLE_RUNTIME_OWNER", "hybrid")
+        env_set("SIMPLE_RUNTIME_OWNER_POLICY", "config/policy/runtime_owner_policy_v1.sdn")
+        env_set("SIMPLE_RUNTIME_FAMILY_ARCHIVE_DIR", "")
+        env_set("SIMPLE_RUNTIME_OWNER_REQUIRE_ARCHIVES", "")
+        expect(llvm_runtime_owner_mode_v2().unwrap()).to_equal("hybrid")
+        val hybrid_archives = llvm_runtime_owner_policy_resolved_archives_v2("hybrid").unwrap()
+        expect(hybrid_archives.len()).to_equal(1)
+        expect(hybrid_archives[0]).to_equal("libsimple_common.a")
+
+        # Require-archives fails closed when absent and succeeds when archive exists in archive dir
+        expect(dir_create_all("build/test_tmp/runtime_owner/archives")).to_equal(true)
+        val archive_stub = "build/test_tmp/runtime_owner/archives/libsimple_common.a"
+        val _del_before = file_delete(archive_stub)
+        env_set("SIMPLE_RUNTIME_FAMILY_ARCHIVE_DIR", "build/test_tmp/runtime_owner/archives")
+        env_set("SIMPLE_RUNTIME_OWNER_REQUIRE_ARCHIVES", "1")
+        expect(llvm_runtime_owner_policy_resolved_archives_v2("hybrid").unwrap_err()).to_contain("ERR_MISSING_FAMILY_ARCHIVE")
+        expect(file_write(archive_stub, "!<arch>\n")).to_equal(true)
+        val resolved_with_dir = llvm_runtime_owner_policy_resolved_archives_v2("hybrid").unwrap()
+        expect(resolved_with_dir.len()).to_equal(1)
+        expect(resolved_with_dir[0]).to_equal(archive_stub)
+
+        # Policy with C-owned families fails closed under owner=simple
+        expect(llvm_runtime_owner_policy_resolved_archives_v2("simple").unwrap_err()).to_contain("ERR_UNQUALIFIED_SIMPLE_OWNER_FAMILY")
+
+        # Mixed ownership group rejected in both hybrid and simple
+        val mixed_policy = "schema: \"simple-runtime-owner-policy/v1\"\nabi_gen: \"v1-legacy-rt\"\ndefault_owner: \"c\"\n\nfamilies |family_id, owner, abi_gen, provider_archive, receipt_sha256, ceded_symbols, ownership_group|\n    ownership_mem, simple, v1-legacy-rt, libsimple_common.a, 0968ca0f8ba3758a12111e1f10c2121c6ae282c2f1a5921e4c78fc5805995025, rt_alloc, ownership_mem\n    ownership_gc, c, v1-legacy-rt, libsimple_native_all.a, \"\", rt_gc_alloc, ownership_mem\n"
+        val mixed_path = "build/test_tmp/runtime_owner/mixed_group_policy.sdn"
+        expect(file_write(mixed_path, mixed_policy)).to_equal(true)
+        env_set("SIMPLE_RUNTIME_OWNER_POLICY", mixed_path)
+        expect(llvm_runtime_owner_policy_resolved_archives_v2("hybrid").unwrap_err()).to_contain("ERR_MIXED_OWNERSHIP_GROUP")
+
+        # Valid simple-only policy succeeds under owner=simple
+        val simple_only_policy = "schema: \"simple-runtime-owner-policy/v1\"\nabi_gen: \"v1-legacy-rt\"\ndefault_owner: \"simple\"\n\nfamilies |family_id, owner, abi_gen, provider_archive, receipt_sha256, ceded_symbols, ownership_group|\n    pure_array, simple, v1-legacy-rt, libsimple_common.a, 0968ca0f8ba3758a12111e1f10c2121c6ae282c2f1a5921e4c78fc5805995025, rt_array_len, none\n    pure_values, simple, v1-legacy-rt, libsimple_common.a, 0968ca0f8ba3758a12111e1f10c2121c6ae282c2f1a5921e4c78fc5805995025, rt_value_int, none\n"
+        val simple_path = "build/test_tmp/runtime_owner/simple_only_policy.sdn"
+        expect(file_write(simple_path, simple_only_policy)).to_equal(true)
+        env_set("SIMPLE_RUNTIME_OWNER", "simple")
+        env_set("SIMPLE_RUNTIME_OWNER_POLICY", simple_path)
+        expect(llvm_runtime_owner_mode_v2().unwrap()).to_equal("simple")
+        val simple_archives = llvm_runtime_owner_policy_resolved_archives_v2("simple").unwrap()
+        expect(simple_archives.len()).to_equal(1)
+        expect(simple_archives[0]).to_equal("build/test_tmp/runtime_owner/archives/libsimple_common.a")
+
+        env_set("SIMPLE_RUNTIME_OWNER", prev_owner)
+        env_set("SIMPLE_RUNTIME_OWNER_POLICY", prev_policy)
+        env_set("SIMPLE_RUNTIME_FAMILY_ARCHIVE_DIR", prev_dir)
+        env_set("SIMPLE_RUNTIME_OWNER_REQUIRE_ARCHIVES", prev_req)
+        val _del_after = file_delete(archive_stub)
