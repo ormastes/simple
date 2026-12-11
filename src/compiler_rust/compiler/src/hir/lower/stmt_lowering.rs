@@ -4685,10 +4685,18 @@ impl Lowerer {
         if self.known_fn_signature(target).is_none() {
             return Ok(());
         }
-        if self.known_fn_signature(value).is_some() {
+        // A named function is judged by its declared or lowered function
+        // type, as for a fn-typed argument (`global_fn_value_type`): one
+        // declared after the use is typed by its RESULT in `globals`, and
+        // one with no annotated result is judged by its body's result below.
+        let global_ty = match value.kind {
+            HirExprKind::Global(_) => self.global_fn_value_type(value),
+            _ => None,
+        };
+        if global_ty.is_some() || self.known_fn_signature(value).is_some() {
             let slot_ty = target.ty;
             let closure_sig = self.lambda_closure_signature(value, ctx);
-            let value_ty = closure_sig.unwrap_or(value.ty);
+            let value_ty = closure_sig.or(global_ty).unwrap_or(value.ty);
             let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
             self.reject_closure_early_return_mismatch(slot_ty, value, &format!("`{name}`"), ctx)?;
             if self.fn_types_equal(slot_ty, value_ty) {
@@ -4702,6 +4710,35 @@ impl Lowerer {
             // known to be a lambda closure: it may sit in a concretely typed
             // slot, and is bound to that signature from here on.
             let fills_open = self.fn_type_fills_open_position(slot_ty, value_ty);
+            // todo 1145: a named function with no annotated result (`fn mk(x:
+            // f64): x * 2.0`, typed `fn(f64) -> any`) is judged by the result
+            // its body produces, as when it is passed to a fn-typed parameter
+            // (`check_fn_value_call_args`). Its parameters must unify with the
+            // local's; a local whose own result is open takes it no more than
+            // any other concrete function (see above).
+            if let Some(symbol) = self.unannotated_fn_value_owner.get(&value_ty).cloned() {
+                let slot_ret = match self.module.types.get(slot_ty) {
+                    Some(HirType::Function { ret, .. }) => *ret,
+                    _ => TypeId::ANY,
+                };
+                let params_fit = !fills_open
+                    && !self.fn_position_is_open(slot_ret)
+                    && match self.open_fn_results(slot_ty, value_ty) {
+                        Some((s, v)) => self.fn_types_equal(s, v) || self.unify_fn_types(s, v).is_some(),
+                        None => false,
+                    };
+                if params_fit {
+                    if slot_ret != TypeId::VOID {
+                        let prefix = format!(
+                            "{} type mismatch: `{name}` holds a function `{}` but is assigned the function",
+                            super::error::LOWERING_TYPE_ERROR_TAG,
+                            self.signature_type_name(slot_ty)
+                        );
+                        self.judge_unannotated_fn_result(symbol, slot_ret, prefix)?;
+                    }
+                    return Ok(());
+                }
+            }
             let unifies = self.unify_fn_types(slot_ty, value_ty).is_some();
             if unifies && !fills_open && closure_sig.is_some() {
                 if let HirExprKind::Local(source) = value.kind {
@@ -4721,7 +4758,11 @@ impl Lowerer {
                 }
                 return Ok(());
             }
-            if !fills_open && closure_sig.is_some() && self.closure_literal_result_fits(slot_ty, value_ty) {
+            if !fills_open
+                && closure_sig.is_some()
+                && (self.closure_literal_result_fits(slot_ty, value_ty)
+                    || self.closure_open_array_result_fits(slot_ty, value_ty))
+            {
                 if let HirExprKind::Local(source) = value.kind {
                     ctx.fn_local_resolved_sigs.insert(source, slot_ty);
                 }

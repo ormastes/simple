@@ -157,7 +157,7 @@ impl Lowerer {
     /// registration), else the signature recorded at registration
     /// (`declared_function_value_types`) or import; `None` for anything else
     /// (a forward flatten-owned or generic function, a global value).
-    fn global_fn_value_type(&mut self, e: &HirExpr) -> Option<TypeId> {
+    pub(in crate::hir::lower) fn global_fn_value_type(&mut self, e: &HirExpr) -> Option<TypeId> {
         let HirExprKind::Global(symbol) = &e.kind else {
             return None;
         };
@@ -522,6 +522,31 @@ impl Lowerer {
         (vs == ss && vb <= sb) || (!vs && ss && vb < sb)
     }
 
+    /// Judge the body result of `symbol`, a named function with no annotated
+    /// result, against a fn-typed slot's result `slot_ret`: now when its body
+    /// is lowered, else once every body is (`judge_pending_fn_result_checks`).
+    /// `prefix` opens the E1003 message. Shared by a fn-typed argument
+    /// (`check_fn_value_call_args`) and a write into a fn-typed local
+    /// (`reject_scalar_into_function_local`, todo 1145).
+    pub(in crate::hir::lower) fn judge_unannotated_fn_result(
+        &mut self,
+        symbol: String,
+        slot_ret: TypeId,
+        prefix: String,
+    ) -> LowerResult<()> {
+        match self.unannotated_fn_results.get(&symbol).copied() {
+            Some(recorded) if !self.unannotated_result_fits(slot_ret, recorded) => Err(LowerError::Unsupported(format!(
+                "{prefix} `{symbol}`, whose body returns `{}`; a function value keeps one signature",
+                self.join_type_name(recorded.0)
+            ))),
+            Some(_) => Ok(()),
+            None => {
+                self.pending_fn_result_checks.push((symbol, slot_ret, prefix));
+                Ok(())
+            }
+        }
+    }
+
     /// Once every body is lowered: the fn-value argument result checks that
     /// named a function with no annotated result before its body was lowered.
     pub(crate) fn judge_pending_fn_result_checks(&mut self) -> LowerResult<()> {
@@ -597,9 +622,68 @@ impl Lowerer {
         }
     }
 
+    /// todo 1146: a lambda closure with an untyped parameter answering an
+    /// array of it (`\x: [x, x]`, typed `fn(any) -> [any; 2]`) against a
+    /// concrete slot (`fn(f64) -> [f64]`). The parameter is an open position
+    /// and takes the slot's type; an `any` array ELEMENT of the result is open
+    /// only as far as an open parameter explains it: it fits a slot element
+    /// that is the type some open parameter takes here (`f64`), and nothing
+    /// else (`[text]` stays a mismatch). Array sizes follow
+    /// `array_types_agree` (two given sizes must be equal). Closures only; the
+    /// caller binds the closure local to the slot's signature, so it keeps
+    /// that one signature from here on ("like Rust", todo 1110).
+    pub(crate) fn closure_open_array_result_fits(&mut self, slot_ty: TypeId, value_ty: TypeId) -> bool {
+        let (Some(HirType::Function { params: ps, ret: slot_ret }), Some(HirType::Function { params: pv, ret: value_ret })) =
+            (self.module.types.get(slot_ty).cloned(), self.module.types.get(value_ty).cloned())
+        else {
+            return false;
+        };
+        if ps.len() != pv.len() {
+            return false;
+        }
+        let taken: Vec<TypeId> = ps
+            .iter()
+            .zip(pv.iter())
+            .filter(|&(&s, &v)| self.fn_position_is_open(v) && !self.fn_position_is_open(s))
+            .map(|(&s, _)| s)
+            .collect();
+        if taken.is_empty() || !self.open_array_element_fits(slot_ret, value_ret, &taken) {
+            return false;
+        }
+        match self.open_fn_results(slot_ty, value_ty) {
+            Some((s, v)) => self.fn_types_equal(s, v) || self.unify_fn_types(s, v).is_some(),
+            None => false,
+        }
+    }
+
+    /// Whether array `value` fits array `slot` when an open (`any`) element
+    /// of `value` stands for one of the `taken` parameter types.
+    fn open_array_element_fits(&self, slot: TypeId, value: TypeId, taken: &[TypeId]) -> bool {
+        let (Some(HirType::Array { element: es, size: ss }), Some(HirType::Array { element: ev, size: sv })) =
+            (self.module.types.get(slot), self.module.types.get(value))
+        else {
+            return false;
+        };
+        if matches!((ss, sv), (Some(a), Some(b)) if a != b) {
+            return false;
+        }
+        let (es, ev) = (*es, *ev);
+        if self.fn_position_is_open(ev) {
+            return taken.iter().any(|&t| {
+                let mut visited = std::collections::HashSet::new();
+                t == es || self.hir_types_structurally_equal(t, es, &mut visited, 0)
+            });
+        }
+        let mut visited = std::collections::HashSet::new();
+        es == ev
+            || self.hir_types_structurally_equal(es, ev, &mut visited, 0)
+            || self.array_types_agree(es, ev)
+            || self.open_array_element_fits(es, ev, taken)
+    }
+
     /// `(slot, value)` with both results opened (ANY): only the parameters
     /// are judged by the caller, the result separately.
-    fn open_fn_results(&mut self, slot: TypeId, value: TypeId) -> Option<(TypeId, TypeId)> {
+    pub(in crate::hir::lower) fn open_fn_results(&mut self, slot: TypeId, value: TypeId) -> Option<(TypeId, TypeId)> {
         let (Some(HirType::Function { params: ps, .. }), Some(HirType::Function { params: pv, .. })) =
             (self.module.types.get(slot).cloned(), self.module.types.get(value).cloned())
         else {
@@ -706,16 +790,7 @@ impl Lowerer {
                             i + 1,
                             self.join_type_name(slot_ty)
                         );
-                        match self.unannotated_fn_results.get(&symbol).copied() {
-                            Some((result, literal, path_ints, tail_only)) if !self.unannotated_result_fits(slot_ret, (result, literal, path_ints, tail_only)) => {
-                                return Err(LowerError::Unsupported(format!(
-                                    "{prefix} `{symbol}`, whose body returns `{}`; a function value keeps one signature",
-                                    self.join_type_name(result)
-                                )));
-                            }
-                            Some(_) => {}
-                            None => self.pending_fn_result_checks.push((symbol, slot_ret, prefix)),
-                        }
+                        self.judge_unannotated_fn_result(symbol, slot_ret, prefix)?;
                     } else if !params_only {
                         if let (Some(_), HirExprKind::Local(source)) = (closure_sig, &arg.kind) {
                             if let Some(unified) = self.unify_fn_types(slot_ty, value_ty) {
@@ -732,7 +807,8 @@ impl Lowerer {
                 // the declared signature from here on, as on any other match.
                 if !params_only
                     && closure_sig.is_some()
-                    && self.closure_literal_result_fits(slot_ty, value_ty)
+                    && (self.closure_literal_result_fits(slot_ty, value_ty)
+                        || self.closure_open_array_result_fits(slot_ty, value_ty))
                 {
                     if let HirExprKind::Local(source) = &arg.kind {
                         let origin = ctx.canonical_fn_local(*source);

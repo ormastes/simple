@@ -599,12 +599,13 @@ impl Lowerer {
         if self.hir_types_structurally_equal(x, y, &mut visited, 0) {
             return true;
         }
-        self.fn_types_unify(x, y)
+        // The same array rule as `unify_fn_position` (todo 1140).
+        self.array_types_agree(x, y) || self.fn_types_unify(x, y)
     }
 
     /// A function type position an unannotated lambda left open (see
     /// `unify_fn_types`).
-    fn fn_position_is_open(&self, t: TypeId) -> bool {
+    pub(crate) fn fn_position_is_open(&self, t: TypeId) -> bool {
         matches!(self.module.types.get(t), Some(HirType::Any)) || self.suffix_guessed_return_types.contains(&t)
     }
 

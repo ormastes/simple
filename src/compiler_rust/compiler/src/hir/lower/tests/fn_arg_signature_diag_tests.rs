@@ -261,3 +261,104 @@ fn matching_lambda_early_returns_and_nested_lambdas_still_lower() {
         }
     }
 }
+
+fn lower_err(source: &str) -> String {
+    parse_and_lower(source).err().map(|e| e.to_string()).unwrap_or_default()
+}
+
+// Todo 1145: a named fn with no annotated result is judged by its body's
+// result when written into a typed function-valued local, as it already is
+// when passed to a fn-typed parameter (`check_fn_value_call_args`).
+#[test]
+fn unannotated_named_fn_assigns_to_typed_fn_local() {
+    let before = "fn mk(x: f64):\n    x * 2.0\n\nfn main() -> i64:\n    var g: fn(f64) -> f64 = \\x: x + 1.0\n    g = mk\n    0\n";
+    if let Err(e) = parse_and_lower(before) {
+        panic!("unannotated fn answering f64 must be assignable to fn(f64) -> f64: {e}");
+    }
+    let later = "fn main() -> i64:\n    var g: fn(f64) -> f64 = \\x: x + 1.0\n    g = mk\n    0\n\nfn mk(x: f64):\n    x * 2.0\n";
+    if let Err(e) = parse_and_lower(later) {
+        panic!("unannotated fn defined after the assignment must be assignable: {e}");
+    }
+    let array = "fn mk(x: f64):\n    [x, x]\n\nfn main() -> i64:\n    var g: fn(f64) -> [f64] = \\x: [x]\n    g = mk\n    0\n";
+    if let Err(e) = parse_and_lower(array) {
+        panic!("unannotated fn answering [x, x] must be assignable to fn(f64) -> [f64]: {e}");
+    }
+}
+
+#[test]
+fn unannotated_named_fn_of_another_signature_is_still_rejected() {
+    for (what, source) in [
+        (
+            "i64 result",
+            "fn mk(x: f64):\n    val n: i64 = 3\n    n\n\nfn main() -> i64:\n    var g: fn(f64) -> f64 = \\x: x + 1.0\n    g = mk\n    0\n",
+        ),
+        (
+            "i64 result, defined later",
+            "fn main() -> i64:\n    var g: fn(f64) -> f64 = \\x: x + 1.0\n    g = mk\n    0\n\nfn mk(x: f64):\n    val n: i64 = 3\n    n\n",
+        ),
+        (
+            "text result",
+            "fn mk(x: f64):\n    \"a\"\n\nfn main() -> i64:\n    var g: fn(f64) -> f64 = \\x: x + 1.0\n    g = mk\n    0\n",
+        ),
+        (
+            "i64 parameter",
+            "fn mk(x: i64):\n    2.0\n\nfn main() -> i64:\n    var g: fn(f64) -> f64 = \\x: x + 1.0\n    g = mk\n    0\n",
+        ),
+        (
+            "annotated i64 result",
+            "fn mk(x: f64) -> i64:\n    3\n\nfn main() -> i64:\n    var g: fn(f64) -> f64 = \\x: x + 1.0\n    g = mk\n    0\n",
+        ),
+        (
+            "[text] result",
+            "fn mk(x: f64):\n    [\"a\"]\n\nfn main() -> i64:\n    var g: fn(f64) -> [f64] = \\x: [x]\n    g = mk\n    0\n",
+        ),
+        (
+            "open local",
+            "fn mk(x: f64):\n    x * 2.0\n\nfn main() -> i64:\n    var g = \\x: x\n    g = mk\n    0\n",
+        ),
+        (
+            "array size",
+            "fn mk(x: f64):\n    [x, x]\n\nfn main() -> i64:\n    var g: fn(f64) -> [f64; 3] = \\x: [x, x, x]\n    g = mk\n    0\n",
+        ),
+    ] {
+        let err = lower_err(source);
+        assert!(err.contains("E1003"), "{what}: must stay E1003, got {err:?}");
+    }
+}
+
+// Todo 1146: an untyped lambda parameter is an open position, and so is an
+// array element it leaves `any`: `\x: [x, x]` bound to a local is
+// `fn(any) -> [any; 2]` and must unify with `fn(f64) -> [f64]` (the literal
+// passed directly already did). Like Rust, the local then keeps that one
+// signature.
+#[test]
+fn untyped_lambda_local_with_array_result_fits_typed_slot() {
+    let source = format!("{APPLY}\nfn main() -> i64:\n    val h = \\x: [x, x]\n    val r = apply(h, 2.0)\n    0\n");
+    if let Err(e) = parse_and_lower(&source) {
+        panic!("\\x: [x, x] local must fit fn(f64) -> [f64]: {e}");
+    }
+    let assigned = "fn main() -> i64:\n    val h = \\x: [x, x]\n    var g: fn(f64) -> [f64] = \\x: [x]\n    g = h\n    0\n";
+    if let Err(e) = parse_and_lower(assigned) {
+        panic!("\\x: [x, x] local must be assignable to fn(f64) -> [f64]: {e}");
+    }
+}
+
+#[test]
+fn untyped_lambda_local_with_array_result_keeps_one_signature() {
+    let nested = format!("{APPLY}\nfn main() -> i64:\n    val h = \\x: [[x]]\n    val r = apply(h, 2.0)\n    0\n");
+    assert!(lower_err(&nested).contains("E1003"), "[[any]] must not fit [f64]");
+    let text_elem = "fn apply(g: fn(f64) -> [text], x: f64) -> i64:\n    g(x).len()\n\nfn main() -> i64:\n    val h = \\x: [x, x]\n    val r = apply(h, 2.0)\n    0\n";
+    assert!(lower_err(text_elem).contains("E1003"), "[any] from an f64 parameter must not fit [text]");
+    let text_assign = "fn main() -> i64:\n    val h = \\x: [x, x]\n    var g: fn(f64) -> [text] = \\x: [\"a\"]\n    g = h\n    0\n";
+    assert!(lower_err(text_assign).contains("E1003"), "[any] from an f64 parameter must not be assigned to [text]");
+    let apply3 = "fn apply(g: fn(f64) -> [f64; 3], x: f64) -> f64:\n    g(x)[2]\n";
+    let short = format!("{apply3}\nfn main() -> i64:\n    val h = \\x: [x, x]\n    val r = apply(h, 2.0)\n    0\n");
+    assert!(lower_err(&short).contains("E1003"), "[any; 2] must not fit [f64; 3]");
+    let rebound = format!(
+        "{APPLY}\nfn apply_text(g: fn(text) -> [text], x: text) -> i64:\n    g(x).len()\n\nfn main() -> i64:\n    val h = \\x: [x, x]\n    val r = apply(h, 2.0)\n    val n = apply_text(h, \"a\")\n    0\n"
+    );
+    assert!(
+        lower_err(&rebound).contains("E1003"),
+        "h bound to fn(f64) -> [f64] must not then fit fn(text) -> [text]"
+    );
+}
