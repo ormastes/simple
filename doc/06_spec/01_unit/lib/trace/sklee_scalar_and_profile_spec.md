@@ -1,7 +1,7 @@
 # SKLEE Strict_v1 Profile, Scalar `bucket_boundary` Oracle & Engine Hygiene
 
 - **Source Spec:** [sklee_scalar_and_profile_spec.spl](../../../../test/01_unit/lib/trace/sklee_scalar_and_profile_spec.spl)
-- **Source Hash (SHA-256):** `5eb6429edb40345b94414c16ea901ef88d62a077753e295f0fd853337edebac9`
+- **Source Hash (SHA-256):** `394223092ab7cada5223dfb76afb3118e33f512781f14699b573ce727eecb085`
 - **Status:** Active
 
 ## Purpose & Audience
@@ -53,4 +53,4 @@ col_avoid=1|prefix=2|stale=1|quar=1
 
 ## Generation History
 
-- Generated and verified against SHA-256 `5eb6429edb40345b94414c16ea901ef88d62a077753e295f0fd853337edebac9` on 2026-12-11.
+- Generated and verified against SHA-256 `394223092ab7cada5223dfb76afb3118e33f512781f14699b573ce727eecb085` on 2026-12-11.

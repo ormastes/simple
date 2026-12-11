@@ -80,42 +80,58 @@
 | Global `ExecIR` disable in `mir_interpreter.spl` skews prepared/selective cost measurements (`S28`) | High | False perf regression | Replace global `not self.strict_mode` guard with per-entry `SpyInterpPlanSnapshotV1` check and report active engine per executed function. |
 | Sanitizer runtime hooks recursively instrument themselves under `--xray` / `--spy` | Medium | Stack overflow / hang | Add `*.sanitizer.*` and `common.rt_base.checked_ops*` to `XRAY_NEVER_MODULE_PREFIXES` and verify with `S30` reentrancy fixture. |
 
-## 5. Landing Status on `release/1.0.0` (2026-12-11 review)
+## 5. Landing Status on `release/1.0.0` (2026-12-11)
 
-The pre-landing review of this lane changed what `WP-1A` delivers. Read this
+Landed in three steps: PR #16023 (lane, with the cooperative facades restored
+to their release content), PR #16046 (compile fix and an unused module), and
+the WP-1A follow-up that carries the rows marked "follow-up" below. Read this
 section before treating any row above as done.
 
 | Item | State | Detail |
 |---|---|---|
-| **SPY-C2 / WP-1A pack inversion** | **OPEN — deferred** | The first implementation moved the sanitizer and `mem_tracker` implementations into `nogc_async_mut` and rewrote the cooperative facades. That changed public signatures (`tsan_lock_acquire`, `msan_check_init`, `msan_check_overlap`), dropped TSan lock-order detection, changed reset and severity semantics, and left 35 stale rows in `private_import_baseline.txt`. Eighteen pre-existing specs pin the old surface. The landed change keeps the `release/1.0.0` facades and tier layout, so the `nogc_async_mut -> nogc_sync_mut` re-export edge is still present. |
-| **SPY-C3 UBSan defects** | Landed | `UBSAN_MIN_I64`, `I64_MIN / -1`, `ubsan_shl_i64` and post-event overflow, over `checked_ops_v1`. The implementation stays at `nogc_sync_mut/sanitizer/ubsan/mod.spl`. |
-| **SPY-C3 ASan / LSan defects** | **OPEN — deferred with WP-1A** | First-match `asan_find_index`, overflowing `offset + access_size`, and LSan's own refcount. The cooperative `asan`/`lsan` facades are unchanged from `release/1.0.0`. |
-| **LSan in `san_enable_all` / `san_disable_all`** | Landed | All three root facades. |
-| **Refcounted tracker lease** | Landed | `nogc_async_mut/mem_tracker/lease_v1.spl`; `mem_enable`/`mem_disable` hold the `manual_default` lease. `mem_tracker` otherwise keeps its base implementation. |
-| **WP-1D history engines, object directory** | Landed as additive `_v1` modules | Not wired into the cooperative facades. |
+| **SPY-C2 / WP-1A pack inversion** | Landed (follow-up) | The cooperative sanitizer and `mem_tracker` implementations moved verbatim into `nogc_async_mut`; `nogc_sync_mut` is re-export facades. No `nogc_async_mut -> nogc_sync_mut` reference remains in those packages. Public signatures and behaviour are unchanged; the 17 legacy cooperative specs were executed before and after the move and pass. The first attempt (rewritten facades with different signatures) was not landed. |
+| **SPY-C3 UBSan defects** | Landed (#16023) | `UBSAN_MIN_I64`, `I64_MIN / -1`, `ubsan_shl_i64`, post-event overflow, over `checked_ops_v1`. |
+| **SPY-C3 ASan defects** | Landed (follow-up) | Newest-record lookup for a reused allocation id; bounds check that never forms `offset + size`. `asan_reuse_and_bounds_spec.spl` was observed failing (0 of 2) before the fix and passing (2 of 2) after. |
+| **SPY-C3 LSan refcount** | Landed (follow-up) | `lsan_enable`/`lsan_disable` hold their own `lsan` tracker lease. Exercised natively by the qualification probe; its interpreter scenario is blocked (see below). |
+| **LSan in `san_enable_all` / `san_disable_all`** | Landed (#16023) | All root facades. |
+| **Refcounted tracker lease** | Landed (#16023) | `nogc_async_mut/mem_tracker/lease_v1.spl`. |
+| **WP-1D history engines, object directory** | Landed as additive `_v1` modules | Not wired into the cooperative facades. Object-directory rollover no longer rekeys onto a live explicit slot. |
+| **SKLEE pool fixture analysis** | Landed (follow-up) | `sklee_analyze_pool_fixture_v1` runs both input choices through `check_object_generation_v1` and reports what that check rejects. It still analyses the built-in pool model only; profile-driven analysis is `sklee_engine_v1`. |
+| **Interpreter module guard** | Landed (follow-up) | `MirInterpreter.set_spy_plan_v1(plan, module_name)` and the selection guard now receive the module name. A scenario that constructs two interpreters fails when the argument is reverted to `""`. |
+| **Leak-dump parser** | Landed (follow-up) | `parse_leak_dump` skips rows whose id or size is not an integer instead of recording 0. `stage4_mem_tracker_parse_contract.spl` exited 71 on `release/1.0.0`; it exits 30 (success) now, natively and under the seed. |
+| **Sync-tier facades** | Verified (follow-up) | `sync_facade_forwarding_spec.spl` and a native entry drive the cooperative API through `std.nogc_sync_mut.*` and show it shares state with the async path. |
 
-**Resume precondition for WP-1A:** a runner on the working host that executes the
-legacy cooperative specs (`test/01_unit/lib/{nogc_async_mut,gc_async_mut,gc_sync_mut}/sanitizer/*/*_facade_spec.spl`,
-`test/01_unit/lib/sanitizer/sanitizer_spec.spl`, `test/01_unit/memleak/alloc_listener_spec.spl`),
-so "legacy cooperative API specs green" can be observed rather than asserted.
-The inversion must move the implementations verbatim, update the source-guard
-specs that pin `nogc_sync_mut` paths, and remove the stale private-import rows
-by hand. The first implementation is preserved locally at
-`refs/tmp/spy-wp1a-inversion` (`c2e38289b47`) as a reference, not as a base to
-merge.
+Executed-spec state after the follow-up (Rust seed runner, interpreter mode;
+the pure-Simple CLI is not deployed on the working host):
 
-Also open, found by the same review:
+- 17 legacy cooperative sanitizer / `mem_tracker` specs: pass.
+- 14 lane specs (12 original, the ASan regression spec and the sync-facade spec): 12 pass in full.
+- **Blocked, 2 scenarios:** "keeps LSan included in san_enable_all and isolates
+  overlapping consumer leases" (`sanitizer_facade_lease_spec.spl`) and "returns
+  lease counters to zero steady state after 1,000 sequential sessions"
+  (`spy_broker_and_evidence_recovery_spec.spl`). The seed interpreter registers
+  no `spl_memtrack_*` extern
+  (`doc/08_tracking/bug/seed_interp_memtrack_externs_unregistered_2026-12-11.md`).
+  The same lease flow passes natively in `spy_native_qual_probe`. Resume: run
+  both specs on a runner whose interpreter registers those externs.
+- `leak_check_owner_imports_spec.spl` fails one scenario on `release/1.0.0`
+  independently of this lane (neither the spec nor `90.tools/leak_check` is
+  touched by it).
 
-- `spy sklee run` without a profile and `spy demo-joint` call
-  `sklee_analyze_pool_fixture_v1`, which returns a fixed witness
-  (`expected_generation: 1`, `observed_generation: 2`). Those numbers are
-  fixture constants, not analysis output.
-- `mir_interpreter.spl` passes an empty module name to
-  `spy_interp_fn_selected_v1`, so the never-checked-module and `module_filter`
-  guards cannot fire, and `set_spy_plan_v1` has no production caller.
+Still open:
+
+- `set_spy_plan_v1` has no production caller: no Spy session launches the MIR
+  interpreter with a plan yet, so interpreter-side selection is reachable only
+  from specs.
 - `spy_broker_endpoint_v1`, `sanitize_attrs_v1`, `checked_native_pilot_v1`,
   `spy_variant_switch_v1` and `lsan_reachability_v1` are imported only by specs
-  and probes. (`highly_dynloadable_session_v1` had no importer and was removed.)
+  and probes.
+- The 12 original spec manuals under `doc/06_spec` are authored documents bound
+  to their spec by source hash, not docgen output. The seed's docgen works but
+  is not the canonical generator and scores 94–97 with `sspec_maintain`.
+- Review notes without a reproducing spec yet: `tsan_fasttrack_v1.spl` clock
+  snapshot aliasing; `checked_ops_v1.spl` lanes at index 64 and above;
+  `core_engine_v1.spl` shadow cost not refunded on free.
 
 ## Qualification Evidence
 

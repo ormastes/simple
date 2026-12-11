@@ -1,7 +1,7 @@
 # Selective Interpreter ExecIR Routing, 8-Slot Hot-Swap Pins & GPU Fences
 
 - **Source Spec:** [spy_interp_and_loader_switch_spec.spl](../../../../test/02_integration/compiler/interp/spy_interp_and_loader_switch_spec.spl)
-- **Source Hash (SHA-256):** `fc55fae0255a92eef4bdba2353f1dc7d498e1bc14e2b6885cd89c0ec6373cc85`
+- **Source Hash (SHA-256):** `1709843189635a4f6e28709b008b8fb620e533566df3074d10a7b196f58ac188`
 - **Status:** Active
 
 ## Purpose & Audience
@@ -51,4 +51,4 @@ gpu_premature_recycle=true; gpu_no_device_unsupported=true
 
 ## Generation History
 
-- Generated and verified against SHA-256 `fc55fae0255a92eef4bdba2353f1dc7d498e1bc14e2b6885cd89c0ec6373cc85` on 2026-12-11.
+- Generated and verified against SHA-256 `1709843189635a4f6e28709b008b8fb620e533566df3074d10a7b196f58ac188` on 2026-12-11.

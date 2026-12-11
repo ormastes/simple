@@ -9,7 +9,7 @@ use std.common.rt_base.semantic_origin_v1.{
     SemanticOriginV1, BuildCheckManifestV1, ExecutionSelectorV1,
     mir_check_op_kind_name_v1
 }
-use std.common.rt_base.checked_ops_v1.{fnv1a_hash64_text_v1}
+use std.common.rt_base.checked_ops_v1.{fnv1a_hash64_text_v1, check_object_generation_v1}
 use std.common.trace.observer_site_plan_map_v1.{SITE_PLAN_MAP_MAX_SITES_V1}
 use std.common.trace.sanitizer_profile_v1.{
     SanitizerProfileV1, SanitizerFamilyV1, CoveragePolicyV1, ProfileRunModeV1,
@@ -150,7 +150,7 @@ pub struct SpyIdempotencyEntryV1:
     request_digest: u64
     receipt: SpyActivationReceiptV1
 
-pub struct SpySessionControllerV1:
+pub class SpySessionControllerV1:
     session_id: text
     kind: SpySessionKindV1
     target_incarnation: u64
@@ -561,26 +561,52 @@ pub fn sklee_analyze_pool_fixture_v1(
     entry_fn: text,
     budget_paths: i64
 ) -> (SpySymbolicWitnessV1?, SpyFindingV1?, SpyVerdictV1):
-    # Offline Boolean input-domain analysis for Report 0 joint pool fixture (2 concrete choices).
+    # Offline Boolean input-domain analysis of the Report 0 joint pool fixture (2 concrete choices).
+    # Scope: this analyses the built-in pool model only; profile-driven analysis is sklee_engine_v1.
     if budget_paths < 2:
         val v_inc = spy_evaluate_verdict_v1(
             0, 0, false, SpyExecutionStatusV1.BudgetExhausted,
             0, 0, false, false, false, false, 0, false
         )
         return (None, None, v_inc)
+    # Pool model of the fixture: the slot was allocated (generation 1), freed, and
+    # allocated again (generation 2). The one symbolic input is which handle the
+    # reader holds. Both choices are run through the real generation check; the
+    # witness is whatever that check rejects.
+    val slot_generation: i64 = 2
+    var explored: i64 = 0
+    var found = false
+    var stale_choice_old = false
+    var exp_gen: i64 = 0
+    var obs_gen: i64 = 0
+    for choose_old in [true, false]:
+        explored = explored + 1
+        val handle_generation: i64 = if choose_old: 1 else: slot_generation
+        val outcome = check_object_generation_v1(handle_generation as u64, slot_generation as u64, true, true)
+        if not outcome.ok and not found:
+            found = true
+            stale_choice_old = choose_old
+            exp_gen = outcome.expected_generation as i64
+            obs_gen = outcome.actual_generation as i64
+    if not found:
+        val v_clean = spy_evaluate_verdict_v1(
+            0, 0, false, SpyExecutionStatusV1.Completed,
+            0, 0, false, false, false, false, 0, true
+        )
+        return (None, None, v_clean)
     val witness = SpySymbolicWitnessV1(
         witness_id: "wit-{analysis_id}-01",
         analysis_id: analysis_id,
         build_id: build_id,
         entry_function: entry_fn,
-        choose_old_handle: true,
+        choose_old_handle: stale_choice_old,
         property_id: "POOL-STALE-HANDLE-01",
-        expected_generation: 1,
-        observed_generation: 2,
-        explored_paths: 2,
+        expected_generation: exp_gen as u64,
+        observed_generation: obs_gen as u64,
+        explored_paths: explored,
         budget_paths: budget_paths,
         domain_complete: true,
-        digest: fnv1a_hash64_text_v1("{analysis_id}|{build_id.digest}|{entry_fn}|choose_old=true")
+        digest: fnv1a_hash64_text_v1("{analysis_id}|{build_id.digest}|{entry_fn}|choose_old={stale_choice_old}")
     )
     val origin = SemanticOriginV1(
         build_id: build_id,
@@ -609,8 +635,8 @@ pub fn sklee_analyze_pool_fixture_v1(
         actual_site: None,
         runtime_epoch: None,
         context_id: 1,
-        expected_generation: Some(1),
-        observed_generation: Some(2),
+        expected_generation: Some(exp_gen),
+        observed_generation: Some(obs_gen),
         failing_offset: Some(0),
         failing_width: Some(8),
         failing_lane: None,

@@ -18,6 +18,7 @@ use std.common.rt_base.semantic_origin_v1.{
     BuildCheckManifestV1
 }
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
+use compiler.interp.mir_interpreter.{MirInterpreter}
 use compiler.interp.spy_checked_dispatch_v1.{
     InterpEngineRouteV1, spy_interp_plan_new_v1, spy_interp_plan_disable_v1,
     spy_interp_plan_reenable_v1, spy_interp_select_route_v1,
@@ -44,12 +45,33 @@ describe("Selective interpreter ExecIR routing, 8-slot hot-swap pins, and GPU fe
         val off_route = spy_interp_select_route_v1(true, false, Some(disabled), "tests.pool_reuse", "stale_read")
         val reenabled = spy_interp_plan_reenable_v1(disabled, 2)
         val on_again = spy_interp_select_route_v1(true, false, Some(reenabled), "tests.pool_reuse", "stale_read")
+        val never_route = spy_interp_select_route_v1(true, false, Some(plan), "common.rt_base.checked_ops_v1", "stale_read")
+        val foreign_route = spy_interp_select_route_v1(true, false, Some(plan), "tests.other_module", "stale_read")
         val capture_route = "ep1={reenabled.activation_epoch}|pre_attach={reenabled.pre_attach_unknown}"
         expect(sel_route == InterpEngineRouteV1.CheckedTreeWalk).to_equal(true)
         expect(sibling_route == InterpEngineRouteV1.ExecIrFastPath).to_equal(true)
         expect(off_route == InterpEngineRouteV1.ExecIrFastPath).to_equal(true)
         expect(on_again == InterpEngineRouteV1.CheckedTreeWalk).to_equal(true)
+        expect(never_route == InterpEngineRouteV1.ExecIrFastPath).to_equal(true)
+        expect(foreign_route == InterpEngineRouteV1.ExecIrFastPath).to_equal(true)
         expect(capture_route).to_contain("ep1=2")
+
+    it "applies the owning module to the interpreter's own route decision and rejects a never-checked module (negative case)":
+        # @req REQ-SAN-006
+        step("Attach one unfiltered plan to two interpreters that own different modules")
+        val open_plan = spy_interp_plan_new_v1("interp-02", 1, "", ["stale_read"], [SanitizerFamilyV1.Address], true, 16)
+        var owner_selected = MirInterpreter.create()
+        owner_selected.execir_enabled = true
+        owner_selected.set_spy_plan_v1(Some(open_plan), "tests.pool_reuse")
+        var owner_never = MirInterpreter.create()
+        owner_never.execir_enabled = true
+        owner_never.set_spy_plan_v1(Some(open_plan), "common.rt_base.checked_ops_v1")
+        # @capture: evidence_manifest("interp_owner_module_route") -> spy_interp_and_loader_switch_spec.evidence.sdn
+        step("Ask each interpreter how it routes the selected function")
+        val selected_route = owner_selected.spy_route_for_fn_v1("stale_read")
+        val never_owner_route = owner_never.spy_route_for_fn_v1("stale_read")
+        expect(selected_route == InterpEngineRouteV1.CheckedTreeWalk).to_equal(true)
+        expect(never_owner_route == InterpEngineRouteV1.ExecIrFastPath).to_equal(true)
 
     # @fold Secondary and adverse verification
     it "enforces 8-slot hot-swap pin capacity SMF-E-HOTSWAP-FULL and stale manifest refusal (negative boundary cases)":
