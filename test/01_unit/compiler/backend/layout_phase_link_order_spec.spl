@@ -1,0 +1,163 @@
+"""`@layout(phase=...)` reaches the link inputs on the pure-Simple LLVM lane.
+
+Bug: doc/08_tracking/bug/native_cli_ignores_layout_phase_2026-12-11.md.
+Unit half: the attribute parser, the MIR threading and the order + alignment
+of `define` lines the pure-Simple LLVM emitter hands to llc/the linker. A
+single object keeps its `.text` in definition order and every linker keeps
+intra-section order, so this is the order of the linked binary. The ELF half
+(`compile --native --no-strip --layout-optimize`, `nm -n`) is pending a
+self-hosted binary: the deployed `bin/simple` is the Rust seed, whose
+`compile` is Rust code that never runs this lane.
+"""
+# @req REQ-SSPEC-UNIT
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{env_get, env_set}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.common.attributes.{parse_function_attrs}
+use compiler.backend.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+
+fn phase_fn(name: text, id: i64, phase: LayoutPhase?) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: id), name: name,
+        signature: MirSignature(params: [], return_type: MirType.unit(), is_variadic: false),
+        locals: [],
+        blocks: [MirBlock(id: BlockId.entry(), label: Some("entry"), instructions: [],
+            terminator: MirTerminator.Ret(None))],
+        entry_block: BlockId.entry(), span: Span.empty(), generic_params: [],
+        is_generic_template: false, specialization_of: None, type_bindings: {},
+        layout_phase: phase, is_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_export_c: false, export_name: "")
+
+fn module_of(functions: [MirFunction]) -> MirModule:
+    var map: Dict<SymbolId, MirFunction> = {}
+    for f in functions:
+        map[f.symbol] = f
+    MirModule(name: "layout.phase.link", functions: map, statics: {}, constants: {}, types: {})
+
+fn ir_with(functions: [MirFunction], layout_optimize: bool) -> text:
+    val saved = env_get("SIMPLE_LAYOUT_OPTIMIZE") ?? ""
+    env_set("SIMPLE_LAYOUT_OPTIMIZE", if layout_optimize: "1" else: "")
+    val ir = MirToLlvm.create("layout.phase.link", CodegenTarget.X86_64, None).translate_module(module_of(functions))
+    env_set("SIMPLE_LAYOUT_OPTIMIZE", saved)
+    ir
+
+fn define_index(ir: text, name: text) -> i64:
+    """Line index of the `define` of `name`, -1 when absent."""
+    val lines = ir.split("\n")
+    var i: i64 = 0
+    while i < lines.len():
+        if lines[i].starts_with("define") and lines[i].contains(name + "("):
+            return i
+        i = i + 1
+    -1
+
+fn define_line(ir: text, name: text) -> text:
+    val idx = define_index(ir, name)
+    if idx < 0:
+        return ""
+    ir.split("\n")[idx]
+
+# Neutral names: none matches the solver's name heuristics, and the cold one
+# sorts FIRST by name, so a green order can only come from the attribute.
+fn explicit_phase_functions() -> [MirFunction]:
+    [phase_fn("alpha_rare", 1, Some(LayoutPhase.Cold)),
+     phase_fn("beta_boot", 2, Some(LayoutPhase.Startup)),
+     phase_fn("delta_rare", 3, Some(LayoutPhase.Cold)),
+     phase_fn("gamma_loop", 4, None)]
+
+fn source_ir(layout_optimize: bool) -> text:
+    """Source -> frontend -> HIR -> MIR -> LLVM IR, the pure-Simple lane."""
+    val src = "@layout(phase=\"cold\")\nfn alpha_rare() -> i64:\n    7\n@layout(phase=\"startup\")\nfn beta_boot() -> i64:\n    5\nfn main() -> i64:\n    beta_boot() + alpha_rare()\n"
+    val ast = parse_full_frontend(src, "layout_src.spl", "layout_src", Logger(level: 0))
+    var hl = HirLowering.with_filename("layout_src.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = ml.lower_module(hir)
+    val saved = env_get("SIMPLE_LAYOUT_OPTIMIZE") ?? ""
+    env_set("SIMPLE_LAYOUT_OPTIMIZE", if layout_optimize: "1" else: "")
+    val ir = MirToLlvm.create("layout_src", CodegenTarget.X86_64, None).translate_module(mir)
+    env_set("SIMPLE_LAYOUT_OPTIMIZE", saved)
+    ir
+
+describe "@layout(phase=...) attribute parsing":
+    it "threads the phase through FunctionAttr":
+        step("threads the phase through FunctionAttr")
+        val module = parse_and_build_module("@layout(phase=\"cold\")\nfn rare():\n    pass\n", "layout_phase_attr.spl")
+        val fa = parse_function_attrs(module.functions["rare"].attributes)
+        expect(fa.layout_phase).to_equal("cold")
+        expect(fa.placement_error).to_equal("")
+        val boot = parse_and_build_module("@layout(phase=\"startup\")\nfn boot():\n    pass\n", "layout_phase_boot.spl")
+        expect(parse_function_attrs(boot.functions["boot"].attributes).layout_phase).to_equal("startup")
+
+    it "rejects an unknown phase with E-LAYOUT-PHASE":
+        step("rejects an unknown phase with E-LAYOUT-PHASE")
+        val bad = parse_and_build_module("@layout(phase=\"lukewarm\")\nfn f():\n    pass\n", "layout_phase_bad.spl")
+        val fa = parse_function_attrs(bad.functions["f"].attributes)
+        expect(fa.layout_phase).to_equal("")
+        expect(fa.placement_error).to_contain("E-LAYOUT-PHASE")
+
+describe "layout plan in the LLVM link inputs (pure-Simple backend)":
+    it "defines startup functions before steady before cold":
+        step("defines startup functions before steady before cold")
+        val ir = ir_with(explicit_phase_functions(), false)
+        val boot = define_index(ir, "beta_boot")
+        val steady = define_index(ir, "gamma_loop")
+        val cold = define_index(ir, "alpha_rare")
+        expect(boot >= 0).to_be(true)
+        expect(steady >= 0).to_be(true)
+        expect(cold >= 0).to_be(true)
+        expect(boot < steady).to_be(true)
+        expect(steady < cold).to_be(true)
+        expect(define_index(ir, "delta_rare") > steady).to_be(true)
+        expect(ir).to_not_contain(" align 4096")
+
+    it "page-aligns the first function of each phase group under --layout-optimize":
+        step("page-aligns the first function of each phase group under --layout-optimize")
+        val ir = ir_with(explicit_phase_functions(), true)
+        expect(define_line(ir, "beta_boot")).to_contain(" align 4096")
+        expect(define_line(ir, "gamma_loop")).to_contain(" align 4096")
+        val cold_a = define_index(ir, "alpha_rare")
+        val cold_d = define_index(ir, "delta_rare")
+        val first_cold = if cold_a < cold_d: "alpha_rare" else: "delta_rare"
+        val second_cold = if cold_a < cold_d: "delta_rare" else: "alpha_rare"
+        expect(define_line(ir, first_cold)).to_contain(" align 4096")
+        expect(define_line(ir, second_cold)).to_not_contain(" align 4096")
+
+    it "keeps the name-sorted order when nothing asks for layout":
+        step("keeps the name-sorted order when nothing asks for layout")
+        # Heuristic-phase names whose name order is the reverse of the plan
+        # order: without @layout and without --layout-optimize nothing moves.
+        val ir = ir_with([phase_fn("error_y", 1, None), phase_fn("init_x", 2, None)], false)
+        expect(define_index(ir, "error_y") < define_index(ir, "init_x")).to_be(true)
+        expect(ir).to_not_contain(" align 4096")
+
+describe "@layout(phase=...) from source to the LLVM link inputs":
+    it "lowers the source attribute into the definition order":
+        step("lowers the source attribute into the definition order")
+        val ir = source_ir(false)
+        val boot = define_index(ir, "beta_boot")
+        val cold = define_index(ir, "alpha_rare")
+        expect(boot >= 0).to_be(true)
+        expect(cold >= 0).to_be(true)
+        expect(boot < cold).to_be(true)
+        expect(ir).to_not_contain(" align 4096")
+
+    it "page-aligns the startup and cold groups under --layout-optimize":
+        step("page-aligns the startup and cold groups under --layout-optimize")
+        val ir = source_ir(true)
+        expect(define_line(ir, "beta_boot")).to_contain(" align 4096")
+        expect(define_line(ir, "alpha_rare")).to_contain(" align 4096")

@@ -599,3 +599,17 @@ The coordinator is single-threaded and no-GC: per-poll garbage outside a transie
 - Profile a coordinator with an `LD_PRELOAD` heap shim that `unsetenv`s `LD_PRELOAD` (and its own knobs) in its constructor; otherwise the HIR pool refuses the environment and the coordinator under test never runs the pool.
 - `/usr/bin/time -v` max RSS on a native-build is the largest reaped descendant (a HIR worker), not the coordinator; read the coordinator from a per-pid sampler or its own `coordinator peak ... kB` line.
 - Record: `doc/08_tracking/bug/hir_pool_coordinator_unscoped_poll_growth_2026-12-08.md`.
+
+## Code layout phases reach the LLVM link order (2026-12-12)
+
+`@layout(phase=...)` used to stop in the parser (not in
+`parser_pending_asm_placement`), so `MirFunction.layout_phase` was always
+`None`. Now: parser -> bridge -> `FunctionAttr.layout_phase` ->
+`MirFunction.layout_phase`; the LLVM emitter defines functions in
+`layout_link_order` (solver phase groups) and `compile --layout-optimize`
+(`SIMPLE_LAYOUT_OPTIMIZE=1`) adds `align 4096` to each group's first
+`define`. Identity when neither is present. Traps: a fixture named
+`init_*` / `error_*` goes green from the solver's name heuristics without the
+attribute; a tiny startup fn is inlined away in the seed ELF. The deployed seed
+never runs this lane, so the ELF check is pending a self-hosted binary:
+`doc/08_tracking/bug/native_cli_ignores_layout_phase_2026-12-11.md`.

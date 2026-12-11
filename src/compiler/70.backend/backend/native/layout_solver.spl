@@ -405,3 +405,51 @@ fn format_phase(phase: LayoutPhase) -> text:
 
 export LayoutPlan, LayoutGroup, LayoutFunctionInfo, HotnessProfile
 export solve_layout, format_layout_plan
+
+# ============================================================================
+# Link Order (LLVM lane)
+# ============================================================================
+
+# reason: pad_pages mirrors the on/off --layout-optimize switch for the one LLVM caller
+@allow(primitive_api)
+pub fn layout_link_order(module: MirModule, funcs: [MirFunction], pad_pages: bool) -> [MirFunction]:
+    """Definition order handed to the link: the solver's phase groups
+    (startup, first_frame, steady, cold). One object keeps `.text` in
+    definition order and linkers keep intra-section order, so this is the
+    order within that object's slice of the linked binary (per module, not
+    program-wide). Identity unless a function carries an
+    explicit @layout phase or `pad_pages` (--layout-optimize) asks for it, so
+    ordinary builds are unchanged. With `pad_pages` the first function of each
+    non-empty group is aligned to a 4 KiB page: the padding between groups."""
+    var requested = pad_pages
+    for f in funcs:
+        if f.layout_phase.is_some():
+            requested = true
+    if not requested:
+        return funcs
+    var index_by_name: Dict<text, i64> = {}
+    var i: i64 = 0
+    while i < funcs.len():
+        if not index_by_name.has(funcs[i].name):
+            index_by_name[funcs[i].name] = i
+        i = i + 1
+    var placed: Dict<i64, bool> = {}
+    var ordered: [MirFunction] = []
+    for group in solve_layout(module, None).groups:
+        var first = true
+        for info in group.functions:
+            if index_by_name.has(info.name):
+                val idx = index_by_name[info.name]
+                if not placed.has(idx):
+                    placed[idx] = true
+                    var f = funcs[idx]
+                    if pad_pages and first and f.align < 4096:
+                        f.align = 4096
+                    first = false
+                    ordered.push(f)
+    i = 0
+    while i < funcs.len():
+        if not placed.has(i):
+            ordered.push(funcs[i])
+        i = i + 1
+    ordered

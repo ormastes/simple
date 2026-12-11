@@ -1,6 +1,6 @@
 # Native CLI compile ignores `@layout(phase=...)` and `--layout-optimize` (2026-12-11)
 
-**Status:** open. **Area:** compiler / native backend. **Host:** aarch64 Linux, Rust seed `bin/simple`.
+**Status:** open — pure-Simple wiring landed (2026-12-12), e2e verification-pending on a self-hosted binary. **Area:** compiler / native backend. **Host:** aarch64 Linux, Rust seed `bin/simple`.
 
 ## Observation
 
@@ -37,3 +37,79 @@ When the native CLI applies the layout plan, re-add an e2e scenario asserting
 startup-phase symbols precede cold-phase symbols in `.text` (reachable cold
 functions — unreferenced ones are dead-stripped) and a perf scenario comparing
 `--layout-optimize` against the baseline.
+
+## Root cause (2026-12-12)
+
+Three gaps on the pure-Simple path, none of them in the solver:
+
+1. `@layout(phase=...)` never reached MIR. The parser kept only a fixed set
+   of decorator spellings for functions (`parser_pending_asm_placement`), the
+   flat-AST bridge had no `layout` arm, `FunctionAttr` had no field, and no
+   MIR lowering site set `MirFunction.layout_phase` (every construction was
+   `None` or a copy). The solver therefore only ever saw its name heuristics.
+2. The LLVM emitter defined functions in name-sorted order
+   (`mir_module_functions_sorted`), never the plan's phase order.
+3. `--layout-optimize` was not a pure-Simple CLI option at all (`cli_compile`
+   rejected it as unknown).
+
+## Fix (pure-Simple, 2026-12-12)
+
+- `@layout(phase="startup"|"first_frame"|"steady"|"cold")` flows parser ->
+  bridge (`Assign(Ident, StringLit)`) -> `FunctionAttr.layout_phase`
+  (trailing, defaulted; unknown phase = `E-LAYOUT-PHASE`) ->
+  `MirFunction.layout_phase` (`apply_function_attr_to_mir`). HIR codec
+  regenerated, bumped to v27 / canonical v17.
+- `layout_link_order` (`70.backend/backend/native/layout_solver.spl`) orders
+  the definitions by the solver's phase groups and, under `pad_pages`, aligns
+  the first function of each non-empty group to 4096. The LLVM emitter
+  (`_MirToLlvm/core_codegen.spl`, `translate_module_with_entry_policy`) uses
+  it for its definition loop. One object keeps `.text` in definition order and
+  linkers keep intra-section order, so no symbol-ordering file or linker
+  script is needed; the `align 4096` on each group's first `define` is the
+  page padding. It is the identity unless some function carries an explicit
+  phase or `--layout-optimize` is given, so ordinary builds are unchanged.
+- `compile --layout-optimize` exports `SIMPLE_LAYOUT_OPTIMIZE=1` for the
+  compile process; the emitter reads it.
+
+Evidence: `test/01_unit/compiler/backend/layout_phase_link_order_spec.spl`,
+7 scenarios incl. source -> HIR -> MIR -> LLVM IR. On the base 1/7 pass
+(only the identity scenario); with the fix 7/7. Neighbour specs
+(`native_layout_spec` 2 failures, `naked_no_prologue_spec` 1 failure,
+`hir_cache_fast_has_and_compact_span_spec` 1 failure) fail identically on the
+base. `check-hir-codec-complete.shs`: PASS, codec fresh.
+
+## Still open: verification-pending
+
+The deployed `bin/simple` is the Rust seed; its `compile` is Rust
+(`driver/src/cli/compile.rs`) and never runs the pure-Simple lane, so the ELF
+cannot change until a self-hosted binary is built from this source. Running
+the pure-Simple CLI in source mode under the seed stops at
+`PLUG-E-K1-POLICY: binary composition does not match requested policy`.
+Seed baseline on the neutral-name fixture (cold `alpha_rare`, startup
+`beta_boot`, aarch64): 54752 bytes with and without `--layout-optimize`,
+`alpha_rare` at 0x13f80, `beta_boot` inlined. The "after" size is pending.
+
+Also needed before the e2e scenario below can run on the self-hosted CLI:
+- pure-Simple `cli_compile` rejects `--no-strip` as an unknown option;
+- pure-Simple `compile --native` without `--backend=llvm` routes
+  `compile_native_source` to the C path (`aot_c_file`), not the LLVM lane
+  this fix wires; use `--backend=llvm` or route the default.
+- `SIMPLE_LAYOUT_OPTIMIZE` is process environment, not a `CompileOptions`
+  field. It is folded into the native-build module semantic environment
+  identity (`native_build_environment_identity.spl`) beside
+  `SIMPLE_DEBUG_INFO_LEVEL`; explicit phases are in the MIR identity
+  (`native_capsule_mir_identity.spl`).
+
+Limits of the fix, stated rather than closed:
+- grouping and padding are per object (per MIR module), not program-wide;
+  a multi-module build gets one startup..cold run per object;
+- under `--layout-optimize` the solver's name heuristics also apply to
+  unannotated functions, so every module can gain up to four 4 KiB-aligned
+  group starts (one per non-empty phase).
+
+Scenario to add to `test/02_integration/compiler/native_backend_e2e_spec.spl`
+once the self-hosted CLI deploys (neutral names, both functions called from
+`main` and not inlinable, `compile --native --backend=llvm --no-strip
+--layout-optimize`): ELF symbol of the startup function < cold function, and
+both addresses 4096-aligned; without the flag, same order and no 4 KiB
+alignment.
