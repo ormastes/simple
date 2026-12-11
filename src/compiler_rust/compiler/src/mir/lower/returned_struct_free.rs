@@ -1200,7 +1200,7 @@ pub(super) fn find_let(stmts: &[HirStmt], idx: usize) -> Option<&HirStmt> {
 /// Call `f` on `stmts` and on every statement list nested in it, through
 /// statement children and block expressions. Lambda, generator, future and
 /// actor bodies are not entered.
-fn visit_lists<'a>(stmts: &'a [HirStmt], f: &mut dyn FnMut(&'a [HirStmt])) {
+pub(super) fn visit_lists<'a>(stmts: &'a [HirStmt], f: &mut dyn FnMut(&'a [HirStmt])) {
     f(stmts);
     for stmt in stmts {
         for list in child_stmt_lists(stmt) {

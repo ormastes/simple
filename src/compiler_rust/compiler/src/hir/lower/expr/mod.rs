@@ -3683,6 +3683,22 @@ impl Lowerer {
                 // when `i` is out of range) — see the MIR expansion in
                 // lowering_expr_method.rs.
                 "take" | "skip" | "drop" | "insert" => Some(receiver.ty),
+                // `[T].enumerate()` yields `[(i64, T)]`: `rt_array_enumerate`
+                // pushes a `rt_tuple_new(2)` of `(index, element)` per slot,
+                // the same entry shape `Dict` iteration uses. Typing it `ANY`
+                // left `for (i, v) in arr.enumerate()` bindings untyped, so a
+                // struct `v` aliased the array element on the JIT.
+                "enumerate" => match self.module.types.get(receiver.ty) {
+                    Some(HirType::Array { element, .. }) => {
+                        let element = *element;
+                        let pair = self.module.types.register(HirType::Tuple(vec![TypeId::I64, element]));
+                        Some(self.module.types.register(HirType::Array {
+                            element: pair,
+                            size: None,
+                        }))
+                    }
+                    _ => Some(TypeId::ANY),
+                },
                 // `[T].at(i)` is the bounds-checked accessor and is the ONE
                 // array method here whose result is genuinely optional, so it
                 // types as `T?` (`HirType::Pointer`) rather than bare `T`.

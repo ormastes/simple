@@ -1,7 +1,7 @@
 # Seed: Option equality silently unwraps, and inconsistently (2026-12-09)
 
 - **Severity:** P2
-- **Status:** fix-implemented-verification-pending (branch `work/seed-option-eq-to-be-none-20261209`; rule confirmed by the owner 2026-12-09)
+- **Status:** fix-implemented-verification-pending (seed rule confirmed by the owner 2026-12-09; self-hosted `unify`/equality E1003 gap closed 2026-12-11, `kimi-win-rel100-sub1-lane10`)
 - **Component:** Rust seed interpreter, Option comparisons and the `to_equal` matcher
 - **Found by:** Fable review of the #15613 stale-reader follow-up (branch `work/15613-stale-readers-20261209`)
 
@@ -230,11 +230,26 @@ pass alone (`--test-threads 1`), so they are parallel flakes too.
 - The census reports the first E1003 per lowering. Another lowering error
   earlier in a file hides any E1003 after it, and 55 spec files do not
   parse at all, so they were not checked.
-- Self-hosted compiler: `src/compiler/30.types/type_infer/core.spl` `unify`
-  has no `Optional(T)` vs `T` arm, so `T? == T` falls to the generic
-  `Mismatch`, not E1003. No self-hosted full binary is deployed
-  (`bin/simple` is the Rust seed), so that lane cannot be run. Not changed
-  here.
+- Self-hosted compiler (closed 2026-12-11, `kimi-win-rel100-sub1-lane10`):
+  `src/compiler/30.types/type_infer/core.spl` `unify` now has an explicit
+  `Optional(T)` vs `T` arm that never implicitly unwraps, and equality
+  inference (`==`/`!=` plus `expect(x).to_equal` / `.to_be` / `.to_not_equal`)
+  reports same-class `T? == T` with the canonical `error[E1003]` message
+  (`cannot compare an optional ...`), anchored at the comparison line rather
+  than `0:0`. It mirrors `reject_option_vs_bare_eq`: `.? == true/false` (and
+  an unannotated immutable `val` bound to `.?`) is accepted as a presence
+  test while `.? == <non-bool scalar>` is E1003; `opt == Some(v)`,
+  `opt == None`/`nil`, `Some(..)` on the bare side, `Some(..) == non-literal`,
+  `??`, and unknown operand types are not flagged. `Some`/`None` are
+  registered as polymorphic Option constructors in HM builtins, and
+  `subsume` boxes a bare `T` into an `Optional(T)` slot (never the reverse).
+  `simple check` renders the tagged inference error with code `E1003`; the
+  driver typecheck pass keeps the prior `Mismatch` severity (Advisory-silent,
+  error under Deny). Verified on the interpreter:
+  `test/01_unit/compiler/type_infer/option_bare_equality_e1003_spec.spl`
+  27/27 PASS. `compiler_hir` (1.16.0) and `compiler_codegen` (1.17.3) bumped
+  in `config/build/carbon_lib_packs.sdn`. A deployed self-hosted full binary
+  (`bin/release/<triple>/simple`) was not rebuilt in this lane.
 - The Rust test runner (`SIMPLE_TEST_RUNNER_RUST=1`) shows a rejected file
   as `FAILED` without the E1003 text.
 - There is no flow narrowing, so `x != None and x == ""` has to be written

@@ -1152,8 +1152,12 @@ pub(crate) fn build_import_map(
                         {
                             let mangled = match abi_override {
                                 Some(crate::hir::lower::module_lowering::AstFnAbiOverride::ExternRuntime(sym))
-                                | Some(crate::hir::lower::module_lowering::AstFnAbiOverride::Export(sym)) => sym,
-                                None => format!("{}__{}", prefix, f.name),
+                                    if f.body.statements.is_empty() =>
+                                {
+                                    sym
+                                }
+                                Some(crate::hir::lower::module_lowering::AstFnAbiOverride::Export(sym)) => sym,
+                                _ => format!("{}__{}", prefix, f.name),
                             };
                             items.push(ItemSummary::Function {
                                 name: f.name.clone(),
