@@ -4,12 +4,10 @@
 #
 # Interpreter statements parser_pure cannot produce (loop, with, continue,
 # pass, impl/trait, statement-form if/match, match guards, typed or defaulted
-# parameters, import aliases) have no source variant here. `val` vs `var` is
-# not recorded by parser_pure's Stmt.Let, so a let is rejected explicitly
-# instead of guessing its mutability.
+# parameters, import aliases) have no source variant here.
 
-use std.common.parser.ast.{Stmt, Expr, TypeExpr}
-use app.interpreter.ast_types.{Statement, Block, Param, StructField, EnumVariant, Import, ast_pattern_identifier}
+use std.common.parser.ast.{Stmt, Expr, TypeExpr, LetKind}
+use app.interpreter.ast_types.{Statement, LetBinding, Block, Param, StructField, EnumVariant, Import, ast_pattern_identifier}
 use app.interpreter.ast_convert_expr.convert_expression
 
 # =============================================================================
@@ -29,8 +27,8 @@ pub fn convert_statement(stmt: Stmt) -> Result<Statement, String>:
             match convert_expression(e):
                 case Ok(x): return Ok(Statement.Expression(x))
                 case Err(err): return Err(err)
-        case Stmt.Let(name, _, _):
-            return convert_let_statement(name)
+        case Stmt.Let(kind, name, type_expr, value):
+            return convert_let_statement(kind, name, type_expr, value)
         case Stmt.Assign(name, _):
             return Err("unsupported by interpreter AST: assignment to {name}")
         case Stmt.Return(value):
@@ -52,8 +50,24 @@ pub fn convert_statement(stmt: Stmt) -> Result<Statement, String>:
         case Stmt.ExportUseStmt(_, _):
             return Err("unsupported by interpreter AST: export use / glob re-export")
 
-pub fn convert_let_statement(name: text) -> Result<Statement, String>:
-    return Err("unsupported by parser_pure: val/var mutability of '{name}' (Stmt.Let carries no val/var bit)")
+pub fn convert_let_statement(kind: LetKind, name: text, type_expr: Option<TypeExpr>, value: Expr) -> Result<Statement, String>:
+    val mutable = match kind:
+        case LetKind.Val: false
+        case LetKind.Var: true
+    var annotation: Option<String> = None
+    match type_expr:
+        case Some(t): annotation = Some(type_expr_text(t))
+        case None: pass
+    match convert_expression(value):
+        case Ok(v):
+            return Ok(Statement.Let(LetBinding {
+                name: name,
+                type_annotation: annotation,
+                value: v,
+                mutable: mutable
+            }))
+        case Err(err):
+            return Err(err)
 
 pub fn convert_return_statement(value: Option<Expr>) -> Result<Statement, String>:
     match value:
