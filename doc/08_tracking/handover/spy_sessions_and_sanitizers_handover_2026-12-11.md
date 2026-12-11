@@ -52,6 +52,8 @@ The lane's specs had never run: two did not parse, and five more failed.
 
 ## 3. Open
 
+Tracked in `doc/08_tracking/todo/todo_db.sdn` as rows 1204–1212.
+
 | Item | Why | Resume |
 |---|---|---|
 | Spec evidence is seed-run | The pure-Simple CLI is not deployed on the working host (`bin/simple` dangling) | Re-run the 32 specs on a deployed self-hosted binary |
