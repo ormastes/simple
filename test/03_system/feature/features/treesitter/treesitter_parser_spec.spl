@@ -18,6 +18,12 @@ tree-sitter is outline-based: there is no CST root node, no language
 argument, and no tree version counter. Each case below asserts the closest
 current equivalent and names it.
 
+The outline skips function bodies and `val` initialisers, so cases about
+statements and expressions are parsed by the real compiler parser
+(`compiler.frontend.core.parser.parse_module_silent`) and assert the
+frontend AST node tags (`compiler.frontend.core.ast`); garbage in either
+position must fail that parse.
+
 ## API
 
 ```simple
@@ -33,6 +39,11 @@ use std.spec
 use std.spec.step
 use compiler.treesitter.{treesitter_new, OutlineModule}
 use compiler.frontend.treesitter.language_detect.{LanguageDetector}
+use compiler.frontend.core.parser.{parse_module_silent, par_had_error_mirror_clear}
+use compiler.frontend.core.ast.{module_get_decls, decl_get_tag, decl_get_body, stmt_get_tag, stmt_get_expr}
+use compiler.frontend.core.ast.{expr_get_tag, expr_get_left, expr_get_right, expr_get_args, expr_get_int, expr_get_str}
+use compiler.frontend.core.ast.{DECL_FN, DECL_VAL, STMT_EXPR, STMT_IF, STMT_FOR, STMT_WHILE}
+use compiler.frontend.core.ast.{EXPR_INT_LIT, EXPR_BINARY, EXPR_METHOD_CALL, EXPR_ARRAY_LIT, EXPR_DICT_LIT, EXPR_LAMBDA}
 
 
 fn outline_of(source: text) -> OutlineModule:
@@ -40,17 +51,66 @@ fn outline_of(source: text) -> OutlineModule:
     parser.parse_outline()
 
 
-# The outline parser accepts only declarations at top level
-# (src/compiler/10.frontend/treesitter/outline.spl:496 reports
-# "expected top-level declaration"), so statement and expression sources are
-# parsed as the body of a function, where the outline skips them.
-fn expect_body_parses(body: text):
+# Statement and expression sources go through the real compiler parser
+# (compiler.frontend.core.parser), which parses function bodies and
+# initialisers into the frontend AST arena. The outline tree-sitter skips
+# both, so it accepted garbage such as `1 + + ) ] if while match (((`.
+fn parse_failed(source: text) -> bool:
+    par_had_error_mirror_clear()
+    val failed: bool = parse_module_silent(source, "treesitter_parser_spec_input.spl")
+    failed
+
+
+fn wrap_body(body: text) -> text:
     var lines: [text] = []
     for line in body.split("\n"):
         lines.push("    " + line)
-    val outline = outline_of("fn main():\n" + lines.join("\n") + "\n")
-    expect(outline.errors.len()).to_equal(0)
-    expect(outline.functions.len()).to_equal(1)
+    "fn main():\n" + lines.join("\n") + "\n"
+
+
+fn body_accepted(body: text) -> bool:
+    not parse_failed(wrap_body(body))
+
+
+fn val_accepted(source: text) -> bool:
+    not parse_failed(source)
+
+
+# Statement tags of the body of `fn main():` wrapping `body`.
+fn body_stmt_tags(body: text) -> [i64]:
+    expect(parse_failed(wrap_body(body))).to_equal(false)
+    val decls = module_get_decls()
+    expect(decls.len()).to_equal(1)
+    expect(decl_get_tag(decls[0])).to_equal(DECL_FN)
+    var tags: [i64] = []
+    for s in decl_get_body(decls[0]):
+        tags.push(stmt_get_tag(s))
+    tags
+
+
+# Expression of a body holding exactly one expression statement.
+fn body_expr(body: text) -> i64:
+    expect(body_stmt_tags(body)).to_equal([STMT_EXPR])
+    stmt_get_expr(decl_get_body(module_get_decls()[0])[0])
+
+
+# Initialiser expression of a source holding exactly one top-level `val`.
+fn val_init(source: text) -> i64:
+    expect(parse_failed(source)).to_equal(false)
+    val decls = module_get_decls()
+    expect(decls.len()).to_equal(1)
+    expect(decl_get_tag(decls[0])).to_equal(DECL_VAL)
+    decl_get_body(decls[0])[0]
+
+
+describe "TreeSitter Garbage Rejection":
+    it "rejects a garbage function body":
+        step("The real parser rejects a body the outline tree-sitter skipped")
+        expect(body_accepted("1 + + ) ] if while match (((")).to_equal(false)
+
+    it "rejects a garbage val initialiser":
+        step("The real parser rejects an initialiser the outline tree-sitter skipped")
+        expect(val_accepted("val x = ((( + ] if while")).to_equal(false)
 
 
 # ============================================================================
@@ -73,7 +133,7 @@ describe "TreeSitter Parser Creation":
         expect(parser.source).to_equal("fn main():\n    0\n")
         expect(parser.errors.len()).to_equal(0)
 
-    it "rejects unsupported languages":
+    it "classifies non-Simple source as another language":
         step("Closest current equivalent: LanguageDetector does not classify non-Simple source as simple")
         val detector = LanguageDetector.new()
         expect(detector.detect("def main():\n    pass\n").language).to_equal("python")
@@ -99,7 +159,10 @@ describe "TreeSitter Basic Parsing":
 
     context "simple expressions":
         it "parses integer literal":
-            expect_body_parses("42")
+            step("A body expression statement is an int literal holding 42")
+            val e = body_expr("42")
+            expect(expr_get_tag(e)).to_equal(EXPR_INT_LIT)
+            expect(expr_get_int(e)).to_equal(42)
 
         it "parses variable declaration":
             val outline = outline_of("val x = 42")
@@ -108,9 +171,11 @@ describe "TreeSitter Basic Parsing":
             expect(outline.constants[0].name).to_equal("x")
 
         it "parses binary expression":
-            val outline = outline_of("val x = 1 + 2")
-            expect(outline.errors.len()).to_equal(0)
-            expect(outline.constants.len()).to_equal(1)
+            step("The initialiser is a binary node over int literals 1 and 2")
+            val e = val_init("val x = 1 + 2")
+            expect(expr_get_tag(e)).to_equal(EXPR_BINARY)
+            expect(expr_get_int(expr_get_left(e))).to_equal(1)
+            expect(expr_get_int(expr_get_right(e))).to_equal(2)
 
     context "function definitions":
         it "parses simple function":
@@ -134,13 +199,13 @@ describe "TreeSitter Basic Parsing":
 
     context "control flow":
         it "parses if statement":
-            expect_body_parses("if x > 0:\n    y = 1")
+            expect(body_stmt_tags("if x > 0:\n    y = 1")).to_equal([STMT_IF])
 
         it "parses while loop":
-            expect_body_parses("while x < 10:\n    x = x + 1")
+            expect(body_stmt_tags("while x < 10:\n    x = x + 1")).to_equal([STMT_WHILE])
 
         it "parses for loop":
-            expect_body_parses("for i in range(10):\n    sum = sum + i")
+            expect(body_stmt_tags("for i in range(10):\n    sum = sum + i")).to_equal([STMT_FOR])
 
 
 # ============================================================================
@@ -161,7 +226,7 @@ describe "TreeSitter Tree Structure":
             expect(outline.errors.len()).to_equal(0)
             expect(outline.constants.len()).to_equal(1)
 
-        it "root node is module type":
+        it "outline root holds the top-level declaration":
             step("The outline root is an OutlineModule holding the top-level declaration")
             val outline = outline_of("val x = 42")
             expect(outline.functions.len()).to_equal(0)
@@ -244,33 +309,43 @@ describe "TreeSitter Complex Expression Parsing":
     """
     ## Complex Expressions
 
-    Tests that complex initialiser expressions are skipped cleanly.
+    Tests that complex initialiser expressions parse into the right
+    frontend AST node (the outline tree-sitter skips initialisers, so these
+    go through the real compiler parser).
     """
 
     it "parses nested arithmetic":
-        val outline = outline_of("val x = ((1 + 2) * 3)")
-        expect(outline.errors.len()).to_equal(0)
-        expect(outline.constants.len()).to_equal(1)
+        step("(1 + 2) * 3 is a binary node whose left operand is the binary 1 + 2")
+        val e = val_init("val x = ((1 + 2) * 3)")
+        expect(expr_get_tag(e)).to_equal(EXPR_BINARY)
+        val inner = expr_get_left(e)
+        expect(expr_get_tag(inner)).to_equal(EXPR_BINARY)
+        expect(expr_get_int(expr_get_left(inner))).to_equal(1)
+        expect(expr_get_int(expr_get_right(inner))).to_equal(2)
+        expect(expr_get_int(expr_get_right(e))).to_equal(3)
 
     it "parses method chain":
-        val outline = outline_of("val x = obj.method1().method2()")
-        expect(outline.errors.len()).to_equal(0)
-        expect(outline.constants.len()).to_equal(1)
+        step("method2 is called on the result of method1")
+        val e = val_init("val x = obj.method1().method2()")
+        expect(expr_get_tag(e)).to_equal(EXPR_METHOD_CALL)
+        expect(expr_get_str(e)).to_equal("method2")
+        val receiver = expr_get_left(e)
+        expect(expr_get_tag(receiver)).to_equal(EXPR_METHOD_CALL)
+        expect(expr_get_str(receiver)).to_equal("method1")
 
     it "parses array literal":
-        val outline = outline_of("val arr = [1, 2, 3]")
-        expect(outline.errors.len()).to_equal(0)
-        expect(outline.constants.len()).to_equal(1)
+        val e = val_init("val arr = [1, 2, 3]")
+        expect(expr_get_tag(e)).to_equal(EXPR_ARRAY_LIT)
+        expect(expr_get_args(e).len()).to_equal(3)
 
     it "parses dictionary literal":
-        val outline = outline_of("val d = {\"key\": \"value\"}")
-        expect(outline.errors.len()).to_equal(0)
-        expect(outline.constants.len()).to_equal(1)
+        val e = val_init("val d = {\"key\": \"value\"}")
+        expect(expr_get_tag(e)).to_equal(EXPR_DICT_LIT)
+        expect(expr_get_args(e).len()).to_equal(1)
 
     it "parses lambda expression":
-        val outline = outline_of(r"val f = \x: x + 1")
-        expect(outline.errors.len()).to_equal(0)
-        expect(outline.constants.len()).to_equal(1)
+        val e = val_init(r"val f = \x: x + 1")
+        expect(expr_get_tag(e)).to_equal(EXPR_LAMBDA)
 
 
 # ============================================================================
@@ -313,13 +388,13 @@ describe "TreeSitter Tree Versioning":
     fresh `treesitter_new(new_source)`, as in treesitter_incremental_spec.
     """
 
-    it "initial tree has version 0":
+    it "fresh parse of unchanged source yields its declaration":
         step("Closest current equivalent: a fresh parse of unchanged source")
         val outline = outline_of("val x = 42")
         expect(outline.errors.len()).to_equal(0)
         expect(outline.constants[0].name).to_equal("x")
 
-    it "incremental parse increments version":
+    it "re-parse of edited source reflects the edit":
         step("Closest current equivalent: re-parse edited source and observe the change")
         val before = outline_of("val x = 42")
         val after = outline_of("val x = 42\nval y = 43")
