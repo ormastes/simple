@@ -54,7 +54,7 @@ impl Parser:
         match self.parse_logical_and():
             case Ok(left):
                 var current = left
-                while self.check("||"):
+                while self.check("||") or self.check("or"):
                     self.advance()
                     match self.parse_logical_and():
                         case Ok(right):
@@ -66,12 +66,12 @@ impl Parser:
                 Err(e)
 
     me parse_logical_and() -> Result<Expr, ParseError>:
-        match self.parse_equality():
+        match self.parse_logical_not():
             case Ok(left):
                 var current = left
-                while self.check("&&"):
+                while self.check("&&") or self.check("and"):
                     self.advance()
-                    match self.parse_equality():
+                    match self.parse_logical_not():
                         case Ok(right):
                             current = Expr.Binary(BinOp.And, current, right)
                         case Err(e):
@@ -79,6 +79,20 @@ impl Parser:
                 Ok(current)
             case Err(e):
                 Err(e)
+
+    # Keyword `not` binds looser than comparison and tighter than `and`, as in
+    # the compiler parser (parse_or > parse_and > parse_not > parse_comparison):
+    # `not a == b` is not (a == b); `not a and b` is (not a) and b.
+    me parse_logical_not() -> Result<Expr, ParseError>:
+        if self.check("not"):
+            self.advance()
+            match self.parse_logical_not():
+                case Ok(operand):
+                    Ok(Expr.Unary(UnaryOp.Not, operand))
+                case Err(e):
+                    Err(e)
+        else:
+            self.parse_equality()
 
     me parse_equality() -> Result<Expr, ParseError>:
         match self.parse_comparison():
@@ -269,25 +283,28 @@ impl Parser:
             # Field access or method call
             if self.check("."):
                 self.advance()
-                match self.peek().kind:
-                    case TokenKind.Identifier(name):
-                        self.advance()
-                        if self.check("("):
-                            self.advance()
-                            match self.parse_call_args():
-                                case Ok(args):
-                                    self.consume_operator(")")
-                                    current = Expr.Method(current, name, args)
-                                case Err(e):
-                                    return Err(e)
-                        else:
-                            current = Expr.Field(current, name)
+                val name = match self.peek().kind:
+                    case TokenKind.Identifier(n): n
+                    # A keyword is a valid member name after `.` (x.not(),
+                    # a.or(b)), as in the compiler parser.
+                    case TokenKind.Keyword(k): k
                     case _:
                         return Err(ParseError(
                             message: "Expected field or method name after '.'",
                             line: self.peek().line,
                             column: self.peek().column
                         ))
+                self.advance()
+                if self.check("("):
+                    self.advance()
+                    match self.parse_call_args():
+                        case Ok(args):
+                            self.consume_operator(")")
+                            current = Expr.Method(current, name, args)
+                        case Err(e):
+                            return Err(e)
+                else:
+                    current = Expr.Field(current, name)
 
             # Indexing or slicing
             elif self.check("["):
@@ -389,15 +406,15 @@ impl Parser:
         match token.kind:
             case TokenKind.Number(n):
                 self.advance()
-                # lex_number yields digits with at most one `.`
-                if n.contains("."):
-                    Ok(Expr.Literal(Literal.Float(n)))
-                else:
-                    match n.to_int():
-                        case Some(v):
-                            Ok(Expr.Literal(Literal.Int(v)))
-                        case None:
-                            Err(ParseError(message: "integer literal out of range: {n}", line: token.line, column: token.column))
+                match number_literal(n):
+                    case Ok(lit):
+                        Ok(Expr.Literal(lit))
+                    case Err(msg):
+                        Err(ParseError(message: msg, line: token.line, column: token.column))
+
+            # Lexer errors (bad binary/octal digit, type suffix, unknown char)
+            case TokenKind.Error(msg):
+                Err(ParseError(message: msg, line: token.line, column: token.column))
 
             case TokenKind.String(s):
                 self.advance()
@@ -620,3 +637,42 @@ impl Parser:
                     line: self.peek().line,
                     column: self.peek().column
                 ))
+
+# Convert a lexer Number token's raw text into a literal value. `_`
+# separators are dropped; 0x / 0b / 0o use their radix; a `.` or an
+# exponent makes a Float (stored as its cleaned text); anything that does
+# not fit an i64 is an error, never a wrapped or default value.
+fn number_literal(raw: text) -> Result<Literal, text>:
+    val digits = raw.replace("_", "")
+    val prefix = if digits.len() > 1: digits[0:2] else: ""
+    if prefix == "0x" or prefix == "0b" or prefix == "0o":
+        val radix = if prefix == "0x": 16 else: (if prefix == "0b": 2 else: 8)
+        val max_i64 = 9223372036854775807
+        var value = 0
+        var i = 2
+        while i < digits.len():
+            val d = radix_digit_value(digits[i:i + 1])
+            if d < 0 or d >= radix:
+                return Err("invalid digit in integer literal: {raw}")
+            if value > (max_i64 - d) / radix:
+                return Err("integer literal out of range: {raw}")
+            value = value * radix + d
+            i = i + 1
+        return Ok(Literal.Int(value))
+    if digits.contains(".") or digits.contains("e") or digits.contains("E"):
+        return Ok(Literal.Float(digits))
+    match digits.to_int():
+        case Some(v):
+            Ok(Literal.Int(v))
+        case None:
+            Err("integer literal out of range: {raw}")
+
+fn radix_digit_value(ch: text) -> i64:
+    val lower = "0123456789abcdef"
+    val upper = "0123456789ABCDEF"
+    var k = 0
+    while k < 16:
+        if lower[k:k + 1] == ch or upper[k:k + 1] == ch:
+            return k
+        k = k + 1
+    -1

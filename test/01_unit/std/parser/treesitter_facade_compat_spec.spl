@@ -10,8 +10,9 @@
 # parse errors (line/column).
 use std.spec.{describe, it, expect}
 use std.common.parser.parser.{parse}
-use std.common.parser.ast.{Expr, Stmt, Literal, BinOp, PureAstModule}
+use std.common.parser.ast.{Expr, Stmt, Literal, BinOp, PureAstModule, LetKind}
 use app.interpreter.ast_convert.{tree_to_module}
+use app.interpreter.ast_types.{Statement}
 
 fn module_of(source: text) -> PureAstModule:
     match parse(source):
@@ -25,6 +26,18 @@ fn int_value(e: Expr) -> i64:
         case Expr.Literal(Literal.Int(n)): n
         case _: -1
 
+# Converts a one-statement module and renders its Let binding, one match
+# level at a time (the seed run lane misses nested cross-module patterns).
+fn converted_let(source: text) -> text:
+    match tree_to_module(module_of(source)):
+        case Err(msg): "Err({msg})"
+        case Ok(converted):
+            if converted.statements.len() != 1:
+                return "statements={converted.statements.len()}"
+            match converted.statements[0]:
+                case Statement.Let(b): "Let({b.name}, mutable={b.mutable})"
+                case _: "not a Let"
+
 describe "parser facade compatibility (std.common.parser)":
     # Replaces the arena-handle stability case: statements come back as values
     # in source order, each with its own child expressions.
@@ -32,7 +45,7 @@ describe "parser facade compatibility (std.common.parser)":
         val m = module_of("val a = 1\na + 2\nf(a)\n")
         expect(m.statements.len()).to_equal(3)
         match m.statements[0]:
-            case Stmt.Let(name, _, value):
+            case Stmt.Let(LetKind.Val, name, _, value):
                 expect(name).to_equal("a")
                 expect(int_value(value)).to_equal(1)
             case _: fail("expected let statement a")
@@ -87,15 +100,17 @@ describe "parser facade compatibility (std.common.parser)":
         val m = module_of("val answer = 42")
         expect(m.statements.len()).to_equal(1)
         match m.statements[0]:
-            case Stmt.Let(name, ty, value):
+            case Stmt.Let(LetKind.Val, name, ty, value):
                 expect(name).to_equal("answer")
                 expect(ty.is_none()).to_be(true)
                 expect(int_value(value)).to_equal(42)
             case _: fail("expected let statement")
-        # Stmt.Let has no val/var bit, so conversion refuses to guess mutability.
-        match tree_to_module(m):
-            case Ok(converted): fail("expected explicit mutability gap, got {converted.statements}")
-            case Err(msg): expect(msg.starts_with("unsupported by parser_pure: val/var mutability")).to_be(true)
+        # Stmt.Let carries LetKind, so the module converts to an immutable binding.
+        expect(converted_let("val answer = 42")).to_equal("Let(answer, mutable=false)")
+
+    it "converts val and var lets with their mutability":
+        expect(converted_let("val x = 1")).to_equal("Let(x, mutable=false)")
+        expect(converted_let("var y = 2")).to_equal("Let(y, mutable=true)")
 
     # old: one node per top-level source line; indented lines are skipped
     it "nests indented lines in their block and reports error positions":
@@ -109,7 +124,7 @@ describe "parser facade compatibility (std.common.parser)":
                 expect(body.len()).to_equal(1)
             case _: fail("expected function statement")
         match m.statements[1]:
-            case Stmt.Let(name, _, Expr.Literal(Literal.Bool(b))):
+            case Stmt.Let(LetKind.Val, name, _, Expr.Literal(Literal.Bool(b))):
                 expect(name).to_equal("ready")
                 expect(b).to_be(true)
             case _: fail("expected let statement ready")
@@ -154,8 +169,8 @@ describe "parser facade compatibility (std.common.parser)":
                         case _: fail("expected import statement alpha, got {m.statements}")
 
     # RED (parser_pure_gap_statements_2026_12_11: pub visibility;
-    # std_common_parser_defects_2026_12_11: `pub fn` misparses as
-    # Expr(Identifier(pub)) followed by a separate Function).
+    # std.common.parser rejects `pub` with an explicit ParseError because Stmt
+    # has no visibility slot; std_common_parser_lexer_operator_let_defects_2026-12-11).
     it "parses pub fn as a single function statement":
         match parse("pub fn visible():\n    1\n"):
             case Err(e): fail("parse error: {e.message} at {e.line.value}:{e.column.value}")
