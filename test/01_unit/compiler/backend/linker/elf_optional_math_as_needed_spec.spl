@@ -8,7 +8,7 @@ use std.string_core.{char_from_code}
 use compiler.backend.linker.reloc_engine.{RelocArch}
 use compiler.backend.linker.elf.elf_static_link.{
     elf_link_structural, elf_link_with_operations, ElfLinkRequest,
-    ELF_LINK_DYNAMIC_EXEC
+    ELF_LINK_DYNAMIC_EXEC, ELF_LINK_STATIC_EXEC
 }
 use compiler.backend.linker.elf.elf_operation_bindings.{elf_builtin_file_operations_v1}
 use compiler.backend.linker.elf.reloc_scan.{
@@ -164,3 +164,31 @@ describe "ELF optional system math and as-needed DT_NEEDED retention":
         val sc = elf_reloc_scan([weak_ref, strong_ref], RelocArch.X86_64, ELF_LINK_DYNAMIC_EXEC).unwrap()
         expect(sc.imports).to_equal(["tls_sym"])
         expect(sc.import_weak).to_equal([false])
+
+    it "refuses optional_system_math and as_needed on static ELF links":
+        step("Reject optional_system_math and as_needed when linking statically")
+        val dead_obj = load_path("{FIX}/gc_sections_x64.o")
+        val static_opt_math = elf_link_structural(ElfLinkRequest(
+            objects: [dead_obj], archives: [], shared: [], entry: "_start",
+            target: RelocArch.X86_64, mode: ELF_LINK_STATIC_EXEC,
+            interp: "", optional_system_math: "{FIX}/libadd_x64.so.1",
+            as_needed: false))
+        expect(static_opt_math.is_err()).to_equal(true)
+        expect(static_opt_math.unwrap_err()).to_contain("static link")
+
+        val static_as_needed = elf_link_structural(ElfLinkRequest(
+            objects: [dead_obj], archives: [], shared: [], entry: "_start",
+            target: RelocArch.X86_64, mode: ELF_LINK_STATIC_EXEC,
+            interp: "", as_needed: true))
+        expect(static_as_needed.is_err()).to_equal(true)
+        expect(static_as_needed.unwrap_err()).to_contain("static link")
+
+    it "never opens optional_system_math for weak-only references even when as_needed is false":
+        step("Verify weak-only imports skip optional_system_math file open without --as-needed")
+        val weak_obj = weaken_imports(load_path("{FIX}/pic_start_x64.o"), ["add_val", "msg"])
+        val linked = elf_link_structural(ElfLinkRequest(
+            objects: [weak_obj], archives: [], shared: [], entry: "_start",
+            target: RelocArch.X86_64, mode: ELF_LINK_DYNAMIC_EXEC,
+            interp: INTERP, optional_system_math: "nonexistent-optional-libm.so",
+            as_needed: false)).unwrap()
+        expect(dt_needed_names(linked)).to_equal([])

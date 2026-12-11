@@ -58,7 +58,7 @@ use compiler.blocks.value.BlockValue
 use compiler.mir.mir_instructions.{MirPlace}
 use compiler.mir.mir_lowering_types.{MirLowering, MirError, MirAdaptedFileWriteBytesExternReceiptV1, mir_error_is_fatal, MirMutRefArgWriteback}
 use compiler.backend.gpu_intrinsics.{is_gpu_intrinsic}
-use compiler.mir.text_extern_abi.{text_arg_indices, text_extern_semantic_arity, boxed_text_arg_indices, boxed_text_copy_freed_after_call, tagged_text_value_arg_indices, tagged_text_value_arg_is_identity, file_write_bytes_array_alias_target}
+use compiler.mir.text_extern_abi.{text_arg_indices, text_extern_semantic_arity, boxed_text_arg_indices, boxed_text_copy_freed_after_call, tagged_text_value_arg_indices, tagged_text_value_arg_is_identity, byte_array_data_ptr_arg_indices, file_write_bytes_array_alias_target}
 use compiler.semantics.match_exhaustiveness.{build_match_coverage, match_coverage_profile_is_critical, match_coverage_critical_missing_ids, match_coverage_requires_hard_error}
 use compiler.mir._MirLowering.bootstrap_globals.{bootstrap_mir_logical_module_name}
 use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
@@ -1785,6 +1785,43 @@ impl MirLowering:
             i = i + 1
         result
 
+    me lower_byte_array_data_ptr_abi_args(func: MirOperand, args: [MirOperand]) -> [MirOperand]:
+        """Registry-driven `[u8]` -> `rt_array_data_ptr` lowering for externs
+        taking raw `uint8_t*` / `const uint8_t*` buffers paired with a length
+        word (see `text_extern_abi.spl`)."""
+        val callee_name = self.direct_call_extern_name(func)
+        if callee_name == "":
+            return args
+        val maybe_indices = byte_array_data_ptr_arg_indices(callee_name)
+        if not maybe_indices.?:
+            return args
+        var indices: [i64] = []
+        for idx in maybe_indices ?? []:
+            if idx < args.len():
+                indices = indices.push(idx)
+        if indices.len() == 0:
+            return args
+        var result: [MirOperand] = []
+        var i = 0
+        while i < args.len():
+            if int_list_contains(indices, i):
+                val original = args[i]
+                var b = self.builder
+                val ptr_local = b.emit_call(
+                    self.text_extern_abi_helper_operand("rt_array_data_ptr"),
+                    [original],
+                    MirType.i64()
+                )
+                self.builder = b
+                if val resolved_ptr = ptr_local:
+                    result = result.push(mir_operand_copy(resolved_ptr))
+                else:
+                    result = result.push(original)
+            else:
+                result = result.push(args[i])
+            i = i + 1
+        result
+
     me box_text_abi_args(func: MirOperand, args: [MirOperand]) -> ([MirOperand], [LocalId]):
         """Box the text args of a boxed-text extern into fresh `rt_string_new`
         copies. Also returns the copies the caller frees after the call
@@ -2101,7 +2138,8 @@ impl MirLowering:
             self.pad_trailing_default_args(func, args_in_raw)
         val abi_func = self.direct_file_write_bytes_array_alias(func, args_in.len(), adapted_file_write_receipt)
         val (boxed_args, freed_text_copies) = self.box_text_abi_args(abi_func, args_in)
-        val args = self.expand_text_abi_args(abi_func, boxed_args)
+        val expanded_args = self.expand_text_abi_args(abi_func, boxed_args)
+        val args = self.lower_byte_array_data_ptr_abi_args(abi_func, expanded_args)
         val effective_return_type = self.repair_direct_struct_return_type(func, return_type)
         val legacy_func = self.direct_call_operand_with_return_type(abi_func, effective_return_type)
         val effective_func = if self.verification_capture_enabled:

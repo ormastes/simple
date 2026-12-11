@@ -264,12 +264,49 @@ fn _stage_and_write_generation(store_root: text, gen_id: text, files: [StoreFile
             dir_remove_all(gen_dir)
             Err(err)
 
+fn _collect_leased_generations(store_root: text, now_unix_seconds: i64, cleanup_expired: bool) -> Result<Dict<text, bool>, text>:
+    var leased: Dict<text, bool> = {}
+    val lease_dir = store_root + "/leases"
+    if not is_dir(lease_dir):
+        return Ok(leased)
+    var expired_paths: [text] = []
+    for item in dir_list(lease_dir):
+        if not item.ends_with(".lease"):
+            continue
+        val lpath = lease_dir + "/" + item
+        if not file_is_regular_no_follow(lpath):
+            return Err("Refusing operation: non-regular lease entry '{item}'")
+        val kv = _kv_parse(file_read(lpath))
+        val lgen = if kv.contains_key("generation"): kv["generation"] else: ""
+        if lgen == "":
+            return Err("Refusing operation: corrupt lease '{item}' missing generation")
+        var is_expired = false
+        if kv.contains_key("expires_unix_seconds"):
+            val raw_exp = kv["expires_unix_seconds"]
+            match raw_exp.to_int():
+                case Some(exp_ts):
+                    if exp_ts < 0:
+                        return Err("Refusing operation: negative lease expiry in '{item}'")
+                    if now_unix_seconds >= 0 and exp_ts > 0 and exp_ts <= now_unix_seconds:
+                        is_expired = true
+                case None:
+                    return Err("Refusing operation: malformed lease expiry in '{item}'")
+        if is_expired:
+            expired_paths.push(lpath)
+        else:
+            leased[lgen] = true
+    if cleanup_expired:
+        for ep in expired_paths:
+            file_delete(ep)
+    Ok(leased)
+
 @allow(primitive_api) # reason: explicit lock timeout in seconds
 pub fn commit_generation(store_root: text, gen_id: text, files: [StoreFileSpec],
         timeout_secs: i64) -> Result<StoreCommitReceipt, text>:
     """Atomically commit a generation to the durable store under exclusive file lock.
     Returns changed=false with zero pointer rewrites if the active generation already
-    matches gen_id and physical readback checksum."""
+    matches gen_id and physical readback checksum. Refuses overwriting an active,
+    rollback, or leased generation with different content."""
     _validate_leaf_id(gen_id, "generation id")?
     val sorted_files = _sort_store_files(files)?
     _ensure_store_dirs(store_root)?
@@ -301,6 +338,30 @@ pub fn commit_generation(store_root: text, gen_id: text, files: [StoreFileSpec],
             case Err(err):
                 lock.release()
                 return Err("Active generation failed physical verification: {err}")
+
+    # Refuse mutating an immutable active, rollback, or leased generation ID with different bytes
+    if ptr.generation == gen_id and ptr.checksum != target_digest:
+        lock.release()
+        return Err("Cannot overwrite active generation '{gen_id}' with different content")
+    if ptr.previous == gen_id:
+        val prev_manifest_path = store_root + "/generations/" + gen_id + "/.gen_manifest.sdn"
+        if file_exists(prev_manifest_path):
+            val prev_digest = "sha256:" + sha256_text(file_read(prev_manifest_path))
+            if prev_digest != target_digest:
+                lock.release()
+                return Err("Cannot overwrite rollback generation '{gen_id}' with different content")
+    val leased_map = match _collect_leased_generations(store_root, -1, false):
+        case Ok(m): m
+        case Err(err):
+            lock.release()
+            return Err(err)
+    if leased_map.contains_key(gen_id):
+        val existing_manifest = store_root + "/generations/" + gen_id + "/.gen_manifest.sdn"
+        if file_exists(existing_manifest):
+            val existing_digest = "sha256:" + sha256_text(file_read(existing_manifest))
+            if existing_digest != target_digest:
+                lock.release()
+                return Err("Cannot overwrite leased generation '{gen_id}' with different content")
 
     # Phase 1: Write pending journal before mutating generation or active pointer
     val journal_pending = "state: pending\ntarget_gen: {gen_id}\ntarget_checksum: {target_digest}\nprevious_gen: {ptr.generation}\nprevious_checksum: {ptr.checksum}\n"
@@ -438,6 +499,26 @@ pub fn acquire_lease(store_root: text, lease_id: text, gen_id: text, owner: text
         return Err("Failed to write lease file for '{lease_id}'")
     Ok(())
 
+@allow(primitive_api) # reason: explicit Unix expiry and lock timeout in seconds
+pub fn renew_lease(store_root: text, lease_id: text, gen_id: text, owner: text,
+        expires_unix_seconds: i64, timeout_secs: i64) -> Result<(), text>:
+    """Create or renew a durable preparation lease with an explicit Unix expiry bound."""
+    _validate_leaf_id(lease_id, "lease id")?
+    _validate_leaf_id(gen_id, "generation id")?
+    if owner == "":
+        return Err("Lease owner cannot be empty")
+    if expires_unix_seconds < 0:
+        return Err("Lease expiry cannot be negative")
+    _ensure_store_dirs(store_root)?
+
+    val lock = FileLock.acquire(store_root + "/.store", timeout_secs)?
+    val body = "lease_id: {lease_id}\ngeneration: {gen_id}\nowner: {owner}\nexpires_unix_seconds: {expires_unix_seconds}\n"
+    val ok = file_atomic_write(store_root + "/leases/" + lease_id + ".lease", body)
+    lock.release()
+    if not ok:
+        return Err("Failed to renew lease file for '{lease_id}'")
+    Ok(())
+
 @allow(primitive_api) # reason: explicit lock timeout in seconds
 pub fn release_lease(store_root: text, lease_id: text, timeout_secs: i64) -> Result<(), text>:
     """Release an existing preparation lease."""
@@ -456,6 +537,14 @@ pub fn gc_unreferenced_generations(store_root: text, timeout_secs: i64) -> Resul
     """Garbage-collect unreferenced generations under exclusive store lock.
     Fail-closed: preserves active generation, rollback previous generation, and
     any leased generation; aborts if journal is pending or any lease is corrupt."""
+    gc_unreferenced_generations_at(store_root, -1, timeout_secs)
+
+@allow(primitive_api) # reason: explicit Unix timestamp and lock timeout in seconds
+pub fn gc_unreferenced_generations_at(store_root: text, now_unix_seconds: i64,
+        timeout_secs: i64) -> Result<[text], text>:
+    """Garbage-collect unreferenced generations under exclusive store lock,
+    reclaiming leases expired at or before now_unix_seconds (when >= 0) while
+    failing closed on any corrupt lease or pending journal."""
     _ensure_store_dirs(store_root)?
     val lock = FileLock.acquire(store_root + "/.store", timeout_secs)?
 
@@ -472,21 +561,13 @@ pub fn gc_unreferenced_generations(store_root: text, timeout_secs: i64) -> Resul
     if ptr.previous != "":
         keep[ptr.previous] = true
 
-    val lease_dir = store_root + "/leases"
-    if is_dir(lease_dir):
-        for item in dir_list(lease_dir):
-            if not item.ends_with(".lease"):
-                continue
-            val lpath = lease_dir + "/" + item
-            if not file_is_regular_no_follow(lpath):
-                lock.release()
-                return Err("Refusing GC: non-regular lease entry '{item}'")
-            val kv = _kv_parse(file_read(lpath))
-            val lgen = if kv.contains_key("generation"): kv["generation"] else: ""
-            if lgen == "":
-                lock.release()
-                return Err("Refusing GC: corrupt lease '{item}' missing generation")
-            keep[lgen] = true
+    val leased = match _collect_leased_generations(store_root, now_unix_seconds, true):
+        case Ok(m): m
+        case Err(err):
+            lock.release()
+            return Err(err)
+    for lgen in leased.keys():
+        keep[lgen] = true
 
     var reclaimed: [text] = []
     val gens_dir = store_root + "/generations"
@@ -547,5 +628,6 @@ pub fn read_active_pointer(store_root: text) -> Result<StorePointer, text>:
 
 export StoreCommitReceipt, StoreRecoveryOutcome, StorePointer, StoreFileSpec
 export init_store, commit_generation, recover_journal
-export acquire_lease, release_lease, gc_unreferenced_generations
+export acquire_lease, renew_lease, release_lease
+export gc_unreferenced_generations, gc_unreferenced_generations_at
 export rollback_generation, read_active_pointer

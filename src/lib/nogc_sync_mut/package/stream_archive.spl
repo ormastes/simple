@@ -4,9 +4,13 @@
 # arbitrary short-read framing resilience, local PAX metadata compatibility,
 # streaming SHA-256 verification, and retained positional file streaming.
 
-use std.common.archive.ustar.{UstarEntryHeader}
+use std.common.archive.ustar.{UstarEntryHeader, ustar_encode_pax_header}
 use std.common.archive.ustar_stream.{UstarStreamEvent, UstarStreamReader}
 use std.common.archive.ustar_stream_writer.{UstarStreamWriter}
+use std.common.compress.deflate.{deflate_compress}
+use std.common.compress.lz4.{CompressionLevel, CompressionOptions, lz4_compress_frame, lz4_decompress_frame}
+use std.common.compress.types.{CompressionCodec}
+use std.nogc_sync_mut.compression.gzip.inflate.{inflate_member_bounded}
 use std.nogc_sync_mut.compression.gzip.package_stream_v1.{
     GzipPackageStreamV1, GzipStreamStepV1, GzipStreamErrorV1
 }
@@ -17,7 +21,14 @@ use std.nogc_sync_mut.compression.gzip.package_stored_encoder_v1.{
     GzipStoredEncoderV1, GzipStoredEncodeLimitsV1, gzip_stored_encoded_size_v1
 }
 use std.common.crypto.sha256.{sha256_stream_v1_new}
-use std.nogc_sync_mut.io.retained_file.{retained_file_open, retained_file_identity_unchanged}
+use std.nogc_sync_mut.io.retained_file.{retained_file_open, retained_file_read_exact_at, retained_file_identity_unchanged}
+
+pub enum ArchiveCodec:
+    RawUstar
+    GzipStored
+    GzipFixedDeflate
+    ZlibDeflate
+    Lz4Frame
 
 @allow(primitive_api) # reason: archive member wire mode is an explicit POSIX permission integer
 pub struct StreamPackageMember:
@@ -444,6 +455,236 @@ pub fn read_file_exact_streaming(path: text, chunk_size: i64, max_bytes: i64,
 
     Ok(out.data)
 
-export StreamPackageMember, StreamArchiveReceipt
-export encode_ustar_streaming, decode_ustar_streaming, decode_ustar_with_local_pax_streaming
-export encode_targz_streaming, decode_targz_streaming, read_file_exact_streaming
+fn _text_to_u8(s: text) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    val n = s.byte_len()
+    while i < n:
+        out.push(s.byte_at(i).to_u8())
+        i = i + 1
+    out
+
+pub fn encode_pax_record(key: text, value: text) -> Result<[u8], text>:
+    """Encode a canonical POSIX.1-2001 PAX record '<len> <key>=<value>\\n'."""
+    if key == "" or key.contains("=") or key.contains("\n") or value.contains("\n"):
+        return Err("Invalid PAX key or value")
+    val body = " " + key + "=" + value + "\n"
+    val body_len = body.byte_len()
+    var total = body_len + 1
+    var attempts = 0
+    while attempts < 8:
+        val prefix = total.to_string()
+        val candidate = prefix.byte_len() + body_len
+        if candidate == total:
+            return Ok(_text_to_u8(prefix + body))
+        total = candidate
+        attempts = attempts + 1
+    Err("Failed to converge PAX record length")
+
+@allow(primitive_api) # reason: explicit wire budgets and PAX profile flags (UTF-8 and global 'g' headers)
+pub fn decode_ustar_with_pax_streaming(ustar_bytes: [u8], chunk_size: i64, max_bytes: i64,
+        max_files: i64, max_entry_bytes: i64, max_pax_bytes: i64,
+        allow_utf8: bool, allow_global_pax: bool) -> Result<[StreamPackageMember], text>:
+    """Decode USTAR stream admitting bounded local ('x') and optional global ('g') PAX headers."""
+    if chunk_size < 1 or chunk_size > max_bytes:
+        return Err("Invalid PAX decode chunk_size: {chunk_size}")
+    var reader = UstarStreamReader.create_with_pax_profile(
+        max_bytes, max_files, max_entry_bytes, chunk_size, max_pax_bytes, allow_utf8, allow_global_pax)?
+    var collector = _UstarCollector.create()
+    val total_len = ustar_bytes.len() as i64
+    var pos: i64 = 0
+    while pos < total_len:
+        val end = if pos + chunk_size < total_len: pos + chunk_size else: total_len
+        val chunk = _slice_u8(ustar_bytes, pos, end)
+        val events = reader.feed(chunk)?
+        collector.consume(events)?
+        pos = end
+    reader.finish()?
+    if collector.active:
+        return Err("Incomplete PAX USTAR member at stream finish")
+    Ok(collector.members)
+
+fn _adler32(data: [u8]) -> u32:
+    var a: u32 = 1u32
+    var b: u32 = 0u32
+    var i = 0
+    while i < data.len():
+        a = (a + data[i].to_u32()) % 65521u32
+        b = (b + a) % 65521u32
+        i = i + 1
+    (b << 16u32) | a
+
+fn _encode_zlib_rfc1950(plain: [u8]) -> [u8]:
+    val raw = deflate_compress(plain)
+    var out: [u8] = [0x78u8, 0x01u8]
+    for b in raw:
+        out.push(b)
+    val csum = _adler32(plain)
+    out.push(((csum >> 24u32) & 0xFFu32).to_u8())
+    out.push(((csum >> 16u32) & 0xFFu32).to_u8())
+    out.push(((csum >> 8u32) & 0xFFu32).to_u8())
+    out.push((csum & 0xFFu32).to_u8())
+    out
+
+fn _decode_zlib_rfc1950_bounded(data: [u8], max_expanded: i64) -> Result<[u8], text>:
+    if data.len() < 6:
+        return Err("Truncated RFC 1950 zlib stream")
+    val cmf = data[0].to_u32()
+    val flg = data[1].to_u32()
+    if (cmf & 0x0Fu32) != 8u32 or ((cmf << 8u32) + flg) % 31u32 != 0u32:
+        return Err("Malformed RFC 1950 zlib header")
+    if (flg & 0x20u32) != 0u32:
+        return Err("Preset zlib dictionary is unsupported")
+    val deflated_end = data.len() - 4
+    var raw: [u8] = []
+    var i = 2
+    while i < deflated_end:
+        raw.push(data[i])
+        i = i + 1
+    val inflated = match inflate_member_bounded(raw, 0, max_expanded):
+        case Some(out): out
+        case None: return Err("Malformed or over-budget RFC 1950 zlib DEFLATE stream")
+    if inflated.end != (raw.len() as i64):
+        return Err("Trailing bytes inside RFC 1950 zlib DEFLATE payload")
+    val expected_adler = (data[deflated_end].to_u32() << 24u32) |
+        (data[deflated_end + 1].to_u32() << 16u32) |
+        (data[deflated_end + 2].to_u32() << 8u32) |
+        data[deflated_end + 3].to_u32()
+    if _adler32(inflated.output) != expected_adler:
+        return Err("RFC 1950 zlib Adler-32 checksum mismatch")
+    Ok(inflated.output)
+
+@allow(primitive_api) # reason: explicit codec byte budgets and chunk sizes for archive encoding
+pub fn encode_archive_codec_streaming(members: [StreamPackageMember], codec: ArchiveCodec,
+        max_ustar_bytes: i64, chunk_size: i64) -> Result<StreamArchiveReceipt, text>:
+    """Encode package members into RawUstar, GzipStored, GzipFixedDeflate, ZlibDeflate, or Lz4Frame."""
+    match codec:
+        case ArchiveCodec.RawUstar:
+            return encode_ustar_streaming(members, max_ustar_bytes, chunk_size)
+        case ArchiveCodec.GzipStored:
+            return encode_targz_streaming(members, max_ustar_bytes, chunk_size, false)
+        case ArchiveCodec.GzipFixedDeflate:
+            return encode_targz_streaming(members, max_ustar_bytes, chunk_size, true)
+        case ArchiveCodec.ZlibDeflate:
+            val ustar = encode_ustar_streaming(members, max_ustar_bytes, chunk_size)?
+            val zbytes = _encode_zlib_rfc1950(ustar.archive_bytes)
+            var h = sha256_stream_v1_new()
+            h.update(zbytes)
+            val digest = h.finish_hex() ?? ""
+            return Ok(StreamArchiveReceipt(
+                archive_bytes: zbytes,
+                archive_sha256: digest,
+                ustar_bytes_len: ustar.ustar_bytes_len,
+                member_count: members.len() as i64
+            ))
+        case ArchiveCodec.Lz4Frame:
+            val ustar = encode_ustar_streaming(members, max_ustar_bytes, chunk_size)?
+            val opts = CompressionOptions(
+                codec: CompressionCodec.lz4,
+                level: CompressionLevel(value: 1),
+                checksum: true,
+                block_mode: "independent",
+                dictionary_bytes: None,
+                dictionary_id: None,
+                content_size: Some(ustar.archive_bytes.len() as i64)
+            )
+            val lbytes = lz4_compress_frame(ustar.archive_bytes, opts)
+            if lbytes.len() == 0:
+                return Err("LZ4 frame compression produced empty output")
+            var h = sha256_stream_v1_new()
+            h.update(lbytes)
+            val digest = h.finish_hex() ?? ""
+            return Ok(StreamArchiveReceipt(
+                archive_bytes: lbytes,
+                archive_sha256: digest,
+                ustar_bytes_len: ustar.ustar_bytes_len,
+                member_count: members.len() as i64
+            ))
+
+@allow(primitive_api) # reason: explicit codec streaming budgets, expected SHA-256, and gzip header toggle
+pub fn decode_archive_codec_streaming(archive_bytes: [u8], codec: ArchiveCodec, chunk_size: i64,
+        max_ustar_bytes: i64, max_files: i64, max_entry_bytes: i64, expected_sha256: text,
+        allow_optional_gzip_headers: bool) -> Result<[StreamPackageMember], text>:
+    """Decode package archive bytes using the selected codec profile with exact SHA-256 and bounds."""
+    match codec:
+        case ArchiveCodec.RawUstar:
+            return decode_ustar_streaming(archive_bytes, chunk_size, max_ustar_bytes, max_files, max_entry_bytes, expected_sha256)
+        case ArchiveCodec.GzipStored:
+            return decode_targz_streaming(archive_bytes, chunk_size, max_ustar_bytes, max_files, max_entry_bytes, expected_sha256, allow_optional_gzip_headers)
+        case ArchiveCodec.GzipFixedDeflate:
+            return decode_targz_streaming(archive_bytes, chunk_size, max_ustar_bytes, max_files, max_entry_bytes, expected_sha256, allow_optional_gzip_headers)
+        case ArchiveCodec.ZlibDeflate:
+            if expected_sha256 != "":
+                var h = sha256_stream_v1_new()
+                h.update(archive_bytes)
+                val actual_sha = h.finish_hex() ?? ""
+                if actual_sha != expected_sha256:
+                    return Err("Zlib archive SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}")
+            val plain = _decode_zlib_rfc1950_bounded(archive_bytes, max_ustar_bytes)?
+            return decode_ustar_streaming(plain, chunk_size, max_ustar_bytes, max_files, max_entry_bytes, "")
+        case ArchiveCodec.Lz4Frame:
+            if expected_sha256 != "":
+                var h = sha256_stream_v1_new()
+                h.update(archive_bytes)
+                val actual_sha = h.finish_hex() ?? ""
+                if actual_sha != expected_sha256:
+                    return Err("LZ4 archive SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}")
+            val plain = match lz4_decompress_frame(archive_bytes):
+                case Ok(bytes): bytes
+                case Err(_): return Err("Malformed LZ4 frame stream")
+            if (plain.len() as i64) > max_ustar_bytes:
+                return Err("LZ4 expanded archive exceeds max_ustar_bytes ({max_ustar_bytes})")
+            return decode_ustar_streaming(plain, chunk_size, max_ustar_bytes, max_files, max_entry_bytes, "")
+
+@allow(primitive_api) # reason: exact positional byte offset, length, and chunk ceiling for retained pread
+pub fn read_file_range_exact_streaming(path: text, offset: u64, length: i64, chunk_size: i64,
+        max_bytes: i64, expected_sha256: text) -> Result<[u8], text>:
+    """Read an exact byte range [offset, offset+length) via retained positional pread
+    without moving the sequential cursor, verifying unchanged file identity, EOF bounds, and SHA-256."""
+    if chunk_size < 1 or chunk_size > 1048576 or length < 0 or length > max_bytes or max_bytes < 0:
+        return Err("Invalid positional streaming read limits")
+    var rf = retained_file_open(path, max_bytes as u64, false)?
+    if offset > rf.size or (length as u64) > rf.size - offset:
+        rf.close()
+        return Err("Positional read range exceeds file EOF")
+    var hasher = sha256_stream_v1_new()
+    var out = _ByteAcc(data: [])
+    var cursor = offset
+    var remaining = length
+    while remaining > 0:
+        val step = if remaining > chunk_size: chunk_size else: remaining
+        val chunk = match retained_file_read_exact_at(rf, cursor, step):
+            case Ok(bytes): bytes
+            case Err(err):
+                rf.close()
+                return Err(err)
+        hasher.update(chunk)
+        out.push_all(chunk)
+        cursor = cursor + (step as u64)
+        remaining = remaining - step
+    if rf.position != 0u64:
+        rf.close()
+        return Err("Positional read unexpectedly modified sequential cursor")
+    match retained_file_identity_unchanged(rf):
+        case Ok(unchanged):
+            if not unchanged:
+                rf.close()
+                return Err("File identity changed during positional streaming read")
+        case Err(err):
+            rf.close()
+            return Err(err)
+    rf.close()
+    if (out.data.len() as i64) != length:
+        return Err("Positional read length mismatch")
+    val actual_sha = hasher.finish_hex() ?? ""
+    if expected_sha256 != "" and expected_sha256 != actual_sha:
+        return Err("Positional range SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}")
+    Ok(out.data)
+
+export ArchiveCodec, StreamPackageMember, StreamArchiveReceipt
+export encode_pax_record, ustar_encode_pax_header
+export encode_ustar_streaming, decode_ustar_streaming
+export decode_ustar_with_local_pax_streaming, decode_ustar_with_pax_streaming
+export encode_targz_streaming, decode_targz_streaming
+export encode_archive_codec_streaming, decode_archive_codec_streaming
+export read_file_exact_streaming, read_file_range_exact_streaming
