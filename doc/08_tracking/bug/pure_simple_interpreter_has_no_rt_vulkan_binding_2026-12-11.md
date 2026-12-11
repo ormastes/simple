@@ -112,3 +112,6 @@ to do.
 Close this record on `VK_PROBE PASS` from a self-hosted binary, on either
 the run path or the AOT path. That close criterion is carried over from
 `stage2_binary_vulkan_backend_init_segfault_2026-08-09`.
+
+A SIGSEGV on the self-hosted AOT native-build VK probe reopens
+`stage2_binary_vulkan_backend_init_segfault_2026-08-09`.

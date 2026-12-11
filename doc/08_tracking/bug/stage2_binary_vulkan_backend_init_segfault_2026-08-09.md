@@ -8,10 +8,11 @@ Left OPEN.
 
 
 - **ID:** stage2_binary_vulkan_backend_init_segfault_2026-08-09
-- **Status:** RESOLVED-DISAPPEARED 2026-12-11 (see the last section). The
-  init failure that remains is tracked as
-  `pure_simple_interpreter_has_no_rt_vulkan_binding_2026-12-11`. Earlier status:
-  OPEN — p3fix-lane BLOCKED, verbatim grant recorded 2026-11-11.
+- **Status:** SUPERSEDED 2026-12-11 by
+  `pure_simple_interpreter_has_no_rt_vulkan_binding_2026-12-11` (see the last
+  section). If the self-hosted AOT native-build VK probe hits a SIGSEGV, reopen
+  this record. Earlier status: OPEN — p3fix-lane BLOCKED, verbatim grant
+  recorded 2026-11-11.
 - **Found by:** gui/web/2D vulkan showcase sweep, 2026-08-09
 - **Area:** pure-Simple self-hosted runtime (stage2 authority binary) ×
   `std.gpu.engine2d.backend_vulkan` SFFI path
@@ -199,7 +200,7 @@ verified on this artifact; name that gap rather than closing.
 - **Remaining:** `VulkanBackend.init` returns false only on the self-hosted
   binary. Diagnosing why is the next step.
 
-## 2026-12-11 sub4-p2-deep: RESOLVED-DISAPPEARED, init failure split out
+## 2026-12-11 sub4-p2-deep: SUPERSEDED by the pure-HIR interpreter rt_vulkan record
 
 - **Binary:** stage2-admitted
   `/home/yoon/dev/simple-stage2-unblock/build/s2tip/stage3/aarch64-unknown-linux-gnu/stage2-admitted/simple`

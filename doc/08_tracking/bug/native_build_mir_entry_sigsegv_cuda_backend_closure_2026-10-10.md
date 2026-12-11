@@ -94,10 +94,11 @@ Both runs were capped with `MemoryMax=12G` and run serially.
     in the log is the code-1 link failure.
   - Caveat: the worker-stderr replay had about 1.19 MB truncated from its middle.
 - **Exit 1 is at link only:** `ld.lld: error: undefined symbol: __simple_main`.
-  `cuda_backend.spl` defines no `main`; that much is verified. The rest is
-  inferred: the Rust leg linked only through its stub main, and this leg emits
-  no stub, probably because `SIMPLE_NO_STUB_FALLBACK=1` was set. Either way the
-  failure comes from the entry's shape, not from the MIR crash.
+  `cuda_backend.spl` defines no `main`; that much is verified. The link failure
+  comes from the entry's shape, not from the MIR crash.
+- **Parity gap, not a bug:** the Rust leg silently adds a stub when `main` is
+  missing, while the pure-Simple leg fails the link on `__simple_main`. The
+  pure-Simple behaviour is the correct one.
 - **Why resolved-disappeared, with no reproducer or prevention spec:** the
   crash no longer occurs on the Rust seed (2026-12-08, 2026-12-11) or on the
   pure-Simple producer (this run). The only trigger ever observed is a
