@@ -144,11 +144,33 @@ run_scan() (
     return 0
 )
 
-selftest() {
+selftest() (
     _d=$(mktemp -d) || { echo "ERROR — selftest cannot create temp dir"; return 2; }
     _here=$(pwd)
-    cd "$_d" || return 2
-    git init -q . && git config user.email t@t && git config user.name t && git config core.autocrlf false
+    trap 'cd "$_here" && rm -rf "$_d"' 0
+    _fixture_repo=$_d/repo
+    _fixture_env=$_d/env
+    mkdir -p "$_fixture_repo" "$_fixture_env/home" "$_fixture_env/xdg" "$_fixture_env/template" || return 2
+    : > "$_fixture_env/gitconfig" || return 2
+    # Isolate fixture inputs only. The actual revision scan below retains the
+    # caller's environment and is never cached. Global attributes, hooks,
+    # templates and tar options must not silently change a fixture verdict.
+    _fixture_inherited=$(env) || return 2
+    _fixture_git_names=$(printf '%s\n' "$_fixture_inherited" |
+        "$AWK_BIN" -F= '/^GIT_[A-Za-z0-9_]+=/ { print $1 }') || return 2
+    unset _fixture_inherited
+    for _fixture_name in $_fixture_git_names; do
+        unset "$_fixture_name" || return 2
+    done
+    unset TAR_OPTIONS
+    export HOME="$_fixture_env/home" XDG_CONFIG_HOME="$_fixture_env/xdg"
+    export GIT_CONFIG_GLOBAL="$_fixture_env/gitconfig" GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1
+    export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+    export LC_ALL=C LANG=C
+    cd "$_fixture_repo" || return 2
+    git init -q --template="$_fixture_env/template" . &&
+        git config user.email t@t && git config user.name t &&
+        git config core.autocrlf false || return 2
     mkdir -p doc/08_tracking/bug t
     _row() { printf '    %s, P2, %s, "t", f.spl, 1, -, 2026-01-01, 2026-01-01, true\n' "$1" "$2"; }
     _db() { # <status of b1> <log line or empty>
@@ -183,7 +205,7 @@ selftest() {
     _expect "shard closure cannot borrow evidence from frozen legacy history" 1
     cd t || return 2
     _expect "shard closure is checked from a repository subdirectory" 1
-    cd "$_d" || return 2
+    cd "$_fixture_repo" || return 2
     _shard b1 closed "close_evidence reproducer=t/a_spec.spl prevention=t/b_spec.spl"
     _commit shard-evidence; _expect "canonical active shard evidence passes" 0
     printf 'strings |id, value|\n' > "$SHARDS/old.sdn"
@@ -198,14 +220,61 @@ selftest() {
     printf '%s export-ignore\n' "$SHARDS/b1.sdn" > .gitattributes
     _shard b1 open ""; _commit omitted-shard
     _expect "committed shard omitted by archive attributes is an error" 2
-    cd "$_here" && rm -rf "$_d"
     if [ "$_fail" -ne 0 ]; then echo "FAIL — selftest"; return 1; fi
     echo "selftest ok (14 fixtures)"; return 0
-}
+)
+
+# Cache only a successful implicit run of the hermetic 14 fixtures.
+# Key each input independently and check every read, then hash the manifest.
+# The shared marker library is the storage owner; never cache run_scan.
+implicit_selftest_key() (
+    [ "${SELFTEST_GREEN_MARKER_DIR:-}" != none ] || return 1
+    [ "$AWK_BIN" = awk ] || return 1
+    _root=$HERE/../..
+    _meta=$(mktemp) || return 1
+    trap 'rm -f "$_meta"' 0
+    _os=$(uname -s) || return 1
+    printf '%s\n' "$_os" "${PATH:-}" > "$_meta" || return 1
+    set -- "$HERE/check-bug-close-evidence.shs" "$HERE/bug-db-shard.shs" \
+        "$HERE/sdn-seal-lib.shs" "$_root/scripts/lib/host.shs" \
+        "$_root/config/check/sdn_seal_policy.sdn" "$SELFTEST_MARKER_LIB"
+    for _tool in git awk sh tar find sort comm grep mktemp mkdir rm cat dirname wc tr sha256sum uname env; do
+        _tool_path=$(command -v "$_tool") || return 1
+        set -- "$@" "$_tool_path"
+    done
+    for _input in "$@"; do
+        [ -f "$_input" ] && [ -r "$_input" ] || return 1
+        _digest=$(sha256sum < "$_input") || return 1
+        _digest=${_digest%% *}
+        case "$_digest" in ''|*[!0-9a-f]*) return 1 ;; esac
+        [ "${#_digest}" -eq 64 ] || return 1
+        case "$_input" in
+            "$HERE"/*) _label=guard/${_input#"$HERE"/} ;;
+            *) _label=$_input ;;
+        esac
+        printf '%s %s\n' "$_digest" "$_label" >> "$_meta" || return 1
+    done
+    _key=$(sha256sum < "$_meta") || return 1
+    _key=${_key%% *}
+    case "$_key" in ''|*[!0-9a-f]*) return 1 ;; esac
+    [ "${#_key}" -eq 64 ] || return 1
+    printf '%s\n' "$_key"
+)
 
 case "${1:-}" in
     --selftest) selftest; exit $? ;;
 esac
-_st=$(selftest 2>&1) || { echo "$_st"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
+_stk=""
+if [ -r "$HERE/lib/selftest-green-marker.shs" ]; then
+    SELFTEST_MARKER_LIB=$HERE/lib/selftest-green-marker.shs
+    . "$HERE/lib/selftest-green-marker.shs"
+    _stk=$(implicit_selftest_key) || _stk=""
+fi
+if [ -n "$_stk" ] && selftest_marker_hit "$_stk"; then
+    echo "selftest ok (14 fixtures; exact content/toolchain previously verified on this host)"
+else
+    _st=$(selftest 2>&1) || { echo "$_st"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
+    [ -z "$_stk" ] || selftest_marker_record "$_stk"
+fi
 run_scan "${1:-origin/main..HEAD}"
 exit $?
