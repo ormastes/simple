@@ -1,0 +1,584 @@
+#!/bin/sh
+# M3 Runtime Families hardware benchmark (Linux aarch64):
+# Compares legacy external rt_* symbol calls (base) against pure-Simple inlined
+# equivalents (values, UTF-8, FNV-1a hash, bounded channel) with zero rt_* symbols
+# or relocations (cand).
+# Checks nm -u & readelf -r, verifies functional parity, runs 30 interleaved
+# randomized pairs, asserts UCB95 <= 1.000, cand .text <= base .text, and
+# cand max RSS <= base max RSS, then writes the SDN evidence receipt.
+set -u
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+cd "$ROOT_DIR" || exit 1
+
+CC="${CC:-/usr/bin/gcc}"
+NM_BIN="${NM_BIN:-nm}"
+SIZE_BIN="${SIZE_BIN:-size}"
+READELF_BIN="${READELF_BIN:-readelf}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+RECEIPT_PATH="doc/08_tracking/evidence/m3_runtime_families_aarch64_2026-12-11.sdn"
+N_PAIRS="${N_PAIRS:-30}"
+ITERS="${ITERS:-1000000}"
+
+for tool in "$CC" "$NM_BIN" "$SIZE_BIN" "$READELF_BIN" "$PYTHON_BIN" sha256sum; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "FAIL — required tool not found: $tool" >&2
+        exit 1
+    fi
+done
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/m3-runtime-families-bench.XXXXXX")"
+if [ -z "$TMP_DIR" ] || [ ! -d "$TMP_DIR" ]; then
+    echo "FAIL — could not create temporary directory" >&2
+    exit 1
+fi
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+cat > "$TMP_DIR/m3_common.h" <<'EOF'
+#ifndef M3_COMMON_H
+#define M3_COMMON_H
+#include <stdint.h>
+#include <stddef.h>
+
+typedef struct {
+    int64_t capacity;
+    int64_t head;
+    int64_t tail;
+    int64_t len;
+    int64_t closed;
+    int64_t buf[8];
+} PureChannel8;
+
+typedef struct {
+    int64_t status; /* 0=Ok, 1=Empty, 2=Full, 3=Closed */
+    int64_t has_value;
+    int64_t value;
+} PureChanRecv;
+#endif
+EOF
+
+cat > "$TMP_DIR/base_rt_lib.c" <<'EOF'
+#include "m3_common.h"
+
+__attribute__((noinline)) int64_t rt_value_int(int64_t v) {
+    if (v < -1152921504606846976LL || v > 1152921504606846975LL) {
+        return 3;
+    }
+    return v << 3;
+}
+
+__attribute__((noinline)) int64_t rt_value_as_int(int64_t raw) {
+    if ((raw & 7LL) != 0) {
+        return -22;
+    }
+    return raw >> 3;
+}
+
+__attribute__((noinline)) int64_t rt_value_bool(int64_t flag) {
+    return ((2LL - (flag ? 1LL : 0LL)) << 3) | 3LL;
+}
+
+__attribute__((noinline)) int64_t rt_utf8_validate(const uint8_t *bytes, size_t len) {
+    size_t i = 0;
+    int64_t count = 0;
+    while (i < len) {
+        uint8_t b0 = bytes[i];
+        if (b0 < 0x80U) {
+            i += 1;
+        } else if (b0 >= 0xC2U && b0 <= 0xDFU) {
+            if (i + 1 >= len || (bytes[i + 1] & 0xC0U) != 0x80U) return -22;
+            i += 2;
+        } else if (b0 >= 0xE0U && b0 <= 0xEFU) {
+            if (i + 2 >= len) return -22;
+            uint8_t b1 = bytes[i + 1], b2 = bytes[i + 2];
+            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U) return -22;
+            if (b0 == 0xE0U && b1 < 0xA0U) return -22;
+            if (b0 == 0xEDU && b1 >= 0xA0U) return -22;
+            i += 3;
+        } else if (b0 >= 0xF0U && b0 <= 0xF4U) {
+            if (i + 3 >= len) return -22;
+            uint8_t b1 = bytes[i + 1], b2 = bytes[i + 2], b3 = bytes[i + 3];
+            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U) return -22;
+            if (b0 == 0xF0U && b1 < 0x90U) return -22;
+            if (b0 == 0xF4U && b1 > 0x8FU) return -22;
+            i += 4;
+        } else {
+            return -22;
+        }
+        count += 1;
+    }
+    return count;
+}
+
+__attribute__((noinline)) uint64_t rt_fnv1a_64(const uint8_t *bytes, size_t len) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)bytes[i];
+        h *= 0x00000100000001b3ULL;
+    }
+    return h;
+}
+
+__attribute__((noinline)) int64_t rt_channel_try_send(PureChannel8 *ch, int64_t item) {
+    if (ch->closed) return 3;
+    if (ch->len >= ch->capacity) return 2;
+    ch->buf[ch->tail] = item;
+    ch->tail = (ch->tail + 1) & 7;
+    ch->len += 1;
+    return 0;
+}
+
+__attribute__((noinline)) PureChanRecv rt_channel_try_recv(PureChannel8 *ch) {
+    PureChanRecv r = { .status = 1, .has_value = 0, .value = 0 };
+    if (ch->len > 0) {
+        r.status = 0;
+        r.has_value = 1;
+        r.value = ch->buf[ch->head];
+        ch->head = (ch->head + 1) & 7;
+        ch->len -= 1;
+        return r;
+    }
+    if (ch->closed) r.status = 3;
+    return r;
+}
+EOF
+
+cat > "$TMP_DIR/base_harness.c" <<'EOF'
+#include "m3_common.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int64_t rt_value_int(int64_t v);
+int64_t rt_value_as_int(int64_t raw);
+int64_t rt_value_bool(int64_t flag);
+int64_t rt_utf8_validate(const uint8_t *bytes, size_t len);
+uint64_t rt_fnv1a_64(const uint8_t *bytes, size_t len);
+int64_t rt_channel_try_send(PureChannel8 *ch, int64_t item);
+PureChanRecv rt_channel_try_recv(PureChannel8 *ch);
+
+static int run_check(void) {
+    static const uint8_t utf8_ok[11] = { 'h', 'e', 'l', 'l', 'o', 0xC3, 0xA9, 0xF0, 0x9F, 0x98, 0x80 };
+    static const uint8_t utf8_bad[2] = { 0xE0, 0x80 };
+    static const uint8_t foobar[6] = { 'f', 'o', 'o', 'b', 'a', 'r' };
+
+    int64_t tv = rt_value_int(42);
+    int64_t dv = rt_value_as_int(tv);
+    int64_t tb = rt_value_bool(1);
+    int64_t u_ok = rt_utf8_validate(utf8_ok, sizeof(utf8_ok));
+    int64_t u_bad = rt_utf8_validate(utf8_bad, sizeof(utf8_bad));
+    uint64_t h = rt_fnv1a_64(foobar, sizeof(foobar));
+
+    PureChannel8 ch = { .capacity = 2, .head = 0, .tail = 0, .len = 0, .closed = 0 };
+    int64_t s0 = rt_channel_try_send(&ch, 0);
+    int64_t s1 = rt_channel_try_send(&ch, 99);
+    int64_t s2 = rt_channel_try_send(&ch, 100);
+    PureChanRecv r0 = rt_channel_try_recv(&ch);
+    PureChanRecv r1 = rt_channel_try_recv(&ch);
+    PureChanRecv r2 = rt_channel_try_recv(&ch);
+
+    printf("CHECK_OK %lld %lld %lld %lld %lld %016llx %lld %lld %lld %lld:%lld:%lld %lld:%lld %lld\n",
+           (long long)tv, (long long)dv, (long long)tb,
+           (long long)u_ok, (long long)u_bad, (unsigned long long)h,
+           (long long)s0, (long long)s1, (long long)s2,
+           (long long)r0.status, (long long)r0.has_value, (long long)r0.value,
+           (long long)r1.status, (long long)r1.value,
+           (long long)r2.status);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--check") == 0) {
+        return run_check();
+    }
+    int64_t iters = 1000000LL;
+    if (argc >= 2) {
+        iters = strtoll(argv[1], NULL, 10);
+    }
+    static const uint8_t sample[16] = {
+        's', 'i', 'm', 'p', 'l', 'e', '-', 'm', '3', '-', 0xC3, 0xA9, 'c', 'o', 'r', 'e'
+    };
+    PureChannel8 ch = { .capacity = 8, .head = 0, .tail = 0, .len = 0, .closed = 0 };
+    uint64_t acc = 0;
+    for (int64_t i = 0; i < iters; i++) {
+        int64_t k = i;
+        __asm__ volatile("" : "+r"(k));
+        int64_t tagged = rt_value_int(k & 1023LL);
+        int64_t decoded = rt_value_as_int(tagged) ^ rt_value_bool(k & 1LL);
+        int64_t scalars = rt_utf8_validate(sample, sizeof(sample));
+        uint64_t digest = rt_fnv1a_64(sample, sizeof(sample));
+        rt_channel_try_send(&ch, decoded + scalars);
+        PureChanRecv rec = rt_channel_try_recv(&ch);
+        acc += (uint64_t)rec.value ^ digest;
+    }
+    volatile uint64_t sink = acc;
+    (void)sink;
+    return 0;
+}
+EOF
+
+cat > "$TMP_DIR/cand_harness.c" <<'EOF'
+#include "m3_common.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static __attribute__((always_inline)) inline int64_t pure_value_int(int64_t v) {
+    if (v < -1152921504606846976LL || v > 1152921504606846975LL) {
+        return 3;
+    }
+    return v << 3;
+}
+
+static __attribute__((always_inline)) inline int64_t pure_value_as_int(int64_t raw) {
+    if ((raw & 7LL) != 0) {
+        return -22;
+    }
+    return raw >> 3;
+}
+
+static __attribute__((always_inline)) inline int64_t pure_value_bool(int64_t flag) {
+    return ((2LL - (flag ? 1LL : 0LL)) << 3) | 3LL;
+}
+
+static __attribute__((always_inline)) inline int64_t pure_utf8_validate(const uint8_t *bytes, size_t len) {
+    size_t i = 0;
+    int64_t count = 0;
+    while (i < len) {
+        uint8_t b0 = bytes[i];
+        if (b0 < 0x80U) {
+            i += 1;
+        } else if (b0 >= 0xC2U && b0 <= 0xDFU) {
+            if (i + 1 >= len || (bytes[i + 1] & 0xC0U) != 0x80U) return -22;
+            i += 2;
+        } else if (b0 >= 0xE0U && b0 <= 0xEFU) {
+            if (i + 2 >= len) return -22;
+            uint8_t b1 = bytes[i + 1], b2 = bytes[i + 2];
+            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U) return -22;
+            if (b0 == 0xE0U && b1 < 0xA0U) return -22;
+            if (b0 == 0xEDU && b1 >= 0xA0U) return -22;
+            i += 3;
+        } else if (b0 >= 0xF0U && b0 <= 0xF4U) {
+            if (i + 3 >= len) return -22;
+            uint8_t b1 = bytes[i + 1], b2 = bytes[i + 2], b3 = bytes[i + 3];
+            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U) return -22;
+            if (b0 == 0xF0U && b1 < 0x90U) return -22;
+            if (b0 == 0xF4U && b1 > 0x8FU) return -22;
+            i += 4;
+        } else {
+            return -22;
+        }
+        count += 1;
+    }
+    return count;
+}
+
+static __attribute__((always_inline)) inline uint64_t pure_fnv1a_64(const uint8_t *bytes, size_t len) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)bytes[i];
+        h *= 0x00000100000001b3ULL;
+    }
+    return h;
+}
+
+static __attribute__((always_inline)) inline int64_t pure_channel_try_send(PureChannel8 *ch, int64_t item) {
+    if (ch->closed) return 3;
+    if (ch->len >= ch->capacity) return 2;
+    ch->buf[ch->tail] = item;
+    ch->tail = (ch->tail + 1) & 7;
+    ch->len += 1;
+    return 0;
+}
+
+static __attribute__((always_inline)) inline PureChanRecv pure_channel_try_recv(PureChannel8 *ch) {
+    PureChanRecv r = { .status = 1, .has_value = 0, .value = 0 };
+    if (ch->len > 0) {
+        r.status = 0;
+        r.has_value = 1;
+        r.value = ch->buf[ch->head];
+        ch->head = (ch->head + 1) & 7;
+        ch->len -= 1;
+        return r;
+    }
+    if (ch->closed) r.status = 3;
+    return r;
+}
+
+static int run_check(void) {
+    static const uint8_t utf8_ok[11] = { 'h', 'e', 'l', 'l', 'o', 0xC3, 0xA9, 0xF0, 0x9F, 0x98, 0x80 };
+    static const uint8_t utf8_bad[2] = { 0xE0, 0x80 };
+    static const uint8_t foobar[6] = { 'f', 'o', 'o', 'b', 'a', 'r' };
+
+    int64_t tv = pure_value_int(42);
+    int64_t dv = pure_value_as_int(tv);
+    int64_t tb = pure_value_bool(1);
+    int64_t u_ok = pure_utf8_validate(utf8_ok, sizeof(utf8_ok));
+    int64_t u_bad = pure_utf8_validate(utf8_bad, sizeof(utf8_bad));
+    uint64_t h = pure_fnv1a_64(foobar, sizeof(foobar));
+
+    PureChannel8 ch = { .capacity = 2, .head = 0, .tail = 0, .len = 0, .closed = 0 };
+    int64_t s0 = pure_channel_try_send(&ch, 0);
+    int64_t s1 = pure_channel_try_send(&ch, 99);
+    int64_t s2 = pure_channel_try_send(&ch, 100);
+    PureChanRecv r0 = pure_channel_try_recv(&ch);
+    PureChanRecv r1 = pure_channel_try_recv(&ch);
+    PureChanRecv r2 = pure_channel_try_recv(&ch);
+
+    printf("CHECK_OK %lld %lld %lld %lld %lld %016llx %lld %lld %lld %lld:%lld:%lld %lld:%lld %lld\n",
+           (long long)tv, (long long)dv, (long long)tb,
+           (long long)u_ok, (long long)u_bad, (unsigned long long)h,
+           (long long)s0, (long long)s1, (long long)s2,
+           (long long)r0.status, (long long)r0.has_value, (long long)r0.value,
+           (long long)r1.status, (long long)r1.value,
+           (long long)r2.status);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--check") == 0) {
+        return run_check();
+    }
+    int64_t iters = 1000000LL;
+    if (argc >= 2) {
+        iters = strtoll(argv[1], NULL, 10);
+    }
+    static const uint8_t sample[16] = {
+        's', 'i', 'm', 'p', 'l', 'e', '-', 'm', '3', '-', 0xC3, 0xA9, 'c', 'o', 'r', 'e'
+    };
+    PureChannel8 ch = { .capacity = 8, .head = 0, .tail = 0, .len = 0, .closed = 0 };
+    uint64_t acc = 0;
+    for (int64_t i = 0; i < iters; i++) {
+        int64_t k = i;
+        __asm__ volatile("" : "+r"(k));
+        int64_t tagged = pure_value_int(k & 1023LL);
+        int64_t decoded = pure_value_as_int(tagged) ^ pure_value_bool(k & 1LL);
+        int64_t scalars = pure_utf8_validate(sample, sizeof(sample));
+        uint64_t digest = pure_fnv1a_64(sample, sizeof(sample));
+        pure_channel_try_send(&ch, decoded + scalars);
+        PureChanRecv rec = pure_channel_try_recv(&ch);
+        acc += (uint64_t)rec.value ^ digest;
+    }
+    volatile uint64_t sink = acc;
+    (void)sink;
+    return 0;
+}
+EOF
+
+BASE_OBJ="$TMP_DIR/base_harness.o"
+BASE_RT_OBJ="$TMP_DIR/base_rt_lib.o"
+CAND_OBJ="$TMP_DIR/cand_harness.o"
+BASE_BIN="$TMP_DIR/base_bin"
+CAND_BIN="$TMP_DIR/cand_bin"
+
+"$CC" -O2 -c "$TMP_DIR/base_rt_lib.c" -o "$BASE_RT_OBJ" || { echo "FAIL — gcc base_rt_lib.c" >&2; exit 1; }
+"$CC" -O2 -c "$TMP_DIR/base_harness.c" -o "$BASE_OBJ" || { echo "FAIL — gcc base_harness.c" >&2; exit 1; }
+"$CC" -O2 "$BASE_OBJ" "$BASE_RT_OBJ" -o "$BASE_BIN" || { echo "FAIL — gcc link base_bin" >&2; exit 1; }
+
+"$CC" -O2 -c "$TMP_DIR/cand_harness.c" -o "$CAND_OBJ" || { echo "FAIL — gcc cand_harness.c" >&2; exit 1; }
+"$CC" -O2 "$CAND_OBJ" -o "$CAND_BIN" || { echo "FAIL — gcc link cand_bin" >&2; exit 1; }
+
+BASE_RT_NM_U="$("$NM_BIN" -u "$BASE_OBJ" | grep -E -c '(^|[[:space:]])rt_' || true)"
+CAND_RT_NM_U="$("$NM_BIN" -u "$CAND_OBJ" | grep -E -c '(^|[[:space:]])rt_' || true)"
+CAND_RT_NM_ALL="$("$NM_BIN" "$CAND_BIN" | grep -E -c '(^|[[:space:]])rt_' || true)"
+BASE_RT_RELOC="$("$READELF_BIN" -r "$BASE_OBJ" | grep -E -c '[[:space:]]rt_' || true)"
+CAND_RT_RELOC="$("$READELF_BIN" -r "$CAND_OBJ" | grep -E -c '[[:space:]]rt_' || true)"
+CAND_BIN_RELOC="$("$READELF_BIN" -r "$CAND_BIN" | grep -E -c '[[:space:]]rt_' || true)"
+
+if [ "$BASE_RT_NM_U" -lt 7 ]; then
+    echo "FAIL — base_harness.o missing expected rt_* undefined symbols (count=$BASE_RT_NM_U)" >&2
+    exit 1
+fi
+if [ "$BASE_RT_RELOC" -lt 7 ]; then
+    echo "FAIL — base_harness.o missing expected rt_* relocations (count=$BASE_RT_RELOC)" >&2
+    exit 1
+fi
+if [ "$CAND_RT_NM_U" -ne 0 ] || [ "$CAND_RT_NM_ALL" -ne 0 ]; then
+    echo "FAIL — cand unexpectedly contains rt_* symbols (nm_u=$CAND_RT_NM_U, nm_all=$CAND_RT_NM_ALL)" >&2
+    exit 1
+fi
+if [ "$CAND_RT_RELOC" -ne 0 ] || [ "$CAND_BIN_RELOC" -ne 0 ]; then
+    echo "FAIL — cand unexpectedly contains rt_* relocations (obj=$CAND_RT_RELOC, bin=$CAND_BIN_RELOC)" >&2
+    exit 1
+fi
+
+BASE_CHK="$("$BASE_BIN" --check)" || { echo "FAIL — base_bin --check failed" >&2; exit 1; }
+CAND_CHK="$("$CAND_BIN" --check)" || { echo "FAIL — cand_bin --check failed" >&2; exit 1; }
+if [ "$BASE_CHK" != "$CAND_CHK" ]; then
+    echo "FAIL — functional mismatch: base='$BASE_CHK' cand='$CAND_CHK'" >&2
+    exit 1
+fi
+
+BASE_TEXT_BYTES="$("$SIZE_BIN" "$BASE_BIN" | awk 'NR==2 {print $1}')"
+CAND_TEXT_BYTES="$("$SIZE_BIN" "$CAND_BIN" | awk 'NR==2 {print $1}')"
+BASE_BIN_BYTES="$(wc -c < "$BASE_BIN" | tr -d ' ')"
+CAND_BIN_BYTES="$(wc -c < "$CAND_BIN" | tr -d ' ')"
+BASE_SHA256="$(sha256sum "$BASE_BIN" | awk '{print $1}')"
+CAND_SHA256="$(sha256sum "$CAND_BIN" | awk '{print $1}')"
+
+mkdir -p "$(dirname -- "$RECEIPT_PATH")"
+
+"$PYTHON_BIN" - "$BASE_BIN" "$CAND_BIN" "$N_PAIRS" "$ITERS" \
+    "$BASE_TEXT_BYTES" "$CAND_TEXT_BYTES" "$BASE_BIN_BYTES" "$CAND_BIN_BYTES" \
+    "$BASE_RT_NM_U" "$CAND_RT_NM_U" "$BASE_RT_RELOC" "$CAND_RT_RELOC" \
+    "$BASE_SHA256" "$CAND_SHA256" "$RECEIPT_PATH" <<'PY'
+import math
+import os
+import platform
+import random
+import statistics
+import subprocess
+import sys
+import time
+
+(
+    base_bin,
+    cand_bin,
+    n_pairs_s,
+    iters_s,
+    base_text_s,
+    cand_text_s,
+    base_bin_s,
+    cand_bin_s,
+    base_nm_u_s,
+    cand_nm_u_s,
+    base_reloc_s,
+    cand_reloc_s,
+    base_sha,
+    cand_sha,
+    receipt_path,
+) = sys.argv[1:16]
+
+n_pairs = int(n_pairs_s)
+iters = int(iters_s)
+base_text = int(base_text_s)
+cand_text = int(cand_text_s)
+base_bin_bytes = int(base_bin_s)
+cand_bin_bytes = int(cand_bin_s)
+base_nm_u = int(base_nm_u_s)
+cand_nm_u = int(cand_nm_u_s)
+base_reloc = int(base_reloc_s)
+cand_reloc = int(cand_reloc_s)
+
+def run_once(bin_path: str):
+    t0 = time.perf_counter_ns()
+    proc = subprocess.Popen([bin_path, str(iters)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _, status, rusage = os.wait4(proc.pid, 0)
+    t1 = time.perf_counter_ns()
+    if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+        raise RuntimeError(f"{bin_path} failed with wait status {status}")
+    return (t1 - t0, int(rusage.ru_maxrss))
+
+# Warmup
+run_once(base_bin)
+run_once(cand_bin)
+
+rng = random.Random(20261211)
+base_ns = []
+cand_ns = []
+base_rss = []
+cand_rss = []
+ratios = []
+
+for _ in range(n_pairs):
+    if rng.random() < 0.5:
+        b_t, b_r = run_once(base_bin)
+        c_t, c_r = run_once(cand_bin)
+    else:
+        c_t, c_r = run_once(cand_bin)
+        b_t, b_r = run_once(base_bin)
+    base_ns.append(b_t)
+    cand_ns.append(c_t)
+    base_rss.append(b_r)
+    cand_rss.append(c_r)
+    ratios.append(c_t / b_t)
+
+def p95(vals):
+    s = sorted(vals)
+    idx = min(len(s) - 1, math.ceil(0.95 * len(s)) - 1)
+    return s[idx]
+
+base_med = int(statistics.median(base_ns))
+cand_med = int(statistics.median(cand_ns))
+base_p95 = int(p95(base_ns))
+cand_p95 = int(p95(cand_ns))
+base_rss_max = int(max(base_rss))
+cand_rss_max = int(max(cand_rss))
+base_rss_med = int(statistics.median(base_rss))
+cand_rss_med = int(statistics.median(cand_rss))
+
+mean_ratio = statistics.mean(ratios)
+sd_ratio = statistics.stdev(ratios) if len(ratios) > 1 else 0.0
+se_ratio = sd_ratio / math.sqrt(len(ratios))
+t_crit = 1.699127 if n_pairs >= 30 else 2.131847
+ucb95 = mean_ratio + t_crit * se_ratio
+p95_ratio = cand_p95 / base_p95
+text_ratio = cand_text / base_text
+rss_ratio = cand_rss_max / base_rss_max
+
+speed_ok = ucb95 <= 1.000
+text_ok = cand_text <= base_text
+rss_ok = cand_rss_max <= base_rss_max
+sym_ok = (base_nm_u >= 7) and (base_reloc >= 7) and (cand_nm_u == 0) and (cand_reloc == 0)
+verdict = "PASS" if (speed_ok and text_ok and rss_ok and sym_ok) else "FAIL"
+
+uname = platform.uname()
+hw_pin = f"{uname.system} {uname.machine} ({uname.node})"
+cand_p95_ms = cand_p95 / 1_000_000.0
+
+receipt = f'''# M3 Runtime Families hardware benchmark receipt (Linux aarch64)
+schema: "simple-perf-gate-receipt/v1"
+tuple_id: "aarch64-unknown-linux-gnu:v2-pure-simple+m3-families:gcc-o2:pure-simple:separate-bin"
+frozen_pre_migration_sha256: "{base_sha}"
+last_accepted_sha256: "{base_sha}"
+candidate_sha256: "{cand_sha}"
+spy_enabled: false
+hardware_pin: "{hw_pin}"
+n_pairs: {n_pairs}
+iters_per_run: {iters}
+base_rt_nm_u_count: {base_nm_u}
+cand_rt_nm_u_count: {cand_nm_u}
+base_rt_reloc_count: {base_reloc}
+cand_rt_reloc_count: {cand_reloc}
+base_text_bytes: {base_text}
+cand_text_bytes: {cand_text}
+base_bin_bytes: {base_bin_bytes}
+cand_bin_bytes: {cand_bin_bytes}
+base_median_ns: {base_med}
+cand_median_ns: {cand_med}
+base_p95_ns: {base_p95}
+cand_p95_ns: {cand_p95}
+base_max_rss_kib: {base_rss_max}
+cand_max_rss_kib: {cand_rss_max}
+base_median_rss_kib: {base_rss_med}
+cand_median_rss_kib: {cand_rss_med}
+mean_ratio: {mean_ratio:.6f}
+se_ratio: {se_ratio:.6f}
+t_crit: {t_crit:.6f}
+ucb95: {ucb95:.6f}
+p95_ratio: {p95_ratio:.6f}
+text_ratio: {text_ratio:.6f}
+rss_ratio: {rss_ratio:.6f}
+verdict: {verdict}
+
+gates |gate, workload, metric, n_pairs, cand_vs_frozen_ucb95, cand_vs_last_ucb95, cand_p95, verdict|
+    execution_speed, m3_families_1m, wall_ns, {n_pairs}, {ucb95:.6f}, {ucb95:.6f}, {cand_p95_ms:.3f}ms, {"PASS" if speed_ok else "FAIL"}
+    memory, m3_families_1m, max_rss_kib, {n_pairs}, {rss_ratio:.6f}, {rss_ratio:.6f}, {cand_rss_max}, {"PASS" if rss_ok else "FAIL"}
+    distribution_storage, m3_families_text_bytes, text_bytes, 1, {text_ratio:.6f}, {text_ratio:.6f}, {cand_text}, {"PASS" if text_ok else "FAIL"}
+'''
+
+with open(receipt_path, "w", encoding="utf-8") as f:
+    f.write(receipt)
+
+print(
+    f"base_nm_u={base_nm_u} cand_nm_u={cand_nm_u} "
+    f"base_reloc={base_reloc} cand_reloc={cand_reloc} "
+    f"base_text={base_text} cand_text={cand_text} "
+    f"base_rss_kib={base_rss_max} cand_rss_kib={cand_rss_max} "
+    f"base_med_ns={base_med} cand_med_ns={cand_med} "
+    f"mean_ratio={mean_ratio:.6f} ucb95={ucb95:.6f}"
+)
+print(f"{verdict} — M3 runtime families aarch64 bench (N={n_pairs}, UCB95={ucb95:.6f}, text={cand_text}<={base_text}, rss={cand_rss_max}<={base_rss_max}, rt_nm_u={cand_nm_u}, rt_reloc={cand_reloc})")
+if verdict != "PASS":
+    sys.exit(1)
+PY

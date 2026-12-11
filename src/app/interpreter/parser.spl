@@ -1,12 +1,15 @@
 # Parser Wrapper
 #
-# Wraps the tree-sitter parser with a simpler interface for the interpreter.
+# Wraps the owned pure-Simple parser (std.common.parser) with the interface the
+# interpreter expects. Results are std.common.parser AST values; convert them
+# with app.interpreter.ast_convert.{tree_to_module, tree_to_expression}.
 
-import parser.treesitter.{TreeSitterParser, Tree}
+use std.common.parser.parser.{parse as pure_parse}
+use std.common.parser.ast.{PureAstModule, Expr, Stmt}
 
 
 # Error type for parsing
-enum ParseError:
+pub enum ParseError:
     LexerError(String)
     SyntaxError(String)
     UnsupportedLanguage(String)
@@ -19,45 +22,34 @@ impl Display for ParseError:
             case ParseError.UnsupportedLanguage(msg): return "Unsupported language: {msg}"
 
 # Simple parser wrapper
-struct SimpleParser:
-    inner: Option<TreeSitterParser>
+pub struct SimpleParser:
+    language: text
 
 impl SimpleParser:
     static fn new() -> SimpleParser:
-        match TreeSitterParser.new("simple"):
-            case Ok(parser):
-                return SimpleParser { inner: Some(parser) }
-            case Err(_):
-                return SimpleParser { inner: nil }
+        return SimpleParser(language: "simple")
 
     # Parse a complete module/file
-    fn parse(source: String) -> Result<Tree, ParseError>:
-        match &mut self.inner:
-            case Some(parser):
-                match parser.parse(source):
-                    case Ok(tree): return Ok(tree)
-                    case Err(msg): return Err(ParseError.SyntaxError(msg))
-            case None:
-                return Err(ParseError.UnsupportedLanguage("simple"))
+    fn parse(source: String) -> Result<PureAstModule, ParseError>:
+        match pure_parse(source):
+            case Ok(module): return Ok(module)
+            case Err(e): return Err(ParseError.SyntaxError("{e.message} at {e.line.value}:{e.column.value}"))
 
-    # Parse a single expression
-    fn parse_expression(source: String) -> Result<Tree, ParseError>:
-        # Wrap in a minimal context for parsing
-        val wrapped = source
-        match &mut self.inner:
-            case Some(parser):
-                match parser.parse(wrapped):
-                    case Ok(tree): return Ok(tree)
-                    case Err(msg): return Err(ParseError.SyntaxError(msg))
-            case None:
-                return Err(ParseError.UnsupportedLanguage("simple"))
+    # Parse exactly one expression (see single_expression).
+    fn parse_expression(source: String) -> Result<Expr, ParseError>:
+        match self.parse(source):
+            case Ok(module): return single_expression(module)
+            case Err(e): return Err(e)
 
-    # Parse a single statement
-    fn parse_statement(source: String) -> Result<Tree, ParseError>:
-        match &mut self.inner:
-            case Some(parser):
-                match parser.parse(source):
-                    case Ok(tree): return Ok(tree)
-                    case Err(msg): return Err(ParseError.SyntaxError(msg))
-            case None:
-                return Err(ParseError.UnsupportedLanguage("simple"))
+    # Parse one or more statements (REPL input)
+    fn parse_statement(source: String) -> Result<PureAstModule, ParseError>:
+        return self.parse(source)
+
+# Exactly one expression statement. Trailing input (a second statement, or
+# tokens parser_pure does not understand) is an error, never dropped.
+fn single_expression(module: PureAstModule) -> Result<Expr, ParseError>:
+    if module.statements.len() != 1:
+        return Err(ParseError.SyntaxError("expected a single expression, got {module.statements.len()} statements"))
+    match module.statements[0]:
+        case Stmt.Expr(e): return Ok(e)
+        case _: return Err(ParseError.SyntaxError("expected an expression, got a statement"))

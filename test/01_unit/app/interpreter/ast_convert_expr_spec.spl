@@ -16,9 +16,9 @@
 #
 # ## Overview
 #
-# AST expression conversion transforms parse tree (CST) expressions to interpreter AST.
-# It handles all expression types including literals, operators, calls, collections,
-# control flow, and special expressions.
+# AST expression conversion transforms std.common.parser (parser_pure) expressions
+# to the interpreter AST. Every case runs real source text through
+# SimpleParser.parse_expression (std.common.parser) and then convert_expression.
 #
 # ## Key Features
 #
@@ -37,28 +37,30 @@
 #
 # ## Test Note
 #
-# These tests validate successful conversion from parse tree nodes to AST expressions.
-# Full AST structure validation requires integration tests with actual parser output.
+# Cases marked `GAP <group>` cover constructs the interpreter AST has but
+# parser_pure cannot produce. They assert the correct converted result and are
+# expected to FAIL (with a parse error or an explicit "unsupported by
+# parser_pure" error) until the gap is closed. Do not delete or weaken them.
+# Gap rows (doc/08_tracking/bug/db): parser_pure_gap_statements_2026_12_11,
+# parser_pure_gap_expressions_2026_12_11, parser_pure_gap_patterns_2026_12_11,
+# parser_pure_gap_literals_2026_12_11.
 
 use std.spec.step
 
 use std.spec
-use std.parser.treesitter.{Node, NodeArena, Span, Tree, TreeSitterParser}
-use app.interpreter.ast_types.*
+use app.interpreter.ast_types.{Expr, Literal}
+use app.interpreter.parser.{SimpleParser}
 use app.interpreter.ast_convert_expr.{convert_expression}
+use app.interpreter.ast_types.{Pattern as IPattern}
+use app.interpreter.ast_convert_pattern.{convert_literal, convert_pattern}
+use std.common.parser.ast.{Literal as PLiteral, Pattern as PPattern}
 
-fn leaf_expr(kind: text, src: text) -> Result<Expr, String>:
-    val tree = TreeSitterParser.new("simple").unwrap().parse("1").unwrap()
-    val span = Span(start_byte: 0, end_byte: src.len(), start_line: 1, end_line: 1, start_column: 1, end_column: src.len() + 1)
-    convert_expression(tree, Node.create(kind, src, span))
-
-fn unit_span(width: i64) -> Span:
-    Span(start_byte: 0, end_byte: width, start_line: 1, end_line: 1, start_column: 1, end_column: width + 1)
-
-fn convert_root(tree: Tree) -> Result<Expr, String>:
-    match tree.root():
-        case Some(node): convert_expression(tree, node)
-        case None: Err("tree has no root")
+# Source text -> std.common.parser -> interpreter AST.
+fn src_expr(source: text) -> Result<Expr, String>:
+    var parser = SimpleParser.new()
+    match parser.parse_expression(source):
+        case Ok(pure): convert_expression(pure)
+        case Err(err): Err("parse: {err}")
 
 # Struct-variant fields render in an unstable order, so assert each part separately.
 fn expect_shape(shown: text, head: text, parts: [text]):
@@ -66,66 +68,31 @@ fn expect_shape(shown: text, head: text, parts: [text]):
     for part in parts:
         expect(shown.contains(part)).to_equal(true)
 
-fn binary_tree_expr(op_text: text) -> Result<Expr, String>:
-    var arena = NodeArena.new()
-    val l = arena.alloc(Node.create("integer", "1", unit_span(1)))
-    val o = arena.alloc(Node.create(op_text, op_text, unit_span(op_text.len())))
-    val r = arena.alloc(Node.create("integer", "2", unit_span(1)))
-    val src = "1 {op_text} 2"
-    val root = arena.alloc_with_children(Node.create("binary_expression", src, unit_span(src.len())), [l, o, r])
-    convert_root(Tree(root_id: root, arena: arena, source: src, version: 0))
+fn expect_binary(source: text, op: text):
+    match src_expr(source):
+        case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::{op}"])
+        case Err(msg): fail("conversion failed: {msg}")
 
-fn unary_tree_expr(op_text: text) -> Result<Expr, String>:
-    var arena = NodeArena.new()
-    val o = arena.alloc(Node.create(op_text, op_text, unit_span(op_text.len())))
-    val e = arena.alloc(Node.create("integer", "1", unit_span(1)))
-    val src = "{op_text}1"
-    val root = arena.alloc_with_children(Node.create("unary_expression", src, unit_span(src.len())), [o, e])
-    convert_root(Tree(root_id: root, arena: arena, source: src, version: 0))
+fn expect_unary(source: text, op: text):
+    match src_expr(source):
+        case Ok(e): expect_shape("{e}", "Unary(", ["op: UnaryOp::{op}", "operand: Expr::Literal(Literal::Int(1))"])
+        case Err(msg): fail("conversion failed: {msg}")
 
-fn call_tree_expr() -> Result<Expr, String>:
-    var arena = NodeArena.new()
-    val callee = arena.alloc(Node.create("identifier", "f", unit_span(1)))
-    val arg = arena.alloc(Node.create("integer", "1", unit_span(1)))
-    val args = arena.alloc_with_children(Node.create("arguments", "(1)", unit_span(3)), [arg])
-    val root = arena.alloc_with_children(Node.create("call_expression", "f(1)", unit_span(4)), [callee, args])
-    convert_root(Tree(root_id: root, arena: arena, source: "f(1)", version: 0))
+# Malformed source must fail closed with an error naming the problem.
+fn expect_error(source: text, fragment: text):
+    match src_expr(source):
+        case Ok(e): fail("expected error, got {e}")
+        case Err(msg):
+            if not msg.contains(fragment):
+                fail("error '{msg}' does not mention '{fragment}'")
+            expect(msg.contains(fragment)).to_equal(true)
 
-# Builds `kind` with one leaf child per (kind, text) pair, in order.
-fn leaves_tree_expr(kind: text, kids: [(text, text)]) -> Result<Expr, String>:
-    var arena = NodeArena.new()
-    var ids: [i64] = []
-    for kid in kids:
-        val (k, t) = kid
-        ids.push(arena.alloc(Node.create(k, t, unit_span(t.len()))))
-    val root = arena.alloc_with_children(Node.create(kind, "x", unit_span(1)), ids)
-    convert_root(Tree(root_id: root, arena: arena, source: "x", version: 0))
-
-# Builds `kind` whose children are: leaves, then one `group_kind` child holding `group_kids` leaves.
-fn grouped_tree_expr(kind: text, kids: [(text, text)], group_kind: text, group_kids: [(text, text)]) -> Result<Expr, String>:
-    var arena = NodeArena.new()
-    var ids: [i64] = []
-    for kid in kids:
-        val (k, t) = kid
-        ids.push(arena.alloc(Node.create(k, t, unit_span(t.len()))))
-    var gids: [i64] = []
-    for gk in group_kids:
-        val (k2, t2) = gk
-        gids.push(arena.alloc(Node.create(k2, t2, unit_span(t2.len()))))
-    ids.push(arena.alloc_with_children(Node.create(group_kind, "g", unit_span(1)), gids))
-    val root = arena.alloc_with_children(Node.create(kind, "x", unit_span(1)), ids)
-    convert_root(Tree(root_id: root, arena: arena, source: "x", version: 0))
-
-# Builds a dict literal with one `entry_kind` child holding `entry_kids` leaves.
-fn dict_tree_expr(entry_kind: text, entry_kids: [(text, text)]) -> Result<Expr, String>:
-    var arena = NodeArena.new()
-    var eids: [i64] = []
-    for ek in entry_kids:
-        val (k, t) = ek
-        eids.push(arena.alloc(Node.create(k, t, unit_span(t.len()))))
-    val entry = arena.alloc_with_children(Node.create(entry_kind, "e", unit_span(1)), eids)
-    val root = arena.alloc_with_children(Node.create("dict_literal", "x", unit_span(1)), [entry])
-    convert_root(Tree(root_id: root, arena: arena, source: "x", version: 0))
+# A construct parser_pure does not parse at all must fail with exactly the gap
+# error (message and position), so the case cannot pass for another reason.
+fn expect_gap_error(source: text, message: text):
+    match src_expr(source):
+        case Ok(e): fail("expected gap error, got {e}")
+        case Err(msg): expect(msg).to_equal(message)
 
 
 # ============================================================================
@@ -141,45 +108,84 @@ describe "convert_expression Entry Point":
     it "converts integer literals":
         # @req REQ-SSPEC-APP
         step("converts integer literals")
-        match leaf_expr("integer", "42"):
-            case Ok(Expr.Literal(Literal.Int(n))): expect(n).to_equal(42)
-            case _: fail("expected Int literal 42")
+        match src_expr("7"):
+            case Ok(Expr.Literal(Literal.Int(n))): expect(n).to_equal(7)
+            case Ok(e): fail("expected Int literal 7, got {e}")
+            case Err(msg): fail("conversion failed: {msg}")
 
     it "converts float literals":
         # @req REQ-SSPEC-APP
         step("converts float literals")
-        match leaf_expr("float", "2.5"):
+        match src_expr("2.5"):
             case Ok(Expr.Literal(Literal.Float(x))): expect(x).to_equal(2.5)
-            case _: fail("expected Float literal 2.5")
+            case Ok(e): fail("expected Float literal 2.5, got {e}")
+            case Err(msg): fail("conversion failed: {msg}")
+
+    it "rejects an out-of-range integer literal":
+        # @req REQ-SSPEC-APP
+        # i64 max parses; one past it is a parse error, never a silent Int(0).
+        step("rejects an out-of-range integer literal")
+        match src_expr("9223372036854775807"):
+            case Ok(Expr.Literal(Literal.Int(n))): expect(n).to_equal(9223372036854775807)
+            case Ok(e): fail("expected Int literal i64 max, got {e}")
+            case Err(msg): fail("conversion failed: {msg}")
+        match src_expr("9223372036854775808"):
+            case Ok(e): fail("expected out-of-range error, got {e}")
+            case Err(msg): expect(msg).to_equal("parse: ParseError::SyntaxError(integer literal out of range: 9223372036854775808 at 1:1)")
+
+    it "converts float literal text via convert_literal":
+        # @req REQ-SSPEC-APP
+        step("converts float literal text via convert_literal")
+        match convert_literal(PLiteral.Float("2.5")):
+            case Ok(Literal.Float(x)): expect(x).to_equal(2.5)
+            case Ok(l): fail("expected Float literal 2.5, got {l}")
+            case Err(msg): fail("conversion failed: {msg}")
+        match convert_literal(PLiteral.Float("abc")):
+            case Ok(l): fail("expected invalid-float error, got {l}")
+            case Err(msg): expect(msg).to_equal("Invalid float: abc")
+
+    it "converts float literal patterns via convert_pattern":
+        # @req REQ-SSPEC-APP
+        step("converts float literal patterns via convert_pattern")
+        match convert_pattern(PPattern.Literal(PLiteral.Float("2.5"))):
+            case Ok(IPattern.Literal(Literal.Float(x))): expect(x).to_equal(2.5)
+            case Ok(p): fail("expected Float literal pattern 2.5, got {p}")
+            case Err(msg): fail("conversion failed: {msg}")
+        match convert_pattern(PPattern.Literal(PLiteral.Float("abc"))):
+            case Ok(p): fail("expected invalid-float error, got {p}")
+            case Err(msg): expect(msg).to_equal("Invalid float: abc")
 
     it "converts string literals":
         # @req REQ-SSPEC-APP
         step("converts string literals")
-        match leaf_expr("string", "\"hi\""):
+        match src_expr("\"hi\""):
             case Ok(Expr.Literal(Literal.String(s))): expect(s).to_equal("hi")
-            case _: fail("expected String literal hi")
+            case Ok(e): fail("expected String literal hi, got {e}")
+            case Err(msg): fail("conversion failed: {msg}")
 
     it "converts boolean literals":
         # @req REQ-SSPEC-APP
         step("converts boolean literals")
-        match leaf_expr("true", "true"):
+        match src_expr("true"):
             case Ok(Expr.Literal(Literal.Bool(b))): expect(b).to_equal(true)
             case _: fail("expected Bool literal true")
-        match leaf_expr("false", "false"):
+        match src_expr("false"):
             case Ok(Expr.Literal(Literal.Bool(b))): expect(b).to_equal(false)
             case _: fail("expected Bool literal false")
 
     it "converts nil literals":
         # @req REQ-SSPEC-APP
+        # GAP literals: Nil -- parser_pure lexes `nil` as an identifier.
         step("converts nil literals")
-        match leaf_expr("nil", "nil"):
+        match src_expr("nil"):
             case Ok(Expr.Literal(Literal.Nil)): expect(true).to_equal(true)
-            case _: fail("expected Nil literal")
+            case Ok(e): fail("expected Nil literal, got {e}")
+            case Err(msg): fail("conversion failed: {msg}")
 
     it "converts identifiers":
         # @req REQ-SSPEC-APP
         step("converts identifiers")
-        match leaf_expr("identifier", "foo"):
+        match src_expr("foo"):
             case Ok(Expr.Identifier(name)): expect(name).to_equal("foo")
             case _: fail("expected Identifier foo")
 
@@ -196,50 +202,32 @@ describe "convert_binary_expression - Arithmetic":
     it "recognizes addition operator":
         # @req REQ-SSPEC-APP
         step("recognizes addition operator")
-        # Tests operator recognition for +
-        match binary_tree_expr("+"):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::Add"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 + 2", "Add")
 
     it "recognizes subtraction operator":
         # @req REQ-SSPEC-APP
         step("recognizes subtraction operator")
-        # Tests operator recognition for -
-        match binary_tree_expr("-"):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::Sub"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 - 2", "Sub")
 
     it "recognizes multiplication operator":
         # @req REQ-SSPEC-APP
         step("recognizes multiplication operator")
-        # Tests operator recognition for *
-        match binary_tree_expr("*"):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::Mul"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 * 2", "Mul")
 
     it "recognizes division operator":
         # @req REQ-SSPEC-APP
         step("recognizes division operator")
-        # Tests operator recognition for /
-        match binary_tree_expr("/"):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::Div"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 / 2", "Div")
 
     it "recognizes modulo operator":
         # @req REQ-SSPEC-APP
         step("recognizes modulo operator")
-        # Tests operator recognition for %
-        match binary_tree_expr("%"):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::Mod"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 % 2", "Mod")
 
     it "recognizes power operator":
         # @req REQ-SSPEC-APP
         step("recognizes power operator")
-        # Tests operator recognition for **
-        match binary_tree_expr("**"):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::Pow"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 ** 2", "Pow")
 
 
 # ============================================================================
@@ -254,50 +242,32 @@ describe "convert_binary_expression - Comparison":
     it "recognizes equality operator":
         # @req REQ-SSPEC-APP
         step("recognizes equality operator")
-        # Tests operator recognition for ==
-        match binary_tree_expr("=="):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::Eq"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 == 2", "Eq")
 
     it "recognizes inequality operator":
         # @req REQ-SSPEC-APP
         step("recognizes inequality operator")
-        # Tests operator recognition for !=
-        match binary_tree_expr("!="):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::NotEq"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 != 2", "NotEq")
 
     it "recognizes less than operator":
         # @req REQ-SSPEC-APP
         step("recognizes less than operator")
-        # Tests operator recognition for <
-        match binary_tree_expr("<"):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::Lt"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 < 2", "Lt")
 
     it "recognizes less than or equal operator":
         # @req REQ-SSPEC-APP
         step("recognizes less than or equal operator")
-        # Tests operator recognition for <=
-        match binary_tree_expr("<="):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::LtEq"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 <= 2", "LtEq")
 
     it "recognizes greater than operator":
         # @req REQ-SSPEC-APP
         step("recognizes greater than operator")
-        # Tests operator recognition for >
-        match binary_tree_expr(">"):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::Gt"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 > 2", "Gt")
 
     it "recognizes greater than or equal operator":
         # @req REQ-SSPEC-APP
         step("recognizes greater than or equal operator")
-        # Tests operator recognition for >=
-        match binary_tree_expr(">="):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::GtEq"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 >= 2", "GtEq")
 
 
 # ============================================================================
@@ -312,58 +282,37 @@ describe "convert_binary_expression - Logical & Bitwise":
     it "recognizes logical and operator":
         # @req REQ-SSPEC-APP
         step("recognizes logical and operator")
-        # Tests operator recognition for and
-        match binary_tree_expr("and"):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::And"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 and 2", "And")
 
     it "recognizes logical or operator":
         # @req REQ-SSPEC-APP
         step("recognizes logical or operator")
-        # Tests operator recognition for or
-        match binary_tree_expr("or"):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::Or"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 or 2", "Or")
 
     it "recognizes bitwise and operator":
         # @req REQ-SSPEC-APP
         step("recognizes bitwise and operator")
-        # Tests operator recognition for &
-        match binary_tree_expr("&"):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::BitAnd"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 & 2", "BitAnd")
 
     it "recognizes bitwise or operator":
         # @req REQ-SSPEC-APP
         step("recognizes bitwise or operator")
-        # Tests operator recognition for |
-        match binary_tree_expr("|"):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::BitOr"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 | 2", "BitOr")
 
     it "recognizes bitwise xor operator":
         # @req REQ-SSPEC-APP
         step("recognizes bitwise xor operator")
-        # Tests operator recognition for ^
-        match binary_tree_expr("^"):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::BitXor"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 ^ 2", "BitXor")
 
     it "recognizes left shift operator":
         # @req REQ-SSPEC-APP
         step("recognizes left shift operator")
-        # Tests operator recognition for <<
-        match binary_tree_expr("<<"):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::Shl"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 << 2", "Shl")
 
     it "recognizes right shift operator":
         # @req REQ-SSPEC-APP
         step("recognizes right shift operator")
-        # Tests operator recognition for >>
-        match binary_tree_expr(">>"):
-            case Ok(e): expect_shape("{e}", "Binary(", ["left: Expr::Literal(Literal::Int(1))", "right: Expr::Literal(Literal::Int(2))", "op: BinaryOp::Shr"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_binary("1 >> 2", "Shr")
 
 
 # ============================================================================
@@ -378,42 +327,30 @@ describe "convert_unary_expression":
     it "recognizes negation operator":
         # @req REQ-SSPEC-APP
         step("recognizes negation operator")
-        # Tests operator recognition for -
-        match unary_tree_expr("-"):
-            case Ok(e): expect_shape("{e}", "Unary(", ["op: UnaryOp::Neg", "operand: Expr::Literal(Literal::Int(1))"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_unary("-1", "Neg")
 
     it "recognizes logical not operator":
         # @req REQ-SSPEC-APP
         step("recognizes logical not operator")
-        # Tests operator recognition for not
-        match unary_tree_expr("not"):
-            case Ok(e): expect_shape("{e}", "Unary(", ["op: UnaryOp::Not", "operand: Expr::Literal(Literal::Int(1))"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_unary("not 1", "Not")
 
     it "recognizes bitwise not operator":
         # @req REQ-SSPEC-APP
+        # GAP expressions: unary BitNot -- parser_pure maps `~` to UnaryOp.Not (parser_expr.spl).
         step("recognizes bitwise not operator")
-        # Tests operator recognition for ~
-        match unary_tree_expr("~"):
-            case Ok(e): expect_shape("{e}", "Unary(", ["op: UnaryOp::BitNot", "operand: Expr::Literal(Literal::Int(1))"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_unary("~1", "BitNot")
 
     it "recognizes reference operator":
         # @req REQ-SSPEC-APP
+        # GAP expressions: unary Ref -- parser_pure has no prefix `&`.
         step("recognizes reference operator")
-        # Tests operator recognition for &
-        match unary_tree_expr("&"):
-            case Ok(e): expect_shape("{e}", "Unary(", ["op: UnaryOp::Ref", "operand: Expr::Literal(Literal::Int(1))"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_unary("&1", "Ref")
 
     it "recognizes dereference operator":
         # @req REQ-SSPEC-APP
+        # GAP expressions: unary Deref -- parser_pure has no prefix `*`.
         step("recognizes dereference operator")
-        # Tests operator recognition for *
-        match unary_tree_expr("*"):
-            case Ok(e): expect_shape("{e}", "Unary(", ["op: UnaryOp::Deref", "operand: Expr::Literal(Literal::Int(1))"])
-            case Err(msg): fail("conversion failed: {msg}")
+        expect_unary("*1", "Deref")
 
 
 # ============================================================================
@@ -428,22 +365,21 @@ describe "Call Expression Conversion":
     it "converts function calls via convert_call_expression":
         # @req REQ-SSPEC-APP
         step("converts function calls via convert_call_expression")
-        # Tests function call node conversion
-        match call_tree_expr():
+        match src_expr("f(1)"):
             case Ok(e): expect_shape("{e}", "Call(", ["args: [Expr::Literal(Literal::Int(1))]", "callee: Expr::Identifier(f)"])
             case Err(msg): fail("conversion failed: {msg}")
 
     it "extracts call arguments via convert_arguments":
         # @req REQ-SSPEC-APP
         step("extracts call arguments via convert_arguments")
-        match grouped_tree_expr("call_expression", [("identifier", "f")], "arguments", [("integer", "1"), ("integer", "2")]):
+        match src_expr("f(1, 2)"):
             case Ok(e): expect_shape("{e}", "Call(", ["args: [Expr::Literal(Literal::Int(1)), Expr::Literal(Literal::Int(2))]", "callee: Expr::Identifier(f)"])
             case Err(msg): fail("conversion failed: {msg}")
 
     it "converts method calls via convert_method_call":
         # @req REQ-SSPEC-APP
         step("converts method calls via convert_method_call")
-        match grouped_tree_expr("method_call", [("integer", "1"), ("identifier", "m")], "arguments", [("integer", "2")]):
+        match src_expr("(1).m(2)"):
             case Ok(e): expect_shape("{e}", "MethodCall(", ["args: [Expr::Literal(Literal::Int(2))]", "object: Expr::Literal(Literal::Int(1))", "method: m"])
             case Err(msg): fail("conversion failed: {msg}")
 
@@ -460,21 +396,21 @@ describe "Access Expression Conversion":
     it "converts index expressions via convert_index_expression":
         # @req REQ-SSPEC-APP
         step("converts index expressions via convert_index_expression")
-        match leaves_tree_expr("index_expression", [("identifier", "a"), ("integer", "0")]):
+        match src_expr("a[0]"):
             case Ok(e): expect_shape("{e}", "Index(", ["collection: Expr::Identifier(a)", "index: Expr::Literal(Literal::Int(0))"])
             case Err(msg): fail("conversion failed: {msg}")
 
     it "converts field access via convert_field_expression":
         # @req REQ-SSPEC-APP
         step("converts field access via convert_field_expression")
-        match leaves_tree_expr("field_expression", [("integer", "1"), ("identifier", "f")]):
+        match src_expr("(1).f"):
             case Ok(e): expect_shape("{e}", "Field(", ["object: Expr::Literal(Literal::Int(1))", "field: f"])
             case Err(msg): fail("conversion failed: {msg}")
 
     it "keeps an identifier object in field access":
         # @req REQ-SSPEC-APP
         step("keeps an identifier object in field access")
-        match leaves_tree_expr("field_expression", [("identifier", "a"), ("identifier", "b")]):
+        match src_expr("a.b"):
             case Ok(e): expect_shape("{e}", "Field(", ["object: Expr::Identifier(a)", "field: b"])
             case Err(msg): fail("conversion failed: {msg}")
 
@@ -491,28 +427,31 @@ describe "Collection Literal Conversion":
     it "converts array literals via convert_array_literal":
         # @req REQ-SSPEC-APP
         step("converts array literals via convert_array_literal")
-        match leaves_tree_expr("array_literal", [("integer", "1"), ("integer", "2")]):
+        match src_expr("[1, 2]"):
             case Ok(e): expect("{e}").to_equal("Expr::Array([Expr::Literal(Literal::Int(1)), Expr::Literal(Literal::Int(2))])")
             case Err(msg): fail("conversion failed: {msg}")
 
     it "converts dict literals via convert_dict_literal":
         # @req REQ-SSPEC-APP
+        # GAP expressions: Dict -- parser_pure has no dict literal.
         step("converts dict literals via convert_dict_literal")
-        match dict_tree_expr("dict_entry", [("string", "\"k\""), ("integer", "1")]):
+        match src_expr("\{\"k\": 1\}"):
             case Ok(e): expect("{e}").to_equal("Expr::Dict([(Expr::Literal(Literal::String(k)), Expr::Literal(Literal::Int(1)))])")
             case Err(msg): fail("conversion failed: {msg}")
 
     it "converts dict entries via convert_dict_entry":
         # @req REQ-SSPEC-APP
+        # GAP expressions: Dict -- parser_pure has no dict literal.
         step("converts dict entries via convert_dict_entry")
-        match dict_tree_expr("key_value_pair", [("identifier", "a"), ("integer", "2")]):
+        match src_expr("\{a: 2\}"):
             case Ok(e): expect("{e}").to_equal("Expr::Dict([(Expr::Identifier(a), Expr::Literal(Literal::Int(2)))])")
             case Err(msg): fail("conversion failed: {msg}")
 
     it "converts tuple literals via convert_tuple_literal":
         # @req REQ-SSPEC-APP
+        # GAP expressions: Tuple -- parser_pure parses `(` expr `)` only, no tuple literal.
         step("converts tuple literals via convert_tuple_literal")
-        match leaves_tree_expr("tuple_literal", [("integer", "1"), ("string", "\"a\"")]):
+        match src_expr("(1, \"a\")"):
             case Ok(e): expect("{e}").to_equal("Expr::Tuple([Expr::Literal(Literal::Int(1)), Expr::Literal(Literal::String(a))])")
             case Err(msg): fail("conversion failed: {msg}")
 
@@ -529,14 +468,14 @@ describe "Lambda Expression Conversion":
     it "converts lambda expressions via convert_lambda":
         # @req REQ-SSPEC-APP
         step("converts lambda expressions via convert_lambda")
-        match leaves_tree_expr("lambda_expression", [("identifier", "x"), ("integer", "1")]):
+        match src_expr("\\x: 1"):
             case Ok(e): expect_shape("{e}", "Lambda(", ["params: [x]", "body: Expr::Literal(Literal::Int(1))"])
             case Err(msg): fail("conversion failed: {msg}")
 
     it "extracts lambda parameters via convert_lambda_params":
         # @req REQ-SSPEC-APP
         step("extracts lambda parameters via convert_lambda_params")
-        match grouped_tree_expr("lambda", [("integer", "1")], "lambda_parameters", [("identifier", "a"), ("identifier", "b")]):
+        match src_expr("\\a, b: 1"):
             case Ok(e): expect_shape("{e}", "Lambda(", ["params: [a, b]", "body: Expr::Literal(Literal::Int(1))"])
             case Err(msg): fail("conversion failed: {msg}")
 
@@ -552,32 +491,36 @@ describe "Control Flow Expression Conversion":
 
     it "converts if expressions via convert_if_expression":
         # @req REQ-SSPEC-APP
+        # GAP expressions: If/Match -- parser_pure parses no `if` (expression or statement form).
         step("converts if expressions via convert_if_expression")
-        match leaves_tree_expr("if_expression", [("true", "true"), ("integer", "1"), ("integer", "2")]):
+        match src_expr("if true: 1 else: 2"):
             case Ok(e): expect_shape("{e}", "If(", ["cond: Expr::Literal(Literal::Bool(true))", "then_expr: Expr::Literal(Literal::Int(1))", "else_expr: Expr::Literal(Literal::Int(2))"])
             case Err(msg): fail("conversion failed: {msg}")
 
     it "converts match expressions via convert_match_expression":
         # @req REQ-SSPEC-APP
+        # GAP expressions: If/Match -- parser_pure parses no `match`.
         step("converts match expressions via convert_match_expression")
-        match leaves_tree_expr("match_expression", [("identifier", "x")]):
-            case Ok(e): expect_shape("{e}", "Match(", ["value: Expr::Identifier(x)", "cases: []"])
+        match src_expr("match x:\n    case _: 0"):
+            case Ok(e): expect_shape("{e}", "Match(", ["value: Expr::Identifier(x)", "Pattern::Wildcard"])
             case Err(msg): fail("conversion failed: {msg}")
 
     it "converts match arms via convert_match_arm":
         # @req REQ-SSPEC-APP
+        # GAP expressions: If/Match -- parser_pure parses no `match`.
         step("converts match arms via convert_match_arm")
-        match grouped_tree_expr("match_expression", [("identifier", "x")], "case_clause", [("integer", "1"), ("integer", "2")]):
+        match src_expr("match x:\n    case 1: 2"):
             case Ok(e): expect_shape("{e}", "Match(", ["value: Expr::Identifier(x)", "Expr::Literal(Literal::Int(2))"])
             case Err(msg): fail("conversion failed: {msg}")
 
     it "converts range expressions via convert_range_expression":
         # @req REQ-SSPEC-APP
+        # GAP expressions: Range -- parser_pure has no `..` / `..=` operator.
         step("converts range expressions via convert_range_expression")
-        match leaves_tree_expr("range_expression", [("integer", "1"), ("..", ".."), ("integer", "3")]):
+        match src_expr("1..3"):
             case Ok(e): expect_shape("{e}", "Range(", ["start: Expr::Literal(Literal::Int(1))", "end: Expr::Literal(Literal::Int(3))", "inclusive: false"])
             case Err(msg): fail("conversion failed: {msg}")
-        match leaves_tree_expr("range_expression", [("integer", "1"), ("..=", "..="), ("integer", "3")]):
+        match src_expr("1..=3"):
             case Ok(e): expect_shape("{e}", "Range(", ["start: Expr::Literal(Literal::Int(1))", "end: Expr::Literal(Literal::Int(3))", "inclusive: true"])
             case Err(msg): fail("conversion failed: {msg}")
 
@@ -589,114 +532,85 @@ describe "Control Flow Expression Conversion":
 describe "Conversion Error Handling":
     # ## Error Cases
     #
-    # Validates error handling for invalid or incomplete nodes.
+    # Malformed or unconvertible source must fail closed with an explicit error.
 
     it "returns error for unknown expression kind":
         # @req REQ-SSPEC-APP
         step("returns error for unknown expression kind")
-        # Tests unknown node type handling
-        match leaf_expr("bogus_kind", "x"):
-            case Ok(e): fail("expected error, got {e}")
-            case Err(msg): expect(msg).to_equal("Unknown expression kind: bogus_kind")
+        # parser_pure node with no interpreter-AST counterpart
+        expect_error("\"a\{x\}b\"", "unsupported by interpreter AST: string interpolation")
 
     it "returns error for incomplete binary expression":
         # @req REQ-SSPEC-APP
         step("returns error for incomplete binary expression")
-        # Tests missing operand detection
-        match leaves_tree_expr("binary_expression", [("integer", "1"), ("+", "+")]):
-            case Ok(e): fail("expected error, got {e}")
-            case Err(msg): expect(msg).to_equal("Incomplete binary expression")
+        expect_error("1 +", "Expected expression")
 
     it "returns error for incomplete unary expression":
         # @req REQ-SSPEC-APP
         step("returns error for incomplete unary expression")
-        # Tests missing operand detection
-        match leaves_tree_expr("unary_expression", [("-", "-")]):
-            case Ok(e): fail("expected error, got {e}")
-            case Err(msg): expect(msg).to_equal("Incomplete unary expression")
+        expect_error("-", "Expected expression")
 
     it "returns error for call missing callee":
         # @req REQ-SSPEC-APP
         step("returns error for call missing callee")
-        # Tests invalid call expression
-        match leaves_tree_expr("call_expression", []):
-            case Ok(e): fail("expected error, got {e}")
-            case Err(msg): expect(msg).to_equal("Call missing callee")
+        expect_error("f(", "Expected expression")
 
     it "returns error for method call missing object":
         # @req REQ-SSPEC-APP
         step("returns error for method call missing object")
-        # Tests invalid method call
-        match leaves_tree_expr("method_call", []):
-            case Ok(e): fail("expected error, got {e}")
-            case Err(msg): expect(msg).to_equal("Method call missing object")
+        expect_error(".m()", "Expected expression")
 
     it "returns error for incomplete index expression":
         # @req REQ-SSPEC-APP
         step("returns error for incomplete index expression")
-        # Tests missing index detection
-        match leaves_tree_expr("index_expression", [("identifier", "a")]):
-            case Ok(e): fail("expected error, got {e}")
-            case Err(msg): expect(msg).to_equal("Incomplete index expression")
+        expect_error("a[", "Expected expression")
 
     it "returns error for field access missing object":
         # @req REQ-SSPEC-APP
         step("returns error for field access missing object")
-        # Tests invalid field access
-        match leaves_tree_expr("field_expression", []):
-            case Ok(e): fail("expected error, got {e}")
-            case Err(msg): expect(msg).to_equal("Field access missing object")
+        expect_error(".f", "Expected expression")
 
     it "returns error for lambda missing body":
         # @req REQ-SSPEC-APP
         step("returns error for lambda missing body")
-        # Tests incomplete lambda
-        match leaves_tree_expr("lambda_expression", []):
-            case Ok(e): fail("expected error, got {e}")
-            case Err(msg): expect(msg).to_equal("Lambda missing body")
+        expect_error("\\x:", "Expected expression")
 
     it "returns error for incomplete if expression":
         # @req REQ-SSPEC-APP
+        # GAP expressions (parser_pure_gap_expressions_2026_12_11): no `if` -- the
+        # parse fails at the keyword itself (1:1), not at the missing else branch.
         step("returns error for incomplete if expression")
-        # Tests missing branch detection
-        match leaves_tree_expr("if_expression", [("true", "true"), ("integer", "1")]):
-            case Ok(e): fail("expected error, got {e}")
-            case Err(msg): expect(msg).to_equal("Incomplete if expression")
+        expect_gap_error("if true: 1", "parse: ParseError::SyntaxError(Expected expression at 1:1)")
 
     it "returns error for match missing value":
         # @req REQ-SSPEC-APP
+        # GAP expressions (parser_pure_gap_expressions_2026_12_11): no `match` -- the
+        # parse fails at the keyword itself (1:1), not at the missing value.
         step("returns error for match missing value")
-        # Tests invalid match expression
-        match leaves_tree_expr("match_expression", []):
-            case Ok(e): fail("expected error, got {e}")
-            case Err(msg): expect(msg).to_equal("Match expression missing value")
+        expect_gap_error("match:", "parse: ParseError::SyntaxError(Expected expression at 1:1)")
 
     it "returns error for incomplete range expression":
         # @req REQ-SSPEC-APP
+        # GAP expressions (parser_pure_gap_expressions_2026_12_11): no `..` operator --
+        # `1` lexes as an int (a dot is a fraction only before a digit), then the second `.` is read as field access.
         step("returns error for incomplete range expression")
-        # Tests missing start or end
-        match leaves_tree_expr("range_expression", [("integer", "1"), ("..", "..")]):
-            case Ok(e): fail("expected error, got {e}")
-            case Err(msg): expect(msg).to_equal("Incomplete range expression")
+        expect_gap_error("1..", "parse: ParseError::SyntaxError(Expected field or method name after '.' at 1:3)")
 
     it "returns error for empty parenthesized expression":
         # @req REQ-SSPEC-APP
         step("returns error for empty parenthesized expression")
-        # Tests invalid parentheses
-        match leaves_tree_expr("parenthesized_expression", []):
-            case Ok(e): fail("expected error, got {e}")
-            case Err(msg): expect(msg).to_equal("Empty parenthesized expression")
+        expect_error("()", "Expected expression")
 
     it "returns error for await missing expression":
         # @req REQ-SSPEC-APP
+        # GAP expressions (parser_pure_gap_expressions_2026_12_11): Await -- parser_pure
+        # lexes `await` as an identifier; conversion names the gap.
         step("returns error for await missing expression")
-        match leaves_tree_expr("await_expression", []):
-            case Ok(e): fail("expected error, got {e}")
-            case Err(msg): expect(msg).to_equal("Await missing expression")
+        expect_gap_error("await", "unsupported by parser_pure: await expression (`await` lexed as identifier)")
 
     it "returns error for try missing expression":
         # @req REQ-SSPEC-APP
+        # GAP expressions (parser_pure_gap_expressions_2026_12_11): Try -- parser_pure has
+        # no `?` operator; a bare `?` fails at 1:1 as a non-expression token.
         step("returns error for try missing expression")
-        match leaves_tree_expr("try_expression", []):
-            case Ok(e): fail("expected error, got {e}")
-            case Err(msg): expect(msg).to_equal("Try missing expression")
+        expect_gap_error("?", "parse: ParseError::SyntaxError(Expected expression at 1:1)")

@@ -1,142 +1,82 @@
 # AST Pattern and Literal Conversion
 #
-# Shared conversion functions for patterns and literals.
-# Extracted to avoid circular dependencies between stmt and expr modules.
+# Converts std.common.parser (parser_pure) literals and patterns to the
+# interpreter AST. Shared by the statement and expression converters.
+#
+# Constructs the interpreter AST has but parser_pure cannot produce (struct
+# patterns, nil and char literals) have no source variant here; they surface
+# as parse errors or as explicit "unsupported by parser_pure" errors upstream.
 
-import parser.treesitter.{Tree, Node}
-import app.interpreter.ast_types.*
+use std.common.parser.ast.{Literal, Pattern}
+use app.interpreter.ast_types.{Pattern as IPattern, Literal as ILiteral,
+    ast_literal_int, ast_literal_float, ast_literal_string, ast_literal_bool,
+    ast_pattern_wildcard, ast_pattern_identifier, ast_pattern_literal, ast_pattern_tuple}
 
 # =============================================================================
 # Literal Conversion
 # =============================================================================
 
-fn convert_literal(tree: &Tree, node: Node) -> Result<Literal, String>:
-    match node.kind:
-        case "integer":
-            match node.text.to_i64():
-                case Some(n): return Ok(Literal.Int(n))
-                case None: return Err("Invalid integer")
-        case "float":
-            match node.text.parse_f64():
-                case Some(f): return Ok(Literal.Float(f))
-                case None: return Err("Invalid float")
-        case "string":
-            return Ok(Literal.String(unescape_string(node.text)))
-        case "boolean" | "true":
-            return Ok(Literal.Bool(true))
-        case "false":
-            return Ok(Literal.Bool(false))
-        case "nil" | "none":
-            return Ok(Literal.Nil)
-        case _("uncovered variants report an error"):
-            return Err("Unknown literal kind: {node.kind}")
+pub fn convert_literal(lit: Literal) -> Result<ILiteral, String>:
+    match lit:
+        case Literal.Int(n):
+            return Ok(ast_literal_int(n))
+        case Literal.Float(t):
+            match t.parse_float():
+                case Some(f): return Ok(ast_literal_float(f))
+                case None: return Err("Invalid float: {t}")
+        case Literal.String(s):
+            return Ok(ast_literal_string(unescape_string(s)))
+        case Literal.Bool(b):
+            return Ok(ast_literal_bool(b))
+        case Literal.Unit:
+            return Err("unsupported by interpreter AST: unit literal ()")
 
 # =============================================================================
 # Pattern Conversion
 # =============================================================================
 
-fn convert_pattern(tree: &Tree, node: Node) -> Result<Pattern, String>:
-    match node.kind:
-        case "wildcard" | "_":
-            return Ok(Pattern.Wildcard)
-        case "identifier":
-            return Ok(Pattern.Identifier(node.text.clone()))
-        case "literal":
-            match convert_literal(tree, node):
-                case Ok(lit): return Ok(Pattern.Literal(lit))
+pub fn convert_pattern(pat: Pattern) -> Result<IPattern, String>:
+    match pat:
+        case Pattern.Wildcard:
+            return Ok(ast_pattern_wildcard())
+        case Pattern.Identifier(name):
+            return Ok(ast_pattern_identifier(name))
+        case Pattern.Literal(lit):
+            match convert_literal(lit):
+                case Ok(l): return Ok(ast_pattern_literal(l))
                 case Err(e): return Err(e)
-        case "integer" | "float" | "string" | "boolean" | "nil":
-            match convert_literal(tree, node):
-                case Ok(lit): return Ok(Pattern.Literal(lit))
+        case Pattern.Tuple(items):
+            match convert_patterns(items):
+                case Ok(ps): return Ok(ast_pattern_tuple(ps))
                 case Err(e): return Err(e)
-        case "tuple_pattern":
-            var patterns: Array<Pattern> = []
-            for child_id in tree.children(node):
-                match tree.get_node(child_id):
-                    case Some(child):
-                        match convert_pattern(tree, child):
-                            case Ok(p): patterns.push(p)
-                            case Err(_): pass
-                    case None: pass
-            return Ok(Pattern.Tuple(patterns))
-        case "struct_pattern":
-            return convert_struct_pattern(tree, node)
-        case "enum_pattern":
-            return convert_enum_pattern(tree, node)
-        case _("uncovered variants use the default result"):
-            # Default to identifier pattern
-            return Ok(Pattern.Identifier(node.text.clone()))
+        case Pattern.Constructor(name, args):
+            return convert_enum_pattern(name, args)
 
-fn convert_struct_pattern(tree: &Tree, node: Node) -> Result<Pattern, String>:
-    var name = ""
-    var fields: Array<(String, Pattern)> = []
+pub fn convert_patterns(items: [Pattern]) -> Result<Array<IPattern>, String>:
+    var out: Array<IPattern> = []
+    for item in items:
+        match convert_pattern(item):
+            case Ok(p): out.push(p)
+            case Err(e): return Err(e)
+    return Ok(out)
 
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "type_identifier":
-                        name = child.text.clone()
-                    case "field_pattern":
-                        match convert_field_pattern(tree, child):
-                            case Ok(fp): fields.push(fp)
-                            case Err(_): pass
-            case None: pass
-
-    return Ok(Pattern.Struct {
-        name: name,
-        fields: fields
-    })
-
-fn convert_field_pattern(tree: &Tree, node: Node) -> Result<(String, Pattern), String>:
-    var name = ""
-    var pattern: Option<Pattern> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "identifier":
-                        if name.is_empty():
-                            name = child.text.clone()
-                        else:
-                            pattern = Some(Pattern.Identifier(child.text.clone()))
-                    case _("uncovered variants use the default handling"):
-                        match convert_pattern(tree, child):
-                            case Ok(p): pattern = Some(p)
-                            case Err(_): pass
-            case None: pass
-
-    match pattern:
-        case Some(p): return Ok((name, p))
-        case None: return Ok((name.clone(), Pattern.Identifier(name)))
-
-fn convert_enum_pattern(tree: &Tree, node: Node) -> Result<Pattern, String>:
-    var variant = ""
-    var data: Option<Pattern> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "identifier" | "variant_name":
-                        variant = child.text.clone()
-                    case _("uncovered variants use the default handling"):
-                        match convert_pattern(tree, child):
-                            case Ok(p): data = Some(p)
-                            case Err(_): pass
-            case None: pass
-
-    return Ok(Pattern.Enum {
-        variant: variant,
-        data: data
-    })
+# `Variant`, `Variant(p)` and `Variant(p1, p2, ...)` (payload becomes a tuple).
+pub fn convert_enum_pattern(name: text, args: [Pattern]) -> Result<IPattern, String>:
+    match convert_patterns(args):
+        case Ok(ps):
+            if ps.len() == 0:
+                return Ok(IPattern.Enum { variant: name, data: None })
+            if ps.len() == 1:
+                return Ok(IPattern.Enum { variant: name, data: Some(ps[0]) })
+            return Ok(IPattern.Enum { variant: name, data: Some(ast_pattern_tuple(ps)) })
+        case Err(e):
+            return Err(e)
 
 # =============================================================================
 # Utility Functions
 # =============================================================================
 
-fn unescape_string(s: String) -> String:
+pub fn unescape_string(s: String) -> String:
     # Remove surrounding quotes and unescape
     var result = s
     if result.starts_with("\"") and result.ends_with("\""):
@@ -153,8 +93,3 @@ fn unescape_string(s: String) -> String:
     result = result.replace("\\'", "'")
 
     return result
-
-# =============================================================================
-# Exports
-# =============================================================================
-

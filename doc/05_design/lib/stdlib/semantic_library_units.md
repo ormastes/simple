@@ -963,6 +963,98 @@ encoding 18, host-adapters 17, net 16, core 15, io-fs 11, sosix 10, others
 and `nogc_sync_mut/rt_prims` (both rt-base) now each wrap
 `rt_time_now_unix_micros`; merging the two is a follow-up.
 
+**Stage 1 round 2 (2026-12-11).** Back edges 174 -> 145 on `release/1.0.0`
+(175 when the lanes started; the release dropped one stale `io_runtime` row
+itself). Upward imports 57 -> 59. No back-edge row was added apart from five
+relabelled by the gate fix below.
+
+By code, 7 rows: `dir_create_private_exclusive_v1` moves beside its adopt
+owner `io/linux_helper_root_v1` (it creates through `directory_create_mode`);
+`windows_process_path_valid_v1` moves to `io/windows_process_text`; the
+Windows memory headroom snapshot moves into `sosix/windows_memory_v1`, the
+SOSIX memory authority that used to re-export it (a stateless probe, not a
+process owner; the owner re-exports the names); the `ssh_serial` native path
+takes the Simple binary path from its caller instead of importing the MCP
+SDK; `provider_generation` takes the measured image digest from
+`provider_generation_static_image_v1`, which keeps the public
+`provider_generation_issue_static_v1` (the image is now measured before the
+identity check; receipts are unchanged, and the digest-taking entry is
+`pub(package)`); absolute URL parsing moves from `http_client/types` into
+`http/url`; the `GpuBackendProbe` seam moves to
+`debug_doctor/gpu_backend_probe`. `scripts/check/no_direct_rt_allowlist.txt`
+gains `sosix/windows_memory_v1.spl` and loses `io/windows_process_owner.spl`
+and `io/dir_entry_ops.spl`: the one `rt_host_memory_headroom_bytes_v1` call
+site moved with the snapshot (owner: the SOSIX Windows memory authority;
+reason: this paragraph), and the other two files hold no direct `rt_*` call
+any more.
+
+By gate fix, 2 rows, and 5 relabelled. `check-lib-unit-graph.shs` resolved a
+module path by shortening it inside the first tier before trying the next
+tier at full length; the loader walks the whole path inside one base and has
+no prefix fallback. A tier that holds the full path now wins. Relabelled
+(same importer, same unit pair): `async/future`, `dns/resolver` and
+`net_server/listener` -> `common/io/types` (was `nogc_async_mut/io/__init__`),
+and `fs_driver/{nvfs_driver,nvfs_posix_driver}` ->
+`nogc_sync_mut/db/dbfs_driver/{stream_ingest,device_commit_owner}` (was
+`nogc_async_mut/db/dbfs_driver/__init__`). The second fix: `use
+src.os.crypto.sha256` in `tls/{hkdf,key_schedule}` was resolved by tier
+prefix search to `nogc_async_mut/src/__init__` (appfw). It names a tree
+outside `src/lib`, so it is now an upward import: the two `net -> appfw` rows
+go and two upward rows appear. Filing it as unresolved was rejected, because
+that hides a real `src/lib -> src/os` dependency.
+
+By re-home, 20 rows from 17 map lines, each admitted on its header's meaning
+and measured cumulatively to add no row: `common/process/{observation_v4,
+inspection_v1,deadline_v4}` -> io-sffi (the pure observation V4 family,
+beside `observation_v1`); `io/process_limit_enforcer` -> io-fs (ulimit
+commands for a `process_limits` profile); `io/stdin_command_{contract,
+windows,posix}_v1` and `stdin_command_v1` -> host-adapters (the one
+host-facing command owner and its platform owners); `daemon_sdk/
+distributed_{authority_snapshot,grant_verification}_v2` -> host-adapters
+(HostAuthority-private, no MCP code); `storage/{storage_class,
+nvme_feature_policy}` -> io-fs (the NVFS storage-class axis);
+`io/sqlite_{embedded,sffi,ffi}` -> database-sql (the SQLite-shaped API over
+`PureDatabase`); `fiber/io_reactor` -> io-sffi (the
+fiber IO completion reactor over `io/native_driver`); `common/io/types` ->
+rt-base (the import-free `IoError` contract that async and net hold; it
+bites only with the gate fix). The compiler/app deps follow: `app-enterprise`
+depends on `std-database-sql` instead of `std-io-sffi`, and `app-bootstrap ->
+std-mcp` is gone.
+
+Dropped on review (Fable, 2026-12-11), 25 rows stay: `sosix/network` and
+`sosix/secure_temp_dir` -> io-sffi (SOSIX files stay in sosix, 3);
+`process/supervisor_v1` and its runner -> diagnostics (process supervision
+that consumes the incident contract, 4); `perf/execution_metrics` -> io-sffi
+with `io/resource_scope` -> host-adapters (a pure metrics record is not SFFI,
+and the second line needs the first, 2); `database/wal_{segmented,
+storage_v2}` -> host-adapters (a WAL is a database concept, 4); `tag_query`
+-> test-runner (a unit that leaves `src/lib` is not a target, 3); `src/time`
+-> rt-base (needs an untested patch, 2); `spm` -> security and
+`env_access/model` -> rt-base (by count, 2); `llm/task_skill_selector` ->
+spec and `mcp_sdk/core/json` -> encoding (path and content say llm and MCP
+SDK, 2); and `compute.spl` + `src/testing/gpu_helpers` -> gpu (3): right by
+meaning, but it only passes with `std_archive_root` -> simple-std, and the
+unit manifests model the umbrella as the 9 tier-root facades
+(`library_unit_std_manifests_spec` fails with a tenth file), so that is a
+call for the manifest design, not for a re-home line. Owner calls, not applied (6 rows): SHA-256 into core (5) and
+`structural/identity/entity_id` -> encoding (1).
+
+Residual 145. By source unit: rt-base 22, io-sffi 18, encoding 18,
+core 15, host-adapters 12, net 11, io-fs 9, sosix 8, crypto 6, debug 5,
+others 21; 45 rows point at io-sffi, 19 of them at `io_runtime` (the cycle
+another change owns). By reason: those 19; 10 rows of units that leave
+`src/lib` (5 from debug, 4 into mcp, 1 into test-runner); the 31 dropped or
+owner-call rows above (one of them is also an `io_runtime` row); and about
+86 real dependencies the lanes left with a reason each. The larger groups:
+`windows_primary_connection_admission_v2` (8, an opaque verified capability
+whose record holds orchestration and package owners); SOSIX facades and
+Windows containment over host owners (8); `structural/parse` scanner
+providers that time and dlopen native kernels (7); `sffi/dynlib_exact_admission_v1`
+file reads (5); `crypto_accel` sessions over GPU bindings (5); NVFS drivers
+over `dbfs_driver` (5); the io HTTP server and WebSocket cores over `http`
+(6); `process_ops` dispatch into the process owners (3); and the
+path-primitive and `rt_prims` rows the owner said to leave.
+
 **Moves follow-ups (2026-12-10).** `app/dap/nogc_sync_mut/dap_comm_adapter`
 is deleted: after `baremetal/mod` dropped its unused import nothing imports the
 file or names `DapCommAdapter`, and its own import (`app.dap.nogc_sync_mut.adapter`)
