@@ -1,0 +1,58 @@
+# Length-prefixed frames for local request/reply IPC (debug broker pipe / unix-socket lanes).
+# Frame = u32 little-endian payload length + payload bytes. One frame per direction per call.
+# Pure: no I/O. A payload over IPC_FRAME_MAX_V1 is refused on both encode and decode.
+use std.common.base_encoding.utilities.{text_to_bytes_linear, validated_utf8_bytes_to_text_linear}
+
+val IPC_FRAME_MAX_V1: i64 = 1048576
+
+pub fn ipc_frame_max_v1() -> i64:
+    IPC_FRAME_MAX_V1
+
+pub fn ipc_frame_encode_v1(payload: [u8]) -> Result<[u8], text>:
+    val n = payload.len()
+    if n > IPC_FRAME_MAX_V1:
+        return Err("ipc frame payload {n} bytes exceeds {IPC_FRAME_MAX_V1}")
+    var out: [u8] = [(n % 256) as u8, ((n / 256) % 256) as u8, ((n / 65536) % 256) as u8, ((n / 16777216) % 256) as u8]
+    for b in payload:
+        out.push(b)
+    Ok(out)
+
+pub fn ipc_frame_encode_text_v1(payload: text) -> Result<[u8], text>:
+    ipc_frame_encode_v1(text_to_bytes_linear(payload))
+
+# Declared payload length of a buffer that starts with a frame header; -1 while the header is
+# incomplete, -2 when the declared length exceeds the frame maximum.
+pub fn ipc_frame_declared_len_v1(buf: [u8]) -> i64:
+    if buf.len() < 4:
+        return -1
+    val n = (buf[0] as i64) + (buf[1] as i64) * 256 + (buf[2] as i64) * 65536 + (buf[3] as i64) * 16777216
+    if n > IPC_FRAME_MAX_V1:
+        return -2
+    n
+
+# True when `buf` holds a complete frame (bytes after it are a protocol error for callers).
+pub fn ipc_frame_complete_v1(buf: [u8]) -> bool:
+    val n = ipc_frame_declared_len_v1(buf)
+    n >= 0 and buf.len() >= 4 + n
+
+# Payload of exactly one complete frame; trailing bytes or a short buffer are errors.
+pub fn ipc_frame_decode_v1(buf: [u8]) -> Result<[u8], text>:
+    val n = ipc_frame_declared_len_v1(buf)
+    if n == -1:
+        return Err("ipc frame truncated header ({buf.len()} bytes)")
+    if n == -2:
+        return Err("ipc frame declares a payload over {IPC_FRAME_MAX_V1} bytes")
+    if buf.len() < 4 + n:
+        return Err("ipc frame truncated payload ({buf.len() - 4} of {n} bytes)")
+    if buf.len() > 4 + n:
+        return Err("ipc frame has {buf.len() - 4 - n} trailing bytes")
+    var out: [u8] = []
+    var i = 4
+    while i < 4 + n:
+        out.push(buf[i])
+        i = i + 1
+    Ok(out)
+
+pub fn ipc_frame_decode_text_v1(buf: [u8]) -> Result<text, text>:
+    val payload = ipc_frame_decode_v1(buf)?
+    validated_utf8_bytes_to_text_linear(payload)

@@ -1,0 +1,35 @@
+# @req REQ-SSPEC-APP
+# Windows named-pipe owner (todo 1132). Needs a seed that dispatches CreateNamedPipeW /
+# ConnectNamedPipe / DisconnectNamedPipe / PeekNamedPipe (windows_abi.rs); a request/reply
+# round trip across processes is pinned by
+# test/02_integration/app/debug_broker/pipe_lane_xproc_spec.spl.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.windows_named_pipe_v1.{WindowsNamedPipeAcceptV1, windows_named_pipe_path_v1, windows_named_pipe_listen_v1, windows_named_pipe_accept_now_v1, windows_named_pipe_close_v1, windows_named_pipe_call_v1}
+
+fn accept_word(a: WindowsNamedPipeAcceptV1) -> text:
+    match a:
+        case WindowsNamedPipeAcceptV1.Connected: "connected"
+        case WindowsNamedPipeAcceptV1.NoClient: "none"
+        case WindowsNamedPipeAcceptV1.ClientGone: "gone"
+        case WindowsNamedPipeAcceptV1.Failed(r): "failed: {r}"
+
+describe "windows named pipe v1":
+    it "builds a local pipe path":
+        val p = windows_named_pipe_path_v1("t")
+        expect(p.len()).to_equal(17)
+        expect(p.ends_with("pipe\simple-t")).to_equal(true)
+
+    it "listens, accepts nothing without a client, and refuses a second first-instance":
+        if host_os() == "windows":
+            val path = windows_named_pipe_path_v1("spec-{getpid()}-{time_now_unix_micros()}")
+            val s = windows_named_pipe_listen_v1(path).unwrap()
+            expect(accept_word(windows_named_pipe_accept_now_v1(s))).to_equal("none")
+            expect(windows_named_pipe_listen_v1(path).is_err()).to_equal(true)
+            expect(windows_named_pipe_close_v1(s)).to_equal(true)
+
+    it "a call to a pipe nobody serves fails before sending":
+        if host_os() == "windows":
+            val c = windows_named_pipe_call_v1(windows_named_pipe_path_v1("absent-{getpid()}"), [0u8, 0u8, 0u8, 0u8], 500)
+            expect(c.sent).to_equal(false)
+            expect(c.error.contains("connect failed (2)")).to_equal(true)

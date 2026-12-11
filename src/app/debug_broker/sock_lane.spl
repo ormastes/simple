@@ -1,0 +1,117 @@
+# Broker socket lane (R27, todo 1132): one request frame in, one reply frame out, carrying the
+# same spool record text as file IPC. Windows = named pipe, POSIX = unix socket (lane.spl).
+use std.io_runtime.{host_os, time_now_monotonic_ms}
+use std.nogc_sync_mut.io.ipc_frame_v1.{ipc_frame_encode_text_v1, ipc_frame_decode_text_v1}
+use std.nogc_sync_mut.io.windows_named_pipe_v1.{WindowsNamedPipeServerV1, WindowsNamedPipeAcceptV1, windows_named_pipe_listen_v1, windows_named_pipe_accept_now_v1, windows_named_pipe_server_read_frame_v1, windows_named_pipe_server_write_v1, windows_named_pipe_server_disconnect_v1, windows_named_pipe_close_v1, windows_named_pipe_call_v1}
+use std.nogc_sync_mut.io.local_ipc_v1.{LocalUnixListenerV1, LocalUnixConnectionV1}
+use std.nogc_sync_mut.io.local_unix_rpc_v1.{local_unix_rpc_listen_v1, local_unix_rpc_accept_now_v1, local_unix_rpc_read_frame_v1, local_unix_rpc_write_v1, local_unix_rpc_close_v1, local_unix_rpc_listener_close_v1, local_unix_rpc_call_v1}
+
+pub enum BrokerListenerV1:
+    Pipe(server: WindowsNamedPipeServerV1)
+    Unix(listener: LocalUnixListenerV1)
+
+pub enum BrokerConnV1:
+    Pipe(server: WindowsNamedPipeServerV1)
+    Unix(conn: LocalUnixConnectionV1)
+
+pub struct BrokerInboundV1:
+    conn: BrokerConnV1
+    request: text
+
+pub struct BrokerSockCallV1:
+    # true once request bytes may have reached the owner: a failure after that is not a
+    # fallback case (the caller treats it like a spool timeout).
+    sent: bool
+    reply: text?
+    error: text
+
+# A request frame must arrive within this slice after accept; the owner loop is not held longer.
+val READ_SLICE_MS: i64 = 2000
+val WRITE_SLICE_MS: i64 = 5000
+
+pub fn broker_sock_listen(endpoint: text) -> Result<BrokerListenerV1, text>:
+    if host_os() == "windows":
+        val s = windows_named_pipe_listen_v1(endpoint)?
+        return Ok(BrokerListenerV1.Pipe(s))
+    val l = local_unix_rpc_listen_v1(endpoint)?
+    Ok(BrokerListenerV1.Unix(l))
+
+pub fn broker_sock_close(l: BrokerListenerV1) -> bool:
+    match l:
+        case BrokerListenerV1.Pipe(s): windows_named_pipe_close_v1(s)
+        case BrokerListenerV1.Unix(u): local_unix_rpc_listener_close_v1(u)
+
+fn drop_conn(c: BrokerConnV1):
+    match c:
+        case BrokerConnV1.Pipe(s): windows_named_pipe_server_disconnect_v1(s)
+        case BrokerConnV1.Unix(u): local_unix_rpc_close_v1(u)
+
+# Zero-wait: Ok(None) = no client; Err = a client that sent no valid frame (already dropped).
+pub fn broker_sock_accept(l: BrokerListenerV1) -> Result<BrokerInboundV1?, text>:
+    var conn: BrokerConnV1? = None
+    match l:
+        case BrokerListenerV1.Pipe(s):
+            match windows_named_pipe_accept_now_v1(s):
+                case WindowsNamedPipeAcceptV1.Connected: conn = Some(BrokerConnV1.Pipe(s))
+                case WindowsNamedPipeAcceptV1.NoClient: return Ok(None)
+                case WindowsNamedPipeAcceptV1.ClientGone:
+                    windows_named_pipe_server_disconnect_v1(s)
+                    return Ok(None)
+                case WindowsNamedPipeAcceptV1.Failed(r): return Err(r)
+        case BrokerListenerV1.Unix(u):
+            match local_unix_rpc_accept_now_v1(u)?:
+                case Some(c): conn = Some(BrokerConnV1.Unix(c))
+                case None: return Ok(None)
+    val c = conn.unwrap()
+    val deadline = time_now_monotonic_ms() + READ_SLICE_MS
+    val frame = match c:
+        case BrokerConnV1.Pipe(s): windows_named_pipe_server_read_frame_v1(s, deadline)
+        case BrokerConnV1.Unix(u): local_unix_rpc_read_frame_v1(u, deadline)
+    match frame:
+        case Err(e):
+            drop_conn(c)
+            return Err("request frame: {e}")
+        case Ok(bytes):
+            match ipc_frame_decode_text_v1(bytes):
+                case Ok(t): return Ok(Some(BrokerInboundV1(conn: c, request: t)))
+                case Err(e):
+                    drop_conn(c)
+                    return Err("request frame: {e}")
+
+# Sends the reply and ends the connection. False = the reply did not reach the client.
+pub fn broker_sock_reply(c: BrokerConnV1, reply: text) -> bool:
+    val deadline = time_now_monotonic_ms() + WRITE_SLICE_MS
+    var ok = false
+    match ipc_frame_encode_text_v1(reply):
+        case Err(_): ok = false
+        case Ok(frame):
+            val w = match c:
+                case BrokerConnV1.Pipe(s): windows_named_pipe_server_write_v1(s, frame, deadline)
+                case BrokerConnV1.Unix(u): local_unix_rpc_write_v1(u, frame, deadline)
+            ok = w.is_ok()
+    drop_conn(c)
+    ok
+
+pub fn broker_sock_call(endpoint: text, request: text, timeout_ms: i64) -> BrokerSockCallV1:
+    val frame = ipc_frame_encode_text_v1(request)
+    if frame.is_err():
+        return BrokerSockCallV1(sent: false, reply: None, error: frame.unwrap_err())
+    var sent = false
+    var reply: [u8]? = None
+    var error = ""
+    if host_os() == "windows":
+        val c = windows_named_pipe_call_v1(endpoint, frame.unwrap(), timeout_ms)
+        sent = c.sent
+        reply = c.reply
+        error = c.error
+    else:
+        val c = local_unix_rpc_call_v1(endpoint, frame.unwrap(), timeout_ms)
+        sent = c.sent
+        reply = c.reply
+        error = c.error
+    match reply:
+        case Some(bytes):
+            match ipc_frame_decode_text_v1(bytes):
+                case Ok(t): BrokerSockCallV1(sent: true, reply: Some(t), error: "")
+                case Err(e): BrokerSockCallV1(sent: true, reply: None, error: e)
+        case None: BrokerSockCallV1(sent: sent, reply: None, error: error)
