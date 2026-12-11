@@ -1152,6 +1152,31 @@ elif [ "$stage3_guard_watch" = linux-proc-memavailable ]; then
 fi
 # Activated units need the same Stage 3 selector as the inline build. Bind
 # it to the resume receipt only for that opt-in, alongside the worker vector.
+BSTAGE3_INVOCATION_CONTRACT=resume-stage3-v1
+resume_mir_count=${stage3_mir_shard_count:-}
+if [ -n "$stage3_whole_program_env" ]; then resume_mir_count=${stage3_mir_shard_count_env#*=}; fi
+resume_shard_budget=$(bootstrap_stage3_resume_shard_budget "$root" "$stage3_threads" "$stage3_compiler_cap" "$stage3_rss_cap_mode") || exit 1
+BSTAGE3_RESUME_SOURCE_ROOTS=$(printf '%s\n' "$stage3_source_policy" | awk '$0=="--source" { getline; printf "%s%s",sep,$0; sep=":" }')
+BSTAGE3_RESUME_LIB_UNITS_ACTIVATE=${SIMPLE_LIB_UNITS_ACTIVATE:-0}
+BSTAGE3_RESUME_POLICY="resume_whole_program=${stage3_bootstrap_flag:-0}
+resume_lib_units_activate=${SIMPLE_LIB_UNITS_ACTIVATE:-0}
+resume_file_workers=${stage3_file_workers:-}
+resume_go_to_end=$stage3_go_to_end
+resume_mir_shard_count=$resume_mir_count
+resume_streaming=$stage3_streaming_surfaces
+resume_file_worker_batch=${SIMPLE_FILE_WORKER_BATCH:-}
+resume_mir_sharding=${SIMPLE_MIR_SHARDING:-}
+resume_requested_route=$stage3_requested_route
+resume_frontend_cache=$stage3_frontend_cache
+resume_mission_critical=${SIMPLE_STAGE3_MISSION_CRITICAL:-0}
+resume_reserve_bytes=${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-}
+resume_cold_init=${SIMPLE_SCV_INVENTORY_COLD_INIT:-0}
+resume_attempt_nonce=$stage3_attempt_nonce
+resume_shard_budget=$resume_shard_budget
+resume_rss_mode=$stage3_rss_cap_mode
+resume_timeout=${SIMPLE_NATIVE_FILE_TIMEOUT:-}
+resume_compiler_ceiling=${stage3_compiler_ceiling_env#*=}
+resume_diagnostics=$(printf "%s" "$stage3_diagnostic_env" | tr "\n" " ")"
 stage3_args=$(bootstrap_stage3_args_sha256 \
   "RUST_LOG=error" "LIBRARY_PATH=" "SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=absent" \
   "SIMPLE_BOOTSTRAP=$stage3_bootstrap_flag" ${stage3_whole_program_env} ${stage3_lib_units_env} ${stage3_per_file_env} \
@@ -1628,7 +1653,15 @@ export BSTAGE3_ROOT BSTAGE3_MANIFEST BSTAGE3_PLATFORM BSTAGE3_BACKEND BSTAGE3_MO
   BSTAGE3_STAGE2_RECEIVER_LOG BSTAGE3_STAGE2_RECEIVER_LOG_DISPLAY \
   BSTAGE3_STAGE3_SANITY BSTAGE3_LOCK BSTAGE3_RUST_LOG
 bootstrap_resume_stage=manifest-verify
-bootstrap_stage3_write_manifest
-bootstrap_stage3_verify_manifest "$manifest" "$manifest" "$root" "$candidate" \
-  "$candidate" "${manifest}.authority-map.env"
+# Only publish the admission after the complete candidate and bundle pass.
+BSTAGE3_MANIFEST="$archive/${manifest##*/}"
+bootstrap_stage3_write_manifest || exit 1
+bootstrap_stage3_verify_manifest "$BSTAGE3_MANIFEST" "$manifest" "$root" "$candidate" \
+  "$candidate" "${BSTAGE3_MANIFEST}.authority-map.env" || exit 1
+ln "${BSTAGE3_MANIFEST}.authority-map.env" "${manifest}.authority-map.env" || exit 1
+if ! ln "$BSTAGE3_MANIFEST" "$manifest"; then
+  # The lock is held and the preceding exclusive link succeeded.
+  rm -f -- "${manifest}.authority-map.env"
+  exit 1
+fi
 bootstrap_resume_verdict "ADMITTED: stage=complete exit=0 signal=none reason=manifest-verified"
