@@ -5447,6 +5447,19 @@ int64_t rt_float_release_fresh(int64_t value) {
     return 1;
 }
 
+/* Todo 1124: the ownership token of a float box, taken right after the box
+ * is made: the value itself when it is a HeapFloat owned by no transient
+ * scope (scope id 0), else 0, which rt_float_release_fresh refuses. A scope
+ * end may free a scoped box mid-block and its address be reused, which a
+ * release-time check cannot tell apart. Twin of Rust's
+ * rt_float_unscoped_token. */
+int64_t rt_float_unscoped_token(int64_t value) {
+    if (!rt_core_is_heap(value)) return 0;
+    void* p = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    RtCoreFloat* f = core_float_slab_live(p) ? (RtCoreFloat*)p : rt_core_as_heap_float(value);
+    return f && f->transient_scope_id == 0 ? value : 0;
+}
+
 /* Detect a float (heap-boxed or legacy inline TAG_FLOAT). */
 int8_t rt_value_is_float(int64_t value) {
     return rt_core_is_float(value) ? 1 : 0;
@@ -11975,6 +11988,22 @@ int64_t rt_string_free(int64_t value) {
     if (!rt_core_unregister_string(s)) return 0;
     free(s);
     return 1;
+}
+
+/* Todo 1125: 1 when the string -- asked right after the instruction that made
+ * it -- is owned by no transient scope or session, so only the compiler's
+ * rt_string_release_fresh can free it. A scope end may free a scope-owned
+ * string mid-block and its address be reused, which a release-time check
+ * cannot tell apart. Twin of Rust's rt_string_unscoped. */
+int64_t rt_string_unscoped(int64_t value) {
+    RtCoreString* s = rt_core_as_string(value);
+    return s && (s->reserved & (RT_CORE_STRING_FLAG_TRANSIENT | RT_CORE_STRING_FLAG_SESSION)) == 0 ? 1 : 0;
+}
+
+/* Todo 1125: free a string the compiler proved dead only when its creation
+ * answered rt_string_unscoped 1; then exactly rt_string_free. */
+int64_t rt_string_release_fresh(int64_t value, int64_t unscoped) {
+    return unscoped == 1 ? rt_string_free(value) : 0;
 }
 
 /* ============================================================================

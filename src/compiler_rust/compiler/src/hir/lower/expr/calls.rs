@@ -289,16 +289,17 @@ impl Lowerer {
     /// type the expected-target context gave it; a non-integer slot (int ->
     /// f64 is allowed) and `u64` (a literal above `i64::MAX` is held wrapped)
     /// are not judged.
+    ///
+    /// A value `if` / `match` behind `return` (`return if c: 5000000000
+    /// else: 7`) is judged by every literal arm (`value_int_literals`, todo
+    /// 1134).
     pub(in crate::hir::lower) fn reject_out_of_range_return_literal(
         &self,
         expected: TypeId,
         expr: &HirExpr,
     ) -> LowerResult<()> {
-        if !Self::is_int_type(expected) || expected == TypeId::U64 {
-            return Ok(());
-        }
-        match Self::literal_range(expr) {
-            Some(range @ LiteralRange::Int(value, _)) if !Self::literal_fits(expected, range) => {
+        match self.out_of_range_literal(expected, expr) {
+            Some(value) => {
                 let func = self.current_function_name.clone().unwrap_or_default();
                 let want = self.join_type_name(expected);
                 Err(LowerError::Unsupported(format!(
@@ -306,8 +307,81 @@ impl Lowerer {
                     crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG
                 )))
             }
-            _ => Ok(()),
+            None => Ok(()),
         }
+    }
+
+    /// An integer literal stored into a narrow integer slot (a typed
+    /// binding, an assignment target, a function or method argument) must
+    /// be a value of that slot: `val y: i32 = 5000000000`, `f(300)` for a
+    /// `u8` parameter and `-1` into `u8` are E1003 (todo 1134; the JIT
+    /// truncated them). Same rule as `reject_out_of_range_return_literal`.
+    pub(in crate::hir::lower) fn reject_out_of_range_literal(
+        &self,
+        expected: TypeId,
+        value: &HirExpr,
+        slot: &str,
+    ) -> LowerResult<()> {
+        match self.out_of_range_literal(expected, value) {
+            Some(literal) => {
+                let want = self.join_type_name(expected);
+                Err(LowerError::Unsupported(format!(
+                    "{} type mismatch: {slot} is declared as `{want}` but receives the literal `{literal}`, which is out of range for `{want}`",
+                    crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG
+                )))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The literal `value` can produce that does not fit the integer slot
+    /// `expected`, if any. Judged by the literals' range (smallest and
+    /// largest, a negated literal included), not by the type the
+    /// expected-target context gave them; a non-integer slot (int -> f64 is
+    /// allowed) and `u64` (a literal above `i64::MAX` is held wrapped) are
+    /// not judged.
+    fn out_of_range_literal(&self, expected: TypeId, value: &HirExpr) -> Option<i64> {
+        if !Self::is_int_type(expected) || expected == TypeId::U64 {
+            return None;
+        }
+        let (lo, hi) = Self::value_int_literals(value)?;
+        if Self::literal_fits(expected, LiteralRange::Int(lo, hi)) {
+            return None;
+        }
+        Some(if Self::literal_fits(expected, LiteralRange::Int(lo, lo)) { hi } else { lo })
+    }
+
+    /// The range of every integer literal an expression yields as its
+    /// value: the literal itself, or the arms of a value `if` (a `match`
+    /// lowers to an `if` chain, possibly under a `LetIn` binding its
+    /// scrutinee) and the tail of a block arm. Computed arms are not judged.
+    fn value_int_literals(e: &HirExpr) -> Option<(i64, i64)> {
+        fn walk(e: &HirExpr, acc: &mut Option<(i64, i64)>) {
+            if let Some(LiteralRange::Int(v, _)) = Lowerer::literal_range(e) {
+                *acc = Some(acc.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))));
+                return;
+            }
+            match &e.kind {
+                HirExprKind::If {
+                    then_branch, else_branch, ..
+                } => {
+                    walk(then_branch, acc);
+                    if let Some(else_branch) = else_branch {
+                        walk(else_branch, acc);
+                    }
+                }
+                HirExprKind::LetIn { body, .. } => walk(body, acc),
+                HirExprKind::Block(stmts) => {
+                    if let Some(HirStmt::Expr(tail)) = stmts.last() {
+                        walk(tail, acc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut acc = None;
+        walk(e, &mut acc);
+        acc
     }
 
     fn unannotated_top_level_result(body: &[HirStmt]) -> (TypeId, Option<LiteralRange>) {
@@ -425,7 +499,8 @@ impl Lowerer {
             return Self::int_result_widens(value, slot);
         }
         let mut visited = std::collections::HashSet::new();
-        self.hir_types_structurally_equal(slot, value, &mut visited, 0)
+        // `[T; n]` (an array literal's inferred type) fits `[T]`: todo 1140.
+        self.hir_types_structurally_equal(slot, value, &mut visited, 0) || self.array_types_agree(slot, value)
     }
 
     /// Every value of integer type `value` is a value of `slot`: the same
@@ -1116,6 +1191,26 @@ impl Lowerer {
         } else {
             self.lower_call_args(args, ctx)?
         };
+        // A presence-narrowed name passed positionally takes the form its
+        // parameter declares: the Option for `T?`, the payload for `T`.
+        let mut args_hir = if args_hir.iter().any(|a| matches!(a.kind, HirExprKind::Local(i) if ctx.narrowed_view_payloads.contains_key(&i)))
+            && args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
+        {
+            let callee_ty = self.global_fn_value_type(&func_hir).unwrap_or(func_hir.ty);
+            match self.module.types.get(callee_ty).cloned() {
+                Some(HirType::Function { params, .. }) => args_hir
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, arg)| match params.get(i) {
+                        Some(&param) => self.narrowed_value_for_slot(arg, param, ctx),
+                        None => arg,
+                    })
+                    .collect(),
+                _ => args_hir,
+            }
+        } else {
+            args_hir
+        };
         if let Some(checkpoint) = extern_callee_capability_checkpoint {
             self.capability_env = checkpoint;
         }
@@ -1303,6 +1398,7 @@ impl Lowerer {
                 if let Some(pty) = pty {
                     self.reject_callable_for_enum_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                     self.reject_float_for_int_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
+                    self.reject_out_of_range_literal(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                 }
             }
             // Safe code never hands a value struct to a parameter declared

@@ -521,7 +521,56 @@ impl Lowerer {
         if self.hir_types_structurally_equal(x, y, &mut visited, 0) {
             return Some(x);
         }
+        if self.array_types_agree(x, y) {
+            return Some(self.unsized_array(x, y));
+        }
         self.unify_fn_types(x, y)
+    }
+
+    /// Two array types whose elements agree, whatever their `size` (todo
+    /// 1140). An array literal's inferred type carries `size: Some(n)`, so
+    /// `\x: [x, x]` answered `[f64; 2]` and was rejected against a declared
+    /// `fn(f64) -> [f64]`, printed as two identical signatures. The size is
+    /// not part of an array's identity: every array value is the same
+    /// `rt_array_new` handle (MIR and codegen never read `size`), and
+    /// `val a: [f64; 3] = [1.0, 2.0]` is accepted. Two sizes that are both
+    /// given must still be equal: a declared `[T; 3]` is read at index 2 and
+    /// binds a const-generic `N` (`mir/lower/lowering_core.rs`), so `[T; 2]`
+    /// does not fit it. This runs for a value against a declared slot and
+    /// for a join alike (`unify_fn_types` serves both), so two literals of
+    /// different lengths do not join either. Elements are compared strictly
+    /// (structurally, by the same rule), so `[text]` still differs from
+    /// `[f64]` and no `any` element is opened.
+    pub(crate) fn array_types_agree(&self, x: TypeId, y: TypeId) -> bool {
+        let (
+            Some(HirType::Array { element: ex, size: sx }),
+            Some(HirType::Array { element: ey, size: sy }),
+        ) = (self.module.types.get(x), self.module.types.get(y))
+        else {
+            return false;
+        };
+        if matches!((sx, sy), (Some(a), Some(b)) if a != b) {
+            return false;
+        }
+        let (ex, ey) = (*ex, *ey);
+        let mut visited = std::collections::HashSet::new();
+        ex == ey || self.hir_types_structurally_equal(ex, ey, &mut visited, 0) || self.array_types_agree(ex, ey)
+    }
+
+    /// The join of two agreeing array types: `ty` when both carry the same
+    /// size, else `ty` unsized.
+    fn unsized_array(&mut self, ty: TypeId, other: TypeId) -> TypeId {
+        let other_size = match self.module.types.get(other) {
+            Some(HirType::Array { size, .. }) => *size,
+            _ => None,
+        };
+        match self.module.types.get(ty) {
+            Some(HirType::Array { element, size: Some(n) }) if other_size != Some(*n) => {
+                let element = *element;
+                self.module.types.register(HirType::Array { element, size: None })
+            }
+            _ => ty,
+        }
     }
 
     /// Read-only counterpart to `unify_fn_types`: whether two function types

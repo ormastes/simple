@@ -1,0 +1,165 @@
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_exists, file_read}
+use runtime.startup.common.crt_common.{CrtLifecycleTraceV1, verify_hosted_crt_order_v1}
+use runtime.startup.windows.crt_windows.{parse_windows_command_line_v1}
+use compiler.backend.entry_point.{generate_pure_simple_hosted_entry_ir_v2}
+
+describe "Wave-2 pure-Simple platform CRTs, Windows argv parser, lifecycle order, and hosted LLVM entry IR v2":
+    it "confirms all 6 CRT modules and all 17 architecture start twins exist with zero rt_* declarations":
+        val crt_files = [
+            "src/runtime/startup/common/crt_common.spl",
+            "src/runtime/startup/linux/crt_linux.spl",
+            "src/runtime/startup/windows/crt_windows.spl",
+            "src/runtime/startup/macos/crt_macos.spl",
+            "src/runtime/startup/freebsd/crt_freebsd.spl",
+            "src/runtime/startup/baremetal/crt_baremetal.spl"
+        ]
+        val start_files = [
+            "src/runtime/startup/baremetal/arm32/start.spl",
+            "src/runtime/startup/baremetal/arm64/start.spl",
+            "src/runtime/startup/baremetal/riscv32/start.spl",
+            "src/runtime/startup/baremetal/riscv64/start.spl",
+            "src/runtime/startup/baremetal/x86/start.spl",
+            "src/runtime/startup/baremetal/x86_64/start.spl",
+            "src/runtime/startup/freebsd/x86/start.spl",
+            "src/runtime/startup/freebsd/x86_64/start.spl",
+            "src/runtime/startup/linux/arm64/start.spl",
+            "src/runtime/startup/linux/riscv64/start.spl",
+            "src/runtime/startup/linux/x86/start.spl",
+            "src/runtime/startup/linux/x86_64/start.spl",
+            "src/runtime/startup/macos/arm64/start.spl",
+            "src/runtime/startup/macos/x86_64/start.spl",
+            "src/runtime/startup/windows/arm64/start.spl",
+            "src/runtime/startup/windows/x86/start.spl",
+            "src/runtime/startup/windows/x86_64/start.spl"
+        ]
+
+        expect(crt_files.len()).to_equal(6)
+        expect(start_files.len()).to_equal(17)
+
+        for path in crt_files:
+            expect(file_exists(path)).to_equal(true)
+            val src = file_read(path)
+            expect(src.len()).to_be_greater_than(0)
+            expect(src.contains("extern fn rt_")).to_equal(false)
+            expect(src.contains("pub fn rt_")).to_equal(false)
+
+        for path in start_files:
+            expect(file_exists(path)).to_equal(true)
+            val src = file_read(path)
+            expect(src.len()).to_be_greater_than(0)
+            expect(src.contains("extern fn rt_")).to_equal(false)
+            expect(src.contains("pub fn rt_")).to_equal(false)
+
+        val common_src = file_read("src/runtime/startup/common/crt_common.spl")
+        expect(common_src).to_contain("spl_crt_zero_range_v1")
+        expect(common_src).to_contain("spl_crt_run_array_v1")
+        expect(common_src.contains("rt_crt_zero_range")).to_equal(false)
+        expect(common_src.contains("rt_crt_run_array")).to_equal(false)
+
+        val win_src = file_read("src/runtime/startup/windows/crt_windows.spl")
+        expect(win_src).to_contain("GetCommandLineA")
+        expect(win_src).to_contain("ExitProcess")
+        expect(win_src).to_contain("__spl_start_win")
+        expect(win_src).to_contain("__spl_exit")
+
+        val mac_src = file_read("src/runtime/startup/macos/crt_macos.spl")
+        expect(mac_src).to_contain("0x2000001")
+        expect(mac_src).to_contain("svc #0x80")
+
+        val bsd_src = file_read("src/runtime/startup/freebsd/crt_freebsd.spl")
+        expect(bsd_src).to_contain("SYS_exit=1")
+        expect(bsd_src).to_contain("int $$0x80")
+
+        val bare_src = file_read("src/runtime/startup/baremetal/crt_baremetal.spl")
+        expect(bare_src).to_contain("__spl_start_bare")
+        expect(bare_src).to_contain("@cfg(x86_64)")
+        expect(bare_src).to_contain("@cfg(x86)")
+        expect(bare_src).to_contain("@cfg(arm64)")
+        expect(bare_src).to_contain("@cfg(arm32)")
+        expect(bare_src).to_contain("@cfg(riscv64)")
+        expect(bare_src).to_contain("@cfg(riscv32)")
+
+    it "parses Windows command lines across spaces, quotes, escaped quotes, empty args, and UTF-8 Unicode":
+        expect(parse_windows_command_line_v1("")).to_equal([])
+        expect(parse_windows_command_line_v1("   \t  ")).to_equal([])
+        expect(parse_windows_command_line_v1("app.exe --flag value")).to_equal(["app.exe", "--flag", "value"])
+        expect(parse_windows_command_line_v1("foo \"\" \"bar baz\"")).to_equal(["foo", "", "bar baz"])
+        expect(parse_windows_command_line_v1("\"\"")).to_equal([""])
+        expect(parse_windows_command_line_v1("\"hello \\\"world\\\"\" next")).to_equal(["hello \"world\"", "next"])
+        expect(parse_windows_command_line_v1("\"C:\\path\\to\\dir\\\\\" plain")).to_equal(["C:\\path\\to\\dir\\", "plain"])
+        expect(parse_windows_command_line_v1("app \"مرحبا العربية\" 한글 \"hello 한글\"")).to_equal(["app", "مرحبا العربية", "한글", "hello 한글"])
+
+    it "validates canonical hosted CRT lifecycle order and rejects early allocation, scheduler, Spy, or wrong-order traces":
+        val trace = CrtLifecycleTraceV1(
+            steps: ["spl_thread_init", "forward_init_array", "spl_init_args", "main", "reverse_fini_array", "__spl_exit"],
+            thread_initialized: true,
+            init_array_completed: true,
+            args_initialized: true,
+            main_completed: true,
+            fini_array_completed: true,
+            exited: true
+        )
+        expect(trace.steps.len()).to_equal(6)
+        expect(verify_hosted_crt_order_v1(trace.steps).unwrap()).to_equal(true)
+
+        val empty_res = verify_hosted_crt_order_v1([])
+        expect(empty_res.is_err()).to_equal(true)
+        expect(empty_res.unwrap_err()).to_contain("ERR_CRT_ORDER")
+
+        val early_alloc = verify_hosted_crt_order_v1([
+            "alloc", "spl_thread_init", "forward_init_array", "spl_init_args", "main", "reverse_fini_array", "__spl_exit"
+        ])
+        expect(early_alloc.is_err()).to_equal(true)
+        expect(early_alloc.unwrap_err()).to_contain("ERR_EARLY_INIT_VIOLATION")
+
+        val early_sched = verify_hosted_crt_order_v1([
+            "spl_thread_init", "forward_init_array", "scheduler_start", "spl_init_args", "main", "reverse_fini_array", "__spl_exit"
+        ])
+        expect(early_sched.is_err()).to_equal(true)
+        expect(early_sched.unwrap_err()).to_contain("ERR_EARLY_INIT_VIOLATION")
+
+        val early_spy = verify_hosted_crt_order_v1([
+            "spl_thread_init", "Spy_init", "forward_init_array", "spl_init_args", "main", "reverse_fini_array", "__spl_exit"
+        ])
+        expect(early_spy.is_err()).to_equal(true)
+        expect(early_spy.unwrap_err()).to_contain("ERR_EARLY_INIT_VIOLATION")
+
+        val wrong_order = verify_hosted_crt_order_v1([
+            "spl_init_args", "spl_thread_init", "forward_init_array", "main", "reverse_fini_array", "__spl_exit"
+        ])
+        expect(wrong_order.is_err()).to_equal(true)
+        expect(wrong_order.unwrap_err()).to_contain("ERR_CRT_ORDER")
+
+        val missing_exit = verify_hosted_crt_order_v1([
+            "spl_thread_init", "forward_init_array", "spl_init_args", "main", "reverse_fini_array"
+        ])
+        expect(missing_exit.is_err()).to_equal(true)
+        expect(missing_exit.unwrap_err()).to_contain("ERR_CRT_ORDER")
+
+    it "emits pure-Simple hosted LLVM entry IR v2 with canonical runtime initialization ordering":
+        val ir = generate_pure_simple_hosted_entry_ir_v2("wave2_smoke")
+        expect(ir).to_contain("declare void @spl_thread_init()")
+        expect(ir).to_contain("declare void @__simple_runtime_init()")
+        expect(ir).to_contain("declare void @spl_init_args(i32, ptr)")
+        expect(ir).to_contain("declare i64 @__simple_main()")
+        expect(ir).to_contain("declare void @__simple_runtime_shutdown()")
+        expect(ir).to_contain("define i32 @main(i32 %argc, ptr %argv) {")
+        expect(ir).to_contain("ret i32 %exit_code")
+
+        val body_start = ir.index_of("define i32 @main")
+        expect(body_start).to_be_greater_than(-1)
+        val body = ir.substring(body_start, ir.len())
+        val idx_thread = body.index_of("call void @spl_thread_init()")
+        val idx_rt_init = body.index_of("call void @__simple_runtime_init()")
+        val idx_args = body.index_of("call void @spl_init_args(i32 %argc, ptr %argv)")
+        val idx_main = body.index_of("%result = call i64 @__simple_main()")
+        val idx_shutdown = body.index_of("call void @__simple_runtime_shutdown()")
+        val idx_ret = body.index_of("ret i32 %exit_code")
+
+        expect(idx_thread).to_be_greater_than(-1)
+        expect(idx_rt_init).to_be_greater_than(idx_thread)
+        expect(idx_args).to_be_greater_than(idx_rt_init)
+        expect(idx_main).to_be_greater_than(idx_args)
+        expect(idx_shutdown).to_be_greater_than(idx_main)
+        expect(idx_ret).to_be_greater_than(idx_shutdown)

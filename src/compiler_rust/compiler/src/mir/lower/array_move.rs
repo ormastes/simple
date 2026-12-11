@@ -618,6 +618,9 @@ struct Analysis<'a> {
     /// Todo 878: `BorrowSummary::span_source_lend` of the unit; `false` on
     /// every lane but the JIT.
     span_lend: bool,
+    /// Todo 1125: lambda locals whose every call returns a fresh string
+    /// (`fresh_text_lambda_locals`); release mode only, else empty.
+    text_lambdas: HashSet<usize>,
 }
 
 /// Names under which a co-compiled function would share an array receiver's
@@ -974,6 +977,7 @@ pub(crate) fn compute_borrow_summary(
                 poisoned: false,
                 borrow: None,
                 span_lend,
+                text_lambdas: HashSet::new(),
             };
             // `poisoned`: defer, generator, future, actor, yield, await.
             a.scan_stmts(&def.body);
@@ -1046,20 +1050,34 @@ pub(crate) fn compute_borrow_summary(
     summary.fresh_returns =
         compute_fresh_returns(functions, registry, type_value_kinds, inject_functions, excluded, &summary);
     summary.text_params = compute_text_borrows(functions, excluded);
-    summary.fresh_texts = compute_fresh_texts(
-        functions,
-        registry,
-        type_value_kinds,
-        inject_functions,
-        excluded,
-        &summary,
-        method_static,
-    );
-    summary.fresh_text_methods = summary
-        .fresh_texts
-        .iter()
-        .filter_map(|name| name.split_once('.').map(|(_, m)| m.to_string()))
-        .collect();
+    // Todo 1125: a result local bound to a fresh-text call (`val t =
+    // bang(w)` then `t`) is owned only once that callee is summarized, so
+    // rerun with the proven set while some local leaf was refused and the
+    // set still grows. Each round assumes only proven names (a least
+    // fixpoint over rounds), so every round's result is sound; bounded.
+    for _round in 0..4 {
+        let mut local_refused = false;
+        let next = compute_fresh_texts(
+            functions,
+            registry,
+            type_value_kinds,
+            inject_functions,
+            excluded,
+            &summary,
+            method_static,
+            &mut local_refused,
+        );
+        let grew = next.len() > summary.fresh_texts.len();
+        summary.fresh_texts = next;
+        summary.fresh_text_methods = summary
+            .fresh_texts
+            .iter()
+            .filter_map(|name| name.split_once('.').map(|(_, m)| m.to_string()))
+            .collect();
+        if !local_refused || !grew {
+            break;
+        }
+    }
     // A class handle: one `rt_alloc` block stored by reference, never a
     // value struct (copied on store) and no `@inject` constructor.
     let class_ok = |ty: TypeId| {
@@ -1458,6 +1476,20 @@ pub(super) fn compute_non_escaping_any_params(
 /// when a result cannot be enumerated (no trailing value, a bare `return`,
 /// an `if` without `else`).
 pub(super) fn return_leaves(body: &[HirStmt]) -> Option<Vec<&HirExpr>> {
+    return_leaves_impl(body, false)
+}
+
+/// Todo 1125: [`return_leaves`], and also a body that ends in an `if`
+/// STATEMENT with an `else`, whose merged value is the result: the leaves
+/// of each arm, recursively. An arm must itself end in a value expression
+/// (or such an `if`) -- any other tail leaves the merge slot holding an
+/// earlier value -- so the shape is refused. Text summary only
+/// (`compute_fresh_texts`); the other summaries keep `return_leaves`.
+pub(super) fn return_leaves_with_tail_if(body: &[HirStmt]) -> Option<Vec<&HirExpr>> {
+    return_leaves_impl(body, true)
+}
+
+fn return_leaves_impl(body: &[HirStmt], tail_if: bool) -> Option<Vec<&HirExpr>> {
     fn split<'e>(e: &'e HirExpr, out: &mut Vec<&'e HirExpr>) -> bool {
         match &e.kind {
             HirExprKind::If {
@@ -1495,19 +1527,42 @@ pub(super) fn return_leaves(body: &[HirStmt]) -> Option<Vec<&HirExpr>> {
             }
         }
     }
+    // A tail list whose last statement leaves the value: an expression, or
+    // (with `tail_if`) an `if`/`else` statement whose arms both do.
+    fn in_tail<'e>(stmts: &'e [HirStmt], tail_if: bool, depth: usize, out: &mut Vec<&'e HirExpr>) -> bool {
+        match stmts.split_last() {
+            Some((HirStmt::Expr(tail), rest)) => {
+                in_stmts(rest, out) && in_expr(tail, out) && split(tail, out)
+            }
+            Some((
+                HirStmt::If {
+                    condition,
+                    then_block,
+                    else_block: Some(else_block),
+                    ..
+                },
+                rest,
+            )) if tail_if && depth < 64 => {
+                in_stmts(rest, out)
+                    && in_expr(condition, out)
+                    && in_tail(then_block, tail_if, depth + 1, out)
+                    && in_tail(else_block, tail_if, depth + 1, out)
+            }
+            _ => false,
+        }
+    }
     let mut out = Vec::new();
     match body.split_last()? {
-        (HirStmt::Expr(tail), rest) => {
-            if !(in_stmts(rest, &mut out) && in_expr(tail, &mut out) && split(tail, &mut out)) {
-                return None;
-            }
-        }
         (HirStmt::Return(Some(_)), _) => {
             if !in_stmts(body, &mut out) {
                 return None;
             }
         }
-        _ => return None,
+        _ => {
+            if !in_tail(body, tail_if, 0, &mut out) {
+                return None;
+            }
+        }
     }
     Some(out)
 }
@@ -1565,6 +1620,7 @@ fn compute_fresh_returns(
                 poisoned: false,
                 borrow: Some(borrow),
                 span_lend: borrow.span_source_lend,
+                text_lambdas: HashSet::new(),
             };
             a.scan_stmts(&def.body);
             if a.poisoned {
@@ -1757,6 +1813,7 @@ fn compute_fresh_texts(
     excluded: &dyn Fn(&str) -> bool,
     borrow: &BorrowSummary,
     method_static: &dyn Fn(&str, &str, usize) -> bool,
+    local_refused: &mut bool,
 ) -> HashSet<String> {
     use super::object_borrow::{fresh_factory_name_ok, object_type_name, receiver_method_key};
     let tails = super::object_borrow::QualifiedTails::new(functions);
@@ -1803,7 +1860,7 @@ fn compute_fresh_texts(
             if !borrow_summary_def_ok(def) || def.return_type != TypeId::STRING {
                 continue 'names;
             }
-            let Some(leaves) = return_leaves(&def.body) else {
+            let Some(leaves) = return_leaves_with_tail_if(&def.body) else {
                 continue 'names;
             };
             // Accumulator locals: computed only when a leaf needs them.
@@ -1837,6 +1894,7 @@ fn compute_fresh_texts(
                                 poisoned: false,
                                 borrow: Some(borrow),
                                 span_lend: borrow.span_source_lend,
+                text_lambdas: HashSet::new(),
                             };
                             a.scan_stmts(&def.body);
                             // Every value such a local holds is a literal or a
@@ -1846,6 +1904,7 @@ fn compute_fresh_texts(
                             a.string_overwrite_locals(def).0
                         });
                         if !owned.contains(idx) {
+                            *local_refused = true;
                             continue 'names;
                         }
                     }
@@ -1992,17 +2051,47 @@ pub(super) fn fresh_text_lambda_locals(func: &HirFunction, borrow: Option<&Borro
 }
 
 /// Todo 1125: `s.trim()`, `s.lower()` / `to_lower()`, `s.upper()` /
-/// `to_upper()` on a text receiver. The MIR lowering sends exactly these to
-/// `rt_string_trim` / `_to_lower` / `_to_upper`, which never return a heap
-/// string they were given (an empty one yields the shared cached ""), and
-/// records that call's result (`fresh_text_call_regs`); any other dispatch
-/// is not confirmed and so never freed.
+/// `to_upper()` and `s.replace(a, b)` (text `a`, `b`) on a text receiver.
+/// The MIR lowering sends these to `rt_string_trim` / `_to_lower` /
+/// `_to_upper` / `rt_string_replace`,
+/// which never return a heap string they were given (an empty one yields the
+/// shared cached ""), and records that call's result
+/// (`fresh_text_call_regs`); any other dispatch is not confirmed and so
+/// never freed.
 pub(super) fn is_fresh_text_method(e: &HirExpr) -> bool {
     matches!(&e.kind, HirExprKind::MethodCall { receiver, method, args, .. }
         if e.ty == TypeId::STRING
             && receiver.ty == TypeId::STRING
-            && args.is_empty()
-            && matches!(method.as_str(), "trim" | "lower" | "to_lower" | "upper" | "to_upper"))
+            && is_fresh_text_method_name(method.as_str(), args.len())
+            && (method != "replace" || args.iter().all(|a| a.ty == TypeId::STRING)))
+}
+
+/// Todo 1125: the runtime function the MIR emits for a text-producing
+/// builtin method (see [`is_fresh_text_method_name`]).
+pub(super) fn fresh_text_method_runtime(method: &str) -> Option<&'static str> {
+    match method {
+        "trim" => Some("rt_string_trim"),
+        "lower" | "to_lower" => Some("rt_string_to_lower"),
+        "upper" | "to_upper" => Some("rt_string_to_upper"),
+        "replace" => Some("rt_string_replace"),
+        _ => None,
+    }
+}
+
+/// Todo 1125: the text-producing builtins whose runtime function never
+/// returns a heap string it was given: `trim` / `lower` / `upper`
+/// (`rt_string_trim` / `_to_lower` / `_to_upper`) and `replace(a, b)`
+/// (`rt_string_replace`, a copy even when nothing matches). The MIR records
+/// a result only where it emits that function. Not `substring`:
+/// `rt_slice_text_bytes` returns the receiver itself for the whole string,
+/// and copying it instead allocates wherever the result is not released
+/// (`b.count(w.substring(0))`: 29,972 KB -> 654,588 KB per 1e7 calls).
+pub(super) fn is_fresh_text_method_name(method: &str, arg_count: usize) -> bool {
+    match method {
+        "trim" | "lower" | "to_lower" | "upper" | "to_upper" => arg_count == 0,
+        "replace" => arg_count == 2,
+        _ => false,
+    }
 }
 
 /// Todo 1125: [`is_fresh_string_expr`], or a direct call to a function whose
@@ -2038,6 +2127,13 @@ pub(crate) fn compute_array_move_sites(
     // analysis -- a dropped local shares its buffer, which can disqualify
     // more. The candidate set only shrinks, so this terminates.
     let mut handed_over = var_locals_of(func);
+    // Todo 1125: `val t = f(x)` of a text-typed fresh-text lambda; lowering
+    // confirms the call's own register (`fresh_text_call_regs`).
+    let text_lambdas = if borrow.is_some() {
+        fresh_text_lambda_locals(func, borrow)
+    } else {
+        HashSet::new()
+    };
     loop {
         let mut a = Analysis {
             registry,
@@ -2055,6 +2151,7 @@ pub(crate) fn compute_array_move_sites(
             poisoned: false,
             borrow,
             span_lend: borrow.is_some_and(|b| b.span_source_lend),
+            text_lambdas: text_lambdas.clone(),
         };
         // The body's trailing expression statement is the implicit return value.
         match func.body.split_last() {
@@ -2968,6 +3065,31 @@ fn allow_typed_string_local<S: StringReadScan>(scan: &mut S, e: &HirExpr) {
 
 fn scan_pure_string_consumer<S: StringReadScan>(scan: &mut S, e: &HirExpr) -> bool {
     match &e.kind {
+        // Todo 1125: a text-producing builtin only reads its receiver and
+        // text arguments; its result is a string of its own (see
+        // `is_fresh_text_method_name`). Not when a co-compiled function could
+        // be what the method or its runtime function binds to.
+        HirExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } if is_fresh_text_method(e)
+            && !scan.shadowed(method)
+            && fresh_text_method_runtime(method.as_str()).is_some_and(|rt| !scan.shadowed(rt)) =>
+        {
+            if let HirExprKind::Local(idx) = &receiver.kind {
+                if scan.local_ty(*idx) != TypeId::STRING {
+                    scan.mark_bad(*idx);
+                }
+            } else {
+                scan.visit_expr(receiver);
+            }
+            for arg in args {
+                allow_typed_string_local(scan, arg);
+            }
+            true
+        }
         HirExprKind::MethodCall {
             receiver,
             method,
@@ -3617,7 +3739,9 @@ impl ReleaseScan<'_, '_> {
                 };
                 let fresh_string = slot_ty == TypeId::STRING
                     && value.ty == TypeId::STRING
-                    && is_fresh_text_expr(value, self.a.borrow, Some(self.a.registry));
+                    && (is_fresh_text_expr(value, self.a.borrow, Some(self.a.registry))
+                        || matches!(&value.kind, HirExprKind::Call { func, .. }
+                            if matches!(&func.kind, HirExprKind::Local(idx) if self.a.text_lambdas.contains(idx))));
                 // S3: the result of a function that returns a fresh array of
                 // the slot's element type. Slot and result are both plain
                 // arrays, so nothing wraps the buffer on the way in.

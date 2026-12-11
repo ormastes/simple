@@ -498,7 +498,10 @@ impl Lowerer {
             Expr::I18nString { name, default_text } => self.lower_i18n_string(name, default_text),
             Expr::I18nTemplate { name, parts, args } => self.lower_i18n_template(name, parts, args),
             Expr::I18nRef(name) => self.lower_i18n_ref(name),
-            Expr::Identifier(name) => self.lower_identifier(name, ctx),
+            Expr::Identifier(name) => {
+                let lowered = self.lower_identifier(name, ctx)?;
+                Ok(Self::narrowed_value_use(lowered, ctx))
+            }
             Expr::GenericInst { expr, .. } => self.lower_expr(expr, ctx),
             Expr::Symbol(name) => {
                 if ctx.lookup(name).is_some()
@@ -665,6 +668,64 @@ impl Lowerer {
     // ============================================================================
     // Identifier expressions
     // ============================================================================
+
+    /// A presence guard (`if x.?:`) rebinds `x` to a payload shadow local so
+    /// reads THROUGH it (`x.field`, `x.method()`, `slot = x`) see the object.
+    /// A bare `x` used as a value is different: it flows into a slot whose
+    /// type is inferred from it (`[x]`, `(x, 1)`, `Some(x)`, a block value, an
+    /// argument), and typing that slot with the payload disagrees with every
+    /// sibling that still holds `T?` -- a later reader then takes a boxed
+    /// `Some` for the payload. So a value use resolves to the `T?` view of the
+    /// narrowed name (the unwrapped payload, typed as the Option); the sites
+    /// that read through the name or know their slot type pick the payload or
+    /// the original Option back with `narrowed_payload_read` /
+    /// `narrowed_value_for_slot`.
+    /// doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md
+    fn narrowed_value_use(expr: HirExpr, ctx: &mut FunctionContext) -> HirExpr {
+        let HirExprKind::Local(narrowed) = expr.kind else { return expr };
+        let Some(&(view, _)) = ctx.narrowed_option_views.get(&narrowed) else { return expr };
+        *ctx.narrowed_view_uses.entry(view).or_insert(0) += 1;
+        HirExpr {
+            kind: HirExprKind::Local(view),
+            ty: ctx.locals[view].ty,
+        }
+    }
+
+    fn narrowed_view_retarget(expr: HirExpr, to_subject: bool, ctx: &mut FunctionContext) -> HirExpr {
+        let HirExprKind::Local(view) = expr.kind else { return expr };
+        let Some(&narrowed) = ctx.narrowed_view_payloads.get(&view) else { return expr };
+        let Some(&(_, subject)) = ctx.narrowed_option_views.get(&narrowed) else { return expr };
+        if let Some(uses) = ctx.narrowed_view_uses.get_mut(&view) {
+            *uses = uses.saturating_sub(1);
+        }
+        let target = if to_subject { subject } else { narrowed };
+        HirExpr {
+            kind: HirExprKind::Local(target),
+            ty: ctx.locals[target].ty,
+        }
+    }
+
+    /// The narrowed name read as its payload: a receiver, or a value written
+    /// into a non-optional slot.
+    pub(in crate::hir::lower) fn narrowed_payload_read(expr: HirExpr, ctx: &mut FunctionContext) -> HirExpr {
+        Self::narrowed_view_retarget(expr, false, ctx)
+    }
+
+    /// The narrowed name written into a slot of declared type `slot`: the
+    /// original Option for a `T?` slot, the payload for any other typed slot,
+    /// the `T?` view when the slot has no type of its own.
+    pub(in crate::hir::lower) fn narrowed_value_for_slot(&self, expr: HirExpr, slot: TypeId, ctx: &mut FunctionContext) -> HirExpr {
+        if self.is_optional_source_type(slot) {
+            Self::narrowed_view_retarget(expr, true, ctx)
+        } else if matches!(
+            self.module.types.get(slot),
+            None | Some(HirType::Any) | Some(HirType::Nil) | Some(HirType::Void)
+        ) {
+            expr
+        } else {
+            Self::narrowed_view_retarget(expr, false, ctx)
+        }
+    }
 
     fn lower_identifier(&mut self, name: &str, ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
         // Handle "None" as alias for nil (Python compatibility)
@@ -1756,6 +1817,7 @@ impl Lowerer {
 
         // Check for SIMD vector instance methods
         let receiver_hir = self.lower_expr(receiver, ctx)?;
+        let receiver_hir = Self::narrowed_payload_read(receiver_hir, ctx);
 
         // Collapse an immediate Result.ok()/err().unwrap() before dispatching
         // `unwrap` on the payload. The Result projection has already bound its
@@ -2016,6 +2078,7 @@ impl Lowerer {
                             let slot = format!("argument {} of `{bare_owner}.{method}`", i + 1);
                             if declared_here {
                                 self.reject_callable_for_enum_slot(*pty, arg, &slot)?;
+                                self.reject_out_of_range_literal(*pty, arg, &slot)?;
                             }
                             // Float-into-int needs only a primitive slot type,
                             // so it also holds for an imported owner.

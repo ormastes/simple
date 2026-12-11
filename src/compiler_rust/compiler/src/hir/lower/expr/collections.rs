@@ -87,7 +87,11 @@ impl Lowerer {
             let mut hir_exprs = Vec::with_capacity(exprs.len());
             for e in exprs {
                 self.expected_target_type = elem_target;
-                hir_exprs.push(self.lower_expr(e, ctx)?);
+                let element = self.lower_expr(e, ctx)?;
+                hir_exprs.push(match elem_target {
+                    Some(slot) => self.narrowed_value_for_slot(element, slot, ctx),
+                    None => element,
+                });
             }
             self.expected_target_type = None;
 
@@ -614,6 +618,7 @@ impl Lowerer {
             None => None,
             Some(base_expr) => {
                 let base_hir = self.lower_expr(base_expr, ctx)?;
+                let base_hir = Self::narrowed_payload_read(base_hir, ctx);
                 let local_idx = ctx.add_local(
                     "$struct_spread_base".to_string(),
                     struct_ty,
@@ -695,6 +700,7 @@ impl Lowerer {
                     let slot = format!("field `{name}.{field_name}`");
                     self.reject_callable_for_enum_slot(*field_ty, &value, &slot)?;
                     self.reject_float_join_for_int_slot(*field_ty, &value, &slot)?;
+                    self.reject_out_of_range_literal(*field_ty, &value, &slot)?;
                     self.reject_array_element_mismatch(*field_ty, &value, &slot)?;
                     self.reject_closure_early_return_mismatch(*field_ty, &value, &slot, ctx)?;
                 }

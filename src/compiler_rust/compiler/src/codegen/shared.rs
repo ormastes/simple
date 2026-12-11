@@ -168,6 +168,13 @@ pub fn declare_functions<M: Module>(
     Ok(func_ids)
 }
 
+/// `main` returns the process exit code as a C `int` (I32 in its signature);
+/// every other user function returns I64. A caller that reads `main`'s
+/// result as an i64 must read the i32 and sign-extend it (todo 1135).
+pub fn returns_c_int_exit_code(name: &str) -> bool {
+    name == "main"
+}
+
 /// Build a Cranelift signature for a MIR function.
 ///
 /// Uses uniform I64 for all parameters and returns to match cross-module
@@ -217,7 +224,7 @@ pub fn build_mir_signature(func: &MirFunction, call_conv: CallConv) -> Signature
     // All other functions get I64 return — Simple semantics guarantee every
     // function returns a value (nil when no explicit return), and MIR
     // return_type is VOID for inferred-return functions.
-    if func.name == "main" {
+    if returns_c_int_exit_code(&func.name) {
         sig.returns.push(AbiParam::new(types::I32));
     } else {
         let runtime_return = crate::codegen::runtime_sffi::RUNTIME_FUNCS

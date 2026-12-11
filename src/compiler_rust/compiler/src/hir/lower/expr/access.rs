@@ -233,6 +233,7 @@ impl Lowerer {
         }
 
         let lowered_receiver = self.lower_expr(receiver, ctx)?;
+        let lowered_receiver = Self::narrowed_payload_read(lowered_receiver, ctx);
         // The bootstrap parser may erase an annotated Result local to i64
         // before expression lowering.  Recover the payload type from the
         // binding annotation recorded by statement lowering before asking the

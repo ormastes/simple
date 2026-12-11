@@ -1,0 +1,260 @@
+# Surface adapter contract over the authoritative app session (WP-05 slice).
+#
+# Plan: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# goal 2 (TUI and GUI/web/mobile share one presentation contract), §3.2
+# (views observe one session revision) and §3.3 (`execute(command,
+# expected_revision)`).
+#
+# One semantic view model, several thin adapters. Every surface renders the
+# SAME `UiAccessSnapshot` that `ui_access_session_describe` projects from the
+# session (owner: app_session). This module adds no second tree and no second
+# command path:
+#   - `ui_surface_render` turns that snapshot into a frame: the actionable
+#     elements (shared projection) plus a surface-specific body. The TUI body
+#     is text lines; the web body is the existing `ui_access_snapshot_to_json`
+#     wire encoding that src/app/ui.web already embeds.
+#   - `ui_surface_dispatch` sends an input from ANY surface through
+#     `ui_access_session_execute` at the revision and node generation the
+#     frame was rendered from, so a stale frame is refused with the session's
+#     typed error.
+#   - `ui_surface_frame_parity` checks two frames expose identical actionable
+#     elements and that each body shows every one of them as a whole id
+#     (`A1` is not found inside `A10`). Focus is view-local (§3.2) and is not
+#     part of parity.
+#   - `ui_surface_select` picks a surface with fallback (GUI unavailable or
+#     without an adapter -> TUI). It only selects a kind `ui_surface_render`
+#     can render.
+#
+# Pure and transport-free. GUI and mobile host renderers are NOT implemented
+# here: `ui_surface_render` refuses those kinds, `ui_surface_select` never
+# selects them, and `ui_surface_host_rows` lists them as `no_adapter` when the
+# host offers them and `blocked` when it does not.
+
+use common.text_advanced.{escape_json}
+use common.ui.access_types.{UiAccessSnapshot}
+use common.ui.access_query.{ui_access_snapshot_to_json}
+use common.ui.access_session.{UiAccessSession, UiAccessSessionError, UiAccessSessionErrorKind, UiAccessNodeRef, UiAccessCommand, ui_access_session_node_ref, ui_access_session_execute, ui_access_session_describe}
+
+pub val UI_SURFACE_TUI: text = "tui"
+pub val UI_SURFACE_WEB: text = "web"
+pub val UI_SURFACE_GUI: text = "gui"
+pub val UI_SURFACE_MOBILE: text = "mobile"
+
+struct UiSurfaceActionable:
+    """One element a user can act on, as every surface must expose it."""
+    canonical_id: text
+    node_id: text
+    generation: i64
+    role: text
+    label: text
+    focused: bool
+    enabled: bool
+    actions: [text]
+
+struct UiSurfaceFrame:
+    """What one attached view rendered: `revision` and each actionable's
+    `generation` are what `ui_surface_dispatch` sends back to the session."""
+    view_id: text
+    surface_kind: text
+    revision: i64
+    actionables: [UiSurfaceActionable]
+    body: text
+
+struct UiSurfaceParity:
+    """`ok` only when revisions match, both frames list the same actionable
+    elements, and neither body hides one. Lists hold canonical ids; `hidden`
+    names an id once even when both bodies hide it."""
+    ok: bool
+    revision_match: bool
+    only_left: [text]
+    only_right: [text]
+    differing: [text]
+    hidden: [text]
+
+struct UiSurfaceSelection:
+    """`status` is `selected`, `fallback`, `no_adapter` or `unsupported`;
+    `selected` is empty for the last two. `no_adapter` means the host offers
+    a surface in the chain but this module has no adapter for any of them."""
+    requested: text
+    selected: text
+    status: text
+    reason: text
+
+struct UiSurfaceHostRow:
+    """`status` is `available` (offered and renderable), `no_adapter`
+    (offered, but no adapter exists here) or `blocked` (not offered) — never
+    a pass verdict."""
+    surface: text
+    status: text
+    reason: text
+
+fn _surface_error(kind: UiAccessSessionErrorKind, detail: text) -> UiAccessSessionError:
+    UiAccessSessionError(kind: kind, expected: 0, actual: 0, detail: detail)
+
+fn _surface_actionables(session: UiAccessSession, snapshot: UiAccessSnapshot) -> [UiSurfaceActionable]:
+    var out: [UiSurfaceActionable] = []
+    for node in snapshot.nodes:
+        if node.visible and node.action_names.len() > 0:
+            var generation: i64 = 0
+            val node_ref = ui_access_session_node_ref(session, node.widget_id)
+            if node_ref.is_some():
+                generation = node_ref.unwrap().generation
+            out.push(UiSurfaceActionable(
+                canonical_id: node.canonical_id,
+                node_id: node.widget_id,
+                generation: generation,
+                role: node.kind,
+                label: node.text_value,
+                focused: node.focused,
+                enabled: node.enabled,
+                actions: node.action_names
+            ))
+    out
+
+fn _surface_tui_body(snapshot: UiAccessSnapshot, actionables: [UiSurfaceActionable]) -> text:
+    var lines: [text] = []
+    lines.push("rev {snapshot.snapshot_revision} surface={snapshot.active_surface}")
+    for a in actionables:
+        val marker = if a.focused: ">" else: " "
+        val state = if a.enabled: "" else: " disabled"
+        val actions = a.actions.join(",")
+        lines.push("{marker} {a.role} \"{a.label}\" ref={a.canonical_id} actions={actions}{state}")
+    lines.join("\n")
+
+fn _surface_has_adapter(kind: text) -> bool:
+    kind == UI_SURFACE_TUI or kind == UI_SURFACE_WEB
+
+fn _surface_body_shows(frame: UiSurfaceFrame, canonical_id: text) -> bool:
+    """Whole-id match in the body format of the frame's surface kind, so
+    `sheet:s1#A1` is not found inside `sheet:s1#A10`. A kind without an
+    adapter has no known body format and shows nothing."""
+    if frame.surface_kind == UI_SURFACE_TUI:
+        return frame.body.contains(" ref=" + canonical_id + " actions=")
+    if frame.surface_kind == UI_SURFACE_WEB:
+        return frame.body.contains("\"canonical_id\":\"" + escape_json(canonical_id) + "\"")
+    false
+
+fn _surface_key(a: UiSurfaceActionable) -> text:
+    val actions = a.actions.join(",")
+    "{a.canonical_id}|{a.generation}|{a.role}|{a.label}|{a.enabled}|{actions}"
+
+fn _surface_find(actionables: [UiSurfaceActionable], canonical_id: text) -> i64:
+    var i = 0
+    for a in actionables:
+        if a.canonical_id == canonical_id:
+            return i
+        i = i + 1
+    -1
+
+pub fn ui_surface_render(session: UiAccessSession, view_id: text) -> Result<UiSurfaceFrame, UiAccessSessionError>:
+    """Render the attached view `view_id` with the adapter for its surface
+    kind. `tui` and `web` are implemented; any other kind is refused with
+    `UnsupportedCommand` rather than rendered by a stand-in."""
+    val described = ui_access_session_describe(session, view_id)
+    if described.is_err():
+        return Err(described.unwrap_err())
+    val snapshot = described.unwrap()
+    val actionables = _surface_actionables(session, snapshot)
+    var body = ""
+    if snapshot.mode == UI_SURFACE_TUI:
+        body = _surface_tui_body(snapshot, actionables)
+    elif snapshot.mode == UI_SURFACE_WEB:
+        body = ui_access_snapshot_to_json(snapshot)
+    else:
+        return Err(_surface_error(UiAccessSessionErrorKind.UnsupportedCommand, "no surface adapter for kind '" + snapshot.mode + "'"))
+    Ok(UiSurfaceFrame(view_id: view_id, surface_kind: snapshot.mode, revision: snapshot.snapshot_revision, actionables: actionables, body: body))
+
+pub fn ui_surface_dispatch(session: UiAccessSession, frame: UiSurfaceFrame, canonical_id: text, action: text, value: text) -> Result<UiAccessSession, UiAccessSessionError>:
+    """Run `action` on an element of `frame` through the session's
+    revision-checked execute. The frame supplies the expected revision and
+    the node generation, so input from a frame the session has moved past is
+    refused (`StaleRevision`) and the session is not changed."""
+    var attached = false
+    for v in session.views:
+        if v.view_id == frame.view_id:
+            attached = true
+    if not attached:
+        return Err(_surface_error(UiAccessSessionErrorKind.UnknownView, "view '" + frame.view_id + "' is not attached"))
+    val idx = _surface_find(frame.actionables, canonical_id)
+    if idx < 0:
+        return Err(_surface_error(UiAccessSessionErrorKind.UnknownNode, "element '" + canonical_id + "' is not actionable in this frame"))
+    val target = frame.actionables[idx]
+    if not target.enabled or not target.actions.contains(action):
+        return Err(_surface_error(UiAccessSessionErrorKind.UnsupportedCommand, "action '" + action + "' is not offered by '" + canonical_id + "'"))
+    val command = UiAccessCommand(kind: action, target: UiAccessNodeRef(node_id: target.node_id, generation: target.generation), value: value)
+    ui_access_session_execute(session, command, frame.revision)
+
+pub fn ui_surface_frame_parity(left: UiSurfaceFrame, right: UiSurfaceFrame) -> UiSurfaceParity:
+    var only_left: [text] = []
+    var only_right: [text] = []
+    var differing: [text] = []
+    var hidden: [text] = []
+    for a in left.actionables:
+        val idx = _surface_find(right.actionables, a.canonical_id)
+        if idx < 0:
+            only_left.push(a.canonical_id)
+        elif _surface_key(a) != _surface_key(right.actionables[idx]):
+            differing.push(a.canonical_id)
+        if not _surface_body_shows(left, a.canonical_id) and not hidden.contains(a.canonical_id):
+            hidden.push(a.canonical_id)
+    for b in right.actionables:
+        if _surface_find(left.actionables, b.canonical_id) < 0:
+            only_right.push(b.canonical_id)
+        if not _surface_body_shows(right, b.canonical_id) and not hidden.contains(b.canonical_id):
+            hidden.push(b.canonical_id)
+    val revision_match = left.revision == right.revision
+    val ok = revision_match and only_left.len() == 0 and only_right.len() == 0 and differing.len() == 0 and hidden.len() == 0
+    UiSurfaceParity(ok: ok, revision_match: revision_match, only_left: only_left, only_right: only_right, differing: differing, hidden: hidden)
+
+fn _surface_fallback_chain(requested: text) -> [text]:
+    if requested == UI_SURFACE_GUI:
+        return [UI_SURFACE_GUI, UI_SURFACE_TUI]
+    if requested == UI_SURFACE_WEB:
+        return [UI_SURFACE_WEB, UI_SURFACE_TUI]
+    if requested == UI_SURFACE_MOBILE:
+        return [UI_SURFACE_MOBILE, UI_SURFACE_WEB, UI_SURFACE_TUI]
+    if requested == UI_SURFACE_TUI:
+        return [UI_SURFACE_TUI]
+    []
+
+pub fn ui_surface_select(requested: text, available: [text]) -> UiSurfaceSelection:
+    """Pick the surface to attach: the requested one when the host offers it
+    and `ui_surface_render` has an adapter for it, otherwise the next such
+    surface in its fallback chain (gui -> tui, web -> tui, mobile -> web ->
+    tui). When the host offers only surfaces without an adapter the result is
+    `no_adapter`; when it offers none of the chain, `unsupported`. Neither
+    selects a silent substitute."""
+    val chain = _surface_fallback_chain(requested)
+    if chain.len() == 0:
+        return UiSurfaceSelection(requested: requested, selected: "", status: "unsupported", reason: "unknown surface kind '" + requested + "'")
+    var offered_without_adapter = ""
+    for candidate in chain:
+        if available.contains(candidate):
+            if not _surface_has_adapter(candidate):
+                if offered_without_adapter == "":
+                    offered_without_adapter = candidate
+            elif candidate == requested:
+                return UiSurfaceSelection(requested: requested, selected: candidate, status: "selected", reason: "")
+            elif available.contains(requested):
+                return UiSurfaceSelection(requested: requested, selected: candidate, status: "fallback", reason: "no surface adapter for '" + requested + "'")
+            else:
+                return UiSurfaceSelection(requested: requested, selected: candidate, status: "fallback", reason: "'" + requested + "' is unavailable on this host")
+    if offered_without_adapter != "":
+        return UiSurfaceSelection(requested: requested, selected: "", status: "no_adapter", reason: "no surface adapter for '" + offered_without_adapter + "' and no renderable fallback is available")
+    UiSurfaceSelection(requested: requested, selected: "", status: "unsupported", reason: "no surface in the fallback chain of '" + requested + "' is available")
+
+pub fn ui_surface_host_rows(available: [text]) -> [UiSurfaceHostRow]:
+    """One row per surface kind for a host report. A surface the host does
+    not offer stays listed as `blocked`; one it offers but this module cannot
+    render is `no_adapter`, not `available`."""
+    var rows: [UiSurfaceHostRow] = []
+    for kind in [UI_SURFACE_GUI, UI_SURFACE_WEB, UI_SURFACE_MOBILE, UI_SURFACE_TUI]:
+        if available.contains(kind) and not _surface_has_adapter(kind):
+            rows.push(UiSurfaceHostRow(surface: kind, status: "no_adapter", reason: "no surface adapter for '" + kind + "'"))
+        elif available.contains(kind):
+            rows.push(UiSurfaceHostRow(surface: kind, status: "available", reason: ""))
+        else:
+            rows.push(UiSurfaceHostRow(surface: kind, status: "blocked", reason: "host does not offer '" + kind + "'"))
+    rows
+
+export UI_SURFACE_TUI, UI_SURFACE_WEB, UI_SURFACE_GUI, UI_SURFACE_MOBILE

@@ -708,10 +708,20 @@ impl Lowerer {
         self.lifetime_context.enter_scope(ScopeKind::Block, span);
 
         let mut stmts = Vec::new();
+        // `(position, view slot)` of each narrowing done after an absence
+        // guard: its view `let` goes there once the tail is known to use it.
+        let mut views = Vec::new();
         for (index, node) in block.statements.iter().enumerate() {
             stmts.extend(self.lower_node(node, ctx)?);
-            let narrowed = self.narrow_after_absence_guard(node, &block.statements[index + 1..], ctx);
-            stmts.extend(narrowed);
+            if let Some((stmt, view_idx)) = self.narrow_after_absence_guard(node, &block.statements[index + 1..], ctx) {
+                stmts.push(stmt);
+                views.push((stmts.len(), view_idx));
+            }
+        }
+        for (position, view_idx) in views.into_iter().rev() {
+            if let Some(stmt) = Self::narrowed_view_let(view_idx, ctx) {
+                stmts.insert(position, stmt);
+            }
         }
 
         // Exit block scope
@@ -721,7 +731,33 @@ impl Lowerer {
         Ok(stmts)
     }
 
-    fn narrow_optional_local(&mut self, name: &str, tail: &[Node], ctx: &mut FunctionContext) -> Option<HirStmt> {
+    /// `let <view>: T? = rt_unwrap_or_self(<subject>)` for a narrowed name
+    /// whose `T?` view is used as a value; `None` when nothing uses it.
+    fn narrowed_view_let(view_idx: usize, ctx: &FunctionContext) -> Option<HirStmt> {
+        if ctx.narrowed_view_uses.get(&view_idx).copied().unwrap_or(0) == 0 {
+            return None;
+        }
+        let narrowed_idx = *ctx.narrowed_view_payloads.get(&view_idx)?;
+        let &(_, subject_idx) = ctx.narrowed_option_views.get(&narrowed_idx)?;
+        let subject_ty = ctx.locals[subject_idx].ty;
+        Some(HirStmt::Let {
+            local_index: view_idx,
+            ty: subject_ty,
+            value: Some(HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_unwrap_or_self".to_string(),
+                    args: vec![HirExpr {
+                        kind: HirExprKind::Local(subject_idx),
+                        ty: subject_ty,
+                    }],
+                },
+                ty: subject_ty,
+            }),
+        })
+    }
+
+    /// Returns the payload shadow's `let` and the slot of its `T?` view.
+    fn narrow_optional_local(&mut self, name: &str, tail: &[Node], ctx: &mut FunctionContext) -> Option<(HirStmt, usize)> {
         let subject_idx = ctx.lookup(name)?;
         let (subject_ty, mutability) = ctx.locals.get(subject_idx).map(|local| (local.ty, local.mutability))?;
         let trait_dispatch = ctx.optional_trait_payloads.get(&subject_idx).cloned();
@@ -741,10 +777,16 @@ impl Lowerer {
             return None;
         }
         let narrowed_idx = ctx.add_local(name.to_string(), payload_ty, mutability);
+        // The `T?` view of the narrowed name (see `narrowed_value_use`). It is
+        // not bound to a name; `$` keeps it out of the unguarded-assign check.
+        let view_idx = ctx.add_local(format!("${name}.option_view"), subject_ty, Mutability::Immutable);
         if let Some(dispatch) = trait_dispatch {
+            ctx.optional_trait_payloads.insert(view_idx, dispatch.clone());
             ctx.locals[narrowed_idx].trait_dispatch_owner = Some(dispatch);
         }
-        Some(HirStmt::Let {
+        ctx.narrowed_option_views.insert(narrowed_idx, (view_idx, subject_idx));
+        ctx.narrowed_view_payloads.insert(view_idx, narrowed_idx);
+        let narrowed_let = HirStmt::Let {
             local_index: narrowed_idx,
             ty: payload_ty,
             value: Some(HirExpr {
@@ -757,7 +799,8 @@ impl Lowerer {
                 },
                 ty: payload_ty,
             }),
-        })
+        };
+        Some((narrowed_let, view_idx))
     }
 
     fn lower_guarded_block(
@@ -771,13 +814,16 @@ impl Lowerer {
         }
         let saved_local_map = ctx.local_map.clone();
         let mut prefix = Vec::new();
+        let mut views = Vec::new();
         for &name in guard_names {
-            if let Some(stmt) = self.narrow_optional_local(name, &block.statements, ctx) {
+            if let Some((stmt, view_idx)) = self.narrow_optional_local(name, &block.statements, ctx) {
                 prefix.push(stmt);
+                views.push(view_idx);
             }
         }
         let mut stmts = self.lower_block(block, ctx)?;
         ctx.local_map = saved_local_map;
+        prefix.extend(views.into_iter().filter_map(|view_idx| Self::narrowed_view_let(view_idx, ctx)));
         if prefix.is_empty() {
             return Ok(stmts);
         }
@@ -871,11 +917,14 @@ impl Lowerer {
     /// trait-typed slot receives the object and not the Option word. The
     /// rebinding is skipped when the tail still treats `x` as an Option or
     /// reassigns it.
-    fn narrow_after_absence_guard(&mut self, node: &Node, tail: &[Node], ctx: &mut FunctionContext) -> Vec<HirStmt> {
-        let Some(name) = diverging_absence_guard_subject(node) else {
-            return Vec::new();
-        };
-        self.narrow_optional_local(name, tail, ctx).into_iter().collect()
+    fn narrow_after_absence_guard(
+        &mut self,
+        node: &Node,
+        tail: &[Node],
+        ctx: &mut FunctionContext,
+    ) -> Option<(HirStmt, usize)> {
+        let name = diverging_absence_guard_subject(node)?;
+        self.narrow_optional_local(name, tail, ctx)
     }
 
     fn lower_elif_chain(
@@ -991,7 +1040,13 @@ impl Lowerer {
                     );
                     let lowered = self.lower_expr(v, ctx);
                     self.expected_target_type = prev_expected;
-                    Some(lowered?)
+                    // `val a = x` under a presence guard binds the payload
+                    // (the alias inherits the narrowing); `val a: T? = x`
+                    // keeps the Option.
+                    Some(match explicit_target_ty {
+                        Some(slot) if self.is_optional_source_type(slot) => self.narrowed_value_for_slot(lowered?, slot, ctx),
+                        _ => Self::narrowed_payload_read(lowered?, ctx),
+                    })
                 } else {
                     None
                 };
@@ -1024,6 +1079,7 @@ impl Lowerer {
                         );
                         self.reject_callable_for_enum_slot(ty, v, &slot)?;
                         self.reject_float_join_for_int_slot(ty, v, &slot)?;
+                        self.reject_out_of_range_literal(ty, v, &slot)?;
                         self.reject_array_element_mismatch_at(ty, v, &slot, let_stmt.span.line)?;
                         self.reject_closure_early_return_mismatch(ty, v, &slot, ctx)?;
                     }
@@ -1427,7 +1483,17 @@ impl Lowerer {
                     }
                     None => self.lower_expr(&assign.value, ctx)?,
                 };
+                let value = if self.is_optional_source_type(target.ty) {
+                    self.narrowed_value_for_slot(value, target.ty, ctx)
+                } else {
+                    Self::narrowed_payload_read(value, ctx)
+                };
                 self.reject_float_join_for_int_slot(target.ty, &value, "the assignment target")?;
+                // A compound assignment's right operand is not the stored
+                // value (`x -= 200` on an i8 holding 100 stores -100).
+                if compound_assign_binop(assign.op).is_none() {
+                    self.reject_out_of_range_literal(target.ty, &value, "the assignment target")?;
+                }
                 self.reject_scalar_into_function_local(&target, &value, ctx)?;
                 // Field/index fn-typed slots also reject closures with
                 // incompatible early returns; local targets are already checked
@@ -1632,7 +1698,7 @@ impl Lowerer {
                     );
                     let expr = self.lower_bool_return_expr(v, ctx);
                     self.expected_target_type = prev_expected;
-                    let expr = expr?;
+                    let expr = self.narrowed_value_for_slot(expr?, ctx.return_type, ctx);
                     // The verdict names the function; name the DEFINING module
                     // too (`body_diagnostic_file`): imported modules lower
                     // under the entry file's path, so a bare line number
