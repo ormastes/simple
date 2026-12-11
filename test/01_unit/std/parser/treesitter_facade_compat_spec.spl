@@ -9,8 +9,8 @@
 # Source spans do not exist on the enum AST; positions are only reported on
 # parse errors (line/column).
 use std.spec.{describe, it, expect}
-use std.common.parser.parser.{parse}
-use std.common.parser.ast.{Expr, Stmt, Literal, BinOp, PureAstModule, LetKind}
+use std.common.parser.parser.{parse, parse_expr}
+use std.common.parser.ast.{Expr, Stmt, Literal, BinOp, UnaryOp, TypeExpr, PureAstModule, LetKind}
 use test.01_unit.app.interpreter.support.ast_convert.{tree_to_module}
 use test.01_unit.app.interpreter.support.ast_types.{Statement}
 
@@ -236,3 +236,105 @@ describe "parser facade compatibility (std.common.parser)":
                 expect(shown.starts_with("Statement::Expression(Binary(")).to_be(true)
                 expect(shown.contains("op: BinaryOp::Add")).to_be(true)
             case Err(msg): fail("conversion failed: {msg}")
+
+    # std_common_parser_defects_2026_12_11: `~` is bitwise not, never logical not.
+    it "parses ~ as UnaryOp.BitNot distinct from logical not":
+        match parse_expr("~1"):
+            case Err(e): fail("parse error: {e.message}")
+            case Ok(e):
+                match e:
+                    case Expr.Unary(op, operand):
+                        expect(op == UnaryOp.BitNot).to_be(true)
+                        expect(op == UnaryOp.Not).to_be(false)
+                        expect(int_value(operand)).to_equal(1)
+                    case _: fail("expected unary expression for ~1")
+        match parse_expr("not 1"):
+            case Err(e): fail("parse error: {e.message}")
+            case Ok(e):
+                match e:
+                    case Expr.Unary(op, _): expect(op == UnaryOp.Not).to_be(true)
+                    case _: fail("expected unary expression for not 1")
+
+    # std_common_parser_defects_2026_12_11: bare return before a newline or dedent.
+    it "parses bare return in a function body with and without trailing newline":
+        for src in ["fn f():\n    return\n", "fn f():\n    return"]:
+            match parse(src):
+                case Err(e): fail("parse error for {src}: {e.message}")
+                case Ok(m):
+                    expect(m.statements.len()).to_equal(1)
+                    match m.statements[0]:
+                        case Stmt.Function(_, _, _, body):
+                            expect(body.len()).to_equal(1)
+                            match body[0]:
+                                case Stmt.Return(v): expect(v.is_none()).to_be(true)
+                                case _: fail("expected bare return in body")
+                        case _: fail("expected function statement")
+
+    # std_common_parser_defects_2026_12_11: unclosed delimiters fail closed.
+    it "rejects unclosed parentheses, calls, indexes and slices":
+        for src in ["(1 + 2", "f(1", "a.m(1", "a[0", "a[0:1", "a[0:1:"]:
+            match parse(src):
+                case Ok(m): fail("expected unclosed delimiter error for {src}, got {m.statements}")
+                case Err(e): expect(e.message.contains("Expected")).to_be(true)
+
+    # std_common_parser_defects_2026_12_11: parse_expr rejects trailing tokens.
+    it "rejects trailing tokens in parse_expr":
+        for src in ["1 2", "1 + 2 3", "x?"]:
+            match parse_expr(src):
+                case Ok(e): fail("expected trailing-token error for {src}, got {e}")
+                case Err(e):
+                    expect(e.message).to_equal("Unexpected trailing token after expression")
+                    expect(e.line.value).to_equal(1)
+        match parse_expr("1 + 2\n"):
+            case Err(e): fail("trailing newline should be accepted: {e.message}")
+            case Ok(e): expect("{e}".contains("BinOp::Add")).to_be(true)
+
+    # std_common_parser_defects_2026_12_11: statement-level `fn(...):` is a lambda.
+    it "parses statement-level fn(a, b): 1 as a lambda expression statement":
+        match parse("fn(a, b): 1\nfn named(a):\n    a\n"):
+            case Err(e): fail("parse error: {e.message}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(2)
+                match m.statements[0]:
+                    case Stmt.Expr(Expr.Lambda(params, body)):
+                        expect(params.len()).to_equal(2)
+                        expect(params[0]).to_equal("a")
+                        expect(params[1]).to_equal("b")
+                        expect(int_value(body)).to_equal(1)
+                    case _: fail("expected lambda expression statement")
+                match m.statements[1]:
+                    case Stmt.Function(name, params, _, _):
+                        expect(name).to_equal("named")
+                        expect(params.len()).to_equal(1)
+                    case _: fail("expected named function statement")
+
+    # std_common_parser_defects_2026_12_11: struct and enum bodies are parsed.
+    it "parses struct fields and enum variants with payload types":
+        val src = "struct Point:\n    x: i64\n    label: text\nenum Shape:\n    Dot\n    Circle(f64)\n"
+        match parse(src):
+            case Err(e): fail("parse error: {e.message}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(2)
+                match m.statements[0]:
+                    case Stmt.Struct(name, fields):
+                        expect(name).to_equal("Point")
+                        expect(fields.len()).to_equal(2)
+                        val (f0_name, f0_type) = fields[0]
+                        val (f1_name, f1_type) = fields[1]
+                        expect(f0_name).to_equal("x")
+                        expect("{f0_type}".contains("i64")).to_be(true)
+                        expect(f1_name).to_equal("label")
+                        expect("{f1_type}".contains("text")).to_be(true)
+                    case _: fail("expected struct statement")
+                match m.statements[1]:
+                    case Stmt.Enum(name, variants):
+                        expect(name).to_equal("Shape")
+                        expect(variants.len()).to_equal(2)
+                        val (v0_name, v0_types) = variants[0]
+                        val (v1_name, v1_types) = variants[1]
+                        expect(v0_name).to_equal("Dot")
+                        expect(v0_types.len()).to_equal(0)
+                        expect(v1_name).to_equal("Circle")
+                        expect(v1_types.len()).to_equal(1)
+                        expect("{v1_types[0]}".contains("f64")).to_be(true)
+                    case _: fail("expected enum statement")

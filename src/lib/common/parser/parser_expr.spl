@@ -258,7 +258,7 @@ impl Parser:
             val op = match op_token.kind:
                 case TokenKind.Operator("-"): UnaryOp.Neg
                 case TokenKind.Operator("!"): UnaryOp.Not
-                case TokenKind.Operator("~"): UnaryOp.Not
+                case TokenKind.Operator("~"): UnaryOp.BitNot
                 case _: UnaryOp.Neg
 
             match self.parse_unary():
@@ -299,8 +299,9 @@ impl Parser:
                     self.advance()
                     match self.parse_call_args():
                         case Ok(args):
-                            self.consume_operator(")")
-                            current = Expr.Method(current, name, args)
+                            match self.expect_operator(")"):
+                                case Ok(_): current = Expr.Method(current, name, args)
+                                case Err(e): return Err(e)
                         case Err(e):
                             return Err(e)
                 else:
@@ -320,8 +321,9 @@ impl Parser:
                 self.advance()
                 match self.parse_call_args():
                     case Ok(args):
-                        self.consume_operator(")")
-                        current = Expr.Call(current, args)
+                        match self.expect_operator(")"):
+                            case Ok(_): current = Expr.Call(current, args)
+                            case Err(e): return Err(e)
                     case Err(e):
                         return Err(e)
             else:
@@ -397,8 +399,9 @@ impl Parser:
                         case Err(err):
                             return Err(err)
 
-        self.consume_operator("]")
-        Ok(Expr.Slice(expr, start, end, step))
+        match self.expect_operator("]"):
+            case Ok(_): Ok(Expr.Slice(expr, start, end, step))
+            case Err(e): Err(e)
 
     me parse_primary() -> Result<Expr, ParseError>:
         val token = self.peek()
@@ -440,8 +443,9 @@ impl Parser:
                 self.advance()
                 match self.parse_expression():
                     case Ok(expr):
-                        self.consume_operator(")")
-                        Ok(expr)
+                        match self.expect_operator(")"):
+                            case Ok(_): Ok(expr)
+                            case Err(e): Err(e)
                     case Err(e):
                         Err(e)
 
@@ -485,7 +489,7 @@ impl Parser:
                 # Return expression: return or return expr
                 self.advance()
                 # Parse optional return value
-                if self.check("\n") or self.check(")") or self.check("]") or self.is_at_end():
+                if self.at_newline_or_end() or self.check(")") or self.check("]"):
                     # Bare return (no value)
                     Ok(Expr.Return(None))
                 else:
@@ -571,7 +575,9 @@ impl Parser:
                     column: self.peek().column
                 ))
 
-        self.consume_operator(":")
+        match self.expect_operator(":"):
+            case Err(e): return Err(e)
+            case Ok(_): ()
 
         match self.parse_expression():
             case Ok(body):
@@ -617,8 +623,12 @@ impl Parser:
                         column: self.peek().column
                     ))
 
-        self.consume_operator(")")
-        self.consume_operator(":")
+        match self.expect_operator(")"):
+            case Err(e): return Err(e)
+            case Ok(_): ()
+        match self.expect_operator(":"):
+            case Err(e): return Err(e)
+            case Ok(_): ()
 
         match self.parse_expression():
             case Ok(body):
@@ -630,7 +640,48 @@ impl Parser:
         match self.peek().kind:
             case TokenKind.Identifier(name):
                 self.advance()
+                if self.consume_operator("<"):
+                    var args: [TypeExpr] = []
+                    while not self.check(">") and not self.is_at_end():
+                        val parsed_arg = self.parse_type()
+                        match parsed_arg:
+                            case Ok(arg): args.push(arg)
+                            case Err(e): return Err(e)
+                        if not self.consume_operator(","):
+                            break
+                    match self.expect_operator(">"):
+                        case Err(e): return Err(e)
+                        case Ok(_): ()
+                    return Ok(TypeExpr.Generic(name, args))
                 Ok(TypeExpr.Named(name))
+            case TokenKind.Operator("["):
+                self.advance()
+                match self.parse_type():
+                    case Ok(elem):
+                        match self.expect_operator("]"):
+                            case Err(e): return Err(e)
+                            case Ok(_): return Ok(TypeExpr.Generic("List", [elem]))
+                    case Err(e):
+                        return Err(e)
+            case TokenKind.Operator("("):
+                self.advance()
+                var items: [TypeExpr] = []
+                if not self.check(")"):
+                    while true:
+                        val parsed_item = self.parse_type()
+                        match parsed_item:
+                            case Ok(item): items.push(item)
+                            case Err(e): return Err(e)
+                        if not self.consume_operator(","):
+                            break
+                        if self.check(")"):
+                            break
+                match self.expect_operator(")"):
+                    case Err(e): return Err(e)
+                    case Ok(_): ()
+                if items.len() == 1:
+                    return Ok(items[0])
+                Ok(TypeExpr.Tuple(items))
             case _:
                 Err(ParseError(
                     message: "Expected type",
