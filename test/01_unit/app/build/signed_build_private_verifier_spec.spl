@@ -6,8 +6,13 @@ use app.build.signed_build_wire.{signed_build_receipt_wire_v2}
 use app.build.signed_build_verifier.{SignedBuildSignatureResultV1,
     SignedBuildGateResultV1, SignedBuildGateResultV2,
     verify_signed_build_private_artifact_v2}
-use app.io.mod.{cwd, dir_create_all, file_atomic_write, file_read,
-    getpid, time_now_unix_micros}
+use app.build.signed_build_artifact_snapshot.{signed_build_snapshot_path_v1,
+    signed_build_snapshot_confirm_v1, signed_build_snapshot_release_v1,
+    signed_build_snapshot_feed_stream_v1}
+use app.build.signed_build_stream.{signed_build_artifact_stream_new_v2,
+    signed_build_artifact_stream_finish_v2}
+use app.io.mod.{cwd, dir_create_all, dir_exists, file_atomic_write, file_read,
+    file_rename, getpid, time_now_unix_micros}
 use std.common.crypto.sha256.{sha256_text}
 
 val PRIVATE_REV = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -72,3 +77,38 @@ describe "signed build private artifact handoff":
             _private_gates_v2(), source, root, 1024)
         expect(decision.admission.decision).to_equal("FULL_BUILD")
         expect(decision.artifact_path).to_equal("")
+
+    it "pins the admitted bytes in a facade-owned handle across a path swap":
+        val root = cwd() + "/build/test/signed-private-handle-" +
+            getpid().to_text() + "-" + time_now_unix_micros().to_text()
+        expect(dir_create_all(root)).to_be(true)
+        val source = root + "/downloaded"
+        expect(file_atomic_write(source, "abc")).to_be(true)
+        val decision = verify_signed_build_private_artifact_v2(
+            signed_build_receipt_wire_v2(_private_receipt_v2()),
+            _private_expected_v2(), _private_signature_v2(),
+            _private_gates_v2(), source, root, 1024)
+        expect(decision.admission.decision).to_equal("REUSE")
+        expect(decision.snapshot.is_some()).to_be(true)
+        val handle = decision.snapshot.unwrap()
+        expect(handle.digest).to_equal(sha256_text("abc"))
+        expect(handle.length).to_equal(3)
+        expect(signed_build_snapshot_path_v1(handle)).to_equal(decision.artifact_path)
+        expect(signed_build_snapshot_confirm_v1(handle)).to_be(true)
+        # The stream producer reads the admitted bytes from the same handle.
+        var stream = signed_build_artifact_stream_new_v2(1024).unwrap()
+        expect(signed_build_snapshot_feed_stream_v1(handle, stream).is_ok()).to_be(true)
+        val streamed = signed_build_artifact_stream_finish_v2(stream, 3,
+            sha256_text("abc"))
+        expect(streamed.decision).to_equal("VERIFIED")
+        # Replace the consumer path with different bytes after admission.
+        val swap = handle.root + "/swap"
+        expect(file_atomic_write(swap, "xyz")).to_be(true)
+        expect(file_rename(swap, decision.artifact_path)).to_be(true)
+        expect(signed_build_snapshot_confirm_v1(handle)).to_be(false)
+        # Unlinking the admitted inode changes its ctime, so the retained
+        # descriptor fails closed instead of serving any bytes.
+        var after = signed_build_artifact_stream_new_v2(1024).unwrap()
+        expect(signed_build_snapshot_feed_stream_v1(handle, after).is_err()).to_be(true)
+        expect(signed_build_snapshot_release_v1(handle)).to_be(true)
+        expect(dir_exists(handle.root)).to_be(false)

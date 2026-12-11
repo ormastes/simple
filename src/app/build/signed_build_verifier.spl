@@ -19,18 +19,16 @@ use app.build.signed_build_stream.{
     SignedBuildArtifactStreamV2, signed_build_artifact_stream_finish_v2
 }
 use app.build.signed_build_artifact_snapshot.{
-    snapshot_signed_build_artifact_v2}
-use app.io.mod.{dir_remove_all}
+    snapshot_signed_build_artifact_v2, SignedBuildSnapshotHandleV1,
+    signed_build_snapshot_release_v1}
 
 # Resource ceiling for both in-memory controllers, independent of receipt data.
 # Artifacts above 16 MiB cannot be reused through the byte-array APIs. The V2
 # streaming entrypoint supports larger protected limits without whole-file arrays.
-# FUNCTIONAL GAP: retrieval and immutable artifact handoff are still caller-owned.
-# app.io.mod file_hash_sha256(path) and file_size_raw(path) independently reopen
-# mutable names and return no pinned immutable handle. Matching pre/post sizes or
-# hashes cannot prevent replacement after verification and before consumption.
-# TODO: add a facade-owned immutable snapshot handle consumed by both the
-# stream producer and downstream handoff before a live controller admits files.
+# Retrieval stays caller-owned. Immutable handoff is facade-owned: the private
+# path decision carries a SignedBuildSnapshotHandleV1 (retained descriptor,
+# hashed through the descriptor) that the stream producer reads from and the
+# parent confirms around the child consumer (signed_build_artifact_snapshot).
 val SIGNED_BUILD_VERIFIER_MAX_ARTIFACT_BYTES_V1 = 16777216
 
 struct SignedBuildSignatureResultV1:
@@ -215,6 +213,7 @@ struct SignedBuildFileDecisionV2:
     admission: SignedBuildAdmissionV1
     snapshot_root: text
     artifact_path: text
+    snapshot: SignedBuildSnapshotHandleV1?
 
 fn verify_signed_build_private_artifact_v2(
     wire: text, expected: SignedBuildExpectationV2,
@@ -231,18 +230,19 @@ fn verify_signed_build_private_artifact_v2(
     val parsed = parse_signed_build_receipt_wire_v2(wire)
     if parsed.is_none():
         return SignedBuildFileDecisionV2(
-            _verification_full_build_v1("invalid-receipt-wire"), "", "")
+            _verification_full_build_v1("invalid-receipt-wire"), "", "", None)
     val copied = snapshot_signed_build_artifact_v2(downloaded_path,
         private_parent, artifact_limit)
     if not copied.ready:
         return SignedBuildFileDecisionV2(
-            _verification_full_build_v1(copied.reason), "", "")
+            _verification_full_build_v1(copied.reason), "", "", None)
     val admitted = _verify_signed_build_observed_v2(parsed.unwrap(), expected,
         signature, gates, copied.digest, copied.length)
+    val handle = copied.handle.unwrap()
     if admitted.decision != "REUSE":
-        dir_remove_all(copied.snapshot_root)
-        return SignedBuildFileDecisionV2(admitted, "", "")
+        signed_build_snapshot_release_v1(handle)
+        return SignedBuildFileDecisionV2(admitted, "", "", None)
     SignedBuildFileDecisionV2(admitted, copied.snapshot_root,
-        copied.snapshot_path)
+        copied.snapshot_path, Some(handle))
 
 export SignedBuildFileDecisionV2, verify_signed_build_private_artifact_v2
