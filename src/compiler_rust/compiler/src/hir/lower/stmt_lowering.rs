@@ -97,10 +97,40 @@ fn diverging_absence_guard_subject(node: &Node) -> Option<&str> {
     absence_guard_subject_expr(&if_stmt.condition)
 }
 
+/// True when the value of a statement list -- its last statement, looking
+/// through a tail `if`/`elif`/`else` or `match` -- is the bare name itself.
+/// Such a block hands the Option on to whatever joins it (`if x.?: x else:
+/// other()` as a match-arm or `val` value), so the name is still an Option
+/// view there.
+fn tail_value_is_name(stmts: &[Node], is_name: &dyn Fn(&Expr) -> bool) -> bool {
+    match stmts.last() {
+        Some(Node::Expression(expr)) => is_name(expr),
+        Some(Node::If(stmt)) => {
+            tail_value_is_name(&stmt.then_block.statements, is_name)
+                || stmt
+                    .elif_branches
+                    .iter()
+                    .any(|(_, _, block)| tail_value_is_name(&block.statements, is_name))
+                || stmt
+                    .else_block
+                    .as_ref()
+                    .is_some_and(|block| tail_value_is_name(&block.statements, is_name))
+        }
+        Some(Node::Match(stmt)) => stmt
+            .arms
+            .iter()
+            .any(|arm| tail_value_is_name(&arm.body.statements, is_name)),
+        _ => false,
+    }
+}
+
 /// True when any later statement still uses `name` -- or a bare alias of it
 /// (`val a = name`, transitively), which inherits the narrowed type -- as an
 /// Option or assigns it, so narrowing to the payload would change that
-/// statement's meaning.
+/// statement's meaning. The tail's own value counts as such a use: narrowing
+/// `x` in `if x.?: x else: other()` typed the join as the payload while the
+/// sibling arm still produced `T?`
+/// (doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md).
 fn tail_keeps_optional_view(name: &str, tail: &[Node]) -> bool {
     let names = std::cell::RefCell::new(vec![name.to_string()]);
     loop {
@@ -172,6 +202,9 @@ fn tail_keeps_optional_view(name: &str, tail: &[Node]) -> bool {
         Node::Match(stmt) => is_name(&stmt.subject),
         _ => false,
     };
+    if tail_value_is_name(tail, &is_name) {
+        return true;
+    }
     let probe = super::module_lowering::AstProbe { expr: &expr_probe, node: &node_probe };
     tail.iter().any(|node| super::module_lowering::node_any(node, &probe))
 }
@@ -1174,14 +1207,22 @@ impl Lowerer {
                 // An immutable local bound to a lambda, or to another such
                 // local, is known to hold a lambda closure (todo 1110).
                 if matches!(let_stmt.mutability, ast::Mutability::Immutable) {
-                    if let Some(sig) = value.as_ref().and_then(|v| self.lambda_closure_signature(v, ctx)) {
-                        ctx.fn_local_resolved_sigs.insert(local_index, sig);
-                        // Scanned only for the rare closure whose result
-                        // holds an array literal.
-                        if self.fn_result_holds_array_literal(sig)
-                            && value.as_ref().is_some_and(|v| self.closure_result_is_tail_only(v, ctx))
-                        {
-                            ctx.fn_locals_literal_tail_only.insert(local_index);
+                    if let Some(v) = value.as_ref() {
+                        if let Some(sig) = self.lambda_closure_signature(v, ctx) {
+                            let origin = match v.kind {
+                                HirExprKind::Local(src) => {
+                                    let orig = ctx.canonical_fn_local(src);
+                                    ctx.fn_local_origins.insert(local_index, orig);
+                                    orig
+                                }
+                                _ => local_index,
+                            };
+                            ctx.fn_local_resolved_sigs.entry(origin).or_insert(sig);
+                            // Scanned only for the rare closure whose result
+                            // holds an array literal.
+                            if self.fn_result_holds_array_literal(sig) && self.closure_result_is_tail_only(v, ctx) {
+                                ctx.fn_locals_literal_tail_only.insert(origin);
+                            }
                         }
                     }
                 }
@@ -4502,7 +4543,19 @@ impl Lowerer {
             let unifies = self.unify_fn_types(slot_ty, value_ty).is_some();
             if unifies && !fills_open && closure_sig.is_some() {
                 if let HirExprKind::Local(source) = value.kind {
-                    ctx.fn_local_resolved_sigs.insert(source, slot_ty);
+                    let origin = ctx.canonical_fn_local(source);
+                    ctx.fn_local_resolved_sigs.insert(origin, slot_ty);
+                }
+                return Ok(());
+            }
+            if !fills_open
+                && closure_sig.is_some()
+                && self.closure_result_is_tail_only(value, ctx)
+                && self.closure_literal_result_fits(slot_ty, value_ty)
+            {
+                if let HirExprKind::Local(source) = value.kind {
+                    let origin = ctx.canonical_fn_local(source);
+                    ctx.fn_local_resolved_sigs.insert(origin, slot_ty);
                 }
                 return Ok(());
             }
@@ -4515,11 +4568,15 @@ impl Lowerer {
             } else {
                 "a function-valued local keeps one signature".to_string()
             };
+            let detail = self
+                .fn_signature_difference(slot_ty, value_ty)
+                .map(|d| format!(" ({d})"))
+                .unwrap_or_default();
             return Err(LowerError::Unsupported(format!(
-                "{} type mismatch: `{name}` holds a function `{}` but is assigned a function `{}`; {advice}",
+                "{} type mismatch: `{name}` holds a function `{}` but is assigned a function `{}`{detail}; {advice}",
                 super::error::LOWERING_TYPE_ERROR_TAG,
-                self.join_type_name(slot_ty),
-                self.join_type_name(value_ty)
+                self.signature_type_name(slot_ty),
+                self.signature_type_name(value_ty)
             )));
         }
         let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");

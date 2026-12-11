@@ -1,0 +1,57 @@
+"""Prevention spec for seed_closure_alias_escapes_fn_signature_binding_2026-12-10."""
+use std.spec.{describe, it, expect, skip}
+use std.spec.step
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.env.platform.{is_windows, get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_exists}
+use std.nogc_sync_mut.io.env_ops.{cwd}
+use std.env.variables.{env_get}
+
+val CLI_RUN_TIMEOUT_MS: i64 = 120000
+val CLI_RUN_MAX_OUT: i64 = 16777216
+
+fn _repo_root() -> text:
+    cwd().replace("\\", "/")
+
+val SEED_BIN_DEFAULT = _repo_root() + "/src/compiler_rust/target/bootstrap/simple" + (if is_windows(): ".exe" else: "")
+val SEED_BIN = env_get("SIMPLE_SEED_CLOSURE_BIN") ?? SEED_BIN_DEFAULT
+val FIXTURE_DIR = get_temp_dir().replace("\\", "/") + "/simple_seed_closure_alias_prev"
+
+fn _seed_it(name: text, block: fn()):
+    if file_exists(SEED_BIN):
+        it(name, block)
+    else:
+        skip(name, "seed binary not present at " + SEED_BIN)
+
+fn _seed_compile(name: text, source: text) -> (text, text, i64):
+    val _rm = dir_remove_all(FIXTURE_DIR)
+    expect(dir_create_all(FIXTURE_DIR)).to_equal(true)
+    val src = FIXTURE_DIR + "/" + name
+    val out = FIXTURE_DIR + "/" + name + ".out"
+    expect(file_create_exclusive(src, source)).to_equal(true)
+    val repo = _repo_root()
+    val (shell, shell_args) = if is_windows():
+        val sh = env_get("ComSpec") ?? "cmd.exe"
+        (sh, ["/d", "/c", "cd /d " + repo + " && " + SEED_BIN + " compile " + src + " -o " + out])
+    else:
+        ("/bin/sh", ["-c", "cd \"" + repo + "\" && \"" + SEED_BIN + "\" compile \"" + src + "\" -o \"" + out + "\""])
+    val res = process_run_bounded(shell, shell_args, CLI_RUN_TIMEOUT_MS, CLI_RUN_MAX_OUT)
+    val _clean = dir_remove_all(FIXTURE_DIR)
+    res
+
+describe "seed_closure_alias_escapes_fn_signature_binding (prevention)":
+    _seed_it "allows passing alias g into another matching fn(i64) -> i64 parameter":
+        step("Compile val e = \\x: x; val g = e; api1(e); api2(g)")
+        val src = "fn api1(f: fn(i64) -> i64) -> i64:\n    return f(1)\n\nfn api2(f: fn(i64) -> i64) -> i64:\n    return f(2)\n\nfn main() -> i64:\n    val e = \\x: x\n    val g = e\n    return api1(e) + api2(g)\n"
+        val (_out, err, code) = _seed_compile("prev_alias_matching.spl", src)
+        expect(err.contains("E1003")).to_equal(false)
+        expect(code).to_equal(0)
+
+    _seed_it "rejects transitive alias h when g bound origin e through a typed local write":
+        step("Compile val e = \\x: x; val g = e; val h = g; var s: fn(i64) -> i64 = ...; s = e; apf(h)")
+        val src = "fn apf(f: fn(f64) -> f64) -> f64:\n    return f(1.5)\n\nfn main() -> i64:\n    val e = \\x: x\n    val g = e\n    val h = g\n    var s: fn(i64) -> i64 = \\x: x + 1\n    s = e\n    val b = apf(h)\n    return 0\n"
+        val (_out, err, code) = _seed_compile("prev_transitive_alias_write.spl", src)
+        expect(code).to_equal(1)
+        expect(err).to_contain("error[E1003]")
+        expect(err).to_contain("apf")

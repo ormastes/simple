@@ -1,6 +1,9 @@
 # Parser parity: seed accepts an if-expression `else:` indented under the binding; the stage2 candidate rejects it (2026-11-15)
 
-**Status:** OPEN (source workaround landed; parity defect in the candidate parser remains)
+- **Status:** FIXED (2026-12-11, Plan 4 Wave 2) — `form == 0` (`if cond:`) already enabled `_ifexpr_block_else_allowed`, and `form == 3` (`if val` / `if var`) in `src/compiler/10.frontend/core/parser_stmts.spl` now mirrors that handling so indented `else:` / `elif` under `val`/`var` bindings parse and lower with zero errors.
+  - Reproducer spec: `test/01_unit/compiler/10.frontend/parser_if_expr_indented_else_spec.spl` (3/3 pass)
+  - Prevention spec: `test/01_unit/compiler/10.frontend/parser_if_expr_indented_else_prevention_spec.spl` (3/3 pass)
+  - Regression guard: `test/01_unit/compiler/frontend/ifexpr_continuation_else_parse_spec.spl` (4/4 pass)
 **Area:** stage2 candidate parser vs seed parser, if-expression `else:` indentation
 **Evidence:** cycle 27 receipt-authorized full run at 96505bb569d (output c27full):
 `compiler_cli_build` and `test_runner_build` FAIL (exit 1, 655 s / 473 s) with
