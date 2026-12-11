@@ -2,6 +2,7 @@
 # Selection records semantic origin; requester access is a separate operation.
 use compiler.hir.hir_lowering.module_surface_types.*
 use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_semantic_state, module_surface_semantic_mix, module_surface_semantic_finish}
+use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_package_name}
 use compiler.common.module_path_naming.{module_source_relative_path}
 
 extern fn rt_array_free<T>(array: [T])
@@ -112,6 +113,40 @@ class SelectedExportCandidatesV1:
     export_items: [i64] = []
     export_routes: [i64] = []
 
+# Lazy package -> physical-surface bucket list for unqualified bare `export Name`.
+# registry.surfaces holds one row per physical source (aliases live only in
+# ordered_names/ordered_indices), so each sibling is visited once in stable
+# physical-index order without a Dict<text, [i64]> aggregate.
+class SelectedSiblingIndexV1:
+    built: bool = false
+    keys: SelectedExportBuildKeysV1 = SelectedExportBuildKeysV1()
+    heads: [i64] = []
+    tails: [i64] = []
+    next_surface: [i64] = []
+
+fn selected_sibling_index_build_v1(registry: ModuleSurfacesByName, sib: SelectedSiblingIndexV1):
+    if sib.built: return
+    sib.built = true
+    var bucket = 0
+    while bucket < 4096:
+        sib.keys.buckets = sib.keys.buckets.push(-1)
+        bucket = bucket + 1
+    var surface = 0
+    while surface < registry.surfaces.len():
+        sib.next_surface = sib.next_surface.push(-1)
+        val pkg = module_surface_package_name(registry.surfaces[surface])
+        if pkg != "":
+            val pkg_id = selected_key_position_v1(sib.keys, pkg)
+            if pkg_id < 0:
+                val new_id = sib.heads.len()
+                selected_key_put_v1(sib.keys, pkg, new_id)
+                sib.heads = sib.heads.push(surface)
+                sib.tails = sib.tails.push(surface)
+            else:
+                sib.next_surface[sib.tails[pkg_id]] = surface
+                sib.tails[pkg_id] = surface
+        surface = surface + 1
+
 fn selected_candidates_reset_v1(candidates: SelectedExportCandidatesV1):
     candidates.tier = -1
     candidates.kinds.clear()
@@ -151,7 +186,7 @@ fn selected_hops_publish_v1(index: ModuleSurfaceSelectedExportIndexV1, row: i64,
         index.hop_export_routes = index.hop_export_routes.push(candidates.export_routes[offset])
         offset = offset + 1
 
-fn selected_candidates_into_v1(candidates: SelectedExportCandidatesV1, registry: ModuleSurfacesByName, index: ModuleSurfaceSelectedExportIndexV1, keys: SelectedExportBuildKeysV1, row: i64):
+fn selected_candidates_into_v1(candidates: SelectedExportCandidatesV1, registry: ModuleSurfacesByName, index: ModuleSurfaceSelectedExportIndexV1, keys: SelectedExportBuildKeysV1, sib: SelectedSiblingIndexV1, row: i64):
     selected_candidates_reset_v1(candidates)
     val source = index.source_surfaces[row]
     val surface = registry.surfaces[source]
@@ -199,6 +234,26 @@ fn selected_candidates_into_v1(candidates: SelectedExportCandidatesV1, registry:
                     if target_surface >= 0:
                         val target = selected_binding_target_v1(keys, target_surface, category, source_name)
                         selected_candidate_add_v1(candidates, 3, 3, target, -1, -1, export_row, export_item, route)
+                    elif source_name == local_name and candidates.targets.len() == 0:
+                        # Unqualified bare `export Name` with no local declaration,
+                        # no named/glob import candidate, and no qualified target:
+                        # follow same-package siblings (tier 4, below every explicit
+                        # route). EVERY matching sibling contributes a hop so two
+                        # distinct terminals fail closed as Ambiguous in the
+                        # fixed-point pass rather than picking one arbitrarily.
+                        if not sib.built:
+                            selected_sibling_index_build_v1(registry, sib)
+                        val pkg = module_surface_package_name(surface)
+                        if pkg != "":
+                            val pkg_id = selected_key_position_v1(sib.keys, pkg)
+                            if pkg_id >= 0:
+                                var sib_surface = sib.heads[pkg_id]
+                                while sib_surface >= 0:
+                                    if sib_surface != source:
+                                        val sib_target = selected_binding_target_v1(keys, sib_surface, category, source_name)
+                                        if sib_target >= 0:
+                                            selected_candidate_add_v1(candidates, 4, 4, sib_target, -1, -1, export_row, export_item, route)
+                                    sib_surface = sib.next_surface[sib_surface]
             route = route + 1
             export_item = export_item + 1
         export_row = export_row + 1
@@ -333,14 +388,14 @@ pub(package) fn module_surface_selected_exports_build_v1(registry: ModuleSurface
             glob_idx = glob_idx + 1
         changed = index.names.len() != prior_count
     val candidates = SelectedExportCandidatesV1()
+    val sib = SelectedSiblingIndexV1()
     var row = 0
     while row < index.names.len():
-        selected_candidates_into_v1(candidates, registry, index, keys, row)
+        selected_candidates_into_v1(candidates, registry, index, keys, sib, row)
         selected_hops_publish_v1(index, row, candidates)
-        # A bare export may require implicit sibling lookup. Selected closure
-        # membership does not prove the complete same-folder declaration set.
-        # Until that owner supplies admitted typed coverage, this is Unknown,
-        # not a proven Missing declaration and not a cacheable selected hint.
+        # A name no explicit route or admitted same-package sibling declares
+        # stays Unknown (Unavailable), not a proven Missing declaration and
+        # not a cacheable selected hint.
         if candidates.targets.len() == 0: index.states[row] = 4
         row = row + 1
     # Fixed point: resolve only when every retained winning-tier predecessor is
@@ -408,6 +463,14 @@ pub(package) fn module_surface_selected_exports_build_v1(registry: ModuleSurface
     rt_array_free(keys.rows)
     rt_array_free(keys.buckets)
     rt_array_free(keys.next)
+    if sib.keys.names.len() > 1:
+        rt_array_free(sib.keys.names)
+    rt_array_free(sib.keys.rows)
+    rt_array_free(sib.keys.buckets)
+    rt_array_free(sib.keys.next)
+    rt_array_free(sib.heads)
+    rt_array_free(sib.tails)
+    rt_array_free(sib.next_surface)
     rt_array_free(glob_sources)
     rt_array_free(glob_targets)
     rt_array_free(glob_head_by_surface)
@@ -551,13 +614,19 @@ pub fn module_surface_selected_export_hop_v1(registry: ModuleSurfacesByName, sel
         if import_row != -1 or import_item != -1 or route < 0 or source.export_route_target_indices[route] != target_surface: return Err("configured export target changed")
         val wanted = if source.export_route_is_glob[route]: current.local_name else: source.export_route_sources[route]
         if index.names[target] != wanted: return Err("qualified export binding changed")
+    elif kind_tag == 4:
+        if import_row != -1 or import_item != -1 or route < 0 or target_surface == current.source_surface: return Err("invalid implicit sibling predecessor")
+        if source.export_route_is_glob[route] or source.export_route_locals[route] != current.local_name or source.export_route_target_indices[route] >= 0 or index.names[target] != source.export_route_sources[route]: return Err("implicit sibling export binding changed")
+        val sibling_pkg = module_surface_package_name(source)
+        if sibling_pkg == "" or module_surface_package_name(registry.surfaces[target_surface]) != sibling_pkg: return Err("implicit sibling package changed")
     else:
         return Err("unknown selected export hop role")
     val kind = match kind_tag:
         0: ModuleSurfaceExportHopKindV1.Direct
         1: ModuleSurfaceExportHopKindV1.NamedImport
         2: ModuleSurfaceExportHopKindV1.GlobImport
-        _: ModuleSurfaceExportHopKindV1.QualifiedExport
+        3: ModuleSurfaceExportHopKindV1.QualifiedExport
+        _: ModuleSurfaceExportHopKindV1.ImplicitSibling
     Ok(ModuleSurfaceExportHopV1(kind: kind, source_binding_row: current.binding_row, target_binding_row: target, target_surface: target_surface, target_role: target_role, target_category: selection.category, target_name: index.names[target], generation: index.generation, import_row: import_row, import_item: import_item, export_row: export_row, export_item: export_item, terminal_surface: current.terminal_surface, terminal_name: current.terminal_name, terminal_projection: current.terminal_projection))
 
 # Called before freeze. The legacy projection is conservative: only one typed
