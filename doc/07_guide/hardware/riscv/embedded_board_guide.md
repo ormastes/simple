@@ -424,7 +424,7 @@ of truth for all 16 remote execution lanes.
 | Types & Memory Maps | `src/lib/nogc_sync_mut/debug/remote/exec/types.spl` |
 | Lane Registry | `src/lib/nogc_sync_mut/debug/remote/exec/lane_registry.spl` |
 | Capability Probes | `src/lib/nogc_sync_mut/debug/remote/exec/capability_report.spl` |
-| Compiler Bridge | `src/lib/nogc_sync_mut/debug/remote/exec/compiler_bridge.spl` |
+| Compiler Bridge | `src/app/debug/nogc_sync_mut/remote/exec/compiler_bridge.spl` |
 | Module Exports | `src/lib/nogc_sync_mut/debug/remote/exec/__init__.spl` |
 | Replay Library | `src/lib/nogc_sync_mut/replay/` |
 | Debug Coordinator | `src/lib/nogc_sync_mut/debug/coordinator.spl` |

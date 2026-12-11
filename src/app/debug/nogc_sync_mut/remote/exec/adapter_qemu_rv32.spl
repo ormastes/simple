@@ -1,56 +1,64 @@
-# GHDL RV32 Adapter
+# QEMU RV32 Adapter
 #
-# ExecTarget implementation for GHDL RISC-V 32-bit VHDL simulation.
-# Connects to a running GHDL simulation with GDB remote stub.
+# ExecTarget implementation for QEMU RISC-V 32-bit virt machine.
+# Launches qemu-system-riscv32, connects via GDB-MI for memory/register
+# access and execution control.
 #
-# Feature ID: #RJE-009
+# Feature ID: #RJE-007
 
 use std.io_runtime.{shell}
 use std.nogc_sync_mut.debug.remote.exec.types.{
     MemoryMap, Architecture, rv32_reg_name
 }
-use std.nogc_sync_mut.debug.remote.exec.manager.{RemoteExecutionManager}
+use app.debug.nogc_sync_mut.remote.exec.manager.{RemoteExecutionManager}
 use std.nogc_sync_mut.debug.remote.protocol.gdb_mi.{GdbMiClient}
 use std.nogc_sync_mut.debug.remote.types.{DebugConfig, Architecture}
-use std.nogc_sync_mut.debug.remote.exec.capability_report.{CapabilityReport, probe_ghdl, probe_ghdl_mailbox}
-use std.hardware.riscv_common.core.riscv_formal.{verify_rv32_default_vhdl_constraints, verify_rv32_ghdl_return_zero_contract}
-use std.nogc_sync_mut.debug.remote.replay.hardware_replay_controller.{HardwareReplayController}
+use std.nogc_sync_mut.debug.remote.exec.capability_report.{CapabilityReport, probe_qemu_rv32}
+use app.debug.nogc_sync_mut.remote.replay.hardware_replay_controller.{HardwareReplayController}
 
-fn default_ghdl_gdb_port() -> i32:
-    3333
+fn default_qemu_rv32_gdb_port() -> i32:
+    1234
 
-pub class GhdlRv32Adapter:
-    """GHDL RV32 adapter using GDB-MI for VHDL-simulated RISC-V execution."""
+pub class QemuRv32Adapter:
+    """QEMU RV32 adapter using GDB-MI for remote execution."""
+    qemu_pid: i64
     gdb: Option<GdbMiClient>
     port: i32
     memory_map: MemoryMap
     connected: bool
 
-    static fn new() -> GhdlRv32Adapter:
-        GhdlRv32Adapter(
+    static fn new() -> QemuRv32Adapter:
+        QemuRv32Adapter(
+            qemu_pid: 0,
             gdb: None,
-            port: default_ghdl_gdb_port(),
-            memory_map: MemoryMap.ghdl_rv32(),
+            port: default_qemu_rv32_gdb_port(),
+            memory_map: MemoryMap.qemu_rv32(),
             connected: false
         )
 
     fn is_available() -> bool:
-        val report = probe_ghdl()
-        report.is_runnable()
+        val qemu = shell("command -v qemu-system-riscv32 >/dev/null 2>&1")
+        val gdb = shell("command -v gdb-multiarch >/dev/null 2>&1 || command -v riscv32-unknown-elf-gdb >/dev/null 2>&1 || command -v riscv64-unknown-elf-gdb >/dev/null 2>&1")
+        qemu.exit_code == 0 and gdb.exit_code == 0
 
     fn capability_report() -> CapabilityReport:
-        probe_ghdl()
-
-    fn verify_formal_contract(exit_code: i64) -> Result<text, text>:
-        val vhdl_result = verify_rv32_default_vhdl_constraints()
-        if vhdl_result.is_err():
-            return vhdl_result
-        verify_rv32_ghdl_return_zero_contract(self.memory_map.code_start, exit_code)
+        probe_qemu_rv32()
 
     me connect() -> Result<text, text>:
         if not self.is_available():
-            val report = probe_ghdl()
-            return Err("GHDL semihost prerequisites missing: {report.detail}")
+            return Err("qemu-system-riscv32 or target-aware GDB not available")
+
+        # Launch QEMU halted, waiting for GDB
+        val cmd = "qemu-system-riscv32 -machine virt -bios none -nographic -no-reboot -gdb tcp::{self.port} -S >/dev/null 2>&1 & echo $!"
+        val start = shell(cmd)
+        val pid_text = start.stdout.trim()
+        self.qemu_pid = if pid_text.len() > 0: pid_text.to_i64() else: -1
+
+        if self.qemu_pid <= 0:
+            return Err("failed to launch QEMU")
+
+        # Wait for GDB port to become ready
+        shell("sleep 0.5")
 
         val config = DebugConfig(
             host: "localhost",
@@ -64,16 +72,25 @@ pub class GhdlRv32Adapter:
             Ok(gdb):
                 self.gdb = Some(gdb)
             Err(err):
-                return Err("GDB connect to GHDL failed: {err}")
+                self.stop_qemu()
+                return Err("GDB connect failed: {err}")
         self.connected = true
-        Ok("connected to GHDL RV32 via GDB-MI on port {self.port}")
+        Ok("connected to QEMU RV32 via GDB-MI on port {self.port}")
 
     me disconnect():
         match self.gdb:
             Some(g): g.disconnect()
             nil: pass_dn
         self.gdb = nil
+        self.stop_qemu()
         self.connected = false
+
+    me stop_qemu():
+        if self.qemu_pid > 0:
+            shell("kill {self.qemu_pid} >/dev/null 2>&1 || true")
+            shell("sleep 0.1")
+            shell("kill -9 {self.qemu_pid} >/dev/null 2>&1 || true")
+            self.qemu_pid = 0
 
     fn write_code(addr: i64, bytes: [i32]) -> Result<text, text>:
         match self.gdb:
@@ -82,10 +99,7 @@ pub class GhdlRv32Adapter:
 
     fn read_code(addr: i64, size: i64) -> Result<[i32], text>:
         match self.gdb:
-            Some(g):
-                if size < 0:
-                    return Err("invalid read size")
-                g.read_memory(addr, size as i32)
+            Some(g): g.read_memory(addr, size as i32)
             nil: Err("not connected")
 
     fn write_register(reg: i64, value: i64) -> Result<text, text>:
@@ -141,59 +155,3 @@ pub class GhdlRv32Adapter:
             \reg, val_: self_ref.write_register(reg as i64, val_),
             \addr, size: self_ref.read_code(addr, size as i64),
             \addr, bytes: self_ref.write_code(addr, bytes))
-
-pub class GhdlRv32MailboxAdapter:
-    """GHDL RV32 mailbox adapter — runs simulation directly via ghdl_mailbox_runner.
-
-    Unlike the semihost adapter (GDB-MI based), this adapter invokes the
-    runner script and parses the ram_sentinel result from simulation output.
-    No GDB connection is needed."""
-    runner_path: text
-    elf_path: text
-    timeout_s: i64
-    last_exit_code: i64
-    last_output: text
-
-    static fn new() -> GhdlRv32MailboxAdapter:
-        GhdlRv32MailboxAdapter(
-            runner_path: "src/lib/nogc_async_mut_noalloc/baremetal/ghdl_mailbox_runner.shs",
-            elf_path: "",
-            timeout_s: 30,
-            last_exit_code: -1,
-            last_output: ""
-        )
-
-    fn is_available() -> bool:
-        val report = probe_ghdl_mailbox()
-        report.is_runnable()
-
-    fn capability_report() -> CapabilityReport:
-        probe_ghdl_mailbox()
-
-    me set_elf(path: text):
-        self.elf_path = path
-
-    me set_timeout(seconds: i64):
-        self.timeout_s = seconds
-
-    me execute() -> Result<text, text>:
-        if self.elf_path == "":
-            return Err("no ELF path set — call set_elf() first")
-        if not self.is_available():
-            val report = probe_ghdl_mailbox()
-            return Err("GHDL mailbox prerequisites missing: {report.detail}")
-
-        val result = shell("bash {self.runner_path} {self.elf_path} {self.timeout_s}")
-        self.last_exit_code = result.exit_code
-        self.last_output = result.stdout
-
-        if result.exit_code == 0:
-            Ok(result.stdout)
-        else:
-            Err("mailbox runner failed (exit {result.exit_code}): {result.stderr}")
-
-    fn get_exit_code() -> i64:
-        self.last_exit_code
-
-    fn get_output() -> text:
-        self.last_output

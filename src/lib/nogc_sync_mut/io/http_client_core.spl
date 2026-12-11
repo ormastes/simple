@@ -1,10 +1,13 @@
-# Supported client transport only. Optional legacy server/WebSocket handles
-# remain in http_sffi and are not dependencies of a client-only entry.
+# Supported client transport only, including the pure-Simple client-header
+# table and multipart upload (moved here from io/http_server_core). The
+# optional legacy server and WebSocket handles live in io/http_server_core and
+# io/ws_client_core (http unit) and are not dependencies of a client-only entry.
 export use std.nogc_sync_mut.io.http_get_core.{rt_http_get}
 export use std.nogc_sync_mut.io.http_client_types.{HttpMethod, HttpStatus, HttpResponse, method_to_string, status_to_code, code_to_status, make_http_response}
 export use std.nogc_sync_mut.http.url.{url_encode, url_decode}
 use std.common.text_bytes.{text_to_utf8_bytes}
 use std.nogc_sync_mut.io.external_text_io.{io_legacy_utf8}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text}
 
 # Advanced request with headers
 @unsafe(reason: "raw method/URL/header-array/body ABI and runtime-owned response tuple", capabilities: [ffi])
@@ -243,3 +246,54 @@ fn http_is_client_error(response: HttpResponse) -> bool:
 fn http_is_server_error(response: HttpResponse) -> bool:
     """Check if response is server error (5xx)."""
     response.status_code >= 500 and response.status_code < 600
+
+# --- Client default headers and multipart upload (pure Simple) ---
+# These `rt_*` names used to be extern declarations with no runtime
+# implementation; http_sffi wraps them (http_client_set_header,
+# http_client_request, http_upload).
+
+var _hc_header_client: [i64] = []
+var _hc_header_line: [text] = []
+
+fn rt_http_client_set_header(client: i64, key: text, value: text) -> bool:
+    if client <= 0 or key == "" or key.contains(":") or key.contains("\n") or value.contains("\n"):
+        return false
+    _hc_header_client.push(client)
+    _hc_header_line.push("{key}: {value}")
+    true
+
+fn http_client_default_headers(client: i64) -> [text]:
+    """Default header lines recorded for `client` by rt_http_client_set_header."""
+    var out: [text] = []
+    var i = 0
+    while i < _hc_header_client.len():
+        if _hc_header_client[i] == client:
+            out.push(_hc_header_line[i])
+        i = i + 1
+    out
+
+fn http_client_forget_headers(client: i64):
+    """Drop default headers of a destroyed client so a reused handle starts clean."""
+    var clients: [i64] = []
+    var lines: [text] = []
+    var i = 0
+    while i < _hc_header_client.len():
+        if _hc_header_client[i] != client:
+            clients.push(_hc_header_client[i])
+            lines.push(_hc_header_line[i])
+        i = i + 1
+    _hc_header_client = clients
+    _hc_header_line = lines
+
+fn rt_http_upload(url: text, file_path: text, field_name: text) -> (i64, text, text):
+    if not file_exists(file_path):
+        return (0, "", "upload file not found: {file_path}")
+    val parts = file_path.replace("\\", "/").split("/")
+    val filename = parts[parts.len() - 1]
+    val boundary = "----SimpleUploadBoundary7d1f"
+    val content = file_read_text(file_path)
+    val body = "--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n{content}\r\n--{boundary}--\r\n"
+    http_request_raw("POST", url, "Content-Type: multipart/form-data; boundary={boundary}", body)
+
+export rt_http_client_set_header, http_client_default_headers, http_client_forget_headers
+export rt_http_upload

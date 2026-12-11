@@ -144,6 +144,8 @@ that has it (`common/`, `nogc_sync_mut/`, `nogc_async_mut/`, `gc_async_mut/`,
 | 24 | `std-lsp` | 117 | 96 | 55 | 296 | 0 | lsp 102, notebook 15 |
 | 16 | `std-enterprise` | 106 | 64 | 9 | 258 | 0 | payment 26, enterprise_store 6, enterprise_sale 5, enterprise_session 4, enterprise_finance 4, enterprise_booking 3, enterprise_channel 3, enterprise_hcm 3, +24 more |
 | 18 | `std-wine` | 87 | 87 | 6 | 99 | 0 | <tier>/*.spl 87 |
+| - | `std-sosix-base` | 12 | - | - | - | - | sosix leaves imported from below host-adapters (time, entropy, fs_v1, secure_temp_dir, ...), database/atomic 2, io/windows_process_text, container_policy/darwin_sandbox_policy_v1 (Stage 1 round 3; L and cost columns not re-measured) |
+| - | `std-net-io` | 48 | - | - | - | - | net (socket wrappers, 4 tiers), net_server, dns: the socket-level API over io-sffi (Stage 1 round 3, D0; L and cost columns not re-measured) |
 
 Totals: 10,362 files, 7,630 non-facade. Longest chain: 25 levels (L0-L24).
 Rows are in dependency order; an import from a unit to a unit in a later row
@@ -521,7 +523,7 @@ only nested manifests, so a mixed directory is never listed. Dependencies are
 the direct forward cross-unit imports (admission is direct-only); a back edge
 is never declared, so the plan is the §2 order. Inside `src/lib` the
 manifests are nested manifests of `simple-std`. The map unit `simple-std` (last
-`order` line; the tier-root `__init__` facades) is that umbrella. It gets no
+`order` line; the 9 tier-root `__init__` facades and `std_archive_root.spl`) is that umbrella. It gets no
 manifest under `unit_manifests/`, and it LISTS its own files: under the
 activation guards, once any unit lists a `src/lib` source, a row no listed
 unit claims fails the build as UNOWNED, so nested-manifest subtraction alone
@@ -534,8 +536,8 @@ umbrella included, and the umbrella's list is exactly what the 54 units leave.
 No build reads them yet: `src/lib/simple.sdn` does not depend on them, so no
 closure walk reaches them and the import admission stays inactive. Their
 presence does change one answer: `library_unit_source_files_v1("src/lib")`
-now subtracts them and returns only the tier-root `__init__` facades the map
-gives `simple-std`. The only caller that can ask with that root is the
+now subtracts them and returns only the files the map gives `simple-std` (the
+9 tier-root `__init__` facades and `std_archive_root.spl`). The only caller that can ask with that root is the
 empty-`rel_files` fallback of `library_unit_iface_build_resolved_v1`.
 **Activation** comes after the dynlib/static partition honours `sources`
 (admission hole 4). It adds `source_paths` (the facades, `src/lib`-relative) to
@@ -557,8 +559,8 @@ the umbrella in memory, and the file on disk stays unchanged. Every
 library-unit reader takes manifest text from `library_unit_manifest_read_v1`
 (`driver_build/library_unit_activation_v1.spl`): the admission scope, the
 static and dynlib manifest closures, the interface builder's root manifest,
-and `simple build units`. Each of them sees `src/lib/simple.sdn` with its 9
-facades listed and `unit_manifests/<unit>` added for all 54 units, so the
+and `simple build units`. Each of them sees `src/lib/simple.sdn` with the 9
+tier-root facades and `std_archive_root.spl` listed and `unit_manifests/<unit>` added for all 55 units, so the
 scope and the packaging cannot disagree. Unset, the readers get the file's
 bytes, which is today's single directory unit. If the opt-in is on but
 activation cannot happen, the reader gets text that every parser refuses.
@@ -643,7 +645,7 @@ it is `doc/05_design/lib/stdlib/compiler_app_library_units.md`
    `std-browser` (`gpu/browser_engine`, `web`, `browser`); 0 imports from the
    JS side to the browser side, 30 the other way. The census rows in this
    document predate the split.
-6. 54 units in 25 levels.
+6. 54 units in 25 levels. (Count note, 2026-12-11: 55 manifests after `std-scv` left, `std-web` split into `std-js` and `std-browser`, and Stage 1 round 3 added `std-sosix-base` and `std-net-io` and emptied `std-lsp`.)
 7. Stage 1 (file re-homing included) lands on `release/1.0.0`.
 
 **Stage 0** is `scripts/check/check-lib-unit-graph.shs` (row
@@ -1098,7 +1100,12 @@ meaning, but it only passes with `std_archive_root` -> simple-std, and the
 unit manifests model the umbrella as the 9 tier-root facades
 (`library_unit_std_manifests_spec` fails with a tenth file), so that is a
 call for the manifest design, not for a re-home line. Owner calls, not applied (6 rows): SHA-256 into core (5) and
-`structural/identity/entity_id` -> encoding (1).
+`structural/identity/entity_id` -> encoding (1). Re-reviewed 2026-12-11 and
+applied in round 3 (decisions), with the reasons there: supervision ->
+diagnostics, the segmented WAL -> host-adapters, `src/time` through a core
+clock leaf, `spm` -> security, `llm/task_skill_selector` -> spec, `compute.spl`
+and `gpu_helpers` -> gpu with `std_archive_root` in the umbrella, SHA-256 into
+core and `entity_id` -> encoding.
 
 Residual 145. By source unit: rt-base 22, io-sffi 18, encoding 18,
 core 15, host-adapters 12, net 11, io-fs 9, sosix 8, crypto 6, debug 5,
@@ -1173,6 +1180,186 @@ default flip, test/ importers are exempt from
 `LIBRARY_UNIT_CLIENT_UNCHECKED_LOADER`, since tests may reach private
 surface; today that exemption needs no code because spec runs do not set the
 opt-in, and the flip must add it explicitly.
+**Stage 1 round 3 (map), 2026-12-11.** Back edges 145 -> 105 on
+`release/1.0.0` from map lines, one import line and one new unit; upward
+imports stay 59. Each cluster was measured through the real gate, one commit
+each. Four rows are relabelled, none is new: `io/file_ops` ->
+`sosix/secure_temp_dir`, `io/{tcp,tcp_socket}` -> `sosix/network` and
+`composition/provider_generation` -> `contracts/sosix/service_ids_v1` now point
+at sosix-base instead of sosix (same importer and module).
+
+- sosix split (-8). Only 14 files of sosix are imported from units below
+  host-adapters: the `time`, `entropy`, `network`, `secure_temp_dir`, `fs_v1`,
+  `containment_types_v1`, `windows_memory_v1`, `readonly_share_v1` and FreeBSD
+  `containment_abi_v1` leaves, `contracts/sosix/service_ids_v1`, both
+  `database/atomic`, `io/windows_process_text` and
+  `container_policy/darwin_sandbox_policy_v1`. They stay at the old slot as
+  the new unit sosix-base. The rest of sosix, the facades over the
+  host-adapters owners with `sosix/host`, moves after host-adapters.
+  `io/darwin_seatbelt_contain_owner_v1` now imports
+  `file_is_regular_no_follow` from `io/file_ops`, where it is defined, rather
+  than through the `sosix/host` re-export (otherwise +1 row).
+- Vulkan binding (-8). The `gpu/engine2d/sffi_vulkan` binding (owner and its
+  three tier facades) and the nogc_sync_mut `sffi_dispatch` loader base it is
+  built on go to io-sffi; `crypto_accel/` goes to gpu. The gc_async_mut
+  `sffi_dispatch` (probe-driven backend selection over `backend_probe`) and
+  its gc_sync_mut facade stay in render2d, so no code split is needed.
+- Parse accelerators (-7, and -5 `io_runtime`). The five
+  `structural/parse` providers that dlopen and time native or GPU lexing
+  kernels go to gpu. This reverses the round 2 review, which kept them in
+  encoding.
+- NVFS (-5). The NVFS drivers in both nogc tiers, the async
+  `DriverInstance`, the mount table, its support and dispatch, and the async
+  `fs_driver` facade (11 files) go to database-store.
+- `i18n/` -> io-fs (it reads SDN files and the locale) and
+  `platform_measurement_observation` -> crypto (a pure sha256 validator that
+  only the `platform*` name rule put in io-fs): -3, and -2 `io_runtime`.
+- `io/self_exe_ops` + `io/darwin_image_owner` -> io-sffi (-2).
+
+Units 53 -> 54 manifests (`std-sosix-base`). `library_unit_activation_v1_spec`
+used `measurement_qualification -> platform_measurement_observation` as its
+refused back edge. That edge is now inside crypto, so the spec uses
+`container/machine_authority_v1 -> orchestration/host_service_enrollment_proof_v3`,
+a true cycle that needs a port design. Compiler/app: 279 back edges and 119
+upward imports, both unchanged; the deps file follows the moved files.
+
+net-io (-10, 105 -> 95, separate commit). The `net/` (all four tiers),
+`net_server/` and `dns/` (both nogc tiers) socket wrappers over `io/tcp`,
+`io/udp` and `io/http_sffi` become the unit net-io, which sits right after
+io-sffi; that is 48 files. The rest of net (tls, the tcp codec, websocket,
+quic and the others) is protocol code that io imports, and it stays in net,
+before io-sffi. Manifests go 54 -> 55. Decision D0 (2026-12-11): keep net-io, no
+fold. Folding gives the same -10, and io-sffi is already the largest low unit
+(398 files, 287 code modules against the soft cap of 300) and in the Stage 3
+bootstrap closure.
+
+**Stage 1 round 3 (decisions), 2026-12-11.** Fable's decisions D1-D17 on the
+rows the map lane left, one commit each with the map line and its code edit
+together. Back edges 95 -> 54, upward imports stay 59, no row added; every
+step was measured through the real gate. Compiler/app: 279 back edges and 119
+upward imports, both row-identical; the deps file loses the `std-crypto`
+dependencies that were only SHA-256 and `c-driver -> std-sosix-base`, and gains
+`c-mdsoc -> std-core` (1049 -> 1028 rows). Manifests stay 55.
+
+- D1, SHA-256 closure -> core (-5). `common/crypto/{sha256,sha256_core,
+  word_ops,secure_memory}` move by map, no code change. How the two reference
+  ecosystems layer it: Rust's `core`/`alloc`/`std` hold only non-cryptographic
+  hashing (`core::hash`, SipHash); SHA-2 is the `sha2` crate, `no_std`, built on
+  core integer ops and the `digest` trait crate, with `hmac` generic over
+  `digest` and `zeroize` a separate leaf. Ruby's core classes have no SHA;
+  `Digest` is a stdlib C extension (`ext/digest`, `digest/sha2`) separate from
+  `ext/openssl`, and RubyGems checksums use `Digest::SHA256` without loading
+  OpenSSL. The common shape: the digest is a dependency-free leaf below the
+  tooling that needs content identity and apart from the keyed/TLS stack; it
+  sits outside core there as packaging policy, not layering. Here the
+  importers below crypto are content-identity uses (`encoding/font_registry`,
+  `lexical_transition_table_v1`, `sffi/tile_aot`, `sffi/admission`,
+  `dynlib_exact_admission_v1`), which cannot take a non-cryptographic hash, so
+  the digest sits at L0 beside the non-cryptographic family core already holds
+  (`hash/{xxh3,gxhash,adler32,djb2}`, `crypto/crc32`). A 4-file `digest` unit
+  measures the same and costs a 55th manifest. No `Digest` trait; `hmac`,
+  `hkdf`, `pbkdf2`, ed25519, aes, `sha512`, `sha1`, `sha256_simd` and
+  `hash_policy_v1` stay in crypto. L0 placement makes the gate enforce the
+  `sha2` property: any import these four files add outside core is a back edge.
+- D2, `structural/identity/entity_id` -> encoding (-1): the frozen import-free
+  id contract sits below the parse contract that holds `SnapshotId`;
+  `parse/contracts.spl` imports the leaf directly.
+- D3 `kernel_plugin/{generation,status}` -> rt-base (-3, the KPF ABI lifecycle
+  contract beside `common/kernel_plugin`); D4 `sosix/network` -> io-sffi (-2,
+  io's own socket boundary); D5 `contracts/sosix/service_ids_v1` -> rt-base
+  (-1, an ABI id table like `kernel_plugin/ids`); sosix-base is now 12 leaves;
+  D6 `cuda/peer` -> io-sffi (-1, a raw driver binding); D7
+  `process/supervisor_v1` + runner -> diagnostics (-4, the watchdog half of the
+  incident feature); D8 `database/wal_{segmented,storage_v2}` -> host-adapters
+  (-4, parameterised by the protected journal backends, no `database/`
+  importer); D9 `engine2d/scalar_oracle` -> ui-model (-1, the executable pixel
+  formula reference); D12 `src/collections/site_counters` -> diagnostics (-1,
+  beside `adaptive_trace_observation`); D14 `llm/task_skill_selector` -> spec
+  (-1, a selector over the SPipe knowledge registry); D15 `mcp/session` -> debug
+  (-1, the debug-session manager `debug/coordinator` imports; `McpState` rides
+  along until mcp leaves `src/lib`); D16 `spm` -> security (-1, the privilege
+  RPC carrying `AuthorityToken`); D17 `driver/error` -> io-sffi (-1, the
+  contract leaf at its lowest consumer `io/dma`).
+- D10, `compute.spl` + `src/testing/gpu_helpers` -> gpu (-3). The archive root
+  `std_archive_root.spl` names top-level modules of many units, so it is the
+  umbrella's tenth file: the activation reader and the std manifests spec list
+  it after the 9 tier-root facades.
+- D11, a core leaf `nogc_sync_mut/time_prim.spl` (-3): the three rt_prims
+  clock/sleep wrappers move verbatim and rt_prims re-exports them (the
+  `hash_prim` recipe), so `src/time` and the timeout decorator need neither io
+  nor rt-base. No third wall-clock wrapper. `src/time` sleeps through
+  `rt_thread_sleep` (same provider as `spl_thread_sleep` in the C runtime and
+  the seed interpreter) behind its own `> 0` guard.
+- D13, host-authority cycles. S1 (-4): the distributed operation journal
+  family is HostAuthority's ledger (io and orchestration import it, package
+  does not) and goes to host-adapters; the two storage-escape fns it took from
+  the package task index move to `common/task_runner/storage_escape_v1.spl`,
+  re-exported by `index.spl`. S2 (-3): finishes signing step 5; the two
+  enrollment importers take the io owners instead of the orchestration aliases
+  and go to host-adapters. S3 (-1): the installed-policy codecs go below the
+  host observer that decodes them. `library_unit_activation_v1_spec`'s refused
+  back edge is now `font_renderer -> skia/feature/shaper/shaper`.
+- D13 S4 was **not applied**, 6 rows stay (`windows_primary_connection_admission_v2`
+  -> `host_windows_deployment_v2`, `host_helper_request_v1`,
+  `host_execution_observation_v2`, `host_execution_intent_v1`,
+  `daemon_sdk/operation_dispatch_v2`, `docker_policy_codec_v1`; S1 and S2
+  already took its journal and enrollment rows). The split needs the two mint
+  fns to be the only constructors of the verified capability. A probe on the
+  deployed compiler (`bin/local/simple`, the Rust seed) showed
+  `internal_export` to a friend package holds (friend call admitted, non-friend
+  import refused with "friend-scoped symbol ... is not visible"), but a
+  non-friend module could still build the class directly with a no-op
+  `reverify` closure (`run` and `compile` accept it). The pure-Simple HIR
+  lowering refuses that constructor only under the opt-in
+  `SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY=1` (`hir_lowering/types.spl`), and the
+  seed does not run that check. Today a forged instance still goes through
+  `verify_v2` at claim; after the split it would not. Held at integration
+  (2026-12-11): S4 stays out until the constructor check runs by default on
+  the deployed compiler.
+
+Leave (-7, 95 -> 88, upward 59 -> 58, three commits). 23 files leave
+`src/lib` because only apps import them. `notebook/` (12 files, all of unit
+lsp) goes to `src/app/notebook/nogc_sync_mut` (compiler/app unit
+app-test-runner, beside its earliest importer `gpu_lane`), so lsp and its
+manifest go (55 -> 54) and `local_exec -> app.io.mod` is no longer upward.
+The seven `debug/remote/exec` adapters and helpers that only notebook
+imported, plus `replay/hardware_replay_controller`, go to
+`src/app/debug/nogc_sync_mut/remote/{exec,replay}` (-4). `tag_query/` goes
+beside its command, to `src/app/tag_query/nogc_sync_mut` (-3, one of them
+`io_runtime`). With lsp gone, folding net-io into io-sffi (D0) would leave 53
+manifests. The 26 debug, 14 test_runner and 3 `mcp/` files that lib code
+imports stay. Compiler/app: 279 back edges and 119 upward imports, unchanged.
+
+Code (-8, four commits). JSON field scanning moves to
+`common/json/field_scan.spl` and `ui_test/parse` imports it instead of the MCP
+SDK (-1; `mcp_sdk/core/json` keeps its names as delegates). The log
+correlation context moves to the import-free leaf `log_context.spl` (unit
+async), so the actor scheduler no longer imports the log facade (-1); `std.log`
+re-exports every name. The HTTP unit owns the server, WebSocket client, and their public HTTP
+facades. Lower units call the client primitives directly. Existing imports of
+the server and WebSocket API continue to resolve through the standard library
+and application facades. The GC async GPU SFFI facade re-exports probe-based
+backend selection from its existing FFI implementation.
+
+**Stage 1 round 3 (integration), 2026-12-11.** Map, decisions, leave and code
+together on `release/1.0.0` after the Stage 3 back-edge work above landed
+(release at 114): back edges 114 -> 17, upward imports 59 -> 58, 54 manifests,
+no row added. Landed second after the `std-web` split (#16117, release
+`28410f8781a`): back edges 114 -> 17, upward imports 57 -> 56, 55 manifests. The round's own numbers above (145 -> 105 -> 54 and so on) were
+measured before that work; 22 of their rows were removed by both. Where the
+two overlapped the Stage 3 ruling stands: `io/windows_process_text` is
+std-io-sffi (Q2), not sosix-base, so sosix-base is 11 leaves. Compiler/app:
+279 back edges and 119 upward imports, row-identical; deps 1041 -> 1024
+(1042 -> 1025 on `28410f8781a`; release's own `app-test` rows from
+`capture_receipt_driver` are not baselined here). The
+moved notebook and tag_query files bound their byte scans with `byte_len()`
+(the text-len baselines are shrink-only, so their five rows could not follow
+the files), and `notebook` joins the Stage 2 build-input app dirs. The 17 rows
+left: 6 are D13 S4 (held); 5 import `io_runtime` (`font_registry_io`,
+`tls/certificate`, `rt_hal/dual_run_ledger`, `sffi/system`,
+`composition/provider_publication_owner_v1`; owned by the io_runtime lane);
+2 import `io/file_ops` from below (`font_registry_io`, `sffi/package`); 4 are
+skia (`font_renderer` 3, `image_decode` -> `svg_render`).
 
 **Moves follow-ups (2026-12-10).** `app/dap/nogc_sync_mut/dap_comm_adapter`
 is deleted: after `baremetal/mod` dropped its unused import nothing imports the

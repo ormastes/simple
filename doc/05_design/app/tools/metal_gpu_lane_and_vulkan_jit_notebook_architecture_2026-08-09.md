@@ -205,9 +205,9 @@ FFI/session/dispatch plumbing (which has no dependency on it) and stub
 `run_program` the same honest way CUDA currently does — a clear `Blocked`
 diagnostic citing this design doc, not a silent no-op or a fixed demo kernel.
 
-`src/lib/nogc_sync_mut/notebook/metal_exec.spl`: new `MetalExec`/
+`src/app/notebook/nogc_sync_mut/metal_exec.spl`: new `MetalExec`/
 `MetalExecFactory` implementing the `NotebookExecutor` trait
-(`src/lib/nogc_sync_mut/notebook/executor.spl`), mode_spec parsing via the
+(`src/app/notebook/nogc_sync_mut/executor.spl`), mode_spec parsing via the
 existing `extract_base_runtime`/`extract_gpu_submode` helpers
 (`std.test_runner.test_executor_composite_parse`), following `vulkan_exec.spl`'s
 per-launch-only shape (§2) — both `interpreter(remote(metal(...)))` and
