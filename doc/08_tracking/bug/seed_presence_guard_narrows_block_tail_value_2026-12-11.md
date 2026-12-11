@@ -123,3 +123,10 @@ and `presence_guard_typed_payload_slots_still_receive_the_payload`; the
   the `P?` view, not a form chosen from the parameter type.
 - The four concat call sites converted to push loops in `7d5de1eb5ee`
   (PR #15964) were left as they are.
+
+- Still open (review of the value-use fix, 2026-12-11): an Option PARAMETER narrowed
+  and returned through an `-> P` if/else, `fn h(l: P?, d: P) -> P: if l.?: l else: d`,
+  returns garbage on BOTH the baseline and the fixed seed (stmt_lowering.rs:105,134).
+  Named and method-call arguments keep the `P?` view (expr/calls.rs:1121 retargets
+  only all-positional calls). Trait-payload narrowing is untested. Native AOT of the
+  view (raw payload typed `P?`) is unverified; JIT matches baseline on 26 probes.
