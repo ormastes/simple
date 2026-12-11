@@ -508,6 +508,25 @@ fn tail_if_statement_merge_slot_is_f64_when_float_and_int_arms_mix() {
     assert!(has_int_to_float_cast, "the integer arm must be converted to f64 before the merge store");
 }
 
+/// Bug: doc/08_tracking/bug/cranelift_f32_enum_payload_zero_2026-12-10.md
+/// A tail `match` over an `f32` payload with an unsuffixed float literal (`0.5`,
+/// typed `F64`) merges its arms as `F64` and widens the `F32` binding before the
+/// merge store, instead of falling back to an `I64` slot that zeroes both arms.
+#[test]
+fn tail_match_merge_slot_widens_f32_payload_and_f64_literal_to_f64() {
+    let mir = compile_to_mir(
+        "enum E:\n    A(f32)\n    B\nfn pay(e: E) -> f32:\n    match e:\n        E.A(v): v\n        E.B: 0.5\n",
+    )
+    .unwrap();
+    let func = mir.functions.iter().find(|f| f.name == "pay").expect("pay fn");
+
+    assert_eq!(if_merge_local_ty(func), Some(TypeId::F64), "f32+f64 arms must merge as f64");
+    let has_f32_to_f64_cast = func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| {
+        matches!(i, crate::mir::MirInst::Cast { to_ty: TypeId::F64, from_ty: TypeId::F32, .. })
+    });
+    assert!(has_f32_to_f64_cast, "the f32 arm must be widened to f64 before the merge store");
+}
+
 #[test]
 fn or_suspend_keeps_eager_unconditional_evaluation() {
     let mir =

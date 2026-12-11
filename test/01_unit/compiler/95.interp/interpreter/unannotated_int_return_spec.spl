@@ -1,0 +1,64 @@
+# Bug: BUG-INTERP-UNANNOTATED-RETURN-INT-RESULT-NIL-20261209
+# doc/08_tracking/bug/interp_unannotated_return_int_result_nil_2026-12-09.md
+#
+# `doc/07_guide/language/type_system.md` § Function Return Inference: a function
+# without a return annotation infers its return type from its tail expression.
+# The interpreter previously returned nil for int tail values while returning
+# text values. Verified fixed on release/1.0.0 (15adcb8142f).
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{write_file, file_exists, env_get, env_set_process}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.process_ops.{process_run_timeout}
+
+fn binary() -> text:
+    val env_bin = env_get("SIMPLE_BINARY") ?? ""
+    if env_bin != "": return env_bin
+    if file_exists("bin/simple.exe"): "bin/simple.exe" else: "bin/simple"
+
+fn run_src(tag: text, src: text, mode: text) -> (text, i64):
+    val file = get_temp_dir().replace("\\", "/") + "/unannotated_int_ret_" + tag + ".spl"
+    val _w = write_file(file, src)
+    val _e = env_set_process("SIMPLE_EXECUTION_MODE", mode)
+    val (out, err, rc) = process_run_timeout(binary(), [file], 300000)
+    val _r = env_set_process("SIMPLE_EXECUTION_MODE", "")
+    (out + err, rc)
+
+fn dbl(x: i64):
+    x * 2
+
+fn idt(x: i64):
+    x
+
+fn f(k):
+    k
+
+val PROBE = "fn dbl(x: i64):\n" +
+    "    x * 2\n" +
+    "fn idt(x: i64):\n" +
+    "    x\n" +
+    "fn f(k):\n" +
+    "    k\n" +
+    "fn main():\n" +
+    "    print \"dbl={dbl(4)} idt={idt(8)} f={f(8)} ftext={f(\"s\")}\"\n" +
+    "main()\n"
+
+describe "unannotated function return inference":
+    it "returns int tail values and text tail values":
+        # @req REQ-SSPEC-UNIT
+        step("returns int tail values and text tail values")
+        expect(dbl(4)).to_equal(8)
+        expect(idt(8)).to_equal(8)
+        expect(f(8)).to_equal(8)
+        expect(f("s")).to_equal("s")
+
+describe "interpreter and JIT agree on unannotated int returns":
+    it "prints identical output under both execution modes":
+        # @req REQ-SSPEC-UNIT
+        step("prints identical output under both execution modes")
+        val (oi, rci) = run_src("p", PROBE, "interpreter")
+        val (oj, rcj) = run_src("p", PROBE, "jit")
+        expect(rci).to_equal(0)
+        expect(rcj).to_equal(0)
+        expect(oi.contains("dbl=8 idt=8 f=8 ftext=s")).to_equal(true)
+        expect(oi).to_equal(oj)
