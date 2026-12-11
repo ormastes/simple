@@ -524,10 +524,10 @@ manifest under `unit_manifests/`, and it LISTS its own files: under the
 activation guards, once any unit lists a `src/lib` source, a row no listed
 unit claims fails the build as UNOWNED, so nested-manifest subtraction alone
 does not give the umbrella its facades.
-`library_unit_std_manifests_spec` pins the plan (54 units, no cycle, and the
+`library_unit_std_manifests_spec` pins the plan (53 units, no cycle, and the
 activated umbrella over all 53 in memory, with its facades listed) and a
 census: every `src/lib` `.spl` row is claimed by exactly one listed unit, the
-umbrella included, and the umbrella's list is exactly what the 54 units leave.
+umbrella included, and the umbrella's list is exactly what the 53 units leave.
 
 No build reads them yet: `src/lib/simple.sdn` does not depend on them, so no
 closure walk reaches them and the import admission stays inactive. Their
@@ -913,7 +913,7 @@ import-free leaf `nogc_sync_mut/hash_prim` (unit `core`, grant
 rows into `rt_prims` are accepted residual: `i18n/bundle` (env read) and
 `core/decorators` (monotonic clock) are core files that read the runtime.
 The map adds `order simple-std` as the last order line: the umbrella
-unit of §6 Stage 1 that depends on all 54, holding the 9 tier-root
+unit of §6 Stage 1 that depends on all 53, holding the 9 tier-root
 `<tier>/__init__.spl` facades. `<tier>/dual_fs` (the dual-run
 effect-comparison harness over `spec/dual_run`) goes to `spec`, `<tier>/atom`
 and `<tier>/ref` to `rt-base`, and the 20-line root `io_runtime.spl` facade to
