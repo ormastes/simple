@@ -81,6 +81,17 @@ pub(super) struct FunctionContext {
     /// result may match a declared unsized array by its tail type alone
     /// (`closure_literal_result_fits`).
     pub fn_locals_literal_tail_only: std::collections::HashSet<usize>,
+    /// Explicit early-`return` expression types collected from a lambda closure's
+    /// body, keyed by local slot (propagated across local aliases and
+    /// reassignments). Every fn-typed slot (call argument, annotated binding,
+    /// assignment, struct field, function return, `if`/`match` join) judges all
+    /// recorded early returns against the slot's declared result type.
+    pub fn_local_early_returns: HashMap<usize, Vec<TypeId>>,
+    /// Active lambda-body return expectation when lowering inside a lambda:
+    /// - `None`: directly inside the enclosing function (`return` uses `return_type`).
+    /// - `Some(None)`: inside a lambda with no contextual `fn(...) -> R` slot.
+    /// - `Some(Some(ret))`: inside a lambda whose contextual slot expects `ret`.
+    pub lambda_return_expected: Option<Option<TypeId>>,
     /// Immutable locals bound directly to an `x.?` exists-check (`val e = f().?`).
     /// They keep the 2026-11-09 nil-safe `.? == true/false` comparison, which
     /// the Optional-vs-bare E1003 rule exempts.
@@ -108,6 +119,8 @@ impl FunctionContext {
             fn_local_resolved_sigs: HashMap::new(),
             fn_local_origins: HashMap::new(),
             fn_locals_literal_tail_only: std::collections::HashSet::new(),
+            fn_local_early_returns: HashMap::new(),
+            lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
         }
     }
@@ -133,6 +146,8 @@ impl FunctionContext {
             fn_local_resolved_sigs: HashMap::new(),
             fn_local_origins: HashMap::new(),
             fn_locals_literal_tail_only: std::collections::HashSet::new(),
+            fn_local_early_returns: HashMap::new(),
+            lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
         }
     }

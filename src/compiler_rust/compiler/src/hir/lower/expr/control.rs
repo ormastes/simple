@@ -18,18 +18,30 @@ const JOIN_FLOAT: u8 = 2;
 /// it shares a slot only with a function of the same signature (todo 1110).
 const JOIN_FN: u8 = 6;
 
+fn hir_stmts_definitely_returns(stmts: &[HirStmt]) -> bool {
+    match stmts.last() {
+        Some(HirStmt::Return(_)) => true,
+        Some(HirStmt::Expr(inner)) => hir_expr_definitely_returns(inner),
+        Some(HirStmt::If {
+            then_block,
+            else_block: Some(else_block),
+            ..
+        }) => hir_stmts_definitely_returns(then_block) && hir_stmts_definitely_returns(else_block),
+        _ => false,
+    }
+}
+
 fn hir_expr_definitely_returns(expr: &HirExpr) -> bool {
     match &expr.kind {
-        HirExprKind::Block(stmts) => match stmts.last() {
-            Some(HirStmt::Return(_)) => true,
-            Some(HirStmt::Expr(inner)) => hir_expr_definitely_returns(inner),
-            _ => false,
-        },
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            hir_stmts_definitely_returns(stmts)
+        }
         HirExprKind::If {
             then_branch,
             else_branch: Some(else_branch),
             ..
         } => hir_expr_definitely_returns(then_branch) && hir_expr_definitely_returns(else_branch),
+        HirExprKind::LetIn { body, .. } => hir_expr_definitely_returns(body),
         _ => false,
     }
 }
@@ -512,6 +524,35 @@ impl Lowerer {
         self.unify_fn_types(x, y)
     }
 
+    /// Read-only counterpart to `unify_fn_types`: whether two function types
+    /// unify without registering a new type in the module registry.
+    pub(crate) fn fn_types_unify(&self, a: TypeId, b: TypeId) -> bool {
+        if a == b {
+            return true;
+        }
+        let (Some(HirType::Function { params: pa, ret: ra }), Some(HirType::Function { params: pb, ret: rb })) =
+            (self.module.types.get(a), self.module.types.get(b))
+        else {
+            return false;
+        };
+        if pa.len() != pb.len() {
+            return false;
+        }
+        pa.iter().zip(pb.iter()).all(|(&x, &y)| self.fn_positions_unify(x, y))
+            && self.fn_positions_unify(*ra, *rb)
+    }
+
+    fn fn_positions_unify(&self, x: TypeId, y: TypeId) -> bool {
+        if self.fn_position_is_open(x) || self.fn_position_is_open(y) {
+            return true;
+        }
+        let mut visited = std::collections::HashSet::new();
+        if self.hir_types_structurally_equal(x, y, &mut visited, 0) {
+            return true;
+        }
+        self.fn_types_unify(x, y)
+    }
+
     /// A function type position an unannotated lambda left open (see
     /// `unify_fn_types`).
     fn fn_position_is_open(&self, t: TypeId) -> bool {
@@ -569,14 +610,204 @@ impl Lowerer {
         }
     }
 
+    /// Collect the type of every explicit `return` statement inside a lambda
+    /// body, stopping at nested callable/actor/generator/future boundaries so
+    /// an inner lambda's own `return` never leaks into an outer lambda's
+    /// return-type set. `return` with no expression records `TypeId::NIL`.
+    pub(crate) fn collect_lambda_early_return_types(body: &HirExpr) -> Vec<TypeId> {
+        fn push_unique(out: &mut Vec<TypeId>, ty: TypeId) {
+            if !out.contains(&ty) {
+                out.push(ty);
+            }
+        }
+        fn walk_expr(expr: &HirExpr, out: &mut Vec<TypeId>) {
+            match &expr.kind {
+                // Nested callable/concurrency boundaries own their own returns.
+                HirExprKind::Lambda { .. }
+                | HirExprKind::ActorSpawn { .. }
+                | HirExprKind::GeneratorCreate { .. }
+                | HirExprKind::FutureCreate { .. } => {}
+
+                HirExprKind::Integer(_)
+                | HirExprKind::Float(_)
+                | HirExprKind::String(_)
+                | HirExprKind::Bool(_)
+                | HirExprKind::Nil
+                | HirExprKind::Local(_)
+                | HirExprKind::Global(_)
+                | HirExprKind::ConstGeneric(_)
+                | HirExprKind::ContractResult => {}
+
+                HirExprKind::Unary { operand, .. } => walk_expr(operand, out),
+                HirExprKind::FieldAccess { receiver, .. } => walk_expr(receiver, out),
+                HirExprKind::Ref(e)
+                | HirExprKind::Deref(e)
+                | HirExprKind::PointerNew { value: e, .. }
+                | HirExprKind::Cast { expr: e, .. }
+                | HirExprKind::Yield(e)
+                | HirExprKind::Await(e)
+                | HirExprKind::ContractOld(e)
+                | HirExprKind::NeighborAccess { array: e, .. } => walk_expr(e, out),
+
+                HirExprKind::Binary { left, right, .. } => {
+                    walk_expr(left, out);
+                    walk_expr(right, out);
+                }
+                HirExprKind::Index { receiver, index } => {
+                    walk_expr(receiver, out);
+                    walk_expr(index, out);
+                }
+                HirExprKind::ArrayRepeat { value, count } => {
+                    walk_expr(value, out);
+                    walk_expr(count, out);
+                }
+                HirExprKind::LetIn { value, body, .. } => {
+                    walk_expr(value, out);
+                    walk_expr(body, out);
+                }
+
+                HirExprKind::Call { func, args } => {
+                    walk_expr(func, out);
+                    for arg in args {
+                        walk_expr(arg, out);
+                    }
+                }
+                HirExprKind::MethodCall { receiver, args, .. } => {
+                    walk_expr(receiver, out);
+                    for arg in args {
+                        walk_expr(arg, out);
+                    }
+                }
+                HirExprKind::TypeParamStaticCall { args, .. }
+                | HirExprKind::BuiltinCall { args, .. }
+                | HirExprKind::GpuIntrinsic { args, .. } => {
+                    for arg in args {
+                        walk_expr(arg, out);
+                    }
+                }
+                HirExprKind::Tuple(items) | HirExprKind::Array(items) | HirExprKind::VecLiteral(items) => {
+                    for item in items {
+                        walk_expr(item, out);
+                    }
+                }
+                HirExprKind::StructInit { fields, .. } => {
+                    for field in fields {
+                        walk_expr(field, out);
+                    }
+                }
+                HirExprKind::Dict(pairs) => {
+                    for (k, v) in pairs {
+                        walk_expr(k, out);
+                        walk_expr(v, out);
+                    }
+                }
+
+                HirExprKind::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                } => {
+                    walk_expr(condition, out);
+                    walk_expr(then_branch, out);
+                    if let Some(eb) = else_branch {
+                        walk_expr(eb, out);
+                    }
+                }
+                HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                    walk_stmts(stmts, out);
+                }
+            }
+        }
+        fn walk_stmts(stmts: &[HirStmt], out: &mut Vec<TypeId>) {
+            for stmt in stmts {
+                match stmt {
+                    HirStmt::Return(Some(e)) => {
+                        push_unique(out, e.ty);
+                        walk_expr(e, out);
+                    }
+                    HirStmt::Return(None) => {
+                        push_unique(out, TypeId::NIL);
+                    }
+                    HirStmt::Let { value: Some(e), .. } | HirStmt::Expr(e) => walk_expr(e, out),
+                    HirStmt::Let { value: None, .. } => {}
+                    HirStmt::Assign { target, value } => {
+                        walk_expr(target, out);
+                        walk_expr(value, out);
+                    }
+                    HirStmt::If {
+                        condition,
+                        then_block,
+                        else_block,
+                        ..
+                    } => {
+                        walk_expr(condition, out);
+                        walk_stmts(then_block, out);
+                        if let Some(eb) = else_block {
+                            walk_stmts(eb, out);
+                        }
+                    }
+                    HirStmt::While { condition, body, .. } => {
+                        walk_expr(condition, out);
+                        walk_stmts(body, out);
+                    }
+                    HirStmt::For { iterable, body, .. } => {
+                        walk_expr(iterable, out);
+                        walk_stmts(body, out);
+                    }
+                    HirStmt::Loop { body, .. } | HirStmt::Defer { body } => walk_stmts(body, out),
+                    HirStmt::Assert { condition, .. }
+                    | HirStmt::Assume { condition, .. }
+                    | HirStmt::Admit { condition, .. } => walk_expr(condition, out),
+                    HirStmt::Break
+                    | HirStmt::Continue
+                    | HirStmt::ProofHint { .. }
+                    | HirStmt::Calc { .. }
+                    | HirStmt::InlineAsm { .. } => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk_expr(body, &mut out);
+        out
+    }
+
+    /// All explicit early-`return` expression types of closure value `e` (same
+    /// shapes as `lambda_closure_signature`, plus any local carrying recorded
+    /// closure early returns).
+    pub(crate) fn closure_early_return_types(&self, e: &HirExpr, ctx: &FunctionContext) -> Vec<TypeId> {
+        match &e.kind {
+            HirExprKind::Lambda { body, .. } => Self::collect_lambda_early_return_types(body),
+            HirExprKind::Local(index) => ctx
+                .fn_local_early_returns
+                .get(index)
+                .or_else(|| ctx.fn_local_early_returns.get(&ctx.canonical_fn_local(*index)))
+                .cloned()
+                .unwrap_or_default(),
+            HirExprKind::Block(stmts) => match stmts.last() {
+                Some(HirStmt::Expr(tail)) => self.closure_early_return_types(tail, ctx),
+                _ => Vec::new(),
+            },
+            HirExprKind::LetIn { body, .. } => self.closure_early_return_types(body, ctx),
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => {
+                let mut out = self.closure_early_return_types(then_branch, ctx);
+                for ty in self.closure_early_return_types(else_branch, ctx) {
+                    if !out.contains(&ty) {
+                        out.push(ty);
+                    }
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether the closure value `e` (same shapes as
     /// `lambda_closure_signature`) produces its result only at its tail: no
-    /// explicit or implied early `return` anywhere in the lambda body. The
-    /// lambda's type records the TAIL type alone, so `\\x: if c: return [1]`
-    /// followed by a `[]` tail is typed `[i32; 0]` and must not be read as a
-    /// `[text]` producer. Found on the lowered body's debug form, which
-    /// names every return-bearing node (`Return(..)`) however it is nested;
-    /// a body that merely mentions that text is refused too.
+    /// explicit or implied early `return` anywhere in the lambda body.
     pub(crate) fn closure_result_is_tail_only(&self, e: &HirExpr, ctx: &FunctionContext) -> bool {
         match &e.kind {
             HirExprKind::Lambda { body, .. } => !format!("{body:?}").contains("Return("),
@@ -592,9 +823,137 @@ impl Lowerer {
                 then_branch,
                 else_branch: Some(else_branch),
                 ..
-            } => self.closure_result_is_tail_only(then_branch, ctx) && self.closure_result_is_tail_only(else_branch, ctx),
+            } => self.closure_result_is_tail_only(then_branch, ctx)
+                && self.closure_result_is_tail_only(else_branch, ctx),
             _ => false,
         }
+    }
+
+    /// Whether an explicit early `return` of type `ret_ty` inside a lambda
+    /// closure fits the declared fn-slot result type `slot_ret`.
+    pub(crate) fn lambda_early_return_fits(&self, slot_ret: TypeId, ret_ty: TypeId) -> bool {
+        if slot_ret == TypeId::VOID || self.fn_position_is_open(slot_ret) || self.fn_position_is_open(ret_ty) {
+            return true;
+        }
+        if self.literal_result_fits(slot_ret, ret_ty) {
+            return true;
+        }
+        if self.fn_types_unify(slot_ret, ret_ty) {
+            return true;
+        }
+        if ret_ty == TypeId::NIL {
+            return matches!(
+                self.module.types.get(slot_ret),
+                Some(HirType::Nil | HirType::Pointer { kind: PointerKind::Shared, .. })
+            ) || matches!(self.module.types.get(slot_ret), Some(HirType::Enum { name, .. }) if name == "Option");
+        }
+        match (self.module.types.get(slot_ret), self.module.types.get(ret_ty)) {
+            (
+                Some(HirType::Pointer {
+                    kind: PointerKind::Shared,
+                    capability: ast::ReferenceCapability::Shared,
+                    inner,
+                }),
+                _,
+            ) => {
+                let inner = *inner;
+                if let Some(payload) = self.option_enum_payload(ret_ty) {
+                    if self.lambda_early_return_fits(inner, payload) {
+                        return true;
+                    }
+                }
+                if self.lambda_early_return_fits(inner, ret_ty) {
+                    return true;
+                }
+            }
+            (Some(HirType::Enum { name, .. }), _) if name == "Option" => {
+                if let Some(slot_payload) = self.option_enum_payload(slot_ret) {
+                    if let Some(ret_payload) = self.option_enum_payload(ret_ty) {
+                        if self.lambda_early_return_fits(slot_payload, ret_payload) {
+                            return true;
+                        }
+                    }
+                    if let Some(HirType::Pointer {
+                        kind: PointerKind::Shared,
+                        inner,
+                        ..
+                    }) = self.module.types.get(ret_ty)
+                    {
+                        if self.lambda_early_return_fits(slot_payload, *inner) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// First early-return type of a closure that disagrees with `slot_ret`, or
+    /// `None` when every early return fits (or `slot_ret` is `VOID`/open).
+    pub(crate) fn first_mismatched_lambda_early_return(
+        &self,
+        slot_ret: TypeId,
+        early_returns: &[TypeId],
+    ) -> Option<TypeId> {
+        if slot_ret == TypeId::VOID || self.fn_position_is_open(slot_ret) {
+            return None;
+        }
+        early_returns
+            .iter()
+            .copied()
+            .find(|&ret_ty| !self.lambda_early_return_fits(slot_ret, ret_ty))
+    }
+
+    /// Reject an incompatible explicit `return` inside a lambda whose
+    /// contextual `fn(...) -> expected_ret` slot type is already known.
+    pub(crate) fn reject_lambda_early_return_mismatch(
+        &self,
+        expected_ret: TypeId,
+        found_ty: TypeId,
+        line: Option<usize>,
+    ) -> LowerResult<()> {
+        if self.lambda_early_return_fits(expected_ret, found_ty) {
+            return Ok(());
+        }
+        let loc = match line {
+            Some(line) => format!(" ({}, return at line {line})", self.body_diagnostic_file()),
+            None => String::new(),
+        };
+        Err(LowerError::Unsupported(format!(
+            "{LOWERING_TYPE_ERROR_TAG} type mismatch: lambda early `return` has type `{}` (expected `{}`); \
+             a function value keeps one signature{loc}",
+            self.signature_type_name(found_ty),
+            self.signature_type_name(expected_ret),
+        )))
+    }
+
+    /// Reject a closure carrying an incompatible early `return` when it flows
+    /// into a `fn(...) -> slot_ret` slot (annotated binding, assignment,
+    /// struct field, function return, or `if`/`match` arm join).
+    pub(crate) fn reject_closure_early_return_mismatch(
+        &self,
+        slot_ty: TypeId,
+        value: &HirExpr,
+        slot: &str,
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        let Some(HirType::Function { ret: slot_ret, .. }) = self.module.types.get(slot_ty) else {
+            return Ok(());
+        };
+        let slot_ret = *slot_ret;
+        let early_returns = self.closure_early_return_types(value, ctx);
+        if let Some(bad_ret) = self.first_mismatched_lambda_early_return(slot_ret, &early_returns) {
+            return Err(LowerError::Unsupported(format!(
+                "{LOWERING_TYPE_ERROR_TAG} type mismatch: {slot} is declared `{}` but receives a closure whose early `return` has type `{}` (expected `{}`); \
+                 a function value keeps one signature",
+                self.signature_type_name(slot_ty),
+                self.signature_type_name(bad_ret),
+                self.signature_type_name(slot_ret),
+            )));
+        }
+        Ok(())
     }
 
     /// A function type whose result holds a sized array (an array literal)
@@ -819,6 +1178,8 @@ impl Lowerer {
         };
         let fn_mismatch = (a == JOIN_FN || b == JOIN_FN) && fn_join.is_none();
         if let Some(joined) = fn_join {
+            self.reject_closure_early_return_mismatch(joined, then_arm, labels.0, ctx)?;
+            self.reject_closure_early_return_mismatch(joined, else_arm, labels.1, ctx)?;
             *ty = joined;
         }
         let disagree = fn_mismatch
@@ -1167,12 +1528,34 @@ impl Lowerer {
             _ => None,
         });
         let prev_expected = std::mem::replace(&mut self.expected_target_type, lambda_body_expected);
+        let prev_lambda_return_expected = std::mem::replace(&mut ctx.lambda_return_expected, Some(lambda_body_expected));
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
         let body_result = self.lower_expr(body, ctx);
         Self::leave_lambda_unit_scope(unit_scope, ctx);
+        ctx.lambda_return_expected = prev_lambda_return_expected;
         self.expected_target_type = prev_expected;
         let body_hir = Box::new(body_result?);
-        let body_ty = body_hir.ty;
+        let mut body_ty = body_hir.ty;
+        // When every control-flow path through the lambda body terminates in an
+        // explicit `return` (e.g., `if x > 0: return a else: return b`),
+        // `lower_do_block` leaves the fall-through type at `NIL` even though
+        // control never reaches the end. Derive the lambda's result type from
+        // its early returns: the shared type when they agree, or `ANY` so every
+        // fn-typed slot judges each early return individually.
+        if body_ty == TypeId::NIL && hir_expr_definitely_returns(&body_hir) {
+            let early_returns = Self::collect_lambda_early_return_types(&body_hir);
+            if !early_returns.is_empty() {
+                let first = early_returns[0];
+                if early_returns.iter().all(|&t| {
+                    let mut visited = std::collections::HashSet::new();
+                    self.hir_types_structurally_equal(first, t, &mut visited, 0)
+                }) {
+                    body_ty = first;
+                } else {
+                    body_ty = TypeId::ANY;
+                }
+            }
+        }
 
         // Restore the name mapping; lambda-local variables must not leak to
         // the outer function by name. Their SLOTS stay in the table, so every
@@ -3864,14 +4247,7 @@ impl Lowerer {
                 // `ty` still reports the returned expression's type (not NIL)
                 // so callers that read the arm's type (e.g. the overall match
                 // expression's inferred type) see the same type as before.
-                let (value, ty) = match &ret_stmt.value {
-                    Some(expr) => {
-                        let lowered = self.lower_expr(expr, ctx)?;
-                        let ty = lowered.ty;
-                        (Some(lowered), ty)
-                    }
-                    None => (None, TypeId::NIL),
-                };
+                let (value, ty) = self.lower_return_stmt_in_expr_context(ret_stmt, ctx)?;
                 return Ok(HirExpr {
                     kind: HirExprKind::Block(vec![crate::hir::HirStmt::Return(value)]),
                     ty,
@@ -3954,14 +4330,7 @@ impl Lowerer {
                     // into an actual block `Terminator::Return`), not a plain
                     // `HirStmt::Expr` that the enclosing if-chain just treats as
                     // this block's tail value and falls through past.
-                    let (value, ty) = match &ret_stmt.value {
-                        Some(expr) => {
-                            let lowered = self.lower_expr(expr, ctx)?;
-                            let ty = lowered.ty;
-                            (Some(lowered), ty)
-                        }
-                        None => (None, TypeId::NIL),
-                    };
+                    let (value, ty) = self.lower_return_stmt_in_expr_context(ret_stmt, ctx)?;
                     result_ty = ty;
                     block_stmts.push(crate::hir::HirStmt::Return(value));
                 }
@@ -3973,6 +4342,50 @@ impl Lowerer {
             kind: HirExprKind::Block(block_stmts),
             ty: result_ty,
         })
+    }
+
+    /// Lower a `return` statement appearing directly inside an expression
+    /// context (`lower_match_arm_body` or `lower_do_block`). When inside a
+    /// lambda with a known contextual `fn(...) -> R` slot, propagate `R` into
+    /// the returned expression and immediately reject incompatible early
+    /// returns with E1003.
+    fn lower_return_stmt_in_expr_context(
+        &mut self,
+        ret_stmt: &ast::ReturnStmt,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<(Option<HirExpr>, TypeId)> {
+        if let Some(lambda_expected) = ctx.lambda_return_expected {
+            let (value, ty) = match &ret_stmt.value {
+                Some(expr) => {
+                    let prev_expected = std::mem::replace(
+                        &mut self.expected_target_type,
+                        lambda_expected.filter(|ty| *ty != TypeId::ANY && *ty != TypeId::VOID),
+                    );
+                    let res = if lambda_expected == Some(TypeId::BOOL) && matches!(expr, Expr::ExistsCheck(_)) {
+                        self.lower_condition(expr, ctx)
+                    } else {
+                        self.lower_expr(expr, ctx)
+                    };
+                    self.expected_target_type = prev_expected;
+                    let lowered = res?;
+                    let ty = lowered.ty;
+                    (Some(lowered), ty)
+                }
+                None => (None, TypeId::NIL),
+            };
+            if let Some(expected_ret) = lambda_expected {
+                self.reject_lambda_early_return_mismatch(expected_ret, ty, Some(ret_stmt.span.line))?;
+            }
+            return Ok((value, ty));
+        }
+        match &ret_stmt.value {
+            Some(expr) => {
+                let lowered = self.lower_expr(expr, ctx)?;
+                let ty = lowered.ty;
+                Ok((Some(lowered), ty))
+            }
+            None => Ok((None, TypeId::NIL)),
+        }
     }
 
     /// Desugar a list comprehension `[expr for pat in iterable if cond]` into a

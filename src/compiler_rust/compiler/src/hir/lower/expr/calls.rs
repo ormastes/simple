@@ -477,7 +477,7 @@ impl Lowerer {
     ///   the elements fit.
     /// `[i64; 1]` into `[text]`, `f64` into `i64`, another arity, another
     /// length and an unsized value into a sized slot stay a mismatch.
-    fn literal_result_fits(&self, slot: TypeId, value: TypeId) -> bool {
+    pub(crate) fn literal_result_fits(&self, slot: TypeId, value: TypeId) -> bool {
         let mut visited = std::collections::HashSet::new();
         if self.hir_types_structurally_equal(slot, value, &mut visited, 0) {
             return true;
@@ -501,9 +501,11 @@ impl Lowerer {
     /// A lambda closure whose parameters unify with the slot's and whose
     /// body result differs from the declared result only by array literals
     /// (`literal_result_fits`). Closures only: a named function keeps the
-    /// result type it was compiled with. The caller has established that
-    /// the body returns at its tail only (`closure_result_is_tail_only`).
-    pub(in crate::hir::lower) fn closure_literal_result_fits(&mut self, slot_ty: TypeId, value_ty: TypeId) -> bool {
+    /// result type it was compiled with. Callers also establish tail-only
+    /// closure results (`closure_result_is_tail_only`) and judge every explicit
+    /// early `return` in the closure body against the slot's result
+    /// (`first_mismatched_lambda_early_return`).
+    pub(crate) fn closure_literal_result_fits(&mut self, slot_ty: TypeId, value_ty: TypeId) -> bool {
         let (Some(HirType::Function { ret: slot_ret, .. }), Some(HirType::Function { ret: value_ret, .. })) =
             (self.module.types.get(slot_ty).cloned(), self.module.types.get(value_ty).cloned())
         else {
@@ -590,6 +592,21 @@ impl Lowerer {
                 else {
                     continue;
                 };
+                // Every explicit early `return` inside a lambda closure must
+                // fit the slot's declared result type, even when the lambda's
+                // tail expression matches (or is VOID/NIL).
+                let early_returns = self.closure_early_return_types(arg, ctx);
+                if let Some(bad_ret) = self.first_mismatched_lambda_early_return(slot_ret, &early_returns) {
+                    return Err(LowerError::Unsupported(format!(
+                        "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed a closure whose early `return` has type `{}` (expected `{}`); \
+                         a function value keeps one signature",
+                        crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                        i + 1,
+                        self.signature_type_name(slot_ty),
+                        self.signature_type_name(bad_ret),
+                        self.signature_type_name(slot_ret),
+                    )));
+                }
                 // A function with no annotated result is judged by the result
                 // its body produces (now, or once that body is lowered); a
                 // no-return slot discards any result; a VOID result of unknown
@@ -635,12 +652,11 @@ impl Lowerer {
                     continue;
                 }
                 // An array literal in the closure's result (`[]`, `["a"]`) against
-                // the declared unsized array, for a body with no early `return`
-                // (the closure's type is its TAIL type only); the closure local is bound to
+                // the declared unsized array (early `return` paths were already
+                // verified against `slot_ret` above); the closure local is bound to
                 // the declared signature from here on, as on any other match.
                 if !params_only
                     && closure_sig.is_some()
-                    && self.closure_result_is_tail_only(arg, ctx)
                     && self.closure_literal_result_fits(slot_ty, value_ty)
                 {
                     if let HirExprKind::Local(source) = &arg.kind {

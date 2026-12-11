@@ -992,6 +992,7 @@ impl Lowerer {
                         self.reject_callable_for_enum_slot(ty, v, &slot)?;
                         self.reject_float_join_for_int_slot(ty, v, &slot)?;
                         self.reject_array_element_mismatch_at(ty, v, &slot, let_stmt.span.line)?;
+                        self.reject_closure_early_return_mismatch(ty, v, &slot, ctx)?;
                     }
                 }
 
@@ -1171,6 +1172,17 @@ impl Lowerer {
                     self.bind_uninferred_local(local_index, value.as_ref(), ctx);
                 }
                 ctx.locals[local_index].trait_dispatch_owner = trait_dispatch_owner;
+                // Record closure early-return types on every local bound to a
+                // closure (immutable or mutable), propagating through aliases
+                // so later fn-slot writes and call-argument checks judge every
+                // early `return` against the slot's declared result type.
+                if let Some(early_returns) = value
+                    .as_ref()
+                    .map(|v| self.closure_early_return_types(v, ctx))
+                    .filter(|rets| !rets.is_empty())
+                {
+                    ctx.fn_local_early_returns.insert(local_index, early_returns);
+                }
                 // An immutable local bound to a lambda, or to another such
                 // local, is known to hold a lambda closure (todo 1110).
                 if matches!(let_stmt.mutability, ast::Mutability::Immutable) {
@@ -1384,6 +1396,22 @@ impl Lowerer {
                 };
                 self.reject_float_join_for_int_slot(target.ty, &value, "the assignment target")?;
                 self.reject_scalar_into_function_local(&target, &value, ctx)?;
+                // Field/index fn-typed slots also reject closures with
+                // incompatible early returns; local targets are already checked
+                // above and record any reassigned closure's early returns.
+                if !matches!(target.kind, HirExprKind::Local(_)) {
+                    self.reject_closure_early_return_mismatch(target.ty, &value, "the assignment target", ctx)?;
+                } else if let HirExprKind::Local(idx) = target.kind {
+                    let early_returns = self.closure_early_return_types(&value, ctx);
+                    if !early_returns.is_empty() {
+                        let entry = ctx.fn_local_early_returns.entry(idx).or_default();
+                        for ret_ty in early_returns {
+                            if !entry.contains(&ret_ty) {
+                                entry.push(ret_ty);
+                            }
+                        }
+                    }
+                }
                 // An untyped `var w = []` has no declared element type yet:
                 // its default element is not a word-array declaration.
                 let untyped_empty = matches!(target.kind, HirExprKind::Local(i) if self.untyped_empty_array_locals.contains(&i));
@@ -1525,6 +1553,36 @@ impl Lowerer {
             }
 
             Node::Return(ret) => {
+                // Inside a lambda body, `return` returns from the lambda — NOT
+                // the enclosing function. Use `lambda_return_expected` (when a
+                // contextual `fn(...) -> R` slot is known) rather than
+                // `ctx.return_type`, and immediately reject incompatible early
+                // returns with E1003.
+                if let Some(lambda_expected) = ctx.lambda_return_expected {
+                    let value = if let Some(v) = &ret.value {
+                        let prev_expected = std::mem::replace(
+                            &mut self.expected_target_type,
+                            lambda_expected.filter(|ty| *ty != TypeId::ANY && *ty != TypeId::VOID),
+                        );
+                        let expr = if lambda_expected == Some(TypeId::BOOL) && matches!(v, Expr::ExistsCheck(_)) {
+                            self.lower_condition(v, ctx)
+                        } else {
+                            self.lower_expr(v, ctx)
+                        };
+                        self.expected_target_type = prev_expected;
+                        let expr = expr?;
+                        if let Some(expected_ret) = lambda_expected {
+                            self.reject_lambda_early_return_mismatch(expected_ret, expr.ty, Some(ret.span.line))?;
+                        }
+                        Some(expr)
+                    } else {
+                        if let Some(expected_ret) = lambda_expected {
+                            self.reject_lambda_early_return_mismatch(expected_ret, TypeId::NIL, Some(ret.span.line))?;
+                        }
+                        None
+                    };
+                    return Ok(vec![HirStmt::Return(value)]);
+                }
                 let value = if let Some(v) = &ret.value {
                     // `fn has(..) -> bool: return opt.?` is bool-return
                     // position: the declared return type demands the presence
@@ -1548,6 +1606,7 @@ impl Lowerer {
                     // pointed at the wrong file.
                     // seed_lowering_error_names_entry_file_not_defining_module_2026-11-26
                     self.reject_array_element_mismatch(ctx.return_type, &expr, "the return value")
+                        .and_then(|()| self.reject_closure_early_return_mismatch(ctx.return_type, &expr, "the return value", ctx))
                         .and_then(|()| self.validate_declared_return_type(ctx.return_type, expr.ty))
                         .and_then(|()| self.reject_out_of_range_return_literal(ctx.return_type, &expr))
                         .map_err(|error| match error {
@@ -4496,6 +4555,8 @@ impl Lowerer {
             let slot_ty = target.ty;
             let closure_sig = self.lambda_closure_signature(value, ctx);
             let value_ty = closure_sig.unwrap_or(value.ty);
+            let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
+            self.reject_closure_early_return_mismatch(slot_ty, value, &format!("`{name}`"), ctx)?;
             if self.fn_types_equal(slot_ty, value_ty) {
                 return Ok(());
             }
@@ -4526,7 +4587,12 @@ impl Lowerer {
                 }
                 return Ok(());
             }
-            let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
+            if !fills_open && closure_sig.is_some() && self.closure_literal_result_fits(slot_ty, value_ty) {
+                if let HirExprKind::Local(source) = value.kind {
+                    ctx.fn_local_resolved_sigs.insert(source, slot_ty);
+                }
+                return Ok(());
+            }
             let advice = if unifies && fills_open {
                 format!(
                     "the unannotated lambda `{name}` was bound to keeps its open parameter and result types; \
