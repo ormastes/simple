@@ -63,6 +63,7 @@ fake_root="$work/fixture-root"
 mkdir -p "$fake_root/scripts/check/lib" "$fake_root/scripts/resource" "$fake_root/scripts/bootstrap/lib" \
   "$work/home" "$work/tmp" "$work/cache"
 cp "$repo/scripts/bootstrap/lib/stage3-source-policy.shs" "$repo/scripts/bootstrap/lib/tree-rss-policy.shs" \
+  "$repo/scripts/bootstrap/lib/stage3-hir-parallelism.shs" \
   "$fake_root/scripts/bootstrap/lib/"
 BOOTSTRAP_CACHE_FIXTURE_REPO=$repo
 export BOOTSTRAP_CACHE_FIXTURE_REPO
@@ -82,6 +83,7 @@ WATCHDOG
 cat > "$work/producer.shs" <<'PRODUCER'
 #!/bin/sh
 printf 'fw=%s gte=%s\n' "${SIMPLE_FILE_WORKERS-unset}" "${SIMPLE_NATIVE_GO_TO_END-unset}"
+printf 'units=%s stage=%s\n' "${SIMPLE_LIB_UNITS_ACTIVATE-unset}" "${SIMPLE_BOOTSTRAP_STAGE3-unset}"
 PRODUCER
 chmod +x "$work/producer.shs"
 producer_sha=$(bootstrap_cache_hash_file "$work/producer.shs")
@@ -101,7 +103,7 @@ unset SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB SIMPLE_BOOTSTRAP_PROCESS_TREE_RS
   SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND
 # The derived cap travels as CAP:SOURCE:BOUND (bootstrap_tree_rss_stage3_default_cap_attributed)
 # and the owner's receipt records that attribution, not an operator pair.
-run_worker lane '' 27262976:memory-admission:memory-high per-file:fw=0:gte=1 ||
+SIMPLE_LIB_UNITS_ACTIVATE= SIMPLE_BOOTSTRAP_STAGE3=0 run_worker lane '' 27262976:memory-admission:memory-high per-file:fw=0:gte=1 ||
   fail "worker refused derived cap + lane items: $(tail -n 3 "$work/lane.err")"
 checks=$((checks + 1))
 expect 'compiler sees both lane items' 'fw=0 gte=1' "$(grep '^fw=' "$work/lane.log")"
@@ -148,7 +150,7 @@ parent_hash() (
   resume_abi_policy=v1 stage2_admission="$work/receipt.env"
   stage3_requested_route=direct stage3_fallback_route=none stage3_cache="$work/cache"
   progress="$work/progress" phase_profile="$work/profile" memory_snapshot="$work/memory"
-  evidence_run_id=fixture stage3_bootstrap_flag= stage3_whole_program_env= stage3_lib_units_env= stage3_per_file_env=$1
+  evidence_run_id=fixture stage3_bootstrap_flag= stage3_whole_program_env= stage3_lib_units_env=${2:-} stage3_per_file_env=$1
   stage3_streaming_surfaces=0 stage3_mir_interface_hir_env= stage3_mir_shard_count_env= stage3_file_worker_batch_env=
   stage3_mir_sharding_env= stage3_frontend_cache=1
   stage3_mc_env= stage3_cold_init_env= stage3_diagnostic_env= stage3_compiler_ceiling_env=
@@ -169,6 +171,15 @@ worker_hash() {
 }
 expect 'parent hash == worker vector (fw=0 gte=1)' "$(worker_hash "$work/lane.transcript")" \
   "$(parent_hash 'SIMPLE_FILE_WORKERS=0 SIMPLE_NATIVE_GO_TO_END=1')"
+
+# The compiler selects the Stage 3 dynlib path from the explicit stage marker.
+# Exercise env -i with a conflicting ambient marker in both cases.
+expect 'default worker uses its existing environment' 'units=unset stage=unset' "$(grep '^units=' "$work/lane.log")"
+SIMPLE_LIB_UNITS_ACTIVATE=1 SIMPLE_BOOTSTRAP_STAGE3=0 run_worker units '' 27262976 per-file ||
+  fail "activated worker refused: $(tail -n 3 "$work/units.err")"
+expect 'activated compiler sees Stage 3' 'units=1 stage=1' "$(grep '^units=' "$work/units.log")"
+expect 'activated parent hash == actual worker vector' "$(worker_hash "$work/units.transcript")" \
+  "$(parent_hash '' SIMPLE_LIB_UNITS_ACTIVATE=1)"
 
 # --- 4. wiring + single source of truth ------------------------------------
 grep -q 'bootstrap_select_stage3_file_workers "\$root/config/bootstrap.sdn"' "$resume" || fail 'resume ignores config'

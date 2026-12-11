@@ -1150,9 +1150,12 @@ elif [ "$stage3_guard_watch" = linux-proc-memavailable ]; then
   fi
   echo "Stage 3 compiler tree RSS cap: ${stage3_compiler_cap%%:*} KiB (${stage3_compiler_cap_source})"
 fi
+# Activated units need the same Stage 3 selector as the inline build. Bind
+# it to the resume receipt only for that opt-in, alongside the worker vector.
 stage3_args=$(bootstrap_stage3_args_sha256 \
   "RUST_LOG=error" "LIBRARY_PATH=" "SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=absent" \
   "SIMPLE_BOOTSTRAP=$stage3_bootstrap_flag" ${stage3_whole_program_env} ${stage3_lib_units_env} ${stage3_per_file_env} \
+  ${stage3_lib_units_env:+SIMPLE_BOOTSTRAP_STAGE3=1} \
   "SIMPLE_ABI_POLICY=$resume_abi_policy" \
   "SIMPLE_ABI_ADMISSION_RECEIPT=$stage2_admission" \
   "SIMPLE_NO_DEPRECATED_WARNINGS=1" \
