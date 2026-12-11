@@ -437,6 +437,14 @@ int32_t rt_transient_raw_scope_end(void) {
  * is a double free: it prints a diagnostic and exits the process with
  * RT_MEM_HARDEN_DOUBLE_FREE_EXIT (todo 704 -- a silent refusal here hid
  * real double frees that glibc caught without HARDEN).
+ *
+ * A block evicted from the ring is really free()d, so the ring forgets it.
+ * Eviction records the address in a larger freed-address history (addresses
+ * only, no memory retained); a later free of an untracked pointer found there
+ * is reported as a double free of a block that already left the ring
+ * (todo 698). If malloc has since handed that address back out through
+ * rt_alloc, the pointer is live again and its free is indistinguishable from
+ * a legitimate one -- that reuse window is inherent to raw pointers.
  */
 
 #define RT_MEM_HARDEN_POISON_BYTE 0xDE
@@ -454,6 +462,13 @@ typedef struct RtMemQuarantineSlot {
 
 static RtMemQuarantineSlot rt_mem_quarantine[RT_MEM_QUARANTINE_SLOTS];
 static size_t rt_mem_quarantine_write = 0;
+
+/* Freed-address history for blocks evicted from the quarantine ring. Only
+ * written on eviction and only read on an untracked-pointer miss, so HARDEN's
+ * hot path is unchanged and the disabled path never touches it. */
+#define RT_MEM_FREED_HISTORY_SLOTS 4096
+static RtMemQuarantineSlot rt_mem_freed_history[RT_MEM_FREED_HISTORY_SLOTS];
+static size_t rt_mem_freed_history_write = 0;
 
 static int rt_mem_harden_enabled(void) {
     static int cached = -1;
@@ -507,6 +522,20 @@ static void rt_mem_harden_require_tracked(uint8_t* ptr, const char* op) {
     RtMemQuarantineSlot* quarantined = rt_mem_quarantine_find(ptr);
     if (quarantined != NULL) rt_mem_harden_double_free(quarantined);
     if (rt_mem_raw_tracked(ptr)) return;
+    /* Newest-first: the most recent eviction of this address is the one the
+     * second free refers to. */
+    for (size_t n = 0; n < RT_MEM_FREED_HISTORY_SLOTS && n < rt_mem_freed_history_write; n++) {
+        const RtMemQuarantineSlot* h = &rt_mem_freed_history[
+            (rt_mem_freed_history_write - 1 - n) % RT_MEM_FREED_HISTORY_SLOTS];
+        if (h->user_ptr != ptr) continue;
+        fprintf(stderr,
+                "SIMPLE_MEM_HARDEN: double free of block %p (size %zu bytes) in %s; "
+                "first freed %zu free(s) ago and already left the quarantine ring "
+                "(alloc/free sites not tracked)\n",
+                (void*)ptr, h->size, op, rt_mem_quarantine_write - h->seq);
+        fflush(stderr);
+        _Exit(RT_MEM_HARDEN_DOUBLE_FREE_EXIT);
+    }
     fprintf(stderr,
             "SIMPLE_MEM_HARDEN: %s of untracked pointer %p (not a live rt_alloc "
             "block, not in the quarantine ring; alloc/free sites not tracked)\n",
@@ -523,6 +552,8 @@ static void rt_mem_quarantine_push(uint8_t* user_ptr, uint8_t* base_ptr, size_t 
     size_t idx = rt_mem_quarantine_write % RT_MEM_QUARANTINE_SLOTS;
     RtMemQuarantineSlot* slot = &rt_mem_quarantine[idx];
     if (slot->base_ptr != NULL) {
+        rt_mem_freed_history[rt_mem_freed_history_write % RT_MEM_FREED_HISTORY_SLOTS] = *slot;
+        rt_mem_freed_history_write++;
         free(slot->base_ptr);
     }
     slot->user_ptr = user_ptr;
