@@ -1,0 +1,89 @@
+# Purpose: pin the erased `std.spec` matcher boundary for `to_be_none` /
+# `to_be_some` / `to_be_nil` across Optionals, scalars, text, collections,
+# objects, and raw nil, and assert that `any` in `src/lib/nogc_sync_mut/spec.spl`
+# stays confined to `ExpectHelper.value` and the two
+# `@unsafe(capabilities: [type_erasure])` leaf predicates.
+# Bug: doc/08_tracking/bug/seed_to_be_none_lowered_to_nil_compare_2026-12-09.md
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{read_file}
+
+struct BoundaryBox:
+    n: i64
+
+fn _int_opt(n: i64?) -> i64?:
+    n
+
+fn _text_opt(s: text?) -> text?:
+    s
+
+fn _box_opt(b: BoundaryBox?) -> BoundaryBox?:
+    b
+
+fn _arr_opt(a: [i64]?) -> [i64]?:
+    a
+
+fn _spec_source() -> text:
+    read_file("src/lib/nogc_sync_mut/spec.spl") ?? ""
+
+describe "erased std.spec presence and nil matcher boundary":
+    it "to_be_none and to_be_some distinguish absent and present i64? and text?":
+        step("Verify: None is absent, Some(0) and Some(\"\") are present")
+        expect(_int_opt(None)).to_be_none()
+        expect(_int_opt(Some(0))).to_be_some()
+        expect(_int_opt(Some(3))).to_be_some()
+        expect(_text_opt(None)).to_be_none()
+        expect(_text_opt(Some(""))).to_be_some()
+        expect(_text_opt(Some("a"))).to_be_some()
+        expect(_int_opt(Some(0))).not_().to_be_none()
+        expect(_int_opt(None)).not_().to_be_some()
+
+    it "to_be_none and to_be_some work for struct? and array? payloads":
+        step("Verify: Some([]) is present, None is absent")
+        expect(_box_opt(None)).to_be_none()
+        expect(_box_opt(Some(BoundaryBox(n: 0)))).to_be_some()
+        expect(_arr_opt(None)).to_be_none()
+        expect(_arr_opt(Some([]))).to_be_some()
+        expect(_arr_opt(Some([1]))).to_be_some()
+
+    it "non-Optional subjects are present and never nil":
+        step("Verify: 0, false, empty text, and empty array are present, not nil")
+        expect(0).to_be_some()
+        expect(-1).to_be_some()
+        expect(false).to_be_some()
+        expect(true).to_be_some()
+        expect("").to_be_some()
+        expect([]).to_be_some()
+        expect(BoundaryBox(n: 0)).to_be_some()
+        expect(0).not_().to_be_nil()
+        expect("").not_().to_be_nil()
+        expect(false).not_().to_be_nil()
+
+    it "raw nil inside unsafe matches both to_be_nil and to_be_none":
+        step("Verify: raw nil is the absent case for both matchers")
+        unsafe:
+            val raw: any = nil
+            expect(raw).to_be_nil()
+            expect(raw).to_be_none()
+            expect(0).not_().to_be_nil()
+
+    it "presence helpers stay @unsafe(type_erasure) and callers wrap them in unsafe":
+        step("Verify: every _expect_is_nil / _expect_is_present call sits inside unsafe(capabilities: [type_erasure])")
+        val src = _spec_source()
+        expect(src.len() > 0).to_equal(true)
+        expect(src.contains("@unsafe(reason: \"raw-nil matcher over an erased expect value\", capabilities: [type_erasure])\nfn _expect_is_nil(candidate: any?) -> bool:")).to_equal(true)
+        expect(src.contains("@unsafe(reason: \"Optional presence of an erased expect value\", capabilities: [type_erasure])\nfn _expect_is_present(candidate: any?) -> bool:")).to_equal(true)
+        expect(src.contains("pub fn expect(value) -> i64:")).to_equal(true)
+        expect(src.contains("impl ExpectScalarMatcher for i64:")).to_equal(true)
+        expect(src.contains("Erased matcher boundary (doc/08_tracking/bug/seed_to_be_none_lowered_to_nil_compare_2026-12-09.md):")).to_equal(true)
+
+        val lines = src.split("\n")
+        var call_count = 0
+        var i = 0
+        while i < lines.len():
+            val trimmed = lines[i].trim()
+            if trimmed.starts_with("_expect_is_nil(") or trimmed.starts_with("not _expect_is_present(") or trimmed.starts_with("_expect_is_present("):
+                call_count = call_count + 1
+                expect(i > 0).to_equal(true)
+                expect(lines[i - 1].trim().ends_with("unsafe(capabilities: [type_erasure]):")).to_equal(true)
+            i = i + 1
+        expect(call_count).to_equal(3)

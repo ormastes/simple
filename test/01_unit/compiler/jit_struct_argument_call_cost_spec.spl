@@ -1,0 +1,80 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# JIT struct-argument call cost and value semantics
+
+Bug: doc/08_tracking/bug/jit_struct_argument_call_cost_2026-12-01.md
+
+Drives the seed Cranelift JIT (`simple run`) on a fixture that passes small
+structs by value on leaf calls (`at16`, `at64`, `getn`), through a non-leaf
+forwarding wrapper (`wrap_at64`), through `js_string_unit_at`, and into
+mutating callees (`bump`, `wrap_mut`, `wrap_mut_array_field`). Verifies both
+that the JIT answers match the interpreter and that a non-leaf forwarding call
+does not pay a per-call `AggregateCopy` (`rt_alloc`) + `rt_free` penalty, while
+mutating callees still preserve value semantics.
+"""
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io_runtime.{env_get}
+
+use std.common.js.types.js_string.{js_string_from_text, js_string_unit_at, js_string_length}
+
+val FIXTURE = "test/01_unit/compiler/fixtures/jit_struct_argument_call_cost_main.spl"
+
+struct SpecCounter:
+    n: i64
+    tag: i64
+
+fn spec_bump(c: SpecCounter) -> i64:
+    c.n = c.n + 1
+    c.n + c.tag
+
+fn simple_bin() -> text:
+    val from_env = env_get("SIMPLE_BINARY")
+    if from_env != "":
+        return from_env
+    val seed_env = env_get("SIMPLE_BIN")
+    if seed_env != "":
+        return seed_env
+    "bin/simple"
+
+fn parse_metric(line: text, key: text) -> i64:
+    for part in line.split(" "):
+        if part.starts_with(key + "="):
+            return part.substring(key.byte_len() + 1).to_i64()
+    -1
+
+describe "JIT struct-argument call cost and value semantics":
+    it "JIT forwarding and leaf struct calls preserve values and avoid per-call entry copies":
+        # @req REQ-SSPEC-COMPILER
+        step("Run the fixture through `simple run` (Cranelift JIT)")
+        val (out, err, code) = process_run(simple_bin(), ["run", FIXTURE])
+        expect(code).to_equal(0)
+        expect(err.contains("falling back to interpreter")).to_equal(false)
+        expect(out.contains("chk=true")).to_equal(true)
+        expect(out.contains("values u0=97 u4=101 oob=-1 len=10 bumped=111 orig_bump=10 wrap_mut=99 orig_wmut=10 elem=77 orig_elem=77")).to_equal(true)
+        var at64_ns: i64 = -1
+        var wrap_ns: i64 = -1
+        for line in out.split("\n"):
+            if line.contains("wrap_at64_ns="):
+                at64_ns = parse_metric(line, "at64_ns")
+                wrap_ns = parse_metric(line, "wrap_at64_ns")
+        expect(at64_ns >= 0).to_equal(true)
+        expect(wrap_ns >= 0).to_equal(true)
+        # Pre-fix `wrap_at64` paid rt_alloc + rt_free per call (~170-1,300 ns vs
+        # ~3 ns for `at64`, a 60-100x gap). Allow generous host jitter while
+        # rejecting any return of per-call heap allocation.
+        expect(wrap_ns).to_be_less_than(at64_ns * 8 + 40)
+
+    it "interpreter answers match the JIT fixture":
+        # @req REQ-SSPEC-COMPILER
+        step("Exercise the same struct calls in-process")
+        val s = js_string_from_text("abcdefghij")
+        expect(js_string_unit_at(s, 0)).to_equal(97)
+        expect(js_string_unit_at(s, 4)).to_equal(101)
+        expect(js_string_unit_at(s, 10)).to_equal(-1)
+        expect(js_string_length(s)).to_equal(10)
+        val c = SpecCounter(n: 10, tag: 100)
+        expect(spec_bump(c)).to_equal(111)
+        expect(c.n).to_equal(10)

@@ -561,6 +561,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_index_set", &[I64, I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_slice", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_slice_text_bytes", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_string_slice_fresh", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_contains", &[I64, I64], &[I8]),
     // =========================================================================
     // Vector reduction operations (SIMD)
@@ -668,6 +669,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // Byte-indexed (not char-indexed) raw byte read; see rt_string_char_code_at.
     RuntimeFuncSpec::new("rt_string_byte_at", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_split", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_string_count", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_bytes", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_chars", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_lines", &[I64], &[I64]),
@@ -743,6 +745,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_value_raw_i64", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_raw_u64_to_string", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_raw_i64_to_string", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_raw_f32_to_string", &[F64], &[I64]),
     // P1 fix (2026-07-22): flat-optional (i64?/bool?/f64?) print/println args
     // lower as HirType::Pointer{inner} raw payloads, not tagged RuntimeValues
     // -- generic print misreads them via tag-bit dispatch. These mirror

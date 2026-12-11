@@ -398,6 +398,10 @@ pub struct Lowerer {
     /// at registration so a module-level `val G = f` (lowered before any body)
     /// is typed as a function value rather than ANY.
     pub(super) declared_function_value_types: HashMap<String, TypeId>,
+    /// Free function names with more than one declared signature in this unit
+    /// (`expect(value: bool)` vs `expect(value)`). `declared_function_value_types`
+    /// is last-wins for these, so inference must not treat it as authoritative.
+    pub(super) overloaded_function_names: HashSet<String>,
     /// `HirType::Function` of a lowered function used as a call argument or
     /// callee, registered once per symbol by `global_fn_value_type`: the type
     /// registry does not intern, so registering per call grew RSS.
@@ -671,6 +675,7 @@ impl Lowerer {
             imported_function_value_types: HashMap::new(),
             imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
+            overloaded_function_names: HashSet::new(),
             global_fn_value_type_memo: HashMap::new(),
             unannotated_fn_value_owner: HashMap::new(),
             unannotated_fn_results: HashMap::new(),
@@ -800,6 +805,7 @@ impl Lowerer {
             imported_function_value_types: HashMap::new(),
             imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
+            overloaded_function_names: HashSet::new(),
             global_fn_value_type_memo: HashMap::new(),
             unannotated_fn_value_owner: HashMap::new(),
             unannotated_fn_results: HashMap::new(),
@@ -952,6 +958,7 @@ impl Lowerer {
             imported_function_value_types: HashMap::new(),
             imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
+            overloaded_function_names: HashSet::new(),
             global_fn_value_type_memo: HashMap::new(),
             unannotated_fn_value_owner: HashMap::new(),
             unannotated_fn_results: HashMap::new(),

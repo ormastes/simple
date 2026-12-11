@@ -380,3 +380,40 @@ Differences from the §6 sketch, and what is still open:
   possibly present — the tier can miss, it cannot invent.
 - Not wired into `config/check/must_check_gates.sdn`; Step 2 (the `nm` oracle
   on a Windows link artifact) is untouched and still blocked on that artifact.
+
+## 2026-12-12 Windows link artifact census for TODO #1155
+
+The retained Windows GNU Phase 2 capsule
+`0020b9a9614ec010df0d518297c33185de15b3f43dafad733067e155f6449184`
+has an AMD64 COFF executable dated 2026-10-29 with a retained symbol table.
+Both file digests matched its frozen `phase2-runtime-capsule.env` receipt.
+LLVM 23.1.2 `llvm-nm --defined-only --extern-only --format=posix` exited
+zero with empty stderr for both files.
+
+| Artifact | SHA-256 | Distinct defined external names | Windows baseline present |
+|---|---|---:|---:|
+| `libsimple_native_all.a` | `89ee448aa058001e5f8c17b2e919a0a49744594103d11987e436eb4a95af28a7` | 85,422 | 11/11 |
+| `simple.exe` | `8c7bd2903e73cac9db14248ae4e8805f2584156ab5cf5a5d5c851936fbcf5694` | 123,121 | 11/11 |
+
+Compared against `scripts/check/unbacked_extern_baseline.target-windows.txt`
+at release `b7f50bf6430dc28b720483c5dc33273752affe21`. Every baseline
+symbol was externally defined in both artifacts. The control symbols
+`rt_print`, `rt_file_exists`, and `rt_win32_dib_blend_rect` were also
+present. The archive member names attribute the Win32 definitions to
+`spl_hosted_runtime`. Raw symbol lists and comparison inputs are under
+`build/rel100-windows-nm-1155/` in the isolated checkout.
+
+At the release pin, all 11 names have matching Rust C-ABI definitions in
+`src/runtime/hosted/win32.rs`. The static census looks for Rust definitions
+only under `src/compiler_rust`, so its `file_list` exclusions for the C
+provider miss the hosted Rust provider. Treat the 11 rows as a discrepancy
+between static provider coverage and the inspected GNU artifacts. A COFF
+symbol table establishes definition presence. Export-table visibility,
+calls through the runtime ABI, MSVC, and current-source linking need their
+own evidence.
+
+The Windows artifact census and baseline reconciliation complete TODO #1155.
+The broader bug remains open for correcting the static provider model,
+qualifying a current release artifact, and deciding whether to add the
+link-artifact comparison to the existing static Windows ratchet.
+Astra reviewed the artifact and evidence scope.

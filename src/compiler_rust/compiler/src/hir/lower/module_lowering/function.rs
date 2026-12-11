@@ -157,9 +157,13 @@ fn collect_fn_abi_attributes(f: &ast::FunctionDef, attributes: &mut Vec<String>)
                 }
             }
             AstFnAbiOverride::ExternRuntime(sym) => {
-                let entry = format!("extern_runtime_name={sym}");
-                if !attributes.contains(&entry) {
-                    attributes.push(entry);
+                // Todo 1141: only a body-less declaration is an alias to `sym`;
+                // a bodied `@extern("runtime", ...)` keeps its body in every lane.
+                if f.body.statements.is_empty() {
+                    let entry = format!("extern_runtime_name={sym}");
+                    if !attributes.contains(&entry) {
+                        attributes.push(entry);
+                    }
                 }
             }
         }
@@ -1874,6 +1878,7 @@ impl Lowerer {
             super::super::stmt_lowering::collect_tail_value_names(&effective_body.statements, &mut tail_value_names);
         }
         let saved_tail_value_names = std::mem::replace(&mut self.fn_tail_value_names, tail_value_names);
+        self.infer_open_lambda_locals(effective_body, declared_return_type, params_len, &mut ctx);
         let lowered_body = self.lower_block(effective_body, &mut ctx);
         self.fn_tail_value_names = saved_tail_value_names;
         self.value_tail_match = saved_value_tail_match;

@@ -261,6 +261,16 @@ pub class ResumableSpoolTransfer:
                 if not file_exists(ppath) or not file_is_regular_no_follow(ppath):
                     return Err("Resume partial spool file missing or invalid")
                 existing_bytes = file_read_regular_no_follow_bounded_bytes(ppath, expected_total_bytes)?
+                if (existing_bytes.len() as i64) > saved_recv:
+                    # Torn tail from a crash after append but before checkpoint: trim to the checkpoint.
+                    var trimmed: [u8] = []
+                    var ti = 0
+                    while (ti as i64) < saved_recv:
+                        trimmed.push(existing_bytes[ti])
+                        ti = ti + 1
+                    if not file_atomic_write_bytes_durable(ppath, trimmed):
+                        return Err("Failed to trim resume partial spool to checkpoint length ({saved_recv})")
+                    existing_bytes = trimmed
                 if (existing_bytes.len() as i64) != saved_recv:
                     return Err("Resume partial spool length ({existing_bytes.len()}) differs from checkpoint ({saved_recv})")
             val ckpt = ResumableTransferCheckpoint(
@@ -342,7 +352,8 @@ pub class ResumableSpoolTransfer:
                 return Err("Failed to durably write partial spool file")
         elif not _append_chunk_durable(self.part_path, chunk_bytes):
             # Drop any torn tail so a retry appends at the checkpointed offset.
-            file_atomic_write_bytes_durable(self.part_path, self.buffer)
+            if not file_atomic_write_bytes_durable(self.part_path, self.buffer):
+                return Err("Failed to durably append partial spool file and failed to roll back torn tail; transfer spool is unusable, discard and restart")
             return Err("Failed to durably append partial spool file")
         for b in chunk_bytes:
             self.buffer.push(b)

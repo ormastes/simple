@@ -220,3 +220,23 @@ either way, since native-build never ran.
 3. Pushing `main` no longer needs `--no-verify`.
 
 **Revalidated 2026-11-02: still plausible because OPEN (P1) — blocks every push to main, including releases; no merged fix commit with a passing regression is cited in this doc.**
+
+## 2026-12-12 release triage — historical blocking symptom narrowed
+
+At release pin `f1f140c9d10f7869ea0319ec546342290248229c`, the historical
+claim that every push is blocked by this guard no longer describes observed
+release maintenance. PRs #16197, #16205, #16206, #16209, #16212 and #16215
+were pushed through the configured mandatory local gates (16/16 PASS on
+their exact heads), reviewed, and merged through work-branch PRs. No
+`--no-verify` was used for those pushes. Direct main/release pushes remain
+forbidden by the independent PR-only repository policy.
+
+`check-native-extern-fabrication.shs` still exists. The current mandatory gate
+registry and checked workflow/hook wiring do not list that script by name.
+This is not evidence that its native-build control now completes or that the
+underlying native correctness obligation was retired; an absent guard may be
+an unwired guard. Criteria 1 and 2 remain unverified and no source-matched
+admitted product runner is deployed on this host. Keep the P1 row open and
+route the remaining acceptance to the native-build and guard-wiring owners.
+Do not treat successful unrelated pushes as a native-build fix or as
+sufficient evidence for obsolete retirement. No native reproducer was run.

@@ -1,0 +1,82 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+
+"""
+## Cold unit-load reproduction: imported surface type reached transitively
+
+Reproducer for bug
+`native_build_cold_source_load_transitive_interface_type_unresolved_2026_12_11`
+(2026-12-11): a cold-cache `native-build` of `src/app/mcp/main.spl` died with
+
+    HIR lowering error in .../src/lib/nogc_sync_mut/sffi/<unit>.spl:
+    unresolved type: SignatureVerifiedExactArtifactDynLib
+
+blamed on importer units that never spell the type. This spec reproduces the
+resolution shape in miniature: the imported module (probe.mid) declares a
+callable naming a type it reaches only through its own explicit
+`use probe.defs.{SharedPayload}`; the importer's symbol table holds no
+transitive qualified binding (the cold unit-load route shape); the defining
+module IS loaded.
+
+Pre-fix this example failed with `unresolved type: SharedPayload` (the
+explicit-named-import hard error fired before the singleton-declarer repair).
+Post-fix (PR #16238) the unique declarer is registered lazily and the type
+resolves. Companion prevention spec:
+imported_surface_explicit_import_singleton_repair_spec.spl.
+"""
+
+use std.spec.{describe, it, expect}
+
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName, module_surfaces_from_modules}
+use compiler.hir.hir_types.{HirTypeKind}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module, Type, TypeKind}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+
+fn coldload_repro_logger() -> Logger:
+    Logger(level: 0)
+
+fn coldload_repro_sources() -> (text, text):
+    ("pub class SharedPayload:\n    message: text\n\npub fn payload_tag() -> text:\n    \"defs\"\n",
+     "use probe.defs.\{SharedPayload\}\n\npub fn describe(p: SharedPayload) -> text:\n    p.message\n")
+
+fn coldload_repro_surfaces() -> ModuleSurfacesByName:
+    val log = coldload_repro_logger()
+    val (defs_source, mid_source) = coldload_repro_sources()
+    val defs = parse_full_frontend(defs_source, "probe/defs.spl", "probe.defs", log)
+    val mid = parse_full_frontend(mid_source, "probe/mid.spl", "probe.mid", log)
+    var modules: Dict<text, Module> = {}
+    modules["probe.defs"] = defs
+    modules["probe.mid"] = mid
+    val sources = [
+        SourceFile(path: "probe/defs.spl", content: defs_source, module_name: "probe.defs"),
+        SourceFile(path: "probe/mid.spl", content: mid_source, module_name: "probe.mid")
+    ]
+    match module_surfaces_from_modules(modules, sources):
+        case Ok(value): value
+        case Err(error):
+            assert_true(false)
+            ModuleSurfacesByName.empty()
+
+fn coldload_repro_named(name: text) -> Type:
+    Type(kind: TypeKind.Named(name, []), span: Span.empty())
+
+describe "cold unit-load transitive interface type (bug #16190 reproducer)":
+    it "resolves the type through the loaded unique declarer, no hard error":
+        # No lower_module call: the importer's table has no transitive binding,
+        # matching the cold unit-load route. Pre-fix: hard
+        # 'unresolved type: SharedPayload' attributed to the importer.
+        var lowering = hirlowering_for_module("probe/cons.spl", coldload_repro_surfaces())
+        val errors_before = lowering.errors.len()
+        val resolved = lowering.imported_surface_type(coldload_repro_named("SharedPayload"), "probe.mid")
+        expect(lowering.errors.len()).to_equal(errors_before)
+        match resolved.kind:
+            case HirTypeKind.Named(id, _args):
+                val owner_raw = lowering.symbols.lookup_qualified_type_raw("probe.defs", "SharedPayload")
+                expect(owner_raw >= 0).to_equal(true)
+                expect(id.id).to_equal(owner_raw)
+            case _:
+                expect("resolved kind is Named").to_equal("not Named")

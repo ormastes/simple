@@ -216,9 +216,9 @@ fn bound_copy_returned_pushed_captured_aliased_or_reassigned_is_kept() {
     // `x = m` is a bare mention of `m` (entry copy kept) and a reassignment
     // of `x`: nothing is freed.
     assert_eq!(frees_in("bind_reassigned"), 0);
-    // `x` captured by a lambda: the lambda frame keeps both `x` and the entry
-    // copy (nothing freed).
-    assert_eq!(frees_in("bind_captured"), 0);
+    // `x` is captured by the lambda (kept); `m` is bound-then-dead after
+    // `val x = m`, so `m`'s dead entry copy (outer + inner) is freed on exit.
+    assert_eq!(frees_in("bind_captured"), 2);
 }
 
 #[test]

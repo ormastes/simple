@@ -1336,3 +1336,213 @@ fn box_freed_by_a_scope_the_callee_ends_is_not_released() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(jit_run(SCOPE_ENDED_BY_CALLEE), Ok(1));
 }
+
+// ---------------------------------------------------------------------------
+// Todo 1124 (b): a lambda created inline as the callback of `Array.reduce` /
+// `Array.fold` / `Array.filter` / `Array.find` was never released (~50 B per
+// loop iteration), because `dead_closures_by_block` only admitted closures
+// whose uses were `IndirectCall` / direct `Call`.
+// ---------------------------------------------------------------------------
+
+const REDUCE_CALLBACK_IN_LOOP: &str = "fn bench() -> f64:
+    val a: [f64] = [1.0, 2.0, 3.0, 4.0]
+    var s = 0.0
+    var i = 0
+    while i < 2000:
+        s = s + a.reduce(0.0, \\acc, x: acc + x)
+        i = i + 1
+    s
+
+fn main() -> i64:
+    if bench() == 20000.0:
+        return 1
+    0
+";
+
+const FILTER_FIND_CALLBACK_IN_LOOP: &str = "fn bench() -> f64:
+    val a: [f64] = [1.0, 2.0, 3.0, 4.0]
+    var s = 0.0
+    var i = 0
+    while i < 2000:
+        val hit = a.find(\\x: x > 2.5)
+        s = s + hit
+        i = i + 1
+    s
+
+fn main() -> i64:
+    if bench() == 6000.0:
+        return 1
+    0
+";
+
+#[test]
+fn array_reduce_and_find_callback_closures_are_freed() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, grown) = float_and_closure_growth(REDUCE_CALLBACK_IN_LOOP);
+    assert!(
+        grown < 100,
+        "2000 Array.reduce calls left {grown} live callback closures"
+    );
+    let (_, grown) = float_and_closure_growth(FILTER_FIND_CALLBACK_IN_LOOP);
+    assert!(
+        grown < 100,
+        "2000 Array.find calls left {grown} live callback closures"
+    );
+}
+
+/// A user `reduce` method that keeps its callback, and an `Array.reduce`
+/// callback bound to a local that outlives the call, must never be released.
+#[test]
+fn keeping_reduce_method_and_reused_callback_keep_their_closure() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let user_method = "var KEPT: [fn(f64) -> f64] = []
+
+struct Keeper:
+    tag: i64
+
+impl Keeper:
+    fn reduce(self, init: f64, f: fn(f64) -> f64) -> f64:
+        KEPT.push(f)
+        init + 1.0
+
+fn main() -> i64:
+    val k = Keeper(tag: 1)
+    var i = 0
+    var s = 0.0
+    while i < 50:
+        s = s + k.reduce(0.0, \\x: x + 1.0)
+        i = i + 1
+    val g = KEPT[0]
+    if s == 50.0 and g(41.0) == 42.0:
+        return 1
+    0
+";
+    let reused = "fn main() -> i64:
+    val a: [f64] = [1.0, 2.0, 3.0]
+    var i = 0
+    var s = 0.0
+    while i < 50:
+        val f = \\acc, x: acc + x + 1.0
+        s = s + a.reduce(0.0, f)
+        i = i + 1
+    if s == 450.0:
+        return 1
+    0
+";
+    check_both(&[
+        ("reduce callback", REDUCE_CALLBACK_IN_LOOP, 1),
+        ("find callback", FILTER_FIND_CALLBACK_IN_LOOP, 1),
+        ("keeping user reduce", user_method, 1),
+        ("reused reduce callback", reused, 1),
+    ]);
+}
+
+/// Todo 1124 (c'): an untyped lambda's fresh `any` answer whose only use is
+/// `print(..)` was never freed (500 calls = 500 live HeapFloats).
+#[test]
+fn printed_untyped_lambda_answer_is_freed() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let src = "fn main() -> i64:
+    val k = 0.5
+    var i = 0
+    while i < 500:
+        val f = \\x: x + k
+        print(f(1.0))
+        i = i + 1
+    return 1
+";
+    let grown = float_growth(src);
+    assert!(
+        grown < 100,
+        "500 printed untyped-lambda answers left {grown} live HeapFloat boxes"
+    );
+}
+
+/// Todo 1124 (e): the raw-ABI fast path of `compile_indirect_call` calls the
+/// lambda body directly (`direct_blocks`), bypassing the boxed door that
+/// releases call-owned `BoxFloat` arguments. Rewrite a typed `fn(f64) -> f64`
+/// loop so its `IndirectCall` argument is a same-block `MirInst::BoxFloat`:
+/// both the boxed door and the raw direct block must pass the right value and
+/// free the box.
+#[test]
+fn raw_fast_path_direct_block_releases_call_owned_box() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let src = "fn bench(f: fn(f64) -> f64, n: i64) -> f64:
+    var acc = 0.0
+    var i = 0
+    while i < n:
+        acc = f(acc)
+        i = i + 1
+    acc
+
+fn main() -> i64:
+    val r = bench(\\x: x * 0.5 + 0.5, 2000)
+    if r > 0.99 and r < 1.01:
+        return 1
+    0
+";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let main_path = dir.path().join("main.spl");
+    fs::write(&main_path, src).unwrap();
+    interpreter::clear_module_cache();
+    interpreter::clear_interpreter_state();
+    let module = simple_compiler::pipeline::module_loader::load_module_with_imports(&main_path, &mut HashSet::new())
+        .expect("load");
+    let hir_module = hir::lower(&module).expect("hir");
+    let mut mir_module = mir::lower_to_mir(&hir_module).expect("mir");
+
+    let mut rewritten = 0;
+    for func in &mut mir_module.functions {
+        if func.name != "bench" {
+            continue;
+        }
+        func.closure_box_releases = true;
+        let mut boxed_pool: Vec<simple_compiler::mir::VReg> =
+            (0..func.blocks.len()).map(|_| func.new_vreg()).collect();
+        for block in &mut func.blocks {
+            let mut extra = Vec::new();
+            for inst in &mut block.instructions {
+                if let mir::MirInst::IndirectCall {
+                    args,
+                    param_types,
+                    return_type,
+                    ..
+                } = inst
+                {
+                    if param_types.as_slice() == [simple_compiler::hir::TypeId::F64]
+                        && *return_type == simple_compiler::hir::TypeId::F64
+                        && args.len() == 1
+                    {
+                        let raw = args[0];
+                        let boxed = boxed_pool.pop().expect("boxed vreg");
+                        extra.push(mir::MirInst::BoxFloat { dest: boxed, value: raw });
+                        args[0] = boxed;
+                        rewritten += 1;
+                    }
+                }
+            }
+            if !extra.is_empty() {
+                let pos = block
+                    .instructions
+                    .iter()
+                    .position(|i| matches!(i, mir::MirInst::IndirectCall { .. }))
+                    .expect("indirect call");
+                for (off, inst) in extra.into_iter().enumerate() {
+                    block.instructions.insert(pos + off, inst);
+                }
+            }
+        }
+    }
+    assert_eq!(rewritten, 1, "expected one typed IndirectCall in bench");
+
+    let mut jit = JitCompiler::new_static().expect("jit");
+    jit.compile_module(&mir_module).expect("compile rewritten MIR");
+    let before = live_floats();
+    let ok = unsafe { jit.call_i64_void("main").expect("run rewritten MIR") };
+    assert_eq!(ok, 1, "raw fast path misread the call-owned BoxFloat argument");
+    let grown = live_floats() - before;
+    assert!(
+        grown < 100,
+        "2000 raw fast-path calls left {grown} live call-owned HeapFloat boxes"
+    );
+}

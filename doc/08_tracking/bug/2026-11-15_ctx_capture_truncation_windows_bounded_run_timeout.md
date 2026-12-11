@@ -65,3 +65,56 @@ Run `ctx_run_bounded` with a >cap producer on the seed and print
 `p.usage.termination`, `p.stdout.len()`, and the raw `process_run_bounded`
 tuple; fix whichever of the Windows bounded-run implementations misreports
 a cap hit as WallTimeout/empty, then this spec goes green unchanged.
+
+## 2026-12-12 Windows seed instrumentation (TODO #1151)
+
+Source pinned to release `a942e693c0c3535328a8a8e143bf0f6a9ff697b2` in an
+isolated checkout (`SIMPLE_LIB` pointed at its `src`). Windows x86-64 seed:
+`Simple Language v1.0.0-rc.1`, build commit
+`1343b77bbaa783bb426683cbf50eb8654bed251d`, SHA-256
+`a2e9dd36d0e0f6c2e452fe645c52da140c3f0ee0725ab19227cf80a027bca39a`
+(38,403,072 bytes). Seed `run` reported hybrid-interpreter demotion, so this
+is diagnostic evidence, not native or self-hosted product evidence.
+
+Use 15,000 ms and cap 512. Direct Windows executable was Windows PowerShell
+with `-NoProfile -NonInteractive -Command` and
+`[Console]::Write('a' * 20000)` (64 for the under-cap control).
+The independently terminating shell producer was
+`head -c 20000 /dev/zero | tr -c a a`, resolved by `resolve_shell_argv` to
+`C:/Program Files/Git/bin/sh.exe`. This is the finite producer that the
+November report previously said also failed.
+
+| Call | Exit | stdout length | stderr length | Termination / truncation |
+|---|---:|---:|---:|---|
+| raw bounded, direct 64 bytes | 0 | 64 | 0 | under cap |
+| raw bounded, direct 20,000 bytes | 0 | 553 | 0 | retained length exceeds cap |
+| observed bounded, direct 20,000 bytes | 0 | 553 | 0 | Exited, cut=true; 6,357 ms |
+| raw bounded, finite shell 20,000 bytes | 0 | 553 | 0 | retained length exceeds cap |
+| observed bounded, finite shell 20,000 bytes | 0 | 553 | 0 | Exited, cut=true; 2,347 ms |
+| `ctx_run_bounded`, finite shell | 0 (probe) | 553 | not asserted | Capped; `capture_truncations: 1` |
+
+The raw tuple had empty stderr in every case. The observed results explicitly
+reported `wall_timeout=false`, `exited=true`, `stdout_truncated=true`.
+Both diagnostic probe processes exited zero. Retained length exceeds 512
+consistent with the runtime contract of appending its marker outside the configured capture cap;
+this is not a claim that the final string itself is at most 512 bytes.
+
+The original, unchanged `ctx_capture_truncation_spec.spl` was also attempted
+with `test --mode=interpreter` on this seed. The test harness stopped before
+any examples executed: `unknown decorator @representation_boundary` on
+`cli_arg_count` in `C:/dev/simple/src/app/test_runner_new/test_runner_client.spl`.
+Exit 1, no spec verdict. Thus neither the original `yes | head` case nor a
+4/4 Windows spec pass has been established. No test or runtime source was
+changed.
+
+Local evidence under the isolated checkout's
+`build/rel100-capture-diagnostic/`: `probe_full.log` (SHA-256
+`2691e4968fde7f3cfdb22616f6e1138c61b6e160ac1c63a45d6fbe2177bc5ba2`),
+`ctx_probe.log` (`d89d9598bda0d324df077f591edac1e45b500131ff686bdedc407f19c988abc4`),
+`spec.log` (`1ca05d09a8737aab6bdba55bd8ae7da899d28423b79c63ba2584256efd00edac`).
+
+Disposition: the Windows-seed instrumentation and capture follow-up #1151
+is complete. Keep this bug **open**; rerun the original spec unchanged on a
+compatible admitted Windows runner, preserving the exact producer and all
+four assertions. The current evidence refutes a blanket failure of bounded
+capture with a finite producer on this seed, not a blanket bug closure.

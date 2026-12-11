@@ -19,7 +19,8 @@ use compiler.core.parser_preprocessor.{_pp_preprocess_conditionals, pp_strip_mem
 use std.common.fs.host_path.{host_is_windows_host}
 use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_active_v1,
     driver_admitted_epoch_read_v1, driver_admitted_epoch_root_v1, driver_admitted_epoch_retain_failure_v1,
-    driver_admitted_epoch_normalize_v1, driver_admitted_epoch_declares_path_v1}
+    driver_admitted_epoch_normalize_v1, driver_admitted_epoch_declares_path_v1,
+    driver_admitted_epoch_children_v1}
 use compiler.driver.driver_tldr_import_route_v1.{tldr_closure_walk_check_v1, tldr_imports_enabled_v1}
 use compiler.driver.driver_entry_closure_attribution_v1.{
     ClosureAttributionActivationV1, ClosureAttributionReasonKindV1,
@@ -2448,8 +2449,9 @@ pub fn driver_closure_import_specs_v1(path: text) -> [text]:
     # Import spellings one closure node contributes: scanned imports, then
     # `.sibling` declarations whose file exists (generated facades keep
     # comments for moved owners; a missing hint is not an import).
-    val (_, imports, siblings, _) = _driver_cached_entry_source_scan(path)
-    driver_closure_import_specs_finish_v1(path, imports, siblings)
+    val (content, imports, siblings, _) = _driver_cached_entry_source_scan(path)
+    val selected = if content.contains("export "): _pp_preprocess_conditionals(content) else: ""
+    driver_closure_import_specs_finish_v1(path, selected, imports, siblings)
 
 # The phase-2 worker already owns the verified phase-1 source text. Reuse it
 # without re-reading and retaining another full copy in the phase-1 cache.
@@ -2457,10 +2459,219 @@ pub fn driver_closure_import_specs_from_source_v1(path: text, content: text) -> 
     val selected = _pp_preprocess_conditionals(content)
     val imports = _driver_entry_import_module_paths(selected)
     val siblings = _driver_entry_sibling_module_paths(selected)
-    driver_closure_import_specs_finish_v1(path, imports, siblings)
+    driver_closure_import_specs_finish_v1(path, selected, imports, siblings)
+
+fn _driver_bare_ident_prefix_v1(s: text) -> text:
+    var end = 0
+    val n = s.byte_len()
+    while end < n:
+        val c = s.byte_at(end) as i64
+        val is_ident = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95
+        if not is_ident: break
+        end = end + 1
+    s.substring(0, end)
+
+fn _driver_top_level_decl_name_v1(raw_line: text) -> text:
+    if raw_line == "" or raw_line.starts_with(" ") or raw_line.starts_with("\t") or
+            raw_line.starts_with("#") or raw_line.starts_with("@"):
+        return ""
+    var decl = raw_line
+    var changed = true
+    while changed:
+        changed = false
+        for prefix in ["pub(package) ", "pub(crate) ", "pub ", "pri ", "export ", "static ", "async ", "kernel ", "extern ", "const "]:
+            if decl.starts_with(prefix):
+                decl = decl.substring(prefix.byte_len())
+                changed = true
+    for kw in ["fn ", "class ", "struct ", "enum ", "trait ", "type ", "val ", "const ", "bitfield ", "mod "]:
+        if decl.starts_with(kw):
+            return _driver_bare_ident_prefix_v1(decl.substring(kw.byte_len()).trim())
+    ""
+
+fn _driver_imported_local_names_v1(use_body: text, imported: Dict<text, bool>):
+    if use_body.contains(".*"):
+        return
+    if use_body.contains("{"):
+        val open = use_body.index_of("{")
+        val close = use_body.last_index_of("}")
+        if open >= 0 and close > open:
+            for part in use_body.substring(open + 1, close).split(","):
+                val item = part.trim()
+                if item == "": continue
+                val as_at = item.index_of(" as ")
+                val local = if as_at >= 0: item.substring(as_at + 4).trim() else: item
+                val ident = _driver_bare_ident_prefix_v1(local)
+                if ident != "":
+                    imported[ident] = true
+        return
+    val head = use_body.split(" ")[0]
+    val dot = head.last_index_of(".")
+    val leaf = if dot >= 0: head.substring(dot + 1) else: head
+    val ident = _driver_bare_ident_prefix_v1(leaf)
+    if ident != "":
+        imported[ident] = true
+
+# Unqualified bare `export Name` (and `export {Name}`) items that the facade
+# neither declares nor imports itself and that no `# Re-exported from` hint
+# already routed. Qualified exports (`export m.Name`), aliases (`a:b`), and
+# `export ... from` carry their owner in the facade text and never land here.
+fn _driver_bare_export_wanted_names_v1(selected: text) -> [text]:
+    var empty: [text] = []
+    if not selected.contains("export "): return empty
+    var declared: Dict<text, bool> = {}
+    var imported: Dict<text, bool> = {}
+    var candidates: [text] = []
+    var hinted_next_export = false
+    var in_doc = false
+    var start = 0
+    val total = selected.byte_len()
+    while start < total:
+        val nl = selected.index_of("\n", start)
+        val line_end = if nl < 0: total else: nl
+        val raw_line = selected.substring(start, line_end)
+        start = line_end + 1
+        if raw_line.trim().starts_with("# Re-exported from ") and raw_line.contains(".spl"):
+            hinted_next_export = true
+        val (scan_line, quote_count, next_in_doc) = _driver_scan_doc_and_comment_v1(raw_line, in_doc)
+        val was_in_doc = in_doc
+        in_doc = next_in_doc
+        if was_in_doc or quote_count > 0:
+            continue
+        val line = scan_line.trim()
+        if line == "":
+            continue
+        if hinted_next_export and line.starts_with("export ") and not line.starts_with("export use "):
+            hinted_next_export = false
+            continue
+        if line.starts_with("use ") or line.starts_with("pub use ") or line.starts_with("export use "):
+            val use_body = if line.starts_with("export use "): line.substring(11).trim()
+                elif line.starts_with("pub use "): line.substring(8).trim()
+                else: line.substring(4).trim()
+            _driver_imported_local_names_v1(use_body, imported)
+            continue
+        val decl_name = _driver_top_level_decl_name_v1(scan_line)
+        if decl_name != "":
+            declared[decl_name] = true
+            continue
+        if not line.starts_with("export ") or line.contains(" from ") or line.contains("*"):
+            continue
+        var list_body = line.substring(7).trim()
+        if list_body.starts_with("{") and list_body.ends_with("}"):
+            list_body = list_body.substring(1, list_body.byte_len() - 1)
+        elif list_body.contains("{") or list_body.contains("}"):
+            continue
+        for part in list_body.split(","):
+            val item = part.trim()
+            if item == "" or item.contains(".") or item.contains(":") or item.contains(" "):
+                continue
+            val ident = _driver_bare_ident_prefix_v1(item)
+            if ident == item:
+                candidates = candidates.push(ident)
+    if candidates.len() == 0:
+        return empty
+    var wanted: [text] = []
+    var seen: Dict<text, bool> = {}
+    for name in candidates:
+        if declared.contains_key(name) or imported.contains_key(name) or seen.contains_key(name):
+            continue
+        seen[name] = true
+        wanted = wanted.push(name)
+    wanted
+
+fn _driver_sibling_provides_name_v1(scan_line: text, name: text) -> bool:
+    if _driver_top_level_decl_name_v1(scan_line) == name:
+        return true
+    if scan_line.starts_with(" ") or scan_line.starts_with("\t"):
+        return false
+    val line = scan_line.trim()
+    if not line.starts_with("export "):
+        return false
+    if line.contains("{"):
+        val open = line.index_of("{")
+        val close = line.last_index_of("}")
+        if open >= 0 and close > open:
+            for part in line.substring(open + 1, close).split(","):
+                val item = part.trim()
+                val as_at = item.index_of(" as ")
+                val local = if as_at >= 0: item.substring(as_at + 4).trim() else: item
+                if _driver_bare_ident_prefix_v1(local) == name:
+                    return true
+        return false
+    if line.contains(" from ") or line.ends_with(".*"):
+        return false
+    for part in line.substring(7).split(","):
+        if part.trim() == name:
+            return true
+    false
+
+fn _driver_file_provides_any_export_v1(path: text, wanted: [text]) -> bool:
+    val (content, _, _, _) = _driver_cached_entry_source_scan(path)
+    var any_substring = false
+    for name in wanted:
+        if content.contains(name):
+            any_substring = true
+            break
+    if not any_substring:
+        return false
+    var in_doc = false
+    var start = 0
+    val total = content.byte_len()
+    while start < total:
+        val nl = content.index_of("\n", start)
+        val line_end = if nl < 0: total else: nl
+        val raw_line = content.substring(start, line_end)
+        start = line_end + 1
+        if raw_line == "" or raw_line.starts_with(" ") or raw_line.starts_with("\t") or
+                raw_line.starts_with("#") or raw_line.starts_with("@"):
+            continue
+        var hit = false
+        for name in wanted:
+            if raw_line.contains(name):
+                hit = true
+                break
+        if not hit:
+            continue
+        val (scan_line, quote_count, next_in_doc) = _driver_scan_doc_and_comment_v1(raw_line, in_doc)
+        val was_in_doc = in_doc
+        in_doc = next_in_doc
+        if was_in_doc or quote_count > 0:
+            continue
+        for name in wanted:
+            if _driver_sibling_provides_name_v1(scan_line, name):
+                return true
+    false
+
+# Parity with the seed's load_imported_symbols_from_package_siblings: when a
+# facade bare-exports `Name` with no in-package importer, load EVERY sibling
+# providing `Name` so HIR selected-export lookup can bind a unique owner or
+# fail closed on a collision (never silently load only the first match).
+fn _driver_bare_export_sibling_specs_v1(selected: text, dir: text, specs: [text]) -> [text]:
+    var out = specs
+    if dir == "" or not selected.contains("export "):
+        return out
+    val wanted = _driver_bare_export_wanted_names_v1(selected)
+    if wanted.len() == 0:
+        return out
+    val children = if driver_admitted_epoch_active_v1():
+        driver_admitted_epoch_children_v1(dir)
+    else:
+        _driver_resolver_observed_children_v1(dir, DriverEntryResolverObservationV1.Live) ?? []
+    var files: [text] = []
+    for child in children:
+        if not child.ends_with(".spl"): continue
+        if child == "__init__.spl" or child == "mod_stub.spl": continue
+        files = files.push(child)
+    files.sort()
+    for child in files:
+        val spec = "." + child.substring(0, child.byte_len() - 4)
+        if out.contains(spec):
+            continue
+        if _driver_file_provides_any_export_v1(dir + "/" + child, wanted):
+            out = out.push(spec)
+    out
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in driver_closure_import_specs_finish_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn driver_closure_import_specs_finish_v1(path: text, imports: [text], siblings: [text]) -> [text]:
+fn driver_closure_import_specs_finish_v1(path: text, selected: text, imports: [text], siblings: [text]) -> [text]:
     var specs = imports
     val dir = _driver_entry_import_dirname(path)
     for sibling in siblings:
@@ -2476,6 +2687,7 @@ fn driver_closure_import_specs_finish_v1(path: text, imports: [text], siblings: 
                     _driver_resolver_path_exists_v1(sibling_base + "/mod.spl")
             if exists:
                 specs = specs.push(sibling)
+    specs = _driver_bare_export_sibling_specs_v1(selected, dir, specs)
     specs
 
 pub fn driver_closure_set_digest_v1(paths: [text]) -> text:

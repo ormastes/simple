@@ -3,7 +3,7 @@
 - **Filed-on:** 2026-12-01
 - **Area:** compiler / seed JIT (`simple run`), seed `f43f68c218e`
 - **Priority:** P2 (performance)
-- **Status:** open
+- **Status:** fix-implemented-verification-pending (PR #16217)
 
 ## Symptom
 
@@ -130,6 +130,36 @@ keeps ASCII strings off `JsString` for this reason.
 - **Partial fix landed:** Extended `struct_param_is_read_only_leaf` (`src/compiler_rust/compiler/src/mir/lower/lowering_core.rs`) and `struct_param_pure_read_method_v1` (`src/compiler/50.mir/_MirLowering/function_lowering.spl`) to admit `LetIn`, enum/option/panic `BuiltinCall`s (`rt_enum_check_variant`, `rt_enum_discriminant`, `rt_is_some`, `rt_is_none`, `rt_panic`), and `byte_at` / `char_code_at` / `char_at` while keeping the strict leaf `Call` exclusion (`calls_user_fn` / `reader`).
 - **Verification:** `struct_param_copy_exit_free` (11/11 PASS), `class_identity_kind_propagation` (32/32 PASS), `jit_dict_comprehension_and_leaf_match_elision` (4/4 PASS, confirming 0 `AggregateCopy` for `match` + `byte_at`/`char_code_at` leaf structs).
 - **Status:** Remains `open` because non-leaf struct callers (`js_string_unit_at` calling `_unit_at_marked`) still pay entry `AggregateCopy` + `rt_free` overhead (~287 ns vs 17 ns).
+
+## 2026-12-12 Windows x86-64 baseline & call-tree read-only fix (`kimi-win-rel100-sub1-lane13`)
+
+- **Quiet-host before/after receipts (`24c435b3092` baseline binary vs fixed binary, Windows x86-64, `SIMPLE_JIT_STRICT=1`, 1,000,000 calls, 3 interleaved runs each; medians):**
+
+  | Call | Before (ns/op) | After (ns/op) | Speedup |
+  |---|---|---|---|
+  | `at16(b16, i)` (leaf, n=1024) | 3 | 2 | — |
+  | `at64(b64, i)` (leaf, n=1024 / 131072) | 2–3 | 2 | — |
+  | `getn(b64)` (leaf) | 1 | 1 | — |
+  | `wrap_at64(b, i)` (non-leaf forwarding, n=1024) | 108 (103–142) | **2** | **54x** |
+  | `wrap_at64(b, i)` (n=131072) | 177 (171–179) | **2** | **88x** |
+  | `branch_read(b, i)` (field read + scalar helper, n=1024) | 161 (160–198) | **2** | **80x** |
+  | `branch_read(b, i)` (n=131072) | 167 (161–168) | **2** | **83x** |
+  | `js_string_unit_at(s, i)` (ASCII, n=1024) | 257 (253–258) | **38** | **6.8x** |
+  | `js_string_unit_at(s, i)` (ASCII, n=131072) | 244 (243–244) | **38** | **6.4x** |
+  | `js_string_length(s)` (leaf) | 1 | 1 | — |
+  | raw `txt.byte_at(i)` (no struct arg, n=1024) | 18 | 18 | — |
+  | `bump(c)` (mutating local struct copy) | 163 (162–164) | 161 (159–165) | 1.0x (inherent) |
+
+  All runs printed `chk=true` and `orig=10` (mutating callees never wrote through to the caller's struct).
+- **Root cause (profiled via `SIMPLE_DUMP_MIR`):**
+  1. In the seed ABI every struct value is a tagged `rt_alloc` heap block (`compile_aggregate_copy`, `codegen/instr/closures_structs.rs`). Unless `site_j_keeps_entry_copy` elides the entry copy, a by-value struct parameter pays `AggregateCopy` (`rt_alloc` + word/deep copy) + `rt_object_unscoped` + `rt_object_release_ok` + `rt_free` on EVERY call (~200 ns floor).
+  2. `struct_param_is_read_only_leaf` (`mir/lower/lowering_core.rs`) rejected every `HirExprKind::Call`, so any non-leaf function (`wrap_at64`, `_unit_at_marked`, `js_string_unit_at`) paid that heap alloc/free pair even when it only read scalar fields or forwarded the struct to a read-only leaf.
+  3. Blindly admitting user calls is unsound: a callee that mutates a `mut` argument, stores the struct, returns it bare (`relay(x) -> x`), or stores to a global/aliased array can mutate or capture the caller's storage across the call.
+- **Fix:** `MirLowerer::compute_call_tree_read_only_params` (`mir/lower/lowering_core.rs`) computes a whole-module greatest fixed point of **store-free, call-tree read-only** plain free functions before the fresh-return/entry-copy summaries run. An admitted function has no `mut` parameters, no defer/transient-scope control/closures/suspension, performs **no field, index-element, or global stores** (only plain local slot rebinds, pure builtin reads, and calls to other admitted functions), and never returns or binds a parameter bare. `site_j_keeps_entry_copy` elides the entry copy for value-struct parameters whose every mention is a non-value-type field chain, a pure builtin expression, or a bare argument at an admitted position of an admitted callee. Because an admitted parameter never keeps, returns, binds, or captures the incoming block, `compute_struct_return_releases` / `release_struct_arg_temps` also release fresh inline temporaries (`f(make(1))`) after the call, `param_copy_exit_plan` treats lends to admitted callees as non-escaping, and `compute_leaf_borrow_params` (`literal_lend_params`) admits literal-bound locals lent to them.
+- **Value semantics preserved:** mutating callees (`bump`, `mut_inner`, `mut_array_field`), storing callees (`stash`, `local_alias_store`, `scalar_storer`), and parameter-returning callees (`relay`, `sink`) all fail the store-free/read-only proof and keep their entry copy.
+- **Remaining inherent cost:** a callee that genuinely mutates a by-value struct (`bump`) still pays one private copy + release (~200 ns/op on Windows seed) because the seed struct ABI heap-boxes every struct value; eliminating that requires stack/inline struct storage or scalar replacement in codegen, not copy elision.
+- **Self-hosted parity note:** `struct_param_read_only_leaf_v1` (`src/compiler/50.mir/_MirLowering/function_lowering.spl`) still applies the strict leaf-only rule; porting the call-tree fixed point to `50.mir` is left as a follow-up for the self-hosted native lane.
+- **Tests:** `src/compiler_rust/compiler/tests/jit_struct_call_tree_read_only.rs` (MIR copy/free counts, fresh-temp caller release, negative store/mutate/escape cases, interpreter vs static Cranelift JIT parity), `test/01_unit/compiler/jit_struct_argument_call_cost_spec.spl`, and updated `struct_param_copy_exit_free.rs`, `returned_struct_arg_temp_free.rs`, `class_identity_kind_propagation.rs`.
 
 ## 2026-12-09 callee-chain scope audit (`lowering_core.rs`)
 

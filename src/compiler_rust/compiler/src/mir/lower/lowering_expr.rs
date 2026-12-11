@@ -336,9 +336,7 @@ impl<'a> MirLowerer<'a> {
                 // receiver; that emission confirms the result register.
                 if self.block_array_release
                     && super::array_move::is_fresh_text_method(expr)
-                    && !self.borrow_summary.shadows(method)
-                    && super::array_move::fresh_text_method_runtime(method)
-                        .is_some_and(|rt| !self.borrow_summary.shadows(rt))
+                    && !self.borrow_summary.shadows_fresh_text_method(method)
                     && !self.fresh_text_call_regs.contains(&reg)
                 {
                     return Err(MirLowerError::Unsupported(format!(

@@ -45,6 +45,21 @@ fn as_f64(v: &Value) -> Result<f64, CompileError> {
     }
 }
 
+/// True when at least one argument is `f32` and none is `f64`: the numeric
+/// builtins then compute at single precision (`numeric_builtin_result_ty`).
+fn use_f32(args: &[Value]) -> bool {
+    args.iter().any(|v| matches!(v, Value::Float32(_))) && !args.iter().any(|v| matches!(v, Value::Float(_)))
+}
+
+fn as_f32(v: &Value) -> Result<f32, CompileError> {
+    match v {
+        Value::Float32(f) => Ok(*f),
+        Value::Int(i) => Ok(*i as f32),
+        Value::UInt { value, .. } => Ok(*value as f32),
+        other => other.as_float().map(|f| f as f32),
+    }
+}
+
 fn arg_at<'a>(args: &'a [Value], index: usize, name: &str, arity: usize) -> Result<&'a Value, CompileError> {
     args.get(index).ok_or_else(|| {
         let ctx = ErrorContext::new()
@@ -62,6 +77,7 @@ pub fn abs(args: &[Value]) -> Result<Value, CompileError> {
     let val = arg_at(args, 0, "abs", 1)?;
     match val {
         Value::Int(i) => Ok(Value::Int(i.abs())),
+        Value::Float32(f) => Ok(Value::Float32(f.abs())),
         v if is_float(v) => Ok(Value::Float(as_f64(v)?.abs())),
         _ => {
             let ctx = ErrorContext::new()
@@ -81,6 +97,9 @@ pub fn abs(args: &[Value]) -> Result<Value, CompileError> {
 pub fn min(args: &[Value]) -> Result<Value, CompileError> {
     let a = arg_at(args, 0, "min", 2)?;
     let b = arg_at(args, 1, "min", 2)?;
+    if use_f32(args) {
+        return Ok(Value::Float32(as_f32(a)?.min(as_f32(b)?)));
+    }
     if is_float(a) || is_float(b) {
         return Ok(Value::Float(as_f64(a)?.min(as_f64(b)?)));
     }
@@ -93,6 +112,9 @@ pub fn min(args: &[Value]) -> Result<Value, CompileError> {
 pub fn max(args: &[Value]) -> Result<Value, CompileError> {
     let a = arg_at(args, 0, "max", 2)?;
     let b = arg_at(args, 1, "max", 2)?;
+    if use_f32(args) {
+        return Ok(Value::Float32(as_f32(a)?.max(as_f32(b)?)));
+    }
     if is_float(a) || is_float(b) {
         return Ok(Value::Float(as_f64(a)?.max(as_f64(b)?)));
     }
@@ -106,6 +128,9 @@ pub fn max(args: &[Value]) -> Result<Value, CompileError> {
 /// truncating-to-integer behaviour so integer callers are unchanged.
 pub fn sqrt(args: &[Value]) -> Result<Value, CompileError> {
     let val = arg_at(args, 0, "sqrt", 1)?;
+    if let Value::Float32(f) = val {
+        return Ok(Value::Float32((*f as f64).sqrt() as f32));
+    }
     if is_float(val) {
         return Ok(Value::Float(as_f64(val)?.sqrt()));
     }
@@ -118,6 +143,9 @@ pub fn sqrt(args: &[Value]) -> Result<Value, CompileError> {
 /// (`floor(1.7)` => `1.0`); a no-op for integers, as before.
 pub fn floor(args: &[Value]) -> Result<Value, CompileError> {
     let val = arg_at(args, 0, "floor", 1)?;
+    if let Value::Float32(f) = val {
+        return Ok(Value::Float32(f.floor()));
+    }
     if is_float(val) {
         return Ok(Value::Float(as_f64(val)?.floor()));
     }
@@ -130,6 +158,9 @@ pub fn floor(args: &[Value]) -> Result<Value, CompileError> {
 /// (`ceil(1.2)` => `2.0`); a no-op for integers, as before.
 pub fn ceil(args: &[Value]) -> Result<Value, CompileError> {
     let val = arg_at(args, 0, "ceil", 1)?;
+    if let Value::Float32(f) = val {
+        return Ok(Value::Float32(f.ceil()));
+    }
     if is_float(val) {
         return Ok(Value::Float(as_f64(val)?.ceil()));
     }
@@ -146,6 +177,9 @@ pub fn ceil(args: &[Value]) -> Result<Value, CompileError> {
 pub fn pow(args: &[Value]) -> Result<Value, CompileError> {
     let base = arg_at(args, 0, "pow", 2)?;
     let exp = arg_at(args, 1, "pow", 2)?;
+    if use_f32(args) {
+        return Ok(Value::Float32((as_f32(base)? as f64).powf(as_f32(exp)? as f64) as f32));
+    }
     if is_float(base) || is_float(exp) {
         return Ok(Value::Float(as_f64(base)?.powf(as_f64(exp)?)));
     }

@@ -890,15 +890,11 @@ pub(crate) fn call_method_on_value_with_args(
                     CastNumericResult::Float(v) => Value::Float(v),
                 });
             }
-            // Same delegation as the f64 arm, re-narrowed like the direct path.
             _ => {
-                if let Some(v) = crate::interpreter::interpreter_method::primitives::handle_float_method_values(
-                    *f as f64, method, _args,
+                if let Some(v) = crate::interpreter::interpreter_method::primitives::handle_float32_method_values(
+                    *f, method, _args,
                 )? {
-                    return Ok(match v {
-                        Value::Float(x) => Value::Float32(x as f32),
-                        other => other,
-                    });
+                    return Ok(v);
                 }
             }
         },

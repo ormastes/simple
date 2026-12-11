@@ -1589,6 +1589,28 @@ impl<'a> MirLowerer<'a> {
             }
             self.coerce_args_for_bool_params(callee, args, &mut arg_regs)?;
             self.coerce_args_for_param_slots(&param_types, args, &mut arg_regs, true)?;
+            // Todo 1125: a fresh text argument in a parameter the untyped
+            // lambda only reads (`fresh_text_lambda_borrowed_params`) dies
+            // with the call; one it returns, stores or forwards is kept.
+            let mut text_arg_drops: Vec<VReg> = Vec::new();
+            if let HirExprKind::Local(idx) = &callee.kind {
+                if let Some(borrowed) = self.fresh_text_lambda_borrowed.get(idx) {
+                    for (pos, arg) in args.iter().enumerate() {
+                        let Some(&reg) = raw_arg_regs.get(pos) else {
+                            continue;
+                        };
+                        if arg.ty == TypeId::STRING
+                            && arg_regs.get(pos) == Some(&reg)
+                            && reg != callee_reg
+                            && borrowed.get(pos).copied().unwrap_or(false)
+                            && self.is_owned_fresh_text(arg, reg)
+                            && !text_arg_drops.contains(&reg)
+                        {
+                            text_arg_drops.push(reg);
+                        }
+                    }
+                }
+            }
 
             let dest = self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
@@ -1602,6 +1624,12 @@ impl<'a> MirLowerer<'a> {
                     effect: crate::mir::effects::Effect::Io,
                     signature_declared,
                 });
+                for value in text_arg_drops {
+                    block.instructions.push(MirInst::Drop {
+                        value,
+                        ty: TypeId::STRING,
+                    });
+                }
                 dest
             })?;
             // Todo 1125: a call of a lambda local whose every result is a

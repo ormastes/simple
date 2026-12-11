@@ -440,18 +440,33 @@ fn build_helper(func: &MirFunction, plan: &Outline) -> MirFunction {
         })
         .collect();
     helper_block.terminator = Terminator::Return(Some(plan.ret_vreg));
-    helper.blocks = vec![helper_block];
-    helper.entry_block = BlockId(0);
-    let max_vreg = helper
-        .blocks
+    let max_vreg = helper_block
+        .instructions
         .iter()
-        .flat_map(|b| b.instructions.iter())
         .flat_map(|i| i.dest().into_iter().chain(i.uses()))
         .chain(std::iter::once(plan.ret_vreg))
         .map(|v| v.0)
         .max()
         .unwrap_or(0);
-    helper.set_vreg_counter(max_vreg + 1);
+    // Live-in vregs were defined in the caller's block, not in local slots:
+    // helper params own local slots `0..live_ins.len()`, so load each one back
+    // into its original vreg before the moved instructions use it.
+    let mut next_vreg = max_vreg + 1;
+    let mut prologue = Vec::with_capacity(plan.live_ins.len() * 2);
+    for (i, (&v, &ty)) in plan.live_ins.iter().zip(plan.live_in_types.iter()).enumerate() {
+        let addr = VReg(next_vreg);
+        next_vreg += 1;
+        prologue.push(MirInst::LocalAddr {
+            dest: addr,
+            local_index: i,
+        });
+        prologue.push(MirInst::Load { dest: v, addr, ty });
+    }
+    prologue.extend(helper_block.instructions);
+    helper_block.instructions = prologue;
+    helper.blocks = vec![helper_block];
+    helper.entry_block = BlockId(0);
+    helper.set_vreg_counter(next_vreg);
     helper
 }
 
@@ -684,6 +699,32 @@ mod tests {
                 _ => true,
             }
         }));
+    }
+
+    #[test]
+    fn outlines_cold_arm_with_live_in_vreg() {
+        let mut func = cold_arm_module(8);
+        let live_in = func.new_vreg();
+        func.blocks[0]
+            .instructions
+            .push(MirInst::ConstInt { dest: live_in, value: 7 });
+        for inst in &mut func.blocks[1].instructions {
+            if let MirInst::Call { args, .. } = inst {
+                args[1] = live_in;
+            }
+        }
+        let out = outline_cold_branch_calls(vec![func], &return_types());
+        assert_eq!(out.len(), 2);
+        let helper = out.iter().find(|f| f.name.starts_with(COLD_OUTLINE_PREFIX)).unwrap();
+        assert_eq!(helper.params.len(), 2, "live-in vreg + k slot");
+        assert!(matches!(
+            helper.blocks[0].instructions[0],
+            MirInst::LocalAddr { local_index: 0, .. }
+        ));
+        assert!(matches!(
+            helper.blocks[0].instructions[1],
+            MirInst::Load { dest, .. } if dest == live_in
+        ));
     }
 
     #[test]

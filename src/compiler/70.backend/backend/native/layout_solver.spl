@@ -405,3 +405,46 @@ fn format_phase(phase: LayoutPhase) -> text:
 
 export LayoutPlan, LayoutGroup, LayoutFunctionInfo, HotnessProfile
 export solve_layout, format_layout_plan
+
+# ============================================================================
+# Link Order (LLVM lane)
+# ============================================================================
+
+# reason: pad_pages mirrors the on/off --layout-optimize switch for the one LLVM caller
+@allow(primitive_api)
+pub fn layout_link_order(funcs: [MirFunction], pad_pages: bool) -> [MirFunction]:
+    """Definition order handed to the link: phase groups startup, first_frame,
+    steady, cold, each keeping the order of `funcs` (the deterministic
+    name/id-sorted list), so the result never depends on Dict insertion order
+    and same-named functions keep their own slots. One object keeps `.text`
+    in definition order and linkers keep intra-section order, so this is the
+    order within that object's slice of the linked binary (per module, not
+    program-wide). Without `pad_pages` only explicitly annotated functions
+    move (the rest count as steady); with `pad_pages` (--layout-optimize)
+    unannotated functions take the solver's inferred phase and the first
+    function of each non-empty group is aligned to 4 KiB, the padding between
+    groups. Identity when neither applies, so ordinary builds are unchanged."""
+    var requested = pad_pages
+    for f in funcs:
+        if f.layout_phase.is_some():
+            requested = true
+    if not requested:
+        return funcs
+    val ranked_phases = [LayoutPhase.Startup, LayoutPhase.FirstFrame, LayoutPhase.Steady, LayoutPhase.Cold]
+    var ordered: [MirFunction] = []
+    for phase in ranked_phases:
+        var first = true
+        for f in funcs:
+            val fn_phase = if val explicit = f.layout_phase:
+                explicit
+            elif pad_pages:
+                infer_phase(f)
+            else:
+                LayoutPhase.Steady
+            if fn_phase == phase:
+                var placed = f
+                if pad_pages and first and placed.align < 4096:
+                    placed.align = 4096
+                first = false
+                ordered.push(placed)
+    ordered

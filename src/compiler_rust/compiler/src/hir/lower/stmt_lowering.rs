@@ -1058,13 +1058,24 @@ impl Lowerer {
                     None
                 };
 
+                // Todo 1121: an unannotated lambda local whose uses in this
+                // function all agree on one concrete signature lowers its
+                // lambda with that signature as the expected type.
+                let inferred_lambda_ty = if explicit_target_ty.is_none() && matches!(let_stmt.value, Some(Expr::Lambda { .. })) {
+                    ctx.inferred_lambda_sigs.get(&(let_stmt as *const ast::LetStmt as usize)).copied()
+                } else {
+                    None
+                };
+
                 // Lower the value first (if present) to get the actual TypeId
                 // This avoids the issue where infer_type and lower_expr create
                 // different TypeIds for the same type (e.g., array types)
                 let mut value = if let Some(v) = &let_stmt.value {
                     let prev_expected = std::mem::replace(
                         &mut self.expected_target_type,
-                        explicit_target_ty.filter(|ty| *ty != TypeId::ANY && *ty != TypeId::VOID),
+                        explicit_target_ty
+                            .or(inferred_lambda_ty)
+                            .filter(|ty| *ty != TypeId::ANY && *ty != TypeId::VOID),
                     );
                     let lowered = self.lower_expr(v, ctx);
                     self.expected_target_type = prev_expected;
@@ -1085,6 +1096,20 @@ impl Lowerer {
                 // Use explicit type annotation if provided, otherwise use the
                 // type from the lowered value to ensure TypeId consistency
                 let has_explicit_type = let_stmt.ty.is_some() || pattern_type.is_some();
+                if !has_explicit_type {
+                    if let (Some(sig), Some(v)) = (inferred_lambda_ty, value.as_mut()) {
+                        if self.unify_fn_types(sig, v.ty).is_none() {
+                            let name = Self::extract_pattern_name(&let_stmt.pattern).unwrap_or_default();
+                            return Err(LowerError::Unsupported(format!(
+                                "{} type mismatch: unannotated lambda `{name}` infers `{}` from its uses in this function, but its body has type `{}`; give the local its function type (`var {name}: fn(..) -> .. = ..`)",
+                                super::error::LOWERING_TYPE_ERROR_TAG,
+                                self.signature_type_name(sig),
+                                self.signature_type_name(v.ty)
+                            )));
+                        }
+                        v.ty = sig;
+                    }
+                }
                 let mut ty = if let Some(t) = &let_stmt.ty {
                     // Type on the let statement itself
                     self.resolve_type(t)?
@@ -4677,9 +4702,10 @@ impl Lowerer {
     /// unifies with a concrete signature in ONE direction: the open lambda may
     /// be written into a concretely typed local, which binds it to that
     /// signature (`fn_local_resolved_sigs`), so writing it into a local of
-    /// another signature afterwards is the mismatch. A local whose own type
-    /// is still open takes no concrete function: that needs function-wide
-    /// inference, which this single-pass lowering does not have.
+    /// another signature afterwards is the mismatch. Top-level lambda locals
+    /// whose same-function uses agree on one signature are already concrete
+    /// via `infer_open_lambda_locals` (todo 1121); a local still open here
+    /// (conflicting, unknown, or escaping uses) takes no concrete function.
     fn reject_scalar_into_function_local(
         &mut self,
         target: &HirExpr,

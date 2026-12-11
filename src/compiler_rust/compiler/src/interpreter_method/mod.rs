@@ -1247,30 +1247,20 @@ pub(crate) fn evaluate_method_call(
                 return Ok(result);
             }
         }
-        // Float32 dispatch: f32-precision-preserving methods. For unary methods
-        // like abs/floor/ceil/round, f32 -> f64 -> f32 is bit-exact, so we
-        // delegate to handle_float_methods and re-narrow on the way out for
-        // float-typed results. `to_f32` and `to_f64` are handled directly to
-        // emit the right Value variant.
+        // Float32 dispatch: f32-precision-preserving methods, computed at f32
+        // rather than widened to f64. `to_f32` and `to_f64` are handled directly
+        // to emit the right Value variant.
         Value::Float32(f) => {
-            // Direct cases that need explicit Float32/Float boundaries.
             match method {
                 "to_f32" => return Ok(Value::Float32(*f)),
                 "to_f64" | "to_float" => return Ok(Value::Float(*f as f64)),
                 "to_string" | "to_text" => return Ok(Value::text(format_f32_display(*f))),
                 _ => {}
             }
-            // Delegate to handle_float_methods for arithmetic helpers; if it
-            // returns a Float result, re-narrow to Float32 to preserve the
-            // single-precision tag.
             if let Some(result) =
-                primitives::handle_float_methods(*f as f64, method, args, env, functions, classes, enums, impl_methods)?
+                primitives::handle_float32_methods(*f, method, args, env, functions, classes, enums, impl_methods)?
             {
-                let narrowed = match result {
-                    Value::Float(v) => Value::Float32(v as f32),
-                    other => other,
-                };
-                return Ok(narrowed);
+                return Ok(result);
             }
         }
         Value::Bool(b) => {

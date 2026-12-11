@@ -207,9 +207,10 @@ fn frees_in(func_name: &str) -> usize {
 fn fresh_arg_to_copying_param_is_freed() {
     // temp outer + its inline `Inner` (deep-copied by `sink`'s entry copy)
     assert_eq!(frees_in("arg_sink"), 2);
+    // `arg_reader` still frees the fresh `make(1)` temporary, now through
+    // `literal_lend_params` because `reader` elides its entry copy.
     assert_eq!(frees_in("arg_reader"), 2);
-    // The proof leans on the callee's entry copy.
-    for callee in ["sink", "reader", "relay"] {
+    for callee in ["sink", "relay"] {
         assert!(
             count_in_source(SOURCE, callee, &|i| matches!(
                 i,
@@ -218,6 +219,14 @@ fn fresh_arg_to_copying_param_is_freed() {
             "{callee} must keep its entry copy"
         );
     }
+    assert_eq!(
+        count_in_source(SOURCE, "reader", &|i| matches!(
+            i,
+            simple_compiler::mir::MirInst::AggregateCopy { .. }
+        )),
+        0,
+        "store-free `reader` elides its entry copy"
+    );
 }
 
 #[test]
@@ -292,7 +301,11 @@ fn alias_arg_not_freed() {
 
 #[test]
 fn leaf_callee_that_elides_its_copy_not_freed() {
-    assert_eq!(frees_in("arg_leaf"), 0);
+    // `leaf` is call-tree read-only (never keeps, returns, binds, or captures
+    // its parameter), so the caller frees the borrowed fresh temporary after
+    // `leaf` returns (outer + inner) -- closing the borrow-temp leak noted in
+    // native_struct_arg_per_call_leak_2026-12-01.md.
+    assert_eq!(frees_in("arg_leaf"), 2);
     assert_eq!(
         count_in_source(SOURCE, "leaf", &|i| matches!(
             i,

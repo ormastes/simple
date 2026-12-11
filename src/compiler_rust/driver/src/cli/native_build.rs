@@ -1012,12 +1012,44 @@ struct AbsentOutputProof {
 
 impl AbsentOutputProof {
     fn capture(path: &std::path::Path) -> Option<Self> {
-        let path = absolute_output_path(path)?;
+        let resolved = resolve_emitted_output_path(path);
+        let path = absolute_output_path(&resolved)?;
         match std::fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Self { path }),
             _ => None,
         }
     }
+}
+
+/// A Windows GNU link given `-o <path>` without `.exe` writes `<path>.exe`.
+/// An existing bare path always wins; when neither exists yet, keep the bare
+/// path so the absence proof stays anchored to the requested spelling.
+/// Mirrors `native_noop_built_output_v1` in `src/compiler/80.driver/cache/native_noop_admission.spl`.
+fn resolve_emitted_output_path(path: &std::path::Path) -> std::path::PathBuf {
+    resolve_emitted_output_path_for_os(path, cfg!(windows))
+}
+
+fn resolve_emitted_output_path_for_os(path: &std::path::Path, is_windows: bool) -> std::path::PathBuf {
+    if !is_windows {
+        return path.to_owned();
+    }
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return path.to_owned();
+    }
+    if std::fs::symlink_metadata(path).is_ok() {
+        return path.to_owned();
+    }
+    let mut exe_name = path.as_os_str().to_owned();
+    exe_name.push(".exe");
+    let exe_path = std::path::PathBuf::from(exe_name);
+    if std::fs::symlink_metadata(&exe_path).is_ok() {
+        return exe_path;
+    }
+    path.to_owned()
 }
 
 fn absolute_output_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -1039,12 +1071,13 @@ fn verify_build_artifact(
     finished: std::time::SystemTime,
     link_ran: bool,
 ) -> ArtifactVerdict {
-    match absolute_output_path(path) {
+    let resolved = resolve_emitted_output_path(path);
+    match absolute_output_path(&resolved) {
         Some(actual_path) => {
             verify_anchored_build_artifact(actual_path, absent, started, finished, link_ran)
         }
         // An anchor failure can never waive the original freshness floor.
-        None => verify_emitted_artifact(path, if link_ran { Some(started) } else { None }),
+        None => verify_emitted_artifact(&resolved, if link_ran { Some(started) } else { None }),
     }
 }
 
@@ -1500,6 +1533,62 @@ mod clock_freshness_contracts {
         let (start, end) = times(&p);
         assert_eq!(
             verify_build_artifact(&p, None, start, end, false),
+            ArtifactVerdict::Ok
+        );
+    }
+    #[test]
+    fn windows_exe_fallback_resolves_only_existing_exe_and_prefers_bare() {
+        let f = Fixture::new();
+        let bare = f.path("plain_out");
+        let exe = f.path("plain_out.exe");
+        assert_eq!(
+            resolve_emitted_output_path_for_os(&bare, false),
+            bare,
+            "non-Windows targets never rewrite the output spelling"
+        );
+        assert_eq!(
+            resolve_emitted_output_path_for_os(&bare, true),
+            bare,
+            "neither spelling exists yet: keep the bare path"
+        );
+        f.binary("plain_out.exe");
+        assert_eq!(resolve_emitted_output_path_for_os(&bare, true), exe);
+        f.binary("plain_out");
+        assert_eq!(
+            resolve_emitted_output_path_for_os(&bare, true),
+            bare,
+            "an existing bare output always wins"
+        );
+        assert_eq!(resolve_emitted_output_path_for_os(&exe, true), exe);
+    }
+    #[test]
+    fn windows_preexisting_exe_is_not_absent_for_its_bare_spelling() {
+        let f = Fixture::new();
+        let bare = f.path("old_out");
+        let exe = f.binary("old_out.exe");
+        if cfg!(windows) {
+            assert!(
+                AbsentOutputProof::capture(&bare).is_none(),
+                "an existing <path>.exe is not an absent output"
+            );
+            let (start, end) = times(&exe);
+            rejected(verify_build_artifact(&bare, None, start, end, true), "STALE");
+        } else {
+            assert!(AbsentOutputProof::capture(&bare).is_some());
+        }
+    }
+    #[test]
+    #[cfg(windows)]
+    fn windows_bare_output_verifies_fresh_exe_written_by_gnu_link() {
+        let f = Fixture::new();
+        let bare = f.path("fresh_plain_out");
+        let proof = AbsentOutputProof::capture(&bare);
+        assert!(proof.is_some());
+        f.binary("fresh_plain_out.exe");
+        let started = SystemTime::now() - Duration::from_secs(60);
+        let finished = SystemTime::now() + Duration::from_secs(60);
+        assert_eq!(
+            verify_build_artifact(&bare, proof, started, finished, true),
             ArtifactVerdict::Ok
         );
     }

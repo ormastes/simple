@@ -727,10 +727,46 @@ pub(super) fn eval_op_expr(
 
             let (mut left_val, mut right_val) = match pre_evaluated {
                 Some(values) => values,
-                None => (
+                None if !matches!(left.as_ref(), Expr::Float(_)) && !matches!(right.as_ref(), Expr::Float(_)) => (
                     evaluate_expr(left, env, functions, classes, enums, impl_methods)?,
                     evaluate_expr(right, env, functions, classes, enums, impl_methods)?,
                 ),
+                None => {
+                    // An untyped float literal beside an `f32` operand takes the
+                    // `f32` width, matching HIR literal typing on the JIT/native
+                    // lanes (`acc: f32 = acc + 0.05`). An explicit `0.05f64`
+                    // stays `Expr::TypedFloat` and still widens to `f64`.
+                    let f32_expected = || Some(simple_parser::ast::Type::Simple("f32".to_string()));
+                    let expected_f32 = matches!(
+                        crate::interpreter::current_expected_target_type(),
+                        Some(simple_parser::ast::Type::Simple(ref n)) if n == "f32"
+                    );
+                    let static_f32 = |e: &Expr| match e {
+                        Expr::TypedFloat(_, simple_parser::token::NumericSuffix::F32) => true,
+                        Expr::Cast { target_type, .. } => {
+                            matches!(target_type, simple_parser::ast::Type::Simple(n) if n == "f32")
+                        }
+                        Expr::Identifier(name) => {
+                            env.is_declared_f32(name) || matches!(env.get(name), Some(Value::Float32(_)))
+                        }
+                        _ => false,
+                    };
+                    let left_is_f32 = static_f32(left);
+                    let left_val = if matches!(left.as_ref(), Expr::Float(_)) && (expected_f32 || static_f32(right)) {
+                        let _g = crate::interpreter::push_expected_target_type(f32_expected());
+                        evaluate_expr(left, env, functions, classes, enums, impl_methods)?
+                    } else {
+                        evaluate_expr(left, env, functions, classes, enums, impl_methods)?
+                    };
+                    let left_now_f32 = left_is_f32 || matches!(left_val, Value::Float32(_));
+                    let right_val = if matches!(right.as_ref(), Expr::Float(_)) && (expected_f32 || left_now_f32) {
+                        let _g = crate::interpreter::push_expected_target_type(f32_expected());
+                        evaluate_expr(right, env, functions, classes, enums, impl_methods)?
+                    } else {
+                        evaluate_expr(right, env, functions, classes, enums, impl_methods)?
+                    };
+                    (left_val, right_val)
+                }
             };
             // Cross-unit / unit-vs-bare-scalar deny (mirrors the pure-Simple matrix in
             // `compiler/30.types/units/unit_ops.spl`, code SPL-UNIT-002). Only

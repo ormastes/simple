@@ -7288,6 +7288,39 @@ pub extern "C" fn rt_string_split(string: RuntimeValue, delimiter: RuntimeValue)
     }
 }
 
+/// Non-overlapping occurrence count of `delimiter` in `string` (the JIT's
+/// `s.count(needle)`), computed without allocating the `rt_string_split`
+/// parts array. Empty delimiter matches `rt_string_split(s, "").len() - 1`
+/// (`rt_string_char_count`). Twin of C `rt_string_count` (runtime_native.c).
+#[no_mangle]
+pub extern "C" fn rt_string_count(string: RuntimeValue, delimiter: RuntimeValue) -> i64 {
+    let str_len = rt_string_len(string);
+    let del_len = rt_string_len(delimiter);
+    if str_len < 0 || del_len < 0 {
+        return 0;
+    }
+    if del_len == 0 {
+        return rt_string_char_count(string);
+    }
+    let str_data = rt_string_data(string);
+    let del_data = rt_string_data(delimiter);
+    if str_data.is_null() || del_data.is_null() {
+        return 0;
+    }
+    unsafe {
+        let str_bytes = raw_bytes_slice(str_data, str_len);
+        let del_bytes = raw_bytes_slice(del_data, del_len);
+        let byte_find = collection_providers().byte_find;
+        let mut count = 0i64;
+        let mut start = 0usize;
+        while let Some(found) = byte_find(str_bytes, del_bytes, start) {
+            count += 1;
+            start = found + del_bytes.len();
+        }
+        count
+    }
+}
+
 /// Split a string at most `limit - 1` times, preserving the remainder.
 #[no_mangle]
 pub extern "C" fn rt_string_split_limit(string: RuntimeValue, delimiter: RuntimeValue, limit: i64) -> RuntimeValue {
@@ -8515,6 +8548,40 @@ pub extern "C" fn rt_slice_text_bytes(collection: RuntimeValue, start: i64, end:
             );
         }
         rt_string_new(data.add(start as usize), (end - start) as u64)
+    }
+}
+
+/// Todo 1125: `rt_slice_text_bytes` twin for the JIT release lane that NEVER
+/// returns its string receiver (not even for a whole-string `substring(0)`),
+/// so the caller can own and release the result. Non-string receivers and
+/// `step < 1` keep `rt_slice_text_bytes`'s behavior.
+#[no_mangle]
+pub extern "C" fn rt_string_slice_fresh(collection: RuntimeValue, start: i64, end: i64, step: i64) -> RuntimeValue {
+    let Some(str_ptr) = get_typed_ptr::<RuntimeString>(collection, HeapObjectType::String) else {
+        return rt_slice_text_bytes(collection, start, end, step);
+    };
+    if step != 1 {
+        return rt_slice_text_bytes(collection, start, end, step);
+    }
+    unsafe {
+        let len = (*str_ptr).len as i64;
+        let finish = end.max(0).min(len);
+        let begin = start.max(0).min(finish);
+        if begin >= finish {
+            return rt_string_new(std::ptr::null(), 0);
+        }
+        let data = str_ptr.add(1) as *const u8;
+        if crate::text_slice_audit::enabled() {
+            let src = std::slice::from_raw_parts(data, len as usize);
+            crate::text_slice_audit::note(
+                crate::text_slice_audit::site::RT_SLICE_RUST,
+                begin,
+                finish,
+                src,
+                &src[begin as usize..finish as usize],
+            );
+        }
+        rt_string_new(data.add(begin as usize), (finish - begin) as u64)
     }
 }
 
@@ -11991,6 +12058,25 @@ mod text_len_slice_codepoint_tests {
         // ASCII unchanged.
         assert_eq!(text_of(rt_slice(t("hello"), 1, 3, 1)), "el");
         assert_eq!(text_of(rt_slice(t("hello"), 3, 5, 1)), "lo");
+    }
+
+    #[test]
+    fn string_count_matches_split_len_minus_one() {
+        for (hay, needle, want) in [
+            ("abcabc", "bc", 2),
+            ("aaaa", "aa", 2),
+            ("abc", "z", 0),
+            ("", "a", 0),
+            ("", "", 0),
+            ("abc", "", 3),
+            ("h\u{e9}llo", "\u{e9}", 1),
+            ("h\u{e9}llo", "", 5),
+        ] {
+            let s = t(hay);
+            let d = t(needle);
+            assert_eq!(rt_string_count(s, d), want, "{hay:?}.count({needle:?})");
+            assert_eq!(rt_string_count(s, d), rt_array_len(rt_string_split(s, d)) - 1);
+        }
     }
 
     #[test]

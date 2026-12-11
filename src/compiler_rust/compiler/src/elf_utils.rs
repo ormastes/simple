@@ -690,6 +690,8 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_collection_set" => simple_runtime::rt_collection_set as *const () as usize,
         "rt_slice" => simple_runtime::rt_slice as *const () as usize,
         "rt_slice_text_bytes" => simple_runtime::rt_slice_text_bytes as *const () as usize,
+        "rt_string_slice_fresh" => simple_runtime::rt_string_slice_fresh as *const () as usize,
+        "rt_string_count" => simple_runtime::rt_string_count as *const () as usize,
         "rt_contains" => value::rt_contains as *const () as usize,
 
         // String operations
@@ -827,6 +829,7 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_eprintln_value" => value::rt_eprintln_value as *const () as usize,
         "rt_raw_u64_to_string" => value::rt_raw_u64_to_string as *const () as usize,
         "rt_raw_i64_to_string" => value::rt_raw_i64_to_string as *const () as usize,
+        "rt_raw_f32_to_string" => value::rt_raw_f32_to_string as *const () as usize,
         // Flat-optional print helpers: emitted for `print opt` (e.g.
         // `print s.parse_int()`). Without an explicit address here a Windows
         // JIT cannot reach them (no dlsym fallback for exe symbols) and strict

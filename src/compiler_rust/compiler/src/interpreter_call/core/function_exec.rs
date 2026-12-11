@@ -1085,6 +1085,7 @@ pub(crate) fn execute_function_body(
     // A declared unsigned scalar return (`-> u64`) must not hand the caller a
     // plain Int: `0xFFFF_8000_0000_0000` would compare as negative there.
     let result = crate::interpreter::coerce_to_declared_unsigned(result, func.return_type.as_ref());
+    let result = crate::interpreter::coerce_to_declared_float(result, func.return_type.as_ref());
 
     // Wrap in a ready future if async and requested. When the program has
     // the std.async Future class this builds the Future.from_value shape;

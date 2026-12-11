@@ -454,6 +454,21 @@ pub(crate) fn apply_abi_symbol_overrides(mir: &mut crate::mir::MirModule, rewrit
             .find_map(|a| a.strip_prefix("extern_runtime_name="))
             .map(str::to_string)
         {
+            // Todo 1141: `@extern("runtime", "rt_x")` on a BODY-LESS declaration
+            // is an alias to `rt_x`, but on a BODIED function the written body
+            // is the implementation in every lane (JIT, interpreter, pure-Simple,
+            // and native-build). Discarding the body here made `native-build`
+            // call `rt_x` while `simple run` executed `<body>` (and did not even
+            // fall back to `<body>` when `rt_x` was absent). HIR only emits
+            // `extern_runtime_name=` for body-less declarations; a body-less
+            // generic still lowers to an `Unreachable`-only stub block here.
+            let is_empty_stub = func.blocks.is_empty()
+                || func.blocks.iter().all(|b| {
+                    b.instructions.is_empty() && matches!(b.terminator, crate::mir::Terminator::Unreachable)
+                });
+            if !is_empty_stub {
+                continue;
+            }
             if func.name != c_sym {
                 renames.insert(func.name.clone(), c_sym.clone());
                 func.name = c_sym.clone();

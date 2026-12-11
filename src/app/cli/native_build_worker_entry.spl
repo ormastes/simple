@@ -11,7 +11,8 @@ use compiler.driver.driver_log_helpers.{build_trace_enabled, log_build_trace,
     build_trace_list}
 use compiler.driver.driver_build.native_file_worker_v1.{
     native_file_worker_env_failure_receipt_publish_v1, native_file_worker_role_requested_v1}
-use app.cli.native_build_main.{native_build_file_worker_admitted_entry_v1}
+use app.cli.native_build_main.{native_build_file_worker_admitted_entry_v1,
+    native_build_shard_aggregate_fail_reason_v1}
 use app.cli.native_build_inherited_worker_authority_v1.{native_build_inherited_worker_admit_v1}
 use compiler.driver.driver_build.native_mir_fork_v1.{
     native_mir_fork_env_memo_reset_v1,
@@ -151,7 +152,8 @@ pub fn run_native_build_worker_entry(args: [text]) -> i64:
             val _ums_after = env_unset("SIMPLE_MIR_SHARD")
             val task_rc = if persistent_shard_rc >= 0: persistent_shard_rc else: raw_rc
             if task_rc != 0:
-                val _r = native_build_worker_publish_failure_receipt_v1(task_args, task_rc, "")
+                val task_reason = native_build_shard_aggregate_fail_reason_v1()
+                val _r = native_build_worker_publish_failure_receipt_v1(task_args, task_rc, task_reason)
                 val no_modules: [text] = []
                 (task_rc, no_modules, "native-build persistent-shm task failed exit={task_rc}")
             else:
@@ -164,6 +166,13 @@ pub fn run_native_build_worker_entry(args: [text]) -> i64:
     val rc = cli_native_build_with_environment_variant_policy_v1(
         opened.user_args, opened.handoff.collection)
     if rc != 0:
-        val _r = native_build_worker_publish_failure_receipt_v1(opened.user_args, rc, "")
+        # The bare receipt used to publish an EMPTY reason: the parent then
+        # reported 'exited 1 without publishing a cause' with an empty stderr
+        # tail and the stall was undebuggable (bug
+        # native_build_file_worker_second_owner_exit1_empty_stderr_2026_12_11).
+        # The shard aggregate reason names the pool/shard failure the child
+        # already computed.
+        val fail_reason = native_build_shard_aggregate_fail_reason_v1()
+        val _r = native_build_worker_publish_failure_receipt_v1(opened.user_args, rc, fail_reason)
     log_build_trace("worker:done rc={rc}")
     rc
