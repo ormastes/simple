@@ -112,3 +112,11 @@ stack says otherwise.
 ## 2026-11-13 triage (P3 misc-a lane, work/p3-misc-a-20261113)
 
 **BLOCKED-needs-grant (confirmed)** — boot3/boot11 posture stands: crash owner is the self-hosted streaming-surface parse; no artifact/stack link to the 2026-10-27 ordering fix. Repro needs a full bootstrap + retained-core gdb run (heavy grant, Linux host).
+
+## Triage 2026-12-11 (subsystem plan 4 bootstrap-gated, a10fa9d4/sub4, base release/1.0.0 9646b50035e)
+
+Verdict: **needs-artifact:stage3**. Left open. No admitted Stage 3 or Stage 4 artifact exists on this host, and a concurrent bootstrap blocked starting one.
+
+Datapoint only, not admission evidence: on aarch64-unknown-linux-gnu, the admitted Stage 2 of pin `35861602ee8f` (an ancestor of this base) ran an UNSANCTIONED, unreceipted direct replay of the official Stage 3 argv/env. It used LLVM, dynload, `--threads 1`, `MemoryMax=48G` and entry closure `src/app/cli/main.spl`, and finished with rc=0 on 2026-12-08. It produced `/home/yoon/dev/stage3-direct-20261208/simple` (48,796,568 B, sha256 `6d4214e8b462d5c7…`; `--version` prints `Simple v1.0.0-rc.1`). Its build.log has 0 SEGV lines and complete load_sources/parse/hir/MIR phase markers. It passed the surface phase that crashed here, on a different arch and pin.
+
+Artifact needed to settle this record: an x86_64 admitted Stage 2 plus a Stage 3 native-build of the driver surface with core capture (gdb `bt`) retained.

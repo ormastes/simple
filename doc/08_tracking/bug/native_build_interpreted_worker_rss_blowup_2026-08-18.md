@@ -324,3 +324,9 @@ attribution command is unchanged from the 2026-11-10 addendum (Linux,
 ## Update 2026-12-08 (ARM64 Linux audit)
 
 - Source-verified `src/app/cli/native_build_main.spl` (`:1480`, `:2295`, `:3313`) and `src/app/cli/worker_hir_owner_v1.spl` (`:333`) still spawn child `run src/app/cli/native_build_worker.spl` invocations; `native-build` is out-of-lane here. Status remains `open`.
+
+## Triage 2026-12-11 (subsystem plan 4 bootstrap-gated, a10fa9d4/sub4, base release/1.0.0 9646b50035e)
+
+Verdict: **blocked:linux-gdb-attribution**. Left open. No admitted Stage 3 or Stage 4 artifact exists on this host, and a concurrent bootstrap blocked starting one.
+
+Artifact needed to settle this record: a Linux gdb/sampler run (>= 8 GB free) on an interpreted worker, per the 2026-11-10 addendum. The box was running a bootstrap during this triage.

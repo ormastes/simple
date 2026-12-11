@@ -88,3 +88,8 @@ receipt exception for this frozen recovery remains as recorded above.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 Not pursued in this lane: BLOCKED re-confirmed 2026-11-11 (lane boot23): frozen-worktree full-CLI SIGSEGV needs cargo/rustc + sanctioned full bootstrap. Not chaseable here.
+## Triage 2026-12-11 (subsystem plan 4 bootstrap-gated, a10fa9d4/sub4, base release/1.0.0 9646b50035e)
+
+Verdict: **blocked:frozen-worktree-full-cli**. Left open. No admitted Stage 3 or Stage 4 artifact exists on this host, and a concurrent bootstrap blocked starting one.
+
+Artifact needed to settle this record: the frozen Stage-4 worktree inputs plus a sanctioned full bootstrap with a typed-reason receipt.

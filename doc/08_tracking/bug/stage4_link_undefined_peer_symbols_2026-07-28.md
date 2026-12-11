@@ -2,7 +2,7 @@
 
 - **Date:** 2026-07-28
 - **Lane:** stage4 one-binary link (core-c-bootstrap), after all compile + archive blockers cleared
-- **Status:** open — link-stage; peer app-code symbol bugs
+- **Status:** resolved-disappeared 2026-12-11 — both peer symbols resolved at release/1.0.0 (see dated note at end)
 
 ## Progress
 Every earlier blocker is fixed and at origin: compile 1584/1584 green (closefrom,
@@ -65,3 +65,18 @@ into the closure). One symbol from a clean full-CLI link + deploy.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 link-stage peer-code symbol defects; owner: stage-4 link lane (needs full-CLI link runs this lane cannot perform).
+## Closed 2026-12-11 (subsystem plan 4 bootstrap-gated triage, a10fa9d4/sub4)
+
+Static re-verification at `release/1.0.0` `9646b50035e`. Statically verified: neither undefined symbol
+is still emitted:
+
+1. `resolved_theme_fingerprint`: repointed in `db98e38b5e4`. The symbol has 0 hits in
+   `src/` and `src/app/ui.web/html_css.spl:5,22` import and call `theme_package_fingerprint`.
+2. `run_test_api_server_with_inject`: `3fc056ba933` ("unify Calc TUI and UI access
+   surface") removed the `src/app/office/sheets/access_server.spl` call that pulled it into
+   the office closure. That file now uses `run_calc_access_session_host`. The mangler class
+   (an ambiguous facade-crossing public helper emitted as a bare extern) was fixed in
+   `29396416f44`, and `mangle_symbol_tests.rs:284` names this symbol.
+
+The remaining full-CLI link blocker is the unresolved-runtime-provider class. It stays open
+in `stage4_full_cli_unlinkable_579_unresolved_runtime_symbols_2026-09-01.md`.
