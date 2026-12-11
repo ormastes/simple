@@ -1,0 +1,137 @@
+"""
+Pooled connection reuse and resumable byte-range spool transfer unit tests (#786).
+
+**Requirements:** N/A
+**Plan:** doc/08_tracking/todo/package_registry_remaining_acceptance_2026-12-02.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_read_regular_no_follow_bounded_bytes}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.nogc_sync_mut.package.resumable_stream.{
+    TransferPoolConfig,
+    TransferConnectionPool,
+    parse_content_range,
+    ResumableSpoolTransfer
+}
+
+fn _bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < s.byte_len():
+        out.push(s.byte_at(i).to_u8())
+        i = i + 1
+    out
+
+fn _slice(src: [u8], start: i64, end_exclusive: i64) -> [u8]:
+    var out: [u8] = []
+    var i = start
+    while i < end_exclusive and i < src.len():
+        out.push(src[i])
+        i = i + 1
+    out
+
+describe "Pooled and Resumable Byte-Range Streaming (#786)":
+    it "pins connection pools to an https origin, reuses keep-alive slots, and enforces pool capacity":
+        step("acquires, exhausts, releases, and reuses pooled slots while refusing foreign origins")
+        val cfg = TransferPoolConfig.bounded(2, 4096, 1048576, 3).unwrap()
+        expect(TransferConnectionPool.create("http://insecure.example", cfg).is_err()).to_equal(true)
+
+        var pool = TransferConnectionPool.create("https://packages.simple-lang.org", cfg).unwrap()
+        expect(pool.acquire("https://evil.example").is_err()).to_equal(true)
+
+        val l1 = pool.acquire("https://packages.simple-lang.org").unwrap()
+        expect(l1.reused).to_equal(false)
+        val l2 = pool.acquire("https://packages.simple-lang.org").unwrap()
+        expect(l2.reused).to_equal(false)
+        expect(pool.active_count()).to_equal(2)
+        expect(pool.acquire("https://packages.simple-lang.org").is_err()).to_equal(true)
+
+        expect(pool.release(l1, true).is_ok()).to_equal(true)
+        expect(pool.idle_count()).to_equal(1)
+        val l3 = pool.acquire("https://packages.simple-lang.org").unwrap()
+        expect(l3.reused).to_equal(true)
+        expect(l3.slot_id).to_equal(l1.slot_id)
+        expect(pool.total_reuses).to_equal(1)
+
+        expect(pool.release(l2, false).is_ok()).to_equal(true)
+        expect(pool.release(l3, true).is_ok()).to_equal(true)
+        expect(pool.active_count()).to_equal(0)
+        expect(pool.idle_count()).to_equal(1)
+
+    it "resumes interrupted byte-range transfers from exact durable checkpoints and verifies final SHA-256":
+        step("streams chunk 1, simulates disconnect, resumes from exact byte offset, and verifies final output")
+        val parent = secure_temp_dir("/tmp", "pkg-resume-ok-").unwrap()
+        val spool_dir = parent + "/spool"
+        val dest_path = parent + "/artifact.spk"
+        val payload = _bytes("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-resumable-package-payload!")
+        val total = payload.len() as i64
+        val expected_sha = sha256_u8_hex(payload)
+        val etag = "\"etag-v1-abc\""
+        val origin = "https://packages.simple-lang.org"
+        val rpath = "/objects/sha256/" + expected_sha + ".spk"
+
+        # Session 1: receive first 32 bytes then simulate disconnect
+        var s1 = ResumableSpoolTransfer.begin_or_resume(spool_dir, "xfer-001", origin, rpath, total, expected_sha, etag).unwrap()
+        val req1 = s1.next_range_request(32).unwrap()
+        expect(req1.header_value).to_equal("bytes=0-31")
+        val chunk1 = _slice(payload, 0, 32)
+        val recv1 = s1.accept_range_chunk("bytes 0-31/{total}", etag, chunk1).unwrap()
+        expect(recv1).to_equal(32)
+        expect(s1.is_complete()).to_equal(false)
+        expect(s1.finalize_verified(dest_path).is_err()).to_equal(true)
+
+        # Session 2: resume from durable checkpoint at exact offset 32
+        var s2 = ResumableSpoolTransfer.begin_or_resume(spool_dir, "xfer-001", origin, rpath, total, expected_sha, etag).unwrap()
+        expect(s2.checkpoint.bytes_received).to_equal(32)
+        val req2 = s2.next_range_request(32).unwrap()
+        expect(req2.header_value).to_equal("bytes=32-63")
+        expect(s2.accept_range_chunk("bytes 32-63/{total}", etag, _slice(payload, 32, 64)).unwrap()).to_equal(64)
+
+        val req3 = s2.next_range_request(64).unwrap()
+        val last_idx = total - 1
+        expect(req3.header_value).to_equal("bytes=64-{last_idx}")
+        expect(s2.accept_range_chunk("bytes 64-{last_idx}/{total}", etag, _slice(payload, 64, total)).unwrap()).to_equal(total)
+        expect(s2.is_complete()).to_equal(true)
+
+        val verified = s2.finalize_verified(dest_path).unwrap()
+        expect(verified).to_equal(payload)
+        expect(file_read_regular_no_follow_bounded_bytes(dest_path, 4096).unwrap()).to_equal(payload)
+        expect(file_exists(spool_dir + "/xfer-001.part")).to_equal(false)
+        expect(file_exists(spool_dir + "/xfer-001.resume.sdn")).to_equal(false)
+
+        dir_remove_all(parent)
+
+    it "fails closed on ETag drift, non-contiguous Content-Range, short chunks, and final SHA-256 mismatch":
+        step("verifies strict Content-Range parsing and refusal of tampered or drifted resumed chunks")
+        expect(parse_content_range("bytes 0-9/100").is_ok()).to_equal(true)
+        expect(parse_content_range("items 0-9/100").is_err()).to_equal(true)
+        expect(parse_content_range("bytes 10-5/100").is_err()).to_equal(true)
+        expect(parse_content_range("bytes 0-100/100").is_err()).to_equal(true)
+
+        val parent = secure_temp_dir("/tmp", "pkg-resume-neg-").unwrap()
+        val spool_dir = parent + "/spool"
+        val payload = _bytes("abcdefghijklmnopqrstuvwxyz")
+        val total = payload.len() as i64
+        val wrong_sha = "1111111111111111111111111111111111111111111111111111111111111111"
+        val origin = "https://packages.simple-lang.org"
+
+        var s = ResumableSpoolTransfer.begin_or_resume(spool_dir, "xfer-neg", origin, "/pkg.spk", total, wrong_sha, "\"e1\"").unwrap()
+        # Reject ETag drift
+        expect(s.accept_range_chunk("bytes 0-9/{total}", "\"e2\"", _slice(payload, 0, 10)).is_err()).to_equal(true)
+        # Reject non-contiguous gap (start=1 instead of 0)
+        expect(s.accept_range_chunk("bytes 1-10/{total}", "\"e1\"", _slice(payload, 1, 11)).is_err()).to_equal(true)
+        # Reject short chunk relative to Content-Range
+        expect(s.accept_range_chunk("bytes 0-9/{total}", "\"e1\"", _slice(payload, 0, 5)).is_err()).to_equal(true)
+        # Accept valid chunks, then refuse resume with mismatched ETag and refuse finalize with wrong SHA-256
+        expect(s.accept_range_chunk("bytes 0-9/{total}", "\"e1\"", _slice(payload, 0, 10)).unwrap()).to_equal(10)
+        expect(ResumableSpoolTransfer.begin_or_resume(spool_dir, "xfer-neg", origin, "/pkg.spk", total, wrong_sha, "\"e-other\"").is_err()).to_equal(true)
+        val last_idx = total - 1
+        expect(s.accept_range_chunk("bytes 10-{last_idx}/{total}", "\"e1\"", _slice(payload, 10, total)).unwrap()).to_equal(total)
+        expect(s.finalize_verified(parent + "/out.spk").is_err()).to_equal(true)
+        expect(file_exists(parent + "/out.spk")).to_equal(false)
+
+        dir_remove_all(parent)

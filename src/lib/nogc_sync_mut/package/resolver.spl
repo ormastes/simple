@@ -15,6 +15,20 @@ use std.nogc_sync_mut.package.lockfile.{
     dependency_source_to_string, validate_checksum, validate_lockfile_detailed
 }
 
+pub enum UpdateScope:
+    Exact
+    Patch
+    Minor
+    Latest
+
+pub struct TargetSpec:
+    os: text
+    arch: text
+
+impl TargetSpec:
+    fn triple() -> text:
+        "{self.arch}-{self.os}"
+
 @allow(primitive_api) # reason: yanked flag is an index release status field
 pub struct RegistryPackageRelease:
     name: text
@@ -145,6 +159,63 @@ fn _trail_contains(trail: [text], target: text) -> bool:
             return true
     false
 
+fn _dfs_selected_cycle(node: text, selected: Dict<text, RegistryPackageRelease>,
+        color: Dict<text, i64>, trail: [text]) -> text?:
+    color[node] = 1
+    val rel = selected[node]
+    for child_dep in rel.dependencies:
+        if child_dep.optional:
+            continue
+        val cname = child_dep.name
+        if not selected.contains_key(cname):
+            continue
+        val st = if color.contains_key(cname): color[cname] else: 0
+        if st == 1:
+            var ctrail: [text] = []
+            for t in trail:
+                ctrail.push(t)
+            ctrail.push(cname)
+            return Some("Dependency cycle detected: " + ctrail.join(" -> "))
+        if st == 0:
+            var next_trail: [text] = []
+            for t in trail:
+                next_trail.push(t)
+            next_trail.push(cname)
+            val sub = _dfs_selected_cycle(cname, selected, color, next_trail)
+            if sub.is_some():
+                return sub
+    color[node] = 2
+    None
+
+fn _detect_cycle_in_selected(selected: Dict<text, RegistryPackageRelease>) -> text?:
+    var color: Dict<text, i64> = {}
+    for k in selected.keys():
+        color[k] = 0
+    for k in selected.keys():
+        if color[k] == 0:
+            val found = _dfs_selected_cycle(k, selected, color, [k])
+            if found.is_some():
+                return found
+    None
+
+fn _dedup_sorted_strings(items: [text]) -> [text]:
+    val sorted = _sort_strings(items)
+    var out: [text] = []
+    for s in sorted:
+        if out.is_empty() or out[out.len() - 1] != s:
+            out.push(s)
+    out
+
+fn _string_lists_equal(a: [text], b: [text]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
 fn _ordered_candidates(name: text, constraint: VersionConstraint, catalog: RegistryCatalog,
         preferred_lock: Lockfile?, options: ResolveOptions) -> ([RegistryPackageRelease], text):
     val all = _sort_releases_desc(catalog.releases_for(name))
@@ -239,18 +310,13 @@ fn _solve_recursive(queue: [PendingRequirement], idx: i64, catalog: RegistryCata
         if not satisfies_with_options(chosen.version, dep.constraint, options.allow_prerelease):
             state.last_conflict = "Version conflict for '{dep.name}': '{req.parent}' incompatible with already selected {chosen.version.to_string()}"
             return false
-        # Still check transitive cycle along req.trail into chosen's dependencies
-        for child_dep in chosen.dependencies:
-            if child_dep.optional:
-                continue
-            if _trail_contains(req.trail, child_dep.name):
-                var cycle_trail: [text] = []
-                for t in req.trail:
-                    cycle_trail.push(t)
-                cycle_trail.push(dep.name)
-                cycle_trail.push(child_dep.name)
-                state.last_conflict = "Dependency cycle detected: " + cycle_trail.join(" -> ")
+        # Check full multi-hop cycle reachability in currently selected graph
+        match _detect_cycle_in_selected(state.selected):
+            case Some(cycle_msg):
+                state.last_conflict = cycle_msg
                 return false
+            case None:
+                pass_do_nothing("acyclic selected graph")
         return _solve_recursive(queue, idx + 1, catalog, preferred_lock, options, state)
 
     val (candidates, cand_err) = _ordered_candidates(dep.name, dep.constraint, catalog, preferred_lock, options)
@@ -262,6 +328,14 @@ fn _solve_recursive(queue: [PendingRequirement], idx: i64, catalog: RegistryCata
     for cand in candidates:
         state.selected = _copy_selected(snapshot)
         state.selected[dep.name] = cand
+
+        # Prune candidate immediately if it introduces any multi-hop cycle in selected graph
+        match _detect_cycle_in_selected(state.selected):
+            case Some(cycle_msg):
+                state.last_conflict = cycle_msg
+                continue
+            case None:
+                pass_do_nothing("candidate preserves acyclicity")
 
         var next_queue: [PendingRequirement] = []
         for q in queue:
@@ -335,7 +409,7 @@ pub fn resolve_dependency_graph(root: Manifest, catalog: RegistryCatalog,
                 continue
             val child_rel = state.selected[child_dep.name]
             dep_refs.push("{child_dep.name}@{child_rel.version.to_string()}")
-        val sorted_dep_refs = _sort_strings(dep_refs)
+        val sorted_dep_refs = _dedup_sorted_strings(dep_refs)
         nodes.push(ResolvedGraphNode(
             name: rel.name,
             version: rel.version,
@@ -375,21 +449,32 @@ pub fn resolve_dependency_graph(root: Manifest, catalog: RegistryCatalog,
 @allow(primitive_api) # reason: explicit boolean dev/yanked flags for frozen replay
 pub fn resolve_frozen_lockfile(root: Manifest, catalog: RegistryCatalog,
         lockfile: Lockfile, include_dev: bool, allow_yanked: bool) -> GraphResolutionResult:
+    val opts = ResolveOptions(
+        include_dev: include_dev,
+        allow_prerelease: false,
+        allow_yanked: allow_yanked,
+        max_steps: 2048
+    )
+    resolve_frozen_lockfile_with_options(root, catalog, lockfile, opts)
+
+pub fn resolve_frozen_lockfile_with_options(root: Manifest, catalog: RegistryCatalog,
+        lockfile: Lockfile, options: ResolveOptions) -> GraphResolutionResult:
     """Replay an existing lockfile strictly in frozen mode:
     - Lockfile must pass full checksum, source, reference, and acyclicity validation.
-    - Every root and transitive dependency must be locked, match catalog checksum & source,
-      satisfy all declared SemVer constraints, and contain zero missing or unreferenced nodes."""
+    - Every root and transitive dependency must be locked, match catalog checksum, source,
+      and exact sorted dependency edges, satisfy all declared SemVer/prerelease constraints,
+      and contain zero missing or unreferenced nodes."""
     match validate_lockfile_detailed(lockfile):
         case Err(err):
             return GraphResolutionResult(
                 nodes: [],
                 conflicts: ["Frozen lockfile invalid: {err}"],
-                lockfile: nil
+                lockfile: None
             )
         case Ok(_):
             pass_do_nothing("lockfile valid")
 
-    val root_deps = if include_dev: root.all_dependencies() else: root.dependencies
+    val root_deps = if options.include_dev: root.all_dependencies() else: root.dependencies
     var visited: Dict<text, bool> = {}
     var queue: [PendingRequirement] = []
     for dep in root_deps:
@@ -411,46 +496,46 @@ pub fn resolve_frozen_lockfile(root: Manifest, catalog: RegistryCatalog,
             return GraphResolutionResult(
                 nodes: [],
                 conflicts: ["Frozen replay cycle detected: " + ctrail.join(" -> ")],
-                lockfile: nil
+                lockfile: None
             )
 
         val locked_pkg = match lockfile.find_package(dep.name):
-            Some(lp): lp
-            nil:
+            case Some(lp): lp
+            case None:
                 return GraphResolutionResult(
                     nodes: [],
                     conflicts: ["Frozen lockfile missing required package '{dep.name}' (required by '{req.parent}')"],
-                    lockfile: nil
+                    lockfile: None
                 )
 
-        if not satisfies_with_options(locked_pkg.version, dep.constraint, true):
+        if not satisfies_with_options(locked_pkg.version, dep.constraint, options.allow_prerelease):
             return GraphResolutionResult(
                 nodes: [],
                 conflicts: ["Frozen package '{dep.name}@{locked_pkg.version.to_string()}' violates constraint from '{req.parent}'"],
-                lockfile: nil
+                lockfile: None
             )
 
         val rel = match catalog.find_release(dep.name, locked_pkg.version):
-            Some(r): r
-            nil:
+            case Some(r): r
+            case None:
                 return GraphResolutionResult(
                     nodes: [],
                     conflicts: ["Frozen package '{dep.name}@{locked_pkg.version.to_string()}' not found in registry catalog"],
-                    lockfile: nil
+                    lockfile: None
                 )
 
-        if rel.yanked and not allow_yanked:
+        if rel.yanked and not options.allow_yanked:
             return GraphResolutionResult(
                 nodes: [],
                 conflicts: ["Frozen package '{dep.name}@{locked_pkg.version.to_string()}' is yanked"],
-                lockfile: nil
+                lockfile: None
             )
 
         if rel.checksum != locked_pkg.checksum:
             return GraphResolutionResult(
                 nodes: [],
                 conflicts: ["Frozen checksum mismatch for '{dep.name}@{locked_pkg.version.to_string()}'"],
-                lockfile: nil
+                lockfile: None
             )
 
         val expected_source = dependency_source_to_string(rel.source)
@@ -458,7 +543,7 @@ pub fn resolve_frozen_lockfile(root: Manifest, catalog: RegistryCatalog,
             return GraphResolutionResult(
                 nodes: [],
                 conflicts: ["Frozen source mismatch for '{dep.name}': lock='{locked_pkg.source}', catalog='{expected_source}'"],
-                lockfile: nil
+                lockfile: None
             )
 
         if not visited.contains_key(dep.name):
@@ -472,12 +557,12 @@ pub fn resolve_frozen_lockfile(root: Manifest, catalog: RegistryCatalog,
                 if child_dep.optional:
                     continue
                 val child_lp = match lockfile.find_package(child_dep.name):
-                    Some(cp): cp
-                    nil:
+                    case Some(cp): cp
+                    case None:
                         return GraphResolutionResult(
                             nodes: [],
                             conflicts: ["Frozen lockfile missing transitive dependency '{child_dep.name}' of '{dep.name}'"],
-                            lockfile: nil
+                            lockfile: None
                         )
                 dep_refs.push("{child_dep.name}@{child_lp.version.to_string()}")
                 queue.push(PendingRequirement(
@@ -485,19 +570,27 @@ pub fn resolve_frozen_lockfile(root: Manifest, catalog: RegistryCatalog,
                     dep: child_dep,
                     trail: next_trail
                 ))
+            val expected_edges = _dedup_sorted_strings(dep_refs)
+            val locked_edges = _dedup_sorted_strings(locked_pkg.dependencies)
+            if not _string_lists_equal(expected_edges, locked_edges):
+                return GraphResolutionResult(
+                    nodes: [],
+                    conflicts: ["Frozen dependency edges mismatch for '{dep.name}@{locked_pkg.version.to_string()}'"],
+                    lockfile: None
+                )
             nodes_map[dep.name] = ResolvedGraphNode(
                 name: rel.name,
                 version: rel.version,
                 source: rel.source,
                 checksum: rel.checksum,
-                dependencies: _sort_strings(dep_refs)
+                dependencies: expected_edges
             )
 
     if visited.keys().len() != lockfile.packages.len():
         return GraphResolutionResult(
             nodes: [],
             conflicts: ["Frozen lockfile contains unreferenced extra packages ({lockfile.packages.len()} locked vs {visited.keys().len()} reachable)"],
-            lockfile: nil
+            lockfile: None
         )
 
     var sorted_names = _sort_strings(nodes_map.keys())
@@ -511,6 +604,78 @@ pub fn resolve_frozen_lockfile(root: Manifest, catalog: RegistryCatalog,
         lockfile: Some(lockfile)
     )
 
+pub fn resolve_dependency_graph_with_update_scope(root: Manifest, catalog: RegistryCatalog,
+        preferred_lock: Lockfile?, update_package: text, scope: UpdateScope,
+        options: ResolveOptions) -> GraphResolutionResult:
+    """Resolve dependency graph while updating a specific package within Exact/Patch/Minor/Latest
+    scope and keeping unrelated locked packages preferred at their prior lock versions."""
+    var filtered_pref: Lockfile? = preferred_lock
+    var scoped_catalog = catalog
+    match preferred_lock:
+        case Some(lock):
+            match lock.find_package(update_package):
+                case Some(prior_pkg):
+                    # Keep non-target preferences intact; drop target preference unless Exact
+                    var kept_pkgs: [LockedPackage] = []
+                    for lp in lock.packages:
+                        if lp.name != update_package or scope == UpdateScope.Exact:
+                            kept_pkgs.push(lp)
+                    filtered_pref = Some(Lockfile(
+                        version: lock.version,
+                        generated: lock.generated,
+                        packages: kept_pkgs
+                    ))
+                    # Filter target package releases in catalog according to update scope
+                    var scoped_constraint = match scope:
+                        case UpdateScope.Exact: VersionConstraint.Exact(version: prior_pkg.version)
+                        case UpdateScope.Patch: VersionConstraint.Tilde(version: prior_pkg.version)
+                        case UpdateScope.Minor: VersionConstraint.Caret(version: prior_pkg.version)
+                        case UpdateScope.Latest: VersionConstraint.Any
+                    var next_cat = RegistryCatalog.empty()
+                    for pkg_name in catalog.packages.keys():
+                        for rel in catalog.releases_for(pkg_name):
+                            if pkg_name == update_package:
+                                if satisfies_with_options(rel.version, scoped_constraint, options.allow_prerelease):
+                                    next_cat.add_release(rel)
+                            else:
+                                next_cat.add_release(rel)
+                    scoped_catalog = next_cat
+                case None:
+                    pass_do_nothing("update package not present in prior lock")
+        case None:
+            pass_do_nothing("no prior preference lock")
+    resolve_dependency_graph(root, scoped_catalog, filtered_pref, options)
+
+fn _release_matches_target(allowed_targets: [text], target: TargetSpec) -> bool:
+    val full = target.triple()
+    for t in allowed_targets:
+        if t == "all" or t == "*" or t == full or t == target.os:
+            return true
+    false
+
+pub fn filter_catalog_for_target(catalog: RegistryCatalog, target_tags: Dict<text, [text]>,
+        target: TargetSpec) -> RegistryCatalog:
+    """Filter registry catalog releases to those compatible with target (arch-os / os / all)."""
+    var filtered = RegistryCatalog.empty()
+    for pkg_name in catalog.packages.keys():
+        for rel in catalog.releases_for(pkg_name):
+            val key = "{rel.name}@{rel.version.to_string()}"
+            if target_tags.contains_key(key):
+                if _release_matches_target(target_tags[key], target):
+                    filtered.add_release(rel)
+            else:
+                filtered.add_release(rel)
+    filtered
+
+pub fn resolve_dependency_graph_for_target(root: Manifest, catalog: RegistryCatalog,
+        target_tags: Dict<text, [text]>, target: TargetSpec, preferred_lock: Lockfile?,
+        options: ResolveOptions) -> GraphResolutionResult:
+    """Filter catalog releases for the requested target host and resolve deterministically."""
+    val scoped = filter_catalog_for_target(catalog, target_tags, target)
+    resolve_dependency_graph(root, scoped, preferred_lock, options)
+
+export UpdateScope, TargetSpec
 export RegistryPackageRelease, RegistryCatalog, ResolveOptions
 export ResolvedGraphNode, GraphResolutionResult
-export resolve_dependency_graph, resolve_frozen_lockfile
+export resolve_dependency_graph, resolve_frozen_lockfile, resolve_frozen_lockfile_with_options
+export resolve_dependency_graph_with_update_scope, filter_catalog_for_target, resolve_dependency_graph_for_target
