@@ -4,40 +4,79 @@
 """
 # Stale-Arity Enum Pattern
 
-**Bug:** seed_stale_arity_enum_pattern_silently_unmatched_2026-12-11 (P1, open)
-**Status:** RED on the seed cranelift JIT, green on the interpreter
+**Bug:** seed_stale_arity_enum_pattern_silently_unmatched_2026-12-11 (P1)
+**Ruling:** Fable 2026-12-11 item 12 -- an enum pattern whose slot count
+differs from the declared variant is a compile error in every lane.
 
 ## Overview
 
-A pattern with fewer fields than its variant (`St.Let(name, _, _)` against
-the 4-field `St.Let(K, text, i64, i64)`) must never bind. On the seed JIT
-(`SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run <this spec>`, and every `run` of a
-script with `main`) it matches by prefix and binds `name` to the first field,
-the `K` value. The interpreter (the `test` lane) does not match it: with a
-wildcard arm the value reaches the wildcard, and without one it traps
-`match statement exhausted`. The contract here is the minimum, that the
-stale arm never matches; the full fix is a compile-time arity error.
+`St.Let(name, _, _)` against the 4-field `St.Let(K, text, i64, i64)` used to
+match by PREFIX on the seed JIT (binding `name` to the `K` value, exit 0) and
+silently fall to the wildcard on the seed interpreter. Both are wrong results.
+The seed now rejects it in HIR lowering (JIT and AOT) and in the interpreter's
+pattern path; the pure HIR lowering (`expression_components.spl`) already
+rejected it. Each scenario compiles a fixture under `fixtures/` through
+`simple run`, because an ill-formed program cannot live inside this spec.
+
+If a scenario fails, inspect `check_enum_pattern_arity` in
+src/compiler_rust/compiler/src/hir/lower/expr/control.rs and the arity check
+in `pattern_matches` (src/compiler_rust/compiler/src/interpreter_patterns.rs).
 """
 use std.spec.step
 use std.spipe.*
+use app.io.mod (shell)
 
-enum K:
-    A
-    B
+fn run_fixture(name: text, mode: text) -> (i64, text):
+    val mode_env = if mode == "interpret": "SIMPLE_EXECUTION_MODE=interpret" else: "-u SIMPLE_EXECUTION_MODE"
+    val cmd = "if [ -n \"$SIMPLE_BINARY\" ] && [ -x \"$SIMPLE_BINARY\" ]; then S=\"$SIMPLE_BINARY\"; elif [ -n \"$SIMPLE_RUNTIME\" ] && [ -x \"$SIMPLE_RUNTIME\" ]; then S=\"$SIMPLE_RUNTIME\"; elif [ -x bin/simple.exe ]; then S=bin/simple.exe; else S=bin/simple; fi; env " + mode_env + " SIMPLE_RUST_SEED_WARNING=0 \"$S\" run test/01_unit/compiler/35.semantics/fixtures/" + name + " 2>&1"
+    val result = shell(cmd)
+    (result.exit_code, result.stdout)
 
-enum St:
-    Let(K, text, i64, i64)
-    Other(i64)
-
-fn classify(s: St) -> text:
-    match s:
-        case St.Let(name, _, _):
-            "stale arm bound {name}"
-        case _:
-            "wildcard"
+fn expect_rejected(name: text, mode: text):
+    val (code, out) = run_fixture(name, mode)
+    expect(code == 0).to_equal(false)
+    expect(out).to_contain("enum pattern payload arity differs")
+    expect(out.contains("result=")).to_equal(false)
 
 describe "stale-arity enum pattern":
-    it "does not match a 3-field pattern against a 4-field variant":
+    it "rejects a 3-slot pattern against a local 4-field variant on the JIT lane":
         # @req REQ-SSPEC-UNIT
-        step("the value reaches the wildcard arm instead of misbinding the first field")
-        expect(classify(St.Let(K.A, "x", 1, 2))).to_equal("wildcard")
+        step("seed JIT: St.Let(name, _, _) no longer binds name to the first field")
+        expect_rejected("stale_arity_local_enum.spl", "default")
+
+    it "rejects a 3-slot pattern against a local 4-field variant on the interpreter lane":
+        # @req REQ-SSPEC-UNIT
+        step("seed interpreter: the arm is an error, not a silent wildcard")
+        expect_rejected("stale_arity_local_enum.spl", "interpret")
+
+    it "rejects the imported std.common.parser Stmt.Let incident shape on both lanes":
+        # @req REQ-SSPEC-UNIT
+        step("the cross-module enum that caused the incident is checked too")
+        expect_rejected("stale_arity_imported_enum.spl", "default")
+        expect_rejected("stale_arity_imported_enum.spl", "interpret")
+
+    it "rejects one binder against a 2-field variant on both lanes":
+        # @req REQ-SSPEC-UNIT
+        step("a single binder no longer swallows a multi-field payload")
+        expect_rejected("stale_arity_single_binder.spl", "default")
+        expect_rejected("stale_arity_single_binder.spl", "interpret")
+
+    it "still compiles exact-arity, payload-less and if-val patterns on both lanes":
+        # @req REQ-SSPEC-UNIT
+        step("negative control: no false positive")
+        val (code, out) = run_fixture("stale_arity_ok.spl", "default")
+        expect(out).to_contain("result=let x 3 other 5 true other7")
+        expect(code).to_equal(0)
+        val (icode, iout) = run_fixture("stale_arity_ok.spl", "interpret")
+        expect(iout).to_contain("result=let x 3 other 5 true other7")
+        expect(icode).to_equal(0)
+
+    it "does not judge a pattern against a same-named enum from another module":
+        # @req REQ-SSPEC-UNIT
+        step("negative control: Stmt.Let has 4 fields in std.common.parser and 3 in std.gc_async_mut.pure")
+        val (code, out) = run_fixture("stale_arity_same_name_ok.spl", "default")
+        expect(out).to_contain("result=let x")
+        expect(code).to_equal(0)
+        val (icode, iout) = run_fixture("stale_arity_same_name_ok.spl", "interpret")
+        expect(iout).to_contain("result=let x")
+        expect(icode).to_equal(0)

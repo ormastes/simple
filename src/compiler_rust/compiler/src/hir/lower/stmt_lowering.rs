@@ -4104,6 +4104,7 @@ impl Lowerer {
         }
 
         // Generate the condition for this pattern
+        self.check_enum_pattern_arity(&arm.pattern, subject_ty)?;
         self.current_pattern_span = Some((arm.span.line, arm.span.column));
         let condition = self.lower_pattern_condition_stmt(subject_idx, subject_ty, &arm.pattern, ctx)?;
 
@@ -4178,6 +4179,7 @@ impl Lowerer {
         pattern: &Pattern,
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
+        self.check_enum_pattern_arity(pattern, subject_ty)?;
         if matches!(pattern, Pattern::Identifier(_) | Pattern::MutIdentifier(_)) {
             return Ok(HirExpr {
                 kind: HirExprKind::BuiltinCall {
