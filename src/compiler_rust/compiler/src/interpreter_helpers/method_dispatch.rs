@@ -1817,6 +1817,57 @@ mod tests {
     }
 }
 
+/// Whether the receiver's `method_missing` hook accepts the trailing `block`
+/// argument (`method_missing(name, args, block)`). Two-parameter hooks
+/// (`method_missing(name, args)`, with or without an explicit `self`) receive
+/// only `(name, args)`. Defaults to `true` when no hook is declared so
+/// `find_method_and_exec` keeps its existing lookup behaviour.
+fn method_missing_accepts_block(
+    class: &str,
+    fields: &Arc<HashMap<String, Value>>,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    impl_methods: &ImplMethods,
+) -> bool {
+    let accepts = |func: &FunctionDef| {
+        let bindable: Vec<_> = func.params.iter().filter(|p| p.name != "self").collect();
+        bindable.len() >= 3 || bindable.iter().any(|p| p.variadic)
+    };
+    if let Some(class_def) = crate::interpreter::resolve_class_for_receiver(classes, class, fields) {
+        if let Some(func) = class_def.methods.iter().find(|m| m.name == METHOD_MISSING) {
+            return accepts(func);
+        }
+    }
+    if let Some(func) = impl_methods.get(class).and_then(|ms| ms.iter().find(|m| m.name == METHOD_MISSING)) {
+        return accepts(func);
+    }
+    if let Some(func) = crate::interpreter::GLOBAL_IMPL_METHODS.with(|cell| {
+        cell.borrow()
+            .get(class)
+            .and_then(|ms| ms.iter().find(|m| m.name == METHOD_MISSING).cloned())
+    }) {
+        return accepts(&func);
+    }
+    if let Some(func) = TRAIT_IMPLS.with(|cell| {
+        cell.borrow().iter().find_map(|((_, type_name), ms)| {
+            if type_name == class {
+                ms.iter().find(|m| m.name == METHOD_MISSING).cloned()
+            } else {
+                None
+            }
+        })
+    }) {
+        return accepts(&func);
+    }
+    if let Some(func) = BLANKET_IMPL_METHODS.with(|cell| {
+        cell.borrow()
+            .values()
+            .find_map(|ms| ms.iter().find(|m| m.name == METHOD_MISSING).cloned())
+    }) {
+        return accepts(&func);
+    }
+    true
+}
+
 /// Try to call method_missing hook on a class/struct object.
 /// Returns Ok(Some(value)) if method_missing found, Ok(None) if not found.
 #[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
@@ -1831,7 +1882,10 @@ pub(crate) fn try_method_missing(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Option<Value>, CompileError> {
-    let mm_args = build_method_missing_args(method, args);
+    let mut mm_args = build_method_missing_args(method, args);
+    if !method_missing_accepts_block(class, fields, classes, impl_methods) {
+        mm_args.truncate(2);
+    }
     find_method_and_exec(
         METHOD_MISSING,
         &mm_args,

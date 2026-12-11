@@ -2876,7 +2876,7 @@ impl Lowerer {
             }
         });
         let hir_args = match (method, element_ty.or(callback_param_ty), args) {
-            ("map" | "filter", Some(element_ty), [arg]) => {
+            ("map" | "filter" | "any" | "all", Some(element_ty), [arg]) => {
                 if let Expr::Lambda {
                     params,
                     body,

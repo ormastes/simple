@@ -31,3 +31,30 @@ Bind the literal to a typed local first: `val no_modules: [text] = []` and use
 `expect_err`: when it starts lowering, delete it and close this bug.
 `fn_arg_with_typed_empty_array_is_accepted` covers the workaround.
 Related: `typed_empty_array_constructor_rejected_2026-08-10.md`.
+
+## Root cause and fix (2026-12-11, Lane 2)
+
+- **Root cause:** `lower_if` (`src/compiler_rust/compiler/src/hir/lower/expr/control.rs`)
+  lowered `then_branch` / `else_branch` without propagating `expected_target_type`,
+  and `lower_tuple` (`hir/lower/expr/collections.rs`) lowered every element with
+  no expected type. Inside an arm tuple `(1, [], "failed")`, `[]` therefore
+  defaulted to `[i32; 0]`. The sibling weak-empty join in `lower_if` only
+  inspected top-level `[]` arms (`expr_is_empty_array_literal`), never tuple
+  elements, so MIR allocated the empty array as a generic `[i32]` word array
+  instead of the sibling/expected element representation (e.g. `[u8]` byte
+  storage).
+- **Fix:**
+  1. `lower_if` threads `self.expected_target_type` into both arms (restoring it
+     on every exit path), and `lower_tuple` threads matching `HirType::Tuple`
+     element types into each element.
+  2. Added `retype_tuple_arm_empty_arrays` / `retype_empty_array_against_type`
+     in `control.rs`: when one `if` arm is a tuple (possibly through a do-block
+     or nested `if`) containing a genuinely empty `[]` at a position where the
+     concrete sibling tuple holds an array, the `[]` leaf is retyped to
+     `[element; 0]` and the join slot to `[element]`. `[x; 0]` repeats
+     (`ast_expr_tail_is_array_repeat`) and populated arrays are never retyped.
+- **Tests:** `hir/lower/tests/conditional_empty_array_tests.rs` adds
+  `if_arm_tuple_empty_array_takes_sibling_element_type`,
+  `if_arm_tuple_empty_array_takes_expected_fn_result_element_type`, and
+  `if_arm_tuple_array_repeat_keeps_its_element_and_mismatch_still_fails`;
+  `fn_arg_signature_diag_tests.rs` (including the `empty_ok` repro) passes.

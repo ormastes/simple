@@ -157,7 +157,7 @@ pub(crate) use interpreter_control::exec_with;
 pub(crate) mod dispatch_profile;
 pub mod sampler;
 mod expr;
-pub(crate) use expr::evaluate_expr;
+pub(crate) use expr::{evaluate_expr, numeric_float_equality, uint64_word_eq};
 
 mod bitfield_runtime;
 pub(crate) use bitfield_runtime::{instantiate_bitfield, register_bitfield, update_bitfield_field};
@@ -248,8 +248,9 @@ pub(crate) use interpreter_eval::record_resolved_import_binding;
 mod interpreter_method;
 use interpreter_method::{evaluate_method_call, evaluate_method_call_with_self_update};
 pub(crate) use interpreter_method::{
-    eval_bdd_matcher_on_values, evaluate_call_args, find_and_exec_method_with_self, find_and_exec_method_with_self_owned,
-    exec_resolved_method_with_self_owned_values, resolve_object_method, ResolvedMethod, shared_text_is_ascii, text_cp_len,
+    call_callable_field, eval_bdd_matcher_on_values, evaluate_call_args, find_and_exec_method_with_self,
+    find_and_exec_method_with_self_owned, exec_resolved_method_with_self_owned_values, resolve_object_method,
+    ResolvedMethod, shared_text_is_ascii, text_cp_len,
 };
 pub(crate) use interpreter_method::{dict_read_method_on_values, lookup_class_method_index, lookup_impl_method_index};
 use interpreter_method::{evaluate_negated_bdd_matcher, is_argless_bdd_matcher, peel_bdd_matcher_receiver};

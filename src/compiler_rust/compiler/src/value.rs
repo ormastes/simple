@@ -3778,11 +3778,21 @@ impl Value {
     /// Without the second bridge every `expect(f()).to_equal(v)` on a function
     /// returning `T?` compares `Option::Some(v)` against `v` and reports a
     /// FALSE FAILURE, while `to_not_equal(v)` reports a FALSE PASS.
+    ///
+    /// Numeric scalars compare with the same `u64` word and mixed int/float
+    /// promotion rules as `BinOp::Eq` (`interpreter/expr/ops.rs`).
     pub fn nullable_eq(&self, other: &Value) -> bool {
         if self.is_nil_like() || other.is_nil_like() {
             return self.is_nil_like() && other.is_nil_like();
         }
-        self.unwrap_option_payload() == other.unwrap_option_payload()
+        let l = self.unwrap_option_payload();
+        let r = other.unwrap_option_payload();
+        if let Some(eq) =
+            crate::interpreter::uint64_word_eq(l, r).or_else(|| crate::interpreter::numeric_float_equality(l, r))
+        {
+            return eq;
+        }
+        l == r
     }
 
     /// Create a new fixed-size array with runtime size checking

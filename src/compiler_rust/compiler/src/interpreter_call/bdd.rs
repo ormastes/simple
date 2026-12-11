@@ -1118,13 +1118,13 @@ fn collapse_assertion_operand(expr: &Expr, value: &Value) -> Value {
 }
 
 /// `left <op> right` over ALREADY-EVALUATED operands, through the standard
-/// binary evaluator so ordering semantics (unsigned, float, text, `__lt__`)
-/// stay identical to `simple run`. The values are bound to NUL-prefixed
-/// temporaries no source name can spell — the same pattern as the compound
-/// field-setter path in interpreter/node_exec.rs — and removed before the
-/// result is propagated, so no operand expression is ever re-evaluated.
+/// binary evaluator so comparison semantics (unsigned, mixed int/float, text,
+/// `__eq__`/`__lt__`) stay identical to `simple run`. The values are bound to
+/// NUL-prefixed temporaries no source name can spell — the same pattern as the
+/// compound field-setter path in interpreter/node_exec.rs — and removed before
+/// the result is propagated, so no operand expression is ever re-evaluated.
 #[allow(clippy::too_many_arguments)]
-fn eval_ordered_cmp_on_values(
+fn eval_cmp_on_values(
     op: BinOp,
     left: Value,
     right: Value,
@@ -1892,20 +1892,24 @@ pub(super) fn eval_bdd_builtin(
                         collapse_assertion_operand(right, &right_raw)
                     };
                     let (matched, op_word) = match op {
-                        // Bridge `nil` (Value::Nil) and `Option::None`: the language's
-                        // `==` treats an empty optional as equal to `nil` (see
-                        // interpreter/expr/ops.rs BinOp::Eq via is_nil_like), but Rust
-                        // `Value::eq` sees distinct variants. Without this bridge,
-                        // `expect(opt == nil).to_equal(true)` / `expect(opt != nil)...`
-                        // over a `-> T?` return silently failed. Operates on the
-                        // already-evaluated values (no re-eval / side effects).
-                        // `nullable_eq` bridges BOTH nullable representation splits:
-                        // nil/`Option::None` (the original fix noted above) and
-                        // payload/`Option::Some(payload)`. The latter was still
-                        // missing, so `expect(f() == 7)` over a `-> i64?` return
-                        // compared `Option::Some(7)` to `7` and silently failed.
-                        BinOp::Eq => (left_val.nullable_eq(&right_val), "equal"),
-                        BinOp::NotEq => (!left_val.nullable_eq(&right_val), "not equal"),
+                        // `==` / `!=` defer to the standard binary evaluator too,
+                        // so nil/`Option::None`, `Some(payload)` vs payload,
+                        // `__eq__`/`__ne__`, `u64` words, and mixed int/float
+                        // promotion match `simple run` (a raw `nullable_eq` here
+                        // missed `__eq__` and int/float promotion).
+                        BinOp::Eq | BinOp::NotEq => {
+                            let value = eval_cmp_on_values(
+                                *op,
+                                left_val.clone(),
+                                right_val.clone(),
+                                env,
+                                functions,
+                                classes,
+                                enums,
+                                impl_methods,
+                            )?;
+                            (value.truthy(), if *op == BinOp::Eq { "equal" } else { "not equal" })
+                        }
                         // Ordered comparisons (<, <=, >, >=): defer to the
                         // standard binary-expr evaluator and check truthiness on
                         // the resulting Bool — this avoids re-implementing
@@ -1931,7 +1935,7 @@ pub(super) fn eval_bdd_builtin(
                                 BinOp::GtEq => ">=",
                                 _ => "?",
                             };
-                            let value = eval_ordered_cmp_on_values(
+                            let value = eval_cmp_on_values(
                                 *op,
                                 left_raw,
                                 right_raw,
