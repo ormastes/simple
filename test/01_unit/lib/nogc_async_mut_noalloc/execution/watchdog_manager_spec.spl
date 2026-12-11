@@ -1,5 +1,4 @@
 # @cover src/lib/nogc_async_mut_noalloc/execution/watchdog_manager.spl
-# @cover src/app/interpreter/core/watchdog.spl
 # @tag: unit, execution, backend_isolation
 """
 ## Purpose and audience
@@ -10,11 +9,12 @@ directly in the app-layer interpreter module (a Class C isolation
 violation); they now live only inside the `WatchdogManager` facade, and the
 app layer calls the facade instead of declaring the externs itself.
 ## Operator workflow
-Run this spec after touching `watchdog_manager.spl` or
-`src/app/interpreter/core/watchdog.spl`: `bin/simple test
+Run this spec after touching `watchdog_manager.spl`: `bin/simple test
 test/01_unit/lib/nogc_async_mut_noalloc/execution/watchdog_manager_spec.spl`.
-Each scenario reads the shipped source of one of the two modules and checks
-the extern-ownership boundary is still where the migration put it.
+The source scenario reads the shipped facade and checks the extern-ownership
+boundary is still where the migration put it. (The app-layer interpreter
+watchdog it once compared against was deleted with app.interpreter on
+2026-12-11.)
 ## Compatibility and limitations
 `rt_watchdog_start`/`rt_watchdog_stop` have no native implementation
 registered anywhere in the Rust runtime (verified: no
@@ -64,57 +64,6 @@ describe "backend-isolation Gap D: WatchdogManager facade owns rt_watchdog_* ext
         expect(facade_declares_start_method).to_equal(true)
         expect(facade_declares_stop_method).to_equal(true)
 
-    it "removes the rt_watchdog_* externs from the app-layer interpreter module":
-        # @req REQ-WATCHDOG-002
-        # @capture(statistics): boolean absence checks for app-layer watchdog externs
-        # NOTE: legitimate RED, verified 2026-09-06. src/app/interpreter/core/watchdog.spl:19-20,31,35
-        # still declares and calls rt_watchdog_start/rt_watchdog_stop directly -- the Gap D
-        # facade migration this scenario expects was never completed in the app layer (only
-        # the WatchdogManager facade module was added). See
-        # doc/08_tracking/bug/watchdog_externs_unregistered_module_uncalled_2026-07-08.md,
-        # whose "migration moved app layer -> facade" framing is itself stale against current
-        # source. Do not weaken this assertion to make it pass.
-        step("Read the app-layer interpreter watchdog module source")
-        val interpreter_watchdog_source = read_file("src/app/interpreter/core/watchdog.spl")
-        step("Confirm neither watchdog extern declaration remains in the app layer")
-        val still_declares_start_extern = interpreter_watchdog_source.contains("extern fn rt_watchdog_start")
-        val still_declares_stop_extern = interpreter_watchdog_source.contains("extern fn rt_watchdog_stop")
-        step("Confirm neither watchdog extern is called directly from the app layer")
-        val still_calls_start_extern_directly = interpreter_watchdog_source.contains("rt_watchdog_start(")
-        val still_calls_stop_extern_directly = interpreter_watchdog_source.contains("rt_watchdog_stop(")
-        expect(still_declares_start_extern).to_equal(false)
-        expect(still_declares_stop_extern).to_equal(false)
-        expect(still_calls_start_extern_directly).to_equal(false)
-        expect(still_calls_stop_extern_directly).to_equal(false)
-
-    it "routes the app-layer watchdog API through the WatchdogManager facade":
-        # @req REQ-WATCHDOG-003
-        # @capture(statistics): boolean presence checks for facade routing and unchanged public API
-        # NOTE: legitimate RED, verified 2026-09-06 -- same defect as the previous scenario.
-        # src/app/interpreter/core/watchdog.spl does not import or route through
-        # WatchdogManager; it still calls rt_watchdog_start/stop directly. See
-        # doc/08_tracking/bug/watchdog_externs_unregistered_module_uncalled_2026-07-08.md.
-        step("Read the app-layer interpreter watchdog module source")
-        val interpreter_watchdog_source = read_file("src/app/interpreter/core/watchdog.spl")
-        step("Confirm the module imports the WatchdogManager facade")
-        val imports_facade = interpreter_watchdog_source.contains("use std.nogc_async_mut_noalloc.execution.watchdog_manager.{" + "WatchdogManager}")
-        step("Confirm start/stop calls route through the facade, not a direct extern")
-        val routes_start_through_facade = interpreter_watchdog_source.contains("WatchdogManager.start(timeout_secs)")
-        val routes_stop_through_facade = interpreter_watchdog_source.contains("WatchdogManager.stop()")
-        # The public app-layer API surface (start_watchdog/stop_watchdog/
-        # check_timeout) is unchanged -- only the FFI ownership moved.
-        step("Confirm the public app-layer API surface is unchanged")
-        val exports_unchanged_public_api = interpreter_watchdog_source.contains("export start_watchdog, stop_watchdog, check_timeout")
-        val keeps_start_watchdog_signature = interpreter_watchdog_source.contains("fn start_watchdog(timeout_secs: i64):")
-        val keeps_stop_watchdog_signature = interpreter_watchdog_source.contains("fn stop_watchdog():")
-        val keeps_check_timeout_signature = interpreter_watchdog_source.contains("fn check_timeout() -> Result<(), text>:")
-        expect(imports_facade).to_equal(true)
-        expect(routes_start_through_facade).to_equal(true)
-        expect(routes_stop_through_facade).to_equal(true)
-        expect(exports_unchanged_public_api).to_equal(true)
-        expect(keeps_start_watchdog_signature).to_equal(true)
-        expect(keeps_stop_watchdog_signature).to_equal(true)
-        expect(keeps_check_timeout_signature).to_equal(true)
 
 describe "WatchdogManager arms and disarms the runtime watchdog":
     it "starts and stops the watchdog without aborting the process":
