@@ -254,6 +254,16 @@ pub struct Lowerer {
     /// Separate from local declarations so cached facades and aliases retain
     /// the selected import's contract without a process-wide bare-name lookup.
     pub(super) imported_fn_param_defaults: HashMap<PathBuf, HashMap<String, Vec<Option<Expr>>>>,
+    /// Importing module identity -> visible name -> declaring file of that
+    /// imported function, parallel to `imported_fn_param_defaults`. An omitted
+    /// argument's default is the CALLEE's code; `lower_default_expr_in_callee_scope`
+    /// judges an aggregate constructor in it as that file's
+    /// (`ctor_requester_override`). A name two declaring files share is dropped
+    /// (judged as the caller: stricter, never more permissive).
+    pub(super) imported_fn_default_owner_files: HashMap<PathBuf, HashMap<String, Option<String>>>,
+    /// Requester `check_aggregate_ctor_visible` uses while a callee's default
+    /// expression is lowered at a call site in another module.
+    pub(super) ctor_requester_override: Option<String>,
     /// Declared parameter names, parallel to `fn_param_defaults` /
     /// `imported_fn_param_defaults` (same keys, same order). Lets a call that
     /// uses named arguments be mapped onto declared slots at the call site.
@@ -656,6 +666,8 @@ impl Lowerer {
             fn_param_defaults: HashMap::new(),
             method_callback_param_types: HashMap::new(),
             imported_fn_param_defaults: HashMap::new(),
+            imported_fn_default_owner_files: HashMap::new(),
+            ctor_requester_override: None,
             fn_param_names: HashMap::new(),
             imported_fn_param_names: HashMap::new(),
             fn_param_bool: HashMap::new(),
@@ -786,6 +798,8 @@ impl Lowerer {
             fn_param_defaults: HashMap::new(),
             method_callback_param_types: HashMap::new(),
             imported_fn_param_defaults: HashMap::new(),
+            imported_fn_default_owner_files: HashMap::new(),
+            ctor_requester_override: None,
             fn_param_names: HashMap::new(),
             imported_fn_param_names: HashMap::new(),
             fn_param_bool: HashMap::new(),
@@ -939,6 +953,8 @@ impl Lowerer {
             fn_param_defaults: HashMap::new(),
             method_callback_param_types: HashMap::new(),
             imported_fn_param_defaults: HashMap::new(),
+            imported_fn_default_owner_files: HashMap::new(),
+            ctor_requester_override: None,
             fn_param_names: HashMap::new(),
             imported_fn_param_names: HashMap::new(),
             fn_param_bool: HashMap::new(),

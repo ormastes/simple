@@ -955,7 +955,7 @@ fn enum_method_return_type_change_recompiles_the_caller() {
 #[cfg(target_os = "linux")]
 #[test]
 fn struct_field_default_change_recompiles_the_constructing_caller() {
-    let prov = "struct Pt:\n    x: i64\n    y: i64 = 5\n";
+    let prov = "struct Pt:\n    pub x: i64\n    pub y: i64 = 5\n";
     let cons = "use prov.{Pt}\n\nfn consume() -> i64:\n    val p = Pt(x: 1)\n    return p.y\n";
     assert_warm_rebuild_matches_cold(&[("prov", prov), ("cons", cons), ("other", OTHER)], "prov", "= 5", "= 6", &["cons", "prov"], "consume=5", "consume=6");
 }
@@ -1158,10 +1158,10 @@ fn identical_rebuild_reuses_the_entry_module_and_keys_it_by_role_and_interface()
 fn imported_struct_field_default_naming_a_literal_global_takes_its_value() {
     let cons = "use prov.{Pt}\n\nfn consume() -> i64:\n    val p = Pt(x: 1)\n    return p.y\n";
     for (decl, from, to) in [("val B = 11\n", "val B = 11", "val B = 16"), ("const B: i64 = 8\n", "= 8", "= 16")] {
-        let prov = format!("{decl}\nstruct Pt:\n    x: i64\n    y: i64 = B\n");
+        let prov = format!("{decl}\nstruct Pt:\n    pub x: i64\n    pub y: i64 = B\n");
         let before = if decl.contains("11") { "consume=11" } else { "consume=8" };
         assert_warm_rebuild_matches_cold(&[("prov", prov.as_str()), ("cons", cons), ("other", OTHER)], "prov", from, to, &["cons", "prov"], before, "consume=16");
     }
-    let class_prov = "val B = 11\n\nclass Pt:\n    x: i64\n    y: i64 = B\n";
+    let class_prov = "val B = 11\n\nclass Pt:\n    pub x: i64\n    pub y: i64 = B\n";
     assert_warm_rebuild_matches_cold(&[("prov", class_prov), ("cons", cons), ("other", OTHER)], "prov", "val B = 11", "val B = 16", &["cons", "prov"], "consume=11", "consume=16");
 }

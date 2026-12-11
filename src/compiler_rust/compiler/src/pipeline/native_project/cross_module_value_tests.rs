@@ -218,7 +218,7 @@ fn int_argument_to_cross_module_static_f64_parameter_is_converted() {
 #[cfg(target_os = "linux")]
 #[test]
 fn int_global_into_f64_field_default_is_converted() {
-    let pt = "val B = 2\n\nstruct Pt:\n    x: i64\n    y: f64 = B\n";
+    let pt = "val B = 2\n\nstruct Pt:\n    pub x: i64\n    pub y: f64 = B\n";
     let call = "fn consume() -> i64:\n    val p = Pt(x: 1)\n    return (p.y * 2.0) as i64\n";
     let single = format!("{pt}\n{call}");
     assert_eq!(cold(&[("cons", single.as_str()), ("other", OTHER)]), "consume=4", "single module");

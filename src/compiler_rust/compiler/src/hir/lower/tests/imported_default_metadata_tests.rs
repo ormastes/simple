@@ -178,7 +178,7 @@ fn imported_method_defaults_fill_cross_module_method_calls() {
     let dir = create_test_project();
     let src = dir.path().join("src");
     fs::write(src.join("owner.spl"),
-        "class Table:\n    var n: i64\n\n    fn body(x: i64, flag: bool = true) -> bool:\n        flag\n\nimpl Table:\n    fn split(x: i64, tag: text = \"dflt\") -> text:\n        tag\n").unwrap();
+        "class Table:\n    pub n: i64\n\n    fn body(x: i64, flag: bool = true) -> bool:\n        flag\n\nimpl Table:\n    fn split(x: i64, tag: text = \"dflt\") -> text:\n        tag\n").unwrap();
     Parser::new(&fs::read_to_string(src.join("owner.spl")).unwrap()).parse().expect("owner parses");
     let source = "use owner.{Table}\nfn from_class() -> bool:\n    Table(n: 1).body(1)\nfn from_impl() -> text:\n    Table(n: 1).split(1)\nfn explicit() -> bool:\n    Table(n: 1).body(1, false)\n";
     let ast = Parser::new(source).parse().unwrap();
@@ -332,6 +332,39 @@ fn imported_constructor_default_lowers_in_caller() {
         let args = call_args(&module, "caller");
         assert_eq!(args.len(), 2, "{caller}");
         assert!(!matches!(args[1].kind, HirExprKind::Nil), "{caller}: {:?}", args[1]);
+    }
+}
+
+/// A callee's default is judged as the CALLEE's module, not as a blanket
+/// pass: a third module that may not construct `Vault` cannot launder a
+/// forged instance through its parameter default.
+#[test]
+fn imported_default_cannot_launder_a_sealed_constructor_from_a_third_module() {
+    let dir = create_test_project();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("vault")).unwrap();
+    fs::create_dir_all(src.join("owner")).unwrap();
+    fs::write(src.join("vault/provider.spl"), "pub struct Vault:\n    secret: i64\n").unwrap();
+    fs::write(
+        src.join("owner/limits.spl"),
+        "use vault.provider.{Vault}\n\nfn launder(name: text, v: Vault = Vault(secret: 42)) -> i64:\n    1\n",
+    )
+    .unwrap();
+    for caller in [
+        "use vault.provider.{Vault}\nuse owner.limits.{launder}\nfn caller() -> i64:\n    launder(\"m\")\n",
+        "use owner.limits.{launder}\nfn caller() -> i64:\n    launder(\"m\")\n",
+    ] {
+        let ast = Parser::new(caller).parse().expect("parse caller");
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), src.clone());
+        let err = Lowerer::with_module_resolver(resolver, src.join("main.spl"))
+            .lower_module(&ast)
+            .map(|_| ())
+            .expect_err("laundered construction lowered");
+        let err = format!("{err}");
+        assert!(
+            err.contains("aggregate constructor `Vault` is not visible from this module") || err.contains("omits argument 2"),
+            "{caller}: {err}"
+        );
     }
 }
 
@@ -503,7 +536,7 @@ fn flattened_jit_constructor_default_isolates_colliding_and_rejects_shadowed_cto
 // (`me finish(now_us: i64 = -1, max_bps: i64 = DEFAULT_BPS)`) was rejected at
 // every omitting call site, while the same default on an imported free
 // function was filled with the literal. Both now take the callee's literal.
-const METHOD_CONST_OWNER: &str = "const DEFAULT_BPS: i64 = 500\nconst COMPUTED: i64 = 1 + 2\n\nfn summarize(total: i64, max_bps: i64 = DEFAULT_BPS) -> i64:\n    total + max_bps\n\nclass Tracker:\n    total: i64\n\n    me finish(now_us: i64 = -1, max_bps: i64 = DEFAULT_BPS) -> i64:\n        self.total + now_us + max_bps\n\n    fn computed(x: i64 = COMPUTED) -> i64:\n        x\n\n    fn shadowed(DEFAULT_BPS: i64 = 1, y: i64 = DEFAULT_BPS) -> i64:\n        y\n\nimpl Tracker:\n    fn from_impl(x: i64, max_bps: i64 = DEFAULT_BPS) -> i64:\n        max_bps\n";
+const METHOD_CONST_OWNER: &str = "const DEFAULT_BPS: i64 = 500\nconst COMPUTED: i64 = 1 + 2\n\nfn summarize(total: i64, max_bps: i64 = DEFAULT_BPS) -> i64:\n    total + max_bps\n\nclass Tracker:\n    pub total: i64\n\n    me finish(now_us: i64 = -1, max_bps: i64 = DEFAULT_BPS) -> i64:\n        self.total + now_us + max_bps\n\n    fn computed(x: i64 = COMPUTED) -> i64:\n        x\n\n    fn shadowed(DEFAULT_BPS: i64 = 1, y: i64 = DEFAULT_BPS) -> i64:\n        y\n\nimpl Tracker:\n    fn from_impl(x: i64, max_bps: i64 = DEFAULT_BPS) -> i64:\n        max_bps\n";
 
 fn method_const_project(caller: &str) -> Result<crate::hir::HirModule, String> {
     let dir = create_test_project();
@@ -567,7 +600,7 @@ fn any_call_args<'a>(module: &'a crate::hir::HirModule, name: &str) -> &'a [crat
 }
 
 fn tracker_owner(bps: i64) -> String {
-    format!("const DEFAULT_BPS: i64 = {bps}\n\nclass Tracker:\n    total: i64\n\n    me finish(now_us: i64 = -1, max_bps: i64 = DEFAULT_BPS) -> i64:\n        self.total + now_us + max_bps\n\n    static fn make(total: i64 = DEFAULT_BPS) -> i64:\n        total\n")
+    format!("const DEFAULT_BPS: i64 = {bps}\n\nclass Tracker:\n    pub total: i64\n\n    me finish(now_us: i64 = -1, max_bps: i64 = DEFAULT_BPS) -> i64:\n        self.total + now_us + max_bps\n\n    static fn make(total: i64 = DEFAULT_BPS) -> i64:\n        total\n")
 }
 
 #[test]
@@ -600,8 +633,8 @@ fn imported_static_method_const_default_fills_callee_literal() {
 fn imported_method_default_shadowed_by_function_or_naming_imported_const_still_errors() {
     // A function of the const's name shadows it; a const the callee merely
     // imports is not resolved on this lane. Neither may be filled.
-    let shadowed = "const LIMIT: i64 = 5\n\nfn LIMIT() -> i64:\n    9\n\nclass Tracker:\n    total: i64\n\n    fn capped(x: i64 = LIMIT) -> i64:\n        x\n";
-    let imported = "use consts.{DEFAULT_BPS}\n\nclass Tracker:\n    total: i64\n\n    fn capped(x: i64 = DEFAULT_BPS) -> i64:\n        x\n";
+    let shadowed = "const LIMIT: i64 = 5\n\nfn LIMIT() -> i64:\n    9\n\nclass Tracker:\n    pub total: i64\n\n    fn capped(x: i64 = LIMIT) -> i64:\n        x\n";
+    let imported = "use consts.{DEFAULT_BPS}\n\nclass Tracker:\n    pub total: i64\n\n    fn capped(x: i64 = DEFAULT_BPS) -> i64:\n        x\n";
     for (label, files) in [
         ("function shadows const", vec![("owner.spl", shadowed)]),
         ("callee imports const", vec![("consts.spl", "const DEFAULT_BPS: i64 = 500\n"), ("owner.spl", imported)]),

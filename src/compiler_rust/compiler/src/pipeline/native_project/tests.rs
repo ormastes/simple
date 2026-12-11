@@ -9690,7 +9690,7 @@ fn native_extension_method_defaults_reach_separate_caller() {
     let dir = crate::test_helpers::create_test_project();
     let root = dir.path().join("src");
     let files = vec![
-        (root.join("owner.spl"), "class Table:\n    var n: i64\n".to_string()),
+        (root.join("owner.spl"), "class Table:\n    pub n: i64\n".to_string()),
         (root.join("extension.spl"), "use owner.{Table}\nimpl Table:\n    fn probe(tag: text? = nil) -> bool:\n        tag == nil\n".to_string()),
         (root.join("caller.spl"), "use owner.{Table}\nfn omitted() -> bool:\n    Table(n: 1).probe()\nfn explicit() -> bool:\n    Table(n: 1).probe(\"given\")\n".to_string()),
     ];

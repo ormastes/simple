@@ -1894,7 +1894,41 @@ impl Lowerer {
                 return res;
             }
         }
-        self.lower_expr(expr, ctx)
+        // Per-file unit: an imported callee's default is its declaring file's
+        // code, so an aggregate constructor in it is judged as that file's.
+        let declaring = self.callee_default_declaring_file(callee);
+        let prev_requester = std::mem::replace(&mut self.ctor_requester_override, declaring);
+        let res = self.lower_expr(expr, ctx);
+        self.ctor_requester_override = prev_requester;
+        res
+    }
+
+    /// Declaring file of an IMPORTED callee whose default is being filled:
+    /// a free function (`imported_fn_default_owner_files` of this file) or an
+    /// `Owner.method` whose owner type has exactly one declaring file. `None`
+    /// (judge as the caller, never more permissive) for a local callee, an
+    /// ambiguous name, or anything not recorded.
+    fn callee_default_declaring_file(&self, callee: &str) -> Option<String> {
+        if self.ctor_requester_override.is_some() {
+            // A default nested in another callee's default: this file's import
+            // tables do not describe that callee's imports.
+            return None;
+        }
+        if self.own_declared_function_names.contains(callee) {
+            return None;
+        }
+        if let Some((owner, _method)) = callee.rsplit_once('.') {
+            if self.own_declared_type_names.contains(owner) {
+                return None;
+            }
+            let files = self.imported_type_owners.get(owner)?;
+            return match files.len() {
+                1 => files.iter().next().map(|p| p.to_string_lossy().into_owned()),
+                _ => None,
+            };
+        }
+        let here = crate::interpreter::normalize_path_key(self.current_file.as_deref()?);
+        self.imported_fn_default_owner_files.get(&here)?.get(callee).cloned().flatten()
     }
 
     fn is_flattened_unit(&self) -> bool {

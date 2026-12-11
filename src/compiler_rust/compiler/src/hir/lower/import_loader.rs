@@ -93,6 +93,7 @@ impl Lowerer {
             return Ok(());
         };
         let requester = match (&self.current_function_owner, &self.current_file) {
+            _ if self.ctor_requester_override.is_some() => self.ctor_requester_override.clone().unwrap_or_default(),
             (Some(owner), _) => owner.clone(),
             (None, Some(file)) => crate::interpreter::normalize_path_key(file).to_string_lossy().into_owned(),
             (None, None) => return Ok(()),
@@ -172,6 +173,25 @@ impl Lowerer {
                 name_contracts.get(name).cloned().map(|n| (alias.clone(), n))
             }).collect();
             self.imported_fn_param_names.entry(caller.to_path_buf()).or_default().extend(copied);
+        }
+        if let Some(owner_files) = self.imported_fn_default_owner_files.get(source).cloned() {
+            let caller_files = self.imported_fn_default_owner_files.entry(caller.to_path_buf()).or_default();
+            for (name, alias) in &names {
+                let Some(owner) = owner_files.get(name) else { continue };
+                // Keyed by the visible name AND the declared one: a default is
+                // filled under the callee's symbol, which an alias does not rename.
+                for key in [alias, name] {
+                    match caller_files.get(key) {
+                        Some(known) if known != owner => {
+                            caller_files.insert(key.clone(), None);
+                        }
+                        Some(_) => {}
+                        None => {
+                            caller_files.insert(key.clone(), owner.clone());
+                        }
+                    }
+                }
+            }
         }
         let selected: Vec<_> = names.into_iter().filter_map(|(name, alias)| {
             contracts.get(&name).cloned().map(|defaults| (alias, defaults))
@@ -1377,6 +1397,11 @@ impl Lowerer {
                             let _ = matched;
                         }
                         if let Some(path) = &self.current_file {
+                            let declaring = crate::interpreter::normalize_path_key(path);
+                            let declaring_key = Some(declaring.to_string_lossy().into_owned());
+                            self.imported_fn_default_owner_files
+                                .entry(declaring.clone()).or_default()
+                                .insert(func_def.name.clone(), declaring_key);
                             self.imported_fn_param_defaults
                                 .entry(crate::interpreter::normalize_path_key(path)).or_default()
                                 .insert(func_def.name.clone(), defaults);
@@ -2524,7 +2549,7 @@ fn read_hardware(addr: u64) -> u64:
         let src = dir.path().join("src");
         let chain = src.join("chain");
         fs::create_dir_all(&chain).unwrap();
-        fs::write(chain.join("owner.spl"), "struct Thing:\n    n: i64\n").unwrap();
+        fs::write(chain.join("owner.spl"), "struct Thing:\n    pub n: i64\n").unwrap();
         let middle_path = chain.join("middle.spl");
         fs::write(
             &middle_path,
