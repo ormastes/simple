@@ -113,7 +113,7 @@ return "skip: pure-Simple 2048-bit modexp too slow for interpreter"
 
 </details>
 
-#### malformed PKCS#8 returns typed errors for SHA-256 and SHA-512 across backends
+#### malformed PKCS#8 returns empty signatures for SHA-256 and SHA-512 across backends
 
 <details>
 <summary>Executable SSpec</summary>
