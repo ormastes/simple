@@ -8318,13 +8318,11 @@ pub extern "C" fn rt_slice_text_bytes(collection: RuntimeValue, start: i64, end:
         if step != 1 || start >= end {
             return rt_string_new(std::ptr::null(), 0);
         }
-        let data = str_ptr.add(1) as *const u8;
-        // Todo 1125: the whole string is copied too (no identity fast path):
-        // `substring` always returns a string of its own, so the seed JIT
-        // can free a confirmed result without freeing the receiver.
+        // Identity fast path, as in `rt_slice`.
         if start == 0 && end == len {
-            return rt_string_new(data, len as u64);
+            return collection;
         }
+        let data = str_ptr.add(1) as *const u8;
         // UTF-8 slice audit, stage 1 (COUNTING ONLY, default off).
         if crate::text_slice_audit::enabled() {
             let src = std::slice::from_raw_parts(data, len as usize);

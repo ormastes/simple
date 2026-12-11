@@ -324,6 +324,23 @@ impl<'a> MirLowerer<'a> {
                         }
                     }
                 }
+                // Todo 1125, fail closed: the release analysis reads a text
+                // local through this method as a pure read
+                // (`scan_pure_string_consumer`) on the premise that it
+                // lowers to its runtime function, whose result is never the
+                // receiver; that emission confirms the result register.
+                if self.block_array_release
+                    && super::array_move::is_fresh_text_method(expr)
+                    && !self.borrow_summary.shadows(method)
+                    && super::array_move::fresh_text_method_runtime(method)
+                        .is_some_and(|rt| !self.borrow_summary.shadows(rt))
+                    && !self.fresh_text_call_regs.contains(&reg)
+                {
+                    return Err(MirLowerError::Unsupported(format!(
+                        "internal: text method `.{method}` did not lower to its runtime function although the \
+                         string release analysis read its receiver as a pure read"
+                    )));
+                }
                 let plain = if track {
                     self.last_plain_method.take()
                 } else {

@@ -2051,9 +2051,9 @@ pub(super) fn fresh_text_lambda_locals(func: &HirFunction, borrow: Option<&Borro
 }
 
 /// Todo 1125: `s.trim()`, `s.lower()` / `to_lower()`, `s.upper()` /
-/// `to_upper()`, `s.replace(a, b)` (text `a`, `b`) and `s.substring(..)` on a
-/// text receiver. The MIR lowering sends these to `rt_string_trim` /
-/// `_to_lower` / `_to_upper` / `rt_string_replace` / `rt_slice_text_bytes`,
+/// `to_upper()` and `s.replace(a, b)` (text `a`, `b`) on a text receiver.
+/// The MIR lowering sends these to `rt_string_trim` / `_to_lower` /
+/// `_to_upper` / `rt_string_replace`,
 /// which never return a heap string they were given (an empty one yields the
 /// shared cached ""), and records that call's result
 /// (`fresh_text_call_regs`); any other dispatch is not confirmed and so
@@ -2068,28 +2068,28 @@ pub(super) fn is_fresh_text_method(e: &HirExpr) -> bool {
 
 /// Todo 1125: the runtime function the MIR emits for a text-producing
 /// builtin method (see [`is_fresh_text_method_name`]).
-fn fresh_text_method_runtime(method: &str) -> Option<&'static str> {
+pub(super) fn fresh_text_method_runtime(method: &str) -> Option<&'static str> {
     match method {
         "trim" => Some("rt_string_trim"),
         "lower" | "to_lower" => Some("rt_string_to_lower"),
         "upper" | "to_upper" => Some("rt_string_to_upper"),
         "replace" => Some("rt_string_replace"),
-        "substring" => Some("rt_slice_text_bytes"),
         _ => None,
     }
 }
 
 /// Todo 1125: the text-producing builtins whose runtime function never
 /// returns a heap string it was given: `trim` / `lower` / `upper`
-/// (`rt_string_trim` / `_to_lower` / `_to_upper`), `replace(a, b)`
-/// (`rt_string_replace`, a copy even when nothing matches) and
-/// `substring(a[, b])` (`rt_slice_text_bytes`, a copy even of the whole
-/// string). The MIR records a result only where it emits that function.
+/// (`rt_string_trim` / `_to_lower` / `_to_upper`) and `replace(a, b)`
+/// (`rt_string_replace`, a copy even when nothing matches). The MIR records
+/// a result only where it emits that function. Not `substring`:
+/// `rt_slice_text_bytes` returns the receiver itself for the whole string,
+/// and copying it instead allocates wherever the result is not released
+/// (`b.count(w.substring(0))`: 29,972 KB -> 654,588 KB per 1e7 calls).
 pub(super) fn is_fresh_text_method_name(method: &str, arg_count: usize) -> bool {
     match method {
         "trim" | "lower" | "to_lower" | "upper" | "to_upper" => arg_count == 0,
         "replace" => arg_count == 2,
-        "substring" => matches!(arg_count, 1 | 2),
         _ => false,
     }
 }

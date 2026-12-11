@@ -605,11 +605,15 @@ impl<'a> MirLowerer<'a> {
     /// Todo 1125: the JIT release lane is on and no co-compiled function
     /// (the pure-Simple runtime's `core_string.spl`, a user definition) is
     /// named `runtime_name`, so a call emitted to it reaches the Rust runtime,
-    /// whose text results are never a string it was given.
+    /// whose text results are never a string it was given. An `extern fn`
+    /// declaration of that name (`compiler.core` declares `rt_string_trim`
+    /// and `rt_string_replace`) binds to the runtime symbol itself, so it
+    /// does not refuse. Same test as the release analysis
+    /// (`BorrowSummary::shadows`), which the lowering of a text method
+    /// checks (`lower_expr`, fail closed).
     pub(super) fn fresh_text_runtime_result_ok(&self, runtime_name: &str) -> bool {
         self.block_array_release
             && !self.hir_functions_by_name.contains_key(runtime_name)
-            && !self.function_param_types.contains_key(runtime_name)
             && !self.borrow_summary.shadows(runtime_name)
     }
 
@@ -640,7 +644,7 @@ impl<'a> MirLowerer<'a> {
             return false;
         }
         // Todo 1125: a text-producing builtin (`trim`, `lower`, `upper`,
-        // `replace`, `substring`) whose result never is its receiver. Only
+        // `replace`) whose result never is its receiver. Only
         // a hint: the receiver is dropped only when the call's own result
         // register was confirmed (`fresh_text_call_regs`, set where the MIR
         // emits the runtime function), so any other dispatch keeps it.
@@ -2112,7 +2116,7 @@ impl<'a> MirLowerer<'a> {
                         .push(MirInst::ConstInt { dest, value: 1 });
                     dest
                 })?;
-                let dest = self.with_func(|func, current_block| {
+                return self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
                     func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
                         dest: Some(dest),
@@ -2120,13 +2124,7 @@ impl<'a> MirLowerer<'a> {
                         args: vec![receiver_reg, start_reg, end_reg, step_reg],
                     });
                     dest
-                })?;
-                // Todo 1125: `rt_slice_text_bytes` copies even the whole
-                // string, so a text receiver's slice is a string of its own.
-                if self.fresh_text_runtime_result_ok("rt_slice_text_bytes") {
-                    self.fresh_text_call_regs.insert(dest);
-                }
-                return Ok(dest);
+                });
             }
         }
 

@@ -763,25 +763,26 @@ Second slice (2026-12-10):
 
 Third slice (2026-12-11):
 
-- **`replace` / `substring`**: the runtime never hands back its text
-  receiver any more: `rt_string_replace` copies when the pattern or
-  replacement is not text, and `rt_slice_text_bytes` copies the whole
-  string instead of its identity fast path (cost: a whole-string
-  `substring(0)` now allocates, 0.13 s -> 1.23 s per 1e7, RSS flat). In the
+- **`replace`**: `rt_string_replace` never hands back its text receiver
+  any more (it copies when the pattern or replacement is not text). In the
   JIT release lane `s.replace(a, b)` with text `a`, `b` lowers to an
   explicit `rt_string_replace` call (no longer left to codegen's by-name
-  dispatch) and the substring fast path records its result; both refuse
-  when a co-compiled function could be what `replace` or the runtime name
-  binds to (`fresh_text_runtime_result_ok`, `BorrowSummary::shadows`).
+  dispatch) whose result is confirmed; refused when a co-compiled function
+  could be what `replace` or `rt_string_replace` binds to
+  (`fresh_text_runtime_result_ok`, `BorrowSummary::shadows`). An `extern
+  fn` declaration of a runtime name binds to the runtime symbol and no
+  longer refuses (`compiler.core` declares `rt_string_trim` /
+  `rt_string_replace`); a definition in another loaded module is
+  co-compiled and so still refuses.
 - **Fresh receivers**: the fresh receiver of `trim` / `lower` / `upper` /
-  `replace` / `substring` (`bang(w).trim()`, `(a + b).lower()`) is dropped
-  after the call, only when that call's own result register was confirmed
-  (so any other dispatch keeps the receiver).
+  `replace` (`bang(w).trim()`, `(a + b).lower()`) is dropped after the
+  call, only when that call's own result register was confirmed.
 - **Reads through these methods**: `scan_pure_string_consumer` treats a
-  text local used as their receiver (and text arguments) as a pure read,
-  unless the method or its runtime name is shadowed: `s = cut(s.trim())`
-  keeps `s` an owned accumulator, and `fn cut(w: text)` reading
-  `w.substring(..)` borrows `w`.
+  text local used as their receiver (and text arguments) as a pure read
+  unless the method or its runtime name is shadowed, so `s = cut(s.trim())`
+  keeps `s` an owned accumulator. Fail closed: lowering a method so admitted
+  that does not reach its runtime function (no confirmed result) is an
+  internal error, which demotes the module to the interpreter.
 - **Tail `if` statement** (`return_leaves_with_tail_if`, text summary
   only): a body ending in `if`/`else` whose arms each end in a value
   expression (or such an `if`) contributes each arm's leaves.
@@ -792,11 +793,16 @@ Third slice (2026-12-11):
   admits `val t = f(x)` for a text-typed fresh-text lambda local
   (`fresh_text_lambda_locals`); lowering confirms the call register.
 
-Not admitted yet (leaks, never a wrong free): an untyped lambda's `any`
-result read as a receiver (`f(w).len()`: name-suffix binding of a bare
-method on `any`) or bound by `val` (an `any` slot); fresh text passed as
-an argument of a lambda, indirect or method call (`b.count(bang(x))`), and
-as a `replace` pattern or replacement (`x.replace("b", bang(x))`). Specs:
+Not admitted yet (leaks, never a wrong free): `substring` results
+(`rt_slice_text_bytes` returns the receiver itself for the whole string;
+copying it instead would allocate wherever the result is not released,
+`b.count(w.substring(0))` 29,972 KB -> 654,588 KB per 1e7), and so a text
+local read through `substring` is not a pure read either; an untyped
+lambda's `any` result read as a receiver (`f(w).len()`: name-suffix
+binding of a bare method on `any`) or bound by `val` (an `any` slot);
+fresh text passed as an argument of a lambda, indirect or method call
+(`b.count(bang(x))`), and as a `replace` pattern or replacement
+(`x.replace("b", bang(x))`). Specs:
 `test/01_unit/compiler_core/interpreter/jit_fresh_text_call_release_spec.spl`,
 `test/01_unit/compiler_core/interpreter/jit_fresh_text_tail_forms_spec.spl`,
 `test/01_unit/compiler_core/interpreter/jit_fresh_text_arg_shadow_spec.spl`,

@@ -137,6 +137,58 @@ fn n_lambda_val(kept: text, n: i64) -> [text]:
     out.push(d)
     out
 
+# ---- tail-if arms ending in a local, and self-assignment through methods -------------
+
+fn pick_local(n: i64, w: text) -> text:
+    if n > 0:
+        val t = bang(w)
+        t
+    else:
+        var acc = "x" + "y"
+        acc = acc + w
+        acc
+
+fn p_pick_local(w: text, n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        acc = acc + pick_local(i % 2, w).len()
+        i = i + 1
+    acc
+
+fn p_self_assign(w: text, n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        var s = " " + w + "ab "
+        s = s.trim()
+        s = s.replace("a", "AA")
+        s = s.lower()
+        s = s.upper()
+        acc = acc + s.len()
+        i = i + 1
+    acc
+
+fn n_self_assign(w: text) -> [text]:
+    var out: [text] = []
+    var s = " " + w + " "
+    val keep = s
+    s = s.trim()
+    out.push(keep)
+    var u = w + "xyz"
+    val keep2 = u
+    u = u.substring(0)
+    out.push(keep2)
+    var r = w + "q"
+    out.push(r)
+    r = r.replace("q", "Q")
+    out.push(r)
+    var g = w + "g"
+    G_TAIL = g
+    g = g.substring(1)
+    out.push(g)
+    out
+
 describe "seed JIT frees fresh text from tail ifs, returned locals and val-bound lambdas":
     it "a tail if statement whose arms are fresh":
         step("Verify: 1000 calls leave the live-string count flat")
@@ -218,3 +270,51 @@ describe "seed JIT frees fresh text from tail ifs, returned locals and val-bound
         expect(kept).to_equal("kept")
         expect(out.len()).to_equal(1)
         expect(out[0]).to_equal("kept?")
+
+    it "a tail if whose arms end in a fresh local or an accumulator":
+        step("Verify: 1000 calls leave the live-string count flat and values read back")
+        val w = "ab" + "c"
+        var rows: [text] = []
+        var k = 0
+        while k < 20:
+            rows.push(pick_local(k % 2, w))
+            k = k + 1
+        val before = live_strings()
+        # n > 0: "abc!" 4, else "xyabc" 5
+        expect(p_pick_local(w, 1000)).to_equal(500 * 4 + 500 * 5)
+        expect(live_strings() - before <= 10).to_equal(true)
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 20:
+            val want = if j % 2 == 1: "abc!" else: "xyabc"
+            if rows[j] != want:
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
+
+    it "self-assignment through trim, replace, lower and upper":
+        step("Verify: 1000 rounds leave the live-string count flat")
+        val w = "c" + "d"
+        val before = live_strings()
+        # " cdab " -> "cdab" -> "cdAAb" -> "cdaab" -> "CDAAB"
+        expect(p_self_assign(w, 1000)).to_equal(1000 * 5)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "negative: an alias or a global keeps the value self-assignment replaced":
+        step("Verify: aliases, globals and results read back after churn")
+        var rows: [[text]] = []
+        var k = 0
+        while k < 50:
+            rows.push(n_self_assign("m" + "n"))
+            k = k + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 50:
+            val r = rows[j]
+            if r[0] != " mn " or r[1] != "mnxyz" or r[2] != "mnq" or r[3] != "mnQ" or r[4] != "ng":
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
+        expect(G_TAIL).to_equal("mng")
