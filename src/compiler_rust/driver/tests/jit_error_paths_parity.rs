@@ -1611,3 +1611,23 @@ main()
         assert_success_parity(name, program, expected);
     }
 }
+
+#[test]
+fn narrow_integer_literal_range_parity_1147() {
+    for mode in ["interpret", "jit"] {
+        for (name, source) in [
+            ("local.spl", "fn main() -> i32:\n    val n: u8 = 300\n    print n\n    0\n"),
+            ("call.spl", "fn take(n: u8) -> i64:\n    7\nfn main() -> i32:\n    print take(300)\n    0\n"),
+            ("array.spl", "fn main() -> i32:\n    val a: [u8] = [300]\n    print a[0]\n    0\n"),
+        ] {
+            let outcome = run(mode, name, source);
+            assert_eq!(outcome.code, Some(1), "{mode} {name}: {}", outcome.stderr);
+            assert!(outcome.stderr.contains("E1003") && outcome.stderr.contains("out of range for"),
+                "{mode} {name}: {}", outcome.stderr);
+            assert!(outcome.stdout.is_empty(), "{mode} {name} continued after the invalid literal");
+        }
+    }
+    assert_success_parity("bounds.spl",
+        "fn take(n: u8) -> i64:\n    n as i64\nfn main() -> i32:\n    print take(255)\n    0\n",
+        "255\n");
+}

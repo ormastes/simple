@@ -334,6 +334,16 @@ impl Lowerer {
         }
     }
 
+    fn has_narrow_integer_payload(&self, ty: TypeId) -> bool {
+        if let Some(inner) = self.module.types.optional_inner(ty) {
+            return self.has_narrow_integer_payload(inner);
+        }
+        match self.module.types.get(ty) {
+            Some(HirType::Array { element, .. }) => self.has_narrow_integer_payload(*element),
+            _ => matches!(ty, TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::U8 | TypeId::U16 | TypeId::U32),
+        }
+    }
+
     /// The literal `value` can produce that does not fit the integer slot
     /// `expected`, if any. Judged by the literals' range (smallest and
     /// largest, a negated literal included), not by the type the
@@ -346,7 +356,9 @@ impl Lowerer {
         }
         if let Some(HirType::Array { element, .. }) = self.module.types.get(expected) {
             return match &value.kind {
-                HirExprKind::Array(values) => values.iter().find_map(|v| self.out_of_range_literal(*element, v)),
+                HirExprKind::Array(values) if self.has_narrow_integer_payload(*element) => {
+                    values.iter().find_map(|v| self.out_of_range_literal(*element, v))
+                }
                 HirExprKind::ArrayRepeat { value, .. } => self.out_of_range_literal(*element, value),
                 _ => None,
             };

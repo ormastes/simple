@@ -851,7 +851,7 @@ pub(crate) fn exec_node(
             Ok(Control::Next)
         }
         Node::Let(let_stmt) => {
-            if let Some(message) = crate::impl_duplicate_check::let_literal_mismatch(let_stmt) {
+            if let Some(message) = crate::impl_duplicate_check::interpreted_let_literal_mismatch(let_stmt) {
                 return Err(CompileError::semantic(message));
             }
             if let Some(value_expr) = &let_stmt.value {

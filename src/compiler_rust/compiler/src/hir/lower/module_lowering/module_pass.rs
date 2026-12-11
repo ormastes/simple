@@ -969,7 +969,7 @@ impl Lowerer {
                 record_struct_literal_init(&mut self.global_init_structs, &c.name, ty, &self.module.types, &c.value);
             }
             Node::Let(l) => {
-                if let Some(message) = crate::impl_duplicate_check::let_literal_mismatch(l) {
+                if let Some(message) = crate::impl_duplicate_check::let_integer_literal_range_mismatch(l) {
                     return Err(LowerError::Unsupported(message));
                 }
                 // Register module-level variable (var at module scope = global)

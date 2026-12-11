@@ -464,7 +464,7 @@ pub(super) fn exec_block_closure_into(
                 last_value = result;
             }
             Node::Let(let_stmt) => {
-                if let Some(message) = crate::impl_duplicate_check::let_literal_mismatch(let_stmt) {
+                if let Some(message) = crate::impl_duplicate_check::interpreted_let_literal_mismatch(let_stmt) {
                     return Err(CompileError::semantic(message));
                 }
                 if let Some(ref value_expr) = let_stmt.value {
@@ -1579,7 +1579,7 @@ fn exec_block_closure_mut_inner(
                 last_value = result;
             }
             Node::Let(let_stmt) => {
-                if let Some(message) = crate::impl_duplicate_check::let_literal_mismatch(let_stmt) {
+                if let Some(message) = crate::impl_duplicate_check::interpreted_let_literal_mismatch(let_stmt) {
                     return Err(CompileError::semantic(message));
                 }
                 if let Some(ref value_expr) = let_stmt.value {

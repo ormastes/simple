@@ -2083,9 +2083,11 @@ impl Lowerer {
                             if positional || row_args.is_none() {
                                 self.reject_out_of_range_literal(*pty, arg, &slot)?;
                             }
-                            // Float-into-int needs only a primitive slot type,
-                            // so it also holds for an imported owner.
-                            self.reject_float_for_int_slot(*pty, arg, &slot)?;
+                            // Preserve the existing positional float rule when a
+                            // named integer literal triggers this admission pass.
+                            if declared_here || has_float_arg {
+                                self.reject_float_for_int_slot(*pty, arg, &slot)?;
+                            }
                         }
                     }
                 }
@@ -2855,6 +2857,7 @@ impl Lowerer {
         values: &[HirExpr],
         callee: &str,
     ) -> LowerResult<()> {
+        let source = source.filter(|args| args.iter().any(|a| a.name.is_some()));
         let mut next = 0;
         for (i, value) in values.iter().enumerate() {
             let index = match source.and_then(|args| args.get(i)).and_then(|a| a.name.as_deref()) {

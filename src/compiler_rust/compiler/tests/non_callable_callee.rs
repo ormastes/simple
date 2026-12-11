@@ -892,10 +892,23 @@ fn narrow_integer_literal_destinations_1147() {
         "val X: i32 = 5000000000\nfn main() -> i32:\n    X\n",
         "fn main() -> i32:\n    val x: u8? = 300\n    0\n",
         "fn main() -> i32:\n    val a: [u8] = [300]\n    0\n",
-        "class C:\n    fn take(self, a: u8, b: i64) -> i64:\n        b\nfn main() -> i64:\n    val c = C()\n    c.take(b: 8, a: 256)\n",
+        "class C:\n    v: i64\n    fn take(a: u8, b: i64) -> i64:\n        b\nfn main() -> i64:\n    val c = C(v: 1)\n    c.take(b: 8, a: 256)\n",
+        "class C:\n    v: i64\n    static fn take(a: u8, b: i64) -> i64:\n        b\nfn main() -> i64:\n    C.take(b: 8, a: 256)\n",
+        "trait Sink:\n    fn put(a: u8, b: i64) -> i64\nfn write(s: Sink) -> i64:\n    s.put(b: 8, a: 256)\nfn main() -> i64:\n    0\n",
     ] {
-        assert_type_mismatch(source);
+        let err = lower(source).expect_err("out-of-range literal lowered");
+        assert!(err.contains("E1003") && err.contains("out of range for"), "{source}\n{err}");
     }
     lower("val X: u8 = 255\nfn main() -> i32:\n    val a: [i8] = [-128, 127]\n    0\n")
         .expect("inclusive integer boundaries");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("accmod.spl"),
+        "pub class Acc:\n    v: i64\n    fn take(a: u8) -> i64:\n        self.v\n\nexport Acc\n").unwrap();
+    let src = "use accmod.{Acc}\nfn main() -> i64:\n    val a = Acc(v: 1)\n    a.take(256)\n";
+    let path = dir.path().join("main.spl");
+    fs::write(&path, src).unwrap();
+    let ast = simple_parser::Parser::new(src).parse().expect("import fixture parses");
+    let err = hir::lower_with_context(&ast, &path).expect_err("imported method truncates its argument").to_string();
+    assert!(err.contains("E1003") && err.contains("out of range for"), "{err}");
 }

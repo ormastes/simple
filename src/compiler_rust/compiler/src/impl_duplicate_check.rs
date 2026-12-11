@@ -141,10 +141,29 @@ pub(crate) fn integer_literal_range_mismatch(declared: &simple_parser::ast::Type
                 "u32" => u32::try_from(n).is_ok(),
                 _ => return None,
             };
-            (!fits).then(|| format!("error[E1003] type mismatch: literal {n} is out of range for {name}"))
+            (!fits).then(|| format!("{} type mismatch: literal {n} is out of range for {name}", crate::hir::LOWERING_TYPE_ERROR_TAG))
         }
         _ => None,
     }
+}
+
+fn annotated_initializer(let_stmt: &simple_parser::ast::LetStmt) -> Option<(&simple_parser::ast::Type, &simple_parser::ast::Expr)> {
+    use simple_parser::ast::Pattern;
+    let ty = match (&let_stmt.ty, &let_stmt.pattern) {
+        (Some(ty), _) => ty,
+        (None, Pattern::Typed { ty, .. }) => ty,
+        _ => return None,
+    };
+    Some((ty, let_stmt.value.as_ref()?))
+}
+
+pub(crate) fn let_integer_literal_range_mismatch(let_stmt: &simple_parser::ast::LetStmt) -> Option<String> {
+    let (ty, value) = annotated_initializer(let_stmt)?;
+    integer_literal_range_mismatch(ty, value)
+}
+
+pub(crate) fn interpreted_let_literal_mismatch(let_stmt: &simple_parser::ast::LetStmt) -> Option<String> {
+    let_integer_literal_range_mismatch(let_stmt).or_else(|| let_literal_mismatch(let_stmt))
 }
 
 /// Static check shared by the interpreter and the HIR/JIT lowering (bug:
@@ -152,21 +171,13 @@ pub(crate) fn integer_literal_range_mismatch(declared: &simple_parser::ast::Type
 /// a string literal initializer for a numeric or `bool` annotated binding
 /// (`val x: i64 = "s"`) is a type error, not a value to be coerced.
 pub fn let_literal_mismatch(let_stmt: &simple_parser::ast::LetStmt) -> Option<String> {
-    use simple_parser::ast::{Expr, Pattern, Type};
-    let declared = match (&let_stmt.ty, &let_stmt.pattern) {
-        (Some(ty), _) => ty,
-        (None, Pattern::Typed { ty, .. }) => ty,
-        _ => return None,
-    };
-    if let Some(err) = integer_literal_range_mismatch(declared, let_stmt.value.as_ref()?) {
-        return Some(err);
-    }
-    let Type::Simple(name) = declared else { return None };
+    use simple_parser::ast::{Expr, Type};
+    let (Type::Simple(name), value) = annotated_initializer(let_stmt)? else { return None };
     let numeric_or_bool = matches!(
         name.as_str(),
         "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "bool"
     );
-    match let_stmt.value.as_ref()? {
+    match value {
         Expr::String(_) | Expr::FString { .. } | Expr::TypedString(..) if numeric_or_bool => Some(format!(
             "type mismatch: cannot initialize `{name}` binding with a text literal"
         )),

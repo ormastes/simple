@@ -525,7 +525,7 @@ fn try_exec_ufcs_method(
     }
     crate::interpreter::interpreter_call::gate_private_call(&func.name, &func)?;
     if let Some(rest) = func.params.get(1..) {
-        crate::interpreter::interpreter_call::reject_bool_literal_args_for_slice(rest, args)
+        crate::interpreter::interpreter_call::reject_typed_literal_args_for_slice(rest, args)
             .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, &func))?;
     }
     let mut arg_values = vec![recv_val.clone()]; // Receiver becomes first argument
@@ -2368,7 +2368,7 @@ pub(crate) fn evaluate_method_call_with_self_update(
                 .collect::<Result<Vec<_>, _>>()?;
             if let Some(class_def) = crate::interpreter::resolve_class_in_scope(classes, module_name.as_str())? {
                 if let Some(func) = select_named_static_overload(class_def.methods.iter(), "new", &evaluated_args) {
-                    crate::interpreter::interpreter_call::reject_bool_literal_args_for_slice(&func.params, args)
+                    crate::interpreter::interpreter_call::reject_typed_literal_args_for_slice(&func.params, args)
                         .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, &func))?;
                     let result =
                         exec_function_with_values(&func, &evaluated_args, env, functions, classes, enums, impl_methods)?;

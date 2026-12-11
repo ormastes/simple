@@ -92,9 +92,8 @@ pub(crate) fn non_bool_literal_arg_kind(expr: &Expr) -> Option<&'static str> {
     }
 }
 
-/// Reject a literal non-`bool` argument bound to a `bool`-typed parameter
-/// before any argument is evaluated: a rejected call must not run argument
-/// side effects. Returns `None` when the admission rule does not apply.
+/// Check declared boolean and narrow-integer parameters before argument evaluation.
+/// A rejected call must not run argument side effects.
 fn reject_typed_literal_arg(expr: &Expr, param: &Parameter) -> Option<CompileError> {
     if let Some(message) = crate::impl_duplicate_check::integer_literal_range_mismatch(param.ty.as_ref()?, expr) {
         return Some(CompileError::semantic(message));
@@ -117,12 +116,12 @@ fn reject_typed_literal_arg(expr: &Expr, param: &Parameter) -> Option<CompileErr
     ))
 }
 
-/// Static bool admission pre-scan (same bug doc as `reject_bool_literal_arg`):
+/// Static literal admission pre-scan:
 /// mirror the binding cursor so a literal non-bool argument at a `bool`
 /// parameter is rejected BEFORE any argument is evaluated. Spreads fan out per
 /// element with a statically unknown count, so a call containing one keeps the
 /// pure runtime contract; variadic callees are excluded by the caller.
-pub(crate) fn reject_bool_literal_args(
+pub(crate) fn reject_typed_literal_args(
     args: &[Argument],
     params_to_bind: &[&Parameter],
     named_params: &std::collections::HashSet<&str>,
@@ -159,7 +158,7 @@ pub(crate) fn reject_bool_literal_args(
 /// that have a raw `Parameter` slice and AST `Argument` slice without prebuilt
 /// lookup sets. When `skip_self` is `true` (mirroring `SelfMode::SkipSelf`),
 /// any parameter named `self` is excluded from positional/named admission.
-pub(crate) fn reject_bool_literal_args_with_self(
+pub(crate) fn reject_typed_literal_args_with_self(
     params: &[Parameter],
     args: &[Argument],
     skip_self: bool,
@@ -175,13 +174,13 @@ pub(crate) fn reject_bool_literal_args_with_self(
         return Ok(());
     }
     let named_params: std::collections::HashSet<&str> = args.iter().filter_map(|a| a.name.as_deref()).collect();
-    reject_bool_literal_args(args, &params_to_bind, &named_params)
+    reject_typed_literal_args(args, &params_to_bind, &named_params)
 }
 
 /// Convenience wrapper for pre-evaluated / static / UFCS call sites that have
 /// a raw `Parameter` slice and AST `Argument` slice without prebuilt lookup sets.
-pub(crate) fn reject_bool_literal_args_for_slice(params: &[Parameter], args: &[Argument]) -> Result<(), CompileError> {
-    reject_bool_literal_args_with_self(params, args, false)
+pub(crate) fn reject_typed_literal_args_for_slice(params: &[Parameter], args: &[Argument]) -> Result<(), CompileError> {
+    reject_typed_literal_args_with_self(params, args, false)
 }
 
 // Value-type (struct) arguments are passed by copy. Until 2026-08-21 every
@@ -503,7 +502,7 @@ fn bind_args_impl(
     let mut variadic_values = Vec::new();
 
     if variadic_param_idx.is_none() {
-        reject_bool_literal_args(args, &params_to_bind, &named_params)?;
+        reject_typed_literal_args(args, &params_to_bind, &named_params)?;
     }
 
     let coerce_param = |value: Value, ty: Option<&Type>| -> Value {
@@ -1020,7 +1019,7 @@ pub(crate) fn bind_args_with_values_named(
         let named_params: std::collections::HashSet<&str> =
             arg_exprs.iter().filter_map(|a| a.name.as_deref()).collect();
         if variadic_idx.is_none() && !arg_exprs.is_empty() && arg_exprs.len() == args.len() {
-            reject_bool_literal_args(arg_exprs, &params_to_bind, &named_params)?;
+            reject_typed_literal_args(arg_exprs, &params_to_bind, &named_params)?;
         }
         let mut positional_idx = 0usize;
         for (idx, value) in args.iter().enumerate() {

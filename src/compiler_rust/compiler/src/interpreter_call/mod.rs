@@ -20,7 +20,7 @@ pub(crate) use bdd::{
 };
 pub(crate) use core::{
     bind_args, bind_args_with_injected, bind_args_with_values, bind_args_with_values_named, name_callee,
-    reject_bool_literal_args_for_slice, reject_bool_literal_args_with_self, captured_env_with_live_globals,
+    reject_typed_literal_args_for_slice, reject_typed_literal_args_with_self, captured_env_with_live_globals,
     exec_function,
     exec_function_with_bound_args, exec_function_with_captured_env, exec_function_with_values,
     exec_function_with_values_and_self, exec_lambda, write_back_borrow_arguments, execute_function_body,
@@ -1501,7 +1501,7 @@ where
         return Ok(None);
     };
     if static_matching.next().is_none() {
-        core::reject_bool_literal_args_for_slice(&first.params, args).map_err(|e| core::name_callee(e, first))?;
+        core::reject_typed_literal_args_for_slice(&first.params, args).map_err(|e| core::name_callee(e, first))?;
     }
     let evaluated_args: Vec<Value> = args
         .iter()
@@ -1510,7 +1510,7 @@ where
     let Some(func) = select_named_static_overload(candidates, method_name, &evaluated_args) else {
         return Ok(None);
     };
-    core::reject_bool_literal_args_for_slice(&func.params, args).map_err(|e| core::name_callee(e, &func))?;
+    core::reject_typed_literal_args_for_slice(&func.params, args).map_err(|e| core::name_callee(e, &func))?;
     let is_new_method = track_new_guard && method_name == "new";
     if is_new_method {
         if warn_deprecated_new {
