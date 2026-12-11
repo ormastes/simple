@@ -834,7 +834,8 @@ fn load_module_selective(module_name: text, imported_names: [text], current_file
             return 0
         for existing_imported_name in imported_names:
             func_import_binding_register(current_file, existing_imported_name, existing_owner_file)
-        warn_unprovided_use_names(module_name, existing_owner_file, imported_names, current_file)
+        if check_unprovided_use_names(module_name, existing_owner_file, imported_names, current_file, strict_use_enabled()):
+            return 0
         return 1
 
     # Full load FIRST. The requested module's own definitions must win.
@@ -851,7 +852,8 @@ fn load_module_selective(module_name: text, imported_names: [text], current_file
             return 0
         for imported_name in imported_names:
             func_import_binding_register(current_file, imported_name, owner_file)
-        warn_unprovided_use_names(module_name, owner_file, imported_names, current_file)
+        if check_unprovided_use_names(module_name, owner_file, imported_names, current_file, strict_use_enabled()):
+            return 0
         return 1
 
     # Fallback (module file unresolvable only): if every requested name is
@@ -1100,14 +1102,29 @@ pub fn record_module_surface(resolved_path: text, decls: [i64]):
                 opaque = true
     _module_surface_opaque[resolved_path] = opaque
 
+fn strict_use_enabled() -> bool:
+    """True when SIMPLE_STRICT_USE=1: mirrors the seed's `strict_use_enabled`
+    (module_loader.rs), which makes an unprovided braced use name fatal."""
+    env_get_opt("SIMPLE_STRICT_USE") == Some("1")
+
 fn warn_unprovided_use_names(module_name: text, resolved_path: text, imported_names: [text], importer: text):
+    """Warn lane of check_unprovided_use_names (never fails the import)."""
+    val _failed = check_unprovided_use_names(module_name, resolved_path, imported_names, importer, false)
+
+# reason: internal loader oracle, exposed so the strict/warn lanes are specable without env mutation
+@allow(primitive_api)
+pub fn check_unprovided_use_names(module_name: text, resolved_path: text, imported_names: [text], importer: text, strict: bool) -> bool:
     """Report each braced `use` name the resolved module does not provide.
 
-    Parity with the seed oracle: warning only (the module's whole surface stays
+    Parity with the seed oracle (module_loader.rs `unprovided_use_outcome`):
+    without `strict` a hit is a warning only (the module's whole surface stays
     registered and execution continues), deduped per (module path, name,
-    importer), skipped for opaque or unrecorded surfaces and when
-    SIMPLE_NO_DEPRECATED_WARNINGS is set. Every hit is written to fd 2 and
-    pushed into eval_warnings.
+    importer), and silenced when SIMPLE_NO_DEPRECATED_WARNINGS is set. Every
+    warning is written to fd 2 and pushed into eval_warnings. With `strict`
+    (SIMPLE_STRICT_USE=1) the first hit is set as the eval error and the
+    function returns true, so the importing load fails. Opaque or unrecorded
+    surfaces are skipped in both lanes. Returns false when the import may
+    proceed.
 
     sdoctest:
         val uw_path2 = "spec/doctest/uw_surface2.spl"
@@ -1118,15 +1135,15 @@ fn warn_unprovided_use_names(module_name: text, resolved_path: text, imported_na
         expect(eval_warnings.len() - uw_mark2).to_equal(1)
     """
     if imported_names.len() == 0:
-        return
+        return false
     if resolved_path == "":
-        return
-    if not use_list_warnings_enabled():
-        return
+        return false
+    if not strict and not use_list_warnings_enabled():
+        return false
     if not (_module_surface_recorded.has(resolved_path) and _module_surface_recorded[resolved_path] == true):
-        return
+        return false
     if _module_surface_opaque.has(resolved_path) and _module_surface_opaque[resolved_path] == true:
-        return
+        return false
     for name in imported_names:
         if name == "":
             continue
@@ -1134,13 +1151,18 @@ fn warn_unprovided_use_names(module_name: text, resolved_path: text, imported_na
         val source_key = resolved_path + "|" + source_name
         if _module_surface_provided.has(source_key) and _module_surface_provided[source_key] == true:
             continue
+        val body = "'" + source_name + "' is named in `use " + module_name + ".{{...}}` but module '" + resolved_path + "' does not provide it (imported from " + importer + ")"
+        if strict:
+            eval_set_error(body)
+            return true
         val warn_key = resolved_path + "|" + source_name + "|" + importer
         if _use_warning_emitted.has(warn_key):
             continue
         _use_warning_emitted[warn_key] = true
-        val msg = interpreter_policy_tag("[use-warning] '" + source_name + "' is named in `use " + module_name + ".{{...}}` but module '" + resolved_path + "' does not provide it (imported from " + importer + ")", "use_unprovided_name")
+        val msg = interpreter_policy_tag("[use-warning] " + body, "use_unprovided_name")
         eval_warnings.push(msg)
         eprint(msg)
+    false
 
 fn interp_unload_module(module_name: text) -> i64:
     """Selectively unload a module: remove its names from tables.
