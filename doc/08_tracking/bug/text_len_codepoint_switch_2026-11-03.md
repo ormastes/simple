@@ -249,3 +249,15 @@ Still open:
   - Rust unit test `nested_text_codepoint_len_char_count_and_char_code_at_parity` (`1 passed`), plus `text_cp_len` (`1 passed`), `interpreter_text_len_is_code_points` (`1 passed`), `nested_byte_at_dispatches` (`1 passed`).
   - Added chained temporary-text assertions to `test/01_unit/lib/text/text_len_codepoint_spec.spl`: `7 total, 7 passed, 0 failed` on rebuilt worktree `src/compiler_rust/target/debug/simple` (`6 passed, 1 failed` on pre-rebuild `/home/yoon/dev/simple/bin/local/simple`, confirming chained `.char_count()` gap before seed rebuild).
 - **Disposition:** stays `open` (residual 23 rule-2 `len()` callers, Stage-2/3 self-hosted parity, and seed rebuild remain).
+
+## 2026-12-11 re-assessment (`work/rel100-ss6-switch-bugs-20261211`)
+
+- The switch is already deployed on Windows. `bin/simple.exe` (2026-12-11) and a
+  fresh seed both print `len=6 byte_len=9` for `"héllo€"`. Five text-len specs
+  pass on the fresh seed (7/7, 4/4, 4/4, 11/11, 3/3). No seed rebuild is pending.
+- The "23 rule-2 callers" count is stale. `text_len_unit_mix_baseline.txt` now
+  freezes 609 `(len() as byte width)` rows. These are pure-Simple fixes and need
+  no rebuild, but the migration spans many PRs.
+- `char_code_at` unit (code point today, byte in the design doc) needs an owner
+  ruling.
+- Stage-2/3 self-hosted parity still needs a bootstrap.

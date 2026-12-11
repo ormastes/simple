@@ -175,3 +175,21 @@ Status stays open (gated). No code change in this lane.
   - Invalid escapes (`\x`, `\xZZ`, invalid/surrogate `\u{...}`, unknown `\q`) now consume remaining chars through the closing `'` on the same line via `skip_char_literal_rest_on_line()`, preventing cascading phantom errors on subsequent tokens.
 - Added focused unit spec `test/01_unit/compiler/lexer/lexer_char_literal_diagnostics_spec.spl` (**5/5 PASS**) and re-verified `lexer_char_literal_gate_spec.spl` (**7/7 PASS**), `parser_char_literal_gate_spec.spl` (**5/5 PASS**), and `test/01_unit/compiler/lexer/` (**23/23 files PASS**).
 - Status remains `open` (default flip still blocked on ADR-005 stage3 self-build, `raw_quote_migrate` batches, and seed escape narrowing in `src/compiler_rust`).
+
+## 2026-12-11 seed escape narrowing done (`work/rel100-ss6-switch-bugs-20261211`)
+
+- The default flip (activation steps 2-5) is still blocked on a recorded
+  stage3 self-build and the `raw_quote_migrate` batches. Not flipped.
+- The seed-side "narrow to the shared escape set" step is done. The old list of
+  extra seed escapes (`\a \b \f \v`, `\: \/ \. \-`, unknown `\q`) was stale:
+  `process_escape` now keeps those as two scalars, so the char scanner already
+  rejected them. The real divergences were bare `\uXXXX` (seed accepted it,
+  pure-Simple rejects it) and octal above 255 (`'\777'`: the seed reads two
+  scalars, pure-Simple decoded U+01FF).
+- Seed `scan_char_literal` (`lexer/strings.rs`) now rejects bare `\u`. ADR-005
+  spells only `\u{...}`. Pure-Simple `scan_char_literal` caps octal at 255.
+- Evidence: cargo `test_char_gate_on_escape_set_matches_pure_simple` (red, then
+  501/501 for `simple-parser --lib`); `lexer_char_literal_gate_spec` 8/8 (red
+  7/8 before), diagnostics 5/5, parser gate 5/5 on a seed built from this tree.
+- Residual, not gated: pure-Simple double-quoted strings still decode octal
+  above 255; the seed stops at 255.

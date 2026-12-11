@@ -40,7 +40,18 @@ impl<'a> super::Lexer<'a> {
             }
             Some('\\') => {
                 self.advance();
+                // ADR-005 char literals spell a unicode escape only as `\u{...}`.
+                // Bare `\uXXXX` / `\u41` is rejected, as the pure-Simple
+                // CoreLexer.scan_char_literal does; process_escape alone (shared
+                // with double-quoted strings) would accept both.
+                let bare_u = self.peek() == Some('u') && self.peek_ahead(1) != Some('{');
                 match self.process_escape(false) {
+                    EscapeResult::Char(_) if bare_u => {
+                        return TokenKind::Error(format!(
+                            "Invalid unicode escape in char literal: write \\u{{...}}; {}",
+                            HINT
+                        ))
+                    }
                     EscapeResult::Char(c) => c,
                     // `\X` is not an escape: it is two scalars, which a char
                     // literal cannot hold (pure-Simple lexer agrees: the
