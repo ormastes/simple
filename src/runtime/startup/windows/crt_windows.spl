@@ -1,0 +1,102 @@
+# reason: low-level Windows CRT startup and kernel32.dll ABI leaves operate on raw i64/i32 handles
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+# Pure-Simple Windows CRT (equivalent to src/runtime/startup/windows/crt_windows.c).
+# Windows does not pass argc/argv on the stack; __spl_start_win acquires the command line
+# via GetCommandLineA, parses arguments in pure Simple, and dispatches to __spl_start.
+# __spl_exit terminates the process via kernel32.dll ExitProcess.
+
+@unsafe(reason: "Windows kernel32.dll GetCommandLineA raw C-string pointer ABI leaf", capabilities: [ffi, raw_ptr])
+extern fn GetCommandLineA() -> i64
+@unsafe(reason: "Windows kernel32.dll ExitProcess process termination ABI leaf", capabilities: [ffi])
+extern fn ExitProcess(exit_code: i32)
+@unsafe(reason: "Windows kernel32.dll GetModuleHandleA module handle ABI leaf", capabilities: [ffi, raw_ptr])
+extern fn GetModuleHandleA(module_name_ptr: i64) -> i64
+@unsafe(reason: "platform ABI bridge reading NUL-terminated command-line pointer into Simple text", capabilities: [ffi, raw_ptr])
+extern fn spl_win_cstr_to_text_v1(cstr_ptr: i64) -> text
+@unsafe(reason: "platform ABI bridge publishing parsed argv array pointer for common __spl_start", capabilities: [ffi, raw_ptr])
+extern fn spl_win_argv_to_ptr_v1(args: [text]) -> i64
+@unsafe(reason: "common CRT startup entry point", capabilities: [ffi, raw_ptr])
+extern fn __spl_start(argc: i64, argv: i64, envp: i64, init_start: i64, init_end: i64, fini_start: i64, fini_end: i64)
+
+pub fn parse_windows_command_line_v1(cmdline: text) -> [text]:
+    """Parse a Windows command line into arguments.
+
+    Splits on unquoted spaces/tabs, preserves spaces and UTF-8 Unicode inside
+    double quotes, handles backslash-escaped quotes, and preserves explicit empty
+    quoted arguments.
+    """
+    val cs = cmdline.chars()
+    val n = cs.len()
+    var args: [text] = []
+    var i = 0
+
+    while i < n:
+        while i < n:
+            val ws = cs[i]
+            if ws != " " and ws != "\t" and ws != "\r" and ws != "\n":
+                break
+            i = i + 1
+        if i >= n:
+            break
+
+        var parts: [text] = []
+        var in_quotes = false
+
+        while i < n:
+            val ch = cs[i]
+            if not in_quotes and (ch == " " or ch == "\t" or ch == "\r" or ch == "\n"):
+                break
+            if ch == "\\":
+                var bs_count = 0
+                while i < n and cs[i] == "\\":
+                    bs_count = bs_count + 1
+                    i = i + 1
+                if i < n and cs[i] == "\"":
+                    val half = bs_count / 2
+                    var k = 0
+                    while k < half:
+                        parts.push("\\")
+                        k = k + 1
+                    if (bs_count % 2) == 1:
+                        parts.push("\"")
+                        i = i + 1
+                    else:
+                        in_quotes = not in_quotes
+                        i = i + 1
+                else:
+                    var k = 0
+                    while k < bs_count:
+                        parts.push("\\")
+                        k = k + 1
+            elif ch == "\"":
+                in_quotes = not in_quotes
+                i = i + 1
+            else:
+                parts.push(ch)
+                i = i + 1
+
+        val token = if parts.len() == 0: "" else: parts.join("")
+        args.push(token)
+
+    args
+
+@export(C)
+pub fn __spl_start_win():
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val cmdline_ptr = GetCommandLineA()
+        val cmdline = spl_win_cstr_to_text_v1(cmdline_ptr)
+        val args = parse_windows_command_line_v1(cmdline)
+        val argv_ptr = spl_win_argv_to_ptr_v1(args)
+        val argc = args.len() as i64
+        __spl_start(argc, argv_ptr, 0, 0, 0, 0, 0)
+
+@export(C)
+@noreturn
+pub fn __spl_exit(status: i64):
+    val code = status as i32
+    unsafe(capabilities: [ffi]):
+        ExitProcess(code)
+
+export parse_windows_command_line_v1, __spl_start_win, __spl_exit

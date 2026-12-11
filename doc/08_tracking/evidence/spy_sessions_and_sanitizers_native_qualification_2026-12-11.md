@@ -43,6 +43,16 @@ Observed, run from the repository root:
   tip and on the binary built from the landed tree. `sklee replay` was not
   re-run (no witness file was written in the working directory used).
 
+
+**After merging `origin/release/1.0.0` @ `17256b3ca7c`** (the tree this PR
+lands) the three binaries were rebuilt and re-run once more:
+
+| Binary | SHA-256 at the merged tree | Result |
+|---|---|---|
+| `simple_spy` | `8723c56d96d69540fb42629ba05d2490bd99af891c4a63fcd279c893efb3f80a` | `capabilities` exit 0, output identical to the pre-merge build |
+| `spy_native_qual_probe` | `157e00cabf53a0eb4779ed0b093a16ddbab60beb787b270b37b327ba9300e7b8` (unchanged) | exit 0, `PASS`, `delta_kb=656`, AB/BA `6` vs `7` us; `--deliberate-red` exit 1 |
+| `spy_codegen_x86_probe` | `0bf08dca6ffcfe66ce1737f9dbd584af71f7df6c324ff89a26ac7cd19ceeab61` | exit 0, `PASS`, encode parity `1176` vs `1211` us, `delta_kb=48` |
+
 What this does and does not show:
 
 - The probes exercise the new engines, the lease, the UBSan fixes and the CLI

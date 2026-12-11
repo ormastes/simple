@@ -857,6 +857,7 @@ impl<'a> MirLowerer<'a> {
                                 method_name,
                                 args,
                                 &DispatchMode::Dynamic,
+                                expr_ty,
                             );
                         }
                     }
@@ -885,7 +886,7 @@ impl<'a> MirLowerer<'a> {
                             _ => None,
                         });
                     if receiver_type.is_some_and(|type_name| GLOBAL_REGISTRY.has_method(type_name, method)) {
-                        return self.lower_method_call_expr(receiver, method, &args[1..], &DispatchMode::Static);
+                        return self.lower_method_call_expr(receiver, method, &args[1..], &DispatchMode::Static, expr_ty);
                     }
                 }
             }

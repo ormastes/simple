@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-11
 - **Branch:** `work/spy-sanitizers-carbon-plan-20261211`
-- **Base:** `origin/release/1.0.0` @ `ad7d1d4586e`
+- **Base:** `origin/release/1.0.0` @ `ad7d1d4586e`, with `17256b3ca7c` merged in before landing (only `carbon_lib_packs.sdn` conflicted)
 - **Plan:** [spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md](../../03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md) — read § 5 "Landing Status" first
 - **Evidence:** [spy_sessions_and_sanitizers_native_qualification_2026-12-11.md](../evidence/spy_sessions_and_sanitizers_native_qualification_2026-12-11.md)
 
@@ -75,8 +75,8 @@ Not green, and not caused by this change:
 
 - `check-sdn-crc32-sealed.shs` cannot run here (no xxh3 hasher). The range
   touches no sealed `.sdn` and no `.csm`.
-- `gen-lib-unit-manifests.shs --check` reports `io-fs` drift: its manifest
-  lists `nogc_sync_mut/platform.spl`, which does not exist on `release/1.0.0`.
+- `gen-lib-unit-manifests.shs --check` reports `ui-model` drift: upstream added
+  `common/ui/access_surface_adapter.spl` without regenerating that manifest.
 
 Native rebuilds with the Stage-2 capsule are recorded in the evidence doc.
 
@@ -84,12 +84,12 @@ Native rebuilds with the Stage-2 capsule are recorded in the evidence doc.
 
 | Pack | upstream → ours |
 |---|---|
-| simple_common | 1.24.0 → **1.25.0** (abi 25) |
-| simple_nogc_sync_mut | 1.34.0 → **1.35.0** |
-| simple_nogc_async_mut | 1.19.0 → **1.20.0** |
+| simple_common | 1.25.0 → **1.26.0** |
+| simple_nogc_sync_mut | 1.35.0 → **1.36.0** |
+| simple_nogc_async_mut | 1.20.0 → **1.21.0** |
 | simple_gc_async_mut | 1.13.0 → **1.14.0** |
-| compiler_front | 1.12.3 → **1.13.0** |
-| compiler_codegen | 1.14.0 → **1.15.0** |
+| compiler_front | 1.13.0 → **1.14.0** |
+| compiler_codegen | 1.15.0 → **1.16.0** |
 | compiler_interp | 1.3.0 → **1.4.0** |
 | compiler_driver | 1.27.0 → **1.28.0** |
 | compiler_hir / compiler_mir | unchanged (upstream 1.14.0 / 1.10.0) |
