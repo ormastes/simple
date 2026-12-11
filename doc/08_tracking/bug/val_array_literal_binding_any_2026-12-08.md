@@ -1,7 +1,7 @@
 # Unannotated `val` of an array literal resolves its binding type to `Any` (E-MIR-TYPE-Any), while the identical `var` binding infers `[i64]`
 
 - Date: 2026-12-08
-- Status: FIXED (compiler fix `95550b6de28` on `release/1.0.0`; fixture de-annotation + regression specs added 2026-12-12 by `kimi-win-rel100-sub1-lane14`)
+- Status: FIXED (compiler fix `95550b6de28` on `release/1.0.0`; fixture de-annotation + regression specs in PR #16228, 2026-12-12, `kimi-win-rel100-sub1-lane14`)
 - Class: pure-Simple compiler (frontend parser type-tag synthesis -> HIR/MIR lowering); NOT the Rust seed
 - Found by: Windows sweep lane `compcore-remaining-20261208` (work/compcore-remaining-20261208), classifying the two remaining `array_move_lowering_spec` failures left uninvestigated by wave-1 PR #14669.
 
