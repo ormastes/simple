@@ -665,6 +665,33 @@ impl HirLowering:
             return false
         hir_surface_has_explicit_named_import_v1(self.module_surfaces.surfaces[owner_index], name)
 
+    # Lazily register the unique surface that declares `name` into THIS
+    # importer's symbol table and retry the qualified lookup under the
+    # declarer's own module key. Shared by `imported_surface_type` and
+    # `imported_surface_type_projected`; see the ORDER MATTERS note at the
+    # `imported_surface_type` call site (bug native_build_cold_source_load_
+    # transitive_interface_type_unresolved_2026_12_11). Deliberately
+    # conservative: only when the initial qualified lookup failed AND exactly
+    # one loaded surface declares the name; otherwise no-op.
+    me repair_singleton_declarer_type_v1(name: text, arguments: [HirType], span: Span) -> HirType?:
+        val singleton_owners = self.surface_decl_owner_indices(name)
+        if singleton_owners.len() != 1:
+            return None
+        val singleton_surface = self.module_surfaces.surfaces[singleton_owners[0]]
+        val singleton_local = "{singleton_surface.module_name}::{name}"
+        self.register_imported_symbol(
+            singleton_surface.physical_index, singleton_surface.module_name,
+            name, singleton_local, span, false)
+        val singleton_symbol = self.symbols.lookup_or_invalid(singleton_local)
+        if singleton_symbol.is_valid():
+            self.symbols.bind_qualified_type(
+                singleton_surface.module_name, name, singleton_symbol)
+            val retry_symbol_id = self.symbols.lookup_qualified_type_raw(
+                singleton_surface.module_name, name)
+            if retry_symbol_id >= 0:
+                return Some(HirType(kind: self.lower_named_symbol_kind(SymbolId(id: retry_symbol_id), arguments, span), span: span))
+        None
+
     me imported_surface_type(type_: Type, imported_module_name: text) -> HirType:
         val source_name = parser_type_kind_named_name(type_.kind)
         if source_name != "":
@@ -690,42 +717,30 @@ impl HirLowering:
                     imported_module_name, base_name)
                 if has_symbol_id >= 0:
                     return HirType(kind: HirTypeKind.Optional(HirType(kind: self.lower_named_symbol_kind(SymbolId(id: has_symbol_id), arguments, type_.span), span: type_.span)), span: type_.span)
+            # ORDER MATTERS (bug native_build_cold_source_load_transitive_
+            # interface_type_unresolved_2026_12_11): the singleton-declarer
+            # repair must run BEFORE the explicit-named-import hard error
+            # below. A summary surface's callable can name a type the surface
+            # itself reaches only through an explicit `use defs.{T}`; the
+            # transitive binding is then absent from this importer's table on
+            # the cold unit-load route. The owner module IS in the compilation
+            # (the unit plan's frontier walks every visited module's imports),
+            # so the unique declarer is present and the repair resolves the
+            # name. The old order raised the hard error first, blaming the
+            # importer for a type its imported module merely imported (the
+            # cold-cache native-build of src/app/mcp died on exactly this
+            # against the std.nogc_sync_mut.sffi family, 2026-12-11).
+            match self.repair_singleton_declarer_type_v1(source_name, arguments, type_.span):
+                case Option.Some(repaired):
+                    return repaired
+                case Option.None:
+                    ()
             val dep_name = hir_dependency_type_name(source_name)
             if not hir_dependency_is_builtin_type(dep_name) and
                     not hir_dependency_is_builtin_container(dep_name) and
                     self.imported_surface_has_explicit_named_import_v1(imported_module_name, dep_name):
                 self.error("unresolved type: {dep_name}", type_.span)
                 return HirType(kind: HirTypeKind.Error, span: type_.span)
-            # SINGLETON-DECLARER REPAIR (cycle-37 endgame, doc
-            # compiler_cli_unresolved_mirtype_chase_nondeterminism_2026-10-13,
-            # outcome c): the qualified lookup in the callable owner's scope
-            # missed, but the frozen registry knows EXACTLY ONE surface that
-            # declares this name (probe evidence: `[strict-gate] name=...
-            # decl_count=1 decl_first=<owner>` immediately before a hard
-            # `unresolved type`). The declaring surface was present and
-            # declaring, yet it was never materialized into THIS importer's
-            # symbol table. Do that lazily, exactly as
-            # materialize_imported_callable_declared_dependency does:
-            # qualified local `{owner}::{name}`, register, qualified bind,
-            # then retry the raw lookup under the same qualifier. Deliberately
-            # conservative: only when the initial lookup failed AND the
-            # declarer is unique; anything else falls through to the
-            # historical behavior below, unchanged.
-            val singleton_owners = self.surface_decl_owner_indices(source_name)
-            if singleton_owners.len() == 1:
-                val singleton_surface = self.module_surfaces.surfaces[singleton_owners[0]]
-                val singleton_local = "{singleton_surface.module_name}::{source_name}"
-                self.register_imported_symbol(
-                    singleton_surface.physical_index, singleton_surface.module_name,
-                    source_name, singleton_local, type_.span, false)
-                val singleton_symbol = self.symbols.lookup_or_invalid(singleton_local)
-                if singleton_symbol.is_valid():
-                    self.symbols.bind_qualified_type(
-                        singleton_surface.module_name, source_name, singleton_symbol)
-                    val retry_symbol_id = self.symbols.lookup_qualified_type_raw(
-                        singleton_surface.module_name, source_name)
-                    if retry_symbol_id >= 0:
-                        return HirType(kind: self.lower_named_symbol_kind(SymbolId(id: retry_symbol_id), arguments, type_.span), span: type_.span)
             # Level-gated OWNER probe (default off). This fall-through hands the
             # type to `lower_type`, which resolves in the IMPORTER's scope; the
             # resulting `unresolved type: X` carries a SYNTHESIZED span
@@ -909,6 +924,16 @@ impl HirLowering:
                     imported_module_name, type_name[4:])
                 if has_symbol_id >= 0:
                     return HirType(kind: HirTypeKind.Optional(HirType(kind: self.lower_named_symbol_kind(SymbolId(id: has_symbol_id), [], type_.span), span: type_.span)), span: type_.span)
+            # Same ORDER MATTERS repair as `imported_surface_type` (bug
+            # native_build_cold_source_load_transitive_interface_type_
+            # unresolved_2026_12_11): a top-level scalar named type reached
+            # transitively via the owner's explicit import must get the
+            # unique-declarer chance before the hard error.
+            match self.repair_singleton_declarer_type_v1(type_name, arguments, type_.span):
+                case Option.Some(repaired):
+                    return repaired
+                case Option.None:
+                    ()
             val dep_name = hir_dependency_type_name(type_name)
             if not hir_dependency_is_builtin_type(dep_name) and
                     not hir_dependency_is_builtin_container(dep_name) and
