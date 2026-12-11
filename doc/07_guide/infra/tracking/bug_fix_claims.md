@@ -50,16 +50,21 @@ Full schema, exit codes and caveats: `doc/08_tracking/bug/README.md`.
 | Main status | Meaning | Linked details |
 |---|---|---|
 | `open` | Available for investigation; no fix acceptance claimed | Historical claims remain available |
-| `fixing` | An agent is actively implementing or verifying | Current `bug_fix_claims` row: `session_id` identifies who, `claimed_at` records start, `heartbeat_at` records liveness |
-| `fix-implemented-verification-pending` | Implementation exists; required verification is waiting | `waiting_verify` event records submitting `session_id`, transition time in `claimed_at`, and the required check in `note`; preceding fixing event preserves original work start |
+| `in_progress` (legacy `fixing`) | An agent is actively implementing or verifying | Current `bug_fix_claims` row: `session_id` identifies who, `claimed_at` records start, `heartbeat_at` records liveness |
+| `verification_pending` (legacy `fix-implemented-verification-pending`) | Implementation exists; required verification is waiting | `waiting_verify` event records submitting `session_id`, transition time in `claimed_at`, and the required check in `note`; preceding fixing event preserves original work start |
 | `fixed` | Reviewed fix landed through a merged PR | `done` event records session, completion time and PR number |
 
 **Canonical spellings (2026-12-11).** Readers also accept the canonical
 lifecycle spellings from `src/lib/common/database/tracking_lifecycle.spl`:
 `in_progress` is treated exactly like `fixing`, and `verification_pending`
 exactly like `fix-implemented-verification-pending` (by `claim`, `check`,
-`reap`, the bug library and `bug-gen`). Writers still write the legacy
-spellings until the row migration lands; the full legacy-to-canonical map,
+`reap`, the bug library and `bug-gen`). `bug-claim.shs` now writes the
+canonical spellings (`claim` -> `in_progress`; `done`/`wait-verify` ->
+`verification_pending`; `release`/`reap` canonicalize the restored status).
+A released legacy `investigating`/`confirmed` row returns to `open` without
+claiming active work; its original spelling remains in the claim event history.
+The claim-table `state` column keeps its own vocabulary (`fixing`,
+`waiting_verify`, `done`, `released`). The full legacy-to-canonical map,
 including closure reasons, is that module's `tracking_status_parse` and
 `tracking_closure_reason`.
 

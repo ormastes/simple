@@ -104,6 +104,8 @@ case "$LOCK_RETRIES" in ''|*[!0-9]*) die "bad BUG_CLAIM_LOCK_RETRIES" ;; esac
 
 valid_id() { case "$1" in -*) die "flag-like value '$1' is not a valid id (flags are --session, --intent, --note, --pr; put the id before flags)" ;; esac; case "$1" in ''|*[!A-Za-z0-9._/:+-]*) return 1 ;; *) return 0 ;; esac; }
 flagval() { case "$2" in --*) die "$1 got flag-like value '$2'" ;; esac; }
+# Canonical spelling for a status this script writes back (tracking_lifecycle.spl).
+canon_status() { case "$1" in investigating|confirmed) echo open ;; fixing|working) echo in_progress ;; fix-implemented-verification-pending|wait-verify|verification-pending) echo verification_pending ;; *) echo "$1" ;; esac; }
 clean_note() { printf '%s' "$1" | tr '\r\n\t' '   ' | tr '"' ' ' | tr "'" ' ' | tr '\134' ' '; }
 
 # --- selftest ----------------------------------------------------------------
@@ -168,13 +170,13 @@ FX
     chk "heartbeat flag session" "flag-like value" "$(run heartbeat SP-A-1 --intent)"
     chk "done flag session" "flag-like value" "$(run done SP-A-1 --intent)"
     chk "unknown bug" "unknown bug" "$(run claim NOPE-9 s1)"
-    run claim FUT-D-4 s7 >/dev/null; chk "updated_at never moves backwards" "FUT-D-4, P2, fixing, \"t\", f.spl, 1, x, 2026-10-01, 2026-12-31, true" "$(run show FUT-D-4 --intent not_for_fixing)"
+    run claim FUT-D-4 s7 >/dev/null; chk "updated_at never moves backwards" "FUT-D-4, P2, in_progress, \"t\", f.spl, 1, x, 2026-10-01, 2026-12-31, true" "$(run show FUT-D-4 --intent not_for_fixing)"
     for _id in unindented_row_2026_11_03 after_unindented_2026-08-17 crlf-id-9_2026-08-10; do
         chk "claim $_id" "CLAIMED: $_id" "$(run claim "$_id" s1)"
         chk "release $_id" "RELEASED: $_id" "$(run release "$_id" s1)"
     done
     chk "show after unindented" "== main row ==" "$(run show after_unindented_2026-08-17 --intent not_for_fixing)"
-    run claim after_unindented_2026-08-17 d1 >/dev/null; chk "done --pr status" "(status fix-implemented-verification-pending)" "$(run done after_unindented_2026-08-17 d1 --pr 12 2>&1)"; run claim after_unindented_2026-08-17 d1 >/dev/null 2>&1; chk "done --pr" "PR #12" "$(run done after_unindented_2026-08-17 d1 --pr 12; run status after_unindented_2026-08-17)"
+    run claim after_unindented_2026-08-17 d1 >/dev/null; chk "done --pr status" "(status verification_pending)" "$(run done after_unindented_2026-08-17 d1 --pr 12 2>&1)"; run claim after_unindented_2026-08-17 d1 >/dev/null 2>&1; chk "done --pr" "PR #12" "$(run done after_unindented_2026-08-17 d1 --pr 12; run status after_unindented_2026-08-17)"
     run claim crlf-id-9_2026-08-10 d2 >/dev/null; chk "done bare" "PR #34" "$(run done crlf-id-9_2026-08-10 d2 34; run status crlf-id-9_2026-08-10)"
     run claim SP-A-1 s4 >/dev/null; chk "done no pr" "no PR" "$(run done SP-A-1 s4; run status SP-A-1)"
     run claim MIXED_C_3 d3 >/dev/null; chk "done bad args" "usage: done <bug_id> <session_id> [--pr <n> | <n>]" "$(run done MIXED_C_3 d3 --pr abc)"
@@ -187,12 +189,12 @@ FX
     chk "wait transition" "WAITING_VERIFY:" "$(run wait-verify NOSP-B-2 s2 native-smoke)"
     chk "wait preserves owner" "session=s2" "$(run status NOSP-B-2)"
     chk "wait records check" "native-smoke" "$(run status NOSP-B-2)"
-    chk "wait main status" "status=fix-implemented-verification-pending" "$(run status NOSP-B-2)"
+    chk "wait main status" "status=verification_pending" "$(run status NOSP-B-2)"
     chk "wait validates" "CHECK PASS:" "$(run check NOSP-B-2)"
     chk "wait not reaped" "reap: 0 abandoned" "$(run reap --report)"
     chk "wait resumes" "CLAIMED:" "$(BUG_CLAIM_TEST_NOW=2026-11-03T00:00:01Z run claim NOSP-B-2 verifier)"
     chk "fixing validates" "CHECK PASS:" "$(run check NOSP-B-2)"
-    chk "verifier releases" "status fix-implemented-verification-pending" "$(BUG_CLAIM_TEST_NOW=2026-11-03T00:00:02Z run release NOSP-B-2 verifier)"
+    chk "verifier releases" "status verification_pending" "$(BUG_CLAIM_TEST_NOW=2026-11-03T00:00:02Z run release NOSP-B-2 verifier)"
     chk "released verification validates" "CHECK PASS:" "$(run check NOSP-B-2)"
     BUG_CLAIM_TEST_NOW=2026-11-03T00:00:03Z
     # Old age alone must never evict a still-running writer.
@@ -360,6 +362,7 @@ bugs |id, severity, status, title, file, line, reproducible_by, created_at, upda
     CANON-IP-5, P2, in_progress, "t", f.spl, 1, x, 2026-10-01, 2026-10-01, true
     CANON-VP-6, P2, verification_pending, "t", f.spl, 1, x, 2026-10-01, 2026-10-01, true
     CANON-CL-7, P2, closed, "t", f.spl, 1, x, 2026-10-01, 2026-10-01, true
+    CANON-LEG-8, P2, investigating, "t", f.spl, 1, x, 2026-10-01, 2026-10-01, true
 
 bug_fix_claims |bug_id, state, session_id, claimed_at, heartbeat_at, prev_status, note|
 FX
@@ -368,6 +371,10 @@ FX
     chk "canon verification_pending needs wait details" "requires waiting_verify" "$(run check CANON-VP-6)"
     chk "canon unowned in_progress is reapable to open" "CANON-IP-5 (state=none session=- last=-) would revert to open" "$(run reap --report)"
     chk "canon closed is not claimable" "NOT CLAIMABLE" "$(run claim CANON-CL-7 s9)"
+    chk "legacy investigation is claimable" "CLAIMED: CANON-LEG-8" "$(run claim CANON-LEG-8 s9)"
+    chk "legacy investigation releases" "RELEASED: CANON-LEG-8" "$(run release CANON-LEG-8 s9)"
+    chk "release canonicalizes legacy investigation" "CANON-LEG-8, P2, open," "$(run show CANON-LEG-8 --intent not_for_fixing)"
+    chk "claim history retains raw investigation" "prev_status=investigating" "$(run show CANON-LEG-8 --intent not_for_fixing)"
     rm -rf "$_d"
     if [ "$_fails" -eq 0 ]; then echo "bug-claim selftest PASS"; exit 0; fi
     echo "bug-claim selftest FAIL ($_fails)"; exit 1
@@ -658,7 +665,7 @@ cmd_claim() { # bug session [note]
     fi
     _row="$_b, fixing, $_s, $_t, $_t, $_prev, \"$_n\""
     append_row "$_row"
-    set_main_status "$_b" fixing "$(date_of "$_t")"
+    set_main_status "$_b" in_progress "$(date_of "$_t")"
     # test hook, honoured only together with a pinned clock
     if [ -n "${BUG_CLAIM_TEST_RACE_ROW:-}" ] && [ -n "${BUG_CLAIM_NOW:-}" ]; then append_row "${BUG_CLAIM_TEST_RACE_ROW#    }"; fi
     # re-read after writing: the earliest claim wins, the later one backs out
@@ -689,7 +696,7 @@ finish() { # bug session newstate main_status note
         echo "REFUSED: $1 is not claimed as fixing by $2 (state=$C_STATE session=$C_SESSION)"; exit 3
     fi
     _t=$(now_iso); _prev="${C_PREV:-open}"
-    _st="$4"; [ -n "$_st" ] || _st="$_prev"
+    _st="$4"; [ -n "$_st" ] || _st=$(canon_status "$_prev")
     append_row "$1, $3, $2, $_t, $_t, $_prev, \"$5\""
     set_main_status "$1" "$_st" "$(date_of "$_t")"; commit_db
     echo "$(printf '%s' "$3" | tr 'a-z' 'A-Z'): $1 by $2 at $_t (status $_st)"
@@ -708,14 +715,14 @@ cmd_done() {
     esac
     case "$_pr" in *[!0-9]*) die "$_du" ;; esac
     _dn="no PR"; [ -n "$_pr" ] && _dn="PR #$_pr"
-    finish "$_db" "$_ds" done fix-implemented-verification-pending "$_dn"
+    finish "$_db" "$_ds" done verification_pending "$_dn"
 }
 
 cmd_wait_verify() {
     [ $# -eq 3 ] || die "usage: wait-verify <bug_id> <session_id> <required-check>"
     _required=$(clean_note "$3")
     [ -n "$(printf '%s' "$_required" | tr -d '[:space:]')" ] || die "required-check must contain text after sanitization"
-    finish "$1" "$2" waiting_verify fix-implemented-verification-pending "$_required"
+    finish "$1" "$2" waiting_verify verification_pending "$_required"
 }
 
 cmd_environment() {
@@ -846,7 +853,7 @@ cmd_reap() {
         else
             _t=$(now_iso)
             append_row "$_b, released, reaper, $_t, $_t, $_prev, \"abandoned (reaped)\""
-            set_main_status "$_b" "$_prev" "$(date_of "$_t")"
+            set_main_status "$_b" "$(canon_status "$_prev")" "$(date_of "$_t")"
             echo "REAPED: $_b reverted to $_prev"
         fi
     done

@@ -58,7 +58,7 @@ fn _db(n: text) -> text:
 
 describe "bug-claim.shs claim protocol":
     # @manual scenario evidence
-    it "claim sets main status=fixing and status shows session and time":
+    it "claim sets main status=in_progress and status shows session and time":
         # @req: REQ-BUGCLAIM-001
         step("claim BUG-A as a6dffc9c/p0f-1")
         _setup("t1")
@@ -69,9 +69,9 @@ describe "bug-claim.shs claim protocol":
         expect(st).to_contain("state=fixing")
         expect(st).to_contain("session=a6dffc9c/p0f-1")
         expect(st).to_contain("claimed_at=2026-11-02T05:40:00Z")
-        step("main row reads fixing with updated_at = claim date, still 10 columns")
+        step("main row reads in_progress with updated_at = claim date, still 10 columns")
         val db = _db("t1")
-        expect(db).to_contain("BUG-A, P1, fixing, \"Parser drops, last token\", src/p.spl, 3, test, 2026-10-01, 2026-11-02, true")
+        expect(db).to_contain("BUG-A, P1, in_progress, \"Parser drops, last token\", src/p.spl, 3, test, 2026-10-01, 2026-11-02, true")
         expect(db).to_contain("BUG-A, fixing, a6dffc9c/p0f-1, 2026-11-02T05:40:00Z, 2026-11-02T05:40:00Z, open,")
 
     it "refuses a second session while the claim is live":
@@ -110,9 +110,9 @@ describe "bug-claim.shs claim protocol":
         expect(out).to_contain("EXIT=0")
         val (st2, _e3, _c3) = _bc("t5", T_STALE, "status BUG-A")
         expect(st2).to_contain("session=bbbb2222/y")
-        expect(_db("t5")).to_contain("BUG-A, P1, fixing")
+        expect(_db("t5")).to_contain("BUG-A, P1, in_progress")
 
-    it "release restores prev_status; done sets fixed and records the PR":
+    it "release restores canonical open, retains raw previous status, and hands off verification":
         # @req: REQ-BUGCLAIM-001
         _setup("t6")
         val (_o, _e, _c) = _bc("t6", T0, "claim BUG-B aaaa1111/x")
@@ -120,13 +120,14 @@ describe "bug-claim.shs claim protocol":
         expect(wrong).to_contain("EXIT=3")
         val (rel, _e1, _c1) = _bc("t6", T_FRESH, "release BUG-B aaaa1111/x")
         expect(rel).to_contain("EXIT=0")
-        expect(_db("t6")).to_contain("BUG-B, P2, investigating,")
+        expect(_db("t6")).to_contain("BUG-B, P2, open,")
+        expect(_db("t6")).to_contain(", investigating,")
         val (st, _e2, _c2) = _bc("t6", T_FRESH, "status BUG-B")
         expect(st).to_contain("state=released")
         val (_o3, _e3, _c3) = _bc("t6", T_FRESH2, "claim BUG-B aaaa1111/x")
         val (dn, _e4, _c4) = _bc("t6", T_FRESH3, "done BUG-B aaaa1111/x 5900")
         expect(dn).to_contain("EXIT=0")
-        expect(_db("t6")).to_contain("BUG-B, P2, fixed,")
+        expect(_db("t6")).to_contain("BUG-B, P2, verification_pending,")
         expect(_db("t6")).to_contain("PR #5900")
         val (st2, _e5, _c5) = _bc("t6", T_FRESH, "status BUG-B")
         expect(st2).to_contain("state=done")
@@ -150,7 +151,7 @@ describe "bug-claim.shs claim protocol":
         val (rep, _e2, _c2) = _bc("t8", T_STALE, "reap --report")
         expect(rep).to_contain("BUG-A")
         expect(rep).to_contain("EXIT=0")
-        expect(_db("t8")).to_contain("BUG-A, P1, fixing")
+        expect(_db("t8")).to_contain("BUG-A, P1, in_progress")
         val (rp, _e3, _c3) = _bc("t8", T_STALE, "reap --max-age 24h")
         expect(rp).to_contain("EXIT=0")
         expect(_db("t8")).to_contain("BUG-A, P1, open,")
@@ -191,7 +192,7 @@ describe "bug-claim.shs claim protocol":
         val (ff, _e2, _c2) = _bc("t11", T0, "show BUG-A --intent for_fixing --session aaaa1111/x")
         expect(ff).to_contain("Parser drops, last token")
         expect(ff).to_contain("EXIT=0")
-        expect(_db("t11")).to_contain("BUG-A, P1, fixing")
+        expect(_db("t11")).to_contain("BUG-A, P1, in_progress")
         val (ref, _e3, _c3) = _bc("t11", T_FRESH, "show BUG-A --intent for_fixing --session bbbb2222/y")
         expect(ref).to_contain("EXIT=3")
         expect(ref).to_contain("aaaa1111/x")
@@ -213,8 +214,9 @@ describe "bug-gen renders fixing":
         val (_o, _e, _c) = _bc("t13", T0, "claim BUG-A aaaa1111/x")
         val (out, _e2, code) = rt_process_run("/bin/sh", [
             "-c",
-            "REPO=$(pwd); cd " + _dir("t13") + " && mkdir -p out && SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/bug_gen/main.spl\" --db=" + _dir("t13") + "/bug_db.sdn -o " + _dir("t13") + "/out 2>&1; cat " + _dir("t13") + "/out/recent_bugs.md"
+            "REPO=$(pwd); B=$SIMPLE_BINARY; [ -n \"$B\" ] || B=\"$REPO/bin/simple\"; cd " + _dir("t13") + " && mkdir -p out && SIMPLE_LIB=\"$REPO/src\" \"$B\" run \"$REPO/src/app/bug_gen/main.spl\" --db=" + _dir("t13") + "/bug_db.sdn -o " + _dir("t13") + "/out 2>&1 && cat " + _dir("t13") + "/out/recent_bugs.md"
         ])
+        expect(code).to_equal(0)
         expect(out).to_contain("Fixing")
         expect(out).to_contain("BUG-A")
         expect(out).to_contain("aaaa1111/x")

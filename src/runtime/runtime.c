@@ -173,6 +173,7 @@ static bool spl_debug_mode_enabled = false;
 
 /* Failed-existence-probe counter: one body shared with runtime_native.c. */
 #include "runtime_file_exists_probe_impl.h"
+#include "runtime_file_copy_publish_impl.h"
 
 SPL_RUNTIME_NATIVE_TWIN int64_t rt_file_exists_probe_begin(void) {
     return rt_file_exists_probe_begin_impl();
@@ -1717,28 +1718,11 @@ SPL_RUNTIME_NATIVE_TWIN int64_t rt_file_read_text(const uint8_t* path_ptr, uint6
 /* rt_widen_long_path_rc / rt_win_long_path_widen already included near the
  * top of this file (needed by spl_file_exists above). */
 
-/* Why the last bounded no-follow read returned nil.
- *
- * The reader has a dozen indistinguishable `rt_nil` exits, and its Simple
- * caller could only report "returned nil". That is what left the Stage 2
- * bootstrap failure unexplainable across sessions: the AOT diagnostic was
- * written successfully and read back as nil with nothing able to name the arm
- * that refused it. The Rust twin in
- * runtime/src/value/sffi/file_io/file_ops.rs carries the same code space; this
- * copy exists because the `core-c-bootstrap` lane resolves the C reader, so a
- * Rust-only diagnostic would leave that lane with an unresolved external.
- *
- * Starts at a sentinel rather than zero so a readout is never ambiguous:
- * 77 = never called, 100 = succeeded, 1..10 name a rejected arm, and a literal
- * 0 means this extern is itself unresolved in the lane that read it. */
-/* Thread-local, NOT a global: the bootstrap reads with 24 jobs in flight, so a
- * concurrent successful read on another thread would overwrite the code before
- * the failing caller could report it.
- *
- * Spelled `_Thread_local` to match this tree's existing TLS (runtime_native.c
- * and runtime_timestamp.c) rather than a fresh __declspec/__thread macro: one
- * spelling already proven on every toolchain here beats a second one that has
- * to be re-argued. */
+/* Why the last bounded no-follow read returned nil: thread-local failure code
+ * of this weak twin's reader. Same code space and sentinel (77 = never called,
+ * 100 = succeeded, 1..10 = rejected arm) as the strong copy in
+ * runtime_native.c, whose comment carries the full rationale (why it exists
+ * for the core-c-bootstrap lane, why thread-local, why `_Thread_local`). */
 static _Thread_local int64_t rt_rnf_last_failure = 77;
 
 SPL_RUNTIME_NATIVE_TWIN int64_t rt_file_read_regular_no_follow_last_failure(void) {
@@ -1889,29 +1873,15 @@ SPL_RUNTIME_NATIVE_TWIN int         rt_file_copy(const uint8_t* src_ptr, uint64_
     if (!rt_text_arg_to_path(dst_ptr, dst_len, dst, sizeof(dst))) return 0;
     FILE* in = fopen(src, "rb");
     if (!in) return 0;
+    unsigned int source_mode = 0;
 #if !defined(_WIN32)
     struct stat source_stat;
     if (fstat(fileno(in), &source_stat) != 0) { fclose(in); return 0; }
+    source_mode = (unsigned int)source_stat.st_mode;
 #endif
     FILE* out = fopen(dst, "wb");
     if (!out) { fclose(in); return 0; }
-    uint8_t buf[65536];
-    int ok = 1;
-    size_t got;
-    while ((got = fread(buf, 1, sizeof(buf), in)) > 0) {
-        if (fwrite(buf, 1, got, out) != got) { ok = 0; break; }
-    }
-    if (ferror(in) || fflush(out) != 0) ok = 0;
-#if !defined(_WIN32)
-    /* BuildRunner publishes this copy as the executable artifact. Preserve
-     * ordinary permissions from the opened source, independent of umask or
-     * an existing destination's mode; never propagate privilege bits. Apply
-     * only after the bytes are flushed, through the already-open destination. */
-    if (ok && fchmod(fileno(out), source_stat.st_mode & 0777) != 0) ok = 0;
-#endif
-    if (fclose(out) != 0) ok = 0;
-    if (fclose(in) != 0) ok = 0;
-    return ok;
+    return spl_file_copy_streams_close(in, out, source_mode);
 }
 SPL_RUNTIME_NATIVE_TWIN bool rt_file_delete(const uint8_t* path_ptr, uint64_t path_len) {
     char path[RT_TEXT_PATH_MAX];
@@ -2054,28 +2024,7 @@ SPL_RUNTIME_NATIVE_TWIN int rt_file_copy_create_excl_no_follow(
     if (output < 0) {
         close(input); free(src); free(dst); return 0;
     }
-    int ok = 1;
-    unsigned char buffer[65536];
-    for (;;) {
-        ssize_t count = read(input, buffer, sizeof(buffer));
-        if (count == 0) break;
-        if (count < 0) {
-            if (errno == EINTR) continue;
-            ok = 0; break;
-        }
-        ssize_t offset = 0;
-        while (offset < count) {
-            ssize_t written = write(output, buffer + offset,
-                (size_t)(count - offset));
-            if (written < 0 && errno == EINTR) continue;
-            if (written <= 0) { ok = 0; break; }
-            offset += written;
-        }
-        if (!ok) break;
-    }
-    if (ok && fsync(output) != 0) ok = 0;
-    if (close(output) != 0) ok = 0;
-    if (close(input) != 0) ok = 0;
+    int ok = spl_file_copy_fds_close(input, output);
     if (!ok) unlink(dst);
     free(src); free(dst);
     return ok;
@@ -2911,47 +2860,13 @@ SPL_RUNTIME_NATIVE_TWIN int64_t rt_file_publish_noreplace(const uint8_t* staged_
      * routinely exceeds it, failing with ERROR_PATH_NOT_FOUND (3). Prefer the
      * wide, extended-length-prefixed call (rt_widen_long_path_rc, already
      * used by the bounded reader above) so both endpoints can exceed
-     * MAX_PATH. Twin of the same fix in runtime_native.c. */
-    {
-        wchar_t* wide_staged = rt_widen_long_path_rc(staged);
-        wchar_t* wide_dest = wide_staged ? rt_widen_long_path_rc(destination) : NULL;
-        if (wide_staged && wide_dest) {
-            BOOL ok = MoveFileExW(wide_staged, wide_dest, MOVEFILE_WRITE_THROUGH);
-            DWORD werror = ok ? 0 : GetLastError();
-            free(wide_staged); free(wide_dest);
-            if (ok) return 1;
-            if (werror == ERROR_ALREADY_EXISTS || werror == ERROR_FILE_EXISTS) return 0;
-            rt_secure_temp_dir_diag("rt_file_publish_noreplace MoveFileExW", destination);
-            return -1;
-        }
-        free(wide_staged); free(wide_dest);
-    }
-    if (MoveFileExA(staged, destination, MOVEFILE_WRITE_THROUGH)) return 1;
-    {
-        DWORD error = GetLastError();
-        if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) return 0;
-        rt_secure_temp_dir_diag("rt_file_publish_noreplace MoveFileExA", destination);
-        return -1;
-    }
+     * MAX_PATH. Twin of the same fix in runtime_native.c; the body is shared
+     * in runtime_file_copy_publish_impl.h. rt_win_long_path_widen is the
+     * function behind the rt_widen_long_path_rc macro. */
+    return spl_file_publish_noreplace_win(staged, destination,
+        rt_win_long_path_widen, rt_secure_temp_dir_diag);
 #else
-#if defined(__linux__) && defined(SYS_renameat2)
-    if (syscall(SYS_renameat2, AT_FDCWD, staged, AT_FDCWD, destination, 1) == 0) return 1;
-    if (errno == EEXIST) return 0;
-    if (errno != ENOSYS && errno != EINVAL) return -1;
-#endif
-#if defined(__APPLE__)
-    /* Preserve no-replace semantics for both files and directories. */
-    if (renamex_np(staged, destination, RENAME_EXCL) == 0) return 1;
-    if (errno == EEXIST) return 0;
-    if (errno != ENOTSUP && errno != EOPNOTSUPP && errno != EINVAL) return -1;
-#endif
-    struct stat source_stat;
-    if (lstat(staged, &source_stat) != 0 || !S_ISREG(source_stat.st_mode)) return -1;
-    if (link(staged, destination) != 0) return errno == EEXIST ? 0 : -1;
-    /* Publication is complete once link succeeds. Cleanup failure leaves the
-     * staged alias behind but must not misreport or roll back visible output. */
-    (void)unlink(staged);
-    return 1;
+    return spl_file_publish_noreplace_posix(staged, destination);
 #endif
 }
 int64_t spl_wffi_call_i64_c(void* fptr, int64_t* args, int64_t nargs) {
