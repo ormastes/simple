@@ -1,17 +1,17 @@
-# Pure-Simple backing for the http_sffi server, upload and client-header
-# surface. These `rt_*` names used to be extern declarations with no runtime
-# implementation. They are not a second HTTP stack: the server side is a thin
-# handle table over std.nogc_sync_mut.http_server (SimpleHttpServer accept
-# loop, request parser, Router dispatch, static_dir_response, response writer);
-# upload goes through std.nogc_sync_mut.io.http_client_core.
+# Pure-Simple backing for the legacy handle-based HTTP server surface
+# (HttpServer, http_server_new/route/static/start/stop/destroy). The `rt_*`
+# names used to be extern declarations with no runtime implementation. They are
+# not a second HTTP stack: the server side is a thin handle table over
+# std.nogc_sync_mut.http_server (SimpleHttpServer accept loop, request parser,
+# Router dispatch, static_dir_response, response writer). Unit http (map line
+# re-homes this file out of io-sffi); the client-header table and upload live
+# in io/http_client_core, and io/http_sffi no longer carries the server half.
 #
 # Route semantics: `handler` is the literal response body for that route. The
 # reserved handler `@echo` answers with the parsed request head plus body, which
 # lets a caller observe exactly what reached the server.
 # `rt_http_server_start` binds 127.0.0.1:<port> (plaintext development policy)
 # and blocks in an owner-thread accept loop until `rt_http_server_stop`.
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text}
-use std.nogc_sync_mut.io.http_client_core.{http_request_raw}
 use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpResponse, http_method_from_text, http_method_to_text}
 use std.nogc_sync_mut.http_server.router.{Router, static_dir_response}
 use std.nogc_sync_mut.io.tcp.{TcpListener}
@@ -29,8 +29,6 @@ var _hs_route_body: [text] = []
 var _hs_static_server: [i64] = []
 var _hs_static_prefix: [text] = []
 var _hs_static_dir: [text] = []
-var _hc_header_client: [i64] = []
-var _hc_header_line: [text] = []
 
 fn _hs_valid(server: i64) -> bool:
     val idx = server - 1
@@ -123,48 +121,77 @@ fn rt_http_server_destroy(server: i64):
     if rt_http_server_stop(server):
         _hs_live[server - 1] = false
 
-fn rt_http_client_set_header(client: i64, key: text, value: text) -> bool:
-    if client <= 0 or key == "" or key.contains(":") or key.contains("\n") or value.contains("\n"):
-        return false
-    _hc_header_client.push(client)
-    _hc_header_line.push("{key}: {value}")
-    true
+# --- Handle-based server wrappers (moved from io/http_sffi) ---
 
-fn http_client_default_headers(client: i64) -> [text]:
-    """Default header lines recorded for `client` by rt_http_client_set_header."""
-    var out: [text] = []
-    var i = 0
-    while i < _hc_header_client.len():
-        if _hc_header_client[i] == client:
-            out.push(_hc_header_line[i])
-        i = i + 1
-    out
+struct HttpServer:
+    handle: i64
+    port: i64
+    is_valid: bool
 
-fn http_client_forget_headers(client: i64):
-    """Drop default headers of a destroyed client so a reused handle starts clean."""
-    var clients: [i64] = []
-    var lines: [text] = []
-    var i = 0
-    while i < _hc_header_client.len():
-        if _hc_header_client[i] != client:
-            clients.push(_hc_header_client[i])
-            lines.push(_hc_header_line[i])
-        i = i + 1
-    _hc_header_client = clients
-    _hc_header_line = lines
+fn http_server_new(port: i64) -> HttpServer:
+    """
+    Create HTTP server on specified port.
 
-fn rt_http_upload(url: text, file_path: text, field_name: text) -> (i64, text, text):
-    if not file_exists(file_path):
-        return (0, "", "upload file not found: {file_path}")
-    val parts = file_path.replace("\\", "/").split("/")
-    val filename = parts[parts.len() - 1]
-    val boundary = "----SimpleUploadBoundary7d1f"
-    val content = file_read_text(file_path)
-    val body = "--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n{content}\r\n--{boundary}--\r\n"
-    http_request_raw("POST", url, "Content-Type: multipart/form-data; boundary={boundary}", body)
+    Example:
+        val server = http_server_new(8080)
+        http_server_route(server, "GET", "/", "handle_index")
+        http_server_start(server)
+    """
+    val handle = unsafe(capabilities: [ffi]):
+        rt_http_server_create(port)
+    HttpServer(handle: handle, port: port, is_valid: handle > 0)
+
+# reason: positional io http_sffi API
+fn http_server_route(server: HttpServer, method: text, path: text, handler: text) -> bool:
+    """
+    Register route handler.
+    Handler is the literal response body; the reserved handler `@echo`
+    (HTTP_SERVER_ECHO_HANDLER) answers with the raw request head and body.
+    """
+    if not server.is_valid:
+        false
+    else:
+        unsafe(capabilities: [ffi]):
+            rt_http_server_route(server.handle, method, path, handler)
+
+# reason: positional io http_sffi API
+fn http_server_static(server: HttpServer, path: text, dir: text) -> bool:
+    """
+    Serve static files from directory.
+
+    Example:
+        http_server_static(server, "/static", "./public")
+    """
+    if not server.is_valid:
+        false
+    else:
+        unsafe(capabilities: [ffi]):
+            rt_http_server_static(server.handle, path, dir)
+
+fn http_server_start(server: HttpServer) -> bool:
+    """Start HTTP server (blocking)."""
+    if not server.is_valid:
+        false
+    else:
+        unsafe(capabilities: [ffi]):
+            rt_http_server_start(server.handle)
+
+fn http_server_stop(server: HttpServer) -> bool:
+    """Stop HTTP server."""
+    if server.is_valid:
+        unsafe(capabilities: [ffi]):
+            rt_http_server_stop(server.handle)
+    else:
+        true
+
+fn http_server_destroy(server: HttpServer):
+    """Release server resources."""
+    if server.is_valid:
+        unsafe(capabilities: [ffi]):
+            rt_http_server_destroy(server.handle)
 
 export HTTP_SERVER_ECHO_HANDLER, http_server_echo_response
 export rt_http_server_create, rt_http_server_route, rt_http_server_static
 export rt_http_server_start, rt_http_server_stop, rt_http_server_destroy
-export rt_http_client_set_header, http_client_default_headers, http_client_forget_headers
-export rt_http_upload
+export HttpServer, http_server_new, http_server_route, http_server_static
+export http_server_start, http_server_stop, http_server_destroy
