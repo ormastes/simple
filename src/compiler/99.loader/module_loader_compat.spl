@@ -19,7 +19,7 @@ use compiler.loader.module_loader_semantic.{
     text_array_push_unique
 }
 use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory}
-use compiler.backend.linker.obj_taker.{SymbolType}
+use compiler.backend.linker.obj_taker.{SymbolType, SymbolBinding}
 use compiler.loader.segment_mapper.{SegmentMapper}
 use compiler.loader.smf_segment_load.{SmfSectionExtent, smf_section_extent, smf_section_bytes}
 use compiler.loader.smf_cache.{MappedSmf}
@@ -1464,6 +1464,39 @@ impl ModuleLoader:
                         seen_sections[sec_key] = true
                         section_indexes.push(smf_sym.section_index)
 
+                # Local-bound code symbols are relocation targets of this module
+                # only: map and bind them, never publish them (mirrors the lazy
+                # loader, loader/module_loader.spl). Resolving through the
+                # exported set + global_symbols alone made a Local target
+                # "Unresolved", or bound it to another module's same-named
+                # global (bug smf_reader_memory_binding_decode_changes_exported_set_2026-09-19).
+                var local_code_syms: [SmfSymbol] = []
+                # Every Local-bound name: never resolved through global_symbols,
+                # even when it is not a mappable code symbol (fail unresolved).
+                var local_binding_names: Dict<text, bool> = {}
+                if relocs.len() > 0:
+                    var export_names: Dict<text, bool> = {}
+                    for smf_sym in exported_smf_symbols:
+                        export_names[smf_sym.name] = true
+                    var reloc_target_index: Dict<i64, bool> = {}
+                    for reloc in relocs:
+                        reloc_target_index[reloc.symbol_index as i64] = true
+                    var table_index = 0i64
+                    for smf_sym in ordered_symbols:
+                        val referenced = reloc_target_index.has(table_index)
+                        table_index = table_index + 1
+                        if smf_sym.binding == SymbolBinding.Local:
+                            local_binding_names[smf_sym.name] = true
+                        if not referenced or smf_sym.binding != SymbolBinding.Local or smf_sym.ty != SymbolType.Function or smf_sym.size <= 0:
+                            continue
+                        if smf_sym.name == "" or export_names.has(smf_sym.name):
+                            return LoadResult.Error(message: "SMF local symbol name is empty or duplicates an export in {path}")
+                        local_code_syms.push(smf_sym)
+                        val local_sec_key = smf_sym.section_index as i64
+                        if not seen_sections.has(local_sec_key):
+                            seen_sections[local_sec_key] = true
+                            section_indexes.push(smf_sym.section_index)
+
                 var section_extents: [SmfSectionExtent] = []
                 var section_payloads: [[u8]] = []
                 var section_extent_map: Dict<i64, SmfSectionExtent> = {}
@@ -1482,6 +1515,10 @@ impl ModuleLoader:
                     val ext = section_extent_map[smf_sym.section_index as i64]
                     if smf_sym.offset < 0 or smf_sym.size > ext.size - smf_sym.offset:
                         return LoadResult.Error(message: "SMF symbol {smf_sym.name} in {path} exceeds section {smf_sym.section_index}")
+                for smf_sym in local_code_syms:
+                    val ext = section_extent_map[smf_sym.section_index as i64]
+                    if smf_sym.offset < 0 or smf_sym.size > ext.size - smf_sym.offset:
+                        return LoadResult.Error(message: "SMF local symbol {smf_sym.name} in {path} exceeds section {smf_sym.section_index}")
 
                 if relocs.len() > 0:
                     if section_indexes.len() > 1:
@@ -1538,6 +1575,18 @@ impl ModuleLoader:
                     )
                     symbols[smf_sym.name] = loaded_sym
 
+                # Module-private addresses of Local relocation targets; kept out
+                # of `symbols`, which is published to global_symbols at commit.
+                var local_addrs: Dict<text, i64> = {}
+                for smf_sym in local_code_syms:
+                    val local_bind = self.segment_mapper.bind_symbol(path, smf_sym.section_index, "{path}#local:{smf_sym.name}", smf_sym.offset, smf_sym.size)
+                    match local_bind:
+                        case Ok(value):
+                            local_addrs[smf_sym.name] = value
+                        case Err(err):
+                            _ = self.segment_mapper.unmap_owner(path)
+                            return _compat_load_fail(allocs, err)
+
                 if has_relocs:
                     # Synthesize a per-module GOT for wire-4 (GotRel32) sites
                     # before patching anything: R_X86_64_GOTPCREL loads
@@ -1567,7 +1616,9 @@ impl ModuleLoader:
                             var got_target_addr = 0i64
                             if symbols.has(got_target_name):
                                 got_target_addr = symbols[got_target_name].address
-                            else:
+                            elif local_addrs.has(got_target_name):
+                                got_target_addr = local_addrs[got_target_name]
+                            elif not local_binding_names.has(got_target_name):
                                 if self.global_symbols.has(got_target_name):
                                     got_target_addr = self.global_symbols[got_target_name][1].address
                             if got_target_addr == 0:
@@ -1597,7 +1648,9 @@ impl ModuleLoader:
                             target_name = ordered_symbols[reloc.symbol_index].name
                             if symbols.has(target_name):
                                 target_addr = symbols[target_name].address
-                            else:
+                            elif local_addrs.has(target_name):
+                                target_addr = local_addrs[target_name]
+                            elif not local_binding_names.has(target_name):
                                 if self.global_symbols.has(target_name):
                                     target_addr = self.global_symbols[target_name][1].address
                         if target_addr == 0:
