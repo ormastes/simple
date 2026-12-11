@@ -152,3 +152,30 @@ describe "Pooled and Resumable Byte-Range Streaming (#786)":
         expect(file_read_regular_no_follow_bounded_bytes(part, 4096).unwrap()).to_equal(_slice(payload, 0, 20))
 
         dir_remove_all(parent)
+
+    it "trims a torn spool tail to the checkpoint on resume and refuses a short spool":
+        step("a part file longer than the checkpoint is rewritten to the checkpoint length")
+        val parent = secure_temp_dir("/tmp", "pkg-resume-trim-").unwrap()
+        val spool_dir = parent + "/spool"
+        val payload = _bytes("abcdefghijklmnopqrstuvwxyz")
+        val total = payload.len() as i64
+        val sha = sha256_u8_hex(payload)
+        val origin = "https://packages.simple-lang.org"
+        var s = ResumableSpoolTransfer.begin_or_resume(spool_dir, "xfer-trim", origin, "/pkg.spk", total, sha, "\"e1\"").unwrap()
+        s.accept_range_chunk("bytes 0-9/{total}", "\"e1\"", _slice(payload, 0, 10)).unwrap()
+        val part = spool_dir + "/xfer-trim.part"
+
+        # Crash after append but before checkpoint: 4 extra torn bytes.
+        file_atomic_write_bytes_durable(part, _slice(payload, 0, 14))
+        var s2 = ResumableSpoolTransfer.begin_or_resume(spool_dir, "xfer-trim", origin, "/pkg.spk", total, sha, "\"e1\"").unwrap()
+        expect(s2.checkpoint.bytes_received).to_equal(10)
+        expect(file_read_regular_no_follow_bounded_bytes(part, 4096).unwrap()).to_equal(_slice(payload, 0, 10))
+        expect(s2.accept_range_chunk("bytes 10-{total - 1}/{total}", "\"e1\"", _slice(payload, 10, total)).unwrap()).to_equal(total)
+
+        # A spool shorter than the checkpoint is still refused.
+        var s3 = ResumableSpoolTransfer.begin_or_resume(spool_dir, "xfer-short", origin, "/pkg.spk", total, sha, "\"e1\"").unwrap()
+        s3.accept_range_chunk("bytes 0-9/{total}", "\"e1\"", _slice(payload, 0, 10)).unwrap()
+        file_atomic_write_bytes_durable(spool_dir + "/xfer-short.part", _slice(payload, 0, 5))
+        expect(ResumableSpoolTransfer.begin_or_resume(spool_dir, "xfer-short", origin, "/pkg.spk", total, sha, "\"e1\"").is_err()).to_equal(true)
+
+        dir_remove_all(parent)
