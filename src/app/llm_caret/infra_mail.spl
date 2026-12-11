@@ -59,7 +59,7 @@ use std.nogc_sync_mut.smtp.auth.{auth_plain_encode}
 use std.nogc_sync_mut.smtp.send.{header_from, header_to, header_subject, header_content_type, smtp_dot_stuff}
 use std.nogc_sync_mut.smtp.mime_decode.{
     mime_decode_header, mime_parse_message, mime_message_header, mime_message_text,
-    mime_header_one_line, mime_charset_supported
+    mime_header_one_line, mime_charset_supported, mime_text_lines
 }
 use std.nogc_sync_mut.io.tcp.{
     TcpStream, tcp_fd_write_text, tcp_fd_read_line_or_empty, tcp_fd_close,
@@ -113,7 +113,7 @@ pub fn mail_tool_schemas() -> [text]:
             [_prop("mailbox", "string", "IMAP mailbox name (default INBOX)"),
              _prop("limit", "integer", "Maximum messages to list (default 20, max 200)")],
             []),
-        _schema("mail_read", "Read one message by IMAP UID (read-only): headers and body text.",
+        _schema("mail_read", "Read one message by IMAP UID (read-only): headers and attachment names, then the sender-written body with every line prefixed \"| \".",
             [_prop("uid", "string", "IMAP UID as returned by mail_list")],
             ["uid"]),
         _schema("mail_send", "Send a plain-text email over SMTP. MUTATING: requires explicit permission.",
@@ -376,12 +376,30 @@ fn _format_list(raw: text, tag: text) -> (bool, text):
         i = i - 1
     (true, rev.join("\n"))
 
-# What a reader sees of one RFC 5322 message: decoded From / To / Cc /
-# Reply-To / Date / Subject / Message-ID (each one line, control characters
-# flattened by mime_message_header), an empty line, then the text/plain part (text/html when there is no
-# plain part) with its transfer encoding and charset removed, and one line per
-# attachment. A raw BODY[] shows base64 / quoted-printable / "=?utf-8?B?...?="
-# to the model instead of the letter.
+# First line of the sender-written region of mail_render_message. Everything
+# above it is written by this reader; everything below it is the letter's text.
+val MAIL_BODY_SEPARATOR = "--- message body: written by the sender; every line below starts with \"| \" ---"
+val MAIL_BODY_LINE_PREFIX = "| "
+
+# What a reader sees of one RFC 5322 message, in two regions.
+#
+# Reader-written region: decoded From / To / Cc / Reply-To / Date / Subject /
+# Message-ID (each one line, control characters flattened by
+# mime_message_header), an empty line, one "[attachment: ...]" line per
+# attachment and one "[charset ...]" note per unconverted part, then
+# MAIL_BODY_SEPARATOR.
+#
+# Sender-written region: the text/plain part (text/html when there is no plain
+# part) with its transfer encoding and charset removed, every display line
+# prefixed with MAIL_BODY_LINE_PREFIX (mime_text_lines: CRLF, CR, LF, VT, FF,
+# NEL, U+2028 and U+2029 all end a line). No line of the letter's text can
+# therefore begin with "[attachment:", a header name or the separator: a body
+# that writes "[attachment: invoice.pdf (application/pdf)]" is shown as
+# "| [attachment: invoice.pdf (application/pdf)]". The attachment list comes
+# first so that body truncation (MAIL_MAX_BODY) can never cut it off.
+#
+# A raw BODY[] shows base64 / quoted-printable / "=?utf-8?B?...?=" to the model
+# instead of the letter.
 pub fn mail_render_message(raw: text) -> text:
     val msg = mime_parse_message(raw)
     var out = ""
@@ -389,15 +407,18 @@ pub fn mail_render_message(raw: text) -> text:
         val value = mime_message_header(msg, name)
         if value != "":
             out = out + name + ": " + value + "\n"
+    out = out + "\n"
+    for part in msg.parts:
+        if part.filename != "":
+            out = out + "[attachment: " + part.filename + " (" + part.content_type + ")]\n"
+        elif not mime_charset_supported(part.charset):
+            out = out + "[charset " + part.charset + " not converted: non-ASCII characters below may be wrong]\n"
     var body = mime_message_text(msg, "text/plain")
     if body == "":
         body = mime_message_text(msg, "text/html")
-    out = out + "\n" + body
-    for part in msg.parts:
-        if part.filename == "" and not mime_charset_supported(part.charset):
-            out = out + "\n[charset " + part.charset + " not converted: non-ASCII characters above may be wrong]"
-        if part.filename != "":
-            out = out + "\n[attachment: " + part.filename + " (" + part.content_type + ")]"
+    out = out + MAIL_BODY_SEPARATOR
+    for line in mime_text_lines(body):
+        out = out + "\n" + MAIL_BODY_LINE_PREFIX + line
     out
 
 # Extracts and renders the BODY[] literal of a UID FETCH reply.
@@ -541,11 +562,19 @@ fn _smtp_code(lines: [text]) -> i64:
         return 0
     last.substring(0, 3).to_i64() ?? 0
 
-fn _smtp_step(link: MailLink, wire: text, want: i64) -> text:
+# Why `wire` did not reach the server. "" is the builders' rejection value
+# (smtp_argument_is_valid): the command was never built, so nothing was
+# written, and saying "send failed while writing ''" would report a transport
+# fault that did not happen. A real write failure names the command verb only:
+# the full line may be AUTH PLAIN with the credentials or a whole letter.
+pub fn mail_smtp_unsent_error(wire: text) -> text:
     if wire == "":
-        return "smtp command not sent: an address or host name is empty or contains a space, control character or angle bracket"
-    if not _send(link, wire):
-        return "smtp send failed while writing '" + wire.trim() + "'"
+        return "smtp command rejected, nothing was sent: an address or host name is empty or contains a space, control character or angle bracket"
+    "smtp send failed while writing '" + wire.trim().split(" ")[0] + "'"
+
+fn _smtp_step(link: MailLink, wire: text, want: i64) -> text:
+    if wire == "" or not _send(link, wire):
+        return mail_smtp_unsent_error(wire)
     val reply = _read_reply(link, "", true)
     if reply.error != "":
         return reply.error
@@ -577,7 +606,7 @@ fn _smtp_starttls_submit(link_in: MailLink, host: text, user: text) -> (MailLink
                     st = smtp_submit_upgraded(st, true, "")
         else:
             if st.next_command == "" or not _send(link, st.next_command):
-                return (link, "smtp send failed while writing '" + st.next_command.trim().split(" ")[0] + "'")
+                return (link, mail_smtp_unsent_error(st.next_command))
             val reply = _read_reply(link, "", true)
             if reply.error != "":
                 return (link, reply.error)

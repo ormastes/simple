@@ -78,6 +78,7 @@ command arguments, the multipart reader and what Caret shows the model.
   (`smtp_argument_is_valid`, `connect.spl`): the builder returns `""` and
   `_smtp_step` reports it without sending. `smtp_path_one_line` is deleted.
   The null reverse-path `MAIL FROM:<>` can no longer be built (no caller).
+  *(Follow-up 2: `smtp_command_mail_from_null()`.)*
 - **Bare CR in DATA (P2).** `smtp_dot_stuff` normalises a lone CR as well as a
   lone LF to CRLF before dot-stuffing.
 - **Multipart split (P1).** `mime_decode.spl` split the body on the substring
@@ -108,6 +109,63 @@ Not covered:
   not covered by it; a real mail fixture workflow over a socket is open work.
 - Header values other than Subject are not RFC 2047-encoded; a non-ASCII
   attachment name is sent as raw UTF-8 in a quoted string (no RFC 2231).
-- C1 controls and U+2028 / U+2029 are not flattened by `mime_header_one_line`.
-- The non-owner copies in `src/lib/{gc_sync_mut,gc_async_mut,nogc_async_mut}/smtp/`
-  remain unfixed.
+- ~~C1 controls and U+2028 / U+2029 are not flattened by `mime_header_one_line`.~~
+  Fixed in follow-up 2.
+- ~~The non-owner copies in `src/lib/{gc_sync_mut,gc_async_mut,nogc_async_mut}/smtp/`
+  remain unfixed.~~ Fixed in follow-up 2 (delegation).
+
+## Review follow-up 2 (2026-12-11, P2 items of PR #16034)
+
+- **Null reverse-path.** `smtp_command_mail_from_null()` (`connect.spl`) builds
+  `MAIL FROM:<>` (RFC 5321 §4.5.5, bounces / DSNs). `smtp_command_mail_from("")`
+  and `("<>")` stay rejected, so a forgotten sender never becomes a null path.
+- **One-line headers.** `mime_header_one_line` (`mime_decode.spl`) now decodes
+  UTF-8 and replaces with a space: C0, DEL, C1 (U+0080..U+009F, incl. NEL
+  U+0085, which iso-8859-1 byte 0x85 reaches through `mime_charset_text`),
+  U+2028 and U+2029. A byte that is not well-formed UTF-8 (stray, truncated,
+  overlong, surrogate) becomes U+FFFD. In practice
+  `base_encoding_bytes_to_text` has already replaced such bytes with `?`
+  before the value is text, so the U+FFFD branch is a second line of defence
+  and is not reached by the spec.
+- **Body region (REQ-WP11-005).** The requirement said "nothing a sender wrote
+  can forge a line of what I am shown", but the body was appended verbatim and
+  could write its own `[attachment: invoice.pdf (application/pdf)]` line.
+  `mail_render_message` (`infra_mail.spl`) now writes headers, a blank line,
+  the attachment / charset notes, the fixed `MAIL_BODY_SEPARATOR` line, and
+  then the body with every display line prefixed `| ` (`mime_text_lines`
+  splits at CRLF, CR, LF, VT, FF, NEL, U+2028, U+2029). The requirement text is
+  reworded to that claim: structure cannot be forged; the content of the body
+  is the sender's and is not vouched for. The attachment list now precedes the
+  body, so `MAIL_MAX_BODY` truncation cannot drop it.
+- **Quoted parameters.** `mime_header_param` split on every `;`, so
+  `filename="a;b.txt"` read as `"a` and `note="; charset=koi8-r"` invented a
+  charset. It now scans tokens and RFC 2045 quoted-strings (quoted-pair
+  unescaped). `mime_rfc2231_decode` reads a single RFC 2231 `filename*`
+  (charset'lang'percent-encoded), preferred over `filename` (RFC 6266).
+- **Rejection reported as rejection.** The 587 submit loop reported a rejected
+  (never built) command as `smtp send failed while writing ''`.
+  `mail_smtp_unsent_error` says "smtp command rejected, nothing was sent" for
+  `""`; a real write failure names the verb only. Before, `_smtp_step` put the
+  whole line in the error, which for `AUTH PLAIN <base64>` handed the encoded
+  credentials (and for DATA the whole letter) to the model.
+- **Duplicate SMTP copies.** `src/lib/{gc_async_mut,nogc_async_mut}/smtp/send.spl`
+  and `mime.spl` built `"From: {email}\r\n"`, `<{id}>` and
+  `filename="{name}"` raw. Delegation is allowed: 160 files in
+  `nogc_async_mut` and 157 in `gc_async_mut` already import
+  `std.nogc_sync_mut.*`, and the builders are pure text functions. Every
+  `header_*` in both copies now calls the owner's `header_field`; file names
+  use `header_param_quoted`, ids `header_msg_id_value`. `gc_sync_mut/smtp` is a
+  re-export facade of `gc_async_mut` and inherits the fix. `header_subject` in
+  these copies is one line but still not RFC 2047-encoded.
+
+Evidence (authored, not run under the test runner): in the workflow spec
+"builds no SMTP command ...", "shows a header as one line for every line
+break ...", "keeps the sender's text apart ...", "reads a quoted header
+parameter ..."; and `test/01_unit/lib/smtp/async_header_owner_delegation_spec.spl`.
+
+Still open:
+- RFC 2231 continuations (`filename*0*=`) and comments in parameter lists.
+- Bidi controls (U+202A..U+202E, U+2066..U+2069) are not neutralised.
+- The async copies remain separate files (message assembly, address parsing);
+  only their header lines are owned by `nogc_sync_mut`.
+- No caller sends bounces yet; `smtp_command_mail_from_null` has no in-repo user.

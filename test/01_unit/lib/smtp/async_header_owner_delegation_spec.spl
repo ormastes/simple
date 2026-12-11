@@ -1,0 +1,46 @@
+# Purpose: the async-tier SMTP message builders (std.nogc_async_mut.smtp,
+# std.gc_async_mut.smtp) build header lines through the SMTP owner's guarded
+# builders (std.nogc_sync_mut.smtp.send: header_field, header_param_quoted,
+# header_msg_id_value) instead of interpolating caller text into "Name: ...".
+# bug: doc/08_tracking/bug/smtp_header_injection_and_rfc2047_subject_2026-12-11.md
+
+use std.spec.*
+use std.nogc_async_mut.smtp.send.{header_from, header_subject, header_message_id, header_return_path, header_custom, message_build_reply, message_build_with_attachment}
+use std.nogc_async_mut.smtp.mime.{mime_attachment_build}
+use std.gc_async_mut.smtp.send as gc_send
+use std.gc_async_mut.smtp.mime as gc_mime
+use std.nogc_sync_mut.imap.parse.{imap_parse_header_fields, imap_header_value}
+
+val EVIL = "a@example.test\r\nBcc: mallory@example.test"
+
+describe "async-tier SMTP builders delegate to the guarded header owner":
+
+    it "keeps every header to one line in the nogc_async_mut copy":
+        for line in [header_from(EVIL), header_subject(EVIL), header_message_id(EVIL), header_return_path(EVIL), header_custom("X-Note", EVIL)]:
+            expect(line).to_end_with("\r\n")
+            expect(line.split("\r\n").len()).to_equal(2)
+            expect(imap_header_value(imap_parse_header_fields(line + "\r\n"), "Bcc")).to_equal("")
+        expect(header_custom("X-Note\r\nBcc", "v")).to_equal("")
+        expect(header_from("ada@example.test")).to_equal("From: ada@example.test\r\n")
+        expect(header_message_id("m1@example.test")).to_equal("Message-ID: <m1@example.test>\r\n")
+
+    it "keeps a message id inside its angle brackets in a reply":
+        val reply = message_build_reply("m1@example.test>\r\nBcc: <mallory@example.test", "ada@example.test", "bob@example.test", "Re: hi", "ok")
+        val fields = imap_parse_header_fields(reply)
+        expect(imap_header_value(fields, "Bcc")).to_equal("")
+        expect(imap_header_value(fields, "In-Reply-To")).to_equal("<m1@example.testBcc: mallory@example.test>")
+        expect(imap_header_value(fields, "References")).to_equal("<m1@example.testBcc: mallory@example.test>")
+
+    it "keeps an attachment file name inside its quotes":
+        val name = "a\".txt\r\nBcc: mallory@example.test"
+        val want = "Content-Disposition: attachment; filename=\"a\\\".txtBcc: mallory@example.test\"\r\n"
+        expect(mime_attachment_build(name, "text/plain", "x")).to_contain(want)
+        expect(message_build_with_attachment("ada@example.test", "bob@example.test", "s", "body", name, "x")).to_contain(want)
+        expect(mime_attachment_build("notes.txt", "text/plain", "x")).to_contain("Content-Disposition: attachment; filename=\"notes.txt\"\r\n")
+
+    it "behaves the same in the gc_async_mut copy":
+        expect(gc_send.header_custom("X-Note", EVIL)).to_equal("X-Note: a@example.testBcc: mallory@example.test\r\n")
+        expect(gc_send.header_message_id("m1>\r\nBcc: <x")).to_equal("Message-ID: <m1Bcc: x>\r\n")
+        val reply = gc_send.message_build_reply("m1>\r\nBcc: <x", "ada@example.test", "bob@example.test", "Re: hi", "ok")
+        expect(imap_header_value(imap_parse_header_fields(reply), "Bcc")).to_equal("")
+        expect(gc_mime.mime_attachment_build("a\".txt", "text/plain", "x")).to_contain("filename=\"a\\\".txt\"\r\n")

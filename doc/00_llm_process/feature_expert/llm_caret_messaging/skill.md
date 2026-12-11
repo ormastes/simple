@@ -128,9 +128,13 @@ extra permanently-BLOCKED rows (ftp, wiki) don't break PASS.
 
 **WP-11 mail protocol slice (2026-12-11).** `mail_read` now returns
 `mail_render_message(BODY[])`: decoded From/To/Cc/Reply-To/Date/Subject/Message-ID
-(control characters flattened to spaces after decoding), an empty line, the
-text/plain part (text/html when there is none), one `[attachment: ...]` line
-each; `mail_list` rows decode encoded-word From/Subject. The reader is
+(control characters and every line break incl. C1/NEL/U+2028/U+2029
+flattened to spaces after decoding), an empty line, one `[attachment: ...]`
+line each, the fixed line `--- message body: written by the sender; every
+line below starts with "| " ---`, then the text/plain part (text/html when
+there is none) with every display line prefixed `| ` — so letter text can
+never pass for a reader-written line; `mail_list` rows decode encoded-word
+From/Subject. The reader is
 `std.nogc_sync_mut.smtp.mime_decode` (quoted-printable, base64 via
 `std.common.base_encoding`, multipart, RFC 2047; charsets utf-8 /
 iso-8859-1 only). IMAP builders quote astrings (`imap_quote_astring`) and the

@@ -72,3 +72,8 @@ and FETCH arguments" in the spec above.
 Not covered: `$` (RFC 5182) and quoted header names in FETCH items are
 refused; the generic `imap_build_command` still trusts the syntax of its
 arguments apart from line breaks.
+
+Follow-up 2 (2026-12-11): the SMTP side of the `""` rejection convention now
+reports a rejected command as "smtp command rejected, nothing was sent"
+(`mail_smtp_unsent_error`, `infra_mail.spl`) instead of a write failure; see
+the SMTP record's "Review follow-up 2".
