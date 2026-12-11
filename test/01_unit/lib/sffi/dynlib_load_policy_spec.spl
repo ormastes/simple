@@ -1,0 +1,38 @@
+"""Dynamic-load policy is an explicit value the caller passes (lib-split Q1).
+
+rt-base owns the unchecked and the exact-digest loaders and one entry that
+takes the policy as a parameter. The signature-verified loader is a layer over
+the exact-digest one in std.nogc_sync_mut.sffi.dynamic_signed (std-security).
+"""
+
+use std.spec.*
+use std.nogc_sync_mut.sffi.dynamic.{DynLoadPolicyV1, dynlib_load_by_policy_v1}
+use std.nogc_sync_mut.sffi.dynamic_signed.{SignatureVerifiedExactArtifactDynLib}
+
+val ZERO_DIGEST = "0000000000000000000000000000000000000000000000000000000000000000"
+
+describe "dynlib_load_by_policy_v1":
+    it "fails closed on a missing provider under the unchecked policy":
+        val r = unsafe(capabilities: [ffi]):
+            dynlib_load_by_policy_v1("build/test_tmp/no_such_provider_q1.so", DynLoadPolicyV1.Unchecked)
+        expect(r.is_err()).to_equal(true)
+
+    it "refuses a malformed digest under the exact-digest policy":
+        val r = unsafe(capabilities: [ffi]):
+            dynlib_load_by_policy_v1("build/test_tmp/no_such_provider_q1.so", DynLoadPolicyV1.ExactDigest("abc"))
+        match r:
+            case Err(reason): expect(reason.contains("E-SFFI-004") or reason.contains("E-SFFI-020")).to_equal(true)
+            case Ok(_): expect("malformed digest was loaded").to_equal("")
+
+    it "refuses an artifact whose bytes do not hash to the digest":
+        val r = unsafe(capabilities: [ffi]):
+            dynlib_load_by_policy_v1("src/lib/nogc_sync_mut/sffi/dynamic.spl", DynLoadPolicyV1.ExactDigest(ZERO_DIGEST))
+        match r:
+            case Err(reason): expect(reason.contains("E-SFFI-004") or reason.contains("E-SFFI-020")).to_equal(true)
+            case Ok(_): expect("mismatched artifact was loaded").to_equal("")
+
+describe "signature-verified loader":
+    it "lives in the security-side dynamic_signed module":
+        val r = unsafe(capabilities: [ffi]):
+            SignatureVerifiedExactArtifactDynLib.load_signed_linux("build/test_tmp/no_such_provider_q1.so", "", [], [])
+        expect(r.is_err()).to_equal(true)

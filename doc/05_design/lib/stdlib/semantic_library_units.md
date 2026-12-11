@@ -1123,6 +1123,33 @@ keeps only the unchecked loader, and crypto stays one unit (shape pending:
 the checked half of `sffi/dynamic` and the rt-base facades that re-export
 `tile_aot`/`sffi_signature` move with it).
 
+**Stage 3 back edges, layering rulings (Fable, 2026-12-11).** All three use
+direct layering; none adds a registration hook or global mutable state.
+Q1, dynamic loading: rt-base keeps the unchecked loader **and** the
+exact-digest loader `ExactArtifactDynLib` (it hashes through the runtime
+extern `rt_file_hash_sha256` and imports nothing above rt-base). This is a
+deliberate deviation from decision (3) above, which kept only the unchecked
+loader. The policy is an explicit immutable value passed as a parameter:
+`DynLoadPolicyV1 = Unchecked | ExactDigest(sha256_hex)` and
+`dynlib_load_by_policy_v1(path, policy)` in `sffi/dynamic` (first consumers:
+`DynLoader.ensure_loaded_checked` and `backend_plugin/dynamic_loader`). A
+signed load is not a third arm: the signature-verified loader moves to
+`sffi/dynamic_signed` (std-security), which verifies the evidence and loads
+through `ExactDigest`. `sffi/admission`, `dynlib_exact_admission_v1`,
+`dynlib_generation_v1`, `sffi_signature` and its two facades, and
+`environment_variants/signed_native_publication_v1` move to std-security;
+`sffi/tile_aot` moves to std-processing (the two `sffi/__init__` re-exports
+are dropped); the three environment-variant callable owners move to
+std-host-adapters. Q2, process ops: the process owners
+(`group_process_owner`, `linux_process_owner`, `windows_redirected_process`,
+`windows_process_owner`, `windows_process_text`) move down to std-io-sffi;
+the Windows headroom snapshot moves into the io leaf
+`io/windows_memory_headroom_v1` and `sosix/windows_memory_v1` re-exports it.
+Q3, resource scope: the import-free `common/process/resource_contract_v1`
+(std-io-sffi) holds what `io/resource_scope` produces; `perf/execution_metrics`
+re-exports it. With the EnvToolIdentity core leaf the whole-tree back edges go
+136 -> 114 with 0 new.
+
 **Moves follow-ups (2026-12-10).** `app/dap/nogc_sync_mut/dap_comm_adapter`
 is deleted: after `baremetal/mod` dropped its unused import nothing imports the
 file or names `DapCommAdapter`, and its own import (`app.dap.nogc_sync_mut.adapter`)
