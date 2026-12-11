@@ -84,7 +84,7 @@ reserved, returns -ENOSYS. "POSIX name" is the SOSIX-facing name; ids marked
 | 78 | `fsync` | fd, -, -, -, - | wired |
 | 79 | (non-POSIX) dbfs mount capability | - | wired |
 | 80-87 | (non-POSIX) device enumerate/grant/BAR/DMA | - | wired (kernel-only from ring-3: -EPERM) |
-| 88/89 | reserved | - | absent |
+| 88/89 | (non-POSIX) authorized PCI BAR window map/unmap | bdf, bar, offset, len, hint / addr, len, -, -, - | wired in the generic dispatcher (88: exact BDF/BAR capability; 89: caller-owned mapping ledger); the x86_64 C ring-3 table has no arm (-ENOSYS) |
 | 90/91 | (non-POSIX) kernel log write/read | - | wired |
 | **92** | **`uname`** | **utsname_buf\*, -, -, -, -** | **wired (this slice; SOSIX_SYS_UNAME)** |
 | 93/94 | reserved | - | absent |
