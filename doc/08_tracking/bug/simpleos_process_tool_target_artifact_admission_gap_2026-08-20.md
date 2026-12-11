@@ -46,3 +46,16 @@ flipping the manifest row or minting a token without those bytes would fake
 admission. The Round-10 verdict (2026-11-06) stands; owner decision is ship
 with `ps` Blocked-and-documented vs hold for the QEMU artifact lane. No
 source change.
+
+## Lane note 2026-12-11 (rel100-ss2-lane-a) — malformed `-p` operand no longer traps
+
+`ps_tool._parse_pid` called `text.parse_u64()`, which does not exist, so
+`ps -p not-a-pid` failed with `method parse_u64 not found on type str` instead
+of the usage error (exit 2) the artifact contract requires
+(`process_tool_artifact_contract_spec` 3/4). It is now a strict 1..19-digit
+decimal parse; the spec also pins empty, signed, trailing-garbage,
+leading-space and 20-digit operands (4/4, Rust seed runner). The same missing
+method is still called by `kill_tool.spl:69`, `nice_tool.spl:28` and
+`netcat_tool.spl:44,95` (not changed here). The admission gap itself is
+unchanged: still blocked on target-native `/usr/bin/ps` bytes, digest, loader
+token and FAT32/DBFS/NVFS evidence.
