@@ -1134,8 +1134,10 @@ loader. The policy is an explicit immutable value passed as a parameter:
 `dynlib_load_by_policy_v1(path, policy)` in `sffi/dynamic` (first consumers:
 `DynLoader.ensure_loaded_checked` and `backend_plugin/dynamic_loader`). A
 signed load is not a third arm: the signature-verified loader moves to
-`sffi/dynamic_signed` (std-security), which verifies the evidence and loads
-through `ExactDigest`. `sffi/admission`, `dynlib_exact_admission_v1`,
+`sffi/dynamic_signed` (std-security), which verifies the evidence and maps the
+sealed image itself through `ExactArtifactDynLib.load_exact_linux` (now
+`pub(package)`), not through `ExactDigest` or `dynlib_load_by_policy_v1`.
+`sffi/admission`, `dynlib_exact_admission_v1`,
 `dynlib_generation_v1`, `sffi_signature` and its two facades, and
 `environment_variants/signed_native_publication_v1` move to std-security;
 `sffi/tile_aot` moves to std-processing (the two `sffi/__init__` re-exports
@@ -1148,7 +1150,16 @@ the Windows headroom snapshot moves into the io leaf
 Q3, resource scope: the import-free `common/process/resource_contract_v1`
 (std-io-sffi) holds what `io/resource_scope` produces; `perf/execution_metrics`
 re-exports it. With the EnvToolIdentity core leaf the whole-tree back edges go
-136 -> 114 with 0 new.
+136 -> 114 with 0 new. Item 7 admission (enforced under the opt-in only):
+an unowned file under `src/lib`, `src/compiler` or `src/app` is
+`LIBRARY_UNIT_IMPORTER_UNOWNED`; the implicit client unit (test/, examples/,
+user code) may not import the unchecked loader `sffi/dynamic` directly
+(`std.nogc_sync_mut.sffi.dynamic` or `std.sffi.dynamic`, keyed on the
+resolved file) -- `LIBRARY_UNIT_CLIENT_UNCHECKED_LOADER`. The governed roots
+are carried by the scope, so with the opt-in off neither rule fires. The
+Stage 3 walk (entry `src/app`) has no client importer; 21 test/ files import
+the loader directly and would fail if run under the opt-in (spec runs do not
+set it).
 
 **Moves follow-ups (2026-12-10).** `app/dap/nogc_sync_mut/dap_comm_adapter`
 is deleted: after `baremetal/mod` dropped its unused import nothing imports the

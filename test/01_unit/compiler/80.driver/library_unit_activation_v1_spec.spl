@@ -244,11 +244,49 @@ describe "opt-in admission holes fail closed (Fable ruling item 7)":
         driver_library_unit_scope_reset_v1()
         # No src/lib/simple.sdn under this cwd: nothing to enforce.
         expect(env_set_cwd_raw(start + "/test/fixtures/compiler/library_unit/package_form")).to_equal(true)
-        driver_library_unit_scope_prepare_v1("main.spl")
+        # prepare surfaces the error itself: a walk that resolves no import
+        # never reaches a check.
+        val prepared = driver_library_unit_scope_prepare_v1("main.spl")
         val state = driver_library_unit_scope_state_v1()
         val err = driver_library_unit_import_check_v1("main.spl", "main.spl", "main")
         expect(env_set_cwd_raw(start)).to_equal(true)
         expect(state).to_equal("failed")
+        expect(prepared.starts_with("LIBRARY_UNIT_SCOPE_INACTIVE")).to_equal(true)
         expect(err.starts_with("LIBRARY_UNIT_SCOPE_INACTIVE")).to_equal(true)
+        expect(err.contains("is set")).to_equal(false)
         driver_library_unit_scope_reset_v1()
         _restore_env(saved)
+
+    it "names a non-1 opt-in value in the scope error":
+        val saved = env_get(LIBRARY_UNIT_ACTIVATION_ENV_V1)
+        env_set(LIBRARY_UNIT_ACTIVATION_ENV_V1, "yes")
+        driver_library_unit_scope_reset_v1()
+        val prepared = driver_library_unit_scope_prepare_v1("src/app/cli/main.spl")
+        val state = driver_library_unit_scope_state_v1()
+        driver_library_unit_scope_reset_v1()
+        _restore_env(saved)
+        expect(state).to_equal("failed")
+        expect(prepared).to_contain("must be unset or exactly 1, got yes")
+        expect(prepared.contains("is set")).to_equal(false)
+
+    it "refuses a client import of the unchecked rt-base loader under the opt-in":
+        val saved = env_get(LIBRARY_UNIT_ACTIVATION_ENV_V1)
+        env_set(LIBRARY_UNIT_ACTIVATION_ENV_V1, "1")
+        driver_library_unit_scope_reset_v1()
+        expect(driver_library_unit_scope_prepare_v1("src/app/cli/main.spl")).to_equal("")
+        val err = driver_library_unit_import_check_v1("test/fixtures/compiler/library_unit/package_form/main.spl",
+            "src/lib/nogc_sync_mut/sffi/dynamic.spl", "std.sffi.dynamic")
+        driver_library_unit_scope_reset_v1()
+        _restore_env(saved)
+        expect(err.starts_with("LIBRARY_UNIT_CLIENT_UNCHECKED_LOADER")).to_equal(true)
+
+    it "admits an unowned governed importer with the opt-in off":
+        val saved = env_get(LIBRARY_UNIT_ACTIVATION_ENV_V1)
+        env_unset(LIBRARY_UNIT_ACTIVATION_ENV_V1)
+        driver_library_unit_scope_reset_v1()
+        expect(driver_library_unit_scope_prepare_v1("src/app/cli/main.spl")).to_equal("")
+        val err = driver_library_unit_import_check_v1("src/lib/zz_unowned_probe/x.spl",
+            "src/lib/common/text.spl", "std.common.text")
+        driver_library_unit_scope_reset_v1()
+        if saved != "": env_set(LIBRARY_UNIT_ACTIVATION_ENV_V1, saved)
+        expect(err).to_equal("")
