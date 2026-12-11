@@ -82,13 +82,15 @@ COW fork-worker work `715f59c461f`/`77dcaf5c2ee` and the admission hardening
   claims from a dead sibling) dereferences a sealed/terminalized claim — the
   recovery path in `driver_hir_recovery.spl` is a natural crash candidate.
 
-## Follow-up 2026-12-11: reproduces in-process, with fault address
+## Follow-up 2026-12-11: in-process SIGSEGV observation with fault address
 
-1. **Not fork/worker-specific.** The builder2-built diagnostic P4b release
-   compiler (`handlink-rel12-p4b/simple`, sha256 prefix `83cbc9d14b6e6f11`,
+1. **Second SIGSEGV observation (in-process, possible shared cause).** The
+   worker runs above recorded exit=139 without stderr or a fault address.
+   Separately, the builder2-built diagnostic P4b release compiler
+   (`handlink-rel12-p4b/simple`, sha256 prefix `83cbc9d14b6e6f11`,
    1569/1569 objects compiled in 2h57m under a 100G scope with
    `SIMPLE_MIR_SHARD_COUNT=1` + 64G tree budget, hand-linked past builder2's
-   stale Stage-4 provider list) crashes on a 190-module closure even with no
+   stale Stage-4 provider list) crashes on a 190-module closure with no
    worker processes at all:
    `--threads 1 SIMPLE_MIR_SHARDING=0 SIMPLE_FILE_WORKERS=0` (24G scope) on
    `test/02_integration/lib/container/oci_scripted_churn_collector_spec.spl`
@@ -96,7 +98,9 @@ COW fork-worker work `715f59c461f`/`77dcaf5c2ee` and the admission hardening
    `[simple-runtime][error] rejected invalid array handle before dereference;
    probable compiler/FFI ABI mismatch (value_bits=0x0000c2e92681cd81)` ->
    `SIGSEGV at 0x13888 (si_code=1: address not mapped)` (exit 139).
-   A 1-file hello closure still compiles and runs (`P4B-HELLO-OK`).
+   A 1-file hello closure still compiles and runs (`P4B-HELLO-OK`). Whether
+   this in-process crash shares the root cause of the worker exit=139 is not
+   yet proven.
 2. **Official diagnostic verify chain (`p4b-official-20261210-234832-`):**
    `--version`, hello, and `agent_cli_spec` pass; all native-compiling specs
    (`optional_interpolation_render`, `if_val_payload_interp_type`,
