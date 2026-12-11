@@ -186,7 +186,23 @@ cutover, CSG-004 path identity) are still unmet. No code was changed.
 | CSG-007 (GC races) | verified, partly stale | The lease half is **stale**: `lease_is_reclaimable` (`lease/lease.spl:181`) now decides on PID liveness, not on `created_at`, so a live heartbeating process is never reclaimed. Still open but latent: (a) PID reuse is not bound to boot identity; (b) `fast_gc.spl` `gc_delete_trash` removes the whole trash dir with no per-entry grace. The trash names already carry a `{pid}-{micros}-{seq}` stamp (`mark_sweep.spl:86`), so a per-entry grace by stamp is possible. But no trash-grace value exists in `CacheLimits` or the docs, so choosing it is a design call, not a localized fix. Both stay unreachable while `reader_pin_gc_authoritative_delete_available()` returns `false` (`reader_pin_gc_guard.spl:108`; `gc_fast_sweep` and `mark_sweep` early-return). |
 | CSG-008 (cross-worktree) | not re-verified | — |
 | CSG-009 (producer identity) | not re-verified | — |
-| CSG-010 (split authority) | verified, **11-11 addendum corrected** | That addendum said neither lock name exists in `src/`. That is wrong at this tip: the C provider uses `.simple-cache-daemon-v1.lock` (`runtime_cache_host_authority_v1.c:717`), and the Rust provider uses `.simple-cache-writer.lock` (`cache_daemon_host_authority_v1.rs:17`). Two lock names, with no shown binding receipt, so the item is open. |
+| CSG-010 (split authority) | verified, **11-11 addendum corrected** | That addendum said neither lock name exists in `src/`. That is wrong at this tip. The split is the writer lock against the daemon lock: the Rust writer authority uses `.simple-cache-writer.lock` (`cache_daemon_host_authority_v1.rs:17`), while the daemon process lock `.simple-cache-daemon-v1.lock` is used both by the Rust daemon process (`cache_daemon_process_v1.rs:25`) and by the C provider (`runtime_cache_host_authority_v1.c:717`). Two lock names, with no shown binding receipt, so the item is open. |
 | Perf 1 (checkpoint per row) | verified **open** | `summary_store_v1.spl:235,301` checkpoints after each insert. |
 | Perf 2 (rows filters in Simple) | verified **open** | `summary_store_v1.spl:266-274` selects every row of the snapshot, then filters repository and directory in Simple. |
 | Perf 3-4, lifecycle 1-4 | not re-verified | — |
+
+### Decided: per-entry trash grace for CSG-007 (Fable, 2026-12-11; record only, no code yet)
+
+`gc_delete_trash` must stop removing the whole trash directory. It must delete
+only entries older than a per-entry grace:
+
+- **Grace:** 60 minutes per entry, configured as `trash_grace_minutes` in
+  `gc.limits` / `CacheLimits`.
+- **Age source:** the `{pid}-{micros}-{seq}` stamp that `move_to_trash`
+  (`mark_sweep.spl:86`) writes into each entry name, never the entry's mtime,
+  because a rename preserves mtime.
+- **Unparsable stamp:** the entry is kept on ordinary sweeps and is reaped only
+  after `quarantine_days`.
+- **Ordering:** this must land **before**
+  `reader_pin_gc_authoritative_delete_available()`
+  (`reader_pin_gc_guard.spl:108`) is ever flipped to `true`.

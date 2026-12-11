@@ -75,7 +75,16 @@ Binary: the stage2-admitted self-hosted
      in the fix's walker, so none of the kept-body examples executed. rc 1.
 
 Verdict: the fix is still unverified on a self-hosted binary. These blockers
-belong to the self-hosted interpret lane (`text.rfind` has no method binding;
-the source digest is order-dependent there), not to evidence against the fix.
+belong to the self-hosted lane, not to evidence against the fix:
+
+- The `text.rfind` gap is in the backend (HIR) interpreter's text method
+  table, `interpreter_control.spl`. The frontend interpreter already binds it
+  at `access_literal_assign_eval.spl:322`. Fixed on this branch, red->green
+  `test/01_unit/compiler/backend/interpreter_text_rfind_spec.spl`. The
+  stage2-admitted binary predates the fix, so it needs a rebuild before a
+  re-run.
+- The order-dependent source digest is filed as
+  `library_unit_source_digest_order_dependent_on_stage2_2026-12-11`.
+
 Status stays `fix-implemented-verification-pending`. The other required check,
 a dependent-unit rebuild showing the action key moves, was not run.
