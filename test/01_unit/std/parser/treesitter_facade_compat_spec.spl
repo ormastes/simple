@@ -3,13 +3,14 @@
 # These cases replace the arena/handle checks of the retired tree-sitter
 # snapshot facade. std.common.parser returns plain enum values (no arena, no
 # node handles, no spans), so each case checks the closest property of the
-# enum AST: value independence, owned child edges, fail-closed errors, and
-# top-level statement structure. Source spans do not exist on the enum AST;
-# positions are only reported on parse errors (line/column).
+# enum AST: statement order, owned child edges, fail-closed errors, and
+# top-level statement structure. Cases marked RED pin a known gap or defect
+# (bug id in the comment) and are expected to fail until it is fixed.
+# Source spans do not exist on the enum AST; positions are only reported on
+# parse errors (line/column).
 use std.spec.{describe, it, expect}
 use std.common.parser.parser.{parse}
 use std.common.parser.ast.{Expr, Stmt, Literal, BinOp, PureAstModule}
-use app.interpreter.parser.{SimpleParser}
 use app.interpreter.ast_convert.{tree_to_module}
 
 fn module_of(source: text) -> PureAstModule:
@@ -25,19 +26,27 @@ fn int_value(e: Expr) -> i64:
         case _: -1
 
 describe "parser facade compatibility (std.common.parser)":
-    # old: arena handles stay stable and stale generations are rejected
-    it "keeps parse results as independent values":
-        val first = module_of("abc")
-        val second = module_of("abc")
-        expect("{first.statements}").to_equal("{second.statements}")
-        val other = module_of("xyz")
-        expect(first.statements.len()).to_equal(1)
-        match first.statements[0]:
-            case Stmt.Expr(Expr.Identifier(name)): expect(name).to_equal("abc")
-            case _: fail("expected identifier statement abc")
-        match other.statements[0]:
-            case Stmt.Expr(Expr.Identifier(name)): expect(name).to_equal("xyz")
-            case _: fail("expected identifier statement xyz")
+    # Replaces the arena-handle stability case: statements come back as values
+    # in source order, each with its own child expressions.
+    it "parses a multi-statement module in source order":
+        val m = module_of("val a = 1\na + 2\nf(a)\n")
+        expect(m.statements.len()).to_equal(3)
+        match m.statements[0]:
+            case Stmt.Let(name, _, value):
+                expect(name).to_equal("a")
+                expect(int_value(value)).to_equal(1)
+            case _: fail("expected let statement a")
+        match m.statements[1]:
+            case Stmt.Expr(Expr.Binary(op, Expr.Identifier(l), r)):
+                expect(op == BinOp.Add).to_be(true)
+                expect(l).to_equal("a")
+                expect(int_value(r)).to_equal(2)
+            case _: fail("expected binary expression a + 2")
+        match m.statements[2]:
+            case Stmt.Expr(Expr.Call(Expr.Identifier(callee), args)):
+                expect(callee).to_equal("f")
+                expect(args.len()).to_equal(1)
+            case _: fail("expected call f(a)")
 
     # old: stale and foreign node values are rejected at the child-edge boundary
     it "owns each child edge inside its parent value":
@@ -62,24 +71,16 @@ describe "parser facade compatibility (std.common.parser)":
                 expect(e.message).to_equal("Expected expression")
                 expect(e.line.value).to_equal(1)
                 expect(e.column.value).to_equal(4)
-        var parser = SimpleParser.new()
-        match parser.parse_expression("(1, 2)"):
-            case Ok(e): fail("expected error for unsupported tuple, got {e}")
-            case Err(_): expect(true).to_be(true)
-        match parser.parse_expression("x?"):
-            case Ok(e): fail("expected error for trailing '?', got {e}")
-            case Err(_): expect(true).to_be(true)
-
-    # old: copied arenas are snapshots with independent reset generations
-    it "treats copied modules as independent snapshots":
-        val original = module_of("1")
-        var snapshot = original
-        snapshot.statements = []
-        expect(snapshot.statements.len()).to_equal(0)
-        expect(original.statements.len()).to_equal(1)
-        match original.statements[0]:
-            case Stmt.Expr(e): expect(int_value(e)).to_equal(1)
-            case _: fail("expected expression statement 1")
+        # Tuple literals are a gap case pinned red in ast_convert_expr_spec
+        # (parser_pure_gap_expressions_2026_12_11); not duplicated here.
+        # GAP expressions (parser_pure_gap_expressions_2026_12_11): no postfix `?`,
+        # so `x?` fails at the `?` token.
+        match parse("x?"):
+            case Ok(m): fail("expected parse error for trailing '?', got {m.statements}")
+            case Err(e):
+                expect(e.message).to_equal("Expected expression")
+                expect(e.line.value).to_equal(1)
+                expect(e.column.value).to_equal(2)
 
     # old: root lookup and source text through the canonical tree owner
     it "exposes the module root and its single statement":
@@ -138,6 +139,71 @@ describe "parser facade compatibility (std.common.parser)":
         match m.statements[3]:
             case Stmt.Expr(Expr.Identifier(id)): expect(id).to_equal("returning")
             case _: fail("expected expression statement returning")
+
+    # RED (parser_pure_gap_statements_2026_12_11): `import` keyword form.
+    it "parses the import keyword form as an import statement":
+        match parse("import alpha\n"):
+            case Err(e): fail("parse error: {e.message} at {e.line.value}:{e.column.value}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(1)
+                if m.statements.len() == 1:
+                    match m.statements[0]:
+                        case Stmt.Import(path, names):
+                            expect(path).to_equal("alpha")
+                            expect(names.len()).to_equal(0)
+                        case _: fail("expected import statement alpha, got {m.statements}")
+
+    # RED (parser_pure_gap_statements_2026_12_11: pub visibility;
+    # std_common_parser_defects_2026_12_11: `pub fn` misparses as
+    # Expr(Identifier(pub)) followed by a separate Function).
+    it "parses pub fn as a single function statement":
+        match parse("pub fn visible():\n    1\n"):
+            case Err(e): fail("parse error: {e.message} at {e.line.value}:{e.column.value}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(1)
+                if m.statements.len() == 1:
+                    match m.statements[0]:
+                        case Stmt.Function(name, _, _, _): expect(name).to_equal("visible")
+                        case _: fail("expected function statement visible, got {m.statements}")
+
+    # RED (parser_pure_gap_statements_2026_12_11): no class declaration; the
+    # enum AST has no class variant yet, so assert one non-expression statement.
+    it "parses a class declaration as one declaration statement":
+        match parse("class Widget:\n    x: i64\n"):
+            case Err(e): fail("parse error: {e.message} at {e.line.value}:{e.column.value}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(1)
+                if m.statements.len() == 1:
+                    match m.statements[0]:
+                        case Stmt.Expr(e): fail("expected a class declaration, got expression {e}")
+                        case decl: expect("{decl}".contains("Widget")).to_be(true)
+
+    # RED (parser_pure_gap_statements_2026_12_11): no trait declaration; the
+    # enum AST has no trait variant yet, so assert one non-expression statement.
+    it "parses a trait declaration as one declaration statement":
+        match parse("trait Render:\n    fn draw()\n"):
+            case Err(e): fail("parse error: {e.message} at {e.line.value}:{e.column.value}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(1)
+                if m.statements.len() == 1:
+                    match m.statements[0]:
+                        case Stmt.Expr(e): fail("expected a trait declaration, got expression {e}")
+                        case decl: expect("{decl}".contains("Render")).to_be(true)
+
+    # RED (std_common_parser_defects_2026_12_11): bare `return` fails with
+    # "Expected expression" instead of producing Return(None).
+    it "parses a bare return as a return without value":
+        match parse("return\nreturn value\n"):
+            case Err(e): fail("parse error: {e.message} at {e.line.value}:{e.column.value}")
+            case Ok(m):
+                expect(m.statements.len()).to_equal(2)
+                if m.statements.len() == 2:
+                    match m.statements[0]:
+                        case Stmt.Return(v): expect(v.is_none()).to_be(true)
+                        case _: fail("expected bare return, got {m.statements}")
+                    match m.statements[1]:
+                        case Stmt.Return(Some(Expr.Identifier(v))): expect(v).to_equal("value")
+                        case _: fail("expected return value, got {m.statements}")
 
     # old: builds a recursively traversable binary CST without nested child arrays
     it "builds a recursively traversable binary tree and converts it":

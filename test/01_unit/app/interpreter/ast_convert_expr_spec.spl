@@ -51,6 +51,9 @@ use std.spec
 use app.interpreter.ast_types.{Expr, Literal}
 use app.interpreter.parser.{SimpleParser}
 use app.interpreter.ast_convert_expr.{convert_expression}
+use app.interpreter.ast_types.{Pattern as IPattern}
+use app.interpreter.ast_convert_pattern.{convert_literal, convert_pattern}
+use std.common.parser.ast.{Literal as PLiteral, Pattern as PPattern}
 
 # Source text -> std.common.parser -> interpreter AST.
 fn src_expr(source: text) -> Result<Expr, String>:
@@ -84,6 +87,13 @@ fn expect_error(source: text, fragment: text):
                 fail("error '{msg}' does not mention '{fragment}'")
             expect(msg.contains(fragment)).to_equal(true)
 
+# A construct parser_pure does not parse at all must fail with exactly the gap
+# error (message and position), so the case cannot pass for another reason.
+fn expect_gap_error(source: text, message: text):
+    match src_expr(source):
+        case Ok(e): fail("expected gap error, got {e}")
+        case Err(msg): expect(msg).to_equal(message)
+
 
 # ============================================================================
 # Test Group 1: convert_expression Entry Point
@@ -110,6 +120,40 @@ describe "convert_expression Entry Point":
             case Ok(Expr.Literal(Literal.Float(x))): expect(x).to_equal(2.5)
             case Ok(e): fail("expected Float literal 2.5, got {e}")
             case Err(msg): fail("conversion failed: {msg}")
+
+    it "rejects an out-of-range integer literal":
+        # @req REQ-SSPEC-APP
+        # i64 max parses; one past it is a parse error, never a silent Int(0).
+        step("rejects an out-of-range integer literal")
+        match src_expr("9223372036854775807"):
+            case Ok(Expr.Literal(Literal.Int(n))): expect(n).to_equal(9223372036854775807)
+            case Ok(e): fail("expected Int literal i64 max, got {e}")
+            case Err(msg): fail("conversion failed: {msg}")
+        match src_expr("9223372036854775808"):
+            case Ok(e): fail("expected out-of-range error, got {e}")
+            case Err(msg): expect(msg).to_equal("parse: ParseError::SyntaxError(integer literal out of range: 9223372036854775808 at 1:1)")
+
+    it "converts float literal text via convert_literal":
+        # @req REQ-SSPEC-APP
+        step("converts float literal text via convert_literal")
+        match convert_literal(PLiteral.Float("2.5")):
+            case Ok(Literal.Float(x)): expect(x).to_equal(2.5)
+            case Ok(l): fail("expected Float literal 2.5, got {l}")
+            case Err(msg): fail("conversion failed: {msg}")
+        match convert_literal(PLiteral.Float("abc")):
+            case Ok(l): fail("expected invalid-float error, got {l}")
+            case Err(msg): expect(msg).to_equal("Invalid float: abc")
+
+    it "converts float literal patterns via convert_pattern":
+        # @req REQ-SSPEC-APP
+        step("converts float literal patterns via convert_pattern")
+        match convert_pattern(PPattern.Literal(PLiteral.Float("2.5"))):
+            case Ok(IPattern.Literal(Literal.Float(x))): expect(x).to_equal(2.5)
+            case Ok(p): fail("expected Float literal pattern 2.5, got {p}")
+            case Err(msg): fail("conversion failed: {msg}")
+        match convert_pattern(PPattern.Literal(PLiteral.Float("abc"))):
+            case Ok(p): fail("expected invalid-float error, got {p}")
+            case Err(msg): expect(msg).to_equal("Invalid float: abc")
 
     it "converts string literals":
         # @req REQ-SSPEC-APP
@@ -536,18 +580,24 @@ describe "Conversion Error Handling":
 
     it "returns error for incomplete if expression":
         # @req REQ-SSPEC-APP
+        # GAP expressions (parser_pure_gap_expressions_2026_12_11): no `if` -- the
+        # parse fails at the keyword itself (1:1), not at the missing else branch.
         step("returns error for incomplete if expression")
-        expect_error("if true: 1", "Expected expression")
+        expect_gap_error("if true: 1", "parse: ParseError::SyntaxError(Expected expression at 1:1)")
 
     it "returns error for match missing value":
         # @req REQ-SSPEC-APP
+        # GAP expressions (parser_pure_gap_expressions_2026_12_11): no `match` -- the
+        # parse fails at the keyword itself (1:1), not at the missing value.
         step("returns error for match missing value")
-        expect_error("match:", "Expected expression")
+        expect_gap_error("match:", "parse: ParseError::SyntaxError(Expected expression at 1:1)")
 
     it "returns error for incomplete range expression":
         # @req REQ-SSPEC-APP
+        # GAP expressions (parser_pure_gap_expressions_2026_12_11): no `..` operator --
+        # `1.` lexes as a float, then the second `.` is read as field access.
         step("returns error for incomplete range expression")
-        expect_error("1..", "Expected")
+        expect_gap_error("1..", "parse: ParseError::SyntaxError(Expected field or method name after '.' at 1:4)")
 
     it "returns error for empty parenthesized expression":
         # @req REQ-SSPEC-APP
@@ -556,12 +606,14 @@ describe "Conversion Error Handling":
 
     it "returns error for await missing expression":
         # @req REQ-SSPEC-APP
-        # GAP expressions: Await -- parser_pure lexes `await` as an identifier.
+        # GAP expressions (parser_pure_gap_expressions_2026_12_11): Await -- parser_pure
+        # lexes `await` as an identifier; conversion names the gap.
         step("returns error for await missing expression")
-        expect_error("await", "await")
+        expect_gap_error("await", "unsupported by parser_pure: await expression (`await` lexed as identifier)")
 
     it "returns error for try missing expression":
         # @req REQ-SSPEC-APP
-        # GAP expressions: Try -- parser_pure has no postfix `?`.
+        # GAP expressions (parser_pure_gap_expressions_2026_12_11): Try -- parser_pure has
+        # no `?` operator; a bare `?` fails at 1:1 as a non-expression token.
         step("returns error for try missing expression")
-        expect_error("?", "Expected expression")
+        expect_gap_error("?", "parse: ParseError::SyntaxError(Expected expression at 1:1)")
