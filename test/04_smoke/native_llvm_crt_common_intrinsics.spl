@@ -1,0 +1,102 @@
+# x86_64 native LLVM smoke for the pure-Simple common CRT providers.
+use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free}
+use runtime.startup.common.crt_common.{spl_crt_zero_range_v1, spl_crt_run_array_v1}
+
+extern fn spl_load_u8(base: i64, offset: i64) -> i64
+extern fn spl_store_u8(base: i64, offset: i64, value: i64)
+extern fn spl_store_i64(base: i64, offset: i64, value: i64)
+
+var crt_trace = 0
+
+@export(C)
+fn crt_record_first():
+    crt_trace = (crt_trace * 10) + 1
+
+@export(C)
+fn crt_record_second():
+    crt_trace = (crt_trace * 10) + 2
+
+@export(C)
+fn crt_record_third():
+    crt_trace = (crt_trace * 10) + 3
+
+@naked
+fn crt_first_address() -> i64:
+    asm {
+        lea crt_record_first(%rip), %rax
+        ret
+    }
+
+@naked
+fn crt_second_address() -> i64:
+    asm {
+        lea crt_record_second(%rip), %rax
+        ret
+    }
+
+@naked
+fn crt_third_address() -> i64:
+    asm {
+        lea crt_record_third(%rip), %rax
+        ret
+    }
+
+fn check_zero_range() -> i64:
+    val storage = rt_alloc(18)
+    if storage == 0:
+        return 1
+    var result = 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        var index = 0
+        while index < 18:
+            spl_store_u8(storage, index, 255)
+            index = index + 1
+        spl_crt_zero_range_v1(storage + 1, storage + 17)
+        if spl_load_u8(storage, 0) != 255 or spl_load_u8(storage, 17) != 255:
+            result = 2
+        index = 1
+        while index < 17:
+            if spl_load_u8(storage, index) != 0:
+                result = 3
+            index = index + 1
+        spl_crt_zero_range_v1(storage + 4, storage + 4)
+        spl_crt_zero_range_v1(storage + 5, storage + 4)
+        spl_crt_zero_range_v1(0, storage)
+    rt_free(storage)
+    result
+
+fn check_array_order() -> i64:
+    val callbacks = rt_alloc(32)
+    if callbacks == 0:
+        return 5
+    var result = 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_store_i64(callbacks, 0, crt_first_address())
+        spl_store_i64(callbacks, 8, 0)
+        spl_store_i64(callbacks, 16, crt_second_address())
+        spl_store_i64(callbacks, 24, crt_third_address())
+        crt_trace = 0
+        spl_crt_run_array_v1(callbacks, callbacks + 32, false)
+        if crt_trace != 123:
+            result = 6
+        crt_trace = 0
+        spl_crt_run_array_v1(callbacks, callbacks + 32, true)
+        if crt_trace != 321:
+            result = 7
+        crt_trace = 0
+        spl_crt_run_array_v1(callbacks, callbacks, false)
+        spl_crt_run_array_v1(0, callbacks, false)
+        spl_crt_run_array_v1(callbacks, callbacks + 4, true)
+        spl_crt_run_array_v1(callbacks + 8, callbacks + 16, false)
+        if crt_trace != 0:
+            result = 8
+    rt_free(callbacks)
+    result
+
+fn main() -> i64:
+    var result = check_zero_range()
+    if result == 0:
+        result = check_array_order()
+    if result == 0:
+        print("PASS native_llvm_crt_common_intrinsics")
+    return result

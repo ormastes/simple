@@ -5,7 +5,7 @@ use runtime.startup.windows.crt_windows.{parse_windows_command_line_v1}
 use compiler.backend.entry_point.{generate_pure_simple_hosted_entry_ir_v2}
 
 describe "Wave-2 pure-Simple platform CRTs, Windows argv parser, lifecycle order, and hosted LLVM entry IR v2":
-    it "confirms all 6 CRT modules and all 17 architecture start twins exist with zero rt_* declarations":
+    it "confirms all 6 CRT modules and all 17 architecture start twins exist without new legacy rt_* providers":
         val crt_files = [
             "src/runtime/startup/common/crt_common.spl",
             "src/runtime/startup/linux/crt_linux.spl",
@@ -41,8 +41,8 @@ describe "Wave-2 pure-Simple platform CRTs, Windows argv parser, lifecycle order
             expect(file_exists(path)).to_equal(true)
             val src = file_read(path)
             expect(src.len()).to_be_greater_than(0)
-            expect(src.contains("extern fn rt_")).to_equal(false)
             expect(src.contains("pub fn rt_")).to_equal(false)
+            expect(src.contains("rt_array_data_ptr")).to_equal(false)
 
         for path in start_files:
             expect(file_exists(path)).to_equal(true)
@@ -52,14 +52,25 @@ describe "Wave-2 pure-Simple platform CRTs, Windows argv parser, lifecycle order
             expect(src.contains("pub fn rt_")).to_equal(false)
 
         val common_src = file_read("src/runtime/startup/common/crt_common.spl")
-        expect(common_src).to_contain("spl_crt_zero_range_v1")
-        expect(common_src).to_contain("spl_crt_run_array_v1")
+        expect(common_src).to_contain("pub fn spl_crt_zero_range_v1")
+        expect(common_src).to_contain("pub fn spl_crt_run_array_v1")
+        expect(common_src).to_contain("extern fn spl_call_void0_v1(fn_ptr: i64)")
+        expect(common_src.contains("extern fn spl_crt_zero_range_v1")).to_equal(false)
+        expect(common_src.contains("extern fn spl_crt_run_array_v1")).to_equal(false)
         expect(common_src.contains("rt_crt_zero_range")).to_equal(false)
         expect(common_src.contains("rt_crt_run_array")).to_equal(false)
+        expect(common_src).to_contain("pub fn __spl_start(argc: i64, argv: i64, envp: i64):")
+        expect(common_src).to_contain("pub fn __spl_start_after_thread_init(")
 
         val win_src = file_read("src/runtime/startup/windows/crt_windows.spl")
         expect(win_src).to_contain("GetCommandLineA")
         expect(win_src).to_contain("ExitProcess")
+        expect(win_src).to_contain("pub fn spl_win_cstr_to_text_v1")
+        expect(win_src).to_contain("pub fn spl_win_argv_to_ptr_v1")
+        expect(win_src.contains("extern fn spl_win_cstr_to_text_v1")).to_equal(false)
+        expect(win_src.contains("extern fn spl_win_argv_to_ptr_v1")).to_equal(false)
+        expect(win_src.contains("rt_array_data_ptr")).to_equal(false)
+        expect(win_src).to_contain("HeapAlloc")
         expect(win_src).to_contain("__spl_start_win")
         expect(win_src).to_contain("__spl_exit")
 
@@ -79,6 +90,21 @@ describe "Wave-2 pure-Simple platform CRTs, Windows argv parser, lifecycle order
         expect(bare_src).to_contain("@cfg(arm32)")
         expect(bare_src).to_contain("@cfg(riscv64)")
         expect(bare_src).to_contain("@cfg(riscv32)")
+        expect(bare_src).to_contain("__spl_start_with_arrays")
+
+    it "initializes threading before Windows command-line parsing and heap allocation":
+        val win_src = file_read("src/runtime/startup/windows/crt_windows.spl")
+        val entry_start = win_src.index_of("pub fn __spl_start_win():")
+        expect(entry_start).to_be_greater_than(-1)
+        val entry = win_src.substring(entry_start, win_src.len())
+        val thread_init = entry.index_of("spl_thread_init()")
+        val command_line = entry.index_of("_spl_win_command_line_ptr()")
+        val argv_build = entry.index_of("spl_win_argv_to_ptr_v1(args)")
+        val common_entry = entry.index_of("__spl_start_after_thread_init(argc, argv_ptr")
+        expect(thread_init).to_be_greater_than(-1)
+        expect(command_line).to_be_greater_than(thread_init)
+        expect(argv_build).to_be_greater_than(command_line)
+        expect(common_entry).to_be_greater_than(argv_build)
 
     it "excludes common CRT helpers from the Unix platform count without narrowing zero-rt_* scans":
         val workflow = file_read(".github/workflows/pure-simple-cross-host-qualification.yml")

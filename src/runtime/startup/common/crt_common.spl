@@ -16,10 +16,14 @@ extern fn __spl_exit(status: i64)
 @unsafe(reason: "application entry point invoked by CRT after init_array", capabilities: [ffi])
 extern fn main(argc: i64, argv: i64) -> i64
 
-@unsafe(reason: "raw pointer byte store for baremetal BSS zeroing", capabilities: [ffi, raw_ptr])
-extern fn spl_crt_zero_range_v1(start_addr: i64, end_addr: i64)
-@unsafe(reason: "forward/reverse invocation of linker init/fini function pointer array", capabilities: [ffi, raw_ptr])
-extern fn spl_crt_run_array_v1(start_addr: i64, end_addr: i64, reverse: bool)
+@unsafe(reason: "compiler-owned raw pointer word load", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(base: i64, offset: i64) -> i64
+@unsafe(reason: "compiler-owned raw pointer byte load", capabilities: [ffi, raw_ptr])
+extern fn spl_load_u8(base: i64, offset: i64) -> i64
+@unsafe(reason: "compiler-owned raw pointer byte store", capabilities: [ffi, raw_ptr])
+extern fn spl_store_u8(base: i64, offset: i64, value: i64)
+@unsafe(reason: "compiler-owned indirect C ABI void call for init/fini arrays", capabilities: [ffi, raw_ptr])
+extern fn spl_call_void0_v1(fn_ptr: i64)
 
 pub struct CrtLifecycleTraceV1:
     steps: [text]
@@ -142,11 +146,67 @@ pub fn __spl_zero_bss(bss_start: i64, bss_end: i64):
     unsafe(capabilities: [ffi, raw_ptr]):
         spl_crt_zero_range_v1(bss_start, bss_end)
 
+@when(arch="x86"):
+fn _spl_crt_pointer_bytes() -> i64:
+    4
+@else:
+fn _spl_crt_pointer_bytes() -> i64:
+    8
+@end
+
+@when(arch="x86"):
+@unsafe(reason: "target-width little-endian 32-bit function pointer load", capabilities: [ffi, raw_ptr])
+fn _spl_crt_load_pointer(address: i64) -> i64:
+    var value = 0
+    var byte = 0
+    while byte < 4:
+        value = value | (spl_load_u8(address, byte) << (byte * 8))
+        byte = byte + 1
+    value
+@else:
+@unsafe(reason: "target-width 64-bit function pointer load", capabilities: [ffi, raw_ptr])
+fn _spl_crt_load_pointer(address: i64) -> i64:
+    spl_load_i64(address, 0)
+@end
+
 @export(C)
-pub fn __spl_start(argc: i64, argv: i64, envp: i64, init_start: i64, init_end: i64, fini_start: i64, fini_end: i64):
+pub fn spl_crt_zero_range_v1(start_addr: i64, end_addr: i64):
+    if start_addr <= 0 or end_addr <= start_addr:
+        return
+    unsafe(capabilities: [ffi, raw_ptr]):
+        var address = start_addr
+        while address < end_addr:
+            spl_store_u8(address, 0, 0)
+            address = address + 1
+
+@export(C)
+pub fn spl_crt_run_array_v1(start_addr: i64, end_addr: i64, reverse: bool):
+    if start_addr <= 0 or end_addr <= start_addr:
+        return
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val pointer_bytes = _spl_crt_pointer_bytes()
+        val span = end_addr - start_addr
+        if span < pointer_bytes or (span % pointer_bytes) != 0:
+            return
+        if reverse:
+            var address = end_addr
+            while address > start_addr:
+                address = address - pointer_bytes
+                val fn_ptr = _spl_crt_load_pointer(address)
+                if fn_ptr != 0:
+                    spl_call_void0_v1(fn_ptr)
+        else:
+            var address = start_addr
+            while address < end_addr:
+                val fn_ptr = _spl_crt_load_pointer(address)
+                if fn_ptr != 0:
+                    spl_call_void0_v1(fn_ptr)
+                address = address + pointer_bytes
+
+@export(C)
+pub fn __spl_start_after_thread_init(argc: i64, argv: i64, envp: i64, init_start: i64, init_end: i64, fini_start: i64, fini_end: i64):
     val _unused_envp = envp
     unsafe(capabilities: [ffi, raw_ptr]):
-        spl_thread_init()
         if init_end > init_start:
             spl_crt_run_array_v1(init_start, init_end, false)
         spl_init_args(argc, argv)
@@ -155,4 +215,14 @@ pub fn __spl_start(argc: i64, argv: i64, envp: i64, init_start: i64, init_end: i
             spl_crt_run_array_v1(fini_start, fini_end, true)
         __spl_exit(status)
 
-export CrtLifecycleTraceV1, verify_hosted_crt_order_v1, __spl_zero_bss, __spl_start
+@export(C)
+pub fn __spl_start_with_arrays(argc: i64, argv: i64, envp: i64, init_start: i64, init_end: i64, fini_start: i64, fini_end: i64):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_thread_init()
+    __spl_start_after_thread_init(argc, argv, envp, init_start, init_end, fini_start, fini_end)
+
+@export(C)
+pub fn __spl_start(argc: i64, argv: i64, envp: i64):
+    __spl_start_with_arrays(argc, argv, envp, 0, 0, 0, 0)
+
+export CrtLifecycleTraceV1, verify_hosted_crt_order_v1, __spl_zero_bss, spl_crt_zero_range_v1, spl_crt_run_array_v1, __spl_start_after_thread_init, __spl_start_with_arrays, __spl_start

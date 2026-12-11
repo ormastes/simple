@@ -1,0 +1,59 @@
+use std.spec.*
+use std.nogc_sync_mut.env.platform.{get_temp_dir, is_windows}
+use std.nogc_sync_mut.env.{env_get}
+use std.nogc_sync_mut.io_runtime.{file_delete, file_exists, process_run}
+
+fn windows_crt_compiler() -> text:
+    var compiler = env_get("SIMPLE_BINARY")
+    if compiler == "":
+        compiler = "bin/simple.exe"
+    compiler
+
+fn build_windows_crt_fixture(compiler: text, output: text) -> bool:
+    if file_exists(output):
+        file_delete(output)
+    val build = process_run(compiler, [
+        "native-build", "--backend", "llvm", "--runtime-owner", "simple",
+        "--mode", "one-binary", "--threads", "1",
+        "test/fixtures/runtime/windows_crt_loader_argv.spl", "-o", output
+    ])
+    expect(build.2).to_equal(0)
+    expect(file_exists(output)).to_equal(true)
+    if build.2 != 0:
+        fail("pure-Simple Windows CRT fixture build failed: " + build.0 + build.1)
+        return false
+    true
+
+describe "pure-Simple Windows CRT loader":
+    it "preserves quoted, empty, and escaped argv and propagates exit status":
+        if not is_windows():
+            pending("Windows loader execution requires a Windows host")
+            return
+        val compiler = windows_crt_compiler()
+        if not file_exists(compiler):
+            pending("Set SIMPLE_BINARY to an admitted compiler for the Windows CRT loader test")
+            return
+        val output = get_temp_dir() + "/simple_pure_crt_loader_argv.exe"
+        if not build_windows_crt_fixture(compiler, output):
+            return
+        val run = process_run(output, ["quoted value", "", "escaped \"quote\" \\slash"])
+        file_delete(output)
+        expect(run.2).to_equal(42)
+
+    it "preserves Unicode argv when Windows uses a UTF-8 command-line code page":
+        if not is_windows():
+            pending("Windows loader execution requires a Windows host")
+            return
+        if env_get("WINDOWS_CRT_UTF8") != "1":
+            pending("Set WINDOWS_CRT_UTF8=1 only in a verified UTF-8 Windows code-page lane")
+            return
+        val compiler = windows_crt_compiler()
+        if not file_exists(compiler):
+            pending("Set SIMPLE_BINARY to an admitted compiler for the Windows CRT loader test")
+            return
+        val output = get_temp_dir() + "/simple_pure_crt_loader_unicode_argv.exe"
+        if not build_windows_crt_fixture(compiler, output):
+            return
+        val run = process_run(output, ["quoted value", "", "escaped \"quote\" \\slash", "한글 مرحبا"])
+        file_delete(output)
+        expect(run.2).to_equal(42)

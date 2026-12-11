@@ -3,22 +3,187 @@
 #![allow(unnamed_duplicate_typed_args)]
 
 # Pure-Simple Windows CRT (equivalent to src/runtime/startup/windows/crt_windows.c).
-# Windows does not pass argc/argv on the stack; __spl_start_win acquires the command line
-# via GetCommandLineA, parses arguments in pure Simple, and dispatches to __spl_start.
-# __spl_exit terminates the process via kernel32.dll ExitProcess.
+# Windows does not pass argc/argv on the stack; __spl_start_win initializes threading,
+# acquires and parses GetCommandLineA, builds owned C strings and a target-width argv,
+# then enters the common post-thread-init path. Successful argv allocations intentionally
+# remain live until ExitProcess.
 
-@unsafe(reason: "Windows kernel32.dll GetCommandLineA raw C-string pointer ABI leaf", capabilities: [ffi, raw_ptr])
+@when(arch="x86"):
+@abi("system")
+@unsafe(reason: "Win32 kernel32.dll GetCommandLineA raw C-string pointer ABI leaf", capabilities: [ffi, raw_ptr])
+extern fn GetCommandLineA() -> u32
+@abi("system")
+@unsafe(reason: "Win32 kernel32.dll process heap owner", capabilities: [ffi])
+extern fn GetProcessHeap() -> u32
+@abi("system")
+@unsafe(reason: "Win32 kernel32.dll bounded process heap allocation", capabilities: [ffi, raw_ptr])
+extern fn HeapAlloc(heap: u32, flags: u32, size: u32) -> u32
+@abi("system")
+@unsafe(reason: "Win32 kernel32.dll owned process heap release", capabilities: [ffi, raw_ptr])
+extern fn HeapFree(heap: u32, flags: u32, allocation: u32) -> i32
+@else:
+@abi("system")
+@unsafe(reason: "Win64 kernel32.dll GetCommandLineA raw C-string pointer ABI leaf", capabilities: [ffi, raw_ptr])
 extern fn GetCommandLineA() -> i64
+@abi("system")
+@unsafe(reason: "Win64 kernel32.dll process heap owner", capabilities: [ffi])
+extern fn GetProcessHeap() -> i64
+@abi("system")
+@unsafe(reason: "Win64 kernel32.dll bounded process heap allocation", capabilities: [ffi, raw_ptr])
+extern fn HeapAlloc(heap: i64, flags: u32, size: u64) -> i64
+@abi("system")
+@unsafe(reason: "Win64 kernel32.dll owned process heap release", capabilities: [ffi, raw_ptr])
+extern fn HeapFree(heap: i64, flags: u32, allocation: i64) -> i32
+@end
+
+@abi("system")
 @unsafe(reason: "Windows kernel32.dll ExitProcess process termination ABI leaf", capabilities: [ffi])
-extern fn ExitProcess(exit_code: i32)
-@unsafe(reason: "Windows kernel32.dll GetModuleHandleA module handle ABI leaf", capabilities: [ffi, raw_ptr])
-extern fn GetModuleHandleA(module_name_ptr: i64) -> i64
-@unsafe(reason: "platform ABI bridge reading NUL-terminated command-line pointer into Simple text", capabilities: [ffi, raw_ptr])
-extern fn spl_win_cstr_to_text_v1(cstr_ptr: i64) -> text
-@unsafe(reason: "platform ABI bridge publishing parsed argv array pointer for common __spl_start", capabilities: [ffi, raw_ptr])
-extern fn spl_win_argv_to_ptr_v1(args: [text]) -> i64
-@unsafe(reason: "common CRT startup entry point", capabilities: [ffi, raw_ptr])
-extern fn __spl_start(argc: i64, argv: i64, envp: i64, init_start: i64, init_end: i64, fini_start: i64, fini_end: i64)
+extern fn ExitProcess(exit_code: u32)
+@unsafe(reason: "existing Simple text owner copies a bounded UTF-8 byte range", capabilities: [ffi, raw_ptr])
+extern fn rt_string_new(bytes: i64, len: i64) -> text
+@unsafe(reason: "compiler-owned raw pointer word load", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(base: i64, offset: i64) -> i64
+@unsafe(reason: "compiler-owned raw pointer word store", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(base: i64, offset: i64, value: i64)
+@unsafe(reason: "compiler-owned raw pointer byte load", capabilities: [ffi, raw_ptr])
+extern fn spl_load_u8(base: i64, offset: i64) -> i64
+@unsafe(reason: "compiler-owned raw pointer byte store", capabilities: [ffi, raw_ptr])
+extern fn spl_store_u8(base: i64, offset: i64, value: i64)
+@unsafe(reason: "platform CRT thread initialization boundary before Windows argv allocation", capabilities: [ffi])
+extern fn spl_thread_init()
+@unsafe(reason: "common CRT entry after thread and Windows argv initialization", capabilities: [ffi, raw_ptr])
+extern fn __spl_start_after_thread_init(argc: i64, argv: i64, envp: i64, init_start: i64, init_end: i64, fini_start: i64, fini_end: i64)
+
+@when(arch="x86"):
+fn _spl_win_pointer_bytes() -> i64:
+    4
+
+@unsafe(reason: "target-width Win32 command-line pointer result", capabilities: [ffi, raw_ptr])
+fn _spl_win_command_line_ptr() -> i64:
+    GetCommandLineA() as i64
+
+@unsafe(reason: "target-width Win32 process heap allocation with zero initialization", capabilities: [ffi, raw_ptr])
+fn _spl_win_heap_alloc(size: i64) -> i64:
+    if size < 1 or size > 4294967295:
+        return 0
+    val heap = GetProcessHeap()
+    if heap == 0u32:
+        return 0
+    HeapAlloc(heap, 8u32, size as u32) as i64
+
+@unsafe(reason: "target-width Win32 process heap release", capabilities: [ffi, raw_ptr])
+fn _spl_win_heap_free(allocation: i64):
+    if allocation > 0:
+        val heap = GetProcessHeap()
+        if heap != 0u32:
+            HeapFree(heap, 0u32, allocation as u32)
+
+@unsafe(reason: "target-width little-endian Win32 pointer load", capabilities: [ffi, raw_ptr])
+fn _spl_win_load_pointer(address: i64) -> i64:
+    var value = 0
+    var byte = 0
+    while byte < 4:
+        value = value | (spl_load_u8(address, byte) << (byte * 8))
+        byte = byte + 1
+    value
+
+@unsafe(reason: "target-width little-endian Win32 pointer store", capabilities: [ffi, raw_ptr])
+fn _spl_win_store_pointer(address: i64, value: i64):
+    var byte = 0
+    while byte < 4:
+        spl_store_u8(address, byte, (value >> (byte * 8)) & 255)
+        byte = byte + 1
+@else:
+fn _spl_win_pointer_bytes() -> i64:
+    8
+
+@unsafe(reason: "target-width Win64 command-line pointer result", capabilities: [ffi, raw_ptr])
+fn _spl_win_command_line_ptr() -> i64:
+    GetCommandLineA()
+
+@unsafe(reason: "target-width Win64 process heap allocation with zero initialization", capabilities: [ffi, raw_ptr])
+fn _spl_win_heap_alloc(size: i64) -> i64:
+    if size < 1:
+        return 0
+    val heap = GetProcessHeap()
+    if heap == 0:
+        return 0
+    HeapAlloc(heap, 8u32, size as u64)
+
+@unsafe(reason: "target-width Win64 process heap release", capabilities: [ffi, raw_ptr])
+fn _spl_win_heap_free(allocation: i64):
+    if allocation > 0:
+        val heap = GetProcessHeap()
+        if heap != 0:
+            HeapFree(heap, 0u32, allocation)
+
+@unsafe(reason: "target-width Win64 pointer load", capabilities: [ffi, raw_ptr])
+fn _spl_win_load_pointer(address: i64) -> i64:
+    spl_load_i64(address, 0)
+
+@unsafe(reason: "target-width Win64 pointer store", capabilities: [ffi, raw_ptr])
+fn _spl_win_store_pointer(address: i64, value: i64):
+    spl_store_i64(address, 0, value)
+@end
+
+@export(C)
+pub fn spl_win_cstr_to_text_v1(cstr_ptr: i64) -> text:
+    if cstr_ptr <= 0:
+        return unsafe(capabilities: [ffi, raw_ptr]): rt_string_new(0, 0)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        var length = 0
+        while spl_load_u8(cstr_ptr, length) != 0:
+            length = length + 1
+        rt_string_new(cstr_ptr, length)
+
+@unsafe(reason: "copy one Simple UTF-8 argument into a NUL-terminated process heap allocation", capabilities: [ffi, raw_ptr])
+fn _spl_win_copy_argument(value: text) -> i64:
+    val length = value.byte_len()
+    if length < 0 or length > 1048576:
+        return 0
+    val copied = _spl_win_heap_alloc(length + 1)
+    if copied <= 0:
+        return 0
+    var index = 0
+    while index < length:
+        val byte = value.byte_at(index)
+        if byte == 0:
+            _spl_win_heap_free(copied)
+            return 0
+        spl_store_u8(copied, index, byte)
+        index = index + 1
+    spl_store_u8(copied, length, 0)
+    copied
+
+@unsafe(reason: "release a partially constructed target-width argv and its owned strings", capabilities: [ffi, raw_ptr])
+fn _spl_win_free_argv(argv: i64, count: i64):
+    val pointer_bytes = _spl_win_pointer_bytes()
+    var index = 0
+    while index < count:
+        _spl_win_heap_free(_spl_win_load_pointer(argv + (index * pointer_bytes)))
+        index = index + 1
+    _spl_win_heap_free(argv)
+
+@export(C)
+pub fn spl_win_argv_to_ptr_v1(args: [text]) -> i64:
+    val argc = args.len() as i64
+    if argc < 0 or argc > 4096:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val pointer_bytes = _spl_win_pointer_bytes()
+        val argv = _spl_win_heap_alloc((argc + 1) * pointer_bytes)
+        if argv <= 0:
+            return 0
+        var index = 0
+        while index < argc:
+            val copied = _spl_win_copy_argument(args[index])
+            if copied <= 0:
+                _spl_win_free_argv(argv, index)
+                return 0
+            _spl_win_store_pointer(argv + (index * pointer_bytes), copied)
+            index = index + 1
+        _spl_win_store_pointer(argv + (argc * pointer_bytes), 0)
+        argv
 
 pub fn parse_windows_command_line_v1(cmdline: text) -> [text]:
     """Parse a Windows command line into arguments.
@@ -85,18 +250,21 @@ pub fn parse_windows_command_line_v1(cmdline: text) -> [text]:
 @export(C)
 pub fn __spl_start_win():
     unsafe(capabilities: [ffi, raw_ptr]):
-        val cmdline_ptr = GetCommandLineA()
+        spl_thread_init()
+        val cmdline_ptr = _spl_win_command_line_ptr()
         val cmdline = spl_win_cstr_to_text_v1(cmdline_ptr)
         val args = parse_windows_command_line_v1(cmdline)
         val argv_ptr = spl_win_argv_to_ptr_v1(args)
+        if argv_ptr <= 0:
+            __spl_exit(1)
         val argc = args.len() as i64
-        __spl_start(argc, argv_ptr, 0, 0, 0, 0, 0)
+        __spl_start_after_thread_init(argc, argv_ptr, 0, 0, 0, 0, 0)
 
 @export(C)
 @noreturn
 pub fn __spl_exit(status: i64):
-    val code = status as i32
+    val code = status as u32
     unsafe(capabilities: [ffi]):
         ExitProcess(code)
 
-export parse_windows_command_line_v1, __spl_start_win, __spl_exit
+export parse_windows_command_line_v1, spl_win_cstr_to_text_v1, spl_win_argv_to_ptr_v1, __spl_start_win, __spl_exit
