@@ -145,7 +145,7 @@ compute() {
         return r1 ? RU[r1] : ""
     }
     function try_base(b, c, n,   k, j, cand) {
-        for (k = n; k >= 1; k--) {
+        for (k = n; k >= (EXACT ? n : 1); k--) {
             cand = b
             for (j = 1; j <= k; j++) cand = cand (cand == "" ? "" : "/") c[j]
             if ((cand "/__init__.spl") in F) return cand "/__init__"
@@ -239,12 +239,28 @@ compute() {
         }
         # Search order of 99.loader resolution.spl resolve(): the importer
         # directory (path as written), then src/lib, then the tiers in
-        # TIER_PRECEDENCE, then the other tiers.
+        # TIER_PRECEDENCE, then the other tiers. The loader walks the whole
+        # path inside one base and has no prefix fallback (resolve_from_base),
+        # so a base that holds the full path wins over an earlier base that
+        # holds only a prefix of it: the full-length pass over every base
+        # runs first, the shortening pass (trailing symbol segments) second.
+        # `use src.<x>...` with x != lib names a tree outside src/lib (the
+        # loader binds it from the project root, never by tier search): it
+        # is an upward import, not an edge to <tier>/src/__init__.
         if (d > 0) target = try_base(dirname_of(rel, d - 1), c, n)
+        else if (nraw > 1 && raw[1] == "src" && raw[2] != "lib") {
+            print rel "\t" mod "\t" lno > (OUT "/up")
+            nup++
+            target = ""
+        }
         else {
-            target = try_base(dirname_of(rel, 0), raw, nraw)
-            if (target == "") target = try_base("", c, n)
-            for (t = 1; target == "" && t <= NT; t++) target = try_base(TL[t], c, n)
+            for (EXACT = 1; EXACT >= 0; EXACT--) {
+                target = try_base(dirname_of(rel, 0), raw, nraw)
+                if (target == "") target = try_base("", c, n)
+                for (t = 1; target == "" && t <= NT; t++) target = try_base(TL[t], c, n)
+                if (target != "") break
+            }
+            EXACT = 0
         }
         if (target == "") { nunres++; print rel "\t" mod "\t" lno > (OUT "/unres"); next }
         nres++
@@ -476,6 +492,27 @@ EOF
     st_form importer-dir-first 'use high.h\n' 0 "$_none"
     st_form tier-precedence 'use std.dup.d\n' 0 "$_none"
     st_form no-mod-spl-candidate 'use high.m2\n' 0 "$_none"
+
+    # A later tier that holds the FULL module path wins over an earlier tier
+    # that holds only a prefix of it (`use std.io.types.{IoError}` binds
+    # common/io/types, not nogc_async_mut/io/__init__). Prefix-first resolution
+    # sees a low -> low import here and passes.
+    _g="$tmp/fx_exact"; cp -R "$_f" "$_g"
+    mkdir -p "$_g/src/lib/nogc_async_mut/pre" "$_g/src/lib/common/pre"
+    printf 'fn p():\n    pass\n' > "$_g/src/lib/nogc_async_mut/pre/__init__.spl"
+    printf 'fn y():\n    pass\n' > "$_g/src/lib/common/pre/y.spl"
+    printf 'dirfile common pre =y high\ndir any pre low\n' >> "$_g/map.txt"
+    printf 'use std.pre.y.{A}\n' > "$_g/src/lib/common/low/form.spl"
+    st_case full-path-beats-earlier-tier-prefix 1 "$_one" "$_g"
+
+    # `use src.<not lib>...` names a tree outside src/lib: an upward import,
+    # never an edge to <tier>/src/__init__ (which a tier prefix search finds).
+    _g="$tmp/fx_srcout"; cp -R "$_f" "$_g"
+    mkdir -p "$_g/src/lib/nogc_async_mut/src"
+    printf 'fn s():\n    pass\n' > "$_g/src/lib/nogc_async_mut/src/__init__.spl"
+    printf 'dir any src high\n' >> "$_g/map.txt"
+    printf 'use src.os.crypto.sha256.{A}\n' > "$_g/src/lib/common/low/form.spl"
+    st_case src-outside-lib-is-upward 1 "new back edges 0, new upward 1" "$_g"
 
     _g="$tmp/fx_unreadable"; cp -R "$_f" "$_g"
     chmod 000 "$_g/src/lib/common/high/sib.spl"

@@ -3,9 +3,12 @@
 # raw descriptor crosses this module's boundary (milestone_0021 PR2).
 # Adopt-empty half of the helper action directory (DESIGN milestone_0021 3.4 step 4, r7 X-01, r8 Y-01, r9 Z-01..Z-05).
 # SOURCE_AUTHORED_NOT_RUN. Pure Simple over LANDED libc externs only (imported, never redeclared): no new rt_* symbol.
-# dir_entry_ops is cross-platform and declares only rt_*, so its EEXIST branch calls this file.
+# The create half (dir_create_private_exclusive_v1, below) creates through the cross-platform
+# dir_entry_ops owner and adopts here on EEXIST; it lived in nogc_sync_mut/io/dir_entry_ops until 2026-12-11
+# (lib-split stage 1: the io-sffi facade no longer imports this host-adapters owner).
 # One no-follow descriptor carries every check, so the directory observed is the one enumerated (no path re-open).
 use std.common.contracts.container.linux_fresh_probe_cohort_data_v3.linux_fresh_probe_native_security_v3
+use std.nogc_async_mut.io.dir_entry_ops.directory_create_mode
 @when(os="linux"):
 use std.nogc_sync_mut.io.retained_file_abi.{openat, statx, geteuid, close, malloc, free}
 use std.nogc_sync_mut.io.host_identity_store_abi_v1.__errno_location
@@ -114,4 +117,20 @@ fn linux_helper_root_adopt_fd_v1(name: i64, empty: i64, buffer: i64, flags: i32)
     Err("machine-fresh-helper-root-arch-unsupported")
     @end
 
-export linux_helper_root_adopt_v1, linux_helper_root_refusal_v1
+# Helper action directory of one fresh-workload begin (milestone_0021 3.4 step 4, r7 X-01): CREATE-OR-ADOPT-EMPTY.
+# An exclusive-only create would poison a fixed action name after an idle, retryable begin refusal, so EEXIST adopts
+# the directory only when it is provably unused: empty, euid-owned and exactly 040700 on one no-follow descriptor.
+# A used root always holds broker.claim, so it stays refused and cleanup authority is never shadowed. The final
+# component only; the parent must already exist (the pinned run root).
+pub fn dir_create_private_exclusive_v1(path: text) -> Result<(), text>:
+    if path == "" or not path.starts_with("/") or path.contains("\u{0}"): return Err("machine-fresh-helper-root-path")
+    val made = directory_create_mode(path, 0o700)
+    if made == 0: return Ok(())
+    # -17 = EEXIST (the dir_entry_ops convention).
+    if made != -17: return Err(linux_helper_root_refusal_v1())
+    var adopted: Result<(), text> = Err(linux_helper_root_refusal_v1())
+    unsafe(capabilities: [ffi, raw_ptr]):
+        adopted = linux_helper_root_adopt_v1(path)
+    adopted
+
+export linux_helper_root_adopt_v1, linux_helper_root_refusal_v1, dir_create_private_exclusive_v1
