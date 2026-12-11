@@ -2078,6 +2078,7 @@ impl Lowerer {
                             let slot = format!("argument {} of `{bare_owner}.{method}`", i + 1);
                             if declared_here {
                                 self.reject_callable_for_enum_slot(*pty, arg, &slot)?;
+                                self.reject_out_of_range_literal(*pty, arg, &slot)?;
                             }
                             // Float-into-int needs only a primitive slot type,
                             // so it also holds for an imported owner.
