@@ -211,3 +211,9 @@ Follow-up hardening on top of the 42/80 record landings (no new tracker IDs clai
 | ID | Disposition | Evidence |
 |---|---|---|
 | `jit_error_paths_followups_2026-12-03` (P2) | Closed as `fixed` (all 15 items already resolved on `release/1.0.0` by PRs #13970, #14010, #14018, #14043, #14055, #14102 + item 5 Stage-3 check; header text saying items 1 and 13–14 stayed open was stale) | New `test/01_unit/compiler/jit_parity/jit_error_paths_followups_spec.spl` 4/4 PASS on interpreter + strict Cranelift JIT (Windows x86-64), `jit_error_paths_repro_spec.spl` 1/1, `jit_error_paths_prevention_spec.spl` 2/2; `check-bug-status-consistency.shs` PASS (3148 docs); sealed shard `doc/08_tracking/bug/db/jit_error_paths_followups_2026-12-03.sdn` |
+
+### Reconciled register summary (at `0544e3041d9`, after PR #16250)
+
+Counted directly from `doc/08_tracking/bug/{bug_db.sdn,db/*.sdn}` and `doc/08_tracking/todo/todo_db.sdn` across all 80 planned IDs:
+- **Resolved / verification-pending: 47 of 80** — P2 bugs 25/33 (1 `closed`, 1 `fixed`, 23 `verification_pending`), P3 bugs 14/29 (2 `closed`, 12 `verification_pending`), P3 TODOs 8/18 (7 `closed` in `todo_db.sdn`, `#1125` closed and pruned). **42** were landed by this plan's lanes (26 merged PRs: 24 for Batches 1–6 + regression sweep #16245 + JIT follow-up closure #16250, plus 1 newly filed P2 `seed_interp_mixed_int_float_equality_false_2026-12-11` fixed); **5** were resolved by concurrent lanes on `release/1.0.0` (3 P3 parser rulings, TODOs `#1134`/`#1135`).
+- **Remaining open: 33** — 8 P2 bugs, 15 P3 bugs, 10 P3 TODOs, all in the four external/decision-gated categories listed above (LLVM/`llvm-config` or Stage-3/4 bootstrap host, owner semantics/ABI rulings, repo-wide codemods/migrations, or unimplemented features requiring user requirement selection).
