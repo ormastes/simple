@@ -169,3 +169,27 @@ tracker change lands; the original release baseline remains authoritative.
 The other inspected records (stale 148-spec cluster, FPGA tracker, library
 import census and board Vulkan independence) retain live obligations and
 must not be retired on their titles alone.
+
+## Release queue refresh — 8ac7f4678e47
+
+The [refreshed SDN register](unresolved_todo_bug_register_refresh_2026-12-11.sdn)
+pins `8ac7f4678e47cbf39f936863a10c5d6cf2729627` and retains all 53 exact host
+links. Canonical shard overlay and unique valid-ID recount show TODO #462
+closed upstream, four P2 numeric/compiler bugs moved from open to fixing,
+and no added or removed IDs. Those four claims must stay with their owners.
+
+| Queue | TODO | Bug |
+|---|---:|---:|
+| Existing work | 32 | 8 |
+| Closure review | 0 | 2 |
+| Open triage | 89 | 269 |
+| Host-specific | 53 | 0 |
+| Verification | 0 | 634 |
+| Blocked/deferred | 255 | 13 |
+
+Upstream total: 429 TODOs + 926 bugs = 1,355 unresolved. Candidate ARM64
+retirement would reduce that total to 1,354 (925 bugs), pending landing.
+See the [21-record verification review](unresolved_todo_bug_verification_review_2026-12-11.md)
+for evidence-backed hold dispositions and artifact-specific resume gates.
+No active owner was replaced and no historical test receipt was inflated
+into release acceptance.
