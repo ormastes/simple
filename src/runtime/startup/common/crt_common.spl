@@ -9,12 +9,48 @@
 
 @unsafe(reason: "platform CRT thread initialization boundary before constructors", capabilities: [ffi])
 extern fn spl_thread_init()
+@when(arch="x86"):
+@unsafe(reason: "32-bit C CRT argument initialization boundary before main", capabilities: [ffi])
+extern fn spl_init_args(argc: i32, argv: u32)
+@unsafe(reason: "32-bit C application entry point invoked by CRT after init_array", capabilities: [ffi])
+extern fn main(argc: i32, argv: u32) -> i32
+@else:
 @unsafe(reason: "platform CRT argument initialization boundary before main", capabilities: [ffi])
 extern fn spl_init_args(argc: i64, argv: i64)
-@unsafe(reason: "platform CRT terminal exit syscall wrapper", capabilities: [ffi])
-extern fn __spl_exit(status: i64)
 @unsafe(reason: "application entry point invoked by CRT after init_array", capabilities: [ffi])
 extern fn main(argc: i64, argv: i64) -> i64
+@end
+@unsafe(reason: "platform CRT terminal exit syscall wrapper", capabilities: [ffi])
+extern fn __spl_exit(status: i64)
+
+@when(os="linux" or os="freebsd"):
+@unsafe(reason: "ELF init_array start linker address", capabilities: [ffi, raw_ptr])
+extern fn __spl_init_array_start_address_v1() -> i64
+@unsafe(reason: "ELF init_array end linker address", capabilities: [ffi, raw_ptr])
+extern fn __spl_init_array_end_address_v1() -> i64
+@unsafe(reason: "ELF fini_array start linker address", capabilities: [ffi, raw_ptr])
+extern fn __spl_fini_array_start_address_v1() -> i64
+@unsafe(reason: "ELF fini_array end linker address", capabilities: [ffi, raw_ptr])
+extern fn __spl_fini_array_end_address_v1() -> i64
+
+fn _spl_hosted_init_array_start() -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): __spl_init_array_start_address_v1()
+fn _spl_hosted_init_array_end() -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): __spl_init_array_end_address_v1()
+fn _spl_hosted_fini_array_start() -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): __spl_fini_array_start_address_v1()
+fn _spl_hosted_fini_array_end() -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): __spl_fini_array_end_address_v1()
+@else:
+fn _spl_hosted_init_array_start() -> i64:
+    0
+fn _spl_hosted_init_array_end() -> i64:
+    0
+fn _spl_hosted_fini_array_start() -> i64:
+    0
+fn _spl_hosted_fini_array_end() -> i64:
+    0
+@end
 
 @unsafe(reason: "compiler-owned raw pointer word load", capabilities: [ffi, raw_ptr])
 extern fn spl_load_i64(base: i64, offset: i64) -> i64
@@ -203,14 +239,26 @@ pub fn spl_crt_run_array_v1(start_addr: i64, end_addr: i64, reverse: bool):
                     spl_call_void0_v1(fn_ptr)
                 address = address + pointer_bytes
 
+@when(arch="x86"):
+fn _spl_crt_init_args(argc: i64, argv: i64):
+    unsafe(capabilities: [ffi]): spl_init_args(argc as i32, argv as u32)
+fn _spl_crt_main(argc: i64, argv: i64) -> i64:
+    unsafe(capabilities: [ffi]): main(argc as i32, argv as u32) as i64
+@else:
+fn _spl_crt_init_args(argc: i64, argv: i64):
+    unsafe(capabilities: [ffi]): spl_init_args(argc, argv)
+fn _spl_crt_main(argc: i64, argv: i64) -> i64:
+    unsafe(capabilities: [ffi]): main(argc, argv)
+@end
+
 @export(C)
 pub fn __spl_start_after_thread_init(argc: i64, argv: i64, envp: i64, init_start: i64, init_end: i64, fini_start: i64, fini_end: i64):
     val _unused_envp = envp
     unsafe(capabilities: [ffi, raw_ptr]):
         if init_end > init_start:
             spl_crt_run_array_v1(init_start, init_end, false)
-        spl_init_args(argc, argv)
-        val status = main(argc, argv)
+        _spl_crt_init_args(argc, argv)
+        val status = _spl_crt_main(argc, argv)
         if fini_end > fini_start:
             spl_crt_run_array_v1(fini_start, fini_end, true)
         __spl_exit(status)
@@ -221,8 +269,21 @@ pub fn __spl_start_with_arrays(argc: i64, argv: i64, envp: i64, init_start: i64,
         spl_thread_init()
     __spl_start_after_thread_init(argc, argv, envp, init_start, init_end, fini_start, fini_end)
 
+@when(arch="x86"):
+@export(C)
+pub fn __spl_start(argc: i32, argv: u32, envp: u32):
+    val raw_argc = argc as i64
+    val raw_argv = argv as i64
+    val raw_envp = envp as i64
+    __spl_start_with_arrays(raw_argc, raw_argv, raw_envp,
+        _spl_hosted_init_array_start(), _spl_hosted_init_array_end(),
+        _spl_hosted_fini_array_start(), _spl_hosted_fini_array_end())
+@else:
 @export(C)
 pub fn __spl_start(argc: i64, argv: i64, envp: i64):
-    __spl_start_with_arrays(argc, argv, envp, 0, 0, 0, 0)
+    __spl_start_with_arrays(argc, argv, envp,
+        _spl_hosted_init_array_start(), _spl_hosted_init_array_end(),
+        _spl_hosted_fini_array_start(), _spl_hosted_fini_array_end())
+@end
 
 export CrtLifecycleTraceV1, verify_hosted_crt_order_v1, __spl_zero_bss, spl_crt_zero_range_v1, spl_crt_run_array_v1, __spl_start_after_thread_init, __spl_start_with_arrays, __spl_start
