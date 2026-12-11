@@ -18,7 +18,8 @@
 #   file_list  the defining file is named in a C source list only under a
 #              target condition that is false for this target.
 # and it is ACTIONABLE: referenced from .spl (call or extern declaration), with
-# no Rust `extern "C"` definition and no pure-Simple `fn` of that name.
+# no Rust `extern "C"` definition in the seed or hosted runtime sources and no
+# pure-Simple `fn` of that name. A Rust match is potential provider evidence.
 # Excluded symbols that are not actionable are reported as
 # `target_excluded_not_actionable`; they never enter a baseline.
 #
@@ -218,19 +219,22 @@ census_target_scan() {
     [ -s "$ct_w/one-list.tsv" ] || { echo "ERROR — nothing was checked: C source list $ct_list names no .c file; the list model is broken." >&2; return 2; }
     cat "$ct_w/one-list.tsv" >> "$ct_w/lists.tsv"
   done
+  [ -r "$ct_root/src/runtime/hosted/lib.rs" ] || { echo "ERROR — nothing was checked: hosted Rust runtime sources are missing" >&2; return 2; }
   ( cd "$ct_root" && { grep -rhoE --include='*.spl' '\brt_[A-Za-z0-9_]+[[:space:]]*\(' src 2>/dev/null || true; } ) \
     | grep -oE 'rt_[A-Za-z0-9_]+' | LC_ALL=C sort -u > "$ct_w/ref.txt" || true
   ( cd "$ct_root" && { grep -rhoE --include='*.spl' '\bextern[[:space:]]+(unsafe[[:space:]]+)?fn[[:space:]]+rt_[A-Za-z0-9_]+' src 2>/dev/null || true; } ) \
     | grep -oE 'rt_[A-Za-z0-9_]+' | LC_ALL=C sort -u >> "$ct_w/ref.txt" || true
+  [ -s "$ct_w/ref.txt" ] || { echo "ERROR — nothing was checked: no Simple runtime references found" >&2; return 2; }
   ( cd "$ct_root" && { grep -rhoE --include='*.spl' '^[[:space:]]*(pub[[:space:]]+)?fn[[:space:]]+rt_[A-Za-z0-9_]+' src 2>/dev/null || true; } ) \
     | grep -oE 'rt_[A-Za-z0-9_]+' | LC_ALL=C sort -u > "$ct_w/splfn.txt" || true
-  if [ -d "$ct_root/src/compiler_rust" ]; then
-    ( cd "$ct_root" && { grep -rhoE --include='*.rs' --exclude-dir=vendor --exclude-dir=target \
-        '(pub[[:space:]]+(unsafe[[:space:]]+)?extern[[:space:]]+"C"[[:space:]]+fn|#\[no_mangle\][[:space:]]*pub[[:space:]]+fn)[[:space:]]+rt_[A-Za-z0-9_]+' \
-        src/compiler_rust 2>/dev/null || true; } ) | grep -oE 'rt_[A-Za-z0-9_]+$' | LC_ALL=C sort -u > "$ct_w/rsdef.txt" || true
-  else
-    : > "$ct_w/rsdef.txt"
-  fi
+  ( cd "$ct_root" || exit 2
+    ct_rust_definition='(pub[[:space:]]+(unsafe[[:space:]]+)?extern[[:space:]]+"C"[[:space:]]+fn|#\[no_mangle\][[:space:]]*pub[[:space:]]+fn)[[:space:]]+rt_[A-Za-z0-9_]+'
+    grep -rhoE --include='*.rs' --exclude-dir=vendor --exclude-dir=target \
+      "$ct_rust_definition" src/compiler_rust 2>/dev/null || true
+    # The hosted crate declares its runtime modules here. Cargo examples and
+    # build outputs cannot supply symbols to the hosted runtime archive.
+    grep -hoE "$ct_rust_definition" src/runtime/hosted/*.rs 2>/dev/null || true
+  ) | grep -oE 'rt_[A-Za-z0-9_]+$' | LC_ALL=C sort -u > "$ct_w/rsdef.txt" || return 2
   awk -F'\t' -v OFS='\t' '
     function better(a,b){ if(a==1||b==1) return 1; if(a==-1||b==-1) return -1; return 0 }
     FILENAME==ARGV[1] { ls[$1]=($1 in ls)?better(ls[$1],$2+0):$2+0; next }
@@ -276,7 +280,7 @@ census_target_main() { # $1 = repo root, $2 = triple, $3 = out
 # Fixture tree: every symbol is named for the verdict it must get.
 census_target_selftest() {
   cs=$(mktemp -d) || return 2
-  mkdir -p "$cs/src/runtime/vendor" "$cs/src/lists" "$cs/src/app" "$cs/src/compiler_rust/rt"
+  mkdir -p "$cs/src/runtime/vendor" "$cs/src/runtime/hosted/examples" "$cs/src/lists" "$cs/src/app" "$cs/src/compiler_rust/rt"
   cat > "$cs/src/runtime/gated.c" <<'EOF'
 #if !defined(_WIN32)
 int rt_fx_posix_only(void) { return 1; }
@@ -303,6 +307,7 @@ int rt_fx_after_string_glob(void) { return 0; }
 int rt_fx_after_string_glob_tail(void) { return 5; }
 EOF
   echo 'int rt_fx_file_excluded_on_windows(void) { return 6; }' > "$cs/src/runtime/hosted_fixture.c"
+  echo 'int rt_fx_hosted_rust_backed(void) { return 6; }' >> "$cs/src/runtime/hosted_fixture.c"
   echo 'int rt_fx_linux_block_only(void) { return 7; }' > "$cs/src/runtime/linux_block.c"
   echo 'int rt_fx_unlisted_file(void) { return 8; }' > "$cs/src/runtime/unlisted.c"
   echo 'int rt_fx_vendored(void) { return 9; }' > "$cs/src/runtime/vendor/v.c"
@@ -340,6 +345,7 @@ EOF
   cat > "$cs/src/app/use.spl" <<'EOF'
 extern fn rt_fx_posix_only() -> i64
 extern fn rt_fx_file_excluded_on_windows() -> i64
+extern fn rt_fx_hosted_rust_backed() -> i64
 fn rt_fx_posix_only_simple_fn() -> i64:
     1
 fn main():
@@ -358,6 +364,9 @@ fn main():
     rt_fx_after_string_glob_tail()
 EOF
   echo 'pub extern "C" fn rt_fx_posix_only_rust_backed() -> i64 { 1 }' > "$cs/src/compiler_rust/rt/lib.rs"
+  echo 'pub mod win32;' > "$cs/src/runtime/hosted/lib.rs"
+  echo 'pub unsafe extern "C" fn rt_fx_hosted_rust_backed() -> i64 { 1 }' > "$cs/src/runtime/hosted/win32.rs"
+  echo 'pub unsafe extern "C" fn rt_fx_file_excluded_on_windows() -> i64 { 1 }' > "$cs/src/runtime/hosted/examples/fixture.rs"
   CENSUS_TARGET_LISTS="src/lists/build.rs
 src/lists/tools.rs
 src/lists/flat.spl"
@@ -378,7 +387,7 @@ src/lists/flat.spl"
     "rt_fx_file_excluded_on_windows:file_list rt_fx_linux_block_only:file_list rt_fx_linux_only:gate rt_fx_posix_only:gate"
   # 3: excluded but unreferenced / Rust-backed / shadowed by a Simple fn.
   cs_expect windows target_excluded_not_actionable \
-    "rt_fx_posix_only_rust_backed:gate:rust_definition rt_fx_posix_only_simple_fn:gate:simple_fn rt_fx_posix_only_unreferenced:gate:unreferenced"
+    "rt_fx_hosted_rust_backed:file_list:rust_definition rt_fx_posix_only_rust_backed:gate:rust_definition rt_fx_posix_only_simple_fn:gate:simple_fn rt_fx_posix_only_unreferenced:gate:unreferenced"
   # 4: the same tree under a Linux model excludes none of them.
   cs_expect linux c_source_target_excluded ""
   cs_expect linux target_excluded_not_actionable ""
