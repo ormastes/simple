@@ -16,7 +16,7 @@ use compiler.frontend.core.representation_declarations_v1.{representation_declar
 
 use compiler.core.tokens.{tok_kind_name, keyword_lookup}
 use compiler.core.tokens.{TOK_INT_LIT, TOK_STRING_LIT}
-use compiler.core.tokens.{TOK_IDENT}
+use compiler.core.tokens.{TOK_IDENT, TOK_KW_CONST}
 use compiler.core.tokens.{TOK_KW_FN, TOK_KW_VAL, TOK_KW_VAR}
 use compiler.core.tokens.{TOK_KW_IF, TOK_KW_FOR, TOK_KW_WHILE}
 use compiler.core.tokens.{TOK_KW_STRUCT, TOK_KW_ENUM}
@@ -51,7 +51,7 @@ use compiler.core.ast.{DECL_FN, DECL_EXTERN_FN, DECL_STRUCT, DECL_USE, DECL_EXPO
 use compiler.core.ast.{DECL_VAL, DECL_VAR, DECL_ENUM, DECL_LAZY_VAL}
 use compiler.core.ast.{DECL_CE, decl_ce_block}
 use compiler.core.ast.{decl_fn, decl_extern_fn, decl_struct_def}
-use compiler.core.ast.{decl_set_is_value_type, decl_set_type_params, decl_set_type_param_constraints}
+use compiler.core.ast.{decl_set_is_value_type, decl_set_type_params, decl_set_type_param_constraints, TYPE_PARAM_CONST_MARKER}
 use compiler.core.ast.{decl_set_param_defaults, decl_encode_assoc_type_entry, decl_set_assoc_types}
 use compiler.core.ast.{decl_val_binding, decl_lazy_val_binding, decl_var_binding}
 use compiler.core.ast.{decl_use_import, decl_export_names, decl_enum_def, decl_set_lazy}
@@ -443,6 +443,33 @@ fn parse_type_params_with_trait_bounds() -> ([text], [[text]]):
             if par_kind_get() != 160:
                 break
             parser_advance()
+
+        # Const generic parameter: `const N: usize` (the Rust seed's
+        # GenericParam::Const, parser_helpers.rs). The name joins type_params;
+        # its row carries ONE "#const:<type text>" marker entry (as defaults
+        # carry "=<type text>") -- never a trait bound. No bound or default.
+        if par_kind_get() == TOK_KW_CONST:
+            parser_advance()
+            if par_kind_get() != 6:
+                parser_error("expected const parameter name after 'const'")
+                break
+            val const_name = par_text_get()
+            parser_advance()
+            if par_kind_get() != 161:
+                parser_error("expected ':' and a type after const parameter name")
+                break
+            parser_advance()
+            val const_type_start = lex_token_start_get()
+            parser_parse_type()
+            val const_type_text = lex_source_slice(const_type_start, lex_token_start_get()).trim()
+            if const_type_text == "":
+                parser_error("expected type after ':' in const parameter")
+                break
+            # Name and row are pushed together: every reader indexes the
+            # rows by type-param position.
+            type_params.push(const_name)
+            trait_rows.push([TYPE_PARAM_CONST_MARKER + const_type_text])
+            continue
 
         if par_kind_get() != 6:
             if pi == 0:
