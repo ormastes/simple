@@ -1,0 +1,226 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# `val` vs `var` array-literal binding type parity
+
+Regression coverage for
+`doc/08_tracking/bug/val_array_literal_binding_any_2026-12-08.md`.
+
+`parse_val_decl_stmt` (plus `lazy val` and walrus `:=`) used to call
+`infer_expr_type_from_parse`, which returned `TYPE_ARRAY_ANY` for array
+literals. `_FlatAstBridge/convert_nodes.spl` converted that tag into
+`[__any]`, so HIR's `StmtKind.Val` arm treated the unannotated `val` as an
+explicit `[Any]` annotation and MIR emitted `E-MIR-TYPE-Any` (fatal under
+`SIMPLE_SAFETY_PROFILE=critical`), while `parse_var_decl_stmt` left the type
+unannotated (`TYPE_VOID` -> `TypeKind.Infer`) and inferred `[i64]`.
+
+Pinned here:
+1. Flat parser: `val`, `lazy val`, `:=`, and `var` array literals all carry
+   `TYPE_VOID` (unannotated), while a written `: [i64]` keeps `TYPE_ARRAY_I64`.
+2. HIR: `val` keeps `is_mutable == false` (`var` keeps `true`) and both get
+   the same `HirStmtKind.Let` / symbol types.
+3. MIR: under both the default profile and `SIMPLE_SAFETY_PROFILE=critical`,
+   `val` and `var` lower with zero diagnostics and identical MIR local types
+   (`Array(I64, N)` for fixed integer literals).
+4. Negative control: an explicit `val v: [any] = [1]` still trips
+   `E-MIR-TYPE-Any` under `critical`.
+"""
+
+# @tag: unit, compiler, frontend, mir, arrays
+
+use std.spec.{describe, it, expect}
+use std.env.variables.{env_get, env_has, env_set, env_unset}
+use compiler.core.parser.{parse_module, parser_has_errors}
+use compiler.core.ast.{ast_reset, module_get_decls, decl_get_body}
+use compiler.core.ast_stmt.{STMT_VAL_DECL, STMT_VAR_DECL, STMT_LAZY_VAL_DECL, stmt_get_tag, stmt_get_type}
+use compiler.core.types.{TYPE_VOID, TYPE_ARRAY_I64, TYPE_ARRAY_ANY}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_data.*
+
+struct BindingLowering:
+    errors: text
+    let_type: text
+    sym_type: text
+    is_mutable: bool
+    mir_local_types: [text]
+    mir_array_elems: [text]
+    mir_insts: i64
+
+fn hir_type_shape(t: HirType) -> text:
+    match t.kind:
+        case HirTypeKind.Int(bits, signed):
+            return (if signed: "i" else: "u") + bits.to_text()
+        case HirTypeKind.Float(bits): return "f" + bits.to_text()
+        case HirTypeKind.Str: return "text"
+        case HirTypeKind.Bool: return "bool"
+        case HirTypeKind.Array(elem, _): return "[" + hir_type_shape(elem) + "]"
+        case HirTypeKind.Infer(_, _): return "infer"
+        case HirTypeKind.Any: return "any"
+        case HirTypeKind.Error: return "error"
+        case HirTypeKind.Named(sym, _): return "named#" + sym.id.to_text()
+        case _: return "other"
+
+fn flat_first_stmt(src: text) -> (i64, i64):
+    ast_reset()
+    parse_module(src, "testdata/val_array_lit.spl")
+    expect(parser_has_errors()).to_equal(false)
+    val decls = module_get_decls()
+    expect(decls.len()).to_be_greater_than(0)
+    val body_stmts = decl_get_body(decls[0])
+    expect(body_stmts.len()).to_be_greater_than(0)
+    (stmt_get_tag(body_stmts[0]), stmt_get_type(body_stmts[0]))
+
+fn lower_binding(src: text, profile: text) -> BindingLowering:
+    val had_profile = env_has("SIMPLE_SAFETY_PROFILE")
+    val prev_profile = env_get("SIMPLE_SAFETY_PROFILE")
+    expect(env_set("SIMPLE_SAFETY_PROFILE", profile)).to_equal(true)
+
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", log)
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var hir_modules: Dict<text, HirModule> = {}
+    hir_modules["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.prescan_module_struct_names(hir_modules, "app.main")
+    val mir = mir_lowering.lower_module(hir)
+
+    val restored = if had_profile: env_set("SIMPLE_SAFETY_PROFILE", prev_profile) else: env_unset("SIMPLE_SAFETY_PROFILE")
+    expect(restored).to_equal(true)
+
+    var errs = ""
+    for e in lowering.errors:
+        errs = errs + "hir: " + e.message + "\n"
+    for e in mir_lowering.errors:
+        errs = errs + "mir: " + e.message + "\n"
+
+    var let_shape = "none"
+    var sym_shape = "none"
+    var mutable_flag = false
+    for f in hir.functions.values():
+        if f.name != "run" and not f.name.ends_with(".run"):
+            continue
+        for s in f.body.stmts:
+            match s.kind:
+                case HirStmtKind.Let(sym, ty, _):
+                    if let_shape == "none":
+                        let_shape = hir_type_shape(ty)
+                        if val decl = hir.symbols.get_symbol_raw(sym.id):
+                            mutable_flag = decl.is_mutable
+                            if val st = decl.type_:
+                                sym_shape = hir_type_shape(st)
+                            else:
+                                sym_shape = "nil"
+                case _: pass
+
+    var local_types: [text] = []
+    var array_elems: [text] = []
+    var insts = 0
+    for f in mir.functions.values():
+        if f.name != "run" and not f.name.ends_with(".run"):
+            continue
+        for l in f.locals:
+            local_types.push("{l.type_.kind}")
+            match l.type_.kind:
+                case MirTypeKind.Array(elem, _):
+                    array_elems.push("{elem.kind}")
+                case _: pass
+        for b in f.blocks:
+            insts = insts + b.instructions.len()
+
+    BindingLowering(
+        errors: errs,
+        let_type: let_shape,
+        sym_type: sym_shape,
+        is_mutable: mutable_flag,
+        mir_local_types: local_types,
+        mir_array_elems: array_elems,
+        mir_insts: insts
+    )
+
+fn expect_val_var_parity(prelude: text, decl_line: text, tail_lines: [text]):
+    var src = prelude + "\nfn run() -> i64:\n"
+    for l in [decl_line] + tail_lines:
+        src = src + "    " + l + "\n"
+    for profile in ["", "critical"]:
+        val v = lower_binding(src.replace("$KIND", "val"), profile)
+        val m = lower_binding(src.replace("$KIND", "var"), profile)
+        expect(v.errors).to_equal("")
+        expect(m.errors).to_equal("")
+        expect(v.is_mutable).to_equal(false)
+        expect(m.is_mutable).to_equal(true)
+        expect(v.let_type).to_equal(m.let_type)
+        expect(v.sym_type).to_equal(m.sym_type)
+        expect(v.mir_local_types).to_equal(m.mir_local_types)
+        expect(v.mir_array_elems).to_equal(m.mir_array_elems)
+        expect(v.mir_insts).to_equal(m.mir_insts)
+
+describe "val array literal binding type parity":
+    it "flat parser leaves val, lazy val, walrus and var array literals unannotated":
+        for kw in ["val", "var"]:
+            for lit in ["[1]", "[1, 2, 3]", "[[1], [2]]", "[\"a\", \"b\"]", "[]"]:
+                val row = flat_first_stmt("fn run():\n    " + kw + " v = " + lit + "\n")
+                val expected_tag = if kw == "val": STMT_VAL_DECL else: STMT_VAR_DECL
+                expect(row[0]).to_equal(expected_tag)
+                expect(row[1]).to_equal(TYPE_VOID)
+                expect(row[1] == TYPE_ARRAY_ANY).to_equal(false)
+        val lazy_row = flat_first_stmt("fn run():\n    lazy val v = [1]\n")
+        expect(lazy_row[0]).to_equal(STMT_LAZY_VAL_DECL)
+        expect(lazy_row[1]).to_equal(TYPE_VOID)
+        val walrus_row = flat_first_stmt("fn run():\n    v := [1]\n")
+        expect(walrus_row[0]).to_equal(STMT_VAL_DECL)
+        expect(walrus_row[1]).to_equal(TYPE_VOID)
+
+    it "flat parser preserves explicit array annotations on val and var":
+        for kw in ["val", "var"]:
+            val row = flat_first_stmt("fn run():\n    " + kw + " v: [i64] = [1]\n")
+            expect(row[1]).to_equal(TYPE_ARRAY_I64)
+
+    it "unannotated val v = [1] and var v = [1] both infer [i64] in MIR under default and critical":
+        expect_val_var_parity("", "$KIND v = [1]", ["v.len()"])
+        val v = lower_binding("fn run() -> i64:\n    val v = [1]\n    v.len()\n", "critical")
+        expect(v.mir_array_elems).to_equal(["MirTypeKind::I64", "MirTypeKind::I64"])
+        val m = lower_binding("fn run() -> i64:\n    var v = [1]\n    v.len()\n", "critical")
+        expect(m.mir_array_elems).to_equal(["MirTypeKind::I64", "MirTypeKind::I64"])
+
+    it "unannotated multi-element, nested, text, bool and float array literals stay in parity":
+        expect_val_var_parity("", "$KIND v = [1, 2, 3]", ["v[0] + v.len()"])
+        expect_val_var_parity("", "$KIND v = [[1], [2]]", ["v.len() + v[0].len()"])
+        expect_val_var_parity("", "$KIND v = [\"a\", \"b\"]", ["v.len()"])
+        expect_val_var_parity("", "$KIND v = [true, false]", ["v.len()"])
+        expect_val_var_parity("", "$KIND v = [1.5, 2.5]", ["v.len()"])
+        val texts = lower_binding("fn run() -> i64:\n    val v = [\"a\", \"b\"]\n    v.len()\n", "critical")
+        expect(texts.let_type).to_equal("[text]")
+        expect(texts.sym_type).to_equal("[text]")
+
+    it "unannotated val and var array literals passed to [i64] parameters stay in parity":
+        expect_val_var_parity("fn take(a: [i64]) -> i64:\n    a.len()", "$KIND v = [1]", ["take(v) + v.len()"])
+
+    it "unannotated val and var array literals built from calls, structs and enums stay in parity":
+        expect_val_var_parity("fn mk() -> i64:\n    7", "$KIND v = [mk()]", ["v.len()"])
+        expect_val_var_parity("struct Row:\n    x: i64", "$KIND v = [Row(x: 1)]", ["v.len() + v[0].x"])
+        expect_val_var_parity("enum Kind:\n    V(i64)", "$KIND v = [Kind.V(1)]", ["v.len()"])
+        expect_val_var_parity("struct St:\n    output: [i64]\n    count: i64", "$KIND v = [1]", [
+            "val st = St(output: v, count: 0)",
+            "st.output.len() + v.len()"
+        ])
+
+    it "explicit annotations still match and explicit [any] still trips E-MIR-TYPE-Any under critical":
+        expect_val_var_parity("", "$KIND v: [i64] = [1]", ["v.len()"])
+        expect_val_var_parity("", "$KIND v: [u8] = [1, 2]", ["v.len()"])
+        expect_val_var_parity("", "$KIND v: [f64] = [1, 2]", ["v.len()"])
+        val explicit_any = lower_binding("fn run() -> i64:\n    val v: [any] = [1]\n    v.len()\n", "critical")
+        expect(explicit_any.errors).to_contain("E-MIR-TYPE-Any")
