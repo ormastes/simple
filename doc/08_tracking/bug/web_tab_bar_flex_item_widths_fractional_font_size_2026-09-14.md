@@ -138,6 +138,14 @@ buttons: Chrome gives each width 46.375px and left edges 0, 46.375, 92.75,
 139.125, 185.5, 231.875, 278.25; the assertion checks their snapped widths and
 positions. The previous source produced a 45px `Docs` button.
 
+Review follow-up: LayoutUnit ceiling now prefers `metrics.width_q20`, summing q20
+for word-by-word labels and converting CSS spacing to q20 before the single
+ceil; milli-px remains only the fallback when q20 is unavailable. The regression
+also covers 16px DejaVu Sans Mono `button` (3699/64px), whose 57.798 milli-px
+approximation must not ceil to 3700/64. Test expectations explicitly use the
+geometry API's `boxes.bw` snapped-edge/paint semantics, not the canonical
+differ's separate `Math.round(rect.width)` semantics.
+
 No Simple process or build was run in this lane because local Simple execution
 belongs to another agent. `git diff --check` passes; runtime verification is
 still required, so the bug remains **OPEN** and no fixed/verified result is
