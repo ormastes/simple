@@ -1,0 +1,72 @@
+#!/bin/sh
+# SIMPLE_LIB_UNITS_ACTIVATE=1 must reach the resume Stage 3 worker's env -i
+# child (semantic_library_units.md §6, owner approval 2026-12-11): the resume
+# launcher validates it, hashes it into the Stage 3 args receipt and forwards
+# it on every worker launch; the worker re-validates it and puts it on the
+# transcribed invocation. Unset adds nothing; any value but 1 is refused.
+set -u
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+resume="$root/scripts/bootstrap/resume-stage3-from-admitted.sh"
+worker="$root/scripts/bootstrap/lib/stage3-native-build-worker.sh"
+scratch="$root/scripts/bootstrap/bootstrap-from-scratch.sh"
+tmp=$(mktemp -d) || exit 2
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+failed=0
+checked=0
+
+check() {
+  checked=$((checked + 1))
+  if ! "$@"; then
+    failed=$((failed + 1))
+    echo "FAIL: $*" >&2
+  fi
+}
+
+# The production validation block of each script, run in isolation.
+block() {
+  sed -n '/^ *# Library-unit activation opt-in/,/^ *esac$/p' "$1" >"$2"
+  [ -s "$2" ]
+}
+run_block() { # file var value -> prints the var, exit status of the block
+  ( if [ -n "$3" ]; then SIMPLE_LIB_UNITS_ACTIVATE=$3; export SIMPLE_LIB_UNITS_ACTIVATE
+    else unset SIMPLE_LIB_UNITS_ACTIVATE; fi
+    . "$1" >/dev/null 2>&1 || exit 1
+    eval "printf '%s' \"\${$2}\"" )
+}
+expect_value() { # file var value expected
+  out=$(run_block "$1" "$2" "$3") || return 1
+  [ "$out" = "$4" ]
+}
+expect_refused() { ! run_block "$1" "$2" "$3" >/dev/null; }
+
+check block "$resume" "$tmp/resume.sh"
+check expect_value "$tmp/resume.sh" stage3_lib_units_env 1 SIMPLE_LIB_UNITS_ACTIVATE=1
+check expect_value "$tmp/resume.sh" stage3_lib_units_env "" ""
+check expect_refused "$tmp/resume.sh" stage3_lib_units_env yes
+
+check block "$worker" "$tmp/worker.sh"
+check expect_value "$tmp/worker.sh" lib_units_env 1 SIMPLE_LIB_UNITS_ACTIVATE=1
+check expect_value "$tmp/worker.sh" lib_units_env "" ""
+check expect_refused "$tmp/worker.sh" lib_units_env 0
+
+check block "$scratch" "$tmp/scratch.sh"
+check expect_value "$tmp/scratch.sh" stage3_lib_units_env 1 SIMPLE_LIB_UNITS_ACTIVATE=1
+
+# Resume hashes the word into the args receipt and forwards the raw value on
+# every worker launch (all launch lines, not just one platform branch).
+check grep -q '"SIMPLE_BOOTSTRAP=$stage3_bootstrap_flag" ${stage3_whole_program_env} ${stage3_lib_units_env}' "$resume"
+launches=$(grep -c '"$worker" "$stage3_transcript"' "$resume")
+forwarded=$(grep '"$worker" "$stage3_transcript"' "$resume" | grep -c 'SIMPLE_LIB_UNITS_ACTIVATE="${SIMPLE_LIB_UNITS_ACTIVATE:-}"')
+check [ "$launches" -gt 0 ]
+check [ "$launches" = "$forwarded" ]
+# The worker puts the validated word on the transcribed child invocation.
+check grep -q 'SIMPLE_BOOTSTRAP="${bootstrap_flag}" ${whole_program_env} ${lib_units_env}' "$worker"
+
+if [ "$checked" -eq 0 ]; then
+  echo "ERROR — nothing was checked"; exit 2
+fi
+if [ "$failed" -ne 0 ]; then
+  echo "FAIL — $failed of $checked check(s) failed"; exit 1
+fi
+echo "PASS — $checked check(s): SIMPLE_LIB_UNITS_ACTIVATE=1 reaches the resume Stage 3 worker env"

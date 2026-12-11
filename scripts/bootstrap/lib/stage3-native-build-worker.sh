@@ -235,9 +235,17 @@ case "${SIMPLE_FRONTEND_CACHE:-}" in
   0|1) frontend_cache=$SIMPLE_FRONTEND_CACHE ;;
   *) echo 'stage3 worker: SIMPLE_FRONTEND_CACHE must be unset, 0 or 1' >&2; exit 64 ;;
 esac
+# Library-unit activation opt-in: the launcher forwards the raw value (empty =
+# unset); only 1 is passed on, as the word the args hash recorded.
+lib_units_env=
+case "${SIMPLE_LIB_UNITS_ACTIVATE:-}" in
+  '') ;;
+  1) lib_units_env=SIMPLE_LIB_UNITS_ACTIVATE=1 ;;
+  *) echo 'stage3 worker: SIMPLE_LIB_UNITS_ACTIVATE must be unset or exactly 1' >&2; exit 64 ;;
+esac
 bootstrap_stage3_run_transcribed "$transcript" "$root" "$log" \
   "$worker_home" "$worker_tmp" "$worker_path" RUST_LOG=error LIBRARY_PATH= \
-  SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=absent SIMPLE_BOOTSTRAP="${bootstrap_flag}" ${whole_program_env} ${per_file_env} \
+  SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=absent SIMPLE_BOOTSTRAP="${bootstrap_flag}" ${whole_program_env} ${lib_units_env} ${per_file_env} \
   SIMPLE_ABI_POLICY="$abi_policy" SIMPLE_ABI_ADMISSION_RECEIPT="$abi_receipt" \
   SIMPLE_NO_DEPRECATED_WARNINGS=1 SIMPLE_STAGE3_STREAMING_SURFACES="$stage3_streaming_surfaces" \
   ${mir_interface_hir_env} ${mir_shard_count_env} ${file_worker_batch_env} ${mir_sharding_env} \
