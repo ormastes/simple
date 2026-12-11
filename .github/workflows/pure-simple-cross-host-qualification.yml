@@ -875,6 +875,8 @@ jobs:
             throw "No published RC SPK matched ${{ matrix.spk_pattern }} with bin/simple.exe for ${{ matrix.target_triple }}"
           }
           $specRuntime = $null
+          $specRunner = $null
+          $positionalRunner = $false
           foreach ($candidate in $runtimeCandidates) {
             & $candidate run --help *> $null
             if ($LASTEXITCODE -eq 0) {
@@ -890,23 +892,15 @@ jobs:
             $env:CC_x86_64_pc_windows_msvc = $clangCl
             cargo build --manifest-path src/compiler_rust/Cargo.toml --release --bin simple --features "${{ matrix.seed_features }}"
             if ($LASTEXITCODE -ne 0) { throw "Failed to build the spec runtime with cargo" }
-            $specRuntime = "src/compiler_rust/target/release/simple.exe"
+            $specRunner = "src/compiler_rust/target/release/simple.exe"
+            $positionalRunner = $true
+            $runtimeDir = Join-Path $env:RUNNER_TEMP 'spec-runtime'
+            New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
+            $specRuntime = Join-Path $runtimeDir 'simple.exe'
+            Copy-Item -LiteralPath $specRunner -Destination $specRuntime -Force
           }
-          $toolsTag = 'tools-1.0.0-rc.76.1'
-          $toolsAsset = 'simple-tools-1.0.0-rc.76.1-windows-x86_64-msvc.tar.gz'
-          $toolsDlDir = Join-Path $dlRoot 'tools-dl'
-          $toolsExtDir = Join-Path $dlRoot 'tools-ext'
-          New-Item -ItemType Directory -Force -Path $toolsDlDir, $toolsExtDir | Out-Null
-          & gh release download $toolsTag -R $env:GITHUB_REPOSITORY --pattern $toolsAsset -D $toolsDlDir
-          if ($LASTEXITCODE -ne 0) { throw "Failed to download $toolsAsset from $toolsTag" }
-          & tar.exe -xzf (Join-Path $toolsDlDir $toolsAsset) -C $toolsExtDir
-          if ($LASTEXITCODE -ne 0) { throw "Failed to extract $toolsAsset" }
-          $runnerFile = Get-ChildItem -Path $toolsExtDir -Recurse -File -Filter 'simple_test_runner.exe' |
-            Where-Object { $_.FullName -match '[\\/]bin[\\/]simple_test_runner\.exe$' } |
-            Select-Object -First 1
-          if (-not $runnerFile) { throw "$toolsAsset does not contain bin/simple_test_runner.exe" }
-          $specRunner = $runnerFile.FullName
-          if ([IO.Path]::GetFullPath($specRuntime) -eq [IO.Path]::GetFullPath($specRunner)) {
+          if (-not $specRunner) { $specRunner = $simpleBin }
+          if ($positionalRunner -and [IO.Path]::GetFullPath($specRuntime) -eq [IO.Path]::GetFullPath($specRunner)) {
             throw "Recursive self-invocation: executor and spec runner are identical ($specRuntime)"
           }
           $env:SIMPLE_BINARY = $specRuntime
@@ -925,6 +919,10 @@ jobs:
             'test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl'
           )
           foreach ($spec in $specs) {
-            & $specRunner $spec
+            if ($positionalRunner) {
+              & $specRunner $spec
+            } else {
+              & $specRunner test $spec
+            }
             if ($LASTEXITCODE -ne 0) { throw "Spec failed: $spec (runner=$specRunner, executor=$specRuntime)" }
           }
