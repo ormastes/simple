@@ -210,3 +210,48 @@ kernel ABI/design debt, not codegen).
 ## 2026-11-13 triage (P3 misc-a lane, work/p3-misc-a-20261113)
 
 **LIVE (confirmed)** — ne12: codec still has zero importers; syscall 21 still returns a materialized kernel pointer. Unblock conditions 1-2 now met (symbols defined); guard spec load-blocked by the routed VirtMemManager tri-def — re-run after the OS owner resolves it.
+
+## 2026-12-11 lane I (work/rel100-ss2-lane-i-20261211) — PARTIAL, stays OPEN
+
+`ipc_wire.spl` is no longer zero-importer: `src/os/kernel/ipc/syscall_ipc.spl`
+now imports `ipc_user_range_check` and applies it in the two caller-buffer
+syscalls, 132 (send source range, before `user_copyin_bytes_validated`) and
+133 (receive destination range, replacing the bare `arg1 == 0` test). The page
+walk already refused kernel mappings on the target; the policy now also holds
+when no vmspace is registered, which is what the hosted lane exercises.
+
+Evidence (aarch64 Linux host, Rust seed interpreter `bin/local/simple test`,
+the deployed `bin/simple` is the bootstrap CLI and has no `test` command):
+
+- `test/01_unit/os/kernel/ipc/ipc_owned_syscall_v1_spec.spl`: 10/12 before,
+  14/15 after. "returns EFAULT for an unreadable send buffer" was red with
+  `runtime: rt_volatile_read_u64 requires a positive non-null host address`
+  and is green. Three cases added: kernel-half/straddling/wrapping send
+  buffers, kernel-half and low-page receive buffers (message not consumed),
+  and `ipc_owned_v1_encode` byte-identical to `ipc_wire_encode`.
+  The one remaining red case (`SyscallId.X as u64` reads 0) is the enum-cast
+  defect described above, unchanged.
+- `ipc_wire_transfer_spec.spl` 16/16 (the guard loads again; the
+  VirtMemManager load block noted on 2026-11-11 is gone).
+
+Not done, deliberately:
+
+- Syscall 21 still returns a materialized kernel address. No dest-buffer form
+  was added; the comments in `syscall_shim_ipc.spl` and the handler docstrings
+  now state the implemented ABI instead of the never-landed one, and point at
+  133 for the caller-buffer form.
+- `ipc_owned_v1_encode` was NOT replaced by `ipc_wire_encode`. They are
+  byte-identical for every delivered message (`send_owned`/`recv_owned`
+  enforce `payload_len == len`, `cap_count == 0`, payload <= 4096) and the new
+  spec case pins that, but `ipc_wire_encode` has never been compiled into a
+  kernel image and the encoder is on the WM receive path; swapping it needs a
+  boot transcript this host cannot produce.
+- Syscall 20's copied-service path still reads `arg2` through
+  `rt_copy_user_byte` with no range validation (that primitive's contract is
+  "callers validate first"). The policy was not applied there: the aarch64
+  Limine kernel links at `0xffffffff80100000`, so a kernel-resident sender
+  passing a kernel buffer would be refused, and that cannot be ruled out
+  without a boot. This is a live unvalidated kernel read and needs an owner.
+- The ring-3 C client is untouched.
+
+Missing evidence: any QEMU/board boot of a kernel built from this tree.

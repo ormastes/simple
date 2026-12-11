@@ -10,6 +10,7 @@ use os.kernel.types.ipc_types.{
 }
 use os.kernel.scheduler.scheduler.{Scheduler}
 use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.ipc.ipc_wire.{ipc_user_range_check}
 use os.kernel.types.capability_types.{CapabilityKind, CapabilitySet}
 use os.kernel.memory.user_copy.{user_copyin_bytes_validated, user_copyout_bytes}
 use os.kernel.text_checked.{kernel_text_checked}
@@ -111,6 +112,11 @@ fn _handle_ipc_send_owned_v1_state(
             return _ipc_owned_state(-(ENOENT as i64), scheduler, ipc_mgr)
     var payload: [u8] = []
     if args.arg3 != 0u64:
+        # Address-range policy first: it applies even when no vmspace is
+        # registered for the task, so a null-page or kernel-half pointer is
+        # EFAULT before any copy primitive is asked to touch it.
+        if ipc_user_range_check(args.arg2, args.arg3, 1u64, IPC_OWNED_V1_MAX_PAYLOAD_BYTES) != 0:
+            return _ipc_owned_state(-(EFAULT as i64), scheduler, ipc_mgr)
         if val copied = user_copyin_bytes_validated(args.arg2, args.arg3):
             payload = copied
         else:
@@ -152,7 +158,10 @@ fn _handle_ipc_recv_owned_v1_state(
     val required = IPC_OWNED_V1_HEADER_BYTES + length as u64
     if args.arg2 < required:
         return _ipc_owned_state(-(EMSGSIZE as i64), scheduler, ipc_mgr)
-    if args.arg1 == 0u64:
+    if ipc_user_range_check(
+        args.arg1, required, IPC_OWNED_V1_HEADER_BYTES,
+        IPC_OWNED_V1_HEADER_BYTES + IPC_OWNED_V1_MAX_PAYLOAD_BYTES
+    ) != 0:
         return _ipc_owned_state(-(EFAULT as i64), scheduler, ipc_mgr)
     val peeked = ipc_mgr.peek_owned(current, port)
     if peeked.status != OwnedIpcReceiveStatus.Delivered:
@@ -234,11 +243,16 @@ fn _ipc_materialize_received(header: IpcMessage, payload: [u8]) -> i64:
 fn _handle_ipc_send_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> IpcSyscallState:
     """Send an IPC message.
 
-    Args:
+    Args (copied service form, arg4 == IPC_COPIED_SERVICE_TAG):
       arg0: destination port ID
       arg1: sender-owned reply/source port ID
       arg2: payload pointer (userspace)
       arg3: payload length
+    Args (legacy metadata form, any other arg4):
+      arg0: destination port ID
+      arg1: method
+      arg2: flags
+      arg4: declared payload length (no bytes are copied)
     """
     var sched = scheduler
     var ipc_mgr = ipc
@@ -319,6 +333,12 @@ fn _handle_ipc_recv_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManag
     Args:
       arg0: port ID to receive from
       arg1: timeout in milliseconds (0 = non-blocking, -1 = infinite)
+
+    Returns the kernel address of one materialized 32-byte-header envelope
+    for an owned message, 0 for a legacy metadata-only message, or a negative
+    status.  Syscall 21 has no destination-buffer form: arg2..arg5 are
+    ignored.  The caller-buffer receive ABI is syscall 133
+    (_handle_ipc_recv_owned_v1_state).
     """
     var sched = scheduler
     var ipc_mgr = ipc
