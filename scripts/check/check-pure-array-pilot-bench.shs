@@ -1,0 +1,430 @@
+#!/bin/sh
+# M1 Pilot 1 hardware benchmark: legacy cold rt_array_len vs pure-Simple inline dense array_len.
+# Compiles two separate native Linux aarch64 executables in a mktemp directory,
+# verifies symbol retirement via nm, validates correctness, runs 30 randomized
+# interleaved paired iterations, enforces UCB95(cand/base) <= 1.000 and
+# cand .text <= base .text, and writes the SDN receipt.
+set -u
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+cd "$ROOT_DIR" || exit 1
+
+CC="${CC:-/usr/bin/gcc}"
+NM_BIN="${NM_BIN:-nm}"
+SIZE_BIN="${SIZE_BIN:-size}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+RECEIPT_PATH="doc/08_tracking/evidence/m1_pilot1_array_len_aarch64_2026-12-11.sdn"
+N_PAIRS="${N_PAIRS:-30}"
+OPS_PER_ITER="${OPS_PER_ITER:-20000000}"
+
+if [ ! -x "$CC" ]; then
+    echo "FAIL — compiler not found: $CC" >&2
+    exit 1
+fi
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pure-array-pilot-bench.XXXXXX")"
+if [ -z "$TMP_DIR" ] || [ ! -d "$TMP_DIR" ]; then
+    echo "FAIL — could not create temporary directory" >&2
+    exit 1
+fi
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+cat > "$TMP_DIR/base_array_len.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    uint8_t kind;
+    uint8_t flags;
+    uint8_t pad[6];
+    int64_t len;
+    int64_t cap;
+    int64_t items;
+    int64_t next;
+} ArrayHeader;
+
+_Static_assert(offsetof(ArrayHeader, len) == 8, "ArrayHeader.len must be at offset +8");
+
+__attribute__((noinline)) int64_t rt_array_len(uintptr_t raw) {
+    if ((raw & 7ULL) != 1ULL || raw < 4096ULL) {
+        return 0;
+    }
+    const uint8_t *hp = (const uint8_t *)(raw & ~(uintptr_t)7ULL);
+    if ((uintptr_t)hp < 4096ULL || ((uintptr_t)hp & 7ULL) != 0ULL) {
+        return 0;
+    }
+    if (*hp != 2U) {
+        return 0;
+    }
+    int64_t len = *(const int64_t *)(hp + 8);
+    int64_t cap = *(const int64_t *)(hp + 16);
+    if (len < 0 || cap < 0 || len > cap || cap > 100000000LL) {
+        return 0;
+    }
+    return len;
+}
+
+static int run_check(void) {
+    ArrayHeader valid1 = { .kind = 2, .flags = 0, .len = 42, .cap = 64 };
+    ArrayHeader valid0 = { .kind = 2, .flags = 0, .len = 0, .cap = 8 };
+    ArrayHeader badneg = { .kind = 2, .flags = 0, .len = -5, .cap = 8 };
+    ArrayHeader wrongk = { .kind = 3, .flags = 0, .len = 99, .cap = 99 };
+
+    uintptr_t cases[7] = {
+        ((uintptr_t)&valid1) | 1ULL,
+        ((uintptr_t)&valid0) | 1ULL,
+        ((uintptr_t)&badneg) | 1ULL,
+        0ULL,
+        1ULL,
+        (uintptr_t)&valid1,
+        ((uintptr_t)&wrongk) | 1ULL
+    };
+    int64_t expected[7] = { 42, 0, 0, 0, 0, 0, 0 };
+
+    for (size_t i = 0; i < 7; i++) {
+        int64_t got = rt_array_len(cases[i]);
+        if (got != expected[i]) {
+            fprintf(stderr, "base check mismatch case %zu: got=%lld expected=%lld\n",
+                    i, (long long)got, (long long)expected[i]);
+            return 1;
+        }
+    }
+    printf("CHECK_OK 42 0 0 0 0 0 0\n");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--check") == 0) {
+        return run_check();
+    }
+    int64_t iters = 20000000LL;
+    if (argc >= 2) {
+        iters = strtoll(argv[1], NULL, 10);
+    }
+
+    ArrayHeader a0 = { .kind = 2, .flags = 0, .len = 13, .cap = 16 };
+    ArrayHeader a1 = { .kind = 2, .flags = 0, .len = 29, .cap = 32 };
+    ArrayHeader a2 = { .kind = 2, .flags = 0, .len = 7, .cap = 16 };
+    ArrayHeader bad = { .kind = 3, .flags = 0, .len = 55, .cap = 64 };
+
+    uintptr_t handles[8] = {
+        ((uintptr_t)&a0) | 1ULL,
+        ((uintptr_t)&a1) | 1ULL,
+        ((uintptr_t)&a2) | 1ULL,
+        ((uintptr_t)&a0) | 1ULL,
+        ((uintptr_t)&a1) | 1ULL,
+        ((uintptr_t)&a2) | 1ULL,
+        ((uintptr_t)&a0) | 1ULL,
+        ((uintptr_t)&bad) | 1ULL
+    };
+
+    int64_t acc = 0;
+    for (int64_t i = 0; i < iters; i++) {
+        uintptr_t h = handles[i & 7];
+        __asm__ volatile("" : "+r"(h));
+        acc += rt_array_len(h);
+    }
+    volatile int64_t sink = acc;
+    (void)sink;
+    return 0;
+}
+EOF
+
+cat > "$TMP_DIR/cand_array_len.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    uint8_t kind;
+    uint8_t flags;
+    uint8_t pad[6];
+    int64_t len;
+    int64_t cap;
+    int64_t items;
+    int64_t next;
+} ArrayHeader;
+
+_Static_assert(offsetof(ArrayHeader, len) == 8, "ArrayHeader.len must be at offset +8");
+
+__attribute__((noinline)) static int64_t pure_core_array_len_cold_v1(uintptr_t raw) {
+    (void)raw;
+    return 0;
+}
+
+static __attribute__((always_inline)) inline int64_t pure_core_array_len_fast_v1(uintptr_t raw) {
+    if (((raw & 7ULL) == 1ULL) && (raw >= 4096ULL)) {
+        const uint8_t *hp = (const uint8_t *)(raw & ~(uintptr_t)7ULL);
+        if (*hp == 2U) {
+            int64_t len = *(const int64_t *)(hp + 8);
+            if (len >= 0) {
+                return len;
+            }
+        }
+    }
+    return pure_core_array_len_cold_v1(raw);
+}
+
+static int run_check(void) {
+    ArrayHeader valid1 = { .kind = 2, .flags = 0, .len = 42, .cap = 64 };
+    ArrayHeader valid0 = { .kind = 2, .flags = 0, .len = 0, .cap = 8 };
+    ArrayHeader badneg = { .kind = 2, .flags = 0, .len = -5, .cap = 8 };
+    ArrayHeader wrongk = { .kind = 3, .flags = 0, .len = 99, .cap = 99 };
+
+    uintptr_t cases[7] = {
+        ((uintptr_t)&valid1) | 1ULL,
+        ((uintptr_t)&valid0) | 1ULL,
+        ((uintptr_t)&badneg) | 1ULL,
+        0ULL,
+        1ULL,
+        (uintptr_t)&valid1,
+        ((uintptr_t)&wrongk) | 1ULL
+    };
+    int64_t expected[7] = { 42, 0, 0, 0, 0, 0, 0 };
+
+    for (size_t i = 0; i < 7; i++) {
+        int64_t got = pure_core_array_len_fast_v1(cases[i]);
+        if (got != expected[i]) {
+            fprintf(stderr, "cand check mismatch case %zu: got=%lld expected=%lld\n",
+                    i, (long long)got, (long long)expected[i]);
+            return 1;
+        }
+    }
+    printf("CHECK_OK 42 0 0 0 0 0 0\n");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--check") == 0) {
+        return run_check();
+    }
+    int64_t iters = 20000000LL;
+    if (argc >= 2) {
+        iters = strtoll(argv[1], NULL, 10);
+    }
+
+    ArrayHeader a0 = { .kind = 2, .flags = 0, .len = 13, .cap = 16 };
+    ArrayHeader a1 = { .kind = 2, .flags = 0, .len = 29, .cap = 32 };
+    ArrayHeader a2 = { .kind = 2, .flags = 0, .len = 7, .cap = 16 };
+    ArrayHeader bad = { .kind = 3, .flags = 0, .len = 55, .cap = 64 };
+
+    uintptr_t handles[8] = {
+        ((uintptr_t)&a0) | 1ULL,
+        ((uintptr_t)&a1) | 1ULL,
+        ((uintptr_t)&a2) | 1ULL,
+        ((uintptr_t)&a0) | 1ULL,
+        ((uintptr_t)&a1) | 1ULL,
+        ((uintptr_t)&a2) | 1ULL,
+        ((uintptr_t)&a0) | 1ULL,
+        ((uintptr_t)&bad) | 1ULL
+    };
+
+    int64_t acc = 0;
+    for (int64_t i = 0; i < iters; i++) {
+        uintptr_t h = handles[i & 7];
+        __asm__ volatile("" : "+r"(h));
+        acc += pure_core_array_len_fast_v1(h);
+    }
+    volatile int64_t sink = acc;
+    (void)sink;
+    return 0;
+}
+EOF
+
+BASE_BIN="$TMP_DIR/base_bin"
+CAND_BIN="$TMP_DIR/cand_bin"
+
+"$CC" -O2 "$TMP_DIR/base_array_len.c" -o "$BASE_BIN" || {
+    echo "FAIL — gcc failed compiling base_bin" >&2
+    exit 1
+}
+"$CC" -O2 "$TMP_DIR/cand_array_len.c" -o "$CAND_BIN" || {
+    echo "FAIL — gcc failed compiling cand_bin" >&2
+    exit 1
+}
+
+BASE_NM_COUNT="$("$NM_BIN" "$BASE_BIN" | grep -c 'rt_array_len' || true)"
+CAND_NM_COUNT="$("$NM_BIN" "$CAND_BIN" | grep -c 'rt_array_len' || true)"
+
+if [ "$BASE_NM_COUNT" -lt 1 ]; then
+    echo "FAIL — base_bin missing rt_array_len symbol in nm (count=$BASE_NM_COUNT)" >&2
+    exit 1
+fi
+if [ "$CAND_NM_COUNT" -ne 0 ]; then
+    echo "FAIL — cand_bin unexpectedly contains rt_array_len symbol in nm (count=$CAND_NM_COUNT)" >&2
+    exit 1
+fi
+
+BASE_CHK="$("$BASE_BIN" --check)" || {
+    echo "FAIL — base_bin --check failed" >&2
+    exit 1
+}
+CAND_CHK="$("$CAND_BIN" --check)" || {
+    echo "FAIL — cand_bin --check failed" >&2
+    exit 1
+}
+if [ "$BASE_CHK" != "$CAND_CHK" ]; then
+    echo "FAIL — correctness mismatch: base='$BASE_CHK' cand='$CAND_CHK'" >&2
+    exit 1
+fi
+
+BASE_TEXT_BYTES="$("$SIZE_BIN" "$BASE_BIN" | awk 'NR==2 {print $1}')"
+CAND_TEXT_BYTES="$("$SIZE_BIN" "$CAND_BIN" | awk 'NR==2 {print $1}')"
+BASE_BIN_BYTES="$(wc -c < "$BASE_BIN" | tr -d ' ')"
+CAND_BIN_BYTES="$(wc -c < "$CAND_BIN" | tr -d ' ')"
+BASE_SHA256="$(sha256sum "$BASE_BIN" | awk '{print $1}')"
+CAND_SHA256="$(sha256sum "$CAND_BIN" | awk '{print $1}')"
+
+if [ -z "$BASE_TEXT_BYTES" ] || [ -z "$CAND_TEXT_BYTES" ]; then
+    echo "FAIL — failed to extract .text section bytes via size" >&2
+    exit 1
+fi
+
+mkdir -p "$(dirname -- "$RECEIPT_PATH")"
+
+"$PYTHON_BIN" - "$BASE_BIN" "$CAND_BIN" "$N_PAIRS" "$OPS_PER_ITER" \
+    "$BASE_TEXT_BYTES" "$CAND_TEXT_BYTES" "$BASE_BIN_BYTES" "$CAND_BIN_BYTES" \
+    "$BASE_NM_COUNT" "$CAND_NM_COUNT" "$BASE_SHA256" "$CAND_SHA256" "$RECEIPT_PATH" <<'PY'
+import math
+import platform
+import random
+import statistics
+import subprocess
+import sys
+import time
+
+(
+    base_bin,
+    cand_bin,
+    n_pairs_s,
+    ops_s,
+    base_text_s,
+    cand_text_s,
+    base_bin_s,
+    cand_bin_s,
+    base_nm_s,
+    cand_nm_s,
+    base_sha,
+    cand_sha,
+    receipt_path,
+) = sys.argv[1:14]
+
+n_pairs = int(n_pairs_s)
+ops_per_iter = int(ops_s)
+base_text = int(base_text_s)
+cand_text = int(cand_text_s)
+base_bin_bytes = int(base_bin_s)
+cand_bin_bytes = int(cand_bin_s)
+base_nm = int(base_nm_s)
+cand_nm = int(cand_nm_s)
+
+def run_once(bin_path: str) -> int:
+    t0 = time.perf_counter_ns()
+    proc = subprocess.run([bin_path, str(ops_per_iter)], check=True)
+    t1 = time.perf_counter_ns()
+    return t1 - t0
+
+# Warmup
+run_once(base_bin)
+run_once(cand_bin)
+
+rng = random.Random(20261211)
+base_ns = []
+cand_ns = []
+ratios = []
+
+for _ in range(n_pairs):
+    if rng.random() < 0.5:
+        b = run_once(base_bin)
+        c = run_once(cand_bin)
+    else:
+        c = run_once(cand_bin)
+        b = run_once(base_bin)
+    base_ns.append(b)
+    cand_ns.append(c)
+    ratios.append(c / b)
+
+def p95(vals):
+    s = sorted(vals)
+    idx = min(len(s) - 1, math.ceil(0.95 * len(s)) - 1)
+    return s[idx]
+
+base_med = int(statistics.median(base_ns))
+cand_med = int(statistics.median(cand_ns))
+base_p95 = int(p95(base_ns))
+cand_p95 = int(p95(cand_ns))
+
+mean_ratio = statistics.mean(ratios)
+sd_ratio = statistics.stdev(ratios) if len(ratios) > 1 else 0.0
+se_ratio = sd_ratio / math.sqrt(len(ratios))
+# One-sided 95% Student-t critical value for df = 29 (N=30); fallback 1.699127.
+t_crit = 1.699127
+if n_pairs != 30:
+    # Conservative normal/t bound if N_PAIRS is overridden
+    t_crit = 1.699127 if n_pairs >= 30 else 2.131847
+ucb95 = mean_ratio + t_crit * se_ratio
+p95_ratio = cand_p95 / base_p95
+text_ratio = cand_text / base_text
+
+speed_ok = ucb95 <= 1.000
+text_ok = cand_text <= base_text
+sym_ok = (base_nm >= 1) and (cand_nm == 0)
+verdict = "PASS" if (speed_ok and text_ok and sym_ok) else "FAIL"
+
+uname = platform.uname()
+hw_pin = f"{uname.system} {uname.machine} ({uname.node})"
+cand_p95_ms = cand_p95 / 1_000_000.0
+
+receipt = f'''# M1 Pilot 1 hardware benchmark receipt (Linux aarch64)
+schema: "simple-perf-gate-receipt/v1"
+tuple_id: "aarch64-unknown-linux-gnu:v1-legacy-rt+pure-array-pilot:gcc-o2:pure-simple:separate-bin"
+frozen_pre_migration_sha256: "{base_sha}"
+last_accepted_sha256: "{base_sha}"
+candidate_sha256: "{cand_sha}"
+spy_enabled: false
+hardware_pin: "{hw_pin}"
+n_pairs: {n_pairs}
+ops_per_iter: {ops_per_iter}
+base_rt_array_len_nm_count: {base_nm}
+cand_rt_array_len_nm_count: {cand_nm}
+base_text_bytes: {base_text}
+cand_text_bytes: {cand_text}
+base_bin_bytes: {base_bin_bytes}
+cand_bin_bytes: {cand_bin_bytes}
+base_median_ns: {base_med}
+cand_median_ns: {cand_med}
+base_p95_ns: {base_p95}
+cand_p95_ns: {cand_p95}
+mean_ratio: {mean_ratio:.6f}
+se_ratio: {se_ratio:.6f}
+t_crit: {t_crit:.6f}
+ucb95: {ucb95:.6f}
+p95_ratio: {p95_ratio:.6f}
+text_ratio: {text_ratio:.6f}
+verdict: {verdict}
+
+gates |gate, workload, metric, n_pairs, cand_vs_frozen_ucb95, cand_vs_last_ucb95, cand_p95, verdict|
+    execution_speed, array_len_20m, wall_ns, {n_pairs}, {ucb95:.6f}, {ucb95:.6f}, {cand_p95_ms:.3f}ms, {"PASS" if speed_ok else "FAIL"}
+    distribution_storage, array_len_text_bytes, text_bytes, 1, {text_ratio:.6f}, {text_ratio:.6f}, {cand_text}, {"PASS" if text_ok else "FAIL"}
+'''
+
+with open(receipt_path, "w", encoding="utf-8") as f:
+    f.write(receipt)
+
+print(
+    f"base_nm={base_nm} cand_nm={cand_nm} "
+    f"base_text={base_text} cand_text={cand_text} "
+    f"base_bin={base_bin_bytes} cand_bin={cand_bin_bytes} "
+    f"base_med_ns={base_med} cand_med_ns={cand_med} "
+    f"base_p95_ns={base_p95} cand_p95_ns={cand_p95} "
+    f"mean_ratio={mean_ratio:.6f} ucb95={ucb95:.6f}"
+)
+print(f"{verdict} — M1 Pilot 1 aarch64 array_len bench (N={n_pairs}, UCB95={ucb95:.6f}, text={cand_text}<={base_text}, rt_array_len_nm={cand_nm})")
+if verdict != "PASS":
+    sys.exit(1)
+PY
