@@ -19,7 +19,7 @@ An owned-source declaration lists the workspace-relative paths a compiler child 
 |-------|-------|
 | Category | Application |
 | Status | Active |
-| Requirements | N/A |
+| Requirements | doc/02_requirements/feature/sspec_documentization_maintenance.md |
 | Plan | N/A |
 | Design | doc/05_design/lib/stdlib/semantic_library_units.md |
 | Research | N/A |
@@ -44,7 +44,9 @@ The positive example reads the archive table with `ar t` and expects exactly one
 `.o` member. The missing-only example expects exit 1 and the diagnostic
 `matched no scheduled module (1 own paths)`. The partial-match example expects
 exit 1 and `matched 1 of 2 own paths`. Both failures must leave the archive
-absent. Execution evidence is recorded by the test run.
+absent. The executable spec's `observe_unit_archive` helper creates the Git
+fixture and runs the compiler for each example. Execution evidence is recorded
+by the test run.
 
 ## Scenarios
 
@@ -53,7 +55,7 @@ absent. Execution evidence is recorded by the test run.
 #### publishes the tracked source as one object when ownership is complete
 
 - Compile the tracked source with its own path declared
-- Check the child exit status and list the archive members
+- Check exit zero and exactly one .o member in the readable archive
    - Expected: observed.child_status equals `0`
    - Expected: observed.archive_exists is true
    - Expected: observed.members.len() equals `1`
@@ -72,7 +74,7 @@ if run.is_err():
     fail(run.unwrap_err())
     return
 val observed = run.unwrap()
-step("Check the child exit status and list the archive members")
+step("Check exit zero and exactly one .o member in the readable archive")
 expect(observed.child_status).to_equal(0)
 expect(observed.archive_exists).to_equal(true)
 expect(observed.members.len()).to_equal(1)
@@ -85,7 +87,7 @@ if observed.members.len() == 1:
 #### refuses an archive when the sole declared source is missing
 
 - Compile with only the missing source declared
-- Check the no-match diagnostic and the absence of an archive
+- Check for 'matched no scheduled module (1 own paths)' and an absent archive
    - Expected: observed.child_status equals `1`
    - Expected: observed.archive_exists is false
 
@@ -103,7 +105,7 @@ if run.is_err():
     fail(run.unwrap_err())
     return
 val observed = run.unwrap()
-step("Check the no-match diagnostic and the absence of an archive")
+step("Check for 'matched no scheduled module (1 own paths)' and an absent archive")
 expect(observed.child_status).to_equal(1)
 expect(observed.diagnostics).to_contain("matched no scheduled module (1 own paths)")
 expect(observed.archive_exists).to_equal(false)
@@ -114,7 +116,7 @@ expect(observed.archive_exists).to_equal(false)
 #### refuses a partial archive when one of two declared sources is missing
 
 - Compile with the tracked and missing sources declared together
-- Check the partial-match diagnostic and the absence of an archive
+- Check for 'matched 1 of 2 own paths' and an absent archive
    - Expected: observed.child_status equals `1`
    - Expected: observed.archive_exists is false
 
@@ -132,7 +134,7 @@ if run.is_err():
     fail(run.unwrap_err())
     return
 val observed = run.unwrap()
-step("Check the partial-match diagnostic and the absence of an archive")
+step("Check for 'matched 1 of 2 own paths' and an absent archive")
 expect(observed.child_status).to_equal(1)
 expect(observed.diagnostics).to_contain("matched 1 of 2 own paths")
 expect(observed.archive_exists).to_equal(false)
@@ -153,6 +155,7 @@ expect(observed.archive_exists).to_equal(false)
 
 ## Related Documentation
 
+- **Requirements:** `doc/02_requirements/feature/sspec_documentization_maintenance.md`
 - **Design:** `doc/05_design/lib/stdlib/semantic_library_units.md`
 
 

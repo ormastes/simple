@@ -1,10 +1,10 @@
 # @req REQ-SSPEC-COMPILER
 """# Native archive ownership for a semantic library unit
 
-Use the public native-build command to verify that an archive contains only declared sources.
+Check that native-build accepts a complete ownership declaration and rejects missing source paths.
 
 **Design:** doc/05_design/lib/stdlib/semantic_library_units.md
-**Requirements:** N/A
+**Requirements:** doc/02_requirements/feature/sspec_documentization_maintenance.md
 **Plan:** N/A
 **Research:** N/A
 
@@ -25,10 +25,12 @@ The positive example reads the archive table with `ar t` and expects exactly one
 `.o` member. The missing-only example expects exit 1 and the diagnostic
 `matched no scheduled module (1 own paths)`. The partial-match example expects
 exit 1 and `matched 1 of 2 own paths`. Both failures must leave the archive
-absent. Execution evidence is recorded by the test run.
+absent. The executable spec's `observe_unit_archive` helper creates the Git
+fixture and runs the compiler for each example. Execution evidence is recorded
+by the test run.
 """
 use std.spec.{describe, it, expect, fail, step}
-use std.io_runtime.{env_get, host_os, process_run, dir_create_all, dir_remove_all, file_write, file_exists}
+use std.io_runtime.{env_get_nullable, host_os, process_run, dir_create_all, dir_remove_all, file_write, file_exists}
 
 struct UnitArchiveObservation:
     child_status: i64
@@ -37,7 +39,7 @@ struct UnitArchiveObservation:
     members: [text]
 
 fn observe_unit_archive(owned_paths: text) -> Result<UnitArchiveObservation, text>:
-    val compiler = env_get("SIMPLE_STAGE3_TEST_COMPILER") ?? ""
+    val compiler = env_get_nullable("SIMPLE_STAGE3_TEST_COMPILER") ?? ""
     if host_os() != "linux" or not compiler.starts_with("/") or not file_exists(compiler):
         return Err("Set SIMPLE_STAGE3_TEST_COMPILER to an absolute self-hosted compiler path on Linux")
     val (tmp, tmp_error, tmp_status) = process_run("mktemp", ["-d", "/tmp/simple-library-unit-XXXXXXXX"])
@@ -48,7 +50,7 @@ fn observe_unit_archive(owned_paths: text) -> Result<UnitArchiveObservation, tex
     if not dir_create_all("{root}/src/lib/probe") or not file_write("{root}/{module}", "pub fn library_unit_probe() -> i64:\n    42\n"):
         val _cleanup = dir_remove_all(root)
         return Err("Could not write the tracked source fixture")
-    val path = env_get("PATH") ?? "/usr/bin:/bin"
+    val path = env_get_nullable("PATH") ?? "/usr/bin:/bin"
     val git = ["-i", "PATH={path}", "HOME={root}", "git", "-C", root,
         "-c", "user.name=Ownership Fixture", "-c", "user.email=fixture@invalid",
         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
@@ -59,7 +61,8 @@ fn observe_unit_archive(owned_paths: text) -> Result<UnitArchiveObservation, tex
             return Err("Git fixture setup failed: {err}")
     val archive = "{root}/unit.a"
     val (out, errors, status) = process_run("env", ["-u", "GIT_DIR", "-u", "GIT_WORK_TREE",
-        "-u", "GIT_INDEX_FILE", "-C", root, "SIMPLE_LIBRARY_UNIT_OWN_PATHS={owned_paths}",
+        "-u", "GIT_INDEX_FILE", "-u", "SIMPLE_SCV_SNAPSHOT_ROOT", "-u", "SIMPLE_PACKAGE_INDEX_SOURCE_ROOT",
+        "-C", root, "SIMPLE_LIBRARY_UNIT_OWN_PATHS={owned_paths}",
         "SIMPLE_LIB={root}/src", "SIMPLE_FILE_WORKERS=0", "SIMPLE_STAGE3_LIB_DYNLIB=0",
         "SIMPLE_MCDC_MODE=", compiler, "native-build", "--threads", "1", "--source",
         "src/lib/probe", "--emit-archive", module, "-o", archive, "--cache-dir", "{root}/cache"])
@@ -84,7 +87,7 @@ describe "Native library-unit archive ownership":
             fail(run.unwrap_err())
             return
         val observed = run.unwrap()
-        step("Check the child exit status and list the archive members")
+        step("Check exit zero and exactly one .o member in the readable archive")
         expect(observed.child_status).to_equal(0)
         expect(observed.archive_exists).to_equal(true)
         expect(observed.members.len()).to_equal(1)
@@ -99,7 +102,7 @@ describe "Native library-unit archive ownership":
             fail(run.unwrap_err())
             return
         val observed = run.unwrap()
-        step("Check the no-match diagnostic and the absence of an archive")
+        step("Check for 'matched no scheduled module (1 own paths)' and an absent archive")
         expect(observed.child_status).to_equal(1)
         expect(observed.diagnostics).to_contain("matched no scheduled module (1 own paths)")
         expect(observed.archive_exists).to_equal(false)
@@ -112,7 +115,7 @@ describe "Native library-unit archive ownership":
             fail(run.unwrap_err())
             return
         val observed = run.unwrap()
-        step("Check the partial-match diagnostic and the absence of an archive")
+        step("Check for 'matched 1 of 2 own paths' and an absent archive")
         expect(observed.child_status).to_equal(1)
         expect(observed.diagnostics).to_contain("matched 1 of 2 own paths")
         expect(observed.archive_exists).to_equal(false)
