@@ -90,6 +90,6 @@ not re-run the link.
 
 Verdict: **needs-artifact:stage4**. Left open. No admitted Stage 3 or Stage 4 artifact exists on this host, and a concurrent bootstrap blocked starting one.
 
-At this base, `rt_cli_dispatch_rust`, `rt_cli_handle_compile`, `rt_cli_run_lint` and `rt_alloc_page_aligned` still have `extern fn` declarations in `src/`. None has a C runtime definition, and none is listed in `RT_OPTIONAL_SYMBOLS` (`src/compiler_rust/compiler/src/pipeline/native_project/stubs.rs:114`). Datapoint only: an unreceipted 2026-12-08 aarch64 dynload Stage 3 full-CLI artifact (sha256 6d4214e8b462…) shows 0 undefined `rt_*` under `nm -u`, but that is a different build and mode.
+At this base, `rt_cli_dispatch_rust`, `rt_cli_handle_compile`, `rt_cli_run_lint` and `rt_alloc_page_aligned` still have `extern fn` declarations in `src/`. A definition-shaped grep over `src/runtime/**.c` found none of them. Their only `fn` definitions are in the Rust seed (`src/compiler_rust`, 2 each for the `rt_cli_*` names), and an exact-string grep of `RT_OPTIONAL_SYMBOLS` (`src/compiler_rust/compiler/src/pipeline/native_project/stubs.rs:114`) found none of them. This is a grep result, not a link-verified census. Datapoint only: an unreceipted 2026-12-08 aarch64 dynload Stage 3 full-CLI artifact (sha256 6d4214e8b462…) shows 0 undefined `rt_*` under `nm -u`, but that is a different build and mode.
 
 Artifact needed to settle this record: a receipted x86_64 full-CLI link with the recorded command.
