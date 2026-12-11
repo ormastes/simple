@@ -18,59 +18,91 @@
 //!   closure exists (a later statement, or any statement of a loop that
 //!   builds the closure): the capture slot holds a snapshot.
 //!
-//! A mention is unsafe unless allowlisted (never the reverse): a read-only
-//! builtin method receiver, an index read base, a `for` iterable, a binary
-//! operand, a plain rebinding target, an argument of a function that only
-//! reads that parameter, a declaration, a capture or lambda parameter slot.
-//! Neither copy is ever freed (the JIT lane has no release for it), which is
-//! why read-only captures keep sharing the buffer.
+//! A WRITE is the receiver of a builtin array method that changes it in
+//! place (`WRITING_METHODS`, rooted anywhere under the receiver, so
+//! `a[0].push(9)` counts) or an assignment target rooted at the local
+//! (`a[i] = v`). Every other mention keeps sharing the buffer, exactly as
+//! before: reads stay allocation-free. Handing the captured array to user
+//! code that changes it (a function or method that pushes onto its
+//! parameter) is not seen and still aliases -- an open remainder of todo
+//! 1139, chosen over copying (and never freeing) on every opaque call.
+//! Neither copy is ever freed (an open remainder of todo 1139), which is why
+//! the windows are kept tight: an only-called `val f = \..` sees writes only
+//! from its creation to its last call (to its enclosing loop's end when that
+//! call sits in a loop entered after the creation).
 
 use std::collections::{HashMap, HashSet};
 
-use super::array_move::{child_stmt_lists, collect_local_uses_stmt, expr_children, stmt_direct_exprs, ReadsParamOnly};
+use super::array_move::{child_stmt_lists, collect_local_uses_stmt, expr_children, stmt_direct_exprs};
 use crate::hir::{HirExpr, HirExprKind, HirFunction, HirStmt};
 
-/// Builtin array methods that read their receiver and neither change nor keep
-/// it (`READ_ONLY_ARRAY_METHODS` in array_move.rs plus the element-wise
-/// readers that build a new result).
-const READ_ONLY_METHODS: &[&str] = &[
-    "len", "size", "is_empty", "contains", "first", "last", "index_of", "get", "map", "filter", "reduce", "join",
-    "sum", "any", "all", "count",
+/// Builtin array methods that change their receiver in place (the parser's
+/// W-CAPTURE-MUTATION set plus the in-place array methods of array_move.rs).
+const WRITING_METHODS: &[&str] = &[
+    "push",
+    "insert",
+    "remove",
+    "pop",
+    "clear",
+    "set",
+    "sort",
+    "extend",
+    "append",
+    "reverse",
+    "fill",
+    "swap",
+    "truncate",
+    "write_span",
 ];
-
-/// Builtins that print or measure an argument without keeping it.
-const READ_ONLY_CALLS: &[&str] = &["print", "println", "eprint", "eprintln", "len", "str"];
 
 /// Where creation-time snapshots are owed in one function.
 #[derive(Default)]
 pub(super) struct CapturePlan {
-    /// Per local: the largest statement number of an unsafe mention outside
-    /// every lambda body.
-    last_parent_mention: HashMap<usize, u32>,
-    /// Per lambda at depth 0 (keyed by its body's address): mentions at or
-    /// after this statement number run while the closure may exist.
-    lambda_threshold: HashMap<usize, u32>,
+    /// Per local: the statement numbers of its writes outside every lambda
+    /// body.
+    parent_writes: HashMap<usize, Vec<u32>>,
+    /// Per lambda at depth 0 (keyed by its body's address): the statement
+    /// numbers `[lo, hi]` (`hi` open when `None`) whose writes the closure
+    /// can observe.
+    lambda_window: HashMap<usize, (u32, Option<u32>)>,
     /// Every local with an unsafe mention anywhere (lambda bodies included):
     /// the answer for a lambda the plan has no position for.
     any_unsafe: HashSet<usize>,
 }
 
 impl CapturePlan {
-    pub(super) fn new(func: &HirFunction, ro: ReadsParamOnly<'_>) -> Self {
-        let mut w = Walk::new(ro);
+    pub(super) fn new(func: &HirFunction) -> Self {
+        let mut w = Walk::new();
         w.only_called = only_called_locals(&func.body);
         w.stmts(&func.body);
+        // An only-called closure is observable from its creation to its last
+        // call; a call inside a loop entered after the creation observes
+        // everything up to that loop's end (the next iteration's call).
+        let mut lambda_window = w.lambda_window;
+        for (local, (body, lo)) in &w.scoped {
+            let hi = w
+                .scoped_calls
+                .iter()
+                .filter(|(f, ..)| f == local)
+                .map(|(_, call, outer_loop)| outer_loop.and_then(|l| w.loop_end.get(&l).copied()).unwrap_or(*call))
+                .max()
+                .unwrap_or(*lo);
+            lambda_window.insert(*body, (*lo, Some(hi)));
+        }
         CapturePlan {
-            last_parent_mention: w.parent_mentions,
-            lambda_threshold: w.lambda_threshold,
+            parent_writes: w.parent_writes,
+            lambda_window,
             any_unsafe: w.bad,
         }
     }
 
     /// The closure built from `body` must snapshot its capture of `local`.
     pub(super) fn copy_at_creation(&self, body: &HirExpr, local: usize) -> bool {
-        match self.lambda_threshold.get(&(body as *const HirExpr as usize)) {
-            Some(&t) => self.last_parent_mention.get(&local).is_some_and(|&m| m >= t),
+        match self.lambda_window.get(&(body as *const HirExpr as usize)) {
+            Some(&(lo, hi)) => self
+                .parent_writes
+                .get(&local)
+                .is_some_and(|ws| ws.iter().any(|&m| m >= lo && hi.is_none_or(|h| m <= h))),
             None => self.any_unsafe.contains(&local),
         }
     }
@@ -78,8 +110,8 @@ impl CapturePlan {
 
 /// Locals with an unsafe mention inside `body` (nested lambdas included):
 /// a lambda whose body may change its capture of one copies it per call.
-pub(super) fn body_unsafe_locals(body: &HirExpr, ro: ReadsParamOnly<'_>) -> HashSet<usize> {
-    let mut w = Walk::new(ro);
+pub(super) fn body_unsafe_locals(body: &HirExpr) -> HashSet<usize> {
+    let mut w = Walk::new();
     w.lambda_depth = 1;
     w.expr(body);
     w.bad
@@ -156,11 +188,10 @@ fn only_called_locals(body: &[HirStmt]) -> HashSet<usize> {
         .collect()
 }
 
-struct Walk<'r> {
-    ro: ReadsParamOnly<'r>,
+struct Walk {
     bad: HashSet<usize>,
-    parent_mentions: HashMap<usize, u32>,
-    lambda_threshold: HashMap<usize, u32>,
+    parent_writes: HashMap<usize, Vec<u32>>,
+    lambda_window: HashMap<usize, (u32, Option<u32>)>,
     /// Statement number of the statement being walked (pre-order).
     seq: u32,
     /// Statement number of the outermost enclosing loop at depth 0.
@@ -168,40 +199,62 @@ struct Walk<'r> {
     lambda_depth: u32,
     /// Locals whose every mention is a declaration or the callee of a call.
     only_called: HashSet<usize>,
-    /// The lambda about to be walked is bound by a `Let` of an only-called local.
-    iteration_scoped: bool,
+    /// The lambda about to be walked is bound by a `Let` of this
+    /// only-called local.
+    scoped_let: Option<usize>,
+    /// Only-called closure locals at depth 0: (lambda body address, creation
+    /// statement number).
+    scoped: HashMap<usize, (usize, u32)>,
+    /// Calls of those: (local, statement number, start of the outermost loop
+    /// entered after the closure's creation that encloses the call).
+    scoped_calls: Vec<(usize, u32, Option<u32>)>,
+    /// Starts of the loops enclosing the current statement at depth 0.
+    loop_stack: Vec<u32>,
+    /// Loop start statement number -> last statement number of its body.
+    loop_end: HashMap<u32, u32>,
 }
 
-impl<'r> Walk<'r> {
-    fn new(ro: ReadsParamOnly<'r>) -> Self {
+impl Walk {
+    fn new() -> Self {
         Walk {
-            ro,
             bad: HashSet::new(),
-            parent_mentions: HashMap::new(),
-            lambda_threshold: HashMap::new(),
+            parent_writes: HashMap::new(),
+            lambda_window: HashMap::new(),
             seq: 0,
             loop_start: None,
             lambda_depth: 0,
             only_called: HashSet::new(),
-            iteration_scoped: false,
+            scoped_let: None,
+            scoped: HashMap::new(),
+            scoped_calls: Vec::new(),
+            loop_stack: Vec::new(),
+            loop_end: HashMap::new(),
         }
     }
 
     fn unsafe_mention(&mut self, idx: usize) {
         self.bad.insert(idx);
         if self.lambda_depth == 0 {
-            let m = self.parent_mentions.entry(idx).or_insert(0);
-            *m = (*m).max(self.seq);
+            self.parent_writes.entry(idx).or_default().push(self.seq);
         }
     }
 
     /// Walk a loop body (and condition) with the loop's start recorded.
     fn in_loop(&mut self, f: impl FnOnce(&mut Self)) {
         let outer = self.loop_start;
-        if outer.is_none() && self.lambda_depth == 0 {
-            self.loop_start = Some(self.seq);
+        let start = self.seq;
+        let tracked = self.lambda_depth == 0;
+        if tracked {
+            if outer.is_none() {
+                self.loop_start = Some(start);
+            }
+            self.loop_stack.push(start);
         }
         f(self);
+        if tracked {
+            self.loop_stack.pop();
+            self.loop_end.insert(start, self.seq);
+        }
         self.loop_start = outer;
     }
     fn stmts(&mut self, stmts: &[HirStmt]) {
@@ -217,13 +270,13 @@ impl<'r> Walk<'r> {
             HirStmt::Let { local_index, value, .. } => {
                 if let Some(v) = value {
                     // `val f = \..` whose `f` is only ever called cannot
-                    // outlive the statement list that declares it, so in a
-                    // loop body it dies with the iteration: only mentions
-                    // after its creation can reach it.
-                    self.iteration_scoped =
-                        matches!(v.kind, HirExprKind::Lambda { .. }) && self.only_called.contains(local_index);
+                    // outlive the statement list that declares it: only
+                    // writes from its creation to its last call reach it.
+                    self.scoped_let = (matches!(v.kind, HirExprKind::Lambda { .. })
+                        && self.only_called.contains(local_index))
+                    .then_some(*local_index);
                     self.expr(v);
-                    self.iteration_scoped = false;
+                    self.scoped_let = None;
                 }
             }
             HirStmt::Assign { target, value } => {
@@ -252,9 +305,7 @@ impl<'r> Walk<'r> {
                 body,
                 ..
             } => {
-                if !matches!(iterable.kind, HirExprKind::Local(_)) {
-                    self.expr(iterable);
-                }
+                self.expr(iterable);
                 self.in_loop(|w| {
                     for c in invariants {
                         w.expr(&c.condition);
@@ -297,70 +348,44 @@ impl<'r> Walk<'r> {
         }
     }
 
-    /// Visit `e` where a bare `Local` operand is a read that cannot change
-    /// or keep the buffer.
-    fn operand(&mut self, e: &HirExpr) {
-        if !matches!(e.kind, HirExprKind::Local(_)) {
-            self.expr(e);
-        }
-    }
-
     fn expr(&mut self, e: &HirExpr) {
+        if let HirExprKind::Call { func, .. } = &e.kind {
+            if let HirExprKind::Local(f) = &func.kind {
+                if let Some(&(_, created)) = self.scoped.get(f).filter(|_| self.lambda_depth == 0) {
+                    let outer_loop = self.loop_stack.iter().copied().find(|&l| l > created);
+                    self.scoped_calls.push((*f, self.seq, outer_loop));
+                }
+            }
+        }
         match &e.kind {
-            // A bare mention may alias (a `val b = a`, a struct field, an
-            // element of a literal, a return value).
-            HirExprKind::Local(idx) => self.unsafe_mention(*idx),
             HirExprKind::MethodCall {
                 receiver, method, args, ..
             } => {
-                if READ_ONLY_METHODS.contains(&method.as_str()) {
-                    self.operand(receiver);
-                } else {
+                if WRITING_METHODS.contains(&method.as_str()) {
                     // `a[0].push(9)` changes `a`'s element through an index
-                    // read, so every local under a changing receiver counts.
+                    // read, so every local under a written receiver counts.
                     self.mark_all(receiver);
+                } else {
+                    self.expr(receiver);
                 }
                 for a in args {
                     self.expr(a);
                 }
             }
-            HirExprKind::Index { receiver, index } => {
-                self.operand(receiver);
-                self.expr(index);
-            }
-            HirExprKind::Binary { left, right, .. } => {
-                self.operand(left);
-                self.operand(right);
-            }
-            HirExprKind::Call { func, args } => match &func.kind {
-                HirExprKind::Global(name) => {
-                    let n = args.len();
-                    for (pos, a) in args.iter().enumerate() {
-                        if READ_ONLY_CALLS.contains(&name.as_str()) || (self.ro)(name, pos, n) {
-                            self.operand(a);
-                        } else {
-                            self.expr(a);
-                        }
-                    }
-                }
-                _ => {
-                    self.expr(func);
-                    for a in args {
-                        self.expr(a);
-                    }
-                }
-            },
             // The capture list and parameter slots are not uses of a buffer;
             // the body's mentions are classified like the parent's.
             HirExprKind::Lambda { body, .. } => {
                 if self.lambda_depth == 0 {
-                    let threshold = if std::mem::take(&mut self.iteration_scoped) {
-                        self.seq
-                    } else {
-                        self.loop_start.unwrap_or(self.seq)
-                    };
-                    self.lambda_threshold
-                        .insert(&**body as *const HirExpr as usize, threshold);
+                    let key = &**body as *const HirExpr as usize;
+                    match self.scoped_let.take() {
+                        Some(local) => {
+                            self.scoped.insert(local, (key, self.seq));
+                        }
+                        None => {
+                            let lo = self.loop_start.unwrap_or(self.seq);
+                            self.lambda_window.insert(key, (lo, None));
+                        }
+                    }
                 }
                 self.lambda_depth += 1;
                 self.expr(body);

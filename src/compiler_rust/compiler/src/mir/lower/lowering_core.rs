@@ -3888,10 +3888,7 @@ impl<'a> MirLowerer<'a> {
         self.capture_plan = if self.array_move_sites.captured_locals.is_empty() {
             Default::default()
         } else {
-            let borrow = self.block_array_release.then_some(&self.borrow_summary);
-            let ro: super::array_move::ReadsParamOnly<'_> =
-                &|callee, pos, nargs| borrow.is_some_and(|b| b.reads_param_only(callee, pos, nargs));
-            super::capture_copy::CapturePlan::new(func, ro)
+            super::capture_copy::CapturePlan::new(func)
         };
         self.fresh_text_lambdas = if self.block_array_release {
             super::array_move::fresh_text_lambda_locals(func, Some(&self.borrow_summary))

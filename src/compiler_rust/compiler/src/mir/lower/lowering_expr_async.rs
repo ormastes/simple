@@ -21,13 +21,10 @@ impl<'a> MirLowerer<'a> {
 
         // Todo 1139: every call starts from the captured snapshot (the
         // interpreter drops a body's `a.push(..)` when the call returns), so a
-        // body that may change a captured array works on a private copy of
-        // its capture slot, never the closure's (or the parent's) buffer.
+        // body that writes a captured array works on a private copy of its
+        // capture slot, never the closure's (or the parent's) buffer.
         if !captures.is_empty() {
-            let borrow = self.block_array_release.then_some(&self.borrow_summary);
-            let ro: super::array_move::ReadsParamOnly<'_> =
-                &|callee, pos, nargs| borrow.is_some_and(|b| b.reads_param_only(callee, pos, nargs));
-            let changed = super::capture_copy::body_unsafe_locals(body, ro);
+            let changed = super::capture_copy::body_unsafe_locals(body);
             for &local_idx in captures.iter() {
                 let array_ty = if changed.contains(&local_idx) {
                     self.local_array_ty(local_idx)?
@@ -186,7 +183,7 @@ impl<'a> MirLowerer<'a> {
         let capture_types: Vec<TypeId> = captures.iter().map(|_| TypeId::I64).collect();
 
         // Load captured variables. Todo 1139: closures capture BY VALUE, so a
-        // captured array the enclosing function may change after the closure
+        // captured array the enclosing function writes after the closure
         // exists is snapshotted here (`rt_array_copy`); otherwise the closure
         // shares the buffer, which nothing can observe
         // (`capture_copy::CapturePlan`).

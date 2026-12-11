@@ -21,7 +21,7 @@ use simple_parser::Parser;
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
-fn jit_run(src: &str) -> Result<i64, String> {
+fn jit_compile(src: &str) -> Result<JitCompiler, String> {
     let dir = tempfile::tempdir().expect("tempdir");
     let main_path = dir.path().join("main.spl");
     fs::write(&main_path, src).unwrap();
@@ -33,6 +33,11 @@ fn jit_run(src: &str) -> Result<i64, String> {
     let mir_module = mir::lower_to_mir(&hir_module).map_err(|e| e.to_string())?;
     let mut jit = JitCompiler::new_static().map_err(|e| e.to_string())?;
     jit.compile_module(&mir_module).map_err(|e| e.to_string())?;
+    Ok(jit)
+}
+
+fn jit_run(src: &str) -> Result<i64, String> {
+    let jit = jit_compile(src)?;
     unsafe { jit.call_i64_void("main").map_err(|e| e.to_string()) }
 }
 
@@ -101,6 +106,16 @@ fn parent_writes_after_creation_do_not_reach_the_closure() {
             "write between creation and call in a loop",
             "fn main() -> i64:\n    var a = [0]\n    var total = 0\n    var i = 0\n    while i < 3:\n        val f = \\: a.len()\n        a.push(i)\n        total = total * 10 + f()\n        i = i + 1\n    total\n",
             123,
+        ),
+        (
+            "write after the last call of a loop-scoped closure",
+            "fn main() -> i64:\n    var a = [0]\n    var total = 0\n    var i = 0\n    while i < 3:\n        val f = \\: a.len()\n        total = total * 10 + f()\n        a.push(i)\n        i = i + 1\n    total\n",
+            123,
+        ),
+        (
+            "closure called in a loop after its creation",
+            "fn main() -> i64:\n    var a = [0]\n    var total = 0\n    val f = \\: a.len()\n    for j in 0..3:\n        total = total * 10 + f()\n        a.push(j)\n    total\n",
+            111,
         ),
     ]);
 }
