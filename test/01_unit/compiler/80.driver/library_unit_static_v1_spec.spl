@@ -274,7 +274,7 @@ fn _cover_obj(cc: text, root: text, name: text, body: text) -> text:
 
 fn _cover_fixture(root: text, shape: text) -> bool:
     val _c = dir_remove_all(root)
-    val listed = if shape == "listed": "  source_paths:\n    - \"a.spl\"\n    - \"b.spl\"\n" else: ""
+    val listed = if shape == "listed": "  source_paths:\n    - \"a.spl\"\n    - \"b.spl\"\n    - \"c.spl\"\n" else: ""
     val app = if shape == "simple-app": "simple-app" else: "px-app"
     for d in ["src/app", "src/lib", "dist"]:
         if not dir_create_all("{root}/{d}"): return false
@@ -282,6 +282,7 @@ fn _cover_fixture(root: text, shape: text) -> bool:
         file_write("{root}/src/lib/simple.sdn", "project:\n  name: simple-std\n  version: 1.0.0\n  type: library\n{listed}") and
         file_write("{root}/src/lib/a.spl", "pub fn pa() -> i64: 1\n") and
         file_write("{root}/src/lib/b.spl", "pub fn pb() -> i64: 2\n") and
+        file_write("{root}/src/lib/c.spl", "pub fn pc() -> i64: 3\n") and
         file_write("{root}/src/app/main.spl", "fn main() -> i64: 0\n"))
 
 fn _cover_req(root: text, cache: text, mods: [text], cc: text) -> LibraryUnitClosurePackageRequestV1:
@@ -346,3 +347,38 @@ describe "static units: every closure row reaches the link":
             val files = _cover_static_inputs(changed, "")
             expect(_cover_has(files, "", "pb2")).to_equal(true)
             val _rm = dir_remove_all(root)
+
+# Delete files matching `patterns` in the simple-std base unit dirs (not sets/).
+fn _cover_base_rm(root: text, patterns: [text]) -> bool:
+    var any_gone = false
+    for p in patterns:
+        val (out, _e, rc) = process_run("/bin/sh", ["-c", "find '{root}/cache/units/simple-std' -mindepth 2 -maxdepth 2 -name '{p}' -print -delete"])
+        if rc == 0 and out.trim() != "":
+            any_gone = true
+    any_gone
+
+# The base dir state each scenario leaves after closure [a, b]; then the
+# second closure, then [a, b] again.
+fn _cover_scenarios() -> [(text, [text], [text])]:
+    [("receipt-lost", ["receipt.sdn"], ["c"]),
+     ("archive-lost", ["lib*.a", "lib*.so"], ["b"]),
+     ("race-claimed", ["receipt.sdn", "lib*.a", "lib*.so"], ["c"]),
+     ("race-unclaimed", ["object_hashes.txt"], ["c"])]
+
+describe "static units: a base dir whose receipt, archive and claim disagree":
+    it "is never trusted: every row still reaches the link":
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+        val cc = find_c_compiler()
+        for shape in ["unlisted", "listed"]:
+            for linker in ["", "internal"]:
+                for sc in _cover_scenarios():
+                    val (name, gone, second) = sc
+                    val root = "build/spec_lu_disagree_static_{getpid()}"
+                    expect(_cover_fixture(root, shape)).to_equal(true)
+                    val _w = _cover_static_inputs(_cover_req(root, "cache", ["a", "b"], cc), linker)
+                    expect("{name}: {_cover_base_rm(root, gone)}").to_equal("{name}: true")
+                    for mods in [second, ["a", "b"]]:
+                        val files = _cover_static_inputs(_cover_req(root, "cache", mods, cc), linker)
+                        for m in mods:
+                            expect("{shape}/{linker}/{name}/{mods}/{m}={_cover_has(files, "", "p{m}")}").to_equal("{shape}/{linker}/{name}/{mods}/{m}=true")
+                    val _rm = dir_remove_all(root)

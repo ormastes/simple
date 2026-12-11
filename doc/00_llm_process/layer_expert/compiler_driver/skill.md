@@ -428,11 +428,16 @@ Stage 1 of `doc/05_design/lib/stdlib/semantic_library_units.md`, §5 items 4-5.
   library_unit_write_once_staging_stale_object_identity_2026-12-10); a listed
   rebuild whose staged set is not the receipt's writes `.set-<sha16>.a`
   archives (archives are write-once too); the unit key covers files, not closure
-  rows, so a published unit dir records `object_hashes.txt` and a closure
-  reuses it only when every row object is recorded there by bytes (a subset
-  of the first-published set reuses), else it builds in
-  `<unit_dir>/sets/<sha16 of row hashes>` (full copies, pruned with the key
-  dir) -- static and dynlib, listed or not; hashing 972 objects is ~0.2 s (bug
+  rows, so the base key dir is CLAIMED by one row set: `object_hashes.txt`
+  (sorted row-object sha256s) is created exclusively before anything is
+  built there and only that set builds in it; another closure reuses it only
+  when receipt + artifact verify and the claim holds every row by bytes
+  (subset reuse), else builds in `<base>/sets/<sha16 of row hashes>`; a base
+  dir with no claim is never trusted; receipt, archive and claim
+  disagreeing (lost file, first-publish race) routes to `sets/`, never Err
+  -- static and dynlib, listed or not; hashing 972 objects is ~0.2 s; disk
+  stays bounded only while object bytes are stable per unit key (one
+  `sets/` copy per distinct row set, pruned with its key dir) (bug
   library_unit_key_omits_closure_rows_reuse_drops_module_2026-12-10); a cross-family sanitize collision
   (`a.b` / `a_b` -> one `*_a_b.o`) is still `LIBRARY_UNIT_OBJECT_NAME_COLLISION`; row paths are
   `path_normalize`d before ownership (`src/app/../lib` = `src/lib`); a target

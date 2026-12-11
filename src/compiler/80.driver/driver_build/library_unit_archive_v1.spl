@@ -19,7 +19,8 @@ use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.io_runtime.{file_exists, file_read, file_write, file_delete, file_rename, file_hash_sha256_or_shell, process_run, env_get, getpid}
 use std.common.crypto.sha256.{sha256_text}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_create_exclusive}
+use std.io_runtime.{dir_exists, dir_create_all}
 use std.io_runtime.{host_os}
 use compiler.backend.llvm_capability.{find_archive_portable}
 use compiler.backend.linker.archive_response_file.{ArchiveCommand, archive_command_build}
@@ -257,11 +258,14 @@ pub fn library_unit_archive_complete_v1(dir: text, unit: text) -> Result<text, t
     Ok(archive)
 
 # --- Closure-row coverage (bug library_unit_key_omits_closure_rows_reuse_drops_module_2026-12-10) ---
-# The unit key covers the unit's files, not the closure's rows, so two closures
-# can share one unit dir while staging different objects. A unit dir records
-# the sha256 of every object its receipt links (`object_hashes.txt`); a closure
-# reuses that dir only when each of its row objects is among them, else it
-# works in `<unit_dir>/sets/<digest of its row objects>`, its own unit dir.
+# The unit key covers the unit's files, not the closure's rows, so closures
+# with different rows share one base unit dir, and its receipt, archive and
+# objects are each write-once with no single writer. The base dir is bound to
+# ONE row set by a claim, `object_hashes.txt` (the sorted sha256 of that set's
+# row objects), created exclusively BEFORE anything is built there; only that
+# set ever builds in it. Every other closure reuses it only when it is complete
+# and the claim holds all of its rows (by bytes), else works in
+# `<base>/sets/<sha16 of its sorted row hashes>`, its own dir. No locks.
 
 pub fn library_unit_object_hashes_path_v1(dir: text) -> text:
     "{dir}/object_hashes.txt"
@@ -276,29 +280,33 @@ pub fn library_unit_object_hashes_v1(paths: [text]) -> Result<[text], text>:
         out.push(h)
     Ok(out)
 
-# Record the hashes of the receipt's objects once (write-once, atomic).
-pub fn library_unit_object_hashes_record_v1(dir: text, hashes: [text]) -> Result<(), text>:
-    val path = library_unit_object_hashes_path_v1(dir)
-    if file_exists(path) or file_atomic_write(path, hashes.join("\n") + "\n"):
-        return Ok(())
-    Err("cannot record object hashes in {dir}")
-
-# The unit dir this closure may use: `unit_dir` when it has no receipt yet or
-# its recorded objects hold every row object; else the row set's own dir.
-pub fn library_unit_rows_dir_v1(unit_dir: text, row_hashes: [text]) -> text:
-    if not file_exists(library_unit_receipt_path_v1(unit_dir)) or row_hashes.len() == 0:
-        return unit_dir
-    val path = library_unit_object_hashes_path_v1(unit_dir)
-    if file_exists(path):
-        var have: Dict<text, bool> = {}
-        for line in file_read(path).split("\n"):
-            if line != "":
-                have[line] = true
-        var covered = true
-        for h in row_hashes:
-            if not have.contains_key(h):
-                covered = false
-        if covered:
-            return unit_dir
+# The unit dir this closure builds or reuses in. `base_complete` says the base
+# dir's receipt and artifact verify. A base dir that exists without a claim
+# (built before claims, or mid-claim by another lane) is never trusted.
+@allow(primitive_api) # reason: base_complete is the caller's artifact-kind-specific verify verdict (static archive or dynlib), a plain yes/no
+pub fn library_unit_rows_dir_v1(base: text, row_hashes: [text], base_complete: bool) -> text:
+    if row_hashes.len() == 0:
+        return base
     val sorted = canonical_identity_sort_texts(row_hashes)
-    "{unit_dir}/sets/{sha256_text(sorted.join("\n")).substring(0, 16)}"
+    val mine = sorted.join("\n") + "\n"
+    val own = "{base}/sets/{sha256_text(mine).substring(0, 16)}"
+    val claim = library_unit_object_hashes_path_v1(base)
+    if not file_exists(claim):
+        if dir_exists(base) or not dir_create_all(base):
+            return own
+        val _claimed = file_create_exclusive(claim, mine)
+    if not file_exists(claim):
+        return own
+    val claimed = file_read(claim)
+    if claimed == mine:
+        return base
+    if not base_complete:
+        return own
+    var have: Dict<text, bool> = {}
+    for line in claimed.split("\n"):
+        if line != "":
+            have[line] = true
+    for h in sorted:
+        if not have.contains_key(h):
+            return own
+    base
