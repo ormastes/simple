@@ -207,3 +207,7 @@ None of the 53 bugs of this subsystem that need another host had a TODO row, so 
 | QEMU real-firmware boot (x86-64 OVMF, multi-arch, i386, generic) and cross toolchain | 1158–1190 | 33 |
 | Self-hosted full-CLI binary | 1191–1193 | 3 |
 | Boards, FPGA, probes, rv32 sysroot, RISC-V owner lane | 1194–1203 | 10 |
+
+## 10. Pass 3 and handover (2026-12-11)
+
+Pass 3 landed #16114, #16115, #16116 and QEMU lane PR #16120; no record changed status. Current state, owner decisions, QEMU recipe and next steps: `subsystem2_handover_2026-12-11.md`.
