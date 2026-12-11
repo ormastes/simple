@@ -1,0 +1,36 @@
+# @req: REQ-COMPILER-001
+# @cover src/compiler/50.mir/_MirLowering/provider_metadata.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+use std.spec.{describe, slow_it, expect, step}
+use app.io.mod.{env_get}
+use std.nogc_sync_mut.io_runtime.{file_delete, getpid}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_write}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+describe "imported body-less runtime aliases in a native executable (TODO 1138)":
+    slow_it "builds and executes two aliased runtime calls from another module":
+        step("Write the provider and consumer as two real modules")
+        val root = "build/tmp/extern_alias_native_{getpid()}"
+        val entry = root + "/main.spl"
+        val exe = root + "/program"
+        expect(dir_create_all(root)).to_equal(true)
+        if file_exists(exe):
+            expect(file_delete(exe)).to_equal(true)
+        val provider = "@extern(\"runtime\", \"rt_atomic_int_new\")\npub fn ea_new(initial: i64) -> i64\n\n@extern(name: \"rt_atomic_int_load\")\npub fn ea_load(handle: i64) -> i64\n"
+        val consumer = "use ea_dep.\{ea_new, ea_load\}\n\nfn main():\n    val n = ea_load(ea_new(7))\n    print n\n"
+        expect(file_write(root + "/ea_dep.spl", provider)).to_equal(true)
+        expect(file_write(entry, consumer)).to_equal(true)
+
+        step("Build a fresh executable with the configured self-hosted compiler")
+        val compiler = env_get("SIMPLE_BINARY") ?? "bin/simple"
+        val built = process_run("env", ["-u", "SIMPLE_NATIVE_BUILD_RUST", "SIMPLE_NO_FALLBACK=1", compiler,
+            "native-build", "--source", root, "--entry-closure", "--entry", entry, "--output", exe])
+        expect(built.2).to_equal(0)
+        expect(file_exists(exe)).to_equal(true)
+
+        step("Execute the linked runtime calls and observe the stored value")
+        val ran = process_run(exe, [])
+        expect(ran.2).to_equal(0)
+        expect(ran.0.trim()).to_equal("7")
+        expect(dir_remove_all(root)).to_equal(true)

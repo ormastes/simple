@@ -3925,6 +3925,19 @@ pub(crate) fn call_extern_function_with_values(
     // symbol cannot be sidestepped through an alias.
     let aliased = crate::interpreter::extern_link_target(name);
     let name = aliased.as_deref().unwrap_or(name);
+    call_runtime_symbol_with_values(name, evaluated, env, functions, classes, enums, impl_methods)
+}
+
+/// Dispatch a resolved runtime symbol without resolving it as a Simple alias again.
+pub(crate) fn call_runtime_symbol_with_values(
+    name: &str,
+    evaluated: &[Value],
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
     if diagram_sffi::is_diagram_enabled() {
         diagram_sffi::trace_call(name);
     }

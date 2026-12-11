@@ -1137,7 +1137,7 @@ fn own_vs_import_bound(
 /// The extern an aliased import binds `name` to, if any: walk the calling
 /// module's `use m.{x as name}` binding (and re-export facades, bounded) to a
 /// source name that is a registered extern under a DIFFERENT name.
-fn aliased_extern_target(name: &str) -> Option<String> {
+pub(crate) fn aliased_extern_target(name: &str) -> Option<String> {
     let current = CURRENT_EXEC_MODULE
         .with(|cell| cell.borrow().clone())
         .unwrap_or_else(|| Arc::from("<entry>"));

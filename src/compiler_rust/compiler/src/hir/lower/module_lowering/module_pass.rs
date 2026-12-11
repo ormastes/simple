@@ -504,10 +504,11 @@ impl Lowerer {
         let target = super::extern_attribute_link_target(&e.attributes).unwrap_or_else(|| e.name.clone());
         let owner = Self::flatten_owner_of(e.attributes.iter().map(|a| a.name.as_str()));
         let decls = self.flatten_extern_owner_links.entry(e.name.clone()).or_default();
-        if !decls.iter().any(|(o, t)| *o == owner && *t == target) {
-            decls.push((owner, target.clone()));
+        let decl = super::super::lowerer::ExternAliasDecl { owner, target: target.clone(), public: e.visibility.is_public() };
+        if !decls.contains(&decl) {
+            decls.push(decl);
         }
-        let agreed = decls.iter().all(|(_, t)| *t == target);
+        let agreed = decls.iter().all(|d| d.target == target);
         if target == e.name {
             if !agreed {
                 self.module.extern_link_names.remove(&e.name);

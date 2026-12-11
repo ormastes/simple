@@ -428,12 +428,16 @@ pub(super) fn eval_literal_expr(
             }
             // A declared extern fn used as a first-class value (`f(rt_foo)`):
             // yield a callable that dispatches through the extern table.
-            if crate::interpreter::EXTERN_FUNCTIONS.with(|cell| cell.borrow().contains(name.as_str())) {
-                let ext_name = name.clone();
+            let imported = crate::interpreter::interpreter_call::aliased_extern_target(name);
+            if imported.is_some() || crate::interpreter::EXTERN_FUNCTIONS.with(|cell| cell.borrow().contains(name.as_str())) {
+                // Capture the link symbol where the function value is created.
+                // The module invoking this value can declare another alias of the same name.
+                let ext_name = imported.or_else(|| crate::interpreter::extern_link_target(name))
+                    .unwrap_or_else(|| name.clone());
                 return Ok(Some(Value::NativeFunction(crate::value::NativeFunction {
                     name: name.clone(),
                     func: Arc::new(move |args| {
-                        crate::interpreter::interpreter_extern::call_extern_function_with_values(
+                        crate::interpreter::interpreter_extern::call_runtime_symbol_with_values(
                             &ext_name,
                             args,
                             &mut Env::new(),

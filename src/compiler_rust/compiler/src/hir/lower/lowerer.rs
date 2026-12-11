@@ -12,6 +12,13 @@ use super::memory_warning::MemoryWarningCollector;
 use crate::module_resolver::ModuleResolver;
 use crate::type_inference_config::TypeInferenceConfig;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ExternAliasDecl {
+    pub(super) owner: Option<String>,
+    pub(super) target: String,
+    pub(super) public: bool,
+}
+
 type GlobalStructDefs = std::sync::Arc<HashMap<String, Vec<(String, Type)>>>;
 type GlobalStructFieldDefaults = std::sync::Arc<HashMap<String, HashMap<String, Expr>>>;
 type UniqueStructOwners = std::sync::Arc<HashMap<String, String>>;
@@ -339,7 +346,7 @@ pub struct Lowerer {
     /// body-less `@extern("runtime", "rt_x")` aliases it. Calls resolve an
     /// alias through the CALLER's module (`owner_scoped_extern_alias`), so two
     /// modules' private `q` aliases each bind their own target (todo 1138).
-    pub(super) flatten_extern_owner_links: HashMap<String, Vec<(Option<String>, String)>>,
+    pub(super) flatten_extern_owner_links: HashMap<String, Vec<ExternAliasDecl>>,
     /// Flattened unit only: importer owner -> local name -> (source owner,
     /// source name), decoded from every `__simple_flatten_import_binding__`
     /// marker. Keyed by importer, unlike `import_alias_bindings`.
@@ -1581,43 +1588,58 @@ impl Lowerer {
     /// `@extern("runtime", "rt_x")` alias visible to the calling module, or
     /// `None` (keep the normal lookup). A bodied function of the caller's own
     /// module wins; then the caller's own alias declaration; then the
-    /// declaration its selective import names; otherwise (glob or untagged
-    /// unit) only when no visible bodied function of that name exists and
-    /// every declaration of `name` agrees on the target (todo 1138).
-    pub(super) fn owner_scoped_extern_alias(&self, name: &str) -> Option<String> {
+    /// declaration its selective import names. Globs consider public aliases
+    /// of their source modules. An unattributed call requires a unanimous
+    /// public target. An invisible or ambiguous alias is a lowering error.
+    pub(super) fn owner_scoped_extern_alias(&self, name: &str) -> super::error::LowerResult<Option<String>> {
+        use super::error::LowerError;
         let current = self.current_function_owner.as_deref();
         let importer = current.unwrap_or("<entry>");
-        let binding = self
-            .flatten_owner_import_bindings
-            .get(importer)
-            .and_then(|bindings| bindings.get(name));
-        if binding.is_none() && !self.flatten_extern_owner_links.contains_key(name) {
-            return None;
-        }
-        let link = |owner: Option<&str>, ext: &str| {
-            self.flatten_extern_owner_links
-                .get(ext)?
-                .iter()
-                .filter(|(o, _)| o.as_deref() == owner)
-                .map(|(_, target)| target.as_str())
-                .reduce(|a, b| if a == b { a } else { ext })
-                .map(str::to_string)
+        let binding = self.flatten_owner_import_bindings.get(importer).and_then(|bindings| bindings.get(name));
+        let Some(decls) = self.flatten_extern_owner_links.get(name)
+            .or_else(|| binding.and_then(|(_, source)| self.flatten_extern_owner_links.get(source))) else {
+            return Ok(None);
         };
         if self.flatten_owner_defines(current, name) {
-            return None;
+            return Ok(None);
         }
-        if let Some(target) = link(current, name) {
-            return (target != name).then_some(target);
+
+        fn unique<'a>(name: &str, mut candidates: impl Iterator<Item = &'a ExternAliasDecl>)
+            -> super::error::LowerResult<Option<&'a str>>
+        {
+            let Some(first) = candidates.next() else { return Ok(None) };
+            if candidates.any(|d| d.target != first.target) {
+                return Err(LowerError::AmbiguousCallable(format!("extern alias '{name}' names multiple runtime symbols")));
+            }
+            Ok(Some(first.target.as_str()))
         }
-        if let Some((source_owner, source_name)) = binding {
-            return link(Some(source_owner), source_name).filter(|target| target != source_name);
+        if let Some(own) = self.flatten_extern_owner_links.get(name) {
+            if let Some(target) = unique(name, own.iter().filter(|d| d.owner.as_deref() == current))? {
+                return Ok((target != name).then(|| target.to_string()));
+            }
+        }
+        if let Some((owner, source)) = binding {
+            let selected = self.flatten_extern_owner_links.get(source)
+                .into_iter().flatten().filter(|d| d.owner.as_ref() == Some(owner));
+            return unique(name, selected).map(|target| target.filter(|t| *t != name).map(str::to_string));
         }
         if self.flatten_fn_owners.contains_key(name) && !self.flatten_free_fn_out_of_scope(name) {
-            return None;
+            return Ok(None);
         }
-        let decls = self.flatten_extern_owner_links.get(name)?;
-        let first = &decls.first()?.1;
-        (first != name && decls.iter().all(|(_, target)| target == first)).then(|| first.clone())
+        let globs = self.flatten_owner_glob_sources.get(importer);
+        let public = decls.iter().filter(|d| d.public);
+        if let Some(target) = unique(name, public.clone().filter(|d| {
+            d.owner.as_ref().is_some_and(|o| globs.is_some_and(|sources| sources.contains(o)))
+        }))? {
+            return Ok((target != name).then(|| target.to_string()));
+        }
+        if let Some(target) = unique(name, public)? {
+            return Ok((target != name).then(|| target.to_string()));
+        }
+        if decls.iter().any(|d| d.target != name) {
+            return Err(LowerError::UnknownVariable(format!("extern alias '{name}' is private to its declaring module")));
+        }
+        Ok(None)
     }
 
     fn flatten_is_collision(&self, name: &str) -> bool {
