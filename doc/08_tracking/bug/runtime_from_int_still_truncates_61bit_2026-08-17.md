@@ -340,3 +340,13 @@ interpreter sites) is not user-reachable.
 ## 2026-12-08 ARM64 Linux verification (A3-V2)
 
 - **Status:** `wait-verify` — `from_int_scoped` verified in `core.rs:238-259`, `wide_int_box_roundtrip_class_spec.spl` 3/3 PASS, `wide_int_boundary_class_spec.spl` 3/3 PASS; awaits LLVM AOT run and `cargo test boxed_int_wide_roundtrip`.
+
+## 2026-12-12 linked P1 array-specific evidence
+
+The original array-value three-line test and unchanged 19-line parity fixture
+now agree on the 2026-12-07 Windows seed in interpreter and strict JIT modes.
+Evidence, binary identity and exact remaining SSpecs are recorded in
+`jit_array_element_i64_storage_truncation_2026-08-17.md`.
+This supplements JIT evidence only: the separate root record remains pending
+its previously outstanding LLVM AOT and broader verification. No status or
+claim change to this root record.

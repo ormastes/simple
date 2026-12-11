@@ -1,7 +1,7 @@
 # An `i64` stored in an array is TRUNCATED under the JIT (data loss, not a print defect)
 
 - **Filed:** 2026-08-17
-- **Status:** OPEN (P1) — re-verified on the 2026-08-17 12:58 seed; root cause now pinned to `RuntimeValue::from_int` (see the re-verification section at the end)
+- **Status:** verification_pending (P1) — original numerical symptom now passes on the 2026-12-07 Windows seed; named SSpecs remain due (see 2026-12-12 addendum).
 - **Severity:** High — silent wrong-answer arithmetic. The value itself is
   corrupted in storage; every later read, comparison and arithmetic operation on
   it is wrong. This is not a formatting problem.
@@ -143,3 +143,50 @@ RED tests at `src/compiler_rust/runtime/tests/boxed_int_wide_roundtrip.rs`.
 Correction to this record's own analysis: the `[i64]` array is not special. Any
 value crossing the tagged-`RuntimeValue` boundary above 2^60 truncates; the array
 literal is merely one such crossing. Nothing needs changing in the array path.
+
+## 2026-12-12 exact numerical and original parity-fixture seed diagnostics
+
+Isolated release source pin `b6a72529fbe9148cc5259fdaab4326e31bc22a65`.
+Windows x86-64 seed `Simple Language v1.0.0-rc.1`, build commit
+`1343b77bbaa783bb426683cbf50eb8654bed251d`, SHA-256
+`a2e9dd36d0e0f6c2e452fe645c52da140c3f0ee0725ab19227cf80a027bca39a`.
+Used `SIMPLE_EXECUTION_MODE=interpreter` and `jit` in separate invocations of
+`run`, with `SIMPLE_JIT_STRICT=1` and `SIMPLE_JIT_STRICT_ALL=1`. The latter
+flag is present in the seed's own build-commit driver source. No engine
+demotion/error was reported; JIT stderr contained only the seed notice.
+These are explicit Rust-seed diagnostics, not a self-hosted qualification.
+
+| Original check | Interpreter | Strict JIT |
+|---|---|---|
+| `print(e)` | 9223372036854775807 | 9223372036854775807 |
+| `print(e == 9223372036854775807)` | true | true |
+| `print(e + 0)` | 9223372036854775807 | 9223372036854775807 |
+| Exact original parity fixture `I64_MAX_ARRELEM` | 9223372036854775807 | 9223372036854775807 |
+| Both process exit statuses | 0 | 0 |
+
+The original report's complete three-line program outputs are byte-identical.
+The unchanged `test/fixtures/repro/compiler/scalar_interpolation/scalar_interp_engine_parity_probe.spl`
+produced 19 byte-identical stdout lines in both modes, not just the array row.
+Local logs/probe are under `build/rel100-i64-seed-triage/` in the isolated
+checkout. Both `r1-*.stdout` SHA-256:
+`eb15b05c29977be1cbf89c445f95e5153f1e814686a699c5d174cfbc4c505973`.
+Both `parity-*.stdout` SHA-256:
+`a03fe3131f46e2cdaf3570f7b4cbe81e3e9764527ffda7c26f7b79407f8f507e`.
+
+The current release source delegates `RuntimeValue::from_int` to the
+range-checked scoped constructor; the linked root record
+`runtime_from_int_still_truncates_61bit_2026-08-17` already has a separate
+`verification_pending` state for its LLVM AOT and wider acceptance.
+Do not count this as a second independent implementation fix, or absorb
+that record's remaining obligation into the array-specific verification.
+
+The two original system SSpecs were not executed. A previous attempt to use
+this same seed's test harness (TODO #1151, PR #16212) stopped before examples
+on unsupported `@representation_boundary`; there is still no admitted
+self-hosted Windows runner here. Do not repeat that unchanged harness failure
+or count the raw fixture as 7/7 and 4/4 spec verdicts.
+Route this unclaimed P1 row to `verification_pending`: execute both named
+original specs unchanged on a compatible admitted runner, using
+`SIMPLE_PARITY_BIN` with verified intended producer identity and an engine
+witness. Preserve both spec receipts. If either fails, return to fixing.
+Astra reviewed the scope and status; no code changes or terminal closure.

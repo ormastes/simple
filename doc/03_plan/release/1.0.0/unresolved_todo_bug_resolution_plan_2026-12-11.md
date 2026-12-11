@@ -403,3 +403,15 @@ terminal claim-shape IDs create no assignments. No review blocker found.
   updated with the remaining exact criteria; the earlier pinned register
   is preserved as historical evidence.
 Candidate owner-shard check: `bug-db-shard.shs check` exit 0, 2,197 shards, 0 offenders, merged IDs unique.
+
+### P1 wide-integer triage follow-up at `b6a72529fbe9`
+
+`jit_array_element_i64_storage_truncation_2026-08-17` moves from open triage
+to verification pending. Exact original numeric roundtrip passed in both
+interpreter and strict JIT on the identified Windows seed; the unchanged
+19-line parity fixture is byte-identical across both modes. Both named
+SSpecs still require a compatible admitted runner; the linked root wide-int
+record retains its distinct LLVM AOT gate. Do not count two independent
+implementation fixes or two terminal closures. Astra concurs; no source
+implementation changed.
+Candidate owner-shard check: exit 0, 2,197 shards, zero offenders.
