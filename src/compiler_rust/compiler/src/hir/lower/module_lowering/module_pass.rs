@@ -584,7 +584,9 @@ impl Lowerer {
                         })
                         .collect();
                     let fn_ty = self.module.types.register(HirType::Function { params, ret: ret_ty });
-                    self.declared_function_value_types.insert(f.name.clone(), fn_ty);
+                    if self.declared_function_value_types.insert(f.name.clone(), fn_ty).is_some() {
+                        self.overloaded_function_names.insert(f.name.clone());
+                    }
                     if f.return_type.is_none() {
                         self.unannotated_fn_value_owner.insert(fn_ty, f.name.clone());
                     }

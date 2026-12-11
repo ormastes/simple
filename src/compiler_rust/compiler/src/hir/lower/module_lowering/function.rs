@@ -1878,6 +1878,7 @@ impl Lowerer {
             super::super::stmt_lowering::collect_tail_value_names(&effective_body.statements, &mut tail_value_names);
         }
         let saved_tail_value_names = std::mem::replace(&mut self.fn_tail_value_names, tail_value_names);
+        self.infer_open_lambda_locals(effective_body, declared_return_type, params_len, &mut ctx);
         let lowered_body = self.lower_block(effective_body, &mut ctx);
         self.fn_tail_value_names = saved_tail_value_names;
         self.value_tail_match = saved_value_tail_match;
