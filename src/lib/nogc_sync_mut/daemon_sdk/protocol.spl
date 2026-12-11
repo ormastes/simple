@@ -29,22 +29,7 @@ fn write_daemon_request(req: DaemonRequest, request_dir: text) -> text:
     mkdir_p(request_dir)
 
     val req_path = daemon_request_path_for(req.id, request_dir)
-
-    var parts: [text] = []
-    parts.push("id={req.id}")
-    parts.push("kind={req.kind}")
-    parts.push("timestamp={req.timestamp}")
-
-    # Serialize fields
-    val keys = req.fields.keys()
-    var i = 0
-    while i < keys.len():
-        val key = keys[i]
-        val value = req.fields[key] ?? ""
-        parts.push("field.{key}={value}")
-        i = i + 1
-
-    val content = parts.join("\n") + "\n"
+    val content = daemon_request_to_text(req)
 
     # Spool limits count UTF-8 bytes, independent of text.len() semantics.
     if str_len(content) > 1048576:
@@ -81,7 +66,25 @@ fn read_daemon_requests(request_dir: text) -> [DaemonRequest]:
     requests
 
 fn parse_request_file(path: text) -> DaemonRequest:
-    val content = daemon_spool_read(path)
+    daemon_request_from_text(daemon_spool_read(path))
+
+# The spool record text, shared by the file spool and the debug broker's pipe/socket frames.
+pub fn daemon_request_to_text(req: DaemonRequest) -> text:
+    var parts: [text] = []
+    parts.push("id={req.id}")
+    parts.push("kind={req.kind}")
+    parts.push("timestamp={req.timestamp}")
+    val keys = req.fields.keys()
+    var i = 0
+    while i < keys.len():
+        val key = keys[i]
+        val value = req.fields[key] ?? ""
+        parts.push("field.{key}={value}")
+        i = i + 1
+    parts.join("\n") + "\n"
+
+# Empty id = not a request (unparseable or an invalid spool id).
+pub fn daemon_request_from_text(content: text) -> DaemonRequest:
     if content == "":
         return DaemonRequest(id: "", kind: 0, timestamp: 0, fields: {})
 
@@ -123,21 +126,7 @@ fn write_daemon_response(resp: DaemonResponse, response_dir: text) -> bool:
     mkdir_p(response_dir)
 
     val resp_path = "{response_dir}/{resp.request_id}.resp"
-
-    var parts: [text] = []
-    parts.push("request_id={resp.request_id}")
-    parts.push("status={resp.status}")
-    parts.push("timestamp={resp.timestamp}")
-
-    val keys = resp.fields.keys()
-    var i = 0
-    while i < keys.len():
-        val key = keys[i]
-        val value = resp.fields[key] ?? ""
-        parts.push("field.{key}={value}")
-        i = i + 1
-
-    val content = parts.join("\n") + "\n"
+    val content = daemon_response_to_text(resp)
 
     # Spool limits count UTF-8 bytes, independent of text.len() semantics.
     if str_len(content) > 1048576:
@@ -162,7 +151,27 @@ fn read_daemon_response(request_id: text, response_dir: text) -> DaemonResponse:
     if not file_exists(resp_path):
         return DaemonResponse(request_id: "", status: -1, timestamp: 0, fields: {})
 
-    val content = daemon_spool_read(resp_path)
+    val parsed = daemon_response_from_text(daemon_spool_read(resp_path))
+    if parsed.request_id != request_id:
+        return DaemonResponse(request_id: "", status: -1, timestamp: 0, fields: {})
+    parsed
+
+pub fn daemon_response_to_text(resp: DaemonResponse) -> text:
+    var parts: [text] = []
+    parts.push("request_id={resp.request_id}")
+    parts.push("status={resp.status}")
+    parts.push("timestamp={resp.timestamp}")
+    val keys = resp.fields.keys()
+    var i = 0
+    while i < keys.len():
+        val key = keys[i]
+        val value = resp.fields[key] ?? ""
+        parts.push("field.{key}={value}")
+        i = i + 1
+    parts.join("\n") + "\n"
+
+# Empty request_id = not a response (unparseable or an invalid spool id).
+pub fn daemon_response_from_text(content: text) -> DaemonResponse:
     if content == "":
         return DaemonResponse(request_id: "", status: -1, timestamp: 0, fields: {})
 
@@ -190,7 +199,7 @@ fn read_daemon_response(request_id: text, response_dir: text) -> DaemonResponse:
                 fields[key] = value
         li = li + 1
 
-    if req_id != request_id:
+    if not daemon_spool_id_valid(req_id):
         return DaemonResponse(request_id: "", status: -1, timestamp: 0, fields: {})
     DaemonResponse(request_id: req_id, status: status, timestamp: timestamp, fields: fields)
 

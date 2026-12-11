@@ -15,6 +15,8 @@ use app.debug_broker.private_acl.{private_dir_status_windows, private_dir_status
 use app.debug_broker.lane.{IpcLaneV1, ipc_lane_transport_for}
 use std.daemon_sdk.client.{daemon_submit, daemon_poll_result}
 use std.io_runtime.{time_now_monotonic_ms}
+use std.nogc_sync_mut.daemon_sdk.protocol.{daemon_request_to_text, daemon_response_from_text}
+use app.debug_broker.sock_lane.{broker_sock_call}
 
 pub enum OwnerHealthV1:
     Live(incarnation: i64)
@@ -95,15 +97,30 @@ pub fn broker_call(cfg: DaemonConfig, req: BrokerRequestV1, timeout_ms: i64) -> 
     # them when they are missing, so an ordinary call never spawns icacls.
     if not file_exists(cfg.request_dir) or not file_exists(cfg.response_dir):
         broker_prepare_dirs(cfg)
-    # R27b: capability-tested lane; until a socket transport exists (todo 1132) every arm is file IPC.
-    match ipc_lane_transport_for(config_dir(cfg)).lane:
-        case IpcLaneV1.Socket: ()
+    # R27: the owner's advertised socket lane (named pipe / unix socket) when both sides can;
+    # a connect failure falls back to file IPC under the same request id (the owner's ledger
+    # dedups mutations, so a request is never run twice).
+    val lane = ipc_lane_transport_for(config_dir(cfg))
+    match lane.lane:
+        case IpcLaneV1.Socket:
+            val c = broker_sock_call(lane.endpoint, daemon_request_to_text(request_encode(req)), timeout_ms)
+            # An empty reply frame is the owner saying it could not publish an answer.
+            val resp = daemon_response_from_text(c.reply ?? "")
+            if resp.request_id != "":
+                return reply_or_error(req, resp)
+            if c.sent:
+                if op_changes_state(req.op):
+                    return reply_from_spool_timeout(req)
+                return broker_reply_v1(req.request_id, BrokerStatusV1.Error, "no reply on the socket lane: {c.error}", None, 0, 0, "")
         case IpcLaneV1.File: ()
     val resp = daemon_submit_and_wait(request_encode(req), cfg, timeout_ms)
     if resp.request_id == "" and resp.status == -1:
         if op_changes_state(req.op):
             return reply_from_spool_timeout(req)
         return broker_reply_v1(req.request_id, BrokerStatusV1.Error, "no reply within deadline", None, 0, 0, "")
+    reply_or_error(req, resp)
+
+fn reply_or_error(req: BrokerRequestV1, resp: DaemonResponse) -> BrokerReplyV1:
     match reply_decode(resp):
         case Ok(r): r
         case Err(e): broker_reply_v1(req.request_id, BrokerStatusV1.Error, "bad reply: {e}", None, 0, 0, "")

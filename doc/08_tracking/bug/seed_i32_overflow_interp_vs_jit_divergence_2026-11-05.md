@@ -142,7 +142,7 @@ Evidence: `test/fixtures/seed_interp/i32_out_of_range_binding_repro.spl`,
 interpreter mode. (Since todo 1134, 2026-12-10, that fixture's out-of-range
 literal binding is a compile-time E1003 on the JIT / native lanes; the
 fixture is now an expected-E1003 repro and the wrap below is interpreter-only,
-parity todo 1142.) Before (seed built from `ecb705896a4`):
+parity todo 1147.) Before (seed built from `ecb705896a4`):
 `i32_bind 3000000000 3000000000`. After: `i32_bind -1294967296 -1294967296`,
 identical to JIT. Rust test
 `interpreter::node_exec::declared_signed_binding_tests::out_of_range_value_bound_to_declared_i32_wraps`:

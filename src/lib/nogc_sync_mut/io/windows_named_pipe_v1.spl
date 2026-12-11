@@ -1,0 +1,260 @@
+# reason: OS transport boundary -- pipe/socket paths are host text, frames are raw bytes, handles/deadlines/lengths are native i64 by the Win64 and local_ipc_v1 ABIs.
+#![allow(primitive_api)]
+# Windows local named-pipe request/reply owner (debug broker pipe lane, todo 1132).
+# Pure Simple over direct Win64 externs; no C runtime twin is needed.
+#
+# Server: one first-instance byte pipe, PIPE_NOWAIT (so accept/read never block the owner loop),
+# PIPE_REJECT_REMOTE_CLIENTS, and a protected DACL granting only SYSTEM and the owner
+# ("D:P(A;;GA;;;SY)(A;;GA;;;OW)", the same descriptor windows_stdin_command_owner_v1 uses).
+# FILE_FLAG_FIRST_PIPE_INSTANCE makes a pre-created (squatted) name fail the listen.
+# One connection at a time: accept -> read one frame -> write one frame -> flush -> disconnect.
+# Client: CreateFileW on the name; a busy pipe (231) is retried until the deadline.
+# Every call carries one ipc_frame_v1 frame each way.
+#
+# Seed note: the interpreter dispatches CreateNamedPipeW / ConnectNamedPipe /
+# DisconnectNamedPipe / PeekNamedPipe only from the seed that carries the todo-1132
+# windows_abi.rs registration; an older seed aborts on the first call. Callers keep the pipe
+# lane opt-in until that seed is deployed.
+use std.nogc_sync_mut.io.windows_pty_abi.{CreateNamedPipeW, ConnectNamedPipe, PeekNamedPipe}
+use std.nogc_sync_mut.io.windows_process_owner_abi.{CreateFileW, CloseHandle, ReadFile, GetLastError, windows_abi_get_process_heap, windows_abi_heap_alloc, windows_abi_heap_free, windows_abi_read_ptr, windows_abi_write_ptr, windows_abi_security_attributes_size, windows_abi_security_attributes_descriptor_offset, windows_abi_security_attributes_inherit_offset}
+use std.nogc_sync_mut.io.retained_file_abi.{WriteFile, FlushFileBuffers}
+use std.nogc_sync_mut.io.windows_stdin_command_abi_v1.{ConvertStringSecurityDescriptorToSecurityDescriptorW}
+use std.nogc_sync_mut.io.windows_engine_pipe_abi_v1.{LocalFree}
+use std.nogc_sync_mut.io.windows_process_text.{windows_process_wide_linear_v1}
+use std.nogc_sync_mut.io.volatile_ops.{volatile_write_u8, volatile_read_u8, volatile_write_u32, volatile_read_u32}
+use std.nogc_sync_mut.io.ipc_frame_v1.{ipc_frame_complete_v1, ipc_frame_declared_len_v1}
+use std.io_runtime.{time_now_monotonic_ms, thread_sleep}
+
+@unsafe(reason: "Win64 server-side pipe instance reset after one request/reply; contract: 0 means the operation failed", capabilities: [ffi])
+extern fn DisconnectNamedPipe(pipe: i64) -> i32
+
+val BUF_BYTES: i64 = 65536
+# scratch DWORD slots after the data buffer
+val SLOT_A: i64 = 65536
+val SLOT_B: i64 = 65544
+val SLOT_C: i64 = 65552
+val SLOT_DESC: i64 = 65560
+val SLOT_SEC: i64 = 65600
+
+pub struct WindowsNamedPipeServerV1:
+    handle: i64
+    heap: i64
+    arena: i64
+    name: text
+
+pub struct WindowsNamedPipeClientV1:
+    handle: i64
+    heap: i64
+    arena: i64
+
+pub enum WindowsNamedPipeAcceptV1:
+    Connected
+    NoClient
+    ClientGone
+    Failed(reason: text)
+
+pub struct WindowsNamedPipeCallV1:
+    # true once any request byte was written: a failure after that is an unknown outcome.
+    sent: bool
+    reply: [u8]?
+    error: text
+
+# `\\.\pipe\simple-<tag>`. Backslashes are interpolated: a "\\\\" literal lexes to one
+# backslash on the current seed.
+pub fn windows_named_pipe_path_v1(tag: text) -> text:
+    val bs = "\\"
+    "{bs}{bs}.{bs}pipe{bs}simple-{tag}"
+
+fn arena_new() -> (i64, i64):
+    @when(os="windows"):
+    val heap = windows_abi_get_process_heap()
+    if heap == 0: return (0, 0)
+    (heap, windows_abi_heap_alloc(heap, BUF_BYTES + 128))
+    @else:
+    (0, 0)
+    @end
+
+@unsafe(reason: "first-instance owner-only nonblocking local byte pipe", capabilities: [ffi, raw_ptr])
+pub fn windows_named_pipe_listen_v1(path: text) -> Result<WindowsNamedPipeServerV1, text>:
+    @when(os="windows"):
+    val (heap, arena) = arena_new()
+    if arena == 0: return Err("named pipe arena allocation failed")
+    val sddl = windows_process_wide_linear_v1(heap, "D:P(A;;GA;;;SY)(A;;GA;;;OW)")
+    val wide = windows_process_wide_linear_v1(heap, path)
+    if sddl == 0 or wide == 0:
+        windows_abi_heap_free(heap, arena)
+        return Err("named pipe text allocation failed")
+    windows_abi_write_ptr(arena + SLOT_DESC, 0)
+    val converted = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1u32, arena + SLOT_DESC, 0)
+    val desc = windows_abi_read_ptr(arena + SLOT_DESC)
+    windows_abi_heap_free(heap, sddl)
+    if converted == 0 or desc == 0:
+        windows_abi_heap_free(heap, wide)
+        windows_abi_heap_free(heap, arena)
+        return Err("named pipe security descriptor failed ({GetLastError()})")
+    volatile_write_u32(arena + SLOT_SEC, windows_abi_security_attributes_size())
+    windows_abi_write_ptr(arena + SLOT_SEC + windows_abi_security_attributes_descriptor_offset(), desc)
+    volatile_write_u32(arena + SLOT_SEC + windows_abi_security_attributes_inherit_offset(), 0)
+    # PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE; PIPE_TYPE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS
+    val h = CreateNamedPipeW(wide, 524291u32, 9u32, 1u32, 65536u32, 65536u32, 0u32, arena + SLOT_SEC)
+    val err = GetLastError()
+    LocalFree(desc)
+    windows_abi_heap_free(heap, wide)
+    if h == -1 or h == 0:
+        windows_abi_heap_free(heap, arena)
+        return Err("CreateNamedPipeW failed ({err})")
+    Ok(WindowsNamedPipeServerV1(handle: h, heap: heap, arena: arena, name: path))
+    @else:
+    Err("named pipes are Windows-only")
+    @end
+
+# Zero-wait accept on the single instance.
+@unsafe(reason: "nonblocking ConnectNamedPipe on the owned instance", capabilities: [ffi])
+pub fn windows_named_pipe_accept_now_v1(s: WindowsNamedPipeServerV1) -> WindowsNamedPipeAcceptV1:
+    @when(os="windows"):
+    if ConnectNamedPipe(s.handle, 0) != 0:
+        return WindowsNamedPipeAcceptV1.Connected
+    val e = GetLastError()
+    if e == 535u32: return WindowsNamedPipeAcceptV1.Connected
+    if e == 536u32: return WindowsNamedPipeAcceptV1.NoClient
+    if e == 232u32: return WindowsNamedPipeAcceptV1.ClientGone
+    WindowsNamedPipeAcceptV1.Failed("ConnectNamedPipe failed ({e})")
+    @else:
+    WindowsNamedPipeAcceptV1.Failed("named pipes are Windows-only")
+    @end
+
+# Bytes available now; -1 = the other end is gone or the handle failed.
+@unsafe(reason: "zero-wait availability observation", capabilities: [ffi, raw_ptr])
+fn available_now(handle: i64, arena: i64) -> i64:
+    volatile_write_u32(arena + SLOT_A, 0)
+    if PeekNamedPipe(handle, 0, 0u32, 0, arena + SLOT_A, 0) == 0:
+        return -1
+    volatile_read_u32(arena + SLOT_A) as i64
+
+@unsafe(reason: "bounded read of bytes PeekNamedPipe reported available", capabilities: [ffi, raw_ptr])
+fn read_available(handle: i64, arena: i64, want: i64) -> [u8]?:
+    var n = want
+    if n > BUF_BYTES: n = BUF_BYTES
+    volatile_write_u32(arena + SLOT_B, 0)
+    if ReadFile(handle, arena, n as u32, arena + SLOT_B, 0) == 0:
+        return None
+    val got = volatile_read_u32(arena + SLOT_B) as i64
+    var out: [u8] = []
+    var i = 0
+    while i < got:
+        out.push(volatile_read_u8(arena + i))
+        i = i + 1
+    Some(out)
+
+# One whole frame or an error by the absolute monotonic deadline.
+fn read_frame(handle: i64, arena: i64, deadline_ms: i64) -> Result<[u8], text>:
+    var buf: [u8] = []
+    while not ipc_frame_complete_v1(buf):
+        if ipc_frame_declared_len_v1(buf) == -2:
+            return Err("frame over the size limit")
+        val avail = available_now(handle, arena)
+        if avail < 0:
+            return Err("peer closed the pipe ({GetLastError()})")
+        if avail == 0:
+            if time_now_monotonic_ms() >= deadline_ms:
+                return Err("no complete frame before the deadline ({buf.len()} bytes read)")
+            thread_sleep(2)
+            continue
+        val want = if ipc_frame_declared_len_v1(buf) >= 0: 4 + ipc_frame_declared_len_v1(buf) - buf.len() else: 4 - buf.len()
+        val take = if avail < want: avail else: want
+        match read_available(handle, arena, take):
+            case Some(chunk):
+                for b in chunk: buf.push(b)
+            case None:
+                return Err("ReadFile failed ({GetLastError()})")
+    Ok(buf)
+
+@unsafe(reason: "chunked write through the owned buffer; partial nonblocking writes are resumed", capabilities: [ffi, raw_ptr])
+fn write_all(handle: i64, arena: i64, bytes: [u8], deadline_ms: i64) -> Result<i64, text>:
+    var off = 0
+    while off < bytes.len():
+        var n = bytes.len() - off
+        if n > BUF_BYTES: n = BUF_BYTES
+        var i = 0
+        while i < n:
+            volatile_write_u8(arena + i, bytes[off + i] as i64)
+            i = i + 1
+        volatile_write_u32(arena + SLOT_C, 0)
+        if WriteFile(handle, arena, n as u32, arena + SLOT_C, 0) == 0:
+            return Err("WriteFile failed ({GetLastError()}) after {off} bytes")
+        val wrote = volatile_read_u32(arena + SLOT_C) as i64
+        off = off + wrote
+        if wrote == 0:
+            if time_now_monotonic_ms() >= deadline_ms:
+                return Err("write stalled before the deadline after {off} bytes")
+            thread_sleep(2)
+    Ok(off)
+
+pub fn windows_named_pipe_server_read_frame_v1(s: WindowsNamedPipeServerV1, deadline_ms: i64) -> Result<[u8], text>:
+    read_frame(s.handle, s.arena, deadline_ms)
+
+pub fn windows_named_pipe_server_write_v1(s: WindowsNamedPipeServerV1, frame: [u8], deadline_ms: i64) -> Result<i64, text>:
+    write_all(s.handle, s.arena, frame, deadline_ms)
+
+# Waits for the client to drain the reply, then frees the instance for the next client.
+@unsafe(reason: "flush then reset the owned instance", capabilities: [ffi])
+pub fn windows_named_pipe_server_disconnect_v1(s: WindowsNamedPipeServerV1) -> bool:
+    @when(os="windows"):
+    FlushFileBuffers(s.handle)
+    DisconnectNamedPipe(s.handle) != 0
+    @else:
+    false
+    @end
+
+@unsafe(reason: "closes the owned instance and frees its arena once", capabilities: [ffi, raw_ptr])
+pub fn windows_named_pipe_close_v1(s: WindowsNamedPipeServerV1) -> bool:
+    @when(os="windows"):
+    DisconnectNamedPipe(s.handle)
+    val ok = CloseHandle(s.handle) != 0
+    windows_abi_heap_free(s.heap, s.arena)
+    ok
+    @else:
+    false
+    @end
+
+# Connect, send one frame, read one frame, close. `sent` says whether the request may have
+# reached the owner (a connect failure never did: callers may fall back to file IPC).
+@unsafe(reason: "client pipe handle owned for one call", capabilities: [ffi, raw_ptr])
+pub fn windows_named_pipe_call_v1(path: text, frame: [u8], timeout_ms: i64) -> WindowsNamedPipeCallV1:
+    @when(os="windows"):
+    val deadline = time_now_monotonic_ms() + timeout_ms
+    val (heap, arena) = arena_new()
+    if arena == 0: return WindowsNamedPipeCallV1(sent: false, reply: None, error: "named pipe arena allocation failed")
+    val wide = windows_process_wide_linear_v1(heap, path)
+    if wide == 0:
+        windows_abi_heap_free(heap, arena)
+        return WindowsNamedPipeCallV1(sent: false, reply: None, error: "named pipe text allocation failed")
+    var h: i64 = -1
+    var last: u32 = 0u32
+    while true:
+        # GENERIC_READ | GENERIC_WRITE, no sharing, OPEN_EXISTING
+        h = CreateFileW(wide, 3221225472u32, 0u32, 0, 3u32, 0u32, 0)
+        if h != -1 and h != 0:
+            break
+        last = GetLastError()
+        if last != 231u32 or time_now_monotonic_ms() >= deadline:
+            break
+        thread_sleep(5)
+    windows_abi_heap_free(heap, wide)
+    if h == -1 or h == 0:
+        windows_abi_heap_free(heap, arena)
+        return WindowsNamedPipeCallV1(sent: false, reply: None, error: "connect failed ({last})")
+    val w = write_all(h, arena, frame, deadline)
+    var result = WindowsNamedPipeCallV1(sent: true, reply: None, error: "")
+    match w:
+        case Err(e): result = WindowsNamedPipeCallV1(sent: true, reply: None, error: e)
+        case Ok(_):
+            match read_frame(h, arena, deadline):
+                case Ok(r): result = WindowsNamedPipeCallV1(sent: true, reply: Some(r), error: "")
+                case Err(e): result = WindowsNamedPipeCallV1(sent: true, reply: None, error: e)
+    CloseHandle(h)
+    windows_abi_heap_free(heap, arena)
+    result
+    @else:
+    WindowsNamedPipeCallV1(sent: false, reply: None, error: "named pipes are Windows-only")
+    @end

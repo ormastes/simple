@@ -3,7 +3,7 @@
 # unverifiable host reports Unverified and broker_private_dir fails closed.
 use std.spec.{describe, it, expect}
 use std.io_runtime.{dir_remove_all, host_os, is_dir, process_run, env_get, mkdir_p, env_set_process, env_remove_process}
-use app.debug_broker.private_acl.{PrivateDirV1, acl_listing_is_user_only, acl_removal_plan, private_dir_status_windows, private_dir_verify_windows, private_dir_status_word}
+use app.debug_broker.private_acl.{whoami_csv_sid, sddl_alias_sid, sddl_dacl_aces, sddl_dacl_is_user_only, sddl_removal_plan, utf16le_ascii, PrivateDirV1, acl_listing_is_user_only, acl_removal_plan, private_dir_status_windows, private_dir_verify_windows, private_dir_status_word}
 use app.debug_broker.transport.{broker_private_dir, broker_prepare_dirs, broker_config}
 
 val ROOT: text = "build/tmp/broker_private_acl_spec"
@@ -33,6 +33,44 @@ describe "acl listing parser":
         val r = acl_removal_plan("C:\w S-1-5-21-1-2-3-1001:(OI)(CI)(F)\n    Everyone:(R)\n", "C:\w", "alice", "PC\alice")
         expect(r.is_err()).to_equal(true)
         expect(r.unwrap_err().contains("self-lockout")).to_equal(true)
+
+val USID: text = "S-1-5-21-1-2-3-1001"
+
+describe "R21 SID-based DACL check":
+    it "parses the user SID from whoami csv output (any account spelling)":
+        expect(whoami_csv_sid("\"AzureAD\First Last\",\"S-1-12-1-5-6-7-8\"\r\n")).to_equal("S-1-12-1-5-6-7-8")
+        expect(whoami_csv_sid("garbage")).to_equal("")
+
+    it "resolves SDDL aliases and reads DACL ACEs only":
+        expect(sddl_alias_sid("SY")).to_equal("S-1-5-18")
+        val aces = sddl_dacl_aces("w\r\nD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;{USID})S:(AU;FA;FA;;;WD)")
+        expect(aces.len()).to_equal(2)
+        expect(aces[1].1).to_equal(USID)
+
+    it "accepts user + SYSTEM + Administrators by SID, independent of host language":
+        expect(sddl_dacl_is_user_only("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{USID})", USID)).to_equal(true)
+        expect(sddl_dacl_is_user_only("D:PAI(A;OICI;FA;;;S-1-5-18)(A;OICI;0x1200a9;;;{USID})", USID)).to_equal(true)
+
+    it "rejects Users / Everyone / another user, and a DACL without the user":
+        expect(sddl_dacl_is_user_only("D:(A;OICI;FA;;;{USID})(A;OICIID;0x1200a9;;;BU)", USID)).to_equal(false)
+        expect(sddl_dacl_is_user_only("D:(A;;FA;;;{USID})(A;;FR;;;WD)", USID)).to_equal(false)
+        expect(sddl_dacl_is_user_only("D:(A;;FA;;;{USID})(A;;FA;;;S-1-5-21-1-2-3-1002)", USID)).to_equal(false)
+        expect(sddl_dacl_is_user_only("D:(A;;FA;;;SY)", USID)).to_equal(false)
+        expect(sddl_dacl_is_user_only("", USID)).to_equal(false)
+
+    it "a deny ACE does not widen access":
+        expect(sddl_dacl_is_user_only("D:(D;;FA;;;WD)(A;;FA;;;{USID})", USID)).to_equal(true)
+
+    it "removal plan names foreign principals by *SID and refuses self-lockout / unknown alias":
+        val p = sddl_removal_plan("D:(A;;FA;;;{USID})(A;;FR;;;WD)(A;;FR;;;BU)(A;;FA;;;SY)", USID).unwrap()
+        expect(p.len()).to_equal(2)
+        expect(p[0]).to_equal("*S-1-1-0")
+        expect(p[1]).to_equal("*S-1-5-32-545")
+        expect(sddl_removal_plan("D:(A;;FR;;;WD)", USID).is_err()).to_equal(true)
+        expect(sddl_removal_plan("D:(A;;FA;;;{USID})(A;;FR;;;ZZ)", USID).is_err()).to_equal(true)
+
+    it "decodes icacls /save UTF-16LE output":
+        expect(utf16le_ascii([68u8, 0u8, 58u8, 0u8, 40u8, 0u8])).to_equal("D:(")
 
 describe "windows private dir status":
     it "Windows: a made-private dir verifies as Private and its real icacls listing is user-only":

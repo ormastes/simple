@@ -1,17 +1,17 @@
 """
 ## Purpose and audience
-System specification and operator manual for target-authoritative `@naked` startup selection (`startup_target_selector_v1.spl`), Linux ARM64 & x86_64 startup twins, pure-Simple `crt_common.spl`, CMake fail-closed behavior, cross-target isolation, and `release/support.sdn` channel matrix enforcement.
+System specification and operator manual for target-authoritative `@naked` startup selection (`startup_target_selector_v1.spl`), all 17 hosted and baremetal `start.spl` twins, pure-Simple `crt_common.spl` & `crt_linux.spl`, native AArch64 startup/CRT ELF evidence (`m1_pilot2_startup_aarch64_2026-12-11.sdn`), CMake fail-closed behavior, cross-target isolation, and `release/support.sdn` channel matrix enforcement.
 Audience: Compiler backend, linker, OS/HAL, and release engineers.
 Requirements covered: REQ-PRSB-006, REQ-PRSB-007.
 
 ## Operator workflow
-Run `src/compiler_rust/target/bootstrap/simple test test/03_system/runtime/pure_simple_startup_and_crt_spec.spl` and score via `sh scripts/check/sspec-score-seed-lane.shs test/03_system/runtime/pure_simple_startup_and_crt_spec.spl`.
+Run `src/compiler_rust/target/bootstrap/simple test test/03_system/runtime/pure_simple_startup_and_crt_spec.spl`, run `sh scripts/check/check-aarch64-startup-native.shs`, and score via `sh scripts/check/sspec-score-seed-lane.shs test/03_system/runtime/pure_simple_startup_and_crt_spec.spl`.
 
 ## Compatibility and limitations
-Verifies target selection, object validation negative controls, channel matrix checks, and presence of verified `start.spl` / `crt_common.spl` / fail-closed `CMakeLists.txt` artifacts in the repository. Real native Windows x64/MSVC loader execution remains gated on a Windows runner.
+Verifies all 17 `start.spl` twins on disk, authoritative hosted and baremetal provider selection, object validation negative controls, channel matrix checks, `crt_linux.c`/`crt_linux.spl`/`crt_common.spl` artifacts, fail-closed `CMakeLists.txt` guards, and real native Linux AArch64 `-nostdlib` ELF execution evidence. Real native Windows x64/MSVC loader execution remains gated on a Windows runner.
 
 ## Verification guidance and troubleshooting
-Inspect `src/lib/common/rt_hal/migration/startup_target_selector_v1.spl`, `src/runtime/startup/linux/arm64/start.spl`, `src/runtime/startup/common/crt_common.spl`, and `src/runtime/startup/CMakeLists.txt`.
+Inspect `src/lib/common/rt_hal/migration/startup_target_selector_v1.spl`, `src/runtime/startup/linux/arm64/start.spl`, `src/runtime/startup/linux/crt_linux.spl`, `src/runtime/startup/common/crt_common.spl`, `src/runtime/startup/CMakeLists.txt`, and `doc/08_tracking/evidence/m1_pilot2_startup_aarch64_2026-12-11.sdn`.
 """
 # Lifecycle: doc/01_research/local/pure_simple_runtime_startup_bootstrap.md ; doc/03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md ; doc/04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon_v1.md ; doc/05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md
 # @manual_section: primary
@@ -21,8 +21,8 @@ use std.spec.step
 use std.nogc_sync_mut.io_runtime.{file_exists, file_read}
 use std.common.rt_hal.migration.startup_target_selector_v1.{
     StartupExecModeV1, StartupTargetSpecV1, StartupObjectCheckV1,
-    select_startup_provider_v1, validate_startup_object_target_v1,
-    channel_startup_matrix_ready_v1
+    select_startup_provider_v1, startup_crt_handoff_symbol_v1,
+    validate_startup_object_target_v1, channel_startup_matrix_ready_v1
 }
 
 # @step: Verify cross-compilation target selection with poisoned host defaults and module entry restrictions
@@ -45,6 +45,15 @@ fn step_verify_cross_target_startup_selection() -> text:
         object_format: "coff",
         exec_mode: StartupExecModeV1.HostedExe
     )).unwrap()
+    val mac_arm64 = select_startup_provider_v1(StartupTargetSpecV1(
+        host_triple: "x86_64-unknown-linux-gnu",
+        target_triple: "aarch64-apple-darwin",
+        os: "macos",
+        arch: "arm64",
+        abi: "macho",
+        object_format: "macho",
+        exec_mode: StartupExecModeV1.HostedExe
+    )).unwrap()
     val shlib_err = match select_startup_provider_v1(StartupTargetSpecV1(
         host_triple: "x86_64-unknown-linux-gnu",
         target_triple: "x86_64-unknown-linux-gnu",
@@ -56,22 +65,99 @@ fn step_verify_cross_target_startup_selection() -> text:
     )):
         case Ok(_): "UNEXPECTED_OK"
         case Err(e): if e.contains("STARTUP_FORBIDDEN_FOR_MODULE"): "STARTUP_FORBIDDEN_FOR_MODULE" else: e
-    val mac_err = match select_startup_provider_v1(StartupTargetSpecV1(
+    val wasi_err = match select_startup_provider_v1(StartupTargetSpecV1(
+        host_triple: "x86_64-unknown-linux-gnu",
+        target_triple: "wasm32-wasi",
+        os: "wasi",
+        arch: "wasm32",
+        abi: "wasi",
+        object_format: "wasm",
+        exec_mode: StartupExecModeV1.WasiModule
+    )):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("STARTUP_FORBIDDEN_FOR_MODULE"): "STARTUP_FORBIDDEN_FOR_MODULE" else: e
+    val mac_bad_arch = match select_startup_provider_v1(StartupTargetSpecV1(
         host_triple: "aarch64-apple-darwin",
-        target_triple: "aarch64-apple-darwin",
+        target_triple: "riscv64-apple-darwin",
         os: "macos",
-        arch: "arm64",
+        arch: "riscv64",
         abi: "macho",
         object_format: "macho",
         exec_mode: StartupExecModeV1.HostedExe
     )):
         case Ok(_): "UNEXPECTED_OK"
         case Err(e): if e.contains("MISSING_STARTUP_PROVIDER"): "MISSING_STARTUP_PROVIDER" else: e
+    val unknown_os = match select_startup_provider_v1(StartupTargetSpecV1(
+        host_triple: "x86_64-unknown-linux-gnu",
+        target_triple: "x86_64-unknown-plan9",
+        os: "plan9",
+        arch: "x86_64",
+        abi: "elf",
+        object_format: "elf",
+        exec_mode: StartupExecModeV1.HostedExe
+    )):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("UNKNOWN_STARTUP_TARGET"): "UNKNOWN_STARTUP_TARGET" else: e
     val has_arm64_twin = file_exists(lin_arm64.entry_source)
     val has_crt_spl = file_exists(lin_arm64.crt_source)
     val cmake_txt = file_read("src/runtime/startup/CMakeLists.txt")
     val cmake_fatal = cmake_txt.contains("no silent linux fallback") and cmake_txt.contains("no pointer-size fallback")
-    "lin_entry={lin_arm64.entry_source};win_sym={win_arm64.entry_symbol};win_fmt={win_arm64.object_format};shlib_err={shlib_err};mac_err={mac_err};arm64_twin={has_arm64_twin};crt_spl={has_crt_spl};cmake_fatal={cmake_fatal}"
+    "lin_entry={lin_arm64.entry_source};win_sym={win_arm64.entry_symbol};win_fmt={win_arm64.object_format};mac_entry={mac_arm64.entry_source};mac_sym={mac_arm64.entry_symbol};shlib_err={shlib_err};wasi_err={wasi_err};mac_bad_arch={mac_bad_arch};unknown_os={unknown_os};arm64_twin={has_arm64_twin};crt_spl={has_crt_spl};cmake_fatal={cmake_fatal}"
+
+fn _check_twin_selected(triple: text, os_name: text, arch_name: text, abi_name: text, fmt_name: text, mode: StartupExecModeV1, expected_crt: text, expected_sym: text, expected_handoff: text) -> bool:
+    val spec = StartupTargetSpecV1(
+        host_triple: "x86_64-unknown-linux-gnu",
+        target_triple: triple,
+        os: os_name,
+        arch: arch_name,
+        abi: abi_name,
+        object_format: fmt_name,
+        exec_mode: mode
+    )
+    val sel = select_startup_provider_v1(spec)
+    val handoff = startup_crt_handoff_symbol_v1(spec)
+    match sel:
+        case Ok(s):
+            match handoff:
+                case Ok(h):
+                    file_exists(s.entry_source) and s.crt_source == expected_crt and s.entry_symbol == expected_sym and s.object_format == fmt_name and h == expected_handoff
+                case Err(_):
+                    false
+        case Err(_):
+            false
+
+# @step: Verify all 17 hosted and baremetal start.spl twins, Linux CRT twins, and native AArch64 ELF evidence
+fn step_verify_all_seventeen_twins_and_aarch64_evidence() -> text:
+    var hosted_ok = 0
+    if _check_twin_selected("x86_64-unknown-linux-gnu", "linux", "x86_64", "gnu", "elf", StartupExecModeV1.HostedExe, "src/runtime/startup/common/crt_common.spl", "_start", "__spl_start"): hosted_ok = hosted_ok + 1
+    if _check_twin_selected("i686-unknown-linux-gnu", "linux", "x86", "gnu", "elf", StartupExecModeV1.HostedExe, "src/runtime/startup/common/crt_common.spl", "_start", "__spl_start"): hosted_ok = hosted_ok + 1
+    if _check_twin_selected("aarch64-unknown-linux-gnu", "linux", "arm64", "gnu", "elf", StartupExecModeV1.HostedExe, "src/runtime/startup/common/crt_common.spl", "_start", "__spl_start"): hosted_ok = hosted_ok + 1
+    if _check_twin_selected("riscv64-unknown-linux-gnu", "linux", "riscv64", "gnu", "elf", StartupExecModeV1.HostedExe, "src/runtime/startup/common/crt_common.spl", "_start", "__spl_start"): hosted_ok = hosted_ok + 1
+    if _check_twin_selected("x86_64-unknown-freebsd", "freebsd", "x86_64", "elf", "elf", StartupExecModeV1.HostedExe, "src/runtime/startup/common/crt_common.spl", "_start", "__spl_start"): hosted_ok = hosted_ok + 1
+    if _check_twin_selected("i386-unknown-freebsd", "freebsd", "x86", "elf", "elf", StartupExecModeV1.HostedExe, "src/runtime/startup/common/crt_common.spl", "_start", "__spl_start"): hosted_ok = hosted_ok + 1
+    if _check_twin_selected("x86_64-pc-windows-msvc", "windows", "x86_64", "msvc", "coff", StartupExecModeV1.HostedExe, "src/runtime/startup/common/crt_common.spl", "mainCRTStartup", "__spl_start_win"): hosted_ok = hosted_ok + 1
+    if _check_twin_selected("i686-pc-windows-msvc", "windows", "x86", "msvc", "coff", StartupExecModeV1.HostedExe, "src/runtime/startup/common/crt_common.spl", "mainCRTStartup", "__spl_start_win"): hosted_ok = hosted_ok + 1
+    if _check_twin_selected("aarch64-pc-windows-msvc", "windows", "arm64", "msvc", "coff", StartupExecModeV1.HostedExe, "src/runtime/startup/common/crt_common.spl", "mainCRTStartup", "__spl_start_win"): hosted_ok = hosted_ok + 1
+    if _check_twin_selected("x86_64-apple-darwin", "macos", "x86_64", "macho", "macho", StartupExecModeV1.HostedExe, "src/runtime/startup/common/crt_common.spl", "__start", "__spl_start"): hosted_ok = hosted_ok + 1
+    if _check_twin_selected("aarch64-apple-darwin", "macos", "arm64", "macho", "macho", StartupExecModeV1.HostedExe, "src/runtime/startup/common/crt_common.spl", "__start", "__spl_start"): hosted_ok = hosted_ok + 1
+
+    var bare_ok = 0
+    if _check_twin_selected("armv7a-none-eabi", "none", "arm32", "eabi", "elf", StartupExecModeV1.Baremetal, "src/runtime/startup/baremetal/crt_baremetal.c", "_start", "__spl_start_bare"): bare_ok = bare_ok + 1
+    if _check_twin_selected("aarch64-none-elf", "none", "arm64", "elf", "elf", StartupExecModeV1.Baremetal, "src/runtime/startup/baremetal/crt_baremetal.c", "_start", "__spl_start_bare"): bare_ok = bare_ok + 1
+    if _check_twin_selected("riscv32-none-elf", "none", "riscv32", "elf", "elf", StartupExecModeV1.Baremetal, "src/runtime/startup/baremetal/crt_baremetal.c", "_start", "__spl_start_bare"): bare_ok = bare_ok + 1
+    if _check_twin_selected("riscv64-none-elf", "none", "riscv64", "elf", "elf", StartupExecModeV1.Baremetal, "src/runtime/startup/baremetal/crt_baremetal.c", "_start", "__spl_start_bare"): bare_ok = bare_ok + 1
+    if _check_twin_selected("i686-none-elf", "none", "x86", "elf", "elf", StartupExecModeV1.Baremetal, "src/runtime/startup/baremetal/crt_baremetal.c", "_start", "__spl_start_bare"): bare_ok = bare_ok + 1
+    if _check_twin_selected("x86_64-none-elf", "none", "x86_64", "elf", "elf", StartupExecModeV1.Baremetal, "src/runtime/startup/baremetal/crt_baremetal.c", "_start", "__spl_start_bare"): bare_ok = bare_ok + 1
+
+    val total_twins = hosted_ok + bare_ok
+    val has_crt_linux_spl = file_exists("src/runtime/startup/linux/crt_linux.spl")
+    val crt_linux_c = file_read("src/runtime/startup/linux/crt_linux.c")
+    val crt_c_arches = crt_linux_c.contains("__aarch64__") and crt_linux_c.contains("__riscv")
+    val ev_path = "doc/08_tracking/evidence/m1_pilot2_startup_aarch64_2026-12-11.sdn"
+    val ev_exists = file_exists(ev_path)
+    val ev_txt = if ev_exists: file_read(ev_path) else: ""
+    val ev_pass = ev_txt.contains("status: \"PASS\"") and ev_txt.contains("stdout_observed: \"init:main(argc=3,argv1=hello,argv2=arm64):fini\"") and ev_txt.contains("exit_code_observed: 42") and ev_txt.contains("negative_control_verdict: \"REJECTED_TRAILING_RET\"")
+    "hosted_ok={hosted_ok};bare_ok={bare_ok};total_twins={total_twins};crt_linux_spl={has_crt_linux_spl};crt_c_arches={crt_c_arches};aarch64_evidence={ev_pass}"
 
 # @step: Verify startup object negative controls (trailing ret, prologue leak, wrong-target cache) and release/support.sdn channel gates
 fn step_verify_startup_negative_controls_and_matrix() -> text:
@@ -121,16 +207,33 @@ describe "Pure Simple Startup Selection, Naked Twin and Channel Matrix":
         # @req REQ-PRSB-006
         # @req REQ-PRSB-007
         # @capture(exec): cross-target startup resolution and fail-closed CMake/module checks
-        step("Resolve Linux ARM64 & Windows ARM64 cross-compile startup entries, reject SharedLib/missing macOS, and verify CMakeLists.txt fatal guards")
+        step("Resolve Linux ARM64, Windows ARM64, and macOS ARM64 cross-compile startup entries, reject SharedLib/WASI/unknown OS/missing arch, and verify CMakeLists.txt fatal guards")
         val out = step_verify_cross_target_startup_selection()
         expect(out).to_contain("lin_entry=src/runtime/startup/linux/arm64/start.spl") # oracle: target triple selects linux/arm64/start.spl even from Windows host
         expect(out).to_contain("win_sym=mainCRTStartup") # oracle: Windows MSVC target uses mainCRTStartup COFF entry
         expect(out).to_contain("win_fmt=coff") # oracle: Windows target requires COFF object format
+        expect(out).to_contain("mac_entry=src/runtime/startup/macos/arm64/start.spl") # oracle: macOS ARM64 resolves adjacent start.spl twin
+        expect(out).to_contain("mac_sym=__start") # oracle: macOS Mach-O entry uses __start symbol
         expect(out).to_contain("shlib_err=STARTUP_FORBIDDEN_FOR_MODULE") # oracle: shared library forbids process _start
-        expect(out).to_contain("mac_err=MISSING_STARTUP_PROVIDER") # oracle: missing macOS twin fails closed before link
+        expect(out).to_contain("wasi_err=STARTUP_FORBIDDEN_FOR_MODULE") # oracle: WASI module forbids hosted _start
+        expect(out).to_contain("mac_bad_arch=MISSING_STARTUP_PROVIDER") # oracle: unsupported arch on macOS fails closed
+        expect(out).to_contain("unknown_os=UNKNOWN_STARTUP_TARGET") # oracle: unknown OS fails closed
         expect(out).to_contain("arm64_twin=true") # oracle: linux/arm64/start.spl twin exists on disk
         expect(out).to_contain("crt_spl=true") # oracle: common/crt_common.spl exists on disk
         expect(out).to_contain("cmake_fatal=true") # oracle: CMakeLists.txt fails fatally instead of guessing linux/x86
+
+    it "verifies all 17 hosted and baremetal start.spl twins, Linux CRT twins, and native AArch64 ELF evidence":
+        # @req REQ-PRSB-006
+        # @req REQ-PRSB-007
+        # @capture(exec): all 17 startup twins on disk, baremetal crt_baremetal.c/_start/__spl_start_bare resolution, and native AArch64 ELF evidence
+        step("Verify all 11 hosted and 6 baremetal start.spl twins exist and resolve via select_startup_provider_v1, check crt_linux.c/crt_linux.spl, and validate m1_pilot2_startup_aarch64_2026-12-11.sdn")
+        val out = step_verify_all_seventeen_twins_and_aarch64_evidence()
+        expect(out).to_contain("hosted_ok=11") # oracle: all 11 hosted start.spl twins exist and resolve with expected format and symbol
+        expect(out).to_contain("bare_ok=6") # oracle: all 6 baremetal start.spl twins exist and resolve to crt_baremetal.c / _start / __spl_start_bare
+        expect(out).to_contain("total_twins=17") # oracle: total qualified start.spl twins equals 17
+        expect(out).to_contain("crt_linux_spl=true") # oracle: pure-Simple crt_linux.spl exists on disk
+        expect(out).to_contain("crt_c_arches=true") # oracle: crt_linux.c supports __aarch64__ and __riscv syscalls
+        expect(out).to_contain("aarch64_evidence=true") # oracle: m1_pilot2_startup_aarch64_2026-12-11.sdn records PASS with stdout, exit 42, and negative control rejection
 
     it "rejects trailing ret, prologue leaks, wrong-target objects, and Linux-only RC claims":
         # @req REQ-PRSB-006

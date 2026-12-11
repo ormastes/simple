@@ -225,7 +225,7 @@ Grouping notes:
   - `c-api` is the five root facades (`__init__`, `backend_port`,
     `compiler_services`, `di`, `treesitter`);
   - `c-fixtures` is the compiler's own test packages (`test/`,
-    `test_module/`, `test_pkg/`, `test_compile_entry.spl`);
+    `test_module/`, `test_pkg/`);
   - `weaving/` goes to `c-mdsoc`.
 - **llm_caret** (943 code) splits by its own structure:
   - `app-caret-components` (`claude_full/components`, 250);
