@@ -1855,7 +1855,22 @@ impl Lowerer {
                 self.value_tail_match = Some(tail as *const ast::Node as usize);
             }
         }
+        // A bare name that is the implicit return value of a function with a
+        // typed non-optional return is a slot write, not an Option use: a
+        // presence guard still narrows it and the tail returns the payload.
+        let mut tail_value_names = std::collections::HashSet::new();
+        if declared_return_type.is_some_and(|ty| {
+            !self.is_optional_source_type(ty)
+                && !matches!(
+                    self.module.types.get(ty),
+                    None | Some(HirType::Any) | Some(HirType::Nil) | Some(HirType::Void)
+                )
+        }) {
+            super::super::stmt_lowering::collect_tail_value_names(&effective_body.statements, &mut tail_value_names);
+        }
+        let saved_tail_value_names = std::mem::replace(&mut self.fn_tail_value_names, tail_value_names);
         let lowered_body = self.lower_block(effective_body, &mut ctx);
+        self.fn_tail_value_names = saved_tail_value_names;
         self.value_tail_match = saved_value_tail_match;
         let mut body = match lowered_body {
             Ok(body) => body,

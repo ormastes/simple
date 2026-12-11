@@ -102,25 +102,53 @@ fn diverging_absence_guard_subject(node: &Node) -> Option<&str> {
 /// Such a block hands the Option on to whatever joins it (`if x.?: x else:
 /// other()` as a match-arm or `val` value), so the name is still an Option
 /// view there.
-fn tail_value_is_name(stmts: &[Node], is_name: &dyn Fn(&Expr) -> bool) -> bool {
+fn tail_value_is_name(stmts: &[Node], is_name: &dyn Fn(&Expr) -> bool, slotted: &std::collections::HashSet<usize>) -> bool {
     match stmts.last() {
-        Some(Node::Expression(expr)) => is_name(expr),
+        // A tail that is the function's typed non-optional return value
+        // (`Lowerer::fn_tail_value_names`) is a slot write, not an Option use.
+        Some(node @ Node::Expression(expr)) => is_name(expr) && !slotted.contains(&(node as *const Node as usize)),
         Some(Node::If(stmt)) => {
-            tail_value_is_name(&stmt.then_block.statements, is_name)
+            tail_value_is_name(&stmt.then_block.statements, is_name, slotted)
                 || stmt
                     .elif_branches
                     .iter()
-                    .any(|(_, _, block)| tail_value_is_name(&block.statements, is_name))
+                    .any(|(_, _, block)| tail_value_is_name(&block.statements, is_name, slotted))
                 || stmt
                     .else_block
                     .as_ref()
-                    .is_some_and(|block| tail_value_is_name(&block.statements, is_name))
+                    .is_some_and(|block| tail_value_is_name(&block.statements, is_name, slotted))
         }
         Some(Node::Match(stmt)) => stmt
             .arms
             .iter()
-            .any(|arm| tail_value_is_name(&arm.body.statements, is_name)),
+            .any(|arm| tail_value_is_name(&arm.body.statements, is_name, slotted)),
         _ => false,
+    }
+}
+
+/// Collects the addresses of the bare-name expression statements that are the
+/// value of `stmts` -- its last statement, through a tail `if`/`elif`/`else`
+/// or `match`. See `Lowerer::fn_tail_value_names`.
+pub(super) fn collect_tail_value_names(stmts: &[Node], out: &mut std::collections::HashSet<usize>) {
+    match stmts.last() {
+        Some(node @ Node::Expression(Expr::Identifier(_))) => {
+            out.insert(node as *const Node as usize);
+        }
+        Some(Node::If(stmt)) => {
+            collect_tail_value_names(&stmt.then_block.statements, out);
+            for (_, _, block) in &stmt.elif_branches {
+                collect_tail_value_names(&block.statements, out);
+            }
+            if let Some(block) = &stmt.else_block {
+                collect_tail_value_names(&block.statements, out);
+            }
+        }
+        Some(Node::Match(stmt)) => {
+            for arm in &stmt.arms {
+                collect_tail_value_names(&arm.body.statements, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -131,7 +159,7 @@ fn tail_value_is_name(stmts: &[Node], is_name: &dyn Fn(&Expr) -> bool) -> bool {
 /// `x` in `if x.?: x else: other()` typed the join as the payload while the
 /// sibling arm still produced `T?`
 /// (doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md).
-fn tail_keeps_optional_view(name: &str, tail: &[Node]) -> bool {
+fn tail_keeps_optional_view(name: &str, tail: &[Node], slotted: &std::collections::HashSet<usize>) -> bool {
     let names = std::cell::RefCell::new(vec![name.to_string()]);
     loop {
         let before = names.borrow().len();
@@ -202,7 +230,7 @@ fn tail_keeps_optional_view(name: &str, tail: &[Node]) -> bool {
         Node::Match(stmt) => is_name(&stmt.subject),
         _ => false,
     };
-    if tail_value_is_name(tail, &is_name) {
+    if tail_value_is_name(tail, &is_name, slotted) {
         return true;
     }
     let probe = super::module_lowering::AstProbe { expr: &expr_probe, node: &node_probe };
@@ -773,7 +801,7 @@ impl Lowerer {
                 _ => return None,
             }
         };
-        if tail_keeps_optional_view(name, tail) {
+        if tail_keeps_optional_view(name, tail, &self.fn_tail_value_names) {
             return None;
         }
         let narrowed_idx = ctx.add_local(name.to_string(), payload_ty, mutability);
@@ -2229,6 +2257,13 @@ impl Lowerer {
                     self.lower_match_with(subject, arms, form, ctx)?
                 } else {
                     self.lower_expr(expr, ctx)?
+                };
+                // The function's implicit return value: a narrowed name goes
+                // into the declared return slot as its payload.
+                let hir_expr = if self.fn_tail_value_names.contains(&(node as *const Node as usize)) {
+                    self.narrowed_value_for_slot(hir_expr, ctx.return_type, ctx)
+                } else {
+                    hir_expr
                 };
                 Ok(vec![HirStmt::Expr(hir_expr)])
             }
