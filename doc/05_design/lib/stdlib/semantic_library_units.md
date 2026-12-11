@@ -1316,6 +1316,19 @@ dependencies that were only SHA-256 and `c-driver -> std-sosix-base`, and gains
   `verify_v2` at claim; after the split it would not. Not applied; needs a
   Fable/owner call.
 
+Leave (-7, 95 -> 88, upward 59 -> 58, three commits). 23 files leave
+`src/lib` because only apps import them. `notebook/` (12 files, all of unit
+lsp) goes to `src/app/notebook/nogc_sync_mut` (compiler/app unit
+app-test-runner, beside its earliest importer `gpu_lane`), so lsp and its
+manifest go (55 -> 54) and `local_exec -> app.io.mod` is no longer upward.
+The seven `debug/remote/exec` adapters and helpers that only notebook
+imported, plus `replay/hardware_replay_controller`, go to
+`src/app/debug/nogc_sync_mut/remote/{exec,replay}` (-4). `tag_query/` goes
+beside its command, to `src/app/tag_query/nogc_sync_mut` (-3, one of them
+`io_runtime`). With lsp gone, folding net-io into io-sffi (D0) would leave 53
+manifests. The 26 debug, 14 test_runner and 3 `mcp/` files that lib code
+imports stay. Compiler/app: 279 back edges and 119 upward imports, unchanged.
+
 **Moves follow-ups (2026-12-10).** `app/dap/nogc_sync_mut/dap_comm_adapter`
 is deleted: after `baremetal/mod` dropped its unused import nothing imports the
 file or names `DapCommAdapter`, and its own import (`app.dap.nogc_sync_mut.adapter`)
