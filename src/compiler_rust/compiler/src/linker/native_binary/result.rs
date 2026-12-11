@@ -136,7 +136,11 @@ mod tests {
         assert!(!options.shared);
         #[cfg(target_os = "macos")]
         assert!(options.libraries.contains(&"System".to_string()));
-        #[cfg(not(target_os = "macos"))]
+        // Windows links the system C runtime through kernel32 (+ msvcrt/ucrt),
+        // never a `-lc` (link_config.rs default_libraries_for_target).
+        #[cfg(windows)]
+        assert!(options.libraries.contains(&"kernel32".to_string()));
+        #[cfg(not(any(target_os = "macos", windows)))]
         assert!(options.libraries.contains(&"c".to_string()));
     }
 

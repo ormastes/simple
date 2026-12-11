@@ -270,4 +270,39 @@ mod tests {
         assert!(listing_kind(&tmp.path().join("\u{e9}t\u{e9}.spl")).is_none());
         clear_fs_probe_cache();
     }
+
+    /// Reproduces the Windows cargo `--lib` failure cluster (bug
+    /// cargo_test_lib_129_failures_triage_2026-08-10, 2026-12-11): resolving one
+    /// temp project lists the system temp directory, so a SECOND temp project
+    /// created later on the same thread reads as absent until the probe caches
+    /// are dropped. `forget_probed_listings` is the test-side drop.
+    #[cfg(windows)]
+    #[test]
+    fn windows_later_temp_project_is_hidden_until_listings_are_forgotten() {
+        clear_fs_probe_cache();
+        let first = tempfile::tempdir().unwrap();
+        std::fs::write(first.path().join("a.spl"), "").unwrap();
+        assert!(p_is_file(&first.path().join("a.spl")));
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(second.path().join("a.spl"), "").unwrap();
+        assert!(!p_exists(&second.path().join("a.spl")), "documented staleness: parent listing is frozen");
+        crate::test_helpers::forget_probed_listings();
+        assert!(p_is_file(&second.path().join("a.spl")));
+        clear_fs_probe_cache();
+    }
+
+    /// Generalization: every project made by `create_test_project` in one
+    /// thread is visible to the resolver probes, on every platform.
+    #[test]
+    fn sequential_test_projects_are_each_visible() {
+        clear_fs_probe_cache();
+        for i in 0..3 {
+            let dir = crate::test_helpers::create_test_project();
+            let file = dir.path().join("src").join(format!("m{i}.spl"));
+            std::fs::write(&file, "").unwrap();
+            assert!(p_is_dir(&dir.path().join("src")), "project {i} src dir");
+            assert!(p_is_file(&file), "project {i} module file");
+        }
+        clear_fs_probe_cache();
+    }
 }

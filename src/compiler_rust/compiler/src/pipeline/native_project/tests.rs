@@ -5841,7 +5841,9 @@ fn native_project_fs_platform_aliases_keep_the_sync_path_owner() {
     let src_root = repo_root.join("src");
     let paths = [
         src_root.join("lib/nogc_sync_mut/path.spl"),
-        src_root.join("lib/nogc_sync_mut/platform.spl"),
+        // std.nogc_sync_mut.platform is a package since the Wave 4 unification
+        // (9841aa14083 removed platform.spl in favor of platform/__init__.spl).
+        src_root.join("lib/nogc_sync_mut/platform/__init__.spl"),
         src_root.join("lib/nogc_async_mut/path.spl"),
         src_root.join("lib/nogc_async_mut/platform.spl"),
         src_root.join("lib/platform.spl"),
