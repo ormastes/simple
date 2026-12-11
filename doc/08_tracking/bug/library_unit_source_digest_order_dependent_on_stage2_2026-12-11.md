@@ -6,7 +6,7 @@
   `library_unit_iface_digest_ignores_kept_bodies_2026-12-10`
 - **Code:** `src/compiler/80.driver/driver_build/library_unit_iface_v1.spl:137`
   (`library_unit_source_digest_v1`)
-- **Status:** open
+- **Status:** fixed (2026-12-12, lane sub4-srcdigest-order; root cause filed as `backend_interp_mut_array_param_index_store_lost_2026-12-12`)
 
 ## Reproduction
 
@@ -50,3 +50,40 @@ on the sort path may also be missing.
 
 The existing example in `library_unit_iface_v1_spec.spl` is the regression
 pin. It must pass on a self-hosted binary, not only on the seed.
+
+## Resolution 2026-12-12 (lane sub4-srcdigest-order)
+
+**Root cause: suspect 1, and the reason is an interpreter defect.**
+`canonical_identity_sort_texts` heap-sorted through a helper
+`canonical_identity_text_sift_down(mut items: [text], ...)`. The self-hosted
+backend interpreter binds parameters by value and rebuilds the array into the
+callee's own binding on `items[i] = v`, so every sift-down was a no-op on the
+caller's array. Only the top-level swaps in the sort itself took effect, so the
+result depended on the input order. Tuple destructuring and the dict lookup
+were probed and work. The interpreter defect is filed separately:
+`backend_interp_mut_array_param_index_store_lost_2026-12-12` (open).
+
+**Fix:** `src/compiler/00.common/cache/canonical_identity.spl`. The sift-down
+is inlined into `canonical_identity_sort_texts`, so the sort only stores into
+its local `out`. It is the same heap sort with the same comparisons, so the
+order and every digest built on it are unchanged. The now-unused helper is
+deleted. This repairs every cache-identity caller of the sort, not only this
+digest.
+
+**Evidence** (each run capped with `systemd-run --user --scope -p MemoryMax=6G`):
+
+| binary | spec | before | after |
+|---|---|---|---|
+| stage2 `b7e200439cbbe154` (`run`) | `library_unit_iface_v1_spec.spl`, "independent of entry order" | FAILED (`a35c7cbb…` vs `24cc5049…`) | ok |
+| stage2 `b7e200439cbbe154` (`run`) | `canonical_identity_spec.spl` | 4/6 (reverse-order + prefix-chain sorts FAILED) | 6/6 ok |
+| seed `bin/local/simple` `c51f041049ac5486` (`test`) | `library_unit_iface_v1_spec.spl` | — | 28/28 |
+| seed `c51f041049ac5486` (`test`) | `canonical_identity_spec.spl` | — | 6/6 |
+
+On stage2, the iface spec still stops after its fourth example at
+`unresolved method call: rfind`. That is the binary's known missing
+`text.rfind` (fixed in source by sub4-remaining) and was the same before the
+fix.
+
+- Reproducer: `test/01_unit/compiler/80.driver/library_unit_iface_v1_spec.spl`
+- Prevention: `test/01_unit/compiler/00.common/canonical_identity_spec.spl`
+  (reverse-ordered and prefix-chain sort examples; red on stage2 before the fix)
