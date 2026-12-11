@@ -647,6 +647,14 @@ stage2_row_delegation_env() {
   fi
 }
 
+if [ -n "${BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE:-}" ]; then
+  . "$source_root/scripts/bootstrap/lib/stage2-slim-cgroup.shs"
+  [ "$phase" = stage2 ] &&
+    stage2_slim_single_shape "$strategy" "$profile" "$(bootstrap_phase_c_target_platform)" "$build_threads" "$test_workers" "$tool_build_concurrency" "${BOOTSTRAP_STAGE2_TEST_DELEGATE:-0}" &&
+    [ "$(stage2_slim_kernel_scope)" = "$BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE" ] ||
+    die "Stage 2 slim kernel qualification requires its original single-worker Linux cgroup and workload"
+fi
+
 # Only the delegated Stage2 slim command surface can use the focused entry.
 # An in-process or full verification still requires the complete CLI.
 bootstrap_phase_select_compiler_cli() {
@@ -679,6 +687,11 @@ bootstrap_phase_select_compiler_cli
   echo "build_threads=$build_threads"
   echo "module_workers=$module_workers"
   echo "test_workers=$test_workers"
+  if [ -n "${BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE:-}" ]; then
+    echo 'kernel_memory_profile=stage2-linux-slim-serial-6g-v1'
+    echo 'kernel_memory_max_bytes=6442450944'
+    echo 'kernel_swap_max_bytes=0'
+  fi
   echo "expected_compiler_sha256=$expected_sha"
   echo "actual_compiler_sha256=$snapshot_sha"
   echo "compiler_hash_status=$hash_status"
@@ -2087,6 +2100,14 @@ run_matrix_task() {
     record_skipped_task "$task"
     return 0
   fi
+  if [ -n "${BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE:-}" ]; then
+    if stage2_slim_measure_task "$task" "$summary" run_task "$task" "$@"; then
+      matrix_task_passed=1
+    else
+      matrix_failed=1
+    fi
+    return 0
+  fi
   if ! run_task "$task" "$@"; then
     matrix_failed=1
   else
@@ -3239,6 +3260,9 @@ echo "unsupported_tasks=$matrix_unsupported" >>"$summary" || die "cannot append 
 # A rewritten/truncated evidence file cannot erase failures already observed
 # by this process. Keep unsupported state separate from execution failures,
 # so independent supported tasks still produce their normal evidence.
+if [ -n "${BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE:-}" ]; then
+  stage2_slim_verify_kernel_rows "$summary" || matrix_failed=1
+fi
 if [ "$failures" -eq 0 ] && [ "$matrix_failed" -eq 0 ] && [ "$matrix_unsupported" -eq 0 ]; then
   echo "overall=$verification_success_result" >>"$summary" || die "cannot append verification summary"
   exit 0

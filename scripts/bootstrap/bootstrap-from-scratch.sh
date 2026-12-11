@@ -6530,7 +6530,8 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
         0|1) SIMPLE_FRONTEND_CACHE=${bootstrap_caller_frontend_cache}; export SIMPLE_FRONTEND_CACHE ;;
         *) echo "error: SIMPLE_FRONTEND_CACHE must be unset, 0 or 1" >&2; exit 125 ;;
       esac
-      bootstrap_tree_rss_whole_build_export "${stage2_tests_build_threads}" "${repo_root}" || {
+      . "${repo_root}/scripts/bootstrap/lib/stage2-slim-cgroup.shs"
+      stage2_verification_rss_export "${stage2_tests_build_threads}" "${repo_root}" "$stage2_tests_strategy" "$stage2_tests_profile" "$PLATFORM" || {
         echo "error: ${bootstrap_tree_rss_refusal}" >&2
         exit 125
       }

@@ -1,0 +1,45 @@
+#!/bin/sh
+# The kernel observer stays production-owned. The stubs below exercise the
+# single-worker selector, process status and receipt replay without starting a build.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+. "$repo/scripts/bootstrap/lib/stage2-slim-cgroup.shs"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+fail() { echo "FAIL: $*" >&2; exit 1; }
+uname() { printf 'Linux\n'; }
+triple=aarch64-unknown-linux-gnu
+stage2_slim_single_shape normal slim "$triple" 1 1 1 0 || fail "canonical shape"
+for bad in "full full $triple 1 1 1 0" "normal slim $triple 2 1 1 0" "normal slim $triple 1 2 1 0" \
+  "normal slim $triple 1 1 2 0" "normal slim $triple 1 1 1 1" "normal slim aarch64-apple-darwin 1 1 1 0"; do
+  # The strings above are literal test vectors.
+  if stage2_slim_single_shape $bad; then fail "accepted $bad"; fi
+done
+stage2_slim_kernel_scope() { [ -e "$tmp/scope" ] && printf '/scope\n'; }
+bootstrap_tree_rss_whole_build_export() { printf '%s\n' "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-cold}" >"$tmp/plan"; bootstrap_tree_rss_plan_summary=accepted; }
+stage2_verification_rss_export 1 . normal slim "$triple"
+[ "$(cat "$tmp/plan")" = cold ] && [ -z "${BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE:-}" ] || fail "missing kernel boundary"
+touch "$tmp/scope"
+stage2_verification_rss_export 1 . normal slim "$triple"
+[ "$(cat "$tmp/plan")" = 6291456 ] && [ "$BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE" = /scope ] || fail "kernel cap"
+SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=4000000
+stage2_verification_rss_export 1 . normal slim "$triple"
+[ "$(cat "$tmp/plan")" = 4000000 ] || fail "tighter budget"
+SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=7000000
+if stage2_verification_rss_export 1 . normal slim "$triple"; then fail "over-budget watchdog"; fi
+BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE=/scope
+stage2_slim_kernel_snapshot() { cat "$tmp/snapshot"; }
+echo '8192 2 1' >"$tmp/snapshot"
+for name in compiler_cli_build test_runner_build compiler_bootstrap_tests interpreter_interpreter_tests loader_interpreter_tests; do
+  stage2_slim_measure_task "$name" "$tmp/summary" true || fail "$name"
+done
+stage2_slim_verify_kernel_rows "$tmp/summary" || fail "complete evidence"
+sed '1d' "$tmp/summary" >"$tmp/partial"
+if stage2_slim_verify_kernel_rows "$tmp/partial"; then fail "missing evidence"; fi
+cat "$tmp/summary" "$tmp/summary" >"$tmp/duplicate"
+if stage2_slim_verify_kernel_rows "$tmp/duplicate"; then fail "duplicate evidence"; fi
+ss_test_oom() { echo '16384 3 2' >"$tmp/snapshot"; }
+if stage2_slim_measure_task test_runner_build "$tmp/oom" ss_test_oom; then fail "kernel OOM"; fi
+grep -Fq 'oom_delta=1|oom_kill_delta=1|status=0' "$tmp/oom" || fail "failed row evidence"
+if stage2_slim_measure_task compiler_cli_build "$tmp/failed" sh -c 'exit 42'; then fail "failed build"; else [ "$?" = 42 ] || fail "exit status"; fi
+echo 'PASS: Stage 2 serial kernel qualification and receipt replay'
