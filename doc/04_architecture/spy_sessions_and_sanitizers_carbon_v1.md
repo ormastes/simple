@@ -103,3 +103,21 @@ Every Spy run/analysis outputs three orthogonal dimensions so terminal failures,
 
 - **Track 2 Port (`SpySymbolicProviderPortV1`):** Lazy-loaded only when `simple spy sklee ...` or `simple.sklee/profile-v1` is invoked. Uses `SpySessionKindV1.SymbolicAnalysis` (`runtime_epoch: None`, never fabricated). Produces `SymbolicWitnessRefV1(witness_id, semantic_build_id, entry_origin, property_id, inputs_sdn, sha256)`; concrete `spy sklee replay` spawns a linked `ConcreteTarget` child run referencing `parent_analysis_id` and `witness_id`.
 - **Track 3 Port (`PreparedNativeCheckVariantManifestV1` & `DeviceKernelCheckReceiptV1`):** Qualifies prepared AOT/JIT binaries on x86-64 SysV Linux first. Maps each `MirSiteIdV1` to a `JoinpointSlotTable` entry (`unadvised_target` vs `checked_target`). Device launches carry separate `host_scope` and `device_scope` receipts (`fence_seq`, `kernel_sha256`, `convergent_failure_policy`) and never promote host traces to GPU coverage (`SPY-09`, `S18`).
+
+
+---
+
+## 6. Track 2 (Dynloadable SKLEE) & Track 3 (Host-Default Static + Highly-Dynloadable Codegen) Architecture (Added 2026-12-11)
+
+```mermaid
+flowchart LR
+    SPY["simple spy (app-test)"] -->|"profile / enable / status / findings / disable (0 SKLEE loads)"| MON["Sanitizer & Trace Path"]
+    SPY -->|"on demand: simple spy sklee ..."| DYNK["SpySkleeDynLoaderV1 (simple_spy_analysis_plugin_v1)"]
+    DYNK -->|"strict_v1 simple.spy/sklee-v1"| SKW["SkleeEngineV1 (Hash-Consed QF_BV + Atomic SKLW)"]
+    CG["Driver Codegen Request (HostDefault vs Target)"] -->|"host default 'native' ELF/Mach-O/COFF"| NAT["Static Resident Native Binary Emitter"]
+    CG -->|"cross-ISA / GPU / source / LLVM / Cranelift"| DYNC["DynamicBackendPluginLease (simple_backend_plugin_v1)"]
+    NAT -->|"2-stage [start,end) PC Map + MachVerify"| PC["Spy Evidence Join & Replay"]
+```
+
+- **Plane 6 — Dynloadable SKLEE (`std-diagnostics`):** Decouples `sklee_profile_strict_v1` & `sklee_engine_v1` from core compiler/Spy startup behind `SpySkleeDynLoaderV1`. Symbolic analysis never allocates runtime observation epochs (`runtime_epoch_opt: nil`), persists checksummed `SKLW` witnesses atomically, and feeds concrete witnesses into Track 1/3 replay.
+- **Plane 7 — Host-Default Static vs Highly-Dynloadable Codegen (`std-rt-base`, `c-common`, `c-backend`):** Enforces a strict residency boundary where ONLY host-architecture default `native` binary emission is static-resident, while every other codegen provider/target routes through `DynamicBackendPluginLease` and V2 attestation, coupled with post-regalloc machine verification, two-stage ASLR-safe PC origin maps, masked CPU SIMD legalization, and staged-lease GPU kernel dispatch.

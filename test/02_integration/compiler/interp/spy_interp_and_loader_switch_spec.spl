@@ -1,0 +1,106 @@
+"""
+## Purpose and Audience
+Validates selective checked interpreter dispatch (ExecIR fast path vs CheckedTreeWalk),
+8-slot loader variant pinning with SMF-E-HOTSWAP-FULL recovery, and GPU fence/lane safety.
+
+Scope: compiler.interp.spy_checked_dispatch_v1, compiler.loader.spy_variant_switch_v1
+Requirements: REQ-SAN-006, REQ-SAN-010, REQ-SAN-011, REQ-SAN-013, REQ-SAN-018, REQ-SAN-028, REQ-SPY-004, REQ-SPY-006, REQ-SPY-011
+Research: doc/01_research/local/spy_sessions_and_sanitizers_carbon.md
+Plan: doc/03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md
+Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon_v1.md
+Design: doc/05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.common.rt_base.semantic_origin_v1.{
+    SemanticBuildIdV1, ModuleInstanceIdV1, MirCheckOpKindV1, SemanticOriginV1,
+    BuildCheckManifestV1
+}
+use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
+use compiler.interp.spy_checked_dispatch_v1.{
+    InterpEngineRouteV1, spy_interp_plan_new_v1, spy_interp_plan_disable_v1,
+    spy_interp_plan_reenable_v1, spy_interp_select_route_v1,
+    spy_interp_pool_acquire_v1, spy_interp_pool_release_v1, spy_interp_check_pool_read_v1
+}
+use compiler.loader.spy_variant_switch_v1.{
+    VariantSwitchStatusV1, SMF_E_HOTSWAP_FULL_V1, LOADER_E_STALE_MANIFEST_V1,
+    GpuLaunchRecordV1, prepared_variant_registry_new_v1,
+    prepared_variant_pin_frame_v1, prepared_variant_release_frame_v1,
+    prepared_variant_switch_v1, gpu_check_buffer_recycle_v1
+}
+
+describe("Selective interpreter ExecIR routing, 8-slot hot-swap pins, and GPU fences"):
+    # @manual_section Primary workflow
+    it "routes Spy-selected functions through CheckedTreeWalk while preserving ExecIR on siblings":
+        # @req REQ-SAN-006
+        # @req REQ-SAN-028
+        # @req REQ-SPY-004
+        step("Compare ExecIR vs CheckedTreeWalk routing across enable, disable, and re-enable epochs")
+        val plan = spy_interp_plan_new_v1("interp-01", 1, "tests.pool_reuse", ["stale_read"], [SanitizerFamilyV1.Address], true, 16)
+        val sel_route = spy_interp_select_route_v1(true, false, Some(plan), "tests.pool_reuse", "stale_read")
+        val sibling_route = spy_interp_select_route_v1(true, false, Some(plan), "tests.pool_reuse", "hot_math")
+        val disabled = spy_interp_plan_disable_v1(plan)
+        val off_route = spy_interp_select_route_v1(true, false, Some(disabled), "tests.pool_reuse", "stale_read")
+        val reenabled = spy_interp_plan_reenable_v1(disabled, 2)
+        val on_again = spy_interp_select_route_v1(true, false, Some(reenabled), "tests.pool_reuse", "stale_read")
+        val capture_route = "ep1={reenabled.activation_epoch}|pre_attach={reenabled.pre_attach_unknown}"
+        expect(sel_route == InterpEngineRouteV1.CheckedTreeWalk).to_equal(true)
+        expect(sibling_route == InterpEngineRouteV1.ExecIrFastPath).to_equal(true)
+        expect(off_route == InterpEngineRouteV1.ExecIrFastPath).to_equal(true)
+        expect(on_again == InterpEngineRouteV1.CheckedTreeWalk).to_equal(true)
+        expect(capture_route).to_contain("ep1=2")
+
+    # @fold Secondary and adverse verification
+    it "enforces 8-slot hot-swap pin capacity SMF-E-HOTSWAP-FULL and stale manifest refusal (negative boundary cases)":
+        # @req REQ-SAN-010
+        # @req REQ-SAN-011
+        # @req REQ-SAN-013
+        # @req REQ-SPY-006
+        # @req REQ-SPY-011
+        step("Pin 8 generations across switches, verify 9th fails cleanly, unwind a pin, and reject wrong build_id")
+        val b1 = SemanticBuildIdV1(digest: "sha256:native-v1")
+        val m1 = BuildCheckManifestV1(
+            build_id: b1, manifest_incarnation: 1, mir_schema_version: 1,
+            target_triple: "x86_64-linux-gnu", backend_name: "prepared_aot",
+            abi_name: "sysv", module_name: "pool", module_instance: ModuleInstanceIdV1(value: 1), entries: []
+        )
+        val reg = prepared_variant_registry_new_v1(m1)
+        prepared_variant_pin_frame_v1(reg, 1)
+        var step_i: i64 = 2
+        while step_i <= 8:
+            val sw = prepared_variant_switch_v1(reg, "sha256:native-v1", m1, false)
+            prepared_variant_pin_frame_v1(reg, sw.active_generation)
+            step_i = step_i + 1
+        val full_res = prepared_variant_switch_v1(reg, "sha256:native-v1", m1, false)
+        val failed_stage = prepared_variant_switch_v1(reg, "sha256:native-v1", m1, true)
+        prepared_variant_release_frame_v1(reg, 2)
+        val after_unwind = prepared_variant_switch_v1(reg, "sha256:native-v1", m1, false)
+        val stale_m = BuildCheckManifestV1(
+            build_id: SemanticBuildIdV1(digest: "sha256:stale-wrong"), manifest_incarnation: 1, mir_schema_version: 1,
+            target_triple: "x86_64-linux-gnu", backend_name: "prepared_aot",
+            abi_name: "sysv", module_name: "pool", module_instance: ModuleInstanceIdV1(value: 1), entries: []
+        )
+        val stale_res = prepared_variant_switch_v1(reg, "sha256:native-v1", stale_m, false)
+        val capture_pin = "full={full_res.error_code}|unwind_ok={after_unwind.active_generation}|stale={stale_res.error_code}"
+        expect(full_res.error_code).to_equal(SMF_E_HOTSWAP_FULL_V1)
+        expect(failed_stage.status == VariantSwitchStatusV1.RolledBackKeepPrevious).to_equal(true)
+        expect(after_unwind.status == VariantSwitchStatusV1.Activated).to_equal(true)
+        expect(stale_res.error_code).to_equal(LOADER_E_STALE_MANIFEST_V1)
+        expect(capture_pin).to_contain("SMF-E-HOTSWAP-FULL")
+
+    it "rejects premature GPU buffer recycle before stream fence completion and flags missing device adapters (negative case)":
+        # @req REQ-SAN-018
+        step("Check unfinished fence vs completed fence and host-only missing device adapter")
+        val pending_gpu = GpuLaunchRecordV1(launch_id: 10, stream_id: 1, buffer_id: 9, fence_seq: 1, fence_completed: false, has_convergent_barrier: false, device_provider_present: true)
+        val done_gpu = GpuLaunchRecordV1(launch_id: 11, stream_id: 2, buffer_id: 10, fence_seq: 2, fence_completed: true, has_convergent_barrier: true, device_provider_present: true)
+        val no_dev = GpuLaunchRecordV1(launch_id: 12, stream_id: 1, buffer_id: 11, fence_seq: 1, fence_completed: true, has_convergent_barrier: false, device_provider_present: false)
+        val r_premature = gpu_check_buffer_recycle_v1(pending_gpu)
+        val r_done = gpu_check_buffer_recycle_v1(done_gpu)
+        val r_nodev = gpu_check_buffer_recycle_v1(no_dev)
+        val capture_gpu = "premature={r_premature.premature_recycle}|done={r_done.ok}|nodev_unsp={r_nodev.unsupported_device}"
+        expect(r_premature.ok).to_equal(false)
+        expect(r_premature.premature_recycle).to_equal(true)
+        expect(r_done.ok).to_equal(true)
+        expect(r_nodev.unsupported_device).to_equal(true)
+        expect(capture_gpu).to_contain("premature=true")

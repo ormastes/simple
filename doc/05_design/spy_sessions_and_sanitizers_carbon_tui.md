@@ -94,3 +94,21 @@
 | Track 0 (Joined Verdict) : AGREEMENT=MATCHED_ORIGIN_AND_RULE  [COMPLETE]     |
 +------------------------------------------------------------------------------+
 ```
+
+
+---
+
+## 6. Track 2 SKLEE & Track 3 Codegen Residency Views (`--format=tui`)
+
+```text
++------------------------------------------------------------------------------+
+| [SPY SKLEE] analysis=sklee-bucket-01  residency=DYNLOAD_ON_DEMAND (loads=1)  |
+|   profile: simple.spy/sklee-v1 (bucket-small)  entry: fixture.bucket_boundary|
+|   solver: QF_BV (arms=2, pending=0, domain=complete[0..9])                   |
+|   witness: x=0x09 -> ret=11 (post.ret_le_10)  |  replay(mir)=REPRODUCED       |
++------------------------------------------------------------------------------+
+| [SPY CODEGEN] host=x86_64-linux-elf64  native_host=STATIC_RESIDENT           |
+|   other_targets/gpu/source/llvm/cranelift: DYNLOAD_REQUIRED (simple_backend_plugin_v1) |
+|   mach_verify=PASS (cycles=0, sysv_align=16B)  gpu_odd_inc_5={99,2,0,99,6}   |
++------------------------------------------------------------------------------+
+```

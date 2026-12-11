@@ -36,3 +36,11 @@
 5. **Screenshot & Capture Plan (When Implemented):**
    - GUI captures saved to `doc/06_spec/image/03_system/app/spy/...` across `liquid_dark`, `liquid_light`, `aqua_dark`, and `aqua_light`.
    - TUI captures saved to `build/test-artifacts/03_system/app/spy/...` and audited via `read_file` against the 20-Point Carbon Rubric (`>= 9.0/10` on all 20 items).
+
+
+---
+
+## 3. Track 2 (SKLEE Witness) & Track 3 (Codegen Residency) Inspector Panels
+
+- **SKLEE Frontier & Witness Card (`--app-content-well` opaque pane):** Renders dynload state (`DYNLOAD_ON_DEMAND`, `loads`, `solver_mode`), branch arm summary, `QF_BV` constraint digest, atomic `SKLW` witness payload (`0x09 -> 11`), and per-backend replay badges (`MIR`, `Prepared x86-64`, `BackendUnavailable`).
+- **Codegen Residency & PC Provenance Matrix:** Displays static-resident host default binary emitter (`x86_64` ELF64) separately from dynamically admitted `simple_backend_plugin_v1` plugins (cross-ISA, GPU, source emitters, LLVM/Cranelift), along with post-regalloc `MachVerify` status and two-stage `[image_base + rel_start, image_base + rel_end)` origin resolution.

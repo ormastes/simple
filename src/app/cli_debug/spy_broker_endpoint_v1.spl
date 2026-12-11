@@ -1,0 +1,86 @@
+# Debug broker Spy control endpoint at <session_dir>/spy/.
+# Validates SDN requests against SpySessionControllerV1, enforces (request_id, request_digest)
+# idempotency on commit retries, and persists receipt & status state cleanly (SPY-05, SPY-15).
+
+#![allow(primitive_api)]
+# reason: Broker filesystem adapter persisting typed SDN control/receipt/status endpoints.
+
+use std.common.rt_base.semantic_origin_v1.{
+    SemanticBuildIdV1, ModuleInstanceIdV1, ExecutionSelectorV1
+}
+use std.common.trace.sanitizer_profile_v1.{
+    SanitizerProfileV1, sanitizer_family_name_v1, sanitizer_profile_parse_sdn_v1
+}
+use std.common.trace.spy_session_contract_v1.{
+    SpySessionKindV1, SpyControlRequestV1, SpyActivationReceiptV1,
+    SpySessionControllerV1, SpyExecutionStatusV1,
+    spy_controller_new_v1, spy_controller_apply_control_v1,
+    spy_controller_stop_and_drain_v1, spy_control_request_digest_v1,
+    spy_activation_receipt_to_sdn_v1
+}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_write, file_read, file_exists}
+
+pub struct SpyBrokerEndpointV1:
+    session_dir: text
+    ctrl: SpySessionControllerV1
+
+pub fn spy_broker_endpoint_new_v1(session_dir: text, session_id: text, provider_id: text) -> SpyBrokerEndpointV1:
+    SpyBrokerEndpointV1(
+        session_dir: session_dir,
+        ctrl: spy_controller_new_v1(session_id, SpySessionKindV1.ConcreteTarget, 1, provider_id)
+    )
+
+pub fn spy_broker_handle_enable_v1(
+    ep: SpyBrokerEndpointV1,
+    profile_sdn: text,
+    request_id: text,
+    expected_map_epoch: u64,
+    stage_fail: bool
+) -> Result<SpyActivationReceiptV1, text>:
+    match sanitizer_profile_parse_sdn_v1(profile_sdn):
+        case Err(diag):
+            return Err("{diag.code}: {diag.field_path}: {diag.message}")
+        case Ok(prof):
+            var fam_names: [text] = []
+            for f in prof.families:
+                fam_names.push(sanitizer_family_name_v1(f))
+            val build = SemanticBuildIdV1(digest: "sha256:spy-broker-v1")
+            val sel = ExecutionSelectorV1(
+                build_id: build,
+                module_instance: ModuleInstanceIdV1(value: 1),
+                manifest_incarnation: 1,
+                module_filter: prof.module_filter,
+                function_filter: prof.function_filter,
+                site_ids: [],
+                op_kind_filter: None
+            )
+            val req_digest = spy_control_request_digest_v1(
+                ep.ctrl.session_id, request_id, prof.function_filter + ":" + prof.provider, expected_map_epoch
+            )
+            val req = SpyControlRequestV1(
+                session_id: ep.ctrl.session_id,
+                target_incarnation: ep.ctrl.target_incarnation,
+                request_id: request_id,
+                request_digest: req_digest,
+                expected_map_epoch: expected_map_epoch,
+                build_id: build,
+                selector: sel,
+                profile_canonical: prof.function_filter,
+                families: fam_names,
+                mode: prof.mode,
+                required_coverage: prof.required_coverage,
+                selected_site_count: 1
+            )
+            val receipt = spy_controller_apply_control_v1(ep.ctrl, req, stage_fail, false)
+            val spy_dir = "{ep.session_dir}/spy"
+            dir_create_all(spy_dir)
+            file_write("{spy_dir}/receipt.sdn", spy_activation_receipt_to_sdn_v1(receipt))
+            file_write("{spy_dir}/status.sdn", "session_id: \"{ep.ctrl.session_id}\"\nactive: {if ep.ctrl.active: \"true\" else: \"false\"}\nmap_epoch: {ep.ctrl.counters.map_epoch}\nactivation_epoch: {ep.ctrl.counters.activation_epoch}\n")
+            Ok(receipt)
+
+pub fn spy_broker_handle_disable_v1(ep: SpyBrokerEndpointV1, force_timeout: bool) -> SpyExecutionStatusV1:
+    val st = spy_controller_stop_and_drain_v1(ep.ctrl, force_timeout)
+    val spy_dir = "{ep.session_dir}/spy"
+    dir_create_all(spy_dir)
+    file_write("{spy_dir}/status.sdn", "session_id: \"{ep.ctrl.session_id}\"\nactive: {if ep.ctrl.active: \"true\" else: \"false\"}\ndrained: {if ep.ctrl.drained: \"true\" else: \"false\"}\nmap_epoch: {ep.ctrl.counters.map_epoch}\nactivation_epoch: {ep.ctrl.counters.activation_epoch}\n")
+    st

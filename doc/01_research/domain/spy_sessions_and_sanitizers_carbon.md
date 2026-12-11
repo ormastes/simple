@@ -67,3 +67,11 @@
 - **Simple Carbon adaptation:**
   - Evaluate side-effect-free exact predicates in `std-rt-base` **before** any host arithmetic instruction (`S05`, `S13`), using double-width/extended intermediates for multiplication and explicit pre-checks for `b == 0`, `a == I64_MIN and b == -1`, and `0 <= shift < bit_width`.
   - For masked SIMD gather/scatter (`S07`, `REQ-JNT-002`), predicate every lane strictly under its mask bit so inactive out-of-bounds lanes neither compute addresses, raise faults, nor emit false findings, while passthrough destination lanes remain intact.
+
+
+---
+
+## 7. Track 2 (Dynloadable Symbolic MIR Execution) & Track 3 (Highly-Dynloadable Codegen) Research (Appended 2026-12-11)
+
+- **Dynloadable SKLEE vs Monolithic LLVM-Bitcode KLEE:** KLEE 3.3 ties symbolic execution to LLVM 17–19 IR and intrinsics (`klee_make_symbolic`, `klee_assume`, `klee_assert`). Binding Simple symbolic execution instead to typed Simple MIR (`simple.spy/sklee-v1`) behind the lazy `simple_spy_analysis_plugin_v1` dynload boundary keeps LLVM/Clang/`z3` out of normal builds and non-SKLEE Spy runs (`SK-01`, `SK-17`), while hash-consed bit-vector expression arenas (`QF_BV`) with structural collision checking (`SK-11`) and incremental constraint-spine `push`/`pop` (`SK-23`) enable deterministic scalar and pool-generation witnesses (`bucket_boundary` `0x09 -> 11` and `gen 1 -> gen 2`).
+- **Host-Default Static Binary Gen + Highly-Dynloadable Codegen:** Retaining only the host architecture's default `native` scalar binary generator statically resident (`HostDefaultStaticResident`) guarantees self-contained LLVM-free host binary emission (`CG01`), while treating cross-ISA emitters, Arm SVE (`https://developer.arm.com/-/media/Arm%20Developer%20Community/Images/White%20Paper%20and%20Webinar%20Images/HPC%20White%20Papers/a-sneak-peek-into-sve-and-vla-programming.pdf`), RISC-V Vector `vsetvl`/`vl`/`vtype` (`https://docs.riscv.org/reference/isa/unpriv/v-st-ext`), GPU kernel emitters (CUDA PTX / Vulkan SPIR-V), source emitters, and heavy IR compilers as dynamically loadable plugins (`simple_backend_plugin_v1`) bounds core compiler closure growth and enforces fail-closed V2 capability attestation (`CG02`, `CG09`, `CG24`).

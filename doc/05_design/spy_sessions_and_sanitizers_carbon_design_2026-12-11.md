@@ -317,3 +317,23 @@ For prepared-idle qualification (`<= 2.0%` median throughput regression and `<= 
    - **PASS:** $U_{95} \le 2.0\%$ AND $\Delta \text{text\_bytes} \le 5.0\%$.
    - **FAIL:** $L_{95} > 2.0\%$ OR $\Delta \text{text\_bytes} > 5.0\%$.
    - **INCONCLUSIVE:** $L_{95} \le 2.0\% < U_{95}$ (requires higher sample count / variance reduction; never promoted as PASS).
+
+
+---
+
+## 7. Track 2 (Dynloadable SKLEE) & Track 3 (Highly-Dynloadable Codegen) Detail Design
+
+| File | Carbon Pack / Unit | Responsibility | Key Contracts |
+|---|---|---|---|
+| `src/lib/common/trace/sklee_profile_strict_v1.spl` | `simple_common` / `std-diagnostics` | Strict `simple.spy/sklee-v1` parser (canonical base-10 domains, disjoint `replay_required`/`replay_optional`, `@sklee` precedence) | `SkleeStrictProfileV1`, `sklee_profile_parse_strict_v1`, `sklee_resolve_profile_selection_v1` |
+| `src/lib/common/trace/sklee_engine_v1.spl` | `simple_common` / `std-diagnostics` | Dynload analysis ABI (`simple_spy_analysis_plugin_v1`), hash-consed `SkleeExprArenaV1`, `QF_BV` SMT2 emitter, `bucket_boundary`, pools/bytes/SIMD models, `SKLW` codec & replay classifier | `SpyAnalysisPluginDescriptorV1`, `sklee_analyze_bucket_boundary_v1`, `sklee_witness_encode_v1`, `sklee_replay_witness_v1` |
+| `src/lib/nogc_sync_mut/trace/spy_sklee_dynloader_v1.spl` | `simple_nogc_sync_mut` / `std-diagnostics` | Lazy on-demand SKLEE DSO lease (`DynLib.load_checked` + double SHA-256), atomic `SKLW` writer, `z3` probe with `MissingSolver` fallback | `SpySkleeDynRegistryV1`, `spy_sklee_load_provider_on_demand_v1`, `sklee_write_witness_atomic_v1`, `sklee_probe_solver_z3_v1` |
+| `src/lib/common/rt_base/codegen_contracts_v1.spl` | `simple_common` / `std-rt-base` | Host-default static vs dynload residency, epoch-invariant cache key, parallel move cycle breaker, SysV ABI classifier, 2-stage PC map, SIMD/GPU oracles | `CodegenLoadResidencyV1`, `resolve_parallel_edge_moves_v1`, `classify_x86_64_sysv_args_v1`, `resolve_native_pc_v1`, `execute_masked_u32_simd_oracle_v1`, `execute_gpu_odd_inc_u32_kernel_v1` |
+| `src/compiler/00.common/backend_plugin/dynload_policy_v1.spl` | `compiler_front` / `c-common` | Bridges `BackendPluginRequestV1` / `BackendPluginDescriptorV1` to `CodegenLoadResidencyV1` fail-closed policy | `admit_highly_dynloadable_request_v1`, `DynloadAdmissionVerdictV1` |
+| `src/compiler/70.backend/backend_plugin/highly_dynloadable_v1.spl` | `compiler_codegen` / `c-backend` | Enforces ELF/Mach-O/COFF magic checks and rejects `compile_native_stub` empty objects before artifact publication | `validate_native_object_bytes_v1`, `admit_or_reject_codegen_provider_v1` |
+| `src/compiler/70.backend/backend/native/checked_native_pilot_v1.spl` | `compiler_codegen` / `c-backend` | Post-regalloc `MachFunction` verifier + x86-64 two-stage `[start, end)` PC origin map generator over real `encode_module` | `verify_mach_function_post_regalloc_v1`, `encode_x86_64_with_origin_map_v1` |
+
+### 7.1 Fast-or-Equal Throughput & Zero-Leak Resource Contracts (Codegen + SKLEE)
+
+- **Zero Hot-Path Overhead (`NFR-CGN-002`):** Unprepared host-default `native` compilation (`compile_native_x86_64`, `isel_module`, `regalloc_module`, `encode_module`, `emit_elf_x86_64`) performs zero extra IR/Mach passes and zero per-instruction checks; residency classification runs `O(1)` at session open only, and all new verifier/map builders use `O(N)` in-place `.push(...)`.
+- **Deterministic Teardown & Zero Memory Leaks (`NFR-CGN-003`):** Both `DynamicBackendPluginLease` / `DynloadAdmissionVerdictV1` and `SpySkleeDynLeaseV1` release `DynLib`, zero `entry_symbol_address`, remove private staging directories, and retire `GpuStagedLeaseV1` pins on every error, cancellation, and normal `close()` path, verified via `1,000`-cycle leak-soak suites and live `/proc/self/status` `VmRSS` plateau checks.

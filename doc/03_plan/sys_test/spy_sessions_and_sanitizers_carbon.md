@@ -61,3 +61,13 @@
 | `REQ-SAN-018` | `S18` | `test/03_system/app/spy/feature/spy_gpu_fence_and_lanes_spec.spl` (multi-stream fences, premature buffer recycle, convergent lanes, missing adapter -> unsupported) |
 | `REQ-SAN-019`, `020` | `S19`, `S20` | `test/05_perf/app/spy/spy_sanitizer_workload_matrix_spec.spl` (LLVM-free `SIMPLE_STRICT_INTERP=1` closure + AB/BA perf matrix) |
 | `REQ-SAN-022`, `023`, `024` | `S22`, `S23`, `S24` | `test/01_unit/compiler/frontend/sanitize_attribute_tag_spec.spl` (`@sanitize`, `@no_sanitize`, `SPL-TAG-001`, SSpec/SHS launch vs attach) |
+
+
+### 2.3 Track 2 — Dynloadable SKLEE Scenarios (`SK-01`–`SK-24`) & Track 3 — Codegen Scenarios (`CG01`–`CG24`)
+
+| Requirements | Scenarios | Target Spec Path |
+|---|---|---|
+| `REQ-SKL-001`, `002`, `003` | `SK-01`..`SK-05`, `SK-08`, `SK-11`, `SK-14`, `SK-17`..`SK-23` | `test/01_unit/lib/trace/sklee_scalar_and_profile_spec.spl` (`simple.spy/sklee-v1`, `bucket_boundary`, `QF_BV` SMT2, hash collision guard, 256-input equivalence, budget exhaustion & COW forks) |
+| `REQ-SKL-004`, `005`, `006` | `SK-06`, `SK-07`, `SK-09`, `SK-10`, `SK-12`, `SK-13`, `SK-15`, `SK-16`, `SK-24` | `test/02_integration/app/spy/sklee_dynload_pool_and_replay_spec.spl` (lazy `simple_spy_analysis_plugin_v1` dynload, pool handle reuse, byte/aliasing, FFI, atomic `SKLW` crash recovery & replay classification) |
+| `REQ-CGN-001`, `002`, `003` | `CG01`..`CG06`, `CG09`, `CG15`..`CG18`, `CG24` | `test/01_unit/compiler/backend/highly_dynloadable_codegen_policy_spec.spl` (host-default static vs dynloadable codegen residency, `compile_native_stub` refusal, edge cycles, SysV ABI, epoch-invariant cache keys) |
+| `REQ-CGN-004`, `005`, `006` | `CG07`, `CG08`, `CG10`..`CG14`, `CG19`..`CG23` | `test/02_integration/compiler/backend/checked_native_simd_and_gpu_kernel_spec.spl` (`MachFunction` verifier, 2-stage `[start, end)` PC map, masked `u32` SIMD, odd+1 GPU kernel `[99,2,0,99,6]` & `513`-group residency/cancel pin) |

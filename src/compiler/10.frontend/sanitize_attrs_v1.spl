@@ -1,0 +1,177 @@
+# Parse and validate @sanitize(...) and @no_sanitize(..., reason: "...") declarations in compiler.frontend.
+# Reuses canonical closed-domain tag validation (AttrTagDomainKind.Closed + SPL-TAG-001).
+# Required language bounds/safety checks are never suppressed by @no_sanitize.
+
+#![allow(primitive_api)]
+# reason: Closed-domain attribute validation verdicts; bool fields report parse outcomes to the frontend diagnostics owner.
+
+use compiler.frontend.parser_types.{Attribute}
+use compiler.frontend.parser_types_expr.{Expr}
+use compiler.common.attributes.{
+    AttrTagDiagnostic, AttrTagDomainKind, extract_tag_arg, extract_text_arg,
+    attr_closed_domain_members, validate_attribute_tags
+}
+
+pub const E_NOSAN_REASON_REQUIRED: text = "E_NOSAN_REASON_REQUIRED"
+pub const E_SANITIZE_EMPTY: text = "E_SANITIZE_EMPTY"
+pub const E_SKLEE_EMPTY_PROFILE: text = "E_SKLEE_EMPTY_PROFILE"
+
+pub struct SkleeDeclAttrV1:
+    profile_ref: text
+
+pub struct SkleeAttrValidationV1:
+    profiles: [SkleeDeclAttrV1]
+    diagnostics: [AttrTagDiagnostic]
+    loads_solver_or_worker: bool
+    ok: bool
+
+pub struct SanitizeDeclAttrV1:
+    families: [text]
+    profile_ref: text
+
+pub struct NoSanitizeDeclAttrV1:
+    families: [text]
+    reason: text
+
+pub struct SanitizeAttrValidationV1:
+    sanitizers: [SanitizeDeclAttrV1]
+    suppressions: [NoSanitizeDeclAttrV1]
+    diagnostics: [AttrTagDiagnostic]
+    required_bounds_suppressed: bool
+    ok: bool
+
+fn _is_valid_sanitize_member(member: text) -> bool:
+    for m in attr_closed_domain_members("sanitize"):
+        if m == member:
+            return true
+    false
+
+pub fn parse_and_validate_sanitize_attrs_v1(attrs: [Attribute]) -> SanitizeAttrValidationV1:
+    var sanitizers: [SanitizeDeclAttrV1] = []
+    var suppressions: [NoSanitizeDeclAttrV1] = []
+    var diagnostics = validate_attribute_tags(attrs, "1.0.0")
+    var has_error = false
+
+    for d in diagnostics:
+        if d.severity == "error":
+            has_error = true
+
+    for attr in attrs:
+        if attr.name == "sanitize":
+            var fams: [text] = []
+            var profile_ref = ""
+            for arg in attr.args:
+                match arg.kind:
+                    case Assign(left, op, right):
+                        match left.kind:
+                            case Ident(pname):
+                                if pname == "profile":
+                                    profile_ref = extract_text_arg(right)
+                            case _: ()
+                    case _:
+                        val tag = extract_tag_arg(arg)
+                        if tag.is_valid_form and _is_valid_sanitize_member(tag.spelling):
+                            fams.push(tag.spelling)
+            if fams.len() == 0 and profile_ref == "":
+                has_error = true
+                diagnostics.push(AttrTagDiagnostic(
+                    code: E_SANITIZE_EMPTY,
+                    severity: "error",
+                    domain: "sanitize",
+                    member: "",
+                    message: "@sanitize requires at least one closed-domain family or profile: reference",
+                    suggestion: "@sanitize(address, undefined)",
+                    line: attr.span.line,
+                    col: attr.span.col
+                ))
+            else:
+                sanitizers.push(SanitizeDeclAttrV1(families: fams, profile_ref: profile_ref))
+        elif attr.name == "no_sanitize":
+            var fams: [text] = []
+            var reason_s = ""
+            for arg in attr.args:
+                match arg.kind:
+                    case Assign(left, op, right):
+                        match left.kind:
+                            case Ident(pname):
+                                if pname == "reason":
+                                    reason_s = extract_text_arg(right)
+                            case _: ()
+                    case _:
+                        val tag = extract_tag_arg(arg)
+                        if tag.is_valid_form and _is_valid_sanitize_member(tag.spelling):
+                            fams.push(tag.spelling)
+            if reason_s == "":
+                has_error = true
+                diagnostics.push(AttrTagDiagnostic(
+                    code: E_NOSAN_REASON_REQUIRED,
+                    severity: "error",
+                    domain: "no_sanitize",
+                    member: "",
+                    message: "@no_sanitize requires a non-empty reason: \"...\" audit explanation",
+                    suggestion: "@no_sanitize(address, reason: \"reviewed boundary\")",
+                    line: attr.span.line,
+                    col: attr.span.col
+                ))
+            elif fams.len() == 0:
+                has_error = true
+                diagnostics.push(AttrTagDiagnostic(
+                    code: E_SANITIZE_EMPTY,
+                    severity: "error",
+                    domain: "no_sanitize",
+                    member: "",
+                    message: "@no_sanitize requires at least one valid sanitizer family",
+                    suggestion: "@no_sanitize(address, reason: \"reviewed boundary\")",
+                    line: attr.span.line,
+                    col: attr.span.col
+                ))
+            else:
+                suppressions.push(NoSanitizeDeclAttrV1(families: fams, reason: reason_s))
+
+    SanitizeAttrValidationV1(
+        sanitizers: sanitizers,
+        suppressions: suppressions,
+        diagnostics: diagnostics,
+        required_bounds_suppressed: false,
+        ok: not has_error
+    )
+
+pub fn parse_and_validate_sklee_attrs_v1(attrs: [Attribute]) -> SkleeAttrValidationV1:
+    var profiles: [SkleeDeclAttrV1] = []
+    var diagnostics: [AttrTagDiagnostic] = []
+    var has_error = false
+    for attr in attrs:
+        if attr.name == "sklee":
+            var prof_ref = ""
+            for arg in attr.args:
+                match arg.kind:
+                    case Assign(left, _op, right):
+                        match left.kind:
+                            case Ident(pname):
+                                if pname == "profile":
+                                    prof_ref = extract_text_arg(right)
+                            case _: ()
+                    case _:
+                        val txt = extract_text_arg(arg)
+                        if txt != "":
+                            prof_ref = txt
+            if prof_ref == "":
+                has_error = true
+                diagnostics.push(AttrTagDiagnostic(
+                    code: E_SKLEE_EMPTY_PROFILE,
+                    severity: "error",
+                    domain: "sklee",
+                    member: "",
+                    message: "@sklee requires a non-empty profile name such as @sklee(\"bucket-small\")",
+                    suggestion: "@sklee(\"bucket-small\")",
+                    line: attr.span.line,
+                    col: attr.span.col
+                ))
+            else:
+                profiles.push(SkleeDeclAttrV1(profile_ref: prof_ref))
+    SkleeAttrValidationV1(
+        profiles: profiles,
+        diagnostics: diagnostics,
+        loads_solver_or_worker: false,
+        ok: not has_error
+    )
