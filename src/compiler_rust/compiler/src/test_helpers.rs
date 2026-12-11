@@ -9,7 +9,19 @@ pub fn create_test_project() -> TempDir {
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     fs::create_dir_all(&src).unwrap();
+    forget_probed_listings();
     dir
+}
+
+/// Drop this thread's memoized filesystem probes after a test creates a fresh
+/// temp tree. On Windows a probe miss is answered from the parent's cached
+/// directory listing (`fs_probe::listing_kind`), so once one temp project has
+/// been resolved, the system temp directory's listing is frozen and every
+/// later `TempDir` on the same thread reads as absent ("cannot resolve import:
+/// module `a` not found"). Production clears these caches with the resolver
+/// caches; a test that builds several projects in one thread must do the same.
+pub fn forget_probed_listings() {
+    crate::fs_probe::clear_fs_probe_cache();
 }
 
 // ============================================================================

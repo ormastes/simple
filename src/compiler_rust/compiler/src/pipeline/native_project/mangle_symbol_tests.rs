@@ -360,6 +360,7 @@ fn compile_units(files: &[(&str, &str)]) -> Vec<MirModule> {
             (path, text.to_string())
         })
         .collect();
+    crate::test_helpers::forget_probed_listings();
     let imports = build_import_map(&sources, &[root.clone()], &root);
     let suffix_index = build_suffix_index(&imports.all_mangled);
     sources
