@@ -3,7 +3,7 @@
 - **Filed-on:** 2026-12-01
 - **Area:** compiler / seed JIT (`simple run`), seed `f43f68c218e`
 - **Priority:** P2 (performance)
-- **Status:** open
+- **Status:** fix-implemented-verification-pending (PR #16217)
 
 ## Symptom
 
