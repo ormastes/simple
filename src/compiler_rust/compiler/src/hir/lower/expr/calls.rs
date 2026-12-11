@@ -816,7 +816,7 @@ impl Lowerer {
         // A declared non-generic module function (`fn foo(x: i64)` called as
         // `foo<i64>(x)`) takes no type arguments either.
         if let (Expr::GenericInst { .. }, Expr::Identifier(name)) = (orig_callee, callee) {
-            if ctx.lookup(name).is_some() || self.declared_function_value_types.contains_key(name) {
+            if self.explicit_type_args_on_value(name, ctx) {
                 return Err(LowerError::Unsupported(
                     crate::hir::lower::explicit_type_args_on_value_message(name),
                 ));

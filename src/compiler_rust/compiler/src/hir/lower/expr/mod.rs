@@ -21,6 +21,13 @@ use crate::hir::types::*;
 use crate::value::BUILTIN_SPAWN;
 
 impl Lowerer {
+    fn explicit_type_args_on_value(&self, name: &str, ctx: &FunctionContext) -> bool {
+        match ctx.lookup(name) {
+            Some(slot) => !ctx.generic_function_slots.contains(&slot),
+            None => self.declared_function_value_types.contains_key(name),
+        }
+    }
+
     fn builtin_numeric_method_result_type(&self, receiver_ty: TypeId, method: &str) -> Option<TypeId> {
         let is_numeric = matches!(
             receiver_ty,
@@ -506,7 +513,7 @@ impl Lowerer {
                 // `a<b>` on a local is never a generic instantiation: the
                 // comparison chain `a < b > (c)` (Fable ruling 2026-12-11 item 1).
                 if let Expr::Identifier(name) = expr.as_ref() {
-                    if ctx.lookup(name).is_some() || self.declared_function_value_types.contains_key(name) {
+                    if self.explicit_type_args_on_value(name, ctx) {
                         return Err(LowerError::Unsupported(
                             crate::hir::lower::explicit_type_args_on_value_message(name),
                         ));

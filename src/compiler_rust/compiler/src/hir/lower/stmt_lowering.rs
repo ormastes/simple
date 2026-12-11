@@ -2387,7 +2387,13 @@ impl Lowerer {
                     is_ghost: false,
                     is_suspend: false,
                 };
-                self.lower_node(&Node::Let(binding), ctx)
+                let statements = self.lower_node(&Node::Let(binding), ctx)?;
+                if !f.generic_params.is_empty() {
+                    if let Some(slot) = ctx.lookup(&f.name) {
+                        ctx.generic_function_slots.insert(slot);
+                    }
+                }
+                Ok(statements)
             }
 
             // Module-level imports are resolved in module_pass.rs. Function-scope

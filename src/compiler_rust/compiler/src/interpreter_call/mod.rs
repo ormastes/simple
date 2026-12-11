@@ -3731,6 +3731,10 @@ pub(crate) fn explicit_type_args_rejected(
     }
     match functions.get(name) {
         Some(f) => f.generic_params.is_empty(),
-        None => env.get(name).is_some(),
+        None => match env.get(name) {
+            Some(Value::Function { def, .. }) => def.generic_params.is_empty(),
+            Some(_) => true,
+            None => false,
+        },
     }
 }
