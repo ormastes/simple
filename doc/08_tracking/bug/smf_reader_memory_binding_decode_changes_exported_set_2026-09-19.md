@@ -156,3 +156,12 @@ sets, where excluding Locals is the correct decode; not changed.
 
 Evidence binary /home/yoon/dev/simple/bin/local/simple (55214880 bytes, mtime
 2026-12-07 14:41:41, Rust bootstrap seed).
+
+Hardening (same day, review follow-up): only Local symbols that are actually
+relocation targets are mapped (an unreferenced Local in another section can no
+longer trip the multi-section ambiguity refusal), and a Local-bound name is
+never resolved through `global_symbols` even when it is not mappable (size 0 /
+non-function) — it fails as unresolved. Two more examples: unmappable Local +
+same-named foreign global -> red at the first fix commit (`expected false to
+equal true`), now refused; load -> unload -> load of a Local-target module
+succeeds both rounds. Spec 5/5; neighbours unchanged.
