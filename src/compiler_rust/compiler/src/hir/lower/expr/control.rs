@@ -918,11 +918,18 @@ impl Lowerer {
             return Ok(());
         }
         let loc = match line {
-            Some(line) => format!(" ({}, return at line {line})", self.body_diagnostic_file()),
+            Some(line) => {
+                let file = self.body_diagnostic_file();
+                if file.is_empty() {
+                    format!(" (return at line {line})")
+                } else {
+                    format!(" ({file}, return at line {line})")
+                }
+            }
             None => String::new(),
         };
         Err(LowerError::Unsupported(format!(
-            "{LOWERING_TYPE_ERROR_TAG} type mismatch: lambda early `return` has type `{}` (expected `{}`); \
+            "{LOWERING_TYPE_ERROR_TAG} type mismatch: result differs — lambda early `return` has type `{}` (expected `{}`); \
              a function value keeps one signature{loc}",
             self.signature_type_name(found_ty),
             self.signature_type_name(expected_ret),
@@ -946,7 +953,7 @@ impl Lowerer {
         let early_returns = self.closure_early_return_types(value, ctx);
         if let Some(bad_ret) = self.first_mismatched_lambda_early_return(slot_ret, &early_returns) {
             return Err(LowerError::Unsupported(format!(
-                "{LOWERING_TYPE_ERROR_TAG} type mismatch: {slot} is declared `{}` but receives a closure whose early `return` has type `{}` (expected `{}`); \
+                "{LOWERING_TYPE_ERROR_TAG} type mismatch: {slot} is declared `{}` but receives a closure whose early `return` has type `{}` (expected `{}`, result differs); \
                  a function value keeps one signature",
                 self.signature_type_name(slot_ty),
                 self.signature_type_name(bad_ret),

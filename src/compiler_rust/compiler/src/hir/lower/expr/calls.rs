@@ -598,7 +598,7 @@ impl Lowerer {
                 let early_returns = self.closure_early_return_types(arg, ctx);
                 if let Some(bad_ret) = self.first_mismatched_lambda_early_return(slot_ret, &early_returns) {
                     return Err(LowerError::Unsupported(format!(
-                        "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed a closure whose early `return` has type `{}` (expected `{}`); \
+                        "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed a closure whose early `return` has type `{}` (expected `{}`, result differs); \
                          a function value keeps one signature",
                         crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
                         i + 1,

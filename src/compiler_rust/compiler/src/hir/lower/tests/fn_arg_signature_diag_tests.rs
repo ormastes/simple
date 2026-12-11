@@ -16,7 +16,7 @@ fn run_loop(f: fn(Task) -> (i64, [text], text)) -> i64:
 
 #[test]
 fn fn_arg_mismatch_names_the_differing_result_position() {
-    let source = format!(
+    let empty_ok = format!(
         "{LIB}
 fn main() -> i64:
     val runner: fn(Task) -> (i64, [text], text) = \\t:
@@ -27,13 +27,28 @@ fn main() -> i64:
     run_loop(runner)
 "
     );
-    let err = parse_and_lower(&source)
-        .expect_err("premise: untyped [] in an if-arm tuple still defaults to [i32]; if this now lowers, delete this test and close the inference-gap bug")
+    if let Err(e) = parse_and_lower(&empty_ok) {
+        panic!("tail-only untyped [] in tuple arm must satisfy declared [text]: {e}");
+    }
+
+    let mismatch = format!(
+        "{LIB}
+fn main() -> i64:
+    val runner: fn(Task) -> (i64, [text], text) = \\t:
+        if t.paths.len() > 0:
+            (1, [1i32], \"failed\")
+        else:
+            (0, [2i32], \"\")
+    run_loop(runner)
+"
+    );
+    let err = parse_and_lower(&mismatch)
+        .expect_err("tuple arm returning [i32] must fail against declared [text]")
         .to_string();
     assert!(err.contains("E1003"), "{err}");
     assert!(!err.contains("fn(_) -> _"), "signature printed opaquely: {err}");
     assert!(err.contains("result differs"), "no differing position named: {err}");
-    assert!(err.contains("[text]") && err.contains("[i32]"), "{err}");
+    assert!(err.contains("[text]") && err.contains("i32"), "{err}");
 }
 
 #[test]
