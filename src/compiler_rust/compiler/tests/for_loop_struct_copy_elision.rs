@@ -1,0 +1,201 @@
+//! Per-iteration `AggregateCopy` (`rt_alloc`) elision for struct loop bindings.
+//!
+//! Positive: a `for v in arr` binding, `.enumerate()` / typed-pair / dict-pair
+//! destructured binding, or `val v = arr[i]` inside a loop whose every mention
+//! is a scalar field read (never mutated, returned, bound, passed, captured,
+//! or deferred, and whose source collection is not mutated after the bind)
+//! reads the element in place with ZERO `AggregateCopy` instructions.
+//!
+//! Negative: mutating the binding (`v.x = ...`), letting it escape (`return v`,
+//! `val w = v`, `take(v)`), capturing it, or mutating the collection in the
+//! body keeps the private copy so value semantics hold.
+//!
+//! Bug: doc/08_tracking/bug/for_loop_struct_copy_per_iteration_alloc_2026-11-05.md
+
+mod common;
+
+use common::lower_to_mir;
+use simple_compiler::mir::MirInst;
+
+const SOURCE: &str = r#"
+struct Inner:
+    v: i64
+
+struct Memo:
+    x: i64
+    y: i64
+    inner: Inner
+
+class Boxed:
+    x: i64
+
+fn take(m: Memo) -> i64:
+    m.x
+
+fn pos_plain_for_read_only(arr: [Memo]) -> i64:
+    var sum = 0
+    for v in arr:
+        sum = sum + v.x + v.y
+    sum
+
+fn pos_plain_for_if_read(arr: [Memo]) -> i64:
+    var sum = 0
+    for v in arr:
+        if v.x > 0:
+            sum = sum + v.x
+    sum
+
+fn pos_nested_field_read_only(arr: [Memo]) -> i64:
+    var sum = 0
+    for v in arr:
+        sum = sum + v.inner.v
+    sum
+
+fn pos_enumerate_read_only(arr: [Memo]) -> i64:
+    var sum = 0
+    for (i, v) in arr.enumerate():
+        sum = sum + i + v.x
+    sum
+
+fn pos_typed_pairs_read_only(pairs: [(i64, Memo)]) -> i64:
+    var sum = 0
+    for (i, v) in pairs:
+        sum = sum + i + v.x
+    sum
+
+fn pos_dict_pairs_read_only(d: Dict<i64, Memo>) -> i64:
+    var sum = 0
+    for (k, v) in d:
+        sum = sum + k + v.x
+    sum
+
+fn pos_index_let_read_only(arr: [Memo]) -> i64:
+    var sum = 0
+    for i in 0..arr.len():
+        val v = arr[i]
+        sum = sum + v.x
+    sum
+
+fn neg_plain_for_field_write() -> i64:
+    var arr = [Memo(x: 1, y: 2, inner: Inner(v: 0))]
+    var sum = 0
+    for v in arr:
+        v.x = 99
+        sum = sum + v.x
+    sum
+
+fn neg_plain_for_returns_element(arr: [Memo]) -> Memo:
+    for v in arr:
+        if v.x > 1:
+            return v
+    arr[0]
+
+fn neg_plain_for_binds_alias(arr: [Memo]) -> i64:
+    var sum = 0
+    for v in arr:
+        val w = v
+        sum = sum + w.x
+    sum
+
+fn neg_plain_for_passes_to_fn(arr: [Memo]) -> i64:
+    var sum = 0
+    for v in arr:
+        sum = sum + take(v)
+    sum
+
+fn neg_plain_for_collection_mutated(mut arr: [Memo]) -> i64:
+    var sum = 0
+    for v in arr:
+        arr[0].x = 5
+        sum = sum + v.x
+    sum
+
+fn neg_plain_for_captured(arr: [Memo]) -> i64:
+    var sum = 0
+    for v in arr:
+        val f = \x: v.x + x
+        sum = sum + f(1)
+    sum
+
+fn neg_index_let_field_write(arr: [Memo]) -> i64:
+    var sum = 0
+    for i in 0..arr.len():
+        var v = arr[i]
+        v.x = 99
+        sum = sum + v.x
+    sum
+
+fn neg_index_let_source_mutated_after(mut arr: [Memo]) -> i64:
+    var sum = 0
+    for i in 0..arr.len():
+        val v = arr[i]
+        arr[0].x = 5
+        sum = sum + v.x
+    sum
+
+fn neg_enumerate_field_write() -> i64:
+    var arr = [Memo(x: 1, y: 2, inner: Inner(v: 0))]
+    var sum = 0
+    for (i, v) in arr.enumerate():
+        v.x = 99 + i
+        sum = sum + v.x
+    sum
+
+fn class_element_never_copies(arr: [Boxed]) -> i64:
+    var sum = 0
+    for c in arr:
+        sum = sum + c.x
+    sum
+"#;
+
+fn aggregate_copies_in(func_name: &str) -> usize {
+    let mut parser = simple_parser::Parser::new(SOURCE);
+    let ast = parser.parse().expect("Failed to parse");
+    // Lenient mode, as in `simple run` and `native-build`: `for v in arr: v.x = 99`
+    // is admitted (with a W1006 warning) and must still copy `v` in MIR.
+    let mut lowerer = simple_compiler::hir::Lowerer::new();
+    lowerer.set_strict_mode(false);
+    let hir = lowerer.lower_module(&ast).expect("Failed to lower to HIR");
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+    let funcs: Vec<_> = mir.functions.iter().filter(|f| f.name == func_name).collect();
+    assert_eq!(funcs.len(), 1, "fixture must lower exactly one {func_name}");
+    funcs[0]
+        .blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter(|i| matches!(i, MirInst::AggregateCopy { .. }))
+        .count()
+}
+
+#[test]
+fn read_only_non_escaping_struct_loop_bindings_elide_per_iteration_copy() {
+    for name in [
+        "pos_plain_for_read_only",
+        "pos_plain_for_if_read",
+        "pos_nested_field_read_only",
+        "pos_enumerate_read_only",
+        "pos_typed_pairs_read_only",
+        "pos_dict_pairs_read_only",
+        "pos_index_let_read_only",
+        "class_element_never_copies",
+    ] {
+        assert_eq!(aggregate_copies_in(name), 0, "{name} must not emit AggregateCopy");
+    }
+}
+
+#[test]
+fn mutated_escaping_or_aliased_struct_loop_bindings_keep_private_copy() {
+    for name in [
+        "neg_plain_for_field_write",
+        "neg_plain_for_returns_element",
+        "neg_plain_for_binds_alias",
+        "neg_plain_for_passes_to_fn",
+        "neg_plain_for_collection_mutated",
+        "neg_plain_for_captured",
+        "neg_index_let_field_write",
+        "neg_index_let_source_mutated_after",
+        "neg_enumerate_field_write",
+    ] {
+        assert!(aggregate_copies_in(name) >= 1, "{name} must keep AggregateCopy");
+    }
+}

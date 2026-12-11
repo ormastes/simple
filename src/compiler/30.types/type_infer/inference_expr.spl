@@ -465,6 +465,17 @@ impl HmInferContext:
             case HirTypeKind.Never:
                 return Ok(())
             case _: ()
+        # A statically bare value boxes into an Optional slot (`val o: i64? = 3`,
+        # `return 3` from `-> i64?`), never the reverse: `Optional(T)` into `T`
+        # still falls through to unify and fails with Mismatch.
+        match self.resolve(expected).kind:
+            case HirTypeKind.Optional(inner):
+                match resolved_inferred.kind:
+                    case HirTypeKind.Optional(_) | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any:
+                        pass
+                    case _:
+                        return self.unify(resolved_inferred, inner)
+            case _: pass
         match self.unify(inferred, expected):
             case Ok(_): Ok(())
             # Unification reports its left operand first. Subsumption passes
@@ -540,7 +551,7 @@ impl HmInferContext:
             case Result(_, _): true
             case _: false
 
-    fn nil_compare_anchor(span: Span, left: HirExpr, right: HirExpr) -> Span:
+    fn compare_anchor(span: Span, left: HirExpr, right: HirExpr) -> Span:
         if span.line > 0:
             return span
         if left.span.line > 0:
@@ -808,7 +819,9 @@ impl HmInferContext:
                                 # carried span 0:0 and named neither rule nor type.
                                 val nil_diag = self.nil_compare_diagnostic(op, left, right, left_ty, right_ty, span)
                                 if nil_diag.?:
-                                    self.error(TypeInferError.Other(nil_diag.unwrap(), self.nil_compare_anchor(span, left, right)))
+                                    self.error(TypeInferError.Other(nil_diag.unwrap(), self.compare_anchor(span, left, right)))
+                                    Ok(HirType(kind: HirTypeKind.Bool, span: span))
+                                elif self.option_vs_bare_eq_check(op, left, right, left_ty, right_ty, span):
                                     Ok(HirType(kind: HirTypeKind.Bool, span: span))
                                 else:
                                     self.infer_binary_op(op, left_ty, right_ty, span)
@@ -828,7 +841,40 @@ impl HmInferContext:
 
             # Method calls
             case MethodCall(receiver, method, args, resolution):
-                self.infer_method_call(receiver, method, args, resolution, span)
+                # `expect(actual).to_equal(expected)` / `.to_be` / `.to_not_equal`
+                # compare actual with expected just like `actual == expected`, so
+                # same-class `T?` vs `T` gets the canonical E1003 diagnostic.
+                var matcher_err_mark = -1
+                var matcher_handled = false
+                if args.len() == 1 and (method == "to_equal" or method == "to_be" or method == "to_not_equal"):
+                    match receiver.kind:
+                        case HirExprKind.Call(callee, cargs, _):
+                            if cargs.len() == 1:
+                                var is_expect = false
+                                match callee.kind:
+                                    case HirExprKind.NamedVar(_, cname): is_expect = cname == "expect"
+                                    case _: pass
+                                if is_expect:
+                                    val actual_arg: HirCallArg = cargs[0]
+                                    val expected_arg: HirCallArg = args[0]
+                                    matcher_err_mark = self.errors.len()
+                                    match self.synthesize_expr(actual_arg.value):
+                                        case Ok(actual_ty):
+                                            match self.synthesize_expr(expected_arg.value):
+                                                case Ok(expected_ty):
+                                                    if self.option_vs_bare_eq_check(HirBinOp.Eq, actual_arg.value, expected_arg.value, actual_ty, expected_ty, span):
+                                                        matcher_handled = true
+                                                case Err(e): return Err(e)
+                                        case Err(e): return Err(e)
+                        case _: pass
+                if matcher_handled:
+                    Ok(self.fresh_var(span))
+                else:
+                    # Re-synthesized inside infer_method_call; drop any
+                    # provisional diagnostics so they are not reported twice.
+                    while matcher_err_mark >= 0 and self.errors.len() > matcher_err_mark:
+                        val _ = self.errors.pop()
+                    self.infer_method_call(receiver, method, args, resolution, span)
 
             # Field access
             case Field(base, field, _):

@@ -469,6 +469,11 @@ pub struct MirLowerer<'a> {
     /// address -> parameter) and those whose lowering emitted the copy.
     pub(super) param_copy_binds: HashMap<usize, usize>,
     pub(super) param_copy_binds_ok: HashSet<usize>,
+    /// Site-G `Let` statements (`HirStmt` address) whose value-struct place
+    /// read skips `AggregateCopy` because the binding is only read through
+    /// scalar field chains, never mutated or handed out, and its source
+    /// storage root is not mutated after the `Let`.
+    pub(super) struct_copy_elided_lets: HashSet<usize>,
     /// Registers of the planned fresh call-argument temporaries
     /// (`struct_return_releases.arg_temp_sources`), by expression address;
     /// `None` once a node lowered twice or not through the plain call arm.
@@ -699,6 +704,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_lend_bad: HashSet::new(),
             param_copy_binds: HashMap::new(),
             param_copy_binds_ok: HashSet::new(),
+            struct_copy_elided_lets: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             object_token_addresses: Default::default(),
@@ -803,6 +809,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_lend_bad: HashSet::new(),
             param_copy_binds: HashMap::new(),
             param_copy_binds_ok: HashSet::new(),
+            struct_copy_elided_lets: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             object_token_addresses: Default::default(),
@@ -1987,6 +1994,57 @@ impl<'a> MirLowerer<'a> {
 
     pub(super) fn struct_param_is_read_only_leaf(&self, body: &[HirStmt], param: usize) -> bool {
         body.iter().all(|s| self.leaf_stmt_ok(s, param))
+    }
+
+    /// Site-G copy elision for `val v = <struct place>` (`val v = arr[i]`,
+    /// `val v = s.f`, tuple/dict destructuring in a loop): when `v` is only
+    /// read through scalar field chains, is never mutated or handed out
+    /// anywhere in the function, and the source place's storage root is not
+    /// mutated after the `Let`, reading `v.x` observes the same word with or
+    /// without the private `AggregateCopy` (`rt_alloc`).
+    /// Bug: doc/08_tracking/bug/for_loop_struct_copy_per_iteration_alloc_2026-11-05.md
+    fn plan_struct_copy_elided_lets(&self, body: &[HirStmt]) -> HashSet<usize> {
+        let mut out = HashSet::new();
+        let summary = &self.borrow_summary;
+        let ro = |callee: &str, pos: usize, nargs: usize| summary.reads_param_only(callee, pos, nargs);
+        super::returned_struct_free::visit_lists(body, &mut |list| {
+            if list.iter().any(super::array_move::is_bdd_example_start) {
+                return;
+            }
+            for (i, stmt) in list.iter().enumerate() {
+                let HirStmt::Let {
+                    local_index,
+                    ty,
+                    value: Some(val),
+                } = stmt
+                else {
+                    continue;
+                };
+                if !self.copies_as_value_struct(*ty)
+                    || !Self::hir_expr_is_place(&val.kind)
+                    || !super::returned_struct_free::mentions_are_scalar_field_reads(body, *local_index)
+                {
+                    continue;
+                }
+                let ex = super::array_move::EscapeExempt {
+                    exprs: HashSet::new(),
+                    let_stmt: Some(stmt as *const HirStmt),
+                };
+                if !super::array_move::local_never_mutated_or_escaping(body, *local_index, &ex) {
+                    continue;
+                }
+                let Some(root) = super::array_move::place_storage_root(val) else {
+                    continue;
+                };
+                let root_captured = super::array_move::place_root_local_pub(root)
+                    .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
+                if super::array_move::stmts_may_change_place_with_captures(&list[i + 1..], root, &ro, root_captured) {
+                    continue;
+                }
+                out.insert(stmt as *const HirStmt as usize);
+            }
+        });
+        out
     }
 
     fn leaf_stmt_ok(&self, stmt: &HirStmt, param: usize) -> bool {
@@ -4066,6 +4124,7 @@ impl<'a> MirLowerer<'a> {
         self.param_copy_lend_bad.clear();
         self.param_copy_binds.clear();
         self.param_copy_binds_ok.clear();
+        self.struct_copy_elided_lets = self.plan_struct_copy_elided_lets(&func.body);
         for (i, param) in func.params.iter().enumerate() {
             if self.site_j_keeps_entry_copy(func, i) {
                 if let Some((incoming, copy)) = self.copy_param_if_value_type(i, param.ty)? {

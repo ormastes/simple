@@ -1,0 +1,127 @@
+# TODO 1141: a BODIED `@extern("runtime", "rt_x") fn f(...): <body>` runs
+# `<body>` in every lane (seed native-build, seed JIT, seed interpreter, and
+# the pure-Simple compiler). Only a BODY-LESS `@extern("runtime", "rt_x")`
+# declaration is an alias to `rt_x`. Rule and rationale:
+# doc/07_guide/platform/ffi/sffi.md ("`@extern` alias vs bodied function").
+#
+# @cover src/compiler/10.frontend/_FlatAstBridge/convert_nodes.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/declaration_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/provider_metadata.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering.MirLowering
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirOperandKind}
+use compiler.mir.mir_types.{MirConstValue}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+
+fn eb_lower(src: text, path: text, module_name: text) -> HirModule:
+    val module = parse_full_frontend(src, path, module_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(module)
+
+fn eb_lower_importing(src: text, path: text, module_name: text, dep_src: text, dep_path: text, dep_name: text) -> HirModule:
+    val log = Logger(level: 0)
+    val dep_module = parse_full_frontend(dep_src, dep_path, dep_name, log)
+    val module = parse_full_frontend(src, path, module_name, log)
+    var modules: Dict<text, Module> = {}
+    modules[dep_name] = dep_module
+    modules[module_name] = module
+    val sources = [SourceFile(path: dep_path, content: dep_src, module_name: dep_name), SourceFile(path: path, content: src, module_name: module_name)]
+    var lowering = hirlowering_for_module(path, module_surfaces_from_modules(modules, sources).unwrap())
+    lowering.lower_module(module)
+
+fn eb_function(hir: HirModule, name: text) -> HirFunction?:
+    for function in hir.functions.values():
+        if function.name == name:
+            return Some(function)
+    None
+
+fn eb_call_targets(hir: HirModule, providers: [HirModule], caller: text) -> [text]:
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir, providers, providers.len() > 0)
+    var targets: [text] = []
+    for fn_val in mir.functions.values():
+        if fn_val.name == caller or fn_val.name.ends_with("." + caller):
+            for block in fn_val.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(target), _):
+                                    targets.push(target)
+                                case _: ()
+                        case _: ()
+    targets
+
+fn eb_run(entry_src: text, dep_src: text, dep_name: text) -> text:
+    val provider = eb_lower(dep_src, dep_name + ".spl", dep_name)
+    val entry = eb_lower_importing(entry_src, "eb_main.spl", "eb_main", dep_src, dep_name + ".spl", dep_name)
+    var providers: Dict<text, HirModule> = {}
+    providers[dep_name] = provider
+    val no_ownership_providers: Dict<text, HirModule> = {}
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module_with_live_providers(entry, no_ownership_providers, providers):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+val EB_BODIED_SRC = "@extern(\"runtime\", \"rt_atomic_int_new\")\nfn eb_bodied(initial: i64) -> i64:\n    40 + initial\n\n@extern(name: \"rt_atomic_int_load\")\nfn eb_named_bodied(handle: i64) -> i64:\n    handle + 1\n\nfn eb_caller() -> i64:\n    eb_bodied(2) + eb_named_bodied(0)\n"
+
+describe "bodied @extern(runtime) keeps its body in the pure-Simple compiler":
+    it "does not mark a bodied @extern(runtime) fn as an extern alias in HIR":
+        val hir = eb_lower(EB_BODIED_SRC, "eb_calls.spl", "eb_calls")
+        if val f = eb_function(hir, "eb_bodied"):
+            expect(f.is_extern).to_equal(false)
+            expect(f.extern_link_name).to_equal("")
+        else:
+            expect("eb_bodied missing").to_equal("")
+        if val f = eb_function(hir, "eb_named_bodied"):
+            expect(f.is_extern).to_equal(false)
+            expect(f.extern_link_name).to_equal("")
+        else:
+            expect("eb_named_bodied missing").to_equal("")
+
+    it "targets the bodied function, never the @extern symbol, from MIR":
+        val hir = eb_lower(EB_BODIED_SRC, "eb_calls.spl", "eb_calls")
+        val targets = eb_call_targets(hir, [], "eb_caller")
+        expect(targets.len()).to_equal(2)
+        for target in targets:
+            expect(target == "rt_atomic_int_new" or target == "rt_atomic_int_load").to_equal(false)
+        expect(targets.any(fn(t: text) -> bool: t.ends_with("eb_bodied"))).to_equal(true)
+        expect(targets.any(fn(t: text) -> bool: t.ends_with("eb_named_bodied"))).to_equal(true)
+
+    it "executes the written body in the HIR interpreter":
+        val entry_src = "use eb_calls.\{eb_caller\}\n\nfn main() -> i64:\n    eb_caller()\n"
+        expect(eb_run(entry_src, EB_BODIED_SRC, "eb_calls")).to_equal("int:43")
+
+    it "targets the bodied function from an importing module's MIR and runs its body":
+        val provider = eb_lower(EB_BODIED_SRC, "eb_dep.spl", "eb_dep")
+        val entry_src = "use eb_dep.\{eb_bodied\}\n\nfn main() -> i64:\n    eb_bodied(2)\n"
+        val entry = eb_lower_importing(entry_src, "eb_main.spl", "eb_main", EB_BODIED_SRC, "eb_dep.spl", "eb_dep")
+        val targets = eb_call_targets(entry, [provider], "main")
+        expect(targets.any(fn(t: text) -> bool: t.ends_with("eb_bodied"))).to_equal(true)
+        expect(targets.contains("rt_atomic_int_new")).to_equal(false)
+        expect(eb_run(entry_src, EB_BODIED_SRC, "eb_dep")).to_equal("int:42")
+
+    it "still treats a body-less @extern(runtime) declaration as an alias":
+        val alias_src = "@extern(\"runtime\", \"rt_atomic_int_new\")\nfn eb_alias(initial: i64) -> i64\n\nfn eb_call_alias() -> i64:\n    eb_alias(5)\n"
+        val hir = eb_lower(alias_src, "eb_alias.spl", "eb_alias")
+        if val f = eb_function(hir, "eb_alias"):
+            expect(f.is_extern).to_equal(true)
+            expect(f.extern_link_name).to_equal("rt_atomic_int_new")
+        else:
+            expect("eb_alias missing").to_equal("")
+        val targets = eb_call_targets(hir, [], "eb_call_alias")
+        expect(targets.contains("rt_atomic_int_new")).to_equal(true)
