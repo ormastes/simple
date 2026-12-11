@@ -885,3 +885,17 @@ fn a_compound_assignment_operand_is_not_range_checked_as_the_stored_value() {
     // a plain assignment of the same literal stays E1003
     assert_type_mismatch("fn main() -> i64:\n    var x: i8 = 100\n    x = 200\n    0\n");
 }
+
+#[test]
+fn narrow_integer_literal_destinations_1147() {
+    for source in [
+        "val X: i32 = 5000000000\nfn main() -> i32:\n    X\n",
+        "fn main() -> i32:\n    val x: u8? = 300\n    0\n",
+        "fn main() -> i32:\n    val a: [u8] = [300]\n    0\n",
+        "class C:\n    fn take(self, a: u8, b: i64) -> i64:\n        b\nfn main() -> i64:\n    val c = C()\n    c.take(b: 8, a: 256)\n",
+    ] {
+        assert_type_mismatch(source);
+    }
+    lower("val X: u8 = 255\nfn main() -> i32:\n    val a: [i8] = [-128, 127]\n    0\n")
+        .expect("inclusive integer boundaries");
+}

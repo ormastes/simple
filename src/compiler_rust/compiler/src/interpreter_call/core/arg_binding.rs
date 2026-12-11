@@ -95,7 +95,10 @@ pub(crate) fn non_bool_literal_arg_kind(expr: &Expr) -> Option<&'static str> {
 /// Reject a literal non-`bool` argument bound to a `bool`-typed parameter
 /// before any argument is evaluated: a rejected call must not run argument
 /// side effects. Returns `None` when the admission rule does not apply.
-fn reject_bool_literal_arg(expr: &Expr, param: &Parameter) -> Option<CompileError> {
+fn reject_typed_literal_arg(expr: &Expr, param: &Parameter) -> Option<CompileError> {
+    if let Some(message) = crate::impl_duplicate_check::integer_literal_range_mismatch(param.ty.as_ref()?, expr) {
+        return Some(CompileError::semantic(message));
+    }
     if !matches!(param.ty.as_ref(), Some(Type::Simple(n)) if n == "bool") {
         return None;
     }
@@ -131,7 +134,7 @@ pub(crate) fn reject_bool_literal_args(
     for arg in args {
         if let Some(name) = &arg.name {
             if let Some(param) = params_to_bind.iter().find(|p| &p.name == name) {
-                if let Some(err) = reject_bool_literal_arg(&arg.value, param) {
+                if let Some(err) = reject_typed_literal_arg(&arg.value, param) {
                     return Err(err);
                 }
             }
@@ -144,7 +147,7 @@ pub(crate) fn reject_bool_literal_args(
         let Some(param) = params_to_bind.get(admission_idx) else {
             break;
         };
-        if let Some(err) = reject_bool_literal_arg(&arg.value, param) {
+        if let Some(err) = reject_typed_literal_arg(&arg.value, param) {
             return Err(err);
         }
         admission_idx += 1;
@@ -985,7 +988,7 @@ pub(crate) fn bind_args_with_values_named(
             && !arg_exprs.iter().any(|a| matches!(a.value, Expr::Spread(_)))
         {
             for (param, arg) in params.iter().filter(is_bindable).zip(arg_exprs.iter()) {
-                if let Some(err) = reject_bool_literal_arg(&arg.value, param) {
+                if let Some(err) = reject_typed_literal_arg(&arg.value, param) {
                     return Err(err);
                 }
             }

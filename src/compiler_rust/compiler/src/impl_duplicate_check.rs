@@ -91,6 +91,62 @@ mod tests {
     }
 }
 
+fn has_narrow_integer_payload(declared: &simple_parser::ast::Type) -> bool {
+    use simple_parser::ast::Type;
+    match declared {
+        Type::Optional(inner) | Type::Array { element: inner, .. } => has_narrow_integer_payload(inner),
+        Type::Simple(name) => matches!(name.as_str(), "i8" | "i16" | "i32" | "u8" | "u16" | "u32"),
+        _ => false,
+    }
+}
+
+/// Check the literal before coercion erases its value. An explicit cast or
+/// computed expression owns its conversion and is outside this rule.
+pub(crate) fn integer_literal_range_mismatch(declared: &simple_parser::ast::Type, value: &simple_parser::ast::Expr) -> Option<String> {
+    use simple_parser::ast::{Expr, Type, UnaryOp};
+    use simple_parser::NumericSuffix;
+    match (declared, value) {
+        (_, Expr::If { then_branch, else_branch, .. }) => {
+            integer_literal_range_mismatch(declared, then_branch)
+                .or_else(|| else_branch.as_deref().and_then(|e| integer_literal_range_mismatch(declared, e)))
+        }
+        (_, Expr::Match { arms, .. }) => arms.iter().find_map(|arm| match arm.body.statements.last() {
+            Some(Node::Expression(value)) => integer_literal_range_mismatch(declared, value),
+            _ => None,
+        }),
+        (Type::Optional(inner), _) => integer_literal_range_mismatch(inner, value),
+        (Type::Array { element, .. }, Expr::Array(values)) if has_narrow_integer_payload(element) => {
+            values.iter().find_map(|v| integer_literal_range_mismatch(element, v))
+        }
+        (Type::Array { element, .. }, Expr::ArrayRepeat { value, .. }) => integer_literal_range_mismatch(element, value),
+        (Type::Simple(name), _) => {
+            let (negative, atom) = match value {
+                Expr::Unary { op: UnaryOp::Neg, operand } => (true, operand.as_ref()),
+                other => (false, other),
+            };
+            let n = match atom {
+                Expr::Integer(n) => i128::from(*n),
+                Expr::TypedInteger(n, NumericSuffix::U64) => i128::from(*n as u64),
+                Expr::TypedInteger(_, NumericSuffix::Unit(_) | NumericSuffix::F32 | NumericSuffix::F64) => return None,
+                Expr::TypedInteger(n, _) => i128::from(*n),
+                _ => return None,
+            };
+            let n = if negative { -n } else { n };
+            let fits = match name.as_str() {
+                "i8" => i8::try_from(n).is_ok(),
+                "i16" => i16::try_from(n).is_ok(),
+                "i32" => i32::try_from(n).is_ok(),
+                "u8" => u8::try_from(n).is_ok(),
+                "u16" => u16::try_from(n).is_ok(),
+                "u32" => u32::try_from(n).is_ok(),
+                _ => return None,
+            };
+            (!fits).then(|| format!("error[E1003] type mismatch: literal {n} is out of range for {name}"))
+        }
+        _ => None,
+    }
+}
+
 /// Static check shared by the interpreter and the HIR/JIT lowering (bug:
 /// compiler_interpreter_integration_real_gaps_found_2026-09-06, gap 2):
 /// a string literal initializer for a numeric or `bool` annotated binding
@@ -102,6 +158,9 @@ pub fn let_literal_mismatch(let_stmt: &simple_parser::ast::LetStmt) -> Option<St
         (None, Pattern::Typed { ty, .. }) => ty,
         _ => return None,
     };
+    if let Some(err) = integer_literal_range_mismatch(declared, let_stmt.value.as_ref()?) {
+        return Some(err);
+    }
     let Type::Simple(name) = declared else { return None };
     let numeric_or_bool = matches!(
         name.as_str(),

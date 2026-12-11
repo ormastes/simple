@@ -2054,6 +2054,7 @@ impl Lowerer {
             // The float-into-int check can only reject a float argument.
             let has_float_arg = positional && hir_args.iter().any(|a| matches!(a.ty, TypeId::F32 | TypeId::F64));
             // The `[u8]`-into-word-array check can only reject a `[u8]` argument.
+            let has_range_arg = hir_args.iter().any(|arg| Self::value_int_literals(arg).is_some());
             let has_u8_array_arg = hir_args.iter().any(|a| self.is_u8_array_value(a));
             if let Some(HirType::Struct { name: owner, .. }) = self.module.types.get(receiver_hir.ty) {
                 let bare_owner = owner.rsplit('.').next().unwrap_or(owner).to_string();
@@ -2067,7 +2068,7 @@ impl Lowerer {
                         self.reject_u8_arrays_in_row(row, row_args, &hir_args, &format!("{bare_owner}.{method}"))?;
                     }
                 }
-                if declared_here || has_float_arg {
+                if declared_here || has_float_arg || (has_range_arg && (positional || row_args.is_none())) {
                     let slot_types: Vec<Option<TypeId>> = self
                         .method_param_type_names
                         .get(&format!("{bare_owner}.{method}"))
@@ -2078,6 +2079,8 @@ impl Lowerer {
                             let slot = format!("argument {} of `{bare_owner}.{method}`", i + 1);
                             if declared_here {
                                 self.reject_callable_for_enum_slot(*pty, arg, &slot)?;
+                            }
+                            if positional || row_args.is_none() {
                                 self.reject_out_of_range_literal(*pty, arg, &slot)?;
                             }
                             // Float-into-int needs only a primitive slot type,
@@ -2087,11 +2090,12 @@ impl Lowerer {
                     }
                 }
             }
-            if has_float_arg || has_u8_array_arg {
+            if has_float_arg || has_u8_array_arg || has_range_arg {
                 if let Some((trait_name, names, array_row)) = self.trait_method_param_rows(&receiver_hir, method, ctx) {
                     self.reject_u8_arrays_in_row(&array_row, row_args, &hir_args, &format!("{trait_name}.{method}"))?;
-                    if positional {
-                        for (i, (arg, name)) in hir_args.iter().zip(names.iter()).enumerate() {
+                    self.reject_trait_literal_ranges(&names, row_args, &hir_args, &format!("{trait_name}.{method}"))?;
+                    if positional && has_float_arg {
+                        for (i, (arg, (_, name))) in hir_args.iter().zip(&names).enumerate() {
                             if let Some(pty) = name.as_deref().and_then(|n| self.module.types.lookup(n)) {
                                 self.reject_float_for_int_slot(pty, arg, &format!("argument {} of `{trait_name}.{method}`", i + 1))?;
                             }
@@ -2798,7 +2802,7 @@ impl Lowerer {
         receiver: &HirExpr,
         method: &str,
         ctx: &FunctionContext,
-    ) -> Option<(String, Vec<Option<String>>, Vec<Option<WordArraySlot>>)> {
+    ) -> Option<(String, Vec<(String, Option<String>)>, Vec<Option<WordArraySlot>>)> {
         if let HirExprKind::Local(idx) = receiver.kind {
             let local = ctx.locals.get(idx)?;
             let d = local.trait_dispatch_owner.clone().or_else(|| {
@@ -2830,16 +2834,47 @@ impl Lowerer {
         &self,
         d: &crate::hir::HirTraitDispatch,
         method: &str,
-    ) -> Option<(String, Vec<Option<String>>, Vec<Option<WordArraySlot>>)> {
+    ) -> Option<(String, Vec<(String, Option<String>)>, Vec<Option<WordArraySlot>>)> {
         let m = d.declaration.methods.iter().find(|m| m.name == method)?;
         let user = if m.params.first().is_some_and(|p| p.name == "self") { &m.params[1..] } else { &m.params[..] };
         (!user.iter().any(|p| p.variadic)).then(|| {
             (
                 d.declaration.name.clone(),
-                user.iter().map(|p| Self::simple_param_type_name(p.ty.as_ref())).collect(),
+                user.iter().map(|p| (p.name.clone(), Self::simple_param_type_name(p.ty.as_ref()))).collect(),
                 self.numeric_array_param_row(user),
             )
         })
+    }
+
+    /// Match named arguments to the declaration that supplied the trait slot.
+    /// Positional arguments occupy the remaining slots in declaration order.
+    fn reject_trait_literal_ranges(
+        &self,
+        params: &[(String, Option<String>)],
+        source: Option<&[ast::Argument]>,
+        values: &[HirExpr],
+        callee: &str,
+    ) -> LowerResult<()> {
+        let mut next = 0;
+        for (i, value) in values.iter().enumerate() {
+            let index = match source.and_then(|args| args.get(i)).and_then(|a| a.name.as_deref()) {
+                Some(name) => match params.iter().position(|p| p.0 == name) {
+                    Some(index) => index,
+                    None => continue,
+                },
+                None => {
+                    while params.get(next).is_some_and(|p| source.is_some_and(|args| args.iter().any(|a| a.name.as_ref() == Some(&p.0)))) {
+                        next += 1;
+                    }
+                    next += 1;
+                    next - 1
+                }
+            };
+            if let Some(ty) = params.get(index).and_then(|p| p.1.as_deref()).and_then(|n| self.module.types.lookup(n)) {
+                self.reject_out_of_range_literal(ty, value, &format!("argument {} of `{callee}`", index + 1))?;
+            }
+        }
+        Ok(())
     }
 
     /// Handle builtin method calls on strings, arrays
@@ -2904,9 +2939,13 @@ impl Lowerer {
 
         // A trait method named like a builtin (`put`, `push`) is lowered
         // here, so its declared word-array parameters are checked here too.
-        if !args.iter().any(|a| matches!(a.value, Expr::Spread(_))) && hir_args.iter().any(|a| self.is_u8_array_value(a)) {
-            if let Some((trait_name, _, array_row)) = self.trait_method_param_rows(&receiver, method, ctx) {
-                self.reject_u8_arrays_in_row(&array_row, Some(args), &hir_args, &format!("{trait_name}.{method}"))?;
+        if !args.iter().any(|a| matches!(a.value, Expr::Spread(_)))
+            && hir_args.iter().any(|a| self.is_u8_array_value(a) || Self::value_int_literals(a).is_some())
+        {
+            if let Some((trait_name, names, array_row)) = self.trait_method_param_rows(&receiver, method, ctx) {
+                let callee = format!("{trait_name}.{method}");
+                self.reject_u8_arrays_in_row(&array_row, Some(args), &hir_args, &callee)?;
+                self.reject_trait_literal_ranges(&names, Some(args), &hir_args, &callee)?;
             }
         }
 

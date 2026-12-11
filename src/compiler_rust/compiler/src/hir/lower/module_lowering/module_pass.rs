@@ -969,6 +969,9 @@ impl Lowerer {
                 record_struct_literal_init(&mut self.global_init_structs, &c.name, ty, &self.module.types, &c.value);
             }
             Node::Let(l) => {
+                if let Some(message) = crate::impl_duplicate_check::let_literal_mismatch(l) {
+                    return Err(LowerError::Unsupported(message));
+                }
                 // Register module-level variable (var at module scope = global)
                 // Extract name from pattern, handling Pattern::Typed wrapper
                 let name = extract_pattern_name(&l.pattern);

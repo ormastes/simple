@@ -851,6 +851,9 @@ pub(crate) fn exec_node(
             Ok(Control::Next)
         }
         Node::Let(let_stmt) => {
+            if let Some(message) = crate::impl_duplicate_check::let_literal_mismatch(let_stmt) {
+                return Err(CompileError::semantic(message));
+            }
             if let Some(value_expr) = &let_stmt.value {
                 // Validate unit type annotation if present
                 // Type can come from either let_stmt.ty OR from a typed pattern (x: Type)
@@ -901,10 +904,6 @@ pub(crate) fn exec_node(
                         _ => "<pattern>".to_string(),
                     }
                 };
-
-                if let Some(message) = crate::impl_duplicate_check::let_literal_mismatch(let_stmt) {
-                    return Err(CompileError::semantic(message));
-                }
                 // A function/type value can never be an enum value: twin of
                 // the HIR typed-`val` check (reject_callable_for_enum_slot).
                 // Bug: match_on_callable_scrutinee_silently_takes_first_arm_2026-11-14
