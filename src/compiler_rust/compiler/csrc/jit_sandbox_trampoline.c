@@ -1,5 +1,5 @@
 /*
- * Entry trampoline for sandboxed JIT code (seed-only, clang-only).
+ * Entry trampoline for sandboxed JIT code (seed-only).
  *
  * spl_jit_sandbox_enter() calls a compiled function below a non-local exit
  * point; spl_jit_sandbox_raise() unwinds to the innermost active one. The
@@ -14,6 +14,16 @@
  */
 #include <stdint.h>
 #include <stdlib.h>
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define SPL_SANDBOX_THREAD_LOCAL __declspec(thread)
+#define SPL_SANDBOX_NOINLINE __declspec(noinline)
+#define SPL_SANDBOX_NORETURN __declspec(noreturn)
+#else
+#define SPL_SANDBOX_THREAD_LOCAL _Thread_local
+#define SPL_SANDBOX_NOINLINE __attribute__((noinline))
+#define SPL_SANDBOX_NORETURN _Noreturn
+#endif
 
 #if defined(_WIN32)
 #include <setjmp.h>
@@ -47,8 +57,8 @@ typedef struct SplSandboxFrame {
     struct SplSandboxFrame *previous;
 } SplSandboxFrame;
 
-static _Thread_local SplSandboxFrame *spl_sandbox_top;
-static _Thread_local int64_t spl_sandbox_code;
+static SPL_SANDBOX_THREAD_LOCAL SplSandboxFrame *spl_sandbox_top;
+static SPL_SANDBOX_THREAD_LOCAL int64_t spl_sandbox_code;
 
 typedef int64_t (*spl_sandbox_fn0)(void);
 typedef int64_t (*spl_sandbox_fn1)(int64_t);
@@ -60,7 +70,7 @@ typedef int64_t (*spl_sandbox_fn6)(int64_t, int64_t, int64_t, int64_t, int64_t, 
 
 /* Returns the callee's result and stores 0 in *trap_out, or returns 0 and
  * stores the raised code (never 0) in *trap_out. argc must be 0..6. */
-__attribute__((noinline)) int64_t spl_jit_sandbox_enter(void *function, int64_t argc, const int64_t *argv,
+SPL_SANDBOX_NOINLINE int64_t spl_jit_sandbox_enter(void *function, int64_t argc, const int64_t *argv,
                                                         int64_t *trap_out) {
     SplSandboxFrame frame;
     int64_t *volatile out = trap_out;
@@ -97,7 +107,7 @@ int64_t spl_jit_sandbox_active(void) {
 
 /* Unwind to the innermost spl_jit_sandbox_enter with a non-zero code. With no
  * active entry there is nowhere safe to go. */
-_Noreturn void spl_jit_sandbox_raise(int64_t code) {
+SPL_SANDBOX_NORETURN void spl_jit_sandbox_raise(int64_t code) {
     if (spl_sandbox_top == 0) {
         abort();
     }
@@ -124,9 +134,9 @@ _Noreturn void spl_jit_sandbox_raise(int64_t code) {
 #include <signal.h>
 #include <stdatomic.h>
 
-static _Thread_local int spl_sandbox_armed;
-static _Thread_local uintptr_t spl_sandbox_stack_low;
-static _Thread_local int spl_sandbox_has_altstack;
+static SPL_SANDBOX_THREAD_LOCAL int spl_sandbox_armed;
+static SPL_SANDBOX_THREAD_LOCAL uintptr_t spl_sandbox_stack_low;
+static SPL_SANDBOX_THREAD_LOCAL int spl_sandbox_has_altstack;
 static struct sigaction spl_sandbox_previous_segv;
 static struct sigaction spl_sandbox_previous_bus;
 static struct sigaction spl_sandbox_previous_fpe;
@@ -172,7 +182,7 @@ static void spl_sandbox_fault(int sig, siginfo_t *info, void *context) {
  * leaves the innermost sandbox entry with status 6. An abort with no panic
  * pending gets the previous handler, unchanged.
  */
-static _Thread_local int spl_sandbox_panic_pending;
+static SPL_SANDBOX_THREAD_LOCAL int spl_sandbox_panic_pending;
 static struct sigaction spl_sandbox_previous_abrt;
 
 void spl_jit_sandbox_set_panic_pending(int64_t pending) {

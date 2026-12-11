@@ -101,21 +101,25 @@ jobs:
             tier: tier_1
             required_channels: "alpha,beta,stable"
             spk_pattern: '^simple-bootstrap-.*-linux-x86_64\.spk$'
+            seed_features: 'llvm'
           - runner: ubuntu-24.04-arm
             target_triple: aarch64-unknown-linux-gnu
             tier: experimental
             required_channels: "none"
             spk_pattern: '^simple-bootstrap-.*-linux-aarch64\.spk$'
+            seed_features: ''
           - runner: windows-2025
             target_triple: x86_64-pc-windows-msvc
             tier: tier_1
             required_channels: "rc"
             spk_pattern: '^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc)\.spk$'
+            seed_features: 'llvm'
           - runner: macos-15
             target_triple: aarch64-apple-darwin
             tier: tier_2
             required_channels: "none"
             spk_pattern: '^simple-bootstrap-.*-(darwin-arm64|aarch64-apple-darwin)\.spk$'
+            seed_features: 'llvm'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -316,9 +320,9 @@ jobs:
             exit 1
           fi
 
-          # Unsigned Mach-O __TEXT,__text and binary two-root bit-for-bit match
-          text_sha_a=$(otool -t "$ROOT_A/out/repro_payload" | shasum -a 256 | awk '{print $1}')
-          text_sha_b=$(otool -t "$ROOT_B/out/repro_payload" | shasum -a 256 | awk '{print $1}')
+          # Hash section contents, not otool's root-specific pathname header.
+          text_sha_a=$(otool -t "$ROOT_A/out/repro_payload" | sed '1d' | shasum -a 256 | awk '{print $1}')
+          text_sha_b=$(otool -t "$ROOT_B/out/repro_payload" | sed '1d' | shasum -a 256 | awk '{print $1}')
           [ "$text_sha_a" = "$text_sha_b" ] || {
             echo "FAIL: Mach-O __TEXT,__text SHA-256 diverged ($text_sha_a vs $text_sha_b)" >&2
             exit 1
@@ -533,6 +537,77 @@ jobs:
           }
           Write-Host "PASS: clean-room phase1.bat suite under PATH=C:\Windows\System32;C:\Windows"
 
+      - name: Cache pinned LLVM authority (Windows)
+        if: runner.os == 'Windows'
+        id: windows_llvm_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}\.toolchains\llvm-23.1.1
+          key: llvm-windows-x64-23.1.1-c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
+
+      - name: Install pinned LLVM authority (Windows)
+        if: runner.os == 'Windows' && steps.windows_llvm_cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $staging = Join-Path $env:RUNNER_TEMP 'simple-llvm-23.1.1-extract'
+          $uri = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/clang%2Bllvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri $uri -OutFile $archive
+          $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne 'c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462') {
+            throw "LLVM archive SHA-256 mismatch: $actualHash"
+          }
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          & 7z x $archive "-o$staging" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "failed to decompress LLVM archive: exit $LASTEXITCODE" }
+          & 7z x (Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar') "-o$staging" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "failed to extract LLVM archive: exit $LASTEXITCODE" }
+          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $llvmRoot) | Out-Null
+          Move-Item -LiteralPath (Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc') -Destination $llvmRoot
+
+      - name: Export pinned LLVM authority (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          & (Join-Path $llvmRoot 'bin\clang-cl.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw "pinned clang-cl is not runnable" }
+          "LLVM_SYS_231_PREFIX=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          (Join-Path $llvmRoot 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install pinned LLVM authority for the native CRT smoke (Linux x86-64)
+        if: matrix.target_triple == 'x86_64-unknown-linux-gnu'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIMPLE_LINUX_PHASE23_LLVM_PREFIX: ${{ github.workspace }}/build/toolchains/llvm-23.1.1
+          SIMPLE_LLVM23_ARCHIVE_CACHE: ${{ github.workspace }}/.cache/simple-llvm-release
+        run: |
+          sh scripts/setup/install-phase23-llvm23.shs
+          prefix="$SIMPLE_LINUX_PHASE23_LLVM_PREFIX"
+          [ "$("$prefix/bin/llvm-config" --version)" = "23.1.1" ]
+          echo "LLVM_CONFIG=$prefix/bin/llvm-config" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_231_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+
+      - name: Install LLVM for the native dyld lifecycle check (macOS)
+        if: runner.os == 'macOS'
+        shell: sh
+        run: |
+          brew install llvm zstd
+          llvm_prefix=$(brew --prefix llvm)
+          llvm_version=$("$llvm_prefix/bin/llvm-config" --version)
+          case "$llvm_version" in
+            23.*) ;;
+            *) echo "Expected Homebrew LLVM 23.x, got $llvm_version" >&2; exit 1 ;;
+          esac
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+          echo "LLVM_CONFIG=$llvm_prefix/bin/llvm-config" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_231_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=$(brew --prefix zstd)/lib:${LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
       - name: Run Pure-Simple SPipe specs and scorer (Unix)
         if: runner.os != 'Windows'
         shell: sh
@@ -542,9 +617,40 @@ jobs:
         run: |
           set -eu
           SIMPLE_BIN=""
+          SPEC_RUNNER=""
+          SPEC_RUNTIME=""
+          select_spec_runtime() {
+            candidate="$1"
+            [ -x "$candidate" ] || return 1
+            if "$candidate" run --help >/dev/null 2>&1; then
+              SPEC_RUNTIME="$candidate"
+              return 0
+            fi
+            return 1
+          }
+          select_simple_candidate() {
+            candidate="$1"
+            [ -x "$candidate" ] || return 1
+            if "$candidate" test --help >/dev/null 2>&1; then
+              SIMPLE_BIN="$candidate"
+              return 0
+            fi
+            return 1
+          }
+          build_spec_runner() {
+            candidate="$1"
+            [ -x "$candidate" ] || return 1
+            command -v cargo >/dev/null 2>&1 || return 1
+            cargo build --manifest-path src/compiler_rust/Cargo.toml --release --bin simple --features "${{ matrix.seed_features }}"
+            runner_output="src/compiler_rust/target/release/simple"
+            if [ -x "$runner_output" ]; then
+              SPEC_RUNNER="$runner_output"
+              return 0
+            fi
+            return 1
+          }
           for cand in bin/simple src/compiler_rust/target/bootstrap/simple; do
-            if [ -x "$cand" ]; then
-              SIMPLE_BIN="$cand"
+            if select_simple_candidate "$cand"; then
               break
             fi
           done
@@ -559,36 +665,91 @@ jobs:
               if [ -n "$asset" ]; then
                 if gh release download "$tag" -R "$GITHUB_REPOSITORY" --pattern "$asset" -D "$dl_dir/dl" >/dev/null 2>&1; then
                   tar -xzf "$dl_dir/dl/$asset" -C "$dl_dir/ext" || continue
-                  cand=$(find "$dl_dir/ext" \( -path '*/bin/simple-runtime' -o -path '*/bin/simple' \) -type f | head -n 1 || true)
-                  if [ -n "$cand" ]; then
+                  cand_list="$dl_dir/ext/candidates.txt"
+                  find "$dl_dir/ext" \( -path '*/bin/simple-runtime' -o -path '*/bin/simple' \) -type f > "$cand_list" || true
+                  while IFS= read -r cand; do
+                    [ -n "$cand" ] || continue
                     chmod +x "$cand"
-                    SIMPLE_BIN="$cand"
-                    echo "Using RC SPK binary from $tag ($asset): $SIMPLE_BIN"
+                    if select_simple_candidate "$cand"; then
+                      echo "Using test-capable RC SPK binary from $tag ($asset): $SIMPLE_BIN"
+                      break
+                    fi
+                  done < "$cand_list"
+                  if [ -n "$SIMPLE_BIN" ]; then
                     break
                   fi
                 fi
               fi
             done
           fi
-          if [ -n "$SIMPLE_BIN" ]; then
+          if [ -z "$SIMPLE_BIN" ]; then
+            candidate_list="$RUNNER_TEMP/compiler-candidates.txt"
+            : > "$candidate_list"
+            for cand in bin/simple src/compiler_rust/target/bootstrap/simple; do
+              if [ -x "$cand" ]; then
+                printf '%s\n' "$cand" >> "$candidate_list"
+              fi
+            done
+            if [ -d "$dl_dir/ext" ]; then
+              find "$dl_dir/ext" \( -path '*/bin/simple-runtime' -o -path '*/bin/simple' \) -type f >> "$candidate_list" || true
+            fi
+            while IFS= read -r cand; do
+              [ -n "$cand" ] || continue
+              if build_spec_runner "$cand"; then
+                SIMPLE_BIN="$cand"
+                echo "Built standalone spec runner with $SIMPLE_BIN: $SPEC_RUNNER"
+                break
+              fi
+            done < "$candidate_list"
+          fi
+          if [ -z "$SIMPLE_BIN" ]; then
+            echo "FAIL: unsupported-compiler: no candidate supports 'test --help' and no candidate could build a standalone spec runner for ${{ matrix.target_triple }}" >&2
+            exit 1
+          fi
+          runtime_list="$RUNNER_TEMP/spec-runtime-candidates.txt"
+            : > "$runtime_list"
+            for cand in bin/simple src/compiler_rust/target/bootstrap/simple; do
+              if [ -x "$cand" ]; then
+                printf '%s\n' "$cand" >> "$runtime_list"
+              fi
+            done
+            if [ -n "${dl_dir:-}" ] && [ -d "$dl_dir/ext" ]; then
+              find "$dl_dir/ext" \( -path '*/bin/simple-runtime' -o -path '*/bin/simple' \) -type f >> "$runtime_list" || true
+            fi
+            while IFS= read -r cand; do
+              [ -n "$cand" ] || continue
+              if select_spec_runtime "$cand"; then
+                echo "Using run-capable spec executor: $SPEC_RUNTIME"
+                break
+              fi
+            done < "$runtime_list"
+            if [ -z "$SPEC_RUNTIME" ]; then
+              command -v cargo >/dev/null 2>&1
+              cargo build --manifest-path src/compiler_rust/Cargo.toml --release --bin simple --features "${{ matrix.seed_features }}"
+              SPEC_RUNNER="src/compiler_rust/target/release/simple"
+              runtime_copy="$RUNNER_TEMP/spec-runtime/simple"
+              mkdir -p "$(dirname "$runtime_copy")"
+              cp src/compiler_rust/target/release/simple "$runtime_copy"
+              select_spec_runtime "$runtime_copy"
+            fi
+            if [ -z "$SPEC_RUNTIME" ]; then
+              echo "FAIL: no run-capable runtime exists for spec execution on ${{ matrix.target_triple }}" >&2
+              exit 1
+            fi
+            if [ -n "$SPEC_RUNNER" ]; then
+              if [ "$SPEC_RUNTIME" = "$SPEC_RUNNER" ] || [ "$SPEC_RUNNER" -ef "$SPEC_RUNTIME" ]; then
+                echo "FAIL: recursive spec invocation: runner and executor are identical ($SPEC_RUNNER)" >&2
+                exit 1
+              fi
+            fi
             export SIMPLE_LIB="$(pwd)/src"
             run_spec() {
               spec="$1"
-              set +e
-              spec_output=$("$SIMPLE_BIN" test "$spec" 2>&1)
-              spec_status=$?
-              set -e
-              if [ "$spec_status" -eq 0 ]; then
-                printf '%s\n' "$spec_output"
-                return 0
+              if [ -n "$SPEC_RUNNER" ]; then
+                SIMPLE_BINARY="$SPEC_RUNTIME" SIMPLE_RUNTIME="$SPEC_RUNTIME" "$SPEC_RUNNER" "$spec"
+              else
+                SIMPLE_BINARY="$SPEC_RUNTIME" SIMPLE_RUNTIME="$SPEC_RUNTIME" "$SIMPLE_BIN" test "$spec"
               fi
-              if [ "$spec_output" = "error: unknown command 'test'" ]; then
-                printf '%s\n' "$spec_output"
-                "$SIMPLE_BIN" run src/app/test_runner_new/main.spl "$spec"
-                return $?
-              fi
-              printf '%s\n' "$spec_output" >&2
-              return "$spec_status"
             }
             for spec in \
               test/01_unit/compiler/backend/runtime_owner_spec.spl \
@@ -603,11 +764,16 @@ jobs:
             if [ "${{ matrix.target_triple }}" = "x86_64-unknown-linux-gnu" ]; then
               crt_smoke_bin="$RUNNER_TEMP/native_llvm_crt_common_intrinsics"
               crt_smoke_build_log="$RUNNER_TEMP/native_llvm_crt_common_intrinsics.build.log"
-              if ! "$SIMPLE_BIN" native-build --backend llvm --runtime-owner c \
+              if ! SIMPLE_BINARY="$SPEC_RUNTIME" SIMPLE_RUNTIME="$SPEC_RUNTIME" SIMPLE_NATIVE_BUILD_RUST=0 SIMPLE_EXECUTION_MODE=interpret SIMPLE_BUILD_TRACE=1 SIMPLE_NATIVE_BUILD_WORKER_SPAWN_TRACE=1 "$SPEC_RUNTIME" native-build --backend llvm --runtime-owner c \
                 --runtime-bundle core-c-bootstrap --mode one-binary --threads 1 \
                 test/04_smoke/native_llvm_crt_common_intrinsics.spl \
                 -o "$crt_smoke_bin" >"$crt_smoke_build_log" 2>&1; then
                 cat "$crt_smoke_build_log" >&2
+                exit 1
+              fi
+              cat "$crt_smoke_build_log"
+              if [ ! -s "$crt_smoke_bin" ]; then
+                echo "FAIL: native-build returned success without publishing $crt_smoke_bin" >&2
                 exit 1
               fi
               crt_smoke_out=$("$crt_smoke_bin")
@@ -628,12 +794,19 @@ jobs:
               lifecycle_simple_obj="$lifecycle_dir/lifecycle_simple.o"
               lifecycle_helper_obj="$lifecycle_dir/lifecycle_callbacks.o"
               lifecycle_bin="$lifecycle_dir/lifecycle"
-              if ! "$SIMPLE_BIN" native-build --backend llvm --runtime-owner c \
+              if ! SIMPLE_BINARY="$SPEC_RUNTIME" SIMPLE_RUNTIME="$SPEC_RUNTIME" SIMPLE_NATIVE_BUILD_RUST=0 SIMPLE_NATIVE_BUILD_EMIT_OBJECT=1 SIMPLE_EXECUTION_MODE=interpret SIMPLE_BUILD_TRACE=1 SIMPLE_NATIVE_BUILD_WORKER_SPAWN_TRACE=1 "$SPEC_RUNTIME" native-build --backend llvm --runtime-owner c \
                 --emit-object --threads 1 test/fixtures/runtime/macos_dyld_lifecycle.spl \
                 -o "$lifecycle_simple_obj" >"$lifecycle_dir/simple-build.log" 2>&1; then
                 cat "$lifecycle_dir/simple-build.log" >&2
                 exit 1
               fi
+              cat "$lifecycle_dir/simple-build.log"
+              if [ ! -s "$lifecycle_simple_obj" ]; then
+                echo "FAIL: native-build returned success without publishing $lifecycle_simple_obj" >&2
+                exit 1
+              fi
+              /usr/bin/otool -hv "$lifecycle_simple_obj"
+              /usr/bin/otool -hv "$lifecycle_simple_obj" | grep -q 'MH_OBJECT'
               /usr/bin/clang -O2 -c test/fixtures/runtime/macos_dyld_lifecycle_callbacks.c \
                 -o "$lifecycle_helper_obj"
               MACOS_LIFECYCLE_SIMPLE_OBJ="$lifecycle_simple_obj" \
@@ -662,17 +835,13 @@ jobs:
               }
               echo "PASS: macOS dyld init -> main -> fini with __mod_init_func/__mod_term_func and exit 42"
             fi
-            SIMPLE_SEED="$SIMPLE_BIN" SSPEC_SEED_LANE_WORK="$RUNNER_TEMP/sspec_lane" \
+            SIMPLE_SEED="$SPEC_RUNTIME" SSPEC_SEED_LANE_WORK="$RUNNER_TEMP/sspec_lane" \
               sh scripts/check/sspec-score-seed-lane.shs \
               test/03_system/runtime/pure_simple_runtime_owner_and_abi_spec.spl \
               test/03_system/runtime/pure_simple_startup_and_crt_spec.spl \
               test/03_system/app/bootstrap/genuine_shs_bootstrap_and_supervisor_spec.spl \
               test/03_system/runtime/pure_simple_dual_effect_and_perf_gate_spec.spl \
               test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl
-          else
-            echo "FAIL: required Simple compiler/evidence missing: no local binary or published RC SPK matched ${{ matrix.spk_pattern }} for ${{ matrix.target_triple }}" >&2
-            exit 1
-          fi
 
       - name: Run Pure-Simple SPipe specs (Windows MSVC)
         if: runner.os == 'Windows'
@@ -683,6 +852,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $simpleBin = $null
+          $runtimeCandidates = @()
           $dlRoot = Join-Path $env:RUNNER_TEMP 'rc_spk_win'
           $dlDir = Join-Path $dlRoot 'dl'
           $extDir = Join-Path $dlRoot 'ext'
@@ -699,13 +869,14 @@ jobs:
                   $spkPath = Join-Path $dlDir $asset
                   & tar.exe -xzf $spkPath -C $extDir
                   if ($LASTEXITCODE -eq 0) {
-                    $found = Get-ChildItem -Path $extDir -Recurse -File -Filter 'simple.exe' |
-                      Where-Object { $_.FullName -match '[\\/]bin[\\/]simple\.exe$' } |
-                      Select-Object -First 1
-                    if ($found) {
-                      $simpleBin = $found.FullName
-                      Write-Host "Using RC SPK $spkPath from $tag ($asset): $simpleBin"
-                      break
+                    $found = @(Get-ChildItem -Path $extDir -Recurse -File -Filter 'simple*.exe' |
+                      Where-Object { $_.FullName -match '[\\/]bin[\\/]simple(?:-runtime)?\.exe$' })
+                    foreach ($candidate in $found) {
+                      $runtimeCandidates += $candidate.FullName
+                      if (-not $simpleBin) {
+                        $simpleBin = $candidate.FullName
+                        Write-Host "Using RC SPK $spkPath from $tag ($asset): $simpleBin"
+                      }
                     }
                   }
                 }
@@ -715,6 +886,39 @@ jobs:
           if (-not $simpleBin) {
             throw "No published RC SPK matched ${{ matrix.spk_pattern }} with bin/simple.exe for ${{ matrix.target_triple }}"
           }
+          $specRuntime = $null
+          $specRunner = $null
+          $positionalRunner = $false
+          foreach ($candidate in $runtimeCandidates) {
+            & $candidate run --help *> $null
+            if ($LASTEXITCODE -eq 0) {
+              $specRuntime = $candidate
+              Write-Host "Using run-capable spec executor: $specRuntime"
+              break
+            }
+          }
+          if (-not $specRuntime) {
+            if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw "cargo is required to provision the spec runtime" }
+            $clangCl = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1\bin\clang-cl.exe'
+            $env:CC = $clangCl
+            $env:CC_x86_64_pc_windows_msvc = $clangCl
+            cargo build --manifest-path src/compiler_rust/Cargo.toml --release --bin simple --features "${{ matrix.seed_features }}"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to build the spec runtime with cargo" }
+            $specRunner = "src/compiler_rust/target/release/simple.exe"
+            $positionalRunner = $true
+            $runtimeDir = Join-Path $env:RUNNER_TEMP 'spec-runtime'
+            New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
+            $specRuntime = Join-Path $runtimeDir 'simple.exe'
+            Copy-Item -LiteralPath $specRunner -Destination $specRuntime -Force
+          }
+          if (-not $specRunner) { $specRunner = $simpleBin }
+          if ($positionalRunner -and [IO.Path]::GetFullPath($specRuntime) -eq [IO.Path]::GetFullPath($specRunner)) {
+            throw "Recursive self-invocation: executor and spec runner are identical ($specRuntime)"
+          }
+          $env:SIMPLE_BINARY = $specRuntime
+          $env:SIMPLE_RUNTIME = $specRuntime
+          $env:SIMPLE_WINDOWS_PROVIDER_COMPILER = $specRuntime
+          $env:SIMPLE_NATIVE_BUILD_RUST = '1'
           $env:SIMPLE_LIB = "$PWD/src"
           $specs = @(
             'test/01_unit/compiler/backend/runtime_owner_spec.spl',
@@ -727,6 +931,10 @@ jobs:
             'test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl'
           )
           foreach ($spec in $specs) {
-            & $simpleBin test $spec
-            if ($LASTEXITCODE -ne 0) { throw "Spec failed: $spec" }
+            if ($positionalRunner) {
+              & $specRunner $spec
+            } else {
+              & $specRunner test $spec
+            }
+            if ($LASTEXITCODE -ne 0) { throw "Spec failed: $spec (runner=$specRunner, executor=$specRuntime)" }
           }
