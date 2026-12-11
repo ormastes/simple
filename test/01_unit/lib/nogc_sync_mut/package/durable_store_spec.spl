@@ -18,8 +18,10 @@ use std.nogc_sync_mut.package.store.{
     commit_generation,
     recover_journal,
     acquire_lease,
+    renew_lease,
     release_lease,
     gc_unreferenced_generations,
+    gc_unreferenced_generations_at,
     rollback_generation,
     read_active_pointer
 }
@@ -165,5 +167,70 @@ describe "Crash-Consistent Durable Package Store (#785)":
         )
         expect(clear_cache(cfg)).to_equal(true)
         expect(file_exists(cache_dir + "/de/demo.sdn")).to_equal(false)
+
+        dir_remove_all(parent)
+
+    it "protects immutable active/rollback/leased generations, supports lease expiry GC, and survives cache clear":
+        step("verifies immutable generation guard, lease renewal/expiry GC, post-swap corrupt rollback, and cache clear isolation")
+        val parent = secure_temp_dir("/tmp", "pkg-store-hardening-").unwrap()
+        val store_root = parent + "/store"
+        val cache_dir = parent + "/cache"
+        init_store(store_root).unwrap()
+        dir_create_all(cache_dir + "/pkg")
+        file_write(cache_dir + "/pkg/cached.spk", "ephemeral-cache")
+
+        val r1 = commit_generation(store_root, "gen-a", [StoreFileSpec(path: "lib/a.spl", data: _ascii_bytes("v1"))], 5).unwrap()
+        val r2 = commit_generation(store_root, "gen-b", [StoreFileSpec(path: "lib/a.spl", data: _ascii_bytes("v2"))], 5).unwrap()
+
+        # Refusing in-place overwrite of active or rollback generation with different content
+        expect(commit_generation(store_root, "gen-b", [StoreFileSpec(path: "lib/a.spl", data: _ascii_bytes("mutated-b"))], 5).is_err()).to_equal(true)
+        expect(commit_generation(store_root, "gen-a", [StoreFileSpec(path: "lib/a.spl", data: _ascii_bytes("mutated-a"))], 5).is_err()).to_equal(true)
+        expect(read_active_pointer(store_root).unwrap().checksum).to_equal(r2.checksum)
+
+        # Lease with expiry preserves gen-a while active=gen-d, previous=gen-c, then expires cleanly
+        commit_generation(store_root, "gen-c", [StoreFileSpec(path: "lib/a.spl", data: _ascii_bytes("v3"))], 5).unwrap()
+        commit_generation(store_root, "gen-d", [StoreFileSpec(path: "lib/a.spl", data: _ascii_bytes("v4"))], 5).unwrap()
+        expect(renew_lease(store_root, "lease-exp", "gen-a", "worker-1", 1000, 5).is_ok()).to_equal(true)
+
+        # Before expiry (now=500), gen-a is preserved and gen-b is reclaimed
+        val gc_early = gc_unreferenced_generations_at(store_root, 500, 5).unwrap()
+        expect(gc_early.len()).to_equal(1)
+        expect(is_dir(store_root + "/generations/gen-a")).to_equal(true)
+        expect(is_dir(store_root + "/generations/gen-b")).to_equal(false)
+
+        # After expiry (now=1500), expired lease is cleaned up and gen-a is reclaimed
+        val gc_late = gc_unreferenced_generations_at(store_root, 1500, 5).unwrap()
+        expect(gc_late.len()).to_equal(1)
+        expect(is_dir(store_root + "/generations/gen-a")).to_equal(false)
+        expect(is_dir(store_root + "/generations/gen-c")).to_equal(true)
+        expect(is_dir(store_root + "/generations/gen-d")).to_equal(true)
+
+        # Clearing registry cache never affects durable store generations
+        val cfg = RegistryConfig(
+            registry_url: "ghcr.io/simple-lang",
+            index_url: "https://example.invalid",
+            cache_dir: cache_dir,
+            credentials_path: parent + "/creds.sdn"
+        )
+        expect(clear_cache(cfg)).to_equal(true)
+        expect(file_exists(cache_dir + "/pkg/cached.spk")).to_equal(false)
+        expect(read_active_pointer(store_root).unwrap().generation).to_equal("gen-d")
+
+        # Post-swap corrupt target + orphan tmp-gen-* directory recovers cleanly back to previous (gen-c)
+        val prev_ptr = read_active_pointer(store_root).unwrap()
+        val prev_manifest_gen_c = store_root + "/generations/gen-c/.gen_manifest.sdn"
+        expect(file_exists(prev_manifest_gen_c)).to_equal(true)
+        dir_create_all(store_root + "/tmp-gen-orphan-999")
+        file_write(store_root + "/generations/gen-d/files/lib/a.spl", "CORRUPTED_BYTES")
+        val pending_corrupt = "state: pending\ntarget_gen: gen-d\ntarget_checksum: {prev_ptr.checksum}\nprevious_gen: gen-c\nprevious_checksum: \n"
+        file_atomic_write(store_root + "/store.journal", pending_corrupt)
+        val rec = recover_journal(store_root, 5)
+        expect(rec.is_ok()).to_equal(true)
+        val recovered_to = match rec.unwrap():
+            case StoreRecoveryOutcome.RolledBack(g): g
+            case _: "WRONG"
+        expect(recovered_to).to_equal("gen-c")
+        expect(is_dir(store_root + "/tmp-gen-orphan-999")).to_equal(false)
+        expect(read_active_pointer(store_root).unwrap().generation).to_equal("gen-c")
 
         dir_remove_all(parent)

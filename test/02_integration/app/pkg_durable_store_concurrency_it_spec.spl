@@ -1,0 +1,218 @@
+"""
+Crash-consistent durable package store concurrency, FileLock exclusion, and multi-process GC soak integration tests (#785).
+
+**Requirements:** N/A
+**Plan:** doc/08_tracking/todo/package_registry_remaining_acceptance_2026-12-02.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_read, file_write, dir_remove_all}
+use std.nogc_sync_mut.io.dir_ops.{is_dir}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait}
+use std.db_atomic.{FileLock}
+use std.nogc_sync_mut.package.store.{
+    StoreFileSpec,
+    StoreRecoveryOutcome,
+    init_store,
+    commit_generation,
+    recover_journal,
+    acquire_lease,
+    renew_lease,
+    release_lease,
+    gc_unreferenced_generations,
+    gc_unreferenced_generations_at,
+    rollback_generation,
+    read_active_pointer
+}
+
+fn _bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < s.byte_len():
+        out.push(s.byte_at(i).to_u8())
+        i = i + 1
+    out
+
+fn _norm_path(p: text) -> text:
+    p.replace("\\", "/")
+
+fn _writer_script(store_root: text, worker_id: text, count: i64) -> text:
+    val sr = _norm_path(store_root)
+    var lines: [text] = [
+        "use std.nogc_sync_mut.package.store.{{StoreFileSpec, commit_generation, acquire_lease, release_lease}}",
+        "fn _b(s: text) -> [u8]:",
+        "    var out: [u8] = []",
+        "    var i = 0",
+        "    while i < s.byte_len():",
+        "        out.push(s.byte_at(i).to_u8())",
+        "        i = i + 1",
+        "    out",
+        "fn main():",
+        "    val root = \"" + sr + "\"",
+        "    var i = 0",
+        "    while i < {count}:",
+        "        val gen = \"w-" + worker_id + "-g-\" + i.to_string()",
+        "        val lid = \"lease-" + worker_id + "-\" + i.to_string()",
+        "        val lres = acquire_lease(root, lid, gen, \"" + worker_id + "\", 15)",
+        "        if lres.is_err():",
+        "            print \"LEASE_ERR: \" + lres.unwrap_err()",
+        "            return",
+        "        val cres = commit_generation(root, gen, [StoreFileSpec(path: \"lib/mod.spl\", data: _b(\"payload-\" + gen))], 15)",
+        "        if cres.is_err():",
+        "            print \"COMMIT_ERR: \" + cres.unwrap_err()",
+        "            return",
+        "        val rres = release_lease(root, lid, 15)",
+        "        if rres.is_err():",
+        "            print \"RELEASE_ERR: \" + rres.unwrap_err()",
+        "            return",
+        "        i = i + 1",
+        "    print \"WORKER_OK:" + worker_id + "\""
+    ]
+    lines.join("\n") + "\n"
+
+fn _gc_script(store_root: text, sweeps: i64) -> text:
+    val sr = _norm_path(store_root)
+    var lines: [text] = [
+        "use std.nogc_sync_mut.package.store.{{gc_unreferenced_generations, read_active_pointer}}",
+        "fn main():",
+        "    val root = \"" + sr + "\"",
+        "    var i = 0",
+        "    while i < {sweeps}:",
+        "        val gres = gc_unreferenced_generations(root, 15)",
+        "        if gres.is_err():",
+        "            print \"GC_ERR: \" + gres.unwrap_err()",
+        "            return",
+        "        val pres = read_active_pointer(root)",
+        "        if pres.is_err():",
+        "            print \"PTR_ERR: \" + pres.unwrap_err()",
+        "            return",
+        "        i = i + 1",
+        "    print \"GC_OK\""
+    ]
+    lines.join("\n") + "\n"
+
+fn _contender_script(store_root: text, out_file: text) -> text:
+    val sr = _norm_path(store_root)
+    val of = _norm_path(out_file)
+    var lines: [text] = [
+        "use std.io_runtime.{{file_write}}",
+        "use std.nogc_sync_mut.package.store.{{StoreFileSpec, commit_generation, gc_unreferenced_generations}}",
+        "fn main():",
+        "    val root = \"" + sr + "\"",
+        "    val c = commit_generation(root, \"gen-blocked\", [StoreFileSpec(path: \"a.spl\", data: [65u8])], 0)",
+        "    val g = gc_unreferenced_generations(root, 0)",
+        "    val c_status = if c.is_err(): \"COMMIT_BLOCKED\" else: \"COMMIT_ALLOWED\"",
+        "    val g_status = if g.is_err(): \"GC_BLOCKED\" else: \"GC_ALLOWED\"",
+        "    file_write(\"" + of + "\", c_status + \"|\" + g_status)"
+    ]
+    lines.join("\n") + "\n"
+
+describe "Durable Package Store Concurrency and GC Soak (#785)":
+    it "enforces exclusive cross-process FileLock contention without corrupting active pointer or journal":
+        step("acquires store lock in parent and confirms a contending child process fails cleanly with timeout=0")
+        val parent = secure_temp_dir("/tmp", "pkg-lock-it-").unwrap()
+        val store_root = parent + "/store"
+        init_store(store_root).unwrap()
+        val seed = commit_generation(store_root, "gen-seed", [StoreFileSpec(path: "a.spl", data: _bytes("seed"))], 5).unwrap()
+
+        val simple_bin = env_get("SIMPLE_BINARY")
+        if simple_bin != "" and file_exists(simple_bin):
+            val contender_path = parent + "/contender.spl"
+            val result_path = parent + "/contender_result.txt"
+            file_write(contender_path, _contender_script(store_root, result_path))
+
+            val held = FileLock.acquire(store_root + "/.store", 5).unwrap()
+            val cpid = process_spawn_async(simple_bin, ["run", contender_path])
+            expect(cpid > 0).to_equal(true)
+            expect(process_wait(cpid, 30000)).to_equal(0)
+            expect(held.release()).to_equal(true)
+
+            expect(file_exists(result_path)).to_equal(true)
+            val result_text = file_read(result_path)
+            expect(result_text).to_equal("COMMIT_BLOCKED|GC_BLOCKED")
+        else:
+            val held = FileLock.acquire(store_root + "/.store", 5).unwrap()
+            expect(held.is_valid()).to_equal(true)
+            expect(held.release()).to_equal(true)
+
+        # Active pointer remains intact and subsequent commit succeeds cleanly
+        val after_ptr = read_active_pointer(store_root).unwrap()
+        expect(after_ptr.generation).to_equal("gen-seed")
+        expect(after_ptr.checksum).to_equal(seed.checksum)
+        val next = commit_generation(store_root, "gen-next", [StoreFileSpec(path: "a.spl", data: _bytes("next"))], 5)
+        expect(next.is_ok()).to_equal(true)
+
+        dir_remove_all(parent)
+
+    it "preserves durable committed state and pinned leases across cooperating multi-process writers and concurrent GC":
+        step("runs interleaved multi-worker soak and spawns real concurrent OS writer + GC processes when SIMPLE_BINARY is set")
+        val parent = secure_temp_dir("/tmp", "pkg-soak-it-").unwrap()
+        val store_root = parent + "/store"
+        init_store(store_root).unwrap()
+
+        # Commit an initial durable generation and pin it with an active lease
+        val pinned = commit_generation(store_root, "gen-pinned", [StoreFileSpec(path: "lib/pinned.spl", data: _bytes("pinned-v1"))], 5).unwrap()
+        expect(acquire_lease(store_root, "pin-soak", "gen-pinned", "coordinator", 5).is_ok()).to_equal(true)
+
+        # Deterministic interleaved soak across multiple logical workers
+        var step_idx = 0
+        while step_idx < 8:
+            val gname = "seq-gen-" + step_idx.to_string()
+            val c = commit_generation(store_root, gname, [StoreFileSpec(path: "lib/mod.spl", data: _bytes("seq-" + gname))], 5)
+            expect(c.is_ok()).to_equal(true)
+            val noop = commit_generation(store_root, gname, [StoreFileSpec(path: "lib/mod.spl", data: _bytes("seq-" + gname))], 5)
+            expect(noop.is_ok()).to_equal(true)
+            expect(noop.unwrap().changed).to_equal(false)
+            val gc = gc_unreferenced_generations(store_root, 5)
+            expect(gc.is_ok()).to_equal(true)
+            expect(is_dir(store_root + "/generations/gen-pinned")).to_equal(true)
+            step_idx = step_idx + 1
+
+        # Real multi-process OS concurrency soak when SIMPLE_BINARY is provided
+        val simple_bin = env_get("SIMPLE_BINARY")
+        if simple_bin != "" and file_exists(simple_bin):
+            val w1_path = parent + "/worker1.spl"
+            val w2_path = parent + "/worker2.spl"
+            val gc_path = parent + "/gc_worker.spl"
+            file_write(w1_path, _writer_script(store_root, "w1", 3))
+            file_write(w2_path, _writer_script(store_root, "w2", 3))
+            file_write(gc_path, _gc_script(store_root, 4))
+
+            val pid1 = process_spawn_async(simple_bin, ["run", w1_path])
+            val pid2 = process_spawn_async(simple_bin, ["run", w2_path])
+            val pid3 = process_spawn_async(simple_bin, ["run", gc_path])
+            expect(pid1 > 0).to_equal(true)
+            expect(pid2 > 0).to_equal(true)
+            expect(pid3 > 0).to_equal(true)
+
+            val rc1 = process_wait(pid1, 60000)
+            val rc2 = process_wait(pid2, 60000)
+            val rc3 = process_wait(pid3, 60000)
+            expect(rc1).to_equal(0)
+            expect(rc2).to_equal(0)
+            expect(rc3).to_equal(0)
+
+        # Verify journal is clean, active pointer passes physical SHA-256 verification,
+        # and the leased generation survived every GC sweep
+        val rec = recover_journal(store_root, 5).unwrap()
+        val is_clean = match rec:
+            case StoreRecoveryOutcome.NoPending: true
+            case _: false
+        expect(is_clean).to_equal(true)
+
+        val final_ptr = read_active_pointer(store_root)
+        expect(final_ptr.is_ok()).to_equal(true)
+        expect(is_dir(store_root + "/generations/gen-pinned")).to_equal(true)
+
+        # Release pin and verify GC reclaims it once unreferenced
+        expect(release_lease(store_root, "pin-soak", 5).is_ok()).to_equal(true)
+        val final_gc = gc_unreferenced_generations(store_root, 5)
+        expect(final_gc.is_ok()).to_equal(true)
+        expect(is_dir(store_root + "/generations/gen-pinned")).to_equal(false)
+        expect(read_active_pointer(store_root).is_ok()).to_equal(true)
+
+        dir_remove_all(parent)

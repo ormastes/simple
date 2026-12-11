@@ -18,6 +18,13 @@ use std.common.archive.ustar.{UstarFile}
 use std.common.archive.ustar_stream.{UstarStreamEvent, UstarStreamReader}
 use std.nogc_sync_mut.compression.gzip.decompress.{gzip_decompress_single_bounded}
 use std.common.crypto.sha256.{sha256_u8_hex, sha256_stream_v1_new}
+use std.nogc_sync_mut.io.retained_file.{retained_file_open}
+use std.nogc_sync_mut.io.retained_flat_zip.{
+    RetainedZipLimits,
+    extract_retained_flat_zip_to_private_stage,
+    extract_retained_flat_zip_deflate_to_private_stage,
+    extract_retained_flat_zip64_to_private_stage
+}
 
 @allow(primitive_api) # reason: explicit bounded byte, entry, and path-depth budgets for untrusted archives
 pub struct ExtractionLimits:
@@ -409,8 +416,81 @@ pub fn verify_stage_matches_expected_members(receipt: ExtractionReceipt, expecte
         return Err("Unexpected extra member(s) in extracted stage: expected {expected_paths.len()}, got {receipt.members.len()}")
     Ok(())
 
+pub fn verify_stage_matches_expected_digests(receipt: ExtractionReceipt, expected_digests: Dict<text, text>,
+        limits: ExtractionLimits) -> Result<(), text>:
+    """Verify exact member set and physically re-read every staged file to confirm
+    exact SHA-256 identity without trusting in-memory receipts alone."""
+    val expected_keys = expected_digests.keys()
+    verify_stage_matches_expected_members(receipt, expected_keys)?
+    for m in receipt.members:
+        val want_sha = expected_digests[m.path]
+        if m.sha256_hex != want_sha:
+            return Err("Staged member receipt digest mismatch for '{m.path}': expected {want_sha}, got {m.sha256_hex}")
+        val bytes = file_read_under_root_bytes(receipt.stage_root, m.path, limits.max_entry_bytes)?
+        if (bytes.len() as i64) != m.size:
+            return Err("Staged member physical size mismatch for '{m.path}'")
+        val physical_sha = sha256_u8_hex(bytes)
+        if physical_sha != want_sha:
+            return Err("Staged member physical SHA-256 mismatch for '{m.path}': expected {want_sha}, got {physical_sha}")
+    Ok(())
+
+@allow(primitive_api) # reason: explicit codec/ZIP64 profile flags for retained flat ZIP extraction
+pub fn extract_retained_zip_file_to_private_stage(archive_path: text, expected_names: [text],
+        stage_parent: text, expected_archive_sha256: text, limits: ExtractionLimits,
+        allow_deflate: bool, allow_zip64: bool) -> Result<ExtractionReceipt, text>:
+    """Open an acquired flat ZIP32/ZIP64 envelope on a retained no-follow handle,
+    verify exact digest/inventory/CRCs, and extract into an exclusive private stage."""
+    if not file_exists(archive_path) or not file_is_regular_no_follow(archive_path):
+        return Err("ZIP archive must be an existing regular non-symlink file: {archive_path}")
+    if not is_dir(stage_parent):
+        if not dir_create_all(stage_parent):
+            return Err("Failed to create stage parent directory: {stage_parent}")
+    if not dir_is_real_no_follow(stage_parent):
+        return Err("Stage parent is not a real non-symlink directory: {stage_parent}")
+    val max_open_bytes = (limits.max_total_bytes + (limits.max_entries * 512) + 1048576) as u64
+    var reader = retained_file_open(archive_path, max_open_bytes, false)?
+    val archive_size = reader.size
+    val zip_limits = RetainedZipLimits(
+        max_metadata_bytes: 1048576u64,
+        max_member_bytes: limits.max_entry_bytes as u64,
+        max_total_expanded_bytes: limits.max_total_bytes as u64
+    )
+    val stage_res = if allow_zip64:
+        extract_retained_flat_zip64_to_private_stage(reader, expected_names, zip_limits,
+            archive_size, expected_archive_sha256, stage_parent, allow_deflate)
+    elif allow_deflate:
+        extract_retained_flat_zip_deflate_to_private_stage(reader, expected_names, zip_limits,
+            archive_size, expected_archive_sha256, stage_parent)
+    else:
+        extract_retained_flat_zip_to_private_stage(reader, expected_names, zip_limits,
+            archive_size, expected_archive_sha256, stage_parent)
+    val closed = reader.close()
+    match stage_res:
+        case Err(err):
+            Err(err)
+        case Ok(stage):
+            if not closed:
+                val _cleaned = dir_remove_all(stage.root)
+                return Err("Failed to close retained ZIP archive handle")
+            var members: [ExtractedMemberReceipt] = []
+            var total_bytes: i64 = 0
+            for m in stage.members:
+                members.push(ExtractedMemberReceipt(
+                    path: m.name,
+                    size: m.size as i64,
+                    sha256_hex: m.sha256
+                ))
+                total_bytes = total_bytes + (m.size as i64)
+            Ok(ExtractionReceipt(
+                stage_root: stage.root,
+                members: members,
+                total_bytes: total_bytes,
+                archive_sha256: expected_archive_sha256
+            ))
+
 export ExtractionLimits, ArchiveMemberSpec, ExtractedMemberReceipt, ExtractionReceipt
 export validate_archive_entry_path, validate_archive_entries
 export extract_entries_to_private_stage, parse_ustar_bytes_bounded
 export extract_ustar_bytes_to_private_stage, extract_targz_bytes_to_private_stage
 export extract_targz_file_to_private_stage, verify_stage_matches_expected_members
+export verify_stage_matches_expected_digests, extract_retained_zip_file_to_private_stage
