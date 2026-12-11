@@ -4310,7 +4310,12 @@ impl<'a> MirLowerer<'a> {
         {
             return Ok(());
         }
-        let Some(flags) = self.entry_copy_params.get(name).cloned() else {
+        let Some(flags) = self
+            .entry_copy_params
+            .get(name)
+            .or_else(|| self.call_tree_read_only_params.get(name))
+            .cloned()
+        else {
             return Ok(());
         };
         let operands = self.with_func(|func, _| {

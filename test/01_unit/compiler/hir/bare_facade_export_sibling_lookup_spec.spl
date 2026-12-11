@@ -1,0 +1,161 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Bare facade `export Name` package-sibling lookup (self-hosted frontend)
+
+Regression: doc/08_tracking/bug/db/bare_facade_export_unbound_without_sibling_import_2026_12_11.sdn
+
+An unqualified bare `export Name` in `pkg/__init__.spl` (or a regular module in
+`pkg/`) names no module qualifier. When no module inside `pkg/` imports the
+declaring sibling, the entry-closure walk never loaded `pkg/owner.spl`, and the
+selected-export builder left the route `Unknown` (`Unavailable`) even when the
+owner surface was present. These scenarios pin deterministic same-package
+sibling lookup for both layers, failing closed when two siblings declare
+distinct terminals for the same exported name.
+"""
+
+use std.spec.{describe, it, expect, step}
+use app.io.file_ops.{path_absolute}
+use app.io.time_ops.{time_now_unix_micros}
+use std.io_runtime.{dir_create_all, file_write}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.driver.driver_source_loading.{driver_closure_import_specs_from_source_v1}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder, ModuleSurfacesByName, module_surfaces_from_modules}
+use compiler.hir.hir_lowering.module_surface_selected_exports_v1.*
+use compiler.hir.hir_lowering.module_surface_types.*
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+
+fn bfe_logger() -> Logger:
+    Logger(level: 0)
+
+fn bfe_registry(names: [text], bodies: [text]) -> ModuleSurfacesByName:
+    expect(names.len()).to_equal(bodies.len())
+    var builder = ModuleSurfaceBuilder.new()
+    var row = 0
+    while row < names.len():
+        val path = "src/" + names[row].replace(".", "/") + ".spl"
+        val parsed = parse_and_build_module(bodies[row], path)
+        val source = SourceFile(path: path, content: bodies[row], module_name: names[row])
+        expect(builder.add_parsed(parsed, source, row).is_ok()).to_equal(true)
+        row = row + 1
+    val result = builder.finish()
+    expect(result.is_ok()).to_equal(true)
+    result.unwrap()
+
+fn bfe_lower_consumer(entries: Array<Array<text>>, consumer_name: text, consumer_source: text) -> text:
+    val log = bfe_logger()
+    var modules: Dict<text, Module> = {}
+    var sources: [SourceFile] = []
+    for entry in entries:
+        val name = entry[0]
+        val path = entry[1]
+        val body = entry[2]
+        modules[name] = parse_full_frontend(body, path, name, log)
+        sources = sources.push(SourceFile(path: path, content: body, module_name: name))
+    modules[consumer_name] = parse_full_frontend(consumer_source, consumer_name.replace(".", "/") + ".spl", consumer_name, log)
+    sources = sources.push(SourceFile(path: consumer_name.replace(".", "/") + ".spl", content: consumer_source, module_name: consumer_name))
+    val surfaces_result = module_surfaces_from_modules(modules, sources)
+    expect(surfaces_result.is_ok()).to_equal(true)
+    val surfaces = surfaces_result.unwrap()
+    var lowering = hirlowering_for_module(consumer_name.replace(".", "/") + ".spl", surfaces)
+    val hir = lowering.lower_module(modules[consumer_name])
+    var joined = ""
+    for message in lowering.diagnostic_messages:
+        joined = joined + message + "|"
+    joined
+
+describe "self-hosted bare facade export sibling lookup":
+    it "selects a unique same-package sibling declaration with no in-package importer":
+        step("Build pkg.owner + pkg.__init__ where __init__ has only `export item` and `export Widget`")
+        val registry = bfe_registry(
+            ["pkg.owner", "pkg.__init__"],
+            ["pub fn item() -> i64:\n    1\npub struct Widget:\n    tag: i64\n", "export item\nexport Widget\n"])
+        val fn_sel = module_surface_selected_export_lookup_v1(registry, 1, ModuleSurfaceExportCategoryV1.Function, "item")
+        val struct_sel = module_surface_selected_export_lookup_v1(registry, 1, ModuleSurfaceExportCategoryV1.Struct, "Widget")
+        expect(fn_sel.state).to_equal(ModuleSurfaceExportSelectionStateV1.Selected)
+        expect(fn_sel.terminal_surface).to_equal(0)
+        expect(fn_sel.terminal_name).to_equal("item")
+        expect(struct_sel.state).to_equal(ModuleSurfaceExportSelectionStateV1.Selected)
+        expect(struct_sel.terminal_surface).to_equal(0)
+        val hop = module_surface_selected_export_hop_v1(registry, fn_sel, 0).unwrap()
+        expect(hop.kind).to_equal(ModuleSurfaceExportHopKindV1.ImplicitSibling)
+        expect(hop.target_surface).to_equal(0)
+        # The legacy name-only origin projection stays conservative while
+        # bitfield source authority is incomplete (same as `export use`);
+        # typed consumers resolve via selected_exports_v1 (see next example).
+        val facade = registry.surfaces[1]
+        expect(facade.semantic_cacheable).to_equal(false)
+        expect(module_surface_selected_export_lookup_v1(registry, 1, ModuleSurfaceExportCategoryV1.Bitfield, "item").state).to_equal(ModuleSurfaceExportSelectionStateV1.Unavailable)
+
+    it "lowers `use pkg.{{Widget, make_widget}}` when no module in pkg imports owner.spl":
+        step("Lower a consumer importing a class and factory through the bare facade")
+        val diagnostics = bfe_lower_consumer([
+            ["barepkg.owner", "src/barepkg/owner.spl", "pub class Widget:\n    tag: text\npub fn make_widget(t: text) -> Widget:\n    Widget(tag: t)\n"],
+            ["barepkg.__init__", "src/barepkg/__init__.spl", "export Widget\nexport make_widget\n"]
+        ], "barepkg.consumer", "use barepkg.\{Widget, make_widget\}\nfn build() -> text:\n    make_widget(\"ok\").tag\n")
+        expect(diagnostics).to_equal("")
+
+    it "fails closed on a sibling name collision instead of picking an arbitrary owner":
+        step("Two siblings declare distinct `item` functions; bare `export item` must be Ambiguous")
+        val registry = bfe_registry(
+            ["pkg.left", "pkg.right", "pkg.__init__"],
+            ["pub fn item() -> i64:\n    1\n", "pub fn item() -> i64:\n    2\n", "export item\n"])
+        val sel = module_surface_selected_export_lookup_v1(registry, 2, ModuleSurfaceExportCategoryV1.Function, "item")
+        expect(sel.state).to_equal(ModuleSurfaceExportSelectionStateV1.Ambiguous)
+        expect(registry.surfaces[2].semantic_cacheable).to_equal(false)
+        expect(registry.surfaces[2].export_origins.contains_key("item")).to_equal(false)
+        step("HIR lowering must not bind either colliding sibling through the facade")
+        val diagnostics = bfe_lower_consumer([
+            ["collidepkg.left", "src/collidepkg/left.spl", "pub fn item() -> i64:\n    1\n"],
+            ["collidepkg.right", "src/collidepkg/right.spl", "pub fn item() -> i64:\n    2\n"],
+            ["collidepkg.__init__", "src/collidepkg/__init__.spl", "export item\n"]
+        ], "collidepkg.consumer", "use collidepkg.\{item\}\nfn pick() -> i64:\n    item()\n")
+        expect(diagnostics == "").to_equal(false)
+
+    it "selects one terminal when two siblings route to the same declaration":
+        step("owner declares `item`; mid re-exports it; __init__ bare-exports `item`")
+        val registry = bfe_registry(
+            ["pkg.owner", "pkg.mid", "pkg.__init__"],
+            ["pub fn item() -> i64:\n    1\n", "export use pkg.owner.\{item\}\n", "export item\n"])
+        val sel = module_surface_selected_export_lookup_v1(registry, 2, ModuleSurfaceExportCategoryV1.Function, "item")
+        expect(sel.state).to_equal(ModuleSurfaceExportSelectionStateV1.Selected)
+        expect(sel.terminal_surface).to_equal(0)
+
+    it "keeps an explicit import ahead of colliding package siblings":
+        step("left and right both declare `item`; __init__ explicitly imports left.item and exports it")
+        val registry = bfe_registry(
+            ["pkg.left", "pkg.right", "pkg.__init__"],
+            ["pub fn item() -> i64:\n    1\n", "pub fn item() -> i64:\n    2\n", "use pkg.left.\{item\}\nexport item\n"])
+        val sel = module_surface_selected_export_lookup_v1(registry, 2, ModuleSurfaceExportCategoryV1.Function, "item")
+        expect(sel.state).to_equal(ModuleSurfaceExportSelectionStateV1.Selected)
+        expect(sel.terminal_surface).to_equal(0)
+
+    it "never re-exports a private sibling declaration through a bare export":
+        step("owner declares `pri fn secret`; bare `export secret` stays Unavailable")
+        val registry = bfe_registry(
+            ["pkg.owner", "pkg.__init__"],
+            ["pri fn secret() -> i64:\n    1\n", "export secret\n"])
+        val sel = module_surface_selected_export_lookup_v1(registry, 1, ModuleSurfaceExportCategoryV1.Function, "secret")
+        expect(sel.state).to_equal(ModuleSurfaceExportSelectionStateV1.Unavailable)
+        expect(registry.surfaces[1].export_origins.contains_key("secret")).to_equal(false)
+
+    it "entry-closure scan admits declaring siblings and retains every colliding sibling":
+        step("Write a package fixture on disk whose owner has no in-package importer")
+        val root = path_absolute("build/native_probe/bare-facade-sibling-" +
+            time_now_unix_micros().to_string()).replace("\\", "/")
+        expect(dir_create_all(root + "/pkg")).to_be(true)
+        val init_source = "export Widget\nexport item\n"
+        expect(file_write(root + "/pkg/__init__.spl", init_source)).to_be(true)
+        expect(file_write(root + "/pkg/owner.spl", "pub class Widget:\n    tag: text\n")).to_be(true)
+        expect(file_write(root + "/pkg/left.spl", "pub fn item() -> i64:\n    1\n")).to_be(true)
+        expect(file_write(root + "/pkg/right.spl", "pub fn item() -> i64:\n    2\n")).to_be(true)
+        expect(file_write(root + "/pkg/unrelated.spl", "pub fn other() -> i64:\n    0\n")).to_be(true)
+        val specs = driver_closure_import_specs_from_source_v1(root + "/pkg/__init__.spl", init_source)
+        expect(specs.contains(".owner")).to_equal(true)
+        expect(specs.contains(".left")).to_equal(true)
+        expect(specs.contains(".right")).to_equal(true)
+        expect(specs.contains(".unrelated")).to_equal(false)

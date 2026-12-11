@@ -1072,6 +1072,7 @@ pub(super) fn param_copy_exit_plan(
     def: &HirFunction,
     i: usize,
     entry_copy: &HashMap<String, Vec<Option<TypeId>>>,
+    readonly_borrow: &HashMap<String, Vec<Option<TypeId>>>,
     closure_args: &HashSet<usize>,
 ) -> Option<ParamCopyExitPlan> {
     let ty = def.params.get(i)?.ty;
@@ -1084,7 +1085,11 @@ pub(super) fn param_copy_exit_plan(
         let HirExprKind::Global(callee) = &func.kind else {
             return;
         };
-        let Some(flags) = entry_copy.get(callee.as_str()).filter(|f| f.len() == args.len()) else {
+        let Some(flags) = entry_copy
+            .get(callee.as_str())
+            .or_else(|| readonly_borrow.get(callee.as_str()))
+            .filter(|f| f.len() == args.len())
+        else {
             return;
         };
         for (pos, a) in args.iter().enumerate() {
@@ -1410,6 +1415,7 @@ pub(crate) fn compute_struct_return_releases(
     wrapped: &HashMap<String, TypeId>,
     inner: &HashMap<String, Vec<InnerFree>>,
     entry_copy_params: &HashMap<String, Vec<Option<TypeId>>>,
+    readonly_borrow_params: &HashMap<String, Vec<Option<TypeId>>>,
     literal_value_struct: &dyn Fn(TypeId) -> bool,
     lend_params: &HashMap<String, Vec<Option<TypeId>>>,
     fresh_arrays: &HashMap<String, TypeId>,
@@ -1449,10 +1455,15 @@ pub(crate) fn compute_struct_return_releases(
         );
     }
     // Fresh call-argument temporaries: `f(g(x))` with `g` fresh and `f`'s
-    // parameter an entry copy the callee never keeps. The free runs right
-    // after the consuming call, so `defer` does not matter; suspension and
-    // transient-scope control are excluded like every other release here.
-    if !entry_copy_params.is_empty() && !func.has_suspension && !has_transient_scope_control(&func.body) {
+    // parameter either an entry copy the callee never keeps or a call-tree
+    // read-only borrow that never keeps, returns, binds, or captures the
+    // incoming block. The free runs right after the consuming call, so
+    // `defer` does not matter; suspension and transient-scope control are
+    // excluded like every other release here.
+    if (!entry_copy_params.is_empty() || !readonly_borrow_params.is_empty())
+        && !func.has_suspension
+        && !has_transient_scope_control(&func.body)
+    {
         visit_exprs(&func.body, &mut |e| {
             let HirExprKind::Call { func: callee, args } = &e.kind else {
                 return;
@@ -1460,7 +1471,11 @@ pub(crate) fn compute_struct_return_releases(
             let HirExprKind::Global(name) = &callee.kind else {
                 return;
             };
-            let Some(flags) = entry_copy_params.get(name.as_str()).filter(|f| f.len() == args.len()) else {
+            let Some(flags) = entry_copy_params
+                .get(name.as_str())
+                .or_else(|| readonly_borrow_params.get(name.as_str()))
+                .filter(|f| f.len() == args.len())
+            else {
                 return;
             };
             let temps: Vec<(usize, usize)> = args
