@@ -6723,6 +6723,11 @@ fn collect_identifiers_stmt(
 /// Recursively walk the expression tree and collect free identifiers.
 fn collect_identifiers_recursive(expr: &Expr, bound: &mut Vec<String>, identifiers: &mut HashSet<String>) {
     match expr {
+        Expr::MacroInvocation { args, .. } => {
+            for simple_parser::ast::MacroArg::Expr(arg) in args {
+                collect_identifiers_recursive(arg, bound, identifiers);
+            }
+        }
         Expr::BlockExpr { kind, payload } => {
             crate::blocks::visit_block_free_names(kind, payload, |name| note_used_identifier(name, bound, identifiers));
         }

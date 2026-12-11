@@ -841,3 +841,16 @@ fn empty_lambdas_capture_math_variables_for_both_spellings() {
         assert_eq!(evaluate_loaded(&main_path), 11, "{spelling}");
     }
 }
+
+#[test]
+fn empty_lambdas_capture_macro_arguments_for_both_spellings() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    for spelling in [r"\:", r"\():", r"\ *:"] {
+        let source = format!(
+            "fn scope(x: i64) -> i64:\n    val make = {spelling} vec!(x + 2)\n    return make()[0]\n\nfn main() -> i32:\n    return scope(5)\n"
+        );
+        fs::write(&main_path, source).unwrap();
+        assert_eq!(evaluate_loaded(&main_path), 7, "{spelling}");
+    }
+}

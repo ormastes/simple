@@ -793,6 +793,11 @@ fn collect_free_vars_stmt(stmt: &Node, bound: &mut Vec<String>, vars: &mut HashS
 /// Recursively walk the expression tree and collect free identifier names.
 fn collect_free_vars_recursive(expr: &Expr, bound: &mut Vec<String>, vars: &mut HashSet<String>) {
     match expr {
+        Expr::MacroInvocation { args, .. } => {
+            for simple_parser::ast::MacroArg::Expr(arg) in args {
+                collect_free_vars_recursive(arg, bound, vars);
+            }
+        }
         Expr::BlockExpr { kind, payload } => {
             crate::blocks::visit_block_free_names(kind, payload, |name| note_free_var(name, bound, vars));
         }
