@@ -8,12 +8,12 @@ use std.common.debug.contracts_v1.{debug_wire_v1}
 use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
 use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1, record_new}
 use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1}
-use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerStatusV1, broker_request_v1}
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerStatusV1, broker_request_v1, broker_reply_v1}
 use app.debug_broker.owner.{owner_start, owner_handle_b}
 use app.debug_broker.worker_proc.{worker_isolated, worker_lost_error, worker_lost_in, worker_lost_normalize, lost_contains, is_worker_lost}
 use app.debug_broker.owner_loop.{owner_stop_requested}
 use app.debug_broker.transport.{broker_dir_is_link}
-use app.t32_cli.broker_client.{t32_broker_launch_payload, t32_hint, t32_hint_with_open, t32_open_args_path}
+use app.t32_cli.broker_client.{t32_broker_launch_payload, t32_hint, t32_hint_with_open, t32_open_args_path, t32_quote_arg, t32_open_args_forget}
 use app.debug_broker.launch_payload.{launch_payload_decode}
 use app.debug.nogc_sync_mut.assert_channel_v1.{assert_channel_publish_v1, assert_channel_record_v1, assert_channel_send_v1, assert_channel_remove_v1}
 use app.debug_broker.registry.{DaemonRecordV1, registry_publish, registry_withdraw, registry_list, registry_keyed_path}
@@ -201,6 +201,26 @@ describe "debug broker round-5 P2s":
         mkdir_p("{root}/d")
         expect(broker_dir_is_link("{root}/d")).to_equal(false)
         dir_remove_all(root)
+
+    it "A5 quote_arg escapes quotes and backslashes":
+        expect(t32_quote_arg("T32")).to_equal("T32")
+        expect(t32_quote_arg("")).to_equal("\"\"")
+        expect(t32_quote_arg("a\"b")).to_equal("\"a\\\"b\"")
+        val bs = "\\"
+        expect(t32_quote_arg("c:" + bs + "d y")).to_equal("\"c:" + bs + bs + "d y\"")
+
+    it "A5 a successful sessions close deletes the saved open args":
+        val root = cwd() + "/build/test_a5_forget_{getpid()}"
+        val _m = mkdir_p(root + "/t32_open")
+        val p = t32_open_args_path(root, "host/t1")
+        val _w = file_write(p, "x")
+        val bad = broker_reply_v1("", BrokerStatusV1.OwnerLost, "gone", None, 0, 0, "")
+        expect(t32_open_args_forget(root, "host/t1", ["sessions", "close", "host/t1"], bad)).to_equal(false)
+        expect(t32_open_args_forget(root, "host/t1", ["cmd", "go"], broker_reply_v1("", BrokerStatusV1.Ok, "", None, 0, 0, ""))).to_equal(false)
+        expect(file_exists(p)).to_equal(true)
+        expect(t32_open_args_forget(root, "host/t1", ["sessions", "close", "host/t1"], broker_reply_v1("", BrokerStatusV1.Ok, "", None, 0, 0, ""))).to_equal(true)
+        expect(file_exists(p)).to_equal(false)
+        val _rm = dir_remove_all(root)
 
     it "a T32 launch payload keeps an argument that contains a space":
         val p = t32_broker_launch_payload(["sessions", "open", "lab host", "20000", "my core", "arm64"]).unwrap()
