@@ -1110,6 +1110,19 @@ over `dbfs_driver` (5); the io HTTP server and WebSocket cores over `http`
 (6); `process_ops` dispatch into the process owners (3); and the
 path-primitive and `rt_prims` rows the owner said to leave.
 
+**Stage 3 back edges, owner decisions (2026-12-11).** For the back edges the
+opt-in Stage 3 closure walk reaches: (1) the `rt_secure_temp_dir_*` crossing
+moves into `nogc_sync_mut/io/secure_temp_dir` (std-io-sffi) and
+`sosix/secure_temp_dir` keeps its names as facades over it (the sosix file
+itself stays in sosix); (2) the path-taking primitives rt-base needs
+(`file_exists`, `file_read_bytes`, `host_os`) move into the rt-base leaf
+`nogc_sync_mut/rt_path_prims`, re-exported by `io_runtime`; `host_os` maps
+the runtime's `rt_platform_name` with no shell fallback; (3) `sffi/admission`
+and `dynlib_exact_admission_v1` move up into a unit above crypto, rt-base
+keeps only the unchecked loader, and crypto stays one unit (shape pending:
+the checked half of `sffi/dynamic` and the rt-base facades that re-export
+`tile_aot`/`sffi_signature` move with it).
+
 **Moves follow-ups (2026-12-10).** `app/dap/nogc_sync_mut/dap_comm_adapter`
 is deleted: after `baremetal/mod` dropped its unused import nothing imports the
 file or names `DapCommAdapter`, and its own import (`app.dap.nogc_sync_mut.adapter`)
