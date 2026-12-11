@@ -733,8 +733,15 @@ pub(crate) fn compile_indirect_call<M: Module>(
         let vt = builder.func.dfg.value_type(raw);
         let boxes_here =
             matches!(ty, TypeId::F32 | TypeId::F64) || (ty == TypeId::ANY && (vt == types::F32 || vt == types::F64));
-        let boxed = box_for_closure_boundary(ctx, builder, raw, ty);
-        if boxes_here || (boxed == raw && ctx.closure_release_plan.call_owned_boxes.contains(arg)) {
+        let is_call_box = ctx.closure_release_plan.call_owned_boxes.contains(arg);
+        // A call-owned MIR `BoxFloat` is already a `HeapFloat` box; never
+        // re-box its tagged pointer as if it were an integer payload.
+        let boxed = if is_call_box {
+            raw
+        } else {
+            box_for_closure_boundary(ctx, builder, raw, ty)
+        };
+        if boxes_here || (boxed == raw && is_call_box) {
             owned_boxes.push((i, boxed));
         }
         call_args.push(boxed);
@@ -751,6 +758,21 @@ pub(crate) fn compile_indirect_call<M: Module>(
         && args.len() <= crate::mir::LambdaBoundaryFacts::MAX_PARAMS
         && (!owned_boxes.is_empty() || float_result || unbox_only_result.is_some()))
     .then(|| closure_boundary_facts(ctx, builder, closure_ptr, args.len()));
+
+    // Todo 1124 (e): the raw fast-path `direct` blocks below call the lambda
+    // body with UNBOXED scalars, so a call-owned MIR `BoxFloat` argument is
+    // NOT consumed by the callee and must be freed by this caller. Take its
+    // unscoped token here, before the body runs (a body that ends the caller's
+    // transient scope could free the box and let its address be reused).
+    let mut direct_owned_tokens: Vec<cranelift_codegen::ir::Value> = Vec::new();
+    if !direct_blocks.is_empty() {
+        for (i, boxed) in &owned_boxes {
+            if ctx.closure_release_plan.call_owned_boxes.contains(&args[*i]) {
+                let token = call_runtime_1(ctx, builder, "rt_float_unscoped_token", *boxed);
+                direct_owned_tokens.push(token);
+            }
+        }
+    }
 
     let call = builder.ins().call_indirect(sig_ref, fn_ptr, &call_args);
     let tagged_result = builder.inst_results(call)[0];
@@ -807,13 +829,21 @@ pub(crate) fn compile_indirect_call<M: Module>(
         let mut direct_args = vec![closure_ptr];
         for (i, arg) in args.iter().enumerate() {
             let raw = get_vreg_or_default(ctx, builder, arg);
-            direct_args.push(raw_arg_for_lambda_body(builder, raw, param_types[i], wants[i + 1]));
+            let boxed_float = ctx.closure_release_plan.call_owned_boxes.contains(arg);
+            direct_args.push(raw_arg_for_lambda_body(ctx, builder, raw, param_types[i], wants[i + 1], boxed_float));
         }
         let call = builder.ins().call(body_ref, &direct_args);
-        if dest.is_some() {
+        let direct_result = if dest.is_some() {
             let raw = builder.inst_results(call)[0];
-            let value = raw_result_from_lambda_body(builder, raw, return_type, result_ty);
-            builder.ins().jump(merge_block, &[value]);
+            raw_result_from_lambda_body(builder, raw, return_type, result_ty)
+        } else {
+            builder.ins().iconst(types::I64, 0)
+        };
+        for token in &direct_owned_tokens {
+            call_runtime_1(ctx, builder, "rt_float_release_fresh", *token);
+        }
+        if dest.is_some() {
+            builder.ins().jump(merge_block, &[direct_result]);
         } else {
             builder.ins().jump(merge_block, &[]);
         }
@@ -1006,12 +1036,18 @@ pub(crate) fn float_closure_creates(func: &crate::mir::MirFunction) -> Vec<Float
 /// A raw `f64`/`i64` argument as the lambda body receives it from its boxed
 /// thunk (`box_for_closure_boundary` then `closure_boxed_entry::unbox_arg`,
 /// minus the box), in the Cranelift type the body declares (`want`).
-fn raw_arg_for_lambda_body(
+fn raw_arg_for_lambda_body<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
     builder: &mut FunctionBuilder,
     val: cranelift_codegen::ir::Value,
     ty: TypeId,
     want: types::Type,
+    boxed_float: bool,
 ) -> cranelift_codegen::ir::Value {
+    if boxed_float && ty == TypeId::F64 {
+        let f = call_runtime_1(ctx, builder, "rt_value_as_float", val);
+        return crate::codegen::closure_boxed_entry::coerce(builder, f, want);
+    }
     let vt = builder.func.dfg.value_type(val);
     let raw = match (ty, vt) {
         (TypeId::F64, t) if t.is_int() => {
@@ -4392,6 +4428,20 @@ pub(crate) fn dead_closures_by_block(
         MirInst::IndirectCall { callee, args, .. } => *callee == v && !args.contains(&v),
         MirInst::Call { target, args, .. } => {
             target.name() == func_name && args.first() == Some(&v) && !args[1..].contains(&v)
+        }
+        // Todo 1124 (b): `Array.reduce`/`fold`/`filter`/`find` are in
+        // `RUNTIME_FUNCS` and take `prefer_builtin_first` in
+        // `compile_method_call_static`, so codegen always lowers them to
+        // `rt_array_reduce` / `rt_array_filter` / `rt_find`, none of which
+        // retains the callback closure. A user `Array.*` dispatch never
+        // reaches these names.
+        MirInst::MethodCallStatic { func_name: m, args, .. } => {
+            let cb_pos = match (m.as_str(), args.len()) {
+                ("Array.reduce" | "Array.fold", 2) => Some(1),
+                ("Array.filter" | "Array.find", 1) => Some(0),
+                _ => None,
+            };
+            cb_pos.is_some_and(|k| args[k] == v && !args[..k].contains(&v) && !args[k + 1..].contains(&v))
         }
         _ => false,
     };

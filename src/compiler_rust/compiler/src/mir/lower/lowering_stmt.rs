@@ -549,8 +549,8 @@ impl<'a> MirLowerer<'a> {
                         || fresh_call_result
                         || matches!(val.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. }))
                     .then_some(vreg);
-                    let fresh_string_vreg = (effective_declared_ty == TypeId::STRING
-                        && value_ty == TypeId::STRING
+                    let fresh_string_vreg = (matches!(effective_declared_ty, TypeId::STRING | TypeId::ANY)
+                        && matches!(value_ty, TypeId::STRING | TypeId::ANY)
                         && self.is_owned_fresh_text(val, vreg))
                     .then_some(vreg);
                     // Object release: the register is the result of the

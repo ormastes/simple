@@ -972,7 +972,7 @@ fn block_dominates(idom: &HashMap<BlockId, BlockId>, a: BlockId, mut b: BlockId,
 /// reused by a live float, which a release-time check cannot tell apart.
 fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
     const ANY_ARITH: [&str; 5] = ["rt_any_add", "rt_any_sub", "rt_any_mul", "rt_any_div", "rt_any_mod"];
-    const ANY_NON_RETAINING: [&str; 9] = [
+    const ANY_NON_RETAINING: [&str; 13] = [
         "rt_any_add",
         "rt_any_sub",
         "rt_any_mul",
@@ -982,6 +982,11 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
         "rt_any_gt",
         "rt_any_le",
         "rt_any_ge",
+        // Printing formats the value and never retains it.
+        "print",
+        "println",
+        "rt_print_value",
+        "rt_println_value",
     ];
     let signatures: HashMap<String, (Vec<crate::hir::TypeId>, crate::hir::TypeId)> = functions
         .iter()

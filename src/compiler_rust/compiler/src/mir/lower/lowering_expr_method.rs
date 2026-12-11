@@ -845,10 +845,19 @@ impl<'a> MirLowerer<'a> {
         );
         let lambda_call = matches!(&receiver.kind, HirExprKind::Call { func, .. }
             if matches!(&func.kind, HirExprKind::Local(idx) if self.fresh_text_lambdas.contains(idx)));
-        // Text-typed only: a bare method on an erased (`any`) receiver may be
-        // bound by codegen's name-suffix scan to any linked `T.method`
-        // (`is_bare_builtin_collection_method`), which could keep it.
-        receiver.ty == TypeId::STRING
+        // A bare method on an erased (`any`) receiver may be bound by codegen's
+        // name-suffix scan to any linked `T.method`, which could keep it --
+        // EXCEPT the queries `is_bare_builtin_collection_method` routes to a
+        // tag-dispatching runtime builtin before any suffix scan. An untyped
+        // fresh-text lambda's `any` result is admitted for exactly those.
+        let erased_lambda_query = receiver.ty == TypeId::ANY
+            && lambda_call
+            && matches!(
+                (method, arg_count),
+                ("len" | "length" | "is_empty", 0) | ("starts_with" | "ends_with" | "index_of", 1)
+            )
+            && !self.borrow_summary.shadows(method);
+        (receiver.ty == TypeId::STRING || erased_lambda_query)
             && scalar_result
             && !TEXT_HASH_OWNERS
                 .iter()
@@ -1663,10 +1672,42 @@ impl<'a> MirLowerer<'a> {
         // this expansion computes `len+1 - 1 = len` — off by one from the
         // interpreter for the empty-needle case only. Non-empty-needle
         // callers (the overwhelmingly common case and the one this fix
-        // targets) match exactly.
+        // targets) match exactly. The fresh `parts` array and its element
+        // strings are freed with `rt_array_free_deep` once the length is read.
         if method == "count" && args.len() == 1 && receiver_local_ty.unwrap_or(receiver.ty) == TypeId::STRING {
             let receiver_reg = self.lower_expr(receiver)?;
             let needle_reg = self.lower_expr(&args[0])?;
+            let unshadowed = !self.borrow_summary.shadows("count")
+                && !TEXT_HASH_OWNERS
+                    .iter()
+                    .any(|owner| self.function_param_types.contains_key(&format!("{owner}.count")));
+            // Todo 1125: neither `rt_string_count` nor `rt_string_split` retains
+            // the needle, so a fresh text argument nothing else holds dies here.
+            let drop_needle = unshadowed
+                && needle_reg != receiver_reg
+                && self.is_owned_fresh_text(&args[0], needle_reg);
+            // Allocation-free count (no `rt_string_split` parts array, whose
+            // shared empty pieces `rt_array_free_deep` must refuse).
+            if unshadowed && self.fresh_text_runtime_result_ok("rt_string_count") {
+                return self.with_func(|func, current_block| {
+                    let dest = func.new_vreg();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(dest),
+                        target: crate::mir::effects::CallTarget::from_name("rt_string_count"),
+                        args: vec![receiver_reg, needle_reg],
+                    });
+                    if drop_needle {
+                        block.instructions.push(MirInst::Drop {
+                            value: needle_reg,
+                            ty: TypeId::STRING,
+                        });
+                    }
+                    dest
+                });
+            }
+            let free_parts = self.fresh_text_runtime_result_ok("rt_array_free_deep");
+            let drop_split_needle = drop_needle && self.fresh_text_runtime_result_ok("rt_string_split");
             return self.with_func(|func, current_block| {
                 let parts = func.new_vreg();
                 let len_raw = func.new_vreg();
@@ -1678,11 +1719,24 @@ impl<'a> MirLowerer<'a> {
                     target: crate::mir::effects::CallTarget::from_name("rt_string_split"),
                     args: vec![receiver_reg, needle_reg],
                 });
+                if drop_split_needle {
+                    block.instructions.push(MirInst::Drop {
+                        value: needle_reg,
+                        ty: TypeId::STRING,
+                    });
+                }
                 block.instructions.push(MirInst::Call {
                     dest: Some(len_raw),
                     target: crate::mir::effects::CallTarget::from_name("rt_array_len"),
                     args: vec![parts],
                 });
+                if free_parts {
+                    block.instructions.push(MirInst::Call {
+                        dest: None,
+                        target: crate::mir::effects::CallTarget::from_name("rt_array_free_deep"),
+                        args: vec![parts],
+                    });
+                }
                 block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
                 block.instructions.push(MirInst::BinOp {
                     dest,
@@ -2259,13 +2313,32 @@ impl<'a> MirLowerer<'a> {
                 let receiver_reg = self.lower_expr(receiver)?;
                 let pattern_reg = self.lower_expr(&args[0])?;
                 let replacement_reg = self.lower_expr(&args[1])?;
+                // Todo 1125: `rt_string_replace` copies pattern and
+                // replacement into the new string and retains neither.
+                let drop_pattern = pattern_reg != receiver_reg && self.is_owned_fresh_text(&args[0], pattern_reg);
+                let drop_replacement = replacement_reg != receiver_reg
+                    && replacement_reg != pattern_reg
+                    && self.is_owned_fresh_text(&args[1], replacement_reg);
                 let dest = self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
-                    func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::Call {
                         dest: Some(dest),
                         target: crate::mir::effects::CallTarget::from_name("rt_string_replace"),
                         args: vec![receiver_reg, pattern_reg, replacement_reg],
                     });
+                    if drop_pattern {
+                        block.instructions.push(MirInst::Drop {
+                            value: pattern_reg,
+                            ty: TypeId::STRING,
+                        });
+                    }
+                    if drop_replacement {
+                        block.instructions.push(MirInst::Drop {
+                            value: replacement_reg,
+                            ty: TypeId::STRING,
+                        });
+                    }
                     dest
                 })?;
                 self.fresh_text_call_regs.insert(dest);
@@ -2302,15 +2375,32 @@ impl<'a> MirLowerer<'a> {
                         .push(MirInst::ConstInt { dest, value: 1 });
                     dest
                 })?;
-                return self.with_func(|func, current_block| {
+                // Todo 1125: in the JIT release lane use the always-copying
+                // `rt_string_slice_fresh` (never returns its receiver for
+                // `substring(0)`) so the result can be owned and released like
+                // `trim` / `replace`. AOT keeps `rt_slice_text_bytes`.
+                let owned_slice = self.block_array_release
+                    && self.fresh_text_runtime_result_ok("rt_string_slice_fresh")
+                    && self.fresh_text_runtime_result_ok("rt_slice_text_bytes")
+                    && !self.borrow_summary.shadows("substring");
+                let runtime_name = if owned_slice {
+                    "rt_string_slice_fresh"
+                } else {
+                    "rt_slice_text_bytes"
+                };
+                let dest = self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
                     func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
                         dest: Some(dest),
-                        target: crate::mir::effects::CallTarget::from_name("rt_slice_text_bytes"),
+                        target: crate::mir::effects::CallTarget::from_name(runtime_name),
                         args: vec![receiver_reg, start_reg, end_reg, step_reg],
                     });
                     dest
-                });
+                })?;
+                if owned_slice {
+                    self.fresh_text_call_regs.insert(dest);
+                }
+                return Ok(dest);
             }
         }
 
@@ -3034,11 +3124,11 @@ impl<'a> MirLowerer<'a> {
             if receiver.ty == TypeId::CHAR {
                 return self.emit_to_string(receiver_reg, TypeId::CHAR);
             }
-            if receiver.ty == TypeId::U64 || receiver.ty == TypeId::I64 {
-                let raw_fn = if receiver.ty == TypeId::U64 {
-                    "rt_raw_u64_to_string"
-                } else {
-                    "rt_raw_i64_to_string"
+            if matches!(receiver.ty, TypeId::U64 | TypeId::I64 | TypeId::F32) {
+                let raw_fn = match receiver.ty {
+                    TypeId::U64 => "rt_raw_u64_to_string",
+                    TypeId::F32 => "rt_raw_f32_to_string",
+                    _ => "rt_raw_i64_to_string",
                 };
                 return self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
@@ -3062,7 +3152,7 @@ impl<'a> MirLowerer<'a> {
                     | TypeId::U32
                     | TypeId::U64
             );
-            let needs_float_boxing = matches!(receiver.ty, TypeId::F32 | TypeId::F64);
+            let needs_float_boxing = receiver.ty == TypeId::F64;
             let needs_bool_boxing = receiver.ty == TypeId::BOOL;
             if needs_bool_boxing {
                 receiver_reg = self.with_func(|func, current_block| {

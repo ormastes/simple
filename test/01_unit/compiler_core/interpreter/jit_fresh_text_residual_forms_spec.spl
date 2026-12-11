@@ -1,0 +1,197 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md
+# todo: 1125 (doc/08_tracking/todo/todo_db.sdn)
+#
+# Remaining fresh-text forms admitted by the seed JIT release lane:
+#   1. fresh text passed as `count` needle (`b.count(bang(x))`) or as
+#      `replace` pattern/replacement (`x.replace("b", bang(x))`)
+#   2. fresh text passed to an untyped lambda parameter the body only reads
+#      (`val f = \s: s.len() + s.count("a"); f(bang(x))`)
+#   3. an untyped lambda's `any` result read as a bare builtin receiver
+#      (`f(w).len()`, `f(w).is_empty()`) or bound by `val t = f(x)`
+#   4. whole-string `substring(0)` (`rt_string_slice_fresh` copies, so
+#      `b.count(w.substring(0))` and `val s = w.substring(0)` own a fresh
+#      string instead of aliasing the receiver)
+#
+# Positive examples: 1,000 evaluations keep the live-string count flat.
+# Negative examples: a lambda that returns or stores its argument, a user
+# method shadowing `count`/`substring`, and an aliased `val` all keep their
+# strings readable after churn.
+#
+# @jit_spec_entry
+
+use std.spec.step
+
+extern fn rt_heap_live_count_by_kind(kind: i64) -> i64
+
+val HEAP_KIND_STRING: i64 = 1
+
+fn live_strings() -> i64:
+    rt_heap_live_count_by_kind(HEAP_KIND_STRING)
+
+fn churn() -> i64:
+    var k = 0
+    var acc = 0
+    while k < 2000:
+        val junk = "zz" + "{k}"
+        acc = acc + junk.len()
+        k = k + 1
+    acc
+
+fn bang(w: text) -> text:
+    w + "!"
+
+# ---- 1. builtin method text arguments -------------------------------------------
+
+fn p_method_text_args(w: text, n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        val b = "ab" + "c"
+        acc = acc + b.count(bang(w)) + b.replace("b", bang(w)).len()
+        i = i + 1
+    acc
+
+var STASH: [text] = []
+
+class ShadowCount:
+    s: text
+
+impl ShadowCount:
+    fn count(self, needle: text) -> i64:
+        STASH.push(needle)
+        1
+
+    fn substring(self, start: i64) -> text:
+        self.s
+
+# ---- 2. untyped lambda borrow-only parameter -------------------------------------
+
+fn p_lambda_borrowed_arg(w: text, n: i64) -> i64:
+    val f = \s: s.len() + s.index_of("a")
+    var acc = 0
+    var i = 0
+    while i < n:
+        acc = acc + f(bang(w))
+        i = i + 1
+    acc
+
+fn p_lambda_keeping_arg(w: text, n: i64) -> [text]:
+    val id = \s: s
+    val keep = \s: STASH.push(s)
+    var out: [text] = []
+    var i = 0
+    while i < n:
+        val a = id(bang(w))
+        keep(bang(w + "k"))
+        out.push(a)
+        i = i + 1
+    out
+
+# ---- 3. untyped lambda result as receiver / bound by val -------------------------
+
+fn p_untyped_lambda_uses(w: text, n: i64) -> i64:
+    val f = \x: x + "!"
+    var acc = 0
+    var i = 0
+    while i < n:
+        acc = acc + f(w).len()
+        val t = f(w)
+        acc = acc + t.len()
+        if f(w).is_empty():
+            acc = acc + 100
+        i = i + 1
+    acc
+
+fn p_untyped_lambda_alias(w: text, n: i64) -> [text]:
+    val f = \x: x + "!"
+    var out: [text] = []
+    var i = 0
+    while i < n:
+        val t = f(w)
+        val u = t
+        out.push(u)
+        i = i + 1
+    out
+
+# ---- 4. whole-string substring ----------------------------------------------------
+
+fn cut(w: text) -> text:
+    w.substring(0)
+
+fn p_substring(w: text, n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        acc = acc + w.count(w.substring(0)) + cut(w).len()
+        val s = w.substring(0)
+        acc = acc + s.len()
+        i = i + 1
+    acc
+
+describe "seed JIT frees residual fresh-text forms (todo 1125)":
+    it "count needle and replace pattern/replacement from fresh calls":
+        step("Verify: 1000 iterations leave the live-string count flat")
+        val w = "b" + "c"
+        val before = live_strings()
+        # count("bc!") = 0; replace("b", "bc!") = "bcc!c" (5)
+        expect(p_method_text_args(w, 1000)).to_equal(5000)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "negative: a user count/substring method keeps its argument and returns its field":
+        step("Verify: the shadowed method still runs and the kept needle reads back")
+        STASH = []
+        val sc = ShadowCount(s: "ab" + "c")
+        val w = "b" + "c"
+        var acc = 0
+        var i = 0
+        while i < 100:
+            acc = acc + sc.count(bang(w)) + sc.substring(0).len()
+            i = i + 1
+        churn()
+        expect(acc).to_equal(100 * (1 + 3))
+        expect(STASH.len()).to_equal(100)
+        expect(STASH[0]).to_equal("bc!")
+        expect(sc.s).to_equal("abc")
+
+    it "fresh text passed to an untyped lambda parameter that is only read":
+        step("Verify: 1000 calls leave the live-string count flat")
+        val w = "ab" + "a"
+        val before = live_strings()
+        # "aba!" len 4 + index_of("a") 0 = 4
+        expect(p_lambda_borrowed_arg(w, 1000)).to_equal(4000)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "negative: an untyped lambda returning or storing its argument keeps it alive":
+        step("Verify: returned and stored arguments read back after churn")
+        STASH = []
+        val w = "ab" + "c"
+        val out = p_lambda_keeping_arg(w, 100)
+        churn()
+        expect(out.len()).to_equal(100)
+        expect(out[0]).to_equal("abc!")
+        expect(STASH.len()).to_equal(100)
+        expect(STASH[99]).to_equal("abck!")
+
+    it "untyped lambda result as a bare builtin receiver and bound by val":
+        step("Verify: 1000 iterations leave the live-string count flat")
+        val w = "ab" + "c"
+        val before = live_strings()
+        expect(p_untyped_lambda_uses(w, 1000)).to_equal(8000)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "negative: an alias of an untyped val-bound lambda result keeps the string":
+        step("Verify: the alias reads back after churn")
+        val out = p_untyped_lambda_alias("ab" + "c", 100)
+        churn()
+        expect(out.len()).to_equal(100)
+        expect(out[0]).to_equal("abc!")
+        expect(out[99]).to_equal("abc!")
+
+    it "whole-string substring as receiver, call result and val":
+        step("Verify: 1000 iterations leave the live-string count flat")
+        val w = "ab" + "c"
+        val before = live_strings()
+        # count(w) = 1 + cut len 3 + s len 3 = 7
+        expect(p_substring(w, 1000)).to_equal(7000)
+        expect(live_strings() - before <= 10).to_equal(true)

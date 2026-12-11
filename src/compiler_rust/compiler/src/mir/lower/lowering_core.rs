@@ -386,6 +386,9 @@ pub struct MirLowerer<'a> {
     /// Todo 1125: lambda locals whose every call returns a fresh string
     /// (`array_move::fresh_text_lambda_locals`). Per function.
     pub(super) fresh_text_lambdas: HashSet<usize>,
+    /// Todo 1125: per `fresh_text_lambdas` local, which parameters only read
+    /// their argument (`array_move::fresh_text_lambda_borrowed_params`).
+    pub(super) fresh_text_lambda_borrowed: HashMap<usize, Vec<bool>>,
     pub(super) fresh_text_receiver: Option<(usize, Option<(crate::mir::VReg, BlockId)>)>,
     /// Todo 898 (a): the innermost `p.push(a)` node of the chain a
     /// `push_copy_lets` binding is about to lower
@@ -676,6 +679,7 @@ impl<'a> MirLowerer<'a> {
             fresh_text_call_regs: HashSet::new(),
             fresh_text_receiver: None,
             fresh_text_lambdas: HashSet::new(),
+            fresh_text_lambda_borrowed: HashMap::new(),
             push_chain_copy_head: None,
             last_plain_method: None,
             last_method_result: None,
@@ -780,6 +784,7 @@ impl<'a> MirLowerer<'a> {
             fresh_text_call_regs: HashSet::new(),
             fresh_text_receiver: None,
             fresh_text_lambdas: HashSet::new(),
+            fresh_text_lambda_borrowed: HashMap::new(),
             push_chain_copy_head: None,
             last_plain_method: None,
             last_method_result: None,
@@ -4005,10 +4010,10 @@ impl<'a> MirLowerer<'a> {
                 &self.inject_functions,
                 self.block_array_release.then_some(&self.borrow_summary),
             );
-        self.fresh_text_lambdas = if self.block_array_release {
+        (self.fresh_text_lambdas, self.fresh_text_lambda_borrowed) = if self.block_array_release {
             super::array_move::fresh_text_lambda_locals(func, Some(&self.borrow_summary))
         } else {
-            HashSet::new()
+            (HashSet::new(), HashMap::new())
         };
         self.struct_release_ready.clear();
         self.object_token_addresses.clear();
