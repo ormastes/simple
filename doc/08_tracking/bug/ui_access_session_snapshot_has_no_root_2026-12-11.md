@@ -2,7 +2,7 @@
 
 - **Found:** 2026-12-11, while adding the WP-05 surface adapter
   (`src/lib/common/ui/access_surface_adapter.spl`).
-- **Status:** open.
+- **Status:** fixed 2026-12-11 (see "Fix" below).
 - **Severity:** medium — every consumer that walks a session snapshot as a tree
   gets an empty view.
 
@@ -14,23 +14,46 @@ the snapshot surface with `root_canonical_id: ""`, and every node it emits has
 `ui_access_render_compact_tree` starts from the surface root, so for any
 session snapshot it returns zero lines.
 
-## Workaround in place
+## Workaround (no longer needed)
 
-The WP-05 TUI adapter renders the snapshot's flat actionable list directly
-instead of calling `ui_access_render_compact_tree`. This is a workaround, not a
-fix: the semantic textual interface (plan goal 2) and any other tree consumer
-still see an empty tree.
+Before this fix the WP-05 TUI adapter (`access_surface_adapter.spl`, PR #16014)
+rendered the snapshot's flat actionable list directly instead of calling
+`ui_access_render_compact_tree`. It still does; that is now a presentation
+choice, not a workaround — the compact tree renders session snapshots.
 
-## Fix needed (design decision)
+## Fix
 
-Decide what the root of a session view is — e.g. a synthetic per-view root node
-whose children are the view's attached nodes, or the document node — then emit
-that root's canonical id and real `child_ids` from `ui_access_session_describe`.
+`ui_access_session_describe` now emits a synthetic root as `nodes[0]`:
+canonical id `ui_access_canonical_id(session_id, "root")` (the `<surface>#root`
+convention the browser, TRACE32 and win-text producers already use), kind
+`document`, `text_value` = the session's `document_id`, no actions, and
+`child_ids` listing every session node in order. The surface's
+`root_canonical_id` names it. Session nodes are unchanged apart from moving
+one index down.
 
-## Specs to add with the fix
+The root is not a session node. `ui_access_session_execute` refuses any
+command whose target resolves to the root's canonical id (`root` or
+`<session>#root`) with the new typed error
+`UiAccessSessionErrorKind.ReservedNode`, so a session node can never collide
+with it and the root cannot be created, written or recycled.
 
-- Reproducing: a two-node session snapshot renders both nodes through
-  `ui_access_render_compact_tree`.
-- Generalization: every snapshot from `ui_access_session_describe` has a
-  non-empty `root_canonical_id` that resolves to a node, and every node is
-  reachable from it.
+Sessions stay flat below the root: nested session nodes do not exist, so
+there is nothing deeper to link.
+
+## Follow-up for the WP-05 adapter
+
+The TUI adapter's flat actionable list still works unchanged (it selects
+nodes with a non-empty `action_names`, which excludes the root). It can now
+call `ui_access_render_compact_tree` instead; that switch is not part of this
+fix.
+
+## Specs
+
+- `test/01_unit/lib/common/ui/access_session_root_spec.spl` — reproducing
+  (two-node session renders root + both nodes through
+  `ui_access_render_compact_tree`), generalization (0..4 nodes, both views:
+  non-empty root id that resolves, every node reachable from it) and the
+  root-refuses-commands case.
+- `test/01_unit/lib/common/ui/access_session_spec.spl` — seven index
+  expectations moved from `nodes[0]` to `nodes[1]` (they asserted the old flat
+  shape).
