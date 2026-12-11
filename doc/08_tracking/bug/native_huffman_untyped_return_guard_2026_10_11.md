@@ -1,6 +1,8 @@
 # Native Huffman return contracts block object generation
 
-Status: OPEN (P1); tagged application-source workaround, compiler type inference unresolved.
+**Status:** CLOSED (P1) ? canonical projection of the existing `verified` tracker disposition recorded by `85f9b84dca3`. This migration does not assert new verification evidence.
+
+Historical status: OPEN (P1); tagged application-source workaround, compiler type inference unresolved.
 
 Normal producer 4cca9585 (source 5bebee246) rejects unannotated bitstream_new during HIR: a value-returning function has no declared return type. Baseline: `/mnt/c/Temp/simple-manual-huffman-4cca-20261011/epoch03/evidence.json`. Existing tracked source annotations were reused, preserving bodies; a second tagged change declares the existing code-table array parameter because MIR otherwise treats `for existing_code in codes` as i64. Neither workaround disables validation.
 
