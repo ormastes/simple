@@ -130,27 +130,22 @@ for f in "$CRT0" "$LD_SCRIPT" "$PROBE"; do
     [ -s "$f" ] || verdict_error "missing input $f"
 done
 command -v qemu-system-riscv64 >/dev/null 2>&1 || verdict_error "missing qemu-system-riscv64"
-CROSS=
-for c in riscv64-unknown-elf riscv64-linux-gnu; do
-    if command -v "$c-gcc" >/dev/null 2>&1; then CROSS=$c-; break; fi
+# LLVM handles the freestanding riscv64 target without a cross-GCC/sysroot.
+# OpenSBI v1.4 also supports its LLVM=1 build mode.
+for tool in clang ld.lld llvm-objcopy llvm-ar llvm-nm; do
+    command -v "$tool" >/dev/null 2>&1 || verdict_error "missing LLVM tool $tool"
 done
-[ -n "$CROSS" ] || verdict_error "no riscv64 cross-gcc"
-# OpenSBI's link needs an ld accepting --exclude-libs; Ubuntu's unknown-elf
-# ld 2.42 rejects it (packaging defect) — prefer linux-gnu for OpenSBI, same
-# choice as scripts/os/build_opensbi_rv64_soc.shs.
-OPENSBI_CROSS=$CROSS
-command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 && OPENSBI_CROSS=riscv64-linux-gnu-
 
 # --- build the probe kernel against the REAL early-boot sources -------------
 CFLAGS="-march=rv64gc -mabi=lp64d -mcmodel=medany -ffreestanding -nostdlib -O1"
-"${CROSS}gcc" $CFLAGS -c "$CRT0" -o "$OUT/crt0.o" >"$OUT/build.log" 2>&1 \
+clang --target=riscv64-unknown-elf $CFLAGS -c "$CRT0" -o "$OUT/crt0.o" >"$OUT/build.log" 2>&1 \
     || { cat "$OUT/build.log" >&2; verdict_error "crt0.S did not assemble"; }
-"${CROSS}gcc" $CFLAGS -c "$PROBE" -o "$OUT/probe.o" >>"$OUT/build.log" 2>&1 \
+clang --target=riscv64-unknown-elf $CFLAGS -c "$PROBE" -o "$OUT/probe.o" >>"$OUT/build.log" 2>&1 \
     || { cat "$OUT/build.log" >&2; verdict_error "probe payload did not compile"; }
-"${CROSS}ld" -T "$LD_SCRIPT" "$OUT/crt0.o" "$OUT/probe.o" -o "$OUT/probe.elf" \
+ld.lld -T "$LD_SCRIPT" "$OUT/crt0.o" "$OUT/probe.o" -o "$OUT/probe.elf" \
     >>"$OUT/build.log" 2>&1 \
     || { cat "$OUT/build.log" >&2; verdict_error "probe kernel did not link"; }
-"${CROSS}objcopy" -O binary "$OUT/probe.elf" "$OUT/probe.Image" \
+llvm-objcopy -O binary "$OUT/probe.elf" "$OUT/probe.Image" \
     || verdict_error "flat Image extraction failed"
 [ -s "$OUT/probe.Image" ] || verdict_error "flat Image is empty"
 
@@ -169,7 +164,7 @@ else
 fi
 
 # --- build fw_payload: REAL FIRMWARE with the guest embedded ----------------
-make -C "$OPENSBI_SRC" PLATFORM=generic CROSS_COMPILE="$OPENSBI_CROSS" \
+make -C "$OPENSBI_SRC" PLATFORM=generic LLVM=1 \
     FW_PAYLOAD=y FW_PAYLOAD_PATH="$REPO_ROOT/$OUT/probe.Image" \
     FW_PAYLOAD_OFFSET=0x200000 -j4 >"$OUT/opensbi-build.log" 2>&1 \
     || { tail -20 "$OUT/opensbi-build.log" >&2; verdict_error "OpenSBI fw_payload build failed"; }
