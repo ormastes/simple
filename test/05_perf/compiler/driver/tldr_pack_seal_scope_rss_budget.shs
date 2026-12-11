@@ -1,0 +1,94 @@
+#!/bin/sh
+# tldr_pack_seal_scope_rss_budget.shs — pins that the IR-SHM coordinator's
+# TLDR pack seal does not keep its scratch (tldr_pack_seal_scoped_v1 in
+# src/compiler/80.driver/cache/tldr_summary_v1.spl).
+#
+# Builds tldr_pack_seal_scope_probe.spl with the given native compiler, runs
+# it with SIMPLE_IR_SHM_SEAL_SCOPE=0 (unscoped reference) and with the default
+# (scoped), and compares the RSS the SECOND of two equal seals adds:
+#   PASS  scoped second_kib <= 35 % of the unscoped second_kib
+#   FAIL  above that, or the digests differ between or within the runs
+#   ERROR nothing was judged (no compiler, build failed, no RESULT line, or
+#         the unscoped reference grew less than 64 MiB: the probe no longer
+#         measures a retained seal)
+# The first seal is not judged: freed scratch goes back to the allocator, not
+# to the OS, so RSS right after one seal is the same either way.
+#
+#   sh test/05_perf/compiler/driver/tldr_pack_seal_scope_rss_budget.shs <native simple> [work_dir]
+#
+# Run from the repository root. The build is capped at 6G when systemd-run is
+# available. Measured 2026-12-11 (stage2 4aa3cf72e7e5, aarch64): unscoped
+# first 495 MiB / second 497 MiB; scoped second 46 MiB.
+set -u
+compiler="${1:-}"
+work="${2:-build/tldr_pack_seal_scope_probe}"
+probe="test/05_perf/compiler/driver/tldr_pack_seal_scope_probe.spl"
+if [ -z "$compiler" ] || [ ! -x "$compiler" ]; then
+    echo "ERROR — nothing was checked (usage: $0 <native simple> [work_dir]; compiler missing or not executable)"
+    exit 2
+fi
+if [ ! -f "$probe" ]; then
+    echo "ERROR — nothing was checked ($probe not found; run from the repository root)"
+    exit 2
+fi
+mkdir -p "$work" || { echo "ERROR — nothing was checked (cannot create $work)"; exit 2; }
+work=$(cd "$work" && pwd)
+cap=""
+if command -v systemd-run >/dev/null 2>&1; then
+    cap="systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0"
+fi
+rm -f "$work/probe"
+XDG_CACHE_HOME="$work/xdg" $cap "$compiler" native-build --threads 1 --entry "$probe" \
+    -o "$work/probe" --cache-dir "$work/cache" > "$work/build.log" 2>&1
+build_rc=$?
+if [ "$build_rc" -ne 0 ] || [ ! -x "$work/probe" ]; then
+    echo "ERROR — nothing was checked (probe build failed rc=$build_rc; see $work/build.log)"
+    exit 2
+fi
+run_probe() {
+    rm -rf "$work/root-$1"
+    mkdir -p "$work/root-$1"
+    if [ "$1" = unscoped ]; then
+        TLDR_SEAL_PROBE_ROOT="$work/root-$1" SIMPLE_IR_SHM_SEAL_SCOPE=0 $cap "$work/probe" > "$work/$1.out" 2>&1
+    else
+        TLDR_SEAL_PROBE_ROOT="$work/root-$1" $cap "$work/probe" > "$work/$1.out" 2>&1
+    fi
+    grep -a '^RESULT ' "$work/$1.out" | tail -n 1
+}
+field() {
+    printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"
+}
+ref_line=$(run_probe unscoped)
+fix_line=$(run_probe scoped)
+ref_second=$(field "$ref_line" second_kib)
+fix_second=$(field "$fix_line" second_kib)
+ref_ok=$(field "$ref_line" digests_ok)
+fix_ok=$(field "$fix_line" digests_ok)
+case "$ref_second$fix_second" in
+    ''|*[!0-9-]*)
+        echo "ERROR — nothing was checked (no RESULT line: unscoped='$ref_line' scoped='$fix_line')"
+        exit 2 ;;
+esac
+if [ -z "$ref_second" ] || [ -z "$fix_second" ]; then
+    echo "ERROR — nothing was checked (no RESULT line: unscoped='$ref_line' scoped='$fix_line')"
+    exit 2
+fi
+if [ "$ref_ok" != true ] || [ "$fix_ok" != true ]; then
+    echo "FAIL — seal digests disagree (unscoped digests_ok=$ref_ok scoped digests_ok=$fix_ok)"
+    exit 1
+fi
+if ! cmp -s "$work/root-unscoped/a.tldrp1" "$work/root-scoped/a.tldrp1"; then
+    echo "FAIL — the scoped seal published a different pack than the unscoped one"
+    exit 1
+fi
+if [ "$ref_second" -lt 65536 ]; then
+    echo "ERROR — nothing was checked (unscoped second seal grew only ${ref_second} KiB; the probe does not measure a retained seal)"
+    exit 2
+fi
+limit=$((ref_second * 35 / 100))
+if [ "$fix_second" -gt "$limit" ]; then
+    echo "FAIL — 2 run(s) checked: scoped second seal grew ${fix_second} KiB, over ${limit} KiB (35 % of unscoped ${ref_second} KiB)"
+    exit 1
+fi
+echo "PASS — 2 run(s) checked: scoped second seal grew ${fix_second} KiB <= ${limit} KiB (35 % of unscoped ${ref_second} KiB); packs byte-identical"
+exit 0

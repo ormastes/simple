@@ -20,7 +20,9 @@
 # Concurrency: none needed. Content is a pure function of (module_id, source)
 # and readers check the source digest, so racing writers are harmless: the
 # rename is atomic and a stale winner reads as not fresh (closure route).
-use std.io_runtime.{file_exists, file_read}
+use std.io_runtime.{file_exists, file_read, env_get_opt}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_scope_begin,
+    transient_scope_pause, transient_scope_end, transient_promote}
 use std.common.binary_io.{bytes_read_le_at}
 use std.common.binary_inspect.{hex_to_bytes}
 use std.common.crypto.sha256.{sha256_u8_hex, Sha256StreamV1, sha256_stream_v1_new}
@@ -1030,6 +1032,54 @@ pub fn tldr_pack_seal_v1(
                         return Err("tldrp1-concurrent-read-failed")
             Err("tldrp1-publish-failed")
 
+fn _tldr_pack_seal_digest_v1(root_dir: text, rel_path: text,
+        module_ids: [text], sources: [text], generation: i64) -> text:
+    var inputs: [TldrPackModuleInputV1] = []
+    var seen_mods: Dict<text, bool> = {}
+    var idx = 0
+    while idx < module_ids.len() and idx < sources.len():
+        val mid = module_ids[idx]
+        val src = sources[idx]
+        if mid != "" and src != "" and not seen_mods.contains_key(mid):
+            seen_mods[mid] = true
+            inputs.push(TldrPackModuleInputV1(module_id: mid, source: src))
+        idx = idx + 1
+    if inputs.len() == 0:
+        return ""
+    match tldr_pack_seal_v1(root_dir, rel_path, inputs, generation):
+        case Err(_): ""
+        case Ok(digest): digest
+
+# Seals the pack for (module_ids[i], sources[i]) rows (first row per module
+# id; rows with an empty id or source are skipped) and returns the content
+# digest, or "" when nothing was sealed.
+#
+# The inputs, the encoded pack, the verify parse and the read-back are
+# scratch, and the no-GC runtime frees nothing allocated outside a transient
+# scope: sealed unscoped they stay resident for the rest of the process
+# (measured 2026-12-11: 495 MB for 400 modules of 8.6 kB in the native probe
+# test/05_perf/compiler/driver/tldr_pack_seal_scope_probe.spl; +590 MB in use
+# at HIR start on a 774-module native-build closure). When no scope is active
+# the seal runs in its own scratch scope and only the digest is promoted.
+# Opt out: SIMPLE_IR_SHM_SEAL_SCOPE=0.
+# reason: same raw path/id/source text rows and pack generation as tldr_pack_seal_v1; the digest is its hex text
+@allow(primitive_api)
+pub fn tldr_pack_seal_scoped_v1(root_dir: text, rel_path: text,
+        module_ids: [text], sources: [text], generation: i64) -> text:
+    val scoped = (env_get_opt("SIMPLE_IR_SHM_SEAL_SCOPE") ?? "") != "0" and
+        transient_array_scope_state_v1() == 0 and transient_scope_begin()
+    var digest: text = _tldr_pack_seal_digest_v1(root_dir, rel_path, module_ids, sources, generation)
+    if scoped:
+        val paused = transient_scope_pause()
+        val owned = paused and transient_promote(digest)
+        val ended = transient_scope_end()
+        if not paused or not owned or not ended:
+            # The published pack is content-addressed: sealing again finds it
+            # and returns the same digest, owned by the persistent heap.
+            eprint("[tldr-pack] WARNING seal scope ownership failed (paused={paused} owned={owned} ended={ended}); resealing UNSCOPED")
+            digest = _tldr_pack_seal_digest_v1(root_dir, rel_path, module_ids, sources, generation)
+    digest
+
 fn _tldrp_read_slice(pack: TldrPackViewV1, off: i64, length: i64) -> Result<[u8], text>:
     if not pack.valid or off < 0 or length < 0 or off + length > pack.payload_end:
         return Err("truncated-or-out-of-bounds")
@@ -1182,7 +1232,7 @@ export TLDRP1_TRAILER_DIGEST_BYTES_V1, TLDRP1_MAX_BYTES_V1, TLDRP1_MIN_BYTES_V1
 export TLDRP1_FLAG_HAS_FALLBACK, TLDRP1_FLAG_NEEDS_CLASS_HIR, TLDRP1_FLAG_NEEDS_DECL_HIR
 export TldrPackModuleInputV1, TldrPackPortV1, TldrPackViewV1, TldrPackLookupResultV1
 export tldr_pack_port_custom_v1, tldr_pack_port_live_v1
-export tldr_pack_encode_v1, tldr_pack_seal_v1
+export tldr_pack_encode_v1, tldr_pack_seal_v1, tldr_pack_seal_scoped_v1
 export tldr_pack_open_bytes_v1, tldr_pack_open_mmap_v1, tldr_pack_close_v1
 export tldr_pack_lookup_v1, tldr_pack_render_module_v1
 export tldr_summary_fallback_count_v1, tldr_summary_path_v1, tldr_summary_entries_v1

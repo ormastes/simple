@@ -1,0 +1,42 @@
+# Native RSS probe for tldr_pack_seal_scoped_v1 (the IR-SHM coordinator's TLDR
+# pack seal). Built and judged by tldr_pack_seal_scope_rss_budget.shs.
+#
+# Seals the same 400 synthetic modules twice and prints the RSS each seal
+# added. Unscoped (SIMPLE_IR_SHM_SEAL_SCOPE=0) every seal keeps its scratch,
+# so the second one grows the process as much as the first. Scoped, the first
+# seal's scratch is free again and the second one reuses it.
+use compiler.driver.cache.tldr_summary_v1.{tldr_pack_seal_scoped_v1}
+use std.io_runtime.{env_get_opt}
+
+extern fn rt_process_rss_kib() -> i64
+
+fn probe_source(index: i64) -> text:
+    var out = "# probe module {index}\n"
+    var j = 0
+    while j < 120:
+        out = out + "pub fn probe_{index}_{j}(a: i64, b: text) -> i64:\n    a + {j}\n\n"
+        j = j + 1
+    out
+
+fn main():
+    val root = env_get_opt("TLDR_SEAL_PROBE_ROOT") ?? ""
+    if root == "":
+        print "RESULT error=TLDR_SEAL_PROBE_ROOT-unset"
+        return
+    var ids: [text] = []
+    var sources: [text] = []
+    var i = 0
+    while i < 400:
+        ids.push("probe.m{i}")
+        sources.push(probe_source(i))
+        i = i + 1
+    # Lazy runtime tables are created by the first call; keep them out of the
+    # measured window.
+    val warm = tldr_pack_seal_scoped_v1(root, "warm.tldrp1", [ids[0]], [sources[0]], 1)
+    val before = rt_process_rss_kib()
+    val first = tldr_pack_seal_scoped_v1(root, "a.tldrp1", ids, sources, 1)
+    val middle = rt_process_rss_kib()
+    val second = tldr_pack_seal_scoped_v1(root, "b.tldrp1", ids, sources, 1)
+    val after = rt_process_rss_kib()
+    val digests_ok = warm.byte_len() == 64 and first.byte_len() == 64 and first == second
+    print "RESULT digests_ok={digests_ok} first_kib={middle - before} second_kib={after - middle}"
