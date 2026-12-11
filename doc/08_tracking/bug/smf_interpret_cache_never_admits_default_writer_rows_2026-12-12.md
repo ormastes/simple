@@ -27,6 +27,21 @@ debug_info true/true, gc_off false/false, profile `dev`/`dev`, families `[]`/`[]
 main checkout's `build/smf/manifest.sdn` (2026-11-29) holds only `rbload_*`
 rows written by `rb_load_cached_admission_spec`.
 
+**Measured (seed, 2026-12-12, `MemoryMax=6G`):** a throwaway spec took every
+row field from `watcher_request_for_config(src, Smf, watcher_config_default())`,
+the SMF path from `source_to_cache_path(src, config.smf_dir, ".smf")` and the
+identity from `smf_unit_identity_bytes_v1(SRC, req.native_target, ...)` (SMF
+header hash and deps hand-set, since a real compile cannot run — below), wrote
+the row with `update_smf_manifest_entry`, and called `smf_cached_admit_path`:
+`target='' verdict=MISS` (a miss, not a refusal: the manifest-row gate and iface
+verdict pass). The same spec with `config.native_target =
+"x86_64-unknown-linux-gnu"` printed `ADMIT build/smf/...smf`, so the unit
+identity gate is the only blocker on the watcher path.
+
+Also: `watcher_daemon_start` has no caller anywhere in `src/` (only its
+definition in `src/app/watch/watcher_daemon.spl`), and it snapshots only `src/`,
+so no shipped entry point currently runs the watcher writer at all.
+
 ## Candidate fixes ruled out
 
 1. **Host triple in `watcher_config_default().native_target`.** It flows into

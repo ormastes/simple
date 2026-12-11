@@ -17,3 +17,19 @@ The compat loader had the same defect and now keys Locals by symbol-table index
 `test/01_unit/compiler/loader/compat_loader_local_reloc_target_spec.spl`, cases
 "... keyed by symbol index"). The lazy loader needs the same treatment; port
 those two duplicate-name cases to a lazy-loader spec first.
+
+## Compat loader: Local targets that still fail closed (not fixed)
+
+After the 2026-12-12 fix the compat loader maps referenced Local `Function` and
+`Data` symbols with `size > 0` in the module's single mapped Code section.
+Still refused (load error, never a wrong binding):
+
+- a Local target in another section (e.g. a separate data section): pulls a
+  second section in and trips "Relocation target section is ambiguous across
+  multiple Code sections";
+- a size-0 Local (e.g. a label) or a Local of any other type (`Type`, which is
+  what writer `Section` symbols decode to, `Trait`, `Constant`, ...):
+  "Unresolved symbol at index N";
+- a referenced Local sharing a Global/Weak symbol's name: refused, because the
+  reader's exported set (`_SmfReaderMemory/header_parser.spl`
+  `exported_symbols`) is name-keyed and silently drops one of the two.
