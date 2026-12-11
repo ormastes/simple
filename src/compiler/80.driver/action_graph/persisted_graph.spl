@@ -1,15 +1,10 @@
 use std.common.crypto.sha256.{sha256_text}
-use std.nogc_sync_mut.io.file_ops.{file_publish_noreplace_raw, file_exists}
-use std.io_runtime.{file_write_exact}
+use std.nogc_sync_mut.io.file_ops.{file_publish_noreplace_raw, file_exists, file_fsync}
+use std.io_runtime.{file_write_exact, file_delete, file_rename, dir_create_all, getpid}
 use compiler.driver.action_graph.build_action_v1.{BuildActionV1, build_action_digest_v1, build_action_pool_name_v1, build_action_pool_parse_v1, build_action_validate_v1}
 
 @unsafe(reason: "raw extern ABI; contract: the requested text, empty when unavailable", capabilities: [ffi])
 extern fn rt_file_read_regular_no_follow_bounded(path: text, max_bytes: i64) -> text?
-extern fn rt_file_rename(from_path: text, to_path: text) -> bool
-extern fn rt_file_delete(path: text) -> bool
-extern fn rt_file_fsync(path: text) -> bool
-extern fn rt_dir_create_all(path: text) -> bool
-extern fn rt_getpid() -> i64
 
 val BUILD_GRAPH_SCHEMA_V1: text = "simple-build-action-graph-v1"
 val BUILD_GRAPH_MAX_BYTES_V1: i64 = 64 * 1024 * 1024
@@ -134,7 +129,7 @@ fn persisted_graph_load_current_v1(root: text) -> Result<PersistedBuildGraphV1, 
 # Windows: FlushFileBuffers on a FILE_FLAG_BACKUP_SEMANTICS directory handle,
 # which rt_file_fsync opens. Returns false when the sync cannot be proven.
 fn persisted_graph_sync_dir_v1(path: text) -> bool:
-    file_exists(path) and rt_file_fsync(path)
+    file_exists(path) and file_fsync(path)
 
 fn persisted_graph_publish_v1(root: text, graph: PersistedBuildGraphV1) -> text:
     val encoded = persisted_graph_encode_v1(graph)
@@ -143,14 +138,14 @@ fn persisted_graph_publish_v1(root: text, graph: PersistedBuildGraphV1) -> text:
             graph.parent_generation.contains("\\") or
             graph.parent_generation.contains(".."):
         return "graph-invalid"
-    if not rt_dir_create_all("{root}/generations") or not rt_dir_create_all("{root}/claims"):
+    if not dir_create_all("{root}/generations") or not dir_create_all("{root}/claims"):
         return "storage-unavailable"
     # LOCKLESS publication (doc/05_design/compiler/scv/lockless_refresh.md).
     # Generation blobs are immutable and content-addressed; CURRENT is a tiny
     # pointer replaced by one atomic rename fenced by an exclusive per-parent
     # claim witness under `{root}/claims/from_{parent_key}.claim`.
     val stage_seq = persisted_graph_next_stage_seq_v1()
-    val stage_suffix = "{rt_getpid()}.{stage_seq}"
+    val stage_suffix = "{getpid()}.{stage_seq}"
     val generation_path = "{root}/generations/{graph.generation}.graph"
     val staged_path = "{generation_path}.tmp.{stage_suffix}"
     if file_exists(generation_path):
@@ -161,12 +156,12 @@ fn persisted_graph_publish_v1(root: text, graph: PersistedBuildGraphV1) -> text:
         # A previous attempt may have published the blob but failed to advance
         # CURRENT. Existing bytes alone do not prove pointer publication.
     else:
-        if not file_write_exact(staged_path, encoded) or not rt_file_fsync(staged_path):
-            rt_file_delete(staged_path)
+        if not file_write_exact(staged_path, encoded) or not file_fsync(staged_path):
+            file_delete(staged_path)
             return "generation-write-failed"
         val published = file_publish_noreplace_raw(staged_path, generation_path)
         if file_exists(staged_path):
-            rt_file_delete(staged_path)
+            file_delete(staged_path)
         if published != 1:
             # Lost the no-replace race: identical content is benign, anything
             # else under the same content-addressed name is a conflict.
@@ -178,16 +173,16 @@ fn persisted_graph_publish_v1(root: text, graph: PersistedBuildGraphV1) -> text:
     # attempt) must be durable BEFORE CURRENT may name it, else a crash can
     # keep CURRENT and lose the entry it points at.
     if not persisted_graph_sync_dir_v1("{root}/generations"):
-        rt_file_delete(staged_path)
+        file_delete(staged_path)
         return "generation-write-failed"
     val current_stage = "{root}/CURRENT.tmp.{stage_suffix}"
-    if not file_write_exact(current_stage, graph.generation) or not rt_file_fsync(current_stage):
-        rt_file_delete(current_stage)
+    if not file_write_exact(current_stage, graph.generation) or not file_fsync(current_stage):
+        file_delete(current_stage)
         return "current-write-failed"
     val current_before = unsafe(capabilities: [ffi]):
         rt_file_read_regular_no_follow_bounded("{root}/CURRENT", 256) ?? ""
     if current_before != graph.parent_generation:
-        rt_file_delete(current_stage)
+        file_delete(current_stage)
         if current_before == graph.generation:
             # A prior attempt may have renamed CURRENT but failed the root sync;
             # never report ok without making that rename durable.
@@ -201,36 +196,36 @@ fn persisted_graph_publish_v1(root: text, graph: PersistedBuildGraphV1) -> text:
     val parent_key = if graph.parent_generation == "": "root_init" else: graph.parent_generation
     val claim_path = "{root}/claims/from_{parent_key}.claim"
     val claim_stage = "{claim_path}.tmp.{stage_suffix}"
-    if not file_write_exact(claim_stage, graph.generation) or not rt_file_fsync(claim_stage):
-        rt_file_delete(claim_stage)
-        rt_file_delete(current_stage)
+    if not file_write_exact(claim_stage, graph.generation) or not file_fsync(claim_stage):
+        file_delete(claim_stage)
+        file_delete(current_stage)
         return "current-write-failed"
     val claimed = file_publish_noreplace_raw(claim_stage, claim_path)
     if file_exists(claim_stage):
-        rt_file_delete(claim_stage)
+        file_delete(claim_stage)
     if claimed != 1:
         val existing_claim = unsafe(capabilities: [ffi]):
             rt_file_read_regular_no_follow_bounded(claim_path, 256)
         if existing_claim.is_none():
-            rt_file_delete(current_stage)
+            file_delete(current_stage)
             return "current-write-failed"
         if existing_claim! != graph.generation:
-            rt_file_delete(current_stage)
+            file_delete(current_stage)
             return "parent-generation-changed"
     if not persisted_graph_sync_dir_v1("{root}/claims"):
-        rt_file_delete(current_stage)
+        file_delete(current_stage)
         return "current-write-failed"
     val current = unsafe(capabilities: [ffi]):
         rt_file_read_regular_no_follow_bounded("{root}/CURRENT", 256) ?? ""
     if current != graph.parent_generation:
-        rt_file_delete(current_stage)
+        file_delete(current_stage)
         if current == graph.generation:
             if not persisted_graph_sync_dir_v1(root):
                 return "current-write-failed"
             return "ok"
         return "parent-generation-changed"
-    if not rt_file_rename(current_stage, "{root}/CURRENT") or not persisted_graph_sync_dir_v1(root):
-        rt_file_delete(current_stage)
+    if not file_rename(current_stage, "{root}/CURRENT") or not persisted_graph_sync_dir_v1(root):
+        file_delete(current_stage)
         return "current-write-failed"
     "ok"
 

@@ -10,7 +10,7 @@ use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pa
     transient_session_heap_live_v1}
 @allow(star_import) # reason: public compatibility facade over the pure inventory core
 export use compiler.driver.scv.compile_source_inventory_core.*
-use std.io_runtime.{dir_list_or_empty}
+use std.io_runtime.{dir_list_or_empty, file_delete, dir_create_all, getpid}
 use std.nogc_sync_mut.sffi.fs.{file_create_excl}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_publish_noreplace_raw, file_modified_time, file_exists}
 use std.nogc_sync_mut.io.stderr_ops.{stderr_write}
@@ -27,14 +27,10 @@ use compiler.driver.scv.compile_cost_v1.{
     scv_admission_telemetry_record_retry_v1, scv_admission_telemetry_record_decoded_rows_v1
 }
 
-extern fn rt_getpid() -> i64
-
-extern fn rt_file_delete(path: text) -> bool
 extern fn rt_file_is_regular_no_follow(path: text) -> bool
 @unsafe(reason: "Event-maintained canonical source inventory for compile-owned SCV snapshots.; contract: the requested text, empty when unavailable", capabilities: [ffi])
 extern fn rt_file_read_regular_no_follow_bounded(path: text, max_bytes: i64) -> text?
 extern fn rt_file_size(path: text) -> i64
-extern fn rt_dir_create_all(path: text) -> bool
 
 pub fn compile_source_inventory_apply_and_publish_v1(
     cache_root: text, events: [CompileSourceEventV1],
@@ -817,7 +813,7 @@ fn compile_source_inventory_publish_owned_v1(
                 "untracked_examples_tooling_digest={untracked_examples_tooling_digest}")
         pointer_content = cursor_rows_text.join("\n")
     val root = compile_source_inventory_storage_v1(cache_root)
-    if not rt_dir_create_all("{root}/generations"):
+    if not dir_create_all("{root}/generations"):
         return ("", "publish-storage-mkdir-failed")
     # LOCKLESS publication (doc/05_design/compiler/scv/lockless_refresh.md).
     # Generation blobs are immutable and content-addressed; CURRENT is a small
@@ -919,13 +915,13 @@ fn compile_source_inventory_publish_blob_v1(final_path: text, content: text) -> 
         if modified > 0 and time_now_unix_micros() / 1000000 - modified > COMPILE_SOURCE_INVENTORY_REUSE_TOUCH_S:
             val _touched = file_atomic_write(final_path, content)
         return true
-    val staged = "{final_path}.tmp.{rt_getpid()}.{time_now_unix_micros()}"
-    rt_file_delete(staged)
+    val staged = "{final_path}.tmp.{getpid()}.{time_now_unix_micros()}"
+    file_delete(staged)
     if not file_create_excl(staged, content):
         return false
     val published = file_publish_noreplace_raw(staged, final_path)
     if file_exists(staged):
-        rt_file_delete(staged)
+        file_delete(staged)
     if published == 1:
         return true
     val raced = compile_source_inventory_read_text_v1(final_path)
@@ -964,7 +960,7 @@ fn compile_source_inventory_gc_generations_v1(cache_root: text, min_age_s: i64) 
         val recheck = file_modified_time(path)
         if recheck <= 0 or now - recheck < min_age_s:
             continue
-        if rt_file_delete(path):
+        if file_delete(path):
             removed = removed + 1
     removed
 
@@ -1062,7 +1058,7 @@ fn compile_source_inventory_prune_generations_v1(
         val recheck_mtime = file_modified_time(paths[oldest])
         if recheck_mtime <= 0 or (min_age_s > 0 and now - recheck_mtime < min_age_s):
             continue
-        if rt_file_delete(paths[oldest]):
+        if file_delete(paths[oldest]):
             removed = removed + 1
     removed
 
@@ -1376,14 +1372,14 @@ fn compile_source_inventory_recover_v1(cache_root: text) -> i64:
         if name.starts_with("CURRENT.tmp."):
             val owner = name.substring(12).split(".")[0].to_i64() ?? -1
             if owner > 0 and not process_is_running(owner) and
-                    rt_file_delete("{root}/{name}"):
+                    file_delete("{root}/{name}"):
                 removed = removed + 1
     for name in dir_list_or_empty("{root}/generations"):
         if name.contains(".inventory.tmp."):
             val parts = name.split(".tmp.")
             val owner = if parts.len() == 2: parts[1].split(".")[0].to_i64() ?? -1 else: -1
             if owner > 0 and not process_is_running(owner) and
-                    rt_file_delete("{root}/generations/{name}"):
+                    file_delete("{root}/generations/{name}"):
                 removed = removed + 1
     removed
 
