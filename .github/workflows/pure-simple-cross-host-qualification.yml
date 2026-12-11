@@ -542,9 +542,21 @@ jobs:
         run: |
           set -eu
           SIMPLE_BIN=""
+          SIMPLE_RUN_SUPPORTED=0
+          select_simple_candidate() {
+            candidate="$1"
+            [ -x "$candidate" ] || return 1
+            if "$candidate" test --help >/dev/null 2>&1; then
+              SIMPLE_BIN="$candidate"
+              if "$candidate" run --help >/dev/null 2>&1; then
+                SIMPLE_RUN_SUPPORTED=1
+              fi
+              return 0
+            fi
+            return 1
+          }
           for cand in bin/simple src/compiler_rust/target/bootstrap/simple; do
-            if [ -x "$cand" ]; then
-              SIMPLE_BIN="$cand"
+            if select_simple_candidate "$cand"; then
               break
             fi
           done
@@ -559,11 +571,17 @@ jobs:
               if [ -n "$asset" ]; then
                 if gh release download "$tag" -R "$GITHUB_REPOSITORY" --pattern "$asset" -D "$dl_dir/dl" >/dev/null 2>&1; then
                   tar -xzf "$dl_dir/dl/$asset" -C "$dl_dir/ext" || continue
-                  cand=$(find "$dl_dir/ext" \( -path '*/bin/simple-runtime' -o -path '*/bin/simple' \) -type f | head -n 1 || true)
-                  if [ -n "$cand" ]; then
+                  cand_list="$dl_dir/ext/candidates.txt"
+                  find "$dl_dir/ext" \( -path '*/bin/simple-runtime' -o -path '*/bin/simple' \) -type f > "$cand_list" || true
+                  while IFS= read -r cand; do
+                    [ -n "$cand" ] || continue
                     chmod +x "$cand"
-                    SIMPLE_BIN="$cand"
-                    echo "Using RC SPK binary from $tag ($asset): $SIMPLE_BIN"
+                    if select_simple_candidate "$cand"; then
+                      echo "Using test-capable RC SPK binary from $tag ($asset): $SIMPLE_BIN (run_supported=$SIMPLE_RUN_SUPPORTED)"
+                      break
+                    fi
+                  done < "$cand_list"
+                  if [ -n "$SIMPLE_BIN" ]; then
                     break
                   fi
                 fi
@@ -582,7 +600,7 @@ jobs:
                 printf '%s\n' "$spec_output"
                 return 0
               fi
-              if [ "$spec_output" = "error: unknown command 'test'" ]; then
+              if [ "$SIMPLE_RUN_SUPPORTED" -eq 1 ] && [ "$spec_output" = "error: unknown command 'test'" ]; then
                 printf '%s\n' "$spec_output"
                 "$SIMPLE_BIN" run src/app/test_runner_new/main.spl "$spec"
                 return $?
@@ -670,7 +688,7 @@ jobs:
               test/03_system/runtime/pure_simple_dual_effect_and_perf_gate_spec.spl \
               test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl
           else
-            echo "FAIL: required Simple compiler/evidence missing: no local binary or published RC SPK matched ${{ matrix.spk_pattern }} for ${{ matrix.target_triple }}" >&2
+            echo "FAIL: unsupported-compiler: no local or extracted SPK candidate supports 'test --help' for ${{ matrix.target_triple }}; cannot run SPipe evidence" >&2
             exit 1
           fi
 
