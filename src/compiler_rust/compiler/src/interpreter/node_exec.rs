@@ -79,6 +79,13 @@ pub(crate) fn coerce_to_declared_type(value: Value, ty: Option<&Type>) -> Value 
             Value::Int(i) => Value::Float32(i as f32),
             other => other,
         },
+        // A `:symbol` bound into a `text` slot becomes its bare text (the same
+        // spelling `.to_text()` produces), so `method_missing(name: text, ...)`
+        // interpolates `name` without a leading `:`.
+        Some(Type::Simple(name)) if name == "text" && matches!(value, Value::Symbol(_)) => match value {
+            Value::Symbol(s) => Value::text(s),
+            other => other,
+        },
         Some(Type::Simple(name)) if matches!(name.as_str(), "i8" | "i16" | "i32" | "i64") => {
             coerce_to_declared_signed(value, name)
         }

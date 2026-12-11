@@ -131,3 +131,136 @@ main = obj1.get() + obj2.get()
     // 10 + 20 = 30
     assert_eq!(result.unwrap(), 30, "Context should isolate scopes");
 }
+
+#[test]
+fn test_context_class_instance_mutates_fields_and_reads_self() {
+    let source = r#"
+class CounterContext:
+    count: i64
+
+    me add(n: i64):
+        self.count = self.count + n
+
+    fn current(self) -> i64:
+        return self.count
+
+var ctx = CounterContext(count: 0)
+var seen = 0
+context ctx:
+    add(2)
+    add(3)
+    seen = current()
+main = ctx.count * 10 + seen
+"#;
+
+    assert_eq!(
+        parse_and_eval(source).unwrap(),
+        55,
+        "ClassInstance context should persist me-mutations and bind self for field reads"
+    );
+}
+
+#[test]
+fn test_class_instance_method_missing_receives_name_and_args() {
+    let source = r#"
+class EchoProxy:
+    tag: text
+
+    fn method_missing(name: text, args: [text]) -> text:
+        "handled:{name}:{args.len()}"
+
+    fn real() -> text:
+        "real:{self.tag}"
+
+val proxy = EchoProxy(tag: "p")
+var failures = 0
+if proxy.lookup_user() != "handled:lookup_user:0":
+    failures = failures + 1
+if proxy.greet("Bob", "Ann") != "handled:greet:2":
+    failures = failures + 2
+if proxy.real() != "real:p":
+    failures = failures + 4
+main = failures
+"#;
+
+    assert_eq!(
+        parse_and_eval(source).unwrap(),
+        0,
+        "ClassInstance method_missing should receive the method name and forwarded arguments"
+    );
+}
+
+#[test]
+fn test_class_instance_method_missing_with_block_param_receives_nil() {
+    let source = r#"
+class Flexible:
+    fn method_missing(self, name, args, block):
+        if block == nil:
+            return 42
+        return 0
+
+val f = Flexible {}
+var got = 0
+if f.anything() == 42:
+    got = 1
+main = got
+"#;
+
+    assert_eq!(
+        parse_and_eval(source).unwrap(),
+        1,
+        "Four-parameter method_missing(self, name, args, block) should still receive block = nil"
+    );
+}
+
+#[test]
+fn test_context_class_instance_dispatches_method_missing() {
+    let source = r#"
+class EchoProxy:
+    tag: text
+
+    fn method_missing(name: text, args: [text]) -> text:
+        "handled:{name}:{args.len()}"
+
+val proxy = EchoProxy(tag: "p")
+var out = ""
+context proxy:
+    out = greet("Ann")
+var rc = 0
+if out != "handled:greet:1":
+    rc = 1
+main = rc
+"#;
+
+    assert_eq!(
+        parse_and_eval(source).unwrap(),
+        0,
+        "context block on a ClassInstance should dispatch undefined methods through method_missing"
+    );
+}
+
+#[test]
+fn test_context_value_struct_persists_mutations() {
+    let source = r#"
+struct ValCounter:
+    count: i64
+
+impl ValCounter:
+    me add(n: i64):
+        self.count = self.count + n
+
+fn run() -> i64:
+    var c = ValCounter(count: 1)
+    context c:
+        add(4)
+    c.count
+
+main = run()
+"#;
+
+    assert_eq!(
+        parse_and_eval(source).unwrap(),
+        5,
+        "Value-struct (Value::Object) context should still write updated self back to the binding"
+    );
+}

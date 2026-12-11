@@ -1203,3 +1203,45 @@ fn text_to_bytes_returns_i64_array() {
     let body = format!("{:?}", f.body);
     assert!(body.contains("to_bytes"), "expected to_bytes call, got {body}");
 }
+
+#[test]
+fn array_any_all_untyped_lambda_param_infers_receiver_struct_element() {
+    let decl = "struct Decl:\n    name: text\n    sources: [text]\n\n";
+    for (fname, expr) in [
+        ("probe_any", "decls.any(\\d: d.sources.len() > 0)"),
+        ("probe_all", "decls.all(\\d: d.name.len() > 0)"),
+        ("probe_placeholder", "decls.any(_.sources.len() > 0)"),
+    ] {
+        let source = format!("{decl}fn {fname}(decls: [Decl]) -> bool:\n    {expr}\n");
+        let module = parse_and_lower(&source).unwrap_or_else(|e| panic!("{fname} must lower: {e}"));
+        let f = module.functions.iter().find(|f| f.name == fname).unwrap();
+        let HirStmt::Expr(result) = f.body.last().unwrap() else {
+            panic!("{fname}: expected tail expr")
+        };
+        assert_eq!(result.ty, TypeId::BOOL, "{fname}");
+        let HirExprKind::MethodCall { args, .. } = &result.kind else {
+            panic!("{fname}: expected MethodCall, got {:?}", result.kind)
+        };
+        let Some(HirType::Function { params, ret }) = module.types.get(args[0].ty) else {
+            panic!("{fname}: callback must be a function, got {:?}", module.types.get(args[0].ty))
+        };
+        let decl_ty = module.types.lookup("Decl").unwrap();
+        assert_eq!(params.as_slice(), &[decl_ty], "{fname}: lambda param must infer Decl");
+        assert_eq!(*ret, TypeId::BOOL, "{fname}");
+    }
+}
+
+#[test]
+fn dict_index_then_struct_field_resolves_value_type() {
+    let source = concat!(
+        "struct Decl:\n    name: text\n    sources: [text]\n\n",
+        "fn probe(by_name: Dict<text, Decl>, name: text) -> i64:\n",
+        "    by_name[name].sources.len()\n",
+    );
+    let module = parse_and_lower(source).expect("dict index then struct field must lower");
+    let f = module.functions.iter().find(|f| f.name == "probe").unwrap();
+    let HirStmt::Expr(result) = f.body.last().unwrap() else {
+        panic!("expected tail expr")
+    };
+    assert_eq!(result.ty, TypeId::I64);
+}

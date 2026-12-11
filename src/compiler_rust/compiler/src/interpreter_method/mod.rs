@@ -24,7 +24,7 @@ use std::sync::Arc;
 /// arms of `call_method` so `self.callback(x)` behaves the same on a struct
 /// and a class. `Ok(None)` when the field holds no callable shape.
 #[allow(clippy::too_many_arguments)] // reason: mirrors the dispatcher it is split out of
-fn call_callable_field(
+pub(crate) fn call_callable_field(
     field_value: &Value,
     args: &[Argument],
     env: &mut Env,
@@ -1827,6 +1827,20 @@ pub(crate) fn evaluate_method_call(
                 {
                     return Ok(result);
                 }
+            }
+            // Try method_missing hook before falling through to UFCS / unknown-method.
+            if let Some(result) = try_method_missing(
+                method,
+                args,
+                &class_name,
+                &self_fields,
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )? {
+                return Ok(result);
             }
             // Not found — fall through to the shared error/UFCS path below.
         }

@@ -360,7 +360,7 @@ fn try_dunder_unaryop(
 /// (interp_u64_above_i64_max_signed_compare_and_print_2026-11-03). Compare
 /// the bit patterns for exactly that shape, as the compiled lanes do; every
 /// other pair keeps `Value` equality.
-fn uint64_word_eq(left: &Value, right: &Value) -> Option<bool> {
+pub(crate) fn uint64_word_eq(left: &Value, right: &Value) -> Option<bool> {
     match (left, right) {
         (Value::UInt { value, width: 64 }, Value::Int(i)) | (Value::Int(i), Value::UInt { value, width: 64 })
             if *i < 0 =>
@@ -369,6 +369,20 @@ fn uint64_word_eq(left: &Value, right: &Value) -> Option<bool> {
         }
         _ => None,
     }
+}
+
+/// Mixed int/float `==` / `!=` promotes numerically exactly like `<` / `<=` /
+/// `>` / `>=` (`float_kind` + `as_float`, widening `f32` exactly to `f64`), so
+/// `Int(-5) == Float(-5.0)` and `UInt(1 << 63) == Float(9223372036854775808.0)`
+/// hold. Returns `None` unless at least one side is a float and BOTH sides are
+/// numeric scalars (`Int`, `UInt`, `Float`, `Float32`); bool/text/option
+/// equality is left to `Value` equality.
+pub(crate) fn numeric_float_equality(left: &Value, right: &Value) -> Option<bool> {
+    let is_numeric = |v: &Value| matches!(v, Value::Int(_) | Value::UInt { .. } | Value::Float(_) | Value::Float32(_));
+    if !is_numeric(left) || !is_numeric(right) || float_kind(left, right).is_none() {
+        return None;
+    }
+    Some(left.as_float().ok()? == right.as_float().ok()?)
 }
 
 /// Ordering for comparisons where at least one side is an UNSIGNED integer
@@ -1314,9 +1328,7 @@ pub(super) fn eval_op_expr(
                         // nil/`Option::None` check above bridges absence.
                         // Unwrapping only here (not before `__eq__`) keeps a
                         // user enum's operator overload seeing the enum itself.
-                        Ok(Value::Bool(
-                            left_val.unwrap_option_payload() == right_val.unwrap_option_payload(),
-                        ))
+                        Ok(Value::Bool(left_val.nullable_eq(&right_val)))
                     }
                 }
                 BinOp::NotEq => {
@@ -1338,9 +1350,7 @@ pub(super) fn eval_op_expr(
                         result
                     } else {
                         // See BinOp::Eq above: also bridge Some(payload) vs payload.
-                        Ok(Value::Bool(
-                            left_val.unwrap_option_payload() != right_val.unwrap_option_payload(),
-                        ))
+                        Ok(Value::Bool(!left_val.nullable_eq(&right_val)))
                     }
                 }
                 // NOTE: `unsigned_ordering` (defined below) must be consulted

@@ -23,21 +23,42 @@ impl Lowerer {
     ///
     /// Creates a tuple type from the types of all elements.
     pub(super) fn lower_tuple(&mut self, exprs: &[Expr], ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
-        let mut hir_exprs = Vec::new();
-        let mut types = Vec::new();
-        for e in exprs {
-            let hir = self.lower_expr(e, ctx)?;
-            // A lambda element is function-typed (todo 1109/1110).
-            types.push(hir.ty);
-            hir_exprs.push(hir);
-        }
+        let saved_target = self.expected_target_type.take();
+        let elem_targets = saved_target.and_then(|ty| match self.module.types.get(ty) {
+            Some(HirType::Tuple(ts)) if ts.len() == exprs.len() => Some(ts.clone()),
+            _ => None,
+        });
 
-        let tuple_ty = self.module.types.register(HirType::Tuple(types));
+        let result = (|| -> LowerResult<HirExpr> {
+            let mut hir_exprs = Vec::with_capacity(exprs.len());
+            let mut types = Vec::with_capacity(exprs.len());
+            for (i, e) in exprs.iter().enumerate() {
+                let elem_target = elem_targets
+                    .as_ref()
+                    .map(|ts| ts[i])
+                    .filter(|t| *t != TypeId::ANY && *t != TypeId::VOID);
+                self.expected_target_type = elem_target;
+                let hir = self.lower_expr(e, ctx)?;
+                let hir = match elem_target {
+                    Some(slot) => self.narrowed_value_for_slot(hir, slot, ctx),
+                    None => hir,
+                };
+                // A lambda element is function-typed (todo 1109/1110).
+                types.push(hir.ty);
+                hir_exprs.push(hir);
+            }
+            self.expected_target_type = None;
 
-        Ok(HirExpr {
-            kind: HirExprKind::Tuple(hir_exprs),
-            ty: tuple_ty,
-        })
+            let tuple_ty = self.module.types.register(HirType::Tuple(types));
+
+            Ok(HirExpr {
+                kind: HirExprKind::Tuple(hir_exprs),
+                ty: tuple_ty,
+            })
+        })();
+
+        self.expected_target_type = saved_target;
+        result
     }
 
     /// Lower a labeled tuple literal to HIR.

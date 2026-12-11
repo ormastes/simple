@@ -316,6 +316,140 @@ fn retype_empty_array_branch(branch: &mut HirExpr, empty_ty: TypeId, slice_ty: T
     }
 }
 
+/// Inside a tuple arm `(1, [], "...")`, an untyped `[]` defaulted to `[i32; 0]`
+/// even when the sibling arm's tuple holds `[text]` / `[u8]` / `[Struct]` at the
+/// same position. Walk matching tuple positions (through do-blocks and nested
+/// `if`s) and retype only genuinely empty `[]` leaves from the concrete sibling
+/// element type; `[x; 0]` repeats and populated arrays are left untouched.
+/// Returns the joined tuple type (with slice types at retyped positions).
+fn retype_tuple_arm_empty_arrays(
+    lowerer: &mut Lowerer,
+    weak: &mut HirExpr,
+    weak_ast: &Expr,
+    sibling: &HirExpr,
+) -> Option<TypeId> {
+    if ast_expr_tail_is_array_repeat(weak_ast) {
+        return None;
+    }
+    match (&mut weak.kind, weak_ast) {
+        (HirExprKind::Tuple(w_items), Expr::Tuple(w_asts)) => {
+            let HirExprKind::Tuple(s_items) = &sibling.kind else {
+                return None;
+            };
+            if w_items.len() != w_asts.len() || w_items.len() != s_items.len() {
+                return None;
+            }
+            let mut changed = false;
+            let mut weak_types = Vec::with_capacity(w_items.len());
+            let mut joined_types = Vec::with_capacity(w_items.len());
+            for ((w, wa), s) in w_items.iter_mut().zip(w_asts.iter()).zip(s_items.iter()) {
+                if let Some(slice_ty) = retype_empty_array_against_type(lowerer, w, wa, s.ty) {
+                    changed = true;
+                    joined_types.push(slice_ty);
+                } else {
+                    joined_types.push(w.ty);
+                }
+                weak_types.push(w.ty);
+            }
+            if changed {
+                weak.ty = lowerer.module.types.register(HirType::Tuple(weak_types));
+                Some(lowerer.module.types.register(HirType::Tuple(joined_types)))
+            } else {
+                None
+            }
+        }
+        (HirExprKind::Block(stmts), Expr::DoBlock(ast_stmts)) => {
+            if let (Some(HirStmt::Expr(tail)), Some(ast::Node::Expression(ast_tail))) =
+                (stmts.last_mut(), ast_stmts.last())
+            {
+                let joined = retype_tuple_arm_empty_arrays(lowerer, tail, ast_tail, sibling);
+                if joined.is_some() {
+                    weak.ty = tail.ty;
+                }
+                joined
+            } else {
+                None
+            }
+        }
+        (
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            },
+            Expr::If {
+                then_branch: w_then,
+                else_branch: Some(w_else),
+                ..
+            },
+        ) => {
+            let then_joined = retype_tuple_arm_empty_arrays(lowerer, then_branch, w_then, sibling);
+            let else_joined = retype_tuple_arm_empty_arrays(lowerer, else_branch, w_else, sibling);
+            let joined = then_joined.or(else_joined)?;
+            weak.ty = joined;
+            Some(joined)
+        }
+        _ => None,
+    }
+}
+
+fn retype_empty_array_against_type(
+    lowerer: &mut Lowerer,
+    hir: &mut HirExpr,
+    ast_expr: &Expr,
+    target_ty: TypeId,
+) -> Option<TypeId> {
+    if ast_expr_tail_is_array_repeat(ast_expr) {
+        return None;
+    }
+    let element = match lowerer.module.types.get(target_ty) {
+        Some(HirType::Array { element, .. }) if *element != TypeId::VOID => *element,
+        _ => return None,
+    };
+    let slice_ty = lowerer.module.types.register(HirType::Array { element, size: None });
+    match (&mut hir.kind, ast_expr) {
+        (HirExprKind::Array(items), Expr::Array(ast_items)) if items.is_empty() && ast_items.is_empty() => {
+            hir.ty = lowerer.module.types.register(HirType::Array { element, size: Some(0) });
+            Some(slice_ty)
+        }
+        (HirExprKind::Block(stmts), Expr::DoBlock(ast_stmts)) => {
+            if let (Some(HirStmt::Expr(tail)), Some(ast::Node::Expression(ast_tail))) =
+                (stmts.last_mut(), ast_stmts.last())
+            {
+                let joined = retype_empty_array_against_type(lowerer, tail, ast_tail, target_ty);
+                if joined.is_some() {
+                    hir.ty = tail.ty;
+                }
+                joined
+            } else {
+                None
+            }
+        }
+        (
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            },
+            Expr::If {
+                then_branch: w_then,
+                else_branch: Some(w_else),
+                ..
+            },
+        ) => {
+            let then_joined = retype_empty_array_against_type(lowerer, then_branch, w_then, target_ty);
+            let else_joined = retype_empty_array_against_type(lowerer, else_branch, w_else, target_ty);
+            if then_joined.is_some() || else_joined.is_some() {
+                hir.ty = slice_ty;
+                Some(slice_ty)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Text of the runtime "no arm matched" panic. JIT/native code carries no
 /// source path at this point, so the location is the
 /// line of the match (statement) or of its first arm (expression).
@@ -1310,9 +1444,14 @@ impl Lowerer {
             return self.lower_if_let_expr(pattern, condition, then_branch, else_branch, ctx);
         }
         let cond_hir = Box::new(self.lower_condition(condition, ctx)?);
-        let mut then_hir = Box::new(self.lower_expr(then_branch, ctx)?);
+        let saved_target = self.expected_target_type.take();
+        let then_result = self.lower_expr(then_branch, ctx);
+        self.expected_target_type = saved_target;
+        let mut then_hir = Box::new(then_result?);
         let mut else_hir = if let Some(eb) = else_branch {
-            Some(Box::new(self.lower_expr(eb, ctx)?))
+            let else_result = self.lower_expr(eb, ctx);
+            self.expected_target_type = saved_target;
+            Some(Box::new(else_result?))
         } else {
             None
         };
@@ -1365,6 +1504,14 @@ impl Lowerer {
                         retype_empty_array_branch(other, empty_ty, slice_ty);
                     }
                     ty = slice_ty;
+                }
+            }
+            if let Some(joined) = retype_tuple_arm_empty_arrays(self, &mut then_hir, then_branch, other) {
+                ty = joined;
+            }
+            if let Some(eb) = else_branch {
+                if let Some(joined) = retype_tuple_arm_empty_arrays(self, other, eb, &then_hir) {
+                    ty = joined;
                 }
             }
         }
@@ -1538,7 +1685,7 @@ impl Lowerer {
                     self.resolve_type(t).unwrap_or(TypeId::I64)
                 } else if let Some(inferred) = inferred_param_types.get(index).copied() {
                     // An expected fn/callee param type IS available at this
-                    // call site (e.g. `array_sort_by`, `.map`/`.filter`) —
+                    // call site (e.g. `array_sort_by`, `.map`/`.filter`/`.any`/`.all`) —
                     // always prefer it, for placeholder params exactly as for
                     // a named unannotated one.
                     inferred
