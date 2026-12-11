@@ -146,6 +146,9 @@ pub struct ParserState:
     par_fixed_array_size: i64
     par_diagnostics_suppressed: bool
     par_diagnostic_emit_count: i64
+    # par_warnings index of the current file's first warning; parse_module_file appends
+    # @allow(primitive_api) files whose positions restart at 1:1 (parser_warn_bracket_generic).
+    par_warnings_file_start: i64
     par_kind_slot: [i64]
     par_text_slot: [text]
     par_line_slot: [i64]
@@ -165,6 +168,7 @@ fn parser_state_fresh() -> ParserState:
         par_fixed_array_size: -1,
         par_diagnostics_suppressed: false,
         par_diagnostic_emit_count: 0,
+        par_warnings_file_start: 0,
         par_kind_slot: [0],
         par_text_slot: [""],
         par_line_slot: [0],
@@ -430,6 +434,7 @@ fn parser_init_with_path(source: text, path: text):
     par_state.par_errors = []
     par_state.par_error_records = []
     par_state.par_warnings = []
+    par_state.par_warnings_file_start = 0
     par_state.par_struct_names = []
     if par_state.par_kind_slot == nil:
         par_state.par_kind_slot = [0]
@@ -709,15 +714,21 @@ pub fn parser_warn(msg: text):
 # Rust seed's text (parser_helpers.rs / parser_types.rs). `what` is "generic
 # parameters" for a declaration list, "type parameters" for type arguments;
 # `name` is the applied type ("" for a declaration list). A position is
-# reported once: a lexer snapshot that re-reads the same tokens (the impl
-# header's trait re-read) does not repeat it.
+# reported once, keyed on line:col (not the text): the impl header re-reads its
+# trait as `a.Conv` where the first read named it `Conv`.
 pub fn parser_warn_bracket_generic(what: text, name: text):
     val hint = if name == "": "Use angle brackets <...> instead of [...]" else: "Use angle brackets: " + name + "<...> instead of " + name + "[...]"
     val msg = "Deprecated syntax for " + what + ". " + hint + ". Run `simple migrate --fix-generics` to automatically update your code"
-    val full = "line " + int_to_str(par_line_get()) + ":" + int_to_str(par_col_get()) + ": " + msg
-    for seen in parser_warnings_get():
-        if seen == full:
+    val at = "line " + int_to_str(par_line_get()) + ":" + int_to_str(par_col_get()) + ": Deprecated syntax for "
+    # Scan only this file's warnings: parse_module_file appends a file whose
+    # positions restart at 1:1, so an earlier file's warning at the same
+    # line:col must not suppress this one.
+    val ws = parser_warnings_get()
+    var i = par_state.par_warnings_file_start
+    while i < ws.len():
+        if ws[i].starts_with(at):
             return
+        i = i + 1
     parser_warn(msg)
 
 fn parser_path_is_script(path: text) -> bool:
@@ -752,6 +763,7 @@ fn parser_warnings_clear():
             par_state.par_warnings = []
         else:
             par_state.par_warnings.clear()
+        par_state.par_warnings_file_start = 0
 
 # ===== Skip Newlines =====
 
@@ -1560,6 +1572,7 @@ fn parse_module_file(source: text, path: text):
         par_state.par_error_records = []
     if par_state.par_warnings == nil:
         par_state.par_warnings = []
+    par_state.par_warnings_file_start = par_state.par_warnings.len()
     if par_state.par_struct_names == nil:
         par_state.par_struct_names = []
     par_state.par_had_error = false
@@ -1704,6 +1717,7 @@ pub fn flat_parser_state_dump() -> text:
     parts = parts.push(flat_pool_enc_text(par_state.par_struct_names))
     parts = parts.push(flat_pool_enc_text(par_state.par_text_slot))
     parts = parts.push(flat_pool_enc_text(par_state.par_warnings))
+    parts = parts.push(flat_pool_enc_scalar_i64(par_state.par_warnings_file_start))
     parts.join("")
 
 # Returns false when the blob ran short or was malformed; the caller must
@@ -1727,6 +1741,7 @@ pub fn flat_parser_state_restore(r: FlatPoolReader) -> bool:
     par_state.par_struct_names = flat_pool_dec_text(r)
     par_state.par_text_slot = flat_pool_dec_text(r)
     par_state.par_warnings = flat_pool_dec_text(r)
+    par_state.par_warnings_file_start = flat_pool_dec_scalar_i64(r)
     r.ok
 
 export flat_parser_state_dump, flat_parser_state_restore
