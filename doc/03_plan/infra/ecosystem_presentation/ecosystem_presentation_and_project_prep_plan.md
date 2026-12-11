@@ -36,10 +36,10 @@ below is written against the corrected fact; do not re-derive from the drafts.
 
 | ID | Deliverable | Exit evidence |
 |---|---|---|
-| D1 | Professional front door: root README (SDK quick start + one tested command + group index; the dated 2026-02-14 badge at `README.md:4` moved into a verification section), Simply catalog groups (Language & SDK, Dev Tools, Systems & Hardware, Applications, Libraries & Examples), Browser page owning Ego (service/headless mode) | Links checked, status matches evidence, no claim without receipt |
+| D1 | Professional front door: root README (SDK quick start + one tested command + group index; the dated 2026-02-14 badge at `README.md:4` moved into a verification section), Simply catalog groups (Language & SDK, Dev Tools, Systems & Hardware, Applications, Libraries & Examples), Browser page describing its service layer (`src/app/browser/service`) | Links checked, status matches evidence, no claim without receipt |
 | D2 | `simple spm create` / `new` / `init`: meaningful lib/app templates (lib exports a real function + separate consumer fixture; generated spec fails on mutation), surface discarded write/mkdir results, **new** read-only `spm doctor` env report, **new** `spm adopt` preview/apply (idempotent: second apply = empty change list) | Black-box spec against installed CLI in a clean external dir: create -> test pass -> mutant fail -> restore pass; paths with spaces; POSIX + Windows launchers |
 | D3 | Extraction **preparation** per candidate (below): `PROJECT.md` manifest (canonical identity, owner, license, import/ABI names, callers by path, build/test commands, baseline incl. known failures, intended integration mode), consumer fixture outside the subtree, `.gitmodules` vs `git ls-tree` reconciliation report | Parent build unchanged; standalone-style run of the subtree from an external dir recorded; no tree-mode or `.gitmodules` change |
-| D4 | Gallery capture receipts (IDE, SimpleOS desktop, Browser chrome, Ego textual session) via SSpec/semantic UI adapter with full provenance (commit, SDK, platform, renderer, theme/icon rev, digest) | Real captures only; GUI vs terminal receipts kept distinct |
+| D4 | Gallery capture receipts (IDE, SimpleOS desktop, Browser chrome) via SSpec/semantic UI adapter with full provenance (commit, SDK, platform, renderer, theme/icon rev, digest) | Real captures only; GUI vs terminal receipts kept distinct |
 | D5 | LLM acceptance harness: fresh-agent trial (discover -> change -> test -> seeded failure repair), >=3 runs/model before any cross-model claim | Recorded model, revisions, commands, exit codes, test counts, invented APIs |
 
 ## Extraction candidates (prepare only)
@@ -51,7 +51,7 @@ below is written against the corrected fact; do not re-derive from the drafts.
 | Restaurant app | `examples/06_io/restaurant_webapp` | `040000` in-tree (listed in `.gitmodules`) | App pilot: PROJECT.md, path-reference census, run one task from external dir |
 | Payment library | `src/lib/nogc_async_mut/payment` | `040000` in-tree (listed in `.gitmodules`) | Lib pilot: PROJECT.md, external consumer import, baseline failing specs |
 | ERP | `examples/12_business/simple_erp` | `040000` in-tree (NOT in `.gitmodules`) | Reconciliation report only; standalone numbers must be sourced or dropped |
-| Browser + Ego, IDE | `src/app/browser`, `src/app/ide` | `040000` in-tree | Identify actual build sources; product pointer page; Ego stays on Browser page |
+| Browser, IDE | `src/app/browser`, `src/app/ide` | `040000` in-tree | Identify actual build sources; product pointer page; service layer stays on Browser page |
 | Foundational lib families | `src/lib/**` | in-tree | Stay in-tree; record why (see Carbon replan) |
 
 ## Parallel agent plan (Fable guides, small models implement)
@@ -67,7 +67,7 @@ lanes run in parallel now.
 |---|---|---|---|
 | L0 plan review + Carbon replan | Fable | — | This file |
 | L1 root README + verification section | Sonnet | L0 | D1 (repo side) |
-| L2 Simply catalog grouping + Browser/Ego page | Sonnet | L0 | D1 (Simply side, external repo) |
+| L2 Simply catalog grouping + Browser page | Sonnet | L0 | D1 (Simply side, external repo) |
 | L3 spm black-box failing spec (TDD first) | Sonnet | L0 | Red spec for D2 |
 | L4 spm template + result-propagation fix | Sonnet | L3 | D2 create path green |
 | L5 spm `doctor` + `adopt` (new verbs) | Sonnet | L3 | D2 adopt/doctor |
@@ -106,7 +106,7 @@ receipt path. ~45 min.
 
 **L2 — Simply catalog (external repo `ormastes/simply`).** Not gated by this repo.
 Produce a PR in `simply` that groups the catalog into the five D1 groups and gives
-Browser its own page that owns the Ego section (service/headless mode). Record the
+Browser its own page that owns the service-layer section. Record the
 `simply` PR URL and head sha in `doc/03_plan/infra/ecosystem_presentation/simply_catalog_receipt_2026-12-11.md`
 (one file, <= 30 lines) in this repo. Do not describe any Simple feature as available
 unless `README.md` (post-L1) says so. ~45 min.
@@ -183,8 +183,8 @@ and content and report counts with the exact commands. No owner choice. ~45 min.
 in `src/app/nvim_plugin/`, `src/app/browser/`, `src/app/ide/`. For browser and ide,
 "build sources" = the `.spl` entry files under each dir plus any `targets.sdn` /
 `config/build/*.sdn` row naming them (`grep -rn 'app/browser\|app/ide' targets.sdn
-config/build`). Browser's PROJECT.md owns an "Ego (service/headless)" subsection
-(`git grep -il ego HEAD -- src/app/browser` -> 4 files; list them). No source edits.
+config/build`). Browser's PROJECT.md owns a "Service layer" subsection
+(`ls src/app/browser/service` -> 8 files; list them). No source edits.
 ~45 min.
 
 **L11 / L12 — blocked.** Precondition: an installed, hosted SDK outside the compiler
