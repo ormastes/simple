@@ -1,8 +1,9 @@
 # Mixed incremental-object link failure blocks focused compiler tests
 
-Status: OPEN / test-infrastructure blocker. (Re-verified BLOCKED 2026-11-11, lane
-ne15: the formerly blocked artifact is now in-tree, but the doc's required
-fresh-target cargo validation cannot run without a cargo grant. See addendum.)
+Status: RESOLVED-DISAPPEARED 2026-12-11 (lane sub4-linker) — the required fresh-target
+validation ran and passed on aarch64 Linux; the original link failure was a
+stale mixed-incremental-cache artefact, not reproducible on a fresh target.
+See the 2026-12-11 addendum.
 
 ## Evidence
 
@@ -82,3 +83,43 @@ Status stays OPEN until that command executes and passes.
 ## Addendum 2026-11-13 — lane p3-comp1 (worktree p3comp1-wt, branch work/p3-compiler-p1-20261113)
 
 Concurs with lane ne15: BLOCKED on cargo (link-failure repro needs a cargo-built seed on a native-build-healthy host). No in-lane change.
+
+## Addendum 2026-12-11 — lane sub4-linker: required validation PASSED, resolved-disappeared
+
+Worktree `simple-sub4-linker-bugs`, tip `9a02d81c7974122786461e07a54d0597e67ecff7`
+(origin/release/1.0.0). Host `Linux aarch64`. Toolchain: rustc
+1.100.0-nightly (574ff7d98 2026-09-14), clang 23.1.0, LLD 23.1.2 (linker =
+`clang` per `.cargo/config.toml` `[target.aarch64-unknown-linux-gnu]`, plus
+`-fuse-ld=lld`; no GCC). Run under `systemd-run --user --scope -p MemoryMax=10G`.
+
+Command (from `src/compiler_rust`, fresh empty target dir):
+
+```sh
+CARGO_TARGET_DIR=<worktree>/build/sub4-bug1/cargo-fresh \
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=--target=aarch64-linux-gnu -C link-arg=-Wl,--export-dynamic -C link-arg=-fuse-ld=lld" \
+  cargo test -j 6 -p simple-compiler --lib \
+  codegen::jit::tests::symbol_trace_groups_private_helper_and_module_qualified_near_match \
+  -- --exact --nocapture
+```
+
+Result: test binary linked (`Finished test profile ... in 10m 40s`, no
+`undefined hidden symbol`), then
+
+```text
+test codegen::jit::tests::symbol_trace_groups_private_helper_and_module_qualified_near_match ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5998 filtered out
+CARGO_EXIT=0
+```
+
+Log sha256 `3bb1d7f381c5c4af3c373970f7397c215cca5121a5e2a1bb2cec67ff5058c107`
+(lane scratch, not committed). The original 2026-08-31 cache
+(`build/native_probe/phase3-sffi-symbol-trace`) no longer exists in the main
+checkout, so the mixed-object failure itself cannot be re-observed; on a fresh
+target it does not occur, which is exactly the record's acceptance condition.
+No code change: red->green does not apply (the defect was a stale cache, not
+source). `SIMPLE_JIT_SYMBOL_TRACE` diagnostic is now verified by its focused test.
+
+Status is `resolved-disappeared`, not `closed`/`fixed`: no source fix exists,
+so there is no reproducer/prevention `_spec.spl` pair for the CU-015
+close-evidence gate (`check-bug-close-evidence.shs`) to point at; the
+evidence is the passing Rust focused test above.
