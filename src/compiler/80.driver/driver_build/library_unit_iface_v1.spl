@@ -5,7 +5,10 @@
 # the body-free declaration carrier (native_interface_slice.spl): struct/class
 # fields, enum variants, signatures WITH defaults — everything MIR lowering of
 # an importer reads (mir_shard_export_summaries.md rows 2-19) — and NOT the
-# `source_interface_parts` text heuristic, which drops field lines. The unit
+# `source_interface_parts` text heuristic, which drops field lines. Bodies the
+# iface skeleton KEEPS (trait defaults, inferred returns, generic/inline/const
+# fns) are lowered by importers too, so the ordered kept-body text the skeleton
+# walker reports is folded in as one more part. The unit
 # digest is one more `simple/interface/v1` fold over `<module>:<digest>`.
 #
 # The unit source digest is over the unit's own files `(path, sha256(content))`
@@ -29,10 +32,11 @@ use compiler.driver.driver_build.library_unit_activation_v1.{library_unit_manife
 
 val LIBRARY_UNIT_SOURCE_DIGEST_DOMAIN_V1 = "simple/library-unit-source/v1"
 val LIBRARY_UNIT_IFACE_FORMAT_V1 = "simple/library-unit-iface/v1"
+val LIBRARY_UNIT_KEPT_BODIES_DOMAIN_V1 = "simple/library-unit-kept-bodies/v1"
 
 pub struct LibraryUnitModuleIfaceV1:
     module: text    # unit-relative source path
-    digest: text    # body-free interface digest of that module
+    digest: text    # interface digest: declarations + skeleton-kept bodies
 
 pub struct LibraryUnitIfaceV1:
     unit: text
@@ -142,8 +146,18 @@ pub fn library_unit_source_digest_v1(entries: [(text, text)]) -> text:
         parts.push(cache_key_frame(sha256_text(content_by_path[path])))
     sha256_text(parts.join(""))
 
+# Declarations digest, plus (when the skeleton keeps any body) one part over
+# the kept bodies in source order, length-framed so neither reordering nor a
+# boundary shift between two kept bodies can collide.
 pub fn library_unit_module_iface_digest_v1(source: text) -> text:
-    native_interface_whole_digest_v1(native_interface_decls_v1(source))
+    val decls_digest = native_interface_whole_digest_v1(native_interface_decls_v1(source))
+    val (_skeleton, kept) = _library_unit_iface_skeleton_and_kept_v1(source)
+    if kept.len() == 0:
+        return decls_digest
+    var framed: [text] = [LIBRARY_UNIT_KEPT_BODIES_DOMAIN_V1 + ";"]
+    for body in kept:
+        framed.push(cache_key_frame(body))
+    interface_digest_of([decls_digest, LIBRARY_UNIT_KEPT_BODIES_DOMAIN_V1 + ":" + sha256_text(framed.join(""))])
 
 pub fn library_unit_iface_digest_v1(modules: [LibraryUnitModuleIfaceV1]) -> text:
     var parts: [text] = [LIBRARY_UNIT_IFACE_FORMAT_V1]
@@ -387,8 +401,31 @@ fn _iface_next_triple_quote_state_v1(line: text, start_in_tq: bool) -> bool:
 # and generic/inline/const bodies (matching hir_function_keeps_body_v1), trait
 # default bodies, and bodies whose return type is inferred.
 fn _library_unit_iface_source_skeleton_v1(source: text) -> text:
+    val (skeleton, _kept) = _library_unit_iface_skeleton_and_kept_v1(source)
+    skeleton
+
+fn _iface_is_const_fn_header_v1(trimmed: text) -> bool:
+    trimmed.starts_with("const fn ") or trimmed.starts_with("pub const fn ")
+
+fn _iface_join_from_v1(out: [text], start: i64) -> text:
+    var parts: [text] = []
+    var i = start
+    while i < out.len():
+        parts.push(out[i])
+        i = i + 1
+    parts.join("\n")
+
+# One walk, two results: the skeleton, and the text (header + body, as the
+# skeleton emits it) of every block-bodied fn whose body the skeleton keeps, in
+# source order. The keep decision is made once, here; the digest reads the
+# second result so it can never disagree with what importers lower.
+fn _library_unit_iface_skeleton_and_kept_v1(source: text) -> (text, [text]):
     val lines = source.split("\n")
     var out: [text] = []
+    var kept: [text] = []
+    var kept_indent: i64 = -1
+    var kept_start: i64 = 0
+    var sig_start: i64 = 0
     var skipping_body_indent: i64 = -1
     var capturing_sig = false
     var sig_indent: i64 = 0
@@ -400,6 +437,10 @@ fn _library_unit_iface_source_skeleton_v1(source: text) -> text:
     var in_triple_quote = false
     for line in lines:
         val trimmed = line.trim()
+        if kept_indent >= 0 and not in_triple_quote and not capturing_sig and
+                trimmed != "" and not trimmed.starts_with("#") and _iface_leading_spaces_v1(line) <= kept_indent:
+            kept.push(_iface_join_from_v1(out, kept_start))
+            kept_indent = -1
         if skipping_body_indent >= 0:
             if in_triple_quote:
                 in_triple_quote = _iface_next_triple_quote_state_v1(line, true)
@@ -429,6 +470,9 @@ fn _library_unit_iface_source_skeleton_v1(source: text) -> text:
                 if code_trimmed.ends_with(":") and not keep_body:
                     out.push(" ".repeat(sig_indent + 4) + "panic(\"library-unit-iface-stub\")")
                     skipping_body_indent = sig_indent
+                elif code_trimmed.ends_with(":") and kept_indent < 0:
+                    kept_indent = sig_indent
+                    kept_start = sig_start
             continue
         if code_trimmed != "":
             val cur_indent = _iface_leading_spaces_v1(line)
@@ -446,6 +490,7 @@ fn _library_unit_iface_source_skeleton_v1(source: text) -> text:
                 val pdelta = _iface_paren_delta_v1(code_trimmed)
                 if pdelta > 0:
                     capturing_sig = true
+                    sig_start = out.len()
                     sig_indent = cur_indent
                     sig_paren_depth = pdelta
                     sig_accum = code_trimmed
@@ -455,6 +500,9 @@ fn _library_unit_iface_source_skeleton_v1(source: text) -> text:
                 val keep_body = keep_next_fn_body or _iface_sig_has_generic_params_v1(code_trimmed) or
                     generic_owner_indent >= 0 or trait_owner_indent >= 0 or not _iface_sig_has_return_type_v1(code_trimmed)
                 keep_next_fn_body = false
+                if code_trimmed.ends_with(":") and keep_body and kept_indent < 0:
+                    kept_indent = cur_indent
+                    kept_start = out.len()
                 out.push(line)
                 in_triple_quote = _iface_next_triple_quote_state_v1(line, false)
                 if code_trimmed.ends_with(":") and not keep_body:
@@ -463,9 +511,15 @@ fn _library_unit_iface_source_skeleton_v1(source: text) -> text:
                 continue
             elif not code_trimmed.starts_with("@"):
                 keep_next_fn_body = false
+            # const fn bodies are never stripped (evaluated by importers).
+            if _iface_is_const_fn_header_v1(code_trimmed) and code_trimmed.ends_with(":") and kept_indent < 0:
+                kept_indent = cur_indent
+                kept_start = out.len()
         out.push(line)
         in_triple_quote = _iface_next_triple_quote_state_v1(line, false)
-    out.join("\n")
+    if kept_indent >= 0:
+        kept.push(_iface_join_from_v1(out, kept_start))
+    (out.join("\n"), kept)
 
 pub fn library_unit_iface_skeleton_of_module_v1(module_rel: text, source: text) -> LibraryUnitModuleSkeletonV1:
     LibraryUnitModuleSkeletonV1(module: module_rel, skeleton: _library_unit_iface_source_skeleton_v1(source))
