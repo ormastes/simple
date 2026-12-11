@@ -1,0 +1,101 @@
+# Purpose and audience: executable specification evidence for compiler frontend engineers.
+# @req REQ-SSPEC-UNIT
+"""
+# Statement Terminator And Scalar Dereference
+
+**Bug:** compiler_parser_accepts_malformed_expression_runs_2026_12_11
+**Ruling:** Fable 2026-12-11 item 3.
+
+## Overview
+
+(a) `42 43 44` and `val y = 42 43` parsed silently as juxtaposed statements
+and ran. A statement must now be followed by a newline, `;`, a dedent, EOF or
+`else`/`elif`. The tree census found 49 files past the ruling's ~30-hit
+threshold, so this redeploy reports warning W-STMT-END-001 in both parsers
+(seed `check_statement_end`, pure `parser_check_statement_end`); the next
+redeploy turns it into a parse error.
+
+(b) `1 + * 2` stays grammatical (`1 + (*2)`), but dereferencing a scalar is a
+type error: seed HIR lowering (`lower_unary`), the seed interpreter (E1054)
+and pure HM inference (`infer_unary_op`).
+"""
+use std.spec.*
+use std.spec.step
+use app.io.mod (shell)
+use compiler.hir.hir.*
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.types.type_infer.context.*
+use compiler.types.type_infer.core.*
+use compiler.types.type_infer.inference_expr_ops.*
+use compiler.frontend.core.{parse_module_silent, parser_warnings_get, parser_warnings_clear}
+use compiler.frontend.core.parser.{par_had_error_mirror_clear}
+
+fn run_fixture(name: text, mode: text) -> (i64, text):
+    val mode_env = if mode == "interpret": "SIMPLE_EXECUTION_MODE=interpret" else: "-u SIMPLE_EXECUTION_MODE"
+    val cmd = "if [ -n \"$SIMPLE_BINARY\" ] && [ -x \"$SIMPLE_BINARY\" ]; then S=\"$SIMPLE_BINARY\"; elif [ -n \"$SIMPLE_RUNTIME\" ] && [ -x \"$SIMPLE_RUNTIME\" ]; then S=\"$SIMPLE_RUNTIME\"; elif [ -x bin/simple.exe ]; then S=bin/simple.exe; else S=bin/simple; fi; env " + mode_env + " SIMPLE_RUST_SEED_WARNING=0 \"$S\" run test/01_unit/compiler/10.frontend/fixtures/" + name + " 2>&1"
+    val result = shell(cmd)
+    (result.exit_code, result.stdout)
+
+fn pure_stmt_end_warnings(source: text) -> i64:
+    parser_warnings_clear()
+    par_had_error_mirror_clear()
+    val failed: bool = parse_module_silent(source, "stmt_end_input.spl")
+    expect(failed).to_equal(false)
+    var n = 0
+    for w in parser_warnings_get():
+        if w.contains("W-STMT-END-001"):
+            n = n + 1
+    n
+
+fn deref_ok(kind: HirTypeKind) -> bool:
+    var ctx = HmInferContext.new()
+    val sp = Span.new(0, 1, 1, 1)
+    match ctx.infer_unary_op(HirUnaryOp.Deref, HirType(kind: kind, span: sp), sp):
+        case Ok(_): true
+        case Err(_): false
+
+describe "statement terminator (item 3a)":
+    it "warns on juxtaposed statements in the seed run lane":
+        # @req REQ-SSPEC-UNIT
+        step("seed: `val y = 42 43` reports W-STMT-END-001")
+        val (_, out) = run_fixture("stmt_juxtaposed.spl", "default")
+        expect(out).to_contain("W-STMT-END-001")
+
+    it "warns on juxtaposed statements in the pure parser":
+        # @req REQ-SSPEC-UNIT
+        step("pure: one warning per juxtaposed statement")
+        expect(pure_stmt_end_warnings("fn f() -> i64:\n    42 43 44\n")).to_equal(2)
+        expect(pure_stmt_end_warnings("fn f():\n    val y = 42 43\n    print y\n")).to_equal(1)
+
+    it "does not warn on terminated statements in the pure parser":
+        # @req REQ-SSPEC-UNIT
+        step("pure: newline, `;`, blocks and inline if/else stay silent")
+        expect(pure_stmt_end_warnings("fn f() -> i64:\n    val a = 1; val b = 2\n    a + b\n")).to_equal(0)
+        expect(pure_stmt_end_warnings("fn f(c: bool) -> i64:\n    if c:\n        1\n    else:\n        2\n")).to_equal(0)
+        expect(pure_stmt_end_warnings("fn f(c: bool):\n    if c: print 1\n    print 2\n")).to_equal(0)
+        expect(pure_stmt_end_warnings("fn f(n: i64) -> i64:\n    match n:\n        case 1: 10\n        case _: 20\n")).to_equal(0)
+
+describe "scalar dereference (item 3b)":
+    it "is a type error on the seed JIT lane":
+        # @req REQ-SSPEC-UNIT
+        step("seed HIR: `1 + * 2` no longer reads memory at address 2")
+        val (code, out) = run_fixture("deref_scalar.spl", "default")
+        expect(code == 0).to_equal(false)
+        expect(out).to_contain("dereference")
+        expect(out.contains("x=")).to_equal(false)
+
+    it "is an error on the seed interpreter lane":
+        # @req REQ-SSPEC-UNIT
+        step("seed interpreter: E1054 invalid dereference")
+        val (code, out) = run_fixture("deref_scalar.spl", "interpret")
+        expect(code == 0).to_equal(false)
+        expect(out).to_contain("dereference")
+
+    it "is a type error in pure HM inference":
+        # @req REQ-SSPEC-UNIT
+        step("pure: deref of i64/text/bool fails, deref of a reference succeeds")
+        expect(deref_ok(HirTypeKind.Int(64, true))).to_equal(false)
+        expect(deref_ok(HirTypeKind.Str)).to_equal(false)
+        expect(deref_ok(HirTypeKind.Bool)).to_equal(false)
+        val sp = Span.new(0, 1, 1, 1)
+        expect(deref_ok(HirTypeKind.Ref(HirType(kind: HirTypeKind.Int(64, true), span: sp), false))).to_equal(true)

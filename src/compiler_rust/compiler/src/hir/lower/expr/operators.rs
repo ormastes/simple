@@ -745,6 +745,28 @@ impl Lowerer {
                 self.module.types.register(ptr_type)
             }
             ast::UnaryOp::Deref => {
+                // `1 + * 2` parses as `1 + (*2)`. Dereferencing a scalar used
+                // to type as ANY under lenient lowering and read memory at
+                // address 2 on the JIT. A scalar operand is a type error in
+                // every lane (the interpreter already reports E1054).
+                // Fable ruling 2026-12-11 item 3(b).
+                if matches!(
+                    self.module.types.get(operand_hir.ty),
+                    Some(
+                        HirType::Bool
+                            | HirType::Char
+                            | HirType::Int { .. }
+                            | HirType::Float { .. }
+                            | HirType::String
+                            | HirType::Nil
+                            | HirType::Void
+                    )
+                ) {
+                    return Err(LowerError::Unsupported(format!(
+                        "{} cannot dereference a non-pointer value (unary `*` needs a pointer or reference operand)",
+                        crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG
+                    )));
+                }
                 // Look up inner type from pointer type
                 self.get_deref_type(operand_hir.ty)?
             }
