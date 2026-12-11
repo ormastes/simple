@@ -76,8 +76,10 @@ Both runs were capped with `MemoryMax=12G` and run serially.
 - **Recipe:** the same as the 2026-12-11 pure-Simple leg above (`--threads 4`),
   with `SIMPLE_PARSE_SHARDING=0 SIMPLE_BOOTSTRAP=1 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1`
   and a fresh `SIMPLE_CACHE_SCOPE`. The run was capped at `MemoryMax=12G` with a 7200 s timeout.
-  - For about 5 min of the HIR phase, a short stage2 Vulkan probe
-    (2.4 GB) ran alongside it. Nothing else from this lane overlapped.
+  - Other runs from this lane overlapped the HIR phase:
+    - one stage2 Vulkan probe (about 5 min, 2.4 GB);
+    - three stage2 diagnostic runs of about 7 s each;
+    - one seed interpret control.
 - **Result:**
 
   | Phase | Result |
@@ -87,11 +89,15 @@ Both runs were capped with `MemoryMax=12G` and run serially.
   | LLVM codegen | 447/447 objects |
 
   - Wall time 1:18:15; max RSS 10.6 GB.
-  - The log has **no SIGSEGV, 139, or signal line anywhere**.
+  - The finished log was grepped for SIGSEGV, Segmentation, signal 11, exit
+    code 139 or 117, and Killed. There were **0 matches**. Every non-zero exit
+    in the log is the code-1 link failure.
+  - Caveat: the worker-stderr replay had about 1.19 MB truncated from its middle.
 - **Exit 1 is at link only:** `ld.lld: error: undefined symbol: __simple_main`.
-  `cuda_backend.spl` defines no `main`. The Rust leg linked only through its
-  stub main, and this pure-Simple leg emits none. That is an entry-shape
-  consequence, not the MIR crash, so no executable was expected.
+  `cuda_backend.spl` defines no `main`; that much is verified. The rest is
+  inferred: the Rust leg linked only through its stub main, and this leg emits
+  no stub, probably because `SIMPLE_NO_STUB_FALLBACK=1` was set. Either way the
+  failure comes from the entry's shape, not from the MIR crash.
 - **Why resolved-disappeared, with no reproducer or prevention spec:** the
   crash no longer occurs on the Rust seed (2026-12-08, 2026-12-11) or on the
   pure-Simple producer (this run). The only trigger ever observed is a
