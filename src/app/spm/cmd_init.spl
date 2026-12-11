@@ -36,10 +36,30 @@ fn _scaffold_main_source(profile: text) -> text:
         "lib":
             "fn library_version() -> text:\n    \"0.1.0\"\n\nfn main() -> i64:\n    0\n"
         _:
-            "fn main() -> i64:\n    print \"Hello, world!\"\n    0\n"
+            "fn greeting() -> text:\n    \"Hello, world!\"\n\nfn main() -> i64:\n    print greeting()\n    0\n"
 
 fn _scaffold_test_source(pkg_name: text, profile: text) -> text:
+    if profile == "lib":
+        return "use std.spec.{{describe, it, expect}}\nuse src.main.{{library_version}}\n\ndescribe \"{pkg_name}\":\n    it \"reports its library version\":\n        expect(library_version()).to_equal(\"0.1.0\")\n"
+    val checked = _scaffold_main_source(profile).contains("fn greeting() -> text")
+    if checked:
+        return "use std.spec.{{describe, it, expect}}\nuse src.main.{{greeting}}\n\ndescribe \"{pkg_name}\":\n    it \"greets the world\":\n        expect(greeting()).to_equal(\"Hello, world!\")\n"
     "use std.spec.{{describe, it, expect}}\n\ndescribe \"{pkg_name}\":\n    it \"uses {profile} profile baseline\":\n        expect(\"{profile}\".len() > 0).to_equal(true)\n"
+
+fn _scaffold_consumer_source(pkg_name: text) -> text:
+    "use src.main.{{library_version}}\n\nfn main() -> i64:\n    if library_version() == \"0.1.0\":\n        print \"{pkg_name} consumer ok\"\n        return 0\n    print \"{pkg_name} consumer: unexpected library_version\"\n    1\n"
+
+fn _write_checked(path: text, content: text) -> bool:
+    if file_write(path, content):
+        return true
+    print "spm: failed to write {path}"
+    false
+
+fn _mkdir_checked(path: text) -> bool:
+    if dir_create_all(path):
+        return true
+    print "spm: failed to create directory {path}"
+    false
 
 fn _scaffold_project(config: SpmConfig, target_dir: text, pkg_name: text, profile: text, require_profile: bool) -> i64:
     val prefix = if target_dir == "" or target_dir == ".": "" else: "{target_dir}/"
@@ -65,23 +85,37 @@ fn _scaffold_project(config: SpmConfig, target_dir: text, pkg_name: text, profil
             manifest = applied.unwrap()
 
     if target_dir != "" and target_dir != ".":
-        val _mk_root = dir_create_all(target_dir)
-    val _mk_src = dir_create_all("{prefix}src")
-    val _mk_test = dir_create_all("{prefix}test")
+        if not _mkdir_checked(target_dir):
+            return 1
+    if not _mkdir_checked("{prefix}src"):
+        return 1
+    if not _mkdir_checked("{prefix}test"):
+        return 1
 
     val stub_profile = if manifest.profile != "": manifest.profile else: "hello"
     val main_path = "{prefix}src/main.spl"
     if not file_exists(main_path):
-        val _w_main = file_write(main_path, _scaffold_main_source(stub_profile))
+        if not _write_checked(main_path, _scaffold_main_source(stub_profile)):
+            return 1
     val spec_path = "{prefix}test/main_spec.spl"
     if not file_exists(spec_path):
-        val _w_spec = file_write(spec_path, _scaffold_test_source(manifest.name, stub_profile))
+        if not _write_checked(spec_path, _scaffold_test_source(manifest.name, stub_profile)):
+            return 1
+    if stub_profile == "lib":
+        if not _mkdir_checked("{prefix}test/fixtures"):
+            return 1
+        val consumer_path = "{prefix}test/fixtures/consumer.spl"
+        if not file_exists(consumer_path):
+            if not _write_checked(consumer_path, _scaffold_consumer_source(manifest.name)):
+                return 1
 
     manifest.scripts.push(Pair(first: "build", second: "simple build"))
     manifest.scripts.push(Pair(first: "test", second: "simple test"))
     manifest.scripts.push(Pair(first: "start", second: "simple run src/main.spl"))
 
-    write_manifest(manifest, manifest_path)
+    if not write_manifest(manifest, manifest_path):
+        print "spm: failed to write {manifest_path}"
+        return 1
     print "Created {manifest_path}"
     print ""
     print "  name: {manifest.name}"
