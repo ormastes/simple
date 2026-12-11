@@ -101,21 +101,25 @@ jobs:
             tier: tier_1
             required_channels: "alpha,beta,stable"
             spk_pattern: '^simple-bootstrap-.*-linux-x86_64\.spk$'
+            seed_features: 'llvm'
           - runner: ubuntu-24.04-arm
             target_triple: aarch64-unknown-linux-gnu
             tier: experimental
             required_channels: "none"
             spk_pattern: '^simple-bootstrap-.*-linux-aarch64\.spk$'
+            seed_features: ''
           - runner: windows-2025
             target_triple: x86_64-pc-windows-msvc
             tier: tier_1
             required_channels: "rc"
             spk_pattern: '^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc)\.spk$'
+            seed_features: ''
           - runner: macos-15
             target_triple: aarch64-apple-darwin
             tier: tier_2
             required_channels: "none"
             spk_pattern: '^simple-bootstrap-.*-(darwin-arm64|aarch64-apple-darwin)\.spk$'
+            seed_features: 'llvm'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -533,6 +537,32 @@ jobs:
           }
           Write-Host "PASS: clean-room phase1.bat suite under PATH=C:\Windows\System32;C:\Windows"
 
+      - name: Install pinned LLVM authority for the native CRT smoke (Linux x86-64)
+        if: matrix.target_triple == 'x86_64-unknown-linux-gnu'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIMPLE_LINUX_PHASE23_LLVM_PREFIX: ${{ github.workspace }}/build/toolchains/llvm-23.1.1
+          SIMPLE_LLVM23_ARCHIVE_CACHE: ${{ github.workspace }}/.cache/simple-llvm-release
+        run: |
+          sh scripts/setup/install-phase23-llvm23.shs
+          sh scripts/check/pin-phase23-llvm23.shs
+
+      - name: Install LLVM for the native dyld lifecycle check (macOS)
+        if: runner.os == 'macOS'
+        shell: sh
+        run: |
+          brew install llvm zstd
+          llvm_prefix=$(brew --prefix llvm)
+          llvm_version=$("$llvm_prefix/bin/llvm-config" --version)
+          case "$llvm_version" in
+            23.*) ;;
+            *) echo "Expected Homebrew LLVM 23.x, got $llvm_version" >&2; exit 1 ;;
+          esac
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+          echo "LLVM_CONFIG=$llvm_prefix/bin/llvm-config" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_231_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=$(brew --prefix zstd)/lib:${LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
       - name: Run Pure-Simple SPipe specs and scorer (Unix)
         if: runner.os != 'Windows'
         shell: sh
@@ -566,7 +596,7 @@ jobs:
             candidate="$1"
             [ -x "$candidate" ] || return 1
             command -v cargo >/dev/null 2>&1 || return 1
-            cargo build --manifest-path src/compiler_rust/Cargo.toml --release --bin simple
+            cargo build --manifest-path src/compiler_rust/Cargo.toml --release --bin simple --features "${{ matrix.seed_features }}"
             runner_output="src/compiler_rust/target/release/simple"
             if [ -x "$runner_output" ]; then
               SPEC_RUNNER="$runner_output"
@@ -650,7 +680,7 @@ jobs:
             done < "$runtime_list"
             if [ -z "$SPEC_RUNTIME" ]; then
               command -v cargo >/dev/null 2>&1
-              cargo build --manifest-path src/compiler_rust/Cargo.toml --release --bin simple
+              cargo build --manifest-path src/compiler_rust/Cargo.toml --release --bin simple --features "${{ matrix.seed_features }}"
               SPEC_RUNNER="src/compiler_rust/target/release/simple"
               runtime_copy="$RUNNER_TEMP/spec-runtime/simple"
               mkdir -p "$(dirname "$runtime_copy")"
