@@ -48,7 +48,10 @@ survived the review. What follows is the corrected state.
 5. **`rt-base` unit manifest** declares the new `common/rt_base` root.
 6. `highly_dynloadable_session_v1.spl` was deleted: nothing imported it and
    no build compiled it.
-7. History was squashed (two commits plus the merge of `release/1.0.0`) so the
+7. `sanitize_attrs_v1.spl` called `validate_attribute_tags` with two of its five
+   arguments and had never compiled (no binary pulled it in). Fixed and
+   compiled through a direct entry; it runs.
+8. History was squashed (two commits plus the merge of `release/1.0.0`) so the
    range carries no rewrite-then-restore of the facade files. The first implementation's tip is
    kept locally at `refs/tmp/spy-wp1a-inversion` (`c2e38289b47`).
 
@@ -61,6 +64,7 @@ survived the review. What follows is the corrected state.
 | Interpreter module guard | `mir_interpreter.spl` passes `""` as the module name and `set_spy_plan_v1` has no production caller, so the never-checked and `module_filter` guards cannot fire | Thread the owning module name into `MirInterpreter` and wire the plan from the Spy session |
 | Unwired modules | `spy_broker_endpoint_v1`, `sanitize_attrs_v1`, `checked_native_pilot_v1`, `spy_variant_switch_v1` and `lsan_reachability_v1` are imported only by specs and probes | Wire or delete with the owning work package |
 | Review notes not verified here | `tsan_fasttrack_v1.spl` clock snapshot may alias the live array; `checked_ops_v1.spl` leaves lanes ≥ 64 unchecked; `core_engine_v1.spl` never refunds shadow cost on free | Each needs a reproducing spec first |
+| Never compiled here | `driver_xray_policy.spl` (two new pass-through wrappers; a direct build of its driver closure timed out at 30 min) and `mir_interpreter.spl` (one `None` field initialiser plus the Spy dispatch branch) | Build with a full Stage-3 compiler |
 | Legacy and new specs | **Not executed on this host**: `bin/simple` is a dangling symlink and no seed is built | Run the 18 legacy sanitizer/mem_tracker specs and the 12 new specs on a host with a deployed CLI |
 
 ## 4. Verification at the landed tree
