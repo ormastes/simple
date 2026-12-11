@@ -224,9 +224,11 @@ fn verify_signed_build_private_artifact_v2(
 ) -> SignedBuildFileDecisionV2:
     """Admit only a private byte snapshot and return that exact consumer path.
 
-    The protected caller owns downloaded_path and private_parent, obtains the
-    signature/gate provider results independently, and consumes artifact_path
-    from this decision without reopening downloaded_path.
+    The protected caller owns downloaded_path and private_parent and obtains
+    the signature/gate provider results independently. A REUSE result holds a
+    live snapshot handle (open descriptor plus private root) and must go
+    through consume_signed_build_private_decision_v2, which confirms it around
+    the consumer and releases it; never read artifact_path directly.
     """
     val parsed = parse_signed_build_receipt_wire_v2(wire)
     if parsed.is_none():
@@ -266,7 +268,10 @@ fn consume_signed_build_private_decision_v2(decision: SignedBuildFileDecisionV2,
     after the consumer returns; a changed snapshot, a failed consumer or a
     failed release yields FULL_BUILD. The handle is released exactly once on
     every path, and the returned decision never carries a root, path or
-    handle. A non-REUSE decision is returned without calling the consumer.
+    handle. A non-REUSE decision keeps its reason and never calls the consumer.
+    The check after the consumer is post-hoc: it detects a change, it cannot
+    undo what the consumer did with changed bytes, so on FULL_BUILD the caller
+    must discard everything the consumer produced.
     """
     if decision.snapshot.is_none():
         if decision.admission.decision == "REUSE":
@@ -275,15 +280,16 @@ fn consume_signed_build_private_decision_v2(decision: SignedBuildFileDecisionV2,
                 "", "", None)
         return SignedBuildFileDecisionV2(decision.admission, "", "", None)
     val handle = decision.snapshot.unwrap()
-    var reason = "snapshot-not-reusable"
-    if decision.admission.decision == "REUSE":
+    val reusable = decision.admission.decision == "REUSE"
+    var reason = decision.admission.reason
+    if reusable:
         reason = _private_consume_reason_v2(handle, consume)
     if not signed_build_snapshot_release_v1(handle):
         if reason == "":
             reason = "snapshot-release-failed"
         else:
             reason = reason + "; snapshot-release-failed"
-    if reason != "":
+    if not reusable or reason != "":
         return SignedBuildFileDecisionV2(_verification_full_build_v1(reason),
             "", "", None)
     SignedBuildFileDecisionV2(decision.admission, "", "", None)
