@@ -2,7 +2,7 @@
 //!
 //! Handles updating the feature database from test results.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::types::{TestFileResult, DebugLevel, debug_log};
 
@@ -10,7 +10,9 @@ use super::types::{TestFileResult, DebugLevel, debug_log};
 pub fn update_feature_database(test_files: &[PathBuf], results: &mut [TestFileResult], total_failed: &mut usize) {
     debug_log!(DebugLevel::Basic, "FeatureDB", "Updating feature database");
 
-    let feature_db_path = PathBuf::from("doc/08_tracking/feature/feature_db.sdn");
+    // A test sweep observes spec support/results; it cannot authorize a
+    // workflow lifecycle transition or invalidate a feature without a spec.
+    // Keep its generated evidence out of the canonical tracking database.
     let spipe_files: Vec<PathBuf> = test_files
         .iter()
         .filter(|path| {
@@ -42,7 +44,7 @@ pub fn update_feature_database(test_files: &[PathBuf], results: &mut [TestFileRe
         failed_specs.len()
     );
 
-    if let Err(e) = crate::feature_db::update_feature_db_from_spipe(&feature_db_path, &spipe_files, &failed_specs) {
+    if let Err(e) = crate::feature_db::update_feature_db_from_spipe(Path::new("."), &spipe_files, &failed_specs) {
         debug_log!(
             DebugLevel::Basic,
             "FeatureDB",
