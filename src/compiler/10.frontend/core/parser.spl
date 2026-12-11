@@ -146,6 +146,9 @@ pub struct ParserState:
     par_fixed_array_size: i64
     par_diagnostics_suppressed: bool
     par_diagnostic_emit_count: i64
+    # par_warnings index of the current file's first warning; parse_module_file appends
+    # @allow(primitive_api) files whose positions restart at 1:1 (parser_warn_bracket_generic).
+    par_warnings_file_start: i64
     par_kind_slot: [i64]
     par_text_slot: [text]
     par_line_slot: [i64]
@@ -165,6 +168,7 @@ fn parser_state_fresh() -> ParserState:
         par_fixed_array_size: -1,
         par_diagnostics_suppressed: false,
         par_diagnostic_emit_count: 0,
+        par_warnings_file_start: 0,
         par_kind_slot: [0],
         par_text_slot: [""],
         par_line_slot: [0],
@@ -244,8 +248,6 @@ pub fn parser_promote_transient_owners() -> bool:
 # Perf: cache SIMPLE_BOOTSTRAP_PAR_ENV_SAVE env var to avoid per-token getenv() syscall.
 # -1 = uncached, 0 = disabled, 1 = enabled
 var par_env_save_cached: i64 = -1
-# Index of the first warning of the file being parsed (see parser_warn_bracket_generic).
-var par_warnings_file_start: i64 = 0
 
 extern fn rt_is_debug_mode_enabled() -> bool
 
@@ -432,7 +434,7 @@ fn parser_init_with_path(source: text, path: text):
     par_state.par_errors = []
     par_state.par_error_records = []
     par_state.par_warnings = []
-    par_warnings_file_start = 0
+    par_state.par_warnings_file_start = 0
     par_state.par_struct_names = []
     if par_state.par_kind_slot == nil:
         par_state.par_kind_slot = [0]
@@ -722,7 +724,7 @@ pub fn parser_warn_bracket_generic(what: text, name: text):
     # positions restart at 1:1, so an earlier file's warning at the same
     # line:col must not suppress this one.
     val ws = parser_warnings_get()
-    var i = par_warnings_file_start
+    var i = par_state.par_warnings_file_start
     while i < ws.len():
         if ws[i].starts_with(at):
             return
@@ -761,6 +763,7 @@ fn parser_warnings_clear():
             par_state.par_warnings = []
         else:
             par_state.par_warnings.clear()
+        par_state.par_warnings_file_start = 0
 
 # ===== Skip Newlines =====
 
@@ -1569,7 +1572,7 @@ fn parse_module_file(source: text, path: text):
         par_state.par_error_records = []
     if par_state.par_warnings == nil:
         par_state.par_warnings = []
-    par_warnings_file_start = par_state.par_warnings.len()
+    par_state.par_warnings_file_start = par_state.par_warnings.len()
     if par_state.par_struct_names == nil:
         par_state.par_struct_names = []
     par_state.par_had_error = false
@@ -1714,6 +1717,7 @@ pub fn flat_parser_state_dump() -> text:
     parts = parts.push(flat_pool_enc_text(par_state.par_struct_names))
     parts = parts.push(flat_pool_enc_text(par_state.par_text_slot))
     parts = parts.push(flat_pool_enc_text(par_state.par_warnings))
+    parts = parts.push(flat_pool_enc_scalar_i64(par_state.par_warnings_file_start))
     parts.join("")
 
 # Returns false when the blob ran short or was malformed; the caller must
@@ -1737,6 +1741,7 @@ pub fn flat_parser_state_restore(r: FlatPoolReader) -> bool:
     par_state.par_struct_names = flat_pool_dec_text(r)
     par_state.par_text_slot = flat_pool_dec_text(r)
     par_state.par_warnings = flat_pool_dec_text(r)
+    par_state.par_warnings_file_start = flat_pool_dec_scalar_i64(r)
     r.ok
 
 export flat_parser_state_dump, flat_parser_state_restore
