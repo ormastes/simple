@@ -353,6 +353,20 @@ pub struct MirLowerer<'a> {
     /// instead of copying it; recomputed per function by
     /// `array_move::compute_array_move_sites`.
     pub(super) array_move_sites: super::array_move::ArrayMoveSites,
+    /// Todo 1139: where a lambda must snapshot a captured array when it is
+    /// built (`capture_copy::CapturePlan`); recomputed per function.
+    pub(super) capture_plan: super::capture_copy::CapturePlan,
+    /// Todo 1139: creation snapshots of only-called closures may be released
+    /// at the end of their statement list in this function (no suspension,
+    /// transient-scope control, defer or inlined sspec example).
+    pub(super) capture_snapshot_release: bool,
+    /// Todo 1139: per lambda body (keyed by its address), the creation
+    /// snapshots `(copy, owner at allocation)` released at the end of the
+    /// statement list declaring the closure.
+    pub(super) capture_snapshot_frees: HashMap<usize, Vec<(VReg, VReg)>>,
+    /// Todo 1139: per lambda depth, the call-entry copies `(capture slot,
+    /// owner at allocation)` released on every exit of that body.
+    pub(super) capture_copy_frees: Vec<(usize, usize, VReg)>,
     /// S1 block-end array release (`array_move.rs`): enabled only on the
     /// in-process JIT lane (`lower_to_mir_jit`); other lanes keep the leak.
     pub(super) block_array_release: bool,
@@ -655,6 +669,10 @@ impl<'a> MirLowerer<'a> {
             local_trait_dispatch: HashMap::new(),
             type_value_kinds: HashMap::new(),
             array_move_sites: Default::default(),
+            capture_plan: Default::default(),
+            capture_snapshot_release: false,
+            capture_snapshot_frees: HashMap::new(),
+            capture_copy_frees: Vec::new(),
             block_array_release: false,
             struct_releases: true,
             literal_releases: false,
@@ -757,6 +775,10 @@ impl<'a> MirLowerer<'a> {
             local_trait_dispatch: HashMap::new(),
             type_value_kinds: HashMap::new(),
             array_move_sites: Default::default(),
+            capture_plan: Default::default(),
+            capture_snapshot_release: false,
+            capture_snapshot_frees: HashMap::new(),
+            capture_copy_frees: Vec::new(),
             block_array_release: false,
             struct_releases: true,
             literal_releases: false,
@@ -1821,6 +1843,16 @@ impl<'a> MirLowerer<'a> {
             let tail = self.with_func(|_, current_block| current_block)?;
             let next = self.emit_param_copy_free_branch(tail, c, false)?;
             self.set_current_block(next)?;
+        }
+        // Todo 1139: the call-entry copies of captured arrays.
+        let captures: Vec<(usize, VReg)> = self
+            .capture_copy_frees
+            .iter()
+            .filter(|(d, ..)| *d == lambda_depth)
+            .map(|&(_, local, owner)| (local, owner))
+            .collect();
+        for (local, owner) in captures {
+            self.emit_unowned_array_free(owner, Some(local), owner)?;
         }
         Ok(())
     }
@@ -3891,6 +3923,18 @@ impl<'a> MirLowerer<'a> {
                 &self.inject_functions,
                 self.block_array_release.then_some(&self.borrow_summary),
             );
+        // Todo 1139: copies only where their releases are emitted (the JIT
+        // lane); the other lanes keep sharing the buffer.
+        self.capture_plan = if !self.block_array_release || self.array_move_sites.captured_locals.is_empty() {
+            Default::default()
+        } else {
+            super::capture_copy::CapturePlan::new(func)
+        };
+        self.capture_snapshot_release = !func.has_suspension
+            && !super::returned_struct_free::has_defer(&func.body)
+            && !super::returned_struct_free::has_transient_scope_control(&func.body)
+            && !super::array_move::stmts_have_bdd_example(&func.body);
+        self.capture_snapshot_frees.clear();
         self.fresh_text_lambdas = if self.block_array_release {
             super::array_move::fresh_text_lambda_locals(func, Some(&self.borrow_summary))
         } else {

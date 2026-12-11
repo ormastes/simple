@@ -5,6 +5,7 @@
 
 // Module declarations
 mod array_move;
+mod capture_copy;
 mod lowering_contracts;
 mod lowering_core;
 mod lowering_coverage;
