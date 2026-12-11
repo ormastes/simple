@@ -231,3 +231,59 @@ fn glob_import_alone_does_not_reach_private_alias_in_interpreter() {
         text(&out.stderr)
     );
 }
+
+#[test]
+fn bodied_runtime_declaration_calls_c_symbol_through_direct_and_renamed_imports() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\npub fn my_pid() -> i64:\n    -1\n";
+    let main = "use defs.{my_pid}\nuse defs.{my_pid as p}\n\nfn main():\n    val a = my_pid()\n    val b = p()\n    print \"a={a}; same={a == b}\"\n";
+    assert_prints_own_pid("bodied_renamed", &[("defs.spl", defs), ("main.spl", main)]);
+}
+
+#[test]
+fn missing_bodied_runtime_symbol_fails_by_name() {
+    let source = "@extern(\"runtime\", \"rt_missing_1141\")\nfn answer() -> i64:\n    42\n\nfn main():\n    val result = answer()\n    print \"result={result}\"\n";
+    let main = write_files("missing_bodied", &[("main.spl", source)]);
+    for interpret in [false, true] {
+        let (_, out) = run(&main, interpret);
+        assert!(!out.status.success(), "ran the Simple body: {}", text(&out.stdout));
+        let stderr = text(&out.stderr);
+        assert!(stderr.lines().any(|line| line.contains("rt_missing_1141")
+            && (line.contains("unknown extern function") || line.contains("backed by no implementation"))),
+            "missing runtime diagnostic: {stderr}");
+    }
+}
+
+#[test]
+fn local_function_shadows_glob_imported_bodied_runtime_declaration() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\npub fn my_pid() -> i64:\n    -1\n";
+    let main = "use defs.*\n\nfn my_pid() -> i64:\n    42\n\nfn main():\n    val a = my_pid()\n    print \"a={a};\"\n";
+    assert_prints("bodied_shadow", &[("defs.spl", defs), ("main.spl", main)], "a=42;");
+}
+
+#[test]
+fn compiled_smf_calls_the_bodied_runtime_target() {
+    let source = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64:\n    -1\n\nfn main():\n    if my_pid() > 0:\n        print \"runtime-pid\"\n    else:\n        print \"local-body\"\n";
+    let main = write_files("bodied_smf", &[("main.spl", source)]);
+    let smf = main.with_extension("smf");
+    let compile = Command::new(seed()).arg("compile").arg(&main).arg("-o").arg(&smf)
+        .output().expect("compile SMF");
+    assert!(compile.status.success(), "{}", text(&compile.stderr));
+    let runtime = Command::new(seed()).arg("run").arg(smf).output().expect("run SMF");
+    assert!(runtime.status.success(), "{}", text(&runtime.stderr));
+    assert!(text(&runtime.stdout).contains("runtime-pid"), "{}", text(&runtime.stdout));
+}
+
+#[test]
+fn interpreter_orders_arguments_for_a_bodied_runtime_target() {
+    let source = "@extern(\"runtime\", \"rt_atomic_int_new\")\nfn mk(initial: i64) -> i64:\n    -1\n\n@extern(\"runtime\", \"rt_atomic_int_fetch_add\")\nfn add(handle: i64, value: i64) -> i64:\n    -2\n\n@extern(\"runtime\", \"rt_atomic_int_load\")\nfn read(handle: i64) -> i64:\n    -3\n\nfn main():\n    val h = mk(40)\n    add(value: 2, handle: h)\n    val result = read(h)\n    print \"value={result}\"\n";
+    let main = write_files("bodied_args", &[("main.spl", source)]);
+    let (_, run) = run(&main, true);
+    assert!(run.status.success(), "{}", text(&run.stderr));
+    assert!(text(&run.stdout).contains("value=42"), "{}", text(&run.stdout));
+}
+
+#[test]
+fn runtime_target_with_a_same_named_simple_function_remains_external() {
+    let source = "@extern(\"runtime\", \"rt_getpid\")\nfn actual_pid() -> i64:\n    -1\n\nfn rt_getpid() -> i64:\n    -2\n\nfn main():\n    val c = actual_pid()\n    val local = rt_getpid()\n    print \"runtime={c > 0}; local={local}\"\n";
+    assert_prints("target_shadow", &[("main.spl", source)], "runtime=true; local=-2");
+}

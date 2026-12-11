@@ -3801,6 +3801,7 @@ impl<'a> MirLowerer<'a> {
         // call site alone).
         crate::mir::closure_call_types::propagate_closure_call_types(&mut module);
 
+        crate::mir::extern_alias::bind_bodied_runtime_declarations(&mut module);
         Ok(module)
     }
 

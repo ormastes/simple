@@ -385,8 +385,9 @@ impl JitCompiler {
             eprintln!("[jit-stage] finalize:done");
         }
 
-        // Store function pointers
-        for func in &functions {
+        // Only local definitions have compiled code to publish. A runtime
+        // declaration can remain in the list with a Cranelift import ID.
+        for func in functions.iter().filter(|f| !f.blocks.is_empty()) {
             if let Some(&func_id) = self.backend.func_ids.get(&func.name) {
                 let ptr = self.backend.module.get_finalized_function(func_id);
                 if std::env::var("SIMPLE_JIT_TRACE_ADDR").is_ok() {
