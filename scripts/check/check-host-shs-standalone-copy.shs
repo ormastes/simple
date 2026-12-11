@@ -27,13 +27,24 @@ tree_ok() { [ -d "$1/scripts" ] && [ -d "$1/test" ] && [ -r "$1/scripts/lib/host
 scan() {
     _r=$1 _out=$2 _t=$(mktemp -d)
     : > "$_out"
-    # migrated = sources host.shs unguarded; a loader that tests [ -r / [ -f
-    # on host.shs first degrades gracefully when copied alone.
+    # These four read-only inventories each walk scripts/ and test/. Run them
+    # concurrently, but keep their outputs private until the existing consumers
+    # below apply the same filtering and verdict logic.
     ( cd "$_r" && for f in $(grep -rlE --include='*.shs' '^[^#]*[.] .*scripts/lib/host[.]shs' scripts test 2>/dev/null || :); do
         grep -qE '\[ -[rf] [^]]*host[.]shs' "$f" || echo "$f"
-      done | grep -v '^scripts/lib/' | sort -u ) > "$_t/migrated_paths" || :
+      done | grep -v '^scripts/lib/' | sort -u ) > "$_t/migrated_paths" || : &
+    _scan_migrated_pid=$!
+    ( cd "$_r" && grep -rlF 'host.shs' scripts test 2>/dev/null | sort -u ) > "$_t/aware" || : &
+    _scan_aware_pid=$!
+    ( cd "$_r" && grep -rnE '^[[:space:]]*(cp|install)[[:space:]]|^[^#]*([;&|({]|then|do|else)[[:space:]]+(cp|install)[[:space:]]|^[^#]*[;&|({](cp|install)[[:space:]]|shutil[.]copy|required_files' scripts test || : ) > "$_t/raw" &
+    _scan_raw_pid=$!
+    ( cd "$_r" && grep -rlE --include='*.shs' "<<-?[[:space:]]*['\"\\\\]" scripts test 2>/dev/null | grep -v -e '^scripts/lib/' -e '^scripts/check/check-host-shs-standalone-copy[.]shs$' || : ) > "$_t/hd" &
+    _scan_hd_pid=$!
+
+    # migrated = sources host.shs unguarded; a loader that tests [ -r / [ -f
+    # on host.shs first degrades gracefully when copied alone.
+    wait "$_scan_migrated_pid"
     sed 's|.*/||' "$_t/migrated_paths" | sort -u > "$_t/migrated" || :
-    ( cd "$_r" && grep -rlF 'host.shs' scripts test 2>/dev/null | sort -u ) > "$_t/aware" || :
     # copier lines: every command-position `cp`/`install` line and `shutil.copy*`
     # call, plus — in a file that stages from a list (a `required_files`
     # manifest or a generic copy loop `cp [--|-opts] "$src/$rel" "$stage/$rel"`,
@@ -44,7 +55,7 @@ scan() {
     # $VAR`, `set -- $VAR`), and Python `for ... in ...:` / variable list blocks
     # referenced by a `for` loop or `shutil.copy*`. Invocations/comments/prose
     # never stage a file.
-    ( cd "$_r" && grep -rnE '^[[:space:]]*(cp|install)[[:space:]]|^[^#]*([;&|({]|then|do|else)[[:space:]]+(cp|install)[[:space:]]|^[^#]*[;&|({](cp|install)[[:space:]]|shutil[.]copy|required_files' scripts test || : ) > "$_t/raw"
+    wait "$_scan_raw_pid"
     grep -E -v '^[^:]*:[0-9]+:[[:space:]]*#' "$_t/raw" |
         grep -E '^[^:]*:[0-9]+:([[:space:]]*(cp|install)[[:space:]]|.*([;&|({]|then|do|else)[[:space:]]+(cp|install)[[:space:]]|.*[;&|({](cp|install)[[:space:]]|.*shutil[.]copy)' > "$_t/lines" || :
     grep -E 'required_files|^[^:]*:[0-9]+:([[:space:]]*|.*([;&|({]|then|do|else)[[:space:]]+|.*[;&|({])(cp|install)[[:space:]]+((-[A-Za-z-]*|[0-7]{3,4})[[:space:]]+)*"\$[^"]*"[[:space:]]+"\$' "$_t/raw" |
@@ -135,7 +146,7 @@ scan() {
     _hr=$(grep -oE '^host_[a-z0-9_]+\(\)' "$_r/scripts/lib/host.shs" | tr -d '()' | tr '\n' ' ')
     # host_* calls inside a QUOTED heredoc: that text is written out and run
     # later by a fresh shell that never sourced host.shs.
-    ( cd "$_r" && grep -rlE --include='*.shs' "<<-?[[:space:]]*['\"\\\\]" scripts test 2>/dev/null | grep -v -e '^scripts/lib/' -e '^scripts/check/check-host-shs-standalone-copy[.]shs$' || : ) > "$_t/hd"
+    wait "$_scan_hd_pid"
     if [ -s "$_t/hd" ]; then
         # Call position: line start, after ; & | ( { ` or $(, or after
         # if/elif/while/until/then/do/!. Masks are exact: a real
@@ -222,6 +233,7 @@ scan() {
                 }
             }' .github/workflows/*.yml 2>/dev/null || : ) >> "$_out"
     fi
+    wait "$_scan_aware_pid"
     awk -v M="$_t/migrated" -v A="$_t/aware" -v O="$_out" '
         BEGIN { while ((getline l < M) > 0) mig[l] = 1; while ((getline l < A) > 0) aware[l] = 1 }
         {

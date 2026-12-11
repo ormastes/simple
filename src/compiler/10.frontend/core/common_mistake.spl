@@ -1,0 +1,398 @@
+# Common mistakes carried over from other languages.
+#
+# Leaf module (no imports) so the core parser can consult it on its ERROR
+# path without pulling the compiler.frontend.parser package into the parser
+# cycle. Only parser_error / parser_expect call into it, and only for the
+# first error of a parse, so valid input never reaches it (zero cost on the
+# token hot path). The token-level rules flag valid Simple code when used
+# out of context, so the three ambiguous ones are gated on MistakeContext:
+# ExplicitSelf only inside a fn/me parameter list, RustMacro only for
+# `name!(` / `name![` / `name!{` (never the postfix unwrap `x!.f`), and
+# WrongBrackets only right after a declaration name with lookahead past the
+# key (`struct Foo[T]` / `[T,`), never an index such as `xs[N]` or
+# `counts[Color.Red]`.
+#
+# Ported from rust/parser/src/error_recovery.rs.
+
+pub enum CommonMistake:
+    # Python
+    PythonDef           # def instead of fn
+    PythonTrue          # True instead of true
+    PythonFalse         # False instead of false
+    # Rust
+    RustLetMut          # let mut instead of var
+    RustFnMut           # fn(&mut self) instead of me fn()
+    RustLifetime        # 'a not supported
+    RustMacro           # macro! syntax
+    RustTurbofish       # ::<T> instead of <T>
+    # Java/C++
+    JavaPublicClass     # public class instead of pub class
+    JavaVoid            # void instead of no return type
+    JavaNew             # new Type() instead of Type {}
+    JavaThis            # this instead of self
+    CppTemplate         # template<T> instead of <T>
+    CppNamespace        # namespace instead of mod
+    # TypeScript/JavaScript
+    TsFunction          # function instead of fn
+    TsConst             # const instead of val
+    TsLet               # let instead of val
+    TsInterface         # interface instead of trait
+    TsArrowFunction     # => in function definition
+    # C-style
+    CSemicolon          # unnecessary semicolons
+    CTypeFirst          # int x instead of val x: i32
+    # Generic
+    MissingColon        # missing : before block
+    WrongBrackets       # [] instead of <> for generics
+    ExplicitSelf        # (self) parameter when implicit
+    MissingCommaInArgs  # func(x: 10 y: 20)
+    MissingColonBeforeBlock
+    MissingIndentAfterColon
+    WrongIndentLevel
+
+pub fn mistake_message(m: CommonMistake) -> text:
+    match m:
+        case PythonDef:
+            "Use 'fn' to define functions in Simple, not 'def'.\n  Python:  def add(a, b):\n  Simple:  fn add(a, b):"
+        case PythonTrue:
+            "Use lowercase 'true' and 'false' in Simple."
+        case PythonFalse:
+            "Use lowercase 'true' and 'false' in Simple."
+        case RustLetMut:
+            "Use 'var' for mutable, 'val' for immutable.\n  Rust:    let mut x = 5;\n  Simple:  var x = 5"
+        case RustFnMut:
+            "Use 'me' keyword for mutable methods.\n  Rust:    fn update(&mut self) {}\n  Simple:  me update():"
+        case RustLifetime:
+            "Simple doesn't use lifetime annotations. Reference capabilities handle memory safety."
+        case RustTurbofish:
+            "Use <T> directly, not ::<T>."
+        case RustMacro:
+            "Simple uses '@' for macros, not '!'."
+        case JavaPublicClass:
+            "Use 'pub class' or 'pub struct' in Simple."
+        case JavaVoid:
+            "Omit return type for void functions.\n  Java:    void print(String s) {}\n  Simple:  fn print(s: text):"
+        case JavaNew:
+            "Use struct literal: Type(field: value) or Type { field: value }"
+        case JavaThis:
+            # 'self' is implicit in the PARAMETER LIST only, never in field
+            # access: a bare `x = value` inside a method does not assign the
+            # receiver's field. See
+            # doc/08_tracking/bug/interp_implicit_self_field_assignment_silent_noop_2026-07-17.md
+            "Use 'self' instead of 'this'. Field access keeps the 'self.' prefix.\n  Java:    this.x = value;\n  Simple:  self.x = value"
+        case CppTemplate:
+            "Generic parameters come after the name: struct Vec<T>:"
+        case CppNamespace:
+            "Use 'mod' for modules instead of 'namespace'."
+        case TsFunction:
+            "Use 'fn' to define functions."
+        case TsConst:
+            "Use 'val' for immutable variables."
+        case TsLet:
+            "Use 'val' (immutable) or 'var' (mutable)."
+        case TsInterface:
+            "Use 'trait' instead of 'interface'."
+        case TsArrowFunction:
+            # `(x) => e` / `(x, y) => e` / `() => e` ARE supported arrow
+            # lambdas in both parsers. Only the BARE `x => e` form (no
+            # parentheses) is unimplemented, because `=>` is also the
+            # match-arm separator. doc/08_tracking/bug/
+            # seed_parser_arrow_lambda_block_expr_wrapped_return_type_2026-08-23.md
+            "Parenthesise the parameter list: '(x) => x + 1'. A bare 'x => e' is not\n  parsed, because '=>' is also the match-arm separator.\n  Simple:  val add = (a, b) => a + b   # or  \\a, b: a + b"
+        case CSemicolon:
+            "Semicolons are optional in Simple."
+        case CTypeFirst:
+            "Type comes after the name: val x: i32 = 5"
+        case MissingColon:
+            "Function and block definitions require ':' before the body."
+        case WrongBrackets:
+            "Use <> for generic types, not []."
+        case ExplicitSelf:
+            "'self' parameter is implicit in methods."
+        case MissingCommaInArgs:
+            "Missing comma between function arguments."
+        case MissingColonBeforeBlock:
+            "Missing colon before function body."
+        case MissingIndentAfterColon:
+            "Missing indentation after colon."
+        case WrongIndentLevel:
+            "Inconsistent indentation level."
+
+pub fn mistake_suggestion(m: CommonMistake) -> text:
+    match m:
+        case PythonDef: "Replace 'def' with 'fn'"
+        case PythonTrue: "Replace 'True' with 'true'"
+        case PythonFalse: "Replace 'False' with 'false'"
+        case RustLetMut: "Use 'var' instead of 'let mut'"
+        case RustMacro: "Use '@' for macros instead of '!'"
+        case RustFnMut: "Use 'me' keyword instead of '&mut self'"
+        case JavaPublicClass: "Use 'pub class' or 'pub struct'"
+        case JavaVoid: "Omit the return type"
+        case JavaNew: "Use struct literal: Type(field: value)"
+        case JavaThis: "Replace 'this.' with 'self.' (keep the prefix on field access)"
+        case TsFunction: "Replace 'function' with 'fn'"
+        case TsConst: "Replace 'const' with 'val'"
+        case TsLet: "Use 'val' or 'var'"
+        case TsInterface: "Replace 'interface' with 'trait'"
+        case MissingColon: "Add ':' before the body"
+        case WrongBrackets: "Use <> instead of []"
+        case ExplicitSelf: "Remove the 'self' parameter (it's implicit)"
+        case CTypeFirst: "Use 'val' or 'var' with the type after the name: val x: i32"
+        case MissingCommaInArgs: "Insert missing comma"
+        case _: "See error message for details"
+
+# ============================================================================
+# Mistake Detection
+# ============================================================================
+
+# Context the token sequence alone cannot provide.
+struct MistakeContext:
+    after_next_lexeme: text   # token after next_lexeme; "" when unknown
+    in_param_list: bool       # current token sits inside a fn/me parameter list
+    after_decl_name: bool     # previous token is the name of a declaration header
+
+# No context: every gated rule stays silent.
+pub fn mistake_context_none() -> MistakeContext:
+    MistakeContext(after_next_lexeme: "", in_param_list: false, after_decl_name: false)
+
+# Known C-type names for CTypeFirst detection
+val C_TYPE_NAMES = ["int", "uint", "float", "double", "char", "long",
+                     "short", "byte", "boolean", "void", "string", "String"]
+
+pub fn detect_common_mistake(current_lexeme: text, current_kind: text,
+                         prev_kind: text, next_lexeme: text?,
+                         next_kind: text?, ctx: MistakeContext) -> CommonMistake?:
+    """Detect common mistakes from other languages based on token sequence."""
+    # Absent lookahead reads as an empty token: no rule matches on it.
+    val next_lex = next_lexeme ?? ""
+    val next_k = next_kind ?? ""
+
+    # Python: def
+    if current_lexeme == "def" and current_kind == "Identifier":
+        return CommonMistake.PythonDef
+
+    # `None` is a valid Simple enum/unit variant. This token-level recovery
+    # pass has no type information, so it must not warn on ambiguous None uses.
+    if current_lexeme == "None" and current_kind == "Identifier":
+        return None
+
+    # Python: True/False (not in enum/declaration contexts — enum variant names start lines)
+    if current_lexeme == "True" and current_kind == "Identifier":
+        if prev_kind != "Newline" and prev_kind != "Indent":
+            return CommonMistake.PythonTrue
+    if current_lexeme == "False" and current_kind == "Identifier":
+        if prev_kind != "Newline" and prev_kind != "Indent":
+            return CommonMistake.PythonFalse
+
+    # Rust: let mut
+    if prev_kind == "Let" and current_lexeme == "mut" and current_kind == "Identifier":
+        return CommonMistake.RustLetMut
+
+    # `let` lexes as an Identifier (no Let kind reaches here from the pure
+    # lexer), so `let mut x` / `let x` are recognised on the `let` token by
+    # what follows it. `let` alone (a binder, `val let = ...`) is not flagged.
+    if current_lexeme == "let" and (current_kind == "Identifier" or current_kind == "Let"):
+        if next_k == "Identifier":
+            if next_lex == "mut":
+                return CommonMistake.RustLetMut
+            return CommonMistake.TsLet
+
+    # Python: explicit `self` parameter, `def area(self)` / `(self, x)`.
+    # A call argument `f(self)` is lexically identical, so this fires only
+    # inside a fn/me parameter list.
+    if current_lexeme == "self" and current_kind == "Identifier" and prev_kind == "LParen" and ctx.in_param_list:
+        val after_self = next_k
+        if after_self == "RParen" or after_self == "Comma":
+            return CommonMistake.ExplicitSelf
+
+    # Rust: macro invocation `name!(...)`. `!=` lexes as one token, so a bare
+    # `!` right after an identifier is the macro bang -- or the postfix
+    # force-unwrap `opt!.field` / `opt!)`. Only a bang that opens an argument
+    # list, array or block is the macro form.
+    if current_kind == "Identifier" and next_lex == "!":
+        val opener = ctx.after_next_lexeme
+        if opener == "(" or opener == "[" or opener == "{":
+            return CommonMistake.RustMacro
+
+    # Java: public class
+    if current_lexeme == "public" and current_kind == "Identifier":
+        if next_lex == "class":
+            return CommonMistake.JavaPublicClass
+
+    # Java: void (not after ->)
+    if current_lexeme == "void" and current_kind == "Identifier" and prev_kind != "Arrow":
+        return CommonMistake.JavaVoid
+
+    # Java: this
+    if current_lexeme == "this" and current_kind == "Identifier":
+        return CommonMistake.JavaThis
+
+    # TS: `function name`; `function` remains a valid Simple binder/field name.
+    if current_lexeme == "function" and current_kind == "Identifier":
+        if next_k == "Identifier":
+            return CommonMistake.TsFunction
+
+    # TS: const
+    if current_lexeme == "const" and current_kind == "Identifier":
+        return CommonMistake.TsConst
+
+    # TS: interface (not as a dotted module-path segment,
+    # e.g. `use std.common.torch.interface.{...}`)
+    if current_lexeme == "interface" and current_kind == "Identifier":
+        if prev_kind != "Dot" and next_lex != ".":
+            return CommonMistake.TsInterface
+
+    # C++: namespace (not as a dotted access, call, or binder — `namespace`
+    # is a legal Simple identifier; src/app/build/targets/action_identity.spl
+    # and others use it as a local variable. Only the declaration shape
+    # `namespace <ident>` is the C++ mistake.)
+    if current_lexeme == "namespace" and current_kind == "Identifier":
+        if next_k == "Identifier":
+            return CommonMistake.CppNamespace
+
+    # C++: template (only when followed by '<', i.e. template<T>;
+    # a bare identifier named `template` is valid Simple code)
+    if current_lexeme == "template" and current_kind == "Identifier":
+        if next_lex == "<":
+            return CommonMistake.CppTemplate
+
+    # Rust: turbofish ::<
+    if current_kind == "Lt":
+        if prev_kind == "DoubleColon":
+            return CommonMistake.RustTurbofish
+
+    # Wrong brackets for generics: `Name[T]` right after a declaration name.
+    # `List[T]` and the index expressions `buf[MAX_LEN]` / `xs[N]` /
+    # `counts[Color.Red]` are lexically identical up to the key, so this needs
+    # the declaration context AND a key that closes the list (`]` or `,`
+    # after it), plus a capitalised key that is not SCREAMING_SNAKE_CASE.
+    if current_kind == "LBracket" and prev_kind == "Identifier" and ctx.after_decl_name:
+        val closes = ctx.after_next_lexeme == "]" or ctx.after_next_lexeme == ","
+        if next_k == "Identifier" and closes:
+            val key = next_lex
+            if key != "":
+                val capitalised = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(key[0:1])
+                val screaming_const = key.contains("_") and key.to_upper() == key
+                if capitalised and not screaming_const:
+                    return CommonMistake.WrongBrackets
+
+    # C-style type-first: `int x` -- a C type name followed by a name token
+    # (same rule as the Rust seed: the next token's kind, not its spelling).
+    if C_TYPE_NAMES.contains(current_lexeme) and current_kind == "Identifier":
+        if next_k == "Identifier":
+            return CommonMistake.CTypeFirst
+
+    None
+
+# ============================================================================
+# Error-path hint
+# ============================================================================
+
+val DECL_HEADER_WORDS = ["struct", "class", "enum", "trait", "fn", "me", "type",
+                         "union", "actor", "bitfield"]
+
+fn _cm_is_word_byte(c: i64) -> bool:
+    (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+
+# Token kind name (recovery spelling) for a lexeme.
+pub fn mistake_kind_for_lexeme(lexeme: text) -> text:
+    if lexeme == "": return "Newline"
+    if _cm_is_word_byte(lexeme.byte_at(0)): return "Identifier"
+    if lexeme == "(": return "LParen"
+    if lexeme == ")": return "RParen"
+    if lexeme == ",": return "Comma"
+    if lexeme == "::": return "DoubleColon"
+    if lexeme == "->": return "Arrow"
+    if lexeme == ".": return "Dot"
+    if lexeme == "<": return "Lt"
+    if lexeme == "[": return "LBracket"
+    if lexeme == "!": return "Bang"
+    lexeme
+
+# The token that ends at byte `end` of `src`, scanning backwards over spaces
+# and tabs. Returns (lexeme, start); a line break before any token yields
+# ("", position) -- the Newline kind -- unless `skip_newlines` (inside
+# brackets, where the lexer emits no Newline token).
+fn _cm_prev_token(src: text, end: i64, skip_newlines: bool) -> (text, i64):
+    var i = end - 1
+    while i >= 0 and (src.byte_at(i) == 32 or src.byte_at(i) == 9 or src.byte_at(i) == 13 or (skip_newlines and src.byte_at(i) == 10)):
+        i = i - 1
+    if i < 0 or src.byte_at(i) == 10:
+        return ("", i)
+    val c = src.byte_at(i)
+    if _cm_is_word_byte(c):
+        var s = i
+        while s > 0 and _cm_is_word_byte(src.byte_at(s - 1)):
+            s = s - 1
+        return (src.substring(s, i + 1), s)
+    if i > 0:
+        val two = src.substring(i - 1, i + 1)
+        if two == "::" or two == "->":
+            return (two, i - 1)
+    (src.substring(i, i + 1), i)
+
+# True when the end of `src` is inside an unclosed `(` that opens the
+# parameter list of `fn name(` / `me name(` (optionally `name<...>(`).
+# Byte-based, so a parameter list spanning several lines is still found.
+fn _cm_in_param_list(src: text) -> bool:
+    var depth = 0
+    var i = src.byte_len() - 1
+    while i >= 0:
+        val c = src.byte_at(i)
+        if c == 41 or c == 93 or c == 125:
+            depth = depth + 1
+        elif c == 40 or c == 91 or c == 123:
+            if depth == 0:
+                if c != 40:
+                    return false
+                val head = _cm_prev_token(src, i, true)
+                var name = head.0
+                var name_start = head.1
+                if name == ">":
+                    # Skip a generic parameter list: name<T, U>(
+                    var angle = 0
+                    var j = name_start
+                    while j >= 0:
+                        val a = src.byte_at(j)
+                        if a == 62:
+                            angle = angle + 1
+                        elif a == 60:
+                            angle = angle - 1
+                            if angle == 0:
+                                break
+                        j = j - 1
+                    if j < 0:
+                        return false
+                    val inner = _cm_prev_token(src, j, true)
+                    name = inner.0
+                    name_start = inner.1
+                if mistake_kind_for_lexeme(name) != "Identifier":
+                    return false
+                val kw = _cm_prev_token(src, name_start, true)
+                return kw.0 == "fn" or kw.0 == "me"
+            depth = depth - 1
+        i = i - 1
+    false
+
+# One-line hint for the error at a token, or "" when no mistake matches.
+# `before` is the source text that precedes the error token (a bounded
+# window is enough); the caller supplies the token and two of lookahead.
+pub fn common_mistake_error_hint(before: text, cur_lexeme: text, cur_kind: text,
+                                 next_lexeme: text, next_kind: text,
+                                 after_next_lexeme: text) -> text:
+    val in_params = _cm_in_param_list(before)
+    val prev = _cm_prev_token(before, before.byte_len(), in_params)
+    val prev_kind = mistake_kind_for_lexeme(prev.0)
+    var after_decl_name = false
+    if prev_kind == "Identifier":
+        val prev_prev = _cm_prev_token(before, prev.1, false)
+        after_decl_name = DECL_HEADER_WORDS.contains(prev_prev.0)
+    val ctx = MistakeContext(after_next_lexeme: after_next_lexeme,
+                             in_param_list: in_params,
+                             after_decl_name: after_decl_name)
+    val found = detect_common_mistake(cur_lexeme, cur_kind, prev_kind,
+                                      Some(next_lexeme), Some(next_kind), ctx)
+    if val m = found:
+        val first_line = mistake_message(m).split("\n")[0]
+        return " -- hint: " + first_line + " (" + mistake_suggestion(m) + ")"
+    ""

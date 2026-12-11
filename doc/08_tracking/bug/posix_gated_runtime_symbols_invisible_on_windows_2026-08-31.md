@@ -332,3 +332,51 @@ guard) still rejected.
 ## Lane disposition 2026-11-13 (live-p3-l4, work/live-p3-l4-20261113, base f790f7f266e)
 
 Concurs with the 2026-11-13 gpu-lane addendum: the §2 refutation stands (0 referenced POSIX-gated-only symbols; the 90 was the census counting POSIX halves of if/else pairs), and the Step 1 static guard enhancement (`--target` + `c_source_target_excluded` tier + per-target baseline for `extern-backing-census.shs`) was NOT attempted here for the same reason the gpu lane gave — the ratchet's oracle today is `nm --defined-only` on the deployed Linux binary with hardcoded glibc paths, so on this Windows host any guard change would be unverifiable end-to-end ("does not run on Windows" is not evidence of a fix). The committed awk evaluator remains available. No in-lane change. Owner: guard lane with a Linux artifact to validate against; explicitly-rejected path (§4 census heuristic as guard) still rejected.
+
+---
+
+## 2026-12-11 addendum — Step 1 landed (rel100-ss2-p2a, Linux aarch64 host)
+
+§6 Step 1 is implemented as a static tier that needs no binary and no `nm`:
+
+```sh
+sh scripts/check/extern-backing-census.shs --target <triple> [out.tsv]
+sh scripts/check/check-unbacked-extern-ratchet.shs --target <triple>
+```
+
+Measured on `origin/release/1.0.0` @ `84876d22ff4`:
+
+| target model | definition sites | non-static names | `c_source_target_excluded` | not actionable |
+|---|---|---|---|---|
+| windows | 4,994 | 2,538 | **11** | 34 |
+| linux | 4,994 | 2,538 | 0 | 7 |
+| macos | 4,994 | 2,538 | 0 | 12 |
+| freebsd | 4,994 | 2,538 | 0 | 12 |
+
+The Windows 11 are exactly the `rt_win32_*` names of §3, all by `file_list`
+(`hosted_win32.c`), reproduced from the tree rather than seeded by hand; they
+are frozen in `scripts/check/unbacked_extern_baseline.target-windows.txt`
+(`PASS — 11 unbacked extern symbol(s) checked, 0 new, 0 stale`). No symbol is
+actionable by `gate` on any model, which agrees with §2.
+
+Differences from the §6 sketch, and what is still open:
+
+- The baseline is keyed by target **OS** (`target-windows`), not by triple: the
+  model has no axis that separates `-gnu` from `-msvc`.
+- Only the Windows baseline exists. A target without a baseline file is
+  `ERROR — nothing was checked`, as is a triple the model does not know.
+- The committed evaluator (`data/posix_gate_availability_2026-08-31.awk`)
+  treats `"%s/*"` inside a string literal as a comment opener and skips
+  `runtime_core_host_services.c:405-474`, `#else` included. It cannot change
+  the Windows figures of §2 (the skipped region only hides POSIX branches) but
+  it reported 22 false exclusions under the Linux model. The census copy blanks
+  string and char literals first; the selftest pins it.
+- Headers are scanned as well: `rt_linux_group_*` keep their Linux definitions
+  in `runtime_linux_group_owner_impl.h`, and a `.c`-only scan read their
+  non-Linux stubs as "excluded on Linux" (22 names).
+- The Rust source lists are read with a line model of three idioms (target
+  `if` blocks, `else`, `*source == "x.c" && <cond> { continue; }` filters).
+  Anything it does not understand, and a file no list names, counts as
+  possibly present — the tier can miss, it cannot invent.
+- Not wired into `config/check/must_check_gates.sdn`; Step 2 (the `nm` oracle
+  on a Windows link artifact) is untouched and still blocked on that artifact.

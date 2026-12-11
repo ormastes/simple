@@ -14,7 +14,7 @@
 #   parser_decls.spl        — declaration and module body parsing
 
 use compiler.core.tokens.{tok_kind_name, keyword_lookup}
-use compiler.core.tokens.{TOK_IDENT}
+use compiler.core.tokens.{TOK_IDENT, TOK_KW_SELF}
 use compiler.core.tokens.{TOK_INT_LIT}
 use compiler.core.tokens.{TOK_KW_FN, TOK_KW_DYN}
 use compiler.core.tokens.{TOK_LT, TOK_GT, TOK_LT_GENERIC}
@@ -32,6 +32,8 @@ use compiler.frontend.core.lexer.{lex_token_kind, lex_token_text, lex_token_line
 use compiler.frontend.core.lexer.{lex_cur_suffix_get}
 use compiler.frontend.core.lexer.{lex_snapshot_save, lex_snapshot_rollback}
 use compiler.frontend.core.lexer.{lex_token_start_get, lex_token_end_get}
+use compiler.frontend.core.lexer.{lex_source_slice}
+use compiler.frontend.core.common_mistake.{common_mistake_error_hint, mistake_kind_for_lexeme}
 use compiler.core.ast.{module_set_path, module_get_path}
 use compiler.core.ast.{ast_reset}
 use compiler.core.ast.{decl_pools_promote_transient_owners}
@@ -573,6 +575,49 @@ fn parser_match_tok(expected: i64) -> bool:
     parser_advance()
     true
 
+# Common-mistake hint for the error being recorded at the current token, as a
+# " -- hint: ..." suffix, or "". ERROR path only and only for the first error
+# of a parse (later ones are usually cascade noise), so valid input never
+# reaches it and the token hot path pays nothing. The preceding source window
+# gives the previous token and the fn/me parameter-list context; two tokens
+# of lookahead come from a lexer snapshot that is rolled back.
+fn par_common_mistake_hint() -> text:
+    if parser_error_count() > 0:
+        return ""
+    val start = lex_token_start_get()
+    var window_start = start - 4096
+    if window_start < 0:
+        window_start = 0
+    val before = lex_source_slice(window_start, start)
+    val cur_text = par_text_get()
+    val cur_kind = par_mistake_kind_name(par_kind_get(), cur_text)
+    val snap = lex_snapshot_save()
+    val (nums, txt) = parser_tok_save()
+    parser_advance()
+    val next_text = par_text_get()
+    val next_kind = par_mistake_kind_name(par_kind_get(), next_text)
+    parser_advance()
+    val after_next_text = par_text_get()
+    lex_snapshot_rollback(snap)
+    parser_tok_restore(nums, txt)
+    common_mistake_error_hint(before, cur_text, cur_kind, next_text, next_kind, after_next_text)
+
+# Token kind in the recovery table's spelling. Keywords other than `self`
+# never read as identifiers, so a valid keyword is not taken for a mistake.
+fn par_mistake_kind_name(kind: i64, lexeme: text) -> text:
+    if kind == TOK_IDENT or kind == TOK_KW_SELF:
+        return "Identifier"
+    if kind == TOK_NEWLINE:
+        return "Newline"
+    if kind == TOK_INDENT:
+        return "Indent"
+    if kind == TOK_DEDENT or kind == TOK_EOF:
+        return "EOF"
+    val mapped = mistake_kind_for_lexeme(lexeme)
+    if mapped == "Identifier":
+        return "Keyword"
+    mapped
+
 fn parser_expect(expected: i64) -> bool:
     if par_kind_get() == expected:
         parser_advance()
@@ -583,19 +628,21 @@ fn parser_expect(expected: i64) -> bool:
     # check_dbs.spl for errors actually raised while parsing an earlier
     # module — see bootstrap stage4 "check_dbs cross-module desync"). Include
     # module_get_path() to match parser_error()'s format below.
-    val msg = "path " + module_get_path() + " line " + int_to_str(par_line_get()) + ":" + int_to_str(par_col_get()) + ": expected " + tok_kind_name(expected) + ", got " + tok_kind_name(par_kind_get()) + " '" + par_text_get() + "'"
+    val hint = par_common_mistake_hint()
+    val msg = "path " + module_get_path() + " line " + int_to_str(par_line_get()) + ":" + int_to_str(par_col_get()) + ": expected " + tok_kind_name(expected) + ", got " + tok_kind_name(par_kind_get()) + " '" + par_text_get() + "'" + hint
     if not par_state.par_diagnostics_suppressed:
         print "[parser_error] {msg}"
         par_state.par_diagnostic_emit_count = par_state.par_diagnostic_emit_count + 1
     par_had_error_set(true)
     par_had_error_mirror_set()
     par_record_error(msg)
-    val short_msg = "expected " + tok_kind_name(expected) + ", got " + tok_kind_name(par_kind_get()) + " '" + par_text_get() + "'"
+    val short_msg = "expected " + tok_kind_name(expected) + ", got " + tok_kind_name(par_kind_get()) + " '" + par_text_get() + "'" + hint
     par_record_error_at(par_line_get(), par_col_get(), par_text_get().byte_len(), short_msg, tok_kind_name(expected), tok_kind_name(par_kind_get()))
     par_first_error_mirror_set(par_line_get(), par_col_get(), short_msg)
     false
 
-pub fn parser_error(msg: text):
+pub fn parser_error(reason: text):
+    val msg = reason + par_common_mistake_hint()
     val full = "line " + int_to_str(par_line_get()) + ":" + int_to_str(par_col_get()) + ": " + msg
     if not par_state.par_diagnostics_suppressed:
         print "[parser_error] {full}"

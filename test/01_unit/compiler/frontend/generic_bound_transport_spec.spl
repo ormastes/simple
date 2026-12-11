@@ -198,3 +198,57 @@ describe "const generic parameter transport":
         expect(params.len()).to_equal(1)
         expect(params[0].name).to_equal("N")
         expect(params[0].bounds.len()).to_equal(0)
+
+fn const_param_lowering_errors(source: text) -> text:
+    val parsed = bound_transport_parse(source)
+    var lowering = HirLowering.with_filename("bound_transport.spl")
+    lowering.lower_module(parsed)
+    var all = ""
+    for e in lowering.errors:
+        all = all + e.message + "\n"
+    all
+
+describe "const generic parameters fail closed":
+    it "records the const parameter type on ParserTypeParam":
+        step("const_type is the declared type text; an ordinary type parameter has None")
+        val parsed = bound_transport_parse("fn fill<T: First, const N: usize>(x: T) -> T:\n    x\n")
+        val params = parsed.functions["fill"].type_params
+        expect(params[0].const_type.is_some()).to_be(false)
+        expect(params[1].const_type.is_some()).to_be(true)
+        expect(params[1].const_type.unwrap()).to_equal("usize")
+
+    it "keeps const_type through the flat pool cache":
+        step("The #const: row marker round-trips; the converter fills const_type from it")
+        val source = "fn g<const N: i64>() -> i64:\n    0\n"
+        flat_pool_capture_arm()
+        val original = parse_and_build_module_scoped(source, "const_cache2.spl", false)
+        val blob = flat_pool_capture_take()
+        val restored = build_module_from_flat_pool_blob(blob, source, "const_cache2.spl")
+        expect(restored.is_some()).to_be(true)
+        val params = restored.unwrap().functions["g"].type_params
+        expect(params[0].const_type.unwrap()).to_equal("i64")
+
+    it "rejects a const parameter on a function at HIR lowering":
+        step("N must not lower as an ordinary type parameter")
+        expect(const_param_lowering_errors("fn g<const N: i64>() -> i64:\n    0\n")).to_contain("const generic parameters are not supported")
+
+    it "rejects a const parameter on a struct at HIR lowering":
+        expect(const_param_lowering_errors("struct Buf<T, const N: usize>:\n    first: T\n")).to_contain("const generic parameters are not supported")
+
+    it "rejects a const parameter on an enum at HIR lowering":
+        expect(const_param_lowering_errors("enum Slot<const N: i64>:\n    Empty\n")).to_contain("const generic parameters are not supported")
+
+    it "rejects a const parameter on a type alias at HIR lowering":
+        step("type Arr<const N: i64> must not lower N as an ordinary alias formal")
+        val parsed = bound_transport_parse("type Arr<const N: i64> = [i64]\n")
+        expect(parsed.type_aliases["Arr"].type_params[0].const_type.unwrap()).to_equal("i64")
+        expect(const_param_lowering_errors("type Arr<const N: i64> = [i64]\n")).to_contain("const generic parameters are not supported")
+
+    it "does not reject an ordinary type parameter":
+        expect(const_param_lowering_errors("fn h<T>(x: T) -> T:\n    x\n")).to_equal("")
+
+    it "rejects a const parameter where the parser keeps only binder names":
+        step("impl headers drop bound rows; the marker must not vanish silently")
+        val parsed = parse_full_frontend("struct Buf:\n    n: i64\nimpl<const N: i64> Buf:\n    fn get() -> i64:\n        0\n", "const_impl.spl", "const_impl", Logger(level: 0))
+        expect(parser_has_errors()).to_be(true)
+        expect(parser_get_errors().join("\n")).to_contain("const generic parameters are not supported")

@@ -87,7 +87,8 @@ Startup resolution strictly separates **build host identity** (which executes co
 
 1. **Single Authoritative Resolver:** Both `src/runtime/startup/CMakeLists.txt` (removing the `linux` and `CMAKE_SIZEOF_VOID_P` fallbacks) and `llvm_native_link_hosted_support.spl` consult `TargetHIR` (`mir_target_hir_asm_guard.spl`) and record `NativeEntryObjectV2` plus `(host_id, target_id)` in cache keys and receipts. Unknown targets or missing `@naked` implementations fail **before link**.
 2. **Execution-Mode Contracts:**
-   - **Hosted Executables (`linux`, `windows`, `macos`, `freebsd`):** `@naked` `start.spl` decodes ABI entry registers/stack and jumps to Simple `crt_common.spl` (`spl_thread_init` → forward `init_array` → `spl_init_args` → `main` → reverse `fini_array` → `__spl_exit`).
+   - **Hosted Executables (`linux`, `windows`, `freebsd`):** `@naked` `start.spl` decodes ABI entry registers/stack and jumps to Simple `crt_common.spl` (`spl_thread_init` → forward `init_array` → `spl_init_args` → `main` → reverse `fini_array` → `__spl_exit`).
+   - **Hosted Executables (`macos`):** dyld owns `__mod_init_func` / `__mod_term_func`; `__spl_exit` calls libSystem `exit`. Do not invoke those section functions manually or add ELF init/fini arrays. Implementation and native verification are tracked in [TODO #1150](../../../08_tracking/todo/macos_crt_dyld_lifecycle_2026-12-11.md).
    - **Bare Metal:** Board/HAL-verified reset state, stack pointer, `.data`/`.bss` initialization, vector table, linker-script addresses, and DMA/cache barriers.
    - **Shared Modules / WASI / Embedded Hosts:** Use their declared call-in or import contract; never link a process `_start` into a shared library or module.
 3. **Interpreter Boundary:** The interpreter models specified startup effects or calls a qualified native leaf matching the **actual host**; it never executes foreign-target assembly.

@@ -24,20 +24,22 @@ shown for each mistake.
 - Java: `public class`
 - C: Type-first declarations (`int x`)
 
-## GAP (open)
+## Gated rules
 
-`CommonMistake` has variants with messages but no detection branch in
-`detect_common_mistake`: `ExplicitSelf`, `RustMacro`, `TsLet`, `WrongBrackets`.
-`mistake_suggestion(CTypeFirst)` falls through to the generic `case _` text.
-The cases asserting those behaviours fail until they are implemented.
+`ExplicitSelf`, `RustMacro` and `WrongBrackets` are lexically ambiguous with
+valid Simple (`f(self)`, `opt!.field`, `xs[N]`), so they fire only with a
+`MistakeContext` saying the token is in a fn/me parameter list, the bang opens
+an argument list, or the bracket follows a declaration name and the key closes
+it. The parser consults the table on its error path only, appending a
+`-- hint:` to the first error.
 
 ## API
 
 ```simple
-use compiler.frontend.parser.recovery.{CommonMistake, mistake_message, mistake_suggestion, detect_common_mistake}
+use compiler.frontend.parser.recovery.{CommonMistake, MistakeContext, mistake_context_none, mistake_message, mistake_suggestion, detect_common_mistake}
 
-# current token lexeme + kind, previous token kind, optional next token
-val found = detect_common_mistake("def", "Identifier", "Newline", Some("add"), Some("Identifier"))
+# current token lexeme + kind, previous token kind, optional next token, context
+val found = detect_common_mistake("def", "Identifier", "Newline", Some("add"), Some("Identifier"), mistake_context_none())
 if val m = found:
     val message = mistake_message(m)
     val suggestion = mistake_suggestion(m)
@@ -65,7 +67,7 @@ Covers the behavior asserted here; platform-specific behavior is out of scope.
 # @manual: primary
 
 use std.spec.step
-use compiler.frontend.parser.recovery.{CommonMistake, mistake_message, mistake_suggestion, detect_common_mistake}
+use compiler.frontend.parser.recovery.{CommonMistake, MistakeContext, mistake_context_none, mistake_message, mistake_suggestion, detect_common_mistake}
 
 
 # ============================================================================
@@ -74,7 +76,11 @@ use compiler.frontend.parser.recovery.{CommonMistake, mistake_message, mistake_s
 
 fn detect(lexeme: text, kind: text, prev_kind: text, next_lexeme: text, next_kind: text) -> CommonMistake?:
     """Token-sequence probe: `lexeme` (of `kind`) after a `prev_kind` token, before `next_lexeme`."""
-    detect_common_mistake(lexeme, kind, prev_kind, Some(next_lexeme), Some(next_kind))
+    detect_common_mistake(lexeme, kind, prev_kind, Some(next_lexeme), Some(next_kind), mistake_context_none())
+
+fn detect_in(lexeme: text, kind: text, prev_kind: text, next_lexeme: text, next_kind: text, ctx: MistakeContext) -> CommonMistake?:
+    """Same probe with the context the gated rules need (parameter list, declaration header, token after next)."""
+    detect_common_mistake(lexeme, kind, prev_kind, Some(next_lexeme), Some(next_kind), ctx)
 
 fn detects_as(found: CommonMistake?, want: CommonMistake) -> bool:
     if val m = found:
@@ -149,8 +155,9 @@ describe "Python Syntax Detection":
     context "self parameter":
         it "detects explicit self parameter":
             # Python `def area(self):` -- Simple methods take self implicitly.
-            # GAP: detect_common_mistake has no ExplicitSelf branch.
-            val found = detect("self", "Identifier", "LParen", ")", "RParen")
+            # Gated: only inside a fn/me parameter list; `f(self)` is a call.
+            val found = detect_in("self", "Identifier", "LParen", ")", "RParen", MistakeContext(after_next_lexeme: ":", in_param_list: true, after_decl_name: false))
+            expect(detect("self", "Identifier", "LParen", ")", "RParen").is_none()).to_equal(true)
             expect(detects_as(found, CommonMistake.ExplicitSelf)).to_equal(true)
 
         it "suggests implicit self":
@@ -201,8 +208,9 @@ describe "Rust Syntax Detection":
             # @req REQ-SSPEC-SYSTEM
             step("detects Rust macro !")
             # `println!(...)` -- identifier immediately followed by '!'.
-            # GAP: detect_common_mistake has no RustMacro branch.
-            val found = detect("println", "Identifier", "Newline", "!", "Bang")
+            # Gated: the bang must open an argument list; `opt!.field` is a postfix unwrap.
+            val found = detect_in("println", "Identifier", "Newline", "!", "Bang", MistakeContext(after_next_lexeme: "(", in_param_list: false, after_decl_name: false))
+            expect(detect_in("opt", "Identifier", "Newline", "!", "Bang", MistakeContext(after_next_lexeme: ".", in_param_list: false, after_decl_name: false)).is_none()).to_equal(true)
             expect(detects_as(found, CommonMistake.RustMacro)).to_equal(true)
 
         it "suggests @ instead of !":
@@ -357,8 +365,9 @@ describe "Bracket Syntax Detection":
             step("detects wrong brackets for generics")
             # `fn first[T](xs: [T])` -- '[' right after a declaration name,
             # opening a type-parameter list.
-            # GAP: detect_common_mistake has no WrongBrackets branch.
-            val found = detect("[", "LBracket", "Identifier", "T", "Identifier")
+            # Gated: only right after a declaration name, with the key closing the list.
+            val found = detect_in("[", "LBracket", "Identifier", "T", "Identifier", MistakeContext(after_next_lexeme: "]", in_param_list: false, after_decl_name: true))
+            expect(detect("[", "LBracket", "Identifier", "T", "Identifier").is_none()).to_equal(true)
             expect(detects_as(found, CommonMistake.WrongBrackets)).to_equal(true)
 
         it "does not flag index expressions":
