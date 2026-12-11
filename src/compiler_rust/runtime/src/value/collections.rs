@@ -3828,6 +3828,9 @@ pub extern "C" fn rt_array_reserve(array: RuntimeValue, additional: i64) -> bool
 /// frontend values. Each parser thread owns at most one scope.
 extern "C" {
     fn rt_transient_raw_scope_begin() -> i32;
+    /// Todo 1149: 1 = the live transient scope reclaims the raw block, 0 = a
+    /// registered block no scope owns, -1 = not a registered raw block.
+    fn spl_raw_block_scope_owner_v1(ptr: usize) -> i32;
     fn rt_transient_raw_scope_pause() -> i32;
     fn rt_transient_raw_scope_end() -> i32;
     fn rt_transient_raw_words(value: i64, words: *mut *const usize, canonical_ptr: *mut usize) -> i64;
@@ -5003,6 +5006,29 @@ pub extern "C" fn rt_string_free(value: RuntimeValue) -> i64 {
 pub extern "C" fn rt_string_unscoped(value: RuntimeValue) -> i64 {
     let is_string = get_typed_ptr::<RuntimeString>(value, HeapObjectType::String).is_some();
     i64::from(is_string && !transient_or_session_heap_live())
+}
+
+/// Todo 1149: 1 when the object a local's `Let` just stored -- a raw struct
+/// block, or a heap array/enum holding struct blocks -- is owned by no
+/// transient scope or session, so only the compiler's block-end release can
+/// free it. The compiler releases only an object whose creation answered 1: a
+/// scope end (even one reached through a wrapper fn) may free a scoped object
+/// mid-block and its address be reused, which a release-time check cannot
+/// tell apart. A raw block answers from its registry entry (a paused scope's
+/// block is unowned); any other heap value answers 0 while a transient scope
+/// or session is live. Twin of C's rt_object_unscoped (runtime_native.c).
+#[no_mangle]
+pub extern "C" fn rt_object_unscoped(value: RuntimeValue) -> i64 {
+    use super::tags::{TAG_HEAP, TAG_MASK};
+    if value.0 & TAG_MASK != TAG_HEAP {
+        return 0;
+    }
+    // No scope or session live: nothing can own the object (a raw scope is
+    // only ever opened with the transient heap scope). The common case.
+    if !transient_or_session_heap_live() {
+        return 1;
+    }
+    i64::from(unsafe { spl_raw_block_scope_owner_v1((value.0 & !TAG_MASK) as usize) } == 0)
 }
 
 /// Todo 1125: the compiler's release of a string it proved dead; frees only

@@ -1111,7 +1111,13 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
             _ => false,
         };
         let key = expr as *const HirExpr as usize;
-        let slot = (fresh && !self.temp_object_regs.contains_key(&key)).then_some(reg);
+        let slot = if fresh && !self.temp_object_regs.contains_key(&key) && self.block_array_release {
+            // Todo 1149: ownership is decided now; a later operand of the
+            // consumer may end the transient scope that owns the block.
+            Some((reg, self.emit_object_unscoped_answer(reg)?))
+        } else {
+            None
+        };
         self.temp_object_regs.insert(key, slot);
         Ok(())
     }
@@ -1129,9 +1135,14 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
         let Some(temps) = self.temp_object_releases.consumers.get(&(expr as *const HirExpr as usize)).cloned() else {
             return Ok(());
         };
-        let regs: Vec<(crate::mir::VReg, TypeId)> = temps
+        let regs: Vec<(crate::mir::VReg, crate::mir::VReg, TypeId)> = temps
             .iter()
-            .filter_map(|(t, ty)| self.temp_object_regs.remove(t).flatten().map(|reg| (reg, *ty)))
+            .filter_map(|(t, ty)| {
+                self.temp_object_regs
+                    .remove(t)
+                    .flatten()
+                    .map(|(reg, flag)| (reg, flag, *ty))
+            })
             .collect();
         if regs.is_empty() || !self.block_array_release {
             return Ok(());
@@ -1175,7 +1186,7 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
         };
         let nargs = operands.len();
         let field_read = callee.is_none();
-        for (reg, ty) in regs {
+        for (reg, flag, ty) in regs {
             let positions: Vec<usize> = operands.iter().filter(|(r, _)| *r == reg).map(|(_, p)| *p).collect();
             let borrowed = !positions.is_empty()
                 && (field_read
@@ -1185,7 +1196,7 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
                             .is_some_and(|name| self.borrow_summary.object_param_borrows(name, *p, nargs, ty))
                     }));
             if borrowed {
-                self.emit_object_release_reg(reg)?;
+                self.emit_object_release_reg_if_unscoped(reg, flag)?;
             }
         }
         Ok(())
@@ -1220,6 +1231,42 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
         }
         self.emit_object_release_reg(reg)?;
         Ok(true)
+    }
+
+    /// [`Self::emit_object_release_reg`] only when `flag`, the
+    /// `rt_object_unscoped` answer taken right after `reg` was made, is 1
+    /// (todo 1149): a scope end between creation and release already freed
+    /// a scoped block. Lowering continues in the join block.
+    pub(super) fn emit_object_release_reg_if_unscoped(
+        &mut self,
+        reg: crate::mir::VReg,
+        flag: crate::mir::VReg,
+    ) -> super::lowering_core::MirLowerResult<()> {
+        let (release_block, join) = self.with_func(|func, current_block| {
+            let (one, unscoped) = (func.new_vreg(), func.new_vreg());
+            let release_block = func.new_block();
+            let join = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block
+                .instructions
+                .push(crate::mir::MirInst::ConstInt { dest: one, value: 1 });
+            block.instructions.push(crate::mir::MirInst::BinOp {
+                dest: unscoped,
+                op: crate::hir::BinOp::Eq,
+                left: flag,
+                right: one,
+            });
+            block.terminator = crate::mir::Terminator::Branch {
+                cond: unscoped,
+                then_block: release_block,
+                else_block: join,
+            };
+            (release_block, join)
+        })?;
+        self.set_current_block(release_block)?;
+        self.emit_object_release_reg(reg)?;
+        self.finalize_block_jump(join)?;
+        self.set_current_block(join)
     }
 
     /// Free the `rt_alloc` block of a class handle held in `reg` (tagged

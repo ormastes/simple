@@ -788,6 +788,14 @@ impl<'a> MirLowerer<'a> {
                             ty: effective_declared_ty,
                         });
                     })?;
+                    if self.struct_release_ready.contains(&local_idx)
+                        || self
+                            .block_release_ready
+                            .get(&local_idx)
+                            .is_some_and(|&ty| self.is_struct_object_type(ty))
+                    {
+                        self.record_object_unscoped(local_idx, vreg)?;
+                    }
                     self.record_len_local_source(*local_index, Some(val));
                     self.record_array_capacity_local_source(*local_index, Some(val));
                 } else {
@@ -3444,54 +3452,187 @@ impl<'a> MirLowerer<'a> {
         Ok(())
     }
 
-    fn emit_array_release_of_local(&mut self, local_index: usize, ty: TypeId) -> MirLowerResult<()> {
-        let is_object = self
-            .type_registry
-            .is_some_and(|tr| matches!(tr.get(ty), Some(HirType::Struct { .. })));
-        if is_object {
-            // A struct/class literal is an `rt_alloc` block tagged with bit
-            // 0 (`compile_struct_init`, vtable header included); field access
-            // masks `!0x7`. Load the slot as a raw word, untag, `rt_free`.
-            // Todo 611 (heap fields): first the field values the literal
-            // created (`block_release_owned`), read while the block is live.
-            if let Some(owned) = self.block_release_owned.get(&local_index).cloned() {
-                let root = HirExpr {
-                    kind: HirExprKind::Local(local_index),
-                    ty,
-                };
-                self.emit_owned_field_releases(&root, &owned)?;
+    /// A struct/class type, whose values are `rt_alloc` blocks the
+    /// block-end release frees with `rt_free`.
+    fn is_struct_object_type(&self, ty: TypeId) -> bool {
+        self.type_registry
+            .is_some_and(|tr| matches!(tr.get(ty), Some(HirType::Struct { .. })))
+    }
+
+    /// Todo 1149: right after a `Let` stored the fresh object `value` that a
+    /// block-end release will free, ask whether a transient scope or session
+    /// owns it (`rt_object_unscoped`) into the local's `$obj_unscoped_<l>`
+    /// companion, zeroed at function entry. A scope ended between creation
+    /// and release (even through a wrapper fn, which no analysis sees) has
+    /// already freed a scoped object, and a release-time check cannot tell
+    /// that address from a reused one. Same shape as `rt_closure_unscoped`
+    /// (todo 1124) and `rt_string_unscoped` (todo 1125).
+    fn record_object_unscoped(&mut self, local_index: usize, value: VReg) -> MirLowerResult<()> {
+        let companion = match self.object_unscoped_companion.get(&local_index) {
+            Some(&c) => c,
+            None => {
+                let c = self.with_func(|func, _| {
+                    let c = func.params.len() + func.locals.len();
+                    func.locals.push(MirLocal {
+                        name: format!("$obj_unscoped_{local_index}"),
+                        ty: TypeId::I64,
+                        kind: LocalKind::Local,
+                        is_ghost: false,
+                    });
+                    let (zero, addr) = (func.new_vreg(), func.new_vreg());
+                    let entry = func.entry_block;
+                    func.block_mut(entry).unwrap().instructions.splice(
+                        0..0,
+                        [
+                            MirInst::ConstInt { dest: zero, value: 0 },
+                            MirInst::LocalAddr {
+                                dest: addr,
+                                local_index: c,
+                            },
+                            MirInst::Store {
+                                addr,
+                                value: zero,
+                                ty: TypeId::I64,
+                            },
+                        ],
+                    );
+                    c
+                })?;
+                self.object_unscoped_companion.insert(local_index, c);
+                c
             }
-            return self.with_func(|func, current_block| {
-                let addr = func.new_vreg();
-                let value = func.new_vreg();
-                let mask = func.new_vreg();
-                let base = func.new_vreg();
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::LocalAddr {
-                    dest: addr,
-                    local_index,
-                });
-                block.instructions.push(MirInst::Load {
-                    dest: value,
-                    addr,
-                    ty: TypeId::I64,
-                });
-                block.instructions.push(MirInst::ConstInt {
-                    dest: mask,
-                    value: !0x7i64,
-                });
-                block.instructions.push(MirInst::BinOp {
-                    dest: base,
-                    op: BinOp::BitAnd,
-                    left: value,
-                    right: mask,
-                });
-                block.instructions.push(MirInst::Call {
-                    dest: None,
-                    target: CallTarget::from_name("rt_free"),
-                    args: vec![base],
-                });
+        };
+        let flag = self.emit_object_unscoped_answer(value)?;
+        self.with_func(|func, current_block| {
+            let addr = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index: companion,
             });
+            block.instructions.push(MirInst::Store {
+                addr,
+                value: flag,
+                ty: TypeId::I64,
+            });
+        })
+    }
+
+    /// Todo 1149: `rt_object_unscoped(value)`, asked right after `value` (a
+    /// fresh object the compiler will release) was made.
+    pub(super) fn emit_object_unscoped_answer(&mut self, value: VReg) -> MirLowerResult<VReg> {
+        self.with_func(|func, current_block| {
+            let flag = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                dest: Some(flag),
+                target: CallTarget::from_name("rt_object_unscoped"),
+                args: vec![value],
+            });
+            flag
+        })
+    }
+
+    /// Todo 1149: lower `release` (the whole release of `local_index`,
+    /// including any field reads) only when its creation answered
+    /// `rt_object_unscoped` 1. A local with no recorded answer is not
+    /// released (a leak, never a wrong free). Lowering continues in the join.
+    fn emit_if_object_unscoped(
+        &mut self,
+        local_index: usize,
+        release: impl FnOnce(&mut Self) -> MirLowerResult<()>,
+    ) -> MirLowerResult<()> {
+        let Some(&companion) = self.object_unscoped_companion.get(&local_index) else {
+            return Ok(());
+        };
+        let (release_block, join) = self.with_func(|func, current_block| {
+            let (addr, flag, one, unscoped) = (func.new_vreg(), func.new_vreg(), func.new_vreg(), func.new_vreg());
+            let release_block = func.new_block();
+            let join = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index: companion,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: flag,
+                addr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+            block.instructions.push(MirInst::BinOp {
+                dest: unscoped,
+                op: BinOp::Eq,
+                left: flag,
+                right: one,
+            });
+            block.terminator = Terminator::Branch {
+                cond: unscoped,
+                then_block: release_block,
+                else_block: join,
+            };
+            (release_block, join)
+        })?;
+        self.set_current_block(release_block)?;
+        release(self)?;
+        self.finalize_block_jump(join)?;
+        self.set_current_block(join)
+    }
+
+    /// The block-end release of a struct/class local (todo 611 heap fields
+    /// first), lowered behind [`Self::emit_if_object_unscoped`].
+    fn emit_object_release_of_local(&mut self, local_index: usize, ty: TypeId) -> MirLowerResult<()> {
+        // A struct/class literal is an `rt_alloc` block tagged with bit
+        // 0 (`compile_struct_init`, vtable header included); field access
+        // masks `!0x7`. Load the slot as a raw word, untag, `rt_free`.
+        // Todo 611 (heap fields): first the field values the literal
+        // created (`block_release_owned`), read while the block is live.
+        if let Some(owned) = self.block_release_owned.get(&local_index).cloned() {
+            let root = HirExpr {
+                kind: HirExprKind::Local(local_index),
+                ty,
+            };
+            self.emit_owned_field_releases(&root, &owned)?;
+        }
+        self.with_func(|func, current_block| {
+            let addr = func.new_vreg();
+            let value = func.new_vreg();
+            let mask = func.new_vreg();
+            let base = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: value,
+                addr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::ConstInt {
+                dest: mask,
+                value: !0x7i64,
+            });
+            block.instructions.push(MirInst::BinOp {
+                dest: base,
+                op: BinOp::BitAnd,
+                left: value,
+                right: mask,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_free"),
+                args: vec![base],
+            });
+        })
+    }
+
+    fn emit_array_release_of_local(&mut self, local_index: usize, ty: TypeId) -> MirLowerResult<()> {
+        if self.is_struct_object_type(ty) {
+            // Todo 1149: only when the object's creation was unscoped; the
+            // release reads its fields, which would otherwise touch a block
+            // a transient scope end already freed.
+            return self
+                .emit_if_object_unscoped(local_index, |this| this.emit_object_release_of_local(local_index, ty));
         }
         self.with_func(|func, current_block| {
             let addr = func.new_vreg();
@@ -4410,7 +4551,16 @@ impl<'a> MirLowerer<'a> {
         self.set_current_block(join)
     }
 
+    /// Returned-struct release (b) of a local, only when its creation was
+    /// unscoped (todo 1149): every shape below reads the block (fields,
+    /// array elements, payload) before freeing it.
     fn emit_struct_release_of_local(&mut self, local_index: usize) -> MirLowerResult<()> {
+        self.emit_if_object_unscoped(local_index, |this| {
+            this.emit_struct_release_of_local_unguarded(local_index)
+        })
+    }
+
+    fn emit_struct_release_of_local_unguarded(&mut self, local_index: usize) -> MirLowerResult<()> {
         // A literal local is released only once every planned lend of it has
         // lowered as the plain call the proof assumed (a lend not lowered yet,
         // e.g. after an early `return`, keeps the block).

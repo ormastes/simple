@@ -58,12 +58,14 @@ impl<'a> MirLowerer<'a> {
                         } else {
                             Vec::new()
                         };
+                        let unscoped = self.emit_object_unscoped_answer(copy)?;
                         self.lambda_param_copy_frees.push((
                             lambda_depth,
                             super::lowering_core::ParamCopyFree {
                                 param: param_local,
                                 incoming,
                                 copy,
+                                unscoped,
                                 ty: *param_ty,
                                 inner,
                             },

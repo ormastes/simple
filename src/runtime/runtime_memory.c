@@ -639,6 +639,26 @@ uint8_t* rt_alloc_ptrmap(int64_t size, int64_t ptrmap) {
 #define PERSISTENT_RAW_REGISTRY_HASH(ptr) rt_transient_raw_hash(ptr)
 #include "persistent_raw_registry_impl.h"
 
+/* Todo 1149: who reclaims the raw block at `ptr` (untagged): 1 = the live
+ * transient scope (its end frees it), 0 = a registered block no scope owns,
+ * -1 = not a raw block this allocator registered. The Rust runtime's
+ * rt_object_unscoped (value/collections.rs) asks this right after an object
+ * local is made, so the compiler's block-end release never frees a block a
+ * scope end already freed (the C twin in runtime_native.c reads its own
+ * owner table). */
+int32_t spl_raw_block_scope_owner_v1(uintptr_t ptr) {
+    if (ptr == 0) return -1;
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    int8_t owned = 0;
+    if (rt_transient_raw_owner_query((void*)ptr, NULL, &owned)) return owned ? 1 : 0;
+#else
+    RtTransientRawAlloc* entry = rt_transient_raw_lookup(ptr);
+    if (entry) return (entry->bytes & RT_TRANSIENT_RAW_OWNED_BIT) ? 1 : 0;
+#endif
+    size_t bytes = 0;
+    return rt_persistent_raw_lookup_size((void*)ptr, &bytes) ? 0 : -1;
+}
+
 /* Size word (rt_ptrmap.h encoding) of a PERSISTENT raw block, for the rc
  * graph walk in runtime_native.c.  1 = registered, 0 = not a persistent raw
  * block (scope-owned transient raw blocks belong to their scope). */

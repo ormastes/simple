@@ -425,8 +425,9 @@ pub struct MirLowerer<'a> {
     /// `block_array_release`).
     pub(super) temp_object_releases: super::object_borrow::TempObjectReleases,
     /// Register each planned temporary lowered to (`None`: unconfirmed or
-    /// lowered twice, never freed), until its consumer takes it.
-    pub(super) temp_object_regs: HashMap<usize, Option<crate::mir::VReg>>,
+    /// lowered twice, never freed), until its consumer takes it, with the
+    /// `rt_object_unscoped` answer taken right after it was made (todo 1149).
+    pub(super) temp_object_regs: HashMap<usize, Option<(crate::mir::VReg, crate::mir::VReg)>>,
     /// Functions of the module being lowered whose every result is a fresh
     /// struct block (all lanes); see `returned_struct_free`.
     pub(super) fresh_struct_returns: HashMap<String, TypeId>,
@@ -474,6 +475,10 @@ pub struct MirLowerer<'a> {
     /// `struct_return_releases.release_locals` whose `Let` stored the call's
     /// own result register into the slot.
     pub(super) struct_release_ready: std::collections::HashSet<usize>,
+    /// Todo 1149: companion `$obj_unscoped_<l>` local per released object
+    /// local, holding the `rt_object_unscoped` answer its `Let` took right
+    /// after storing the fresh object (0 from function entry until then).
+    pub(super) object_unscoped_companion: HashMap<usize, usize>,
     /// Results of `closure_result_calls` whose argument snapshot was made:
     /// the register IS that private copy, owned by the caller.
     pub(super) closure_owned_results: HashMap<VReg, TypeId>,
@@ -637,6 +642,9 @@ pub(super) struct ParamCopyFree {
     /// The incoming handle and the entry copy made from it.
     pub(super) incoming: VReg,
     pub(super) copy: VReg,
+    /// Todo 1149: `rt_object_unscoped(copy)` taken right after the copy was
+    /// made; the exit free runs only when it is 1.
+    pub(super) unscoped: VReg,
     pub(super) ty: TypeId,
     /// Deep-copied inner value-struct fields freed with the outer block.
     pub(super) inner: Vec<super::returned_struct_free::InnerFree>,
@@ -690,6 +698,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_binds_ok: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
+            object_unscoped_companion: HashMap::new(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
             global_trait_impls: None,
@@ -792,6 +801,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_binds_ok: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
+            object_unscoped_companion: HashMap::new(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
             global_trait_impls: None,
@@ -1759,10 +1769,26 @@ impl<'a> MirLowerer<'a> {
             } else {
                 None
             };
-            let distinct = func.new_vreg();
+            let (distinct, one, unscoped) = (func.new_vreg(), func.new_vreg(), func.new_vreg());
+            let owned_block = func.new_block();
             let free_block = func.new_block();
             let next = func.new_block();
+            // Todo 1149: only a copy no transient scope owned at entry; a
+            // scope ended in this body already freed a scoped copy.
             let block = func.block_mut(tail).unwrap();
+            block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+            block.instructions.push(MirInst::BinOp {
+                dest: unscoped,
+                op: BinOp::Eq,
+                left: c.unscoped,
+                right: one,
+            });
+            block.terminator = Terminator::Branch {
+                cond: unscoped,
+                then_block: owned_block,
+                else_block: next,
+            };
+            let block = func.block_mut(owned_block).unwrap();
             block.instructions.push(MirInst::BinOp {
                 dest: distinct,
                 op: BinOp::NotEq,
@@ -3897,6 +3923,7 @@ impl<'a> MirLowerer<'a> {
             HashSet::new()
         };
         self.struct_release_ready.clear();
+        self.object_unscoped_companion.clear();
         self.closure_owned_results.clear();
         self.struct_return_releases =
             super::returned_struct_free::compute_struct_return_releases(
@@ -4035,10 +4062,12 @@ impl<'a> MirLowerer<'a> {
                             .or_default()
                             .push((i, callee, pos, false));
                     }
+                    let unscoped = self.emit_object_unscoped_answer(copy)?;
                     freed_param_copies.push(ParamCopyFree {
                         param: i,
                         incoming,
                         copy,
+                        unscoped,
                         ty: param.ty,
                         inner,
                     });

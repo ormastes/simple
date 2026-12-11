@@ -15346,6 +15346,24 @@ int64_t rt_closure_unscoped(int64_t closure_value) {
     return closure && closure->transient_scope_id == 0 ? 1 : 0;
 }
 
+/* Todo 1149: 1 when the object a local's `Let` just stored -- a raw struct
+ * block, or a heap array/enum holding struct blocks -- is owned by no
+ * transient scope or session, so only the compiler's block-end release can
+ * free it. The compiler releases only an object whose creation answered 1: a
+ * scope end (even one reached through a wrapper fn) may free a scoped object
+ * mid-block and its address be reused, which a release-time check cannot tell
+ * apart. A raw block answers from its transient registry entry (a paused
+ * scope block is unowned); any other heap value answers 0 while a transient
+ * scope or session is live. Twin of Rust's rt_object_unscoped. */
+int64_t rt_object_unscoped(int64_t value) {
+    if (!rt_core_is_heap(value)) return 0;
+    /* No scope or session live: nothing can own it (the common case). */
+    if (!rt_core_transient_array_scope_active && !rt_core_session_heap_live_id) return 1;
+    int8_t owned = 0;
+    void* ptr = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    return rt_transient_raw_owner_query(ptr, NULL, &owned) && !owned ? 1 : 0;
+}
+
 /* Todo 1124: free a closure the compiler proved dead (created and only
  * called in one block) whose creation rt_closure_unscoped answered 1.
  * Refuses (0) a non-closure, a closure owned by a transient scope and a
