@@ -1,6 +1,6 @@
 # Pure parser confirms `a < xs[i] > (c)` as a generic call
 
-**Status:** FIXED (P3) ? Implementation commit `f9122d8687b` records a fix to reject explicit type arguments on a value and reports `explicit_type_args_on_value_spec.spl` 7/7. This projects the existing tracker disposition; no additional native qualification is asserted here.
+**Status:** CLOSED (P3) ? Implementation commit `f9122d8687b` records a fix to reject explicit type arguments on a value and reports `explicit_type_args_on_value_spec.spl` 7/7. This projects the existing tracker disposition; no additional native qualification is asserted here.
 ## Open 2026-12-11 (P3), found in Fable review of #15977
 
 `try_skip_ident_generic_args` (`src/compiler/10.frontend/core/parser_expr.spl`)
