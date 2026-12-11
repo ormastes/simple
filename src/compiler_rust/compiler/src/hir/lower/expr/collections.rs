@@ -96,18 +96,33 @@ impl Lowerer {
             // backend). Typing it by the first element made `[i64]` with the
             // floats stored as boxed handles, so `a[1]` read a heap address
             // under the JIT and `a.filter(\x: x > 2)` compared addresses.
-            let mixed_float = elem_target.is_none()
-                && hir_exprs.iter().any(|h| is_integer_type(h.ty))
-                && hir_exprs.iter().any(|h| matches!(h.ty, TypeId::F32 | TypeId::F64))
-                && hir_exprs
-                    .iter()
-                    .all(|h| is_integer_type(h.ty) || matches!(h.ty, TypeId::F32 | TypeId::F64));
-            if mixed_float {
-                let float_ty = if hir_exprs.iter().any(|h| h.ty == TypeId::F64) {
-                    TypeId::F64
-                } else {
-                    TypeId::F32
-                };
+            // An annotated float array (`val c: [f64] = [1, 2]`) widens its
+            // integer elements the same way.
+            let numeric = hir_exprs
+                .iter()
+                .all(|h| is_integer_type(h.ty) || matches!(h.ty, TypeId::F32 | TypeId::F64));
+            let float_ty = match elem_target {
+                Some(t @ (TypeId::F32 | TypeId::F64)) => Some(t),
+                Some(_) => None,
+                // `[any]` keeps each element as written.
+                None if saved_target.is_some_and(|t| {
+                    matches!(self.module.types.get(t), Some(HirType::Array { element: TypeId::ANY, .. }))
+                }) =>
+                {
+                    None
+                }
+                None if hir_exprs.iter().any(|h| is_integer_type(h.ty)) => {
+                    if hir_exprs.iter().any(|h| h.ty == TypeId::F64) {
+                        Some(TypeId::F64)
+                    } else if hir_exprs.iter().any(|h| h.ty == TypeId::F32) {
+                        Some(TypeId::F32)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            if let Some(float_ty) = float_ty.filter(|_| numeric) {
                 hir_exprs = hir_exprs
                     .into_iter()
                     .map(|h| widen_int_default_for_float_field(Some(float_ty), h))

@@ -148,6 +148,16 @@ fn mixed_int_float_literal_is_a_float_array() {
             1,
         ),
         (
+            "ints widen to floats in both engines",
+            "fn main() -> i64:\n    val a = [1, 2.5, 4, 0.5]\n    if a[0] == 1.0 and a[2] / 8 == 0.5: 1 else: 0\n",
+            1,
+        ),
+        (
+            "annotated float array of int literals",
+            "fn main() -> i64:\n    val c: [f64] = [1, 2]\n    if c[0] + c[1] > 2.9 and c[0] + c[1] < 3.1: 1 else: 0\n",
+            1,
+        ),
+        (
             "filter x > 2 keeps 2",
             "fn main() -> i64:\n    val a = [1, 2.5, 4, 0.5]\n    a.filter(\\x: x > 2).len()\n",
             2,

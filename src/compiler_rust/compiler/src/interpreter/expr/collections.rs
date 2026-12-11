@@ -335,6 +335,19 @@ pub(super) fn eval_collection_expr(
                     arr.push(evaluate_expr(item, env, functions, classes, enums, impl_methods)?);
                 }
             }
+            // Todo 1144: a literal of only ints and floats is a float array,
+            // its ints widened (int -> f64 on every backend; the compiled
+            // lanes type it `[f64]`).
+            if arr.iter().any(|v| matches!(v, Value::Float(_)))
+                && arr.iter().all(|v| matches!(v, Value::Int(_) | Value::Float(_)))
+                && !items.iter().any(|i| matches!(i, Expr::Spread(_)))
+            {
+                for v in arr.iter_mut() {
+                    if let Value::Int(n) = *v {
+                        *v = Value::Float(n as f64);
+                    }
+                }
+            }
             Ok(Some(Value::array(arr)))
         }
         // Vec literals are treated as arrays at runtime
