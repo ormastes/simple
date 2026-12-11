@@ -2115,12 +2115,14 @@ impl<'a> MirLowerer<'a> {
         admitted
     }
 
-    /// Site-G copy elision for `val v = <struct place>` (`val v = arr[i]`,
+    /// Site-G copy elision for `val v = <computed struct place>` (`val v = arr[i]`,
     /// `val v = s.f`, tuple/dict destructuring in a loop): when `v` is only
     /// read through scalar field chains, is never mutated or handed out
     /// anywhere in the function, and the source place's storage root is not
     /// mutated after the `Let`, reading `v.x` observes the same word with or
-    /// without the private `AggregateCopy` (`rt_alloc`).
+    /// without the private `AggregateCopy` (`rt_alloc`). A bare local binding
+    /// (`val b = a`) keeps its copy so two struct locals never alias
+    /// (`class_identity_kind_propagation.rs`).
     /// Bug: doc/08_tracking/bug/for_loop_struct_copy_per_iteration_alloc_2026-11-05.md
     fn plan_struct_copy_elided_lets(&self, body: &[HirStmt]) -> HashSet<usize> {
         let mut out = HashSet::new();
@@ -2140,7 +2142,7 @@ impl<'a> MirLowerer<'a> {
                     continue;
                 };
                 if !self.copies_as_value_struct(*ty)
-                    || !Self::hir_expr_is_place(&val.kind)
+                    || !matches!(val.kind, HirExprKind::Index { .. } | HirExprKind::FieldAccess { .. })
                     || !super::returned_struct_free::mentions_are_scalar_field_reads(body, *local_index)
                 {
                     continue;

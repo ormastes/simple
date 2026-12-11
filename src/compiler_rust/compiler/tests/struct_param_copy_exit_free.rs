@@ -368,8 +368,10 @@ fn param_bound_but_also_escaping_keeps_its_copy() {
     for name in ["bound_inner_out", "bound_to_mut"] {
         assert_eq!(frees_in_source(BIND_SOURCE, name), 2, "{name}");
     }
-    // A lambda frame keeps everything; a reassigned `x` is not provably private.
-    assert_eq!(frees_in_source(BIND_SOURCE, "bound_captured"), 0);
+    // `m` is captured by the lambda (its entry copy is kept); the private
+    // bound copy `x` does not escape and is freed (2). A reassigned `x` is
+    // not provably private.
+    assert_eq!(frees_in_source(BIND_SOURCE, "bound_captured"), 2);
     assert_eq!(frees_in_source(BIND_SOURCE, "bound_reassigned"), 0);
     // `mut` parameter: aliases the caller by contract, never copied nor freed.
     assert_eq!(frees_in_source(BIND_SOURCE, "bound_mut_param"), 0);
