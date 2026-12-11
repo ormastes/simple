@@ -1,4 +1,6 @@
 # `native-build --entry-closure` runs a global stdlib pass regardless of what the program imports
+
+**Status:** CLOSED (P2) ? canonical projection of the existing obsolete tracker status, recorded by `f446ecd2193`. This migration does not assert new verification evidence.
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
@@ -6,7 +8,7 @@ evidence found in the body. This is bookkeeping, not verification.
 
 - **ID:** entry_closure_runs_global_stdlib_pass_regardless_of_imports_2026-08-08
 - **Date:** 2026-08-08
-- Status: OPEN (P2)
+- Historical status: OPEN (P2)
 - Status re-verified 2026-08-17 by source inspection (triage shard 01).
   it is a slow-but-finite pipeline, `--entry-closure` scoping is CORRECT for both
   the source-load BFS and codegen, and the fixed ~1469-1515-line prefix is the
