@@ -5117,7 +5117,7 @@ pub(super) fn is_bdd_example_start(stmt: &HirStmt) -> bool {
 
 /// Some statement list in `stmts` (nested ones and expression blocks
 /// included) opens an inlined sspec example (`is_bdd_example_start`).
-fn stmts_have_bdd_example(stmts: &[HirStmt]) -> bool {
+pub(super) fn stmts_have_bdd_example(stmts: &[HirStmt]) -> bool {
     stmts.iter().any(|s| {
         is_bdd_example_start(s)
             || child_stmt_lists(s).into_iter().any(stmts_have_bdd_example)

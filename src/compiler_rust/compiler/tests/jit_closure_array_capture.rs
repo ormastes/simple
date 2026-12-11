@@ -18,6 +18,7 @@ use std::sync::Mutex;
 use simple_compiler::codegen::JitCompiler;
 use simple_compiler::{hir, interpreter, mir};
 use simple_parser::Parser;
+use simple_runtime::value::heap::{rt_heap_live_count_by_kind, HeapObjectType};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -30,7 +31,9 @@ fn jit_compile(src: &str) -> Result<JitCompiler, String> {
     let module = simple_compiler::pipeline::module_loader::load_module_with_imports(&main_path, &mut HashSet::new())
         .map_err(|e| e.to_string())?;
     let hir_module = hir::lower(&module).map_err(|e| e.to_string())?;
-    let mir_module = mir::lower_to_mir(&hir_module).map_err(|e| e.to_string())?;
+    // The CLI's JIT lane (`lower_to_mir_jit`): the copies and their frees
+    // are emitted only where block-end array releases are on.
+    let mir_module = mir::lower_to_mir_jit(&hir_module).map_err(|e| e.to_string())?;
     let mut jit = JitCompiler::new_static().map_err(|e| e.to_string())?;
     jit.compile_module(&mir_module).map_err(|e| e.to_string())?;
     Ok(jit)
@@ -155,4 +158,59 @@ fn mixed_int_float_literal_is_a_float_array() {
             1,
         ),
     ]);
+}
+
+// ---------------------------------------------------------------------------
+// The copies are released: neither a closure that reads a captured array the
+// parent writes (creation snapshot) nor one whose body writes it (call-entry
+// copy) may grow the heap per iteration.
+// ---------------------------------------------------------------------------
+
+/// Runs `main` (which must answer `want` under both engines) and returns the
+/// growth of live arrays across the JIT run.
+fn jit_array_growth(src: &str, want: i64) -> i64 {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(interp_run(src), Ok(want), "interpreter:\n{src}");
+    let jit = jit_compile(src).expect("compile");
+    let before = rt_heap_live_count_by_kind(HeapObjectType::Array as i64);
+    let got = unsafe { jit.call_i64_void("main").expect("main must execute") };
+    assert_eq!(got, want, "jit:\n{src}");
+    rt_heap_live_count_by_kind(HeapObjectType::Array as i64) - before
+}
+
+fn loop_2000(body: &str) -> String {
+    format!("fn main() -> i64:\n    var a = [0]\n    var total = 0\n    var i = 0\n    while i < 2000:\n{body}        i = i + 1\n    total\n")
+}
+
+#[test]
+fn creation_snapshot_of_a_scoped_closure_is_released() {
+    // Parent index store between creation and call.
+    let y = loop_2000("        val f = \\: a.len()\n        a[0] = i\n        total = total + f()\n");
+    let g = jit_array_growth(&y, 2000);
+    assert!(g < 16, "index store: {g} arrays left live");
+    // Parent push + pop between creation and call.
+    let v = loop_2000("        val f = \\: a.len()\n        a.push(i)\n        a.pop()\n        total = total + f()\n");
+    let g = jit_array_growth(&v, 2000);
+    assert!(g < 16, "push + pop: {g} arrays left live");
+}
+
+#[test]
+fn call_entry_copy_of_a_writing_body_is_released() {
+    let z = loop_2000("        val f = \\: a.push(1).len()\n        total = total + f()\n");
+    let g = jit_array_growth(&z, 4000);
+    assert!(g < 16, "push in body: {g} arrays left live");
+    // A `return` out of the body releases the copy too.
+    let r = loop_2000("        val f = \\k:\n            a.push(k)\n            if k > 0:\n                return a.len()\n            0\n        total = total + f(1)\n");
+    let g = jit_array_growth(&r, 4000);
+    assert!(g < 16, "return out of body: {g} arrays left live");
+}
+
+/// A body that hands its private copy out keeps it: the caller holds it.
+#[test]
+fn a_returned_copy_is_not_released() {
+    check_both(&[(
+        "returned push result",
+        "fn main() -> i64:\n    var a = [1]\n    val f = \\: a.push(2)\n    val b = f()\n    val c = f()\n    b.len() * 10 + c.len() + a.len() * 100\n",
+        122,
+    )]);
 }

@@ -23,8 +23,12 @@ impl<'a> MirLowerer<'a> {
         // interpreter drops a body's `a.push(..)` when the call returns), so a
         // body that writes a captured array works on a private copy of its
         // capture slot, never the closure's (or the parent's) buffer.
-        if !captures.is_empty() {
+        let mut entry_copy_frees: Vec<(usize, VReg)> = Vec::new();
+        if self.block_array_release && !captures.is_empty() {
             let changed = super::capture_copy::body_unsafe_locals(body);
+            let body_stmts = [crate::hir::HirStmt::Expr(body.clone())];
+            let plain_frame = !super::returned_struct_free::has_defer(&body_stmts)
+                && !super::returned_struct_free::has_transient_scope_control(&body_stmts);
             for &local_idx in captures.iter() {
                 let array_ty = if changed.contains(&local_idx) {
                     self.local_array_ty(local_idx)?
@@ -57,6 +61,10 @@ impl<'a> MirLowerer<'a> {
                             ty: array_ty,
                         });
                     })?;
+                    if plain_frame && super::capture_copy::copy_stays_private(body, local_idx) {
+                        let owner = self.emit_allocation_owner()?;
+                        entry_copy_frees.push((local_idx, owner));
+                    }
                 }
             }
         }
@@ -76,6 +84,8 @@ impl<'a> MirLowerer<'a> {
             defer_depth,
         });
         let lambda_depth = self.lambda_frames.len();
+        self.capture_copy_frees
+            .extend(entry_copy_frees.into_iter().map(|(local, owner)| (lambda_depth, local, owner)));
         if params.iter().any(|(_, ty)| *ty != TypeId::ANY) {
             let body_stmts = [crate::hir::HirStmt::Expr(body.clone())];
             let plain_frame = !super::returned_struct_free::has_defer(&body_stmts)
@@ -123,6 +133,7 @@ impl<'a> MirLowerer<'a> {
             Ok(())
         };
         self.lambda_param_copy_frees.retain(|(d, _)| *d < lambda_depth);
+        self.capture_copy_frees.retain(|(d, ..)| *d < lambda_depth);
         self.lambda_frames.pop();
         self.state.try_defer_stack_mut()?.truncate(defer_depth);
         self.lambda_param_types.truncate(outer_lambda_params);
@@ -219,6 +230,13 @@ impl<'a> MirLowerer<'a> {
                 });
                 copy_reg
             })?;
+            if copy_ty.is_some() && self.capture_snapshot_release && self.capture_plan.scoped(body) {
+                let owner = self.emit_allocation_owner()?;
+                self.capture_snapshot_frees
+                    .entry(body as *const HirExpr as usize)
+                    .or_default()
+                    .push((reg, owner));
+            }
             capture_regs.push(reg);
         }
 
@@ -266,6 +284,68 @@ impl<'a> MirLowerer<'a> {
     /// Todo 1139: the declared type of the local at `local_idx` of the
     /// current function when it is an array type. Loads feeding
     /// `rt_array_copy` carry it: an `i64`-typed register is passed as an int.
+    /// Todo 1139: who owns an object allocated now (0: nobody -- no
+    /// transient scope or session will free it, so the compiler may).
+    fn emit_allocation_owner(&mut self) -> MirLowerResult<VReg> {
+        self.with_func(|func, current_block| {
+            let owner = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                dest: Some(owner),
+                target: crate::mir::effects::CallTarget::from_name("rt_allocation_owner_identity_v1"),
+                args: vec![],
+            });
+            owner
+        })
+    }
+
+    /// Todo 1139: `rt_array_free` the copy (the capture slot's current value
+    /// when `slot` is given, else `copy`) if `owner` was 0 at its allocation.
+    pub(super) fn emit_unowned_array_free(&mut self, owner: VReg, slot: Option<usize>, copy: VReg) -> MirLowerResult<()> {
+        let next = self.with_func(|func, current_block| {
+            let zero = func.new_vreg();
+            let unowned = func.new_vreg();
+            let free_block = func.new_block();
+            let next = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+            block.instructions.push(MirInst::BinOp {
+                dest: unowned,
+                op: crate::hir::BinOp::Eq,
+                left: owner,
+                right: zero,
+            });
+            block.terminator = crate::mir::Terminator::Branch {
+                cond: unowned,
+                then_block: free_block,
+                else_block: next,
+            };
+            let value = match slot {
+                Some(local_index) => {
+                    let addr = func.new_vreg();
+                    let value = func.new_vreg();
+                    let fb = func.block_mut(free_block).unwrap();
+                    fb.instructions.push(MirInst::LocalAddr { dest: addr, local_index });
+                    fb.instructions.push(MirInst::Load {
+                        dest: value,
+                        addr,
+                        ty: TypeId::I64,
+                    });
+                    value
+                }
+                None => copy,
+            };
+            let fb = func.block_mut(free_block).unwrap();
+            fb.instructions.push(MirInst::Call {
+                dest: None,
+                target: crate::mir::effects::CallTarget::from_name("rt_array_free"),
+                args: vec![value],
+            });
+            fb.terminator = crate::mir::Terminator::Jump(next);
+            next
+        })?;
+        self.set_current_block(next)
+    }
+
     fn local_array_ty(&mut self, local_idx: usize) -> MirLowerResult<Option<TypeId>> {
         let ty = self.with_func(|func, _| {
             func.params

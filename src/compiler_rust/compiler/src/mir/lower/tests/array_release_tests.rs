@@ -704,8 +704,15 @@ fn keeps_struct_literal_argument() {
 
 #[test]
 fn keeps_closure_capture() {
-    // A7
-    keeps("", "        var a = [i, 1, 2]\n        val f = \\x: x + a[0]\n        a[0] = 9\n        acc = acc + f(1)\n");
+    // A7. `a` itself is kept; the one release is the closure's creation
+    // snapshot of `a` (todo 1139: `a[0] = 9` after the closure is built),
+    // dead at the end of the block declaring the only-called `f`.
+    assert_eq!(
+        jit_frees("", "        var a = [i, 1, 2]\n        val f = \\x: x + a[0]\n        a[0] = 9\n        acc = acc + f(1)\n"),
+        1
+    );
+    // Without the later write there is no snapshot, and nothing is released.
+    keeps("", "        var a = [i, 1, 2]\n        val f = \\x: x + a[0]\n        acc = acc + f(1)\n");
 }
 
 #[test]

@@ -255,8 +255,9 @@ fn body_that_hands_its_array_and_a_heap_value_to_a_reader_walks_a_released_copy(
 fn body_that_calls_a_closure_walks_a_released_copy() {
     let body = "fn f(p: [i64], h: Holder) -> i64:\n    var acc = 0\n    val g = \\: p.pop()\n    for x in p:\n        acc = acc + x\n        g()\n    acc\n";
     // Todo 1139: plus the call-entry copy of the capture `p` the body of `g`
-    // pops (closures capture by value; the pop never reaches `p`).
-    assert_eq!(jit_copy_free(body), (2, 1));
+    // pops (closures capture by value; the pop never reaches `p`), released
+    // when the body returns.
+    assert_eq!(jit_copy_free(body), (2, 2));
 }
 
 /// Item 10: a method on the owner of a field place (`h.drop_last()` while

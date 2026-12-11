@@ -192,7 +192,7 @@ Each row mutates one name and reads the other. "copy" means the other name is un
 | A4 | callee does `x.push(9)` on its parameter | caller sees it | caller sees it |
 | A5 | `var b = ident(a); b[0] = 9` | copy | **alias** |
 | A6 | `h = Holder(xs: a, ..); a[0] = 9` | copy | **alias** |
-| A7 | closure captures `a`; `a[0] = 9`; call | copy | copy (todo 1139: snapshot at creation when the function may change `a` later; per-call copy when the body may change it) |
+| A7 | closure captures `a`; `a[0] = 9`; call | copy | copy (todo 1139: snapshot at creation when the function may change `a` later; per-call copy when the body may change it; JIT lane only; both released where provably dead -- see the todo 1139 row for the leaking remainders) |
 | A8 | `g_slot = a; a[0] = 9` | copy | **alias** |
 | A9 | `rows.push(a); a[0] = 9` | copy | **alias** |
 | A10 | `b = a` (plain assign); `b[0] = 9` | copy | **alias** |

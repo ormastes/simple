@@ -26,10 +26,25 @@
 //! code that changes it (a function or method that pushes onto its
 //! parameter) is not seen and still aliases -- an open remainder of todo
 //! 1139, chosen over copying (and never freeing) on every opaque call.
-//! Neither copy is ever freed (an open remainder of todo 1139), which is why
-//! the windows are kept tight: an only-called `val f = \..` sees writes only
+//! The windows are kept tight: an only-called `val f = \..` sees writes only
 //! from its creation to its last call (to its enclosing loop's end when that
 //! call sits in a loop entered after the creation).
+//!
+//! Both copies are released where that is provably safe, and only when no
+//! transient scope or session owned the copy at its allocation
+//! (`rt_allocation_owner_identity_v1() == 0`; such an owner frees it at its
+//! own end):
+//!
+//! - the call-entry copy on every exit of the body, unless the body hands it
+//!   out (`copy_stays_private`);
+//! - the creation snapshot of an only-called closure (`CapturePlan::scoped`)
+//!   at the fallthrough end of the statement list declaring it, where the
+//!   closure is out of scope. A `break` / `continue` / `return` past that end
+//!   leaks it, as does every snapshot of an escaping closure (`fs.push(\..)`)
+//!   -- open remainders of todo 1139.
+//!
+//! Copies are shallow: `a[0].push(9)` on `[[i64]]` copies the outer array
+//! and still reaches the shared inner one (open remainder of todo 1139).
 
 use std::collections::{HashMap, HashSet};
 
@@ -80,6 +95,12 @@ impl CapturePlan {
         // everything up to that loop's end (the next iteration's call).
         let mut lambda_window = w.lambda_window;
         for (local, (body, lo)) in &w.scoped {
+            // Called from inside another lambda: that one may outlive the
+            // list, so the window stays open (and nothing is released).
+            if w.nested_calls.contains(local) {
+                lambda_window.insert(*body, (*lo, None));
+                continue;
+            }
             let hi = w
                 .scoped_calls
                 .iter()
@@ -94,6 +115,13 @@ impl CapturePlan {
             lambda_window,
             any_unsafe: w.bad,
         }
+    }
+
+    /// The closure built from `body` is an only-called `val f = \..` whose
+    /// every call is outside any lambda body: its snapshots are dead at the
+    /// end of the statement list declaring `f`.
+    pub(super) fn scoped(&self, body: &HirExpr) -> bool {
+        matches!(self.lambda_window.get(&(body as *const HirExpr as usize)), Some((_, Some(_))))
     }
 
     /// The closure built from `body` must snapshot its capture of `local`.
@@ -115,6 +143,102 @@ pub(super) fn body_unsafe_locals(body: &HirExpr) -> HashSet<usize> {
     w.lambda_depth = 1;
     w.expr(body);
     w.bad
+}
+
+/// Builtin array methods whose result is never the receiver's buffer.
+const SCALAR_METHODS: &[&str] = &[
+    "len", "get", "contains", "is_empty", "first", "last", "index_of", "sum", "count", "join", "min", "max", "pop",
+    "remove",
+];
+
+/// No value of `body` (a lambda body) can hold local `p`'s buffer after the
+/// body returns: every mention of `p` is the receiver of an index read or of
+/// a builtin array method (`WRITING_METHODS` ones chain: `p.push(1)` IS `p`'s
+/// buffer, so it must itself sit in such a place), or an index-assignment
+/// target. `p` is never rebound, returned, stored, passed or captured.
+pub(super) fn copy_stays_private(body: &HirExpr, p: usize) -> bool {
+    !escapes(body, p)
+}
+
+/// `e` evaluates to `p`'s buffer.
+fn is_buffer(e: &HirExpr, p: usize) -> bool {
+    match &e.kind {
+        HirExprKind::Local(idx) => *idx == p,
+        HirExprKind::MethodCall { receiver, method, .. } => {
+            !SCALAR_METHODS.contains(&method.as_str()) && is_buffer(receiver, p)
+        }
+        _ => false,
+    }
+}
+
+/// `e`'s value may carry `p`'s buffer out (or `e` rebinds `p`).
+fn escapes(e: &HirExpr, p: usize) -> bool {
+    if is_buffer(e, p) {
+        return true;
+    }
+    match &e.kind {
+        HirExprKind::Lambda { captures, .. } => captures.contains(&p),
+        HirExprKind::Index { receiver, index } => {
+            (!is_buffer(receiver, p) && escapes(receiver, p)) || escapes(index, p)
+        }
+        HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } => {
+            let known = SCALAR_METHODS.contains(&method.as_str()) || WRITING_METHODS.contains(&method.as_str());
+            (if is_buffer(receiver, p) { !known } else { escapes(receiver, p) }) || args.iter().any(|a| escapes(a, p))
+        }
+        HirExprKind::LetIn { local_idx, value, body } => *local_idx == p || escapes(value, p) || escapes(body, p),
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => stmts_escape(stmts, p, true),
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children.into_iter().any(|c| escapes(c, p))
+        }
+    }
+}
+
+/// A statement list; its last statement is its value when `tail_is_value`.
+fn stmts_escape(stmts: &[HirStmt], p: usize, tail_is_value: bool) -> bool {
+    stmts.iter().enumerate().any(|(i, s)| match s {
+        // A discarded `p.push(1)` hands nothing out.
+        HirStmt::Expr(e) if !(tail_is_value && i + 1 == stmts.len()) && is_buffer(e, p) => discarded_escapes(e, p),
+        _ => stmt_escapes(s, p),
+    })
+}
+
+/// `e` is `p`'s buffer and its value is dropped: only its arguments, or a
+/// method outside `WRITING_METHODS` (that may keep it), can hand it out.
+fn discarded_escapes(e: &HirExpr, p: usize) -> bool {
+    match &e.kind {
+        HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } => {
+            !WRITING_METHODS.contains(&method.as_str())
+                || discarded_escapes(receiver, p)
+                || args.iter().any(|a| escapes(a, p))
+        }
+        _ => false,
+    }
+}
+
+fn stmt_escapes(s: &HirStmt, p: usize) -> bool {
+    match s {
+        HirStmt::Let { local_index, value, .. } => *local_index == p || value.as_ref().is_some_and(|v| escapes(v, p)),
+        HirStmt::Assign { target, value } => {
+            let target_escapes = match &target.kind {
+                HirExprKind::Index { receiver, index } if is_buffer(receiver, p) => escapes(index, p),
+                _ => escapes(target, p),
+            };
+            target_escapes || escapes(value, p)
+        }
+        HirStmt::For { pattern_local, .. } if *pattern_local == Some(p) => true,
+        _ => {
+            // Loop bodies drop their values; any other list may be one.
+            let loop_body = matches!(s, HirStmt::While { .. } | HirStmt::For { .. } | HirStmt::Loop { .. });
+            stmt_direct_exprs(s).into_iter().any(|e| escapes(e, p))
+                || child_stmt_lists(s).into_iter().any(|l| stmts_escape(l, p, !loop_body))
+        }
+    }
 }
 
 /// Locals whose every mention in `body` is a `Let` declaration or the callee
@@ -212,6 +336,8 @@ struct Walk {
     loop_stack: Vec<u32>,
     /// Loop start statement number -> last statement number of its body.
     loop_end: HashMap<u32, u32>,
+    /// Locals called (`f(..)`) inside some lambda body.
+    nested_calls: HashSet<usize>,
 }
 
 impl Walk {
@@ -229,6 +355,7 @@ impl Walk {
             scoped_calls: Vec::new(),
             loop_stack: Vec::new(),
             loop_end: HashMap::new(),
+            nested_calls: HashSet::new(),
         }
     }
 
@@ -351,6 +478,9 @@ impl Walk {
     fn expr(&mut self, e: &HirExpr) {
         if let HirExprKind::Call { func, .. } = &e.kind {
             if let HirExprKind::Local(f) = &func.kind {
+                if self.lambda_depth > 0 {
+                    self.nested_calls.insert(*f);
+                }
                 if let Some(&(_, created)) = self.scoped.get(f).filter(|_| self.lambda_depth == 0) {
                     let outer_loop = self.loop_stack.iter().copied().find(|&l| l > created);
                     self.scoped_calls.push((*f, self.seq, outer_loop));
