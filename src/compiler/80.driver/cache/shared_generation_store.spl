@@ -1,18 +1,13 @@
 use std.common.crypto.sha256.{sha256_text}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
-use std.nogc_sync_mut.io.file_ops.{file_lock, file_unlock, file_exists}
-use std.io_runtime.{dir_list_or_empty, dir_list_optional}
+use std.nogc_sync_mut.io.file_ops.{file_lock, file_unlock, file_exists, file_fsync}
+use std.io_runtime.{dir_list_or_empty, dir_list_optional, file_delete, file_rename, dir_create_all, getpid}
 use std.nogc_sync_mut.sffi.fs.{file_create_excl, file_read_text_at_checked}
 
 extern fn rt_file_is_regular_no_follow(path: text) -> bool
 @unsafe(reason: "raw extern ABI; contract: the requested text, empty when unavailable", capabilities: [ffi])
 extern fn rt_file_read_regular_no_follow_bounded(path: text, max_bytes: i64) -> text?
-extern fn rt_file_rename(from_path: text, to_path: text) -> bool
-extern fn rt_file_delete(path: text) -> bool
-extern fn rt_file_fsync(path: text) -> bool
 extern fn rt_file_size(path: text) -> i64
-extern fn rt_dir_create_all(path: text) -> bool
-extern fn rt_getpid() -> i64
 extern fn rt_time_monotonic_ns() -> i64
 extern fn rt_process_is_running(pid: i64) -> bool
 extern fn rt_process_start_identity(pid: i64) -> i64
@@ -164,7 +159,7 @@ fn shared_generation_exclusive_stage_v1(
     var attempt: i64 = 0
     while attempt < 8:
         val nonce = sha256_text(
-            "{rt_getpid()}|{rt_time_monotonic_ns()}|{seed}|{attempt}")
+            "{getpid()}|{rt_time_monotonic_ns()}|{seed}|{attempt}")
         val path = "{base}.tmp.{nonce}"
         if file_create_excl(path, content):
             return path
@@ -184,16 +179,16 @@ fn shared_generation_reclaim_orphan_stages_v1(root: text) -> bool:
     var changed = false
     for name in dir_list_or_empty(root) ?? []:
         if name.starts_with("CURRENT.tmp."):
-            if not rt_file_delete("{root}/{name}"):
+            if not file_delete("{root}/{name}"):
                 return false
             changed = true
     for name in dir_list_or_empty("{root}/generations") ?? []:
         if name.contains(".generation.tmp."):
-            if not rt_file_delete("{root}/generations/{name}"):
+            if not file_delete("{root}/generations/{name}"):
                 return false
             changed = true
     if changed:
-        return rt_file_fsync(root) and rt_file_fsync("{root}/generations")
+        return file_fsync(root) and file_fsync("{root}/generations")
     true
 
 fn shared_generation_store_bytes_v1(root: text) -> i64:
@@ -228,8 +223,8 @@ fn shared_generation_publish_fault_v1(
         expected_parent, ordinal, payload)
     if root == "" or generation == "":
         return "generation-invalid"
-    if not rt_dir_create_all("{root}/generations") or
-            not rt_dir_create_all("{root}/leases"):
+    if not dir_create_all("{root}/generations") or
+            not dir_create_all("{root}/leases"):
         return "storage-unavailable"
     val lock = file_lock("{root}/authority.lock", 10)
     if lock < 0:
@@ -266,10 +261,10 @@ fn shared_generation_publish_fault_v1(
         val staged = shared_generation_exclusive_stage_v1(
             generation_path, encoded, generation)
         if staged == "" or fault == "generation-fsync" or
-                not rt_file_fsync(staged) or fault == "generation-rename" or
-                not rt_file_rename(staged, generation_path) or
-                not rt_file_fsync("{root}/generations"):
-            rt_file_delete(staged)
+                not file_fsync(staged) or fault == "generation-rename" or
+                not file_rename(staged, generation_path) or
+                not file_fsync("{root}/generations"):
+            file_delete(staged)
             val _ = file_unlock(lock)
             return "generation-publication-failed"
     if fault == "before-pointer":
@@ -278,10 +273,10 @@ fn shared_generation_publish_fault_v1(
     val pointer_stage = shared_generation_exclusive_stage_v1(
         "{root}/CURRENT", generation, "pointer|{generation}")
     if pointer_stage == "" or fault == "pointer-fsync" or
-            not rt_file_fsync(pointer_stage) or fault == "pointer-rename" or
-            not rt_file_rename(pointer_stage, "{root}/CURRENT") or
-            fault == "directory-fsync" or not rt_file_fsync(root):
-        rt_file_delete(pointer_stage)
+            not file_fsync(pointer_stage) or fault == "pointer-rename" or
+            not file_rename(pointer_stage, "{root}/CURRENT") or
+            fault == "directory-fsync" or not file_fsync(root):
+        file_delete(pointer_stage)
         val _ = file_unlock(lock)
         return "pointer-publication-failed"
     val _ = file_unlock(lock)
@@ -291,7 +286,7 @@ fn shared_generation_pin_current_v1(
     root: text, lease_id: text
 ) -> SharedGenerationReadV1:
     shared_generation_pin_current_owned_v1(
-        root, lease_id, "pid:{rt_getpid()}:legacy", 9223372036854775807)
+        root, lease_id, "pid:{getpid()}:legacy", 9223372036854775807)
 
 fn shared_generation_pin_current_owned_v1(
     root: text, lease_id: text, owner_identity: text, expires_ns: i64
@@ -323,8 +318,8 @@ pub fn shared_generation_pin_current_owned_bounded_v2(
     if not file_create_excl(lease_path, lease_content):
         val _ = file_unlock(lock)
         return SharedGenerationReadV1(false, "lease-create-failed", "", "", "")
-    if not rt_file_fsync(lease_path) or not rt_file_fsync("{root}/leases"):
-        rt_file_delete(lease_path)
+    if not file_fsync(lease_path) or not file_fsync("{root}/leases"):
+        file_delete(lease_path)
         val _ = file_unlock(lock)
         return SharedGenerationReadV1(false, "lease-publication-failed", "", "", "")
     val _ = file_unlock(lock)
@@ -333,11 +328,11 @@ pub fn shared_generation_pin_current_owned_bounded_v2(
             "{root}/generations/{generation}.generation",
             max_bytes)
     if content == nil:
-        rt_file_delete(lease_path)
+        file_delete(lease_path)
         return SharedGenerationReadV1(false, "pinned-generation-missing", generation, "", lease_id)
     val decoded = shared_generation_decode_v1(content!, generation)
     if decoded.is_none():
-        rt_file_delete(lease_path)
+        file_delete(lease_path)
         return SharedGenerationReadV1(false, "pinned-generation-invalid", generation, "", lease_id)
     SharedGenerationReadV1(true, "ok", generation, decoded!.1, lease_id)
 
@@ -347,8 +342,8 @@ fn shared_generation_release_v1(root: text, lease_id: text) -> bool:
     val lock = file_lock("{root}/authority.lock", 10)
     if lock < 0:
         return false
-    val removed = rt_file_delete("{root}/leases/{lease_id}.lease")
-    val synced = rt_file_fsync("{root}/leases")
+    val removed = file_delete("{root}/leases/{lease_id}.lease")
+    val synced = file_fsync("{root}/leases")
     val _ = file_unlock(lock)
     removed and synced
 
@@ -428,11 +423,11 @@ fn shared_generation_reclaim_dead_leases_v1(
             observed_start > 0 and observed_start == owner_start!
         if lease!.expires_ns <= now_ns and not owner_alive and
                 not live_owner_identities.contains(lease!.owner_identity):
-            if not rt_file_delete(path):
+            if not file_delete(path):
                 val _ = file_unlock(lock)
                 return Err("lease-reclaim-failed")
             reclaimed = reclaimed + 1
-    if reclaimed > 0 and not rt_file_fsync("{root}/leases"):
+    if reclaimed > 0 and not file_fsync("{root}/leases"):
         val _ = file_unlock(lock)
         return Err("lease-reclaim-fsync-failed")
     val _ = file_unlock(lock)
@@ -455,10 +450,10 @@ fn shared_generation_delete_v1(root: text, generation: text) -> text:
     if shared_generation_is_pinned_v1(generation, pins_result.unwrap()):
         val _ = file_unlock(lock)
         return "pinned-generation-protected"
-    if not rt_file_delete("{root}/generations/{generation}.generation"):
+    if not file_delete("{root}/generations/{generation}.generation"):
         val _ = file_unlock(lock)
         return "generation-delete-failed"
-    val synced = rt_file_fsync("{root}/generations")
+    val synced = file_fsync("{root}/generations")
     val _ = file_unlock(lock)
     if not synced: return "generation-delete-fsync-failed"
     "ok"
@@ -538,12 +533,12 @@ fn shared_generation_gc_v1(
             retained.push(row.1)
             retained_bytes = retained_bytes + row.2
         else:
-            if not rt_file_delete("{root}/generations/{row.1}.generation"):
+            if not file_delete("{root}/generations/{row.1}.generation"):
                 val _ = file_unlock(lock)
                 return SharedGenerationGcV1(false, "generation-delete-failed", retained, removed, retained_bytes)
             removed.push(row.1)
         index = index - 1
-    val synced = rt_file_fsync("{root}/generations")
+    val synced = file_fsync("{root}/generations")
     val _ = file_unlock(lock)
     if not synced:
         return SharedGenerationGcV1(false, "gc-fsync-failed", retained, removed, retained_bytes)
@@ -626,7 +621,7 @@ fn shared_generation_quarantine_locked_v2(root: text, generation: text) -> Resul
     val bytes = unsafe(capabilities: [ffi]):
         rt_file_read_regular_no_follow_bounded(source, SHARED_GENERATION_MAX_BYTES_V1)
     if bytes.is_none(): return Err("quarantine-source-unreadable")
-    if not rt_dir_create_all("{root}/quarantine"): return Err("quarantine-directory-unavailable")
+    if not dir_create_all("{root}/quarantine"): return Err("quarantine-directory-unavailable")
     val evidence = "{root}/quarantine/{generation}.generation"
     val resident = shared_generation_store_bytes_v1(root)
     val growth = if file_exists(evidence): 0 else: bytes!.len()
@@ -637,11 +632,11 @@ fn shared_generation_quarantine_locked_v2(root: text, generation: text) -> Resul
             rt_file_read_regular_no_follow_bounded(evidence, SHARED_GENERATION_MAX_BYTES_V1)
         if retained.is_none() or retained! != bytes!: return Err("quarantine-evidence-conflict")
     # Persist the quarantine directory entry in root before deleting source.
-    if not rt_file_fsync(evidence) or not rt_file_fsync("{root}/quarantine") or not rt_file_fsync(root):
+    if not file_fsync(evidence) or not file_fsync("{root}/quarantine") or not file_fsync(root):
         return Err("quarantine-evidence-sync-failed")
-    if not rt_file_delete(source) or not rt_file_fsync("{root}/generations"):
+    if not file_delete(source) or not file_fsync("{root}/generations"):
         return Err("quarantine-generation-unlink-failed")
-    if not rt_file_delete("{root}/CURRENT") or not rt_file_fsync(root):
+    if not file_delete("{root}/CURRENT") or not file_fsync(root):
         return Err("quarantine-current-unlink-failed")
     Ok(())
 
@@ -649,11 +644,11 @@ fn shared_generation_quarantine_locked_v2(root: text, generation: text) -> Resul
 # to the same owner as publication. An unavailable process identity stays closed.
 # @allow(primitive_api) cache-contract predicate/scalar: bool validity verdicts and i64 epochs/limits/pids match the sibling v1 cache API surface
 pub fn shared_generation_prepare_root_v2(root: text) -> bool:
-    root != "" and rt_dir_create_all("{root}/generations") and
-        rt_dir_create_all("{root}/leases")
+    root != "" and dir_create_all("{root}/generations") and
+        dir_create_all("{root}/leases")
 
 pub fn shared_generation_process_owner_v2() -> text?:
-    val pid = rt_getpid()
+    val pid = getpid()
     val start = rt_process_start_identity(pid)
     if pid <= 0 or start <= 0: return None
     Some("pid:{pid}:{start}")
@@ -661,7 +656,7 @@ pub fn shared_generation_process_owner_v2() -> text?:
 # Never reuse a store incarnation while its cache root exists. The exclusive
 # marker remains after store closure; allocation is bounded and fails closed.
 pub fn shared_generation_store_incarnation_v2(root: text, owner: text) -> text?:
-    if root == "" or owner == "" or not rt_dir_create_all("{root}/owners"): return None
+    if root == "" or owner == "" or not dir_create_all("{root}/owners"): return None
     val lock = file_lock("{root}/authority.lock", 10)
     if lock < 0: return None
     val names = dir_list_optional("{root}/owners")
@@ -669,7 +664,7 @@ pub fn shared_generation_store_incarnation_v2(root: text, owner: text) -> text?:
         val _ = file_unlock(lock)
         return None
     val path = shared_generation_exclusive_stage_v1("{root}/owners/store", owner, owner)
-    val synced = path != "" and rt_file_fsync(path) and rt_file_fsync("{root}/owners") and rt_file_fsync(root)
+    val synced = path != "" and file_fsync(path) and file_fsync("{root}/owners") and file_fsync(root)
     val _ = file_unlock(lock)
     if not synced: return None
     Some(sha256_text(path))
