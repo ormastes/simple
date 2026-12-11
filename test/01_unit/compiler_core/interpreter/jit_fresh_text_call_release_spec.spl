@@ -405,6 +405,68 @@ fn p_delegate_builder_literal(n: i64) -> i64:
         i = i + 1
     acc
 
+# ---- replace, substring, fresh receivers (round 4) ---------------------------------
+
+fn p_replace(w: text, n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        acc = acc + w.replace("a", "xy").len() + w.replace("q", "r").len()
+        val t = w.replace("b", "")
+        acc = acc + t.len()
+        i = i + 1
+    acc
+
+fn p_fresh_receivers(w: text, n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        val t = bang(w).trim()
+        acc = acc + t.len() + (w + "Q").lower().len() + bang(w).replace("!", "?").len()
+        acc = acc + bang(w).upper().len()
+        i = i + 1
+    acc
+
+fn cut(w: text) -> text:
+    w.replace("!", "") + "!"
+
+fn p_accum_trim(n: i64) -> i64:
+    var s = " ab" + "c "
+    var acc = 0
+    var i = 0
+    while i < n:
+        s = cut(s.trim())
+        acc = acc + s.len()
+        i = i + 1
+    acc
+
+var G_REPL: text = ""
+var G_SUB: text = ""
+
+fn replaced_result(w: text) -> text:
+    w.replace("a", "b")
+
+fn n_replace_holders(w: text) -> [text]:
+    var out: [text] = []
+    out.push(w.replace("a", "A"))
+    out.push(w.substring(0))
+    val h = Holder(name: w.substring(1))
+    out.push(h.name)
+    G_REPL = w.replace("zz", "y")
+    G_SUB = w.substring(0, w.len())
+    out.push(replaced_result(w))
+    val t = bang(w).trim()
+    out.push(t)
+    val k = (w + "!").replace("", "")
+    out.push(k)
+    val whole = w.substring(0)
+    val c = \: whole
+    out.push(c())
+    out.push("<{w.substring(0)}>")
+    out.push(id_text(w).trim())
+    out.push(G_TEXT.substring(0))
+    out
+
 describe "seed JIT frees text returned by a call":
     it "receiver temporaries of a fresh-text call or concatenation":
         step("Verify: 1000 calls leave the live-string count flat")
@@ -643,3 +705,58 @@ describe "seed JIT frees text returned by a call":
         expect(n_lambdas(kept, 300)).to_equal(300 * (4 + 4 + 4 + 3))
         churn()
         expect(kept).to_equal("kept")
+
+    it "replace results":
+        step("Verify: 1000 rounds leave the live-string count flat")
+        val w = "ab" + "cab"
+        val before = live_strings()
+        # replace 7, unmatched 5, t 3
+        expect(p_replace(w, 1000)).to_equal(1000 * (7 + 5 + 3))
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "a fresh receiver of trim, lower, upper and replace":
+        step("Verify: 1000 rounds leave the live-string count flat")
+        val w = " ab" + "c"
+        val before = live_strings()
+        # t 4, lower 5, replace 5, upper 5
+        expect(p_fresh_receivers(w, 1000)).to_equal(1000 * (4 + 5 + 5 + 5))
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "an accumulator read through trim":
+        step("Verify: 1000 overwrites leave the live-string count flat")
+        val before = live_strings()
+        # " abc " -> "abc!" and then stays "abc!"
+        expect(p_accum_trim(1000)).to_equal(1000 * 4)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "negative: whole-string substring, unmatched replace and kept results":
+        step("Verify: receivers and every kept result read back after churn")
+        G_TEXT = "gl" + "obal"
+        val w = "ab" + "zab"
+        var acc = 0
+        var i = 0
+        while i < 300:
+            acc = acc + w.substring(0).len() + w.substring(0, w.len()).len() + w.replace("q", "r").len()
+            acc = acc + w.replace("", "").len() + id_text(w).trim().len() + G_TEXT.substring(0).len()
+            i = i + 1
+        var rows: [[text]] = []
+        var k = 0
+        while k < 50:
+            rows.push(n_replace_holders(w))
+            k = k + 1
+        churn()
+        expect(acc).to_equal(300 * (5 + 5 + 5 + 5 + 5 + 6))
+        expect(w).to_equal("abzab")
+        expect(G_TEXT).to_equal("global")
+        expect(G_REPL).to_equal("abzab")
+        expect(G_SUB).to_equal("abzab")
+        var bad = 0
+        var j = 0
+        while j < 50:
+            val r = rows[j]
+            if r[0] != "AbzAb" or r[1] != "abzab" or r[2] != "bzab" or r[3] != "bbzbb" or r[4] != "abzab!":
+                bad = bad + 1
+            if r[5] != "abzab!" or r[6] != "abzab" or r[7] != "<abzab>" or r[8] != "abzab" or r[9] != "global":
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)

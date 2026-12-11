@@ -23,3 +23,15 @@
 | **PRSB-W7** | **M3 (Targets, Concurrency, Scripts)** | Parallel lanes post-W4 | Target + Concurrency + CI/Tooling + Census Sidecars | Qualify Windows x64/MSVC RC startup + Arm64/RV64/macOS/FreeBSD/baremetal; migrate TLS/parking/atomics/channels/dynload/JIT/panic/Spy, SIMD/crypto, and remaining build/CI/generator scripts. | High-capability review of all sidecar censuses; every supported matrix cell has a receipt; clean-room CI (forbidden interpreters removed from `PATH`) PASS. |
 | **PRSB-W8** | **M4** | Depends on W5–W7 | Release + Packaging + Loader Owners | Cut over ABI to `v2-pure-simple` (`0` legacy `rt_*` definitions/lookups/fallbacks); rebuild official tools/libs/plugins/SPKs; update `bootstrap_protected_scripts.sdn`; delete retired legacy source. | Clean checkout & clean installed SDK pass symbol, provenance, process-tree, old-binary rejection, upgrade/rollback, and storage closure gates. |
 | **PRSB-W9** | **M5** | Depends on W8 | Release Owner | Independent clean two-root unsigned payload rebuild, sign artifacts/manifests via `QualificationReceiptV2` + `promote_matrix_v2_cli.spl`, publish separate compiler and tool release identities. | Every Definition of Done item maps to an executable artifact/test; `check-versions`, `direct-env-runtime-guard.shs`, and all resource gates PASS. |
+
+---
+
+## Wave-2 (2026-12-11, synced post-`b68f6670075` / `#15980` / `#15985` / `#15986`)
+
+- **Five Carbon Review Findings & Disjoint Lanes:**
+  - **Lane 1 (Startup/CRT):** Zero-`rt_*` `crt_common.spl`, source coverage of `5/5` platform `crt_*.spl` (`linux`/`windows`/`macos`/`freebsd`/`baremetal`), `17/17` `start.spl`, and `generate_pure_simple_hosted_entry_ir_v2`. Source coverage is not platform qualification. macOS uses dyld for init/fini and libSystem `exit` for `__spl_exit`, with implementation and native verification tracked in [TODO #1150](../../08_tracking/todo/macos_crt_dyld_lifecycle_2026-12-11.md).
+  - **Lane 2 (Owner & Verifier):** `llvm_native_link_runtime_owner.spl` quote-aware SDN + strict archive verifier, and `pure_simple_verifier_v2.spl` Mach-O/COFF/ELF & `UCB95` verification.
+  - **Lane 3 (Supervisor & SHS):** `process_session_windows_job_v1.spl` (Windows Job Object native SOSIX supervision) + `prsb-verify-shs.shs`.
+  - **Lane 4 (Cross-Host CI & Evidence):** 4-runner `.github/workflows/pure-simple-cross-host-qualification.yml` (`ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025`, `macos-15`) with clean-room `PATH=C:\Windows\System32;C:\Windows` `phase1.bat`, PE/COFF & Mach-O negative controls, [qualification evidence](../../08_tracking/evidence/pure_simple_runtime_startup_bootstrap_qualification_2026-12-10.md), and Wave-2 plan docs.
+- **WSL Diagnosis:** `Ubuntu-24.04` WSL distro missing `D:\dev\linux_image\Ubuntu-24.04\ext4.vhdx` (`docker-desktop` WSL2 + Git Bash `.shs` remain operational locally).
+- **Cycle B Next RC Sequence:** `P4 release -> P3 -> P4 -> Tools`.

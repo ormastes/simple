@@ -633,6 +633,8 @@ void     simple_contract_check_msg(
 int64_t  rt_string_new(const uint8_t* bytes, uint64_t len);
 int64_t  rt_cstring_to_text(const char* cstr);
 int64_t  rt_string_free(int64_t value);
+int64_t  rt_string_unscoped(int64_t value);
+int64_t  rt_string_release_fresh(int64_t value, int64_t unscoped);
 /* Interned literal boxing: same ABI as rt_string_new but caches by the
  * literal's stable rodata (ptr, len). Static literal data ONLY. */
 int64_t  rt_string_new_literal(const uint8_t* bytes, uint64_t len);
@@ -1034,6 +1036,7 @@ int64_t  rt_enum_release_fresh(int64_t value);
 int64_t  rt_enum_box_free(int64_t value);
 /* Free a compiler-proven dropped HeapFloat box; refuses (0) non-float/scoped boxes. */
 int64_t  rt_float_release_fresh(int64_t value);
+int64_t  rt_float_unscoped_token(int64_t value);
 /* Formation probe for heap-typed enum/Option payloads at fail-closed
  * handoffs: 1 for a tagged or raw/untagged class reference outside the zero
  * page. This is a FORMATION check, not liveness -- see runtime_native.c. */

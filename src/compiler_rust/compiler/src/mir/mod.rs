@@ -17,6 +17,7 @@ pub mod reachability;
 mod state_machine_utils;
 pub mod float_option_inline;
 pub mod string_accum;
+pub(crate) mod string_release_owner;
 
 // Note: instructions module now contains submodules:
 // - inst_types: Supporting types (ParallelBackend, ContractKind, etc.)

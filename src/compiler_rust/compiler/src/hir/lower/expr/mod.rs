@@ -498,7 +498,10 @@ impl Lowerer {
             Expr::I18nString { name, default_text } => self.lower_i18n_string(name, default_text),
             Expr::I18nTemplate { name, parts, args } => self.lower_i18n_template(name, parts, args),
             Expr::I18nRef(name) => self.lower_i18n_ref(name),
-            Expr::Identifier(name) => self.lower_identifier(name, ctx),
+            Expr::Identifier(name) => {
+                let lowered = self.lower_identifier(name, ctx)?;
+                Ok(Self::narrowed_value_use(lowered, ctx))
+            }
             Expr::GenericInst { expr, .. } => self.lower_expr(expr, ctx),
             Expr::Symbol(name) => {
                 if ctx.lookup(name).is_some()
@@ -665,6 +668,64 @@ impl Lowerer {
     // ============================================================================
     // Identifier expressions
     // ============================================================================
+
+    /// A presence guard (`if x.?:`) rebinds `x` to a payload shadow local so
+    /// reads THROUGH it (`x.field`, `x.method()`, `slot = x`) see the object.
+    /// A bare `x` used as a value is different: it flows into a slot whose
+    /// type is inferred from it (`[x]`, `(x, 1)`, `Some(x)`, a block value, an
+    /// argument), and typing that slot with the payload disagrees with every
+    /// sibling that still holds `T?` -- a later reader then takes a boxed
+    /// `Some` for the payload. So a value use resolves to the `T?` view of the
+    /// narrowed name (the unwrapped payload, typed as the Option); the sites
+    /// that read through the name or know their slot type pick the payload or
+    /// the original Option back with `narrowed_payload_read` /
+    /// `narrowed_value_for_slot`.
+    /// doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md
+    fn narrowed_value_use(expr: HirExpr, ctx: &mut FunctionContext) -> HirExpr {
+        let HirExprKind::Local(narrowed) = expr.kind else { return expr };
+        let Some(&(view, _)) = ctx.narrowed_option_views.get(&narrowed) else { return expr };
+        *ctx.narrowed_view_uses.entry(view).or_insert(0) += 1;
+        HirExpr {
+            kind: HirExprKind::Local(view),
+            ty: ctx.locals[view].ty,
+        }
+    }
+
+    fn narrowed_view_retarget(expr: HirExpr, to_subject: bool, ctx: &mut FunctionContext) -> HirExpr {
+        let HirExprKind::Local(view) = expr.kind else { return expr };
+        let Some(&narrowed) = ctx.narrowed_view_payloads.get(&view) else { return expr };
+        let Some(&(_, subject)) = ctx.narrowed_option_views.get(&narrowed) else { return expr };
+        if let Some(uses) = ctx.narrowed_view_uses.get_mut(&view) {
+            *uses = uses.saturating_sub(1);
+        }
+        let target = if to_subject { subject } else { narrowed };
+        HirExpr {
+            kind: HirExprKind::Local(target),
+            ty: ctx.locals[target].ty,
+        }
+    }
+
+    /// The narrowed name read as its payload: a receiver, or a value written
+    /// into a non-optional slot.
+    pub(in crate::hir::lower) fn narrowed_payload_read(expr: HirExpr, ctx: &mut FunctionContext) -> HirExpr {
+        Self::narrowed_view_retarget(expr, false, ctx)
+    }
+
+    /// The narrowed name written into a slot of declared type `slot`: the
+    /// original Option for a `T?` slot, the payload for any other typed slot,
+    /// the `T?` view when the slot has no type of its own.
+    pub(in crate::hir::lower) fn narrowed_value_for_slot(&self, expr: HirExpr, slot: TypeId, ctx: &mut FunctionContext) -> HirExpr {
+        if self.is_optional_source_type(slot) {
+            Self::narrowed_view_retarget(expr, true, ctx)
+        } else if matches!(
+            self.module.types.get(slot),
+            None | Some(HirType::Any) | Some(HirType::Nil) | Some(HirType::Void)
+        ) {
+            expr
+        } else {
+            Self::narrowed_view_retarget(expr, false, ctx)
+        }
+    }
 
     fn lower_identifier(&mut self, name: &str, ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
         // Handle "None" as alias for nil (Python compatibility)
@@ -1756,6 +1817,7 @@ impl Lowerer {
 
         // Check for SIMD vector instance methods
         let receiver_hir = self.lower_expr(receiver, ctx)?;
+        let receiver_hir = Self::narrowed_payload_read(receiver_hir, ctx);
 
         // Collapse an immediate Result.ok()/err().unwrap() before dispatching
         // `unwrap` on the payload. The Result projection has already bound its
@@ -2016,6 +2078,7 @@ impl Lowerer {
                             let slot = format!("argument {} of `{bare_owner}.{method}`", i + 1);
                             if declared_here {
                                 self.reject_callable_for_enum_slot(*pty, arg, &slot)?;
+                                self.reject_out_of_range_literal(*pty, arg, &slot)?;
                             }
                             // Float-into-int needs only a primitive slot type,
                             // so it also holds for an imported owner.
@@ -2050,9 +2113,10 @@ impl Lowerer {
 
         // Look up return type from module functions
         let recv_ty = receiver_hir.ty;
+        let unannotated_erased = self.is_unannotated_erased_receiver(&receiver_hir, ctx);
         let mut return_ty = match tuple_get_return_ty {
             Some(ty) => ty,
-            None => self.method_return_type_marking_guess(recv_ty, method),
+            None => self.method_return_type_marking_guess_with_erased(recv_ty, method, unannotated_erased),
         };
         if let Some(&first_generic) = resolved_generic_args.first() {
             if first_generic != TypeId::ANY
@@ -2146,7 +2210,16 @@ impl Lowerer {
     }
 
     pub(in crate::hir::lower) fn method_return_type_marking_guess(&mut self, recv_ty: TypeId, method: &str) -> TypeId {
-        let ty = self.lookup_method_return_type(recv_ty, method);
+        self.method_return_type_marking_guess_with_erased(recv_ty, method, false)
+    }
+
+    fn method_return_type_marking_guess_with_erased(
+        &mut self,
+        recv_ty: TypeId,
+        method: &str,
+        unannotated_erased: bool,
+    ) -> TypeId {
+        let ty = self.lookup_method_return_type_with_erased(recv_ty, method, unannotated_erased);
         // A suffix-GUESSED `Result` return is tagged too, so the unknown-method
         // check never rejects code typed only by a guess.
         if self.last_method_return_guessed.get()
@@ -2214,8 +2287,17 @@ impl Lowerer {
 
     /// Look up the return type of a method from pre-registered signatures.
     fn lookup_method_return_type(&self, recv_ty: TypeId, method: &str) -> TypeId {
+        self.lookup_method_return_type_with_erased(recv_ty, method, false)
+    }
+
+    fn lookup_method_return_type_with_erased(
+        &self,
+        recv_ty: TypeId,
+        method: &str,
+        unannotated_erased: bool,
+    ) -> TypeId {
         self.last_method_return_guessed.set(false);
-        let ret = self.lookup_method_return_type_inner(recv_ty, method);
+        let ret = self.lookup_method_return_type_inner_with_erased(recv_ty, method, unannotated_erased);
         if std::env::var("SIMPLE_DEBUG_METHOD_DISPATCH").is_ok() {
             eprintln!(
                 "[HIR-METHOD-RET] .{} recv_ty={:?} recv_hir={:?} -> {:?} ({:?})",
@@ -2227,6 +2309,41 @@ impl Lowerer {
             );
         }
         ret
+    }
+
+    /// True when `receiver` is an unannotated parameter (`fn g(b, i)`) or an
+    /// explicitly `Any`-annotated local (`b: Any`), rather than a declared
+    /// trait-typed receiver (`x: Trait`, `val h = make_host()`, `Trait?`,
+    /// `self.backend`). Such a receiver can hold a builtin collection, a trait
+    /// implementer, or an unrelated class whose method returns another type.
+    fn is_unannotated_erased_receiver(&self, receiver: &HirExpr, ctx: &FunctionContext) -> bool {
+        if receiver.ty != TypeId::ANY {
+            return false;
+        }
+        let HirExprKind::Local(idx) = receiver.kind else {
+            return false;
+        };
+        let Some(local) = ctx.locals.get(idx) else {
+            return false;
+        };
+        if local.trait_dispatch_owner.is_some() {
+            return false;
+        }
+        ctx.uninferred_locals.contains_key(&idx)
+            || matches!(local.type_name_hint.as_deref(), Some("Any" | "any"))
+            || matches!(
+                ctx.local_type_names.get(&local.name).map(String::as_str),
+                Some("Any" | "any")
+            )
+    }
+
+    /// True when `method_return_types` records any owner for `.method` whose
+    /// declared return type differs from `expected_ty`.
+    fn has_disagreeing_method_owner(&self, method: &str, expected_ty: TypeId) -> bool {
+        let suffix = format!(".{method}");
+        self.method_return_types
+            .iter()
+            .any(|(name, &rt)| name.ends_with(&suffix) && rt != expected_ty)
     }
 
     /// The declared return type of `method` when every trait that declares it
@@ -2277,6 +2394,15 @@ impl Lowerer {
     }
 
     fn lookup_method_return_type_inner(&self, recv_ty: TypeId, method: &str) -> TypeId {
+        self.lookup_method_return_type_inner_with_erased(recv_ty, method, false)
+    }
+
+    fn lookup_method_return_type_inner_with_erased(
+        &self,
+        recv_ty: TypeId,
+        method: &str,
+        unannotated_erased: bool,
+    ) -> TypeId {
         // Optional unwrap: `T?` is represented as `Pointer { inner: T }`
         // (type_resolver.rs). `.unwrap()`/`.expect(...)` on such a value yields
         // the inner `T`. Genuine `Option<T>`/`Result<T,E>` enum cases are already
@@ -2404,6 +2530,9 @@ impl Lowerer {
             || matches!(self.module.types.get(recv_ty), Some(HirType::Pointer { inner, .. }) if *inner == TypeId::ANY);
         if trait_like_receiver {
             if let Some(return_type) = self.agreed_trait_method_return_type(method) {
+                if unannotated_erased && self.has_disagreeing_method_owner(method, return_type) {
+                    return TypeId::ANY;
+                }
                 return return_type;
             }
         }
@@ -2432,6 +2561,9 @@ impl Lowerer {
             }
         }
         if impls_disagree {
+            if unannotated_erased {
+                return TypeId::ANY;
+            }
             for trait_info in self.canonical_trait_infos() {
                 if let Some(sig) = trait_info.methods.get(method) {
                     if sig.return_type != TypeId::ANY && sig.return_type != TypeId::VOID {
@@ -3759,7 +3891,35 @@ impl Lowerer {
             // Dict receiver is never a trait object.
             let result_ty = match result_ty {
                 Some(builtin_ty) if dict_kv.is_none() => {
-                    Some(self.agreed_trait_method_return_type(method).unwrap_or(builtin_ty))
+                    if self.is_unannotated_erased_receiver(&receiver, ctx) {
+                        // An unannotated/Any receiver may hold a builtin
+                        // collection, a trait implementer, or an unrelated
+                        // class whose method returns another type. Keep ANY
+                        // when the builtin itself is polymorphic (`get`,
+                        // `remove`, ...) or when any trait/class owner
+                        // disagrees on the return type, so MIR can box each
+                        // branch into ANY instead of reinterpreting it as the
+                        // trait's or builtin's return type. Declared trait
+                        // receivers (`ScreenHost`, `RenderBackend`, `Trait?`)
+                        // take the `else` arm unchanged.
+                        let trait_ret = self.agreed_trait_method_return_type(method);
+                        let effective = if builtin_ty == TypeId::ANY {
+                            TypeId::ANY
+                        } else if let Some(tr) = trait_ret {
+                            if tr != builtin_ty || self.has_disagreeing_method_owner(method, tr) {
+                                TypeId::ANY
+                            } else {
+                                tr
+                            }
+                        } else if self.has_disagreeing_method_owner(method, builtin_ty) {
+                            TypeId::ANY
+                        } else {
+                            builtin_ty
+                        };
+                        Some(effective)
+                    } else {
+                        Some(self.agreed_trait_method_return_type(method).unwrap_or(builtin_ty))
+                    }
                 }
                 other => other,
             };

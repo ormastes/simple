@@ -205,9 +205,23 @@ impl Lowerer {
     /// first two describe only the top-level tail and `return`s (todo 1133).
     pub(in crate::hir::lower) fn unannotated_body_result(
         body: &[HirStmt],
-    ) -> (TypeId, Option<LiteralRange>, Option<(i64, i64)>) {
+    ) -> (TypeId, Option<LiteralRange>, Option<(i64, i64)>, bool) {
         let (ty, literal) = Self::unannotated_top_level_result(body);
-        (ty, literal, Self::path_int_literals(body))
+        (ty, literal, Self::path_int_literals(body), !Self::body_has_explicit_return(body))
+    }
+
+    fn body_has_explicit_return(body: &[HirStmt]) -> bool {
+        body.iter().any(|stmt| match stmt {
+            HirStmt::Return(_) => true,
+            HirStmt::If { then_block, else_block, .. } => {
+                Self::body_has_explicit_return(then_block)
+                    || else_block.as_ref().is_some_and(|eb| Self::body_has_explicit_return(eb))
+            }
+            HirStmt::While { body, .. } | HirStmt::For { body, .. } | HirStmt::Loop { body, .. } => {
+                Self::body_has_explicit_return(body)
+            }
+            _ => false,
+        })
     }
 
     /// The value of a literal expression (`5`, `-1`, `2.5`, `5i64`), whatever
@@ -275,16 +289,17 @@ impl Lowerer {
     /// type the expected-target context gave it; a non-integer slot (int ->
     /// f64 is allowed) and `u64` (a literal above `i64::MAX` is held wrapped)
     /// are not judged.
+    ///
+    /// A value `if` / `match` behind `return` (`return if c: 5000000000
+    /// else: 7`) is judged by every literal arm (`value_int_literals`, todo
+    /// 1134).
     pub(in crate::hir::lower) fn reject_out_of_range_return_literal(
         &self,
         expected: TypeId,
         expr: &HirExpr,
     ) -> LowerResult<()> {
-        if !Self::is_int_type(expected) || expected == TypeId::U64 {
-            return Ok(());
-        }
-        match Self::literal_range(expr) {
-            Some(range @ LiteralRange::Int(value, _)) if !Self::literal_fits(expected, range) => {
+        match self.out_of_range_literal(expected, expr) {
+            Some(value) => {
                 let func = self.current_function_name.clone().unwrap_or_default();
                 let want = self.join_type_name(expected);
                 Err(LowerError::Unsupported(format!(
@@ -292,8 +307,81 @@ impl Lowerer {
                     crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG
                 )))
             }
-            _ => Ok(()),
+            None => Ok(()),
         }
+    }
+
+    /// An integer literal stored into a narrow integer slot (a typed
+    /// binding, an assignment target, a function or method argument) must
+    /// be a value of that slot: `val y: i32 = 5000000000`, `f(300)` for a
+    /// `u8` parameter and `-1` into `u8` are E1003 (todo 1134; the JIT
+    /// truncated them). Same rule as `reject_out_of_range_return_literal`.
+    pub(in crate::hir::lower) fn reject_out_of_range_literal(
+        &self,
+        expected: TypeId,
+        value: &HirExpr,
+        slot: &str,
+    ) -> LowerResult<()> {
+        match self.out_of_range_literal(expected, value) {
+            Some(literal) => {
+                let want = self.join_type_name(expected);
+                Err(LowerError::Unsupported(format!(
+                    "{} type mismatch: {slot} is declared as `{want}` but receives the literal `{literal}`, which is out of range for `{want}`",
+                    crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG
+                )))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The literal `value` can produce that does not fit the integer slot
+    /// `expected`, if any. Judged by the literals' range (smallest and
+    /// largest, a negated literal included), not by the type the
+    /// expected-target context gave them; a non-integer slot (int -> f64 is
+    /// allowed) and `u64` (a literal above `i64::MAX` is held wrapped) are
+    /// not judged.
+    fn out_of_range_literal(&self, expected: TypeId, value: &HirExpr) -> Option<i64> {
+        if !Self::is_int_type(expected) || expected == TypeId::U64 {
+            return None;
+        }
+        let (lo, hi) = Self::value_int_literals(value)?;
+        if Self::literal_fits(expected, LiteralRange::Int(lo, hi)) {
+            return None;
+        }
+        Some(if Self::literal_fits(expected, LiteralRange::Int(lo, lo)) { hi } else { lo })
+    }
+
+    /// The range of every integer literal an expression yields as its
+    /// value: the literal itself, or the arms of a value `if` (a `match`
+    /// lowers to an `if` chain, possibly under a `LetIn` binding its
+    /// scrutinee) and the tail of a block arm. Computed arms are not judged.
+    fn value_int_literals(e: &HirExpr) -> Option<(i64, i64)> {
+        fn walk(e: &HirExpr, acc: &mut Option<(i64, i64)>) {
+            if let Some(LiteralRange::Int(v, _)) = Lowerer::literal_range(e) {
+                *acc = Some(acc.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))));
+                return;
+            }
+            match &e.kind {
+                HirExprKind::If {
+                    then_branch, else_branch, ..
+                } => {
+                    walk(then_branch, acc);
+                    if let Some(else_branch) = else_branch {
+                        walk(else_branch, acc);
+                    }
+                }
+                HirExprKind::LetIn { body, .. } => walk(body, acc),
+                HirExprKind::Block(stmts) => {
+                    if let Some(HirStmt::Expr(tail)) = stmts.last() {
+                        walk(tail, acc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut acc = None;
+        walk(e, &mut acc);
+        acc
     }
 
     fn unannotated_top_level_result(body: &[HirStmt]) -> (TypeId, Option<LiteralRange>) {
@@ -380,17 +468,18 @@ impl Lowerer {
     fn unannotated_result_fits(
         &self,
         slot: TypeId,
-        (result, literal, path_ints): (TypeId, Option<LiteralRange>, Option<(i64, i64)>),
+        (result, literal, path_ints, tail_only): (TypeId, Option<LiteralRange>, Option<(i64, i64)>, bool),
     ) -> bool {
         if let Some((lo, hi)) = path_ints {
             if Self::is_int_type(slot) && slot != TypeId::U64 && !Self::literal_fits(slot, LiteralRange::Int(lo, hi)) {
                 return false;
             }
         }
-        match literal {
+        let fits = match literal {
             Some(range) => Self::literal_fits(slot, range) || self.fn_result_fits(slot, result),
             None => self.fn_result_fits(slot, result),
-        }
+        };
+        fits || (tail_only && self.literal_result_fits(slot, result))
     }
 
     /// Whether a function result `value` may stand where a fn-typed slot's
@@ -410,7 +499,8 @@ impl Lowerer {
             return Self::int_result_widens(value, slot);
         }
         let mut visited = std::collections::HashSet::new();
-        self.hir_types_structurally_equal(slot, value, &mut visited, 0)
+        // `[T; n]` (an array literal's inferred type) fits `[T]`: todo 1140.
+        self.hir_types_structurally_equal(slot, value, &mut visited, 0) || self.array_types_agree(slot, value)
     }
 
     /// Every value of integer type `value` is a value of `slot`: the same
@@ -436,10 +526,10 @@ impl Lowerer {
     /// named a function with no annotated result before its body was lowered.
     pub(crate) fn judge_pending_fn_result_checks(&mut self) -> LowerResult<()> {
         for (symbol, slot_ret, prefix) in std::mem::take(&mut self.pending_fn_result_checks) {
-            let Some(&(result, literal, path_ints)) = self.unannotated_fn_results.get(&symbol) else {
+            let Some(&(result, literal, path_ints, tail_only)) = self.unannotated_fn_results.get(&symbol) else {
                 continue;
             };
-            if !self.unannotated_result_fits(slot_ret, (result, literal, path_ints)) {
+            if !self.unannotated_result_fits(slot_ret, (result, literal, path_ints, tail_only)) {
                 return Err(LowerError::Unsupported(format!(
                     "{prefix} `{symbol}`, whose body returns `{}`; a function value keeps one signature",
                     self.join_type_name(result)
@@ -462,7 +552,7 @@ impl Lowerer {
     ///   the elements fit.
     /// `[i64; 1]` into `[text]`, `f64` into `i64`, another arity, another
     /// length and an unsized value into a sized slot stay a mismatch.
-    fn literal_result_fits(&self, slot: TypeId, value: TypeId) -> bool {
+    pub(crate) fn literal_result_fits(&self, slot: TypeId, value: TypeId) -> bool {
         let mut visited = std::collections::HashSet::new();
         if self.hir_types_structurally_equal(slot, value, &mut visited, 0) {
             return true;
@@ -486,9 +576,11 @@ impl Lowerer {
     /// A lambda closure whose parameters unify with the slot's and whose
     /// body result differs from the declared result only by array literals
     /// (`literal_result_fits`). Closures only: a named function keeps the
-    /// result type it was compiled with. The caller has established that
-    /// the body returns at its tail only (`closure_result_is_tail_only`).
-    fn closure_literal_result_fits(&mut self, slot_ty: TypeId, value_ty: TypeId) -> bool {
+    /// result type it was compiled with. Callers also establish tail-only
+    /// closure results (`closure_result_is_tail_only`) and judge every explicit
+    /// early `return` in the closure body against the slot's result
+    /// (`first_mismatched_lambda_early_return`).
+    pub(crate) fn closure_literal_result_fits(&mut self, slot_ty: TypeId, value_ty: TypeId) -> bool {
         let (Some(HirType::Function { ret: slot_ret, .. }), Some(HirType::Function { ret: value_ret, .. })) =
             (self.module.types.get(slot_ty).cloned(), self.module.types.get(value_ty).cloned())
         else {
@@ -575,6 +667,21 @@ impl Lowerer {
                 else {
                     continue;
                 };
+                // Every explicit early `return` inside a lambda closure must
+                // fit the slot's declared result type, even when the lambda's
+                // tail expression matches (or is VOID/NIL).
+                let early_returns = self.closure_early_return_types(arg, ctx);
+                if let Some(bad_ret) = self.first_mismatched_lambda_early_return(slot_ret, &early_returns) {
+                    return Err(LowerError::Unsupported(format!(
+                        "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed a closure whose early `return` has type `{}` (expected `{}`, result differs); \
+                         a function value keeps one signature",
+                        crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                        i + 1,
+                        self.signature_type_name(slot_ty),
+                        self.signature_type_name(bad_ret),
+                        self.signature_type_name(slot_ret),
+                    )));
+                }
                 // A function with no annotated result is judged by the result
                 // its body produces (now, or once that body is lowered); a
                 // no-return slot discards any result; a VOID result of unknown
@@ -600,7 +707,7 @@ impl Lowerer {
                             self.join_type_name(slot_ty)
                         );
                         match self.unannotated_fn_results.get(&symbol).copied() {
-                            Some((result, literal, path_ints)) if !self.unannotated_result_fits(slot_ret, (result, literal, path_ints)) => {
+                            Some((result, literal, path_ints, tail_only)) if !self.unannotated_result_fits(slot_ret, (result, literal, path_ints, tail_only)) => {
                                 return Err(LowerError::Unsupported(format!(
                                     "{prefix} `{symbol}`, whose body returns `{}`; a function value keeps one signature",
                                     self.join_type_name(result)
@@ -612,23 +719,24 @@ impl Lowerer {
                     } else if !params_only {
                         if let (Some(_), HirExprKind::Local(source)) = (closure_sig, &arg.kind) {
                             if let Some(unified) = self.unify_fn_types(slot_ty, value_ty) {
-                                ctx.fn_local_resolved_sigs.insert(*source, unified);
+                                let origin = ctx.canonical_fn_local(*source);
+                                ctx.fn_local_resolved_sigs.insert(origin, unified);
                             }
                         }
                     }
                     continue;
                 }
                 // An array literal in the closure's result (`[]`, `["a"]`) against
-                // the declared unsized array, for a body with no early `return`
-                // (the closure's type is its TAIL type only); the closure local is bound to
+                // the declared unsized array (early `return` paths were already
+                // verified against `slot_ret` above); the closure local is bound to
                 // the declared signature from here on, as on any other match.
                 if !params_only
                     && closure_sig.is_some()
-                    && self.closure_result_is_tail_only(arg, ctx)
                     && self.closure_literal_result_fits(slot_ty, value_ty)
                 {
                     if let HirExprKind::Local(source) = &arg.kind {
-                        ctx.fn_local_resolved_sigs.insert(*source, slot_ty);
+                        let origin = ctx.canonical_fn_local(*source);
+                        ctx.fn_local_resolved_sigs.insert(origin, slot_ty);
                     }
                     continue;
                 }
@@ -959,10 +1067,20 @@ impl Lowerer {
             }
             (pick, _) => pick,
         };
-        let func_hir = Box::new(match call_site_pick {
+        let mut func_hir = Box::new(match call_site_pick {
             Some(picked) => picked,
             None => self.lower_expr(callee, ctx)?,
         });
+        // Direct call through a bound closure local (`val e = \x: x; api(e); e(2.5)`):
+        // judge arguments and return type against the canonical bound signature.
+        if let HirExprKind::Local(local_idx) = func_hir.kind {
+            let origin = ctx.canonical_fn_local(local_idx);
+            if let Some(&bound_ty) = ctx.fn_local_resolved_sigs.get(&origin) {
+                if matches!(self.module.types.get(bound_ty), Some(HirType::Function { .. })) {
+                    func_hir.ty = bound_ty;
+                }
+            }
+        }
         // Preserve the resolved symbol even before its body has been lowered:
         // forward and recursive callees can still carry a scalar return type.
         let ret_ty = match (&func_hir.kind, callee) {
@@ -1072,6 +1190,26 @@ impl Lowerer {
             vec![first, callback]
         } else {
             self.lower_call_args(args, ctx)?
+        };
+        // A presence-narrowed name passed positionally takes the form its
+        // parameter declares: the Option for `T?`, the payload for `T`.
+        let mut args_hir = if args_hir.iter().any(|a| matches!(a.kind, HirExprKind::Local(i) if ctx.narrowed_view_payloads.contains_key(&i)))
+            && args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
+        {
+            let callee_ty = self.global_fn_value_type(&func_hir).unwrap_or(func_hir.ty);
+            match self.module.types.get(callee_ty).cloned() {
+                Some(HirType::Function { params, .. }) => args_hir
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, arg)| match params.get(i) {
+                        Some(&param) => self.narrowed_value_for_slot(arg, param, ctx),
+                        None => arg,
+                    })
+                    .collect(),
+                _ => args_hir,
+            }
+        } else {
+            args_hir
         };
         if let Some(checkpoint) = extern_callee_capability_checkpoint {
             self.capability_env = checkpoint;
@@ -1260,6 +1398,7 @@ impl Lowerer {
                 if let Some(pty) = pty {
                     self.reject_callable_for_enum_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                     self.reject_float_for_int_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
+                    self.reject_out_of_range_literal(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                 }
             }
             // Safe code never hands a value struct to a parameter declared

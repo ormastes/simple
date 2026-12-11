@@ -1,0 +1,327 @@
+# Selective checked interpreter dispatch & Spy finding sink in compiler_interp.
+# Keeps ExecIR active on unselected functions while routing Spy-selected functions
+# through pre-effect checked tree-walk dispatch (S02, S05, S06, S07, S28).
+
+#![allow(primitive_api)]
+# reason: Interpreter checked dispatch table operating on activation epochs, pool slots, and scalar i64 ops.
+
+use std.common.rt_base.semantic_origin_v1.{
+    SemanticBuildIdV1, SemanticOriginV1, MirCheckOpKindV1
+}
+use std.common.rt_base.checked_ops_v1.{
+    CheckedOpErrorKindV1, CheckedI64OutcomeV1, CheckedPoolReadOutcomeV1, CheckedMaskOutcomeV1,
+    check_object_generation_v1, check_extent_bounds_v1, check_i64_div_v1, check_i64_add_v1,
+    check_i64_sub_v1, check_i64_mul_v1, check_i64_shl_v1, check_masked_lanes_v1,
+    checked_op_error_name_v1
+}
+use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
+use std.common.trace.spy_session_contract_v1.{
+    SpyFindingV1, SpyVerdictV1, SpyExecutionStatusV1, spy_evaluate_verdict_v1
+}
+
+pub enum InterpEngineRouteV1:
+    ExecIrFastPath
+    CheckedTreeWalk
+
+pub struct SpyInterpPoolSlotV1:
+    slot_id: u64
+    generation: u64
+    live: bool
+    extent_bytes: i64
+    payload_value: i64
+
+pub struct SpyInterpPlanSnapshotV1:
+    run_id: text
+    active: bool
+    activation_epoch: u64
+    module_filter: text
+    selected_functions: [text]
+    families: [SanitizerFamilyV1]
+    pre_attach_unknown: bool
+    stop_before_effect: bool
+    max_findings: i64
+    slots: [SpyInterpPoolSlotV1]
+    first_finding: SpyFindingV1?
+    findings: [SpyFindingV1]
+    dropped_reports: u64
+    next_seq: u64
+
+pub fn spy_interp_plan_new_v1(
+    run_id: text,
+    activation_epoch: u64,
+    module_filter: text,
+    selected_functions: [text],
+    families: [SanitizerFamilyV1],
+    pre_attach_unknown: bool,
+    max_findings: i64
+) -> SpyInterpPlanSnapshotV1:
+    SpyInterpPlanSnapshotV1(
+        run_id: run_id,
+        active: true,
+        activation_epoch: activation_epoch,
+        module_filter: module_filter,
+        selected_functions: selected_functions,
+        families: families,
+        pre_attach_unknown: pre_attach_unknown,
+        stop_before_effect: true,
+        max_findings: if max_findings > 0: max_findings else: 64,
+        slots: [],
+        first_finding: None,
+        findings: [],
+        dropped_reports: 0,
+        next_seq: 1
+    )
+
+pub fn spy_interp_plan_disable_v1(plan: SpyInterpPlanSnapshotV1) -> SpyInterpPlanSnapshotV1:
+    var next = plan
+    next.active = false
+    next
+
+pub fn spy_interp_plan_reenable_v1(plan: SpyInterpPlanSnapshotV1, new_epoch: u64) -> SpyInterpPlanSnapshotV1:
+    var next = plan
+    next.active = true
+    next.activation_epoch = new_epoch
+    next
+
+fn _is_never_checked_module(module_name: text) -> bool:
+    (module_name.starts_with("common.trace.") or
+     module_name.starts_with("common.rt_base.") or
+     module_name.starts_with("nogc_async_mut.sanitizer.") or
+     module_name.starts_with("nogc_sync_mut.sanitizer."))
+
+pub fn spy_interp_fn_selected_v1(plan_opt: SpyInterpPlanSnapshotV1?, module_name: text, fn_name: text) -> bool:
+    if val plan = plan_opt:
+        if not plan.active:
+            return false
+        if module_name != "" and _is_never_checked_module(module_name):
+            return false
+        if plan.module_filter != "" and module_name != "" and plan.module_filter != module_name:
+            return false
+        if plan.selected_functions.len() == 0:
+            return true
+        for sf in plan.selected_functions:
+            if sf == fn_name or fn_name.ends_with(".{sf}") or fn_name == sf:
+                return true
+        return false
+    false
+
+pub fn spy_interp_select_route_v1(
+    execir_enabled: bool,
+    legacy_strict_mode: bool,
+    plan_opt: SpyInterpPlanSnapshotV1?,
+    module_name: text,
+    fn_name: text
+) -> InterpEngineRouteV1:
+    if legacy_strict_mode:
+        return InterpEngineRouteV1.CheckedTreeWalk
+    if spy_interp_fn_selected_v1(plan_opt, module_name, fn_name):
+        return InterpEngineRouteV1.CheckedTreeWalk
+    if execir_enabled:
+        return InterpEngineRouteV1.ExecIrFastPath
+    InterpEngineRouteV1.CheckedTreeWalk
+
+fn _record_interp_finding(plan: SpyInterpPlanSnapshotV1, f: SpyFindingV1):
+    if plan.first_finding.is_none():
+        plan.first_finding = Some(f)
+    if plan.findings.len() < plan.max_findings:
+        plan.findings.push(f)
+    else:
+        plan.dropped_reports = plan.dropped_reports + 1
+
+pub fn spy_interp_pool_acquire_v1(plan: SpyInterpPlanSnapshotV1, slot_id: u64, payload_value: i64, extent_bytes: i64) -> (u64, SpyInterpPoolSlotV1):
+    var i: i64 = 0
+    while i < plan.slots.len():
+        if plan.slots[i].slot_id == slot_id:
+            val next_gen = plan.slots[i].generation + 1
+            val updated = SpyInterpPoolSlotV1(
+                slot_id: slot_id,
+                generation: next_gen,
+                live: true,
+                extent_bytes: extent_bytes,
+                payload_value: payload_value
+            )
+            plan.slots[i] = updated
+            return (next_gen, updated)
+        i = i + 1
+    val created = SpyInterpPoolSlotV1(
+        slot_id: slot_id,
+        generation: 1,
+        live: true,
+        extent_bytes: extent_bytes,
+        payload_value: payload_value
+    )
+    plan.slots.push(created)
+    (1, created)
+
+pub fn spy_interp_pool_release_v1(plan: SpyInterpPlanSnapshotV1, slot_id: u64, generation: u64) -> bool:
+    var i: i64 = 0
+    while i < plan.slots.len():
+        if plan.slots[i].slot_id == slot_id and plan.slots[i].generation == generation and plan.slots[i].live:
+            plan.slots[i].live = false
+            return true
+        i = i + 1
+    false
+
+pub fn spy_interp_check_pool_read_v1(
+    plan: SpyInterpPlanSnapshotV1,
+    slot_id: u64,
+    expected_generation: u64,
+    offset: i64,
+    width: i64,
+    origin: SemanticOriginV1,
+    witness_id: text?
+) -> (CheckedPoolReadOutcomeV1, i64?):
+    # Pre-effect check: stale generation records finding BEFORE any payload read and returns payload=nil (REQ-JNT-001).
+    var i: i64 = 0
+    while i < plan.slots.len():
+        val slot = plan.slots[i]
+        if slot.slot_id == slot_id:
+            val gen_chk = check_object_generation_v1(expected_generation, slot.generation, slot.live, true)
+            if not gen_chk.ok:
+                val seq = plan.next_seq
+                plan.next_seq = seq + 1
+                val f = SpyFindingV1(
+                    run_id: plan.run_id,
+                    producer_id: "mir_interpreter",
+                    producer_version: "1.0.0",
+                    producer_incarnation: 1,
+                    producer_seq: seq,
+                    clock_ticks: None,
+                    property_id: "POOL-STALE-HANDLE-01",
+                    category: "address.{checked_op_error_name_v1(gen_chk.error)}",
+                    severity: "error",
+                    origin: origin,
+                    actual_site: None,
+                    runtime_epoch: Some(plan.activation_epoch as i64),
+                    context_id: 1,
+                    expected_generation: Some(expected_generation as i64),
+                    observed_generation: Some(slot.generation as i64),
+                    failing_offset: Some(offset),
+                    failing_width: Some(width),
+                    failing_lane: None,
+                    witness_id: witness_id,
+                    payload_exposed: false
+                )
+                _record_interp_finding(plan, f)
+                return (gen_chk, None)
+
+            val b_err = check_extent_bounds_v1(offset, width, slot.extent_bytes)
+            if b_err != CheckedOpErrorKindV1.None_:
+                val seq = plan.next_seq
+                plan.next_seq = seq + 1
+                val f = SpyFindingV1(
+                    run_id: plan.run_id,
+                    producer_id: "mir_interpreter",
+                    producer_version: "1.0.0",
+                    producer_incarnation: 1,
+                    producer_seq: seq,
+                    clock_ticks: None,
+                    property_id: "POOL-OOB-01",
+                    category: "address.{checked_op_error_name_v1(b_err)}",
+                    severity: "error",
+                    origin: origin,
+                    actual_site: None,
+                    runtime_epoch: Some(plan.activation_epoch as i64),
+                    context_id: 1,
+                    expected_generation: Some(expected_generation as i64),
+                    observed_generation: Some(slot.generation as i64),
+                    failing_offset: Some(offset),
+                    failing_width: Some(width),
+                    failing_lane: None,
+                    witness_id: witness_id,
+                    payload_exposed: false
+                )
+                _record_interp_finding(plan, f)
+                val fail_out = CheckedPoolReadOutcomeV1(
+                    ok: false, payload_exposed: false,
+                    expected_generation: expected_generation, actual_generation: slot.generation,
+                    error: b_err
+                )
+                return (fail_out, None)
+
+            val ok_out = CheckedPoolReadOutcomeV1(
+                ok: true, payload_exposed: true,
+                expected_generation: expected_generation, actual_generation: slot.generation,
+                error: CheckedOpErrorKindV1.None_
+            )
+            return (ok_out, Some(slot.payload_value))
+        i = i + 1
+
+    val unk_out = check_object_generation_v1(expected_generation, 0, false, false)
+    val seq = plan.next_seq
+    plan.next_seq = seq + 1
+    _record_interp_finding(plan, SpyFindingV1(
+        run_id: plan.run_id,
+        producer_id: "mir_interpreter",
+        producer_version: "1.0.0",
+        producer_incarnation: 1,
+        producer_seq: seq,
+        clock_ticks: None,
+        property_id: "POOL-UNKNOWN-01",
+        category: if plan.pre_attach_unknown: "address.pre_attach_unknown_object" else: "address.unknown_object",
+        severity: "error",
+        origin: origin,
+        actual_site: None,
+        runtime_epoch: Some(plan.activation_epoch as i64),
+        context_id: 1,
+        expected_generation: Some(expected_generation as i64),
+        observed_generation: None,
+        failing_offset: Some(offset),
+        failing_width: Some(width),
+        failing_lane: None,
+        witness_id: witness_id,
+        payload_exposed: false
+    ))
+    (unk_out, None)
+
+pub fn spy_interp_check_masked_gather_v1(
+    plan: SpyInterpPlanSnapshotV1,
+    indices: [i64],
+    mask_bits: u64,
+    elem_width_bytes: i64,
+    buffer_extent_bytes: i64,
+    origin: SemanticOriginV1
+) -> CheckedMaskOutcomeV1:
+    val m_out = check_masked_lanes_v1(indices, mask_bits, elem_width_bytes, buffer_extent_bytes)
+    if not m_out.ok:
+        val seq = plan.next_seq
+        plan.next_seq = seq + 1
+        _record_interp_finding(plan, SpyFindingV1(
+            run_id: plan.run_id,
+            producer_id: "mir_interpreter",
+            producer_version: "1.0.0",
+            producer_incarnation: 1,
+            producer_seq: seq,
+            clock_ticks: None,
+            property_id: "SIMD-GATHER-OOB-01",
+            category: "address.{checked_op_error_name_v1(m_out.error)}",
+            severity: "error",
+            origin: origin,
+            actual_site: None,
+            runtime_epoch: Some(plan.activation_epoch as i64),
+            context_id: 1,
+            expected_generation: None,
+            observed_generation: None,
+            failing_offset: None,
+            failing_width: Some(elem_width_bytes),
+            failing_lane: Some(m_out.first_failing_lane as u32),
+            witness_id: None,
+            payload_exposed: false
+        ))
+    m_out
+
+pub fn spy_interp_plan_verdict_v1(plan: SpyInterpPlanSnapshotV1, expect_defect: bool) -> SpyVerdictV1:
+    spy_evaluate_verdict_v1(
+        plan.findings.len() as u64,
+        0,
+        false,
+        SpyExecutionStatusV1.Completed,
+        0,
+        plan.dropped_reports,
+        plan.dropped_reports > 0,
+        plan.pre_attach_unknown,
+        false,
+        false,
+        0,
+        expect_defect
+    )

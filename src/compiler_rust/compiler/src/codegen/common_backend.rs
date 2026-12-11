@@ -775,6 +775,10 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             // Frees the boxed text copy after `rt_string_builder_push`
             // (`boxed_text_copy_freed_after_call`, calls.rs).
             | "rt_string_free"
+            // Todo 1125: the guarded release of a string the compiler proved
+            // dead, and its creation-time ownership answer.
+            | "rt_string_unscoped"
+            | "rt_string_release_fresh"
             | "rt_print_str"
             | "rt_println_str"
             | "rt_eprint_str"

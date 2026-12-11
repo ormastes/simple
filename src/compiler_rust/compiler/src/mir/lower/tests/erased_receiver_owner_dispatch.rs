@@ -224,7 +224,8 @@ fn ug(b, i: i64):
 
 /// A trait found by name for an untyped receiver: a class that declares the
 /// method without implementing the trait has no vtable, so it is tested for
-/// and called directly; the trait's implementer keeps the vtable call.
+/// and called directly; collections (`rt_struct_type_id == 0`) reach `rt_get`;
+/// the trait's implementer keeps the vtable call.
 #[test]
 fn erased_trait_call_tests_non_implementing_owners_first() {
     const SRC: &str = r#"
@@ -253,20 +254,24 @@ fn tp(x: Getter) -> i64:
     let (tested, direct, rt_get, virtual_calls) = dispatch_shape(function(&mir, "ug"));
     assert_eq!(tested, vec![struct_runtime_type_id("Bag")], "only the non-implementing owner is tested");
     assert_eq!(direct, vec!["Bag.get".to_string()]);
-    assert_eq!((rt_get, virtual_calls), (0, 1), "TG keeps its vtable call");
+    assert_eq!(
+        (rt_get, virtual_calls),
+        (1, 1),
+        "arrays reach rt_get on actual_id==0 while TG keeps its vtable call"
+    );
 
-    let (tested, direct, _, virtual_calls) = dispatch_shape(function(&mir, "tp"));
+    let (tested, direct, rt_get, virtual_calls) = dispatch_shape(function(&mir, "tp"));
     assert!(tested.is_empty() && direct.is_empty(), "a trait-typed receiver is not erased");
-    assert_eq!(virtual_calls, 1);
+    assert_eq!((rt_get, virtual_calls), (0, 1));
 }
 
-/// HIR types an erased call of a trait-declared method with the TRAIT's
-/// return type, so a non-implementing owner whose method returns another
-/// type cannot answer there: its result would be reinterpreted as the
-/// trait's (`-> text` printed as an integer, `-> f64` as its bits). Only an
-/// owner returning exactly the trait's type joins the chain.
+/// On an unannotated parameter receiver, HIR types `b.get(i)` as `ANY` even
+/// when a trait declares `get -> i64`, so non-implementing owners returning
+/// other types (`-> text`, `-> f64`) ALL join the owner chain, the vtable
+/// call's `i64` result is boxed into `ANY`, and `actual_id == 0` routes
+/// collections to `rt_get`.
 #[test]
-fn erased_trait_call_skips_owners_with_another_return_type() {
+fn erased_trait_call_includes_owners_with_another_return_type_and_boxes_vtable_into_any() {
     const SRC: &str = r#"
 trait Getter:
     fn get(i: i64) -> i64
@@ -297,10 +302,206 @@ fn g(b, i):
     b.get(i)
 "#;
     let mir = lower_lenient(SRC);
-    let (tested, direct, rt_get, virtual_calls) = dispatch_shape(function(&mir, "g"));
-    assert_eq!(tested, vec![struct_runtime_type_id("NonI")], "NonT/NonF return another type");
-    assert_eq!(direct, vec!["NonI.get".to_string()]);
-    assert_eq!((rt_get, virtual_calls), (0, 1));
+    let func = function(&mir, "g");
+    let (mut tested, mut direct, rt_get, virtual_calls) = dispatch_shape(func);
+    tested.sort_unstable();
+    direct.sort();
+    let mut expected = vec![
+        struct_runtime_type_id("NonI"),
+        struct_runtime_type_id("NonT"),
+        struct_runtime_type_id("NonF"),
+    ];
+    expected.sort_unstable();
+    assert_eq!(tested, expected, "NonI, NonT, and NonF must all join the ANY chain");
+    assert_eq!(
+        direct,
+        vec!["NonF.get".to_string(), "NonI.get".to_string(), "NonT.get".to_string()]
+    );
+    assert_eq!((rt_get, virtual_calls), (1, 1));
+
+    let insts = instructions(func);
+    let vtable_dest = insts
+        .iter()
+        .find_map(|i| match i {
+            MirInst::MethodCallVirtual { dest: Some(d), .. } => Some(*d),
+            _ => None,
+        })
+        .expect("vtable call dest");
+    assert!(
+        insts
+            .iter()
+            .any(|i| matches!(i, MirInst::BoxInt { value, .. } if *value == vtable_dest)),
+        "vtable i64 result must be boxed into ANY"
+    );
+}
+
+/// Item 1: `b.get(i % 8)` on an erased array unwraps `rt_get`'s Option layer
+/// via `rt_unwrap_or_self` so `s = s + b.get(i % 8)` passes a flat tagged int
+/// to `rt_any_add` instead of a boxed Option heap pointer.
+#[test]
+fn erased_array_sum_get_unwraps_rt_get_before_any_add() {
+    const SRC: &str = r#"
+fn sum_get(b, n: i64) -> i64:
+    var s = 0
+    var i = 0
+    while i < n:
+        s = s + b.get(i % 8)
+        i = i + 1
+    s
+"#;
+    let mir = lower_lenient(SRC);
+    let insts = instructions(function(&mir, "sum_get"));
+    let rt_get_dest = insts
+        .iter()
+        .find_map(|i| match i {
+            MirInst::Call { dest: Some(d), target, .. } if target.name() == "rt_get" => Some(*d),
+            _ => None,
+        })
+        .expect("rt_get call");
+    let unwrapped_dest = insts
+        .iter()
+        .find_map(|i| match i {
+            MirInst::Call { dest: Some(d), target, args }
+                if target.name() == "rt_unwrap_or_self" && args.first() == Some(&rt_get_dest) =>
+            {
+                Some(*d)
+            }
+            _ => None,
+        })
+        .expect("rt_unwrap_or_self on rt_get result");
+    let add_uses_unwrapped = insts.iter().any(|i| match i {
+        MirInst::Call { target, args, .. } if target.name() == "rt_any_add" => args.contains(&unwrapped_dest),
+        _ => false,
+    });
+    assert!(add_uses_unwrapped, "rt_any_add must consume unwrapped rt_get result");
+}
+
+/// Item 2: erased `contains` and `find` test user owners via one
+/// `rt_struct_type_id` read before falling back to the builtin collection call.
+#[test]
+fn erased_contains_and_find_test_user_owners_before_builtin() {
+    const SRC: &str = r#"
+class SetBox:
+    target: i64
+    fn contains(x: i64) -> bool:
+        self.target == x
+    fn find(x: i64) -> i64:
+        if self.target == x:
+            return 77
+        -1
+
+class BoolFinder:
+    target: i64
+    fn find(x: i64) -> bool:
+        self.target == x
+
+fn has_it(b, x: i64) -> bool:
+    b.contains(x)
+
+fn find_it(b, x):
+    b.find(x)
+"#;
+    let mir = lower_lenient(SRC);
+
+    let (tested, direct, _, virtual_calls) = dispatch_shape(function(&mir, "has_it"));
+    assert_eq!(tested, vec![struct_runtime_type_id("SetBox")]);
+    assert_eq!(direct, vec!["SetBox.contains".to_string()]);
+    assert_eq!(virtual_calls, 0);
+    assert!(
+        instructions(function(&mir, "has_it"))
+            .iter()
+            .any(|i| matches!(i, MirInst::Call { target, .. } if target.name() == "rt_contains")),
+        "collection fallback calls rt_contains"
+    );
+
+    let (mut tested, mut direct, _, virtual_calls) = dispatch_shape(function(&mir, "find_it"));
+    tested.sort_unstable();
+    direct.sort();
+    let mut expected = vec![struct_runtime_type_id("SetBox"), struct_runtime_type_id("BoolFinder")];
+    expected.sort_unstable();
+    assert_eq!(tested, expected);
+    assert_eq!(
+        direct,
+        vec![
+            "BoolFinder.find".to_string(),
+            "SetBox.find".to_string(),
+            "find".to_string()
+        ]
+    );
+    assert_eq!(virtual_calls, 0);
+}
+
+/// Item 3: even with NO non-implementing class in the module, an erased
+/// receiver calling a builtin collection method declared by a trait still
+/// branches `rt_struct_type_id == 0` to `rt_get` rather than crashing in
+/// `MethodCallVirtual`.
+#[test]
+fn erased_trait_get_without_non_implementing_class_still_routes_untyped_to_rt_get() {
+    const SRC: &str = r#"
+trait Getter:
+    fn get(i: i64) -> i64
+
+struct TG:
+    base: i64
+
+impl Getter for TG:
+    fn get(i: i64) -> i64:
+        self.base + i * 2
+
+fn ug(b, i: i64) -> i64:
+    b.get(i)
+
+fn tp(x: Getter) -> i64:
+    x.get(3)
+"#;
+    let mir = lower_lenient(SRC);
+    let (tested, direct, rt_get, virtual_calls) = dispatch_shape(function(&mir, "ug"));
+    assert!(tested.is_empty() && direct.is_empty());
+    assert_eq!((rt_get, virtual_calls), (1, 1), "actual_id==0 hits rt_get, struct hits vtable");
+
+    let (tested, direct, rt_get, virtual_calls) = dispatch_shape(function(&mir, "tp"));
+    assert!(tested.is_empty() && direct.is_empty());
+    assert_eq!((rt_get, virtual_calls), (0, 1), "trait-typed receiver keeps pure vtable");
+}
+
+/// Item 4 regression guard: declared trait-typed receivers keep
+/// `agreed_trait_method_return_type` (`ScreenHost.size() -> (i32, i32)`,
+/// `RenderBackend.read_pixels() -> [u32]`) even when unrelated classes declare
+/// the same method with another return type.
+#[test]
+fn declared_trait_receiver_keeps_agreed_trait_return_type() {
+    const SRC: &str = r#"
+trait ScreenHost:
+    fn size() -> (i32, i32)
+
+trait RenderBackend:
+    fn read_pixels() -> [u32]
+
+class OtherSize:
+    n: i64
+    fn size() -> i64:
+        self.n
+
+class RocmFfi:
+    ok: bool
+    fn read_pixels() -> bool:
+        self.ok
+
+fn host_w(h: ScreenHost) -> i32:
+    val (w, _) = h.size()
+    w
+
+fn read_fb(c: RenderBackend) -> [u32]:
+    c.read_pixels()
+"#;
+    let mir = lower_lenient(SRC);
+    let (tested, direct, _, virtual_calls) = dispatch_shape(function(&mir, "host_w"));
+    assert!(tested.is_empty() && direct.is_empty());
+    assert_eq!(virtual_calls, 1);
+
+    let (tested, direct, _, virtual_calls) = dispatch_shape(function(&mir, "read_fb"));
+    assert!(tested.is_empty() && direct.is_empty());
+    assert_eq!(virtual_calls, 1);
 }
 
 /// The miss path is bounded: eight owners still cost one `rt_struct_type_id`

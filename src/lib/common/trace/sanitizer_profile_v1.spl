@@ -1,0 +1,487 @@
+# Cold-path strict_v1 SDN decoder and canonicalizer for simple.sanitizer/profile-v1
+# and simple.sklee/profile-v1. Never resolves or loads any runtime/solver provider.
+
+#![allow(primitive_api)]
+# reason: Configuration decoder produces typed policy structs containing schema_version, budget caps, and canonical hashes.
+
+use std.common.rt_base.checked_ops_v1.{CHECKED_I64_MAX, fnv1a_hash64_text_v1}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_v1}
+
+pub const SANITIZER_PROFILE_SCHEMA_V1: text = "simple.sanitizer/profile-v1"
+pub const SKLEE_PROFILE_SCHEMA_V1: text = "simple.sklee/profile-v1"
+pub const PROFILE_SCHEMA_MAJOR_V1: i64 = 1
+
+pub const PROFILE_E_PARSE_SYNTAX: text = "PROFILE-E-PARSE-SYNTAX"
+pub const PROFILE_E_UNKNOWN_FIELD: text = "PROFILE-E-UNKNOWN-FIELD"
+pub const PROFILE_E_MIXED_EXTENSION: text = "PROFILE-E-MIXED-EXTENSION"
+pub const PROFILE_E_DUPLICATE_EXTENSION: text = "PROFILE-E-DUPLICATE-EXTENSION"
+pub const PROFILE_E_SCHEMA_MAJOR: text = "PROFILE-E-SCHEMA-MAJOR"
+pub const PROFILE_E_TYPE_MISMATCH: text = "PROFILE-E-TYPE-MISMATCH"
+pub const PROFILE_E_UNKNOWN_FAMILY: text = "PROFILE-E-UNKNOWN-FAMILY"
+pub const PROFILE_E_DUPLICATE_FAMILY: text = "PROFILE-E-DUPLICATE-FAMILY"
+pub const PROFILE_E_BUDGET_OVERFLOW: text = "PROFILE-E-BUDGET-OVERFLOW"
+pub const PROFILE_E_MISSING_REQUIRED: text = "PROFILE-E-MISSING-REQUIRED"
+pub const PROFILE_E_CONFLICTING_POLICY: text = "PROFILE-E-CONFLICTING-POLICY"
+
+pub enum SanitizerFamilyV1:
+    Address
+    Undefined
+    Memory
+    Thread
+    Leak
+
+pub enum ProfileRunModeV1:
+    Launch
+    Attach
+    SymbolicOffline
+
+pub enum CoveragePolicyV1:
+    SelectedOperations
+    ExploratoryPartial
+    StrictFull
+
+pub enum InvalidAccessPolicyV1:
+    StopBeforeEffect
+    RecordAndContinueWrapped
+
+pub struct SanitizerSuppressionRuleV1:
+    checker: SanitizerFamilyV1
+    origin_pattern: text
+    reason: text
+    reviewed: bool
+
+pub struct ProfileDiagnosticV1:
+    code: text
+    field_path: text
+    expected_type: text
+    message: text
+
+pub struct SanitizerProfileV1:
+    schema_id: text
+    schema_version: i64
+    mode: ProfileRunModeV1
+    provider: text
+    module_filter: text
+    function_filter: text
+    families: [SanitizerFamilyV1]
+    tagged_functions: bool
+    required_coverage: CoveragePolicyV1
+    invalid_access: InvalidAccessPolicyV1
+    shadow_bytes_limit: i64
+    max_findings: i64
+    quarantine_bytes: i64
+    suppressions: [SanitizerSuppressionRuleV1]
+    canonical_digest: u64
+
+pub struct SkleeProfileV1:
+    schema_id: text
+    schema_version: i64
+    module_filter: text
+    function_filter: text
+    max_paths: i64
+    max_depth: i64
+    timeout_ms: i64
+    emit_witness: bool
+    replay_target: text
+    canonical_digest: u64
+
+pub fn sanitizer_family_name_v1(family: SanitizerFamilyV1) -> text:
+    match family:
+        case SanitizerFamilyV1.Address: "address"
+        case SanitizerFamilyV1.Undefined: "undefined"
+        case SanitizerFamilyV1.Memory: "memory"
+        case SanitizerFamilyV1.Thread: "thread"
+        case SanitizerFamilyV1.Leak: "leak"
+
+pub fn sanitizer_family_from_name_v1(name: text) -> SanitizerFamilyV1?:
+    match name:
+        case "address": Some(SanitizerFamilyV1.Address)
+        case "asan": Some(SanitizerFamilyV1.Address)
+        case "undefined": Some(SanitizerFamilyV1.Undefined)
+        case "ubsan": Some(SanitizerFamilyV1.Undefined)
+        case "memory": Some(SanitizerFamilyV1.Memory)
+        case "msan": Some(SanitizerFamilyV1.Memory)
+        case "thread": Some(SanitizerFamilyV1.Thread)
+        case "tsan": Some(SanitizerFamilyV1.Thread)
+        case "leak": Some(SanitizerFamilyV1.Leak)
+        case "lsan": Some(SanitizerFamilyV1.Leak)
+        case _: None
+
+fn _diag(code: text, field_path: text, expected: text, msg: text) -> ProfileDiagnosticV1:
+    ProfileDiagnosticV1(code: code, field_path: field_path, expected_type: expected, message: msg)
+
+fn _strict_profile_limits() -> SdnStrictLimitsV1:
+    SdnStrictLimitsV1(
+        max_source_bytes: 16384,
+        max_depth: 6,
+        max_nodes: 256,
+        max_rows: 64,
+        max_cells: 256,
+        max_columns: 16
+    )
+
+fn _expect_text(v: SdnValue, path: text) -> Result<text, ProfileDiagnosticV1>:
+    match v:
+        case String(s): Ok(s)
+        case _: Err(_diag(PROFILE_E_TYPE_MISMATCH, path, "text", "expected string value"))
+
+fn _expect_bool(v: SdnValue, path: text) -> Result<bool, ProfileDiagnosticV1>:
+    match v:
+        case Bool(b): Ok(b)
+        case _: Err(_diag(PROFILE_E_TYPE_MISMATCH, path, "bool", "expected boolean value"))
+
+fn _expect_positive_i64(v: SdnValue, path: text, max_val: i64) -> Result<i64, ProfileDiagnosticV1>:
+    match v:
+        case Int(n):
+            if n <= 0 or n > max_val:
+                return Err(_diag(PROFILE_E_BUDGET_OVERFLOW, path, "i64(1..{max_val})", "budget out of allowed range"))
+            Ok(n)
+        case _: Err(_diag(PROFILE_E_TYPE_MISMATCH, path, "i64", "expected positive integer value"))
+
+fn _parse_family_list(v: SdnValue, path: text) -> Result<[SanitizerFamilyV1], ProfileDiagnosticV1>:
+    var out: [SanitizerFamilyV1] = []
+    match v:
+        case Array(items):
+            for item in items:
+                val name = _expect_text(item, path)?
+                val fam_opt = sanitizer_family_from_name_v1(name)
+                if val fam = fam_opt:
+                    for prev in out:
+                        if sanitizer_family_name_v1(prev) == sanitizer_family_name_v1(fam):
+                            return Err(_diag(PROFILE_E_DUPLICATE_FAMILY, path, "unique_families", "duplicate sanitizer family: {name}"))
+                    out.push(fam)
+                else:
+                    return Err(_diag(PROFILE_E_UNKNOWN_FAMILY, path, "address|undefined|memory|thread|leak", "unknown sanitizer family: {name}"))
+        case _: return Err(_diag(PROFILE_E_TYPE_MISMATCH, path, "list<text>", "expected list of sanitizer family names"))
+    if out.len() == 0:
+        return Err(_diag(PROFILE_E_MISSING_REQUIRED, path, "non-empty list", "at least one sanitizer family is required"))
+    Ok(out)
+
+fn _parse_suppressions(v: SdnValue, path: text) -> Result<[SanitizerSuppressionRuleV1], ProfileDiagnosticV1>:
+    var out: [SanitizerSuppressionRuleV1] = []
+    match v:
+        case Array(items):
+            for item in items:
+                match item:
+                    case Dict(d):
+                        var has_checker = false
+                        var has_origin = false
+                        var has_reason = false
+                        var checker_val = SanitizerFamilyV1.Address
+                        var origin_val = ""
+                        var reason_val = ""
+                        var reviewed_val = true
+                        for k in d.keys():
+                            match k:
+                                case "checker":
+                                    val cname = _expect_text(d[k], "{path}.checker")?
+                                    val c_opt = sanitizer_family_from_name_v1(cname)
+                                    if val c = c_opt:
+                                        checker_val = c
+                                        has_checker = true
+                                    else:
+                                        return Err(_diag(PROFILE_E_UNKNOWN_FAMILY, "{path}.checker", "address|undefined|memory|thread|leak", "unknown suppression checker: {cname}"))
+                                case "origin":
+                                    origin_val = _expect_text(d[k], "{path}.origin")?
+                                    has_origin = true
+                                case "reason":
+                                    reason_val = _expect_text(d[k], "{path}.reason")?
+                                    has_reason = true
+                                case "reviewed":
+                                    reviewed_val = _expect_bool(d[k], "{path}.reviewed")?
+                                case _:
+                                    return Err(_diag(PROFILE_E_UNKNOWN_FIELD, "{path}.{k}", "known_suppression_field", "unknown suppression field: {k}"))
+                        if not has_checker or not has_origin or not has_reason or reason_val == "":
+                            return Err(_diag(PROFILE_E_MISSING_REQUIRED, path, "checker+origin+non_empty_reason", "suppression requires checker, origin, and non-empty reason"))
+                        out.push(SanitizerSuppressionRuleV1(
+                            checker: checker_val,
+                            origin_pattern: origin_val,
+                            reason: reason_val,
+                            reviewed: reviewed_val
+                        ))
+                    case _:
+                        return Err(_diag(PROFILE_E_TYPE_MISMATCH, path, "dict", "suppression item must be a dict"))
+        case _:
+            return Err(_diag(PROFILE_E_TYPE_MISMATCH, path, "list<dict>", "suppressions must be a list"))
+    Ok(out)
+
+pub fn sanitizer_profile_canonical_text_v1(p: SanitizerProfileV1) -> text:
+    var fam_s = ""
+    var idx = 0
+    while idx < p.families.len():
+        if idx > 0:
+            fam_s = "{fam_s},"
+        fam_s = "{fam_s}{sanitizer_family_name_v1(p.families[idx])}"
+        idx = idx + 1
+    val mode_s = match p.mode:
+        case ProfileRunModeV1.Launch: "launch"
+        case ProfileRunModeV1.Attach: "attach"
+        case ProfileRunModeV1.SymbolicOffline: "symbolic_offline"
+    val cov_s = match p.required_coverage:
+        case CoveragePolicyV1.SelectedOperations: "selected_operations"
+        case CoveragePolicyV1.ExploratoryPartial: "exploratory_partial"
+        case CoveragePolicyV1.StrictFull: "strict_full"
+    val inv_s = match p.invalid_access:
+        case InvalidAccessPolicyV1.StopBeforeEffect: "stop_before_effect"
+        case InvalidAccessPolicyV1.RecordAndContinueWrapped: "record_and_continue_wrapped"
+    val tag_s = if p.tagged_functions: "true" else: "false"
+    "schema={p.schema_id}|v={p.schema_version}|mode={mode_s}|provider={p.provider}|mod={p.module_filter}|fn={p.function_filter}|fams={fam_s}|tagged={tag_s}|cov={cov_s}|inv={inv_s}|shadow={p.shadow_bytes_limit}|maxf={p.max_findings}|quar={p.quarantine_bytes}|supp={p.suppressions.len()}"
+
+pub fn sanitizer_profile_parse_sdn_v1(source: text) -> Result<SanitizerProfileV1, ProfileDiagnosticV1>:
+    val limits = _strict_profile_limits()
+    val parsed = sdn_parse_strict_v1(source, limits)
+    match parsed:
+        case Err(_):
+            return Err(_diag(PROFILE_E_PARSE_SYNTAX, "<root>", "strict_sdn", "invalid or oversized SDN profile document"))
+        case Ok(doc):
+            match doc.value:
+                case Dict(root):
+                    if root.contains_key("trace"):
+                        return Err(_diag(PROFILE_E_MIXED_EXTENSION, "trace", "sanitizer_only", "cannot mix trace: V1 fields inside sanitizer profile"))
+                    if root.contains_key("sklee"):
+                        return Err(_diag(PROFILE_E_DUPLICATE_EXTENSION, "sklee", "single_extension", "cannot combine sanitizer and sklee extensions in one payload"))
+                    if not root.contains_key("sanitizer"):
+                        return Err(_diag(PROFILE_E_MISSING_REQUIRED, "sanitizer", "dict", "missing sanitizer: root section"))
+                    var outer_schema = SANITIZER_PROFILE_SCHEMA_V1
+                    var outer_ver: i64 = -1
+                    for rk in root.keys():
+                        match rk:
+                            case "sanitizer": ()
+                            case "schema":
+                                outer_schema = _expect_text(root[rk], "schema")?
+                                if outer_schema != SANITIZER_PROFILE_SCHEMA_V1:
+                                    return Err(_diag(PROFILE_E_SCHEMA_MAJOR, "schema", SANITIZER_PROFILE_SCHEMA_V1, "unsupported sanitizer profile schema: {outer_schema}"))
+                            case "schema_version":
+                                outer_ver = _expect_positive_i64(root[rk], "schema_version", CHECKED_I64_MAX)?
+                                if outer_ver != PROFILE_SCHEMA_MAJOR_V1:
+                                    return Err(_diag(PROFILE_E_SCHEMA_MAJOR, "schema_version", "1", "unsupported sanitizer schema_version"))
+                            case _:
+                                return Err(_diag(PROFILE_E_UNKNOWN_FIELD, rk, "schema|schema_version|sanitizer", "unknown top-level key: {rk}"))
+                    match root["sanitizer"]:
+                        case Dict(fields):
+                            var schema_v = outer_ver
+                            var mode_v = ProfileRunModeV1.Launch
+                            var provider_v = "mir_interpreter"
+                            var module_v = ""
+                            var function_v = ""
+                            var families_v: [SanitizerFamilyV1] = []
+                            var saw_family_key = false
+                            var tagged_v = false
+                            var cov_v = CoveragePolicyV1.SelectedOperations
+                            var inv_v = InvalidAccessPolicyV1.StopBeforeEffect
+                            var shadow_v: i64 = 8388608
+                            var max_find_v: i64 = 64
+                            var quar_v: i64 = 1048576
+                            var supp_v: [SanitizerSuppressionRuleV1] = []
+
+                            for fk in fields.keys():
+                                val fv = fields[fk]
+                                match fk:
+                                    case "schema_version":
+                                        val inner_v = _expect_positive_i64(fv, "sanitizer.schema_version", CHECKED_I64_MAX)?
+                                        if inner_v != PROFILE_SCHEMA_MAJOR_V1:
+                                            return Err(_diag(PROFILE_E_SCHEMA_MAJOR, "sanitizer.schema_version", "1", "unsupported sanitizer schema_version"))
+                                        if schema_v > 0 and schema_v != inner_v:
+                                            return Err(_diag(PROFILE_E_CONFLICTING_POLICY, "sanitizer.schema_version", "1", "conflicting schema_version declarations"))
+                                        schema_v = inner_v
+                                    case "mode":
+                                        val ms = _expect_text(fv, "sanitizer.mode")?
+                                        match ms:
+                                            case "launch": mode_v = ProfileRunModeV1.Launch
+                                            case "attach": mode_v = ProfileRunModeV1.Attach
+                                            case _:
+                                                return Err(_diag(PROFILE_E_TYPE_MISMATCH, "sanitizer.mode", "launch|attach", "unsupported sanitizer mode: {ms}"))
+                                    case "provider":
+                                        provider_v = _expect_text(fv, "sanitizer.provider")?
+                                        match provider_v:
+                                            case "mir_interpreter": ()
+                                            case "prepared_aot": ()
+                                            case "jit_mir": ()
+                                            case "cooperative_hooks": ()
+                                            case "device_kernel": ()
+                                            case _:
+                                                return Err(_diag(PROFILE_E_UNKNOWN_FIELD, "sanitizer.provider", "mir_interpreter|prepared_aot|jit_mir|cooperative_hooks|device_kernel", "unknown provider: {provider_v}"))
+                                    case "module":
+                                        module_v = _expect_text(fv, "sanitizer.module")?
+                                    case "function":
+                                        function_v = _expect_text(fv, "sanitizer.function")?
+                                    case "family":
+                                        if saw_family_key:
+                                            return Err(_diag(PROFILE_E_DUPLICATE_EXTENSION, "sanitizer.family", "family_or_families", "cannot specify both family and families"))
+                                        saw_family_key = true
+                                        val fname = _expect_text(fv, "sanitizer.family")?
+                                        val fopt = sanitizer_family_from_name_v1(fname)
+                                        if val f = fopt:
+                                            families_v = [f]
+                                        else:
+                                            return Err(_diag(PROFILE_E_UNKNOWN_FAMILY, "sanitizer.family", "address|undefined|memory|thread|leak", "unknown sanitizer family: {fname}"))
+                                    case "families":
+                                        if saw_family_key:
+                                            return Err(_diag(PROFILE_E_DUPLICATE_EXTENSION, "sanitizer.families", "family_or_families", "cannot specify both family and families"))
+                                        saw_family_key = true
+                                        families_v = _parse_family_list(fv, "sanitizer.families")?
+                                    case "tagged_functions":
+                                        tagged_v = _expect_bool(fv, "sanitizer.tagged_functions")?
+                                    case "required_coverage":
+                                        val cs = _expect_text(fv, "sanitizer.required_coverage")?
+                                        match cs:
+                                            case "selected_operations": cov_v = CoveragePolicyV1.SelectedOperations
+                                            case "exploratory_partial": cov_v = CoveragePolicyV1.ExploratoryPartial
+                                            case "strict_full": cov_v = CoveragePolicyV1.StrictFull
+                                            case _:
+                                                return Err(_diag(PROFILE_E_TYPE_MISMATCH, "sanitizer.required_coverage", "selected_operations|exploratory_partial|strict_full", "unknown required_coverage: {cs}"))
+                                    case "invalid_access":
+                                        val ins = _expect_text(fv, "sanitizer.invalid_access")?
+                                        match ins:
+                                            case "stop_before_effect": inv_v = InvalidAccessPolicyV1.StopBeforeEffect
+                                            case "record_and_continue_wrapped": inv_v = InvalidAccessPolicyV1.RecordAndContinueWrapped
+                                            case _:
+                                                return Err(_diag(PROFILE_E_TYPE_MISMATCH, "sanitizer.invalid_access", "stop_before_effect|record_and_continue_wrapped", "unknown invalid_access: {ins}"))
+                                    case "shadow_bytes_limit":
+                                        shadow_v = _expect_positive_i64(fv, "sanitizer.shadow_bytes_limit", 1073741824)?
+                                    case "max_findings":
+                                        max_find_v = _expect_positive_i64(fv, "sanitizer.max_findings", 65536)?
+                                    case "quarantine_bytes":
+                                        quar_v = _expect_positive_i64(fv, "sanitizer.quarantine_bytes", 268435456)?
+                                    case "suppressions":
+                                        supp_v = _parse_suppressions(fv, "sanitizer.suppressions")?
+                                    case "instrumentation":
+                                        return Err(_diag(PROFILE_E_MIXED_EXTENSION, "sanitizer.instrumentation", "sanitizer_field", "trace field instrumentation cannot appear in sanitizer profile"))
+                                    case "events":
+                                        return Err(_diag(PROFILE_E_MIXED_EXTENSION, "sanitizer.events", "sanitizer_field", "trace field events cannot appear in sanitizer profile"))
+                                    case _:
+                                        return Err(_diag(PROFILE_E_UNKNOWN_FIELD, "sanitizer.{fk}", "known_sanitizer_field", "unknown sanitizer profile field: {fk}"))
+
+                            if schema_v <= 0:
+                                return Err(_diag(PROFILE_E_MISSING_REQUIRED, "sanitizer.schema_version", "1", "schema_version is required"))
+                            if families_v.len() == 0:
+                                return Err(_diag(PROFILE_E_MISSING_REQUIRED, "sanitizer.families", "list<family>", "family or families is required"))
+                            var prof = SanitizerProfileV1(
+                                schema_id: outer_schema,
+                                schema_version: schema_v,
+                                mode: mode_v,
+                                provider: provider_v,
+                                module_filter: module_v,
+                                function_filter: function_v,
+                                families: families_v,
+                                tagged_functions: tagged_v,
+                                required_coverage: cov_v,
+                                invalid_access: inv_v,
+                                shadow_bytes_limit: shadow_v,
+                                max_findings: max_find_v,
+                                quarantine_bytes: quar_v,
+                                suppressions: supp_v,
+                                canonical_digest: 0
+                            )
+                            val ctext = sanitizer_profile_canonical_text_v1(prof)
+                            prof.canonical_digest = fnv1a_hash64_text_v1(ctext)
+                            Ok(prof)
+                        case _:
+                            Err(_diag(PROFILE_E_TYPE_MISMATCH, "sanitizer", "dict", "sanitizer root must be a dictionary"))
+                case _:
+                    Err(_diag(PROFILE_E_TYPE_MISMATCH, "<root>", "dict", "profile root must be a dictionary"))
+
+pub fn sklee_profile_parse_sdn_v1(source: text) -> Result<SkleeProfileV1, ProfileDiagnosticV1>:
+    val limits = _strict_profile_limits()
+    val parsed = sdn_parse_strict_v1(source, limits)
+    match parsed:
+        case Err(_):
+            return Err(_diag(PROFILE_E_PARSE_SYNTAX, "<root>", "strict_sdn", "invalid or oversized SKLEE SDN profile"))
+        case Ok(doc):
+            match doc.value:
+                case Dict(root):
+                    if root.contains_key("trace"):
+                        return Err(_diag(PROFILE_E_MIXED_EXTENSION, "trace", "sklee_only", "cannot mix trace: V1 fields inside sklee profile"))
+                    if root.contains_key("sanitizer"):
+                        return Err(_diag(PROFILE_E_DUPLICATE_EXTENSION, "sanitizer", "single_extension", "cannot combine sklee and sanitizer extensions"))
+                    if not root.contains_key("sklee"):
+                        return Err(_diag(PROFILE_E_MISSING_REQUIRED, "sklee", "dict", "missing sklee: root section"))
+                    var outer_schema = SKLEE_PROFILE_SCHEMA_V1
+                    var outer_ver: i64 = -1
+                    for rk in root.keys():
+                        match rk:
+                            case "sklee": ()
+                            case "schema":
+                                outer_schema = _expect_text(root[rk], "schema")?
+                                if outer_schema != SKLEE_PROFILE_SCHEMA_V1:
+                                    return Err(_diag(PROFILE_E_SCHEMA_MAJOR, "schema", SKLEE_PROFILE_SCHEMA_V1, "unsupported sklee schema"))
+                            case "schema_version":
+                                outer_ver = _expect_positive_i64(root[rk], "schema_version", CHECKED_I64_MAX)?
+                                if outer_ver != PROFILE_SCHEMA_MAJOR_V1:
+                                    return Err(_diag(PROFILE_E_SCHEMA_MAJOR, "schema_version", "1", "unsupported sklee schema_version"))
+                            case _:
+                                return Err(_diag(PROFILE_E_UNKNOWN_FIELD, rk, "schema|schema_version|sklee", "unknown top-level key: {rk}"))
+                    match root["sklee"]:
+                        case Dict(fields):
+                            var schema_v = outer_ver
+                            var mod_v = ""
+                            var fn_v = ""
+                            var max_paths_v: i64 = 256
+                            var max_depth_v: i64 = 32
+                            var timeout_v: i64 = 5000
+                            var emit_w_v = true
+                            var replay_t_v = "mir_interpreter"
+                            for fk in fields.keys():
+                                val fv = fields[fk]
+                                match fk:
+                                    case "schema_version":
+                                        val iv = _expect_positive_i64(fv, "sklee.schema_version", CHECKED_I64_MAX)?
+                                        if iv != PROFILE_SCHEMA_MAJOR_V1:
+                                            return Err(_diag(PROFILE_E_SCHEMA_MAJOR, "sklee.schema_version", "1", "unsupported sklee schema_version"))
+                                        schema_v = iv
+                                    case "module": mod_v = _expect_text(fv, "sklee.module")?
+                                    case "function": fn_v = _expect_text(fv, "sklee.function")?
+                                    case "max_paths": max_paths_v = _expect_positive_i64(fv, "sklee.max_paths", 1000000)?
+                                    case "max_depth": max_depth_v = _expect_positive_i64(fv, "sklee.max_depth", 4096)?
+                                    case "timeout_ms": timeout_v = _expect_positive_i64(fv, "sklee.timeout_ms", 600000)?
+                                    case "emit_witness": emit_w_v = _expect_bool(fv, "sklee.emit_witness")?
+                                    case "replay_target": replay_t_v = _expect_text(fv, "sklee.replay_target")?
+                                    case _:
+                                        return Err(_diag(PROFILE_E_UNKNOWN_FIELD, "sklee.{fk}", "known_sklee_field", "unknown sklee profile field: {fk}"))
+                            if schema_v <= 0:
+                                return Err(_diag(PROFILE_E_MISSING_REQUIRED, "sklee.schema_version", "1", "schema_version is required"))
+                            val ctext = "schema={outer_schema}|v={schema_v}|mod={mod_v}|fn={fn_v}|p={max_paths_v}|d={max_depth_v}|t={timeout_v}|r={replay_t_v}"
+                            Ok(SkleeProfileV1(
+                                schema_id: outer_schema,
+                                schema_version: schema_v,
+                                module_filter: mod_v,
+                                function_filter: fn_v,
+                                max_paths: max_paths_v,
+                                max_depth: max_depth_v,
+                                timeout_ms: timeout_v,
+                                emit_witness: emit_w_v,
+                                replay_target: replay_t_v,
+                                canonical_digest: fnv1a_hash64_text_v1(ctext)
+                            ))
+                        case _:
+                            Err(_diag(PROFILE_E_TYPE_MISMATCH, "sklee", "dict", "sklee root must be a dictionary"))
+                case _:
+                    Err(_diag(PROFILE_E_TYPE_MISMATCH, "<root>", "dict", "profile root must be a dictionary"))
+
+pub fn sanitizer_resolve_effective_families_v1(
+    profile: SanitizerProfileV1,
+    tag_families: [SanitizerFamilyV1]
+) -> [SanitizerFamilyV1]:
+    # Explicit profile families act as the allow-list when tagged_functions is false,
+    # and restrict optional tag expansion when tagged_functions is true.
+    var effective: [SanitizerFamilyV1] = []
+    for pf in profile.families:
+        effective.push(pf)
+    if not profile.tagged_functions:
+        return effective
+    for tf in tag_families:
+        val tname = sanitizer_family_name_v1(tf)
+        var allowed = false
+        for pf in profile.families:
+            if sanitizer_family_name_v1(pf) == tname:
+                allowed = true
+        if allowed:
+            var already = false
+            for ef in effective:
+                if sanitizer_family_name_v1(ef) == tname:
+                    already = true
+            if not already:
+                effective.push(tf)
+    effective

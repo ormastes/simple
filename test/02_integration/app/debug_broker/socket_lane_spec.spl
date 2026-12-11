@@ -4,7 +4,7 @@
 # with a stated reason. The live request/reply path is pinned by pipe_lane_xproc_spec.spl.
 use std.spec.{describe, it, expect}
 use std.io_runtime.{host_os, file_write, dir_remove_all, mkdir_p}
-use app.debug_broker.lane.{IpcLaneV1, IpcLaneProbeV1, ipc_lane_probe, ipc_lane_choose, ipc_lane_word, ipc_lane_advertise, ipc_lane_owner_advertises_socket, ipc_lane_owner_endpoint, ipc_lane_transport_for, ipc_lane_named_pipe_probe, ipc_lane_effective_probe, ipc_lane_effective_probe_for, ipc_lane_new_endpoint, ipc_lane_file}
+use app.debug_broker.lane.{IpcLaneV1, IpcLaneProbeV1, ipc_lane_probe, ipc_lane_choose, ipc_lane_word, ipc_lane_advertise, ipc_lane_owner_advertises_socket, ipc_lane_owner_endpoint, ipc_lane_transport_for, ipc_lane_named_pipe_probe, ipc_lane_effective_probe, ipc_lane_effective_probe_for, ipc_lane_new_endpoint, ipc_lane_file, ipc_lane_client_gate, ipc_lane_interpreter_identity}
 use app.debug_broker.owner_loop.{owner_main_args_v1}
 
 val ROOT: text = "build/tmp/broker_socket_lane_spec"
@@ -75,3 +75,30 @@ describe "owner argv lane flag":
         expect(owner_main_args_v1(["/r", "lab"]).unwrap().lane).to_equal("file")
         expect(owner_main_args_v1(["/r", "lab", "--lane=tcp"]).is_err()).to_equal(true)
         expect(owner_main_args_v1(["/r", "lab", "--bogus"]).is_err()).to_equal(true)
+
+describe "client lane gate (interpreter capability, not host OS)":
+    it "refuses an advertisement from a different interpreter binary":
+        val g = ipc_lane_client_gate("socket EP3\nexe C:/old/simple.exe|100", "C:/new/simple.exe|200")
+        expect(ipc_lane_word(g.lane)).to_equal("file")
+        expect(g.reason.contains("interpreter")).to_equal(true)
+
+    it "refuses a legacy advertisement with no interpreter identity":
+        val g = ipc_lane_client_gate("socket EP3", "C:/new/simple.exe|200")
+        expect(ipc_lane_word(g.lane)).to_equal("file")
+
+    it "refuses when this client cannot name its own interpreter":
+        val g = ipc_lane_client_gate("socket EP3\nexe C:/a.exe|1", "")
+        expect(ipc_lane_word(g.lane)).to_equal("file")
+
+    it "uses the lane when the owner runs the same interpreter binary":
+        val g = ipc_lane_client_gate("socket EP3\nexe C:/a.exe|1", "C:/a.exe|1")
+        expect(ipc_lane_word(g.lane)).to_equal("socket")
+        expect(g.endpoint).to_equal("EP3")
+
+    it "an owner advertisement carries this interpreter's identity":
+        dir_remove_all("{ROOT}/id")
+        mkdir_p("{ROOT}/id")
+        expect(ipc_lane_advertise("{ROOT}/id", sock("ok", "EP4"))).to_equal(true)
+        expect(ipc_lane_owner_endpoint("{ROOT}/id")).to_equal("EP4")
+        if host_os() == "windows" and ipc_lane_interpreter_identity() != "":
+            expect(ipc_lane_word(ipc_lane_transport_for("{ROOT}/id").lane)).to_equal("socket")

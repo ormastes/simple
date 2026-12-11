@@ -97,10 +97,40 @@ fn diverging_absence_guard_subject(node: &Node) -> Option<&str> {
     absence_guard_subject_expr(&if_stmt.condition)
 }
 
+/// True when the value of a statement list -- its last statement, looking
+/// through a tail `if`/`elif`/`else` or `match` -- is the bare name itself.
+/// Such a block hands the Option on to whatever joins it (`if x.?: x else:
+/// other()` as a match-arm or `val` value), so the name is still an Option
+/// view there.
+fn tail_value_is_name(stmts: &[Node], is_name: &dyn Fn(&Expr) -> bool) -> bool {
+    match stmts.last() {
+        Some(Node::Expression(expr)) => is_name(expr),
+        Some(Node::If(stmt)) => {
+            tail_value_is_name(&stmt.then_block.statements, is_name)
+                || stmt
+                    .elif_branches
+                    .iter()
+                    .any(|(_, _, block)| tail_value_is_name(&block.statements, is_name))
+                || stmt
+                    .else_block
+                    .as_ref()
+                    .is_some_and(|block| tail_value_is_name(&block.statements, is_name))
+        }
+        Some(Node::Match(stmt)) => stmt
+            .arms
+            .iter()
+            .any(|arm| tail_value_is_name(&arm.body.statements, is_name)),
+        _ => false,
+    }
+}
+
 /// True when any later statement still uses `name` -- or a bare alias of it
 /// (`val a = name`, transitively), which inherits the narrowed type -- as an
 /// Option or assigns it, so narrowing to the payload would change that
-/// statement's meaning.
+/// statement's meaning. The tail's own value counts as such a use: narrowing
+/// `x` in `if x.?: x else: other()` typed the join as the payload while the
+/// sibling arm still produced `T?`
+/// (doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md).
 fn tail_keeps_optional_view(name: &str, tail: &[Node]) -> bool {
     let names = std::cell::RefCell::new(vec![name.to_string()]);
     loop {
@@ -172,6 +202,9 @@ fn tail_keeps_optional_view(name: &str, tail: &[Node]) -> bool {
         Node::Match(stmt) => is_name(&stmt.subject),
         _ => false,
     };
+    if tail_value_is_name(tail, &is_name) {
+        return true;
+    }
     let probe = super::module_lowering::AstProbe { expr: &expr_probe, node: &node_probe };
     tail.iter().any(|node| super::module_lowering::node_any(node, &probe))
 }
@@ -675,10 +708,20 @@ impl Lowerer {
         self.lifetime_context.enter_scope(ScopeKind::Block, span);
 
         let mut stmts = Vec::new();
+        // `(position, view slot)` of each narrowing done after an absence
+        // guard: its view `let` goes there once the tail is known to use it.
+        let mut views = Vec::new();
         for (index, node) in block.statements.iter().enumerate() {
             stmts.extend(self.lower_node(node, ctx)?);
-            let narrowed = self.narrow_after_absence_guard(node, &block.statements[index + 1..], ctx);
-            stmts.extend(narrowed);
+            if let Some((stmt, view_idx)) = self.narrow_after_absence_guard(node, &block.statements[index + 1..], ctx) {
+                stmts.push(stmt);
+                views.push((stmts.len(), view_idx));
+            }
+        }
+        for (position, view_idx) in views.into_iter().rev() {
+            if let Some(stmt) = Self::narrowed_view_let(view_idx, ctx) {
+                stmts.insert(position, stmt);
+            }
         }
 
         // Exit block scope
@@ -688,7 +731,33 @@ impl Lowerer {
         Ok(stmts)
     }
 
-    fn narrow_optional_local(&mut self, name: &str, tail: &[Node], ctx: &mut FunctionContext) -> Option<HirStmt> {
+    /// `let <view>: T? = rt_unwrap_or_self(<subject>)` for a narrowed name
+    /// whose `T?` view is used as a value; `None` when nothing uses it.
+    fn narrowed_view_let(view_idx: usize, ctx: &FunctionContext) -> Option<HirStmt> {
+        if ctx.narrowed_view_uses.get(&view_idx).copied().unwrap_or(0) == 0 {
+            return None;
+        }
+        let narrowed_idx = *ctx.narrowed_view_payloads.get(&view_idx)?;
+        let &(_, subject_idx) = ctx.narrowed_option_views.get(&narrowed_idx)?;
+        let subject_ty = ctx.locals[subject_idx].ty;
+        Some(HirStmt::Let {
+            local_index: view_idx,
+            ty: subject_ty,
+            value: Some(HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_unwrap_or_self".to_string(),
+                    args: vec![HirExpr {
+                        kind: HirExprKind::Local(subject_idx),
+                        ty: subject_ty,
+                    }],
+                },
+                ty: subject_ty,
+            }),
+        })
+    }
+
+    /// Returns the payload shadow's `let` and the slot of its `T?` view.
+    fn narrow_optional_local(&mut self, name: &str, tail: &[Node], ctx: &mut FunctionContext) -> Option<(HirStmt, usize)> {
         let subject_idx = ctx.lookup(name)?;
         let (subject_ty, mutability) = ctx.locals.get(subject_idx).map(|local| (local.ty, local.mutability))?;
         let trait_dispatch = ctx.optional_trait_payloads.get(&subject_idx).cloned();
@@ -708,10 +777,16 @@ impl Lowerer {
             return None;
         }
         let narrowed_idx = ctx.add_local(name.to_string(), payload_ty, mutability);
+        // The `T?` view of the narrowed name (see `narrowed_value_use`). It is
+        // not bound to a name; `$` keeps it out of the unguarded-assign check.
+        let view_idx = ctx.add_local(format!("${name}.option_view"), subject_ty, Mutability::Immutable);
         if let Some(dispatch) = trait_dispatch {
+            ctx.optional_trait_payloads.insert(view_idx, dispatch.clone());
             ctx.locals[narrowed_idx].trait_dispatch_owner = Some(dispatch);
         }
-        Some(HirStmt::Let {
+        ctx.narrowed_option_views.insert(narrowed_idx, (view_idx, subject_idx));
+        ctx.narrowed_view_payloads.insert(view_idx, narrowed_idx);
+        let narrowed_let = HirStmt::Let {
             local_index: narrowed_idx,
             ty: payload_ty,
             value: Some(HirExpr {
@@ -724,7 +799,8 @@ impl Lowerer {
                 },
                 ty: payload_ty,
             }),
-        })
+        };
+        Some((narrowed_let, view_idx))
     }
 
     fn lower_guarded_block(
@@ -738,13 +814,16 @@ impl Lowerer {
         }
         let saved_local_map = ctx.local_map.clone();
         let mut prefix = Vec::new();
+        let mut views = Vec::new();
         for &name in guard_names {
-            if let Some(stmt) = self.narrow_optional_local(name, &block.statements, ctx) {
+            if let Some((stmt, view_idx)) = self.narrow_optional_local(name, &block.statements, ctx) {
                 prefix.push(stmt);
+                views.push(view_idx);
             }
         }
         let mut stmts = self.lower_block(block, ctx)?;
         ctx.local_map = saved_local_map;
+        prefix.extend(views.into_iter().filter_map(|view_idx| Self::narrowed_view_let(view_idx, ctx)));
         if prefix.is_empty() {
             return Ok(stmts);
         }
@@ -838,11 +917,14 @@ impl Lowerer {
     /// trait-typed slot receives the object and not the Option word. The
     /// rebinding is skipped when the tail still treats `x` as an Option or
     /// reassigns it.
-    fn narrow_after_absence_guard(&mut self, node: &Node, tail: &[Node], ctx: &mut FunctionContext) -> Vec<HirStmt> {
-        let Some(name) = diverging_absence_guard_subject(node) else {
-            return Vec::new();
-        };
-        self.narrow_optional_local(name, tail, ctx).into_iter().collect()
+    fn narrow_after_absence_guard(
+        &mut self,
+        node: &Node,
+        tail: &[Node],
+        ctx: &mut FunctionContext,
+    ) -> Option<(HirStmt, usize)> {
+        let name = diverging_absence_guard_subject(node)?;
+        self.narrow_optional_local(name, tail, ctx)
     }
 
     fn lower_elif_chain(
@@ -958,7 +1040,13 @@ impl Lowerer {
                     );
                     let lowered = self.lower_expr(v, ctx);
                     self.expected_target_type = prev_expected;
-                    Some(lowered?)
+                    // `val a = x` under a presence guard binds the payload
+                    // (the alias inherits the narrowing); `val a: T? = x`
+                    // keeps the Option.
+                    Some(match explicit_target_ty {
+                        Some(slot) if self.is_optional_source_type(slot) => self.narrowed_value_for_slot(lowered?, slot, ctx),
+                        _ => Self::narrowed_payload_read(lowered?, ctx),
+                    })
                 } else {
                     None
                 };
@@ -991,7 +1079,9 @@ impl Lowerer {
                         );
                         self.reject_callable_for_enum_slot(ty, v, &slot)?;
                         self.reject_float_join_for_int_slot(ty, v, &slot)?;
+                        self.reject_out_of_range_literal(ty, v, &slot)?;
                         self.reject_array_element_mismatch_at(ty, v, &slot, let_stmt.span.line)?;
+                        self.reject_closure_early_return_mismatch(ty, v, &slot, ctx)?;
                     }
                 }
 
@@ -1171,17 +1261,36 @@ impl Lowerer {
                     self.bind_uninferred_local(local_index, value.as_ref(), ctx);
                 }
                 ctx.locals[local_index].trait_dispatch_owner = trait_dispatch_owner;
+                // Record closure early-return types on every local bound to a
+                // closure (immutable or mutable), propagating through aliases
+                // so later fn-slot writes and call-argument checks judge every
+                // early `return` against the slot's declared result type.
+                if let Some(early_returns) = value
+                    .as_ref()
+                    .map(|v| self.closure_early_return_types(v, ctx))
+                    .filter(|rets| !rets.is_empty())
+                {
+                    ctx.fn_local_early_returns.insert(local_index, early_returns);
+                }
                 // An immutable local bound to a lambda, or to another such
                 // local, is known to hold a lambda closure (todo 1110).
                 if matches!(let_stmt.mutability, ast::Mutability::Immutable) {
-                    if let Some(sig) = value.as_ref().and_then(|v| self.lambda_closure_signature(v, ctx)) {
-                        ctx.fn_local_resolved_sigs.insert(local_index, sig);
-                        // Scanned only for the rare closure whose result
-                        // holds an array literal.
-                        if self.fn_result_holds_array_literal(sig)
-                            && value.as_ref().is_some_and(|v| self.closure_result_is_tail_only(v, ctx))
-                        {
-                            ctx.fn_locals_literal_tail_only.insert(local_index);
+                    if let Some(v) = value.as_ref() {
+                        if let Some(sig) = self.lambda_closure_signature(v, ctx) {
+                            let origin = match v.kind {
+                                HirExprKind::Local(src) => {
+                                    let orig = ctx.canonical_fn_local(src);
+                                    ctx.fn_local_origins.insert(local_index, orig);
+                                    orig
+                                }
+                                _ => local_index,
+                            };
+                            ctx.fn_local_resolved_sigs.entry(origin).or_insert(sig);
+                            // Scanned only for the rare closure whose result
+                            // holds an array literal.
+                            if self.fn_result_holds_array_literal(sig) && self.closure_result_is_tail_only(v, ctx) {
+                                ctx.fn_locals_literal_tail_only.insert(origin);
+                            }
                         }
                     }
                 }
@@ -1374,8 +1483,34 @@ impl Lowerer {
                     }
                     None => self.lower_expr(&assign.value, ctx)?,
                 };
+                let value = if self.is_optional_source_type(target.ty) {
+                    self.narrowed_value_for_slot(value, target.ty, ctx)
+                } else {
+                    Self::narrowed_payload_read(value, ctx)
+                };
                 self.reject_float_join_for_int_slot(target.ty, &value, "the assignment target")?;
+                // A compound assignment's right operand is not the stored
+                // value (`x -= 200` on an i8 holding 100 stores -100).
+                if compound_assign_binop(assign.op).is_none() {
+                    self.reject_out_of_range_literal(target.ty, &value, "the assignment target")?;
+                }
                 self.reject_scalar_into_function_local(&target, &value, ctx)?;
+                // Field/index fn-typed slots also reject closures with
+                // incompatible early returns; local targets are already checked
+                // above and record any reassigned closure's early returns.
+                if !matches!(target.kind, HirExprKind::Local(_)) {
+                    self.reject_closure_early_return_mismatch(target.ty, &value, "the assignment target", ctx)?;
+                } else if let HirExprKind::Local(idx) = target.kind {
+                    let early_returns = self.closure_early_return_types(&value, ctx);
+                    if !early_returns.is_empty() {
+                        let entry = ctx.fn_local_early_returns.entry(idx).or_default();
+                        for ret_ty in early_returns {
+                            if !entry.contains(&ret_ty) {
+                                entry.push(ret_ty);
+                            }
+                        }
+                    }
+                }
                 // An untyped `var w = []` has no declared element type yet:
                 // its default element is not a word-array declaration.
                 let untyped_empty = matches!(target.kind, HirExprKind::Local(i) if self.untyped_empty_array_locals.contains(&i));
@@ -1517,6 +1652,36 @@ impl Lowerer {
             }
 
             Node::Return(ret) => {
+                // Inside a lambda body, `return` returns from the lambda — NOT
+                // the enclosing function. Use `lambda_return_expected` (when a
+                // contextual `fn(...) -> R` slot is known) rather than
+                // `ctx.return_type`, and immediately reject incompatible early
+                // returns with E1003.
+                if let Some(lambda_expected) = ctx.lambda_return_expected {
+                    let value = if let Some(v) = &ret.value {
+                        let prev_expected = std::mem::replace(
+                            &mut self.expected_target_type,
+                            lambda_expected.filter(|ty| *ty != TypeId::ANY && *ty != TypeId::VOID),
+                        );
+                        let expr = if lambda_expected == Some(TypeId::BOOL) && matches!(v, Expr::ExistsCheck(_)) {
+                            self.lower_condition(v, ctx)
+                        } else {
+                            self.lower_expr(v, ctx)
+                        };
+                        self.expected_target_type = prev_expected;
+                        let expr = expr?;
+                        if let Some(expected_ret) = lambda_expected {
+                            self.reject_lambda_early_return_mismatch(expected_ret, expr.ty, Some(ret.span.line))?;
+                        }
+                        Some(expr)
+                    } else {
+                        if let Some(expected_ret) = lambda_expected {
+                            self.reject_lambda_early_return_mismatch(expected_ret, TypeId::NIL, Some(ret.span.line))?;
+                        }
+                        None
+                    };
+                    return Ok(vec![HirStmt::Return(value)]);
+                }
                 let value = if let Some(v) = &ret.value {
                     // `fn has(..) -> bool: return opt.?` is bool-return
                     // position: the declared return type demands the presence
@@ -1533,13 +1698,14 @@ impl Lowerer {
                     );
                     let expr = self.lower_bool_return_expr(v, ctx);
                     self.expected_target_type = prev_expected;
-                    let expr = expr?;
+                    let expr = self.narrowed_value_for_slot(expr?, ctx.return_type, ctx);
                     // The verdict names the function; name the DEFINING module
                     // too (`body_diagnostic_file`): imported modules lower
                     // under the entry file's path, so a bare line number
                     // pointed at the wrong file.
                     // seed_lowering_error_names_entry_file_not_defining_module_2026-11-26
                     self.reject_array_element_mismatch(ctx.return_type, &expr, "the return value")
+                        .and_then(|()| self.reject_closure_early_return_mismatch(ctx.return_type, &expr, "the return value", ctx))
                         .and_then(|()| self.validate_declared_return_type(ctx.return_type, expr.ty))
                         .and_then(|()| self.reject_out_of_range_return_literal(ctx.return_type, &expr))
                         .map_err(|error| match error {
@@ -4488,6 +4654,8 @@ impl Lowerer {
             let slot_ty = target.ty;
             let closure_sig = self.lambda_closure_signature(value, ctx);
             let value_ty = closure_sig.unwrap_or(value.ty);
+            let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
+            self.reject_closure_early_return_mismatch(slot_ty, value, &format!("`{name}`"), ctx)?;
             if self.fn_types_equal(slot_ty, value_ty) {
                 return Ok(());
             }
@@ -4502,11 +4670,28 @@ impl Lowerer {
             let unifies = self.unify_fn_types(slot_ty, value_ty).is_some();
             if unifies && !fills_open && closure_sig.is_some() {
                 if let HirExprKind::Local(source) = value.kind {
+                    let origin = ctx.canonical_fn_local(source);
+                    ctx.fn_local_resolved_sigs.insert(origin, slot_ty);
+                }
+                return Ok(());
+            }
+            if !fills_open
+                && closure_sig.is_some()
+                && self.closure_result_is_tail_only(value, ctx)
+                && self.closure_literal_result_fits(slot_ty, value_ty)
+            {
+                if let HirExprKind::Local(source) = value.kind {
+                    let origin = ctx.canonical_fn_local(source);
+                    ctx.fn_local_resolved_sigs.insert(origin, slot_ty);
+                }
+                return Ok(());
+            }
+            if !fills_open && closure_sig.is_some() && self.closure_literal_result_fits(slot_ty, value_ty) {
+                if let HirExprKind::Local(source) = value.kind {
                     ctx.fn_local_resolved_sigs.insert(source, slot_ty);
                 }
                 return Ok(());
             }
-            let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
             let advice = if unifies && fills_open {
                 format!(
                     "the unannotated lambda `{name}` was bound to keeps its open parameter and result types; \
@@ -4515,11 +4700,15 @@ impl Lowerer {
             } else {
                 "a function-valued local keeps one signature".to_string()
             };
+            let detail = self
+                .fn_signature_difference(slot_ty, value_ty)
+                .map(|d| format!(" ({d})"))
+                .unwrap_or_default();
             return Err(LowerError::Unsupported(format!(
-                "{} type mismatch: `{name}` holds a function `{}` but is assigned a function `{}`; {advice}",
+                "{} type mismatch: `{name}` holds a function `{}` but is assigned a function `{}`{detail}; {advice}",
                 super::error::LOWERING_TYPE_ERROR_TAG,
-                self.join_type_name(slot_ty),
-                self.join_type_name(value_ty)
+                self.signature_type_name(slot_ty),
+                self.signature_type_name(value_ty)
             )));
         }
         let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");

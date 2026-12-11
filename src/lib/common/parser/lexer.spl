@@ -80,8 +80,8 @@ fn lex_source(source: text) -> [Token]:
 
         # Numbers
         if not handled and is_digit(ch):
-            val (num, len) = lex_number(source[i:])
-            tokens.push(Token(kind: TokenKind.Number(num), line: LineNumber(value: line), column: ColumnNumber(value: column)))
+            val (num_kind, len) = lex_number(source[i:])
+            tokens.push(Token(kind: num_kind, line: LineNumber(value: line), column: ColumnNumber(value: column)))
             i = i + len
             column = column + len
             handled = true
@@ -141,25 +141,74 @@ fn measure_indentation(source: text) -> (i64, i64):
             break
     (spaces, i)
 
-# Lex number
-fn lex_number(source: text) -> (text, i64):
-    var num = ""
+# Lex a numeric literal, mirroring the compiler lexer's scan_number
+# (src/compiler/10.frontend/core/lexer_struct.spl): `_` separators inside
+# digit runs; 0x / 0b / 0o prefixes; a binary or octal run consumes every
+# decimal digit and reports the first out-of-range one as an error; `.`
+# starts a fraction only when a digit follows (so `1.foo` is a field access
+# on 1); an `e`/`E` exponent makes a float. The token text is the raw source
+# text; parse_primary converts it. A type suffix (`10u64`) is an explicit
+# error token because the pure AST has no slot for it.
+fn lex_number(source: text) -> (TokenKind, i64):
+    val n = source.len()
     var i = 0
-    var has_dot = false
+    val second = if n > 1: source[1:2] else: ""
+    if source[0:1] == "0" and (second == "x" or second == "b" or second == "o"):
+        i = 2
+        var bad_digit = ""
+        while i < n:
+            val ch = source[i:i + 1]
+            if ch == "_":
+                i = i + 1
+            elif second == "x" and is_hex_digit(ch):
+                i = i + 1
+            elif second != "x" and is_digit(ch):
+                if bad_digit == "" and not radix_digit_ok(ch, second):
+                    bad_digit = ch
+                i = i + 1
+            else:
+                break
+        val raw = source[0:i]
+        if bad_digit != "":
+            val radix_name = if second == "b": "binary" else: "octal"
+            return (TokenKind.Error("invalid digit {bad_digit} in {radix_name} literal {raw}"), i)
+        if i == 2:
+            return (TokenKind.Error("missing digits after {raw}"), i)
+        return number_or_suffix_error(source, raw, i)
 
-    while i < source.len():
-        val ch = source[i:i + 1]
-        if is_digit(ch):
-            num = num + ch
+    while i < n and (is_digit(source[i:i + 1]) or source[i:i + 1] == "_"):
+        i = i + 1
+    if i + 1 < n and source[i:i + 1] == "." and is_digit(source[i + 1:i + 2]):
+        i = i + 1
+        while i < n and (is_digit(source[i:i + 1]) or source[i:i + 1] == "_"):
             i = i + 1
-        elif ch == "." and not has_dot:
-            num = num + ch
-            has_dot = true
+    if i < n and (source[i:i + 1] == "e" or source[i:i + 1] == "E"):
+        i = i + 1
+        if i < n and (source[i:i + 1] == "+" or source[i:i + 1] == "-"):
             i = i + 1
-        else:
-            break
+        while i < n and is_digit(source[i:i + 1]):
+            i = i + 1
+    number_or_suffix_error(source, source[0:i], i)
 
-    (num, i)
+# A literal directly followed by a letter carries a type suffix (`10u64`),
+# which the pure AST cannot represent: report it instead of splitting it
+# into a number and an identifier.
+fn number_or_suffix_error(source: text, raw: text, end: i64) -> (TokenKind, i64):
+    var i = end
+    if i < source.len() and is_alpha(source[i:i + 1]):
+        while i < source.len() and (is_alpha(source[i:i + 1]) or is_digit(source[i:i + 1]) or source[i:i + 1] == "_"):
+            i = i + 1
+        return (TokenKind.Error("numeric type suffix is not supported: {source[0:i]}"), i)
+    (TokenKind.Number(raw), end)
+
+fn radix_digit_ok(ch: text, radix: text) -> bool:
+    if radix == "b":
+        ch == "0" or ch == "1"
+    else:
+        ch >= "0" and ch <= "7"
+
+fn is_hex_digit(ch: text) -> bool:
+    is_digit(ch) or (ch >= "a" and ch <= "f") or (ch >= "A" and ch <= "F")
 
 # Lex string
 fn lex_string(source: text) -> (text, i64):
@@ -222,7 +271,7 @@ fn is_alpha(ch: text) -> bool:
 
 # Check if identifier is keyword
 fn is_keyword(id: text) -> bool:
-    id == "fn" or id == "val" or id == "var" or id == "if" or id == "else" or id == "while" or id == "for" or id == "in" or id == "return" or id == "break" or id == "class" or id == "struct" or id == "enum" or id == "trait" or id == "impl" or id == "use" or id == "export" or id == "import" or id == "match" or id == "case" or id == "true" or id == "false" or id == "None" or id == "Some" or id == "Ok" or id == "Err"
+    id == "fn" or id == "val" or id == "var" or id == "if" or id == "else" or id == "while" or id == "for" or id == "in" or id == "return" or id == "break" or id == "class" or id == "struct" or id == "enum" or id == "trait" or id == "impl" or id == "use" or id == "export" or id == "import" or id == "match" or id == "case" or id == "true" or id == "false" or id == "None" or id == "Some" or id == "Ok" or id == "Err" or id == "and" or id == "or" or id == "not" or id == "pub"
 
 # Check if string is operator
 fn is_operator(op: text) -> bool:

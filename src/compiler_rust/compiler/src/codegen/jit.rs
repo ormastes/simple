@@ -828,8 +828,17 @@ impl JitCompiler {
         if stage_trace {
             eprintln!("[jit-stage] entry_call:start name={name}");
         }
-        let func: fn() -> i64 = std::mem::transmute(ptr);
-        let result = func();
+        // `main` is compiled with a C `int` return (`build_mir_signature`):
+        // reading it as `fn() -> i64` took undefined upper bits, so `main`
+        // returning -6 read as 4294967290 (todo 1135). Read the i32 and
+        // sign-extend it.
+        let result = if crate::codegen::shared::returns_c_int_exit_code(name) {
+            let func: fn() -> i32 = std::mem::transmute(ptr);
+            i64::from(func())
+        } else {
+            let func: fn() -> i64 = std::mem::transmute(ptr);
+            func()
+        };
         if stage_trace {
             eprintln!("[jit-stage] entry_call:done name={name} result={result}");
         }
@@ -846,6 +855,10 @@ impl JitCompiler {
             .get_function_ptr(name)
             .ok_or_else(|| BackendError::UnknownFunction(name.to_string()))?;
 
+        if crate::codegen::shared::returns_c_int_exit_code(name) {
+            let func: fn(i64) -> i32 = std::mem::transmute(ptr);
+            return Ok(i64::from(func(arg)));
+        }
         let func: fn(i64) -> i64 = std::mem::transmute(ptr);
         Ok(func(arg))
     }
@@ -860,6 +873,10 @@ impl JitCompiler {
             .get_function_ptr(name)
             .ok_or_else(|| BackendError::UnknownFunction(name.to_string()))?;
 
+        if crate::codegen::shared::returns_c_int_exit_code(name) {
+            let func: fn(i64, i64) -> i32 = std::mem::transmute(ptr);
+            return Ok(i64::from(func(arg1, arg2)));
+        }
         let func: fn(i64, i64) -> i64 = std::mem::transmute(ptr);
         Ok(func(arg1, arg2))
     }

@@ -1,0 +1,215 @@
+# Allocation-free, side-effect-free pre-effect extent, generation, fixed-width arithmetic,
+# shift, memmove overlap, and masked vector-lane predicates in std-rt-base.
+
+#![allow(primitive_api)]
+# reason: Pre-effect MIR/sanitizer mathematical and bounds oracle over scalar words and masked lane indices.
+
+pub const CHECKED_I64_MIN: i64 = -9223372036854775807 - 1
+pub const CHECKED_I64_MAX: i64 = 9223372036854775807
+
+pub enum CheckedOpErrorKindV1:
+    None_
+    StaleGeneration
+    FreedObject
+    UnknownObject
+    OutOfBounds
+    NegativeOffsetOrWidth
+    DivideByZero
+    SignedMinDivNegOne
+    SignedOverflow
+    SignedUnderflow
+    ShiftOutOfRange
+
+pub struct CheckedI64OutcomeV1:
+    ok: bool
+    value: i64
+    error: CheckedOpErrorKindV1
+
+pub struct CheckedPoolReadOutcomeV1:
+    ok: bool
+    payload_exposed: bool
+    expected_generation: u64
+    actual_generation: u64
+    error: CheckedOpErrorKindV1
+
+pub struct CheckedMaskOutcomeV1:
+    ok: bool
+    first_failing_lane: i64
+    active_lane_count: i64
+    error: CheckedOpErrorKindV1
+
+pub fn checked_op_error_name_v1(err: CheckedOpErrorKindV1) -> text:
+    match err:
+        case CheckedOpErrorKindV1.None_: "none"
+        case CheckedOpErrorKindV1.StaleGeneration: "stale_generation"
+        case CheckedOpErrorKindV1.FreedObject: "freed_object"
+        case CheckedOpErrorKindV1.UnknownObject: "unknown_object"
+        case CheckedOpErrorKindV1.OutOfBounds: "out_of_bounds"
+        case CheckedOpErrorKindV1.NegativeOffsetOrWidth: "negative_offset_or_width"
+        case CheckedOpErrorKindV1.DivideByZero: "divide_by_zero"
+        case CheckedOpErrorKindV1.SignedMinDivNegOne: "signed_min_div_neg_one"
+        case CheckedOpErrorKindV1.SignedOverflow: "signed_overflow"
+        case CheckedOpErrorKindV1.SignedUnderflow: "signed_underflow"
+        case CheckedOpErrorKindV1.ShiftOutOfRange: "shift_out_of_range"
+
+pub fn check_object_generation_v1(expected_gen: u64, actual_gen: u64, live: bool, known: bool) -> CheckedPoolReadOutcomeV1:
+    if not known:
+        return CheckedPoolReadOutcomeV1(
+            ok: false, payload_exposed: false,
+            expected_generation: expected_gen, actual_generation: actual_gen,
+            error: CheckedOpErrorKindV1.UnknownObject
+        )
+    if expected_gen != actual_gen:
+        return CheckedPoolReadOutcomeV1(
+            ok: false, payload_exposed: false,
+            expected_generation: expected_gen, actual_generation: actual_gen,
+            error: CheckedOpErrorKindV1.StaleGeneration
+        )
+    if not live:
+        return CheckedPoolReadOutcomeV1(
+            ok: false, payload_exposed: false,
+            expected_generation: expected_gen, actual_generation: actual_gen,
+            error: CheckedOpErrorKindV1.FreedObject
+        )
+    CheckedPoolReadOutcomeV1(
+        ok: true, payload_exposed: false,
+        expected_generation: expected_gen, actual_generation: actual_gen,
+        error: CheckedOpErrorKindV1.None_
+    )
+
+pub fn check_extent_bounds_v1(offset: i64, width: i64, extent: i64) -> CheckedOpErrorKindV1:
+    if offset < 0 or width < 0 or extent < 0:
+        return CheckedOpErrorKindV1.NegativeOffsetOrWidth
+    if offset > extent or width > extent - offset:
+        return CheckedOpErrorKindV1.OutOfBounds
+    CheckedOpErrorKindV1.None_
+
+pub fn check_memmove_ranges_v1(src_off: i64, dst_off: i64, len_bytes: i64, extent: i64) -> CheckedOpErrorKindV1:
+    val src_err = check_extent_bounds_v1(src_off, len_bytes, extent)
+    if src_err != CheckedOpErrorKindV1.None_:
+        return src_err
+    check_extent_bounds_v1(dst_off, len_bytes, extent)
+
+pub fn check_i64_div_v1(lhs: i64, rhs: i64) -> CheckedI64OutcomeV1:
+    if rhs == 0:
+        return CheckedI64OutcomeV1(ok: false, value: 0, error: CheckedOpErrorKindV1.DivideByZero)
+    if lhs == CHECKED_I64_MIN and rhs == -1:
+        return CheckedI64OutcomeV1(ok: false, value: 0, error: CheckedOpErrorKindV1.SignedMinDivNegOne)
+    CheckedI64OutcomeV1(ok: true, value: lhs / rhs, error: CheckedOpErrorKindV1.None_)
+
+pub fn check_i64_add_v1(lhs: i64, rhs: i64) -> CheckedI64OutcomeV1:
+    if rhs > 0 and lhs > CHECKED_I64_MAX - rhs:
+        return CheckedI64OutcomeV1(ok: false, value: 0, error: CheckedOpErrorKindV1.SignedOverflow)
+    if rhs < 0 and lhs < CHECKED_I64_MIN - rhs:
+        return CheckedI64OutcomeV1(ok: false, value: 0, error: CheckedOpErrorKindV1.SignedUnderflow)
+    CheckedI64OutcomeV1(ok: true, value: lhs + rhs, error: CheckedOpErrorKindV1.None_)
+
+pub fn check_i64_sub_v1(lhs: i64, rhs: i64) -> CheckedI64OutcomeV1:
+    if rhs < 0 and lhs > CHECKED_I64_MAX + rhs:
+        return CheckedI64OutcomeV1(ok: false, value: 0, error: CheckedOpErrorKindV1.SignedOverflow)
+    if rhs > 0 and lhs < CHECKED_I64_MIN + rhs:
+        return CheckedI64OutcomeV1(ok: false, value: 0, error: CheckedOpErrorKindV1.SignedUnderflow)
+    CheckedI64OutcomeV1(ok: true, value: lhs - rhs, error: CheckedOpErrorKindV1.None_)
+
+pub fn check_i64_mul_v1(lhs: i64, rhs: i64) -> CheckedI64OutcomeV1:
+    if lhs == 0 or rhs == 0:
+        return CheckedI64OutcomeV1(ok: true, value: 0, error: CheckedOpErrorKindV1.None_)
+    if (lhs == -1 and rhs == CHECKED_I64_MIN) or (rhs == -1 and lhs == CHECKED_I64_MIN):
+        return CheckedI64OutcomeV1(ok: false, value: 0, error: CheckedOpErrorKindV1.SignedOverflow)
+    if lhs > 0 and rhs > 0:
+        if lhs > CHECKED_I64_MAX / rhs:
+            return CheckedI64OutcomeV1(ok: false, value: 0, error: CheckedOpErrorKindV1.SignedOverflow)
+    elif lhs > 0 and rhs < 0:
+        if rhs < CHECKED_I64_MIN / lhs:
+            return CheckedI64OutcomeV1(ok: false, value: 0, error: CheckedOpErrorKindV1.SignedUnderflow)
+    elif lhs < 0 and rhs > 0:
+        if lhs < CHECKED_I64_MIN / rhs:
+            return CheckedI64OutcomeV1(ok: false, value: 0, error: CheckedOpErrorKindV1.SignedUnderflow)
+    else:
+        if lhs < CHECKED_I64_MAX / rhs:
+            return CheckedI64OutcomeV1(ok: false, value: 0, error: CheckedOpErrorKindV1.SignedOverflow)
+    CheckedI64OutcomeV1(ok: true, value: lhs * rhs, error: CheckedOpErrorKindV1.None_)
+
+pub fn check_i64_shl_v1(lhs: i64, shift: i64) -> CheckedI64OutcomeV1:
+    if shift < 0 or shift >= 64:
+        return CheckedI64OutcomeV1(ok: false, value: 0, error: CheckedOpErrorKindV1.ShiftOutOfRange)
+    CheckedI64OutcomeV1(ok: true, value: lhs << shift, error: CheckedOpErrorKindV1.None_)
+
+pub fn check_i64_shr_v1(lhs: i64, shift: i64) -> CheckedI64OutcomeV1:
+    if shift < 0 or shift >= 64:
+        return CheckedI64OutcomeV1(ok: false, value: 0, error: CheckedOpErrorKindV1.ShiftOutOfRange)
+    CheckedI64OutcomeV1(ok: true, value: lhs >> shift, error: CheckedOpErrorKindV1.None_)
+
+pub fn check_masked_lanes_v1(indices: [i64], mask_bits: u64, elem_width_bytes: i64, buffer_extent_bytes: i64) -> CheckedMaskOutcomeV1:
+    if elem_width_bytes <= 0 or buffer_extent_bytes < 0:
+        return CheckedMaskOutcomeV1(
+            ok: false, first_failing_lane: 0, active_lane_count: 0,
+            error: CheckedOpErrorKindV1.NegativeOffsetOrWidth
+        )
+    var active_count: i64 = 0
+    var lane: i64 = 0
+    while lane < indices.len() and lane < 64:
+        val lane_mask: u64 = 1 << (lane as u64)
+        if (mask_bits & lane_mask) != 0:
+            active_count = active_count + 1
+            val idx = indices[lane]
+            if idx < 0:
+                return CheckedMaskOutcomeV1(
+                    ok: false, first_failing_lane: lane, active_lane_count: active_count,
+                    error: CheckedOpErrorKindV1.NegativeOffsetOrWidth
+                )
+            if idx > CHECKED_I64_MAX / elem_width_bytes:
+                return CheckedMaskOutcomeV1(
+                    ok: false, first_failing_lane: lane, active_lane_count: active_count,
+                    error: CheckedOpErrorKindV1.OutOfBounds
+                )
+            val byte_off = idx * elem_width_bytes
+            val err = check_extent_bounds_v1(byte_off, elem_width_bytes, buffer_extent_bytes)
+            if err != CheckedOpErrorKindV1.None_:
+                return CheckedMaskOutcomeV1(
+                    ok: false, first_failing_lane: lane, active_lane_count: active_count,
+                    error: err
+                )
+        lane = lane + 1
+    CheckedMaskOutcomeV1(
+        ok: true, first_failing_lane: -1, active_lane_count: active_count,
+        error: CheckedOpErrorKindV1.None_
+    )
+
+pub fn text_compare_bytes_v1(left: text, right: text) -> i64:
+    val l_len = left.byte_len()
+    val r_len = right.byte_len()
+    val min_len = if l_len < r_len: l_len else: r_len
+    var i: i64 = 0
+    while i < min_len:
+        val lb = left.byte_at(i) as i64
+        val rb = right.byte_at(i) as i64
+        if lb < rb:
+            return -1
+        if lb > rb:
+            return 1
+        i = i + 1
+    if l_len < r_len:
+        return -1
+    if l_len > r_len:
+        return 1
+    0
+
+pub fn fnv1a_hash64_bytes_v1(bytes: [u8]) -> u64:
+    var h: u64 = 14695981039346656037
+    var i: i64 = 0
+    while i < bytes.len():
+        h = h ^ (bytes[i] as u64)
+        h = h * 1099511628211
+        i = i + 1
+    h
+
+pub fn fnv1a_hash64_text_v1(value: text) -> u64:
+    var h: u64 = 14695981039346656037
+    var i: i64 = 0
+    val n = value.byte_len()
+    while i < n:
+        h = h ^ (value.byte_at(i) as u64)
+        h = h * 1099511628211
+        i = i + 1
+    h

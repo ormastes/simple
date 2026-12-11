@@ -641,8 +641,6 @@ fn a_same_named_method_does_not_replace_a_free_functions_inferred_result() {
 /// narrower or equal width of the same signedness, or an unsigned one
 /// strictly narrower than a signed slot. Base: `x + 5000000000` read through
 /// `fn(i64) -> i32` gave 5000000008 (interpreter) and 705032712 (JIT).
-/// (Negative results are compared inside `main`: the JIT harness reads
-/// `main`'s i64 result zero-extended from 32 bits.)
 #[test]
 fn an_inferred_integer_result_fits_only_a_slot_that_holds_it() {
     let into_i32 = "fn apply(g: fn(i64) -> i32, v: i64) -> i64:\n    val t = g(v)\n    t + 1\n";
@@ -795,16 +793,95 @@ fn a_literal_on_any_return_path_must_fit_the_result() {
         ("fn f(x: i64) -> u8:\n    if x > 3:\n        return 255\n    0\n\nfn main() -> i64:\n    val t: i64 = f(9)\n    t\n", 255),
         ("fn f(x: i64) -> f64:\n    if x > 3:\n        return 5\n    2.5\n\nfn main() -> i64:\n    (f(9) * 2.0) as i64\n", 10),
     ]);
-    // a negated in-range literal on an if/else tail: lowered (no E1003),
-    // returned by the interpreter, and read back as -7 by this harness's JIT.
-    // `t + 1` is not compared on this harness: its bare hir::lower ->
-    // lower_to_mir -> JIT pipeline gives 4294967290 for `val t: i64 = f(9)`
-    // then `t + 1` with `f -> i32` returning -7 (todo 1135), while
-    // `SIMPLE_JIT_STRICT=1 simple run --mode=jit` gives -6.
-    let neg_tail = "fn f(x: i64) -> i32:\n    if x > 3:\n        -7\n    else:\n        7\n\nfn main() -> i64:\n    val t: i64 = f(9)\n    t + 1\n";
-    lower(neg_tail).expect("an in-range negated literal lowers");
-    assert_eq!(interp_run(neg_tail), Ok(-6));
+    // a negated in-range literal on an if/else tail: lowered (no E1003) and
+    // returned on both engines (`t + 1` is
+    // `a_negative_main_result_reads_back_sign_extended`, todo 1135).
     let neg_tail_eq = "fn f(x: i64) -> i32:\n    if x > 3:\n        -7\n    else:\n        7\n\nfn main() -> i64:\n    val t: i64 = f(9)\n    if t == -7:\n        1\n    else:\n        0\n";
     check_both(&[(neg_tail_eq, 1)]);
 }
 
+
+/// Todo 1134: an integer literal is range-checked into every narrow integer
+/// slot, not only a return: a typed binding, an assignment, a function or
+/// method argument, and the arms of a value `if` / `match` (also behind
+/// `return`). Base: all of these were accepted and the JIT truncated the
+/// value (`val y: i32 = 5000000000` printed 705032704). The range is the
+/// smallest..largest literal the value can produce (a negated literal is a
+/// literal); a non-integer slot and `u64` are not judged.
+#[test]
+fn an_out_of_range_literal_into_any_narrow_integer_slot_is_a_type_mismatch() {
+    for src in [
+        "fn main() -> i64:\n    val y: i32 = 5000000000\n    0\n",
+        "fn main() -> i64:\n    var y: u8 = 300\n    0\n",
+        "fn main() -> i64:\n    val y: u8 = -1\n    0\n",
+        "fn main() -> i64:\n    val y: i8 = -129\n    0\n",
+        "fn main() -> i64:\n    var y: i32 = 0\n    y = 5000000000\n    0\n",
+        "fn main() -> i64:\n    val x = 9\n    val y: i32 = if x > 3: 5000000000 else: 7\n    0\n",
+        "fn main() -> i64:\n    val x = 9\n    val y: u8 = match x:\n        case 1: 7\n        case _: 300\n    0\n",
+        "fn k(a: i32) -> i64:\n    a\n\nfn main() -> i64:\n    k(5000000000)\n",
+        "fn f(a: u8) -> i64:\n    a\n\nfn main() -> i64:\n    f(300)\n",
+        "fn f(a: u8) -> i64:\n    a\n\nfn main() -> i64:\n    f(-1)\n",
+        "fn f(a: i64, b: u8) -> i64:\n    a\n\nfn main() -> i64:\n    val x = 9\n    f(1, if x > 3: 300 else: 7)\n",
+        "fn f(x: i64) -> i32:\n    return if x > 3: 5000000000 else: 7\n\nfn main() -> i64:\n    val t = f(9)\n    t + 1\n",
+        "fn f(x: i64) -> i32:\n    return match x:\n        case 1: 7\n        case _: 5000000000\n\nfn main() -> i64:\n    val t = f(9)\n    t + 1\n",
+        "fn f(x: i64) -> u8:\n    if x > 3:\n        return if x > 5: 300 else: 7\n    0\n\nfn main() -> i64:\n    val t = f(9)\n    t + 1\n",
+    ] {
+        assert_type_mismatch(src);
+    }
+}
+
+/// Todo 1134: in-range literals stay accepted in the same slots, at both
+/// ends of each range, and int -> f64 stays allowed.
+#[test]
+fn an_in_range_literal_into_a_narrow_integer_slot_still_runs() {
+    check_both(&[
+        ("fn main() -> i64:\n    val y: u8 = 255\n    y\n", 255),
+        ("fn main() -> i64:\n    val y: i32 = -1\n    if y == -1:\n        1\n    else:\n        0\n", 1),
+        ("fn main() -> i64:\n    val y: i8 = -128\n    if y == -128:\n        1\n    else:\n        0\n", 1),
+        ("fn main() -> i64:\n    var y: i32 = 0\n    y = 2147483647\n    if y == 2147483647:\n        1\n    else:\n        0\n", 1),
+        ("fn main() -> i64:\n    val x = 9\n    val y: i32 = if x > 3: 2147483647 else: -2147483648\n    if y == 2147483647:\n        1\n    else:\n        0\n", 1),
+        ("fn main() -> i64:\n    val x = 9\n    val y: u8 = match x:\n        case 1: 0\n        case _: 255\n    y\n", 255),
+        ("fn k(a: i32) -> i64:\n    a\n\nfn main() -> i64:\n    if k(-1) == -1:\n        1\n    else:\n        0\n", 1),
+        ("fn f(a: u8) -> i64:\n    a\n\nfn main() -> i64:\n    f(255)\n", 255),
+        ("fn f(x: i64) -> i32:\n    return if x > 3: 2147483647 else: 7\n\nfn main() -> i64:\n    val t: i64 = f(9)\n    t - 2147483640\n", 7),
+        ("fn main() -> i64:\n    val y: f64 = 5000000000\n    (y / 1000000000.0) as i64\n", 5),
+        ("fn main() -> i64:\n    val y: i64 = 5000000000\n    y - 4999999999\n", 1),
+    ]);
+}
+
+/// Todo 1135: `main` is compiled with a C `int` (i32) return
+/// (`build_mir_signature`), and `JitCompiler::call_i64_void` read it as
+/// `fn() -> i64`, taking undefined upper bits: a bare `main` returning -6
+/// read as 4294967290, which looked like `t + 1` mis-widening an i32 call
+/// result (`t` itself compared equal to -7). The entry read now takes the
+/// i32 and sign-extends it.
+#[test]
+fn a_negative_main_result_reads_back_sign_extended() {
+    check_both(&[
+        ("fn main() -> i64:\n    -6\n", -6),
+        ("fn main() -> i64:\n    val a: i64 = 0\n    a - 6\n", -6),
+    ]);
+    let tail = "fn f(x: i64) -> i32:\n    if x > 3:\n        -7\n    else:\n        7\n";
+    let ret = "fn f(x: i64) -> i32:\n    return -7\n";
+    for f in [tail, ret] {
+        check_both(&[
+            (format!("{f}\nfn main() -> i64:\n    val t: i64 = f(9)\n    t + 1\n").as_str(), -6),
+            (format!("{f}\nfn main() -> i64:\n    val t: i64 = f(9)\n    val u: i64 = t + 1\n    u * 2\n").as_str(), -12),
+        ]);
+    }
+}
+
+/// Fable review of todo 1134: a compound assignment's right operand is not
+/// the stored value, so it is not range-checked against the target slot
+/// (`x -= 200` on an i8 holding 100 stores -100). Base of the review:
+/// all three were a false E1003.
+#[test]
+fn a_compound_assignment_operand_is_not_range_checked_as_the_stored_value() {
+    check_both(&[
+        ("fn main() -> i64:\n    var x: i8 = 100\n    x -= 200\n    if x == -100:\n        1\n    else:\n        0\n", 1),
+        ("fn main() -> i64:\n    var x: u8 = 5\n    x += -1\n    x\n", 4),
+    ]);
+    lower("fn main() -> i64:\n    var h: i32 = 0\n    h -= 4294967295\n    0\n").expect("compound operand is not the stored value");
+    // a plain assignment of the same literal stays E1003
+    assert_type_mismatch("fn main() -> i64:\n    var x: i8 = 100\n    x = 200\n    0\n");
+}

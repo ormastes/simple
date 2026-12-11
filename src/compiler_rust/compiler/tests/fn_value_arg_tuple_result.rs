@@ -179,3 +179,118 @@ fn a_tuple_result_of_another_type_stays_a_type_mismatch() {
     );
 }
 
+/// Bug: seed_lambda_early_return_not_judged_against_fn_slot_2026-12-10.
+/// An explicit `return` inside a lambda body must be judged against the
+/// fn-typed slot's declared result type, even when the lambda's tail matches
+/// the slot (`names: [text]`), across call arguments (#1123) and fn-typed slot
+/// writes (#1110).
+#[test]
+fn a_lambda_early_return_of_another_type_is_a_type_mismatch() {
+    let extra = "struct Holder:\n    cb: fn(i64) -> [text]\n\nfn ok_fn(x: i64) -> [text]:\n    [\"ok\", \"yy\"]\n\n";
+    let with_extra = |body: &str| format!("{PRELUDE}{extra}fn main() -> i64:\n{body}");
+
+    for body in [
+        // 1. Exact reproducer: immutable local with matching `[text]` tail, mismatched `[1, 2]` early return (#1123).
+        "    val names: [text] = [\"abc\", \"de\"]\n    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    second_len(t)\n",
+        // 2. Immutable alias passed as call argument.
+        "    val names: [text] = [\"abc\", \"de\"]\n    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    val g = t\n    second_len(g)\n",
+        // 3. Mutable local passed as call argument.
+        "    val names: [text] = [\"abc\", \"de\"]\n    var t = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    second_len(t)\n",
+        // 4. Inline lambda passed directly to a fn-typed parameter.
+        "    val names: [text] = [\"abc\", \"de\"]\n    second_len(\\x:\n        if x > 0:\n            return [1, 2]\n        names)\n",
+        // 5. Written to an annotated fn-typed slot (`val s: fn(i64) -> [text] = t`, #1110).
+        "    val names: [text] = [\"abc\", \"de\"]\n    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    val s: fn(i64) -> [text] = t\n    second_len(s)\n",
+        // 6. Contextual inline lambda in an annotated fn-typed binding.
+        "    val names: [text] = [\"abc\", \"de\"]\n    val s: fn(i64) -> [text] = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    second_len(s)\n",
+        // 7. Reassigned into a fn-typed `var` local (#1110 assign).
+        "    val names: [text] = [\"abc\", \"de\"]\n    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    var s: fn(i64) -> [text] = \\x: names\n    s = t\n    second_len(s)\n",
+        // 8. Reassigned inline lambda into a fn-typed `var` local.
+        "    val names: [text] = [\"abc\", \"de\"]\n    var s: fn(i64) -> [text] = ok_fn\n    s = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    second_len(s)\n",
+        // 9. Struct field initialization.
+        "    val names: [text] = [\"abc\", \"de\"]\n    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    val h = Holder(cb: t)\n    second_len(h.cb)\n",
+        // 10. Struct field assignment.
+        "    val names: [text] = [\"abc\", \"de\"]\n    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    var h = Holder(cb: ok_fn)\n    h.cb = t\n    second_len(h.cb)\n",
+        // 11. Joined in an `if` expression with a concrete fn.
+        "    val names: [text] = [\"abc\", \"de\"]\n    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    val c = false\n    val f = if c: ok_fn else: t\n    second_len(f)\n",
+        // 12. All-return branches with heterogeneous types.
+        "    val names: [text] = [\"abc\", \"de\"]\n    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        else:\n            return names\n    second_len(t)\n",
+        // 13. Open tail `ANY` with incompatible concrete early return.
+        "    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        x\n    second_len(t)\n",
+        // 14. Bare `return` (nil) in a non-void/non-optional fn slot.
+        "    val names: [text] = [\"abc\", \"de\"]\n    val t = \\x:\n        if x > 0:\n            return\n        names\n    second_len(t)\n",
+    ] {
+        assert_type_mismatch(&with_extra(body));
+    }
+
+    // 15-16. Returned from a function declared `-> fn(i64) -> [text]` (explicit & implicit).
+    assert_type_mismatch(&format!(
+        "{PRELUDE}fn mk_explicit() -> fn(i64) -> [text]:\n    val names: [text] = [\"abc\", \"de\"]\n    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    return t\n\nfn main() -> i64:\n    second_len(mk_explicit())\n"
+    ));
+    assert_type_mismatch(&format!(
+        "{PRELUDE}fn mk_implicit() -> fn(i64) -> [text]:\n    val names: [text] = [\"abc\", \"de\"]\n    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    t\n\nfn main() -> i64:\n    second_len(mk_implicit())\n"
+    ));
+}
+
+#[test]
+fn matching_lambda_early_returns_and_nested_lambdas_run_on_both_engines() {
+    check_both(&[
+        // Matching non-empty literal early return (`return ["p", "qqq"]`) with `[text]` tail.
+        (
+            with_main(
+                "    val names: [text] = [\"abc\", \"de\"]\n    val t = \\x:\n        if x > 0:\n            return [\"p\", \"qqq\"]\n        names\n    val s: fn(i64) -> [text] = t\n    second_len(t) * 10 + second_len(s)\n",
+            ),
+            33,
+        ),
+        // Empty literal early return (`return []`) with `[text]` tail.
+        (
+            with_main(
+                "    val names: [text] = [\"abc\", \"de\"]\n    val t = \\x:\n        if x > 0:\n            return []\n        names\n    val s: fn(i64) -> [text] = t\n    count(t) + count(s)\n",
+            ),
+            0,
+        ),
+        // Contextual inline lambda with matching `return ["p", "qqq"]` and `return []`.
+        (
+            with_main(
+                "    val names: [text] = [\"abc\", \"de\"]\n    val s: fn(i64) -> [text] = \\x:\n        if x > 10:\n            return []\n        if x > 0:\n            return [\"p\", \"qqq\"]\n        names\n    second_len(s)\n",
+            ),
+            3,
+        ),
+        // Matching early return with `[]` tail.
+        (
+            with_main(
+                "    val t = \\x:\n        if x > 0:\n            return [\"p\", \"qq\"]\n        []\n    second_len(t)\n",
+            ),
+            2,
+        ),
+        // All-return branches with matching types (`["p", "qqq"]` and `names`).
+        (
+            with_main(
+                "    val names: [text] = [\"abc\", \"de\"]\n    val t = \\x:\n        if x > 0:\n            return [\"p\", \"qqq\"]\n        else:\n            return names\n    second_len(t)\n",
+            ),
+            3,
+        ),
+        // Nested lambda's own `return [1, 2]` must NOT leak into outer lambda.
+        (
+            with_main(
+                "    val names: [text] = [\"abc\", \"de\"]\n    val t = \\x:\n        val inner = \\y:\n            if y > 0:\n                return [1, 2]\n            [3, 4]\n        val _ = inner(x)\n        names\n    val s: fn(i64) -> [text] = t\n    second_len(t) * 10 + second_len(s)\n",
+            ),
+            22,
+        ),
+        // Nested lambda inside a contextual `val s: fn(i64) -> [text] = \x: ...`.
+        (
+            with_main(
+                "    val names: [text] = [\"abc\", \"de\"]\n    val s: fn(i64) -> [text] = \\x:\n        val inner = \\y:\n            if y > 0:\n                return 42\n            y\n        val _ = inner(x)\n        names\n    second_len(s)\n",
+            ),
+            2,
+        ),
+        // Early return in a lambda returning `[f64]` inside `fn main() -> i64`
+        // must NOT be judged against `main`'s `i64` return type.
+        (
+            with_main(
+                "    val t = \\x:\n        if x > 0:\n            return [1.5, 2.5]\n        [3.5]\n    if first_float(t) == 1.5:\n        1\n    else:\n        0\n",
+            ),
+            1,
+        ),
+    ]);
+}
+

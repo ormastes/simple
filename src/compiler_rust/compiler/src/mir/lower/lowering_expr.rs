@@ -289,7 +289,7 @@ impl<'a> MirLowerer<'a> {
                 }
                 // Todo 1125: a fresh-text receiver no name holds dies with
                 // a builtin text query whose scalar result cannot alias it.
-                let text_temp = self.is_fresh_text_temp_receiver(receiver, method, expr_ty);
+                let text_temp = self.is_fresh_text_temp_receiver(receiver, method, args.len(), expr_ty);
                 let outer_capture = if text_temp {
                     self.fresh_text_receiver
                         .replace((&**receiver as *const HirExpr as usize, None))
@@ -298,14 +298,23 @@ impl<'a> MirLowerer<'a> {
                 };
                 let reg = match self.try_lower_dict_stored_fn_call(receiver, method, args, expr_ty)? {
                     Some(reg) => reg,
-                    None => {
-                        self.lower_method_call_expr_with_generics(receiver, method, args, dispatch, generic_args)?
-                    }
+                    None => self.lower_method_call_expr_with_generics(
+                        receiver,
+                        method,
+                        args,
+                        dispatch,
+                        generic_args,
+                        expr_ty,
+                    )?,
                 };
                 if text_temp {
                     let captured = std::mem::replace(&mut self.fresh_text_receiver, outer_capture);
                     if let Some((_, Some((recv, recv_block)))) = captured {
-                        if self.is_owned_fresh_text(receiver, recv) {
+                        // A text result must be the confirmed runtime call
+                        // (never the receiver); a scalar one cannot alias it.
+                        if self.is_owned_fresh_text(receiver, recv)
+                            && (expr_ty != TypeId::STRING || self.fresh_text_call_regs.contains(&reg))
+                        {
                             self.with_func(|func, current_block| {
                                 // Only in straight-line code: the receiver's
                                 // block must still be current so the drop
@@ -319,6 +328,23 @@ impl<'a> MirLowerer<'a> {
                             })?;
                         }
                     }
+                }
+                // Todo 1125, fail closed: the release analysis reads a text
+                // local through this method as a pure read
+                // (`scan_pure_string_consumer`) on the premise that it
+                // lowers to its runtime function, whose result is never the
+                // receiver; that emission confirms the result register.
+                if self.block_array_release
+                    && super::array_move::is_fresh_text_method(expr)
+                    && !self.borrow_summary.shadows(method)
+                    && super::array_move::fresh_text_method_runtime(method)
+                        .is_some_and(|rt| !self.borrow_summary.shadows(rt))
+                    && !self.fresh_text_call_regs.contains(&reg)
+                {
+                    return Err(MirLowerError::Unsupported(format!(
+                        "internal: text method `.{method}` did not lower to its runtime function although the \
+                         string release analysis read its receiver as a pure read"
+                    )));
                 }
                 let plain = if track {
                     self.last_plain_method.take()

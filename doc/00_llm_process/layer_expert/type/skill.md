@@ -37,6 +37,13 @@ Maintain process knowledge for the `type` layer: owned source, architecture link
   branch learns nothing), so a `not` condition goes through
   `_negate_condition_facts`. That keeps the "x is nil" fact, which lets
   `if not x.?: return` narrow `x` afterwards.
+- **Seed presence-guard narrowing** (`src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs`,
+  `narrow_optional_local`). A statement `if x.?:` retypes `x` to its struct
+  payload inside the guarded block unless `tail_keeps_optional_view` finds an
+  Option use. The block's own value counts as one: `if x.?: x else: other()`
+  as a match-arm value must stay `T?`, or the join is typed as the payload and
+  a later `if val` reads the Option box as the struct
+  (`doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md`).
 - `simple check` is per file and resolves no imports, so it cannot census
   cross-module type diagnostics.
 

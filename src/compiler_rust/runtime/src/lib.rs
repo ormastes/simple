@@ -1108,6 +1108,7 @@ pub use value::{
     rt_enum_box_free,
     rt_enum_release_fresh,
     rt_float_release_fresh,
+    rt_float_unscoped_token,
     rt_option_float_bits,
     rt_option_float_pack,
     rt_option_float_tag,

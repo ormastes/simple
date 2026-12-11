@@ -1,0 +1,292 @@
+"""
+## Purpose and audience
+I run the same app in a terminal and in a browser tab. This is the
+executable contract that both show me the same things I can act on, that
+what I do in either one lands in the one shared session, that a screen which
+is out of date cannot overwrite newer work, and that asking for a graphical
+window on a machine without one gives me the terminal instead of nothing.
+Written for owners of `common.ui.access` and for authors of surface adapters.
+## Operator workflow
+bin/simple run test/01_unit/lib/common/ui/access_surface_adapter_spec.spl
+## Compatibility and limitations
+Covers the TUI and web adapters only. GUI and mobile host renderers do not
+exist in this slice: rendering them is refused, selection never picks them,
+and host reports list them as no_adapter (offered) or blocked (not offered). No desktop, mobile or browser host was exercised by this spec; it
+checks the pure contract, not pixels or a real terminal.
+"""
+# Lifecycle: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+use std.spec.step
+use std.spec.{describe, it, expect}
+use common.ui.access.{
+    UiAccessSession,
+    UiAccessSessionErrorKind,
+    UiAccessNodeRef,
+    UiAccessCommand,
+    UiSurfaceFrame,
+    ui_access_session_new,
+    ui_access_session_attach_view,
+    ui_access_session_detach_view,
+    ui_access_session_set_view_state,
+    ui_access_session_execute,
+    ui_access_session_describe,
+    ui_surface_render,
+    ui_surface_dispatch,
+    ui_surface_frame_parity,
+    ui_surface_select,
+    ui_surface_host_rows
+}
+
+fn _create(node_id: text, value: text) -> UiAccessCommand:
+    UiAccessCommand(kind: "create", target: UiAccessNodeRef(node_id: node_id, generation: 0), value: value)
+
+fn setup_tui_and_web_session() -> UiAccessSession:
+    var s = ui_access_session_new("sheet:s1", "office_sheets", "budget.ssheet")
+    s = ui_access_session_attach_view(s, "tui-1", "tui").unwrap()
+    s = ui_access_session_attach_view(s, "web-1", "web").unwrap()
+    s = ui_access_session_execute(s, _create("A1", "10"), 0).unwrap()
+    ui_access_session_execute(s, _create("B1", "20"), 1).unwrap()
+
+# @manual_section: One view model, terminal and browser
+describe "terminal and browser views of one session":
+    it "shows the same actionable elements in the terminal and in the browser":
+        # @req REQ-WP05-001
+        # @capture(statistics): per-surface revision, actionable count and parity verdict
+        step("Open the sheet in a terminal view and a browser view, each with its own focus")
+        var s = setup_tui_and_web_session()
+        s = ui_access_session_set_view_state(s, "tui-1", "A1", 0).unwrap()
+        s = ui_access_session_set_view_state(s, "web-1", "B1", 0).unwrap()
+        step("Render both views")
+        val tui = ui_surface_render(s, "tui-1").unwrap()
+        val web = ui_surface_render(s, "web-1").unwrap()
+        expect(tui.surface_kind).to_equal("tui")
+        expect(web.surface_kind).to_equal("web")
+        expect(tui.revision).to_equal(2)  # oracle: two create commits
+        expect(tui.actionables.len()).to_equal(2)  # oracle: A1 and B1
+        step("Compare what each view lets me act on")
+        val parity = ui_surface_frame_parity(tui, web)
+        expect(parity.ok).to_equal(true)
+        expect(parity.only_left.len()).to_equal(0)
+        expect(parity.only_right.len()).to_equal(0)
+        expect(parity.differing.len()).to_equal(0)
+        expect(parity.hidden.len()).to_equal(0)
+        step("Each view keeps its own focus while the elements stay identical")
+        expect(tui.actionables[0].focused).to_equal(true)
+        expect(web.actionables[0].focused).to_equal(false)
+        expect(web.actionables[1].focused).to_equal(true)
+        expect(tui.body).to_contain("> node \"10\" ref=sheet:s1#A1 actions=set_value")
+        expect(web.body).to_contain("\"canonical_id\":\"sheet:s1#B1\"")
+
+    it "applies an edit made in the browser to what the terminal shows":
+        # @req REQ-WP05-002
+        # @capture(statistics): session revision before/after the edit and the terminal label
+        step("Render the browser view and edit A1 from it")
+        var s = setup_tui_and_web_session()
+        val web = ui_surface_render(s, "web-1").unwrap()
+        s = ui_surface_dispatch(s, web, "sheet:s1#A1", "set_value", "42").unwrap()
+        expect(s.revision).to_equal(3)  # oracle: two creates + one edit
+        step("Render the terminal view again")
+        val tui = ui_surface_render(s, "tui-1").unwrap()
+        expect(tui.revision).to_equal(3)
+        expect(tui.actionables[0].label).to_equal("42")
+        step("The refreshed browser view still matches the terminal")
+        val web_after = ui_surface_render(s, "web-1").unwrap()
+        expect(ui_surface_frame_parity(tui, web_after).ok).to_equal(true)
+
+    it "refuses an edit from a terminal screen that is out of date":
+        # @req REQ-WP05-003
+        # @capture(statistics): typed error kind, expected/actual revision, unchanged value
+        step("Render the terminal view, then let the browser commit an edit")
+        var s = setup_tui_and_web_session()
+        val stale_tui = ui_surface_render(s, "tui-1").unwrap()
+        val web = ui_surface_render(s, "web-1").unwrap()
+        s = ui_surface_dispatch(s, web, "sheet:s1#A1", "set_value", "42").unwrap()
+        step("Submit an edit from the terminal screen rendered before that commit")
+        val result = ui_surface_dispatch(s, stale_tui, "sheet:s1#A1", "set_value", "99")
+        expect(result.is_err()).to_equal(true)
+        val err = result.unwrap_err()
+        expect(err.kind == UiAccessSessionErrorKind.StaleRevision).to_equal(true)
+        expect(err.expected).to_equal(2)  # oracle: the revision the stale screen was rendered at
+        expect(err.actual).to_equal(3)
+        step("The browser's value is still there and the two screens no longer match")
+        val fresh = ui_surface_render(s, "tui-1").unwrap()
+        expect(fresh.actionables[0].label).to_equal("42")
+        expect(ui_surface_frame_parity(stale_tui, fresh).revision_match).to_equal(false)
+        expect(ui_surface_frame_parity(stale_tui, fresh).ok).to_equal(false)
+
+    it "refuses input the screen never offered":
+        # @req REQ-WP05-004
+        # @capture(statistics): typed error kind per refused input and unchanged revision
+        step("Render the terminal view")
+        var s = setup_tui_and_web_session()
+        val tui = ui_surface_render(s, "tui-1").unwrap()
+        step("Try an action the element does not list, and an element that is not on screen")
+        val not_offered = ui_surface_dispatch(s, tui, "sheet:s1#A1", "recycle", "x")
+        val not_shown = ui_surface_dispatch(s, tui, "sheet:s1#Z9", "set_value", "x")
+        expect(not_offered.unwrap_err().kind == UiAccessSessionErrorKind.UnsupportedCommand).to_equal(true)
+        expect(not_shown.unwrap_err().kind == UiAccessSessionErrorKind.UnknownNode).to_equal(true)
+        step("Close the terminal view and try to keep typing into its last screen")
+        s = ui_access_session_detach_view(s, "tui-1").unwrap()
+        val closed = ui_surface_dispatch(s, tui, "sheet:s1#A1", "set_value", "x")
+        expect(closed.unwrap_err().kind == UiAccessSessionErrorKind.UnknownView).to_equal(true)
+        expect(s.revision).to_equal(2)  # oracle: no refused input committed
+
+    it "reports a view that hides or drops an element as not matching":
+        # @req REQ-WP05-005
+        # @capture(statistics): only_left, only_right and hidden element ids for a lossy adapter
+        step("Render both views, then model a browser adapter that lost B1")
+        val s = setup_tui_and_web_session()
+        val tui = ui_surface_render(s, "tui-1").unwrap()
+        val web = ui_surface_render(s, "web-1").unwrap()
+        val dropped = UiSurfaceFrame(view_id: web.view_id, surface_kind: web.surface_kind, revision: web.revision, actionables: [web.actionables[0]], body: web.body)
+        val parity = ui_surface_frame_parity(tui, dropped)
+        expect(parity.ok).to_equal(false)
+        expect(parity.only_left.len()).to_equal(1)  # oracle: B1 is only in the terminal frame
+        expect(parity.only_left[0]).to_equal("sheet:s1#B1")
+        step("Model a browser adapter that lists both elements but draws nothing for them")
+        val blank = UiSurfaceFrame(view_id: web.view_id, surface_kind: web.surface_kind, revision: web.revision, actionables: web.actionables, body: "")
+        val hidden = ui_surface_frame_parity(tui, blank)
+        expect(hidden.ok).to_equal(false)
+        expect(hidden.hidden.len()).to_equal(2)  # oracle: A1 and B1 are both missing from the body
+        step("Blank both screens: each missing element is still reported once")
+        val blank_tui = UiSurfaceFrame(view_id: tui.view_id, surface_kind: tui.surface_kind, revision: tui.revision, actionables: tui.actionables, body: "")
+        val both = ui_surface_frame_parity(blank_tui, blank)
+        expect(both.hidden.len()).to_equal(2)  # oracle: A1 and B1 once each, not once per screen
+        expect(both.hidden[0]).to_equal("sheet:s1#A1")
+        expect(both.hidden[1]).to_equal("sheet:s1#B1")
+
+    it "does not take cell A10 on screen as proof that cell A1 is on screen":
+        # @req REQ-WP05-009
+        # @capture(statistics): hidden element ids when only a longer-named neighbour is drawn
+        step("Open a sheet with cells A1 and A10 in a terminal view and a browser view")
+        var s = ui_access_session_new("sheet:s1", "office_sheets", "budget.ssheet")
+        s = ui_access_session_attach_view(s, "tui-1", "tui").unwrap()
+        s = ui_access_session_attach_view(s, "web-1", "web").unwrap()
+        s = ui_access_session_execute(s, _create("A1", "10"), 0).unwrap()
+        s = ui_access_session_execute(s, _create("A10", "20"), 1).unwrap()
+        val tui = ui_surface_render(s, "tui-1").unwrap()
+        val web = ui_surface_render(s, "web-1").unwrap()
+        expect(ui_surface_frame_parity(tui, web).ok).to_equal(true)
+        step("Model a terminal adapter that draws only the A10 row")
+        val tui_a10 = UiSurfaceFrame(view_id: tui.view_id, surface_kind: tui.surface_kind, revision: tui.revision, actionables: tui.actionables, body: "  node \"20\" ref=sheet:s1#A10 actions=set_value")
+        val tui_parity = ui_surface_frame_parity(tui_a10, web)
+        expect(tui_parity.ok).to_equal(false)
+        expect(tui_parity.hidden.len()).to_equal(1)  # oracle: A1 only; A10 is drawn
+        expect(tui_parity.hidden[0]).to_equal("sheet:s1#A1")
+        step("Model a browser adapter whose page holds A10 but not A1")
+        var only_a10 = ui_access_session_new("sheet:s1", "office_sheets", "budget.ssheet")
+        only_a10 = ui_access_session_attach_view(only_a10, "web-1", "web").unwrap()
+        only_a10 = ui_access_session_execute(only_a10, _create("A10", "20"), 0).unwrap()
+        val a10_page = ui_surface_render(only_a10, "web-1").unwrap()
+        expect(a10_page.body).to_contain("sheet:s1#A10")
+        val web_a10 = UiSurfaceFrame(view_id: web.view_id, surface_kind: web.surface_kind, revision: web.revision, actionables: web.actionables, body: a10_page.body)
+        val web_parity = ui_surface_frame_parity(tui, web_a10)
+        expect(web_parity.ok).to_equal(false)
+        expect(web_parity.hidden.len()).to_equal(1)  # oracle: A1 only; A10 is in the page
+        expect(web_parity.hidden[0]).to_equal("sheet:s1#A1")
+
+    it "refuses an edit aimed at a cell that was replaced since the screen was drawn":
+        # @req REQ-WP05-010
+        # @capture(statistics): typed error kind, expected/actual node generation, unchanged revision
+        step("Render the terminal view, then retire cell A1 and reuse its place")
+        var s = setup_tui_and_web_session()
+        val before = ui_surface_render(s, "tui-1").unwrap()
+        val recycle = UiAccessCommand(kind: "recycle", target: UiAccessNodeRef(node_id: "A1", generation: before.actionables[0].generation), value: "new")
+        s = ui_access_session_execute(s, recycle, 2).unwrap()
+        step("Model a terminal that refreshed its revision but kept the old element list")
+        val kept = UiSurfaceFrame(view_id: before.view_id, surface_kind: before.surface_kind, revision: s.revision, actionables: before.actionables, body: before.body)
+        val result = ui_surface_dispatch(s, kept, "sheet:s1#A1", "set_value", "99")
+        expect(result.is_err()).to_equal(true)
+        val err = result.unwrap_err()
+        expect(err.kind == UiAccessSessionErrorKind.StaleNodeGeneration).to_equal(true)
+        expect(err.expected).to_equal(1)  # oracle: the generation the old screen held
+        expect(err.actual).to_equal(2)  # oracle: one recycle
+        expect(s.revision).to_equal(3)  # oracle: two creates + one recycle, refused edit not committed
+        step("A freshly rendered terminal view can edit the new cell")
+        val fresh = ui_surface_render(s, "tui-1").unwrap()
+        expect(ui_surface_dispatch(s, fresh, "sheet:s1#A1", "set_value", "99").is_ok()).to_equal(true)
+
+# @manual_section: Choosing a surface on this machine
+describe "surface selection with fallback":
+    it "gives me the terminal when I ask for a window on a machine without one":
+        # @req REQ-WP05-006
+        # @capture(statistics): requested/selected surface and status for each host shape
+        step("Ask for the GUI on a terminal-only host")
+        val headless = ui_surface_select("gui", ["tui"])
+        expect(headless.status).to_equal("fallback")
+        expect(headless.selected).to_equal("tui")
+        expect(headless.reason).to_contain("gui")
+        step("Attach the selected surface and render it from the shared session")
+        var s = setup_tui_and_web_session()
+        s = ui_access_session_attach_view(s, "ide-1", headless.selected).unwrap()
+        val frame = ui_surface_render(s, "ide-1").unwrap()
+        expect(frame.surface_kind).to_equal("tui")
+        expect(ui_surface_frame_parity(frame, ui_surface_render(s, "web-1").unwrap()).ok).to_equal(true)
+        step("Ask for surfaces the host does offer, and for the mobile chain")
+        expect(ui_surface_select("web", ["web", "tui"]).status).to_equal("selected")
+        expect(ui_surface_select("mobile", ["web", "tui"]).selected).to_equal("web")
+        expect(ui_surface_select("mobile", ["tui"]).selected).to_equal("tui")
+
+    it "tells me plainly when no surface can be opened":
+        # @req REQ-WP05-007
+        # @capture(statistics): status and selected surface for unsupported requests
+        step("Ask for a surface on a host that offers none, and for an unknown kind")
+        val none = ui_surface_select("gui", [])
+        val unknown = ui_surface_select("hologram", ["tui"])
+        expect(none.status).to_equal("unsupported")
+        expect(none.selected).to_equal("")
+        expect(unknown.status).to_equal("unsupported")
+        expect(unknown.selected).to_equal("")
+        step("A terminal request never falls back to something else")
+        expect(ui_surface_select("tui", ["gui", "web"]).status).to_equal("unsupported")
+
+    it "keeps surfaces this machine cannot open visible as blocked":
+        # @req REQ-WP05-008
+        # @capture(statistics): host row status per surface kind on a terminal-only host
+        step("List the host rows for a terminal-only machine")
+        val rows = ui_surface_host_rows(["tui"])
+        expect(rows.len()).to_equal(4)  # oracle: gui, web, mobile, tui
+        var blocked = 0
+        var available = 0
+        for row in rows:
+            if row.status == "blocked":
+                blocked = blocked + 1
+            if row.status == "available":
+                available = available + 1
+        expect(blocked).to_equal(3)  # oracle: gui, web and mobile are not offered
+        expect(available).to_equal(1)
+        step("A GUI view attached anyway is refused instead of drawn by a stand-in")
+        var s = setup_tui_and_web_session()
+        s = ui_access_session_attach_view(s, "gui-1", "gui").unwrap()
+        val refused = ui_surface_render(s, "gui-1")
+        expect(refused.is_err()).to_equal(true)
+        expect(refused.unwrap_err().kind == UiAccessSessionErrorKind.UnsupportedCommand).to_equal(true)
+        expect(ui_access_session_describe(s, "gui-1").is_ok()).to_equal(true)
+
+    it "does not offer me a window this app cannot draw yet":
+        # @req REQ-WP05-011
+        # @capture(statistics): selection status and host row status when the host offers a GUI
+        step("Ask for the GUI on a machine that has a display and a terminal")
+        val desktop = ui_surface_select("gui", ["gui", "tui"])
+        expect(desktop.status).to_equal("fallback")
+        expect(desktop.selected).to_equal("tui")
+        expect(desktop.reason).to_contain("no surface adapter")
+        step("Ask for the GUI, then for mobile, on machines that offer nothing drawable")
+        val gui_only = ui_surface_select("gui", ["gui"])
+        expect(gui_only.status).to_equal("no_adapter")
+        expect(gui_only.selected).to_equal("")
+        expect(gui_only.reason).to_contain("gui")
+        expect(ui_surface_select("mobile", ["mobile"]).status).to_equal("no_adapter")
+        expect(ui_surface_select("mobile", ["mobile", "web"]).selected).to_equal("web")
+        step("List the host rows for a machine that offers every surface")
+        val rows = ui_surface_host_rows(["gui", "web", "mobile", "tui"])
+        expect(rows[0].surface).to_equal("gui")
+        expect(rows[0].status).to_equal("no_adapter")
+        expect(rows[1].status).to_equal("available")  # oracle: web has an adapter
+        expect(rows[2].status).to_equal("no_adapter")  # oracle: mobile has none
+        expect(rows[3].status).to_equal("available")  # oracle: tui has an adapter
+        step("Every surface reported available can really be rendered")
+        var s = setup_tui_and_web_session()
+        for row in rows:
+            if row.status == "available":
+                s = ui_access_session_attach_view(s, "probe-" + row.surface, row.surface).unwrap()
+                expect(ui_surface_render(s, "probe-" + row.surface).is_ok()).to_equal(true)

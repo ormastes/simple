@@ -4993,6 +4993,29 @@ pub extern "C" fn rt_string_free(value: RuntimeValue) -> i64 {
     1
 }
 
+/// Todo 1125: 1 when `value` -- asked right after the instruction that made
+/// it -- is a heap string no transient scope or session owns, so only the
+/// compiler's inserted `rt_string_release_fresh` can free it. A scope end
+/// may free a scope-owned string mid-block and its address be reused by a
+/// kept string, which a release-time check cannot tell apart. Twin of
+/// `rt_closure_unscoped`.
+#[no_mangle]
+pub extern "C" fn rt_string_unscoped(value: RuntimeValue) -> i64 {
+    let is_string = get_typed_ptr::<RuntimeString>(value, HeapObjectType::String).is_some();
+    i64::from(is_string && !transient_or_session_heap_live())
+}
+
+/// Todo 1125: the compiler's release of a string it proved dead; frees only
+/// when `unscoped` is the `rt_string_unscoped` answer 1 taken at the
+/// string's creation, then exactly as `rt_string_free`.
+#[no_mangle]
+pub extern "C" fn rt_string_release_fresh(value: RuntimeValue, unscoped: i64) -> i64 {
+    if unscoped != 1 {
+        return 0;
+    }
+    rt_string_free(value)
+}
+
 // ============================================================================
 // Tuple SFFI functions
 // ============================================================================
@@ -6896,6 +6919,32 @@ fn first_non_ascii(bytes: &[u8]) -> usize {
 /// The cached flag is sound because Simple strings are immutable and the flag is
 /// positive-only (set => proven ASCII, unset => unknown), so a missed cache costs
 /// a rescan, never a wrong answer.
+#[derive(Clone, Copy, Default)]
+struct StringCharCursor {
+    hdr: usize,
+    data: usize,
+    len: usize,
+    sig: u64,
+    char_index: usize,
+    byte_index: usize,
+}
+
+thread_local! {
+    static STRING_CHAR_CURSORS: std::cell::RefCell<([StringCharCursor; 4], usize)> =
+        std::cell::RefCell::new(([StringCharCursor::default(); 4], 0));
+}
+
+#[inline]
+fn string_cursor_sig(bytes: &[u8]) -> u64 {
+    let n = bytes.len();
+    ((bytes[0] as u64)
+        | ((bytes[n >> 1] as u64) << 8)
+        | ((bytes[n - 1] as u64) << 16)
+        | ((bytes[n >> 2] as u64) << 24)
+        | ((bytes[(n * 3) >> 2] as u64) << 32))
+        ^ ((n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
 #[no_mangle]
 pub extern "C" fn rt_string_char_code_at(string: RuntimeValue, index: i64) -> i64 {
     let len = rt_string_len(string);
@@ -6930,8 +6979,81 @@ pub extern "C" fn rt_string_char_code_at(string: RuntimeValue, index: i64) -> i6
             return bytes[idx] as i64;
         }
 
-        let s = String::from_utf8_lossy(bytes);
-        s.chars().nth(idx).map_or(0, |c| c as i64)
+        let hdr_addr = hdr as usize;
+        let data_addr = data as usize;
+        let mut byte_index = first_hi;
+        let mut char_index = first_hi;
+        let mut hit_slot: Option<usize> = None;
+        let sig = if hdr_addr != 0 { string_cursor_sig(bytes) } else { 0 };
+
+        if hdr_addr != 0 {
+            STRING_CHAR_CURSORS.with(|cell| {
+                let (slots, _) = &*cell.borrow();
+                for (slot_i, c) in slots.iter().enumerate() {
+                    if c.hdr == hdr_addr && c.data == data_addr && c.len == bytes.len() && c.sig == sig {
+                        hit_slot = Some(slot_i);
+                        if c.byte_index <= bytes.len() && idx >= c.char_index && c.char_index >= char_index {
+                            char_index = c.char_index;
+                            byte_index = c.byte_index;
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+
+        let save_cursor = |c_idx: usize, b_idx: usize| {
+            if hdr_addr != 0 {
+                STRING_CHAR_CURSORS.with(|cell| {
+                    let (slots, next) = &mut *cell.borrow_mut();
+                    let dst = hit_slot.unwrap_or_else(|| {
+                        let d = *next & 3;
+                        *next = next.wrapping_add(1);
+                        d
+                    });
+                    slots[dst] = StringCharCursor {
+                        hdr: hdr_addr,
+                        data: data_addr,
+                        len: bytes.len(),
+                        sig,
+                        char_index: c_idx,
+                        byte_index: b_idx,
+                    };
+                });
+            }
+        };
+
+        while byte_index < bytes.len() {
+            let (code, width) = if bytes[byte_index] < 0x80 {
+                (bytes[byte_index] as i64, 1usize)
+            } else {
+                let end = (byte_index + 4).min(bytes.len());
+                let window = &bytes[byte_index..end];
+                match std::str::from_utf8(window) {
+                    Ok(valid) => {
+                        let ch = valid.chars().next().unwrap();
+                        (ch as i64, ch.len_utf8())
+                    }
+                    Err(e) if e.valid_up_to() > 0 => {
+                        let valid = std::str::from_utf8_unchecked(&window[..e.valid_up_to()]);
+                        let ch = valid.chars().next().unwrap();
+                        (ch as i64, ch.len_utf8())
+                    }
+                    Err(e) => {
+                        let w = e.error_len().unwrap_or(window.len()).max(1);
+                        ('\u{FFFD}' as i64, w)
+                    }
+                }
+            };
+            if char_index == idx {
+                save_cursor(char_index, byte_index);
+                return code;
+            }
+            byte_index += width;
+            char_index += 1;
+        }
+        save_cursor(char_index, byte_index);
+        0
     }
 }
 
@@ -7266,8 +7388,14 @@ pub extern "C" fn rt_string_replace(
     let str_len = rt_string_len(string);
     let pat_len = rt_string_len(pattern);
     let rep_len = rt_string_len(replacement);
-    if str_len < 0 || pat_len < 0 || rep_len < 0 {
+    if str_len < 0 {
         return string;
+    }
+    if pat_len < 0 || rep_len < 0 {
+        // Todo 1125: a text receiver always gets a string of its own back
+        // (the seed JIT frees a confirmed `replace` result, so it must
+        // never be the receiver).
+        return rt_string_new(rt_string_data(string), str_len as u64);
     }
 
     let str_data = rt_string_data(string);
@@ -11983,6 +12111,29 @@ mod transient_scope_stale_entry_tests {
         assert_eq!(rt_string_free(survivor), 1);
     }
 
+    /// Todo 1125: a string a scope owned answers 0 at its creation, so the
+    /// compiler's release after the scope end frees nothing, not even a
+    /// kept string that took its address.
+    #[test]
+    fn string_made_in_a_scope_is_not_released_after_its_end() {
+        let text = "scope-owned-text-probe";
+        let free = rt_string_new(text.as_ptr(), text.len() as u64);
+        assert_eq!(rt_string_unscoped(free), 1);
+        assert!(rt_transient_array_scope_begin());
+        let scoped = rt_string_new(text.as_ptr(), text.len() as u64);
+        let owned = rt_string_unscoped(scoped);
+        assert_eq!(owned, 0, "the scope owns it and frees it at its end");
+        assert!(rt_transient_array_scope_end());
+        // Whatever now sits at the address (the allocator may reuse it), the
+        // creation-time answer refuses the release.
+        let kept = rt_string_new(text.as_ptr(), text.len() as u64);
+        assert_eq!(rt_string_release_fresh(kept, owned), 0);
+        assert_eq!(kept.heap_type(), Some(HeapObjectType::String), "kept string freed");
+        assert_eq!(rt_string_unscoped(RuntimeValue::from_int(3)), 0);
+        assert_eq!(rt_string_release_fresh(free, 1), 1);
+        assert_eq!(rt_string_free(kept), 1);
+    }
+
     #[test]
     fn cross_thread_free_address_reused_while_paused_survives_scope_end() {
         let text = "cross-thread-stale-probe";
@@ -12212,5 +12363,37 @@ mod rt_string_chars_tests {
 
         let idx_opt = rt_string_index_of(raw_str(b"a\xa9b"), mid_slice);
         assert_eq!(super::super::objects::rt_enum_payload(idx_opt).as_int(), 1);
+    }
+
+    #[test]
+    fn rt_string_char_code_at_cursor_handles_sequential_interleaved_and_backward_utf8() {
+        // ASCII prefix + 2-byte ('é' = 0xE9), 3-byte ('한' = 0xD55C), 4-byte ('😀' = 0x1F600)
+        let mut s_a = String::from("ab");
+        for _ in 0..400 {
+            s_a.push('é');
+            s_a.push('한');
+            s_a.push('😀');
+        }
+        let s_b = "pre-\u{00e9}-\u{d55c}-\u{1f600}-tail";
+        let rv_a = raw_str(s_a.as_bytes());
+        let rv_b = raw_str(s_b.as_bytes());
+
+        // Forward sequential scan interleaved with s_b tests 4-slot cursor hits and UTF-8 widths
+        let expected_a: Vec<i64> = s_a.chars().map(|c| c as i64).collect();
+        let expected_b: Vec<i64> = s_b.chars().map(|c| c as i64).collect();
+        for i in 0..expected_a.len() {
+            assert_eq!(rt_string_char_code_at(rv_a, i as i64), expected_a[i], "a[{i}]");
+            if i < expected_b.len() {
+                assert_eq!(rt_string_char_code_at(rv_b, i as i64), expected_b[i], "b[{i}]");
+            }
+        }
+        // Backward jump resets safely instead of returning forward-cached codepoint
+        assert_eq!(rt_string_char_code_at(rv_a, 2), 'é' as i64);
+        assert_eq!(rt_string_char_code_at(rv_a, 3), '한' as i64);
+        assert_eq!(rt_string_char_code_at(rv_a, 4), '😀' as i64);
+        assert_eq!(rt_string_char_code_at(rv_a, 0), 'a' as i64);
+        // Out-of-bounds indices return 0
+        assert_eq!(rt_string_char_code_at(rv_a, expected_a.len() as i64), 0);
+        assert_eq!(rt_string_char_code_at(rv_a, -1), 0);
     }
 }

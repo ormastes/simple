@@ -148,7 +148,7 @@ pub use collections::{
     rt_bytes_u8_at, rt_bytes_u8_set, rt_collection_set, rt_contains, rt_cstring_to_text, rt_hash_text, rt_for_iterable, rt_index_get, rt_get,
     rt_index_set, rt_len, rt_range, rt_range_inclusive, rt_slice, rt_slice_text_bytes, rt_string_char_at, rt_interp_cstr, rt_string_bytes,
     rt_string_chars, rt_string_lines, rt_string_byte_at, rt_string_char_code_at, rt_string_concat, rt_string_contains,
-    rt_string_data, rt_string_ends_with, rt_string_eq, rt_string_find, rt_string_free, rt_string_capitalize,
+    rt_string_data, rt_string_ends_with, rt_string_eq, rt_string_find, rt_string_free, rt_string_release_fresh, rt_string_unscoped, rt_string_capitalize,
     rt_string_char_count, rt_string_to_digit, rt_string_chomp, rt_string_index_of, rt_string_is_alnum, rt_string_is_alpha,
     rt_string_is_digit, rt_string_is_whitespace, rt_string_join, rt_string_len, rt_string_new, rt_string_new_literal,
     rt_string_remove_prefix, rt_string_remove_suffix, rt_string_repeat, rt_string_replace, rt_string_replace_first,
@@ -258,7 +258,7 @@ pub use hpcollections::{
 pub use objects::{
     declared_variant_discriminant, enum_display_name, hash_variant_discriminant, register_enum_display_name, register_enum_variants, rt_closure_boundary_facts, rt_closure_func_ptr, rt_closure_set_boundary_facts, rt_closure_get_capture, rt_closure_new, rt_closure_release, rt_closure_release_fresh, rt_closure_unscoped,
     rt_closure_retain, rt_closure_set_capture, closure_pin_stats,
-    rt_enum_check_discriminant, rt_enum_check_variant, rt_enum_discriminant, rt_enum_id, rt_enum_new, rt_enum_new_none, rt_enum_payload, rt_enum_box_free, rt_enum_release_fresh, rt_float_release_fresh, rt_is_none_variant, rt_enum_register_name, rt_enum_register_renderer, enum_renderer,
+    rt_enum_check_discriminant, rt_enum_check_variant, rt_enum_discriminant, rt_enum_id, rt_enum_new, rt_enum_new_none, rt_enum_payload, rt_enum_box_free, rt_enum_release_fresh, rt_float_release_fresh, rt_float_unscoped_token, rt_is_none_variant, rt_enum_register_name, rt_enum_register_renderer, enum_renderer,
     rt_try_is_absent,
     rt_option_map,
     rt_object_class_id, rt_object_field_count, rt_object_field_get, rt_object_field_set, rt_object_new, rt_is_some,

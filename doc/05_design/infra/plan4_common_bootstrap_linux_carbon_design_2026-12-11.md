@@ -229,3 +229,13 @@ When a batch of `N` pure-Simple commits (`N <= 8`) passes unit specs but fails a
    - Update row status (`closed` or narrow `open`/`blocked` addendum) in `todo_db.sdn`, then run `sh scripts/check/reseal-sdn-crc32.shs doc/08_tracking/todo/todo_db.sdn && sh scripts/check/check-sdn-crc32-sealed.shs`.
 4. **Daily Reconciliation (`REQ-P4L-016`):**
    - Re-run the 5-plan first-match precedence classifier across newly added/reopened `open` unreserved records daily and append `simple.plan4.daily-reconcile/v1` entries without dropping or double-assigning any ID.
+
+---
+
+## 5. Waves 1–5 Execution & Closure Receipt Ledger (2026-12-11)
+
+- **Baseline & Accounting (`76 = 26 TODO + 50 Bug`):** All `76` Plan 4 IDs remain uniquely accounted for with zero drops and zero double-assignments.
+- **Merged PR Chain on `release/1.0.0`:** `#15990` (Wave 1), `#15997` (Wave 2), `#15999` (Wave 4), `#16003` (Wave 3), plus Wave 5 PR.
+- **Closed (`8`):** `TODO 1142`, `parser_parity_if_expression_else_indent_2026-11-15`, `platform_module_shadowing_and_unknown_import_segv_2026-09-01`, `seed_array_literal_lambda_into_typed_fn_local_false_e1003_2026-12-10`, `seed_bound_closure_direct_call_not_checked_2026-12-10`, `seed_closure_alias_escapes_fn_signature_binding_2026-12-10`, `seed_named_fn_array_literal_result_false_e1003_2026-12-10`, `string_char_code_at_o_index_fallback_on_non_ascii_text_2026-08-28`.
+- **Source-Advanced (`5` open):** `TODO 1138`, `TODO 881`, `TODO 1129`, `TODO 324`, `specs_assert_against_nonexistent_product_paths_2026-08-10`.
+- **Retained Dispositions (`63` open):** Split between `runtime-held` Stage 2–7 Linux producer gates (pending full 64 GiB bootstrap build) and `cross-host` platform/daemon lanes (Windows, Vulkan/RenderDoc GPU, Docker daemon, SimpleOS, StarFive RV64); detailed ID list recorded in `plan4_common_bootstrap_linux_carbon_review_replan_2026-12-11.md` §5.

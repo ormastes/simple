@@ -442,6 +442,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_array_free", &[I64], &[]),
     // Unlike rt_array_free, this RETURNS i64 (1 = reclaimed, 0 = refused).
     RuntimeFuncSpec::new("rt_string_free", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_string_unscoped", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_string_release_fresh", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_byte_array_new", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_byte_array_new_len", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_bytes_to_text", &[I64], &[I64]),
@@ -829,6 +831,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_enum_box_free", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_release_fresh", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_float_release_fresh", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_float_unscoped_token", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_unwrap_or_self", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_option_float_bits", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_option_float_tag", &[I64], &[I64]),

@@ -762,13 +762,38 @@ cmd_status() {
 }
 
 cmd_list_active() {
-    claims_tsv | cut -f2 | sort -u | while read -r _b; do
-        [ -n "$_b" ] || continue
-        load_current "$_b"
-        [ "$C_STATE" = fixing ] || continue
-        _f=live; [ "$C_STALE" = 1 ] && _f=STALE
-        echo "$_b session=$C_SESSION since=$C_CLAIMED heartbeat=${C_HB:-$C_CLAIMED} $_f"
-    done
+    _now_epoch=$(to_epoch "$(now_iso)")
+    awk -v now_ep="$_now_epoch" -v max_age="$MAX_AGE_S" "$AWKLIB"'
+    /^bug_fix_claims \|/ { t = 1; next }
+    t && /^[A-Za-z_][A-Za-z0-9_]* [|]/ { t = 0 }
+    t && /^[ \t]*[^ \t#\r]/ {
+        s = $0; sub(/^[ \t]+/, "", s); sub(/\r$/, "", s)
+        for (i = 1; i <= 6; i++) {
+            p = index(s, ",")
+            if (p == 0) { f[i] = trim(s); s = "" }
+            else { f[i] = trim(substr(s, 1, p - 1)); s = substr(s, p + 1) }
+        }
+        bid = f[1]; if (bid == "") next
+        n = ++cnt[bid]
+        st[bid, n] = f[2]; se[bid, n] = f[3]; cl[bid, n] = f[4]; hb[bid, n] = f[5]
+        if (f[2] != "fixing" && f[4] > cut[bid]) cut[bid] = f[4]
+        ids[bid] = 1
+    }
+    END {
+        for (bid in ids) {
+            h = 0; c = cnt[bid]; ct = cut[bid]
+            for (i = 1; i <= c; i++)
+                if (st[bid, i] == "fixing" && cl[bid, i] > ct && (h == 0 || cl[bid, i] < cl[bid, h])) h = i
+            if (h == 0)
+                for (i = 1; i <= c; i++)
+                    if (h == 0 || cl[bid, i] >= cl[bid, h]) h = i
+            if (h > 0 && st[bid, h] == "fixing") {
+                last = (hb[bid, h] != "") ? hb[bid, h] : cl[bid, h]
+                fl = ((now_ep - epoch(last)) <= max_age) ? "live" : "STALE"
+                printf "%s session=%s since=%s heartbeat=%s %s\n", bid, se[bid, h], cl[bid, h], last, fl
+            }
+        }
+    }' "$DB" | LC_ALL=C sort
 }
 
 # fixing bugs in the main tables whose claim is missing, not fixing, or stale

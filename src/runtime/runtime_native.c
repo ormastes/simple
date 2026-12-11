@@ -5447,6 +5447,19 @@ int64_t rt_float_release_fresh(int64_t value) {
     return 1;
 }
 
+/* Todo 1124: the ownership token of a float box, taken right after the box
+ * is made: the value itself when it is a HeapFloat owned by no transient
+ * scope (scope id 0), else 0, which rt_float_release_fresh refuses. A scope
+ * end may free a scoped box mid-block and its address be reused, which a
+ * release-time check cannot tell apart. Twin of Rust's
+ * rt_float_unscoped_token. */
+int64_t rt_float_unscoped_token(int64_t value) {
+    if (!rt_core_is_heap(value)) return 0;
+    void* p = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    RtCoreFloat* f = core_float_slab_live(p) ? (RtCoreFloat*)p : rt_core_as_heap_float(value);
+    return f && f->transient_scope_id == 0 ? value : 0;
+}
+
 /* Detect a float (heap-boxed or legacy inline TAG_FLOAT). */
 int8_t rt_value_is_float(int64_t value) {
     return rt_core_is_float(value) ? 1 : 0;
@@ -6043,6 +6056,27 @@ static uint64_t rt_str_first_non_ascii(const uint8_t* data, uint64_t len) {
  * runtime_simd_dispatch.h now keeps them disjoint (count in bits [29:4], valid
  * at bit 30, ASCII memo at bit 3), but this fast path has no count to write.
  * See doc/08_tracking/bug/rt_text_slice_cp_index_quadratic_scv_prime_hang_2026-11-12.md. */
+typedef struct {
+    const RtCoreString* str;
+    const uint8_t* data;
+    uint64_t len;
+    uint64_t sig;
+    uint64_t char_index;
+    uint64_t byte_index;
+} RtStringCharCursor;
+
+static _Thread_local RtStringCharCursor rt_string_char_cursors[4];
+static _Thread_local uint32_t rt_string_char_cursor_next = 0;
+
+static inline uint64_t rt_string_cursor_sig(const uint8_t* data, uint64_t len) {
+    return (((uint64_t)data[0])
+        | ((uint64_t)data[len >> 1] << 8)
+        | ((uint64_t)data[len - 1] << 16)
+        | ((uint64_t)data[len >> 2] << 24)
+        | ((uint64_t)data[(len * 3) >> 2] << 32))
+        ^ (len * 0x9e3779b97f4a7c15ULL);
+}
+
 int64_t rt_string_char_code_at(int64_t string, int64_t index) {
     RtCoreString* s = rt_core_as_string_or_data(string);
     const uint8_t* data;
@@ -6058,11 +6092,10 @@ int64_t rt_string_char_code_at(int64_t string, int64_t index) {
         if (!data) return 0;
         len = strlen((const char*)data);
     }
-    if ((uint64_t)index >= len) {
+    if (len == 0 || (uint64_t)index >= len) {
         /* Byte length bounds the character count, so an index at or past it can
-         * only resolve inside a multi-byte string; let the walk decide (it
-         * returns 0 when the index is genuinely out of range). */
-        if (s && (s->reserved & SIMD_CACHE_FLAG_IS_ASCII)) return 0;
+         * never resolve even inside a multi-byte string. */
+        return 0;
     } else if (s && (s->reserved & SIMD_CACHE_FLAG_IS_ASCII)) {
         return data[index];
     } else {
@@ -6076,7 +6109,25 @@ int64_t rt_string_char_code_at(int64_t string, int64_t index) {
             /* `index` lies strictly inside the ASCII prefix. */
             return data[index];
         }
-        /* Multi-byte content at or before `index`: fall through to the walk. */
+        /* Skip the proven ASCII prefix before resuming from cursor or walking. */
+        byte_index = first_hi;
+        char_index = first_hi;
+    }
+    int hit_slot = -1;
+    uint64_t sig = 0;
+    if (s && data) {
+        sig = rt_string_cursor_sig(data, len);
+        for (int slot = 0; slot < 4; ++slot) {
+            const RtStringCharCursor* c = &rt_string_char_cursors[slot];
+            if (c->str == s && c->data == data && c->len == len && c->sig == sig) {
+                hit_slot = slot;
+                if (c->byte_index <= len && (uint64_t)index >= c->char_index && c->char_index >= char_index) {
+                    char_index = c->char_index;
+                    byte_index = c->byte_index;
+                }
+                break;
+            }
+        }
     }
     while (byte_index < len) {
         uint8_t b0 = data[byte_index];
@@ -6092,9 +6143,19 @@ int64_t rt_string_char_code_at(int64_t string, int64_t index) {
             width = 4;
             code = ((int64_t)(b0 & 7) << 18) | ((int64_t)(data[byte_index + 1] & 63) << 12) | ((int64_t)(data[byte_index + 2] & 63) << 6) | (data[byte_index + 3] & 63);
         }
-        if (char_index == (uint64_t)index) return code;
+        if (char_index == (uint64_t)index) {
+            if (s && data) {
+                int dst = (hit_slot >= 0) ? hit_slot : (int)(rt_string_char_cursor_next++ & 3U);
+                rt_string_char_cursors[dst] = (RtStringCharCursor){ s, data, len, sig, char_index, byte_index };
+            }
+            return code;
+        }
         byte_index += width;
         char_index += 1;
+    }
+    if (s && data) {
+        int dst = (hit_slot >= 0) ? hit_slot : (int)(rt_string_char_cursor_next++ & 3U);
+        rt_string_char_cursors[dst] = (RtStringCharCursor){ s, data, len, sig, char_index, byte_index };
     }
     return 0;
 }
@@ -11927,6 +11988,22 @@ int64_t rt_string_free(int64_t value) {
     if (!rt_core_unregister_string(s)) return 0;
     free(s);
     return 1;
+}
+
+/* Todo 1125: 1 when the string -- asked right after the instruction that made
+ * it -- is owned by no transient scope or session, so only the compiler's
+ * rt_string_release_fresh can free it. A scope end may free a scope-owned
+ * string mid-block and its address be reused, which a release-time check
+ * cannot tell apart. Twin of Rust's rt_string_unscoped. */
+int64_t rt_string_unscoped(int64_t value) {
+    RtCoreString* s = rt_core_as_string(value);
+    return s && (s->reserved & (RT_CORE_STRING_FLAG_TRANSIENT | RT_CORE_STRING_FLAG_SESSION)) == 0 ? 1 : 0;
+}
+
+/* Todo 1125: free a string the compiler proved dead only when its creation
+ * answered rt_string_unscoped 1; then exactly rt_string_free. */
+int64_t rt_string_release_fresh(int64_t value, int64_t unscoped) {
+    return unscoped == 1 ? rt_string_free(value) : 0;
 }
 
 /* ============================================================================
