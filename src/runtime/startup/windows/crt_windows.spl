@@ -39,8 +39,6 @@ extern fn HeapFree(heap: i64, flags: u32, allocation: i64) -> i32
 @abi("system")
 @unsafe(reason: "Windows kernel32.dll ExitProcess process termination ABI leaf", capabilities: [ffi])
 extern fn ExitProcess(exit_code: u32)
-@unsafe(reason: "existing Simple text owner copies a bounded UTF-8 byte range", capabilities: [ffi, raw_ptr])
-extern fn rt_string_new(bytes: i64, len: i64) -> text
 @unsafe(reason: "compiler-owned raw pointer word load", capabilities: [ffi, raw_ptr])
 extern fn spl_load_i64(base: i64, offset: i64) -> i64
 @unsafe(reason: "compiler-owned raw pointer word store", capabilities: [ffi, raw_ptr])
@@ -129,12 +127,54 @@ fn _spl_win_store_pointer(address: i64, value: i64):
 @export(C)
 pub fn spl_win_cstr_to_text_v1(cstr_ptr: i64) -> text:
     if cstr_ptr <= 0:
-        return unsafe(capabilities: [ffi, raw_ptr]): rt_string_new(0, 0)
+        return ""
     unsafe(capabilities: [ffi, raw_ptr]):
-        var length = 0
-        while spl_load_u8(cstr_ptr, length) != 0:
-            length = length + 1
-        rt_string_new(cstr_ptr, length)
+        var parts: [text] = []
+        var offset = 0
+        while true:
+            val b0 = spl_load_u8(cstr_ptr, offset)
+            if b0 == 0:
+                break
+            var codepoint = 0
+            var width = 0
+            if b0 < 128:
+                codepoint = b0
+                width = 1
+            elif b0 >= 194 and b0 <= 223:
+                val b1 = spl_load_u8(cstr_ptr, offset + 1)
+                if (b1 & 192) == 128:
+                    codepoint = ((b0 & 31) << 6) | (b1 & 63)
+                    width = 2
+            elif b0 >= 224 and b0 <= 239:
+                val b1 = spl_load_u8(cstr_ptr, offset + 1)
+                if (b1 & 192) == 128:
+                    val b2 = spl_load_u8(cstr_ptr, offset + 2)
+                    if (b2 & 192) == 128:
+                        val decoded = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+                        if decoded >= 2048 and (decoded < 55296 or decoded > 57343):
+                            codepoint = decoded
+                            width = 3
+            elif b0 >= 240 and b0 <= 244:
+                val b1 = spl_load_u8(cstr_ptr, offset + 1)
+                if (b1 & 192) == 128:
+                    val b2 = spl_load_u8(cstr_ptr, offset + 2)
+                    if (b2 & 192) == 128:
+                        val b3 = spl_load_u8(cstr_ptr, offset + 3)
+                        if (b3 & 192) == 128:
+                            val decoded = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+                            if decoded >= 65536 and decoded <= 1114111:
+                                codepoint = decoded
+                                width = 4
+            if width == 0:
+                parts.push(0xFFFD.to_char())
+                offset = offset + 1
+            else:
+                parts.push(codepoint.to_char())
+                offset = offset + width
+        if parts.len() == 0:
+            ""
+        else:
+            parts.join("")
 
 @unsafe(reason: "copy one Simple UTF-8 argument into a NUL-terminated process heap allocation", capabilities: [ffi, raw_ptr])
 fn _spl_win_copy_argument(value: text) -> i64:
