@@ -168,3 +168,42 @@ Closes the open TODO(owner) above at the loader level:
 - Fixed `ExactArtifactDynLib.load_exact_linux` in `src/lib/nogc_sync_mut/sffi/dynamic.spl` to unwrap `actual_sha256` explicitly when constructing `ExactArtifactDynLib`.
 - Extended `test/02_integration/lib/sffi/sffi_receipt_handle_binding_integration_spec.spl` to compile a live temporary Linux shared library (`rt_probe_add`), exercise `spl_dynlib_snapshot_linux` + Ed25519 `SignatureVerifiedExactArtifactDynLib.load_signed_linux` + `resolve_i64_checked` + `call_checked([300, 42]) == Ok(342)`, and verify `E-SFFI-004` mismatch rejection on both `ExactArtifactDynLib.load_exact_linux` and `load_expected_signed_linux`.
 - Verified on Linux ARM64 (`--mode=interpreter`): `sffi_receipt_handle_binding_spec.spl` (7/7), `sffi_receipt_handle_binding_integration_spec.spl` (3/3), and `sffi_admission_spec.spl` (13/13) PASS. Native CLI execution of `_spec.spl` remains awaiting Stage-4 CLI.
+
+## Update 2026-12-11 (Plan 3 P1 / TODO #913)
+
+- Added post-retire `E-SFFI-021` rejection checks on the bound signed handle in both `test/02_integration/lib/sffi/sffi_receipt_handle_binding_integration_spec.spl` and `test/04_smoke/sffi_receipt_binding_linux_e2e_probe.spl`: after `call_checked([300, 42]) == 342`, retire via `dynlib_lifetime_retire_v1(lib.generation_mapping().lifetime_identity)` and assert `lib.resolve_i64_checked("rt_probe_add", 2)` fails with `E-SFFI-021`.
+- Built and executed the native Linux E2E probe with Stage-3 `/home/yoon/dev/simple/bin/simple`:
+  - Shared library command:
+    ```sh
+    gcc -shared -fPIC -O2 -x c - -o /tmp/plan3_todo913/libprobe.so <<'EOF'
+    #include <stdint.h>
+    int64_t rt_probe_add(int64_t a, int64_t b) { return a + b; }
+    EOF
+    ```
+  - Native build command (from `/tmp/wt-plan3-todo913`):
+    ```sh
+    SIMPLE_LIB=/tmp/wt-plan3-todo913/src /home/yoon/dev/simple/bin/simple native-build --source /tmp/wt-plan3-todo913/src/lib test/04_smoke/sffi_receipt_binding_linux_e2e_probe.spl -o /tmp/plan3_todo913/sffi_e2e_probe
+    ```
+    Output: `[native-build] Artifact published: /tmp/plan3_todo913/sffi_e2e_probe` (exit 0; 84 modules, 76 objects).
+  - Execution command:
+    ```sh
+    /tmp/plan3_todo913/sffi_e2e_probe --so-path=/tmp/plan3_todo913/libprobe.so
+    ```
+    Stdout: `SFFI_RECEIPT_BINDING_LINUX_E2E: failures=0` (exit code `0`).
+  - SHA-256 digests (`sha256sum`):
+    - `/tmp/plan3_todo913/libprobe.so`: `fef1050a4c7fa78789c4eac805857cbb45aecd7f79ba1e20f4c06e609b5577bd`
+    - `/tmp/plan3_todo913/sffi_e2e_probe`: `c6fc6df5765476ed83707286ff860f5f8444439ea2268cc0822a14946b50bd40`
+    - `/home/yoon/dev/simple/bin/release/aarch64-unknown-linux-gnu/simple-runtime`: `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`
+- Ran diagnostic seed interpreter tests:
+  ```sh
+  SIMPLE_LIB=/tmp/wt-plan3-todo913/src /home/yoon/dev/simple/bin/local/simple test --mode=interpreter \
+    test/01_unit/lib/ffi/sffi_receipt_handle_binding_spec.spl \
+    test/02_integration/lib/sffi/sffi_receipt_handle_binding_integration_spec.spl \
+    test/03_system/acceptance/sffi_receipt_handle_binding_spec.spl \
+    test/01_unit/lib/ffi/sffi_admission_spec.spl
+  ```
+  - `test/01_unit/lib/ffi/sffi_receipt_handle_binding_spec.spl`: 7 total, 7 passed, 0 failed (`PASS`)
+  - `test/02_integration/lib/sffi/sffi_receipt_handle_binding_integration_spec.spl`: 3 total, 3 passed, 0 failed (`PASS`)
+  - `test/03_system/acceptance/sffi_receipt_handle_binding_spec.spl`: 2 total, 2 passed, 0 failed (`PASS`)
+  - `test/01_unit/lib/ffi/sffi_admission_spec.spl`: 13 total, 13 passed, 0 failed (`PASS`)
+- Note: Stage-4 `simple test` CLI execution of `_spec.spl` still awaits `#508/#882`; native verification here rests on the Stage-3 compiled Linux E2E probe (`sffi_e2e_probe`) and the four diagnostic seed interpreter specs.
