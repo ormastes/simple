@@ -451,3 +451,24 @@ fn bound_lambda_checks_named_and_open_arguments() {
     }
     parse_and_lower(&format!("{prefix}    val r = h(x: 3.0)\n    0\n")).expect("matching named argument");
 }
+
+#[test]
+fn mixed_array_results_do_not_acquire_the_first_elements_signature() {
+    let apply = "fn apply(g: fn(f64) -> [f64]) -> f64:\n    g(2.0)[0]\n";
+    for main in [
+        "val h = \\x: [1.0, nil]\n    val r = apply(h)",
+        "val r = apply(\\x: [x, nil])",
+        "val h = \\x: [1.0, \"a\"]\n    var g: fn(f64) -> [f64] = \\x: [x]\n    g = h",
+        "val g: fn(f64) -> [f64] = \\x: [1.0, \"a\"]",
+    ] {
+        assert!(lower_err(&format!("{apply}\nfn main() -> i64:\n    {main}\n    0\n")).contains("E1003"));
+    }
+    for body in ["[x, \"a\"]", "val a = [x, \"a\"]\n    a"] {
+        let src = format!("fn mk(x: f64):\n    {body}\nfn main() -> i64:\n    val g: fn(f64) -> [f64] = mk\n    0\n");
+        assert!(lower_err(&src).contains("E1003"));
+    }
+    let nested = "fn apply(g: fn(f64) -> [[f64]]) -> f64:\n    g(2.0)[0][0]\nfn main() -> i64:\n    val r = apply(\\x: [[1.0, \"a\"]])\n    0\n";
+    assert!(lower_err(nested).contains("E1003"));
+    let alias = "fn mk(x: f64):\n    \"a\"\nfn main() -> i64:\n    val f = mk\n    val g: fn(f64) -> f64 = f\n    0\n";
+    assert!(lower_err(alias).contains("E1003"));
+}

@@ -112,6 +112,16 @@ impl Lowerer {
                 size: Some(exprs.len()),
             });
 
+            if hir_exprs.iter().any(|item| {
+                self.fn_position_is_open(item.ty)
+                    || item.ty == TypeId::NIL
+                    || item.ty == TypeId::VOID
+                    || self.unproven_array_literals.contains(&item.ty)
+                    || (item.ty != elem_ty && !self.literal_result_fits(elem_ty, item.ty))
+            }) {
+                self.unproven_array_literals.insert(arr_ty);
+            }
+
             Ok(HirExpr {
                 kind: HirExprKind::Array(hir_exprs),
                 ty: arr_ty,

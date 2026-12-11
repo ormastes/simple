@@ -402,13 +402,14 @@ impl Lowerer {
             return Ok(());
         }
         Err(LowerError::Unsupported(format!(
-            "{prefix} `{symbol}`, whose body does not return `{}` on every value path; a function value keeps one signature",
+            "{prefix} `{symbol}`, whose body does not return `{}` on every value path; annotate the function result to establish its type",
             self.signature_type_name(slot),
         )))
     }
 
     fn proven_path_fits(&self, slot: TypeId, ty: TypeId, literal: Option<LiteralRange>) -> bool {
-        if matches!(ty, TypeId::ANY | TypeId::NIL | TypeId::VOID)
+        if self.unproven_array_literals.contains(&ty)
+            || matches!(ty, TypeId::ANY | TypeId::NIL | TypeId::VOID)
             || self.suffix_guessed_return_types.contains(&ty)
             || matches!(self.module.types.get(ty), None | Some(HirType::Any | HirType::Nil))
         {
@@ -594,10 +595,35 @@ impl Lowerer {
                 return false;
             }
         }
-        match self.open_fn_results(slot_ty, value_ty) {
-            Some((s, v)) => self.fn_types_equal(s, v) || self.unify_fn_types(s, v).is_some(),
-            None => false,
+        ps.iter().zip(pv.iter()).all(|(&s, &v)| self.fn_positions_unify(s, v))
+    }
+
+    /// A nonuniform literal must be checked even when its inferred type
+    /// (taken from element zero) appears to match the expected signature.
+    pub(crate) fn reject_unproven_array_result(
+        &mut self,
+        slot: TypeId,
+        actual: TypeId,
+        value: &HirExpr,
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        let (Some(HirType::Function { ret: wanted, .. }), Some(HirType::Function { ret, .. })) =
+            (self.module.types.get(slot), self.module.types.get(actual))
+        else {
+            return Ok(());
+        };
+        if !self.unproven_array_literals.contains(ret)
+            || !matches!(self.module.types.get(*wanted), Some(HirType::Array { element, .. }) if !self.fn_position_is_open(*element))
+        {
+            return Ok(());
         }
+        if self.array_elem_proof(value, ctx).is_some_and(|proof| self.closure_open_array_result_fits(slot, actual, &proof)) {
+            return Ok(());
+        }
+        Err(LowerError::Unsupported(format!(
+            "{} type mismatch: not every element of the returned array fits `{}`",
+            crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG, self.signature_type_name(slot)
+        )))
     }
 
     /// The element proof of a lambda whose body is exactly an array literal
@@ -626,7 +652,8 @@ impl Lowerer {
                     }
                 }
                 let ty = item.ty;
-                let open = matches!(ty, TypeId::ANY | TypeId::NIL | TypeId::VOID)
+                let open = self.unproven_array_literals.contains(&ty)
+                    || matches!(ty, TypeId::ANY | TypeId::NIL | TypeId::VOID)
                     || self.suffix_guessed_return_types.contains(&ty)
                     || matches!(self.module.types.get(ty), None | Some(HirType::Any | HirType::Nil));
                 (!open).then_some(ArrayElemProof::Typed(ty))
@@ -752,20 +779,7 @@ impl Lowerer {
                 } else {
                     (slot_ty, value_ty)
                 };
-                // The inferred array type can come from its first element. Check
-                // the literal's individual elements before accepting that type.
-                if matches!(self.module.types.get(slot_ret), Some(HirType::Array { .. })) {
-                    if let Some(proof) = self.array_elem_proof(arg, ctx).filter(|items| !items.is_empty()) {
-                        if !self.closure_open_array_result_fits(slot_ty, value_ty, &proof) {
-                            return Err(LowerError::Unsupported(format!(
-                                "{} type mismatch: array elements returned by argument {} of `{callee_name}` do not fit `{}`",
-                                crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
-                                i + 1,
-                                self.signature_type_name(slot_ret),
-                            )));
-                        }
-                    }
-                }
+                self.reject_unproven_array_result(slot_ty, value_ty, arg, ctx)?;
                 let fits = self.fn_types_equal(slot_cmp, value_cmp) || self.unify_fn_types(slot_cmp, value_cmp).is_some();
                 if fits {
                     if let (Some(symbol), false) = (unannotated, slot_ret == TypeId::VOID) {
@@ -1343,7 +1357,7 @@ impl Lowerer {
             // A callee declared after this call is typed by its result here.
             let callee_ty = self.global_fn_value_type(&func_hir).unwrap_or(func_hir.ty);
             self.check_fn_value_call_args(callee_ty, args, &args_hir, callee_name, ctx)?;
-            if let Some((origin, own_ty, bound_ty)) = bound_closure_call {
+            if let Some((origin, own_ty, bound_ty)) = bound_closure_call.filter(|(_, own, bound)| own != bound) {
                 if args.iter().any(|arg| arg.name.is_some()) {
                     let names = ctx.fn_local_param_names.get(&origin).cloned().ok_or_else(|| {
                         LowerError::Unsupported(format!(

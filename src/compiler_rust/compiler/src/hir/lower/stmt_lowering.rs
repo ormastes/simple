@@ -1092,8 +1092,7 @@ impl Lowerer {
                     // Type annotation on the pattern (var x: T = v)
                     self.resolve_type(pt)?
                 } else if let Some(ref v) = value {
-                    // Infer from value
-                    v.ty
+                    self.global_fn_value_type(v).unwrap_or(v.ty)
                 } else if self.lenient_types {
                     TypeId::ANY
                 } else {
@@ -1286,7 +1285,7 @@ impl Lowerer {
                 ctx.bind_local_unit_facts(&name, unit_kind, type_name, lambda_sig);
                 let local_index = ctx.add_local(name, ty, let_stmt.mutability);
                 if has_explicit_type && matches!(self.module.types.get(ty), Some(HirType::Function { .. })) {
-                    if let Some(init @ HirExpr { kind: HirExprKind::Global(_), .. }) = value.as_ref() {
+                    if let Some(init) = value.as_ref() {
                         let target = HirExpr { ty, kind: HirExprKind::Local(local_index) };
                         self.reject_scalar_into_function_local(&target, init, ctx)?;
                     }
@@ -4712,6 +4711,7 @@ impl Lowerer {
             let closure_sig = self.lambda_closure_signature(value, ctx);
             let value_ty = closure_sig.or(global_ty).unwrap_or(value.ty);
             let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
+            self.reject_unproven_array_result(slot_ty, value_ty, value, ctx)?;
             self.reject_closure_early_return_mismatch(slot_ty, value, &format!("`{name}`"), ctx)?;
             if self.fn_types_equal(slot_ty, value_ty) {
                 return Ok(());

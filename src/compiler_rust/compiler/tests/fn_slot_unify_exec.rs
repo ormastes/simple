@@ -90,7 +90,7 @@ fn reviewed_garbage_shapes_are_type_errors() {
         assert_type_mismatch(&format!("{mk}\n{G}"));
     }
     const APPLY2: &str = "fn apply(g: fn(f64) -> [f64], x: f64) -> f64:\n    g(x)[0] + g(x)[1]\n";
-    for lambda in ["\\x: [x, \"a\"]", "\\x: [x / 2, x > 1.0]", "\\x: [x, nil]"] {
+    for lambda in ["\\x: [1.0, nil]", "\\x: [1.0, \"a\"]", "\\x: [x, \"a\"]", "\\x: [x / 2, x > 1.0]", "\\x: [x, nil]"] {
         assert_type_mismatch(&format!("{APPLY2}\nfn main() -> i64:\n    val h = {lambda}\n    val r = apply(h, 2.5)\n    0\n"));
     }
     assert_type_mismatch(

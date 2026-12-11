@@ -591,7 +591,7 @@ impl Lowerer {
             && self.fn_positions_unify(*ra, *rb)
     }
 
-    fn fn_positions_unify(&self, x: TypeId, y: TypeId) -> bool {
+    pub(super) fn fn_positions_unify(&self, x: TypeId, y: TypeId) -> bool {
         if self.fn_position_is_open(x) || self.fn_position_is_open(y) {
             return true;
         }
@@ -735,6 +735,9 @@ impl Lowerer {
     pub(crate) fn lambda_early_return_fits(&self, slot_ret: TypeId, ret_ty: TypeId) -> bool {
         if slot_ret == TypeId::VOID || self.fn_position_is_open(slot_ret) || self.fn_position_is_open(ret_ty) {
             return true;
+        }
+        if self.unproven_array_literals.contains(&ret_ty) {
+            return false;
         }
         if self.literal_result_fits(slot_ret, ret_ty) {
             return true;
