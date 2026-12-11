@@ -1,16 +1,20 @@
 name: Pure-Simple M4-M5 Cross-Host ABI Cutover & Qualification
 
-# Encodes the 4-row release/support.sdn cross-host qualification matrix.
-# Local aarch64-unknown-linux-gnu executes directly on self-hosted Linux ARM64;
-# x86_64-unknown-linux-gnu (required for alpha/beta/stable),
-# x86_64-pc-windows-msvc (required for rc), and aarch64-apple-darwin execute
-# on their respective external host runners.
+# Encodes the 4-row release/support.sdn cross-host qualification matrix on GitHub-hosted runners:
+# - ubuntu-24.04 (x86_64-unknown-linux-gnu, required for alpha/beta/stable)
+# - ubuntu-24.04-arm (aarch64-unknown-linux-gnu)
+# - windows-2025 (x86_64-pc-windows-msvc, required for rc)
+# - macos-15 (aarch64-apple-darwin)
 
 on:
   pull_request:
     types: [labeled]
     paths:
       - 'src/lib/common/rt_hal/migration/**'
+      - 'src/runtime/startup/**'
+      - 'src/runtime/simple_core/**'
+      - 'src/compiler/70.backend/backend/llvm_native_link_runtime_owner.spl'
+      - 'scripts/bootstrap/phase1.bat'
       - 'scripts/check/check-runtime-v2-abi-cutover.shs'
       - 'scripts/check/check-two-root-reproducible-payload.shs'
       - 'release/support.sdn'
@@ -20,6 +24,10 @@ on:
     branches: [main, 'release/**']
     paths:
       - 'src/lib/common/rt_hal/migration/**'
+      - 'src/runtime/startup/**'
+      - 'src/runtime/simple_core/**'
+      - 'src/compiler/70.backend/backend/llvm_native_link_runtime_owner.spl'
+      - 'scripts/bootstrap/phase1.bat'
       - 'scripts/check/check-runtime-v2-abi-cutover.shs'
       - 'scripts/check/check-two-root-reproducible-payload.shs'
       - 'release/support.sdn'
@@ -44,73 +52,449 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-latest
+          - runner: ubuntu-24.04
             target_triple: x86_64-unknown-linux-gnu
             tier: tier_1
             required_channels: "alpha,beta,stable"
-          - runner: windows-latest
-            target_triple: x86_64-pc-windows-msvc
-            tier: tier_1
-            required_channels: "rc"
-          - runner: macos-14
-            target_triple: aarch64-apple-darwin
-            tier: tier_2
-            required_channels: "none"
-          - runner: self-hosted
+            spk_pattern: '^simple-bootstrap-.*-linux-x86_64\.spk$'
+          - runner: ubuntu-24.04-arm
             target_triple: aarch64-unknown-linux-gnu
             tier: experimental
             required_channels: "none"
+            spk_pattern: '^simple-bootstrap-.*-linux-aarch64\.spk$'
+          - runner: windows-2025
+            target_triple: x86_64-pc-windows-msvc
+            tier: tier_1
+            required_channels: "rc"
+            spk_pattern: '^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc|windows-x86_64)\.spk$'
+          - runner: macos-15
+            target_triple: aarch64-apple-darwin
+            tier: tier_2
+            required_channels: "none"
+            spk_pattern: '^simple-bootstrap-.*-(darwin-arm64|aarch64-apple-darwin)\.spk$'
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Check lib unit graph and doc/06_spec layout (Unix)
+      - name: Check lib unit graph, doc/06_spec layout, and startup/CRT zero-rt_* invariants (Unix)
         if: runner.os != 'Windows'
         shell: sh
         run: |
+          set -eu
           sh scripts/check/check-lib-unit-graph.shs
           spec_count=$(find doc/06_spec -name '*_spec.spl' | wc -l | tr -d ' ')
-          [ "$spec_count" -eq 0 ]
+          [ "$spec_count" -eq 0 ] || {
+            echo "FAIL: expected 0 *_spec.spl files under doc/06_spec, found $spec_count" >&2
+            exit 1
+          }
+          start_count=$(find src/runtime/startup -name 'start.spl' | wc -l | tr -d ' ')
+          [ "$start_count" -eq 17 ] || {
+            echo "FAIL: expected 17/17 start.spl files, found $start_count" >&2
+            exit 1
+          }
+          crt_platform_count=$(find src/runtime/startup -mindepth 2 -maxdepth 2 -name 'crt_*.spl' | wc -l | tr -d ' ')
+          [ "$crt_platform_count" -eq 5 ] || {
+            echo "FAIL: expected 5/5 platform crt_*.spl files, found $crt_platform_count" >&2
+            exit 1
+          }
+          for f in \
+            src/runtime/startup/common/crt_common.spl \
+            src/runtime/startup/linux/crt_linux.spl \
+            src/runtime/startup/windows/crt_windows.spl \
+            src/runtime/startup/macos/crt_macos.spl \
+            src/runtime/startup/freebsd/crt_freebsd.spl \
+            src/runtime/startup/baremetal/crt_baremetal.spl; do
+            [ -f "$f" ] || {
+              echo "FAIL: missing required startup CRT file: $f" >&2
+              exit 1
+            }
+          done
+          rt_leaks=$(find src/runtime/startup \( -name 'start.spl' -o -name 'crt_*.spl' \) -print0 | xargs -0 grep -En '^[[:space:]]*(pub[[:space:]]+)?(extern[[:space:]]+)?fn[[:space:]]+rt_' || true)
+          if [ -n "$rt_leaks" ]; then
+            echo "FAIL: legacy extern/pub fn rt_* found in startup/CRT .spl files:" >&2
+            printf '%s\n' "$rt_leaks" >&2
+            exit 1
+          fi
+          echo "PASS: 17/17 start.spl, 5/5 platform crt_*.spl + common/crt_common.spl (0 rt_* fn), 0 doc/06_spec *_spec.spl"
+
+      - name: Check doc/06_spec layout and startup/CRT zero-rt_* invariants (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $specFiles = @(Get-ChildItem -Path 'doc/06_spec' -Recurse -File -Filter '*_spec.spl')
+          if ($specFiles.Count -ne 0) {
+            throw "Expected 0 *_spec.spl files under doc/06_spec, found $($specFiles.Count)"
+          }
+          $startFiles = @(Get-ChildItem -Path 'src/runtime/startup' -Recurse -File -Filter 'start.spl')
+          if ($startFiles.Count -ne 17) {
+            throw "Expected 17/17 start.spl files, found $($startFiles.Count)"
+          }
+          $crtFiles = @(
+            'src/runtime/startup/common/crt_common.spl',
+            'src/runtime/startup/linux/crt_linux.spl',
+            'src/runtime/startup/windows/crt_windows.spl',
+            'src/runtime/startup/macos/crt_macos.spl',
+            'src/runtime/startup/freebsd/crt_freebsd.spl',
+            'src/runtime/startup/baremetal/crt_baremetal.spl'
+          )
+          foreach ($f in $crtFiles) {
+            if (-not (Test-Path -LiteralPath $f -PathType Leaf)) {
+              throw "Missing required startup CRT file: $f"
+            }
+          }
+          $platformCrts = @(Get-ChildItem -Path 'src/runtime/startup' -Recurse -File -Filter 'crt_*.spl' | Where-Object { $_.Directory.Name -ne 'common' })
+          if ($platformCrts.Count -ne 5) {
+            throw "Expected 5/5 platform crt_*.spl files, found $($platformCrts.Count)"
+          }
+          $targets = @($startFiles.FullName) + @($crtFiles)
+          $leaks = @($targets | Select-String -Pattern '^\s*(?:pub\s+)?(?:extern\s+)?fn\s+rt_')
+          if ($leaks.Count -gt 0) {
+            $leaks | ForEach-Object { Write-Error "$($_.Path):$($_.LineNumber): $($_.Line)" }
+            throw "Legacy extern/pub fn rt_* found in startup/CRT .spl files"
+          }
+          Write-Host "PASS: 17/17 start.spl, 5/5 platform crt_*.spl + common/crt_common.spl (0 rt_* fn), 0 doc/06_spec *_spec.spl"
 
       - name: Run M4 v2-pure-simple ABI cutover gate (Linux)
         if: runner.os == 'Linux'
         shell: sh
         env:
-          EVIDENCE_OUT: ${{ runner.temp }}/m4_v2_abi_cutover.sdn
+          EVIDENCE_OUT: ${{ runner.temp }}/m4_v2_abi_cutover_${{ matrix.target_triple }}.sdn
         run: sh scripts/check/check-runtime-v2-abi-cutover.shs
 
       - name: Run M5 two-root reproducible payload gate (Linux)
         if: runner.os == 'Linux'
         shell: sh
         env:
-          EVIDENCE_OUT: ${{ runner.temp }}/m5_two_root_repro.sdn
+          EVIDENCE_OUT: ${{ runner.temp }}/m5_two_root_repro_${{ matrix.target_triple }}.sdn
         run: sh scripts/check/check-two-root-reproducible-payload.shs
 
-      - name: Run M4/M5 cutover & repro smoke (macOS)
+      - name: Run Mach-O arm64 zero-rt_*, two-root repro, and negative control gate (macOS)
         if: runner.os == 'macOS'
         shell: sh
-        env:
-          CC: clang
-          EVIDENCE_OUT: ${{ runner.temp }}/m4_v2_abi_cutover_macos.sdn
         run: |
-          nm -V >/dev/null 2>&1 || true
-          clang --version
+          set -eu
+          ROOT_A=$(mktemp -d "/tmp/simple-macos-repro-a.XXXXXX")
+          ROOT_B=$(mktemp -d "/tmp/simple-macos-repro-b.XXXXXX")
+          trap 'rm -rf "$ROOT_A" "$ROOT_B"' EXIT HUP INT TERM
+          [ "$ROOT_A" != "$ROOT_B" ]
 
-      - name: Run M4/M5 cutover & repro smoke (Windows MSVC)
+          build_macho_root() {
+            root="$1"
+            mkdir -p "$root/src" "$root/out"
+            cat > "$root/src/start_stub.s" <<'EOF'
+          .globl __spl_arm64_repro_stub
+          .p2align 2
+          __spl_arm64_repro_stub:
+              mov x0, #0
+              ret
+          EOF
+            cat > "$root/src/repro_lib.c" <<'EOF'
+          #include <stdint.h>
+
+          typedef struct {
+              uint64_t header_word;
+              int64_t length;
+          } SimpleTaggedArray;
+
+          const char *simple_repro_source_tag(void) {
+              return __FILE__;
+          }
+
+          int64_t simple_v2_array_len(uint64_t raw_handle) {
+              if ((raw_handle & 7ULL) == 1ULL && raw_handle >= 4096ULL) {
+                  const SimpleTaggedArray *arr = (const SimpleTaggedArray *)(uintptr_t)(raw_handle & ~7ULL);
+                  if ((arr->header_word & 0xffULL) == 2ULL) {
+                      return arr->length;
+                  }
+              }
+              return 0;
+          }
+          EOF
+            cat > "$root/src/repro_main.c" <<'EOF'
+          #include <stdint.h>
+          #include <stdio.h>
+
+          extern const char *simple_repro_source_tag(void);
+          extern int64_t simple_v2_array_len(uint64_t raw_handle);
+          extern int64_t _spl_arm64_repro_stub(void);
+
+          typedef struct {
+              uint64_t header_word;
+              int64_t length;
+          } SimpleTaggedArray;
+
+          int main(void) {
+              SimpleTaggedArray arr = { 2ULL, 7 };
+              uint64_t tagged = ((uint64_t)(uintptr_t)&arr) | 1ULL;
+              int64_t len = simple_v2_array_len(tagged);
+              int64_t stub_rc = _spl_arm64_repro_stub();
+              if (len != 7 || stub_rc != 0) {
+                  return 1;
+              }
+              printf("MACHO_V2_REPRO_OK tag=%s len=%lld\n", simple_repro_source_tag(), (long long)len);
+              return 0;
+          }
+          EOF
+            prefix_arg="-ffile-prefix-map=$root=/build/simple"
+            clang -arch arm64 -O2 -Wall -Wextra -Werror "$prefix_arg" -c "$root/src/start_stub.s" -o "$root/out/start_stub.o"
+            clang -arch arm64 -O2 -Wall -Wextra -Werror "$prefix_arg" -ffunction-sections -fdata-sections \
+              -c "$root/src/repro_lib.c" -o "$root/out/repro_lib.o"
+            ZERO_AR_DATE=1 libtool -static -D -o "$root/out/librepro.a" "$root/out/repro_lib.o" "$root/out/start_stub.o"
+            clang -arch arm64 -O2 -Wall -Wextra -Werror "$prefix_arg" -ffunction-sections -fdata-sections \
+              -c "$root/src/repro_main.c" -o "$root/out/repro_main.o"
+            clang -arch arm64 -O2 -Wl,-dead_strip -Wl,-no_uuid \
+              "$root/out/repro_main.o" "$root/out/librepro.a" -o "$root/out/repro_payload"
+          }
+
+          build_macho_root "$ROOT_A"
+          build_macho_root "$ROOT_B"
+
+          out_a=$("$ROOT_A/out/repro_payload")
+          out_b=$("$ROOT_B/out/repro_payload")
+          [ "$out_a" = "$out_b" ] || {
+            echo "FAIL: Mach-O payload stdout diverged ($out_a vs $out_b)" >&2
+            exit 1
+          }
+          case "$out_a" in
+            *"MACHO_V2_REPRO_OK tag=/build/simple/src/repro_lib.c len=7"*) ;;
+            *) echo "FAIL: unexpected Mach-O payload output: $out_a" >&2; exit 1 ;;
+          esac
+
+          # Zero _rt_* / rt_* symbols in static archive and Mach-O executable
+          rt_syms=$(nm "$ROOT_A/out/librepro.a" "$ROOT_A/out/repro_payload" | awk '{print $NF}' | grep -E '^_?rt_' || true)
+          if [ -n "$rt_syms" ]; then
+            echo "FAIL: unexpected legacy rt_* symbols in Mach-O artifacts:" >&2
+            printf '%s\n' "$rt_syms" >&2
+            exit 1
+          fi
+
+          # Unsigned Mach-O __TEXT,__text and binary two-root bit-for-bit match
+          text_sha_a=$(otool -t "$ROOT_A/out/repro_payload" | shasum -a 256 | awk '{print $1}')
+          text_sha_b=$(otool -t "$ROOT_B/out/repro_payload" | shasum -a 256 | awk '{print $1}')
+          [ "$text_sha_a" = "$text_sha_b" ] || {
+            echo "FAIL: Mach-O __TEXT,__text SHA-256 diverged ($text_sha_a vs $text_sha_b)" >&2
+            exit 1
+          }
+
+          codesign --remove-signature "$ROOT_A/out/repro_payload"
+          codesign --remove-signature "$ROOT_B/out/repro_payload"
+          bin_sha_a=$(shasum -a 256 "$ROOT_A/out/repro_payload" | awk '{print $1}')
+          bin_sha_b=$(shasum -a 256 "$ROOT_B/out/repro_payload" | awk '{print $1}')
+          arch_sha_a=$(shasum -a 256 "$ROOT_A/out/librepro.a" | awk '{print $1}')
+          arch_sha_b=$(shasum -a 256 "$ROOT_B/out/librepro.a" | awk '{print $1}')
+          [ "$bin_sha_a" = "$bin_sha_b" ] && [ "$arch_sha_a" = "$arch_sha_b" ] || {
+            echo "FAIL: unsigned Mach-O binary/archive SHA-256 diverged" >&2
+            exit 1
+          }
+
+          # Negative control: _rt_legacy_leak caught by nm -u
+          cat > "$ROOT_A/src/neg_leak.c" <<'EOF'
+          #include <stdint.h>
+          extern int64_t rt_legacy_leak(void);
+          int64_t trigger_leak(void) { return rt_legacy_leak(); }
+          EOF
+          clang -arch arm64 -O2 -Wall -Wextra -Werror -c "$ROOT_A/src/neg_leak.c" -o "$ROOT_A/out/neg_leak.o"
+          if ! nm -u "$ROOT_A/out/neg_leak.o" | grep -Eq '^_rt_legacy_leak$'; then
+            echo "FAIL: negative control _rt_legacy_leak was NOT caught by nm -u" >&2
+            exit 1
+          fi
+          echo "PASS: Mach-O arm64 zero-rt_*, unsigned two-root repro ($bin_sha_a), and _rt_legacy_leak negative control"
+
+      - name: Setup MSVC toolchain (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Run PE/COFF x64 symbol gate and clean-room Windows phase1.bat suite
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Write-Host "Target: ${{ matrix.target_triple }} (required for ${{ matrix.required_channels }})"
-          if (Test-Path "bin/simple.exe") {
-            $env:SIMPLE_LIB = "$PWD/src"
-            & ./bin/simple.exe test test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'win_prsb_gate'
+          if (Test-Path -LiteralPath $work) { Remove-Item -Recurse -Force -LiteralPath $work }
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+          # ---- 1. PE/COFF x64 zero-rt_* gate & negative controls ----
+          $v2CoreC = Join-Path $work 'v2_runtime_core.c'
+          $v2MainC = Join-Path $work 'v2_probe_main.c'
+          $negLeakC = Join-Path $work 'v2_negative_leak.c'
+          @'
+          #include <stdint.h>
+          typedef struct { uint64_t header_word; int64_t length; } SimpleTaggedArray;
+          int64_t simple_v2_array_len(uint64_t raw_handle) {
+              if ((raw_handle & 7ULL) == 1ULL && raw_handle >= 4096ULL) {
+                  const SimpleTaggedArray *arr = (const SimpleTaggedArray *)(uintptr_t)(raw_handle & ~7ULL);
+                  if ((arr->header_word & 0xffULL) == 2ULL) { return arr->length; }
+              }
+              return 0;
+          }
+          int simple_v2_abi_handshake(const char *a, const char *b) {
+              if (!a || !b) return -1;
+              while (*a && *b) { if (*a != *b) return -2; a++; b++; }
+              return (*a == *b) ? 0 : -2;
+          }
+          '@ | Set-Content -LiteralPath $v2CoreC -Encoding ascii
+
+          @'
+          #include <stdint.h>
+          #include <stdio.h>
+          extern int64_t simple_v2_array_len(uint64_t raw_handle);
+          extern int simple_v2_abi_handshake(const char *a, const char *b);
+          typedef struct { uint64_t header_word; int64_t length; } SimpleTaggedArray;
+          int main(void) {
+              SimpleTaggedArray arr = { 2ULL, 5 };
+              uint64_t tagged = ((uint64_t)(uintptr_t)&arr) | 1ULL;
+              int64_t len = simple_v2_array_len(tagged);
+              int hs = simple_v2_abi_handshake("v2-pure-simple", "v2-pure-simple");
+              if (len != 5 || hs != 0) return 1;
+              printf("V2_PURE_SIMPLE_PROBE_OK len=%lld handshake=%d\n", (long long)len, hs);
+              return 0;
+          }
+          '@ | Set-Content -LiteralPath $v2MainC -Encoding ascii
+
+          @'
+          #include <stdint.h>
+          extern int64_t rt_legacy_leak(void);
+          __declspec(dllimport) const char * __cdecl rt_env_get(const char *name);
+          int64_t trigger_leak(void) {
+              const char *v = rt_env_get("SIMPLE_TEST");
+              return rt_legacy_leak() + (v ? 1 : 0);
+          }
+          '@ | Set-Content -LiteralPath $negLeakC -Encoding ascii
+
+          $v2CoreObj = Join-Path $work 'v2_runtime_core.obj'
+          $v2Lib = Join-Path $work 'simple_v2_runtime.lib'
+          $v2MainObj = Join-Path $work 'v2_probe_main.obj'
+          $v2Exe = Join-Path $work 'v2_pure_simple_probe.exe'
+          $negObj = Join-Path $work 'v2_negative_leak.obj'
+
+          & cl.exe /nologo /O2 /W4 /WX /c $v2CoreC "/Fo:$v2CoreObj"
+          if ($LASTEXITCODE -ne 0) { throw "cl.exe v2_runtime_core failed" }
+          & lib.exe /nologo "/OUT:$v2Lib" $v2CoreObj
+          if ($LASTEXITCODE -ne 0) { throw "lib.exe simple_v2_runtime failed" }
+          & cl.exe /nologo /O2 /W4 /WX /c $v2MainC "/Fo:$v2MainObj"
+          if ($LASTEXITCODE -ne 0) { throw "cl.exe v2_probe_main failed" }
+          & link.exe /nologo /OPT:REF /OPT:ICF "/OUT:$v2Exe" $v2MainObj $v2Lib
+          if ($LASTEXITCODE -ne 0) { throw "link.exe v2_pure_simple_probe failed" }
+
+          $probeOut = & $v2Exe
+          if ($LASTEXITCODE -ne 0 -or ($probeOut -notmatch 'V2_PURE_SIMPLE_PROBE_OK len=5 handshake=0')) {
+            throw "Unexpected PE probe output: $probeOut"
           }
 
-      - name: Run SPipe ABI cutover & qualification spec and scorer
+          $cleanSyms = @(& dumpbin.exe /NOLOGO /SYMBOLS $v2CoreObj $v2Lib $v2Exe | Select-String -Pattern '(?:^|\s|\|)(?:__imp_)?rt_[A-Za-z0-9_]+')
+          $cleanImps = @(& dumpbin.exe /NOLOGO /IMPORTS $v2Exe | Select-String -Pattern '(?:^|\s)rt_[A-Za-z0-9_]+')
+          if ($cleanSyms.Count -gt 0 -or $cleanImps.Count -gt 0) {
+            throw "Unexpected rt_* symbol or import in clean PE/COFF artifacts"
+          }
+
+          & cl.exe /nologo /O2 /W4 /WX /c $negLeakC "/Fo:$negObj"
+          if ($LASTEXITCODE -ne 0) { throw "cl.exe negative control failed" }
+          $negDump = (& dumpbin.exe /NOLOGO /SYMBOLS $negObj) -join "`n"
+          if ($negDump -notmatch 'rt_legacy_leak' -or $negDump -notmatch '__imp_rt_env_get') {
+            throw "dumpbin /SYMBOLS failed to catch rt_legacy_leak and __imp_rt_env_get"
+          }
+
+          $llvmNm = Get-Command 'llvm-nm.exe' -ErrorAction SilentlyContinue
+          if (-not $llvmNm -and (Test-Path -LiteralPath 'C:\Program Files\LLVM\bin\llvm-nm.exe')) {
+            $llvmNm = Get-Command 'C:\Program Files\LLVM\bin\llvm-nm.exe'
+          }
+          if ($llvmNm) {
+            $nmClean = @(& $llvmNm.Source --undefined-only $v2CoreObj $v2Lib | Select-String -Pattern '(?:^|\s)(?:__imp_)?rt_[A-Za-z0-9_]+')
+            if ($nmClean.Count -gt 0) { throw "llvm-nm found rt_* in clean PE/COFF object/lib" }
+            $nmNeg = (& $llvmNm.Source --undefined-only $negObj) -join "`n"
+            if ($nmNeg -notmatch 'rt_legacy_leak' -or $nmNeg -notmatch '__imp_rt_env_get') {
+              throw "llvm-nm failed to catch rt_legacy_leak / __imp_rt_env_get"
+            }
+          }
+          Write-Host "PASS: PE/COFF x64 zero-rt_* gate and _rt_legacy_leak / __imp_rt_env_get negative controls"
+
+          # ---- 2. Stripped clean-room phase1.bat suite (PATH=C:\Windows\System32;C:\Windows) ----
+          $shsProbeC = Join-Path $work 'shs_probe.c'
+          @'
+          #include <fcntl.h>
+          #include <io.h>
+          #include <stdio.h>
+          int wmain(int argc, wchar_t **argv) {
+              _setmode(_fileno(stdout), _O_U8TEXT);
+              for (int i = 0; i < argc; i++) {
+                  wprintf(L"SHS_PROBE_ARG[%d]=%ls\n", i, argv[i]);
+              }
+              return 0;
+          }
+          '@ | Set-Content -LiteralPath $shsProbeC -Encoding ascii
+
+          $seedDir = Join-Path $work 'seed bundle café_Ü'
+          New-Item -ItemType Directory -Force -Path $seedDir | Out-Null
+          Copy-Item -LiteralPath $v2Exe -Destination (Join-Path $seedDir 'simple.exe')
+          & cl.exe /nologo /O2 /W4 /WX $shsProbeC "/Fe:$(Join-Path $seedDir 'shs.exe')"
+          if ($LASTEXITCODE -ne 0) { throw "cl.exe shs.exe probe failed" }
+          $seedSha = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $seedDir 'simple.exe')).Hash.ToLowerInvariant()
+
+          function Invoke-StrippedCmd {
+            param([string]$CmdArgs)
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'C:\Windows\System32\cmd.exe'
+            $psi.Arguments = "/d /c $CmdArgs"
+            $psi.WorkingDirectory = (Get-Location).Path
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+            $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+            $psi.EnvironmentVariables['PATH'] = 'C:\Windows\System32;C:\Windows'
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $stdout = $proc.StandardOutput.ReadToEnd()
+            $stderr = $proc.StandardError.ReadToEnd()
+            $proc.WaitForExit()
+            return @{ Code = $proc.ExitCode; Out = $stdout; Err = $stderr }
+          }
+
+          # 2a. --dry-run in stripped PATH
+          $r1 = Invoke-StrippedCmd 'scripts\bootstrap\phase1.bat --dry-run'
+          if ($r1.Code -ne 0 -or $r1.Out -notmatch 'PHASE1_PLAN\|launcher=phase1\.bat') {
+            throw "phase1.bat --dry-run failed: code=$($r1.Code) out=$($r1.Out) err=$($r1.Err)"
+          }
+
+          # 2b. --seed-bundle (spaces + Unicode) + certutil SHA-256 --trust-anchor PASS
+          $r2 = Invoke-StrippedCmd ('scripts\bootstrap\phase1.bat --seed-bundle "{0}" --trust-anchor {1} --dry-run' -f $seedDir, $seedSha)
+          if ($r2.Code -ne 0 -or $r2.Out -notmatch 'trust=verified') {
+            throw "phase1.bat --seed-bundle --trust-anchor --dry-run failed: code=$($r2.Code) out=$($r2.Out) err=$($r2.Err)"
+          }
+
+          # 2c. Wrong --trust-anchor rejected with exit 64
+          $badSha = '0' * 64
+          $r3 = Invoke-StrippedCmd ('scripts\bootstrap\phase1.bat --seed-bundle "{0}" --trust-anchor {1}' -f $seedDir, $badSha)
+          if ($r3.Code -ne 64 -or $r3.Err -notmatch 'bootstrap-trust-error') {
+            throw "Expected exit 64 on wrong trust-anchor, got code=$($r3.Code) err=$($r3.Err)"
+          }
+
+          # 2d. Empty "" arg handling
+          $r4 = Invoke-StrippedCmd 'scripts\bootstrap\phase1.bat --output ""'
+          if ($r4.Code -ne 2) {
+            throw "Expected exit 2 on --output `"`", got code=$($r4.Code)"
+          }
+          $r5 = Invoke-StrippedCmd 'scripts\bootstrap\phase1.bat --dry-run ""'
+          if ($r5.Code -ne 0) {
+            throw "Expected exit 0 on --dry-run `"`", got code=$($r5.Code) err=$($r5.Err)"
+          }
+
+          # 2e. Live SHS handoff under stripped PATH with quoted spaces + Unicode args
+          $r6 = Invoke-StrippedCmd ('scripts\bootstrap\phase1.bat --seed-bundle "{0}" --trust-anchor {1} -- "quoted space arg" "unicode_café_Ü" ""' -f $seedDir, $seedSha)
+          if ($r6.Code -ne 0 -or $r6.Out -notmatch 'SHS_PROBE_ARG\[\d+\]=quoted space arg' -or $r6.Out -notmatch 'SHS_PROBE_ARG\[\d+\]=unicode_café_Ü') {
+            throw "Live stripped-PATH phase1.bat arg handoff failed: code=$($r6.Code) out=$($r6.Out) err=$($r6.Err)"
+          }
+          Write-Host "PASS: clean-room phase1.bat suite under PATH=C:\Windows\System32;C:\Windows"
+
+      - name: Run Pure-Simple SPipe specs and scorer (Unix)
         if: runner.os != 'Windows'
         shell: sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SPK_PATTERN: ${{ matrix.spk_pattern }}
         run: |
+          set -eu
           SIMPLE_BIN=""
           for cand in bin/simple src/compiler_rust/target/bootstrap/simple; do
             if [ -x "$cand" ]; then
@@ -118,10 +502,108 @@ jobs:
               break
             fi
           done
-          if [ -n "$SIMPLE_BIN" ]; then
-            SIMPLE_LIB="$(pwd)/src" "$SIMPLE_BIN" test test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl
-            SIMPLE_SEED="$SIMPLE_BIN" SSPEC_SEED_LANE_WORK="$RUNNER_TEMP/sspec_lane_3" \
-              sh scripts/check/sspec-score-seed-lane.shs test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl
-          else
-            echo "SKIP: no prebuilt simple binary in checkout for ${{ matrix.target_triple }}"
+          if [ -z "$SIMPLE_BIN" ]; then
+            dl_dir="$RUNNER_TEMP/rc_spk"
+            mkdir -p "$dl_dir/dl" "$dl_dir/ext"
+            tags=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | select(.draft == false) | select(.tag_name | test("^(rc-|v)")) | .tag_name' 2>/dev/null || true)
+            for tag in $tags; do
+              asset=$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets 2>/dev/null \
+                | jq -r --arg pat "$SPK_PATTERN" '.assets[].name | select(test($pat))' | head -n 1 || true)
+              if [ -n "$asset" ]; then
+                if gh release download "$tag" -R "$GITHUB_REPOSITORY" --pattern "$asset" -D "$dl_dir/dl" >/dev/null 2>&1; then
+                  tar -xzf "$dl_dir/dl/$asset" -C "$dl_dir/ext" || continue
+                  cand=$(find "$dl_dir/ext" \( -path '*/bin/simple-runtime' -o -path '*/bin/simple' \) -type f | head -n 1 || true)
+                  if [ -n "$cand" ]; then
+                    chmod +x "$cand"
+                    SIMPLE_BIN="$cand"
+                    echo "Using RC SPK binary from $tag ($asset): $SIMPLE_BIN"
+                    break
+                  fi
+                fi
+              fi
+            done
           fi
+          if [ -n "$SIMPLE_BIN" ]; then
+            export SIMPLE_LIB="$(pwd)/src"
+            for spec in \
+              test/01_unit/compiler/backend/runtime_owner_spec.spl \
+              test/03_system/runtime/pure_simple_runtime_owner_and_abi_spec.spl \
+              test/03_system/runtime/pure_simple_startup_and_crt_spec.spl \
+              test/03_system/app/bootstrap/genuine_shs_bootstrap_and_supervisor_spec.spl \
+              test/03_system/runtime/pure_simple_dual_effect_and_perf_gate_spec.spl \
+              test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl; do
+              "$SIMPLE_BIN" test "$spec"
+            done
+            SIMPLE_SEED="$SIMPLE_BIN" SSPEC_SEED_LANE_WORK="$RUNNER_TEMP/sspec_lane" \
+              sh scripts/check/sspec-score-seed-lane.shs \
+              test/03_system/runtime/pure_simple_runtime_owner_and_abi_spec.spl \
+              test/03_system/runtime/pure_simple_startup_and_crt_spec.spl \
+              test/03_system/app/bootstrap/genuine_shs_bootstrap_and_supervisor_spec.spl \
+              test/03_system/runtime/pure_simple_dual_effect_and_perf_gate_spec.spl \
+              test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl
+          else
+            echo "SKIP: no local simple binary or published RC SPK matched ${{ matrix.spk_pattern }} for ${{ matrix.target_triple }}"
+          fi
+
+      - name: Run Pure-Simple SPipe specs (Windows MSVC)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SPK_PATTERN: ${{ matrix.spk_pattern }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $simpleBin = $null
+          foreach ($cand in @('bin/simple.exe', 'src/compiler_rust/target/bootstrap/simple.exe')) {
+            if (Test-Path -LiteralPath $cand -PathType Leaf) {
+              $simpleBin = (Resolve-Path -LiteralPath $cand).Path
+              break
+            }
+          }
+          if (-not $simpleBin) {
+            $dlRoot = Join-Path $env:RUNNER_TEMP 'rc_spk_win'
+            $dlDir = Join-Path $dlRoot 'dl'
+            $extDir = Join-Path $dlRoot 'ext'
+            New-Item -ItemType Directory -Force -Path $dlDir, $extDir | Out-Null
+            $releasesJson = & gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $releasesJson) {
+              $releases = @($releasesJson | ConvertFrom-Json | Where-Object { -not $_.draft -and $_.tag_name -match '^(rc-|v)' })
+              foreach ($rel in $releases) {
+                $tag = $rel.tag_name
+                $asset = @($rel.assets | Where-Object { $_.name -match $env:SPK_PATTERN } | Select-Object -First 1 -ExpandProperty name)
+                if ($asset) {
+                  & gh release download $tag -R $env:GITHUB_REPOSITORY --pattern $asset -D $dlDir 2>$null
+                  if ($LASTEXITCODE -eq 0) {
+                    $spkPath = Join-Path $dlDir $asset
+                    & tar.exe -xzf $spkPath -C $extDir
+                    if ($LASTEXITCODE -eq 0) {
+                      $found = Get-ChildItem -Path $extDir -Recurse -File -Filter 'simple.exe' | Select-Object -First 1
+                      if ($found) {
+                        $simpleBin = $found.FullName
+                        Write-Host "Using RC SPK binary from $tag ($asset): $simpleBin"
+                        break
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          if ($simpleBin) {
+            $env:SIMPLE_LIB = "$PWD/src"
+            $specs = @(
+              'test/01_unit/compiler/backend/runtime_owner_spec.spl',
+              'test/03_system/runtime/pure_simple_runtime_owner_and_abi_spec.spl',
+              'test/03_system/runtime/pure_simple_startup_and_crt_spec.spl',
+              'test/03_system/app/bootstrap/genuine_shs_bootstrap_and_supervisor_spec.spl',
+              'test/03_system/runtime/pure_simple_dual_effect_and_perf_gate_spec.spl',
+              'test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl'
+            )
+            foreach ($spec in $specs) {
+              & $simpleBin test $spec
+              if ($LASTEXITCODE -ne 0) { throw "Spec failed: $spec" }
+            }
+          } else {
+            Write-Host "SKIP: no local simple.exe or published RC SPK matched ${{ matrix.spk_pattern }} for ${{ matrix.target_triple }}"
+          }

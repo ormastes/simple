@@ -2,20 +2,20 @@
 
 - **Generator:** `scripts/check/generate-prsb-m0-census.shs`
 - **Machine-Readable Ledger:** [prsb_m0_script_and_rt_census_2026-12-11.sdn](prsb_m0_script_and_rt_census_2026-12-11.sdn)
-- **Pinned Git HEAD:** `0b8d00e353c8ad4e675abe9e2ce70e1a38fd7de4`
-- **Branch:** `work/prsb-m2-m5-parallel-cutover`
-- **Host Architecture:** `aarch64`
+- **Pinned Git HEAD:** `dcc72591d1d9a9a548fd92f96bc7e27a90d98bfb`
+- **Branch:** `HEAD`
+- **Host Architecture:** `x86_64`
 - **Enumeration Method:** `git ls-files` (tracked tree only; untracked/ignored artifacts excluded)
 
 ---
 
 ## 1. `scripts/` Suffix Inventory
 
-Total tracked files under `scripts/`: **3936**
+Total tracked files under `scripts/`: **3937**
 
 | Suffix | Tracked Count |
 |---|---:|
-| `.shs` | 2978 |
+| `.shs` | 2979 |
 | `.py` | 126 |
 | `.sh` | 13 |
 | `.bat` | 4 |
@@ -30,8 +30,8 @@ Total tracked files under `scripts/`: **3936**
 | First-Line Classification | Count |
 |---|---:|
 | `sh` / `bash`-family shebang (`#!/bin/sh`: 2816, `#!/usr/bin/env sh`: 74, `#!/bin/bash`: 9, `#!/usr/bin/env bash`: 50, `dash`: 1) | 2950 |
-| Non-sh first line (comments / sourced helper libraries) | 28 |
-| **Total `.shs` under `scripts/`** | **2978** |
+| Non-sh first line (comments / sourced helper libraries) | 29 |
+| **Total `.shs` under `scripts/`** | **2979** |
 
 ---
 
@@ -49,7 +49,7 @@ Total tracked files under `scripts/`: **3936**
 |---|---:|---:|---|
 | `src/runtime/simple_core/*.spl` (`pub fn rt_*`) | 28 | 412 | Pure-Simple core implementations |
 | `src/compiler/**/*.spl` (`extern fn rt_*`) | 218 | 265 | Out of 3197 tracked `.spl` files |
-| `src/lib/**/*.spl` (`extern fn rt_*`) | 438 | 2526 | Out of 9433 tracked `.spl` files |
+| `src/lib/**/*.spl` (`extern fn rt_*`) | 437 | 2526 | Out of 9435 tracked `.spl` files |
 
 ---
 

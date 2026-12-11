@@ -54,8 +54,50 @@ pub fn llvm_runtime_owner_mode_v2() -> Result<text, text>:
 fn _runtime_owner_unquote_v2(raw: text) -> text:
     val t = raw.trim()
     if t.len() >= 2 and t.starts_with("\"") and t.ends_with("\""):
-        return t.substring(1, t.len() - 1)
+        val inner = t.substring(1, t.len() - 1)
+        var out = ""
+        var i: i64 = 0
+        while i < inner.len():
+            val ch = inner.substring(i, i + 1)
+            if ch == "\\" and i + 1 < inner.len():
+                val next_ch = inner.substring(i + 1, i + 2)
+                if next_ch == "\"" or next_ch == "\\":
+                    out = out + next_ch
+                    i = i + 2
+                    continue
+            out = out + ch
+            i = i + 1
+        return out
     t
+
+fn _runtime_owner_split_sdn_row_v2(line: text) -> [text]:
+    var fields: [text] = []
+    var cur = ""
+    var in_quotes = false
+    var escaped = false
+    var i: i64 = 0
+    while i < line.len():
+        val ch = line.substring(i, i + 1)
+        if escaped:
+            cur = cur + ch
+            escaped = false
+        elif ch == "\\" and in_quotes:
+            cur = cur + ch
+            escaped = true
+        elif ch == "\"":
+            in_quotes = not in_quotes
+            cur = cur + ch
+        elif ch == "," and not in_quotes:
+            fields.push(_runtime_owner_unquote_v2(cur))
+            cur = ""
+        else:
+            cur = cur + ch
+        i = i + 1
+    fields.push(_runtime_owner_unquote_v2(cur))
+    fields
+
+pub fn runtime_owner_split_sdn_row_v2(line: text) -> [text]:
+    _runtime_owner_split_sdn_row_v2(line)
 
 fn _runtime_owner_is_relative_v2(path: text) -> bool:
     not path.contains("/") and not path.contains("\\")
@@ -94,14 +136,14 @@ pub fn llvm_runtime_owner_policy_resolved_archives_v2(owner: text) -> Result<[te
             if not line.contains(",") and line.contains(":"):
                 in_table = false
                 continue
-            val cols = line.split(",")
+            val cols = _runtime_owner_split_sdn_row_v2(line)
             if cols.len() < 7:
                 return Err("malformed families row in runtime owner policy: {line}")
-            val family_id = _runtime_owner_unquote_v2(cols[0])
-            val fam_owner = _runtime_owner_unquote_v2(cols[1]).lower()
-            val fam_archive = _runtime_owner_unquote_v2(cols[3])
-            val fam_receipt = _runtime_owner_unquote_v2(cols[4])
-            val fam_group = _runtime_owner_unquote_v2(cols[6])
+            val family_id = cols[0]
+            val fam_owner = cols[1].lower()
+            val fam_archive = cols[3]
+            val fam_receipt = cols[4]
+            val fam_group = cols[6]
             if fam_owner != "c" and fam_owner != "rust" and fam_owner != "simple" and fam_owner != "intrinsic" and fam_owner != "platform_abi":
                 return Err("unknown family owner '{fam_owner}' for family '{family_id}'")
             family_count = family_count + 1
@@ -138,6 +180,45 @@ pub fn llvm_runtime_owner_policy_resolved_archives_v2(owner: text) -> Result<[te
         for archive in archives:
             if not file_exists(archive):
                 return Err("ERR_MISSING_FAMILY_ARCHIVE: resolved archive '{archive}' does not exist")
+    Ok(archives)
+
+pub fn llvm_runtime_owner_policy_resolved_archives_strict_v2(requested_owner: text) -> Result<[text], text>:
+    val norm_owner = requested_owner.trim().lower()
+    if norm_owner == "c" or norm_owner == "rust":
+        return Ok([])
+    val archives = llvm_runtime_owner_policy_resolved_archives_v2(requested_owner)?
+    val allow_missing = (env_get("SIMPLE_RUNTIME_OWNER_ALLOW_MISSING_ARCHIVES") ?? "").trim() == "1"
+    if not allow_missing:
+        for archive in archives:
+            if not file_exists(archive):
+                return Err("ERR_MISSING_FAMILY_ARCHIVE: resolved archive '{archive}' does not exist")
+    var receipt_dir = (env_get("SIMPLE_RUNTIME_OWNER_RECEIPT_DIR") ?? "").trim()
+    if receipt_dir.ends_with("/") or receipt_dir.ends_with("\\"):
+        receipt_dir = receipt_dir.substring(0, receipt_dir.len() - 1)
+    if receipt_dir != "":
+        val policy_path = env_get("SIMPLE_RUNTIME_OWNER_POLICY") ?? ""
+        val policy_sdn = file_read(policy_path)
+        var in_table = false
+        for raw_line in policy_sdn.split("\n"):
+            val line = raw_line.trim()
+            if line == "" or line.starts_with("#"):
+                continue
+            if line.starts_with("families |"):
+                in_table = true
+            elif in_table:
+                if not line.contains(",") and line.contains(":"):
+                    in_table = false
+                    continue
+                val cols = _runtime_owner_split_sdn_row_v2(line)
+                if cols.len() >= 7:
+                    val family_id = cols[0]
+                    val fam_owner = cols[1].lower()
+                    val fam_receipt = cols[4]
+                    if fam_owner == "simple":
+                        val by_id = receipt_dir + "/" + family_id + ".sdn"
+                        val by_hash = receipt_dir + "/" + fam_receipt + ".sdn"
+                        if not file_exists(by_id) and not file_exists(by_hash):
+                            return Err("ERR_MISSING_FAMILY_RECEIPT: missing receipt file for simple family '{family_id}' under '{receipt_dir}'")
     Ok(archives)
 
 pub fn llvm_runtime_owner_coff_flavor_v1(hosted_os: text, target: text, mingw: bool) -> text:
@@ -446,7 +527,7 @@ pub fn llvm_runtime_owner_c_macho_archive_v1(native_all: text, c_objects: [text]
     return Err(MACHO_NOT_BUILT_ERROR)
     @end
 
-export llvm_runtime_owner_v1, llvm_runtime_owner_mode_v2, llvm_runtime_owner_policy_resolved_archives_v2, llvm_runtime_owner_compile_bundle_v1, llvm_runtime_owner_compile_owner_v1
+export llvm_runtime_owner_v1, llvm_runtime_owner_mode_v2, llvm_runtime_owner_policy_resolved_archives_v2, llvm_runtime_owner_policy_resolved_archives_strict_v2, runtime_owner_split_sdn_row_v2, llvm_runtime_owner_compile_bundle_v1, llvm_runtime_owner_compile_owner_v1
 export llvm_runtime_owner_c_archive_v1
 export llvm_runtime_owner_coff_flavor_v1, llvm_runtime_owner_gnu_machine_v1, llvm_runtime_owner_c_gnu_archive_v1
 export llvm_runtime_owner_macho_cputype_v1, llvm_runtime_owner_c_macho_archive_v1
