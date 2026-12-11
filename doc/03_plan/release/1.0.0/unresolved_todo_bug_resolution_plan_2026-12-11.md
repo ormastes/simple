@@ -193,3 +193,64 @@ See the [21-record verification review](unresolved_todo_bug_verification_review_
 for evidence-backed hold dispositions and artifact-specific resume gates.
 No active owner was replaced and no historical test receipt was inflated
 into release acceptance.
+
+## Windows host follow-up #1153 — measured
+
+The ARM64 retirement candidate's exact full shard-integrity check passed
+on Windows X64: 1,421 shards, zero offenders, exit 0; wall 479.095 s.
+The earlier incomplete archive run was cancelled because it lacked the
+host helper. The actual measured checkout pin is f68bb26f1d77, and the
+checker/helper are unchanged through 2dfcaeb648d9. The closure evidence
+guard on the original retirement commit passed with zero fixed/closed
+transitions (administrative obsolete closure).
+
+The [paired performance report](../../../08_tracking/bug/windows_bug_shard_owner_check_perf_2026_12_07.md)
+contains the exact measurement. #1153's measurement criterion is satisfied
+in the candidate; the linked bug's performance obligation remains open.
+No physical deletion, runtime release test or performance qualification
+is claimed. Counts are candidates until landing.
+The repository TODO writer claimed and completed #1153 with the measurement
+note; its candidate status is closed. Validation preserved all 951 valid
+TODO IDs, changed only #1153 open -> closed, and verified the new XXH3 seal.
+Against the pinned 8ac7f4678e47 baseline, the combined candidate now has
+428 unresolved TODOs and 925 unresolved bugs (1,353 total). This is not
+a live release count until the candidate is integrated.
+
+## Reconciliation after merged checker repair — f0c7a985ec83
+
+[PR #16197](https://github.com/ormastes/simple/pull/16197) merged the
+Windows closure-evidence fixture-cost repair at `f0c7a985ec83`.
+The exact repair candidate passed all 16 local mandatory push gates;
+cold 1848.923 s, warm 314.946 s, invalid-range negative exit 2.
+The normal TODO writer records #985 completed against that merged PR
+and #1153 completed against the Windows full-shard measurement.
+Both rows were rebuilt from the fresh upstream TODO DB, preserving
+all unrelated concurrent changes and the 951 valid IDs. The new
+XXH3 seal was independently checked. One obsolete bug shard remains
+the only bug tracker change in this candidate, with no ID deletion.
+
+The [current candidate register](unresolved_todo_bug_register_candidate_2026-12-11.sdn)
+uses the full canonical merged bug overlay and the fresh TODO database.
+Upstream normalized many legacy lifecycle spellings; notably
+`verification_pending` remains unresolved, just as the historic
+`fix-implemented-verification-pending` does. No normalization is counted
+as a successful closure.
+
+| Queue | TODO | Bug |
+|---|---:|---:|
+| Existing work | 32 | 9 |
+| Closure review | 0 | 2 |
+| Open triage | 87 | 244 |
+| Host-specific | 52 | 0 |
+| Verification | 0 | 664 |
+| Blocked/deferred | 254 | 13 |
+| Total unresolved | 425 | 932 |
+
+Pinned upstream base: 427 TODOs and 933 bugs unresolved. Candidate:
+425 TODOs and 932 bugs, 1,357 total. Candidate delta is exactly two
+completed TODOs and one obsolete bug; linked Windows performance bug
+remains open. The 52 remaining host links are unique (47 open bugs,
+5 verification_pending). The register preserves historical claim state,
+not assumed current owner liveness. No release-product test or release
+admission is claimed. The counts are candidate-pinned, not a claim that
+the continuously advancing branch has merged the tracker transitions.
