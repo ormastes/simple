@@ -11929,6 +11929,22 @@ int64_t rt_string_free(int64_t value) {
     return 1;
 }
 
+/* Todo 1125: 1 when the string -- asked right after the instruction that made
+ * it -- is owned by no transient scope or session, so only the compiler's
+ * rt_string_release_fresh can free it. A scope end may free a scope-owned
+ * string mid-block and its address be reused, which a release-time check
+ * cannot tell apart. Twin of Rust's rt_string_unscoped. */
+int64_t rt_string_unscoped(int64_t value) {
+    RtCoreString* s = rt_core_as_string(value);
+    return s && (s->reserved & (RT_CORE_STRING_FLAG_TRANSIENT | RT_CORE_STRING_FLAG_SESSION)) == 0 ? 1 : 0;
+}
+
+/* Todo 1125: free a string the compiler proved dead only when its creation
+ * answered rt_string_unscoped 1; then exactly rt_string_free. */
+int64_t rt_string_release_fresh(int64_t value, int64_t unscoped) {
+    return unscoped == 1 ? rt_string_free(value) : 0;
+}
+
 /* ============================================================================
  * Object-graph refcount (Build Session Memory Model v1 section 2 "RC shared",
  * section 3 I5/I6/I8, section 4 refcount surface; package P4). Rust twin:

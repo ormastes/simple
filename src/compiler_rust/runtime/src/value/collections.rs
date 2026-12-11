@@ -4993,6 +4993,29 @@ pub extern "C" fn rt_string_free(value: RuntimeValue) -> i64 {
     1
 }
 
+/// Todo 1125: 1 when `value` -- asked right after the instruction that made
+/// it -- is a heap string no transient scope or session owns, so only the
+/// compiler's inserted `rt_string_release_fresh` can free it. A scope end
+/// may free a scope-owned string mid-block and its address be reused by a
+/// kept string, which a release-time check cannot tell apart. Twin of
+/// `rt_closure_unscoped`.
+#[no_mangle]
+pub extern "C" fn rt_string_unscoped(value: RuntimeValue) -> i64 {
+    let is_string = get_typed_ptr::<RuntimeString>(value, HeapObjectType::String).is_some();
+    i64::from(is_string && !transient_or_session_heap_live())
+}
+
+/// Todo 1125: the compiler's release of a string it proved dead; frees only
+/// when `unscoped` is the `rt_string_unscoped` answer 1 taken at the
+/// string's creation, then exactly as `rt_string_free`.
+#[no_mangle]
+pub extern "C" fn rt_string_release_fresh(value: RuntimeValue, unscoped: i64) -> i64 {
+    if unscoped != 1 {
+        return 0;
+    }
+    rt_string_free(value)
+}
+
 // ============================================================================
 // Tuple SFFI functions
 // ============================================================================
@@ -11987,6 +12010,29 @@ mod transient_scope_stale_entry_tests {
         assert!(rt_transient_array_scope_end());
         assert_eq!(survivor.heap_type(), Some(HeapObjectType::String), "persistent string freed by scope end");
         assert_eq!(rt_string_free(survivor), 1);
+    }
+
+    /// Todo 1125: a string a scope owned answers 0 at its creation, so the
+    /// compiler's release after the scope end frees nothing, not even a
+    /// kept string that took its address.
+    #[test]
+    fn string_made_in_a_scope_is_not_released_after_its_end() {
+        let text = "scope-owned-text-probe";
+        let free = rt_string_new(text.as_ptr(), text.len() as u64);
+        assert_eq!(rt_string_unscoped(free), 1);
+        assert!(rt_transient_array_scope_begin());
+        let scoped = rt_string_new(text.as_ptr(), text.len() as u64);
+        let owned = rt_string_unscoped(scoped);
+        assert_eq!(owned, 0, "the scope owns it and frees it at its end");
+        assert!(rt_transient_array_scope_end());
+        // Whatever now sits at the address (the allocator may reuse it), the
+        // creation-time answer refuses the release.
+        let kept = rt_string_new(text.as_ptr(), text.len() as u64);
+        assert_eq!(rt_string_release_fresh(kept, owned), 0);
+        assert_eq!(kept.heap_type(), Some(HeapObjectType::String), "kept string freed");
+        assert_eq!(rt_string_unscoped(RuntimeValue::from_int(3)), 0);
+        assert_eq!(rt_string_release_fresh(free, 1), 1);
+        assert_eq!(rt_string_free(kept), 1);
     }
 
     #[test]

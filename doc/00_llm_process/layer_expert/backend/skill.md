@@ -827,6 +827,12 @@ Traps:
     closure can be freed by a scope end mid-block and its address reused by
     an escaping closure; a release-time check sees a valid unscoped closure
     and frees the wrong object. Ownership must be decided at creation.
+  - (2026-12-11, todo 1125) STRINGS, same trap: `mir::string_release_owner`
+    (last MIR pass of the JIT lane) rewrites every `Drop { STRING }` into
+    `rt_string_release_fresh(v, rt_string_unscoped(v))`, the answer asked
+    right after `v` is made and carried through a companion `i64` local for
+    local reads. MIR tests that count string releases must use
+    `string_release_owner::released_string`, not `Drop { STRING }`.
   - Still leaking: an untyped lambda reached by its body's direct `Call`
     (`val f = \x: x + k; f(1.0)`: the `BoxFloat` argument, the `any` result
     and the `rt_any_add` result -- the direct-Call path applies no facts),

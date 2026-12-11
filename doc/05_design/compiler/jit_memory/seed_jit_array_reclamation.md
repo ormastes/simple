@@ -780,7 +780,10 @@ Third slice (2026-12-11):
 - **Reads through these methods**: `scan_pure_string_consumer` treats a
   text local used as their receiver (and text arguments) as a pure read
   unless the method or its runtime name is shadowed, so `s = cut(s.trim())`
-  keeps `s` an owned accumulator. Fail closed: lowering a method so admitted
+  keeps `s` an owned accumulator. That stops the growth only when `cut`
+  itself frees what it makes: with `cut` built on `replace`, 2,061,372 KB ->
+  30,052 KB per 1e7; with `cut` built on `substring` (whose result is not
+  admitted, below) 2,054,136 KB -> 1,271,168 KB. Fail closed: lowering a method so admitted
   that does not reach its runtime function (no confirmed result) is an
   internal error, which demotes the module to the interpreter.
 - **Tail `if` statement** (`return_leaves_with_tail_if`, text summary
@@ -792,6 +795,21 @@ Third slice (2026-12-11):
 - **Typed lambda result bound by `val`**: `compute_array_move_sites`
   admits `val t = f(x)` for a text-typed fresh-text lambda local
   (`fresh_text_lambda_locals`); lowering confirms the call register.
+- **Ownership decided at creation** (`mir::string_release_owner`, the last
+  pass over the JIT lane's MIR): a string made while a transient scope or
+  session is live is that scope's, and its end may free it mid-block and a
+  kept string take the address, which no release-time check can tell
+  apart. Every `Drop { STRING }` becomes `rt_string_release_fresh(v,
+  unscoped)`, with `unscoped` the `rt_string_unscoped(v)` answer asked right
+  after the instruction that made `v` (Rust: no scope or session live; C:
+  no TRANSIENT/SESSION flag). A value read from a local carries the answer
+  taken when the local was written, in a companion `i64` local (0 until
+  written); a local whose address escapes, a parameter, a generator or
+  async function, and a module that co-compiles either name get no release
+  (a leak, never a wrong free). Same shape as `rt_closure_unscoped` (todo
+  1124). Scope begin / fresh text / scope end / 3000 kept strings: the kept
+  strings read back wrong on the previous seed for `replace`, `+`, a fresh
+  call and `trim`, and all read back after (`jit_fresh_text_scope_owner_spec`).
 
 Not admitted yet (leaks, never a wrong free): `substring` results
 (`rt_slice_text_bytes` returns the receiver itself for the whole string;
@@ -807,6 +825,8 @@ fresh text passed as an argument of a lambda, indirect or method call
 `test/01_unit/compiler_core/interpreter/jit_fresh_text_tail_forms_spec.spl`,
 `test/01_unit/compiler_core/interpreter/jit_fresh_text_arg_shadow_spec.spl`,
 `test/01_unit/compiler_core/interpreter/jit_fresh_text_method_shadow_spec.spl`,
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_scope_owner_spec.spl`,
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_release_shadow_spec.spl`,
 `test/01_unit/compiler_core/interpreter/jit_fresh_text_user_builtin_spec.spl`.
 
 ## 6. Open owner decisions
