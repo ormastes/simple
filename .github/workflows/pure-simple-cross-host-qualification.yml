@@ -13,11 +13,18 @@ on:
       - 'src/lib/common/rt_hal/migration/**'
       - 'src/runtime/startup/**'
       - 'src/runtime/simple_core/**'
+      - 'src/app/bootstrap_builder/pure_simple_prsb_cli_v2.spl'
+      - 'src/compiler/70.backend/backend/entry_point.spl'
       - 'src/compiler/70.backend/backend/llvm_native_link_runtime_owner.spl'
+      - 'src/lib/nogc_async_mut/sosix/process_session_windows_job_v1.spl'
       - 'scripts/bootstrap/phase1.bat'
+      - 'scripts/bootstrap/prsb-verify-shs.shs'
       - 'scripts/check/check-runtime-v2-abi-cutover.shs'
       - 'scripts/check/check-two-root-reproducible-payload.shs'
       - 'release/support.sdn'
+      - 'test/01_unit/runtime/pure_simple_platform_crts_and_entry_spec.spl'
+      - 'test/01_unit/runtime/pure_simple_verifier_v2_spec.spl'
+      - 'test/02_integration/runtime/sosix_windows_job_and_phase1_bat_spec.spl'
       - 'test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl'
       - '.github/workflows/pure-simple-cross-host-qualification.yml'
   push:
@@ -26,11 +33,18 @@ on:
       - 'src/lib/common/rt_hal/migration/**'
       - 'src/runtime/startup/**'
       - 'src/runtime/simple_core/**'
+      - 'src/app/bootstrap_builder/pure_simple_prsb_cli_v2.spl'
+      - 'src/compiler/70.backend/backend/entry_point.spl'
       - 'src/compiler/70.backend/backend/llvm_native_link_runtime_owner.spl'
+      - 'src/lib/nogc_async_mut/sosix/process_session_windows_job_v1.spl'
       - 'scripts/bootstrap/phase1.bat'
+      - 'scripts/bootstrap/prsb-verify-shs.shs'
       - 'scripts/check/check-runtime-v2-abi-cutover.shs'
       - 'scripts/check/check-two-root-reproducible-payload.shs'
       - 'release/support.sdn'
+      - 'test/01_unit/runtime/pure_simple_platform_crts_and_entry_spec.spl'
+      - 'test/01_unit/runtime/pure_simple_verifier_v2_spec.spl'
+      - 'test/02_integration/runtime/sosix_windows_job_and_phase1_bat_spec.spl'
       - 'test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl'
       - '.github/workflows/pure-simple-cross-host-qualification.yml'
   workflow_dispatch:
@@ -66,7 +80,7 @@ jobs:
             target_triple: x86_64-pc-windows-msvc
             tier: tier_1
             required_channels: "rc"
-            spk_pattern: '^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc|windows-x86_64)\.spk$'
+            spk_pattern: '^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc)\.spk$'
           - runner: macos-15
             target_triple: aarch64-apple-darwin
             tier: tier_2
@@ -555,55 +569,48 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $simpleBin = $null
-          foreach ($cand in @('bin/simple.exe', 'src/compiler_rust/target/bootstrap/simple.exe')) {
-            if (Test-Path -LiteralPath $cand -PathType Leaf) {
-              $simpleBin = (Resolve-Path -LiteralPath $cand).Path
-              break
-            }
-          }
-          if (-not $simpleBin) {
-            $dlRoot = Join-Path $env:RUNNER_TEMP 'rc_spk_win'
-            $dlDir = Join-Path $dlRoot 'dl'
-            $extDir = Join-Path $dlRoot 'ext'
-            New-Item -ItemType Directory -Force -Path $dlDir, $extDir | Out-Null
-            $releasesJson = & gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" 2>$null
-            if ($LASTEXITCODE -eq 0 -and $releasesJson) {
-              $releases = @($releasesJson | ConvertFrom-Json | Where-Object { -not $_.draft -and $_.tag_name -match '^(rc-|v)' })
-              foreach ($rel in $releases) {
-                $tag = $rel.tag_name
-                $asset = @($rel.assets | Where-Object { $_.name -match $env:SPK_PATTERN } | Select-Object -First 1 -ExpandProperty name)
-                if ($asset) {
-                  & gh release download $tag -R $env:GITHUB_REPOSITORY --pattern $asset -D $dlDir 2>$null
+          $dlRoot = Join-Path $env:RUNNER_TEMP 'rc_spk_win'
+          $dlDir = Join-Path $dlRoot 'dl'
+          $extDir = Join-Path $dlRoot 'ext'
+          New-Item -ItemType Directory -Force -Path $dlDir, $extDir | Out-Null
+          $releasesJson = & gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" 2>$null
+          if ($LASTEXITCODE -eq 0 -and $releasesJson) {
+            $releases = @($releasesJson | ConvertFrom-Json | Where-Object { -not $_.draft -and $_.tag_name -match '^(rc-|v)' })
+            foreach ($rel in $releases) {
+              $tag = $rel.tag_name
+              $asset = @($rel.assets | Where-Object { $_.name -match $env:SPK_PATTERN } | Select-Object -First 1 -ExpandProperty name)
+              if ($asset) {
+                & gh release download $tag -R $env:GITHUB_REPOSITORY --pattern $asset -D $dlDir 2>$null
+                if ($LASTEXITCODE -eq 0) {
+                  $spkPath = Join-Path $dlDir $asset
+                  & tar.exe -xzf $spkPath -C $extDir
                   if ($LASTEXITCODE -eq 0) {
-                    $spkPath = Join-Path $dlDir $asset
-                    & tar.exe -xzf $spkPath -C $extDir
-                    if ($LASTEXITCODE -eq 0) {
-                      $found = Get-ChildItem -Path $extDir -Recurse -File -Filter 'simple.exe' | Select-Object -First 1
-                      if ($found) {
-                        $simpleBin = $found.FullName
-                        Write-Host "Using RC SPK binary from $tag ($asset): $simpleBin"
-                        break
-                      }
+                    $found = Get-ChildItem -Path $extDir -Recurse -File -Filter 'simple.exe' |
+                      Where-Object { $_.FullName -match '[\\/]bin[\\/]simple\.exe$' } |
+                      Select-Object -First 1
+                    if ($found) {
+                      $simpleBin = $found.FullName
+                      Write-Host "Using RC SPK binary from $tag ($asset): $simpleBin"
+                      break
                     }
                   }
                 }
               }
             }
           }
-          if ($simpleBin) {
-            $env:SIMPLE_LIB = "$PWD/src"
-            $specs = @(
-              'test/01_unit/compiler/backend/runtime_owner_spec.spl',
-              'test/03_system/runtime/pure_simple_runtime_owner_and_abi_spec.spl',
-              'test/03_system/runtime/pure_simple_startup_and_crt_spec.spl',
-              'test/03_system/app/bootstrap/genuine_shs_bootstrap_and_supervisor_spec.spl',
-              'test/03_system/runtime/pure_simple_dual_effect_and_perf_gate_spec.spl',
-              'test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl'
-            )
-            foreach ($spec in $specs) {
-              & $simpleBin test $spec
-              if ($LASTEXITCODE -ne 0) { throw "Spec failed: $spec" }
-            }
-          } else {
-            Write-Host "SKIP: no local simple.exe or published RC SPK matched ${{ matrix.spk_pattern }} for ${{ matrix.target_triple }}"
+          if (-not $simpleBin) {
+            throw "No published RC SPK matched ${{ matrix.spk_pattern }} with bin/simple.exe for ${{ matrix.target_triple }}"
+          }
+          $env:SIMPLE_LIB = "$PWD/src"
+          $specs = @(
+            'test/01_unit/compiler/backend/runtime_owner_spec.spl',
+            'test/03_system/runtime/pure_simple_runtime_owner_and_abi_spec.spl',
+            'test/03_system/runtime/pure_simple_startup_and_crt_spec.spl',
+            'test/03_system/app/bootstrap/genuine_shs_bootstrap_and_supervisor_spec.spl',
+            'test/03_system/runtime/pure_simple_dual_effect_and_perf_gate_spec.spl',
+            'test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl'
+          )
+          foreach ($spec in $specs) {
+            & $simpleBin test $spec
+            if ($LASTEXITCODE -ne 0) { throw "Spec failed: $spec" }
           }
