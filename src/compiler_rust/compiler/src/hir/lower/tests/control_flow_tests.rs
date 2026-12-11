@@ -1487,7 +1487,10 @@ fn test_placeholder_lambda_param_defaults_to_any_without_expected_type() {
 /// doc/08_tracking/bug/seed_jit_any_operand_lowering_gaps_block_lambda_any_default_2026-11-12.md).
 #[test]
 fn test_named_unannotated_lambda_param_defaults_to_any() {
-    let module = parse_and_lower("fn apply() -> i64:\n    val f = \\x: x * 2\n    f(3)\n").unwrap();
+    // With no expected type and no concrete same-function call/write (todo
+    // 1121 infers `val f = \x: x * 2; f(3)` as `fn(i64) -> i64`), the param
+    // still defaults to ANY.
+    let module = parse_and_lower("fn apply() -> i64:\n    val f = \\x: x * 2\n    print(f)\n    0\n").unwrap();
     let function = module.functions.iter().find(|f| f.name == "apply").unwrap();
     let params = find_lambda_params(&function.body);
     assert_eq!(

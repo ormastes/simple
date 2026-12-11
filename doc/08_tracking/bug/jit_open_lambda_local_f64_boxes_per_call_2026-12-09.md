@@ -161,3 +161,29 @@ shape that still leaked here (108 MB at 1e6 on base).
 called with `val f: fn(f64) -> [f64] = \x: [x]` with a self-contradictory
 E1003 ("declared `fn(f64) -> [f64]` but is passed a function
 `fn(f64) -> [f64]`").
+
+## Todo 1121 (2026-12-12, `kimi-win-rel100-sub1-lane12`): both halves closed
+
+1. **JIT RSS re-check on `24c435b3092` (includes PR #16208):** the original
+   `bench(c: bool)` repro (`var f = \x: x - k; if c: f = \x: x + k`, 1e7 calls)
+   peaks at **22.0 MB RSS** on Windows (Git Bash PowerShell `PeakWorkingSet64`
+   poll, `SIMPLE_EXECUTION_MODE=jit`), down from ~1,131 MB, and returns
+   `999999.9998389754` identically on the JIT and the interpreter. The per-call
+   `HeapFloat` leak is gone (flat RSS).
+2. **Function-wide inference (`hir/lower/lambda_local_inference.rs`):** before
+   `lower_block`, `Lowerer::infer_open_lambda_locals` collects every
+   same-function constraint on an unannotated lambda local (keyed by
+   `&ast::LetStmt` address and tracked through a lexical binding stack) --
+   writes `f = rhs`, calls `f(args)` (argument types and the consuming
+   assignment/binding/return result type), and the lambda body's own type once
+   its parameters are known. When they all
+   agree on one fully concrete signature that the JIT closure ABI can carry,
+   `Node::Let` lowers the lambda with that signature as `expected_target_type`,
+   so the local has ONE concrete function type from the start (`var f = \x: x;
+   f = h.cb; f(3)` == 3 on interpreter and JIT, and `open_f64_loop` is inferred
+   as `fn(f64) -> f64` with zero `HeapFloat` allocations). Any conflict,
+   unknown write/argument, untyped escape, or mutable-local value read leaves
+   the local open so the existing E1003 plus annotation hint still fires.
+   Tests: `hir/lower/tests/open_lambda_local_inference_tests.rs`,
+   `tests/non_callable_callee.rs`, and
+   `test/01_unit/compiler/open_lambda_local_inference_spec.spl`.

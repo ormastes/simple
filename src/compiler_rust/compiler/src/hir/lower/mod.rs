@@ -1,6 +1,7 @@
 mod context;
 pub mod deprecation_warning;
 mod error;
+mod lambda_local_inference;
 pub(crate) mod implicit_generic;
 pub(crate) mod expr;
 pub(crate) mod import_loader;

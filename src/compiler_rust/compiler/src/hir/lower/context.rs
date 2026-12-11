@@ -109,6 +109,12 @@ pub(super) struct FunctionContext {
     /// They keep the 2026-11-09 nil-safe `.? == true/false` comparison, which
     /// the Optional-vs-bare E1003 rule exempts.
     pub exists_check_locals: std::collections::HashSet<usize>,
+    /// Function-wide concrete signature inferred for an unannotated lambda
+    /// local (`var f = \x: x; f = h.cb`), keyed by `&ast::LetStmt` address
+    /// (todo 1121). Address-keyed so repeated names (including inlined BDD
+    /// `it` bodies) never collide. Only fully resolved, non-conflicting,
+    /// non-escaping candidates appear.
+    pub inferred_lambda_sigs: HashMap<usize, TypeId>,
 }
 
 impl FunctionContext {
@@ -139,6 +145,7 @@ impl FunctionContext {
             fn_local_early_returns: HashMap::new(),
             lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
+            inferred_lambda_sigs: HashMap::new(),
         }
     }
 
@@ -170,6 +177,7 @@ impl FunctionContext {
             fn_local_early_returns: HashMap::new(),
             lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
+            inferred_lambda_sigs: HashMap::new(),
         }
     }
 

@@ -401,22 +401,24 @@ fn an_open_lambda_unifies_with_a_concrete_signature() {
             1,
         ),
         (with_fn_values("    var s = bang\n    val w = \\x: x + \"?\"\n    s = w\n    s(\"q\").len()\n"), 2),
+        (with_fn_values("    val h = H(cb: dbl)\n    var f = \\x: x\n    f = h.cb\n    f(3)\n"), 6),
+        (with_fn_values("    var f = \\x: x\n    f = dbl\n    f(3)\n"), 6),
+        (with_fn_values("    var f = \\x: x\n    f = dbl\n    f(4)\n"), 8),
     ];
     let borrowed: Vec<(&str, i64)> = cases.iter().map(|(src, want)| (src.as_str(), *want)).collect();
     check_both(&borrowed);
 }
 
-/// The other direction is E1003: a local whose own type is still open
-/// (`var f = \x: x`) takes no concrete function. Its type would keep saying
-/// "open", and an alias or element of it carried the function into a local of
-/// another signature (JIT: a raw f64 function called with an i64). The
-/// faithful rule needs function-wide inference; until then the local wants an
-/// annotation.
+/// Todo 1121 infers a top-level open lambda local whose same-function uses all
+/// agree on one concrete signature (the two `f = h.cb` / `f = dbl` cases above).
+/// Uses that escape into an untyped alias or array element, or leave a position
+/// open, still keep the local open: it takes no concrete function, because an
+/// alias or element of it would otherwise carry the function into a local of
+/// another signature (JIT: a raw f64 function called with an i64). Those want
+/// an annotation.
 #[test]
-fn a_concrete_function_does_not_fill_an_open_lambda_local() {
+fn an_open_lambda_local_with_escaping_or_open_uses_rejects_concrete_writes() {
     for body in [
-        "    val h = H(cb: dbl)\n    var f = \\x: x\n    f = h.cb\n    0\n",
-        "    var f = \\x: x\n    f = dbl\n    0\n",
         "    var f = \\x: x\n    f = half\n    val g = f\n    var h = dbl\n    h = g\n    h(3)\n",
         "    var f = \\x: x\n    f = half\n    var h = dbl\n    h = [f][0]\n    h(3)\n",
         "    var f = \\x: x + 1\n    f = \\x: 5\n    0\n",

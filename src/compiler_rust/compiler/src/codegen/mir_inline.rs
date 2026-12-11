@@ -972,6 +972,8 @@ fn block_dominates(idom: &HashMap<BlockId, BlockId>, a: BlockId, mut b: BlockId,
 /// reused by a live float, which a release-time check cannot tell apart.
 fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
     const ANY_ARITH: [&str; 5] = ["rt_any_add", "rt_any_sub", "rt_any_mul", "rt_any_div", "rt_any_mod"];
+    // Printing formats the value and never retains it.
+    const PRINT_NON_RETAINING: [&str; 4] = ["print", "println", "rt_print_value", "rt_println_value"];
     const ANY_NON_RETAINING: [&str; 13] = [
         "rt_any_add",
         "rt_any_sub",
@@ -982,7 +984,6 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
         "rt_any_gt",
         "rt_any_le",
         "rt_any_ge",
-        // Printing formats the value and never retains it.
         "print",
         "println",
         "rt_print_value",
@@ -999,6 +1000,7 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                 ANY_ARITH.contains(&target.name()) || func.lambda_boundary_facts.contains_key(target.name())
             }
             MirInst::MethodCallStatic { func_name, .. } => matches!(func_name.as_str(), "Array.reduce" | "Array.fold"),
+            MirInst::BoxFloat { .. } => true,
             _ => false,
         });
         if !has_candidate {
@@ -1087,6 +1089,22 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                             {
                                 inserts.push((bi, ii, at, *answer));
                             }
+                        }
+                    }
+                    continue;
+                }
+                if let MirInst::BoxFloat { dest, .. } = inst {
+                    // Printing a raw float (e.g. the result of a lambda
+                    // inferred `fn(f64) -> f64`, todo 1121) boxes it for
+                    // `print`. A box made in this block whose single use is a
+                    // non-retaining print dies right after that call.
+                    if let Some(at) = only_use_after(*dest, bi, ii) {
+                        if matches!(
+                            &block.instructions[at],
+                            MirInst::Call { target, args, .. }
+                                if PRINT_NON_RETAINING.contains(&target.name()) && args.contains(dest)
+                        ) {
+                            inserts.push((bi, ii, at, *dest));
                         }
                     }
                     continue;
@@ -2045,5 +2063,82 @@ mod tests {
             "a box made in another block must not be released"
         );
         assert_eq!(released, vec![res]);
+    }
+
+    #[test]
+    fn printed_box_float_releases_only_a_single_use_print_box() {
+        let released_for = |sink: &str, same_block: bool| {
+            let mut caller = MirFunction::new("p".to_string(), TypeId::I64, Visibility::Private);
+            caller.closure_box_releases = true;
+            let (raw, bx, other) = (caller.new_vreg(), caller.new_vreg(), caller.new_vreg());
+            let body = caller.new_block();
+            let make_box = MirInst::BoxFloat { dest: bx, value: raw };
+            caller.blocks[0].instructions = vec![
+                MirInst::ConstFloat { dest: raw, value: 1.5 },
+                MirInst::ConstFloat { dest: other, value: 2.5 },
+            ];
+            caller.blocks[0].terminator = Terminator::Jump(body);
+            let mut insts = Vec::new();
+            if same_block {
+                insts.push(make_box);
+            } else {
+                caller.blocks[0].instructions.push(make_box);
+            }
+            match sink {
+                "return" => {
+                    caller.blocks[1].instructions = insts;
+                    caller.blocks[1].terminator = Terminator::Return(Some(bx));
+                }
+                "rt_any_add" => {
+                    insts.push(MirInst::Call {
+                        dest: Some(other),
+                        target: CallTarget::from_name("rt_any_add"),
+                        args: vec![bx, other],
+                    });
+                    caller.blocks[1].instructions = insts;
+                    caller.blocks[1].terminator = Terminator::Return(Some(other));
+                }
+                print_fn => {
+                    insts.push(MirInst::Call {
+                        dest: None,
+                        target: CallTarget::from_name(print_fn),
+                        args: vec![bx],
+                    });
+                    caller.blocks[1].instructions = insts;
+                    caller.blocks[1].terminator = Terminator::Return(Some(other));
+                }
+            }
+            let mut functions = vec![caller];
+            release_direct_lambda_call_boxes(&mut functions);
+            let insts: Vec<&MirInst> = functions[0].blocks.iter().flat_map(|b| b.instructions.iter()).collect();
+            let token_of: HashMap<VReg, VReg> = insts
+                .iter()
+                .filter_map(|inst| match inst {
+                    MirInst::Call {
+                        dest: Some(t),
+                        target,
+                        args,
+                    } if target.name() == "rt_float_unscoped_token" => Some((*t, args[0])),
+                    _ => None,
+                })
+                .collect();
+            let released = insts
+                .iter()
+                .filter_map(|inst| match inst {
+                    MirInst::Call { target, args, .. } if target.name() == "rt_float_release_fresh" => {
+                        Some(token_of[&args[0]])
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<VReg>>();
+            (released, bx)
+        };
+        let (released, bx) = released_for("print", true);
+        assert_eq!(released, vec![bx]);
+        let (released, bx) = released_for("rt_println_value", true);
+        assert_eq!(released, vec![bx]);
+        assert!(released_for("print", false).0.is_empty(), "cross-block box is kept");
+        assert!(released_for("rt_any_add", true).0.is_empty(), "any-arith operand may alias");
+        assert!(released_for("return", true).0.is_empty(), "returned box escapes");
     }
 }
