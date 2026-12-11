@@ -626,3 +626,68 @@ fn hir_accepts_guarded_and_optional_target_option_assignments() {
     super::parse_and_lower_lenient(mutable_var_src)
         .unwrap_or_else(|e| panic!("mutable var optional source: expected lenient HIR pass, got: {e}"));
 }
+
+/// Locals of `function` in `source`, as `(name, is_struct_payload)`.
+fn local_payload_views(source: &str, function: &str) -> Vec<(String, bool)> {
+    let module = parse_and_lower(source).unwrap_or_else(|e| panic!("expected HIR pass, got: {e}\n{source}"));
+    let function = module
+        .functions
+        .iter()
+        .find(|f| f.name == function)
+        .unwrap_or_else(|| panic!("function {function} exists"));
+    function
+        .locals
+        .iter()
+        .map(|local| {
+            let is_struct = matches!(module.types.get(local.ty), Some(crate::hir::types::HirType::Struct { .. }));
+            (local.name.clone(), is_struct)
+        })
+        .collect()
+}
+
+/// A presence guard narrows its Option subject to the payload inside the
+/// guarded block. When the block's own value IS the subject (`if l.?: l else:
+/// other()` as a match-arm value), narrowing typed the whole join -- and the
+/// `val` it initialises -- as the payload struct while the sibling arm still
+/// produced `P?`; `if val a = r` then read the Option box as a `P`. This is
+/// the shape of `right_element` in the pure-Simple array-concat lowering, and
+/// made the seed-built Stage 2 reject every typed `a.concat(b)`.
+/// doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md
+#[test]
+fn presence_guard_keeps_option_view_when_guarded_block_yields_the_subject() {
+    const PRELUDE: &str = "struct P:\n    kind: i64\n    span: i64\nfn other() -> P?:\n    Some(P(kind: 7, span: 9))\n";
+    let yielding = [
+        (
+            "then-arm yields the subject",
+            "fn pick(l: P?, k: i64) -> i64:\n    val r = match k:\n        case 1:\n            if l.?: l else: other()\n        case _: other()\n    if val a = r:\n        return a.kind\n    0\n",
+        ),
+        (
+            "nested tail if yields the subject",
+            "fn pick(l: P?, k: i64) -> i64:\n    val r = match k:\n        case 1:\n            if l.?:\n                if k > 0: l else: other()\n            else:\n                other()\n        case _: other()\n    if val a = r:\n        return a.kind\n    0\n",
+        ),
+        (
+            "else-arm of an absence test yields the subject",
+            "fn pick(l: P?, k: i64) -> i64:\n    val r = match k:\n        case 1:\n            if l.is_none(): other() else: l\n        case _: other()\n    if val a = r:\n        return a.kind\n    0\n",
+        ),
+    ];
+    for (label, body) in yielding {
+        let locals = local_payload_views(&format!("{PRELUDE}{body}"), "pick");
+        assert!(
+            !locals.iter().any(|(name, is_struct)| name == "l" && *is_struct),
+            "{label}: subject must not be narrowed to the payload: {locals:?}"
+        );
+        assert!(
+            locals.iter().any(|(name, is_struct)| name == "r" && !*is_struct),
+            "{label}: the joined value keeps its Option type: {locals:?}"
+        );
+    }
+
+    // Non-vacuity: a guarded block that only reads through the subject is
+    // still narrowed (the behaviour the guard exists for).
+    let reading = "fn pick(l: P?, k: i64) -> i64:\n    if l.?:\n        return l.kind\n    0\n";
+    let locals = local_payload_views(&format!("{PRELUDE}{reading}"), "pick");
+    assert!(
+        locals.iter().any(|(name, is_struct)| name == "l" && *is_struct),
+        "field read under a presence guard still narrows: {locals:?}"
+    );
+}

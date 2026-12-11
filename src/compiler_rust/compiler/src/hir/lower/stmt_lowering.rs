@@ -97,10 +97,40 @@ fn diverging_absence_guard_subject(node: &Node) -> Option<&str> {
     absence_guard_subject_expr(&if_stmt.condition)
 }
 
+/// True when the value of a statement list -- its last statement, looking
+/// through a tail `if`/`elif`/`else` or `match` -- is the bare name itself.
+/// Such a block hands the Option on to whatever joins it (`if x.?: x else:
+/// other()` as a match-arm or `val` value), so the name is still an Option
+/// view there.
+fn tail_value_is_name(stmts: &[Node], is_name: &dyn Fn(&Expr) -> bool) -> bool {
+    match stmts.last() {
+        Some(Node::Expression(expr)) => is_name(expr),
+        Some(Node::If(stmt)) => {
+            tail_value_is_name(&stmt.then_block.statements, is_name)
+                || stmt
+                    .elif_branches
+                    .iter()
+                    .any(|(_, _, block)| tail_value_is_name(&block.statements, is_name))
+                || stmt
+                    .else_block
+                    .as_ref()
+                    .is_some_and(|block| tail_value_is_name(&block.statements, is_name))
+        }
+        Some(Node::Match(stmt)) => stmt
+            .arms
+            .iter()
+            .any(|arm| tail_value_is_name(&arm.body.statements, is_name)),
+        _ => false,
+    }
+}
+
 /// True when any later statement still uses `name` -- or a bare alias of it
 /// (`val a = name`, transitively), which inherits the narrowed type -- as an
 /// Option or assigns it, so narrowing to the payload would change that
-/// statement's meaning.
+/// statement's meaning. The tail's own value counts as such a use: narrowing
+/// `x` in `if x.?: x else: other()` typed the join as the payload while the
+/// sibling arm still produced `T?`
+/// (doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md).
 fn tail_keeps_optional_view(name: &str, tail: &[Node]) -> bool {
     let names = std::cell::RefCell::new(vec![name.to_string()]);
     loop {
@@ -172,6 +202,9 @@ fn tail_keeps_optional_view(name: &str, tail: &[Node]) -> bool {
         Node::Match(stmt) => is_name(&stmt.subject),
         _ => false,
     };
+    if tail_value_is_name(tail, &is_name) {
+        return true;
+    }
     let probe = super::module_lowering::AstProbe { expr: &expr_probe, node: &node_probe };
     tail.iter().any(|node| super::module_lowering::node_any(node, &probe))
 }
