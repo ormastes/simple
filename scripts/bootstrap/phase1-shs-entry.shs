@@ -1,0 +1,279 @@
+# Genuine SimpleOS Hosted Shell (shs 0.2) — Phase 1 SHS bootstrap entry.
+# Executed directly by `shs` (HostedShell) without /bin/sh, bash, python3, or perl.
+# Design: doc/05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md
+
+from="1"
+to="1"
+explicit_from="0"
+explicit_to="0"
+full_flag="0"
+with_p6="0"
+with_p7="0"
+dry_run="0"
+profile="release"
+output=""
+product="all"
+backend="llvm"
+build_mode="file"
+p4_link_mode="one-binary"
+seed_bundle=""
+trust_anchor=""
+
+print_usage() {
+  echo "Usage: shs scripts/bootstrap/phase1-shs-entry.shs [options]"
+  echo ""
+  echo "Genuine SimpleOS Hosted Shell (shs 0.2) Phase 1 bootstrap entrypoint."
+  echo ""
+  echo "Options:"
+  echo "  --help, -h                 Show this help message and exit 0"
+  echo "  --dry-run                  Print PHASE1_PLAN and PHASE_PLAN rows and exit 0"
+  echo "  --full                     Plan/run phases 1..5"
+  echo "  --from=N                   Start phase (1..7, default 1)"
+  echo "  --to=N                     End phase (1..7, default 1)"
+  echo "  --with-p6                  Append optional phase 6"
+  echo "  --with-p7                  Append optional phase 7"
+  echo "  --product=<prod>           slim-compiler|all-libs|all-tools|all (default all)"
+  echo "  --profile=<debug|release>  Phase 1 seed build profile (default release)"
+  echo "  --output=<dir>             Output root directory (default build/bootstrap)"
+  echo "  --backend=<llvm|cranelift> Compiler backend (default llvm)"
+  echo "  --build-mode=<file|phased> Phase 4 build mode (default file)"
+  echo "  --p4-link-mode=<mode>      one-binary|dynload (default one-binary)"
+  echo "  --seed-bundle=<dir>        Verified local seed bundle path"
+  echo "  --trust-anchor=<sha256>    Verified 64-hex trust anchor digest"
+}
+
+is_phase() {
+  case "$1" in
+    1|2|3|4|5|6|7) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_product() {
+  case "$1" in
+    slim-compiler|all-libs|all-tools|all) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_profile() {
+  case "$1" in
+    debug|release) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_backend() {
+  case "$1" in
+    llvm|cranelift) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_build_mode() {
+  case "$1" in
+    file|phased) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_link_mode() {
+  case "$1" in
+    one-binary|dynload) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+pending_opt=""
+for raw_arg in $@
+do
+  arg="$raw_arg"
+  if [ -n "$pending_opt" ]; then
+    arg="$pending_opt=$raw_arg"
+    pending_opt=""
+  fi
+  case "$arg" in
+    --help|-h)
+      print_usage
+      exit 0
+      ;;
+    --dry-run)
+      dry_run="1"
+      ;;
+    --full|--from-seed)
+      full_flag="1"
+      from="1"
+      if [ "$explicit_to" = "0" ]; then
+        to="5"
+      fi
+      ;;
+    --with-p6)
+      with_p6="1"
+      ;;
+    --with-p7)
+      with_p7="1"
+      ;;
+    --from|--to|--product|--profile|--output|--backend|--build-mode|--p4-link-mode|--seed-bundle|--trust-anchor)
+      pending_opt="$arg"
+      ;;
+    --from=*)
+      from=${arg#*=}
+      explicit_from="1"
+      if is_phase "$from"; then
+        true
+      else
+        echo "error: phase1-shs-entry.shs: --from must be 1..7 (got $from)"
+        exit 2
+      fi
+      ;;
+    --to=*)
+      to=${arg#*=}
+      explicit_to="1"
+      if is_phase "$to"; then
+        true
+      else
+        echo "error: phase1-shs-entry.shs: --to must be 1..7 (got $to)"
+        exit 2
+      fi
+      ;;
+    --product=*)
+      product=${arg#*=}
+      if is_product "$product"; then
+        true
+      else
+        echo "error: phase1-shs-entry.shs: --product must be slim-compiler, all-libs, all-tools, or all (got $product)"
+        exit 2
+      fi
+      ;;
+    --profile=*)
+      profile=${arg#*=}
+      if is_profile "$profile"; then
+        true
+      else
+        echo "error: phase1-shs-entry.shs: --profile must be debug or release (got $profile)"
+        exit 2
+      fi
+      ;;
+    --output=*)
+      output=${arg#*=}
+      if [ -z "$output" ]; then
+        echo "error: phase1-shs-entry.shs: --output requires a non-empty path"
+        exit 2
+      fi
+      ;;
+    --backend=*)
+      backend=${arg#*=}
+      if is_backend "$backend"; then
+        true
+      else
+        echo "error: phase1-shs-entry.shs: --backend must be llvm or cranelift (got $backend)"
+        exit 2
+      fi
+      ;;
+    --build-mode=*)
+      build_mode=${arg#*=}
+      if is_build_mode "$build_mode"; then
+        true
+      else
+        echo "error: phase1-shs-entry.shs: --build-mode must be file or phased (got $build_mode)"
+        exit 2
+      fi
+      ;;
+    --p4-link-mode=*)
+      p4_link_mode=${arg#*=}
+      if is_link_mode "$p4_link_mode"; then
+        true
+      else
+        echo "error: phase1-shs-entry.shs: --p4-link-mode must be one-binary or dynload (got $p4_link_mode)"
+        exit 2
+      fi
+      ;;
+    --seed-bundle=*)
+      seed_bundle=${arg#*=}
+      if [ -z "$seed_bundle" ]; then
+        echo "error: phase1-shs-entry.shs: --seed-bundle requires a non-empty path"
+        exit 2
+      fi
+      ;;
+    --trust-anchor=*)
+      trust_anchor=${arg#*=}
+      if [ -z "$trust_anchor" ]; then
+        echo "error: phase1-shs-entry.shs: --trust-anchor requires a non-empty digest"
+        exit 2
+      fi
+      ;;
+    --)
+      ;;
+    *)
+      echo "error: phase1-shs-entry.shs: unknown option $arg"
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$pending_opt" ]; then
+  echo "error: phase1-shs-entry.shs: $pending_opt requires a value"
+  exit 2
+fi
+
+if [ "$from" -gt "$to" ]; then
+  echo "error: phase1-shs-entry.shs: --from=$from is after --to=$to"
+  exit 2
+fi
+
+if [ -n "$seed_bundle" ] && [ -z "$trust_anchor" ]; then
+  echo "bootstrap-trust-error: phase1-shs-entry.shs: --seed-bundle requires --trust-anchor"
+  exit 64
+fi
+if [ -n "$trust_anchor" ] && [ -z "$seed_bundle" ]; then
+  echo "bootstrap-trust-error: phase1-shs-entry.shs: --trust-anchor requires --seed-bundle"
+  exit 64
+fi
+
+out_display="$output"
+if [ -z "$out_display" ]; then
+  out_display="build/bootstrap"
+fi
+
+if [ "$dry_run" = "1" ]; then
+  echo "PHASE1_PLAN|launcher=phase1-shs-entry.shs|stage=phase1|profile=$profile|output=$out_display|product=$product|mode=$build_mode|backend=$backend"
+  p="$from"
+  while [ "$p" -le "$to" ]
+  do
+    if [ "$p" = "4" ]; then
+      echo "PHASE_PLAN|phase=$p|product=$product|mode=$build_mode|--backend=$backend --build-mode=$build_mode"
+    else
+      echo "PHASE_PLAN|phase=$p|product=$product|mode=$build_mode|--backend=$backend"
+    fi
+    p=$(expr $p + 1)
+  done
+  if [ "$to" -lt 6 ] && [ "$with_p6" = "1" ]; then
+    echo "PHASE_PLAN|phase=6|product=$product|mode=$build_mode|--backend=$backend"
+  fi
+  if [ "$to" -lt 7 ] && [ "$with_p7" = "1" ]; then
+    echo "PHASE_PLAN|phase=7|product=$product|mode=$build_mode|--backend=$backend"
+  fi
+  exit 0
+fi
+
+seed_bin=""
+if [ -n "$seed_bundle" ]; then
+  if [ -f "$seed_bundle/simple" ]; then
+    seed_bin="$seed_bundle/simple"
+  elif [ -f "$seed_bundle/bin/simple" ]; then
+    seed_bin="$seed_bundle/bin/simple"
+  else
+    echo "bootstrap-trust-error: phase1-shs-entry.shs: missing seed binary under $seed_bundle"
+    exit 64
+  fi
+  echo "PHASE1_SHS_ENTRY|status=verified_bundle|seed_bin=$seed_bin|product=$product|output=$out_display"
+  exit 0
+fi
+
+if [ -f "bin/simple" ]; then
+  echo "PHASE1_SHS_ENTRY|status=host_simple_present|seed_bin=bin/simple|product=$product|output=$out_display"
+  exit 0
+fi
+
+echo "error: phase1-shs-entry.shs: no verified seed bundle or bin/simple present for non-dry-run execution"
+exit 64

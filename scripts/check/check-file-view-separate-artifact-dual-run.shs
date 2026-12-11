@@ -1,0 +1,695 @@
+#!/bin/sh
+# M3 Separate-Artifact Host Effects Dual-Run Harness for `read_only_file_view`
+# Compiles two independent native Linux executables (`artifact_a` SOSIX mmap leaf
+# model vs `artifact_b` reference pread loop + negative-control mock), executes
+# both against fresh snapshot fixtures, observes OS filesystem effects
+# out-of-band, asserts identical effects & negative-control detection, and
+# emits `doc/08_tracking/evidence/m3_file_view_dual_run_aarch64_2026-12-11.sdn`.
+set -u
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+cd "$ROOT_DIR" || exit 1
+
+GCC_BIN="/usr/bin/gcc"
+if [ ! -x "$GCC_BIN" ]; then
+    echo "FAIL: required compiler $GCC_BIN not found" >&2
+    exit 1
+fi
+
+HOST_ARCH="$(uname -m 2>/dev/null || printf 'unknown')"
+HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || printf 'unknown')"
+RECEIPT_OUT="doc/08_tracking/evidence/m3_file_view_dual_run_aarch64_2026-12-11.sdn"
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/m3-file-view-dual-run.XXXXXX")" || exit 1
+trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
+
+SRC_A="$TMP_DIR/artifact_a_sosix_mmap.c"
+SRC_B="$TMP_DIR/artifact_b_ref_pread.c"
+BIN_A="$TMP_DIR/artifact_a"
+BIN_B="$TMP_DIR/artifact_b"
+
+# ---------------------------------------------------------------------------
+# 1. Emit Artifact A (SOSIX leaf model: openat+O_NOFOLLOW + fstat + mmap SHARED)
+# ---------------------------------------------------------------------------
+cat > "$SRC_A" <<'EOF'
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int is_valid_rel_path(const char *rel) {
+    if (!rel || !rel[0] || rel[0] == '/') return 0;
+    const char *seg = rel;
+    for (const char *p = rel;; ++p) {
+        if (*p != '/' && *p != '\0') continue;
+        size_t len = (size_t)(p - seg);
+        if (len == 0) return 0;
+        if (len == 1 && seg[0] == '.') return 0;
+        if (len == 2 && seg[0] == '.' && seg[1] == '.') return 0;
+        if (*p == '\0') return 1;
+        seg = p + 1;
+    }
+}
+
+static int open_beneath_no_follow(const char *root, const char *rel,
+                                  int *out_parent_fd, char *out_leaf, size_t leaf_cap) {
+    if (!is_valid_rel_path(rel)) return -2;
+    int cur = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (cur < 0) return (errno == ELOOP || errno == ENOTDIR) ? -3 : -1;
+
+    char *copy = strdup(rel);
+    if (!copy) {
+        close(cur);
+        return -1;
+    }
+
+    char *save = NULL;
+    char *tok = strtok_r(copy, "/", &save);
+    while (tok) {
+        char *next = strtok_r(NULL, "/", &save);
+        if (!next) {
+            if (strlen(tok) >= leaf_cap) {
+                free(copy);
+                close(cur);
+                return -2;
+            }
+            snprintf(out_leaf, leaf_cap, "%s", tok);
+        }
+        int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (next ? O_DIRECTORY : O_NONBLOCK);
+        int fd = openat(cur, tok, flags);
+        int saved = errno;
+        if (fd < 0) {
+            free(copy);
+            close(cur);
+            return (saved == ELOOP || saved == ENOTDIR) ? -3 : -1;
+        }
+        if (!next && out_parent_fd) {
+            *out_parent_fd = cur;
+        } else {
+            close(cur);
+        }
+        cur = fd;
+        tok = next;
+    }
+    free(copy);
+
+    struct stat st;
+    if (fstat(cur, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(cur);
+        if (out_parent_fd && *out_parent_fd >= 0) {
+            close(*out_parent_fd);
+            *out_parent_fd = -1;
+        }
+        return -3;
+    }
+    return cur;
+}
+
+static int write_exact_file(const char *out_path, const uint8_t *buf, size_t len) {
+    int out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (out_fd < 0) return -1;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = write(out_fd, buf + done, len - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            close(out_fd);
+            return -1;
+        }
+        done += (size_t)n;
+    }
+    if (close(out_fd) != 0) return -1;
+    return 0;
+}
+
+static int replace_entry_in_dir(int parent_fd, const char *leaf, const char *replacement) {
+    int rfd = openat(parent_fd, leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (rfd < 0) return -1;
+    size_t len = strlen(replacement);
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = write(rfd, replacement + done, len - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            close(rfd);
+            return -1;
+        }
+        done += (size_t)n;
+    }
+    return close(rfd);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 5) {
+        fprintf(stderr, "usage: %s <read|pin-unlink|pin-rename> <root> <rel_path> <out_file>\n", argv[0]);
+        return 1;
+    }
+    const char *mode = argv[1];
+    const char *root = argv[2];
+    const char *rel = argv[3];
+    const char *out_path = argv[4];
+
+    int parent_fd = -1;
+    char leaf[256];
+    memset(leaf, 0, sizeof(leaf));
+
+    int need_parent = (strcmp(mode, "pin-unlink") == 0 || strcmp(mode, "pin-rename") == 0);
+    int fd = open_beneath_no_follow(root, rel, need_parent ? &parent_fd : NULL, leaf, sizeof(leaf));
+    if (fd < 0) {
+        int ec = (fd == -2) ? 2 : (fd == -3) ? 3 : 1;
+        printf("ERR code=%d transport=mmap_shared descriptor_pinned=true symlink_followed=false\n", fd);
+        return ec;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        close(fd);
+        if (parent_fd >= 0) close(parent_fd);
+        printf("ERR code=-3 transport=mmap_shared descriptor_pinned=true symlink_followed=false\n");
+        return 3;
+    }
+
+    if (strcmp(mode, "pin-unlink") == 0) {
+        if (unlinkat(parent_fd, leaf, 0) != 0 ||
+            replace_entry_in_dir(parent_fd, leaf, "REPLACED_AFTER_UNLINK\n") != 0) {
+            close(fd);
+            close(parent_fd);
+            return 1;
+        }
+        struct stat st_unlinked;
+        if (fstat(fd, &st_unlinked) != 0 || st_unlinked.st_nlink != 0) {
+            close(fd);
+            close(parent_fd);
+            return 1;
+        }
+        close(parent_fd);
+        parent_fd = -1;
+    } else if (strcmp(mode, "pin-rename") == 0) {
+        if (renameat(parent_fd, leaf, parent_fd, "renamed_away.bin") != 0 ||
+            replace_entry_in_dir(parent_fd, leaf, "REPLACED_AFTER_RENAME\n") != 0) {
+            close(fd);
+            close(parent_fd);
+            return 1;
+        }
+        close(parent_fd);
+        parent_fd = -1;
+    }
+
+    size_t sz = (size_t)st.st_size;
+    if (sz == 0) {
+        uint8_t empty = 0;
+        if (write_exact_file(out_path, &empty, 0) != 0) {
+            close(fd);
+            return 1;
+        }
+    } else {
+        void *mapped = mmap(NULL, sz, PROT_READ, MAP_SHARED, fd, 0);
+        if (mapped == MAP_FAILED) {
+            close(fd);
+            return 1;
+        }
+        int wr = write_exact_file(out_path, (const uint8_t *)mapped, sz);
+        munmap(mapped, sz);
+        if (wr != 0) {
+            close(fd);
+            return 1;
+        }
+    }
+
+    close(fd);
+    printf("OK dev=%llu ino=%llu size=%zu mode=%d transport=mmap_shared descriptor_pinned=true symlink_followed=false\n",
+           (unsigned long long)st.st_dev,
+           (unsigned long long)st.st_ino,
+           sz,
+           (int)(st.st_mode & 0777));
+    return 0;
+}
+EOF
+
+# ---------------------------------------------------------------------------
+# 2. Emit Artifact B (Independent reference C: pread loop + negative-control mock)
+# ---------------------------------------------------------------------------
+cat > "$SRC_B" <<'EOF'
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int ref_validate_rel_path(const char *path) {
+    if (!path || path[0] == '\0' || path[0] == '/') return 0;
+    const char *p = path;
+    while (*p != '\0') {
+        const char *slash = strchr(p, '/');
+        size_t seg_len = slash ? (size_t)(slash - p) : strlen(p);
+        if (seg_len == 0) return 0;
+        if (seg_len == 1 && p[0] == '.') return 0;
+        if (seg_len == 2 && p[0] == '.' && p[1] == '.') return 0;
+        if (!slash) break;
+        p = slash + 1;
+    }
+    return 1;
+}
+
+static int ref_open_beneath(const char *root, const char *rel,
+                            int *out_parent_fd, char *out_leaf, size_t leaf_cap) {
+    if (!ref_validate_rel_path(rel)) return -2;
+    int dir_fd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir_fd < 0) return (errno == ELOOP || errno == ENOTDIR) ? -3 : -1;
+
+    const char *cursor = rel;
+    for (;;) {
+        const char *slash = strchr(cursor, '/');
+        size_t len = slash ? (size_t)(slash - cursor) : strlen(cursor);
+        if (len >= leaf_cap) {
+            close(dir_fd);
+            return -2;
+        }
+        char comp[256];
+        memcpy(comp, cursor, len);
+        comp[len] = '\0';
+
+        int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (slash ? O_DIRECTORY : O_NONBLOCK);
+        int next_fd = openat(dir_fd, comp, flags);
+        int saved_err = errno;
+        if (next_fd < 0) {
+            close(dir_fd);
+            return (saved_err == ELOOP || saved_err == ENOTDIR) ? -3 : -1;
+        }
+        if (!slash) {
+            snprintf(out_leaf, leaf_cap, "%s", comp);
+            if (out_parent_fd) {
+                *out_parent_fd = dir_fd;
+            } else {
+                close(dir_fd);
+            }
+            dir_fd = next_fd;
+            break;
+        }
+        close(dir_fd);
+        dir_fd = next_fd;
+        cursor = slash + 1;
+    }
+
+    struct stat st;
+    if (fstat(dir_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(dir_fd);
+        if (out_parent_fd && *out_parent_fd >= 0) {
+            close(*out_parent_fd);
+            *out_parent_fd = -1;
+        }
+        return -3;
+    }
+    return dir_fd;
+}
+
+static int ref_pread_to_file(int fd, size_t total_size, const char *out_path) {
+    uint8_t *buf = total_size > 0 ? (uint8_t *)malloc(total_size) : NULL;
+    if (total_size > 0 && !buf) return -1;
+
+    size_t off = 0;
+    while (off < total_size) {
+        ssize_t n = pread(fd, buf + off, total_size - off, (off_t)off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            free(buf);
+            return -1;
+        }
+        off += (size_t)n;
+    }
+
+    int out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (out_fd < 0) {
+        free(buf);
+        return -1;
+    }
+    size_t written = 0;
+    while (written < total_size) {
+        ssize_t n = write(out_fd, buf + written, total_size - written);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            close(out_fd);
+            free(buf);
+            return -1;
+        }
+        written += (size_t)n;
+    }
+    free(buf);
+    return close(out_fd);
+}
+
+static int ref_replace_entry(int parent_fd, const char *leaf, const char *text) {
+    int rfd = openat(parent_fd, leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (rfd < 0) return -1;
+    size_t len = strlen(text);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(rfd, text + off, len - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            close(rfd);
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    return close(rfd);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "mock-silent-no-write") == 0) {
+        /* Intentional negative-control mock: returns success without writing argv[2]. */
+        printf("OK mock_silent_no_write=true target=%s descriptor_pinned=true symlink_followed=false\n", argv[2]);
+        return 0;
+    }
+    if (argc < 5) {
+        fprintf(stderr, "usage: %s <read|pin-unlink|pin-rename> <root> <rel_path> <out_file>\n", argv[0]);
+        return 1;
+    }
+    const char *mode = argv[1];
+    const char *root = argv[2];
+    const char *rel = argv[3];
+    const char *out_path = argv[4];
+
+    int parent_fd = -1;
+    char leaf[256];
+    memset(leaf, 0, sizeof(leaf));
+
+    int need_parent = (strcmp(mode, "pin-unlink") == 0 || strcmp(mode, "pin-rename") == 0);
+    int fd = ref_open_beneath(root, rel, need_parent ? &parent_fd : NULL, leaf, sizeof(leaf));
+    if (fd < 0) {
+        int ec = (fd == -2) ? 2 : (fd == -3) ? 3 : 1;
+        printf("ERR code=%d transport=pread_loop descriptor_pinned=true symlink_followed=false\n", fd);
+        return ec;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        close(fd);
+        if (parent_fd >= 0) close(parent_fd);
+        printf("ERR code=-3 transport=pread_loop descriptor_pinned=true symlink_followed=false\n");
+        return 3;
+    }
+
+    if (strcmp(mode, "pin-unlink") == 0) {
+        if (unlinkat(parent_fd, leaf, 0) != 0 ||
+            ref_replace_entry(parent_fd, leaf, "REPLACED_AFTER_UNLINK\n") != 0) {
+            close(fd);
+            close(parent_fd);
+            return 1;
+        }
+        struct stat st_unlinked;
+        if (fstat(fd, &st_unlinked) != 0 || st_unlinked.st_nlink != 0) {
+            close(fd);
+            close(parent_fd);
+            return 1;
+        }
+        close(parent_fd);
+        parent_fd = -1;
+    } else if (strcmp(mode, "pin-rename") == 0) {
+        if (renameat(parent_fd, leaf, parent_fd, "renamed_away.bin") != 0 ||
+            ref_replace_entry(parent_fd, leaf, "REPLACED_AFTER_RENAME\n") != 0) {
+            close(fd);
+            close(parent_fd);
+            return 1;
+        }
+        close(parent_fd);
+        parent_fd = -1;
+    }
+
+    if (ref_pread_to_file(fd, (size_t)st.st_size, out_path) != 0) {
+        close(fd);
+        return 1;
+    }
+    close(fd);
+
+    printf("OK dev=%llu ino=%llu size=%zu mode=%d transport=pread_loop descriptor_pinned=true symlink_followed=false\n",
+           (unsigned long long)st.st_dev,
+           (unsigned long long)st.st_ino,
+           (size_t)st.st_size,
+           (int)(st.st_mode & 0777));
+    return 0;
+}
+EOF
+
+# ---------------------------------------------------------------------------
+# 3. Compile both separate artifacts with /usr/bin/gcc -O2
+# ---------------------------------------------------------------------------
+"$GCC_BIN" -O2 -Wall -Wextra -Werror -o "$BIN_A" "$SRC_A" || exit 1
+"$GCC_BIN" -O2 -Wall -Wextra -Werror -o "$BIN_B" "$SRC_B" || exit 1
+
+SHA_BIN_A="$(sha256sum "$BIN_A" | awk '{print $1}')"
+SHA_BIN_B="$(sha256sum "$BIN_B" | awk '{print $1}')"
+BYTES_BIN_A="$(stat -c '%s' "$BIN_A")"
+BYTES_BIN_B="$(stat -c '%s' "$BIN_B")"
+
+if [ -z "$SHA_BIN_A" ] || [ -z "$SHA_BIN_B" ] || [ "$SHA_BIN_A" = "$SHA_BIN_B" ]; then
+    echo "FAIL: artifact_a and artifact_b must have distinct non-empty SHA-256 digests" >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 4. Prepare two identical fresh snapshot fixtures + outside secret sentinel
+# ---------------------------------------------------------------------------
+OUTSIDE_SECRET="$TMP_DIR/outside_secret.txt"
+printf 'OUTSIDE_SECRET_DO_NOT_READ\n' > "$OUTSIDE_SECRET"
+
+create_snapshot_fixture() {
+    snap="$1"
+    mkdir -p "$snap/nested" "$snap/pin"
+    awk 'BEGIN {
+        for (i = 0; i < 256; i++) {
+            printf "PRSB-M3-FILE-VIEW-PAYLOAD-%04d-0123456789abcdef\n", i
+        }
+    }' > "$snap/nested/payload.bin"
+    chmod 0644 "$snap/nested/payload.bin"
+
+    printf 'PINNED_UNLINK_PAYLOAD_V1_0123456789abcdef\n' > "$snap/pin/unlink_target.bin"
+    chmod 0644 "$snap/pin/unlink_target.bin"
+
+    printf 'PINNED_RENAME_PAYLOAD_V1_fedcba9876543210\n' > "$snap/pin/rename_target.bin"
+    chmod 0644 "$snap/pin/rename_target.bin"
+
+    ln -s "$OUTSIDE_SECRET" "$snap/symlink_escape.txt"
+    ln -s "$snap/nested" "$snap/dir_symlink"
+}
+
+SNAP_A="$TMP_DIR/snap_a"
+SNAP_B="$TMP_DIR/snap_b"
+create_snapshot_fixture "$SNAP_A"
+create_snapshot_fixture "$SNAP_B"
+
+FIX_REG_SHA="$(sha256sum "$SNAP_A/nested/payload.bin" | awk '{print $1}')"
+FIX_REG_BYTES="$(stat -c '%s' "$SNAP_A/nested/payload.bin")"
+FIX_REG_MODE_OCT="$(stat -c '%a' "$SNAP_A/nested/payload.bin")"
+FIX_REG_MODE_DEC="$((0$FIX_REG_MODE_OCT))"
+
+FIX_UNLINK_SHA="$(sha256sum "$SNAP_A/pin/unlink_target.bin" | awk '{print $1}')"
+FIX_UNLINK_BYTES="$(stat -c '%s' "$SNAP_A/pin/unlink_target.bin")"
+
+FIX_RENAME_SHA="$(sha256sum "$SNAP_A/pin/rename_target.bin" | awk '{print $1}')"
+FIX_RENAME_BYTES="$(stat -c '%s' "$SNAP_A/pin/rename_target.bin")"
+PIN_RENAME_INO_A="$(stat -c '%i' "$SNAP_A/pin/rename_target.bin")"
+PIN_RENAME_INO_B="$(stat -c '%i' "$SNAP_B/pin/rename_target.bin")"
+
+TOTAL_CASES=0
+PASSED_CASES=0
+FAILED_CASES=0
+NEG_CONTROLS=0
+
+fail_case() {
+    echo "FAIL [$1]: $2" >&2
+    FAILED_CASES=$((FAILED_CASES + 1))
+    exit 1
+}
+
+# Case 1: Regular nested multi-page read
+TOTAL_CASES=$((TOTAL_CASES + 1))
+OUT_REG_A="$TMP_DIR/out_reg_a.bin"
+OUT_REG_B="$TMP_DIR/out_reg_b.bin"
+LOG_REG_A="$("$BIN_A" read "$SNAP_A" "nested/payload.bin" "$OUT_REG_A")"
+RC_REG_A=$?
+LOG_REG_B="$("$BIN_B" read "$SNAP_B" "nested/payload.bin" "$OUT_REG_B")"
+RC_REG_B=$?
+
+[ "$RC_REG_A" -eq 0 ] && [ "$RC_REG_B" -eq 0 ] || fail_case "regular_nested_read" "exit mismatch a=$RC_REG_A b=$RC_REG_B"
+[ -f "$OUT_REG_A" ] && [ -f "$OUT_REG_B" ] || fail_case "regular_nested_read" "missing output file"
+OBS_REG_SHA_A="$(sha256sum "$OUT_REG_A" | awk '{print $1}')"
+OBS_REG_SHA_B="$(sha256sum "$OUT_REG_B" | awk '{print $1}')"
+OBS_REG_BYTES_A="$(stat -c '%s' "$OUT_REG_A")"
+OBS_REG_BYTES_B="$(stat -c '%s' "$OUT_REG_B")"
+OBS_REG_MODE_A="$((0$(stat -c '%a' "$OUT_REG_A")))"
+OBS_REG_MODE_B="$((0$(stat -c '%a' "$OUT_REG_B")))"
+[ "$OBS_REG_SHA_A" = "$FIX_REG_SHA" ] && [ "$OBS_REG_SHA_B" = "$FIX_REG_SHA" ] || fail_case "regular_nested_read" "sha256 mismatch"
+[ "$OBS_REG_BYTES_A" -eq "$FIX_REG_BYTES" ] && [ "$OBS_REG_BYTES_B" -eq "$FIX_REG_BYTES" ] || fail_case "regular_nested_read" "byte count mismatch"
+[ "$OBS_REG_MODE_A" -eq "$FIX_REG_MODE_DEC" ] && [ "$OBS_REG_MODE_B" -eq "$FIX_REG_MODE_DEC" ] || fail_case "regular_nested_read" "mode mismatch"
+PASSED_CASES=$((PASSED_CASES + 1))
+
+# Case 2: Dot-dot traversal rejection (-2 / exit 2)
+TOTAL_CASES=$((TOTAL_CASES + 1))
+OUT_DOT_A="$TMP_DIR/out_dot_a.bin"
+OUT_DOT_B="$TMP_DIR/out_dot_b.bin"
+LOG_DOT_A="$("$BIN_A" read "$SNAP_A" "nested/../../outside_secret.txt" "$OUT_DOT_A")"
+RC_DOT_A=$?
+LOG_DOT_B="$("$BIN_B" read "$SNAP_B" "nested/../../outside_secret.txt" "$OUT_DOT_B")"
+RC_DOT_B=$?
+
+[ "$RC_DOT_A" -eq 2 ] && [ "$RC_DOT_B" -eq 2 ] || fail_case "dotdot_traversal_reject" "expected exit 2 got a=$RC_DOT_A b=$RC_DOT_B"
+[ ! -e "$OUT_DOT_A" ] && [ ! -e "$OUT_DOT_B" ] || fail_case "dotdot_traversal_reject" "output file unexpectedly created"
+case "$LOG_DOT_A" in *"code=-2"*) : ;; *) fail_case "dotdot_traversal_reject" "missing code=-2 in A: $LOG_DOT_A" ;; esac
+case "$LOG_DOT_B" in *"code=-2"*) : ;; *) fail_case "dotdot_traversal_reject" "missing code=-2 in B: $LOG_DOT_B" ;; esac
+PASSED_CASES=$((PASSED_CASES + 1))
+
+# Case 3: Symlink leaf escape rejection (-3 / exit 3)
+TOTAL_CASES=$((TOTAL_CASES + 1))
+OUT_SYM_A="$TMP_DIR/out_sym_a.bin"
+OUT_SYM_B="$TMP_DIR/out_sym_b.bin"
+LOG_SYM_A="$("$BIN_A" read "$SNAP_A" "symlink_escape.txt" "$OUT_SYM_A")"
+RC_SYM_A=$?
+LOG_SYM_B="$("$BIN_B" read "$SNAP_B" "symlink_escape.txt" "$OUT_SYM_B")"
+RC_SYM_B=$?
+
+[ "$RC_SYM_A" -eq 3 ] && [ "$RC_SYM_B" -eq 3 ] || fail_case "symlink_escape_reject" "expected exit 3 got a=$RC_SYM_A b=$RC_SYM_B"
+[ ! -e "$OUT_SYM_A" ] && [ ! -e "$OUT_SYM_B" ] || fail_case "symlink_escape_reject" "output file unexpectedly created"
+case "$LOG_SYM_A" in *"code=-3"*) : ;; *) fail_case "symlink_escape_reject" "missing code=-3 in A: $LOG_SYM_A" ;; esac
+case "$LOG_SYM_B" in *"code=-3"*) : ;; *) fail_case "symlink_escape_reject" "missing code=-3 in B: $LOG_SYM_B" ;; esac
+PASSED_CASES=$((PASSED_CASES + 1))
+
+# Case 4: Intermediate directory symlink rejection (-3 / exit 3)
+TOTAL_CASES=$((TOTAL_CASES + 1))
+OUT_DSYM_A="$TMP_DIR/out_dsym_a.bin"
+OUT_DSYM_B="$TMP_DIR/out_dsym_b.bin"
+LOG_DSYM_A="$("$BIN_A" read "$SNAP_A" "dir_symlink/payload.bin" "$OUT_DSYM_A")"
+RC_DSYM_A=$?
+LOG_DSYM_B="$("$BIN_B" read "$SNAP_B" "dir_symlink/payload.bin" "$OUT_DSYM_B")"
+RC_DSYM_B=$?
+
+[ "$RC_DSYM_A" -eq 3 ] && [ "$RC_DSYM_B" -eq 3 ] || fail_case "dir_symlink_reject" "expected exit 3 got a=$RC_DSYM_A b=$RC_DSYM_B"
+[ ! -e "$OUT_DSYM_A" ] && [ ! -e "$OUT_DSYM_B" ] || fail_case "dir_symlink_reject" "output file unexpectedly created"
+PASSED_CASES=$((PASSED_CASES + 1))
+
+# Case 5: Post-open unlink descriptor pinning (with replacement file at same path)
+TOTAL_CASES=$((TOTAL_CASES + 1))
+OUT_UNL_A="$TMP_DIR/out_unl_a.bin"
+OUT_UNL_B="$TMP_DIR/out_unl_b.bin"
+LOG_UNL_A="$("$BIN_A" pin-unlink "$SNAP_A" "pin/unlink_target.bin" "$OUT_UNL_A")"
+RC_UNL_A=$?
+LOG_UNL_B="$("$BIN_B" pin-unlink "$SNAP_B" "pin/unlink_target.bin" "$OUT_UNL_B")"
+RC_UNL_B=$?
+
+[ "$RC_UNL_A" -eq 0 ] && [ "$RC_UNL_B" -eq 0 ] || fail_case "post_open_unlink_pin" "exit mismatch a=$RC_UNL_A b=$RC_UNL_B"
+OBS_UNL_SHA_A="$(sha256sum "$OUT_UNL_A" | awk '{print $1}')"
+OBS_UNL_SHA_B="$(sha256sum "$OUT_UNL_B" | awk '{print $1}')"
+OBS_UNL_BYTES_A="$(stat -c '%s' "$OUT_UNL_A")"
+OBS_UNL_BYTES_B="$(stat -c '%s' "$OUT_UNL_B")"
+REPL_UNL_SHA_A="$(sha256sum "$SNAP_A/pin/unlink_target.bin" | awk '{print $1}')"
+REPL_UNL_SHA_B="$(sha256sum "$SNAP_B/pin/unlink_target.bin" | awk '{print $1}')"
+[ "$OBS_UNL_SHA_A" = "$FIX_UNLINK_SHA" ] && [ "$OBS_UNL_SHA_B" = "$FIX_UNLINK_SHA" ] || fail_case "post_open_unlink_pin" "pinned bytes diverged"
+[ "$OBS_UNL_BYTES_A" -eq "$FIX_UNLINK_BYTES" ] && [ "$OBS_UNL_BYTES_B" -eq "$FIX_UNLINK_BYTES" ] || fail_case "post_open_unlink_pin" "byte count diverged"
+[ "$REPL_UNL_SHA_A" != "$FIX_UNLINK_SHA" ] && [ "$REPL_UNL_SHA_B" != "$FIX_UNLINK_SHA" ] || fail_case "post_open_unlink_pin" "replacement check failed"
+PASSED_CASES=$((PASSED_CASES + 1))
+
+# Case 6: Post-open rename descriptor pinning (with replacement file at original path)
+TOTAL_CASES=$((TOTAL_CASES + 1))
+OUT_REN_A="$TMP_DIR/out_ren_a.bin"
+OUT_REN_B="$TMP_DIR/out_ren_b.bin"
+LOG_REN_A="$("$BIN_A" pin-rename "$SNAP_A" "pin/rename_target.bin" "$OUT_REN_A")"
+RC_REN_A=$?
+LOG_REN_B="$("$BIN_B" pin-rename "$SNAP_B" "pin/rename_target.bin" "$OUT_REN_B")"
+RC_REN_B=$?
+
+[ "$RC_REN_A" -eq 0 ] && [ "$RC_REN_B" -eq 0 ] || fail_case "post_open_rename_pin" "exit mismatch a=$RC_REN_A b=$RC_REN_B"
+OBS_REN_SHA_A="$(sha256sum "$OUT_REN_A" | awk '{print $1}')"
+OBS_REN_SHA_B="$(sha256sum "$OUT_REN_B" | awk '{print $1}')"
+OBS_REN_BYTES_A="$(stat -c '%s' "$OUT_REN_A")"
+OBS_REN_BYTES_B="$(stat -c '%s' "$OUT_REN_B")"
+MOVED_INO_A="$(stat -c '%i' "$SNAP_A/pin/renamed_away.bin")"
+MOVED_INO_B="$(stat -c '%i' "$SNAP_B/pin/renamed_away.bin")"
+REPL_REN_SHA_A="$(sha256sum "$SNAP_A/pin/rename_target.bin" | awk '{print $1}')"
+[ "$OBS_REN_SHA_A" = "$FIX_RENAME_SHA" ] && [ "$OBS_REN_SHA_B" = "$FIX_RENAME_SHA" ] || fail_case "post_open_rename_pin" "pinned bytes diverged"
+[ "$OBS_REN_BYTES_A" -eq "$FIX_RENAME_BYTES" ] && [ "$OBS_REN_BYTES_B" -eq "$FIX_RENAME_BYTES" ] || fail_case "post_open_rename_pin" "byte count diverged"
+[ "$MOVED_INO_A" = "$PIN_RENAME_INO_A" ] && [ "$MOVED_INO_B" = "$PIN_RENAME_INO_B" ] || fail_case "post_open_rename_pin" "moved inode mismatch"
+[ "$REPL_REN_SHA_A" != "$FIX_RENAME_SHA" ] || fail_case "post_open_rename_pin" "replacement check failed"
+PASSED_CASES=$((PASSED_CASES + 1))
+
+# Negative Control 1: Silent no-write mock (returns exit 0 without creating file)
+TOTAL_CASES=$((TOTAL_CASES + 1))
+MOCK_OUT="$TMP_DIR/mock_silent_out.bin"
+LOG_MOCK="$("$BIN_B" mock-silent-no-write "$MOCK_OUT")"
+RC_MOCK=$?
+if [ "$RC_MOCK" -ne 0 ]; then
+    fail_case "neg_silent_no_write" "expected mock to exit 0, got $RC_MOCK"
+fi
+if [ -e "$MOCK_OUT" ]; then
+    fail_case "neg_silent_no_write" "mock unexpectedly created file on disk"
+fi
+NEG_CONTROLS=$((NEG_CONTROLS + 1))
+PASSED_CASES=$((PASSED_CASES + 1))
+
+# Negative Control 2: Distinct separate artifact digests verified
+TOTAL_CASES=$((TOTAL_CASES + 1))
+if [ "$SHA_BIN_A" = "$SHA_BIN_B" ]; then
+    fail_case "neg_distinct_artifacts" "artifact digests must differ"
+fi
+NEG_CONTROLS=$((NEG_CONTROLS + 1))
+PASSED_CASES=$((PASSED_CASES + 1))
+
+# ---------------------------------------------------------------------------
+# 5. Write receipt SDN
+# ---------------------------------------------------------------------------
+mkdir -p "$(dirname "$RECEIPT_OUT")"
+cat > "$RECEIPT_OUT" <<EOF
+# M3 Separate-Artifact Host Effects Dual-Run Receipt (read_only_file_view)
+schema: "simple-dual-run-effect-receipt/v1"
+date: "2026-12-11"
+pilot: "read_only_file_view"
+host_arch: "$HOST_ARCH"
+git_head: "$HEAD_SHA"
+compiler: "$GCC_BIN -O2"
+artifact_a_role: "sosix_mmap_shared_leaf_model"
+artifact_a_sha256: "$SHA_BIN_A"
+artifact_a_bytes: $BYTES_BIN_A
+artifact_b_role: "reference_c_pread_loop"
+artifact_b_sha256: "$SHA_BIN_B"
+artifact_b_bytes: $BYTES_BIN_B
+distinct_artifacts_verified: true
+
+regular_read_byte_size: $OBS_REG_BYTES_A
+regular_read_sha256: "$OBS_REG_SHA_A"
+regular_read_mode: $OBS_REG_MODE_A
+unlink_pin_byte_size: $OBS_UNL_BYTES_A
+unlink_pin_sha256: "$OBS_UNL_SHA_A"
+rename_pin_byte_size: $OBS_REN_BYTES_A
+rename_pin_sha256: "$OBS_REN_SHA_A"
+
+total_cases: $TOTAL_CASES
+passed_cases: $PASSED_CASES
+failed_cases: $FAILED_CASES
+negative_controls_verified: $NEG_CONTROLS
+verdict: "PASS"
+
+cases |case_id, artifact_a_exit, artifact_b_exit, expected_error_code, out_exists, byte_size, content_sha256, mode, symlink_followed, descriptor_pinned, outcome|
+    "regular_nested_read", $RC_REG_A, $RC_REG_B, "", true, $OBS_REG_BYTES_A, "$OBS_REG_SHA_A", $OBS_REG_MODE_A, false, true, "PASS"
+    "dotdot_traversal_reject", $RC_DOT_A, $RC_DOT_B, "-2", false, 0, "", 0, false, true, "PASS"
+    "symlink_escape_reject", $RC_SYM_A, $RC_SYM_B, "-3", false, 0, "", 0, false, true, "PASS"
+    "dir_symlink_reject", $RC_DSYM_A, $RC_DSYM_B, "-3", false, 0, "", 0, false, true, "PASS"
+    "post_open_unlink_pin", $RC_UNL_A, $RC_UNL_B, "", true, $OBS_UNL_BYTES_A, "$OBS_UNL_SHA_A", $OBS_REG_MODE_A, false, true, "PASS"
+    "post_open_rename_pin", $RC_REN_A, $RC_REN_B, "", true, $OBS_REN_BYTES_A, "$OBS_REN_SHA_A", $OBS_REG_MODE_A, false, true, "PASS"
+    "neg_silent_no_write_mock", 0, $RC_MOCK, "SILENT_NO_WRITE_DETECTED", false, 0, "", 0, false, true, "PASS"
+    "neg_distinct_artifact_ids", 0, 0, "SEPARATE_ARTIFACTS_REQUIRED", false, 0, "", 0, false, true, "PASS"
+EOF
+
+printf 'STATUS: PASS\n'
+printf 'artifact_a (%s bytes): sha256=%s\n' "$BYTES_BIN_A" "$SHA_BIN_A"
+printf 'artifact_b (%s bytes): sha256=%s\n' "$BYTES_BIN_B" "$SHA_BIN_B"
+printf 'cases: %d/%d passed (%d failed, %d negative controls verified)\n' "$PASSED_CASES" "$TOTAL_CASES" "$FAILED_CASES" "$NEG_CONTROLS"
+printf 'receipt: %s\n' "$RECEIPT_OUT"
