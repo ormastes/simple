@@ -109,7 +109,7 @@ use compiler.frontend.trace_policy.{frontend_trace_suppressed, frontend_compiler
 use std.nogc_sync_mut.io.process_ops.{eprint}
 
 # Import expression parsing
-use compiler.frontend.core.parser_expr.{parse_expr, parse_or, parse_postfix_on, parse_binary_from, arrow_suppress_set, arrow_note_val, arrow_note_var, arrow_scope_enter, arrow_scope_leave, arrow_note_tuple}
+use compiler.frontend.core.parser_expr.{parse_expr, parse_or, parse_postfix_on, parse_binary_from, arrow_suppress_set, arrow_note_val, arrow_note_var, arrow_scope_enter, arrow_scope_leave, arrow_note_tuple, parser_pattern_depth_enter, parser_pattern_depth_leave}
 use compiler.frontend.core.lexer.{lex_snapshot_save, lex_snapshot_commit, lex_snapshot_rollback}
 use compiler.core.parser.{parser_tok_save, parser_tok_restore}
 use compiler.core.ast.{expr_assign, expr_compound_assign}
@@ -206,6 +206,22 @@ fn normalize_wildcard_pattern(pattern_idx: i64) -> i64:
     if rationale == "":
         return pattern_idx
     expr_ident("_", 0)
+
+fn is_mut_pattern_marker(pattern_idx: i64) -> bool:
+    if pattern_idx < 0:
+        return false
+    if expr_get_tag(pattern_idx) != EXPR_CALL:
+        return false
+    val callee_idx = expr_get_left(pattern_idx)
+    if callee_idx < 0 or expr_get_tag(callee_idx) != EXPR_IDENT:
+        return false
+    expr_get_str(callee_idx) == "__mut_pattern"
+
+fn mut_pattern_binding_name(pattern_idx: i64) -> text:
+    val args = expr_get_args(pattern_idx)
+    if args.len() > 0 and expr_get_tag(args[0]) == EXPR_IDENT:
+        return expr_get_str(args[0])
+    ""
 
 # ===== Type Inference Support =====
 
@@ -1939,16 +1955,19 @@ fn parse_if_stmt() -> i64:
         if par_kind_get() == TOK_KW_VAL or par_kind_get() == TOK_KW_VAR:
             parser_advance()
             val if_pattern_ph_prev = set_placeholder_transform_suppressed(true)
+            parser_pattern_depth_enter()
             val pattern_idx = parse_or()
+            parser_pattern_depth_leave()
             set_placeholder_transform_suppressed(if_pattern_ph_prev)
             val pattern_tag = expr_get_tag(pattern_idx)
+            val is_top_mut_bind = is_mut_pattern_marker(pattern_idx)
             if pattern_tag != EXPR_CALL and pattern_tag != EXPR_METHOD_CALL and pattern_tag != EXPR_FIELD_ACCESS and pattern_tag != EXPR_IDENT:
                 parser_error("expected identifier or constructor pattern after if val/var")
             parser_expect(TOK_ASSIGN)
             val init_expr = parse_expr()
             parser_expect(TOK_COLON)
             val then_body = parse_block()
-            if pattern_tag == EXPR_CALL or pattern_tag == EXPR_METHOD_CALL or pattern_tag == EXPR_FIELD_ACCESS:
+            if (pattern_tag == EXPR_CALL or pattern_tag == EXPR_METHOD_CALL or pattern_tag == EXPR_FIELD_ACCESS) and not is_top_mut_bind:
                 arm_kind.push(2)
             else:
                 # Preserve historical error recovery: after reporting an
@@ -2014,7 +2033,7 @@ fn parse_if_stmt() -> i64:
             else:
                 current_stmt = stmt_if_stmt(cond, current_body, elif_idx, decision_span)
         elif arm_kind[ai] == 1:
-            val bind_name = expr_get_str(arm_head[ai])
+            val bind_name = if is_mut_pattern_marker(arm_head[ai]): mut_pattern_binding_name(arm_head[ai]) else: expr_get_str(arm_head[ai])
             val bind_stmt = stmt_if_val_decl(bind_name, arm_init[ai], 0)
             val cond_expr = expr_binary(TOK_NEQ, expr_ident(bind_name, 0), expr_nil_lit(0), 0)
             expr_set_span(cond_expr, decision_span)
@@ -2145,9 +2164,12 @@ fn parse_while_stmt() -> i64:
     if par_kind_get() == TOK_KW_VAL or par_kind_get() == TOK_KW_VAR:
         parser_advance()  # consume val/var
         val while_pattern_ph_prev = set_placeholder_transform_suppressed(true)
+        parser_pattern_depth_enter()
         val pattern_idx = parse_or()
+        parser_pattern_depth_leave()
         set_placeholder_transform_suppressed(while_pattern_ph_prev)
         val pattern_tag = expr_get_tag(pattern_idx)
+        val is_top_mut_bind = is_mut_pattern_marker(pattern_idx)
         if pattern_tag != EXPR_CALL and pattern_tag != EXPR_METHOD_CALL and pattern_tag != EXPR_FIELD_ACCESS and pattern_tag != EXPR_IDENT:
             parser_error("expected identifier or constructor pattern after while val/var")
         parser_expect(100)  # consume =
@@ -2155,7 +2177,7 @@ fn parse_while_stmt() -> i64:
         parser_expect(161)  # consume :
         val body = parse_block()
 
-        if pattern_tag == EXPR_CALL or pattern_tag == EXPR_METHOD_CALL or pattern_tag == EXPR_FIELD_ACCESS:
+        if (pattern_tag == EXPR_CALL or pattern_tag == EXPR_METHOD_CALL or pattern_tag == EXPR_FIELD_ACCESS) and not is_top_mut_bind:
             # while true:
             #     match init:
             #         case PATTERN: <body>
@@ -2175,7 +2197,7 @@ fn parse_while_stmt() -> i64:
             expr_set_span(true_expr2, flat_span_new(decision_start, decision_start + 1, decision_line, decision_col))
             return stmt_while_stmt(true_expr2, loop_body, flat_span_new(decision_start, lex_token_start_get(), decision_line, decision_col))
 
-        val bind_name = expr_get_str(pattern_idx)
+        val bind_name = if is_top_mut_bind: mut_pattern_binding_name(pattern_idx) else: expr_get_str(pattern_idx)
         # Mark the synthetic binding so the interpreter unwraps Option only.
         val bind_stmt = stmt_if_val_decl(bind_name, init_expr, 0)
         val name_expr = expr_ident(bind_name, 0)
@@ -2424,6 +2446,7 @@ fn parse_match_arms_common() -> (i64, [i64]):
             #   match_arm_underscore_subpattern_becomes_lambda_2026-08-01.md
             var patterns: [i64] = []
             val ph_prev = set_placeholder_transform_suppressed(true)
+            parser_pattern_depth_enter()
             val case_arrow_prev = arrow_suppress_set(true)
             # `case complete b:` / `case dyn b:` region arms (§2 of
             # doc/05_design/compiler/hardening/critical_completeness_design_2026-08-21.md).
@@ -2489,6 +2512,7 @@ fn parse_match_arms_common() -> (i64, [i64]):
 
             # Pattern list is complete -- restore the caller's placeholder
             # setting so the guard and the arm body keep normal `_` semantics.
+            parser_pattern_depth_leave()
             set_placeholder_transform_suppressed(ph_prev)
 
             # Check for guard clause: case X if guard_expr:
@@ -2529,6 +2553,7 @@ fn parse_match_arms_common() -> (i64, [i64]):
             # `_` here is the wildcard pattern, not the lambda shorthand.
             var patterns: [i64] = []
             val cl_ph_prev = set_placeholder_transform_suppressed(true)
+            parser_pattern_depth_enter()
             val cl_arrow_prev = arrow_suppress_set(true)
             # `| Pat -> body`: a leading `|` opens an arm (README.md "preferred
             # arrow syntax"; owner decision 2026-11-09). Equivalent to
@@ -2539,6 +2564,7 @@ fn parse_match_arms_common() -> (i64, [i64]):
             while par_kind_get() == TOK_PIPE or par_kind_get() == TOK_COMMA:
                 parser_advance()
                 patterns.push(parse_expr())
+            parser_pattern_depth_leave()
             set_placeholder_transform_suppressed(cl_ph_prev)
 
             # Check for guard clause: pattern if guard_expr:
@@ -2691,6 +2717,7 @@ fn parse_receive_stmt() -> i64:
             parser_advance()
             var patterns: [i64] = []
             val receive_pattern_ph_prev = set_placeholder_transform_suppressed(true)
+            parser_pattern_depth_enter()
             patterns.push(parse_expr())
             while true:
                 kind = par_kind_get()
@@ -2713,6 +2740,7 @@ fn parse_receive_stmt() -> i64:
                     parser_advance()
                 kind = par_kind_get()
                 patterns.push(parse_expr())
+            parser_pattern_depth_leave()
             set_placeholder_transform_suppressed(receive_pattern_ph_prev)
             var guard_expr_idx: i64 = -1
             if par_kind_get() == 40:
@@ -2775,7 +2803,9 @@ fn parse_if_expr() -> i64:
             form = 3
             parser_advance()
             val if_expr_pattern_ph_prev = set_placeholder_transform_suppressed(true)
+            parser_pattern_depth_enter()
             pattern_idx = parse_or()
+            parser_pattern_depth_leave()
             set_placeholder_transform_suppressed(if_expr_pattern_ph_prev)
             val pattern_tag = expr_get_tag(pattern_idx)
             if pattern_tag != EXPR_CALL and pattern_tag != EXPR_METHOD_CALL and pattern_tag != EXPR_FIELD_ACCESS and pattern_tag != EXPR_IDENT:
@@ -2891,7 +2921,8 @@ fn parse_if_expr() -> i64:
         val pattern_idx = arm_patterns[ai]
         if pattern_idx >= 0:
             val pattern_tag = expr_get_tag(pattern_idx)
-            if pattern_tag == EXPR_CALL or pattern_tag == EXPR_METHOD_CALL or pattern_tag == EXPR_FIELD_ACCESS:
+            val is_top_mut_bind = is_mut_pattern_marker(pattern_idx)
+            if (pattern_tag == EXPR_CALL or pattern_tag == EXPR_METHOD_CALL or pattern_tag == EXPR_FIELD_ACCESS) and not is_top_mut_bind:
                 val rationale = extract_wildcard_rationale(pattern_idx)
                 val stored_pattern = normalize_wildcard_pattern(pattern_idx)
                 var arm_indices: [i64] = []
@@ -2905,7 +2936,7 @@ fn parse_if_expr() -> i64:
                 result = expr_match_expr(arm_inits[ai], arm_indices, 0)
             else:
                 val span_id = flat_span_new(arm_starts[ai], arm_ends[ai], arm_lines[ai], arm_cols[ai])
-                val bind_name = expr_get_str(pattern_idx)
+                val bind_name = if is_top_mut_bind: mut_pattern_binding_name(pattern_idx) else: expr_get_str(pattern_idx)
                 val bind_stmt = stmt_if_val_decl(bind_name, arm_inits[ai], 0)
                 val name_expr = expr_ident(bind_name, 0)
                 val nil_expr = expr_nil_lit(0)

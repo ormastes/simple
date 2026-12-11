@@ -72,11 +72,26 @@ pub(super) struct FunctionContext {
     /// ONCE). Only the write and arm checks read it; the local keeps its own
     /// type, so call boundaries are unchanged.
     pub fn_local_resolved_sigs: HashMap<usize, TypeId>,
+    /// Canonical origin local slot for immutable aliases of closure locals
+    /// (`val g = e`): every alias shares one slot in `fn_local_resolved_sigs`
+    /// and `fn_locals_literal_tail_only`.
+    pub fn_local_origins: HashMap<usize, usize>,
     /// Immutable lambda-closure locals whose result holds an array literal
     /// and whose body has no explicit `return`: the only closures whose
     /// result may match a declared unsized array by its tail type alone
     /// (`closure_literal_result_fits`).
     pub fn_locals_literal_tail_only: std::collections::HashSet<usize>,
+    /// Explicit early-`return` expression types collected from a lambda closure's
+    /// body, keyed by local slot (propagated across local aliases and
+    /// reassignments). Every fn-typed slot (call argument, annotated binding,
+    /// assignment, struct field, function return, `if`/`match` join) judges all
+    /// recorded early returns against the slot's declared result type.
+    pub fn_local_early_returns: HashMap<usize, Vec<TypeId>>,
+    /// Active lambda-body return expectation when lowering inside a lambda:
+    /// - `None`: directly inside the enclosing function (`return` uses `return_type`).
+    /// - `Some(None)`: inside a lambda with no contextual `fn(...) -> R` slot.
+    /// - `Some(Some(ret))`: inside a lambda whose contextual slot expects `ret`.
+    pub lambda_return_expected: Option<Option<TypeId>>,
     /// Immutable locals bound directly to an `x.?` exists-check (`val e = f().?`).
     /// They keep the 2026-11-09 nil-safe `.? == true/false` comparison, which
     /// the Optional-vs-bare E1003 rule exempts.
@@ -102,7 +117,10 @@ impl FunctionContext {
             unsafe_depth: 0,
             uninferred_locals: HashMap::new(),
             fn_local_resolved_sigs: HashMap::new(),
+            fn_local_origins: HashMap::new(),
             fn_locals_literal_tail_only: std::collections::HashSet::new(),
+            fn_local_early_returns: HashMap::new(),
+            lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
         }
     }
@@ -126,9 +144,24 @@ impl FunctionContext {
             unsafe_depth: 0,
             uninferred_locals: HashMap::new(),
             fn_local_resolved_sigs: HashMap::new(),
+            fn_local_origins: HashMap::new(),
             fn_locals_literal_tail_only: std::collections::HashSet::new(),
+            fn_local_early_returns: HashMap::new(),
+            lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
         }
+    }
+
+    pub fn canonical_fn_local(&self, mut idx: usize) -> usize {
+        let mut steps = 0usize;
+        while let Some(&parent) = self.fn_local_origins.get(&idx) {
+            if parent == idx || steps >= self.locals.len() {
+                break;
+            }
+            idx = parent;
+            steps += 1;
+        }
+        idx
     }
 
     /// (Re)bind the SPL-UNIT-002 facts of a local; `None` clears a fact so a

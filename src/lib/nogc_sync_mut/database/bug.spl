@@ -23,7 +23,7 @@ use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists}
 use std.io_runtime.{read_file_text_result}
 use std.nogc_sync_mut.database.csm_seal.{csm_verify, csm_strip_legacy_header, csm_seal_add, csm_seal_prune, csm_writer_algo, CSM_MISSING, CSM_CORRUPT}
 use nogc_sync_mut.database.checker.{DbIssue, check_duplicate_ids, check_valid_column,
-    check_empty_required, check_file_refs, check_enum_values, check_orphan_refs}
+    check_required_fields, check_empty_required, check_file_refs, check_enum_values, check_orphan_refs}
 use std.common.database.bug_tokens.{
     BugTokenCategory, BugTokenCount, BugTokenReading,
     BugTokenProvider, BugTokenSource, BugKnowledgeLink, BugTokenUsage,
@@ -43,6 +43,7 @@ export use std.common.database.bug_tokens.{
     bug_token_total, bug_token_total_four_v1, bug_token_reading_known
 }
 export BugSeverity, BugStatus, Bug, BugStats, BugDatabase
+export BugFixClaim, bug_fix_claim_columns
 export load_bug_database, load_bug_database_checked
 export merge_bug_database_shards_checked, bug_database_from_sdn
 export bug_shard_dir, create_bug_database
@@ -99,6 +100,18 @@ struct BugStats:
     p1: i64
     important: i64
     health: text  # "good" | "attention" | "critical"
+
+pub struct BugFixClaim:
+    bug_id: text
+    state: text         # "fixing", "waiting_verify", "released", "done"
+    session_id: text
+    claimed_at: text
+    heartbeat_at: text
+    prev_status: text
+    note: text
+
+pub fn bug_fix_claim_columns() -> [text]:
+    ["bug_id", "state", "session_id", "claimed_at", "heartbeat_at", "prev_status", "note"]
 
 # Completion token receipts live in std.common.database.bug_tokens (re-exported above).
 
@@ -329,6 +342,7 @@ pub fn create_bug_database(path: text) -> BugDatabase:
     ])
     db.set_table("bug_investigation_logs", log_table)
 
+    db.set_table("bug_fix_claims", SdnTable.new("bug_fix_claims", bug_fix_claim_columns()))
     db.set_table("bug_token_usage", SdnTable.new("bug_token_usage", bug_token_usage_columns()))
 
     bug_database_from_sdn(db)
@@ -703,6 +717,85 @@ class BugDatabase:
 
         result
 
+    # Current effective fix claim for a bug id (same holder rule as bug-claim.shs
+    # and bug-gen): earliest `fixing` row strictly after the newest non-`fixing`
+    # row; else the newest row when its state is `fixing` or `waiting_verify`.
+    fn active_claim(id: text) -> BugFixClaim?:
+        val table = match self.db.get_table("bug_fix_claims"):
+            case Some(t): t
+            case None: return None
+        var rows: [BugFixClaim] = []
+        for row in table.rows:
+            val bid = row.get("bug_id") ?? ""
+            if bid != id:
+                continue
+            rows.push(BugFixClaim(
+                bug_id: bid,
+                state: row.get("state") ?? "",
+                session_id: row.get("session_id") ?? "",
+                claimed_at: row.get("claimed_at") ?? "",
+                heartbeat_at: row.get("heartbeat_at") ?? "",
+                prev_status: row.get("prev_status") ?? "",
+                note: row.get("note") ?? ""
+            ))
+        if rows.len() == 0:
+            return None
+        var cut = ""
+        for item in rows:
+            if item.state != "fixing" and item.claimed_at > cut:
+                cut = item.claimed_at
+        var holder = -1
+        var i = 0
+        while i < rows.len():
+            val item = rows[i]
+            if item.state == "fixing" and item.claimed_at > cut:
+                if holder < 0 or item.claimed_at < rows[holder].claimed_at:
+                    holder = i
+            i = i + 1
+        if holder >= 0:
+            return Some(rows[holder])
+        var newest = -1
+        var j = 0
+        while j < rows.len():
+            if newest < 0 or rows[j].claimed_at >= rows[newest].claimed_at:
+                newest = j
+            j = j + 1
+        if newest >= 0:
+            val st = rows[newest].state
+            if st == "fixing" or st == "waiting_verify":
+                return Some(rows[newest])
+        None
+
+    # Session id currently fixing (or awaiting verification for) this bug, or "".
+    fn working_by(id: text) -> text:
+        match self.active_claim(id):
+            case Some(claim):
+                if claim.state == "fixing" or claim.state == "waiting_verify":
+                    return claim.session_id
+                ""
+            case None:
+                ""
+
+    # All active `fixing` claims across the merged database in deterministic order.
+    fn active_claims() -> [BugFixClaim]:
+        val table = match self.db.get_table("bug_fix_claims"):
+            case Some(t): t
+            case None: return []
+        var seen: [text] = []
+        var out: [BugFixClaim] = []
+        for row in table.rows:
+            val bid = row.get("bug_id") ?? ""
+            if bid == "" or seen.contains(bid):
+                continue
+            seen.push(bid)
+            match self.active_claim(bid):
+                case Some(claim):
+                    if claim.state == "fixing":
+                        out.push(claim)
+                case None:
+                    pass
+        out
+
     # Get bugs by status
     fn bugs_by_status(status: BugStatus) -> [Bug]:
         val status_str = status_to_string(status)
@@ -934,6 +1027,7 @@ class BugDatabase:
         val valid_statuses = [
             "open", "investigating", "confirmed", "fixed", "closed", "wontfix",
             "documented_limitation", "documented", "invalid", "cannot_reproduce", "fixing",
+            "fix-implemented-verification-pending", "wait-verify",
             "Open", "Investigating", "Confirmed", "Fixed", "Closed", "Wontfix"
         ]
         var seen_ids: Dict<text, text> = {}
@@ -1012,6 +1106,22 @@ class BugDatabase:
             case Some(log_table):
                 val orphan_issues = check_orphan_refs(log_table, "bug_id", bug_id_table, "id", db_name)
                 for issue in orphan_issues:
+                    issues.push(issue)
+            case None:
+                pass_do_nothing
+
+        val claims_table_opt = self.db.get_table("bug_fix_claims")
+        match claims_table_opt:
+            case Some(claims_table):
+                val claim_col_issues = check_required_fields(claims_table, bug_fix_claim_columns(), db_name)
+                for issue in claim_col_issues:
+                    issues.push(issue)
+                val claim_states = ["fixing", "waiting_verify", "released", "done", "claimed"]
+                val claim_state_issues = check_enum_values(claims_table, "state", claim_states, db_name)
+                for issue in claim_state_issues:
+                    issues.push(issue)
+                val orphan_claims = check_orphan_refs(claims_table, "bug_id", bug_id_table, "id", db_name)
+                for issue in orphan_claims:
                     issues.push(issue)
             case None:
                 pass_do_nothing

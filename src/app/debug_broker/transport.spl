@@ -100,25 +100,37 @@ pub fn broker_call(cfg: DaemonConfig, req: BrokerRequestV1, timeout_ms: i64) -> 
     # R27: the owner's advertised socket lane (named pipe / unix socket) when both sides can;
     # a connect failure falls back to file IPC under the same request id (the owner's ledger
     # dedups mutations, so a request is never run twice).
-    val lane = ipc_lane_transport_for(config_dir(cfg))
-    match lane.lane:
-        case IpcLaneV1.Socket:
-            val c = broker_sock_call(lane.endpoint, daemon_request_to_text(request_encode(req)), timeout_ms)
-            # An empty reply frame is the owner saying it could not publish an answer.
-            val resp = daemon_response_from_text(c.reply ?? "")
-            if resp.request_id != "":
-                return reply_or_error(req, resp)
-            if c.sent:
-                if op_changes_state(req.op):
-                    return reply_from_spool_timeout(req)
-                return broker_reply_v1(req.request_id, BrokerStatusV1.Error, "no reply on the socket lane: {c.error}", None, 0, 0, "")
-        case IpcLaneV1.File: ()
+    match broker_sock_try(cfg, req, timeout_ms):
+        case Some(r): return r
+        case None: pass
     val resp = daemon_submit_and_wait(request_encode(req), cfg, timeout_ms)
     if resp.request_id == "" and resp.status == -1:
         if op_changes_state(req.op):
             return reply_from_spool_timeout(req)
         return broker_reply_v1(req.request_id, BrokerStatusV1.Error, "no reply within deadline", None, 0, 0, "")
     reply_or_error(req, resp)
+
+# R27: try the owner's advertised socket lane. None = nothing was sent (no lane, or connect
+# failed): the caller falls back to file IPC under the same id. Once a request was SENT on the
+# lane, a failure is final (OutcomeUnknown for a mutation) and is never replayed on file IPC.
+fn broker_sock_try(cfg: DaemonConfig, req: BrokerRequestV1, timeout_ms: i64) -> BrokerReplyV1?:
+    val lane = ipc_lane_transport_for(config_dir(cfg))
+    match lane.lane:
+        case IpcLaneV1.Socket:
+            val c = broker_sock_call(lane.endpoint, daemon_request_to_text(request_encode(req)), timeout_ms)
+            broker_sock_outcome(req, c.sent, c.reply, c.error)
+        case IpcLaneV1.File: None
+
+pub fn broker_sock_outcome(req: BrokerRequestV1, sent: bool, reply: text?, error: text) -> BrokerReplyV1?:
+    # An empty reply frame is the owner saying it could not publish an answer.
+    val resp = daemon_response_from_text(reply ?? "")
+    if resp.request_id != "":
+        return Some(reply_or_error(req, resp))
+    if not sent:
+        return None
+    if op_changes_state(req.op):
+        return Some(reply_from_spool_timeout(req))
+    Some(broker_reply_v1(req.request_id, BrokerStatusV1.Error, "no reply on the socket lane: {error}", None, 0, 0, ""))
 
 fn reply_or_error(req: BrokerRequestV1, resp: DaemonResponse) -> BrokerReplyV1:
     match reply_decode(resp):
@@ -196,6 +208,11 @@ val WATCH_SLICE_MS: i64 = 250
 # known, answers OutcomeUnknown under the SAME id.
 pub fn broker_call_watching(cfg: DaemonConfig, req: BrokerRequestV1, timeout_ms: i64) -> BrokerReplyV1:
     # No broker_prepare_dirs here: the owner prepared its dirs, and on Windows that costs seconds.
+    # N7-P2-1: the socket lane first, under the same id, only while the named owner is current.
+    if broker_owner_current(cfg, req.incarnation):
+        match broker_sock_try(cfg, req, timeout_ms):
+            case Some(r): return r
+            case None: pass
     val id = daemon_submit(request_encode(req), cfg)
     if id == "":
         return broker_reply_v1(req.request_id, BrokerStatusV1.OwnerLost, "no live broker owner", None, 0, 0, "")

@@ -7,6 +7,8 @@
 //! Each case builds the single-module form and the split form and compares
 //! both with the expected value printed by `cons__consume()`.
 
+#![cfg(target_os = "linux")]
+
 use super::object_cache_slice_tests::{run_consume, Fixture};
 
 const OTHER: &str = "fn other_value() -> i64:\n    return 5\n";

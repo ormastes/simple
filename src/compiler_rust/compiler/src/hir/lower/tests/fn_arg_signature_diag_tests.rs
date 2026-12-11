@@ -16,7 +16,7 @@ fn run_loop(f: fn(Task) -> (i64, [text], text)) -> i64:
 
 #[test]
 fn fn_arg_mismatch_names_the_differing_result_position() {
-    let source = format!(
+    let empty_ok = format!(
         "{LIB}
 fn main() -> i64:
     val runner: fn(Task) -> (i64, [text], text) = \\t:
@@ -27,13 +27,28 @@ fn main() -> i64:
     run_loop(runner)
 "
     );
-    let err = parse_and_lower(&source)
-        .expect_err("premise: untyped [] in an if-arm tuple still defaults to [i32]; if this now lowers, delete this test and close the inference-gap bug")
+    if let Err(e) = parse_and_lower(&empty_ok) {
+        panic!("tail-only untyped [] in tuple arm must satisfy declared [text]: {e}");
+    }
+
+    let mismatch = format!(
+        "{LIB}
+fn main() -> i64:
+    val runner: fn(Task) -> (i64, [text], text) = \\t:
+        if t.paths.len() > 0:
+            (1, [1i32], \"failed\")
+        else:
+            (0, [2i32], \"\")
+    run_loop(runner)
+"
+    );
+    let err = parse_and_lower(&mismatch)
+        .expect_err("tuple arm returning [i32] must fail against declared [text]")
         .to_string();
     assert!(err.contains("E1003"), "{err}");
     assert!(!err.contains("fn(_) -> _"), "signature printed opaquely: {err}");
     assert!(err.contains("result differs"), "no differing position named: {err}");
-    assert!(err.contains("[text]") && err.contains("[i32]"), "{err}");
+    assert!(err.contains("[text]") && err.contains("i32"), "{err}");
 }
 
 #[test]
@@ -134,5 +149,115 @@ fn sized_array_result_needs_the_same_size() {
     let exact = format!("{apply3}\nfn main() -> i64:\n    val r = apply(\\x: [x, x, x], 2.0)\n    0\n");
     if let Err(e) = parse_and_lower(&exact) {
         panic!("[f64; 3] result must fit fn(f64) -> [f64; 3]: {e}");
+    }
+}
+
+const EARLY_RET_LIB: &str = "struct Holder:
+    cb: fn(i64) -> [text]
+
+fn takes_fn(f: fn(i64) -> [text]) -> i64:
+    f(1)[0].len()
+
+fn ok_fn(x: i64) -> [text]:
+    [\"ok\"]
+";
+
+fn assert_e1003(source: &str) {
+    let err = parse_and_lower(source)
+        .expect_err("incompatible lambda early return must fail HIR lowering")
+        .to_string();
+    assert!(
+        err.contains("E1003") && err.contains("type mismatch"),
+        "expected E1003 type mismatch, got: {err}"
+    );
+}
+
+#[test]
+fn lambda_early_return_mismatch_is_e1003_on_every_fn_slot() {
+    // Bug: seed_lambda_early_return_not_judged_against_fn_slot_2026-12-10
+    for body in [
+        // 1. Immutable local passed as call argument (#1123)
+        "    val names: [text] = [\"abc\"]\n    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    takes_fn(t)\n",
+        // 2. Immutable alias passed as call argument
+        "    val names: [text] = [\"abc\"]\n    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    val g = t\n    takes_fn(g)\n",
+        // 3. Mutable local passed as call argument
+        "    val names: [text] = [\"abc\"]\n    var t = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    takes_fn(t)\n",
+        // 4. Inline lambda passed as call argument
+        "    val names: [text] = [\"abc\"]\n    takes_fn(\\x:\n        if x > 0:\n            return [1, 2]\n        names)\n",
+        // 5. Written to annotated fn-typed binding (#1110 let)
+        "    val names: [text] = [\"abc\"]\n    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    val s: fn(i64) -> [text] = t\n    takes_fn(s)\n",
+        // 6. Contextual annotated fn-typed binding with inline lambda
+        "    val names: [text] = [\"abc\"]\n    val s: fn(i64) -> [text] = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    takes_fn(s)\n",
+        // 7. Reassigned to fn-typed local (#1110 assign)
+        "    val names: [text] = [\"abc\"]\n    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    var s: fn(i64) -> [text] = ok_fn\n    s = t\n    takes_fn(s)\n",
+        // 8. Reassigned inline lambda into fn-typed local
+        "    val names: [text] = [\"abc\"]\n    var s: fn(i64) -> [text] = ok_fn\n    s = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    takes_fn(s)\n",
+        // 9. Struct field initialization
+        "    val names: [text] = [\"abc\"]\n    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    val h = Holder(cb: t)\n    takes_fn(h.cb)\n",
+        // 10. Struct field assignment
+        "    val names: [text] = [\"abc\"]\n    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    var h = Holder(cb: ok_fn)\n    h.cb = t\n    takes_fn(h.cb)\n",
+        // 11. Joined in an `if` arm with a concrete fn
+        "    val names: [text] = [\"abc\"]\n    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        names\n    val c = false\n    val f = if c: ok_fn else: t\n    takes_fn(f)\n",
+        // 12. All-return branches with heterogeneous types
+        "    val names: [text] = [\"abc\"]\n    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        else:\n            return names\n    takes_fn(t)\n",
+        // 13. Open tail `ANY` with incompatible concrete early return
+        "    val t = \\x:\n        if x > 0:\n            return [1, 2]\n        x\n    takes_fn(t)\n",
+        // 14. Bare `return` (nil) in a non-void/non-optional fn slot
+        "    val names: [text] = [\"abc\"]\n    val t = \\x:\n        if x > 0:\n            return\n        names\n    takes_fn(t)\n",
+    ] {
+        assert_e1003(&format!("{EARLY_RET_LIB}\nfn main() -> i64:\n{body}"));
+    }
+
+    // 15. Returned from a function declared `-> fn(i64) -> [text]` (explicit & implicit)
+    assert_e1003(&format!(
+        "{EARLY_RET_LIB}
+fn mk_explicit() -> fn(i64) -> [text]:
+    val names: [text] = [\"abc\"]
+    val t = \\x:
+        if x > 0:
+            return [1, 2]
+        names
+    return t
+
+fn main() -> i64:
+    takes_fn(mk_explicit())
+"
+    ));
+    assert_e1003(&format!(
+        "{EARLY_RET_LIB}
+fn mk_implicit() -> fn(i64) -> [text]:
+    val names: [text] = [\"abc\"]
+    val t = \\x:
+        if x > 0:
+            return [1, 2]
+        names
+    t
+
+fn main() -> i64:
+    takes_fn(mk_implicit())
+"
+    ));
+}
+
+#[test]
+fn matching_lambda_early_returns_and_nested_lambdas_still_lower() {
+    for body in [
+        // Matching non-empty array literal early return
+        "    val names: [text] = [\"abc\"]\n    val t = \\x:\n        if x > 0:\n            return [\"hi\"]\n        names\n    val s: fn(i64) -> [text] = t\n    takes_fn(t) + takes_fn(s)\n",
+        // Empty array literal early return against `[text]`
+        "    val names: [text] = [\"abc\"]\n    val t = \\x:\n        if x > 0:\n            return []\n        names\n    val s: fn(i64) -> [text] = t\n    takes_fn(t) + takes_fn(s)\n",
+        // Contextual inline lambda with matching `return ["hi"]` and `return []`
+        "    val names: [text] = [\"abc\"]\n    val s: fn(i64) -> [text] = \\x:\n        if x > 10:\n            return [\"hi\"]\n        if x > 0:\n            return []\n        names\n    takes_fn(s)\n",
+        // Matching early return with `[]` tail
+        "    val t = \\x:\n        if x > 0:\n            return [\"hi\"]\n        []\n    takes_fn(t)\n",
+        // Nested lambda's own `return [1, 2]` must NOT leak into outer lambda
+        "    val names: [text] = [\"abc\"]\n    val t = \\x:\n        val inner = \\y:\n            if y > 0:\n                return [1, 2]\n            [3, 4]\n        val _ = inner(x)\n        names\n    val s: fn(i64) -> [text] = t\n    takes_fn(t) + takes_fn(s)\n",
+        // Nested lambda inside a contextual `val s: fn(i64) -> [text] = \x: ...`
+        "    val names: [text] = [\"abc\"]\n    val s: fn(i64) -> [text] = \\x:\n        val inner = \\y:\n            if y > 0:\n                return 42\n            y\n        val _ = inner(x)\n        names\n    takes_fn(s)\n",
+    ] {
+        let source = format!("{EARLY_RET_LIB}\nfn main() -> i64:\n{body}");
+        if let Err(e) = parse_and_lower(&source) {
+            panic!("valid early-return lambda must lower:\n{source}\nerror: {e}");
+        }
     }
 }

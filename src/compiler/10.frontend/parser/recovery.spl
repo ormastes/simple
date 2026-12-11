@@ -133,6 +133,8 @@ pub fn mistake_suggestion(m: CommonMistake) -> text:
         case TsInterface: "Replace 'interface' with 'trait'"
         case MissingColon: "Add ':' before the body"
         case WrongBrackets: "Use <> instead of []"
+        case ExplicitSelf: "Remove the 'self' parameter (it's implicit)"
+        case CTypeFirst: "Use 'val' or 'var' with the type after the name: val x: i32"
         case MissingCommaInArgs: "Insert missing comma"
         case _: "See error message for details"
 
@@ -169,6 +171,28 @@ pub fn detect_common_mistake(current_lexeme: text, current_kind: text,
     # Rust: let mut
     if prev_kind == "Let" and current_lexeme == "mut" and current_kind == "Identifier":
         return CommonMistake.RustLetMut
+
+    # `let` lexes as an Identifier (no Let kind reaches here from the pure
+    # lexer), so `let mut x` / `let x` are recognised on the `let` token by
+    # what follows it. `let` alone (a binder, `val let = ...`) is not flagged.
+    if current_lexeme == "let" and (current_kind == "Identifier" or current_kind == "Let"):
+        if (next_kind ?? "") == "Identifier":
+            if (next_lexeme ?? "") == "mut":
+                return CommonMistake.RustLetMut
+            return CommonMistake.TsLet
+
+    # Python: explicit `self` parameter, `def area(self)` / `(self, x)`.
+    # Token-level only: a call argument `f(self)` is lexically identical, so a
+    # caller must gate this on a declaration context (fn/me parameter list).
+    if current_lexeme == "self" and current_kind == "Identifier" and prev_kind == "LParen":
+        val after_self = next_kind ?? ""
+        if after_self == "RParen" or after_self == "Comma":
+            return CommonMistake.ExplicitSelf
+
+    # Rust: macro invocation `name!(...)`. `!=` lexes as one token, so a bare
+    # `!` right after an identifier is the macro bang.
+    if current_kind == "Identifier" and (next_lexeme ?? "") == "!":
+        return CommonMistake.RustMacro
 
     # Java: public class
     if current_lexeme == "public" and current_kind == "Identifier":
@@ -217,12 +241,25 @@ pub fn detect_common_mistake(current_lexeme: text, current_kind: text,
         if prev_kind == "DoubleColon":
             return CommonMistake.RustTurbofish
 
-    # C-style type-first: int x
-    if C_TYPE_NAMES.contains(current_lexeme):
-        if current_kind == "Identifier":
-            if val next_lexeme_value = next_lexeme:
-                if next_lexeme_value.get(0).unwrap().is_lowercase():
-                    return CommonMistake.CTypeFirst
+    # Wrong brackets for generics: `Name[T]` right after a declaration name.
+    # `List[T]` and the index expressions `buf[MAX_LEN]` / `xs[i]` are
+    # lexically identical up to the key, so only a capitalised key that is not
+    # SCREAMING_SNAKE_CASE (a constant) counts, as in the Rust seed's
+    # error_recovery.rs.
+    if current_kind == "LBracket" and prev_kind == "Identifier":
+        if (next_kind ?? "") == "Identifier":
+            val key = next_lexeme ?? ""
+            if key.len() > 0:
+                val capitalised = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(key[0:1])
+                val screaming_const = key.contains("_") and key.to_upper() == key
+                if capitalised and not screaming_const:
+                    return CommonMistake.WrongBrackets
+
+    # C-style type-first: `int x` -- a C type name followed by a name token
+    # (same rule as the Rust seed: the next token's kind, not its spelling).
+    if C_TYPE_NAMES.contains(current_lexeme) and current_kind == "Identifier":
+        if (next_kind ?? "") == "Identifier":
+            return CommonMistake.CTypeFirst
 
     None
 

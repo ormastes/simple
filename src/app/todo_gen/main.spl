@@ -44,6 +44,92 @@ struct TodoItem:
     status: text
     valid: bool
 
+struct WorkClaim:
+    todo_id: text
+    session_id: text
+    claimed_at: text
+    heartbeat_at: text
+
+fn load_work_claims() -> [WorkClaim]:
+    if not file_exists(TODO_DB_PATH):
+        return []
+    val content = file_read(TODO_DB_PATH)
+    val lines = content.split("\n")
+    var ids: [text] = []
+    var states: [text] = []
+    var rows: [WorkClaim] = []
+    var in_table = false
+
+    for raw in lines:
+        val trimmed = raw.trim()
+        if trimmed.starts_with("todo_work_claims |"):
+            in_table = true
+            continue
+        if not in_table:
+            continue
+        if trimmed == "":
+            in_table = false
+            continue
+        if trimmed.starts_with("#"):
+            continue
+        if not raw.starts_with(" ") and not raw.starts_with("\t") and trimmed.contains(" |"):
+            in_table = false
+            continue
+        val fields = parse_csv_fields(trimmed)
+        if fields.len() >= 5:
+            val tid = fields[0].trim()
+            if tid == "":
+                continue
+            ids.push(tid)
+            states.push(fields[1].trim())
+            rows.push(WorkClaim(
+                todo_id: tid,
+                session_id: fields[2].trim(),
+                claimed_at: fields[3].trim(),
+                heartbeat_at: fields[4].trim()
+            ))
+
+    var out: [WorkClaim] = []
+    var done_ids: [text] = []
+    var i = 0
+    while i < ids.len():
+        val id = ids[i]
+        i = i + 1
+        if done_ids.contains(id):
+            continue
+        done_ids.push(id)
+        var cut = ""
+        var k = 0
+        while k < ids.len():
+            if ids[k] == id and states[k] != "working" and rows[k].claimed_at > cut:
+                cut = rows[k].claimed_at
+            k = k + 1
+        var holder = -1
+        k = 0
+        while k < ids.len():
+            if ids[k] == id and states[k] == "working" and rows[k].claimed_at > cut:
+                if holder < 0 or rows[k].claimed_at < rows[holder].claimed_at:
+                    holder = k
+            k = k + 1
+        if holder < 0:
+            var newest = -1
+            k = 0
+            while k < ids.len():
+                if ids[k] == id and (newest < 0 or rows[k].claimed_at >= rows[newest].claimed_at):
+                    newest = k
+                k = k + 1
+            if newest >= 0 and states[newest] == "working":
+                holder = newest
+        if holder >= 0:
+            out.push(rows[holder])
+    out
+
+fn _find_claim_session(claims: [WorkClaim], todo_id: text) -> text:
+    for c in claims:
+        if c.todo_id == todo_id:
+            return c.session_id
+    ""
+
 fn load_todos() -> [TodoItem]:
     if not file_exists(TODO_DB_PATH):
         return []
@@ -150,11 +236,12 @@ fn _generated_date() -> text:
     val day_text = if day < 10: "0" + day.to_string() else: day.to_string()
     year.to_string() + "-" + month_text + "-" + day_text
 
-fn generate_todo_md(todos: [TodoItem]) -> text:
+fn generate_todo_md(todos: [TodoItem], claims: [WorkClaim]) -> text:
     val total = todos.len()
     var open_count = 0
     var blocked_count = 0
     var stale_count = 0
+    val working_count = claims.len()
     for t in todos:
         if t.status == "open": open_count = open_count + 1
         if t.blocked != "": blocked_count = blocked_count + 1
@@ -164,8 +251,18 @@ fn generate_todo_md(todos: [TodoItem]) -> text:
     lines.push("# TODO List")
     lines.push("")
     lines.push("**Generated:** {_generated_date()}")
-    lines.push("**Total:** {total} items | **Open:** {open_count} | **Blocked:** {blocked_count} | **Stale:** {stale_count}")
+    lines.push("**Total:** {total} items | **Open:** {open_count} | **Working:** {working_count} | **Blocked:** {blocked_count} | **Stale:** {stale_count}")
     lines.push("**Database:** `{TODO_DB_PATH}`")
+    lines.push("")
+    lines.push("## Working (session, since)")
+    lines.push("")
+    if claims.len() == 0:
+        lines.push("No TODOs are currently claimed.")
+    else:
+        lines.push("| ID | Session | Since | Heartbeat |")
+        lines.push("|----|---------|-------|-----------|")
+        for c in claims:
+            lines.push("| {c.todo_id} | `{c.session_id}` | {c.claimed_at} | {c.heartbeat_at} |")
     lines.push("")
     lines.push("## Statistics")
     lines.push("")
@@ -209,7 +306,9 @@ fn generate_todo_md(todos: [TodoItem]) -> text:
         if t.priority == "P0":
             val issue_str = if t.issue != "": " (#{t.issue})" else: ""
             val blocked_str = if t.blocked != "": " [blocked by: {t.blocked}]" else: ""
-            lines.push("- **{t.keyword}** {t.description} - `{t.file}:{t.line}`{issue_str}{blocked_str}")
+            val sess = _find_claim_session(claims, t.id)
+            val working_str = if sess != "": " [working: {sess}]" else: ""
+            lines.push("- **{t.keyword}** {t.description} - `{t.file}:{t.line}`{issue_str}{blocked_str}{working_str}")
 
     # P1 high items
     lines.push("")
@@ -218,7 +317,9 @@ fn generate_todo_md(todos: [TodoItem]) -> text:
     for t in todos:
         if t.priority == "P1":
             val issue_str = if t.issue != "": " (#{t.issue})" else: ""
-            lines.push("- **{t.keyword}** {t.description} - `{t.file}:{t.line}`{issue_str}")
+            val sess = _find_claim_session(claims, t.id)
+            val working_str = if sess != "": " [working: {sess}]" else: ""
+            lines.push("- **{t.keyword}** {t.description} - `{t.file}:{t.line}`{issue_str}{working_str}")
 
     lines.push("")
     lines.push("## Appendix")
@@ -272,7 +373,8 @@ fn main() -> i64:
         ai = ai + 1
 
     val todos = load_todos()
-    val md = generate_todo_md(todos)
+    val claims = load_work_claims()
+    val md = generate_todo_md(todos, claims)
     write_generated_doc(TODO_MD_PATH, md)
     if log_opts.progress != "summary":
         val progress_line = render_progress(log_opts.progress, todos.len(), todos.len(), "todo-gen")

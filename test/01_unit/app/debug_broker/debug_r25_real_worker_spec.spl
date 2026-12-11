@@ -34,6 +34,23 @@ impl BrokerBackendV1 for HealthyBackendV1:
     fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
         ""
 
+class FailLaunchBackendV1:
+    n: i64 = 0
+
+impl BrokerBackendV1 for FailLaunchBackendV1:
+    me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
+        Err("inner launch failed")
+    me fn observe(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        Err("unused")
+    me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
+        Err("unused")
+    me fn close(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        Err("unused")
+    me fn detach(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
+        Err("unused")
+    fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
+        ""
+
 fn req(id: text, op: text, sid: text) -> BrokerRequestV1:
     broker_request_v1(id, op, "host", sid, 1, "", 0, 0, 5000, debug_wire_v1(id, "host/" + sid, "control", "debug", "x", "text", ""))
 
@@ -81,6 +98,29 @@ describe "R25 real worker process":
         while process_is_running(pid2) and waits < 200:
             waits = waits + 1
         expect(process_is_running(pid2)).to_equal(false)
+
+describe "R25 worker bookkeeping":
+    it "a failed inner launch leaves no worker entry":
+        var be = process_workers(FailLaunchBackendV1(), worker_cmd(), worker_args())
+        val r = be.launch({}, q("f1"))
+        expect(r.is_err()).to_equal(true)
+        expect(process_worker_pid(be, q("f1"))).to_equal(0)
+        expect(be.ids.len()).to_equal(0)
+
+    it "close removes the entry so a later observe reports no worker process":
+        var be = process_workers(HealthyBackendV1(), worker_cmd(), worker_args())
+        val l = be.launch({}, q("w1"))
+        expect(l.is_ok()).to_equal(true)
+        val pid = process_worker_pid(be, q("w1"))
+        expect(pid > 0).to_equal(true)
+        val c = be.close(q("w1"), "")
+        expect(c.is_ok()).to_equal(true)
+        expect(process_worker_pid(be, q("w1"))).to_equal(0)
+        val o = be.observe(q("w1"), "")
+        expect(o.is_err()).to_equal(true)
+        match o:
+            case Err(e): expect(e.contains("no worker process")).to_equal(true)
+            case Ok(_): expect(false).to_equal(true)
 
 describe "R25 assert exit keeps the raw policy code":
     it "an assert record that exits on a policy code stores the raw code beside the CI exit":

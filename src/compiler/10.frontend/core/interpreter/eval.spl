@@ -227,6 +227,7 @@ use compiler.core.interpreter.eval_units.{eval_suffixed_lit, eval_unit_checked_c
 use compiler.core.unit_constraint.{unit_constraint_find}
 use compiler.core.interpreter.env.{env_assign, env_define, env_get_local, env_has_frame, env_lookup}
 use compiler.core.interpreter.env.{env_lookup_global, env_pop_scope, env_push_scope, env_set_local}
+use compiler.core.interpreter.resolve.{resolve_is_fast_local}
 use compiler.core.interpreter.eval_access.{eval_try}
 use compiler.core.interpreter.eval_decls.{eval_atom_expr, eval_await_expr, eval_do_block, eval_spawn_expr, eval_yield_expr}
 use compiler.core.interpreter.module_loader_core.{try_force_any_deferred_for}
@@ -1251,6 +1252,10 @@ fn pattern_is_wildcard_catch(pattern_eid: i64) -> bool:
     the wildcard-catch diagnostic (report_match_wildcard_catch)."""
     if pattern_eid < 0: return true
     val e_node = expr_get(pattern_eid)
+    if e_node.tag == EXPR_CALL:
+        val wc_callee = expr_get(e_node.left)
+        if wc_callee.tag == EXPR_IDENT and wc_callee.s_val == "__mut_pattern":
+            return true
     if e_node.tag != EXPR_IDENT: return false
     val name = e_node.s_val
     if name == "_": return true
@@ -1371,6 +1376,31 @@ fn match_pattern(value_id: i64, pattern_eid: i64) -> bool:
                 return false
             env_define(tt_binder_name, val_copy_if_value_struct(value_id))
             return true
+        if tt_callee.tag == EXPR_IDENT and tt_callee.s_val == "__mut_pattern":
+            if e_node.args.len() < 1:
+                return false
+            val mp_arg = expr_get(e_node.args[0])
+            if mp_arg.tag != EXPR_IDENT:
+                return false
+            val mp_name = mp_arg.s_val
+            if mp_name != "_":
+                val mp_bound = val_copy_if_value_struct(value_id)
+                env_define(mp_name, mp_bound)
+                if eval_current_decl_id >= 0 and env_has_frame():
+                    val mp_slot = resolve_is_fast_local(eval_current_decl_id, mp_name)
+                    if mp_slot >= 0:
+                        env_set_local(mp_slot, mp_bound)
+            return true
+
+    if tag == EXPR_TUPLE:
+        if val_get_kind(value_id) != VAL_ARRAY: return false
+        val tup_elems = val_get_array(value_id)
+        if tup_elems.len() != e_node.args.len(): return false
+        var ti: i64 = 0
+        while ti < e_node.args.len():
+            if match_pattern(tup_elems[ti], e_node.args[ti]) == false: return false
+            ti = ti + 1
+        return true
 
     if tag == EXPR_CALL:
         val callee_variant = pattern_enum_variant_name(e_node.left, val_is_boxed_enum(value_id))

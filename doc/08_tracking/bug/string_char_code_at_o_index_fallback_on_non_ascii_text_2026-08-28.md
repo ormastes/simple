@@ -55,3 +55,13 @@ rebuild to verify; deferred while C: has < 15 GB free and the ADR-005 char lane
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 recorded perf characteristic (O(i) fallback), not fixed at filing; owner: text-runtime perf lane with a regression budget.
+
+---
+
+## Fixed 2026-12-11 (Plan 4 Wave 5)
+
+Implemented the 4-slot thread-local forward UTF-8 cursor (ASCII prefix skip + pointer/length/5-byte-sample invalidation guard + maximal-subpart `\u{FFFD}` parity) in both:
+- `src/runtime/runtime_native.c` (`rt_string_char_code_at`)
+- `src/compiler_rust/runtime/src/value/collections.rs` (`rt_string_char_code_at`, also removing the per-call `String::from_utf8_lossy` heap allocation)
+
+Verified via `clang -fsyntax-only` on `runtime_native.c`, `cargo test -p simple-runtime --lib char_code_at` (`1/1` pass), `sibling_string_helpers_handle_invalid_utf8_slices_without_ub` (`1/1` pass), `test/01_unit/runtime/string_char_code_at_utf8_cursor_spec.spl` (`2/2` pass), and `test/01_unit/runtime/string_char_code_at_utf8_cursor_prevention_spec.spl` (`2/2` pass).
