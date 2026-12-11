@@ -566,3 +566,23 @@ fn bodyless_extern_alias_value_use_keeps_declared_name() {
     assert!(!loads.iter().any(|t| t == "rt_getpid"), "{loads:?}");
     assert!(loads.iter().any(|t| t.ends_with("my_pid")), "{loads:?}");
 }
+
+#[test]
+fn native_explicit_abi_names_survive_hir_runtime_target_isolation() {
+    for attr in ["export", "global"] {
+        let mut module = MirModule::new();
+        let target = "rt_exported_target_1141";
+        let isolated = crate::interpreter::flatten_owner_mangled_name("<entry>", target);
+        let mut exported = function(&isolated);
+        exported.attributes.push(attr.into());
+        let mut alias = function("explicit_runtime_import");
+        alias.attributes.push(format!("extern_runtime_name={target}"));
+        alias.blocks.clear();
+        let mut caller = function("ref_owner");
+        caller.blocks[0].instructions = vec![load(&isolated)];
+        module.functions = vec![exported, alias, caller];
+        bind(&mut module, HashMap::new());
+        assert_eq!(module.functions[0].name, target);
+        assert_eq!(reference_name(&module.functions[2].blocks[0].instructions[0]), target);
+    }
+}

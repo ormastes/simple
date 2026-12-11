@@ -31,17 +31,16 @@ pub fn take_extern_alias_call_renames(mir: &mut MirModule) -> HashMap<String, St
     call_renames
 }
 
+pub(crate) fn bodied_runtime_symbol(func: &crate::mir::MirFunction) -> Option<&str> {
+    func.attributes.iter().find_map(|attr| attr.strip_prefix("extern_runtime_name="))
+}
+
 /// Apply runtime bindings at the HIR-to-MIR boundary for every seed backend.
 /// Body-less aliases retain the per-backend binding they already use.
 pub(crate) fn bind_bodied_runtime_declarations(mir: &mut MirModule) {
     let mut renames = HashMap::new();
     for func in &mut mir.functions {
-        if let Some(c_sym) = func
-            .attributes
-            .iter()
-            .find_map(|a| a.strip_prefix("extern_runtime_name="))
-            .map(str::to_string)
-        {
+        if let Some(c_sym) = bodied_runtime_symbol(func).map(str::to_owned) {
             if func.name != c_sym {
                 renames.insert(func.name.clone(), c_sym.clone());
                 func.name = c_sym.clone();

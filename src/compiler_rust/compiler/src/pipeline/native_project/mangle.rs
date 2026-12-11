@@ -467,6 +467,12 @@ pub(crate) fn mangle_mir(
 
     // Build a mapping from raw name -> mangled name for local functions.
     let mut local_mangled: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // HIR separates local Simple definitions from explicit C targets. Publish
+    // their normal native module identity, which is what importers advertise.
+    let runtime_shadows: std::collections::HashMap<_, _> = mir.functions.iter()
+        .filter_map(crate::mir::extern_alias::bodied_runtime_symbol)
+        .map(|target| (crate::interpreter::flatten_owner_mangled_name("<entry>", target), target))
+        .collect();
     for func in &mir.functions {
         let has_body = !func.blocks.is_empty();
         if !has_body {
@@ -485,17 +491,21 @@ pub(crate) fn mangle_mir(
             || func.name.starts_with("__module_init_")
             || func.name.starts_with("__get_global_")
             || func.name.starts_with("__set_global_");
+        let source_name = runtime_shadows.get(&func.name).copied().unwrap_or(&func.name);
         if keeps_abi_name {
+            if source_name != func.name {
+                local_mangled.insert(func.name.clone(), source_name.to_owned());
+            }
             continue;
         }
         let mangled = if func.name == "main" {
             if is_entry {
                 "spl_main".to_string()
             } else {
-                format!("{}__{}", prefix, func.name)
+                format!("{}__{}", prefix, source_name)
             }
         } else {
-            format!("{}__{}", prefix, func.name)
+            format!("{}__{}", prefix, source_name)
         };
         local_mangled.insert(func.name.clone(), mangled);
     }

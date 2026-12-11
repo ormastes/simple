@@ -287,3 +287,87 @@ fn runtime_target_with_a_same_named_simple_function_remains_external() {
     let source = "@extern(\"runtime\", \"rt_getpid\")\nfn actual_pid() -> i64:\n    -1\n\nfn rt_getpid() -> i64:\n    -2\n\nfn main():\n    val c = actual_pid()\n    val local = rt_getpid()\n    print \"runtime={c > 0}; local={local}\"\n";
     assert_prints("target_shadow", &[("main.spl", source)], "runtime=true; local=-2");
 }
+
+#[test]
+fn absent_bodied_runtime_symbol_does_not_call_a_simple_namesake() {
+    let source = r#"@extern("runtime", "rt_missing_1141")
+fn missing() -> i64:
+    41
+
+fn rt_missing_1141() -> i64:
+    42
+
+fn main():
+    print missing()
+"#;
+    let main = write_files("missing_target_shadow", &[("main.spl", source)]);
+    for interpret in [false, true] {
+        let (_, result) = run(&main, interpret);
+        let stderr = text(&result.stderr);
+        assert!(!result.status.success(), "interpret={interpret}: {}", text(&result.stdout));
+        assert!(stderr.lines().any(|line| line.contains("rt_missing_1141")
+            && (line.contains("unknown extern function") || line.contains("backed by no implementation"))),
+            "{stderr}");
+    }
+}
+
+#[test]
+fn native_build_separates_runtime_target_from_imported_simple_namesake() {
+    let defs = r#"@extern("runtime", "rt_getpid")
+pub fn actual_pid() -> i64:
+    -1
+
+pub fn rt_getpid() -> i64:
+    -2
+"#;
+    let source = r#"use defs.{actual_pid, rt_getpid}
+use defs.{actual_pid as other_pid}
+
+fn main():
+    val a = actual_pid()
+    val b = other_pid()
+    val local = rt_getpid()
+    print "a={a}; same={a == b}; local={local}"
+"#;
+    let main = write_files("native_target_shadow", &[("defs.spl", defs), ("main.spl", source)]);
+    let dir = main.parent().expect("source root");
+    let binary = dir.join("main");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).expect("repo root");
+    let build = Command::new(seed()).current_dir(repo)
+        .env("SIMPLE_NATIVE_BUILD_RUST", "1")
+        .args(["native-build", "--runtime-bundle", "core-c-bootstrap", "--threads", "1", "--source"])
+        .arg(dir).args(["--entry-closure", "--entry"]).arg(&main).arg("--output").arg(&binary)
+        .output().expect("build executable");
+    assert!(build.status.success(), "{}", text(&build.stderr));
+    let child = Command::new(binary).stdout(Stdio::piped()).spawn().expect("launch executable");
+    let pid = child.id();
+    let output = child.wait_with_output().expect("native output");
+    assert!(output.status.success());
+    assert!(text(&output.stdout).contains(&format!("a={pid}; same=true; local=-2")), "{}", text(&output.stdout));
+}
+
+#[test]
+fn interpreter_only_runtime_target_wins_over_simple_namesake_in_hybrid_jit() {
+    let source = r#"@extern("runtime", "rt_ast_registry_count")
+fn registry() -> i64:
+    -1
+
+fn rt_ast_registry_count() -> i64:
+    -2
+
+fn main():
+    val count = registry()
+    val local = rt_ast_registry_count()
+    print "valid={count >= 0}; local={local}"
+"#;
+    let main = write_files("hybrid_target_shadow", &[("main.spl", source)]);
+    for interpret in [false, true] {
+        let (_, output) = run(&main, interpret);
+        let stderr = text(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        if !interpret {
+            assert!(stderr.contains("engine=cranelift-jit"), "{stderr}");
+        }
+        assert!(text(&output.stdout).contains("valid=true; local=-2"), "{}", text(&output.stdout));
+    }
+}
