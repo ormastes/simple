@@ -1,0 +1,302 @@
+#!/bin/sh
+# PRSB M0 live tracked-tree census generator.
+# Measures exact counts purely over `git ls-files` pinned to `git rev-parse HEAD`
+# and writes the M0 census SDN and baseline evidence Markdown documents.
+set -u
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+cd "$ROOT_DIR" || exit 1
+
+HEAD_SHA="$(git rev-parse HEAD)" || exit 1
+BRANCH_NAME="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || printf 'HEAD')"
+HOST_ARCH="$(uname -m 2>/dev/null || printf 'unknown')"
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/prsb-m0-census.XXXXXX")" || exit 1
+trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
+
+SDN_OUT="doc/03_plan/release/1.0.0/prsb_m0_script_and_rt_census_2026-12-11.sdn"
+MD_OUT="doc/03_plan/release/1.0.0/prsb_m0_baseline_evidence_2026-12-11.md"
+
+mkdir -p "$(dirname "$SDN_OUT")" "$(dirname "$MD_OUT")"
+
+# 1. scripts/ suffix counts via git ls-files
+git ls-files -- 'scripts/' > "$TMP_DIR/scripts_all.txt"
+SCRIPTS_TOTAL="$(wc -l < "$TMP_DIR/scripts_all.txt" | tr -d ' ')"
+
+awk '
+BEGIN {
+    shs=0; py=0; sh=0; bat=0; cmd=0; ps1=0; pl=0; awkc=0; other=0
+}
+{
+    n = split($0, parts, "/")
+    base = parts[n]
+    if (base ~ /\.shs$/) shs++
+    else if (base ~ /\.py$/) py++
+    else if (base ~ /\.sh$/) sh++
+    else if (base ~ /\.bat$/) bat++
+    else if (base ~ /\.cmd$/) cmd++
+    else if (base ~ /\.ps1$/) ps1++
+    else if (base ~ /\.pl$/) pl++
+    else if (base ~ /\.awk$/) awkc++
+    else other++
+}
+END {
+    printf "%d %d %d %d %d %d %d %d %d\n", shs, py, sh, bat, cmd, ps1, pl, awkc, other
+}
+' "$TMP_DIR/scripts_all.txt" > "$TMP_DIR/scripts_counts.txt"
+
+read -r CNT_SHS CNT_PY CNT_SH CNT_BAT CNT_CMD CNT_PS1 CNT_PL CNT_AWK CNT_SCRIPTS_OTHER < "$TMP_DIR/scripts_counts.txt"
+
+# 2. .shs files under scripts/ starting with sh/bash-family shebang vs non-sh first line
+grep '\.shs$' "$TMP_DIR/scripts_all.txt" > "$TMP_DIR/scripts_shs.txt" || true
+
+SHS_SH_FAMILY=0
+SHS_NON_SH=0
+SHS_BIN_SH=0
+SHS_ENV_SH=0
+SHS_BIN_BASH=0
+SHS_ENV_BASH=0
+SHS_DASH=0
+
+while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if IFS= read -r first_line < "$f"; then
+        :
+    else
+        first_line=""
+    fi
+    case "$first_line" in
+        '#!/bin/sh'|'#!/bin/sh '*)
+            SHS_SH_FAMILY=$((SHS_SH_FAMILY + 1))
+            SHS_BIN_SH=$((SHS_BIN_SH + 1))
+            ;;
+        '#!/usr/bin/env sh'|'#!/usr/bin/env sh '*)
+            SHS_SH_FAMILY=$((SHS_SH_FAMILY + 1))
+            SHS_ENV_SH=$((SHS_ENV_SH + 1))
+            ;;
+        '#!/bin/bash'|'#!/bin/bash '*)
+            SHS_SH_FAMILY=$((SHS_SH_FAMILY + 1))
+            SHS_BIN_BASH=$((SHS_BIN_BASH + 1))
+            ;;
+        '#!/usr/bin/env bash'|'#!/usr/bin/env bash '*)
+            SHS_SH_FAMILY=$((SHS_SH_FAMILY + 1))
+            SHS_ENV_BASH=$((SHS_ENV_BASH + 1))
+            ;;
+        '#!/bin/dash'|'#!/bin/dash '*|'#!/usr/bin/dash'|'#!/usr/bin/dash '*|'#!/usr/bin/env dash'|'#!/usr/bin/env dash '*)
+            SHS_SH_FAMILY=$((SHS_SH_FAMILY + 1))
+            SHS_DASH=$((SHS_DASH + 1))
+            ;;
+        *)
+            SHS_NON_SH=$((SHS_NON_SH + 1))
+            ;;
+    esac
+done < "$TMP_DIR/scripts_shs.txt"
+
+# 3. .github/workflows/*.yml count
+CNT_WORKFLOWS_YML="$(git ls-files -- '.github/workflows/*.yml' | wc -l | tr -d ' ')"
+
+# 4. src/runtime/simple_core/*.spl file count & distinct pub fn rt_* names
+git ls-files -- 'src/runtime/simple_core/*.spl' > "$TMP_DIR/simple_core_spl.txt"
+CNT_SIMPLE_CORE_FILES="$(wc -l < "$TMP_DIR/simple_core_spl.txt" | tr -d ' ')"
+if [ "$CNT_SIMPLE_CORE_FILES" -gt 0 ]; then
+    xargs grep -h -E '^[[:space:]]*pub[[:space:]]+fn[[:space:]]+rt_[A-Za-z0-9_]+' < "$TMP_DIR/simple_core_spl.txt" \
+        | sed -E 's/^[[:space:]]*pub[[:space:]]+fn[[:space:]]+(rt_[A-Za-z0-9_]+).*/\1/' \
+        | sort -u > "$TMP_DIR/simple_core_rt_names.txt"
+    CNT_SIMPLE_CORE_PUB_RT="$(wc -l < "$TMP_DIR/simple_core_rt_names.txt" | tr -d ' ')"
+else
+    CNT_SIMPLE_CORE_PUB_RT=0
+fi
+
+# 5. src/compiler/**/*.spl files matching extern fn rt_* and distinct names
+git ls-files -- 'src/compiler/' | grep '\.spl$' > "$TMP_DIR/compiler_spl.txt" || true
+CNT_COMPILER_SPL_TOTAL="$(wc -l < "$TMP_DIR/compiler_spl.txt" | tr -d ' ')"
+if [ "$CNT_COMPILER_SPL_TOTAL" -gt 0 ]; then
+    xargs grep -l -E '^[[:space:]]*(pub[[:space:]]+)?extern[[:space:]]+fn[[:space:]]+rt_[A-Za-z0-9_]+' < "$TMP_DIR/compiler_spl.txt" > "$TMP_DIR/compiler_extern_files.txt" || true
+    CNT_COMPILER_EXTERN_FILES="$(wc -l < "$TMP_DIR/compiler_extern_files.txt" | tr -d ' ')"
+    if [ "$CNT_COMPILER_EXTERN_FILES" -gt 0 ]; then
+        xargs grep -h -E '^[[:space:]]*(pub[[:space:]]+)?extern[[:space:]]+fn[[:space:]]+rt_[A-Za-z0-9_]+' < "$TMP_DIR/compiler_extern_files.txt" \
+            | sed -E 's/^[[:space:]]*(pub[[:space:]]+)?extern[[:space:]]+fn[[:space:]]+(rt_[A-Za-z0-9_]+).*/\2/' \
+            | sort -u > "$TMP_DIR/compiler_extern_names.txt"
+        CNT_COMPILER_EXTERN_NAMES="$(wc -l < "$TMP_DIR/compiler_extern_names.txt" | tr -d ' ')"
+    else
+        CNT_COMPILER_EXTERN_NAMES=0
+    fi
+else
+    CNT_COMPILER_EXTERN_FILES=0
+    CNT_COMPILER_EXTERN_NAMES=0
+fi
+
+# 6. src/lib/**/*.spl files matching extern fn rt_* and distinct names
+git ls-files -- 'src/lib/' | grep '\.spl$' > "$TMP_DIR/lib_spl.txt" || true
+CNT_LIB_SPL_TOTAL="$(wc -l < "$TMP_DIR/lib_spl.txt" | tr -d ' ')"
+if [ "$CNT_LIB_SPL_TOTAL" -gt 0 ]; then
+    xargs grep -l -E '^[[:space:]]*(pub[[:space:]]+)?extern[[:space:]]+fn[[:space:]]+rt_[A-Za-z0-9_]+' < "$TMP_DIR/lib_spl.txt" > "$TMP_DIR/lib_extern_files.txt" || true
+    CNT_LIB_EXTERN_FILES="$(wc -l < "$TMP_DIR/lib_extern_files.txt" | tr -d ' ')"
+    if [ "$CNT_LIB_EXTERN_FILES" -gt 0 ]; then
+        xargs grep -h -E '^[[:space:]]*(pub[[:space:]]+)?extern[[:space:]]+fn[[:space:]]+rt_[A-Za-z0-9_]+' < "$TMP_DIR/lib_extern_files.txt" \
+            | sed -E 's/^[[:space:]]*(pub[[:space:]]+)?extern[[:space:]]+fn[[:space:]]+(rt_[A-Za-z0-9_]+).*/\2/' \
+            | sort -u > "$TMP_DIR/lib_extern_names.txt"
+        CNT_LIB_EXTERN_NAMES="$(wc -l < "$TMP_DIR/lib_extern_names.txt" | tr -d ' ')"
+    else
+        CNT_LIB_EXTERN_NAMES=0
+    fi
+else
+    CNT_LIB_EXTERN_FILES=0
+    CNT_LIB_EXTERN_NAMES=0
+fi
+
+# 7. src/runtime/startup/ start.S count vs start.spl count
+git ls-files -- 'src/runtime/startup/' > "$TMP_DIR/startup_all.txt"
+CNT_STARTUP_START_S="$(grep -cE '(^|/)start\.S$' "$TMP_DIR/startup_all.txt" || true)"
+CNT_STARTUP_START_SPL="$(grep -cE '(^|/)start\.spl$' "$TMP_DIR/startup_all.txt" || true)"
+
+# Write SDN census
+cat > "$SDN_OUT" <<EOF
+# PRSB M0 live tracked-tree census (generated by scripts/check/generate-prsb-m0-census.shs)
+schema: "simple-prsb-m0-census/v1"
+date: "2026-12-11"
+git_head: "$HEAD_SHA"
+git_branch: "$BRANCH_NAME"
+host_arch: "$HOST_ARCH"
+enumeration_source: "git ls-files"
+
+scripts_total_files: $SCRIPTS_TOTAL
+scripts_shs_count: $CNT_SHS
+scripts_py_count: $CNT_PY
+scripts_sh_count: $CNT_SH
+scripts_bat_count: $CNT_BAT
+scripts_cmd_count: $CNT_CMD
+scripts_ps1_count: $CNT_PS1
+scripts_pl_count: $CNT_PL
+scripts_awk_count: $CNT_AWK
+scripts_other_count: $CNT_SCRIPTS_OTHER
+
+shs_sh_family_shebang_count: $SHS_SH_FAMILY
+shs_non_sh_first_line_count: $SHS_NON_SH
+shs_shebang_bin_sh: $SHS_BIN_SH
+shs_shebang_env_sh: $SHS_ENV_SH
+shs_shebang_bin_bash: $SHS_BIN_BASH
+shs_shebang_env_bash: $SHS_ENV_BASH
+shs_shebang_dash: $SHS_DASH
+
+github_workflows_yml_count: $CNT_WORKFLOWS_YML
+
+simple_core_spl_files: $CNT_SIMPLE_CORE_FILES
+simple_core_distinct_pub_fn_rt: $CNT_SIMPLE_CORE_PUB_RT
+
+compiler_spl_total_files: $CNT_COMPILER_SPL_TOTAL
+compiler_extern_rt_files: $CNT_COMPILER_EXTERN_FILES
+compiler_extern_rt_distinct_names: $CNT_COMPILER_EXTERN_NAMES
+
+lib_spl_total_files: $CNT_LIB_SPL_TOTAL
+lib_extern_rt_files: $CNT_LIB_EXTERN_FILES
+lib_extern_rt_distinct_names: $CNT_LIB_EXTERN_NAMES
+
+startup_start_s_count: $CNT_STARTUP_START_S
+startup_start_spl_count: $CNT_STARTUP_START_SPL
+
+scripts_by_suffix |suffix, count|
+    ".shs", $CNT_SHS
+    ".py", $CNT_PY
+    ".sh", $CNT_SH
+    ".bat", $CNT_BAT
+    ".cmd", $CNT_CMD
+    ".ps1", $CNT_PS1
+    ".pl", $CNT_PL
+    ".awk", $CNT_AWK
+    "other", $CNT_SCRIPTS_OTHER
+
+shs_first_line_summary |classification, count|
+    "sh_bash_family_shebang", $SHS_SH_FAMILY
+    "non_sh_first_line", $SHS_NON_SH
+
+rt_surface_summary |scope, file_count, distinct_rt_names|
+    "src/runtime/simple_core/*.spl (pub fn rt_*)", $CNT_SIMPLE_CORE_FILES, $CNT_SIMPLE_CORE_PUB_RT
+    "src/compiler/**/*.spl (extern fn rt_*)", $CNT_COMPILER_EXTERN_FILES, $CNT_COMPILER_EXTERN_NAMES
+    "src/lib/**/*.spl (extern fn rt_*)", $CNT_LIB_EXTERN_FILES, $CNT_LIB_EXTERN_NAMES
+
+startup_entry_summary |filename, count|
+    "start.S", $CNT_STARTUP_START_S
+    "start.spl", $CNT_STARTUP_START_SPL
+EOF
+
+# Write Markdown baseline evidence
+cat > "$MD_OUT" <<EOF
+# PRSB M0 Live Census & Baseline Evidence (2026-12-11)
+
+- **Generator:** \`scripts/check/generate-prsb-m0-census.shs\`
+- **Machine-Readable Ledger:** [prsb_m0_script_and_rt_census_2026-12-11.sdn](prsb_m0_script_and_rt_census_2026-12-11.sdn)
+- **Pinned Git HEAD:** \`$HEAD_SHA\`
+- **Branch:** \`$BRANCH_NAME\`
+- **Host Architecture:** \`$HOST_ARCH\`
+- **Enumeration Method:** \`git ls-files\` (tracked tree only; untracked/ignored artifacts excluded)
+
+---
+
+## 1. \`scripts/\` Suffix Inventory
+
+Total tracked files under \`scripts/\`: **$SCRIPTS_TOTAL**
+
+| Suffix | Tracked Count |
+|---|---:|
+| \`.shs\` | $CNT_SHS |
+| \`.py\` | $CNT_PY |
+| \`.sh\` | $CNT_SH |
+| \`.bat\` | $CNT_BAT |
+| \`.cmd\` | $CNT_CMD |
+| \`.ps1\` | $CNT_PS1 |
+| \`.pl\` | $CNT_PL |
+| \`.awk\` | $CNT_AWK |
+| Other suffixes / no extension | $CNT_SCRIPTS_OTHER |
+
+### \`.shs\` First-Line Shebang Split
+
+| First-Line Classification | Count |
+|---|---:|
+| \`sh\` / \`bash\`-family shebang (\`#!/bin/sh\`: $SHS_BIN_SH, \`#!/usr/bin/env sh\`: $SHS_ENV_SH, \`#!/bin/bash\`: $SHS_BIN_BASH, \`#!/usr/bin/env bash\`: $SHS_ENV_BASH, \`dash\`: $SHS_DASH) | $SHS_SH_FAMILY |
+| Non-sh first line (comments / sourced helper libraries) | $SHS_NON_SH |
+| **Total \`.shs\` under \`scripts/\`** | **$CNT_SHS** |
+
+---
+
+## 2. GitHub Workflows Inventory
+
+| Scope | Count |
+|---|---:|
+| \`.github/workflows/*.yml\` | $CNT_WORKFLOWS_YML |
+
+---
+
+## 3. Runtime (\`rt_*\`) Surface Census
+
+| Scope | Matching Files | Distinct \`rt_*\` Names | Notes |
+|---|---:|---:|---|
+| \`src/runtime/simple_core/*.spl\` (\`pub fn rt_*\`) | $CNT_SIMPLE_CORE_FILES | $CNT_SIMPLE_CORE_PUB_RT | Pure-Simple core implementations |
+| \`src/compiler/**/*.spl\` (\`extern fn rt_*\`) | $CNT_COMPILER_EXTERN_FILES | $CNT_COMPILER_EXTERN_NAMES | Out of $CNT_COMPILER_SPL_TOTAL tracked \`.spl\` files |
+| \`src/lib/**/*.spl\` (\`extern fn rt_*\`) | $CNT_LIB_EXTERN_FILES | $CNT_LIB_EXTERN_NAMES | Out of $CNT_LIB_SPL_TOTAL tracked \`.spl\` files |
+
+---
+
+## 4. Startup Entry Census (\`src/runtime/startup/\`)
+
+| Entry File | Tracked Count |
+|---|---:|
+| \`start.S\` | $CNT_STARTUP_START_S |
+| \`start.spl\` | $CNT_STARTUP_START_SPL |
+
+---
+
+## 5. Provenance Reproduction Command
+
+\`\`\`sh
+sh scripts/check/generate-prsb-m0-census.shs
+\`\`\`
+EOF
+
+printf 'PRSB M0 census written at HEAD %s:\n' "$HEAD_SHA"
+printf '  scripts/ total=%s (.shs=%s [sh_family=%s, non_sh=%s], .py=%s, .sh=%s, .bat=%s, .cmd=%s, .ps1=%s, .pl=%s, .awk=%s)\n' \
+    "$SCRIPTS_TOTAL" "$CNT_SHS" "$SHS_SH_FAMILY" "$SHS_NON_SH" "$CNT_PY" "$CNT_SH" "$CNT_BAT" "$CNT_CMD" "$CNT_PS1" "$CNT_PL" "$CNT_AWK"
+printf '  .github/workflows/*.yml=%s\n' "$CNT_WORKFLOWS_YML"
+printf '  simple_core: files=%s pub_rt=%s | compiler extern_rt: files=%s names=%s | lib extern_rt: files=%s names=%s\n' \
+    "$CNT_SIMPLE_CORE_FILES" "$CNT_SIMPLE_CORE_PUB_RT" "$CNT_COMPILER_EXTERN_FILES" "$CNT_COMPILER_EXTERN_NAMES" "$CNT_LIB_EXTERN_FILES" "$CNT_LIB_EXTERN_NAMES"
+printf '  startup: start.S=%s start.spl=%s\n' "$CNT_STARTUP_START_S" "$CNT_STARTUP_START_SPL"

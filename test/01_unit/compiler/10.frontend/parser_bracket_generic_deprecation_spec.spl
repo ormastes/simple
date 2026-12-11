@@ -1,0 +1,90 @@
+use std.spec
+use compiler.frontend.core.{parse_module_silent, parser_warnings_get, parser_warnings_clear}
+use compiler.frontend.core.parser.{par_had_error_mirror_clear}
+
+# The pure-Simple parser keeps accepting the legacy `[T]` generic form and
+# reports it as deprecated, as the Rust seed does
+# (src/compiler_rust/parser/src/parser_helpers.rs "Deprecated syntax for
+# generic parameters", parser_types.rs "Deprecated syntax for type
+# parameters"). Project rule: generics use `<>`; `[]` is array syntax.
+
+fn parse_failed(source: text) -> bool:
+    parser_warnings_clear()
+    par_had_error_mirror_clear()
+    parse_module_silent(source, "bracket_generic_input.spl")
+
+fn deprecations() -> [text]:
+    var out: [text] = []
+    for w in parser_warnings_get():
+        if w.contains("Deprecated syntax for generic parameters") or w.contains("Deprecated syntax for type parameters"):
+            out.push(w)
+    out
+
+fn expect_warns(source: text, n: i64):
+    expect(parse_failed(source)).to_equal(false)
+    expect(deprecations().len()).to_equal(n)
+
+fn expect_clean(source: text):
+    expect(parse_failed(source)).to_equal(false)
+    expect(deprecations().len()).to_equal(0)
+
+describe "legacy [T] generics: accepted, warned once per usage":
+    it "warns on declaration parameters with the seed's text":
+        expect_warns("fn id[T](x: T) -> T:\n    x\n", 1)
+        val w = deprecations()[0]
+        expect(w.contains("Deprecated syntax for generic parameters")).to_equal(true)
+        expect(w.contains("<...>")).to_equal(true)
+        expect(w.contains("simple migrate --fix-generics")).to_equal(true)
+
+    it "warns on struct, class, enum and trait parameters":
+        expect_warns("struct Box[T]:\n    value: T\n", 1)
+        expect_warns("class Cell[T]:\n    val data: T\n", 1)
+        expect_warns("enum Either[L, R]:\n    Left(L)\n    Right(R)\n", 1)
+        expect_warns("trait Source[T]:\n    fn next() -> T\n", 1)
+
+    it "warns on type arguments, naming the type":
+        expect_warns("val x: Option[i64] = None\n", 1)
+        val w = deprecations()[0]
+        expect(w.contains("Deprecated syntax for type parameters")).to_equal(true)
+        expect(w.contains("Option<...>")).to_equal(true)
+
+    it "warns once per nested usage":
+        expect_warns("val x: List[Option[text]] = []\n", 2)
+
+    it "warns on an impl header's parameters and target, once each":
+        expect_warns("struct Box<T>:\n    value: T\n\nimpl[T] Box[T]:\n    fn get() -> T:\n        self.value\n", 2)
+
+    it "does not leak warnings into the next parse":
+        expect_warns("fn legacy[T](x: T) -> T:\n    x\n", 1)
+        expect_clean("fn modern<U>(y: U) -> U:\n    y\n")
+
+describe "no warning for <> generics, arrays, indexing or literals":
+    it "accepts <> generics silently":
+        expect_clean("fn id<T>(x: T) -> T:\n    x\n")
+        expect_clean("val x: List<Option<text>> = []\n")
+        expect_clean("struct Box<T>:\n    value: T\n\nimpl<T> Box<T>:\n    fn get() -> T:\n        self.value\n")
+
+    it "does not warn on array types":
+        expect_clean("val a: [i64] = [1, 2, 3]\n")
+        expect_clean("fn f(xs: [i64]) -> [text]:\n    []\n")
+        expect_clean("val m: [[i64]] = []\n")
+
+    it "does not warn on indexing":
+        expect_clean("fn f(arr: [i64], i: i64) -> i64:\n    arr[i]\n")
+        expect_clean("fn g(m: [[i64]]) -> i64:\n    m[0][1]\n")
+        expect_clean("fn h(d: Dict<text, i64>) -> i64:\n    d[\"k\"]\n")
+
+    it "does not warn on list literals, slices or brackets in text":
+        expect_clean("val a = [1, 2, 3]\nval b = []\nval c = a[0:2]\n")
+        expect_clean("val s = \"List[T] in a string\"\n# Option[T] in a comment\nval x = 1\n")
+
+    it "does not warn on indexing inside comparisons and calls":
+        expect_clean("fn f(a: i64, arr: [i64], i: i64) -> bool:\n    if a < arr[i]:\n        return true\n    false\n")
+        expect_clean("fn f(a: i64, b: i64, xs: [i64], ys: [i64]) -> bool:\n    a < xs[0] and b > ys[1]\n")
+        expect_clean("fn f(x: i64, y: i64, t: [i64], i: i64) -> bool:\n    x < t[i] and t[i] > y\n")
+        expect_clean("fn g(a: i64, b: [i64], c: i64, d: i64, i: i64) -> i64:\n    foo(a < b[i], c > d)\n")
+        expect_clean("val LIMITS = [1, 2]\nfn f(i: i64) -> i64:\n    LIMITS[i]\n")
+
+describe "one warning per position, whatever name the re-read spells":
+    it "warns once for a qualified trait in an impl header":
+        expect_warns("struct Box<T>:\n    value: T\n\nimpl a.Conv[i64] for Box[i64]:\n    fn get() -> i64:\n        0\n", 2)

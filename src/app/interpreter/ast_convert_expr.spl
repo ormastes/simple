@@ -1,548 +1,261 @@
 # AST Expression Conversion
 #
-# Converts parse tree (CST) expressions to interpreter AST.
-# Handles all expression types and literals.
+# Converts std.common.parser (parser_pure) expressions to the interpreter AST,
+# keeping the operator/literal mapping of the former CST converter.
+#
+# Errors are explicit, never a silent fallback:
+# - "unsupported by parser_pure: X"     -- the interpreter AST has X, but
+#   parser_pure delivers it in a lossy form (e.g. `nil` lexed as an identifier).
+# - "unsupported by interpreter AST: X" -- parser_pure produced X, but the
+#   interpreter AST has no node for it.
 
-import parser.treesitter.{Tree, Node}
-import app.interpreter.ast_types.*
-import app.interpreter.ast_convert_pattern.{convert_pattern, convert_literal, unescape_string}
+use std.common.parser.ast.{Expr, BinOp, UnaryOp, Pattern}
+use app.interpreter.ast_types.{Expr as IExpr, Pattern as IPattern, BinaryOp,
+    ast_expr_literal, ast_expr_identifier, ast_expr_array, ast_expr_tuple, ast_unary_neg, ast_unary_not}
+use app.interpreter.ast_convert_pattern.{convert_pattern, convert_literal}
 
 # =============================================================================
 # Expression Conversion Functions
 # =============================================================================
 
-fn convert_expression(tree: &Tree, node: Node) -> Result<Expr, String>:
-    match node.kind:
-        # Literals
-        case "integer":
-            match node.text.to_i64():
-                case Some(n): return Ok(Expr.Literal(Literal.Int(n)))
-                case None: return Err("Invalid integer: {node.text}")
-        case "float":
-            match node.text.parse_f64():
-                case Some(f): return Ok(Expr.Literal(Literal.Float(f)))
-                case None: return Err("Invalid float: {node.text}")
-        case "string":
-            val s = unescape_string(node.text)
-            return Ok(Expr.Literal(Literal.String(s)))
-        case "boolean" | "true" | "false":
-            val b = node.text == "true"
-            return Ok(Expr.Literal(Literal.Bool(b)))
-        case "nil" | "none":
-            return Ok(Expr.Literal(Literal.Nil))
+pub fn convert_expression(expr: Expr) -> Result<IExpr, String>:
+    match expr:
+        case Expr.Literal(lit):
+            match convert_literal(lit):
+                case Ok(l): return Ok(ast_expr_literal(l))
+                case Err(e): return Err(e)
+        case Expr.Identifier(name):
+            return convert_identifier(name)
+        case Expr.Binary(op, left, right):
+            return convert_binary_expression(op, left, right)
+        case Expr.Unary(op, operand):
+            return convert_unary_expression(op, operand)
+        case Expr.Call(callee, args):
+            return convert_call_expression(callee, args)
+        case Expr.Lambda(params, body):
+            return convert_lambda(params, body)
+        case Expr.List(items):
+            return convert_array_literal(items)
+        case Expr.Tuple(items):
+            return convert_tuple_literal(items)
+        case Expr.Index(collection, index):
+            return convert_index_expression(collection, index)
+        case Expr.Slice(_, _, _, _):
+            return Err("unsupported by interpreter AST: slice expression")
+        case Expr.Field(object, field):
+            return convert_field_expression(object, field)
+        case Expr.Method(object, method, args):
+            return convert_method_call(object, method, args)
+        case Expr.StringInterpolation(_):
+            return Err("unsupported by interpreter AST: string interpolation")
+        case Expr.If(cond, then_expr, else_expr):
+            return convert_if_expression(cond, then_expr, else_expr)
+        case Expr.MatchCase(value, arms):
+            return convert_match_expression(value, arms)
+        case Expr.Block(_):
+            return Err("unsupported by interpreter AST: block expression")
+        case Expr.Return(_):
+            return Err("unsupported by interpreter AST: return expression")
 
-        # Identifier
-        case "identifier":
-            return Ok(Expr.Identifier(node.text.clone()))
+# parser_pure lexes these reserved words as plain identifiers.
+pub fn convert_identifier(name: text) -> Result<IExpr, String>:
+    if name == "nil":
+        return Err("unsupported by parser_pure: nil literal (lexed as identifier)")
+    if name == "and" or name == "or" or name == "not":
+        return Err("unsupported by parser_pure: keyword operator '{name}' (lexed as identifier)")
+    if name == "await":
+        return Err("unsupported by parser_pure: await expression (`await` lexed as identifier)")
+    if name == "pass" or name == "continue":
+        return Err("unsupported by parser_pure: `{name}` statement (lexed as identifier)")
+    if name == "as":
+        return Err("unsupported by parser_pure: `as` alias (import alias or with-target; lexed as identifier)")
+    return Ok(ast_expr_identifier(name))
 
-        # Binary expressions
-        case "binary_expression":
-            return convert_binary_expression(tree, node)
+pub fn convert_binary_op(op: BinOp) -> Result<BinaryOp, String>:
+    match op:
+        case BinOp.Add: return Ok(BinaryOp.Add)
+        case BinOp.Sub: return Ok(BinaryOp.Sub)
+        case BinOp.Mul: return Ok(BinaryOp.Mul)
+        case BinOp.Div: return Ok(BinaryOp.Div)
+        case BinOp.Mod: return Ok(BinaryOp.Mod)
+        case BinOp.Pow: return Ok(BinaryOp.Pow)
+        case BinOp.Eq: return Ok(BinaryOp.Eq)
+        case BinOp.NotEq: return Ok(BinaryOp.NotEq)
+        case BinOp.Lt: return Ok(BinaryOp.Lt)
+        case BinOp.LtEq: return Ok(BinaryOp.LtEq)
+        case BinOp.Gt: return Ok(BinaryOp.Gt)
+        case BinOp.GtEq: return Ok(BinaryOp.GtEq)
+        case BinOp.And: return Ok(BinaryOp.And)
+        case BinOp.Or: return Ok(BinaryOp.Or)
+        case BinOp.BitAnd: return Ok(BinaryOp.BitAnd)
+        case BinOp.BitOr: return Ok(BinaryOp.BitOr)
+        case BinOp.BitXor: return Ok(BinaryOp.BitXor)
+        case BinOp.BitShl: return Ok(BinaryOp.Shl)
+        case BinOp.BitShr: return Ok(BinaryOp.Shr)
+        case _: return Err("unsupported by interpreter AST: binary operator {op}")
 
-        # Unary expressions
-        case "unary_expression":
-            return convert_unary_expression(tree, node)
+pub fn convert_binary_expression(op: BinOp, left: Expr, right: Expr) -> Result<IExpr, String>:
+    match op:
+        case BinOp.Range: return convert_range_expression(left, right, false)
+        case BinOp.RangeInclusive: return convert_range_expression(left, right, true)
+        case _: pass
+    val o = match convert_binary_op(op):
+        case Ok(x): x
+        case Err(e): return Err(e)
+    val l = match convert_expression(left):
+        case Ok(x): x
+        case Err(e): return Err(e)
+    val r = match convert_expression(right):
+        case Ok(x): x
+        case Err(e): return Err(e)
+    return Ok(IExpr.Binary {
+        op: o,
+        left: l,
+        right: r
+    })
 
-        # Call expressions
-        case "call_expression":
-            return convert_call_expression(tree, node)
-
-        # Method call
-        case "method_call":
-            return convert_method_call(tree, node)
-
-        # Index expression
-        case "index_expression":
-            return convert_index_expression(tree, node)
-
-        # Field access
-        case "field_expression":
-            return convert_field_expression(tree, node)
-
-        # Array literal
-        case "array" | "array_literal":
-            return convert_array_literal(tree, node)
-
-        # Dict literal
-        case "dict" | "dict_literal":
-            return convert_dict_literal(tree, node)
-
-        # Tuple literal
-        case "tuple" | "tuple_literal":
-            return convert_tuple_literal(tree, node)
-
-        # Lambda
-        case "lambda" | "lambda_expression":
-            return convert_lambda(tree, node)
-
-        # If expression
-        case "if_expression":
-            return convert_if_expression(tree, node)
-
-        # Match expression
-        case "match_expression":
-            return convert_match_expression(tree, node)
-
-        # Range
-        case "range_expression":
-            return convert_range_expression(tree, node)
-
-        # Parenthesized expression
-        case "parenthesized_expression":
-            for child_id in tree.children(node):
-                match tree.get_node(child_id):
-                    case Some(child):
-                        match convert_expression(tree, child):
-                            case Ok(expr): return Ok(expr)
-                            case Err(_): pass
-                    case None: pass
-            return Err("Empty parenthesized expression")
-
-        # Await expression
-        case "await_expression":
-            for child_id in tree.children(node):
-                match tree.get_node(child_id):
-                    case Some(child):
-                        match convert_expression(tree, child):
-                            case Ok(expr): return Ok(Expr.Await(expr))
-                            case Err(_): pass
-                    case None: pass
-            return Err("Await missing expression")
-
-        # Try expression
-        case "try_expression":
-            for child_id in tree.children(node):
-                match tree.get_node(child_id):
-                    case Some(child):
-                        match convert_expression(tree, child):
-                            case Ok(expr): return Ok(Expr.Try(expr))
-                            case Err(_): pass
-                    case None: pass
-            return Err("Try missing expression")
-
-        case _("uncovered variants report an error"):
-            return Err("Unknown expression kind: {node.kind}")
-
-fn convert_binary_expression(tree: &Tree, node: Node) -> Result<Expr, String>:
-    var left: Option<Expr> = None
-    var op: Option<BinaryOp> = None
-    var right: Option<Expr> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "+" | "plus": op = Some(BinaryOp.Add)
-                    case "-" | "minus": op = Some(BinaryOp.Sub)
-                    case "*" | "star": op = Some(BinaryOp.Mul)
-                    case "/" | "slash": op = Some(BinaryOp.Div)
-                    case "%" | "percent": op = Some(BinaryOp.Mod)
-                    case "**" | "power": op = Some(BinaryOp.Pow)
-                    case "==" | "eq": op = Some(BinaryOp.Eq)
-                    case "!=" | "not_eq": op = Some(BinaryOp.NotEq)
-                    case "<" | "lt": op = Some(BinaryOp.Lt)
-                    case "<=" | "lt_eq": op = Some(BinaryOp.LtEq)
-                    case ">" | "gt": op = Some(BinaryOp.Gt)
-                    case ">=" | "gt_eq": op = Some(BinaryOp.GtEq)
-                    case "and": op = Some(BinaryOp.And)
-                    case "or": op = Some(BinaryOp.Or)
-                    case "&" | "bit_and": op = Some(BinaryOp.BitAnd)
-                    case "|" | "bit_or": op = Some(BinaryOp.BitOr)
-                    case "^" | "bit_xor": op = Some(BinaryOp.BitXor)
-                    case "<<" | "shl": op = Some(BinaryOp.Shl)
-                    case ">>" | "shr": op = Some(BinaryOp.Shr)
-                    case _("uncovered variants use the default handling"):
-                        match convert_expression(tree, child):
-                            case Ok(expr):
-                                if left.is_none():
-                                    left = Some(expr)
-                                else:
-                                    right = Some(expr)
-                            case Err(_): pass
-            case None: pass
-
-    match (left, op, right):
-        case (Some(l), Some(o), Some(r)):
-            return Ok(Expr.Binary {
-                op: o,
-                left: l,
-                right: r
-            })
-        case _("uncovered variants report an error"):
-            return Err("Incomplete binary expression")
-
-fn convert_unary_expression(tree: &Tree, node: Node) -> Result<Expr, String>:
-    var op: Option<UnaryOp> = None
-    var operand: Option<Expr> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "-" | "minus": op = Some(UnaryOp.Neg)
-                    case "not" | "!": op = Some(UnaryOp.Not)
-                    case "~": op = Some(UnaryOp.BitNot)
-                    case "&": op = Some(UnaryOp.Ref)
-                    case "*": op = Some(UnaryOp.Deref)
-                    case _("uncovered variants use the default handling"):
-                        match convert_expression(tree, child):
-                            case Ok(expr): operand = Some(expr)
-                            case Err(_): pass
-            case None: pass
-
-    match (op, operand):
-        case (Some(o), Some(e)):
-            return Ok(Expr.Unary {
+pub fn convert_unary_expression(op: UnaryOp, operand: Expr) -> Result<IExpr, String>:
+    val o = match op:
+        case UnaryOp.Neg: ast_unary_neg()
+        case UnaryOp.Not: ast_unary_not()
+    match convert_expression(operand):
+        case Ok(e):
+            return Ok(IExpr.Unary {
                 op: o,
                 operand: e
             })
-        case _("uncovered variants report an error"):
-            return Err("Incomplete unary expression")
+        case Err(e):
+            return Err(e)
 
-fn convert_call_expression(tree: &Tree, node: Node) -> Result<Expr, String>:
-    var callee: Option<Expr> = None
-    var args: Array<Expr> = []
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "arguments" | "argument_list":
-                        args = convert_arguments(tree, child)
-                    case _("uncovered variants use the default handling"):
-                        if callee.is_none():
-                            match convert_expression(tree, child):
-                                case Ok(expr): callee = Some(expr)
-                                case Err(_): pass
-            case None: pass
-
-    match callee:
-        case Some(c):
-            return Ok(Expr.Call {
+pub fn convert_call_expression(callee: Expr, args: [Expr]) -> Result<IExpr, String>:
+    val c = match convert_expression(callee):
+        case Ok(x): x
+        case Err(e): return Err(e)
+    match convert_arguments(args):
+        case Ok(a):
+            return Ok(IExpr.Call {
                 callee: c,
-                args: args
+                args: a
             })
-        case None:
-            return Err("Call missing callee")
+        case Err(e):
+            return Err(e)
 
-fn convert_arguments(tree: &Tree, node: Node) -> Array<Expr>:
-    var args: Array<Expr> = []
+pub fn convert_arguments(args: [Expr]) -> Result<Array<IExpr>, String>:
+    var out: Array<IExpr> = []
+    for arg in args:
+        match convert_expression(arg):
+            case Ok(e): out.push(e)
+            case Err(e): return Err(e)
+    return Ok(out)
 
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match convert_expression(tree, child):
-                    case Ok(expr): args.push(expr)
-                    case Err(_): pass
-            case None: pass
-
-    return args
-
-fn convert_method_call(tree: &Tree, node: Node) -> Result<Expr, String>:
-    var object: Option<Expr> = None
-    var method = ""
-    var args: Array<Expr> = []
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "identifier":
-                        if object.is_some():
-                            method = child.text.clone()
-                        else:
-                            object = Some(Expr.Identifier(child.text.clone()))
-                    case "arguments" | "argument_list":
-                        args = convert_arguments(tree, child)
-                    case _("uncovered variants use the default handling"):
-                        if object.is_none():
-                            match convert_expression(tree, child):
-                                case Ok(expr): object = Some(expr)
-                                case Err(_): pass
-            case None: pass
-
-    match object:
-        case Some(o):
-            return Ok(Expr.MethodCall {
+pub fn convert_method_call(object: Expr, method: text, args: [Expr]) -> Result<IExpr, String>:
+    val o = match convert_expression(object):
+        case Ok(x): x
+        case Err(e): return Err(e)
+    match convert_arguments(args):
+        case Ok(a):
+            return Ok(IExpr.MethodCall {
                 object: o,
                 method: method,
-                args: args
+                args: a
             })
-        case None:
-            return Err("Method call missing object")
+        case Err(e):
+            return Err(e)
 
-fn convert_index_expression(tree: &Tree, node: Node) -> Result<Expr, String>:
-    var collection: Option<Expr> = None
-    var index: Option<Expr> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match convert_expression(tree, child):
-                    case Ok(expr):
-                        if collection.is_none():
-                            collection = Some(expr)
-                        else:
-                            index = Some(expr)
-                    case Err(_): pass
-            case None: pass
-
-    match (collection, index):
-        case (Some(c), Some(i)):
-            return Ok(Expr.Index {
+pub fn convert_index_expression(collection: Expr, index: Expr) -> Result<IExpr, String>:
+    val c = match convert_expression(collection):
+        case Ok(x): x
+        case Err(e): return Err(e)
+    match convert_expression(index):
+        case Ok(i):
+            return Ok(IExpr.Index {
                 collection: c,
                 index: i
             })
-        case _("uncovered variants report an error"):
-            return Err("Incomplete index expression")
+        case Err(e):
+            return Err(e)
 
-fn convert_field_expression(tree: &Tree, node: Node) -> Result<Expr, String>:
-    var object: Option<Expr> = None
-    var field = ""
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "identifier":
-                        if object.is_some():
-                            field = child.text.clone()
-                        else:
-                            object = Some(Expr.Identifier(child.text.clone()))
-                    case _("uncovered variants use the default handling"):
-                        if object.is_none():
-                            match convert_expression(tree, child):
-                                case Ok(expr): object = Some(expr)
-                                case Err(_): pass
-            case None: pass
-
-    match object:
-        case Some(o):
-            return Ok(Expr.Field {
+pub fn convert_field_expression(object: Expr, field: text) -> Result<IExpr, String>:
+    match convert_expression(object):
+        case Ok(o):
+            return Ok(IExpr.Field {
                 object: o,
                 field: field
             })
-        case None:
-            return Err("Field access missing object")
+        case Err(e):
+            return Err(e)
 
-fn convert_array_literal(tree: &Tree, node: Node) -> Result<Expr, String>:
-    var elements: Array<Expr> = []
+pub fn convert_array_literal(items: [Expr]) -> Result<IExpr, String>:
+    match convert_arguments(items):
+        case Ok(es): return Ok(ast_expr_array(es))
+        case Err(e): return Err(e)
 
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match convert_expression(tree, child):
-                    case Ok(expr): elements.push(expr)
-                    case Err(_): pass
-            case None: pass
+pub fn convert_tuple_literal(items: [Expr]) -> Result<IExpr, String>:
+    match convert_arguments(items):
+        case Ok(es): return Ok(ast_expr_tuple(es))
+        case Err(e): return Err(e)
 
-    return Ok(Expr.Array(elements))
-
-fn convert_dict_literal(tree: &Tree, node: Node) -> Result<Expr, String>:
-    var pairs: Array<(Expr, Expr)> = []
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                if child.kind == "dict_entry" or child.kind == "key_value_pair":
-                    match convert_dict_entry(tree, child):
-                        case Ok(pair): pairs.push(pair)
-                        case Err(_): pass
-            case None: pass
-
-    return Ok(Expr.Dict(pairs))
-
-fn convert_dict_entry(tree: &Tree, node: Node) -> Result<(Expr, Expr), String>:
-    var key: Option<Expr> = None
-    var value: Option<Expr> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match convert_expression(tree, child):
-                    case Ok(expr):
-                        if key.is_none():
-                            key = Some(expr)
-                        else:
-                            value = Some(expr)
-                    case Err(_): pass
-            case None: pass
-
-    match (key, value):
-        case (Some(k), Some(v)): return Ok((k, v))
-        case _("uncovered variants report an error"): return Err("Incomplete dict entry")
-
-fn convert_tuple_literal(tree: &Tree, node: Node) -> Result<Expr, String>:
-    var elements: Array<Expr> = []
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match convert_expression(tree, child):
-                    case Ok(expr): elements.push(expr)
-                    case Err(_): pass
-            case None: pass
-
-    return Ok(Expr.Tuple(elements))
-
-fn convert_lambda(tree: &Tree, node: Node) -> Result<Expr, String>:
-    var params: Array<String> = []
-    var body: Option<Expr> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "parameters" | "lambda_parameters":
-                        params = convert_lambda_params(tree, child)
-                    case "identifier":
-                        if body.is_none():
-                            params.push(child.text.clone())
-                    case _("uncovered variants use the default handling"):
-                        match convert_expression(tree, child):
-                            case Ok(expr): body = Some(expr)
-                            case Err(_): pass
-            case None: pass
-
-    match body:
-        case Some(b):
-            return Ok(Expr.Lambda {
+pub fn convert_lambda(params: [text], body: Expr) -> Result<IExpr, String>:
+    match convert_expression(body):
+        case Ok(b):
+            return Ok(IExpr.Lambda {
                 params: params,
                 body: b
             })
-        case None:
-            return Err("Lambda missing body")
+        case Err(e):
+            return Err(e)
 
-fn convert_lambda_params(tree: &Tree, node: Node) -> Array<String>:
-    var params: Array<String> = []
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                if child.kind == "identifier":
-                    params.push(child.text.clone())
-            case None: pass
-
-    return params
-
-fn convert_if_expression(tree: &Tree, node: Node) -> Result<Expr, String>:
-    var cond: Option<Expr> = None
-    var then_expr: Option<Expr> = None
-    var else_expr: Option<Expr> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match convert_expression(tree, child):
-                    case Ok(expr):
-                        if cond.is_none():
-                            cond = Some(expr)
-                        elif then_expr.is_none():
-                            then_expr = Some(expr)
-                        else:
-                            else_expr = Some(expr)
-                    case Err(_): pass
-            case None: pass
-
-    match (cond, then_expr, else_expr):
-        case (Some(c), Some(t), Some(e)):
-            return Ok(Expr.If {
+pub fn convert_if_expression(cond: Expr, then_expr: Expr, else_expr: Expr) -> Result<IExpr, String>:
+    val c = match convert_expression(cond):
+        case Ok(x): x
+        case Err(e): return Err(e)
+    val t = match convert_expression(then_expr):
+        case Ok(x): x
+        case Err(e): return Err(e)
+    match convert_expression(else_expr):
+        case Ok(el):
+            return Ok(IExpr.If {
                 cond: c,
                 then_expr: t,
-                else_expr: e
+                else_expr: el
             })
-        case _("uncovered variants report an error"):
-            return Err("Incomplete if expression")
+        case Err(e):
+            return Err(e)
 
-fn convert_match_expression(tree: &Tree, node: Node) -> Result<Expr, String>:
-    var value: Option<Expr> = None
-    var cases: Array<(Pattern, Expr)> = []
+pub fn convert_match_expression(value: Expr, arms: [(Pattern, Expr)]) -> Result<IExpr, String>:
+    val v = match convert_expression(value):
+        case Ok(x): x
+        case Err(e): return Err(e)
+    var cases: Array<(IPattern, IExpr)> = []
+    for arm in arms:
+        match convert_match_arm(arm):
+            case Ok(c): cases.push(c)
+            case Err(e): return Err(e)
+    return Ok(IExpr.Match {
+        value: v,
+        cases: cases
+    })
 
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "case_clause":
-                        match convert_match_arm(tree, child):
-                            case Ok(arm): cases.push(arm)
-                            case Err(_): pass
-                    case _("uncovered variants use the default handling"):
-                        if value.is_none():
-                            match convert_expression(tree, child):
-                                case Ok(expr): value = Some(expr)
-                                case Err(_): pass
-            case None: pass
+pub fn convert_match_arm(arm: (Pattern, Expr)) -> Result<(IPattern, IExpr), String>:
+    val (pat, body) = arm
+    val p = match convert_pattern(pat):
+        case Ok(x): x
+        case Err(e): return Err(e)
+    match convert_expression(body):
+        case Ok(b): return Ok((p, b))
+        case Err(e): return Err(e)
 
-    match value:
-        case Some(v):
-            return Ok(Expr.Match {
-                value: v,
-                cases: cases
-            })
-        case None:
-            return Err("Match expression missing value")
-
-fn convert_match_arm(tree: &Tree, node: Node) -> Result<(Pattern, Expr), String>:
-    var pattern: Option<Pattern> = None
-    var body: Option<Expr> = None
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case "pattern":
-                        match convert_pattern(tree, child):
-                            case Ok(p): pattern = Some(p)
-                            case Err(_): pass
-                    case _("uncovered variants use the default handling"):
-                        if pattern.is_some():
-                            match convert_expression(tree, child):
-                                case Ok(expr): body = Some(expr)
-                                case Err(_): pass
-                        else:
-                            match convert_pattern(tree, child):
-                                case Ok(p): pattern = Some(p)
-                                case Err(_): pass
-            case None: pass
-
-    match (pattern, body):
-        case (Some(p), Some(b)): return Ok((p, b))
-        case _("uncovered variants report an error"): return Err("Incomplete match arm")
-
-fn convert_range_expression(tree: &Tree, node: Node) -> Result<Expr, String>:
-    var start: Option<Expr> = None
-    var end: Option<Expr> = None
-    var inclusive = false
-
-    for child_id in tree.children(node):
-        match tree.get_node(child_id):
-            case Some(child):
-                match child.kind:
-                    case ".." | "range_op":
-                        inclusive = false
-                    case "..=" | "inclusive_range_op":
-                        inclusive = true
-                    case _("uncovered variants use the default handling"):
-                        match convert_expression(tree, child):
-                            case Ok(expr):
-                                if start.is_none():
-                                    start = Some(expr)
-                                else:
-                                    end = Some(expr)
-                            case Err(_): pass
-            case None: pass
-
-    match (start, end):
-        case (Some(s), Some(e)):
-            return Ok(Expr.Range {
+@allow(primitive_api)  # reason: inclusive flag mirrors the AST Range node
+pub fn convert_range_expression(start: Expr, end: Expr, inclusive: bool) -> Result<IExpr, String>:
+    val s = match convert_expression(start):
+        case Ok(x): x
+        case Err(e): return Err(e)
+    match convert_expression(end):
+        case Ok(en):
+            return Ok(IExpr.Range {
                 start: s,
-                end: e,
+                end: en,
                 inclusive: inclusive
             })
-        case _("uncovered variants report an error"):
-            return Err("Incomplete range expression")
-
-# =============================================================================
-# Exports
-# =============================================================================
-
+        case Err(e):
+            return Err(e)

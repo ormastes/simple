@@ -56,7 +56,7 @@ use compiler.backend.llvm_native_link_stage4_archives.{llvm_stage4_compiler_back
 use compiler.backend.llvm_native_link_hosted_support.{NativeLinkOptions, compile_entry_point_c_with_receipt_v2, native_all_allowed_for_runtime_bundle, cleanup_entry_object_v1}
 use compiler.backend.llvm_native_link_hosted_support.{llvm_native_prefers_size_linker_v1}
 use compiler.backend.llvm_native_link_hosted_support.{llvm_apply_explicit_link_options}
-use compiler.backend.llvm_native_link_runtime_owner.{llvm_runtime_owner_v1, llvm_runtime_owner_compile_bundle_v1, llvm_runtime_owner_compile_owner_v1, llvm_runtime_owner_c_archive_v1, llvm_runtime_owner_coff_flavor_v1, llvm_runtime_owner_c_gnu_archive_v1, llvm_runtime_owner_macho_cputype_v1, llvm_runtime_owner_c_macho_archive_v1}
+use compiler.backend.llvm_native_link_runtime_owner.{llvm_runtime_owner_v1, llvm_runtime_owner_mode_v2, llvm_runtime_owner_policy_resolved_archives_v2, llvm_runtime_owner_compile_bundle_v1, llvm_runtime_owner_compile_owner_v1, llvm_runtime_owner_c_archive_v1, llvm_runtime_owner_coff_flavor_v1, llvm_runtime_owner_c_gnu_archive_v1, llvm_runtime_owner_macho_cputype_v1, llvm_runtime_owner_c_macho_archive_v1}
 use compiler.backend.simpleos_native_symbols.{is_simpleos_x86_64_link, is_simpleos_arm64_link, is_simpleos_riscv64_link, is_simpleos_riscv32_link, simpleos_user_link_arch}
 use compiler.backend.baremetal_native_link.{baremetal_link_arch_v1, link_baremetal_native_v1}
 use compiler.backend.aot_target_normalization.{backend_aot_simpleos_32bit_user_target_error}
@@ -406,7 +406,11 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
     if native_tool_strict_requested_v1() and bootstrap_native_all != "":
         val _admitted = native_runtime_strict_archives_v1(runtime_path, [bootstrap_native_all])?
     # One owner per rt_* symbol (--runtime-owner / SIMPLE_RUNTIME_OWNER).
-    val runtime_owner = llvm_runtime_owner_v1()?
+    val runtime_owner = if (env_get("SIMPLE_RUNTIME_OWNER_POLICY") ?? "") != "" or (env_get("SIMPLE_RUNTIME_OWNER") ?? "").lower() == "hybrid":
+        llvm_runtime_owner_mode_v2()?
+    else:
+        llvm_runtime_owner_v1()?
+    val pure_simple_family_archives = llvm_runtime_owner_policy_resolved_archives_v2(runtime_owner)?
     if options.startup_extensions == HostedStartupExtensionPolicy.Disabled and runtime_owner != "c":
         return Err("startup extension suppression requires the qualified C runtime owner")
     if runtime_bundle == "core-c-alloc-observer-v1" and runtime_owner != "c":
@@ -451,9 +455,13 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
         "core-c"
     else:
         runtime_bundle
-    val runtime_compile_bundle = llvm_runtime_owner_compile_bundle_v1(runtime_owner,
-        llvm_hosted_runtime_compile_bundle(effective_runtime_bundle, bootstrap_native_all, hosted_os, hosted_target, stage4_requested),
-        bootstrap_native_all, coff_native_all)
+    val effective_c_owner = if runtime_owner == "hybrid": "c" else: runtime_owner
+    val runtime_compile_bundle = if runtime_owner == "simple":
+        effective_runtime_bundle
+    else:
+        llvm_runtime_owner_compile_bundle_v1(effective_c_owner,
+            llvm_hosted_runtime_compile_bundle(effective_runtime_bundle, bootstrap_native_all, hosted_os, hosted_target, stage4_requested),
+            bootstrap_native_all, coff_native_all)
     # Lazy runtime members are qualified for ordinary native x64 MinGW executables.
     # Provider and instrumentation links retain their established eager ownership.
     val allow_mingw_archive = hosted_os == "windows" and hosted_arch == "x86_64" and
@@ -468,22 +476,29 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
     val mingw_archive_application_objects: [text]? = if allow_mingw_archive: Some(user_objects) else: None
     val rt_c_split_profile = runtime_select_c_profile_v1(
         env_get("SIMPLE_RUNTIME_C_PROFILE") ?? "", user_objects, options.libraries)
-    val rt_result = compile_runtime_objects(verbose, options.opt_level, bootstrap_native_all == "", hosted_cc, stage4_requested, runtime_compile_bundle,
-        llvm_runtime_owner_compile_owner_v1(runtime_owner, bootstrap_native_all, coff_native_all),
-        options.xray_thread_context_v1, mingw_archive_application_objects, runtime_owner_target, rt_c_split_profile)
-    if trace:
-        print "[LLVM-LINK] compile_runtime_objects returned"
-    val runtime_objects: [text] = match rt_result:
-        case Ok(paths):
-            paths
-        case Err(err):
-            return Err("Runtime compilation failed: {err}")
+    var runtime_objects: [text] = []
+    if runtime_owner == "simple":
+        if pure_simple_family_archives.len() == 0:
+            return Err("runtime owner 'simple' requires at least one resolved pure-Simple family archive")
+        if trace:
+            print "[LLVM-LINK] skipping C runtime compilation for runtime_owner=simple"
+    else:
+        val rt_result = compile_runtime_objects(verbose, options.opt_level, bootstrap_native_all == "", hosted_cc, stage4_requested, runtime_compile_bundle,
+            llvm_runtime_owner_compile_owner_v1(effective_c_owner, bootstrap_native_all, coff_native_all),
+            options.xray_thread_context_v1, mingw_archive_application_objects, runtime_owner_target, rt_c_split_profile)
+        if trace:
+            print "[LLVM-LINK] compile_runtime_objects returned"
+        runtime_objects = match rt_result:
+            case Ok(paths):
+                paths
+            case Err(err):
+                return Err("Runtime compilation failed: {err}")
     if trace:
         print "[LLVM-LINK] got {runtime_objects.len()} runtime objects"
     # owner=c: the Rust archive cedes every name these C objects define.
     # Bound straight-line (no nested-branch writeback), like runtime_objects.
     val linked_native_all: text = match _llvm_runtime_owner_native_all(
-            coff_flavor, macho_cputype, runtime_owner, bootstrap_native_all, runtime_objects, runtime_owner_target):
+            coff_flavor, macho_cputype, effective_c_owner, bootstrap_native_all, runtime_objects, runtime_owner_target):
         case Ok(path):
             path
         case Err(err):
@@ -791,6 +806,12 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
         val packed_mingw = allow_mingw_archive and runtime_objects.len() > 0 and
             runtime_objects[runtime_objects.len() - 1].ends_with("_core_c_mingw.a")
         if packed_mingw: all_objects = all_objects.push(entry_obj_path)
+        var pure_archive_i = 0
+        while pure_archive_i < pure_simple_family_archives.len():
+            val pure_archive: text = pure_simple_family_archives[pure_archive_i]
+            all_objects = all_objects.push(pure_archive)
+            runtime_provider_inputs = runtime_provider_inputs.push(pure_archive)
+            pure_archive_i = pure_archive_i + 1
         var runtime_object_i = 0
         while runtime_object_i < runtime_objects.len():
             val runtime_object: text = runtime_objects[runtime_object_i]

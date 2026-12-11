@@ -1,0 +1,313 @@
+# reason: deterministic slab allocator and ownership state machine operates on byte counts, alignments, and handles
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+# Pure-Simple M3 runtime family: deterministic slab/arena & ownership state machine (`core_memory_ownership_v1`).
+# Zero foreign FFI declarations.
+
+pub val PURE_MEM_OWNER_SIMPLE: i64 = 1
+pub val PURE_MEM_OWNER_C: i64 = 2
+pub val PURE_MEM_OWNER_RUST: i64 = 3
+pub val PURE_MEM_MAX_CAPACITY: i64 = 1073741824
+
+pub struct PureArenaAllocV1:
+    handle: i64
+    owner_id: i64
+    offset: i64
+    size: i64
+    align: i64
+    refcount: i64
+    pin_count: i64
+    alive: bool
+
+pub struct PureArenaSlabV1:
+    owner_id: i64
+    capacity: i64
+    used_bytes: i64
+    next_handle: i64
+    blocks: [PureArenaAllocV1]
+
+pub struct PureArenaAllocOutcomeV1:
+    arena: PureArenaSlabV1
+    handle: i64
+    offset: i64
+
+fn _arena_align_up(offset: i64, align: i64) -> Result<i64, text>:
+    if align < 1 or (align & (align - 1)) != 0:
+        return Err("ERR_INVALID_ALIGN: alignment {align} must be a positive power of two")
+    if offset > PURE_MEM_MAX_CAPACITY:
+        return Err("ERR_ALLOC_OVERFLOW: offset {offset} exceeds max slab capacity")
+    val rem = offset & (align - 1)
+    if rem == 0:
+        return Ok(offset)
+    val pad = align - rem
+    if offset > PURE_MEM_MAX_CAPACITY - pad:
+        return Err("ERR_ALLOC_OVERFLOW: aligned offset overflows max capacity")
+    Ok(offset + pad)
+
+fn _arena_find_index(blocks: [PureArenaAllocV1], handle: i64) -> i64:
+    var i: i64 = 0
+    while i < blocks.len():
+        if blocks[i].handle == handle:
+            return i
+        i = i + 1
+    -1
+
+pub fn pure_core_arena_new_v1(owner_id: i64, capacity: i64) -> Result<PureArenaSlabV1, text>:
+    """Create a deterministic arena slab bound to a single owner_id and bounded capacity."""
+    if owner_id <= 0:
+        return Err("ERR_INVALID_OWNER: owner_id must be positive")
+    if capacity <= 0 or capacity > PURE_MEM_MAX_CAPACITY:
+        return Err("ERR_INVALID_CAPACITY: capacity {capacity} out of bounds (1..{PURE_MEM_MAX_CAPACITY})")
+    Ok(PureArenaSlabV1(
+        owner_id: owner_id,
+        capacity: capacity,
+        used_bytes: 0,
+        next_handle: 1,
+        blocks: []
+    ))
+
+pub fn pure_core_arena_alloc_v1(arena: PureArenaSlabV1, size: i64, align: i64) -> Result<PureArenaAllocOutcomeV1, text>:
+    """Allocate a zero-sized or aligned region from the slab with overflow and OOM enforcement."""
+    if size < 0:
+        return Err("ERR_INVALID_ALLOC_SIZE: negative size {size}")
+    val aligned = _arena_align_up(arena.used_bytes, align)?
+    if aligned > arena.capacity:
+        return Err("ERR_OOM: aligned offset {aligned} exceeds capacity {arena.capacity}")
+    if size > arena.capacity - aligned:
+        return Err("ERR_OOM: requested {size} bytes at offset {aligned} exceeds capacity {arena.capacity}")
+    val handle = arena.next_handle
+    val block = PureArenaAllocV1(
+        handle: handle,
+        owner_id: arena.owner_id,
+        offset: aligned,
+        size: size,
+        align: align,
+        refcount: 1,
+        pin_count: 0,
+        alive: true
+    )
+    var next_blocks: [PureArenaAllocV1] = []
+    for existing in arena.blocks:
+        next_blocks.push(existing)
+    next_blocks.push(block)
+    val next_used = if size == 0: arena.used_bytes else: aligned + size
+    val next_arena = PureArenaSlabV1(
+        owner_id: arena.owner_id,
+        capacity: arena.capacity,
+        used_bytes: next_used,
+        next_handle: handle + 1,
+        blocks: next_blocks
+    )
+    Ok(PureArenaAllocOutcomeV1(arena: next_arena, handle: handle, offset: aligned))
+
+pub fn pure_core_arena_free_v1(arena: PureArenaSlabV1, handle: i64, caller_owner: i64) -> Result<PureArenaSlabV1, text>:
+    """Release an allocation after verifying handle existence, owner match, non-double-free, and unpinned state."""
+    val idx = _arena_find_index(arena.blocks, handle)
+    if idx < 0:
+        return Err("ERR_UNKNOWN_HANDLE: handle {handle} not found")
+    val target = arena.blocks[idx]
+    if target.owner_id != caller_owner:
+        return Err("ERR_CROSS_OWNER_MISMATCH: handle {handle} owned by {target.owner_id}, caller is {caller_owner}")
+    if not target.alive:
+        return Err("ERR_DOUBLE_FREE: handle {handle} was already freed")
+    if target.pin_count > 0:
+        return Err("ERR_BLOCK_PINNED: handle {handle} has active pin_count={target.pin_count}")
+    var next_blocks: [PureArenaAllocV1] = []
+    var i: i64 = 0
+    while i < arena.blocks.len():
+        if i == idx:
+            next_blocks.push(PureArenaAllocV1(
+                handle: target.handle,
+                owner_id: target.owner_id,
+                offset: target.offset,
+                size: target.size,
+                align: target.align,
+                refcount: 0,
+                pin_count: 0,
+                alive: false
+            ))
+        else:
+            next_blocks.push(arena.blocks[i])
+        i = i + 1
+    Ok(PureArenaSlabV1(
+        owner_id: arena.owner_id,
+        capacity: arena.capacity,
+        used_bytes: arena.used_bytes,
+        next_handle: arena.next_handle,
+        blocks: next_blocks
+    ))
+
+pub fn pure_core_arena_retain_v1(arena: PureArenaSlabV1, handle: i64, caller_owner: i64) -> Result<PureArenaSlabV1, text>:
+    """Increment refcount on a live, owner-matched allocation."""
+    val idx = _arena_find_index(arena.blocks, handle)
+    if idx < 0:
+        return Err("ERR_UNKNOWN_HANDLE: handle {handle} not found")
+    val target = arena.blocks[idx]
+    if target.owner_id != caller_owner:
+        return Err("ERR_CROSS_OWNER_MISMATCH: handle {handle} owned by {target.owner_id}, caller is {caller_owner}")
+    if not target.alive:
+        return Err("ERR_USE_AFTER_FREE: handle {handle} is no longer alive")
+    var next_blocks: [PureArenaAllocV1] = []
+    var i: i64 = 0
+    while i < arena.blocks.len():
+        if i == idx:
+            next_blocks.push(PureArenaAllocV1(
+                handle: target.handle,
+                owner_id: target.owner_id,
+                offset: target.offset,
+                size: target.size,
+                align: target.align,
+                refcount: target.refcount + 1,
+                pin_count: target.pin_count,
+                alive: true
+            ))
+        else:
+            next_blocks.push(arena.blocks[i])
+        i = i + 1
+    Ok(PureArenaSlabV1(
+        owner_id: arena.owner_id,
+        capacity: arena.capacity,
+        used_bytes: arena.used_bytes,
+        next_handle: arena.next_handle,
+        blocks: next_blocks
+    ))
+
+pub fn pure_core_arena_release_v1(arena: PureArenaSlabV1, handle: i64, caller_owner: i64) -> Result<PureArenaSlabV1, text>:
+    """Decrement refcount on a live allocation, freeing it if refcount reaches 0 (unless pinned)."""
+    val idx = _arena_find_index(arena.blocks, handle)
+    if idx < 0:
+        return Err("ERR_UNKNOWN_HANDLE: handle {handle} not found")
+    val target = arena.blocks[idx]
+    if target.owner_id != caller_owner:
+        return Err("ERR_CROSS_OWNER_MISMATCH: handle {handle} owned by {target.owner_id}, caller is {caller_owner}")
+    if not target.alive:
+        return Err("ERR_DOUBLE_FREE: handle {handle} already released")
+    val next_rc = target.refcount - 1
+    if next_rc <= 0 and target.pin_count > 0:
+        return Err("ERR_BLOCK_PINNED: cannot release final reference on pinned handle {handle}")
+    val next_alive = next_rc > 0
+    var next_blocks: [PureArenaAllocV1] = []
+    var i: i64 = 0
+    while i < arena.blocks.len():
+        if i == idx:
+            next_blocks.push(PureArenaAllocV1(
+                handle: target.handle,
+                owner_id: target.owner_id,
+                offset: target.offset,
+                size: target.size,
+                align: target.align,
+                refcount: if next_rc < 0: 0 else: next_rc,
+                pin_count: target.pin_count,
+                alive: next_alive
+            ))
+        else:
+            next_blocks.push(arena.blocks[i])
+        i = i + 1
+    Ok(PureArenaSlabV1(
+        owner_id: arena.owner_id,
+        capacity: arena.capacity,
+        used_bytes: arena.used_bytes,
+        next_handle: arena.next_handle,
+        blocks: next_blocks
+    ))
+
+pub fn pure_core_arena_pin_v1(arena: PureArenaSlabV1, handle: i64, caller_owner: i64) -> Result<PureArenaSlabV1, text>:
+    """Pin a live, owner-matched allocation to block reclamation while in flight."""
+    val idx = _arena_find_index(arena.blocks, handle)
+    if idx < 0:
+        return Err("ERR_UNKNOWN_HANDLE: handle {handle} not found")
+    val target = arena.blocks[idx]
+    if target.owner_id != caller_owner:
+        return Err("ERR_CROSS_OWNER_MISMATCH: handle {handle} owned by {target.owner_id}, caller is {caller_owner}")
+    if not target.alive:
+        return Err("ERR_USE_AFTER_FREE: cannot pin dead handle {handle}")
+    var next_blocks: [PureArenaAllocV1] = []
+    var i: i64 = 0
+    while i < arena.blocks.len():
+        if i == idx:
+            next_blocks.push(PureArenaAllocV1(
+                handle: target.handle,
+                owner_id: target.owner_id,
+                offset: target.offset,
+                size: target.size,
+                align: target.align,
+                refcount: target.refcount,
+                pin_count: target.pin_count + 1,
+                alive: true
+            ))
+        else:
+            next_blocks.push(arena.blocks[i])
+        i = i + 1
+    Ok(PureArenaSlabV1(
+        owner_id: arena.owner_id,
+        capacity: arena.capacity,
+        used_bytes: arena.used_bytes,
+        next_handle: arena.next_handle,
+        blocks: next_blocks
+    ))
+
+pub fn pure_core_arena_unpin_v1(arena: PureArenaSlabV1, handle: i64, caller_owner: i64) -> Result<PureArenaSlabV1, text>:
+    """Decrement pin_count on a live, owner-matched allocation."""
+    val idx = _arena_find_index(arena.blocks, handle)
+    if idx < 0:
+        return Err("ERR_UNKNOWN_HANDLE: handle {handle} not found")
+    val target = arena.blocks[idx]
+    if target.owner_id != caller_owner:
+        return Err("ERR_CROSS_OWNER_MISMATCH: handle {handle} owned by {target.owner_id}, caller is {caller_owner}")
+    if not target.alive:
+        return Err("ERR_USE_AFTER_FREE: cannot unpin dead handle {handle}")
+    if target.pin_count <= 0:
+        return Err("ERR_UNPIN_UNDERFLOW: handle {handle} has pin_count=0")
+    var next_blocks: [PureArenaAllocV1] = []
+    var i: i64 = 0
+    while i < arena.blocks.len():
+        if i == idx:
+            next_blocks.push(PureArenaAllocV1(
+                handle: target.handle,
+                owner_id: target.owner_id,
+                offset: target.offset,
+                size: target.size,
+                align: target.align,
+                refcount: target.refcount,
+                pin_count: target.pin_count - 1,
+                alive: true
+            ))
+        else:
+            next_blocks.push(arena.blocks[i])
+        i = i + 1
+    Ok(PureArenaSlabV1(
+        owner_id: arena.owner_id,
+        capacity: arena.capacity,
+        used_bytes: arena.used_bytes,
+        next_handle: arena.next_handle,
+        blocks: next_blocks
+    ))
+
+pub fn pure_core_arena_live_count_v1(arena: PureArenaSlabV1) -> i64:
+    """Count live allocations remaining in the slab."""
+    var live: i64 = 0
+    for b in arena.blocks:
+        if b.alive:
+            live = live + 1
+    live
+
+pub fn pure_core_arena_teardown_verify_v1(arena: PureArenaSlabV1) -> Result<i64, text>:
+    """Verify zero-leak, zero-pin teardown of the slab; return total freed block count."""
+    var live: i64 = 0
+    var pinned: i64 = 0
+    for b in arena.blocks:
+        if b.alive:
+            live = live + 1
+        if b.pin_count > 0:
+            pinned = pinned + 1
+    if live > 0 or pinned > 0:
+        return Err("ERR_MEMORY_LEAK: teardown detected live={live}, pinned={pinned}")
+    Ok(arena.blocks.len())
+
+export PURE_MEM_OWNER_SIMPLE, PURE_MEM_OWNER_C, PURE_MEM_OWNER_RUST, PURE_MEM_MAX_CAPACITY
+export PureArenaAllocV1, PureArenaSlabV1, PureArenaAllocOutcomeV1
+export pure_core_arena_new_v1, pure_core_arena_alloc_v1, pure_core_arena_free_v1
+export pure_core_arena_retain_v1, pure_core_arena_release_v1
+export pure_core_arena_pin_v1, pure_core_arena_unpin_v1
+export pure_core_arena_live_count_v1, pure_core_arena_teardown_verify_v1
