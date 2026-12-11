@@ -1,5 +1,7 @@
 # Compiler frontend accepts malformed expression runs (`compiler_parser_accepts_malformed_expression_runs_2026_12_11`)
 
+**Status:** IN PROGRESS (P2) ? projected from the recorded legacy `fixing` tracker state. Existing claim ownership and acceptance are unchanged.
+
 - Severity: P2
 - Owner lane: Subsystem plan 1, Lane 3 (`kimi-win-rel100-sub1-lane3`)
 - Base: `origin/release/1.0.0` (`ef352ebf18e`)
