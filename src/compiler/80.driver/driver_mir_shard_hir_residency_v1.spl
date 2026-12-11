@@ -35,8 +35,7 @@ use compiler.hir.hir_symbol_table_methods.*
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.hir.hir_codec_support.{HirCodecWriter}
 use compiler.hir.generated.hir_codec.{hc_enc_hir_module, hc_enc_hir_symbol}
-use compiler.hir.hir_definitions.{HirFunction, HirBlock, HirExpr, HirExprKind, HirClass, HirImpl}
-use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_definitions.{HirFunction, HirClass, HirImpl, hir_interface_placeholder_block_v1}
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface}
 use compiler.semantics.join_point_model.{join_point_is_forwarder}
 
@@ -325,14 +324,6 @@ pub fn hir_function_keeps_body_in_module_v1(function: HirFunction, module: HirMo
         hir_signature_mentions_type_param_v1(function, module) or
         (keep_forwarders and join_point_is_forwarder(function))
 
-fn hir_interface_placeholder_block_v1() -> HirBlock:
-    val span = Span(start: 0, end: 0, line: 0, col: 0, file: "", length: 0)
-    HirBlock(stmts: [], has: false,
-        value: HirExpr(kind: HirExprKind.UnitLit, has_type_: false,
-            type_: HirType(kind: HirTypeKind.Error, span: span), span: span,
-            is_uninit_marker: false),
-        span: span, unsafe_caps: [])
-
 fn hir_function_body_present_v1(function: HirFunction) -> bool:
     function.body.stmts.len() > 0 or function.body.has
 
@@ -360,6 +351,32 @@ pub fn hir_module_interface_only_v1(module: HirModule, keep_forwarders: bool) ->
     var out = module
     out.functions = functions
     (out, stripped)
+
+# ===== library-unit skeleton HIR ============================================
+#
+# A library unit build (SIMPLE_LIBRARY_UNIT_OWN_PATHS, see
+# driver_pipeline_lowering's own-only MIR loop) lowers and code-generates only
+# its own modules; every other selected module is a dependency SKELETON whose
+# symbols come from the dependency unit's archive. A skeleton is never MIR
+# lowered and never reloaded, so its HIR keeps signatures only: the module is
+# projected through hir_module_interface_only_v1 inside the lowering scope,
+# before promotion, and the dropped bodies die with the scope. The keep rule
+# is the shard arm's (generic templates and every method of a generic owner,
+# `const fn`, @inline, extern, untyped returns, forwarders), so a body own
+# code instantiates, inlines or const-evaluates stays. Constants, statics,
+# parameter defaults and trait default bodies are not function bodies and are
+# never touched. A dropped body that still reaches MIR fails closed
+# (E-MIR-SKELETON-BODY in function_lowering.spl).
+pub const LIBRARY_UNIT_SKELETON_HIR_ENV_V1: text = "SIMPLE_LIBRARY_UNIT_SKELETON_HIR"
+
+# Whether a module lowers signature-only HIR. `flag` is the raw
+# SIMPLE_LIBRARY_UNIT_SKELETON_HIR value ("0" disables; anything else, unset
+# included, leaves it on), `own_set_size` the number of own paths (0 = not a
+# library unit build), `owned` whether this module is one of them.
+# reason: driver-internal arm state over a raw env value and scalar verdicts
+@allow(primitive_api)
+pub fn library_unit_skeleton_hir_v1(flag: text, own_set_size: i64, owned: bool, is_entry: bool) -> bool:
+    flag != "0" and own_set_size > 0 and not owned and not is_entry
 
 # ===== imported-callable replicas (replica step 2) ==========================
 #

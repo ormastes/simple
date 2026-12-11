@@ -134,8 +134,8 @@ use compiler.driver.driver_mir_shard_hir_residency_v1.{mir_shard_hir_residency_r
     file_worker_unit_interface_hir_refusal_v1, file_worker_unit_interface_hir_arm_v1,
     file_worker_unit_interface_hir_armed_v1, file_worker_unit_row_interface_only_v1,
     file_worker_unit_keep_full_v1, file_worker_unit_keep_full_count_v1, hir_residency_any_armed_v1,
-    hir_module_interface_only_v1}
-use compiler.driver.driver_mir_physical_owners.{driver_mir_unit_scoped_v1}
+    hir_module_interface_only_v1, library_unit_skeleton_hir_v1, LIBRARY_UNIT_SKELETON_HIR_ENV_V1}
+use compiler.driver.driver_mir_physical_owners.{driver_mir_unit_scoped_v1, driver_library_unit_owns_path_v1}
 use compiler.driver.driver_parse_diagnostic.{driver_parse_error_message}
 use compiler.driver.driver_hir_cache.{hir_cache_load_in_owned_scope, hir_cache_store_encoded_in_owned_scope, hir_cache_clear_last_warnings}
 use compiler.driver.driver_hir_cache.{HirEncodedBodyV1, hir_encoded_body_v1}
@@ -145,7 +145,7 @@ use compiler.driver.driver_hir_worker_surface_v1.{driver_hir_worker_skeleton_sel
 use compiler.driver.driver_hir_cache.{hir_cache_promote_diagnostic_owner_v1, hir_module_encode_retained_v1}
 use compiler.driver.driver_source_receipt_index_v1.{
     driver_source_receipt_pair_key_v1, driver_source_receipt_index_v1}
-use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_unit_active_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_unit_active_v1, native_file_worker_only_paths_parse_v1}
 use compiler.driver.driver_tldr_import_route_v1.{unit_tldr_imports_enabled_v1}
 use compiler.driver.driver_hir_cache.{hir_shard_begin, hir_shard_finish, hir_shard_complete, hir_shard_guard_block, hir_shard_inventory, hir_shard_claim_failure_reason_v1,
     hir_shard_row_terminal_due_v1, hir_shard_current_owner_claimed_v1, hir_shard_owner_terminal_due_v1}
@@ -278,6 +278,31 @@ fn driver_hir_loop_aux_scope_begin_v1(step: text, name: text) -> bool:
         eprint("[hir-loop-scope] WARNING transient scope refused; running {step} UNSCOPED, arena retained: module={name}")
         return false
     true
+
+# Library-unit skeleton HIR (driver_mir_shard_hir_residency_v1.spl,
+# library_unit_skeleton_hir_v1): scalars only, reset per HIR route.
+var _library_unit_skeleton_modules_v1: i64 = 0
+var _library_unit_skeleton_bodies_dropped_v1: i64 = 0
+
+# The own paths of a library unit build, [] outside one.
+# NOTE: spelled literally until the own-codegen base exports the env name
+# from native_file_worker_v1 (it must not be imported from
+# driver_mir_physical_owners).
+fn driver_library_unit_own_rels_v1() -> [text]:
+    native_file_worker_only_paths_parse_v1(sosix_env_get_nullable("SIMPLE_LIBRARY_UNIT_OWN_PATHS") ?? "")
+
+# reason: driver-internal skeleton verdict over a raw source path
+@allow(primitive_api)
+fn driver_library_unit_skeleton_v1(own_rels: [text], path: text, is_entry: bool) -> bool:
+    if own_rels.len() == 0:
+        return false
+    library_unit_skeleton_hir_v1(sosix_env_get_nullable(LIBRARY_UNIT_SKELETON_HIR_ENV_V1) ?? "",
+        own_rels.len(), driver_library_unit_owns_path_v1(own_rels, path), is_entry)
+
+fn driver_library_unit_skeleton_summary_v1(own_rels: [text], route: text) -> text:
+    if own_rels.len() == 0:
+        return ""
+    "[library-unit] skeleton-hir route={route} own_paths={own_rels.len()} skeleton_modules={_library_unit_skeleton_modules_v1} bodies_dropped_lowered={_library_unit_skeleton_bodies_dropped_v1} interface_bodies_dropped_total={hir_cache_interface_only_bodies_dropped_v1()}"
 
 var _streaming_miss_interface_applied_v1: bool = false
 var _streaming_miss_cache_stored_v1: bool = false
@@ -642,7 +667,7 @@ impl CompilerDriver:
             else:
                 site_alt_text_text_set_v1(proofs_alt, source.module_name, proof)
 
-    me lower_retained_surface_module(lowering: HirLowering, module: ParserModule, source_path: text, is_entry: bool, source: SourceFile) -> Result<HirModule, text>:
+    me lower_retained_surface_module(lowering: HirLowering, module: ParserModule, source_path: text, is_entry: bool, source: SourceFile, skeleton: bool = false) -> Result<HirModule, text>:
         self.ctx.directory_aspect_semantics_v2.remove(source.path)
         if not rt_transient_array_scope_begin():
             return Err("transient HIR scope unavailable for {source_path}")
@@ -652,9 +677,17 @@ impl CompilerDriver:
             return Err("transient HIR scope reverse-reference owner unavailable for {source_path}")
         val flat_row_count_before = bootstrap_hir_module_count()
         val parsed_code_less = driver_native_parsed_module_has_no_runtime_body_v1(module)
-        val hir_module: HirModule = lowering.lower_parser_module_unstub(module, is_entry)
-        val aspect_semantic = driver_directory_aspect_semantic_v2(self.ctx, hir_module,
+        val lowered_full: HirModule = lowering.lower_parser_module_unstub(module, is_entry)
+        val aspect_semantic = driver_directory_aspect_semantic_v2(self.ctx, lowered_full,
             source.path, source.content, lowering.lowering_error_count())
+        # Library-unit skeleton: keep signatures only. Projected inside the
+        # scope, so the dropped bodies are freed when it ends; never stored
+        # in the HIR cache (the caller skips the store for a skeleton).
+        var hir_module: HirModule = lowered_full
+        if skeleton:
+            val (projected_hir, dropped_count) = hir_module_interface_only_v1(lowered_full, true)
+            hir_module = projected_hir
+            _library_unit_skeleton_bodies_dropped_v1 = _library_unit_skeleton_bodies_dropped_v1 + dropped_count
         if not rt_transient_array_scope_pause():
             driver_rollback_flat_hir_row_or_abort(flat_row_count_before)
             val _ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
@@ -712,7 +745,8 @@ impl CompilerDriver:
         lowering: HirLowering, source: SourceFile, is_entry: bool,
         interface_only: bool = false, cache_key: text = "",
         parser_binding: text = "", library_mode: text = "",
-        representation_contexts: Dict<text, RepresentationSourceContextV1> = {}
+        representation_contexts: Dict<text, RepresentationSourceContextV1> = {},
+        skeleton: bool = false
     ) -> Result<HirModule, text>:
         _streaming_miss_residency_reset_v1()
         self.ctx.directory_aspect_semantics_v2.remove(source.path)
@@ -788,10 +822,13 @@ impl CompilerDriver:
                     source.module_name, hir_module, self.ctx.assurance_policy.strictness))
                 # Drop bodies only once the cache holds them: the claim loop's
                 # reload (hir_cache_reload_body_v1) has no re-lower fallback.
-                if miss_cache_stored:
-                    val (projected_hir, dropped_count) = hir_module_interface_only_v1(hir_module, not mir_shard_hir_residency_armed_v1())
+                # A library-unit skeleton is never reloaded, so it drops them always.
+                if miss_cache_stored or skeleton:
+                    val (projected_hir, dropped_count) = hir_module_interface_only_v1(hir_module, skeleton or not mir_shard_hir_residency_armed_v1())
                     hir_module = projected_hir
                     miss_dropped_bodies = dropped_count
+                    if skeleton:
+                        _library_unit_skeleton_bodies_dropped_v1 = _library_unit_skeleton_bodies_dropped_v1 + dropped_count
                 miss_interface_applied = true
         # Keep the scope active through the complete lowering. The reparsed AST
         # and all lowering scratch graphs are transient; only the canonical HIR,
@@ -1197,6 +1234,9 @@ impl CompilerDriver:
         self.ctx.aop_directory_snapshots_v2 = []
         pp_declare_parse_scope(self.ctx.runtime_std_full_inventory_selection.is_some(), self.ctx.native_target)
         val representation_contexts = representation_invocation_context_index_v1(self.ctx)
+        val streaming_library_unit_own_rels = driver_library_unit_own_rels_v1()
+        _library_unit_skeleton_modules_v1 = 0
+        _library_unit_skeleton_bodies_dropped_v1 = 0
         if not self.streaming_surface_owner_ready:
             self.ctx.add_error("Streaming module surfaces missing after phase 2")
             return false
@@ -1649,7 +1689,13 @@ impl CompilerDriver:
             # MIR shard HIR residency: every non-entry module loads interface-only
             # when armed; the claim loop reloads a claimed module's body.
             # A per-file unit loads its non-target, non-advice rows interface-only.
-            val hir_stream_interface_only = (mir_shard_hir_residency_armed_v1() and not is_requested_bootstrap_entry) or
+            # A library-unit dependency skeleton keeps signatures only.
+            val hir_stream_skeleton = driver_library_unit_skeleton_v1(streaming_library_unit_own_rels,
+                source.path, is_requested_bootstrap_entry)
+            if hir_stream_skeleton:
+                _library_unit_skeleton_modules_v1 = _library_unit_skeleton_modules_v1 + 1
+            val hir_stream_interface_only = hir_stream_skeleton or
+                (mir_shard_hir_residency_armed_v1() and not is_requested_bootstrap_entry) or
                 file_worker_unit_row_interface_only_v1(file_worker_unit_interface_hir_armed_v1(),
                     is_requested_bootstrap_entry, source.path,
                     surfaces.surfaces[surface_index].canonical_path, file_worker_unit_keep_full_v1())
@@ -1730,7 +1776,7 @@ impl CompilerDriver:
                 else:
                     self.lower_streaming_surface_source(lowering, source, is_requested_bootstrap_entry,
                         hir_stream_interface_only, hir_stream_key, hir_stream_binding,
-                        self.ctx.options.library_mode, representation_contexts)
+                        self.ctx.options.library_mode, representation_contexts, hir_stream_skeleton)
                 if hir_ice_gate == "":
                     ice_boundary_module_done(source.module_name, "hir_lower")
                 if lower_result.is_err():
@@ -2022,6 +2068,9 @@ impl CompilerDriver:
             return false
         if file_worker_unit_interface_hir_armed_v1():
             log_compiler_message_v1("[file-worker] hir-residency loaded {mir_shard_hir_residency_counters_v1()} bodies_dropped={hir_cache_interface_only_bodies_dropped_v1()}", self.ctx.options.diagnostics_to_stderr)
+        val streaming_skeleton_line = driver_library_unit_skeleton_summary_v1(streaming_library_unit_own_rels, "streaming")
+        if streaming_skeleton_line != "":
+            log_compiler_message_v1(streaming_skeleton_line, self.ctx.options.diagnostics_to_stderr)
         if mir_shard_hir_residency_armed_v1():
             log_compiler_message_v1("[mir-shard] hir-residency loaded {mir_shard_hir_residency_counters_v1()} bodies_dropped={hir_cache_interface_only_bodies_dropped_v1()} symbol_rows_pruned={hir_cache_symbol_rows_pruned_v1()}", self.ctx.options.diagnostics_to_stderr)
         log_phase("phase3:hir:validate:start keys={validation_module_keys.len()} values={validation_module_values.len()} array={self.ctx.validation_module_array.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
@@ -2151,6 +2200,9 @@ impl CompilerDriver:
         self.ctx.aop_source_epoch_v2 = join_point_attr_begin_epoch_v2()
         self.ctx.aop_snapshot_captured_v2 = false
         self.ctx.aop_directory_snapshots_v2 = []
+        val retained_library_unit_own_rels = driver_library_unit_own_rels_v1()
+        _library_unit_skeleton_modules_v1 = 0
+        _library_unit_skeleton_bodies_dropped_v1 = 0
         val retained_residency_flag = file_worker_unit_interface_hir_flag_v1(
             env_get(FILE_WORKER_INTERFACE_HIR_ENV_V1) ?? "",
             env_get(MIR_SHARD_INTERFACE_HIR_ENV_V1) ?? "")
@@ -2465,13 +2517,18 @@ impl CompilerDriver:
                 (env_get("SIMPLE_STUB_HIR")) != "1"
             val is_requested_bootstrap_entry = source_idx == entry_source_index
             val is_bootstrap_entry = is_requested_bootstrap_entry
+            # Library-unit dependency skeleton: signature-only HIR (cache hits
+            # load interface-only; a miss is projected inside its lowering scope).
+            val hir_retained_skeleton = driver_library_unit_skeleton_v1(retained_library_unit_own_rels, src.path, is_bootstrap_entry)
+            if hir_retained_skeleton:
+                _library_unit_skeleton_modules_v1 = _library_unit_skeleton_modules_v1 + 1
             dtrace("[DRV] lac-loop name={name} content_len={src.content.len()}")
             val hir_cache_key_value: text = if hir_closure_digest != "":
                 hir_cache_key(src.path, hir_closure_digest, is_bootstrap_entry, self.ctx.options.library_mode, self.ctx.native_target, None)
             else:
                 ""
             val hir_cached: HirModule? = if hir_cache_key_value != "":
-                hir_cache_load_parsed_v1(hir_cache_key_value, hir_cache_parser_binding_v1(hir_cache_key_value, src.module_name, src.path, self.ctx.source_identities_owner[source_idx], self.ctx.options.library_mode), src.path, self.ctx.options.library_mode)
+                hir_cache_load_parsed_v1(hir_cache_key_value, hir_cache_parser_binding_v1(hir_cache_key_value, src.module_name, src.path, self.ctx.source_identities_owner[source_idx], self.ctx.options.library_mode), src.path, self.ctx.options.library_mode, hir_retained_skeleton, true)
             else:
                 None
             val hir_cache_hit: bool = hir_cached.is_some()
@@ -2545,7 +2602,7 @@ impl CompilerDriver:
                     return false
                 val claimed_module_for_hir: ParserModule = claimed_parsed.unwrap()
                 val claimed_lower_result = self.lower_retained_surface_module(
-                    lowering, claimed_module_for_hir, src.path, is_bootstrap_entry, src)
+                    lowering, claimed_module_for_hir, src.path, is_bootstrap_entry, src, hir_retained_skeleton)
                 if claimed_lower_result.is_err():
                     self.ctx.add_error(claimed_lower_result.unwrap_err())
                     hir_shard_guard_block("durable memory snapshot or source identity guard failed")
@@ -2558,7 +2615,7 @@ impl CompilerDriver:
                 # object cache before code generation starts.
                 dtrace("[DRV] branch=unstub_cached")
                 val cached_lower_result = self.lower_retained_surface_module(
-                    lowering, self.ctx.modules[name], src.path, is_bootstrap_entry, src)
+                    lowering, self.ctx.modules[name], src.path, is_bootstrap_entry, src, hir_retained_skeleton)
                 if cached_lower_result.is_err():
                     self.ctx.add_error(cached_lower_result.unwrap_err())
                     hir_shard_guard_block("durable memory snapshot or source identity guard failed")
@@ -2581,7 +2638,7 @@ impl CompilerDriver:
                     return false
                 val entry_module_for_hir: ParserModule = reparsed_selected.unwrap()
                 val reparsed_lower_result = self.lower_retained_surface_module(
-                    lowering, entry_module_for_hir, src.path, is_bootstrap_entry, src)
+                    lowering, entry_module_for_hir, src.path, is_bootstrap_entry, src, hir_retained_skeleton)
                 if reparsed_lower_result.is_err():
                     self.ctx.add_error(reparsed_lower_result.unwrap_err())
                     hir_shard_guard_block("durable memory snapshot or source identity guard failed")
@@ -2726,7 +2783,7 @@ impl CompilerDriver:
 
             driver_log_typed_hir_abi_interface_v1(hir_module, src.path, self.ctx.options.diagnostics_to_stderr)
             var hir_cache_stored: bool = hir_cache_hit
-            if hir_cache_key_value != "" and not hir_cache_hit:
+            if hir_cache_key_value != "" and not hir_cache_hit and not hir_retained_skeleton:
                 val parser_record = self.native_parser_cache_record_v1(hir_cache_key_value, src, source_idx)
                 if parser_record != "" and hir_cache_store(hir_cache_key_value, hir_module, hir_module_warnings, parser_record, self.ctx.options.library_mode, hir_shard_mode or mir_shard_child):
                     hir_shard_lowered = hir_shard_lowered + 1
@@ -3048,6 +3105,9 @@ impl CompilerDriver:
             log_phase("phase3:hir:post_validate_guard:failed", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
             return false
         log_phase("phase3:hir:post_validate_guard:done", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        val retained_skeleton_line = driver_library_unit_skeleton_summary_v1(retained_library_unit_own_rels, "retained")
+        if retained_skeleton_line != "":
+            log_compiler_message_v1(retained_skeleton_line, self.ctx.options.diagnostics_to_stderr)
 
         # Profile-gated HM type inference and visibility diagnostics. Advisory
         # remains log-only; robust warns; critical/verified fail the build.

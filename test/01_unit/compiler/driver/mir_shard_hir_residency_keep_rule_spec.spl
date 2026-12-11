@@ -24,7 +24,7 @@ use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface}
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
-use compiler.hir.hir_codec.{hir_module_encode}
+use compiler.hir.hir_codec.{hir_module_encode, hir_module_decode}
 use compiler.mir.mir.*
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
@@ -38,7 +38,7 @@ use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only
     hir_function_keeps_body_v1, hir_function_keeps_body_in_module_v1,
     hir_module_generic_owner_methods_v1, hir_type_mentions_type_param_v1,
     mir_shard_hir_residency_refusal_v1, mir_shard_hir_residency_retained_route_line_v1,
-    hir_residency_any_nogc_strict_v1}
+    hir_residency_any_nogc_strict_v1, library_unit_skeleton_hir_v1}
 
 val KEEP_PROVIDER_SOURCE = "pub trait Describe:\n    fn tag() -> i64\n    fn described() -> i64:\n        self.tag() + 100\n\npub struct Bag<T>:\n    item: T\n    count: i64\n\nimpl<T> Bag<T>:\n    fn first() -> T:\n        self.item\n\nimpl<T> Describe for Bag<T>:\n    fn tag() -> i64:\n        self.count\n\npub class Cell<T>:\n    value: T\n    fn peek() -> T:\n        self.value\n\n@inline\npub fn fast(x: i64) -> i64:\n    x + 1\n\npub fn plain(x: i64) -> i64:\n    val twice = \\v: v * 2\n    twice(x)\n"
 val KEEP_CONSUMER_SOURCE = "use app.probe.generics.\{Describe, Bag, Cell, fast, plain\}\n\nfn run() -> i64:\n    val bag = Bag<i64>(item: 7, count: 3)\n    val cell = Cell<i64>(value: 9)\n    bag.first() + bag.described() + cell.peek() + fast(1) + plain(2)\n"
@@ -273,3 +273,62 @@ describe "type-parameter walker fails closed":
                 for key in projected.functions.keys():
                     val f = projected.functions[key]
                     expect(body_is_empty(f)).to_equal(true)
+
+# Library-unit skeleton HIR: a library unit build keeps signature-only HIR for
+# every dependency (non-own) module, through the same projection, and MIR
+# refuses to lower a dropped body (E-MIR-SKELETON-BODY) instead of compiling an
+# empty function. Red before the change: the base had no skeleton verdict, a
+# projected body was indistinguishable from a real empty one, and lowering the
+# projected provider produced MIR with no error.
+fn lower_module_errors(module: HirModule) -> [text]:
+    var lowering = MirLowering.new(module.symbols)
+    var prescan_mods: Dict<text, HirModule> = {}
+    prescan_mods["generics"] = module
+    lowering.prescan_module_struct_names(prescan_mods, "generics")
+    val _mir = lowering.lower_module(module, [module])
+    var messages: [text] = []
+    for error in lowering.errors:
+        messages.push(error.message)
+    messages
+
+fn count_containing(messages: [text], needle: text) -> i64:
+    var count = 0
+    for message in messages:
+        if message.contains(needle):
+            count = count + 1
+    count
+
+describe "library-unit skeleton HIR":
+    it "is a skeleton only for a non-own, non-entry module of a library unit build":
+        expect(library_unit_skeleton_hir_v1("", 2, false, false)).to_equal(true)
+        expect(library_unit_skeleton_hir_v1("1", 2, false, false)).to_equal(true)
+        expect(library_unit_skeleton_hir_v1("", 2, true, false)).to_equal(false)
+        expect(library_unit_skeleton_hir_v1("", 2, false, true)).to_equal(false)
+        expect(library_unit_skeleton_hir_v1("", 0, false, false)).to_equal(false)
+        expect(library_unit_skeleton_hir_v1("0", 2, false, false)).to_equal(false)
+
+    it "marks a dropped body as the placeholder and nothing else":
+        val fixture = keep_fixture()
+        val (projected, _stripped) = hir_module_interface_only_v1(fixture.provider, true)
+        expect(hir_block_is_interface_placeholder_v1(function_ending(projected, "plain").body)).to_equal(true)
+        expect(hir_block_is_interface_placeholder_v1(function_ending(fixture.provider, "plain").body)).to_equal(false)
+        expect(hir_block_is_interface_placeholder_v1(function_ending(projected, "fast").body)).to_equal(false)
+        expect(hir_block_is_interface_placeholder_v1(function_ending(projected, "first").body)).to_equal(false)
+
+    it "fails closed when a dropped skeleton body reaches MIR":
+        val fixture = keep_fixture()
+        expect(count_containing(lower_module_errors(fixture.provider), "E-MIR-SKELETON-BODY")).to_equal(0)
+        val (projected, stripped) = hir_module_interface_only_v1(fixture.provider, true)
+        expect(stripped > 0).to_equal(true)
+        val errors = lower_module_errors(projected)
+        expect(count_containing(errors, "E-MIR-SKELETON-BODY")).to_be_greater_than(0)
+        expect(count_containing(errors, "plain'")).to_be_greater_than(0)
+
+    it "keeps the placeholder recognisable through the HIR codec":
+        val fixture = keep_fixture()
+        val (projected, _stripped) = hir_module_interface_only_v1(fixture.provider, true)
+        val decoded = hir_module_decode(hir_module_encode(projected))
+        expect(decoded.is_some()).to_equal(true)
+        if val round = decoded:
+            expect(hir_block_is_interface_placeholder_v1(function_ending(round, "plain").body)).to_equal(true)
+            expect(hir_block_is_interface_placeholder_v1(function_ending(round, "fast").body)).to_equal(false)
