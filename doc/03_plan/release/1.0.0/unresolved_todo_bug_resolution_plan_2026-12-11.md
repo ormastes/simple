@@ -1,0 +1,296 @@
+# Release 1.0.0 unresolved TODO and bug resolution — SPipe execution plan
+
+Status: **planning and administrative triage only; release verification NOT RUN**.
+Source snapshot: `release/1.0.0 @ b3f08b5c10b3ba7d5eabf8dc158310b75e1b43db`.
+Original decision snapshot: `263b4e0386038f9744684b1d90f5826ef02feac1`, 2026-12-11 18:46:05 KST.
+
+This plan supplements the existing implementation/maintenance plans rather than
+taking their claims. [Exact item register](unresolved_todo_bug_register_2026-12-11.sdn)
+assigns every unresolved ID to one primary queue. It is a planning projection,
+not a tracker, claim, verification verdict or duplicate of acceptance criteria.
+The original owning TODO row, bug shard and report remain authoritative.
+
+## Reconciliation receipt
+
+Extracted both pinned Git trees into disposable directories and ran each tree's
+`scripts/check/bug-db-shard.shs merged` over the archived legacy and shard tree.
+Counted unique valid IDs from TODO and both merged bug tables, respecting quoted
+fields and status/priority boundaries. The three tracker paths
+(`todo/todo_db.sdn`, `bug/bug_db.sdn`, `bug/db/`) have no Git diff between the
+two commits. No new, removed, reopened or status-changed IDs between these pins.
+The shared local checkout was not used as release authority; Astra noted a
+local-only reopened #698 at a44310af0c81.
+
+| Status | TODO | Bug |
+|---|---:|---:|
+| Open | 145 | 275 |
+| In progress / fixing | 30 | 4 |
+| Blocked | 255 | 12 |
+| Awaiting verification (including wait-verify) | 0 | 634 |
+| Deferred | 0 | 1 |
+| Unresolved | 430 | 926 |
+| Terminal | 521 | 2,485 |
+| Valid total | 951 | 3,411 |
+
+The register's 1,356 distinct tracker/ID keys match the six queue counts.
+Its last-claim columns are historical tracker observations, not proof of
+current liveness. Refresh claims, heartbeats, pending PRs and release SHA at
+the start of each execution batch. No claim was acquired or released.
+
+| Queue | TODO | Bug | Accountable lane / next step |
+|---|---:|---:|---|
+| 1 Existing work | 32 | 4 | Existing owner; reconcile current PR and residual criterion |
+| 2 Closure review | 0 | 2 | Diagnostics / source-guard owners; admitted release runner |
+| 3 Open triage | 90 | 273 | Relevant feature owner; classify source fix vs remaining implementation |
+| 4 Host followups | 53 | 0 | Original host operator; preserve paired bug criterion |
+| 5 Verification | 0 | 634 | Fix owner + matching artifact/host verifier |
+| 6 Blocked/deferred | 255 | 13 | Dependency owner; explicit resume event or release exception |
+
+## Bounded execution waves
+
+1. **W0 reconciliation and owner routing (this change):** validate exact queue
+   partition, assess the first retirement candidates below, record blockers.
+2. **W1 P0:** preserve #952/#953 in-progress claims
+   `antigravity-win-rel100-736605f6`. The six P0 verification records with
+   last claim `goal-a-a0-2` remain with that verification lane until its owner
+   confirms release or transfer. The macOS full-graph record's last claim is
+   released; macOS operator must accept ownership. Reserve the required
+   Cosmos+/OpenSSD fixture for #185, Linux showcase host for #198, and macOS
+   ARM64 producer for #320 (jobs=8, peak RSS <1,000,000,000 bytes).
+   A matching producer run can satisfy multiple existing receipts, but each
+   original acceptance criterion is evaluated independently.
+3. **W2 closure-first review:** complete the first batch below before claiming
+   fresh P2 implementation. Never interpret a terminal-sounding report header
+   as release execution evidence.
+4. **W3 P1 then remaining work:** route unclaimed open implementation through
+   seed/Phase 1 only, special-environment, P0/P1, common bootstrap (Linux only
+   where accepted), then remaining common lanes. Link
+   [Plan 2](plan2_p0_p1_release_priority_parallel_2026-12-11.md),
+   [Plan 3](plan3_special_environment_bootstrap_2026-12-11.md), and
+   [Plan 4](plan4_common_bootstrap_linux_plan_2026-12-11.md) with its
+   [review replan](plan4_common_bootstrap_linux_carbon_review_replan_2026-12-11.md).
+   Their historical open counts are not new claims. In particular B1–B4 from
+   Plan 2 are now verification-pending; reconcile existing fix evidence instead
+   of reimplementing. Preserve #759/#913/#1103 host holds.
+5. **W4 verification:** batch by compatibility of exact producer, stage,
+   source, OS/architecture and fixture; P0 then P1 then P2/P3. For host-linked
+   TODOs #1151–1203 credit a shared run once, but retain both ID outcomes.
+   Existing source/metadata evidence is not a substitute for qualified runtime.
+6. **W5 blocked/deferred:** name owner, dependency, resume event, remaining
+   criterion and any approved scope exception; no automatic status transition.
+
+Astra high-reasoning planning review independently confirmed the unchanged
+remote tracker snapshot, five unresolved P0 TODOs, historic Plan 2 dependencies
+and active maintenance claims. Its recommendations: retain #42 pending seed
+deployment, review individual superseded maintenance packets under #952 and
+#957 without closing parents, and do not assign before checking claims.
+This is a planning review, not a broker-admitted release review.
+
+## First administrative batch: disposition recorded
+
+| Record | Evidence at pin | Disposition and resume gate |
+|---|---|---|
+| #509 / #885 | Both blocked; #509 depends on #508, source backports already absent; #885 retains owner Claude, #882 non-hand linker lineage, Linux VERIFY and digest | HOLD both; consolidation candidate only after owner confirms equivalent artifact/obligation. Transfer all evidence, prerequisites and ownership to #509 before closing #885; preserve external lane retirement. |
+| Two open P2 closure candidates in queue 2 | Both reports describe fixes but explicitly lack qualified execution; relevant tracked source/spec/report paths unchanged since original decision pin | HOLD open. Deployed Windows `bin/simple.exe --version` identifies Rust bootstrap seed (build 1343b77bbaa783bb426683cbf50eb8654bed251d), not admitted product runner; no deployed release runtime on this host. |
+| #42 / #43 | Both blocked on corrected seed deployment; separate source locations | HOLD; require admitted deployment receipt and verify separate EOF behavior, then retire workarounds in their owner lanes. |
+| #952 / #957 | Astra identified registration packet 2812c0dd5762 superseded by PR #15294; source-only packet 9f1db318 by 9dba095f521e + 036169a00c6f | REVIEW packet-level ancestry and coverage against maintenance ledger; retain both parent records and runtime-held work. |
+| #517 | Recorded post-1.0.0 deferral, not cancelled requirement | HOLD; approved exception does not reduce unresolved count. |
+| Library import census | Existing narrowed report retains in-development module re-merge work | HOLD open; retain live criterion. |
+
+Queue 2 exact acceptance anchors:
+- `test/02_integration/app/diagnostics/check_diagnostics_contract_spec.spl`:
+  deployed CLI text/JSON formatting, exit codes and unresolved-import warning.
+- `test/01_unit/compiler/hir/symbol_table_dict_get_source_spec.spl` and
+  `test/01_unit/compiler/hir/module_lowering_dict_keys_source_spec.spl`:
+  compatible runner, real assertion execution, correct owner paths and sorted
+  traversal. Also run any remaining source guards named in the original report.
+
+Result: **zero unconditional deletions, zero closures, zero tracker edits**.
+The seed identity observation is a blocker, not a failed product test.
+
+## SPipe evidence and landing protocol
+
+Use one isolated worktree and disjoint claimed path scope. Reconcile the row's
+latest report, claim, PR and exact artifact before running its existing SSpec.
+Each execution receipt contains tracker ID, acceptance identifier, source SHA,
+host/triple, producer stage/digest, actual mode, command/exit, assertion counts,
+log URI and reviewer. Missing prerequisite = BLOCKED/NOT_RUN; partial source
+fix = verification pending; failed acceptance = return to owner for fixing.
+Never automate vulnerability reproduction or offensive workflows; route
+security-sensitive items to authorized defensive review and remediation.
+No test placeholders, source-text proxy PASS, or seed substitution.
+
+For retirement, verify a release decision removed the requirement and all
+caller/platform/successor obligations transferred or ended. Preserve ID and
+history in terminal notes; bug status is written to its owning sealed shard,
+with report synchronized. No physical purge without separate proven data-error
+decision and durable tombstone/identity/reference protection. Confirm no
+unrelated ID changes, orphan claim, stale seal, or resurrection; run shard
+merged/changed/check/count, closure evidence and TODO integrity checks on the
+candidate change. Tracker transitions must be evidence-backed and reviewed.
+
+Bound each batch: one discovery pass, at most six changed verify/fix cycles,
+one confirmation of previously unverified acceptance. Do not repeat PASS.
+SPipe release plugin's generic session planner currently rejects the repository
+target `refs/heads/release/1.0.0` (requires release/X.Y), and the local
+session-start token is absent. Use the repository's authorized isolated Git PR
+workflow for planning changes; never directly mutate protected refs or claim
+SPipe admission. No release tag or publication is authorized by this plan.
+
+Completion: every unresolved ID has accepted closure evidence or a named
+accountable owner, exact remaining criterion and dependency. Report counts of
+verified/obsolete/duplicate closures, new/reopened IDs, blocked/deferred and
+verification debt separately after each batch. Only actual tracker terminal
+transitions reduce the unresolved total. Release only after formal verify PASS
+and separate publication authorization.
+
+
+## W0 retirement execution delta — 2026-12-11
+
+Refreshed upstream release pin: `d1aea57701b9ea434560b9d4416da9b451643a48`.
+The bug DB paths are unchanged from the register pin; TODO #462 gained a
+progress note without an ID/status change. The register remains the original
+planning snapshot, not a moving tracker view.
+
+Astra independently confirmed administrative retirement of
+[arm64_attested_build_rejects_rust_seed_by_design_2026-09-01](../../../08_tracking/bug/arm64_attested_build_rejects_rust_seed_by_design_2026-09-01.md):
+the prior STALE decision is an ancestor and its referenced scripts are
+unchanged. Last claim is released, no exact-ID open release PR found, and
+the open ARM64 WM/Vulkan record preserves the remaining Stage 4 and
+original-platform firmware acceptance. The owning shard and matching report
+are updated together, and the original ID/history is retained.
+
+The canonical shard write/merged/changed dry run found exactly one changed
+bug ID, with all 3,411 valid IDs preserved. Candidate count effect:
+P3 open bugs 158 -> 157; total unresolved bugs 926 -> 925; terminal bugs
+2,485 -> 2,486. No physical row deletions, no fix credited, no product
+verification claimed. This count is a candidate projection until the
+tracker change lands; the original release baseline remains authoritative.
+The other inspected records (stale 148-spec cluster, FPGA tracker, library
+import census and board Vulkan independence) retain live obligations and
+must not be retired on their titles alone.
+
+## Release queue refresh — 8ac7f4678e47
+
+The [refreshed SDN register](unresolved_todo_bug_register_refresh_2026-12-11.sdn)
+pins `8ac7f4678e47cbf39f936863a10c5d6cf2729627` and retains all 53 exact host
+links. Canonical shard overlay and unique valid-ID recount show TODO #462
+closed upstream, four P2 numeric/compiler bugs moved from open to fixing,
+and no added or removed IDs. Those four claims must stay with their owners.
+
+| Queue | TODO | Bug |
+|---|---:|---:|
+| Existing work | 32 | 8 |
+| Closure review | 0 | 2 |
+| Open triage | 89 | 269 |
+| Host-specific | 53 | 0 |
+| Verification | 0 | 634 |
+| Blocked/deferred | 255 | 13 |
+
+Upstream total: 429 TODOs + 926 bugs = 1,355 unresolved. Candidate ARM64
+retirement would reduce that total to 1,354 (925 bugs), pending landing.
+See the [21-record verification review](unresolved_todo_bug_verification_review_2026-12-11.md)
+for evidence-backed hold dispositions and artifact-specific resume gates.
+No active owner was replaced and no historical test receipt was inflated
+into release acceptance.
+
+## Windows host follow-up #1153 — measured
+
+The ARM64 retirement candidate's exact full shard-integrity check passed
+on Windows X64: 1,421 shards, zero offenders, exit 0; wall 479.095 s.
+The earlier incomplete archive run was cancelled because it lacked the
+host helper. The actual measured checkout pin is f68bb26f1d77, and the
+checker/helper are unchanged through 2dfcaeb648d9. The closure evidence
+guard on the original retirement commit passed with zero fixed/closed
+transitions (administrative obsolete closure).
+
+The [paired performance report](../../../08_tracking/bug/windows_bug_shard_owner_check_perf_2026_12_07.md)
+contains the exact measurement. #1153's measurement criterion is satisfied
+in the candidate; the linked bug's performance obligation remains open.
+No physical deletion, runtime release test or performance qualification
+is claimed. Counts are candidates until landing.
+The repository TODO writer claimed and completed #1153 with the measurement
+note; its candidate status is closed. Validation preserved all 951 valid
+TODO IDs, changed only #1153 open -> closed, and verified the new XXH3 seal.
+Against the pinned 8ac7f4678e47 baseline, the combined candidate now has
+428 unresolved TODOs and 925 unresolved bugs (1,353 total). This is not
+a live release count until the candidate is integrated.
+
+## Reconciliation after merged checker repair — f0c7a985ec83
+
+[PR #16197](https://github.com/ormastes/simple/pull/16197) merged the
+Windows closure-evidence fixture-cost repair at `f0c7a985ec83`.
+The exact repair candidate passed all 16 local mandatory push gates;
+cold 1848.923 s, warm 314.946 s, invalid-range negative exit 2.
+The normal TODO writer records #985 completed against that merged PR
+and #1153 completed against the Windows full-shard measurement.
+Both rows were rebuilt from the fresh upstream TODO DB, preserving
+all unrelated concurrent changes and the 951 valid IDs. The new
+XXH3 seal was independently checked. One obsolete bug shard remains
+the only bug tracker change in this candidate, with no ID deletion.
+
+The [current candidate register](unresolved_todo_bug_register_candidate_2026-12-11.sdn)
+uses the full canonical merged bug overlay and the fresh TODO database.
+Upstream normalized many legacy lifecycle spellings; notably
+`verification_pending` remains unresolved, just as the historic
+`fix-implemented-verification-pending` does. No normalization is counted
+as a successful closure.
+
+| Queue | TODO | Bug |
+|---|---:|---:|
+| Existing work | 32 | 9 |
+| Closure review | 0 | 2 |
+| Open triage | 87 | 244 |
+| Host-specific | 52 | 0 |
+| Verification | 0 | 664 |
+| Blocked/deferred | 254 | 13 |
+| Total unresolved | 425 | 932 |
+
+Pinned upstream base: 427 TODOs and 933 bugs unresolved. Candidate:
+425 TODOs and 932 bugs, 1,357 total. Candidate delta is exactly two
+completed TODOs and one obsolete bug; linked Windows performance bug
+remains open. The 52 remaining host links are unique (47 open bugs,
+5 verification_pending). The register preserves historical claim state,
+not assumed current owner liveness. No release-product test or release
+admission is claimed. The counts are candidate-pinned, not a claim that
+the continuously advancing branch has merged the tracker transitions.
+
+## Current upstream seal integrity repair
+
+The full candidate shard check on `a112efdc1a73` inspected 2,197 shards
+and failed after 591.628 s with exactly two unsealed upstream records:
+`native_build_cold_source_load_transitive_interface_type_unresolved_2026_12_11`
+and `native_build_file_worker_second_owner_exit1_empty_stderr_2026_12_11`.
+The committed base `f0c7a985ec83` and refreshed upstream
+`cf691586fc91` both contain these exact row files without seals.
+The normal repository reseal tool passed its eight fixtures and generated
+the two missing XXH3 sidecars. Neither SDN file nor any claim/status
+was changed. Preserve their original ownership and unresolved criteria.
+The first failed full check remains a failure; the corrected candidate
+requires its own integrity check.
+
+## Final rebase reconciliation — c193bd012441
+
+The corrected candidate at the prior pin passed the complete shard
+integrity check: 2,197 shards, zero offenders, exit 0, 438.956 s.
+The next upstream base `c193bd012441ac200912998642e856907cc27a8f`
+closed unrelated TODO #1138, preserved with both original claim rows.
+The rebase combined these with our two exact status transitions and
+four claim rows, and resealed the combined TODO DB. The previously
+passed reseal fixtures were not repeated on identical checker inputs.
+
+Upstream changed only two bug shards between the previous and this
+pin. Their current owner identities and seals, and the two restored
+seals, passed direct incremental verification; canonical merged output
+contains unique valid IDs. The parser-pattern bug moved to
+`verification_pending`, not terminal. The updated candidate register
+supersedes the preceding f0c7 count and records **424 TODOs + 932 bugs
+= 1,356 unresolved** (upstream base 426 + 933). Only our two TODO
+completions and one obsolete bug account for the candidate reduction.
+No other status, row, or owner was changed by our transition.
+
+Upstream also integrated a later host-facade portability refinement to
+the merged fixture cache (commit f79f9be91c4d). Its changed source
+identity requires the ordinary cold fixture path if the exact current
+key is not available. The actual close-evidence range scan remains
+mandatory; no prior marker is treated as proof for different bytes.
