@@ -192,7 +192,7 @@ Each row mutates one name and reads the other. "copy" means the other name is un
 | A4 | callee does `x.push(9)` on its parameter | caller sees it | caller sees it |
 | A5 | `var b = ident(a); b[0] = 9` | copy | **alias** |
 | A6 | `h = Holder(xs: a, ..); a[0] = 9` | copy | **alias** |
-| A7 | closure captures `a`; `a[0] = 9`; call | copy | **alias** |
+| A7 | closure captures `a`; `a[0] = 9`; call | copy | The seed JIT snapshots the captured value before a parent write. A bounded closure that only reads `a.len()` captures the length. A closure that mutates its capture gets a per-call copy. Fallthrough and early exits release proven-private copies. Todo 1139 tracks escaping and native cases. |
 | A8 | `g_slot = a; a[0] = 9` | copy | **alias** |
 | A9 | `rows.push(a); a[0] = 9` | copy | **alias** |
 | A10 | `b = a` (plain assign); `b[0] = 9` | copy | **alias** |
