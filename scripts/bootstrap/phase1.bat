@@ -184,95 +184,104 @@ exit /b 0
 set "OUT_DISPLAY=%OUT_DIR%"
 if not defined OUT_DISPLAY set "OUT_DISPLAY=build/bootstrap"
 
-if defined SEED_BUNDLE if not defined TRUST_ANCHOR (
-  echo bootstrap-trust-error: phase1.bat: --seed-bundle requires --trust-anchor=^<sha256^> 1>&2
-  exit /b 64
-)
-if defined TRUST_ANCHOR if not defined SEED_BUNDLE (
-  echo bootstrap-trust-error: phase1.bat: --trust-anchor requires --seed-bundle=^<dir^> 1>&2
-  exit /b 64
-)
+if defined SEED_BUNDLE if not defined TRUST_ANCHOR goto :err_need_trust_anchor
+if defined TRUST_ANCHOR if not defined SEED_BUNDLE goto :err_need_seed_bundle
 
 set "SEED_BIN="
 set "SHS_BIN="
-if defined SEED_BUNDLE (
-  if "%TRUST_ANCHOR:~63,1%"=="" (
-    echo bootstrap-trust-error: phase1.bat: --trust-anchor must be a 64-character hex SHA-256 digest 1>&2
-    exit /b 64
-  )
-  if not "%TRUST_ANCHOR:~64,1%"=="" (
-    echo bootstrap-trust-error: phase1.bat: --trust-anchor must be a 64-character hex SHA-256 digest 1>&2
-    exit /b 64
-  )
-  if exist "%SEED_BUNDLE%\simple.exe" set "SEED_BIN=%SEED_BUNDLE%\simple.exe"
-  if not defined SEED_BIN if exist "%SEED_BUNDLE%\bin\simple.exe" set "SEED_BIN=%SEED_BUNDLE%\bin\simple.exe"
-  if not defined SEED_BIN if exist "%SEED_BUNDLE%\simple" set "SEED_BIN=%SEED_BUNDLE%\simple"
-  if not defined SEED_BIN if exist "%SEED_BUNDLE%\bin\simple" set "SEED_BIN=%SEED_BUNDLE%\bin\simple"
-  if not defined SEED_BIN (
-    echo bootstrap-trust-error: phase1.bat: seed binary missing under %SEED_BUNDLE% ^(expected simple.exe or bin\simple.exe^) 1>&2
-    exit /b 64
-  )
-  set "ACTUAL_SHA="
-  for /f "skip=1 delims=" %%H in ('certutil -hashfile "%SEED_BIN%" SHA256 2^>nul') do (
-    if not defined ACTUAL_SHA set "ACTUAL_SHA=%%H"
-  )
-  if errorlevel 1 (
-    echo bootstrap-trust-error: phase1.bat: certutil SHA256 verification failed for %SEED_BIN% 1>&2
-    exit /b 64
-  )
-  if not defined ACTUAL_SHA (
-    echo bootstrap-trust-error: phase1.bat: certutil returned empty SHA256 for %SEED_BIN% 1>&2
-    exit /b 64
-  )
-  set "ACTUAL_SHA=%ACTUAL_SHA: =%"
-  if "%ACTUAL_SHA:~63,1%"=="" (
-    echo bootstrap-trust-error: phase1.bat: malformed SHA256 from certutil 1>&2
-    exit /b 64
-  )
-  if not "%ACTUAL_SHA:~64,1%"=="" (
-    echo bootstrap-trust-error: phase1.bat: malformed SHA256 from certutil 1>&2
-    exit /b 64
-  )
-  if /i not "%ACTUAL_SHA%"=="%TRUST_ANCHOR%" (
-    echo bootstrap-trust-error: phase1.bat: seed SHA-256 mismatch ^(expected %TRUST_ANCHOR%, got %ACTUAL_SHA%^) 1>&2
-    exit /b 64
-  )
-  set "SHS_ENTRY=1"
-  if exist "%SEED_BUNDLE%\shs.exe" set "SHS_BIN=%SEED_BUNDLE%\shs.exe"
-  if not defined SHS_BIN if exist "%SEED_BUNDLE%\bin\shs.exe" set "SHS_BIN=%SEED_BUNDLE%\bin\shs.exe"
-  if not defined SHS_BIN if exist "%SEED_BUNDLE%\shs" set "SHS_BIN=%SEED_BUNDLE%\shs"
-  if not defined SHS_BIN if exist "%SEED_BUNDLE%\bin\shs" set "SHS_BIN=%SEED_BUNDLE%\bin\shs"
-)
+if not defined SEED_BUNDLE goto :after_seed_verify
 
-if "%SHS_ENTRY%"=="1" (
-  if not exist "%SCRIPT_DIR%phase1-shs-entry.shs" (
-    echo error: phase1.bat: missing SHS entry %SCRIPT_DIR%phase1-shs-entry.shs 1>&2
-    exit /b 3
-  )
-  if "%DRY_RUN%"=="1" (
-    if defined SEED_BUNDLE (
-      echo PHASE1_PLAN^|launcher=phase1.bat^|stage=phase1^|profile=%PROFILE%^|output=%OUT_DISPLAY%^|delegate=scripts/bootstrap/phase1-shs-entry.shs^|seed_bundle=%SEED_BUNDLE%^|trust_anchor=%TRUST_ANCHOR%^|trust=verified^|args=--from=1 --to=1 --product=%PRODUCT%
-    ) else (
-      echo PHASE1_PLAN^|launcher=phase1.bat^|stage=phase1^|profile=%PROFILE%^|output=%OUT_DISPLAY%^|delegate=scripts/bootstrap/phase1-shs-entry.shs^|args=--from=1 --to=1 --product=%PRODUCT%
-    )
-    echo PHASE_PLAN^|phase=1^|product=%PRODUCT%^|mode=file^|--backend=llvm
-    exit /b 0
-  )
-  set "SHS_ARGS=--profile=%PROFILE% --product=%PRODUCT%"
-  if defined OUT_DIR set "SHS_ARGS=%SHS_ARGS% --output=%OUT_DIR%"
-  if defined SEED_BUNDLE set "SHS_ARGS=%SHS_ARGS% --seed-bundle=%SEED_BUNDLE% --trust-anchor=%TRUST_ANCHOR%"
-  if defined PASSTHROUGH set "SHS_ARGS=%SHS_ARGS% %PASSTHROUGH%"
-  if defined SHS_BIN (
-    "%SHS_BIN%" "%SCRIPT_DIR%phase1-shs-entry.shs" %SHS_ARGS%
-    exit /b %ERRORLEVEL%
-  )
-  if defined SEED_BIN (
-    "%SEED_BIN%" run "%SCRIPT_DIR%..\..\src\app\shs\main.spl" "%SCRIPT_DIR%phase1-shs-entry.shs" %SHS_ARGS%
-    exit /b %ERRORLEVEL%
-  )
-  echo bootstrap-trust-error: phase1.bat: --shs-entry without --seed-bundle requires shs.exe 1>&2
-  exit /b 64
+if "%TRUST_ANCHOR:~63,1%"=="" goto :err_bad_anchor
+if not "%TRUST_ANCHOR:~64,1%"=="" goto :err_bad_anchor
+if exist "%SEED_BUNDLE%\simple.exe" set "SEED_BIN=%SEED_BUNDLE%\simple.exe"
+if not defined SEED_BIN if exist "%SEED_BUNDLE%\bin\simple.exe" set "SEED_BIN=%SEED_BUNDLE%\bin\simple.exe"
+if not defined SEED_BIN if exist "%SEED_BUNDLE%\simple" set "SEED_BIN=%SEED_BUNDLE%\simple"
+if not defined SEED_BIN if exist "%SEED_BUNDLE%\bin\simple" set "SEED_BIN=%SEED_BUNDLE%\bin\simple"
+if not defined SEED_BIN goto :err_missing_seed_bin
+
+set "ACTUAL_SHA="
+for /f "skip=1 delims=" %%H in ('certutil -hashfile "%SEED_BIN%" SHA256 2^>nul') do (
+  if not defined ACTUAL_SHA set "ACTUAL_SHA=%%H"
 )
+if errorlevel 1 goto :err_certutil_failed
+if not defined ACTUAL_SHA goto :err_empty_sha
+set "ACTUAL_SHA=%ACTUAL_SHA: =%"
+if "%ACTUAL_SHA:~63,1%"=="" goto :err_malformed_sha
+if not "%ACTUAL_SHA:~64,1%"=="" goto :err_malformed_sha
+if /i not "%ACTUAL_SHA%"=="%TRUST_ANCHOR%" goto :err_sha_mismatch
+set "SHS_ENTRY=1"
+if exist "%SEED_BUNDLE%\shs.exe" set "SHS_BIN=%SEED_BUNDLE%\shs.exe"
+if not defined SHS_BIN if exist "%SEED_BUNDLE%\bin\shs.exe" set "SHS_BIN=%SEED_BUNDLE%\bin\shs.exe"
+if not defined SHS_BIN if exist "%SEED_BUNDLE%\shs" set "SHS_BIN=%SEED_BUNDLE%\shs"
+if not defined SHS_BIN if exist "%SEED_BUNDLE%\bin\shs" set "SHS_BIN=%SEED_BUNDLE%\bin\shs"
+
+:after_seed_verify
+if not "%SHS_ENTRY%"=="1" goto :after_shs_entry
+if not exist "%SCRIPT_DIR%phase1-shs-entry.shs" goto :err_missing_shs_entry
+if "%DRY_RUN%"=="1" goto :dry_run_shs_entry
+set "SHS_ARGS=--profile=%PROFILE% --product=%PRODUCT%"
+if defined OUT_DIR set "SHS_ARGS=%SHS_ARGS% --output=%OUT_DIR%"
+if defined SEED_BUNDLE set "SHS_ARGS=%SHS_ARGS% --seed-bundle=%SEED_BUNDLE% --trust-anchor=%TRUST_ANCHOR%"
+if defined PASSTHROUGH set "SHS_ARGS=%SHS_ARGS% %PASSTHROUGH%"
+if defined SHS_BIN goto :exec_shs_bin
+if defined SEED_BIN goto :exec_seed_shs
+echo bootstrap-trust-error: phase1.bat: --shs-entry without --seed-bundle requires shs.exe 1>&2
+exit /b 64
+
+:dry_run_shs_entry
+if defined SEED_BUNDLE (
+  echo PHASE1_PLAN^|launcher=phase1.bat^|stage=phase1^|profile=%PROFILE%^|output=%OUT_DISPLAY%^|delegate=scripts/bootstrap/phase1-shs-entry.shs^|seed_bundle=%SEED_BUNDLE%^|trust_anchor=%TRUST_ANCHOR%^|trust=verified^|args=--from=1 --to=1 --product=%PRODUCT%
+) else (
+  echo PHASE1_PLAN^|launcher=phase1.bat^|stage=phase1^|profile=%PROFILE%^|output=%OUT_DISPLAY%^|delegate=scripts/bootstrap/phase1-shs-entry.shs^|args=--from=1 --to=1 --product=%PRODUCT%
+)
+echo PHASE_PLAN^|phase=1^|product=%PRODUCT%^|mode=file^|--backend=llvm
+exit /b 0
+
+:exec_shs_bin
+"%SHS_BIN%" "%SCRIPT_DIR%phase1-shs-entry.shs" %SHS_ARGS%
+exit /b %ERRORLEVEL%
+
+:exec_seed_shs
+"%SEED_BIN%" run "%SCRIPT_DIR%..\..\src\app\shs\main.spl" "%SCRIPT_DIR%phase1-shs-entry.shs" %SHS_ARGS%
+exit /b %ERRORLEVEL%
+
+:err_need_trust_anchor
+echo bootstrap-trust-error: phase1.bat: --seed-bundle requires --trust-anchor=^<sha256^> 1>&2
+exit /b 64
+
+:err_need_seed_bundle
+echo bootstrap-trust-error: phase1.bat: --trust-anchor requires --seed-bundle=^<dir^> 1>&2
+exit /b 64
+
+:err_bad_anchor
+echo bootstrap-trust-error: phase1.bat: --trust-anchor must be a 64-character hex SHA-256 digest 1>&2
+exit /b 64
+
+:err_missing_seed_bin
+echo bootstrap-trust-error: phase1.bat: seed binary missing under %SEED_BUNDLE% ^(expected simple.exe or bin\simple.exe^) 1>&2
+exit /b 64
+
+:err_certutil_failed
+echo bootstrap-trust-error: phase1.bat: certutil SHA256 verification failed for %SEED_BIN% 1>&2
+exit /b 64
+
+:err_empty_sha
+echo bootstrap-trust-error: phase1.bat: certutil returned empty SHA256 for %SEED_BIN% 1>&2
+exit /b 64
+
+:err_malformed_sha
+echo bootstrap-trust-error: phase1.bat: malformed SHA256 from certutil 1>&2
+exit /b 64
+
+:err_sha_mismatch
+echo bootstrap-trust-error: phase1.bat: seed SHA-256 mismatch ^(expected %TRUST_ANCHOR%, got %ACTUAL_SHA%^) 1>&2
+exit /b 64
+
+:err_missing_shs_entry
+echo error: phase1.bat: missing SHS entry %SCRIPT_DIR%phase1-shs-entry.shs 1>&2
+exit /b 3
+
+:after_shs_entry
 
 if "%DRY_RUN%"=="1" (
   if defined OUT_DIR (

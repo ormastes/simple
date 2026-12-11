@@ -97,3 +97,17 @@ Auditing the 10 December 2026 **Simple completion plan: a pure Simple runtime, s
    - `test/01_unit/compiler/driver/slim_core_closure_ratchet_spec.spl` (`CLI_MAIN_CLOSURE_CEILING = 1669`)
    - `SPL-TAG-001` = `0` on migrated `.spl` files
 3. **Traceability & Cooperative Review:** Every requirement, design component, SPipe scenario, and negative control links cleanly from the Decision Plan → Carbon Replan → Carbon Architecture v1 → Carbon Detail Design → Agent Tasks → System Test Plan; lower-model sidecars (if used in execution waves for mechanical censuses or disassembly diffs) require high-capability review before any exclusion or family cutover is accepted.
+
+---
+
+## 5. Wave-2 (2026-12-11, synced post-`b68f6670075` / `#15980` / `#15985` / `#15986`)
+
+- **Five Carbon Review Findings:**
+  1. `crt_common.spl` leaked legacy `rt_*` externs and 4 platform `crt_*.spl` modules were incomplete — fixed with zero-`rt_*` `crt_common.spl`, `5/5` platform `crt_*.spl` (`linux`, `windows`, `macos`, `freebsd`, `baremetal`), `17/17` `start.spl`, and `generate_pure_simple_hosted_entry_ir_v2`.
+  2. `llvm_native_link_runtime_owner.spl` needed quote-aware SDN parsing and strict archive verification — hardened to fail closed on any unretired `rt_*` symbol.
+  3. Cross-format binary verification lacked Mach-O/COFF coverage alongside ELF & `UCB95` — closed via `pure_simple_verifier_v2.spl`.
+  4. Windows process-session supervision and genuine `shs` verification lacked native Job Object & harness wiring — closed via `process_session_windows_job_v1.spl` + `prsb-verify-shs.shs`.
+  5. Cross-host workflow relied on `self-hosted` and vacuous macOS/Windows steps — replaced by 4 hosted runners (`ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025`, `macos-15`) in `.github/workflows/pure-simple-cross-host-qualification.yml` with real Mach-O two-root repro, PE/COFF x64 symbol gate, and stripped-`PATH` Windows `phase1.bat` execution.
+- **Four Parallel Disjoint Lanes:** Startup/CRT + hosted entry IR; Runtime-owner SDN + `pure_simple_verifier_v2`; Windows Job Object + `prsb-verify-shs.shs`; Cross-host CI + evidence + Wave-2 plan docs.
+- **WSL Diagnosis:** Registered `Ubuntu-24.04` fails due to missing `D:\dev\linux_image\Ubuntu-24.04\ext4.vhdx`; `docker-desktop` WSL2 and Git Bash `.shs` work locally, and hosted Linux runners cover native ELF `x86_64`/`aarch64` qualification.
+- **Cycle B Next RC Sequence:** `P4 release -> P3 -> P4 -> Tools` (admitted P4 release feeds clean P3 rebuild, then P4 cross-host qualification, then Tools RC publication).

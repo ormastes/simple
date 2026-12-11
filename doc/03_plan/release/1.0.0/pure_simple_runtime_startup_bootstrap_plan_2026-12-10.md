@@ -167,6 +167,15 @@ A smaller executable cannot offset a larger required library. Less CPU time cann
 - [ ] Each affected performance, memory and storage gate passes against both baselines. Reports retain sample distributions, absolute bytes, flags, hardware, cache state and immutable artifact identity. An inconclusive result cannot close the migration.
 - [ ] Requirement → implementation → SSpec → run → artifact is navigable through existing traceability tools. CI catches reintroduced foreign providers/scripts and the intentional negative controls still fail.
 
+---
+
+## Wave-2 (2026-12-11, synced post-`b68f6670075` / `#15980` / `#15985` / `#15986`)
+
+- **Five Carbon Review Findings Remediated:** (1) `crt_common.spl` zero-`rt_*` + `5/5` platform `crt_*.spl` (`linux`/`windows`/`macos`/`freebsd`/`baremetal`) + `17/17` `start.spl` + `generate_pure_simple_hosted_entry_ir_v2`; (2) `llvm_native_link_runtime_owner.spl` quote-aware SDN parsing & strict archive symbol verification; (3) `pure_simple_verifier_v2.spl` Mach-O/COFF/ELF symbol/relocation gate & `UCB95 <= 1.000`; (4) `process_session_windows_job_v1.spl` + `prsb-verify-shs.shs`; (5) 4-runner hosted `.github/workflows/pure-simple-cross-host-qualification.yml` (`ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025`, `macos-15`) + clean-room Windows `phase1.bat` (`PATH=C:\Windows\System32;C:\Windows`).
+- **Four Parallel Disjoint Lanes:** (1) Startup/CRT & hosted entry IR; (2) Runtime-owner SDN & Mach-O/COFF/ELF/`UCB95` verifier; (3) Windows Job Object SOSIX supervisor & `shs` harness; (4) Cross-host CI workflow, qualification receipt, and Wave-2 plan/task docs.
+- **WSL Diagnosis:** Local `Ubuntu-24.04` WSL distro is blocked on missing `D:\dev\linux_image\Ubuntu-24.04\ext4.vhdx`; `docker-desktop` WSL2 + Git Bash `.shs` remain operational locally while hosted Linux/macOS/Windows runners execute full cross-host gates.
+- **Cycle B RC Qualification Sequence:** `P4 release -> P3 -> P4 -> Tools` (`platform-wide-rc` compiler/runtime chain followed by `platform-wide-tools-rc`).
+
 ## Evidence and implementation references
 
 The repository links below resolve to the inspected commit. Linked release reports identify their own earlier binary producers. External references cover only the platform or workflow contract they describe.
