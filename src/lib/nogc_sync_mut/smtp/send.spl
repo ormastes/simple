@@ -7,6 +7,7 @@ use std.nogc_sync_mut.smtp.mime.{
     mime_encode_header_value
 }
 use std.nogc_sync_mut.smtp.utilities.{base64_encode_with_line_breaks}
+use std.common.base_encoding.utilities.{base_encoding_text_to_bytes}
 # Email Address Validation and Parsing
 
 fn email_is_valid_char(ch: text) -> bool:
@@ -118,10 +119,29 @@ fn email_list_to_recipients(emails: text) -> [text]:
 
     return result
 
+# One header-value line: CR, LF and NUL are removed, so the value can never
+# end its header field. (Bytes are scanned only to find NUL; the text is
+# returned untouched when it is already one line.)
 fn email_sanitize_subject(subject: text) -> text:
     var result = subject.replace("\r", "")
     var result2 = result.replace("\n", "")
-    return result2
+    var has_nul = false
+    for raw in base_encoding_text_to_bytes(result2):
+        if (raw as i64) == 0:
+            has_nul = true
+    if not has_nul:
+        return result2
+    var kept = ""
+    var i = 0
+    val n = result2.byte_len()
+    var start = 0
+    val bytes = base_encoding_text_to_bytes(result2)
+    while i < n:
+        if (bytes[i] as i64) == 0:
+            kept = kept + result2.substring(start, i)
+            start = i + 1
+        i = i + 1
+    kept + result2.substring(start, n)
 
 fn email_sanitize_body(body: text) -> text:
     var result = body.replace("\n.\n", "\n..\n")
@@ -135,9 +155,11 @@ fn smtp_dot_stuff(body: text) -> text:
     Works on CRLF-normalised input.  A line beginning with '.' is any line
     where the first character after the preceding CRLF is '.'.
     """
-    # Normalise bare LF to CRLF first
+    # Normalise bare LF and bare CR to CRLF first: a lone CR is a line break to
+    # some receivers, so "\r.\r" must not reach the wire as an unstuffed dot.
     var normalised = body.replace("\r\n", "\n")
-    var normalised2 = normalised.replace("\n", "\r\n")
+    var normalised_cr = normalised.replace("\r", "\n")
+    var normalised2 = normalised_cr.replace("\n", "\r\n")
 
     val lines = normalised2.split("\r\n")
     var stuffed: [text] = []
@@ -185,61 +207,94 @@ fn smtp_undot_stuff(stuffed_body: text) -> text:
         i = i + 1
     out.join("\r\n")
 
-# A header value is one logical line: CR / LF are removed (email_sanitize_subject)
-# so caller text can never start a second header field (Bcc: injection), and a
-# non-ASCII Subject is sent as RFC 2047 encoded-words instead of raw 8-bit.
-# Email Headers
-# RFC 5322
+# Email Headers (RFC 5322)
+#
+# Every header line is produced by header_field: the name must match the
+# field-name grammar (§2.2: printable US-ASCII except ":"), and the value is
+# one logical line (email_sanitize_subject removes CR / LF / NUL), so caller
+# text can never start a second header field (Bcc: injection) or end the
+# header block. A name outside the grammar yields "" (no header at all).
+# A non-ASCII Subject is sent as RFC 2047 encoded-words instead of raw 8-bit.
+
+pub fn header_name_is_valid(name: text) -> bool:
+    val bytes = base_encoding_text_to_bytes(name)
+    if bytes.len() == 0:
+        return false
+    for raw in bytes:
+        val b = raw as i64
+        if b < 33 or b > 126 or b == 58:
+            return false
+    true
+
+pub fn header_field(name: text, value: text) -> text:
+    if not header_name_is_valid(name):
+        return ""
+    val safe = email_sanitize_subject(value)
+    return "{name}: {safe}\r\n"
+
+# `value` as an RFC 5322 quoted-string parameter value (filename="..."): one
+# line, with `\` and `"` escaped so it cannot close the quotes and add a
+# parameter.
+pub fn header_param_quoted(value: text) -> text:
+    val one_line = email_sanitize_subject(value)
+    val esc_bs = one_line.replace("\\", "\\\\")
+    val esc_q = esc_bs.replace("\"", "\\\"")
+    "\"" + esc_q + "\""
+
+# "<id>" for Message-ID / In-Reply-To / References: one line, and the id cannot
+# close its own angle brackets.
+pub fn header_msg_id_value(id: text) -> text:
+    val one_line = email_sanitize_subject(id)
+    val no_lt = one_line.replace("<", "")
+    val no_gt = no_lt.replace(">", "")
+    "<" + no_gt + ">"
 
 pub fn header_from(email: text) -> text:
-    val safe = email_sanitize_subject(email)
-    return "From: {safe}\r\n"
+    header_field("From", email)
 
 pub fn header_to(email: text) -> text:
-    val safe = email_sanitize_subject(email)
-    return "To: {safe}\r\n"
+    header_field("To", email)
 
 fn header_cc(email: text) -> text:
-    val safe = email_sanitize_subject(email)
-    return "Cc: {safe}\r\n"
+    header_field("Cc", email)
 
 fn header_bcc(email: text) -> text:
-    val safe = email_sanitize_subject(email)
-    return "Bcc: {safe}\r\n"
+    header_field("Bcc", email)
 
+# The encoded-word folding ("\r\n ") is added after the value is one line.
 pub fn header_subject(subject: text) -> text:
     val safe = mime_encode_header_value(email_sanitize_subject(subject))
     return "Subject: {safe}\r\n"
 
-fn header_date(date: text) -> text:
-    return "Date: {date}\r\n"
+pub fn header_date(date: text) -> text:
+    header_field("Date", date)
 
-fn header_message_id(id: text) -> text:
-    return "Message-ID: <{id}>\r\n"
+pub fn header_message_id(id: text) -> text:
+    header_field("Message-ID", header_msg_id_value(id))
 
 pub fn header_content_type(content_type: text) -> text:
-    return "Content-Type: {content_type}\r\n"
+    header_field("Content-Type", content_type)
 
 fn header_content_transfer_encoding(encoding: text) -> text:
-    return "Content-Transfer-Encoding: {encoding}\r\n"
+    header_field("Content-Transfer-Encoding", encoding)
 
 fn header_mime_version() -> text:
     return "MIME-Version: 1.0\r\n"
 
-fn header_reply_to(email: text) -> text:
-    return "Reply-To: {email}\r\n"
+pub fn header_reply_to(email: text) -> text:
+    header_field("Reply-To", email)
 
-fn header_sender(email: text) -> text:
-    return "Sender: {email}\r\n"
+pub fn header_sender(email: text) -> text:
+    header_field("Sender", email)
 
-fn header_return_path(email: text) -> text:
-    return "Return-Path: <{email}>\r\n"
+pub fn header_return_path(email: text) -> text:
+    header_field("Return-Path", header_msg_id_value(email))
 
-fn header_content_disposition(disposition: text) -> text:
-    return "Content-Disposition: {disposition}\r\n"
+pub fn header_content_disposition(disposition: text) -> text:
+    header_field("Content-Disposition", disposition)
 
-fn header_custom(name: text, value: text) -> text:
-    return "{name}: {value}\r\n"
+pub fn header_custom(name: text, value: text) -> text:
+    header_field(name, value)
 
 # Header Folding (RFC 5322)
 
@@ -334,7 +389,7 @@ fn message_build_multipart_alternative(from: text, to: text, subject: text, text
     parts.push(mime_boundary_end(boundary))
     return parts.join("")
 
-fn message_build_with_attachment(from: text, to: text, subject: text, body: text, attachment_name: text, attachment_data: text) -> text:
+pub fn message_build_with_attachment(from: text, to: text, subject: text, body: text, attachment_name: text, attachment_data: text) -> text:
     var boundary = mime_generate_boundary()
     var content_type = mime_type_multipart_mixed() + "; boundary=\"{boundary}\""
 
@@ -354,7 +409,7 @@ fn message_build_with_attachment(from: text, to: text, subject: text, body: text
 
     parts.push(mime_boundary_start(boundary))
     parts.push(header_content_type(mime_type_application_octet_stream()))
-    var disposition = "attachment; filename=\"{attachment_name}\""
+    var disposition = "attachment; filename=" + header_param_quoted(attachment_name)
     parts.push(header_content_disposition(disposition))
     parts.push(header_content_transfer_encoding("base64"))
     parts.push("\r\n")
@@ -365,13 +420,13 @@ fn message_build_with_attachment(from: text, to: text, subject: text, body: text
     parts.push(mime_boundary_end(boundary))
     return parts.join("")
 
-fn message_build_reply(original_message_id: text, from: text, to: text, subject: text, body: text) -> text:
+pub fn message_build_reply(original_message_id: text, from: text, to: text, subject: text, body: text) -> text:
     var parts: [text] = []
     parts.push(header_from(from))
     parts.push(header_to(to))
     parts.push(header_subject(subject))
-    parts.push(header_custom("In-Reply-To", "<{original_message_id}>"))
-    parts.push(header_custom("References", "<{original_message_id}>"))
+    parts.push(header_custom("In-Reply-To", header_msg_id_value(original_message_id)))
+    parts.push(header_custom("References", header_msg_id_value(original_message_id)))
     parts.push(header_content_type(mime_type_text_plain()))
     parts.push("\r\n")
     parts.push(body)

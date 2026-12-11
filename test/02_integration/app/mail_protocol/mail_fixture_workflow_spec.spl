@@ -16,21 +16,35 @@ exactly as I typed it. Audience: the WP-11 reviewer and anyone changing
 bin/simple test test/02_integration/app/mail_protocol/mail_fixture_workflow_spec.spl
 
 ## How the fixture works
-`fx_imap` / `fx_smtp` / `fx_smtp_data` below are an in-process loopback mail
-server: they take the exact bytes the owners' builders produce and answer in
-RFC 3501 / RFC 5321 wire format, with their own independent argument
-tokenizer and dot-unstuffing (so a builder bug cannot cancel against the same
-bug in a parser). The mailbox is a `[text]` the scenario owns. No sockets.
+`fx_imap` / `fx_smtp` / `fx_smtp_data` below are an in-process protocol fixture
+(no sockets): plain functions that take the exact text the owners' builders
+produce and answer in RFC 3501 / RFC 5321 wire format, with their own
+independent argument tokenizer and dot-unstuffing (so a builder bug cannot
+cancel against the same bug in a parser). The mailbox is a `[text]` the
+scenario owns.
+
+## What this spec does NOT cover
+It is not a loopback server and proves nothing about a live connection. Not
+exercised: any socket or TLS transport, connect / read timeouts, partial reads,
+and Caret's session drivers `_imap_command`, `_smtp_step`, `_imap_session_run`
+and the STARTTLS state machines over a real link. `mail_list` / `mail_read` /
+`mail_send` are only reached through their pure helpers (`mail_list_row`,
+`mail_render_message`, `mail_build_message`) and the pre-network argument check
+of `mail_send`. A real mail fixture workflow (a server on a socket) is still
+open work.
 
 ## Requirements
 REQ-WP11-001 sign in with any password; REQ-WP11-002 list and open folders,
 including names with spaces; REQ-WP11-003 read a MIME letter as text;
 REQ-WP11-004 a sent letter is retrievable unchanged; REQ-WP11-005 letter
-fields can never add headers, recipients or commands.
+fields, credentials and folder names can never add headers, recipients or
+commands, and nothing a sender wrote can forge a line of what I am shown.
 
 ## Compatibility and limitations
 Transport (TCP/TLS/STARTTLS), SASL, IMAP APPEND/IDLE, modified UTF-7 folder
-names and charsets beyond utf-8 / iso-8859-1 are not exercised here.
+names and charsets beyond utf-8 / iso-8859-1 are not exercised here. A
+credential or folder name containing CR, LF or NUL is refused (no `{n}`
+literal support); non-ASCII ones are sent as quoted UTF-8.
 """
 
 use std.spec.step
@@ -46,14 +60,18 @@ use std.nogc_sync_mut.smtp.connect.{
     smtp_command_ehlo, smtp_command_mail_from, smtp_command_rcpt_to, smtp_command_data, smtp_command_quit
 }
 use std.nogc_sync_mut.smtp.types.{response_parse_code}
-use std.nogc_sync_mut.smtp.send.{header_subject}
-use std.nogc_sync_mut.smtp.mime_decode.{
-    mime_decode_header, mime_parse_message, mime_message_header, mime_message_text
+use std.nogc_sync_mut.smtp.send.{
+    header_subject, header_reply_to, header_sender, header_return_path, header_message_id,
+    header_date, header_custom, header_content_disposition, header_content_type,
+    header_param_quoted, header_msg_id_value
 }
-use app.llm_caret.infra_mail.{mail_build_message, mail_render_message, mail_send}
+use std.nogc_sync_mut.smtp.mime_decode.{
+    mime_decode_header, mime_parse_message, mime_message_header, mime_message_text, mime_qp_decode
+}
+use app.llm_caret.infra_mail.{mail_build_message, mail_render_message, mail_send, mail_list_row}
 
 # ---------------------------------------------------------------------------
-# Loopback fixture server
+# In-process protocol fixture (plain functions, no sockets)
 # ---------------------------------------------------------------------------
 
 val FX_USER = "ada@example.test"
@@ -250,9 +268,11 @@ describe "Mail fixture workflow: sign in and browse folders":
             expect(args.len()).to_equal(4)
             expect(args[2]).to_equal(secret)
             expect(args[3]).to_equal(secret)
-        step("A line break inside a password cannot start a second command")
-        val smuggled = imap_build_login(nth_tag(4), FX_USER, "pw\r\nA9 LOGOUT")
-        expect(fx_args(fx_one_line(smuggled))[3]).to_equal("pwA9 LOGOUT")
+        step("A password with a line break is refused, not sent with bytes removed")
+        for broken in ["pw\r\nA9 LOGOUT", "pw\nA9 LOGOUT", "pw\rA9 LOGOUT"]:
+            expect(imap_build_login(nth_tag(4), FX_USER, broken)).to_equal("")
+            expect(imap_build_login(nth_tag(4), broken, "secret")).to_equal("")
+            expect(imap_build_select(nth_tag(4), broken)).to_equal("")
         step("Plain atoms stay bare, as existing servers and transcripts expect")
         expect(imap_build_login(nth_tag(5), "ada", "secret")).to_equal("A5 LOGIN ada secret\r\n")
         expect(imap_build_select(nth_tag(6), "INBOX")).to_equal("A6 SELECT INBOX\r\n")
@@ -365,11 +385,173 @@ describe "Mail fixture workflow: send a letter and read it back":
             val forged = mime_parse_message(fx_smtp_data(mail_build_message(field, field, "s", "b"))[0])
             expect(imap_header_value(forged.headers, "Bcc")).to_equal("")
             expect(imap_header_value(forged.headers, "Cc")).to_equal("")
-        step("An address cannot close the SMTP path and start another RCPT")
-        val smuggled = smtp_command_rcpt_to("a@example.test>\r\nRCPT TO:<mallory@example.test")
-        expect(fx_one_line(smuggled) != "").to_equal(true)
-        expect(response_parse_code(fx_smtp(smuggled))).to_equal(501)
+        step("An address cannot close the SMTP path and start another RCPT: no command is built")
+        expect(smtp_command_rcpt_to("a@example.test>\r\nRCPT TO:<mallory@example.test")).to_equal("")
         step("Caret's mail_send refuses such a recipient before touching the network")
         val (sent, why) = mail_send("a@example.test\r\nRCPT TO:<mallory@example.test>", "s", "b")
         expect(sent).to_equal(false)
         expect(why).to_contain("one bare address")
+
+    it "builds no SMTP command for an address or host name that is not one token":
+        # @req REQ-WP11-005
+        step("Space, CR, LF and angle brackets are refused in MAIL FROM and RCPT TO")
+        for bad in ["a b@example.test", "a@example.test\r\nDATA", "a@example.test\nRSET", "a@example.test\rx", "<a@example.test>", "a@example.test SIZE=1", ""]:
+            expect(smtp_command_mail_from(bad)).to_equal("")
+            expect(smtp_command_rcpt_to(bad)).to_equal("")
+        step("The same holds for the EHLO host name")
+        expect(smtp_command_ehlo("localhost\r\nMAIL FROM:<mallory@example.test>")).to_equal("")
+        expect(smtp_command_ehlo("two words")).to_equal("")
+        step("Ordinary values are sent exactly as before")
+        expect(smtp_command_ehlo("localhost")).to_equal("EHLO localhost\r\n")
+        expect(smtp_command_mail_from("ada@example.test")).to_equal("MAIL FROM:<ada@example.test>\r\n")
+        expect(smtp_command_rcpt_to("ada+tag@example.test")).to_equal("RCPT TO:<ada+tag@example.test>\r\n")
+
+    it "keeps a lone carriage return in my text from ending the letter early":
+        # @req REQ-WP11-005
+        step("A body whose lines are separated by bare CR carries a lone dot line")
+        val wire = mail_build_message("ada@example.test", "ada@example.test", "s", "line one\r.\rQUIT")
+        val unbroken = wire.replace("\r\n", "")
+        expect(unbroken.contains("\r")).to_equal(false)
+        expect(unbroken.contains("\n")).to_equal(false)
+        step("The receiver stores all three lines and nothing is left over as a command")
+        val stored = fx_smtp_data(wire)
+        expect(stored[1]).to_equal("")
+        expect(mime_message_text(mime_parse_message(stored[0]), "text/plain")).to_equal("line one\r\n.\r\nQUIT\r\n")
+
+    it "keeps every header builder to one header line, whatever the value":
+        # @req REQ-WP11-005
+        val evil = "a@example.test\r\nBcc: mallory@example.test"
+        step("Reply-To, Sender, Return-Path, Message-ID, Date, custom, Content-Disposition and Content-Type")
+        for line in [header_reply_to(evil), header_sender(evil), header_return_path(evil), header_message_id(evil), header_date(evil), header_custom("X-Note", evil), header_content_disposition(evil), header_content_type(evil)]:
+            expect(fx_one_line(line) != "").to_equal(true)
+            expect(imap_header_value(imap_parse_header_fields(line + "\r\n"), "Bcc")).to_equal("")
+        step("Ordinary values are unchanged")
+        expect(header_reply_to("ada@example.test")).to_equal("Reply-To: ada@example.test\r\n")
+        expect(header_message_id("m1@example.test")).to_equal("Message-ID: <m1@example.test>\r\n")
+        expect(header_custom("X-Note", "hello")).to_equal("X-Note: hello\r\n")
+        step("A header name that is not an RFC 5322 field name produces no header at all")
+        for name in ["X-Note\r\nBcc", "Bcc: mallory@example.test\r\nX-Note", "X Note", "X-Note:", ""]:
+            expect(header_custom(name, "v")).to_equal("")
+        step("A message id in In-Reply-To / References cannot leave its angle brackets")
+        val reply_to_id = header_custom("In-Reply-To", header_msg_id_value("m1@example.test>\r\nBcc: <mallory@example.test"))
+        expect(reply_to_id).to_equal("In-Reply-To: <m1@example.testBcc: mallory@example.test>\r\n")
+        step("An attachment file name cannot close its quotes or add a header")
+        val disposition = header_content_disposition("attachment; filename=" + header_param_quoted("a\".txt\r\nBcc: mallory@example.test"))
+        expect(disposition).to_equal("Content-Disposition: attachment; filename=\"a\\\".txtBcc: mallory@example.test\"\r\n")
+
+describe "Mail fixture workflow: hostile credentials, folder names and FETCH arguments":
+
+    it "sends a folder pattern that is already wrapped in quotes as data, never as IMAP syntax":
+        # @req REQ-WP11-005
+        step("The reviewer's reproducer: a quoted value followed by CRLF and a second command")
+        expect(imap_build_list(nth_tag(2), "", "\"x\"\r\nA2 DELETE \"INBOX\"")).to_equal("")
+        expect(imap_build_list(nth_tag(2), "\"x\"\r\nA2 DELETE \"INBOX\"", "*")).to_equal("")
+        step("Without the line break the quotes are escaped and the server sees one argument")
+        for pattern in ["\"x\" A9 DELETE \"INBOX\"", "\"Sent Items/%\"", "\"\""]:
+            val args = fx_args(fx_one_line(imap_build_list(nth_tag(2), "", pattern)))
+            expect(args.len()).to_equal(4)
+            expect(args[2]).to_equal("")
+            expect(args[3]).to_equal(pattern)
+        step("SELECT quotes the same way")
+        val opened = fx_args(fx_one_line(imap_build_select(nth_tag(3), "\"INBOX\" (\\Noselect)")))
+        expect(opened.len()).to_equal(3)
+        expect(opened[2]).to_equal("\"INBOX\" (\\Noselect)")
+        step("Ordinary LIST arguments keep their wire form")
+        expect(imap_build_list(nth_tag(4), "", "*")).to_equal("A4 LIST \"\" *\r\n")
+        expect(imap_build_list(nth_tag(5), "Archive/", "%")).to_equal("A5 LIST Archive/ %\r\n")
+        expect(imap_build_list(nth_tag(6), "", "Sent Items/%")).to_equal("A6 LIST \"\" \"Sent Items/%\"\r\n")
+
+    it "sends a non-ASCII password or folder name unchanged, as one quoted argument":
+        # @req REQ-WP11-001
+        expect(imap_build_login(nth_tag(1), "ada", "pä sswörd")).to_equal("A1 LOGIN ada \"pä sswörd\"\r\n")
+        expect(imap_build_login(nth_tag(1), "아다", "한글비밀")).to_equal("A1 LOGIN \"아다\" \"한글비밀\"\r\n")
+        expect(imap_build_select(nth_tag(2), "Entwürfe")).to_equal("A2 SELECT \"Entwürfe\"\r\n")
+        expect(imap_build_list(nth_tag(3), "", "Entwürfe/%")).to_equal("A3 LIST \"\" \"Entwürfe/%\"\r\n")
+
+    it "builds no FETCH for a message set or item list outside the IMAP grammar":
+        # @req REQ-WP11-005
+        val items = "(UID BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])"
+        step("Sets that carry a second command, a space or a non-number are refused")
+        for bad in ["1:*\r\nA9 LOGOUT", "101 (BODY[]) A9", "1:2:3", "0", "abc", ""]:
+            expect(imap_build_fetch(nth_tag(4), bad, items)).to_equal("")
+            expect(imap_build_uid_fetch(nth_tag(4), bad, "(BODY.PEEK[])")).to_equal("")
+        step("Item lists with a line break, a literal or unbalanced brackets are refused")
+        for bad in ["(BODY.PEEK[])\r\nA9 LOGOUT", "(BODY[] {5}", "(UID", "BODY[", "(UID \"x\")", ""]:
+            expect(imap_build_fetch(nth_tag(4), "1:*", bad)).to_equal("")
+            expect(imap_build_uid_fetch(nth_tag(4), "101", bad)).to_equal("")
+        step("Valid sets and items are sent as written")
+        expect(imap_build_fetch(nth_tag(4), "1:*", items)).to_equal("A4 FETCH 1:* " + items + "\r\n")
+        expect(imap_build_fetch(nth_tag(5), "1,3:5,*", "(UID FLAGS)")).to_equal("A5 FETCH 1,3:5,* (UID FLAGS)\r\n")
+        expect(imap_build_uid_fetch(nth_tag(6), "101", "(BODY.PEEK[]<0.2048>)")).to_equal("A6 UID FETCH 101 (BODY.PEEK[]<0.2048>)\r\n")
+
+describe "Mail fixture workflow: a letter cannot misrepresent itself":
+
+    it "splits a multipart letter only at whole delimiter lines":
+        # @req REQ-WP11-003
+        step("Boundary 'ab' with '--ab' inside text, a nested boundary 'abcd', a preamble and an epilogue")
+        val letter = "Content-Type: multipart/mixed; boundary=ab\r\n" +
+            "\r\n" +
+            "preamble mentions --ab in passing\r\n" +
+            "--ab\r\n" +
+            "Content-Type: text/plain\r\n" +
+            "\r\n" +
+            "first --ab mid-line\r\n--abcd is not a delimiter\r\n text --ab--\r\n" +
+            "--ab  \r\n" +
+            "Content-Type: multipart/alternative; boundary=abcd\r\n" +
+            "\r\n" +
+            "--abcd\r\n" +
+            "Content-Type: text/html\r\n" +
+            "\r\n" +
+            "<p>inner</p>\r\n" +
+            "--abcd--\r\n" +
+            "--ab--\r\n" +
+            "epilogue\r\n--ab\r\nContent-Type: text/plain\r\n\r\nnot a part\r\n"
+        val msg = mime_parse_message(letter)
+        expect(msg.parts.len()).to_equal(2)
+        expect(msg.parts[0].content_type).to_equal("text/plain")
+        expect(msg.parts[0].body).to_equal("first --ab mid-line\r\n--abcd is not a delimiter\r\n text --ab--")
+        expect(msg.parts[1].content_type).to_equal("text/html")
+        expect(msg.parts[1].body).to_equal("<p>inner</p>")
+        step("A letter whose closing delimiter is missing still yields its last part")
+        val open_ended = mime_parse_message("Content-Type: multipart/mixed; boundary=ab\r\n\r\n--ab\r\n\r\nonly part")
+        expect(open_ended.parts.len()).to_equal(1)
+        expect(open_ended.parts[0].body).to_equal("only part")
+
+    it "shows a mail_list row as one line even when a sender encodes a line break into the subject":
+        # @req REQ-WP11-005
+        step("Subject decodes to CRLF + a forged 'uid=9 | ...' row")
+        val block = "Date: Fri, 11 Dec 2026 09:30:00 +0000\r\n" +
+            "From: mallory@example.test\r\n" +
+            "Subject: =?utf-8?Q?hi=0D=0Auid=3D9_|_now_|_boss@example.test_|_wire_money?=\r\n\r\n"
+        val row = mail_list_row("101", block)
+        expect(row.contains("\n")).to_equal(false)
+        expect(row.contains("\r")).to_equal(false)
+        expect(row).to_equal("uid=101 | Fri, 11 Dec 2026 09:30:00 +0000 | mallory@example.test | hi  uid=9 | now | boss@example.test | wire money")
+
+    it "shows mail_read headers one per line, including Cc, Reply-To and Message-ID":
+        # @req REQ-WP11-005
+        step("Reply-To and Subject both decode to a line break followed by a forged header")
+        val letter = "From: mallory@example.test\r\n" +
+            "To: ada@example.test\r\n" +
+            "Cc: carol@example.test\r\n" +
+            "Reply-To: =?utf-8?Q?trap=0D=0ATo:_x?= <trap@example.test>\r\n" +
+            "Message-ID: <m1@example.test>\r\n" +
+            "Subject: =?utf-8?Q?hello=0AFrom:_boss@example.test?=\r\n" +
+            "\r\n" +
+            "body text\r\n"
+        val shown = mail_render_message(letter)
+        expect(shown).to_contain("Subject: hello From: boss@example.test\n")
+        expect(shown).to_contain("Reply-To: trap  To: x <trap@example.test>\n")
+        expect(shown.contains("\nFrom: boss@example.test")).to_equal(false)
+        expect(shown.contains("\nTo: x")).to_equal(false)
+        step("Who else got the letter, where a reply goes and its id are visible")
+        expect(shown).to_contain("Cc: carol@example.test\n")
+        expect(shown).to_contain("Message-ID: <m1@example.test>\n")
+        expect(shown.split("\n\n")[0].split("\n").len()).to_equal(6)
+
+    it "says so when a letter's charset was not converted, and reads a soft break with trailing spaces":
+        # @req REQ-WP11-003
+        val shown = mail_render_message("Content-Type: text/plain; charset=koi8-r\r\n\r\nplain ascii\r\n")
+        expect(shown).to_contain("[charset koi8-r not converted")
+        expect(mail_render_message("Content-Type: text/plain; charset=utf-8\r\n\r\nok\r\n").contains("not converted")).to_equal(false)
+        expect(mime_qp_decode("soft=  \r\nbreak =3D done")).to_equal("softbreak = done")

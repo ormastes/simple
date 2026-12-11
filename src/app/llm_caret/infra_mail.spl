@@ -58,7 +58,8 @@ use std.nogc_sync_mut.smtp.connect.{
 use std.nogc_sync_mut.smtp.auth.{auth_plain_encode}
 use std.nogc_sync_mut.smtp.send.{header_from, header_to, header_subject, header_content_type, smtp_dot_stuff}
 use std.nogc_sync_mut.smtp.mime_decode.{
-    mime_decode_header, mime_parse_message, mime_message_header, mime_message_text
+    mime_decode_header, mime_parse_message, mime_message_header, mime_message_text,
+    mime_header_one_line, mime_charset_supported
 }
 use std.nogc_sync_mut.io.tcp.{
     TcpStream, tcp_fd_write_text, tcp_fd_read_line_or_empty, tcp_fd_close,
@@ -305,7 +306,11 @@ fn _imap_ok(reply: MailReply, tag: text) -> bool:
     _last(reply.lines).starts_with(tag + " OK")
 
 # Sends `wire` (already tagged) and reads until its tagged reply.
+# An empty `wire` is the IMAP builders' rejection (an argument with CR, LF or
+# NUL, or a malformed FETCH set): nothing is sent.
 fn _imap_command(link: MailLink, wire: text) -> (MailReply, text):
+    if wire == "":
+        return (MailReply(lines: [], raw: "", error: "imap command not sent: an argument contains a line break or NUL, or is not valid IMAP syntax"), "")
     val tag = wire.split(" ")[0]
     if not _send(link, wire):
         return (MailReply(lines: [], raw: "", error: "imap send failed while writing '" + tag + "'"), tag)
@@ -337,6 +342,19 @@ fn _imap_select(link: MailLink, tag: ImapTag, mailbox: text) -> (text, i64):
                 exists = parts[1].to_i64() ?? 0
     ("", exists)
 
+# A header as the model sees it: encoded-words decoded, then flattened to one
+# line. The flattening must come AFTER decoding: "=?utf-8?Q?=0Auid=3D9...?="
+# decodes to a line break, which would otherwise forge a second "uid=" row.
+fn _shown_header(value: text) -> text:
+    mime_header_one_line(mime_decode_header(value))
+
+# One mail_list row, "uid=<n> | <date> | <from> | <subject>", from the header
+# block of a FETCH reply.
+pub fn mail_list_row(uid: text, header_block: text) -> text:
+    val fields = imap_parse_header_fields(header_block)
+    "uid=" + mime_header_one_line(uid) + " | " + _shown_header(imap_header_value(fields, "Date")) + " | " +
+        _shown_header(imap_header_value(fields, "From")) + " | " + _shown_header(imap_header_value(fields, "Subject"))
+
 # Turns FETCH (UID BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)]) messages into
 # "uid=<n> | <date> | <from> | <subject>" rows, newest first.
 fn _format_list(raw: text, tag: text) -> (bool, text):
@@ -350,10 +368,7 @@ fn _format_list(raw: text, tag: text) -> (bool, text):
         val uid = imap_fetch_uid(m)
         if uid == "":
             continue
-        val fields = imap_parse_header_fields(imap_fetch_item_prefixed(m, "BODY[HEADER"))
-        rows.push("uid=" + uid + " | " + imap_header_value(fields, "Date") + " | " +
-            mime_decode_header(imap_header_value(fields, "From")) + " | " +
-            mime_decode_header(imap_header_value(fields, "Subject")))
+        rows.push(mail_list_row(uid, imap_fetch_item_prefixed(m, "BODY[HEADER")))
     var rev: [text] = []
     var i = rows.len() - 1
     while i >= 0:
@@ -361,15 +376,16 @@ fn _format_list(raw: text, tag: text) -> (bool, text):
         i = i - 1
     (true, rev.join("\n"))
 
-# What a reader sees of one RFC 5322 message: decoded From / To / Date /
-# Subject, an empty line, then the text/plain part (text/html when there is no
+# What a reader sees of one RFC 5322 message: decoded From / To / Cc /
+# Reply-To / Date / Subject / Message-ID (each one line, control characters
+# flattened by mime_message_header), an empty line, then the text/plain part (text/html when there is no
 # plain part) with its transfer encoding and charset removed, and one line per
 # attachment. A raw BODY[] shows base64 / quoted-printable / "=?utf-8?B?...?="
 # to the model instead of the letter.
 pub fn mail_render_message(raw: text) -> text:
     val msg = mime_parse_message(raw)
     var out = ""
-    for name in ["From", "To", "Date", "Subject"]:
+    for name in ["From", "To", "Cc", "Reply-To", "Date", "Subject", "Message-ID"]:
         val value = mime_message_header(msg, name)
         if value != "":
             out = out + name + ": " + value + "\n"
@@ -378,6 +394,8 @@ pub fn mail_render_message(raw: text) -> text:
         body = mime_message_text(msg, "text/html")
     out = out + "\n" + body
     for part in msg.parts:
+        if part.filename == "" and not mime_charset_supported(part.charset):
+            out = out + "\n[charset " + part.charset + " not converted: non-ASCII characters above may be wrong]"
         if part.filename != "":
             out = out + "\n[attachment: " + part.filename + " (" + part.content_type + ")]"
     out
@@ -524,6 +542,8 @@ fn _smtp_code(lines: [text]) -> i64:
     last.substring(0, 3).to_i64() ?? 0
 
 fn _smtp_step(link: MailLink, wire: text, want: i64) -> text:
+    if wire == "":
+        return "smtp command not sent: an address or host name is empty or contains a space, control character or angle bracket"
     if not _send(link, wire):
         return "smtp send failed while writing '" + wire.trim() + "'"
     val reply = _read_reply(link, "", true)
@@ -556,7 +576,7 @@ fn _smtp_starttls_submit(link_in: MailLink, host: text, user: text) -> (MailLink
                     link = MailLink(secure: true, fd: -1, tls: conn, ok: true, error: "")
                     st = smtp_submit_upgraded(st, true, "")
         else:
-            if not _send(link, st.next_command):
+            if st.next_command == "" or not _send(link, st.next_command):
                 return (link, "smtp send failed while writing '" + st.next_command.trim().split(" ")[0] + "'")
             val reply = _read_reply(link, "", true)
             if reply.error != "":

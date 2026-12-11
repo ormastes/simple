@@ -5,7 +5,8 @@
 # canonical std.common.base_encoding owner; RFC 5322 header splitting is the
 # IMAP owner's imap_parse_header_fields (one header parser for the mail stack).
 # Charsets: utf-8 / us-ascii natively, iso-8859-1 by code-point mapping. Any
-# other charset is passed through as UTF-8-lossy text, not transcoded.
+# other charset is passed through as UTF-8-lossy text, not transcoded;
+# mime_charset_supported tells a reader when that happened.
 
 use std.common.base_encoding.base64.{base64_decode_bytes}
 use std.common.base_encoding.utilities.{base_encoding_bytes_to_text, base_encoding_text_to_bytes}
@@ -49,11 +50,15 @@ pub fn mime_qp_decode_bytes(data: text, q_word: bool) -> [u8]:
             out.push(src[i])
             i = i + 1
             continue
-        if i + 2 < n and (src[i + 1] as i64) == 13 and (src[i + 2] as i64) == 10:
-            i = i + 3
+        # Soft line break: "=" [transport-added spaces / tabs] CRLF (§6.7 rule 3).
+        var j = i + 1
+        while j < n and ((src[j] as i64) == 32 or (src[j] as i64) == 9):
+            j = j + 1
+        if j + 1 < n and (src[j] as i64) == 13 and (src[j + 1] as i64) == 10:
+            i = j + 2
             continue
-        if i + 1 < n and (src[i + 1] as i64) == 10:
-            i = i + 2
+        if j < n and (src[j] as i64) == 10:
+            i = j + 1
             continue
         if i + 2 < n:
             val hi = _mime_hex(src[i + 1] as i64)
@@ -65,6 +70,33 @@ pub fn mime_qp_decode_bytes(data: text, q_word: bool) -> [u8]:
         out.push(src[i])
         i = i + 1
     out
+
+# True when mime_charset_text really converts `charset` ("" = us-ascii).
+pub fn mime_charset_supported(charset: text) -> bool:
+    val cs = charset.trim().to_lower()
+    cs == "" or cs == "utf-8" or cs == "utf8" or cs == "us-ascii" or cs == "ascii" or cs == "iso-8859-1" or cs == "latin1"
+
+# Header text as one display line: every control byte (CR, LF, NUL, TAB, ESC,
+# DEL, ...) becomes a space. A decoded encoded-word may carry any byte
+# ("=?utf-8?Q?=0Auid=3D9?="), and a reader that prints it verbatim would show
+# a forged extra line; a header value has no legitimate control characters.
+pub fn mime_header_one_line(value: text) -> text:
+    val bytes = base_encoding_text_to_bytes(value)
+    var dirty = false
+    for raw in bytes:
+        val b = raw as i64
+        if b < 32 or b == 127:
+            dirty = true
+    if not dirty:
+        return value
+    var out: [u8] = []
+    for raw in bytes:
+        val b = raw as i64
+        if b < 32 or b == 127:
+            out.push(32u8)
+        else:
+            out.push(raw)
+    base_encoding_bytes_to_text(out)
 
 # Bytes in `charset` to text.
 pub fn mime_charset_text(data: [u8], charset: text) -> text:
@@ -166,17 +198,61 @@ fn _mime_body_of(entity: text) -> text:
         return entity.substring(lf + 2, total)
     ""
 
-fn _mime_strip_edge_breaks(segment: text) -> text:
-    var s = segment
-    if s.starts_with("\r\n"):
-        s = s.substring(2, s.byte_len())
-    elif s.starts_with("\n"):
-        s = s.substring(1, s.byte_len())
-    if s.ends_with("\r\n"):
-        s = s.substring(0, s.byte_len() - 2)
-    elif s.ends_with("\n"):
-        s = s.substring(0, s.byte_len() - 1)
-    s
+fn _mime_is_blank(rest: text) -> bool:
+    for raw in base_encoding_text_to_bytes(rest):
+        val b = raw as i64
+        if b != 32 and b != 9:
+            return false
+    true
+
+# 0 = not a delimiter, 1 = "--boundary", 2 = closing "--boundary--". `line` is
+# one whole line without its line break; only trailing spaces / tabs may follow
+# the delimiter (RFC 2046 §5.1.1), so "--abcd" is not a delimiter for "ab".
+fn _mime_delimiter_kind(line: text, delimiter: text) -> i64:
+    if not line.starts_with(delimiter):
+        return 0
+    val rest = line.substring(delimiter.byte_len(), line.byte_len())
+    if _mime_is_blank(rest):
+        return 1
+    if rest.starts_with("--") and _mime_is_blank(rest.substring(2, rest.byte_len())):
+        return 2
+    0
+
+# Body parts of a multipart body (RFC 2046 §5.1.1). A delimiter is recognised
+# only as a whole line; the line break before it belongs to the delimiter, not
+# to the part. Text before the first delimiter (preamble) and after the closing
+# one (epilogue) is dropped. A missing closing delimiter ends the last part at
+# the end of the body.
+fn _mime_multipart_segments(body: text, boundary: text) -> [text]:
+    val delimiter = "--" + boundary
+    var segments: [text] = []
+    var current: [text] = []
+    var in_part = false
+    var closed = false
+    for raw_line in body.split("\n"):
+        if closed:
+            continue
+        var line = raw_line
+        if line.ends_with("\r"):
+            line = line.substring(0, line.byte_len() - 1)
+        val kind = _mime_delimiter_kind(line, delimiter)
+        if kind == 0:
+            if in_part:
+                current.push(raw_line)
+            continue
+        if in_part:
+            var segment = current.join("\n")
+            if segment.ends_with("\r"):
+                segment = segment.substring(0, segment.byte_len() - 1)
+            segments.push(segment)
+        current = []
+        in_part = true
+        if kind == 2:
+            in_part = false
+            closed = true
+    if in_part:
+        segments.push(current.join("\n"))
+    segments
 
 fn _mime_leaves(entity: text, depth: i64) -> [MimePart]:
     var out: [MimePart] = []
@@ -188,14 +264,8 @@ fn _mime_leaves(entity: text, depth: i64) -> [MimePart]:
     val media = ctype.split(";")[0].trim().to_lower()
     val boundary = mime_header_param(ctype, "boundary")
     if media.starts_with("multipart/") and boundary != "" and depth < MIME_MAX_DEPTH:
-        var index = 0
-        for segment in body.split("--" + boundary):
-            index = index + 1
-            if index == 1:
-                continue
-            if segment.starts_with("--"):
-                break
-            for leaf in _mime_leaves(_mime_strip_edge_breaks(segment), depth + 1):
+        for segment in _mime_multipart_segments(body, boundary):
+            for leaf in _mime_leaves(segment, depth + 1):
                 out.push(leaf)
         return out
     val charset = mime_header_param(ctype, "charset").to_lower()
@@ -210,16 +280,16 @@ fn _mime_leaves(entity: text, depth: i64) -> [MimePart]:
         decoded = mime_charset_text(mime_qp_decode_bytes(body, false), charset)
     elif charset == "iso-8859-1" or charset == "latin1":
         decoded = mime_charset_text(base_encoding_text_to_bytes(body), charset)
-    out.push(MimePart(content_type: media, charset: charset, filename: mime_decode_header(filename), body: decoded))
+    out.push(MimePart(content_type: mime_header_one_line(media), charset: mime_header_one_line(charset), filename: mime_header_one_line(mime_decode_header(filename)), body: decoded))
     out
 
 # Splits one RFC 5322 message into its decoded leaf parts.
 pub fn mime_parse_message(raw: text) -> MimeMessage:
     MimeMessage(headers: imap_parse_header_fields(raw), parts: _mime_leaves(raw, 0))
 
-# Decoded value of a top-level header ("" when absent).
+# Decoded value of a top-level header as one display line ("" when absent).
 pub fn mime_message_header(msg: MimeMessage, name: text) -> text:
-    mime_decode_header(imap_header_value(msg.headers, name))
+    mime_header_one_line(mime_decode_header(imap_header_value(msg.headers, name)))
 
 # Body of the first non-attachment part of `content_type` ("" when absent).
 pub fn mime_message_text(msg: MimeMessage, content_type: text) -> text:
@@ -231,4 +301,5 @@ pub fn mime_message_text(msg: MimeMessage, content_type: text) -> text:
 
 export MimePart, MimeMessage
 export mime_qp_decode_bytes, mime_qp_decode, mime_charset_text, mime_decode_header, mime_header_param
+export mime_charset_supported, mime_header_one_line
 export mime_parse_message, mime_message_header, mime_message_text

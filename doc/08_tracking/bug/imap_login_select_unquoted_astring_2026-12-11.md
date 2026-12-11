@@ -1,7 +1,8 @@
 # IMAP LOGIN / SELECT / LIST arguments were sent unquoted
 
-Status: verification-pending (fixed on work/wp11-mail-integration-20261211;
-exercised by a native driver generated from the spec, not yet by `bin/simple test`)
+Status: verification-pending (fixed on work/wp11-mail-integration-20261211,
+reopened and extended by the 2026-12-11 review, see "Review follow-up"; the
+follow-up is authored and compile-checked only, not yet run)
 
 ## Problem
 `imap_build_login`, `imap_build_select` and `imap_build_list`
@@ -22,9 +23,9 @@ Callers: `src/app/llm_caret/infra_mail.spl` and `infra_mail_starttls.spl`.
 ## Fix
 `imap_quote_astring` (exported from the `std.nogc_sync_mut.imap` facade): a
 non-empty atom is sent bare, so existing wire text is unchanged; anything else
-is a quoted string with `\` and `"` escaped; CR / LF are dropped because a
-quoted string cannot carry them. `LIST` keeps wildcards bare and passes an
-already quoted argument through.
+is a quoted string with `\` and `"` escaped. (First version: CR / LF were
+dropped and `LIST` passed an already quoted argument through; both were wrong,
+see "Review follow-up".)
 
 Also added, because the workflow had no way to enumerate folders:
 `imap_parse_list_data` / `imap_parse_list_response` (atom, quoted and `{N}`
@@ -40,5 +41,34 @@ literal names, `NIL` delimiter).
 - Non-ASCII in a quoted string needs a literal or `UTF8=ACCEPT`; it is quoted
   as-is, which most servers accept but RFC 3501 does not promise.
 - Mailbox names are not converted to or from modified UTF-7 (§5.1.3).
-- `LOGIN` with a CR/LF-bearing secret now sends the secret without them, so the
-  server answers `NO`; before, the tail became a second command.
+- A value with CR, LF or NUL is refused (no `{n}` literal support), so such a
+  password cannot be used at all.
+
+## Review follow-up (2026-12-11)
+Scope widened from LOGIN / SELECT to every IMAP command argument.
+
+- **LIST injection (P1).** `_imap_list_arg` returned any value that began and
+  ended with `"` unchanged, so `"x"\r\nA2 DELETE "INBOX"` was sent as two
+  commands. The pass-through is removed: LIST arguments use the same quoting as
+  every other astring (`_imap_astring`); only `%` / `*` of an atom-safe
+  argument stay bare. A caller that passed `"\"\""` for the empty reference
+  must now pass `""`.
+- **No silent rewrite (P2).** CR / LF / NUL are no longer removed from an
+  astring (that changed the password). The value is rejected:
+  `imap_quote_astring` and every `imap_build_*` return `""`, and
+  `imap_astring_is_sendable` reports it. Callers: `_imap_command`
+  (`infra_mail.spl`) and the STARTTLS login state machine
+  (`infra_mail_starttls.spl`) turn `""` into an error and send nothing.
+- **FETCH / UID FETCH (P2).** The message set must match the RFC 3501
+  `sequence-set` grammar (`imap_sequence_set_is_valid`); the item list must be
+  one printable-ASCII line with balanced `()` / `[]` and no string syntax
+  (`imap_fetch_items_is_valid`). Otherwise no command is built. `mail_read`'s
+  `uid` argument reaches the server only through this check.
+- `imap_build_command` (generic) rejects an argument with CR / LF / NUL.
+
+Evidence (authored, not yet run): describe "hostile credentials, folder names
+and FETCH arguments" in the spec above.
+
+Not covered: `$` (RFC 5182) and quoted header names in FETCH items are
+refused; the generic `imap_build_command` still trusts the syntax of its
+arguments apart from line breaks.

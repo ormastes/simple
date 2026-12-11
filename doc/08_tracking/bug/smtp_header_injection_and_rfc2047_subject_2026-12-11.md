@@ -1,7 +1,8 @@
 # SMTP: header / command injection through letter fields, and a corrupt RFC 2047 encoder
 
-Status: verification-pending (fixed on work/wp11-mail-integration-20261211;
-exercised by a native driver generated from the spec, not yet by `bin/simple test`)
+Status: verification-pending (fixed on work/wp11-mail-integration-20261211,
+reopened and extended by the 2026-12-11 review, see "Review follow-up"; the
+follow-up is authored and compile-checked only, not yet run)
 
 ## Problems (owner: `src/lib/nogc_sync_mut/smtp`)
 1. `header_subject` / `header_from` / `header_to` / `header_cc` / `header_bcc`
@@ -27,8 +28,8 @@ exercised by a native driver generated from the spec, not yet by `bin/simple tes
   `mime_encode_header_value`, rewritten on the canonical
   `std.common.base_encoding.base64` over UTF-8 bytes, split on character
   boundaries into encoded-words of at most 64 chars joined by folding.
-- `smtp_path_one_line` strips CR, LF, `<`, `>` from MAIL FROM / RCPT TO paths;
-  `mail_send` rejects a `to` with spaces, angle brackets or line breaks.
+- (First version, replaced: see "Review follow-up") `smtp_path_one_line`
+  stripped CR, LF, `<`, `>` from MAIL FROM / RCPT TO paths; `mail_send` rejects a `to` with spaces, angle brackets or line breaks.
 - New `src/lib/nogc_sync_mut/smtp/mime_decode.spl`: `mime_qp_decode`,
   `mime_decode_header`, `mime_header_param`, `mime_parse_message`,
   `mime_message_header`, `mime_message_text`. `infra_mail` uses it in
@@ -57,3 +58,56 @@ unchanged ...", "shows the text of a multipart letter ...".
   line, the text part, attachment names. The live-server system specs
   (`test/03_system/app/llm_caret/`) were not re-run.
 - Charsets other than utf-8 / us-ascii / iso-8859-1 are not transcoded.
+
+## Review follow-up (2026-12-11)
+Scope widened from five header builders to every header builder, the SMTP
+command arguments, the multipart reader and what Caret shows the model.
+
+- **All header builders (P1).** `header_reply_to`, `header_sender`,
+  `header_return_path`, `header_message_id`, `header_date`, `header_custom`
+  (name and value), `header_content_disposition`, `header_content_type` and
+  `header_content_transfer_encoding` were still raw. Every builder now goes
+  through one helper, `header_field(name, value)` (`send.spl`): the name must
+  match the RFC 5322 field-name grammar (else no header is produced) and the
+  value is one line (CR / LF / NUL removed). Attachment file names
+  (`mime.spl` `mime_attachment_build`, `send.spl`
+  `message_build_with_attachment`) use `header_param_quoted`; In-Reply-To /
+  References / Message-ID / Return-Path use `header_msg_id_value`.
+- **SMTP arguments (P2).** MAIL FROM / RCPT TO / VRFY / EHLO / HELO reject an
+  empty argument or one with a space, control byte, `<` or `>`
+  (`smtp_argument_is_valid`, `connect.spl`): the builder returns `""` and
+  `_smtp_step` reports it without sending. `smtp_path_one_line` is deleted.
+  The null reverse-path `MAIL FROM:<>` can no longer be built (no caller).
+- **Bare CR in DATA (P2).** `smtp_dot_stuff` normalises a lone CR as well as a
+  lone LF to CRLF before dot-stuffing.
+- **Multipart split (P1).** `mime_decode.spl` split the body on the substring
+  `--boundary`, so `--ab` inside text, or an inner boundary `abcd`, split an
+  outer `ab`. `_mime_multipart_segments` now recognises a delimiter only as a
+  whole line (`--boundary` + optional spaces / tabs, or `--boundary--`), gives
+  the preceding line break to the delimiter, and drops preamble and epilogue.
+- **Forged lines in Caret output (P2, security).** A decoded encoded-word can
+  hold CR / LF (`=?utf-8?Q?=0Auid=3D9...?=`), which forged a `uid=` row in
+  `mail_list` and a header line in `mail_read`. `mime_header_one_line` turns
+  every control byte into a space after decoding; `mime_message_header`,
+  attachment names and `mail_list_row` apply it. `mail_read` shows Cc,
+  Reply-To and Message-ID again.
+- Also: a quoted-printable soft break tolerates trailing spaces / tabs;
+  `mail_read` adds a `[charset ... not converted ...]` line for a text part in
+  a charset other than utf-8 / us-ascii / iso-8859-1.
+
+Evidence (authored, not yet run): the spec's "builds no SMTP command ...",
+"keeps a lone carriage return ...", "keeps every header builder to one header
+line ...", and describe "a letter cannot misrepresent itself".
+
+Not covered:
+- `message_build_reply`, `message_build_with_attachment` and
+  `mime_attachment_build` are not executed by the spec; it checks the helpers
+  they call (`header_custom` + `header_msg_id_value`, `header_param_quoted`).
+- The spec is an in-process protocol fixture (plain functions, no sockets).
+  Transport, timeouts and Caret's `_imap_command` / `_smtp_step` drivers are
+  not covered by it; a real mail fixture workflow over a socket is open work.
+- Header values other than Subject are not RFC 2047-encoded; a non-ASCII
+  attachment name is sent as raw UTF-8 in a quoted string (no RFC 2231).
+- C1 controls and U+2028 / U+2029 are not flattened by `mime_header_one_line`.
+- The non-owner copies in `src/lib/{gc_sync_mut,gc_async_mut,nogc_async_mut}/smtp/`
+  remain unfixed.
