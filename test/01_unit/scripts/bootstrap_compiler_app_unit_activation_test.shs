@@ -31,4 +31,22 @@ expected=$(printf '%s\n' lib-units-activate=present:1:1 compiler-app-units-activ
 SIMPLE_COMPILER_APP_UNITS_ACTIVATE=
 [ "$(identity)" = "$std" ] || fail 'empty compiler/app selector changed std-only cache'
 if launch printenv SIMPLE_COMPILER_APP_UNITS_ACTIVATE; then fail 'disabled selector reached the worker'; fi
+# Stage 4 has a hosted runtime identity rather than the Phase C target binding.
+# Drive its real matrix selection block on the same runtime for all three modes.
+block=$(mktemp)
+trap 'rm -f "$block"' EXIT
+awk '/^     tool_input_identity=\$runtime_cache_identity$/ {capture=1} /^     # Only this canonical verifier/ {exit} capture {print}' "$repo/scripts/bootstrap/bootstrap-phase-verification.shs" > "$block"
+[ -s "$block" ] || fail 'missing Stage 4 matrix identity owner'
+phase=stage4 runtime_cache_identity=hosted-runtime
+SIMPLE_LIB_UNITS_ACTIVATE= SIMPLE_COMPILER_APP_UNITS_ACTIVATE=
+. "$block"
+[ "$tool_input_identity" = "$runtime_cache_identity" ] || fail 'legacy Stage 4 runtime identity changed'
+SIMPLE_LIB_UNITS_ACTIVATE=1
+. "$block"
+stage4_std=$tool_input_identity
+SIMPLE_COMPILER_APP_UNITS_ACTIVATE=1
+. "$block"
+[ "$tool_input_identity" != "$stage4_std" ] && [ "$stage4_std" != "$runtime_cache_identity" ] || fail 'Stage 4 matrix tool caches collide'
+actual=$(bootstrap_cache_release_options_v1 inherited '' absent)
+printf '%s\n' "$actual" | grep -Fxq 'compiler-app-units-activate=present:1:1' || fail 'Stage 4 inherited cache lost combined activation'
 echo 'PASS: compiler/app activation distinguishes every supported bootstrap tool and native cache mode'
