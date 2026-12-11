@@ -22,6 +22,15 @@ use os.kernel.loader.executable_admission_pipeline.{
     executable_loader_authority_owner_initialize,
     executable_loader_commit, executable_loader_retrieve_once
 }
+use os.kernel.loader.executable_manifest_signature_verifier.{
+    ExecutableManifestTrustedSignerV1,
+    executable_manifest_trust_owner_initialize
+}
+use std.common.structural.execution.simple_artifact_manifest_v1_codec.{
+    encode_simple_artifact_manifest_v1_signing_bytes
+}
+use std.common.crypto.ed25519.{pure_ed25519_sign_from_seed_v1}
+use std.common.crypto.sha256.{sha256_u8_hex}
 use os.kernel.loader.executable_authority_registry.{
     ExecutableAuthorityErrorV1,
     ExecutableAuthorityRegistryV1, ExecutableAuthorityTokenV1,
@@ -67,6 +76,43 @@ fn valid_manifest() -> SimpleArtifactManifest:
     val skeleton = manifest_for_kind(manifest_kind_elf())
     val entered = manifest_with_entrypoint(skeleton, "main")
     manifest_with_signature(entered, "signature-1", [digest_b()])
+
+struct SignedManifestFixture:
+    manifest: SimpleArtifactManifest
+    trust_root_hash: text
+
+fn _fixture_hex(bytes: [u8]) -> text:
+    val digits = "0123456789abcdef"
+    var out = ""
+    for b in bytes:
+        val v = b as i64
+        out = out + digits.substring(v / 16, v / 16 + 1) + digits.substring(v % 16, v % 16 + 1)
+    out
+
+fn signed_manifest_fixture() -> SignedManifestFixture:
+    # A real Ed25519 envelope over the canonical signing bytes, with its public
+    # key installed as the loader trust root: the only way past the verifier.
+    var seed: [u8] = []
+    var i: i64 = 0
+    while i < 32:
+        seed = seed.push((i + 1).to_u8())
+        i = i + 1
+    val unsigned = valid_manifest()
+    val signing = encode_simple_artifact_manifest_v1_signing_bytes(unsigned, digest_a())
+    if not signing.ok:
+        fail("fixture signing bytes rejected")
+    val signed = pure_ed25519_sign_from_seed_v1(seed, signing.bytes)
+    val installed = executable_manifest_trust_owner_initialize([
+        ExecutableManifestTrustedSignerV1(
+            key_id: "pipeline-test", public_key: signed.public_key)
+    ])
+    if installed.is_err():
+        fail("fixture trust root install failed")
+    SignedManifestFixture(
+        manifest: manifest_with_signature(
+            unsigned, "ed25519:pipeline-test:" + _fixture_hex(signed.signature),
+            [digest_b()]),
+        trust_root_hash: sha256_u8_hex(signed.public_key))
 
 fn admission_for_binding(binding: ExecuteOpenBinding) -> ExecutableAdmissionV1:
     ExecutableAdmissionV1(
@@ -168,7 +214,7 @@ fn authority_owner(slot_limit: i64, nonce_seed: u64) -> ExecutableAuthorityRegis
     result.unwrap()
 
 describe "authenticated filesystem executable admission pipeline":
-    it "fails closed after structural checks when cryptographic verification is unavailable":
+    it "rejects a caller-asserted signature without a valid signed envelope":
         var table = table_with_program()
         val binding = open_program(table)
         val result = executable_loader_admit_open_binding(
@@ -176,7 +222,7 @@ describe "authenticated filesystem executable admission pipeline":
         match result:
             case Err(error):
                 expect(error).to_equal(
-                    ExecutableLoaderAdmissionErrorV1.CryptographicVerifierUnavailable)
+                    ExecutableLoaderAdmissionErrorV1.SignatureInvalid)
             case Ok(_): fail("caller-provided verification booleans minted authority")
         unmount_root(table)
 
@@ -235,12 +281,16 @@ describe "authenticated filesystem executable admission pipeline":
 
     it "rejects W^X ranges, stale bindings, and identity substitution":
         var range_table = table_with_program()
+        val signed = signed_manifest_fixture()
         var range_inputs = valid_inputs()
+        range_inputs.manifest = signed.manifest
+        range_inputs.trust_root_hash = signed.trust_root_hash
         range_inputs.verified_load_ranges = [wx_range()]
         val range_binding = open_program(range_table)
+        var range_admission = admission_for_binding(range_binding)
+        range_admission.trust_root_hash = signed.trust_root_hash
         match executable_loader_admit_open_binding(
-            range_table, range_binding, range_inputs,
-            admission_for_binding(range_binding)
+            range_table, range_binding, range_inputs, range_admission
         ):
             case Err(error):
                 expect(error).to_equal(ExecutableLoaderAdmissionErrorV1.RangeInvalid)
