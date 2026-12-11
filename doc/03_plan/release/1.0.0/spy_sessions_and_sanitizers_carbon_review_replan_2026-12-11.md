@@ -113,9 +113,9 @@ Also open, found by the same review:
 - `mir_interpreter.spl` passes an empty module name to
   `spy_interp_fn_selected_v1`, so the never-checked-module and `module_filter`
   guards cannot fire, and `set_spy_plan_v1` has no production caller.
-- `highly_dynloadable_session_v1` has no importer; `spy_broker_endpoint_v1`,
-  `sanitize_attrs_v1`, `checked_native_pilot_v1`, `spy_variant_switch_v1` and
-  `lsan_reachability_v1` are imported only by specs and probes.
+- `spy_broker_endpoint_v1`, `sanitize_attrs_v1`, `checked_native_pilot_v1`,
+  `spy_variant_switch_v1` and `lsan_reachability_v1` are imported only by specs
+  and probes. (`highly_dynloadable_session_v1` had no importer and was removed.)
 
 ## Qualification Evidence
 
