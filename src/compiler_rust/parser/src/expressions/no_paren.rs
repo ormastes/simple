@@ -1,4 +1,4 @@
-use crate::ast::{Argument, AssignOp, AssignmentStmt, BinOp, Expr, Node};
+use crate::ast::{Argument, AssignOp, AssignmentStmt, BinOp, Expr, LetStmt, Mutability, Node, Pattern, StorageClass};
 use crate::error::ParseError;
 use crate::parser_impl::core::{Parser, ParserMode};
 use crate::token::TokenKind;
@@ -22,6 +22,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_expression_or_assignment(&mut self) -> Result<Node, ParseError> {
+        let stmt_span = self.current.span;
         let expr = self.parse_expression()?;
         let expr = self.normalize_bare_expect_comparison(expr);
 
@@ -152,6 +153,32 @@ impl<'a> Parser<'a> {
             // Check for infix keywords (to, not_to) and convert to method calls
             // e.g., `expect 5 to eq 5` → `expect(5).to(eq(5))`
             let expr = self.parse_infix_keywords(expr)?;
+
+            // Statement-level `discard <expr>` / `discard(<expr>)` evaluates the
+            // expression once for its effects and drops its value, exactly like
+            // `_ = <expr>`. Expression-position calls (`val y = discard(x)`) and
+            // assignments/indexing (`discard = 1`, `discard.f()`) keep their
+            // ordinary identifier meaning.
+            if let Expr::Call { callee, args } = &expr {
+                if matches!(callee.as_ref(), Expr::Identifier(name) if name == "discard") {
+                    if args.len() != 1 || args[0].name.is_some() {
+                        return Err(ParseError::syntax_error_with_span(
+                            "discard expects exactly one expression",
+                            stmt_span,
+                        ));
+                    }
+                    return Ok(Node::Let(LetStmt {
+                        span: crate::token::Span::new(stmt_span.start, self.previous.span.end, stmt_span.line, stmt_span.column),
+                        pattern: Pattern::Wildcard,
+                        ty: None,
+                        value: Some(args[0].value.clone()),
+                        mutability: Mutability::Immutable,
+                        storage_class: StorageClass::Auto,
+                        is_ghost: false,
+                        is_suspend: false,
+                    }));
+                }
+            }
 
             Ok(Node::Expression(expr))
         }

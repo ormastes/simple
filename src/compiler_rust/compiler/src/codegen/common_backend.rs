@@ -822,6 +822,7 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_enum_new"
             | "rt_enum_new_none"
             | "rt_enum_register_name"
+            | "rt_enum_register_raw_f64_payload"
             | "rt_enum_discriminant"
             | "rt_enum_id"
             | "rt_enum_payload"

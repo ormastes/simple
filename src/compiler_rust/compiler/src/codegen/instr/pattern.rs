@@ -220,7 +220,11 @@ fn emit_enum_name_registration<M: Module>(
     enum_id: cranelift_codegen::ir::Value,
     disc_val: cranelift_codegen::ir::Value,
 ) {
-    let tail = enum_name.rsplit(['.', ':']).next().unwrap_or(enum_name);
+    let unflattened = enum_name
+        .rsplit_once("__")
+        .filter(|(prefix, _)| prefix.starts_with("__spl_flat_"))
+        .map_or(enum_name, |(_, tail)| tail);
+    let tail = unflattened.rsplit(['.', ':']).next().unwrap_or(unflattened);
     let Some((variant, payload)) = ctx
         .enum_defs
         .get(enum_name)
@@ -231,7 +235,11 @@ fn emit_enum_name_registration<M: Module>(
         return;
     };
     let display = format!("{tail}::{variant}");
-    let arity = payload.map_or(0, |fields| fields.len() as i64);
+    let arity = payload.as_ref().map_or(0, |fields| fields.len() as i64);
+    let raw_f64 = payload.as_ref().is_some_and(|fields| {
+        fields.len() == 1
+            && matches!(&fields[0], simple_parser::Type::Simple(name) if matches!(name.as_str(), "f64" | "float" | "Float"))
+    });
     let Ok((ptr, len)) = create_string_constant(ctx, builder, &display) else {
         return;
     };
@@ -239,4 +247,9 @@ fn emit_enum_name_registration<M: Module>(
     let func_id = super::helpers::resolve_runtime_func(ctx, "rt_enum_register_name");
     let func_ref = ctx.module.declare_func_in_func(func_id, builder.func);
     let _ = super::helpers::adapted_call(builder, func_ref, &[enum_id, disc_val, ptr, len, arity_val]);
+    if raw_f64 {
+        let raw_fn = super::helpers::resolve_runtime_func(ctx, "rt_enum_register_raw_f64_payload");
+        let raw_ref = ctx.module.declare_func_in_func(raw_fn, builder.func);
+        let _ = super::helpers::adapted_call(builder, raw_ref, &[enum_id, disc_val]);
+    }
 }

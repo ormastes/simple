@@ -653,3 +653,54 @@ fn positional_struct_subpattern_still_binds_struct_fields() {
         "positional struct subpattern Pt6953(a, c) must still bind via FieldAccess: {body_dbg}"
     );
 }
+
+#[test]
+fn aliased_cross_module_enum_patterns_test_canonical_enum_ids() {
+    let types = "pub enum Literal:\n    Float(f64)\n    Int(i64)\n\n\
+                 pub enum Pattern:\n    Literal(Literal)\n    Wild\n\n\
+                 pub fn make() -> Result<Pattern, text>:\n    Ok(Pattern.Literal(Literal.Float(2.5)))\n";
+    let entry = "use types.{Pattern as IPattern, Literal as ILiteral, make}\n\n\
+                 fn check() -> f64:\n    match make():\n        case Ok(IPattern.Literal(ILiteral.Float(x))): x\n        case _: -1.0\n";
+    let (hir, mir) = lower_entry(&[("types.spl", types)], entry);
+    let enum_name = |suffix: &str| {
+        hir.types
+            .iter()
+            .find_map(|(_, ty)| match ty {
+                crate::hir::HirType::Enum { name, .. }
+                    if name == suffix || name.ends_with(&format!("__{suffix}")) || name.ends_with(&format!(".{suffix}")) =>
+                {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{suffix} enum registered"))
+    };
+    let pattern_name = enum_name("Pattern");
+    let literal_name = enum_name("Literal");
+    let function = mir.functions.iter().find(|f| f.name == "check").expect("check lowered");
+    let mut consts = std::collections::HashMap::new();
+    let mut checked_ids = Vec::new();
+    for block in &function.blocks {
+        for inst in &block.instructions {
+            match inst {
+                crate::mir::MirInst::ConstInt { dest, value } => {
+                    consts.insert(*dest, *value);
+                }
+                crate::mir::MirInst::Call { target, args, .. } if target.name() == "rt_enum_check_variant" => {
+                    checked_ids.push(*consts.get(&args[1]).expect("enum id operand must be a ConstInt"));
+                }
+                _ => {}
+            }
+        }
+    }
+    let pattern_id = i64::from(crate::codegen::shared::enum_runtime_type_id(&pattern_name));
+    let literal_id = i64::from(crate::codegen::shared::enum_runtime_type_id(&literal_name));
+    assert!(
+        checked_ids.contains(&pattern_id),
+        "Ok(IPattern.Literal(...)) must test canonical Pattern id {pattern_id}, got {checked_ids:?}"
+    );
+    assert!(
+        checked_ids.contains(&literal_id),
+        "nested ILiteral.Float must test canonical Literal id {literal_id}, got {checked_ids:?}"
+    );
+}

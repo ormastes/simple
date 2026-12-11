@@ -918,7 +918,11 @@ fn heap_value_to_display_string(v: RuntimeValue) -> String {
             if arity == 0 {
                 name.to_string()
             } else if arity == 1 {
-                format!("{name}({})", value_to_display_string(payload))
+                if crate::value::objects::enum_payload_is_raw_f64(enum_id, discriminant) {
+                    format!("{name}({})", format_float_display(f64::from_bits(payload.to_raw())))
+                } else {
+                    format!("{name}({})", value_to_display_string(payload))
+                }
             } else {
                 let len = crate::value::collections::rt_array_len(payload).max(0);
                 let parts: Vec<String> = (0..len)
@@ -1272,6 +1276,20 @@ mod tests {
         // Unregistered ids keep the address fallback.
         let unknown = rt_enum_new(910_002, 0, RuntimeValue::NIL);
         assert!(value_to_display_string(unknown).starts_with("<enum@"));
+    }
+
+    #[test]
+    fn enum_raw_f64_payload_displays_losslessly() {
+        use crate::value::objects::{register_enum_display_name, rt_enum_new, rt_enum_register_raw_f64_payload};
+        register_enum_display_name(910_003, 0, "Shape", "Circle", 1);
+        register_enum_display_name(910_003, 1, "Shape", "Count", 1);
+        rt_enum_register_raw_f64_payload(910_003, 0);
+        let circle = rt_enum_new(910_003, 0, RuntimeValue::from_raw(1.5f64.to_bits()));
+        assert_eq!(value_to_display_string(circle), "Shape::Circle(1.5)");
+        let precise = rt_enum_new(910_003, 0, RuntimeValue::from_raw(0.1f64.to_bits()));
+        assert_eq!(value_to_display_string(precise), "Shape::Circle(0.1)");
+        let count = rt_enum_new(910_003, 1, RuntimeValue::from_int(42));
+        assert_eq!(value_to_display_string(count), "Shape::Count(42)");
     }
 
     extern "C" fn render_shape_for_test(handle: i64) -> i64 {

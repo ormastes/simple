@@ -47,6 +47,20 @@ impl<'a> MirLowerer<'a> {
         owned.unwrap_or_else(|| crate::hir::name_only_variant_discriminant("mir enum constructor", variant_name)) as u32
     }
 
+    pub(super) fn canonical_enum_runtime_name(&self, enum_name: &str) -> String {
+        if matches!(enum_name, "Result" | "Option") {
+            return enum_name.to_string();
+        }
+        if let Some(registry) = self.type_registry {
+            if let Some(type_id) = registry.lookup(enum_name) {
+                if let Some(HirType::Enum { name, .. }) = registry.get(type_id) {
+                    return name.clone();
+                }
+            }
+        }
+        enum_name.to_string()
+    }
+
     pub(super) fn enum_declares_variant(
         &self,
         enum_name: &str,
@@ -1246,12 +1260,13 @@ impl<'a> MirLowerer<'a> {
                         }
                         array_reg
                     };
+                    let runtime_enum_name = self.canonical_enum_runtime_name(enum_name);
                     return self.with_func(|func, current_block| {
                         let dest = func.new_vreg();
                         let block = func.block_mut(current_block).unwrap();
                         block.instructions.push(MirInst::EnumWith {
                             dest,
-                            enum_name: enum_name.to_string(),
+                            enum_name: runtime_enum_name,
                             variant_name: variant_name.to_string(),
                             discriminant,
                             payload: payload_reg,
@@ -1261,12 +1276,13 @@ impl<'a> MirLowerer<'a> {
                 }
                 if is_enum && !is_declared_static_fn {
                     let discriminant = self.owned_variant_discriminant(enum_name, variant_name, callee.ty);
+                    let runtime_enum_name = self.canonical_enum_runtime_name(enum_name);
                     return self.with_func(|func, current_block| {
                         let dest = func.new_vreg();
                         let block = func.block_mut(current_block).unwrap();
                         block.instructions.push(MirInst::EnumUnit {
                             dest,
-                            enum_name: enum_name.to_string(),
+                            enum_name: runtime_enum_name,
                             variant_name: variant_name.to_string(),
                             discriminant,
                         });

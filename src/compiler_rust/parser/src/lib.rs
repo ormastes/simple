@@ -59,6 +59,8 @@ mod unsafe_inline_body_test;
 mod coalesce_diverging_fallback_test;
 #[cfg(test)]
 mod multiline_condition_self_body_test;
+#[cfg(test)]
+mod discard_statement_test;
 mod rejoined_continuation_test;
 mod trailing_operator_single_line_body_test;
 mod statement_terminator_test;

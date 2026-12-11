@@ -1981,7 +1981,11 @@ fn enum_display_names() -> &'static dashmap::DashMap<(u32, u32), (std::sync::Arc
 /// Record the display name of one enum variant. `arity` is the payload element
 /// count: 0 = unit, 1 = single value, n > 1 = payload boxed as an array.
 pub fn register_enum_display_name(enum_id: u32, discriminant: u32, enum_name: &str, variant: &str, arity: u32) {
-    let simple = enum_name.rsplit(['.', ':']).next().unwrap_or(enum_name);
+    let unflattened = enum_name
+        .rsplit_once("__")
+        .filter(|(prefix, _)| prefix.starts_with("__spl_flat_"))
+        .map_or(enum_name, |(_, tail)| tail);
+    let simple = unflattened.rsplit(['.', ':']).next().unwrap_or(unflattened);
     enum_display_names()
         .entry((enum_id, discriminant))
         .or_insert_with(|| (std::sync::Arc::from(format!("{simple}::{variant}")), arity));
@@ -1990,4 +1994,22 @@ pub fn register_enum_display_name(enum_id: u32, discriminant: u32, enum_name: &s
 /// Look up a registered variant: `(Enum::Variant, payload arity)`.
 pub fn enum_display_name(enum_id: u32, discriminant: u32) -> Option<(std::sync::Arc<str>, u32)> {
     enum_display_names().get(&(enum_id, discriminant)).map(|e| e.value().clone())
+}
+
+/// Non-generic single-`f64` variants store verbatim IEEE-754 bits in the
+/// enum payload word (see `lowering_expr_builtin.rs` `rt_enum_payload`).
+/// Generic enums share one `enum_id` across instantiations, so they are never
+/// marked here (`Box<f64>` and `Box<i64>` would collide).
+fn raw_f64_enum_payloads() -> &'static dashmap::DashSet<(u32, u32)> {
+    static RAW: std::sync::OnceLock<dashmap::DashSet<(u32, u32)>> = std::sync::OnceLock::new();
+    RAW.get_or_init(dashmap::DashSet::new)
+}
+
+#[no_mangle]
+pub extern "C" fn rt_enum_register_raw_f64_payload(enum_id: u32, discriminant: u32) {
+    raw_f64_enum_payloads().insert((enum_id, discriminant));
+}
+
+pub fn enum_payload_is_raw_f64(enum_id: u32, discriminant: u32) -> bool {
+    raw_f64_enum_payloads().contains(&(enum_id, discriminant))
 }
