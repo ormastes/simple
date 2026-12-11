@@ -82,6 +82,7 @@ var _priv_import_baseline_next: [i64] = []
 var _priv_import_baseline_scope_id: i64 = 0
 var _priv_import_baseline_session_id: u32 = 0u32
 val PRIV_IMPORT_BASELINE_REL = "scripts/check/private_import_baseline.txt"
+val AGGREGATE_CTOR_BASELINE_REL = "scripts/check/aggregate_ctor_baseline.txt"
 val PRIV_IMPORT_BASELINE_MASK: i64 = 32767
 
 var _priv_import_repo_root: text = ""
@@ -335,6 +336,21 @@ fn private_import_baseline_load(root: text):
         local_next = local_next.push(local_buckets[bucket])
         local_buckets[bucket] = local_keys.len()
         local_keys = local_keys.push(line)
+    # Aggregate-constructor baseline (`file|Type` rows) shares the table under
+    # `file|ctor:Type` keys; a fn name cannot contain `:`, so the two never collide.
+    val ctor_content = file_read_nullable(local_root + "/" + AGGREGATE_CTOR_BASELINE_REL) ?? ""
+    for raw_ctor_line in ctor_content.split("\n"):
+        val ctor_line = raw_ctor_line.trim()
+        val ctor_parts = ctor_line.split("|")
+        if ctor_parts.len() != 2:
+            continue
+        val ctor_file = ctor_parts[0]
+        val ctor_type = ctor_parts[1]
+        val ctor_key = "{ctor_file}|ctor:{ctor_type}"
+        val ctor_bucket = hash_text(ctor_key) & PRIV_IMPORT_BASELINE_MASK
+        local_next = local_next.push(local_buckets[ctor_bucket])
+        local_buckets[ctor_bucket] = local_keys.len()
+        local_keys = local_keys.push(ctor_key)
     var new_scope_id: i64 = 0
     var new_sess_id: u32 = 0u32
     if sess_active:
@@ -366,6 +382,12 @@ fn private_import_baseline_load(root: text):
     _priv_import_baseline_next = local_next
     _priv_import_baseline_scope_id = new_scope_id
     _priv_import_baseline_session_id = new_sess_id
+
+fn aggregate_ctor_is_baselined(module_path: text, type_name: text) -> bool:
+    """`file|Type` is frozen in scripts/check/aggregate_ctor_baseline.txt at the
+    repository root that contains `module_path` (legacy-open aggregate
+    constructor). Same root rule as `private_import_is_baselined`."""
+    private_import_is_baselined(module_path, "ctor:" + type_name)
 
 fn private_import_is_baselined(module_path: text, name: text) -> bool:
     """`rel|name` is frozen in the baseline at the repository root that

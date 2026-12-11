@@ -156,7 +156,10 @@ pub(crate) fn resolve_binding_instance(
             })?;
             let around = collect_runtime_init_advices(impl_type, class_def, &aop_config);
             if around.is_empty() {
-                instantiate_class(impl_type, &[], env, functions, classes, enums, impl_methods)?
+                {
+                    let _internal = crate::interpreter::interpreter_module::AggregateCtorGateSuspend::enter();
+                    instantiate_class(impl_type, &[], env, functions, classes, enums, impl_methods)?
+                }
             } else {
                 let ctx = Arc::new(ProceedContext {
                     env: Arc::new(env.clone()),
@@ -168,7 +171,10 @@ pub(crate) fn resolve_binding_instance(
                 invoke_runtime_around_chain(Arc::new(around), 0, impl_type, ctx)?
             }
         } else {
-            instantiate_class(impl_type, &[], env, functions, classes, enums, impl_methods)?
+            {
+                let _internal = crate::interpreter::interpreter_module::AggregateCtorGateSuspend::enter();
+                instantiate_class(impl_type, &[], env, functions, classes, enums, impl_methods)?
+            }
         }
     } else {
         let ctx = ErrorContext::new()

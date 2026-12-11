@@ -35,6 +35,8 @@ pub(crate) use module_loader::{
     ClosureOriginGuard,
 };
 pub use module_loader::{FRIEND_SYMBOL_VISIBILITY_HINT, PRIVATE_FN_VISIBILITY_HINT};
+pub use module_loader::{aggregate_ctor_visibility_message, AGGREGATE_CTOR_VISIBILITY_TAIL};
+pub(crate) use module_loader::{aggregate_ctor_denied, gate_aggregate_ctor, AggregateCtorGateSuspend};
 pub use module_merger::merge_module_definitions;
 pub(crate) use lazy_imports::{
     capture_lazy_imports, clear_lazy_imports, force_lazy_import_bound_here, force_lazy_import_for, install_lazy_imports,

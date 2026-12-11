@@ -414,6 +414,7 @@ impl Lowerer {
         spread: Option<&Expr>,
         ctx: &mut FunctionContext,
     ) -> LowerResult<(Vec<HirExpr>, Option<SpreadBinding>)> {
+        self.check_aggregate_ctor_visible(name, struct_ty)?;
         // `from_registry` records whether `declared` came from the LOCAL type
         // registry (authoritative for this struct) or from the cross-module
         // `global_struct_defs` BARE-NAME fallback. The fallback keys on the

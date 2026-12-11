@@ -153,6 +153,7 @@ pub(super) fn eval_collection_expr(
             // literal doesn't mention them, so later `.field` access fails with
             // "class has no field named X" instead of yielding nil.
             if let Some(class_def) = classes.get(&class_name).cloned() {
+                crate::interpreter::interpreter_module::gate_aggregate_ctor(&class_name, &class_def)?;
                 for field in &class_def.fields {
                     let val = if let Some(default_expr) = &field.default {
                         evaluate_expr(default_expr, env, functions, classes, enums, impl_methods)?

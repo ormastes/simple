@@ -1,0 +1,131 @@
+# Purpose and audience: executable evidence for compiler and security
+# reviewers that aggregate-constructor visibility is enforced by DEFAULT in
+# HIR lowering (no SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY switch), that the
+# frozen baseline keeps legacy pairs open, and that the Windows
+# primary-connection admission capability cannot be forged by another module.
+# @req REQ-MDSOC-MEMBER-VIS-001
+# requirements: doc/02_requirements/compiler/mdsoc_matrix_visibility_requirements.md
+# bug: doc/08_tracking/bug/member_visibility_enforcement_not_wired_into_hir_2026-10-26.md
+
+use std.spec
+use std.spec.step
+use compiler.common.config.Logger
+use compiler.common.driver_core_types.SourceFile
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.frontend.parser_types.ParserModule
+use compiler.hir.hir_lowering.types.hirlowering_for_module
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName, module_surfaces_from_modules}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable}
+
+val ADMISSION_PATH = "src/lib/nogc_sync_mut/io/windows_primary_connection_admission_v2.spl"
+val ADMISSION_MODULE = "lib.nogc_sync_mut.io.windows_primary_connection_admission_v2"
+
+fn default_lowering_errors(
+    provider_name: text,
+    provider_path: text,
+    provider_source: text,
+    consumer_name: text,
+    consumer_path: text,
+    consumer_source: text
+) -> [text]:
+    # Never touches `enforce_member_visibility`: this is the default lane.
+    val log = Logger(level: 0)
+    val provider = parse_full_frontend(
+        provider_source, provider_path, provider_name, log)
+    val consumer = parse_full_frontend(
+        consumer_source, consumer_path, consumer_name, log)
+    var modules: Dict<text, ParserModule> = {}
+    modules[provider_name] = provider
+    val surfaces_result = module_surfaces_from_modules(modules, [
+        SourceFile(path: provider_path, content: provider_source, module_name: provider_name)
+    ])
+    if surfaces_result.is_err():
+        return ["surface error: " + surfaces_result.unwrap_err()]
+    val surfaces: ModuleSurfacesByName = surfaces_result.unwrap()
+    var lowering = hirlowering_for_module(consumer_path, surfaces)
+    lowering.lower_module(consumer)
+    lowering.diagnostic_messages
+
+fn has_message(messages: [text], wanted: text) -> bool:
+    for message in messages:
+        if message.contains(wanted):
+            return true
+    false
+
+fn forge_admission_errors(consumer_name: text, consumer_path: text) -> [text]:
+    val admission_source = file_read_nullable(ADMISSION_PATH) ?? ""
+    if admission_source == "":
+        return ["fixture error: cannot read " + ADMISSION_PATH]
+    val forge = "use " + ADMISSION_MODULE + ".\{WindowsPrimaryConnectionVerifiedV2, WindowsPrimaryConnectionWindowV2\}\nfn forge_window() -> WindowsPrimaryConnectionWindowV2:\n    WindowsPrimaryConnectionWindowV2(started_nanos: 0, deadline_nanos: 1)\nfn forge_verified(v: WindowsPrimaryConnectionVerifiedV2) -> WindowsPrimaryConnectionVerifiedV2:\n    WindowsPrimaryConnectionVerifiedV2(deployment: v.deployment, journal: v.journal, record: v.record, receipt: v.receipt)"
+    default_lowering_errors(
+        ADMISSION_MODULE, ADMISSION_PATH, admission_source,
+        consumer_name, consumer_path, forge)
+
+describe "aggregate constructor visibility is enforced by default":
+    it "rejects construction of private state from another module without any switch":
+        step("given a struct with a private field when another module constructs it then lowering rejects it")
+        val errors = default_lowering_errors(
+            "vault.provider", "src/vault/provider.spl",
+            "pub struct Vault:\n    secret: i64",
+            "client.consumer", "src/client/consumer.spl",
+            "use vault.provider.\{Vault\}\nfn forge() -> Vault:\n    Vault(secret: 7)")
+        expect(has_message(errors, "aggregate constructor `Vault` is not visible from this module")).to_be(true)
+
+    it "rejects construction through an import alias":
+        step("given an aliased import when the alias constructs the type then lowering rejects it")
+        val errors = default_lowering_errors(
+            "vault.provider", "src/vault/provider.spl",
+            "pub struct Vault:\n    secret: i64",
+            "client.consumer", "src/client/consumer.spl",
+            "use vault.provider.\{Vault as AliasVault\}\nfn forge() -> AliasVault:\n    AliasVault(secret: 7)")
+        expect(has_message(errors, "aggregate constructor `AliasVault` is not visible from this module")).to_be(true)
+
+    it "allows construction when every field is public":
+        step("given an all-pub struct when another module constructs it then no diagnostic is emitted")
+        val errors = default_lowering_errors(
+            "vault.provider", "src/vault/provider.spl",
+            "pub struct Open:\n    pub value: i64",
+            "client.consumer", "src/client/consumer.spl",
+            "use vault.provider.\{Open\}\nfn make() -> Open:\n    Open(value: 7)")
+        expect(has_message(errors, "is not visible")).to_be(false)
+
+    it "allows a test file to construct private state":
+        step("given a consumer under test/ when it constructs private state then no diagnostic is emitted")
+        val errors = default_lowering_errors(
+            "vault.provider", "src/vault/provider.spl",
+            "pub struct Vault:\n    secret: i64",
+            "client.vault_spec", "test/01_unit/client/vault_spec.spl",
+            "use vault.provider.\{Vault\}\nfn build() -> Vault:\n    Vault(secret: 7)")
+        expect(has_message(errors, "is not visible")).to_be(false)
+
+    it "keeps private field reads opt-in":
+        step("given a private imported field when the field switch is off then the read is not diagnosed")
+        val errors = default_lowering_errors(
+            "vault.provider", "src/vault/provider.spl",
+            "pub struct Vault:\n    secret: i64",
+            "client.consumer", "src/client/consumer.spl",
+            "use vault.provider.\{Vault\}\nfn steal(v: Vault) -> i64:\n    v.secret")
+        expect(has_message(errors, "is not visible")).to_be(false)
+
+describe "the Windows primary-connection admission capability cannot be forged":
+    it "rejects a non-friend src module constructing the admission classes":
+        step("given the real admission module when an app module constructs its capability classes then both are rejected")
+        val errors = forge_admission_errors("app.forge.main", "src/app/forge/main.spl")
+        expect(has_message(errors, "fixture error")).to_be(false)
+        expect(has_message(errors, "surface error")).to_be(false)
+        expect(has_message(errors, "aggregate constructor `WindowsPrimaryConnectionWindowV2` is not visible from this module")).to_be(true)
+        expect(has_message(errors, "aggregate constructor `WindowsPrimaryConnectionVerifiedV2` is not visible from this module")).to_be(true)
+
+    it "rejects a sibling module in the same directory":
+        step("given a sibling of the admission module when it constructs the capability then it is rejected")
+        val errors = forge_admission_errors(
+            "lib.nogc_sync_mut.io.forge_sibling", "src/lib/nogc_sync_mut/io/forge_sibling.spl")
+        expect(has_message(errors, "aggregate constructor `WindowsPrimaryConnectionVerifiedV2` is not visible from this module")).to_be(true)
+
+    it "still lets a test file build the capability for white-box tests":
+        step("given a spec file when it constructs the capability then no visibility diagnostic is emitted")
+        val errors = forge_admission_errors(
+            "test.forge_spec", "test/02_integration/lib/forge_spec.spl")
+        expect(has_message(errors, "fixture error")).to_be(false)
+        expect(has_message(errors, "is not visible")).to_be(false)

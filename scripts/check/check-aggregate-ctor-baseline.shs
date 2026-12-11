@@ -1,0 +1,206 @@
+#!/bin/sh
+# Ratchet gate and census for scripts/check/aggregate_ctor_baseline.txt.
+#
+# Rule (REQ-MDSOC-MEMBER-VIS-001): `Type(field: v)` / `Type { .. }` built
+# outside the module that declares `Type` needs authority over EVERY field, so
+# a class/struct with one non-`pub` field is sealed: only its own module (and
+# test files) may construct it. Both compilers enforce that by default.
+#
+# The baseline freezes the legacy `file|Type` pairs: sealed aggregates that
+# non-test code outside the declaring file already constructs. Those stay
+# constructible (legacy-open) until their fields are marked `pub` or the
+# callers move to a factory. Everything else is sealed, and so is every new
+# type. The file can only SHRINK:
+#   1. a STALE row fails (file gone, or `Type` is no longer a sealed aggregate
+#      declared there);
+#   2. a row ADDED relative to the base revision fails. A capability class
+#      that is not listed today can therefore never be listed.
+#
+#   sh scripts/check/check-aggregate-ctor-baseline.shs [--root DIR] [--base REV]
+#        [--census] [--generate-baseline] [--prune] [--selftest]
+#
+# The scan is textual and deliberately OVER-approximate on the requester side
+# (any `Type(`, `Type<`, `Type {` or `Type as` outside the declaring file
+# counts, and so does an `impl Type` block or a `type A = Type` alias), so a
+# generated baseline never misses a pair the compilers would
+# reject. It is not the enforcement; the compilers are.
+#
+# Last stdout line is the verdict:
+#   PASS - <n> baseline entries checked, 0 stale, 0 added vs <base>   (exit 0)
+#   FAIL - ...                                                        (exit 1)
+#   ERROR - nothing was checked (<reason>)                            (exit 2)
+set -u
+
+BASELINE_REL="scripts/check/aggregate_ctor_baseline.txt"
+
+# stdout: `S|file|Type` per sealed aggregate, then
+#         `R|file|Type|<nontest requesters>|<test requesters>|<first nontest requester>`
+scan_tree() (
+    cd "$1" || exit 2
+    if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        git ls-files -z -- '*.spl' '*.shs' '*.sscript'
+    else
+        find . -type f \( -name '*.spl' -o -name '*.shs' -o -name '*.sscript' \) -print0 | sed -z 's|^\./||'
+    fi | xargs -0 awk '
+    FNR == 1 { flush_prev(); used_n = 0; split("", used); split("", own) }
+    function flush_prev(   k) {
+        if (prev == "") { prev = FILENAME; return }
+        if (cur != "" && sealed) print "S|" prev "|" cur
+        cur = ""; sealed = 0; body = -1
+        for (k in used) if (!(k in own)) print "U|" prev "|" k
+        prev = FILENAME
+    }
+    {
+        line = $0
+        if (line ~ /^[ \t]*#/ || line ~ /^[ \t]*$/) next
+        if (FILENAME ~ /\.spl$/ && match(line, /^[ \t]*((pub|export)(\([a-z]+\))? +)?((extern|abstract) +)?(class|struct) +[A-Z][A-Za-z0-9_]*/)) {
+            if (cur != "" && sealed) print "S|" FILENAME "|" cur
+            head = substr(line, RSTART, RLENGTH); sub(/^.* /, "", head)
+            match(line, /^[ \t]*/); hind = RLENGTH
+            cur = head; sealed = 0; body = -1; own[head] = 1
+            next
+        }
+        if (cur != "") {
+            match(line, /^[ \t]*/); ind = RLENGTH
+            if (ind <= hind) { if (sealed) print "S|" FILENAME "|" cur; cur = "" }
+            else {
+                if (body < 0) body = ind
+                if (ind == body) {
+                    rest = substr(line, ind + 1)
+                    if (rest !~ /^pub[ (]/ && (rest ~ /^((var|val|mut) +)?[a-z_][A-Za-z0-9_]*[ \t]*:[ \t]*[^ \t]/ || (rest ~ /^[a-z_][A-Za-z0-9_]*[ \t]*$/ && rest !~ /^pass[ \t]*$/))) sealed = 1
+                }
+            }
+        }
+        if (match(line, /^(pub +)?type +[A-Z][A-Za-z0-9_]* *= *[A-Z][A-Za-z0-9_]*/)) { al = substr(line, RSTART, RLENGTH); sub(/^.*= */, "", al); used[al] = 1 }
+        if (match(line, /^impl(<[^>]*>)? +[A-Z][A-Za-z0-9_]*/)) { al = substr(line, RSTART, RLENGTH); sub(/^.* /, "", al); used[al] = 1 }
+        s = line
+        while (match(s, /[A-Z][A-Za-z0-9_]*(\(|<| \{| as )/)) {
+            name = substr(s, RSTART, RLENGTH); sub(/(\(|<| \{| as )$/, "", name)
+            used[name] = 1
+            s = substr(s, RSTART + RLENGTH)
+        }
+    }
+    END { prev_last = prev; if (cur != "" && sealed) print "S|" prev_last "|" cur; for (k in used) if (!(k in own)) print "U|" prev_last "|" k }
+    ' | awk -F'|' '
+    $1 == "S" { n++; sf[n] = $2; st[n] = $3; is_sealed[$3] = 1; next }
+    $1 == "U" { if ($3 in pending) pending[$3] = pending[$3] "\n" $2; else pending[$3] = $2 }
+    END {
+        for (i = 1; i <= n; i++) {
+            print "S|" sf[i] "|" st[i]
+            nt = 0; tt = 0; first = "-"
+            if (st[i] in pending) {
+                m = split(pending[st[i]], files, "\n")
+                for (j = 1; j <= m; j++) {
+                    if (files[j] == sf[i]) continue
+                    if (files[j] ~ /^test\// || files[j] ~ /\/test\//) tt++
+                    else { nt++; if (first == "-") first = files[j] }
+                }
+            }
+            print "R|" sf[i] "|" st[i] "|" nt "|" tt "|" first
+        }
+    }'
+)
+
+generate_rows() { awk -F'|' '$1 == "R" && $4 > 0 { print $2 "|" $3 }' | LC_ALL=C sort -u; }
+
+selftest() (
+    t=$(mktemp -d) || exit 2
+    trap 'rm -rf "$t"' EXIT INT TERM HUP
+    mkdir -p "$t/src/vault" "$t/src/app" "$t/test/unit" "$t/scripts/check"
+    printf 'pub class Vault:\n    secret: i64\n\n    fn peek() -> i64:\n        self.secret\n\npub class Open:\n    pub value: i64\n\npub class Lonely:\n    hidden: i64\n\npub class TestOnly:\n    hidden: i64\n\nfn make() -> Lonely:\n    Lonely(hidden: 1)\n' > "$t/src/vault/provider.spl"
+    printf 'use vault.provider.{Vault, Open}\nfn forge() -> Vault:\n    Vault(secret: 2)\nfn ok() -> Open:\n    Open(value: 1)\n' > "$t/src/app/main.spl"
+    printf 'use vault.provider.{TestOnly}\nval t = TestOnly(hidden: 1)\n' > "$t/test/unit/a_spec.spl"
+    out=$(scan_tree "$t") || { echo "selftest: scan failed"; exit 1; }
+    rows=$(printf '%s\n' "$out" | generate_rows)
+    [ "$rows" = "src/vault/provider.spl|Vault" ] || { echo "selftest: expected only Vault baselined, got: $rows"; exit 1; }
+    printf '%s\n' "$out" | grep -q '^S|src/vault/provider.spl|Lonely$' || { echo "selftest: Lonely not seen sealed"; exit 1; }
+    printf '%s\n' "$out" | grep -q '^S|src/vault/provider.spl|Open$' && { echo "selftest: all-pub Open reported sealed"; exit 1; }
+    printf '%s\n' "$out" | grep -q '^R|src/vault/provider.spl|TestOnly|0|1|' || { echo "selftest: TestOnly not test-only"; exit 1; }
+    printf 'src/vault/provider.spl|Vault\n' > "$t/scripts/check/aggregate_ctor_baseline.txt"
+    ( sh "$0" --no-selftest --root "$t" --base none >/dev/null ) || { echo "selftest: clean baseline did not PASS"; exit 1; }
+    printf 'src/vault/provider.spl|Open\nsrc/vault/provider.spl|Vault\n' > "$t/scripts/check/aggregate_ctor_baseline.txt"
+    ( sh "$0" --no-selftest --root "$t" --base none >/dev/null ) && { echo "selftest: stale row (all-pub Open) did not FAIL"; exit 1; }
+    printf 'src/vault/gone.spl|Vault\n' > "$t/scripts/check/aggregate_ctor_baseline.txt"
+    ( sh "$0" --no-selftest --root "$t" --base none >/dev/null ) && { echo "selftest: row for a missing file did not FAIL"; exit 1; }
+    : > "$t/scripts/check/aggregate_ctor_baseline.txt"
+    ( sh "$0" --no-selftest --root "$t" --base none >/dev/null ); [ $? -eq 2 ] || { echo "selftest: empty baseline did not ERROR"; exit 1; }
+    exit 0
+)
+
+ROOT=""; BASE=""; MODE=check; RUN_SELFTEST=1
+while [ $# -gt 0 ]; do
+    case $1 in
+        --root) ROOT=$2; shift 2 ;;
+        --base) BASE=$2; shift 2 ;;
+        --census) MODE=census; shift ;;
+        --generate-baseline) MODE=generate; shift ;;
+        --prune) MODE=prune; shift ;;
+        --selftest) MODE=selftest; shift ;;
+        --no-selftest) RUN_SELFTEST=0; shift ;;
+        *) echo "ERROR - nothing was checked (unknown argument $1)"; exit 2 ;;
+    esac
+done
+
+if [ "$RUN_SELFTEST" = 1 ]; then
+    selftest || { echo "ERROR - nothing was checked (selftest failed)"; exit 2; }
+    [ "$MODE" = selftest ] && { echo "PASS - selftest: 7 fixture assertions"; exit 0; }
+fi
+
+[ -n "$ROOT" ] || ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "ERROR - nothing was checked (not in a git work tree; pass --root)"; exit 2; }
+ROOT=$(cd "$ROOT" && pwd -P) || { echo "ERROR - nothing was checked (bad --root)"; exit 2; }
+TMP=$(mktemp -d) || { echo "ERROR - nothing was checked (mktemp failed)"; exit 2; }
+trap 'rm -rf "$TMP"' EXIT INT TERM HUP
+scan_tree "$ROOT" > "$TMP/scan" || { echo "ERROR - nothing was checked (scan failed)"; exit 2; }
+SEALED=$(grep -c '^S|' "$TMP/scan")
+[ "$SEALED" -gt 0 ] || { echo "ERROR - nothing was checked (0 sealed aggregates found under $ROOT)"; exit 2; }
+
+case $MODE in
+    census)
+        awk -F'|' '$1 == "R" { if ($4 > 0) open++; else if ($5 > 0) testonly++; else closed++; reqs += $4; treqs += $5 }
+            END { printf "sealed aggregates (>=1 non-pub field): %d\n  constructed by non-test code outside the declaring file (baseline; need `pub` fields or a factory): %d (%d requester files)\n  constructed outside the declaring file by tests only (exempt): %d (%d requester files)\n  never constructed outside the declaring file (sealed today): %d\n", open + testonly + closed, open, reqs, testonly, treqs, closed }' "$TMP/scan"
+        echo "PASS - census of $SEALED sealed aggregate(s)"
+        exit 0 ;;
+    generate)
+        generate_rows < "$TMP/scan" > "$TMP/new" || exit 2
+        cp "$TMP/new" "$ROOT/$BASELINE_REL" || exit 2
+        echo "PASS - wrote $(wc -l < "$TMP/new") row(s) to $BASELINE_REL"
+        exit 0 ;;
+esac
+
+[ -f "$ROOT/$BASELINE_REL" ] || { echo "ERROR - nothing was checked ($BASELINE_REL missing)"; exit 2; }
+grep -v '^[[:space:]]*$' "$ROOT/$BASELINE_REL" | LC_ALL=C sort -u > "$TMP/base"
+ENTRIES=$(wc -l < "$TMP/base")
+[ "$ENTRIES" -gt 0 ] || { echo "ERROR - nothing was checked (baseline is empty)"; exit 2; }
+awk -F'|' '$1 == "S" { print $2 "|" $3 }' "$TMP/scan" | LC_ALL=C sort -u > "$TMP/sealed"
+LC_ALL=C comm -23 "$TMP/base" "$TMP/sealed" > "$TMP/stale"
+STALE=$(wc -l < "$TMP/stale")
+
+if [ "$MODE" = prune ]; then
+    LC_ALL=C comm -12 "$TMP/base" "$TMP/sealed" > "$TMP/kept"
+    cp "$TMP/kept" "$ROOT/$BASELINE_REL" || exit 2
+    echo "PASS - pruned $STALE stale row(s), $(wc -l < "$TMP/kept") kept"
+    exit 0
+fi
+
+ADDED=0; BASE_LABEL=none
+if [ "$BASE" != none ]; then
+    [ -n "$BASE" ] || BASE=$(git -C "$ROOT" merge-base HEAD origin/release/1.0.0 2>/dev/null) || BASE=""
+    [ -n "$BASE" ] || { echo "ERROR - nothing was checked (no base revision; pass --base REV or --base none)"; exit 2; }
+    BASE_LABEL=$(git -C "$ROOT" rev-parse --short "$BASE" 2>/dev/null) || { echo "ERROR - nothing was checked (bad base $BASE)"; exit 2; }
+    if git -C "$ROOT" cat-file -e "$BASE:$BASELINE_REL" 2>/dev/null; then
+        git -C "$ROOT" show "$BASE:$BASELINE_REL" | grep -v '^[[:space:]]*$' | LC_ALL=C sort -u > "$TMP/old"
+        LC_ALL=C comm -23 "$TMP/base" "$TMP/old" > "$TMP/added"
+        ADDED=$(wc -l < "$TMP/added")
+    else
+        echo "NOTE - base $BASE_LABEL has no $BASELINE_REL (introducing change); ratchet comparison skipped"
+    fi
+fi
+
+if [ "$STALE" -gt 0 ] || [ "$ADDED" -gt 0 ]; then
+    [ "$STALE" -gt 0 ] && { echo "stale rows (run --prune):"; head -20 "$TMP/stale"; }
+    [ "$ADDED" -gt 0 ] && { echo "added rows (the baseline may only shrink):"; head -20 "$TMP/added"; }
+    echo "FAIL - $ENTRIES baseline entries checked, $STALE stale, $ADDED added vs $BASE_LABEL"
+    exit 1
+fi
+echo "PASS - $ENTRIES baseline entries checked, 0 stale, 0 added vs $BASE_LABEL"
+exit 0

@@ -47,13 +47,65 @@ pub(crate) fn parsed_imported_module(path: &std::path::Path) -> Option<std::sync
 }
 
 impl Lowerer {
-    fn record_imported_type_owner(&mut self, name: &str) {
+    fn record_imported_type_owner(&mut self, name: &str, fields: &[simple_parser::ast::Field]) {
         if let Some(path) = self.current_file.as_deref() {
-            self.imported_type_owners
-                .entry(name.to_string())
-                .or_default()
-                .insert(crate::interpreter::normalize_path_key(path));
+            let owner = crate::interpreter::normalize_path_key(path);
+            let entry = self.aggregate_field_visibility.entry(name.to_string()).or_default();
+            let owner_key = Some(owner.to_string_lossy().into_owned());
+            if !entry.iter().any(|(known, _)| *known == owner_key) {
+                entry.push((owner_key, fields.iter().map(|f| f.visibility).collect()));
+            }
+            self.imported_type_owners.entry(name.to_string()).or_default().insert(owner);
         }
+    }
+
+    /// Aggregate-constructor rule (see `aggregate_ctor_denied`), at the one
+    /// place both construction spellings (`T(..)`, `T { .. }`, with or
+    /// without a spread) are lowered. `Self` is the type's own authority. A
+    /// name several modules declare is refused only when every declaration
+    /// the requester could mean refuses it.
+    pub(super) fn check_aggregate_ctor_visible(&self, name: &str, struct_ty: TypeId) -> LowerResult<()> {
+        if name == "Self" {
+            return Ok(());
+        }
+        // An import alias (`use m.{T as A}`) or a type alias spells another
+        // name: judge the declared name of the type it resolves to.
+        let registered = match self.module.types.get(struct_ty) {
+            Some(HirType::Struct { name: registered, .. }) => Some(registered.as_str()),
+            _ => None,
+        };
+        let name = match registered {
+            Some(registered) if !self.aggregate_field_visibility.contains_key(crate::interpreter::flatten_owner_source_name(name)) => registered,
+            _ => name,
+        };
+        let source_name = crate::interpreter::flatten_owner_source_name(name);
+        // A flattened unit lists every module's types as its own; only a unit
+        // lowered per file can take the own-declaration shortcut.
+        let flattened = self
+            .flatten_all_type_owners
+            .get(source_name)
+            .is_some_and(|owners| owners.iter().any(Option::is_some));
+        if !flattened && self.own_declared_type_names.contains(name) {
+            return Ok(());
+        }
+        let Some(declarations) = self.aggregate_field_visibility.get(source_name) else {
+            return Ok(());
+        };
+        let requester = match (&self.current_function_owner, &self.current_file) {
+            (Some(owner), _) => owner.clone(),
+            (None, Some(file)) => crate::interpreter::normalize_path_key(file).to_string_lossy().into_owned(),
+            (None, None) => return Ok(()),
+        };
+        let refused = |(owner, fields): &(Option<String>, Vec<simple_parser::ast::Visibility>)| match owner {
+            Some(owner) => crate::interpreter::interpreter_module::aggregate_ctor_denied(source_name, owner, &requester, fields),
+            None => false,
+        };
+        if !declarations.is_empty() && declarations.iter().all(refused) {
+            return Err(crate::hir::lower::error::LowerError::Unsupported(
+                crate::interpreter::aggregate_ctor_visibility_message(source_name),
+            ));
+        }
+        Ok(())
     }
 
     fn record_imported_fn_owner(&mut self, name: &str) {
@@ -1115,7 +1167,7 @@ impl Lowerer {
                             self.register_class(&scoped)?
                         };
                         self.globals.insert(class_def.name.clone(), class_type_id);
-                        self.record_imported_type_owner(&class_def.name);
+                        self.record_imported_type_owner(&class_def.name, &class_def.fields);
                         self.resolve_imported_field_defaults(&class_def.name, items, &own_consts);
                         self.record_imported_method_defaults(&class_def.name, &class_def.methods, items, &own_consts);
                         self.register_imported_methods_param_types(
@@ -1195,7 +1247,7 @@ impl Lowerer {
                             self.register_struct(&scoped)?
                         };
                         self.globals.insert(struct_def.name.clone(), struct_type_id);
-                        self.record_imported_type_owner(&struct_def.name);
+                        self.record_imported_type_owner(&struct_def.name, &struct_def.fields);
                         self.resolve_imported_field_defaults(&struct_def.name, items, &own_consts);
                         self.record_imported_method_defaults(&struct_def.name, &struct_def.methods, items, &own_consts);
                         self.register_imported_methods_param_types(
@@ -1263,7 +1315,7 @@ impl Lowerer {
                                 match ctor_item {
                                     Node::Struct(struct_def) if struct_def.name == ctor_name => {
                                         matched = true;
-                                        self.record_imported_type_owner(&ctor_name);
+                                        self.record_imported_type_owner(&ctor_name, &struct_def.fields);
                                         let conflicting_owner = self
                                             .imported_type_owners
                                             .get(&ctor_name)
@@ -1290,7 +1342,7 @@ impl Lowerer {
                                     }
                                     Node::Class(class_def) if class_def.name == ctor_name => {
                                         matched = true;
-                                        self.record_imported_type_owner(&ctor_name);
+                                        self.record_imported_type_owner(&ctor_name, &class_def.fields);
                                         let conflicting_owner = self
                                             .imported_type_owners
                                             .get(&ctor_name)

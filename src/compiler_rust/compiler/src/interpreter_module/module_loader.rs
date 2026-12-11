@@ -1202,8 +1202,17 @@ const PRIVATE_IMPORT_BASELINE: &str = "scripts/check/private_import_baseline.txt
 /// root counts; a module outside any repo (a scratch fixture) has no baseline,
 /// so every private import of it is "new".
 fn private_import_baseline_for(module_path: &Path) -> Option<(String, Arc<std::collections::HashSet<String>>)> {
-    static CACHE: OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, Arc<std::collections::HashSet<String>>>>> =
-        OnceLock::new();
+    repo_baseline_for(module_path, PRIVATE_IMPORT_BASELINE)
+}
+
+/// `private_import_baseline_for` for any `file|name` baseline at the repository root.
+fn repo_baseline_for(
+    module_path: &Path,
+    baseline_rel: &'static str,
+) -> Option<(String, Arc<std::collections::HashSet<String>>)> {
+    static CACHE: OnceLock<
+        std::sync::Mutex<HashMap<(std::path::PathBuf, &'static str), Arc<std::collections::HashSet<String>>>>,
+    > = OnceLock::new();
     let abs = std::fs::canonicalize(module_path).unwrap_or_else(|_| module_path.to_path_buf());
     let mut dir = abs.parent();
     while let Some(d) = dir {
@@ -1213,7 +1222,7 @@ fn private_import_baseline_for(module_path: &Path) -> Option<(String, Arc<std::c
             dir = d.parent();
             continue;
         }
-        let candidate = d.join(PRIVATE_IMPORT_BASELINE);
+        let candidate = d.join(baseline_rel);
         if !candidate.is_file() {
             return None;
         }
@@ -1222,7 +1231,7 @@ fn private_import_baseline_for(module_path: &Path) -> Option<(String, Arc<std::c
             let set = {
                 let mut guard = cache.lock().ok()?;
                 guard
-                    .entry(d.to_path_buf())
+                    .entry((d.to_path_buf(), baseline_rel))
                     .or_insert_with(|| {
                         let text = fs::read_to_string(&candidate).unwrap_or_default();
                         Arc::new(text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
@@ -1241,6 +1250,127 @@ fn private_import_is_baselined(module_path: &Path, name: &str) -> bool {
         Some((rel, set)) => set.contains(&format!("{rel}|{name}")),
         None => false,
     }
+}
+
+const AGGREGATE_CTOR_BASELINE: &str = "scripts/check/aggregate_ctor_baseline.txt";
+
+/// Tail of every aggregate-constructor visibility rejection. Same text as the
+/// self-hosted HIR check (`check_aggregate_constructor_visible`); the driver
+/// keys its "never fall back to the interpreter" decision on it.
+pub const AGGREGATE_CTOR_VISIBILITY_TAIL: &str = "is not visible from this module";
+
+pub fn aggregate_ctor_visibility_message(type_name: &str) -> String {
+    format!("aggregate constructor `{type_name}` {AGGREGATE_CTOR_VISIBILITY_TAIL}")
+}
+
+/// Aggregate-constructor rule (REQ-MDSOC-MEMBER-VIS-001, seed port of
+/// `aggregate_constructor_visibility_allows`): `Type(field: v)` /
+/// `Type { .. }` needs authority over EVERY field, so a class or struct with a
+/// field the requester cannot see is constructible only by its own module.
+/// Unlike the private-fn rule there is NO same-directory exemption (the
+/// self-hosted check has none). Test files are exempt (owner decision
+/// 2026-11-13). A `file|Type` pair frozen in
+/// `scripts/check/aggregate_ctor_baseline.txt` stays legacy-open; that file
+/// can only shrink (`check-aggregate-ctor-baseline.shs`), and there is no
+/// environment switch.
+///
+/// Seed limits, stated: `pub(peer)` fields are treated as private, and
+/// `pub(friend)` fields are open to a declared friend package without the
+/// `internal_export` test. Neither form is used by any field in the tree.
+pub(crate) fn aggregate_ctor_denied(
+    type_name: &str,
+    owner: &str,
+    requester: &str,
+    fields: &[simple_parser::ast::Visibility],
+) -> bool {
+    use simple_parser::ast::Visibility;
+    if fields.iter().all(|v| matches!(v, Visibility::Public)) {
+        return false;
+    }
+    let owner_clean = clean_visibility_path(owner);
+    let requester_clean = clean_visibility_path(requester);
+    if owner_clean == requester_clean || is_test_caller(&requester_clean) {
+        return false;
+    }
+    thread_local! {
+        static VERDICTS: std::cell::RefCell<HashMap<String, bool>> = std::cell::RefCell::new(HashMap::new());
+    }
+    let key = format!("{owner_clean}\u{1}{type_name}\u{1}{requester_clean}\u{1}{}", fields.len());
+    if let Some(hit) = VERDICTS.with(|v| v.borrow().get(&key).copied()) {
+        return hit;
+    }
+    let same_dir = clean_parent_dir(&owner_clean) == clean_parent_dir(&requester_clean);
+    let parent_facade = same_dir && requester_clean.rsplit('/').next() == Some("__init__.spl");
+    let friend = || {
+        lookup_owner_policy(&Arc::from(owner)).is_some_and(|p| is_declared_friend_path(&p.friends, requester))
+    };
+    let sealed = fields.iter().any(|v| match v {
+        Visibility::Public => false,
+        Visibility::Private | Visibility::Peer => true,
+        Visibility::Package => !same_dir,
+        Visibility::Internal => !(same_dir || friend()),
+        Visibility::Up => !parent_facade,
+    });
+    let denied = sealed
+        && !repo_baseline_for(Path::new(&owner_clean), AGGREGATE_CTOR_BASELINE)
+            .is_some_and(|(rel, set)| set.contains(&format!("{rel}|{type_name}")));
+    VERDICTS.with(|v| v.borrow_mut().insert(key, denied));
+    denied
+}
+
+thread_local! {
+    /// Set for the ONE runtime-internal construction about to start (dependency
+    /// injection, AOP advice, a default instance): no source expression names
+    /// the type, so the rule does not apply. The gate consumes it at its first
+    /// check, so constructions nested inside that one are judged normally.
+    static AGGREGATE_CTOR_GATE_SKIP_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII scope for a runtime-internal construction; see `AGGREGATE_CTOR_GATE_SKIP_NEXT`.
+pub(crate) struct AggregateCtorGateSuspend;
+
+impl AggregateCtorGateSuspend {
+    pub(crate) fn enter() -> Self {
+        AGGREGATE_CTOR_GATE_SKIP_NEXT.with(|c| c.set(true));
+        Self
+    }
+}
+
+impl Drop for AggregateCtorGateSuspend {
+    fn drop(&mut self) {
+        AGGREGATE_CTOR_GATE_SKIP_NEXT.with(|c| c.set(false));
+    }
+}
+
+/// Interpreter side of the aggregate-constructor rule, at the one place every
+/// source-level construction reaches. The requester is `private_call_caller()`
+/// (a function's owner, a module top level, or the entry file); a test-written
+/// closure run from a non-test frame is the test. A class whose declaring
+/// module is not known (entry-declared, or synthesized) is not judged.
+pub(crate) fn gate_aggregate_ctor(
+    class_name: &str,
+    class_def: &Arc<simple_parser::ast::ClassDef>,
+) -> Result<(), CompileError> {
+    use simple_parser::ast::Visibility;
+    if AGGREGATE_CTOR_GATE_SKIP_NEXT.with(|c| c.replace(false))
+        || class_def.fields.iter().all(|f| matches!(f.visibility, Visibility::Public))
+        || CLOSURE_ORIGIN_IS_TEST.with(|c| c.get()) == Some(true)
+    {
+        return Ok(());
+    }
+    let Some(owner) = super::module_cache::class_def_owner(class_def) else {
+        return Ok(());
+    };
+    let requester = private_call_caller();
+    if owner == requester || &*requester == "<entry>" {
+        return Ok(());
+    }
+    let fields: Vec<Visibility> = class_def.fields.iter().map(|f| f.visibility).collect();
+    let source_name = crate::interpreter::flatten_owner_source_name(class_name);
+    if aggregate_ctor_denied(source_name, &owner, &requester, &fields) {
+        return Err(CompileError::semantic(aggregate_ctor_visibility_message(source_name)));
+    }
+    Ok(())
 }
 
 /// Message tail of every unprovided-use rejection; nested-load error arms key on it
@@ -4222,5 +4352,119 @@ mod private_call_visibility_tests {
         .unwrap();
         assert_eq!(rev_env.get("a"), Some(&crate::value::Value::Int(1)));
         assert_eq!(rev_env.get("b"), Some(&crate::value::Value::Int(2)));
+    }
+}
+
+#[cfg(test)]
+mod aggregate_ctor_visibility_tests {
+    use super::*;
+    use simple_parser::ast::Visibility;
+
+    const SEALED: [Visibility; 2] = [Visibility::Public, Visibility::Private];
+
+    #[test]
+    fn private_state_seals_the_constructor_outside_the_declaring_module() {
+        let owner = "/r/src/vault/provider.spl";
+        assert!(aggregate_ctor_denied("Vault", owner, "/r/src/app/main.spl", &SEALED));
+        // No same-directory exemption, unlike the private-fn rule.
+        assert!(aggregate_ctor_denied("Vault", owner, "/r/src/vault/sibling.spl", &SEALED));
+        assert!(!aggregate_ctor_denied("Vault", owner, owner, &SEALED));
+        assert_eq!(
+            aggregate_ctor_visibility_message("Vault"),
+            "aggregate constructor `Vault` is not visible from this module"
+        );
+    }
+
+    #[test]
+    fn public_fields_and_test_requesters_are_allowed() {
+        let owner = "/r/src/vault/provider.spl";
+        assert!(!aggregate_ctor_denied("Open", owner, "/r/src/app/main.spl", &[Visibility::Public; 2]));
+        assert!(!aggregate_ctor_denied("Empty", owner, "/r/src/app/main.spl", &[]));
+        assert!(!aggregate_ctor_denied("Vault", owner, "/r/test/01_unit/vault_spec.spl", &SEALED));
+        assert!(!aggregate_ctor_denied("Vault", owner, "test/vault_spec.spl", &SEALED));
+        // `testlike` is not a `test` path component.
+        assert!(aggregate_ctor_denied("Vault", owner, "/r/src/testlike/main.spl", &SEALED));
+    }
+
+    #[test]
+    fn scoped_field_visibility_follows_the_member_policy() {
+        let owner = "/r/src/pkg/owner.spl";
+        assert!(!aggregate_ctor_denied("P", owner, "/r/src/pkg/peer.spl", &[Visibility::Package]));
+        assert!(aggregate_ctor_denied("P", owner, "/r/src/other/peer.spl", &[Visibility::Package]));
+        assert!(!aggregate_ctor_denied("U", owner, "/r/src/pkg/__init__.spl", &[Visibility::Up]));
+        assert!(aggregate_ctor_denied("U", owner, "/r/src/pkg/peer.spl", &[Visibility::Up]));
+        assert!(aggregate_ctor_denied("U", owner, "/r/src/__init__.spl", &[Visibility::Up]));
+    }
+
+    fn repo_root() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap()
+    }
+
+    fn class_field_visibilities(file: &Path, class: &str) -> Vec<Visibility> {
+        let source = fs::read_to_string(file).unwrap();
+        let module = simple_parser::Parser::new(&source).parse().unwrap();
+        module
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Node::Class(c) if c.name == class => Some(c.fields.iter().map(|f| f.visibility).collect()),
+                Node::Struct(s) if s.name == class => Some(s.fields.iter().map(|f| f.visibility).collect()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{class} not declared in {}", file.display()))
+    }
+
+    /// The Windows primary-connection admission capability is constructible
+    /// only by its own module: not baselined, so a forged
+    /// `WindowsPrimaryConnectionVerifiedV2(..)` from any non-test module is
+    /// refused before `verify_v2` is ever consulted.
+    #[test]
+    fn windows_primary_connection_admission_capability_cannot_be_forged() {
+        let root = repo_root();
+        let owner = root.join("src/lib/nogc_sync_mut/io/windows_primary_connection_admission_v2.spl");
+        let owner_key = owner.to_string_lossy();
+        for class in [
+            "WindowsPrimaryConnectionVerifiedV2",
+            "WindowsPrimaryConnectionWindowV2",
+            "WindowsPrimaryConnectionAbandonmentV3",
+        ] {
+            let fields = class_field_visibilities(&owner, class);
+            assert!(!fields.is_empty(), "{class} has no fields");
+            for requester in [
+                "src/app/forge.spl",
+                "src/lib/nogc_sync_mut/io/sibling.spl",
+                "src/lib/nogc_async_mut/container/providers/windows/forge.spl",
+                "examples/forge.spl",
+            ] {
+                let requester = root.join(requester);
+                assert!(
+                    aggregate_ctor_denied(class, &owner_key, &requester.to_string_lossy(), &fields),
+                    "{class} forged from {}",
+                    requester.display()
+                );
+            }
+            assert!(!aggregate_ctor_denied(class, &owner_key, &owner_key, &fields));
+            let spec = root.join("test/02_integration/lib/windows_primary_connection_admission_v2_spec.spl");
+            assert!(!aggregate_ctor_denied(class, &owner_key, &spec.to_string_lossy(), &fields));
+        }
+    }
+
+    /// A pair frozen in the repository baseline stays constructible; the
+    /// same type under a name that is not listed does not.
+    #[test]
+    fn baselined_pair_stays_legacy_open() {
+        let root = repo_root();
+        let baseline = fs::read_to_string(root.join(AGGREGATE_CTOR_BASELINE)).unwrap();
+        let (file, type_name) = baseline
+            .lines()
+            .filter_map(|l| l.trim().split_once('|'))
+            .find(|(file, _)| file.starts_with("src/") && root.join(file).is_file())
+            .expect("baseline has a src row");
+        let owner = root.join(file);
+        let owner_key = owner.to_string_lossy();
+        let requester = root.join("src/app/legacy_caller.spl");
+        let requester_key = requester.to_string_lossy();
+        assert!(!aggregate_ctor_denied(type_name, &owner_key, &requester_key, &SEALED));
+        assert!(aggregate_ctor_denied("NotInTheBaselineV0", &owner_key, &requester_key, &SEALED));
     }
 }

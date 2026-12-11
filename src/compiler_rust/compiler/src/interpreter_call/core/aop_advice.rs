@@ -59,6 +59,7 @@ pub(crate) fn invoke_runtime_around_chain(
     if idx >= advices.len() {
         let mut functions_clone = (*ctx.functions).clone();
         let mut classes_clone = (*ctx.classes).clone();
+        let _internal = crate::interpreter::interpreter_module::AggregateCtorGateSuspend::enter();
         return instantiate_class(
             impl_type,
             &[],

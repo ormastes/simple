@@ -166,6 +166,7 @@ pub(crate) fn instantiate_class_with_def(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
+    crate::interpreter::interpreter_module::gate_aggregate_ctor(class_name, &class_def)?;
     if diagram_sffi::is_diagram_enabled() {
         diagram_sffi::trace_method(class_name, "new");
     }
@@ -661,7 +662,10 @@ fn noinit_named_type_default_depth(
         });
     }
     let class_def = crate::interpreter::resolve_class_in_scope(classes, name).ok().flatten()?;
-    let value = instantiate_class(name, &[], env, functions, classes, enums, impl_methods).ok()?;
+    let value = {
+        let _internal = crate::interpreter::interpreter_module::AggregateCtorGateSuspend::enter();
+        instantiate_class(name, &[], env, functions, classes, enums, impl_methods).ok()?
+    };
     // Zero-fill the fields `instantiate_class` left nil (undefaulted fields of
     // a non-value-type class), by declared field type.
     let mut zero_fields: Vec<(String, Value)> = Vec::new();

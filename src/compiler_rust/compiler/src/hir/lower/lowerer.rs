@@ -214,6 +214,10 @@ pub struct Lowerer {
     /// All struct/class module owners in a flattened unit, keyed by bare name
     /// (recorded before `qualify_flattened_structs` renames colliding types).
     pub(super) flatten_all_type_owners: HashMap<String, Vec<Option<String>>>,
+    /// Field visibilities of every struct/class this unit can construct but
+    /// may not own, by bare source name: (declaring module, one entry per
+    /// field). Read by `check_aggregate_ctor_visible`.
+    pub(super) aggregate_field_visibility: HashMap<String, Vec<(Option<String>, Vec<simple_parser::ast::Visibility>)>>,
     /// Defining module owner for each entry in `fn_param_defaults` (emitted symbol -> owner).
     pub(super) fn_param_default_owners: HashMap<String, Option<String>>,
     /// Reverse lookup for suggestions: original -> Vec<aliases>
@@ -625,6 +629,7 @@ impl Lowerer {
             imported_type_owners: HashMap::new(),
             imported_fn_owners: HashMap::new(),
             flatten_all_type_owners: HashMap::new(),
+            aggregate_field_visibility: HashMap::new(),
             fn_param_default_owners: HashMap::new(),
             import_alias_bindings: HashMap::new(),
             flatten_fn_owners: HashMap::new(),
@@ -754,6 +759,7 @@ impl Lowerer {
             imported_type_owners: HashMap::new(),
             imported_fn_owners: HashMap::new(),
             flatten_all_type_owners: HashMap::new(),
+            aggregate_field_visibility: HashMap::new(),
             fn_param_default_owners: HashMap::new(),
             import_alias_bindings: HashMap::new(),
             flatten_fn_owners: HashMap::new(),
@@ -906,6 +912,7 @@ impl Lowerer {
             imported_type_owners: HashMap::new(),
             imported_fn_owners: HashMap::new(),
             flatten_all_type_owners: HashMap::new(),
+            aggregate_field_visibility: HashMap::new(),
             fn_param_default_owners: HashMap::new(),
             import_alias_bindings: HashMap::new(),
             flatten_fn_owners: HashMap::new(),
@@ -1397,6 +1404,7 @@ impl Lowerer {
         self.flatten_owner_glob_sources.clear();
         self.flatten_owner_module_namespaces.clear();
         self.flatten_all_type_owners.clear();
+        self.aggregate_field_visibility.clear();
         let mut definition_counts: HashMap<&str, usize> = HashMap::new();
         // Every name the flattened unit really DECLARES, function or value. The
         // alias branch in `lower_identifier` now runs ahead of the
@@ -1421,6 +1429,10 @@ impl Lowerer {
                                 .flat_map(|m| m.attributes.iter().map(|a| a.name.as_str())),
                         )
                     });
+                    self.aggregate_field_visibility
+                        .entry(s.name.clone())
+                        .or_default()
+                        .push((owner.clone(), s.fields.iter().map(|f| f.visibility).collect()));
                     self.flatten_all_type_owners.entry(s.name.clone()).or_default().push(owner);
                 }
                 simple_parser::Node::Class(c) => {
@@ -1431,6 +1443,10 @@ impl Lowerer {
                                 .flat_map(|m| m.attributes.iter().map(|a| a.name.as_str())),
                         )
                     });
+                    self.aggregate_field_visibility
+                        .entry(c.name.clone())
+                        .or_default()
+                        .push((owner.clone(), c.fields.iter().map(|f| f.visibility).collect()));
                     self.flatten_all_type_owners.entry(c.name.clone()).or_default().push(owner);
                 }
                 simple_parser::Node::Const(c) => {

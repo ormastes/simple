@@ -2166,7 +2166,8 @@ fn jit_failure_must_propagate(jit_err: &str, strict_all: bool) -> bool {
 /// circular-import path, skipped the check, and exited 0.
 /// See doc/08_tracking/bug/visibility_error_jit_fallback_fail_open_2026-11-13.md.
 fn is_private_fn_visibility_error(jit_err: &str) -> bool {
-    jit_err.contains("is not visible to")
+    (jit_err.contains("aggregate constructor `") && jit_err.contains(simple_compiler::interpreter::AGGREGATE_CTOR_VISIBILITY_TAIL))
+        || jit_err.contains("is not visible to")
         && ((jit_err.contains("private fn `")
             && jit_err.contains(simple_compiler::interpreter::PRIVATE_FN_VISIBILITY_HINT))
             || (jit_err.contains("friend-scoped symbol `")

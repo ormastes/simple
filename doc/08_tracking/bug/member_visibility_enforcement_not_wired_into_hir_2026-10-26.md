@@ -99,3 +99,48 @@ so enabling enforcement unconditionally will reject self-hosted sources; needs a
 - Evidence: member_visibility_enforcement_spec 6/17 before (release/1.0.0) -> 18/18;
   dependency/member_visibility_spec 10/10; flat_pool_field_visibility_spec 3/4 unchanged
   (pre-existing codec-version pin failure, same before/after).
+
+## Reopened 2026-12-11 - two security gaps left by the opt-in resolution
+
+- (a) **The Rust seed never checked constructor visibility.** `run` and `compile` both accepted
+  `Vault(secret: 42)` from a module that only imports `Vault` (repro: provider `pub class Vault: secret: i64`,
+  consumer `use vault.provider.{Vault, peek}` + `Vault(secret: 42)` -> `forged 42`, exit 0; `compile` links a binary).
+  The seed is the deployed `bin/simple`, so the rule had no enforcing lane at all.
+- (b) **Capability classes rely on constructor privacy.** `WindowsPrimaryConnectionVerifiedV2`
+  (`src/lib/nogc_sync_mut/io/windows_primary_connection_admission_v2.spl`) is only protected today because
+  `verify_v2` re-checks at claim time. The planned split (S4, 6 back-edge rows) removes that second check, after
+  which a forged instance is an admission.
+
+### Census 2026-12-11 (`sh scripts/check/check-aggregate-ctor-baseline.shs --census`, release/1.0.0 `fd1e1692036`)
+A tree-wide run of the self-hosted HIR with the switch set is not available: no self-hosted binary is deployed and
+the seed interprets the HIR lowering at ~2 min per 18 small fixtures. The census is therefore textual and
+over-approximate on the requester side (bare-name match), i.e. an upper bound.
+- 33,117 sealed aggregates (class/struct with at least one non-`pub` field).
+- 8,528 are constructed by non-test code outside the declaring file (49,858 requester files): the baseline
+  (8,382 unique `file|Type` rows: mostly `src`, ~1.5k `test` helpers, rest examples/doc/scripts). They need `pub`
+  fields or a factory. About 440 rows carry a capability-like name (admission/verified/token/grant/receipt/...);
+  those are the leak candidates to review first.
+- 3,535 are constructed outside the declaring file by tests only (exempt, `/test/` rule unchanged).
+- 21,054 are never constructed outside the declaring file: sealed from today, including all three
+  `WindowsPrimaryConnection*` classes.
+- Field reads were not counted (needs type resolution); they stay behind `SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY=1`.
+
+### Decision and fix 2026-12-11
+- Constructor rule is default-on in BOTH lanes with no off switch; the env var now gates field reads only.
+- Legacy pairs are frozen in `scripts/check/aggregate_ctor_baseline.txt` (`file|Type`, shrink-only, gate
+  `check-aggregate-ctor-baseline.shs`, manifest row `local-aggregate-ctor-baseline`). A type that is not listed
+  today can never be listed, so no separate constructor-token guard is needed for capability classes: they are
+  sealed by not being in the file, and the file cannot grow.
+- Seed: `aggregate_ctor_denied` (`interpreter_module/module_loader.rs`), enforced at
+  `Lowerer::lower_struct_init_fields` (JIT run + `compile`; `T(..)`, `T { .. }`, alias, qualified, spread) and at
+  `instantiate_class_with_def` (interpreter). Message matches the HIR text; the driver never falls back to the
+  interpreter on it.
+- Self-hosted HIR: `member_ctor_denied` is consulted without the switch; `record_imported_member_visibility`
+  skips baselined pairs (`aggregate_ctor_is_baselined`).
+- Known limits: the seed treats `pub(peer)` fields as private and does not test `internal_export` for
+  `pub(friend)` fields (no field in the tree uses either); a name declared by several modules is refused only
+  when every declaration refuses it; the interpreter does not judge a class whose declaring module it cannot
+  establish.
+- Remaining: migrate the 8,382 baselined pairs to `pub` fields or factories (review the ~440 capability-named
+  rows first), then turn on field-read enforcement with its own ratchet. A Stage 2 self-compile under the new
+  default is the admission check for the self-hosted side before this lands.

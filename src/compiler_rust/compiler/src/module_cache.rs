@@ -2045,6 +2045,49 @@ fn flattened_owner_of(class_def: &ClassDef) -> Option<Arc<str>> {
         })
 }
 
+/// Declaring module of a class definition, for the aggregate-constructor
+/// rule: the flatten owner stamped on it, else the module whose class cache
+/// holds this very definition. `None` for an entry-declared or synthesized
+/// class.
+pub(crate) fn class_def_owner(class_def: &Arc<ClassDef>) -> Option<Arc<str>> {
+    thread_local! {
+        /// Per definition: (pin, registry generation, owner). The `Weak` pins
+        /// the allocation, so the address cannot be reused by another class.
+        /// A known owner never changes; an unknown one is retried after the
+        /// registry changes (the class may be constructed before its module
+        /// is cached).
+        static MEMO: RefCell<HashMap<usize, (std::sync::Weak<ClassDef>, u64, Option<Arc<str>>)>> = RefCell::new(HashMap::new());
+    }
+    let key = Arc::as_ptr(class_def) as usize;
+    let generation = registry_generation();
+    if let Some(hit) = MEMO.with(|m| {
+        m.borrow()
+            .get(&key)
+            .filter(|(_, seen, owner)| owner.is_some() || *seen == generation)
+            .map(|(_, _, owner)| owner.clone())
+    }) {
+        return hit;
+    }
+    let owner = flattened_owner_of(class_def).or_else(|| {
+        // Only a DECLARING module counts: a facade's class table also holds
+        // the definitions it re-exports.
+        let source_name = crate::interpreter::flatten_owner_source_name(&class_def.name);
+        let declarers = CLASS_NAME_OWNERS.with(|t| t.borrow().get(source_name).cloned())?;
+        declarers.into_iter().find(|owner| {
+            &**owner != ENTRY_OWNER
+                && MODULE_CLASSES_CACHE.with(|cache| {
+                    cache
+                        .borrow()
+                        .get(Path::new(&**owner))
+                        .and_then(|classes| classes.get(source_name))
+                        .is_some_and(|def| Arc::ptr_eq(def, class_def))
+                })
+        })
+    });
+    MEMO.with(|m| m.borrow_mut().insert(key, (Arc::downgrade(class_def), generation, owner.clone())));
+    owner
+}
+
 /// Record a class declared by the entry/root script under [`ENTRY_OWNER`],
 /// so a bare name used from the entry resolves to the entry's own definition
 /// even when an imported module declares the same name. In the flattened
