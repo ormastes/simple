@@ -254,3 +254,17 @@ remains open. The 52 remaining host links are unique (47 open bugs,
 not assumed current owner liveness. No release-product test or release
 admission is claimed. The counts are candidate-pinned, not a claim that
 the continuously advancing branch has merged the tracker transitions.
+
+## Current upstream seal integrity repair
+
+The full candidate shard check on `a112efdc1a73` inspected 2,197 shards
+and failed after 591.628 s with exactly two unsealed upstream records:
+`native_build_cold_source_load_transitive_interface_type_unresolved_2026_12_11`
+and `native_build_file_worker_second_owner_exit1_empty_stderr_2026_12_11`.
+The committed base `f0c7a985ec83` and refreshed upstream
+`cf691586fc91` both contain these exact row files without seals.
+The normal repository reseal tool passed its eight fixtures and generated
+the two missing XXH3 sidecars. Neither SDN file nor any claim/status
+was changed. Preserve their original ownership and unresolved criteria.
+The first failed full check remains a failure; the corrected candidate
+requires its own integrity check.
