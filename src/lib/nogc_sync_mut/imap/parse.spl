@@ -445,6 +445,64 @@ pub fn imap_header_value(fields: [ImapFetchItem], name: text) -> text:
             return f.value
     ""
 
+# =============================================================================
+# RFC 3501 §7.2.2 LIST / LSUB response parsing
+# =============================================================================
+
+struct ImapMailbox:
+    name: text          # mailbox name with quoting / literal framing removed
+    delimiter: text     # hierarchy delimiter, "" when the server sent NIL
+    flags: [text]       # name attributes, e.g. "\\HasNoChildren", "\\Noselect"
+
+# Parses the data of one untagged LIST line (the text after "* "), e.g.
+# `LIST (\HasNoChildren) "/" "Sent Items"`. The name may be an atom, a quoted
+# string or a `{N}` literal (in the shape imap_parse_fetch_response records in
+# `others`: header line, CRLF, literal bytes). Returns name "" when malformed.
+pub fn imap_parse_list_data(data: text) -> ImapMailbox:
+    val bad = ImapMailbox(name: "", delimiter: "", flags: [])
+    var pos = 0
+    if data.starts_with("LIST "):
+        pos = 5
+    elif data.starts_with("LSUB "):
+        pos = 5
+    else:
+        return bad
+    val total = data.byte_len()
+    val (flag_text, after_flags, flag_err) = _imap_read_item_value(data, pos)
+    if flag_err != "" or not flag_text.starts_with("("):
+        return bad
+    pos = after_flags
+    while pos < total and data.substring(pos, pos + 1) == " ":
+        pos = pos + 1
+    val (delim_raw, after_delim, delim_err) = _imap_read_item_value(data, pos)
+    if delim_err != "":
+        return bad
+    var delimiter = delim_raw
+    if pos < total and data.substring(pos, pos + 1) != "\"" and delim_raw.to_upper() == "NIL":
+        delimiter = ""
+    pos = after_delim
+    while pos < total and data.substring(pos, pos + 1) == " ":
+        pos = pos + 1
+    val (name, after_name, name_err) = _imap_read_item_value(data, pos)
+    if name_err != "":
+        return bad
+    val flags = imap_parse_capability_tokens(flag_text.substring(1, flag_text.byte_len() - 1))
+    ImapMailbox(name: name, delimiter: delimiter, flags: flags)
+
+# Mailboxes of one complete LIST response (as framed by imap_response_complete).
+# Empty when the response is malformed or its tagged status is not OK.
+pub fn imap_parse_list_response(raw: text, tag: text) -> [ImapMailbox]:
+    var out: [ImapMailbox] = []
+    val parsed = imap_parse_fetch_response(raw, tag)
+    if parsed.error != "" or parsed.tag_status != IMAP_STATUS_OK:
+        return out
+    for data in parsed.others:
+        val box = imap_parse_list_data(data)
+        if box.name != "":
+            out.push(box)
+    out
+
+export ImapMailbox, imap_parse_list_data, imap_parse_list_response
 export ImapFetchItem, ImapFetchMessage, ImapFetchResult
 export imap_literal_size, imap_response_complete, imap_parse_fetch_response
 export imap_fetch_item, imap_fetch_item_prefixed, imap_fetch_uid, imap_fetch_size, imap_fetch_flags

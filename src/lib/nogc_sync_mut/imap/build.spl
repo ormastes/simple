@@ -44,6 +44,55 @@ pub fn imap_build_command(cmd: ImapCommand) -> text:
     return "{tag_text} {verb} {arg_str}\r\n"
 
 # =============================================================================
+# RFC 3501 §4.3 astring quoting
+#
+# A LOGIN password or a mailbox name is an `astring`: sent bare only when it is
+# a non-empty atom, otherwise as a quoted string with `\` and `"` escaped.
+# Interpolating it raw (the previous behaviour) made "Sent Items" two arguments
+# and let a password containing a space, quote or CRLF change the command.
+# CR / LF cannot be carried by a quoted string (they need a literal), so they
+# are dropped: one argument can never become a second command line.
+# =============================================================================
+
+fn _imap_is_atom(value: text, allow_wildcards: bool) -> bool:
+    val n = value.byte_len()
+    if n == 0:
+        return false
+    var i = 0
+    while i < n:
+        val ch = value.substring(i, i + 1)
+        if ch < "!" or ch > "~":
+            return false
+        if ch == "(" or ch == ")" or ch == "{" or ch == "\"" or ch == "\\" or ch == "]":
+            return false
+        if (ch == "%" or ch == "*") and not allow_wildcards:
+            return false
+        i = i + 1
+    true
+
+fn _imap_quoted(value: text) -> text:
+    val no_cr = value.replace("\r", "")
+    val no_lf = no_cr.replace("\n", "")
+    val esc_bs = no_lf.replace("\\", "\\\\")
+    val esc_q = esc_bs.replace("\"", "\\\"")
+    "\"" + esc_q + "\""
+
+pub fn imap_quote_astring(value: text) -> text:
+    if _imap_is_atom(value, false):
+        return value
+    _imap_quoted(value)
+
+# LIST arguments: wildcards stay bare, and an argument the caller already
+# quoted (`""`, `"Sent Items/%"`) is passed through unchanged.
+fn _imap_list_arg(value: text) -> text:
+    val n = value.byte_len()
+    if n >= 2 and value.substring(0, 1) == "\"" and value.substring(n - 1, n) == "\"":
+        return value
+    if _imap_is_atom(value, true):
+        return value
+    _imap_quoted(value)
+
+# =============================================================================
 # Convenience builders
 # =============================================================================
 
@@ -53,11 +102,14 @@ pub fn imap_build_capability(tag: ImapTag) -> text:
 
 pub fn imap_build_login(tag: ImapTag, username: text, password: text) -> text:
     val tag_text = imap_tag_to_text(tag)
-    return "{tag_text} LOGIN {username} {password}\r\n"
+    val user_arg = imap_quote_astring(username)
+    val pass_arg = imap_quote_astring(password)
+    return "{tag_text} LOGIN {user_arg} {pass_arg}\r\n"
 
 pub fn imap_build_select(tag: ImapTag, mailbox: text) -> text:
     val tag_text = imap_tag_to_text(tag)
-    return "{tag_text} SELECT {mailbox}\r\n"
+    val mailbox_arg = imap_quote_astring(mailbox)
+    return "{tag_text} SELECT {mailbox_arg}\r\n"
 
 pub fn imap_build_fetch(tag: ImapTag, sequence_set: text, items: text) -> text:
     val tag_text = imap_tag_to_text(tag)
@@ -77,7 +129,9 @@ pub fn imap_build_starttls(tag: ImapTag) -> text:
 
 pub fn imap_build_list(tag: ImapTag, reference: text, mailbox_pattern: text) -> text:
     val tag_text = imap_tag_to_text(tag)
-    return "{tag_text} LIST {reference} {mailbox_pattern}\r\n"
+    val ref_arg = _imap_list_arg(reference)
+    val pattern_arg = _imap_list_arg(mailbox_pattern)
+    return "{tag_text} LIST {ref_arg} {pattern_arg}\r\n"
 
 # RFC 3501 §6.4.8: "UID FETCH <uid-set> <items>" — the sequence set is a UID set.
 pub fn imap_build_uid_fetch(tag: ImapTag, uid_set: text, items: text) -> text:
