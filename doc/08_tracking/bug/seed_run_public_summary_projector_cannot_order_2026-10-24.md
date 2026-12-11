@@ -1,6 +1,6 @@
 # Seed `run` mode: public summary projector refuses a single fact ("cannot be ordered")
 
-Status: open; verify on the self-hosted binary once Stage 3 exists.
+Status: VERIFIED no longer reproducing on `release/1.0.0` seed `15adcb8142f` (2026-12-11, `kimi-win-rel100-sub1-lane4`); pinned by regression spec. Self-hosted Stage 3 native lane not run in this lane.
 Found 2026-10-24 (PR #4362).
 
 ## Symptom
@@ -48,3 +48,19 @@ the seed `run` lane. Lane-specific, not data-specific.
 ## Next
 Re-run the repro on the self-hosted Stage 3 binary. If it passes there, this
 is seed-only; if not, minimise `_forward_graph_order_v1`.
+
+## Verification receipt (2026-12-11, `kimi-win-rel100-sub1-lane4`)
+
+- Runner: `C:/dev/simple/src/compiler_rust/target/win-gnu/bootstrap/simple.exe`, `Simple Language v1.0.0-rc.1`, `build-commit: 15adcb8142ff15feaa065ba61a5759cdd9de5bf9` (built 2026-12-11; working tree at `693fd09ac80` on `release/1.0.0`).
+- Exact single-pair `run` repro above:
+  - Default `run` (Cranelift JIT lane): prints **`ok`**.
+  - `SIMPLE_EXECUTION_MODE=interpret run`: prints **`ok`**.
+- JIT `run` scaling sweep (`n = 1, 2, 3, 5, 8, 12, 20` independent pairs supplied in descending symbol order, plus a 4-deep `f3 -> f2 -> f1 -> f0` chain):
+  - `n=1: ok:1`, `n=2: ok:2`, `n=3: ok:3`, `n=5: ok:5`, `n=8: ok:8`, `n=12: ok:12`, `n=20: ok:20`, `chain: ok:4`, **`ALL_OK`**.
+- `simple tldr` consequence check (`run src/app/cli/tldr_entry.spl -- --out build/lane4_tldr_out build/lane4_tldr_fixture.spl` on a one-function `pub fn add` module):
+  - Prints `tldr: 1/1 module(s) current under build/lane4_tldr_out`.
+  - Generated `lane4_tldr_fixture.tldr` contains `section: summary 366` with `pub extern fn add(a: i64, b: i64) -> i64` and `# @declaration sym:build.lane4_tldr_fixture.add ...`.
+- Regression spec added: `test/01_unit/compiler/cache/public_summary_projector_order_spec.spl` (3 scenarios: exact single-pair repro + rendered text, sizes `1, 2, 3, 5, 8, 12, 20` in descending input order, and 4-deep chain + diamond in reverse topological order).
+  - Run: `SIMPLE_BINARY=<seed> <seed> test test/01_unit/compiler/cache/public_summary_projector_order_spec.spl --mode=interpreter --clean` -> **3 total, 3 passed, 0 failed**.
+  - Related specs run in the same pass: `module_public_summary_facts_v1_spec.spl` **3/3**, `frontend_semantic_artifact_builder_spec.spl` **10/10**, `public_summary_validation_parse_isolation_spec.spl` **2/2** passed.
+- Note: `_forward_graph_order_v1` orders groups by lexicographic `stable_symbol_id` (so `sym:f10` precedes `sym:f2`); the regression spec uses zero-padded `sym:f00..f19` for the size sweep so the oracle tests topological/group ordering unambiguously. No compiler source change was needed on `release/1.0.0`.
