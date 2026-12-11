@@ -245,3 +245,29 @@ Still open: `ipc_wire.spl` has zero importers under `src/`; syscall 21 has no
 dest-buffer form; syscall 20's copied-service path reads `arg2` through
 `rt_copy_user_byte` with no range validation (that primitive's contract is
 "callers validate first") and needs an owner. No kernel build or boot was run.
+
+## 2026-12-11 (pass 2): the two red `ipc_owned_syscall_v1_spec` cases
+
+`ipc_owned_syscall_v1_spec.spl` is 13/13 on the same host and seed (was 11/13).
+
+- `SyscallId.X as u64` reading 0 is a seed-interpreter defect, not a
+  declaration problem. A top-level `enum E: A / B / C` with
+  `expect(E.C as u64).to_equal(2)` fails `expected 0 to equal 2`:
+  `src/compiler_rust/compiler/src/interpreter/expr/casting.rs:172-187` looks
+  the enum up only in `BLOCK_SCOPED_ENUMS` (filled at
+  `interpreter_state.rs:1969` for block-scoped enums) and returns ordinal 0
+  when it is absent, which is every module-level enum. The seed was not
+  patched. The spec now asserts through `syscall_id_to_u64`, the ABI mapping
+  the dispatcher uses, as `fs_positioned_syscall_v1_spec.spl` already does.
+  `test/02_integration/os/storage/server_data_namespace_contract_spec.spl`
+  still casts `SyscallId.X as u64` (5 sites) and is untouched.
+- The unreadable send buffer died because `_vmm_check_pte_flags`
+  (`src/os/kernel/memory/vmm_copy.spl`) walked from
+  `_phys_to_virt(vmm_kernel_pml4_phys())` with no page-table root recorded:
+  root 0 plus HHDM offset 0 is host address 0. It now returns false (not
+  mapped, so the caller answers EFAULT) when the root is 0, the same guard
+  `vmm_bootstrap_pml4_entry0` has. `process_spawn_argv_contract_spec.spl` 7/7
+  and `simpleos_spm_pt_walk_copy_spec.spl` 4/4 after the change;
+  `vmm_copyin_spec.spl` (child dies before any example) and
+  `assigned_virtio_region_map_spec.spl` (1/9) are red identically with and
+  without it. No kernel build or boot was run.
