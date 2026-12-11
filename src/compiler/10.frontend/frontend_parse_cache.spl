@@ -274,6 +274,43 @@ pub fn frontend_parse_cache_load_unit_conflicts(key: text) -> [text]:
         if line != "": out.push(line)
     out
 
+# Parser warnings are recorded only while the parser runs, so a hit would lose
+# them too. The cold parse ALWAYS writes a `<key>.pwarn` sidecar (a header line,
+# then one warning per line), even with no warnings: an entry without one is
+# "unknown", and a reported file then re-parses instead of staying silent.
+val FRONTEND_PARSE_WARNINGS_HEADER = "pwarn-v1"
+
+fn frontend_parse_cache_warnings_path(key: text) -> text:
+    frontend_parse_cache_dir() + "/" + key + ".pwarn"
+
+# @allow(primitive_api) parse-cache sidecar API: raw cache key text and store status bool, matching frontend_parse_cache_store
+pub fn frontend_parse_cache_store_parser_warnings(key: text, warnings: [text]) -> bool:
+    if key == "" or not frontend_parse_cache_enabled():
+        return false
+    val _made = dir_create_all(frontend_parse_cache_dir())
+    var lines: [text] = [FRONTEND_PARSE_WARNINGS_HEADER]
+    for w in warnings:
+        lines.push(w.replace("\n", " "))
+    file_atomic_write(frontend_parse_cache_warnings_path(key), lines.join("\n"))
+
+# The cold parse's warnings, or None when no sidecar was recorded.
+pub fn frontend_parse_cache_load_parser_warnings(key: text) -> [text]?:
+    if key == "" or not frontend_parse_cache_enabled():
+        return None
+    val path = frontend_parse_cache_warnings_path(key)
+    if not file_exists(path):
+        return None
+    val raw = match file_read_result(path):
+        case Ok(content): content
+        case Err(_): return None
+    val lines = raw.split("\n")
+    if lines.len() == 0 or lines[0] != FRONTEND_PARSE_WARNINGS_HEADER:
+        return None
+    var out: [text] = []
+    for line in lines[1:lines.len()]:
+        if line != "": out.push(line)
+    Some(out)
+
 # A cache that cannot store is a slow build, not a wrong one, so a failed store
 # stays non-fatal. It is still reported once per process: on Windows the store
 # failed for every module when the cache directory's parents were missing, and
