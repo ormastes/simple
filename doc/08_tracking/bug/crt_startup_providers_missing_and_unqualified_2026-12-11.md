@@ -1,10 +1,11 @@
 # CRT startup: undefined extern providers and unqualified start path (PR #15995 follow-up, 2026-12-11)
 
-Status: **OPEN** (filed, not implemented here; deep CRT work deferred from the PR #15995 follow-up).
+Status: **verification-pending** (all five items source-resolved on release/1.0.0; re-verified 2026-12-11 by source audit. Nothing executed: no real link/loader run yet).
 Source: BLOCKING review comments on merged PR #15995 (ad8e786be5d). Source-presence specs do not
 prove link/execute; each item needs real link/loader evidence.
 
 ## 1. Externs with no definition anywhere under `src/`
+Status: **verification-pending** (source-resolved by 0f2e29fa6a2b / 83a7641185e9 / 33e5c466b26c: `crt_common.spl:209,219` defines `spl_crt_zero_range_v1` / `spl_crt_run_array_v1` as `@export(C)` pure Simple over `spl_store_u8` / `spl_load_i64`; `crt_windows.spl:209,331` defines `spl_win_cstr_to_text_v1` / `spl_win_argv_to_ptr_v1`; pinned by `test/01_unit/runtime/pure_simple_platform_crts_and_entry_spec.spl:58-78`). Line numbers below are the original filing.
 - `src/runtime/startup/common/crt_common.spl:20` `spl_crt_zero_range_v1` (used :143) - can be a byte loop over `spl_store_u8`.
 - `src/runtime/startup/common/crt_common.spl:22` `spl_crt_run_array_v1` (used :151, :155) - needs item 2.
 - `src/runtime/startup/windows/crt_windows.spl:17` `spl_win_cstr_to_text_v1` (used :89) - reuse algorithms in
@@ -14,6 +15,7 @@ Reusable intrinsics: `spl_load_u8/spl_store_u8/spl_load_i64/spl_store_i64`
 (`src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl:2332`).
 
 ## 2. Missing raw indirect void-call intrinsic
+Status: **verification-pending** (source-resolved: `src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl:2340-2344` emits an `alwaysinline` LLVM definition of `spl_call_void0_v1` (inttoptr + `call void`, target calling convention from the LLVM target); pinned by `test/01_unit/compiler/backend/llvm_direct_extern_abi_spec.spl:227` and `test/04_smoke/native_llvm_crt_common_intrinsics.spl`). Non-LLVM backends get no definition, so they fail at link (unresolved symbol) rather than silently. Not executed.
 Normal `fn()` lowering calls `rt_closure_func_ptr`; `spl_crt_run_array_v1` needs a compiler-owned
 `spl_call_void0_v1(fn_ptr: i64)` (target-correct stack/shadow-space; fail closed on other backends).
 
@@ -29,6 +31,7 @@ Status: **verification-pending** (source-resolved by 33e5c466b26c: `__spl_start_
 `spl_thread_init` / `spl_init_args`, contradicting the order invariant at `crt_common.spl:7-8`.
 
 ## 5. argv pointer type
+Status: **verification-pending** (source-resolved by 33e5c466b26c: `spl_win_argv_to_ptr_v1` (`crt_windows.spl:331`) HeapAllocs a NUL-terminated `char**` and copies each argument into its own C string; `rt_array_data_ptr` no longer appears under `src/runtime/startup/`; pinned by the spec lines 46 and 79). Not executed.
 `rt_array_data_ptr(args)` must NOT be returned as `char**` (`crt_windows.spl:91` provider): it yields
 tagged text handles, not C strings.
 
