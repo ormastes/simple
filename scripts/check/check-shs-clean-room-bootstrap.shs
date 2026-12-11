@@ -1,0 +1,213 @@
+#!/bin/sh
+# Clean-room SHS bootstrap & trust-anchor verification gate (M1 Pilot 3).
+# Verifies:
+#   1. Genuine shs 0.2 scripts (phase1-shs-entry.shs, bootstrap-shs-driver.shs) execute
+#      under `env -i PATH=/nonexistent` (zero /bin/sh, bash, python3, perl in PATH)
+#      and have no #!/bin/sh or #!/bin/bash shebang.
+#   2. scripts/bootstrap/phase1.sh verifies --seed-bundle + --trust-anchor SHA-256
+#      before execution, passes with a valid anchor, and fails closed (exit 64) on
+#      corrupted trust anchor or missing seed binary, while keeping --dry-run
+#      and --unknown-flag backward compatibility.
+#   3. scripts/bootstrap/phase1.bat includes documented certutil SHA256 verification.
+#   4. Emits doc/08_tracking/evidence/m1_pilot3_shs_bootstrap_aarch64_2026-12-11.sdn.
+set -u
+export LC_ALL=C
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
+
+usage() {
+  cat <<'EOF'
+Usage: sh scripts/check/check-shs-clean-room-bootstrap.shs [--no-write-evidence]
+EOF
+}
+
+WRITE_EVIDENCE=1
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --no-write-evidence) WRITE_EVIDENCE=0; shift ;;
+    --help|-h) usage; exit 0 ;;
+    *) printf 'ERROR: unknown option %s\n' "$1" >&2; exit 2 ;;
+  esac
+done
+
+fail() {
+  printf 'FAIL — %s\n' "$*" >&2
+  exit 1
+}
+
+compute_sha256() {
+  _f=$1
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$_f" | awk '{print $1}' | tr '[:upper:]' '[:lower:]'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$_f" | awk '{print $1}' | tr '[:upper:]' '[:lower:]'
+  else
+    return 1
+  fi
+}
+
+resolve_shs_bin() {
+  if [ -n "${SHS_BIN:-}" ] && [ -x "${SHS_BIN:-}" ]; then
+    printf '%s\n' "$SHS_BIN"
+    return 0
+  fi
+  _arch=$(uname -m 2>/dev/null || printf unknown)
+  _search_roots="$ROOT_DIR"
+  _common_git=$(git -C "$ROOT_DIR" rev-parse --git-common-dir 2>/dev/null || true)
+  if [ -n "$_common_git" ]; then
+    case "$_common_git" in
+      /*) ;;
+      *) _common_git="$ROOT_DIR/$_common_git" ;;
+    esac
+    _common_root=$(CDPATH= cd -- "$_common_git/.." 2>/dev/null && pwd -P || true)
+    if [ -n "$_common_root" ] && [ "$_common_root" != "$ROOT_DIR" ]; then
+      _search_roots="$_search_roots $_common_root"
+    fi
+  fi
+  for _r in $_search_roots; do
+    for _cand in \
+      "$_r/bin/release/aarch64-unknown-linux-gnu/shs" \
+      "$_r/bin/release/${_arch}-unknown-linux-gnu/shs" \
+      "$_r/bin/release/x86_64-unknown-linux-gnu/shs" \
+      "$_r/bin/release/aarch64-apple-darwin/shs" \
+      "$_r/bin/release/x86_64-apple-darwin/shs"; do
+      if [ -x "$_cand" ]; then
+        printf '%s\n' "$_cand"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+SHS_EXE=$(resolve_shs_bin || true)
+[ -n "$SHS_EXE" ] || fail "missing executable shs binary (checked bin/release/<triple>/shs)"
+
+PHASE1_SH="$ROOT_DIR/scripts/bootstrap/phase1.sh"
+PHASE1_BAT="$ROOT_DIR/scripts/bootstrap/phase1.bat"
+PHASE1_SHS_ENTRY="$ROOT_DIR/scripts/bootstrap/phase1-shs-entry.shs"
+DRIVER_SHS="$ROOT_DIR/scripts/bootstrap/bootstrap-shs-driver.shs"
+
+for _req in "$PHASE1_SH" "$PHASE1_BAT" "$PHASE1_SHS_ENTRY" "$DRIVER_SHS"; do
+  [ -f "$_req" ] || fail "missing required file $_req"
+done
+
+# 1. Verify genuine shs 0.2 headers (no #!/bin/sh or #!/bin/bash)
+for _shs_s in "$PHASE1_SHS_ENTRY" "$DRIVER_SHS"; do
+  _line1=$(head -n 1 "$_shs_s" | tr -d '\r')
+  case "$_line1" in
+    '#!/bin/sh'*|'#!/bin/bash'*|'#!/usr/bin/env sh'*|'#!/usr/bin/env bash'*)
+      fail "$_shs_s must not start with POSIX shell shebang (got '$_line1')"
+      ;;
+    '# Genuine SimpleOS Hosted Shell (shs 0.2)'*|'#!shs'*)
+      ;;
+    *)
+      fail "$_shs_s missing genuine shs 0.2 header on line 1 (got '$_line1')"
+      ;;
+  esac
+done
+
+# 2. Clean-room shs execution under env -i PATH=/nonexistent
+TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/check-shs-clean-room.XXXXXX") || fail "mktemp failed"
+trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
+
+SHS_VERSION=$(env -i PATH=/nonexistent "$SHS_EXE" --version 2>&1) || fail "shs --version failed in clean env"
+
+P1_ENTRY_LOG="$TMP_DIR/p1_entry.log"
+env -i PATH=/nonexistent "$SHS_EXE" "$PHASE1_SHS_ENTRY" --dry-run --product=all >"$P1_ENTRY_LOG" 2>&1
+p1_entry_rc=$?
+[ "$p1_entry_rc" -eq 0 ] || fail "phase1-shs-entry.shs --dry-run failed (rc=$p1_entry_rc): $(cat "$P1_ENTRY_LOG")"
+grep -q '^PHASE_PLAN|phase=1|product=all|mode=file' "$P1_ENTRY_LOG" || fail "phase1-shs-entry.shs missing canonical PHASE_PLAN row"
+grep -q 'rt_process_run_timeout\|command not found' "$P1_ENTRY_LOG" && fail "phase1-shs-entry.shs invoked external process in clean env"
+
+DRV_LOG="$TMP_DIR/driver.log"
+env -i PATH=/nonexistent "$SHS_EXE" "$DRIVER_SHS" --full --product=all --dry-run >"$DRV_LOG" 2>&1
+drv_rc=$?
+[ "$drv_rc" -eq 0 ] || fail "bootstrap-shs-driver.shs --full --dry-run failed (rc=$drv_rc): $(cat "$DRV_LOG")"
+for _ph in 1 2 3 4 5; do
+  grep -q "^PHASE_PLAN|phase=$_ph|product=all|mode=file" "$DRV_LOG" || fail "bootstrap-shs-driver.shs missing PHASE_PLAN phase=$_ph"
+done
+grep -q 'rt_process_run_timeout\|command not found' "$DRV_LOG" && fail "bootstrap-shs-driver.shs invoked external process in clean env"
+
+# Negative control on shs scripts
+set -- --unknown-flag
+env -i PATH=/nonexistent "$SHS_EXE" "$PHASE1_SHS_ENTRY" --unknown-flag >"$TMP_DIR/shs_unk.log" 2>&1
+shs_unk_rc=$?
+[ "$shs_unk_rc" -eq 2 ] || fail "phase1-shs-entry.shs --unknown-flag expected rc=2, got $shs_unk_rc"
+
+# 3. Temp fake seed bundle trust-anchor tests on phase1.sh
+BUNDLE_DIR="$TMP_DIR/seed_bundle"
+EMPTY_BUNDLE_DIR="$TMP_DIR/empty_bundle"
+mkdir -p "$BUNDLE_DIR" "$EMPTY_BUNDLE_DIR"
+printf '#!/bin/sh\necho fake-seed\n' > "$BUNDLE_DIR/simple"
+chmod +x "$BUNDLE_DIR/simple"
+REAL_SHA=$(compute_sha256 "$BUNDLE_DIR/simple") || fail "sha256 tool unavailable"
+CORRUPT_SHA=$(printf '%s' "$REAL_SHA" | sed 's/^./0/; s/^00/ff/')
+if [ "$CORRUPT_SHA" = "$REAL_SHA" ]; then
+  CORRUPT_SHA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+fi
+
+VALID_LOG="$TMP_DIR/phase1_valid_bundle.log"
+sh "$PHASE1_SH" --seed-bundle="$BUNDLE_DIR" --trust-anchor="$REAL_SHA" --dry-run >"$VALID_LOG" 2>&1
+valid_rc=$?
+[ "$valid_rc" -eq 0 ] || fail "phase1.sh valid seed bundle --dry-run failed (rc=$valid_rc): $(cat "$VALID_LOG")"
+grep -q '^PHASE1_PLAN|launcher=phase1\.sh|.*delegate=scripts/bootstrap/phase1-shs-entry\.shs|.*trust=verified' "$VALID_LOG" || fail "phase1.sh valid seed bundle missing verified plan marker"
+grep -q '^PHASE_PLAN|phase=1|product=all|mode=file' "$VALID_LOG" || fail "phase1.sh valid seed bundle missing PHASE_PLAN row"
+
+CORRUPT_LOG="$TMP_DIR/phase1_corrupt_anchor.log"
+sh "$PHASE1_SH" --seed-bundle="$BUNDLE_DIR" --trust-anchor="$CORRUPT_SHA" --dry-run >"$CORRUPT_LOG" 2>&1
+corrupt_rc=$?
+[ "$corrupt_rc" -eq 64 ] || fail "phase1.sh corrupted trust anchor expected exit 64, got $corrupt_rc"
+
+MISSING_LOG="$TMP_DIR/phase1_missing_seed.log"
+sh "$PHASE1_SH" --seed-bundle="$EMPTY_BUNDLE_DIR" --trust-anchor="$REAL_SHA" --dry-run >"$MISSING_LOG" 2>&1
+missing_rc=$?
+[ "$missing_rc" -ne 0 ] || fail "phase1.sh missing seed binary expected non-zero exit, got 0"
+
+COMPAT_LOG="$TMP_DIR/phase1_compat.log"
+sh "$PHASE1_SH" --dry-run >"$COMPAT_LOG" 2>&1
+compat_rc=$?
+[ "$compat_rc" -eq 0 ] || fail "phase1.sh --dry-run compat failed (rc=$compat_rc)"
+grep -q '^PHASE1_PLAN|launcher=phase1\.sh|' "$COMPAT_LOG" || fail "phase1.sh --dry-run compat missing launcher=phase1.sh"
+
+# 4. Verify phase1.bat Windows certutil SHA256 contract
+grep -q 'certutil -hashfile' "$PHASE1_BAT" || fail "phase1.bat missing certutil -hashfile SHA256 check"
+grep -q -- '--seed-bundle' "$PHASE1_BAT" || fail "phase1.bat missing --seed-bundle option"
+grep -q -- '--trust-anchor' "$PHASE1_BAT" || fail "phase1.bat missing --trust-anchor option"
+grep -q 'exit /b 64' "$PHASE1_BAT" || fail "phase1.bat missing fail-closed exit /b 64"
+
+SHS_BIN_SHA=$(compute_sha256 "$SHS_EXE") || SHS_BIN_SHA="unavailable"
+HEAD_SHA=$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null || printf unknown)
+HOST_ARCH=$(uname -m 2>/dev/null || printf unknown)
+HOST_OS=$(uname -s 2>/dev/null || printf unknown)
+
+EVIDENCE_PATH="$ROOT_DIR/doc/08_tracking/evidence/m1_pilot3_shs_bootstrap_aarch64_2026-12-11.sdn"
+if [ "$WRITE_EVIDENCE" -eq 1 ]; then
+  mkdir -p "$ROOT_DIR/doc/08_tracking/evidence"
+  cat > "$EVIDENCE_PATH" <<EOF
+# M1 Pilot 3 genuine shs 0.2 clean-room bootstrap & seed trust-anchor evidence
+version: 1
+date: "2026-12-11"
+milestone: "M1 Pilot 3"
+base_head_oid: "$HEAD_SHA"
+host_os: "$HOST_OS"
+host_arch: "$HOST_ARCH"
+shs_version: "$SHS_VERSION"
+shs_bin_sha256: "$SHS_BIN_SHA"
+clean_room_env: "env -i PATH=/nonexistent"
+checks |check_id, target, expected, observed, status|
+    shs_phase1_entry_clean_room, scripts/bootstrap/phase1-shs-entry.shs, rc=0, rc=$p1_entry_rc, PASS
+    shs_driver_full_clean_room, scripts/bootstrap/bootstrap-shs-driver.shs, rc=0, rc=$drv_rc, PASS
+    shs_phase1_entry_unknown_flag, scripts/bootstrap/phase1-shs-entry.shs, rc=2, rc=$shs_unk_rc, PASS
+    phase1_sh_valid_seed_bundle, scripts/bootstrap/phase1.sh, rc=0, rc=$valid_rc, PASS
+    phase1_sh_corrupt_trust_anchor, scripts/bootstrap/phase1.sh, rc=64, rc=$corrupt_rc, PASS
+    phase1_sh_missing_seed_binary, scripts/bootstrap/phase1.sh, rc!=0, rc=$missing_rc, PASS
+    phase1_sh_compat_dry_run, scripts/bootstrap/phase1.sh, rc=0, rc=$compat_rc, PASS
+    phase1_bat_certutil_contract, scripts/bootstrap/phase1.bat, present, present, PASS
+status: "PASS"
+EOF
+fi
+
+printf 'PASS — clean-room shs bootstrap & phase1 trust-anchor verified (8/8 checks, shs=%s)\n' "$SHS_VERSION"
+exit 0
