@@ -277,6 +277,18 @@ fn _sdn_indent(line: text) -> i64:
         i = i + 1
     i
 
+# Decode a mapping key token. JSON-form documents ({"k": "v"}) reach the block
+# mapper with the key quotes still attached; decode quoted keys so .get("k")
+# works instead of .get("\"k\""). Unterminated or undecodable quotes keep the
+# raw token rather than failing the whole document.
+fn _sdn_decode_key(raw_key: text) -> text:
+    if raw_key.byte_len() >= 2 and raw_key.starts_with("\"") and raw_key.ends_with("\""):
+        match sdn_decode_quoted_scalar_v1(raw_key):
+            case Ok(k): k
+            case Err(_reason): raw_key
+    else:
+        raw_key
+
 # Parse a block of `key: value` / `key = value` lines whose indentation is
 # >= `indent` into a Dict. A key with an empty value followed by more-indented
 # lines nests those lines as its value (indent-based hierarchy). Returns the
@@ -317,7 +329,7 @@ fn _sdn_parse_block(lines: [text], start: i64, indent: i64) -> Result<(SdnValue,
                         m[tbl.2] = tbl.0
                         i = tbl.1
                 else:
-                    val key = t.slice(0, ci).trim()
+                    val key = _sdn_decode_key(t.slice(0, ci).trim())
                     val valstr = _sdn_strip_inline_comment(t.slice(ci + 1, t.byte_len())).trim()
                     if valstr == "":
                         # Nested block. A deeper-indented run of `- ` lines is a
@@ -596,7 +608,7 @@ fn _sdn_parse_inline_dict(s: text) -> SdnValue:
         for pair in _sdn_split_top_commas(inner):
             val ci = _sdn_top_sep(pair)
             if ci >= 0:
-                val key = pair.slice(0, ci).trim()
+                val key = _sdn_decode_key(pair.slice(0, ci).trim())
                 val valstr = pair.slice(ci + 1, pair.byte_len()).trim()
                 match parse(valstr):
                     case Ok(v):
@@ -931,7 +943,7 @@ fn _sdn_span_block(lines: [text], start: i64, indent: i64, prefix: text, line_ba
                 if t.starts_with("#") or ci < 0:
                     i = i + 1
                 else:
-                    val key = t.slice(0, ci).trim()
+                    val key = _sdn_decode_key(t.slice(0, ci).trim())
                     val valstr = _sdn_strip_inline_comment(t.slice(ci + 1, t.byte_len())).trim()
                     val path = _sdn_join_path(prefix, key)
                     out.push(SdnSpanEntry(path: path, line: line_base + i + 1, col: ind + 1))
@@ -1078,7 +1090,7 @@ fn _sdn_issue_block(lines: [text], start: i64, indent: i64, prefix: text, line_b
                 if t.starts_with("#") or ci < 0:
                     i = i + 1
                 else:
-                    val key = t.slice(0, ci).trim()
+                    val key = _sdn_decode_key(t.slice(0, ci).trim())
                     val valstr = _sdn_strip_inline_comment(t.slice(ci + 1, t.byte_len())).trim()
                     val path = _sdn_join_path(prefix, key)
                     if _sdn_list_has(seen, key):
