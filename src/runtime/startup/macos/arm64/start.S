@@ -14,13 +14,11 @@
  */
 
     .section __TEXT,__text
-    .global _main
     .global __start
 
     .p2align 2
 
 __start:
-_main:
     /* Extract argc, argv, envp from stack */
     ldr     x0, [sp]               /* argc */
     add     x1, sp, #8             /* argv = sp + 8 */
