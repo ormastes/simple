@@ -951,6 +951,7 @@ void     rt_trap_div_zero(int64_t is_modulo);
 double   rt_typed_f64_at(SplArray* array, int64_t idx);
 int8_t   rt_typed_f64_set(SplArray* array, int64_t idx, double value);
 int8_t   rt_typed_f64_push(SplArray* array, double value);
+double   rt_float_array_numeric_input(int64_t value, int64_t bits);
 void     rt_typed_f64_store_type_trap(void);
 int64_t  rt_typed_words_u64_raw_data_at(int64_t data_ptr, int64_t idx);
 int8_t   rt_typed_words_u64_store_known_data_at(

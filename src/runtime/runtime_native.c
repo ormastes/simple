@@ -13537,6 +13537,24 @@ void rt_typed_f64_store_type_trap(void) {
     exit(70);
 }
 
+/* Convert a tagged input at a statically floating assignment boundary.
+ * Keep the signedness of wide boxes and round directly to the target width. */
+double rt_float_array_numeric_input(int64_t value, int64_t bits) {
+    if (rt_core_is_float(value)) {
+        double f = rt_core_as_float(value);
+        return bits == 32 ? (double)(float)f : f;
+    }
+    RtCoreUInt* u = rt_core_as_heap_uint(value);
+    if (u) return bits == 32 ? (double)(float)u->value : (double)u->value;
+    RtCoreWideInt* wide = rt_core_as_heap_int(value);
+    if (wide || rt_core_is_int(value)) {
+        int64_t i = wide ? wide->value : rt_core_as_int(value);
+        return bits == 32 ? (double)(float)i : (double)i;
+    }
+    fprintf(stderr, "Runtime error: expected a numeric value for a floating array element.\n");
+    exit(70);
+}
+
 /* A packed [f64] source extended into a [u64] destination (reachable only
  * through any/unsafe): a float is not converted into an integer word, so this
  * is a type error, reported before the destination changes. Twin of the Rust

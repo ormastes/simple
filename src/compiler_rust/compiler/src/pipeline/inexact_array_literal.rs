@@ -26,6 +26,7 @@ struct Check<'a> {
     scopes: Vec<HashMap<String, (Option<NumericKind>, Option<String>)>>,
     functions: HashMap<&'a str, Option<&'a FunctionDef>>,
     fields: HashMap<&'a str, &'a [Field]>,
+    method_results: HashMap<(&'a str, &'a str), Option<&'a Type>>,
     // An explicitly erased destination suppresses inference for this literal.
     expected: HashMap<*const Expr, Option<NumericKind>>,
     return_kinds: Vec<Option<Option<NumericKind>>>,
@@ -47,14 +48,36 @@ impl<'a> Check<'a> {
                 }
                 Node::Struct(s) => {
                     check.fields.insert(&s.name, &s.fields);
+                    check.register_methods(&s.name, &s.methods);
                 }
                 Node::Class(c) => {
                     check.fields.insert(&c.name, &c.fields);
+                    check.register_methods(&c.name, &c.methods);
                 }
+                Node::Impl(imp) => {
+                    if let Type::Simple(owner) = &imp.target_type {
+                        check.register_methods(owner, &imp.methods);
+                    }
+                }
+                Node::Extend(ext) => check.register_methods(&ext.target_type, &ext.methods),
                 _ => {}
             }
         }
         check
+    }
+
+    fn register_methods(&mut self, owner: &'a str, methods: &'a [FunctionDef]) {
+        for method in methods {
+            let result = method.return_type.as_ref();
+            self.method_results
+                .entry((owner, &method.name))
+                .and_modify(|previous| {
+                    if *previous != result {
+                        *previous = None;
+                    }
+                })
+                .or_insert(result);
+        }
     }
 
     fn lookup(&self, name: &str) -> Option<&(Option<NumericKind>, Option<String>)> {
@@ -72,6 +95,11 @@ impl<'a> Check<'a> {
     fn declared_type(&self, expr: &Expr) -> Option<&'a Type> {
         match expr {
             Expr::Call { callee, .. } => self.callable(callee)?.return_type.as_ref(),
+            Expr::MethodCall { receiver, method, .. } => self
+                .method_results
+                .get(&(self.class_name(receiver)?, method.as_str()))
+                .copied()
+                .flatten(),
             Expr::FieldAccess { receiver, field } => self
                 .fields
                 .get(self.class_name(receiver)?)
@@ -103,7 +131,7 @@ impl<'a> Check<'a> {
                     _ => None,
                 }
             }
-            Expr::FieldAccess { .. } => match self.declared_type(expr)? {
+            Expr::FieldAccess { .. } | Expr::MethodCall { .. } => match self.declared_type(expr)? {
                 Type::Simple(name) => Some(name),
                 _ => None,
             },
@@ -397,6 +425,12 @@ struct Pixel:
     alpha: f32
 fn field_context(p: Pixel):
     val from_field = [16777217, p.alpha]
+
+class Meter:
+    fn scalar() -> f32: 0.0f32
+fn method_context(m: Meter, unknown):
+    val from_method = [16777217, m.scalar()]
+    val erased_method = [16777217, unknown.scalar()]
 "#;
         let module = simple_parser::Parser::new(source).parse().unwrap();
         let mut check = Check::for_module(&module);
@@ -418,7 +452,8 @@ fn field_context(p: Pixel):
                 (17, 16777219, 16777220, "f32"),
                 (18, 9007199254740993, 9007199254740992, "f64"),
                 (19, 16777217, 16777216, "f32"),
-                (24, 16777217, 16777216, "f32")
+                (24, 16777217, 16777216, "f32"),
+                (29, 16777217, 16777216, "f32")
             ]
         );
     }

@@ -122,19 +122,10 @@ impl Lowerer {
                     self.reject_uninferred(h, "a numeric array with an uninferred element", ctx)?;
                 }
             }
-            if matches!(elem_ty, TypeId::F32 | TypeId::F64) {
-                if let Some(bad) = hir_exprs.iter().find(|h| !is_integer_type(h.ty) && !matches!(h.ty, TypeId::F32 | TypeId::F64)) {
-                    if declared.is_some() {
-                        return Err(LowerError::Unsupported(format!(
-                            "{} array element of type `{}` cannot initialize `{}`; convert the element explicitly",
-                            crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
-                            self.signature_type_name(bad.ty),
-                            self.signature_type_name(elem_ty),
-                        )));
-                    }
-                } else {
-                    hir_exprs = hir_exprs.into_iter().map(|h| super::numeric_array::widen_element(h, elem_ty)).collect();
-                }
+            if matches!(elem_ty, TypeId::F32 | TypeId::F64)
+                && (declared.is_some() || hir_exprs.iter().all(|h| is_integer_type(h.ty) || matches!(h.ty, TypeId::F32 | TypeId::F64)))
+            {
+                hir_exprs = hir_exprs.into_iter().map(|h| self.float_array_input(h, elem_ty, ctx)).collect::<LowerResult<_>>()?;
             }
 
             let arr_ty = self.module.types.register(HirType::Array {
@@ -173,7 +164,7 @@ impl Lowerer {
             self.expected_target_type = elem_target;
             let hir_value = self.lower_expr(value, ctx)?;
             let hir_value = match elem_target {
-                Some(t @ (TypeId::F32 | TypeId::F64)) => super::numeric_array::widen_element(hir_value, t),
+                Some(t @ (TypeId::F32 | TypeId::F64)) => self.float_array_input(hir_value, t, ctx)?,
                 _ => hir_value,
             };
             self.expected_target_type = None;

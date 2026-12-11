@@ -2756,6 +2756,24 @@ fn typed_f64_store_type_trap() -> ! {
     std::process::exit(70);
 }
 
+/// Checked conversion at a statically floating array assignment boundary.
+#[no_mangle]
+pub extern "C" fn rt_float_array_numeric_input(value: RuntimeValue, bits: i64) -> f64 {
+    if value.is_float() {
+        let f = value.as_float();
+        return if bits == 32 { f64::from(f as f32) } else { f };
+    }
+    if let Some(u) = value.as_heap_u64() {
+        return if bits == 32 { f64::from(u as f32) } else { u as f64 };
+    }
+    if let Some(i) = value.as_heap_i64().or_else(|| value.is_int().then(|| value.as_int())) {
+        return if bits == 32 { f64::from(i as f32) } else { i as f64 };
+    }
+    eprintln!("Runtime error: expected a numeric value for a floating array element.");
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(70);
+}
+
 /// A packed `[f64]` source extended into a `[u64]` destination (reachable
 /// only through `any`/unsafe). Same report and exit status as the C lane's
 /// `spl_core_f64_into_words_trap`.

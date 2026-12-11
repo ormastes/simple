@@ -1519,7 +1519,7 @@ impl Lowerer {
                     Self::narrowed_payload_read(value, ctx)
                 };
                 let value = if compound_assign_binop(assign.op).is_none() {
-                    self.coerce_array_store(&target, value)
+                    self.coerce_array_store(&target, value, ctx)?
                 } else {
                     value
                 };

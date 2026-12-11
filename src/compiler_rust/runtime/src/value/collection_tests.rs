@@ -150,6 +150,21 @@ fn with_simd_tier_override<T>(value: &str, test: impl FnOnce() -> T) -> T {
 // ============================================================================
 
 #[test]
+fn float_array_numeric_input_preserves_signedness_and_target_rounding() {
+    use super::rt_float_array_numeric_input;
+
+    let signed = RuntimeValue::from_int(i64::MIN);
+    let unsigned = RuntimeValue::from_u64(u64::MAX);
+    // Just above an f32 halfway point; first converting through f64 would
+    // lose the low bit and round to the other f32.
+    let midpoint_plus_one = (1_u64 << 62) + (1_u64 << 38) + 1;
+    let precise = RuntimeValue::from_u64(midpoint_plus_one);
+    assert_eq!(rt_float_array_numeric_input(signed, 64), i64::MIN as f64);
+    assert_eq!(rt_float_array_numeric_input(unsigned, 64), u64::MAX as f64);
+    assert_eq!(rt_float_array_numeric_input(precise, 32), f64::from(midpoint_plus_one as f32));
+}
+
+#[test]
 fn test_array_new() {
     let array = rt_array_new(10);
     assert!(array.is_heap());

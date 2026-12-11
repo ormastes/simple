@@ -20,7 +20,7 @@ An array literal whose statically numeric elements include both integers and flo
 | Feature IDs | REQ-1144 |
 | Category | Language Features |
 | Status | Active |
-| Requirements | doc/08_tracking/todo/todo_db.sdn (row 1144) |
+| Requirements | doc/08_tracking/todo/todo_db.sdn |
 | Plan | N/A |
 | Design | doc/05_design/language/type_system/no_any_inference_generics.md |
 | Research | N/A |
@@ -52,7 +52,7 @@ represents that integer exactly. An explicit [f32] uses its own precision.
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 7 lines folded for reproduction.
+Runnable source: 10 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -63,6 +63,9 @@ expect(right[1] == 4).to_equal(true)
 expect(left[0] + right[0] == 1.5).to_equal(true)
 val result = [1, mixed_add_float(2)]
 expect(result[0] + result[1] == 3.0).to_equal(true)
+val reading = MixedArrayReading(measurement: 0.25)
+val method_result = [1, reading.read()]
+expect(mixed_erased_equal(method_result[0], 1.0)).to_equal(true)
 ```
 
 </details>
@@ -72,7 +75,7 @@ expect(result[0] + result[1] == 3.0).to_equal(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 6 lines folded for reproduction.
+Runnable source: 8 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -82,6 +85,8 @@ values[0] = 4
 expect(values[0] + values[1] + values[2] == 9.0).to_equal(true)
 values = [2, 3]
 expect(values[1] == 3.0).to_equal(true)
+expect(mixed_store_numeric(-3) == -6.0).to_equal(true)
+expect(mixed_store_numeric(2.5) == 5.0).to_equal(true)
 ```
 
 </details>
@@ -179,7 +184,7 @@ expect(small.contains(16777217)).to_equal(false)
 
 ## Related Documentation
 
-- **Requirements:** `doc/08_tracking/todo/todo_db.sdn (row 1144)`
+- **Requirements:** `doc/08_tracking/todo/todo_db.sdn`
 - **Design:** `doc/05_design/language/type_system/no_any_inference_generics.md`
 
 

@@ -500,6 +500,7 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_typed_f64_at" => value::rt_typed_f64_at as *const () as usize,
         "rt_typed_f64_set" => value::rt_typed_f64_set as *const () as usize,
         "rt_typed_f64_push" => value::rt_typed_f64_push as *const () as usize,
+        "rt_float_array_numeric_input" => value::rt_float_array_numeric_input as *const () as usize,
         "rt_typed_f64_store_type_trap" => value::rt_typed_f64_store_type_trap as *const () as usize,
         "rt_typed_words_i64_at" => value::rt_typed_words_i64_at as *const () as usize,
         "rt_typed_words_i64_set" => value::rt_typed_words_i64_set as *const () as usize,

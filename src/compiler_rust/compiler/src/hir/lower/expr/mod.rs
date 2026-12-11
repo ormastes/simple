@@ -2919,7 +2919,8 @@ impl Lowerer {
                 }
             }
             ("push" | "append", Some(target @ (TypeId::F64 | TypeId::F32)), [arg]) => {
-                vec![numeric_array::widen_element(self.lower_expr(&arg.value, ctx)?, target)]
+                let value = self.lower_expr(&arg.value, ctx)?;
+                vec![self.float_array_input(value, target, ctx)?]
             }
             ("has" | "contains" | "index_of" | "last_index_of", Some(target @ (TypeId::F64 | TypeId::F32)), [arg]) => {
                 let needle = self.lower_expr(&arg.value, ctx)?;

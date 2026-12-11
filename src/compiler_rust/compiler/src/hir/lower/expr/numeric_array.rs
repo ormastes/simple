@@ -2,6 +2,7 @@
 use simple_parser::ast::Mutability;
 
 use crate::hir::lower::context::FunctionContext;
+use crate::hir::lower::error::{LowerError, LowerResult, LOWERING_TYPE_ERROR_TAG};
 use crate::hir::lower::lowerer::Lowerer;
 use crate::hir::types::*;
 
@@ -69,9 +70,30 @@ fn float_literal(integer: i128, target: TypeId) -> f64 {
     }
 }
 
-pub(super) fn widen_element(value: HirExpr, target: TypeId) -> HirExpr {
+fn convert_element(value: HirExpr, target: TypeId) -> HirExpr {
     if !matches!(target, TypeId::F32 | TypeId::F64) {
         return value;
+    }
+    if value.ty == TypeId::ANY {
+        let bits = if target == TypeId::F32 { 32 } else { 64 };
+        let input = HirExpr {
+            kind: HirExprKind::BuiltinCall {
+                name: "rt_float_array_numeric_input".into(),
+                args: vec![
+                    value,
+                    HirExpr {
+                        kind: HirExprKind::Integer(bits),
+                        ty: TypeId::I64,
+                    },
+                ],
+            },
+            ty: TypeId::F64,
+        };
+        return if target == TypeId::F32 {
+            cast(input, target)
+        } else {
+            input
+        };
     }
     if let Some(n) = literal_integer(&value) {
         let rounded = float_literal(n, target);
@@ -188,10 +210,33 @@ impl Lowerer {
         matches!(*element, TypeId::F32 | TypeId::F64).then_some(*element)
     }
 
-    pub(in crate::hir::lower) fn coerce_array_store(&self, target: &HirExpr, value: HirExpr) -> HirExpr {
+    pub(super) fn float_array_input(
+        &mut self,
+        value: HirExpr,
+        target: TypeId,
+        ctx: &FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        if value.ty == TypeId::ANY {
+            self.reject_uninferred(&value, "a floating array element", ctx)?;
+        } else if integer_width(value.ty).is_none() && !matches!(value.ty, TypeId::F32 | TypeId::F64) {
+            return Err(LowerError::Unsupported(format!(
+                "{LOWERING_TYPE_ERROR_TAG} array element of type `{}` cannot initialize `{}`",
+                self.signature_type_name(value.ty),
+                self.signature_type_name(target)
+            )));
+        }
+        Ok(convert_element(value, target))
+    }
+
+    pub(in crate::hir::lower) fn coerce_array_store(
+        &mut self,
+        target: &HirExpr,
+        value: HirExpr,
+        ctx: &FunctionContext,
+    ) -> LowerResult<HirExpr> {
         match self.indexed_float_element(target) {
-            Some(ty) => widen_element(value, ty),
-            None => value,
+            Some(ty) => self.float_array_input(value, ty, ctx),
+            None => Ok(value),
         }
     }
 }
