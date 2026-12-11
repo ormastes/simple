@@ -27,7 +27,7 @@ Neovim plugin for the [Simple programming language](https://github.com/nicholasg
 
 ```lua
 {
-  "nicholasgasior/simple.nvim",
+  "ormastes/simple.nvim",
   ft = "simple",
   opts = {},
 }
@@ -37,7 +37,7 @@ Neovim plugin for the [Simple programming language](https://github.com/nicholasg
 
 ```lua
 use {
-  "nicholasgasior/simple.nvim",
+  "ormastes/simple.nvim",
   config = function()
     require("simple").setup()
   end,

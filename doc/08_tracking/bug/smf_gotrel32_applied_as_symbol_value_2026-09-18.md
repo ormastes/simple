@@ -3,7 +3,7 @@
 **Date:** 2026-09-18
 **Found by:** Fable, while writing the linker design
 (`doc/05_design/compiler/linker/mold_mdsocpp_linker_design.md` §4).
-**Status:** open. This is a **latent** defect: no reproducer has been run yet.
+**Status:** fix-implemented-verification-pending (2026-12-11 — see end; latent defect fixed by lane A4b, dynlib pin added)
 
 ## Symptom (static analysis)
 
@@ -36,3 +36,33 @@ lane A4a).
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 latent defect, no reproducer run; rule choice needs the linker-plan owner with a golden. Left as recorded.
+---
+
+## Disposition 2026-12-11 (lane sub4-smf-bugs, branch work/sub4-smf-bugs-20261211)
+
+**Status: fix-implemented-verification-pending** — the named defect (wire 4
+applied with S = the symbol's own address) is no longer present in any live
+loader; this lane adds the missing dynlib pin.
+
+Re-read at release/1.0.0 tip `9a02d81c797`:
+
+- `99.loader/module_loader_compat.spl` and `99.loader/loader/object_mapper.spl`
+  synthesize a per-module GOT (one 8-byte RW slot per distinct wire-4 target)
+  and pass the slot address as S (lane A4b). Pinned by
+  `test/01_unit/compiler/loader/loader_reloc_wire4_spec.spl`: 5/5 pass.
+- `os/smf/smf_dynlib.spl` `smf_dynlib_apply_relocation` refuses wire 4
+  (`"GotRel32 requires GOT synthesis ..."`) before any write. This had no spec.
+  New pin: `test/01_unit/os/smf/smf_dynlib_gotrel32_pin_spec.spl`.
+  Red by mutation (reject removed, wire 4 routed through the 32-bit write path,
+  reproducing the old behaviour): `✗ refuses GotRel32 ... called unwrap_err on Ok`,
+  1/2. Restored source: 2/2 pass.
+- Stale "both live loaders currently pass the symbol's own address" comments
+  in `gpu_smf/smf_reloc_formulas.spl` and `smf_reloc_formulas_spec.spl` updated.
+
+**Named residual (not a wrong-value defect):** smf_dynlib cannot *load* a
+module with a GOTPCREL site at all. Adding a GOT there would need a new RW
+mapping that rides `DYNSMF_MAPPER` rollback, receipts (`mapped_count`) and
+close, and stays within rel32 range of the code segment. Not done here; it
+fails closed today.
+
+Evidence binary /home/yoon/dev/simple/bin/local/simple (55214880 bytes, mtime 2026-12-07 14:41:41, --version: Rust bootstrap seed warning banner).

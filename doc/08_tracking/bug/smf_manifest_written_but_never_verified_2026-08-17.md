@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Filed:** 2026-08-17
-**Status:** PARTIALLY FIXED (source_hash verification landed; options/config check still open)
+**Status:** fix-implemented-verification-pending (source_hash check 2026-08-17; options/config check 2026-12-11 — see end)
 **Area:** compiler / cache consistency
 
 ## Claim audit vs `.claude/rules/commands.md`
@@ -112,3 +112,74 @@ and on iface/ABI gate non-admission). The still-open items stand:
 3. Dependency-aware rebuild stays out of scope per the record.
 
 No code change this lane; recorded for the owning cache lane.
+
+---
+
+## Options/config check implemented 2026-12-11 (lane sub4-smf-bugs)
+
+**Status: fix-implemented-verification-pending.**
+
+The 2026-11-13 reason for not doing this ("a NO-OP while `rt_hash_text`
+returns 0") no longer holds: that bug is RESOLVED, and `try_load_smf_cached`
+no longer calls `validate_smf` at all, so there is no options hash to pass.
+Unit identity already compares iface/ABI/target/profile/families between the
+row and the SMF image, but nothing compared the row with the *run*.
+
+- `smf_manifest_entry_matches_build_config` (`watcher/smf_manifest.spl`),
+  fail-closed: `gc_off`, `release`, `debug_info`, `opt_level`, `profile`
+  must equal; `allowed_families` compare as sets; a requested backend of
+  `auto`/`""` does not constrain, an explicit one must equal (an empty
+  recorded backend never matches it).
+- `smf_cached_entry_matches_run_options` (`driver_api_interpret.spl`) applies
+  it with the fallback interpret's own options
+  (`driver_interpret_compile_options_v1`, opt level via
+  `compileoptions_effective_mir_opt_level`, the same normalisation the
+  `compile_to_smf` writer records). `try_load_smf_cached` calls it after the
+  source-hash check and before reading the SMF; a mismatch is a miss.
+- A watcher-default row (`watcher_config_default`: auto/0/false/true/false/dev/[])
+  still matches a plain interpret run.
+
+Spec `test/01_unit/compiler/80.driver/smf_manifest_build_config_verification_spec.spl`:
+red 0/10 (functions not found; wiring check `expected -1 to be greater than ...`),
+green 10/10. Neighbours: `rb_load_cached_admission_spec` 4/4,
+`smf_unit_identity_roundtrip_spec` 4/4,
+`smf_manifest_source_hash_verification_spec` 6/7 before and after (the failing
+example calls `smf_manifest_entry_new_with_iface_and_mcdc`, which does not
+exist in src — pre-existing, not this change).
+
+Still open, unchanged: writer/reader manifest path mismatch (owner decision),
+dependency-aware rebuild (out of scope).
+
+Evidence binary /home/yoon/dev/simple/bin/local/simple (55214880 bytes, mtime 2026-12-07 14:41:41, --version: Rust bootstrap seed warning banner).
+
+### Follow-up 2026-12-11: default writer rows must hit (Fable review)
+
+Probed the defaults a plain `native-build hello.spl --emit-smf` resolves
+(`cli_native_build_resolve_mode_v1` + `focused_native_build_target_profile_v1`
+on the evidence binary): `release=false backend=llvm opt=2
+debug_info=line-tables (true) profile=dev`, families `[]`. The first gate
+compared opt_level against the plain run's effective level 0, so that row
+could never hit. opt_level is a speed knob: it is now compared only when the
+run requests one (`CompileOptions.opt_level` is `Some`); release/debug_info/
+gc_off/profile/families stay strict.
+
+Found while building the hit harness: **no row could ever be a full hit
+before this lane either** — `try_load_smf_cached` reached
+`validate_dependencies`, which was private in `cache/cache_validator.spl`, and
+died with a semantic visibility error. It is now `pub`.
+
+`try_load_smf_cached` is split into `smf_cached_admit_path` (every admission
+check, no execution; `Ok(Some(smf_path))` / `Ok(None)` / `Err`) plus the run.
+`rb_load_cached_admission_spec` gains fully admissible artifacts (source hash,
+dependency, unit identity): default native-build row and default watcher row
+are admitted, `--release` and no-debug-info rows miss. Red: with the old
+opt rule restored by mutation, `expected <miss> to equal
+build/smf/rbload_<pid>_nbdefault.smf` (7/8); first attempt before the split
+also hit the `validate_dependencies` visibility error. Green 8/8;
+build-config spec 11/11; unit identity roundtrip 4/4.
+
+Not admission, recorded for the seed owner: executing an admitted stub SMF on
+the 2026-12-07 seed throws `unknown extern function: rt_file_view_map_ro_open_v1`
+on the first execution in a process (the name is absent from that binary,
+present in the seed source), which is why the harness asserts admission
+rather than execution.
