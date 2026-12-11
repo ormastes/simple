@@ -417,3 +417,17 @@ The broader bug remains open for correcting the static provider model,
 qualifying a current release artifact, and deciding whether to add the
 link-artifact comparison to the existing static Windows ratchet.
 Astra reviewed the artifact and evidence scope.
+
+### Static census follow-up
+
+The target census now checks the hosted Rust runtime modules alongside the
+seed's Rust sources. The 11 Win32 entries retain their C `file_list`
+exclusion and report `target_excluded_not_actionable` with reason
+`file_list:rust_definition`. The Windows scan found 5,004 C definition sites,
+45 non-actionable exclusions and zero actionable exclusions. The ratchet's
+empty Windows baseline requires evidence from a successful source scan.
+
+Current-release GNU link qualification remains open. At release pin
+`fbf2060792ba36ec25d3c136d6fc89a2e911d5de`, the Windows GNU build stopped
+during LLVM-MinGW extraction after the checksum step. It produced neither
+the executable nor its matching native runtime archive. [Windows GNU CI job](https://github.com/ormastes/simple/actions/runs/48892086882/job/150360968959)
