@@ -333,6 +333,13 @@ bootstrap_stage3_windows_frontend_environment() {
     printf '%s\n' "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$bootstrap_stage3_policy_budget"
 }
 
+bootstrap_stage3_is_windows_shell() {
+    case "$(uname -s 2>/dev/null)" in
+        MSYS*|MINGW*|CYGWIN*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 bootstrap_stage3_run_transcribed() {
     bootstrap_stage3_run_transcript=$1
     bootstrap_stage3_run_cwd=$2
@@ -429,31 +436,29 @@ bootstrap_stage3_run_transcribed() {
     if [ "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" = enforce ]; then
         bootstrap_stage3_run_shard_budget=$bootstrap_stage3_run_rss_cap
     fi
-    case "$(uname -s 2>/dev/null || echo unknown)" in
-        MSYS*|MINGW*|CYGWIN*)
-            bootstrap_stage3_windows_frontend_policy "$@" >/dev/null || return 1
-            # This frontend share is distinct from the enclosing reservation
-            # and from RSS enforcement: leave room for the parent and tools.
-            # Owners may allocate a smaller share, never enlarge this default
-            # into CPU-count fanout. Record the effective share in explicit-env.
-            # The compiler has a one-worker floor: a smaller share is NOT an
-            # RSS limit. The enclosing owner must still admit one whole worker
-            # plus its parent, and the watchdog retains memory enforcement.
-            bootstrap_stage3_run_frontend_rows=$(bootstrap_stage3_windows_frontend_environment \
-                "$bootstrap_stage3_run_rss_cap" "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" \
-                "${SIMPLE_BOOTSTRAP_FRONTEND_MEMORY_BUDGET_KIB:-3000000}" \
-                "$bootstrap_stage3_run_rss_ceiling") || return 1
-            while IFS= read -r bootstrap_stage3_run_frontend_row; do
-                case "$bootstrap_stage3_run_frontend_row" in
-                    SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=*)
-                        bootstrap_stage3_run_shard_budget=${bootstrap_stage3_run_frontend_row#*=} ;;
-                    *) set -- "$bootstrap_stage3_run_frontend_row" "$@" ;;
-                esac
-            done <<EOF
+    if bootstrap_stage3_is_windows_shell; then
+        bootstrap_stage3_windows_frontend_policy "$@" >/dev/null || return 1
+        # This frontend share is distinct from the enclosing reservation
+        # and from RSS enforcement: leave room for the parent and tools.
+        # Owners may allocate a smaller share, never enlarge this default
+        # into CPU-count fanout. Record the effective share in explicit-env.
+        # The compiler has a one-worker floor: a smaller share is NOT an
+        # RSS limit. The enclosing owner must still admit one whole worker
+        # plus its parent, and the watchdog retains memory enforcement.
+        bootstrap_stage3_run_frontend_rows=$(bootstrap_stage3_windows_frontend_environment \
+            "$bootstrap_stage3_run_rss_cap" "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" \
+            "${SIMPLE_BOOTSTRAP_FRONTEND_MEMORY_BUDGET_KIB:-3000000}" \
+            "$bootstrap_stage3_run_rss_ceiling") || return 1
+        while IFS= read -r bootstrap_stage3_run_frontend_row; do
+            case "$bootstrap_stage3_run_frontend_row" in
+                SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=*)
+                    bootstrap_stage3_run_shard_budget=${bootstrap_stage3_run_frontend_row#*=} ;;
+                *) set -- "$bootstrap_stage3_run_frontend_row" "$@" ;;
+            esac
+        done <<EOF
 $bootstrap_stage3_run_frontend_rows
 EOF
-            ;;
-    esac
+    fi
     set -- "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$bootstrap_stage3_run_shard_budget" "$@"
     for bootstrap_stage3_run_directory in "$bootstrap_stage3_run_home" \
         "$bootstrap_stage3_run_tmpdir"; do
@@ -1055,10 +1060,13 @@ bootstrap_stage3_resume_shard_budget() (
         bootstrap_tree_rss_resolve "$jobs" "$root" || return 1
         cap=$bootstrap_tree_rss_cap_kib
     fi
-    case "$(uname -s)" in
-        MSYS*|MINGW*|CYGWIN*)
-            rows=$(bootstrap_stage3_windows_frontend_environment "$cap" "$mode"                 "${SIMPLE_BOOTSTRAP_FRONTEND_MEMORY_BUDGET_KIB:-3000000}" "${bootstrap_tree_rss_ceiling_kib:-$cap}") || return 1
-            printf '%s\n' "$rows" | sed -n 's/^SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=//p' ;;
-        *) if [ "$mode" = enforce ]; then printf '%s\n' "$cap"; else printf '0\n'; fi ;;
-    esac
+    if bootstrap_stage3_is_windows_shell; then
+        rows=$(bootstrap_stage3_windows_frontend_environment "$cap" "$mode" \
+            "${SIMPLE_BOOTSTRAP_FRONTEND_MEMORY_BUDGET_KIB:-3000000}" "${bootstrap_tree_rss_ceiling_kib:-$cap}") || return 1
+        printf '%s\n' "$rows" | sed -n 's/^SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=//p'
+    elif [ "$mode" = enforce ]; then
+        printf '%s\n' "$cap"
+    else
+        printf '0\n'
+    fi
 )
