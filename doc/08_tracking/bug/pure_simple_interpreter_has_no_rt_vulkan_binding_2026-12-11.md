@@ -1,0 +1,114 @@
+# Pure-Simple interpreter has no rt_vulkan_* binding, so Vulkan is unavailable under self-hosted `run`
+
+- **ID:** pure_simple_interpreter_has_no_rt_vulkan_binding_2026-12-11
+- **Status:** open
+- **Severity:** P2. No Vulkan program can run under the self-hosted `run`.
+  The library fails closed with an error rather than crashing.
+- **Found by:** sub4-p2-deep lane, 2026-12-11, while diagnosing the
+  `INIT_FAIL` left over from `stage2_binary_vulkan_backend_init_segfault_2026-08-09`.
+- **Area:** `src/compiler/70.backend/backend/interpreter_run_abi.spl`
+  (the extern dispatch table of the pure-Simple HIR interpreter), as it
+  interacts with `src/lib/nogc_sync_mut/gpu/engine2d/sffi_vulkan.spl`.
+
+## Symptom
+
+`VulkanBackend.init(64, 64)` returns false on the self-hosted binary.
+`VulkanSession.init()` returns status 1 with `init_error = "availability"`,
+and `last_error` reads `Vulkan shared session initialization failed: availability`.
+NVIDIA and lavapipe fail the same way, because no driver call is ever made.
+
+The Rust seed (`SIMPLE_EXECUTION_MODE=interpret`) prints `VK_PROBE PASS`
+on the same host.
+
+## Root cause
+
+The self-hosted `run` executes user code in the pure-Simple HIR interpreter,
+for the default lane and for `SIMPLE_EXECUTION_MODE=jit` and `=cranelift`
+alike. Evidence: `rt_atomic_int_new` returns a handle from
+`INTERP_ATOMIC_HANDLE_BASE` (2097152), and `rt_is_interpreter_runtime()` is true.
+
+That interpreter binds externs only through its ABI table
+(`try_owned_run_abi_typed`). The table has no `rt_vulkan_*` entries, so a
+call raises `unbound extern function: rt_vulkan_is_available (no runtime binding)`
+(`interpreter_calls.spl:656`; owner decision 2026-12-04 made this an error
+rather than a silent nil). This is true even though the binary itself links
+real `rt_vulkan_*` symbols.
+
+`sffi_vulkan.spl` checks for this case first, with `_vk_is_pure_hir_interpreter()`
+(added in `96d21cd1011`, 2026-12-09). `vulkan_sffi_is_available()` then
+returns false before any extern call, which `VulkanSession.init` reports as
+`availability`. CUDA behaves the same way: `interpreter_cuda_abi` returns
+only "unavailable" sentinels.
+
+So this is neither a codegen bug nor a Vulkan-library bug. The pure-Simple
+interpreter has no Vulkan extern surface.
+
+## Reproducer
+
+This runs from inside the checkout, because `run` and `native-build` refuse
+an entry outside the git root. The file used was `build/vkprobe/vk_diag.spl`,
+which is gitignored, so it is inlined here:
+
+```simple
+use std.nogc_sync_mut.sffi.concurrent.{atomic_int_new, atomic_int_free}
+extern fn rt_is_interpreter_runtime() -> bool
+extern fn rt_vulkan_is_available() -> bool
+extern fn rt_vulkan_init() -> bool
+extern fn rt_vulkan_device_count() -> i64
+extern fn rt_vulkan_get_last_error() -> text
+fn main() -> i64:
+    val probe = atomic_int_new(0)
+    print "DIAG atomic_probe={probe} pure_hir={probe >= 2097152 and probe < 3145728}"
+    print "DIAG rt_is_interpreter_runtime={rt_is_interpreter_runtime()}"
+    print "DIAG rt_vulkan_is_available={rt_vulkan_is_available()}"
+    print "DIAG rt_vulkan_init={rt_vulkan_init()}"
+    print "DIAG rt_vulkan_device_count={rt_vulkan_device_count()}"
+    print "DIAG last_error=[{rt_vulkan_get_last_error()}]"
+    0
+```
+
+**Self-hosted binary:** stage2-admitted
+`/home/yoon/dev/simple-stage2-unblock/build/s2tip/stage3/aarch64-unknown-linux-gnu/stage2-admitted/simple`
+(132965360 B, mtime 2026-12-11 09:36, sha256 `b7e200439cbbe154…`), source
+`fd1e1692036`, run under `MemoryMax=12G`. The output was the same with no
+mode set, with `SIMPLE_EXECUTION_MODE=jit` and with `=cranelift`:
+
+```
+DIAG atomic_probe=2097152 pure_hir=true
+DIAG rt_is_interpreter_runtime=true
+Runtime error in build/vkprobe/vk_diag.spl: Interpret error in build.vkprobe.vk_diag: unbound extern function: rt_vulkan_is_available (no runtime binding) at :3:8
+rc=1
+```
+
+**Seed control:** `bin/local/simple` (55214880 B, mtime 2026-12-07 14:41,
+sha256 `c51f041049ac5486…`), run with `SIMPLE_EXECUTION_MODE=interpret`:
+
+```
+DIAG atomic_probe=1 pure_hir=false
+DIAG rt_is_interpreter_runtime=true
+DIAG rt_vulkan_is_available=true
+DIAG rt_vulkan_init=true
+DIAG rt_vulkan_device_count=1
+DIAG last_error=[]
+```
+
+The full `VulkanBackend` probe, run on stage2 with `session.init_error` and
+`backend.last_error` printed, gives `session status=1 valid=false err=[availability]`
+and then `VK_PROBE INIT_FAIL last_error=[Vulkan shared session initialization failed: availability]`.
+It took 324 s wall and 2.44 GB RSS.
+
+## Fix direction (not attempted)
+
+There are two options:
+
+- Bind the linked `rt_vulkan_*` symbols into the interpreter ABI table, or
+  through a generic native-symbol bridge.
+- Run Vulkan programs through the self-hosted AOT path: `native-build` the
+  probe, then run the executable.
+
+Either needs a compiler rebuild and redeploy, which this lane was not allowed
+to do.
+
+Close this record on `VK_PROBE PASS` from a self-hosted binary, on either
+the run path or the AOT path. That close criterion is carried over from
+`stage2_binary_vulkan_backend_init_segfault_2026-08-09`.
