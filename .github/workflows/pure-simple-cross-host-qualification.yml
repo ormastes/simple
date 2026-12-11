@@ -36,6 +36,10 @@ on:
       - 'test/02_integration/runtime/pure_simple_windows_argv_exit_provider_spec.spl'
       - 'test/02_integration/runtime/sosix_windows_job_and_phase1_bat_spec.spl'
       - 'test/04_smoke/native_llvm_crt_common_intrinsics.spl'
+      - 'test/02_integration/compiler/linker/macos_dyld_lifecycle_link_spec.spl'
+      - 'test/fixtures/runtime/macos_dyld_lifecycle.spl'
+      - 'test/fixtures/runtime/macos_dyld_lifecycle_callbacks.c'
+      - 'src/compiler/70.backend/linker/macho/**'
       - 'test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl'
       - '.github/workflows/pure-simple-cross-host-qualification.yml'
   push:
@@ -67,6 +71,10 @@ on:
       - 'test/02_integration/runtime/pure_simple_windows_argv_exit_provider_spec.spl'
       - 'test/02_integration/runtime/sosix_windows_job_and_phase1_bat_spec.spl'
       - 'test/04_smoke/native_llvm_crt_common_intrinsics.spl'
+      - 'test/02_integration/compiler/linker/macos_dyld_lifecycle_link_spec.spl'
+      - 'test/fixtures/runtime/macos_dyld_lifecycle.spl'
+      - 'test/fixtures/runtime/macos_dyld_lifecycle_callbacks.c'
+      - 'src/compiler/70.backend/linker/macho/**'
       - 'test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl'
       - '.github/workflows/pure-simple-cross-host-qualification.yml'
   workflow_dispatch:
@@ -206,8 +214,8 @@ jobs:
           EVIDENCE_OUT: ${{ runner.temp }}/m5_two_root_repro_${{ matrix.target_triple }}.sdn
         run: sh scripts/check/check-two-root-reproducible-payload.shs
 
-      # No dyld finalizer lane is claimed here: internal Mach-O currently emits
-      # __mod_init_func but has no __mod_term_func layout/image support.
+      # The SPK lane below separately links and executes the dyld init/main/fini
+      # fixture through Simple __spl_exit and the internal Mach-O linker.
       - name: Run Mach-O arm64 zero-rt_*, two-root repro, and negative control gate (macOS)
         if: runner.os == 'macOS'
         shell: sh
@@ -595,6 +603,46 @@ jobs:
                 exit 1
               }
               echo "PASS: native_llvm_crt_common_intrinsics build + execute (exit 0)"
+            fi
+            if [ "${{ runner.os }}" = "macOS" ]; then
+              lifecycle_dir="$RUNNER_TEMP/macos_dyld_lifecycle"
+              mkdir -p "$lifecycle_dir"
+              lifecycle_simple_obj="$lifecycle_dir/lifecycle_simple.o"
+              lifecycle_helper_obj="$lifecycle_dir/lifecycle_callbacks.o"
+              lifecycle_bin="$lifecycle_dir/lifecycle"
+              if ! "$SIMPLE_BIN" native-build --backend llvm --runtime-owner c \
+                --emit-object --threads 1 test/fixtures/runtime/macos_dyld_lifecycle.spl \
+                -o "$lifecycle_simple_obj" >"$lifecycle_dir/simple-build.log" 2>&1; then
+                cat "$lifecycle_dir/simple-build.log" >&2
+                exit 1
+              fi
+              /usr/bin/clang -O2 -c test/fixtures/runtime/macos_dyld_lifecycle_callbacks.c \
+                -o "$lifecycle_helper_obj"
+              MACOS_LIFECYCLE_SIMPLE_OBJ="$lifecycle_simple_obj" \
+                MACOS_LIFECYCLE_HELPER_OBJ="$lifecycle_helper_obj" \
+                MACOS_LIFECYCLE_OUTPUT="$lifecycle_bin" \
+                "$SIMPLE_BIN" test test/02_integration/compiler/linker/macos_dyld_lifecycle_link_spec.spl
+              /usr/bin/otool -l "$lifecycle_bin" > "$lifecycle_dir/load-commands.txt"
+              grep -q 'sectname __mod_init_func' "$lifecycle_dir/load-commands.txt"
+              grep -q 'sectname __mod_term_func' "$lifecycle_dir/load-commands.txt"
+              /usr/bin/nm "$lifecycle_bin" > "$lifecycle_dir/symbols.txt"
+              grep -Eq '[[:space:]]___spl_exit$' "$lifecycle_dir/symbols.txt"
+              /usr/bin/nm -u "$lifecycle_bin" > "$lifecycle_dir/undefined-symbols.txt"
+              grep -Eq '^_exit$' "$lifecycle_dir/undefined-symbols.txt"
+              set +e
+              lifecycle_out=$("$lifecycle_bin")
+              lifecycle_status=$?
+              set -e
+              [ "$lifecycle_status" -eq 42 ] || {
+                echo "FAIL: macOS dyld lifecycle exited $lifecycle_status, expected 42" >&2
+                exit 1
+              }
+              expected_lifecycle_out=$(printf 'init\nmain\nfini')
+              [ "$lifecycle_out" = "$expected_lifecycle_out" ] || {
+                echo "FAIL: unexpected macOS dyld lifecycle output: $lifecycle_out" >&2
+                exit 1
+              }
+              echo "PASS: macOS dyld init -> main -> fini with __mod_init_func/__mod_term_func and exit 42"
             fi
             SIMPLE_SEED="$SIMPLE_BIN" SSPEC_SEED_LANE_WORK="$RUNNER_TEMP/sspec_lane" \
               sh scripts/check/sspec-score-seed-lane.shs \
