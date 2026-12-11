@@ -32,9 +32,16 @@ snapshot() (
     _rev=$1
     _dir=$2
     mkdir -p "$_dir/${DB%/*}" || exit 1
-    git ls-tree -r --name-only "$_rev" -- "$DB" "$SHARDS" > "$_dir/entries" || exit 1
-    "$AWK_BIN" -v db="$DB" -v prefix="$SHARDS/" '
-        $0 == db || (index($0, prefix) == 1 && substr($0, length(prefix) + 1) ~ /^[^\/]+[.]sdn$/)
+    # Full ls-tree (mode + literal names, quotePath off): a tracked symlink or
+    # gitlink (mode other than 100644/100755) is refused, never extracted.
+    git -c core.quotePath=false ls-tree -r "$_rev" -- "$DB" "$SHARDS" > "$_dir/entries" || exit 1
+    "$AWK_BIN" -F '\t' -v db="$DB" -v prefix="$SHARDS/" '
+        { p = substr($0, index($0, "\t") + 1); split($1, m, " ") }
+        p == db || (index(p, prefix) == 1 && substr(p, length(prefix) + 1) ~ /^[^\/]+[.]sdn$/) {
+            if (m[1] != "100644" && m[1] != "100755") bad = 1
+            print p
+        }
+        END { exit bad }
     ' "$_dir/entries" > "$_dir/paths" || exit 1
     if [ -s "$_dir/paths" ]; then
         set --
@@ -43,9 +50,19 @@ snapshot() (
         [ "$#" -gt 0 ] || exit 1
         git archive --format=tar --output="$_dir/snapshot.tar" "$_rev" -- "$@" || exit 1
         tar -m -xf "$_dir/snapshot.tar" -C "$_dir" || exit 1
-        while IFS= read -r _path; do
-            [ -f "$_dir/$_path" ] && [ ! -L "$_dir/$_path" ] || exit 1
-        done < "$_dir/paths"
+        # Batch check (a per-path stat loop cost ~18 s over 4.4k shards on
+        # Windows): every listed path must be a regular, non-symlink file.
+        if grep -Fxq "$DB" "$_dir/paths"; then
+            [ -f "$_dir/$DB" ] && [ ! -L "$_dir/$DB" ] || exit 1
+        fi
+        # Name lists, not counts: a balanced count (decoy name for a symlink)
+        # must not pass. Every .sdn under the shard dir must be a regular file.
+        if grep -q "^$SHARDS/" "$_dir/paths"; then
+            [ -z "$(find "$_dir/$SHARDS" -name '*.sdn' ! -type f)" ] || exit 1
+            sed -n "s|^$SHARDS/||p" "$_dir/paths" | LC_ALL=C sort > "$_dir/want.names" || exit 1
+            find "$_dir/$SHARDS" -maxdepth 1 -name '*.sdn' -type f | sed 's|.*/||' | LC_ALL=C sort > "$_dir/got.names" || exit 1
+            cmp -s "$_dir/want.names" "$_dir/got.names" || exit 1
+        fi
     fi
     [ -f "$_dir/$DB" ] || : > "$_dir/$DB" || exit 1
     sh "$HERE/bug-db-shard.shs" merged "$_dir/$DB"
@@ -221,11 +238,21 @@ selftest() (
     printf '%s export-ignore\n' "$SHARDS/b1.sdn" > .gitattributes
     _shard b1 open ""; _commit omitted-shard
     _expect "committed shard omitted by archive attributes is an error" 2
+    rm -f .gitattributes; _shard b1 open ""; _commit unomit
+    _symlink() { _lt=$(printf target | git hash-object -w --stdin) && git update-index --add --cacheinfo "120000,$_lt,$SHARDS/$1" && git commit -qm "symlink"; }
+    _b=$(git rev-parse HEAD)
+    _symlink s1.sdn; _expect "tracked symlink shard is an error" 2
+    git reset -q --hard "$_b"
+    : > "$SHARDS/.sdn"; git add "$SHARDS/.sdn"; _symlink s1.sdn
+    _expect "symlink with a balancing decoy name is an error" 2
+    git reset -q --hard "$_b"
+    _symlink "$(printf '\303\251.sdn')"; _expect "non-ASCII symlink shard is an error" 2
+    git reset -q --hard "$_b"
     if [ "$_fail" -ne 0 ]; then echo "FAIL — selftest"; return 1; fi
-    echo "selftest ok (14 fixtures)"; return 0
+    echo "selftest ok (17 fixtures)"; return 0
 )
 
-# Cache only a successful implicit run of the hermetic 14 fixtures.
+# Cache only a successful implicit run of the hermetic 17 fixtures.
 # Key each input independently and check every read, then hash the manifest.
 # The shared marker library is the storage owner; never cache run_scan.
 implicit_selftest_key() (
@@ -235,11 +262,11 @@ implicit_selftest_key() (
     _meta=$(mktemp) || return 1
     trap 'rm -f "$_meta"' 0
     _os=$(host_os) || return 1
-    printf '%s\n' "$_os" "${PATH:-}" > "$_meta" || return 1
+    printf '%s\n' "$_os" > "$_meta" || return 1
     set -- "$HERE/check-bug-close-evidence.shs" "$HERE/bug-db-shard.shs" \
         "$HERE/sdn-seal-lib.shs" "$_root/scripts/lib/host.shs" \
         "$_root/config/check/sdn_seal_policy.sdn" "$SELFTEST_MARKER_LIB"
-    for _tool in git awk sh tar find sort comm grep mktemp mkdir rm cat dirname wc tr uname env; do
+    for _tool in git awk sh tar find sort comm grep mktemp mkdir rm cat dirname wc tr uname env sed cut tail cmp cp mv; do
         _tool_path=$(command -v "$_tool") || return 1
         set -- "$@" "$_tool_path"
     done
@@ -270,7 +297,7 @@ if [ -r "$HERE/lib/selftest-green-marker.shs" ]; then
     _stk=$(implicit_selftest_key) || _stk=""
 fi
 if [ -n "$_stk" ] && selftest_marker_hit "$_stk"; then
-    echo "selftest ok (14 fixtures; exact content/toolchain previously verified on this host)"
+    echo "selftest ok (17 fixtures; exact content/toolchain previously verified on this host)"
 else
     _st=$(selftest 2>&1) || { echo "$_st"; echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
     [ -z "$_stk" ] || selftest_marker_record "$_stk"
