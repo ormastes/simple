@@ -9,7 +9,8 @@ this folder tracks workflow state and external task-system links.
 | File | Purpose |
 |------|---------|
 | `feature_db.sdn` | Source of truth for feature tracking rows |
-| `feature.md` | Generated group/status index |
+| `feature.md` | Generated compatibility group/status index |
+| `lifecycle_feature.md` | Generated canonical lifecycle counts, intake and per-ID raw status |
 | `request_feature.md` | Generated requested-feature list |
 | `current_feature.md` | Generated current-work list |
 | `done_feature.md` | Generated done-feature list |

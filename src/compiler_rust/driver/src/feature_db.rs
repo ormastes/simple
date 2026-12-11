@@ -382,6 +382,7 @@ pub fn update_feature_db_from_spipe(
 #[derive(Debug, Default)]
 pub struct FeatureDb {
     pub records: BTreeMap<String, FeatureRecord>,
+    pub intake: BTreeMap<String, String>,
 }
 
 impl FeatureDb {
@@ -445,6 +446,22 @@ fn parse_feature_db(doc: &SdnDocument) -> Result<FeatureDb, String> {
     };
 
     let mut db = FeatureDb::new();
+    if let SdnValue::Dict(dict) = root {
+        if let Some(intake) = dict.get("feature_intake") {
+            let SdnValue::Table { fields: Some(fields), rows, .. } = intake else {
+                return Err("feature_intake must be a named table".to_string());
+            };
+            let id = fields.iter().position(|f| f == "feature_id").ok_or("feature_intake missing feature_id")?;
+            let state = fields.iter().position(|f| f == "intake_state").ok_or("feature_intake missing intake_state")?;
+            for row in rows {
+                let id = row.get(id).map(sdn_value_to_string).ok_or("missing feature intake ID")?;
+                let state = row.get(state).map(sdn_value_to_string).ok_or("missing feature intake state")?;
+                if !matches!(state.as_str(), "proposed" | "accepted" | "rejected") || db.intake.insert(id, state).is_some() {
+                    return Err("invalid or duplicate feature intake row".to_string());
+                }
+            }
+        }
+    }
     let table = match features {
         Some(SdnValue::Table { fields, rows, .. }) => (fields, rows),
         None => return Ok(db),
@@ -504,12 +521,14 @@ pub fn generate_feature_docs(db: &FeatureDb, output_dir: &Path) -> Result<(), St
     records.sort_by(|a, b| compare_feature_id(&a.id, &b.id));
     let last_id = all_records.last().map(|record| record.id.clone()).unwrap_or_default();
 
-    generate_feature_index(output_dir, &records, &last_id)?;
+    generate_lifecycle_report(output_dir, &records, &db.intake)?;
+    generate_feature_index(output_dir, &records, &last_id, &db.intake)?;
     generate_group_docs(output_dir, &records)?;
     generate_pending_features(output_dir, &records)?;
     generate_status_features(
         output_dir,
         &records,
+        &db.intake,
         "request",
         "Requested Features",
         "request_feature.md",
@@ -517,16 +536,68 @@ pub fn generate_feature_docs(db: &FeatureDb, output_dir: &Path) -> Result<(), St
     generate_status_features(
         output_dir,
         &records,
+        &db.intake,
         "current",
-        "Current Features",
+        "Accepted or Active Features",
         "current_feature.md",
     )?;
-    generate_status_features(output_dir, &records, "done", "Done Features", "done_feature.md")?;
+    generate_status_features(output_dir, &records, &db.intake, "done", "Done Features", "done_feature.md")?;
 
     Ok(())
 }
 
-fn generate_feature_index(output_dir: &Path, records: &[&FeatureRecord], last_id: &str) -> Result<(), String> {
+// Compatibility lists preserve intake distinctions without pretending that
+// accepted open items are actively owned. Closed alone is not proof of completion.
+fn compatibility_feature_bucket(record: &FeatureRecord, intake: &BTreeMap<String, String>) -> &'static str {
+    match record.status.as_str() {
+        "request" | "planned" => "request",
+        "current" | "in_progress" => "current",
+        "open" => match intake.get(&record.id).map(String::as_str) {
+            Some("proposed") => "request",
+            Some("accepted") => "current",
+            _ => "other",
+        },
+        "done" | "complete" => "done",
+        "blocked" => "blocked",
+        "rejected" | "ignored" => "rejected",
+        _ => "other",
+    }
+}
+
+fn canonical_feature_status(raw: &str) -> &'static str {
+    match raw {
+        "request" | "planned" | "current" | "open" => "open",
+        "in_progress" => "in_progress",
+        "blocked" => "blocked",
+        "verification_pending" => "verification_pending",
+        "deferred" => "deferred",
+        "done" | "complete" | "closed" | "rejected" | "ignored" => "closed",
+        _ => "review",
+    }
+}
+
+fn generate_lifecycle_report(output_dir: &Path, records: &[&FeatureRecord], intake: &BTreeMap<String, String>) -> Result<(), String> {
+    let mut counts = BTreeMap::new();
+    let mut detail = String::from("\n| ID | Lifecycle | Intake | Raw status |\n|---|---|---|---|\n");
+    for record in records {
+        let status = canonical_feature_status(&record.status);
+        *counts.entry(status).or_insert(0usize) += 1;
+        let intake = intake.get(&record.id).map(String::as_str).unwrap_or(match record.status.as_str() {
+            "request" | "planned" => "proposed",
+            "current" => "accepted",
+            _ => "unrecorded",
+        });
+        detail.push_str(&format!("| {} | {} | {} | {} |\n", record.id, status, intake, record.status.replace('|', "\\|")));
+    }
+    let mut report = format!("# Feature lifecycle\n\nValid records: {}\n\n| Status | Count |\n|---|---:|\n", records.len());
+    for status in ["open", "in_progress", "blocked", "verification_pending", "deferred", "closed", "review"] {
+        report.push_str(&format!("| {} | {} |\n", status, counts.get(status).copied().unwrap_or(0)));
+    }
+    report.push_str(&detail);
+    fs::write(output_dir.join("lifecycle_feature.md"), report).map_err(|e| e.to_string())
+}
+
+fn generate_feature_index(output_dir: &Path, records: &[&FeatureRecord], last_id: &str, intake: &BTreeMap<String, String>) -> Result<(), String> {
     let mut categories: BTreeMap<String, CategoryCounts> = BTreeMap::new();
     for record in records {
         let category = if record.category.is_empty() {
@@ -537,7 +608,7 @@ fn generate_feature_index(output_dir: &Path, records: &[&FeatureRecord], last_id
         let parts = split_category(&category);
         for idx in 0..parts.len() {
             let key = parts[..=idx].join(".");
-            categories.entry(key).or_default().add(record);
+            categories.entry(key).or_default().add(record, intake);
         }
     }
 
@@ -546,14 +617,14 @@ fn generate_feature_index(output_dir: &Path, records: &[&FeatureRecord], last_id
     if !last_id.is_empty() {
         md.push_str(&format!("Last ID: `{}`\n\n", last_id));
     }
-    md.push_str("| Group | Features | Request | Current | Done | Blocked | Rejected |\n");
-    md.push_str("|-------|----------|---------|---------|------|---------|----------|\n");
+    md.push_str("| Group | Features | Proposed | Accepted/Active | Done | Blocked | Rejected | Other |\n");
+    md.push_str("|-------|----------|----------|-----------------|------|---------|----------|-------|\n");
 
     for (category, counts) in &categories {
         let link = group_link(category);
         md.push_str(&format!(
-            "| [{}]({}) | {} | {} | {} | {} | {} | {} |\n",
-            category, link, counts.total, counts.request, counts.current, counts.done, counts.blocked, counts.rejected
+            "| [{}]({}) | {} | {} | {} | {} | {} | {} | {} |\n",
+            category, link, counts.total, counts.request, counts.current, counts.done, counts.blocked, counts.rejected, counts.other
         ));
     }
 
@@ -565,6 +636,7 @@ fn generate_feature_index(output_dir: &Path, records: &[&FeatureRecord], last_id
 fn generate_status_features(
     output_dir: &Path,
     records: &[&FeatureRecord],
+    intake: &BTreeMap<String, String>,
     status: &str,
     title: &str,
     file_name: &str,
@@ -574,7 +646,7 @@ fn generate_status_features(
     md.push_str("| ID | Group | Title | Requirement |\n");
     md.push_str("|----|-------|-------|-------------|\n");
     for record in records {
-        if record.status != status {
+        if compatibility_feature_bucket(record, intake) != status {
             continue;
         }
         let spec = if record.spec.is_empty() {
@@ -891,18 +963,19 @@ struct CategoryCounts {
     done: usize,
     blocked: usize,
     rejected: usize,
+    other: usize,
 }
 
 impl CategoryCounts {
-    fn add(&mut self, record: &FeatureRecord) {
+    fn add(&mut self, record: &FeatureRecord, intake: &BTreeMap<String, String>) {
         self.total += 1;
-        match record.status.as_str() {
-            "request" | "planned" => self.request += 1,
-            "current" | "in_progress" | "verification_pending" => self.current += 1,
-            "done" | "complete" | "closed" => self.done += 1,
+        match compatibility_feature_bucket(record, intake) {
+            "request" => self.request += 1,
+            "current" => self.current += 1,
+            "done" => self.done += 1,
             "blocked" => self.blocked += 1,
-            "rejected" | "failed" | "ignored" => self.rejected += 1,
-            _ => self.request += 1,
+            "rejected" => self.rejected += 1,
+            _ => self.other += 1,
         }
     }
 }
@@ -1151,7 +1224,7 @@ fn mode_status(modes: &ModeSupport, key: &str) -> String {
         .to_string()
 }
 
-fn normalize_tracking_status(status: &str) -> &'static str {
+fn normalize_tracking_status(status: &str) -> &str {
     match status {
         // Canonical lifecycle spellings (src/lib/common/database/tracking_lifecycle.spl)
         // are kept as written so a test run never rewrites a migrated row.
@@ -1162,10 +1235,10 @@ fn normalize_tracking_status(status: &str) -> &'static str {
         "closed" => "closed",
         "done" | "complete" => "done",
         "current" => "current",
-        "blocked" | "failed" => "blocked",
+        "blocked" => "blocked",
         "rejected" | "ignored" => "rejected",
         "request" | "planned" => "request",
-        _ => "request",
+        _ => status,
     }
 }
 
@@ -1263,12 +1336,32 @@ mod tracking_status_tests {
     }
 
     #[test]
+    fn canonical_lifecycle_reports_preserve_intake_and_unknowns() {
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("feature_db.sdn");
+        let body = "features |id, status, valid|\n    FR-1, open, true\n    FR-2, open, true\n    FR-3, unknown, true\n    FR-4, closed, true\n    FR-5, open, false\n\nfeature_intake |feature_id, intake_state, raw_status, recorded_at|\n    FR-1, proposed, request, 2026-12-11\n    FR-2, accepted, current, 2026-12-11\n";
+        fs::write(&db_path, body).unwrap();
+        let db = super::load_feature_db(&db_path).unwrap();
+        super::generate_feature_docs(&db, root.path()).unwrap();
+        let lifecycle = fs::read_to_string(root.path().join("lifecycle_feature.md")).unwrap();
+        assert!(lifecycle.contains("Valid records: 4"));
+        assert!(lifecycle.contains("| open | 2 |"));
+        assert!(lifecycle.contains("| review | 1 |"));
+        assert!(lifecycle.contains("| FR-2 | open | accepted | open |"));
+        assert!(!lifecycle.contains("FR-5"));
+        let requests = fs::read_to_string(root.path().join("request_feature.md")).unwrap();
+        let current = fs::read_to_string(root.path().join("current_feature.md")).unwrap();
+        assert!(requests.contains("FR-1") && !requests.contains("FR-2"));
+        assert!(current.contains("FR-2") && !current.contains("FR-1"));
+    }
+
+    #[test]
     fn canonical_lifecycle_spellings_survive_normalization() {
         for s in ["open", "in_progress", "blocked", "verification_pending", "deferred", "closed"] {
             assert_eq!(normalize_tracking_status(s), s);
         }
         assert_eq!(normalize_tracking_status("current"), "current");
         assert_eq!(normalize_tracking_status("planned"), "request");
-        assert_eq!(normalize_tracking_status("bogus"), "request");
+        assert_eq!(normalize_tracking_status("bogus"), "bogus");
     }
 }
