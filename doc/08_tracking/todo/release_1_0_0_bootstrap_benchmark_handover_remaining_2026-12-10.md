@@ -66,3 +66,14 @@ python perf-resume-driver-20261209/measure.py \
   --output <new-results-directory>
 ```
 Then complete `R7` review and protected candidate admission against `release/1.0.0` (observing queued run `47900318993` without duplicate dispatch).
+
+---
+
+## 2026-12-11 re-check (Linux x86-64 workstation, subsystem-3 session)
+
+State re-verified from a non-Windows host; no unblock available here:
+- Frozen alias-corrected source `d9cfef023307da09fc90628b2b69fe8c00a7822d` is still **not pushed** (absent from this clone and from origin reachable refs).
+- GitHub Actions: `47919280940` still `completed/failure` (phase2 checkpoint branch); `47900318993` still `queued` (release/1.0.0 Phase Ladder) — unchanged since handover.
+- TODO 1136/1137 remain `open` in `todo_db.sdn`.
+
+Conclusion: R0–R7 still require the reserved Windows x86_64 host with the host-local evidence bundle, P1 predecessor, private caches, recovery scripts, LLVM 23.1.7 GNU toolchain (R0–R5) and the quiet-host window + Go 1.27.4 baseline + perf driver (R6–R7). Nothing on this Linux host advances either TODO; no duplicate CI dispatched.
