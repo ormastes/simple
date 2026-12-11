@@ -4848,6 +4848,7 @@ echo "  mode:     admitted Phase 2 → managed Phase 3 and Phase 4"
 
   # Capture the complete source authority before either staged compiler runs.
   # The manifest is emitted only after an identical post-Stage-3 snapshot.
+  stage3_published_verified=0
   stage3_provenance_dir="${output_dir}/stage3/${PLATFORM}"
   stage3_provenance_manifest="${stage3_provenance_dir}/provenance.env"
   stage3_source_before="${stage3_provenance_dir}/source-inputs-before.txt"
