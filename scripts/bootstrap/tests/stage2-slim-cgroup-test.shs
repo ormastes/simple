@@ -34,6 +34,7 @@ stage2_verification_rss_export 1 . normal slim "$triple"
 SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=7000000
 if stage2_verification_rss_export 1 . normal slim "$triple"; then fail "over-budget watchdog"; fi
 BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE=/scope
+BOOTSTRAP_STAGE2_SLIM_KERNEL_ID=21:34
 stage2_slim_kernel_snapshot() { cat "$tmp/snapshot"; }
 echo '8192 2 1' >"$tmp/snapshot"
 cat >"$tmp/summary" <<'ROWS'
@@ -55,15 +56,19 @@ ROWS
 for name in compiler_cli_build test_runner_build compiler_bootstrap_tests interpreter_interpreter_tests loader_interpreter_tests; do
   stage2_slim_measure_task "$name" "$tmp/summary" true || fail "$name"
 done
-stage2_slim_verify_kernel_rows "$tmp/summary" || fail "complete evidence"
+stage2_slim_verify_kernel_rows "$tmp/summary" /sys/fs/cgroup/guest/app.slice 21:34 || fail "complete evidence"
+if stage2_slim_verify_kernel_rows "$tmp/summary" /sys/fs/cgroup/forged/app.slice 21:34; then fail "unbound path"; fi
+if stage2_slim_verify_kernel_rows "$tmp/summary" /sys/fs/cgroup/guest/app.slice 21:35; then fail "unbound inode"; fi
+sed '/kernel_task=test_runner_build/s/scope_id=21:34/scope_id=21:35/' "$tmp/summary" >"$tmp/mixed"
+if stage2_slim_verify_kernel_rows "$tmp/mixed" /sys/fs/cgroup/guest/app.slice 21:34; then fail "mixed row identities"; fi
 sed '/kernel_task=loader_interpreter_tests/d' "$tmp/summary" >"$tmp/partial"
-if stage2_slim_verify_kernel_rows "$tmp/partial"; then fail "missing evidence"; fi
+if stage2_slim_verify_kernel_rows "$tmp/partial" /sys/fs/cgroup/guest/app.slice 21:34; then fail "missing evidence"; fi
 for edit in '/kernel_memory_profile=/d' 's/strategy=normal/strategy=full/' 's/build_threads=1/build_threads=4/' 's/test_workers=1/test_workers=2/' 's/kernel_tool_build_concurrency=1/kernel_tool_build_concurrency=2/' 's/kernel_verifier_profile=slim/kernel_verifier_profile=full/' 's/test_execution=in-process/test_execution=delegated-seed/'; do
   sed "$edit" "$tmp/summary" >"$tmp/wrong-shape"
-  if stage2_slim_verify_kernel_rows "$tmp/wrong-shape"; then fail "mislabelled resource evidence: $edit"; fi
+  if stage2_slim_verify_kernel_rows "$tmp/wrong-shape" /sys/fs/cgroup/guest/app.slice 21:34; then fail "mislabelled resource evidence: $edit"; fi
 done
 cat "$tmp/summary" "$tmp/summary" >"$tmp/duplicate"
-if stage2_slim_verify_kernel_rows "$tmp/duplicate"; then fail "duplicate evidence"; fi
+if stage2_slim_verify_kernel_rows "$tmp/duplicate" /sys/fs/cgroup/guest/app.slice 21:34; then fail "duplicate evidence"; fi
 ss_test_oom() { echo '16384 3 2' >"$tmp/snapshot"; }
 if stage2_slim_measure_task test_runner_build "$tmp/oom" ss_test_oom; then fail "kernel OOM"; fi
 grep -Fq 'oom_delta=1|oom_kill_delta=1|status=0' "$tmp/oom" || fail "failed row evidence"
