@@ -109,10 +109,29 @@ struct QuarantineEntry {
     size: usize,
 }
 
+/// Freed-address history for blocks evicted from the quarantine ring (todo
+/// 698), mirroring `RT_MEM_FREED_HISTORY_SLOTS` in runtime_memory.c. Only
+/// written on eviction and only read on an untracked-pointer miss, so the
+/// HARDEN hot path is unchanged and the disabled path never touches it.
+/// Addresses only — no memory is retained.
+const FREED_HISTORY_SLOTS: usize = 4096;
+
+struct FreedHistoryEntry {
+    ptr: usize,
+    size: usize,
+    /// Value of `QuarantineState::frees` when the block was first freed.
+    seq: usize,
+}
+
 #[derive(Default)]
 struct QuarantineState {
     ring: VecDeque<QuarantineEntry>,
     bytes: usize,
+    /// Total quarantined frees so far (the C ring's write index).
+    frees: usize,
+    /// `seq` of each ring entry, parallel to `ring`.
+    ring_seq: VecDeque<usize>,
+    history: VecDeque<FreedHistoryEntry>,
 }
 
 static QUARANTINE: OnceLock<Mutex<QuarantineState>> = OnceLock::new();
@@ -150,6 +169,26 @@ fn harden_double_free_diagnostic(ptr: usize) -> Option<String> {
     ))
 }
 
+/// `Some(diagnostic)` when `ptr` is not in the ring but its address was
+/// evicted from it earlier, i.e. this free is a double free of a block that
+/// already left the quarantine ring (todo 698). Same wording as
+/// runtime_memory.c. If the address was handed back out by `rt_alloc` it is
+/// live again and never reaches here (reuse is inherent to raw pointers).
+fn harden_evicted_double_free_diagnostic(ptr: usize) -> Option<String> {
+    let q = quarantine().lock().unwrap_or_else(|e| e.into_inner());
+    // Newest-first: the most recent eviction of this address is the one the
+    // second free refers to.
+    let entry = q.history.iter().rev().find(|e| e.ptr == ptr)?;
+    Some(format!(
+        "SIMPLE_MEM_HARDEN: double free of block {:#x} (size {} bytes) in rt_free; \
+         first freed {} free(s) ago and already left the quarantine ring \
+         (alloc/free sites not tracked)",
+        ptr,
+        entry.size,
+        q.frees - entry.seq
+    ))
+}
+
 /// Poison `size` bytes at `ptr` and push onto the quarantine ring, evicting
 /// (and genuinely deallocating, `Layout::from_size_align(size, 8)` — the
 /// same alignment `rt_alloc` always uses) the oldest entries once either cap
@@ -161,10 +200,22 @@ fn harden_quarantine_free(ptr: usize, size: usize) {
     }
     let mut q = quarantine().lock().unwrap_or_else(|e| e.into_inner());
     q.ring.push_back(QuarantineEntry { ptr, size });
+    let seq = q.frees;
+    q.ring_seq.push_back(seq);
+    q.frees += 1;
     q.bytes += size;
     while q.ring.len() > QUARANTINE_MAX_SLOTS || q.bytes > QUARANTINE_MAX_BYTES {
         let Some(evicted) = q.ring.pop_front() else { break };
+        let seq = q.ring_seq.pop_front().unwrap_or(0);
         q.bytes -= evicted.size;
+        if q.history.len() == FREED_HISTORY_SLOTS {
+            q.history.pop_front();
+        }
+        q.history.push_back(FreedHistoryEntry {
+            ptr: evicted.ptr,
+            size: evicted.size,
+            seq,
+        });
         if let Ok(layout) = std::alloc::Layout::from_size_align(evicted.size, 8) {
             unsafe {
                 std::alloc::dealloc(evicted.ptr as *mut u8, layout);
@@ -941,7 +992,12 @@ pub fn rt_free(args: &[Value]) -> Result<Value, CompileError> {
     let Some(size) = hosted_free_take(ptr) else {
         // HARDEN: a second free of a still-quarantined block is a double
         // free and must fail loudly (mirrors runtime_memory.c).
-        if let Some(diagnostic) = harden_enabled().then(|| harden_double_free_diagnostic(ptr)).flatten() {
+        // A block that already left the ring is found in the evicted-address
+        // history instead (todo 698).
+        let diagnostic = harden_enabled()
+            .then(|| harden_double_free_diagnostic(ptr).or_else(|| harden_evicted_double_free_diagnostic(ptr)))
+            .flatten();
+        if let Some(diagnostic) = diagnostic {
             #[cfg(test)]
             return Err(CompileError::runtime(diagnostic));
             #[cfg(not(test))]
@@ -950,8 +1006,8 @@ pub fn rt_free(args: &[Value]) -> Result<Value, CompileError> {
                 std::process::exit(HARDEN_DOUBLE_FREE_EXIT);
             }
         }
-        // Otherwise: an evicted double free or a foreign pointer — refuse
-        // (do not touch the allocator).
+        // Otherwise: a foreign pointer (never an rt_alloc block, or HARDEN
+        // off) — refuse (do not touch the allocator).
         return Ok(Value::Nil);
     };
     // HARDEN mode: poison + defer the real free through the quarantine ring
@@ -2684,8 +2740,10 @@ mod tests {
 
         // Double free: pointer no longer in the map -> must be refused, not
         // crash. HARDEN is process-global (another test enables it); a block
-        // that landed in its quarantine must instead be reported (todo 704).
-        let quarantined = quarantine_contains(ptr as usize);
+        // that landed in its quarantine must instead be reported (todo 704),
+        // including after concurrent frees evicted it (todo 698).
+        let quarantined =
+            quarantine_contains(ptr as usize) || harden_evicted_double_free_diagnostic(ptr as usize).is_some();
         let result = rt_free(&[Value::Int(ptr)]);
         assert_eq!(result.is_ok(), !quarantined, "double free outcome");
         assert!(!map_contains(ptr));
@@ -2866,6 +2924,37 @@ mod tests {
             format!("{err:?}").contains("SIMPLE_MEM_HARDEN: double free"),
             "diagnostic must name the double free: {err:?}"
         );
+    }
+
+    #[test]
+    fn harden_reports_double_free_after_quarantine_eviction() {
+        // Mirrors src/runtime/test/rt_mem_harden_evicted_double_free_selfcheck.c
+        // (todo 698): free a block, free more than QUARANTINE_MAX_SLOTS
+        // others so the ring evicts (really deallocates) it, then free it
+        // again. All churn blocks are allocated BEFORE the first free, so no
+        // rt_alloc in this test can reuse the evicted address.
+        mem_harden_enable();
+        let victim = alloc(48);
+        let churn: Vec<i64> = (0..QUARANTINE_MAX_SLOTS + 8).map(|_| alloc(32)).collect();
+        assert_ne!(victim, 0);
+        rt_free(&[Value::Int(victim)]).unwrap();
+        for p in &churn {
+            rt_free(&[Value::Int(*p)]).unwrap();
+        }
+        assert!(
+            !quarantine_contains(victim as usize),
+            "victim must have left the quarantine ring"
+        );
+        // A concurrently running test's rt_alloc may have been handed the
+        // evicted address back; that free would be legitimate (the reuse
+        // window is inherent to raw pointers, as in the C runtime).
+        if map_contains(victim) {
+            return;
+        }
+        let err = rt_free(&[Value::Int(victim)]).expect_err("evicted double free must be reported");
+        let text = format!("{err:?}");
+        assert!(text.contains("SIMPLE_MEM_HARDEN: double free"), "{text}");
+        assert!(text.contains("left the quarantine ring"), "{text}");
     }
 
     #[test]
