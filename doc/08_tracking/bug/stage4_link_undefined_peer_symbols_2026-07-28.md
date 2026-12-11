@@ -2,7 +2,7 @@
 
 - **Date:** 2026-07-28
 - **Lane:** stage4 one-binary link (core-c-bootstrap), after all compile + archive blockers cleared
-- **Status:** closed 2026-12-11 — both peer symbols resolved at release/1.0.0 (see dated note at end)
+- **Status:** resolved-disappeared 2026-12-11 — both peer symbols resolved at release/1.0.0 (see dated note at end)
 
 ## Progress
 Every earlier blocker is fixed and at origin: compile 1584/1584 green (closefrom,
