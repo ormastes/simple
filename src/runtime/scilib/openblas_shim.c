@@ -86,20 +86,12 @@ int64_t rt_scilib_cuda_dgemm_bits(int64_t params_addr,
                                   int64_t c_bits_addr,
                                   int64_t out_bits_addr)
 {
-    const int64_t *params = (const int64_t *)(uintptr_t)params_addr;
-    const int64_t *a_bits = (const int64_t *)(uintptr_t)a_bits_addr;
-    const int64_t *b_bits = (const int64_t *)(uintptr_t)b_bits_addr;
-    const int64_t *c_bits = (const int64_t *)(uintptr_t)c_bits_addr;
-    int64_t *out_bits = (int64_t *)(uintptr_t)out_bits_addr;
-    int64_t m = params[0];
-    int64_t n = params[1];
-    int64_t k = params[2];
-    int64_t alpha_bits = params[3];
-    int64_t beta_bits = params[4];
-    if (m < 0 || n < 0 || k < 0) return 0;
-    size_t a_count = (size_t)(m * k);
-    size_t b_count = (size_t)(k * n);
-    size_t c_count = (size_t)(m * n);
+    scilib_dgemm_bits_args g;
+    if (!scilib_dgemm_bits_args_load(&g, params_addr, a_bits_addr, b_bits_addr,
+                                     c_bits_addr, out_bits_addr)) return 0;
+    size_t a_count = (size_t)(g.m * g.k);
+    size_t b_count = (size_t)(g.k * g.n);
+    size_t c_count = (size_t)(g.m * g.n);
     double *a = (double *)malloc(sizeof(double) * a_count);
     double *b = (double *)malloc(sizeof(double) * b_count);
     double *c = (double *)malloc(sizeof(double) * c_count);
@@ -109,13 +101,11 @@ int64_t rt_scilib_cuda_dgemm_bits(int64_t params_addr,
         free(c);
         return 0;
     }
-    for (size_t i = 0; i < a_count; ++i) a[i] = scilib_bits_to_double(a_bits[i]);
-    for (size_t i = 0; i < b_count; ++i) b[i] = scilib_bits_to_double(b_bits[i]);
-    for (size_t i = 0; i < c_count; ++i) c[i] = scilib_bits_to_double(c_bits[i]);
-    rt_blas_dgemm(0, 0, m, n, k,
-                  scilib_bits_to_double(alpha_bits), a, k, b, n,
-                  scilib_bits_to_double(beta_bits), c, n);
-    for (size_t i = 0; i < c_count; ++i) out_bits[i] = scilib_double_to_bits(c[i]);
+    for (size_t i = 0; i < a_count; ++i) a[i] = scilib_bits_to_double(g.a_bits[i]);
+    for (size_t i = 0; i < b_count; ++i) b[i] = scilib_bits_to_double(g.b_bits[i]);
+    for (size_t i = 0; i < c_count; ++i) c[i] = scilib_bits_to_double(g.c_bits[i]);
+    rt_blas_dgemm(0, 0, g.m, g.n, g.k, g.alpha, a, g.k, b, g.n, g.beta, c, g.n);
+    for (size_t i = 0; i < c_count; ++i) g.out_bits[i] = scilib_double_to_bits(c[i]);
     free(a);
     free(b);
     free(c);
@@ -128,31 +118,24 @@ int64_t rt_scilib_cuda_dgemv_bits(int64_t params_addr,
                                   int64_t y_bits_addr,
                                   int64_t out_bits_addr)
 {
-    const int64_t *params = (const int64_t *)(uintptr_t)params_addr;
-    const int64_t *a_bits = (const int64_t *)(uintptr_t)a_bits_addr;
-    const int64_t *x_bits = (const int64_t *)(uintptr_t)x_bits_addr;
-    const int64_t *y_bits = (const int64_t *)(uintptr_t)y_bits_addr;
-    int64_t *out_bits = (int64_t *)(uintptr_t)out_bits_addr;
-    int64_t m = params[0];
-    int64_t n = params[1];
-    double alpha = scilib_bits_to_double(params[2]);
-    double beta = scilib_bits_to_double(params[3]);
-    if (m < 0 || n < 0) return 0;
-    size_t a_count = (size_t)(m * n);
+    scilib_dgemv_bits_args g;
+    if (!scilib_dgemv_bits_args_load(&g, params_addr, a_bits_addr, x_bits_addr,
+                                     y_bits_addr, out_bits_addr)) return 0;
+    size_t a_count = (size_t)(g.m * g.n);
     double *a = (double *)malloc(sizeof(double) * a_count);
-    double *x = (double *)malloc(sizeof(double) * (size_t)n);
-    double *y = (double *)malloc(sizeof(double) * (size_t)m);
+    double *x = (double *)malloc(sizeof(double) * (size_t)g.n);
+    double *y = (double *)malloc(sizeof(double) * (size_t)g.m);
     if (a == NULL || x == NULL || y == NULL) {
         free(a);
         free(x);
         free(y);
         return 0;
     }
-    for (size_t i = 0; i < a_count; ++i) a[i] = scilib_bits_to_double(a_bits[i]);
-    for (int64_t i = 0; i < n; ++i) x[i] = scilib_bits_to_double(x_bits[i]);
-    for (int64_t i = 0; i < m; ++i) y[i] = scilib_bits_to_double(y_bits[i]);
-    rt_blas_dgemv(0, m, n, alpha, a, n, x, 1, beta, y, 1);
-    for (int64_t i = 0; i < m; ++i) out_bits[i] = scilib_double_to_bits(y[i]);
+    for (size_t i = 0; i < a_count; ++i) a[i] = scilib_bits_to_double(g.a_bits[i]);
+    for (int64_t i = 0; i < g.n; ++i) x[i] = scilib_bits_to_double(g.x_bits[i]);
+    for (int64_t i = 0; i < g.m; ++i) y[i] = scilib_bits_to_double(g.y_bits[i]);
+    rt_blas_dgemv(0, g.m, g.n, g.alpha, a, g.n, x, 1, g.beta, y, 1);
+    for (int64_t i = 0; i < g.m; ++i) g.out_bits[i] = scilib_double_to_bits(y[i]);
     free(a);
     free(x);
     free(y);
@@ -164,26 +147,22 @@ int64_t rt_scilib_openblas_daxpy_bits(int64_t params_addr,
                                       int64_t y_bits_addr,
                                       int64_t out_bits_addr)
 {
-    const int64_t *params = (const int64_t *)(uintptr_t)params_addr;
-    const int64_t *x_bits = (const int64_t *)(uintptr_t)x_bits_addr;
-    const int64_t *y_bits = (const int64_t *)(uintptr_t)y_bits_addr;
-    int64_t *out_bits = (int64_t *)(uintptr_t)out_bits_addr;
-    int64_t n = params[0];
-    double alpha = scilib_bits_to_double(params[1]);
-    if (n < 0) return 0;
-    double *x = (double *)malloc(sizeof(double) * (size_t)n);
-    double *out = (double *)malloc(sizeof(double) * (size_t)n);
+    scilib_vec_bits_args g;
+    if (!scilib_vec_bits_args_load(&g, params_addr, x_bits_addr, y_bits_addr,
+                                   out_bits_addr)) return 0;
+    double *x = (double *)malloc(sizeof(double) * (size_t)g.n);
+    double *out = (double *)malloc(sizeof(double) * (size_t)g.n);
     if (x == NULL || out == NULL) {
         free(x);
         free(out);
         return 0;
     }
-    for (int64_t i = 0; i < n; ++i) {
-        x[i] = scilib_bits_to_double(x_bits[i]);
-        out[i] = scilib_bits_to_double(y_bits[i]);
+    for (int64_t i = 0; i < g.n; ++i) {
+        x[i] = scilib_bits_to_double(g.x_bits[i]);
+        out[i] = scilib_bits_to_double(g.y_bits[i]);
     }
-    rt_blas_daxpy(n, alpha, x, 1, out, 1);
-    for (int64_t i = 0; i < n; ++i) out_bits[i] = scilib_double_to_bits(out[i]);
+    rt_blas_daxpy(g.n, g.alpha, x, 1, out, 1);
+    for (int64_t i = 0; i < g.n; ++i) g.out_bits[i] = scilib_double_to_bits(out[i]);
     free(x);
     free(out);
     return 1;
@@ -193,17 +172,14 @@ int64_t rt_scilib_openblas_dscal_bits(int64_t params_addr,
                                       int64_t x_bits_addr,
                                       int64_t out_bits_addr)
 {
-    const int64_t *params = (const int64_t *)(uintptr_t)params_addr;
-    const int64_t *x_bits = (const int64_t *)(uintptr_t)x_bits_addr;
-    int64_t *out_bits = (int64_t *)(uintptr_t)out_bits_addr;
-    int64_t n = params[0];
-    double alpha = scilib_bits_to_double(params[1]);
-    if (n < 0) return 0;
-    double *x = (double *)malloc(sizeof(double) * (size_t)n);
+    scilib_vec_bits_args g;
+    if (!scilib_vec_bits_args_load(&g, params_addr, x_bits_addr, 0,
+                                   out_bits_addr)) return 0;
+    double *x = (double *)malloc(sizeof(double) * (size_t)g.n);
     if (x == NULL) return 0;
-    for (int64_t i = 0; i < n; ++i) x[i] = scilib_bits_to_double(x_bits[i]);
-    rt_blas_dscal(n, alpha, x, 1);
-    for (int64_t i = 0; i < n; ++i) out_bits[i] = scilib_double_to_bits(x[i]);
+    for (int64_t i = 0; i < g.n; ++i) x[i] = scilib_bits_to_double(g.x_bits[i]);
+    rt_blas_dscal(g.n, g.alpha, x, 1);
+    for (int64_t i = 0; i < g.n; ++i) g.out_bits[i] = scilib_double_to_bits(x[i]);
     free(x);
     return 1;
 }

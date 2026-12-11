@@ -1,0 +1,367 @@
+# Pooled and Resumable Byte-Range Transfer Coordinator (#786)
+#
+# Provides origin-pinned connection pool accounting and crash-consistent
+# HTTP Range / Content-Range + ETag resumable spool transfers with exact
+# SHA-256 readback verification before publishing the final artifact.
+
+use std.io_runtime.{file_exists, file_read, file_delete, dir_create_all}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{
+    file_atomic_write,
+    file_atomic_write_bytes_durable,
+    file_is_regular_no_follow,
+    file_read_regular_no_follow_bounded_bytes
+}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.nogc_sync_mut.package.stream_archive.{read_file_exact_streaming}
+
+@allow(primitive_api) # reason: explicit connection, chunk, total-byte, and retry bounds
+pub struct TransferPoolConfig:
+    max_connections: i64
+    max_chunk_bytes: i64
+    max_total_bytes: i64
+    max_retries: i64
+
+impl TransferPoolConfig:
+    static fn defaults() -> TransferPoolConfig:
+        TransferPoolConfig(
+            max_connections: 4,
+            max_chunk_bytes: 65536,
+            max_total_bytes: 536870912,
+            max_retries: 3
+        )
+
+    @allow(primitive_api) # reason: bounded pool configuration constructor
+    static fn bounded(max_connections: i64, max_chunk_bytes: i64, max_total_bytes: i64,
+            max_retries: i64) -> Result<TransferPoolConfig, text>:
+        if max_connections < 1 or max_connections > 64 or max_chunk_bytes < 1 or
+                max_chunk_bytes > 16777216 or max_total_bytes < 1 or max_retries < 0 or max_retries > 16:
+            return Err("Invalid transfer pool limits")
+        Ok(TransferPoolConfig(
+            max_connections: max_connections,
+            max_chunk_bytes: max_chunk_bytes,
+            max_total_bytes: max_total_bytes,
+            max_retries: max_retries
+        ))
+
+@allow(primitive_api) # reason: connection lease slot identifier and reuse count
+pub struct PooledConnectionLease:
+    origin: text
+    slot_id: i64
+    reused: bool
+
+@allow(primitive_api) # reason: bounded slot counters and reuse telemetry
+pub class TransferConnectionPool:
+    pinned_origin: text
+    config: TransferPoolConfig
+    var active_slots: [i64]
+    var idle_slots: [i64]
+    var next_slot_id: i64
+    var total_acquires: i64
+    var total_reuses: i64
+
+    static fn create(pinned_origin: text, config: TransferPoolConfig) -> Result<TransferConnectionPool, text>:
+        if pinned_origin == "" or not pinned_origin.starts_with("https://"):
+            return Err("Transfer pool requires an explicit https:// pinned origin")
+        Ok(TransferConnectionPool(
+            pinned_origin: pinned_origin,
+            config: config,
+            active_slots: [],
+            idle_slots: [],
+            next_slot_id: 1,
+            total_acquires: 0,
+            total_reuses: 0
+        ))
+
+    me acquire(origin: text) -> Result<PooledConnectionLease, text>:
+        if origin != self.pinned_origin:
+            return Err("Origin mismatch: pool is pinned to '{self.pinned_origin}', refused '{origin}'")
+        if self.idle_slots.len() > 0:
+            val slot = self.idle_slots[self.idle_slots.len() - 1]
+            var next_idle: [i64] = []
+            var i = 0
+            while i + 1 < self.idle_slots.len():
+                next_idle.push(self.idle_slots[i])
+                i = i + 1
+            self.idle_slots = next_idle
+            self.active_slots.push(slot)
+            self.total_acquires = self.total_acquires + 1
+            self.total_reuses = self.total_reuses + 1
+            return Ok(PooledConnectionLease(origin: origin, slot_id: slot, reused: true))
+        if (self.active_slots.len() as i64) >= self.config.max_connections:
+            return Err("Transfer connection pool exhausted ({self.config.max_connections} active)")
+        val slot = self.next_slot_id
+        self.next_slot_id = self.next_slot_id + 1
+        self.active_slots.push(slot)
+        self.total_acquires = self.total_acquires + 1
+        Ok(PooledConnectionLease(origin: origin, slot_id: slot, reused: false))
+
+    @allow(primitive_api) # reason: boolean keep_alive flag determines slot reuse vs close
+    me release(lease: PooledConnectionLease, keep_alive: bool) -> Result<(), text>:
+        if lease.origin != self.pinned_origin:
+            return Err("Cannot release lease from foreign origin '{lease.origin}'")
+        var found = false
+        var remaining: [i64] = []
+        for s in self.active_slots:
+            if s == lease.slot_id and not found:
+                found = true
+            else:
+                remaining.push(s)
+        if not found:
+            return Err("Lease slot {lease.slot_id} is not active")
+        self.active_slots = remaining
+        if keep_alive and (self.idle_slots.len() as i64) < self.config.max_connections:
+            self.idle_slots.push(lease.slot_id)
+        Ok(())
+
+    @allow(primitive_api) # reason: connection slot counts are exact integer metrics
+    fn active_count() -> i64:
+        self.active_slots.len() as i64
+
+    @allow(primitive_api) # reason: connection slot counts are exact integer metrics
+    fn idle_count() -> i64:
+        self.idle_slots.len() as i64
+
+@allow(primitive_api) # reason: RFC 9110 Content-Range byte offsets and total length
+pub struct ContentRangeHeader:
+    start: i64
+    end_inclusive: i64
+    total_length: i64
+
+pub fn parse_content_range(raw: text) -> Result<ContentRangeHeader, text>:
+    """Parse strict HTTP 'Content-Range: bytes <start>-<end>/<total>' header."""
+    val trimmed = raw.trim()
+    if not trimmed.starts_with("bytes "):
+        return Err("Content-Range must start with 'bytes '")
+    val spec = trimmed.substring(6, trimmed.byte_len()).trim()
+    val slash_parts = spec.split("/")
+    if slash_parts.len() != 2:
+        return Err("Malformed Content-Range missing '/' total length")
+    val range_parts = slash_parts[0].trim().split("-")
+    if range_parts.len() != 2:
+        return Err("Malformed Content-Range byte span")
+    val start = match range_parts[0].trim().to_int():
+        case Some(v): v
+        case None: return Err("Invalid Content-Range start byte")
+    val end_inc = match range_parts[1].trim().to_int():
+        case Some(v): v
+        case None: return Err("Invalid Content-Range end byte")
+    val total = match slash_parts[1].trim().to_int():
+        case Some(v): v
+        case None: return Err("Invalid Content-Range total length")
+    if start < 0 or end_inc < start or total <= end_inc:
+        return Err("Out-of-bounds Content-Range values")
+    Ok(ContentRangeHeader(start: start, end_inclusive: end_inc, total_length: total))
+
+@allow(primitive_api) # reason: exact byte progress and total length for durable resume
+pub struct ResumableTransferCheckpoint:
+    origin: text
+    resource_path: text
+    etag: text
+    expected_total_bytes: i64
+    expected_sha256: text
+    bytes_received: i64
+
+@allow(primitive_api) # reason: exact inclusive byte range request bounds
+pub struct RangeRequestSpec:
+    header_value: text
+    start: i64
+    end_inclusive: i64
+
+fn _valid_transfer_id(id: text) -> bool:
+    val n = id.byte_len()
+    if n == 0 or n > 96 or id == "." or id == "..":
+        return false
+    var i = 0
+    while i < n:
+        val b = id.byte_at(i)
+        val ok = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 45 or b == 95
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _parse_checkpoint_kv(content: text) -> Dict<text, text>:
+    var kv: Dict<text, text> = {}
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        val sep = line.find(":")
+        if sep > 0:
+            val k = line.substring(0, sep).trim()
+            val v = line.substring(sep + 1, line.byte_len()).trim()
+            kv[k] = v
+    kv
+
+@allow(primitive_api) # reason: durable spool transfer state tracks exact received byte offset
+pub class ResumableSpoolTransfer:
+    spool_dir: text
+    transfer_id: text
+    checkpoint_path: text
+    part_path: text
+    var checkpoint: ResumableTransferCheckpoint
+    var buffer: [u8]
+
+    @allow(primitive_api) # reason: explicit expected byte count for resumable spool transfer
+    static fn begin_or_resume(spool_dir: text, transfer_id: text, origin: text,
+            resource_path: text, expected_total_bytes: i64, expected_sha256: text,
+            etag: text) -> Result<ResumableSpoolTransfer, text>:
+        """Start a new resumable transfer or resume from a verified durable checkpoint."""
+        if not _valid_transfer_id(transfer_id):
+            return Err("Invalid transfer_id: '{transfer_id}'")
+        if origin == "" or not origin.starts_with("https://") or resource_path == "":
+            return Err("Resumable transfer requires explicit https:// origin and resource_path")
+        if expected_total_bytes < 1 or expected_total_bytes > 536870912:
+            return Err("Invalid expected_total_bytes for resumable transfer")
+        if not sha256_lower_hex_valid(expected_sha256):
+            return Err("Resumable transfer requires a valid 64-hex lowercase expected_sha256")
+        if etag == "":
+            return Err("Resumable transfer requires a non-empty ETag validator")
+        if not is_dir(spool_dir):
+            if not dir_create_all(spool_dir):
+                return Err("Failed to create resumable spool directory: {spool_dir}")
+        if not dir_is_real_no_follow(spool_dir):
+            return Err("Spool directory is not a real non-symlink directory")
+
+        val ckpt_path = spool_dir + "/" + transfer_id + ".resume.sdn"
+        val ppath = spool_dir + "/" + transfer_id + ".part"
+
+        if file_exists(ckpt_path):
+            if not file_is_regular_no_follow(ckpt_path):
+                return Err("Checkpoint file is not a regular non-symlink file")
+            val kv = _parse_checkpoint_kv(file_read(ckpt_path))
+            val saved_origin = if kv.contains_key("origin"): kv["origin"] else: ""
+            val saved_path = if kv.contains_key("resource_path"): kv["resource_path"] else: ""
+            val saved_etag = if kv.contains_key("etag"): kv["etag"] else: ""
+            val saved_sha = if kv.contains_key("expected_sha256"): kv["expected_sha256"] else: ""
+            val saved_total = if kv.contains_key("expected_total_bytes"): kv["expected_total_bytes"].to_int() ?? -1 else: -1
+            val saved_recv = if kv.contains_key("bytes_received"): kv["bytes_received"].to_int() ?? -1 else: -1
+            if saved_origin != origin or saved_path != resource_path or saved_etag != etag or
+                    saved_sha != expected_sha256 or saved_total != expected_total_bytes:
+                return Err("Resume checkpoint identity mismatch; refusing cross-resource or ETag-drifted resume")
+            if saved_recv < 0 or saved_recv > expected_total_bytes:
+                return Err("Corrupt resume checkpoint bytes_received")
+            var existing_bytes: [u8] = []
+            if saved_recv > 0:
+                if not file_exists(ppath) or not file_is_regular_no_follow(ppath):
+                    return Err("Resume partial spool file missing or invalid")
+                existing_bytes = file_read_regular_no_follow_bounded_bytes(ppath, expected_total_bytes)?
+                if (existing_bytes.len() as i64) != saved_recv:
+                    return Err("Resume partial spool length ({existing_bytes.len()}) differs from checkpoint ({saved_recv})")
+            val ckpt = ResumableTransferCheckpoint(
+                origin: origin,
+                resource_path: resource_path,
+                etag: etag,
+                expected_total_bytes: expected_total_bytes,
+                expected_sha256: expected_sha256,
+                bytes_received: saved_recv
+            )
+            return Ok(ResumableSpoolTransfer(
+                spool_dir: spool_dir,
+                transfer_id: transfer_id,
+                checkpoint_path: ckpt_path,
+                part_path: ppath,
+                checkpoint: ckpt,
+                buffer: existing_bytes
+            ))
+
+        val fresh = ResumableTransferCheckpoint(
+            origin: origin,
+            resource_path: resource_path,
+            etag: etag,
+            expected_total_bytes: expected_total_bytes,
+            expected_sha256: expected_sha256,
+            bytes_received: 0
+        )
+        var inst = ResumableSpoolTransfer(
+            spool_dir: spool_dir,
+            transfer_id: transfer_id,
+            checkpoint_path: ckpt_path,
+            part_path: ppath,
+            checkpoint: fresh,
+            buffer: []
+        )
+        inst._persist_checkpoint()?
+        Ok(inst)
+
+    me _persist_checkpoint() -> Result<(), text>:
+        val c = self.checkpoint
+        val body = "origin: {c.origin}\nresource_path: {c.resource_path}\netag: {c.etag}\nexpected_total_bytes: {c.expected_total_bytes}\nexpected_sha256: {c.expected_sha256}\nbytes_received: {c.bytes_received}\n"
+        if not file_atomic_write(self.checkpoint_path, body):
+            return Err("Failed to persist resume checkpoint")
+        Ok(())
+
+    @allow(primitive_api) # reason: explicit chunk ceiling for Range header generation
+    fn next_range_request(max_chunk_bytes: i64) -> Result<RangeRequestSpec, text>:
+        if max_chunk_bytes < 1:
+            return Err("Invalid range request chunk size")
+        val start = self.checkpoint.bytes_received
+        val total = self.checkpoint.expected_total_bytes
+        if start >= total:
+            return Err("Resumable transfer already complete")
+        val remaining = total - start
+        val span = if remaining < max_chunk_bytes: remaining else: max_chunk_bytes
+        val end_inc = start + span - 1
+        Ok(RangeRequestSpec(
+            header_value: "bytes={start}-{end_inc}",
+            start: start,
+            end_inclusive: end_inc
+        ))
+
+    me accept_range_chunk(content_range_header: text, response_etag: text,
+            chunk_bytes: [u8]) -> Result<i64, text>:
+        """Validate Content-Range + ETag continuity, append chunk durably, and update checkpoint."""
+        if response_etag != self.checkpoint.etag:
+            return Err("ETag changed mid-transfer: expected '{self.checkpoint.etag}', got '{response_etag}'")
+        val cr = parse_content_range(content_range_header)?
+        if cr.total_length != self.checkpoint.expected_total_bytes:
+            return Err("Content-Range total length ({cr.total_length}) differs from expected ({self.checkpoint.expected_total_bytes})")
+        if cr.start != self.checkpoint.bytes_received:
+            return Err("Non-contiguous Content-Range start ({cr.start}), expected exact offset {self.checkpoint.bytes_received}")
+        val expected_chunk_len = (cr.end_inclusive - cr.start) + 1
+        if (chunk_bytes.len() as i64) != expected_chunk_len:
+            return Err("Short or oversized range chunk: header spans {expected_chunk_len} bytes, got {chunk_bytes.len()}")
+        for b in chunk_bytes:
+            self.buffer.push(b)
+        if not file_atomic_write_bytes_durable(self.part_path, self.buffer):
+            return Err("Failed to durably write partial spool file")
+        val new_recv = self.buffer.len() as i64
+        self.checkpoint = ResumableTransferCheckpoint(
+            origin: self.checkpoint.origin,
+            resource_path: self.checkpoint.resource_path,
+            etag: self.checkpoint.etag,
+            expected_total_bytes: self.checkpoint.expected_total_bytes,
+            expected_sha256: self.checkpoint.expected_sha256,
+            bytes_received: new_recv
+        )
+        self._persist_checkpoint()?
+        Ok(new_recv)
+
+    @allow(primitive_api) # reason: boolean transfer completion predicate
+    fn is_complete() -> bool:
+        self.checkpoint.bytes_received == self.checkpoint.expected_total_bytes
+
+    me finalize_verified(dest_path: text) -> Result<[u8], text>:
+        """Verify complete exact byte count and physical SHA-256 readback before publishing dest_path."""
+        if not self.is_complete():
+            return Err("Cannot finalize incomplete transfer: {self.checkpoint.bytes_received}/{self.checkpoint.expected_total_bytes} bytes")
+        val verified = read_file_exact_streaming(
+            self.part_path,
+            16384,
+            self.checkpoint.expected_total_bytes,
+            self.checkpoint.expected_sha256
+        )?
+        if (verified.len() as i64) != self.checkpoint.expected_total_bytes:
+            return Err("Finalized spool byte length mismatch")
+        if not file_atomic_write_bytes_durable(dest_path, verified):
+            return Err("Failed to publish verified transfer output: {dest_path}")
+        if file_exists(self.part_path):
+            file_delete(self.part_path)
+        if file_exists(self.checkpoint_path):
+            file_delete(self.checkpoint_path)
+        Ok(verified)
+
+export TransferPoolConfig, PooledConnectionLease, TransferConnectionPool
+export ContentRangeHeader, parse_content_range
+export ResumableTransferCheckpoint, RangeRequestSpec, ResumableSpoolTransfer

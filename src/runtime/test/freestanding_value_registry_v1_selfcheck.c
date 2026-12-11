@@ -106,13 +106,27 @@ int main(void)
     CHECK(rt_unwrap_or_trap(ENCODE_PTR(&ok)) == ENCODE_INT(17));
     CHECK(rt_unwrap_or_trap(ENCODE_INT(9)) == ENCODE_INT(9));
 
-    /* Allocation must keep succeeding once the bookkeeping table is full. */
-    void *last = NULL;
+    /* Allocation must keep succeeding once the first bookkeeping chunk is
+     * full, and every struct it hands out must stay a VALID receiver: a live
+     * struct reported invalid makes compiled code skip a legal field read. */
+    static int64_t *filled[SIMPLEOS_FV_REGISTRY_CAP + 8u];
+    unsigned filled_n = 0;
     for (unsigned i = 0; i < SIMPLEOS_FV_REGISTRY_CAP + 8u; ++i) {
-        last = rt_struct_alloc(8);
-        if (!last) break;
+        filled[i] = (int64_t *)rt_struct_alloc(8);
+        if (!filled[i]) break;
+        filled[i][0] = (int64_t)i;
+        filled_n += 1;
     }
-    CHECK(last != NULL);
+    CHECK(filled_n == SIMPLEOS_FV_REGISTRY_CAP + 8u);
+    unsigned filled_valid = 0;
+    for (unsigned i = 0; i < filled_n; ++i) {
+        if (guarded_load_i64(filled[i], 0, &field) && field == (int64_t)i &&
+            rt_struct_receiver_valid((RuntimeValue)(uintptr_t)filled[i], 8, 8) == 0) {
+            filled_valid += 1;
+        }
+    }
+    CHECK(filled_valid == filled_n);
+    CHECK(guarded_load_i64(watch, 16, &field) && field == 0x1122334455667788);
 
     printf("freestanding value registry v1 selfcheck: %d checks passed\n", checks);
     return 0;
