@@ -67,8 +67,8 @@ into the closure). One symbol from a clean full-CLI link + deploy.
 link-stage peer-code symbol defects; owner: stage-4 link lane (needs full-CLI link runs this lane cannot perform).
 ## Closed 2026-12-11 (subsystem plan 4 bootstrap-gated triage, a10fa9d4/sub4)
 
-Static re-verification at `release/1.0.0` `9646b50035e`. Neither undefined symbol can
-still be emitted:
+Static re-verification at `release/1.0.0` `9646b50035e`. Statically verified: neither undefined symbol
+is still emitted:
 
 1. `resolved_theme_fingerprint`: repointed in `db98e38b5e4`. The symbol has 0 hits in
    `src/` and `src/app/ui.web/html_css.spl:5,22` import and call `theme_package_fingerprint`.
