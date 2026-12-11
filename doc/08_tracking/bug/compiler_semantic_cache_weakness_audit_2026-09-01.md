@@ -1,6 +1,6 @@
 # Compiler semantic cache weakness audit — 2026-09-01
 
-Status: open; cache authority and release remain blocked. Re-verified 2026-11-11 (lane ne4): gate-level conclusions still hold; several evidence rows stale (oracle helpers gone, split-lock evidence gone, Linux native daemon serve/route landed) — see addendum.
+Status: open; cache authority and release remain blocked. Re-verified 2026-12-11 static (see last addendum; CSG-010 11-11 claim corrected). Earlier re-verified 2026-11-11 (lane ne4): gate-level conclusions still hold; several evidence rows stale (oracle helpers gone, split-lock evidence gone, Linux native daemon serve/route landed) — see addendum.
 
 ## Critical correctness gaps
 
@@ -165,3 +165,28 @@ Concurs with lane ne4's 2026-11-11 addendum: several evidence rows are STALE
 at tip (zero "unimplemented oracle" helpers remain), and the surviving cache
 weaknesses are design/owner-level items, not bounded defects. No independent
 re-verification in this lane; disposition stands.
+
+## 2026-12-11 re-verification (lane sub4-remaining, `release/1.0.0` at `fd1e1692036`)
+
+This pass was static only: source greps and reads, with no native build and no
+spec run. Each item below is marked verified or not re-verified. Status stays
+**open**, because the release gates (CSG-001 authority, CSG-002 compiler
+cutover, CSG-004 path identity) are still unmet. No code was changed.
+
+| Item | 2026-12-11 status | Evidence at `fd1e1692036` |
+|---|---|---|
+| Critical gap 1 (CAS kinds) | verified, partly closed | `verified_cas_store.spl:118-122` admits `source_blob`, `compile_snapshot`, `public_summary`, `file_ast` and `semantic_read_set`. `native_object` is still not admitted. |
+| Critical gap 2 / CSG-002 (compiler cutover) | verified **open** | Outside `10.frontend/snapshot/` and `cache_artifact/`, `freeze_compile_snapshot_v1`, `build_semantic_read_set_v1` and `build_file_ast_v1` are referenced only from `80.driver/cache/semantic_cache_manager_v1.spl`. No `.spl` in `src/` imports `semantic_cache_manager_v1` or `cache_reader_v1`, so nothing reaches them from a driver entry. |
+| Critical gap 4 (RED oracles) | verified stale | There is no `unimplemented oracle` in `src/**/*.spl` or `test/`. The only hits are Rust BDD self-tests (`interpreter_call/bdd.rs:3245-3263`). |
+| CSG-001 (native authority) | verified **open** | `runtime_cache_host_authority_v1.c:12-20` still `return -1` for authenticate_peer, exclusive_lock, boot_identity, writer_epoch, readiness publish/validate, mutation_scope, and journal commit/read. The Linux serve/route provider exists, as the 11-11 addendum says. |
+| CSG-003 (remote poisoning) | verified, partly closed | `remote_client.spl:175-178` now recomputes the canonical manifest digest locally (`remote_result_manifest_digest_v1`) and bounds artifact sizes. Still open: `receipt_digest` (line 50) is never read, and step 7 (target/schema/dependency/AOP/block roots, lines 195-202) is still deferred to the local publisher. Keep remote non-authoritative. |
+| CSG-004 (Unicode/path) | verified **open** | `compile_snapshot_freezer.spl:95,184` still folds with `to_lower()` under `CaseFoldedNfc`, and no NFC owner exists. |
+| CSG-005 (direct-cache scope) | verified **open** | `driver_source_parse_support.spl:343` still keeps an inherited non-empty `SIMPLE_FRONTEND_CACHE_SCOPE`, and `frontend_parse_cache.spl:104` uses it as published. A pre-set forged scope is honoured. |
+| CSG-006 (old CAS publication) | verified **open** | `cas_store.spl:350,412` still publish by tmp-then-`cas_file_move_raw`, which is replace semantics. |
+| CSG-007 (GC races) | verified, partly stale | The lease half is **stale**: `lease_is_reclaimable` (`lease/lease.spl:181`) now decides on PID liveness, not on `created_at`, so a live heartbeating process is never reclaimed. Still open but latent: (a) PID reuse is not bound to boot identity; (b) `fast_gc.spl` `gc_delete_trash` removes the whole trash dir with no per-entry grace. The trash names already carry a `{pid}-{micros}-{seq}` stamp (`mark_sweep.spl:86`), so a per-entry grace by stamp is possible. But no trash-grace value exists in `CacheLimits` or the docs, so choosing it is a design call, not a localized fix. Both stay unreachable while `reader_pin_gc_authoritative_delete_available()` returns `false` (`reader_pin_gc_guard.spl:108`; `gc_fast_sweep` and `mark_sweep` early-return). |
+| CSG-008 (cross-worktree) | not re-verified | — |
+| CSG-009 (producer identity) | not re-verified | — |
+| CSG-010 (split authority) | verified, **11-11 addendum corrected** | That addendum said neither lock name exists in `src/`. That is wrong at this tip: the C provider uses `.simple-cache-daemon-v1.lock` (`runtime_cache_host_authority_v1.c:717`), and the Rust provider uses `.simple-cache-writer.lock` (`cache_daemon_host_authority_v1.rs:17`). Two lock names, with no shown binding receipt, so the item is open. |
+| Perf 1 (checkpoint per row) | verified **open** | `summary_store_v1.spl:235,301` checkpoints after each insert. |
+| Perf 2 (rows filters in Simple) | verified **open** | `summary_store_v1.spl:266-274` selects every row of the snapshot, then filters repository and directory in Simple. |
+| Perf 3-4, lifecycle 1-4 | not re-verified | — |

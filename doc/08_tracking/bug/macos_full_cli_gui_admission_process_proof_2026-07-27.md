@@ -151,3 +151,35 @@ Shard `doc/08_tracking/bug/db/macos_full_cli_gui_admission_process_proof_2026-07
   - `sh test/01_unit/scripts/macos_gui_run_pid_lookup_contract_test.shs` -> `CONTRACT=PASS`.
 - **Interpreter check:** `test/01_unit/scripts/macos_gui_run_strict_contract_spec.spl` (`--mode=interpreter --no-session-daemon`) -> `3 passed, 1 failed` (`59434ms`; the 4th example invokes `rt_process_run`, which is unbound in the Dec 7 prebuilt interpreter).
 - **Recommendation:** Keep `open`; `config/security/macos_gui_es_collector_policy.env` still reports `status=unavailable` because Apple EndpointSecurity signing identity / entitlement is unprovisioned on this host.
+
+## 2026-12-11 blocked note (Linux aarch64, `work/sub4-remaining-20261211` at `fd1e1692036`)
+
+Nothing re-run or claimed here: this host is `Linux aarch64`, and every
+remaining gate needs Darwin. `config/security/macos_gui_es_collector_policy.env`
+at this tip still has `status=unavailable`, `signing_identity=unassigned` and
+`team_identifier=unassigned`. Status stays `open`.
+
+What would close it (evidence row `MAC-WM-GLASS-LOCAL-001`):
+
+1. **Provisioning (owner):** an Apple Developer signing team with the
+   `com.apple.developer.endpoint-security.client` entitlement granted for the
+   collector.
+2. **Policy commit 1:** a reviewed `status=prepared` policy env that pins every
+   source and toolchain identity and the signing identity and team.
+3. **Run on macOS:** `sh scripts/check/build-macos-es-history-collector.shs --build-candidate`.
+   This must exit 0, where it exits 125 today. Retain the candidate binary and
+   its manifest.
+4. **Policy commit 2:** a separate `status=admitted` policy that records the
+   candidate's output and manifest hashes.
+5. **Run on macOS:** `sh scripts/check/build-macos-es-history-collector.shs --verify`.
+   This must exit 0.
+6. **Live proof on macOS:** a full-CLI GUI run under the admitted collector
+   whose Endpoint Security history shows the exact root lineage and
+   descendant exit history. Retain the transcript.
+7. **Re-run on macOS:** the four focused contracts
+   (`macos_gui_execution_history_boundary_contract.shs`,
+   `macos_gui_full_cli_provenance_contract.shs`,
+   `macos_gpu_trusted_build_admission_contract.shs`,
+   `macos_es_history_collector_contract.shs`), plus the 4th example of
+   `test/01_unit/scripts/macos_gui_run_strict_contract_spec.spl` on a binary
+   where `rt_process_run` is bound.
