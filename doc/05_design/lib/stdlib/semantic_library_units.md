@@ -1173,6 +1173,48 @@ default flip, test/ importers are exempt from
 `LIBRARY_UNIT_CLIENT_UNCHECKED_LOADER`, since tests may reach private
 surface; today that exemption needs no code because spec runs do not set the
 opt-in, and the flip must add it explicitly.
+**Stage 1 round 3 (map), 2026-12-11.** Back edges 145 -> 105 on
+`release/1.0.0` from map lines, one import line and one new unit; upward
+imports stay 59. Each cluster was measured through the real gate, one commit
+each. Four rows are relabelled, none is new: `io/file_ops` ->
+`sosix/secure_temp_dir`, `io/{tcp,tcp_socket}` -> `sosix/network` and
+`composition/provider_generation` -> `contracts/sosix/service_ids_v1` now point
+at sosix-base instead of sosix (same importer and module).
+
+- sosix split (-8). Only 14 files of sosix are imported from units below
+  host-adapters: the `time`, `entropy`, `network`, `secure_temp_dir`, `fs_v1`,
+  `containment_types_v1`, `windows_memory_v1`, `readonly_share_v1` and FreeBSD
+  `containment_abi_v1` leaves, `contracts/sosix/service_ids_v1`, both
+  `database/atomic`, `io/windows_process_text` and
+  `container_policy/darwin_sandbox_policy_v1`. They stay at the old slot as
+  the new unit sosix-base. The rest of sosix, the facades over the
+  host-adapters owners with `sosix/host`, moves after host-adapters.
+  `io/darwin_seatbelt_contain_owner_v1` now imports
+  `file_is_regular_no_follow` from `io/file_ops`, where it is defined, rather
+  than through the `sosix/host` re-export (otherwise +1 row).
+- Vulkan binding (-8). The `gpu/engine2d/sffi_vulkan` binding (owner and its
+  three tier facades) and the nogc_sync_mut `sffi_dispatch` loader base it is
+  built on go to io-sffi; `crypto_accel/` goes to gpu. The gc_async_mut
+  `sffi_dispatch` (probe-driven backend selection over `backend_probe`) and
+  its gc_sync_mut facade stay in render2d, so no code split is needed.
+- Parse accelerators (-7, and -5 `io_runtime`). The five
+  `structural/parse` providers that dlopen and time native or GPU lexing
+  kernels go to gpu. This reverses the round 2 review, which kept them in
+  encoding.
+- NVFS (-5). The NVFS drivers in both nogc tiers, the async
+  `DriverInstance`, the mount table, its support and dispatch, and the async
+  `fs_driver` facade (11 files) go to database-store.
+- `i18n/` -> io-fs (it reads SDN files and the locale) and
+  `platform_measurement_observation` -> crypto (a pure sha256 validator that
+  only the `platform*` name rule put in io-fs): -3, and -2 `io_runtime`.
+- `io/self_exe_ops` + `io/darwin_image_owner` -> io-sffi (-2).
+
+Units 53 -> 54 manifests (`std-sosix-base`). `library_unit_activation_v1_spec`
+used `measurement_qualification -> platform_measurement_observation` as its
+refused back edge. That edge is now inside crypto, so the spec uses
+`container/machine_authority_v1 -> orchestration/host_service_enrollment_proof_v3`,
+a true cycle that needs a port design. Compiler/app: 279 back edges and 119
+upward imports, both unchanged; the deps file follows the moved files.
 
 **Moves follow-ups (2026-12-10).** `app/dap/nogc_sync_mut/dap_comm_adapter`
 is deleted: after `baremetal/mod` dropped its unused import nothing imports the
