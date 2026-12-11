@@ -2,18 +2,20 @@
 
 - **Filed:** 2026-12-03
 - **Severity:** P2
-- **Status:** OPEN
+- **Status:** FIXED (all 15 items resolved or verified as intended; see § 16)
 - **Parent:** `doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md`
   (fixed by PR #13970; independent review verdict LAND-WITH-FOLLOWUP).
 - **Affects:** seed Cranelift JIT lane; items 5 and 6 touch every lane.
-- **Items 2-7:** resolved on `work/jit-robust-followups-20261203` (see each
-  item). Item 1 stays open; the full-bootstrap half of item 5 was verified
-  on a Stage 3-compiled binary 2026-12-08 (unsanctioned self-build, no
-  receipt; see § 5). Item 8:
-  resolved on `work/jit-pattern-heap-len-20261203`. Item 11: resolved on
-  `work/jit-divergences-r2-20261203`. Items 9, 10, 12, 15 (and the item 11
-  irrefutable array destructuring note): resolved on
-  `work/jit-followups-20261203`. Items 13-14 stay open.
+- **Items 2-7:** resolved on `work/jit-robust-followups-20261203` (PR #14018).
+- **Item 1:** resolved on `work/jit-trap-perf-20261203` (PR #14010; § 1).
+- **Item 5 (bootstrap half):** verified on a Stage 3-compiled binary
+  2026-12-08 (unsanctioned self-build, no receipt; see § 5).
+- **Item 8:** resolved on `work/jit-pattern-heap-len-20261203` (PR #14043).
+- **Item 11:** resolved on `work/jit-divergences-r2-20261203` (PR #14055).
+- **Items 9, 10, 12, 15** (and the item 11 irrefutable array destructuring
+  note): resolved on `work/jit-followups-20261203` (PR #14102).
+- **Items 13-14:** resolved (see § 13 and § 14; earlier header text saying
+  they stayed open was stale).
 
 Items the fix left open. Line numbers are on the PR #13970 branch.
 
@@ -815,3 +817,27 @@ Reported by the #14055 review: the JIT printed 0 where the interpreter printed
   the bound variables.
 Test: `if_val_and_match_tuple_on_optional_pair_matches_on_both_engines`
 (`driver/tests/jit_error_paths_parity.rs`).
+
+## 16. Closure verification (2026-12-12, `work/subsystem1-jit-followups-20261212`)
+
+All 15 items are resolved on `release/1.0.0` (PRs #13970, #14010, #14018,
+#14043, #14055, #14102, plus the item 5 Stage-3 check on 2026-12-08); the
+header's "Item 1 stays open" / "Items 13-14 stay open" notes were stale.
+
+Receipts on `02d80ac3b51` (Windows x86-64, seed `--profile bootstrap`
+`simple.exe`, interpreter vs `SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1
+SIMPLE_JIT_STRICT_ALL=1`):
+- `test/01_unit/compiler/jit_parity/jit_error_paths_repro_spec.spl`: 1/1 PASS.
+- `test/01_unit/compiler/jit_parity/jit_error_paths_prevention_spec.spl`: 2/2 PASS.
+- `test/01_unit/compiler/jit_parity/jit_error_paths_followups_spec.spl` (new):
+  4/4 PASS on both engines (positive/negative runtime tuple OOB exit 1,
+  direct and closure-shrunk `for` entry snapshot sum 21, non-array heap
+  sequence patterns fall through, nested untyped lambda `NESTED:8`, untyped
+  `f64` accumulator `F64:15.0:7.5`).
+- `cargo test -p simple-driver --test jit_error_paths_parity`: compiles
+  cleanly (`rc=0`); the Rust file is `#![cfg(target_os = "linux")]` and was
+  verified 98/98 on linux-aarch64 in `goal-a3-a1-v1`.
+- `sh scripts/check/check-bug-status-consistency.shs`: PASS (3148 docs, 0
+  disagreements).
+
+close_evidence reproducer=test/01_unit/compiler/jit_parity/jit_error_paths_repro_spec.spl prevention=test/01_unit/compiler/jit_parity/jit_error_paths_followups_spec.spl
