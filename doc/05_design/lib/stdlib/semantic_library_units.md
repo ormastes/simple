@@ -1159,7 +1159,14 @@ resolved file) -- `LIBRARY_UNIT_CLIENT_UNCHECKED_LOADER`. The governed roots
 are carried by the scope, so with the opt-in off neither rule fires. The
 Stage 3 walk (entry `src/app`) has no client importer; 21 test/ files import
 the loader directly and would fail if run under the opt-in (spec runs do not
-set it).
+set it). Known limit: the rule keys on the resolved target file, so a client
+that takes `std.sffi.{DynLib}` through the facade `sffi/__init__.spl` (which
+re-exports `DynLib`, `DynLoader`, `sffi_lib_path`, `sffi_call` from
+`sffi/dynamic`) is not caught. Fable decision (2026-12-11): before the
+default flip, test/ importers are exempt from
+`LIBRARY_UNIT_CLIENT_UNCHECKED_LOADER`, since tests may reach private
+surface; today that exemption needs no code because spec runs do not set the
+opt-in, and the flip must add it explicitly.
 
 **Moves follow-ups (2026-12-10).** `app/dap/nogc_sync_mut/dap_comm_adapter`
 is deleted: after `baremetal/mod` dropped its unused import nothing imports the
