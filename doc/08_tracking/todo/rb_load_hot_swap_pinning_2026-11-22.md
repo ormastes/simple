@@ -45,8 +45,21 @@ Remaining:
 - DONE 2026-11-26 hs7 (FIXED-VERIFICATION-PENDING): `moduleloader_unload` releases the path slot (lockless `hot_swap_slot_release`); a pinned path can be loaded and pinned again after unload.
 - DONE 2026-11-26 hs7 follow-up (FIXED-VERIFICATION-PENDING): compat `moduleloader_pin_hot_swap` refuses a different-identity re-pin (same rule as LazyModuleLoader); hot_swap spec fixtures create `build/test_tmp` before writing.
 - DONE 2026-11-26 hs7 lazy fast path (FIXED-VERIFICATION-PENDING): `SmfGetter.get` resolves a direct SMF file path (binary-safe read), so lazy `moduleloader_reload` / `moduleloader_pin_hot_swap` after a batch load reach the identity check; `hot_swap_autopin` 3/3, `hot_swap_lazy_wiring` 2/2.
-- State migration across an ABI change (currently refused).
-- Land the OS-thread pin/reclaim stress spec once the seed shared-object crash is fixed (or on a native binary).
+- State migration across an ABI change (currently refused). Owner lifecycle decision, already recorded in
+  `doc/05_design/compiler/hot_swap/hot_swap_identity_pin_2026-11-23.md` § State migration: refusal is the
+  policy for this slice — any iface/ABI digest difference is refused before the commit point and nothing is
+  half-applied. Remaining work is the migration hook (old-layout -> new-layout transform admitted against
+  both ABI digests); it is future work, not a 1.0 blocker.
+- Land the OS-thread pin/reclaim stress spec (`test/01_unit/compiler/loader/hot_swap_stress_spec.spl`; source
+  in PR #11031's description). The seed fix for the shared-class crash landed (`0418b2b7640`), but on
+  2026-12-11 the Windows seed `bin/simple.exe run` cannot run ANY hot_swap spec: `hot_swap_image_spec` and the
+  stress spec both stop at `parse: ... src/compiler/20.hir/hir_lowering/required_field_init_v1.spl:135:5
+  expected Fn, found Identifier has_default` (the seed rejects `@allow(...)` on a struct field), executed=0.
+  The stress spec was not landed because it could not be run.
+
+Triage 2026-12-11 (todo 990): this file was flagged "marker-only" because its `# TODO:` header had no
+todo_db row. It is now registered as row 990 and every line above is either DONE/FIXED-VERIFICATION-PENDING
+with its spec, or one of the two concrete remaining items; nothing here is a bare marker.
 - Bug (FIXED-VERIFICATION-PENDING 2026-11-23, work/at1-20261123): `atomic_i64_new` resolved to an
   i64-returning stub in `io/debug_stubs.spl`, re-exported by `std.nogc_sync_mut.io`, which shadowed
   the `std.nogc_sync_mut.atomic` import under co-compilation. e1b7d525592 renamed the stubs to
