@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 - **Date:** 2026-08-09
-- Status: OPEN (P2)
+- Status: FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P2)
 - Status re-verified 2026-08-17 by source inspection (triage shard 02).
 - **Component:** `src/compiler/70.backend/backend/llvm_ir_builder.spl`
 - **RED spec:** `test/feature/usage/llvm_backend_i686_spec.spl` — "emits datalayout in module header"

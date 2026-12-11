@@ -1,6 +1,6 @@
 # File Usage needs portable isolated writable paths
 
-- **Status:** OPEN (P3) — fixing
+- **Status:** FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P3) — fixing
 
 The frozen Windows baseline reports two passing examples and two failures. Static Convenience successfully writes and reads `/tmp/io_test_static.txt`, but `File.exists` returns false. A source-bound diagnostic using a unique actual host TEMP path passes all five operations. This is concrete Windows provider/path inconsistency debt; no provider body or runtime ABI repair is claimed here.
 

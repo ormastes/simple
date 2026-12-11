@@ -1,6 +1,6 @@
 # `llvm-sys` pinned to 18.x blocks using the newest MSVC-built LLVM (OPEN, scoped)
 
-Status: OPEN (P3)
+Status: CLOSED — reconciled with `bug_db.sdn` (`closed`) on 2026-12-11; header previously read: OPEN (P3)
 Status re-verified 2026-08-17 by source inspection (triage shard 02).
 
 Date: 2026-08-09

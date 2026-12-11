@@ -2,7 +2,7 @@
 
 GitHub: [#3136](https://github.com/ormastes/simple/issues/3136).
 
-Status: OPEN (P1). Source repair and controlled-clock contracts; release and
+Status: FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P1). Source repair and controlled-clock contracts; release and
 cross-platform workload qualification remain pending.
 
 ## Defect and evidence

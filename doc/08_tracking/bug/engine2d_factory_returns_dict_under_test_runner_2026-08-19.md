@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 - **ID:** `engine2d_factory_returns_dict_under_test_runner_2026-08-19`
-- Status: OPEN (P1)
+- Status: CLOSED — reconciled with `bug_db.sdn` (`closed`) on 2026-12-11; header previously read: OPEN (P1)
 - **Found:** 2026-08-19
 - Related: `module_named_like_its_class_shadows_it_inside_it_blocks_2026-08-04`
   (same root fact 1: importing one symbol registers the WHOLE module under its

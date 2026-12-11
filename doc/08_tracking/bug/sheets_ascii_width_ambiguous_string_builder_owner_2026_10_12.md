@@ -1,6 +1,6 @@
 # Spreadsheet ASCII width builder owner import
 
-Status: OPEN (P1). GitHub: https://github.com/ormastes/simple/issues/3314
+Status: FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P1). GitHub: https://github.com/ormastes/simple/issues/3314
 
 V7 attempt `77c30a66569b4bde` records two HIR errors for source index 1100:
 `module common.string_builder has no exported item RtStringBuilder` and unresolved

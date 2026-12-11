@@ -10,7 +10,7 @@ persistence gap is in src/lib/common/mission_critical/draw_ir_packed_generation_
 code, non-trivial state-machine logic, not a quick contained fix.
 
 Date: 2026-08-11
-Status: OPEN (P2)
+Status: FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P2)
 Status re-verified 2026-08-17 by source inspection (triage shard 02).
 Owner: mission-critical-infra-hardening-v2 merge owner
 

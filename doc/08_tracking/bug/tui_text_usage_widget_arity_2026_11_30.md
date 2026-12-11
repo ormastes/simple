@@ -1,6 +1,6 @@
 # Text widget Usage uses an obsolete renderer call
 
-- **Status:** OPEN (P3) — fixing
+- **Status:** FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P3) — fixing
 
 The frozen Windows whole source-doctest campaign reports zero passes and one failure for `src/lib/nogc_sync_mut/tui/widgets/text.spl`: `text_render` expects two arguments, while its Usage passes three.
 

@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN (P2)
+**Status:** FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P2)
 **Filed:** 2026-08-17
 **Component:** native-build (AOT) `print` lowering
 **Class:** engine divergence — output differs from both other engines
