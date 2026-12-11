@@ -1,7 +1,7 @@
 # SKLEE Lazy Dynload, Pool Generations, Atomic Witness & Replay Classification
 
 - **Source Spec:** [sklee_dynload_pool_and_replay_spec.spl](../../../test/02_integration/app/spy/sklee_dynload_pool_and_replay_spec.spl)
-- **Source Hash (SHA-256):** `a313b19a9051e8b42025a7595fc32a32dd0e733bd655de9ea6c358707ccb53c4`
+- **Source Hash (SHA-256):** `4dfeb79ed6aff18bedc96cad5cb4b8d3a4d856f032303517b383047e306e7021`
 - **Status:** Active
 
 ## Purpose & Audience
@@ -54,4 +54,4 @@ mir=true|nat=true|unavail=backend_unavailable
 
 ## Generation History
 
-- Generated and verified against SHA-256 `a313b19a9051e8b42025a7595fc32a32dd0e733bd655de9ea6c358707ccb53c4` on 2026-12-11.
+- Generated and verified against SHA-256 `4dfeb79ed6aff18bedc96cad5cb4b8d3a4d856f032303517b383047e306e7021` on 2026-12-11.

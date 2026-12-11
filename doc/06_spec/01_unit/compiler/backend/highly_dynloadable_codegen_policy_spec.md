@@ -1,7 +1,7 @@
 # Host-Default Static Binary Gen & Highly-Dynloadable Codegen Policy Specification
 
 - **Source Spec:** [highly_dynloadable_codegen_policy_spec.spl](../../../../test/01_unit/compiler/backend/highly_dynloadable_codegen_policy_spec.spl)
-- **Source Hash (SHA-256):** `122ad288e5a310eb8e40b5950763520920db84ba797b57c18f1dfd0e47633235`
+- **Source Hash (SHA-256):** `1c5fccbe487b8694d1c18f06c0844ff2a0fac15da0c47668d495ccf433a0f82d`
 - **Status:** Active
 
 ## Purpose & Audience
@@ -53,4 +53,4 @@ epoch_key_eq=true; fast_or_equal=true; zero_leak_soak_1200=true
 
 ## Generation History
 
-- Generated and verified against SHA-256 `122ad288e5a310eb8e40b5950763520920db84ba797b57c18f1dfd0e47633235` on 2026-12-11.
+- Generated and verified against SHA-256 `1c5fccbe487b8694d1c18f06c0844ff2a0fac15da0c47668d495ccf433a0f82d` on 2026-12-11.

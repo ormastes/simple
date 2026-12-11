@@ -1,7 +1,7 @@
 # Checked Pre-Effect Predicates & Semantic Origin Specification
 
 - **Source Spec:** [checked_ops_arith_spec.spl](../../../../test/01_unit/lib/rt_base/checked_ops_arith_spec.spl)
-- **Source Hash (SHA-256):** `765dfdaf6be50276952ed71994648e62cf75ff90e15c97badc5dad83d3bf50e9`
+- **Source Hash (SHA-256):** `8d60f974c0ca33be3bf4e503f3f50b1cc68d976d3f9d6edbe56e03cb8c223dc5`
 - **Status:** Active
 
 ## Purpose & Audience
@@ -53,4 +53,4 @@ active_manifest_hits=2; stale_manifest_hits=0
 
 ## Generation History
 
-- Generated and verified against SHA-256 `765dfdaf6be50276952ed71994648e62cf75ff90e15c97badc5dad83d3bf50e9` on 2026-12-11.
+- Generated and verified against SHA-256 `8d60f974c0ca33be3bf4e503f3f50b1cc68d976d3f9d6edbe56e03cb8c223dc5` on 2026-12-11.

@@ -69,6 +69,35 @@ What this does and does not show:
   ICEs in modules outside this change); the isolated-cache builds above did
   not.
 
+
+## 0b. Follow-up verification (WP-1A inversion and executed specs, 2026-12-11)
+
+Spec runner: `src/compiler_rust/target/bootstrap/simple test <spec> --no-session-daemon`
+(Rust seed, interpreter mode; the pure-Simple CLI is not deployed here, so this
+is seed-attributed evidence). Verdicts are the per-file `SPEC FILE VERDICT`
+lines.
+
+| Set | Before the follow-up (tree of #16046) | After |
+|---|---|---|
+| 17 legacy cooperative sanitizer / `mem_tracker` specs | 17 pass | 17 pass (after the pack inversion) |
+| 12 lane specs | 5 pass; 2 do not parse; 5 fail | 10 pass in full; 2 have one blocked scenario each |
+| `asan_reuse_and_bounds_spec.spl` (new) | 0 of 2 (run against the unfixed ASan) | 2 of 2 |
+| `resource_interp_drop_spec.spl` (constructs `MirInterpreter`) | — | 3 of 3 |
+
+The two blocked scenarios need `spl_memtrack_*` externs the seed interpreter
+does not register; see the bug doc named in the handover § 3.
+
+Native, same capsule and flags as § 0, one `XDG_CACHE_HOME` per build:
+
+| Binary | SHA-256 | Result |
+|---|---|---|
+| `simple_spy` | `c50a4e3c93ba28e397966351527cfc790538b78f508cd016537a1e3ebd52fdf9` | `capabilities`, `demo-joint`, `sklee run` exit 0; `finding_status: "confirmed_defect"` |
+| `spy_native_qual_probe` | `00c05c7ace4029b976770d64ad9e52bb3e0f79f2565ddfea08aba99914774d40` | exit 0, `PASS`, `delta_kb=648`, AB/BA `6` vs `7` us, 12 of 12 `gate=100 mirror=current`; `--deliberate-red` exit 1 |
+| `spy_codegen_x86_probe` | `0bf08dca6ffcfe66ce1737f9dbd584af71f7df6c324ff89a26ac7cd19ceeab61` | exit 0, `PASS`, encode parity `1590` vs `1631` us, `delta_kb=48` |
+
+The probe passing natively covers the struct-to-class changes, the lease flow
+and the inverted packs under Cranelift.
+
 ## 1. Compiled Native Binaries & Dependency Isolation (LLVM / Clang / Z3 Absent)
 
 Every compiled binary linked strictly against standard Linux `libc.so.6` (`linux-vdso.so.1` + `/lib64/ld-linux-x86-64.so.2`), with zero static or dynamic links to LLVM, Clang, compiler-rt sanitizer runtimes, libunwind, or Z3.
