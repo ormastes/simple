@@ -4734,7 +4734,7 @@ impl Lowerer {
                             super::error::LOWERING_TYPE_ERROR_TAG,
                             self.signature_type_name(slot_ty)
                         );
-                        self.judge_unannotated_fn_result(symbol, slot_ret, prefix)?;
+                        self.judge_unannotated_fn_result(symbol, slot_ret, prefix, true)?;
                     }
                     return Ok(());
                 }

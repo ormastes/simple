@@ -313,6 +313,14 @@ fn unannotated_named_fn_of_another_signature_is_still_rejected() {
             "fn mk(x: f64):\n    [\"a\"]\n\nfn main() -> i64:\n    var g: fn(f64) -> [f64] = \\x: [x]\n    g = mk\n    0\n",
         ),
         (
+            "procedure (no value)",
+            "fn log(x: f64):\n    print(x)\n\nfn main() -> i64:\n    var g: fn(f64) -> f64 = \\x: x + 1.0\n    g = log\n    0\n",
+        ),
+        (
+            "procedure (no value), defined later",
+            "fn main() -> i64:\n    var g: fn(f64) -> f64 = \\x: x + 1.0\n    g = log\n    0\n\nfn log(x: f64):\n    print(x)\n",
+        ),
+        (
             "open local",
             "fn mk(x: f64):\n    x * 2.0\n\nfn main() -> i64:\n    var g = \\x: x\n    g = mk\n    0\n",
         ),
@@ -345,6 +353,8 @@ fn untyped_lambda_local_with_array_result_fits_typed_slot() {
 
 #[test]
 fn untyped_lambda_local_with_array_result_keeps_one_signature() {
+    let two_open = "fn apply(g: fn(f64, text) -> [f64], x: f64) -> f64:\n    g(x, \"a\")[0]\n\nfn main() -> i64:\n    val h = \\x, y: [y]\n    val r = apply(h, 2.0)\n    0\n";
+    assert!(lower_err(two_open).contains("E1003"), "[any] from two open parameters of different types must not fit [f64]");
     let nested = format!("{APPLY}\nfn main() -> i64:\n    val h = \\x: [[x]]\n    val r = apply(h, 2.0)\n    0\n");
     assert!(lower_err(&nested).contains("E1003"), "[[any]] must not fit [f64]");
     let text_elem = "fn apply(g: fn(f64) -> [text], x: f64) -> i64:\n    g(x).len()\n\nfn main() -> i64:\n    val h = \\x: [x, x]\n    val r = apply(h, 2.0)\n    0\n";

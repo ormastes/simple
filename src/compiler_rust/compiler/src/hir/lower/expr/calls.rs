@@ -527,37 +527,55 @@ impl Lowerer {
     /// is lowered, else once every body is (`judge_pending_fn_result_checks`).
     /// `prefix` opens the E1003 message. Shared by a fn-typed argument
     /// (`check_fn_value_call_args`) and a write into a fn-typed local
-    /// (`reject_scalar_into_function_local`, todo 1145).
+    /// (`reject_scalar_into_function_local`, todo 1145). With
+    /// `value_required`, a body that produces no value (VOID) does not fit a
+    /// slot whose result is read: a local typed `fn(f64) -> f64` holding
+    /// `fn log(x: f64): print(x)` would answer garbage.
     pub(in crate::hir::lower) fn judge_unannotated_fn_result(
         &mut self,
         symbol: String,
         slot_ret: TypeId,
         prefix: String,
+        value_required: bool,
     ) -> LowerResult<()> {
         match self.unannotated_fn_results.get(&symbol).copied() {
-            Some(recorded) if !self.unannotated_result_fits(slot_ret, recorded) => Err(LowerError::Unsupported(format!(
-                "{prefix} `{symbol}`, whose body returns `{}`; a function value keeps one signature",
-                self.join_type_name(recorded.0)
-            ))),
+            Some(recorded) if !self.unannotated_fn_result_fits(slot_ret, recorded, value_required) => {
+                Err(LowerError::Unsupported(format!(
+                    "{prefix} `{symbol}`, whose body returns `{}`; a function value keeps one signature",
+                    self.join_type_name(recorded.0)
+                )))
+            }
             Some(_) => Ok(()),
             None => {
-                self.pending_fn_result_checks.push((symbol, slot_ret, prefix));
+                self.pending_fn_result_checks.push((symbol, slot_ret, prefix, value_required));
                 Ok(())
             }
         }
     }
 
+    fn unannotated_fn_result_fits(
+        &self,
+        slot_ret: TypeId,
+        recorded: (TypeId, Option<LiteralRange>, Option<(i64, i64)>, bool),
+        value_required: bool,
+    ) -> bool {
+        if value_required && recorded.0 == TypeId::VOID && slot_ret != TypeId::VOID {
+            return false;
+        }
+        self.unannotated_result_fits(slot_ret, recorded)
+    }
+
     /// Once every body is lowered: the fn-value argument result checks that
     /// named a function with no annotated result before its body was lowered.
     pub(crate) fn judge_pending_fn_result_checks(&mut self) -> LowerResult<()> {
-        for (symbol, slot_ret, prefix) in std::mem::take(&mut self.pending_fn_result_checks) {
-            let Some(&(result, literal, path_ints, tail_only)) = self.unannotated_fn_results.get(&symbol) else {
+        for (symbol, slot_ret, prefix, value_required) in std::mem::take(&mut self.pending_fn_result_checks) {
+            let Some(&recorded) = self.unannotated_fn_results.get(&symbol) else {
                 continue;
             };
-            if !self.unannotated_result_fits(slot_ret, (result, literal, path_ints, tail_only)) {
+            if !self.unannotated_fn_result_fits(slot_ret, recorded, value_required) {
                 return Err(LowerError::Unsupported(format!(
                     "{prefix} `{symbol}`, whose body returns `{}`; a function value keeps one signature",
-                    self.join_type_name(result)
+                    self.join_type_name(recorded.0)
                 )));
             }
         }
@@ -626,11 +644,12 @@ impl Lowerer {
     /// array of it (`\x: [x, x]`, typed `fn(any) -> [any; 2]`) against a
     /// concrete slot (`fn(f64) -> [f64]`). The parameter is an open position
     /// and takes the slot's type; an `any` array ELEMENT of the result is open
-    /// only as far as an open parameter explains it: it fits a slot element
-    /// that is the type some open parameter takes here (`f64`), and nothing
-    /// else (`[text]` stays a mismatch). Array sizes follow
-    /// `array_types_agree` (two given sizes must be equal). Closures only; the
-    /// caller binds the closure local to the slot's signature, so it keeps
+    /// only as far as the open parameters explain it: it fits a slot element
+    /// that is the type EVERY open parameter takes here (`f64`), and nothing
+    /// else (`[text]` stays a mismatch; with `\x, y: [y]` against
+    /// `fn(f64, text) -> [f64]` the element may be either, so that is one
+    /// too). Array sizes follow `array_types_agree` (two given sizes must be
+    /// equal). Closures only; the caller binds the closure local to the slot's signature, so it keeps
     /// that one signature from here on ("like Rust", todo 1110).
     pub(crate) fn closure_open_array_result_fits(&mut self, slot_ty: TypeId, value_ty: TypeId) -> bool {
         let (Some(HirType::Function { params: ps, ret: slot_ret }), Some(HirType::Function { params: pv, ret: value_ret })) =
@@ -669,7 +688,7 @@ impl Lowerer {
         }
         let (es, ev) = (*es, *ev);
         if self.fn_position_is_open(ev) {
-            return taken.iter().any(|&t| {
+            return taken.iter().all(|&t| {
                 let mut visited = std::collections::HashSet::new();
                 t == es || self.hir_types_structurally_equal(t, es, &mut visited, 0)
             });
@@ -790,7 +809,7 @@ impl Lowerer {
                             i + 1,
                             self.join_type_name(slot_ty)
                         );
-                        self.judge_unannotated_fn_result(symbol, slot_ret, prefix)?;
+                        self.judge_unannotated_fn_result(symbol, slot_ret, prefix, false)?;
                     } else if !params_only {
                         if let (Some(_), HirExprKind::Local(source)) = (closure_sig, &arg.kind) {
                             if let Some(unified) = self.unify_fn_types(slot_ty, value_ty) {

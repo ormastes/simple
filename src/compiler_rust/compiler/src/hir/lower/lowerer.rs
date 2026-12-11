@@ -414,9 +414,9 @@ pub struct Lowerer {
     pub(super) unannotated_fn_results: HashMap<String, (TypeId, Option<LiteralRange>, Option<(i64, i64)>, bool)>,
     /// fn-value argument result checks against a function with no annotated
     /// result whose body was not lowered yet: (symbol, slot result, message
-    /// prefix), judged once every body is lowered
-    /// (`judge_pending_fn_result_checks`).
-    pub(super) pending_fn_result_checks: Vec<(String, TypeId, String)>,
+    /// prefix, whether a value-less body is a mismatch), judged once every
+    /// body is lowered (`judge_pending_fn_result_checks`).
+    pub(super) pending_fn_result_checks: Vec<(String, TypeId, String, bool)>,
     /// Generic free functions `fn f<T>(.., x: T, ..) -> T`: name -> parameter
     /// index/name and generic parameter index of the returned type param.
     /// Erased generics type the call as Any; a struct/class argument (or
