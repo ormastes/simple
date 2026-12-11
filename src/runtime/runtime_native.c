@@ -584,6 +584,9 @@ SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_vulkan_dependency_quarantine_unlock(void)
 /* Optional hosted backends are unavailable in the core C runtime: the oneAPI
  * and OpenGL fixed-value stubs are shared with runtime_native_gpu_stub.c. */
 #include "runtime_hosted_backend_stubs_impl.h"
+/* rt_file_copy / rt_file_copy_create_excl_no_follow / rt_file_publish_noreplace
+ * bodies shared with runtime.c's weak twins. */
+#include "runtime_file_copy_publish_impl.h"
 
 /* Intel Engine2D */
 bool rt_intel_engine2d_set_args_blit(int64_t fb, int64_t src, int64_t x,
@@ -23431,45 +23434,13 @@ int64_t rt_file_publish_noreplace(const uint8_t* staged_ptr, uint64_t staged_len
      * routinely exceeds it, failing with ERROR_PATH_NOT_FOUND (3), which
      * collapsed four layers up into the opaque "AOT object publication
      * failed". Prefer the wide, extended-length-prefixed call so both
-     * endpoints can exceed MAX_PATH. */
-    {
-        wchar_t* wide_staged = spl_widen_long_path(staged);
-        wchar_t* wide_dest = wide_staged ? spl_widen_long_path(destination) : NULL;
-        if (wide_staged && wide_dest) {
-            BOOL ok = MoveFileExW(wide_staged, wide_dest, MOVEFILE_WRITE_THROUGH);
-            DWORD werror = ok ? 0 : GetLastError();
-            free(wide_staged); free(wide_dest);
-            if (ok) return 1;
-            if (werror == ERROR_ALREADY_EXISTS || werror == ERROR_FILE_EXISTS) return 0;
-            rt_secure_temp_dir_diag("rt_file_publish_noreplace MoveFileExW", destination);
-            return -1;
-        }
-        free(wide_staged); free(wide_dest);
-    }
-    if (MoveFileExA(staged, destination, MOVEFILE_WRITE_THROUGH)) return 1;
-    {
-        DWORD error = GetLastError();
-        if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) return 0;
-        rt_secure_temp_dir_diag("rt_file_publish_noreplace MoveFileExA", destination);
-        return -1;
-    }
+     * endpoints can exceed MAX_PATH. The body is shared with runtime.c's weak
+     * twin in runtime_file_copy_publish_impl.h; this file keeps its own
+     * spl_widen_long_path and diagnostic hook. */
+    return spl_file_publish_noreplace_win(staged, destination,
+        spl_widen_long_path, rt_secure_temp_dir_diag);
 #else
-#if defined(__linux__) && defined(SYS_renameat2)
-    if (syscall(SYS_renameat2, AT_FDCWD, staged, AT_FDCWD, destination, 1) == 0) return 1;
-    if (errno == EEXIST) return 0;
-    if (errno != ENOSYS && errno != EINVAL) return -1;
-#endif
-#if defined(__APPLE__)
-    /* Preserve no-replace semantics for both files and directories. */
-    if (renamex_np(staged, destination, RENAME_EXCL) == 0) return 1;
-    if (errno == EEXIST) return 0;
-    if (errno != ENOTSUP && errno != EOPNOTSUPP && errno != EINVAL) return -1;
-#endif
-    struct stat source_stat;
-    if (lstat(staged, &source_stat) != 0 || !S_ISREG(source_stat.st_mode)) return -1;
-    if (link(staged, destination) != 0) return errno == EEXIST ? 0 : -1;
-    (void)unlink(staged);
-    return 1;
+    return spl_file_publish_noreplace_posix(staged, destination);
 #endif
 }
 
@@ -23482,29 +23453,15 @@ int rt_file_copy(const uint8_t* src_ptr, uint64_t src_len,
     if (!rt_text_arg_to_path(dst_ptr, dst_len, dst, sizeof(dst))) return 0;
     FILE* in = rt_crt_fopen(src, "rb");
     if (!in) return 0;
+    unsigned int source_mode = 0;
 #if !defined(_WIN32)
     struct stat source_stat;
     if (fstat(fileno(in), &source_stat) != 0) { fclose(in); return 0; }
+    source_mode = (unsigned int)source_stat.st_mode;
 #endif
     FILE* out = rt_crt_fopen(dst, "wb");
     if (!out) { fclose(in); return 0; }
-    uint8_t buf[65536];
-    int ok = 1;
-    size_t got;
-    while ((got = fread(buf, 1, sizeof(buf), in)) > 0) {
-        if (fwrite(buf, 1, got, out) != got) { ok = 0; break; }
-    }
-    if (ferror(in) || fflush(out) != 0) ok = 0;
-#if !defined(_WIN32)
-    /* BuildRunner publishes this copy as the executable artifact. Preserve
-     * ordinary permissions from the opened source, independent of umask or
-     * an existing destination's mode; never propagate privilege bits. Apply
-     * only after the bytes are flushed, through the already-open destination. */
-    if (ok && fchmod(fileno(out), source_stat.st_mode & 0777) != 0) ok = 0;
-#endif
-    if (fclose(out) != 0) ok = 0;
-    if (fclose(in) != 0) ok = 0;
-    return ok;
+    return spl_file_copy_streams_close(in, out, source_mode);
 }
 
 int rt_file_copy_create_excl_no_follow(
@@ -23541,28 +23498,7 @@ int rt_file_copy_create_excl_no_follow(
     int output = open(dst,
         O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (output < 0) { close(input); return 0; }
-    int ok = 1;
-    unsigned char buffer[65536];
-    for (;;) {
-        ssize_t count = read(input, buffer, sizeof(buffer));
-        if (count == 0) break;
-        if (count < 0) {
-            if (errno == EINTR) continue;
-            ok = 0; break;
-        }
-        ssize_t offset = 0;
-        while (offset < count) {
-            ssize_t written = write(output, buffer + offset,
-                (size_t)(count - offset));
-            if (written < 0 && errno == EINTR) continue;
-            if (written <= 0) { ok = 0; break; }
-            offset += written;
-        }
-        if (!ok) break;
-    }
-    if (ok && fsync(output) != 0) ok = 0;
-    if (close(output) != 0) ok = 0;
-    if (close(input) != 0) ok = 0;
+    int ok = spl_file_copy_fds_close(input, output);
     if (!ok) unlink(dst);
     return ok;
 #endif
