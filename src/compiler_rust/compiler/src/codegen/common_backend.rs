@@ -240,6 +240,13 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                         // The JIT's zero-divisor check, a cold-branch symbol.
                         names.insert("rt_trap_div_zero".to_string());
                     }
+                    MirInst::BinOp {
+                        op: crate::hir::BinOp::Pow,
+                        ..
+                    } => {
+                        // The integer `**` negative-exponent check.
+                        names.insert("rt_trap_negative_exponent".to_string());
+                    }
                     MirInst::IndexSet { .. } => {
                         names.insert("rt_index_set".to_string());
                     }

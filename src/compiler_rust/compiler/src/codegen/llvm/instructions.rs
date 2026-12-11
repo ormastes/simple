@@ -412,7 +412,7 @@ impl LlvmBackend {
                     BinOp::Compose => builder
                         .build_right_shift(l, r, false, "shr")
                         .map_err(|e| crate::error::factory::llvm_build_failed("build_right_shift", &e))?,
-                    BinOp::Pow => self.build_int_pow(l, r, builder)?,
+                    BinOp::Pow => self.build_int_pow(l, r, builder, module)?,
                     // Operators that require runtime support — return first operand as fallback
                     BinOp::In | BinOp::NotIn | BinOp::MatMul | BinOp::Parallel => l,
                     _ => return Err(crate::error::factory::unsupported_operation("integer binop", &op)),
@@ -423,6 +423,7 @@ impl LlvmBackend {
                     | BinOp::Mul
                     | BinOp::Div
                     | BinOp::Mod
+                    | BinOp::Pow
                     | BinOp::BitAnd
                     | BinOp::BitOr
                     | BinOp::BitXor
@@ -1326,16 +1327,18 @@ impl LlvmBackend {
 
     /// Integer `base ** exp` by squaring, wrapping on overflow: the
     /// interpreter's `wrapping_pow` and Cranelift's repeated `imul` give the
-    /// same value modulo 2^N. An exponent <= 0 yields 1, like Cranelift's loop
-    /// (the interpreter rejects a negative exponent; native lanes cannot).
-    /// The old arm returned `base` (`3 ** 2` = 3).
+    /// same value modulo 2^N, and the caller narrows the result to the
+    /// operands' declared width. A negative exponent reports the interpreter's
+    /// runtime error through `rt_trap_negative_exponent`.
     /// doc/08_tracking/bug/llvm_integer_pow_returns_base_2026-12-09.md
+    /// doc/08_tracking/bug/int_pow_negative_exponent_lanes_differ_2026-12-09.md
     #[cfg(feature = "llvm")]
     fn build_int_pow(
         &self,
         base: inkwell::values::IntValue<'static>,
         exp: inkwell::values::IntValue<'static>,
         builder: &Builder<'static>,
+        module: &Module<'static>,
     ) -> Result<inkwell::values::IntValue<'static>, CompileError> {
         let failed = |what: &str, e: &dyn std::fmt::Display| crate::error::factory::llvm_build_failed(what, e);
         let ty = base.get_type();
@@ -1346,12 +1349,28 @@ impl LlvmBackend {
             .get_parent()
             .ok_or_else(|| failed("int pow", &"insert block has no function"))?;
         let context = self.context_ref();
+        let neg_exp = context.append_basic_block(function, "ipow_neg_exp");
         let header = context.append_basic_block(function, "ipow_header");
         let body = context.append_basic_block(function, "ipow_body");
         let done = context.append_basic_block(function, "ipow_done");
         let one = ty.const_int(1, false);
         let zero = ty.const_zero();
-        builder.build_unconditional_branch(header).map_err(|e| failed("br", &e))?;
+        let is_neg = builder
+            .build_int_compare(IntPredicate::SLT, exp, zero, "ipow_is_neg")
+            .map_err(|e| failed("icmp", &e))?;
+        builder
+            .build_conditional_branch(is_neg, neg_exp, header)
+            .map_err(|e| failed("br", &e))?;
+
+        builder.position_at_end(neg_exp);
+        let trap_func = module.get_function("rt_trap_negative_exponent").unwrap_or_else(|| {
+            let fn_type = context.void_type().fn_type(&[], false);
+            module.add_function("rt_trap_negative_exponent", fn_type, None)
+        });
+        builder
+            .build_call(trap_func, &[], "ipow_trap")
+            .map_err(|e| failed("rt_trap_negative_exponent", &e))?;
+        builder.build_unreachable().map_err(|e| failed("unreachable", &e))?;
 
         builder.position_at_end(header);
         let acc = builder.build_phi(ty, "ipow_acc").map_err(|e| failed("phi", &e))?;

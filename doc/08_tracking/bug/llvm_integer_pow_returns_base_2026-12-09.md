@@ -58,6 +58,12 @@ Exponent semantics, as measured (record, not changed):
 The negative-exponent split (error / 1 / 0) is pre-existing and left as is;
 the fixture does not exercise it.
 
+**Update 2026-12-11 (`work/subsystem1-seed-numeric-20261211`):** resolved by
+`int_pow_negative_exponent_lanes_differ_2026-12-09.md` (all lanes now reject
+negative integer exponents via `rt_trap_negative_exponent` / const-eval error)
+and `int_pow_narrow_width_no_wrap_2026-12-09.md` (`BinOp::Pow` added to
+`normalize_integer_width` and Cranelift `narrow_arith_width`).
+
 ### `2 ** 0.5` printed 1.414213562373094 on LLVM: not a pow bug
 
 Float `**` already called `rt_math_pow` (`pow(3)`) on both native lanes. The

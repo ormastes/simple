@@ -202,6 +202,7 @@ pub(crate) fn static_int_width(expr: &Expr, env: &Env) -> StaticIntWidth {
                 | BinOp::Mul
                 | BinOp::Div
                 | BinOp::Mod
+                | BinOp::Pow
                 | BinOp::BitAnd
                 | BinOp::BitOr
                 | BinOp::BitXor,
@@ -1556,8 +1557,10 @@ pub(super) fn eval_op_expr(
                                 "invalid operation: negative exponent not supported for integers",
                                 ctx,
                             ))
+                        } else if let Some(width) = uint_arith_wrap_width(&left_val, &right_val) {
+                            Ok(wrap_uint((base as u64).wrapping_pow(exp as u32), width))
                         } else {
-                            Ok(Value::Int(base.pow(exp as u32)))
+                            Ok(Value::Int(base.wrapping_pow(exp as u32)))
                         }
                     }
                 }

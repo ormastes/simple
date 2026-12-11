@@ -1,6 +1,6 @@
 # Integer `**` with a negative exponent differs across lanes
 
-Found reviewing `work/llvm-pow-f32-20261209` (2026-12-09). P3, open.
+Found reviewing `work/llvm-pow-f32-20261209` (2026-12-09). P3, **fixed** (2026-12-11, `work/subsystem1-seed-numeric-20261211`).
 
 ```simple
 fn ip(b: i64, e: i64) -> i64:
@@ -18,3 +18,28 @@ fn main():
 
 Needs one owner decision (error, 0 or 1) applied to all four sites.
 Recorded in `llvm_integer_pow_returns_base_2026-12-09.md`.
+
+## Resolution (2026-12-11)
+
+`doc/02_requirements/language/operators/operators_arithmetic.md`,
+`operators_advanced.md` and `doc/07_guide/language/syntax.md` specify integer
+`**` only for non-negative exponents (including `x ** 0 == 1`) and leave
+negative integer exponents unspecified. Following the interpreter reference
+oracle, all lanes now reject a negative integer exponent with
+`invalid operation: negative exponent not supported for integers` (float
+bases still allow negative exponents):
+
+- `semantics::binary_ops::int_pow` returns
+  `BinaryOpResult::error("invalid operation: negative exponent not supported for integers")`
+  and uses `wrapping_pow`.
+- Added `rt_trap_negative_exponent()` (Rust `runtime/src/value/collections.rs`
+  and C twin `src/runtime/runtime_native.c`), which reports the interpreter's
+  message and exits 1 (leaving a sandbox via `sandbox_exit::before_fatal`).
+- Cranelift `BinOp::Pow` (`codegen/instr/core.rs`) guards `rhs < 0` on a cold
+  block before the power loop; LLVM `build_int_pow`
+  (`codegen/llvm/instructions.rs`) branches `exp < 0` to the trap and
+  `unreachable`. `common_backend.rs` predeclares the trap for `BinOp::Pow`.
+
+Tests: `src/compiler_rust/compiler/tests/int_pow_lane_parity.rs` (including a
+subprocess JIT trap check) and
+`test/01_unit/compiler/95.interp/interpreter/int_pow_semantics_parity_spec.spl`.

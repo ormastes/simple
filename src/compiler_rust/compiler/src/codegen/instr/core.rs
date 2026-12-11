@@ -740,6 +740,23 @@ pub(crate) fn compile_binop<M: Module>(
                     res
                 }
             } else {
+                if !ctx.fam_arrays {
+                    // A negative integer exponent is a runtime error, as on the
+                    // interpreter; the loop below used to run zero times and
+                    // answer 1. Sandboxed modules leave through `before_fatal`.
+                    let neg_block = builder.create_block();
+                    let pow_entry = builder.create_block();
+                    builder.set_cold_block(neg_block);
+                    let is_neg = builder.ins().icmp_imm(IntCC::SignedLessThan, rhs, 0);
+                    builder.ins().brif(is_neg, neg_block, &[], pow_entry, &[]);
+                    builder.switch_to_block(neg_block);
+                    builder.seal_block(neg_block);
+                    if emit_runtime_error_report(ctx, builder, "rt_trap_negative_exponent", &[]) {
+                        builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(15));
+                    }
+                    builder.switch_to_block(pow_entry);
+                    builder.seal_block(pow_entry);
+                }
                 let loop_header = builder.create_block();
                 let loop_body = builder.create_block();
                 let loop_exit = builder.create_block();
@@ -810,7 +827,7 @@ pub(crate) fn compile_binop<M: Module>(
     Ok(val)
 }
 
-/// Declared width a narrow integer `+ - * / <<` must wrap to, as
+/// Declared width a narrow integer `+ - * / ** <<` must wrap to, as
 /// `(cranelift type, signed)`, or `None` to keep the i64 result.
 ///
 /// Every integer op above is computed in i64, so a narrow result only wrapped
@@ -856,7 +873,7 @@ fn narrow_arith_width<M: Module>(
         }
     };
     let (narrow, other_vreg, other_value) = match op {
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => match (width_of(left_vreg), width_of(right_vreg)) {
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Pow => match (width_of(left_vreg), width_of(right_vreg)) {
             (Some(l), Some(r)) => return (l == r).then_some((l.0, l.1)),
             (Some(l), None) => (l, right_vreg, rhs),
             (None, Some(r)) => (r, left_vreg, lhs),

@@ -6669,8 +6669,9 @@ mod tests {
     }
 
     /// Integer `**` is exponentiation by squaring, wrapping like the
-    /// interpreter's `wrapping_pow`; an exponent <= 0 gives 1 (Cranelift).
-    /// It used to return the base (`3 ** 2` = 3).
+    /// interpreter's `wrapping_pow`; `exp == 0` gives 1, and a negative
+    /// exponent traps through `rt_trap_negative_exponent` (covered by the
+    /// cross-lane subprocess specs). It used to return the base (`3 ** 2` = 3).
     /// doc/08_tracking/bug/llvm_integer_pow_returns_base_2026-12-09.md
     #[test]
     fn llvm_integer_pow_squares_and_wraps() {
@@ -6702,12 +6703,6 @@ mod tests {
             let got = unsafe { ipow(b, e) };
             if got != b.wrapping_pow(e as u32) {
                 wrong.push(format!("{b} ** {e} = {got}, want {}", b.wrapping_pow(e as u32)));
-            }
-        }
-        for (b, e) in [(2, -1), (-5, -3)] {
-            let got = unsafe { ipow(b, e) };
-            if got != 1 {
-                wrong.push(format!("{b} ** {e} = {got}, want 1 (Cranelift loop)"));
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));

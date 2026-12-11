@@ -183,12 +183,18 @@ impl Lowerer {
         ))))
     }
 
-    /// Both operands are declared Optionals whose payloads share a scalar
-    /// class whose boxed and flat forms `rt_unwrap_or_self` maps to the same
-    /// tagged word: the BoxInt ints, `bool`, `text`. (`u64`, `f32`/`f64` have
-    /// asymmetric payload encodings; see `optional_boxint_scalar_inner`.)
-    /// Suffix-guessed types do not count.
-    fn both_same_scalar_optional(&self, left: &HirExpr, right: &HirExpr) -> bool {
+    fn is_float_type(&self, ty: TypeId) -> bool {
+        matches!(self.module.types.get(ty), Some(HirType::Float { .. }))
+    }
+
+    /// Shared scalar class when both operands are declared Optionals over the
+    /// same scalar class: BoxInt ints and `u64` (0), `f32`/`f64` (1), `bool`
+    /// (2), `text` (3). Class 1 needs `rt_option_float_tagged` rather than a
+    /// raw `rt_unwrap_or_self` compare because an explicit typed `Some(x)`
+    /// stores raw IEEE bits while a flat optional is a tagged float; `u64`
+    /// unwraps to a `HeapUInt`/int word on both forms. Suffix-guessed types
+    /// do not count.
+    fn same_scalar_optional_class(&self, left: &HirExpr, right: &HirExpr) -> Option<u8> {
         let class = |e: &HirExpr| {
             if self.suffix_guessed_return_types.contains(&e.ty) {
                 return None;
@@ -197,19 +203,34 @@ impl Lowerer {
                 return Some(0);
             }
             match self.option_payload(e.ty).map(|p| self.module.types.get(p)) {
+                Some(Some(HirType::Int {
+                    bits: 64,
+                    signedness: Signedness::Unsigned,
+                })) => Some(0),
+                Some(Some(HirType::Float { .. })) => Some(1),
                 Some(Some(HirType::Bool)) => Some(2),
                 Some(Some(HirType::String)) => Some(3),
                 _ => None,
             }
         };
-        matches!((class(left), class(right)), (Some(a), Some(b)) if a == b)
+        match (class(left), class(right)) {
+            (Some(a), Some(b)) if a == b => Some(a),
+            _ => None,
+        }
     }
 
     /// Option-vs-Option equality over tagged words: both absent -> equal,
     /// one absent -> not equal, both present -> payloads compared through
-    /// `rt_unwrap_or_self` (boxed `Some(x)` -> `x`, flat payload unchanged).
+    /// `rt_unwrap_or_self` (or `rt_option_float_tagged` when `float_payloads`).
     /// Operands are bound to temps in source order, each evaluated once.
-    fn lower_optional_pair_eq(&mut self, op: ast::BinOp, left: HirExpr, right: HirExpr, ctx: &mut FunctionContext) -> HirExpr {
+    fn lower_optional_pair_eq(
+        &mut self,
+        op: ast::BinOp,
+        left: HirExpr,
+        right: HirExpr,
+        float_payloads: bool,
+        ctx: &mut FunctionContext,
+    ) -> HirExpr {
         let eq = matches!(op, ast::BinOp::Eq);
         let left_idx = ctx.locals.len();
         ctx.add_local("$opt_eq_left".to_string(), TypeId::ANY, ast::Mutability::Immutable);
@@ -238,11 +259,16 @@ impl Lowerer {
             },
             ty: TypeId::BOOL,
         };
+        let unwrap_name = if float_payloads {
+            "rt_option_float_tagged"
+        } else {
+            "rt_unwrap_or_self"
+        };
         let compare = HirExpr {
             kind: HirExprKind::Binary {
                 op: op.into(),
-                left: Box::new(builtin("rt_unwrap_or_self", local(left_idx), TypeId::ANY)),
-                right: Box::new(builtin("rt_unwrap_or_self", local(right_idx), TypeId::ANY)),
+                left: Box::new(builtin(unwrap_name, local(left_idx), TypeId::ANY)),
+                right: Box::new(builtin(unwrap_name, local(right_idx), TypeId::ANY)),
             },
             ty: TypeId::BOOL,
         };
@@ -463,19 +489,57 @@ impl Lowerer {
         // (interpreter: false), so the subject is tested with `rt_is_none`
         // first. Both operands are bound to temps in source order, so each is
         // evaluated exactly once and `Some(f()) == g()` keeps f-before-g.
-        if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq)
-            && Self::is_some_constructor(&left_hir) != Self::is_some_constructor(&right_hir)
-        {
+        let left_is_some = Self::is_some_constructor(&left_hir);
+        let right_is_some = Self::is_some_constructor(&right_hir);
+        let some_float_payload = |e: &HirExpr| match &e.kind {
+            HirExprKind::Call { args, .. } => args.first().is_some_and(|a| self.is_float_type(a.ty)),
+            _ => false,
+        };
+        // Two explicit `Some(..)` constructors normally compare structurally
+        // through rt_native_eq, except when one payload is a float: an explicit
+        // typed `Some(x)` stores raw IEEE bits (`-0.0` != `0.0`, `NaN` == `NaN`
+        // by raw word), so those also take the tagged-float path below.
+        let some_pair_float =
+            left_is_some && right_is_some && (some_float_payload(&left_hir) || some_float_payload(&right_hir));
+        if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq) && (left_is_some != right_is_some || some_pair_float) {
+            let subject_is_left = right_is_some && !left_is_some;
+            let float_cmp = if some_pair_float {
+                true
+            } else {
+                let some_side = if subject_is_left { &right_hir } else { &left_hir };
+                let subject = if subject_is_left { &left_hir } else { &right_hir };
+                some_float_payload(some_side) || self.option_payload(subject.ty).is_some_and(|p| self.is_float_type(p))
+            };
+            let unwrap_name = if float_cmp {
+                "rt_option_float_tagged"
+            } else {
+                "rt_unwrap_or_self"
+            };
             let normalize = |e: HirExpr| HirExpr {
                 kind: HirExprKind::BuiltinCall {
-                    name: "rt_unwrap_or_self".to_string(),
+                    name: unwrap_name.to_string(),
                     args: vec![e],
                 },
                 ty: TypeId::ANY,
             };
-            let subject_is_left = Self::is_some_constructor(&right_hir);
-            let left_tagged = self.box_scalar_into_tagged_result(TypeId::ANY, *left_hir);
-            let right_tagged = self.box_scalar_into_tagged_result(TypeId::ANY, *right_hir);
+            // A bare integer subject (`5 == Some(5.0)`) promotes to f64 before
+            // boxing, matching the interpreter's numeric_float_equality.
+            let box_operand = |e: HirExpr| {
+                if float_cmp && Self::is_int_scalar(e.ty) {
+                    let widened = HirExpr {
+                        kind: HirExprKind::Cast {
+                            expr: Box::new(e),
+                            target: TypeId::F64,
+                        },
+                        ty: TypeId::F64,
+                    };
+                    self.box_scalar_into_tagged_result(TypeId::ANY, widened)
+                } else {
+                    self.box_scalar_into_tagged_result(TypeId::ANY, e)
+                }
+            };
+            let left_tagged = box_operand(*left_hir);
+            let right_tagged = box_operand(*right_hir);
             let left_idx = ctx.locals.len();
             ctx.add_local("$some_eq_left".to_string(), TypeId::ANY, ast::Mutability::Immutable);
             let right_idx = ctx.locals.len();
@@ -534,8 +598,10 @@ impl Lowerer {
         // boxed `Some(..)` enum), so a raw word compare answered `false` for
         // `Some(3) == Some(3)` under the JIT. Absent equals absent; absent
         // never equals present; two present values compare their payloads.
-        if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq) && self.both_same_scalar_optional(&left_hir, &right_hir) {
-            return Ok(self.lower_optional_pair_eq(*op, *left_hir, *right_hir, ctx));
+        if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq) {
+            if let Some(class) = self.same_scalar_optional_class(&left_hir, &right_hir) {
+                return Ok(self.lower_optional_pair_eq(*op, *left_hir, *right_hir, class == 1, ctx));
+            }
         }
 
         // `opt == scalar` / `opt != scalar` where one side is an optional

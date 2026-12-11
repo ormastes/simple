@@ -269,7 +269,7 @@ const LANGUAGE_RUNTIME: &[&str] = &[
     "rt_math_log10", "rt_math_log2", "rt_math_max", "rt_math_min", "rt_math_nan", "rt_math_pow", "rt_math_round",
     "rt_math_sin", "rt_math_sinh", "rt_math_sqrt", "rt_math_tan", "rt_math_tanh", "rt_math_trunc", "rt_native_cmp",
     "rt_native_eq", "rt_native_neq", "rt_opt_bool_to_string", "rt_opt_f64_to_string", "rt_opt_f64_value_to_string",
-    "rt_opt_i64_to_string", "rt_option_float_bits", "rt_option_float_pack", "rt_option_float_tag", "rt_option_map",
+    "rt_opt_i64_to_string", "rt_option_float_bits", "rt_option_float_pack", "rt_option_float_tag", "rt_option_float_tagged", "rt_option_map",
     "rt_opt_value_to_string", "rt_pool_safepoint", "rt_range_inclusive", "rt_raw_i64_to_string", "rt_slice",
     "rt_slice_text_bytes", "rt_string_builder_finish", "rt_string_builder_free", "rt_string_builder_len",
     "rt_string_builder_new", "rt_string_builder_push", "rt_string_byte_at", "rt_string_bytes", "rt_string_capitalize",
@@ -291,7 +291,7 @@ const LANGUAGE_RUNTIME: &[&str] = &[
     // Declared for every module with an indexed read or an integer `/`, `%`;
     // sandboxed code never calls them (codegen keeps its trap-code guards
     // there) and both leave through `sandbox_exit::before_fatal`.
-    "rt_trap_div_zero", "rt_trap_index_oob",
+    "rt_trap_div_zero", "rt_trap_index_oob", "rt_trap_negative_exponent",
     "rt_try_is_absent", "rt_tuple_free", "rt_tuple_get", "rt_tuple_len", "rt_tuple_new", "rt_tuple_set",
     "rt_typed_bytes_u8_push", "rt_typed_f64_at", "rt_typed_f64_push", "rt_typed_f64_set",
     "rt_typed_f64_store_type_trap", "rt_typed_words_i64_at", "rt_typed_words_i64_push", "rt_typed_words_i64_set",
