@@ -566,6 +566,52 @@ impl Lowerer {
         }
     }
 
+    /// Whether the closure value `e` (same shapes as
+    /// `lambda_closure_signature`) produces its result only at its tail: no
+    /// explicit or implied early `return` anywhere in the lambda body. The
+    /// lambda's type records the TAIL type alone, so `\\x: if c: return [1]`
+    /// followed by a `[]` tail is typed `[i32; 0]` and must not be read as a
+    /// `[text]` producer. Found on the lowered body's debug form, which
+    /// names every return-bearing node (`Return(..)`) however it is nested;
+    /// a body that merely mentions that text is refused too.
+    pub(crate) fn closure_result_is_tail_only(&self, e: &HirExpr, ctx: &FunctionContext) -> bool {
+        match &e.kind {
+            HirExprKind::Lambda { body, .. } => !format!("{body:?}").contains("Return("),
+            HirExprKind::Local(index) => ctx.fn_locals_literal_tail_only.contains(index),
+            HirExprKind::Block(stmts) => match stmts.last() {
+                Some(HirStmt::Expr(tail)) => self.closure_result_is_tail_only(tail, ctx),
+                _ => false,
+            },
+            HirExprKind::LetIn { body, .. } => self.closure_result_is_tail_only(body, ctx),
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => self.closure_result_is_tail_only(then_branch, ctx) && self.closure_result_is_tail_only(else_branch, ctx),
+            _ => false,
+        }
+    }
+
+    /// A function type whose result holds a sized array (an array literal)
+    /// under tuples and arrays.
+    pub(crate) fn fn_result_holds_array_literal(&self, fn_ty: TypeId) -> bool {
+        fn holds(lowerer: &Lowerer, ty: TypeId, depth: usize) -> bool {
+            if depth > 16 {
+                return false;
+            }
+            match lowerer.module.types.get(ty) {
+                Some(HirType::Tuple(items)) => items.iter().any(|&t| holds(lowerer, t, depth + 1)),
+                Some(HirType::Array { size: Some(_), .. }) => true,
+                Some(HirType::Array { element, size: None }) => holds(lowerer, *element, depth + 1),
+                _ => false,
+            }
+        }
+        match self.module.types.get(fn_ty) {
+            Some(HirType::Function { ret, .. }) => holds(self, *ret, 0),
+            _ => false,
+        }
+    }
+
     /// Two judged types that cannot share one slot: different classes, or
     /// arrays whose element types disagree (`[f64]` vs `[i64]`). `hollow` is
     /// the depth below which one side is only empty literals

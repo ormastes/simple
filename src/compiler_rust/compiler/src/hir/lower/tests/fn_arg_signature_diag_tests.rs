@@ -27,10 +27,9 @@ fn main() -> i64:
     run_loop(runner)
 "
     );
-    let err = match parse_and_lower(&source) {
-        Ok(_) => return, // seed learned to type the empty literal: fine
-        Err(e) => e.to_string(),
-    };
+    let err = parse_and_lower(&source)
+        .expect_err("premise: untyped [] in an if-arm tuple still defaults to [i32]; if this now lowers, delete this test and close the inference-gap bug")
+        .to_string();
     assert!(err.contains("E1003"), "{err}");
     assert!(!err.contains("fn(_) -> _"), "signature printed opaquely: {err}");
     assert!(err.contains("result differs"), "no differing position named: {err}");

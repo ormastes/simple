@@ -1,0 +1,157 @@
+"""
+## Purpose and audience
+Integration specification binding the native Linux aarch64 separate-artifact dual-run receipt (`doc/08_tracking/evidence/m3_file_view_dual_run_aarch64_2026-12-11.sdn`) to `compare_separate_artifact_effects_v1` (`std.common.rt_hal.migration.perf_memory_storage_gate_v1`).
+Requirements covered: REQ-PRSB-011.
+
+## Verification workflow
+Run:
+`sh scripts/check/check-file-view-separate-artifact-dual-run.shs`
+followed by:
+`src/compiler_rust/target/bootstrap/simple test test/02_integration/runtime/read_only_file_view_separate_artifact_spec.spl`
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io.{file_read, file_exists}
+use std.common.rt_hal.migration.perf_memory_storage_gate_v1.{
+    ExternalFsEffectV1, compare_separate_artifact_effects_v1
+}
+
+val RECEIPT_PATH: text = "doc/08_tracking/evidence/m3_file_view_dual_run_aarch64_2026-12-11.sdn"
+
+fn _strip_quotes(raw: text) -> text:
+    val t = raw.trim()
+    if t.len() >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        return t.substring(1, t.len() - 1)
+    t
+
+fn _sdn_field(sdn_text: text, key: text) -> text:
+    val prefix = "{key}:"
+    for line in sdn_text.split("\n"):
+        val trimmed = line.trim()
+        if trimmed.starts_with(prefix):
+            val rest = trimmed.substring(prefix.len()).trim()
+            return _strip_quotes(rest)
+    ""
+
+fn _sdn_int_field(sdn_text: text, key: text) -> i64:
+    val raw = _sdn_field(sdn_text, key)
+    if raw == "":
+        return -1
+    raw.to_int() ?? -1
+
+fn _err_tag(res: Result<text, text>) -> text:
+    match res:
+        case Ok(v): "UNEXPECTED_OK:{v}"
+        case Err(e): e
+
+describe "read_only_file_view separate-artifact native dual-run receipt":
+
+    it "validates distinct native aarch64 artifact IDs and descriptor-pinned regular/unlink/rename reads":
+        # @req REQ-PRSB-011
+        step("Read the native aarch64 dual-run receipt from disk")
+        expect(file_exists(RECEIPT_PATH)).to_equal(true)
+        val receipt = file_read(RECEIPT_PATH)
+
+        expect(_sdn_field(receipt, "schema")).to_equal("simple-dual-run-effect-receipt/v1")
+        expect(_sdn_field(receipt, "pilot")).to_equal("read_only_file_view")
+        expect(_sdn_field(receipt, "verdict")).to_equal("PASS")
+        expect(_sdn_int_field(receipt, "failed_cases")).to_equal(0)
+        expect(_sdn_int_field(receipt, "passed_cases")).to_be_greater_than(0)
+
+        val art_a = _sdn_field(receipt, "artifact_a_sha256")
+        val art_b = _sdn_field(receipt, "artifact_b_sha256")
+        expect(art_a.len()).to_equal(64)
+        expect(art_b.len()).to_equal(64)
+        expect(art_a == art_b).to_equal(false)
+
+        step("Verify descriptor-pinned regular read across distinct artifact_a and artifact_b")
+        val reg_bytes = _sdn_int_field(receipt, "regular_read_byte_size")
+        val reg_sha = _sdn_field(receipt, "regular_read_sha256")
+        val reg_mode = _sdn_int_field(receipt, "regular_read_mode")
+        expect(reg_bytes).to_be_greater_than(0)
+        expect(reg_sha.len()).to_equal(64)
+        expect(reg_mode).to_equal(420)
+
+        val eff_reg = ExternalFsEffectV1(
+            returned_ok: true,
+            error_code: "",
+            exists: true,
+            byte_size: reg_bytes,
+            content_sha256: reg_sha,
+            mode: reg_mode,
+            symlink_followed: false,
+            descriptor_pinned: true
+        )
+        expect(compare_separate_artifact_effects_v1(art_a, art_b, eff_reg, eff_reg, true).unwrap()).to_equal("SEPARATE_ARTIFACT_EFFECTS_MATCH")
+
+        step("Verify post-open unlink and rename descriptor-pinned reads match across separate artifacts")
+        val unl_bytes = _sdn_int_field(receipt, "unlink_pin_byte_size")
+        val unl_sha = _sdn_field(receipt, "unlink_pin_sha256")
+        expect(unl_bytes).to_be_greater_than(0)
+        expect(unl_sha.len()).to_equal(64)
+        val eff_unl = ExternalFsEffectV1(
+            returned_ok: true, error_code: "", exists: true,
+            byte_size: unl_bytes, content_sha256: unl_sha, mode: reg_mode,
+            symlink_followed: false, descriptor_pinned: true
+        )
+        expect(compare_separate_artifact_effects_v1(art_a, art_b, eff_unl, eff_unl, true).unwrap()).to_equal("SEPARATE_ARTIFACT_EFFECTS_MATCH")
+
+        val ren_bytes = _sdn_int_field(receipt, "rename_pin_byte_size")
+        val ren_sha = _sdn_field(receipt, "rename_pin_sha256")
+        expect(ren_bytes).to_be_greater_than(0)
+        expect(ren_sha.len()).to_equal(64)
+        val eff_ren = ExternalFsEffectV1(
+            returned_ok: true, error_code: "", exists: true,
+            byte_size: ren_bytes, content_sha256: ren_sha, mode: reg_mode,
+            symlink_followed: false, descriptor_pinned: true
+        )
+        expect(compare_separate_artifact_effects_v1(art_a, art_b, eff_ren, eff_ren, true).unwrap()).to_equal("SEPARATE_ARTIFACT_EFFECTS_MATCH")
+
+    it "verifies symlink rejection and catches silent-no-write, symlink-follow, and same-artifact negative controls":
+        # @req REQ-PRSB-011
+        val receipt = file_read(RECEIPT_PATH)
+        val art_a = _sdn_field(receipt, "artifact_a_sha256")
+        val art_b = _sdn_field(receipt, "artifact_b_sha256")
+        val reg_bytes = _sdn_int_field(receipt, "regular_read_byte_size")
+        val reg_sha = _sdn_field(receipt, "regular_read_sha256")
+        val reg_mode = _sdn_int_field(receipt, "regular_read_mode")
+
+        step("Verify identical symlink rejection (-3, no file created) across separate artifacts")
+        val eff_sym_reject = ExternalFsEffectV1(
+            returned_ok: false,
+            error_code: "-3",
+            exists: false,
+            byte_size: 0,
+            content_sha256: "",
+            mode: 0,
+            symlink_followed: false,
+            descriptor_pinned: true
+        )
+        expect(compare_separate_artifact_effects_v1(art_a, art_b, eff_sym_reject, eff_sym_reject, false).unwrap()).to_equal("SEPARATE_ARTIFACT_EFFECTS_MATCH")
+
+        step("Verify silent-no-write mock negative control fails with SILENT_NO_WRITE_DETECTED")
+        val eff_reg = ExternalFsEffectV1(
+            returned_ok: true, error_code: "", exists: true,
+            byte_size: reg_bytes, content_sha256: reg_sha, mode: reg_mode,
+            symlink_followed: false, descriptor_pinned: true
+        )
+        val eff_silent_mock = ExternalFsEffectV1(
+            returned_ok: true, error_code: "", exists: false,
+            byte_size: 0, content_sha256: "", mode: 0,
+            symlink_followed: false, descriptor_pinned: true
+        )
+        val silent_err = _err_tag(compare_separate_artifact_effects_v1(art_a, art_b, eff_reg, eff_silent_mock, true))
+        expect(silent_err).to_contain("SILENT_NO_WRITE_DETECTED")
+
+        step("Verify symlink-follow negative control fails with NO_FOLLOW_VIOLATION")
+        val eff_sym_follow = ExternalFsEffectV1(
+            returned_ok: true, error_code: "", exists: true,
+            byte_size: reg_bytes, content_sha256: reg_sha, mode: reg_mode,
+            symlink_followed: true, descriptor_pinned: true
+        )
+        val follow_err = _err_tag(compare_separate_artifact_effects_v1(art_a, art_b, eff_reg, eff_sym_follow, true))
+        expect(follow_err).to_contain("NO_FOLLOW_VIOLATION")
+
+        step("Verify same-artifact comparison fails with SEPARATE_ARTIFACTS_REQUIRED")
+        val same_err = _err_tag(compare_separate_artifact_effects_v1(art_a, art_a, eff_reg, eff_reg, true))
+        expect(same_err).to_contain("SEPARATE_ARTIFACTS_REQUIRED")
