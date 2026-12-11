@@ -1,0 +1,140 @@
+# Subsystem plan 1 — Language, compiler and JIT
+
+Baseline: [release/1.0.0 @ cf41d5b724](https://github.com/ormastes/simple/commit/cf41d5b72472b1a2e698b95a3adaa146b6d1dc05), 2026-12-11 14:05 KST.
+
+Scope: open P3 TODOs and open P2/P3 bugs. These six subsystem work packages partition 314 eligible records from the 315 open records in those priorities. TODO #893 is explicitly owned and excluded. Previously assigned, in-progress, blocked, fixing and verification-pending work stays in its existing workflow. This subsystem view is for coordination with the five primary assignment plans; claim each tracker ID with its existing owner only once. No builds or tests were performed for this planning snapshot.
+
+## 1. Allocation
+
+| Subsystem | TODO P3 | Bug P2 | Bug P3 | Total |
+|---|---:|---:|---:|---:|
+| 1. Language, compiler and JIT | 18 | 33 | 29 | 80 |
+| 2. SimpleOS, devices and platforms | 5 | 11 | 43 | 59 |
+| 3. Testing, evidence and maintenance | 5 | 9 | 25 | 39 |
+| 4. Bootstrap, build and linker | 32 | 4 | 28 | 64 |
+| 5. GUI, browser, GPU and multimedia | 12 | 5 | 21 | 38 |
+| 6. Libraries, applications and runtime | 9 | 11 | 14 | 34 |
+| Total | 81 | 73 | 160 | 314 |
+
+## 2. Implementation and verification
+
+Assigned records: 80. Prioritize P2 bugs before P3 work within each runnable batch.
+
+### Work packages
+- Rust seed and pure-Simple parser parity: expressions/statements, literals, patterns, diagnostics, typing and const generics. Use existing parser/HIR SSpecs and verify inferred types across entry points.
+- Backend correctness: compare interpreter, JIT and native results for ordinary numeric conversions, floating-point values, optional/enum payloads, lambda and trait calls. Preserve supported semantics; schedule affected-stage verification when required.
+- Ownership and performance: qualify allocation and lifetime behavior, including closures, arrays and text, with existing memory and timing checks. Confirm common behavior on Linux and route genuinely platform-specific receipts to the relevant owner.
+- Close source TODOs that describe missing features only after the feature and its current spec are complete.
+
+## 3. Execution dependencies
+
+Use Linux x86-64 as the default common host. Preserve the five-plan routing policy for Rust/Phase 1, P0/P1, special environment, common bootstrap and common remaining. Reuse the current admitted artifacts and request only the minimum rebuild stage necessary. The dependency flags below are text-derived hints; a historical build reference does not establish a current blocker. Confirm the original record and ownership before taking work. The bug grouping uses identifier-based first-match categories from the preceding analysis; the TODO grouping uses task IDs and source paths.
+
+## 4. Acceptance and reporting
+
+Retain the baseline commit, owner, spec and actual result, host/target, compiler artifact identity, and performance receipts when required. Validate original acceptance criteria and neighboring tests. If a row becomes fixing, blocked, in progress or verification pending, remove it from the next open-work refresh. Reconcile newly opened rows and cross-linked TODO/bug records with the canonical trackers. Security-sensitive reports should be handled through the project's defensive review and approved tests.
+
+## 5. Complete work register
+
+| Tracker | ID | Priority | Environment signal | Rebuild signal | Referenced phase |
+|---|---|---|---|---|---|
+| Bug | `BUG-CAPTURED-F64-LAMBDA-TO-INT-JIT-CRANELIFT-20261209` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `BUG-CRANELIFT-F32-ENUM-PAYLOAD-ZERO-20261210` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `BUG-CRANELIFT-TRAIT-F32-ARG-WRONG-20261209` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `BUG-INTERP-U64-MAX-TO-FLOAT-MINUS-ONE-20261210` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `BUG-INTERP-UNANNOTATED-RETURN-INT-RESULT-NIL-20261209` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `BUG-LLVM-F32-MAX-RETURNS-BITS-20261210` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `adaptive_map_nil_payload_key_presence_2026-09-27` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `cfg_not_and_match_on_constants_parser_limits_2026-09-26` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `cli_run_interpreting_compiler_frontend_fails_2026-11-23` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `compiler_parser_accepts_malformed_expression_runs_2026_12_11` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `for_loop_struct_copy_per_iteration_alloc_2026-11-05` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `interp_private_names_selfhost_check_2026-11-09` | P2 | unconfirmed | yes | 2 |
+| Bug | `iterator_protocol_traits_missing_from_src_lib_2026_12_11` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `jit_error_paths_followups_2026-12-03` | P2 | unconfirmed | yes | — |
+| Bug | `jit_f64_list_get_some_compare_false_2026-12-09` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `jit_struct_argument_call_cost_2026-12-01` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `native_by_value_array_param_push_copy_retained_2026-12-10` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `nil_return_non_optional_deferred_2026-10-31` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `parse_family_strips_option_jit_native_2026-08-02` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `parser_pure_gap_expressions_2026_12_11` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `parser_pure_gap_statements_2026_12_11` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `pure_parser_const_generic_params_no_hir_typecheck_2026_12_11` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `retained_manual_system_link_old_seed_abi_2026_10_25` | P2 | unconfirmed | yes | 4 |
+| Bug | `seed_empty_literal_in_if_arm_tuple_untyped_2026-12-11` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `seed_interp_context_and_method_missing_skip_class_instance_2026_12_11` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `seed_interp_ide_interaction_evidence_bool_value_field_2026-11-22` | P2 | unconfirmed | yes | 1 |
+| Bug | `seed_jit_f64_enum_payload_and_nested_cross_module_pattern_2026_12_11` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `seed_lambda_param_not_inferred_from_receiver_element_2026-12-11` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `seed_option_equality_unwraps_inconsistently_2026-12-09` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `seed_run_public_summary_projector_cannot_order_2026-10-24` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `seed_to_be_none_lowered_to_nil_compare_2026-12-09` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `seed_typed_f64_option_some_heap_allocates_per_some_never_released_2026-11-27` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `std_common_parser_defects_2026_12_11` | P2 | unconfirmed | unconfirmed | — |
+| Bug | `BUG-INT-POW-NARROW-WIDTH-NO-WRAP-20261209` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `BUG-INT-POW-NEGATIVE-EXPONENT-LANES-DIFFER-20261209` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `BUG-NATIVE-F32-INTERP-WIDENED-DIGITS-20261209` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `bare_facade_export_unbound_without_sibling_import_2026_12_11` | P3 | unconfirmed | yes | — |
+| Bug | `cross_module_public_symbol_collisions_2026-08-16` | P3 | unconfirmed | yes | 3 |
+| Bug | `deployed_simple_runtime_missing_blocks_mcdc_rt_hal_2026-08-25` | P3 | unconfirmed | yes | 2,3 |
+| Bug | `native_c_runtime_io_file_contract_sentinel_vs_raise_2026-12-09` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `native_erased_by_name_method_dispatch_absent_2026-08-18` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `native_jit_crypto_tls13_pbkdf2_no_extern_c_implementation` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `native_struct_closure_capture_hang_2026-06-05` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `parser_deprecation_warnings_only_printed_under_frontend_trace_2026-12-11` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `parser_pure_gap_literals_2026_12_11` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `parser_pure_gap_patterns_2026_12_11` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `parser_recovery_detect_common_mistake_uncalled_false_positives_2026_12_11` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `private_import_visibility_remainder_1312_pairs_2026-11-13` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `pure_parser_comparison_chain_index_confirmed_as_generic_call_2026-12-11` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `pure_parser_no_square_generic_deprecation_warning_2026_12_11` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `pure_simple_ctype_perf_gap_2026-05-18` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `readonly_struct_receiver_copy_registry_exhaustion_2026-08-12` | P3 | unconfirmed | yes | 2 |
+| Bug | `resolve_methods_never_runs_on_real_compile_path_2026-09-01` | P3 | unconfirmed | yes | — |
+| Bug | `seed_discard_builtin_not_found_2026-11-15` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `simple_frontend_profile_runtime_unavailable_2026-09-03` | P3 | unconfirmed | yes | — |
+| Bug | `std_common_parser_number_and_not_gaps_2026-12-11` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `string_interp_malformed_brace_warning_to_error_2026-11-09` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `struct_param_mutation_semantics_2026-07-03` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `undefined_import_called_exits_zero_2026-08-17` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `unregistered_extern_silent_nil_2026-08-01` | P3 | unconfirmed | yes | — |
+| Bug | `val_array_literal_binding_any_2026-12-08` | P3 | unconfirmed | unconfirmed | — |
+| Bug | `vhdl_manifest_selfhosted_test_runtime_misrouted_2026-08-12` | P3 | unconfirmed | yes | — |
+| TODO | `1` | P3 | unconfirmed | unconfirmed | — |
+| TODO | `102` | P3 | unconfirmed | unconfirmed | — |
+| TODO | `103` | P3 | unconfirmed | unconfirmed | — |
+| TODO | `105` | P3 | unconfirmed | unconfirmed | — |
+| TODO | `1121` | P3 | unconfirmed | yes | 1 |
+| TODO | `1124` | P3 | unconfirmed | unconfirmed | — |
+| TODO | `1125` | P3 | unconfirmed | unconfirmed | — |
+| TODO | `1134` | P3 | unconfirmed | yes | — |
+| TODO | `1135` | P3 | unconfirmed | unconfirmed | — |
+| TODO | `1138` | P3 | unconfirmed | yes | 3 |
+| TODO | `1141` | P3 | unconfirmed | unconfirmed | — |
+| TODO | `47` | P3 | unconfirmed | unconfirmed | — |
+| TODO | `48` | P3 | unconfirmed | unconfirmed | — |
+| TODO | `82` | P3 | unconfirmed | unconfirmed | — |
+| TODO | `83` | P3 | unconfirmed | unconfirmed | — |
+| TODO | `84` | P3 | unconfirmed | unconfirmed | — |
+| TODO | `85` | P3 | unconfirmed | unconfirmed | — |
+| TODO | `989` | P3 | unconfirmed | unconfirmed | — |
+
+## 6. Sources
+
+[TODO DB](https://github.com/ormastes/simple/blob/cf41d5b72472b1a2e698b95a3adaa146b6d1dc05/doc/08_tracking/todo/todo_db.sdn) · [Merged bug DB sources](https://github.com/ormastes/simple/tree/cf41d5b72472b1a2e698b95a3adaa146b6d1dc05/doc/08_tracking/bug).
+
+## 7. Execution log
+
+### Batch 1 — 2026-12-11 (`kimi-win-rel100-sub1-716bd966`, branch `work/subsystem1-interp-backend-20261211`)
+
+Host/target: Windows x86-64 (`x86_64-pc-windows-gnu`, ROCm `clang` + `llvm-mingw` `lld`, `nightly-2026-09-15`), synced to `release/1.0.0 @ 15adcb8142f`. Rust seed built with `cargo build --profile bootstrap -p simple-driver --bin simple` (`CARGO_TARGET_DIR=src/compiler_rust/target/win-gnu`). LLVM native lane not built on this host (no LLVM 23 toolchain installed); `BUG-LLVM-F32-MAX-RETURNS-BITS-20261210` remains unclaimed for an LLVM-capable Linux x86-64 host.
+
+| ID | Disposition | Evidence |
+|---|---|---|
+| `BUG-INTERP-U64-MAX-TO-FLOAT-MINUS-ONE-20261210` | Fixed | `cast_uint_to_numeric` in `semantics/cast_rules.rs`; `u64_to_float_cast_parity.rs` (2/2), `u64_float_cast_spec.spl` (3/3) |
+| `BUG-CRANELIFT-F32-ENUM-PAYLOAD-ZERO-20261210` | Fixed | `if_merge_local_ty` widens `F32`+`F64` → `F64` in `mir/lower/lowering_stmt.rs`; `f32_tail_match_merge_jit.rs` (2/2), MIR unit test (1/1) |
+| `BUG-CAPTURED-F64-LAMBDA-TO-INT-JIT-CRANELIFT-20261209` | Fixed | `compile_load` recovers float-typed loads from `I64` capture slots in `codegen/instr/memory.rs`; `captured_float_cast_jit.rs` (2/2) |
+| `BUG-CRANELIFT-TRAIT-F32-ARG-WRONG-20261209` | Fixed | `compile_method_call_virtual` uses uniform `I64` ABI in `codegen/instr/closures_structs.rs`; `trait_f32_dispatch_jit.rs` (2/2) |
+| `BUG-INTERP-UNANNOTATED-RETURN-INT-RESULT-NIL-20261209` | Already fixed on `15adcb8142f`; pinned | `dbl=8 idt=8 f=8 ftext=s` on interpreter and JIT; `unannotated_int_return_spec.spl` (2/2) |
+
+Differential SSpec: `float_backend_parity_spec.spl` (4/4). Neighboring Rust suites (`unsigned_array_sum_engine_parity`, `optional_enum_some_variant_match_parity`, `f64_call_result_cast_jit`, `cross_block_float_cast_jit`) and unit filters (`cast_rules`, `casting`, `seed_regression_tests`, `closure_call_types`) pass; `annotated_local_float_init_coerces_spec.spl` (4/4). Pre-existing, unrelated interpreter mixed int/float `==` gap observed in `u64_to_f64_comparison_spec.spl` (`(0x8000000000000000u64) == 9223372036854775808.0` and `(-5i64) == -5.0` evaluate to `false`; ordering `<`/`>=` passes).

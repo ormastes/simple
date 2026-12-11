@@ -1,0 +1,115 @@
+# Bugs:
+# - BUG-CRANELIFT-F32-ENUM-PAYLOAD-ZERO-20261210 (tail match f32/f64 merge slot)
+# - BUG-CAPTURED-F64-LAMBDA-TO-INT-JIT-CRANELIFT-20261209 (captured float cast)
+# - BUG-CRANELIFT-TRAIT-F32-ARG-WRONG-20261209 (trait virtual call f32 ABI)
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{write_file, file_exists, env_get, env_set_process}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.process_ops.{process_run_timeout}
+
+fn binary() -> text:
+    val env_bin = env_get("SIMPLE_BINARY") ?? ""
+    if env_bin != "": return env_bin
+    if file_exists("bin/simple.exe"): "bin/simple.exe" else: "bin/simple"
+
+fn run_src(tag: text, src: text, mode: text) -> (text, i64):
+    val file = get_temp_dir().replace("\\", "/") + "/float_backend_parity_" + tag + ".spl"
+    val _w = write_file(file, src)
+    val _e = env_set_process("SIMPLE_EXECUTION_MODE", mode)
+    val (out, err, rc) = process_run_timeout(binary(), [file], 300000)
+    val _r = env_set_process("SIMPLE_EXECUTION_MODE", "")
+    (out + err, rc)
+
+enum Payload:
+    A(f32)
+    B
+
+fn pay(e: Payload) -> f32:
+    match e:
+        Payload.A(v): v
+        Payload.B: 0.5
+
+trait Shape:
+    fn area(s: f32) -> f32
+
+struct Sqr:
+    w: f32
+
+impl Shape for Sqr:
+    fn area(s: f32) -> f32:
+        self.w * self.w * s
+
+fn use_shape(s: Shape, k: f32) -> f32:
+    s.area(k)
+
+val PROBE = "enum Payload:\n" +
+    "    A(f32)\n" +
+    "    B\n" +
+    "fn pay(e: Payload) -> f32:\n" +
+    "    match e:\n" +
+    "        Payload.A(v): v\n" +
+    "        Payload.B: 0.5\n" +
+    "trait Shape:\n" +
+    "    fn area(s: f32) -> f32\n" +
+    "struct Sqr:\n" +
+    "    w: f32\n" +
+    "impl Shape for Sqr:\n" +
+    "    fn area(s: f32) -> f32:\n" +
+    "        self.w * self.w * s\n" +
+    "fn use_shape(s: Shape, k: f32) -> f32:\n" +
+    "    s.area(k)\n" +
+    "fn main():\n" +
+    "    val g: f32 = 1.25\n" +
+    "    print((pay(Payload.A(g)) as f64) == 1.25)\n" +
+    "    print((pay(Payload.B) as f64) == 0.5)\n" +
+    "    val cap = -8.7\n" +
+    "    val cl = \\z: cap.to_int() + z\n" +
+    "    print(cl(1) == -7)\n" +
+    "    val cl2 = \\z: (cap as i64) + z\n" +
+    "    print(cl2(1) == -7)\n" +
+    "    val cap32: f32 = 2.75\n" +
+    "    val cl3 = \\z: cap32.to_int() + z\n" +
+    "    print(cl3(4) == 6)\n" +
+    "    val sq = Sqr(w: 1.5)\n" +
+    "    print((sq.area(2.0) as f64) == 4.5)\n" +
+    "    print((use_shape(sq, g) as f64) == 2.8125)\n" +
+    "main()\n"
+
+describe "Cranelift float backend parity":
+    it "returns f32 payload bindings and f64 literals from a tail match":
+        # @req REQ-SSPEC-UNIT
+        step("returns f32 payload bindings and f64 literals from a tail match")
+        val g: f32 = 1.25
+        expect((pay(Payload.A(g)) as f64) == 1.25).to_equal(true)
+        expect((pay(Payload.B) as f64) == 0.5).to_equal(true)
+
+    it "converts captured f64 and f32 values in lambdas":
+        # @req REQ-SSPEC-UNIT
+        step("converts captured f64 and f32 values in lambdas")
+        val cap = -8.7
+        val cl = \z: cap.to_int() + z
+        expect(cl(1)).to_equal(-7)
+        val cl2 = \z: (cap as i64) + z
+        expect(cl2(1)).to_equal(-7)
+        val cap32: f32 = 2.75
+        val cl3 = \z: cap32.to_int() + z
+        expect(cl3(4)).to_equal(6)
+
+    it "passes f32 arguments and returns through trait dispatch":
+        # @req REQ-SSPEC-UNIT
+        step("passes f32 arguments and returns through trait dispatch")
+        val g: f32 = 1.25
+        val sq = Sqr(w: 1.5)
+        expect((sq.area(2.0) as f64) == 4.5).to_equal(true)
+        expect((use_shape(sq, g) as f64) == 2.8125).to_equal(true)
+
+describe "interpreter and JIT agree on float backend shapes":
+    it "prints identical boolean results under both execution modes":
+        # @req REQ-SSPEC-UNIT
+        step("prints identical boolean results under both execution modes")
+        val (oi, rci) = run_src("p", PROBE, "interpreter")
+        val (oj, rcj) = run_src("p", PROBE, "jit")
+        expect(rci).to_equal(0)
+        expect(rcj).to_equal(0)
+        expect(oi).to_equal(oj)

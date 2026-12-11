@@ -71,6 +71,44 @@ class Parser:
         else:
             false
 
+    me expect_operator(op: text) -> Result<(), ParseError>:
+        if self.consume_operator(op):
+            return Ok(())
+        Err(ParseError(
+            message: "Expected '{op}'",
+            line: self.peek().line,
+            column: self.peek().column
+        ))
+
+    fn at_newline_or_end() -> bool:
+        if self.is_at_end():
+            return true
+        match self.peek().kind:
+            case TokenKind.Newline: true
+            case TokenKind.Dedent: true
+            case _: false
+
+    fn next_is_lparen() -> bool:
+        val idx = self.current + 1
+        if idx < self.tokens.len():
+            match self.tokens[idx].kind:
+                case TokenKind.Operator("("): true
+                case _: false
+        else:
+            false
+
+    fn at_bare_pass() -> bool:
+        if not self.check("pass"):
+            return false
+        val idx = self.current + 1
+        if idx >= self.tokens.len():
+            return true
+        match self.tokens[idx].kind:
+            case TokenKind.Newline: true
+            case TokenKind.Dedent: true
+            case TokenKind.Eof: true
+            case _: false
+
     me match_token(kind: TokenKind) -> bool:
         if self.is_at_end():
             false
@@ -107,8 +145,9 @@ class Parser:
         if self.check("export"):
             return self.parse_export()
 
-        # Function definition
-        if self.check("fn"):
+        # Function definition (`fn name(...)`); `fn(...): expr` is a lambda
+        # expression statement and falls through to parse_expression.
+        if self.check("fn") and not self.next_is_lparen():
             return self.parse_function()
 
         # Variable declaration
@@ -158,20 +197,31 @@ class Parser:
                 ))
 
         # Parameters
-        self.consume_operator("(")
+        match self.expect_operator("("):
+            case Err(e): return Err(e)
+            case Ok(_): ()
         var params: [text] = []
 
-        while not self.check(")"):
+        while not self.check(")") and not self.is_at_end():
             match self.peek().kind:
                 case TokenKind.Identifier(p):
                     self.advance()
                     params.push(p)
-                    if not self.check(")"):
-                        self.consume_operator(",")
                 case _:
-                    break
+                    return Err(ParseError(
+                        message: "Expected parameter name",
+                        line: self.peek().line,
+                        column: self.peek().column
+                    ))
+            if self.check(")"):
+                break
+            match self.expect_operator(","):
+                case Err(e): return Err(e)
+                case Ok(_): ()
 
-        self.consume_operator(")")
+        match self.expect_operator(")"):
+            case Err(e): return Err(e)
+            case Ok(_): ()
 
         # Return type (optional)
         var return_type: TypeExpr? = None
@@ -183,7 +233,9 @@ class Parser:
                     return Err(e)
 
         # Body
-        self.consume_operator(":")
+        match self.expect_operator(":"):
+            case Err(e): return Err(e)
+            case Ok(_): ()
         match self.parse_block():
             case Ok(body):
                 Ok(Stmt.Function(name, params, return_type, body))
@@ -218,7 +270,9 @@ class Parser:
                     return Err(e)
 
         # Initializer
-        self.consume_operator("=")
+        match self.expect_operator("="):
+            case Err(e): return Err(e)
+            case Ok(_): ()
         match self.parse_expression():
             case Ok(expr):
                 Ok(Stmt.Let(kind, name, type_expr, expr))
@@ -239,10 +293,67 @@ class Parser:
                     column: self.peek().column
                 ))
 
-        self.consume_operator(":")
+        match self.expect_operator(":"):
+            case Err(e): return Err(e)
+            case Ok(_): ()
 
         var fields: [(text, TypeExpr)] = []
-        # Parse fields (simplified)
+        while self.match_token(TokenKind.Newline):
+            ()
+        if not self.match_token(TokenKind.Indent):
+            return Err(ParseError(
+                message: "Expected indented struct body",
+                line: self.peek().line,
+                column: self.peek().column
+            ))
+
+        while not self.is_at_end():
+            while self.match_token(TokenKind.Newline):
+                ()
+            if self.match_token(TokenKind.Dedent):
+                break
+            if self.is_at_end():
+                break
+            if self.at_bare_pass():
+                self.advance()
+                if not self.at_newline_or_end():
+                    return Err(ParseError(
+                        message: "Expected newline after 'pass' in struct body",
+                        line: self.peek().line,
+                        column: self.peek().column
+                    ))
+                continue
+            if self.check("fn"):
+                return Err(ParseError(
+                    message: "struct methods are not supported by std.common.parser (Stmt.Struct has no methods slot)",
+                    line: self.peek().line,
+                    column: self.peek().column
+                ))
+
+            val field_name = match self.peek().kind:
+                case TokenKind.Identifier(n):
+                    self.advance()
+                    n
+                case _:
+                    return Err(ParseError(
+                        message: "Expected field name in struct body",
+                        line: self.peek().line,
+                        column: self.peek().column
+                    ))
+            match self.expect_operator(":"):
+                case Err(e): return Err(e)
+                case Ok(_): ()
+            val parsed_field_type = self.parse_type()
+            match parsed_field_type:
+                case Ok(t): fields.push((field_name, t))
+                case Err(e): return Err(e)
+            self.consume_operator(",")
+            if not self.at_newline_or_end():
+                return Err(ParseError(
+                    message: "Expected newline after struct field",
+                    line: self.peek().line,
+                    column: self.peek().column
+                ))
 
         Ok(Stmt.Struct(name, fields))
 
@@ -260,17 +371,77 @@ class Parser:
                     column: self.peek().column
                 ))
 
-        self.consume_operator(":")
+        match self.expect_operator(":"):
+            case Err(e): return Err(e)
+            case Ok(_): ()
 
         var variants: [(text, [TypeExpr])] = []
-        # Parse variants (simplified)
+        while self.match_token(TokenKind.Newline):
+            ()
+        if not self.match_token(TokenKind.Indent):
+            return Err(ParseError(
+                message: "Expected indented enum body",
+                line: self.peek().line,
+                column: self.peek().column
+            ))
+
+        while not self.is_at_end():
+            while self.match_token(TokenKind.Newline):
+                ()
+            if self.match_token(TokenKind.Dedent):
+                break
+            if self.is_at_end():
+                break
+            if self.at_bare_pass():
+                self.advance()
+                if not self.at_newline_or_end():
+                    return Err(ParseError(
+                        message: "Expected newline after 'pass' in enum body",
+                        line: self.peek().line,
+                        column: self.peek().column
+                    ))
+                continue
+
+            val variant_name = match self.peek().kind:
+                case TokenKind.Identifier(n):
+                    self.advance()
+                    n
+                case _:
+                    return Err(ParseError(
+                        message: "Expected variant name in enum body",
+                        line: self.peek().line,
+                        column: self.peek().column
+                    ))
+            var payload: [TypeExpr] = []
+            if self.consume_operator("("):
+                if not self.check(")"):
+                    while true:
+                        val parsed_payload_type = self.parse_type()
+                        match parsed_payload_type:
+                            case Ok(t): payload.push(t)
+                            case Err(e): return Err(e)
+                        if not self.consume_operator(","):
+                            break
+                        if self.check(")"):
+                            break
+                match self.expect_operator(")"):
+                    case Err(e): return Err(e)
+                    case Ok(_): ()
+            self.consume_operator(",")
+            if not self.at_newline_or_end():
+                return Err(ParseError(
+                    message: "Expected newline after enum variant",
+                    line: self.peek().line,
+                    column: self.peek().column
+                ))
+            variants.push((variant_name, payload))
 
         Ok(Stmt.Enum(name, variants))
 
     me parse_return() -> Result<Stmt, ParseError>:
         self.consume_keyword("return")
 
-        if self.check("\n") or self.is_at_end():
+        if self.at_newline_or_end():
             Ok(Stmt.Return(None))
         else:
             match self.parse_expression():
@@ -284,7 +455,9 @@ class Parser:
 
         match self.parse_expression():
             case Ok(cond):
-                self.consume_operator(":")
+                match self.expect_operator(":"):
+                    case Err(e): return Err(e)
+                    case Ok(_): ()
                 match self.parse_block():
                     case Ok(body):
                         Ok(Stmt.While(cond, body))
@@ -307,11 +480,18 @@ class Parser:
                     column: self.peek().column
                 ))
 
-        self.consume_keyword("in")
+        if not self.consume_keyword("in"):
+            return Err(ParseError(
+                message: "Expected 'in' in for loop",
+                line: self.peek().line,
+                column: self.peek().column
+            ))
 
         match self.parse_expression():
             case Ok(iter):
-                self.consume_operator(":")
+                match self.expect_operator(":"):
+                    case Err(e): return Err(e)
+                    case Ok(_): ()
                 match self.parse_block():
                     case Ok(body):
                         Ok(Stmt.For(var_name, iter, body))
@@ -375,7 +555,9 @@ class Parser:
                         column: self.peek().column
                     ))
 
-            self.consume_operator("}")
+            match self.expect_operator("}"):
+                case Err(e): return Err(e)
+                case Ok(_): ()
 
         Ok(Stmt.Import(module_path, names))
 
@@ -465,7 +647,19 @@ pub fn parse(source: text) -> Result<PureAstModule, ParseError>:
 pub fn parse_expr(source: text) -> Result<Expr, ParseError>:
     val tokens = lex_source(source)
     var parser = Parser(tokens: tokens, current: 0)
-    parser.parse_expression()
+    match parser.parse_expression():
+        case Ok(expr):
+            while parser.match_token(TokenKind.Newline):
+                ()
+            if not parser.is_at_end():
+                return Err(ParseError(
+                    message: "Unexpected trailing token after expression",
+                    line: parser.peek().line,
+                    column: parser.peek().column
+                ))
+            Ok(expr)
+        case Err(e):
+            Err(e)
 
 fn parse_stmt(source: text) -> Result<Stmt, ParseError>:
     val tokens = lex_source(source)

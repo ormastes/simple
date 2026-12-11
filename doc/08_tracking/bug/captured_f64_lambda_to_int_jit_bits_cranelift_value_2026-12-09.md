@@ -34,3 +34,19 @@ param, field, element) are correct on every lane; see the native matrix
 Start with how the closure body types its captured slot: the capture load
 probably reaches the numeric cast untyped (or typed as the boxed capture
 word), so the Cranelift cast never takes the float path.
+
+## Root cause and fix (2026-12-11, `kimi-win-rel100-sub1-716bd966`)
+
+Reproduced on Windows x86-64 (`x86_64-pc-windows-gnu`):
+`capture -4602284754205251993`, `capture_cast -4602284754205251993`.
+`rt_closure_get_capture` returns the verbatim `I64` word seated by
+`rt_closure_set_capture`, and `codegen/instr/body.rs` defines the outlined
+`$lambda_capture_*` Cranelift `Variable` as `I64` (promoted `f64` bits, the
+same transport as cross-block floats). Cranelift `compile_load`
+(`codegen/instr/memory.rs`) ignored the MIR `Load.ty`, so the captured `f64`
+reached `f64.to_int` and `Cast(F64 -> I64)` as a Cranelift `I64` value and was
+passed through as raw IEEE-754 bits (`-8.7` bits + 1). `compile_load` now
+recovers float-typed loads from `I64` variables (`bitcast` to `F64`, plus
+`fdemote` for `F32`), the inverse of `body::coerce_to_i64_typed`. Regression
+tests: `compiler/tests/captured_float_cast_jit.rs` and
+`test/01_unit/compiler/95.interp/interpreter/float_backend_parity_spec.spl`.

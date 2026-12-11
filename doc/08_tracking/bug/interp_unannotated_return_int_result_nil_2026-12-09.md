@@ -36,3 +36,12 @@ expression, which is consistent with inference.)
 Not fixed here: the fix belongs to the seed interpreter's call/return path,
 outside the MIR lowering changed by the untyped `op=` / erased-receiver
 `get` work.
+
+## Verification on current release/1.0.0 (2026-12-11, `kimi-win-rel100-sub1-716bd966`)
+
+Re-checked on `release/1.0.0 @ 15adcb8142f` (Windows x86-64, both the deployed
+seed `7bc0ab62dfda` and a fresh `x86_64-pc-windows-gnu` bootstrap build):
+interpreter and JIT both print `dbl=8 idt=8 f=8 ftext=s`. The interpreter now
+captures tail expression values via `exec_block_fn_with_target`
+(`interpreter/block_exec.rs`). Pinned with
+`test/01_unit/compiler/95.interp/interpreter/unannotated_int_return_spec.spl`.

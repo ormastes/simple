@@ -79,6 +79,9 @@ fn if_merge_local_ty(then_block: &[HirStmt], else_block: Option<&Vec<HirStmt>>) 
     let else_ty = else_block.and_then(|stmts| if_merge_tail_value_ty(stmts, 0));
     let merged = match (then_ty, else_ty) {
         (Some(a), Some(b)) if a == b => Some(a),
+        // Mixed f32/f64 arms (e.g. an f32 enum payload binding beside an
+        // unsuffixed float literal, which defaults to f64): widen to f64.
+        (Some(TypeId::F32), Some(TypeId::F64)) | (Some(TypeId::F64), Some(TypeId::F32)) => Some(TypeId::F64),
         // One float arm + one plain integer arm (`1.5` vs the literal `2` in an
         // f64 fn): merge as the float; the integer arm is converted at its store.
         (Some(a), Some(b)) if is_float(a) && if_merge_is_int(b) => Some(a),
@@ -4933,7 +4936,10 @@ fn if_merge_int_arm_to_float(
     merge_ty: TypeId,
 ) -> VReg {
     match arm_ty {
-        Some(ty) if matches!(merge_ty, TypeId::F32 | TypeId::F64) && if_merge_is_int(ty) => {
+        Some(ty)
+            if (matches!(merge_ty, TypeId::F32 | TypeId::F64) && if_merge_is_int(ty))
+                || (merge_ty == TypeId::F64 && ty == TypeId::F32) =>
+        {
             let dest = func.new_vreg();
             func.block_mut(block).unwrap().instructions.push(MirInst::Cast {
                 dest,

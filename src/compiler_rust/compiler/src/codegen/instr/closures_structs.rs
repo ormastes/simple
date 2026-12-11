@@ -3948,13 +3948,16 @@ pub(crate) fn compile_method_call_virtual<M: Module>(
     let slot_offset = (vtable_slot as i32) * 8;
     let method_ptr = builder.ins().load(types::I64, MemFlags::new(), vtable_ptr, slot_offset);
 
+    // User functions use the uniform I64 ABI (shared::build_mir_signature).
+    // indirect_call_with_result promotes/bitcasts float args into I64 slots,
+    // and body.rs decodes the I64 result back to `return_type`.
     let mut sig = Signature::new(ctx.module.isa().default_call_conv());
     sig.params.push(AbiParam::new(types::I64));
-    for param_ty in param_types {
-        sig.params.push(AbiParam::new(type_id_to_cranelift(*param_ty)));
+    for _ in param_types {
+        sig.params.push(AbiParam::new(types::I64));
     }
     if return_type != TypeId::VOID {
-        sig.returns.push(AbiParam::new(type_id_to_cranelift(return_type)));
+        sig.returns.push(AbiParam::new(types::I64));
     }
 
     let sig_ref = builder.import_signature(sig);

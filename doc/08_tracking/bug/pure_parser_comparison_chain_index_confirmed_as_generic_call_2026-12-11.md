@@ -1,6 +1,6 @@
 # Pure parser confirms `a < xs[i] > (c)` as a generic call
 
-**Status:** OPEN (P3) — projected from `bug_db.sdn` status `open` on 2026-12-11; this record had no Status line.
+**Status:** CLOSED (P3) ? Implementation commit `f9122d8687b` records a fix to reject explicit type arguments on a value and reports `explicit_type_args_on_value_spec.spl` 7/7. This projects the existing tracker disposition; no additional native qualification is asserted here.
 ## Open 2026-12-11 (P3), found in Fable review of #15977
 
 `try_skip_ident_generic_args` (`src/compiler/10.frontend/core/parser_expr.spl`)
@@ -10,7 +10,7 @@ and are reparsed with `parser_parse_type`. That reads `Tab[i]` as a legacy `[T]`
 application and warns `Tab<...> instead of Tab[...]`. The Rust seed rejects
 this source outright.
 
-**Why not fixed:** the scanner cannot tell this apart from the real legacy call
+**Historical limitation before the fix:** the scanner cannot tell this apart from the real legacy call
 `foo<List[i64]>(x)`, where the warning is correct. A fix changes what parses:
 either reject it, as the seed does, or parse it as comparisons. That needs a
 parity decision.
