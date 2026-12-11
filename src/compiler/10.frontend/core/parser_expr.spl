@@ -945,11 +945,31 @@ fn parse_call_arg_raw() -> (i64, text):
         # Capture the identifier's own source range before advancing: the
         # positional path below rebuilds the ident node and must not leave it
         # with the synthetic span 0 (hir_reference_snapshot_v1_spec).
-        val ident_span = flat_span_new(lex_token_start_get(), lex_token_end_get(), par_line_get(), par_col_get())
+        val ident_start = lex_token_start_get()
+        val ident_end = lex_token_end_get()
+        val ident_line = par_line_get()
+        val ident_col = par_col_get()
+        val ident_span = flat_span_new(ident_start, ident_end, ident_line, ident_col)
         parser_advance()
         if par_kind_get() == 161 or par_kind_get() == 100:
             parser_advance()
             return (parse_expr(), ident)
+        # `Some(mut x)` / `Ok(mut stream)` / `Pair(mut a, b)` in pattern heads:
+        # `mut` followed by a binding identifier encodes as the marker call
+        # `__mut_pattern(name)` (same convention as `__complete_region` /
+        # `__type_test`). Bare `mut` (not followed by an ident) stays an
+        # ordinary identifier.
+        if parser_in_pattern_context() and ident == "mut" and par_kind_get() == 6:
+            val mp_bind_name = par_text_get()
+            val mp_bind_start = lex_token_start_get()
+            val mp_bind_end = lex_token_end_get()
+            val mp_bind_line = par_line_get()
+            val mp_bind_col = par_col_get()
+            val mp_bind_span = flat_span_new(mp_bind_start, mp_bind_end, mp_bind_line, mp_bind_col)
+            val mp_mut_span = flat_span_new(ident_start, mp_bind_end, ident_line, ident_col)
+            parser_advance()
+            val mp_node = expr_call(expr_ident("__mut_pattern", 0), [expr_ident(mp_bind_name, mp_bind_span)], mp_mut_span)
+            return (parse_binary_from(mp_node), "")
         # Not a named arg: already consumed ident, continue with postfix+binary
         val ident_node = expr_ident(ident, ident_span)
         val postfix_result = parse_postfix_on(ident_node)
@@ -1945,11 +1965,25 @@ pub struct ExprNestState:
     g_arrow_names: [text]
     g_arrow_is_val: [bool]
     g_arrow_marks: [i64]
+    par_pattern_depth: i64
 
 fn expr_nest_state_fresh() -> ExprNestState:
-    ExprNestState(g_expr_nest_depth: 0, query_row_start: -1, query_used_row: false, g_arrow_suppressed: false, g_arrow_names: [], g_arrow_is_val: [], g_arrow_marks: [])
+    ExprNestState(g_expr_nest_depth: 0, query_row_start: -1, query_used_row: false, g_arrow_suppressed: false, g_arrow_names: [], g_arrow_is_val: [], g_arrow_marks: [], par_pattern_depth: 0)
 
 var expr_nest_state: ExprNestState = expr_nest_state_fresh()
+
+pub fn parser_pattern_depth_enter():
+    expr_nest_state.par_pattern_depth = expr_nest_state.par_pattern_depth + 1
+
+pub fn parser_pattern_depth_leave():
+    if expr_nest_state.par_pattern_depth > 0:
+        expr_nest_state.par_pattern_depth = expr_nest_state.par_pattern_depth - 1
+
+pub fn parser_in_pattern_context() -> bool:
+    expr_nest_state.par_pattern_depth > 0
+
+pub fn parser_pattern_depth_reset():
+    expr_nest_state.par_pattern_depth = 0
 
 pub fn expr_nest_state_take() -> ExprNestState:
     val s = expr_nest_state
@@ -1960,6 +1994,7 @@ pub fn expr_nest_state_install(s: ExprNestState):
     expr_nest_state = s
 
 export ExprNestState, expr_nest_state_take, expr_nest_state_install, arrow_suppress_set, arrow_scope_enter, arrow_scope_leave, arrow_fn_enter, arrow_note_val, arrow_note_var, arrow_note_tuple
+export parser_pattern_depth_enter, parser_pattern_depth_leave, parser_in_pattern_context, parser_pattern_depth_reset
 
 # Arrow provenance: the METHOD_CALL that `x->m()` desugars to carries int 1
 # (method calls use no int slot otherwise), so the type checker can name `->`

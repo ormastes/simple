@@ -62,7 +62,9 @@ use compiler.core.ast.{module_get_path}
 use compiler.frontend.core.lexer.{lex_cur_suffix_get}
 use compiler.frontend.core.lexer.{lex_source_char_at, lex_source_len, lex_source_slice, lex_token_start_get, lex_token_end_get, lex_cur_no_interp_get}
 use compiler.frontend.core.lexer.{lex_enable_forced_indentation, lex_disable_forced_indentation, lex_pop_indent}
+use compiler.frontend.core.lexer.{lex_snapshot_save, lex_snapshot_commit, lex_snapshot_rollback}
 use compiler.core.parser.{par_kind_get, par_text_get, par_line_get, par_col_get}
+use compiler.core.parser.{parser_tok_save, parser_tok_restore}
 use compiler.core.types.{flat_span_new}
 use compiler.core.parser.{parser_advance, parser_expect, parser_error, parser_warn, parser_skip_newlines}
 use compiler.core.parser.{parser_guarded_int_text}
@@ -74,7 +76,7 @@ use compiler.core.parser.{parser_parse_type}
 # Forward declarations for mutual recursion
 use compiler.frontend.core.parser_stmts.{parse_block, parse_statement, parse_if_expr, parse_unsafe_block_expr_if_present}
 use compiler.frontend.core.parser_stmts.{parse_match_stmt_tail, parse_match_expr_tail, g33_kw_ident_follow}
-use compiler.frontend.core.parser_expr.{parse_expr, parse_not, parse_unary}
+use compiler.frontend.core.parser_expr.{parse_expr, parse_not, parse_unary, parser_in_pattern_context}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 
 fn parser_primary_trace_enabled() -> bool:
@@ -659,6 +661,30 @@ pub fn parse_primary_expr() -> i64:
         if unsafe_expr >= 0:
             return unsafe_expr
 
+    # `mut <name>` inside pattern heads (tuples, arrays, constructor args, match
+    # arms): encode as `__mut_pattern(name)` when followed by a binding ident.
+    # Bare `mut` with no following identifier stays an ordinary identifier.
+    if parser_in_pattern_context() and par_kind_get() == TOK_IDENT and par_text_get() == "mut":
+        val mut_start = lex_token_start_get()
+        val mut_line = par_line_get()
+        val mut_col = par_col_get()
+        val mp_snap = lex_snapshot_save()
+        val (mp_tok_nums, mp_tok_text) = parser_tok_save()
+        parser_advance()
+        if par_kind_get() == TOK_IDENT:
+            val mp_bind_name = par_text_get()
+            val mp_bind_start = lex_token_start_get()
+            val mp_bind_end = lex_token_end_get()
+            val mp_bind_line = par_line_get()
+            val mp_bind_col = par_col_get()
+            lex_snapshot_commit(mp_snap)
+            parser_advance()
+            val mp_bind_span = flat_span_new(mp_bind_start, mp_bind_end, mp_bind_line, mp_bind_col)
+            val mp_mut_span = flat_span_new(mut_start, mp_bind_end, mut_line, mut_col)
+            return expr_call(expr_ident("__mut_pattern", 0), [expr_ident(mp_bind_name, mp_bind_span)], mp_mut_span)
+        lex_snapshot_rollback(mp_snap)
+        parser_tok_restore(mp_tok_nums, mp_tok_text)
+
     if par_kind_get() == 6:
         val id_name = par_text_get()
         if parser_primary_trace_line_enabled():
@@ -1100,15 +1126,40 @@ pub fn parse_primary_expr() -> i64:
 
     # Backslash lambda: \params: expr  or  \params:\n INDENT stmts DEDENT
     # Syntax: \: expr         — zero params
+    #         \(): expr       — zero params (parenthesized)
     #         \x: expr        — single param
+    #         \(x): expr      — single param (parenthesized)
     #         \x, y: expr     — multiple params (comma-separated idents before :)
+    #         \(x, y): expr   — multiple params (parenthesized)
     #         \: (newline+indent block) — block body
     if par_kind_get() == 220:
         parser_lexical_scope_enter()
         parser_advance()
-        # Collect parameter names (comma-separated idents) until ':'
+        # Collect parameter names (comma-separated idents, optionally parenthesized) until ':'
         var lam_params: [i64] = []
-        if par_kind_get() == 6 or par_kind_get() == 169:
+        if par_kind_get() == 140:
+            parser_advance()
+            if par_kind_get() == 141:
+                parser_advance()
+            else:
+                if par_kind_get() != 6 and par_kind_get() != 169:
+                    parser_error("expected parameter name in parenthesized lambda")
+                else:
+                    val p0 = par_text_get()
+                    parser_advance()
+                    lam_params.push(expr_ident(p0, 0))
+                    while true:
+                        if par_kind_get() != 160:
+                            break
+                        parser_advance()
+                        if par_kind_get() != 6 and par_kind_get() != 169:
+                            parser_error("expected parameter name after ','")
+                            break
+                        val pn = par_text_get()
+                        parser_advance()
+                        lam_params.push(expr_ident(pn, 0))
+                parser_expect(141)
+        elif par_kind_get() == 6 or par_kind_get() == 169:
             val p0 = par_text_get()
             parser_advance()
             lam_params.push(expr_ident(p0, 0))
