@@ -425,8 +425,9 @@ pub struct MirLowerer<'a> {
     /// `block_array_release`).
     pub(super) temp_object_releases: super::object_borrow::TempObjectReleases,
     /// Register each planned temporary lowered to (`None`: unconfirmed or
-    /// lowered twice, never freed), until its consumer takes it.
-    pub(super) temp_object_regs: HashMap<usize, Option<crate::mir::VReg>>,
+    /// lowered twice, never freed), until its consumer takes it, with the
+    /// `rt_object_unscoped` answer taken right after it was made (todo 1149).
+    pub(super) temp_object_regs: HashMap<usize, Option<(crate::mir::VReg, crate::mir::VReg)>>,
     /// Functions of the module being lowered whose every result is a fresh
     /// struct block (all lanes); see `returned_struct_free`.
     pub(super) fresh_struct_returns: HashMap<String, TypeId>,
@@ -474,6 +475,9 @@ pub struct MirLowerer<'a> {
     /// `struct_return_releases.release_locals` whose `Let` stored the call's
     /// own result register into the slot.
     pub(super) struct_release_ready: std::collections::HashSet<usize>,
+    /// Addresses of each object's release-token slot. Assign real slots in
+    /// end_function after lowering has discovered all lambda and block locals.
+    pub(super) object_token_addresses: std::collections::BTreeMap<usize, Vec<VReg>>,
     /// Results of `closure_result_calls` whose argument snapshot was made:
     /// the register IS that private copy, owned by the caller.
     pub(super) closure_owned_results: HashMap<VReg, TypeId>,
@@ -637,6 +641,9 @@ pub(super) struct ParamCopyFree {
     /// The incoming handle and the entry copy made from it.
     pub(super) incoming: VReg,
     pub(super) copy: VReg,
+    /// Todo 1149: `rt_object_unscoped(copy)` taken right after the copy was
+    /// made. The exit free validates this token against the current scope.
+    pub(super) unscoped: VReg,
     pub(super) ty: TypeId,
     /// Deep-copied inner value-struct fields freed with the outer block.
     pub(super) inner: Vec<super::returned_struct_free::InnerFree>,
@@ -690,6 +697,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_binds_ok: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
+            object_token_addresses: Default::default(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
             global_trait_impls: None,
@@ -792,6 +800,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_binds_ok: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
+            object_token_addresses: Default::default(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
             global_trait_impls: None,
@@ -1759,10 +1768,32 @@ impl<'a> MirLowerer<'a> {
             } else {
                 None
             };
-            let distinct = func.new_vreg();
+            let (distinct, one, unscoped) = (func.new_vreg(), func.new_vreg(), func.new_vreg());
+            let ok = func.new_vreg();
+            let owned_block = func.new_block();
             let free_block = func.new_block();
             let next = func.new_block();
+            // Todo 1149: only a copy no transient scope owned at entry; a
+            // scope ended in this body already freed a scoped copy.
             let block = func.block_mut(tail).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(ok),
+                target: crate::mir::CallTarget::from_name("rt_object_release_ok"),
+                args: vec![c.unscoped],
+            });
+            block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+            block.instructions.push(MirInst::BinOp {
+                dest: unscoped,
+                op: BinOp::Eq,
+                left: ok,
+                right: one,
+            });
+            block.terminator = Terminator::Branch {
+                cond: unscoped,
+                then_block: owned_block,
+                else_block: next,
+            };
+            let block = func.block_mut(owned_block).unwrap();
             block.instructions.push(MirInst::BinOp {
                 dest: distinct,
                 op: BinOp::NotEq,
@@ -2542,7 +2573,32 @@ impl<'a> MirLowerer<'a> {
     /// Transition from Lowering to Idle - explicit state transition
     pub(super) fn end_function(&mut self) -> MirLowerResult<MirFunction> {
         match std::mem::replace(&mut self.state, LowererState::Idle) {
-            LowererState::Lowering { func, .. } => Ok(func),
+            LowererState::Lowering { mut func, .. } => {
+                if !self.object_token_addresses.is_empty() {
+                    // LocalAddr uses the combined [implicit slots, params, locals]
+                    // space. Keep the implicit prefix unchanged as slots are added.
+                    let implicit = crate::codegen::shared::implicit_local_param_slots(&func);
+                    let mut slots = HashMap::new();
+                    for (owner, addresses) in std::mem::take(&mut self.object_token_addresses) {
+                        let slot = implicit + func.params.len() + func.locals.len();
+                        func.locals.push(MirLocal {
+                            name: format!("$obj_unscoped_{owner}"),
+                            ty: TypeId::I64,
+                            kind: LocalKind::Local,
+                            is_ghost: false,
+                        });
+                        slots.extend(addresses.into_iter().map(|addr| (addr, slot)));
+                    }
+                    for inst in func.blocks.iter_mut().flat_map(|block| &mut block.instructions) {
+                        if let MirInst::LocalAddr { dest, local_index } = inst {
+                            if let Some(&slot) = slots.get(dest) {
+                                *local_index = slot;
+                            }
+                        }
+                    }
+                }
+                Ok(func)
+            }
             LowererState::Idle => Err(MirLowerError::InvalidState {
                 expected: "Lowering".to_string(),
                 found: "Idle".to_string(),
@@ -3897,6 +3953,7 @@ impl<'a> MirLowerer<'a> {
             HashSet::new()
         };
         self.struct_release_ready.clear();
+        self.object_token_addresses.clear();
         self.closure_owned_results.clear();
         self.struct_return_releases =
             super::returned_struct_free::compute_struct_return_releases(
@@ -4035,10 +4092,12 @@ impl<'a> MirLowerer<'a> {
                             .or_default()
                             .push((i, callee, pos, false));
                     }
+                    let unscoped = self.emit_object_unscoped_answer(copy)?;
                     freed_param_copies.push(ParamCopyFree {
                         param: i,
                         incoming,
                         copy,
+                        unscoped,
                         ty: param.ty,
                         inner,
                     });

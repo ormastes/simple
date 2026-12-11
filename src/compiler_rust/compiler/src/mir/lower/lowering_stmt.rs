@@ -79,9 +79,6 @@ fn if_merge_local_ty(then_block: &[HirStmt], else_block: Option<&Vec<HirStmt>>) 
     let else_ty = else_block.and_then(|stmts| if_merge_tail_value_ty(stmts, 0));
     let merged = match (then_ty, else_ty) {
         (Some(a), Some(b)) if a == b => Some(a),
-        // Mixed f32/f64 arms (e.g. an f32 enum payload binding beside an
-        // unsuffixed float literal, which defaults to f64): widen to f64.
-        (Some(TypeId::F32), Some(TypeId::F64)) | (Some(TypeId::F64), Some(TypeId::F32)) => Some(TypeId::F64),
         // One float arm + one plain integer arm (`1.5` vs the literal `2` in an
         // f64 fn): merge as the float; the integer arm is converted at its store.
         (Some(a), Some(b)) if is_float(a) && if_merge_is_int(b) => Some(a),
@@ -791,6 +788,14 @@ impl<'a> MirLowerer<'a> {
                             ty: effective_declared_ty,
                         });
                     })?;
+                    if self.struct_release_ready.contains(&local_idx)
+                        || self
+                            .block_release_ready
+                            .get(&local_idx)
+                            .is_some_and(|&ty| self.is_struct_object_type(ty))
+                    {
+                        self.record_object_unscoped(local_idx, vreg)?;
+                    }
                     self.record_len_local_source(*local_index, Some(val));
                     self.record_array_capacity_local_source(*local_index, Some(val));
                 } else {
@@ -3447,54 +3452,169 @@ impl<'a> MirLowerer<'a> {
         Ok(())
     }
 
-    fn emit_array_release_of_local(&mut self, local_index: usize, ty: TypeId) -> MirLowerResult<()> {
-        let is_object = self
-            .type_registry
-            .is_some_and(|tr| matches!(tr.get(ty), Some(HirType::Struct { .. })));
-        if is_object {
-            // A struct/class literal is an `rt_alloc` block tagged with bit
-            // 0 (`compile_struct_init`, vtable header included); field access
-            // masks `!0x7`. Load the slot as a raw word, untag, `rt_free`.
-            // Todo 611 (heap fields): first the field values the literal
-            // created (`block_release_owned`), read while the block is live.
-            if let Some(owned) = self.block_release_owned.get(&local_index).cloned() {
-                let root = HirExpr {
-                    kind: HirExprKind::Local(local_index),
-                    ty,
-                };
-                self.emit_owned_field_releases(&root, &owned)?;
-            }
-            return self.with_func(|func, current_block| {
-                let addr = func.new_vreg();
-                let value = func.new_vreg();
-                let mask = func.new_vreg();
-                let base = func.new_vreg();
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::LocalAddr {
-                    dest: addr,
-                    local_index,
-                });
-                block.instructions.push(MirInst::Load {
-                    dest: value,
-                    addr,
-                    ty: TypeId::I64,
-                });
-                block.instructions.push(MirInst::ConstInt {
-                    dest: mask,
-                    value: !0x7i64,
-                });
-                block.instructions.push(MirInst::BinOp {
-                    dest: base,
-                    op: BinOp::BitAnd,
-                    left: value,
-                    right: mask,
-                });
-                block.instructions.push(MirInst::Call {
-                    dest: None,
-                    target: CallTarget::from_name("rt_free"),
-                    args: vec![base],
-                });
+    /// A struct/class type, whose values are `rt_alloc` blocks the
+    /// block-end release frees with `rt_free`.
+    fn is_struct_object_type(&self, ty: TypeId) -> bool {
+        self.type_registry
+            .is_some_and(|tr| matches!(tr.get(ty), Some(HirType::Struct { .. })))
+    }
+
+    /// Todo 1149: right after a `Let` stored the fresh object `value` that a
+    /// block-end release will free, ask whether a transient scope or session
+    /// owns it (`rt_object_unscoped`) into the local's `$obj_unscoped_<l>`
+    /// companion, zeroed at function entry. A scope ended between creation
+    /// and release (even through a wrapper fn, which no analysis sees) has
+    /// already freed a scoped object, and a release-time check cannot tell
+    /// that address from a reused one. Same shape as `rt_closure_unscoped`
+    /// (todo 1124) and `rt_string_unscoped` (todo 1125).
+    fn record_object_unscoped(&mut self, local_index: usize, value: VReg) -> MirLowerResult<()> {
+        if !self.object_token_addresses.contains_key(&local_index) {
+            let addr = self.with_func(|func, _| {
+                let (zero, addr) = (func.new_vreg(), func.new_vreg());
+                let entry = func.entry_block;
+                func.block_mut(entry).unwrap().instructions.splice(
+                    0..0,
+                    [
+                        MirInst::ConstInt { dest: zero, value: 0 },
+                        MirInst::LocalAddr { dest: addr, local_index: 0 },
+                        MirInst::Store { addr, value: zero, ty: TypeId::I64 },
+                    ],
+                );
+                addr
+            })?;
+            self.object_token_addresses.entry(local_index).or_default().push(addr);
+        }
+        let flag = self.emit_object_unscoped_answer(value)?;
+        let addr = self.with_func(|func, current_block| {
+            let addr = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr { dest: addr, local_index: 0 });
+            block.instructions.push(MirInst::Store { addr, value: flag, ty: TypeId::I64 });
+            addr
+        })?;
+        self.object_token_addresses.entry(local_index).or_default().push(addr);
+        Ok(())
+    }
+
+    /// Todo 1149: `rt_object_unscoped(value)`, asked right after `value` (a
+    /// fresh object the compiler will release) was made.
+    pub(super) fn emit_object_unscoped_answer(&mut self, value: VReg) -> MirLowerResult<VReg> {
+        self.with_func(|func, current_block| {
+            let flag = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                dest: Some(flag),
+                target: CallTarget::from_name("rt_object_unscoped"),
+                args: vec![value],
             });
+            flag
+        })
+    }
+
+    /// Todo 1149: lower `release` (the whole release of `local_index`,
+    /// including field reads) when its creation token permits release in
+    /// the current scope. The entry token of zero skips uninitialized locals.
+    fn emit_if_object_unscoped(
+        &mut self,
+        local_index: usize,
+        release: impl FnOnce(&mut Self) -> MirLowerResult<()>,
+    ) -> MirLowerResult<()> {
+        if !self.object_token_addresses.contains_key(&local_index) {
+            return Ok(());
+        }
+        let (release_block, join, addr) = self.with_func(|func, current_block| {
+            let (addr, flag, ok) = (func.new_vreg(), func.new_vreg(), func.new_vreg());
+            let (one, unscoped) = (func.new_vreg(), func.new_vreg());
+            let release_block = func.new_block();
+            let join = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index: 0,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: flag,
+                addr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(ok),
+                target: CallTarget::from_name("rt_object_release_ok"),
+                args: vec![flag],
+            });
+            block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+            block.instructions.push(MirInst::BinOp {
+                dest: unscoped,
+                op: BinOp::Eq,
+                left: ok,
+                right: one,
+            });
+            block.terminator = Terminator::Branch {
+                cond: unscoped,
+                then_block: release_block,
+                else_block: join,
+            };
+            (release_block, join, addr)
+        })?;
+        self.object_token_addresses.entry(local_index).or_default().push(addr);
+        self.set_current_block(release_block)?;
+        release(self)?;
+        self.finalize_block_jump(join)?;
+        self.set_current_block(join)
+    }
+
+    /// The block-end release of a struct/class local (todo 611 heap fields
+    /// first), lowered behind [`Self::emit_if_object_unscoped`].
+    fn emit_object_release_of_local(&mut self, local_index: usize, ty: TypeId) -> MirLowerResult<()> {
+        // A struct/class literal is an `rt_alloc` block tagged with bit
+        // 0 (`compile_struct_init`, vtable header included); field access
+        // masks `!0x7`. Load the slot as a raw word, untag, `rt_free`.
+        // Todo 611 (heap fields): first the field values the literal
+        // created (`block_release_owned`), read while the block is live.
+        if let Some(owned) = self.block_release_owned.get(&local_index).cloned() {
+            let root = HirExpr {
+                kind: HirExprKind::Local(local_index),
+                ty,
+            };
+            self.emit_owned_field_releases(&root, &owned)?;
+        }
+        self.with_func(|func, current_block| {
+            let addr = func.new_vreg();
+            let value = func.new_vreg();
+            let mask = func.new_vreg();
+            let base = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: value,
+                addr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::ConstInt {
+                dest: mask,
+                value: !0x7i64,
+            });
+            block.instructions.push(MirInst::BinOp {
+                dest: base,
+                op: BinOp::BitAnd,
+                left: value,
+                right: mask,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_free"),
+                args: vec![base],
+            });
+        })
+    }
+
+    fn emit_array_release_of_local(&mut self, local_index: usize, ty: TypeId) -> MirLowerResult<()> {
+        if self.is_struct_object_type(ty) {
+            // Guard the field reads with the object's creation token.
+            return self
+                .emit_if_object_unscoped(local_index, |this| this.emit_object_release_of_local(local_index, ty));
         }
         self.with_func(|func, current_block| {
             let addr = func.new_vreg();
@@ -4413,7 +4533,16 @@ impl<'a> MirLowerer<'a> {
         self.set_current_block(join)
     }
 
+    /// Returned-struct release (b) of a local, guarded by its creation
+    /// token (todo 1149): every shape below reads the block (fields,
+    /// array elements, payload) before freeing it.
     fn emit_struct_release_of_local(&mut self, local_index: usize) -> MirLowerResult<()> {
+        self.emit_if_object_unscoped(local_index, |this| {
+            this.emit_struct_release_of_local_unguarded(local_index)
+        })
+    }
+
+    fn emit_struct_release_of_local_unguarded(&mut self, local_index: usize) -> MirLowerResult<()> {
         // A literal local is released only once every planned lend of it has
         // lowered as the plain call the proof assumed (a lend not lowered yet,
         // e.g. after an early `return`, keeps the block).
@@ -4936,10 +5065,7 @@ fn if_merge_int_arm_to_float(
     merge_ty: TypeId,
 ) -> VReg {
     match arm_ty {
-        Some(ty)
-            if (matches!(merge_ty, TypeId::F32 | TypeId::F64) && if_merge_is_int(ty))
-                || (merge_ty == TypeId::F64 && ty == TypeId::F32) =>
-        {
+        Some(ty) if matches!(merge_ty, TypeId::F32 | TypeId::F64) && if_merge_is_int(ty) => {
             let dest = func.new_vreg();
             func.block_mut(block).unwrap().instructions.push(MirInst::Cast {
                 dest,

@@ -1,0 +1,184 @@
+//! Todo 1149. Verify block-local values and the lifetime of creation tokens.
+
+use std::collections::HashSet;
+use std::fs;
+use std::sync::Mutex;
+
+use simple_compiler::codegen::JitCompiler;
+use simple_compiler::{hir, interpreter, mir};
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn compile(src: &str, jit_lane: bool, instrument: impl FnOnce(&mut mir::MirModule)) -> Result<JitCompiler, String> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let main_path = dir.path().join("main.spl");
+    fs::write(&main_path, src).unwrap();
+    interpreter::clear_module_cache();
+    interpreter::clear_interpreter_state();
+    let module = simple_compiler::pipeline::module_loader::load_module_with_imports(&main_path, &mut HashSet::new())
+        .map_err(|e| e.to_string())?;
+    let hir_module = hir::lower(&module).map_err(|e| e.to_string())?;
+    let mut mir_module = if jit_lane {
+        mir::lower_to_mir_jit(&hir_module)
+    } else {
+        mir::lower_to_mir(&hir_module)
+    }
+    .map_err(|e| e.to_string())?;
+    instrument(&mut mir_module);
+    let mut jit = JitCompiler::new_static().map_err(|e| e.to_string())?;
+    jit.compile_module(&mir_module).map_err(|e| e.to_string())?;
+    Ok(jit)
+}
+
+#[test]
+fn block_local_objects_and_release_tokens_follow_the_live_scope() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_identity_v1() -> i64
+extern fn rt_transient_array_scope_end() -> bool
+extern fn rt_object_release_ok(token: i64) -> i64
+
+class Sample:
+    value: i64
+    weight: i64
+
+fn score(i: i64) -> i64:
+    val sample = Sample(value: i, weight: 1)
+    sample.value + sample.weight
+
+fn close_scope() -> bool:
+    rt_transient_array_scope_end()
+
+fn main() -> i64:
+    if not rt_transient_array_scope_begin():
+        return -1
+    val token = 0 - rt_transient_array_scope_identity_v1()
+    val live = rt_object_release_ok(token)
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < 256:
+        total = total + score(i)
+        i = i + 1
+    if not close_scope():
+        return -2
+    if not rt_transient_array_scope_begin():
+        return -3
+    val retired = rt_object_release_ok(token)
+    if not close_scope():
+        return -4
+    if live != 1 or retired != 0:
+        return -5
+    total
+"#;
+    for jit_lane in [true, false] {
+        let jit = compile(source, jit_lane, |_| {}).unwrap();
+        assert_eq!(
+            unsafe { jit.call_i64_void("main") }.unwrap(),
+            32896,
+            "jit_lane={jit_lane}"
+        );
+    }
+}
+
+/// Linux exposes current process RSS. Sample after JIT compilation and before
+/// scope end so bulk cleanup cannot hide retention inside the allocation loop.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_scope_reclaims_completed_block_locals() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"class Sample:
+    value: i64
+    weight: i64
+
+fn score(i: i64) -> i64:
+    val sample = Sample(value: i, weight: 1)
+    sample.value + sample.weight
+
+fn main() -> i64:
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < 1000000:
+        total = total + score(i)
+        i = i + 1
+    if total != 500000500000:
+        return 1
+    0
+"#;
+    let jit = compile(source, true, |_| {}).unwrap();
+    assert!(simple_runtime::value::rt_transient_array_scope_begin());
+    let before = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    let checksum = unsafe { jit.call_i64_void("main") };
+    let after = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    assert!(simple_runtime::value::rt_transient_array_scope_end());
+    assert_eq!(checksum.unwrap(), 0);
+    assert!(before > 0 && after > 0);
+    // Deferring one million objects to scope end retained about 96 MiB.
+    assert!(after - before < 32 * 1024, "RSS grew from {before} to {after} KiB");
+}
+
+/// Observe the compiler-generated release branch without accessing expired
+/// storage. The test supplies the token and uses a scope pause as its marker.
+/// The object belongs to the live scope and is reclaimed when the test ends it.
+#[test]
+fn generated_release_branch_skips_a_retired_token() {
+    let _guard = SERIAL.lock().unwrap();
+    assert!(simple_runtime::value::rt_transient_array_scope_begin());
+    let retired = -simple_runtime::value::rt_transient_array_scope_identity_v1();
+    assert!(simple_runtime::value::rt_transient_array_scope_end());
+
+    let source = r#"struct Sample:
+    value: i64
+    weight: i64
+
+fn make_sample(i: i64) -> Sample:
+    Sample(value: i, weight: 1)
+
+fn main() -> i64:
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < 1:
+        val sample = make_sample(i)
+        total = total + sample.value + sample.weight
+        i = i + 1
+    total
+"#;
+
+    for jit_lane in [true, false] {
+        for (token, expected_state) in [(retired, 1), (1, 2)] {
+            let jit = compile(source, jit_lane, |module| {
+                let f = module.functions.iter_mut().find(|f| f.name == "main").unwrap();
+                let mut recorded = 0;
+                let mut releases = 0;
+                for inst in f.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
+                    match inst {
+                        mir::MirInst::Call {
+                            target,
+                            dest: Some(dest),
+                            ..
+                        } if target.name() == "rt_object_unscoped" => {
+                            *inst = mir::MirInst::ConstInt {
+                                dest: *dest,
+                                value: token,
+                            };
+                            recorded += 1;
+                        }
+                        mir::MirInst::Call { target, args, .. } if target.name() == "rt_free" => {
+                            *target = mir::CallTarget::from_name("rt_transient_array_scope_pause");
+                            args.clear();
+                            releases += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!((recorded, releases), (1, 1), "jit_lane={jit_lane}");
+            })
+            .unwrap();
+            assert!(simple_runtime::value::rt_transient_array_scope_begin());
+            let checksum = unsafe { jit.call_i64_void("main") };
+            let state = simple_runtime::value::rt_transient_array_scope_state_v1();
+            assert!(simple_runtime::value::rt_transient_array_scope_end());
+            assert_eq!(checksum.unwrap(), 1);
+            assert_eq!(state, expected_state, "jit_lane={jit_lane} token={token}");
+        }
+    }
+}

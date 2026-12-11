@@ -443,6 +443,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // Unlike rt_array_free, this RETURNS i64 (1 = reclaimed, 0 = refused).
     RuntimeFuncSpec::new("rt_string_free", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_unscoped", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_object_unscoped", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_object_release_ok", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_release_fresh", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_byte_array_new", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_byte_array_new_len", &[I64], &[I64]),

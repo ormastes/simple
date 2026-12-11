@@ -30,6 +30,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../runtime/runtime_alloc_observer.c");
     println!("cargo:rerun-if-changed=../../runtime/runtime_alloc_observer.h");
     println!("cargo:rerun-if-changed=../../runtime/runtime_memory.c");
+    println!("cargo:rerun-if-changed=../../runtime/runtime_object_scope_private.h");
     println!("cargo:rerun-if-changed=../../runtime/runtime_backend_plugin.c");
     println!("cargo:rerun-if-changed=../../runtime/runtime_process_owned.c");
     println!("cargo:rerun-if-changed=../../runtime/runtime_process_tree.c");

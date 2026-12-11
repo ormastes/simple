@@ -800,3 +800,152 @@ fn keeps_module_init_array_local() {
         .count();
     assert_eq!(frees, 0);
 }
+
+// ---- todo 1149: ownership decided at creation ---------------------------------
+
+/// Blocks reachable from the then-edge of a `Branch` on the
+/// `rt_object_unscoped` answer (loaded from its `$obj_unscoped_*` companion),
+/// stopping at that branch's join. Every released object block must be in it:
+/// a transient scope ended between creation and release already freed the
+/// block, so an unguarded `rt_free` is a double free.
+fn guarded_blocks(f: &crate::mir::MirFunction) -> std::collections::HashSet<crate::mir::BlockId> {
+    use crate::mir::Terminator;
+    use std::collections::{HashMap, HashSet};
+    let nparams = crate::codegen::shared::implicit_local_param_slots(f) + f.params.len();
+    let companion = |l: usize| l >= nparams && f.locals[l - nparams].name.starts_with("$obj_unscoped_");
+    let mut addr_local: HashMap<crate::mir::VReg, usize> = HashMap::new();
+    let mut loaded: HashMap<crate::mir::VReg, usize> = HashMap::new();
+    let mut eq_of: HashMap<crate::mir::VReg, crate::mir::VReg> = HashMap::new();
+    for inst in f.blocks.iter().flat_map(|b| &b.instructions) {
+        match inst {
+            MirInst::LocalAddr { dest, local_index } => {
+                addr_local.insert(*dest, *local_index);
+            }
+            MirInst::Load { dest, addr, .. } => {
+                if let Some(&l) = addr_local.get(addr) {
+                    loaded.insert(*dest, l);
+                }
+            }
+            MirInst::BinOp { dest, left, .. } => {
+                eq_of.insert(*dest, *left);
+            }
+            // The guard compares `rt_object_release_ok(token)`, not the token.
+            MirInst::Call {
+                dest: Some(dest),
+                target,
+                args,
+            } if target.name() == "rt_object_release_ok" => {
+                if let Some(&l) = args.first().and_then(|a| loaded.get(a)) {
+                    loaded.insert(*dest, l);
+                }
+            }
+            _ => {}
+        }
+    }
+    let by_id: HashMap<_, _> = f.blocks.iter().map(|b| (b.id, b)).collect();
+    let mut out = HashSet::new();
+    for b in &f.blocks {
+        let Terminator::Branch {
+            cond,
+            then_block,
+            else_block,
+        } = &b.terminator
+        else {
+            continue;
+        };
+        let is_guard = eq_of
+            .get(cond)
+            .and_then(|v| loaded.get(v))
+            .is_some_and(|&l| companion(l));
+        if !is_guard {
+            continue;
+        }
+        let mut stack = vec![*then_block];
+        while let Some(id) = stack.pop() {
+            if id == *else_block || !out.insert(id) {
+                continue;
+            }
+            if let Some(blk) = by_id.get(&id) {
+                match &blk.terminator {
+                    Terminator::Jump(t) => stack.push(*t),
+                    Terminator::Branch {
+                        then_block, else_block, ..
+                    } => {
+                        stack.push(*then_block);
+                        stack.push(*else_block);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+#[track_caller]
+fn assert_frees_guarded(mir: &MirModule, function: &str, want_frees: usize) {
+    let f = mir.functions.iter().find(|f| f.name == function).expect("function");
+    let queries = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target.name() == "rt_object_unscoped"))
+        .count();
+    // Two released locals: `keep` (a fresh `[Pt]` array literal) and the object.
+    assert_eq!(
+        queries, 2,
+        "ownership asked once per released local, right after its Let:\n{:#?}",
+        f.blocks
+    );
+    let guarded = guarded_blocks(f);
+    let mut frees = 0;
+    for b in &f.blocks {
+        for i in &b.instructions {
+            if matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_free")) {
+                frees += 1;
+                assert!(
+                    guarded.contains(&b.id),
+                    "rt_free in {:?} is not behind the unscoped guard",
+                    b.id
+                );
+            }
+        }
+    }
+    assert_eq!(frees, want_frees, "{:#?}", f.blocks);
+}
+
+#[test]
+fn block_end_object_release_is_guarded_by_creation_ownership() {
+    let src = loop_fn("        val p = Pt(x: i, y: 1)\n        acc = acc + p.x + p.y\n");
+    assert_frees_guarded(&lower(&src, true), "f", 1);
+}
+
+#[test]
+fn returned_struct_release_is_guarded_by_creation_ownership() {
+    // Interpreter lane: the returned-struct release (b) of a fresh call.
+    let src = loop_fn("        val v = mk_v(i)\n        acc = acc + v.a + v.b\n");
+    assert_frees_guarded(&lower(&src, false), "f", 1);
+}
+
+#[test]
+fn object_token_slots_follow_lambda_parameter_slots() {
+    let body = loop_fn("        val p = Pt(x: i, y: 1)\n        val add = \\v: v + 1\n        acc = acc + p.x + add(i)\n");
+    let module = lower(&body, true);
+    let f = module.functions.iter().find(|f| f.name == "f").unwrap();
+    let first_local = crate::codegen::shared::implicit_local_param_slots(f) + f.params.len();
+    let tokens: Vec<_> = f.locals.iter().enumerate()
+        .filter(|(_, slot)| slot.name.starts_with("$obj_unscoped_"))
+        .map(|(i, _)| first_local + i)
+        .collect();
+    let params: Vec<_> = f.blocks.iter().flat_map(|b| &b.instructions)
+        .filter_map(|inst| match inst {
+            MirInst::ClosureCreate { lambda_params, .. } => Some(lambda_params),
+            _ => None,
+        })
+        .flatten()
+        .map(|p| p.local_index)
+        .collect();
+    assert!(!tokens.is_empty());
+    let last_param = params.into_iter().max().expect("lambda parameter");
+    assert!(tokens.into_iter().all(|slot| slot > last_param));
+}

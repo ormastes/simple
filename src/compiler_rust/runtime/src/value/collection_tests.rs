@@ -5185,3 +5185,42 @@ fn rt_any_to_int_opt_text_is_option_and_numbers_convert() {
     assert_eq!(super::rt_any_to_int_opt(RuntimeValue::from_float(5.9)), RuntimeValue::from_int(5));
     assert_eq!(super::rt_any_to_int_opt(RuntimeValue::from_int(-7)), RuntimeValue::from_int(-7));
 }
+
+#[test]
+fn object_unscoped_answers_the_creation_owner() {
+    // The release decision follows the specific scope that created the value.
+    extern "C" {
+        fn rt_alloc(size: i64) -> *mut u8;
+        fn rt_free(ptr: *mut u8);
+    }
+    let raw = |p: *mut u8| RuntimeValue((p as u64) | 1);
+    let free_block = unsafe { rt_alloc(16) };
+    assert_eq!(super::rt_object_unscoped(raw(free_block)), 1);
+    assert!(super::rt_transient_array_scope_begin());
+    let scoped_block = unsafe { rt_alloc(16) };
+    let scoped_array = super::rt_array_new(1);
+    let token = -super::rt_transient_array_scope_identity_v1();
+    assert!(token < 0);
+    assert_eq!(super::rt_object_unscoped(raw(scoped_block)), token);
+    assert_eq!(super::rt_object_unscoped(scoped_array), token);
+    assert_eq!(super::rt_object_release_ok(token), 1);
+    // Made before the scope began: still unowned while it is live.
+    assert_eq!(super::rt_object_unscoped(raw(free_block)), 1);
+    assert!(super::rt_transient_array_scope_pause());
+    let paused_block = unsafe { rt_alloc(16) };
+    assert_eq!(super::rt_object_unscoped(raw(paused_block)), 1);
+    assert_eq!(super::rt_object_release_ok(token), 1);
+    assert!(super::rt_transient_array_scope_end());
+    assert_eq!(super::rt_object_release_ok(token), 0);
+    assert!(super::rt_transient_array_scope_begin());
+    assert_eq!(super::rt_object_release_ok(token), 0);
+    assert!(super::rt_transient_array_scope_end());
+    assert_eq!(super::rt_object_release_ok(1), 1);
+    assert_eq!(super::rt_object_release_ok(0), 0);
+    assert_eq!(super::rt_object_unscoped(RuntimeValue::from_int(3)), 0);
+    assert_eq!(super::rt_object_unscoped(RuntimeValue::NIL), 0);
+    unsafe {
+        rt_free(paused_block);
+        rt_free(free_block);
+    }
+}

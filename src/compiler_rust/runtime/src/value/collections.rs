@@ -3828,6 +3828,10 @@ pub extern "C" fn rt_array_reserve(array: RuntimeValue, additional: i64) -> bool
 /// frontend values. Each parser thread owns at most one scope.
 extern "C" {
     fn rt_transient_raw_scope_begin() -> i32;
+    /// Todo 1149: 1 = the live transient scope reclaims the raw block, 0 = a
+    /// registered block no scope owns, -1 = not a registered raw block.
+    fn spl_raw_block_scope_owner_v1(ptr: usize) -> i32;
+    fn spl_object_release_ok_v1(token: i64, live_scope_id: i64) -> i64;
     fn rt_transient_raw_scope_pause() -> i32;
     fn rt_transient_raw_scope_end() -> i32;
     fn rt_transient_raw_words(value: i64, words: *mut *const usize, canonical_ptr: *mut usize) -> i64;
@@ -5004,6 +5008,49 @@ pub extern "C" fn rt_string_unscoped(value: RuntimeValue) -> i64 {
     let is_string = get_typed_ptr::<RuntimeString>(value, HeapObjectType::String).is_some();
     i64::from(is_string && !transient_or_session_heap_live())
 }
+
+/// Todo 1149: the release token of the object a local's `Let` just stored
+/// (a raw struct block, or a heap array/enum/dict holding struct blocks),
+/// taken right after it was made: 1 = no transient scope or session owns it;
+/// `-id` = the live transient scope `id` owns it; 0 = a session owns it (or
+/// not a heap value). The compiler releases the object only when
+/// [`rt_object_release_ok`] accepts the token: a scope end (even one reached
+/// through a wrapper fn) between creation and release already freed a scoped
+/// object and its address may be reused, which a release-time liveness check
+/// cannot tell apart -- but scope ids are never reused, so "the owning scope
+/// is still the live one" can. A raw block answers from its registry entry
+/// (a paused scope's block is unowned); a heap container from its own scope
+/// and session membership. Twin of C's rt_object_unscoped (runtime_native.c).
+#[no_mangle]
+pub extern "C" fn rt_object_unscoped(value: RuntimeValue) -> i64 {
+    use super::tags::{TAG_HEAP, TAG_MASK};
+    if value.0 & TAG_MASK != TAG_HEAP {
+        return 0;
+    }
+    // No scope or session live: nothing can own the object (a raw scope is
+    // only ever opened with the transient heap scope). The common case.
+    if !transient_or_session_heap_live() {
+        return 1;
+    }
+    let scope_token = || -rt_transient_array_scope_identity_v1();
+    match unsafe { spl_raw_block_scope_owner_v1((value.0 & !TAG_MASK) as usize) } {
+        1 => scope_token(),
+        0 => 1,
+        _ if rc_graph_scope_owns(value) => scope_token(),
+        _ => i64::from(!session_heap_owns(value)),
+    }
+}
+
+/// Todo 1149: 1 when an object whose creation answered `token`
+/// ([`rt_object_unscoped`]) may be released now: it was unowned, or the scope
+/// that owned it is still this thread's live scope (its end has not freed
+/// it; `rt_free` unregisters it). Twin of C's rt_object_release_ok.
+#[no_mangle]
+pub extern "C" fn rt_object_release_ok(token: i64) -> i64 {
+    let live_scope_id = if token < 0 { rt_transient_array_scope_identity_v1() } else { 0 };
+    unsafe { spl_object_release_ok_v1(token, live_scope_id) }
+}
+
 
 /// Todo 1125: the compiler's release of a string it proved dead; frees only
 /// when `unscoped` is the `rt_string_unscoped` answer 1 taken at the

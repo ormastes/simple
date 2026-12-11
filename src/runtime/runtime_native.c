@@ -45,6 +45,7 @@ const volatile int rt_alloc_observer_native_owner_v1 = 1;
 #endif
 #include "rt_sve_vl.h"
 #include "runtime_memory_guard.h"
+#include "runtime_object_scope_private.h"
 #include "rt_ptrmap.h"
 #include "runtime_bounds_panic_private.h"
 #include "runtime_env_owned.h"
@@ -15305,6 +15306,58 @@ int64_t rt_closure_unscoped(int64_t closure_value) {
     RtCoreClosure* closure = rt_core_as_closure(closure_value);
     return closure && closure->transient_scope_id == 0 ? 1 : 0;
 }
+
+/* Todo 1149: the release token of the object a local's `Let` just stored (a
+ * raw struct block, or a heap array/enum/dict holding struct blocks), taken
+ * right after it was made: 1 = no transient scope or session owns it; -id =
+ * the live transient scope `id` owns it; 0 = a session owns it (or not a heap
+ * value). The compiler releases it only when rt_object_release_ok accepts the
+ * token: a scope end between creation and release already freed a scoped
+ * object and its address may be reused, but scope ids are never reused. A
+ * raw block answers from the transient owner table (a paused scope's block is
+ * unowned) or the persistent registry; a container from its
+ * transient_scope_id. Twin of Rust's rt_object_unscoped. */
+static int64_t rt_core_object_scope_token(void) {
+    return rt_core_transient_array_scope_active ? -(int64_t)rt_core_transient_array_scope_id : 0;
+}
+
+static int64_t rt_core_object_container_token(uint32_t scope_id) {
+    if (scope_id == 0) return 1;
+    return rt_core_transient_array_scope_active && scope_id == rt_core_transient_array_scope_id
+               ? rt_core_object_scope_token()
+               : 0;
+}
+
+int64_t rt_object_unscoped(int64_t value) {
+    if (!rt_core_is_heap(value)) return 0;
+    /* No scope or session live: nothing can own it (the common case). */
+    if (!rt_core_transient_array_scope_active && !rt_core_session_heap_live_id) return 1;
+    void* ptr = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    int8_t owned = 0;
+    if (rt_transient_raw_owner_query(ptr, NULL, &owned)) return owned ? rt_core_object_scope_token() : 1;
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    uint64_t stored = 0;
+    if (spl_persistent_raw_stored_v1((uintptr_t)ptr, &stored)) return 1;
+#else
+    size_t stored = 0;
+    if (rt_persistent_raw_lookup_stored(ptr, &stored)) return 1;
+#endif
+    RtCoreArray* array = rt_core_as_registered_array(value);
+    if (array) return rt_core_object_container_token(array->transient_scope_id);
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (e) return rt_core_object_container_token(e->transient_scope_id);
+    RtCoreDict* d = rt_core_as_dict(value);
+    if (d) return rt_core_object_container_token(d->transient_scope_id);
+    return 1; /* untracked by any scope or session (as Rust answers) */
+}
+
+/* Todo 1149: 1 when an object whose creation answered `token` may be
+ * released now: it was unowned, or its owning scope is still this thread's
+ * live scope. Twin of Rust's rt_object_release_ok. */
+int64_t rt_object_release_ok(int64_t token) {
+    return spl_object_release_allowed(token, token < 0 ? rt_transient_array_scope_identity_v1() : 0);
+}
+
 
 /* Todo 1124: free a closure the compiler proved dead (created and only
  * called in one block) whose creation rt_closure_unscoped answered 1.

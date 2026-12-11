@@ -779,6 +779,9 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             // dead, and its creation-time ownership answer.
             | "rt_string_unscoped"
             | "rt_string_release_fresh"
+            // Todo 1149: creation-time ownership answer of a released object local.
+            | "rt_object_unscoped"
+            | "rt_object_release_ok"
             | "rt_print_str"
             | "rt_println_str"
             | "rt_eprint_str"
