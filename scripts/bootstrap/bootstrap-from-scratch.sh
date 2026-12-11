@@ -4848,6 +4848,7 @@ echo "  mode:     admitted Phase 2 → managed Phase 3 and Phase 4"
 
   # Capture the complete source authority before either staged compiler runs.
   # The manifest is emitted only after an identical post-Stage-3 snapshot.
+  stage3_published_verified=0
   stage3_provenance_dir="${output_dir}/stage3/${PLATFORM}"
   stage3_provenance_manifest="${stage3_provenance_dir}/provenance.env"
   stage3_source_before="${stage3_provenance_dir}/source-inputs-before.txt"
@@ -5491,6 +5492,14 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     0|1) stage3_frontend_cache=${bootstrap_caller_frontend_cache} ;;
     *) echo "error: SIMPLE_FRONTEND_CACHE must be unset, 0 or 1" >&2; exit 1 ;;
   esac
+  BSTAGE3_FOCUSED_WHOLE_PROGRAM=${stage3_bootstrap_flag:-0}
+  BSTAGE3_FOCUSED_LIB_UNITS_ACTIVATE=${SIMPLE_LIB_UNITS_ACTIVATE:-0}
+  BSTAGE3_FOCUSED_FILE_WORKERS=$stage3_file_workers
+  BSTAGE3_FOCUSED_PROGRESS=0
+  [ -z "$build_progress_events" ] || BSTAGE3_FOCUSED_PROGRESS=1
+  BSTAGE3_FOCUSED_SOURCE_ROOTS="$k1_composition_source_root:$cuda_source_root${bootstrap_slim_source_args:+:$slim_composition_source_root}:src/compiler:src/app:src/lib"
+  BSTAGE3_FOCUSED_SLIM_SOURCE=0
+  [ -z "$bootstrap_slim_source_args" ] || BSTAGE3_FOCUSED_SLIM_SOURCE=1
   stage3_build_args_sha256=$(
     bootstrap_stage3_args_sha256 \
       "RUST_LOG=${stage_build_rust_log}" \
@@ -5553,7 +5562,10 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       --runtime-path "${stage_runtime_absolute}" \
       --entry src/app/cli/main.spl -o "${stage3_bin}"
   )
-  rm -f "${stage2_bin}" "${stage3_bin}"
+  # The Stage 3 output directory is shared by the final compiler and its DSOs.
+  bootstrap_stage3_prepare_unit_output "$stage3_bin" "$stage3_provenance_dir" "$attempt_archive" "${SIMPLE_LIB_UNITS_ACTIVATE:-0}" || exit 1
+  bootstrap_cache_archive_prior "$stage3_bin" "$attempt_archive" || exit 1
+  rm -f "${stage2_bin}"
   bootstrap_stage3_directory_snapshot \
     "${stage3_provenance_dir}/runtime-before-stage2.txt" \
     "${stage_runtime_absolute}" || exit 1
@@ -6769,6 +6781,9 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     --entry src/app/cli/main.spl \
     -o "${stage3_bin}"
   stage3_status=$?
+  # The command owner resolves the effective share immediately before it
+  # transcribes and launches this worker. Keep that decision across later probes.
+  BSTAGE3_FOCUSED_SHARD_BUDGET=${bootstrap_stage3_run_shard_budget:-}
   set -e
   if [ "${stage2_status}" -eq 0 ]; then
     bootstrap_stage3_directory_snapshot \
@@ -6964,7 +6979,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     BSTAGE3_STAGE3_LOG="$(absolute_path "${log_dir}/stage3-native-build.log")"
     BSTAGE3_STAGE2_ARGS_SHA256="${stage2_build_args_sha256}"
     BSTAGE3_STAGE3_ARGS_SHA256="${stage3_build_args_sha256}"
-    BSTAGE3_INVOCATION_CONTRACT=full-bootstrap-focused-v1
+    BSTAGE3_INVOCATION_CONTRACT=full-bootstrap-focused-v2
     BSTAGE3_FOCUSED_K1_POLICY=${SIMPLE_KERNEL_K1_POLICY}
     BSTAGE3_FOCUSED_K1_ROOT=${k1_composition_root}
     BSTAGE3_FOCUSED_K1_SHA256=${k1_composition_sha256_before}
@@ -7064,10 +7079,19 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       BSTAGE3_STAGE2_SANITY_COMPANION_PARENT BSTAGE3_STAGE2_RECEIVER \
       BSTAGE3_STAGE3_SANITY BSTAGE3_LOCK \
       BSTAGE3_RUST_LOG
+    # Verify the archive copy before publishing its map and discovery path.
+    BSTAGE3_MANIFEST="$attempt_archive/provenance.baseline.env"
     bootstrap_stage3_write_manifest || {
       echo "error: refusing Stage 3 without canonical provenance" >&2
       exit 1
     }
+    bootstrap_stage3_verify_manifest "$BSTAGE3_MANIFEST" "$BSTAGE3_MANIFEST_DISPLAY" "$repo_root" "$stage3_bin" "$stage3_bin" "${BSTAGE3_MANIFEST}.authority-map.env" || exit 1
+    ln "${BSTAGE3_MANIFEST}.authority-map.env" "${BSTAGE3_MANIFEST_DISPLAY}.authority-map.env" || exit 1
+    if ! ln "$BSTAGE3_MANIFEST" "$BSTAGE3_MANIFEST_DISPLAY"; then
+      rm -f -- "${BSTAGE3_MANIFEST_DISPLAY}.authority-map.env"
+      exit 1
+    fi
+    stage3_published_verified=1
     echo "  Stage 3 provenance: ${stage3_provenance_manifest}"
   fi
 
@@ -7080,7 +7104,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       echo "error: Stage 3 stop candidate path is not canonical" >&2
       exit 1
     }
-    bootstrap_stage3_verify_manifest \
+    [ "${stage3_published_verified:-0}" = 1 ] || bootstrap_stage3_verify_manifest \
       "$(absolute_path "${stage3_provenance_manifest}")" \
       "$(absolute_path "${stage3_provenance_manifest}")" "${repo_root}" \
       "${stage3_candidate}" "${stage3_candidate}" \

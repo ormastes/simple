@@ -2453,8 +2453,9 @@ my @manifest_bound_pairs = (
     [qw(source_snapshot_path source_snapshot_sha256)],
     [qw(stage3_jobs_receipt_path stage3_jobs_receipt_sha256)]);
 my @manifest_bound_dirs = qw(stage2_native_cache_dir stage3_native_cache_dir runtime_path);
-if (($candidate_manifest->{schema} // '') eq 'simple-bootstrap-stage3-provenance-v6') {
-    my $active = $candidate_manifest->{resume_lib_units_activate} // '';
+if (($candidate_manifest->{schema} // '') =~ /\Asimple-bootstrap-stage3-provenance-v([67])\z/) {
+    my $active_key = $1 eq '7' ? 'focused_lib_units_activate' : 'resume_lib_units_activate';
+    my $active = $candidate_manifest->{$active_key} // '';
     $active =~ /\A[01]\z/ or die "stage3 shared runner: invalid unit activation\n";
     if ($active eq '1') {
         $manifest_path_role{output_unit_libraries_path} = 'output_unit_libraries';
