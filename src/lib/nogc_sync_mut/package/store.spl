@@ -481,6 +481,16 @@ pub fn recover_journal(store_root: text, timeout_secs: i64) -> Result<StoreRecov
     lock.release()
     Ok(StoreRecoveryOutcome.RolledBack(generation: prev_gen))
 
+# Caller must hold the store lock. A lease may only be rewritten by its owner.
+fn _check_lease_owner(lpath: text, lease_id: text, owner: text) -> Result<(), text>:
+    if not file_exists(lpath):
+        return Ok(())
+    val kv = _kv_parse(file_read(lpath))
+    val held_by = if kv.contains_key("owner"): kv["owner"] else: ""
+    if held_by != owner:
+        return Err("Lease '{lease_id}' is held by another owner")
+    Ok(())
+
 @allow(primitive_api) # reason: explicit lock timeout in seconds
 pub fn acquire_lease(store_root: text, lease_id: text, gen_id: text, owner: text,
         timeout_secs: i64) -> Result<(), text>:
@@ -493,7 +503,13 @@ pub fn acquire_lease(store_root: text, lease_id: text, gen_id: text, owner: text
 
     val lock = FileLock.acquire(store_root + "/.store", timeout_secs)?
     val body = "lease_id: {lease_id}\ngeneration: {gen_id}\nowner: {owner}\n"
-    val ok = file_atomic_write(store_root + "/leases/" + lease_id + ".lease", body)
+    val lpath = store_root + "/leases/" + lease_id + ".lease"
+    match _check_lease_owner(lpath, lease_id, owner):
+        case Ok(_): pass_do_nothing("lease free or owned by caller")
+        case Err(err):
+            lock.release()
+            return Err(err)
+    val ok = file_atomic_write(lpath, body)
     lock.release()
     if not ok:
         return Err("Failed to write lease file for '{lease_id}'")
@@ -513,7 +529,13 @@ pub fn renew_lease(store_root: text, lease_id: text, gen_id: text, owner: text,
 
     val lock = FileLock.acquire(store_root + "/.store", timeout_secs)?
     val body = "lease_id: {lease_id}\ngeneration: {gen_id}\nowner: {owner}\nexpires_unix_seconds: {expires_unix_seconds}\n"
-    val ok = file_atomic_write(store_root + "/leases/" + lease_id + ".lease", body)
+    val lpath = store_root + "/leases/" + lease_id + ".lease"
+    match _check_lease_owner(lpath, lease_id, owner):
+        case Ok(_): pass_do_nothing("lease free or owned by caller")
+        case Err(err):
+            lock.release()
+            return Err(err)
+    val ok = file_atomic_write(lpath, body)
     lock.release()
     if not ok:
         return Err("Failed to renew lease file for '{lease_id}'")
