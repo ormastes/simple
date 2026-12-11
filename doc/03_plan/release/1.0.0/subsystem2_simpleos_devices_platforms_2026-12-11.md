@@ -124,3 +124,40 @@ Status, last update and claim are read from the trackers at `15adcb8142f`. Sourc
 ## 6. Sources
 
 `doc/08_tracking/todo/todo_db.sdn` · `doc/08_tracking/bug/bug_db.sdn` · `doc/08_tracking/bug/db/*.sdn`, at the baseline and the refresh commit above.
+
+## 7. Pass 1 result (2026-12-11, Linux aarch64)
+
+Landed on `release/1.0.0`: #16028 (lane W), #16029 (lane A), #16031 (lane I), #16032 (lane T), #16033 (lane H). All spec runs used the Rust seed interpreter — the deployed `bin/simple` on this host is the bootstrap CLI (`compile` / `native-build` only) — so none of this is self-hosted-runner evidence, and no kernel image, QEMU real-firmware boot or board run was produced.
+
+Moved to `fix-implemented-verification-pending` (claim `waiting_verify`, session `claude-rel100-ss2-20261211`) — drop from the next open-work refresh:
+
+| ID | Landed | Still required |
+|---|---|---|
+| `simpleos_initramfs_role_digest_validation_gap_2026-08-20` | #16029 restored `_initramfs_pack/archive.spl` (still re-exported); role gate spec 1/4 → 4/4 | target-native role digest evidence on a non-seed runner |
+| `starfive_dtb_policy_rv64_object_link_2026-08-20` | #16033 restored the `NO_ENTRY` guard; RV64 policy object links, 0 undefined symbols | compiler admission and a StarFive board run |
+| `vfs_l5_fat32core_open_faults_on_new_file_write_2026-08-31` | already fixed in source; `fat32_file_io_spec` 16/16 | re-run of the OVMF gate (last transcript 2026-09-01) |
+
+Partial, still `open` (source-level step landed, acceptance needs another host):
+
+| ID | Landed |
+|---|---|
+| `windows_bug_shard_owner_check_perf_2026_12_07` | #16028 `bug-db-shard.shs` awk-portable (mawk reported every shard `stale-seal`); 1330 shards in 2.8 s on Linux; Windows wall time unmeasured |
+| `caret_workbench_e2e_seam2_send_text_fails_windows_2026_11_10` | #16028 seam 2 asserts on the send error text; needs a Windows run to read the reason |
+| `simpleos_process_tool_target_artifact_admission_gap_2026-08-20` | #16029 strict PID parse in `ps_tool.spl` (was a trap on a nonexistent `parse_u64`); contract spec 4/4 |
+| `simpleos_loader_owned_image_token_gap_2026-08-20` | #16029 spec field repair only; `executable_admission_pipeline_spec` still 3/6 |
+| `simpleos_ssp_codegen_feature_lag_2026-06-28` | #16032 `check-simpleos-ssp-linkage.shs` no longer needs `/usr/bin/time`; Cranelift SSP and the QEMU preset spec remain |
+| `fs_exec_ring3_fork_unreachable_spawnwait_2026-08-06` | #16032 fixtures use the host `e_machine`; both specs 2/2; ring-3 UEFI boot pending |
+| `sosix_qemu_matrix_remaining_owners_2026-08-14` | #16032 stale needle and owner label fixed; owners spec 2/4; rv64 gate still fails at `missing fail-closed boot receipt` |
+| TODO `991` | #16032 item 2 (remote input before first present) done; item 1 needs a dual-lane `rt_*`, item 3 an owner decision on the key space |
+| `simpleos_target_struct_receiver_valid_missing_2026-08-11` | #16033 both pinning gates repaired (selfcheck committed, linker path); firmware-booted smoke pending |
+| `ipc_wire_canonical_recv_abi_never_landed_2026-09-06`, `sosix_vfs_ipc_receive_abi_mismatch_2026-08-11`, `sosix_owned_ipc_v1_continuation_and_cross_arch_reachability_2026-08-11` | #16031 documentation and one encoder-equivalence spec case only; a range check on syscalls 132/133 was written and reverted before merge because its fixed 2^47 limit would refuse valid aarch64 EL0 buffers |
+
+Unchanged (`open`, triaged, no source change): the other 39 records. Host- or hardware-blocked on this pass: all remaining lane W, T and A rows, the lane I rows other than TODO `970` (feature work, not attempted), and the lane H board/QEMU/FPGA rows. Not attempted: `posix_gated_runtime_symbols_invisible_on_windows_2026-08-31`. `riscv_fpga_port_bugs` lists zero filed bugs and is a close candidate for its owner; `linux_riscv32_hosted_unsupported_2026-11-20` is a deliberate fail-closed and needs a scope decision.
+
+Open findings for owners (not fixed):
+- `examples/09_embedded/simple_os/arch/riscv64/smoke_entry.spl` calls `rv64_legacy_fs_exec_disabled_v1()`, which is defined nowhere, and two gate sets require contradictory receipts (`RV64_LEGACY_FSEXEC_DISABLED…` vs `FS_PROGRAM_END rc=37`).
+- Syscall 20's tagged copied-service path reads `arg2` through `rt_copy_user_byte` with no range validation.
+- `rt_struct_receiver_valid` returns 0 for structs allocated after the 4096-entry table fills.
+- `kill_tool.spl:69`, `nice_tool.spl:28`, `netcat_tool.spl:44,95` call the same nonexistent `parse_u64()` fixed in `ps_tool.spl`.
+- `bug-db-shard.shs check` reports 19 offenders filed 2026-12-11: 3 shards without a seal and 16 whose file stem ends `2026-12-11` while the row id ends `2026_12_11`.
+- `check-no-direct-rt.shs --roots src` is red on the release tip (6384 against baseline 6290), independent of these PRs.
