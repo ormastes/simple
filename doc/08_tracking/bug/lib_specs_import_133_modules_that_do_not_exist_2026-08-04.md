@@ -324,3 +324,29 @@ stays `open`.
   - `test/01_unit/lib/math/field/fe25519_spec.spl`: `23 total, 23 passed, 0 failed`
   - `test/01_unit/lib/engine/signal_spec.spl`: `6 total, 6 passed, 0 failed`
 - Status remains `open`.
+
+## Update 2026-12-11 (Linux x86-64, release/1.0.0 @ ba39f22f819, seed built from this commit)
+
+Re-verified the two non-`std.` stragglers from the 2026-12-08 census through the real runner:
+- `test/01_unit/lib/common/wine_rtl_string_spec.spl` -> `error: runtime: Module "common" does not export 'wine_rtl_string'` (module exists nowhere under `src/`).
+- `test/01_unit/lib/spec/evidence/ui_step_render_spec.spl` -> `error: semantic: Cannot resolve module: common.spec.evidence.ui_step_render` (module exists nowhere under `src/`).
+
+Both specs are for never-written modules, matching this record's premise. They were UNTAGGED, so their file-load failu
+## Update 2026-12-11 (Linux x86-64, subsystem-3 session, seed built from ba39f22f819+merge f368759)
+
+Closed out the last two UNTAGGED specs with missing imports (the 2026-12-08 census
+left exactly these two non-`std.*` cases open):
+
+- `test/01_unit/lib/common/wine_rtl_string_spec.spl` — `use common.wine_rtl_string.{...}`;
+  module absent from all of `src/` (verified `git ls-files src | grep wine_rtl` empty).
+  Runner: `error: runtime: Module "common" does not export 'wine_rtl_string'`.
+- `test/01_unit/lib/spec/evidence/ui_step_render_spec.spl` — `use common.spec.evidence.ui_step_render.{...}`;
+  module absent from all of `src/`. Runner: `Cannot resolve module`.
+
+Both tagged `# @tag:in-development` at line 1 (the convention applied to the other
+28 specs in the 2026-12-08 pass), with a comment naming this record. Verified the
+runner honours the tag: explicit-path run prints "IN-DEVELOPMENT EXPLICIT ... the
+suite would neutralise it". No untagged spec with a missing import remains in the
+census scope; the record stays `open` for the 39 missing `std.*` module paths
+across the 28 already-tagged `@tag:in-development` specs (blocked on re-merge of
+modules set aside in fcbec1c3b62/e9da588ee61 or first implementation).
