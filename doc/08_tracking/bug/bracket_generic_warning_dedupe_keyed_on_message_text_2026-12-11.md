@@ -19,3 +19,9 @@ Prevention: `test/01_unit/compiler/10.frontend/parser_bracket_generic_warning_po
 The index is a `ParserState` field, not a module global, so
 `parser_state_take`/`parser_state_install` carry it with the warnings it indexes
 (Fable review of `4e4155fd7cd`).
+
+The field is part of the flat parser-state codec, so `FLAT_POOL_CODEC_VERSION`
+moved to `spl-flatpool-v20-parser-warnings-file-start-v1`. Without the bump, an
+old v19 cache entry was not reliably a miss: it could realign (an `extend` with
+zero ctors puts its count 0 into the new slot) and restore with shifted pools.
+Old entries are now refused by their v19 label (Fable review of `fd213d08264`).

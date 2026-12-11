@@ -1,6 +1,8 @@
 use std.spec
 use compiler.frontend.core.{parse_module_silent, parser_warnings_get, parser_warnings_clear}
 use compiler.frontend.core.parser.{par_had_error_mirror_clear, parse_module_file, parser_state_take, parser_state_install, parser_warn_bracket_generic}
+use compiler.frontend.flat_ast_bridge.{flat_pool_capture_arm, flat_pool_capture_take, build_module_from_flat_pool_blob, parse_and_build_module}
+use compiler.frontend.core.flat_pool_codec.{FLAT_POOL_CODEC_VERSION}
 
 # Prevention for bracket_generic_warning_dedupe_keyed_on_message_text_2026-12-11:
 # a legacy `[T]` position warns once even when a re-read spells the applied
@@ -44,3 +46,20 @@ describe "legacy [T] warning: one per source position":
         parser_warn_bracket_generic("type parameters", "List")
         parser_warn_bracket_generic("type parameters", "List")
         expect(parser_warnings_get().len() - before).to_equal(1)
+
+describe "parser-state codec layout change bumps the cache version":
+    it "a blob labelled with the v19 codec header (no par_warnings_file_start) never restores":
+        # v19 blobs lack the par_warnings_file_start scalar written mid-blob, so
+        # an old blob can realign (an extend with zero ctors puts its count 0 in
+        # that slot) and restore as true with shifted pools. Only the header
+        # label stops it: a v19-labelled blob must be refused.
+        val source = "val x: List[i64] = []\n"
+        flat_pool_capture_arm()
+        val parsed = parse_and_build_module(source, "codec_v20_probe.spl")
+        val blob = flat_pool_capture_take()
+        expect(blob.len()).to_be_greater_than(0)
+        expect(build_module_from_flat_pool_blob(blob, source, "codec_v20_probe.spl").?).to_equal(true)
+        val v19 = "spl-flatpool-v19-aspect-owner-declaration-intent-manifest-v1"
+        expect(FLAT_POOL_CODEC_VERSION == v19).to_equal(false)
+        val old_blob = blob.replace(FLAT_POOL_CODEC_VERSION, v19)
+        expect(build_module_from_flat_pool_blob(old_blob, source, "codec_v20_probe.spl").?).to_equal(false)
