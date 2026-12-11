@@ -493,10 +493,10 @@ pub(super) fn exec_block_closure_into(
                         return Err(CompileError::semantic(message));
                     }
                     let val = crate::interpreter::coerce_let_value(val, declared_let_type(let_stmt), let_stmt.value.as_ref());
-                    crate::interpreter::record_let_declared_width(let_stmt, &mut local_env);
+                    crate::interpreter::record_let_declared_width(let_stmt, &mut local_env, functions, classes);
                     bind_pattern_value(&let_stmt.pattern, val, is_mutable, &mut local_env);
                 } else {
-                    crate::interpreter::record_let_declared_width(let_stmt, &mut local_env);
+                    crate::interpreter::record_let_declared_width(let_stmt, &mut local_env, functions, classes);
                 }
                 last_value = Value::Nil;
             }
@@ -1605,10 +1605,10 @@ fn exec_block_closure_mut_inner(
                         return Err(CompileError::semantic(message));
                     }
                     let val = crate::interpreter::coerce_let_value(val, declared_let_type(let_stmt), let_stmt.value.as_ref());
-                    crate::interpreter::record_let_declared_width(let_stmt, local_env);
+                    crate::interpreter::record_let_declared_width(let_stmt, local_env, functions, classes);
                     bind_pattern_value(&let_stmt.pattern, val, is_mutable, local_env);
                 } else {
-                    crate::interpreter::record_let_declared_width(let_stmt, local_env);
+                    crate::interpreter::record_let_declared_width(let_stmt, local_env, functions, classes);
                 }
                 last_value = Value::Nil;
             }

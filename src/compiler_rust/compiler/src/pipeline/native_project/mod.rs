@@ -14,6 +14,7 @@ mod config;
 mod piped_observer;
 mod compiler;
 mod discovery;
+pub(super) use discovery::{walk_ast_nodes, AstVisitor};
 pub(crate) mod inline_asm_emit;
 mod linker;
 // Only the Linux Stage 4 link calls it; the tests run on every host.

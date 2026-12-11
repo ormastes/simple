@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use simple_parser::ast::Expr;
+use simple_parser::ast::{Expr, Type};
 
 use super::{evaluate_expr, try_unwrap_option_or_result};
 use crate::error::{codes, CompileError, ErrorContext};
@@ -310,14 +310,27 @@ pub(super) fn eval_collection_expr(
             Ok(Some(create_range_object_opt(start_val, end_val, *bound)))
         }
         Expr::Array(items) => {
-            let mut arr = Vec::new();
+            let element_target = match crate::interpreter::current_expected_target_type() {
+                Some(Type::Array { element, .. }) => Some(*element),
+                _ => None,
+            };
+            let numeric_element = match element_target.as_ref() {
+                Some(ty) => crate::interpreter::numeric_array::NumericKind::from_type(ty),
+                None => crate::interpreter::numeric_array::static_kind(expr, env, functions, classes).and_then(|kind| kind.element()),
+            };
+            let _element_guard = crate::interpreter::push_expected_target_type(element_target);
+            let mut arr = Vec::with_capacity(items.len());
             for item in items {
                 // Handle spread operator: *expr
                 if let Expr::Spread(inner) = item {
                     let spread_val = evaluate_expr(inner, env, functions, classes, enums, impl_methods)?;
                     match spread_val {
-                        Value::Array(spread_arr) => arr.extend(spread_arr.iter().cloned()),
-                        Value::Tuple(tup) => arr.extend(tup),
+                        Value::Array(spread_arr) => arr.extend(spread_arr.iter().cloned().map(|value| match numeric_element {
+                            Some(kind) => kind.store(value), None => value,
+                        })),
+                        Value::Tuple(tup) => arr.extend(tup.into_iter().map(|value| match numeric_element {
+                            Some(kind) => kind.store(value), None => value,
+                        })),
                         _ => {
                             let ctx = ErrorContext::new()
                                 .with_code(codes::INVALID_OPERATION)
@@ -332,7 +345,11 @@ pub(super) fn eval_collection_expr(
                         }
                     }
                 } else {
-                    arr.push(evaluate_expr(item, env, functions, classes, enums, impl_methods)?);
+                    let value = evaluate_expr(item, env, functions, classes, enums, impl_methods)?;
+                    arr.push(match numeric_element {
+                        Some(kind) => kind.store(value),
+                        None => value,
+                    });
                 }
             }
             Ok(Some(Value::array(arr)))
@@ -375,8 +392,16 @@ pub(super) fn eval_collection_expr(
                     ctx,
                 ));
             }
-            // Evaluate the value once and clone it
+            // Evaluate the value once. A repeated element has the same
+            // contextual target as an element of an ordinary array literal.
+            let target = match crate::interpreter::current_expected_target_type() {
+                Some(Type::Array { element, .. }) => Some(*element),
+                _ => None,
+            };
+            let kind = target.as_ref().and_then(crate::interpreter::numeric_array::NumericKind::from_type);
+            let _element_target = crate::interpreter::push_expected_target_type(target);
             let val = evaluate_expr(value, env, functions, classes, enums, impl_methods)?;
+            let val = match kind { Some(kind) => kind.store(val), None => val };
             // Large in-domain repeats (`[0u32; w * h]` framebuffers) are stored
             // packed; reads give back exactly the repeated value either way.
             Ok(Some(Value::array(crate::value::ArrayData::repeat(val, count_int as usize))))

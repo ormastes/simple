@@ -218,13 +218,50 @@ fn provided_export_names(
     (explicit, definitions, facades, extern_weak, forwards_glob)
 }
 
-pub(crate) fn visit_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut dyn FnMut(&simple_parser::ast::Node)) {
+pub(crate) trait AstVisitor {
+    fn enter_block(&mut self) {}
+    fn leave_block(&mut self) {}
+    fn pattern_binding(&mut self, _: &simple_parser::ast::Pattern) {}
+    fn enter_function(&mut self, _: &simple_parser::ast::FunctionDef) {}
+    fn leave_function(&mut self) {}
+    fn enter_node(&mut self, _: &simple_parser::ast::Node) {}
+    fn leave_node(&mut self, _: &simple_parser::ast::Node) {}
+    fn enter_expr(&mut self, _: &simple_parser::ast::Expr) {}
+    fn leave_expr(&mut self, _: &simple_parser::ast::Expr) {}
+}
+
+impl<F: FnMut(&simple_parser::ast::Node)> AstVisitor for F {
+    fn enter_node(&mut self, node: &simple_parser::ast::Node) {
+        self(node);
+    }
+}
+
+pub(crate) fn visit_ast_nodes(
+    nodes: &[simple_parser::ast::Node],
+    mut visitor: &mut dyn FnMut(&simple_parser::ast::Node),
+) {
+    walk_ast_nodes(nodes, &mut visitor);
+}
+
+pub(crate) fn walk_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut impl AstVisitor) {
     use simple_parser::ast::{
         Attribute, ContractBlock, ContractClause, Decorator, DeferBody, Expr, Field, FStringPart, MacroArg,
         MacroContractItem, MacroIntroSpec, MacroStmt, Node, Parameter, SkipBody, TensorMode, TensorSliceContent,
     };
 
-    fn visit_expr(expr: &Expr, visitor: &mut dyn FnMut(&Node)) {
+    fn with_pattern<V: AstVisitor>(visitor: &mut V, pattern: Option<&simple_parser::ast::Pattern>, body: impl FnOnce(&mut V)) {
+        if let Some(pattern) = pattern {
+            visitor.enter_block();
+            visitor.pattern_binding(pattern);
+            body(visitor);
+            visitor.leave_block();
+        } else {
+            body(visitor);
+        }
+    }
+
+    fn visit_expr(expr: &Expr, visitor: &mut impl AstVisitor) {
+        visitor.enter_expr(expr);
         match expr {
             Expr::FString { parts, .. } | Expr::I18nTemplate { parts, .. } => {
                 for part in parts {
@@ -265,7 +302,7 @@ pub(crate) fn visit_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut 
                 }
             }
             Expr::Lambda { body, .. } => visit_expr(body, visitor),
-            Expr::DoBlock(nodes) | Expr::UnsafeBlock(nodes, _) => visit_ast_nodes(nodes, visitor),
+            Expr::DoBlock(nodes) | Expr::UnsafeBlock(nodes, _) => walk_ast_nodes(nodes, visitor),
             Expr::Binary { left, right, .. } => {
                 visit_expr(left, visitor);
                 visit_expr(right, visitor);
@@ -346,10 +383,10 @@ pub(crate) fn visit_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut 
                 condition,
                 then_branch,
                 else_branch,
-                ..
+                let_pattern,
             } => {
                 visit_expr(condition, visitor);
-                visit_expr(then_branch, visitor);
+                with_pattern(visitor, let_pattern.as_ref(), |visitor| visit_expr(then_branch, visitor));
                 if let Some(branch) = else_branch {
                     visit_expr(branch, visitor);
                 }
@@ -357,10 +394,12 @@ pub(crate) fn visit_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut 
             Expr::Match { subject, arms } => {
                 visit_expr(subject, visitor);
                 for arm in arms {
-                    if let Some(guard) = &arm.guard {
-                        visit_expr(guard, visitor);
-                    }
-                    visit_ast_nodes(&arm.body.statements, visitor);
+                    with_pattern(visitor, Some(&arm.pattern), |visitor| {
+                        if let Some(guard) = &arm.guard {
+                            visit_expr(guard, visitor);
+                        }
+                        walk_ast_nodes(&arm.body.statements, visitor);
+                    });
                 }
             }
             Expr::Spread(expr) | Expr::DictSpread(expr) => visit_expr(expr, visitor),
@@ -449,7 +488,7 @@ pub(crate) fn visit_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut 
                     }
                 }
                 TensorMode::Slice(slices) => {
-                    fn visit_slices(slices: &[simple_parser::ast::TensorSlice], visitor: &mut dyn FnMut(&Node)) {
+                    fn visit_slices(slices: &[simple_parser::ast::TensorSlice], visitor: &mut impl AstVisitor) {
                         for slice in slices {
                             match &slice.content {
                                 TensorSliceContent::NestedSlices(slices) => visit_slices(slices, visitor),
@@ -468,9 +507,10 @@ pub(crate) fn visit_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut 
             },
             _ => {}
         }
+        visitor.leave_expr(expr);
     }
 
-    fn visit_attribute(attribute: &Attribute, visitor: &mut dyn FnMut(&Node)) {
+    fn visit_attribute(attribute: &Attribute, visitor: &mut impl AstVisitor) {
         if let Some(value) = &attribute.value {
             visit_expr(value, visitor);
         }
@@ -486,13 +526,13 @@ pub(crate) fn visit_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut 
         }
     }
 
-    fn visit_attributes(attributes: &[Attribute], visitor: &mut dyn FnMut(&Node)) {
+    fn visit_attributes(attributes: &[Attribute], visitor: &mut impl AstVisitor) {
         for attribute in attributes {
             visit_attribute(attribute, visitor);
         }
     }
 
-    fn visit_decorators(decorators: &[Decorator], visitor: &mut dyn FnMut(&Node)) {
+    fn visit_decorators(decorators: &[Decorator], visitor: &mut impl AstVisitor) {
         for decorator in decorators {
             visit_expr(&decorator.name, visitor);
             if let Some(args) = &decorator.args {
@@ -503,7 +543,7 @@ pub(crate) fn visit_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut 
         }
     }
 
-    fn visit_parameters(parameters: &[Parameter], visitor: &mut dyn FnMut(&Node)) {
+    fn visit_parameters(parameters: &[Parameter], visitor: &mut impl AstVisitor) {
         for parameter in parameters {
             if let Some(default) = &parameter.default {
                 visit_expr(default, visitor);
@@ -511,7 +551,7 @@ pub(crate) fn visit_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut 
         }
     }
 
-    fn visit_fields(fields: &[Field], visitor: &mut dyn FnMut(&Node)) {
+    fn visit_fields(fields: &[Field], visitor: &mut impl AstVisitor) {
         for field in fields {
             if let Some(default) = &field.default {
                 visit_expr(default, visitor);
@@ -519,11 +559,11 @@ pub(crate) fn visit_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut 
         }
     }
 
-    fn visit_clause(clause: &ContractClause, visitor: &mut dyn FnMut(&Node)) {
+    fn visit_clause(clause: &ContractClause, visitor: &mut impl AstVisitor) {
         visit_expr(&clause.condition, visitor);
     }
 
-    fn visit_contract(contract: &ContractBlock, visitor: &mut dyn FnMut(&Node)) {
+    fn visit_contract(contract: &ContractBlock, visitor: &mut impl AstVisitor) {
         for clause in contract
             .preconditions
             .iter()
@@ -536,13 +576,13 @@ pub(crate) fn visit_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut 
         }
     }
 
-    fn visit_macro_args(args: &[MacroArg], visitor: &mut dyn FnMut(&Node)) {
+    fn visit_macro_args(args: &[MacroArg], visitor: &mut impl AstVisitor) {
         for MacroArg::Expr(expr) in args {
             visit_expr(expr, visitor);
         }
     }
 
-    fn visit_macro_intro(spec: &MacroIntroSpec, visitor: &mut dyn FnMut(&Node)) {
+    fn visit_macro_intro(spec: &MacroIntroSpec, visitor: &mut impl AstVisitor) {
         match spec {
             MacroIntroSpec::Decl(_) => {}
             MacroIntroSpec::For { range, body, .. } => {
@@ -565,7 +605,8 @@ pub(crate) fn visit_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut 
         }
     }
 
-    fn visit_function(function: &simple_parser::ast::FunctionDef, visitor: &mut dyn FnMut(&Node)) {
+    fn visit_function(function: &simple_parser::ast::FunctionDef, visitor: &mut impl AstVisitor) {
+        visitor.enter_function(function);
         visit_parameters(&function.params, visitor);
         visit_decorators(&function.decorators, visitor);
         visit_attributes(&function.attributes, visitor);
@@ -575,16 +616,18 @@ pub(crate) fn visit_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut 
         if let Some(constraint) = &function.return_constraint {
             visit_expr(constraint, visitor);
         }
-        visit_ast_nodes(&function.body.statements, visitor);
+        walk_ast_nodes(&function.body.statements, visitor);
         if let Some(bounds) = &function.bounds_block {
             for case in &bounds.cases {
-                visit_ast_nodes(&case.body.statements, visitor);
+                walk_ast_nodes(&case.body.statements, visitor);
             }
         }
+        visitor.leave_function();
     }
 
+    visitor.enter_block();
     for node in nodes {
-        visitor(node);
+        visitor.enter_node(node);
         match node {
             Node::Function(function) => visit_function(function, visitor),
             Node::Struct(def) => {
@@ -667,9 +710,9 @@ pub(crate) fn visit_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut 
                 for statement in &def.body {
                     match statement {
                         MacroStmt::ConstEval(block) | MacroStmt::Emit { block, .. } => {
-                            visit_ast_nodes(&block.statements, visitor);
+                            walk_ast_nodes(&block.statements, visitor);
                         }
-                        MacroStmt::Stmt(node) => visit_ast_nodes(std::slice::from_ref(node), visitor),
+                        MacroStmt::Stmt(node) => walk_ast_nodes(std::slice::from_ref(node), visitor),
                     }
                 }
             }
@@ -690,18 +733,18 @@ pub(crate) fn visit_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut 
                 }
             }
             Node::Extend(def) => def.methods.iter().for_each(|method| visit_function(method, visitor)),
-            Node::LiteralFunction(def) => visit_ast_nodes(&def.body.statements, visitor),
+            Node::LiteralFunction(def) => walk_ast_nodes(&def.body.statements, visitor),
             Node::DomainBlock(def) => visit_attributes(&def.attributes, visitor),
             Node::ModDecl(def) => {
                 visit_attributes(&def.attributes, visitor);
                 if let Some(body) = &def.body {
-                    visit_ast_nodes(body, visitor);
+                    walk_ast_nodes(body, visitor);
                 }
             }
             Node::MockDecl(def) => {
                 for expectation in &def.expectations {
                     visit_parameters(&expectation.params, visitor);
-                    visit_ast_nodes(&expectation.body, visitor);
+                    walk_ast_nodes(&expectation.body, visitor);
                 }
             }
             Node::Expression(expr) => visit_expr(expr, visitor),
@@ -742,55 +785,61 @@ pub(crate) fn visit_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut 
             }
             Node::If(stmt) => {
                 visit_expr(&stmt.condition, visitor);
-                visit_ast_nodes(&stmt.then_block.statements, visitor);
-                for (_, condition, block) in &stmt.elif_branches {
+                with_pattern(visitor, stmt.let_pattern.as_ref(), |visitor| walk_ast_nodes(&stmt.then_block.statements, visitor));
+                for (pattern, condition, block) in &stmt.elif_branches {
                     visit_expr(condition, visitor);
-                    visit_ast_nodes(&block.statements, visitor);
+                    with_pattern(visitor, pattern.as_ref(), |visitor| walk_ast_nodes(&block.statements, visitor));
                 }
                 if let Some(block) = &stmt.else_block {
-                    visit_ast_nodes(&block.statements, visitor);
+                    walk_ast_nodes(&block.statements, visitor);
                 }
             }
             Node::Match(stmt) => {
                 visit_expr(&stmt.subject, visitor);
                 for arm in &stmt.arms {
-                    if let Some(guard) = &arm.guard {
-                        visit_expr(guard, visitor);
-                    }
-                    visit_ast_nodes(&arm.body.statements, visitor);
+                    with_pattern(visitor, Some(&arm.pattern), |visitor| {
+                        if let Some(guard) = &arm.guard {
+                            visit_expr(guard, visitor);
+                        }
+                        walk_ast_nodes(&arm.body.statements, visitor);
+                    });
                 }
             }
             Node::For(stmt) => {
                 visit_expr(&stmt.iterable, visitor);
-                stmt.invariants.iter().for_each(|clause| visit_clause(clause, visitor));
-                visit_ast_nodes(&stmt.body.statements, visitor);
+                with_pattern(visitor, Some(&stmt.pattern), |visitor| {
+                    stmt.invariants.iter().for_each(|clause| visit_clause(clause, visitor));
+                    walk_ast_nodes(&stmt.body.statements, visitor);
+                });
             }
             Node::While(stmt) => {
                 visit_expr(&stmt.condition, visitor);
-                stmt.invariants.iter().for_each(|clause| visit_clause(clause, visitor));
-                visit_ast_nodes(&stmt.body.statements, visitor);
+                with_pattern(visitor, stmt.let_pattern.as_ref(), |visitor| {
+                    stmt.invariants.iter().for_each(|clause| visit_clause(clause, visitor));
+                    walk_ast_nodes(&stmt.body.statements, visitor);
+                });
             }
-            Node::Loop(stmt) => visit_ast_nodes(&stmt.body.statements, visitor),
+            Node::Loop(stmt) => walk_ast_nodes(&stmt.body.statements, visitor),
             Node::Context(stmt) => {
                 visit_expr(&stmt.context, visitor);
-                visit_ast_nodes(&stmt.body.statements, visitor);
+                walk_ast_nodes(&stmt.body.statements, visitor);
             }
             Node::With(stmt) => {
                 visit_expr(&stmt.resource, visitor);
-                visit_ast_nodes(&stmt.body.statements, visitor);
+                walk_ast_nodes(&stmt.body.statements, visitor);
             }
             Node::Skip(stmt) => {
                 if let SkipBody::Block(block) = &stmt.body {
-                    visit_ast_nodes(&block.statements, visitor);
+                    walk_ast_nodes(&block.statements, visitor);
                 }
             }
             Node::Defer(stmt) => match &stmt.body {
                 DeferBody::Expr(expr) => visit_expr(expr, visitor),
-                DeferBody::Block(block) => visit_ast_nodes(&block.statements, visitor),
+                DeferBody::Block(block) => walk_ast_nodes(&block.statements, visitor),
             },
             Node::ErrDefer(stmt) => match &stmt.body {
                 DeferBody::Expr(expr) => visit_expr(expr, visitor),
-                DeferBody::Block(block) => visit_ast_nodes(&block.statements, visitor),
+                DeferBody::Block(block) => walk_ast_nodes(&block.statements, visitor),
             },
             Node::InlineAsm(stmt) => {
                 for constraint in &stmt.constraints {
@@ -801,7 +850,9 @@ pub(crate) fn visit_ast_nodes(nodes: &[simple_parser::ast::Node], visitor: &mut 
             }
             _ => {}
         }
+        visitor.leave_node(node);
     }
+    visitor.leave_block();
 }
 
 impl NativeProjectBuilder {

@@ -372,6 +372,7 @@ const DICT_MUTATING_METHODS: &[&str] = &["set", "insert", "remove", "delete", "m
 fn eval_array_mutator_args(
     method: &str,
     args: &[simple_parser::ast::Argument],
+    element: Option<crate::interpreter::numeric_array::NumericKind>,
     env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
     classes: &mut HashMap<String, Arc<ClassDef>>,
@@ -453,7 +454,11 @@ fn eval_array_mutator_args(
         ),
         _ => (None, None),
     };
-    Ok((item, idx, second))
+    let convert = |operand: Option<Value>| match (element, operand) {
+        (Some(kind), Some(value)) => Some(kind.store(value)),
+        (_, operand) => operand,
+    };
+    Ok((convert(item), idx, convert(second)))
 }
 
 /// Evaluate (and validate) the operands of a `DICT_MUTATING_METHODS` call
@@ -676,7 +681,11 @@ pub(crate) fn try_field_array_mutation_in_place(
         }
     }
 
-    let (item, idx, second) = eval_array_mutator_args(method, args, env, functions, classes, enums, impl_methods)?;
+    let element = env.declared_binding_class(obj_name)
+        .and_then(|owner| owner.fields.iter().find(|f| f.name == field))
+        .and_then(|f| crate::interpreter::numeric_array::NumericKind::from_type(&f.ty))
+        .and_then(|kind| kind.float_element());
+    let (item, idx, second) = eval_array_mutator_args(method, args, element, env, functions, classes, enums, impl_methods)?;
 
     if let Some(instance) = class_instance {
         // Re-read after argument evaluation (an argument may have replaced the
@@ -856,7 +865,10 @@ pub(crate) fn try_place_mutation_in_place(
             let is_array = instance.field_mut(&field, |v| matches!(v, Value::Array(_)));
             if is_array == Some(true) {
                 let (item, idx, second) =
-                    eval_array_mutator_args(method, args, env, functions, classes, enums, impl_methods)?;
+                    eval_array_mutator_args(method, args,
+                        crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
+                            .and_then(|kind| kind.float_element()),
+                        env, functions, classes, enums, impl_methods)?;
                 let mutated = instance.field_mut(&field, |v| match v {
                     Value::Array(arc) => {
                         let vec = Arc::make_mut(arc);
@@ -903,7 +915,10 @@ pub(crate) fn try_place_mutation_in_place(
     let result = match kind {
         PlaceMutation::Array => {
             let (item, idx, second) =
-                eval_array_mutator_args(method, args, env, functions, classes, enums, impl_methods)?;
+                eval_array_mutator_args(method, args,
+                        crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
+                            .and_then(|kind| kind.float_element()),
+                        env, functions, classes, enums, impl_methods)?;
             // Re-read after argument evaluation: an argument may have replaced the
             // leaf or the root, in which case the shape no longer applies and the
             // caller's previous path re-evaluates the arguments — the same
@@ -2032,81 +2047,10 @@ fn handle_method_call_with_self_update_inner(
                     // (no duplicated argument side effects) — the previous path re-entered
                     // `evaluate_expr`, which re-cloned the whole backing Vec on every call.
                     let m = method.as_str();
-                    let item = match m {
-                        "push" | "append" => Some(eval_arg(
-                            args,
-                            0,
-                            Value::Nil,
-                            env,
-                            functions,
-                            classes,
-                            enums,
-                            impl_methods,
-                        )?),
-                        "extend" => Some(eval_arg(
-                            args,
-                            0,
-                            Value::array(vec![]),
-                            env,
-                            functions,
-                            classes,
-                            enums,
-                            impl_methods,
-                        )?),
-                        _ => None,
-                    };
-                    let (idx, second) = match m {
-                        "set" => (
-                            // i64 bits in a usize so a negative index reaches the kernel.
-                            Some(eval_arg_int(args, 0, 0, env, functions, classes, enums, impl_methods)? as usize),
-                            Some(eval_arg(
-                                args,
-                                1,
-                                Value::Nil,
-                                env,
-                                functions,
-                                classes,
-                                enums,
-                                impl_methods,
-                            )?),
-                        ),
-                        "insert" => (
-                            Some(eval_arg_usize(
-                                args,
-                                0,
-                                0,
-                                env,
-                                functions,
-                                classes,
-                                enums,
-                                impl_methods,
-                            )?),
-                            Some(eval_arg(
-                                args,
-                                1,
-                                Value::Nil,
-                                env,
-                                functions,
-                                classes,
-                                enums,
-                                impl_methods,
-                            )?),
-                        ),
-                        "remove" => (
-                            Some(eval_arg_usize(
-                                args,
-                                0,
-                                0,
-                                env,
-                                functions,
-                                classes,
-                                enums,
-                                impl_methods,
-                            )?),
-                            None,
-                        ),
-                        _ => (None, None),
-                    };
+                    let element = env.numeric_kind(obj_name).and_then(|kind| kind.float_element());
+                    let (item, idx, second) = eval_array_mutator_args(
+                        m, args, element, env, functions, classes, enums, impl_methods,
+                    )?;
 
                     // Ownership-gated IN-PLACE mutation — the durable fix for the O(N)-per-call
                     // whole-array clone that made `arr.push(x)` list-building O(N^2). `Arc::make_mut`

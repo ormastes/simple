@@ -114,6 +114,7 @@ pub(crate) use coverage_sites::register_module_sites;
 pub(crate) mod place;
 
 // Node execution
+pub(crate) mod numeric_array;
 mod node_exec;
 pub(crate) use node_exec::{
     coerce_to_declared_field_of, coerce_to_declared_type, coerce_let_value, coerce_to_declared_unsigned, exec_assignment, lazy_assign_target,

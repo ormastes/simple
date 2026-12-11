@@ -717,6 +717,24 @@ pub(super) fn eval_op_expr(
                     evaluate_expr(right, env, functions, classes, enums, impl_methods)?,
                 ),
             };
+            if matches!(op, BinOp::Eq | BinOp::NotEq) {
+                use crate::interpreter::numeric_array::{float_integer_eq, static_kind, NumericKind};
+                let indexed_eq = |float: &Expr, float_value: &Value, integer: &Expr, integer_value: &Value| {
+                    if matches!(float, Expr::Index { .. })
+                        && matches!(static_kind(float, env, functions, classes), Some(NumericKind::F32 | NumericKind::F64))
+                        && static_kind(integer, env, functions, classes) == Some(NumericKind::INTEGER)
+                    {
+                        float_integer_eq(float_value, integer_value)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(eq) = indexed_eq(left, &left_val, right, &right_val)
+                    .or_else(|| indexed_eq(right, &right_val, left, &left_val))
+                {
+                    return Ok(Some(Value::Bool(if *op == BinOp::Eq { eq } else { !eq })));
+                }
+            }
             // Cross-unit / unit-vs-bare-scalar deny (mirrors the pure-Simple matrix in
             // `compiler/30.types/units/unit_ops.spl`, code SPL-UNIT-002). Only
             // `unit`/numeric-`newtype` record classes take part; ordinary classes and
@@ -1605,7 +1623,17 @@ pub(super) fn eval_op_expr(
                     // Membership test: check if left is in right (array, tuple, dict, or string)
                     let negate = matches!(op, BinOp::NotIn);
                     let result = match right_val {
-                        Value::Array(arr) => Ok(Value::Bool(arr.contains(&left_val) ^ negate)),
+                        Value::Array(arr) => {
+                            use crate::interpreter::numeric_array::{float_integer_eq, static_kind, NumericKind};
+                            let typed_lookup = static_kind(right, env, functions, classes).and_then(|kind| kind.float_element()).is_some()
+                                && static_kind(left, env, functions, classes) == Some(NumericKind::INTEGER);
+                            let found = if typed_lookup {
+                                arr.iter().any(|item| float_integer_eq(item, &left_val) == Some(true))
+                            } else {
+                                arr.contains(&left_val)
+                            };
+                            Ok(Value::Bool(found ^ negate))
+                        }
                         Value::Tuple(tup) => Ok(Value::Bool(tup.contains(&left_val) ^ negate)),
                         Value::Dict(dict) => {
                             let key = left_val.to_key_string();

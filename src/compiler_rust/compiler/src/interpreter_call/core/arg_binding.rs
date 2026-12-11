@@ -637,6 +637,21 @@ fn bind_args_impl(
             }
         } else {
             // Normal argument (not spread)
+            // A literal argument inherits its parameter's element type before
+            // evaluation. Once integer elements have widened, a later [any]
+            // parameter binding cannot recover their original tags.
+            let _array_target = if matches!(arg.value, Expr::Array(_) | Expr::ArrayRepeat { .. }) {
+                let param = if let Some(name) = &arg.name {
+                    params_to_bind.iter().copied().find(|p| &p.name == name)
+                } else {
+                    params_to_bind.iter().skip(positional_idx).copied().find(|p| !named_params.contains(p.name.as_str()))
+                };
+                param.and_then(|p| p.ty.as_ref())
+                    .filter(|ty| matches!(ty, Type::Array { .. }))
+                    .map(|ty| crate::interpreter::push_expected_target_type(Some(ty.clone())))
+            } else {
+                None
+            };
             let val = match places.as_deref_mut() {
                 Some(places) => {
                     let (val, place) = super::function_exec::evaluate_argument_with_place(

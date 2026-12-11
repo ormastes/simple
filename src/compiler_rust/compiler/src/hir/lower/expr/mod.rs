@@ -7,6 +7,7 @@ mod helpers;
 mod inference;
 mod literals;
 mod memory;
+mod numeric_array;
 mod operators;
 mod simd;
 mod tensor;
@@ -2916,6 +2917,13 @@ impl Lowerer {
                 } else {
                     self.lower_call_args(args, ctx)?
                 }
+            }
+            ("push" | "append", Some(target @ (TypeId::F64 | TypeId::F32)), [arg]) => {
+                vec![numeric_array::widen_element(self.lower_expr(&arg.value, ctx)?, target)]
+            }
+            ("has" | "contains" | "index_of" | "last_index_of", Some(target @ (TypeId::F64 | TypeId::F32)), [arg]) => {
+                let needle = self.lower_expr(&arg.value, ctx)?;
+                vec![numeric_array::float_lookup_needle(needle, target, ctx)]
             }
             _ => self.lower_call_args(args, ctx)?,
         };

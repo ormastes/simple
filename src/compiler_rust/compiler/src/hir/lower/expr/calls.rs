@@ -170,6 +170,92 @@ impl Lowerer {
         })
     }
 
+    fn named_call_slots<T>(
+        callee: &str,
+        names: &[String],
+        args: &[ast::Argument],
+        values: impl IntoIterator<Item = T>,
+    ) -> LowerResult<Vec<Option<(usize, T)>>> {
+        // Two passes, as the interpreter binds: every NAMED argument takes its
+        // declared slot first, then positional arguments fill the lowest
+        // UNFILLED slots in order. So `f(1, c: 3, 2, 4)` is a=1, b=2, c=3, d=4
+        // and `f(2, a: 1)` is a=1, b=2. A single pass that let a positional
+        // argument claim slot 0 before a LATER `a:` collided ("parameter N
+        // more than once or beyond its arity") and demoted the whole module
+        // (seed_jit_hir_positional_after_named_arg_2026-11-04,
+        // jit_named_method_args_bound_by_position_2026-12-02).
+        // Each slot keeps the SOURCE index of the argument that fills it.
+        let mut slots: Vec<Option<(usize, T)>> = (0..names.len()).map(|_| None).collect();
+        let mut positional: Vec<(usize, T)> = Vec::new();
+        for (src, (arg, hir)) in args.iter().zip(values).enumerate() {
+            let hir = (src, hir);
+            let Some(n) = arg.name.as_deref() else {
+                positional.push(hir);
+                continue;
+            };
+            let index = names.iter().position(|p| p == n).ok_or_else(|| {
+                LowerError::Unsupported(format!("call to `{callee}` names unknown parameter `{n}`"))
+            })?;
+            match slots.get_mut(index) {
+                Some(slot @ None) => *slot = Some(hir),
+                _ => {
+                    return Err(LowerError::Unsupported(format!(
+                        "call to `{callee}` passes parameter `{n}` more than once"
+                    )));
+                }
+            }
+        }
+        let mut next_positional = 0usize;
+        for hir in positional {
+            while next_positional < slots.len() && slots[next_positional].is_some() {
+                next_positional += 1;
+            }
+            match slots.get_mut(next_positional) {
+                Some(slot) => *slot = Some(hir),
+                None => {
+                    return Err(LowerError::Unsupported(format!(
+                        "call to `{callee}` passes more arguments than its {} parameter(s)",
+                        names.len()
+                    )));
+                }
+            }
+            next_positional += 1;
+        }
+        Ok(slots)
+    }
+
+    fn literal_array_argument_targets(
+        &mut self,
+        callee: &Expr,
+        function: &HirExpr,
+        args: &[ast::Argument],
+    ) -> LowerResult<Vec<Option<TypeId>>> {
+        if !args.iter().any(|arg| matches!(arg.value, Expr::Array(_) | Expr::ArrayRepeat { .. }))
+            || args.iter().any(|arg| matches!(arg.value, Expr::Spread(_)))
+        {
+            return Ok(Vec::new());
+        }
+        let fn_ty = self.global_fn_value_type(function).unwrap_or(function.ty);
+        let Some(HirType::Function { params, .. }) = self.module.types.get(fn_ty) else { return Ok(Vec::new()) };
+        let target = |i: usize| params.get(i).copied().filter(|t| matches!(self.module.types.get(*t), Some(HirType::Array { .. })));
+        if args.iter().all(|arg| arg.name.is_none()) {
+            return Ok((0..args.len()).map(target).collect());
+        }
+        let (Expr::Identifier(name), HirExprKind::Global(symbol)) = (callee, &function.kind) else { return Ok(Vec::new()) };
+        let names = self.fn_param_names.get(symbol).or_else(|| {
+            if self.own_declared_function_names.contains(name) { return None; }
+            self.current_file.as_ref().and_then(|path| {
+                self.imported_fn_param_names.get(&crate::interpreter::normalize_path_key(path))?.get(name)
+            })
+        });
+        let Some(names) = names else { return Ok(Vec::new()) };
+        let mut by_source = vec![None; args.len()];
+        for (i, slot) in Self::named_call_slots(name, names, args, std::iter::repeat(()))?.into_iter().enumerate() {
+            if let Some((source, ())) = slot { by_source[source] = target(i); }
+        }
+        Ok(by_source)
+    }
+
     /// The value type of the lowered function `symbol`, registered once per
     /// symbol (the type registry does not intern). One with no annotated
     /// result is recorded in `unannotated_fn_value_owner`.
@@ -1174,7 +1260,8 @@ impl Lowerer {
         let has_typed_lambda_arg = args.iter().enumerate().any(|(i, a)| {
             matches!(a.value, Expr::Lambda { .. }) && matches!(callee_fn_param_types.get(i), Some(Some(_)))
         });
-        let mut args_hir = if has_typed_lambda_arg {
+        let array_targets = self.literal_array_argument_targets(callee, &func_hir, args)?;
+        let mut args_hir = if has_typed_lambda_arg || array_targets.iter().any(Option::is_some) {
             let capability_checkpoint = proven_nonescaping.then(|| self.capability_env.clone());
             let mut out = Vec::with_capacity(args.len());
             for (i, arg) in args.iter().enumerate() {
@@ -1182,6 +1269,12 @@ impl Lowerer {
                     (Expr::Lambda { params, body, capture_all, .. }, Some(Some(param_tys))) => {
                         let param_tys = param_tys.clone();
                         out.push(self.lower_lambda_with_param_types(params, body, *capture_all, ctx, &param_tys)?);
+                    }
+                    (Expr::Array(_) | Expr::ArrayRepeat { .. }, _) if array_targets.get(i).copied().flatten().is_some() => {
+                        let saved = std::mem::replace(&mut self.expected_target_type, array_targets[i]);
+                        let result = self.lower_expr(&arg.value, ctx);
+                        self.expected_target_type = saved;
+                        out.push(result?);
                     }
                     _ => out.push(self.lower_expr(&arg.value, ctx)?),
                 }
@@ -1550,51 +1643,7 @@ impl Lowerer {
         args_hir: Vec<HirExpr>,
         ctx: &mut FunctionContext,
     ) -> LowerResult<Vec<HirExpr>> {
-        // Two passes, as the interpreter binds: every NAMED argument takes its
-        // declared slot first, then positional arguments fill the lowest
-        // UNFILLED slots in order. So `f(1, c: 3, 2, 4)` is a=1, b=2, c=3, d=4
-        // and `f(2, a: 1)` is a=1, b=2. A single pass that let a positional
-        // argument claim slot 0 before a LATER `a:` collided ("parameter N
-        // more than once or beyond its arity") and demoted the whole module
-        // (seed_jit_hir_positional_after_named_arg_2026-11-04,
-        // jit_named_method_args_bound_by_position_2026-12-02).
-        // Each slot keeps the SOURCE index of the argument that fills it.
-        let mut slots: Vec<Option<(usize, HirExpr)>> = (0..names.len()).map(|_| None).collect();
-        let mut positional: Vec<(usize, HirExpr)> = Vec::new();
-        for (src, (arg, hir)) in args.iter().zip(args_hir).enumerate() {
-            let hir = (src, hir);
-            let Some(n) = arg.name.as_deref() else {
-                positional.push(hir);
-                continue;
-            };
-            let index = names.iter().position(|p| p == n).ok_or_else(|| {
-                LowerError::Unsupported(format!("call to `{callee}` names unknown parameter `{n}`"))
-            })?;
-            match slots.get_mut(index) {
-                Some(slot @ None) => *slot = Some(hir),
-                _ => {
-                    return Err(LowerError::Unsupported(format!(
-                        "call to `{callee}` passes parameter `{n}` more than once"
-                    )));
-                }
-            }
-        }
-        let mut next_positional = 0usize;
-        for hir in positional {
-            while next_positional < slots.len() && slots[next_positional].is_some() {
-                next_positional += 1;
-            }
-            match slots.get_mut(next_positional) {
-                Some(slot) => *slot = Some(hir),
-                None => {
-                    return Err(LowerError::Unsupported(format!(
-                        "call to `{callee}` passes more arguments than its {} parameter(s)",
-                        names.len()
-                    )));
-                }
-            }
-            next_positional += 1;
-        }
+        let slots = Self::named_call_slots(callee, names, args, args_hir)?;
         let mut out = Vec::with_capacity(slots.len());
         let mut sources: Vec<Option<usize>> = Vec::with_capacity(slots.len());
         for (index, slot) in slots.into_iter().enumerate() {

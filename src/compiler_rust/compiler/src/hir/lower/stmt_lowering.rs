@@ -1501,8 +1501,10 @@ impl Lowerer {
                     }
                     _ => false,
                 };
-                let lambda_expected = (fn_target && takes_slot_type).then_some(target.ty);
-                let value = match lambda_expected {
+                let array_literal = matches!(assign.value, Expr::Array(_) | Expr::ArrayRepeat { .. })
+                    && matches!(self.module.types.get(target.ty), Some(HirType::Array { .. }));
+                let expected = ((fn_target && takes_slot_type) || array_literal).then_some(target.ty);
+                let value = match expected {
                     Some(fn_ty) => {
                         let prev_expected = std::mem::replace(&mut self.expected_target_type, Some(fn_ty));
                         let lowered = self.lower_expr(&assign.value, ctx);
@@ -1515,6 +1517,11 @@ impl Lowerer {
                     self.narrowed_value_for_slot(value, target.ty, ctx)
                 } else {
                     Self::narrowed_payload_read(value, ctx)
+                };
+                let value = if compound_assign_binop(assign.op).is_none() {
+                    self.coerce_array_store(&target, value)
+                } else {
+                    value
                 };
                 self.reject_float_join_for_int_slot(target.ty, &value, "the assignment target")?;
                 // A compound assignment's right operand is not the stored

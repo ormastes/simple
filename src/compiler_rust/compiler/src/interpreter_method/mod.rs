@@ -1297,6 +1297,24 @@ pub(crate) fn evaluate_method_call(
             }
         }
         Value::Array(arr) => {
+            if matches!(method, "contains" | "has" | "index_of" | "push" | "append") && args.len() == 1 {
+                use crate::interpreter::numeric_array::{float_integer_eq, static_kind, NumericKind};
+                if let Some(elem) = static_kind(receiver, env, functions, classes).and_then(|kind| kind.float_element()) {
+                    if matches!(method, "push" | "append") {
+                        let value = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
+                        return Ok(collections::array_push_value(arr, elem.store(value)));
+                    }
+                    if static_kind(&args[0].value, env, functions, classes) == Some(NumericKind::INTEGER) {
+                        let needle = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
+                        let index = arr.iter().position(|item| float_integer_eq(item, &needle) == Some(true));
+                        return Ok(if method == "index_of" {
+                            Value::Int(index.map_or(-1, |i| i as i64))
+                        } else {
+                            Value::Bool(index.is_some())
+                        });
+                    }
+                }
+            }
             if let Some(result) = collections::handle_packed_array_methods(
                 arr,
                 method,

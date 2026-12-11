@@ -95,9 +95,17 @@ impl Lowerer {
             }
             self.expected_target_type = None;
 
+            let declared = saved_target.and_then(|t| match self.module.types.get(t) {
+                Some(HirType::Array { element, .. }) => Some(*element),
+                _ => None,
+            });
             let elem_ty = if let Some(first) = hir_exprs.first() {
-                first.ty
-            } else if let Some(element) = elem_target {
+                match declared {
+                    Some(t @ (TypeId::F32 | TypeId::F64 | TypeId::ANY)) => t,
+                    Some(_) => first.ty,
+                    None => super::numeric_array::inferred_element(first.ty, hir_exprs[1..].iter().map(|h| h.ty)),
+                }
+            } else if let Some(element) = declared {
                 element
             } else {
                 // Empty array - use configured default or error if strict mode
@@ -106,6 +114,28 @@ impl Lowerer {
                 }
                 self.type_inference_config.empty_array_default
             };
+
+            if declared.is_none() && elem_ty == TypeId::ANY && self.strict_any
+                && hir_exprs.iter().any(|h| matches!(h.ty, TypeId::F32 | TypeId::F64))
+            {
+                for h in &hir_exprs {
+                    self.reject_uninferred(h, "a numeric array with an uninferred element", ctx)?;
+                }
+            }
+            if matches!(elem_ty, TypeId::F32 | TypeId::F64) {
+                if let Some(bad) = hir_exprs.iter().find(|h| !is_integer_type(h.ty) && !matches!(h.ty, TypeId::F32 | TypeId::F64)) {
+                    if declared.is_some() {
+                        return Err(LowerError::Unsupported(format!(
+                            "{} array element of type `{}` cannot initialize `{}`; convert the element explicitly",
+                            crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                            self.signature_type_name(bad.ty),
+                            self.signature_type_name(elem_ty),
+                        )));
+                    }
+                } else {
+                    hir_exprs = hir_exprs.into_iter().map(|h| super::numeric_array::widen_element(h, elem_ty)).collect();
+                }
+            }
 
             let arr_ty = self.module.types.register(HirType::Array {
                 element: elem_ty,
@@ -142,10 +172,14 @@ impl Lowerer {
             let inferred_ty = self.infer_type(value, ctx)?;
             self.expected_target_type = elem_target;
             let hir_value = self.lower_expr(value, ctx)?;
+            let hir_value = match elem_target {
+                Some(t @ (TypeId::F32 | TypeId::F64)) => super::numeric_array::widen_element(hir_value, t),
+                _ => hir_value,
+            };
             self.expected_target_type = None;
 
             let elem_ty = match inferred_ty {
-                TypeId::VOID if elem_target.is_some() => hir_value.ty,
+                _ if elem_target.is_some() && (inferred_ty == TypeId::VOID || elem_target == Some(hir_value.ty)) => hir_value.ty,
                 ty => ty,
             };
 
