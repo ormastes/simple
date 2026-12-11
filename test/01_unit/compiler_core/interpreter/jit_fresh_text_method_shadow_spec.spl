@@ -1,0 +1,98 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (section 5c)
+# todo: 1125 (doc/08_tracking/todo/todo_db.sdn)
+#
+# The seed JIT frees the fresh receiver of `trim` / `lower` / `upper` /
+# `replace` and treats a text local read through them as a pure read,
+# because the Rust runtime functions never hand back a string they were
+# given (`substring` is not admitted; it is kept here as a negative). A module that defines a function named like that runtime function
+# (as the pure-Simple runtime's `core_string.spl` does) takes the call over,
+# and these definitions keep and return their receiver. Every receiver must
+# stay alive: the kept strings and every result read back after churn.
+#
+# @jit_spec_entry
+
+use std.spec.step
+
+var KEPT: [text] = []
+
+fn rt_string_trim(s: text) -> text:
+    KEPT.push(s)
+    s
+
+fn rt_string_replace(s: text, a: text, b: text) -> text:
+    KEPT.push(s)
+    s
+
+fn rt_slice_text_bytes(s: text, a: i64, b: i64, c: i64) -> text:
+    KEPT.push(s)
+    s
+
+fn bang(w: text) -> text:
+    w + "!"
+
+fn cut(w: text) -> text:
+    w.substring(0, 2) + "."
+
+fn trimmed_param(s: text) -> text:
+    s.trim()
+
+var RESULTS: [text] = []
+
+fn fresh_receivers(w: text) -> i64:
+    val t = bang(w).trim()
+    val r = bang(w + "r").replace("x", "y")
+    val u = bang(w + "s").substring(0)
+    val p = trimmed_param(bang(w + "p"))
+    RESULTS.push(t)
+    RESULTS.push(r)
+    RESULTS.push(u)
+    RESULTS.push(p)
+    t.len() + r.len() + u.len() + p.len()
+
+fn accum(n: i64) -> text:
+    var s = "ab" + "cd"
+    var i = 0
+    while i < n:
+        s = cut(s.trim())
+        i = i + 1
+    s
+
+fn churn() -> i64:
+    var k = 0
+    var acc = 0
+    while k < 3000:
+        val junk = "zzzzzzzz" + "{k}"
+        acc = acc + junk.byte_len()
+        k = k + 1
+    acc
+
+describe "seed JIT text method release with a co-compiled runtime function":
+    it "negative: fresh receivers kept by a co-compiled trim/replace/substring stay alive":
+        step("Verify: the kept receivers and the results read back after churn")
+        KEPT = []
+        RESULTS = []
+        expect(fresh_receivers("wq")).to_equal(3 + 4 + 4 + 4)
+        churn()
+        expect(RESULTS[0]).to_equal("wq!")
+        expect(RESULTS[1]).to_equal("wqr!")
+        expect(RESULTS[2]).to_equal("wqs!")
+        expect(RESULTS[3]).to_equal("wqp!")
+        expect(KEPT.len()).to_equal(4)
+        expect(KEPT[0]).to_equal("wq!")
+        expect(KEPT[1]).to_equal("wqr!")
+        expect(KEPT[2]).to_equal("wqs!")
+        expect(KEPT[3]).to_equal("wqp!")
+
+    it "negative: an accumulator read through a keeping co-compiled trim stays alive":
+        step("Verify: every overwritten value reads back after churn")
+        KEPT = []
+        expect(accum(3)).to_equal("abcd...")
+        churn()
+        expect(KEPT.len()).to_equal(6)
+        expect(KEPT[0]).to_equal("abcd")
+        expect(KEPT[1]).to_equal("abcd")
+        expect(KEPT[2]).to_equal("abcd.")
+        expect(KEPT[3]).to_equal("abcd.")
+        expect(KEPT[4]).to_equal("abcd..")
+        expect(KEPT[5]).to_equal("abcd..")

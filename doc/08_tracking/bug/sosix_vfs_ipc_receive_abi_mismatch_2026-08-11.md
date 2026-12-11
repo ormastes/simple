@@ -62,3 +62,28 @@ change. A dedicated nonblocking completion pump owns each reply endpoint.
 5. `sosix_async_read/write` submit without receiving; a completion worker
    performs receive and terminal transition.
 
+
+## 2026-12-11 lane I (work/rel100-ss2-lane-i-20261211) — re-read at release/1.0.0, stays OPEN
+
+Source state against the "Contradiction" list:
+
+- The required resolution's first half landed as written: versioned
+  owned-copy syscalls 132/133 exist, the VFS service receives with
+  `ipc_recv_owned_v1_into` and replies with `ipc_reply_owned_v1`
+  (pinned by `test/01_unit/os/services/vfs/vfs_ipc_wire_spec.spl`), and the
+  SOSIX client side (`src/os/sosix/fs/async_client_v1.spl`,
+  `completion_receive_transport.spl`, `registered_buffer_client_v1.spl`)
+  submits with 132 and polls 133 exactly once per progress call.
+- Acceptance 2 holds for 133: empty is `-EAGAIN`, a zero-length message is 32.
+- The shim/handler documentation contradiction is fixed in this change:
+  `src/os/kernel/abi/syscall_shim_ipc.spl` documented syscall 21 as
+  `(port, buffer, capacity) -> bytes` and syscall 20 as `(port, ptr, len)`;
+  both now describe what `_handle_ipc_send_state` / `_handle_ipc_recv_state`
+  implement (20: tagged copied form or legacy metadata form; 21:
+  `(port, timeout)` returning a materialized kernel address) and name 133 as
+  the caller-buffer receive.
+
+Still open: acceptance 3-5 need a real request/reply round trip with
+`SosixOperationId` correlation and a completion worker, in a booted guest.
+None was run here. `src/os/sosix/io_rw.spl` still exists (row G3 of the SOSIX
+unification plan retires it after AC-3b).

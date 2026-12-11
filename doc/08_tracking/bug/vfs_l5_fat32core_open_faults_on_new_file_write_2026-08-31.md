@@ -437,3 +437,20 @@ still reports `9 fixture(s) OK` on this run.
 
 Repro needs the OVMF-pflash QEMU gate (`check-simpleos-vfs-server-roundtrip-ovmf.shs`) and a kernel
 build; not runnable on this host in the time box. Status unchanged: open.
+
+## 2026-12-11 lane I (work/rel100-ss2-lane-i-20261211) — fix present at release/1.0.0; host specs now run
+
+Both fixes this record describes are in the tree: `rt_unwrap_or_trap`
+identifies the enum by `hdr.type != HEAP_ENUM`
+(`examples/09_embedded/simple_os/arch/common/boot/freestanding_value_registry_impl.h:174`),
+and `fat32_sync_entry_size` (`src/lib/nogc_async_mut/fs_driver/fat32_dir_ops.spl:465`)
+is called from `fat32_close`, `fat32_write` and `fat32_write_4k_overwrite`.
+
+The "regression specs cannot run on the seed" note above no longer holds:
+`test/01_unit/lib/driver/fat32_file_io_spec.spl` is 16/16 on the current seed
+interpreter (aarch64 Linux). The OVMF gate
+`check-simpleos-vfs-server-roundtrip-ovmf.shs` was not re-run here (x86_64
+kernel build + QEMU not available on this host); the 8-of-8 transcript above
+is from 2026-09-01. The lazy-allocation gap listed under "Filed, not fixed
+here" is still open and belongs with
+`simpleos_syscall_mount_table_bypass_2026-08-24.md` (directory-entry identity).

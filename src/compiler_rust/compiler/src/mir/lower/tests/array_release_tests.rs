@@ -683,7 +683,7 @@ fn string_local_is_not_dropped_on_an_exit_edge() {
         f.blocks
             .iter()
             .flat_map(|b| &b.instructions)
-            .filter(|i| matches!(i, MirInst::Drop { ty, .. } if *ty == crate::hir::TypeId::STRING))
+            .filter(|i| crate::mir::string_release_owner::released_string(i).is_some())
             .count()
     };
     let plain = drops("        val s = \"a\" + \"b\"\n        acc = acc + s.len()\n");

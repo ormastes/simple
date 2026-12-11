@@ -1,0 +1,110 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (section 5c)
+# todo: 1125 (doc/08_tracking/todo/todo_db.sdn)
+#
+# A fresh text made while a transient scope is live is owned by that scope:
+# the scope end frees it, and a kept string made right after may take its
+# address. The seed JIT's block-end release of that local must then free
+# nothing -- the ownership is decided when the string is made
+# (`rt_string_unscoped`), never at the release. Each form opens and ends the
+# scope through a wrapper, so no name-based poison sees the scope calls.
+#
+# @jit_spec_entry
+
+use std.spec.step
+
+extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+fn sb() -> bool:
+    rt_transient_array_scope_begin()
+
+fn se() -> bool:
+    rt_transient_array_scope_end()
+
+fn bang(w: text) -> text:
+    w + "!"
+
+fn fill(keep: [text], w: text, d: text, n: i64):
+    var m = 0
+    while m < n:
+        keep.push(w.replace("d", d))
+        m = m + 1
+
+fn by_replace(keep: [text], w: text, d: text) -> i64:
+    val x = sb()
+    val t = w.replace("c", "X")
+    val n = t.len()
+    val y = se()
+    fill(keep, w, d, 3000)
+    n
+
+fn by_concat(keep: [text], w: text, d: text) -> i64:
+    val x = sb()
+    val t = w + "!"
+    val n = t.len()
+    val y = se()
+    fill(keep, w, d, 3000)
+    n
+
+fn by_call(keep: [text], w: text, d: text) -> i64:
+    val x = sb()
+    val t = bang(w)
+    val n = t.len()
+    val y = se()
+    fill(keep, w, d, 3000)
+    n
+
+fn by_trim(keep: [text], w: text, d: text) -> i64:
+    val x = sb()
+    val t = w.trim()
+    val n = t.len()
+    val y = se()
+    fill(keep, w, d, 3000)
+    n
+
+# Runs `form` 20 times, keeping strings the size of the form's result (the
+# replacement `d`), then counts kept strings that no longer read back.
+fn bad_kept(form: i64, d: text) -> i64:
+    val w = "  abcdef" + "ghijkl  "
+    var keep: [text] = []
+    var i = 0
+    while i < 20:
+        if form == 0:
+            by_replace(keep, w, d)
+        elif form == 1:
+            by_concat(keep, w, d)
+        elif form == 2:
+            by_call(keep, w, d)
+        else:
+            by_trim(keep, w, d)
+        i = i + 1
+    var pads: [text] = []
+    var p = 0
+    while p < 20000:
+        pads.push(w.replace("e", "ZZZZ"))
+        p = p + 1
+    var bad = 0
+    var j = 0
+    while j < keep.len():
+        if keep[j] != "  abc" + d + "efghijkl  ":
+            bad = bad + 1
+        j = j + 1
+    bad
+
+describe "seed JIT text release of a string a transient scope owned":
+    it "negative: a replace result made in a scope is not released after the scope end":
+        step("Verify: every kept string reads back")
+        expect(bad_kept(0, "Y")).to_equal(0)
+
+    it "negative: a concat result made in a scope is not released after the scope end":
+        step("Verify: every kept string reads back")
+        expect(bad_kept(1, "YY")).to_equal(0)
+
+    it "negative: a fresh call result made in a scope is not released after the scope end":
+        step("Verify: every kept string reads back")
+        expect(bad_kept(2, "YY")).to_equal(0)
+
+    it "negative: a trim result made in a scope is not released after the scope end":
+        step("Verify: every kept string reads back")
+        expect(bad_kept(3, "Y")).to_equal(0)
