@@ -8,7 +8,8 @@
 # to a full build when it returns false. The owner of a REUSE handle calls
 # signed_build_snapshot_release_v1 (idempotent; later calls are no-ops).
 use app.io.mod.{secure_temp_dir, dir_remove_all, directory_fsync,
-    file_is_regular_no_follow, file_size_raw, file_copy, file_hash_sha256}
+    file_is_regular_no_follow, file_size_raw, file_copy, file_fsync,
+    file_hash_sha256}
 use app.build.host_path_policy.{build_host_abs_path_valid_v1}
 use app.build.signed_build_stream.{SignedBuildArtifactStreamV2,
     SIGNED_BUILD_ARTIFACT_MAX_CHUNK_BYTES_V2,
@@ -74,7 +75,14 @@ fn _snapshot_digest_descriptor_v1(file: RetainedFile) -> Result<text, text>:
         return Ok(hex)
     Err("snapshot-hash-unavailable")
 
+# Non-Linux fallback. Chunked retained reads + pure-Simple SHA-256 are ~800x
+# slower than native (bug signed_build_snapshot_chunked_hash_no_native_fd_stream_2026-12-11),
+# so above this cap the facade refuses (caller does FULL_BUILD).
+val SIGNED_BUILD_SNAPSHOT_CHUNKED_HASH_CAP_V1: i64 = 1048576
+
 fn _snapshot_digest_chunks_v1(file: RetainedFile, length: i64) -> Result<text, text>:
+    if length > SIGNED_BUILD_SNAPSHOT_CHUNKED_HASH_CAP_V1:
+        return Err("snapshot-hash-unavailable")
     var sha = sha256_stream_v1_new()
     var offset: i64 = 0
     while offset < length:
@@ -128,7 +136,9 @@ fn signed_build_snapshot_release_v1(handle: SignedBuildSnapshotHandleV1) -> bool
 
     Idempotent: once the descriptor is closed a later call does nothing and
     returns false (no second dir_remove_all). Returns false when the native
-    close or the root removal fails.
+    close or the root removal fails. If dir_remove_all fails on the first call
+    the private root leaks: the descriptor is already closed, so later calls
+    return false without retrying the removal.
     """
     if handle.file.closed: return false
     var owned = handle.file
@@ -157,13 +167,27 @@ fn snapshot_signed_build_artifact_v2(source_path: text,
         return _private_snapshot_reject_v2("snapshot-copy-failed", root)
     if not file_is_regular_no_follow(output):
         return _private_snapshot_reject_v2("snapshot-not-durable", root)
+    @when(os="linux"):
+    val path_flushed = true
+    @else:
+    # retained_file_sync refuses read-only descriptors off Linux: flush the
+    # private copy by path before the retained open.
+    val path_flushed = file_fsync(output)
+    @end
+    if not path_flushed:
+        return _private_snapshot_reject_v2("snapshot-not-durable", root)
     val opened = retained_file_open_under_root_v1(root,
         SIGNED_BUILD_SNAPSHOT_LEAF_V1, max_bytes as u64)
     if opened.is_err():
         return _private_snapshot_reject_v2("snapshot-handle-unavailable", root)
     val file = opened.unwrap()
-    # Flush the exact retained descriptor, not a reopened pathname.
-    if not retained_file_sync(file) or not directory_fsync(root):
+    @when(os="linux"):
+    # Flush the exact retained descriptor (Linux permits read-only fsync).
+    val descriptor_flushed = retained_file_sync(file)
+    @else:
+    val descriptor_flushed = true
+    @end
+    if not descriptor_flushed or not directory_fsync(root):
         _snapshot_close_v1(file)
         return _private_snapshot_reject_v2("snapshot-not-durable", root)
     val copied_size = file.size as i64
