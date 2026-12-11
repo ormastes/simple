@@ -9,7 +9,12 @@
 # lane only when the owner advertised it and its own host probe passes; otherwise file IPC, with
 # the reason stated. Default-on waits for a deployed seed whose interpreter dispatches the
 # named-pipe externs (windows_abi.rs, todo 1132) -- an older seed aborts on the first pipe call.
-use std.io_runtime.{file_exists, read_file_text, file_write, host_os, getpid, time_now_unix_micros, cwd}
+# So the client gate is the INTERPRETER, not the host OS (no runtime can ask "is this extern
+# callable" without aborting): the owner, whose successful listen proved its interpreter
+# dispatches the externs, advertises `exe <path>|<size>` on a second line, and a client uses
+# the lane only when it runs that same binary. Any other client (mixed seeds) keeps file IPC.
+use std.io_runtime.{file_exists, read_file_text, file_write, file_size, host_os, getpid, time_now_unix_micros, cwd}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
 use std.nogc_sync_mut.io.local_ipc_v1.{local_unix_peer_identity_class_v1, local_unix_connect_v1, LocalUnixPeerIdentityClassV1}
 use std.nogc_sync_mut.io.windows_named_pipe_v1.{windows_named_pipe_path_v1}
 
@@ -85,17 +90,45 @@ pub fn ipc_lane_advertise(daemon_dir: text, probe: IpcLaneProbeV1) -> bool:
         case IpcLaneV1.Socket:
             if probe.endpoint == "":
                 return file_write(lane_file(daemon_dir), "file")
-            file_write(lane_file(daemon_dir), "socket {probe.endpoint}")
+            file_write(lane_file(daemon_dir), "socket {probe.endpoint}\nexe {ipc_lane_interpreter_identity()}")
         case IpcLaneV1.File: file_write(lane_file(daemon_dir), "file")
+
+# `<path>|<size>` of the running interpreter binary, or "" when it cannot be named.
+@allow(primitive_api)  # interpreter identity is host path text by nature
+pub fn ipc_lane_interpreter_identity() -> text:
+    val p = self_exe_path() ?? ""
+    if p == "": "" else: "{p}|{file_size(p)}"
+
+fn advert_text(daemon_dir: text) -> text:
+    val p = lane_file(daemon_dir)
+    if file_exists(p): read_file_text(p) else: ""
+
+fn advert_line(advert: text, key: text) -> text:
+    for raw in advert.split("\n"):
+        val l = raw.trim()
+        if l.starts_with("{key} "): return l.substring(key.len() + 1).trim()
+    ""
 
 # The advertised endpoint, or "" when the owner advertises file IPC (or nothing).
 @allow(primitive_api)  # daemon dir path is host text by nature
 pub fn ipc_lane_owner_endpoint(daemon_dir: text) -> text:
-    val p = lane_file(daemon_dir)
-    if not file_exists(p):
-        return ""
-    val w = read_file_text(p).trim()
-    if w.starts_with("socket "): w.substring(7).trim() else: ""
+    advert_line(advert_text(daemon_dir), "socket")
+
+# Client gate over an advertisement: Socket only when the owner names an interpreter and it is
+# this client's interpreter (`own_identity`); else file IPC with the reason.
+@allow(primitive_api)  # advertisement and identity are host text by nature
+pub fn ipc_lane_client_gate(advert: text, own_identity: text) -> IpcLaneProbeV1:
+    val ep = advert_line(advert, "socket")
+    if ep == "":
+        return ipc_lane_file("owner did not advertise a socket lane; using file IPC")
+    val owner_id = advert_line(advert, "exe")
+    if owner_id == "":
+        return ipc_lane_file("owner advertised {ep} without an interpreter identity; using file IPC")
+    if own_identity == "":
+        return ipc_lane_file("this client cannot name its interpreter; owner advertised {ep}; using file IPC")
+    if owner_id != own_identity:
+        return ipc_lane_file("owner interpreter {owner_id} differs from this interpreter {own_identity} (pipe externs may be missing); using file IPC")
+    IpcLaneProbeV1(lane: IpcLaneV1.Socket, reason: "owner serves {ep} on this interpreter", endpoint: ep)
 
 @allow(primitive_api)  # lane word / daemon dir path / advertise flag are host text and bool by nature
 pub fn ipc_lane_owner_advertises_socket(daemon_dir: text) -> bool:
@@ -116,10 +149,11 @@ pub fn ipc_lane_effective_probe() -> IpcLaneProbeV1:
 @allow(primitive_api)  # daemon dir path is host text by nature
 pub fn ipc_lane_transport_for(daemon_dir: text) -> IpcLaneProbeV1:
     # Cheap path first: no advertisement means file IPC without probing the host.
-    val ep = ipc_lane_owner_endpoint(daemon_dir)
+    val advert = advert_text(daemon_dir)
+    val ep = advert_line(advert, "socket")
     if ep == "":
         return ipc_lane_file("owner did not advertise a socket lane; using file IPC")
     val local = ipc_lane_host_probe()
     match ipc_lane_choose(local, true):
-        case IpcLaneV1.Socket: IpcLaneProbeV1(lane: IpcLaneV1.Socket, reason: "owner serves {ep}", endpoint: ep)
+        case IpcLaneV1.Socket: ipc_lane_client_gate(advert, ipc_lane_interpreter_identity())
         case IpcLaneV1.File: ipc_lane_file("{local.reason}; owner advertised {ep}")
