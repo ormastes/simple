@@ -1,5 +1,7 @@
 # MSVC retention lost the matrix evidence and compiler candidate
 
+**Status:** FIXING — projected from `bug_db.sdn` status `fixing` on 2026-12-11; this record had no Status line.
+
 Bug: `msvc_multidrive_retention_loses_stage2_evidence_2026_11_30` (P1).
 
 Run 46322155045, job 141532508469, source

@@ -1,5 +1,7 @@
 # native_const_type_void_untyped_if_match_value_join_2026-12-03 (P1, workaround — lane-only source workaround active; compiler fix open)
 
+**Status:** OPEN (P1) — projected from `bug_db.sdn` status `open` (lane-only workaround active) on 2026-12-11; this record had no Status line.
+
 ## Symptom
 
 The p4clean lane P3b (Stage 3 shard build, `--link-mode=dynlib`,

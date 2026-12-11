@@ -1,4 +1,6 @@
 # Project statistics self-hosted generation blocked
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — Status Resolved; PPTX generated and validated, specs pass
 ## Verified 2026-11-25 — feature system spec re-run green on release/1.0.0
 

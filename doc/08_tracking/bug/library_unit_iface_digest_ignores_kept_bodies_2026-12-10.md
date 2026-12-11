@@ -1,5 +1,7 @@
 # Library unit iface digest ignores the bodies an importer lowers
 
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+
 - **Severity:** P2 (stale reuse: wrong code, no error)
 - **Found:** 2026-12-10, Fable review of `work/lib-unit-iface-lowering-20261210` (`9eb817bf90e`)
 - **Code:** `src/compiler/80.driver/driver_build/library_unit_iface_v1.spl:72`

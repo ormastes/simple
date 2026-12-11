@@ -1,4 +1,6 @@
 # `VulkanVmExecutor.run_source` clobbers arena DATA on every call — unusable as-is for K6's cross-cell persistence contract
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

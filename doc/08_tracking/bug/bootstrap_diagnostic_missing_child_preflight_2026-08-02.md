@@ -1,4 +1,6 @@
 # Bootstrap diagnostic sweep missing-child preflight
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — ...e` before launching parallel work. ## Fix and evidence The harness now rejects a missing o
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

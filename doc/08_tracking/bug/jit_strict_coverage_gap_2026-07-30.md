@@ -1,5 +1,7 @@
 # SIMPLE_JIT_STRICT coverage gap (2026-07-30, part 2 of the fail-open fix)
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Verified closed 2026-11-25 (release/1.0.0 @ a19165ae174, code inspection)
 
 The §2 fix is present at HEAD: both HIR and MIR lowering error paths route

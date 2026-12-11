@@ -1,5 +1,7 @@
 # Rich-query needle width must remain byte-based
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 Source finding, not executed reproduction. Runtime NOT_RUN. Selected design
 #7425 makes text.len count code points while substring/byte_at remain byte APIs.
 

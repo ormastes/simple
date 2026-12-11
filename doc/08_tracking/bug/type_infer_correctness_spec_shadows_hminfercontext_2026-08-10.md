@@ -1,4 +1,6 @@
 # type_infer_correctness_spec.spl shadows HmInferContext with a 1-field stand-in
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## RESOLVED — re-verified 2026-11-25 (header corrected; was misleadingly "Open 2026-09-16")
 
 The 2026-09-16 normalization pass stamped "Open — needs owner triage" above

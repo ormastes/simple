@@ -1,5 +1,7 @@
 # OPEN: --whole loses documentation discovery provenance
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 Actual Phase1 bootstrap-diagnostic collection on frozen bef326b90a19fbe6e04a990733da1980affafa58 ran `test test --whole --list`. It listed18,977 spec paths, but only3 source-comment fixtures and113 Markdown files/22blocks, all under test/. Neither production source roots nor configured documentation roots were selected. No assertions ran; a generic zero-total doctest success line is not whole-test evidence.
 
 `TestOptions.whole` already exists and defaultsfalse. `doctest_discovery_scope_path` uses it to distinguish repository-wide documentation from the explicit positional spec root. The parser's `--whole` arm only set run_all/sdoctest/spl_doctest and omitted the whole constructor argument. Add a local whole=false, set it only for --whole, and pass whole:whole to TestOptions. Preserve --all and ordinary explicit-target behavior. No type/layout or scope-helper change is required. Latest source2f590a0ee5e465f8ba2bce7ca6349d3acbadd2f9 has identical parser bytes before this change.

@@ -1,4 +1,6 @@
 # `*_log_modes_spec.spl`: nested `bin/simple run <app>/main.spl` subprocess returns empty stdout under `bin/simple test`, but the identical command succeeds run standalone
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

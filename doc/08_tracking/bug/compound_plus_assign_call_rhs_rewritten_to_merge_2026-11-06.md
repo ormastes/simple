@@ -1,5 +1,7 @@
 # `t += f()` is rewritten to `t.merge(f())` before compiler lowering
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 - **Found:** 2026-11-06 while pinning assignment evaluation order (data plan W2a).
 - **Where:** `src/compiler/10.frontend/desugar/collection_desugar.spl`, `try_rewrite_compound_assign`.
 - **Symptom:** In the compiler path, the desugar treats every `+=` whose right-hand side is not a definite scalar addend as array concatenation. It rewrites `arr[i] += w2a_rhs(2)` into the method call `arr[i].merge(w2a_rhs(2))`. The pass has no type information, so an integer element is also given a `merge` call. Lowered MIR therefore evaluates the receiver index before the right-hand side (`i,rhs`), not RHS first as owner decision 2026-11-06 (option b) requires.

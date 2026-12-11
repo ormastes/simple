@@ -1,4 +1,6 @@
 # Membership queries (.contains/.has/in): untagged needle in the seed LLVM backend
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## OPEN — triaged 2026-11-25: 3/4 sites fixed; last site is seed-LLVM-only, needs an llvm-feature seed build
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

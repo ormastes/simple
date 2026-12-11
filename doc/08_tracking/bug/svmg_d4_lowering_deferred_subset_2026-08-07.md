@@ -1,5 +1,7 @@
 # SVM-G Task D4 lowering pass — deferred subset (design §4.4)
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 ## 2026-11-25 — both gaps verified resolved on release/1.0.0
 
 Verified 2026-11-25 (worktree wt-p3-bas, Windows x86_64, tracked self-hosted

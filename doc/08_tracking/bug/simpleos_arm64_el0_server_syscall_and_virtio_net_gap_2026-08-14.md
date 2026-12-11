@@ -1,4 +1,6 @@
 # SimpleOS ARM64 EL0 server syscall and VirtIO-net gap (2026-08-14)
+
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

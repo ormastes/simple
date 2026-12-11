@@ -1,5 +1,7 @@
 # Interpreter sampler name publication and timer retirement
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 Owner: interpreter sampler maintenance. Source repair prepared; focused owner checks passed, full integration verification waiting.
 
 PR #7500 head `95156319e2a68c8c6832ecda2551e994281e0717` enables a non-Unix sampling thread. The sampler originally published names as independent pointer and length atomics in stack slots and the current-expression marker. A writer changing a long name to a short name could be sampled between those stores. The resulting histogram entry reached `slot_name` and `from_raw_parts` with an out-of-allocation length. Interning/leaking the text protects its lifetime, not a mismatched length. This native Rust sampler is the owner of the concurrency defect; a pure-Simple caller cannot repair its atomic publication protocol.

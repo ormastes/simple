@@ -1,4 +1,6 @@
 # ByteSpan.starts_with dropped from the SimpleOS kernel closure and silently replaced by a nil-returning WEAK stub
+
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
 ## Triage 2026-11-25 — guards present in source; closure still gated on a seed redeploy + kernel-closure run
 
 Re-checked at `origin/release/1.0.0` HEAD `0819b116ecb`: both defences

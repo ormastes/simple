@@ -1,4 +1,6 @@
 # Stage 2 Native SSpec Runner Process Crash
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-11-25 — ABI FIXED and admitted for the NVMe Phase 2 path (was mislabeled "Open — needs owner triage")
 
 ## Verification note — 2026-11-25 (release/1.0.0 P2 batch)

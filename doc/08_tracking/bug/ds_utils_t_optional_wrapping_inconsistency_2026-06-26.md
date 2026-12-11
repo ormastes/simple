@@ -1,5 +1,7 @@
 # Bug: ds_utils T? return inconsistently wraps in Option::Some
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 ## Closed 2026-09-13 — `T?` returns no longer wrap in `Option::Some`
 - **measured** (Windows Rust seed v1.0.0-rc.1, `bin/simple run`): impl methods `fn peek() -> i64?`, `me pop() -> i64?` and a free `fn free_peek(...) -> i64?` all printed bare values (`peek=20`, `pop=20`, `free=7`) and bare `nil` on empty (`empty_peek=nil`, `free_empty=nil`) — no `Option::Some(...)` / `Option::None` leakage in either the impl-method or free-function arm.
 - **measured**: same result under both `SIMPLE_EXECUTION_MODE=interpret` and `=jit`.

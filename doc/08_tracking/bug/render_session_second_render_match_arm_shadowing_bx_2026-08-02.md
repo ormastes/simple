@@ -1,4 +1,6 @@
 # Second full-layout render on one SimpleWebRenderSession dies: "WebLayoutManager has no field bx"
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — ... one session (documented in-spec). ## Fix directions Either rename the arm binding (cheap,
 
 ## Re-verification 2026-11-25 (p2w4-ac lane, release/1.0.0)

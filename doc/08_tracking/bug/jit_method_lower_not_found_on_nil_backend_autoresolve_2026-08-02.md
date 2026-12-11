@@ -1,4 +1,6 @@
 # JIT: "method lower not found on nil" during engine2d backend auto-resolution
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — fixed at .spl call sites, verified both engines; residual tracked in jit_game2d bug
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

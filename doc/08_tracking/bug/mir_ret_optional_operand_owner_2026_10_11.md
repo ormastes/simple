@@ -1,5 +1,7 @@
 # Optional return operand coalescing loses MIR owner
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 OPEN; GitHub https://github.com/ormastes/simple/issues/3036. Actual C36 mir_verify on source a9b5343d9dfbb9e6a38e074d7162092c58191b34 has HIR95 PASS then MIR19 errors in graph return accessors: four coalesced MirOperand optional locals lose owner; enum patterns belong to MirOperandKind and MirConstValue.
 
 Reviewed source workaround 35112626d670a52393a6d6e0f62a206ce03326d6 adds explicit MirOperand locals and qualified patterns with four canonical source markers. Native HIR/MIR/object replay and runtime fixture remain PENDING. No global optional/coalesce repair or bootstrap qualification claimed.

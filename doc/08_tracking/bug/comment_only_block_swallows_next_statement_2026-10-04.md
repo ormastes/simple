@@ -1,5 +1,7 @@
 # Comment-only block body silently swallows the next statement (2026-10-04)
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 **Severity:** P1 — silent miscompile, no diagnostic.
 **Components:** pure-Simple parser `src/compiler/10.frontend/core/parser_stmts.spl`
 `parse_block` (flat-body rule, lines ~391-398); Rust seed parser shows the same behavior.

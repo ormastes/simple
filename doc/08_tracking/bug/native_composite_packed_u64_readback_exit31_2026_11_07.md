@@ -1,5 +1,7 @@
 # Pure native composite packed U64 readback exits31
 
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+
 ID: native_composite_packed_u64_readback_exit31_2026_11_07
 Severity: P2. Status: fix-implemented-verification-pending. Owner claim waiting_verify by explicit agreement; no semantic pass or closure.
 

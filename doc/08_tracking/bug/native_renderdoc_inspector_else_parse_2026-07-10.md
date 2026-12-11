@@ -1,5 +1,7 @@
 # Native RenderDoc Inspector `Else` Parse Failure
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Resolved 2026-11-25 (release/1.0.0, worktree wt-p3-baf) — parse failure no longer reproduces
 
 The reproduction command from this entry now passes on the tracked

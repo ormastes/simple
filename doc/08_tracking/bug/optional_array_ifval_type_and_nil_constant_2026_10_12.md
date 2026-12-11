@@ -1,5 +1,7 @@
 # Optional array binding type lost before MIR
 
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+
 The real new Simple producer rejects a 19-line Optional([any])/if-val loop with MirType.Tuple (3.974s, exit1, no object). Its HIR cache already records both `items` symbols as Array(Any). The four HIR val/var lowering paths infer the payload for the symbol but place only the explicit source annotation into HirStmtKind.Let.type_; that annotation is absent for `if val`. MIR deliberately reads the Let field instead of the symbol table, losing the proven payload type.
 
 The candidate carries Array/Slice payload type into that existing Let field only when `bind_optional_payload` is true and no explicit annotation exists. All four existing val/var paths are covered. Ordinary `val items = input.?` keeps its nullable type; tuple, Any, scalar and record cases remain unchanged. No runtime tag, nil check, ownership, layout or API changes.

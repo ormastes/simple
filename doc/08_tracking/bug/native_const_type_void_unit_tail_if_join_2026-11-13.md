@@ -1,5 +1,7 @@
 # native_const_type_void_unit_tail_if_join_2026-11-13 (P1, fix-implemented-verification-pending -- MIR lowering hardened; native Phase 2 / Stage 3 rebuild verification pending)
 
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+
 ## Symptom
 The frozen Windows Phase 2 pure-Simple compiler
 (`/c/dev/wt-lane2/build/diag-phase4/phase2.exe`) native-building

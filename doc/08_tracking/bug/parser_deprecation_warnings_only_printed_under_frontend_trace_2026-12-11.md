@@ -1,4 +1,6 @@
 # Parser warnings reach users only under frontend trace
+
+**Status:** OPEN (P3) — projected from `bug_db.sdn` status `open` on 2026-12-11; this record had no Status line.
 ## Open 2026-12-11 (P3, UX decision), found in Fable review of #15977
 
 `parser_warn` (`src/compiler/10.frontend/core/parser.spl`) appends to

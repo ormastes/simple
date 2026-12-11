@@ -1,5 +1,7 @@
 # T16 — blend-span kernels are unreachable as a native ABI symbol: three divergent implementations, only two complete
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 ## Verification 2026-11-25 (worktree wt-p2w6-ah, release/1.0.0 HEAD f3fb8f24dc9)
 
 - **measured (source inspection)** — all three registration layers are present

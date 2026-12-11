@@ -1,4 +1,6 @@
 # Engine2D BackendProbeResult missing is_hardware/strict_failure_without_fallback (present on 3D counterpart)
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

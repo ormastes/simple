@@ -1,5 +1,7 @@
 # Bug: Interpreter local-slot aliasing when cross-module fn receives local object arg
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Closed 2026-09-13 — does not reproduce: the cross-module local is re-initialized every call
 - **measured** — probe reproducing every listed trigger condition (spec under
   `test/01_unit/...`, `fn build` in an imported sibling module, local `var w = buf_new()`,

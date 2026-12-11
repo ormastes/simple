@@ -1,5 +1,7 @@
 # Imported Value constructor receiver on baked native producer
 
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+
 2026-10-16. Source candidate only; native verification UNRUN; DB reconciliation
 pending. Recovery base67ba74d9acbaa998d5efcb3c162bf61a63f839d0.
 

@@ -1,4 +1,6 @@
 # KV260 tiny-BRAM SoC: firmware runs TWICE per reset on silicon (GHDL runs once)
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Open 2026-09-16 — needs owner triage
 ## Triage 2026-11-25 — still OPEN, silicon-only; blocked on physical KV260 hardware
 

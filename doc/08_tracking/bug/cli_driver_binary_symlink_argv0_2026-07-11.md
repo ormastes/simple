@@ -1,4 +1,6 @@
 # `_cli_driver_binary()` seed-sibling lookup fails under symlinked argv0
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — durable fix landed in src/app/io/cli_ops.spl, verified by probe
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

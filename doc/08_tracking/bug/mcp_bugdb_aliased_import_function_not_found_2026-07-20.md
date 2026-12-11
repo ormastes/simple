@@ -1,5 +1,7 @@
 # `mcp_bugdb_spec.spl`: aliased free-function import unresolved (`file_exists as file_exists_backend`)
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Note 2026-11-25 (p2w3-af lane, release/1.0.0, pinned Windows seed)
 
 Re-probed the exact mechanism on the pinned seed (`bin/simple.exe`, Rust seed

@@ -1,4 +1,6 @@
 # `[T]` deprecation dedupe keyed on message text
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Fixed 2026-12-11 (P4), found in Fable review of #15977
 
 `parser_warn_bracket_generic` suppressed a repeat only on identical text. An

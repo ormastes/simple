@@ -1,5 +1,7 @@
 # cmake_array_append_native_2026_10_16
 
+**Status:** FIXED — projected from `bug_db.sdn` status `verified` on 2026-12-11; this record had no Status line.
+
 Date: 2026-10-16. Database reconciliation pending: no qualified bug database updater is available. Status: source workaround prepared; native controls UNRUN.
 
 The retained main Phase 3 attempt used producer `0cd6d7c598f20af768774d68bc434f6a0b6660f6194a2e34e7eff48946e1aa9b` and source `c1f630e7a05d539852f53444231d4f90fd76d6a4`. Module `compiler.backend.cmake_gen` emitted 25 fatal diagnostic rows, starting with `unresolved method call: append`. These are diagnostics, not 25 failed modules. Remote base `67ba74d9acbaa998d5efcb3c162bf61a63f839d0` retains 25 `parts.append` sites and three untyped empty arrays in its three pure rendering functions.

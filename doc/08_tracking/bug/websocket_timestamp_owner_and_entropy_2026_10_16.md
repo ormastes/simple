@@ -1,5 +1,7 @@
 # WebSocket undefined clock owner and predictable nonce/mask generation
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 Date: 2026-10-16. Status: source workaround prepared; native verification UNRUN.
 
 Both nogc_sync_mut/websocket/handshake.spl and frame.spl referenced undefined Platform.timestamp(). Current source and inspected historical aff29/d3fb-parent source provide no corresponding owner. The compile workaround imports the genuine std.nogc_sync_mut.io.time_ops.current_time_ms implementation. Historical timestamp units are unknown; behavioral equivalence of the clock replacement is NOT established.

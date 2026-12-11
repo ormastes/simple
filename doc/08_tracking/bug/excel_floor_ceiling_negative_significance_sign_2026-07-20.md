@@ -1,4 +1,6 @@
 # Bug: `excel_floor`/`excel_ceiling` mishandle negative `significance` (should use `abs(significance)`)
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## RESOLVED 2026-11-25 — suggested fix is applied verbatim; see verification note at bottom
 
 ## Open 2026-09-16 — needs owner triage

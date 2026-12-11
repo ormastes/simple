@@ -1,4 +1,6 @@
 # vhdl_backend_spec: multiple genuine API mismatches after import/rename fixes (22 failures remain)
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Triage 2026-11-25 — still OPEN; repro path updated, 24 failures at release/1.0.0 HEAD
 
 The filed repro target `.spipe_matchers_vhdl_backend_spec.spl` was a

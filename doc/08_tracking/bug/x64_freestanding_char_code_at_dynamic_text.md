@@ -1,4 +1,6 @@
 # BUG: x86_64 freestanding — `char_code_at` mis-decodes on dynamically-built text
+
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — ...` in `src/os/apps/sshd/sshd.spl`. ## Fix (root) Fix the cranelift lowering of `char_code_a
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

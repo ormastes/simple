@@ -1,4 +1,6 @@
 # Web file renderer nil-receiver crash
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Open 2026-09-16 — needs owner triage
 
 ## Triage 2026-11-25

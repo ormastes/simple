@@ -1,5 +1,7 @@
 # SimpleOS libc: float functions cannot be ported to pure Simple (f64 unreliable)
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Triage 2026-11-25 (P2 sweep lane) — still OPEN; closure gated on admitted self-hosted compiler + SimpleOS QEMU
 
 Current state per the 2026-09-22/23 sections below: the decimal-only staging

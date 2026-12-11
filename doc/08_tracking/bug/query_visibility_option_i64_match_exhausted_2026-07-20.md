@@ -1,4 +1,6 @@
 # query_visibility / lsp_query CLIs crash: `Option<i64>` match exhausted on a raw i64
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

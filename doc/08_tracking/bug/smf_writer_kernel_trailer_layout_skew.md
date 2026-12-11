@@ -1,4 +1,6 @@
 # SMF writer/kernel trailer layout skew: toolchain cannot emit a kernel-recognized role-2 library
+
+**Status:** FIXING — projected from `bug_db.sdn` status `fixing` on 2026-12-11; this record had no Status line.
 ## Open 2026-11-25 — the 2026-09-16 "Closed" header was bookkeeping, not a fix; mechanism has since changed (see triage below)
 
 ## Triage 2026-11-25 (work/p2w5-ac-20261125) — still OPEN, but the skew mechanism is gone

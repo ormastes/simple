@@ -1,5 +1,7 @@
 # cache host global caps_lock held across fsync and 64 MB pread plus verify
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 Severity: P1. Location: src/runtime/runtime_cache_host_authority_v1.c:469,472-478
 
 ## Interleaving

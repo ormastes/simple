@@ -1,5 +1,7 @@
 # MCP native score conversion — OPEN
 
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+
 Frozen source 523 reports unresolved `to_int` at `src/app/mcp/main_lazy_ctx_tools.spl:597` during the Phase 2 MCP build. HIR passed 141/141 modules; MIR failed and produced no complete MCP object.
 
 WORKAROUND(mcp-f64-to-int-20261012) uses explicit `as i64` for the existing scaled score conversion. It preserves truncation toward zero for finite representable values. Native compilation and execution passed four assertions covering zero, positive, negative and sub-milli values. Compile exit 0, object 2952 bytes, strict link exit 0, run exit 0.

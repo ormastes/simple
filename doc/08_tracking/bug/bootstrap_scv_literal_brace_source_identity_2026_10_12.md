@@ -1,5 +1,7 @@
 # Bootstrap SCV rejects literal tracked brace filenames
 
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+
 GitHub: https://github.com/ormastes/simple/issues/3340 — OPEN.
 
 Canonical BootstrapProductScv::source_path rejects literal braces in valid tracked source filenames, aborting the mandatory generator SCV post-verification.

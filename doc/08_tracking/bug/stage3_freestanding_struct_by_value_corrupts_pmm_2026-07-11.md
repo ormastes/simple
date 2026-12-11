@@ -1,4 +1,6 @@
 # Stage3 Freestanding Struct-by-Value Corrupts PMM
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — ...**Status (2026-07-17):** Likely fixed by commits `ca1e18c1744a` and `7c30ce49d04f` per tri
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

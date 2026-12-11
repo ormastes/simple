@@ -1,4 +1,6 @@
 # `before_all`/`after_all` unresolved when imported from `std.spipe` (t32_hw specs)
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## RESOLVED 2026-11-25 — hooks implemented in `std.spec` and re-exported by the `std.spipe` alias; verified by code inspection (see note at bottom)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

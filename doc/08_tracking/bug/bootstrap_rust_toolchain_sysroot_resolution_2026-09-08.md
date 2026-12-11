@@ -1,4 +1,6 @@
 # Bootstrap Rust toolchain sysroot resolution
+
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
 ## Source fixed; focused Windows proof pending 2026-09-22
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

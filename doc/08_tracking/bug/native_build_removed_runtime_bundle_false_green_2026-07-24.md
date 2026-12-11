@@ -1,5 +1,7 @@
 # Native-build removed runtime bundle false-green
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 ## Verified closed 2026-11-25 (p2w3-af lane, release/1.0.0 @ 1457ddaa176)
 
 Header was stale ("Open 2026-09-16 — needs owner triage" claiming "no

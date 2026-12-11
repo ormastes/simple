@@ -1,4 +1,6 @@
 # Compiler `Backend` trait is declared nowhere; impls silently unchecked
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-11-25 — defect no longer present at HEAD (verified by source inspection)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

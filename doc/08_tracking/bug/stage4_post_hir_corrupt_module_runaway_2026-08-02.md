@@ -1,4 +1,6 @@
 # Stage4 post-HIR corrupt module runaway
+
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
 ## Closed 2026-11-25 — fix verified on release/1.0.0
 
 `bin/simple.exe test test/01_unit/compiler/driver/hir_function_count_spec.spl

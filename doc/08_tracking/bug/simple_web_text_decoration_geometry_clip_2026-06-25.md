@@ -1,5 +1,7 @@
 # Simple Web Text Decoration Geometry Clip Blocker
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 ## Verified + repaired 2026-11-05 (worktree work/libbug-w6-textdecor-20261105)
 
 Behavioral verification on the Linux/aarch64 evidence lane

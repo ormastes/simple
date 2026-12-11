@@ -1,5 +1,7 @@
 # `.unwrap()` on an optional scalar returns the box ADDRESS under baremetal Cranelift (2026-08-31)
 
+**Status:** OPEN (P3) — projected from `bug_db.sdn` status `open` on 2026-12-11; this record had no Status line.
+
 STATUS: OPEN (compiler bug). Routed around at one call site; NOT fixed.
 Addendum 2026-11-11 (lane ne18): confirmed STILL OPEN — workaround intact at
 `src/os/services/pcimgr/pcimgr.spl:98-133`, no fixing commit on

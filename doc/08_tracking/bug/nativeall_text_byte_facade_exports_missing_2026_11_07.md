@@ -1,5 +1,7 @@
 # Nativeall text/byte facade exports missing
 
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+
 Canonical bug `nativeall_text_byte_facade_exports_missing_2026_11_07`, claimed by root session `01a1afac/nativeall-text-bytes`; this lane does not modify the shared database. Independent lane at source base `5dba5390b5892dafb363e670aed11acb7741480c`.
 
 The retained strict Windows nativeall link contains two rooted missing names, `rt_string_to_byte_array` and `rt_string_from_byte_array`. The two existing C byte facades in runtime_core_io_exports.c use public runtime APIs. The independent audit rejects whole registration of the two broader C provider TUs because other members have caller ABI, UTF-8 policy and cohort compatibility issues; it does not identify a C-private heap crossing in these byte facades. Existing Rust file_ops.rs already owns rt_text_to_bytes and rt_bytes_to_text and the matching RuntimeValue array/string lifecycle, so two typed Rust wrappers provide the narrow owner-coherent repair without importing unrelated provider exports.

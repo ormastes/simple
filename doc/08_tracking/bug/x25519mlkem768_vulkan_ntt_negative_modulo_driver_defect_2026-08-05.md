@@ -1,4 +1,6 @@
 # X25519MLKEM768 Vulkan NTT coefficient mismatch — root-caused: negative-operand `%` on the NVIDIA Vulkan compute path
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-11-25 — acceptance met on the original NVIDIA host 2026-08-05 (see triage note at end)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
