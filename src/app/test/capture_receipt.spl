@@ -1,0 +1,117 @@
+# capture_receipt.spl — SDN receipt for one gallery screenshot (plan D4).
+#
+# A receipt records WHAT was captured and under which provenance, so a gallery
+# image can be re-derived and audited. A receipt is only ever written beside a
+# real image produced by a real app run; capture_receipt_validate() rejects an
+# incomplete or non-hex-digest receipt, so a placeholder cannot pass as one.
+#
+# Kinds: "gui" (pixel framebuffer, PPM) and "terminal" (text session
+# transcript). They stay distinct: a terminal receipt must carry a viewport in
+# columns x rows and never claims a renderer pixel backend.
+
+use common.crypto.sha256.{sha256_bytes}
+use common.image.ppm_decode.{encode_ppm_p6}
+
+struct CaptureReceipt:
+    kind: text            # "gui" | "terminal"
+    product: text         # ide | simpleos | browser | ego
+    app_commit: text      # git sha of the app tree that produced the image
+    sdk_build: text       # compiler/SDK identity (binary path + version line)
+    platform: text        # e.g. windows-x86_64
+    renderer: text        # resolved backend (gui) or "tty" (terminal)
+    fixture: text         # input fixture id/path
+    scenario: text        # scenario name
+    viewport_w: i64
+    viewport_h: i64
+    theme_id: text
+    theme_rev: text
+    icon_pack_id: text
+    icon_pack_rev: text
+    image_path: text
+    image_sha256: text    # lowercase hex of the image file bytes
+    alt_text: text
+
+val RECEIPT_KINDS: [text] = ["gui", "terminal"]
+val RECEIPT_PRODUCTS: [text] = ["ide", "simpleos", "browser", "ego"]
+
+fn capture_receipt_hex(bytes: [u8]) -> text:
+    val digits = "0123456789abcdef"
+    var out = ""
+    for b in bytes:
+        val v = b as i64
+        out = out + digits[v / 16] + digits[v % 16]
+    out
+
+# Digest of the exact PPM bytes that are written for a framebuffer.
+fn capture_receipt_pixels_sha256(pixels: [u32], w: i64, h: i64) -> text:
+    capture_receipt_hex(sha256_bytes(encode_ppm_p6(w as u32, h as u32, pixels)))
+
+fn capture_receipt_bytes_sha256(data: [u8]) -> text:
+    capture_receipt_hex(sha256_bytes(data))
+
+fn _receipt_is_hex64(s: text) -> bool:
+    if s.len() != 64:
+        return false
+    val ok = "0123456789abcdef"
+    for ch in s:
+        if not ok.contains(ch):
+            return false
+    true
+
+fn _receipt_missing(field: text, v: text, problems: [text]) -> [text]:
+    if v == "":
+        return problems + ["empty field: " + field]
+    problems
+
+# Returns the list of problems; empty means the receipt is complete.
+fn capture_receipt_validate(r: CaptureReceipt) -> [text]:
+    var p: [text] = []
+    if not RECEIPT_KINDS.contains(r.kind):
+        p = p + ["kind must be gui|terminal, got: " + r.kind]
+    if not RECEIPT_PRODUCTS.contains(r.product):
+        p = p + ["product must be ide|simpleos|browser|ego, got: " + r.product]
+    p = _receipt_missing("app_commit", r.app_commit, p)
+    p = _receipt_missing("sdk_build", r.sdk_build, p)
+    p = _receipt_missing("platform", r.platform, p)
+    p = _receipt_missing("renderer", r.renderer, p)
+    p = _receipt_missing("fixture", r.fixture, p)
+    p = _receipt_missing("scenario", r.scenario, p)
+    p = _receipt_missing("theme_id", r.theme_id, p)
+    p = _receipt_missing("theme_rev", r.theme_rev, p)
+    p = _receipt_missing("icon_pack_id", r.icon_pack_id, p)
+    p = _receipt_missing("icon_pack_rev", r.icon_pack_rev, p)
+    p = _receipt_missing("image_path", r.image_path, p)
+    p = _receipt_missing("alt_text", r.alt_text, p)
+    if r.viewport_w <= 0 or r.viewport_h <= 0:
+        p = p + ["viewport must be positive"]
+    if not _receipt_is_hex64(r.image_sha256):
+        p = p + ["image_sha256 must be 64 lowercase hex chars"]
+    if r.kind == "terminal" and r.renderer != "tty":
+        p = p + ["terminal receipt renderer must be tty"]
+    if r.kind == "gui" and r.renderer == "tty":
+        p = p + ["gui receipt must not use the tty renderer"]
+    p
+
+fn _sdn_q(s: text) -> text:
+    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+fn capture_receipt_to_sdn(r: CaptureReceipt) -> text:
+    var s = "capture_receipt:\n"
+    s = s + "  schema: capture_receipt_v1\n"
+    s = s + "  kind: " + _sdn_q(r.kind) + "\n"
+    s = s + "  product: " + _sdn_q(r.product) + "\n"
+    s = s + "  app_commit: " + _sdn_q(r.app_commit) + "\n"
+    s = s + "  sdk_build: " + _sdn_q(r.sdk_build) + "\n"
+    s = s + "  platform: " + _sdn_q(r.platform) + "\n"
+    s = s + "  renderer: " + _sdn_q(r.renderer) + "\n"
+    s = s + "  fixture: " + _sdn_q(r.fixture) + "\n"
+    s = s + "  scenario: " + _sdn_q(r.scenario) + "\n"
+    s = s + "  viewport: [" + r.viewport_w.to_string() + ", " + r.viewport_h.to_string() + "]\n"
+    s = s + "  theme: {{id: " + _sdn_q(r.theme_id) + ", rev: " + _sdn_q(r.theme_rev) + "}}\n"
+    s = s + "  icon_pack: {{id: " + _sdn_q(r.icon_pack_id) + ", rev: " + _sdn_q(r.icon_pack_rev) + "}}\n"
+    s = s + "  image: " + _sdn_q(r.image_path) + "\n"
+    s = s + "  image_sha256: " + _sdn_q(r.image_sha256) + "\n"
+    s = s + "  alt_text: " + _sdn_q(r.alt_text) + "\n"
+    s
+
+export CaptureReceipt, RECEIPT_KINDS, RECEIPT_PRODUCTS, capture_receipt_hex, capture_receipt_pixels_sha256, capture_receipt_bytes_sha256, capture_receipt_validate, capture_receipt_to_sdn
