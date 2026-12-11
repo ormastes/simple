@@ -16,27 +16,41 @@
 
 use std.spec.*
 use app.io.mod.{shell}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
 
 val BUDGET_MS = 60000
 
 # Prints "OK:<renderer compile ms>:<phase lines>:<build rc>" or "ERROR:<reason>".
+# Expects TMPROOT to be set by the caller. Removes its own temp dir, its own
+# SIMPLE_CACHE_SCOPE cache dir (matched by the dir's .cache_scope lane marker)
+# and the native-objects dir a failed link leaves behind.
 val MEASURE = r"""
 B="${SIMPLE_NATIVE_BUILD_BIN:-bin/simple}"
 F=src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer.spl
 [ -x "$B" ] || { echo "ERROR:no native-build binary at $B"; exit 0; }
 [ -f "$F" ] || { echo "ERROR:renderer source missing (run from repo root)"; exit 0; }
-T=$(mktemp -d)
-SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NATIVE_FILE_TIMING=1 SIMPLE_CACHE_SCOPE="renderer-budget-$$-$(date +%s)" \
+"$B" --version 2>&1 | grep -q 'Rust-built Simple binary is a bootstrap seed' || { echo "ERROR: not the Rust seed ($B); set SIMPLE_NATIVE_BUILD_BIN to the seed"; exit 0; }
+[ -n "$TMPROOT" ] || { echo "ERROR:TMPROOT unset"; exit 0; }
+LANE="renderer-budget-$$-$(date +%s)"
+T="$TMPROOT/$LANE"
+mkdir -p "$T" || { echo "ERROR:cannot create $T"; exit 0; }
+SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_NATIVE_FILE_TIMING=1 SIMPLE_CACHE_SCOPE="$LANE" \
   "$B" native-build --source src/lib --entry-closure --entry "$F" --threads 4 --timeout 900 --output "$T/out" > "$T/log" 2>&1
 RC=$?
 awk '/\[native-file-phase\]/ && $NF ~ /\/simple_web_html_layout_renderer\.spl$/ { split($2, a, "="); sub(/s$/, "", a[2]); s += a[2]; n++ } END { printf "OK:%d:%d", s * 1000, n }' "$T/log"
 echo ":$RC"
+for d in .simple/native_cache/scope-*; do
+  [ -f "$d/.cache_scope" ] && [ "$(cat "$d/.cache_scope")" = "lane=$LANE" ] && rm -rf "$d"
+done
+OBJ=$(sed -n 's/^Link failed. Objects kept at: //p' "$T/log" | head -1)
+case "$OBJ" in "$PWD"/.simple/native-objects-*) rm -rf "$OBJ" ;; esac
 rm -rf "$T"
 """
 
 describe "native-build per-file compile budget: simple_web_html_layout_renderer.spl":
     it "keeps the renderer's compile phases under 60 s":
-        val result = shell(MEASURE)
+        val tmp_root = get_temp_dir().replace("\\", "/")
+        val result = shell("TMPROOT='" + tmp_root + "'\n" + MEASURE)
         val out = result.stdout ?? ""
         val code = result.exit_code
         val line = out.trim()
