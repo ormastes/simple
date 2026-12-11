@@ -34,6 +34,9 @@ use std.nogc_sync_mut.sffi.host_target_code.{compiled_host_arch_v1}
 # std.nogc_sync_mut.rt_prims; re-exported below so importers are unchanged.
 use std.nogc_sync_mut.rt_prims.{env_get, env_get_opt, time_now_unix_micros, thread_sleep, time_now_monotonic_ms, hash_text}
 use std.nogc_sync_mut.rt_prims.{rt_env_get, rt_time_now_unix_micros, rt_thread_sleep, rt_hash_text, rt_time_now_monotonic_ms}
+# Path-taking primitives std-rt-base needs (file exists, byte read, host_os)
+# live in the rt-base leaf std.nogc_sync_mut.rt_path_prims; re-exported below.
+use std.nogc_sync_mut.rt_path_prims.{file_exists, file_read_bytes_result, file_read_bytes, host_os}
 # HOST-OS DETECTOR CONSOLIDATION (2026-09-14): the single canonical
 # rt_platform_name wrapper, not a locally re-declared extern. See
 # doc/08_tracking/bug/win_host_os_detector_disagreement_2026-09-14.md.
@@ -117,8 +120,6 @@ extern fn rt_file_exists(path: text) -> bool
 extern fn rt_file_delete(path: text) -> bool
 @unsafe(reason: "raw file-copy status; false conflates input, permission, I/O, and runtime failure", capabilities: [ffi])
 extern fn rt_file_copy(src: text, dst: text) -> bool
-@unsafe(reason: "raw nullable byte-array read; nil is invalid path, unreadable input, allocation, or runtime failure", capabilities: [ffi])
-extern fn rt_file_read_bytes(path: text) -> [u8]?
 @unsafe(reason: "raw nullable file digest; nil is the missing, unreadable, or runtime-failure result", capabilities: [ffi])
 extern fn rt_file_hash_sha256(path: text) -> text?
 @unsafe(reason: "raw environment integer lookup uses the caller default as its failure sentinel", capabilities: [ffi])
@@ -341,12 +342,6 @@ pub fn file_read_raw_text_nullable(path: text) -> text?:
     unsafe(capabilities: [ffi]):
         rt_file_read_text(host_path_native(path))
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_exists", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-@always_inline
-pub fn file_exists(path: text) -> bool:
-    unsafe(capabilities: [ffi]):
-        rt_file_exists(host_path_native(path))
-
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_delete", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn file_delete(path: text) -> bool:
     unsafe(capabilities: [ffi]):
@@ -367,20 +362,6 @@ pub fn remove_file_if_exists(path: text) -> bool:
 pub fn file_copy(src: text, dst: text) -> bool:
     unsafe(capabilities: [ffi]):
         rt_file_copy(host_path_native(src), host_path_native(dst))
-
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_read_bytes_result", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-pub fn file_read_bytes_result(path: text) -> Result<[u8], text>:
-    val bytes = unsafe(capabilities: [ffi]):
-        rt_file_read_bytes(host_path_native(path))
-    if bytes == nil:
-        Err("file byte read failed: {path}")
-    else:
-        Ok(bytes.unwrap())
-
-pub fn file_read_bytes(path: text) -> [u8]:
-    match file_read_bytes_result(path):
-        case Ok(bytes): bytes
-        case Err(_): []
 
 pub fn file_read_bytes_i64(path: text) -> [i64]:
     """Read unsigned byte values as i64; preserve file_read_bytes failure behavior.
@@ -728,30 +709,8 @@ pub fn process_kill(pid: i64) -> bool:
 # Platform Detection
 # ============================================================================
 
-pub fn host_os() -> text:
-    # SINGLE CONSUMER of rt_platform_name (with env/platform.spl detect_os()):
-    # product code must branch on host_os()/detect_os(), never on the raw
-    # runtime string. All three owners (C runtime_native.c, Rust seed
-    # env_process.rs, pure-Simple core_process.spl) emit the same table:
-    # windows/macos/linux/freebsd/illumos/solaris/simpleos, else "unknown".
-    # The runtime identifies the host independently of mutable OS/OSTYPE.
-    # "unknown" (OpenBSD/NetBSD, or an owner built for an unlisted target)
-    # falls through to uname for the specific name.
-    val runtime_os = platform_name_raw()
-    if runtime_os == "windows" or runtime_os == "macos" or runtime_os == "linux" or runtime_os == "freebsd" or runtime_os == "illumos" or runtime_os == "solaris":
-        return runtime_os
-    val os = shell_output("uname -s")
-    if os == "Linux":
-        return "linux"
-    if os == "Darwin":
-        return "macos"
-    if os == "FreeBSD":
-        return "freebsd"
-    val os_low = os.lower()
-    # MSYS2/MinGW/Cygwin uname reports e.g. MINGW64_NT-10.0-26200: still Windows.
-    if os_low.starts_with("mingw") or os_low.starts_with("msys") or os_low.starts_with("cygwin") or os_low.starts_with("windows_nt"):
-        return "windows"
-    os_low
+# host_os is owned by the rt-base leaf std.nogc_sync_mut.rt_path_prims (runtime
+# platform name, no shell fallback; imported and re-exported above).
 
 # `rt_platform_name` returns a compiled-in platform string. Delegates to the
 # single canonical wrapper (std.sffi.platform.platform_name_raw) instead of a
@@ -887,7 +846,7 @@ pub fn host_arch() -> text:
 export shell, shell_output, shell_bool, shell_output_trimmed, ShellResult, ProcessResult
 export file_read, file_read_nullable, read_file, read_file_text, file_write, write_file, file_write_exact, file_write_raw_text, file_read_raw_text_nullable, file_exists
 export file_delete, file_copy, file_read_text_at_nullable, file_read_bytes_at, file_size, file_size_raw, file_size_signed, file_hash_sha256_or_shell, file_hash_sha256_or_empty
-export file_read_bytes, file_read_bytes_i64, file_write_bytes, file_append_text, remove_file_if_exists
+export file_read_bytes, file_read_bytes_result, file_read_bytes_i64, file_write_bytes, file_append_text, remove_file_if_exists
 export dir_create, dir_create_all, is_dir, is_file, is_char_device, list_dir, mkdir_p
 export dir_list_or_empty, dir_list_optional, dir_walk, dir_remove, dir_remove_all, dir_exists
 export env_get, env_get_i64_process, env_set, env_remove_process

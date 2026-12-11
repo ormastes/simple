@@ -1,0 +1,56 @@
+# Path-taking runtime primitives that std-rt-base needs (unit rt-base): file
+# existence, raw byte read, and the host OS name. Each wrapper is one direct
+# runtime call over host_path_native. Carved out of
+# std.nogc_sync_mut.io_runtime (owner decision 2026-12-11,
+# semantic_library_units.md §6) so rt-base files do not import the I/O unit;
+# io_runtime re-exports every name here, so its importers are unchanged.
+# Environment reads are in the sibling leaf std.nogc_sync_mut.rt_prims. Text
+# reads stay in io_runtime: they decode through FileTextSession (std-io-sffi).
+
+use std.nogc_sync_mut.fs.host_path.{host_path_native}
+use std.sffi.platform.{platform_name_raw}
+
+@unsafe(reason: "raw file-existence predicate; false sentinel includes missing, inaccessible, or provider failure", capabilities: [ffi])
+extern fn rt_file_exists(path: text) -> bool
+@unsafe(reason: "raw nullable byte-array read; nil is invalid path, unreadable input, allocation, or runtime failure", capabilities: [ffi])
+extern fn rt_file_read_bytes(path: text) -> [u8]?
+
+@allow(primitive_api)  # moved unchanged from io_runtime (re-exported there); existence predicate over the raw runtime ABI
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_exists", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+pub fn file_exists(path: text) -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_file_exists(host_path_native(path))
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_read_bytes_result", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn file_read_bytes_result(path: text) -> Result<[u8], text>:
+    val bytes = unsafe(capabilities: [ffi]):
+        rt_file_read_bytes(host_path_native(path))
+    if bytes.is_none():
+        Err("file byte read failed: {path}")
+    else:
+        Ok(bytes.unwrap())
+
+pub fn file_read_bytes(path: text) -> [u8]:
+    match file_read_bytes_result(path):
+        case Ok(bytes): bytes
+        case Err(_): []
+
+# The runtime's compiled-in platform name (C runtime_native.c, Rust seed
+# env_process.rs, pure-Simple core_process.spl all emit one table) mapped to a
+# host_os name. A name outside the table, including the runtime sentinel
+# "unknown" (OpenBSD/NetBSD or an owner built for an unlisted target), is
+# "unknown": there is no shell fallback here (rt-base sits below processes).
+pub fn host_os_from_runtime_name(runtime_os: text) -> text:
+    if runtime_os == "windows" or runtime_os == "macos" or runtime_os == "linux" or runtime_os == "freebsd" or runtime_os == "illumos" or runtime_os == "solaris":
+        return runtime_os
+    "unknown"
+
+# SINGLE CONSUMER of rt_platform_name for host_os (with env/platform.spl
+# detect_os()): product code must branch on host_os()/detect_os(), never on the
+# raw runtime string. The runtime identifies the host independently of mutable
+# OS/OSTYPE.
+pub fn host_os() -> text:
+    host_os_from_runtime_name(platform_name_raw())
+
+export file_exists, file_read_bytes_result, file_read_bytes, host_os, host_os_from_runtime_name
