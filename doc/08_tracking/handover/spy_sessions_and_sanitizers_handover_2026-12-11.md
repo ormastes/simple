@@ -3,6 +3,7 @@
 - **Date:** 2026-12-11
 - **Branch:** `work/spy-sanitizers-carbon-plan-20261211`
 - **Base:** `origin/release/1.0.0` @ `ad7d1d4586e`, with `17256b3ca7c` merged in before landing (only `carbon_lib_packs.sdn` conflicted)
+- **Landed:** PR #16023 (merge `3f243360d55`) carries the lane; a follow-up PR from `work/spy-sanitizers-followup-20261211` carries items 6 and 7 of § 2 and bumps `compiler_codegen` to 1.17.0.
 - **Plan:** [spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md](../../03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md) — read § 5 "Landing Status" first
 - **Evidence:** [spy_sessions_and_sanitizers_native_qualification_2026-12-11.md](../evidence/spy_sessions_and_sanitizers_native_qualification_2026-12-11.md)
 
@@ -95,7 +96,7 @@ Native rebuilds with the Stage-2 capsule are recorded in the evidence doc.
 | simple_nogc_async_mut | 1.20.0 → **1.21.0** |
 | simple_gc_async_mut | 1.13.0 → **1.14.0** |
 | compiler_front | 1.13.0 → **1.14.0** |
-| compiler_codegen | 1.15.0 → **1.16.0** |
+| compiler_codegen | 1.15.0 → **1.16.0** (PR #16023), then **1.17.0** (follow-up) |
 | compiler_interp | 1.3.0 → **1.4.0** |
 | compiler_driver | 1.27.0 → **1.28.0** |
 | compiler_hir / compiler_mir | unchanged (upstream 1.14.0 / 1.10.0) |
