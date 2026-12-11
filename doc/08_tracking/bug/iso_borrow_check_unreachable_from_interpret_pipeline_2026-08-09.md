@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: OPEN (P2)
+- Status: FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P2)
 - Status re-verified 2026-08-17 by source inspection (triage shard 02).
 - Related: `reference_borrow_check_runs_only_in_aot_pipeline` (memory),
   `src/compiler/50.mir/_MirLowering/function_lowering.spl` iso MIR-lowering

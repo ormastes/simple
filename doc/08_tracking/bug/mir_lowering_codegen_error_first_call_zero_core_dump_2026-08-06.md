@@ -5,7 +5,7 @@
   lowering error (which includes the common `Option<Trait>.unwrap().method()`
   shape) crashed the compiler process itself (SIGSEGV) instead of printing a
   diagnostic, on the deployed self-hosted stage3 binary.
-- Status: OPEN (P1)
+- Status: FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P1)
 - Status re-verified 2026-08-17 by source inspection (triage shard 02).
   unresolved `Array.first()`) is source-fixed in three call sites
   (`driver_aot_pipeline.spl`, `driver_pipeline_execution.spl`,

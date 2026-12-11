@@ -1,7 +1,7 @@
 # A docs-titled commit (`2313821fd77`) re-clobbered origin main, reverting five landed fixes
 
 **Filed:** 2026-08-10 (independent review lane)
-Status: OPEN (P1)
+Status: CLOSED — reconciled with `bug_db.sdn` (`closed`) on 2026-12-11; header previously read: OPEN (P1)
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 **Severity:** HIGH — five verified fixes and 26 files are absent from origin main while
 their commits are still ancestors of the tip, so ancestry checks report them as landed.

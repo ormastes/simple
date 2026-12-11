@@ -21,7 +21,7 @@ section below and was corrected on 2026-11-25.)
 
 - **ID:** BUG-2026-08-07-enum-match-native-lowering-status
 - **Date:** 2026-08-07
-- Status: OPEN (P2)
+- Status: FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P2)
 - Status re-verified 2026-08-17 by source inspection (triage shard 02).
   match still REFUSED (fail-closed) on `--native`. JIT (cranelift, default
   `bin/simple run`) and interpreter (`SIMPLE_EXECUTION_MODE=interpret`) both

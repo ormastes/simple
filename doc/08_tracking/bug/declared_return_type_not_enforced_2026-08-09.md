@@ -3,7 +3,7 @@
 - **Filed:** 2026-08-09
 - **Lane:** G4
 - **Severity:** High (silent wrong values; hides entire defect classes)
-- Status: OPEN (P1)
+- Status: FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P1)
 - Status re-verified 2026-08-17 by source inspection (triage shard 00).
 - **Discovered via:** `dotq_tail_position_in_bool_returning_fns_2026-08-09.md`
 

@@ -19,7 +19,7 @@
 > committed and is intentionally RED on the one assertion that tracks the
 > remaining work.
 
-Status: OPEN (P2)
+Status: FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P2)
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 **Found:** 2026-08-09 — flagged by stream P6b as a co-compiled-definition warning
 during the Vulkan DBG-1 work; widened by the coordinator on inspection

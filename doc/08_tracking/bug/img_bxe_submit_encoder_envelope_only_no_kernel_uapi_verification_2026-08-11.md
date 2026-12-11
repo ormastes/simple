@@ -1,7 +1,7 @@
 ## Resolution 2026-08-17 — HOST UAPI FIXED / HARDWARE VALIDATION PENDING
 ## Triage 2026-08-17 — BLOCKED, skipped fast (not a compiler/runtime/tooling defect)
 
-Status: OPEN (P3)
+Status: FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P3)
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 
 Blocker: needs the upstream `drivers/gpu/drm/imagination` `struct drm_pvr_job`

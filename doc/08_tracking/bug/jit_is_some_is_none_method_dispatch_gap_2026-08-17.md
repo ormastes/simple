@@ -2,7 +2,7 @@
 
 - **ID:** jit_is_some_is_none_method_dispatch_gap
 - **Date:** 2026-08-17
-- **Status:** OPEN (P1)
+- **Status:** CLOSED — reconciled with `bug_db.sdn` (`closed`) on 2026-12-11; header previously read: OPEN (P1)
 - **Severity:** high — one shape is a silent wrong result (`nil` where `true`
   belongs), the other is a hard stop. Both on the default `bin/simple run` lane.
 - **Component:** seed JIT method dispatch,

@@ -1,7 +1,7 @@
 # lint native fast path landed but unactivated — seed rebuild blocked by pre-existing E0425s
 
 **Date:** 2026-08-07
-Status: OPEN (P2)
+Status: CLOSED — reconciled with `bug_db.sdn` (`closed`) on 2026-12-11; header previously read: OPEN (P2)
 Status re-verified 2026-08-17 by source inspection (triage shard 02).
 
 ## What landed

@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN (P1)
+**Status:** FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P1)
 **Filed:** 2026-08-17
 **Component:** JIT extern resolution
 **Class:** silent wrong result — engine divergence on an error path
