@@ -1,15 +1,11 @@
 # @req REQ-SSPEC-COMPILER
 """Library-unit object publication covers every owned source, including objectless modules."""
-use compiler.common.driver_core_types.{driver_core_compile_options_default}
-use compiler.driver.driver_types.{CompileContext}
-use compiler.driver.driver_aot_native_output.{driver_cold_hir_persist_verified_objects_v1}
-use std.io_runtime.{env_get, env_set}
 use std.spec.{describe, it, expect}
 use compiler.driver.cache.cold_hir_semantic_seed_v1.{
     ColdHirSemanticSeedV1, ColdHirTypedReceiptV1
 }
 use compiler.driver.cache.cold_hir_native_object_persistence_v1.{
-    cold_hir_library_unit_receipts_v1
+    cold_hir_library_unit_receipts_v1, cold_hir_native_publication_v1
 }
 
 fn _receipt(name: text) -> ColdHirTypedReceiptV1:
@@ -37,11 +33,20 @@ describe "cold_hir_library_unit_receipts_v1":
 
 describe "library-unit cold-HIR object publication":
     it "refuses an owned module without either an accepted object or an objectless record":
-        val ctx = CompileContext.create(driver_core_compile_options_default())
-        ctx.cold_hir_typed_receipts = [_receipt("facade"), _receipt("missing"), _receipt("skeleton")]
-        ctx.cold_hir_objectless_modules["facade"] = true
-        val previous = env_get("SIMPLE_LIBRARY_UNIT_OWN_PATHS") ?? ""
-        env_set("SIMPLE_LIBRARY_UNIT_OWN_PATHS", "src/facade.spl\nsrc/missing.spl")
-        val reason = driver_cold_hir_persist_verified_objects_v1(ctx, "build/own-receipt-spec")
-        env_set("SIMPLE_LIBRARY_UNIT_OWN_PATHS", previous)
-        expect(reason).to_equal("cold-object-inventory-incomplete")
+        val objectless: Dict<text, bool> = {"facade": true}
+        val published = cold_hir_native_publication_v1("build/own-receipt-spec",
+            [_receipt("facade"), _receipt("missing"), _receipt("skeleton")],
+            ["src/facade.spl", "src/missing.spl"], {}, {}, objectless)
+        expect(published.unwrap_err()).to_equal("cold-object-inventory-incomplete")
+
+    it "publishes an owned objectless facade and drops the dependency skeleton":
+        val objectless: Dict<text, bool> = {"facade": true}
+        val published = cold_hir_native_publication_v1("build/own-receipt-spec",
+            [_receipt("facade"), _receipt("skeleton")], ["src/facade.spl"], {}, {}, objectless)
+        expect(published.is_ok()).to_equal(true)
+        val accepted = published.unwrap()
+        expect(accepted.receipts.len()).to_equal(1)
+        expect(accepted.receipts[0].seed.module_identity).to_equal("facade")
+        expect(accepted.artifacts.len()).to_equal(1)
+        expect(accepted.artifacts[0].module_identity).to_equal("facade")
+        expect(accepted.artifacts[0].object_format).to_equal("none")
