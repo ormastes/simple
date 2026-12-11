@@ -65,3 +65,50 @@ describe "RB-LOAD-01 try_load_smf_cached admission":
         val r = try_load_smf_cached(src_path("iface"))
         expect(r.is_err()).to_equal(true)
         expect(r.unwrap_err().contains("refused cached SMF")).to_equal(true)
+
+# Fully admissible artifact: the SMF carries the source hash, a dependency on
+# the source and the unit identity, so the only remaining variable is the
+# manifest row's recorded build configuration (bug
+# smf_manifest_written_but_never_verified_2026-08-17). Driven through
+# smf_cached_admit_path -- the whole admission half of try_load_smf_cached --
+# so the verdict does not depend on executing the stub artifact.
+use compiler.driver.smf_writer.{SmfDependencyEntry}
+use compiler.driver.cache.cache_validator.{get_source_content_hash}
+use compiler.driver.driver_api_interpret.{smf_cached_admit_path}
+
+fn record_full(tag: text, backend: text, opt_level: i64, release: bool, debug_info: bool) -> bool:
+    dir_create_all(DIR)
+    file_atomic_write(src_path(tag), SRC)
+    var opts = SmfBuildOptions.create(Target.host())
+    opts.source_hash = hash_text(SRC)
+    opts.deps = [SmfDependencyEntry(module_path: src_path(tag), content_hash: get_source_content_hash(src_path(tag)))]
+    opts.unit_identity_bytes = smf_unit_identity_bytes_v1(SRC, TRIPLE, "dev", [])
+    file_write_bytes(smf_path(tag), generate_smf_with_options([0xC3], opts))
+    update_smf_manifest_entry(src_path(tag), smf_path(tag), hash_text(SRC), backend, opt_level,
+        release, debug_info, false, "dev", [], TRIPLE)
+
+fn admitted_path(tag: text) -> text:
+    match smf_cached_admit_path(src_path(tag)):
+        case Ok(v):
+            match v:
+                case Some(p): p
+                case None: "<miss>"
+        case Err(e): "<refused: {e}>"
+
+describe "RB-LOAD-01 build-config gate keeps default writer rows warm":
+    it "admits the row a default `native-build --emit-smf` records":
+        step("llvm / opt 2 / release=false / debug_info=true / dev / [] (probed defaults)")
+        expect(record_full("nbdefault", "llvm", 2, false, true)).to_equal(true)
+        expect(admitted_path("nbdefault")).to_equal(smf_path("nbdefault"))
+
+    it "admits the row the default watcher records":
+        expect(record_full("wdefault", "auto", 0, false, true)).to_equal(true)
+        expect(admitted_path("wdefault")).to_equal(smf_path("wdefault"))
+
+    it "misses a --release row on a plain run":
+        expect(record_full("release", "llvm", 2, true, true)).to_equal(true)
+        expect(admitted_path("release")).to_equal("<miss>")
+
+    it "misses a row built without debug info on a plain run":
+        expect(record_full("nodebug", "llvm", 2, false, false)).to_equal(true)
+        expect(admitted_path("nodebug")).to_equal("<miss>")
