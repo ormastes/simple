@@ -185,34 +185,65 @@ cmd_count() (
 cmd_check() {
     _legacy=${1:-$DEFAULT_LEGACY}
     [ -f "$_legacy" ] || { echo "ERROR — nothing was checked ($_legacy not found)"; return 2; }
-    _n=0; _bad=""
-    _list=$(shard_files "$_legacy")
-    # one hasher process for every shard (csm_hash_batch), not one per file
-    _hashes=$(mktemp); : > "$_hashes"
-    if [ -n "$_list" ]; then
+    _d=$(shard_dir_of "$_legacy")
+    _manifest=$(mktemp) || { echo "ERROR — nothing was checked (mktemp)"; return 2; }
+    _hashes=$(mktemp) || { rm -f "$_manifest"; echo "ERROR — nothing was checked (mktemp)"; return 2; }
+    _csm_list=$(mktemp) || { rm -f "$_manifest" "$_hashes"; echo "ERROR — nothing was checked (mktemp)"; return 2; }
+    shard_files "$_legacy" > "$_manifest"
+    _n=$(wc -l < "$_manifest" | tr -d ' ')
+    _alg=$(shard_algo)
+    if [ "$_n" -gt 0 ]; then
+        _list=$(cat "$_manifest")
         # shellcheck disable=SC2086
-        csm_hash_batch "$(shard_algo)" "$_hashes" $_list || { rm -f "$_hashes"; echo "ERROR — nothing was checked (cannot hash shards)"; return 2; }
+        csm_hash_batch "$_alg" "$_hashes" $_list || { rm -f "$_manifest" "$_hashes" "$_csm_list"; echo "ERROR — nothing was checked (cannot hash shards)"; return 2; }
+        find "$_d" -maxdepth 1 -name '*.csm' 2>/dev/null | LC_ALL=C sort > "$_csm_list"
     fi
-    _i=0
-    for _f in $_list; do
-        _n=$((_n + 1)); _i=$((_i + 1))
-        _stem=$(basename "$_f" .sdn)
-        _got=$(sed -n "${_i}p" "$_hashes")
-        # shellcheck disable=SC2046
-        case "$(csm_judge "$_f" "$_got" $(csm_fs_tags "$_f") | awk '{print $1; exit}')" in
-            OK|LEGACY) ;;
-            MISSING) _bad="$_bad $_stem(unsealed)" ;;
-            *) _bad="$_bad $_stem(stale-seal)" ;;
-        esac
-        _mis=$(awk -v id="$_stem" "$AWK_ROWID"'
-            /^[A-Za-z_]+ \|/ { t = $1; next }
-            /^[ \t]+[^ \t#]/ { if (t != "" && t != "strings" && rowid($0) != id) { print rowid($0); exit } }
-            /^[ \t]*$/ { t = "" }' "$_f")
-        [ -z "$_mis" ] || _bad="$_bad $_stem(row-id=$_mis)"
-    done
-    _merged=$(mktemp) || { rm -f "$_hashes"; echo "ERROR — nothing was checked (cannot create merged view)"; return 2; }
+    _bad=$(awk -v manifest="$_manifest" -v hashes="$_hashes" -v csms="$_csm_list" -v alg="$_alg" "$AWK_ROWID"'
+    BEGIN {
+        while ((getline c < csms) > 0) {
+            if (c == "") continue
+            base = c; sub(/.*\//, "", base)
+            if (match(base, /\.(crc32_[0-9a-f]{8}|xxh3_[0-9a-f]{16}|blake3_[0-9a-f]{64})\.csm$/)) {
+                stem = substr(base, 1, RSTART - 1)
+                tag = substr(base, RSTART + 1, RLENGTH - 5)
+                tags[stem] = (stem in tags) ? (tags[stem] " " tag) : tag
+                tcnt[stem]++
+            }
+        }
+        close(csms)
+        i = 0
+        while ((getline f < manifest) > 0) {
+            if (f == "") continue
+            i++
+            if ((getline got < hashes) <= 0) got = ""
+            stem = f; sub(/.*\//, "", stem); sub(/\.sdn$/, "", stem)
+            want = alg "_" got
+            if (!(stem in tcnt)) {
+                # Check legacy #sdn-crc32 header only when sidecar is absent
+                first = ""
+                if ((getline first < f) > 0) close(f)
+                if (first !~ /^#sdn-crc32:/) bad = bad " " stem "(unsealed)"
+            } else if (tcnt[stem] != 1 || tags[stem] != want) {
+                bad = bad " " stem "(stale-seal)"
+            }
+            t = ""; mis = ""
+            while ((getline line < f) > 0) {
+                if (line ~ /^[A-Za-z_]+ \|/) { t = line; sub(/ .*/, "", t); continue }
+                if (line ~ /^[ \t]*$/) { t = ""; continue }
+                if (t != "" && t != "strings" && line ~ /^[ \t]+[^ \t#]/) {
+                    rid = rowid(line)
+                    if (rid != stem) { mis = rid; break }
+                }
+            }
+            close(f)
+            if (mis != "") bad = bad " " stem "(row-id=" mis ")"
+        }
+        close(manifest); close(hashes)
+        printf "%s", bad
+    }')
+    _merged=$(mktemp) || { rm -f "$_manifest" "$_hashes" "$_csm_list"; echo "ERROR — nothing was checked (cannot create merged view)"; return 2; }
     if ! cmd_merged "$_legacy" > "$_merged"; then
-        rm -f "$_hashes" "$_merged"
+        rm -f "$_manifest" "$_hashes" "$_csm_list" "$_merged"
         echo "ERROR — nothing was checked (cannot build merged view)"
         return 2
     fi
@@ -220,7 +251,7 @@ cmd_check() {
         /^bugs(_active)? \|/ { t = 1; next } /^[A-Za-z_]+ \|/ { t = 0; next }
         t && /^[ \t]+[^ \t#]/ { id = rowid($0); if (id in seen) print id; seen[id] = 1 }
         /^[ \t]*$/ { t = 0 }' "$_merged" | LC_ALL=C sort -u | tr '\n' ' ')
-    rm -f "$_hashes" "$_merged"
+    rm -f "$_manifest" "$_hashes" "$_csm_list" "$_merged"
     [ -z "$_dup" ] || _bad="$_bad duplicate-bug-id:$_dup"
     if [ -n "$_bad" ]; then echo "FAIL — $_n shard(s) checked, offenders:$_bad"; return 1; fi
     echo "PASS — $_n shard(s) checked, 0 offenders (merged view has no duplicate bug id)"
