@@ -148,3 +148,18 @@ policy and QEMU guest evidence.
   - `test/01_unit/app/compile/native_hardening_spec.spl`: **7/7 PASS**
   - `test/01_unit/compiler/backend/simpleos_ssp_codegen_spec.spl`: **5/5 PASS**
 - Host cross-toolchain check confirms `clang`, `ld.lld`, and `qemu-system-x86_64` remain absent on this aarch64 Linux host, and `src/compiler_rust/compiler/` is owned by a sibling Wave N+6 lane; kept `open`.
+
+## 2026-12-11 Cranelift SSP Policy & Fail-Closed Refusal (`work/plan3-simpleos-ssp-20261211`)
+
+- **Cranelift SimpleOS SSP policy (`src/compiler/70.backend/backend/cranelift_codegen_adapter.spl`):**
+  - Added `CraneliftSimpleOsSspPolicy`, `cranelift_simpleos_ssp_enabled(target_os, bare_metal, hardening_preset)`, `cranelift_simpleos_ssp_refusal_error(target_os, bare_metal, hardening_preset)`, `cranelift_simpleos_ssp_policy(target_os, bare_metal, hardening_preset)`, and `cranelift_simpleos_ssp_compile_guard(...)` matching `MirToLlvm` and `resolve_hardening(preset)` parity (`target_os == "simpleos" and not bare_metal and resolve_hardening(hardening_preset).ssp`).
+  - Wired `cranelift_simpleos_ssp_compile_guard` into both `cranelift_compile_module_direct` and `CraneliftCodegenAdapter.compile_module` (with `bare_metal: bool = false` and `hardening_preset: text = "hosted"`): hosted SimpleOS requiring SSP now fails closed with `E-BACKEND-CRANELIFT-SSP` instead of silently emitting unguarded Cranelift objects, while `bare_metal: true` and `hardening_preset: "embedded_with_heap"` / `"baremetal"` opt out cleanly and continue emitting objects.
+- **Diagnostic seed interpreter verification (`SIMPLE_LIB=/tmp/wt-plan3-ssp/src`, `/home/yoon/dev/simple/bin/local/simple test --mode=interpreter`):**
+  - `test/01_unit/compiler/backend/simpleos_ssp_codegen_spec.spl`: **8 total, 8 passed, 0 failed** (5 existing LLVM SSP specs + 3 new Cranelift policy parity, fail-closed hosted refusal, and `embedded_with_heap`/bare-metal opt-out emission specs).
+  - `test/01_unit/app/compile/native_hardening_spec.spl`: **7 total, 7 passed, 0 failed**.
+  - `test/01_unit/compiler/hardening_preset_policy_spec.spl`: **12 total, 12 passed, 0 failed**.
+- **Clang-18 `-fstack-protector-strong` probe (`/home/yoon/.local/simpleos-tools/bin/clang-18` Ubuntu clang 18.1.3 + `llvm-nm` on `/tmp/plan3_ssp/ssp_probe.c`):**
+  - `--target=aarch64-linux-gnu -fstack-protector-strong -O2 -c`: `U __stack_chk_fail`, `U __stack_chk_guard`, `U ssp_escape`, `0000000000000000 T ssp_probe`.
+  - `--target=x86_64-unknown-none-elf -fstack-protector-strong -O2 -c`: `U __stack_chk_fail`, `U __stack_chk_guard`, `U ssp_escape`, `0000000000000000 T ssp_probe`.
+  - `--target=x86_64-linux-gnu -fstack-protector-strong -O2 -c`: `U __stack_chk_fail`, `U ssp_escape`, `0000000000000000 T ssp_probe`.
+- **Status:** Kept `open` — Cranelift now refuses unguarded hosted SimpleOS SSP rather than silently omitting stack protection, while native Cranelift stack-canary prologue/epilogue codegen and SimpleOS QEMU guest runtime fault-path proof (`test/03_system/os/qemu/os/harden/pie_ssp_relro_preset_spec.spl`) remain open.
