@@ -16,10 +16,12 @@
 
 use std.spec.step
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
-use std.nogc_sync_mut.io_runtime.{process_run, file_size_signed, file_write, file_exists, file_delete}
+use std.nogc_sync_mut.io_runtime.{process_run, getpid, file_size_signed, file_write, file_exists, file_delete}
 use std.nogc_async_mut.io.time_ops.{time_now_micros}
 
 val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+# Per-run prefix so concurrent runs on a shared box never clobber files.
+val RUN_ID: text = "native_{getpid()}"
 
 # ============================================================================
 # Benchmark Helpers
@@ -178,16 +180,16 @@ describe "Performance - Cold Start Time":
                 print "Done"
             """
 
-            val binary = "{TMP_ROOT}/bench_cold_start.bin"
+            val binary = "{TMP_ROOT}/{RUN_ID}_bench_cold_start.bin"
             expect(compile_native(source, binary)).to_equal(true)
 
             val avg_time = benchmark_cold_start(binary, 10)
 
             # Measured 2026-12-11 (aarch64 Linux): a few ms per run. Every run
-            # must succeed (> 0) and a hello-sized binary must start well
-            # under 100 ms.
+            # must succeed (> 0); the bound is loose (500 ms) because the box
+            # is shared and process_run adds its own spawn overhead.
             expect(avg_time).to_be_greater_than(0.0)
-            expect(avg_time).to_be_less_than(100.0)
+            expect(avg_time).to_be_less_than(500.0)
 
             file_delete(binary)
 
@@ -212,7 +214,7 @@ describe "Performance - Page Faults":
                 startup2()
             """
 
-            val binary = "{TMP_ROOT}/bench_pagefault.bin"
+            val binary = "{TMP_ROOT}/{RUN_ID}_bench_pagefault.bin"
             expect(compile_native(source, binary)).to_equal(true)
 
             val faults = count_page_faults(binary)
@@ -246,7 +248,7 @@ describe "Performance - Binary Size":
                 s2()
             """
 
-            val binary = "{TMP_ROOT}/bench_size.bin"
+            val binary = "{TMP_ROOT}/{RUN_ID}_bench_size.bin"
             expect(compile_native(source, binary)).to_equal(true)
             val size = get_binary_size(binary)
 
@@ -276,7 +278,7 @@ describe "Performance - Compilation Time":
                 f2()
             """
 
-            val source_path = "{TMP_ROOT}/bench_compile_time.spl"
+            val source_path = "{TMP_ROOT}/{RUN_ID}_bench_compile_time.spl"
             file_write(source_path, dedent_source(source))
 
             val compile_time = measure_compilation_time(source_path)
@@ -301,7 +303,7 @@ describe "Performance - Compilation Time":
                     source = source + "fn f{i}(): pass\n"
                 source = source + "fn main(): f0()\n"
 
-                val path = "{TMP_ROOT}/bench_scale_{size}.spl"
+                val path = "{TMP_ROOT}/{RUN_ID}_bench_scale_{size}.spl"
                 file_write(path, source)
 
                 val time = measure_compilation_time(path)

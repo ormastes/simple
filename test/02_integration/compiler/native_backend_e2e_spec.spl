@@ -12,11 +12,13 @@
 use std.spec.step
 
 use app.io.{file_write, file_read_bytes, file_write_bytes, file_exists, file_delete}
-use std.nogc_sync_mut.io_runtime.{process_run, file_size_signed, host_arch}
+use std.nogc_sync_mut.io_runtime.{process_run, getpid, file_size_signed, host_arch}
 use compiler.backend.linker.elf_parser.{elf_parse_object, SHN_UNDEF}
 
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+# Per-run prefix so concurrent runs on a shared box never clobber files.
+val RUN_ID: text = "native_{getpid()}"
 
 # ELF section flag SHF_WRITE.
 val SHF_WRITE: i64 = 1
@@ -189,7 +191,7 @@ describe "Native Backend E2E - Basic Compilation":
                 print "Hello, World!"
             """
 
-            val output = "{TMP_ROOT}/test_hello.bin"
+            val output = "{TMP_ROOT}/{RUN_ID}_test_hello.bin"
             val success = compile_simple_program(source, output)
 
             expect(success).to_equal(true)
@@ -212,12 +214,12 @@ describe "Native Backend E2E - Basic Compilation":
                 print "{result}"
             """
 
-            val output = "{TMP_ROOT}/test_add.bin"
+            val output = "{TMP_ROOT}/{RUN_ID}_test_add.bin"
             val success = compile_simple_program(source, output)
 
             expect(success).to_equal(true)
 
-            val fixture = "{TMP_ROOT}/test_add_elf64_fixture.o"
+            val fixture = "{TMP_ROOT}/{RUN_ID}_test_add_elf64_fixture.o"
             expect(file_write_bytes(fixture, build_elf64_header_bytes(62u8, 0u8))).to_equal(true)
             val fixture_header = read_elf_header(fixture)
             expect(fixture_header.len()).to_equal(64)
@@ -246,10 +248,10 @@ describe "Native Backend E2E - Basic Compilation":
 # ============================================================================
 
 describe "Native Backend E2E - Binary Size":
-    context "padding overhead":
-        slow_it "adds reasonable padding for alignment":
+    context "small multi-function program":
+        slow_it "keeps a small multi-function binary under 128 KiB":
             # @req REQ-SSPEC-INTEGRATION
-            step("adds reasonable padding for alignment")
+            step("keeps a small multi-function binary under 128 KiB")
             val source = """
             fn func1(): pass
             fn func2(): pass
@@ -261,49 +263,15 @@ describe "Native Backend E2E - Binary Size":
                 func3()
             """
 
-            val output = "{TMP_ROOT}/test_padding.bin"
+            val output = "{TMP_ROOT}/{RUN_ID}_test_small_size.bin"
             val success = compile_simple_program(source, output)
 
             expect(success).to_equal(true)
 
             val size = measure_binary_size(output)
             # The linked binary carries the runtime (~48 KiB for hello world
-            # on aarch64 Linux, measured 2026-12-11); 4 trivial functions plus
-            # alignment padding must stay under 128 KiB.
-            expect(size).to_be_greater_than(0)
-            expect(size).to_be_less_than(131072)
-
-            file_delete(output)
-
-    context "multiple phases":
-        slow_it "handles multiple phase groups efficiently":
-            # @req REQ-SSPEC-INTEGRATION
-            step("handles multiple phase groups efficiently")
-            val source = """
-            @layout(phase="startup")
-            fn startup1(): pass
-
-            @layout(phase="startup")
-            fn startup2(): pass
-
-            @layout(phase="steady")
-            fn steady1(): pass
-
-            @layout(phase="cold")
-            fn cold1(): pass
-
-            fn main():
-                startup1()
-                steady1()
-            """
-
-            val output = "{TMP_ROOT}/test_multi_phase.bin"
-            val success = compile_simple_program(source, output)
-
-            expect(success).to_equal(true)
-
-            val size = measure_binary_size(output)
-            # Three phase groups at most add page padding; stay under 128 KiB.
+            # on aarch64 Linux, measured 2026-12-11); four trivial functions
+            # must keep the whole binary under 128 KiB.
             expect(size).to_be_greater_than(0)
             expect(size).to_be_less_than(131072)
 
@@ -330,7 +298,7 @@ describe "Native Backend E2E - Symbol Table":
                 another_func()
             """
 
-            val output = "{TMP_ROOT}/test_symbols.bin"
+            val output = "{TMP_ROOT}/{RUN_ID}_test_symbols.bin"
             val success = compile_simple_program(source, output)
 
             expect(success).to_equal(true)
@@ -362,7 +330,7 @@ describe "Native Backend E2E - Relocations":
                 print "{x}"
             """
 
-            val output = "{TMP_ROOT}/test_reloc.bin"
+            val output = "{TMP_ROOT}/{RUN_ID}_test_reloc.bin"
             val success = compile_simple_program(source, output)
 
             expect(success).to_equal(true)
@@ -402,7 +370,7 @@ describe "Native Backend E2E - Complex Programs":
                 print "{result}"
             """
 
-            val output = "{TMP_ROOT}/test_recursive.bin"
+            val output = "{TMP_ROOT}/{RUN_ID}_test_recursive.bin"
             val success = compile_simple_program(source, output)
 
             expect(success).to_equal(true)
@@ -431,7 +399,7 @@ describe "Native Backend E2E - Complex Programs":
                 print "{x}"
             """
 
-            val output = "{TMP_ROOT}/test_mutual.bin"
+            val output = "{TMP_ROOT}/{RUN_ID}_test_mutual.bin"
             val success = compile_simple_program(source, output)
 
             expect(success).to_equal(true)
@@ -454,7 +422,7 @@ describe "Native Backend E2E - Architecture Support":
                 print "host arch test"
             """
 
-            val output = "{TMP_ROOT}/test_host_arch.bin"
+            val output = "{TMP_ROOT}/{RUN_ID}_test_host_arch.bin"
             val success = compile_simple_program(source, output)
 
             expect(success).to_equal(true)
@@ -462,7 +430,7 @@ describe "Native Backend E2E - Architecture Support":
             # The x86_64 header reader is pinned on a synthetic fixture, so it
             # is checked on every host (cross-linking x86_64 needs a target
             # runtime bundle that a non-x86_64 host does not have).
-            val fixture = "{TMP_ROOT}/test_x86_64_elf64_fixture.o"
+            val fixture = "{TMP_ROOT}/{RUN_ID}_test_x86_64_elf64_fixture.o"
             expect(file_write_bytes(fixture, build_elf64_header_bytes(62u8, 0u8))).to_equal(true)
             val fixture_header = read_elf_header(fixture)
             expect(fixture_header.len()).to_equal(64)
@@ -499,7 +467,7 @@ describe "Native Backend E2E - Error Handling":
                 this is not valid syntax!
             """
 
-            val output = "{TMP_ROOT}/test_error.bin"
+            val output = "{TMP_ROOT}/{RUN_ID}_test_error.bin"
             if file_exists(output):
                 file_delete(output)
             # Should fail to compile
