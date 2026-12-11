@@ -645,6 +645,55 @@ fn test_lower_binary_ops() {
     }
 }
 
+/// Type of the expression in `return <expr>` inside the single function `src`.
+fn returned_expr_ty(src: &str) -> TypeId {
+    let module = parse_and_lower(src).unwrap();
+    match &module.functions[0].body[0] {
+        HirStmt::Return(Some(expr)) => expr.ty,
+        other => panic!("Expected return statement, got {other:?}"),
+    }
+}
+
+/// BUG-NATIVE-F32-MIXED-ARITH-PRECISION-20261210: `h + 1.0` with `h: f32`.
+/// An unsuffixed float literal is f64, and the documented rule is that
+/// f32 x f64 widens to f64 ("Float64 wins",
+/// test/01_unit/compiler/interpreter/f32_matrix_precision_spec.spl, matching
+/// the interpreter's scalar ops). HIR typed the result as the LEFT operand
+/// (f32), so the LLVM lane narrowed an f64 sum back to f32.
+#[test]
+fn test_lower_f32_plus_f64_literal_is_f64() {
+    assert_eq!(
+        returned_expr_ty("fn t(h: f32) -> f64:\n    return h + 1.0\n"),
+        TypeId::F64
+    );
+}
+
+/// Generalization: every arithmetic op, either operand order, and the
+/// neighbouring rules that must NOT change (f32 x f32 and f32 x int stay f32).
+#[test]
+fn test_lower_mixed_float_width_binop_result_types() {
+    for op in ["+", "-", "*", "/", "%"] {
+        let f32_f64 = format!("fn t(h: f32, d: f64) -> f64:\n    return h {op} d\n");
+        assert_eq!(returned_expr_ty(&f32_f64), TypeId::F64, "f32 {op} f64");
+        let f64_f32 = format!("fn t(h: f32, d: f64) -> f64:\n    return d {op} h\n");
+        assert_eq!(returned_expr_ty(&f64_f32), TypeId::F64, "f64 {op} f32");
+        let lit_f32 = format!("fn t(h: f32) -> f64:\n    return 2.5 {op} h\n");
+        assert_eq!(returned_expr_ty(&lit_f32), TypeId::F64, "f64-literal {op} f32");
+        let f32_f32 = format!("fn t(h: f32, k: f32) -> f32:\n    return h {op} k\n");
+        assert_eq!(returned_expr_ty(&f32_f32), TypeId::F32, "f32 {op} f32");
+        let f32_int = format!("fn t(h: f32, n: i64) -> f32:\n    return h {op} n\n");
+        assert_eq!(returned_expr_ty(&f32_int), TypeId::F32, "f32 {op} i64");
+    }
+    // The widened result still binds/returns/compound-assigns into f32 slots.
+    for src in [
+        "fn t(h: f32) -> f32:\n    val r: f32 = h + 1.0\n    return r\n",
+        "fn t(h: f32) -> f32:\n    return h * 0.5\n",
+        "fn t(h: f32) -> f32:\n    var r: f32 = h\n    r += 1.0\n    r = r - 2.0\n    return r\n",
+    ] {
+        parse_and_lower(src).unwrap_or_else(|e| panic!("{src:?} must lower: {e:?}"));
+    }
+}
+
 #[test]
 fn test_lower_array_expression() {
     let module = parse_and_lower("fn test() -> i64:\n    let arr = [1, 2, 3]\n    return 0\n").unwrap();

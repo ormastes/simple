@@ -668,6 +668,20 @@ impl Lowerer {
             // (handled above) and non-scalar operands are untouched.
             _ if Self::is_float_scalar(right_hir.ty) && Self::is_int_scalar(left_hir.ty) => right_hir.ty,
             _ if Self::is_float_scalar(left_hir.ty) && Self::is_int_scalar(right_hir.ty) => left_hir.ty,
+            // MIXED FLOAT WIDTH: f32 x f64 is f64 in either order ("Float64
+            // wins" — the interpreter's scalar ops and
+            // test/01_unit/compiler/interpreter/f32_matrix_precision_spec.spl).
+            // Every backend already widens the f32 side before the op; typing
+            // the result as the LEFT operand's f32 made the LLVM lane narrow
+            // `h + 1.0` back to f32.
+            // BUG-NATIVE-F32-MIXED-ARITH-PRECISION-20261210.
+            _ if matches!(
+                (left_hir.ty, right_hir.ty),
+                (TypeId::F32, TypeId::F64) | (TypeId::F64, TypeId::F32)
+            ) =>
+            {
+                TypeId::F64
+            }
             _ => left_hir.ty,
         };
 
