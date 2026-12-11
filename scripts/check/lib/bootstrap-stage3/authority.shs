@@ -963,11 +963,8 @@ bootstrap_stage3_env_assignment_names() {
 # compiled` / `^Linked: ... via clang` and FAILS on their presence.  A probe can
 # only ADD lines, so this pass-through can make that gate fail closed but can
 # never make it falsely pass.
-bootstrap_stage3_diagnostic_env() {
-    # Full bootstrap records MIR_TAG_PROBE directly, including its empty value.
-    # Other candidate routes still need the default diagnostic pass-through.
-    case "${1:-}" in ''|SIMPLE_MIR_TAG_PROBE) ;; *) return 2 ;; esac
-    for bootstrap_stage3_diag_name in \
+bootstrap_stage3_diagnostic_names() {
+    printf '%s\n' \
         SIMPLE_BOOTSTRAP_DIAG \
         SIMPLE_COMPILER_TRACE \
         SIMPLE_HIR_EXPORT_ORIGIN_TRACE \
@@ -978,7 +975,14 @@ bootstrap_stage3_diagnostic_env() {
         SIMPLE_MIR_DEFAULT_PAD_TRACE \
         SIMPLE_MIR_FIELD_TRACE \
         SIMPLE_MIR_RET_TRACE \
-        SIMPLE_BUILD_SESSION_END; do
+        SIMPLE_BUILD_SESSION_END
+}
+
+bootstrap_stage3_diagnostic_env() {
+    # Full bootstrap records MIR_TAG_PROBE directly, including its empty value.
+    # Other candidate routes still need the default diagnostic pass-through.
+    case "${1:-}" in ''|SIMPLE_MIR_TAG_PROBE) ;; *) return 2 ;; esac
+    for bootstrap_stage3_diag_name in $(bootstrap_stage3_diagnostic_names); do
         [ "$bootstrap_stage3_diag_name" != "${1:-}" ] || continue
         bootstrap_stage3_diag_value=$(
             eval "printf '%s' \"\${${bootstrap_stage3_diag_name}-}\""
@@ -7080,3 +7084,140 @@ bootstrap_stage3_seed_inputs_fingerprint() (
 # it. Every record is length-prefixed, including values with spaces.
 # Arguments before "--" are explicit NAME=VALUE entries; arguments after it are
 # the executable and argv exactly as passed to env(1).
+
+# Verify the unit linker's inventory against the candidate's own directory.
+# The first three arguments can be pinned descriptor paths. The basename comes
+# from the separately verified output display path.
+bootstrap_stage3_unit_bundle_digest() {
+    perl -MDigest::SHA -MFcntl=:DEFAULT,:mode - "$@" <<'PERL'
+use strict;
+use warnings;
+my ($output, $parent, $receipt, $name) = @ARGV;
+die "invalid candidate basename\n" unless defined $name && $name =~ /\A[A-Za-z0-9_][A-Za-z0-9_.-]*\z/;
+my @output = stat($output);
+my @receipt = stat($receipt);
+chdir($parent) or die "candidate directory: $!\n";
+
+sub open_regular {
+    my ($path) = @_;
+    sysopen(my $fh, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or die "$path: $!\n";
+    binmode($fh) or die "$path: $!\n";
+    my @st = stat($fh);
+    die "invalid file $path\n" unless @st && S_ISREG($st[2]);
+    return ($fh, @st);
+}
+sub same_file {
+    my ($actual, $expected) = @_;
+    return @$expected && $actual->[0] == $expected->[0] && $actual->[1] == $expected->[1];
+}
+my ($binary, @binary) = open_regular($name);
+die "candidate identity mismatch\n" unless same_file(\@binary, \@output);
+my $binary_hash = Digest::SHA->new(256)->addfile($binary)->hexdigest;
+my ($inventory, @inventory) = open_regular("$name.unit-libraries.sdn");
+die "inventory identity mismatch\n" unless same_file(\@inventory, \@receipt);
+my $manifest = Digest::SHA->new(256);
+for my $expected ("schema: simple-unit-libraries-v1\n", "output_sha256: $binary_hash\n", "libraries |path, sha256|\n") {
+    my $line = <$inventory>;
+    die "invalid unit inventory header\n" unless defined $line && $line eq $expected;
+    $manifest->add($line);
+}
+my %declared;
+my $last = '';
+while (defined(my $line = <$inventory>)) {
+    my ($file, $hash) = $line =~ m{\A    lib/([A-Za-z0-9_][A-Za-z0-9_.+-]*), ([a-f0-9]{64})\n\z};
+    die "invalid or unordered library row\n" unless defined $file && $file gt $last;
+    $declared{$file} = $hash;
+    $last = $file;
+    $manifest->add($line);
+}
+my $bundle = Digest::SHA->new(256);
+$bundle->add("simple-stage3-unit-bundle-v1\n", $manifest->hexdigest, "\n");
+my @lib = lstat('lib');
+if (@lib) {
+    die "invalid library directory\n" unless S_ISDIR($lib[2]);
+    opendir(my $dir, 'lib') or die "lib: $!\n";
+    my @opened = stat($dir);
+    die "library directory changed\n" unless same_file(\@opened, \@lib);
+    chdir($dir) or die "lib: $!\n";
+    for my $file (sort grep { $_ ne '.' && $_ ne '..' } readdir($dir)) {
+        my $expected = delete $declared{$file};
+        die "unlisted library $file\n" unless defined $expected;
+        my ($fh, @st) = open_regular($file);
+        my $hash = Digest::SHA->new(256)->addfile($fh)->hexdigest;
+        die "library hash mismatch: $file\n" unless $hash eq $expected;
+        $bundle->add(sprintf("lib/%s %04o %d %s\n", $file, $st[2] & 07777, $st[7], $hash));
+    }
+} elsif (!$!{ENOENT}) {
+    die "lib: $!\n";
+}
+die "incomplete unit library set\n" if keys %declared;
+print $bundle->hexdigest, "\n";
+PERL
+}
+
+# Called under the output lock with a fresh attempt archive. Record the private
+# lib directory's identity before publishing it. This also identifies partial
+# output left by a terminated linker that never published its inventory.
+bootstrap_stage3_prepare_unit_output() (
+    candidate=$1 parent=$2 archive=$3 active=$4
+    case "$active" in 0|1) ;; *) return 1 ;; esac
+    inventory=$candidate.unit-libraries.sdn
+    owner=$candidate.unit-directory.owner
+    legacy=0
+    if [ ! -e "$owner" ] && [ ! -L "$owner" ] &&
+        { [ -e "$inventory" ] || [ -L "$inventory" ]; }; then
+        bootstrap_stage3_unit_bundle_digest "$candidate" "$parent" "$inventory" "${candidate##*/}" >/dev/null || return 1
+        legacy=1
+    fi
+    perl -MFcntl=:DEFAULT,:mode - "$parent" "$archive" "$owner" "$inventory" "$legacy" "$active" <<'PERL'
+use strict;
+use warnings;
+my ($parent, $archive, $owner, $inventory, $legacy, $active) = @ARGV;
+my $lib = "$parent/lib";
+my @parent = stat($parent);
+die "missing candidate directory\n" unless @parent && S_ISDIR($parent[2]);
+my $prefix = "stage3-unit-directory-v1 $parent[0] $parent[1] ";
+sub claim {
+    my ($dir, $temp) = @_;
+    my @st = lstat($dir);
+    die "invalid unit directory\n" unless @st && S_ISDIR($st[2]);
+    sysopen(my $fh, $temp, O_CREAT | O_EXCL | O_WRONLY, 0600) or die "$temp: $!\n";
+    print {$fh} "$prefix$st[0] $st[1]\n" or die "$temp: $!\n";
+    close($fh) or die "$temp: $!\n";
+    link($temp, $owner) or die "$owner: $!\n";
+}
+my @lib = lstat($lib);
+if ($legacy && @lib) {
+    claim($lib, "$archive/previous-directory.claim");
+}
+my @owner = lstat($owner);
+if (@owner) {
+    die "invalid unit directory claim\n" unless S_ISREG($owner[2]) && $owner[7] < 256;
+    sysopen(my $fh, $owner, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or die "$owner: $!\n";
+    my $line = <$fh> // '';
+    die "unrecognized unit directory claim\n" unless $line =~ /\A\Q$prefix\E([0-9]+) ([0-9]+)\n\z/;
+    my ($dev, $ino) = ($1, $2);
+    die "malformed unit directory claim\n" if defined <$fh>;
+    die "unit directory identity changed\n" if @lib && (!S_ISDIR($lib[2]) || $lib[0] != $dev || $lib[1] != $ino);
+} elsif (@lib) {
+    die "unclaimed prior unit directory: $lib\n";
+}
+if (@owner || $legacy) {
+    my $backup = "$archive/prior-unit-output";
+    mkdir($backup, 0700) or die "$backup: $!\n";
+    my @receipt = lstat($inventory);
+    if (@receipt) {
+        die "invalid prior unit inventory\n" unless S_ISREG($receipt[2]);
+        rename($inventory, "$backup/inventory.sdn") or die "$inventory: $!\n";
+    }
+    if (@lib) { rename($lib, "$backup/lib") or die "$lib: $!\n"; }
+    if (@owner) { rename($owner, "$backup/directory.owner") or die "$owner: $!\n"; }
+}
+if ($active) {
+    my $next = "$archive/new-unit-directory";
+    mkdir($next, 0755) or die "$next: $!\n";
+    claim($next, "$archive/new-directory.claim");
+    rename($next, $lib) or die "$lib: $!\n";
+}
+PERL
+)

@@ -333,6 +333,13 @@ bootstrap_stage3_windows_frontend_environment() {
     printf '%s\n' "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$bootstrap_stage3_policy_budget"
 }
 
+bootstrap_stage3_is_windows_shell() {
+    case "$(uname -s 2>/dev/null)" in
+        MSYS*|MINGW*|CYGWIN*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 bootstrap_stage3_run_transcribed() {
     bootstrap_stage3_run_transcript=$1
     bootstrap_stage3_run_cwd=$2
@@ -429,31 +436,29 @@ bootstrap_stage3_run_transcribed() {
     if [ "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" = enforce ]; then
         bootstrap_stage3_run_shard_budget=$bootstrap_stage3_run_rss_cap
     fi
-    case "$(uname -s 2>/dev/null || echo unknown)" in
-        MSYS*|MINGW*|CYGWIN*)
-            bootstrap_stage3_windows_frontend_policy "$@" >/dev/null || return 1
-            # This frontend share is distinct from the enclosing reservation
-            # and from RSS enforcement: leave room for the parent and tools.
-            # Owners may allocate a smaller share, never enlarge this default
-            # into CPU-count fanout. Record the effective share in explicit-env.
-            # The compiler has a one-worker floor: a smaller share is NOT an
-            # RSS limit. The enclosing owner must still admit one whole worker
-            # plus its parent, and the watchdog retains memory enforcement.
-            bootstrap_stage3_run_frontend_rows=$(bootstrap_stage3_windows_frontend_environment \
-                "$bootstrap_stage3_run_rss_cap" "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" \
-                "${SIMPLE_BOOTSTRAP_FRONTEND_MEMORY_BUDGET_KIB:-3000000}" \
-                "$bootstrap_stage3_run_rss_ceiling") || return 1
-            while IFS= read -r bootstrap_stage3_run_frontend_row; do
-                case "$bootstrap_stage3_run_frontend_row" in
-                    SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=*)
-                        bootstrap_stage3_run_shard_budget=${bootstrap_stage3_run_frontend_row#*=} ;;
-                    *) set -- "$bootstrap_stage3_run_frontend_row" "$@" ;;
-                esac
-            done <<EOF
+    if bootstrap_stage3_is_windows_shell; then
+        bootstrap_stage3_windows_frontend_policy "$@" >/dev/null || return 1
+        # This frontend share is distinct from the enclosing reservation
+        # and from RSS enforcement: leave room for the parent and tools.
+        # Owners may allocate a smaller share, never enlarge this default
+        # into CPU-count fanout. Record the effective share in explicit-env.
+        # The compiler has a one-worker floor: a smaller share is NOT an
+        # RSS limit. The enclosing owner must still admit one whole worker
+        # plus its parent, and the watchdog retains memory enforcement.
+        bootstrap_stage3_run_frontend_rows=$(bootstrap_stage3_windows_frontend_environment \
+            "$bootstrap_stage3_run_rss_cap" "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" \
+            "${SIMPLE_BOOTSTRAP_FRONTEND_MEMORY_BUDGET_KIB:-3000000}" \
+            "$bootstrap_stage3_run_rss_ceiling") || return 1
+        while IFS= read -r bootstrap_stage3_run_frontend_row; do
+            case "$bootstrap_stage3_run_frontend_row" in
+                SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=*)
+                    bootstrap_stage3_run_shard_budget=${bootstrap_stage3_run_frontend_row#*=} ;;
+                *) set -- "$bootstrap_stage3_run_frontend_row" "$@" ;;
+            esac
+        done <<EOF
 $bootstrap_stage3_run_frontend_rows
 EOF
-            ;;
-    esac
+    fi
     set -- "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$bootstrap_stage3_run_shard_budget" "$@"
     for bootstrap_stage3_run_directory in "$bootstrap_stage3_run_home" \
         "$bootstrap_stage3_run_tmpdir"; do
@@ -994,3 +999,74 @@ bootstrap_stage3_verify_bound_file() {
         "$bootstrap_stage3_binding_manifest")" = \
         "$(bootstrap_stage3_hash_file "$bootstrap_stage3_binding_path")" ]
 }
+
+# The builder hashes the requested explicit environment and argv. The
+# transcript owner prepends resource controls only when it launches the worker.
+# Recover the original length-prefixed byte vector for comparison with the
+# independently admitted parent digest. Never filter caller-selected words.
+bootstrap_stage3_parent_command_hash() (
+    [ "$#" -eq 2 ] || return 1
+    case "$2" in *-windows-*) win=1 ;; *) win=0 ;; esac
+    vector=$(LC_ALL=C awk -v win="$win" '
+        BEGIN {
+            split("SIMPLE_HIR_SHARD_WORKER_KB=3000000 SIMPLE_PARSE_SHARD_WORKER_KB=1650000 SIMPLE_PARSE_SHARD_MAX=1 SIMPLE_SHARD_MEM_CLAMP=1", windows)
+        }
+        function reject() { bad=1; exit 1 }
+        /^explicit-env:|^argv:|^executable:/ {
+            kind=substr($0,1,index($0,":")-1)
+            record=substr($0,length(kind)+2)
+            split_at=index(record,":")
+            value=substr(record,split_at+1)
+            if (!split_at || substr(record,1,split_at-1) != sprintf("%d",length(value)) ||
+                record != length(value) ":" value) reject()
+            if (kind=="executable") {
+                if (exe++ || !env || !length(value)) reject()
+                next
+            }
+            if (kind=="explicit-env") {
+                if (exe || value !~ /^[A-Z_][A-Z0-9_]*=/) reject()
+                name=substr(value,1,index(value,"=")-1)
+                if (seen[name]++) reject()
+                ++env
+                if (env==1 && name=="SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB") {
+                    if (value !~ /=(0|[1-9][0-9]*)$/) reject()
+                    budget=1
+                    next
+                }
+                if (win && budget && env>=2 && env<=5) {
+                    if (value!=windows[env-1]) reject()
+                    next
+                }
+                if (name ~ /^SIMPLE_(SHARD_TREE_MEMORY_BUDGET_KIB|HIR_SHARD_WORKER_KB|PARSE_SHARD_WORKER_KB|PARSE_SHARD_MAX|SHARD_MEM_CLAMP)$/) reject()
+            } else {
+                if (exe!=1 || (!argv && value!="native-build")) reject()
+                ++argv
+            }
+            print record
+        }
+        END { if (bad || !argv || !env || (win && budget && env<6)) exit 1 }
+    ' "$1") || return 1
+    printf '%s\n' "$vector" | bootstrap_stage3_hash_stream
+)
+
+# Freeze the resume worker's expected shard admission before starting it.
+# Linux transports an attributed cap through the cgroup boundary. Other
+# platforms can use the ordinary tree policy when no explicit cap is needed.
+bootstrap_stage3_resume_shard_budget() (
+    root=$1 jobs=$2 cap=${3%%:*} mode=$4
+    case "$mode" in enforce|monitor) ;; *) return 1 ;; esac
+    if [ -z "$cap" ]; then
+        . "$root/scripts/bootstrap/lib/tree-rss-policy.shs" || return 1
+        bootstrap_tree_rss_resolve "$jobs" "$root" || return 1
+        cap=$bootstrap_tree_rss_cap_kib
+    fi
+    if bootstrap_stage3_is_windows_shell; then
+        rows=$(bootstrap_stage3_windows_frontend_environment "$cap" "$mode" \
+            "${SIMPLE_BOOTSTRAP_FRONTEND_MEMORY_BUDGET_KIB:-3000000}" "${bootstrap_tree_rss_ceiling_kib:-$cap}") || return 1
+        printf '%s\n' "$rows" | sed -n 's/^SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=//p'
+    elif [ "$mode" = enforce ]; then
+        printf '%s\n' "$cap"
+    else
+        printf '0\n'
+    fi
+)

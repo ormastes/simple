@@ -2452,6 +2452,16 @@ my @manifest_bound_pairs = (
     [qw(seed_inputs_stamp_path seed_inputs_stamp_sha256)],
     [qw(source_snapshot_path source_snapshot_sha256)],
     [qw(stage3_jobs_receipt_path stage3_jobs_receipt_sha256)]);
+my @manifest_bound_dirs = qw(stage2_native_cache_dir stage3_native_cache_dir runtime_path);
+if (($candidate_manifest->{schema} // '') eq 'simple-bootstrap-stage3-provenance-v6') {
+    my $active = $candidate_manifest->{resume_lib_units_activate} // '';
+    $active =~ /\A[01]\z/ or die "stage3 shared runner: invalid unit activation\n";
+    if ($active eq '1') {
+        $manifest_path_role{output_unit_libraries_path} = 'output_unit_libraries';
+        push @manifest_bound_pairs, [qw(output_unit_libraries_path output_unit_libraries_sha256)];
+        push @manifest_bound_dirs, 'stage3_sanity_companion_parent';
+    }
+}
 my $compiler_backfill_status = $candidate_manifest->{compiler_backfill_status};
 defined($compiler_backfill_status)
     or die "stage3 shared runner: missing compiler backfill status\n";
@@ -2476,8 +2486,7 @@ for my $pair (@manifest_bound_pairs) {
     my ($fh, $identity) = open_regular($authority, $authority_sha);
     $held{"manifest:$path_key"} = [$fh, $identity];
 }
-for my $directory_key (qw(stage2_native_cache_dir stage3_native_cache_dir
-        runtime_path)) {
+for my $directory_key (@manifest_bound_dirs) {
     my $path = $authority_map->{"${directory_key}_authority"};
     defined($path) && normalized_absolute($path)
         or die "stage3 shared runner: missing manifest-bound directory $directory_key\n";
@@ -2508,8 +2517,7 @@ $bound_map_text .= "source_inputs_before=" .
 $bound_map_text .= "tool_authority_before=" .
     parent_fd_path($held{'manifest:tool_authority_before'}[0]) . "\n";
 $bound_map_text .= "output_path=" . parent_fd_path($held{candidate_output}[0]) . "\n";
-for my $directory_key (qw(stage2_native_cache_dir stage3_native_cache_dir
-        runtime_path)) {
+for my $directory_key (@manifest_bound_dirs) {
     $bound_map_text .= "${directory_key}=" . parent_fd_path(
         $held{"manifest-directory:$directory_key"}[0]) . "\n";
 }
