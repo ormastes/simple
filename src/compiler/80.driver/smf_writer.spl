@@ -12,7 +12,7 @@
 
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use linker.smf_header (SmfHeader, SMF_FLAG_EXECUTABLE)
-use std.io_runtime.{host_os, host_arch}
+use std.nogc_async_mut.io.env_ops.{host_os, host_arch}
 
 # Import from split-out modules
 use compiler.driver.smf_binary_helpers.{smf_u32_to_bytes, smf_u64_to_bytes, text_to_platform, text_to_arch, hash_name}
@@ -74,6 +74,14 @@ struct SmfDependencyEntry:
 val SMF_DEPS_MAGIC: i64 = 1397573188
 val SMF_DEPS_VERSION: i64 = 1
 
+fn _smf_writer_append_bytes(dst: [u8], src: [u8]) -> [u8]:
+    var out: [u8] = dst
+    var i: i64 = 0
+    while i < src.len():
+        out = out.push(src[i])
+        i = i + 1
+    out
+
 fn serialize_smf_dependencies(deps: [SmfDependencyEntry]) -> [u8]:
     """Serialize dependency list to binary format for .note.deps section.
 
@@ -81,16 +89,16 @@ fn serialize_smf_dependencies(deps: [SmfDependencyEntry]) -> [u8]:
     [u32: path_len][path_bytes][i64: content_hash].
     """
     var buf: [u8] = []
-    buf = buf.concat(smf_u32_to_bytes(SMF_DEPS_MAGIC))
-    buf = buf.concat(smf_u32_to_bytes(SMF_DEPS_VERSION))
-    buf = buf.concat(smf_u32_to_bytes(deps.len()))
+    buf = _smf_writer_append_bytes(buf, smf_u32_to_bytes(SMF_DEPS_MAGIC))
+    buf = _smf_writer_append_bytes(buf, smf_u32_to_bytes(SMF_DEPS_VERSION))
+    buf = _smf_writer_append_bytes(buf, smf_u32_to_bytes(deps.len()))
     for dep in deps:
         val path_bytes = rt_text_to_bytes(dep.module_path)
         # Build the small per-entry record, then append it in place: folding
         # every field into `buf` re-copied the whole section three times per
         # dependency (smf_package_quadratic_assembly_oom_2026-11-18.md).
-        var entry = smf_u32_to_bytes(path_bytes.len()).concat(path_bytes)
-        entry = entry.concat(smf_u64_to_bytes(dep.content_hash))
+        var entry: [u8] = _smf_writer_append_bytes(smf_u32_to_bytes(path_bytes.len()), path_bytes)
+        entry = _smf_writer_append_bytes(entry, smf_u64_to_bytes(dep.content_hash))
         var index: i64 = 0
         while index < entry.len():
             buf.push(entry[index])
@@ -165,9 +173,9 @@ fn char_from_byte_smf(b: u8) -> text:
 fn smf_build_meta_bytes(options: SmfBuildOptions) -> [u8]:
     var meta: [u8] = []
     if options.compile_options_bytes.len() > 0:
-        meta = meta.concat(smf_meta_compile_options_record(options.compile_options_bytes))
+        meta = _smf_writer_append_bytes(meta, smf_meta_compile_options_record(options.compile_options_bytes))
     if options.unit_identity_bytes.len() > 0:
-        meta = meta.concat(smf_meta_unit_identity_record(options.unit_identity_bytes))
+        meta = _smf_writer_append_bytes(meta, smf_meta_unit_identity_record(options.unit_identity_bytes))
     meta
 
 # Generate SMF from object code with build options
@@ -393,28 +401,30 @@ fn build_section_entry(
     buf = buf.push(section_type.to_u8())
 
     # Padding (3 bytes)
-    buf = buf.concat([0.to_u8(), 0.to_u8(), 0.to_u8()])
+    buf = buf.push(0)
+    buf = buf.push(0)
+    buf = buf.push(0)
 
     # Flags (u32)
-    buf = buf.concat(smf_u32_to_bytes(flags))
+    buf = _smf_writer_append_bytes(buf, smf_u32_to_bytes(flags))
 
     # Offset (u64)
-    buf = buf.concat(smf_u64_to_bytes(offset))
+    buf = _smf_writer_append_bytes(buf, smf_u64_to_bytes(offset))
 
     # Size (u64)
-    buf = buf.concat(smf_u64_to_bytes(size))
+    buf = _smf_writer_append_bytes(buf, smf_u64_to_bytes(size))
 
     # Virtual size (u64)
-    buf = buf.concat(smf_u64_to_bytes(size))
+    buf = _smf_writer_append_bytes(buf, smf_u64_to_bytes(size))
 
     # Alignment (u64), matching the canonical 64-byte section entry layout.
-    buf = buf.concat(smf_u64_to_bytes(16))
+    buf = _smf_writer_append_bytes(buf, smf_u64_to_bytes(16))
 
     # Name (16 bytes)
     var name_bytes = smf_name_bytes(name)
     if name_bytes.len() > 16:
         name_bytes = name_bytes[0:16]
-    buf = buf.concat(name_bytes)
+    buf = _smf_writer_append_bytes(buf, name_bytes)
     while buf.len() % 64 != 0:
         buf = buf.push(0)
 
@@ -425,10 +435,10 @@ fn build_symbol_entry(name: text, value: i32, size: i32) -> [u8]:
     var buf: [u8] = []
 
     # Name offset (u32)
-    buf = buf.concat(smf_u32_to_bytes(0))
+    buf = _smf_writer_append_bytes(buf, smf_u32_to_bytes(0))
 
     # Name hash (u32)
-    buf = buf.concat(smf_u32_to_bytes(smf_name_hash(name)))
+    buf = _smf_writer_append_bytes(buf, smf_u32_to_bytes(smf_name_hash(name)))
 
     # Symbol type (u8) - Function
     buf = buf.push(0)
@@ -443,19 +453,22 @@ fn build_symbol_entry(name: text, value: i32, size: i32) -> [u8]:
     buf = buf.push(0)
 
     # Padding to align value to the canonical symbol layout.
-    buf = buf.concat([0.to_u8(), 0.to_u8(), 0.to_u8(), 0.to_u8()])
+    buf = buf.push(0)
+    buf = buf.push(0)
+    buf = buf.push(0)
+    buf = buf.push(0)
 
     # Value (u64)
-    buf = buf.concat(smf_u64_to_bytes(value))
+    buf = _smf_writer_append_bytes(buf, smf_u64_to_bytes(value))
 
     # Size (u64)
-    buf = buf.concat(smf_u64_to_bytes(size))
+    buf = _smf_writer_append_bytes(buf, smf_u64_to_bytes(size))
 
     # Type ID (u32)
-    buf = buf.concat(smf_u32_to_bytes(0))
+    buf = _smf_writer_append_bytes(buf, smf_u32_to_bytes(0))
 
     # Version (u32)
-    buf = buf.concat(smf_u32_to_bytes(0))
+    buf = _smf_writer_append_bytes(buf, smf_u32_to_bytes(0))
 
     # Template param count (u8)
     buf = buf.push(0)
@@ -463,13 +476,18 @@ fn build_symbol_entry(name: text, value: i32, size: i32) -> [u8]:
     # Explicit section index 0 (Code, bytes 41-42) marked by 0x53 at byte 43,
     # the same contract the linker writer uses, so the native batch loader
     # accepts this image.
-    buf = buf.concat([0.to_u8(), 0.to_u8(), 83.to_u8()])
+    buf = buf.push(0)
+    buf = buf.push(0)
+    buf = buf.push(83)
 
     # Padding to align template offset to the canonical 56-byte symbol layout.
-    buf = buf.concat([0.to_u8(), 0.to_u8(), 0.to_u8(), 0.to_u8()])
+    buf = buf.push(0)
+    buf = buf.push(0)
+    buf = buf.push(0)
+    buf = buf.push(0)
 
     # Template offset (u64)
-    buf = buf.concat(smf_u64_to_bytes(0))
+    buf = _smf_writer_append_bytes(buf, smf_u64_to_bytes(0))
 
     buf
 

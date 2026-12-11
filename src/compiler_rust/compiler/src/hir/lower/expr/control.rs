@@ -566,6 +566,52 @@ impl Lowerer {
         }
     }
 
+    /// Whether the closure value `e` (same shapes as
+    /// `lambda_closure_signature`) produces its result only at its tail: no
+    /// explicit or implied early `return` anywhere in the lambda body. The
+    /// lambda's type records the TAIL type alone, so `\\x: if c: return [1]`
+    /// followed by a `[]` tail is typed `[i32; 0]` and must not be read as a
+    /// `[text]` producer. Found on the lowered body's debug form, which
+    /// names every return-bearing node (`Return(..)`) however it is nested;
+    /// a body that merely mentions that text is refused too.
+    pub(crate) fn closure_result_is_tail_only(&self, e: &HirExpr, ctx: &FunctionContext) -> bool {
+        match &e.kind {
+            HirExprKind::Lambda { body, .. } => !format!("{body:?}").contains("Return("),
+            HirExprKind::Local(index) => ctx.fn_locals_literal_tail_only.contains(index),
+            HirExprKind::Block(stmts) => match stmts.last() {
+                Some(HirStmt::Expr(tail)) => self.closure_result_is_tail_only(tail, ctx),
+                _ => false,
+            },
+            HirExprKind::LetIn { body, .. } => self.closure_result_is_tail_only(body, ctx),
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => self.closure_result_is_tail_only(then_branch, ctx) && self.closure_result_is_tail_only(else_branch, ctx),
+            _ => false,
+        }
+    }
+
+    /// A function type whose result holds a sized array (an array literal)
+    /// under tuples and arrays.
+    pub(crate) fn fn_result_holds_array_literal(&self, fn_ty: TypeId) -> bool {
+        fn holds(lowerer: &Lowerer, ty: TypeId, depth: usize) -> bool {
+            if depth > 16 {
+                return false;
+            }
+            match lowerer.module.types.get(ty) {
+                Some(HirType::Tuple(items)) => items.iter().any(|&t| holds(lowerer, t, depth + 1)),
+                Some(HirType::Array { size: Some(_), .. }) => true,
+                Some(HirType::Array { element, size: None }) => holds(lowerer, *element, depth + 1),
+                _ => false,
+            }
+        }
+        match self.module.types.get(fn_ty) {
+            Some(HirType::Function { ret, .. }) => holds(self, *ret, 0),
+            _ => false,
+        }
+    }
+
     /// Two judged types that cannot share one slot: different classes, or
     /// arrays whose element types disagree (`[f64]` vs `[i64]`). `hollow` is
     /// the depth below which one side is only empty literals
@@ -603,6 +649,59 @@ impl Lowerer {
             }
             _ => "_".to_string(),
         }
+    }
+
+    /// `join_type_name` that also names structs, enums, tuples and `any`, so a
+    /// function-signature mismatch never prints two identical `fn(_, _) -> _`.
+    pub(crate) fn signature_type_name(&self, ty: TypeId) -> String {
+        match self.module.types.get(ty) {
+            Some(HirType::Any) => "any".to_string(),
+            Some(HirType::Void) => "()".to_string(),
+            Some(HirType::Struct { name, fields, .. }) => format!("{name}{{{} fields}}", fields.len()),
+            Some(HirType::Enum { name, .. }) => name.clone(),
+            Some(HirType::Tuple(elems)) => {
+                let es: Vec<String> = elems.iter().map(|&e| self.signature_type_name(e)).collect();
+                format!("({})", es.join(", "))
+            }
+            Some(HirType::Array { element, .. }) => format!("[{}]", self.signature_type_name(*element)),
+            Some(HirType::Function { params, ret }) => {
+                let ps: Vec<String> = params.iter().map(|&p| self.signature_type_name(p)).collect();
+                format!("fn({}) -> {}", ps.join(", "), self.signature_type_name(*ret))
+            }
+            _ => self.join_type_name(ty),
+        }
+    }
+
+    /// The first parameter/result position where two function types differ,
+    /// with both sides' types and ids (diagnostic detail for E1003).
+    pub(crate) fn fn_signature_difference(&self, a: TypeId, b: TypeId) -> Option<String> {
+        let (Some(HirType::Function { params: pa, ret: ra }), Some(HirType::Function { params: pb, ret: rb })) =
+            (self.module.types.get(a), self.module.types.get(b))
+        else {
+            return None;
+        };
+        if pa.len() != pb.len() {
+            return Some(format!("arity {} vs {}", pa.len(), pb.len()));
+        }
+        let positions = pa
+            .iter()
+            .zip(pb.iter())
+            .enumerate()
+            .map(|(i, (&x, &y))| (format!("parameter {}", i + 1), x, y))
+            .chain(std::iter::once(("result".to_string(), *ra, *rb)));
+        for (label, x, y) in positions {
+            let mut visited = std::collections::HashSet::new();
+            if !self.hir_types_structurally_equal(x, y, &mut visited, 0) {
+                return Some(format!(
+                    "{label} differs: `{}` (type #{}) vs `{}` (type #{})",
+                    self.signature_type_name(x),
+                    x.0,
+                    self.signature_type_name(y),
+                    y.0
+                ));
+            }
+        }
+        None
     }
 
     /// A float-typed `if`/`match` join stored into an integer slot (annotated

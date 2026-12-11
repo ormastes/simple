@@ -1,0 +1,191 @@
+"""
+## Purpose and audience
+System specification and operator manual for family-granular runtime-symbol ownership selection (`simple-runtime-owner-policy/v1`), pure-Simple `rt_array_len` fast/slow path parity, ownership coherence guards, provenance and receipt-gated retirement (`simple-runtime-provenance/v1`, `simple-runtime-migration-receipt/v1`), and the `v1-legacy-rt` to `v2-pure-simple` ABI handshake.
+Audience: Runtime, compiler backend, linker, and release engineers.
+Requirements covered: REQ-PRSB-001, REQ-PRSB-002, REQ-PRSB-003, REQ-PRSB-004, REQ-PRSB-005, NFR-PRSB-001, NFR-PRSB-002.
+
+## Operator workflow
+Run `src/compiler_rust/target/bootstrap/simple test test/03_system/runtime/pure_simple_runtime_owner_and_abi_spec.spl` and score via `sh scripts/check/sspec-score-seed-lane.shs test/03_system/runtime/pure_simple_runtime_owner_and_abi_spec.spl`.
+
+## Compatibility and limitations
+Verifies family selection policy, pure-array layout invariants, provenance validation, and ABI generation handshake contracts in-process; full multi-host ELF/PE/Mach-O Stage 4 linking remains gated on native runners.
+
+## Verification guidance and troubleshooting
+Inspect `src/lib/common/rt_hal/migration/owner_policy_v1.spl`, `provenance_receipt_v1.spl`, `pure_array_layout_v1.spl`, and `src/compiler/70.backend/backend/llvm_native_link_runtime_owner_v2.spl`.
+"""
+# Lifecycle: doc/01_research/local/pure_simple_runtime_startup_bootstrap.md ; doc/03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md ; doc/04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon_v1.md ; doc/05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md
+# @manual_section: primary
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{file_read}
+use compiler.backend.llvm_native_link_runtime_owner_v2.{
+    llvm_runtime_owner_resolve_family_v2, llvm_runtime_owner_ceded_symbols_v2
+}
+use std.common.rt_hal.migration.owner_policy_v1.{
+    RuntimeAbiGenV1, RuntimeOwnerKindV2, RuntimeFamilyOwnerV1, RuntimeOwnerPolicyV1,
+    validate_ownership_group_coherence_v1, verify_abi_gen_handshake_v1
+}
+use std.common.rt_hal.migration.provenance_receipt_v1.{
+    RUNTIME_PROVENANCE_SCHEMA_V1, RUNTIME_MIGRATION_RECEIPT_SCHEMA_V1,
+    RuntimeOpDispositionV1, RuntimeProvenanceEntryV1, RuntimeProvenanceLedgerV1,
+    RuntimeMigrationReceiptV1, validate_provenance_ledger_v1, verify_retirement_baseline_delta_v1
+}
+use std.common.rt_hal.migration.pure_array_layout_v1.{
+    TaggedArrayHeaderV1, pure_array_len_v1, pure_array_bytes_validate_v1,
+    pure_array_enum_wire_compat_v1
+}
+
+val VALID_RECEIPT_SHA: text = "0000000000000000000000000000000000000000000000000000000000000001"
+val VALID_BUILD_SHA: text = "1111111111111111111111111111111111111111111111111111111111111111"
+val VALID_DUAL_SHA: text = "2222222222222222222222222222222222222222222222222222222222222222"
+val VALID_PERF_SHA: text = "3333333333333333333333333333333333333333333333333333333333333333"
+
+# @step: Resolve family-granular runtime owners from policy SDN and verify ownership coherence
+fn step_verify_runtime_owner_policy() -> text:
+    val policy_sdn = file_read("config/policy/runtime_owner_policy_v1.sdn")
+    val array_owner = llvm_runtime_owner_resolve_family_v2("simple", policy_sdn, "pure_array").unwrap()
+    val ceded = llvm_runtime_owner_ceded_symbols_v2(policy_sdn, "pure_array").unwrap()
+    val blocked_mem = match llvm_runtime_owner_resolve_family_v2("simple", policy_sdn, "ownership_mem"):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("UNQUALIFIED_RUNTIME_FAMILY"): "UNQUALIFIED_RUNTIME_FAMILY" else: e
+    val missing_fam = match llvm_runtime_owner_resolve_family_v2("simple", policy_sdn, "unknown_family"):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("ERR_UNKNOWN_FAMILY"): "ERR_UNKNOWN_FAMILY" else: e
+    val mixed_policy = RuntimeOwnerPolicyV1(
+        schema: "simple-runtime-owner-policy/v1",
+        abi_gen: RuntimeAbiGenV1.V1LegacyRt,
+        default_owner: RuntimeOwnerKindV2.C,
+        families: [
+            RuntimeFamilyOwnerV1(family_id: "alloc", owner: RuntimeOwnerKindV2.C, abi_gen: RuntimeAbiGenV1.V1LegacyRt, provider_archive: "a.a", receipt_sha256: "", ceded_symbols: [], ownership_group: "ownership_mem"),
+            RuntimeFamilyOwnerV1(family_id: "free", owner: RuntimeOwnerKindV2.Simple, abi_gen: RuntimeAbiGenV1.V1LegacyRt, provider_archive: "b.a", receipt_sha256: VALID_RECEIPT_SHA, ceded_symbols: [], ownership_group: "ownership_mem")
+        ]
+    )
+    val mixed_err = match validate_ownership_group_coherence_v1(mixed_policy):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("OWNERSHIP_GROUP_CONFLICT"): "OWNERSHIP_GROUP_CONFLICT" else: e
+    "array_owner={array_owner};ceded_count={ceded.len()};blocked_mem={blocked_mem};missing_fam={missing_fam};mixed_err={mixed_err}"
+
+# @step: Validate pure-Simple array length fast path, invalid-header safety, byte validation, and zero allocation
+fn step_verify_pure_array_layout() -> text:
+    val valid_hdr = TaggedArrayHeaderV1(raw_word: 8193, kind_byte: 2, flags: 0, length: 3, capacity: 8)
+    val invalid_hdr = TaggedArrayHeaderV1(raw_word: 16, kind_byte: 2, flags: 0, length: 99, capacity: 99)
+    val res_ok = pure_array_len_v1(valid_hdr)
+    val res_bad = pure_array_len_v1(invalid_hdr)
+    val enum_ok = pure_array_enum_wire_compat_v1(valid_hdr, 3)
+    val enum_bad = pure_array_enum_wire_compat_v1(invalid_hdr, 2)
+    val bytes_ok = pure_array_bytes_validate_v1(0, [0, 8, 2040])
+    val bytes_err = pure_array_bytes_validate_v1(0, [1])
+    "len={res_ok.length};fast={res_ok.used_fast_path};allocs={res_ok.allocations};fut={res_ok.created_future};bad_len={res_bad.length};enum_ok={enum_ok};enum_bad={enum_bad};bytes_ok={bytes_ok};bytes_err={bytes_err}"
+
+# @step: Verify provenance ledger, receipt-gated retirement, and v2-pure-simple ABI handshake
+fn step_verify_provenance_and_abi_cutover() -> text:
+    val clean_v2_ledger = RuntimeProvenanceLedgerV1(
+        schema: RUNTIME_PROVENANCE_SCHEMA_V1,
+        build_id: VALID_BUILD_SHA,
+        target_triple: "aarch64-unknown-linux-gnu",
+        abi_gen: RuntimeAbiGenV1.V2PureSimple,
+        backend: "llvm",
+        profile: "nogc_async_mut",
+        entries: [
+            RuntimeProvenanceEntryV1(
+                op_id: "pure_array_len_v1",
+                source_digest: VALID_DUAL_SHA,
+                object_member: "pure_array_layout_v1.o",
+                reloc_or_import: "R_AARCH64_CALL26",
+                final_section: ".text",
+                calling_conv: "aapcs64",
+                owner: "simple_common",
+                disposition: RuntimeOpDispositionV1.SimpleImpl,
+                is_weak_stub: false,
+                is_silent_nil: false
+            )
+        ]
+    )
+    val ledger_ok = validate_provenance_ledger_v1(clean_v2_ledger).unwrap()
+    val leaked_v2_ledger = RuntimeProvenanceLedgerV1(
+        schema: RUNTIME_PROVENANCE_SCHEMA_V1,
+        build_id: VALID_BUILD_SHA,
+        target_triple: "aarch64-unknown-linux-gnu",
+        abi_gen: RuntimeAbiGenV1.V2PureSimple,
+        backend: "llvm",
+        profile: "nogc_async_mut",
+        entries: [
+            RuntimeProvenanceEntryV1(
+                op_id: "rt_array_len",
+                source_digest: VALID_DUAL_SHA,
+                object_member: "legacy.o",
+                reloc_or_import: "R_AARCH64_CALL26",
+                final_section: ".text",
+                calling_conv: "aapcs64",
+                owner: "c",
+                disposition: RuntimeOpDispositionV1.SimpleImpl,
+                is_weak_stub: false,
+                is_silent_nil: false
+            )
+        ]
+    )
+    val leak_err = match validate_provenance_ledger_v1(leaked_v2_ledger):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("RESIDUAL_LEGACY_RT_SYMBOL"): "RESIDUAL_LEGACY_RT_SYMBOL" else: e
+    val unattributed_err = match verify_retirement_baseline_delta_v1(10, 9, []):
+        case Ok(_): "UNEXPECTED_OK"
+        case Err(e): if e.contains("UNATTRIBUTED_BASELINE_DROP"): "UNATTRIBUTED_BASELINE_DROP" else: e
+    val receipt_ok = verify_retirement_baseline_delta_v1(10, 9, [
+        RuntimeMigrationReceiptV1(
+            schema: RUNTIME_MIGRATION_RECEIPT_SCHEMA_V1,
+            family_id: "pure_array",
+            abi_gen: RuntimeAbiGenV1.V2PureSimple,
+            retired_ops: ["rt_array_len"],
+            replacement_owner: "simple_common",
+            dual_run_digest: VALID_DUAL_SHA,
+            perf_gate_digest: VALID_PERF_SHA,
+            clean_cache_verified: true
+        )
+    ]).unwrap()
+    val old_bin_reject = verify_abi_gen_handshake_v1(RuntimeAbiGenV1.V2PureSimple, RuntimeAbiGenV1.V1LegacyRt, "plugin.spk")
+    "ledger_ok={ledger_ok};leak_err={leak_err};unattributed={unattributed_err};receipt_ok={receipt_ok};old_admit={old_bin_reject.admitted};old_code={old_bin_reject.code}"
+
+describe "Pure Simple Runtime Owner, Layout, Provenance and ABI Cutover":
+
+    it "resolves verified simple families, fails closed on unqualified families, and rejects cross-owner memory mixing":
+        # @req REQ-PRSB-001
+        # @req REQ-PRSB-004
+        # @capture(exec): family-granular runtime owner resolution and ownership coherence checks
+        step("Load config/policy/runtime_owner_policy_v1.sdn, resolve pure_array vs unqualified ownership_mem, and test mixed ownership group")
+        val out = step_verify_runtime_owner_policy()
+        expect(out).to_contain("array_owner=simple") # oracle: qualified pure_array family resolves to simple
+        expect(out).to_contain("ceded_count=3") # oracle: pure_array cedes its 3 rt_array_* symbols from legacy archives
+        expect(out).to_contain("blocked_mem=UNQUALIFIED_RUNTIME_FAMILY") # oracle: unqualified ownership_mem fails closed under --runtime-owner=simple
+        expect(out).to_contain("missing_fam=ERR_UNKNOWN_FAMILY") # oracle: unknown family fails closed
+        expect(out).to_contain("mixed_err=OWNERSHIP_GROUP_CONFLICT") # oracle: mixing C alloc and Simple free is rejected
+
+    it "matches dense array header fast-path semantics with zero allocations or futures":
+        # @req REQ-PRSB-003
+        # @req NFR-PRSB-002
+        # @capture(exec): pure-Simple array length fast path, enum wire compatibility, and byte validation
+        step("Evaluate tagged array header layout, invalid handle fallback, enum_wire arity check, and byte validation")
+        val out = step_verify_pure_array_layout()
+        expect(out).to_contain("len=3") # oracle: valid tagged array header (raw=8193, kind=2) yields length 3
+        expect(out).to_contain("fast=true") # oracle: valid header executes immediate fast path
+        expect(out).to_contain("allocs=0") # oracle: array length allocates zero heap bytes
+        expect(out).to_contain("fut=false") # oracle: array length creates zero futures
+        expect(out).to_contain("bad_len=0") # oracle: invalid array handle yields 0 without matching multi-field enum arity
+        expect(out).to_contain("enum_ok=true") # oracle: valid 3-element array satisfies enum_wire arity 3
+        expect(out).to_contain("enum_bad=false") # oracle: invalid array never matches multi-field enum arity 2
+        expect(out).to_contain("bytes_ok=3") # oracle: valid tagged byte elements validate length 3
+        expect(out).to_contain("bytes_err=-22") # oracle: invalid non-small-int tag yields -22
+
+    it "enforces link provenance receipts and rejects residual rt_* or v1 binaries on v2-pure-simple":
+        # @req REQ-PRSB-002
+        # @req REQ-PRSB-005
+        # @req NFR-PRSB-001
+        # @capture(exec): provenance ledger validation, retirement receipt verification, and ABI handshake check
+        step("Validate clean v2 provenance ledger, seeded rt_* leak negative control, receipt-backed drop, and v1 binary rejection")
+        val out = step_verify_provenance_and_abi_cutover()
+        expect(out).to_contain("ledger_ok=PROVENANCE_VALID") # oracle: clean v2-pure-simple ledger with SimpleImpl owner passes
+        expect(out).to_contain("leak_err=RESIDUAL_LEGACY_RT_SYMBOL") # oracle: residual rt_array_len in v2 ledger fails
+        expect(out).to_contain("unattributed=UNATTRIBUTED_BASELINE_DROP") # oracle: lowering legacy count without receipt fails
+        expect(out).to_contain("receipt_ok=RETIREMENT_RECEIPT_VERIFIED") # oracle: receipt with clean-cache rebuild verifies drop
+        expect(out).to_contain("old_admit=false") # oracle: v1 plugin rejected under v2-pure-simple runtime
+        expect(out).to_contain("old_code=ABI_GEN_LEGACY_REJECTED") # oracle: loader emits explicit legacy ABI rejection code

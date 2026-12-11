@@ -1,6 +1,6 @@
 # Checked text literals and attribute tags in Simple
 
-**Final design and rollout plan · 10 December 2026.** The specification change is proposed for package opt-in. Implementation, bootstrap qualification and performance measurements are pending. Source observations below refer to release/1.0.0 at `cc5f5debeeac483c9bc605a5bb85076ed10d6164`. [Language specification amendment](../../07_guide/language/syntax.md#checked-text-literals-and-attribute-tags)
+**Final design and rollout plan · 10 December 2026 (Carbon pilot implemented on `release/1.0.0`).** Pilot checked text suffixes (`"..."_ip`, `"..."_ipv4`, `"..."_ipv6`, `"..."_file`), shared dynamic `IpAddr`/`Ipv4Addr`/`Ipv6Addr` `.parse()` APIs, typed attribute tag validation (`@repr`, `@export`, `@target`, optimization hints, `@task`, extensible metadata), `SPL-TAG-001` lint & EasyFix, `--check-literals` CLI flag, and bare-tag migration across `src/` are implemented per the [Carbon Review & Replan](checked_text_literals_and_tags_carbon_review_replan_2026-12-10.md), [Architecture](../../04_architecture/language/checked_text_literals_and_tags_carbon_v1.md), [Detail Design](../../05_design/language/checked_text_literals_and_tags_carbon_design_2026-12-10.md), and SPipe system tests under [`test/03_system/language/policy/`](../../../test/03_system/language/policy/). Earlier source observations below referred to `release/1.0.0` at `cc5f5debeeac483c9bc605a5bb85076ed10d6164`. [Language specification amendment](../../07_guide/language/syntax.md#checked-text-literals-and-attribute-tags)
 
 ## Decision
 

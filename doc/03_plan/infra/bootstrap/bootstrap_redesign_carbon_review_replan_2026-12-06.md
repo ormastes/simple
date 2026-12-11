@@ -53,3 +53,9 @@ M1, M2, M4, and M6 have **zero file overlap** and can execute in parallel right 
 - **Wave 4B (M4):** `FiberSchedV1` `FIBER_WORK_IO_WRITE` lane + `max_queued_bytes` memory-pressure backpressure + stage-overlap telemetry & controlled slow-read/slow-write/cycle SPipe spec.
 - **Wave 4C (M6):** `src/app/release/split_release_policy_v1.spl` (`compiler-v*` / `tools-v*` tag validator, tools-manifest compiler-digest binding, draft-verify-publish state machine) + SPipe dry-run spec.
 - **Wave 4D (M2):** `scripts/build/build-carbon-libs.shs --selftest` verification + compiler library cutover spec (`CLI` / `BuildRunner` / `TestRunner` single publication + 3 consumer edges + body-only `RELINK_ONLY` vs. interface invalidation).
+
+---
+
+## 5. 2026-12-10 Pure-Simple Runtime & Genuine SHS Bootstrap Alignment
+
+Aligned with the 10 December 2026 [Pure-Simple Runtime, Startup & Bootstrap Plan](../../release/1.0.0/pure_simple_runtime_startup_bootstrap_plan_2026-12-10.md), [Carbon Review & Replan](../../release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md), [Carbon Architecture v1](../../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon_v1.md), and [Carbon Detail Design](../../../05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md): M5 (`bootstrap.shs`, `phase1.sh`, `phase1.bat`) explicitly preserves `phase1.shs` for SHS-equipped hosts, binds `phase1.sh`/`phase1.bat` seed verification to an external trust anchor, converts `bootstrap.shs` from `#!/bin/sh` to genuine SHS dispatching compiled Simple P2–P7 modules, and replaces `bootstrap-session-exec.c` (MSYS `sh.exe` + Perl `ps` guard) with SOSIX `ProcessSessionSupervisorV1`.

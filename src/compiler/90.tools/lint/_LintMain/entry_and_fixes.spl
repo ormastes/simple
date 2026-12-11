@@ -57,6 +57,7 @@ use compiler.semantics.lint.wide_public.{check_wide_public_file}
 use compiler.semantics.lint.semantic_api.exported_graph.{check_semantic_api_decls_for_package}
 use compiler.semantics.lint.semantic_api.package_manifest.{semantic_api_manifest_text_for, semantic_api_module_stem}
 use compiler.tools.fix.rules.impl_.lint_allow.{lines_allow_rule, line_is_allowed}
+use compiler.semantics.lint.param_tag.{check_attribute_tags_source}
 use compiler.semantics.lint.option_me_call.{check_option_me_call_source, OptionMeCallWarning}
 use compiler.semantics.lint.required_comment.{check_required_comment, required_comment_source_may_match}
 use compiler.semantics.lint.implementation_comment.{check_implementation_comments_v1, ChangedLineRange}
@@ -431,6 +432,8 @@ fn lint_cli_append_parsed_results(
     val run_sem_api = lint_admit_and_record_v1(config, "semantic_api_exported_graph")
     val run_opt_me = lint_admit_and_record_v1(config, "option_me_call")
     val run_impc = lint_admit_and_record_v1(config, "implementation_comment")
+    val run_attr_tag = lint_admit_and_record_v1(config, "quoted_attribute_tag")
+    val run_checked_lit = lint_admit_and_record_v1(config, "checked_literal_validation")
 
     val need_locations = run_coll or run_reqc or run_vis
     val source_locations = if not need_locations:
@@ -551,6 +554,43 @@ fn lint_cli_append_parsed_results(
                 val lint = LintDiag.new(finding.code, policy.level, LintCategory.Style, finding.message)
                     .with_fix(finding.hint)
                 results.push(LintRunResult.new(path, finding.start_line, finding.start_col, lint))
+    if run_attr_tag or run_checked_lit:
+        val lines = content.split("\n")
+        var line_offsets: [i64] = []
+        var off: i64 = 0
+        for line in lines:
+            line_offsets.push(off)
+            off = off + line.byte_len() + 1
+        var seen_tag_fix_lines: Dict<i64, bool> = {}
+        for tf in check_attribute_tags_source(lines, path):
+            val base_level = if tf.severity == "ERROR": LintLevel.Deny else: LintLevel.Warn
+            val base_cat = if tf.severity == "ERROR": LintCategory.Correctness else: LintCategory.Style
+            val policy = lint_policy_decision(
+                config, tf.code, base_level, LintEvidenceTier.SourcePattern)
+            if not policy.keep: continue
+            var diag = LintDiag.new(tf.code, policy.level, base_cat, tf.message)
+                .with_fix(tf.hint)
+            if tf.has_fix and tf.replacement_line != "" and not seen_tag_fix_lines.contains_key(tf.line_num):
+                seen_tag_fix_lines[tf.line_num] = true
+                val ln_idx = tf.line_num - 1
+                if ln_idx >= 0 and ln_idx < lines.len():
+                    val orig_line = lines[ln_idx]
+                    val lstart = line_offsets[ln_idx]
+                    var fix = EasyFix.create(
+                        id: "L:{tf.code}:{tf.line_num}",
+                        description: "use bare attribute tag '{tf.member}'",
+                        confidence: FixConfidence.Safe
+                    )
+                    fix.add_replacement(Replacement.create(
+                        file: path,
+                        start: lstart,
+                        end: lstart + orig_line.byte_len(),
+                        line: tf.line_num,
+                        column: 1,
+                        new_text: tf.replacement_line
+                    ))
+                    diag = diag.with_easy_fix(fix)
+            results.push(LintRunResult.new(path, tf.line_num, tf.col, diag))
     linter.release_combined_lint_view()
     results
 

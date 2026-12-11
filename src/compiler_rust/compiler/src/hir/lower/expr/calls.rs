@@ -449,6 +449,62 @@ impl Lowerer {
         Ok(())
     }
 
+    /// Whether a lambda body result `value` is one of the declared result
+    /// `slot` up to what an array LITERAL leaves undetermined. `[]` is typed
+    /// `[i32; 0]` and `["a"]` is typed `[text; 1]`, so a body ending in
+    /// `(0, [], "")` did not match a declared `-> (i64, [text], text)`
+    /// although every value it produces is one. One direction only, and
+    /// nothing is inferred:
+    /// - the same type;
+    /// - tuples of the same arity whose elements fit;
+    /// - a zero-length array literal into an unsized `[T]` slot;
+    /// - a sized array into an unsized slot, or one of the same length, when
+    ///   the elements fit.
+    /// `[i64; 1]` into `[text]`, `f64` into `i64`, another arity, another
+    /// length and an unsized value into a sized slot stay a mismatch.
+    fn literal_result_fits(&self, slot: TypeId, value: TypeId) -> bool {
+        let mut visited = std::collections::HashSet::new();
+        if self.hir_types_structurally_equal(slot, value, &mut visited, 0) {
+            return true;
+        }
+        match (self.module.types.get(slot), self.module.types.get(value)) {
+            (Some(HirType::Tuple(ss)), Some(HirType::Tuple(vs))) => {
+                ss.len() == vs.len() && ss.iter().zip(vs.iter()).all(|(&s, &v)| self.literal_result_fits(s, v))
+            }
+            (Some(HirType::Array { element: es, size: ss }), Some(HirType::Array { element: ev, size: sv })) => {
+                match (ss, sv) {
+                    (None, Some(0)) => true,
+                    (None, Some(_)) => self.literal_result_fits(*es, *ev),
+                    (Some(a), Some(b)) if a == b => self.literal_result_fits(*es, *ev),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// A lambda closure whose parameters unify with the slot's and whose
+    /// body result differs from the declared result only by array literals
+    /// (`literal_result_fits`). Closures only: a named function keeps the
+    /// result type it was compiled with. The caller has established that
+    /// the body returns at its tail only (`closure_result_is_tail_only`).
+    fn closure_literal_result_fits(&mut self, slot_ty: TypeId, value_ty: TypeId) -> bool {
+        let (Some(HirType::Function { ret: slot_ret, .. }), Some(HirType::Function { ret: value_ret, .. })) =
+            (self.module.types.get(slot_ty).cloned(), self.module.types.get(value_ty).cloned())
+        else {
+            return false;
+        };
+        if !self.literal_result_fits(slot_ret, value_ret) {
+            return false;
+        }
+        match self.open_fn_results(slot_ty, value_ty) {
+            Some((slot_params, value_params)) => {
+                self.fn_types_equal(slot_params, value_params) || self.unify_fn_types(slot_params, value_params).is_some()
+            }
+            None => false,
+        }
+    }
+
     /// `(slot, value)` with both results opened (ANY): only the parameters
     /// are judged by the caller, the result separately.
     fn open_fn_results(&mut self, slot: TypeId, value: TypeId) -> Option<(TypeId, TypeId)> {
@@ -562,13 +618,31 @@ impl Lowerer {
                     }
                     continue;
                 }
+                // An array literal in the closure's result (`[]`, `["a"]`) against
+                // the declared unsized array, for a body with no early `return`
+                // (the closure's type is its TAIL type only); the closure local is bound to
+                // the declared signature from here on, as on any other match.
+                if !params_only
+                    && closure_sig.is_some()
+                    && self.closure_result_is_tail_only(arg, ctx)
+                    && self.closure_literal_result_fits(slot_ty, value_ty)
+                {
+                    if let HirExprKind::Local(source) = &arg.kind {
+                        ctx.fn_local_resolved_sigs.insert(*source, slot_ty);
+                    }
+                    continue;
+                }
+                let detail = self
+                    .fn_signature_difference(slot_cmp, value_cmp)
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default();
                 return Err(LowerError::Unsupported(format!(
-                    "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed a function `{}`; \
+                    "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed a function `{}`{detail}; \
                      a function value keeps one signature",
                     crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
                     i + 1,
-                    self.join_type_name(slot_ty),
-                    self.join_type_name(value_ty)
+                    self.signature_type_name(slot_ty),
+                    self.signature_type_name(value_ty)
                 )));
             }
             // Same exceptions as `reject_scalar_into_function_local`: the

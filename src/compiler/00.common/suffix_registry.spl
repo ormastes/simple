@@ -4,6 +4,9 @@
 # This registry resolves those suffixes to concrete type information during
 # compilation, enabling type inference and conflict detection.
 
+use std.common.net.addr.{IpAddr, Ipv4Addr, Ipv6Addr, IpParseErr}
+use std.common.crypto.sha256.{sha256_text}
+
 # --- SuffixEntry ---
 
 class SuffixEntry:
@@ -12,10 +15,277 @@ class SuffixEntry:
     value_type: text      # "i64", "f64", "bool", "text"
     module_path: text     # source module for visibility
     is_public: bool       # whether the unit type is publicly exported
+    input_kind: text = "numeric"      # "numeric" | "text"
+    admits_raw: bool = false
+    admits_multiline: bool = false
+    grammar_version: text = ""
+    validator_id: text = ""           # e.g. "ip_v4_v6", "ipv4", "ipv6", "file_path_posix", "file_path_windows"
+    const_repr_kind: text = ""        # e.g. "IpAddr", "Ipv4Addr", "Ipv6Addr", "Path"
 
     fn fmt() -> text:
         val vis = if self.is_public: "pub" else: "pri"
         "SuffixEntry(_{self.suffix} -> {self.type_name} [{self.value_type}] {vis} from {self.module_path})"
+
+# --- Checked Text Literal Validation & Lookup ---
+
+enum CheckedSuffixLookupResult:
+    Resolved(entry: SuffixEntry)
+    Unbound(suffix: text, input_kind: text)
+    Ambiguous(suffix: text, owners: [SuffixEntry])
+
+# @allow(primitive_api) byte offsets highlight failing literal ranges in diagnostics
+struct PathLiteralErr:
+    code: text
+    reason: text
+    byte_start: i64
+    byte_end: i64
+    expected: text
+
+impl PathLiteralErr:
+    fn fmt() -> text:
+        "{self.code}: {self.reason} (expected {self.expected}) at bytes {self.byte_start}..{self.byte_end}"
+
+# @allow(primitive_api) checked-literal validation carries source-span byte offsets and octets/halves
+struct CheckedTextValidation:
+    ok: bool
+    code: text
+    reason: text
+    component: i64
+    byte_start: i64
+    byte_end: i64
+    expected: text
+    kind: text
+    octets: [i64]
+    hi64: text
+    lo64: text
+    normalized_text: text
+
+fn _checked_text_validation_err(
+    code: text,
+    reason: text,
+    component: i64,
+    byte_start: i64,
+    byte_end: i64,
+    expected: text
+) -> CheckedTextValidation:
+    CheckedTextValidation(
+        ok: false,
+        code: code,
+        reason: reason,
+        component: component,
+        byte_start: byte_start,
+        byte_end: byte_end,
+        expected: expected,
+        kind: "",
+        octets: [],
+        hi64: "",
+        lo64: "",
+        normalized_text: ""
+    )
+
+fn _u8_array_to_i64_list(bytes: [u8]) -> [i64]:
+    var out: [i64] = []
+    for b in bytes:
+        out.push(b.to_i64())
+    out
+
+fn _u8_eight_bytes_to_u64_decimal(bytes: [u8], offset: i64) -> text:
+    var acc: u64 = 0
+    var i: i64 = 0
+    while i < 8:
+        acc = (acc << 8) | bytes[offset + i].to_u64()
+        i = i + 1
+    "{acc}"
+
+# @allow(primitive_api) pure lexical path validation without host filesystem or env access
+pub fn validate_file_path_literal(input: text, target_os: text) -> Result<text, PathLiteralErr>:
+    val n = input.byte_len()
+    if n == 0:
+        return Err(PathLiteralErr(
+            code: "E_INVALID_LITERAL_FORMAT",
+            reason: "empty file path literal",
+            byte_start: 0,
+            byte_end: 0,
+            expected: "non-empty lexical path"
+        ))
+    var i: i64 = 0
+    while i < n:
+        val b = input.byte_at(i) as i64
+        if b == 0:
+            return Err(PathLiteralErr(
+                code: "E_INVALID_LITERAL_FORMAT",
+                reason: "embedded NUL byte is not allowed in file path literal",
+                byte_start: i,
+                byte_end: i + 1,
+                expected: "path without NUL byte"
+            ))
+        i = i + 1
+    if target_os == "windows":
+        var wi: i64 = 0
+        while wi < n:
+            val wb = input.byte_at(wi) as i64
+            if wb < 32:
+                return Err(PathLiteralErr(
+                    code: "E_INVALID_LITERAL_FORMAT",
+                    reason: "control character is not allowed in Windows file path literal",
+                    byte_start: wi,
+                    byte_end: wi + 1,
+                    expected: "printable Windows path characters"
+                ))
+            # Allow ':' only at drive letter index 1 (e.g. C:\...)
+            if wb == 58 and wi != 1:
+                return Err(PathLiteralErr(
+                    code: "E_INVALID_LITERAL_FORMAT",
+                    reason: "':' is only allowed as drive separator in Windows file path literal",
+                    byte_start: wi,
+                    byte_end: wi + 1,
+                    expected: "valid Windows path"
+                ))
+            # Reject < > " | ? *
+            if wb == 60 or wb == 62 or wb == 34 or wb == 124 or wb == 63 or wb == 42:
+                return Err(PathLiteralErr(
+                    code: "E_INVALID_LITERAL_FORMAT",
+                    reason: "illegal Windows path character",
+                    byte_start: wi,
+                    byte_end: wi + 1,
+                    expected: "path without <>\"|?*"
+                ))
+            wi = wi + 1
+        if input.starts_with("\\\\"):
+            # UNC form: \\server\share...
+            val rest = input.substring(2, n)
+            val slash = rest.index_of("\\")
+            if slash <= 0 or slash + 1 >= rest.byte_len():
+                return Err(PathLiteralErr(
+                    code: "E_INVALID_LITERAL_FORMAT",
+                    reason: "incomplete Windows UNC path (expected \\\\server\\share)",
+                    byte_start: 0,
+                    byte_end: n,
+                    expected: "\\\\server\\share"
+                ))
+    Ok(input)
+
+# @allow(primitive_api) pure checked-text validator shared by frontend, lint, and tooling
+pub fn validate_checked_text_literal(validator_id: text, decoded: text, target_os: text) -> CheckedTextValidation:
+    if validator_id == "ip_v4_v6":
+        match IpAddr.parse(decoded):
+            case Ok(addr):
+                match addr:
+                    case V4(v4):
+                        return CheckedTextValidation(
+                            ok: true,
+                            code: "",
+                            reason: "",
+                            component: 0,
+                            byte_start: 0,
+                            byte_end: 0,
+                            expected: "",
+                            kind: "IpAddrV4",
+                            octets: _u8_array_to_i64_list(v4.octets),
+                            hi64: "",
+                            lo64: "",
+                            normalized_text: decoded
+                        )
+                    case V6(v6):
+                        return CheckedTextValidation(
+                            ok: true,
+                            code: "",
+                            reason: "",
+                            component: 0,
+                            byte_start: 0,
+                            byte_end: 0,
+                            expected: "",
+                            kind: "IpAddrV6",
+                            octets: _u8_array_to_i64_list(v6.octets),
+                            hi64: _u8_eight_bytes_to_u64_decimal(v6.octets, 0),
+                            lo64: _u8_eight_bytes_to_u64_decimal(v6.octets, 8),
+                            normalized_text: decoded
+                        )
+            case Err(e):
+                return _checked_text_validation_err(e.code, e.reason, e.component, e.byte_start, e.byte_end, e.expected)
+    if validator_id == "ipv4":
+        match Ipv4Addr.parse(decoded):
+            case Ok(v4):
+                return CheckedTextValidation(
+                    ok: true,
+                    code: "",
+                    reason: "",
+                    component: 0,
+                    byte_start: 0,
+                    byte_end: 0,
+                    expected: "",
+                    kind: "Ipv4Addr",
+                    octets: _u8_array_to_i64_list(v4.octets),
+                    hi64: "",
+                    lo64: "",
+                    normalized_text: decoded
+                )
+            case Err(e):
+                return _checked_text_validation_err(e.code, e.reason, e.component, e.byte_start, e.byte_end, e.expected)
+    if validator_id == "ipv6":
+        match Ipv6Addr.parse(decoded):
+            case Ok(v6):
+                return CheckedTextValidation(
+                    ok: true,
+                    code: "",
+                    reason: "",
+                    component: 0,
+                    byte_start: 0,
+                    byte_end: 0,
+                    expected: "",
+                    kind: "Ipv6Addr",
+                    octets: _u8_array_to_i64_list(v6.octets),
+                    hi64: _u8_eight_bytes_to_u64_decimal(v6.octets, 0),
+                    lo64: _u8_eight_bytes_to_u64_decimal(v6.octets, 8),
+                    normalized_text: decoded
+                )
+            case Err(e):
+                return _checked_text_validation_err(e.code, e.reason, e.component, e.byte_start, e.byte_end, e.expected)
+    if validator_id == "file_path_posix" or validator_id == "file_path_windows" or validator_id == "file_path":
+        val effective_os = if validator_id == "file_path_windows": "windows" elif validator_id == "file_path_posix": "posix" else: target_os
+        match validate_file_path_literal(decoded, effective_os):
+            case Ok(p):
+                return CheckedTextValidation(
+                    ok: true,
+                    code: "",
+                    reason: "",
+                    component: 0,
+                    byte_start: 0,
+                    byte_end: 0,
+                    expected: "",
+                    kind: "Path",
+                    octets: [],
+                    hi64: "",
+                    lo64: "",
+                    normalized_text: p
+                )
+            case Err(e):
+                return _checked_text_validation_err(e.code, e.reason, 0, e.byte_start, e.byte_end, e.expected)
+    _checked_text_validation_err("E_UNKNOWN_LITERAL_VALIDATOR", "unknown checked text validator '{validator_id}'", 0, 0, decoded.byte_len(), "registered validator")
+
+pub fn checked_literal_cache_key_v1(
+    binding_id: text,
+    type_id: text,
+    validator_fingerprint: text,
+    grammar_version: text,
+    cache_format_version: text,
+    decoded_bytes: text,
+    target_triple: text,
+    target_abi: text
+) -> text:
+    """Deterministic portable cache key for checked text literals (no host pointers/intern slots)."""
+    val canonical = (
+        "checked-literal-cache-v1|" +
+        binding_id.byte_len().to_string() + ":" + binding_id + "|" +
+        type_id.byte_len().to_string() + ":" + type_id + "|" +
+        validator_fingerprint.byte_len().to_string() + ":" + validator_fingerprint + "|" +
+        grammar_version.byte_len().to_string() + ":" + grammar_version + "|" +
+        cache_format_version.byte_len().to_string() + ":" + cache_format_version + "|" +
+        decoded_bytes.byte_len().to_string() + ":" + decoded_bytes + "|" +
+        target_triple.byte_len().to_string() + ":" + target_triple + "|" +
+        target_abi.byte_len().to_string() + ":" + target_abi
+    )
+    sha256_text(canonical)
 
 # --- SuffixConflict ---
 
@@ -65,27 +335,62 @@ class SuffixRegistry:
             module_path: module_path,
             is_public: is_public
         )
+        self._insert_entry(entry)
 
+    me register_checked_text(
+        suffix: text,
+        type_name: text,
+        module_path: text,
+        is_public: bool,
+        admits_raw: bool,
+        admits_multiline: bool,
+        grammar_version: text,
+        validator_id: text,
+        const_repr_kind: text
+    ):
+        self.ensure_suffix_index()
+        val entry = SuffixEntry(
+            suffix: suffix,
+            type_name: type_name,
+            value_type: "text",
+            module_path: module_path,
+            is_public: is_public,
+            input_kind: "text",
+            admits_raw: admits_raw,
+            admits_multiline: admits_multiline,
+            grammar_version: grammar_version,
+            validator_id: validator_id,
+            const_repr_kind: const_repr_kind
+        )
+        self._insert_entry(entry)
+
+    me register_checked_text_pilot_suffixes():
+        self.register_checked_text("ip", "IpAddr", "std.common.net.addr", true, false, false, "1", "ip_v4_v6", "IpAddr")
+        self.register_checked_text("ipv4", "Ipv4Addr", "std.common.net.addr", true, false, false, "1", "ipv4", "Ipv4Addr")
+        self.register_checked_text("ipv6", "Ipv6Addr", "std.common.net.addr", true, false, false, "1", "ipv6", "Ipv6Addr")
+        self.register_checked_text("file", "Path", "std.fs.path", true, true, false, "1", "file_path_posix", "Path")
+
+    me _insert_entry(entry: SuffixEntry):
         # Check for conflicts with existing entries
-        val existing = self.resolve(suffix)
+        val existing = self.resolve(entry.suffix)
         if existing.?:
             val conflict = SuffixConflict(
-                suffix: suffix,
+                suffix: entry.suffix,
                 existing: existing,
                 new_entry: entry
             )
             self.conflicts_list.push(conflict)
 
         self.entries.push(entry)
-        self.suffix_map.push(suffix)
+        self.suffix_map.push(entry.suffix)
         self.entry_map.push(entry)
-        if self.suffix_entries.contains_key(suffix):
+        if self.suffix_entries.contains_key(entry.suffix):
             # Dict values have value semantics: update the bucket and write it back.
-            var bucket = self.suffix_entries[suffix]
+            var bucket = self.suffix_entries[entry.suffix]
             bucket.push(entry)
-            self.suffix_entries[suffix] = bucket
+            self.suffix_entries[entry.suffix] = bucket
         else:
-            self.suffix_entries[suffix] = [entry]
+            self.suffix_entries[entry.suffix] = [entry]
 
     fn resolve(suffix: text) -> SuffixEntry?:
         if self.suffix_entries.contains_key(suffix):
@@ -122,6 +427,39 @@ class SuffixRegistry:
                 return entry
         nil
 
+    fn resolve_checked_visible(suffix: text, input_kind: text, from_module: text) -> CheckedSuffixLookupResult:
+        """Resolve (input_kind, suffix) among visible entries and surface ambiguity explicitly."""
+        var visible: [SuffixEntry] = []
+        var candidates: [SuffixEntry] = []
+        if self.suffix_entries.contains_key(suffix):
+            candidates = self.suffix_entries[suffix]
+        elif not self.suffix_index_ready:
+            var idx = 0
+            while idx < self.suffix_map.len():
+                if self.suffix_map[idx] == suffix:
+                    candidates.push(self.entry_map[idx])
+                idx = idx + 1
+        for entry in candidates:
+            if entry.input_kind == input_kind and (entry.is_public or entry.module_path == from_module):
+                visible.push(entry)
+        if visible.len() == 0:
+            return CheckedSuffixLookupResult.Unbound(suffix, input_kind)
+        if visible.len() == 1:
+            return CheckedSuffixLookupResult.Resolved(visible[0])
+        # Deduplicate identical owner registrations while reporting distinct owners as ambiguous.
+        var distinct: [SuffixEntry] = []
+        for entry in visible:
+            var seen = false
+            for prev in distinct:
+                if prev.module_path == entry.module_path and prev.type_name == entry.type_name:
+                    seen = true
+                    break
+            if not seen:
+                distinct.push(entry)
+        if distinct.len() == 1:
+            return CheckedSuffixLookupResult.Resolved(distinct[0])
+        CheckedSuffixLookupResult.Ambiguous(suffix, distinct)
+
     fn has(suffix: text) -> bool:
         if self.suffix_entries.contains_key(suffix):
             return true
@@ -156,3 +494,12 @@ class SuffixRegistry:
 
     static fn new() -> SuffixRegistry:
         SuffixRegistry(entries: [], suffix_map: [], entry_map: [], conflicts_list: [], suffix_entries: {}, suffix_index_ready: true)
+
+    static fn with_checked_text_pilots() -> SuffixRegistry:
+        var reg = SuffixRegistry.new()
+        reg.register_checked_text_pilot_suffixes()
+        reg
+
+export SuffixEntry, SuffixConflict, SuffixRegistry
+export CheckedSuffixLookupResult, PathLiteralErr, CheckedTextValidation
+export validate_file_path_literal, validate_checked_text_literal, checked_literal_cache_key_v1

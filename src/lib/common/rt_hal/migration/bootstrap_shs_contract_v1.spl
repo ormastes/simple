@@ -1,0 +1,173 @@
+# reason: bootstrap phase planning and seed trust checks operate on integer phase bounds and boolean flags
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+# Genuine SHS bootstrap contracts, external seed trust anchor, and script audit.
+# Design: doc/05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md §3.3, §5
+
+pub enum Phase1LauncherKindV1:
+    PosixSh
+    WindowsBat
+    GenuineShs
+
+pub struct Phase1SeedManifestV1:
+    seed_version: text
+    host_triple: text
+    abi: text
+    seed_sha256: text
+    trust_anchor_sha256: text
+    signature_valid: bool
+    is_simple_built: bool
+
+pub struct BootstrapPlanRequestV1:
+    launcher: Phase1LauncherKindV1
+    full: bool
+    from_phase: i64
+    to_phase: i64
+    with_p6: bool
+    with_p7: bool
+    product: text
+    build_mode: text
+    p4_link_mode: text
+
+pub struct BootstrapPhasePlanV1:
+    launcher_identity: text
+    phases: [i64]
+    product: text
+    build_mode: text
+    p4_link_mode: text
+    normalized_plan_key: text
+
+pub enum ScriptDispositionKindV1:
+    ActiveSimpleOrShs
+    FirstPartyPortTarget
+    PosixInShs
+    DeadWrapper
+    TestOracleOrIntegration
+    VendoredOrMetadata
+    Phase1NativeAllowed
+
+pub struct ScriptDispositionRowV1:
+    path: text
+    classification: ScriptDispositionKindV1
+    reader_or_runner: text
+    replacement_owner: text
+    parity_receipt: text
+
+fn _is_hex64_str(s: text) -> bool:
+    if s.len() != 64:
+        return false
+    for i in 0..64:
+        val c = s.substring(i, i + 1)
+        if not ((c >= "0" and c <= "9") or (c >= "a" and c <= "f")):
+            return false
+    true
+
+pub fn launcher_identity_name_v1(kind: Phase1LauncherKindV1) -> text:
+    match kind:
+        case Phase1LauncherKindV1.PosixSh: "phase1.sh"
+        case Phase1LauncherKindV1.WindowsBat: "phase1.bat"
+        case Phase1LauncherKindV1.GenuineShs: "phase1.shs"
+
+pub fn verify_phase1_seed_trust_v1(
+    manifest: Phase1SeedManifestV1,
+    expected_triple: text,
+    expected_abi: text,
+    actual_seed_sha256: text,
+    external_anchor_sha256: text
+) -> Result<text, text>:
+    if manifest.seed_version.trim() == "" or actual_seed_sha256.trim() == "":
+        return Err("SEED_MISSING: no verified seed binary present in offline bootstrap kit")
+    if manifest.host_triple != expected_triple:
+        return Err("SEED_WRONG_ARCH: seed triple '{manifest.host_triple}' != host '{expected_triple}'")
+    if manifest.abi != expected_abi:
+        return Err("SEED_ABI_MISMATCH: seed ABI '{manifest.abi}' != expected '{expected_abi}'")
+    if not _is_hex64_str(external_anchor_sha256) or manifest.trust_anchor_sha256 != external_anchor_sha256:
+        return Err("SEED_UNTRUSTED_ANCHOR: seed trust anchor does not match external host anchor")
+    if not _is_hex64_str(actual_seed_sha256) or manifest.seed_sha256 != actual_seed_sha256:
+        return Err("SEED_CORRUPTED_DIGEST: seed SHA-256 '{actual_seed_sha256}' != pinned '{manifest.seed_sha256}'")
+    if not manifest.signature_valid:
+        return Err("SEED_INVALID_SIGNATURE: external signature verification failed before execution")
+    Ok("SEED_TRUST_VERIFIED")
+
+pub fn plan_bootstrap_phases_v1(req: BootstrapPlanRequestV1) -> Result<BootstrapPhasePlanV1, text>:
+    val prod = req.product.trim().lower()
+    if prod != "slim-compiler" and prod != "all-libs" and prod != "all-tools" and prod != "all":
+        return Err("UNKNOWN_BOOTSTRAP_PRODUCT: '{req.product}'")
+    val bmode = req.build_mode.trim().lower()
+    if bmode != "file" and bmode != "phased":
+        return Err("UNKNOWN_BUILD_MODE: '{req.build_mode}'")
+    val lmode = req.p4_link_mode.trim().lower()
+    if lmode != "one-binary" and lmode != "dynload":
+        return Err("UNKNOWN_P4_LINK_MODE: '{req.p4_link_mode}'")
+    var start_p = if req.full: 1 else: req.from_phase
+    var end_p = if req.full: 5 else: req.to_phase
+    if start_p < 1 or start_p > 5 or end_p < start_p or end_p > 5:
+        return Err("INVALID_PHASE_RANGE: from={start_p} to={end_p}")
+    var phases: [i64] = []
+    var p = start_p
+    while p <= end_p:
+        phases.push(p)
+        p = p + 1
+    if req.with_p6:
+        phases.push(6)
+    if req.with_p7:
+        phases.push(7)
+    var phase_strs: [text] = []
+    for ph in phases:
+        phase_strs.push("{ph}")
+    val key = "phases=" + phase_strs.join(",") + "|product=" + prod + "|mode=" + bmode + "|link=" + lmode
+    Ok(BootstrapPhasePlanV1(
+        launcher_identity: launcher_identity_name_v1(req.launcher),
+        phases: phases,
+        product: prod,
+        build_mode: bmode,
+        p4_link_mode: lmode,
+        normalized_plan_key: key
+    ))
+
+pub fn compare_two_root_generations_v1(
+    gen_a_cfg: text,
+    gen_b_cfg: text,
+    gen_a_root: text,
+    gen_b_root: text,
+    gen_a_unsigned_sha: text,
+    gen_b_unsigned_sha: text
+) -> Result<text, text>:
+    if gen_a_cfg != gen_b_cfg:
+        return Err("INCOMPATIBLE_GENERATION_CONFIG: cannot compare '{gen_a_cfg}' against '{gen_b_cfg}' (never compare P3 debug to P4 release)")
+    if gen_a_root == gen_b_root:
+        return Err("SAME_BUILD_ROOT: fixed-point check requires two distinct clean build roots")
+    if not _is_hex64_str(gen_a_unsigned_sha) or gen_a_unsigned_sha != gen_b_unsigned_sha:
+        return Err("FIXED_POINT_DIVERGENCE: unsigned payload digests differ ({gen_a_unsigned_sha} vs {gen_b_unsigned_sha})")
+    Ok("FIXED_POINT_CONVERGED")
+
+pub fn is_forbidden_post_phase1_command_v1(cmd: text) -> bool:
+    val trimmed = cmd.trim()
+    if trimmed == "":
+        return false
+    val parts = trimmed.split(" ")
+    var exe = parts[0].trim().lower()
+    val slash = exe.last_index_of("/") ?? -1
+    if slash >= 0:
+        exe = exe.substring(slash + 1, exe.len())
+    val bslash = exe.last_index_of("\\") ?? -1
+    if bslash >= 0:
+        exe = exe.substring(bslash + 1, exe.len())
+    if exe.ends_with(".exe"):
+        exe = exe.substring(0, exe.len() - 4)
+    if exe == "sh" or exe == "bash" or exe == "dash" or exe == "zsh" or exe == "ksh":
+        return true
+    if exe == "python" or exe == "python3" or exe == "py":
+        return true
+    if exe == "perl" or exe == "pwsh" or exe == "powershell" or exe == "node" or exe == "awk" or exe == "gawk":
+        return true
+    if exe == "cmd" and trimmed.lower().contains("/c"):
+        return true
+    false
+
+pub fn audit_process_tree_post_phase1_v1(spawned_commands: [text]) -> Result<text, text>:
+    for cmd in spawned_commands:
+        if is_forbidden_post_phase1_command_v1(cmd):
+            return Err("FORBIDDEN_INTERPRETER_POST_PHASE1: spawned '{cmd}'")
+    Ok("PROCESS_TREE_CLEAN")

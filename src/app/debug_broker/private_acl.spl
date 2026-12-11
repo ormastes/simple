@@ -4,11 +4,13 @@
 # /reset on the daemon dir, so it is never briefly open to inherited principals. A host where
 # icacls cannot be run or read reports Unverified (Private only via the logged SIMPLE_DEBUG_ACL=skip
 # escape); broker_private_dir treats
-# anything but Private as not private. Principal names are matched in English; a localized
-# host (other names for SYSTEM/Administrators) or an unparseable listing verifies as Failed,
-# i.e. fail closed. icacls is spawned through CreateProcess with an argv array (no shell),
+# anything but Private as not private. R21: the DACL is compared by SID (SDDL from
+# `icacls /save`, user SID from `whoami /user`), so localized hosts and MicrosoftAccount /
+# AzureAD / domain-qualified accounts verify; English principal names are only the fallback
+# when no SID can be read, and an unparseable listing verifies as Failed (fail closed). icacls is spawned through CreateProcess with an argv array (no shell),
 # so paths with spaces or shell metacharacters are passed verbatim.
-use std.io_runtime.{is_dir, process_run, env_get, dir_list_or_empty}
+use std.io_runtime.{is_dir, process_run, env_get, dir_list_or_empty, file_read_bytes, file_delete}
+use std.common.text_bytes.{bytes_to_text}
 
 pub enum PrivateDirV1:
     Private
@@ -99,6 +101,15 @@ fn current_who() -> text:
 pub fn private_dir_verify_windows(path: text) -> PrivateDirV1:
     if not is_dir(path):
         return PrivateDirV1.Failed("not a directory: {path}")
+    # R21: SID first; the English-name listing is only a fallback when no SID is readable.
+    val sid = current_user_sid()
+    if sid != "":
+        match dacl_sddl(path):
+            case Ok(sddl):
+                if sddl_dacl_is_user_only(sddl, sid):
+                    return PrivateDirV1.Private
+                return PrivateDirV1.Failed("DACL of {path} admits SIDs other than the current user ({sid}); " + ACL_RECOVERY)
+            case Err(_): ()
     val user = env_get("USERNAME")
     if user == "":
         return PrivateDirV1.Unverified("USERNAME unset; cannot name the current user")
@@ -125,20 +136,35 @@ pub fn private_dir_status_windows(path: text) -> PrivateDirV1:
     match private_dir_verify_windows(path):
         case PrivateDirV1.Private: return PrivateDirV1.Private
         case _: ()
-    val who = current_who()
-    val user = env_get("USERNAME")
-    if who == "":
-        return PrivateDirV1.Unverified("USERNAME unset; cannot name the current user")
     val wp = win_path(path)
-    val (_o, _e, code) = process_run("icacls", [wp, "/inheritance:r", "/grant:r", who + ":(OI)(CI)F"])
-    if code != 0:
-        return PrivateDirV1.Unverified("icacls could not set the DACL of {path} (exit {code}); " + ACL_RECOVERY)
-    val (listing, _le, lcode) = process_run("icacls", [wp])
-    if lcode != 0:
-        return PrivateDirV1.Unverified("icacls could not read the DACL of {path} (exit {lcode}); " + ACL_RECOVERY)
-    val plan = match acl_removal_plan(listing, wp, user, who):
-        case Err(e): return PrivateDirV1.Failed("{e} ({path}); recovery: icacls \"{wp}\" /reset /T, or SIMPLE_DEBUG_ACL=skip")
-        case Ok(p): p
+    # R21: grant and remove by SID (`*S-1-...`) when the user SID is readable, so the plan does
+    # not depend on how icacls spells the account or on the host language.
+    val sid = current_user_sid()
+    var plan: [text] = []
+    if sid != "":
+        val (_o, _e, code) = process_run(sys32("icacls.exe"), [wp, "/inheritance:r", "/grant:r", "*" + sid + ":(OI)(CI)F"])
+        if code != 0:
+            return PrivateDirV1.Unverified("icacls could not set the DACL of {path} (exit {code}); " + ACL_RECOVERY)
+        val sddl = match dacl_sddl(path):
+            case Err(e): return PrivateDirV1.Unverified("icacls could not read the DACL of {path} ({e}); " + ACL_RECOVERY)
+            case Ok(s): s
+        plan = match sddl_removal_plan(sddl, sid):
+            case Err(e): return PrivateDirV1.Failed("{e} ({path}); recovery: icacls \"{wp}\" /reset /T, or SIMPLE_DEBUG_ACL=skip")
+            case Ok(p): p
+    else:
+        val who = current_who()
+        val user = env_get("USERNAME")
+        if who == "":
+            return PrivateDirV1.Unverified("USERNAME unset; cannot name the current user")
+        val (_o, _e, code) = process_run("icacls", [wp, "/inheritance:r", "/grant:r", who + ":(OI)(CI)F"])
+        if code != 0:
+            return PrivateDirV1.Unverified("icacls could not set the DACL of {path} (exit {code}); " + ACL_RECOVERY)
+        val (listing, _le, lcode) = process_run("icacls", [wp])
+        if lcode != 0:
+            return PrivateDirV1.Unverified("icacls could not read the DACL of {path} (exit {lcode}); " + ACL_RECOVERY)
+        plan = match acl_removal_plan(listing, wp, user, who):
+            case Err(e): return PrivateDirV1.Failed("{e} ({path}); recovery: icacls \"{wp}\" /reset /T, or SIMPLE_DEBUG_ACL=skip")
+            case Ok(p): p
     for principal in plan:
         val (_ro, _re, rcode) = process_run("icacls", [wp, "/remove", principal])
         if rcode != 0:
@@ -149,3 +175,142 @@ pub fn private_dir_status_windows(path: text) -> PrivateDirV1:
         if ccode != 0:
             return PrivateDirV1.Failed("icacls could not reset the pre-existing child {cp} (exit {ccode})")
     private_dir_verify_windows(path)
+
+# ---- R21: SID-based verification (locale- and account-spelling independent) ----
+# Names differ on localized hosts (SYSTEM / Administrators) and for MicrosoftAccount, AzureAD
+# or domain-qualified users, so the primary check reads the DACL as SDDL (`icacls /save`) and
+# compares SIDs: the current user's SID (`whoami /user`), SYSTEM, Administrators, CREATOR OWNER.
+# The name-matching path above stays only as the fallback when no SID can be read.
+
+fn sys32(exe: text) -> text:
+    val root = env_get("SystemRoot")
+    if root == "": exe else: root + "\System32\\" + exe
+
+# SID from `whoami /user /fo csv /nh` -> `"dom\user","S-1-5-21-..."`. "" when unparseable.
+@allow(primitive_api)  # parser over raw whoami stdout
+pub fn whoami_csv_sid(out: text) -> text:
+    for raw in out.split("\n"):
+        val line = raw.trim()
+        val i = line.index_of("\",\"") ?? -1
+        if i < 0:
+            continue
+        val sid = line.substring(i + 3).replace("\"", "").trim()
+        if sid.starts_with("S-1-"):
+            return sid
+    ""
+
+# SDDL two-letter aliases icacls/Get-Acl print instead of well-known SIDs.
+@allow(primitive_api)  # SDDL alias table
+pub fn sddl_alias_sid(s: text) -> text:
+    match s:
+        case "SY": "S-1-5-18"
+        case "BA": "S-1-5-32-544"
+        case "CO": "S-1-3-0"
+        case "OW": "S-1-3-4"
+        case "WD": "S-1-1-0"
+        case "AU": "S-1-5-11"
+        case "BU": "S-1-5-32-545"
+        case "BG": "S-1-5-32-546"
+        case "PU": "S-1-5-32-547"
+        case "IU": "S-1-5-4"
+        case "AN": "S-1-5-7"
+        case "LS": "S-1-5-19"
+        case "NS": "S-1-5-20"
+        case "AC": "S-1-15-2-1"
+        case "NU": "S-1-5-2"
+        case "SU": "S-1-5-6"
+        case "RD": "S-1-5-32-555"
+        case _: s
+
+# (ace type, SID) of every DACL ACE in an SDDL string (aliases resolved; an unknown alias
+# is kept verbatim so it is never mistaken for an allowed SID).
+@allow(primitive_api)  # parser over raw SDDL text
+pub fn sddl_dacl_aces(sddl: text) -> [(text, text)]:
+    var out: [(text, text)] = []
+    val d = sddl.index_of("D:") ?? -1
+    if d < 0:
+        return out
+    var rest = sddl.substring(d + 2)
+    val s = rest.index_of("S:(") ?? -1
+    if s >= 0:
+        rest = rest.substring(0, s)
+    for part in rest.split("("):
+        val close = part.index_of(")") ?? -1
+        if close < 0:
+            continue
+        val f = part.substring(0, close).split(";")
+        if f.len() < 6:
+            continue
+        out.push((f[0].trim(), sddl_alias_sid(f[5].trim())))
+    out
+
+fn sid_allowed(sid: text, user_sid: text) -> bool:
+    sid == user_sid or sid == "S-1-5-18" or sid == "S-1-5-32-544" or sid == "S-1-3-0"
+
+fn is_allow_ace(t: text) -> bool:
+    t == "A" or t == "OA" or t == "XA" or t == "ZA"
+
+# True only when every allow ACE names the user, SYSTEM, Administrators or CREATOR OWNER
+# and the user SID is granted. Deny ACEs never widen access, so they are tolerated.
+@allow(primitive_api)  # parser over raw SDDL text
+pub fn sddl_dacl_is_user_only(sddl: text, user_sid: text) -> bool:
+    if not user_sid.starts_with("S-1-"):
+        return false
+    var saw_user = false
+    for ace in sddl_dacl_aces(sddl):
+        if not is_allow_ace(ace.0):
+            continue
+        if not sid_allowed(ace.1, user_sid):
+            return false
+        if ace.1 == user_sid:
+            saw_user = true
+    saw_user
+
+# `*SID` principals to /remove (every allow ACE that is not the user's, SYSTEM's,
+# Administrators' or CREATOR OWNER's). Refuses when the user SID is not granted (self-lockout)
+# or when an ACE names an alias this table cannot resolve to a SID.
+@allow(primitive_api)  # parser over raw SDDL text
+pub fn sddl_removal_plan(sddl: text, user_sid: text) -> Result<[text], text>:
+    var remove: [text] = []
+    var keeps_user = false
+    for ace in sddl_dacl_aces(sddl):
+        if not is_allow_ace(ace.0):
+            continue
+        if ace.1 == user_sid:
+            keeps_user = true
+        elif not sid_allowed(ace.1, user_sid):
+            if not ace.1.starts_with("S-1-"):
+                return Err("unresolvable SDDL principal {ace.1}; refusing a partial DACL narrowing")
+            val star = "*" + ace.1
+            if not remove.contains(star):
+                remove.push(star)
+    if not keeps_user:
+        return Err("granted ACE for {user_sid} not present in the DACL; refusing to remove principals (self-lockout)")
+    Ok(remove)
+
+# `icacls /save` writes UTF-16LE; SDDL is ASCII, so the low byte of each unit is the text.
+@allow(primitive_api)  # byte-level decode of a host tool's output file
+pub fn utf16le_ascii(b: [u8]) -> text:
+    var out: [u8] = []
+    var i = 0
+    while i + 1 < b.len():
+        if b[i + 1] == 0u8 and b[i] != 0u8:
+            out.push(b[i])
+        i = i + 2
+    bytes_to_text(out)
+
+fn current_user_sid() -> text:
+    val (out, _e, code) = process_run(sys32("whoami.exe"), ["/user", "/fo", "csv", "/nh"])
+    if code != 0: "" else: whoami_csv_sid(out)
+
+# The DACL of `path` as SDDL, or Err when icacls cannot save it.
+@allow(primitive_api)  # host filesystem path
+fn dacl_sddl(path: text) -> Result<text, text>:
+    val tmp = path + ".acl.sav"
+    val (_o, _e, code) = process_run(sys32("icacls.exe"), [win_path(path), "/save", win_path(tmp)])
+    if code != 0:
+        val _d0 = file_delete(tmp)
+        return Err("icacls /save exit {code}")
+    val sddl = utf16le_ascii(file_read_bytes(tmp))
+    val _d = file_delete(tmp)
+    Ok(sddl)

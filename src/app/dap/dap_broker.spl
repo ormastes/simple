@@ -16,6 +16,7 @@
 # observe the live session; continue/next send a broker resume/step carrying a fresh request id,
 # the stored incarnation and the live stop generation (stale-stop guard).
 use std.io_runtime.{file_exists, read_file_text, file_delete, mkdir_p}
+use app.dap.dap_stop_payload.{dap_stop_frames_v1, dap_stop_variables_v1, dap_frame_line_v1}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.nogc_sync_mut.io_runtime.{getpid, time_now_unix_micros}
 use std.common.debug.contracts_v1.{debug_wire_v1}
@@ -297,8 +298,8 @@ pub fn dap_broker_cli_v1(args: [text], root: text) -> DapCliOutV1:
         if not dap_client_save_v1(rec, next):
             return dap_out(1, ["error: cannot save client record {rec}"])
         return dap_out(0, ["{cmd}: {req.op} sent to {c.daemon}/{c.sid} at stop {live.stop_generation}; handles invalidated (epoch {next.epoch})"])
-    # The broker exposes no frame/variable data yet: what is issued is a stop handle only, and it
-    # says so. Never issued for a target that is not stopped.
+    # R10: frames/variables come from the stop record's assert payload (dap_stop_payload.spl);
+    # never issued for a target that is not stopped.
     val refusal = dap_inspect_refusal_v1(live)
     if refusal != "":
         if not dap_client_save_v1(rec, c):
@@ -308,10 +309,27 @@ pub fn dap_broker_cli_v1(args: [text], root: text) -> DapCliOutV1:
         val issued = dap_handles_issue_v1(c)
         if not dap_client_save_v1(rec, issued.client):
             return dap_out(1, ["error: cannot save client record {rec}"])
-        return dap_out(0, ["frame {issued.handle} stop {live.stop_generation} (stop handle only; frame data unsupported by broker)"])
+        return dap_out(0, dap_frames_lines_v1(issued.handle, live))
     if not dap_client_save_v1(rec, c):
         return dap_out(1, ["error: cannot save client record {rec}"])
     val h = args[1].to_int()
     if h.is_none() or not dap_handle_valid_v1(c, h ?? 0):
         return dap_out(1, ["error: stale handle {args[1]} (epoch {c.epoch}); request frames again"])
-    dap_out(0, ["variables {args[1]}: handle valid at stop {live.stop_generation} (epoch {c.epoch}); variable data unsupported by broker"])
+    dap_out(0, dap_variables_lines_v1(args[1], live))
+
+# R10: frame lines from the stop record's assert payload; a stop with no payload says so.
+pub fn dap_frames_lines_v1(handle: i64, live: SessionRecordV1) -> [text]:
+    var out: [text] = []
+    for f in dap_stop_frames_v1(live.core):
+        out.push(dap_frame_line_v1(handle, live.stop_generation, f))
+    if out.len() == 0:
+        out.push("frame {handle} stop {live.stop_generation} (no frame payload in this stop record)")
+    out
+
+pub fn dap_variables_lines_v1(handle: text, live: SessionRecordV1) -> [text]:
+    var out: [text] = []
+    for v in dap_stop_variables_v1(live.core):
+        out.push("variable {v.0} = {v.1}")
+    if out.len() == 0:
+        out.push("variables {handle}: no variable payload in stop {live.stop_generation}")
+    out

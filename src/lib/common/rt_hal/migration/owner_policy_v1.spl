@@ -1,0 +1,246 @@
+# reason: runtime ABI family policy tracks ABI generations, receipt hashes, and ownership coherence
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+# Family-granular runtime-symbol owner policy and ABI generation handshake.
+# Design: doc/05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md §1
+
+pub val RUNTIME_OWNER_POLICY_SCHEMA_V1: text = "simple-runtime-owner-policy/v1"
+pub val RUNTIME_ABI_V1_LEGACY: text = "v1-legacy-rt"
+pub val RUNTIME_ABI_V2_PURE: text = "v2-pure-simple"
+
+pub enum RuntimeOwnerKindV2:
+    C
+    Rust
+    Simple
+    Intrinsic
+    PlatformAbi
+
+pub enum RuntimeAbiGenV1:
+    V1LegacyRt
+    V2PureSimple
+
+pub struct RuntimeFamilyOwnerV1:
+    family_id: text
+    owner: RuntimeOwnerKindV2
+    abi_gen: RuntimeAbiGenV1
+    provider_archive: text
+    receipt_sha256: text
+    ceded_symbols: [text]
+    ownership_group: text
+
+pub struct RuntimeOwnerPolicyV1:
+    schema: text
+    abi_gen: RuntimeAbiGenV1
+    default_owner: RuntimeOwnerKindV2
+    families: [RuntimeFamilyOwnerV1]
+
+pub struct RuntimeAbiHandshakeResultV1:
+    admitted: bool
+    code: text
+    diagnostic: text
+
+pub fn runtime_owner_kind_name_v2(kind: RuntimeOwnerKindV2) -> text:
+    match kind:
+        case RuntimeOwnerKindV2.C: "c"
+        case RuntimeOwnerKindV2.Rust: "rust"
+        case RuntimeOwnerKindV2.Simple: "simple"
+        case RuntimeOwnerKindV2.Intrinsic: "intrinsic"
+        case RuntimeOwnerKindV2.PlatformAbi: "platform_abi"
+
+pub fn parse_runtime_owner_kind_v2(raw: text) -> Result<RuntimeOwnerKindV2, text>:
+    val norm = raw.trim().lower()
+    if norm == "c": return Ok(RuntimeOwnerKindV2.C)
+    if norm == "rust": return Ok(RuntimeOwnerKindV2.Rust)
+    if norm == "simple": return Ok(RuntimeOwnerKindV2.Simple)
+    if norm == "intrinsic": return Ok(RuntimeOwnerKindV2.Intrinsic)
+    if norm == "platform_abi": return Ok(RuntimeOwnerKindV2.PlatformAbi)
+    Err("unknown runtime owner '{raw}' (expected c, rust, simple, intrinsic or platform_abi)")
+
+pub fn runtime_abi_gen_name_v1(abi_gen: RuntimeAbiGenV1) -> text:
+    match abi_gen:
+        case RuntimeAbiGenV1.V1LegacyRt: RUNTIME_ABI_V1_LEGACY
+        case RuntimeAbiGenV1.V2PureSimple: RUNTIME_ABI_V2_PURE
+
+pub fn parse_runtime_abi_gen_v1(raw: text) -> Result<RuntimeAbiGenV1, text>:
+    val norm = raw.trim().lower()
+    if norm == RUNTIME_ABI_V1_LEGACY: return Ok(RuntimeAbiGenV1.V1LegacyRt)
+    if norm == RUNTIME_ABI_V2_PURE: return Ok(RuntimeAbiGenV1.V2PureSimple)
+    Err("unknown runtime ABI generation '{raw}'")
+
+fn _is_sha256_hex_v1(digest: text) -> bool:
+    if digest.len() != 64:
+        return false
+    for i in 0..64:
+        val ch = digest.substring(i, i + 1)
+        val is_digit = ch >= "0" and ch <= "9"
+        val is_hex = ch >= "a" and ch <= "f"
+        if not (is_digit or is_hex):
+            return false
+    true
+
+fn _unquote_field_v1(raw: text) -> text:
+    val t = raw.trim()
+    if t.len() >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        return t.substring(1, t.len() - 1)
+    t
+
+fn _split_plus_list_v1(raw: text) -> [text]:
+    val clean = _unquote_field_v1(raw)
+    if clean == "" or clean == "none":
+        return []
+    var out: [text] = []
+    for item in clean.split("+"):
+        val trimmed = item.trim()
+        if trimmed != "":
+            out.push(trimmed)
+    out
+
+pub fn parse_runtime_owner_policy_sdn_v1(sdn: text) -> Result<RuntimeOwnerPolicyV1, text>:
+    var schema = ""
+    var abi_raw = ""
+    var default_raw = ""
+    var in_table = false
+    var families: [RuntimeFamilyOwnerV1] = []
+    for raw_line in sdn.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if line.starts_with("schema:"):
+            schema = _unquote_field_v1(line.substring(7, line.len()))
+        elif line.starts_with("abi_gen:"):
+            abi_raw = _unquote_field_v1(line.substring(8, line.len()))
+        elif line.starts_with("default_owner:"):
+            default_raw = _unquote_field_v1(line.substring(14, line.len()))
+        elif line.starts_with("families |"):
+            in_table = true
+        elif in_table:
+            val cols = line.split(",")
+            if cols.len() < 7:
+                return Err("malformed families row in runtime owner policy: {line}")
+            val fam_id = _unquote_field_v1(cols[0])
+            val fam_owner = parse_runtime_owner_kind_v2(_unquote_field_v1(cols[1]))?
+            val fam_abi = parse_runtime_abi_gen_v1(_unquote_field_v1(cols[2]))?
+            val fam_archive = _unquote_field_v1(cols[3])
+            val fam_receipt = _unquote_field_v1(cols[4])
+            val fam_ceded = _split_plus_list_v1(cols[5])
+            val fam_group = _unquote_field_v1(cols[6])
+            families.push(RuntimeFamilyOwnerV1(
+                family_id: fam_id,
+                owner: fam_owner,
+                abi_gen: fam_abi,
+                provider_archive: fam_archive,
+                receipt_sha256: fam_receipt,
+                ceded_symbols: fam_ceded,
+                ownership_group: fam_group
+            ))
+    if schema != RUNTIME_OWNER_POLICY_SCHEMA_V1:
+        return Err("invalid runtime owner policy schema '{schema}'")
+    val policy_abi = parse_runtime_abi_gen_v1(abi_raw)?
+    val default_owner = parse_runtime_owner_kind_v2(default_raw)?
+    Ok(RuntimeOwnerPolicyV1(
+        schema: schema,
+        abi_gen: policy_abi,
+        default_owner: default_owner,
+        families: families
+    ))
+
+pub fn render_runtime_owner_policy_sdn_v1(policy: RuntimeOwnerPolicyV1) -> text:
+    var lines: [text] = [
+        "schema: \"{policy.schema}\"",
+        "abi_gen: \"{runtime_abi_gen_name_v1(policy.abi_gen)}\"",
+        "default_owner: \"{runtime_owner_kind_name_v2(policy.default_owner)}\"",
+        "",
+        "families |family_id, owner, abi_gen, provider_archive, receipt_sha256, ceded_symbols, ownership_group|"
+    ]
+    for fam in policy.families:
+        val ceded = if fam.ceded_symbols.len() == 0: "none" else: fam.ceded_symbols.join("+")
+        val rcpt = if fam.receipt_sha256 == "": "\"\"" else: fam.receipt_sha256
+        val owner_s = runtime_owner_kind_name_v2(fam.owner)
+        val abi_s = runtime_abi_gen_name_v1(fam.abi_gen)
+        lines.push("    {fam.family_id}, {owner_s}, {abi_s}, {fam.provider_archive}, {rcpt}, {ceded}, {fam.ownership_group}")
+    lines.join("\n")
+
+pub fn resolve_family_owner_v1(policy: RuntimeOwnerPolicyV1, requested_mode: text, family_id: text) -> Result<RuntimeFamilyOwnerV1, text>:
+    val mode_norm = requested_mode.trim().lower()
+    if mode_norm == "":
+        return resolve_family_owner_v1(policy, runtime_owner_kind_name_v2(policy.default_owner), family_id)
+    if mode_norm != "c" and mode_norm != "rust" and mode_norm != "simple" and mode_norm != "hybrid":
+        return Err("unknown runtime owner '{requested_mode}' (expected c, rust, simple or hybrid)")
+    var found_idx: i64 = -1
+    var i: i64 = 0
+    while i < policy.families.len():
+        if policy.families[i].family_id == family_id:
+            found_idx = i
+            break
+        i = i + 1
+    if found_idx < 0:
+        return Err("ERR_UNKNOWN_FAMILY: family '{family_id}' not declared in runtime owner policy")
+    val fam = policy.families[found_idx]
+    val is_simple_provider = match fam.owner:
+        case RuntimeOwnerKindV2.Simple: true
+        case RuntimeOwnerKindV2.Intrinsic: true
+        case RuntimeOwnerKindV2.PlatformAbi: true
+        case _: false
+    if mode_norm == "simple":
+        if not is_simple_provider:
+            return Err("UNQUALIFIED_RUNTIME_FAMILY: family '{family_id}' is still owned by '{runtime_owner_kind_name_v2(fam.owner)}' under --runtime-owner=simple")
+        if not _is_sha256_hex_v1(fam.receipt_sha256):
+            return Err("ERR_RECEIPT_DIGEST_MISMATCH: simple family '{family_id}' requires a 64-hex migration receipt SHA-256")
+    if mode_norm == "hybrid" and is_simple_provider and not _is_sha256_hex_v1(fam.receipt_sha256):
+        return Err("ERR_RECEIPT_DIGEST_MISMATCH: hybrid simple family '{family_id}' missing receipt SHA-256")
+    if mode_norm == "c" or mode_norm == "rust":
+        val override_owner = parse_runtime_owner_kind_v2(mode_norm)?
+        return Ok(RuntimeFamilyOwnerV1(
+            family_id: fam.family_id,
+            owner: override_owner,
+            abi_gen: fam.abi_gen,
+            provider_archive: fam.provider_archive,
+            receipt_sha256: fam.receipt_sha256,
+            ceded_symbols: fam.ceded_symbols,
+            ownership_group: fam.ownership_group
+        ))
+    Ok(fam)
+
+pub fn validate_ownership_group_coherence_v1(policy: RuntimeOwnerPolicyV1) -> Result<text, text>:
+    var group_names: [text] = []
+    var group_owners: [text] = []
+    for fam in policy.families:
+        if fam.ownership_group == "" or fam.ownership_group == "none":
+            continue
+        val owner_tag = runtime_owner_kind_name_v2(fam.owner)
+        var matched = false
+        var i: i64 = 0
+        while i < group_names.len():
+            if group_names[i] == fam.ownership_group:
+                matched = true
+                if group_owners[i] != owner_tag:
+                    return Err("OWNERSHIP_GROUP_CONFLICT: group '{fam.ownership_group}' mixes owners '{group_owners[i]}' and '{owner_tag}' at family '{fam.family_id}'")
+            i = i + 1
+        if not matched:
+            group_names.push(fam.ownership_group)
+            group_owners.push(owner_tag)
+    Ok("COHERENT")
+
+pub fn verify_abi_gen_handshake_v1(runtime_abi: RuntimeAbiGenV1, artifact_abi: RuntimeAbiGenV1, artifact_kind: text) -> RuntimeAbiHandshakeResultV1:
+    val rt_name = runtime_abi_gen_name_v1(runtime_abi)
+    val art_name = runtime_abi_gen_name_v1(artifact_abi)
+    if rt_name == art_name:
+        return RuntimeAbiHandshakeResultV1(
+            admitted: true,
+            code: "ABI_GEN_MATCH",
+            diagnostic: "{artifact_kind} matches runtime ABI generation {rt_name}"
+        )
+    match runtime_abi:
+        case RuntimeAbiGenV1.V2PureSimple:
+            RuntimeAbiHandshakeResultV1(
+                admitted: false,
+                code: "ABI_GEN_LEGACY_REJECTED",
+                diagnostic: "rejected {artifact_kind} built for {art_name}; current runtime requires {rt_name} — rebuild against the v2 SDK or roll back to the previous signed v1 release"
+            )
+        case RuntimeAbiGenV1.V1LegacyRt:
+            RuntimeAbiHandshakeResultV1(
+                admitted: false,
+                code: "ABI_GEN_TOO_NEW",
+                diagnostic: "rejected {artifact_kind} requiring {art_name}; installed runtime is {rt_name} — upgrade SDK to v2-pure-simple"
+            )

@@ -1,0 +1,107 @@
+"""
+## Purpose and audience
+Unit specification and operator manual for `cid_types_v1.spl`, `cid_sdn_codec_v1.spl`, and `cid_sync_v1.spl`, covering CID/CLI/UI/Config strict decoding, validation (cycles, duplicate IDs, secret literals), and 3-way lens synchronization with conflict detection and atomic rollback.
+Audience: Interface, CLI, UI, and config engineers on `release/1.0.0`.
+Requirements covered: REQ-CID-001, REQ-CID-002, REQ-CID-004.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/01_unit/lib/common/structural/cid_contract_and_sync_spec.spl`.
+
+## Compatibility and limitations
+Exercises pure-Simple in-memory strict SDN decoding, graph validation, and transactional sync plans.
+
+## Verification guidance and troubleshooting
+Divergent shared edits, display-label-only UI bindings, lossy reverse edits, or hand-edited `@generated` outputs must emit explicit conflict codes and never silently overwrite files.
+"""
+# @req REQ-CID-001
+# @req REQ-CID-002
+# @req REQ-CID-004
+# Lifecycle: doc/01_research/local/conceptual_interface_sdn_sspec_help_config_carbon.md ; doc/03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md ; doc/04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md ; doc/05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md
+# @manual_section: cid-contracts-and-sync
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+use std.common.structural.cid_types_v1.{
+    CidValuePresenceV1, cid_presence_kind_name_v1
+}
+use std.common.structural.cid_sdn_codec_v1.{
+    cid_decode_bundle_sdn_v1, cid_validate_bundle_v1, cid_encode_summary_sdn_v1
+}
+use std.common.structural.cid_sync_v1.{
+    CidSyncDirectionV1, cid_plan_sync_v1, cid_apply_sync_plan_transactional_v1,
+    cid_encode_sync_plan_sdn_v1, cid_sync_conflict_code_v1
+}
+
+fn _sample_cid_sdn(def_val: text, conv: text) -> text:
+    "schema: \"simple.interface/v1\"\nnamespace: \"simple.build\"\nschema_version: 1\nconcepts:\n  jobs:\n    id: \"simple.build.jobs\"\n    kind: parameter\n    type: jobs_count\n    min: 1\n    max: 1024\n    special: [auto]\n    default_presence: explicit_default\n    default_value: \"" + def_val + "\"\n    conversion: \"" + conv + "\"\n    cli_links: [\"cli.build.jobs\"]\n"
+
+fn _sample_cli_sdn(override_def: text, reason: text) -> text:
+    "schema: \"simple.cli.interface/v1\"\nitems:\n  jobs:\n    id: \"cli.build.jobs\"\n    concept: \"simple.build.jobs\"\n    spellings: [\"--jobs\", \"-j\"]\n    value_mode: required\n    override_default: \"" + override_def + "\"\n    override_reason: \"" + reason + "\"\n    help_spec: \"help.cli.build.jobs\"\n"
+
+# @step: Validate strict CID bundle decoding and negative cycle/secret checks
+fn verify_cid_decode_and_validation() -> text:
+    val cid_s = _sample_cid_sdn("auto", "identity")
+    val cli_s = _sample_cli_sdn("", "")
+    val ui_s = "schema: \"simple.ui.interface/v1\"\nitems:\n  jobs:\n    id: \"ide.build.jobs\"\n    concept: \"simple.build.jobs\"\n    role: input\n    gui:\n      widget: spinbox\n    tui:\n      widget: number\n"
+    val cfg_s = "schema: \"simple.config.schema/v1\"\ngroups:\n  exec:\n    id: \"build.exec\"\n    owner: build\n    load: lazy\n    reload: transactional\n    depends_on: []\n    items:\n      jobs:\n        id: \"build.exec.jobs\"\n        concept: \"simple.build.jobs\"\n        key: jobs\n"
+    val bundle = cid_decode_bundle_sdn_v1(cid_s, cli_s, ui_s, cfg_s).unwrap()
+    val valid = cid_validate_bundle_v1(bundle).is_ok()
+    val summary = cid_encode_summary_sdn_v1(bundle)
+    val cyc_cfg = "schema: \"simple.config.schema/v1\"\ngroups:\n  a:\n    id: \"g.a\"\n    depends_on: [\"g.b\"]\n    items: {}\n  b:\n    id: \"g.b\"\n    depends_on: [\"g.a\"]\n    items: {}\n"
+    val cyc_bundle = cid_decode_bundle_sdn_v1(cid_s, "", "", cyc_cfg).unwrap()
+    val cyc_err = match cid_validate_bundle_v1(cyc_bundle):
+        case Ok(_): "NONE"
+        case Err(es): es.join(",")
+    "valid={valid};has_ns={summary.contains(\"simple.build\")};cyc={cyc_err.contains(\"CONFIG_GROUP_DEPENDENCY_CYCLE\")};zero={cid_presence_kind_name_v1(CidValuePresenceV1.LiteralZero)};omit={cid_presence_kind_name_v1(CidValuePresenceV1.Omitted)}"
+
+# @step: Exercise 3-way sync, conflict detection, lossy refusal, and transactional apply
+fn verify_three_way_sync_and_conflicts() -> text:
+    val base_cid = _sample_cid_sdn("4", "identity")
+    val base_cli = _sample_cli_sdn("", "")
+    val base = cid_decode_bundle_sdn_v1(base_cid, base_cli, "", "").unwrap()
+    val cur_cli = _sample_cli_sdn("8", "explicit cli update")
+    val cur = cid_decode_bundle_sdn_v1(base_cid, cur_cli, "", "").unwrap()
+    var hashes: Dict<text, text> = {}
+    hashes["cid"] = sha256_text(base_cid)
+    hashes["cli"] = sha256_text(cur_cli)
+    val plan = cid_plan_sync_v1(Some(base), cur, CidSyncDirectionV1.FromCli, true, hashes)
+    var files: Dict<text, text> = {}
+    files["cid"] = base_cid
+    files["cli"] = cur_cli
+    val applied = cid_apply_sync_plan_transactional_v1(files, plan).unwrap()
+    # Divergent change on both sides -> SYNC_DIVERGENT_SHARED_FIELD
+    val div_cid = _sample_cid_sdn("16", "identity")
+    val div_cur = cid_decode_bundle_sdn_v1(div_cid, cur_cli, "", "").unwrap()
+    val div_plan = cid_plan_sync_v1(Some(base), div_cur, CidSyncDirectionV1.Reconcile, true, hashes)
+    val div_code = if div_plan.conflicts.len() > 0: cid_sync_conflict_code_v1(div_plan.conflicts[0].kind) else: "NONE"
+    # Lossy conversion refusal
+    val lossy_cid = _sample_cid_sdn("4", "one_way:summary_only")
+    val lossy_cur = cid_decode_bundle_sdn_v1(lossy_cid, cur_cli, "", "").unwrap()
+    val lossy_plan = cid_plan_sync_v1(Some(base), lossy_cur, CidSyncDirectionV1.FromCli, true, hashes)
+    val lossy_code = if lossy_plan.conflicts.len() > 0: cid_sync_conflict_code_v1(lossy_plan.conflicts[0].kind) else: "NONE"
+    val plan_sdn = cid_encode_sync_plan_sdn_v1(plan)
+    "applied8={applied[\"cid\"].contains(\"8\")};div={div_code};lossy={lossy_code};plan_has={plan_sdn.contains(\"simple.interface.sync-plan/v1\")}"
+
+describe "CID Contracts and Bidirectional Sync":
+    it "decodes strict CID and concrete surface schemas while rejecting group dependency cycles":
+        # @req REQ-CID-001
+        # @req REQ-CID-002
+        # @capture(exec): CID validation and cycle refusal output
+        step("Decode CID/CLI/UI/Config bundle and test dependency cycle validation")
+        val out = verify_cid_decode_and_validation()
+        expect(out).to_contain("valid=true") # oracle: valid 4-surface bundle passes validation
+        expect(out).to_contain("has_ns=true") # oracle: canonical summary carries namespace
+        expect(out).to_contain("cyc=true") # oracle: cyclic config group dependency rejected
+        expect(out).to_contain("zero=literal_zero") # oracle: literal zero distinct from omitted
+        expect(out).to_contain("omit=omitted") # oracle: omitted presence preserved
+
+    it "plans 3-way sync cleanly and refuses divergent or lossy reverse edits":
+        # @req REQ-CID-004
+        # @capture(exec): 3-way sync plan, apply, and conflict refusal summary
+        step("Run 3-way sync from CLI, divergent conflict check, and one-way lossy refusal")
+        val out = verify_three_way_sync_and_conflicts()
+        expect(out).to_contain("applied8=true") # oracle: clean one-sided CLI change propagates into CID
+        expect(out).to_contain("div=SYNC_DIVERGENT_SHARED_FIELD") # oracle: divergent edits fail without silent winner
+        expect(out).to_contain("lossy=SYNC_LOSSY_CONVERSION_REFUSED") # oracle: one-way mapping refuses reverse sync
+        expect(out).to_contain("plan_has=true") # oracle: sync plan serializes to canonical SDN

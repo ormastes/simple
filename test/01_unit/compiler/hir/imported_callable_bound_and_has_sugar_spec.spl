@@ -1,0 +1,63 @@
+"""
+# Imported generic callable type-parameter bounds and nested has_X optional sugar
+
+Pins the fixes for:
+1. `materialize_imported_callable_type_dependencies_inner_with_owner` walking
+   `owner_type_params` bounds/defaults before lowering generic callable binders
+   (e.g. `fn run_reader<R: SourceReader>(r: R) -> i64`).
+2. `imported_surface_type` resolving `has_X` optional sugar nested inside
+   composite surface types (e.g. `-> has_BackendKind?`).
+"""
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.*
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.config.{Logger}
+
+fn icb_logger() -> Logger:
+    Logger(level: 0)
+
+describe "imported generic callable bounds and nested has_X optional sugar":
+    it "lowers an imported generic callable whose type parameter bound is a trait in the owner module":
+        val log = icb_logger()
+        val trait_src = "trait ProbeReader:\n    fn read_id() -> i64\n"
+        val owner_src = "use probe.icb_trait.ProbeReader\n\nfn run_with_reader<R: ProbeReader>(reader: R) -> i64:\n    reader.read_id()\n"
+        val consumer_src = "use probe.icb_owner.run_with_reader\n\nfn call_site(x: i64) -> i64:\n    x\n"
+        val trait_mod = parse_full_frontend(trait_src, "probe/icb_trait.spl", "probe.icb_trait", log)
+        val owner_mod = parse_full_frontend(owner_src, "probe/icb_owner.spl", "probe.icb_owner", log)
+        val consumer_mod = parse_full_frontend(consumer_src, "probe/icb_consumer.spl", "probe.icb_consumer", log)
+        var modules: Dict<text, Module> = {}
+        modules["probe.icb_trait"] = trait_mod
+        modules["probe.icb_owner"] = owner_mod
+        val surfaces_res = module_surfaces_from_modules(modules, [
+            SourceFile(path: "probe/icb_trait.spl", content: trait_src, module_name: "probe.icb_trait"),
+            SourceFile(path: "probe/icb_owner.spl", content: owner_src, module_name: "probe.icb_owner")
+        ])
+        expect(surfaces_res.is_ok()).to_equal(true)
+        var lowering = hirlowering_for_module("probe/icb_consumer.spl", surfaces_res.unwrap())
+        val hir = lowering.lower_module(consumer_mod)
+        expect(lowering.errors.len()).to_equal(0)
+
+    it "lowers an imported callable returning nested has_X? optional sugar":
+        val log = icb_logger()
+        val enum_src = "enum ProbeKind:\n    Fast\n    Safe\n"
+        val helper_src = "use probe.icb_enum.ProbeKind\n\nfn probe_for_name(name: text) -> has_ProbeKind?:\n    None\n"
+        val consumer_src = "use probe.icb_helper.probe_for_name\n\nfn probe_caller() -> i64:\n    val k = probe_for_name(\"fast\")\n    if k.?:\n        return 1\n    0\n"
+        val enum_mod = parse_full_frontend(enum_src, "probe/icb_enum.spl", "probe.icb_enum", log)
+        val helper_mod = parse_full_frontend(helper_src, "probe/icb_helper.spl", "probe.icb_helper", log)
+        val consumer_mod = parse_full_frontend(consumer_src, "probe/icb_has_consumer.spl", "probe.icb_has_consumer", log)
+        var modules: Dict<text, Module> = {}
+        modules["probe.icb_enum"] = enum_mod
+        modules["probe.icb_helper"] = helper_mod
+        val surfaces_res = module_surfaces_from_modules(modules, [
+            SourceFile(path: "probe/icb_enum.spl", content: enum_src, module_name: "probe.icb_enum"),
+            SourceFile(path: "probe/icb_helper.spl", content: helper_src, module_name: "probe.icb_helper")
+        ])
+        expect(surfaces_res.is_ok()).to_equal(true)
+        var lowering = hirlowering_for_module("probe/icb_has_consumer.spl", surfaces_res.unwrap())
+        val hir = lowering.lower_module(consumer_mod)
+        expect(lowering.errors.len()).to_equal(0)
