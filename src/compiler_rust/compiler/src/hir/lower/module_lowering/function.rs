@@ -1878,8 +1878,19 @@ impl Lowerer {
             super::super::stmt_lowering::collect_tail_value_names(&effective_body.statements, &mut tail_value_names);
         }
         let saved_tail_value_names = std::mem::replace(&mut self.fn_tail_value_names, tail_value_names);
+        // `-> T` with `T` a generic parameter: see `reject_generic_option_return`.
+        let generic_return_tails = match f.return_type.as_ref() {
+            Some(ast::Type::Simple(name)) if active_generics.contains(name) => {
+                let mut tails = std::collections::HashSet::new();
+                super::super::stmt_lowering::collect_tail_value_exprs(&effective_body.statements, &mut tails);
+                Some(tails)
+            }
+            _ => None,
+        };
+        let saved_generic_return_tails = std::mem::replace(&mut self.fn_generic_return_tails, generic_return_tails);
         self.infer_open_lambda_locals(effective_body, declared_return_type, params_len, &mut ctx);
         let lowered_body = self.lower_block(effective_body, &mut ctx);
+        self.fn_generic_return_tails = saved_generic_return_tails;
         self.fn_tail_value_names = saved_tail_value_names;
         self.value_tail_match = saved_value_tail_match;
         let mut body = match lowered_body {
