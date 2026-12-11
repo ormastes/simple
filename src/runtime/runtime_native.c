@@ -14035,22 +14035,10 @@ int64_t spl_dlopen(int64_t path_value) {
 }
 
 int64_t spl_dlopen_checked(int64_t path_value, int64_t* out_handle) {
-    if (!out_handle) return 1;
-    *out_handle = 0;
     char* path = rt_text_cstr_dup(path_value);
-    if (!path || !path[0]) { free(path); return 1; }
-#ifdef _WIN32
-    HMODULE handle = runtime_dynload_open_utf8(path);
+    int64_t status = simple_dynload_open_checked_v1(path, out_handle);
     free(path);
-    if (!handle) return 2;
-    *out_handle = (int64_t)(intptr_t)handle;
-#else
-    void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    free(path);
-    if (!handle) return 2;
-    *out_handle = (int64_t)(intptr_t)handle;
-#endif
-    return 0;
+    return status;
 }
 
 int64_t spl_dlsym(int64_t handle, int64_t name_value) {
@@ -14059,52 +14047,21 @@ int64_t spl_dlsym(int64_t handle, int64_t name_value) {
 }
 
 int64_t spl_dlsym_checked(int64_t handle, int64_t name_value, int64_t* out_symbol) {
-    if (!out_symbol) return 1;
-    *out_symbol = 0;
     char* name = rt_text_cstr_dup(name_value);
-    if (!handle || !name || !name[0]) { free(name); return 1; }
-#ifdef _WIN32
-    FARPROC symbol = GetProcAddress((HMODULE)(intptr_t)handle, name);
+    int64_t status = simple_dynload_sym_checked_v1(handle, name, out_symbol);
     free(name);
-    if (!symbol) return 3;
-    *out_symbol = (int64_t)(intptr_t)symbol;
-#else
-    void* symbol = dlsym((void*)(intptr_t)handle, name);
-    free(name);
-    if (!symbol) return 3;
-    *out_symbol = (int64_t)(intptr_t)symbol;
-#endif
-    return 0;
+    return status;
 }
 
 int64_t spl_dlsym_process_checked(int64_t name_value, int64_t* out_symbol) {
-    if (!out_symbol) return 1;
-    *out_symbol = 0;
     char* name = rt_text_cstr_dup(name_value);
-    if (!name || !name[0]) { free(name); return 1; }
-#ifdef _WIN32
-    HMODULE process = GetModuleHandleA(NULL);
-    if (!process) { free(name); return 3; }
-    FARPROC symbol = GetProcAddress(process, name);
+    int64_t status = simple_dynload_process_sym_checked_v1(name, out_symbol);
     free(name);
-    if (!symbol) return 3;
-    *out_symbol = (int64_t)(intptr_t)symbol;
-#else
-    void* symbol = dlsym(RTLD_DEFAULT, name);
-    free(name);
-    if (!symbol) return 3;
-    *out_symbol = (int64_t)(intptr_t)symbol;
-#endif
-    return 0;
+    return status;
 }
 
 int64_t spl_dlclose(int64_t handle) {
-    if (!handle) return -1;
-#ifdef _WIN32
-    return FreeLibrary((HMODULE)(intptr_t)handle) ? 0 : -1;
-#else
-    return (int64_t)dlclose((void*)(intptr_t)handle);
-#endif
+    return simple_dynload_close_v1(handle);
 }
 #endif /* !SIMPLE_RUNTIME_DYNLOAD_OWNER */
 
