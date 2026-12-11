@@ -550,6 +550,61 @@ it cannot resolve (`unresolved`) are not counted. Back edges must therefore be r
 activation. Adding them as dependencies does not help: most such pairs would
 close a cycle (`back_pairs`, column 3).
 
+*Opt-in activation (2026-12-11).* `SIMPLE_LIB_UNITS_ACTIVATE=1` activates
+the umbrella in memory, and the file on disk stays unchanged. Every
+library-unit reader takes manifest text from `library_unit_manifest_read_v1`
+(`driver_build/library_unit_activation_v1.spl`): the admission scope, the
+static and dynlib manifest closures, the interface builder's root manifest,
+and `simple build units`. Each of them sees `src/lib/simple.sdn` with its 9
+facades listed and `unit_manifests/<unit>` added for all 53 units, so the
+scope and the packaging cannot disagree. Unset, the readers get the file's
+bytes, which is today's single directory unit. If the opt-in is on but
+activation cannot happen, the reader gets text that every parser refuses.
+Tested by `library_unit_activation_v1_spec`:
+
+- by default the Stage 3 scope (`src/app/cli/main.spl`) is `inactive`;
+- with the opt-in it is `active`;
+- a declared std-crypto -> std-core import is admitted;
+- a reported back edge is refused;
+- the activated `src/app` manifest closure (53 std units) partitions with no
+  double claim.
+
+The default is not flipped. Measured with the opt-in, the Stage 3 closure walk
+(`_native_build_entry_closure("src/app/cli/main.spl", [src/app, src/lib,
+src/compiler])`) stops at its first refusal and returns an empty closure:
+
+    LIBRARY_UNIT_IMPORT_UNDECLARED: import 'std.nogc_sync_mut.sosix.secure_temp_dir'
+    in src/lib/nogc_sync_mut/io/file_ops.spl (unit 'std-io-sffi') resolves to
+    src/lib/nogc_sync_mut/sosix/secure_temp_dir.spl in unit 'std-sosix', which
+    'std-io-sffi' does not declare as a dependency
+
+That edge is one of the back-edge lines the generator's `--report` counts.
+At release/1.0.0 `2a71dcb4d98` the report gives 204 admission rows: 145
+back-edge lines in 50 pairs, 49 of which would close a cycle, plus 59 upward
+imports. The walk stops at the first error, so a second walk measured the
+reach instead. It ran at `bdc6721f17f` with the opt-in unset, gave scope
+`inactive` and 1,746 files, 347 of them in `src/lib`. Joined against the
+`2a71dcb4d98` report's `admission` rows, the Stage 3 closure holds the
+importer of 24 of the 204 rows. All 24 are back edges and none is an upward
+import. They form 8 pairs:
+
+| Pair | Lines |
+|---|---|
+| rt-base -> io-sffi | 11 |
+| io-sffi -> host-adapters | 4 |
+| rt-base -> crypto | 3 |
+| rt-base -> io-fs | 2 |
+| io-sffi -> sosix | 1 |
+| io-sffi -> diagnostics | 1 |
+| encoding -> io-sffi | 1 |
+| core -> rt-base | 1 |
+
+This is an estimate. The source dirs passed to the walk were chosen by hand,
+not copied from `bootstrap-from-scratch.sh`, and the join uses the static
+resolver's view (§6 caveat above). The opt-in becomes usable for Stage 3 once
+these 8 pairs are gone. The whole-tree baselines must be empty before the
+default flips.
+
 **Stage 2 — interface reading.** Implement §5 items 1-3. Acceptance: each of
 the 54 units builds in its own process inside the 6 GB cgroup, peak RSS
 recorded per unit in its `receipt.sdn`; the same unit lowered in two processes
