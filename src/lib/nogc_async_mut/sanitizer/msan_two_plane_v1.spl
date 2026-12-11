@@ -1,0 +1,187 @@
+# Lazy 4 KiB 2-plane bit-level MSan engine (defined_plane & uninit_plane) in nogc_async_mut.
+# Preserves disjoint bit-plane invariant: (defined & uninit) == 0; (0,0) = UnknownHistory.
+# Supports overlapping bidirectional memmove across leaf boundaries and signed FFI short-reads.
+
+#![allow(primitive_api)]
+# reason: Bit-level byte-state plane shadow engine operating on page indices, offsets, and counts.
+
+pub enum MsanBitStateV1:
+    Defined
+    KnownUninitialized
+    UnknownHistory
+
+pub struct MsanTwoPlaneLeafV1:
+    object_key: u64
+    page_index: i64
+    defined_plane: [u64]
+    uninit_plane: [u64]
+
+pub struct MsanShadowEngineV1:
+    leaves: [MsanTwoPlaneLeafV1]
+    max_shadow_bytes: i64
+    used_shadow_bytes: i64
+    shadow_exhausted: bool
+
+pub fn msan_engine_new_v1(max_shadow_bytes: i64) -> MsanShadowEngineV1:
+    MsanShadowEngineV1(
+        leaves: [],
+        max_shadow_bytes: if max_shadow_bytes > 0: max_shadow_bytes else: 8388608,
+        used_shadow_bytes: 0,
+        shadow_exhausted: false
+    )
+
+fn _new_leaf(object_key: u64, page_index: i64, default_state: MsanBitStateV1) -> MsanTwoPlaneLeafV1:
+    val full_ones: u64 = 18446744073709551615
+    var def_w: [u64] = []
+    var uni_w: [u64] = []
+    val def_fill: u64 = match default_state:
+        case MsanBitStateV1.Defined: full_ones
+        case _: 0
+    val uni_fill: u64 = match default_state:
+        case MsanBitStateV1.KnownUninitialized: full_ones
+        case _: 0
+    var i: i64 = 0
+    while i < 64:
+        def_w.push(def_fill)
+        uni_w.push(uni_fill)
+        i = i + 1
+    MsanTwoPlaneLeafV1(
+        object_key: object_key,
+        page_index: page_index,
+        defined_plane: def_w,
+        uninit_plane: uni_w
+    )
+
+fn _find_or_create_leaf(eng: MsanShadowEngineV1, object_key: u64, page_index: i64, default_state: MsanBitStateV1) -> i64:
+    var i: i64 = 0
+    while i < eng.leaves.len():
+        if eng.leaves[i].object_key == object_key and eng.leaves[i].page_index == page_index:
+            return i
+        i = i + 1
+    if eng.used_shadow_bytes + 1024 > eng.max_shadow_bytes:
+        eng.shadow_exhausted = true
+        return -1
+    eng.used_shadow_bytes = eng.used_shadow_bytes + 1024
+    eng.leaves.push(_new_leaf(object_key, page_index, default_state))
+    eng.leaves.len() - 1
+
+fn _find_leaf(eng: MsanShadowEngineV1, object_key: u64, page_index: i64) -> i64:
+    var i: i64 = 0
+    while i < eng.leaves.len():
+        if eng.leaves[i].object_key == object_key and eng.leaves[i].page_index == page_index:
+            return i
+        i = i + 1
+    -1
+
+pub fn msan_set_byte_state_v1(eng: MsanShadowEngineV1, object_key: u64, byte_offset: i64, state: MsanBitStateV1):
+    if byte_offset < 0:
+        return
+    val page = byte_offset / 4096
+    val in_page = byte_offset % 4096
+    val word = in_page / 64
+    val bit = in_page % 64
+    val mask: u64 = 1 << (bit as u64)
+    val li = _find_or_create_leaf(eng, object_key, page, MsanBitStateV1.UnknownHistory)
+    if li < 0:
+        return
+    val d_old = eng.leaves[li].defined_plane[word]
+    val u_old = eng.leaves[li].uninit_plane[word]
+    match state:
+        case MsanBitStateV1.Defined:
+            eng.leaves[li].defined_plane[word] = d_old | mask
+            eng.leaves[li].uninit_plane[word] = u_old & (~mask)
+        case MsanBitStateV1.KnownUninitialized:
+            eng.leaves[li].defined_plane[word] = d_old & (~mask)
+            eng.leaves[li].uninit_plane[word] = u_old | mask
+        case MsanBitStateV1.UnknownHistory:
+            eng.leaves[li].defined_plane[word] = d_old & (~mask)
+            eng.leaves[li].uninit_plane[word] = u_old & (~mask)
+
+pub fn msan_get_byte_state_v1(eng: MsanShadowEngineV1, object_key: u64, byte_offset: i64) -> MsanBitStateV1:
+    if byte_offset < 0:
+        return MsanBitStateV1.UnknownHistory
+    val page = byte_offset / 4096
+    val in_page = byte_offset % 4096
+    val word = in_page / 64
+    val bit = in_page % 64
+    val mask: u64 = 1 << (bit as u64)
+    val li = _find_leaf(eng, object_key, page)
+    if li < 0:
+        return MsanBitStateV1.UnknownHistory
+    val d_on = (eng.leaves[li].defined_plane[word] & mask) != 0
+    val u_on = (eng.leaves[li].uninit_plane[word] & mask) != 0
+    if d_on and not u_on:
+        return MsanBitStateV1.Defined
+    if u_on and not d_on:
+        return MsanBitStateV1.KnownUninitialized
+    MsanBitStateV1.UnknownHistory
+
+pub fn msan_mark_range_v1(eng: MsanShadowEngineV1, object_key: u64, offset: i64, len_bytes: i64, state: MsanBitStateV1):
+    if offset < 0 or len_bytes <= 0:
+        return
+    var i: i64 = 0
+    while i < len_bytes:
+        msan_set_byte_state_v1(eng, object_key, offset + i, state)
+        i = i + 1
+
+pub fn msan_memmove_bytes_v1(eng: MsanShadowEngineV1, src_obj: u64, src_off: i64, dst_obj: u64, dst_off: i64, len_bytes: i64):
+    # Snapshot-buffered shadow transfer handles overlapping forward and backward moves identically across 4 KiB pages (S26).
+    if src_off < 0 or dst_off < 0 or len_bytes <= 0:
+        return
+    var snapshot: [MsanBitStateV1] = []
+    var i: i64 = 0
+    while i < len_bytes:
+        snapshot.push(msan_get_byte_state_v1(eng, src_obj, src_off + i))
+        i = i + 1
+    var j: i64 = 0
+    while j < len_bytes:
+        msan_set_byte_state_v1(eng, dst_obj, dst_off + j, snapshot[j])
+        j = j + 1
+
+pub fn msan_check_range_defined_v1(eng: MsanShadowEngineV1, object_key: u64, offset: i64, len_bytes: i64) -> MsanBitStateV1:
+    if offset < 0 or len_bytes <= 0:
+        return MsanBitStateV1.UnknownHistory
+    var saw_unknown = false
+    var i: i64 = 0
+    while i < len_bytes:
+        val st = msan_get_byte_state_v1(eng, object_key, offset + i)
+        match st:
+            case MsanBitStateV1.KnownUninitialized:
+                return MsanBitStateV1.KnownUninitialized
+            case MsanBitStateV1.UnknownHistory:
+                saw_unknown = true
+            case MsanBitStateV1.Defined: ()
+        i = i + 1
+    if saw_unknown:
+        return MsanBitStateV1.UnknownHistory
+    MsanBitStateV1.Defined
+
+pub fn msan_and_mask_byte_v1(eng: MsanShadowEngineV1, dst_obj: u64, dst_off: i64, src_obj: u64, src_off: i64, known_zero_mask: u8):
+    # Masking off uninitialized bits with known zero makes controlled output bits Defined (S14).
+    if known_zero_mask == (0 as u8):
+        msan_set_byte_state_v1(eng, dst_obj, dst_off, MsanBitStateV1.Defined)
+    else:
+        msan_set_byte_state_v1(eng, dst_obj, dst_off, msan_get_byte_state_v1(eng, src_obj, src_off))
+
+pub fn msan_apply_ffi_read_summary_v1(
+    eng: MsanShadowEngineV1,
+    object_key: u64,
+    offset: i64,
+    requested_len: i64,
+    returned_status: i64
+) -> i64:
+    # Negative FFI error status must NEVER become an unsigned byte count (S26).
+    if returned_status <= 0 or offset < 0 or requested_len <= 0:
+        return 0
+    val actual = if returned_status > requested_len: requested_len else: returned_status
+    msan_mark_range_v1(eng, object_key, offset, actual, MsanBitStateV1.Defined)
+    actual
+
+pub fn msan_verify_disjoint_invariant_v1(eng: MsanShadowEngineV1) -> bool:
+    for leaf in eng.leaves:
+        var w: i64 = 0
+        while w < 64:
+            if (leaf.defined_plane[w] & leaf.uninit_plane[w]) != 0:
+                return false
+            w = w + 1
+    true

@@ -1,0 +1,96 @@
+"""
+## Purpose and Audience
+Validates @sanitize and @no_sanitize closed-domain compiler tag registration, reason enforcement,
+allow-list merge precedence with external SDN profiles, and driver xray capability admission.
+
+Scope: compiler.frontend.sanitize_attrs_v1, compiler.common.attributes, compiler.driver.driver_xray_policy
+Requirements: REQ-SAN-022, REQ-SAN-023, REQ-SAN-024, REQ-SKL-001
+Research: doc/01_research/local/spy_sessions_and_sanitizers_carbon.md
+Plan: doc/03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md
+Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon_v1.md
+Design: doc/05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use compiler.common.attributes.{AttrTagDomainKind, attr_parameter_domain_kind, attr_closed_domain_members}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.parser_types.{Attribute}
+use compiler.frontend.parser_types_expr.{Expr, ExprKind}
+use compiler.frontend.sanitize_attrs_v1.{
+    E_NOSAN_REASON_REQUIRED, E_SKLEE_EMPTY_PROFILE,
+    parse_and_validate_sanitize_attrs_v1, parse_and_validate_sklee_attrs_v1
+}
+use std.common.trace.sanitizer_profile_v1.{
+    SanitizerFamilyV1, sanitizer_profile_parse_sdn_v1,
+    sanitizer_resolve_effective_families_v1, sanitizer_family_name_v1
+}
+use compiler.driver.driver_xray_policy.{xray_is_never_instrumented_module_v1, xray_admit_sanitizer_ext_v1}
+
+fn _ident_expr(name: text) -> Expr:
+    val sp = Span(start: 0, end: 1, line: 1, col: 1)
+    Expr(kind: ExprKind.Ident(name), span: sp)
+
+fn _str_expr(lit: text) -> Expr:
+    val sp = Span(start: 0, end: 1, line: 1, col: 1)
+    Expr(kind: ExprKind.StringLit(lit, None), span: sp)
+
+describe("Compiler @sanitize and @no_sanitize attribute governance and profile merge"):
+    # @manual_section Primary workflow
+    it "registers closed domains for sanitize/no_sanitize and merges tag scope with external profiles":
+        # @req REQ-SAN-022
+        step("Query attr_parameter_domain_kind and resolve effective family intersection against profile allow-list")
+        val dom = attr_parameter_domain_kind("sanitize", "")
+        val members = attr_closed_domain_members("sanitize")
+        val prof = sanitizer_profile_parse_sdn_v1("sanitizer:\n  schema_version: 1\n  families: [\"address\"]\n  tagged_functions: true\n").unwrap()
+        val merged = sanitizer_resolve_effective_families_v1(prof, [SanitizerFamilyV1.Address, SanitizerFamilyV1.Undefined])
+        val never_san = xray_is_never_instrumented_module_v1("nogc_async_mut.sanitizer.core_engine_v1")
+        val capture_domain = "members={members.len()}|merged={merged.len()}|never_san={never_san}"
+        expect(dom == AttrTagDomainKind.Closed).to_equal(true)
+        expect(members.len()).to_equal(5) # explained: address, undefined, memory, thread, leak
+        expect(merged.len()).to_equal(1) # explained: profile allow-list caps tag expansion to address only
+        expect(sanitizer_family_name_v1(merged[0])).to_equal("address")
+        expect(never_san).to_equal(true)
+        expect(capture_domain).to_contain("never_san=true")
+
+    # @fold Secondary and adverse verification
+    it "rejects @no_sanitize missing reason: and keeps required bounds checks un-suppressible (negative case)":
+        # @req REQ-SAN-023
+        step("Validate @no_sanitize(address) missing reason: and unprepared target extension admission")
+        val sp = Span(start: 0, end: 10, line: 4, col: 1)
+        val bad_attr = Attribute(name: "no_sanitize", args: [_ident_expr("address")], span: sp)
+        val res = parse_and_validate_sanitize_attrs_v1([bad_attr])
+        val unprepared = xray_admit_sanitizer_ext_v1(["simple.sanitizer/profile-v1"], false)
+        val capture_reject = "ok={res.ok}|bounds_supp={res.required_bounds_suppressed}|unprep_err={unprepared.is_err()}"
+        expect(res.ok).to_equal(false)
+        expect(res.required_bounds_suppressed).to_equal(false)
+        expect(unprepared.is_err()).to_equal(true)
+        expect(capture_reject).to_contain("bounds_supp=false")
+
+    it "distinguishes launch and attach profiles cleanly through unprepared native admission check":
+        # @req REQ-SAN-024
+        step("Decode launch vs attach profiles and verify prepared target admission succeeds only when prepared")
+        val p_launch = sanitizer_profile_parse_sdn_v1("sanitizer:\n  schema_version: 1\n  mode: launch\n  provider: mir_interpreter\n  family: address\n").unwrap()
+        val p_attach = sanitizer_profile_parse_sdn_v1("sanitizer:\n  schema_version: 1\n  mode: attach\n  provider: prepared_aot\n  family: address\n").unwrap()
+        val prepared_ok = xray_admit_sanitizer_ext_v1(["simple.sanitizer/profile-v1"], true)
+        val capture_modes = "l_dig={p_launch.canonical_digest}|a_dig={p_attach.canonical_digest}|adm={prepared_ok.is_ok()}"
+        expect(p_launch.canonical_digest != p_attach.canonical_digest).to_equal(true)
+        expect(prepared_ok.is_ok()).to_equal(true)
+        expect(capture_modes).to_contain("adm=true")
+
+    it "parses optional @sklee metadata with zero solver load and rejects empty @sklee":
+        # @req REQ-SKL-001
+        step("Validate @sklee(\"bucket-small\") and empty @sklee() through parse_and_validate_sklee_attrs_v1")
+        val sp = Span(start: 0, end: 10, line: 8, col: 1)
+        val ok_sk = Attribute(name: "sklee", args: [_str_expr("bucket-small")], span: sp)
+        val bad_sk = Attribute(name: "sklee", args: [], span: sp)
+        val ok_res = parse_and_validate_sklee_attrs_v1([ok_sk])
+        val bad_res = parse_and_validate_sklee_attrs_v1([bad_sk])
+        val dom_sk = attr_parameter_domain_kind("sklee", "")
+        val capture_sklee = "ok={ok_res.ok}|loads={ok_res.loads_solver_or_worker}|bad_err={bad_res.diagnostics[0].code}"
+        expect(dom_sk == AttrTagDomainKind.FreeText).to_equal(true)
+        expect(ok_res.ok).to_equal(true)
+        expect(ok_res.loads_solver_or_worker).to_equal(false)
+        expect(ok_res.profiles[0].profile_ref).to_equal("bucket-small")
+        expect(bad_res.ok).to_equal(false)
+        expect(capture_sklee).to_contain(E_SKLEE_EMPTY_PROFILE)

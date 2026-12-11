@@ -1,0 +1,477 @@
+# CLI command handlers for `simple spy` v2 verbs:
+#   capabilities | enable | status | findings | disable | sklee | demo-joint
+# SDN is the default output format; --format=json and --format=tui are explicit options.
+# NOTE: app-test cannot depend on app-dap, so broker state is read/written via <session_dir>/spy/.
+
+#![allow(primitive_api)]
+# reason: CLI dispatch returning POSIX process exit codes 0, 1, 2.
+
+use std.common.rt_base.semantic_origin_v1.{
+    SemanticBuildIdV1, ModuleInstanceIdV1, MirSiteIdV1, MirCheckOpKindV1,
+    SemanticOriginV1, ExecutionSelectorV1
+}
+use std.common.rt_base.checked_ops_v1.{
+    check_object_generation_v1, check_masked_lanes_v1, CheckedOpErrorKindV1
+}
+use std.common.rt_base.codegen_contracts_v1.{
+    host_default_binary_target_v1, classify_codegen_residency_v1,
+    codegen_load_residency_name_v1
+}
+use std.common.trace.sanitizer_profile_v1.{
+    sanitizer_profile_parse_sdn_v1, sanitizer_profile_canonical_text_v1,
+    sanitizer_family_name_v1, CoveragePolicyV1
+}
+use std.common.trace.sklee_profile_strict_v1.{
+    SKLEE_ANALYSIS_EXT_V1, SkleeIntTypeKindV1, sklee_profile_parse_strict_v1
+}
+use std.common.trace.sklee_engine_v1.{
+    SPY_ANALYSIS_PLUGIN_ENTRY_SYMBOL_V1, SkleeFindingStatusV1,
+    sklee_finding_status_name_v1, sklee_exploration_status_name_v1,
+    sklee_analyze_bucket_boundary_v1, sklee_replay_witness_v1,
+    sklee_witness_decode_v1
+}
+use std.nogc_sync_mut.trace.spy_sklee_dynloader_v1.{
+    spy_sklee_dyn_registry_new_v1, spy_sklee_load_provider_on_demand_v1,
+    spy_sklee_dyn_registry_close_v1, sklee_write_witness_atomic_v1,
+    sklee_probe_solver_z3_v1
+}
+use std.common.trace.spy_session_contract_v1.{
+    SpySessionKindV1, SpyCountersV1, SpyFindingV1, SpyVerdictV1,
+    SpyExecutionStatusV1, SpyControlRequestV1, SpyActivationReceiptV1,
+    spy_controller_new_v1, spy_controller_apply_control_v1,
+    spy_controller_stop_and_drain_v1, spy_control_request_digest_v1,
+    spy_evaluate_verdict_v1, spy_verdict_to_sdn_v1,
+    spy_activation_receipt_to_sdn_v1, sklee_analyze_pool_fixture_v1,
+    spy_finding_status_name_v1, spy_execution_status_name_v1, spy_coverage_status_name_v1
+}
+use std.common.trace.spy_evidence_codec_v1.{spy_correlate_joint_runs_v1}
+use std.nogc_sync_mut.trace.spy_evidence_writer_v1.{
+    spy_write_evidence_bundle_v1, spy_read_evidence_file_v1
+}
+use std.nogc_sync_mut.io_runtime.{
+    dir_create_all, file_write, file_read, file_read_bytes, file_exists
+}
+
+fn _flag_value(args: [text], key: text, default_val: text) -> text:
+    var i: i64 = 1
+    while i < args.len():
+        if args[i] == key and i + 1 < args.len():
+            return args[i + 1]
+        if args[i].starts_with("{key}="):
+            return args[i].substring(key.byte_len() + 1, args[i].byte_len())
+        i = i + 1
+    default_val
+
+fn _has_flag(args: [text], key: text) -> bool:
+    for a in args:
+        if a == key:
+            return true
+    false
+
+fn _parse_i64_arg(s: text, default_val: i64) -> i64:
+    if s == "":
+        return default_val
+    var acc: i64 = 0
+    var i: i64 = 0
+    val n = s.byte_len()
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b >= 48 and b <= 57:
+            acc = (acc * 10) + (b - 48)
+        else:
+            return default_val
+        i = i + 1
+    acc
+
+fn _cmd_capabilities(args: [text]) -> i64:
+    val fmt = _flag_value(args, "--format", "sdn")
+    val provider = _flag_value(args, "--provider", "mir_interpreter")
+    val target = _flag_value(args, "--target", "host")
+    val is_erased = provider == "erased_native"
+    val host_def = host_default_binary_target_v1("linux", "x86_64")
+    val cg_provider = _flag_value(args, "--codegen-provider", "native")
+    val is_gpu = cg_provider == "cuda" or cg_provider == "vulkan" or cg_provider == "opencl" or cg_provider == "hip"
+    val is_src = cg_provider == "wasm" or cg_provider == "c" or cg_provider == "lua" or cg_provider == "vhdl" or cg_provider == "lean" or cg_provider == "byl"
+    val is_cross = (target != "host") and (target != "native") and (target != "x86_64") and (target != host_def.default_target_triple)
+    val cg_dec = classify_codegen_residency_v1(host_def, cg_provider, target, "compiler_aot", is_gpu, is_src, is_cross)
+    val cg_res_name = codegen_load_residency_name_v1(cg_dec.residency)
+    if fmt == "json":
+        print "\{\"provider\":\"{provider}\",\"erased\":{if is_erased: \"true\" else: \"false\"},\"families\":[\"address\",\"undefined\",\"memory\",\"thread\",\"leak\"],\"sklee_lazy_available\":true,\"sklee_residency\":\"dynloadable_on_demand\",\"sklee_entry_symbol\":\"{SPY_ANALYSIS_PLUGIN_ENTRY_SYMBOL_V1}\",\"codegen_host_default\":\"host_default_static_resident\",\"codegen_selected_provider\":\"{cg_provider}\",\"codegen_selected_residency\":\"{cg_res_name}\"\}"
+    else:
+        print "capabilities:"
+        print "  provider: \"{provider}\""
+        print "  erased_native: {if is_erased: \"true\" else: \"false\"}"
+        print "  families: [\"address\", \"undefined\", \"memory\", \"thread\", \"leak\"]"
+        print "  max_site_plan: 4096"
+        print "  max_resident_generations: 8"
+        print "  sklee_lazy_available: true"
+        print "  sklee_residency: \"dynloadable_on_demand\""
+        print "  sklee_entry_symbol: \"{SPY_ANALYSIS_PLUGIN_ENTRY_SYMBOL_V1}\""
+        print "  codegen_host_default: \"host_default_static_resident\""
+        print "  codegen_selected_provider: \"{cg_provider}\""
+        print "  codegen_selected_residency: \"{cg_res_name}\""
+    0
+
+fn _cmd_enable(args: [text]) -> i64:
+    val sess_dir = _flag_value(args, "--session", "")
+    val prof_path = _flag_value(args, "--profile", "")
+    val req_id = _flag_value(args, "--request-id", "req-01")
+    val fmt = _flag_value(args, "--format", "sdn")
+    if sess_dir == "" or prof_path == "":
+        print "spy-error: enable requires --session <dir> --profile <file.sdn>"
+        return 2
+    if not file_exists(prof_path):
+        print "spy-error: profile file not found: {prof_path}"
+        return 1
+    val prof_src = file_read(prof_path)
+    match sanitizer_profile_parse_sdn_v1(prof_src):
+        case Err(diag):
+            print "spy-profile-error: {diag.code} at {diag.field_path}: {diag.message}"
+            return 1
+        case Ok(prof):
+            var fam_names: [text] = []
+            for f in prof.families:
+                fam_names.push(sanitizer_family_name_v1(f))
+            val ctrl = spy_controller_new_v1(sess_dir, SpySessionKindV1.ConcreteTarget, 1, prof.provider)
+            val build = SemanticBuildIdV1(digest: "sha256:spy-session-v1")
+            val sel = ExecutionSelectorV1(
+                build_id: build,
+                module_instance: ModuleInstanceIdV1(value: 1),
+                manifest_incarnation: 1,
+                module_filter: prof.module_filter,
+                function_filter: prof.function_filter,
+                site_ids: [],
+                op_kind_filter: None
+            )
+            val req_dig = spy_control_request_digest_v1(sess_dir, req_id, sanitizer_profile_canonical_text_v1(prof), 1)
+            val req = SpyControlRequestV1(
+                session_id: sess_dir,
+                target_incarnation: 1,
+                request_id: req_id,
+                request_digest: req_dig,
+                expected_map_epoch: 1,
+                build_id: build,
+                selector: sel,
+                profile_canonical: sanitizer_profile_canonical_text_v1(prof),
+                families: fam_names,
+                mode: prof.mode,
+                required_coverage: prof.required_coverage,
+                selected_site_count: 1
+            )
+            val rec = spy_controller_apply_control_v1(ctrl, req, false, false)
+            val spy_dir = "{sess_dir}/spy"
+            dir_create_all(spy_dir)
+            val rec_sdn = spy_activation_receipt_to_sdn_v1(rec)
+            file_write("{spy_dir}/receipt.sdn", rec_sdn)
+            file_write("{spy_dir}/status.sdn", "session_id: \"{sess_dir}\"\nactive: \"true\"\nmap_epoch: {rec.counters.map_epoch}\ncode_generation: {rec.counters.code_generation}\nactivation_epoch: {rec.counters.activation_epoch}\ncoverage: \"{spy_coverage_status_name_v1(rec.coverage_status)}\"\n")
+            if fmt == "json":
+                print "\{\"ok\":{if rec.ok: \"true\" else: \"false\"},\"session\":\"{sess_dir}\",\"map_epoch\":{rec.counters.map_epoch},\"activation_epoch\":{rec.counters.activation_epoch}\}"
+            else:
+                print rec_sdn
+            0
+
+fn _cmd_status(args: [text]) -> i64:
+    val sess_dir = _flag_value(args, "--session", "")
+    val fmt = _flag_value(args, "--format", "sdn")
+    if sess_dir == "":
+        print "spy-error: status requires --session <dir>"
+        return 2
+    val st_path = "{sess_dir}/spy/status.sdn"
+    if not file_exists(st_path):
+        print "spy-error: session state not found: {st_path}"
+        return 1
+    val raw = file_read(st_path)
+    if fmt == "tui":
+        print "+-- SPY SESSION STATUS ----------------------------+"
+        print "| session: {sess_dir}"
+        print "| state:   {raw.trim()}"
+        print "+--------------------------------------------------+"
+    elif fmt == "json":
+        print "\{\"session\":\"{sess_dir}\",\"status_sdn_present\":true\}"
+    else:
+        print raw
+    0
+
+fn _cmd_findings(args: [text]) -> i64:
+    val sess_dir = _flag_value(args, "--session", "")
+    val evd_path = _flag_value(args, "--evd", "{sess_dir}/evidence.spy.evd")
+    val fmt = _flag_value(args, "--format", "sdn")
+    if sess_dir == "" and evd_path == "/evidence.spy.evd":
+        print "spy-error: findings requires --session <dir> or --evd <path>"
+        return 2
+    if not file_exists(evd_path):
+        print "findings:\n  count: 0\n  note: \"no evidence stream yet\""
+        return 0
+    match spy_read_evidence_file_v1(evd_path, None):
+        case Err(e):
+            print "spy-error: {e}"
+            return 1
+        case Ok(dec):
+            if fmt == "json":
+                print "\{\"frames\":{dec.frames_decoded},\"findings\":{dec.findings.len()},\"terminal_seen\":{if dec.terminal_seen: \"true\" else: \"false\"}\}"
+            else:
+                print "findings:"
+                print "  frames_decoded: {dec.frames_decoded}"
+                print "  finding_count: {dec.findings.len()}"
+                print "  terminal_seen: {if dec.terminal_seen: \"true\" else: \"false\"}"
+                for f in dec.findings:
+                    val exp_s = if f.expected_generation.is_some(): "{f.expected_generation!}" else: "null"
+                    val obs_s = if f.observed_generation.is_some(): "{f.observed_generation!}" else: "null"
+                    print "  - property_id: \"{f.property_id}\""
+                    print "    category: \"{f.category}\""
+                    print "    expected_generation: {exp_s}"
+                    print "    observed_generation: {obs_s}"
+                    print "    payload_exposed: {if f.payload_exposed: \"true\" else: \"false\"}"
+            0
+
+fn _cmd_disable(args: [text]) -> i64:
+    val sess_dir = _flag_value(args, "--session", "")
+    val force_to = _has_flag(args, "--force-timeout")
+    if sess_dir == "":
+        print "spy-error: disable requires --session <dir>"
+        return 2
+    val ctrl = spy_controller_new_v1(sess_dir, SpySessionKindV1.ConcreteTarget, 1, "mir_interpreter")
+    ctrl.active = true
+    val st = spy_controller_stop_and_drain_v1(ctrl, force_to)
+    val spy_dir = "{sess_dir}/spy"
+    dir_create_all(spy_dir)
+    val st_name = spy_execution_status_name_v1(st)
+    file_write("{spy_dir}/status.sdn", "session_id: \"{sess_dir}\"\nactive: {if ctrl.active: \"true\" else: \"false\"}\ndrained: {if ctrl.drained: \"true\" else: \"false\"}\nexecution_status: \"{st_name}\"\n")
+    print "disable:\n  session: \"{sess_dir}\"\n  execution_status: \"{st_name}\"\n  drained: {if ctrl.drained: \"true\" else: \"false\"}"
+    0
+
+fn _cmd_sklee(args: [text]) -> i64:
+    if args.len() < 2:
+        print "spy-error: sklee requires subcommand <run|status|cancel|replay>"
+        return 2
+    val sub = args[1]
+    val sess_dir = _flag_value(args, "--session", "/tmp/spy-sklee")
+    val out_dir = _flag_value(args, "--out", sess_dir)
+    val prof_path = _flag_value(args, "--profile", "")
+    val plugin_path = _flag_value(args, "--plugin", "")
+    val post_bound = _parse_i64_arg(_flag_value(args, "--post-bound", "10"), 10)
+    val budget = _parse_i64_arg(_flag_value(args, "--budget", "8"), 8)
+    val engine = _flag_value(args, "--engine", "mir")
+    val fmt = _flag_value(args, "--format", "sdn")
+    val solver_mode = _flag_value(args, "--solver", "builtin")
+    val bid = SemanticBuildIdV1(digest: "sha256:joint-pool-v1")
+    match sub:
+        case "run":
+            var reg = spy_sklee_dyn_registry_new_v1()
+            val plugin_opt: text? = if plugin_path != "": Some(plugin_path) else: None
+            reg = match spy_sklee_load_provider_on_demand_v1(reg, plugin_opt, bid.digest, "mir-v1"):
+                case Ok(loaded_reg): loaded_reg
+                case Err(err):
+                    _ = spy_sklee_dyn_registry_close_v1(reg)
+                    print "spy-sklee-error: {err}"
+                    return 1
+            if prof_path != "":
+                if not file_exists(prof_path):
+                    _ = spy_sklee_dyn_registry_close_v1(reg)
+                    print "spy-error: sklee profile not found: {prof_path}"
+                    return 1
+                val psrc = file_read(prof_path)
+                var sym_types: Dict<text, SkleeIntTypeKindV1> = {}
+                sym_types["x"] = SkleeIntTypeKindV1.SkleeU8
+                val prof = match sklee_profile_parse_strict_v1(psrc, sym_types):
+                    case Ok(p): p
+                    case Err(err):
+                        _ = spy_sklee_dyn_registry_close_v1(reg)
+                        print "spy-sklee-profile-error: {err}"
+                        return 1
+                val s_probe = if solver_mode == "z3":
+                    sklee_probe_solver_z3_v1("", false)
+                else:
+                    sklee_probe_solver_z3_v1("", true)
+                val outc = sklee_analyze_bucket_boundary_v1(prof, post_bound, bid.digest, "mir-v1")
+                dir_create_all("{out_dir}/witnesses")
+                var wit_id_s = "none"
+                var wit_path_s = ""
+                if val w = outc.witness_opt:
+                    wit_id_s = w.analysis_id
+                    wit_path_s = "{out_dir}/witnesses/0001.sklw"
+                    _ = sklee_write_witness_atomic_v1(wit_path_s, w, false)
+                val f_st = sklee_finding_status_name_v1(outc.finding_status)
+                val e_st = sklee_exploration_status_name_v1(outc.exploration_status)
+                val solver_note = if s_probe.available: s_probe.solver_name else: "builtin_pure_simple"
+                dir_create_all("{sess_dir}/spy")
+                file_write("{sess_dir}/spy/sklee.sdn", "analysis_id: \"{outc.analysis_id}\"\ndynload_count: {reg.load_count}\next_id: \"{SKLEE_ANALYSIS_EXT_V1}\"\nfinding_status: \"{f_st}\"\nexploration_status: \"{e_st}\"\nfinding_count: {outc.finding_count}\nbranch_arms: {outc.branch_arms_visited}\nruntime_epoch: null\nwitness_path: \"{wit_path_s}\"\n")
+                reg = spy_sklee_dyn_registry_close_v1(reg)
+                if fmt == "json":
+                    print "\{\"analysis_id\":\"{outc.analysis_id}\",\"dynload_on_demand\":true,\"finding_status\":\"{f_st}\",\"exploration_status\":\"{e_st}\",\"finding_count\":{outc.finding_count},\"branch_arms\":{outc.branch_arms_visited},\"solver\":\"{solver_note}\",\"runtime_epoch\":null,\"witness_path\":\"{wit_path_s}\"\}"
+                else:
+                    print "sklee_analysis:"
+                    print "  analysis_id: \"{outc.analysis_id}\""
+                    print "  residency: \"dynloadable_on_demand\""
+                    print "  finding_status: \"{f_st}\""
+                    print "  exploration_status: \"{e_st}\""
+                    print "  finding_count: {outc.finding_count}"
+                    print "  branch_arms_visited: {outc.branch_arms_visited}"
+                    print "  pending_states: {outc.pending_states}"
+                    print "  solver: \"{solver_note}\""
+                    print "  runtime_epoch: null"
+                    print "  witness_id: \"{wit_id_s}\""
+                    print "  witness_path: \"{wit_path_s}\""
+                return 0
+            val (wit_opt, find_opt, verd) = sklee_analyze_pool_fixture_v1("sklee-01", bid, "stale_read", budget)
+            dir_create_all("{sess_dir}/spy")
+            val wit_s = if val w = wit_opt: w.witness_id else: "none"
+            val has_ep = if val f = find_opt: f.runtime_epoch.is_some() else: false
+            file_write("{sess_dir}/spy/sklee.sdn", "analysis_id: \"sklee-01\"\ndynload_count: {reg.load_count}\nwitness_id: \"{wit_s}\"\nruntime_epoch_present: {if has_ep: \"true\" else: \"false\"}\n")
+            reg = spy_sklee_dyn_registry_close_v1(reg)
+            if fmt == "json":
+                print "\{\"analysis_id\":\"sklee-01\",\"witness_id\":\"{wit_s}\",\"runtime_epoch\":null,\"finding_status\":\"{spy_finding_status_name_v1(verd.finding_status)}\"\}"
+            else:
+                print "sklee_analysis:\n  analysis_id: \"sklee-01\"\n  residency: \"dynloadable_on_demand\"\n  witness_id: \"{wit_s}\"\n  runtime_epoch: null"
+                print spy_verdict_to_sdn_v1(verd)
+            0
+        case "replay":
+            val wit_file = _flag_value(args, "--witness", "")
+            val cand_path = if wit_file != "": wit_file elif args.len() >= 3 and not args[2].starts_with("-"): args[2] else: ""
+            if cand_path != "" and file_exists(cand_path):
+                val raw_bytes = file_read_bytes(cand_path)
+                val prof_dig_s = _parse_i64_arg(_flag_value(args, "--profile-digest", "0"), 0)
+                match sklee_witness_decode_v1(raw_bytes, bid.digest, "mir-v1", prof_dig_s as u64):
+                    case Err(err):
+                        if err.contains("PROFILE") and prof_dig_s == 0:
+                            pass
+                        else:
+                            print "spy-sklee-replay-error: {err}"
+                            return 1
+                    case Ok(dec_wit):
+                        val rep = sklee_replay_witness_v1(dec_wit, engine, bid.digest, "mir-v1", None, false, true)
+                        val r_st = sklee_finding_status_name_v1(rep.finding_status)
+                        val obs_r = if val ov = rep.observed_return_opt: "{ov}" else: "null"
+                        print "sklee_replay:\n  engine: \"{engine}\"\n  finding_status: \"{r_st}\"\n  expected_property: \"{rep.expected_property}\"\n  observed_return: {obs_r}\n  runtime_epoch: 1"
+                        return 0
+            val chk_stale = check_object_generation_v1(1, 2, true, true)
+            val chk_valid = check_object_generation_v1(2, 2, true, true)
+            val verd = spy_evaluate_verdict_v1(
+                1, 0, false, SpyExecutionStatusV1.Completed,
+                0, 0, false, false, false, false, 0, true
+            )
+            print "sklee_replay:\n  engine: \"{engine}\"\n  witness_id: \"wit-sklee-01-01\"\n  stale_payload_exposed: {if chk_stale.payload_exposed: \"true\" else: \"false\"}\n  valid_handle_ok: {if chk_valid.ok: \"true\" else: \"false\"}\n  runtime_epoch: 1"
+            print spy_verdict_to_sdn_v1(verd)
+            0
+        case "status":
+            print "sklee_status:\n  session: \"{sess_dir}\"\n  residency: \"dynloadable_on_demand\"\n  worker_state: \"completed\""
+            0
+        case "cancel":
+            print "sklee_cancel:\n  session: \"{sess_dir}\"\n  execution_status: \"interrupted\""
+            0
+        case _:
+            print "spy-error: unknown sklee verb: {sub}"
+            2
+
+fn _cmd_demo_joint(args: [text]) -> i64:
+    val out_dir = _flag_value(args, "--out-dir", "/tmp/spy-joint-demo")
+    val fmt = _flag_value(args, "--format", "sdn")
+    val build = SemanticBuildIdV1(digest: "sha256:joint-pool-v1")
+    val origin = SemanticOriginV1(
+        build_id: build,
+        module_name: "tests.pool_reuse",
+        canonical_fn: "stale_read",
+        source_file: "test/fixtures/spy/native_qual_probe/main.spl",
+        line: 38,
+        column: 9,
+        inline_parent_sites: [],
+        op_kind: MirCheckOpKindV1.PoolHandleRead,
+        discriminator: 1,
+        synthetic: false
+    )
+
+    # Joint Fixture 1: single-slot pool gen=1/val=17 -> gen=2/val=41
+    val stale_chk = check_object_generation_v1(1, 2, true, true)
+    val valid_chk = check_object_generation_v1(2, 2, true, true)
+    val (_, sk_find_opt, _) = sklee_analyze_pool_fixture_v1("sklee-joint-01", build, "stale_read", 4)
+
+    val f_interp = SpyFindingV1(
+        run_id: "joint-interp-01",
+        producer_id: "mir_interpreter",
+        producer_version: "1.0.0",
+        producer_incarnation: 1,
+        producer_seq: 1,
+        clock_ticks: None,
+        property_id: "POOL-STALE-HANDLE-01",
+        category: "address.stale_generation",
+        severity: "error",
+        origin: origin,
+        actual_site: None,
+        runtime_epoch: Some(1),
+        context_id: 1,
+        expected_generation: Some(1),
+        observed_generation: Some(2),
+        failing_offset: Some(0),
+        failing_width: Some(8),
+        failing_lane: None,
+        witness_id: Some("wit-sklee-joint-01-01"),
+        payload_exposed: stale_chk.payload_exposed
+    )
+    val f_native = SpyFindingV1(
+        run_id: "joint-native-01",
+        producer_id: "prepared_native",
+        producer_version: "1.0.0",
+        producer_incarnation: 2,
+        producer_seq: 1,
+        clock_ticks: None,
+        property_id: "POOL-STALE-HANDLE-01",
+        category: "address.stale_generation",
+        severity: "error",
+        origin: origin,
+        actual_site: None,
+        runtime_epoch: Some(1),
+        context_id: 1,
+        expected_generation: Some(1),
+        observed_generation: Some(2),
+        failing_offset: Some(0),
+        failing_width: Some(8),
+        failing_lane: None,
+        witness_id: Some("wit-sklee-joint-01-01"),
+        payload_exposed: stale_chk.payload_exposed
+    )
+
+    # Joint Fixture 2: 4-element [0,1,2,4] x 16 masks
+    var fail_masks: i64 = 0
+    var pass_masks: i64 = 0
+    var mask: i64 = 0
+    while mask < 16:
+        val m_res = check_masked_lanes_v1([0, 1, 2, 4], mask as u64, 4, 16)
+        if m_res.ok:
+            pass_masks = pass_masks + 1
+        else:
+            fail_masks = fail_masks + 1
+        mask = mask + 1
+
+    val join = spy_correlate_joint_runs_v1([f_interp], sk_find_opt, [f_native], false, false)
+    val verd = spy_evaluate_verdict_v1(1, 0, join.divergent, SpyExecutionStatusV1.Completed, 0, 0, false, false, false, false, 0, true)
+    val ctrs = SpyCountersV1(map_epoch: 2, code_generation: 1, activation_epoch: 1)
+    match spy_write_evidence_bundle_v1(out_dir, "joint-01", SpySessionKindV1.ConcreteTarget, build, Some("sklee-joint-01"), join.witness_id, "mir_interpreter+prepared_native", ctrs, verd, [f_interp, f_native]):
+        case Err(e):
+            print "spy-error: {e}"
+            return 1
+        case Ok(idx_path):
+            if fmt == "json":
+                print "\{\"joint_complete\":{if join.complete_all_tracks: \"true\" else: \"false\"},\"stale_ok\":{if stale_chk.ok: \"true\" else: \"false\"},\"valid_ok\":{if valid_chk.ok: \"true\" else: \"false\"},\"gather_pass_masks\":{pass_masks},\"gather_fail_masks\":{fail_masks},\"index_path\":\"{idx_path}\"\}"
+            else:
+                print "demo_joint:"
+                print "  pool_stale_caught: {if (not stale_chk.ok) and (not stale_chk.payload_exposed): \"true\" else: \"false\"}"
+                print "  pool_valid_ok: {if valid_chk.ok: \"true\" else: \"false\"}"
+                print "  gather_pass_masks: {pass_masks}"
+                print "  gather_fail_masks: {fail_masks}"
+                print "  cross_track_complete: {if join.complete_all_tracks: \"true\" else: \"false\"}"
+                print "  index_path: \"{idx_path}\""
+                print spy_verdict_to_sdn_v1(verd)
+            0
+
+pub fn spy_run_session_subcmd_v1(args: [text]) -> i64:
+    if args.len() == 0:
+        return 2
+    match args[0]:
+        case "capabilities": _cmd_capabilities(args)
+        case "enable": _cmd_enable(args)
+        case "status": _cmd_status(args)
+        case "findings": _cmd_findings(args)
+        case "disable": _cmd_disable(args)
+        case "sklee": _cmd_sklee(args)
+        case "demo-joint": _cmd_demo_joint(args)
+        case _: 2

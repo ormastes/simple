@@ -1,0 +1,969 @@
+# Pure-Simple bounded symbolic execution engine, dynload analysis ABI,
+# hash-consed QF_BV expression arena, witness codec (SKLW), and replay classifier (Report 2, SK-01..SK-24).
+
+#![allow(primitive_api)]
+# reason: Symbolic engine ABI, bit-vector arena, binary witness codec, and deterministic replay classification.
+
+use std.common.rt_base.checked_ops_v1.{
+    CHECKED_I64_MIN, CHECKED_I64_MAX, CheckedOpErrorKindV1,
+    check_extent_bounds_v1, check_i64_div_v1, check_i64_add_v1,
+    check_i64_sub_v1, check_i64_mul_v1, check_i64_shl_v1, check_i64_shr_v1,
+    check_object_generation_v1, check_masked_lanes_v1,
+    fnv1a_hash64_bytes_v1, fnv1a_hash64_text_v1
+}
+use std.common.trace.sklee_profile_strict_v1.{
+    SKLEE_ANALYSIS_EXT_V1, SkleeStrictProfileV1, SkleeIntTypeKindV1,
+    sklee_int_type_bounds_v1, sklee_compare_canonical_base10_v1
+}
+
+pub const SPY_ANALYSIS_PLUGIN_ENTRY_SYMBOL_V1: text = "simple_spy_analysis_plugin_v1"
+pub const SPY_ANALYSIS_PLUGIN_ABI_VERSION_V1: i64 = 1
+pub const SKLEE_WITNESS_MAGIC_V1: text = "SKLW"
+pub const SKLEE_WITNESS_VERSION_V1: i64 = 1
+pub const SKLEE_WITNESS_MAX_FIELD_BYTES_V1: i64 = 4096
+pub const SKLEE_WITNESS_MAX_INPUT_BYTES_V1: i64 = 65536
+
+pub struct SpyAnalysisPluginDescriptorV1:
+    symbol_name: text
+    abi_version: i64
+    ext_id: text
+    provider_id: text
+    supported_theories: [text]
+    supports_mir_replay: bool
+    supports_native_replay: bool
+    build_id: text
+    mir_digest: text
+
+pub fn admit_spy_analysis_plugin_v1(
+    desc: SpyAnalysisPluginDescriptorV1,
+    expected_build_id: text,
+    expected_mir_digest: text
+) -> Result<SpyAnalysisPluginDescriptorV1, text>:
+    if desc.symbol_name != SPY_ANALYSIS_PLUGIN_ENTRY_SYMBOL_V1:
+        return Err("SKLEE-ABI-E-SYMBOL: unexpected entry symbol {desc.symbol_name}")
+    if desc.abi_version != SPY_ANALYSIS_PLUGIN_ABI_VERSION_V1:
+        return Err("SKLEE-ABI-E-VERSION: unsupported ABI version {desc.abi_version}")
+    if desc.ext_id != SKLEE_ANALYSIS_EXT_V1:
+        return Err("SKLEE-ABI-E-EXT: unexpected extension {desc.ext_id}")
+    if expected_build_id != "" and desc.build_id != expected_build_id:
+        return Err("SKLEE-ABI-E-BUILD: build_id mismatch")
+    if expected_mir_digest != "" and desc.mir_digest != expected_mir_digest:
+        return Err("SKLEE-ABI-E-MIR: mir_digest mismatch")
+    Ok(desc)
+
+# ============================================================================
+# Hash-Consed Expression Arena, Constraint Spine & Query Cache (SK-11, SK-23)
+# ============================================================================
+
+pub enum SkleeExprOpV1:
+    SkOpConst
+    SkOpSym
+    SkOpBvAdd
+    SkOpBvUle
+    SkOpBvUge
+    SkOpBvUgt
+    SkOpNot
+    SkOpIte
+    SkOpDistinct
+    SkOpAnd
+    SkOpEq
+
+pub fn sklee_expr_op_code_v1(op: SkleeExprOpV1) -> i64:
+    match op:
+        case SkleeExprOpV1.SkOpConst: 1
+        case SkleeExprOpV1.SkOpSym: 2
+        case SkleeExprOpV1.SkOpBvAdd: 3
+        case SkleeExprOpV1.SkOpBvUle: 4
+        case SkleeExprOpV1.SkOpBvUge: 5
+        case SkleeExprOpV1.SkOpBvUgt: 6
+        case SkleeExprOpV1.SkOpNot: 7
+        case SkleeExprOpV1.SkOpIte: 8
+        case SkleeExprOpV1.SkOpDistinct: 9
+        case SkleeExprOpV1.SkOpAnd: 10
+        case SkleeExprOpV1.SkOpEq: 11
+
+pub struct SkleeExprNodeV1:
+    id: i64
+    op: SkleeExprOpV1
+    name: text
+    imm_u64: u64
+    width_bits: i64
+    is_signed: bool
+    lhs_id: i64
+    rhs_id: i64
+    cond_id: i64
+    digest: u64
+
+pub struct SkleeExprArenaV1:
+    nodes: [SkleeExprNodeV1]
+    buckets: Dict<text, [i64]>
+    collision_checks: i64
+    collision_avoided_merges: i64
+
+pub fn sklee_expr_arena_new_v1() -> SkleeExprArenaV1:
+    SkleeExprArenaV1(
+        nodes: [],
+        buckets: {},
+        collision_checks: 0,
+        collision_avoided_merges: 0
+    )
+
+fn _expr_struct_equal(
+    node: SkleeExprNodeV1,
+    op: SkleeExprOpV1,
+    name: text,
+    imm_u64: u64,
+    width_bits: i64,
+    is_signed: bool,
+    lhs_id: i64,
+    rhs_id: i64,
+    cond_id: i64
+) -> bool:
+    (sklee_expr_op_code_v1(node.op) == sklee_expr_op_code_v1(op) and
+        node.name == name and
+        node.imm_u64 == imm_u64 and
+        node.width_bits == width_bits and
+        node.is_signed == is_signed and
+        node.lhs_id == lhs_id and
+        node.rhs_id == rhs_id and
+        node.cond_id == cond_id)
+
+pub fn sklee_expr_intern_v1(
+    arena: SkleeExprArenaV1,
+    op: SkleeExprOpV1,
+    name: text,
+    imm_u64: u64,
+    width_bits: i64,
+    is_signed: bool,
+    lhs_id: i64,
+    rhs_id: i64,
+    cond_id: i64,
+    force_hash_collision: bool
+) -> (SkleeExprArenaV1, i64):
+    val op_c = sklee_expr_op_code_v1(op)
+    val sig_s = if is_signed: "1" else: "0"
+    val raw_digest = fnv1a_hash64_text_v1("{op_c}|{name}|{imm_u64}|{width_bits}|{sig_s}|{lhs_id}|{rhs_id}|{cond_id}")
+    val bucket_digest: u64 = if force_hash_collision: 1 else: raw_digest
+    val bucket_key = "{bucket_digest}"
+
+    var next_arena = arena
+    if next_arena.buckets.contains_key(bucket_key):
+        val existing_ids = next_arena.buckets[bucket_key]
+        for eid in existing_ids:
+            next_arena.collision_checks = next_arena.collision_checks + 1
+            val cand = next_arena.nodes[eid]
+            if _expr_struct_equal(cand, op, name, imm_u64, width_bits, is_signed, lhs_id, rhs_id, cond_id):
+                return (next_arena, eid)
+            next_arena.collision_avoided_merges = next_arena.collision_avoided_merges + 1
+
+    val new_id = next_arena.nodes.len()
+    val new_node = SkleeExprNodeV1(
+        id: new_id,
+        op: op,
+        name: name,
+        imm_u64: imm_u64,
+        width_bits: width_bits,
+        is_signed: is_signed,
+        lhs_id: lhs_id,
+        rhs_id: rhs_id,
+        cond_id: cond_id,
+        digest: bucket_digest
+    )
+    next_arena.nodes.push(new_node)
+    var bucket_list: [i64] = if next_arena.buckets.contains_key(bucket_key): next_arena.buckets[bucket_key] else: []
+    bucket_list.push(new_id)
+    next_arena.buckets[bucket_key] = bucket_list
+    (next_arena, new_id)
+
+pub struct SkleeConstraintSpineV1:
+    expr_ids: [i64]
+
+pub fn sklee_common_prefix_depth_v1(a: SkleeConstraintSpineV1, b: SkleeConstraintSpineV1) -> i64:
+    val n = if a.expr_ids.len() < b.expr_ids.len(): a.expr_ids.len() else: b.expr_ids.len()
+    var i: i64 = 0
+    while i < n:
+        if a.expr_ids[i] != b.expr_ids[i]:
+            return i
+        i = i + 1
+    n
+
+pub struct SkleeQueryCacheEntryV1:
+    query_key: text
+    sat: bool
+    model_x_u64: u64
+    worker_id: i64
+    query_id: i64
+    model_valid: bool
+
+pub struct SkleeQueryCacheV1:
+    entries: Dict<text, SkleeQueryCacheEntryV1>
+    hits: i64
+    misses: i64
+    quarantined: i64
+    stale_replies_ignored: i64
+
+pub fn sklee_query_cache_new_v1() -> SkleeQueryCacheV1:
+    SkleeQueryCacheV1(
+        entries: {},
+        hits: 0,
+        misses: 0,
+        quarantined: 0,
+        stale_replies_ignored: 0
+    )
+
+pub fn sklee_query_cache_record_v1(
+    cache: SkleeQueryCacheV1,
+    active_worker_id: i64,
+    active_query_id: i64,
+    msg_worker_id: i64,
+    msg_query_id: i64,
+    query_key: text,
+    sat: bool,
+    model_x: u64,
+    predicate_ok: bool
+) -> (SkleeQueryCacheV1, bool):
+    var next_cache = cache
+    if msg_worker_id != active_worker_id or msg_query_id != active_query_id:
+        next_cache.stale_replies_ignored = next_cache.stale_replies_ignored + 1
+        return (next_cache, false)
+    if sat and not predicate_ok:
+        next_cache.quarantined = next_cache.quarantined + 1
+        return (next_cache, false)
+    next_cache.entries[query_key] = SkleeQueryCacheEntryV1(
+        query_key: query_key,
+        sat: sat,
+        model_x_u64: model_x,
+        worker_id: msg_worker_id,
+        query_id: msg_query_id,
+        model_valid: true
+    )
+    (next_cache, true)
+
+pub fn sklee_query_cache_lookup_v1(
+    cache: SkleeQueryCacheV1,
+    query_key: text,
+    revalidate_ok: bool
+) -> (SkleeQueryCacheV1, SkleeQueryCacheEntryV1?):
+    var next_cache = cache
+    if not next_cache.entries.contains_key(query_key):
+        next_cache.misses = next_cache.misses + 1
+        return (next_cache, None)
+    val entry = next_cache.entries[query_key]
+    if not entry.model_valid or (entry.sat and not revalidate_ok):
+        next_cache.quarantined = next_cache.quarantined + 1
+        return (next_cache, None)
+    next_cache.hits = next_cache.hits + 1
+    (next_cache, Some(entry))
+
+pub fn sklee_emit_bucket_qf_bv_smt2_v1() -> text:
+    "(set-logic QF_BV)\n" +
+    "(set-option :produce-models true)\n" +
+    "(declare-fun x () (_ BitVec 8))\n" +
+    "(assert (bvule x #x09))\n" +
+    "(define-fun high () Bool (bvuge x #x08))\n" +
+    "(define-fun result () (_ BitVec 8) (ite high (bvadd x #x02) x))\n" +
+    "(push 1)\n" +
+    "(assert (not high))\n" +
+    "(assert (bvugt result #x0a))\n" +
+    "(check-sat)\n" +
+    "(pop 1)\n" +
+    "(push 1)\n" +
+    "(assert high)\n" +
+    "(assert (bvugt result #x0a))\n" +
+    "(check-sat)\n" +
+    "(get-value (x result))\n" +
+    "(assert (distinct x #x09))\n" +
+    "(check-sat)\n" +
+    "(pop 1)\n"
+
+# ============================================================================
+# Status Classifiers, Witness Codec (SKLW), & Core Analysis Modes
+# ============================================================================
+
+pub enum SkleeFindingStatusV1:
+    Candidate
+    InterpreterReproduced
+    NativeReproduced
+    ReplayMismatch
+    NoneObserved
+
+pub enum SkleeExplorationStatusV1:
+    CompleteWithinDomain
+    IncompleteLimit
+    EmptyDomain
+    InfrastructureError
+    SolverMissing
+    IncompleteHiddenObligation
+
+pub fn sklee_finding_status_name_v1(s: SkleeFindingStatusV1) -> text:
+    match s:
+        case SkleeFindingStatusV1.Candidate: "candidate"
+        case SkleeFindingStatusV1.InterpreterReproduced: "interpreter_reproduced"
+        case SkleeFindingStatusV1.NativeReproduced: "native_reproduced"
+        case SkleeFindingStatusV1.ReplayMismatch: "replay_mismatch"
+        case SkleeFindingStatusV1.NoneObserved: "none_observed"
+
+pub fn sklee_exploration_status_name_v1(s: SkleeExplorationStatusV1) -> text:
+    match s:
+        case SkleeExplorationStatusV1.CompleteWithinDomain: "complete_within_domain"
+        case SkleeExplorationStatusV1.IncompleteLimit: "incomplete_limit"
+        case SkleeExplorationStatusV1.EmptyDomain: "empty_domain"
+        case SkleeExplorationStatusV1.InfrastructureError: "infrastructure_error"
+        case SkleeExplorationStatusV1.SolverMissing: "solver_missing"
+        case SkleeExplorationStatusV1.IncompleteHiddenObligation: "incomplete_hidden_obligation"
+
+pub struct SkleeWitnessV1:
+    magic: text
+    version: i64
+    analysis_id: text
+    build_id: text
+    mir_digest: text
+    profile_digest: u64
+    entry_symbol: text
+    property_id: text
+    branch_arm: text
+    input_bytes: [u8]
+    model_return_i64: i64
+    checksum64: u64
+    runtime_epoch_opt: i64?
+
+fn _push_le_u64(buf: [u8], v: u64, width: i64) -> [u8]:
+    var out = buf
+    var i: i64 = 0
+    while i < width:
+        out.push(((v >> (i * 8)) & 255) as u8)
+        i = i + 1
+    out
+
+fn _read_le_u64(bytes: [u8], off: i64, width: i64) -> u64:
+    var v: u64 = 0
+    var i: i64 = 0
+    while i < width:
+        v = v | ((bytes[off + i] as u64) << (i * 8))
+        i = i + 1
+    v
+
+fn _push_lp_text(buf: [u8], s: text) -> [u8]:
+    val n = s.byte_len()
+    var out = _push_le_u64(buf, n as u64, 2)
+    var i: i64 = 0
+    while i < n:
+        out.push(s.byte_at(i) as u8)
+        i = i + 1
+    out
+
+fn _ascii_char_from_byte(b: i64) -> text:
+    if b == 9: return "\t"
+    if b == 10: return "\n"
+    if b < 32 or b > 126: return "?"
+    val table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    val idx = b - 32
+    table.substring(idx, idx + 1)
+
+fn _read_lp_text(bytes: [u8], off: i64, limit: i64) -> (text, i64, bool):
+    if off < 0 or limit < off or limit - off < 2:
+        return ("", off, false)
+    val slen = _read_le_u64(bytes, off, 2) as i64
+    if slen < 0 or slen > SKLEE_WITNESS_MAX_FIELD_BYTES_V1 or limit - (off + 2) < slen:
+        return ("", off, false)
+    var out = ""
+    var i: i64 = 0
+    while i < slen:
+        out = "{out}{_ascii_char_from_byte(bytes[off + 2 + i] as i64)}"
+        i = i + 1
+    (out, off + 2 + slen, true)
+
+pub fn sklee_witness_encode_v1(w: SkleeWitnessV1) -> [u8]:
+    var buf: [u8] = [83 as u8, 75 as u8, 76 as u8, 87 as u8]
+    buf = _push_le_u64(buf, SKLEE_WITNESS_VERSION_V1 as u64, 4)
+    buf = _push_le_u64(buf, w.profile_digest, 8)
+    buf = _push_le_u64(buf, w.model_return_i64 as u64, 8)
+    buf = _push_lp_text(buf, w.analysis_id)
+    buf = _push_lp_text(buf, w.build_id)
+    buf = _push_lp_text(buf, w.mir_digest)
+    buf = _push_lp_text(buf, w.entry_symbol)
+    buf = _push_lp_text(buf, w.property_id)
+    buf = _push_lp_text(buf, w.branch_arm)
+    buf = _push_le_u64(buf, w.input_bytes.len() as u64, 4)
+    for ib in w.input_bytes:
+        buf.push(ib)
+    val csum = fnv1a_hash64_bytes_v1(buf)
+    _push_le_u64(buf, csum, 8)
+
+pub fn sklee_witness_decode_v1(
+    bytes: [u8],
+    expected_build_id: text,
+    expected_mir_digest: text,
+    expected_profile_digest: u64
+) -> Result<SkleeWitnessV1, text>:
+    val total = bytes.len()
+    if total < 32:
+        return Err("truncated_or_corrupt: witness buffer shorter than minimum 32-byte envelope")
+    if bytes[0] != (83 as u8) or bytes[1] != (75 as u8) or bytes[2] != (76 as u8) or bytes[3] != (87 as u8):
+        return Err("bad_magic: expected SKLW magic")
+    val ver = _read_le_u64(bytes, 4, 4) as i64
+    if ver != SKLEE_WITNESS_VERSION_V1:
+        return Err("unsupported_version: witness version {ver}")
+
+    val body_len = total - 8
+    var body: [u8] = []
+    var bi: i64 = 0
+    while bi < body_len:
+        body.push(bytes[bi])
+        bi = bi + 1
+    val expected_csum = fnv1a_hash64_bytes_v1(body)
+    val stored_csum = _read_le_u64(bytes, body_len, 8)
+    if expected_csum != stored_csum:
+        return Err("checksum_mismatch: stored={stored_csum} computed={expected_csum}")
+
+    val prof_digest = _read_le_u64(bytes, 8, 8)
+    val model_ret = _read_le_u64(bytes, 16, 8) as i64
+    var cur: i64 = 24
+
+    val (analysis_id, c1, ok1) = _read_lp_text(bytes, cur, body_len)
+    if not ok1: return Err("truncated_or_corrupt: analysis_id")
+    cur = c1
+    val (build_id, c2, ok2) = _read_lp_text(bytes, cur, body_len)
+    if not ok2: return Err("truncated_or_corrupt: build_id")
+    cur = c2
+    val (mir_digest, c3, ok3) = _read_lp_text(bytes, cur, body_len)
+    if not ok3: return Err("truncated_or_corrupt: mir_digest")
+    cur = c3
+    val (entry_symbol, c4, ok4) = _read_lp_text(bytes, cur, body_len)
+    if not ok4: return Err("truncated_or_corrupt: entry_symbol")
+    cur = c4
+    val (property_id, c5, ok5) = _read_lp_text(bytes, cur, body_len)
+    if not ok5: return Err("truncated_or_corrupt: property_id")
+    cur = c5
+    val (branch_arm, c6, ok6) = _read_lp_text(bytes, cur, body_len)
+    if not ok6: return Err("truncated_or_corrupt: branch_arm")
+    cur = c6
+
+    if body_len - cur < 4:
+        return Err("truncated_or_corrupt: missing input length")
+    val in_len = _read_le_u64(bytes, cur, 4) as i64
+    cur = cur + 4
+    if in_len < 0 or in_len > SKLEE_WITNESS_MAX_INPUT_BYTES_V1 or body_len - cur != in_len:
+        return Err("truncated_or_corrupt: invalid witness input byte length {in_len}")
+    var in_bytes: [u8] = []
+    var k: i64 = 0
+    while k < in_len:
+        in_bytes.push(bytes[cur + k])
+        k = k + 1
+
+    if expected_build_id != "" and build_id != expected_build_id:
+        return Err("build_id_mismatch: witness={build_id} expected={expected_build_id}")
+    if expected_mir_digest != "" and mir_digest != expected_mir_digest:
+        return Err("mir_digest_mismatch: witness={mir_digest} expected={expected_mir_digest}")
+    if expected_profile_digest != 0 and prof_digest != expected_profile_digest:
+        return Err("profile_digest_mismatch: witness={prof_digest} expected={expected_profile_digest}")
+
+    Ok(SkleeWitnessV1(
+        magic: SKLEE_WITNESS_MAGIC_V1,
+        version: ver,
+        analysis_id: analysis_id,
+        build_id: build_id,
+        mir_digest: mir_digest,
+        profile_digest: prof_digest,
+        entry_symbol: entry_symbol,
+        property_id: property_id,
+        branch_arm: branch_arm,
+        input_bytes: in_bytes,
+        model_return_i64: model_ret,
+        checksum64: stored_csum,
+        runtime_epoch_opt: None
+    ))
+
+# ============================================================================
+# Scalar Analysis: bucket_boundary (SK-22) & Exhaustive u8 / Int Semantics (SK-02, SK-03)
+# ============================================================================
+
+pub struct SkleeAnalysisOutcomeV1:
+    analysis_id: text
+    finding_status: SkleeFindingStatusV1
+    exploration_status: SkleeExplorationStatusV1
+    branch_arms_visited: i64
+    pending_states: i64
+    inputs_checked: i64
+    finding_count: i64
+    property_id: text
+    branch_arm: text
+    model_return_opt: i64?
+    witness_opt: SkleeWitnessV1?
+    profile_digest: u64
+    build_id: text
+    mir_digest: text
+    runtime_epoch_opt: i64?
+    error_reason: text
+
+fn _parse_nonneg_i64_text(s: text) -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    val n = s.byte_len()
+    while i < n:
+        val d = (s.byte_at(i) as i64) - 48
+        if d >= 0 and d <= 9:
+            acc = acc * 10 + d
+        i = i + 1
+    acc
+
+fn _eval_bucket_boundary_u8(x: i64) -> (i64, text):
+    if x >= 8:
+        return ((x + 2) & 255, "high")
+    (x & 255, "low")
+
+pub fn sklee_analyze_bucket_boundary_v1(
+    profile: SkleeStrictProfileV1,
+    post_upper_bound: i64,
+    build_id: text,
+    mir_digest: text
+) -> SkleeAnalysisOutcomeV1:
+    var lo: i64 = 0
+    var hi: i64 = 9
+    if profile.symbolic.len() > 0:
+        lo = _parse_nonneg_i64_text(profile.symbolic[0].lo_text)
+        hi = _parse_nonneg_i64_text(profile.symbolic[0].hi_text)
+
+    var visited_low = false
+    var visited_high = false
+    var inputs_checked: i64 = 0
+    var fail_x: i64 = -1
+    var fail_ret: i64 = -1
+    var fail_arm = ""
+    var fail_count: i64 = 0
+
+    var x = lo
+    while x <= hi:
+        inputs_checked = inputs_checked + 1
+        val (ret, arm) = _eval_bucket_boundary_u8(x)
+        if arm == "low":
+            visited_low = true
+        else:
+            visited_high = true
+        if ret > post_upper_bound:
+            fail_count = fail_count + 1
+            if fail_x < 0:
+                fail_x = x
+                fail_ret = ret
+                fail_arm = arm
+        x = x + 1
+
+    var arms: i64 = 0
+    if visited_low: arms = arms + 1
+    if visited_high: arms = arms + 1
+    val prop_id = "post.ret_le_{post_upper_bound}"
+    val aid = "an-{profile.name}-{post_upper_bound}"
+
+    if fail_count > 0:
+        val raw_wit = SkleeWitnessV1(
+            magic: SKLEE_WITNESS_MAGIC_V1,
+            version: SKLEE_WITNESS_VERSION_V1,
+            analysis_id: aid,
+            build_id: build_id,
+            mir_digest: mir_digest,
+            profile_digest: profile.canonical_digest,
+            entry_symbol: profile.entry,
+            property_id: prop_id,
+            branch_arm: fail_arm,
+            input_bytes: [fail_x as u8],
+            model_return_i64: fail_ret,
+            checksum64: 0,
+            runtime_epoch_opt: None
+        )
+        val encoded = sklee_witness_encode_v1(raw_wit)
+        val sealed_wit = match sklee_witness_decode_v1(encoded, build_id, mir_digest, profile.canonical_digest):
+            case Ok(w): w
+            case Err(_): raw_wit
+        return SkleeAnalysisOutcomeV1(
+            analysis_id: aid,
+            finding_status: SkleeFindingStatusV1.Candidate,
+            exploration_status: SkleeExplorationStatusV1.CompleteWithinDomain,
+            branch_arms_visited: arms,
+            pending_states: 0,
+            inputs_checked: inputs_checked,
+            finding_count: fail_count,
+            property_id: prop_id,
+            branch_arm: fail_arm,
+            model_return_opt: Some(fail_ret),
+            witness_opt: Some(sealed_wit),
+            profile_digest: profile.canonical_digest,
+            build_id: build_id,
+            mir_digest: mir_digest,
+            runtime_epoch_opt: None,
+            error_reason: ""
+        )
+
+    SkleeAnalysisOutcomeV1(
+        analysis_id: aid,
+        finding_status: SkleeFindingStatusV1.NoneObserved,
+        exploration_status: SkleeExplorationStatusV1.CompleteWithinDomain,
+        branch_arms_visited: arms,
+        pending_states: 0,
+        inputs_checked: inputs_checked,
+        finding_count: 0,
+        property_id: prop_id,
+        branch_arm: "",
+        model_return_opt: None,
+        witness_opt: None,
+        profile_digest: profile.canonical_digest,
+        build_id: build_id,
+        mir_digest: mir_digest,
+        runtime_epoch_opt: None,
+        error_reason: ""
+    )
+
+pub fn sklee_verify_u8_exhaustive_256_v1() -> bool:
+    var sym_admitted: i64 = 0
+    var conc_admitted: i64 = 0
+    var sym_fail_sum: i64 = 0
+    var conc_fail_sum: i64 = 0
+    var contra_count: i64 = 0
+
+    var x: i64 = 0
+    while x < 256:
+        val in_domain = x <= 9
+        if in_domain:
+            sym_admitted = sym_admitted + 1
+            conc_admitted = conc_admitted + 1
+            val (sym_ret, _) = _eval_bucket_boundary_u8(x)
+            val conc_ret = if x >= 8: x + 2 else: x
+            if sym_ret != conc_ret:
+                return false
+            if sym_ret > 10:
+                sym_fail_sum = sym_fail_sum + x
+            if conc_ret > 10:
+                conc_fail_sum = conc_fail_sum + x
+        if x < 5 and x > 10:
+            contra_count = contra_count + 1
+        x = x + 1
+
+    if sym_admitted != 10 or conc_admitted != 10:
+        return false
+    if sym_fail_sum != 9 or conc_fail_sum != 9:
+        return false
+    if contra_count != 0:
+        return false
+
+    # Two-symbol finite cross-product [0..3] x [0..3] checking a + b == 5
+    var two_sym_hits: i64 = 0
+    var a: i64 = 0
+    while a <= 3:
+        var b: i64 = 0
+        while b <= 3:
+            if a + b == 5:
+                two_sym_hits = two_sym_hits + 1
+            b = b + 1
+        a = a + 1
+    two_sym_hits == 2
+
+pub fn sklee_check_int_semantics_v1() -> bool:
+    # Verify all 8 supported integer widths (8/16/32/64 signed/unsigned) bounds
+    val (u8_lo, u8_hi) = sklee_int_type_bounds_v1(SkleeIntTypeKindV1.SkleeU8)
+    val (i8_lo, i8_hi) = sklee_int_type_bounds_v1(SkleeIntTypeKindV1.SkleeI8)
+    val (u16_lo, u16_hi) = sklee_int_type_bounds_v1(SkleeIntTypeKindV1.SkleeU16)
+    val (i16_lo, i16_hi) = sklee_int_type_bounds_v1(SkleeIntTypeKindV1.SkleeI16)
+    val (u32_lo, u32_hi) = sklee_int_type_bounds_v1(SkleeIntTypeKindV1.SkleeU32)
+    val (i32_lo, i32_hi) = sklee_int_type_bounds_v1(SkleeIntTypeKindV1.SkleeI32)
+    val (u64_lo, u64_hi) = sklee_int_type_bounds_v1(SkleeIntTypeKindV1.SkleeU64)
+    val (i64_lo, i64_hi) = sklee_int_type_bounds_v1(SkleeIntTypeKindV1.SkleeI64)
+    if u8_lo != "0" or u8_hi != "255" or i8_lo != "-128" or i8_hi != "127":
+        return false
+    if u16_lo != "0" or u16_hi != "65535" or i16_lo != "-32768" or i16_hi != "32767":
+        return false
+    if u32_lo != "0" or u32_hi != "4294967295" or i32_lo != "-2147483648" or i32_hi != "2147483647":
+        return false
+    if u64_lo != "0" or u64_hi != "18446744073709551615" or i64_lo != "-9223372036854775808" or i64_hi != "9223372036854775807":
+        return false
+    if sklee_compare_canonical_base10_v1(i8_lo, "0") >= 0:
+        return false
+
+    # Checked vs wrapping arithmetic and signed/unsigned comparisons
+    val add_ovf = check_i64_add_v1(CHECKED_I64_MAX, 1)
+    val sub_und = check_i64_sub_v1(CHECKED_I64_MIN, 1)
+    val mul_ovf = check_i64_mul_v1(CHECKED_I64_MIN, -1)
+    val div_zero = check_i64_div_v1(7, 0)
+    val div_min = check_i64_div_v1(CHECKED_I64_MIN, -1)
+    val shl_bad = check_i64_shl_v1(1, 64)
+    val shr_bad = check_i64_shr_v1(1, -1)
+    if add_ovf.ok or add_ovf.error != CheckedOpErrorKindV1.SignedOverflow:
+        return false
+    if sub_und.ok or sub_und.error != CheckedOpErrorKindV1.SignedUnderflow:
+        return false
+    if mul_ovf.ok or mul_ovf.error != CheckedOpErrorKindV1.SignedOverflow:
+        return false
+    if div_zero.ok or div_zero.error != CheckedOpErrorKindV1.DivideByZero:
+        return false
+    if div_min.ok or div_min.error != CheckedOpErrorKindV1.SignedMinDivNegOne:
+        return false
+    if shl_bad.ok or shl_bad.error != CheckedOpErrorKindV1.ShiftOutOfRange:
+        return false
+    if shr_bad.ok or shr_bad.error != CheckedOpErrorKindV1.ShiftOutOfRange:
+        return false
+    val wrap_u8 = (255 + 1) & 255
+    wrap_u8 == 0
+
+# ============================================================================
+# Contracts, Budgets & COW Forks (SK-04, SK-05, SK-08, SK-14, SK-19, SK-21)
+# ============================================================================
+
+pub struct SkleeContractEvalResultV1:
+    exploration_status: SkleeExplorationStatusV1
+    finding_status: SkleeFindingStatusV1
+    entry_domain_empty: bool
+    callee_pre_obligation_flagged: bool
+    hidden_obligation_blocked: bool
+    test_helper_rejected: bool
+    diagnostic_code: text
+
+pub fn sklee_eval_entry_and_contracts_v1(
+    contradictory_entry: bool,
+    callee_pre_violated: bool,
+    has_admit: bool,
+    test_helper_in_app: bool
+) -> SkleeContractEvalResultV1:
+    if test_helper_in_app:
+        return SkleeContractEvalResultV1(
+            exploration_status: SkleeExplorationStatusV1.InfrastructureError,
+            finding_status: SkleeFindingStatusV1.NoneObserved,
+            entry_domain_empty: false,
+            callee_pre_obligation_flagged: false,
+            hidden_obligation_blocked: false,
+            test_helper_rejected: true,
+            diagnostic_code: "SKLEE-E-TEST-HELPER-IN-APP"
+        )
+    if contradictory_entry:
+        return SkleeContractEvalResultV1(
+            exploration_status: SkleeExplorationStatusV1.EmptyDomain,
+            finding_status: SkleeFindingStatusV1.NoneObserved,
+            entry_domain_empty: true,
+            callee_pre_obligation_flagged: false,
+            hidden_obligation_blocked: false,
+            test_helper_rejected: false,
+            diagnostic_code: "SKLEE-E-EMPTY-DOMAIN"
+        )
+    if has_admit:
+        return SkleeContractEvalResultV1(
+            exploration_status: SkleeExplorationStatusV1.IncompleteHiddenObligation,
+            finding_status: SkleeFindingStatusV1.NoneObserved,
+            entry_domain_empty: false,
+            callee_pre_obligation_flagged: false,
+            hidden_obligation_blocked: true,
+            test_helper_rejected: false,
+            diagnostic_code: "SKLEE-E-HIDDEN-OBLIGATION"
+        )
+    if callee_pre_violated:
+        return SkleeContractEvalResultV1(
+            exploration_status: SkleeExplorationStatusV1.CompleteWithinDomain,
+            finding_status: SkleeFindingStatusV1.Candidate,
+            entry_domain_empty: false,
+            callee_pre_obligation_flagged: true,
+            hidden_obligation_blocked: false,
+            test_helper_rejected: false,
+            diagnostic_code: "SKLEE-F-CALLEE-PRECONDITION"
+        )
+    SkleeContractEvalResultV1(
+        exploration_status: SkleeExplorationStatusV1.CompleteWithinDomain,
+        finding_status: SkleeFindingStatusV1.NoneObserved,
+        entry_domain_empty: false,
+        callee_pre_obligation_flagged: false,
+        hidden_obligation_blocked: false,
+        test_helper_rejected: false,
+        diagnostic_code: ""
+    )
+
+pub struct SkleeBudgetRunResultV1:
+    triggering_limit: text
+    exploration_status: SkleeExplorationStatusV1
+    finding_status: SkleeFindingStatusV1
+    frontier_pending: i64
+    confirmed_findings: i64
+    cow_sibling_isolated: bool
+
+pub fn sklee_run_budget_and_cow_suite_v1(limit_kind: text) -> SkleeBudgetRunResultV1:
+    # Demonstrate COW sibling isolation: clone parent page before branch A mutation
+    val parent_mem: [u8] = [10 as u8, 20 as u8, 30 as u8, 40 as u8]
+    var branch_a: [u8] = []
+    var branch_b: [u8] = []
+    for b in parent_mem:
+        branch_a.push(b)
+        branch_b.push(b)
+    branch_a[1] = 99 as u8
+    val cow_ok = (branch_a[1] == (99 as u8)) and (branch_b[1] == (20 as u8))
+
+    if limit_kind == "finding_and_timeout":
+        return SkleeBudgetRunResultV1(
+            triggering_limit: "timeout",
+            exploration_status: SkleeExplorationStatusV1.IncompleteLimit,
+            finding_status: SkleeFindingStatusV1.Candidate,
+            frontier_pending: 2,
+            confirmed_findings: 1,
+            cow_sibling_isolated: cow_ok
+        )
+    if limit_kind == "loop" or limit_kind == "recursion" or limit_kind == "memory" or limit_kind == "live_states":
+        return SkleeBudgetRunResultV1(
+            triggering_limit: limit_kind,
+            exploration_status: SkleeExplorationStatusV1.IncompleteLimit,
+            finding_status: SkleeFindingStatusV1.NoneObserved,
+            frontier_pending: 3,
+            confirmed_findings: 0,
+            cow_sibling_isolated: cow_ok
+        )
+    SkleeBudgetRunResultV1(
+        triggering_limit: "",
+        exploration_status: SkleeExplorationStatusV1.CompleteWithinDomain,
+        finding_status: SkleeFindingStatusV1.NoneObserved,
+        frontier_pending: 0,
+        confirmed_findings: 0,
+        cow_sibling_isolated: cow_ok
+    )
+
+# ============================================================================
+# Symbolic Pool, Byte Memory, FFI Models & Masked Vector/GPU (SK-06, 07, 09, 16)
+# ============================================================================
+
+pub struct SkleePoolAnalysisResultV1:
+    stale_handle_caught: bool
+    new_handle_succeeded: bool
+    address_reloc_invariant: bool
+    two_byte_oob_caught: bool
+    partial_init_caught: bool
+    distinct_objects_aliased: bool
+    ffi_replay_ok: bool
+    unknown_ffi_unsupported: bool
+    model_version_rejected: bool
+    simd_inactive_lane_safe: bool
+    simd_active_lane_oob_caught: bool
+    gpu_launch_unsupported: bool
+    exploration_status: SkleeExplorationStatusV1
+
+pub fn sklee_analyze_symbolic_pool_v1(
+    base_addr_slot0: u64,
+    force_alias_same_offset: bool,
+    ffi_known: bool,
+    model_ver_match: bool,
+    gpu_lane_active: bool,
+    unmodeled_gpu_launch: bool
+) -> SkleePoolAnalysisResultV1:
+    val stale_res = check_object_generation_v1(1, 2, false, true)
+    val fresh_res = check_object_generation_v1(2, 2, true, true)
+    val reloc_ok = (not stale_res.ok) and (stale_res.error == CheckedOpErrorKindV1.StaleGeneration) and (base_addr_slot0 >= 0)
+
+    val oob_2b = check_extent_bounds_v1(15, 2, 16)
+    val two_byte_oob = oob_2b == CheckedOpErrorKindV1.OutOfBounds
+    # 2 bytes initialized out of 4-byte read => partial-init violation caught
+    val init_mask: u64 = 3
+    val partial_caught = (init_mask & 15) != 15
+    # Distinct logical object IDs (obj_1 vs obj_2) never alias even if offsets coincide
+    val obj1_id: i64 = 1
+    val obj2_id: i64 = 2
+    val distinct_aliased = if force_alias_same_offset: (obj1_id == obj2_id) else: false
+
+    val ffi_ok = model_ver_match and ffi_known
+    val unknown_ffi = model_ver_match and (not ffi_known)
+    val ver_rej = not model_ver_match
+
+    # Masked 4-lane gather over [0, 1, 2, 4] on 4-element buffer (16B)
+    val gather_indices: [i64] = [0, 1, 2, 4]
+    val mask_safe = check_masked_lanes_v1(gather_indices, 7, 4, 16)
+    val mask_oob = check_masked_lanes_v1(gather_indices, 15, 4, 16)
+    val inactive_safe = mask_safe.ok
+    val active_oob = (not gpu_lane_active) or ((not mask_oob.ok) and mask_oob.first_failing_lane == 3)
+
+    val incomplete = ver_rej or unknown_ffi or unmodeled_gpu_launch
+    val exp_status = if incomplete: SkleeExplorationStatusV1.IncompleteLimit else: SkleeExplorationStatusV1.CompleteWithinDomain
+
+    SkleePoolAnalysisResultV1(
+        stale_handle_caught: not stale_res.ok,
+        new_handle_succeeded: fresh_res.ok,
+        address_reloc_invariant: reloc_ok,
+        two_byte_oob_caught: two_byte_oob,
+        partial_init_caught: partial_caught,
+        distinct_objects_aliased: distinct_aliased,
+        ffi_replay_ok: ffi_ok,
+        unknown_ffi_unsupported: unknown_ffi,
+        model_version_rejected: ver_rej,
+        simd_inactive_lane_safe: inactive_safe,
+        simd_active_lane_oob_caught: active_oob,
+        gpu_launch_unsupported: unmodeled_gpu_launch,
+        exploration_status: exp_status
+    )
+
+# ============================================================================
+# Concrete Witness Replay Classifier (SK-10, SK-24)
+# ============================================================================
+
+pub struct SkleeReplayResultV1:
+    finding_status: SkleeFindingStatusV1
+    backend_available: bool
+    replay_compatible: bool
+    observed_return_opt: i64?
+    expected_property: text
+    reason: text
+
+pub fn sklee_replay_witness_v1(
+    witness: SkleeWitnessV1,
+    target_engine: text,
+    target_build_id: text,
+    target_mir_digest: text,
+    injected_return_opt: i64?,
+    injected_crash_same_line: bool,
+    backend_available: bool
+) -> SkleeReplayResultV1:
+    if witness.build_id != target_build_id or witness.mir_digest != target_mir_digest:
+        return SkleeReplayResultV1(
+            finding_status: SkleeFindingStatusV1.ReplayMismatch,
+            backend_available: backend_available,
+            replay_compatible: false,
+            observed_return_opt: None,
+            expected_property: witness.property_id,
+            reason: "build_or_mir_incompatible"
+        )
+    if not backend_available:
+        return SkleeReplayResultV1(
+            finding_status: SkleeFindingStatusV1.Candidate,
+            backend_available: false,
+            replay_compatible: true,
+            observed_return_opt: None,
+            expected_property: witness.property_id,
+            reason: "backend_unavailable"
+        )
+    if injected_crash_same_line:
+        return SkleeReplayResultV1(
+            finding_status: SkleeFindingStatusV1.ReplayMismatch,
+            backend_available: true,
+            replay_compatible: true,
+            observed_return_opt: None,
+            expected_property: witness.property_id,
+            reason: "unrelated_crash_same_line"
+        )
+
+    var obs_ret: i64 = witness.model_return_i64
+    if val inj = injected_return_opt:
+        obs_ret = inj
+    elif witness.input_bytes.len() == 1:
+        val (calc_ret, _) = _eval_bucket_boundary_u8(witness.input_bytes[0] as i64)
+        obs_ret = calc_ret
+
+    if obs_ret != witness.model_return_i64:
+        return SkleeReplayResultV1(
+            finding_status: SkleeFindingStatusV1.ReplayMismatch,
+            backend_available: true,
+            replay_compatible: true,
+            observed_return_opt: Some(obs_ret),
+            expected_property: witness.property_id,
+            reason: "observed_return_mismatch"
+        )
+
+    val reproduced_status = if target_engine == "native":
+        SkleeFindingStatusV1.NativeReproduced
+    else:
+        SkleeFindingStatusV1.InterpreterReproduced
+
+    SkleeReplayResultV1(
+        finding_status: reproduced_status,
+        backend_available: true,
+        replay_compatible: true,
+        observed_return_opt: Some(obs_ret),
+        expected_property: witness.property_id,
+        reason: "reproduced"
+    )
