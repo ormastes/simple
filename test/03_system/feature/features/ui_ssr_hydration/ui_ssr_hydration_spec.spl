@@ -50,6 +50,7 @@ use std.spec.step
 use common.ui.html_ui.doc_ops.{html_parse_text, html_serialize, used_tags, list_elements, add_element}
 use common.ui.builder.{build_tree, button, panel, text_widget}
 use common.ui.state.{init_state}
+use common.ui.widget.{UIState, UIMode}
 use app.ui.render.html_widgets.{render_to_string}
 
 describe "UI SSR Hydration":
@@ -117,7 +118,7 @@ describe "UI SSR Hydration":
             expect(html).to_contain("&lt;Click &amp; Go&gt;")
             assert_equal(html.contains("<script>"), false)
 
-    context "when serializing initial state", skip:
+    context "when serializing initial state":
         """
         ### Scenario: Initial-State Serialization
 
@@ -126,10 +127,46 @@ describe "UI SSR Hydration":
 
         it "includes initial state in markup":
             # @req REQ-SSPEC-SYSTEM
-            step("includes initial state in markup")
-            # evidence(protocol_json): asserted result fields below are the complete typed oracle
-            # TODO: Implement SSR
-            pass
+            step("Render a command-mode component and inspect its versioned state element")
+            val component = UIState(
+                tree: build_tree(panel("ssr-root", "Server rendered", [
+                    button("ssr-action", "Click me", "increment")
+                ])),
+                mode: UIMode.Command,
+                focused_id: "ssr-action",
+                command_buffer: "save"
+            )
+            val html = render_to_string(component)
+            expect(html).to_contain("<button type=\"button\" class=\"widget-button focused\" id=\"ssr-action\" data-action=\"increment\">Click me</button>")
+            expect(html).to_end_with("<div id=\"simple-ui-initial-state\" data-version=\"1\" data-mode=\"COMMAND\" data-focused-id=\"ssr-action\" data-command-buffer=\"save\" hidden></div>")
+
+        it "escapes quotes and markup in initial state attributes":
+            # @req REQ-SSPEC-SYSTEM
+            step("Serialize attribute- and script-shaped state values")
+            val component = UIState(
+                tree: build_tree(panel("ssr-escape", "", [])),
+                mode: UIMode.Normal,
+                focused_id: "focus\" onmouseover=\"alert('x')",
+                command_buffer: "</script><script>alert(\"owned\")</script>&\"'"
+            )
+            val html = render_to_string(component)
+            expect(html).to_end_with("<div id=\"simple-ui-initial-state\" data-version=\"1\" data-mode=\"NORMAL\" data-focused-id=\"focus&quot; onmouseover=&quot;alert(&#39;x&#39;)\" data-command-buffer=\"&lt;/script&gt;&lt;script&gt;alert(&quot;owned&quot;)&lt;/script&gt;&amp;&quot;&#39;\" hidden></div>")
+            assert_equal(html.contains("<script>"), false)
+            assert_equal(html.contains(" onmouseover=\"alert("), false)
+
+        it "preserves Unicode in initial state attributes":
+            # @req REQ-SSPEC-SYSTEM
+            step("Serialize Unicode focus and command text with quoted content")
+            val component = UIState(
+                tree: build_tree(panel("ssr-unicode", "", [])),
+                mode: UIMode.Insert,
+                focused_id: "命令-🚀",
+                command_buffer: "검색 \"café\" 日本語"
+            )
+            val html = render_to_string(component)
+            expect(html).to_contain("data-mode=\"INSERT\"")
+            expect(html).to_contain("data-focused-id=\"命令-🚀\"")
+            expect(html).to_contain("data-command-buffer=\"검색 &quot;café&quot; 日本語\"")
 
     context "when hydrating on client", skip:
         """

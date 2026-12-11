@@ -2,9 +2,9 @@
 
 - **Date:** found 2026-10-10. Filed as its own record 2026-11-22, because until
   then it was tracked only inside `cuda_optimizer_surface_owner_2026_10_10.md`.
-- **Status:** open, reproducibility untested. A current producer has not reached
-  this point: the 2026-11-22 runs stopped earlier, from OOM at MIR 200/514 under
-  8G and from SIGSEGV at HIR 82/514 under 20G.
+- **Status:** RESOLVED-DISAPPEARED 2026-12-11. A pure-Simple producer completed
+  MIR 498/498 and codegen 447/447 with no SIGSEGV (see the last section).
+  Earlier status: open, reproducibility untested.
 - **Severity:** P2. Blocks a native object for `src/plugins/backend_cuda/cuda_backend.spl`.
 
 ## Original evidence (2026-10-10, recorded in cuda_optimizer_surface_owner_2026_10_10.md)
@@ -66,3 +66,42 @@ Both runs were capped with `MemoryMax=12G` and run serially.
 - **Status:** stays open. The MIR-entry SIGSEGV did not reproduce on either
   producer. Closing still needs a completed pure-Simple build artifact, which
   needs more than 40 min or a faster MIR.
+
+## 2026-12-11 sub4-p2-deep: RESOLVED-DISAPPEARED
+
+- **Producer:** the pure-Simple stage2-admitted binary
+  `/home/yoon/dev/simple-stage2-unblock/build/s2tip/stage3/aarch64-unknown-linux-gnu/stage2-admitted/simple`
+  (132965360 B, mtime 2026-12-11 09:36, sha256 `b7e200439cbbe154…`).
+  Source: worktree `fd1e1692036` (release/1.0.0).
+- **Recipe:** the same as the 2026-12-11 pure-Simple leg above (`--threads 4`),
+  with `SIMPLE_PARSE_SHARDING=0 SIMPLE_BOOTSTRAP=1 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_SCV_INVENTORY_COLD_INIT=1`
+  and a fresh `SIMPLE_CACHE_SCOPE`. The run was capped at `MemoryMax=12G` with a 7200 s timeout.
+  - Other runs from this lane overlapped the HIR phase:
+    - one stage2 Vulkan probe (about 5 min, 2.4 GB);
+    - three stage2 diagnostic runs of about 7 s each;
+    - one seed interpret control.
+- **Result:**
+
+  | Phase | Result |
+  |---|---|
+  | HIR | 498/498 |
+  | MIR | 498/498 succeeded, `failed=0`, done at 3297 s |
+  | LLVM codegen | 447/447 objects |
+
+  - Wall time 1:18:15; max RSS 10.6 GB.
+  - The finished log was grepped for SIGSEGV, Segmentation, signal 11, exit
+    code 139 or 117, and Killed. There were **0 matches**. Every non-zero exit
+    in the log is the code-1 link failure.
+  - Caveat: the worker-stderr replay had about 1.19 MB truncated from its middle.
+- **Exit 1 is at link only:** `ld.lld: error: undefined symbol: __simple_main`.
+  `cuda_backend.spl` defines no `main`; that much is verified. The link failure
+  comes from the entry's shape, not from the MIR crash.
+- **Parity gap, not a bug:** the Rust leg silently adds a stub when `main` is
+  missing, while the pure-Simple leg fails the link on `__simple_main`. The
+  pure-Simple behaviour is the correct one.
+- **Why resolved-disappeared, with no reproducer or prevention spec:** the
+  crash no longer occurs on the Rust seed (2026-12-08, 2026-12-11) or on the
+  pure-Simple producer (this run). The only trigger ever observed is a
+  498-module closure MIR lowering, which takes about 55 min. A spec cannot
+  run that, and a smaller closure has never crashed. The original root cause
+  was never identified.

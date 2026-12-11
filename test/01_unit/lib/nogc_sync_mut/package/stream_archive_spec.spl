@@ -11,13 +11,21 @@ use std.spec.{describe, it, expect, step}
 use std.io_runtime.{dir_remove_all}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write_bytes_durable, secure_temp_dir}
 use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.archive.ustar.{UstarEntryHeader, ustar_encode_header, ustar_encode_pax_header}
+use std.common.archive.ustar_stream.{UstarStreamReader, UstarStreamEvent}
 use std.nogc_sync_mut.package.stream_archive.{
+    ArchiveCodec,
     StreamPackageMember,
+    encode_pax_record,
     encode_ustar_streaming,
     decode_ustar_streaming,
+    decode_ustar_with_pax_streaming,
     encode_targz_streaming,
     decode_targz_streaming,
-    read_file_exact_streaming
+    encode_archive_codec_streaming,
+    decode_archive_codec_streaming,
+    read_file_exact_streaming,
+    read_file_range_exact_streaming
 }
 use app.package.registry.signing.{hex_to_bytes, bytes_to_hex, sha256_hex_digest, verify_sha256_digest}
 
@@ -119,4 +127,127 @@ describe "Exact Binary Streaming and Archive Compatibility (#786)":
         expect(raw_bytes.len()).to_equal(3)
         expect(bytes_to_hex(raw_bytes)).to_equal("0a1bff")
 
+        # Positional pread streaming: exact slice, out-of-range EOF refusal, digest check
+        val slice_exp = _ascii_bytes("streaming-payload")
+        val slice_res = read_file_range_exact_streaming(fpath, 9u64, 17, 5, 4096, sha256_u8_hex(slice_exp))
+        expect(slice_res.is_ok()).to_equal(true)
+        expect(slice_res.unwrap()).to_equal(slice_exp)
+        expect(read_file_range_exact_streaming(fpath, 30u64, 64, 5, 4096, "").is_err()).to_equal(true)
+        expect(read_file_range_exact_streaming(fpath, 9u64, 17, 5, 4096, "0000000000000000000000000000000000000000000000000000000000000000").is_err()).to_equal(true)
+
         dir_remove_all(parent)
+
+    it "streams POSIX global PAX ('g') + local PAX ('x') overrides across short reads while preserving strict default":
+        step("encodes global PAX ('g') + local PAX ('x') + two regular members and verifies precedence")
+        var g_payload: [u8] = []
+        for b in encode_pax_record("uname", "builder").unwrap(): g_payload.push(b)
+        for b in encode_pax_record("mtime", "1733900000.5").unwrap(): g_payload.push(b)
+        val g_hdr = ustar_encode_pax_header(true, "GlobalPax", g_payload.len() as i64).unwrap()
+
+        val l_payload = encode_pax_record("path", "lib/overridden.spl").unwrap()
+        val l_hdr = ustar_encode_pax_header(false, "LocalPax", l_payload.len() as i64).unwrap()
+
+        val m1_data = _ascii_bytes("fn first(): 1\n")
+        val m1_hdr = ustar_encode_header(UstarEntryHeader(path: "placeholder1", mode: 420, size: m1_data.len() as i64)).unwrap()
+        val m2_data = _ascii_bytes("fn second(): 2\n")
+        val m2_hdr = ustar_encode_header(UstarEntryHeader(path: "lib/second.spl", mode: 420, size: m2_data.len() as i64)).unwrap()
+
+        var wire: [u8] = []
+        for b in g_hdr: wire.push(b)
+        for b in g_payload: wire.push(b)
+        val g_pad = (512 - (g_payload.len() % 512)) % 512
+        var pi = 0
+        while pi < g_pad:
+            wire.push(0u8)
+            pi = pi + 1
+
+        for b in l_hdr: wire.push(b)
+        for b in l_payload: wire.push(b)
+        val l_pad = (512 - (l_payload.len() % 512)) % 512
+        pi = 0
+        while pi < l_pad:
+            wire.push(0u8)
+            pi = pi + 1
+
+        for b in m1_hdr: wire.push(b)
+        for b in m1_data: wire.push(b)
+        val m1_pad = (512 - (m1_data.len() % 512)) % 512
+        pi = 0
+        while pi < m1_pad:
+            wire.push(0u8)
+            pi = pi + 1
+
+        for b in m2_hdr: wire.push(b)
+        for b in m2_data: wire.push(b)
+        val m2_pad = (512 - (m2_data.len() % 512)) % 512
+        pi = 0
+        while pi < m2_pad:
+            wire.push(0u8)
+            pi = pi + 1
+
+        pi = 0
+        while pi < 1024:
+            wire.push(0u8)
+            pi = pi + 1
+
+        # Strict canonical reader and local-only PAX reader must refuse global 'g' header
+        expect(decode_ustar_streaming(wire, 13, 65536, 16, 4096, "").is_err()).to_equal(true)
+        expect(decode_ustar_with_pax_streaming(wire, 13, 65536, 16, 4096, 512, false, false).is_err()).to_equal(true)
+
+        # Global PAX profile decodes both members across 7-byte short reads, applying 'x' only to member 1
+        val dec = decode_ustar_with_pax_streaming(wire, 7, 65536, 16, 4096, 512, false, true).unwrap()
+        expect(dec.len()).to_equal(2)
+        expect(dec[0].path).to_equal("lib/overridden.spl")
+        expect(dec[0].data).to_equal(m1_data)
+        expect(dec[1].path).to_equal("lib/second.spl")
+        expect(dec[1].data).to_equal(m2_data)
+
+        # Verify global PAX defaults persisted across member 2 via UstarStreamReader directly
+        var direct = UstarStreamReader.create_with_pax_profile(65536, 16, 4096, 256, 512, false, true).unwrap()
+        var pos = 0
+        while pos < wire.len():
+            val end = if pos + 256 < wire.len(): pos + 256 else: wire.len()
+            var chunk: [u8] = []
+            var k = pos
+            while k < end:
+                chunk.push(wire[k])
+                k = k + 1
+            direct.feed(chunk).unwrap()
+            pos = end
+        direct.finish().unwrap()
+        expect(direct.last_member_pax.is_some()).to_equal(true)
+        expect(direct.last_member_pax.unwrap().uname.unwrap()).to_equal("builder")
+        expect(direct.last_member_pax.unwrap().mtime.unwrap()).to_equal("1733900000.5")
+
+    it "roundtrips extra archive codecs (ZlibDeflate and Lz4Frame) and rejects corruption or over-budget expansion":
+        step("encodes and decodes package archives via RFC 1950 zlib and LZ4 frame codecs")
+        val members = [
+            StreamPackageMember(path: "pkg.sdn", mode: 420, data: _ascii_bytes("name: extra_codecs\nversion: 1.0.0\n")),
+            StreamPackageMember(path: "src/lib.spl", mode: 420, data: _ascii_bytes("pub fn repeat(): \"aaaaabbbbbcccccdddddaaaaabbbbb\"\n"))
+        ]
+
+        # ZlibDeflate roundtrip + Adler-32 tamper + over-budget refusal
+        val z_enc = encode_archive_codec_streaming(members, ArchiveCodec.ZlibDeflate, 65536, 128).unwrap()
+        val z_dec = decode_archive_codec_streaming(z_enc.archive_bytes, ArchiveCodec.ZlibDeflate, 19, 65536, 16, 8192, z_enc.archive_sha256, false).unwrap()
+        expect(z_dec.len()).to_equal(2)
+        expect(z_dec[1].data).to_equal(members[1].data)
+
+        var bad_z: [u8] = []
+        for b in z_enc.archive_bytes: bad_z.push(b)
+        val z_tail = bad_z.len() - 1
+        bad_z[z_tail] = bad_z[z_tail] ^ 255u8
+        expect(decode_archive_codec_streaming(bad_z, ArchiveCodec.ZlibDeflate, 19, 65536, 16, 8192, "", false).is_err()).to_equal(true)
+        expect(decode_archive_codec_streaming(z_enc.archive_bytes, ArchiveCodec.ZlibDeflate, 19, 512, 16, 512, "", false).is_err()).to_equal(true)
+
+        # Lz4Frame roundtrip + magic corruption + digest mismatch refusal
+        val l_enc = encode_archive_codec_streaming(members, ArchiveCodec.Lz4Frame, 65536, 128).unwrap()
+        val l_dec = decode_archive_codec_streaming(l_enc.archive_bytes, ArchiveCodec.Lz4Frame, 23, 65536, 16, 8192, l_enc.archive_sha256, false).unwrap()
+        expect(l_dec.len()).to_equal(2)
+        expect(l_dec[0].path).to_equal("pkg.sdn")
+        expect(l_dec[1].data).to_equal(members[1].data)
+
+        var bad_l: [u8] = []
+        for b in l_enc.archive_bytes: bad_l.push(b)
+        bad_l[0] = bad_l[0] ^ 255u8
+        expect(decode_archive_codec_streaming(bad_l, ArchiveCodec.Lz4Frame, 23, 65536, 16, 8192, "", false).is_err()).to_equal(true)
+        expect(decode_archive_codec_streaming(l_enc.archive_bytes, ArchiveCodec.Lz4Frame, 23, 65536, 16, 8192, "0000000000000000000000000000000000000000000000000000000000000000", false).is_err()).to_equal(true)

@@ -43,3 +43,34 @@ This differs from `struct_eq_is_pointer_identity_on_native_2026-09-25.md`, where
 `test/01_unit/compiler/mir/loop_resource_account_v1_spec.spl` has 4 of 7 examples
 failing on the JIT (`expect(account.snapshot()).to_equal(observed)`), while the
 interpreter passes 7 of 7.
+
+## Root-cause evidence 2026-12-11 (release/1.0.0 @ ba39f22f819, Linux x86-64, seed built from this commit)
+
+Still reproduces on current HEAD. Minimal divergence (no spec lib needed):
+
+```simple
+struct P:
+    x: i64
+    y: i64
+
+fn mk() -> P:
+    P(x: 1, y: 2)
+
+pub fn main():
+    val a = mk()
+    val b = mk()
+    val va: any = a
+    val vb: any = b
+    print "anyeq={va == vb}"
+```
+
+- interpreter: `anyeq=true`
+- cranelift-jit (`SIMPLE_JIT_SPEC_ENTRY=1 SIMPLE_EXECUTION_MODE=jit ... run`): `anyeq=false`
+
+Mechanism (source-confirmed):
+1. JIT lowers struct construction to `rt_struct_alloc_typed` (codegen/instr/closures_structs.rs:1065,1197), which returns a RAW untagged `*mut u8` (src/runtime/struct_alloc_registry_impl.h: "Struct field accesses are emitted as direct native loads/stores"; allocations live in a side registry, not the tagged heap).
+2. Erasing a struct value to `any` is a no-op (`wrap_value`, codegen/instr/methods.rs:75 — the fall-through arm returns `val` unchanged), so the `any` slot holds an untagged pointer.
+3. Untyped `==` on JIT routes to `rt_native_eq` (codegen/instr/core.rs:600), which only defers to `value_eq` when a tag-heap bit is present; an untagged struct pointer falls to the `0` arm. Interpreter erasure boxes the struct as a registered heap Object, so its dynamic eq succeeds — hence the lane divergence.
+4. String interpolation of an `any` holding an untagged struct pointer likewise renders garbage (the blank/address operands in the failure message).
+
+Fix shape (compiler/JIT lane, NOT landed here): when a struct-typed vreg is erased to `any` on the JIT/native lane, box it as a registered heap Object (or teach rt_native_eq/value rendering about the struct registry). Both touch the JIT value ABI (`rt_struct_type_id`/`rt_struct_check_type` depend on the raw encoding) and need the full JIT regression suite; out of scope for a testing-lane change, so this record stays open with the analysis above as the fix blueprint.

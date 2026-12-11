@@ -290,3 +290,22 @@ stale-wrapper fallback.
 - `scripts/check/check-cross-language-perf.shs` still sources `scripts/check/lib/require-self-hosted.shs` (lines 79, 1572) and rejects Rust bootstrap seeds; `bin/release/` is absent in this worktree (`bin/simple` is seed `f43f68c218ef3d9203de21d1ddaab6efd4a8e953`).
 
 Shard `doc/08_tracking/bug/db/docker_cross_language_profile_native_link_2026-06-08.sdn` created (`status = open`, `updated_at = 2026-11-29`).
+
+## 2026-12-11 ss6-p3-triage — CLOSED-OBSOLETE
+
+Confirms the 2026-11-11 STALE verdict against release/1.0.0 `cd557fffd2f`:
+
+- The `__tls_get_addr` DSO-missing failure was a link-order defect. It is fixed in
+  `src/compiler_rust/compiler/src/linker/native.rs:400-414`
+  (`ordered_libraries_for_static_runtime`, :868) and pinned by
+  `test_static_simple_runtime_precedes_system_libraries` (:1203): cargo test -p simple-compiler --lib test_static_simple_runtime_precedes_system_libraries on this Windows host: test result ok, 1 passed, 0 failed.
+- The single checked-in `bin/release/simple` wrapper this row probed is gone
+  (companion record closed 2026-09-13), and
+  `scripts/check/check-cross-language-perf.shs:90` sources `require-self-hosted.shs`,
+  so stale-wrapper or seed fallback is refused by construction.
+- The 2026-11-29 and 2026-12-08 keep-open rows were blocked only on host Docker
+  access, not on a surviving defect.
+
+Re-open grant unchanged: the addendum's `PROFILE_DOCKER_ISOLATION=1` rerun on a
+Linux + Docker host with an admitted self-hosted binary; any `__tls_get_addr` link
+failure reopens this row.

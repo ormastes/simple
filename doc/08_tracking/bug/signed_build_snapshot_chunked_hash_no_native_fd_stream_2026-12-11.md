@@ -1,0 +1,35 @@
+# Signed-build snapshot: chunked Simple SHA-256 through the retained handle is ~800x slower than native
+
+- **Severity:** P3 (perf; non-Linux snapshot reuse is disabled above 1 MiB
+  until fixed)
+- **Found:** 2026-12-11, lane sub4-remaining follow-up (`945ff79f560`)
+- **Code:** `src/app/build/signed_build_artifact_snapshot.spl`
+  (`_snapshot_digest_chunks_v1`, `signed_build_snapshot_feed_stream_v1`)
+- **Status:** open
+
+## Measurement (seed `bin/local/simple`, sha256 prefix `c51f041049ac5486`, aarch64 Linux)
+
+| path | 4 MiB | 256 MiB |
+|---|---|---|
+| native `file_hash_sha256(path)` (old) | 1.11 s, 133 MB RSS | 2.89 s, 384 MB |
+| 64 KiB `retained_file_read_exact_at` + `Sha256StreamV1` | >868 s (killed) | not run |
+| native hash of `/proc/self/fd/<retained fd>` (Linux fix) | — | 1.94 s, 386 MB |
+
+The cost is the pure-Simple SHA-256 stream plus per-byte `volatile_read_u8`
+copies in `retained_file_read_at`, executed in the interpreter.
+
+## Impact
+
+- The Linux facade digest uses the `/proc/self/fd` native path and is fast.
+- On non-Linux hosts the facade refuses artifacts above 1 MiB
+  (`snapshot-hash-unavailable`, so the caller does FULL_BUILD) instead of
+  hashing for hours.
+- `signed_build_snapshot_feed_stream_v1` (the stream producer) is the same
+  chunked path on every host, so it has the same cost.
+
+## Fix direction
+
+There is no native streaming hash over a file descriptor. Add one, for example
+`rt_fd_sha256_hex(fd, offset, length)` in the C runtime and the Rust seed, or
+a native `Sha256StreamV1.update` over a bulk descriptor read. Then route
+both functions through it, and lift the 1 MiB non-Linux cap.

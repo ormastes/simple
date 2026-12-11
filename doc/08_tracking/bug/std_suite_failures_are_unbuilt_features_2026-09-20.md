@@ -103,3 +103,21 @@ Re-verified on Linux (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter --n
 - Passing (`--mode=interpreter`): `mock_framework_spec.spl` (8/8), `mock_phase5_spec.spl` (28/28), `mock_phase6_spec.spl` (59/59), `mock_simple_spec.spl` (1/1), `spipe_before_all_after_all_spec.spl` (3/3), `spipe_alias_before_after_all_export_spec.spl` (3/3), `feature_validation/codegen_spec.spl` (33/33), `parser/treesitter_facade_compat_spec.spl` (8/8), `no_paren_test.spl` (3/3).
 - Still failing: `test/01_unit/std/perf_optimization_spec.spl` 51/54 PASS, 3 FAIL (`reports done immediately for PureStd` race + 2 `rt_thread_spawn_isolated2` not found in interpreter).
 - Reopened `open` (no threading fix in source; stale `p3sweep-20261127` claim released).
+
+## 2026-12-11 ss6-p3-triage (release/1.0.0 `cd557fffd2f`, Windows)
+
+- **Status:** `OPEN (P3)` — narrowed to one example.
+- Fixed two spec-drift failures in `test/01_unit/std/perf_optimization_spec.spl`
+  (`bin/simple.exe run`: before `passed=51 failed=3`, after `passed=53 failed=1`):
+  - `spawn2` called the retired numbered extern `rt_thread_spawn_isolated2`, which
+    the spec never declares (`function not found`). The driver's numbered-concurrency
+    rule (`src/compiler_rust/driver/src/cli/check.rs:301`) maps it to
+    `rt_thread_spawn_isolated_with_args`, which the spec already declares; `spawn2`
+    now calls that.
+  - `spawns 50 two-arg threads` then hit `type mismatch: cannot convert enum to int`:
+    `join()` returns `Any?` and was added to an `int`. Now `(h.join() ?? 0)`, matching
+    the passing sibling; a nil join still breaks the `== 1275` oracle.
+- Remaining RED (left as-is per testing rules): `reports done immediately for PureStd`
+  asserts `is_done()` right after spawn, but the interpreter runs spawn on a real OS
+  thread. A threads owner has to decide whether PureStd spawn must be synchronous.
+  The spec's `@tag:in-development` reason now names this residual.

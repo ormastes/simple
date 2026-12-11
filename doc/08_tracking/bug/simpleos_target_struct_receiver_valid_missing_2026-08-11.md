@@ -64,3 +64,22 @@ Still open: the selfcheck is a host build of the provider, not a freestanding
 native smoke. The original reproducer (`native-build --target
 x86_64-unknown-simpleos` of a struct-receiver program, booted under real
 firmware) was not run: this host has no `qemu-system-*`.
+
+---
+
+## 2026-12-11 (lane P3B, work/rel100-ss2-p3b-20261211) — registry overflow misreport fixed
+
+Defect: `rt_struct_alloc` kept succeeding after the fixed 4096-entry
+`simpleos_fv_structs` table filled but left the struct unregistered, so
+`rt_struct_receiver_valid` returned 0 for a live receiver.
+Fix (`arch/common/boot/freestanding_value_registry_impl.h`): the registry is a
+chain of 4096-entry chunks (first static, later ones from `SIMPLEOS_FV_ALLOC`,
+never freed). `rt_struct_alloc` reserves the slot under the lock before
+allocating; if the chain cannot grow the heap is exhausted and it returns NULL,
+never an unregistered struct.
+Evidence: new selfcheck case allocates CAP+8 structs and requires every one to
+be a valid receiver — FAILs at selfcheck line 128 on base, 30/30 checks pass
+after; `check-x86-64-freestanding-value-registry-provider.shs` PASS.
+Residual (perf, recorded per CLAUDE.md): lookup stays a spinlocked linear scan,
+now over all chunks instead of capping at 4096 — per-field-access cost grows
+with live struct count. An address-ordered or hashed index is the follow-up.

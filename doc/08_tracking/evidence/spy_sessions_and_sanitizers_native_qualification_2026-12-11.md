@@ -110,6 +110,28 @@ fail. `demo-joint`, `findings` and `sklee run` print byte-identical output on
 the first implementation's binary and on this one, so the derived fixture
 witness equals the constants it replaced.
 
+
+## 0c. Closeout (tracker externs in the seed interpreter, generated manuals)
+
+- A seed built from this tree (`cargo build --release --bin simple`, sha256
+  `508e888f1f606086ac110f86ea16d6b59f610bf3d7ddb907382a1c98f94a44d6`,
+  75,458,736 bytes) registers the `spl_memtrack_*` externs. With it, all 32
+  specs listed in § 0b pass in full, including the two tracker-lease scenarios
+  that the earlier seed could not run (`sanitizer_facade_lease_spec.spl` and
+  `spy_broker_and_evidence_recovery_spec.spl`: 2 of 3 → 3 of 3 each), and
+  `stage4_mem_tracker_parse_contract.spl` exits 30.
+- The 14 lane manuals are `spipe-docgen` output (0 stubs each) plus a
+  provenance line. The scorer reports SCAN 100 for all 14, and
+  `spy_native_qual_probe` (binary from § 0b) run against this tree reports 12
+  of 12 `gate=100 mirror=current` and exits 0.
+- Gates on the closeout commit: rewind, text encoding, conflict markers, tree
+  size, private-import, primitive-api-added, nil-outside-unsafe-added,
+  text-len, carbon versions, lib unit graph, runtime-API regression, Rust
+  duplicate re-export, interpreter extern registry gap, raw-SFFI ratchet,
+  bug-close-evidence — PASS. `check-seed-extern-registry.shs` is red on the
+  release line independently of this change (248 unregistered, 40 stale; none
+  of them `spl_memtrack_*`).
+
 ## 1. Compiled Native Binaries & Dependency Isolation (LLVM / Clang / Z3 Absent)
 
 Every compiled binary linked strictly against standard Linux `libc.so.6` (`linux-vdso.so.1` + `/lib64/ld-linux-x86-64.so.2`), with zero static or dynamic links to LLVM, Clang, compiler-rt sanitizer runtimes, libunwind, or Z3.

@@ -8,8 +8,11 @@ Left OPEN.
 
 
 - **ID:** stage2_binary_vulkan_backend_init_segfault_2026-08-09
-- **Status:** OPEN — p3fix-lane BLOCKED, verbatim grant recorded 2026-11-11
-  (see dated addendum below)
+- **Status:** SUPERSEDED 2026-12-11 by
+  `pure_simple_interpreter_has_no_rt_vulkan_binding_2026-12-11` (see the last
+  section). If the self-hosted AOT native-build VK probe hits a SIGSEGV, reopen
+  this record. Earlier status: OPEN — p3fix-lane BLOCKED, verbatim grant
+  recorded 2026-11-11.
 - **Found by:** gui/web/2D vulkan showcase sweep, 2026-08-09
 - **Area:** pure-Simple self-hosted runtime (stage2 authority binary) ×
   `std.gpu.engine2d.backend_vulkan` SFFI path
@@ -196,3 +199,39 @@ verified on this artifact; name that gap rather than closing.
 - **Side finding:** the stage2 process exited 0 even though `main` returned 1.
 - **Remaining:** `VulkanBackend.init` returns false only on the self-hosted
   binary. Diagnosing why is the next step.
+
+## 2026-12-11 sub4-p2-deep: SUPERSEDED by the pure-HIR interpreter rt_vulkan record
+
+- **Binary:** stage2-admitted
+  `/home/yoon/dev/simple-stage2-unblock/build/s2tip/stage3/aarch64-unknown-linux-gnu/stage2-admitted/simple`
+  (132965360 B, mtime 2026-12-11 09:36, sha256 `b7e200439cbbe154…`). Source
+  was worktree `fd1e1692036`, and every run was capped at `MemoryMax=12G`.
+- **No SIGSEGV.** The probe was extended to print `session.init_error` and
+  `backend.last_error`. It gave `session status=1 valid=false err=[availability]`,
+  then `VK_PROBE INIT_FAIL last_error=[Vulkan shared session initialization failed: availability]`.
+  The process exited 0 (see `stage2_admitted_run_exit_code_ignores_main_return_2026-12-11`).
+- **Failing step:** step 1, `vulkan_sffi_is_available()`. The self-hosted `run`
+  executes user code in the pure-Simple HIR interpreter on every lane we tried:
+  the default, `SIMPLE_EXECUTION_MODE=jit` and `=cranelift` all report
+  `rt_atomic_int_new` = 2097152 (`INTERP_ATOMIC_HANDLE_BASE`). That interpreter
+  has no `rt_vulkan_*` ABI binding, so a direct call raises
+  `unbound extern function: rt_vulkan_is_available (no runtime binding)`.
+  `_vk_is_pure_hir_interpreter()` in `sffi_vulkan.spl` (`96d21cd1011`,
+  2026-12-09) catches this first and reports the backend as unavailable. The
+  seed interpreter binds the same externs natively and passes, with
+  `rt_vulkan_is_available=true` and `device_count=1`.
+- **Verdict:** neither a codegen bug nor a Vulkan-library bug, so `src/` is
+  unchanged. This record's close line asks for `VK_PROBE PASS`. That cannot
+  be met on this lane, because the extern surface does not exist there. The
+  criterion therefore moves to
+  `pure_simple_interpreter_has_no_rt_vulkan_binding_2026-12-11`, which has the
+  full reproducer and both outputs.
+- **Why the SIGSEGV is gone (inferred, not proven):** in 2026-08, an unbound
+  extern returned a silent nil (unregistered_extern_silent_nil class), which
+  was then used as a Vulkan value. The 2026-12-04 owner decision made unbound
+  externs an error, and the 2026-12-09 gate stops before any such call. The
+  crash site is now unreachable on every self-hosted run lane, so no
+  reproducer or prevention spec can exercise it.
+- **Not tested:** the self-hosted AOT path, i.e. `native-build` the probe and
+  run the executable. That build exceeded 3600 s on 2026-11-26. This check now
+  belongs to the new record.

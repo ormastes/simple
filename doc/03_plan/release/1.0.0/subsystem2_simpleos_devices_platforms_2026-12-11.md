@@ -195,3 +195,19 @@ New findings (not fixed): seed interpreter reads a top-level enum `as u64` cast 
 Resolved from §7's findings: the `parse_u64` calls in `kill`/`nice`/`netcat` tools (#16060) and the 19 `bug-db-shard.shs` offenders (#16048, check now PASS).
 
 After both passes: 5 records verification-pending, 1 excluded (other owner), 53 open — of which 17 had a source-level step land and the rest need a Windows, macOS, x86-64 firmware, QEMU or board host, or one of the decisions above.
+
+## 9. Other-host work registered as TODOs (2026-12-11)
+
+None of the 53 bugs of this subsystem that need another host had a TODO row, so each got one in `doc/08_tracking/todo/todo_db.sdn`: TODO `1151`–`1203`, in the order of the list below, priority inherited from the bug (11 P2, 42 P3), `issue` = the bug id, description prefixed `[host: <what is needed>]`. A session on the matching host claims the TODO with `scripts/check/todo-claim.shs` and the bug with `bug-claim.shs`. `optional_scalar_unwrap_returns_box_address_baremetal_2026-08-31` (other owner) got none; TODOs `171`, `192`, `333`, `970`, `991` already existed.
+
+| Host needed | TODO ids | Count |
+|---|---|---:|
+| Windows | 1151–1156 | 6 |
+| macOS | 1157 | 1 |
+| QEMU real-firmware boot (x86-64 OVMF, multi-arch, i386, generic) and cross toolchain | 1158–1190 | 33 |
+| Self-hosted full-CLI binary | 1191–1193 | 3 |
+| Boards, FPGA, probes, rv32 sysroot, RISC-V owner lane | 1194–1203 | 10 |
+
+## 10. Pass 3 and handover (2026-12-11)
+
+Pass 3 landed #16114, #16115, #16116 and QEMU lane PR #16120; no record changed status. Current state, owner decisions, QEMU recipe and next steps: `subsystem2_handover_2026-12-11.md`.
