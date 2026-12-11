@@ -1,0 +1,45 @@
+#!/bin/sh
+# Drive the real Phase C MCP and LSP scheduling code with a producer that
+# stages a different library under the same name for each executable.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+awk '/^    tool_build_cache="\$cache\/tool_builds/ {capture=1} capture {print} capture && /lsp_build_ready=\$matrix_task_passed/ {exit}' "$repo/scripts/bootstrap/bootstrap-phase-verification.shs" > "$work/schedule"
+printf '    fi\n' >> "$work/schedule"
+awk '/^  for tool in simple_mcp_server simple_lsp_mcp_server; do/ {capture=1} capture {print} capture && /^  done$/ {exit}' "$repo/scripts/bootstrap/bootstrap-phase-verification.shs" > "$work/help"
+run_phase_c_tool_build() {
+  dir=${3%/*}
+  mkdir -p "$dir/lib"
+  printf '%s\n' "$1" > "$dir/lib/libsimple-common.so"
+  printf '%s\n' "$3" > "$work/$1.path"
+  printf '#!/bin/sh\ncat "${0%%/*}/lib/libsimple-common.so"\n' > "$3"
+  chmod +x "$3"
+  matrix_task_passed=1
+}
+run_matrix_task() {
+  task=$1
+  shift
+  "$@" > "$work/$task.result"
+}
+cache=$work/cache outputs=$work/outputs snapshot_sha=producer tool_input_identity=context build_threads=1
+for phase in stage2 stage3; do
+  SIMPLE_LIB_UNITS_ACTIVATE=1
+  . "$work/schedule"
+  summary=$work/summary
+  rm -f "$work/simple_mcp_server_help.result" "$work/simple_lsp_mcp_server_help.result"
+  . "$work/help"
+  [ "$(cat "$work/simple_mcp_server_help.result")" = mcp_build ] &&
+    [ "$(cat "$work/simple_lsp_mcp_server_help.result")" = lsp_build ] || exit 1
+  for role in mcp_build lsp_build; do
+    product=$(cat "$work/$role.path")
+    [ "$(cat "${product%/*}/lib/libsimple-common.so")" = "$role" ] || {
+      echo "$phase $role lost its private library to the other service" >&2; exit 1;
+    }
+  done
+  SIMPLE_LIB_UNITS_ACTIVATE=
+  . "$work/schedule"
+  [ "$(cat "$work/mcp_build.path")" = "$server_outputs/simple_mcp_server" ] &&
+    [ "$(cat "$work/lsp_build.path")" = "$server_outputs/simple_lsp_mcp_server" ] || exit 1
+done
+echo 'PASS: activated Phase C service builds retain their own libraries and legacy output paths round-trip'

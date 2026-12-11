@@ -378,6 +378,8 @@ fi
 bootstrap_verification_campaign_child "$work_root" || die "invalid campaign deadline owner"
 
 server_outputs="$outputs"
+mcp_server="$outputs/simple_mcp_server"
+lsp_server="$outputs/simple_lsp_mcp_server"
 mcp_build_ready=0
 lsp_build_ready=0
 stage4_tooling_receipt=""
@@ -2839,12 +2841,20 @@ else
     # Short path for the same MAX_PATH reason as tool_outputs above.
     server_outputs="$outputs/tool-builds/$phase/$(printf %.16s "$snapshot_sha")/$(printf %.16s "$tool_input_identity")"
     mcp_server="$server_outputs/simple_mcp_server"
-    mkdir -p "$server_outputs"
-    rm -f "$server_outputs/simple_mcp_server" "$server_outputs/simple_lsp_mcp_server"
+    lsp_server="$server_outputs/simple_lsp_mcp_server"
+    # Each activated dynload executable owns its adjacent library inventory.
+    case "$phase:${SIMPLE_LIB_UNITS_ACTIVATE:-}" in
+      stage2:1|stage3:1)
+        mcp_server="$server_outputs/mcp/simple_mcp_server"
+        lsp_server="$server_outputs/lsp/simple_lsp_mcp_server"
+        ;;
+    esac
+    mkdir -p "${mcp_server%/*}" "${lsp_server%/*}"
+    rm -f "$mcp_server" "$lsp_server"
     if [ "$phase" = stage2 ] || [ "$phase" = stage3 ]; then
       run_phase_c_tool_build mcp_build src/app/mcp/main.spl "$mcp_server" "$tool_build_cache/mcp" "$build_threads"
       mcp_build_ready=$matrix_task_passed
-      run_phase_c_tool_build lsp_build src/app/simple_lsp_mcp/main.spl "$server_outputs/simple_lsp_mcp_server" "$tool_build_cache/lsp" "$build_threads"
+      run_phase_c_tool_build lsp_build src/app/simple_lsp_mcp/main.spl "$lsp_server" "$tool_build_cache/lsp" "$build_threads"
       lsp_build_ready=$matrix_task_passed
     else
     service_mcp_cache=$(bootstrap_phase_service_cache "$cache/tool_builds" "$phase" "$snapshot_sha" "$tool_input_identity" mcp) || die "cannot isolate MCP cache"
@@ -3178,14 +3188,10 @@ fi
 
 if [ "$stage2_slim_profile" -ne 1 ]; then
   for tool in simple_mcp_server simple_lsp_mcp_server; do
-    tool_path="$outputs/$tool"
     tool_ready=0
-    if [ "$phase" != stage1 ]; then
-      tool_path="$server_outputs/$tool"
-    fi
     case "$tool" in
-      simple_mcp_server) tool_ready=${mcp_build_ready:-0} ;;
-      simple_lsp_mcp_server) tool_ready=${lsp_build_ready:-0} ;;
+      simple_mcp_server) tool_path=$mcp_server tool_ready=${mcp_build_ready:-0} ;;
+      simple_lsp_mcp_server) tool_path=$lsp_server tool_ready=${lsp_build_ready:-0} ;;
     esac
     if [ "$tool_ready" -eq 1 ] && [ -x "$tool_path" ]; then
       if [ "$phase" = stage4 ]; then
