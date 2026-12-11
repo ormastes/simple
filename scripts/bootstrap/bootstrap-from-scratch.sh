@@ -5459,6 +5459,15 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     1) stage3_bootstrap_flag=1 stage3_whole_program_env=SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 ;;
     *) echo "error: SIMPLE_BOOTSTRAP_WHOLE_PROGRAM must be unset or exactly 1" >&2; exit 1 ;;
   esac
+  # Library-unit activation opt-in (semantic_library_units.md §6): the only
+  # value passed to the env -i Stage 3 child is exactly 1; it is hashed into
+  # the args receipt like the whole-program knob. Unset adds nothing.
+  stage3_lib_units_env=
+  case "${SIMPLE_LIB_UNITS_ACTIVATE:-}" in
+    '') ;;
+    1) stage3_lib_units_env=SIMPLE_LIB_UNITS_ACTIVATE=1 ;;
+    *) echo "error: SIMPLE_LIB_UNITS_ACTIVATE must be unset or exactly 1" >&2; exit 1 ;;
+  esac
   # Windows shard-worker warm-cache workaround (W24/W27, 2026-11-23): MIR shard
   # workers AV reading back the frontend parse cache; the working setting is
   # SIMPLE_MIR_SHARDING=1 + SIMPLE_FRONTEND_CACHE=0. Validated (unset | 0 | 1)
@@ -5487,7 +5496,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       "RUST_LOG=${stage_build_rust_log}" \
       "LIBRARY_PATH=${bootstrap_link_library_path}" \
       "SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=${bootstrap_link_compat_sha256}" \
-      "SIMPLE_BOOTSTRAP=${stage3_bootstrap_flag}" ${stage3_whole_program_env} ${stage3_per_file_env} \
+      "SIMPLE_BOOTSTRAP=${stage3_bootstrap_flag}" ${stage3_whole_program_env} ${stage3_lib_units_env} ${stage3_per_file_env} \
       "SIMPLE_BOOTSTRAP_STAGE3=1" \
       "SIMPLE_ABI_POLICY=${simple_abi_policy}" \
       "SIMPLE_ABI_ADMISSION_RECEIPT=${stage2_admission_receipt_absolute}" \
@@ -6698,7 +6707,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     RUST_LOG="${stage_build_rust_log}" \
     LIBRARY_PATH="${bootstrap_link_library_path}" \
     SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256="${bootstrap_link_compat_sha256}" \
-    SIMPLE_BOOTSTRAP="${stage3_bootstrap_flag}" ${stage3_whole_program_env} ${stage3_per_file_env} \
+    SIMPLE_BOOTSTRAP="${stage3_bootstrap_flag}" ${stage3_whole_program_env} ${stage3_lib_units_env} ${stage3_per_file_env} \
     SIMPLE_BOOTSTRAP_STAGE3=1 \
     SIMPLE_ABI_POLICY="${simple_abi_policy}" \
     SIMPLE_ABI_ADMISSION_RECEIPT="${stage2_admission_receipt_absolute}" \

@@ -1020,6 +1020,15 @@ case "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-}" in
      stage3_whole_program_env=SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 ;;
   *) echo "error: SIMPLE_BOOTSTRAP_WHOLE_PROGRAM must be unset or exactly 1" >&2; exit 1 ;;
 esac
+# Library-unit activation opt-in (semantic_library_units.md §6): the resume
+# Stage 3 runs through lib/stage3-native-build-worker.sh, which forwards only
+# named variables into its env -i child and does not forward this one yet, so
+# a set value is refused rather than recorded for a build that never sees it.
+case "${SIMPLE_LIB_UNITS_ACTIVATE:-}" in
+  '') ;;
+  1) echo "error: SIMPLE_LIB_UNITS_ACTIVATE=1 is not supported by the resume Stage 3 worker yet; use bootstrap-from-scratch.sh" >&2; exit 1 ;;
+  *) echo "error: SIMPLE_LIB_UNITS_ACTIVATE must be unset or exactly 1" >&2; exit 1 ;;
+esac
 # Per-file pipeline knob (P-F): SIMPLE_FILE_WORKERS env > config/bootstrap.sdn
 # stage3_file_workers > unset (compiler default NATIVE_PER_FILE_PIPELINE_DEFAULT_V1
 # in native_file_worker_v1.spl); bootstrap_select_stage3_file_workers in
