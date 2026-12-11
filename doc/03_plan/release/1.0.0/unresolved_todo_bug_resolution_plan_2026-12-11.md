@@ -415,3 +415,13 @@ record retains its distinct LLVM AOT gate. Do not count two independent
 implementation fixes or two terminal closures. Astra concurs; no source
 implementation changed.
 Candidate owner-shard check: exit 0, 2,197 shards, zero offenders.
+
+### P1 class receiver follow-up at `0c073209d544`
+
+The Windows seed interpreter preserved an array append through a deeply
+nested class receiver and exposed it through an existing alias. This
+addresses the direct diagnostic for the previously unbuilt
+`projections_live` hunk in
+`jit_class_mutation_drop_characterization_2026-07-04`. Route the record to
+verification pending with its source-matched self-hosted and system checks
+still due. Astra confirmed the canonical row had no active claim.
