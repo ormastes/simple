@@ -559,8 +559,8 @@ the umbrella in memory, and the file on disk stays unchanged. Every
 library-unit reader takes manifest text from `library_unit_manifest_read_v1`
 (`driver_build/library_unit_activation_v1.spl`): the admission scope, the
 static and dynlib manifest closures, the interface builder's root manifest,
-and `simple build units`. Each of them sees `src/lib/simple.sdn` with its 9
-facades listed and `unit_manifests/<unit>` added for all 54 units, so the
+and `simple build units`. Each of them sees `src/lib/simple.sdn` with the 9
+tier-root facades and `std_archive_root.spl` listed and `unit_manifests/<unit>` added for all 55 units, so the
 scope and the packaging cannot disagree. Unset, the readers get the file's
 bytes, which is today's single directory unit. If the opt-in is on but
 activation cannot happen, the reader gets text that every parser refuses.
@@ -645,7 +645,7 @@ it is `doc/05_design/lib/stdlib/compiler_app_library_units.md`
    `std-browser` (`gpu/browser_engine`, `web`, `browser`); 0 imports from the
    JS side to the browser side, 30 the other way. The census rows in this
    document predate the split.
-6. 54 units in 25 levels.
+6. 54 units in 25 levels. (Count note, 2026-12-11: 55 manifests after `std-scv` left, `std-web` split into `std-js` and `std-browser`, and Stage 1 round 3 added `std-sosix-base` and `std-net-io` and emptied `std-lsp`.)
 7. Stage 1 (file re-homing included) lands on `release/1.0.0`.
 
 **Stage 0** is `scripts/check/check-lib-unit-graph.shs` (row
@@ -1346,11 +1346,14 @@ no longer re-exports them (-6): `HttpServer`, `WebSocket`, `http_server_*` and
 **Stage 1 round 3 (integration), 2026-12-11.** Map, decisions, leave and code
 together on `release/1.0.0` after the Stage 3 back-edge work above landed
 (release at 114): back edges 114 -> 17, upward imports 59 -> 58, 54 manifests,
-no row added. The round's own numbers above (145 -> 105 -> 54 and so on) were
+no row added. Landed second after the `std-web` split (#16117, release
+`28410f8781a`): back edges 114 -> 17, upward imports 57 -> 56, 55 manifests. The round's own numbers above (145 -> 105 -> 54 and so on) were
 measured before that work; 22 of their rows were removed by both. Where the
 two overlapped the Stage 3 ruling stands: `io/windows_process_text` is
 std-io-sffi (Q2), not sosix-base, so sosix-base is 11 leaves. Compiler/app:
-279 back edges and 119 upward imports, row-identical; deps 1041 -> 1024. The
+279 back edges and 119 upward imports, row-identical; deps 1041 -> 1024
+(1042 -> 1025 on `28410f8781a`; release's own `app-test` rows from
+`capture_receipt_driver` are not baselined here). The
 moved notebook and tag_query files bound their byte scans with `byte_len()`
 (the text-len baselines are shrink-only, so their five rows could not follow
 the files), and `notebook` joins the Stage 2 build-input app dirs. The 17 rows
