@@ -28,6 +28,25 @@ fn canonical_struct_registry(source: text, owner: text) -> ModuleSurfacesByName:
     val files = [SourceFile(path: owner_path, content: source, module_name: owner), SourceFile(path: "probe/other.spl", content: canonical_struct_other, module_name: "probe.other")]
     module_surfaces_from_modules(modules, files).unwrap()
 
+# The real env_access model with the core leaf it re-exports EnvToolIdentity
+# from (lib-split: common/env_access/tool_identity). `std.` imports resolve to
+# the `lib.` module keys.
+val env_leaf_owner = "lib.common.env_access.tool_identity"
+val env_model_owner = "lib.common.env_access.model"
+
+fn env_access_registry() -> ModuleSurfacesByName:
+    val logger = Logger(level: 0)
+    val leaf_source = file_read("src/lib/common/env_access/tool_identity.spl")
+    val model_source = file_read("src/lib/common/env_access/model.spl")
+    expect(leaf_source.len()).to_be_greater_than(0)
+    expect(model_source.len()).to_be_greater_than(0)
+    var modules: Dict<text, Module> = {}
+    modules[env_leaf_owner] = parse_full_frontend(leaf_source, "lib/common/env_access/tool_identity.spl", env_leaf_owner, logger)
+    modules[env_model_owner] = parse_full_frontend(model_source, "lib/common/env_access/model.spl", env_model_owner, logger)
+    val files = [SourceFile(path: "lib/common/env_access/tool_identity.spl", content: leaf_source, module_name: env_leaf_owner),
+        SourceFile(path: "lib/common/env_access/model.spl", content: model_source, module_name: env_model_owner)]
+    module_surfaces_from_modules(modules, files).unwrap()
+
 fn canonical_struct_count(symbols: SymbolTable, owner: text, name: text) -> i64:
     var count = 0
     for declaration in symbols.symbols.values():
@@ -136,25 +155,42 @@ describe "canonical imported struct declarations":
         expect(lowering.symbols.local_type_binding_raw("Alias")).to_equal(-1)
 
     it "keeps the actual EnvAccessPlan dependency canonical through glob import":
-        val source = file_read("src/lib/common/env_access/model.spl")
-        expect(source.len()).to_be_greater_than(0)
-        val owner = "lib.common.env_access.model"
-        val registry = canonical_struct_registry(source, owner)
+        val owner = env_model_owner
+        val registry = env_access_registry()
         var lowering = hirlowering_for_module("probe/consumer.spl", registry)
         val index = registry.index_by_name[owner]
         lowering.register_imported_symbol(index, owner, "EnvAccessPlan", "EnvAccessPlan", Span.empty(), true)
-        val dependency = lowering.symbols.lookup_qualified_type_raw(owner, "EnvToolIdentity")
+        val dependency = lowering.symbols.lookup_qualified_type_raw(owner, "EnvHardwareProbeIdentity")
         expect(dependency).to_be_greater_than(-1)
         lowering.register_glob_imported_symbols(registry.surfaces[index], owner, Span.empty())
         expect(lowering.errors.len()).to_equal(0)
-        expect(lowering.symbols.local_type_binding_raw("EnvToolIdentity")).to_equal(dependency)
-        expect(canonical_struct_count(lowering.symbols, owner, "EnvToolIdentity")).to_equal(1)
-        match lowering.struct_field_types_by_name[owner + ".EnvAccessPlan"]["allowed_tools"].kind:
+        expect(lowering.symbols.local_type_binding_raw("EnvHardwareProbeIdentity")).to_equal(dependency)
+        expect(canonical_struct_count(lowering.symbols, owner, "EnvHardwareProbeIdentity")).to_equal(1)
+        match lowering.struct_field_types_by_name[owner + ".EnvAccessPlan"]["allowed_hardware_probes"].kind:
             case HirTypeKind.Array(element, _):
                 match element.kind:
                     case HirTypeKind.Named(id, _): expect(id.id).to_equal(dependency)
-                    case _: fail("actual plan field lost its tool owner")
+                    case _: fail("actual plan field lost its hardware probe owner")
             case _: fail("actual plan field lost its array shape")
+
+    it "keeps a record re-exported by the env_access model canonical in its leaf":
+        val registry = env_access_registry()
+        var lowering = hirlowering_for_module("probe/consumer.spl", registry)
+        val index = registry.index_by_name[env_model_owner]
+        lowering.register_imported_symbol(index, env_model_owner, "EnvAccessPlan", "EnvAccessPlan", Span.empty(), true)
+        lowering.register_imported_symbol(index, env_model_owner, "EnvToolIdentity", "EnvToolIdentity", Span.empty(), true)
+        expect(lowering.errors.len()).to_equal(0)
+        val dependency = lowering.symbols.lookup_qualified_type_raw(env_leaf_owner, "EnvToolIdentity")
+        expect(dependency).to_be_greater_than(-1)
+        expect(lowering.symbols.local_type_binding_raw("EnvToolIdentity")).to_equal(dependency)
+        expect(canonical_struct_count(lowering.symbols, env_leaf_owner, "EnvToolIdentity")).to_equal(1)
+        expect(canonical_struct_count(lowering.symbols, env_model_owner, "EnvToolIdentity")).to_equal(0)
+        match lowering.struct_field_types_by_name[env_model_owner + ".EnvAccessPlan"]["allowed_tools"].kind:
+            case HirTypeKind.Array(element, _):
+                match element.kind:
+                    case HirTypeKind.Named(id, _): expect(id.id).to_equal(dependency)
+                    case _: fail("re-exported plan field lost its leaf tool owner")
+            case _: fail("re-exported plan field lost its array shape")
 
     it "lowers stored Optional records reached through transitive imports and aliases":
         var lowering = canonical_struct_mir_fixture()
