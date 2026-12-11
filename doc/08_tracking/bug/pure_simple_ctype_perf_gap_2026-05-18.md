@@ -606,3 +606,109 @@ backend static-data and branch codegen, as recorded above.
   - `test/01_unit/lib/common/ctype_spec.spl`: `10 total, 10 passed, 0 failed` (expanded with exhaustive `0..255` and out-of-range boundary parity across all 16 functions).
   - `test/05_perf/ctype/ctype_fast_path_spec.spl`: `2 total, 2 passed, 0 failed`.
 - Status stays `open`: native Cranelift AOT vs C `-O2` `0.50x` floor and cross-module static-data LUT native checksum defect remain Rust backend work in `src/compiler_rust/`.
+
+## 2026-12-12 Windows x86-64 native verification & receipt (kimi-win-rel100-sub1-lane15)
+
+Host: Windows x86-64 (AMD Ryzen AI Max+ PRO 495), `llvm-mingw-20260922-ucrt-x86_64`
+on PATH, `SIMPLE_NATIVE_BUILD_RUST=1`, seed rebuilt from `9342f9f776e` with this
+lane's `simple-driver` change (`--backend cranelift --runtime-bundle core-c-bootstrap`).
+
+### 1. Cross-module module-level `val` array checksum defect: verified fixed
+
+The 2026-05-30 wrong-checksum defect **no longer reproduces** on `release/1.0.0`.
+Its root cause was the weak COFF `__module_init_<module>` definition resolving to
+the linker's empty `/ALTERNATENAME` fallback stub so module array initializers
+never ran; `9099be7658f` (2026-10-04, `windows_cranelift_weak_module_initializer_2026-10-04.md`)
+already changed Windows module initializers to strong `Linkage::Export`.
+
+Direct native evidence on this host:
+
+- Minimal two-module probe (`val T: [i64] = [10..80]`, `val U: [i64] = [100..800]`
+  in module A, indexed reads in `main` and helper functions in module B):
+  interpreter and Cranelift native output are byte-identical (`T[0]=10`,
+  `T[2]=30`, `T[7]=80`, `fn T[0]=10`, `fn T[2]=30`, `fn T[5]=60`, `fn U[3]=400`,
+  `fn U[7]=800`). Native compile + link completes in ~5–10 s (no pre-compile stall).
+- `test/05_perf/ctype/bench_ctype_static_lut.spl` (256-entry cross-module
+  `CTYPE_FLAG_TABLE`, 128,000,000 ops per predicate): native checksums are exact —
+  `is_alpha=52000000` (240,757 ops/ms), `is_alnum=62000000` (218,979 ops/ms),
+  `is_xdigit=22000000` (205,332 ops/ms), `is_space=6000000` (228,146 ops/ms),
+  `combined_checksum=142000000`, `exit_code=0`.
+- `test/05_perf/ctype/global_static_array_smoke.spl` native: `[ctype-static-array] ok`, `exit_code=0`.
+- Added permanent parity coverage:
+  `test/03_system/compiler/native_cross_module_val_array_spec.spl` +
+  `test/fixtures/compiler/native_cross_module_val_array/{tables,main}.spl`.
+
+### 2. Windows native-build & benchmark blockers fixed in this lane
+
+- `src/compiler_rust/driver/src/cli/native_build.rs`: a Windows GNU link given
+  `-o <path>` without `.exe` writes `<path>.exe`, and `verify_build_artifact`
+  rejected the bare path as missing. It now resolves `<path>.exe` when the bare
+  path does not exist (mirroring Stage 2 `native_noop_built_output_v1`), and
+  `AbsentOutputProof::capture` treats a pre-existing `<path>.exe` as present so
+  stale outputs cannot spend an absence proof. Covered by 3 new Rust unit tests.
+- `src/runtime/runtime_native.c`: `rt_time_now_unix_micros` used coarse
+  `GetSystemTimeAsFileTime` (~1 ms system tick), collapsing 128k-op native runs
+  to `micros=1` (`ops_per_ms=128000000`). Switched to
+  `GetSystemTimePreciseAsFileTime`, matching `runtime_time.c` and `platform_win.h`.
+- `test/05_perf/ctype/run_ctype_benchmarks.shs` (and byte-identical legacy copy
+  `test/perf/ctype/run_ctype_benchmarks.shs`): points at canonical
+  `test/05_perf/ctype`, honors `${CC:-gcc}`, appends `-pthread` on MinGW/MSYS/CYGWIN
+  (fixes `undefined symbol: clock_gettime64` under `llvm-mingw`), and uses `.exe`
+  output names on Windows. `check-ctype-benchmark-enforcement.shs` passes (5/5 controls).
+
+### 3. Test counts (Windows x86-64)
+
+- Rust `simple-driver --lib clock_freshness_contracts`: **14 passed, 0 failed**
+  (includes 3 new `.exe` resolution tests; executed with a temporary local
+  tuple-arity unblock for pre-existing `#[cfg(test)]` E0308 errors in
+  `driver/src/main.rs` and `cli/commands/misc_commands.rs`, reverted immediately
+  after the run — unmodified `cargo test -p simple-driver` does not compile on base).
+- Rust `simple-compiler --lib coff_module_initializer_is_a_strong_definition`:
+  **1 passed, 0 failed** (5888 filtered out).
+- `test/03_system/compiler/native_cross_module_val_array_spec.spl`:
+  **3 total, 3 passed, 0 failed** with `SIMPLE_NATIVE_BUILD_RUST=1`;
+  **3 total, 3 passed, 0 failed** with explicit `SKIP:` reasons when unset.
+- Neighboring suites (`--mode=interpreter --clean`):
+  `native_module_init_globals_spec.spl` **1/1**,
+  `ctype_spec.spl` **10/10**,
+  `ctype_fast_path_spec.spl` **2/2**,
+  `native_noop_windows_exe_output_spec.spl` **2/2**,
+  `text_module_global_initialization_spec.spl` **2/2**,
+  `unannotated_module_array_static_type_spec.spl` **6/6**,
+  `module_init_chunk_order_spec.spl` **3/3**.
+- Pre-existing unrelated failure (pure-Simple `src/compiler/50.mir` GlobalAddr,
+  untouched by this lane): `module_static_global_addr_contract_spec.spl` **3/7**
+  (4 failed: `g_linkage` / `GlobalAddr` lowering expectations).
+
+### 4. Windows x86-64 native/C receipt (`run_ctype_benchmarks.shs`, 128,000 ops/entry)
+
+Command:
+`SIMPLE_BIN=<rebuilt seed> SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_CTYPE_BENCH_SAMPLES=1 SIMPLE_CTYPE_BENCH_ENFORCE=0 SIMPLE_CTYPE_BENCH_CLEAN=1 SIMPLE_LIB=src bash test/05_perf/ctype/run_ctype_benchmarks.shs` (`exit_code=0`).
+
+| benchmark | C `-O2` ops/ms | interp ops/ms | native ops/ms | interp/C | native/C |
+|---|---:|---:|---:|---:|---:|
+| is_digit | 5,818,181 | 1,185,185 | 496,124 | 0.20x | 0.09x |
+| is_upper | 5,565,217 | 1,454,545 | 490,421 | 0.26x | 0.09x |
+| is_lower | 5,565,217 | 1,207,547 | 512,000 | 0.22x | 0.09x |
+| is_alpha | 4,129,032 | 1,319,587 | 475,836 | 0.32x | 0.12x |
+| is_alnum | 2,723,404 | 549,356 | 452,296 | 0.20x | 0.17x |
+| is_xdigit | 2,844,444 | 551,724 | 460,431 | 0.19x | 0.16x |
+| is_space | 1,600,000 | 624,390 | 494,208 | 0.39x | 0.31x |
+| to_lower | 3,368,421 | 1,267,326 | 584,474 | 0.38x | 0.17x |
+| to_upper | 2,844,444 | 1,729,729 | 663,212 | 0.61x | 0.23x |
+
+Checksum parity holds across C, interpreter, and native on all 9 entries
+(`10000, 26000, 26000, 52000, 62000, 22000, 6000, 8960000, 7296000`). A 1,000,000-iteration
+cross-check (128,000,000 ops/entry) shows the same backend ceiling (`native/C` 0.10x–0.29x).
+
+### 5. Disposition
+
+- `src/lib/common/ctype.spl` is unchanged; no lookup-table rewrite was applied.
+- The cross-module static-data checksum correctness defect is verified fixed and
+  locked down by native parity tests; this lane moves the tracker to `wait-verify`.
+- The `0.50x` C `-O2` throughput floor remains unmet on all 9 entries (`0.09x`–`0.31x`).
+  Disassembly of Cranelift output shows two indirect `rt_pool_safepoint` calls per
+  loop nest iteration and scalar branch/select code with no SIMD or unrolling,
+  whereas `clang -O2` vectorizes/unrolls the tight C loops. Closing that gap is
+  explicitly deferred Cranelift loop/branch/safepoint codegen work in
+  `src/compiler_rust/`, not a `ctype.spl` library change.

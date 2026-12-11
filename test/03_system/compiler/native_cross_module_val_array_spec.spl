@@ -1,0 +1,124 @@
+# Purpose and audience: executable specification evidence for compiler engineers owning native global data.
+# @req REQ-SSPEC-SYSTEM
+"""
+Cross-module module-level `val` array reads match between interpreter and Cranelift native builds.
+
+Bug: doc/08_tracking/bug/pure_simple_ctype_perf_gap_2026-05-18.md
+
+On 2026-05-30 a two-module module-level `val CTYPE_FLAG_TABLE: [i64]` probe
+compiled natively but returned wrong values from the importing module
+(`is_alpha`/`is_alnum`/`is_xdigit` read 128000000, `is_space` read 0) because
+weak COFF module initializers resolved to the empty `/ALTERNATENAME` stub
+(fixed by strong Windows module initializers in `9099be7658f`).
+
+This spec runs a minimal two-module `val T: [i64]` / `val U: [i64]` fixture in
+the interpreter, then -- when `SIMPLE_NATIVE_BUILD_RUST=1` and a native C/LLVM
+toolchain are installed -- compiles and runs it with Cranelift `native-build`
+plus the 256-entry `test/05_perf/ctype/bench_ctype_static_lut.spl` checksum
+probe. It skips the native examples with an explicit reason only when the
+native lane or toolchain is absent.
+"""
+use std.spec.*
+use std.spec.step
+use std.io.{process_run, env_get}
+use std.io_runtime.{dir_create_all, file_exists, remove_file_if_exists}
+
+val BUILD_DIR = "build/native_cross_module_val_array_spec"
+val FIXTURE_MAIN = "test/fixtures/compiler/native_cross_module_val_array/main.spl"
+val FIXTURE_SRC = "test/fixtures/compiler/native_cross_module_val_array"
+val STATIC_LUT_MAIN = "test/05_perf/ctype/bench_ctype_static_lut.spl"
+val STATIC_LUT_SRC = "test/05_perf/ctype"
+val EXPECTED_PROBE = "T[0]=10\nT[2]=30\nT[7]=80\nfn T[0]=10\nfn T[2]=30\nfn T[5]=60\nfn U[3]=400\nfn U[7]=800\n"
+
+fn simple_binary() -> text:
+    val configured = env_get("SIMPLE_BIN")
+    if configured.len() > 0:
+        return configured
+    "bin/simple"
+
+fn native_lane_requested() -> bool:
+    env_get("SIMPLE_NATIVE_BUILD_RUST") == "1"
+
+fn is_missing_toolchain(out: text) -> bool:
+    out.contains("was not found on PATH")
+
+fn build_native(entry: text, source: text, output: text) -> (bool, text):
+    val _removed_bare = remove_file_if_exists(output)
+    val _removed_exe = remove_file_if_exists(output + ".exe")
+    val _created = dir_create_all(BUILD_DIR)
+    val (out, err, code) = process_run(simple_binary(), [
+        "native-build",
+        "--entry", entry,
+        "--source", "src/lib",
+        "--source", source,
+        "--entry-closure",
+        "--backend", "cranelift",
+        "--runtime-bundle", "core-c-bootstrap",
+        "-o", output
+    ])
+    if code == 0:
+        return (true, "")
+    val combined = out + err
+    if is_missing_toolchain(combined):
+        return (false, combined.trim())
+    print "native-build stdout: {out}"
+    print "native-build stderr: {err}"
+    expect(code).to_equal(0)
+    (false, combined)
+
+fn run_built(output: text) -> (text, text, i64):
+    val exe = if file_exists(output):
+        output
+    else:
+        output + ".exe"
+    process_run(exe, [])
+
+describe "cross-module module-level val arrays":
+    it "reads identical module-level val array elements in the interpreter":
+        # @req REQ-SSPEC-SYSTEM
+        step("Run the two-module fixture in interpreter mode")
+        val (out, _err, code) = process_run(simple_binary(), ["run", FIXTURE_MAIN, "--mode=interpreter"])
+        expect(code).to_equal(0)
+        expect(out).to_equal(EXPECTED_PROBE)
+
+    it "reads identical module-level val array elements in a Cranelift native binary":
+        # @req REQ-SSPEC-SYSTEM
+        if native_lane_requested() == false:
+            print "SKIP: SIMPLE_NATIVE_BUILD_RUST=1 not set; native cross-module val array parity not requested"
+            return
+        step("Compile the two-module fixture with Cranelift native-build")
+        val (built, reason) = build_native(FIXTURE_MAIN, FIXTURE_SRC, BUILD_DIR + "/probe")
+        if built == false:
+            print "SKIP: no native toolchain available: {reason}"
+            return
+        step("Run the native binary and require exact interpreter parity")
+        val (out, err, code) = run_built(BUILD_DIR + "/probe")
+        if code != 0:
+            print "native stderr: {err}"
+        expect(code).to_equal(0)
+        expect(out).to_equal(EXPECTED_PROBE)
+
+    it "produces exact 256-entry static ctype LUT checksums in a Cranelift native binary":
+        # @req REQ-SSPEC-SYSTEM
+        if native_lane_requested() == false:
+            print "SKIP: SIMPLE_NATIVE_BUILD_RUST=1 not set; native static ctype LUT parity not requested"
+            return
+        step("Compile bench_ctype_static_lut.spl with Cranelift native-build")
+        val (built, reason) = build_native(STATIC_LUT_MAIN, STATIC_LUT_SRC, BUILD_DIR + "/bench_ctype_static_lut")
+        if built == false:
+            print "SKIP: no native toolchain available: {reason}"
+            return
+        step("Run the native static LUT benchmark and require exact checksums")
+        val (out, err, code) = run_built(BUILD_DIR + "/bench_ctype_static_lut")
+        if code != 0:
+            print "native stderr: {err}"
+            print "native stdout: {out}"
+        expect(code).to_equal(0)
+        for bench in ["is_alpha", "is_alnum", "is_xdigit", "is_space"]:
+            expect(out).to_contain("bench={bench} ops=128000000 ")
+        expect(out).to_contain("checksum=52000000")
+        expect(out).to_contain("checksum=62000000")
+        expect(out).to_contain("checksum=22000000")
+        expect(out).to_contain("checksum=6000000")
+        expect(out).to_contain("combined_checksum=142000000")
+        expect(out.contains("[ctypebench-error]")).to_equal(false)
