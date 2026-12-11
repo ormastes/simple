@@ -1245,3 +1245,19 @@ fn dict_index_then_struct_field_resolves_value_type() {
     };
     assert_eq!(result.ty, TypeId::I64);
 }
+
+#[test]
+fn empty_lambda_spelling_does_not_widen_captures() {
+    for (spelling, expected) in [(r"\:", vec![1]), (r"\():", vec![1]), (r"\ *:", vec![0, 1])] {
+        let source = format!("fn probe(unused: i64, used: i64):\n    val callback = {spelling} used\n");
+        let module = parse_and_lower(&source).expect("lower lambda capture probe");
+        let function = module.functions.iter().find(|f| f.name == "probe").unwrap();
+        let Some(HirStmt::Let { value: Some(lambda), .. }) = function.body.first() else {
+            panic!("missing closure initializer for {spelling}");
+        };
+        let HirExprKind::Lambda { captures, .. } = &lambda.kind else {
+            panic!("expected lambda for {spelling}");
+        };
+        assert_eq!(captures, &expected, "{spelling}: used is parameter 1");
+    }
+}

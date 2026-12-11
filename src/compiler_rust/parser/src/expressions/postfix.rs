@@ -1116,12 +1116,11 @@ impl<'a> Parser<'a> {
     /// Supports \_ for wildcard/discard parameter
     pub(crate) fn parse_lambda_params(&mut self) -> Result<(Vec<LambdaParam>, bool), ParseError> {
         let mut params = Vec::new();
-        let mut capture_all = false;
+        let capture_all = self.check(&TokenKind::Star);
 
         // Check for capture-all: \ *:
-        if self.check(&TokenKind::Star) {
+        if capture_all {
             self.advance();
-            capture_all = true;
         }
         // Check for destructuring lambda: \(name, pattern):
         // Treat (ident, ident, ...) as individual lambda parameters
@@ -1148,7 +1147,7 @@ impl<'a> Parser<'a> {
             }
             self.expect(&TokenKind::RParen)?;
         }
-        // Check for no-param lambda: \: expr (also treated as capture-all)
+        // A colon immediately after the backslash has no parameters.
         else if !self.check(&TokenKind::Colon) {
             // Check for wildcard parameter: \_
             let param_span = self.current.span;
@@ -1166,9 +1165,6 @@ impl<'a> Parser<'a> {
             }
             params.push(LambdaParam { name, ty: None });
             self.parse_remaining_lambda_params(&mut params, false)?;
-        } else {
-            // Empty params with just \: means capture all
-            capture_all = true;
         }
         Ok((params, capture_all))
     }
