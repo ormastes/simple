@@ -72,12 +72,11 @@ The bounds-check elimination pass tracks per-block scalar versions (`versions`),
 | **Cranelift Backend** (`src/compiler/70.backend/backend/cranelift_codegen_adapter.spl` & `src/compiler_rust/compiler/src/codegen/cranelift_sffi.rs`) | Cranelift `0.116` exposes `enable_probestack`, not stack-canary frame placement (`__stack_chk_guard`/`__stack_chk_fail`), and `cranelift_codegen_adapter.spl` does not consume `resolve_hardening(preset)` | **Feature Lag (Open)** |
 
 ### 3.2 Next-Wave Alignment Design
-1. **Shared Policy Threading (`src/compiler/70.backend/backend/`):**
-   - Pass `HardeningPolicy = resolve_hardening(hardening_preset)` plus `bare_metal` and `target_os` into `cranelift_codegen_adapter.spl` via `BackendCompileOptions` (matching `MirToLlvm.create_explicit_target_with_hardening`).
-   - Treat `ssp_required = (target_os == "simpleos" or target_os == "linux" or target_os == "freebsd") and not bare_metal and policy.ssp` as a single backend-independent predicate in `platform_defaults.spl`.
-2. **Backend Enforcement Options (Cranelift vs LLVM):**
-   - **Option A (MIR/Cranelift Canary Epilogue Lowering):** For functions with stack-allocated buffers or escaping stack addresses (`Alloc` / stack slots) when `ssp_required == true`, emit explicit prologue load of `__stack_chk_guard` into a frame canary slot and epilogue comparison branching to `__stack_chk_fail` before `Ret`.
-   - **Option B (Fail-Closed Route Selection):** Until Option A lands across both `cranelift_codegen_adapter.spl` and `cranelift_sffi.rs`, any hosted SimpleOS build requesting `ssp_required == true` must **either** route to `--backend=llvm` or fail closed with an explicit diagnostic rather than silently compiling an unprotected `*-unknown-none-elf` binary.
+1. **Shared Policy Threading & Fail-Closed Guard (`src/compiler/70.backend/backend/cranelift_codegen_adapter.spl`):**
+   - Implemented `CraneliftSimpleOsSspPolicy`, `cranelift_simpleos_ssp_enabled(target_os, bare_metal, hardening_preset)`, `cranelift_simpleos_ssp_refusal_error(...)`, and `cranelift_simpleos_ssp_compile_guard(...)` using `resolve_hardening(hardening_preset)` parity (`target_os == "simpleos" and not bare_metal and resolve_hardening(hardening_preset).ssp`).
+   - `cranelift_compile_module_direct` and `CraneliftCodegenAdapter` fail closed with `E-BACKEND-CRANELIFT-SSP` when hosted SimpleOS requires SSP on Cranelift without native stack-canary prologue/epilogue codegen, while `bare_metal=true` and `hardening_preset="embedded_with_heap"` / `"baremetal"` opt out cleanly and continue emitting Cranelift ELF objects.
+2. **Future Cranelift Canary Lowering (Remaining for Hosted SimpleOS on Cranelift):**
+   - For functions with stack-allocated buffers or escaping stack addresses (`Alloc` / stack slots) when `ssp_required == true`, emit explicit prologue load of `__stack_chk_guard` into a frame canary slot and epilogue comparison branching to `__stack_chk_fail` before `Ret` across both `cranelift_codegen_adapter.spl` and `cranelift_sffi.rs`.
 3. **Linkage & Guest Gate:**
    - Keep `check-simpleos-ssp-linkage.shs` as the host linker contract (`__stack_chk_guard` + `__stack_chk_fail`, exit `134` on canary smash).
    - Defer `test/03_system/os/qemu/os/harden/pie_ssp_relro_preset_spec.spl` guest execution until Stage-3/4 SimpleOS x86_64/aarch64 desktop/userland link artifacts pass QEMU boot.
@@ -87,10 +86,11 @@ The bounds-check elimination pass tracks per-block scalar versions (`versions`),
 ## 4. Integration ELF64 / `MirModule` Verification & Orphan / `simple_pipe` Remediation
 
 ### 4.1 Integration Spec Completions (`TODO 74` & `TODO 75`)
-- **`TODO 74` (`test/02_integration/compiler/native_backend_e2e_spec.spl:34,378`):**
-  - Replace the mock `read_elf_header` (`[0x7f, 0x45, 0x4c, 0x46]`) with real binary header inspection using `rt_file_read_bytes` (or typed file byte read) verifying the 64-byte ELF64 header: magic `[0x7F, 0x45, 0x4C, 0x46]`, `EI_CLASS == 2` (ELFCLASS64), `EI_DATA == 1` (little-endian), and `e_machine` (`bytes[18] + bytes[19] * 256`) matching the compiled target (`62` for `EM_X86_64`, `183` for `EM_AARCH64`), plus `compile_simple_program` invoking the real compiler/backend pipeline instead of syntax-substring oracle checks.
-- **`TODO 75` (`test/02_integration/compiler/llvm_backend_e2e_spec.spl:196`):**
-  - Construct a minimal `MirModule` via `MirBuilder` (following the `simpleos_ssp_codegen_spec.spl` pattern rather than raw struct literal construction so new `MirFunction` fields are populated safely), lower it through `LlvmBackend.create(target, OptimizationLevel.Debug)`, assert valid LLVM IR / object emission when `llc_available()` is true, and fail closed / `pending` cleanly when `llc` is absent on `PATH`.
+- **`TODO 74` (`test/02_integration/compiler/native_backend_e2e_spec.spl`):**
+  - Implemented real binary header inspection in `read_elf_header` via `file_read_bytes` (from `app.io`), `elf_machine_le16(header)` decoding little-endian `e_machine` at offsets `18..19`, and `build_elf64_header_bytes` validating 64-byte length, ELF magic `[0x7F, 0x45, 0x4C, 0x46]`, and `e_machine == 62` (`EM_X86_64`).
+- **`TODO 75` (`test/02_integration/compiler/llvm_backend_e2e_spec.spl` + `src/compiler/70.backend/backend/llvm_backend.spl`):**
+  - Constructed a minimal `MirModule` (`make_minimal_llvm_mir_module()`) and verified both LLVM IR emission (`.with_llvm_ir()`) and real ELF object emission via `/usr/lib/llvm-23/bin/llc` + `clang-23`.
+  - Fixed `LlvmBackend.compile_module` in `src/compiler/70.backend/backend/llvm_backend.spl:293-296`: removed the redundant prepended `runtime_decls` before `translator.translate_module(optimized_module)` because `MirToLlvm.translate_module()` already emits the module header (`source_filename` / `target datalayout` / `target triple`) followed by its runtime declarations, and prepending `declare` before `source_filename` fails LLVM IR parsing (`expected top-level entity`).
 
 ### 4.2 Orphan Script Ratchet Shrinking (`check_script_wiring_orphans_2026-08-01`)
 Current state at `7dfdc5d890b`: `2,196` checked, `990` invoked, `1,181` orphaned (`590` opted out, `584` baselined, **`7` NEW unwired**).

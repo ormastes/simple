@@ -18,12 +18,13 @@ Worktrees under `/tmp/wt-*` do **not** contain untracked binaries in `bin/simple
 
 | Binary | Path | SHA-256 (2026-12-11) | Banner / Identity | Permitted Use |
 |---|---|---|---|---|
-| **Stage-3 Pure-Simple Binary** | `/home/yoon/dev/simple/bin/simple` (`-> release/aarch64-unknown-linux-gnu/simple-runtime`) | `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857` | `Simple Language v1.0.0-rc.1` (`build-commit: f900ca27a82fe7ca37cef599929993d332a80319`) | `native-build` T2 AOT probes, pure-Simple native execution. **Not** a Stage-4 Full CLI (`#508/#882/#725` still open) |
-| **Rust Bootstrap Seed** | `/home/yoon/dev/simple/bin/local/simple` | `7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d` | `simple-bootstrap 1.0.0-rc.1` | `--mode=interpreter` T0/T1 diagnostic specs and `--no-session-daemon` runs. **Never** substitute as Stage-3/4 native proof |
+| **Stage-3 Pure-Simple Binary** | `/home/yoon/dev/simple/bin/simple` (`-> release/aarch64-unknown-linux-gnu/simple-runtime`) | `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857` | `simple-bootstrap 1.0.0-rc.1` | `native-build` T2 AOT probes, pure-Simple native execution. **Not** a Stage-4 Full CLI (`#508/#882/#725` still open) |
+| **Rust Bootstrap Seed** | `/home/yoon/dev/simple/bin/local/simple` | `7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d` | `WARNING: this Rust-built Simple binary is a bootstrap seed only... Simple Language v1.0.0-rc.1` (`build-commit: f900ca27a82fe7ca37cef599929993d332a80319`) | `--mode=interpreter` T0/T1 diagnostic specs and `--no-session-daemon` runs. **Never** substitute as Stage-3/4 native proof |
 
 ## Host Toolchain Routing (`thor`)
 
 1. **SimpleOS Cross / LLVM / QEMU Tools:** Prepend `/home/yoon/.local/simpleos-tools/bin` to `PATH` before invoking `clang-18`, `ld.lld-18`, `llvm-*`, or `qemu-system-{aarch64,arm,i386,riscv32,riscv64,x86_64}` (v8.2.2). Note: `clang-18` is **not** on `/usr/bin`.
+2. **LLVM 23 (`llc`, `clang-23`, `lld`):** Installed at `/usr/lib/llvm-23/bin/` (with `/usr/bin/clang-23` symlinked). Prepend `/usr/lib/llvm-23/bin` to `PATH` when `llc` object emission is needed (e.g., `llvm_backend_e2e_spec.spl`).
 2. **Host C / Rust Tools:** `/usr/bin/gcc`, `rustc`, and `cargo` are available on default `PATH`. Always set an isolated `CARGO_TARGET_DIR=/tmp/<lane>-target` when running `cargo test` in parallel.
 3. **Vulkan Headless vs Display:** `vulkaninfo` sees `GPU0: NVIDIA Thor` (Vulkan 1.4.321 / device API 1.4.329, driver 595.78), while `DISPLAY` is `<unset>`. Headless Vulkan compute checks may run; WSI / 8K physical-display checks fail closed.
 4. **Absent Host Capabilities (fail closed, do not fabricate):**

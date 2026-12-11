@@ -471,3 +471,12 @@ Resolved all 37 persistent non-`native_project` failures in `simple-compiler --l
 - **Source inspection of the two targeted tests at `7dfdc5d890b`:**
   - `interpreter_extern::cache_host::tests::opens_a_real_root_and_reads_it_through_a_pinned_file_view` (`src/compiler_rust/compiler/src/interpreter_extern/cache_host.rs:545-580`) is gated `#[cfg(unix)]` and exercises `rt_cache_host_open_root_v1` and `rt_file_view_*` on POSIX tempdirs.
   - `mir::lower::tests::branch_coverage::calls::primitive_field_method_call_is_builtin_qualified` (`src/compiler_rust/compiler/src/mir/lower/tests/branch_coverage/calls.rs:680-696`) was updated under contract commit `b137e4a602b` to assert `MirInst::BoxInt` + `Call` to `rt_value_to_string` (rather than `MethodCallStatic` ending in `.to_string`).
+
+## Targeted Re-measure 2026-12-11 (Integrator, aarch64 Linux @ `b68f6670075` + Plan 3 branch)
+
+- **Command:** `PATH="/usr/lib/llvm-23/bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR=/tmp/plan3_cargo_target timeout 600 cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib -j 4 -- opens_a_real_root primitive_field_method_call_is_builtin_qualified`
+- **Result:** Exit status **`0`** (`4m 33s` build + `0.01s` run):
+  - `interpreter::interpreter_extern::cache_host::tests::opens_a_real_root_and_reads_it_through_a_pinned_file_view ... ok`
+  - `mir::lower::tests::branch_coverage::calls::primitive_field_method_call_is_builtin_qualified ... ok`
+  - `test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 5975 filtered out`
+- **Disposition:** Kept `open` because `pipeline::native_project` (18 failures recorded 2026-12-08, e.g., missing `<sqlite3.h>`, `core_c` ABI probe exit 44, Stage-4 archive/capsule expectations) was not re-run in this targeted slice.
