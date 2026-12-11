@@ -3407,6 +3407,7 @@ impl<'a> MirLowerer<'a> {
     pub(super) fn emit_block_array_releases(&mut self, stmts: &[HirStmt]) -> MirLowerResult<()> {
         self.emit_block_struct_releases(stmts)?;
         self.emit_block_string_final_drops(stmts)?;
+        self.emit_capture_snapshot_frees(stmts)?;
         if !self.block_array_release || self.block_release_ready.is_empty() {
             return Ok(());
         }
@@ -3442,6 +3443,27 @@ impl<'a> MirLowerer<'a> {
                 if self.array_move_sites.string_final_drop_locals.contains(local_index) {
                     self.emit_string_local_drop(*local_index)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Todo 1139: the end of the statement list declaring an only-called
+    /// `val f = \..` releases that closure's creation snapshots.
+    fn emit_capture_snapshot_frees(&mut self, stmts: &[HirStmt]) -> MirLowerResult<()> {
+        if self.capture_snapshot_frees.is_empty() {
+            return Ok(());
+        }
+        for stmt in stmts {
+            let HirStmt::Let { value: Some(value), .. } = stmt else {
+                continue;
+            };
+            let HirExprKind::Lambda { body, .. } = &value.kind else {
+                continue;
+            };
+            let key = &**body as *const HirExpr as usize;
+            for allocation in self.capture_snapshot_frees.remove(&key).unwrap_or_default() {
+                self.emit_capture_free(allocation, None)?;
             }
         }
         Ok(())
@@ -3872,10 +3894,22 @@ impl<'a> MirLowerer<'a> {
     /// computed, and it is never one of these arrays.
     fn emit_exit_array_releases(&mut self, stmt: &HirStmt) -> MirLowerResult<()> {
         self.emit_exit_struct_releases(stmt)?;
+        let key = stmt as *const HirStmt as usize;
+        if !self.capture_snapshot_frees.is_empty() {
+            if let Some(bodies) = self.capture_plan.exit_bodies.get(&key) {
+                // Other paths can still reach this list's fallthrough. Only
+                // fallthrough consumes the compile-time cleanup registration.
+                let frees: Vec<_> = bodies.iter()
+                    .filter_map(|body| self.capture_snapshot_frees.get(body))
+                    .flatten().copied().collect();
+                for allocation in frees {
+                    self.emit_capture_free(allocation, None)?;
+                }
+            }
+        }
         if !self.block_array_release || self.block_release_ready.is_empty() {
             return Ok(());
         }
-        let key = stmt as *const HirStmt as usize;
         let Some(locals) = self.array_move_sites.exit_release_locals.get(&key).cloned() else {
             return Ok(());
         };
