@@ -1309,10 +1309,12 @@ dependencies that were only SHA-256 and `c-driver -> std-sosix-base`, and gains
   `internal_export` to a friend package holds (friend call admitted, non-friend
   import refused with "friend-scoped symbol ... is not visible"), but a
   non-friend module could still build the class directly with a no-op
-  `reverify` closure (`run`, also with `SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY=1`,
-  and `compile` accept it). Today a forged instance still goes through
-  `verify_v2` at claim; after the split it would not, so the split waits for
-  aggregate-constructor visibility to be enforced by default.
+  `reverify` closure (`run` and `compile` accept it). The pure-Simple HIR
+  lowering refuses that constructor only under the opt-in
+  `SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY=1` (`hir_lowering/types.spl`), and the
+  seed does not run that check. Today a forged instance still goes through
+  `verify_v2` at claim; after the split it would not. Not applied; needs a
+  Fable/owner call.
 
 **Moves follow-ups (2026-12-10).** `app/dap/nogc_sync_mut/dap_comm_adapter`
 is deleted: after `baremetal/mod` dropped its unused import nothing imports the
