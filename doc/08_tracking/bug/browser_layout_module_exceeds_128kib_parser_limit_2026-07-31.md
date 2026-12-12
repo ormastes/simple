@@ -111,3 +111,18 @@ Re-measured: `..._layout_engine.spl` 588,539 B, `..._layout_foundation.spl`
 296,140 B, `..._decl_apply.spl` 229,833 B, `..._paint_draw_ir.spl` 212,705 B,
 `..._core.spl` 185,286 B — all far over 131,072 B. Blocked: needs the dedicated
 lossless module-split lane described above (owner sequencing), not a bug-sweep edit.
+
+## Feasibility measurement 2026-12-12 (lossless-split lane, origin/main c08bb22d177)
+Ten family files are over 131,072 B (renderer 157,328; core 185,286;
+decl_apply 229,833; foundation 148,447; layout_engine 588,539;
+layout_foundation 296,140; paint_draw_ir 212,705; paint_layout 171,192;
+paint_primitives 142,524; paint_raster 155,663). Top-level item scan:
+`..._layout_engine.spl:4217` `layout_with_style_flow` is ONE function of
+**362,691 B**, inside a 66-definition mutual-recursion cluster of ~491 KB.
+**BLOCKED:** no byte-for-byte split can put that body under 128 KiB; the repair
+guide forbids editing bodies. Closing this needs an owner decision to allow a
+body-level refactor of `layout_with_style_flow` (extract per-display-mode
+helpers), which is a behaviour-risk change, not a structural split. Splitting
+only the other nine files would still leave the guard red, so no code moved.
+No compiler-side 128 KiB limit was found by grep in `src/compiler`; the limit
+is the spec guard's policy. Status stays OPEN.
