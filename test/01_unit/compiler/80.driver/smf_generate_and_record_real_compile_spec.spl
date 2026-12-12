@@ -1,0 +1,91 @@
+# A REAL compile through the interpret-cache row writer must produce a row the
+# interpret cache admits (todo 1213; bug
+# smf_interpret_cache_never_admits_default_writer_rows_2026-12-12).
+# smf_interpret_cache_default_writer_admit_spec proves admission over a
+# hand-assembled image; this spec runs compile_to_smf_with_options for real.
+# Red before: the SMF packager stamped no compile-options record (.simple_meta
+# kind 2), so validate_smf refused every generated SMF ("SMF missing compile
+# options hash") and smf_generate_and_record_v1 never wrote a row.
+# Needs a seed built from 6e62330f4a3 or later (rt_file_view_map_ro_open_v1).
+# Pid-keyed names; after_each removes the files and the manifest row, since
+# build/smf/manifest.sdn is shared with other specs.
+# @req RB-LOAD-01
+use std.spec.{describe, it, expect, after_each}
+use std.spec.step
+
+use std.io_runtime.{dir_create_all, file_read_bytes_result}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_delete}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use compiler.driver.cache.cache_validator.{source_to_cache_path}
+use compiler.driver.cache.compile_options_hash.{compile_options_hash_to_bytes}
+use compiler.driver.driver_api_compile_single.{smf_expected_compile_options_hash}
+use compiler.backend.linker.smf_meta.{smf_meta_compile_options_bytes}
+use compiler.driver.watcher.watcher_types.{WatcherRequest, WatcherRequestKind, watcher_config_default, watcher_request_for_config}
+use compiler.driver.watcher.smf_manifest.{load_smf_manifest_checked, smf_manifest_remove, save_smf_manifest}
+use compiler.driver.driver_api_interpret.{smf_cached_admit_path}
+use compiler.driver.watcher.watcher_client.{smf_generate_and_record_v1}
+
+val DIR: text = "build/smf"
+val SRC: text = "fn main():\n    print \"smf-real-compile\"\n"
+
+var spec_planted: [WatcherRequest] = []
+
+fn smf_of(req: WatcherRequest) -> text:
+    source_to_cache_path(req.source_path, DIR, ".smf")
+
+fn planted_request(tag: text) -> WatcherRequest:
+    dir_create_all(DIR)
+    val path = "{DIR}/sgrrc_{getpid()}_{tag}.spl"
+    file_atomic_write(path, SRC)
+    val req = watcher_request_for_config(path, WatcherRequestKind.Smf, watcher_config_default())
+    spec_planted.push(req)
+    req
+
+fn generate(req: WatcherRequest) -> Result<text, text>:
+    smf_generate_and_record_v1(req.source_path, smf_of(req), req.backend, req.opt_level,
+        req.release, req.debug_info, req.gc_off, req.profile, req.allowed_families,
+        req.native_target)
+
+fn verdict(req: WatcherRequest) -> text:
+    match smf_cached_admit_path(req.source_path):
+        case Ok(v):
+            match v:
+                case Some(p): p
+                case None: "<miss>"
+        case Err(e): "<refused: {e}>"
+
+fn cleanup(req: WatcherRequest):
+    file_delete(req.source_path)
+    file_delete(smf_of(req))
+    val manifest_path = "{DIR}/manifest.sdn"
+    match load_smf_manifest_checked(manifest_path):
+        case Ok(m):
+            val _ = save_smf_manifest(smf_manifest_remove(m, req.source_path), manifest_path)
+        case Err(_):
+            pass_do_nothing
+
+describe "smf_generate_and_record_v1 over a real compile":
+    after_each:
+        for planted in spec_planted:
+            cleanup(planted)
+        spec_planted = []
+
+    it "stamps the request's compile-options record into the generated SMF":
+        step("compile with watcher_config_default, read .simple_meta kind 2")
+        val req = planted_request("stamp")
+        val generated = generate(req)
+        val image = file_read_bytes_result(smf_of(req))
+        expect(image.is_ok()).to_equal(true)
+        val expected = smf_expected_compile_options_hash(req.backend, req.opt_level,
+            req.release, req.debug_info, req.gc_off, req.profile, req.allowed_families,
+            req.native_target).unwrap()
+        expect(smf_meta_compile_options_bytes(image.unwrap())).to_equal(compile_options_hash_to_bytes(expected))
+        expect(generated.is_ok()).to_equal(true)
+
+    it "records a row that smf_cached_admit_path admits":
+        step("default watcher request -> generate + record -> admit")
+        val req = planted_request("admit")
+        expect(verdict(req)).to_equal("<miss>")
+        val generated = generate(req)
+        expect(generated).to_equal(Ok(smf_of(req)))
+        expect(verdict(req)).to_equal(smf_of(req))
