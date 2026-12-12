@@ -118,20 +118,33 @@ fn _surface_tui_body(snapshot: UiAccessSnapshot, actionables: [UiSurfaceActionab
         val marker = if a.focused: ">" else: " "
         val state = if a.enabled: "" else: " disabled"
         val actions = a.actions.join(",")
-        lines.push("{marker} {a.role} \"{a.label}\" ref={a.canonical_id} actions={actions}{state}")
+        val label = escape_json(a.label)
+        lines.push("{marker} {a.role} \"{label}\" ref={a.canonical_id} actions={actions}{state}")
     lines.join("\n")
 
 fn _surface_has_adapter(kind: text) -> bool:
     kind == UI_SURFACE_TUI or kind == UI_SURFACE_WEB
 
-fn _surface_body_shows(frame: UiSurfaceFrame, canonical_id: text) -> bool:
+fn _surface_web_nodes(body: text) -> text:
+    """The web body up to the end of its `nodes` array. `recent_events` is
+    the last pair and its entries carry `canonical_id` too, so an id that only
+    appears in an event must not count as shown."""
+    val end = body.index_of("],\"recent_events\":")
+    if end < 0:
+        return body
+    body.substring(0, end + 1)
+
+fn _surface_body_shows(frame: UiSurfaceFrame, a: UiSurfaceActionable) -> bool:
     """Whole-id match in the body format of the frame's surface kind, so
-    `sheet:s1#A1` is not found inside `sheet:s1#A10`. A kind without an
-    adapter has no known body format and shows nothing."""
+    `sheet:s1#A1` is not found inside `sheet:s1#A10`. The TUI match is
+    anchored on the escaped label's closing quote, so a label that spells
+    ` ref=<id> actions=` cannot show another element. The web match only
+    looks at the `nodes` array. A kind without an adapter has no known body
+    format and shows nothing."""
     if frame.surface_kind == UI_SURFACE_TUI:
-        return frame.body.contains(" ref=" + canonical_id + " actions=")
+        return frame.body.contains("\"" + escape_json(a.label) + "\" ref=" + a.canonical_id + " actions=")
     if frame.surface_kind == UI_SURFACE_WEB:
-        return frame.body.contains("\"canonical_id\":\"" + escape_json(canonical_id) + "\"")
+        return _surface_web_nodes(frame.body).contains("\"canonical_id\":\"" + escape_json(a.canonical_id) + "\"")
     false
 
 fn _surface_key(a: UiSurfaceActionable) -> text:
@@ -195,12 +208,12 @@ pub fn ui_surface_frame_parity(left: UiSurfaceFrame, right: UiSurfaceFrame) -> U
             only_left.push(a.canonical_id)
         elif _surface_key(a) != _surface_key(right.actionables[idx]):
             differing.push(a.canonical_id)
-        if not _surface_body_shows(left, a.canonical_id) and not hidden.contains(a.canonical_id):
+        if not _surface_body_shows(left, a) and not hidden.contains(a.canonical_id):
             hidden.push(a.canonical_id)
     for b in right.actionables:
         if _surface_find(left.actionables, b.canonical_id) < 0:
             only_right.push(b.canonical_id)
-        if not _surface_body_shows(right, b.canonical_id) and not hidden.contains(b.canonical_id):
+        if not _surface_body_shows(right, b) and not hidden.contains(b.canonical_id):
             hidden.push(b.canonical_id)
     val revision_match = left.revision == right.revision
     val ok = revision_match and only_left.len() == 0 and only_right.len() == 0 and differing.len() == 0 and hidden.len() == 0
