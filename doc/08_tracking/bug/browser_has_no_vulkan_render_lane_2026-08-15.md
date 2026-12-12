@@ -210,3 +210,33 @@ this newer tip; no rerun of the docker/lavapipe lane — Linux-only).**
   classified seed-owned. Grant unchanged: re-vendor rspirv 0.12 with the
   `dr/build/` tree intact, then add the driver feature forwarding
   `simple-runtime/vulkan` + `simple-compiler/vulkan`.
+
+## 2026-12-12 — Gap 1 fixed: vulkan lane now GPU-paints (evidence: MoltenVK, not native Vulkan)
+
+`src/app/browser/render_lane.spl` gained `browser_render_html_vulkan_gpu_paint`,
+which routes the web layout draw list through the existing engine2d Vulkan
+backend (`simple_web_render_html_to_readback_with_engine2d_backend(..., "vulkan")`,
+pinned SPIR-V pipelines) and returns the device readback.
+`browser_render_html_vulkan` tries it first; only when that yields no
+`device_readback` does it fall back to CPU paint + Vulkan present, then to
+`software` with a reason (provenance contract unchanged).
+
+Evidence, macOS arm64 (Apple M4), **MoltenVK 1.4.1 (Vulkan-on-Metal), not a
+native Vulkan driver**: `VK_ICD_FILENAMES=/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json`,
+seed built from this tree (`cargo build --release --bin simple`, 154 `rt_vulkan*` exports).
+64x32 page with a 32x16 red div:
+
+```
+cpu_len=2048 cpu_nonwhite=512
+gpu_paint backend=vulkan reason= len=2048 nonwhite=512
+lane backend=vulkan reason= len=2048 nonwhite=512
+```
+
+Regression: `test/01_unit/browser_engine/browser_vulkan_lane_spec.spl`
+("gpu-paints through engine2d with honest provenance") — 5/5 pass on MoltenVK;
+the case also passes on a Vulkan-less host via the `software`+reason branch.
+
+Not done here: `scripts/check/browser_vulkan_evidence.spl` does not compile on
+the current tree (E1003 in `src/lib/common/ui/compare_view.spl` `_cv_max`
+receiving `f64`) — separate defect; compiler-side SPIR-V (`--features vulkan`)
+not re-checked. Status: Gap 1 FIXED; record stays open for those items.
