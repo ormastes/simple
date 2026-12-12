@@ -1,6 +1,6 @@
 # Seed for-in struct copy is shallow and released per iteration: Stage 2 SEGV (2026-12-12)
 
-**Status:** mitigated (copy narrowed to assigned bindings); root cause open.
+**Status:** root-caused (todo 1215). The copy is a borrowed-fields copy that is never released; both SEGVs were the struct-key address-identity miss. See "Root fix".
 
 ## Symptom
 
@@ -70,3 +70,68 @@ New fixtures: `pos_plain_for_index_key_write` and `pos_plain_for_array_field_met
 - **One root walker.** `field_chain_root` (array_move.rs and lowering_core.rs) was identical to `place_root_local` and is removed. `write_root_local` now delegates to it.
 
 New fixtures: `pos_plain_for_array_field_index_write`, `pos_plain_for_array_field_index_field_write` (no copy) and `neg_plain_for_any_field_method` (a method on an `Any` field keeps the copy).
+
+## Root fix (todo 1215, 2026-12-12)
+
+**Measured first, before choosing.** A MIR probe lowered a for-in binding
+that is field-written (`v.x = 99`, so it is copied), a `val w = arr[i]` Let
+copy and a `val w = a` Let copy of a struct with `[i64]`, `text` and nested
+value-struct fields. It used both `lower_to_mir` (native, Stage 2's lane)
+and `lower_to_mir_jit` (block-end releases on). Every function had its
+`AggregateCopy`, and **none** had a release of the copy: no `rt_free`,
+`rt_array_free`, string drop or object release. The block-end release from
+`c79c76031db` frees only `Let` locals that `array_move` proved fresh
+(`block_release_ready`). A for-in pattern local is not a `Let`, and an
+`AggregateCopy` of a place is never a fresh-buffer source. The release that
+"Cause" above describes does not exist at this tip.
+
+**What the two SEGVs really were.** Both faults read `nil` (`x19 = 3`) from a
+dict lookup. `rt_core_dict_hash` hashes a struct key by its block address.
+- SEGV 1: `for key in module.functions.keys(): val function = module.functions[key]`.
+  The copied `key` misses, so `function` is nil
+  (`stage2_for_keys_struct_key_copy_misses_dict_2026-12-12.md` shows the same
+  lldb evidence).
+- SEGV 2: `functions[key] = ...` stores the copy as a new key, so the original key misses afterwards.
+
+This is why the "never copy" diagnostic passed and the "Let elision off,
+for-in copy forced on" diagnostic still crashed. It also explains why
+narrowing the copy to bindings that are written through fixed both.
+
+**Choice: (b), borrowed-fields copy, as the seed already does for `val w = v`.**
+Site-G Lets make the same shallow `AggregateCopy` (deep only for nested
+value-struct fields, `struct_deep_fields`). They avoid the hazard because the
+only release a Let copy ever gets is `returned_struct_free`'s
+`bind_locals` release. That release frees the copy's OUTER block, plus the
+deep-copied inner value blocks only when every mention is a scalar field
+chain. It never frees an array or text word ("Only the outer block is
+released. A field read may have handed out an inner word"). The for-in copy
+now follows that rule explicitly: it owns its outer and deep-copied blocks,
+borrows every array/text word, and is never released through its fields.
+- (a) refcount++ per shared field was rejected. Arrays and text in the seed
+  ABI are not refcounted words that a struct copy can retain. The S1
+  release is an unconditional `rt_array_free` of a *proven-unique* buffer
+  (see the TODO on `emit_block_array_releases`), so a retain would balance nothing.
+- (c) deep copy was rejected. It costs an O(size) copy of every array per
+  iteration, and it changes the identity of array fields that code compares or keys by address.
+
+Pinned by `src/compiler_rust/compiler/tests/for_in_struct_copy_release_jit.rs`:
+- MIR, both lanes: a copied binding (field writes, `me` methods) has no release call.
+- JIT vs interpreter, 50 rounds of field-writing, `me`-method and
+  field-reassigning loops: every source element's arrays, text and
+  nested fields stay intact and unchanged.
+
+**Escape-only bindings stay uncopied, on purpose.** Restoring the copy for
+returned, captured or passed bindings would bring SEGV 1 back. A copied key
+returned to a caller that does `d[k]` misses just the same. Passing `v` to a
+function that writes its parameter already keeps value semantics without a
+caller copy: the callee keeps its site-J entry copy whenever it writes a
+non-`mut` struct parameter (`site_j_keeps_entry_copy`). That is pinned by
+`passing_loop_binding_to_writer_relies_on_callee_entry_copy` in
+`for_loop_struct_copy_elision.rs`. `mut` parameters alias by design.
+
+**Remaining.**
+- The per-iteration copy's outer block leaks, which is safe but not reclaimed.
+  An outer-only free (like `bind_locals`) is sound only when every mention is
+  a field chain and the block's scope token permits release.
+- Returned or captured loop elements alias the source until struct keys stop
+  hashing by address. That is the same as before `87396e4`.

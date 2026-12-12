@@ -8,8 +8,10 @@
 //!
 //! Negative: assigning or field-writing the binding (`v.x = ...`), or calling
 //! a method on it or its fields, keeps the private copy so value semantics
-//! hold. Escape-only bindings do not get the shallow per-iteration copy because
-//! releasing its aliased fields corrupts the source element.
+//! hold. Escape-only bindings do not get the per-iteration copy: a struct
+//! dict key hashes by address, so a copied key that reaches `d[k]` misses.
+//! The copy itself is a borrowed-fields copy that is never released
+//! (tests/for_in_struct_copy_release_jit.rs).
 //!
 //! Bug: doc/08_tracking/bug/for_loop_struct_copy_per_iteration_alloc_2026-11-05.md
 
@@ -53,6 +55,16 @@ struct Holder:
 
 fn take(m: Memo) -> i64:
     m.x
+
+fn writer(m: Memo) -> i64:
+    m.x = 5
+    m.x
+
+fn pos_plain_for_passes_to_writer(arr: [Memo]) -> i64:
+    var sum = 0
+    for v in arr:
+        sum = sum + writer(v)
+    sum
 
 fn pos_plain_for_read_only(arr: [Memo]) -> i64:
     var sum = 0
@@ -274,9 +286,9 @@ fn mutated_or_source_changing_struct_loop_bindings_keep_private_copy() {
 }
 
 /// A for-in binding that only escapes (returned, passed, captured,
-/// or read while the collection is mutated) is not copied per iteration: the
-/// copy is shallow and its fields are released at iteration end, which left
-/// the source element's arrays dangling and segfaulted the Stage 2 compiler.
+/// or read while the collection is mutated) is not copied per iteration: a
+/// copied struct key that reaches `d[k]`, here or in a caller it is returned
+/// to, misses (struct keys hash by address). Both Stage 2 SEGVs were that miss.
 /// Bug: doc/08_tracking/bug/seed_for_in_struct_copy_shallow_release_stage2_segv_2026-12-12.md
 #[test]
 fn escaping_only_struct_loop_bindings_skip_shallow_per_iteration_copy() {
@@ -288,4 +300,14 @@ fn escaping_only_struct_loop_bindings_skip_shallow_per_iteration_copy() {
     ] {
         assert_eq!(aggregate_copies_in(name), 0, "{name} must not emit a per-iteration AggregateCopy");
     }
+}
+
+/// Passing an uncopied loop binding to a function that writes its non-`mut`
+/// parameter keeps value semantics without a caller-side copy: the callee's
+/// site-J entry copy (`site_j_keeps_entry_copy`) is kept because the callee
+/// writes the parameter, so the source element is never written through.
+#[test]
+fn passing_loop_binding_to_writer_relies_on_callee_entry_copy() {
+    assert_eq!(aggregate_copies_in("pos_plain_for_passes_to_writer"), 0, "caller makes no per-iteration copy");
+    assert!(aggregate_copies_in("writer") >= 1, "a callee that writes its struct parameter keeps the entry copy");
 }
