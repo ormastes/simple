@@ -1,0 +1,55 @@
+"""
+# A name's absent categories must not veto its selected export
+
+Prevention for the export-origin projection in
+`module_surface_selected_exports_v1.spl`: every bare `export name` gets one
+selection row per declaration category, so all but one of them have no
+candidate. Those empty rows once marked the name incompatible and dropped the
+origin of every bare facade export. A real conflict (two sibling owners) must
+still publish no origin.
+"""
+
+use std.spec.*
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.config.{Logger}
+use compiler.frontend.parser_types.{Module}
+use compiler.frontend.frontend.{parse_full_frontend}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+fn make_logger() -> Logger:
+    Logger(level: 0)
+
+fn origins_of(providers: Dict<text, text>, facade_source: text) -> [text]:
+    val log = make_logger()
+    var modules: Dict<text, Module> = {}
+    var sources: [SourceFile] = []
+    for name in providers.keys():
+        modules[name] = parse_full_frontend(providers[name], name, name, log)
+        sources = sources.push(SourceFile(path: name.replace(".", "/") + ".spl",
+            content: providers[name], module_name: name))
+    modules["pkg.__init__"] = parse_full_frontend(facade_source, "pkg.__init__", "pkg.__init__", log)
+    sources = sources.push(SourceFile(path: "pkg/__init__.spl", content: facade_source,
+        module_name: "pkg.__init__"))
+    val surfaces = module_surfaces_from_test_modules(modules, sources).unwrap()
+    val facade = surfaces.surfaces[surfaces.index_by_name["pkg.__init__"]]
+    var out: [text] = []
+    for name in ["tick", "TickSpan", "LIMIT"]:
+        if facade.export_origins.contains_key(name):
+            out = out.push("{name}@{facade.export_origins[name].owner_module}")
+    out
+
+describe "bare facade export origins":
+    it "publishes the origin of a function, a struct and a constant":
+        val provider = "struct TickSpan:\n    value: i64\nval LIMIT: i64 = 3\npub fn tick() -> i64:\n    42"
+        expect(origins_of({"pkg.time_ops": provider}, "export tick, TickSpan, LIMIT")).to_equal(
+            ["tick@pkg.time_ops", "TickSpan@pkg.time_ops", "LIMIT@pkg.time_ops"])
+
+    it "publishes nothing for a name two siblings both declare":
+        val one = "pub fn tick() -> i64:\n    1"
+        val two = "pub fn tick() -> i64:\n    2"
+        expect(origins_of({"pkg.one": one, "pkg.two": two}, "export tick")).to_equal([])
+
+    it "publishes a named re-export despite the unavailable bitfield row":
+        val provider = "pub fn tick() -> i64:\n    42"
+        expect(origins_of({"pkg.time_ops": provider}, "export use pkg.time_ops.\{tick\}")).to_equal(
+            ["tick@pkg.time_ops"])

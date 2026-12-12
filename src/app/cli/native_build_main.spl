@@ -87,7 +87,7 @@ use app.cli.shard_worker_reap_v1.{shard_worker_confirm_kill_v1, shard_worker_rea
     shard_pool_poll_quantum_v1, shard_pool_headroom_probe_due_v1, shard_child_wait_bounded_v1}
 use app.cli.shard_pool_live_probe_v1.{shard_pool_live_probe_v1, shard_pool_live_probe_scope_begin_v1,
     shard_pool_live_probe_scope_end_v1}
-use app.cli.native_build_exit_status.{native_build_windows_status_label, native_build_posix_signal, native_build_signal_name, native_build_exit_cause_field_v1, native_build_is_dll_init_failed_v1}
+use app.cli.native_build_exit_status.{native_build_windows_status_label, native_build_posix_signal, native_build_signal_name, native_build_exit_cause_field_v1, native_build_is_dll_init_failed_v1, native_build_pool_crash_summary_v1}
 use app.cli.file_worker_pool_refusal.{file_worker_pool_refusal_v1, file_worker_pool_addressable_budget_kb_v1,
     file_worker_pool_hir_budget_kb_v1, file_worker_pool_mir_budget_kb_v1, file_worker_pool_host_pointer_bits_v1,
     file_worker_pool_serial_memory_admits_v1,
@@ -1604,6 +1604,9 @@ pub struct LedgerShardRunV1:
     all_stopped: bool
     refused_before_spawn: bool
     worker_termination: text = ""
+    # First failing owner's published reason ("owner=<o> unit exit=<n> ..."),
+    # "" when none; carried into the pool's final error text.
+    first_error: text = ""
 
 # Directory holding a ledger queue ("" -> "."), where per-phase measured
 # worker peaks persist across runs. Supports both POSIX '/' and Windows '\'
@@ -2204,9 +2207,12 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     val blocked = hir_shard_recovery_blocked(queue_dir)
     val blocked_reason = if blocked: file_read("{queue_dir}/BLOCKED") else: ""
     val code = if blocked: 1 else: hir_shard_aggregate_exit(failed_workers, failed_modules)
+    val first_error_prefix = "[{label}] first-error "
+    val first_error = if first_error_line.starts_with(first_error_prefix): first_error_line.substring(first_error_prefix.byte_len()) else: first_error_line
     LedgerShardRunV1(code: code, failed_modules: failed_modules,
         total_claims: total_claims, blocked_reason: blocked_reason,
-        all_stopped: all_stopped, refused_before_spawn: false, worker_termination: worker_termination)
+        all_stopped: all_stopped, refused_before_spawn: false, worker_termination: worker_termination,
+        first_error: first_error)
 
 # ===== MIR sharding =========================================================
 #
@@ -3496,12 +3502,13 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
         return mir_queue
     if run.all_stopped and (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") != "1":
         val _cleaned_hir_q = dir_remove_all(hir_queue)
+    val crash = native_build_pool_crash_summary_v1(run.first_error)
     if outcome == "fail":
         eprint "[file-worker] aggregate failure exit={run.code} failed_modules={run.failed_modules} blocked={run.blocked_reason}; link blocked"
-        _shard_aggregate_fail_reason_v1 = "file-worker pool exit={run.code} failed_modules={run.failed_modules} claims={run.total_claims} blocked={run.blocked_reason}; see the [file-worker] owner= lines above"
+        _shard_aggregate_fail_reason_v1 = "file-worker pool {crash}exit={run.code} failed_modules={run.failed_modules} claims={run.total_claims} blocked={run.blocked_reason}; see the [file-worker] owner= lines above"
         return "fail"
     eprint "[file-worker] no MIR module verdict; per-file pool selected, no in-process fallback"
-    _shard_aggregate_fail_reason_v1 = "file-worker pool recorded no MIR module verdict exit={run.code} claims={run.total_claims}"
+    _shard_aggregate_fail_reason_v1 = "file-worker pool {crash}recorded no MIR module verdict exit={run.code} claims={run.total_claims}"
     "fail"
 
 # Reason behind the last "fail" from the per-file pool / capsule shard pre-pass

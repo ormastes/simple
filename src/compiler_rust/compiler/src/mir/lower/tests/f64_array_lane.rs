@@ -198,11 +198,17 @@ fn f32_array_is_unchanged() {
 }
 
 #[test]
-fn non_f64_value_into_f64_array_keeps_the_generic_store() {
-    // Only a statically-f64 value takes the raw store; anything else keeps the
-    // boxed path so the runtime decides (and traps on a packed array).
+fn any_value_into_f64_array_is_checked_before_the_raw_store() {
+    // Since 47c15715a15 (PR #16382, todo 1144; pinned by
+    // test/03_system/feature/usage/numeric_array_literals_spec.spl
+    // `mixed_store_numeric`) HIR wraps an `any` written into a `[f64]` in
+    // `rt_float_array_numeric_input`, which converts a numeric value and
+    // traps (exit 70) on anything else. Only that checked f64 reaches the raw
+    // store, so the runtime still decides; the boxed generic store is gone.
     let mir = compile_to_mir("fn test(a: [f64], v: any):\n    var b = a\n    b[0] = v\n    b.push(v)\n").unwrap();
-    assert_eq!(f64_lane_calls(&mir), 0);
+    assert_eq!(calls(&mir, "rt_float_array_numeric_input"), 2);
+    assert_eq!(calls(&mir, "rt_typed_f64_set"), 1);
+    assert_eq!(calls(&mir, "rt_typed_f64_push"), 1);
 }
 
 #[test]

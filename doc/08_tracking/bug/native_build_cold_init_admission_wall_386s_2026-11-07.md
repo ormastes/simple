@@ -39,3 +39,25 @@ authority gate (not a hot path) and a wrong cache silently weakens admission,
 no change was attempted; the bounded real fix is parallel/digest acceleration
 or an admitted self-hosted compiler, both outside a P3 lane. No in-lane
 change.
+
+---
+## 2026-12-12 measurement (lane goal-scv): linear per-file cost, no fix
+
+`compiler_source_authority_acquire_v1(root, .., ["src"], true)` on synthetic git
+checkouts of tiny `.spl` files (Windows, seed `simple-local-20261205-lazyjit-beta.exe`,
+interpreter):
+
+| files | wall ms | ms/file |
+|---|---|---|
+| 200 | 2031 | 10.2 |
+| 400 | 3117 | 7.8 |
+| 800 | 5499 | 6.9 |
+| 1600 | 13250 | 8.3 |
+| 3200 | 27585 | 8.6 |
+
+Cost grows roughly linearly; no quadratic term is visible in this range (phase
+split not measured). `src` + `test` + `examples/10_tooling` hold 51,807 `.spl` /
+`simple.sdn` files today, so about 6-9 ms per file predicts 310-450 s, matching the
+report. A "well under 30 s" cold init therefore needs either fewer files in the
+baseline (changes what admission covers) or cheaper per-file work (compiled
+binary, parallel digests). Neither was attempted; admission checks are unchanged.

@@ -955,6 +955,10 @@ bootstrap_tree_rss_cap_kill_line() {
 # price); test/01_unit/compiler/driver/native_build_pool_refusal_spec.spl pins
 # the two equal.
 BOOTSTRAP_TREE_RSS_FLOOR_MIR_WORKER_KB=26424115
+# Linux per-file unit worker price, KiB: mirror of product_policy_hir_worker
+# under SIMPLE_FILE_WORKERS=1 (scripts/bootstrap/lib/product-frontend-policy.shs,
+# measured 12004..12111 MiB). The compiler admits unit workers at this price.
+BOOTSTRAP_TREE_RSS_POSIX_FILE_WORKER_KIB=13107200
 bootstrap_tree_rss_two_worker_floor() {
   btr_tf_requested=$1 btr_tf_fit=$2 btr_tf_small=$3 btr_tf_mode=$4
   btr_tf_avail=$5 btr_tf_reserve=$6 btr_tf_ceiling=$7
@@ -1364,20 +1368,29 @@ bootstrap_tree_rss_whole_build_default_export() {
       # worker), which Phase C then refuses when SIMPLE_FILE_WORKERS=1. Keep
       # two-pass / explicit-1 requests untouched and cap at available - reserve
       # and the two-worker default ceiling.
+      # The floor must buy two workers at the price the compiler admits them
+      # (base + 2 x BOOTSTRAP_TREE_RSS_POSIX_FILE_WORKER_KIB). Under that it
+      # only LOWERED the plan cap: 2026-12-12 Lane A (36 GiB scope, available
+      # 37252036 KiB - 24 GiB reserve) cut a 32505856 KiB one-worker plan to a
+      # "2-worker" 12086212 KiB cap; the compiler admitted 0 workers, ran 1
+      # serial unit beside a 3.5 GiB coordinator, and the guard killed it at
+      # unit 4 (rss-cap-exceeded, peak 12109924 KiB). Below the need the
+      # one-worker plan stands.
+      btr_we_need=$((BOOTSTRAP_TREE_RSS_PHASE_BASE_KIB + 2 * BOOTSTRAP_TREE_RSS_POSIX_FILE_WORKER_KIB))
       if [ "${SIMPLE_FILE_WORKERS:-1}" = 1 ] &&
          [ "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" = enforce ] &&
          [ "$btr_we_requested" -ge 2 ] && [ "$bootstrap_tree_rss_plan_workers" -eq 1 ]; then
         btr_we_reserve=$(bootstrap_tree_rss_host_reserve_kib "$bootstrap_tree_rss_host_total_kib" "${2:-}")
         if bootstrap_tree_rss_is_uint "${btr_wb_raw_avail:-}" 15 &&
            bootstrap_tree_rss_is_uint "$btr_we_reserve" 15 &&
-           [ "$bootstrap_tree_rss_plan_cap_kib" -ge 10485760 ] &&
+           [ "$bootstrap_tree_rss_plan_cap_kib" -ge "$btr_we_need" ] &&
            [ "$btr_wb_raw_avail" -gt "$btr_we_reserve" ]; then
           btr_we_headroom=$((btr_wb_raw_avail - btr_we_reserve))
           btr_we_cap=$bootstrap_tree_rss_plan_cap_kib
           [ "$btr_we_cap" -le "$btr_we_headroom" ] || btr_we_cap=$btr_we_headroom
           btr_we_def_ceil=$(bootstrap_tree_rss_ceiling_kib 2 "$bootstrap_tree_rss_host_total_kib")
           [ "$btr_we_cap" -le "$btr_we_def_ceil" ] || btr_we_cap=$btr_we_def_ceil
-          if [ "$btr_we_cap" -ge 10485760 ]; then
+          if [ "$btr_we_cap" -ge "$btr_we_need" ]; then
             bootstrap_tree_rss_plan_workers=2
             bootstrap_tree_rss_plan_cap_kib=$btr_we_cap
             bootstrap_tree_rss_plan_ceiling_kib=0
@@ -1389,6 +1402,8 @@ bootstrap_tree_rss_whole_build_default_export() {
             bootstrap_tree_rss_plan_summary="${bootstrap_tree_rss_plan_summary}; POSIX per-file route: 2 unit workers under ${btr_we_cap} KiB, measured available ${btr_wb_raw_avail} KiB minus reserve ${btr_we_reserve} KiB; compiler re-admission remains authoritative"
           fi
         fi
+        [ "$bootstrap_tree_rss_plan_workers" -eq 2 ] ||
+          bootstrap_tree_rss_plan_summary="${bootstrap_tree_rss_plan_summary}; POSIX per-file floor not applied: 2 unit workers need ${btr_we_need} KiB (base ${BOOTSTRAP_TREE_RSS_PHASE_BASE_KIB} + 2 x ${BOOTSTRAP_TREE_RSS_POSIX_FILE_WORKER_KIB}) within the plan cap and available ${btr_wb_raw_avail:-unknown} KiB minus reserve ${btr_we_reserve:-unknown} KiB"
       fi ;;
   esac
   SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=$bootstrap_tree_rss_plan_cap_kib

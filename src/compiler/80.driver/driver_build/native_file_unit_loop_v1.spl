@@ -59,6 +59,19 @@ pub fn native_file_unit_order_by_class_and_bytes_v1(items: [UnitPoolOrderItemV1]
         i = i + 1
     out
 
+# " hir_unpassed=a,b,c(+n)" naming the unit's HIR claims that never reached
+# PASS (a crashed unit dies inside one of them), "" when all passed.
+pub fn native_file_unit_unpassed_field_v1(unpassed: [text]) -> text:
+    if unpassed.len() == 0:
+        return ""
+    var names = ""
+    var i = 0
+    while i < unpassed.len() and i < 3:
+        names = if names == "": unpassed[i] else: "{names},{unpassed[i]}"
+        i = i + 1
+    val more = if unpassed.len() > 3: "(+{unpassed.len() - 3})" else: ""
+    " hir_unpassed={names}{more}"
+
 # P4/P-G3 worker loop (default in the per-file lane): one compile unit per
 # round (parse -> HIR -> MIR -> object for <= batch modules, one process), no
 # HIR/MIR phase split and no whole-ledger wait. Fail-closed rules:
@@ -105,10 +118,12 @@ pub fn native_file_unit_worker_loop_bounded_v1(invoker: CompileInvoker, owner: t
         val hir_claimed = native_file_worker_owner_claims_v1(hir_queue, hir_owner)
         var closure_incomplete = false
         var hir_all_pass = true
+        var hir_unpassed: [text] = []
         for path in hir_claimed:
             val passed = native_file_worker_terminal_state_v1(hir_queue, path) == "PASS"
             if not passed:
                 hir_all_pass = false
+                hir_unpassed = hir_unpassed.push(path)
             val pending = file_exists(native_file_worker_closure_incomplete_path_v1(mir_queue, path))
             if pending:
                 closure_incomplete = true
@@ -137,7 +152,7 @@ pub fn native_file_unit_worker_loop_bounded_v1(invoker: CompileInvoker, owner: t
                 source_path: source_path, worker_pid: pid))
         if code != 0 or closure_incomplete or hir_sealed < 0 or mir_sealed < 0 or orphan_picks != 0:
             val crash_tag = if native_build_exit_is_crash_v1(code): " crash=true" else: ""
-            val reason = "unit exit={code}{crash_tag} hir_claimed={hir_claimed.len()} mir_claimed={mir_claimed.len()} closure_incomplete={closure_incomplete} orphan_picks={orphan_picks}"
+            val reason = "unit exit={code}{crash_tag} hir_claimed={hir_claimed.len()} mir_claimed={mir_claimed.len()} closure_incomplete={closure_incomplete} orphan_picks={orphan_picks}{native_file_unit_unpassed_field_v1(hir_unpassed)}"
             eprint "[file-worker] owner={owner} {reason}"
             val _recorded = native_file_worker_error_reason_publish_v1(mir_queue, owner, reason)
             return 1
