@@ -81,8 +81,7 @@ fn lower_for_target(
 ) -> crate::mir::MirLowerResult<crate::mir::MirModule> {
     let (signed_word_lane, array_push_returns_header) = crate::mir::target_lowering_abi(target);
     crate::mir::MirLowerer::new()
-        .with_signed_word_lane(signed_word_lane)
-        .with_array_push_returns_header(array_push_returns_header)
+        .with_native_array_abi(signed_word_lane, array_push_returns_header)
         .with_refined_types(&hir_module.refined_types)
         .with_type_registry(&hir_module.types)
         .with_trait_infos(&hir_module.trait_infos)

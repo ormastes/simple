@@ -17,7 +17,7 @@ impl<'a> MirLowerer<'a> {
         // copy the entire buffer. Both size-changing and element writes in
         // the enclosing code then observe the original capture semantics.
         let body_key = body as *const HirExpr as usize;
-        let projected = if params.is_empty() && self.block_array_release && self.capture_plan.scoped(body) {
+        let projected = if params.is_empty() && self.snapshot_captured_arrays && self.capture_plan.scoped(body) {
             self.capture_array_length(body, captures)?
         } else {
             None
@@ -31,7 +31,7 @@ impl<'a> MirLowerer<'a> {
         // iteration. An only-called closure local that this body (nested
         // capture lists counted) never names is unreachable from it: drop it.
         let kept_captures: Vec<usize>;
-        let captures: &[usize] = if self.block_array_release
+        let captures: &[usize] = if self.snapshot_captured_arrays
             && captures.iter().any(|&c| self.capture_plan.is_scoped_closure(c))
         {
             let mut named = Vec::new();
@@ -58,7 +58,7 @@ impl<'a> MirLowerer<'a> {
         // body that writes a captured array works on a private copy of its
         // capture slot, never the closure's (or the parent's) buffer.
         let mut entry_copy_frees: Vec<(usize, VReg)> = Vec::new();
-        if self.block_array_release && !captures.is_empty() {
+        if self.snapshot_captured_arrays && !captures.is_empty() {
             let changed = super::capture_copy::body_unsafe_locals(body);
             let body_stmts = [crate::hir::HirStmt::Expr(body.clone())];
             let plain_frame = !super::returned_struct_free::has_defer(&body_stmts)

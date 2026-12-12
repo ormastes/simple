@@ -375,6 +375,9 @@ pub struct MirLowerer<'a> {
     /// Todo 1139: per lambda depth, the call-entry copies `(capture slot,
     /// owner at allocation)` released on every exit of that body.
     pub(super) capture_copy_frees: Vec<(usize, usize, VReg)>,
+    /// A hosted backend whose runtime supports private array captures and
+    /// their allocation-owner checks. Independent of ordinary local releases.
+    pub(super) snapshot_captured_arrays: bool,
     /// S1 block-end array release (`array_move.rs`): enabled only on the
     /// in-process JIT lane (`lower_to_mir_jit`); other lanes keep the leak.
     pub(super) block_array_release: bool,
@@ -707,6 +710,7 @@ impl<'a> MirLowerer<'a> {
             capture_snapshot_release: false,
             capture_snapshot_frees: HashMap::new(),
             capture_copy_frees: Vec::new(),
+            snapshot_captured_arrays: false,
             block_array_release: false,
             struct_releases: true,
             literal_releases: false,
@@ -817,6 +821,7 @@ impl<'a> MirLowerer<'a> {
             capture_snapshot_release: false,
             capture_snapshot_frees: HashMap::new(),
             capture_copy_frees: Vec::new(),
+            snapshot_captured_arrays: false,
             block_array_release: false,
             struct_releases: true,
             literal_releases: false,
@@ -2435,6 +2440,20 @@ impl<'a> MirLowerer<'a> {
     /// import allow-list, so any release would make the module uncompilable.
     pub fn with_struct_releases(mut self, enabled: bool) -> Self {
         self.struct_releases = enabled;
+        self
+    }
+
+    /// Select the native array ABI supplied by `target_lowering_abi`.
+    /// Hosted targets have the word lane, stable headers, and the runtime
+    /// entry points used for capture copies and ownership-checked cleanup.
+    pub fn with_native_array_abi(self, signed_word_lane: bool, array_push_returns_header: bool) -> Self {
+        self.with_array_capture_snapshots(signed_word_lane && !array_push_returns_header)
+            .with_signed_word_lane(signed_word_lane)
+            .with_array_push_returns_header(array_push_returns_header)
+    }
+
+    pub(super) fn with_array_capture_snapshots(mut self, enabled: bool) -> Self {
+        self.snapshot_captured_arrays = enabled;
         self
     }
 
@@ -4217,9 +4236,9 @@ impl<'a> MirLowerer<'a> {
                 &self.inject_functions,
                 self.block_array_release.then_some(&self.borrow_summary),
             );
-        // Todo 1139: copies only where their releases are emitted (the JIT
-        // lane); the other lanes keep sharing the buffer.
-        self.capture_plan = if !self.block_array_release || self.array_move_sites.captured_locals.is_empty() {
+        // Capture lifetimes are local to a closure and do not require the
+        // JIT-only block release pass for ordinary parent array locals.
+        self.capture_plan = if !self.snapshot_captured_arrays || self.array_move_sites.captured_locals.is_empty() {
             Default::default()
         } else {
             super::capture_copy::CapturePlan::new(func)

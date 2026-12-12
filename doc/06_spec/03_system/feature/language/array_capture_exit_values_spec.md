@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 4 | 4 | 0 | 0 |
+| 5 | 5 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -88,6 +88,24 @@ expect(capture_on_defer()).to_equal(7)
 
 </details>
 
+#### starts every mutating call from the captured array
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 5 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+var items = [7, 11]
+val length_after_push = \: items.push(5).len()
+expect(length_after_push()).to_equal(3)
+expect(length_after_push()).to_equal(3)
+expect(items.len()).to_equal(2)
+```
+
+</details>
+
 ## At a Glance
 
 | Field | Value |
@@ -95,7 +113,7 @@ expect(capture_on_defer()).to_equal(7)
 | Category | Other |
 | Status | Active |
 | Source | `test/03_system/feature/language/array_capture_exit_values_spec.spl` |
-| Updated | 2026-12-11 |
+| Updated | 2026-12-12 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
@@ -107,8 +125,8 @@ Tests covering array capture by value (todo 1139).
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 4 |
-| Active scenarios | 4 |
+| Total scenarios | 5 |
+| Active scenarios | 5 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

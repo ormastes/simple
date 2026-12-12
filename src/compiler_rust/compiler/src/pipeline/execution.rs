@@ -1174,8 +1174,7 @@ impl CompilerPipeline {
                 .map_err(|e| crate::error::factory::hir_lowering_failed(&e))?;
             let (signed_word_lane, array_push_returns_header) = crate::mir::target_lowering_abi(&target);
             crate::mir::MirLowerer::new()
-                .with_signed_word_lane(signed_word_lane)
-                .with_array_push_returns_header(array_push_returns_header)
+                .with_native_array_abi(signed_word_lane, array_push_returns_header)
                 .with_refined_types(&hir.refined_types)
                 .with_type_registry(&hir.types)
                 .with_trait_infos(&hir.trait_infos)
