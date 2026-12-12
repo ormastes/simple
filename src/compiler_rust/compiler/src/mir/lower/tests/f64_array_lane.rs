@@ -198,11 +198,18 @@ fn f32_array_is_unchanged() {
 }
 
 #[test]
-fn non_f64_value_into_f64_array_keeps_the_generic_store() {
-    // Only a statically-f64 value takes the raw store; anything else keeps the
-    // boxed path so the runtime decides (and traps on a packed array).
+fn erased_value_into_f64_array_is_checked_before_the_raw_store() {
+    // PR #16382 (todo 1144, "use checked conversion before floating-array
+    // writes"): an erased `any` value stored into a floating array passes
+    // through `rt_float_array_numeric_input` (HIR `coerce_array_store`),
+    // which yields an f64 for a float or integer and exits 70 on anything
+    // else (Rust and C runtimes alike), so the raw f64 store never sees a
+    // boxed non-number. Every raw store must be fed by exactly one check.
     let mir = compile_to_mir("fn test(a: [f64], v: any):\n    var b = a\n    b[0] = v\n    b.push(v)\n").unwrap();
-    assert_eq!(f64_lane_calls(&mir), 0);
+    assert_eq!(calls(&mir, "rt_float_array_numeric_input"), 2);
+    assert_eq!(calls(&mir, "rt_typed_f64_set"), 1);
+    assert_eq!(calls(&mir, "rt_typed_f64_push"), 1);
+    assert_eq!(f64_lane_calls(&mir), 2);
 }
 
 #[test]
