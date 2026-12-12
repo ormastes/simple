@@ -26,7 +26,7 @@ use app.io.cli_ops.{_cli_self_exe_via_pid_query, cli_kernel_executable_path}
 use std.common.fs.host_path.{host_is_windows_host}
 use app.cli.native_build_producer_binding.{bootstrap_native_build_producer_binding}
 use app.cli.bootstrap_native_worker_runtime.{native_build_select_worker_runtime, native_build_worker_preflight_code}
-use app.io.file_ops.{path_absolute, file_size_raw, file_exists, file_read, file_append}
+use app.io.file_ops.{path_absolute, file_size_raw, file_exists, file_is_regular_no_follow, file_read, file_append}
 use compiler.common.build_mode_resolver.{build_mode_resolve_with_cap_from_args_v1, build_mode_explain_sdn_v1, build_mode_default_profile_from_args_v1, build_mode_capability_with_bootstrap_args_v1}
 use compiler.backend.linker.mold.{probe_build_mode_capability_v1}
 use app.cli.bootstrap_focused_native_build_args.{focused_native_build_target}
@@ -602,8 +602,11 @@ pub fn native_build_worker_binary_host_runnable(path: text) -> bool:
         return false
     not _native_build_path_is_windows_pe(path)
 
-fn native_build_output_exists(path: text, worker_success: bool) -> bool:
-    if path == "" or not file_exists(path):
+# CLI boundary shared with the artifact spec. The path comes from argv and
+# worker success is the boolean result of the producer receipt check.
+@allow(primitive_api)
+pub fn native_build_output_exists(path: text, worker_success: bool) -> bool:
+    if path == "" or not file_is_regular_no_follow(path):
         return false
     native_build_artifact_valid(true, file_size_raw(path), worker_success)
 
@@ -778,8 +781,7 @@ pub fn native_build_try_preclosure_warm_v1(raw_args: [text]) -> i64:
     # A restore only counts as success when the artifact is really there;
     # otherwise fall through to the worker rather than report a build that
     # produced nothing (native_build_bootstrap_exits0_without_output_binary_2026-12-12).
-    val restored_artifact_present = early.restored and early.state.output_path != "" and
-        file_exists(early.state.output_path)
+    val restored_artifact_present = early.restored and native_build_output_exists(early.state.output_path, true)
     if early.restored and not restored_artifact_present:
         eprint "[native-build-warm] restore reported success but no artifact at '{early.state.output_path}'; running the full build"
     if restored_artifact_present:
@@ -4476,7 +4478,7 @@ fn _run_native_build_worker_request_v1(
         env_unset(FILE_WORKER_LINK_PLACED_ENV_V1)
     val skip_link_worker = not shard_child_run and file_worker_link_placed and
         file_worker_inc_dir != "" and file_worker_inc_producer != "" and
-        effective_output != "" and file_exists(effective_output) and file_size_raw(effective_output) > 0
+        native_build_output_exists(effective_output, true)
     val ice_env_mode = env_get("SIMPLE_ICE_BOUNDARY") ?? ""
     val ice_env_default_or_off = ice_env_mode == "" or ice_env_mode == "off" or ice_env_mode == "0"
     val ice_retries_env = env_get("SIMPLE_ICE_CRASH_RETRIES") ?? ""
@@ -4516,8 +4518,7 @@ fn _run_native_build_worker_request_v1(
         if output_path != "" and not file_exists(output_path) and not output_path.ends_with(".exe") and
                 file_exists(output_path + ".exe"):
             effective_output = output_path + ".exe"
-        val out_present = effective_output != "" and file_exists(effective_output) and file_size_raw(effective_output) > 0
-        output_ok = native_build_output_exists(effective_output, code == 0 and out_present)
+        output_ok = native_build_output_exists(effective_output, code == 0)
     else:
         while true:
             val phase_profile_sink = env_get("SIMPLE_COMPILER_PHASE_PROFILE_FILE") ?? ""
