@@ -850,6 +850,16 @@ extern "C" fn array_free_quarantine_report() {
         eprintln!("[array-free-quarantine] quarantined={count}");
     }
 }
+
+/// Arrays quarantined so far (0 when the quarantine is off): with it on,
+/// the number of `rt_array_free` calls, which tests compare to a loop count.
+pub fn array_free_quarantine_count() -> usize {
+    match array_free_quarantine() {
+        Some(set) => set.lock().map(|set| set.len()).unwrap_or(0),
+        None => 0,
+    }
+}
+
 /// True when `rt_array_free` must quarantine instead of deallocating.
 pub fn array_free_quarantine_enabled() -> bool {
     array_free_quarantine().is_some()
