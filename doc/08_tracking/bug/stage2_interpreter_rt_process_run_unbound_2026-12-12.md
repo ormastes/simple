@@ -1,6 +1,6 @@
 # Stage 2 interpreter cannot run the OpenSBI guest boot scenarios
 
-**Open · P2 · 2026-12-12 · TODO 1215**
+- **Status:** OPEN (P2) — 2026-12-12 · TODO 1215
 
 The standalone test runner with the admitted `fc692e0cd66f` compiler reached
 `test/03_system/app/simpleos/feature/simpleos_rv64_opensbi_guest_boot_spec.spl` in interpreter mode and reported
