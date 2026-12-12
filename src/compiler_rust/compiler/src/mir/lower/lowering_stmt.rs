@@ -3023,8 +3023,8 @@ impl<'a> MirLowerer<'a> {
                 // (doc/08_tracking/bug/seed_for_in_struct_copy_shallow_release_stage2_segv_2026-12-12.md).
                 let elide_for_struct_copy = !self.copies_as_value_struct(element_ty)
                     || !pattern_local.is_some_and(|p| {
-                        super::array_move::stmts_assign_local(body, p)
-                            || super::array_move::stmts_call_method_on_local(body, p)
+                        super::array_move::stmts_write_through_local(body, p)
+                            || super::array_move::stmts_call_method_on_local(body, p, &|ty| self.copies_as_value_struct(ty))
                     });
 
                 // Load current index and get element
