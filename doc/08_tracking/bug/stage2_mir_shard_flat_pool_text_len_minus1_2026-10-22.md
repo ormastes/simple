@@ -1,6 +1,6 @@
 # Stage2 MIR shard: flat-pool encode of MIR artifact sees invalid text handle (rt_string_len == -1), worker stack-overflows
 
-**Status:** fix-implemented-verification-pending (2026-11-06; see "Fix 2026-11-06" at end)
+**Status:** fix-implemented-verification-pending (2026-11-06 encode-boundary check; 2026-12-12 live parse-session port reset -- see "Fix 2026-12-12" at end; native Stage 2 rebuild pending)
 
 Date: 2026-10-22
 Lane: bootstrap-from-scratch, stage2 gate (attempt 36)
@@ -1425,3 +1425,83 @@ int"), so stdout was empty. The spec now runs the child with
 release100-7a0e6fe516f (macOS aarch64): 1/1 PASS; fixture prints the four
 `[flat-pool] capture refused` lines and `sanitize-invalid-text-ok`.
 Stage3 exact-environment repro still pending (status unchanged).
+
+## Fix 2026-12-12: live parse-session port reset left stale text owners (per-file worker path)
+
+**Symptom.** Stage 2 `04e1857a6255...` (release + PR #16440): every per-file
+worker unit of `stage2-compiler-tests` rows `compiler_cli_build` /
+`test_runner_build` exits 1 right after `[build] phase=load_sources ...
+current=complete` with `panic: flat pool encoder string builder append failed
+site=text.value item=0 input_length=-1 result=0` (strict branch of
+`flat_pool_reject_invalid_text`). The 2026-11-06 check only makes this loud
+and safe. The caller here is a STRICT dump, outside the sanitized capture.
+
+**Caller.** `parse_all_streaming_surfaces_in_place_impl`
+(`driver_source_parse_streaming.spl`, wired by f159d0843f2 "wire live IR SHM")
+builds `parse_session_registry_new_v1(parse_session_pool_port_live_v1())`
+when `ir_shm_enabled` and the IR SHM manifest lists a SPAB pack. That calls
+`reset_fn` and then `dump_fn` (`flat_pools_dump_all`, strict) for
+`empty_baseline_blob`. That field is only copied, never read. The yield
+snapshot (`_pso_yield_active_locked`) uses the same reset+dump pair.
+
+**Producer of the bad text.** The live `reset_fn` was only `reset_all_pools()`,
+which resets the TYPE pools. Before the unit's parse, the worker has already
+parsed `__init__.spl` manifests during load_sources, inside transient
+scopes. The per-parse pools that neither `reset_all_pools` nor the driver's
+`ast_reset` re-owns still held those parses' text owners. They dangle once the
+scope is reclaimed (`rt_string_len == -1`). The candidates are:
+- the `par_state` text pools (`par_imported_type_names`, `par_text_slot`,
+  `par_struct_names`, `par_errors`, `par_warnings`), reset only by
+  `parser_init_with_path`;
+- the pending / top-level-visibility / `UNSAFE_ANNOTATIONS` /
+  `ENUM_ATTRIBUTES` / `ENUM_OPEN_REGIONS` and `EXTEND_*` pools, reset only by
+  `parse_module_body`'s prefix.
+
+The native `SIMPLE_POOLDBG=1` trace prints the valid decl-family slots
+(`lexer_state_core_line_slot`='1', `..._pos_slot`='0', `module_path_slot`='')
+and then `enc_text item=0 len=-1`. So the dangling handle is item 0 of the
+first non-empty text pool after `module_path_slot`, within the families
+above. The trace does not name the pool, and it was not pinned further
+natively.
+
+**Native reproduction (no rebuild).** I used the same Stage 2 binary and
+row-shaped argv/env, plus `SIMPLE_IR_SHM_DIR` pointing to a copy of
+`build/lane-a/user-storage/cache/compiler/bootstrap/v1/cas/ir_shm`, whose
+manifest lists `spab_pack_paths: ["frontend.spabpack"]`. It panics in ~1 min
+at the identical point. Four runs without a SPAB-listing manifest went past
+it (`[file-worker] unit picked=70`) and on to codegen. The link to the row is
+INFERRED, not shown: the Stage 2 home's manifest has `spab_pack_paths: []`,
+and the row's exact slab-root resolution (`SIMPLE_IR_SHM_DIR` /
+`SIMPLE_CACHE_DIR` / `machine_cache_root`) was not recovered. A row that
+reads the shared, mutable lane-a slab would also be a hermeticity defect.
+Repro scripts: `/dev/shm/flatpool-repro/{run.sh,run-irshm.sh}`.
+
+**Fix.** `_pso_live_reset` (`src/compiler/10.frontend/parse_session_live_port_v1.spl`)
+now runs the sequence a parse starts from:
+`reset_all_pools()`, then `parser_init_with_path("", "")`, then
+`parser_module_body_pools_reset_v1()`. The last one is the new `pub` function
+holding `parse_module_body`'s reset prefix, and `parse_module_body` now calls
+it. The lexer env that `parser_init_with_path` rewrites
+(`SIMPLE_BOOTSTRAP_LEX_SOURCE/PATH`) is saved and restored, as the parse path
+does. This removes the dangling owners at the source instead of switching the
+dump to sanitize mode.
+
+**Evidence.** `test/01_unit/compiler/frontend/parse_session_live_port_reset_spec.spl`
+(interpreter, seed `/dev/shm/seed-tip-macrofix`). The source carries an
+import, a class, an enum + `extend`, a decorator and a struct:
+- original sources: `outcome=ERROR declared>=4 executed=4 passed=1 failed=3`;
+- `parser_init_with_path` only (no module-body reset): still `failed=3`, so the
+  pending/extend families matter;
+- full fix: `outcome=OK declared>=4 executed=4 passed=4 failed=0`.
+
+`parse_session_owner_spec`, `parse_session_spab_spec` and
+`parser_warning_report_spec` stay OK.
+
+**Remaining.**
+- Native green is unproven. It needs a Stage 2 rebuild with this change, then
+  `TAG=x sh /dev/shm/flatpool-repro/run-irshm.sh`, which should reach
+  `unit picked=` with no panic.
+- Past this point the worker attaches and uses the SPAB pack, a path that has
+  not yet run natively. The claim is "panic removed", not "row green".
+- Env-mirror high-water i64 slots (`ast_decl_mirror_high_slot` etc.) survive
+  the reset by design. They are not text and cannot dangle.

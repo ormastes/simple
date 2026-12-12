@@ -1,0 +1,71 @@
+# Purpose and audience: executable evidence that the live parse-session pool
+# port's reset_fn returns every flat-AST pool family to its pre-parse state,
+# so the registry baseline / yield dumps never re-encode a previous parse's
+# text owners.
+# @req REQ-IR-SHM-PARSE-SESSION
+# @cover src/compiler/10.frontend/parse_session_live_port_v1.spl 80%
+"""
+# Live parse-session pool port reset
+
+Bug stage2_mir_shard_flat_pool_text_len_minus1_2026_10_22 (2026-12-12 path):
+`parse_session_registry_new_v1(parse_session_pool_port_live_v1())` resets and
+then STRICT-dumps all flat pools. The live reset only ran `reset_all_pools()`
+(type pools), so the decl/expr/stmt/parser-state pools still held the
+previous parse's text owners. Natively those dangle once that parse's
+transient scope is reclaimed, and the Stage 2 per-file worker panicked with
+`site=text.value item=0 input_length=-1` right after load_sources whenever an
+IR SHM manifest listed a SPAB pack.
+
+The interpreter has no dangling handles, so the spec pins the contract that
+removes them: after the live reset the dump has the pristine size and carries
+none of the parsed module's names. (Env-mirror high-water i64 slots are
+process-lived by design and may differ, so byte equality is not asserted.)
+"""
+use std.spec
+use compiler.frontend.flat_ast_bridge.{flat_pools_dump_all, parse_and_build_module}
+use compiler.frontend.parse_session_live_port_v1.{parse_session_pool_port_live_v1}
+use compiler.frontend.parse_session_owner_v1.{parse_session_registry_new_v1}
+use compiler.core.parser.{flat_parser_state_dump}
+use compiler.core.parser_decls.{flat_extend_pools_dump, flat_pending_pools_dump}
+
+val RICH_SOURCE = "use probe_mod.ProbeImported\n\npub class ProbeCache:\n    probe_hits: i64\n\npub enum ProbeShape:\n    ProbeDot\n\nextend ProbeShape:\n    complete:\n        probegeom.ProbeSpike(i64)\n\nstruct ProbePoint:\n    probe_x: i64\n\n@deprecated(\"probe_old\")\npub fn probe_add(a: i64, b: i64) -> i64:\n    val s = \"probe_label\"\n    if a > b:\n        return a - b\n    a + b\n"
+
+fn pristine_dump() -> text:
+    val port = parse_session_pool_port_live_v1()
+    (port.reset_fn)()
+    (port.dump_fn)()
+
+fn carries_parse_names(blob: text) -> bool:
+    blob.contains("ProbePoint") or blob.contains("ProbeImported") or blob.contains("ProbeCache") or blob.contains("ProbeShape") or blob.contains("probe_old") or blob.contains("probe_x") or blob.contains("probe_add") or blob.contains("probe_label")
+
+describe "parse session live pool port reset":
+    it "a real parse leaves its names in the flat pools (precondition)":
+        val _m = parse_and_build_module(RICH_SOURCE, "live_port_reset_probe0.spl")
+        expect(carries_parse_names(flat_pools_dump_all())).to_equal(true)
+
+    it "reset after a real parse drops every pool the parse filled":
+        val pristine = pristine_dump()
+        val _m = parse_and_build_module(RICH_SOURCE, "live_port_reset_probe1.spl")
+        val port = parse_session_pool_port_live_v1()
+        (port.reset_fn)()
+        val after_reset = (port.dump_fn)()
+        expect(carries_parse_names(after_reset)).to_equal(false)
+        expect(after_reset.len()).to_equal(pristine.len())
+
+    it "registry baseline taken after a real parse carries nothing from it":
+        val pristine = pristine_dump()
+        val _m = parse_and_build_module(RICH_SOURCE, "live_port_reset_probe2.spl")
+        val reg = parse_session_registry_new_v1(parse_session_pool_port_live_v1())
+        expect(carries_parse_names(reg.empty_baseline_blob)).to_equal(false)
+        expect(reg.empty_baseline_blob.len()).to_equal(pristine.len())
+
+    it "reset re-owns the parser-state, pending and extend families":
+        val _m = parse_and_build_module(RICH_SOURCE, "live_port_reset_probe3.spl")
+        expect(flat_parser_state_dump().contains("ProbeImported")).to_equal(true)
+        expect(flat_pending_pools_dump().contains("ProbeCache")).to_equal(true)
+        expect(flat_extend_pools_dump().contains("ProbeShape")).to_equal(true)
+        val port = parse_session_pool_port_live_v1()
+        (port.reset_fn)()
+        expect(carries_parse_names(flat_parser_state_dump())).to_equal(false)
+        expect(carries_parse_names(flat_pending_pools_dump())).to_equal(false)
+        expect(carries_parse_names(flat_extend_pools_dump())).to_equal(false)
