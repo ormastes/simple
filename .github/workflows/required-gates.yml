@@ -26,7 +26,8 @@ jobs:
   # < 1 min, pre-push < 20 s). It runs the SAME fast, diff-scoped set the
   # pre-push hook runs, against the PR's own base..head range, so enforcement
   # does not depend on local hooks (pushes bypassed the hook that day). The
-  # 47-step ratchet lane below keeps running on every PR and on main as the
+  # release lane also checks SDN and sidecar changes in the combined tree.
+  # The 47-step ratchet lane below keeps running on every PR and on main as the
   # NON-required "(extended)" job; heavy proofs (cargo check, C compile, test
   # sweeps, advisory gates) belong there or post-merge, never here.
   #
@@ -271,6 +272,58 @@ jobs:
             fi
             : > "$RUNNER_TEMP/pr-endpoints-fetched"
           fi
+
+      - name: Verify seals in the release merge tree
+        if: (github.event_name == 'pull_request' && startsWith(github.base_ref, 'release/')) || (github.event_name == 'merge_group' && startsWith(github.event.merge_group.base_ref, 'refs/heads/release/'))
+        shell: sh
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -eu
+          # Event checkout is GitHub's synthetic PR or merge-group commit.
+          # Individually valid heads can merge cleanly and leave two .csm files.
+          _merge=$(git rev-parse HEAD)
+          [ "$_merge" = "$GITHUB_SHA" ]
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # A depth-1 checkout can read the recorded parents without having
+            # either commit available locally yet.
+            _parents=$(git cat-file -p "$_merge" | sed -n '/^$/q; s/^parent //p')
+            _base=$(printf '%s\n' "$_parents" | sed -n '1p')
+            _head=$(printf '%s\n' "$_parents" | sed -n '2p')
+            if [ -z "$PR_HEAD" ] || [ "$_head" != "$PR_HEAD" ]; then
+              echo "Release seal check expected a merge of PR head $PR_HEAD, checked out $_merge"
+              exit 1
+            fi
+          else
+            _base=$QUEUE_BASE
+          fi
+          [ -n "$_base" ]
+          if ! git cat-file -e "$_base^{commit}" 2>/dev/null; then
+            git fetch --no-tags --no-recurse-submodules --quiet --depth=1 --filter=blob:none origin "$_base"
+          fi
+          _changes=$(git diff --name-only --no-renames "$_base" "$_merge" -- '*.sdn' '*.csm')
+          if [ -z "$_changes" ]; then
+            echo "No SDN or seal changes in the release merge tree"
+            exit 0
+          fi
+
+          _seal=$(mktemp -d "$RUNNER_TEMP/merge-seals.XXXXXX")
+          trap 'rm -rf "$_seal"' EXIT
+          git show "$_base:scripts/check/check-sdn-crc32-sealed.shs" > "$_seal/check-sdn-crc32-sealed.shs"
+          git show "$_base:scripts/check/sdn-seal-lib.shs" > "$_seal/sdn-seal-lib.shs"
+          # A sparse clone can fetch all SDN blobs needed by the checker in
+          # one request instead of letting each git grep read fetch separately.
+          git ls-tree -r "$_merge" > "$_seal/tree"
+          awk '$2 == "blob" && $0 ~ /\.(sdn|csm)$/ { print $3 }' "$_seal/tree" | sort -u > "$_seal/want"
+          git cat-file --batch-all-objects --unordered --batch-check='%(objectname)' > "$_seal/objects"
+          sort -u "$_seal/objects" > "$_seal/have"
+          comm -23 "$_seal/want" "$_seal/have" > "$_seal/missing"
+          if [ -s "$_seal/missing" ]; then
+            git -c fetch.negotiationAlgorithm=noop fetch origin --no-tags --no-write-fetch-head \
+              --recurse-submodules=no --filter=blob:none --quiet --stdin < "$_seal/missing"
+          fi
+          sh "$_seal/check-sdn-crc32-sealed.shs" --root "$PWD" --range "$_base..$_merge"
 
       - name: Fast push-tier and contract gates on the PR range
         shell: sh
