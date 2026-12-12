@@ -1,0 +1,50 @@
+# Regression: every CmmParseError built by the expression parser carries the
+# full typed payload (end_column, code, expected). Four sites omitted them, so
+# HIR lowering of app.cmm_lsp.cmm_parser_expr failed with
+# E_ATTR_REQUIRED_UNINIT and blocked the full-CLI native build
+# (Stage 2 compiler-test matrix, release/1.0.0 @ 9fe81537442).
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use app.cmm_lsp.cmm_tokens.{CmmTokenKind, CmmToken}
+use app.cmm_lsp.cmm_parser_core.{CmmParser, CmmParseError, CMM_SYNTAX_ERROR}
+use app.cmm_lsp.cmm_parser_expr
+
+fn expr_parser(tokens: [CmmToken]) -> CmmParser:
+    CmmParser(tokens: tokens, current: 0, errors: [], recover_unclosed: false, warnings: [], parse_diagnostics: [])
+
+fn primary_error(tokens: [CmmToken]) -> CmmParseError:
+    var parser = expr_parser(tokens)
+    match parser.parse_primary():
+        case Err(e): e
+        case Ok(_): CmmParseError(message: "no error", line: -1, column: -1, end_column: -1, code: "", expected: [])
+
+describe "CMM expression parser typed errors":
+    it "reports end of input with the syntax code and a one-column span":
+        step("Parse a primary from an Eof-only token stream")
+        val e = primary_error([CmmToken(kind: CmmTokenKind.Eof, line: 1, column: 1, text: "")])
+        expect(e.message).to_equal("Unexpected end of input, expected expression")
+        expect(e.code).to_equal(CMM_SYNTAX_ERROR)
+        expect(e.line).to_equal(0)
+        expect(e.column).to_equal(0)
+        expect(e.end_column).to_equal(1)
+        expect(e.expected.len()).to_equal(0)
+
+    it "anchors an unexpected token with its code and half-open span":
+        step("Parse a primary from a token no expression starts with")
+        val e = primary_error([CmmToken(kind: CmmTokenKind.RParen, line: 3, column: 5, text: ")"),
+            CmmToken(kind: CmmTokenKind.Eof, line: 3, column: 6, text: "")])
+        expect(e.message).to_equal("Expected expression, found ')'")
+        expect(e.code).to_equal(CMM_SYNTAX_ERROR)
+        expect(e.line).to_equal(3)
+        expect(e.column).to_equal(5)
+        expect(e.end_column).to_equal(6)
+
+    it "builds no partial CmmParseError in the expression parser source":
+        step("Every construction site names end_column, or goes through the core helper")
+        val src = file_read("examples/10_tooling/trace32_tools/cmm_lsp/cmm_parser_expr.spl")
+        val sites = src.split("CmmParseError(message:")
+        var i = 1
+        while i < sites.len():
+            expect(sites[i].contains("end_column:")).to_equal(true)
+            i = i + 1
