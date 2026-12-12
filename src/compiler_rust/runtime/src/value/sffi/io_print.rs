@@ -242,7 +242,12 @@ pub unsafe extern "C" fn rt_print_str(ptr: *const u8, len: u64) {
     } else {
         // Raw bytes: the terminal reassembles multi-byte chars split across calls.
         let mut out = std::io::stdout().lock();
-        if let Err(e) = out.write_all(slice) {
+        let mut r = out.write_all(slice);
+        if matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::InvalidData) {
+            // Windows consoles reject non-UTF-8 bytes; print U+FFFD instead of dropping text.
+            r = out.write_all(String::from_utf8_lossy(slice).as_bytes());
+        }
+        if let Err(e) = r {
             if e.kind() == std::io::ErrorKind::BrokenPipe {
                 std::process::exit(0);
             }
@@ -285,7 +290,12 @@ pub unsafe extern "C" fn rt_eprint_str(ptr: *const u8, len: u64) {
     } else {
         // Raw bytes: the terminal reassembles multi-byte chars split across calls.
         let mut err = std::io::stderr().lock();
-        if let Err(e) = err.write_all(slice) {
+        let mut r = err.write_all(slice);
+        if matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::InvalidData) {
+            // Windows consoles reject non-UTF-8 bytes; print U+FFFD instead of dropping text.
+            r = err.write_all(String::from_utf8_lossy(slice).as_bytes());
+        }
+        if let Err(e) = r {
             if e.kind() == std::io::ErrorKind::BrokenPipe {
                 std::process::exit(0);
             }
