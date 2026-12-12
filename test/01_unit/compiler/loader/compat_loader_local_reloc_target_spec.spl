@@ -12,7 +12,7 @@ without publishing them; the compat loader must do the same.
 # @req: REQ-COMPILER-LINKER-001
 
 use compiler.backend.linker.smf_writer.{SmfWriter, SmfWriterSymbol,
-    SmfWriterSymbolBinding, SmfWriterSymbolType, SmfRelocation, RelocationType}
+    SmfWriterSymbolBinding, SmfWriterSymbolType, SmfRelocation, RelocationType, DataSectionKind}
 use compiler.backend.linker.smf_enums.{Platform, Arch}
 use compiler.loader.module_loader_compat.{ModuleLoader, LoadResult}
 use compiler.loader.loader.smf_mmap_native.{native_mmap_read_bytes}
@@ -192,3 +192,263 @@ describe "compat ModuleLoader Local relocation targets":
                     fail("load round {round} returned an unexpected status")
             loader.unload(path)
             round = round + 1
+
+# Two Local symbols that share one name, each the target of its own Abs64 slot:
+# a 16-byte Global holding both slots (offsets 0 and 8), then `first` at 16
+# and `second` at 24. Relocations name the symbol-table index, so each slot
+# must receive its own target's address (follow-up to #16067 review: the
+# local address map was keyed by name).
+fn compat_local_write_dup_image(path: text, public_name: text, dup_name: text,
+        second_type: SmfWriterSymbolType) -> bool:
+    var writer = SmfWriter.create_target(compat_local_platform(), Arch.X86_64)
+    writer.add_code_section(".text", [0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        195, 0, 0, 0, 0, 0, 0, 0,
+        195, 0, 0, 0, 0, 0, 0, 0])
+    writer.add_symbol(compat_local_symbol_sized(public_name,
+        SmfWriterSymbolBinding.Global, 0, 16))
+    writer.add_symbol(compat_local_symbol(dup_name, SmfWriterSymbolBinding.Local, 16))
+    writer.add_symbol(SmfWriterSymbol(name: dup_name, binding: SmfWriterSymbolBinding.Local,
+        sym_type: second_type, section_index: 0,
+        value: 24, size: 8, layout_phase: 2,
+        is_event_loop_anchor: false, layout_pinned: false))
+    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 1,
+        reloc_type: RelocationType.Abs64, addend: 0))
+    writer.add_relocation(SmfRelocation(offset: 8, symbol_index: 2,
+        reloc_type: RelocationType.Abs64, addend: 0))
+    val image = writer.write()
+    if not image.is_ok():
+        return false
+    var out: [u8] = []
+    for byte in image.unwrap(): out.push(byte as u8)
+    file_write_bytes(path, out)
+
+# A Local data object (not a function) inside the Code section as the target.
+fn compat_local_write_object_image(path: text, public_name: text, object_name: text) -> bool:
+    var writer = SmfWriter.create_target(compat_local_platform(), Arch.X86_64)
+    writer.add_code_section(".text", [0, 0, 0, 0, 0, 0, 0, 0,
+        42, 0, 0, 0, 0, 0, 0, 0])
+    writer.add_symbol(compat_local_symbol(public_name, SmfWriterSymbolBinding.Global, 0))
+    writer.add_symbol(SmfWriterSymbol(name: object_name, binding: SmfWriterSymbolBinding.Local,
+        sym_type: SmfWriterSymbolType.Object, section_index: 0,
+        value: 8, size: 8, layout_phase: 2,
+        is_event_loop_anchor: false, layout_pinned: false))
+    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 1,
+        reloc_type: RelocationType.Abs64, addend: 0))
+    val image = writer.write()
+    if not image.is_ok():
+        return false
+    var out: [u8] = []
+    for byte in image.unwrap(): out.push(byte as u8)
+    file_write_bytes(path, out)
+
+describe "compat ModuleLoader Local relocation targets are keyed by symbol index":
+    it "resolves two same-named Local functions each to its own address":
+        val _ = mkdir_p("build/test")
+        val path = "build/test/compat_local_reloc_dup.smf"
+        expect(compat_local_write_dup_image(path, "compat_lr_dpub", "compat_lr_dup",
+            SmfWriterSymbolType.Function)).to_equal(true)
+        var loader = ModuleLoader.with_defaults()
+        match loader.load(path):
+            case LoadResult.Success(module):
+                val public_addr = module.symbols["compat_lr_dpub"].address
+                expect(native_mmap_read_bytes(public_addr, 0, 8)).to_equal(
+                    compat_local_le(public_addr + 16))
+                expect(native_mmap_read_bytes(public_addr, 8, 8)).to_equal(
+                    compat_local_le(public_addr + 24))
+                expect(loader.global_symbols.has("compat_lr_dup")).to_equal(false)
+            case LoadResult.Error(message):
+                fail("load with two same-named Local targets failed: {message}")
+            case _:
+                fail("compat load returned an unexpected status")
+        loader.unload(path)
+
+    it "keeps a same-named Local data object apart from a Local function":
+        val _ = mkdir_p("build/test")
+        val path = "build/test/compat_local_reloc_dupobj.smf"
+        expect(compat_local_write_dup_image(path, "compat_lr_mpub", "compat_lr_mix",
+            SmfWriterSymbolType.Object)).to_equal(true)
+        var loader = ModuleLoader.with_defaults()
+        match loader.load(path):
+            case LoadResult.Success(module):
+                val public_addr = module.symbols["compat_lr_mpub"].address
+                expect(native_mmap_read_bytes(public_addr, 0, 8)).to_equal(
+                    compat_local_le(public_addr + 16))
+                expect(native_mmap_read_bytes(public_addr, 8, 8)).to_equal(
+                    compat_local_le(public_addr + 24))
+            case LoadResult.Error(message):
+                fail("load with a same-named Local function and object failed: {message}")
+            case _:
+                fail("compat load returned an unexpected status")
+        loader.unload(path)
+
+    it "patches a relocation to a Local data object in the Code section":
+        val _ = mkdir_p("build/test")
+        val path = "build/test/compat_local_reloc_object.smf"
+        expect(compat_local_write_object_image(path, "compat_lr_opub", "compat_lr_obj")).to_equal(true)
+        var loader = ModuleLoader.with_defaults()
+        match loader.load(path):
+            case LoadResult.Success(module):
+                val public_addr = module.symbols["compat_lr_opub"].address
+                expect(native_mmap_read_bytes(public_addr, 0, 8)).to_equal(
+                    compat_local_le(public_addr + 8))
+                expect(loader.global_symbols.has("compat_lr_obj")).to_equal(false)
+            case LoadResult.Error(message):
+                fail("load with a Local data-object target failed: {message}")
+            case _:
+                fail("compat load returned an unexpected status")
+        loader.unload(path)
+
+fn compat_local_i32_at(addr: i64, offset: i64) -> i64:
+    val b = native_mmap_read_bytes(addr, offset, 4)
+    var v: i64 = (b[0] as i64) | ((b[1] as i64) << 8) | ((b[2] as i64) << 16) | ((b[3] as i64) << 24)
+    if v >= 2147483648:
+        v = v - 4294967296
+    v
+
+# Two GotRel32 sites (offsets 0 and 4) whose targets are two same-named Locals
+# (a function at 8 and a data object at 16): each site needs its own GOT slot
+# holding its own target's address.
+fn compat_local_write_got_dup_image(path: text, public_name: text, dup_name: text) -> bool:
+    var writer = SmfWriter.create_target(compat_local_platform(), Arch.X86_64)
+    writer.add_code_section(".text", [0, 0, 0, 0, 0, 0, 0, 0,
+        195, 0, 0, 0, 0, 0, 0, 0,
+        7, 0, 0, 0, 0, 0, 0, 0])
+    writer.add_symbol(compat_local_symbol(public_name, SmfWriterSymbolBinding.Global, 0))
+    writer.add_symbol(compat_local_symbol(dup_name, SmfWriterSymbolBinding.Local, 8))
+    writer.add_symbol(SmfWriterSymbol(name: dup_name, binding: SmfWriterSymbolBinding.Local,
+        sym_type: SmfWriterSymbolType.Object, section_index: 0,
+        value: 16, size: 8, layout_phase: 2,
+        is_event_loop_anchor: false, layout_pinned: false))
+    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 1,
+        reloc_type: RelocationType.GotRel32, addend: 0))
+    writer.add_relocation(SmfRelocation(offset: 4, symbol_index: 2,
+        reloc_type: RelocationType.GotRel32, addend: 0))
+    val image = writer.write()
+    if not image.is_ok():
+        return false
+    var out: [u8] = []
+    for byte in image.unwrap(): out.push(byte as u8)
+    file_write_bytes(path, out)
+
+describe "compat ModuleLoader Local targets sharing a name with other symbols":
+    it "refuses a referenced Local that shares a Global's name":
+        # The reader's exported set is keyed by name, so one of the two would
+        # silently vanish; the load must fail closed instead.
+        val _ = mkdir_p("build/test")
+        val path = "build/test/compat_local_reloc_same_as_export.smf"
+        expect(compat_local_write_image(path, "compat_lr_twin", "compat_lr_twin",
+            SmfWriterSymbolBinding.Local)).to_equal(true)
+        var loader = ModuleLoader.with_defaults()
+        var message = ""
+        match loader.load(path):
+            case LoadResult.Error(m):
+                message = m
+            case _:
+                message = ""
+        expect(message.contains("shares a name with a global")).to_equal(true)
+        expect(loader.is_loaded(path)).to_equal(false)
+        expect(loader.global_symbols.has("compat_lr_twin")).to_equal(false)
+
+    it "gives two same-named Local GotRel32 targets separate GOT slots":
+        val _ = mkdir_p("build/test")
+        val path = "build/test/compat_local_reloc_got_dup.smf"
+        expect(compat_local_write_got_dup_image(path, "compat_lr_gpub2", "compat_lr_gdup")).to_equal(true)
+        var loader = ModuleLoader.with_defaults()
+        match loader.load(path):
+            case LoadResult.Success(module):
+                val public_addr = module.symbols["compat_lr_gpub2"].address
+                val slot0 = public_addr + compat_local_i32_at(public_addr, 0)
+                val slot1 = public_addr + 4 + compat_local_i32_at(public_addr, 4)
+                expect(slot0 == slot1).to_equal(false)
+                expect(native_mmap_read_bytes(slot0, 0, 8)).to_equal(compat_local_le(public_addr + 8))
+                expect(native_mmap_read_bytes(slot1, 0, 8)).to_equal(compat_local_le(public_addr + 16))
+            case LoadResult.Error(message):
+                fail("load with two same-named Local GOT targets failed: {message}")
+            case _:
+                fail("compat load returned an unexpected status")
+        loader.unload(path)
+
+# A referenced Global `hidden_name` (index 1) followed by an UNREFERENCED Local
+# of the same name (index 2). The reader's symbol dict is name-keyed last-wins,
+# so the Local hides the Global from the exported set; the relocation to the
+# Global must then fail closed, never fall through to another module's
+# same-named global (Fable review of 495732a3af9).
+fn compat_local_write_hidden_global(path: text, public_name: text, hidden_name: text,
+        reloc_type: RelocationType) -> bool:
+    var writer = SmfWriter.create_target(compat_local_platform(), Arch.X86_64)
+    writer.add_code_section(".text", [0, 0, 0, 0, 0, 0, 0, 0,
+        195, 0, 0, 0, 0, 0, 0, 0,
+        195, 0, 0, 0, 0, 0, 0, 0])
+    writer.add_symbol(compat_local_symbol(public_name, SmfWriterSymbolBinding.Global, 0))
+    writer.add_symbol(compat_local_symbol(hidden_name, SmfWriterSymbolBinding.Global, 8))
+    writer.add_symbol(compat_local_symbol(hidden_name, SmfWriterSymbolBinding.Local, 16))
+    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 1,
+        reloc_type: reloc_type, addend: 0))
+    val image = writer.write()
+    if not image.is_ok():
+        return false
+    var out: [u8] = []
+    for byte in image.unwrap(): out.push(byte as u8)
+    file_write_bytes(path, out)
+
+# A referenced Local data object living in a separate (non-Code) data section.
+fn compat_local_write_data_section_local(path: text, public_name: text, object_name: text) -> bool:
+    var writer = SmfWriter.create_target(compat_local_platform(), Arch.X86_64)
+    writer.add_code_section(".text", [0, 0, 0, 0, 0, 0, 0, 0])
+    writer.add_data_section(".data", [42, 0, 0, 0, 0, 0, 0, 0], DataSectionKind.Mutable)
+    writer.add_symbol(compat_local_symbol(public_name, SmfWriterSymbolBinding.Global, 0))
+    writer.add_symbol(SmfWriterSymbol(name: object_name, binding: SmfWriterSymbolBinding.Local,
+        sym_type: SmfWriterSymbolType.Object, section_index: 1,
+        value: 0, size: 8, layout_phase: 2,
+        is_event_loop_anchor: false, layout_pinned: false))
+    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 1,
+        reloc_type: RelocationType.Abs64, addend: 0))
+    val image = writer.write()
+    if not image.is_ok():
+        return false
+    var out: [u8] = []
+    for byte in image.unwrap(): out.push(byte as u8)
+    file_write_bytes(path, out)
+
+fn compat_local_hidden_global_refused(tag: text, reloc_type: RelocationType, expect_text: text):
+    val _ = mkdir_p("build/test")
+    val foreign_path = "build/test/compat_local_hidden_{tag}_foreign.smf"
+    val path = "build/test/compat_local_hidden_{tag}_main.smf"
+    val hidden = "compat_lr_hidden_{tag}"
+    expect(compat_local_write_foreign(foreign_path, hidden)).to_equal(true)
+    expect(compat_local_write_hidden_global(path, "compat_lr_hpub_{tag}", hidden, reloc_type)).to_equal(true)
+    var loader = ModuleLoader.with_defaults()
+    match loader.load(foreign_path):
+        case LoadResult.Success(_): pass
+        case _: fail("foreign module load failed")
+    var message = ""
+    match loader.load(path):
+        case LoadResult.Error(m):
+            message = m
+        case _:
+            message = "<loaded>"
+    expect(message).to_contain(expect_text)
+    expect(loader.is_loaded(path)).to_equal(false)
+    loader.unload(foreign_path)
+
+describe "compat ModuleLoader never resolves a Local-shadowed name through global_symbols":
+    it "refuses an Abs64 reloc to a Global hidden by an unreferenced same-named Local":
+        compat_local_hidden_global_refused("abs", RelocationType.Abs64, "Unresolved symbol")
+
+    it "refuses a GotRel32 reloc to a Global hidden by an unreferenced same-named Local":
+        compat_local_hidden_global_refused("got", RelocationType.GotRel32, "Unresolved GOT symbol")
+
+    it "refuses a Local relocation target outside a Code section":
+        val _ = mkdir_p("build/test")
+        val path = "build/test/compat_local_reloc_data_section.smf"
+        expect(compat_local_write_data_section_local(path, "compat_lr_dspub", "compat_lr_dsobj")).to_equal(true)
+        var loader = ModuleLoader.with_defaults()
+        var message = ""
+        match loader.load(path):
+            case LoadResult.Error(m):
+                message = m
+            case _:
+                message = "<loaded>"
+        expect(message).to_contain("non-Code section")
+        expect(loader.is_loaded(path)).to_equal(false)

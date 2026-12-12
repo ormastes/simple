@@ -617,3 +617,14 @@ unresolved imports (row by row; a fixed one is stale and must be removed).
   deltas under ~6 MB between binaries as noise.
 - A sparse worktree needs `tools/counterpart/` for the seed build, and `cc` on
   this host is gcc: build with `CC=clang CXX=clang++`.
+
+## 2026-12-12 — interpret SMF cache never admits default-writer rows
+
+The build-config gate in `smf_cached_admit_path` matches watcher-default rows;
+it is not why the interpret cache misses. Native-build `OutputFormat.Both`
+writes its manifest beside the SMF under `native_build_cache_dir()` (the reader
+opens only `build/smf/manifest.sdn`), and the watcher default `native_target ""`
+produces an SMF with no unit identity, which admission treats as a miss
+(measured: `MISS` with `""`, `ADMIT` with an explicit host triple). Three fixes
+ruled out; see
+`doc/08_tracking/bug/smf_interpret_cache_never_admits_default_writer_rows_2026-12-12.md`.

@@ -975,3 +975,27 @@ f64 -> i64 ABI bitcast, and `compile_cast` had no float -> int arm at all.
   `lambda_outlined_return_type` (closure ABI carries only I64/F64).
 - Records: `doc/08_tracking/bug/llvm_integer_pow_returns_base_2026-12-09.md`,
   `doc/08_tracking/bug/llvm_f32_param_field_garbage_2026-12-09.md`.
+
+## 2026-12-12 — compat SMF loader: Local relocation targets keyed by symbol index
+
+`src/compiler/99.loader/module_loader_compat.spl` resolves a relocation by the
+symbol-table index it names, never by name alone:
+
+- A **Local** target resolves only through `local_addrs` (keyed by table index;
+  segment-mapper bind key `{path}#local:{index}:{name}`). Two same-named Locals
+  each get their own address; GotRel32 slots for Locals live in
+  `got_slot_by_index`, separate from `got_slot_by_name`, so no Global name can
+  collide with a Local slot key.
+- Mapped: referenced Local `Function`/`Data` with `size > 0` in a **Code**
+  section (`smf_section_kind` in `smf_segment_load.spl` must be
+  `SMF_SECTION_KIND_CODE`). Refused: a Local in a non-Code section, a referenced
+  Local sharing a Global/Weak name; size-0 or other-type Locals fail
+  "Unresolved".
+- **Trap:** the SMF reader's symbol dict (`_SmfReaderMemory`) is name-keyed
+  last-wins, so a later Local silently hides a same-named Global from
+  `exported_symbols()`. A non-Local target whose name any Local of the module
+  carries therefore NEVER falls back to `global_symbols` (that bound another
+  module's symbol). Keep `local_binding_names` on both the reloc and GOT paths.
+- Spec: `test/01_unit/compiler/loader/compat_loader_local_reloc_target_spec.spl`
+  (13 cases). The lazy loader (`loader/module_loader.spl`) is still name-keyed:
+  `doc/08_tracking/bug/lazy_loader_local_reloc_targets_keyed_by_name_2026-12-12.md`.
