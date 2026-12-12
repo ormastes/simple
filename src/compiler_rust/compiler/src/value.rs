@@ -1298,6 +1298,103 @@ impl GlobalScope {
     }
 }
 
+/// Shallow loop and method scopes usually have one or two active declarations.
+/// Keep those entries inline, including the old mark of a shadowed name.
+#[derive(Clone, Debug, Default)]
+enum BlockLocalBindings {
+    #[default]
+    Empty,
+    One(String, u32),
+    Two([(String, u32); 2]),
+    Many(FrameMap<String, smallvec::SmallVec<[u32; 2]>>),
+}
+
+impl BlockLocalBindings {
+    fn contains(&self, name: &str) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(key, _) => key == name,
+            Self::Two([outer, inner]) => inner.0 == name || outer.0 == name,
+            Self::Many(names) => !names.is_empty() && names.contains_key(name),
+        }
+    }
+
+    fn mark(&self, name: &str) -> Option<&u32> {
+        match self {
+            Self::One(key, mark) if key == name => Some(mark),
+            Self::Two([outer, inner]) => {
+                if inner.0 == name { Some(&inner.1) } else { (outer.0 == name).then_some(&outer.1) }
+            }
+            Self::Many(names) => names.get(name)?.last(),
+            _ => None,
+        }
+    }
+
+    fn mark_mut(&mut self, name: &str) -> Option<&mut u32> {
+        match self {
+            Self::One(key, mark) if key == name => Some(mark),
+            Self::Two([outer, inner]) => {
+                if inner.0 == name { Some(&mut inner.1) } else { (outer.0 == name).then_some(&mut outer.1) }
+            }
+            Self::Many(names) => names.get_mut(name)?.last_mut(),
+            _ => None,
+        }
+    }
+
+    fn enter(&mut self, name: String) {
+        let clear = u32::from(UNMARKED);
+        if matches!(self, Self::Empty) {
+            *self = Self::One(name, clear);
+            return;
+        }
+        if matches!(self, Self::One(..)) {
+            let Self::One(key, mark) = std::mem::take(self) else {
+                unreachable!()
+            };
+            *self = Self::Two([(key, mark), (name, clear)]);
+            return;
+        }
+        if matches!(self, Self::Two(_)) {
+            let Self::Two(entries) = std::mem::take(self) else { unreachable!() };
+            let mut names = FrameMap::default();
+            for (key, mark) in entries {
+                names.entry(key).or_insert_with(smallvec::SmallVec::new).push(mark);
+            }
+            *self = Self::Many(names);
+        }
+        if let Self::Many(names) = self {
+            names.entry(name).or_default().push(clear);
+        }
+    }
+
+    /// Return whether the outermost scope for this name has ended.
+    fn exit(&mut self, name: &str) -> Option<bool> {
+        match self {
+            Self::One(key, _) if key == name => {
+                *self = Self::Empty;
+                Some(true)
+            }
+            Self::Two([outer, inner]) if inner.0 == name || outer.0 == name => {
+                let Self::Two([outer, inner]) = std::mem::take(self) else { unreachable!() };
+                let (key, mark) = if inner.0 == name { outer } else { inner };
+                let finished = key != name;
+                *self = Self::One(key, mark);
+                Some(finished)
+            }
+            Self::Many(names) => {
+                let stack = names.get_mut(name)?;
+                stack.pop();
+                let finished = stack.is_empty();
+                if finished {
+                    names.remove(name);
+                }
+                Some(finished)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Copy-on-write environment: reads check the frame's overlay first, then the
 /// module scope (live globals by parent pointer), then the immutable base.
 /// Clone is O(overlay_size): base and scope are `Arc`s.
@@ -1320,6 +1417,7 @@ pub struct CowEnv {
     local_bindings: FrameMap<String, u32>,
     // Indexes above the byte marks name statically known object classes.
     binding_classes: Option<Arc<Vec<Arc<simple_parser::ast::ClassDef>>>>,
+    pub(crate) track_array_provenance: bool,
     /// SUPERSET of `{ k in overlay : !is_local(k) }` — the only overlay keys a
     /// call-entry global publish can ever act on.
     ///
@@ -1350,7 +1448,7 @@ pub struct CowEnv {
     nonlocal_overlay: Option<FrameSet<String>>,
     /// One provenance byte per shadowed declaration. The common shallow
     /// scopes fit inline; popping restores the enclosing static type.
-    block_local_bindings: FrameMap<String, smallvec::SmallVec<[u32; 2]>>,
+    block_local_bindings: BlockLocalBindings,
     /// Owner-global values copied from a callee for reads, not caller writes.
     refreshed_globals: FrameSet<String>,
     /// Owner-qualified updates crossing frames from another module.
@@ -1583,8 +1681,9 @@ impl CowEnv {
             tombstones: FrameSet::default(),
             local_bindings: FrameMap::default(),
             binding_classes: None,
+            track_array_provenance: true,
             nonlocal_overlay: None,
-            block_local_bindings: FrameMap::default(),
+            block_local_bindings: BlockLocalBindings::default(),
             refreshed_globals: FrameSet::default(),
             forwarded_globals: FrameMap::default(),
             global_bindings: CowEnv::shared_empty_global_bindings(),
@@ -1773,15 +1872,19 @@ impl CowEnv {
     /// its narrow signed width, [`DECLARED_OPTIONAL`] for `T?` / `Option<T>`,
     /// [`DECLARED_F32`] for `f32`, else `None`.
     pub fn declared_binding_mark_of(ty: Option<&simple_parser::ast::Type>) -> Option<u8> {
+        Self::declared_scalar_mark_of(ty).or_else(|| {
+            crate::interpreter::numeric_array::NumericKind::from_type(ty?).map(|kind| kind.mark())
+        })
+    }
+
+    pub(crate) fn declared_scalar_mark_of(ty: Option<&simple_parser::ast::Type>) -> Option<u8> {
         if Self::is_optional_type(ty) {
             return Some(DECLARED_OPTIONAL);
         }
         if matches!(ty, Some(simple_parser::ast::Type::Simple(name)) if name == "f32") {
             return Some(DECLARED_F32);
         }
-        Self::narrow_signed_width_of(ty).or_else(|| {
-            crate::interpreter::numeric_array::NumericKind::from_type(ty?).map(|kind| kind.mark())
-        })
+        Self::narrow_signed_width_of(ty)
     }
 
     /// True when the frame-local `name` was declared `T?` / `Option<T>`
@@ -1799,6 +1902,10 @@ impl CowEnv {
     /// the entry so `val y: i32 = 1; val y = 2; y.m()` resolves as i64 again.
     /// Allocates the table only on the first narrow binding of the frame.
     pub fn set_declared_int_width(&mut self, name: &str, width: Option<u8>) {
+        if !self.track_array_provenance {
+            self.set_indirect_binding_mark(name, width);
+            return;
+        }
         if let Some(slot) = self.binding_slot_mut(name) {
             let direct = width.filter(|w| (63..u8::MAX).contains(w));
             *slot = u32::from(direct.unwrap_or(UNMARKED));
@@ -1849,15 +1956,13 @@ impl CowEnv {
     }
 
     fn binding_slot_mut(&mut self, name: &str) -> Option<&mut u32> {
-        self.block_local_bindings.get_mut(name).and_then(|scope| scope.last_mut())
+        self.block_local_bindings.mark_mut(name)
             .or_else(|| self.local_bindings.get_mut(name))
     }
 
     fn binding_mark(&self, name: &str) -> Option<u32> {
-        if !self.block_local_bindings.is_empty() {
-            if let Some(mark) = self.block_local_bindings.get(name).and_then(|scope| scope.last()) {
-                return Some(*mark);
-            }
+        if let Some(mark) = self.block_local_bindings.mark(name) {
+            return Some(*mark);
         }
         self.local_bindings.get(name).copied()
     }
@@ -1941,7 +2046,7 @@ impl CowEnv {
     /// a bare `name = ...` here would write a doomed local instead of the
     /// receiver's field.
     pub fn is_field_prebind(&self, name: &str) -> bool {
-        self.field_prebinds.contains(name) && !self.block_local_bindings.contains_key(name)
+        self.field_prebinds.contains(name) && self.block_local_bindings.mark(name).is_none()
     }
 
     pub fn mark_local(&mut self, name: impl Into<String>) {
@@ -1968,7 +2073,7 @@ impl CowEnv {
         let direct = width.filter(|w| (63..u8::MAX).contains(w));
         self.set_indirect_binding_mark(key, width.filter(|_| direct.is_none()));
         let mark = u32::from(direct.unwrap_or(UNMARKED));
-        if let Some(active) = self.block_local_bindings.get_mut(key).and_then(|scope| scope.last_mut()) {
+        if let Some(active) = self.block_local_bindings.mark_mut(key) {
             *active = mark;
             if !self.local_bindings.contains_key(key) {
                 self.local_bindings.insert(name.into_owned(), u32::from(UNMARKED));
@@ -1989,20 +2094,15 @@ impl CowEnv {
         // Block binder (`val` in a block, `for` var, `if val`, match arm):
         // stash the enclosing width and start this binding without one.
         self.shadow_declared_int_width(&name);
-        self.block_local_bindings.entry(name).or_default().push(u32::from(UNMARKED));
+        self.block_local_bindings.enter(name);
     }
 
     pub fn exit_block_local(&mut self, name: &str) {
-        let Some(depth) = self.block_local_bindings.get_mut(name) else {
-            return;
-        };
-        depth.pop();
-        let finished = depth.is_empty();
+        let Some(finished) = self.block_local_bindings.exit(name) else { return };
         // Every exit pairs with one enter: the block's own width goes with
         // it and the enclosing scope's width returns, at ANY depth.
         self.unshadow_declared_int_width(name);
         if finished {
-            self.block_local_bindings.remove(name);
             // The name is publishable again unless the frame declares it.
             if self.overlay.contains_key(name) && !self.local_bindings.contains_key(name) {
                 self.note_overlay_key(name);
@@ -2013,11 +2113,8 @@ impl CowEnv {
     pub fn is_local(&self, name: &str) -> bool {
         // Hashing the name twice against two empty tables is pure loss, and
         // this runs on every overlay insertion and every publish candidate.
-        if self.local_bindings.is_empty() {
-            return !self.block_local_bindings.is_empty() && self.block_local_bindings.contains_key(name);
-        }
-        self.local_bindings.contains_key(name)
-            || (!self.block_local_bindings.is_empty() && self.block_local_bindings.contains_key(name))
+        (!self.local_bindings.is_empty() && self.local_bindings.contains_key(name))
+            || self.block_local_bindings.contains(name)
     }
 
     /// Attach (or replace) the module scope this frame resolves globals through.
@@ -2638,8 +2735,9 @@ impl CowEnv {
             tombstones: FrameSet::default(),
             local_bindings: FrameMap::default(),
             binding_classes: None,
+            track_array_provenance: true,
             nonlocal_overlay,
-            block_local_bindings: FrameMap::default(),
+            block_local_bindings: BlockLocalBindings::default(),
             refreshed_globals: FrameSet::default(),
             forwarded_globals: FrameMap::default(),
             global_bindings: CowEnv::shared_empty_global_bindings(),
@@ -2663,8 +2761,9 @@ impl CowEnv {
             tombstones: FrameSet::default(),
             local_bindings: FrameMap::default(),
             binding_classes: None,
+            track_array_provenance: true,
             nonlocal_overlay: None,
-            block_local_bindings: FrameMap::default(),
+            block_local_bindings: BlockLocalBindings::default(),
             refreshed_globals: FrameSet::default(),
             forwarded_globals: FrameMap::default(),
             global_bindings: CowEnv::shared_empty_global_bindings(),
@@ -2742,7 +2841,7 @@ impl CowEnv {
         self.forwarded_globals.clear();
         self.local_bindings.clear();
         self.binding_classes = None;
-        self.block_local_bindings.clear();
+        self.block_local_bindings = BlockLocalBindings::default();
         self.global_bindings = CowEnv::shared_empty_global_bindings();
         self.dirty_names.clear();
         self.uninit_names.clear();
@@ -2782,6 +2881,7 @@ impl Clone for CowEnv {
             tombstones: self.tombstones.clone(), // small
             local_bindings: self.local_bindings.clone(),
             binding_classes: self.binding_classes.clone(),
+            track_array_provenance: self.track_array_provenance,
             nonlocal_overlay: self.nonlocal_overlay.clone(),
             block_local_bindings: self.block_local_bindings.clone(),
             refreshed_globals: self.refreshed_globals.clone(),
