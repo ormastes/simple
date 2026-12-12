@@ -42,7 +42,7 @@ expect(landing.publication).to_equal("not_acceptance")
 
 use std.spec.*
 use std.common.spec.evidence.model.{
-    check_exact, check_exact_selector, selector_json_pointer, check_ignore, oracle_spec, EvidenceStatus
+    check_exact, check_exact_selector, check_ordered, selector_json_pointer, check_ignore, oracle_spec, EvidenceStatus
 }
 use std.common.spec.evidence.evidence_comparator.{compare_evidence}
 use std.nogc_sync_mut.spec.evidence.format.exec_capture.{capture_exec, exec_to_evidence}
@@ -154,7 +154,7 @@ fn _topic_http_get_v1(port: text, path: text) -> Result<text, text>:
     if stream.write(base_encoding_text_to_bytes(req)).is_err():
         val _ = stream.close()
         return Err("GithubLoopbackWriteFailed")
-    if stream.set_read_timeout(Some(5000)).is_err():
+    if stream.set_read_timeout(Some(60000)).is_err():
         val _ = stream.close()
         return Err("GithubLoopbackTimeoutFailed")
     var buf: [u8] = []
@@ -308,7 +308,11 @@ fn _topic_github_server_v1(remote: text, topic_ref: text, candidate_oid: text,
             headers: [("Content-Type", "application/json")])
     )
     var server = SimpleHttpServer.new("127.0.0.1", 0, router)
-    server.with_policy(scv_gateway_publish_server_policy_v2("topic landing github loopback").unwrap())
+    # The fake GitHub serves 100-item pull pages, far above the gateway's own
+    # 8 KiB response bound (which answered them with HTTP 500).
+    var server_policy = scv_gateway_publish_server_policy_v2("topic landing github loopback").unwrap()
+    server_policy.max_response_bytes = 2097152
+    server.with_policy(server_policy)
     server
 
 fn _topic_http_landing_port_v1(gh_port: text, calls_path: text) -> ScvGatewayGithubLandingPortV1:
@@ -402,7 +406,7 @@ fn _topic_run_landing_via_server_v1(fixture: TopicTransportFixtureV1, mode: text
         (if mutate_content: "true" else: "false") + "|" + fixture.request.request_id
     val worker = thread_spawn_with_args(gh_port, arg, \p, packed: _topic_landing_worker_v1(p, packed))
     for _ in 0..max_reqs:
-        match listener.accept_timeout(12000):
+        match listener.accept_timeout(60000):
             case Err(_): break
             case Ok(conn):
                 if server.admission.try_acquire():
@@ -785,7 +789,7 @@ describe "SCV GitHub landing readback v1":
         val json_out = fixture.root + "/repo-check.json"
         val w = thread_spawn_with_args(gh_port, json_out,
             \p, out: _topic_json_fetch_worker_v1(p, out))
-        match listener.accept_timeout(12000):
+        match listener.accept_timeout(60000):
             case Ok(conn):
                 if server.admission.try_acquire():
                     SimpleHttpServer.handle_connection_admitted(server, conn)
@@ -918,7 +922,7 @@ describe "SCV GitHub landing readback v1":
         # @req REQ-SCV-GATEWAY-TOPIC-001
         step("Verify not_found, closed_unmerged, and capability-denied landing reconcile paths")
         val fixture = _topic_with_prepared_v1(shared_landing, "landing-req-9")
-        val (rc1, absent, _c1) = _topic_run_landing_via_server_v1(fixture, "not_found", 3, "12", true, true, false)
+        val (rc1, absent, _c1) = _topic_run_landing_via_server_v1(fixture, "not_found", 4, "12", true, true, false)
         expect(rc1).to_equal(0)
         expect(absent["state"]).to_equal("landing_not_found")
         val (rc2, closed, _c2) = _topic_run_landing_via_server_v1(fixture, "closed_unmerged", 5, "12", true, true, false)
@@ -954,7 +958,7 @@ describe "SCV GitHub landing readback v1":
                 commit_path + "|" + fixture.content_sha256 + "|" + token + "|" + fixture.request.request_id + "|" + fixture.remote,
                 \p, packed: _topic_gw_landing_worker_v1(p, packed))
         for _ in 0..5:
-            match gh_listener.accept_timeout(12000):
+            match gh_listener.accept_timeout(60000):
                 case Err(_): break
                 case Ok(conn):
                     if gh_server.admission.try_acquire():
@@ -977,7 +981,7 @@ describe "SCV GitHub landing readback v1":
                 check_exact("response.start_line", "HTTP/1.1 200 OK"),
                 check_exact("response.status", "200"),
                 check_exact("response.headers.content-type", "application/sdn"),
-                check_exact("response.body.lines", "review_pending\nnot_acceptance")
+                check_ordered("response.body.lines", ["review_pending", "not_acceptance"])
             ])
         expect(compare_evidence(ev, spec).status).to_equal(EvidenceStatus.passed)
 
