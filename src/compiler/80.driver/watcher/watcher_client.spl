@@ -40,7 +40,8 @@ use compiler.driver.shb.shb_reader.{ShbReader}
 use compiler.driver.shb.shb_types.{shb_module_interface_new}
 
 extern fn rt_hash_text(s: text) -> i64
-use std.io_runtime.{file_read_nullable, mkdir_p, file_exists}
+use std.io_runtime.{file_read_nullable, mkdir_p, file_exists, hash_text}
+use compiler.driver.watcher.smf_manifest.{update_smf_manifest_entry}
 extern fn rt_time_now_unix_micros() -> i64
 
 # ============================================================================
@@ -130,6 +131,34 @@ fn watcher_validate_generated_smf(source_path: text, smf_path: text, expected: C
         return Err("SMF regenerated artifact mismatch: {checked.detail}")
     Ok(smf_path)
 
+# The one row writer for the interpret cache store: record the manifest row
+# for a generated SMF only after the artifact itself validated against
+# `expected` (source hash, options hash, dependencies). The row keeps the
+# request triple ("" = host); the SMF's identity record states the effective
+# one. Err = not validated, unreadable source, or the row was not written.
+fn smf_record_validated_row_v1(source_path: text, smf_path: text, backend: text, opt_level: i64, release: bool, debug_info: bool, gc_off: bool, profile: text, allowed_families: [text], native_target: text, expected: CompileOptionsHash) -> Result<text, text>:
+    val checked = watcher_validate_generated_smf(source_path, smf_path, expected)?
+    var source_hash = 0
+    if val source_text = file_read_nullable(source_path):
+        if source_text != "":
+            source_hash = hash_text(source_text)
+    if source_hash == 0:
+        return Err("SMF manifest row not recorded: unreadable or empty source {source_path}")
+    if not update_smf_manifest_entry(source_path, checked, source_hash, backend, opt_level,
+            release, debug_info, gc_off, profile, allowed_families, native_target):
+        return Err("SMF manifest row not recorded for {source_path} ({checked})")
+    Ok(checked)
+
+# Compile `source_path` to `smf_path`, then validate it and record its row.
+# Shared by the watcher daemon and the inline fallback of get_or_generate_smf.
+fn smf_generate_and_record_v1(source_path: text, smf_path: text, backend: text, opt_level: i64, release: bool, debug_info: bool, gc_off: bool, profile: text, allowed_families: [text], native_target: text) -> Result<text, text>:
+    val expected = smf_expected_compile_options_hash(backend, opt_level, release, debug_info,
+        gc_off, profile, allowed_families, native_target)?
+    val generated = compile_to_smf_with_options(source_path, smf_path, backend, opt_level, release,
+        debug_info, gc_off, profile, allowed_families, native_target)?
+    smf_record_validated_row_v1(source_path, generated, backend, opt_level, release, debug_info,
+        gc_off, profile, allowed_families, native_target, expected)
+
 # ============================================================================
 # Get-or-Generate (with inline fallback)
 # ============================================================================
@@ -194,10 +223,10 @@ fn get_or_generate_smf(source_path: text, output: text, backend: text, opt_level
         if result.is_ok():
             return result
 
-    # Inline fallback
+    # Inline fallback: compile, validate, and record the manifest row (beside
+    # the SMF; only build/smf/manifest.sdn is read by the interpret cache).
     val smf_output = if output != "": output else: source_to_cache_path(source_path, config.smf_dir, ".smf")
-    val generated = compile_to_smf_with_options(source_path, smf_output, backend, opt_level, release, debug_info, gc_off, profile, allowed_families, native_target)?
-    watcher_validate_generated_smf(source_path, generated, options_hash)
+    smf_generate_and_record_v1(source_path, smf_output, backend, opt_level, release, debug_info, gc_off, profile, allowed_families, native_target)
 
 # ============================================================================
 # Watcher Lifecycle
@@ -208,4 +237,4 @@ fn ensure_watcher_started(config: WatcherConfig) -> bool:
         return true
     false
 
-export watcher_validate_generated_smf
+export watcher_validate_generated_smf, smf_record_validated_row_v1, smf_generate_and_record_v1

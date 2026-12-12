@@ -1,7 +1,7 @@
 # Interpret SMF cache never admits a row written by a default writer
 
 **Filed:** 2026-12-12 (follow-up to the #16067 review, item 2)
-**Status:** open — design decision needed (two candidate fixes ruled out below)
+**Status:** admission fixed (2026-12-12, branch `work/sub4-smf-interp-cache-20261212`); product writer liveness OPEN — see "Resolution"
 **Area:** compiler / driver / SMF cache (`80.driver/driver_api_interpret.spl`)
 
 ## Summary
@@ -80,3 +80,59 @@ the SMF path from `source_to_cache_path(src, config.smf_dir, ".smf")`, the
 identity from `smf_unit_identity_bytes_v1(SRC, req.native_target, ...)` and the
 row from `update_smf_manifest_entry` with the request's fields, then calls
 `smf_cached_admit_path`, must return the SMF path (today: miss).
+
+## Resolution (2026-12-12, Fable design: effective triple at the identity layer)
+
+`""` is a REQUEST value meaning host; the SMF is packaged with `Target.host()`
+regardless. `smf_effective_target_triple_v1` (`watcher/smf_manifest.spl`,
+host = `toolchain_for_host(host_os(), host_arch()).triple`) is used by
+`smf_unit_identity_bytes_v1` (writer) and `smf_cached_unit_identity_admit`
+(reader, shared with hot swap). Rows, options hashes, watcher config and
+rebuild requests keep `""`, so none of candidate fixes 1-3 applies. This
+reverses the "no triple -> no record" decision: an unlabeled host artifact is
+unverifiable on a shared cache.
+
+- AOT question answered: `OutputFormat.Both` is NOT an interpret-cache writer.
+  Its row stays beside the SMF under `native_build_cache_dir()`; the reader
+  keeps opening only `build/smf/manifest.sdn`.
+- One row writer: `smf_record_validated_row_v1` / `smf_generate_and_record_v1`
+  (`watcher/watcher_client.spl`), called by `WatcherDaemon.generate_smf` and
+  the inline fallback of `get_or_generate_smf` (which used to write the SMF
+  and no row).
+- Effects: every default-target SMF now carries a kind-3 identity record (bytes
+  change, no schema change). A default SMF from another host left in
+  `build/smf` now fails `simple run` with `SMF-E-UNIT-TRIPLE-MISMATCH`
+  (`interpret_file` maps admission Err to RuntimeError) instead of missing;
+  that is the existing policy for explicit triples. Legacy SMFs without a
+  record still miss.
+- Behaviour change in the native batch loader:
+  `native_group_batch_identity_slot` (`99.loader/loader/smf_group_batch_load.spl:511`)
+  used to return `Ok(None)` (not pinned) for a default-target native batch
+  image, which carried no identity record. Such images now carry one, so they
+  get a hot-swap slot admitted against their own decoded identity.
+- Windows caveat: the host triple comes from `toolchain_for_host`, which maps a
+  Windows host to `x86_64-pc-windows-msvc`. The default Windows lane is
+  llvm-mingw (`x86_64-pc-windows-gnu`). A default SMF says `-msvc`, so a row or
+  image naming the `-gnu` triple explicitly will not match it on Windows. No
+  Windows run was made.
+- `src/compiler/80.driver/smf_hooks.spl` deleted: no importer, and no
+  `extern fn smf_get_or_generate` declaration in `.spl` or Rust; its 7-argument
+  call to the 9-required `get_or_generate_smf` (backend `c`, debug_info false)
+  could never produce an admissible row.
+
+Spec (seed, `MemoryMax=6G`):
+`test/01_unit/compiler/80.driver/smf_interpret_cache_default_writer_admit_spec.spl`
+-- red before (default row MISS, foreign-triple row over a default image MISS
+instead of refusal, empty-triple identity empty), 9/9 green after. The image is
+hand-assembled; a real compile still fails on the seed (E1002).
+
+**Still open (do not close on the spec):** no shipped entry point runs either
+writer. The reader is live (`simple run` -> `run_commands.spl` ->
+`interpret_file` / `interpret_script_file` -> `try_load_smf_cached`), but
+`watcher_daemon_start` has no caller, and the lazy-loader regen
+(`99.loader/loader/module_loader.spl` `moduleloader_load_validated` ->
+`get_or_generate_smf`) has no caller either (only its `runtime/__init__.spl`
+export). Also, `get_or_generate_smf` with a caller-supplied `output` outside
+`build/smf` writes its row beside that SMF, where the interpret cache never
+looks. Close when one traced product path writes a row that admits.
+Tracked as todo 1213 (`doc/08_tracking/todo/todo_db.sdn`).

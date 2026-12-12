@@ -1,0 +1,191 @@
+# The interpret SMF cache must admit a row written by the default watcher
+# writer (bug smf_interpret_cache_never_admits_default_writer_rows_2026-12-12).
+# `watcher_config_default()` leaves `native_target = ""`, which is a REQUEST
+# value meaning "host": the SMF is packaged with Target.host() regardless, so
+# its unit identity states the EFFECTIVE (host) triple. Every fixture is built
+# exactly as the bug record's Acceptance recipe: request from
+# watcher_request_for_config, SMF path from source_to_cache_path, identity from
+# smf_unit_identity_bytes_v1(SRC, req.native_target, ...). The SMF image is
+# hand-assembled (a real compile cannot run on the seed: E1002
+# `_mutex_handle_or_abort`), so this proves the admission path, not a compile.
+# Each case uses pid-keyed names; after_each removes its files and manifest row, since
+# build/smf/manifest.sdn is shared with rb_load_cached_admission_spec.
+# @req RB-LOAD-01
+use std.spec.{describe, it, expect, after_each}
+use std.spec.step
+
+use std.io_runtime.{dir_create_all, hash_text}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_write_bytes, file_delete}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+# Independent host-triple oracle (src/ must not import it; a spec may).
+use std.nogc_sync_mut.script_cache.bg_cache_builder.{script_cache_host_triple}
+use compiler.driver.smf_writer.{SmfBuildOptions, SmfDependencyEntry, Target, generate_smf_with_options}
+use compiler.driver.cache.cache_validator.{get_source_content_hash, source_to_cache_path}
+use compiler.driver.cache.compile_options_hash.{CompileOptionsHash, compile_options_hash_to_bytes}
+use compiler.driver.driver_api_compile_single.{smf_expected_compile_options_hash}
+use compiler.driver.driver_aot_smf_output.{smf_unit_identity_bytes_v1}
+use compiler.driver.unit_identity.{unit_identity_decode}
+use compiler.backend.linker.smf_meta.{smf_meta_unit_identity_text}
+use compiler.driver.watcher.watcher_types.{WatcherRequest, WatcherRequestKind, watcher_config_default, watcher_request_for_config}
+use compiler.driver.watcher.smf_manifest.{update_smf_manifest_entry, load_smf_manifest_checked, smf_manifest_remove, save_smf_manifest, smf_manifest_entry_new_with_iface}
+use compiler.driver.driver_api_interpret.{smf_cached_admit_path}
+use compiler.driver.watcher.watcher_client.{smf_record_validated_row_v1}
+use compiler.loader.hot_swap_pin.{hot_swap_slot_load}
+
+val DIR: text = "build/smf"
+val SRC: text = "fn add(a: i64, b: i64) -> i64:\n    a + b\n"
+val FOREIGN: text = "aarch64-unknown-none"
+
+fn src_path(tag: text) -> text:
+    "{DIR}/sicdw_{getpid()}_{tag}.spl"
+
+fn smf_of(req: WatcherRequest) -> text:
+    source_to_cache_path(req.source_path, DIR, ".smf")
+
+fn default_request(tag: text) -> WatcherRequest:
+    watcher_request_for_config(src_path(tag), WatcherRequestKind.Smf, watcher_config_default())
+
+fn host_request(tag: text) -> WatcherRequest:
+    var config = watcher_config_default()
+    config.native_target = script_cache_host_triple()
+    watcher_request_for_config(src_path(tag), WatcherRequestKind.Smf, config)
+
+fn expected_hash(req: WatcherRequest) -> CompileOptionsHash:
+    smf_expected_compile_options_hash(req.backend, req.opt_level, req.release, req.debug_info,
+        req.gc_off, req.profile, req.allowed_families, req.native_target).unwrap()
+
+# Write the source and the SMF a compile of `req` would produce: source hash,
+# a dependency on the source, the request's compile-options hash, and (unless
+# `with_identity` is false = legacy image) the identity for `identity_triple`.
+var spec_planted: [WatcherRequest] = []
+
+fn plant(req: WatcherRequest, identity_triple: text, with_identity: bool) -> text:
+    spec_planted.push(req)
+    dir_create_all(DIR)
+    file_atomic_write(req.source_path, SRC)
+    var opts = SmfBuildOptions.create(Target.host())
+    opts.source_hash = hash_text(SRC)
+    opts.deps = [SmfDependencyEntry(module_path: req.source_path, content_hash: get_source_content_hash(req.source_path))]
+    opts.compile_options_bytes = compile_options_hash_to_bytes(expected_hash(req))
+    if with_identity:
+        opts.unit_identity_bytes = smf_unit_identity_bytes_v1(SRC, identity_triple, req.profile, req.allowed_families)
+    file_write_bytes(smf_of(req), generate_smf_with_options([0xC3], opts))
+    smf_of(req)
+
+# Row with the request's build fields and `row_triple` (normally req.native_target).
+fn record_row(req: WatcherRequest, row_triple: text) -> bool:
+    update_smf_manifest_entry(req.source_path, smf_of(req), hash_text(SRC), req.backend,
+        req.opt_level, req.release, req.debug_info, req.gc_off, req.profile,
+        req.allowed_families, row_triple)
+
+# The product row writer (watcher daemon + get_or_generate_smf inline fallback).
+fn record_validated(req: WatcherRequest, expected: CompileOptionsHash) -> Result<text, text>:
+    smf_record_validated_row_v1(req.source_path, smf_of(req), req.backend, req.opt_level,
+        req.release, req.debug_info, req.gc_off, req.profile, req.allowed_families,
+        req.native_target, expected)
+
+fn verdict(req: WatcherRequest) -> text:
+    match smf_cached_admit_path(req.source_path):
+        case Ok(v):
+            match v:
+                case Some(p): p
+                case None: "<miss>"
+        case Err(e): "<refused: {e}>"
+
+fn cleanup(req: WatcherRequest):
+    file_delete(req.source_path)
+    file_delete(smf_of(req))
+    val manifest_path = "{DIR}/manifest.sdn"
+    match load_smf_manifest_checked(manifest_path):
+        case Ok(m):
+            val _ = save_smf_manifest(smf_manifest_remove(m, req.source_path), manifest_path)
+        case Err(_):
+            pass_do_nothing
+
+describe "interpret SMF cache admits default watcher rows":
+    # Runs even when an assertion in the case failed.
+    after_each:
+        for planted in spec_planted:
+            cleanup(planted)
+        spec_planted = []
+
+    it "admits a default-config row (native_target empty = host)":
+        step("watcher_config_default request, row recorded by smf_record_validated_row_v1")
+        val req = default_request("default")
+        expect(req.native_target).to_equal("")
+        plant(req, req.native_target, true)
+        val recorded = record_validated(req, expected_hash(req))
+        expect(recorded.is_ok()).to_equal(true)
+        expect(verdict(req)).to_equal(smf_of(req))
+
+    it "records no row when the generated SMF fails validation":
+        step("options-hash mismatch: Err, and the cache still misses")
+        val req = default_request("invalid")
+        plant(req, req.native_target, true)
+        val recorded = record_validated(req, expected_hash(host_request("invalid")))
+        expect(recorded.is_err()).to_equal(true)
+        expect(verdict(req)).to_equal("<miss>")
+
+    it "admits a row whose config names the host triple explicitly":
+        step("control: explicit host triple")
+        val req = host_request("hostexplicit")
+        plant(req, req.native_target, true)
+        expect(record_row(req, req.native_target)).to_equal(true)
+        expect(verdict(req)).to_equal(smf_of(req))
+
+    it "refuses a default row whose image was built for a foreign triple":
+        step("row '' + image identity aarch64-unknown-none")
+        val req = default_request("foreignimage")
+        plant(req, FOREIGN, true)
+        expect(record_row(req, req.native_target)).to_equal(true)
+        val v = verdict(req)
+        expect(v.contains("SMF-E-UNIT")).to_equal(true)
+
+    it "refuses a foreign-triple row over a default image":
+        step("row aarch64-unknown-none + default (host) image")
+        val req = default_request("foreignrow")
+        plant(req, req.native_target, true)
+        expect(record_row(req, FOREIGN)).to_equal(true)
+        val v = verdict(req)
+        expect(v.contains("SMF-E-UNIT")).to_equal(true)
+
+    it "misses a row recorded under another build config":
+        step("row release=true on a plain run")
+        var req = default_request("release")
+        plant(req, req.native_target, true)
+        req.release = true
+        expect(record_row(req, req.native_target)).to_equal(true)
+        expect(verdict(req)).to_equal("<miss>")
+
+    it "misses when the source body changed after the row was written":
+        step("body-only edit keeps the interface, changes the source hash")
+        val req = default_request("edited")
+        plant(req, req.native_target, true)
+        expect(record_row(req, req.native_target)).to_equal(true)
+        file_atomic_write(req.source_path, "fn add(a: i64, b: i64) -> i64:\n    a - b\n")
+        expect(verdict(req)).to_equal("<miss>")
+
+    it "misses a legacy image without an identity record, and hot swap refuses it":
+        step("legacy SMF: no .simple_meta kind-3 record")
+        val req = default_request("legacy")
+        val smf = plant(req, req.native_target, false)
+        expect(record_row(req, req.native_target)).to_equal(true)
+        expect(verdict(req)).to_equal("<miss>")
+        var opts = SmfBuildOptions.create(Target.host())
+        val legacy = generate_smf_with_options([0xC3], opts)
+        val row = smf_manifest_entry_new_with_iface(req.source_path, smf, hash_text(SRC), req.backend,
+            req.opt_level, req.release, req.debug_info, req.gc_off, req.profile, req.allowed_families, "", "")
+        val swap = hot_swap_slot_load(row, legacy)
+        expect(swap.is_err()).to_equal(true)
+        expect(swap.unwrap_err().contains("SMF-E-UNIT-IDENTITY-MISSING")).to_equal(true)
+
+    it "states the host triple in the identity for an empty request triple":
+        step("smf_unit_identity_bytes_v1(src, '') == bytes for the explicit host triple")
+        val host = script_cache_host_triple()
+        val empty_bytes = smf_unit_identity_bytes_v1(SRC, "", "dev", [])
+        expect(empty_bytes.len() > 0).to_equal(true)
+        expect(empty_bytes).to_equal(smf_unit_identity_bytes_v1(SRC, host, "dev", []))
+        var opts = SmfBuildOptions.create(Target.host())
+        opts.unit_identity_bytes = empty_bytes
+        val raw = smf_meta_unit_identity_text(generate_smf_with_options([0xC3], opts)).unwrap()
+        expect(unit_identity_decode(raw).unwrap().target_triple).to_equal(host)
