@@ -355,8 +355,18 @@ fn _node_matches(nodes: [PointcutSelNodeV1], i: i64, p: JoinPointFactV1) -> bool
         return d == n.operand or d.starts_with(n.operand + "/")
     false
 
+# A selector built outside the parser may carry an atom form `_node_matches`
+# does not know. That is "cannot evaluate", not "matches nothing": under `!` it
+# would otherwise match everything.
+fn _selector_evaluable(sel: PointcutSelectorV1) -> bool:
+    if not sel.supported: return false
+    for n in sel.nodes:
+        if n.op == "atom" and not ["exact", "prefix", "attr", "within", "within_tree"].contains(n.form):
+            return false
+    true
+
 fn _selector_matches(sel: PointcutSelectorV1, p: JoinPointFactV1) -> bool:
-    if not sel.supported or p.kind != "forward": return false
+    if not _selector_evaluable(sel) or p.kind != "forward": return false
     _node_matches(sel.nodes, sel.root, p)
 
 pub fn pointcut_match_key_v1(sel: PointcutSelectorV1, f: DirectoryJoinPointFactsV1) -> text:
@@ -381,7 +391,7 @@ fn _pointcut_match_shard_compute_known_v2(sel: PointcutSelectorV1,
     for p in f.sorted_join_points:
         if _selector_matches(sel, p):
             ids.push(p.id)
-    val complete = sel.supported and f.complete and facts_current
+    val complete = _selector_evaluable(sel) and f.complete and facts_current
     PointcutMatchShardV1(selector_digest: sel.selector_digest, dir_facts_key: f.facts_key,
         sorted_matching_ids: ids, complete: complete,
         match_digest: _h("aop-match-result/v2", [sel.selector_digest, f.facts_key, _join(ids),
@@ -397,7 +407,7 @@ pub fn pointcut_match_cache_new_v1() -> PointcutMatchCacheV1:
 pub fn pointcut_match_cache_acquire_v1(cache: PointcutMatchCacheV1, sel: PointcutSelectorV1,
         f: DirectoryJoinPointFactsV1) -> PointcutMatchAcquireV1:
     val key = pointcut_match_key_v1(sel, f)
-    val cacheable = sel.supported and f.complete and aop_digest_known_v1(sel.selector_digest) and
+    val cacheable = _selector_evaluable(sel) and f.complete and aop_digest_known_v1(sel.selector_digest) and
         aop_digest_known_v1(f.facts_key) and key != ""
     if key == "":
         return PointcutMatchAcquireV1(cache: cache, key: key, shard: _pointcut_match_shard_compute_known_v2(sel, f, key != ""),
@@ -506,7 +516,7 @@ pub fn pointcut_match_universe_v1(sel: PointcutSelectorV1, dirs: [DirectoryJoinP
         universe_complete: bool) -> PointcutUniverseMatchV1:
     var ids: [text] = []
     var reason = ""
-    if not sel.supported: reason = "unsupported-selector"
+    if not _selector_evaluable(sel): reason = "unsupported-selector"
     for f in dirs:
         val shard = pointcut_match_shard_compute_v1(sel, f)
         if not shard.complete and reason == "": reason = "incomplete-directory:{f.scope_id}"
