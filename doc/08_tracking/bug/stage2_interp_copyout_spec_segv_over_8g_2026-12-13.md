@@ -1,7 +1,7 @@
 # Stage 2 binary segfaults compiling interpreter_mut_param_copyout_spec and exceeds 8 GiB
 
 **Filed:** 2026-12-13 (todo 1214 Stage 2 verification attempt)
-**Status:** open. The SIGSEGV is fixed in `d96a160e0ff`. The array-copy leak and the 709-module closure are fixed in `54a68ac094b`: xray now passes 8/8 on Stage 2, but peaks at 8.76 GB, so the 6 GB gate is still unmet because of per-operation interpreter garbage (see "RSS root cause and fix" below).
+**Status:** open. The SIGSEGV is fixed in `d96a160e0ff`. The array-copy leak and the 709-module closure are fixed in `54a68ac094b`: xray now passes 8/8 on Stage 2, but peaks at about 9.0 GiB (9,341,228-9,514,028 KiB max RSS), so the 6 GB gate is still unmet because of per-operation interpreter garbage (see "RSS root cause and fix" below).
 **Area:** self-hosted compiler (Stage 2), HIR/enum-contract passes
 
 A Stage 2 binary was built from release `a9cc701fc80` with
@@ -230,7 +230,7 @@ at `~/.claude/handover/sub4-20261213/stage2_54a68ac`. Every run used
 
 | run | old Stage 2 `23f794da` | new Stage 2 `83e5326c` |
 |---|---|---|
-| xray spec | killed at 10G after 3/8, 628 s | **8/8 ok, 147 s, peak 8.76 GB** |
+| xray spec | killed at 10G after 3/8, 628 s | **8/8 ok, 147-153 s, peak 9,341,228-9,514,028 KiB (8.9-9.1 GiB) max RSS** |
 | xray RSS at `hir-complete` | 6.87 GB | about 2.0 GB |
 | `coff_macho_alias_subsection_prevention_spec` | 2/2, 31.6 s | 2/2, 29.7 s, 0.83 GB |
 | `item4_linker_macho_dylib_spec` | 11/11, 75.3 s | 11/11, 39.1 s, 1.49 GB |
@@ -247,7 +247,7 @@ refactor. Each interpreter spec scores the same as on the base (the two
 pre-existing hotpath failures reproduce without this change), and the new
 `interpreter_backend_index_store_owned_spec` passes 4/4.
 
-**The 6 GB gate is still unmet: xray peaks at 8.76 GB.** The third term is
+**The 6 GB gate is still unmet: xray peaks at about 9.0 GiB, roughly 1 GiB under the 10G cap.** The third term is
 general per-operation garbage on the no-free runtime:
 - An empty `for` iteration (`x = x + 1`) allocates about 150 objects, roughly
   8.7 KB requested and 12 KB RSS. Old and new binaries are identical here.
@@ -278,3 +278,73 @@ Status: still open. Next steps:
   reclamation.
 - Re-run xray once that lands, then close todo 1214 (patch
   `todo1214_prepared.patch` is still unapplied).
+
+#### Peak RSS: how it was measured (correction, 2026-12-13 Fable review)
+
+An earlier draft said "peak 8.76 GB". That number came from VmRSS sampled every
+2 s and missed the true peak. The figures above are the kernel's peak RSS, `%M`
+of `/usr/bin/time` around `systemd-run --user --scope -p MemoryMax=10G
+<stage2> run <spec>`, in KiB (1 GiB = 1,048,576 KiB). Fable's independent
+re-run on `83e5326c` measured 8/8 in 150 s with a peak of 9,362,408 KiB
+(8.93 GiB). Repeated runs of the same build vary by about 1-2%.
+
+| xray on `83e5326c` | run 1 | run 2 |
+|---|---|---|
+| unpatched | 9,437,040 KiB, 153.5 s | 9,419,736 KiB, 149.4 s |
+| with `todo1214_prepared.patch` | 9,514,028 KiB, 153.2 s | 9,341,228 KiB, 153.5 s |
+
+Both pairs average about 9,428,000 KiB, so the patch does not move the peak
+outside run-to-run noise.
+
+#### Evaluation-order change: the index key is evaluated before the container
+
+For `name[key] = v` where `name` is a plain variable, the in-place store
+evaluates `key` before it reads `name`. It does this so a key that reads the
+array forgets ownership before the ownership check. A key with side effects
+can now observe a different order than before:
+
+```
+var g: [i64] = [1, 2, 3]
+fn bump() -> i64:
+    g = [7, 7, 7]
+    0
+...
+g[0] = 5; g[1] = 6; g[2] = 9
+g[bump()] = 1
+# old Stage 2 23f794da: [1, 6, 9]  (read g first, wrote the stale copy back, dropping the rebind)
+# new Stage 2 83e5326c: [1, 7, 7]
+# seed:                  [7, 7, 7]  (writes into the pre-rebind array; seed sharing bug)
+```
+
+Fable accepted this, because the old order silently lost the rebind.
+`interpreter_array_index_store_alias_direct_spec` ("keeps a rebind done by the
+index key expression") pins the part that every engine agrees on: the rebind
+survives (`tail=7,7 hits=1`). It fails on old Stage 2 and passes on new
+Stage 2 and on the seed.
+
+#### Related bugs filed from the same review
+
+- `stage2_interp_push_aliases_shared_array_2026-12-13`: on Stage 2,
+  `var c = b; c.push(5)` grows `b` too. Pre-existing.
+- `stage2_interp_callee_global_index_store_hits_caller_local_2026-12-13`: a
+  callee's store to a global lands in the caller's same-named local.
+  Pre-existing, P1.
+- `seed_shares_stored_arrays_value_semantics_2026-12-13`: the seed shares
+  arrays stored into struct fields, arrays, dicts, `Some(..)`, `last = a` and
+  `w[j] = r`.
+
+#### Todo 1214 gate (2026-12-13, on `83e5326c`, one run at a time, MemoryMax=10G)
+
+Results with `todo1214_prepared.patch` applied:
+
+| spec | Stage 2 | seed |
+|---|---|---|
+| xray | 8/8, peak as tabulated above | 8/8 |
+| `coff_macho_alias_subsection_prevention_spec` | 2/2, 31.8 s, 966,100 KiB | 2/2 |
+| `item4_linker_macho_dylib_spec` | 11/11, 39.8 s, 1,541,932 KiB | 11/11 |
+
+The patch moves stores onto `mut` array parameters, which the in-place path
+does not cover. Fable measured 20,000 stores through a `mut` parameter at
+1.83 GB, against 0.65 GB for the same stores into a local. In xray that does
+not raise the peak (see the table above), so the patch is committed and
+todo 1214 is closed.

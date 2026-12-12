@@ -17,6 +17,13 @@ struct AliasBox:
     items: [i64]
 
 var alias_global: [i64] = [0, 0, 0]
+var alias_order_g: [i64] = [1, 2, 3]
+var alias_order_hits: i64 = 0
+
+fn alias_order_bump() -> i64:
+    alias_order_hits = alias_order_hits + 1
+    alias_order_g = [7, 7, 7]
+    0
 
 fn alias_bump_copy(xs: [i64]) -> i64:
     var local = xs
@@ -98,6 +105,20 @@ fn alias_global_line() -> text:
     alias_global[0] = 4
     "g={alias_join(alias_global)} snap={alias_join(snap)}"
 
+# Evaluation order of `g[key()] = v` on a plain variable: the key is evaluated
+# before the container is read, so a key that rebinds g is not undone by the
+# store. Old Stage 2 (23f794da) read g first and wrote the stale copy back:
+# [1,6,9]. New Stage 2 gives [1,7,7]; the seed gives [7,7,7] because it writes
+# into the array g held before the rebind (seed array sharing, tracked in
+# seed_shares_stored_arrays_value_semantics_2026-12-13). The assertion pins the
+# part every engine must agree on: the rebind survives.
+fn alias_key_order_line() -> text:
+    alias_order_g[0] = 5
+    alias_order_g[1] = 6
+    alias_order_g[2] = 9
+    alias_order_g[alias_order_bump()] = 1
+    "tail={alias_order_g[1]},{alias_order_g[2]} hits={alias_order_hits}"
+
 fn alias_big_fill_line() -> text:
     var out = [0; 4096]
     var src: [i64] = []
@@ -131,6 +152,9 @@ describe "index store value semantics with in-place writes (direct)":
 
     it "keeps a snapshot of a module global unchanged":
         expect(alias_global_line()).to_equal("g=4,2,3 snap=1,2,0")
+
+    it "keeps a rebind done by the index key expression":
+        expect(alias_key_order_line()).to_equal("tail=7,7 hits=1")
 
     it "fills a large array element by element":
         expect(alias_big_fill_line()).to_equal("sum=505160 last=79")
