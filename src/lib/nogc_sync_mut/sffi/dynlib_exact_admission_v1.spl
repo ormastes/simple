@@ -25,7 +25,11 @@ extern fn spl_dynlib_snapshot_linux(path: text) -> i64
 extern fn rt_file_close(fd: i32) -> bool
 extern fn rt_file_hash_sha256(path: text) -> text?
 
-use std.nogc_sync_mut.io_runtime.{file_exists, file_size, env_get_nullable, process_run}
+# Aliased: the directory sibling sffi/io.spl declares its own pub
+# `file_exists`/`file_size` (no host_path_native), and implicit package
+# visibility used to displace these explicit imports under the bare names
+# (doc/08_tracking/bug/package_sibling_callable_displaces_explicit_import_2026-12-12.md).
+use std.nogc_sync_mut.io_runtime.{file_exists as io_runtime_file_exists, file_size as io_runtime_file_size, env_get_nullable, process_run}
 use std.sffi.platform.{platform_name_raw}
 use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_read_regular_no_follow_bounded_bytes}
 use std.nogc_sync_mut.io.read_only_file_view.{
@@ -141,7 +145,7 @@ fn _dynlib_split_parent_and_leaf(path: text) -> (text, text):
 # SHA-256 of the artifact's bytes on disk. Empty when the file cannot be read
 # or is a symlink/non-regular file.
 pub fn dynlib_artifact_digest_hex_v1(path: text) -> text:
-    if path == "" or not file_exists(path) or not file_is_regular_no_follow(path):
+    if path == "" or not io_runtime_file_exists(path) or not file_is_regular_no_follow(path):
         return ""
     if val digest = rt_file_hash_sha256(path):
         return digest
@@ -151,9 +155,9 @@ pub fn dynlib_artifact_digest_hex_v1(path: text) -> text:
 # reason: Artifact byte-size helper returns OS file length as i64
 @allow(primitive_api)
 pub fn dynlib_artifact_size_v1(path: text) -> i64:
-    if path == "" or not file_exists(path) or not file_is_regular_no_follow(path):
+    if path == "" or not io_runtime_file_exists(path) or not file_is_regular_no_follow(path):
         return -1
-    file_size(path)
+    io_runtime_file_size(path)
 
 # Does the artifact behind `path` still have exactly the size and digest it had
 # when it was admitted?
@@ -168,7 +172,7 @@ pub fn dynlib_artifact_unchanged_v1(
 
 # Probe `(dev, ino, size, sha256)` through a no-follow descriptor view.
 pub fn dynlib_probe_file_identity_v1(path: text, expected_digest_hint: text = "probe") -> DynlibFileIdentityV1:
-    if path == "" or not file_exists(path):
+    if path == "" or not io_runtime_file_exists(path):
         return DynlibFileIdentityV1(ok: false, regular_no_follow: false, dev: -1, ino: -1, size: -1, sha256: "")
     if not file_is_regular_no_follow(path):
         return DynlibFileIdentityV1(ok: false, regular_no_follow: false, dev: -1, ino: -1, size: -1, sha256: "")
@@ -204,7 +208,7 @@ fn _dynlib_macos_codesign_verify_v1(path: text) -> bool:
     val verify_mode = (env_get_nullable("SIMPLE_DARWIN_CODESIGN_VERIFY") ?? "1").trim()
     if verify_mode == "0":
         return true
-    if not file_exists("/usr/bin/codesign"):
+    if not io_runtime_file_exists("/usr/bin/codesign"):
         return false
     val (_, _, code) = process_run("/usr/bin/codesign", ["--verify", "--strict", path])
     code == 0
@@ -305,7 +309,7 @@ pub fn dynlib_admit_exact_v1(
     val plat = platform_name_raw()
     if plat != "linux" and plat != "freebsd" and plat != "macos" and plat != "darwin" and plat != "windows":
         return Err(DynlibAdmissionErrorV1.PlatformUnavailable)
-    if path == "" or not file_exists(path):
+    if path == "" or not io_runtime_file_exists(path):
         return Err(DynlibAdmissionErrorV1.ArtifactAbsent)
     if not file_is_regular_no_follow(path):
         return Err(DynlibAdmissionErrorV1.DigestUnreadable)
@@ -743,7 +747,7 @@ fn _dynlib_visit_closure_v1(
     if entry_opt.is_none():
         return Err((DynlibClosureRefusalV1.UnadmittedDependency, "unadmitted DSO dependency: {name}"))
     val entry = entry_opt.unwrap()
-    if entry.path == "" or not file_exists(entry.path):
+    if entry.path == "" or not io_runtime_file_exists(entry.path):
         return Err((DynlibClosureRefusalV1.ArtifactAbsent, "missing DSO artifact: {entry.path}"))
     if not file_is_regular_no_follow(entry.path):
         return Err((DynlibClosureRefusalV1.SymlinkRejected, "symlink or non-regular DSO rejected: {entry.path}"))
