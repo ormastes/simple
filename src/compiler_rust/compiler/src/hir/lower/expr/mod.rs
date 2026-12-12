@@ -3629,6 +3629,11 @@ impl Lowerer {
                 // "length" synonym — see the string-methods comment above.
                 "len" | "length" => Some(TypeId::I64),
                 "push" => Some(receiver.ty), // Returns the new array (same type)
+                // Commit the checked floating inputs lowered above. Falling
+                // through to generic dispatch would lower the AST arguments
+                // again and hand the original erased value to the store.
+                "set" if matches!(element_ty, Some(TypeId::F32 | TypeId::F64)) => Some(TypeId::BOOL),
+                "append" | "extend" if matches!(element_ty, Some(TypeId::F32 | TypeId::F64)) => Some(receiver.ty),
                 "clear" => Some(TypeId::VOID),
                 // `[T].reserve(additional)` is the std `Reserve` trait's
                 // capacity hint: unit return, never touches `len`. Without
