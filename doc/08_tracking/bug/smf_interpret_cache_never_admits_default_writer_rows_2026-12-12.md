@@ -192,8 +192,12 @@ Throwaway probes under `build/test_tmp/` (not committed), `MemoryMax=8G`.
 - **Execution of an admitted real SMF is not proven.** Under the seed
   `try_load_smf_cached` returns `CodegenError(no JIT backend lane is linked in
   this build (K1 policy 'unselected'))`, and the fail-safe falls back to
-  interpreting the source. `SIMPLE_KERNEL_K1_POLICY=llvm-cranelift` did not
-  change it under the seed.
+  interpreting the source. A run with `SIMPLE_KERNEL_K1_POLICY=llvm-cranelift`
+  still reported policy `unselected`, so the variable never reached SmfExec:
+  JIT-lane execution is untested, not refuted. Until it runs, wiring a writer
+  gives admit -> failed SmfExec -> interpret on every later run.
+- Writer and validator hashes also match for a non-default request (opt 2,
+  release false, debug_info false; probe, private seed).
 
 **Still open: the shipped caller.** No shipped command calls the writer yet.
 The options, each a design choice, not taken here:
