@@ -1,0 +1,68 @@
+# Interface-only HIR projection must not bind a missing functions row.
+# (src/compiler/80.driver/driver_mir_shard_hir_residency_v1.spl)
+#
+# Lane A Stage 2 (2026-12-12): every per-file unit worker that loaded a
+# decoded import interface-only SIGSEGV'd (null+0x70) in
+# hir_function_keeps_body_in_module_v1, called from hir_module_interface_only_v1
+# with `function` == nil: `module.functions[key]` returned no row for a key the
+# dict itself listed. Red before the fix: the projection bound that nil as a
+# HirFunction and read its fields. Green: the module comes back whole with
+# stripped == -1 and the miss is counted.
+#
+# The native fault needs the Stage 2 lane; this spec pins the contract with a
+# listed key whose row is nil.
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1,
+    hir_interface_projection_row_misses_v1}
+use compiler.driver.driver_build.native_file_unit_loop_v1.{native_file_unit_unpassed_field_v1}
+
+val ROW_MISS_SOURCE = "pub fn plain(x: i64) -> i64:\n    val y = x + 1\n    y * 2\n\npub fn other(x: i64) -> i64:\n    x - 1\n"
+
+fn row_miss_module() -> HirModule:
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(ROW_MISS_SOURCE, "app/probe/rowmiss.spl", "app.probe.rowmiss", log)
+    var modules: Dict<text, Module> = {}
+    modules["app.probe.rowmiss"] = ast
+    val files = [SourceFile(path: "app/probe/rowmiss.spl", content: ROW_MISS_SOURCE, module_name: "app.probe.rowmiss")]
+    match module_surfaces_from_modules(modules, files):
+        case Err(reason): fail("module surface construction failed: {reason}")
+        case Ok(surfaces):
+            var lowering = hirlowering_for_module("app/probe/rowmiss.spl", surfaces)
+            val module = lowering.lower_module(ast)
+            expect(lowering.errors.len()).to_equal(0)
+            return module
+
+describe "interface-only projection with a listed key and no row":
+    it "projects a healthy module and drops ordinary bodies":
+        val module = row_miss_module()
+        val (projected, stripped) = hir_module_interface_only_v1(module, false)
+        expect(stripped > 0).to_equal(true)
+        expect(projected.functions.len()).to_equal(module.functions.len())
+
+    it "returns the module whole with -1 instead of binding a nil row":
+        var module = row_miss_module()
+        val rows_before = module.functions.len()
+        var functions = module.functions
+        functions[SymbolId(id: 987654321)] = nil
+        module.functions = functions
+        val misses_before = hir_interface_projection_row_misses_v1()
+        val (projected, stripped) = hir_module_interface_only_v1(module, false)
+        expect(stripped).to_equal(-1)
+        expect(projected.functions.len()).to_equal(rows_before + 1)
+        expect(hir_interface_projection_row_misses_v1()).to_equal(misses_before + 1)
+
+describe "per-file unit failure reason names unpassed HIR claims":
+    it "lists up to three claims and counts the rest":
+        expect(native_file_unit_unpassed_field_v1([])).to_equal("")
+        expect(native_file_unit_unpassed_field_v1(["a.spl"])).to_equal(" hir_unpassed=a.spl")
+        expect(native_file_unit_unpassed_field_v1(["a", "b", "c", "d", "e"])).to_equal(" hir_unpassed=a,b,c(+2)")
