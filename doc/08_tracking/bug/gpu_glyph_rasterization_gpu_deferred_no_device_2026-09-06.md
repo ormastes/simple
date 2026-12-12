@@ -213,7 +213,7 @@ Vulkan twin of the Metal kernel:
 `src/lib/gc_async_mut/gpu/engine2d/shaders/glyph_outline_coverage.comp`
 (GLSL compute, line-for-line port of `kernel_glyph_outline_coverage`), pinned
 SPIR-V in `backend_vulkan_glyph_outline_spirv.spl` (`glslangValidator -V
---target-env vulkan1.1` 16.4.0 + `scripts/tool/spirv-to-spl-words.shs`, sha256
+--target-env vulkan1.1` (glslang 16.3.0) + `scripts/tool/spirv-to-spl-words.shs`, sha256
 `2c4838755088d03f7c021aa6b2b5a0e8182918019fac1a090335617fbeed0a36`, 7128 bytes,
 `spirv-val` clean), host side `vulkan_rasterize_glyph_outline` in
 `vulkan_glyph_outline_raster.spl`. Same input as Metal
@@ -254,8 +254,8 @@ that verdict instead of a diff.
 Closing criteria, Vulkan half:
 1. outline -> coverage kernel executed on a Vulkan device — **MET on MoltenVK
    only** (Vulkan API over Metal; no native Vulkan driver has run it).
-2. tool-produced RenderDoc `.rdc` — **NOT MET**. RenderDoc has no macOS
-   capture support, so this host cannot produce one. Needs a Linux or Windows
+2. tool-produced RenderDoc `.rdc` — **NOT MET**. No `renderdoccmd` is installed here and upstream ships no macOS
+   build (`scripts/setup/setup-gui-web-2d-vulkan-env.shs`), so none was produced. Needs a Linux or Windows
    Vulkan host running this spec under RenderDoc.
 3. `device_readback` provenance — **MET** (MoltenVK).
 4. pixel diff vs CPU raster recorded — **MET** (above, worst 1/256).
