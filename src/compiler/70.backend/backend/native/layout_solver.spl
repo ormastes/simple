@@ -11,6 +11,7 @@
 
 use compiler.mir.mir_data.{MirModule, MirFunction}
 use compiler.mir.mir_types.{LayoutPhase}
+use compiler.mir.mir_instruction_graph.{mir_module_functions_sorted}
 
 # ============================================================================
 # Data Structures
@@ -410,20 +411,54 @@ export solve_layout, format_layout_plan
 # Link Order (LLVM lane)
 # ============================================================================
 
-# reason: pad_pages mirrors the on/off --layout-optimize switch for the one LLVM caller
+# Heuristic words for the --layout-optimize link order, matched as whole name
+# tokens (split at `.` and `_`) so `finite_loop` is not startup and
+# `freeze_frame` is not cleanup. Kept apart from infer_phase, which feeds
+# solve_layout on the in-house native backend's ordinary builds.
+val LINK_STARTUP_TOKENS: [text] = ["init", "initialize", "startup", "start"]
+val LINK_COLD_TOKENS: [text] = ["error", "panic", "abort", "cleanup", "destroy", "free", "test"]
+
+fn link_name_tokens(name: text) -> [text]:
+    var tokens: [text] = []
+    for part in name.split("."):
+        for token in part.split("_"):
+            if token != "":
+                tokens.push(token)
+    tokens
+
+fn infer_link_phase(name: text) -> LayoutPhase:
+    val tokens = link_name_tokens(name)
+    for token in tokens:
+        if LINK_STARTUP_TOKENS.contains(token):
+            return LayoutPhase.Startup
+    for token in tokens:
+        if LINK_COLD_TOKENS.contains(token):
+            return LayoutPhase.Cold
+    LayoutPhase.Steady
+
+fn link_explicitly_placed(f: MirFunction) -> bool:
+    """@naked bodies and @section functions are placed by their author; the
+    group padding never re-aligns them."""
+    f.is_naked or f.section != ""
+
+# reason: pad_pages is the --layout-optimize switch; true only from layout_optimize_module (MIR stamp), false from the LLVM emitter
 @allow(primitive_api)
 pub fn layout_link_order(funcs: [MirFunction], pad_pages: bool) -> [MirFunction]:
     """Definition order handed to the link: phase groups startup, first_frame,
     steady, cold, each keeping the order of `funcs` (the deterministic
     name/id-sorted list), so the result never depends on Dict insertion order
-    and same-named functions keep their own slots. One object keeps `.text`
-    in definition order and linkers keep intra-section order, so this is the
-    order within that object's slice of the linked binary (per module, not
-    program-wide). Without `pad_pages` only explicitly annotated functions
-    move (the rest count as steady); with `pad_pages` (--layout-optimize)
-    unannotated functions take the solver's inferred phase and the first
-    function of each non-empty group is aligned to 4 KiB, the padding between
-    groups. Identity when neither applies, so ordinary builds are unchanged."""
+    and same-named functions keep their own slots. llc emits one
+    `.text.<fn>` input section per function (--function-sections) in
+    definition order, and lld and mold keep input-section order within an
+    output section without a symbol-ordering file (measured, see the bug
+    record), so this is the order within that object's slice of the linked
+    binary (per module, not program-wide). Without `pad_pages` only
+    explicitly annotated functions move (the rest count as steady); with
+    `pad_pages` (--layout-optimize) unannotated functions take the token
+    heuristic (infer_link_phase), every function records its phase, and the
+    first function of each non-empty group that is not @naked/@section is
+    aligned to 4 KiB, the padding between groups. Identity when neither
+    applies, so ordinary builds are unchanged."""
     var requested = pad_pages
     for f in funcs:
         if f.layout_phase.is_some():
@@ -438,13 +473,29 @@ pub fn layout_link_order(funcs: [MirFunction], pad_pages: bool) -> [MirFunction]
             val fn_phase = if val explicit = f.layout_phase:
                 explicit
             elif pad_pages:
-                infer_phase(f)
+                infer_link_phase(f.name)
             else:
                 LayoutPhase.Steady
             if fn_phase == phase:
                 var placed = f
-                if pad_pages and first and placed.align < 4096:
-                    placed.align = 4096
-                first = false
+                if pad_pages:
+                    placed.layout_phase = Some(fn_phase)
+                    if first and not link_explicitly_placed(placed):
+                        if placed.align < 4096:
+                            placed.align = 4096
+                        first = false
                 ordered.push(placed)
     ordered
+
+pub fn layout_optimize_module(module: MirModule) -> MirModule:
+    """--layout-optimize (CompileOptions.layout_optimize), applied by the
+    driver to MIR before codegen: every function records its link phase and
+    each group's first function carries the 4 KiB alignment. The emitter then
+    orders by those phases with no flag of its own, and both land in the MIR
+    identity (layout=, align=) that keys the native caches."""
+    var functions = module.functions
+    for f in layout_link_order(mir_module_functions_sorted(module), true):
+        functions[f.symbol] = f
+    var out = module
+    out.functions = functions
+    out

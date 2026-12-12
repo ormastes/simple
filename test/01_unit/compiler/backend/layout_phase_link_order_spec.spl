@@ -2,9 +2,10 @@
 
 Bug: doc/08_tracking/bug/native_cli_ignores_layout_phase_2026-12-11.md.
 Unit half: the attribute parser, the MIR threading and the order + alignment
-of `define` lines the pure-Simple LLVM emitter hands to llc/the linker. A
-single object keeps its `.text` in definition order and every linker keeps
-intra-section order, so this is the order of the linked binary. The ELF half
+of `define` lines the pure-Simple LLVM emitter hands to llc/the linker. llc
+emits one `.text.<fn>` section per function in definition order and lld and
+mold keep input-section order (measured, see the bug record), so this is the
+order of the object's slice of the linked binary. The ELF half
 (`compile --native --no-strip --layout-optimize`, `nm -n`) is pending a
 self-hosted binary: the deployed `bin/simple` is the Rust seed, whose
 `compile` is Rust code that never runs this lane.
@@ -13,10 +14,12 @@ self-hosted binary: the deployed `bin/simple` is the Rust seed, whose
 
 use std.spec
 use std.spec.step
-use std.io_runtime.{env_get, env_set}
+use std.io_runtime.{env_set}
+use std.nogc_sync_mut.env.variables.{env_list, env_unset}
 use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
 use compiler.common.config.{Logger}
-use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.common.driver_core_types.{driver_core_compile_options_default, compileoptions_normalize_mir_optimization}
+use compiler.driver.cache.compile_options_hash.{compile_options_hash_compute}
 use compiler.driver.driver_mir_target.{driver_mir_target_context}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
@@ -24,8 +27,8 @@ use compiler.hir.hir_lowering.items.*
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir.mir_instruction_graph.{mir_module_functions_sorted}
-use compiler.backend.native.layout_solver.{layout_link_order}
-use app.io.cli_compile.{cli_compile}
+use compiler.backend.native.layout_solver.{layout_link_order, layout_optimize_module}
+use app.io.cli_compile.{cli_compile, cli_layout_optimize_route_error}
 use compiler.common.attributes.{parse_function_attrs}
 use compiler.backend.{MirToLlvm}
 use compiler.backend.backend.backend_types.{CodegenTarget}
@@ -51,12 +54,21 @@ fn module_of(functions: [MirFunction]) -> MirModule:
         map[f.symbol] = f
     MirModule(name: "layout.phase.link", functions: map, statics: {}, constants: {}, types: {})
 
+fn ir_of(module: MirModule) -> text:
+    MirToLlvm.create(module.name, CodegenTarget.X86_64, None).translate_module(module)
+
 fn ir_with(functions: [MirFunction], layout_optimize: bool) -> text:
-    val saved = env_get("SIMPLE_LAYOUT_OPTIMIZE") ?? ""
-    env_set("SIMPLE_LAYOUT_OPTIMIZE", if layout_optimize: "1" else: "")
-    val ir = MirToLlvm.create("layout.phase.link", CodegenTarget.X86_64, None).translate_module(module_of(functions))
-    env_set("SIMPLE_LAYOUT_OPTIMIZE", saved)
-    ir
+    # --layout-optimize is CompileOptions.layout_optimize; the driver stamps
+    # the plan into MIR (layout_optimize_module) before the emitter runs.
+    val module = module_of(functions)
+    ir_of(if layout_optimize: layout_optimize_module(module) else: module)
+
+fn env_has_name(name: text) -> bool:
+    """Present in the process environment, even with an empty value."""
+    for pair in env_list():
+        if pair.0 == name:
+            return true
+    false
 
 fn define_index(ir: text, name: text) -> i64:
     """Line index of the `define` of `name`, -1 when absent."""
@@ -90,11 +102,7 @@ fn source_ir(layout_optimize: bool) -> text:
     val hir = hl.lower_module(ast)
     var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
     val mir = ml.lower_module(hir)
-    val saved = env_get("SIMPLE_LAYOUT_OPTIMIZE") ?? ""
-    env_set("SIMPLE_LAYOUT_OPTIMIZE", if layout_optimize: "1" else: "")
-    val ir = MirToLlvm.create("layout_src", CodegenTarget.X86_64, None).translate_module(mir)
-    env_set("SIMPLE_LAYOUT_OPTIMIZE", saved)
-    ir
+    ir_of(if layout_optimize: layout_optimize_module(mir) else: mir)
 
 fn defines_in_order(ir: text, names: [text]) -> bool:
     var prev: i64 = -1
@@ -209,12 +217,96 @@ describe "layout link order is deterministic and moves only what is asked":
                                   phase_fn("dup", 6, Some(LayoutPhase.Startup))], false)
         expect(ids).to_equal([6, 5])
 
-describe "compile --layout-optimize is scoped to one compile":
-    it "restores SIMPLE_LAYOUT_OPTIMIZE after cli_compile returns":
-        step("restores SIMPLE_LAYOUT_OPTIMIZE after cli_compile returns")
-        val saved = env_get("SIMPLE_LAYOUT_OPTIMIZE") ?? ""
-        env_set("SIMPLE_LAYOUT_OPTIMIZE", "")
+describe "compile --layout-optimize is a compile option, not process environment":
+    it "leaves an absent SIMPLE_LAYOUT_OPTIMIZE absent after cli_compile":
+        step("leaves an absent SIMPLE_LAYOUT_OPTIMIZE absent after cli_compile")
+        # An empty value is still a present name=value pair in the native-build
+        # environment identity, so "restored to empty" is a cache-key change.
+        env_unset("SIMPLE_LAYOUT_OPTIMIZE")
+        expect(env_has_name("SIMPLE_LAYOUT_OPTIMIZE")).to_be(false)
         val rc = cli_compile(["--layout-optimize", "zz_layout_phase_missing_source.spl"])
         expect(rc != 0).to_be(true)
-        expect(env_get("SIMPLE_LAYOUT_OPTIMIZE") ?? "").to_equal("")
-        env_set("SIMPLE_LAYOUT_OPTIMIZE", saved)
+        expect(env_has_name("SIMPLE_LAYOUT_OPTIMIZE")).to_be(false)
+
+    it "ignores SIMPLE_LAYOUT_OPTIMIZE=1 in the emitter":
+        step("ignores SIMPLE_LAYOUT_OPTIMIZE=1 in the emitter")
+        # Concurrent in-process compiles must not see each other's flag.
+        env_set("SIMPLE_LAYOUT_OPTIMIZE", "1")
+        val ir = ir_with([phase_fn("error_y", 1, None), phase_fn("init_x", 2, None)], false)
+        env_unset("SIMPLE_LAYOUT_OPTIMIZE")
+        expect(ir).to_not_contain(" align 4096")
+        expect(define_index(ir, "error_y") < define_index(ir, "init_x")).to_be(true)
+
+    it "stamps the plan into MIR so the emitter needs no flag":
+        step("stamps the plan into MIR so the emitter needs no flag")
+        env_unset("SIMPLE_LAYOUT_OPTIMIZE")
+        val stamped = layout_optimize_module(module_of([phase_fn("error_y", 1, None), phase_fn("init_x", 2, None)]))
+        val ir = ir_of(stamped)
+        expect(define_index(ir, "init_x") < define_index(ir, "error_y")).to_be(true)
+        expect(define_line(ir, "init_x")).to_contain(" align 4096")
+        expect(define_line(ir, "error_y")).to_contain(" align 4096")
+
+describe "--layout-optimize name heuristics and explicit placement":
+    it "matches heuristic words as name tokens, not substrings":
+        step("matches heuristic words as name tokens, not substrings")
+        # finite_loop contains "init", freeze_frame contains "free"; neither
+        # is a startup or cleanup function.
+        val ids = link_order_ids([phase_fn("finite_loop", 1, None), phase_fn("freeze_frame", 2, None),
+                                  phase_fn("init_x", 3, None), phase_fn("zeta", 4, None)], true)
+        expect(ids).to_equal([3, 1, 2, 4])
+        val qualified = link_order_ids([phase_fn("Pool.free", 5, None), phase_fn("Pool.grow", 6, None)], true)
+        expect(qualified).to_equal([6, 5])
+
+    it "does not page-align a @naked or @section function":
+        step("does not page-align a @naked or @section function")
+        var naked = phase_fn("a_boot", 1, Some(LayoutPhase.Startup))
+        naked.is_naked = true
+        var placed = phase_fn("c_rare", 3, Some(LayoutPhase.Cold))
+        placed.section = ".text.vectors"
+        val ordered = layout_link_order(mir_module_functions_sorted(module_of([
+            naked, phase_fn("b_boot", 2, Some(LayoutPhase.Startup)),
+            placed, phase_fn("d_rare", 4, Some(LayoutPhase.Cold))])), true)
+        var aligns: [i64] = []
+        for f in ordered:
+            aligns.push(f.align)
+        expect(aligns).to_equal([0, 4096, 0, 4096])
+
+describe "@layout forms the Rust seed accepts are errors here":
+    it "names anchor, pin and extra arguments as unsupported":
+        step("names anchor, pin and extra arguments as unsupported")
+        for src in ["@layout(anchor=\"event_loop\")\nfn f():\n    pass\n", "@layout(pin)\nfn f():\n    pass\n",
+                    "@layout(phase=\"cold\", pin)\nfn f():\n    pass\n"]:
+            val fa = parse_function_attrs(parse_and_build_module(src, "layout_phase_seed_form.spl").functions["f"].attributes)
+            expect(fa.layout_phase).to_equal("")
+            expect(fa.placement_error).to_contain("E-LAYOUT-PHASE")
+            expect(fa.placement_error).to_contain("not supported")
+
+describe "CompileOptions.layout_optimize reaches the cache keys":
+    it "survives MIR-optimization normalization":
+        step("survives MIR-optimization normalization")
+        var options = driver_core_compile_options_default()
+        options.layout_optimize = true
+        expect(compileoptions_normalize_mir_optimization(options).layout_optimize).to_be(true)
+        expect(compileoptions_normalize_mir_optimization(driver_core_compile_options_default()).layout_optimize).to_be(false)
+
+    it "folds into the compile-options hash only when on":
+        step("folds into the compile-options hash only when on")
+        val off = compile_options_hash_compute("llvm", 2, true, false, false, "prod", [])
+        val off_explicit = compile_options_hash_compute("llvm", 2, true, false, false, "prod", [],
+            layout_optimize: false)
+        val on = compile_options_hash_compute("llvm", 2, true, false, false, "prod", [],
+            layout_optimize: true)
+        expect(off_explicit.hash).to_equal(off.hash)
+        expect(on.hash).to_not_equal(off.hash)
+
+describe "compile --layout-optimize fails closed off the LLVM native route":
+    it "rejects routes that cannot carry the flag and admits the LLVM route":
+        step("rejects routes that cannot carry the flag and admits the LLVM route")
+        expect(cli_layout_optimize_route_error("cranelift", "", "native", false, "", "", false, "")).to_contain("requires the llvm backend")
+        expect(cli_layout_optimize_route_error("vulkan", "", "", false, "", "", false, "")).to_contain("requires the llvm backend")
+        expect(cli_layout_optimize_route_error("auto", "", "", false, "", "", false, "")).to_contain("requires --native")
+        expect(cli_layout_optimize_route_error("auto", "x86_64-simpleos", "native", false, "", "", false, "")).to_contain("not supported for target")
+        expect(cli_layout_optimize_route_error("auto", "", "native", false, "plugin.so", "", false, "")).to_contain("--backend-plugin")
+        expect(cli_layout_optimize_route_error("auto", "", "native", false, "", "", true, "")).to_contain("--lto")
+        expect(cli_layout_optimize_route_error("auto", "", "native", false, "", "", false, "")).to_equal("")
+        expect(cli_layout_optimize_route_error("llvm", "", "", false, "", "", false, "")).to_equal("")

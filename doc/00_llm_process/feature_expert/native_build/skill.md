@@ -607,8 +607,11 @@ The coordinator is single-threaded and no-GC: per-poll garbage outside a transie
 `None`. Now: parser -> bridge -> `FunctionAttr.layout_phase` ->
 `MirFunction.layout_phase`; the LLVM emitter defines functions in
 `layout_link_order` (solver phase groups) and `compile --layout-optimize`
-(`SIMPLE_LAYOUT_OPTIMIZE=1`) adds `align 4096` to each group's first
-`define`. Identity when neither is present; without the flag only annotated
+(`CompileOptions.layout_optimize`, routed through the pure-Simple driver; the
+driver stamps phases + `align 4096` on each group's first non-`@naked`/`@section`
+function into MIR via `layout_optimize_module`, so no env flag and the MIR
+identity keys it) pads the groups. lld and mold keep `.text.<fn>` input order
+under `--function-sections`/`--gc-sections`/`--icf=all`; no ordering file. Identity when neither is present; without the flag only annotated
 functions move, and groups keep the sorted order, never Dict insertion order. Traps: a fixture named
 `init_*` / `error_*` goes green from the solver's name heuristics without the
 attribute; a tiny startup fn is inlined away in the seed ELF. The deployed seed

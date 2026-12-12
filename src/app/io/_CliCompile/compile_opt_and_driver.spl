@@ -152,7 +152,7 @@ pub fn cli_compile_pure_simple_mode_text(output_format: text) -> text:
     ""
 
 # Pure Simple compiler implementation (no Rust SFFI dependency)
-fn cli_compile_pure_simple(source_file: text, output_file: text, output_format: text, backend: text, verbose: bool, release: bool, low_memory: bool, opt_level: i64, profile: text, debug_trace_level: text, coverage_enabled: bool, mcdc_mode_text: text, mcdc_owner_bytes: i64, mcdc_global_bytes: i64, xray_enabled: bool = false, native_target: text = "", nogc_require_strict: bool = false, backend_plugin_path: text = "") -> i64:
+fn cli_compile_pure_simple(source_file: text, output_file: text, output_format: text, backend: text, verbose: bool, release: bool, low_memory: bool, opt_level: i64, profile: text, debug_trace_level: text, coverage_enabled: bool, mcdc_mode_text: text, mcdc_owner_bytes: i64, mcdc_global_bytes: i64, xray_enabled: bool = false, native_target: text = "", nogc_require_strict: bool = false, backend_plugin_path: text = "", layout_optimize: bool = false) -> i64:
     var out = output_file
     if out == "":
         # Default output based on format
@@ -208,6 +208,7 @@ fn cli_compile_pure_simple(source_file: text, output_file: text, output_format: 
         options.debug_trace_level = debug_trace_level
     options.coverage_enabled = coverage_enabled
     options.xray_enabled = xray_enabled
+    options.layout_optimize = layout_optimize
     options.nogc_require_strict = nogc_require_strict
     options.cli_mode_text = cli_compile_pure_simple_mode_text(output_format)
     val old_native_target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
@@ -286,6 +287,25 @@ fn cli_compile_dynamic_driver_library(source_file: text, output_file: text, back
 # Cranelift is let through so the driver reports its own UnsupportedTarget.
 # With --xray, `--native` builds go through the pure-Simple driver (not the
 # MIR->C route), so on/off comparisons must pin --backend explicitly.
+# `--layout-optimize` is CompileOptions.layout_optimize, applied as a MIR
+# stamp and honoured only by the LLVM emitter on the hosted native route.
+# Every other route fails closed with the returned message ("" = carried).
+fn cli_layout_optimize_route_error(backend: text, target: text, emit: text, emit_c: bool,
+        backend_plugin_path: text, driver_mode: text, use_lto: bool, march_target: text) -> text:
+    val prefix = "Error: --layout-optimize"
+    if backend_plugin_path != "" or driver_mode != "":
+        return "{prefix} is not supported for --backend-plugin or driver packaging"
+    val llvm_backend = backend == "auto" or backend == "llvm" or backend == "llvm-lib" or backend == "llvmlib"
+    if emit_c or not llvm_backend:
+        return "{prefix} requires the llvm backend (got --backend={backend})"
+    if emit != "native" and backend == "auto":
+        return "{prefix} requires --native or --backend=llvm (SMF output has no link order)"
+    if target.starts_with("baremetal-") or target.contains("simpleos") or _cli_is_wasm_target(target):
+        return "{prefix} is not supported for target '{target}'"
+    if use_lto or march_target != "":
+        return "{prefix} cannot be combined with --lto or --march"
+    ""
+
 fn cli_xray_route_error(backend: text, target: text, emit: text, output_format: text, emit_c: bool, driver_mode: text) -> text:
     val prefix = "XRAY-E-UNSUPPORTED-TARGET: --xray"
     if emit_c or driver_mode != "":
@@ -389,15 +409,6 @@ fn cli_validate_opt_level_args(args: [text]) -> i64:
     0
 
 pub fn cli_compile(args: [text]) -> i64:
-    # --layout-optimize travels as SIMPLE_LAYOUT_OPTIMIZE (read by the LLVM
-    # emitter, folded into the native-build environment identity); restore it
-    # so a later compile in the same process without the flag does not pad.
-    val layout_env_before = env_get("SIMPLE_LAYOUT_OPTIMIZE") ?? ""
-    val status = _cli_compile_args_v1(args)
-    env_set("SIMPLE_LAYOUT_OPTIMIZE", layout_env_before)
-    status
-
-fn _cli_compile_args_v1(args: [text]) -> i64:
     val opt_level_validation = cli_validate_opt_level_args(args)
     if opt_level_validation != 0:
         return opt_level_validation
@@ -760,12 +771,6 @@ fn _cli_compile_args_v1(args: [text]) -> i64:
 
         i = i + 1
 
-    # --layout-optimize: the LLVM emitter page-aligns each @layout phase group
-    # (layout_link_order); cli_compile restores the previous value afterwards.
-    if layout_optimize and not env_set("SIMPLE_LAYOUT_OPTIMIZE", "1"):
-        _cli_eprint("Error: could not export SIMPLE_LAYOUT_OPTIMIZE=1")
-        return 1
-
     if release_explicit and profile_explicit and requested_profile != "prod":
         _cli_eprint("TARGET-PROFILE-E-CONFLICT: release and development both requested")
         return 1
@@ -810,6 +815,16 @@ fn _cli_compile_args_v1(args: [text]) -> i64:
         if xray_error != "":
             val xray_origin = if xray_from_sdn: " (requested by simple.sdn trace.instrumentation: dynamic)" else: ""
             _cli_eprint("Error: {xray_error}{xray_origin}")
+            return 1
+
+    # SIMPLE_LAYOUT_OPTIMIZE is no longer read (the flag is a compile option).
+    if (env_get("SIMPLE_LAYOUT_OPTIMIZE") ?? "") != "":
+        _cli_eprint("note: SIMPLE_LAYOUT_OPTIMIZE is ignored; pass --layout-optimize instead")
+    if layout_optimize:
+        val layout_error = cli_layout_optimize_route_error(backend, target, emit, emit_c,
+            backend_plugin_path, driver_mode, use_lto, march_target)
+        if layout_error != "":
+            _cli_eprint(layout_error)
             return 1
 
     if backend_plugin_path != "":
@@ -879,11 +894,11 @@ fn _cli_compile_args_v1(args: [text]) -> i64:
             out = source_file.replace(".spl", "")
         # Use Pure Simple compiler driver for all LLVM backends
         if (backend == "llvm-lib" or backend == "llvmlib" or coverage_enabled or xray_enabled or mcdc_mode_text != "" or
-            mcdc_owner_bytes > 0 or mcdc_global_bytes > 0):
+            mcdc_owner_bytes > 0 or mcdc_global_bytes > 0 or layout_optimize):
             if xray_enabled and backend == "native":
                 return cli_compile_xray_native(source_file, out, output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, target, nogc_require_strict)
             val pure_native_target = if xray_enabled: cli_xray_native_target(target) else: ""
-            return cli_compile_pure_simple(source_file, out, output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, xray_enabled, pure_native_target, nogc_require_strict)
+            return cli_compile_pure_simple(source_file, out, output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, xray_enabled, pure_native_target, nogc_require_strict, "", layout_optimize)
         return compile_native_source(source_file, out, verbose, "", false, backend, release, opt_level, use_lto, march_target)
 
     if target.starts_with("baremetal-"):
