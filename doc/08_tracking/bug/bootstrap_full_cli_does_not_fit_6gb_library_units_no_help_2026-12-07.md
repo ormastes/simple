@@ -22,6 +22,7 @@ static / dynamic library units separately bring each process under 6 GB?
 | Stage 2 matrix row `compiler_cli_build` (`native_build_worker.spl --entry-closure`, full CLI, `--low-memory`) | **35.7 GB VmHWM**, one process (stage3v run, pin `35861602ee8f`, which carries the #15112 alias fix) | **no** |
 | Stage 3 full CLI root process | >50 GB, OOM at HIR adopt 3667/4139 (`full_cli_phase3_root_process_exceeds_50g_during_hir_readoption_2026-11-22`) | **no** |
 | 2026-12-11: pure-Simple stage2-admitted `native-build --entry-closure --entry src/plugins/backend_cuda/cuda_backend.spl` (498 modules, `--threads 4`, binary sha256 `b7e200439cbbe154`) | **10.6 GB** peak RSS; `rss_mib=9684` already at codegen start (MIR memory held into codegen) | **no** |
+| 2026-12-13: x86_64 Linux (WSL2, 32 GB VM cap, no swap), rc.76 `simple-runtime native-build --backend llvm --runtime-bundle core-c-bootstrap` of the release compiler via `scripts/release/cross-compile-platform-rc.shs` at `e26b04132c8` (`SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1`, HIR/MIR sharding off, `FILE_WORKERS=auto`) | **22.7 GB VmHWM** and still climbing, one process: `[mir] 50/1756 rss_mib=14652` -> `450/1756 rss_mib=19468`; stopped (SIGTERM, rc=143) at native_staged 440/1756 when host free commit fell below the 20 GiB floor. An earlier run stopped at the same point (`[mir] 400/1756 rss_mib=19740`) | **no** |
 
 Stage 1 + 2 cgroup `memory.current` peaked at 11.6 GB, which includes page
 cache; process RSS sampling (60 s) never saw two processes above 200 MB at
