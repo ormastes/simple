@@ -1,7 +1,7 @@
 # Seed: Option equality silently unwraps, and inconsistently (2026-12-09)
 
 - **Severity:** P2
-- **Status:** fix-implemented-verification-pending (seed rule confirmed by the owner 2026-12-09; self-hosted `unify`/equality E1003 gap closed 2026-12-11, `kimi-win-rel100-sub1-lane10`)
+- **Status:** fixed (verified at tip 2026-12-12; seed rule confirmed by the owner 2026-12-09; self-hosted `unify`/equality E1003 gap closed 2026-12-11, `kimi-win-rel100-sub1-lane10`; deployed seed rebuilt 2026-12-12 rejects Optional-vs-bare comparisons with E1003 — see bug db row 1)
 - **Component:** Rust seed interpreter, Option comparisons and the `to_equal` matcher
 - **Found by:** Fable review of the #15613 stale-reader follow-up (branch `work/15613-stale-readers-20261209`)
 
