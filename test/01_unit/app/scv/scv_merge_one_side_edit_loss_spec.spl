@@ -1,0 +1,84 @@
+"""# SCV three-way merge never drops one side's edit
+
+Reproducer and prevention for
+doc/08_tracking/bug/scv_structural_merge_drops_one_side_edit_conflict_data_2026-08-27.md.
+
+The three reproducer fixtures are the ones recorded in that bug, driven
+in-process through `scv_merge_commits` so they run on hosts without `/bin/sh`.
+The prevention scenario forces a real overlap and requires both sides' text in
+the merged file, so a conflict can never silently pick one side again.
+
+**Requirements:** doc/02_requirements/language/tools/scv.md
+"""
+
+use std.spec.{describe, it, expect, step}
+use app.io.mod.{file_write, file_read, dir_create, dir_remove_all, secure_temp_dir}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.driver.scv.store.{scv_init_repo, scv_current_op, scv_read_workspace_commit, scv_restore_op}
+use compiler.driver.scv.working_copy.{scv_snapshot}
+use compiler.driver.scv.merge.{scv_merge_commits}
+use compiler.driver.scv.maintenance.{scv_export_tree}
+
+fn _merged(tag: text, name: text, base: text, left: text, right: text) -> (text, text):
+    val root = secure_temp_dir(get_temp_dir(), "scv-loss-{tag}-").unwrap()
+    expect(scv_init_repo(root)).to_equal("initialized\n")
+    expect(file_write("{root}/{name}", base)).to_equal(true)
+    expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+    val base_c = scv_read_workspace_commit(root)
+    val base_op = scv_current_op(root)
+    expect(file_write("{root}/{name}", left)).to_equal(true)
+    expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+    val left_c = scv_read_workspace_commit(root)
+    expect(scv_restore_op(root, base_op)).to_start_with("restored ")
+    expect(file_write("{root}/{name}", right)).to_equal(true)
+    expect(scv_snapshot(root)).to_start_with("snapshot commit_")
+    val right_c = scv_read_workspace_commit(root)
+    val summary = scv_merge_commits(root, base_c, left_c, right_c)
+    val out_dir = "{root}/out"
+    expect(dir_create(out_dir, true)).to_equal(true)
+    expect(scv_export_tree(root, out_dir)).to_contain("exported 1")
+    val content = file_read("{out_dir}/{name}")
+    dir_remove_all(root)
+    (summary, content)
+
+describe "scv merge one-side edit loss":
+    it "keeps both disjoint line edits of a .spl file with no anchors":
+        step("Merge line 1 edit on the left with line 3 edit on the right")
+        val (summary, content) = _merged("line", "broken.spl", "one\ntwo\nthree\n", "ONE\ntwo\nthree\n", "one\ntwo\nTHREE\n")
+        expect(summary).to_contain("conflicts=0")
+        expect(content).to_equal("ONE\ntwo\nTHREE\n")
+
+    it "keeps both edits to disjoint named anchors":
+        step("Merge an alpha body edit with a beta body edit")
+        val base = "fn alpha():\n    base_alpha\nfn beta():\n    base_beta\n"
+        val left = "fn alpha():\n    left_alpha\nfn beta():\n    base_beta\n"
+        val right = "fn alpha():\n    base_alpha\nfn beta():\n    right_beta\n"
+        val (summary, content) = _merged("anchor", "code.spl", base, left, right)
+        expect(summary).to_contain("conflicts=0")
+        expect(content).to_contain("left_alpha")
+        expect(content).to_contain("right_beta")
+
+    it "keeps the right body edit of a function the left side moved":
+        step("Merge a function move with a body edit of the moved function")
+        val base = "fn alpha():\n    base_body\nfn gamma():\n    pass\n"
+        val left = "fn gamma():\n    pass\nfn alpha():\n    base_body\n"
+        val right = "fn alpha():\n    right_body\nfn gamma():\n    pass\n"
+        val (summary, content) = _merged("move", "code.spl", base, left, right)
+        expect(summary).to_contain("conflicts=0")
+        expect(content).to_contain("right_body")
+        expect(content.contains("base_body")).to_equal(false)
+
+    it "writes both sides into the merged file when edits truly overlap":
+        step("Merge two different edits of the same line")
+        val base = "fn alpha():\n    base_body\n"
+        val (summary, content) = _merged("overlap", "code.spl", base, "fn alpha():\n    left_body\n", "fn alpha():\n    right_body\n")
+        expect(summary).to_contain("conflicts=1")
+        expect(content).to_contain("left_body")
+        expect(content).to_contain("right_body")
+
+    it "writes both sides for an overlapping edit of a non-structural file":
+        step("Merge two different edits of the same text line")
+        val (summary, content) = _merged("overlap-txt", "a.txt", "base\n", "left\n", "right\n")
+        expect(summary).to_contain("conflicts=1")
+        expect(content).to_contain("left")
+        expect(content).to_contain("right")
