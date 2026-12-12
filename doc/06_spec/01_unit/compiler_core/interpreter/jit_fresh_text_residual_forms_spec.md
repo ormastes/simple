@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 8 | 8 | 0 | 0 |
+| 9 | 9 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -231,6 +231,39 @@ expect(live_strings() - before >= 4).to_equal(true)
 
 </details>
 
+#### releases fresh arguments only for named callbacks that borrow them
+
+- Send fresh slices and factory results to an analysed local function
+   - Expected: callback_arg(borrowed_length, w, 1000) equals `5000`
+   - Expected: live_strings() - before <= 10 is true
+- Pass the same arguments to a named function that stores them
+   - Expected: callback_arg(retaining_length, w, 2) equals `10`
+   - Expected: STASH.len() equals `4`
+   - Expected: live_strings() - before_keep >= 4 is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 11 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Send fresh slices and factory results to an analysed local function")
+val w = "a" + "b"
+val before = live_strings()
+expect(callback_arg(borrowed_length, w, 1000)).to_equal(5000)
+expect(live_strings() - before <= 10).to_equal(true)
+step("Pass the same arguments to a named function that stores them")
+STASH = []
+val before_keep = live_strings()
+expect(callback_arg(retaining_length, w, 2)).to_equal(10)
+expect(STASH.len()).to_equal(4)
+expect(live_strings() - before_keep >= 4).to_equal(true)
+```
+
+</details>
+
 ## At a Glance
 
 | Field | Value |
@@ -250,8 +283,8 @@ Tests covering seed JIT frees residual fresh-text forms (todo 1125).
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 8 |
-| Active scenarios | 8 |
+| Total scenarios | 9 |
+| Active scenarios | 9 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

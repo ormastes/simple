@@ -589,8 +589,10 @@ pub fn record_named_fn_value_facts(mir: &crate::mir::MirModule, functions: &mut 
         .filter_map(|name| {
             let target = functions.iter().find(|f| f.name == name)?;
             let params: Vec<TypeId> = target.params.iter().map(|p| p.ty).collect();
-            let facts = fn_value_thunk_facts(&params, target.return_type);
-            (facts.encode() != 0).then_some((name, facts))
+            let mut facts = fn_value_thunk_facts(&params, target.return_type);
+            // A locally emitted thunk forwards a text word unchanged to this analysed body.
+            facts.borrowed_text_word = target.named_text_borrow_word;
+            (facts.encode() != 0 || facts.borrowed_text_word != 0).then_some((name, facts))
         })
         .collect();
     for (name, params, ret) in imported_fn_value_targets(mir) {

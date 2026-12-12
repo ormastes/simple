@@ -179,6 +179,8 @@ pub struct MirFunction {
     /// `record_named_fn_value_facts`; the JIT stamps it on the closure it
     /// builds. Absent: the closure carries no facts and nothing is freed.
     pub lambda_boundary_facts: HashMap<String, LambdaBoundaryFacts>,
+    /// Borrowed text parameters of this local named function's body, for its boxed entry.
+    pub named_text_borrow_word: u16,
     /// Todo 1124: this function's indirect calls may free the f64 boxes they
     /// made, guided by the facts the callee closure carries. Off for the JIT
     /// sandbox (its import allow-list has no release helpers).
@@ -216,6 +218,7 @@ impl MirFunction {
             specialization_of: None,
             type_bindings: HashMap::new(),
             lambda_boundary_facts: HashMap::new(),
+            named_text_borrow_word: 0,
             closure_box_releases: false,
             next_vreg: 0,
             next_block: 1,
