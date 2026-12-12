@@ -8,7 +8,9 @@ use std.nogc_sync_mut.imap.types.{
     IMAP_CMD_STARTTLS, IMAP_CMD_LIST, IMAP_CMD_STORE, IMAP_CMD_SEARCH,
     imap_tag_to_text
 }
-use std.common.base_encoding.utilities.{base_encoding_text_to_bytes}
+use std.common.base_encoding.utilities.{base_encoding_text_to_bytes, base_encoding_bytes_to_text}
+use std.common.base_encoding.base64.{base64_encode_bytes}
+use std.common.encoding.utf8.{text_codepoints}
 
 # =============================================================================
 # Low-level verb → wire-text mapping
@@ -103,6 +105,47 @@ fn _imap_astring(value: text, allow_wildcards: bool) -> text:
 # The wire form of one astring argument, or "" when it is rejected.
 pub fn imap_quote_astring(value: text) -> text:
     _imap_astring(value, false)
+
+fn _imap_flush_utf7(out: [u8], run: [u8]) -> [u8]:
+    var res = out
+    if run.len() == 0:
+        return res
+    res.push(38u8)
+    for b in base_encoding_text_to_bytes(base64_encode_bytes(run).replace("=", "").replace("/", ",")):
+        res.push(b)
+    res.push(45u8)
+    res
+
+# RFC 3501 §5.1.3 modified UTF-7 form of a Unicode mailbox name, for a name a
+# user typed (a name from a LIST reply is already in this form). US-ASCII is
+# kept, "&" becomes "&-", and every run of other characters becomes "&", the
+# modified BASE64 ("," for "/", no "=") of its UTF-16BE code units, then "-":
+# "INBOX" and "Sent Items" are unchanged, "Entwürfe" is "Entw&APw-rfe". ASCII
+# controls are kept as they are, so CR / LF / NUL are still rejected by
+# imap_quote_astring instead of being hidden inside BASE64.
+pub fn imap_mailbox_utf7(name: text) -> text:
+    var out: [u8] = []
+    var run: [u8] = []
+    for cp in text_codepoints(name):
+        if cp < 128:
+            out = _imap_flush_utf7(out, run)
+            run = []
+            out.push(cp as u8)
+            if cp == 38:
+                out.push(45u8)
+            continue
+        if cp >= 65536:
+            val v = cp - 65536
+            val hi = 55296 + (v >> 10)
+            val lo = 56320 + (v & 1023)
+            run.push((hi >> 8) as u8)
+            run.push((hi & 255) as u8)
+            run.push((lo >> 8) as u8)
+            run.push((lo & 255) as u8)
+        else:
+            run.push((cp >> 8) as u8)
+            run.push((cp & 255) as u8)
+    base_encoding_bytes_to_text(_imap_flush_utf7(out, run))
 
 # =============================================================================
 # RFC 3501 §9 sequence-set and FETCH item validation
