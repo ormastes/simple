@@ -1,7 +1,7 @@
 # GPU glyph rasterization is NOT-STARTED on Vulkan and Metal; deferred for want of a device
 
 Date: 2026-09-06
-Status: OPEN — Metal half: outline->coverage kernel implemented and device-verified 2026-12-12 (3 of 4 closing criteria met; `.gputrace` capture missing); Vulkan half not started. See 2026-12-12 addendum.
+Status: OPEN — Metal half: all 4 closing criteria met 2026-12-12 (outline->coverage kernel, device_readback, CPU pixel diff, tool-produced `.gputrace`); Vulkan half not started. See 2026-12-12 addenda.
 Area: lib / gc_async_mut / gpu / engine2d — font offload
 
 All `file:line` below were read at `origin/main` `461e48379ff` (2026-09-06).
@@ -179,3 +179,30 @@ Toolchain facts found on the way (deployed binary, 2026-12-12):
   source-inventory-scope-unsupported`; and the native binary does not find
   `build/sffi/libspl_metal.dylib` from a worktree whose `build` is a symlink
   without `SIMPLE_SPL_METAL_PATH`.
+
+### 2026-12-12 (later) — criterion 2 met: tool-produced `.gputrace`
+
+The earlier "NOT MET" note above was wrong about the library: PR #16280 had
+already added `spl_metal_capture_begin_raw(device, path_ptr, path_len)` /
+`spl_metal_capture_end()` to `src/runtime/spl_metal/spl_metal.m`, and the
+deployed `build/sffi/libspl_metal.dylib` (sha256 prefix `11b01bff134675e3`)
+exports both. `metal_rasterize_glyph_outline(..., capture_path)` now wraps the
+glyph dispatch in begin/end (dlsym from the same library), and the native probe
+captures when `GLYPH_RASTER_GPUTRACE=<path>` is set. Run (Apple M4):
+
+```
+MTL_CAPTURE_ENABLED=1 GLYPH_RASTER_GPUTRACE=$PWD/tmp/glyph.gputrace \
+  SIMPLE_SPL_METAL_PATH=build/sffi/libspl_metal.dylib ./tmp/glyph_probe
+GLYPH_RASTER_CAPTURE path=.../tmp/glyph.gputrace source=device_readback capture=captured
+GLYPH_RASTER_VERDICT worst_max_diff=1 tolerance=1 PASS
+$ plutil -p tmp/glyph.gputrace/metadata
+  "DYCaptureEngine.captured_frames_count" => 1
+```
+
+The bundle (1.4 MB) contains `kernel_glyph_outline_coverage` in
+`device-resources-*`. The 9 diff rows were re-run in the same session and are
+identical to the table above. (The first native-build retry hit a transient
+`Failed to write LLVM IR to $TMPDIR` AOT error; a rerun built cleanly.)
+
+Metal half: criteria 1-4 all **MET**. Record stays OPEN for the Vulkan half
+(no Vulkan outline->coverage kernel, RenderDoc `.rdc`, or Vulkan readback diff yet).
