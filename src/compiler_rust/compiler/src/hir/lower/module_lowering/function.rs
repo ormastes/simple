@@ -637,6 +637,10 @@ impl Lowerer {
     /// literal holding one. An optional value (`[u8]?` in either spelling)
     /// is looked at through its payload. A flat literal is not: its
     /// elements take the slot's type.
+    pub(crate) fn array_argument_needs_slot_check(&self, value: &HirExpr) -> bool {
+        matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. }) || self.is_u8_array_value(value)
+    }
+
     pub(crate) fn is_u8_array_value(&self, value: &HirExpr) -> bool {
         if is_numeric_type(value.ty) || value.ty == TypeId::ANY {
             return false;
@@ -653,18 +657,32 @@ impl Lowerer {
     /// a slot known only from its AST spelling (a callee declared later in the
     /// file, a method or trait row).
     pub(crate) fn reject_u8_array_into(&self, want: &WordArraySlot, value: &HirExpr, slot: &str) -> LowerResult<()> {
-        if want.depth == 0 || want.leaf == TypeId::U8 || !is_numeric_type(want.leaf) {
+        if want.depth == 0 || !is_numeric_type(want.leaf) {
             return Ok(());
         }
-        if let HirExprKind::Array(items) = &value.kind {
-            // A literal's scalar elements take the slot's type; its rows do not.
+        let narrow = matches!(want.leaf, TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::U8 | TypeId::U16 | TypeId::U32);
+        // The literal's scalar elements take the slot's type. Nested arrays
+        // must also retain the declared element representation.
+        let check_element = |item: &HirExpr| {
             if want.depth > 1 {
                 let row = WordArraySlot { name: String::new(), depth: want.depth - 1, leaf: want.leaf };
-                for item in items {
-                    self.reject_u8_array_into(&row, item, slot)?;
-                }
+                self.reject_u8_array_into(&row, item, slot)
+            } else {
+                self.reject_out_of_range_literal(want.leaf, item, slot)
             }
-            return Ok(());
+        };
+        match &value.kind {
+            HirExprKind::Array(items) => {
+                if narrow || want.depth > 1 {
+                    for item in items {
+                        check_element(item)?;
+                    }
+                }
+                return Ok(());
+            }
+            HirExprKind::ArrayRepeat { value, .. } => return check_element(value),
+            _ if want.leaf == TypeId::U8 => return Ok(()),
+            _ => {}
         }
         let value_ty = self.option_payload(value.ty).unwrap_or(value.ty);
         if self.array_shape(value_ty) != (want.depth, TypeId::U8) {

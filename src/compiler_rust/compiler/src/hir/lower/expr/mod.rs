@@ -2073,7 +2073,7 @@ impl Lowerer {
             let has_float_arg = positional && hir_args.iter().any(|a| matches!(a.ty, TypeId::F32 | TypeId::F64));
             // The `[u8]`-into-word-array check can only reject a `[u8]` argument.
             let has_range_arg = hir_args.iter().any(|arg| Self::value_int_literals(arg).is_some());
-            let has_u8_array_arg = hir_args.iter().any(|a| self.is_u8_array_value(a));
+            let has_array_arg = hir_args.iter().any(|a| self.array_argument_needs_slot_check(a));
             if let Some(HirType::Struct { name: owner, .. }) = self.module.types.get(receiver_hir.ty) {
                 let bare_owner = owner.rsplit('.').next().unwrap_or(owner).to_string();
                 let declared_here = positional
@@ -2081,7 +2081,7 @@ impl Lowerer {
                         .struct_decl_files
                         .get(&bare_owner)
                         .is_some_and(|decl_file| *decl_file == self.current_file);
-                if has_u8_array_arg {
+                if has_array_arg {
                     if let Some(row) = self.method_param_array_elems.get(&format!("{bare_owner}.{method}")) {
                         self.reject_u8_arrays_in_row(row, row_args, &hir_args, &format!("{bare_owner}.{method}"))?;
                     }
@@ -2110,7 +2110,7 @@ impl Lowerer {
                     }
                 }
             }
-            if has_float_arg || has_u8_array_arg || has_range_arg {
+            if has_float_arg || has_array_arg || has_range_arg {
                 if let Some((trait_name, names, array_row)) = self.trait_method_param_rows(&receiver_hir, method, ctx) {
                     self.reject_u8_arrays_in_row(&array_row, row_args, &hir_args, &format!("{trait_name}.{method}"))?;
                     self.reject_trait_literal_ranges(&names, row_args, &hir_args, &format!("{trait_name}.{method}"))?;
@@ -2961,7 +2961,7 @@ impl Lowerer {
         // A trait method named like a builtin (`put`, `push`) is lowered
         // here, so its declared word-array parameters are checked here too.
         if !args.iter().any(|a| matches!(a.value, Expr::Spread(_)))
-            && hir_args.iter().any(|a| self.is_u8_array_value(a) || Self::value_int_literals(a).is_some())
+            && hir_args.iter().any(|a| self.array_argument_needs_slot_check(a) || Self::value_int_literals(a).is_some())
         {
             if let Some((trait_name, names, array_row)) = self.trait_method_param_rows(&receiver, method, ctx) {
                 let callee = format!("{trait_name}.{method}");

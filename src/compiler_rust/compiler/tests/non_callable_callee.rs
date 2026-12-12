@@ -935,3 +935,14 @@ fn direct_interpreter_integer_literal_destinations_1147() {
         assert!(err.contains("E1003") && err.contains("out of range for"), "{source}\n{err}");
     }
 }
+
+#[test]
+fn array_method_literal_range_1147() {
+    for source in [
+        "class C:\n    x: i64\n    fn take(a: [u8]) -> i64:\n        self.x\nfn main() -> i64:\n    val c = C(x: 0)\n    c.take([300])\n",
+        "trait Output:\n    fn write_values(a: [u8]) -> i64\nfn write(s: Output) -> i64:\n    s.write_values([300])\nfn main() -> i64:\n    0\n",
+    ] {
+        let err = lower(source).expect_err("method accepted an oversized array element");
+        assert!(err.contains("E1003") && err.contains("out of range for"), "{err}");
+    }
+}
