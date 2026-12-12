@@ -1,0 +1,38 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+"""
+FastTrack engine in/out parameters (owner decision 3: `mut` params are in/out).
+
+`TsanFastTrackEngineV1` is a struct, so a bare `eng` parameter is a copy.
+Writes through its array fields reached the caller only because the arrays
+are shared; the scalar race counters (`total_races`, `first_race`) written by
+`tsan_ft_check_access_v1` were lost. The engine entry points now declare
+`mut eng`; each case checks the caller's engine observes the write.
+"""
+
+use std.spec.*
+use std.nogc_async_mut.sanitizer.tsan_fasttrack_v1.{
+    tsan_ft_new_v1, tsan_ft_check_access_v1, tsan_ft_task_tick_v1,
+    tsan_ft_release_v1, tsan_ft_acquire_v1
+}
+
+describe "FastTrack engine writes through mut eng":
+    it "task ticks advance the caller's clock":
+        var eng = tsan_ft_new_v1(false, false)
+        val first = tsan_ft_task_tick_v1(eng, 7)
+        val second = tsan_ft_task_tick_v1(eng, 7)
+        expect(second).to_equal(first + 1)
+        expect(eng.clocks.len()).to_equal(1)
+
+    it "a detected race is counted on the caller's engine":
+        var eng = tsan_ft_new_v1(false, false)
+        tsan_ft_check_access_v1(eng, 1, 60, 0, 8, true)
+        val rep = tsan_ft_check_access_v1(eng, 2, 60, 0, 8, true)
+        expect(rep.race_detected).to_equal(true)
+        expect(eng.total_races).to_equal(1)
+        expect(eng.first_race.is_some()).to_equal(true)
+
+    it "release records the token on the caller's engine":
+        var eng = tsan_ft_new_v1(false, false)
+        tsan_ft_release_v1(eng, 1, 77)
+        expect(eng.sync_tokens.len()).to_equal(1)
+        expect(tsan_ft_acquire_v1(eng, 2, 77)).to_equal(true)
