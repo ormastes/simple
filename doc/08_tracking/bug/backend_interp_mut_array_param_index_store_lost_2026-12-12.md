@@ -329,7 +329,7 @@ It has two examples:
 
 The negative control shows that the Stage 2 `run` lane really compares values. It
 also shows that the `run` lane's rc is 0 even when an example fails, so read the
-per-example lines, not the rc. Logs: `~/.claude/handover/sub4-20261213/direct_spec_{seed,s2,s2_negative}.log`.
+per-example lines, not the rc (tracked as `stage2_run_spec_failed_examples_exit_zero_2026-12-13`). Logs: `~/.claude/handover/sub4-20261213/direct_spec_{seed,s2,s2_negative}.log`.
 
 Todo 1214 (remove the macho local-array workarounds) is still open. The prepared
 patch passes on the seed (xray 8/8, alias 2/2, item4 11/11). On Stage 2, `run`
