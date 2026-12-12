@@ -137,6 +137,7 @@ mod collections;
 mod control;
 mod literals;
 mod ops;
+pub(super) use ops::wrap_uint;
 pub(crate) use ops::{
     division_by_zero_error, numeric_float_equality, static_int_width, uint64_word_eq, wrap_signed, StaticIntWidth,
 };

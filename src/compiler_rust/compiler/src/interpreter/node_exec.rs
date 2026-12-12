@@ -240,22 +240,14 @@ pub(crate) fn coerce_to_declared_unsigned(value: Value, ty: Option<&Type>) -> Va
         _ => return value,
     };
     match value {
-        Value::Int(i) => {
-            let masked: u64 = match width {
-                8 => (i as u8) as u64,
-                16 => (i as u16) as u64,
-                32 => (i as u32) as u64,
-                _ => i as u64,
-            };
-            Value::UInt { value: masked, width }
-        }
+        Value::Int(i) => super::expr::wrap_uint(i as u64, width),
+        Value::UInt { value, .. } => super::expr::wrap_uint(value, width),
         // f64/f32 initialisers honour the declared width exactly like the
         // explicit `as uN` cast (and the JIT path); see the note on
         // [`coerce_to_declared_signed`].
         Value::Float(f) => float_to_declared_unsigned(f, width),
         Value::Float32(f) => float_to_declared_unsigned(f as f64, width),
-        // Already-typed UInt (literal-suffix path) and non-integers (e.g.
-        // object newtypes around u32) pass through.
+        // Non-integers (e.g. object newtypes around u32) pass through.
         other => other,
     }
 }
@@ -3518,6 +3510,7 @@ fn augmented_through_place(
         }
         None => rhs_value,
     };
+    let new_value = coerce_store_at_place(env, &place, new_value, classes);
     if super::place::write_place(env, &place, new_value) {
         return Ok(Some(Control::Next));
     }
@@ -3718,6 +3711,7 @@ pub(crate) fn exec_augmented_assignment(
                             rhs_value
                         };
 
+                        let new_value = coerce_to_declared_field(&class, field, new_value, classes);
                         Arc::make_mut(&mut fields).insert(field.clone(), new_value);
                         env.insert(obj_name.clone(), Value::Object { class, fields });
                         Ok(Control::Next)
@@ -3743,6 +3737,7 @@ pub(crate) fn exec_augmented_assignment(
                         } else {
                             rhs_value
                         };
+                        let new_value = coerce_to_declared_field(instance.class(), field, new_value, classes);
                         instance.set_field(field.clone(), new_value);
                         env.insert(obj_name.clone(), Value::ClassInstance(instance));
                         Ok(Control::Next)
@@ -3785,6 +3780,7 @@ pub(crate) fn exec_augmented_assignment(
                                 rhs_value
                             };
 
+                            let new_value = coerce_to_declared_field(&class, field, new_value, classes);
                             Arc::make_mut(&mut fields).insert(field.clone(), new_value);
                             MODULE_GLOBALS.with(|cell| {
                                 cell.borrow_mut()
@@ -3813,6 +3809,7 @@ pub(crate) fn exec_augmented_assignment(
                             } else {
                                 rhs_value
                             };
+                            let new_value = coerce_to_declared_field(instance.class(), field, new_value, classes);
                             instance.set_field(field.clone(), new_value);
                             MODULE_GLOBALS.with(|cell| {
                                 cell.borrow_mut()

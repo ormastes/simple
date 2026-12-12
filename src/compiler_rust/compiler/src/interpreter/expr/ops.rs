@@ -86,7 +86,7 @@ fn integer_ordering(left: &Value, right: &Value) -> Option<Ordering> {
 }
 
 /// Apply modulo-2^width wrap to a u64 result and produce `Value::UInt`.
-fn wrap_uint(value: u64, width: u8) -> Value {
+pub(in crate::interpreter) fn wrap_uint(value: u64, width: u8) -> Value {
     let masked = match width {
         8 => (value as u8) as u64,
         16 => (value as u16) as u64,
