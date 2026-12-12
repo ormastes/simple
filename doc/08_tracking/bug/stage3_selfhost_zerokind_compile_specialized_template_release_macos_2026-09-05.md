@@ -291,3 +291,23 @@ Outcome recorded below when known.
 then verify `grep -c E-MIR-TYPE-ZeroKind build/bootstrap/logs/aarch64-apple-darwin/stage3-native-build.log` = 0
 and `[post-mono-verify]` absent, `phase5:mode_dispatch` reached. Close on those numbers;
 re-open this record only with a fresh dated repro if a raise returns.
+
+## Addendum 2026-12-12 — Lane A source audit (origin/release/1.0.0 `d021292b7df`)
+
+**Status: verification_pending** (no new code change needed; none made).
+
+- Root cause is the seed codegen defect fixed by `2c89727c11c`
+  (`emit_aggregate_block_copy`, `src/compiler_rust/compiler/src/codegen/llvm/functions/objects.rs`):
+  a nil `Optional<aggregate>` was copied into a fresh all-zero heap block, which a
+  stage2 reader sees as an `HirType` with `kind` raw 0 / `disc=-1`.
+  `git merge-base --is-ancestor 2c89727c11c origin/release/1.0.0` holds and the
+  `aggcopy_result` select (return the source unchanged when it is not a non-null
+  heap ref) is intact.
+- `compile_specialized_template_release` is not the victim (09-06 addendum: the
+  `scope-tail:` label is a program-wide constant), so there is no MIR-lowering
+  defect in `pipeline_fn.spl` / `function_lowering.spl` to fix; the layer is the seed.
+- Interpreter spec already present:
+  `test/01_unit/compiler/bootstrap/zerokind_nil_optional_aggregate_invariant_spec.spl`.
+- Remaining criterion (native; needs a new Stage 3, not run here): macOS aarch64
+  Stage 3 from a post-`2c89727c11c` seed, `grep -c E-MIR-TYPE-ZeroKind
+  stage3-native-build.log` = 0, no `[post-mono-verify]`, `phase5:mode_dispatch` reached.
