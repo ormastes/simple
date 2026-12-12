@@ -184,18 +184,30 @@ fn read_only_non_escaping_struct_loop_bindings_elide_per_iteration_copy() {
 }
 
 #[test]
-fn mutated_escaping_or_aliased_struct_loop_bindings_keep_private_copy() {
+fn mutated_or_source_changing_struct_loop_bindings_keep_private_copy() {
     for name in [
         "neg_plain_for_field_write",
-        "neg_plain_for_returns_element",
-        "neg_plain_for_binds_alias",
-        "neg_plain_for_passes_to_fn",
-        "neg_plain_for_collection_mutated",
-        "neg_plain_for_captured",
         "neg_index_let_field_write",
         "neg_index_let_source_mutated_after",
         "neg_enumerate_field_write",
     ] {
         assert!(aggregate_copies_in(name) >= 1, "{name} must keep AggregateCopy");
+    }
+}
+
+/// A for-in binding that only escapes (returned, passed, captured,
+/// or read while the collection is mutated) is not copied per iteration: the
+/// copy is shallow and its fields are released at iteration end, which left
+/// the source element's arrays dangling and segfaulted the Stage 2 compiler.
+/// Bug: doc/08_tracking/bug/seed_for_in_struct_copy_shallow_release_stage2_segv_2026-12-12.md
+#[test]
+fn escaping_only_struct_loop_bindings_skip_shallow_per_iteration_copy() {
+    for name in [
+        "neg_plain_for_returns_element",
+        "neg_plain_for_passes_to_fn",
+        "neg_plain_for_collection_mutated",
+        "neg_plain_for_captured",
+    ] {
+        assert_eq!(aggregate_copies_in(name), 0, "{name} must not emit a per-iteration AggregateCopy");
     }
 }

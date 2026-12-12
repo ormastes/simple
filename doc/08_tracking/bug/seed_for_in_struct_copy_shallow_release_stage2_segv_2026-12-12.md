@@ -1,0 +1,44 @@
+# Seed for-in struct copy is shallow and released per iteration: Stage 2 SEGV (2026-12-12)
+
+**Status:** mitigated (copy narrowed to assigned bindings); root cause open.
+
+## Symptom
+
+At the release tip, Stage 2 compiles, but its sanity smoke (`p2_add` native-build) exits 139. gdb shows:
+
+```
+#0 compiler.mir.mir_instruction_graph.mir_unproven_call_origin_sites_v1
+#1 compiler__driver__driver_aot_native_output___compile_selected_module
+```
+
+The fault is `ldr x0, [x25, #32]` with `x25 = x19 & ~7` and `x19 = 3` (nil). It is the read of `function.blocks` after `val function: MirFunction = module.functions[key]` inside `for key in module.functions.keys()`.
+
+## Bisect
+
+Stage 2 smoke runs used the `_sffi_mir_inst_kind_discriminant` rename (#16259) applied to each revision:
+
+| release rev | result |
+|---|---|
+| `ec760a98cc3` (#16167) | pass |
+| `cf691586fc9` (#16199) | pass |
+| `f31910f8abd` (#16207, brings `87396e4489d`) | SEGV 139 |
+| `24c435b3092` (#16208) | SEGV 139 |
+
+Diagnostics at the tip:
+- The site-G Let copy elision disabled and the for-in copy forced on still gives SEGV.
+- The for-in copy never made (the pre-`87396e4` behaviour) passes.
+
+## Cause
+
+`87396e4` added a per-iteration `AggregateCopy` of a value-struct for-in element whenever the binding is not read only through scalar field chains. The copy is shallow: its array and struct fields alias the source element. The copy's fields are then released at iteration end (block-local scope release), so the source element's fields dangle. Iteration over `function.blocks` / `block.instructions` hits exactly this.
+
+## Mitigation
+
+The for-in copy is now made only when the body assigns or field-writes the loop variable (`stmts_assign_local`). That is the aliasing bug the copy was added for (`for_loop_struct_copy_per_iteration_alloc_2026-11-05`).
+
+Escape-only bindings (returned, passed, captured, or read while the collection is mutated) go back to the pre-`87396e4` no-copy behaviour. `for_loop_struct_copy_elision.rs` pins both sets.
+
+## Remaining
+
+- A field-written binding still gets the shallow copy, so the release hazard remains there. The copy must retain the fields it shares, or deep-copy them, before the per-iteration release is safe.
+- Escape-only bindings still alias array storage, as they did before `87396e4`.

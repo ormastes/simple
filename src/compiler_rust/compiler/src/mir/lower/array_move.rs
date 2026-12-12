@@ -5459,7 +5459,7 @@ pub(super) fn local_never_mutated_or_escaping(body: &[HirStmt], p: usize, ex: &E
     !stmts_assign_local(body, p)
 }
 
-fn stmts_assign_local(stmts: &[HirStmt], p: usize) -> bool {
+pub(super) fn stmts_assign_local(stmts: &[HirStmt], p: usize) -> bool {
     stmts.iter().any(|stmt| {
         if let HirStmt::Assign { target, .. } = stmt {
             if expr_mentions_local(target, p) {
