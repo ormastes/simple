@@ -1,0 +1,94 @@
+# bug: doc/08_tracking/bug/db/seed_jit_f64_enum_payload_and_nested_cross_module_pattern_2026_12_11.sdn
+# @cover src/compiler_rust/runtime/src/value/objects.rs
+# @cover src/compiler_rust/runtime/src/value/sffi/io_print.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs
+"""
+## Purpose and audience
+Prevention spec (JIT lane) for the seed bug where an `f64` enum payload was
+stored and rendered as its raw IEEE-754 bit pattern. The reproducer
+`seed_jit_f64_enum_payload_and_aliased_pattern_spec` pins positive
+single-field payloads and the aliased nested pattern; this spec probes the
+sibling shapes: a negative single-field payload, an `f64` inside a nested enum
+payload, `f64` payloads of a cross-module enum (single- and two-field), and
+`f64` fields inside multi-field variants. Audience: seed JIT / runtime owners.
+
+Each example runs `test/fixtures/seed_jit_f64_enum_payload_siblings/main.spl`
+through the seed binary (`SIMPLE_BIN`, else `bin/simple`) with
+`SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1`, so a silent demotion to the
+interpreter is a hard error and cannot make the JIT lane pass.
+"""
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{process_run, env_get}
+
+extern fn rt_path_absolute(path: text) -> text?
+
+fn _sib_seed_bin() -> text:
+    val override_bin = env_get("SIMPLE_BIN") ?? ""
+    if override_bin != "":
+        return override_bin
+    rt_path_absolute("bin/simple") ?? ""
+
+fn _sib_run(mode: text) -> (text, i64):
+    val seed = _sib_seed_bin()
+    val dir = rt_path_absolute("test/fixtures/seed_jit_f64_enum_payload_siblings") ?? ""
+    val (out, _err, code) = process_run("sh", ["-c", "cd '{dir}' && SIMPLE_RUST_SEED_WARNING=0 SIMPLE_JIT_STRICT=1 SIMPLE_EXECUTION_MODE={mode} '{seed}' run main.spl 2>&1"])
+    (out, code)
+
+fn _sib_jit() -> text:
+    val (out, code) = _sib_run("jit")
+    expect(code).to_equal(0)
+    out
+
+describe "seed JIT f64 enum payload siblings (prevention)":
+    it "renders a negative single-field f64 payload as -0.75, not its bit pattern":
+        # @req REQ-SSPEC-COMPILER
+        step("Run the sibling fixture on the strict JIT lane and read Sample.Neg(-0.75)")
+        val out = _sib_jit()
+        expect(out).to_contain("Sample::Neg(-0.75)\n")
+        expect(out).to_contain("neg_doubled=-1.5\n")
+        expect(out.contains("-577305177233555456")).to_equal(false)
+
+    it "renders an f64 inside a nested enum payload as -12.25":
+        # @req REQ-SSPEC-COMPILER
+        step("Run the sibling fixture on the strict JIT lane and read Outer.Wrap(Inner.Val(-12.25))")
+        val out = _sib_jit()
+        expect(out).to_contain("Outer::Wrap(Inner::Val(-12.25))\n")
+        expect(out).to_contain("nested=-12.25\n")
+        expect(out.contains("-575035785233825792")).to_equal(false)
+
+    it "renders and matches f64 payloads of a cross-module enum":
+        # @req REQ-SSPEC-COMPILER
+        step("Run the sibling fixture on the strict JIT lane and read shapes_mod.Shape values")
+        val out = _sib_jit()
+        expect(out).to_contain("Shape::Circle(1.25)\n")
+        expect(out).to_contain("cross_circle=1.25\n")
+        expect(out).to_contain("Shape::Rect(2.5, -0.5)\n")
+        expect(out).to_contain("cross_rect=2.5x-0.5\n")
+        expect(out).to_contain("area_circle=10.0\n")
+        expect(out).to_contain("area_rect=-10.0\n")
+        expect(out.contains("576038539838357504")).to_equal(false)
+
+    it "renders and destructures f64 fields of multi-field variants":
+        # @req REQ-SSPEC-COMPILER
+        step("Run the sibling fixture on the strict JIT lane and read Sample.Pair / Sample.Mixed")
+        val out = _sib_jit()
+        expect(out).to_contain("Sample::Pair(0.375, -3.125)\n")
+        expect(out).to_contain("pair_sum=-2.75\n")
+        expect(out).to_contain("Sample::Mixed(7, 6.5, tag)\n")
+        expect(out).to_contain("mixed=7|6.5|tag\n")
+        expect(out.contains("MISS")).to_equal(false)
+
+    it "binds the same f64 payload values under the interpreter":
+        # @req REQ-SSPEC-COMPILER
+        step("Run the sibling fixture interpreted and compare the destructured values")
+        val (out, code) = _sib_run("interpret")
+        expect(code).to_equal(0)
+        expect(out).to_contain("neg_doubled=-1.5\n")
+        expect(out).to_contain("nested=-12.25\n")
+        expect(out).to_contain("cross_circle=1.25\n")
+        expect(out).to_contain("cross_rect=2.5x-0.5\n")
+        expect(out).to_contain("pair_sum=-2.75\n")
+        expect(out).to_contain("mixed=7|6.5|tag\n")
+        expect(out).to_contain("area_rect=-10.0\n")
