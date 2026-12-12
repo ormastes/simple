@@ -1,6 +1,6 @@
 # Windows LLVM activation puts MSVC-target clang ahead of llvm-mingw
 
-- **Status:** open
+- **Status:** fix-implemented-verification-pending
 - **Severity:** P2 (i686/x86_64 GNU lanes can silently compile with the MSVC-default clang)
 - **Area:** toolchain / `~/.simple/toolchains/activation/windows-llvm-23.1.1.shs` (and `.ps1`)
 - **Found:** 2026-11-22, Windows i686 cross-link lanes (native linker + pure-Simple linker)
@@ -58,3 +58,7 @@ script backups are adjacent to the originals, suffix
 #1154, not a new compiler build or a qualification of other Windows hosts.
 Keep the bug open for outstanding host-local copies and any broader compiler
 acceptance; no repository-wide fixed claim is made.
+
+## 2026-12-12 repo-side fix (verification pending)
+
+`scripts/setup/llvm-toolchain-env.shs` now prepends the llvm-mingw UCRT bin (SIMPLE_LLVM_MINGW_ROOT / LLVM_MINGW_ROOT, else newest ~/.simple/toolchains/llvm-mingw-*-ucrt-x86_64) after the MSVC bin, so bare clang is GNU-target; CC stays clang-cl. Spec: test/01_unit/scripts/llvm_env_mingw_precedence_spec.spl (source-order contract; NOT executed, only a stale seed exists; only sh -n checked). Not marked fixed.
