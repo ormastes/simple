@@ -48,7 +48,7 @@ fn p_method_text_args(w: text, n: i64) -> i64:
     var i = 0
     while i < n:
         val b = "ab" + "c"
-        acc = acc + b.count(bang(w)) + b.replace("b", bang(w)).len()
+        acc = acc + b.count(bang(w)) + b.replace("b", bang(w)).len() + b.replace(bang(w), "z").len()
         i = i + 1
     acc
 
@@ -129,13 +129,25 @@ fn p_substring(w: text, n: i64) -> i64:
         i = i + 1
     acc
 
+fn callback_arg(f: fn(text) -> i64, w: text, n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        acc = acc + f(w.substring(0)) + f(bang(w))
+        i = i + 1
+    acc
+
+fn retaining_length(s: text) -> i64:
+    STASH.push(s)
+    s.len()
+
 describe "seed JIT frees residual fresh-text forms (todo 1125)":
     it "count needle and replace pattern/replacement from fresh calls":
         step("Verify: 1000 iterations leave the live-string count flat")
         val w = "b" + "c"
         val before = live_strings()
-        # count("bc!") = 0; replace("b", "bc!") = "bcc!c" (5)
-        expect(p_method_text_args(w, 1000)).to_equal(5000)
+        # Count yields zero. Replacing the literal and fresh patterns yields five and three bytes.
+        expect(p_method_text_args(w, 1000)).to_equal(8000)
         expect(live_strings() - before <= 10).to_equal(true)
 
     it "negative: a user count/substring method keeps its argument and returns its field":
@@ -195,3 +207,17 @@ describe "seed JIT frees residual fresh-text forms (todo 1125)":
         # count(w) = 1 + cut len 3 + s len 3 = 7
         expect(p_substring(w, 1000)).to_equal(7000)
         expect(live_strings() - before <= 10).to_equal(true)
+
+    it "releases fresh text read by a callback parameter at its actual target":
+        step("Pass fresh slices and call results through the same parameter to two targets")
+        val w = "a" + "b"
+        val length: fn(text) -> i64 = \s: s.len()
+        val before = live_strings()
+        expect(callback_arg(length, w, 1000)).to_equal(5000)
+        expect(live_strings() - before <= 10).to_equal(true)
+        STASH = []
+        val keep: fn(text) -> i64 = \s: retaining_length(s)
+        expect(callback_arg(keep, w, 2)).to_equal(10)
+        expect(STASH.len()).to_equal(4)
+        # The retained strings are heap allocations in their own right.
+        expect(live_strings() - before >= 4).to_equal(true)

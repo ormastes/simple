@@ -2012,6 +2012,7 @@ mod tests {
             caller.lambda_boundary_facts.insert(
                 "c_outlined_1".to_string(),
                 crate::mir::LambdaBoundaryFacts {
+                    borrowed_text_word: 0,
                     consumed_params: vec![true],
                     fresh_result: true,
                 },

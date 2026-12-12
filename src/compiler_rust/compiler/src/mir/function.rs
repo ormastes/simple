@@ -85,6 +85,8 @@ pub struct LambdaBoundaryFacts {
     /// (an `f64` parameter is unboxed by the entry; an `any` parameter is
     /// only an operand of non-retaining arithmetic/comparison).
     pub consumed_params: Vec<bool>,
+    /// Arity and read-only text positions, independently of the float facts word.
+    pub borrowed_text_word: u16,
     /// Every result the entry answers is a box nothing else holds (an `f64`
     /// result boxed by the entry, or an `any` result of fresh arithmetic).
     pub fresh_result: bool,

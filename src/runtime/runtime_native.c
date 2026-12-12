@@ -15373,15 +15373,20 @@ int64_t rt_at(int64_t receiver, int64_t index) {
     return rt_string_char_at(receiver, index);
 }
 
-static int64_t rt_core_closure_create(int64_t func_ptr, int64_t capture_count, uint8_t returns_native_i64) {
+static int64_t rt_core_closure_create(int64_t func_ptr, int64_t capture_count, uint8_t flags, uint16_t text_word) {
     if (!func_ptr || capture_count < 0) return rt_core_nil();
     size_t count = (size_t)capture_count;
-    if (count > (SIZE_MAX - sizeof(RtCoreClosure)) / sizeof(int64_t)) return rt_core_nil();
+    size_t extra = text_word ? sizeof(text_word) : 0;
+    if (count > (SIZE_MAX - sizeof(RtCoreClosure) - extra) / sizeof(int64_t)) return rt_core_nil();
     RtCoreClosure* closure =
-        (RtCoreClosure*)rt_observed_calloc_v1(1, sizeof(RtCoreClosure) + count * sizeof(int64_t));
+        (RtCoreClosure*)rt_observed_calloc_v1(1, sizeof(RtCoreClosure) + count * sizeof(int64_t) + extra);
     if (!closure) return rt_core_nil();
     closure->kind = RT_VALUE_HEAP_CLOSURE;
-    closure->returns_native_i64_v1 = returns_native_i64;
+    closure->returns_native_i64_v1 = flags;
+    if (text_word) {
+        closure->returns_native_i64_v1 |= 2;
+        memcpy(&closure->captures[count], &text_word, sizeof(text_word));
+    }
     closure->func_ptr = func_ptr;
     closure->capture_count = capture_count;
     if (!rt_core_register_closure(closure)) {
@@ -15392,13 +15397,27 @@ static int64_t rt_core_closure_create(int64_t func_ptr, int64_t capture_count, u
 }
 
 int64_t rt_closure_new(int64_t func_ptr, int64_t capture_count) {
-    return rt_core_closure_create(func_ptr, capture_count, 0);
+    return rt_core_closure_create(func_ptr, capture_count, 0, 0);
+}
+
+/* Keep existing closure and capture offsets. Only closures carrying a proof
+ * allocate the trailing word, which is never enumerated as a capture. */
+int64_t rt_closure_new_text_borrow(int64_t func_ptr, int64_t capture_count, int64_t word) {
+    return rt_core_closure_create(func_ptr, capture_count, 0, (uint16_t)word);
+}
+
+int64_t rt_closure_borrows_text(int64_t value, int64_t requested) {
+    RtCoreClosure* closure = rt_core_as_closure(value);
+    if (!closure || !(closure->returns_native_i64_v1 & 2)) return 0;
+    uint16_t word;
+    memcpy(&word, &closure->captures[closure->capture_count], sizeof(word));
+    return (word & ~0x7ff) == (requested & ~0x7ff) && (word & requested & 0x7ff) != 0;
 }
 
 /* Only a producer that emits (original_closure) -> raw i64 may opt in. */
 int64_t rt_core_closure_new_native_i64_0_v1(int64_t func_ptr, int64_t capture_count, int64_t pool_abi) {
     if (pool_abi != 1) return rt_core_nil();
-    return rt_core_closure_create(func_ptr, capture_count, 1);
+    return rt_core_closure_create(func_ptr, capture_count, 1, 0);
 }
 
 int64_t rt_closure_returns_native_i64_0_v1(int64_t closure_value) {
