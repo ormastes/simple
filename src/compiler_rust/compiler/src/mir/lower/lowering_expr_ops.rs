@@ -1244,26 +1244,40 @@ impl<'a> MirLowerer<'a> {
             .map(|(_, reg)| reg)
             .collect();
         self.with_func(|func, current_block| {
-            let block = func.block_mut(current_block).unwrap();
-            let made_here = |reg: VReg| {
-                block.instructions.iter().any(|inst| {
-                    matches!(
-                        inst,
-                        MirInst::Call { dest: Some(d), target, .. }
-                            if *d == reg
-                                && matches!(
-                                    target.name(),
-                                    "rt_any_add" | "rt_any_sub" | "rt_any_mul" | "rt_any_div" | "rt_any_mod"
-                                )
-                    )
-                })
-            };
-            let mut frees: Vec<VReg> = operand_candidates.into_iter().filter(|reg| made_here(*reg)).collect();
-            if release {
-                frees.extend(boxed);
+            // Take ownership evidence at the defining instruction. Evaluation
+            // of the other operand may call arbitrary user code before this
+            // helper runs.
+            let instructions = &func.block_mut(current_block).unwrap().instructions;
+            let mut producers = Vec::new();
+            for reg in operand_candidates {
+                if producers.iter().any(|&(_, previous)| previous == reg) {
+                    continue;
+                }
+                if let Some(index) = instructions.iter().rposition(|inst| matches!(inst,
+                    MirInst::Call { dest: Some(dest), target, .. } if *dest == reg
+                        && matches!(target.name(), "rt_any_add" | "rt_any_sub" | "rt_any_mul" | "rt_any_div" | "rt_any_mod")
+                )) {
+                    producers.push((index, reg));
+                }
             }
-            if left_reg == right_reg {
-                frees.dedup();
+            if let Some(reg) = boxed.filter(|_| release) {
+                if let Some(index) = instructions.iter().rposition(|inst| matches!(inst,
+                    MirInst::BoxFloat { dest, .. } if *dest == reg
+                )) {
+                    producers.push((index, reg));
+                }
+            }
+            // Descending insertion leaves the remaining producer indices valid.
+            producers.sort_unstable_by_key(|(index, _)| std::cmp::Reverse(*index));
+            let mut tokens = Vec::with_capacity(producers.len());
+            for (index, reg) in producers {
+                let token = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.insert(index + 1, MirInst::Call {
+                    dest: Some(token),
+                    target: crate::mir::CallTarget::from_name("rt_float_unscoped_token"),
+                    args: vec![reg],
+                });
+                tokens.push(token);
             }
             let dest = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();
@@ -1272,11 +1286,11 @@ impl<'a> MirLowerer<'a> {
                 target: crate::mir::CallTarget::from_name(helper),
                 args: vec![left_reg, right_reg],
             });
-            for reg in frees {
+            for token in tokens {
                 block.instructions.push(MirInst::Call {
                     dest: None,
                     target: crate::mir::CallTarget::from_name("rt_float_release_fresh"),
-                    args: vec![reg],
+                    args: vec![token],
                 });
             }
             dest

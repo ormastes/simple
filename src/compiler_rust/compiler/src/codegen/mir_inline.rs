@@ -940,6 +940,24 @@ fn block_dominates(idom: &HashMap<BlockId, BlockId>, a: BlockId, mut b: BlockId,
     false
 }
 
+/// Operations which cannot invoke user code or end a transient/session heap.
+fn preserves_float_box_scope(inst: &MirInst) -> bool {
+    match inst {
+        MirInst::ConstInt { .. } | MirInst::ConstFloat { .. } | MirInst::ConstBool { .. }
+        | MirInst::Copy { .. } | MirInst::BinOp { .. } | MirInst::UnaryOp { .. }
+        | MirInst::Cast { .. } | MirInst::BoxInt { .. } | MirInst::BoxFloat { .. }
+        | MirInst::UnboxInt { .. } | MirInst::UnboxFloat { .. } | MirInst::LocalAddr { .. }
+        | MirInst::Load { .. } | MirInst::Store { .. } | MirInst::EndScope { .. }
+        | MirInst::ClosureCreate { .. } => true,
+        MirInst::Call { target, .. } => matches!(target.name(),
+            "rt_any_add" | "rt_any_sub" | "rt_any_mul" | "rt_any_div" | "rt_any_mod"
+            | "rt_any_lt" | "rt_any_gt" | "rt_any_le" | "rt_any_ge"
+            | "rt_float_unscoped_token" | "rt_float_release_fresh" | "rt_closure_get_capture"
+        ),
+        _ => false,
+    }
+}
+
 /// Todo 1124 (a): free the `f64` boxes around a DIRECT call of a lambda
 /// created in this function. `devirtualize_closure_calls` turns
 /// `f(1.0)` on `val f = \x: x + k` into `Call L(closure, box)`, which skips
@@ -989,10 +1007,13 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
         "rt_print_value",
         "rt_println_value",
     ];
-    let signatures: HashMap<String, (Vec<crate::hir::TypeId>, crate::hir::TypeId)> = functions
+    let signatures: HashMap<_, _> = functions
         .iter()
         .filter(|f| !f.blocks.is_empty() && crate::codegen::closure_boxed_entry::is_outlined_lambda(f))
-        .map(|f| (f.name.clone(), (f.params.iter().map(|p| p.ty).collect(), f.return_type)))
+        .map(|f| {
+            let stable = f.blocks.iter().flat_map(|b| &b.instructions).all(preserves_float_box_scope);
+            (f.name.clone(), (f.params.iter().map(|p| p.ty).collect::<Vec<_>>(), f.return_type, stable))
+        })
         .collect();
     for func in functions.iter_mut().filter(|f| f.closure_box_releases) {
         let has_candidate = func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|inst| match inst {
@@ -1079,11 +1100,14 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                     if matches!(func_name.as_str(), "Array.reduce" | "Array.fold") && args.len() == 2 {
                         let facts = bindings
                             .resolve(args[1])
+                            .filter(|(_, _, lambda, _)| signatures.get(lambda).is_some_and(|(_, _, stable)| *stable))
                             .and_then(|(_, _, lambda, _)| func.lambda_boundary_facts.get(lambda));
                         // `init` must be a box made only for this call: an
                         // empty array answers `init` itself, which must not
                         // be a value the caller still holds.
-                        let own_init = box_only_for(args[0], bi, ii);
+                        let own_init = box_only_for(args[0], bi, ii)
+                            && block.instructions[box_floats[&args[0]].1 + 1..ii]
+                                .iter().all(preserves_float_box_scope);
                         if let (true, Some(facts), Some(at)) = (own_init, facts, only_use_after(*answer, bi, ii)) {
                             if facts.consumed_params.len() == 2 && facts.fresh_result && consumed_by(*answer, at, false)
                             {
@@ -1123,7 +1147,7 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                     }
                     continue;
                 }
-                let (Some(facts), Some((params, ret))) = (func.lambda_boundary_facts.get(name), signatures.get(name))
+                let (Some(facts), Some((params, ret, stable))) = (func.lambda_boundary_facts.get(name), signatures.get(name))
                 else {
                     continue;
                 };
@@ -1136,7 +1160,10 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                         inserts.push((bi, box_floats[&arg].1, ii, arg));
                     }
                 }
-                if let (Some(r), true, true) = (*dest, facts.fresh_result, *ret == crate::hir::TypeId::ANY) {
+                // A fresh return can have been created before callee cleanup.
+                // A caller may sample ownership on return only when that
+                // cleanup could not have changed the allocation scope.
+                if let (Some(r), true, true) = (*dest, facts.fresh_result && *stable, *ret == crate::hir::TypeId::ANY) {
                     if let Some(at) = only_use_after(r, bi, ii) {
                         if consumed_by(r, at, false) {
                             inserts.push((bi, ii, at, r));
@@ -1979,7 +2006,7 @@ mod tests {
         lambda.blocks[0].instructions = vec![MirInst::ConstInt { dest: nil, value: 0 }];
         lambda.blocks[0].terminator = Terminator::Return(Some(nil));
 
-        let caller_with_box_in = |box_in_call_block: bool| {
+        let caller_with_box_in = |box_in_call_block: bool, opaque_cleanup: bool| {
             let mut caller = MirFunction::new("c".to_string(), TypeId::F64, Visibility::Private);
             caller.closure_box_releases = true;
             caller.lambda_boundary_facts.insert(
@@ -2027,7 +2054,15 @@ mod tests {
             insts.push(MirInst::UnboxFloat { dest: out, value: res });
             caller.blocks[1].instructions = insts;
             caller.blocks[1].terminator = Terminator::Return(Some(out));
-            let mut functions = vec![lambda.clone(), caller];
+            let mut callee = lambda.clone();
+            if opaque_cleanup {
+                callee.blocks[0].instructions.push(MirInst::Call {
+                    dest: None,
+                    target: CallTarget::from_name("run_user_cleanup"),
+                    args: Vec::new(),
+                });
+            }
+            let mut functions = vec![callee, caller];
             release_direct_lambda_call_boxes(&mut functions);
             // Each release frees the ownership token taken where its box
             // was made; map it back to the box.
@@ -2055,14 +2090,16 @@ mod tests {
             assert_eq!(token_of.len(), released.len(), "one token per release");
             (released, bx, res)
         };
-        let (released, bx, res) = caller_with_box_in(true);
+        let (released, bx, res) = caller_with_box_in(true, false);
         assert_eq!(released, vec![bx, res], "argument box and fresh answer are released");
-        let (released, bx, res) = caller_with_box_in(false);
+        let (released, bx, res) = caller_with_box_in(false, false);
         assert!(
             !released.contains(&bx),
             "a box made in another block must not be released"
         );
         assert_eq!(released, vec![res]);
+        let (released, bx, _) = caller_with_box_in(true, true);
+        assert_eq!(released, vec![bx], "an opaque callee cannot confer an ownership token on return");
     }
 
     #[test]
