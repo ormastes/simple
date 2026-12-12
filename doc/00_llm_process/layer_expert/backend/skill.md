@@ -1027,9 +1027,12 @@ symbol-table index it names, never by name alone:
   (`write_back` re-evaluates them after the call, and the callee may change a
   module var). Every store is best-effort: copy-out never changes the call
   result, matching the seed. A module-level index variable is pinned to its
-  pre-dispatch value (`copyout_pin_args` / `copyout_pin_place` rewrite it to a
-  literal at the call site; the same list is returned when nothing needs it),
-  so `set0(rows[g])` stores into `rows[old g]` like the seed. Tuple-field
+  value at that argument's own evaluation (`copyout_pin_arg_at` /
+  `copyout_pin_place` run inside each arg-eval loop and rewrite it to a
+  literal; nothing is allocated when no argument needs it), so
+  `set0(rows[g], bump())` stores into `rows[old g]` like the seed. Pinning
+  after all arguments was wrong (Fable F1: 19 vs 93). The unresolved
+  user-method site pins only all-pure argument lists (fail closed). Tuple-field
   places (`TupleIndex`) stay unwritten, as in the seed interpreter. Interim
   Mach-O workaround removal: todo 1214.
 - **Excluded, on purpose.** `x: mut T` (lowers to `Ref(T, true)`), `self`/`me`

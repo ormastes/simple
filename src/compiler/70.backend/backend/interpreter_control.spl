@@ -18,6 +18,7 @@ use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_unsigned, interp_trace_enabled, resolve_sym_name}
 use compiler.backend.interpreter_binop.{interp_repeat_text}
 use compiler.backend.interpreter_places.{interp_string_segments}
+use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pure_arg}
 use std.common.math.math.{
     math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
     math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
@@ -1810,11 +1811,12 @@ impl InterpreterBackendImpl:
                 val stored = ctx.env.store.class_name_of(ov.handle)
                 if stored != "": stored else: ov.class_name
             case _: recv.type_name()
-        val um_pargs = self.copyout_pin_args(args, ctx)
-        val um_precv = self.copyout_pin_place(receiver, ctx) ?? receiver
+        # Args were evaluated before this point (not per-argument), so pin only
+        # when no argument can have changed a module index (fail closed).
+        val um_pargs = self.copyout_pin_args_if_pure(args, ctx)
         val um_depth = self.copyout_begin(ctx)
         if val found = self.call_method_by_key("{owner_type}::{method_name}", with_self, ctx):
-            return self.copyout_finish(found, true, um_precv, um_pargs, um_depth, ctx, span)
+            return self.copyout_finish(found, true, receiver, um_pargs, um_depth, ctx, span)
         # A user enum with no own to_text / to_string prints its variant
         # (owner decision 2026-12-07), the interpolation text.
         if a.len() == 0 and (method_name == "to_text" or method_name == "to_string"):
@@ -1935,27 +1937,54 @@ impl InterpreterBackendImpl:
                 None
             case _: None
 
-    fn copyout_pin_args(call_args: [HirCallArg], ctx: EvalContext) -> [HirCallArg]:
-        """Call-site, pre-dispatch: `call_args` with module-level place indices
-        pinned (see copyout_pin_index); the same list when none needed it."""
+    fn copyout_pin_arg_at(pargs: [HirCallArg], call_args: [HirCallArg], i: i64, ctx: EvalContext) -> [HirCallArg]:
+        """Arg-eval loop, right after `call_args[i]` was evaluated: pin the
+        module-level indices on its place (copyout_pin_index), so a LATER
+        argument that changes the module index cannot move the place (seed:
+        the place is captured at that argument's own evaluation). `pargs` is
+        the pinned list so far, empty until the first pin (no allocation on
+        the common path); callers use `call_args` while it stays empty."""
+        val ca: HirCallArg = call_args[i]
+        if val p = self.copyout_pin_place(ca.value, ctx):
+            var out: [HirCallArg] = pargs
+            if out.len() == 0:
+                out = []
+                for c in call_args:
+                    out.push(c)
+            var c2: HirCallArg = ca
+            c2.value = p
+            out[i] = c2
+            return out
+        pargs
+
+    fn copyout_pin_gate(callee: HirExpr, ctx: EvalContext) -> bool:
+        """Call arm: false when the callee is a same-module user fn with no
+        eligible `mut` param (nothing can be copied out, so pinning is wasted
+        work). Every other callee shape answers true (pin; copy-out decides)."""
+        match callee.kind:
+            case HirExprKind.NamedVar(cs_sym, cname):
+                if val f = self.resolve_function_by_name(cname, ctx):
+                    if f.symbol.id == cs_sym.id:
+                        return interp_fn_has_copyout_param(f)
+                true
+            case _: true
+
+    fn copyout_pin_args_if_pure(call_args: [HirCallArg], ctx: EvalContext) -> [HirCallArg]:
+        """For a site whose arguments were evaluated elsewhere (unresolved user
+        method): pin only when every argument is a literal, a variable or a
+        Field/Index chain over literal/variable indices, so no argument
+        evaluation can have changed a module index after another argument was
+        evaluated. Otherwise fail closed: the unpinned list leaves a
+        module-indexed place unwritten (copyout_place_kind 0)."""
+        for c in call_args:
+            if not interp_copyout_pure_arg(c.value):
+                return call_args
+        var pargs: [HirCallArg] = []
         var i = 0
         while i < call_args.len():
-            val ca0: HirCallArg = call_args[i]
-            if val first = self.copyout_pin_place(ca0.value, ctx):
-                var out: [HirCallArg] = []
-                var j = 0
-                while j < call_args.len():
-                    var ca: HirCallArg = call_args[j]
-                    if j == i:
-                        ca.value = first
-                    elif j > i:
-                        if val pj = self.copyout_pin_place(ca.value, ctx):
-                            ca.value = pj
-                    out.push(ca)
-                    j = j + 1
-                return out
+            pargs = self.copyout_pin_arg_at(pargs, call_args, i, ctx)
             i = i + 1
-        call_args
+        if pargs.len() > 0: pargs else: call_args
 
     fn copyout_place_kind(target: HirExpr, ctx: EvalContext) -> i64:
         """0: not a place copy-out may store into (rooted at a call result, or

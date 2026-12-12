@@ -187,27 +187,36 @@ Fixes in `src/compiler/70.backend/backend/`:
   caller value, is merged like the seed's `merge_aliased_mut_array_group`
   (tail append / per-index diff, later param wins / replace) and stored once.
   Other alias groups keep per-param last-wins, as in the seed.
-- `copyout_pin_args` / `copyout_pin_place` / `copyout_pin_index`
-  (interpreter_control), called pre-dispatch at every copy-out site: a
-  module-level index variable on the argument's Field/Index chain is rewritten
-  to a literal of its current Int/Text value, so the store lands where the
-  argument pointed when it was evaluated. Nothing is allocated when no arg
-  needs a pin. Pin time is after ALL arguments were evaluated, so a LATER
-  argument that itself changes the module index (`f(rows[g], bump_g())`) pins
-  the changed value, where the seed captures the place at that argument's own
-  evaluation; recorded, not closed (no caller in the tree, needs a per-arg
-  pin inside the arg-eval loops).
+- `copyout_pin_arg_at` / `copyout_pin_place` / `copyout_pin_index`
+  (interpreter_control), called INSIDE each arg-eval loop right after that
+  argument is evaluated (Call arm, StaticMethod, InstanceMethod, UFCS incl. its
+  receiver, StaticCall, trait method): a module-level index variable on the
+  argument's Field/Index chain is rewritten to a literal of its current
+  Int/Text value, so the store lands where the argument pointed when it was
+  evaluated, even when a LATER argument changes the index
+  (`set0(rows[g], bump())`, bump sets g = 1: seed 93; the first cut of this
+  lane pinned after all arguments and gave 19, overwriting rows[1] with a
+  mutated copy of rows[0]; red 19 -> green 93). Only Field/Index arguments
+  reach the pin walk; a non-place argument costs one match. On the Call arm
+  the first Field/Index argument consults `copyout_pin_gate` once: a
+  same-module user fn with no eligible `mut` param skips pinning. A pin costs a
+  binding lookup per index variable on the chain plus, for a module-level
+  index, a copied HirExpr per pinned chain node and a copied argument list. The
+  unresolved user-method site (arguments evaluated elsewhere) pins only when
+  every argument is a literal/variable/Field-Index chain over such indices
+  (`copyout_pin_args_if_pure`), else fails closed (module-indexed place left
+  unwritten). Receiver pins at InstanceMethod / trait / user-method sites were
+  dropped: their param 0 is `self`, never published.
 - `apply_assign_op` now takes `ctx` and dispatches a struct/class user dunder
   (`eval_binop_dunder`), so `v += a` works like `v + a`; dunders never copy out.
 
 Remaining, stated rather than closed:
 
-- **vs the seed `run` lane** (the lane the original gap list was measured
-  on): tuple-field places, closure captures, and struct / dict / field-place
-  aliases still differ (run: written back / merged; backend interp: as the seed
-  interpreter). Choosing the seed interpreter as the parity target is a
-  decision of this lane; if the owner picks the `run` lane instead, these three
-  reopen.
+- **Open gaps vs the seed `run` lane** (decision D1: the seed interpreter is
+  the parity target): tuple-field places (run writes back, 9; backend 1),
+  closure captures (run writes the outer variable, 9; backend 1), and struct /
+  dict / field-place aliases (run merges, 78 / 2 keys; backend last-wins, 18 /
+  1 key).
 - **gap 4, lambda forwarding** (`val f = \ys: set0(ys); f(a)`): BOTH seed
   lanes give 9; the backend interpreter gives 1 and the spec pins 1, because
   lambda params are never `mut` and only `mut` params write back (next item).
@@ -216,10 +225,14 @@ writes back non-`mut` container params (`nm(xs)` with `xs[0] = 9` -> caller
 sees 9; a lambda `\ys: set0(ys)` forwards the write, 9). The backend
 interpreter keeps "only `mut` params write back" (spec case "does not write a
 non-mut param back to the caller", 19; lambda forwarding, 1). Changing that is
-an owner/Fable decision, not part of this fix. The seed `run` SEGV on any user
+an owner/Fable decision, not part of this fix. Decision D2: keep mut-only write-back. The seed `run` SEGV on any user
 `__add__` is a separate seed defect.
+- **Seed static-method index places:** `K.put(rows[0], 5)` with a `mut`
+  first param leaves the caller unchanged on the seed interpreter (13, with or
+  without a later index-changing argument); the backend interpreter writes it
+  back (93). Pre-existing since #16276, not introduced here; recorded only.
 
-Evidence: `interpreter_mut_param_copyout_spec.spl` red 7/47 (3 module-index,
+Evidence (first cut): `interpreter_mut_param_copyout_spec.spl` red 7/47 (3 module-index,
 3 alias-merge, 1 `+=` dunder; the other 8 new cases were green guards from the
 start) -> green 49/49 (a `+=` dunder guard and a two-iteration loop re-pin
 guard, 99, added after the red run). The old 33-case spec on the new code is
@@ -229,4 +242,18 @@ before, 18.70 s and 18.57 s / 880 MB on the new code (noise); the full 49-case
 spec 24.78 s / 880 MB. The 33-case timing does not exercise the pin walk on
 ordinary indexed-argument calls, so its cost there is unmeasured (one match
 per argument plus a binding lookup per module-level index name). `mut_param_sift_sweep_spec.spl` 11/11 before and after
-(5.64 s -> 5.99 s, 886 MB). Still verification_pending a Stage 2 rebuild.
+(5.64 s -> 5.99 s, 886 MB).
+
+Review round (Fable F1-F6): per-argument pinning red 19 -> green 93 (new
+case); spec green 50/50 after the rebase (see the commit). 20k-call loop
+`rd(rows[j])` (local index, non-mut `rd`) / `rd(rows[g])` (module index)
+through `InterpreterBackendImpl` on the seed, one run each, host load average
+30-55 (so dominated by noise): before (6cd00097c8d) 105.7 s / 69.4 s, after
+105.7 -> 91.0 s and 69.4 -> 72.9 s, max RSS 877 MB both (one after-run
+reported 279 MB, the same runner-path artefact seen once before). No
+measurable change at this noise level.
+
+**Stage 2 guard:** re-run the "re-pins a module-level index on every
+execution of the same call site" case (99) and the later-argument case (93)
+on the Stage 2 binary; they catch a copy-and-assign pin that aliases the HIR
+node. Still verification_pending a Stage 2 rebuild.

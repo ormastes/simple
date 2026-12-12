@@ -130,6 +130,45 @@ fn interp_copyout_copy_values(xs: [Value]) -> [Value]:
         out.push(v)
     out
 
+fn interp_copyout_pin_candidate(e: HirExpr) -> bool:
+    """Only a Field/Index chain can carry a module-level index to pin; every
+    other argument shape costs this one match."""
+    match e.kind:
+        case HirExprKind.Index(_, _): true
+        case HirExprKind.Field(_, _, _): true
+        case _: false
+
+fn interp_copyout_pure_arg(e: HirExpr) -> bool:
+    """A literal, a variable, or a Field/Index chain over literal/variable
+    indices: evaluating it runs no user code, so it cannot change a module
+    variable another argument's place indexes by."""
+    var cur = e
+    var steps = 0
+    while steps < 64:
+        steps = steps + 1
+        match cur.kind:
+            case HirExprKind.NamedVar(_, _): return true
+            case HirExprKind.Var(_): return true
+            case HirExprKind.IntLit(_, _) | HirExprKind.StringLit(_, None) |
+                    HirExprKind.BoolLit(_) | HirExprKind.CharLit(_): return true
+            case HirExprKind.Field(fb, _, _):
+                cur = fb
+            case HirExprKind.Index(ib, ix):
+                match ix.kind:
+                    case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_) |
+                            HirExprKind.IntLit(_, _) | HirExprKind.StringLit(_, None) |
+                            HirExprKind.BoolLit(_) | HirExprKind.CharLit(_): ()
+                    case _: return false
+                cur = ib
+            case _: return false
+    false
+
+fn interp_fn_has_copyout_param(fn_: HirFunction) -> bool:
+    for p in fn_.params:
+        if p.is_mutable and interp_copyout_param_eligible(p):
+            return true
+    false
+
 fn interp_copyout_param_eligible(param: HirParam) -> bool:
     """`mut name: T` only. `x: mut T` lowers to Ref(T, true) and keeps its own
     by-reference semantics; an explicit receiver is never copied out."""

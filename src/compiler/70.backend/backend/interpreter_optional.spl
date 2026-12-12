@@ -14,6 +14,7 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext}
 use compiler.backend.interpreter.{InterpreterBackendImpl, resolve_sym_name}
+use compiler.backend.interpreter_calls.{interp_copyout_pin_candidate}
 
 fn interp_absent(v: Value) -> bool:
     """True for nil and None."""
@@ -402,17 +403,21 @@ impl InterpreterBackendImpl:
             case Value.Object(ov): ctx.env.store.class_name_of(ov.handle)
             case _: recv.type_name()
         var arg_values: [Value] = [recv]
+        var tm_pargs: [HirCallArg] = []
+        var tm_i = 0
         for arg in args:
             val arg_t: HirCallArg = arg
             arg_values.push(self.eval_expr(arg_t.value, ctx)?)
+            if interp_copyout_pin_candidate(arg_t.value):
+                tm_pargs = self.copyout_pin_arg_at(tm_pargs, args, tm_i, ctx)
+            tm_i = tm_i + 1
+        val tm_args: [HirCallArg] = if tm_pargs.len() > 0: tm_pargs else: args
         for impl_ in ctx.module.impls:
             val im: HirImpl = impl_
             if interp_hir_type_name(im.type_, ctx) == type_name:
                 val mid_opt = im.methods.get(method_name)
                 if mid_opt.is_some():
-                    val tm_pargs = self.copyout_pin_args(args, ctx)
-                    val tm_precv = self.copyout_pin_place(receiver, ctx) ?? receiver
                     val tm_depth = self.copyout_begin(ctx)
                     val tm_res = self.call_function_by_id(mid_opt.unwrap(), arg_values, ctx, span)
-                    return self.copyout_finish(tm_res, true, tm_precv, tm_pargs, tm_depth, ctx, span)
+                    return self.copyout_finish(tm_res, true, receiver, tm_args, tm_depth, ctx, span)
         Err(BackendError.runtime_error("no impl of {method_name} for {type_name}", Some(span)))
