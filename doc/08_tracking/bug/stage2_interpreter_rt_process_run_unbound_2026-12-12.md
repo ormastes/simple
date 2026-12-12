@@ -1,6 +1,6 @@
 # Stage 2 interpreter cannot run the OpenSBI guest boot scenarios
 
-- **Status:** VERIFICATION PENDING (P2) — 2026-12-12 · TODO 1215
+- **Status:** FIXED (P2) — 2026-12-13 · TODO 1215
 
 The standalone test runner with the admitted `fc692e0cd66f` compiler reached
 `test/03_system/app/simpleos/feature/simpleos_rv64_opensbi_guest_boot_spec.spl` in interpreter mode and reported
@@ -27,14 +27,33 @@ call through the existing process owner. Its regression in
 
 The pinned runner stopped before executing any case with
 `E-DRV-STREAM-MCDC`. An isolated build of the same fixture timed out after
-600 seconds during native compilation. Verify with a compiler built from
-`11aa6bf1720` or a descendant before closing the bug.
+600 seconds during native compilation.
 
-## Acceptance
+## Direct verification on 2026-12-13 (KST)
 
-Verify a plain interpreted process call preserves stdout, stderr and a nonzero
-exit code. Record the compiler revision and regression result before closing
-this bug. Track the two guest boot scenarios separately in TODO 1215.
+The admitted Linux aarch64 Stage 2 compiler from
+`9af2176f7e5a3d464d97076d36c92bb2b2c12446` includes the fix in
+`11aa6bf1720`. Its SHA-256 matched the admission record
+(`3530c42578056182837fcd11a9e3c781d2fdc3331b5b7fa77b966e1af2d210b6`).
+
+At checkout `ea7cd4e746e`, the verifier extracted the plain process fixture
+from `native_interpreter_gaps_spec.spl` and changed its entry point to print
+the return value. With the admitted binary as `$SIMPLE_BINARY`,
+`SIMPLE_LIB=src "$SIMPLE_BINARY" run test/rv64_process_evidence.spl`
+exited 0. The temporary file contained the following program.
+
+```simple
+extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+fn main():
+    val r = unsafe(capabilities: [ffi]):
+        rt_process_run("/bin/sh", ["-c", "printf 'out with spaces'; printf err >&2; exit 7"])
+    print r[0] + "|" + r[1] + "|" + r[2].to_text()
+```
+
+The observed stdout line was exactly `out with spaces|err|7`. This verifies
+the two output streams and the child exit code for the plain binding.
+The full native gap suite did not run. TODO 1215 still requires both SPipe
+scenarios.
 
 The direct shell run passed four evaluator fixtures and eight live markers
 ([#16260](https://github.com/ormastes/simple/pull/16260)). The native retry
