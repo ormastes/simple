@@ -16,6 +16,30 @@ use compiler.backend.interpreter.{
     interp_enum_discriminant_raw
 }
 
+fn _interp_index_elems(elems: [Value], i: i64, oob_message: text, span: Span) -> Result<Value, BackendError>:
+    """Bounds-checked element read. `elems` is a parameter so the caller's
+    array is not copied (a typed `val` rebind of a place copies it)."""
+    val n = elems.len()
+    val idx = if i < 0: n + i else: i
+    if idx < 0 or idx >= n:
+        return Err(BackendError.runtime_error(oob_message, Some(span)))
+    Ok(elems[idx])
+
+fn _interp_array_with(elems: [Value], idx: i64, value: Value) -> [Value]:
+    """`elems` with slot `idx` set. Natively a parameter is the caller's array
+    itself, so this writes in place and returns the same array (no copy);
+    under value semantics it returns an updated copy. Only for an array the
+    store path proved no other holder can reach (Environment.owns_array)."""
+    elems[idx] = value
+    elems
+
+fn _interp_plain_var_name(expr: HirExpr, ctx: EvalContext) -> text:
+    """Name of a plain local/global variable expression, else ""."""
+    match expr.kind:
+        case HirExprKind.NamedVar(_, name): name
+        case HirExprKind.Var(sym): resolve_sym_name(sym, ctx)
+        case _: ""
+
 var _interp_str_seg_last_key: text = ""
 var _interp_str_seg_last_val: [text] = []
 var _interp_str_seg_has_last: i64 = 0
@@ -157,15 +181,12 @@ impl InterpreterBackendImpl:
             case _: raw_key_v
         match idx_base_v:
             case Value.Array(arr_elems):
-                val ae: [Value] = arr_elems
+                # Pass the payload to a typed parameter instead of rebinding it
+                # (`val ae: [Value] = arr_elems` is a full array copy natively,
+                # one leaked copy per element read; parameter binding is not).
                 match idx_key_v:
                     case Value.Int(iv):
-                        val n = ae.len()
-                        val idx = if iv < 0: n + iv else: iv
-                        if idx < 0 or idx >= n:
-                            Err(BackendError.runtime_error("array index out of bounds", Some(span)))
-                        else:
-                            Ok(ae[idx])
+                        _interp_index_elems(arr_elems, iv, "array index out of bounds", span)
                     case _:
                         Err(BackendError.type_error("array index must be an integer", Some(span)))
             case Value.Dict(dict_entries):
@@ -182,15 +203,9 @@ impl InterpreterBackendImpl:
                     else:
                         Err(BackendError.runtime_error("dict key not found", Some(span)))
             case Value.Tuple(tup_elems):
-                val te: [Value] = tup_elems
                 match idx_key_v:
                     case Value.Int(ti):
-                        val n = te.len()
-                        val idx = if ti < 0: n + ti else: ti
-                        if idx < 0 or idx >= n:
-                            Err(BackendError.runtime_error("tuple index out of bounds", Some(span)))
-                        else:
-                            Ok(te[idx])
+                        _interp_index_elems(tup_elems, ti, "tuple index out of bounds", span)
                     case _:
                         Err(BackendError.type_error("tuple index must be an integer", Some(span)))
             case Value.String(str_val):
@@ -462,6 +477,48 @@ impl InterpreterBackendImpl:
                         Err(BackendError.not_implemented("field assignment target must be a class instance or struct"))
             case HirExprKind.Index(ibase, iexpr):
                 val ib: HirExpr = ibase
+                # `name[i] = v` on a plain variable: reading a variable has no
+                # side effects, so the key is evaluated first and ownership is
+                # checked after it (a key that reads the array forgets it).
+                # A binding whose array is a private copy made by an earlier
+                # store here is written in place; otherwise copy, store, and
+                # record the copy as owned (env.spl owned_arrays).
+                val store_name: text = _interp_plain_var_name(ib, ctx)
+                var early_key: Value? = None
+                if store_name != "" and store_name != "self":
+                    val ek = self.eval_expr(iexpr, ctx)?
+                    early_key = match ek:
+                        case Value.Ref(_, _): Some(self.deref_value(ek, ctx))
+                        case _: Some(ek)
+                    val owned_binding: ResolvedBinding = ctx.env.resolve_binding_peek(store_name)
+                    if ctx.env.owns_array(store_name, owned_binding.scope_index):
+                        if val owned_v = owned_binding.value:
+                            match owned_v:
+                                case Value.Array(owned_elems):
+                                    match early_key ?? Value.Nil:
+                                        case Value.Int(oi):
+                                            val on = owned_elems.len()
+                                            val oidx = if oi < 0: on + oi else: oi
+                                            if oidx < 0 or oidx >= on:
+                                                return Err(BackendError.runtime_error("index out of bounds: {oi}", Some(span)))
+                                            # A compound op runs user code only for non-scalar
+                                            # operands; keep those on the copying path.
+                                            val scalar_op = match owned_elems[oidx]:
+                                                case Value.Int(_):
+                                                    match value:
+                                                        case Value.Int(_): true
+                                                        case _: false
+                                                case _: false
+                                            if not op.? or scalar_op:
+                                                var owned_assigned: Value = value
+                                                if op.?:
+                                                    owned_assigned = self.apply_assign_op(op.unwrap(), owned_elems[oidx], value, span, ctx)?
+                                                val owned_updated = _interp_array_with(owned_elems, oidx, owned_assigned)
+                                                ctx.env.store_binding(owned_binding.scope_index, store_name, backend_value_array_v1(owned_updated))
+                                                ctx.env.mark_owned_array(store_name, owned_binding.scope_index)
+                                                return Ok(())
+                                        case _: ()
+                                case _: ()
                 val raw_container = self.eval_expr(ib, ctx)?
                 var container_is_ref = false
                 val container = match raw_container:
@@ -469,10 +526,14 @@ impl InterpreterBackendImpl:
                         container_is_ref = true
                         self.deref_value(raw_container, ctx)
                     case _: raw_container
-                val raw_key = self.eval_expr(iexpr, ctx)?
-                val key = match raw_key:
-                    case Value.Ref(_, _): self.deref_value(raw_key, ctx)
-                    case _: raw_key
+                var key: Value = Value.Nil
+                if val known_key = early_key:
+                    key = known_key
+                else:
+                    val raw_key = self.eval_expr(iexpr, ctx)?
+                    key = match raw_key:
+                        case Value.Ref(_, _): self.deref_value(raw_key, ctx)
+                        case _: raw_key
                 match container:
                     case Value.Array(elements):
                         match key:
@@ -490,7 +551,16 @@ impl InterpreterBackendImpl:
                                 if container_is_ref and self.resolve_ref_id(raw_container) >= 0:
                                     self.write_ref_value(raw_container, new_arr, ctx, span)
                                 else:
-                                    self.store_place(ib, new_arr, ctx, span)
+                                    self.store_place(ib, new_arr, ctx, span)?
+                                    if store_name != "" and store_name != "self":
+                                        # `updated` is a fresh copy only this binding holds.
+                                        val stored: ResolvedBinding = ctx.env.resolve_binding_peek(store_name)
+                                        if val stored_v = stored.value:
+                                            match stored_v:
+                                                case Value.Array(_):
+                                                    ctx.env.mark_owned_array(store_name, stored.scope_index)
+                                                case _: ()
+                                    Ok(())
                             case _:
                                 Err(BackendError.runtime_error("array index must be an integer", Some(span)))
                     case Value.Dict(entries):
