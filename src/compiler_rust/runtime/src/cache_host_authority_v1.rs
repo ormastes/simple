@@ -4,6 +4,29 @@
 //! are authorized by an opened root descriptor and return only after fstat,
 //! pread, and fstat have completed on the same object descriptor.
 
+/// CAS kind directories the host authority may open.  Must equal the known
+/// kind set of the Simple verified CAS registry
+/// (`verified_cas_verifier_registry_canonical_v1` in
+/// src/compiler/80.driver/cache/cas/verified_cas_kind_registry_v1.spl) and the
+/// C twin `CACHE_CAS_KINDS` in src/runtime/runtime_cache_host_authority_v1.c;
+/// `tests::cas_kind_table_matches_simple_registry_and_c_twin` pins all three.
+/// The registry, not this table, decides whether a kind is available.
+pub const CACHE_CAS_KINDS_V1: [&str; 13] = [
+    "source_blob",
+    "compile_snapshot",
+    "public_summary",
+    "file_ast",
+    "semantic_read_set",
+    "frozen_immutable",
+    "generation_manifest",
+    "worker_result",
+    "forward_manifest",
+    "diagnostic_manifest",
+    "reverse_reference_shard",
+    "portable_hir_object",
+    "target_artifact",
+];
+
 #[cfg(unix)]
 mod unix {
     use std::collections::HashMap;
@@ -30,6 +53,9 @@ mod unix {
         CasShard1(RawFd),
         CasShard2(RawFd),
         Read(RawFd),
+        /// A CAS leaf read capability that also owns its shard directory and
+        /// leaf name, so quarantine can remove exactly this object.
+        CasLeaf { fd: RawFd, parent_fd: RawFd, name: CString },
         Sealed { fd: RawFd, root_fd: RawFd },
         ReaderPin {
             root_fd: RawFd,
@@ -121,10 +147,7 @@ mod unix {
     }
 
     fn cas_kind(name: &CString) -> bool {
-        matches!(
-            name.as_bytes(),
-            b"source_blob" | b"compile_snapshot" | b"public_summary" | b"file_ast" | b"semantic_read_set"
-        )
+        super::CACHE_CAS_KINDS_V1.iter().any(|kind| kind.as_bytes() == name.as_bytes())
     }
 
     unsafe fn open_dir_component(parent_fd: RawFd, name: &CString, create: i64) -> RawFd {
@@ -430,12 +453,16 @@ mod unix {
             name.as_ptr(),
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         );
-        drop(guard);
         if fd < 0 {
-            INVALID
-        } else {
-            insert(Entry::Read(fd))
+            return INVALID;
         }
+        let leaf_parent = dup_fd(parent_fd);
+        drop(guard);
+        if leaf_parent < 0 {
+            libc::close(fd);
+            return INVALID;
+        }
+        insert(Entry::CasLeaf { fd, parent_fd: leaf_parent, name })
     }
 
     /// Mint an unforgeable process-local read capability.  The first pin fixes
@@ -718,13 +745,13 @@ mod unix {
             leaf.as_ptr(),
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         );
-        libc::close(s2_fd);
         drop(roots);
         drop(guard);
         if fd < 0 {
+            libc::close(s2_fd);
             INVALID
         } else {
-            insert(Entry::Read(fd))
+            insert(Entry::CasLeaf { fd, parent_fd: s2_fd, name: leaf })
         }
     }
 
@@ -785,7 +812,7 @@ mod unix {
         }
         let guard = handles().lock().expect("cache authority handle lock");
         let fd = match guard.get(&handle) {
-            Some(Entry::Read(fd)) | Some(Entry::Sealed { fd, .. }) => *fd,
+            Some(Entry::Read(fd)) | Some(Entry::CasLeaf { fd, .. }) | Some(Entry::Sealed { fd, .. }) => *fd,
             _ => return INVALID,
         };
         let mut stat: libc::stat = std::mem::zeroed();
@@ -807,7 +834,7 @@ mod unix {
         }
         let guard = handles().lock().expect("cache authority handle lock");
         let fd = match guard.get(&handle) {
-            Some(Entry::Read(fd)) | Some(Entry::Sealed { fd, .. }) => *fd,
+            Some(Entry::Read(fd)) | Some(Entry::CasLeaf { fd, .. }) | Some(Entry::Sealed { fd, .. }) => *fd,
             _ => return INVALID,
         };
         let mut before: libc::stat = std::mem::zeroed();
@@ -1030,10 +1057,22 @@ mod unix {
         sealed_token
     }
 
-    /// Descriptor-bound quarantine: create a no-replace hard link from the
-    /// already-open object, then fsync the root.  The original name is not
-    /// unlinked here because doing so by pathname would weaken the receipt.
-    #[cfg(target_os = "linux")]
+    /// Descriptor-bound quarantine of a CAS leaf capability.
+    ///
+    /// The object must have been opened through `open_cas_leaf_v1` or
+    /// `open_pinned_cas_v1`, which retain the shard directory descriptor and
+    /// the leaf name; every step is `*at()` relative to held descriptors and
+    /// never follows a symlink.  Sequence:
+    ///   1. the CAS name must still name the held inode (dev/ino);
+    ///   2. no-replace `linkat` of that name into the quarantine directory;
+    ///   3. the quarantine name must name the held inode, then fsync it;
+    ///   4. the CAS name is re-checked against the held inode and unlinked,
+    ///      then the shard directory is fsynced.
+    /// Returns 1 when the object was quarantined and removed, 0 when the
+    /// quarantine name already existed (an earlier quarantine of the same
+    /// digest) and the corrupt CAS name was still removed, -1 on any failure
+    /// (including a failed removal).  A CAS name that no longer names the held
+    /// inode is never unlinked.
     #[no_mangle]
     pub unsafe extern "C" fn rt_cache_host_quarantine_v1(root: i64, object: i64, dest: *const u8, len: i64) -> i64 {
         let Some(dest) = input(dest, len) else { return INVALID };
@@ -1041,33 +1080,46 @@ mod unix {
             return INVALID;
         }
         let guard = handles().lock().expect("cache authority handle lock");
-        let root_fd = match guard.get(&root) {
+        let quarantine_fd = match guard.get(&root) {
             Some(Entry::Root(fd)) | Some(Entry::Dir(fd)) => *fd,
             _ => return INVALID,
         };
-        let Some(Entry::Read(object_fd)) = guard.get(&object) else {
+        let Some(Entry::CasLeaf { fd: object_fd, parent_fd, name }) = guard.get(&object) else {
             return INVALID;
         };
-        let empty = b"\0";
-        let rc = libc::linkat(
-            *object_fd,
-            empty.as_ptr().cast(),
-            root_fd,
-            dest.as_ptr(),
-            libc::AT_EMPTY_PATH,
-        );
-        if rc != 0 {
-            return if errno() == libc::EEXIST { 0 } else { INVALID };
+        let (object_fd, parent_fd) = (*object_fd, *parent_fd);
+        let mut held: libc::stat = std::mem::zeroed();
+        if libc::fstat(object_fd, &mut held) != 0 || (held.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return INVALID;
         }
-        libc::fsync(root_fd);
-        1
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    #[no_mangle]
-    pub unsafe extern "C" fn rt_cache_host_quarantine_v1(_root: i64, _object: i64, _dest: *const u8, _len: i64) -> i64 {
-        // Without AT_EMPTY_PATH this operation cannot stay object-bound.
-        INVALID
+        let names_held = |dir: RawFd, entry: &CString| -> bool {
+            let mut current: libc::stat = std::mem::zeroed();
+            libc::fstatat(dir, entry.as_ptr(), &mut current, libc::AT_SYMLINK_NOFOLLOW) == 0
+                && (current.st_mode & libc::S_IFMT) == libc::S_IFREG
+                && current.st_dev == held.st_dev
+                && current.st_ino == held.st_ino
+        };
+        if !names_held(parent_fd, name) {
+            return INVALID;
+        }
+        let linked = libc::linkat(parent_fd, name.as_ptr(), quarantine_fd, dest.as_ptr(), 0) == 0;
+        if !linked && errno() != libc::EEXIST {
+            return INVALID;
+        }
+        if linked && (!names_held(quarantine_fd, &dest) || libc::fsync(quarantine_fd) != 0) {
+            return INVALID;
+        }
+        if !names_held(parent_fd, name)
+            || libc::unlinkat(parent_fd, name.as_ptr(), 0) != 0
+            || libc::fsync(parent_fd) != 0
+        {
+            return INVALID;
+        }
+        if linked {
+            1
+        } else {
+            0
+        }
     }
 
     #[no_mangle]
@@ -1081,6 +1133,7 @@ mod unix {
             | Some(Entry::CasShard1(fd))
             | Some(Entry::CasShard2(fd))
             | Some(Entry::Read(fd))
+            | Some(Entry::CasLeaf { fd, .. })
             | Some(Entry::ReaderPin { root_fd: fd, .. })
             | Some(Entry::Temp { fd, .. })
             | Some(Entry::Sealed { fd, .. }) => *fd,
@@ -1106,6 +1159,10 @@ mod unix {
             | Entry::CasShard1(fd)
             | Entry::CasShard2(fd)
             | Entry::Read(fd) => libc::close(fd) as i64,
+            Entry::CasLeaf { fd, parent_fd, .. } => {
+                libc::close(parent_fd);
+                libc::close(fd) as i64
+            }
             Entry::ReaderPin {
                 root_fd,
                 namespace_lock_fd,
@@ -1332,6 +1389,124 @@ mod unix {
                 rt_cache_host_close_v1(cas);
                 rt_cache_host_close_v1(r);
             }
+        }
+
+        const QLEAF: &[u8; 60] = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab";
+        const QDIGEST: &[u8] = b"aabb0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab";
+
+        /// Publishes `bytes` at cas/source_blob/aa/bb/QLEAF; returns (root, quarantine, shard2).
+        fn quarantine_fixture(dir: &std::path::Path, bytes: &[u8]) -> (i64, i64, i64, Vec<i64>) {
+            let r = root(dir);
+            let cas = unsafe { rt_cache_host_open_child_v1(r, b"cas".as_ptr(), 3, 1) };
+            let q = unsafe { rt_cache_host_open_child_v1(r, b"quarantine".as_ptr(), 10, 1) };
+            let kind = unsafe { rt_cache_host_open_cas_kind_v1(cas, b"source_blob".as_ptr(), 11, 1) };
+            let s1 = unsafe { rt_cache_host_open_cas_shard_v1(kind, b"aa".as_ptr(), 2, 1, 1) };
+            let s2 = unsafe { rt_cache_host_open_cas_shard_v1(s1, b"bb".as_ptr(), 2, 2, 1) };
+            assert!(r > 0 && cas > 0 && q > 0 && kind > 0 && s1 > 0 && s2 > 0);
+            publish_leaf(s2, bytes);
+            (r, q, s2, vec![s1, kind, cas])
+        }
+
+        fn publish_leaf(s2: i64, bytes: &[u8]) {
+            let t = unsafe { rt_cache_host_secure_temp_v1(s2) };
+            assert_eq!(unsafe { rt_cache_host_write_temp_v1(t, 0, bytes.as_ptr(), bytes.len() as i64) }, bytes.len() as i64);
+            assert_eq!(unsafe { rt_cache_host_publish_noreplace_v1(t, QLEAF.as_ptr(), 60) }, 1);
+        }
+
+        fn close_all(handles: &[i64]) {
+            for h in handles {
+                unsafe { rt_cache_host_close_v1(*h) };
+            }
+        }
+
+        #[test]
+        fn quarantine_moves_corrupt_object_out_of_cas_and_allows_republish() {
+            let dir = tempfile::tempdir().unwrap();
+            let (r, q, s2, rest) = quarantine_fixture(dir.path(), b"corrupt");
+            let cas_path = dir.path().join("cas/source_blob/aa/bb").join(std::str::from_utf8(QLEAF).unwrap());
+            let q_path = dir.path().join("quarantine").join(std::str::from_utf8(QDIGEST).unwrap());
+            let object = unsafe { rt_cache_host_open_cas_leaf_v1(s2, QLEAF.as_ptr(), 60) };
+            assert!(object > 0);
+            assert_eq!(unsafe { rt_cache_host_quarantine_v1(q, object, QDIGEST.as_ptr(), QDIGEST.len() as i64) }, 1);
+            assert!(!cas_path.exists(), "quarantine must remove the CAS name");
+            assert_eq!(fs::read(&q_path).unwrap(), b"corrupt");
+            // The CAS name is free again, so the correct bytes can be republished.
+            publish_leaf(s2, b"repaired");
+            assert_eq!(fs::read(&cas_path).unwrap(), b"repaired");
+            // A second quarantine of the same digest keeps the first evidence,
+            // still removes the corrupt CAS name, and reports 0.
+            let again = unsafe { rt_cache_host_open_cas_leaf_v1(s2, QLEAF.as_ptr(), 60) };
+            assert_eq!(unsafe { rt_cache_host_quarantine_v1(q, again, QDIGEST.as_ptr(), QDIGEST.len() as i64) }, 0);
+            assert!(!cas_path.exists());
+            assert_eq!(fs::read(&q_path).unwrap(), b"corrupt");
+            // A plain read capability has no CAS name and cannot be quarantined.
+            let plain = unsafe { rt_cache_host_open_read_v1(q, QDIGEST.as_ptr(), QDIGEST.len() as i64) };
+            assert!(plain > 0);
+            let other = b"other";
+            assert_eq!(unsafe { rt_cache_host_quarantine_v1(q, plain, other.as_ptr(), 5) }, INVALID);
+            close_all(&[object, again, plain, s2]);
+            close_all(&rest);
+            close_all(&[q, r]);
+        }
+
+        #[test]
+        fn quarantine_never_unlinks_a_substituted_cas_name() {
+            let dir = tempfile::tempdir().unwrap();
+            let (r, q, s2, rest) = quarantine_fixture(dir.path(), b"corrupt");
+            let cas_path = dir.path().join("cas/source_blob/aa/bb").join(std::str::from_utf8(QLEAF).unwrap());
+            let object = unsafe { rt_cache_host_open_cas_leaf_v1(s2, QLEAF.as_ptr(), 60) };
+            assert!(object > 0);
+            // Replace the CAS name with a different inode after the open.
+            fs::remove_file(&cas_path).unwrap();
+            fs::write(&cas_path, b"substituted").unwrap();
+            assert_eq!(unsafe { rt_cache_host_quarantine_v1(q, object, QDIGEST.as_ptr(), QDIGEST.len() as i64) }, INVALID);
+            assert_eq!(fs::read(&cas_path).unwrap(), b"substituted");
+            assert!(!dir.path().join("quarantine").join(std::str::from_utf8(QDIGEST).unwrap()).exists());
+            // A symlink at the CAS name is refused as well, and left in place.
+            fs::remove_file(&cas_path).unwrap();
+            symlink("/etc/passwd", &cas_path).unwrap();
+            assert_eq!(unsafe { rt_cache_host_quarantine_v1(q, object, QDIGEST.as_ptr(), QDIGEST.len() as i64) }, INVALID);
+            assert!(fs::symlink_metadata(&cas_path).unwrap().file_type().is_symlink());
+            close_all(&[object, s2]);
+            close_all(&rest);
+            close_all(&[q, r]);
+        }
+
+        #[test]
+        fn cas_kind_table_matches_simple_registry_and_c_twin() {
+            let registry = include_str!("../../../compiler/80.driver/cache/cas/verified_cas_kind_registry_v1.spl");
+            let start = registry
+                .find("for kind in [")
+                .expect("registry canonical kind loop");
+            let end = start + registry[start..].find(']').expect("registry kind list end");
+            let simple: Vec<&str> = registry[start + "for kind in [".len()..end]
+                .split(',')
+                .map(|k| k.trim().trim_matches('"'))
+                .filter(|k| !k.is_empty())
+                .collect();
+            assert_eq!(simple, super::super::CACHE_CAS_KINDS_V1.to_vec(), "Simple registry vs Rust");
+            let c = include_str!("../../../runtime/runtime_cache_host_authority_v1.c");
+            let c_start = c.find("CACHE_CAS_KINDS[]").expect("C kind table");
+            let c_body = &c[c_start..];
+            let c_open = c_body.find('{').unwrap() + 1;
+            let c_close = c_body.find('}').unwrap();
+            let c_kinds: Vec<&str> = c_body[c_open..c_close]
+                .split(',')
+                .map(|k| k.trim().trim_matches('"'))
+                .filter(|k| !k.is_empty())
+                .collect();
+            assert_eq!(c_kinds, super::super::CACHE_CAS_KINDS_V1.to_vec(), "C twin vs Rust");
+            let dir = tempfile::tempdir().unwrap();
+            let r = root(dir.path());
+            let cas = unsafe { rt_cache_host_open_child_v1(r, b"cas".as_ptr(), 3, 1) };
+            for kind in super::super::CACHE_CAS_KINDS_V1 {
+                let h = unsafe { rt_cache_host_open_cas_kind_v1(cas, kind.as_ptr(), kind.len() as i64, 1) };
+                assert!(h > 0, "kind {kind} must open");
+                unsafe { rt_cache_host_close_v1(h) };
+            }
+            let unknown = b"native_object";
+            assert_eq!(unsafe { rt_cache_host_open_cas_kind_v1(cas, unknown.as_ptr(), 13, 1) }, INVALID);
+            close_all(&[cas, r]);
         }
 
         #[test]
