@@ -1,0 +1,58 @@
+# @jit_spec_entry
+"""An f32 enum payload survives a tail match under the seed Cranelift JIT.
+
+## Purpose and audience
+
+For seed JIT maintainers. A tail `match` whose first arm binds an `f32`
+enum payload and whose second arm is an unsuffixed float literal (typed
+`f64`) must merge both arms through an `f64` slot and return the right
+`f32`. When the merge slot fell back to `i64`, `compile_store` stored a
+zero and `pay(Payload.A(1.25))` returned `0.0` (and so did the literal
+arm) — BUG-CRANELIFT-F32-ENUM-PAYLOAD-ZERO-20261210. A direct payload
+read through `if val` is checked alongside as the control shape.
+
+The spec runs as a JIT spec entry and asserts `rt_is_jit_runtime()` so a
+green interpreter run cannot stand in for the JIT.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+
+extern fn rt_is_jit_runtime() -> bool
+
+enum Payload:
+    A(f32)
+    B
+
+fn pay(e: Payload) -> f32:
+    match e:
+        Payload.A(v): v
+        Payload.B: 0.5
+
+fn direct(e: Payload) -> f32:
+    if val Payload.A(v) = e:
+        return v
+    0.0
+
+describe "f32 enum payload under the seed JIT":
+    it "runs on the JIT runtime":
+        # @req REQ-SSPEC-UNIT
+        step("runs on the JIT runtime")
+        expect(rt_is_jit_runtime()).to_equal(true)
+
+    it "returns the f32 payload binding from a tail match":
+        # @req REQ-SSPEC-UNIT
+        step("returns the f32 payload binding from a tail match")
+        val g: f32 = 1.25
+        expect(pay(Payload.A(g)) as f64).to_equal(1.25)
+
+    it "returns the f64 literal arm of the same tail match as f32":
+        # @req REQ-SSPEC-UNIT
+        step("returns the f64 literal arm of the same tail match as f32")
+        expect(pay(Payload.B) as f64).to_equal(0.5)
+
+    it "reads the f32 payload directly through if val":
+        # @req REQ-SSPEC-UNIT
+        step("reads the f32 payload directly through if val")
+        val g: f32 = 1.25
+        expect(direct(Payload.A(g)) as f64).to_equal(1.25)
