@@ -257,3 +257,27 @@ measurable change at this noise level.
 execution of the same call site" case (99) and the later-argument case (93)
 on the Stage 2 binary; they catch a copy-and-assign pin that aliases the HIR
 node. Still verification_pending a Stage 2 rebuild.
+
+## Stage 2 verification attempt (2026-12-13, lane sub4-stage2-1214) — blocked, still verification_pending
+
+Stage 2 built from release/1.0.0 `a9cc701fc80` (`--full-bootstrap
+--stop-after-stage2 --defer-stage2-compiler-tests --jobs=1`, matrix not run):
+`stage2/aarch64-unknown-linux-gnu/simple` sha256 `a37438b3f953e2a4…`, wall
+2973 s, Stage 2 compile peak RSS 1.22 GB. It has no `test` command, so the
+specs ran through `run` under `MemoryMax=8G`:
+
+- Unmodified tip: both specs fail HIR lowering —
+  `src/compiler/10.frontend/core/parser_decls_types.spl: function
+  'decl_struct_def' requires argument(s) span_id, but 5 were provided` (the
+  seed checks arity only when a call executes, and this function never runs on the seed path; see call_site_arity_never_checked_2026-08-04). Fixed in the same branch (passes the
+  per-field bit widths, matching `_ParserDecls/bitfield_aop_arch_decls.spl`).
+- `mut_param_sift_sweep_spec`: 11/11 `ok` (542 s).
+- `interpreter_mut_param_copyout_spec`: SIGSEGV (rc 139) after all 801
+  modules lowered and the enum-contract pass, before any example ran — twice,
+  the second with `ulimit -s` 1 GiB (rules out only a main-thread stack overflow). Max RSS
+  sat at the 8 GiB cap (8.36-8.41 GB) every run, so true demand is unknown and
+  already exceeds the 6 GB build budget. No core captured (apport). The named
+  guards (99, 93) therefore did NOT run on Stage 2.
+- Seed control (`bin/local/simple` 54d7f96f…, same tree): 50/50.
+
+Todo 1214 stays open until the copy-out spec runs on a Stage 2 binary.
