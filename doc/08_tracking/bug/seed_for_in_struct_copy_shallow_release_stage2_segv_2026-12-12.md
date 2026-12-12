@@ -1,6 +1,6 @@
-# Seed for-in struct copy is shallow and released per iteration: Stage 2 SEGV (2026-12-12)
+# Seed for-in struct copy of a dict key misses the address-hashed C dict: Stage 2 SEGV (2026-12-12)
 
-**Status:** root-caused (todo 1215). The copy is a borrowed-fields copy that is never released; both SEGVs were the struct-key address-identity miss. See "Root fix".
+**Status:** root-caused (todo 1215). The copy is a borrowed-fields copy that is never released; both SEGVs are attributed to the struct-key address-identity miss (SEGV 1 shown by register evidence, SEGV 2 inferred; the no-release finding comes from a MIR probe, not a Stage 2 run). See "Root fix".
 
 ## Symptom
 
@@ -83,9 +83,9 @@ and `lower_to_mir_jit` (block-end releases on). Every function had its
 `c79c76031db` frees only `Let` locals that `array_move` proved fresh
 (`block_release_ready`). A for-in pattern local is not a `Let`, and an
 `AggregateCopy` of a place is never a fresh-buffer source. The release that
-"Cause" above describes does not exist at this tip.
+"Cause" above describes does not exist at this tip (per a MIR probe, not a Stage 2 run).
 
-**What the two SEGVs really were.** Both faults read `nil` (`x19 = 3`) from a
+**What the two SEGVs most likely were (SEGV 1 evidenced, SEGV 2 inferred).** Both faults read `nil` (`x19 = 3` in SEGV 1) from a
 dict lookup. `rt_core_dict_hash` hashes a struct key by its block address.
 - SEGV 1: `for key in module.functions.keys(): val function = module.functions[key]`.
   The copied `key` misses, so `function` is nil
