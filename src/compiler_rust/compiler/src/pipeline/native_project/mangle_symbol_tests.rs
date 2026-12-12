@@ -503,8 +503,7 @@ fn bodyless_extern_keyword_form_alias_binds_target_symbol() {
 }
 
 /// An import rename (`use defs.{my_pid as p}`) reaches the link symbol in
-/// both units. (Extern function VALUES, `val f = my_pid; f()`, are rejected by
-/// HIR lowering for every extern, aliased or not, so they are not covered.)
+/// both units.
 #[test]
 fn bodyless_extern_alias_via_import_rename() {
     let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64\n\nfn local_pid() -> i64:\n    my_pid()\n";
@@ -536,25 +535,46 @@ fn bodyless_extern_alias_does_not_hijack_shadowing_local_function() {
     );
 }
 
-/// An aliased extern used as a VALUE keeps the declared name, so codegen
-/// gives the same "used as a value" refusal as a plain extern instead of an
-/// unresolved-identifier error on the link symbol. Only calls are renamed.
+/// An alias value loads a Simple function that forwards to the C symbol.
+/// A plain extern still reaches codegen as a raw function reference.
 #[test]
-fn bodyless_extern_alias_value_use_keeps_declared_name() {
-    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64\n\nfn apply(f: fn() -> i64) -> i64:\n    f()\n\nfn use_it() -> i64:\n    apply(my_pid)\n";
+fn bodyless_extern_alias_value_loads_its_typed_forwarder() {
+    let defs = r#"@extern("runtime", "rt_getpid")
+fn my_pid() -> i64
+extern fn rt_getpid() -> i64
+
+fn apply(f: fn() -> i64) -> i64:
+    f()
+
+fn use_alias() -> i64:
+    apply(my_pid)
+
+fn use_plain() -> i64:
+    apply(rt_getpid)
+"#;
     let units = compile_units(&[("defs.spl", defs)]);
-    let loads: Vec<String> = units[0]
-        .functions
-        .iter()
-        .flat_map(|f| f.blocks.iter())
-        .flat_map(|b| b.instructions.iter())
-        .filter_map(|i| match i {
-            MirInst::GlobalLoad { global_name, .. } => Some(global_name.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(!loads.iter().any(|t| t == "rt_getpid"), "{loads:?}");
-    assert!(loads.iter().any(|t| t.ends_with("my_pid")), "{loads:?}");
+    let load_in = |caller: &str| {
+        units[0].functions.iter()
+            .find(|function| function.name.ends_with(caller))
+            .unwrap()
+            .blocks.iter()
+            .flat_map(|block| block.instructions.iter())
+            .find_map(|instruction| match instruction {
+                MirInst::GlobalLoad { global_name, .. } => Some(global_name.as_str()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(load_in("use_plain"), "rt_getpid");
+    let name = load_in("use_alias");
+    assert_ne!(name, "rt_getpid");
+    assert_ne!(name, "my_pid");
+    let forwarder = units[0].functions.iter().find(|function| function.name == name).unwrap();
+    assert!(forwarder.params.is_empty());
+    assert_eq!(forwarder.return_type, TypeId::I64);
+    assert!(forwarder.blocks.iter().flat_map(|block| block.instructions.iter()).any(|instruction| {
+        matches!(instruction, MirInst::Call { target, .. } if target.name() == "rt_getpid")
+    }));
 }
 
 #[test]

@@ -1989,6 +1989,11 @@ pub(crate) struct ExternLinks {
     /// Importer -> every module it glob-imports (`use m.*`), in order. The
     /// binding table keeps only the latest `*` entry.
     glob_sources: HashMap<Arc<str>, Vec<Arc<str>>>,
+    reexports: crate::value::ExternReexports,
+}
+
+pub(crate) fn record_extern_reexport(importer: &str, local: &str, owner: &str, source: &str) {
+    EXTERN_LINK_NAMES.with(|cell| cell.borrow_mut().reexports.record(importer, local, owner, source));
 }
 
 /// Register an `extern fn` declaration for interpreter dispatch, recording
@@ -2019,28 +2024,19 @@ pub(crate) fn register_extern_decl(ext: &simple_parser::ast::ExternDef, module_o
     });
 }
 
-/// The link symbol a call of `name` binds when `name` is a body-less extern
-/// alias the CALLING module (`CURRENT_EXEC_MODULE`) sees; `None` keeps the
-/// normal dispatch. Same order as the HIR lane's
-/// `Lowerer::owner_scoped_extern_alias`: a bodied function of the caller's
-/// own module wins, then the caller's own declaration, then the declaration
-/// its import binding names; otherwise only when no function of that name
-/// exists and every declaration agrees. Declarations of one module that
-/// disagree bind nothing, so the call fails loudly as an unknown extern
-/// instead of picking one.
+/// The runtime symbol for an alias visible where the reference was written.
 pub(crate) fn extern_link_target(name: &str) -> Option<String> {
     EXTERN_LINK_NAMES.with(|cell| {
         let links = cell.borrow();
         if !links.any_alias {
             return None;
         }
-        let link = |owner: &str, ext: &str| links.link(owner, ext);
-        // The module that WROTE the running code: a closure binds its defining
-        // module's alias, not the invoking module's (`private_call_caller`
-        // follows the closure origin stamp). The entry file maps back to the
-        // `<entry>` owner its own declarations are registered under.
+        // The origin of a closure, or the entry key for declarations registered
+        // before the program starts.
         let caller = crate::interpreter::interpreter_module::private_call_caller();
-        let entry_key = CURRENT_FILE.with(|c| c.borrow().as_deref().map(crate::interpreter::module_cache::module_owner_key));
+        let entry_key = CURRENT_FILE.with(|cell| {
+            cell.borrow().as_deref().map(crate::interpreter::module_cache::module_owner_key)
+        });
         let current: Arc<str> = if entry_key.as_ref() == Some(&caller) { Arc::from("<entry>") } else { caller };
         let own_bodied = FUNCTION_OVERLOADS.with(|overloads| {
             overloads.borrow().get(name).is_some_and(|defs| {
@@ -2051,42 +2047,66 @@ pub(crate) fn extern_link_target(name: &str) -> Option<String> {
         if own_bodied {
             return None;
         }
-        if let Some(target) = link(&current, name) {
+        if let Some(target) = links.link(&current, name) {
             return (target != name).then_some(target);
         }
-        let bindings = owner_bindings(&current);
-        if let Some((source_owner, source)) = bindings.as_ref().and_then(|b| b.get(name).map(std::borrow::Cow::into_owned)) {
-            return link(&source_owner, &source).filter(|target| *target != source);
-        }
-        // A glob import (`use m.*`) reaches only a PUB declaration. One target
-        // binds; globbed modules offering different targets bind nothing (the
-        // call fails loudly as an unknown extern).
-        let mut sources: Vec<Arc<str>> = links.glob_sources.get(&current).cloned().unwrap_or_default();
-        if let Some(b) = bindings.as_ref() {
-            sources.extend(b.layer_owners().cloned());
-        }
-        let mut globbed: Vec<String> = Vec::new();
-        for owner in &sources {
-            if let Some(target) = links.link_pub(owner, name) {
-                if !globbed.contains(&target) {
-                    globbed.push(target);
+
+        let visible_globs = |owner: &str, source: &str| {
+            let mut pending = Vec::new();
+            if let Some(globs) = links.glob_sources.get(owner) {
+                pending.extend(globs.iter().map(|glob| (Arc::clone(glob), source.to_string(), true)));
+            }
+            if let Some(bindings) = owner_bindings(owner) {
+                for glob in bindings.layer_owners() {
+                    pending.push((Arc::clone(glob), source.to_string(), true));
+                }
+            }
+            pending
+        };
+        let binding = owner_bindings(&current).and_then(|bindings| bindings.explicit(name).cloned());
+        let mut pending = if let Some((owner, source)) = binding {
+            vec![(owner, source, false)]
+        } else {
+            visible_globs(&current, name)
+        };
+        let mut resolved = None;
+        let mut seen = std::collections::HashSet::new();
+        while let Some((owner, source, public_only)) = pending.pop() {
+            if owner == current || !seen.insert((Arc::clone(&owner), source.clone(), public_only)) {
+                continue;
+            }
+            if seen.len() > 64 {
+                return None;
+            }
+            if let Some(declared) = links.decls.get(&source) {
+                let mut candidates = declared.iter().filter(|(owner_of_decl, _, _)| owner_of_decl == &owner).peekable();
+                if candidates.peek().is_some() {
+                    for (_, target, _) in candidates.filter(|(_, _, public)| !public_only || *public) {
+                        if resolved.is_some_and(|previous| previous != target) {
+                            return None;
+                        }
+                        resolved = Some(target);
+                    }
+                    continue;
+                }
+            }
+            for reexport in links.reexports.forwards(&owner, &source) {
+                if reexport.local == "*" {
+                    pending.push((Arc::from(reexport.owner.as_str()), source.clone(), true));
+                } else {
+                    pending.push((Arc::from(reexport.owner.as_str()), reexport.source.clone(), public_only));
                 }
             }
         }
-        match globbed.as_slice() {
-            [target] => return (target != name).then(|| target.clone()),
-            [] => {}
-            _ => return None,
-        }
-        if FUNCTION_OVERLOADS.with(|overloads| overloads.borrow().contains_key(name)) {
-            return None;
-        }
-        // Unattributed use: only PUB declarations, all agreeing; a private
-        // alias is reachable only from its own module or an explicit import.
-        let decls = links.decls.get(name)?;
-        let mut public = decls.iter().filter(|(_, _, is_pub)| *is_pub);
-        let first = &public.next()?.1;
-        (first != name && public.all(|(_, target, _)| target == first)).then(|| first.clone())
+        resolved.filter(|target| target.as_str() != name).cloned()
+    })
+}
+
+/// A registered alias requires an in-scope declaration even as a bare value.
+pub(crate) fn is_extern_alias(name: &str) -> bool {
+    EXTERN_LINK_NAMES.with(|cell| {
+        let links = cell.borrow();
+        links.any_alias && links.decls.get(name).is_some_and(|decls| decls.iter().any(|(_, symbol, _)| symbol != name))
     })
 }
 
@@ -2115,16 +2135,7 @@ impl ExternLinks {
             .map(str::to_string)
     }
 
-    /// As `link`, over `owner`'s PUB declarations only (what a glob import sees).
-    fn link_pub(&self, owner: &str, ext: &str) -> Option<String> {
-        self.decls
-            .get(ext)?
-            .iter()
-            .filter(|(o, _, is_pub)| *is_pub && &**o == owner)
-            .map(|(_, target, _)| target.as_str())
-            .reduce(|a, b| if a == b { a } else { ext })
-            .map(str::to_string)
-    }
+
 }
 
 /// Insert an enum into `GLOBAL_ENUMS` and record an undo entry if inside a

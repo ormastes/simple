@@ -2956,7 +2956,7 @@ impl Lowerer {
                 self.module
                     .record_extern_system_abi(&e.name, &e.attributes, &param_types, ret_ty);
                 self.module.extern_param_types.insert(e.name.clone(), param_types);
-                self.register_extern_link_alias(e);
+                self.register_extern_link_alias(e, None);
                 Ok(vec![])
             }
 

@@ -28,6 +28,10 @@ fn write_files(tag: &str, files: &[(&str, &str)]) -> PathBuf {
 
 /// Runs `main` and returns (child pid, output).
 fn run(main: &Path, interpret: bool) -> (u32, Output) {
+    run_with_policy(main, interpret, false)
+}
+
+fn run_with_policy(main: &Path, interpret: bool, strict: bool) -> (u32, Output) {
     let mut command = Command::new(seed());
     command
         .arg("run")
@@ -41,6 +45,8 @@ fn run(main: &Path, interpret: bool) -> (u32, Output) {
         .stderr(Stdio::piped());
     if interpret {
         command.env("SIMPLE_EXECUTION_MODE", "interpret");
+    } else if strict {
+        command.env("SIMPLE_JIT_STRICT", "1").env("SIMPLE_JIT_STRICT_ALL", "1");
     }
     let child = command.spawn().expect("spawn seed");
     let pid = child.id();
@@ -205,31 +211,34 @@ fn glob_import_skips_private_alias_of_later_glob() {
     let d1 = "@extern(\"runtime\", \"rt_getpid\")\nfn q() -> i64\n\npub fn one() -> i64:\n    q()\n";
     let d3 = "@extern(\"runtime\", \"rt_time_now_unix_micros\")\npub fn q() -> i64\n";
     let main = "use d3.*\nuse d1.*\n\nfn main():\n    val a = q()\n    print \"main_q_is_d3_micros={a > 100000000}; one_pid={one() < 100000000};\"\n";
-    let main_path = write_files("privglob", &[("d1.spl", d1), ("d3.spl", d3), ("main.spl", main)]);
-    let (_, out) = run(&main_path, true);
-    let stderr = text(&out.stderr);
-    assert!(out.status.success(), "privglob interpreter: run failed:\n{stderr}");
-    let stdout = text(&out.stdout);
-    assert!(
-        stdout.contains("main_q_is_d3_micros=true; one_pid=true;"),
-        "privglob interpreter: got:\n{stdout}\n{stderr}"
+    assert_prints(
+        "privglob",
+        &[("d1.spl", d1), ("d3.spl", d3), ("main.spl", main)],
+        "main_q_is_d3_micros=true; one_pid=true;",
     );
 }
 
-/// A glob import alone does not reach a private alias in the interpreter.
-/// (The JIT lane still does: recorded in todo 1138.)
+/// A glob import alone does not reach a private alias.
 #[test]
-fn glob_import_alone_does_not_reach_private_alias_in_interpreter() {
+fn glob_import_alone_does_not_reach_private_alias() {
     let d1 = "@extern(\"runtime\", \"rt_getpid\")\nfn q() -> i64\n\npub fn one() -> i64:\n    q()\n";
     let main = "use d1.*\n\nfn main():\n    val a = q()\n    print \"private_alias_reached={a > 1};\"\n";
     let main_path = write_files("privonly", &[("d1.spl", d1), ("main.spl", main)]);
-    let (_, out) = run(&main_path, true);
-    let stdout = text(&out.stdout);
-    assert!(
-        !out.status.success() && !stdout.contains("private_alias_reached=true"),
-        "privonly interpreter: private alias reached through a glob:\n{stdout}\n{}",
-        text(&out.stderr)
-    );
+    for interpret in [false, true] {
+        let (_, out) = run_with_policy(&main_path, interpret, true);
+        let stdout = text(&out.stdout);
+        let stderr = text(&out.stderr);
+        assert!(
+            !out.status.success() && !stdout.contains("private_alias_reached=true"),
+            "private alias reached through a glob:\n{stdout}\n{stderr}"
+        );
+        let diagnostic = if interpret {
+            "unknown extern function: q"
+        } else {
+            "extern alias 'q' is outside this module's scope"
+        };
+        assert!(stderr.contains(diagnostic), "expected {diagnostic}:\n{stderr}");
+    }
 }
 
 #[test]
@@ -442,4 +451,67 @@ fn main():
         let (_, stdout) = run_native_fixture(&main);
         assert!(stdout.contains("result=42"), "{tag}: {stdout}");
     }
+}
+
+#[test]
+fn extern_function_value_keeps_the_target_visible_where_taken() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\npub fn q() -> i64\n";
+    let inv = "@extern(\"runtime\", \"rt_time_now_unix_micros\")\nfn q() -> i64\n\npub fn invoke(f: fn() -> i64) -> i64:\n    f()\n";
+    let entry = "use defs.{q}\nuse defs.{q as renamed}\nuse inv.{invoke}\n\nfn main():\n    val pid = invoke(q)\n    val other = invoke(renamed)\n    print \"a={pid}; same={pid == other}\"\n";
+    assert_prints_own_pid("bound_value", &[("defs.spl", defs), ("inv.spl", inv), ("main.spl", entry)]);
+}
+
+#[test]
+fn glob_import_resolves_a_reexported_alias_with_an_unrelated_public_namesake() {
+    let pid = "@extern(\"runtime\", \"rt_getpid\")\npub fn q() -> i64\n";
+    let time = "@extern(\"runtime\", \"rt_time_now_unix_micros\")\npub fn q() -> i64\n\npub fn now() -> i64:\n    q()\n";
+    let entry = "use facade.*\nuse clock.{now}\n\nfn main():\n    val a = q()\n    print \"a={a}; timestamp={now() > a};\"\n";
+    assert_prints_own_pid("glob_facade", &[
+        ("pid.spl", pid),
+        ("clock.spl", time),
+        ("facade.spl", "export use pid.*\n"),
+        ("main.spl", entry),
+    ]);
+}
+
+#[test]
+fn callable_global_shadows_a_globbed_private_extern_alias() {
+    let ext = "@extern(\"runtime\", \"rt_getpid\")\nfn q() -> i64\n";
+    let entry = "use defs.*\n\nfn helper() -> i64:\n    42\n\nval q: fn() -> i64 = helper\n\nfn main():\n    val value = q()\n    print \"value={value};\"\n";
+    assert_prints("callable_global", &[("defs.spl", ext), ("main.spl", entry)], "value=42;");
+}
+
+#[test]
+fn typed_extern_function_value_forwards_its_argument() {
+    let source = r#"@extern("runtime", "rt_atomic_int_new")
+fn make(initial: i64) -> i64
+@extern("runtime", "rt_atomic_int_load")
+fn read(handle: i64) -> i64
+
+fn invoke(f: fn(i64) -> i64, handle: i64) -> i64:
+    f(handle)
+
+fn main():
+    val result = invoke(read, make(42))
+    print "result={result};"
+"#;
+    assert_prints("typed_value", &[("main.spl", source)], "result=42;");
+}
+
+#[test]
+fn strict_jit_still_rejects_a_raw_extern_function_value() {
+    let source = r#"extern fn rt_getpid() -> i64
+
+fn invoke(f: fn() -> i64) -> i64:
+    f()
+
+fn main():
+    val pid = invoke(rt_getpid)
+    print "pid={pid};"
+"#;
+    let main = write_files("raw_extern_value", &[("main.spl", source)]);
+    let (_, out) = run_with_policy(&main, false, true);
+    let stderr = text(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("no tag-boxed representation for a bare function pointer"), "{stderr}");
 }

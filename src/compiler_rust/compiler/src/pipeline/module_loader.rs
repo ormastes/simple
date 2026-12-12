@@ -744,6 +744,7 @@ fn append_flattened_import_binding_markers(
     use_stmt: &UseStmt,
     module_path: &Path,
     owner_name: &str,
+    reexported: bool,
 ) {
     let Some((source_path, target_is_symbol)) =
         resolve_use_to_path_and_kind(use_stmt, module_path.parent().unwrap_or(Path::new(".")))
@@ -757,7 +758,7 @@ fn append_flattened_import_binding_markers(
             name: import_binding_marker_name(owner_name, local_name, &source_name, source_symbol),
             ty: None,
             value: Expr::Nil,
-            visibility: Visibility::Private,
+            visibility: if reexported { Visibility::Public } else { Visibility::Private },
             attributes: vec![],
         }));
     };
@@ -1142,7 +1143,7 @@ fn strip_flattened_import_nodes(module: Module, module_path: &Path) -> Module {
         match item {
             Node::UseStmt(use_stmt) => {
                 if !defer_lazy_import(&use_stmt, module_path) {
-                    append_flattened_import_binding_markers(&mut items, &use_stmt, module_path, &owner_name);
+                    append_flattened_import_binding_markers(&mut items, &use_stmt, module_path, &owner_name, false);
                 }
                 next_global_already_tagged = false;
             }
@@ -1161,7 +1162,7 @@ fn strip_flattened_import_nodes(module: Module, module_path: &Path) -> Module {
                         is_lazy: false,
                         attributes: export_use.attributes,
                     };
-                    append_flattened_import_binding_markers(&mut items, &reexport_as_use, module_path, &owner_name);
+                    append_flattened_import_binding_markers(&mut items, &reexport_as_use, module_path, &owner_name, true);
                 } else if let Some(definers) = &bare_export_definers {
                     append_package_bare_export_binding_markers(&mut items, &export_use, definers, &owner_name);
                 }
@@ -4114,7 +4115,7 @@ fn append_root_import_binding_markers(module: &mut Module, path: &Path) {
         match item {
             Node::UseStmt(use_stmt) => {
                 if !defer_lazy_import(use_stmt, path) {
-                    append_flattened_import_binding_markers(&mut markers, use_stmt, path, "<entry>");
+                    append_flattened_import_binding_markers(&mut markers, use_stmt, path, "<entry>", false);
                 }
             }
             Node::MultiUse(multi_use) => {
@@ -4127,7 +4128,7 @@ fn append_root_import_binding_markers(module: &mut Module, path: &Path) {
                         is_lazy: false,
                         attributes: multi_use.attributes.clone(),
                     };
-                    append_flattened_import_binding_markers(&mut markers, &temp_use, path, "<entry>");
+                    append_flattened_import_binding_markers(&mut markers, &temp_use, path, "<entry>", false);
                 }
             }
             _ => {}

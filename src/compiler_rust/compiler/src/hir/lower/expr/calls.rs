@@ -1389,12 +1389,9 @@ impl Lowerer {
         // CALLER's module sees (todo 1138), not a module-wide last-wins name.
         let call_site_pick = match (call_site_pick, callee) {
             (None, Expr::Identifier(name)) if ctx.lookup(name).is_none() => {
-                self.owner_scoped_extern_alias(name).map(|target| {
-                    let ty = self.globals.get(name).copied().unwrap_or(TypeId::ANY);
-                    HirExpr {
-                        kind: HirExprKind::Global(target),
-                        ty,
-                    }
+                self.owner_scoped_extern_alias(name)?.map(|decl| HirExpr {
+                    kind: HirExprKind::Global(decl.target.clone()),
+                    ty: decl.ret,
                 })
             }
             (pick, _) => pick,

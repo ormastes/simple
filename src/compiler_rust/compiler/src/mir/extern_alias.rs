@@ -6,9 +6,9 @@ use std::collections::HashMap;
 use super::{MirInst, MirModule};
 
 /// Consume `mir.extern_link_names` and return the alias -> link-symbol map
-/// that CALL sites must use. A body-less extern alias binds its link symbol
-/// at call sites only; a value use (`GlobalLoad`) keeps the declared name so
-/// codegen refuses it exactly as it refuses a plain extern used as a value.
+/// that CALL sites must use. HIR lowers scoped alias values to typed Simple
+/// forwarders, leaving direct C function addresses subject to the closure ABI
+/// guard. This rewrite applies to calls that retain a declared alias name.
 /// The alias stays in `extern_fn_names` (as the bodied form's name does); the
 /// target is added. A bodied function of the same name in this module (a
 /// local fn shadowing a glob-imported alias) wins: no rename. Sorted so an

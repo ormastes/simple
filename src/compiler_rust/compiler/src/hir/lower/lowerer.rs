@@ -12,6 +12,16 @@ use super::memory_warning::MemoryWarningCollector;
 use crate::module_resolver::ModuleResolver;
 use crate::type_inference_config::TypeInferenceConfig;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ScopedExternDecl {
+    pub owner: Option<String>,
+    pub target: String,
+    pub aliased: bool,
+    pub public: bool,
+    pub params: Vec<TypeId>,
+    pub ret: TypeId,
+}
+
 type GlobalStructDefs = std::sync::Arc<HashMap<String, Vec<(String, Type)>>>;
 type GlobalStructFieldDefaults = std::sync::Arc<HashMap<String, HashMap<String, Expr>>>;
 type UniqueStructOwners = std::sync::Arc<HashMap<String, String>>;
@@ -349,7 +359,9 @@ pub struct Lowerer {
     /// body-less `@extern("runtime", "rt_x")` aliases it. Calls resolve an
     /// alias through the CALLER's module (`owner_scoped_extern_alias`), so two
     /// modules' private `q` aliases each bind their own target (todo 1138).
-    pub(super) flatten_extern_owner_links: HashMap<String, Vec<(Option<String>, String)>>,
+    pub(super) flatten_extern_owner_links: HashMap<String, Vec<ScopedExternDecl>>,
+    pub(super) flattened_extern_reexports: crate::value::ExternReexports,
+    pub(super) has_extern_aliases: bool,
     /// Flattened unit only: importer owner -> local name -> (source owner,
     /// source name), decoded from every `__simple_flatten_import_binding__`
     /// marker. Keyed by importer, unlike `import_alias_bindings`.
@@ -372,6 +384,7 @@ pub struct Lowerer {
     pub(super) flatten_global_owners: HashMap<String, Vec<Option<String>>>,
     /// Owner-exact symbol of each colliding flattened global -> its owner.
     pub(super) flatten_global_symbol_owners: HashMap<String, Option<String>>,
+    pub(super) extern_alias_global_collisions: HashSet<String>,
     /// `(owner, name)` of every module global -> its scalar literal when it is
     /// a literal `const`, else `None`. Lets an omitted `param = CONST` default
     /// be inlined as its literal (`call_site_defaults`).
@@ -646,6 +659,8 @@ impl Lowerer {
             flatten_extern_owner_returns: HashMap::new(),
             runtime_link_symbols: HashSet::new(),
             flatten_extern_owner_links: HashMap::new(),
+            flattened_extern_reexports: crate::value::ExternReexports::default(),
+            has_extern_aliases: false,
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
             flatten_owner_module_namespaces: HashMap::new(),
@@ -654,6 +669,7 @@ impl Lowerer {
             flatten_struct_owners: HashMap::new(),
             flatten_struct_scopes: HashMap::new(),
             flatten_global_symbol_owners: HashMap::new(),
+            extern_alias_global_collisions: HashSet::new(),
             flatten_const_literals: HashMap::new(),
             type_aliases_reverse: HashMap::new(),
             function_aliases_reverse: HashMap::new(),
@@ -780,6 +796,8 @@ impl Lowerer {
             flatten_extern_owner_returns: HashMap::new(),
             runtime_link_symbols: HashSet::new(),
             flatten_extern_owner_links: HashMap::new(),
+            flattened_extern_reexports: crate::value::ExternReexports::default(),
+            has_extern_aliases: false,
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
             flatten_owner_module_namespaces: HashMap::new(),
@@ -788,6 +806,7 @@ impl Lowerer {
             flatten_struct_owners: HashMap::new(),
             flatten_struct_scopes: HashMap::new(),
             flatten_global_symbol_owners: HashMap::new(),
+            extern_alias_global_collisions: HashSet::new(),
             flatten_const_literals: HashMap::new(),
             type_aliases_reverse: HashMap::new(),
             function_aliases_reverse: HashMap::new(),
@@ -937,6 +956,8 @@ impl Lowerer {
             flatten_extern_owner_returns: HashMap::new(),
             runtime_link_symbols: HashSet::new(),
             flatten_extern_owner_links: HashMap::new(),
+            flattened_extern_reexports: crate::value::ExternReexports::default(),
+            has_extern_aliases: false,
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
             flatten_owner_module_namespaces: HashMap::new(),
@@ -945,6 +966,7 @@ impl Lowerer {
             flatten_struct_owners: HashMap::new(),
             flatten_struct_scopes: HashMap::new(),
             flatten_global_symbol_owners: HashMap::new(),
+            extern_alias_global_collisions: HashSet::new(),
             flatten_const_literals: HashMap::new(),
             type_aliases_reverse: HashMap::new(),
             function_aliases_reverse: HashMap::new(),
@@ -1423,6 +1445,8 @@ impl Lowerer {
         self.flatten_extern_owner_returns.clear();
         self.runtime_link_symbols.clear();
         self.flatten_extern_owner_links.clear();
+        self.flattened_extern_reexports = crate::value::ExternReexports::default();
+        self.has_extern_aliases = false;
         self.flatten_owner_import_bindings.clear();
         self.flatten_owner_glob_sources.clear();
         self.flatten_owner_module_namespaces.clear();
@@ -1506,6 +1530,9 @@ impl Lowerer {
             else {
                 continue;
             };
+            if marker.visibility.is_public() {
+                self.flattened_extern_reexports.record(importer, local_name, source_owner, source_name);
+            }
             if local_name == "*" && source_name == "*" {
                 let sources = self.flatten_owner_glob_sources.entry(importer.to_string()).or_default();
                 if !sources.iter().any(|known| known == source_owner) {
@@ -1612,47 +1639,101 @@ impl Lowerer {
             .map(|(_, ty)| *ty)
     }
 
-    /// Link symbol a CALL of `name` binds when `name` is a body-less
-    /// `@extern("runtime", "rt_x")` alias visible to the calling module, or
-    /// `None` (keep the normal lookup). A bodied function of the caller's own
-    /// module wins; then the caller's own alias declaration; then the
-    /// declaration its selective import names; otherwise (glob or untagged
-    /// unit) only when no visible bodied function of that name exists and
-    /// every declaration of `name` agrees on the target (todo 1138).
-    pub(super) fn owner_scoped_extern_alias(&self, name: &str) -> Option<String> {
-        let current = self.current_function_owner.as_deref();
-        let importer = current.unwrap_or("<entry>");
-        let binding = self
-            .flatten_owner_import_bindings
-            .get(importer)
-            .and_then(|bindings| bindings.get(name));
-        if binding.is_none() && !self.flatten_extern_owner_links.contains_key(name) {
-            return None;
+    /// Resolve an explicit C alias from the module that wrote the reference.
+    /// A selective import can bind a private declaration; a glob can only
+    /// bind public declarations. Missing and conflicting aliases are errors so
+    /// a flattened global or the MIR link map cannot bind an invisible alias.
+    pub(super) fn owner_scoped_extern_alias<'a>(
+        &'a self,
+        name: &str,
+    ) -> super::error::LowerResult<Option<&'a ScopedExternDecl>> {
+        use super::error::LowerError;
+
+        if !self.has_extern_aliases {
+            return Ok(None);
         }
-        let link = |owner: Option<&str>, ext: &str| {
-            self.flatten_extern_owner_links
-                .get(ext)?
-                .iter()
-                .filter(|(o, _)| o.as_deref() == owner)
-                .map(|(_, target)| target.as_str())
-                .reduce(|a, b| if a == b { a } else { ext })
-                .map(str::to_string)
+        let owner = self.current_function_owner.as_deref();
+        let importer = owner.unwrap_or("<entry>");
+        let binding = self.flatten_owner_import_bindings.get(importer).and_then(|bindings| bindings.get(name));
+        let aliases = self.flatten_extern_owner_links.get(name).into_iter().flatten();
+        if !aliases.clone().any(|decl| decl.aliased) && binding.is_none() {
+            return Ok(None);
+        }
+        let declares_global = |owner: Option<&str>, name: &str| {
+            self.flatten_global_owners
+                .get(name)
+                .is_some_and(|owners| owners.iter().any(|candidate| candidate.as_deref() == owner))
         };
-        if self.flatten_owner_defines(current, name) {
-            return None;
+        if self.flatten_owner_defines(owner, name) || declares_global(owner, name) {
+            return Ok(None);
         }
-        if let Some(target) = link(current, name) {
-            return (target != name).then_some(target);
+        let mut resolved: Option<&ScopedExternDecl> = None;
+        let mut select = |decl: &'a ScopedExternDecl| -> super::error::LowerResult<()> {
+            if let Some(previous) = resolved {
+                if previous.target != decl.target || previous.params != decl.params || previous.ret != decl.ret {
+                    return Err(LowerError::AmbiguousCallable(format!(
+                        "extern alias '{name}' has conflicting declarations in scope"
+                    )));
+                }
+            } else {
+                resolved = Some(decl);
+            }
+            Ok(())
+        };
+        let own = aliases.clone().filter(|decl| decl.owner.as_deref() == owner);
+        if own.clone().next().is_some() {
+            for decl in own {
+                select(decl)?;
+            }
+            return Ok(resolved.filter(|decl| decl.aliased));
         }
+        let mut pending = Vec::new();
         if let Some((source_owner, source_name)) = binding {
-            return link(Some(source_owner), source_name).filter(|target| target != source_name);
+            if declares_global(Some(source_owner), source_name)
+                || self.flatten_reexport_definer(importer, source_owner, source_name).is_some()
+            {
+                return Ok(None);
+            }
+            pending.push((source_owner.as_str(), source_name.as_str(), false));
+        } else {
+            if self.flatten_fn_owners.contains_key(name) && !self.flatten_free_fn_out_of_scope(name) {
+                return Ok(None);
+            }
+            if let Some(globs) = self.flatten_owner_glob_sources.get(importer) {
+                pending.extend(globs.iter().map(|owner| (owner.as_str(), name, true)));
+            }
         }
-        if self.flatten_fn_owners.contains_key(name) && !self.flatten_free_fn_out_of_scope(name) {
-            return None;
+        let mut seen = HashSet::new();
+        while let Some((source_owner, source_name, public_only)) = pending.pop() {
+            if source_owner == importer || !seen.insert((source_owner, source_name, public_only)) {
+                continue;
+            }
+            if seen.len() > 64 {
+                return Err(LowerError::AmbiguousCallable(format!("extern alias '{name}' import chain exceeds 64 bindings")));
+            }
+            let declarations = self.flatten_extern_owner_links.get(source_name).into_iter().flatten()
+                .filter(|decl| decl.owner.as_deref() == Some(source_owner));
+            if declarations.clone().next().is_some() {
+                for decl in declarations.filter(|decl| !public_only || decl.public) {
+                    select(decl)?;
+                }
+                continue;
+            }
+            for reexport in self.flattened_extern_reexports.forwards(source_owner, source_name) {
+                if reexport.local == "*" {
+                    pending.push((&reexport.owner, source_name, true));
+                } else {
+                    pending.push((&reexport.owner, &reexport.source, public_only));
+                }
+            }
         }
-        let decls = self.flatten_extern_owner_links.get(name)?;
-        let first = &decls.first()?.1;
-        (first != name && decls.iter().all(|(_, target)| target == first)).then(|| first.clone())
+        if let Some(decl) = resolved {
+            return Ok(decl.aliased.then_some(decl));
+        }
+        if aliases.clone().any(|decl| decl.aliased) {
+            return Err(LowerError::UnknownVariable(format!("extern alias '{name}' is outside this module's scope")));
+        }
+        Ok(None)
     }
 
     fn flatten_is_collision(&self, name: &str) -> bool {
@@ -1992,7 +2073,7 @@ impl Lowerer {
             .get(name)
             .filter(|owners| owners.iter().any(|owner| owner.as_deref() == current))
         {
-            flattened_global_symbol(owners, current, name)
+            flattened_global_symbol(owners, current, name, self.extern_alias_global_collisions.contains(name))
         } else {
             let (source_owner, source_name) = self
                 .flatten_owner_import_bindings
@@ -2003,7 +2084,7 @@ impl Lowerer {
                     .iter()
                     .any(|owner| owner.as_deref() == Some(source_owner.as_str()))
             })?;
-            flattened_global_symbol(owners, Some(source_owner), source_name)
+            flattened_global_symbol(owners, Some(source_owner), source_name, self.extern_alias_global_collisions.contains(source_name))
         };
         (resolved != name).then_some(resolved)
     }
@@ -2138,7 +2219,7 @@ impl Lowerer {
             return None;
         }
         Some(match self.flatten_global_owners.get(member) {
-            Some(owners) => flattened_global_symbol(owners, Some(source_owner), member),
+            Some(owners) => flattened_global_symbol(owners, Some(source_owner), member, self.extern_alias_global_collisions.contains(member)),
             None => member.to_string(),
         })
     }

@@ -1137,7 +1137,7 @@ fn own_vs_import_bound(
 /// The extern an aliased import binds `name` to, if any: walk the calling
 /// module's `use m.{x as name}` binding (and re-export facades, bounded) to a
 /// source name that is a registered extern under a DIFFERENT name.
-fn aliased_extern_target(name: &str) -> Option<String> {
+pub(crate) fn aliased_extern_target(name: &str) -> Option<String> {
     let current = CURRENT_EXEC_MODULE
         .with(|cell| cell.borrow().clone())
         .unwrap_or_else(|| Arc::from("<entry>"));
@@ -2193,9 +2193,9 @@ pub(crate) fn evaluate_identifier_user_call(
     // never module exports, so the alias bound nothing. Follow the calling
     // module's recorded import binding to the extern it names.
     // Bug: seed_interpreter_aliased_extern_import_not_found_2026_10_19.
-    if let Some(target) = aliased_extern_target(name) {
+    if let Some(target) = crate::interpreter::extern_link_target(name).or_else(|| aliased_extern_target(name)) {
         refuse_reevaluation(name, "aliased extern", &pre_evaluated)?;
-        return call_extern_function(&target, args, env, functions, classes, enums, impl_methods);
+        return crate::interpreter::interpreter_extern::call_runtime_symbol(&target, args, env, functions, classes, enums, impl_methods);
     }
 
     // First use of a name bound by a pending `use lazy`: load that module now
@@ -2360,7 +2360,10 @@ pub(crate) fn evaluate_call(
         // user-function call (Priority 5) never needs the answer.
         let local_callable_shadows = |env: &Env| {
             !super::interpreter_eval::PRELUDE_UNSHADOWABLE.contains(&name.as_str())
-                && matches!(env.get(name.as_str()), Some(Value::Function { .. }) | Some(Value::Lambda { .. }))
+                && matches!(
+                    env.get(name.as_str()),
+                    Some(Value::Function { .. }) | Some(Value::Lambda { .. }) | Some(Value::NativeFunction(_))
+                )
         };
         phase_end(&pc::EVALCALL_NS_P1_EXTERN_CHECK, t);
         // A body-less extern alias the calling module binds (its own, or the
@@ -2369,7 +2372,7 @@ pub(crate) fn evaluate_call(
         // inside `extern_link_target` (todo 1138).
         if is_extern && has_local_def && !local_callable_shadows(env) {
             if let Some(target) = crate::interpreter::extern_link_target(name) {
-                return call_extern_function(&target, args, env, functions, classes, enums, impl_methods);
+                return crate::interpreter::interpreter_extern::call_runtime_symbol(&target, args, env, functions, classes, enums, impl_methods);
             }
         }
         if is_extern && !has_local_def && !local_callable_shadows(env) {
