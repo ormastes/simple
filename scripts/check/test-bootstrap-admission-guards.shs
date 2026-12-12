@@ -1,0 +1,37 @@
+#!/bin/sh
+# Regression controls for check_scripts_vacuity_census_2026-08-17.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+mkdir -p "$work/scripts/check" "$work/scripts/bootstrap"
+bootstrap="$work/scripts/bootstrap"
+check_guard() {
+    guard="$work/scripts/check/check-bootstrap-$1.shs"
+    status=0
+    sh "$guard" >"$work/result" 2>&1 || status=$?
+    if [ "$status" -ne "$2" ] || ! grep -q "^$3 —" "$work/result"; then
+        cat "$work/result"
+        echo "FAIL — $1 expected $3 with exit $2, got $status"
+        exit 1
+    fi
+}
+for guard in stage2-worker-pool full-cli-source-scope; do
+    cp "$root/scripts/check/check-bootstrap-$guard.shs" "$work/scripts/check/"
+    check_guard "$guard" 2 ERROR
+done
+# A verifier that rejects every invocation at the missing compiler check
+# must not earn credit for validating the worker limits.
+cat >"$bootstrap/bootstrap-phase-verification.shs" <<'VERIFIER'
+echo 'compiler is not executable'
+exit 2
+VERIFIER
+check_guard stage2-worker-pool 1 FAIL
+# Remove only the entry flag from the real owner so all source checks pass.
+sed 's/--entry-closure/--removed-closure/g' "$root/scripts/bootstrap/bootstrap-from-scratch.sh" >"$bootstrap/bootstrap-from-scratch.sh"
+check_guard full-cli-source-scope 1 FAIL
+grep -q '^FAIL — missing entry closure' "$work/result" || {
+    echo 'FAIL — altered build owner did not reach the entry closure check'
+    exit 1
+}
+echo 'PASS — both admission guards reject missing owners and invalid behavior'
