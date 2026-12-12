@@ -97,6 +97,93 @@ fn diverging_absence_guard_subject(node: &Node) -> Option<&str> {
     absence_guard_subject_expr(&if_stmt.condition)
 }
 
+/// A call that never returns: `panic(..)` / `exit(..)` lower to
+/// `rt_panic` / `rt_exit` and are prelude-unshadowable
+/// (`PRELUDE_UNSHADOWABLE`), so a user function cannot take the name.
+fn is_diverging_call(expr: &Expr) -> bool {
+    matches!(expr, Expr::Call { callee, .. }
+        if matches!(callee.as_ref(), Expr::Identifier(name) if name == "panic" || name == "exit"))
+}
+
+/// True when control never falls out of the end of `block`: it ends in
+/// `return`/`break`/`continue`, a diverging call, or an `if`/`elif`/`else`
+/// (an `else` is required) whose every branch diverges.
+fn block_diverges(block: &ast::Block) -> bool {
+    match block.statements.last() {
+        Some(Node::Return(_) | Node::Break(_) | Node::Continue(_)) => true,
+        Some(Node::Expression(expr)) => is_diverging_call(expr),
+        Some(Node::If(stmt)) => {
+            stmt.else_block.as_ref().is_some_and(block_diverges)
+                && block_diverges(&stmt.then_block)
+                && stmt.elif_branches.iter().all(|(_, _, body)| block_diverges(body))
+        }
+        _ => false,
+    }
+}
+
+/// Subjects proven present for the rest of the enclosing block by a
+/// statement-level `if` -- generic E1003 path (`presence_guarded`) only; the
+/// payload rebinding keeps `diverging_absence_guard_subject`. Control reaches
+/// the next statement only through a branch whose earlier conditions were all
+/// false, so every absence test heading a leading run of diverging branches
+/// (`if x.is_none(): panic(..)`, `elif y == nil: return d`) proves its
+/// subject present. The run stops at the first non-diverging or `elif val`
+/// branch.
+fn presence_after_if_subjects(node: &Node) -> Vec<&str> {
+    let mut out = Vec::new();
+    let Node::If(if_stmt) = node else { return out };
+    if if_stmt.let_pattern.is_some() || !block_diverges(&if_stmt.then_block) {
+        return out;
+    }
+    out.extend(absence_guard_subject_expr(&if_stmt.condition));
+    for (pattern, condition, body) in &if_stmt.elif_branches {
+        if pattern.is_some() || !block_diverges(body) {
+            break;
+        }
+        out.extend(absence_guard_subject_expr(condition));
+    }
+    out
+}
+
+/// Presence guards of each `elif` body and of the final `else`: a branch runs
+/// only when every earlier condition was false, so each earlier absence test
+/// proves its subject present there, and an `elif`'s own presence test guards
+/// its own body. An `elif val` branch adds nothing for later branches.
+type ElifGuards<'a> = (Vec<Vec<&'a str>>, Vec<&'a str>);
+fn elif_chain_guards<'a>(main: Option<&'a Expr>, branches: &'a [(Option<Pattern>, Expr, ast::Block)]) -> ElifGuards<'a> {
+    let mut negated: Vec<&str> = main.and_then(absence_guard_subject_expr).into_iter().collect();
+    let mut per_branch = Vec::with_capacity(branches.len());
+    for (pattern, condition, _) in branches {
+        let mut guards = negated.clone();
+        if pattern.is_none() {
+            collect_presence_guard_subjects(condition, &mut guards);
+            if let Some(name) = absence_guard_subject_expr(condition).filter(|n| !negated.contains(n)) {
+                negated.push(name);
+            }
+        }
+        per_branch.push(guards);
+    }
+    (per_branch, negated)
+}
+
+/// Bare names assigned anywhere in `nodes` (nested blocks included).
+fn assigned_names(nodes: &[Node]) -> Vec<String> {
+    let names = std::cell::RefCell::new(Vec::new());
+    let node_probe = |node: &Node| {
+        if let Node::Assignment(stmt) = node {
+            if let Expr::Identifier(name) = &stmt.target {
+                names.borrow_mut().push(name.clone());
+            }
+        }
+        false
+    };
+    let probe = super::module_lowering::AstProbe { expr: &|_| false, node: &node_probe };
+    nodes.iter().for_each(|node| {
+        super::module_lowering::node_any(node, &probe);
+    });
+    names.into_inner()
+}
+
 /// True when the value of a statement list -- its last statement, looking
 /// through a tail `if`/`elif`/`else` or `match` -- is the bare name itself.
 /// Such a block hands the Option on to whatever joins it (`if x.?: x else:
@@ -768,8 +855,15 @@ impl Lowerer {
         let guarded_depth = ctx.presence_guarded.len();
         for (index, node) in block.statements.iter().enumerate() {
             stmts.extend(self.lower_node(node, ctx)?);
-            if let Some(subject) = diverging_absence_guard_subject(node).and_then(|name| ctx.lookup(name)) {
-                ctx.presence_guarded.push(subject);
+            let guards = presence_after_if_subjects(node);
+            if !guards.is_empty() {
+                // A name the `if` itself reassigns (in any branch) is not proven.
+                let assigned = assigned_names(std::slice::from_ref(node));
+                for name in guards {
+                    if let Some(subject) = ctx.lookup(name).filter(|_| !assigned.iter().any(|a| a == name)) {
+                        ctx.presence_guarded.push(subject);
+                    }
+                }
             }
             if let Some((stmt, view_idx)) = self.narrow_after_absence_guard(node, &block.statements[index + 1..], ctx) {
                 stmts.push(stmt);
@@ -896,6 +990,45 @@ impl Lowerer {
         Ok(prefix)
     }
 
+    /// Lower `block` with `guards` (already-resolved locals) recorded in
+    /// `presence_guarded` only -- no payload rebinding, so the concrete
+    /// struct/enum narrowing and `E-OPTION-UNGUARDED-ASSIGN` are unchanged.
+    fn lower_presence_only_block(
+        &mut self,
+        block: &ast::Block,
+        guards: &[usize],
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<Vec<HirStmt>> {
+        let guarded_depth = ctx.presence_guarded.len();
+        ctx.presence_guarded.extend_from_slice(guards);
+        let stmts = self.lower_block(block, ctx);
+        ctx.presence_guarded.truncate(guarded_depth);
+        stmts
+    }
+
+    fn resolve_guard_names(names: &[&str], ctx: &FunctionContext) -> Vec<usize> {
+        names.iter().filter_map(|name| ctx.lookup(name)).collect()
+    }
+
+    /// An assignment to `name` ends every presence guard on its local. The
+    /// entry is overwritten, not removed, so the enclosing regions' truncate
+    /// depths stay valid; the invalidation outlives the assigning block.
+    fn clear_presence_guard(name: &str, ctx: &mut FunctionContext) {
+        if let Some(idx) = ctx.lookup(name) {
+            for entry in ctx.presence_guarded.iter_mut().filter(|entry| **entry == idx) {
+                *entry = usize::MAX;
+            }
+        }
+    }
+
+    /// A loop body runs again after its own later statements, so a name it
+    /// assigns anywhere is not proven present by a guard from before the loop.
+    fn clear_presence_guards_assigned_in(body: &ast::Block, ctx: &mut FunctionContext) {
+        for name in assigned_names(&body.statements) {
+            Self::clear_presence_guard(&name, ctx);
+        }
+    }
+
     /// Reject `slot = opt` where `opt` is an unnarrowed immutable `T?` local
     /// (`T` is a struct, non-Option enum, or trait) and `slot` is a non-optional
     /// struct, non-Option enum, or trait slot. Mirrors
@@ -980,8 +1113,10 @@ impl Lowerer {
     /// `validate_declared_return_type` never sees the optional-into-payload
     /// conversion that it rejects for a concrete `-> i64`. An optional is
     /// used as its payload only when explicitly unwrapped (`.unwrap()`,
-    /// `?? d`, `if val`/`match`) or presence-guarded (`if x.?:`, or after a
-    /// diverging `if x.is_none(): return ..`). Owner rule 2026-12-12.
+    /// `?? d`, `if val`/`match`) or presence-guarded (`if x.?:`, `elif x.?:`,
+    /// `while x.?:`, or after a diverging `if x.is_none(): return ..`/`panic(..)`)
+    /// and not reassigned since. Field places (`self.v`) are never guarded: a
+    /// method call between guard and use can reset the field. Owner rule 2026-12-12.
     pub(super) fn reject_generic_option_return(&self, value: &HirExpr, ctx: &FunctionContext) -> LowerResult<()> {
         if self.fn_generic_return_tails.is_none() || ctx.unsafe_depth != 0 || !self.is_option_type(value.ty) {
             return Ok(());
@@ -1020,9 +1155,12 @@ impl Lowerer {
         &mut self,
         branches: &[(Option<Pattern>, Expr, ast::Block)],
         mut else_block: Option<Vec<HirStmt>>,
+        branch_guards: &[Vec<&str>],
         ctx: &mut FunctionContext,
     ) -> LowerResult<Option<Vec<HirStmt>>> {
-        for (pattern, condition, body) in branches.iter().rev() {
+        for (index, (pattern, condition, body)) in branches.iter().enumerate().rev() {
+            // Resolved before the branch's own bindings can shadow a name.
+            let guards = Self::resolve_guard_names(branch_guards.get(index).map_or(&[][..], |g| &g[..]), ctx);
             if let Some(pattern) = pattern {
                 // `elif val v = expr.?:` has the same ExistsCheck-unwrap
                 // requirement as the main `if val v = expr.?:` path above (S70
@@ -1059,7 +1197,7 @@ impl Lowerer {
                 }
                 self.propagate_pattern_binding_type_name_hint(condition_expr, &bindings, ctx);
                 let mut then_block = self.build_if_let_binding_stmts(pattern, subject_idx, subject_ty, &bindings, ctx);
-                then_block.extend(self.lower_block(body, ctx)?);
+                then_block.extend(self.lower_presence_only_block(body, &guards, ctx)?);
                 for (name, previous) in previous_bindings {
                     ctx.restore_name_binding(&name, previous);
                 }
@@ -1076,7 +1214,7 @@ impl Lowerer {
                 ]);
             } else {
                 let condition = self.lower_condition(condition, ctx)?;
-                let then_block = self.lower_block(body, ctx)?;
+                let then_block = self.lower_presence_only_block(body, &guards, ctx)?;
                 else_block = Some(vec![HirStmt::If {
                     condition,
                     then_block,
@@ -1482,6 +1620,7 @@ impl Lowerer {
                 // write. Checking afterwards would inspect the already-created
                 // local and see nothing wrong.
                 if let ast::ast::Expr::Identifier(name) = assign_target {
+                    Self::clear_presence_guard(name, ctx);
                     self.check_implicit_self_field_assignment(name, ctx)?;
 
                     // Implicit local declaration: a PLAIN `n = 5` whose target is a
@@ -1940,7 +2079,8 @@ impl Lowerer {
                     // (`elif_branches` is `(Option<Pattern>, Expr, Block)`), so the
                     // enclosing `if` statement is the finest location available.
                     self.current_pattern_span = Some((if_stmt.span.line, if_stmt.span.column));
-                    let else_block = self.lower_elif_chain(&if_stmt.elif_branches, else_block, ctx)?;
+                    let (elif_guards, _) = elif_chain_guards(None, &if_stmt.elif_branches);
+                    let else_block = self.lower_elif_chain(&if_stmt.elif_branches, else_block, &elif_guards, ctx)?;
 
                     let mut result = vec![store_stmt];
                     result.push(HirStmt::If {
@@ -1957,13 +2097,17 @@ impl Lowerer {
                     collect_presence_guard_subjects(&if_stmt.condition, &mut then_guards);
                     let then_block = self.lower_guarded_block(&if_stmt.then_block, &then_guards, ctx)?;
 
+                    let (elif_guards, chain_else_guards) =
+                        elif_chain_guards(Some(&if_stmt.condition), &if_stmt.elif_branches);
                     let else_block = if let Some(eb) = &if_stmt.else_block {
-                        let else_guards: Vec<&str> = if if_stmt.elif_branches.is_empty() {
-                            absence_guard_subject_expr(&if_stmt.condition).into_iter().collect()
+                        if if_stmt.elif_branches.is_empty() {
+                            let else_guards: Vec<&str> = absence_guard_subject_expr(&if_stmt.condition).into_iter().collect();
+                            Some(self.lower_guarded_block(eb, &else_guards, ctx)?)
                         } else {
-                            Vec::new()
-                        };
-                        Some(self.lower_guarded_block(eb, &else_guards, ctx)?)
+                            // Generic E1003 path only: no payload rebinding after an `elif`.
+                            let guards = Self::resolve_guard_names(&chain_else_guards, ctx);
+                            Some(self.lower_presence_only_block(eb, &guards, ctx)?)
+                        }
                     } else {
                         None
                     };
@@ -1972,7 +2116,7 @@ impl Lowerer {
                     // (`elif_branches` is `(Option<Pattern>, Expr, Block)`), so the
                     // enclosing `if` statement is the finest location available.
                     self.current_pattern_span = Some((if_stmt.span.line, if_stmt.span.column));
-                    let else_block = self.lower_elif_chain(&if_stmt.elif_branches, else_block, ctx)?;
+                    let else_block = self.lower_elif_chain(&if_stmt.elif_branches, else_block, &elif_guards, ctx)?;
 
                     Ok(vec![HirStmt::If {
                         condition,
@@ -1984,6 +2128,7 @@ impl Lowerer {
             }
 
             Node::While(while_stmt) => {
+                Self::clear_presence_guards_assigned_in(&while_stmt.body, ctx);
                 if let Some(pattern) = &while_stmt.let_pattern {
                     // `while val Some(w) = expr:` / `while var Ok(v) = expr:`
                     //
@@ -2085,7 +2230,12 @@ impl Lowerer {
                 }
 
                 let condition = self.lower_condition(&while_stmt.condition, ctx)?;
-                let body = self.lower_block(&while_stmt.body, ctx)?;
+                // The condition is re-tested before every iteration, so its
+                // presence subjects are guarded in the body (up to an assignment).
+                let mut while_guards = Vec::new();
+                collect_presence_guard_subjects(&while_stmt.condition, &mut while_guards);
+                let while_guards = Self::resolve_guard_names(&while_guards, ctx);
+                let body = self.lower_presence_only_block(&while_stmt.body, &while_guards, ctx)?;
                 let invariants = self.lower_contract_clauses(&while_stmt.invariants, ctx)?;
                 Ok(vec![HirStmt::While {
                     condition,
@@ -2097,6 +2247,7 @@ impl Lowerer {
             }
 
             Node::For(for_stmt) => {
+                Self::clear_presence_guards_assigned_in(&for_stmt.body, ctx);
                 let iterable = self.lower_expr(&for_stmt.iterable, ctx)?;
 
                 // Infer the element type from the iterable type
@@ -2215,6 +2366,7 @@ impl Lowerer {
             }
 
             Node::Loop(loop_stmt) => {
+                Self::clear_presence_guards_assigned_in(&loop_stmt.body, ctx);
                 let body = self.lower_block(&loop_stmt.body, ctx)?;
                 Ok(vec![HirStmt::Loop {
                     body,
