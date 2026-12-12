@@ -1,0 +1,53 @@
+# Generalization spec for interpreter_dict_int_keys_rejected_2026-12-12:
+# dict keys are typed in the pure-Simple interpreter backend; int keys
+# round-trip as ints and never collide with their text spelling.
+#
+# @cover src/compiler/00.common/runtime_value_v1.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn tk_run(src: text) -> text:
+    val module = parse_full_frontend(src, "tk_main.spl", "tk_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("tk_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.String(s))): "string:" + s
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "interpreter typed dict keys":
+    it "keys() yields ints for an int-keyed dict":
+        val src = "fn main() -> i64:\n    var d: Dict<i64, i64> = {}\n    d[3] = 1\n    d[4] = 1\n    var s = 0\n    for k in d.keys():\n        s = s + k\n    s\n"
+        expect(tk_run(src)).to_equal("int:7")
+
+    it "int 0 and text \"0\" are distinct keys":
+        val src = "fn main() -> text:\n    var d = {0: \"int\", \"0\": \"text\"}\n    d[0] + \"/\" + d[\"0\"] + \"/\" + d.len().to_text()\n"
+        expect(tk_run(src)).to_equal("string:int/text/2")
+
+    it "remove drops only the int key":
+        val src = "fn main() -> i64:\n    var d = {1: 10, \"1\": 20}\n    d.remove(1)\n    if d.has(1):\n        return -1\n    d.len() * 100 + d[\"1\"]\n"
+        expect(tk_run(src)).to_equal("int:120")
+
+    it "for k in d iterates int keys":
+        val src = "fn main() -> i64:\n    val d = {5: 1, 6: 1}\n    var s = 0\n    for k in d:\n        s = s + k\n    s\n"
+        expect(tk_run(src)).to_equal("int:11")
+
+    it "compound assign on an int key":
+        val src = "fn main() -> i64:\n    var d = {1: 5}\n    d[1] += 2\n    d[1]\n"
+        expect(tk_run(src)).to_equal("int:7")
+
+    it "get and items keep int keys":
+        val src = "fn main() -> i64:\n    val d = {9: 4}\n    var s = d.get(9, 0)\n    for it in d.items():\n        s = s + it[0]\n    s\n"
+        expect(tk_run(src)).to_equal("int:13")
+
+    it "text keys starting with a tab round-trip":
+        val src = "fn main() -> text:\n    var d: Dict<text, i64> = {}\n    d[\"\\ti1\"] = 1\n    var out = \"\"\n    for k in d.keys():\n        out = out + k\n    out.len().to_text()\n"
+        expect(tk_run(src)).to_equal("string:3")
