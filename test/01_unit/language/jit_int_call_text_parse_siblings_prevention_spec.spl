@@ -1,0 +1,78 @@
+# bug: doc/08_tracking/bug/db/int_builtin_text_single_char_returns_char_code_jit_2026_11_07.sdn
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/calls.rs
+# @cover src/compiler_rust/runtime/src/value/collections.rs
+"""
+## Purpose and audience
+Prevention spec (JIT lane) for the seed bug where the call form `int(text)`
+was lowered like the `x as T` cast, whose text rule is the single-character
+code point, so `int("6")` was 54 and `int("-")` was 45. The reproducer
+`jit_int_call_single_char_text_parse_spec` pins single-digit literals; this
+spec probes the sibling shapes: multi-character numerals, explicit `-`/`+`
+signs, surrounding whitespace, non-numeric single characters, lone signs,
+sized conversions, and the same inputs routed through a `text` function
+parameter so the runtime parse path (not a folded literal) is exercised.
+
+Non-numeric text parsing to 0 follows
+`src/compiler_rust/compiler/tests/conversion_call_text_parse_jit.rs`; the
+`+` and whitespace results are pinned by JIT/interpreter lane agreement.
+Each example writes a fixture and runs it through the seed binary
+(`SIMPLE_BINARY`, else `bin/simple`) with `SIMPLE_EXECUTION_MODE=jit
+SIMPLE_JIT_STRICT=1`, so a silent interpreter fallback is a hard error.
+Audience: seed HIR lowering / runtime owners.
+"""
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{process_run, file_write, dir_create_all, env_get}
+
+fn _ic_dir() -> text:
+    val tmp = env_get("TMPDIR")
+    val root = if tmp != "": tmp else: "/tmp"
+    val dir = root + "/simple-spec-jit-int-text-siblings"
+    dir_create_all(dir)
+    dir
+
+fn _ic_run(name: text, source: text) -> (text, i64):
+    val path = _ic_dir() + "/" + name + ".spl"
+    expect(file_write(path, source)).to_equal(true)
+    val configured = env_get("SIMPLE_BINARY")
+    val bin = if configured == "": "bin/simple" else: configured
+    val (out, _err, code) = process_run("sh", ["-c", "SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 SIMPLE_RUST_SEED_WARNING=0 SIMPLE_TIMEOUT_SECONDS=0 '{bin}' run '{path}' 2>&1"])
+    (out.trim(), code)
+
+describe "int(text) call form sibling inputs under the seed JIT (prevention)":
+    it "parses multi-character and signed numerals to their integer values":
+        # @req REQ-SSPEC-COMPILER
+        step("Run int() over \"123\", \"-5\", \"+7\", \"007\" literals on the strict JIT lane")
+        val (out, rc) = _ic_run("multi", "fn main():\n    print(\"\{int(\"123\")\}|\{int(\"-5\")\}|\{int(\"+7\")\}|\{int(\"007\")\}\")\n")
+        expect(rc).to_equal(0)
+        expect(out).to_equal("123|-5|7|7")
+
+    it "trims surrounding whitespace before parsing":
+        # @req REQ-SSPEC-COMPILER
+        step("Run int() over \" 8\", \"9 \", \" 42 \" literals on the strict JIT lane")
+        val (out, rc) = _ic_run("ws", "fn main():\n    print(\"\{int(\" 8\")\}|\{int(\"9 \")\}|\{int(\" 42 \")\}\")\n")
+        expect(rc).to_equal(0)
+        expect(out).to_equal("8|9|42")
+
+    it "returns 0 for a non-numeric single character or a lone sign, never its code point":
+        # @req REQ-SSPEC-COMPILER
+        step("Run int() over \"a\", \"x\", \"-\", \"+\", \" \" literals on the strict JIT lane")
+        val (out, rc) = _ic_run("bad", "fn main():\n    print(\"\{int(\"a\")\}|\{int(\"x\")\}|\{int(\"-\")\}|\{int(\"+\")\}|\{int(\" \")\}\")\n")
+        expect(rc).to_equal(0)
+        expect(out).to_equal("0|0|0|0|0")
+
+    it "parses signed text through sized conversion calls":
+        # @req REQ-SSPEC-COMPILER
+        step("Run i64(\"-9\"), i32(\"+3\"), i8(\"-1\") on the strict JIT lane")
+        val (out, rc) = _ic_run("sized", "fn main():\n    print(\"\{i64(\"-9\")\}|\{i32(\"+3\")\}|\{i8(\"-1\")\}\")\n")
+        expect(rc).to_equal(0)
+        expect(out).to_equal("-9|3|-1")
+
+    it "parses runtime text passed through a function parameter":
+        # @req REQ-SSPEC-COMPILER
+        step("Route each input through fn parse(t: text) -> i64: int(t) on the strict JIT lane")
+        val src = "fn parse(t: text) -> i64:\n    int(t)\n\nfn main():\n    val inputs = [\"6\", \"123\", \"-5\", \"+7\", \" 42 \", \"a\", \"-\", \"+\", \"\"]\n    var acc = \"\"\n    for t in inputs:\n        acc = acc + \"\{parse(t)\},\"\n    print(\"param=\{acc\}\")\n"
+        val (out, rc) = _ic_run("param", src)
+        expect(rc).to_equal(0)
+        expect(out).to_equal("param=6,123,-5,7,42,0,0,0,0,")

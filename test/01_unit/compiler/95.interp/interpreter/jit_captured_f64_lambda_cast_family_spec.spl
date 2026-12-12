@@ -1,0 +1,74 @@
+# @jit_spec_entry
+# Bugs:
+# - BUG-CAPTURED-F64-LAMBDA-TO-INT-JIT-CRANELIFT-20261209 (prevention: sibling capture/cast paths)
+"""
+# Captured float conversion family on the Cranelift JIT
+
+## Purpose and audience
+
+Prevention spec for BUG-CAPTURED-F64-LAMBDA-TO-INT-JIT-CRANELIFT-20261209, for
+compiler maintainers touching Cranelift closure-capture loads or float casts.
+The `# @jit_spec_entry` header runs the body on the seed JIT. The fix made
+`compile_load` recover float-typed loads from I64 capture slots (bitcast to
+F64, fdemote for F32); these cases cover the neighbouring paths that share
+that transport: captured f32, positive and small fractional values, `as i32`,
+nested lambdas, two captured floats, and float arithmetic before the cast.
+Every expectation is an absolute value computed by truncation toward zero.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.step
+
+describe "captured float conversion family on the JIT":
+    it "truncates a captured f32 2.75 through to_int to 2":
+        step("capture an f32 and add 4 after to_int")
+        # @req REQ-SSPEC-UNIT
+        val cap32: f32 = 2.75
+        val cl = \z: cap32.to_int() + z
+        expect(cl(4)).to_equal(6)
+
+    it "truncates a captured positive f64 9.99 through as i64 to 9":
+        step("capture a positive fractional f64 and cast to i64")
+        # @req REQ-SSPEC-UNIT
+        val cap = 9.99
+        val cl = \z: (cap as i64) + z
+        expect(cl(0)).to_equal(9)
+
+    it "truncates a captured -0.5 to 0 and -1.0 to -1":
+        step("capture values on either side of zero truncation")
+        # @req REQ-SSPEC-UNIT
+        val half = -0.5
+        val one = -1.0
+        val cl = \z: half.to_int() + z
+        val cl2 = \z: (one as i64) + z
+        expect(cl(10)).to_equal(10)
+        expect(cl2(10)).to_equal(9)
+
+    it "casts a captured negative f64 with as i32 to -8":
+        step("capture -8.7 and cast to i32 inside the lambda")
+        # @req REQ-SSPEC-UNIT
+        val cap = -8.7
+        val cl = \z: ((cap as i32) as i64) + z
+        expect(cl(0)).to_equal(-8)
+
+    it "converts a captured f64 read by a nested lambda to -12":
+        step("capture -12.3 through an outer and an inner lambda")
+        # @req REQ-SSPEC-UNIT
+        val cap = -12.3
+        val outer = \a: (\b: cap.to_int() + a + b)
+        val inner = outer(1)
+        expect(inner(2)).to_equal(-9)
+
+    it "sums two captured f64 values converted separately to 5":
+        step("capture 3.9 and 2.1 and convert each before adding")
+        # @req REQ-SSPEC-UNIT
+        val a = 3.9
+        val b = 2.1
+        val cl = \z: a.to_int() + (b as i64) + z
+        expect(cl(0)).to_equal(5)
+
+    it "converts captured f64 arithmetic -8.7 * 2.0 to -17":
+        step("multiply the captured f64 before to_int")
+        # @req REQ-SSPEC-UNIT
+        val cap = -8.7
+        val cl = \z: (cap * 2.0).to_int() + z
+        expect(cl(0)).to_equal(-17)
