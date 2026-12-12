@@ -19,19 +19,15 @@
 > `.len()`, `expr_dispatch.spl` for `.get()`), not the C runtime — the
 > underlying `rt_dict_len`/`rt_dict_get` runtime entry points were already
 > correct; the bug was in the MIR lowering's receiver-type routing that fed
-> them. **The class-field `d[k]`
-> bracket-read array-value segfault (see Truth table below) remains open** (the `f64` miss gap was fixed in the seed 2026-08-18) —
-> only the two headline defects named in this doc's title are resolved.
+> them. The class-field array read also passed native verification
+> on Linux x86-64 on 2026-12-13.
 
 Two native-codegen defects **used to** make common `Dict` operations silently
 wrong or crash-prone (see the RESOLVED note above — both are now fixed).
 Historically they were **native-only** — the interpreter and the Rust seed
 both behaved correctly, so a seed build or an interpreter-mode test run
 **could not** catch either bug; only a native build/run exercised the broken
-paths. The truth table below still lists the OTHER, still-open native-only
-gap (class-field array bracket-read) for which that caveat still
-applies — treat "seed-build verified" or "interpreter test green" as no
-signal for those remaining rows.
+paths.
 
 Both syntaxes are affected: `Dict<K, V>` **and** the brace shorthand
 `name: {K: V}`. A grep for `Dict<` alone misses roughly a third of the real
@@ -217,24 +213,11 @@ exposure — always also search for `: {`-style dict declarations.
 > `7e83e92ce314` — it was first sighted as `scratchpad/dict_native_report.md` item 15
 > and never filed until now.
 
-> **NEW 2026-08-08 — class-field `d[k]` bracket-read SEGFAULTs for array
-> value types; `contains_key`/`keys().len()` on the same field do not.**
-> Investigated a lane report that `contains_key(self.local_tuple_types,
-> sym.id)` (a `Dict<i64,[HirType]>` **class field**) returned `false`
-> immediately after a same-scope `self.d[k] = v` insert. Minimal
-> `native-build` reproduction with a `class Holder: d: {i64: [i64]}` field:
-> `contains_key(k)` → `true` (correct) and `.keys().len()` → `1` (correct)
-> right after insert. But adding `val readback: [i64] = self.d[k]`
-> immediately after the same insert **SEGFAULTs** (rc 139, no crash when the
-> identical dict is a local/non-field variable — `contains_key` +
-> bracket-read both succeed there). So the documented-safe replacement
-> pattern (`contains_key(k)` then `d[k]`) is only half-safe for a
-> **class-field** dict whose value type is an array: the membership-check
-> half is fine, the index-read half crashes. Interpreter (`bin/simple test`)
-> is correct for all three operations on the same fixture — this is
-> native-codegen only. Spec:
-> `test/01_unit/compiler/dict_class_field_contains_key_after_insert_spec.spl`.
-> Full writeup: `doc/08_tracking/bug/dict_class_field_contains_key_after_insert_2026-08-08.md`.
+> **Class-field array reads, verified 2026-12-13.** A native LLVM build of
+> `test/fixtures/dict_class_field_array/main.spl` passed immediate reads of
+> `self.d[k]`, key membership, replacement and retention of another key.
+> The historical crash and reproduction are documented in
+> `doc/08_tracking/bug/dict_class_field_contains_key_after_insert_2026-08-08.md`.
 > The original lane's `contains_key` failure was NOT reproduced by this
 > investigation and remains unexplained — see that doc for what was ruled
 > out.

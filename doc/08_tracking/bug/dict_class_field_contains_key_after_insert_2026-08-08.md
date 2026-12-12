@@ -1,6 +1,13 @@
 # Dict class-field contains_key/bracket-read after insert — 2026-08-08
 
-Status: OPEN (P1)
+Status: FIXED on Linux x86-64 native LLVM, verified 2026-12-13 (P1).
+
+The exact reproduction below printed `bracket read len: 2` and exited 0
+with the admitted Stage 2 compiler. The stronger native fixture in
+`test/fixtures/dict_class_field_array/main.spl` also passed element, membership,
+replacement and independent-key checks. The original fixing commit is unknown.
+
+## Historical investigation
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 
 ## Origin
