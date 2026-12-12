@@ -1,0 +1,43 @@
+"""
+## Purpose and audience
+Purpose: Reproducer for bug macos_bootstrap_capsule_duplicate_native_all_exports_2026_10_12.
+ld64.lld rejected seven duplicate exports (rt_simple_abi_version[_deferred], rt_file_sync,
+rt_file_create_excl, rt_mem_snapshot_open/record/close) because the bootstrap mutex core-C
+capsule re-exported names the selected native-all archive already defines. The fix inspects
+the exact selected native-all archive and keeps its exports authoritative.
+This is a source contract: native macOS Stage 2 link acceptance remains the real criterion.
+Audience: Bootstrap engineers maintaining the seed native link.
+"""
+# @cover src/compiler_rust/compiler/src/pipeline/native_project/tools.rs
+# @cover src/compiler_rust/compiler/src/pipeline/native_project/linker.rs
+
+use std.spec.*
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn read_source_text(path: text) -> text:
+    match rt_file_read_text(path):
+        case Some(content): content
+        case None: ""
+
+describe "bootstrap capsule vs native-all duplicate exports (macOS)":
+    it "passes the exact selected native-all archive to the capsule builder":
+        step("linker.rs hands the selected native-all authority to the capsule")
+        val linker = read_source_text("src/compiler_rust/compiler/src/pipeline/native_project/linker.rs")
+        expect(linker).to_contain("build_bootstrap_mutex_runtime_capsule_archive(")
+        expect(linker).to_contain("Some(&selected_runtime.as_ref().expect(\"selected native-all authority\").0)")
+
+    it "splits requested exports against native-all ownership and fails closed on inspection errors":
+        step("tools.rs reads native-all globals with ? and routes them through the ownership split")
+        val tools = read_source_text("src/compiler_rust/compiler/src/pipeline/native_project/tools.rs")
+        expect(tools).to_contain("native_all_archive: Option<&Path>,")
+        expect(tools).to_contain("let (defined, _) = archive_global_symbols(native_all)?;")
+        expect(tools).to_contain("(requested, native_all_owned) = bootstrap_capsule_symbol_ownership(&requested, &defined)?;")
+        expect(tools).to_contain("bootstrap core-C supplement and native-all authority must differ")
+
+    it "keeps the seven overlapping exports native-owned in the pinned Rust test":
+        step("the mixed-ownership regression test names all seven original duplicates")
+        val tools = read_source_text("src/compiler_rust/compiler/src/pipeline/native_project/tools.rs")
+        expect(tools).to_contain("fn mixed_native_all_keeps_its_abi_file_and_snapshot_exports()")
+        expect(tools).to_contain("let owned = [\"rt_simple_abi_version\", \"rt_simple_abi_version_deferred\", \"rt_file_sync\",")
+        expect(tools).to_contain("\"rt_file_create_excl\", \"rt_mem_snapshot_open\", \"rt_mem_snapshot_record\", \"rt_mem_snapshot_close\",")

@@ -1,0 +1,40 @@
+"""
+## Purpose and audience
+Purpose: Source contract for seed fix 2c89727c11c (`emit_aggregate_block_copy`), the
+root cause shared by
+doc/08_tracking/bug/stage3_selfhost_zerokind_compile_specialized_template_release_macos_2026-09-05.md
+and doc/08_tracking/bug/self_hosted_symbol_table_hirtype_garbage_at_rest_2026-08-31.md.
+Before the fix a nil `Optional<aggregate>` (raw 3, not TAG_HEAP) was copied into a
+fresh all-zero heap block and returned as non-nil, which Stage 2/3 read back as an
+`HirType` with kind raw 0 / disc=-1 (E-MIR-TYPE-ZeroKind). The fix returns the
+source unchanged unless it is a live tagged heap handle, for the block as a whole
+and per deep field word. This spec goes red if either select regresses.
+Native acceptance (aarch64-apple-darwin Stage 3 with 0 E-MIR-TYPE-ZeroKind, and a
+Stage-2 N>=10 tag probe with 0 disc=-1 raises) remains the real criterion.
+Audience: seed codegen and bootstrap engineers.
+"""
+# @cover src/compiler_rust/compiler/src/codegen/llvm/functions/objects.rs
+
+use std.spec.*
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn read_source_text(path: text) -> text:
+    match rt_file_read_text(path):
+        case Some(content): content
+        case None: ""
+
+val OBJECTS = "src/compiler_rust/compiler/src/codegen/llvm/functions/objects.rs"
+
+describe "emit_aggregate_block_copy never turns nil into a zeroed aggregate":
+    it "returns the original source when it is not a live heap handle":
+        step("Verify the whole-block result selects src_tagged for invalid sources")
+        val src = read_source_text(OBJECTS)
+        expect(src).to_contain("fn emit_aggregate_block_copy")
+        expect(src).to_contain(".build_select(src_is_valid, tagged, src_tagged, \"aggcopy_result\")")
+
+    it "keeps nil and non-handle deep field words unchanged":
+        step("Verify the per-field deep copy only replaces tagged non-null handles")
+        val src = read_source_text(OBJECTS)
+        expect(src).to_contain(".build_and(is_tagged, nonnull, \"aggcopy_deep_ishandle\")")
+        expect(src).to_contain(".build_select(is_handle, inner, word, \"aggcopy_deep_result\")")
