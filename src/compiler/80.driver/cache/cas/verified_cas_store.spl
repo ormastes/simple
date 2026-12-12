@@ -214,6 +214,17 @@ pub fn verified_cas_get_v1(
     val object = cache_host_open_cas_leaf_v1(address.shard2, digest.substring(4, 64))
     if not cache_host_object_valid_v1(object):
         _cas_close_address(address)
+        # The host leaf open is O_NOFOLLOW and reports a refused symlink the
+        # same as an absent name. Classify with the no-follow beneath walk
+        # (bound 0, never reads a target): a substituted leaf is a rejection,
+        # not a cache miss.
+        val leaf_path = "cas/{kind}/{digest.substring(0, 2)}/{digest.substring(2, 4)}/{digest.substring(4, 64)}"
+        match read_only_file_view_read_beneath_bounded_v1(root, leaf_path, 0):
+            case Err(reason):
+                if reason == "file_view_symlink_or_non_regular":
+                    return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
+                        RetryClassV1.Never, "cas-object-not-regular-or-oversized"))
+            case Ok(_): ()
         return Ok(VerifiedCasLookupV1(present: false, kind: kind,
             digest: digest, canonical_envelope: []))
     val encoded_size = cache_host_size_v1(object, max_envelope_bytes * 2)
