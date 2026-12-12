@@ -409,8 +409,20 @@ impl Lowerer {
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
         self.check_unit_binary(op, left, right, ctx)?;
-        let left_hir = Box::new(self.lower_expr(left, ctx)?);
-        let right_hir = Box::new(self.lower_expr(right, ctx)?);
+        let mut left_hir = self.lower_expr(left, ctx)?;
+        let mut right_hir = self.lower_expr(right, ctx)?;
+        // Compare a guarded sequence to a bare sequence by value. Comparisons
+        // with nil and other Option values must still check the original tags.
+        if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq | ast::BinOp::Add) {
+            if matches!(self.module.types.get(right_hir.ty), Some(HirType::String | HirType::Array { .. })) {
+                left_hir = self.guarded_sequence_read(left_hir, ctx);
+            }
+            if matches!(self.module.types.get(left_hir.ty), Some(HirType::String | HirType::Array { .. })) {
+                right_hir = self.guarded_sequence_read(right_hir, ctx);
+            }
+        }
+        let left_hir = Box::new(left_hir);
+        let right_hir = Box::new(right_hir);
         let (left_hir, right_hir) = if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq) {
             if let Some(target) = self.indexed_float_element(&left_hir) {
                 (left_hir, Box::new(super::numeric_array::float_lookup_needle(*right_hir, target, ctx)))

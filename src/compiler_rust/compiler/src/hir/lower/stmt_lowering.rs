@@ -280,6 +280,15 @@ pub(super) fn collect_tail_value_exprs(stmts: &[Node], out: &mut std::collection
     }
 }
 
+pub(super) fn keeps_option_receiver(method: &str) -> bool {
+    matches!(
+        method,
+        "is_some" | "is_none" | "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default"
+            | "map" | "and_then" | "or_else" | "or" | "ok_or" | "filter" | "flat_map" | "flatten" | "take" | "replace"
+            | "is_ok" | "is_err" | "unwrap_err" | "get_or_insert"
+    )
+}
+
 /// True when any later statement still uses `name` -- or a bare alias of it
 /// (`val a = name`, transitively), which inherits the narrowed type -- as an
 /// Option or assigns it, so narrowing to the payload would change that
@@ -315,15 +324,7 @@ fn tail_keeps_optional_view(name: &str, tail: &[Node], slotted: &std::collection
     let names = names.into_inner();
     let is_name = |expr: &Expr| matches!(expr, Expr::Identifier(n) if names.iter().any(|known| known == n));
     let expr_probe = |expr: &Expr| match expr {
-        Expr::MethodCall { receiver, method, .. } => {
-            is_name(receiver)
-                && matches!(
-                    method.as_str(),
-                    "is_some" | "is_none" | "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default"
-                        | "map" | "and_then" | "or_else" | "or" | "ok_or" | "filter" | "flat_map" | "take" | "replace"
-                        | "is_ok" | "is_err" | "unwrap_err" | "get_or_insert"
-                )
-        }
+        Expr::MethodCall { receiver, method, .. } => is_name(receiver) && keeps_option_receiver(method),
         Expr::OptionalMethodCall { receiver, .. } => is_name(receiver),
         Expr::ExistsCheck(inner) | Expr::Try(inner) | Expr::ForceUnwrap(inner) => is_name(inner),
         Expr::OptionalChain { expr, .. }

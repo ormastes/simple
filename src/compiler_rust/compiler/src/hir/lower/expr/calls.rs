@@ -1534,7 +1534,10 @@ impl Lowerer {
         };
         // A presence-narrowed name passed positionally takes the form its
         // parameter declares: the Option for `T?`, the payload for `T`.
-        let mut args_hir = if args_hir.iter().any(|a| matches!(a.kind, HirExprKind::Local(i) if ctx.narrowed_view_payloads.contains_key(&i)))
+        let mut args_hir = if args_hir.iter().any(|a| {
+            matches!(a.kind, HirExprKind::Local(i) if ctx.narrowed_view_payloads.contains_key(&i))
+                || self.guarded_sequence_inner(a, ctx).is_some()
+        })
             && args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
         {
             let callee_ty = self.global_fn_value_type(&func_hir).unwrap_or(func_hir.ty);
@@ -1750,6 +1753,16 @@ impl Lowerer {
                 Expr::Identifier(n) => n.as_str(),
                 _ => "?",
             };
+            // Only now do named arguments have the same order as the slots.
+            if !ctx.presence_guarded.is_empty() && args.iter().any(|a| a.name.is_some()) {
+                for (arg, slot) in args_hir.iter_mut().zip(&slot_types) {
+                    if let Some(ty) = slot {
+                        if self.guarded_sequence_inner(arg, ctx).is_some() {
+                            *arg = self.narrowed_value_for_slot(arg.clone(), *ty, ctx);
+                        }
+                    }
+                }
+            }
             for (i, (arg, pty)) in args_hir.iter().zip(slot_types.iter()).enumerate() {
                 if let Some(pty) = pty {
                     self.reject_callable_for_enum_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
