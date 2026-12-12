@@ -50,3 +50,15 @@ The copy is also kept when the loop variable or one of its field chains is the r
 Still open:
 - Passing `v` to a function that mutates its parameter's fields is not detected. That aliasing existed before `87396e4` too.
 - `neg_plain_for_collection_mutated` now reads the mutated element, which is the pre-`87396e4` aliasing.
+
+## Second SEGV: MIR file workers (2026-12-12)
+
+The release-tip matrix at `9fe8153` passed the Stage 2 sanity smoke, but every MIR file-worker crashed (rc -139) in the CLI and test-runner builds. The crash site was `hir_function_keeps_body_in_module_v1` under `hir_module_interface_only_v1`, inside `for key in module.functions.keys()`. There `key: SymbolId` (a value struct) is used as `functions[key] = ...`.
+
+`stmts_assign_local` counted any mention of `key` in an assignment target as a write, so `key` got the shallow, released copy while the dict stored it.
+
+The write test is now `stmts_write_through_local`: only a target rooted at the loop variable counts (`v = `, `v.x = `, `v.a[i] = `).
+
+Method receivers count only when the receiver is the variable itself or a value-struct field chain (`v.inner.bump()`). An array/text/dict field (`v.items.len()`) does not count, because the shallow copy would share it anyway.
+
+New fixtures: `pos_plain_for_index_key_write` and `pos_plain_for_array_field_method`.

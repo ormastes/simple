@@ -33,6 +33,10 @@ struct Memo:
     me bump():
         self.x = self.x + 1
 
+struct Bag:
+    items: [i64]
+    tag: i64
+
 class Boxed:
     x: i64
 
@@ -82,6 +86,18 @@ fn pos_index_let_read_only(arr: [Memo]) -> i64:
         val v = arr[i]
         sum = sum + v.x
     sum
+
+fn pos_plain_for_index_key_write(arr: [Memo]) -> i64:
+    var out = [0, 0, 0]
+    for v in arr:
+        out[v.x] = v.y
+    out[0]
+
+fn pos_plain_for_array_field_method(bags: [Bag]) -> i64:
+    var n = 0
+    for b in bags:
+        n = n + b.items.len()
+    n
 
 fn neg_plain_for_field_write() -> i64:
     var arr = [Memo(x: 1, y: 2, inner: Inner(v: 0))]
@@ -201,6 +217,8 @@ fn read_only_non_escaping_struct_loop_bindings_elide_per_iteration_copy() {
         "pos_dict_pairs_read_only",
         "pos_index_let_read_only",
         "class_element_never_copies",
+        "pos_plain_for_index_key_write",
+        "pos_plain_for_array_field_method",
     ] {
         assert_eq!(aggregate_copies_in(name), 0, "{name} must not emit AggregateCopy");
     }

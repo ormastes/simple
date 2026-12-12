@@ -5484,29 +5484,80 @@ fn expr_assigns_local(e: &HirExpr, p: usize) -> bool {
     }
 }
 
-/// True when any statement in `stmts` calls a method on local `p` or one of
-/// its field chains (`v.bump()`, `v.inner.bump()`). The seed has no
-/// `me`/read-only marker on a method at MIR time, so every such call counts as
-/// a possible write through the receiver.
-pub(super) fn stmts_call_method_on_local(stmts: &[HirStmt], p: usize) -> bool {
+/// True when any statement in `stmts` writes through the local `p`: an
+/// assignment whose target is rooted at `p` (`v = ...`, `v.x = ...`,
+/// `v.a[i] = ...`, compound forms desugar to these). A mere mention of `p`
+/// inside another place's target, such as `m[v] = x` using `v` as a key, does
+/// not write `p`.
+pub(super) fn stmts_write_through_local(stmts: &[HirStmt], p: usize) -> bool {
     stmts.iter().any(|stmt| {
+        if let HirStmt::Assign { target, .. } = stmt {
+            if write_root_local(target) == Some(p) {
+                return true;
+            }
+        }
         child_stmt_lists(stmt)
             .into_iter()
-            .any(|list| stmts_call_method_on_local(list, p))
-            || stmt_direct_exprs(stmt).into_iter().any(|e| expr_calls_method_on_local(e, p))
+            .any(|list| stmts_write_through_local(list, p))
+            || stmt_direct_exprs(stmt).into_iter().any(|e| expr_writes_through_local(e, p))
     })
 }
 
-fn expr_calls_method_on_local(e: &HirExpr, p: usize) -> bool {
+fn expr_writes_through_local(e: &HirExpr, p: usize) -> bool {
     match &e.kind {
-        HirExprKind::MethodCall { receiver, .. } if field_chain_root(receiver) == Some(p) => true,
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-            stmts_call_method_on_local(stmts, p)
+            stmts_write_through_local(stmts, p)
         }
         _ => {
             let mut children = Vec::new();
             expr_children(e, &mut children);
-            children.into_iter().any(|c| expr_calls_method_on_local(c, p))
+            children.into_iter().any(|c| expr_writes_through_local(c, p))
+        }
+    }
+}
+
+fn write_root_local(e: &HirExpr) -> Option<usize> {
+    match &e.kind {
+        HirExprKind::Local(idx) => Some(*idx),
+        HirExprKind::FieldAccess { receiver, .. } | HirExprKind::Index { receiver, .. } => write_root_local(receiver),
+        _ => None,
+    }
+}
+
+/// True when any statement in `stmts` calls a method on local `p` itself or on
+/// a field chain of it whose type `is_value_struct` (`v.bump()`,
+/// `v.inner.bump()`). The seed has no `me`/read-only marker on a method at MIR
+/// time, so every such call counts as a possible write through the receiver.
+/// A call on an array/text/dict field (`v.items.len()`) does not count: the
+/// shallow per-iteration copy would share that field anyway.
+pub(super) fn stmts_call_method_on_local(stmts: &[HirStmt], p: usize, is_value_struct: &dyn Fn(TypeId) -> bool) -> bool {
+    stmts.iter().any(|stmt| {
+        child_stmt_lists(stmt)
+            .into_iter()
+            .any(|list| stmts_call_method_on_local(list, p, is_value_struct))
+            || stmt_direct_exprs(stmt)
+                .into_iter()
+                .any(|e| expr_calls_method_on_local(e, p, is_value_struct))
+    })
+}
+
+fn expr_calls_method_on_local(e: &HirExpr, p: usize, is_value_struct: &dyn Fn(TypeId) -> bool) -> bool {
+    match &e.kind {
+        HirExprKind::MethodCall { receiver, .. }
+            if matches!(receiver.kind, HirExprKind::Local(i) if i == p)
+                || (field_chain_root(receiver) == Some(p) && is_value_struct(receiver.ty)) =>
+        {
+            true
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts_call_method_on_local(stmts, p, is_value_struct)
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children
+                .into_iter()
+                .any(|c| expr_calls_method_on_local(c, p, is_value_struct))
         }
     }
 }
