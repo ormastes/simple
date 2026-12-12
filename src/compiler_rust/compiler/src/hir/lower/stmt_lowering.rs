@@ -152,6 +152,32 @@ pub(super) fn collect_tail_value_names(stmts: &[Node], out: &mut std::collection
     }
 }
 
+/// Collects the addresses of every expression statement that is the value of
+/// `stmts`, through a tail `if`/`elif`/`else` or `match`. See
+/// `Lowerer::fn_generic_return_tails`.
+pub(super) fn collect_tail_value_exprs(stmts: &[Node], out: &mut std::collections::HashSet<usize>) {
+    match stmts.last() {
+        Some(node @ Node::Expression(_)) => {
+            out.insert(node as *const Node as usize);
+        }
+        Some(Node::If(stmt)) => {
+            collect_tail_value_exprs(&stmt.then_block.statements, out);
+            for (_, _, block) in &stmt.elif_branches {
+                collect_tail_value_exprs(&block.statements, out);
+            }
+            if let Some(block) = &stmt.else_block {
+                collect_tail_value_exprs(&block.statements, out);
+            }
+        }
+        Some(Node::Match(stmt)) => {
+            for arm in &stmt.arms {
+                collect_tail_value_exprs(&arm.body.statements, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// True when any later statement still uses `name` -- or a bare alias of it
 /// (`val a = name`, transitively), which inherits the narrowed type -- as an
 /// Option or assigns it, so narrowing to the payload would change that
@@ -739,8 +765,12 @@ impl Lowerer {
         // `(position, view slot)` of each narrowing done after an absence
         // guard: its view `let` goes there once the tail is known to use it.
         let mut views = Vec::new();
+        let guarded_depth = ctx.presence_guarded.len();
         for (index, node) in block.statements.iter().enumerate() {
             stmts.extend(self.lower_node(node, ctx)?);
+            if let Some(subject) = diverging_absence_guard_subject(node).and_then(|name| ctx.lookup(name)) {
+                ctx.presence_guarded.push(subject);
+            }
             if let Some((stmt, view_idx)) = self.narrow_after_absence_guard(node, &block.statements[index + 1..], ctx) {
                 stmts.push(stmt);
                 views.push((stmts.len(), view_idx));
@@ -752,6 +782,7 @@ impl Lowerer {
             }
         }
 
+        ctx.presence_guarded.truncate(guarded_depth);
         // Exit block scope
         self.lifetime_context.exit_scope();
         ctx.local_map = saved_local_map;
@@ -841,15 +872,21 @@ impl Lowerer {
             return self.lower_block(block, ctx);
         }
         let saved_local_map = ctx.local_map.clone();
+        let guarded_depth = ctx.presence_guarded.len();
         let mut prefix = Vec::new();
         let mut views = Vec::new();
         for &name in guard_names {
+            if let Some(subject) = ctx.lookup(name) {
+                ctx.presence_guarded.push(subject);
+            }
             if let Some((stmt, view_idx)) = self.narrow_optional_local(name, &block.statements, ctx) {
                 prefix.push(stmt);
                 views.push(view_idx);
             }
         }
-        let mut stmts = self.lower_block(block, ctx)?;
+        let stmts = self.lower_block(block, ctx);
+        ctx.presence_guarded.truncate(guarded_depth);
+        let mut stmts = stmts?;
         ctx.local_map = saved_local_map;
         prefix.extend(views.into_iter().filter_map(|view_idx| Self::narrowed_view_let(view_idx, ctx)));
         if prefix.is_empty() {
@@ -935,6 +972,30 @@ impl Lowerer {
             "{} E-OPTION-UNGUARDED-ASSIGN: optional value of type `{val_name}` assigned to the non-optional type `{target_name}` without a presence guard; check `!= nil` / `.is_none()` first or call `.unwrap()` ({}, line {line})",
             super::error::LOWERING_TYPE_ERROR_TAG,
             self.body_diagnostic_file(),
+        )))
+    }
+
+    /// A `T?` returned from a function declared `-> T`, `T` a generic
+    /// parameter. `T` erases to `any`, which every type is compatible with, so
+    /// `validate_declared_return_type` never sees the optional-into-payload
+    /// conversion that it rejects for a concrete `-> i64`. An optional is
+    /// used as its payload only when explicitly unwrapped (`.unwrap()`,
+    /// `?? d`, `if val`/`match`) or presence-guarded (`if x.?:`, or after a
+    /// diverging `if x.is_none(): return ..`). Owner rule 2026-12-12.
+    pub(super) fn reject_generic_option_return(&self, value: &HirExpr, ctx: &FunctionContext) -> LowerResult<()> {
+        if self.fn_generic_return_tails.is_none() || ctx.unsafe_depth != 0 || !self.is_option_type(value.ty) {
+            return Ok(());
+        }
+        if let HirExprKind::Local(idx) = value.kind {
+            if ctx.presence_guarded.contains(&idx) || ctx.narrowed_view_payloads.contains_key(&idx) {
+                return Ok(());
+            }
+        }
+        let func = self.current_function_name.clone().unwrap_or_default();
+        Err(LowerError::Unsupported(format!(
+            "{} type mismatch: `{func}` is declared to return its generic parameter but returns an optional (`T?`); \
+             unwrap it (`.unwrap()`, `?? <default>`, `if val v = ..`), guard it (`if x.?:`), or declare `-> T?`",
+            super::error::LOWERING_TYPE_ERROR_TAG,
         )))
     }
 
@@ -1760,6 +1821,7 @@ impl Lowerer {
                     self.reject_array_element_mismatch(ctx.return_type, &expr, "the return value")
                         .and_then(|()| self.reject_closure_early_return_mismatch(ctx.return_type, &expr, "the return value", ctx))
                         .and_then(|()| self.validate_declared_return_type(ctx.return_type, expr.ty))
+                        .and_then(|()| self.reject_generic_option_return(&expr, ctx))
                         .and_then(|()| self.reject_out_of_range_return_literal(ctx.return_type, &expr))
                         .map_err(|error| match error {
                             LowerError::Unsupported(message) => LowerError::Unsupported(format!(
@@ -2296,6 +2358,20 @@ impl Lowerer {
                 } else {
                     hir_expr
                 };
+                if self
+                    .fn_generic_return_tails
+                    .as_ref()
+                    .is_some_and(|tails| tails.contains(&(node as *const Node as usize)))
+                {
+                    self.reject_generic_option_return(&hir_expr, ctx).map_err(|error| match error {
+                        LowerError::Unsupported(message) => LowerError::Unsupported(format!(
+                            "{message} ({}, function at line {})",
+                            self.body_diagnostic_file(),
+                            self.current_function_line.unwrap_or(0)
+                        )),
+                        other => other,
+                    })?;
+                }
                 Ok(vec![HirStmt::Expr(hir_expr)])
             }
 

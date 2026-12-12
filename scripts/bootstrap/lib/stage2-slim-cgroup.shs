@@ -1,0 +1,183 @@
+# Linux Stage 2 slim validation runs two serial native tool builds and three
+# interpreter suites. The kernel enforces the shared limit over every process,
+# including the verifier and descendants that a sampled RSS monitor could miss.
+stage2_slim_single_shape() {
+  case "$1:$2:$3:$4:$5:$6:$7" in
+    normal:slim:*-linux-*:1:1:1:0) ;;
+    *) return 1 ;;
+  esac
+  case "${SIMPLE_LIB_UNITS_ACTIVATE:-}" in ''|1) ;; *) return 1 ;; esac
+  [ "$(uname -s)" = Linux ] &&
+    [ "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" = enforce ] &&
+    [ "${BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC:-0}" = 0 ] &&
+    [ "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-0}" != 1 ] &&
+    [ -z "${SIMPLE_COMPILER_APP_UNITS_ACTIVATE:-}" ]
+}
+
+# Print the actual enforcing cgroup path. Ignore fixture observation overrides.
+# Descendant limits smaller than 6 GiB do not constitute a 6 GiB qualification.
+stage2_slim_local_kernel_scope() {
+  [ "$(stat -f -c %T /sys/fs/cgroup 2>/dev/null)" = cgroup2fs ] || return 1
+  ss_rel=$(sed -n 's/^0:://p' /proc/self/cgroup) || return 1
+  stage2_slim_scope_at /sys/fs/cgroup "$ss_rel" "$ss_rel"
+}
+
+# resource_scope.spl can launch both user scopes and services. These are
+# siblings of a user-launched verifier. Probe actual default placement and
+# require the measured limit to cover the entire delegated app.slice.
+stage2_slim_kernel_scope() {
+  [ "$(stat -f -c %T /sys/fs/cgroup 2>/dev/null)" = cgroup2fs ] || return 1
+  ss_rel=$(sed -n 's/^0:://p' /proc/self/cgroup) || return 1
+  ss_apps=$(/usr/bin/systemctl --user show --property=ControlGroup --value app.slice) || return 1
+  case "$ss_apps" in /*/app.slice) ;; *) return 1 ;; esac
+  ss_scope_raw=$(/usr/bin/timeout 10 /usr/bin/systemd-run --user --scope --quiet -- /bin/cat /proc/self/cgroup) || return 1
+  ss_service_raw=$(/usr/bin/timeout 10 /usr/bin/systemd-run --user --wait --pipe --quiet --collect -- /bin/cat /proc/self/cgroup) || return 1
+  case "$ss_scope_raw" in "0::$ss_apps/"*.scope) ;; *) return 1 ;; esac
+  case "$ss_service_raw" in "0::$ss_apps/"*.service) ;; *) return 1 ;; esac
+  stage2_slim_scope_at /sys/fs/cgroup "$ss_rel" "$ss_apps"
+}
+
+# Evaluate the verifier's ancestor limits and find a shared boundary with $3.
+stage2_slim_scope_at() {
+  ss_mount=$1
+  ss_rel=$2
+  ss_placement=$3
+  case "$ss_rel" in *'/../'*|*/..|*'/./'*|*'|'*|*'='*) return 1 ;; /*) ;; *) return 1 ;; esac
+  while :; do
+    ss_dir=$ss_mount${ss_rel%/}
+    ss_max=$(cat "$ss_dir/memory.max" 2>/dev/null) || return 1
+    case "$ss_max" in
+      6442450944)
+        case "$ss_placement/" in
+          "${ss_rel%/}/"*)
+            if [ "$(cat "$ss_dir/memory.swap.max" 2>/dev/null)" = 0 ] &&
+               [ -r "$ss_dir/memory.peak" ] && [ -r "$ss_dir/memory.events" ]; then
+              ss_chosen=$ss_dir
+              break
+            fi ;;
+        esac ;;
+      max) ;;
+      ''|*[!0-9]*) return 1 ;;
+      *) [ "$ss_max" -ge 6442450944 ] || return 1 ;;
+    esac
+    [ "$ss_rel" != / ] || return 1
+    ss_rel=${ss_rel%/*}
+    [ -n "$ss_rel" ] || ss_rel=/
+  done
+  while [ "$ss_rel" != / ]; do
+    ss_rel=${ss_rel%/*}
+    [ -n "$ss_rel" ] || ss_rel=/
+    ss_dir=$ss_mount${ss_rel%/}
+    [ -e "$ss_dir/memory.max" ] || { [ "$ss_rel" = / ] && break; return 1; }
+    ss_max=$(cat "$ss_dir/memory.max") || return 1
+    case "$ss_max" in max) ;; ''|*[!0-9]*) return 1 ;; *) [ "$ss_max" -ge 6442450944 ] || return 1 ;; esac
+  done
+  printf '%s\n' "$ss_chosen"
+}
+
+# Both launchers have hashed the admitted candidate before reaching this owner.
+stage2_slim_admitted_candidate() {
+  case "$2" in ''|*[!0-9a-f]*) return 1 ;; esac
+  [ "${#2}" -eq 64 ] && [ -x "$1" ] && [ ! -L "$1" ] || return 1
+  ss_admission=${1%/*}/admission.env
+  [ -f "$ss_admission" ] && [ ! -L "$ss_admission" ] &&
+    grep -Fxq "candidate_path=$1" "$ss_admission" &&
+    grep -Fxq "candidate_sha256=$2" "$ss_admission"
+}
+
+stage2_verification_rss_export() {
+  unset BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE BOOTSTRAP_STAGE2_SLIM_KERNEL_ID
+  if stage2_slim_single_shape "$3" "$4" "$5" "$1" "${BOOTSTRAP_VERIFY_TEST_WORKERS:-1}" \
+       "${BOOTSTRAP_VERIFY_TOOL_BUILD_CONCURRENCY:-1}" "${BOOTSTRAP_STAGE2_TEST_DELEGATE:-0}" &&
+     ss_local=$(stage2_slim_local_kernel_scope); then
+    ss_scope=$(stage2_slim_kernel_scope) || {
+      bootstrap_tree_rss_refusal="Stage 2 slim qualification requires one 6 GiB zero-swap cgroup covering the verifier and its systemd user scopes and services"
+      return 1
+    }
+    # Preserve an explicit tighter process watchdog. Its standard owner still
+    # rejects malformed budgets and any conflicting frontend policy.
+    ss_cap=${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-6291456}
+    case "$ss_cap" in ''|*[!0-9]*) bootstrap_tree_rss_refusal="invalid Stage 2 process budget"; return 1 ;; esac
+    [ "$ss_cap" -gt 0 ] && [ "$ss_cap" -le 6291456 ] || {
+      bootstrap_tree_rss_refusal="Stage 2 serial process budget must fit its 6291456 KiB cgroup"
+      return 1
+    }
+    SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=$ss_cap
+    export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB
+    BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE=$ss_scope
+    BOOTSTRAP_STAGE2_SLIM_KERNEL_ID=$(stat -c '%d:%i' "$ss_scope") || {
+      bootstrap_tree_rss_refusal="cannot identify the common Stage 2 kernel scope"; return 1
+    }
+    export BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE BOOTSTRAP_STAGE2_SLIM_KERNEL_ID
+  fi
+  bootstrap_tree_rss_whole_build_default_export "$1" "$2" || return 1
+  if [ -n "${BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE:-}" ]; then
+    bootstrap_tree_rss_plan_summary="Stage 2 slim single-worker validation, hard cgroup 6291456 KiB with swap disabled; $bootstrap_tree_rss_plan_summary"
+  fi
+}
+
+# Record the hierarchical kernel counters. A scope peak is a lifetime high-water
+# mark. The verifier separately measures max RSS for the individual command.
+stage2_slim_kernel_snapshot() {
+  ss_actual=$(stage2_slim_kernel_scope) || return 1
+  [ "$ss_actual" = "$1" ] || return 1
+  [ "$(stat -c '%d:%i' "$1")" = "${BOOTSTRAP_STAGE2_SLIM_KERNEL_ID:-}" ] || return 1
+  ss_peak=$(cat "$1/memory.peak") || return 1
+  case "$ss_peak" in ''|*[!0-9]*) return 1 ;; esac
+  awk -v peak="$ss_peak" '
+    $1=="oom" && $2~/^[0-9]+$/ {oom=$2; n++}
+    $1=="oom_kill" && $2~/^[0-9]+$/ {kill=$2; k++}
+    END {if(n!=1 || k!=1) exit 1; print peak,oom,kill}
+  ' "$1/memory.events"
+}
+
+stage2_slim_measure_task() {
+  ss_task=$1
+  ss_summary=$2
+  shift 2
+  ss_before=$(stage2_slim_kernel_snapshot "$BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE") || return 125
+  ss_status=0
+  "$@" || ss_status=$?
+  ss_after=$(stage2_slim_kernel_snapshot "$BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE") || return 125
+  set -- $ss_before $ss_after
+  [ "$#" -eq 6 ] || return 125
+  ss_oom=$(( $5 - $2 ))
+  ss_kill=$(( $6 - $3 ))
+  printf 'kernel_task=%s|scope_peak_bytes=%s|oom_delta=%s|oom_kill_delta=%s|status=%s|scope_id=%s\n' \
+    "$ss_task" "$4" "$ss_oom" "$ss_kill" "$ss_status" "$BOOTSTRAP_STAGE2_SLIM_KERNEL_ID" >>"$ss_summary" || return 125
+  [ "$4" -gt 0 ] && [ "$4" -le 6442450944 ] && [ "$ss_oom" = 0 ] && [ "$ss_kill" = 0 ] || return 125
+  return "$ss_status"
+}
+
+# A qualified PASS needs all five terminal measurements, one for each actual
+# matrix command. Existing evidence checks separately replay command ownership,
+# tool hashes, test logs and assertion counts.
+stage2_slim_verify_kernel_rows() {
+  awk -F'[|=]' -v live_path="$2" -v live_id="$3" '
+    BEGIN {
+      expected["kernel_memory_profile"]="stage2-linux-slim-serial-6g-v1"
+      expected["kernel_memory_max_bytes"]="6442450944"
+      expected["kernel_swap_max_bytes"]="0"
+      expected["phase"]="stage2"; expected["strategy"]="normal"; expected["kernel_verifier_profile"]="slim"
+      expected["build_threads"]="1"; expected["test_workers"]="1"; expected["kernel_tool_build_concurrency"]="1"
+      expected["test_execution"]="in-process"; expected["compiler_cli_entry"]="src/app/cli/_CliMain/main_and_help.spl"
+    }
+    $1 in expected { if(NF!=2 || $2!=expected[$1]) bad=1; seen[$1]++ }
+    $1=="kernel_std_unit_activation" { if(NF!=2 || $2!~/^(unset|1)$/) bad=1; activation++ }
+    $1=="kernel_scope_path" { if(NF!=2 || $2!=live_path || $2!~/^\/sys\/fs\/cgroup(\/|$)/) bad=1; path++ }
+    $1=="kernel_scope_id" { if(NF!=2 || $2!=live_id || $2!~/^[0-9]+:[0-9]+$/) bad=1; scopeid++ }
+    /^kernel_task=/ {
+      if (NF!=12 || $3!="scope_peak_bytes" || $4!~/^[1-9][0-9]*$/ || $4+0>6442450944 ||
+          $5!="oom_delta" || $6!="0" || $7!="oom_kill_delta" || $8!="0" || $9!="status" || $10!="0" ||
+          $11!="scope_id" || $12!=live_id) bad=1
+      count[$2]++
+    }
+    END {
+      for(key in expected) if(seen[key]!=1) bad=1
+      if(activation!=1 || path!=1 || scopeid!=1) bad=1
+      split("compiler_cli_build test_runner_build compiler_bootstrap_tests interpreter_interpreter_tests loader_interpreter_tests", required, " ")
+      for (i in required) if (count[required[i]]!=1) bad=1
+      if(bad) exit 1
+    }
+  ' "$1"
+}

@@ -421,9 +421,13 @@ is a Simple source entrypoint for a future base-owned required build job. It
 checks a gate receipt against independently pinned bootstrap-policy bytes and
 the exact candidate, then verifies the V2 receipt through a pinned OpenSSH
 signer policy, copies the downloaded artifact into a private directory, and
-checks those copied bytes before returning a consumer path. Any failed step
-returns `FULL_BUILD` with no artifact path. The caller must run the ordinary
-build on that result and report the required GitHub context either way.
+checks those copied bytes. On `REUSE` it calls the caller's `consume`
+callback with the private copy's path, confirms the retained snapshot before
+and after it, and releases the snapshot on every path; it never returns a
+consumer path or handle. Any failed step, a changed snapshot or a false
+`consume` return yields `FULL_BUILD`; the caller then discards anything
+`consume` produced, runs the ordinary build and reports the required GitHub
+context either way.
 
 `app.build.signed_build_ci_observation.verify_observed_signed_build_ci_candidate_v1`
 adds a current-candidate precheck. It requires the GitHub-observed merge tree,

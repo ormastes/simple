@@ -123,6 +123,12 @@ pub struct Lowerer {
     /// as its payload, not as the Option. Compared by address only.
     /// doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md
     pub(super) fn_tail_value_names: std::collections::HashSet<usize>,
+    /// Set while lowering a function declared `-> T` with `T` one of its
+    /// (or its impl's) generic parameters: the addresses of its implicit
+    /// return-value expression statements (tail, through `if`/`elif`/`else`
+    /// and `match` arms). `T` erases to `any`, so the declared-return check
+    /// admits a `T?`; `reject_generic_option_return` closes that.
+    pub(super) fn_generic_return_tails: Option<std::collections::HashSet<usize>>,
     /// Module resolver for loading types from imports (optional for backward compatibility)
     pub(super) module_resolver: Option<ModuleResolver>,
     /// Current file being compiled (for resolving relative imports)
@@ -601,6 +607,7 @@ impl Lowerer {
             current_stmt_line: None,
             value_tail_match: None,
             fn_tail_value_names: std::collections::HashSet::new(),
+            fn_generic_return_tails: None,
             module_resolver: None,
             current_file: None,
             loaded_modules: HashSet::new(),
@@ -731,6 +738,7 @@ impl Lowerer {
             current_stmt_line: None,
             value_tail_match: None,
             fn_tail_value_names: std::collections::HashSet::new(),
+            fn_generic_return_tails: None,
             module_resolver: Some(module_resolver),
             current_file: Some(current_file),
             loaded_modules: HashSet::new(),
@@ -884,6 +892,7 @@ impl Lowerer {
             current_stmt_line: None,
             value_tail_match: None,
             fn_tail_value_names: std::collections::HashSet::new(),
+            fn_generic_return_tails: None,
             module_resolver: None,
             current_file: None,
             loaded_modules: HashSet::new(),

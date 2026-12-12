@@ -4,7 +4,8 @@
   until fixed)
 - **Found:** 2026-12-11, lane sub4-remaining follow-up (`945ff79f560`)
 - **Code:** `src/app/build/signed_build_artifact_snapshot.spl`
-  (`_snapshot_digest_chunks_v1`, `signed_build_snapshot_feed_stream_v1`)
+  (`_snapshot_digest_chunks_v1`; `signed_build_snapshot_feed_stream_v1` was
+  removed 2026-12-12, no stream producer reads the snapshot)
 - **Status:** open
 
 ## Measurement (seed `bin/local/simple`, sha256 prefix `c51f041049ac5486`, aarch64 Linux)
@@ -24,12 +25,13 @@ copies in `retained_file_read_at`, executed in the interpreter.
 - On non-Linux hosts the facade refuses artifacts above 1 MiB
   (`snapshot-hash-unavailable`, so the caller does FULL_BUILD) instead of
   hashing for hours.
-- `signed_build_snapshot_feed_stream_v1` (the stream producer) is the same
-  chunked path on every host, so it has the same cost.
+- `signed_build_snapshot_feed_stream_v1` (the stream producer) used the same
+  chunked path; it was removed on 2026-12-12 because nothing in src fed a
+  stream from the snapshot.
 
 ## Fix direction
 
 There is no native streaming hash over a file descriptor. Add one, for example
 `rt_fd_sha256_hex(fd, offset, length)` in the C runtime and the Rust seed, or
 a native `Sha256StreamV1.update` over a bulk descriptor read. Then route
-both functions through it, and lift the 1 MiB non-Linux cap.
+`_snapshot_digest_chunks_v1` through it, and lift the 1 MiB non-Linux cap.

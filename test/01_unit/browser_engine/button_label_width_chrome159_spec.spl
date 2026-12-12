@@ -21,13 +21,35 @@ k=4 is the snapped device width: 135 and 143. Two adjacent default buttons: x 0 
 33.78515625 at k=4 (they touch). Every auto-width button outside a flex/grid row
 is narrowed; what follows it starts at the exact pen (see
 button_follower_device_width_chrome159_spec).
+
+Windows Arial regression: seven `Docs` buttons at 13.3333px are each 46.375px
+wide in Chrome. Their left edges are 0, 46.375, 92.75, 139.125, 185.5, 231.875
+and 278.25. Scaling integer advances measured at an oversampled size instead
+of using the fractional advances made the first button 45px wide. The canonical
+geometry differ applies Math.round to each rect's own width (46 for every tab).
+This suite instead reads Simple's `boxes.bw`, which a flex row derives from its
+independently snapped left and right edges; its right-edge/paint oracle therefore
+has alternating whole-pixel widths and is not comparable to the canonical width
+column in isolation.
+
+Q20 counterexample: 16px DejaVu Sans Mono `button` is exactly 3699/64px. Its
+57.798 milli-px approximation incorrectly ceils to 3700/64 instead of 3699/64.
+With an 11.6875px first-item left margin, the exact right edges are 85.484375
+and 159.28125px; the milli approximation moves the second left edge from 85 to
+86. This uses the same snapped-edge geometry semantics as the Arial assertion.
 """
 # @tag: unit, browser_engine, layout, form_control, device_scale, chrome159
 use std.spec.*
+use std.io_runtime.{file_exists}
+use std.nogc_sync_mut.text_layout.font_renderer.{resolve_font_metrics_with_language_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_geometry.{simple_web_layout_element_geometry_lines}
 use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{simple_web_layout_render_html_pixels_engine2d_at_device_scale}
 
 val BLW_ROW = "<!DOCTYPE html><html><body style='margin:0'><div style='display:flex'><button>HTML</button><button>CSS Layout</button><button>CSS Paint</button><button>Forms</button></div></body></html>"
+val BLW_ARIAL = "C:/Windows/Fonts/arial.ttf"
+val BLW_MONO = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+val BLW_DOCS_ROW = "<!DOCTYPE html><html><head><style>body{{margin:0}}div{{display:flex}}button{{font-family:Arial;font-size:13.3333px}}</style></head><body><div><button>Docs</button><button>Docs</button><button>Docs</button><button>Docs</button><button>Docs</button><button>Docs</button><button>Docs</button></div></body></html>"
+val BLW_Q20_ROW = "<!DOCTYPE html><html><head><style>body{{margin:0}}div{{display:flex}}button{{font:16px monospace}}.q{{margin-left:11.6875px}}</style></head><body><div><button class=\"q\">button</button><button>button</button></div></body></html>"
 
 fn blw_page(btn_style: text) -> text:
     "<!doctype html><html><head><style>*{{box-sizing:border-box}}body{{margin:0;background:#fff;font:16px/1.5 'Liberation Sans'}}button{{{btn_style}}}</style></head><body><button>Go</button></body></html>"
@@ -39,6 +61,14 @@ fn blw_row_heights() -> text:
         val f = l.split("|")
         if f.len() >= 7 and f[2] == "button":
             out = out + f[6] + " "
+    out
+
+fn blw_button_geometry(page: text) -> text:
+    var out = ""
+    for l in simple_web_layout_element_geometry_lines(page, 400, 300):
+        val f = l.split("|")
+        if f.len() >= 7 and f[2] == "button":
+            out = out + f[3] + "," + f[5] + " "
     out
 
 # Width in device px of the non-white box at the top of the page.
@@ -62,6 +92,29 @@ fn blw_ink_width(btn_style: text, k: i32) -> i32:
 describe "button label width (Chrome 159)":
     it "keeps every flex-row button label on one line at k=1":
         expect(blw_row_heights()).to_equal("21 21 21 21 ")
+
+    it "keeps fractional Arial Docs advances across seven flex tabs":
+        if not file_exists(BLW_ARIAL):
+            skip("button_label_width_chrome159_spec", "no Windows Arial on this host")
+            return
+        val metrics = resolve_font_metrics_with_language_milli("Arial", "Docs", 13333, "und")
+        expect(metrics.valid).to_equal(true)
+        step("Arial 26.6 advances sum to 1944/64 px; the exact resolver width is 30.366 px before the LayoutUnit ceiling")
+        expect(metrics.width_milli).to_equal(30366)
+        step("Paint-edge oracle: exact width 46.375 px; round(right)-round(left) gives x,w 0,46 46,47 93,46 139,47 186,46 232,46 278,47")
+        expect(blw_button_geometry(BLW_DOCS_ROW)).to_equal("0,46 46,47 93,46 139,47 186,46 232,46 278,47 ")
+
+    it "ceils the mono button run from q20 rather than its milli approximation":
+        if not file_exists(BLW_MONO):
+            skip("button_label_width_chrome159_spec", "no DejaVu Sans Mono on this host")
+            return
+        val metrics = resolve_font_metrics_with_language_milli("monospace", "button", 16000, "und")
+        expect(metrics.valid).to_equal(true)
+        expect(metrics.width_milli).to_equal(57798)
+        step("Six mono glyphs are exactly 3699/64 px; q20 is 3699 * 16384")
+        expect(metrics.width_q20).to_equal(60604416)
+        step("Paint-edge oracle: exact rights 85.484375 and 159.28125 give x,w 12,73 and 85,74; milli ceil moves the second to 86")
+        expect(blw_button_geometry(BLW_Q20_ROW)).to_equal("12,73 85,74 ")
 
     it "sizes a default button in device px at k=4 (Chrome 135.14 -> 135)":
         expect(blw_ink_width("", 4)).to_equal(135)
