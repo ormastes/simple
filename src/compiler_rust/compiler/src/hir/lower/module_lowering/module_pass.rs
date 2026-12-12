@@ -560,11 +560,9 @@ impl Lowerer {
                 }
             }
             Node::Function(f) => {
-                if f.body.statements.is_empty() {
-                    if let Some(extern_sym) = super::ast_extern_runtime_target(f) {
-                        self.extern_fn_names.insert(extern_sym);
-                        self.extern_fn_names.insert(f.name.clone());
-                    }
+                if let Some(extern_sym) = super::ast_extern_runtime_target(f) {
+                    self.extern_fn_names.insert(extern_sym);
+                    self.extern_fn_names.insert(f.name.clone());
                 }
                 self.register_unit_sig(f.name.clone(), f);
                 let ret_ty = self.resolve_type_opt(&f.return_type)?;

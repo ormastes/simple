@@ -404,41 +404,18 @@ fn call_targets(module: &MirModule) -> Vec<String> {
         .collect()
 }
 
-/// Todo 1141: `@extern("runtime", "rt_getpid")` on a BODIED function keeps its
-/// body in native-build too, matching `simple run` (JIT + interpreter) and the
-/// pure-Simple compiler: a bodied function's body wins in every lane; only a
-/// body-less `@extern(runtime, rt_x)` declaration is an alias to `rt_x`.
+/// A seed provider and its importer use the named C symbol for both attribute forms.
 #[test]
-fn bodied_extern_runtime_attribute_keeps_body_across_units() {
-    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64:\n    7\n\nfn local_pid() -> i64:\n    my_pid()\n";
-    let main = "use defs.{my_pid}\n\nfn main():\n    val a = my_pid()\n    print \"{a}\"\n";
-    let units = compile_units(&[("defs.spl", defs), ("main.spl", main)]);
-    let (definer, importer) = (&units[0], &units[1]);
-    let bodies: Vec<&str> = definer
-        .functions
-        .iter()
-        .filter(|f| !f.blocks.is_empty())
-        .map(|f| f.name.as_str())
-        .collect();
-    assert!(bodies.iter().any(|n| n.ends_with("my_pid")), "written body dropped: {bodies:?}");
-    assert!(!bodies.contains(&"rt_getpid"), "runtime symbol defined as a body: {bodies:?}");
-    assert!(call_targets(definer).iter().any(|t| t.ends_with("my_pid")), "{:?}", call_targets(definer));
-    assert!(!call_targets(definer).iter().any(|t| t == "rt_getpid"), "{:?}", call_targets(definer));
-    let importer_calls = call_targets(importer);
-    assert!(importer_calls.iter().any(|t| t.ends_with("my_pid")), "{importer_calls:?}");
-    assert!(!importer_calls.iter().any(|t| t == "rt_getpid"), "{importer_calls:?}");
-}
-
-/// The named form `@extern(name: "rt_getpid")` on a bodied function also keeps
-/// its body.
-#[test]
-fn bodied_extern_named_attribute_keeps_body() {
-    let defs = "@extern(name: \"rt_getpid\")\nfn my_pid() -> i64:\n    7\n";
-    let main = "use defs.{my_pid}\n\nfn main():\n    val a = my_pid()\n    print \"{a}\"\n";
-    let units = compile_units(&[("defs.spl", defs), ("main.spl", main)]);
-    assert!(units[0].functions.iter().any(|f| !f.blocks.is_empty() && f.name.ends_with("my_pid")));
-    assert!(call_targets(&units[1]).iter().any(|t| t.ends_with("my_pid")), "{:?}", call_targets(&units[1]));
-    assert!(!call_targets(&units[1]).iter().any(|t| t == "rt_getpid"), "{:?}", call_targets(&units[1]));
+fn bodied_extern_runtime_imports_bind_the_c_symbol() {
+    for attribute in [r#"@extern("runtime", "rt_getpid")"#, r#"@extern(name: "rt_getpid")"#] {
+        let defs = format!("{attribute}\nfn my_pid() -> i64:\n    7\n\nfn local_pid() -> i64:\n    my_pid()\n");
+        let main = "use defs.{my_pid}\n\nfn main():\n    print my_pid()\n";
+        let units = compile_units(&[("defs.spl", &defs), ("main.spl", main)]);
+        for unit in &units {
+            assert!(call_targets(unit).iter().any(|target| target == "rt_getpid"), "{:?}", call_targets(unit));
+        }
+        assert!(units[0].functions.iter().all(|f| f.blocks.is_empty() || !f.name.ends_with("my_pid")));
+    }
 }
 
 /// A body-less generic `@extern("runtime", "rt_getpid") fn my_pid<T>()` stays a
@@ -578,4 +555,24 @@ fn bodyless_extern_alias_value_use_keeps_declared_name() {
         .collect();
     assert!(!loads.iter().any(|t| t == "rt_getpid"), "{loads:?}");
     assert!(loads.iter().any(|t| t.ends_with("my_pid")), "{loads:?}");
+}
+
+#[test]
+fn native_explicit_abi_names_survive_hir_runtime_target_isolation() {
+    for attr in ["export", "global"] {
+        let mut module = MirModule::new();
+        let target = "rt_exported_target_1141";
+        let isolated = crate::interpreter::flatten_owner_mangled_name("<entry>", target);
+        let mut exported = function(&isolated);
+        exported.attributes.push(attr.into());
+        let mut alias = function("explicit_runtime_import");
+        alias.attributes.push(format!("extern_runtime_name={target}"));
+        alias.blocks.clear();
+        let mut caller = function("ref_owner");
+        caller.blocks[0].instructions = vec![load(&isolated)];
+        module.functions = vec![exported, alias, caller];
+        bind(&mut module, HashMap::new());
+        assert_eq!(module.functions[0].name, target);
+        assert_eq!(reference_name(&module.functions[2].blocks[0].instructions[0]), target);
+    }
 }

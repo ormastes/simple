@@ -59,26 +59,19 @@ extern fn rt_file_exists(path: text) -> bool
 
 Naming convention: `rt_` prefix maps to C functions in `src/runtime/runtime.c`.
 
-### `@extern` alias vs bodied function (TODO #1141 rule, 2026-12-11)
+### Runtime aliases and bodied functions
 
-`@extern("runtime", "rt_x")` (also `"c"` / `"C"`, or `@extern(name: "rt_x")`)
-has one meaning in every execution lane — seed `native-build` (Cranelift and
-LLVM), `simple run` (Cranelift JIT and interpreter), and the pure-Simple
-compiler:
+A bodyless `@extern("runtime", "rt_x") fn alias(...) -> T` binds calls to
+`rt_x`. The `"c"`, `"C"`, and `@extern(name: "rt_x")` spellings also name
+a runtime symbol.
 
-- **Body-less declaration** (`@extern("runtime", "rt_x") fn alias(...) -> T`
-  with no `:` body): an **alias**. There is no Simple body, so calls to
-  `alias` bind to `rt_x`.
-- **Bodied function** (`@extern("runtime", "rt_x") fn f(...): <body>`): **the
-  written body wins**. `f` is an ordinary Simple function whose implementation
-  is `<body>`; the compiler never discards `<body>` to call `rt_x` instead.
-  (Non-`runtime` kinds such as `@extern("bare", ...)` and `@extern("browser", ...)`
-  likewise keep a written body.)
+For a declaration with a Simple body, the compiler selects its implementation.
+The Rust bootstrap seed calls the named C runtime symbol in its interpreter,
+JIT, SMF, and native builds. A missing symbol produces a diagnostic.
+The pure-Simple compiler executes the declared Simple body. Both rules apply
+to calls through the declaration's original name and through an import rename.
+Other ABI kinds, including `"bare"`, retain their own behavior.
 
-Rationale: silently deleting a written body in `native-build` while `simple
-run` and `simple test` executed it made the same source produce different
-results across lanes. Nor was the discarded body a working "fallback stub" —
-`native-build` emitted an unresolved `rt_x` import when the symbol was absent.
 To wrap or extend a runtime symbol, declare a body-less alias (or `extern fn
 rt_x(...)`) and call it from your bodied wrapper:
 

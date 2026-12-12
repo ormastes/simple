@@ -647,6 +647,8 @@ unsafe extern "C" fn interp_call_handler(
         }
     };
 
+    let runtime_only = name.strip_prefix(crate::mir::hybrid::RUNTIME_ONLY_BRIDGE_PREFIX);
+    let name = runtime_only.unwrap_or(name);
     // Diagram tracing for native interop call
     if diagram_sffi::is_diagram_enabled() {
         diagram_sffi::trace_call(name);
@@ -662,7 +664,11 @@ unsafe extern "C" fn interp_call_handler(
 
     // Look up and call the function
     let result = with_interp_state(|mut env, funcs, classes, enums, impl_methods| {
-        if let Some(func) = funcs.get(name).cloned() {
+        if runtime_only.is_some() {
+            crate::interpreter::interpreter_extern::call_runtime_symbol_with_values(
+                name, &args, env, funcs, classes, enums, impl_methods,
+            )
+        } else if let Some(func) = funcs.get(name).cloned() {
             call_interpreted_function(&func, args.clone(), env, funcs, classes, enums, impl_methods)
         } else if name.starts_with("rt_host_gpu_lane_") {
             match name {

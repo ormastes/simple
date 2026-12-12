@@ -433,106 +433,7 @@ pub(super) fn method_owner_matches(candidate: &str, type_part: &str) -> bool {
     owner.eq_ignore_ascii_case(type_part)
 }
 
-/// Rewrite `@export(..., name: "custom")` definitions and `@extern("runtime", "c_sym")`
-/// declarations in-place so their effective MIR symbol names and local call targets
-/// match the declared C ABI symbol, regardless of `no_mangle` or backend.
-pub(crate) fn apply_abi_symbol_overrides(mir: &mut crate::mir::MirModule, rewrite_entry_main: bool) {
-    use crate::mir::MirInst;
-
-    let mut renames: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut extern_targets: Vec<String> = Vec::new();
-    // Todo 1128 part 2 / 1138: body-less extern alias call renames, shared
-    // with the JIT lane (see `crate::mir::extern_alias`). The alias stays in
-    // `extern_fn_names`: its module global entry must keep taking the extern
-    // skip in `declare_globals`, or it is re-declared as a `(i64) -> i64`
-    // import of the target and clashes with the target's runtime signature.
-    let call_renames = crate::mir::take_extern_alias_call_renames(mir);
-    for func in &mut mir.functions {
-        if let Some(c_sym) = func
-            .attributes
-            .iter()
-            .find_map(|a| a.strip_prefix("extern_runtime_name="))
-            .map(str::to_string)
-        {
-            // Todo 1141: `@extern("runtime", "rt_x")` on a BODY-LESS declaration
-            // is an alias to `rt_x`, but on a BODIED function the written body
-            // is the implementation in every lane (JIT, interpreter, pure-Simple,
-            // and native-build). Discarding the body here made `native-build`
-            // call `rt_x` while `simple run` executed `<body>` (and did not even
-            // fall back to `<body>` when `rt_x` was absent). HIR only emits
-            // `extern_runtime_name=` for body-less declarations; a body-less
-            // generic still lowers to an `Unreachable`-only stub block here.
-            let is_empty_stub = func.blocks.is_empty()
-                || func.blocks.iter().all(|b| {
-                    b.instructions.is_empty() && matches!(b.terminator, crate::mir::Terminator::Unreachable)
-                });
-            if !is_empty_stub {
-                continue;
-            }
-            if func.name != c_sym {
-                renames.insert(func.name.clone(), c_sym.clone());
-                func.name = c_sym.clone();
-            }
-            func.blocks.clear();
-            extern_targets.push(c_sym);
-            continue;
-        }
-        if let Some(custom) = func
-            .attributes
-            .iter()
-            .find_map(|a| a.strip_prefix("export_c_name="))
-            .map(str::to_string)
-        {
-            if func.name != custom {
-                renames.insert(func.name.clone(), custom.clone());
-                func.name = custom;
-            }
-        } else if rewrite_entry_main && func.name == "main" {
-            func.name = "spl_main".to_string();
-        }
-    }
-    for sym in extern_targets {
-        mir.extern_fn_names.insert(sym);
-    }
-    if renames.is_empty() && call_renames.is_empty() {
-        return;
-    }
-    for func in &mut mir.functions {
-        for block in &mut func.blocks {
-            for inst in &mut block.instructions {
-                match inst {
-                    MirInst::Call { target, .. } => {
-                        if let Some(mapped) = renames.get(target.name()).or_else(|| call_renames.get(target.name())) {
-                            *target = target.with_name(mapped.clone());
-                        }
-                    }
-                    MirInst::InterpCall { func_name, .. } => {
-                        if let Some(mapped) =
-                            renames.get(func_name.as_str()).or_else(|| call_renames.get(func_name.as_str()))
-                        {
-                            *func_name = mapped.clone();
-                        }
-                    }
-                    MirInst::GlobalLoad { global_name, .. } | MirInst::GlobalStore { global_name, .. } => {
-                        if let Some(mapped) = renames.get(global_name.as_str()) {
-                            *global_name = mapped.clone();
-                        }
-                    }
-                    MirInst::ClosureCreate { func_name, .. } => {
-                        for (old_prefix, new_prefix) in &renames {
-                            let old_out = format!("{old_prefix}_outlined_");
-                            if let Some(suffix) = func_name.strip_prefix(&old_out) {
-                                *func_name = format!("{new_prefix}_outlined_{suffix}");
-                                break;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-}
+pub(crate) use crate::mir::apply_native_abi_symbol_overrides as apply_abi_symbol_overrides;
 
 /// Apply name mangling to a MIR module for the LLVM backend.
 pub(crate) fn mangle_mir(
@@ -566,6 +467,12 @@ pub(crate) fn mangle_mir(
 
     // Build a mapping from raw name -> mangled name for local functions.
     let mut local_mangled: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // HIR separates local Simple definitions from explicit C targets. Publish
+    // their normal native module identity, which is what importers advertise.
+    let runtime_shadows: std::collections::HashMap<_, _> = mir.functions.iter()
+        .filter_map(crate::mir::extern_alias::bodied_runtime_symbol)
+        .map(|target| (crate::interpreter::flatten_owner_mangled_name("<entry>", target), target))
+        .collect();
     for func in &mir.functions {
         let has_body = !func.blocks.is_empty();
         if !has_body {
@@ -584,17 +491,21 @@ pub(crate) fn mangle_mir(
             || func.name.starts_with("__module_init_")
             || func.name.starts_with("__get_global_")
             || func.name.starts_with("__set_global_");
+        let source_name = runtime_shadows.get(&func.name).copied().unwrap_or(&func.name);
         if keeps_abi_name {
+            if source_name != func.name {
+                local_mangled.insert(func.name.clone(), source_name.to_owned());
+            }
             continue;
         }
         let mangled = if func.name == "main" {
             if is_entry {
                 "spl_main".to_string()
             } else {
-                format!("{}__{}", prefix, func.name)
+                format!("{}__{}", prefix, source_name)
             }
         } else {
-            format!("{}__{}", prefix, func.name)
+            format!("{}__{}", prefix, source_name)
         };
         local_mangled.insert(func.name.clone(), mangled);
     }

@@ -748,6 +748,31 @@ fn effective_function_body(func: &FunctionDef) -> Option<Block> {
     }
 }
 
+/// Order the already bound arguments by declaration for the runtime ABI.
+fn runtime_call_args(func: &FunctionDef, bound: &HashMap<String, Value>, local_env: &Env)
+    -> Result<Vec<Value>, CompileError>
+{
+    let mut values = Vec::with_capacity(func.params.len());
+    for param in &func.params {
+        let value = match bound.get(&param.name) {
+            Some(value) => Some(value),
+            None if param.name == "self" => local_env.get("self"),
+            None => None,
+        }.ok_or_else(|| CompileError::runtime(format!(
+            "unbound parameter '{}' for runtime declaration '{}'", param.name, func.name
+        )))?;
+        if param.variadic {
+            let Value::Tuple(items) = value else {
+                return Err(CompileError::runtime(format!("invalid variadic binding for '{}'", param.name)));
+            };
+            values.extend(items.iter().cloned().map(unwrap_aggregate_borrow));
+        } else {
+            values.push(unwrap_aggregate_borrow(value.clone()));
+        }
+    }
+    Ok(values)
+}
+
 /// Execute a function body with bound arguments in a local environment.
 ///
 /// This helper consolidates the common pattern of:
@@ -911,6 +936,8 @@ pub(crate) fn execute_function_body(
     }
 
     // Insert bound arguments into environment
+    let runtime_call = crate::hir::lower::module_lowering::ast_extern_runtime_target(func)
+        .map(|symbol| (symbol, runtime_call_args(func, &bound_args, local_env)));
     for (name, val) in bound_args {
         if matches!(val, Value::BorrowMut(_)) {
             local_env.insert(crate::interpreter::place::borrow_param_marker(&name), val.clone());
@@ -927,7 +954,9 @@ pub(crate) fn execute_function_body(
     let body = synthetic_body.as_ref().unwrap_or(&func.body);
     crate::perf_counters::phase_end(&crate::perf_counters::BODY_NS_PRELUDE, body_prelude_start);
     let mark_start = crate::perf_counters::phase_start();
-    mark_block_locals(body, local_env);
+    if runtime_call.is_none() {
+        mark_block_locals(body, local_env);
+    }
     crate::perf_counters::phase_end(&crate::perf_counters::BODY_NS_MARK_LOCALS, mark_start);
 
     // Execute function body - handle result manually to ensure flag restoration
@@ -935,15 +964,15 @@ pub(crate) fn execute_function_body(
     let _fn_return_guard = crate::interpreter::push_current_fn_return_type(func.return_type.clone());
     let _expected_target_guard = crate::interpreter::push_expected_target_type(None);
     let exec_start = crate::perf_counters::phase_start();
-    let exec_result = crate::interpreter::exec_block_fn_with_target(
-        body,
-        local_env,
-        functions,
-        classes,
-        enums,
-        impl_methods,
-        func.return_type.clone(),
-    );
+    let exec_result = if let Some((symbol, args)) = runtime_call {
+        args.and_then(|values| crate::interpreter::interpreter_extern::call_runtime_symbol_with_values(
+            &symbol, &values, local_env, functions, classes, enums, impl_methods,
+        )).map(|value| (Control::Return(value), None))
+    } else {
+        crate::interpreter::exec_block_fn_with_target(
+            body, local_env, functions, classes, enums, impl_methods, func.return_type.clone(),
+        )
+    };
     crate::perf_counters::phase_end(&crate::perf_counters::BODY_NS_EXEC_BLOCK, exec_start);
     let epilogue_start = crate::perf_counters::phase_start();
 

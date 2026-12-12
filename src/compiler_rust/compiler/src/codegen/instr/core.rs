@@ -1126,7 +1126,9 @@ pub(crate) fn compile_interp_call<M: Module>(
         // `rt_string_*` reads. Keep those boxed so compiled consumers (e.g.
         // `val (a,b,c) = rt_http_request(...)`) read them correctly. Scalar
         // returns keep the historical unbox unchanged.
-        let is_extern_bridge = func_name.starts_with("rt_") || func_name.starts_with("spl_");
+        let runtime_only = func_name.strip_prefix(crate::mir::hybrid::RUNTIME_ONLY_BRIDGE_PREFIX);
+        let func_name = runtime_only.unwrap_or(func_name);
+        let is_extern_bridge = runtime_only.is_some() || func_name.starts_with("rt_") || func_name.starts_with("spl_");
         // Direct Win64 ABI externs (GetProcessHeap/HeapAlloc/CreateProcessW/...)
         // carry no rt_/spl_ prefix but declare raw scalar i64 destinations
         // (pointers/DWORDs) exactly like the rt_*/spl_ bridge family. Without
