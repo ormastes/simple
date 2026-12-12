@@ -1,5 +1,7 @@
 # Numeric path segment dropped from module owner → HIR "origin mismatches the symbol owner"
 
+**Status: FIXED in source by `e98431aab8a` (2026-12-09)** — `hir_symbol_owner_module` now returns an already-derived external logical name (leading `.` or `X_.`) unchanged, so numeric OS segments survive the second pass. Regression spec: `test/01_unit/compiler/hir/hir_owner_name_spec.spl`. Reported against the 2026-12-07 deployed binary, which predates the fix; it clears when a compiler built from `e98431aab8a` or later is deployed.
+
 - **Date:** 2026-12-12
 - **Severity:** high (any source under an all-digit directory cannot compile)
 - **Binary:** `bin/simple` → `bin/release/aarch64-apple-darwin-macho/simple` (21185504 B, built 2026-12-07 21:36), macOS arm64
