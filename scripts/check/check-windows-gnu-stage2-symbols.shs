@@ -1,0 +1,172 @@
+#!/bin/sh
+# Verify the TODO #1155 Win32 surface in a MinGW Stage 2 executable and its
+# native-all link input. The Windows GNU runtime-authority verifier admits the
+# archive before the CI build. This check binds the result to both artifacts.
+set -eu
+export LC_ALL=C
+
+# Historical comparison set from b7f50bf6430d. The live static baseline is
+# independent and contains only actionable exclusions.
+required_symbols='rt_win32_dib_create
+rt_win32_dib_fill_rect
+rt_win32_dib_free
+rt_win32_dib_present
+rt_win32_dib_present_rect
+rt_win32_dib_read_pixel
+rt_win32_dib_resize
+rt_win32_message_pump
+rt_win32_window_close
+rt_win32_window_new
+rt_win32_window_resize'
+
+fail() { echo "FAIL — Windows GNU Stage 2 symbols: $*" >&2; exit 1; }
+sha_of() (
+    result=$(sha256sum < "$1") || exit 1
+    digest=${result%% *}
+    case "$digest" in ''|*[!0-9a-f]*) exit 1 ;; esac
+    [ "${#digest}" -eq 64 ] || exit 1
+    printf '%s\n' "$digest"
+)
+field() {
+    awk -F= -v key="$1" '$1 == key { cell = substr($0, length(key) + 2); count++ }
+        END { if (count != 1 || cell == "") exit 1; print cell }' "$2"
+}
+llvm_tool() {
+    if [ -x "$1/$2.exe" ]; then printf '%s\n' "$1/$2.exe"; else printf '%s\n' "$1/$2"; fi
+}
+
+check_symbols() (
+    subject=$1
+    timeout 120 "$nm" --defined-only --extern-only --format=posix "$subject" \
+        > "$work/nm.txt" 2> "$work/nm.err" || fail "llvm-nm failed for $subject: $(head -1 "$work/nm.err")"
+    [ ! -s "$work/nm.err" ] || fail "llvm-nm warned for $subject: $(head -1 "$work/nm.err")"
+    awk '$2 == "T" && $3 ~ /^[[:xdigit:]]+$/ { print $1 }' "$work/nm.txt" |
+        sort -u > "$work/defined.txt"
+    missing=$(comm -23 "$work/required.txt" "$work/defined.txt")
+    [ -z "$missing" ] || fail "missing external Win32 functions in $subject:
+$missing"
+)
+
+main() {
+    if [ "$#" -ne 6 ]; then
+        echo "usage: $0 ARCHIVE_DIR STAGE2_EXE SOURCE_SHA LINK_LOG LLVM_BIN RECEIPT.sdn | --selftest" >&2
+        exit 2
+    fi
+    archive_dir=$(CDPATH= cd -- "$1" && pwd -P) || fail "cannot locate archive directory $1"
+    exe=$2
+    source_sha=$3
+    link_log=$4
+    output=$6
+    archive="$archive_dir/libsimple_native_all.a"
+    authority="$archive_dir/authority.env"
+    nm=$(llvm_tool "$5" llvm-nm)
+    readobj=$(llvm_tool "$5" llvm-readobj)
+
+    case "$source_sha" in ''|*[!0-9a-f]*) fail 'invalid source revision' ;; esac
+    [ "${#source_sha}" -eq 40 ] || fail 'expected a full source revision'
+    for input in "$archive" "$authority" "$exe" "$link_log"; do
+        [ -s "$input" ] && [ ! -L "$input" ] || fail "missing or invalid input $input"
+    done
+    [ ! -e "$output" ] && [ ! -L "$output" ] || fail "receipt already exists: $output"
+    [ -x "$nm" ] && [ -x "$readobj" ] || fail 'llvm-nm and llvm-readobj are required'
+
+    work=$(mktemp -d)
+    receipt_tmp=
+    trap 'rm -rf "$work"; if [ -n "$receipt_tmp" ]; then rm -f "$receipt_tmp"; fi' EXIT
+    trap 'exit 1' HUP INT TERM
+    archive_sha=$(sha_of "$archive")
+    exe_sha=$(sha_of "$exe")
+    authority_sha=$(sha_of "$authority")
+    link_log_sha=$(sha_of "$link_log")
+    [ "$(field source_revision "$authority")" = "$source_sha" ] || fail 'archive source revision mismatch'
+    [ "$(field target "$authority")" = x86_64-pc-windows-gnullvm ] || fail 'archive target mismatch'
+    [ "$(field native_all_sha256 "$authority")" = "$archive_sha" ] || fail 'archive SHA-256 mismatch'
+    grep -Fq "Runtime retention source: $archive defined=" "$link_log" || fail 'link log does not identify the checked archive'
+
+    timeout 30 "$readobj" --file-headers "$exe" > "$work/headers.txt" || fail 'cannot identify Stage 2 image'
+    grep -qx 'Format: COFF-x86-64' "$work/headers.txt" &&
+        grep -q 'IMAGE_FILE_EXECUTABLE_IMAGE' "$work/headers.txt" || fail 'Stage 2 image must be an AMD64 PE executable'
+
+    printf '%s\n' "$required_symbols" | sort -u > "$work/required.txt"
+    check_symbols "$archive"
+    check_symbols "$exe"
+    [ "$(sha_of "$archive")" = "$archive_sha" ] &&
+        [ "$(sha_of "$exe")" = "$exe_sha" ] &&
+        [ "$(sha_of "$authority")" = "$authority_sha" ] &&
+        [ "$(sha_of "$link_log")" = "$link_log_sha" ] || fail 'inputs changed during census'
+
+    receipt_tmp=$(mktemp "$output.tmp.XXXXXXXX")
+    {
+        printf 'schema: "windows-gnu-stage2-symbol-census/v1"\nstatus: pass\nsource_revision: "%s"\n' "$source_sha"
+        printf 'target: "x86_64-pc-windows-gnu"\n'
+        printf 'archive_sha256: "%s"\nexecutable_sha256: "%s"\n' "$archive_sha" "$exe_sha"
+        printf 'archive_authority_sha256: "%s"\nlink_log_sha256: "%s"\n' "$authority_sha" "$link_log_sha"
+        printf '\nverified_external_functions |name|\n'
+        sed 's/^/    /' "$work/required.txt"
+    } > "$receipt_tmp"
+    mv "$receipt_tmp" "$output"
+    receipt_tmp=
+    echo 'PASS — 11 Win32 external functions in both Windows GNU Stage 2 link artifacts'
+}
+
+selftest() (
+    checker=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")
+    fixture=$(mktemp -d)
+    trap 'rm -rf "$fixture"' EXIT
+    fixture=$(cd "$fixture" && pwd -P)
+    mkdir "$fixture/bin"
+    archive="$fixture/libsimple_native_all.a"
+    exe="$fixture/simple_stage2.exe"
+    log="$fixture/link.log"
+    receipt="$fixture/receipt.sdn"
+    revision=1234567890123456789012345678901234567890
+    printf 'archive\n' > "$archive"
+    printf 'image\n' > "$exe"
+    {
+        printf 'source_revision=%s\ntarget=x86_64-pc-windows-gnullvm\n' "$revision"
+        printf 'native_all_sha256=%s\n' "$(sha_of "$archive")"
+    } > "$fixture/authority.env"
+    printf 'Runtime retention source: %s defined=11\n' "$archive" > "$log"
+    printf '%s\n' "$required_symbols" | sed 's/$/ T 0 1/' > "$archive.nm"
+    cp "$archive.nm" "$exe.nm"
+    cat > "$fixture/bin/llvm-readobj" <<'EOF'
+#!/bin/sh
+printf 'Format: COFF-x86-64\n    IMAGE_FILE_EXECUTABLE_IMAGE (0x2)\n'
+EOF
+    cat > "$fixture/bin/llvm-nm" <<'EOF'
+#!/bin/sh
+cat "$4.nm"
+EOF
+    chmod +x "$fixture/bin/llvm-readobj" "$fixture/bin/llvm-nm"
+    run_case() (
+        cd "$fixture"
+        sh "$checker" . "$exe" "$1" "$log" "$fixture/bin" "$receipt" > "$fixture/result" 2>&1
+    )
+    expect_failure() {
+        if run_case "$1" || [ -e "$receipt" ] || ! grep -qF "$2" "$fixture/result"; then
+            cat "$fixture/result" >&2
+            fail "fixture should reject $2"
+        fi
+    }
+    run_case "$revision" || { cat "$fixture/result" >&2; fail 'matched-pair fixture failed'; }
+    grep -qx 'status: pass' "$receipt" && grep -qF "executable_sha256: \"$(sha_of "$exe")\"" "$receipt" ||
+        fail 'matched-pair receipt lacks expected identity'
+    rm "$receipt"
+
+    expect_failure 0000000000000000000000000000000000000000 'archive source revision mismatch'
+    sed '$d' "$archive.nm" > "$exe.nm"
+    expect_failure "$revision" 'missing external Win32 functions'
+    cp "$archive.nm" "$exe.nm"
+    printf 'Runtime retention source: other/libsimple_native_all.a defined=11\n' > "$log"
+    expect_failure "$revision" 'link log does not identify the checked archive'
+    printf 'Runtime retention source: %s defined=11\n' "$archive" > "$log"
+    printf 'different archive\n' > "$archive"
+    expect_failure "$revision" 'archive SHA-256 mismatch'
+    echo 'PASS — Windows GNU Stage 2 symbol census fixtures'
+)
+
+if [ "${1:-}" = --selftest ] && [ "$#" -eq 1 ]; then
+    selftest
+else
+    main "$@"
+fi
