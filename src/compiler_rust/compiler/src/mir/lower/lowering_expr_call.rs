@@ -1598,8 +1598,7 @@ impl<'a> MirLowerer<'a> {
             };
             let dynamic_proof = borrowed.is_none()
                 && args.len() <= crate::mir::LambdaBoundaryFacts::MAX_PARAMS
-                && self.fresh_text_runtime_result_ok("rt_closure_borrows_text")
-                && self.fresh_text_runtime_result_ok("rt_closure_new_text_borrow");
+                && self.closure_text_borrow_runtime_available();
             let mut text_arg_drops = Vec::new();
             let mut dynamic_args = Vec::new();
             for (pos, arg) in args.iter().enumerate() {

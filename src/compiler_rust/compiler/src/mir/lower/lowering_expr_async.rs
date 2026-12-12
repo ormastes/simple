@@ -298,8 +298,7 @@ impl<'a> MirLowerer<'a> {
             })
             .collect();
 
-        let text_runtime_available = self.fresh_text_runtime_result_ok("rt_closure_new_text_borrow")
-            && self.fresh_text_runtime_result_ok("rt_closure_borrows_text");
+        let text_runtime_available = self.closure_text_borrow_runtime_available();
         let boundary_facts = self
             .struct_releases
             .then(|| lambda_boundary_facts(params, param_local_indices, body, text_runtime_available.then_some(&self.borrow_summary)));

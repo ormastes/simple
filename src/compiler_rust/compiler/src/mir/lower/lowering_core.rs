@@ -4279,8 +4279,9 @@ impl<'a> MirLowerer<'a> {
         let mut mir_func = MirFunction::new(func.name.clone(), func.return_type, func.visibility);
         mir_func.closure_box_releases = self.struct_releases;
         let arity = func.params.len();
-        if self.block_array_release && arity <= crate::mir::LambdaBoundaryFacts::MAX_PARAMS
+        if arity <= crate::mir::LambdaBoundaryFacts::MAX_PARAMS
             && self.borrow_summary.has_text_borrows(&func.name)
+            && self.closure_text_borrow_runtime_available()
         {
             let mut mask = 0u16;
             for pos in 0..arity {

@@ -801,6 +801,11 @@ impl<'a> MirLowerer<'a> {
             && !self.borrow_summary.shadows(runtime_name)
     }
 
+    pub(super) fn closure_text_borrow_runtime_available(&self) -> bool {
+        self.fresh_text_runtime_result_ok("rt_closure_new_text_borrow")
+            && self.fresh_text_runtime_result_ok("rt_closure_borrows_text")
+    }
+
     pub(super) fn is_fresh_text_temp_receiver(
         &self,
         receiver: &HirExpr,
