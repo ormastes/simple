@@ -82,3 +82,40 @@ seed-interpreter variants of this class):
 `test/01_unit/compiler/interpreter/module_var_mut_array_param_write_spec.spl`.
 No existing record covers the `70.backend` lane (checked rc71/p4/hir-provider
 interpreter records on 2026-12-12).
+
+## Swept cache/seal heap sorts (lane sub4-mut-sift-sweep, 2026-12-12)
+
+Same workaround as `canonical_identity_sort_texts`: the sift-down is inlined
+over the sort's own local array (identical comparator and swap sequence, so
+output order is byte-identical on the seed). Each had returned `d,c,b,a,e` for
+input `e,d,c,b,a` on stage2 `b7e200439cbbe154`:
+
+| file | removed helper |
+|------|----------------|
+| `src/compiler/80.driver/cache/action_key.spl` | `action_dep_sift_down` |
+| `src/compiler/80.driver/driver_build/unit_action_key_v1.spl` | `_unit_dep_sift_down_v1` |
+| `src/compiler/80.driver/driver_build/incremental.spl` | `incremental_sift_down` (now delegates to `canonical_identity_sort_texts`, same comparator) |
+| `src/compiler/80.driver/scv/snapshot_v2.spl` | `scv_snapshot_sift_text_v2`, `scv_snapshot_sift_file_v2` |
+| `src/compiler/80.driver/scv/build_capture_v1.spl` | `build_sift_entries_v1` |
+| `src/compiler/80.driver/scv/compile_snapshot_values_v1.spl` | `scv_compile_snapshot_sift_down_v1` |
+| `src/compiler/99.loader/completeness_seal/seal.spl` | `_seal_sort_sift_down` |
+| `src/compiler/99.loader/completeness_seal/manifest.spl` | `_manifest_key_sift_down` |
+| `src/compiler/35.semantics/forbidden_io_validation.spl` | `forbidden_io_sift_down` |
+| `src/lib/common/source_change/reconcile_v1.spl` | `source_reconcile_sift_down_v1` |
+
+Spec: `test/01_unit/compiler/cache/mut_param_sift_sweep_spec.spl` (seed `test`: 11/11).
+On stage2 the whole spec (714 modules) is OOM-killed under a 6G cap, so red/green
+there was taken from per-family `<bin> run` probes importing the same functions:
+red `d,c,b,a,e` for all 12 sorts before, `a,b,c,d,e` after; control
+`canonical_identity_sort_texts` sorted in both runs.
+
+Not swept (still exposed on a self-hosted binary until the interpreter is
+fixed): a static scan of `src/compiler` + `src/lib` for functions that
+index-store into a `mut [T]` parameter found ~108 more, mostly
+`src/lib/gc_async_mut/gpu/**` (46), `src/lib/common/encoding/**` (32, sfnt
+hinting incl. `sfnt_af_latin.spl` `_sort`), UI sorts (`widget_draw_ir.spl`
+`_sort_nodes_by_z`, `widget_hit.spl` `_hit_sort_floating_asc`), and in the
+compiler `70.backend/linker/macho/export_trie.spl` `_macho_trie_insert` and
+`macho/hosted_image.spl` `_macho_hosted_mark_reloc_target` — the Mach-O ones
+are probable wrong-output bugs on a self-hosted linker run. The interpreter
+fix (honour `mut` params in `call_hir_function`) remains the real remedy.
