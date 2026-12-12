@@ -888,6 +888,66 @@ fn a_compound_assignment_operand_is_not_range_checked_as_the_stored_value() {
     assert_type_mismatch("fn main() -> i64:\n    var x: i8 = 100\n    x = 200\n    0\n");
 }
 
+/// A compound assignment narrows the computed value when storing it into a field.
+#[test]
+fn compound_assignment_wraps_at_the_unsigned_field_width() {
+    let cases = [
+        (
+            concat!(
+                "struct Counter:\n    value: u8\n",
+                "fn main() -> i64:\n",
+                "    var point = Counter(value: 4)\n",
+                "    point.value *= 300\n",
+                "    point.value as i64\n",
+            ),
+            176,
+        ),
+        (
+            concat!(
+                "struct Counter:\n    value: u8\n",
+                "struct BoxedCounter:\n    counter: Counter\n",
+                "fn main() -> i64:\n",
+                "    var box = BoxedCounter(counter: Counter(value: 4))\n",
+                "    box.counter.value *= 300u16\n",
+                "    box.counter.value as i64\n",
+            ),
+            176,
+        ),
+        (
+            concat!(
+                "class Counter:\n    value: u8\n",
+                "fn main() -> i64:\n",
+                "    var point = Counter(value: 4)\n",
+                "    point.value *= 300\n",
+                "    point.value %= 100\n",
+                "    point.value as i64\n",
+            ),
+            76,
+        ),
+        (
+            concat!(
+                "struct Counter:\n    value: u8\n",
+                "fn main() -> i64:\n",
+                "    var point = Counter(value: 176)\n",
+                "    point.value /= 300u16\n",
+                "    point.value as i64\n",
+            ),
+            0,
+        ),
+        (
+            concat!(
+                "struct Counter:\n    value: u8\n",
+                "fn main() -> i64:\n",
+                "    var point = Counter(value: 176)\n",
+                "    point.value %= 300u16\n",
+                "    point.value as i64\n",
+            ),
+            176,
+        ),
+    ];
+    check_both(&cases);
+}
+
 #[test]
 fn narrow_integer_literal_destinations_1147() {
     for source in [
