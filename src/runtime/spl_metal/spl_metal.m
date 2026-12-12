@@ -523,6 +523,50 @@ int64_t spl_metal_load_library_file_raw(int64_t device_handle, int64_t path_ptr,
     return handle;
 }
 
+/* Programmatic Xcode GPU frame capture to a .gputrace document (TODO 292).
+ * Needs MTL_CAPTURE_ENABLED=1 in the process environment. Returns 1 on start. */
+int64_t spl_metal_capture_begin_raw(int64_t device_handle, int64_t path_ptr, int64_t path_len) {
+    if (path_ptr == 0 || path_len <= 0) return 0;
+    pthread_mutex_lock(&g_lock);
+    id<MTLDevice> dev = resolve_device_locked(device_handle);
+    pthread_mutex_unlock(&g_lock);
+    if (dev == nil) return 0;
+    @autoreleasepool {
+        MTLCaptureManager *mgr = [MTLCaptureManager sharedCaptureManager];
+        if (![mgr supportsDestination:MTLCaptureDestinationGPUTraceDocument]) {
+            pthread_mutex_lock(&g_lock);
+            set_last_error_str("spl_metal_capture_begin_raw: GPUTraceDocument unsupported (set MTL_CAPTURE_ENABLED=1)");
+            pthread_mutex_unlock(&g_lock);
+            return 0;
+        }
+        NSString *path = [[NSString alloc] initWithBytes:(const void *)(uintptr_t)path_ptr
+                                                  length:(NSUInteger)path_len
+                                                encoding:NSUTF8StringEncoding];
+        if (path == nil) return 0;
+        MTLCaptureDescriptor *desc = [[MTLCaptureDescriptor alloc] init];
+        desc.captureObject = dev;
+        desc.destination = MTLCaptureDestinationGPUTraceDocument;
+        desc.outputURL = [NSURL fileURLWithPath:path];
+        NSError *err = nil;
+        if (![mgr startCaptureWithDescriptor:desc error:&err]) {
+            pthread_mutex_lock(&g_lock);
+            set_last_error_ns("spl_metal_capture_begin_raw", err);
+            pthread_mutex_unlock(&g_lock);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int64_t spl_metal_capture_end(void) {
+    @autoreleasepool {
+        MTLCaptureManager *mgr = [MTLCaptureManager sharedCaptureManager];
+        if (!mgr.isCapturing) return 0;
+        [mgr stopCapture];
+    }
+    return 1;
+}
+
 int64_t rt_metal_destroy_shader(int64_t shader_handle) {
     pthread_mutex_lock(&g_lock);
     int64_t ok = free_slot_locked(shader_handle, SPL_METAL_SHADER);

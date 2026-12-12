@@ -120,3 +120,12 @@ row stays open with transcript + root cause recorded.
 - **Interpreter check:** `test/01_unit/lib/gc_async_mut/gpu/engine2d/gpu_provider_probes_spec.spl` `6/6 ok` (`EXIT=0`, `SIMPLE_EXECUTION_MODE=interpret`; `simple_test_runner` hit bounded 512 KiB stderr capture truncation from `[WARN] [E-MC-REP-001]`).
 - **Disposition:** TODOs `173, 316, 293, 294, 295, 296` resolved on Apple M4 via dynamic `build/sffi/libspl_metal.dylib`; `292` (Xcode `.gputrace` GUI capture artifact vs compute/timestamp probe) remains documented as native compute/probe evidence without `.gputrace`.
 - **2026-12-09 Re-check (`TODO 292`):** Standalone `tmp/macos_metal_glass_receipts_native` (`868b93d4c2cc586a526870ca96ac8a25571c9f60d60ebb868930d12a272b66a7`) also passes with real `device_readback` on Apple M4 (`libspl_metal.dylib` `07215bfe5ea95898ecfe81261936b17ab1af1b790797f36d44f2021fba2f264a`), while interactive Xcode `.gputrace` GUI capture (`TODO 292`) remains open (not runnable headlessly without Xcode Metal Frame Capture UI).
+
+## 2026-12-12 Apple M4 — TODO 292 `.gputrace` residual discharged
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5), release/1.0.0.
+- **Change:** `src/runtime/spl_metal/spl_metal.m` gains `spl_metal_capture_begin_raw(device, path_ptr, path_len)` / `spl_metal_capture_end()` (MTLCaptureManager, `MTLCaptureDestinationGPUTraceDocument`); requires `MTL_CAPTURE_ENABLED=1`. No GUI needed.
+- **Commands:** `sh scripts/build/build_spl_metal.shs` (dylib SHA-256 `11b01bff134675e3f9ec4c2705413c0dc21e1b03e918c2c6d8d8e299855432d6`);
+  `clang -O2 test/fixtures/runtime/metal_gputrace_capture.c -Lbuild/sffi -lspl_metal -Wl,-rpath,$PWD/build/sffi -o cap && MTL_CAPTURE_ENABLED=1 ./cap frame.gputrace`
+- **Result:** `PASS metal_gputrace_capture frame.gputrace`, exit 0; bundle 1.6M with `capture`, `device-resources-*`, `index`, `metadata`; `plutil -p metadata` → `DYCaptureEngine.captured_frames_count => 1`, `DYCaptureSession.deviceId => 1`, `graphics_api => 1` (Metal).
+- **Disposition:** TODO 292 closed.
