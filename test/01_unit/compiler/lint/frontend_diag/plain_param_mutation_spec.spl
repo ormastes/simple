@@ -1,0 +1,60 @@
+"""
+W1006 plain_param_mutation (warn-first). Owner decision 2026-12-12
+(doc/04_architecture/language/memory_model_implementation.md): a bare
+parameter `x: T` is read-only for every type; only `mut x: T` is in/out.
+`run_hir_check_diagnostics` (the `simple check` set) reports a field write,
+index assignment, `me`-method call or container mutation through a plain
+parameter as a WARNING; the driver typecheck pass (`run_hir_frontend_diagnostics`)
+stays quiet until the tree is migrated. Whole-tree twin:
+scripts/check/check-plain-param-mutation-ratchet.shs.
+"""
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.semantics.lint.hir_frontend_diagnostics.{run_hir_check_diagnostics, run_hir_frontend_diagnostics, hir_frontend_findings_with_code, HirFrontendFinding}
+
+val shapes_src = "struct PtW:\n    x: i64\n\nclass CellW:\n    v: i64\n\nimpl CellW:\n    fn get() -> i64:\n        self.v\n    me set(x: i64):\n        self.v = x\n\nenum ColorW:\n    Red\n    Blue\n\n"
+
+fn lower_single(src: text) -> HirModule:
+    var lowering = HirLowering.with_filename("probe/plain_param.spl")
+    lowering.lower_module(parse_full_frontend(src, "probe/plain_param.spl", "probe.plain_param", Logger(level: 0)))
+
+fn w1006(src: text) -> [HirFrontendFinding]:
+    hir_frontend_findings_with_code(run_hir_check_diagnostics(lower_single(shapes_src + src)), "W1006")
+
+fn w1006_lines(src: text) -> [i64]:
+    var out: [i64] = []
+    for f in w1006(src):
+        out.push(f.line)
+    out
+
+describe "W1006 plain-parameter mutation":
+    it "flags a field write and an index assignment through a plain param":
+        val found = w1006("fn bad(p: PtW, a: [i64]):\n    p.x = 3\n    a[0] = 1\n")
+        expect(found.len()).to_equal(2)
+        expect(found[0].message).to_contain("read-only parameter `p`")
+        expect(found[0].message).to_contain("field write")
+        expect(found[1].message).to_contain("index assignment")
+        expect(found[0].function_name).to_equal("bad")
+
+    it "flags container mutation in statement position and the pop family anywhere":
+        val found = w1006("fn bad(a: [i64], d: Dict<text, i64>, k: bool):\n    a.push(2)\n    if k: a.clear()\n    d.remove(\"k\")\n    val last = a.pop()\n")
+        expect(found.len()).to_equal(4)
+        expect(found[3].message).to_contain("`.pop()`")
+
+    it "flags a call of a `me` method but not of a `fn` method":
+        val found = w1006("fn bad(c: CellW) -> i64:\n    c.set(4)\n    c.get()\n")
+        expect(found.len()).to_equal(1)
+        expect(found[0].message).to_contain("`me` method `.set()`")
+
+    it "does not flag `mut` params, scalars, enums, copies or functional push":
+        val found = w1006("fn ok(mut p: PtW, mut a: [i64], mut c: CellW, n: i64, s: text, col: ColorW, b: [i64]) -> [i64]:\n    p.x = 3\n    a.push(2)\n    c.set(5)\n    var local = b\n    local.push(1)\n    val copy = b.push(7)\n    copy\n")
+        expect(found.len()).to_equal(0)
+
+    it "is reported by the check set only, not by the driver typecheck set":
+        val hir = lower_single(shapes_src + "fn bad(a: [i64]):\n    a.push(2)\n")
+        expect(hir_frontend_findings_with_code(run_hir_check_diagnostics(hir), "W1006").len()).to_equal(1)
+        expect(hir_frontend_findings_with_code(run_hir_frontend_diagnostics(hir), "W1006").len()).to_equal(0)
