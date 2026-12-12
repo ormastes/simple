@@ -42,3 +42,11 @@ Escape-only bindings (returned, passed, captured, or read while the collection i
 
 - A field-written binding still gets the shallow copy, so the release hazard remains there. The copy must retain the fields it shares, or deep-copy them, before the per-iteration release is safe.
 - Escape-only bindings still alias array storage, as they did before `87396e4`.
+
+## Review follow-up (2026-12-12)
+
+The copy is also kept when the loop variable is the direct receiver of a method call (`v.bump()`). At MIR time the seed has no `me`/read-only marker on methods, so every such call counts as a possible write (`stmts_call_method_on_local`). The fixture `neg_plain_for_me_method` pins this.
+
+Still open:
+- Passing `v` to a function that mutates its parameter's fields is not detected. That aliasing existed before `87396e4` too.
+- `neg_plain_for_collection_mutated` now reads the mutated element, which is the pre-`87396e4` aliasing.

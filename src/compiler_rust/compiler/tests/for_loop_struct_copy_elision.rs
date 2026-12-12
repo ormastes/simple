@@ -26,6 +26,9 @@ struct Memo:
     y: i64
     inner: Inner
 
+    me bump():
+        self.x = self.x + 1
+
 class Boxed:
     x: i64
 
@@ -81,6 +84,14 @@ fn neg_plain_for_field_write() -> i64:
     var sum = 0
     for v in arr:
         v.x = 99
+        sum = sum + v.x
+    sum
+
+fn neg_plain_for_me_method() -> i64:
+    var arr = [Memo(x: 1, y: 2, inner: Inner(v: 0))]
+    var sum = 0
+    for v in arr:
+        v.bump()
         sum = sum + v.x
     sum
 
@@ -187,6 +198,7 @@ fn read_only_non_escaping_struct_loop_bindings_elide_per_iteration_copy() {
 fn mutated_or_source_changing_struct_loop_bindings_keep_private_copy() {
     for name in [
         "neg_plain_for_field_write",
+        "neg_plain_for_me_method",
         "neg_index_let_field_write",
         "neg_index_let_source_mutated_after",
         "neg_enumerate_field_write",

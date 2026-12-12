@@ -5484,6 +5484,33 @@ fn expr_assigns_local(e: &HirExpr, p: usize) -> bool {
     }
 }
 
+/// True when any statement in `stmts` calls a method with the local `p` as its
+/// direct receiver (`v.bump()`). The seed has no `me`/read-only marker on a
+/// method at MIR time, so every such call counts as a possible write through
+/// the receiver.
+pub(super) fn stmts_call_method_on_local(stmts: &[HirStmt], p: usize) -> bool {
+    stmts.iter().any(|stmt| {
+        child_stmt_lists(stmt)
+            .into_iter()
+            .any(|list| stmts_call_method_on_local(list, p))
+            || stmt_direct_exprs(stmt).into_iter().any(|e| expr_calls_method_on_local(e, p))
+    })
+}
+
+fn expr_calls_method_on_local(e: &HirExpr, p: usize) -> bool {
+    match &e.kind {
+        HirExprKind::MethodCall { receiver, .. } if matches!(receiver.kind, HirExprKind::Local(i) if i == p) => true,
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts_call_method_on_local(stmts, p)
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children.into_iter().any(|c| expr_calls_method_on_local(c, p))
+        }
+    }
+}
+
 /// The storage place whose mutation could change the struct block a place
 /// read (`arr[i]`, `s.f`, `arr[i].f`, or a bare `s`) loaded: the outermost
 /// `Local` / `Global` / `FieldAccess` chain. `None` for computed shapes
