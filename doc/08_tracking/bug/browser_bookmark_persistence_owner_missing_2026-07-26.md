@@ -42,3 +42,8 @@ it, restores the bookmark through the hosted registry, removes it, closes the
 browser window, and proves a second reopen remains empty. A real target-process
 restart is still required before claiming runtime PASS.
 
+
+## Triage 2026-12-12 (macOS aarch64 host)
+
+- **attempted**: `bin/simple test` (deployed `aarch64-apple-darwin-macho` full CLI) on `test/02_integration/os/hosted/browser_profile_store_spec.spl`: killed at the 400 s bound (exit 124), no example verdict.
+- **status unchanged**: implementation present on origin/main (`src/os/hosted/browser_profile_store.spl`); runtime evidence still blocked (spec does not complete in bounded time on this host).

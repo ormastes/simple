@@ -34,3 +34,8 @@ upgrade, corrupt-row rejection, expiry/removal, and durable removal. Existing
 BrowserSession security evidence proves HTTPS-only acquisition. A real
 target-process restart remains required before claiming runtime PASS.
 
+
+## Triage 2026-12-12 (macOS aarch64 host)
+
+- **attempted**: `bin/simple test` (deployed `aarch64-apple-darwin-macho` full CLI) on `test/02_integration/os/hosted/browser_profile_store_spec.spl`: killed at the 400 s bound (exit 124), no example verdict.
+- **status unchanged**: implementation present; runtime evidence blocked (spec timeout + required real target-process restart).
