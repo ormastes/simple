@@ -924,6 +924,26 @@ fn compound_assignment_wraps_at_the_unsigned_field_width() {
             ),
             76,
         ),
+        (
+            concat!(
+                "struct Counter:\n    value: u8\n",
+                "fn main() -> i64:\n",
+                "    var point = Counter(value: 176)\n",
+                "    point.value /= 300u16\n",
+                "    point.value as i64\n",
+            ),
+            0,
+        ),
+        (
+            concat!(
+                "struct Counter:\n    value: u8\n",
+                "fn main() -> i64:\n",
+                "    var point = Counter(value: 176)\n",
+                "    point.value %= 300u16\n",
+                "    point.value as i64\n",
+            ),
+            176,
+        ),
     ];
     check_both(&cases);
 }
